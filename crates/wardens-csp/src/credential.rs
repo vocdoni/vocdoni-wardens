@@ -56,8 +56,6 @@ impl CspSigningKey {
     }
 
     /// Signs without checking the weight range (the caller does).
-    // Used by `Issuer::issue` once the issuer lands; until then only the tests call it.
-    #[allow(dead_code)]
     pub(crate) fn sign_credential<R: CryptoRng + ?Sized>(
         &self,
         eid: &ElectionId,

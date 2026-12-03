@@ -20,6 +20,7 @@ pub mod email;
 pub mod issuer;
 pub mod password;
 
+pub use allowlist::{Allowlist, CsvError};
 pub use condition::{
     Clock, Condition, Denied, ElectionId, Grant, Identity, MAX_WEIGHT, ManualClock, SystemClock,
     VoterId,
@@ -28,3 +29,4 @@ pub use credential::{
     CREDENTIAL_LEN, CREDENTIAL_TAG, Credential, CspPublicKey, CspSigningKey, DecodeError,
     IDENTITY_TAG, VerifyError, credential_digest,
 };
+pub use issuer::{IssuanceStore, IssueError, Issuer, MemoryStore, StoreError};
