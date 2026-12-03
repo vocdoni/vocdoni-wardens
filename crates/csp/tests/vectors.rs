@@ -1,12 +1,12 @@
 //! Known-answer vectors for credentials (AC3) and tag uniqueness (AC12).
+use csp::{
+    CREDENTIAL_LEN, CREDENTIAL_TAG, Credential, CspPublicKey, CspSigningKey, IDENTITY_TAG,
+    MAX_WEIGHT, credential_digest,
+};
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
 use serde_json::{Value, json};
 use wardens_crypto::{USER_PK_LEN, UserSigningKey, signing_message};
-use wardens_csp::{
-    CREDENTIAL_LEN, CREDENTIAL_TAG, Credential, CspPublicKey, CspSigningKey, IDENTITY_TAG,
-    MAX_WEIGHT, credential_digest,
-};
 use wardens_protocol::tags;
 
 const PATH: &str = concat!(

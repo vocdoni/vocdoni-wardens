@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use wardens_csp::{
+use csp::{
     Condition, CspSigningKey, Denied, ElectionId, Grant, Identity, IssuanceStore, IssueError,
     Issuer, StoreError, VoterId,
 };

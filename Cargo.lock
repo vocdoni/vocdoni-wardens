@@ -430,6 +430,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "csp"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "hex",
+ "rand 0.10.4",
+ "rand_core 0.10.1",
+ "serde_json",
+ "subtle",
+ "thiserror",
+ "wardens-crypto",
+ "wardens-protocol",
+ "zeroize",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2092,22 +2108,6 @@ dependencies = [
  "slh-dsa",
  "subtle",
  "thiserror",
- "zeroize",
-]
-
-[[package]]
-name = "wardens-csp"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "hex",
- "rand 0.10.4",
- "rand_core 0.10.1",
- "serde_json",
- "subtle",
- "thiserror",
- "wardens-crypto",
- "wardens-protocol",
  "zeroize",
 ]
 

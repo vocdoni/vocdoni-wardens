@@ -326,7 +326,7 @@ For the second, use `--nu 8 --theta 5 --q 6` and a different `--work-dir` and `-
 | `wardens-hub` | HTTP API, warden WebSocket sessions, sqlite batch log, election state machine, scheduler. Binary `wardens-hub`. |
 | `wardens-node` | Warden daemon: session, sqlite store, seed files, ceremony, custody, catch-up, tally, secret destruction. Binary `warden`. |
 | `wardens-sdk` | Organizer, voter, sequencer and verifier clients. |
-| `wardens-csp` | Credential service provider: issues ML-DSA-65 voter credentials after an allowlist, email code or password check. No IO beyond your sender and store. |
+| `csp` | Credential service provider: issues ML-DSA-65 voter credentials after an allowlist, email code or password check. No IO beyond your sender and store. |
 | `wardens-sim` | Voting simulator and feasibility runner. |
 | `wardens-e2e` | End-to-end tests over real sockets. |
 
@@ -378,7 +378,7 @@ besides the simulator.
 
 ## Credentials (CSP)
 
-`wardens-csp` is a credential service provider. It checks that a person may vote and hands out a
+`csp` is a credential service provider. It checks that a person may vote and hands out a
 credential. It is a library, not a service: you wrap it in your own HTTP layer.
 
 A credential is an ML-DSA-65 signature over `BLAKE3(eid, voter_id, weight)` with the
@@ -403,7 +403,7 @@ The example trusts the identifier it is given. In a service that string must com
 authentication, never from the request body.
 
 ```rust
-use wardens_csp::{Allowlist, Credential, CspSigningKey, Issuer, MemoryStore};
+use csp::{Allowlist, Credential, CspSigningKey, Issuer, MemoryStore};
 
 let eid = [1u8; 32];
 let voter_id = [2u8; 32];
@@ -429,7 +429,7 @@ Caveats:
 A custom condition is one `check` method. This one accepts a shared token:
 
 ```rust
-use wardens_csp::{Condition, Denied, ElectionId, Grant, Identity};
+use csp::{Condition, Denied, ElectionId, Grant, Identity};
 
 struct Token(ElectionId);
 
@@ -448,7 +448,7 @@ impl Condition for Token {
 ```
 
 Test vectors for other-language verifiers and the future STARK are in
-`crates/wardens-csp/tests/vectors/credential_v1.json`.
+`crates/csp/tests/vectors/credential_v1.json`.
 
 ## Trust model and limits
 

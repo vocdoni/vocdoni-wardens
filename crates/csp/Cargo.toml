@@ -1,5 +1,5 @@
 [package]
-name = "wardens-csp"
+name = "csp"
 description = "Post-quantum credential service provider library: ML-DSA-65 credentials and pluggable conditions"
 version.workspace = true
 edition.workspace = true
