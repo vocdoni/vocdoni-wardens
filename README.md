@@ -326,6 +326,7 @@ For the second, use `--nu 8 --theta 5 --q 6` and a different `--work-dir` and `-
 | `wardens-hub` | HTTP API, warden WebSocket sessions, sqlite batch log, election state machine, scheduler. Binary `wardens-hub`. |
 | `wardens-node` | Warden daemon: session, sqlite store, seed files, ceremony, custody, catch-up, tally, secret destruction. Binary `warden`. |
 | `wardens-sdk` | Organizer, voter, sequencer and verifier clients. |
+| `wardens-csp` | Credential service provider: issues ML-DSA-65 voter credentials after an allowlist, email code or password check. No IO beyond your sender and store. |
 | `wardens-sim` | Voting simulator and feasibility runner. |
 | `wardens-e2e` | End-to-end tests over real sockets. |
 
@@ -374,6 +375,52 @@ Both binaries stop gracefully on SIGINT or SIGTERM. The hub's timeouts are flags
 `--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`
 and `--partial-grace-secs`. Elections are created through `wardens-sdk`; there is no CLI for that
 besides the simulator.
+
+## Credentials (CSP)
+
+`wardens-csp` is a credential service provider. It checks that a person may vote and hands out a
+credential. It is a library, not a service: you wrap it in your own HTTP layer.
+
+A credential is an ML-DSA-65 signature over `BLAKE3(eid, voter_id, weight)` with the
+`csp-credential` tag. It is 3,381 bytes. The weight is in `1..=2^32-1`. A verifier checks it with a
+locally configured CSP public key and the `eid` and `voter_id` it expects. No blind signatures are
+needed, because ballots are already hidden.
+
+Each person gets one credential per election. If they retry with the same voter key, they get the
+credential again with the stored weight. A different voter key is refused.
+
+Three conditions ship with the crate:
+
+- `Allowlist`: a CSV of identifiers with optional weights.
+- `EmailOtp`: a one-time code sent by email.
+- `Passwords`: a per-voter password.
+
+For SSO, certificates or anything else, implement `Condition` yourself.
+
+```rust
+use wardens_csp::{Allowlist, Credential, CspSigningKey, Issuer, MemoryStore};
+
+let eid = [1u8; 32];
+let voter_id = [2u8; 32];
+let list = Allowlist::from_csv(eid, "alice@example.org,7\n")?;
+let issuer = Issuer::new(CspSigningKey::from_seed(&[9u8; 32]), MemoryStore::new());
+
+let cred: Credential = issuer.issue(&list, &eid, &"alice@example.org".to_string(), &voter_id)?;
+let weight = cred.verify(&issuer.public_key(), &eid, &voter_id)?;
+assert_eq!(weight, 7);
+```
+
+Caveats:
+
+- `MemoryStore` is not durable. After a restart, the same person could get a second credential.
+  Implement `IssuanceStore` on your database with a unique key on `(eid, identity_key)`.
+- Use one condition per election, or conditions that return the same identity for the same person.
+- The crate does not rate-limit. Limit `send_code` and `issue` yourself, for example per IP and
+  with a captcha.
+- If you later run a weighted tally, keep `max_value × Σweights < p`.
+
+Test vectors for other-language verifiers and the future STARK are in
+`crates/wardens-csp/tests/vectors/credential_v1.json`.
 
 ## Trust model and limits
 
