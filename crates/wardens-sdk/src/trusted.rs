@@ -1,0 +1,16 @@
+//! Local trust anchor: the warden list file (D2).
+use std::path::Path;
+
+use wardens_protocol::params::{TrustedWardens, parse_warden_list};
+
+use crate::error::SdkError;
+
+/// Loads `TrustedWardens` from a warden list file (`<slh_pk hex> <name>` per line).
+pub fn load_trusted_wardens(path: &Path) -> Result<TrustedWardens, SdkError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| SdkError::TrustedFile(format!("{}: {e}", path.display())))?;
+    let list = parse_warden_list(&text)?;
+    Ok(TrustedWardens::from_public_keys(
+        list.into_iter().map(|(pk, _)| pk),
+    )?)
+}

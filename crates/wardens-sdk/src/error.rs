@@ -1,0 +1,95 @@
+//! Typed SDK errors.
+use thiserror::Error;
+use wardens_crypto::CryptoError;
+use wardens_protocol::error::{
+    CeremonyError, CustodyError, DecodeError, PackageError, ParamsError, TallyError,
+};
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::wire::{ApiError, ErrorCode};
+
+/// A check of hub-supplied data against the local trust anchor failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum VerifyError {
+    #[error("key set: {0}")]
+    KeySet(CeremonyError),
+    #[error("params: {0}")]
+    Params(#[from] ParamsError),
+    #[error("custody: {0}")]
+    Custody(#[from] CustodyError),
+    #[error("tally: {0}")]
+    Tally(#[from] TallyError),
+    #[error("data belongs to another election")]
+    WrongElection,
+    #[error("key set params differ from the params this client created")]
+    ParamsMismatch,
+    #[error("log head {computed:?} does not match the manifest head")]
+    HeadMismatch { computed: [u8; 32] },
+    #[error("log holds {got} batches, manifest says {expected}")]
+    BatchCountMismatch { got: usize, expected: u32 },
+    #[error("certificate log head does not follow from its prev_head, batch_no and D_b")]
+    CertHead,
+    #[error("no exclusion set published")]
+    MissingExclusionSet,
+    #[error("exclusion set is not the union of the frozen reports")]
+    ExclusionNotUnion,
+    #[error("exclusion set or report is bound to another manifest head")]
+    ManifestHeadMismatch,
+    #[error("duplicate exclusion report from index {0}")]
+    DuplicateReport(u8),
+    #[error("partial or abstain from index {0} is bound to other inputs")]
+    InputsMismatch(u8),
+    #[error("election is not in a verifiable terminal state: {0:?}")]
+    NotVerifiable(ElectionState),
+    #[error("a finished election has no result")]
+    MissingResult,
+    #[error("a failed election must not carry a result")]
+    UnexpectedResult,
+    #[error("published result does not match the partials")]
+    ResultMismatch,
+    #[error("failed state claimed but the partials are consistent")]
+    FailureNotProven,
+}
+
+#[derive(Debug, Error)]
+pub enum SdkError {
+    #[error("transport: {0}")]
+    Transport(reqwest::Error),
+    /// Non-2xx response whose body is not an `ApiError` (e.g. a proxy or framework error page).
+    #[error("http {status}: {body}")]
+    Http { status: u16, body: String },
+    #[error("hub error {:?}: {}", .0.code, .0.detail)]
+    Api(ApiError),
+    #[error("decode: {0}")]
+    Decode(#[from] DecodeError),
+    #[error("verification: {0}")]
+    Verify(#[from] VerifyError),
+    #[error("params: {0}")]
+    Params(#[from] ParamsError),
+    #[error("package: {0}")]
+    Package(#[from] PackageError),
+    #[error("crypto: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("trusted warden file: {0}")]
+    TrustedFile(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(&'static str),
+    #[error("committee needs {needed} trusted connected wardens, hub reports {available}")]
+    CommitteeUnavailable { needed: usize, available: usize },
+    #[error("the election has no key set yet")]
+    KeySetNotReady,
+    #[error("election failed: {0:?}")]
+    ElectionFailed(ElectionState),
+    #[error("timed out waiting for {0}")]
+    Timeout(&'static str),
+}
+
+impl SdkError {
+    /// Busy, insufficient custody and connection errors are worth retrying (D6.6).
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            SdkError::Transport(_) => true,
+            SdkError::Api(e) => matches!(e.code, ErrorCode::Busy | ErrorCode::InsufficientCustody),
+            _ => false,
+        }
+    }
+}
