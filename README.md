@@ -9,8 +9,8 @@ decrypted.
 
 The wardens also store the ballots and sign for them, so the same committee works as the
 data-availability layer for the election. This repository measures what all of that costs when it
-runs end to end. It is the basis for the threshold encryption of
-[DAVINCI v3-PQ](https://spec.davinci.vote/v3-pq/), where it replaces threshold ElGamal.
+runs end to end. It is a standalone building block: any voting protocol can use it as its
+threshold tallying and data-availability layer.
 
 It is a proof of concept. It runs on localhost without TLS, it has no ballot validity proofs, and it
 assumes honest wardens. Do not use it for a real election.
@@ -229,8 +229,9 @@ signed reports. But wardens acknowledge any batch the hub offers, so a dishonest
 gets counted.
 
 Who voted, when, how often and which packages were excluded are public by design. Publishing raw
-partial sums is safe only because the counted set is public. A port that hides voter identity needs
-the zero-blinding of DAVINCI v3. With θ = 1 a single warden sees every vote, so that setting needs
+partial sums is safe only because the counted set is public. A protocol that hides voter identity
+also needs zero-blinding: each warden adds a share of a random sharing of zero to its sum before
+publishing it. With θ = 1 a single warden sees every vote, so that setting needs
 the `allow_theta_one` flag.
 
 ### Publish once
@@ -265,31 +266,26 @@ set.
   q = 16. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.
   Paginated catch-up is future work.
 
-Not in scope: TLS, rate limiting, hub replication, committee selection, the DAVINCI state tree and
-on-chain parts, and the backup policy of warden machines.
+Not in scope: TLS, rate limiting, hub replication, committee selection, on-chain anchoring, and the
+backup policy of warden machines.
 
 One follow-up is required before any deployment where a warden shares a host with untrusted code:
 `Fp` add, sub and mul are variable-time. Replace them with a branch-free Goldilocks reduction
 (2^64 ≡ 2^32 − 1).
 
-## Mapping to DAVINCI v3-PQ
+## Building a voting protocol on it
 
-This is the table from section D10 of the design. The left column is what the PoC does. The right
-column is what it becomes in the port.
+The crates give you threshold tallying and ballot custody. A production voting protocol built on
+top of them has to add what this proof of concept leaves out:
 
-| PoC | DAVINCI v3-PQ |
+| This repository | What a production protocol adds |
 |---|---|
-| CanonicalPackage v1 (with `voter_id`, 32-byte nonce) | v3 §5.1 CanonicalPackage (voteID, pkgCommit); the port maps `voter_id` to the slot / PQ key binding |
-| `pkgDigest = H("pkg-digest", ...)` (derive_key context) | v3 §5.1 unkeyed `Blake3(CanonicalPackage)`; the port switches to v3's |
-| `D_b`, `CustodyAck` (binds `batch_no`, `prev_head`), `CustodyCertificate` | proposal §4.3 (digest, ack) and §4.4 (acks verified in the ZisK batch guest; `D_b` in public outputs) |
-| Hub batch log + `log_head` | L1 `ProcessRegistry` state roots + `archiveAcc` |
-| Hub catch-up | warden peers / archives authenticated against `D_b` |
-| Revotes, last package wins, public `voter_id` | not in the paper (its board takes one ballot per voter); v3 §5.3 / §9.2 with hidden writes and θ-gated write logs |
-| `select_counted` + exclusion set from honest reports | v3 §9.2 / §10.1 with complaint proofs |
-| Raw partial sums, no zero-blinding | v3 §10.3 zero-blinding, mandatory once `voter_id` is hidden |
-| Sit-out rule | v3 §9.2 "complains in time or sits out" |
-| `BallotValidator` (no proof) | v3 §6 ballot STARK, or the light-validity / VOLE alternatives |
-| Per-election KEM keys, crypto-shredded seed | v3 §4 per-epoch registered keys (to be reconciled in v3) |
+| `BallotValidator` with no proof | A ballot validity proof (each value in range, sharing degree < θ, masks and commitments consistent), for example a STARK |
+| Exclusion set from honest warden reports | Complaint proofs, so a warden must prove a package is bad before it is excluded |
+| Raw partial sums, public `voter_id` | Zero-blinding of partial sums, required once voter identity is hidden |
+| Hub batch log and `log_head` | Anchoring the log head somewhere the voters trust, such as a blockchain |
+| Catch-up from the hub | Catch-up from other wardens or archives, checked against the batch digest `D_b` |
+| Per-election KEM keys, deleted after the tally | A key-rotation policy that fits the protocol's election schedule |
 
 ## Development
 
