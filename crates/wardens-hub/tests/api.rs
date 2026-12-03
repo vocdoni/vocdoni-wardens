@@ -526,3 +526,16 @@ async fn close_before_start_is_invalid_state_and_idempotent_after() {
     assert_eq!((s, e.code), (409, ErrorCode::InvalidState));
     c.kill().await;
 }
+
+#[tokio::test]
+async fn max_batch_outside_what_wardens_accept_is_refused_at_startup() {
+    for bad in [0, wardens_protocol::wire::MAX_BATCH_PACKAGES + 1] {
+        let mut cfg = hub_config(&tmpdir("api_max_batch"), 3);
+        cfg.max_batch = bad;
+        match wardens_hub::run(cfg).await {
+            Err(wardens_hub::HubError::Config(_)) => {}
+            Err(e) => panic!("max_batch {bad}: unexpected error {e}"),
+            Ok(_) => panic!("max_batch {bad}: hub started"),
+        }
+    }
+}

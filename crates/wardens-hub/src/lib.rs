@@ -216,6 +216,13 @@ impl AppState {
 /// Binds `config.listen` (port 0 allowed), opens/migrates the DB, resumes every non-terminal
 /// election (spawns its worker, re-runs the tick at once), then serves and starts the scheduler.
 pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
+    // Wardens refuse larger custody offers, so a larger limit would only produce failed batches.
+    if config.max_batch == 0 || config.max_batch > wardens_protocol::wire::MAX_BATCH_PACKAGES {
+        return Err(HubError::Config(format!(
+            "max_batch must be 1..={}",
+            wardens_protocol::wire::MAX_BATCH_PACKAGES
+        )));
+    }
     std::fs::create_dir_all(&config.data_dir)?;
     let registry = Registry::new(&config.wardens)?;
     let dead = Dead::new();

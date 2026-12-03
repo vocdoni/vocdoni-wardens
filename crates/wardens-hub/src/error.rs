@@ -11,6 +11,8 @@ pub enum HubError {
     Io(#[from] std::io::Error),
     #[error("registry: {0}")]
     Registry(String),
+    #[error("config: {0}")]
+    Config(String),
     #[error("hub is stopped")]
     Stopped,
     #[error("background task failed: {0}")]
