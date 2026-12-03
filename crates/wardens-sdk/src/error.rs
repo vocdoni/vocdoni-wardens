@@ -89,6 +89,9 @@ pub enum SdkError {
     ElectionFailed(ElectionState),
     #[error("timed out waiting for {0}")]
     Timeout(&'static str),
+    /// The hub's response body exceeded the client's cap for that route.
+    #[error("hub response larger than {limit} bytes")]
+    ResponseTooLarge { limit: usize },
 }
 
 impl SdkError {

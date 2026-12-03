@@ -293,3 +293,66 @@ fn load_trusted_wardens_reads_file_and_rejects_bad_input() {
         Err(SdkError::TrustedFile(_))
     ));
 }
+
+/// A raw HTTP/1.1 server answering every request with `head` and then, if `stream` is set,
+/// streaming 1 MiB chunks until the client hangs up (no Content-Length: read-until-close).
+async fn raw_server(head: &'static str, stream: bool) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                if sock.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let chunk = vec![0u8; 1 << 20];
+                while stream && sock.write_all(&chunk).await.is_ok() {}
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn response_bodies_are_capped() {
+    use wardens_protocol::wire::MAX_BODY_BYTES;
+    use wardens_sdk::client::MAX_LOG_BYTES;
+    let id = election().params.election_id;
+
+    // A declared length over the cap is refused before reading.
+    let url = raw_server(
+        "HTTP/1.1 200 OK\r\ncontent-length: 1099511627776\r\nconnection: close\r\n\r\n",
+        false,
+    )
+    .await;
+    let c = HubClient::new(&url, Duration::from_secs(10)).unwrap();
+    assert!(matches!(
+        c.census(&id).await,
+        Err(SdkError::ResponseTooLarge { limit }) if limit == MAX_BODY_BYTES
+    ));
+    // GET /log has its own, larger cap.
+    assert!(matches!(
+        c.log(&id).await,
+        Err(SdkError::ResponseTooLarge { limit }) if limit == MAX_LOG_BYTES
+    ));
+
+    // An undeclared, endless body stops at the cap.
+    let url = raw_server("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n", true).await;
+    let c = HubClient::new(&url, Duration::from_secs(30)).unwrap();
+    assert!(matches!(
+        c.census(&id).await,
+        Err(SdkError::ResponseTooLarge { limit }) if limit == MAX_BODY_BYTES
+    ));
+}
