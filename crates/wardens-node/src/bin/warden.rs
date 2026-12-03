@@ -1,5 +1,5 @@
 //! `warden keygen --data-dir DIR` prints the SLH-DSA public key (hex) for the hub registry.
-//! `warden run --data-dir DIR --hub URL --trusted FILE` runs the warden until Ctrl-C.
+//! `warden run --data-dir DIR --hub URL --trusted FILE` runs the warden until SIGINT or SIGTERM.
 #![forbid(unsafe_code)]
 use std::path::PathBuf;
 use std::time::Duration;
@@ -41,6 +41,28 @@ enum Cmd {
     },
 }
 
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -74,9 +96,8 @@ async fn main() -> anyhow::Result<()> {
             }
             let handle = run(config).await.context("starting warden")?;
             tracing::info!(warden_id = %hex32(&handle.warden_id), "warden running");
-            tokio::signal::ctrl_c()
-                .await
-                .context("waiting for Ctrl-C")?;
+            stop_signal().await;
+            tracing::info!("shutting down");
             handle.shutdown().await;
         }
     }

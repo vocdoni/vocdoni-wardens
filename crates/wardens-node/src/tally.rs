@@ -51,7 +51,8 @@ fn reopen_sum(
         .ok_or_else(|| NodeError::refused(ErrorCode::InvalidState, "seed already destroyed"))?;
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
-    let mut sums = vec![Fp::ZERO; usize::from(params.num_fields)];
+    // Zeroized on every exit: a sum over a strict prefix of `C` must not linger (D7.8).
+    let mut sums = zeroize::Zeroizing::new(vec![Fp::ZERO; usize::from(params.num_fields)]);
     for p in counted {
         let (n, pos) = (p.batch_no, p.position);
         let Some(bytes) = core.with_db(|c| store::package_bytes(c, eid, n, pos))? else {
@@ -62,7 +63,7 @@ fn reopen_sum(
         };
         accumulate(&mut sums, &shares);
     }
-    Ok(Some(sums))
+    Ok(Some(sums.to_vec()))
 }
 
 impl<A: HubApi> Node<A> {
