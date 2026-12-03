@@ -29,4 +29,5 @@ pub use credential::{
     CREDENTIAL_LEN, CREDENTIAL_TAG, Credential, CspPublicKey, CspSigningKey, DecodeError,
     IDENTITY_TAG, VerifyError, credential_digest,
 };
+pub use email::{CapturingSender, EmailOtp, EmailSender, OtpConfig};
 pub use issuer::{IssuanceStore, IssueError, Issuer, MemoryStore, StoreError};
