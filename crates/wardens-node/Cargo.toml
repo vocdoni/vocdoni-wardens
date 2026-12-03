@@ -1,0 +1,31 @@
+[package]
+name = "wardens-node"
+description = "Warden node of the masked Shamir wardens PoC: key ceremonies, custody, catch-up, tally"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Test-only hooks (crash points, seed capture, tampering). Never enabled in default builds.
+test-hooks = ["wardens-protocol/test-hooks"]
+
+[dependencies]
+wardens-protocol.workspace = true
+wardens-crypto.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+rand = { version = "0.10", default-features = false, features = ["chacha"] }

@@ -1,0 +1,33 @@
+[package]
+name = "wardens-hub"
+description = "Wardens hub of the masked Shamir wardens PoC: registry, HTTP API, warden sessions, batch log, tally"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Test-only hooks (crash points, seed capture, tampering). Never enabled in default builds.
+test-hooks = ["wardens-protocol/test-hooks"]
+
+[dependencies]
+wardens-protocol.workspace = true
+wardens-crypto.workspace = true
+tokio.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true
+reqwest.workspace = true
+rand = { version = "0.10", default-features = false, features = ["chacha"] }
