@@ -39,9 +39,10 @@ pub struct VerifiedOutcome {
 
 /// D7.7, pure:
 /// 1. key set (D5.5) -> genesis; 2. census against `census_root`; 3. log chain from genesis to
-///    `manifest_head` and `batch_count`; 4. frozen reports, and `X` = their union; 5. every
-///    partial and abstain verifies over `(manifest_head, exclusion_digest)`; 6. the tally
-///    recomputed from the partials equals the published result (or, for
+///    `manifest_head` and `batch_count`; 4. at least θ distinct valid frozen reports, and `X` =
+///    their union; 5. every partial and abstain verifies over `(manifest_head,
+///    exclusion_digest)`; 6. the tally recomputed from the partials equals the published result
+///    and no field exceeds `max_value` times the counted-set bound (or, for
 ///    `Failed(Inconsistent)`, the partials really are inconsistent and no result exists).
 pub fn verify_election_data(
     data: &ElectionData,
@@ -79,6 +80,13 @@ pub fn verify_election_data(
         if !seen.insert(r.index) {
             return Err(VerifyError::DuplicateReport(r.index));
         }
+    }
+    // The hub freezes `X` only with at least θ reports (D7.0); fewer means it skipped the rule.
+    if seen.len() < usize::from(params.theta) {
+        return Err(VerifyError::TooFewReports {
+            got: seen.len(),
+            theta: params.theta,
+        });
     }
     let set = data
         .exclusions
@@ -125,6 +133,7 @@ pub fn verify_election_data(
             {
                 return Err(VerifyError::ResultMismatch);
             }
+            check_tally_bound(params, &data.log, &computed.tally)?;
             Ok(outcome(computed.tally, computed.consistency))
         }
         ElectionState::Failed(FailReason::Inconsistent) => {
@@ -139,6 +148,30 @@ pub fn verify_election_data(
         }
         other => Err(VerifyError::NotVerifiable(other)),
     }
+}
+
+/// No ballot proof bounds a voter's values, so a modified client can push a field tally past
+/// what honest ballots allow. Each counted ballot adds at most `max_value` per field, and the
+/// counted set holds at most one package per census member and at most every logged package,
+/// so `tally[f] <= max_value * min(census_size, Σ K)`. The exact `|C|` would need every batch.
+fn check_tally_bound(
+    params: &ElectionParams,
+    log: &[LogEntryInfo],
+    tally: &[u64],
+) -> Result<(), VerifyError> {
+    let logged: u64 = log.iter().map(|e| u64::from(e.k)).sum();
+    let counted = logged.min(u64::from(params.census_size));
+    let bound = u128::from(params.max_value) * u128::from(counted);
+    for (field, &value) in tally.iter().enumerate() {
+        if u128::from(value) > bound {
+            return Err(VerifyError::TallyOutOfRange {
+                field,
+                value,
+                bound,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Fetches everything from the hub and runs [`verify_election_data`].

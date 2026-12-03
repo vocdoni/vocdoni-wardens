@@ -36,6 +36,14 @@ pub enum VerifyError {
     ManifestHeadMismatch,
     #[error("duplicate exclusion report from index {0}")]
     DuplicateReport(u8),
+    #[error("{got} frozen exclusion reports, theta is {theta}")]
+    TooFewReports { got: usize, theta: u8 },
+    #[error("tally of field {field} is {value}, above the bound {bound} honest ballots allow")]
+    TallyOutOfRange {
+        field: usize,
+        value: u64,
+        bound: u128,
+    },
     #[error("partial or abstain from index {0} is bound to other inputs")]
     InputsMismatch(u8),
     #[error("election is not in a verifiable terminal state: {0:?}")]
