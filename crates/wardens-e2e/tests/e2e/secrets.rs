@@ -10,25 +10,30 @@ use wardens_sdk::ElectionSpec;
 
 use crate::harness::*;
 
-/// Waits until warden `i`'s seed file for `eid` is gone, then checks the D8 state of its data
-/// dir: the election row is marked destroyed and the captured `ρ_i` appears in no file (DB,
+/// Waits until warden `i`'s seed file for `eid` is gone and its election row is marked destroyed,
+/// then checks that the captured `ρ_i` appears in no file (DB,
 /// `-wal`, `-shm`, `secrets/`, identity).
 async fn assert_destroyed(c: &Cluster, i: usize, eid: &ElectionId, rho: &[u8; 64]) {
     let seed = c.seed_path(i, eid);
-    wait_until("seed file removed", Duration::from_secs(60), || {
-        let gone = !seed.exists();
-        async move { gone.then_some(()) }
-    })
+    // The node unlinks the seed, then marks the row: wait for both.
+    wait_until(
+        "seed destroyed and recorded",
+        Duration::from_secs(60),
+        || {
+            // No row yet while the ceremony handler is still signing.
+            let destroyed: Option<i64> = c
+                .warden_db(i)
+                .query_row(
+                    "SELECT secrets_destroyed FROM elections WHERE election_id = ?1",
+                    [eid.as_slice()],
+                    |r| r.get(0),
+                )
+                .ok();
+            let done = !seed.exists() && destroyed == Some(1);
+            async move { done.then_some(()) }
+        },
+    )
     .await;
-    let destroyed: i64 = c
-        .warden_db(i)
-        .query_row(
-            "SELECT secrets_destroyed FROM elections WHERE election_id = ?1",
-            [eid.as_slice()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(destroyed, 1, "warden {i}: election not marked destroyed");
     let dir = c.warden_data_dir(i);
     let files = list_files(&dir);
     for name in ["warden.db", "warden.db-wal", "warden.db-shm"] {

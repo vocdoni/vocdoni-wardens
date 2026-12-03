@@ -36,7 +36,7 @@ async fn ac_e03_close_by_organizer_and_by_scheduler() {
     let voters: Vec<u32> = (0..12).collect();
     // A: closed by the organizer long before its end. B: closed by the scheduler at its end.
     let a = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 3, 600), &voters).await;
-    let b = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 3, 15), &voters).await;
+    let b = c.create(c.spec(&[1, 2, 3], 2, 2, 2, 3, 20), &voters).await;
     let votes_a: Vec<Vote> = voters
         .iter()
         .map(|n| (*n, vec![u64::from(n % 4), 1]))

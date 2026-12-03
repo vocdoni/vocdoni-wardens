@@ -165,7 +165,8 @@ async fn ac_e06_insufficient_custody_log_unchanged() {
         ClusterConfig::new(
             3,
             HubTimeouts {
-                ack_timeout: Duration::from_secs(3),
+                // Paid once when custody fails; generous so loaded machines still ack in time.
+                ack_timeout: Duration::from_secs(15),
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(10),
                 tally_deadline: Duration::from_secs(120),

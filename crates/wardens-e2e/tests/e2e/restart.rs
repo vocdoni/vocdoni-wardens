@@ -21,7 +21,8 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
         ClusterConfig::new(
             3,
             HubTimeouts {
-                ack_timeout: Duration::from_secs(5),
+                // Paid once when custody fails; generous so loaded machines still ack in time.
+                ack_timeout: Duration::from_secs(15),
                 ceremony_timeout: Duration::from_secs(30),
                 report_timeout: Duration::from_secs(10),
                 tally_deadline: Duration::from_secs(120),

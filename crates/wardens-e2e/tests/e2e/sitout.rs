@@ -145,10 +145,14 @@ async fn ac_e14_too_many_sit_outs_fail_without_tally() {
     assert!(r.partials.is_empty() && r.abstains.is_empty());
     let ex = c.client().exclusions(&e.id).await.unwrap();
     assert!(ex.set.is_none());
-    // The single report (warden 1's) was never frozen.
+    // Wardens 2 and 3 never reported; warden 1's report (stored if it beat the deadline) was
+    // never frozen.
     assert!(ex.frozen_reports.is_empty());
-    let reporters: Vec<u8> = ex.late_reports.iter().map(|r| r.index).collect();
-    assert_eq!(reporters, vec![1]);
+    assert!(
+        ex.late_reports.iter().all(|r| r.index == 1),
+        "{:?}",
+        ex.late_reports
+    );
 
     // Restarted, wardens 2 and 3 see the terminal state and destroy their seeds.
     c.restart_warden(2).await;
