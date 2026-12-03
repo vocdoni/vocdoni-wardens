@@ -33,6 +33,11 @@ pub trait HubApi: Send + Sync {
     ) -> impl Future<Output = Result<ExclusionsResponse, NodeError>> + Send;
 }
 
+/// Largest accepted `GET /log` response. The log carries every custody certificate (about
+/// 32 KB per batch at q = 4, 128 KB at q = 16), so it outgrows `MAX_BODY_BYTES` long before the
+/// spec limits are reached. 1 GiB is about 33,500 batches at q = 4 and 8,400 at q = 16.
+const MAX_LOG_BYTES: usize = 1 << 30;
+
 /// `reqwest` client against the hub's `/v1` API (postcard bodies).
 #[derive(Clone, Debug)]
 pub struct HttpHubApi {
@@ -54,6 +59,11 @@ impl HttpHubApi {
 
     /// GET `path`; the body is read up to `MAX_BODY_BYTES`. A non-2xx body is an `ApiError`.
     async fn get(&self, path: &str) -> Result<Vec<u8>, NodeError> {
+        self.get_limited(path, MAX_BODY_BYTES).await
+    }
+
+    /// GET `path` with an explicit response limit.
+    async fn get_limited(&self, path: &str, max: usize) -> Result<Vec<u8>, NodeError> {
         let mut resp = self
             .client
             .get(format!("{}{path}", self.base))
@@ -61,10 +71,7 @@ impl HttpHubApi {
             .await
             .map_err(|e| NodeError::Http(e.to_string()))?;
         let status = resp.status();
-        if resp
-            .content_length()
-            .is_some_and(|n| n > MAX_BODY_BYTES as u64)
-        {
+        if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(NodeError::Http("response body too large".into()));
         }
         let mut body = Vec::new();
@@ -73,7 +80,7 @@ impl HttpHubApi {
             .await
             .map_err(|e| NodeError::Http(e.to_string()))?
         {
-            if body.len() + chunk.len() > MAX_BODY_BYTES {
+            if body.len() + chunk.len() > max {
                 return Err(NodeError::Http("response body too large".into()));
             }
             body.extend_from_slice(&chunk);
@@ -97,7 +104,9 @@ impl HubApi for HttpHubApi {
     }
 
     async fn log(&self, id: &ElectionId) -> Result<LogResponse, NodeError> {
-        Ok(decode(&self.get(&routes::log(id)).await?)?)
+        Ok(decode(
+            &self.get_limited(&routes::log(id), MAX_LOG_BYTES).await?,
+        )?)
     }
 
     async fn batch(&self, id: &ElectionId, n: u32) -> Result<BatchResponse, NodeError> {
