@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use wardens_crypto::os_rng;
 use wardens_protocol::session::answer_challenge;
 use wardens_protocol::wire::{
-    ErrorCode, Frame, HubToWarden, MAX_BODY_BYTES, WardenToHub, decode, encode,
+    ErrorCode, Frame, HubToWarden, MAX_BODY_BYTES, WardenToHub, decode, encode, hex32,
 };
 use wardens_protocol::{ElectionId, WardenId};
 
@@ -35,6 +35,10 @@ use crate::{Node, blocking, election_of, identity, store};
 pub const INITIATED_BIT: u64 = 1 << 63;
 /// Largest accepted WebSocket message and frame.
 pub const MAX_WS_MESSAGE: usize = MAX_BODY_BYTES + (1 << 20);
+/// Jobs one election's queue holds. A push that finds it full is dropped with a warning (the
+/// hub re-sends, and reconciliation and catch-up recover): the session reader never blocks and
+/// a flooding hub cannot grow the warden's memory without bound.
+pub const ELECTION_QUEUE_CAPACITY: usize = 256;
 
 /// Id of the `counter`-th warden-initiated frame.
 pub fn initiated_id(counter: u64) -> u64 {
@@ -66,7 +70,7 @@ struct Shared<A: HubApi> {
     timeouts: NodeTimeouts,
     /// Graceful stop; `node.core.dead` is the hard stop (preflight F11).
     stop: watch::Sender<bool>,
-    queues: Mutex<HashMap<ElectionId, mpsc::UnboundedSender<Job>>>,
+    queues: Mutex<HashMap<ElectionId, mpsc::Sender<Job>>>,
     reconcile_queued: Mutex<HashSet<ElectionId>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     /// Sender of the live session, if any (warden-initiated frames).
@@ -102,13 +106,15 @@ impl<A: HubApi + 'static> Shared<A> {
         }
     }
 
-    fn enqueue(self: &Arc<Self>, eid: ElectionId, job: Job) {
+    /// Queues `job` on the election's worker without ever waiting; `false` if it was dropped
+    /// (halted, or the queue holds `ELECTION_QUEUE_CAPACITY` jobs).
+    fn enqueue(self: &Arc<Self>, eid: ElectionId, job: Job) -> bool {
         if self.is_halted() {
-            return;
+            return false;
         }
         let mut queues = lock(&self.queues);
         let tx = queues.entry(eid).or_insert_with(|| {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(ELECTION_QUEUE_CAPACITY);
             let handle = tokio::spawn(worker(self.clone(), eid, rx));
             let mut workers = lock(&self.workers);
             // Workers of released elections have returned: drop their handles.
@@ -117,7 +123,18 @@ impl<A: HubApi + 'static> Shared<A> {
             tx
         });
         // Sent under the `queues` lock: a worker releasing its queue relies on it.
-        let _ = tx.send(job);
+        match tx.try_send(job) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    election = %hex32(&eid),
+                    capacity = ELECTION_QUEUE_CAPACITY,
+                    "election queue full; push dropped (reconciliation recovers)"
+                );
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 
     /// Queues one reconciliation per non-terminal election (at most one pending each).
@@ -130,8 +147,10 @@ impl<A: HubApi + 'static> Shared<A> {
             }
         };
         for eid in ids {
-            if lock(&self.reconcile_queued).insert(eid) {
-                self.enqueue(eid, Job::Reconcile);
+            // A dropped job must not leave the marker behind, or the election would never be
+            // queued for reconciliation again.
+            if lock(&self.reconcile_queued).insert(eid) && !self.enqueue(eid, Job::Reconcile) {
+                lock(&self.reconcile_queued).remove(&eid);
             }
         }
     }
@@ -153,16 +172,18 @@ impl<A: HubApi + 'static> Shared<A> {
             return;
         }
         match election_of(&frame.msg) {
-            Some(eid) => self.enqueue(
-                eid,
-                Job::Push {
-                    msg: Box::new(frame.msg),
-                    reply: Reply::Socket {
-                        id: frame.id,
-                        out: out.clone(),
+            Some(eid) => {
+                self.enqueue(
+                    eid,
+                    Job::Push {
+                        msg: Box::new(frame.msg),
+                        reply: Reply::Socket {
+                            id: frame.id,
+                            out: out.clone(),
+                        },
                     },
-                },
-            ),
+                );
+            }
             None => {
                 let _ = out.send(Frame {
                     id: frame.id,
@@ -187,7 +208,7 @@ impl<A: HubApi + 'static> Shared<A> {
 async fn worker<A: HubApi + 'static>(
     sh: Arc<Shared<A>>,
     eid: ElectionId,
-    mut rx: mpsc::UnboundedReceiver<Job>,
+    mut rx: mpsc::Receiver<Job>,
 ) {
     loop {
         let job = tokio::select! {
@@ -511,6 +532,21 @@ impl WardenHandle {
     #[cfg(feature = "test-hooks")]
     pub fn election_queues(&self) -> usize {
         lock(&self.shared.queues).len()
+    }
+
+    /// Queues a push on its election's queue as the session reader does (never waits, the
+    /// reply is discarded); `false` if it was dropped. `None` for a push without an election.
+    #[cfg(feature = "test-hooks")]
+    pub fn enqueue_push_nowait(&self, msg: HubToWarden) -> Option<bool> {
+        let eid = election_of(&msg)?;
+        let (tx, _) = oneshot::channel();
+        Some(self.shared.enqueue(
+            eid,
+            Job::Push {
+                msg: Box::new(msg),
+                reply: Reply::Direct(tx),
+            },
+        ))
     }
 
     /// Runs `Node::handle_push` through the election's queue as if the hub had sent it.

@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use wardens_crypto::{Digest, os_rng};
 use wardens_protocol::batch::{CustodyAck, batch_digest, log_head_next, package_digests};
-use wardens_protocol::wire::{ErrorCode, WardenToHub, hex32};
+use wardens_protocol::wire::{ErrorCode, MAX_BATCH_PACKAGES, WardenToHub, hex32};
 use wardens_protocol::{ElectionId, VoterId};
 
 use crate::error::NodeError;
@@ -63,6 +63,12 @@ impl<A: HubApi> Node<A> {
             .ok()
             .filter(|k| *k >= 1)
             .ok_or_else(|| refused(ErrorCode::BadRequest, "empty batch"))?;
+        if k > MAX_BATCH_PACKAGES {
+            return Err(refused(
+                ErrorCode::BadRequest,
+                "batch has more than MAX_BATCH_PACKAGES packages",
+            ));
+        }
         // Preflight F13: without a genesis head, catch up first (it verifies the key set).
         let genesis = match row.genesis {
             Some(g) => g,

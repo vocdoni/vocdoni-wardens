@@ -1009,3 +1009,31 @@ async fn failed_election_insert_destroys_the_new_seed() {
     let seed = read_node_seed(&h.dir, &eid).unwrap();
     assert_eq!(key.g, seed_commit(&eid, 1, &KemSeed::from_bytes(&seed)));
 }
+
+/// Ruling S7: an offer with more than `MAX_BATCH_PACKAGES` packages is refused before anything
+/// is stored; exactly the bound is accepted.
+#[tokio::test]
+async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
+    use wardens_protocol::wire::MAX_BATCH_PACKAGES;
+    let mut h = Harness::new("custody_max_k", election(&[0, 1, 2], 2, 2, 1, 2, 64));
+    h.ready().await;
+    // Distinct junk packages: cheap, and `bad_transport` once opened.
+    let junk = |n: u32| (0..n).map(|i| i.to_le_bytes().to_vec()).collect::<Vec<_>>();
+    let r = h
+        .node
+        .handle_push(h.offer(0, h.head, &junk(MAX_BATCH_PACKAGES + 1)))
+        .await;
+    assert_eq!(err_code(r), ErrorCode::BadRequest);
+    assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+    let r = h
+        .node
+        .handle_push(h.offer(0, h.head, &junk(MAX_BATCH_PACKAGES)))
+        .await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    h.node.idle().await;
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages"),
+        i64::from(MAX_BATCH_PACKAGES)
+    );
+}
