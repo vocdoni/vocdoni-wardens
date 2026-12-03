@@ -37,6 +37,9 @@ pub const WARDEN_ID_BIT: u64 = 1 << 63;
 const FLUSH_ON_DEATH: std::time::Duration = std::time::Duration::from_secs(2);
 /// Outstanding push ids kept per session; the oldest are forgotten beyond this.
 const MAX_OUTSTANDING: usize = 4096;
+/// Largest accepted `SessionAuth` frame: a 32-byte key, a 7,856-byte signature and postcard
+/// framing. Anything larger is dropped before it is decoded.
+const MAX_AUTH_FRAME: usize = 16 * 1024;
 
 struct SessionEntry {
     conn_id: u64,
@@ -188,6 +191,9 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
     let Ok(Some(Ok(Message::Binary(bytes)))) = first else {
         return;
     };
+    if bytes.len() > MAX_AUTH_FRAME {
+        return;
+    }
     let Ok(Frame {
         msg: WardenToHub::SessionAuth { slh_pk, sig },
         ..
@@ -439,5 +445,27 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
             ),
         },
         WardenToHub::SessionAuth { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wardens_crypto::{WARDEN_PK_LEN, WARDEN_SIG_LEN, WardenSigningKey, os_rng};
+    use wardens_protocol::session::answer_challenge;
+
+    #[test]
+    fn real_session_auth_frame_fits_the_auth_limit() {
+        let sk = WardenSigningKey::generate(&mut os_rng());
+        let (slh_pk, sig) = answer_challenge(&[7u8; 32], &sk, &mut os_rng()).unwrap();
+        assert_eq!((slh_pk.len(), sig.len()), (WARDEN_PK_LEN, WARDEN_SIG_LEN));
+        let frame = Frame {
+            id: 0,
+            msg: WardenToHub::SessionAuth { slh_pk, sig },
+        };
+        let len = encode(&frame).unwrap().len();
+        // id, variant and two length prefixes add a handful of bytes to 32 + 7,856.
+        assert!(len < WARDEN_PK_LEN + WARDEN_SIG_LEN + 16, "{len}");
+        assert!(len <= MAX_AUTH_FRAME / 2, "{len}");
     }
 }

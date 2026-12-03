@@ -10,6 +10,7 @@ use tokio_tungstenite::tungstenite::Message;
 use wardens_crypto::os_rng;
 use wardens_protocol::session::answer_challenge;
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally::PartialResult;
 use wardens_protocol::wire::{
     CreateElectionResponse, Frame, HubToWarden, WardenToHub, WardensResponse, decode, encode,
     routes,
@@ -110,6 +111,52 @@ async fn session_unregistered_key_is_closed_without_data() {
         .await
         .unwrap();
     assert_closed_without_data(&mut ws).await;
+    hub.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_oversized_first_frame_is_closed_without_data() {
+    let dir = tmpdir("session_oversized");
+    let hub = start_hub(hub_config(&dir, 2)).await;
+    let (mut ws, _) = raw_connect(hub.addr).await;
+    // A 1 MiB unauthenticated frame whose one-byte varint sums would decode to 8 MB of heap:
+    // it is dropped by size, before any decoding.
+    let f = Frame {
+        id: 0,
+        msg: WardenToHub::PartialResult(PartialResult {
+            election_id: [1u8; 32],
+            index: 1,
+            manifest_head: [2u8; 32],
+            exclusion_digest: [3u8; 32],
+            sums: vec![0u64; 1_000_000],
+            sig: Vec::new(),
+        }),
+    };
+    let bytes = encode(&f).unwrap();
+    assert!(bytes.len() > 1_000_000);
+    ws.send(Message::Binary(bytes.into())).await.unwrap();
+    assert_closed_without_data(&mut ws).await;
+    // The hub still accepts a legitimate session afterwards.
+    let (mut ws, challenge) = raw_connect(hub.addr).await;
+    let (pk, sig) = tokio::task::spawn_blocking(move || sign_challenge(0, challenge))
+        .await
+        .unwrap();
+    send_auth(&mut ws, pk, sig).await;
+    let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Binary(b) = m else {
+        panic!("expected SessionAccepted")
+    };
+    assert_eq!(
+        decode::<Frame<HubToWarden>>(&b).unwrap(),
+        Frame {
+            id: 0,
+            msg: HubToWarden::SessionAccepted { warden_id: wid(0) }
+        }
+    );
     hub.kill().await;
 }
 
