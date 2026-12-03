@@ -1,0 +1,181 @@
+//! Collected measurements, percentiles, DB sizes and the `open_share` micro-benchmark.
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use rand::RngExt;
+use wardens_crypto::{KemDecapsKey, KemSeed, os_rng};
+use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::package::{build_package, open_share, parse_package};
+use wardens_protocol::params::{ElectionParams, PARAMS_VERSION};
+
+/// Nearest-rank percentile (`p` in 0..=100) of `samples`; 0.0 for an empty slice.
+pub fn percentile(samples: &[f64], p: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut v = samples.to_vec();
+    v.sort_by(f64::total_cmp);
+    let rank = ((p / 100.0) * v.len() as f64).ceil() as usize;
+    v.get(rank.clamp(1, v.len()) - 1).copied().unwrap_or(0.0)
+}
+
+/// Warden open time per package, with the source of the number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenTime {
+    pub label: String,
+    pub packages: u64,
+    pub mean_us: f64,
+    /// Only the micro-benchmark has per-package samples.
+    pub p50_us: Option<f64>,
+    pub p95_us: Option<f64>,
+}
+
+/// On-disk size in bytes of one component's files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbSize {
+    pub name: String,
+    pub db: u64,
+    pub wal: u64,
+    pub shm: u64,
+    pub secrets: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Metrics {
+    pub package_bytes: usize,
+    pub envelope_bytes: usize,
+    pub build_ms: Vec<f64>,
+    pub open_nodes: Option<OpenTime>,
+    pub open_bench: Option<OpenTime>,
+    pub ack_ms: Vec<f64>,
+    pub ballots: usize,
+    pub submit_secs: f64,
+    pub tally_secs: f64,
+    pub db_before_close: Vec<DbSize>,
+    pub db_final: Vec<DbSize>,
+}
+
+impl Metrics {
+    /// Ballots per second over the submission phase (HTTP submit to certificate, build excluded).
+    pub fn throughput(&self) -> f64 {
+        if self.submit_secs > 0.0 {
+            self.ballots as f64 / self.submit_secs
+        } else {
+            0.0
+        }
+    }
+}
+
+fn file_len(p: &Path) -> Result<u64> {
+    Ok(std::fs::metadata(p)?.len())
+}
+
+fn tree_len(p: &Path) -> Result<u64> {
+    let mut total = 0;
+    for entry in std::fs::read_dir(p)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        total += if meta.is_dir() {
+            tree_len(&entry.path())?
+        } else {
+            meta.len()
+        };
+    }
+    Ok(total)
+}
+
+/// Sums `*.db`, `*-wal`, `*-shm` files in `dir` and everything under `dir/secrets`.
+pub fn db_size(name: &str, dir: &Path) -> Result<DbSize> {
+    let mut s = DbSize {
+        name: name.to_string(),
+        db: 0,
+        wal: 0,
+        shm: 0,
+        secrets: 0,
+    };
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if file == "secrets" && entry.metadata()?.is_dir() {
+            s.secrets = tree_len(&path)?;
+        } else if file.ends_with("-wal") {
+            s.wal += file_len(&path)?;
+        } else if file.ends_with("-shm") {
+            s.shm += file_len(&path)?;
+        } else if file.ends_with(".db") {
+            s.db += file_len(&path)?;
+        }
+    }
+    Ok(s)
+}
+
+/// Local `open_share` micro-benchmark: builds `n` packages for a throw-away key set of the same
+/// shape and times `open_share` for warden index 1 on each. Not a measurement of a running warden.
+pub fn open_share_bench(nu: u8, theta: u8, nf: u8, max_value: u64, n: usize) -> Result<OpenTime> {
+    let mut rng = os_rng();
+    let dks: Vec<KemDecapsKey> = (0..nu)
+        .map(|_| KemDecapsKey::from_seed(&KemSeed::generate(&mut rng)))
+        .collect();
+    let params = ElectionParams {
+        version: PARAMS_VERSION,
+        election_id: [1; 32],
+        organizer_nonce: [2; 32],
+        nu,
+        theta,
+        quorum_q: theta,
+        num_fields: nf,
+        max_value,
+        start: 0,
+        end: 1,
+        flags: 0,
+        organizer_pk: Vec::new(),
+        census_root: [0; 32],
+        census_size: 1,
+        committee: (0..nu).map(|i| [i; 32]).collect(),
+    };
+    let keys = VerifiedKeySet {
+        params: params.clone(),
+        params_digest: [0; 32],
+        key_set_digest: [0; 32],
+        genesis: [0; 32],
+        eks: dks.iter().map(KemDecapsKey::encaps_key).collect(),
+    };
+    let dk = dks.first().context("nu is zero")?;
+    let mut samples = Vec::with_capacity(n);
+    for _ in 0..n {
+        let votes: Vec<u64> = (0..nf).map(|_| rng.random_range(0..=max_value)).collect();
+        let bytes = build_package(&keys, &[3; 32], &votes, &mut rng)?;
+        let pkg = parse_package(&params, &bytes)?;
+        let t = Instant::now();
+        let opened = open_share(&params, 1, dk, &pkg)?;
+        samples.push(t.elapsed().as_secs_f64() * 1e6);
+        drop(opened);
+    }
+    let mean = samples.iter().sum::<f64>() / samples.len().max(1) as f64;
+    Ok(OpenTime {
+        label: format!("local open_share micro-benchmark, {n} packages"),
+        packages: n as u64,
+        mean_us: mean,
+        p50_us: Some(percentile(&samples, 50.0)),
+        p95_us: Some(percentile(&samples, 95.0)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentiles_are_correct() {
+        let v: Vec<f64> = (1..=100).rev().map(f64::from).collect();
+        assert_eq!(percentile(&v, 50.0), 50.0);
+        assert_eq!(percentile(&v, 95.0), 95.0);
+        assert_eq!(percentile(&v, 100.0), 100.0);
+        assert_eq!(percentile(&v, 0.0), 1.0);
+        assert_eq!(percentile(&[4.0, 1.0, 3.0, 2.0], 50.0), 2.0);
+        assert_eq!(percentile(&[7.0], 95.0), 7.0);
+        assert_eq!(percentile(&[], 50.0), 0.0);
+    }
+}
