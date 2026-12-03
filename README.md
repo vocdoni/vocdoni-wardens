@@ -300,3 +300,29 @@ cargo fmt --check
 The end-to-end tests in `wardens-e2e` start real hubs and wardens, so the full test run takes
 several minutes. `cargo test -p wardens-sim` runs only the simulator's three unit tests. CI runs
 the same checks, plus a release build and a simulator smoke run.
+
+## Relation to DAVINCI
+
+The crates are independent of any voting protocol, but they were built with one use in mind:
+[DAVINCI v3-PQ](https://spec.davinci.vote/v3-pq/), Vocdoni's post-quantum voting protocol, where
+masked Shamir shares replace threshold ElGamal for ballot secrecy and warden custody replaces
+Ethereum blobs for data availability.
+
+The table maps each piece of this repository to its counterpart in DAVINCI v3-PQ. It comes from
+section D10 of the design. "Proposal" is Vocdoni's warden-custody data-availability proposal for
+DAVINCI, and "the paper" is the masked Shamir shares paper this design follows; neither is
+published in this repository.
+
+| PoC | DAVINCI v3-PQ |
+|---|---|
+| CanonicalPackage v1 (with `voter_id`, 32-byte nonce) | v3 §5.1 CanonicalPackage (voteID, pkgCommit); the port maps `voter_id` to the slot / PQ key binding |
+| `pkgDigest = H("pkg-digest", ...)` (derive_key context) | v3 §5.1 unkeyed `Blake3(CanonicalPackage)`; the port switches to v3's |
+| `D_b`, `CustodyAck` (binds `batch_no`, `prev_head`), `CustodyCertificate` | proposal §4.3 (digest, ack) and §4.4 (acks verified in the ZisK batch guest; `D_b` in public outputs) |
+| Hub batch log + `log_head` | L1 `ProcessRegistry` state roots + `archiveAcc` |
+| Hub catch-up | warden peers / archives authenticated against `D_b` |
+| Revotes, last package wins, public `voter_id` | not in the paper (its board takes one ballot per voter); v3 §5.3 / §9.2 with hidden writes and θ-gated write logs |
+| `select_counted` + exclusion set from honest reports | v3 §9.2 / §10.1 with complaint proofs |
+| Raw partial sums, no zero-blinding | v3 §10.3 zero-blinding, mandatory once `voter_id` is hidden |
+| Sit-out rule | v3 §9.2 "complains in time or sits out" |
+| `BallotValidator` (no proof) | v3 §6 ballot STARK, or the light-validity / VOLE alternatives |
+| Per-election KEM keys, crypto-shredded seed | v3 §4 per-epoch registered keys (to be reconciled in v3) |
