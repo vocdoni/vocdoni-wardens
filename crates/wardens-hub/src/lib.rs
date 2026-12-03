@@ -196,7 +196,7 @@ impl AppState {
 }
 
 /// Binds `config.listen` (port 0 allowed), opens/migrates the DB, resumes every non-terminal
-/// election (spawns its worker, re-runs the tick at once), starts the scheduler.
+/// election (spawns its worker, re-runs the tick at once), then serves and starts the scheduler.
 pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     std::fs::create_dir_all(&config.data_dir)?;
     let registry = Registry::new(&config.wardens)?;
@@ -237,6 +237,18 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         #[cfg(feature = "test-hooks")]
         crashed: watch::channel(false).0,
     }));
+    // Register every recovered worker before the server accepts a session: a warden that
+    // connects is then announced to its elections (`notify_connected`), so a `KeyCeremony`
+    // election resends its key request instead of waiting for a reconnect.
+    #[cfg(feature = "test-hooks")]
+    if let Some(d) = app.config.recovery_delay {
+        tokio::time::sleep(d).await;
+    }
+    let eids = app.db.read(store::non_terminal_elections).await?;
+    for eid in eids {
+        let h = spawn_worker(app.clone(), eid);
+        let _ = h.cmds.send(ElectionCmd::Tick);
+    }
     let router = api::router(app.clone());
     let signal_app = app.clone();
     let serve = tokio::spawn(async move {
@@ -247,11 +259,6 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             tracing::error!(error = %e, "http server failed");
         }
     });
-    let eids = app.db.read(store::non_terminal_elections).await?;
-    for eid in eids {
-        let h = spawn_worker(app.clone(), eid);
-        let _ = h.cmds.send(ElectionCmd::Tick);
-    }
     let scheduler = tokio::spawn(scheduler::run(app.clone()));
     tracing::info!(%addr, "hub listening");
     Ok(HubHandle {
