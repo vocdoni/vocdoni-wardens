@@ -308,6 +308,42 @@ async fn terminal_election_releases_its_queue_and_a_later_push_is_still_handled(
     handle.kill().await;
 }
 
+/// Ruling S7: a full election queue drops the incoming push without waiting (the session
+/// reader never blocks) and memory stays bounded; once drained, pushes are handled again.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn full_election_queue_drops_pushes_without_blocking() {
+    use wardens_node::session::ELECTION_QUEUE_CAPACITY;
+    let url = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let handle = run(config("session_queue_full", url)).await.unwrap();
+    let push = |n: u32| HubToWarden::BatchCommitted {
+        election_id: [0xEF; 32],
+        batch_no: n,
+        d_b: [0; 32],
+        log_head: [0; 32],
+    };
+    // No await in between: the worker cannot run, so the queue fills up and stays full.
+    let accepted = (0..ELECTION_QUEUE_CAPACITY as u32 + 50)
+        .filter(|&n| handle.enqueue_push_nowait(push(n)) == Some(true))
+        .count();
+    assert_eq!(accepted, ELECTION_QUEUE_CAPACITY);
+    // The worker drains the queue and releases it (unknown election), then a push for the
+    // same election is handled again.
+    wait_queues(&handle, 0).await;
+    let r = timeout(WAIT, handle.inject_push(push(0))).await.unwrap();
+    assert!(matches!(
+        r,
+        Some(WardenToHub::Error {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+    handle.kill().await;
+}
+
 // ---------------------------------------------------------------- HTTP client
 
 /// Serves each request with `route(path) -> (status, body)` and closes the connection.

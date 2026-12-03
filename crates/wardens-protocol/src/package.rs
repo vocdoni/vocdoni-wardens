@@ -5,7 +5,8 @@ use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use wardens_crypto::{
-    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, SharedKey, UserSigningKey, h, mask_stream, share,
+    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, SharedKey, UserSigningKey, h, h_secret,
+    mask_stream, share,
 };
 use zeroize::Zeroizing;
 
@@ -105,7 +106,7 @@ pub fn share_commit(
         w.extend_from_slice(&s.to_le_bytes());
     }
     w.extend_from_slice(key.as_bytes());
-    h(ht::SHARE_COMMIT, &[&w])
+    h_secret(ht::SHARE_COMMIT, &[&w])
 }
 
 /// Strict parse: exact length, version 1, the election's id, canonical field elements.

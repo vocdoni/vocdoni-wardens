@@ -33,7 +33,7 @@ fn status_counts(h: &Harness) -> (i64, i64, i64) {
 
 /// Shares and K_i the node recovers for `pkg` (computed here from its seed file).
 fn node_secrets_for(params: &ElectionParams, seed: &[u8; 64], pkg: &[u8]) -> (Vec<u8>, [u8; 32]) {
-    let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(*seed));
+    let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(seed));
     let p = parse_package(params, pkg).unwrap();
     let k = dk.decaps(&p.cts[0]);
     let shares = wardens_protocol::package::open_share(params, 1, &dk, &p).unwrap();
@@ -53,7 +53,7 @@ async fn ceremony_writes_seed_before_reply_and_is_idempotent() {
     let path = seed_path(&h.dir, &eid);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    let seed = KemSeed::from_bytes(read_node_seed(&h.dir, &eid).unwrap());
+    let seed = KemSeed::from_bytes(&read_node_seed(&h.dir, &eid).unwrap());
     assert_eq!(key.index, 1);
     assert_eq!(key.g, seed_commit(&eid, 1, &seed));
     assert_eq!(
@@ -686,7 +686,7 @@ async fn orphan_seed_without_election_row_is_destroyed_at_startup() {
     assert_ne!(&fresh, orphan.as_bytes());
     assert_eq!(
         key.g,
-        seed_commit(&e2.eid(), 1, &KemSeed::from_bytes(fresh))
+        seed_commit(&e2.eid(), 1, &KemSeed::from_bytes(&fresh))
     );
 }
 
@@ -931,7 +931,7 @@ mod hooks {
         };
         p.verify(&h.e.params, &trusted_all()).unwrap();
         let seed = read_node_seed(&h.dir, &h.e.eid()).unwrap();
-        let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(seed));
+        let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(&seed));
         let mut honest = vec![Fp::ZERO; 2];
         for b in &batch {
             let pkg = parse_package(&h.e.params, b).unwrap();
@@ -941,4 +941,166 @@ mod hooks {
         assert_eq!(p.sums[0], (honest[0] + Fp::from(1u8)).value());
         assert_eq!(p.sums[1], honest[1].value());
     }
+}
+
+/// Ruling S5: a seed file that no longer opens the published commitment `g_i` (replaced or
+/// zeroed) is refused. No package is marked `bad_transport` and TallyStart answers an error
+/// instead of a report; with the right seed back, the same election tallies normally.
+#[tokio::test]
+async fn replaced_seed_is_refused_and_never_marks_packages_bad() {
+    let forged = *KemSeed::generate(&mut rng(61)).as_bytes();
+    for (name, seed_no, bytes) in [
+        ("seed_replaced", 60, forged),
+        ("seed_zeroed", 62, [0u8; 64]),
+    ] {
+        let mut h = Harness::new(name, election(&[0, 1, 2], 2, 2, 1, 3, seed_no));
+        h.ready().await;
+        let eid = h.e.eid();
+        let original = read_node_seed(&h.dir, &eid).unwrap();
+        std::fs::write(seed_path(&h.dir, &eid), bytes).unwrap();
+        let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
+        h.commit(batch).await;
+        h.node.idle().await;
+        assert_eq!(status_counts(&h), (0, 0, 2), "{name}: nothing opened");
+
+        let m = h.manifest();
+        h.hub.with(|s| {
+            s.manifest = Some(m.clone());
+            s.info.as_mut().unwrap().state = ElectionState::Closing;
+        });
+        let r = h
+            .node
+            .handle_push(HubToWarden::TallyStart { manifest: m })
+            .await;
+        assert_eq!(err_code(r), ErrorCode::Internal, "{name}");
+        assert_eq!(status_counts(&h), (0, 0, 2), "{name}: still nothing bad");
+        assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
+
+        std::fs::write(seed_path(&h.dir, &eid), original).unwrap();
+        let report = h.tally_start().await;
+        assert!(report.bad.is_empty(), "{name}");
+        assert_eq!(status_counts(&h), (2, 0, 0), "{name}");
+    }
+}
+
+/// Ruling S6: if storing the election fails after the seed was written, the seed is destroyed
+/// (no key was sent); a later request starts over with a fresh seed.
+#[tokio::test]
+async fn failed_election_insert_destroys_the_new_seed() {
+    let h = Harness::new("insert_fails", election(&[0, 1, 2], 2, 2, 1, 2, 63));
+    let eid = h.e.eid();
+    h.db()
+        .execute_batch(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON elections
+             BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;",
+        )
+        .unwrap();
+    let r = h.node.handle_push(h.e.ceremony_request()).await;
+    assert_eq!(err_code(r), ErrorCode::Internal);
+    assert!(!seed_path(&h.dir, &eid).exists(), "seed destroyed");
+    assert_eq!(std::fs::read_dir(h.dir.join("secrets")).unwrap().count(), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
+
+    h.db().execute_batch("DROP TRIGGER fail_insert").unwrap();
+    let Some(WardenToHub::ElectionKey(key)) = h.node.handle_push(h.e.ceremony_request()).await
+    else {
+        panic!("expected ElectionKey");
+    };
+    let seed = read_node_seed(&h.dir, &eid).unwrap();
+    assert_eq!(key.g, seed_commit(&eid, 1, &KemSeed::from_bytes(&seed)));
+}
+
+/// Ruling S7: an offer with more than `MAX_BATCH_PACKAGES` packages is refused before anything
+/// is stored; exactly the bound is accepted.
+#[tokio::test]
+async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
+    use wardens_protocol::wire::MAX_BATCH_PACKAGES;
+    let mut h = Harness::new("custody_max_k", election(&[0, 1, 2], 2, 2, 1, 2, 64));
+    h.ready().await;
+    // Distinct junk packages: cheap, and `bad_transport` once opened.
+    let junk = |n: u32| (0..n).map(|i| i.to_le_bytes().to_vec()).collect::<Vec<_>>();
+    let r = h
+        .node
+        .handle_push(h.offer(0, h.head, &junk(MAX_BATCH_PACKAGES + 1)))
+        .await;
+    assert_eq!(err_code(r), ErrorCode::BadRequest);
+    assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+    let r = h
+        .node
+        .handle_push(h.offer(0, h.head, &junk(MAX_BATCH_PACKAGES)))
+        .await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    h.node.idle().await;
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages"),
+        i64::from(MAX_BATCH_PACKAGES)
+    );
+}
+
+/// Ruling S8: reconciliation while the hub is at the local `(count, head)` fetches no log.
+#[tokio::test]
+async fn idle_reconciliation_fetches_no_log() {
+    let mut h = Harness::new("catch_up_idle", election(&[0, 1, 2], 2, 2, 1, 3, 65));
+    h.ready().await;
+    // Empty log, then one committed batch.
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert_eq!(h.hub.with(|s| s.log_calls), 0);
+    let b0 = vec![h.ballot(0, &[1])];
+    h.commit(b0).await;
+    h.node.idle().await;
+    for _ in 0..3 {
+        assert!(h.node.reconcile_all().await.is_empty());
+    }
+    assert_eq!(h.hub.with(|s| (s.log_calls, s.batch_calls.len())), (0, 0));
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        1
+    );
+}
+
+/// Ruling S8: a warden one batch behind fetches and verifies only that batch, chained from
+/// its local head; an entry that does not chain from the local head is refused.
+#[tokio::test]
+async fn catch_up_one_batch_behind_verifies_only_the_new_batch() {
+    let mut h = Harness::new("catch_up_incremental", election(&[0, 1, 2], 2, 2, 1, 4, 66));
+    h.ready().await;
+    let genesis = h.head;
+    let b0 = vec![h.ballot(0, &[1])];
+    h.commit(b0).await;
+    // Batch 1 was committed by wardens 2 and 3 while the node was away.
+    let b1 = vec![h.ballot(1, &[2]), h.ballot(2, &[0])];
+    h.hub_commit(b1, vec![], &[2, 3]);
+    // Entry 0 is the node's own verified log (same D_b and head): its certificate is not
+    // re-verified, so a forged ack on it is not even looked at.
+    h.hub.with(|s| {
+        s.log[0].cert.acks.truncate(1);
+        s.log_calls = 0;
+        s.batch_calls.clear();
+    });
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert_eq!(
+        h.hub.with(|s| (s.log_calls, s.batch_calls.clone())),
+        (1, vec![1])
+    );
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        2
+    );
+    h.node.idle().await;
+    assert_eq!(status_counts(&h), (3, 0, 0));
+
+    // Batch 2 whose entry does not chain from the local head: refused, nothing fetched.
+    let b2 = vec![h.ballot(3, &[1])];
+    h.hub_commit(b2, vec![], &[2, 3]);
+    h.hub.with(|s| {
+        s.log[2].prev_head = genesis;
+        s.batch_calls.clear();
+    });
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert!(h.hub.with(|s| s.batch_calls.is_empty()));
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        2
+    );
 }

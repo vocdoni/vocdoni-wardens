@@ -19,6 +19,9 @@ use crate::{Digest, ElectionId, VoterId, WardenId};
 /// Maximum HTTP request body and WebSocket message (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_BATCH: u32 = 512;
+/// Hard upper bound on the packages of one batch (`K`), whatever a hub's configured
+/// `max_batch`: a warden refuses a `CustodyOffer` with more before storing anything.
+pub const MAX_BATCH_PACKAGES: u32 = 4096;
 pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 4;
 pub const CONTENT_TYPE: &str = "application/octet-stream";
 

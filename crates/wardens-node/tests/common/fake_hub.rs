@@ -19,6 +19,8 @@ pub struct State {
     pub set: Option<ExclusionSet>,
     pub unreachable: bool,
     pub log_calls: usize,
+    /// Batch numbers requested with `GET /batches/{n}`, in order.
+    pub batch_calls: Vec<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -68,6 +70,7 @@ impl HubApi for FakeHub {
     async fn batch(&self, id: &ElectionId, n: u32) -> Result<BatchResponse, NodeError> {
         self.check(id)?;
         self.with(|s| {
+            s.batch_calls.push(n);
             let i = n as usize;
             match (s.log.get(i), s.batches.get(i)) {
                 (Some(e), Some(p)) => Ok(BatchResponse {

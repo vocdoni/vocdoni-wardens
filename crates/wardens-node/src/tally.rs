@@ -8,17 +8,17 @@ use std::time::Instant;
 
 use wardens_crypto::{Digest, Fp, KemDecapsKey, os_rng};
 use wardens_protocol::ElectionId;
-use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
     accumulate, select_counted,
 };
 use wardens_protocol::wire::{ErrorCode, WardenToHub, decode, encode, hex32};
+use zeroize::Zeroizing;
 
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
-use crate::store::{self, Binding, OutputKind, Status, StoreError};
+use crate::store::{self, Binding, ElectionRow, OutputKind, Status, StoreError};
 use crate::{Core, Node, Outcome, blocking, open_one};
 
 fn conflicting(detail: &str) -> NodeError {
@@ -38,21 +38,20 @@ fn publish(
 
 /// Re-opens every counted package (D8: shares are recomputed, never stored) and sums the
 /// shares. `None` if a package is missing or no longer opens: the caller then abstains.
+/// The sums stay in zeroizing memory until the caller drops them.
 fn reopen_sum(
     core: &Core,
-    eid: &ElectionId,
-    params: &ElectionParams,
-    index: u8,
+    row: &ElectionRow,
     counted: &[LoggedPackage],
-) -> Result<Option<Vec<Fp>>, NodeError> {
+) -> Result<Option<Zeroizing<Vec<Fp>>>, NodeError> {
+    let (eid, params, index) = (&row.election_id, &row.params, row.my_index);
     let seed = core
-        .secrets
-        .read_seed(eid)?
+        .load_seed(row)?
         .ok_or_else(|| NodeError::refused(ErrorCode::InvalidState, "seed already destroyed"))?;
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
     // Zeroized on every exit: a sum over a strict prefix of `C` must not linger (D7.8).
-    let mut sums = zeroize::Zeroizing::new(vec![Fp::ZERO; usize::from(params.num_fields)]);
+    let mut sums = Zeroizing::new(vec![Fp::ZERO; usize::from(params.num_fields)]);
     for p in counted {
         let (n, pos) = (p.batch_no, p.position);
         let Some(bytes) = core.with_db(|c| store::package_bytes(c, eid, n, pos))? else {
@@ -63,7 +62,7 @@ fn reopen_sum(
         };
         accumulate(&mut sums, &shares);
     }
-    Ok(Some(sums.to_vec()))
+    Ok(Some(sums))
 }
 
 impl<A: HubApi> Node<A> {
@@ -212,7 +211,6 @@ impl<A: HubApi> Node<A> {
         self.open_all(eid).await?;
 
         let core = self.core.clone();
-        let params = row.params.clone();
         let index = row.my_index;
         let bytes = blocking(move || {
             let t = Instant::now();
@@ -229,7 +227,7 @@ impl<A: HubApi> Node<A> {
                 .iter()
                 .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
             let sums = if all_ok {
-                let sums = reopen_sum(&core, &eid, &params, index, &counted)?;
+                let sums = reopen_sum(&core, &row, &counted)?;
                 if sums.is_none() {
                     tracing::error!(election = %hex32(&eid), "a counted ok package no longer opens; abstaining");
                 }

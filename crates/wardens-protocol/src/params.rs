@@ -13,6 +13,9 @@ pub const PARAMS_VERSION: u8 = 1;
 pub const MAX_NU: u8 = 16;
 pub const MAX_FIELDS: u8 = 16;
 pub const MAX_CENSUS: u32 = 1_000_000;
+/// Longest voting window `end - start`, in seconds (366 days). Bounds `end` so it always fits
+/// the stores' signed 64-bit columns and cannot defer the 24 h destruction fallback forever.
+pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
 pub const FLAG_ALLOW_THETA_ONE: u8 = 0x01;
 const KNOWN_FLAGS: u8 = FLAG_ALLOW_THETA_ONE;
 
@@ -235,6 +238,9 @@ impl ElectionParams {
         }
         if self.start >= self.end {
             return Err(ParamsError::Window);
+        }
+        if self.end - self.start > MAX_ELECTION_DURATION || self.end > i64::MAX as u64 {
+            return Err(ParamsError::Duration);
         }
         if let Some(t) = now
             && self.end <= t

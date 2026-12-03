@@ -4,7 +4,7 @@
 use ml_dsa::{EncodedVerifyingKey, MlDsa65};
 use rand_core::CryptoRng;
 use slh_dsa::Sha2_128s;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::CryptoError;
 use crate::hash::DOMAIN_PREFIX;
@@ -52,8 +52,12 @@ impl WardenSigningKey {
             .map_err(|_| CryptoError::InvalidPublicKey)
     }
 
+    /// The 64-byte encoding; the intermediate stack array is wiped before returning.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(self.0.to_vec())
+        let mut arr = self.0.to_bytes();
+        let out = Zeroizing::new(arr.as_slice().to_vec());
+        arr.as_mut_slice().zeroize();
+        out
     }
 
     pub fn public_key(&self) -> WardenPublicKey {
@@ -71,7 +75,8 @@ impl WardenSigningKey {
     ) -> Result<Vec<u8>, CryptoError> {
         let mut opt_rand = [0u8; SLH_N];
         rng.fill_bytes(&mut opt_rand);
-        let m = signing_message(tag, body);
+        // A copy of `body`, which may be non-public (partial sums): wiped after signing.
+        let m = Zeroizing::new(signing_message(tag, body));
         self.0
             .try_sign_with_context(&m, &[], Some(&opt_rand))
             .map(|s| s.to_vec())

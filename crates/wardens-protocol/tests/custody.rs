@@ -232,3 +232,42 @@ fn log_verification_detects_chain_breaks_and_foreign_certs() {
         genesis
     );
 }
+
+#[test]
+fn log_suffix_verification_chains_from_the_given_head() {
+    let mut f = fixture(3, 2, 2, 1, 3, 26);
+    let genesis = f.verified.genesis;
+    let b0 = make_batch(&mut f, 0, genesis, &[1, 2]);
+    let b1 = make_batch(&mut f, 1, b0.entry.log_head, &[2, 3]);
+    let head0 = b0.entry.log_head;
+    let suffix = std::slice::from_ref(&b1.entry);
+    assert_eq!(
+        verify_log_from(&f.params, &f.trusted, 1, &head0, suffix).unwrap(),
+        b1.entry.log_head
+    );
+    assert_eq!(
+        verify_log_from(&f.params, &f.trusted, 1, &head0, &[]).unwrap(),
+        head0
+    );
+    // Wrong start position, wrong start head, broken chain, bad certificate: all refused.
+    assert_eq!(
+        verify_log_from(&f.params, &f.trusted, 2, &head0, suffix),
+        Err(CustodyError::LogPosition(1))
+    );
+    assert_eq!(
+        verify_log_from(&f.params, &f.trusted, 1, &genesis, suffix),
+        Err(CustodyError::HeadChain(1))
+    );
+    let mut broken = b1.entry.clone();
+    broken.log_head[0] ^= 1;
+    assert_eq!(
+        verify_log_from(&f.params, &f.trusted, 1, &head0, &[broken]),
+        Err(CustodyError::HeadChain(1))
+    );
+    let mut forged = b1.entry.clone();
+    forged.cert.acks.truncate(1);
+    assert!(matches!(
+        verify_log_from(&f.params, &f.trusted, 1, &head0, &[forged]),
+        Err(CustodyError::InsufficientQuorum { .. })
+    ));
+}

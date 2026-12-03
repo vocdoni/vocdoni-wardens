@@ -209,9 +209,24 @@ pub fn verify_log(
     genesis: &Digest,
     entries: &[LogEntryInfo],
 ) -> Result<Digest, CustodyError> {
-    let mut head = *genesis;
-    for (n, e) in entries.iter().enumerate() {
-        let n = u32::try_from(n).map_err(|_| CustodyError::LogPosition(u32::MAX))?;
+    verify_log_from(params, trusted, 0, genesis, entries)
+}
+
+/// [`verify_log`] for the suffix of a log that starts at position `first`, chained from `head`
+/// (the already verified head after `first` entries). Returns the final head.
+pub fn verify_log_from(
+    params: &ElectionParams,
+    trusted: &TrustedWardens,
+    first: u32,
+    head: &Digest,
+    entries: &[LogEntryInfo],
+) -> Result<Digest, CustodyError> {
+    let mut head = *head;
+    for (i, e) in entries.iter().enumerate() {
+        let n = u32::try_from(i)
+            .ok()
+            .and_then(|i| first.checked_add(i))
+            .ok_or(CustodyError::LogPosition(u32::MAX))?;
         if e.batch_no != n {
             return Err(CustodyError::LogPosition(e.batch_no));
         }

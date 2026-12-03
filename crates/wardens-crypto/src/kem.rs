@@ -22,17 +22,26 @@ impl KemSeed {
         s
     }
 
-    pub fn from_bytes(bytes: [u8; SEED_LEN]) -> KemSeed {
-        KemSeed(bytes)
+    /// Copies `bytes` into a new seed; taken by reference so the caller keeps (and zeroizes)
+    /// the only other copy.
+    pub fn from_bytes(bytes: &[u8; SEED_LEN]) -> KemSeed {
+        let mut s = KemSeed([0u8; SEED_LEN]);
+        s.0.copy_from_slice(bytes);
+        s
     }
 
+    /// [`KemSeed::from_bytes`] from a slice of exactly `SEED_LEN` bytes (no intermediate copy).
     pub fn from_slice(bytes: &[u8]) -> Result<KemSeed, CryptoError> {
-        let arr: [u8; SEED_LEN] = bytes.try_into().map_err(|_| CryptoError::InvalidLength {
-            what: "kem seed",
-            expected: SEED_LEN,
-            got: bytes.len(),
-        })?;
-        Ok(KemSeed(arr))
+        if bytes.len() != SEED_LEN {
+            return Err(CryptoError::InvalidLength {
+                what: "kem seed",
+                expected: SEED_LEN,
+                got: bytes.len(),
+            });
+        }
+        let mut s = KemSeed([0u8; SEED_LEN]);
+        s.0.copy_from_slice(bytes);
+        Ok(s)
     }
 
     pub fn as_bytes(&self) -> &[u8; SEED_LEN] {

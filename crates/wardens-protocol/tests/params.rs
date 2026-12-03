@@ -66,6 +66,24 @@ fn params_bounds_are_enforced() {
     check(&|p| p.census_size = 0, ParamsError::CensusSize);
     check(&|p| p.max_value = u64::MAX / 2, ParamsError::TallyOverflow);
     check(&|p| p.start = p.end, ParamsError::Window);
+    check(
+        &|p| p.end = p.start + MAX_ELECTION_DURATION + 1,
+        ParamsError::Duration,
+    );
+    check(
+        &|p| {
+            p.start = i64::MAX as u64 - 10;
+            p.end = i64::MAX as u64 + 1;
+        },
+        ParamsError::Duration,
+    );
+    check(
+        &|p| {
+            p.start = u64::MAX - 1;
+            p.end = u64::MAX;
+        },
+        ParamsError::Duration,
+    );
     check(&|p| p.end = 1_500, ParamsError::Expired);
     check(&|p| p.organizer_nonce[0] ^= 1, ParamsError::ElectionId);
     check(
@@ -79,6 +97,21 @@ fn params_bounds_are_enforced() {
     p.quorum_q = 1;
     p.flags = FLAG_ALLOW_THETA_ONE;
     p.validate(t, None).unwrap();
+}
+
+#[test]
+fn election_end_is_bounded_by_duration_and_i64() {
+    let f = fixture(3, 2, 2, 1, 2, 4);
+    let mut p = f.params.clone();
+    p.end = p.start + MAX_ELECTION_DURATION;
+    p.validate(&f.trusted, Some(1_500)).unwrap();
+    p.end += 1;
+    assert_eq!(p.validate(&f.trusted, None), Err(ParamsError::Duration));
+    p.start = i64::MAX as u64 - 100;
+    p.end = i64::MAX as u64;
+    p.validate(&f.trusted, None).unwrap();
+    p.end += 1;
+    assert_eq!(p.validate(&f.trusted, None), Err(ParamsError::Duration));
 }
 
 #[test]
