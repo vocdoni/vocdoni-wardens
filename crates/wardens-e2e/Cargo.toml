@@ -1,0 +1,27 @@
+[package]
+name = "wardens-e2e"
+description = "End-to-end tests of the masked Shamir wardens PoC: real hub and wardens over localhost"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Everything lives under tests/; all deps are dev-only so nothing test-hooked leaks into builds.
+[dev-dependencies]
+wardens-hub = { workspace = true, features = ["test-hooks"] }
+wardens-node = { workspace = true, features = ["test-hooks"] }
+wardens-sdk = { workspace = true, features = ["test-hooks"] }
+wardens-protocol = { workspace = true, features = ["test-hooks"] }
+wardens-crypto.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+hex.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rand = { version = "0.10", default-features = false, features = ["chacha", "sys_rng"] }

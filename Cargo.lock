@@ -2054,6 +2054,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardens-e2e"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "hex",
+ "postcard",
+ "rand 0.10.4",
+ "reqwest",
+ "rusqlite",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "wardens-crypto",
+ "wardens-hub",
+ "wardens-node",
+ "wardens-protocol",
+ "wardens-sdk",
+]
+
+[[package]]
 name = "wardens-hub"
 version = "0.1.0"
 dependencies = [
@@ -2123,6 +2146,26 @@ dependencies = [
  "tracing",
  "wardens-crypto",
  "wardens-protocol",
+]
+
+[[package]]
+name = "wardens-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "rand 0.10.4",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wardens-crypto",
+ "wardens-hub",
+ "wardens-node",
+ "wardens-protocol",
+ "wardens-sdk",
 ]
 
 [[package]]
