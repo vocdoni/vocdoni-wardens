@@ -78,6 +78,8 @@ struct Pending {
     expires: Duration,
     tries_left: u32,
     seq: u64,
+    /// False until `sender.send` returned Ok; `check` ignores the code until then.
+    delivered: bool,
 }
 
 #[derive(Default)]
@@ -164,12 +166,21 @@ impl EmailOtp {
                     expires: now.saturating_add(self.config.ttl),
                     tries_left: self.config.max_tries,
                     seq,
+                    delivered: false,
                 });
             }
             (code, seq, prev_last_sent)
         };
         match self.sender.send(&email, &code) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let mut st = self.lock();
+                if let Some(p) = st.entries.get_mut(&email).and_then(|e| e.pending.as_mut())
+                    && p.seq == seq
+                {
+                    p.delivered = true;
+                }
+                Ok(())
+            }
             Err(err) => {
                 let mut st = self.lock();
                 if let Some(entry) = st.entries.get_mut(&email) {
@@ -207,7 +218,11 @@ impl Condition for EmailOtp {
         let now = self.clock.now();
         let mut st = self.lock();
         let entry = st.entries.get_mut(&email).ok_or(Denied::BadProof)?;
-        let pending = entry.pending.as_mut().ok_or(Denied::BadProof)?;
+        let pending = entry
+            .pending
+            .as_mut()
+            .filter(|p| p.delivered)
+            .ok_or(Denied::BadProof)?;
         if now >= pending.expires {
             entry.pending = None;
             return Err(Denied::Expired);
@@ -481,6 +496,74 @@ mod tests {
         sender.set_fail(false);
         otp.send_code(ALICE).unwrap();
         assert!(otp.check(&EID, &proof(ALICE, &last_code(&sender))).is_ok());
+    }
+
+    /// Calls `check` with the right code from inside `send`, then fails.
+    struct ReentrantSender {
+        otp: Arc<std::sync::OnceLock<Arc<EmailOtp>>>,
+        results: Arc<Mutex<Vec<Result<Grant, Denied>>>>,
+        sent: Arc<Mutex<Vec<(String, String)>>>,
+        healed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl EmailSender for ReentrantSender {
+        fn send(&self, to: &str, code: &str) -> Result<(), String> {
+            if self.healed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push((to.to_owned(), code.to_owned()));
+                return Ok(());
+            }
+            if let Some(otp) = self.otp.get() {
+                let r = otp.check(&EID, &proof(to, code));
+                self.results.lock().unwrap().push(r);
+            }
+            Err("sender failed".to_owned())
+        }
+    }
+
+    #[test]
+    fn code_is_not_accepted_before_its_send_succeeded() {
+        let cell = Arc::new(std::sync::OnceLock::new());
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let healed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sender = ReentrantSender {
+            otp: cell.clone(),
+            results: results.clone(),
+            sent: sent.clone(),
+            healed: healed.clone(),
+        };
+        let list = Allowlist::from_csv(EID, "alice@example.org,7\n").unwrap();
+        let clock = ManualClock::new();
+        let otp = Arc::new(EmailOtp::new(
+            EID,
+            move |e| list.weight_of(e),
+            sender,
+            OtpConfig::default(),
+            clock,
+        ));
+        assert!(cell.set(otp.clone()).is_ok());
+        // the clock never moves: no cooldown may build up from the failed sends
+        for _ in 0..100 {
+            assert!(matches!(otp.send_code(ALICE), Err(Denied::Other(_))));
+        }
+        let results = results.lock().unwrap();
+        assert_eq!(results.len(), 100);
+        assert!(results.iter().all(|r| *r == Err(Denied::BadProof)));
+        drop(results);
+        healed.store(true, std::sync::atomic::Ordering::SeqCst);
+        otp.send_code(ALICE).unwrap();
+        let code = sent.lock().unwrap().last().unwrap().1.clone();
+        // all tries are still available: spend all but one, then succeed
+        for _ in 0..OtpConfig::default().max_tries - 1 {
+            assert_eq!(
+                otp.check(&EID, &proof(ALICE, &wrong(&code))),
+                Err(Denied::BadProof)
+            );
+        }
+        assert!(otp.check(&EID, &proof(ALICE, &code)).is_ok());
     }
 
     #[test]

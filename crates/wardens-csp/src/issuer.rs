@@ -116,6 +116,11 @@ impl<S: IssuanceStore> Issuer<S> {
         if stored_voter != *voter_id {
             return Err(IssueError::AlreadyIssued);
         }
+        if !(1..=MAX_WEIGHT).contains(&stored_weight) {
+            return Err(IssueError::Store(StoreError(
+                "stored weight out of range".into(),
+            )));
+        }
         self.key
             .sign_credential(eid, voter_id, stored_weight, &mut os_rng())
             .map_err(|_| IssueError::Signing)
@@ -248,6 +253,29 @@ mod tests {
         assert_eq!(
             is.issue(&Fixed(b"a".to_vec(), 1), &EID, &(), &V1),
             Err(IssueError::Store(StoreError("down".into())))
+        );
+    }
+
+    #[test]
+    fn stored_weight_out_of_range_is_refused() {
+        struct Zero;
+        impl IssuanceStore for Zero {
+            fn bind(
+                &self,
+                _: &ElectionId,
+                _: &[u8; 32],
+                v: &VoterId,
+                _: u64,
+            ) -> Result<(VoterId, u64), StoreError> {
+                Ok((*v, 0))
+            }
+        }
+        let is = Issuer::new(CspSigningKey::from_seed(&[5; 32]), Zero);
+        assert_eq!(
+            is.issue(&Fixed(b"a".to_vec(), 1), &EID, &(), &V1),
+            Err(IssueError::Store(StoreError(
+                "stored weight out of range".into()
+            )))
         );
     }
 

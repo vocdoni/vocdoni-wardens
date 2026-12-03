@@ -42,6 +42,10 @@ struct Attempts {
 ///
 /// Each verify allocates the entry's Argon2 memory (19 MiB at the defaults); consumers bound
 /// concurrent calls and should add per-IP limits.
+///
+/// The lockout map holds 10,000 users; when it is full
+/// the oldest entry is dropped, even a locked one.
+/// Without a per-IP limit in front, an attacker can evict a lock with 10,000 requests.
 pub struct Passwords {
     eid: ElectionId,
     users: HashMap<String, (PasswordHash, u64)>,
@@ -80,9 +84,11 @@ impl Passwords {
                 return Err(fail("weight out of range"));
             }
             let ph = parse_phc(&phc).map_err(|r| fail(&r))?;
-            if first_params.is_none() {
-                first_params = Some(Params::try_from(&ph).map_err(|_| fail("bad parameters"))?);
+            let params = Params::try_from(&ph).map_err(|_| fail("bad parameters"))?;
+            if ph.salt.is_none() || ph.hash.is_none() {
+                return Err(fail("missing salt or hash"));
             }
+            first_params.get_or_insert(params);
             if users.insert(key, (ph, weight)).is_some() {
                 return Err(fail("duplicate user"));
             }
@@ -400,6 +406,15 @@ mod tests {
             ]),
             Some(PasswordsError::Entry { index: 1, .. })
         ));
+        let bad_params = good.replacen("m=64", "m=1", 1);
+        assert_ne!(bad_params, good);
+        let no_hash = good.rsplit_once('$').unwrap().0.to_owned();
+        for bad in [bad_params, no_hash] {
+            assert!(matches!(
+                mk(vec![("u".into(), good.clone(), 1), ("v".into(), bad, 1)]),
+                Some(PasswordsError::Entry { index: 1, .. })
+            ));
+        }
         assert!(matches!(
             mk(vec![("u".into(), "garbage".into(), 1)]),
             Some(PasswordsError::Entry { index: 0, .. })
