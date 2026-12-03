@@ -4,3 +4,7 @@
 //! Run: `cargo test -p wardens-e2e -- --test-threads=4`. Set `RUST_LOG` to see hub and warden logs.
 #[allow(dead_code, unused_imports)]
 mod harness;
+
+mod close;
+mod happy;
+mod offline;
