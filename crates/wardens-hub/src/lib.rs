@@ -1,1 +1,327 @@
+//! Wardens hub (spec D5-D9): registry, HTTP API, warden WebSocket sessions, sqlite batch log,
+//! the D7.0 election state machine, custody quorum, publish-once persistence and results.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+pub mod admission;
+pub mod api;
+pub mod config;
+pub mod custody;
+pub mod error;
+#[cfg(feature = "test-hooks")]
+pub mod hooks;
+pub mod registry;
+pub mod scheduler;
+pub mod sessions;
+pub mod store;
+pub mod tally;
+pub mod worker;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use wardens_protocol::ElectionId;
+use wardens_protocol::params::ElectionParams;
+use wardens_protocol::validator::{BallotValidator, NoProofValidator};
+
+pub use config::{HubConfig, HubTimeouts, RegisteredWarden};
+pub use error::HubError;
+
+use crate::admission::CensusSet;
+use crate::registry::Registry;
+use crate::sessions::Sessions;
+use crate::store::Db;
+use crate::worker::{ElectionCmd, WorkerHandle, spawn_worker};
+
+/// Unix time in milliseconds (every `*_at` column and store `now`).
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Unix time in seconds (`params.start` / `params.end` comparisons).
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The dead flag: set by `kill`, `shutdown` and crash points. Every ws handler, worker and the
+/// scheduler select on it; the store refuses writes once it is set.
+pub struct Dead {
+    flag: Arc<AtomicBool>,
+    tx: watch::Sender<bool>,
+}
+
+impl Dead {
+    fn new() -> Dead {
+        Dead {
+            flag: Arc::new(AtomicBool::new(false)),
+            tx: watch::channel(false).0,
+        }
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub fn set(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.tx.send_replace(true);
+    }
+
+    /// Resolves once the flag is set.
+    pub async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        let _ = rx.wait_for(|d| *d).await;
+    }
+}
+
+/// Params and census of a non-terminal election, cached for admission.
+pub struct ElectionCtx {
+    pub params: Arc<ElectionParams>,
+    pub census: Arc<CensusSet>,
+}
+
+pub struct AppInner {
+    pub config: HubConfig,
+    pub registry: Registry,
+    pub db: Db,
+    pub sessions: Sessions,
+    /// Milestone 1: `NoProofValidator`; a later milestone injects a real one.
+    pub validator: Arc<dyn BallotValidator>,
+    pub dead: Dead,
+    workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
+    contexts: Mutex<HashMap<ElectionId, Arc<ElectionCtx>>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    #[cfg(feature = "test-hooks")]
+    crashed: watch::Sender<bool>,
+}
+
+/// Shared state of the axum router, sessions and workers.
+#[derive(Clone)]
+pub struct AppState(Arc<AppInner>);
+
+impl Deref for AppState {
+    type Target = AppInner;
+    fn deref(&self) -> &AppInner {
+        &self.0
+    }
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl AppState {
+    /// The worker of a non-terminal election.
+    pub fn worker(&self, eid: &ElectionId) -> Option<WorkerHandle> {
+        locked(&self.workers).get(eid).cloned()
+    }
+
+    fn worker_handles(&self) -> Vec<WorkerHandle> {
+        locked(&self.workers).values().cloned().collect()
+    }
+
+    pub(crate) fn insert_worker(&self, eid: ElectionId, h: WorkerHandle) {
+        locked(&self.workers).insert(eid, h);
+    }
+
+    pub(crate) fn remove_worker(&self, eid: &ElectionId) {
+        locked(&self.workers).remove(eid);
+        locked(&self.contexts).remove(eid);
+    }
+
+    pub(crate) fn track(&self, task: JoinHandle<()>) {
+        let mut tasks = locked(&self.tasks);
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
+    }
+
+    /// Tells every worker that a warden (re)connected; non-members ignore it.
+    pub(crate) fn notify_connected(&self, id: &wardens_protocol::WardenId) {
+        for h in self.worker_handles() {
+            let _ = h.cmds.send(ElectionCmd::WardenConnected { id: *id });
+        }
+    }
+
+    /// Params and census of a non-terminal election (loaded once, then cached).
+    pub async fn ctx(&self, eid: &ElectionId) -> Result<Option<Arc<ElectionCtx>>, HubError> {
+        if let Some(c) = locked(&self.contexts).get(eid) {
+            return Ok(Some(c.clone()));
+        }
+        if self.worker(eid).is_none() {
+            return Ok(None);
+        }
+        let id = *eid;
+        let loaded = self
+            .db
+            .read(move |c| {
+                let Some(e) = store::load_election(c, &id)? else {
+                    return Ok(None);
+                };
+                Ok(Some((e.params, store::load_census(c, &id)?)))
+            })
+            .await?;
+        let Some((params, census)) = loaded else {
+            return Ok(None);
+        };
+        let ctx = Arc::new(ElectionCtx {
+            params: Arc::new(params),
+            census: Arc::new(census),
+        });
+        if self.worker(eid).is_some() {
+            locked(&self.contexts).insert(*eid, ctx.clone());
+        }
+        Ok(Some(ctx))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn crash(&self) {
+        self.dead.set();
+        self.crashed.send_replace(true);
+    }
+}
+
+/// Binds `config.listen` (port 0 allowed), opens/migrates the DB, resumes every non-terminal
+/// election (spawns its worker, re-runs the tick at once), starts the scheduler.
+pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
+    std::fs::create_dir_all(&config.data_dir)?;
+    let registry = Registry::new(&config.wardens)?;
+    let dead = Dead::new();
+    let path = config.db_path();
+    let rows: Vec<_> = config
+        .wardens
+        .iter()
+        .map(|w| {
+            (
+                wardens_protocol::params::warden_id(&w.slh_pk),
+                w.slh_pk.as_bytes().to_vec(),
+                w.display_name.clone(),
+            )
+        })
+        .collect();
+    let conn = tokio::task::spawn_blocking(move || {
+        let mut conn = store::open(&path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        store::sync_wardens(&mut conn, &rows)?;
+        Ok::<_, store::HubStoreError>(conn)
+    })
+    .await
+    .map_err(|e| HubError::Join(e.to_string()))??;
+    let db = Db::new(conn, dead.flag.clone());
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let addr = listener.local_addr()?;
+    let app = AppState(Arc::new(AppInner {
+        config,
+        registry,
+        db,
+        sessions: Sessions::default(),
+        validator: Arc::new(NoProofValidator),
+        dead,
+        workers: Mutex::new(HashMap::new()),
+        contexts: Mutex::new(HashMap::new()),
+        tasks: Mutex::new(Vec::new()),
+        #[cfg(feature = "test-hooks")]
+        crashed: watch::channel(false).0,
+    }));
+    let router = api::router(app.clone());
+    let signal_app = app.clone();
+    let serve = tokio::spawn(async move {
+        let r = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { signal_app.dead.wait().await })
+            .await;
+        if let Err(e) = r {
+            tracing::error!(error = %e, "http server failed");
+        }
+    });
+    let eids = app.db.read(store::non_terminal_elections).await?;
+    for eid in eids {
+        let h = spawn_worker(app.clone(), eid);
+        let _ = h.cmds.send(ElectionCmd::Tick);
+    }
+    let scheduler = tokio::spawn(scheduler::run(app.clone()));
+    tracing::info!(%addr, "hub listening");
+    Ok(HubHandle {
+        addr,
+        app,
+        serve: Some(serve),
+        scheduler: Some(scheduler),
+    })
+}
+
+pub struct HubHandle {
+    pub addr: SocketAddr,
+    app: AppState,
+    serve: Option<JoinHandle<()>>,
+    scheduler: Option<JoinHandle<()>>,
+}
+
+impl HubHandle {
+    fn take_tasks(&self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut *locked(&self.app.tasks))
+    }
+
+    /// Graceful: stop accepting, finish in-flight DB writes, close sessions, join.
+    pub async fn shutdown(mut self) {
+        self.app.dead.set();
+        if let Some(s) = self.scheduler.take() {
+            let _ = s.await;
+        }
+        for t in self.take_tasks() {
+            let _ = t.await;
+        }
+        if let Some(s) = self.serve.take() {
+            // Connections finish their current request; idle ones close at once.
+            if tokio::time::timeout(std::time::Duration::from_secs(10), s)
+                .await
+                .is_err()
+            {
+                tracing::warn!("http connections did not close in time");
+            }
+        }
+        self.app.db.quiesce().await;
+    }
+
+    /// Simulated crash: abort every task immediately (no graceful close). Committed sqlite
+    /// state survives (WAL, synchronous=FULL).
+    pub async fn kill(mut self) {
+        self.app.dead.set();
+        let mut all = self.take_tasks();
+        all.extend(self.serve.take());
+        all.extend(self.scheduler.take());
+        for t in &all {
+            t.abort();
+        }
+        for t in all {
+            let _ = t.await;
+        }
+        self.app.db.quiesce().await;
+    }
+
+    /// Resolves when a test-hooks crash point fired (the hub then behaves as after `kill`).
+    #[cfg(feature = "test-hooks")]
+    pub async fn crashed(&self) {
+        let mut rx = self.app.crashed.subscribe();
+        let _ = rx.wait_for(|c| *c).await;
+    }
+}
+
+impl Drop for HubHandle {
+    fn drop(&mut self) {
+        // A dropped handle must not leave sessions or workers running.
+        self.app.dead.set();
+    }
+}

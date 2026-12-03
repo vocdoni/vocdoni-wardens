@@ -1,0 +1,1001 @@
+//! Hub sqlite store (D9): schema and the D7.8 hub rules: `FinalManifest` and `ExclusionSet`
+//! are committed before they are sent or served, one row per election, immutable, and
+//! re-sent from the stored bytes after a restart (never recomputed).
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
+use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::params::ElectionParams;
+use wardens_protocol::state::{ElectionState, FailReason};
+use wardens_protocol::tally::{
+    Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, PartialResult,
+};
+use wardens_protocol::wire::{AdmissionError, decode, encode};
+use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
+
+use crate::admission::CensusSet;
+use crate::custody::InFlight;
+use crate::error::HubError;
+
+pub const HUB_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS wardens (
+    warden_id    BLOB PRIMARY KEY CHECK (length(warden_id) = 32),
+    slh_pk       BLOB NOT NULL UNIQUE,
+    display_name TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS elections (
+    election_id    BLOB PRIMARY KEY CHECK (length(election_id) = 32),
+    params         BLOB NOT NULL,                 -- canonical(params)
+    organizer_sig  BLOB NOT NULL,
+    state          TEXT NOT NULL,                 -- ElectionState::as_db_str()
+    created_at     INTEGER NOT NULL,
+    closing_at     INTEGER,                       -- entered Closing (tally_deadline base)
+    tallying_at    INTEGER,                       -- entered Tallying
+    theta_reached_at INTEGER,                     -- the theta-th valid partial arrived (partial_grace base)
+    key_set_digest BLOB,                          -- set on Ready
+    genesis        BLOB                           -- log_head_genesis, set on Ready
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS census (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    voter_id    BLOB NOT NULL,
+    PRIMARY KEY (election_id, voter_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS election_keys (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    key         BLOB NOT NULL,                    -- postcard WardenElectionKey
+    PRIMARY KEY (election_id, idx)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS log_entries (
+    election_id  BLOB NOT NULL REFERENCES elections(election_id),
+    batch_no     INTEGER NOT NULL CHECK (batch_no >= 0),
+    prev_head    BLOB NOT NULL,
+    d_b          BLOB NOT NULL,
+    k            INTEGER NOT NULL CHECK (k >= 1),
+    cert         BLOB NOT NULL,                   -- postcard CustodyCertificate
+    log_head     BLOB NOT NULL,
+    committed_at INTEGER NOT NULL,
+    PRIMARY KEY (election_id, batch_no)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS log_packages (
+    election_id BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    voter_id    BLOB NOT NULL,
+    nonce       BLOB NOT NULL,
+    bytes       BLOB NOT NULL,
+    PRIMARY KEY (election_id, batch_no, position),
+    UNIQUE (election_id, pkg_digest),
+    UNIQUE (election_id, voter_id, nonce),
+    FOREIGN KEY (election_id, batch_no) REFERENCES log_entries(election_id, batch_no)
+) STRICT;
+
+-- D7.8 rule 1: single row per election, immutable.
+CREATE TABLE IF NOT EXISTS manifests (
+    election_id BLOB PRIMARY KEY REFERENCES elections(election_id),
+    bytes       BLOB NOT NULL                     -- postcard FinalManifest
+) STRICT;
+CREATE TABLE IF NOT EXISTS exclusion_sets (
+    election_id BLOB PRIMARY KEY REFERENCES elections(election_id),
+    bytes       BLOB NOT NULL                     -- postcard ExclusionSet
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS exclusion_reports (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    report      BLOB NOT NULL,                    -- postcard ExclusionReport (first one kept)
+    frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)), -- 1 = part of the freeze
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (election_id, idx)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS partials (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    partial     BLOB NOT NULL,                    -- postcard PartialResult (first one kept)
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (election_id, idx)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS abstains (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    abstain     BLOB NOT NULL,                    -- postcard Abstain
+    PRIMARY KEY (election_id, idx)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS results (
+    election_id BLOB PRIMARY KEY REFERENCES elections(election_id),
+    bytes       BLOB NOT NULL                     -- postcard ElectionResult
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS manifests_immutable BEFORE UPDATE ON manifests
+BEGIN SELECT RAISE(ABORT, 'manifests are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS manifests_no_delete BEFORE DELETE ON manifests
+BEGIN SELECT RAISE(ABORT, 'manifests are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS exclusion_sets_immutable BEFORE UPDATE ON exclusion_sets
+BEGIN SELECT RAISE(ABORT, 'exclusion sets are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS exclusion_sets_no_delete BEFORE DELETE ON exclusion_sets
+BEGIN SELECT RAISE(ABORT, 'exclusion sets are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS results_immutable BEFORE UPDATE ON results
+BEGIN SELECT RAISE(ABORT, 'results are immutable'); END;
+"#;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HubStoreError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("decode: {0}")]
+    Decode(#[from] wardens_protocol::error::DecodeError),
+    #[error("election not found")]
+    NotFound,
+    #[error("invalid state {0:?} for this transition")]
+    InvalidState(ElectionState),
+    #[error("election already exists")]
+    Exists,
+    #[error("corrupt row: {0}")]
+    Corrupt(&'static str),
+}
+
+pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.execute_batch(HUB_SCHEMA)?;
+    Ok(conn)
+}
+
+fn state_of(conn: &Connection, eid: &ElectionId) -> Result<ElectionState, HubStoreError> {
+    let s: Option<String> = conn
+        .query_row(
+            "SELECT state FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let s = s.ok_or(HubStoreError::NotFound)?;
+    ElectionState::from_db_str(&s).ok_or(HubStoreError::NotFound)
+}
+
+pub fn stored_manifest(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<FinalManifest>, HubStoreError> {
+    let b: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT bytes FROM manifests WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(b.map(|b| decode(&b)).transpose()?)
+}
+
+pub fn stored_exclusion_set(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<ExclusionSet>, HubStoreError> {
+    let b: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT bytes FROM exclusion_sets WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(b.map(|b| decode(&b)).transpose()?)
+}
+
+/// `Ready -> Closing` (D7.0, D7.1): in one transaction, store the manifest built from the current
+/// log head and move to `Closing`. If a manifest already exists it is returned unchanged. The
+/// caller pushes `TallyStart` with the returned manifest only after this commits.
+pub fn close_and_store_manifest(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    now: i64,
+) -> Result<FinalManifest, HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(m) = stored_manifest(&tx, eid)? {
+        return Ok(m);
+    }
+    let state = state_of(&tx, eid)?;
+    if state != ElectionState::Ready {
+        return Err(HubStoreError::InvalidState(state));
+    }
+    let (count, head): (u32, Option<Vec<u8>>) = tx.query_row(
+        "SELECT COUNT(*), (SELECT log_head FROM log_entries WHERE election_id = ?1 ORDER BY batch_no DESC LIMIT 1)
+         FROM log_entries WHERE election_id = ?1",
+        params![eid.as_slice()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let head = match head {
+        Some(h) => h,
+        None => tx.query_row(
+            "SELECT genesis FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?,
+    };
+    let manifest_head = head
+        .try_into()
+        .map_err(|_| HubStoreError::Decode(wardens_protocol::error::DecodeError::Truncated))?;
+    let m = FinalManifest {
+        election_id: *eid,
+        batch_count: count,
+        manifest_head,
+    };
+    tx.execute(
+        "INSERT INTO manifests (election_id, bytes) VALUES (?1, ?2)",
+        params![eid.as_slice(), encode(&m)?],
+    )?;
+    tx.execute(
+        "UPDATE elections SET state = ?2, closing_at = ?3 WHERE election_id = ?1",
+        params![eid.as_slice(), ElectionState::Closing.as_db_str(), now],
+    )?;
+    tx.commit()?;
+    Ok(m)
+}
+
+/// Stores a verified report. Before the freeze it counts (`frozen` is set at the freeze);
+/// after the freeze it is kept for diagnosis only. The first report per warden is kept.
+pub fn insert_report(
+    conn: &Connection,
+    r: &ExclusionReport,
+    now: i64,
+) -> Result<(), HubStoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO exclusion_reports (election_id, idx, report, frozen, received_at) VALUES (?1, ?2, ?3, 0, ?4)",
+        params![r.election_id.as_slice(), r.index, encode(r)?, now],
+    )?;
+    Ok(())
+}
+
+/// `Closing -> Tallying` (D7.0, D7.3): in one transaction, freeze `X` = union of the reports
+/// received so far, mark them frozen, store the immutable `ExclusionSet` and move to `Tallying`.
+/// If a set already exists it is returned unchanged; late reports never change it.
+pub fn freeze_exclusion_set(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    now: i64,
+) -> Result<ExclusionSet, HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(s) = stored_exclusion_set(&tx, eid)? {
+        return Ok(s);
+    }
+    let state = state_of(&tx, eid)?;
+    if state != ElectionState::Closing {
+        return Err(HubStoreError::InvalidState(state));
+    }
+    let manifest = stored_manifest(&tx, eid)?.ok_or(HubStoreError::NotFound)?;
+    let reports: Vec<ExclusionReport> = {
+        let mut stmt =
+            tx.prepare("SELECT report FROM exclusion_reports WHERE election_id = ?1 ORDER BY idx")?;
+        let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for b in rows {
+            let r: ExclusionReport = decode(&b?)?;
+            if r.manifest_head == manifest.manifest_head {
+                out.push(r);
+            }
+        }
+        out
+    };
+    let set = ExclusionSet::from_reports(*eid, manifest.manifest_head, &reports);
+    for r in &reports {
+        tx.execute(
+            "UPDATE exclusion_reports SET frozen = 1 WHERE election_id = ?1 AND idx = ?2",
+            params![eid.as_slice(), r.index],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO exclusion_sets (election_id, bytes) VALUES (?1, ?2)",
+        params![eid.as_slice(), encode(&set)?],
+    )?;
+    tx.execute(
+        "UPDATE elections SET state = ?2, tallying_at = ?3 WHERE election_id = ?1",
+        params![eid.as_slice(), ElectionState::Tallying.as_db_str(), now],
+    )?;
+    tx.commit()?;
+    Ok(set)
+}
+
+// ------------------------------------------------------------------ plain CRUD helpers
+
+fn d32(v: Vec<u8>) -> Result<Digest, HubStoreError> {
+    v.try_into()
+        .map_err(|_| HubStoreError::Corrupt("32-byte column"))
+}
+
+fn opt_d32(v: Option<Vec<u8>>) -> Result<Option<Digest>, HubStoreError> {
+    v.map(d32).transpose()
+}
+
+fn is_unique_violation(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.code == rusqlite::ErrorCode::ConstraintViolation
+    )
+}
+
+/// One `elections` row.
+#[derive(Clone, Debug)]
+pub struct StoredElection {
+    pub params: ElectionParams,
+    pub organizer_sig: Vec<u8>,
+    pub state: ElectionState,
+    pub created_at: i64,
+    pub closing_at: Option<i64>,
+    pub tallying_at: Option<i64>,
+    pub theta_reached_at: Option<i64>,
+    pub key_set_digest: Option<Digest>,
+    pub genesis: Option<Digest>,
+}
+
+/// Mirrors the configured registry into the `wardens` table (informational).
+pub fn sync_wardens(
+    conn: &mut Connection,
+    wardens: &[(WardenId, Vec<u8>, String)],
+) -> Result<(), HubStoreError> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM wardens", [])?;
+    for (id, pk, name) in wardens {
+        tx.execute(
+            "INSERT INTO wardens (warden_id, slh_pk, display_name) VALUES (?1, ?2, ?3)",
+            params![id.as_slice(), pk, name],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Stores a new election in `KeyCeremony` with its census, in one transaction.
+/// An existing `election_id` is [`HubStoreError::Exists`].
+pub fn insert_election(
+    conn: &mut Connection,
+    params: &ElectionParams,
+    organizer_sig: &[u8],
+    census: &[VoterId],
+    now: i64,
+) -> Result<(), HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let r = tx.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            params.election_id.as_slice(),
+            params.canonical(),
+            organizer_sig,
+            ElectionState::KeyCeremony.as_db_str(),
+            now
+        ],
+    );
+    match r {
+        Err(e) if is_unique_violation(&e) => return Err(HubStoreError::Exists),
+        r => {
+            r?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare("INSERT INTO census (election_id, voter_id) VALUES (?1, ?2)")?;
+        for id in census {
+            stmt.execute(params![params.election_id.as_slice(), id.as_slice()])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn load_election(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<StoredElection>, HubStoreError> {
+    type Row = (
+        Vec<u8>,
+        Vec<u8>,
+        String,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    );
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT params, organizer_sig, state, created_at, closing_at, tallying_at, theta_reached_at, key_set_digest, genesis
+             FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((p, sig, state, created_at, closing_at, tallying_at, theta_reached_at, ksd, genesis)) =
+        row
+    else {
+        return Ok(None);
+    };
+    Ok(Some(StoredElection {
+        params: ElectionParams::decode_canonical(&p)?,
+        organizer_sig: sig,
+        state: ElectionState::from_db_str(&state).ok_or(HubStoreError::Corrupt("state"))?,
+        created_at,
+        closing_at,
+        tallying_at,
+        theta_reached_at,
+        key_set_digest: opt_d32(ksd)?,
+        genesis: opt_d32(genesis)?,
+    }))
+}
+
+/// Current state only (cheap).
+pub fn election_state(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<ElectionState>, HubStoreError> {
+    match state_of(conn, eid) {
+        Ok(s) => Ok(Some(s)),
+        Err(HubStoreError::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn non_terminal_elections(conn: &Connection) -> Result<Vec<ElectionId>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT election_id FROM elections WHERE state IN ('key_ceremony', 'ready', 'closing', 'tallying')",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(d32(r?)?);
+    }
+    Ok(out)
+}
+
+/// The census, sorted ascending.
+pub fn census_list(conn: &Connection, eid: &ElectionId) -> Result<Vec<VoterId>, HubStoreError> {
+    let mut stmt =
+        conn.prepare("SELECT voter_id FROM census WHERE election_id = ?1 ORDER BY voter_id")?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(d32(r?)?);
+    }
+    Ok(out)
+}
+
+pub fn load_census(conn: &Connection, eid: &ElectionId) -> Result<CensusSet, HubStoreError> {
+    Ok(CensusSet::new(census_list(conn, eid)?))
+}
+
+/// Stores a verified key (first one per index kept). Returns whether it was new.
+pub fn store_key(
+    conn: &Connection,
+    eid: &ElectionId,
+    key: &WardenElectionKey,
+) -> Result<bool, HubStoreError> {
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO election_keys (election_id, idx, key) VALUES (?1, ?2, ?3)",
+        params![eid.as_slice(), key.index, encode(key)?],
+    )?;
+    Ok(n == 1)
+}
+
+/// Stored keys, `ORDER BY idx`.
+pub fn keys(conn: &Connection, eid: &ElectionId) -> Result<Vec<WardenElectionKey>, HubStoreError> {
+    let mut stmt =
+        conn.prepare("SELECT key FROM election_keys WHERE election_id = ?1 ORDER BY idx")?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(decode(&r?)?);
+    }
+    Ok(out)
+}
+
+/// `KeyCeremony -> Ready`.
+pub fn set_ready(
+    conn: &Connection,
+    eid: &ElectionId,
+    key_set_digest: &Digest,
+    genesis: &Digest,
+) -> Result<(), HubStoreError> {
+    let state = state_of(conn, eid)?;
+    if state != ElectionState::KeyCeremony {
+        return Err(HubStoreError::InvalidState(state));
+    }
+    conn.execute(
+        "UPDATE elections SET state = ?2, key_set_digest = ?3, genesis = ?4 WHERE election_id = ?1",
+        params![
+            eid.as_slice(),
+            ElectionState::Ready.as_db_str(),
+            key_set_digest.as_slice(),
+            genesis.as_slice()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Any non-terminal state -> `Failed{reason}`. Idempotent: a terminal election keeps its
+/// state, which is returned.
+pub fn fail(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    reason: FailReason,
+) -> Result<ElectionState, HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let state = state_of(&tx, eid)?;
+    if state.is_terminal() {
+        return Ok(state);
+    }
+    let failed = ElectionState::Failed(reason);
+    tx.execute(
+        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
+        params![eid.as_slice(), failed.as_db_str()],
+    )?;
+    tx.commit()?;
+    Ok(failed)
+}
+
+/// `(committed batch count, current log head)`; the head is genesis for an empty log.
+/// Before `Ready` (no genesis) this is `InvalidState`.
+pub fn log_len_and_head(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<(u32, Digest), HubStoreError> {
+    let genesis: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT genesis FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(HubStoreError::NotFound)?;
+    let Some(genesis) = genesis else {
+        return Err(HubStoreError::InvalidState(state_of(conn, eid)?));
+    };
+    let (count, head): (u32, Option<Vec<u8>>) = conn.query_row(
+        "SELECT COUNT(*), (SELECT log_head FROM log_entries WHERE election_id = ?1 ORDER BY batch_no DESC LIMIT 1)
+         FROM log_entries WHERE election_id = ?1",
+        params![eid.as_slice()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((count, d32(head.unwrap_or(genesis))?))
+}
+
+/// In-log duplicates of an admitted batch (D6.2): `DuplicatePackage` is checked before
+/// `ReusedNonce` for each position.
+pub fn digest_or_nonce_in_log(
+    conn: &Connection,
+    eid: &ElectionId,
+    digests: &[Digest],
+    voter_nonces: &[(VoterId, [u8; 32])],
+) -> Result<Vec<(u32, AdmissionError)>, HubStoreError> {
+    let mut by_digest = conn
+        .prepare_cached("SELECT 1 FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2")?;
+    let mut by_nonce = conn.prepare_cached(
+        "SELECT 1 FROM log_packages WHERE election_id = ?1 AND voter_id = ?2 AND nonce = ?3",
+    )?;
+    let mut out = Vec::new();
+    for (pos, (d, (vid, nonce))) in digests.iter().zip(voter_nonces).enumerate() {
+        let pos = u32::try_from(pos).unwrap_or(u32::MAX);
+        if by_digest.exists(params![eid.as_slice(), d.as_slice()])? {
+            out.push((pos, AdmissionError::DuplicatePackage));
+        } else if by_nonce.exists(params![eid.as_slice(), vid.as_slice(), nonce.as_slice()])? {
+            out.push((pos, AdmissionError::ReusedNonce));
+        }
+    }
+    Ok(out)
+}
+
+/// Appends the batch in flight to the log, in one IMMEDIATE transaction that first checks
+/// `state = 'ready'`, that no manifest exists and that `batch_no` is the next index; otherwise
+/// `InvalidState` and nothing is inserted (D7.0: no entry after the manifest).
+pub fn commit_batch(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    inflight: &InFlight,
+    cert: &CustodyCertificate,
+    log_head: &Digest,
+    now: i64,
+) -> Result<(), HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let state = state_of(&tx, eid)?;
+    if state != ElectionState::Ready || stored_manifest(&tx, eid)?.is_some() {
+        return Err(HubStoreError::InvalidState(state));
+    }
+    let count: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM log_entries WHERE election_id = ?1",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?;
+    if count != inflight.batch_no {
+        return Err(HubStoreError::InvalidState(state));
+    }
+    tx.execute(
+        "INSERT INTO log_entries (election_id, batch_no, prev_head, d_b, k, cert, log_head, committed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            eid.as_slice(),
+            inflight.batch_no,
+            inflight.prev_head.as_slice(),
+            inflight.d_b.as_slice(),
+            inflight.k,
+            encode(cert)?,
+            log_head.as_slice(),
+            now
+        ],
+    )?;
+    {
+        let b = &inflight.batch;
+        let mut stmt = tx.prepare(
+            "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let rows = b
+            .packages
+            .iter()
+            .zip(&b.digests)
+            .zip(b.voter_ids.iter().zip(&b.nonces));
+        for (pos, ((bytes, d), (vid, nonce))) in rows.enumerate() {
+            let pos = u32::try_from(pos).map_err(|_| HubStoreError::Corrupt("position"))?;
+            stmt.execute(params![
+                eid.as_slice(),
+                inflight.batch_no,
+                pos,
+                d.as_slice(),
+                vid.as_slice(),
+                nonce.as_slice(),
+                bytes
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn entry_from_row(
+    batch_no: u32,
+    prev_head: Vec<u8>,
+    d_b: Vec<u8>,
+    k: u32,
+    cert: Vec<u8>,
+    log_head: Vec<u8>,
+) -> Result<LogEntryInfo, HubStoreError> {
+    Ok(LogEntryInfo {
+        batch_no,
+        prev_head: d32(prev_head)?,
+        d_b: d32(d_b)?,
+        k,
+        cert: decode(&cert)?,
+        log_head: d32(log_head)?,
+    })
+}
+
+/// The log, in `batch_no` order.
+pub fn log_entries(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<LogEntryInfo>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries WHERE election_id = ?1 ORDER BY batch_no",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((
+            r.get::<_, u32>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+            r.get::<_, u32>(3)?,
+            r.get::<_, Vec<u8>>(4)?,
+            r.get::<_, Vec<u8>>(5)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (n, p, d, k, c, h) = r?;
+        out.push(entry_from_row(n, p, d, k, c, h)?);
+    }
+    Ok(out)
+}
+
+/// A log entry and its packages in position order.
+pub type StoredBatch = (LogEntryInfo, Vec<Vec<u8>>);
+
+/// One log entry with its packages in position order.
+pub fn batch(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Option<StoredBatch>, HubStoreError> {
+    let row = conn
+        .query_row(
+            "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries WHERE election_id = ?1 AND batch_no = ?2",
+            params![eid.as_slice(), n],
+            |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, u32>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, Vec<u8>>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((n, p, d, k, c, h)) = row else {
+        return Ok(None);
+    };
+    let entry = entry_from_row(n, p, d, k, c, h)?;
+    let mut stmt = conn.prepare(
+        "SELECT bytes FROM log_packages WHERE election_id = ?1 AND batch_no = ?2 ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut packages = Vec::new();
+    for r in rows {
+        packages.push(r?);
+    }
+    Ok(Some((entry, packages)))
+}
+
+/// Every stored report with its `frozen` flag, `ORDER BY idx`.
+pub fn reports(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<(ExclusionReport, bool)>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT report, frozen FROM exclusion_reports WHERE election_id = ?1 ORDER BY idx",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (b, frozen) = r?;
+        out.push((decode(&b)?, frozen == 1));
+    }
+    Ok(out)
+}
+
+pub fn report_count(conn: &Connection, eid: &ElectionId) -> Result<u32, HubStoreError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM exclusion_reports WHERE election_id = ?1",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Inserts a tally message (first one per index kept) only while the election is `Tallying`.
+/// Returns whether it was stored; a differing re-send is logged at error level.
+fn insert_tally_msg(
+    conn: &Connection,
+    table: &'static str,
+    column: &'static str,
+    eid: &ElectionId,
+    index: u8,
+    bytes: &[u8],
+    now: Option<i64>,
+) -> Result<bool, HubStoreError> {
+    let state = state_of(conn, eid)?;
+    if state != ElectionState::Tallying {
+        return Err(HubStoreError::InvalidState(state));
+    }
+    let existing: Option<Vec<u8>> = conn
+        .query_row(
+            &format!("SELECT {column} FROM {table} WHERE election_id = ?1 AND idx = ?2"),
+            params![eid.as_slice(), index],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(existing) = existing {
+        if existing != bytes {
+            tracing::error!(
+                election = %wardens_protocol::wire::hex32(eid),
+                index,
+                table,
+                "differing re-send ignored; the first message is kept"
+            );
+        }
+        return Ok(false);
+    }
+    match now {
+        Some(now) => conn.execute(
+            &format!(
+                "INSERT INTO {table} (election_id, idx, {column}, received_at) VALUES (?1, ?2, ?3, ?4)"
+            ),
+            params![eid.as_slice(), index, bytes, now],
+        )?,
+        None => conn.execute(
+            &format!("INSERT INTO {table} (election_id, idx, {column}) VALUES (?1, ?2, ?3)"),
+            params![eid.as_slice(), index, bytes],
+        )?,
+    };
+    Ok(true)
+}
+
+pub fn insert_partial(
+    conn: &Connection,
+    p: &PartialResult,
+    now: i64,
+) -> Result<bool, HubStoreError> {
+    insert_tally_msg(
+        conn,
+        "partials",
+        "partial",
+        &p.election_id,
+        p.index,
+        &encode(p)?,
+        Some(now),
+    )
+}
+
+pub fn insert_abstain(conn: &Connection, a: &Abstain) -> Result<bool, HubStoreError> {
+    insert_tally_msg(
+        conn,
+        "abstains",
+        "abstain",
+        &a.election_id,
+        a.index,
+        &encode(a)?,
+        None,
+    )
+}
+
+/// Stored partials, `ORDER BY idx`.
+pub fn partials(conn: &Connection, eid: &ElectionId) -> Result<Vec<PartialResult>, HubStoreError> {
+    let mut stmt =
+        conn.prepare("SELECT partial FROM partials WHERE election_id = ?1 ORDER BY idx")?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(decode(&r?)?);
+    }
+    Ok(out)
+}
+
+/// Stored abstains, `ORDER BY idx`.
+pub fn abstains(conn: &Connection, eid: &ElectionId) -> Result<Vec<Abstain>, HubStoreError> {
+    let mut stmt =
+        conn.prepare("SELECT abstain FROM abstains WHERE election_id = ?1 ORDER BY idx")?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(decode(&r?)?);
+    }
+    Ok(out)
+}
+
+/// Records when the theta-th valid partial arrived (only if not yet set). Returns the stored
+/// value.
+pub fn set_theta_reached(
+    conn: &Connection,
+    eid: &ElectionId,
+    now: i64,
+) -> Result<Option<i64>, HubStoreError> {
+    conn.execute(
+        "UPDATE elections SET theta_reached_at = ?2 WHERE election_id = ?1 AND theta_reached_at IS NULL",
+        params![eid.as_slice(), now],
+    )?;
+    Ok(conn.query_row(
+        "SELECT theta_reached_at FROM elections WHERE election_id = ?1",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?)
+}
+
+/// `Tallying -> Finished`: stores the result and the state in one transaction.
+pub fn finish(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    result: &ElectionResult,
+) -> Result<(), HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let state = state_of(&tx, eid)?;
+    if state != ElectionState::Tallying {
+        return Err(HubStoreError::InvalidState(state));
+    }
+    tx.execute(
+        "INSERT INTO results (election_id, bytes) VALUES (?1, ?2)",
+        params![eid.as_slice(), encode(result)?],
+    )?;
+    tx.execute(
+        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
+        params![eid.as_slice(), ElectionState::Finished.as_db_str()],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn stored_result(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<ElectionResult>, HubStoreError> {
+    let b: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT bytes FROM results WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(b.map(|b| decode(&b)).transpose()?)
+}
+
+// ------------------------------------------------------------------ async wrapper
+
+/// The hub's single connection behind a mutex, used only inside `spawn_blocking`. After the
+/// dead flag is set (kill, crash point, shutdown) every write is refused.
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+    dead: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Db {
+    pub fn new(conn: Connection, dead: Arc<std::sync::atomic::AtomicBool>) -> Db {
+        Db {
+            conn: Arc::new(Mutex::new(conn)),
+            dead,
+        }
+    }
+
+    /// Runs a read-only closure on the blocking pool.
+    pub async fn read<T, F>(&self, f: F) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().unwrap_or_else(|p| p.into_inner());
+            f(&guard).map_err(HubError::from)
+        })
+        .await
+        .map_err(|e| HubError::Join(e.to_string()))?
+    }
+
+    /// Runs a writing closure on the blocking pool; refused once the hub is dead.
+    pub async fn write<T, F>(&self, f: F) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        let conn = self.conn.clone();
+        let dead = self.dead.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().unwrap_or_else(|p| p.into_inner());
+            if dead.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(HubError::Stopped);
+            }
+            f(&mut guard).map_err(HubError::from)
+        })
+        .await
+        .map_err(|e| HubError::Join(e.to_string()))?
+    }
+
+    /// Waits until no closure holds the connection (used by kill/shutdown so nothing of this
+    /// hub instance writes after they return).
+    pub async fn quiesce(&self) {
+        let conn = self.conn.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(conn.lock().unwrap_or_else(|p| p.into_inner()));
+        })
+        .await;
+    }
+}

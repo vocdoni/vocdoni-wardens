@@ -1,0 +1,436 @@
+//! HTTP API (D9): axum 0.8, routes from `wire::routes`, postcard bodies, `ApiError` errors.
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Serialize;
+use tokio::sync::oneshot;
+use wardens_protocol::ElectionId;
+use wardens_protocol::ceremony::ElectionKeySet;
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::wire::{
+    self, ApiError, BatchResponse, CensusResponse, CloseElection, CloseResponse, CreateElection,
+    CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse, HubToWarden, LogResponse,
+    MAX_BODY_BYTES, ManifestResponse, ResultResponse, SubmitBatch, WardenInfo, WardensResponse,
+    decode, parse_hex32, peek_envelope_count, routes,
+};
+
+use crate::error::{HubError, api_error, batch_rejected};
+use crate::worker::{ElectionCmd, spawn_worker};
+use crate::{AppState, now_ms, now_secs, sessions, store};
+
+pub fn router(app: AppState) -> Router {
+    Router::new()
+        .route(routes::HEALTH, get(health))
+        .route(routes::ELECTIONS, post(create_election))
+        .route(routes::ELECTION, get(get_election))
+        .route(routes::CENSUS, get(get_census))
+        .route(routes::BATCHES, post(submit_batch))
+        .route(routes::BATCH, get(get_batch))
+        .route(routes::CLOSE, post(close_election))
+        .route(routes::LOG, get(get_log))
+        .route(routes::MANIFEST, get(get_manifest))
+        .route(routes::EXCLUSIONS, get(get_exclusions))
+        .route(routes::RESULT, get(get_result))
+        .route(routes::WARDENS, get(get_wardens))
+        .route(routes::SESSION, get(sessions::ws_handler))
+        .layer(DefaultBodyLimit::disable())
+        .with_state(app)
+}
+
+/// An `ApiError` as an HTTP response (status from `ErrorCode::http_status`).
+pub struct ApiErr(pub ApiError);
+
+impl From<ApiError> for ApiErr {
+    fn from(e: ApiError) -> Self {
+        ApiErr(e)
+    }
+}
+
+impl From<HubError> for ApiErr {
+    fn from(e: HubError) -> Self {
+        ApiErr(ApiError::from(&e))
+    }
+}
+
+impl IntoResponse for ApiErr {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.0.code.http_status())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = wire::encode(&self.0).unwrap_or_default();
+        (status, [(header::CONTENT_TYPE, wire::CONTENT_TYPE)], body).into_response()
+    }
+}
+
+type ApiResult = Result<Response, ApiErr>;
+
+fn err(code: ErrorCode, detail: impl Into<String>) -> ApiErr {
+    ApiErr(api_error(code, detail))
+}
+
+fn ok<T: Serialize>(v: &T) -> ApiResult {
+    let body = wire::encode(v).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    Ok(([(header::CONTENT_TYPE, wire::CONTENT_TYPE)], body).into_response())
+}
+
+fn parse_id(s: &str) -> Result<ElectionId, ApiErr> {
+    parse_hex32(s).map_err(|_| err(ErrorCode::BadRequest, "election id must be 64 hex digits"))
+}
+
+/// Reads a POST body with the 64 MiB limit; over the limit -> `BodyTooLarge` before decoding
+/// (AC-E20). A declared `Content-Length` over the limit is refused without reading.
+async fn read_body(headers: &HeaderMap, body: Body) -> Result<Bytes, ApiErr> {
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > MAX_BODY_BYTES as u64) {
+        return Err(err(ErrorCode::BodyTooLarge, "body over 64 MiB"));
+    }
+    axum::body::to_bytes(body, MAX_BODY_BYTES)
+        .await
+        .map_err(|_| err(ErrorCode::BodyTooLarge, "body over 64 MiB"))
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiErr> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))
+}
+
+async fn health() -> Response {
+    axum::Json(serde_json::json!({"status": "ok"})).into_response()
+}
+
+// ---------------------------------------------------------------- POST
+
+async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: Body) -> ApiResult {
+    let bytes = read_body(&headers, body).await?;
+    let req: CreateElection =
+        decode(&bytes).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+    drop(bytes);
+    req.params
+        .validate(&app.registry.trusted, Some(now_secs()))
+        .map_err(|e| err(ErrorCode::InvalidParams, e.to_string()))?;
+    let (req, sig_ok) = blocking(move || {
+        let r = req.params.verify_create_sig(&req.organizer_sig);
+        (req, r)
+    })
+    .await?;
+    sig_ok.map_err(|e| err(ErrorCode::BadSignature, e.to_string()))?;
+    let eid = req.params.election_id;
+    if app
+        .db
+        .read(move |c| store::election_state(c, &eid))
+        .await?
+        .is_some()
+    {
+        return Err(err(ErrorCode::ElectionExists, "election already exists"));
+    }
+    let (req, census_ok) = blocking(move || {
+        let r = req.params.check_census(&req.census);
+        (req, r)
+    })
+    .await?;
+    census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e.to_string()))?;
+    if let Some(m) = req
+        .params
+        .committee
+        .iter()
+        .find(|m| !app.sessions.is_connected(m))
+    {
+        return Err(err(
+            ErrorCode::CommitteeNotConnected,
+            format!("committee member {} is not connected", wire::hex32(m)),
+        ));
+    }
+    if app.dead.is_dead() {
+        return Err(err(ErrorCode::Internal, "hub is stopping"));
+    }
+    let CreateElection {
+        params,
+        census,
+        organizer_sig,
+    } = req;
+    let (p, s, now) = (params.clone(), organizer_sig.clone(), now_ms());
+    app.db
+        .write(move |c| store::insert_election(c, &p, &s, &census, now))
+        .await?;
+    tracing::info!(election = %wire::hex32(&eid), nu = params.nu, "election created: KeyCeremony");
+    spawn_worker(app.clone(), eid);
+    for m in &params.committee {
+        app.sessions.push(
+            m,
+            HubToWarden::KeyCeremonyRequest {
+                params: params.clone(),
+                organizer_sig: organizer_sig.clone(),
+            },
+        );
+    }
+    ok(&CreateElectionResponse {
+        election_id: eid,
+        state: ElectionState::KeyCeremony,
+    })
+}
+
+async fn submit_batch(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let bytes = read_body(&headers, body).await?;
+    if bytes.get(..32) != Some(eid.as_slice()) {
+        return Err(err(ErrorCode::BadRequest, "path id differs from body id"));
+    }
+    let count =
+        peek_envelope_count(&bytes).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+    if count == 0 {
+        return Err(err(ErrorCode::EmptyBatch, "batch has no envelopes"));
+    }
+    if count > u64::from(app.config.max_batch) {
+        return Err(err(
+            ErrorCode::BatchTooLarge,
+            format!("{count} envelopes, max_batch is {}", app.config.max_batch),
+        ));
+    }
+    let req: SubmitBatch = decode(&bytes).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+    drop(bytes);
+    let Some(handle) = app.worker(&eid) else {
+        return Err(not_open_or_missing(&app, eid).await);
+    };
+    let Some(ctx) = app.ctx(&eid).await? else {
+        return Err(not_open_or_missing(&app, eid).await);
+    };
+    let validator = app.validator.clone();
+    let admitted = blocking(move || {
+        crate::admission::admit(&ctx.params, &ctx.census, validator.as_ref(), &req.envelopes)
+    })
+    .await?
+    .map_err(|errors| ApiErr(batch_rejected(errors)))?;
+    let (tx, rx) = oneshot::channel();
+    handle
+        .batches
+        .try_send(ElectionCmd::SubmitBatch {
+            batch: admitted,
+            reply: tx,
+        })
+        .map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                err(ErrorCode::Busy, "batch queue is full")
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                err(ErrorCode::NotOpen, "election is not open")
+            }
+        })?;
+    match rx.await {
+        Ok(Ok(resp)) => ok(&resp),
+        Ok(Err(e)) => Err(ApiErr(e)),
+        Err(_) => Err(err(ErrorCode::Internal, "election worker stopped")),
+    }
+}
+
+async fn not_open_or_missing(app: &AppState, eid: ElectionId) -> ApiErr {
+    match app.db.read(move |c| store::election_state(c, &eid)).await {
+        Ok(Some(_)) => err(ErrorCode::NotOpen, "election is not open"),
+        Ok(None) => err(ErrorCode::NotFound, "election not found"),
+        Err(e) => e.into(),
+    }
+}
+
+async fn close_election(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let bytes = read_body(&headers, body).await?;
+    let req: CloseElection =
+        decode(&bytes).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+    if req.election_id != eid {
+        return Err(err(ErrorCode::BadRequest, "path id differs from body id"));
+    }
+    let Some(stored) = app.db.read(move |c| store::load_election(c, &eid)).await? else {
+        return Err(err(ErrorCode::NotFound, "election not found"));
+    };
+    let params = stored.params;
+    blocking(move || params.verify_close_sig(&req.organizer_sig))
+        .await?
+        .map_err(|e| err(ErrorCode::BadSignature, e.to_string()))?;
+    if let Some(h) = app.worker(&eid) {
+        let (tx, rx) = oneshot::channel();
+        if h.cmds.send(ElectionCmd::Close { reply: tx }).is_ok()
+            && let Ok(r) = rx.await
+        {
+            return match r {
+                Ok(state) => ok(&CloseResponse { state }),
+                Err(e) => Err(ApiErr(e)),
+            };
+        }
+    }
+    // No worker: terminal elections answer with their stored state.
+    match app.db.read(move |c| store::election_state(c, &eid)).await? {
+        Some(state) if state.is_terminal() => ok(&CloseResponse { state }),
+        Some(_) => Err(err(ErrorCode::Internal, "election worker stopped")),
+        None => Err(err(ErrorCode::NotFound, "election not found")),
+    }
+}
+
+// ---------------------------------------------------------------- GET
+
+fn not_found() -> ApiErr {
+    err(ErrorCode::NotFound, "election not found")
+}
+
+async fn get_election(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let info = app
+        .db
+        .read(move |c| {
+            let Some(e) = store::load_election(c, &eid)? else {
+                return Ok(None);
+            };
+            let (key_set, batch_count, log_head) = if e.genesis.is_some() {
+                let keys = store::keys(c, &eid)?;
+                let (n, head) = store::log_len_and_head(c, &eid)?;
+                (
+                    Some(ElectionKeySet {
+                        params: e.params.clone(),
+                        keys,
+                    }),
+                    n,
+                    Some(head),
+                )
+            } else {
+                (None, 0, None)
+            };
+            Ok(Some(ElectionInfo {
+                params: e.params,
+                organizer_sig: e.organizer_sig,
+                state: e.state,
+                key_set,
+                batch_count,
+                log_head,
+            }))
+        })
+        .await?
+        .ok_or_else(not_found)?;
+    ok(&info)
+}
+
+async fn get_census(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let census = app
+        .db
+        .read(move |c| {
+            if store::election_state(c, &eid)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(store::census_list(c, &eid)?))
+        })
+        .await?
+        .ok_or_else(not_found)?;
+    ok(&CensusResponse { census })
+}
+
+async fn get_log(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let entries = app
+        .db
+        .read(move |c| {
+            if store::election_state(c, &eid)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(store::log_entries(c, &eid)?))
+        })
+        .await?
+        .ok_or_else(not_found)?;
+    ok(&LogResponse { entries })
+}
+
+async fn get_batch(
+    State(app): State<AppState>,
+    Path((id, n)): Path<(String, String)>,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let n: u32 = n
+        .parse()
+        .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
+    let (entry, packages) = app
+        .db
+        .read(move |c| store::batch(c, &eid, n))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
+    ok(&BatchResponse { entry, packages })
+}
+
+async fn get_manifest(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let manifest = app
+        .db
+        .read(move |c| store::stored_manifest(c, &eid))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "no manifest"))?;
+    ok(&ManifestResponse { manifest })
+}
+
+async fn get_exclusions(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let resp = app
+        .db
+        .read(move |c| {
+            if store::election_state(c, &eid)?.is_none() {
+                return Ok(None);
+            }
+            let (frozen, late): (Vec<_>, Vec<_>) =
+                store::reports(c, &eid)?.into_iter().partition(|(_, f)| *f);
+            Ok(Some(ExclusionsResponse {
+                frozen_reports: frozen.into_iter().map(|(r, _)| r).collect(),
+                late_reports: late.into_iter().map(|(r, _)| r).collect(),
+                set: store::stored_exclusion_set(c, &eid)?,
+            }))
+        })
+        .await?
+        .ok_or_else(not_found)?;
+    ok(&resp)
+}
+
+async fn get_result(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let resp = app
+        .db
+        .read(move |c| {
+            let Some(state) = store::election_state(c, &eid)? else {
+                return Ok(None);
+            };
+            Ok(Some(ResultResponse {
+                state,
+                result: store::stored_result(c, &eid)?,
+                partials: store::partials(c, &eid)?,
+                abstains: store::abstains(c, &eid)?,
+            }))
+        })
+        .await?
+        .ok_or_else(not_found)?;
+    ok(&resp)
+}
+
+/// Informational only (never a trust anchor); ascending `WardenId` order.
+async fn get_wardens(State(app): State<AppState>) -> ApiResult {
+    let wardens = app
+        .registry
+        .trusted
+        .iter()
+        .map(|(id, pk)| WardenInfo {
+            warden_id: *id,
+            slh_pk: pk.as_bytes().to_vec(),
+            display_name: app.registry.names.get(id).cloned().unwrap_or_default(),
+            connected: app.sessions.is_connected(id),
+        })
+        .collect();
+    ok(&WardensResponse { wardens })
+}

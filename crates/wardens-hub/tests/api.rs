@@ -1,0 +1,528 @@
+//! HTTP API (D5.2, D6.1-2, D7.0 close, D9): validation, admission errors (AC-E11), limits
+//! before parsing (AC-E20), batch queue, close semantics.
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use wardens_crypto::UserSigningKey;
+use wardens_protocol::ceremony::key_set_digest;
+use wardens_protocol::package::{BallotEnvelope, PackageLayout, build_package};
+use wardens_protocol::params::voter_id;
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::wire::{
+    AdmissionError, ApiError, BatchCommittedResponse, CensusResponse, CloseResponse,
+    CreateElectionResponse, ErrorCode, HubToWarden, MAX_BODY_BYTES, WardensResponse, decode,
+    encode, routes,
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_election_validates_and_pushes_ceremony() {
+    let mut c = Cluster::start("api_create", 3, |_| {}).await;
+    let mut org = Org::new(10, &ElectionSpec::new(3, 2, 2, 2, 3));
+
+    // D2 validation with the hub registry as the trusted set.
+    let mut bad = Org::new(11, &ElectionSpec::new(3, 2, 2, 2, 3));
+    bad.params.theta = 4;
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &bad.create()).await;
+    assert_eq!((s, e.code), (400, ErrorCode::InvalidParams));
+    let mut expired = Org::new(12, &ElectionSpec::new(3, 2, 2, 2, 3));
+    expired.params.start = now_s() - 20;
+    expired.params.end = now_s() - 10;
+    let (_, e) = c.http.post_err(routes::ELECTIONS, &expired.create()).await;
+    assert_eq!(e.code, ErrorCode::InvalidParams);
+
+    let body = org.create();
+    let r: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &body).await;
+    assert_eq!(r.election_id, org.eid());
+    assert_eq!(r.state, ElectionState::KeyCeremony);
+    for w in &mut c.wardens {
+        let push = w
+            .wait_push(Duration::from_secs(5), |m| {
+                matches!(m, HubToWarden::KeyCeremonyRequest { .. })
+            })
+            .await
+            .unwrap();
+        // The hub never edits params.
+        assert_eq!(
+            push,
+            HubToWarden::KeyCeremonyRequest {
+                params: body.params.clone(),
+                organizer_sig: body.organizer_sig.clone(),
+            }
+        );
+    }
+    let info = c
+        .http
+        .wait_state(&org.eid(), Duration::from_secs(30), |s| {
+            s == ElectionState::Ready
+        })
+        .await;
+    let ks = info.key_set.clone().unwrap();
+    assert_eq!(
+        ks.keys.iter().map(|k| k.index).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    for (w, k) in c.wardens.iter().zip(&ks.keys) {
+        assert_eq!(w.key(&org.eid()).unwrap(), *k);
+    }
+    let vks = ks.verify(&trusted(3), None).unwrap();
+    assert_eq!(
+        vks.key_set_digest,
+        key_set_digest(&org.params.digest(), &ks.keys)
+    );
+    assert_eq!(info.log_head, Some(vks.genesis));
+    assert_eq!(info.batch_count, 0);
+
+    // The id is fresh only once.
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &org.create()).await;
+    assert_eq!((s, e.code), (409, ErrorCode::ElectionExists));
+    let census: CensusResponse = c.http.get_ok(&routes::census(&org.eid())).await;
+    assert_eq!(census.census, org.census);
+    // Unknown election and a missing manifest are 404 NotFound.
+    let (s, b) = c.http.get(&routes::election(&[0xEE; 32])).await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (404, ErrorCode::NotFound)
+    );
+    let (s, _) = c.http.get(&routes::manifest(&org.eid())).await;
+    assert_eq!(s, 404);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_rejects_bad_signature_census_mismatch_and_unconnected_committee() {
+    let mut c = Cluster::start("api_create_reject", 4, |_| {}).await;
+    c.wardens[3].disconnect();
+    let http = c.http.clone();
+    wait_for(Duration::from_secs(5), || {
+        let http = http.clone();
+        async move {
+            let w: WardensResponse = http.get_ok(routes::WARDENS).await;
+            (!w.wardens
+                .iter()
+                .find(|w| w.warden_id == wid(3))
+                .unwrap()
+                .connected)
+                .then_some(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut org = Org::new(20, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let mut body = org.create();
+    body.organizer_sig[5] ^= 1;
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &body).await;
+    assert_eq!((s, e.code), (400, ErrorCode::BadSignature));
+
+    let mut body = org.create();
+    body.census.pop();
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &body).await;
+    assert_eq!((s, e.code), (400, ErrorCode::CensusMismatch));
+    let mut body = org.create();
+    body.census[0] = [0u8; 32];
+    let (_, e) = c.http.post_err(routes::ELECTIONS, &body).await;
+    assert_eq!(e.code, ErrorCode::CensusMismatch);
+
+    let mut spec = ElectionSpec::new(3, 2, 2, 1, 3);
+    spec.committee = vec![0, 1, 3];
+    let mut offline = Org::new(21, &spec);
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &offline.create()).await;
+    assert_eq!((s, e.code), (409, ErrorCode::CommitteeNotConnected));
+
+    // A committee member outside the registry fails D2 validation.
+    spec.committee = vec![0, 1, 6];
+    let mut untrusted = Org::new(22, &spec);
+    let (_, e) = c
+        .http
+        .post_err(routes::ELECTIONS, &untrusted.create())
+        .await;
+    assert_eq!(e.code, ErrorCode::InvalidParams);
+
+    for eid in [org.eid(), offline.eid(), untrusted.eid()] {
+        let (s, _) = c.http.get(&routes::election(&eid)).await;
+        assert_eq!(s, 404, "a rejected election must not be stored");
+    }
+    // The valid request still goes through afterwards.
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &org.create()).await;
+    c.kill().await;
+}
+
+fn resign(pkg: Vec<u8>, sk: &UserSigningKey) -> BallotEnvelope {
+    BallotEnvelope::sign(pkg, sk, &mut rng(99)).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_errors_are_specific() {
+    let c = Cluster::start("api_admission", 3, |_| {}).await;
+    let mut org = Org::new(30, &ElectionSpec::new(3, 2, 2, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let layout = PackageLayout::new(&org.params);
+    let outsider = UserSigningKey::generate(&mut rng(31));
+    let outsider_id = voter_id(outsider.public_key().as_bytes());
+
+    let e0 = org.ballot(&vks, 0, &[1, 2]);
+    let e1 = {
+        let pkg = build_package(&vks, &outsider_id, &[1, 1], &mut rng(32)).unwrap();
+        resign(pkg, &outsider)
+    };
+    let mut e2 = org.ballot(&vks, 1, &[0, 1]);
+    e2.voter_sig[10] ^= 1;
+    let mut e3 = org.ballot(&vks, 2, &[0, 1]);
+    e3.voter_pk = org.voters[1].public_key().as_bytes().to_vec();
+    let e4 = e0.clone();
+    let reused = {
+        let mut pkg = e0.package.clone();
+        let ct = layout.ct_range(1).unwrap();
+        pkg[ct.start] ^= 1;
+        resign(pkg, &org.voters[0])
+    };
+    let e6 = {
+        let mut pkg = e0.package.clone();
+        pkg.pop();
+        resign(pkg, &org.voters[0])
+    };
+    let e7 = {
+        let mut pkg = e0.package.clone();
+        pkg[1] ^= 1;
+        resign(pkg, &org.voters[0])
+    };
+    let mut e8 = org.ballot(&vks, 1, &[0, 0]);
+    e8.voter_pk.truncate(100);
+    let mut e9 = org.ballot(&vks, 2, &[0, 0]);
+    e9.validity_proof = Some(vec![1, 2, 3]);
+
+    let batch = org.batch(vec![
+        e0.clone(),
+        e1,
+        e2,
+        e3,
+        e4,
+        reused.clone(),
+        e6,
+        e7,
+        e8,
+        e9,
+    ]);
+    let (s, e) = c.http.post_err(&routes::batches(&org.eid()), &batch).await;
+    assert_eq!((s, e.code), (422, ErrorCode::BatchRejected));
+    assert_eq!(
+        e.batch_errors,
+        vec![
+            (1, AdmissionError::NotInCensus),
+            (2, AdmissionError::BadVoterSignature),
+            (3, AdmissionError::VoterIdMismatch),
+            (4, AdmissionError::DuplicatePackage),
+            (5, AdmissionError::ReusedNonce),
+            (6, AdmissionError::Malformed),
+            (7, AdmissionError::WrongElection),
+            (8, AdmissionError::BadVoterSignature),
+            (9, AdmissionError::InvalidProof),
+        ]
+    );
+    // Nothing was offered or logged.
+    assert_eq!(c.http.info(&org.eid()).await.batch_count, 0);
+
+    // Duplicates against the committed log.
+    let r: BatchCommittedResponse = c
+        .http
+        .post_ok(&routes::batches(&org.eid()), &org.batch(vec![e0.clone()]))
+        .await;
+    assert_eq!(r.certificate.batch_no, 0);
+    let (_, e) = c
+        .http
+        .post_err(&routes::batches(&org.eid()), &org.batch(vec![e0]))
+        .await;
+    assert_eq!(e.batch_errors, vec![(0, AdmissionError::DuplicatePackage)]);
+    let (_, e) = c
+        .http
+        .post_err(&routes::batches(&org.eid()), &org.batch(vec![reused]))
+        .await;
+    assert_eq!(e.batch_errors, vec![(0, AdmissionError::ReusedNonce)]);
+    // The path id must equal the body id.
+    let (s, e) = c
+        .http
+        .post_err(&routes::batches(&[1u8; 32]), &{
+            let b = org.ballot(&vks, 1, &[1, 1]);
+            org.batch(vec![b])
+        })
+        .await;
+    assert_eq!((s, e.code), (400, ErrorCode::BadRequest));
+    c.kill().await;
+}
+
+/// A raw HTTP/1.1 POST of `len` zero bytes (declared `Content-Length`, or chunked), reading the
+/// response while still writing: the hub answers before the body ends and drops the rest.
+async fn raw_post(
+    addr: std::net::SocketAddr,
+    path: &str,
+    first: &[u8],
+    len: usize,
+    chunked: bool,
+) -> (u16, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut rd, mut wr) = stream.into_split();
+    let framing = if chunked {
+        "Transfer-Encoding: chunked".to_string()
+    } else {
+        format!("Content-Length: {len}")
+    };
+    let head =
+        format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\n{framing}\r\nConnection: close\r\n\r\n");
+    let mut first_chunk = vec![0u8; 1 << 20];
+    first_chunk[..first.len()].copy_from_slice(first);
+    let writer = tokio::spawn(async move {
+        wr.write_all(head.as_bytes()).await?;
+        let zeros = vec![0u8; 1 << 20];
+        let mut left = len;
+        let mut chunk = &first_chunk;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            if chunked {
+                wr.write_all(format!("{n:x}\r\n").as_bytes()).await?;
+            }
+            wr.write_all(&chunk[..n]).await?;
+            if chunked {
+                wr.write_all(b"\r\n").await?;
+            }
+            left -= n;
+            chunk = &zeros;
+        }
+        if chunked {
+            wr.write_all(b"0\r\n\r\n").await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(30), rd.read_to_end(&mut resp)).await;
+    writer.abort();
+    let split = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("no HTTP response received")
+        + 4;
+    let head = String::from_utf8_lossy(&resp[..split]).to_ascii_lowercase();
+    let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+    let mut body = resp[split..].to_vec();
+    if let Some(cl) = head.lines().find_map(|l| l.strip_prefix("content-length:")) {
+        body.truncate(cl.trim().parse().unwrap());
+    } else if head.contains("transfer-encoding: chunked") {
+        let nl = body.windows(2).position(|w| w == b"\r\n").unwrap();
+        let n = usize::from_str_radix(std::str::from_utf8(&body[..nl]).unwrap(), 16).unwrap();
+        body = body[nl + 2..nl + 2 + n].to_vec();
+    }
+    (status, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn body_over_64_mib_and_batch_over_max_are_rejected_before_parsing() {
+    let dir = tmpdir("api_limits");
+    let mut cfg = hub_config(&dir, 3);
+    cfg.max_batch = 2;
+    let hub = start_hub(cfg).await;
+    let http = Http::new(hub.addr);
+    let eid = [0x5Au8; 32];
+
+    // A declared length over 64 MiB, and a chunked body that grows past it: both 413
+    // BodyTooLarge before any decoding.
+    for chunked in [false, true] {
+        let (s, b) = raw_post(
+            hub.addr,
+            &routes::batches(&eid),
+            &eid,
+            MAX_BODY_BYTES + 1,
+            chunked,
+        )
+        .await;
+        assert_eq!(
+            (s, decode::<ApiError>(&b).unwrap().code),
+            (413, ErrorCode::BodyTooLarge)
+        );
+        let (s, b) = raw_post(
+            hub.addr,
+            routes::ELECTIONS,
+            &[],
+            MAX_BODY_BYTES + 1,
+            chunked,
+        )
+        .await;
+        assert_eq!(
+            (s, decode::<ApiError>(&b).unwrap().code),
+            (413, ErrorCode::BodyTooLarge)
+        );
+    }
+
+    // K = 3 > max_batch followed by garbage: refused on the count alone, nothing is parsed.
+    let mut body = eid.to_vec();
+    body.push(3);
+    body.extend(std::iter::repeat_n(0xFF, 64));
+    let (s, b) = http.post(&routes::batches(&eid), body).await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (413, ErrorCode::BatchTooLarge)
+    );
+    // A huge declared count with a tiny body.
+    let mut body = eid.to_vec();
+    body.extend([0x80, 0x80, 0x80, 0x01]);
+    let (s, b) = http.post(&routes::batches(&eid), body).await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (413, ErrorCode::BatchTooLarge)
+    );
+    // K = 0.
+    let mut body = eid.to_vec();
+    body.push(0);
+    let (s, b) = http.post(&routes::batches(&eid), body).await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (400, ErrorCode::EmptyBatch)
+    );
+    // K = 1 with garbage reaches the decoder: BadRequest, not a size error.
+    let mut body = eid.to_vec();
+    body.push(1);
+    body.extend(std::iter::repeat_n(0xFF, 64));
+    let (s, b) = http.post(&routes::batches(&eid), body).await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (400, ErrorCode::BadRequest)
+    );
+    hub.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_full_returns_busy() {
+    let mut c = Cluster::start("api_busy", 3, |cfg| {
+        cfg.max_queued_batches = 1;
+        cfg.timeouts.ack_timeout = Duration::from_secs(4);
+    })
+    .await;
+    let mut org = Org::new(40, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let path = routes::batches(&org.eid());
+    let b1 = encode(&{
+        let b = org.ballot(&vks, 0, &[1]);
+        org.batch(vec![b])
+    })
+    .unwrap();
+    let b2 = encode(&{
+        let b = org.ballot(&vks, 1, &[1]);
+        org.batch(vec![b])
+    })
+    .unwrap();
+    let b3 = {
+        let b = org.ballot(&vks, 2, &[1]);
+        org.batch(vec![b])
+    };
+    let h = c.http.clone();
+    let p = path.clone();
+    let t1 = tokio::spawn(async move { h.post(&p, b1).await });
+    c.wardens[0]
+        .wait_push(Duration::from_secs(5), |m| {
+            matches!(m, HubToWarden::CustodyOffer { .. })
+        })
+        .await
+        .unwrap();
+    let h = c.http.clone();
+    let p = path.clone();
+    let t2 = tokio::spawn(async move { h.post(&p, b2).await });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let (s, e) = c.http.post_err(&path, &b3).await;
+    assert_eq!((s, e.code), (503, ErrorCode::Busy));
+    for t in [t1, t2] {
+        let (s, b) = t.await.unwrap();
+        assert_eq!(
+            (s, decode::<ApiError>(&b).unwrap().code),
+            (503, ErrorCode::InsufficientCustody)
+        );
+    }
+    assert_eq!(c.http.info(&org.eid()).await.batch_count, 0);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_before_start_is_invalid_state_and_idempotent_after() {
+    let mut c = Cluster::start("api_close", 3, |_| {}).await;
+    let mut spec = ElectionSpec::new(3, 2, 2, 1, 3);
+    spec.start = now_s() + 12;
+    let mut org = Org::new(50, &spec);
+    let vks = c.ready(&mut org).await;
+    let close = routes::close(&org.eid());
+
+    let (s, e) = c.http.post_err(&close, &org.close()).await;
+    assert_eq!((s, e.code), (409, ErrorCode::InvalidState));
+    let mut bad = org.close();
+    bad.organizer_sig[0] ^= 1;
+    let (s, e) = c.http.post_err(&close, &bad).await;
+    assert_eq!((s, e.code), (400, ErrorCode::BadSignature));
+    let ballot = org.ballot(&vks, 0, &[1]);
+    let (s, e) = c
+        .http
+        .post_err(
+            &routes::batches(&org.eid()),
+            &org.batch(vec![ballot.clone()]),
+        )
+        .await;
+    assert_eq!((s, e.code), (409, ErrorCode::NotOpen));
+
+    let start = org.params.start;
+    wait_for(Duration::from_secs(20), || async move {
+        (now_s() >= start).then_some(())
+    })
+    .await
+    .unwrap();
+    let _: BatchCommittedResponse = c
+        .http
+        .post_ok(&routes::batches(&org.eid()), &org.batch(vec![ballot]))
+        .await;
+    let r: CloseResponse = c.http.post_ok(&close, &org.close()).await;
+    assert_eq!(r.state, ElectionState::Closing);
+    for w in &mut c.wardens {
+        let m = w
+            .wait_push(Duration::from_secs(5), |m| {
+                matches!(m, HubToWarden::TallyStart { .. })
+            })
+            .await
+            .unwrap();
+        let HubToWarden::TallyStart { manifest } = m else {
+            unreachable!()
+        };
+        assert_eq!(manifest.batch_count, 1);
+    }
+    // Idempotent in Closing or later: returns the current state.
+    let r: CloseResponse = c.http.post_ok(&close, &org.close()).await;
+    assert!(matches!(
+        r.state,
+        ElectionState::Closing | ElectionState::Tallying | ElectionState::Finished
+    ));
+    c.http
+        .wait_state(&org.eid(), Duration::from_secs(30), |s| {
+            s == ElectionState::Finished
+        })
+        .await;
+    let r: CloseResponse = c.http.post_ok(&close, &org.close()).await;
+    assert_eq!(r.state, ElectionState::Finished);
+    let (s, e) = c
+        .http
+        .post_err(&routes::batches(&org.eid()), &{
+            let b = org.ballot(&vks, 1, &[1]);
+            org.batch(vec![b])
+        })
+        .await;
+    assert_eq!((s, e.code), (409, ErrorCode::NotOpen));
+
+    // Close during the key ceremony is InvalidState too.
+    c.wardens[2].set_behavior(|b| b.ceremony = false);
+    let mut org2 = Org::new(51, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &org2.create()).await;
+    let (s, e) = c
+        .http
+        .post_err(&routes::close(&org2.eid()), &org2.close())
+        .await;
+    assert_eq!((s, e.code), (409, ErrorCode::InvalidState));
+    c.kill().await;
+}

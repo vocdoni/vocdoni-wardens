@@ -1,0 +1,120 @@
+//! `wardens-hub`: the hub daemon. The warden registry is admin config only (D2): a file in the
+//! `parse_warden_list` format (`<slh_pk hex> <display name>` per line).
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow};
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+use wardens_hub::{HubConfig, RegisteredWarden};
+use wardens_protocol::params::parse_warden_list;
+
+#[derive(Parser, Debug)]
+#[command(name = "wardens-hub", version, about = "Masked Shamir wardens hub")]
+struct Args {
+    /// Listen address (port 0 picks a free port).
+    #[arg(long, default_value = "127.0.0.1:8700")]
+    listen: SocketAddr,
+    /// Directory of the sqlite database.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Warden registry file: one `<slh_pk hex> <display name>` per line.
+    #[arg(long)]
+    registry: PathBuf,
+    /// Maximum envelopes per batch.
+    #[arg(long)]
+    max_batch: Option<u32>,
+    /// Admitted batches queued per election before `Busy`.
+    #[arg(long)]
+    max_queued_batches: Option<usize>,
+    /// Custody ack timeout per batch (default 30).
+    #[arg(long)]
+    ack_timeout_secs: Option<u64>,
+    /// Key ceremony timeout (default 60).
+    #[arg(long)]
+    ceremony_timeout_secs: Option<u64>,
+    /// Exclusion report timeout after close (default 120).
+    #[arg(long)]
+    report_timeout_secs: Option<u64>,
+    /// Tally deadline after close (default 3600).
+    #[arg(long)]
+    tally_deadline_secs: Option<u64>,
+    /// Grace after the theta-th partial (default 10).
+    #[arg(long)]
+    partial_grace_secs: Option<u64>,
+}
+
+fn secs(v: Option<u64>, target: &mut Duration) {
+    if let Some(s) = v {
+        *target = Duration::from_secs(s);
+    }
+}
+
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    let args = Args::parse();
+    let text = std::fs::read_to_string(&args.registry)
+        .with_context(|| format!("reading registry {}", args.registry.display()))?;
+    let wardens: Vec<RegisteredWarden> = parse_warden_list(&text)
+        .map_err(|e| anyhow!("registry {}: {e}", args.registry.display()))?
+        .into_iter()
+        .map(|(slh_pk, display_name)| RegisteredWarden {
+            slh_pk,
+            display_name,
+        })
+        .collect();
+    if wardens.is_empty() {
+        return Err(anyhow!(
+            "registry {} lists no warden",
+            args.registry.display()
+        ));
+    }
+    let mut cfg = HubConfig::with_defaults(args.listen, args.data_dir, wardens);
+    if let Some(n) = args.max_batch {
+        cfg.max_batch = n;
+    }
+    if let Some(n) = args.max_queued_batches {
+        cfg.max_queued_batches = n;
+    }
+    let t = &mut cfg.timeouts;
+    secs(args.ack_timeout_secs, &mut t.ack_timeout);
+    secs(args.ceremony_timeout_secs, &mut t.ceremony_timeout);
+    secs(args.report_timeout_secs, &mut t.report_timeout);
+    secs(args.tally_deadline_secs, &mut t.tally_deadline);
+    secs(args.partial_grace_secs, &mut t.partial_grace);
+    let n = cfg.wardens.len();
+    let hub = wardens_hub::run(cfg).await.context("starting the hub")?;
+    tracing::info!(addr = %hub.addr, wardens = n, "wardens-hub running");
+    stop_signal().await;
+    tracing::info!("shutting down");
+    hub.shutdown().await;
+    Ok(())
+}
