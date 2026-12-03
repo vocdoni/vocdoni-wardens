@@ -1,0 +1,944 @@
+//! Handler tests: `Node::handle_push` / `reconcile_all` against an in-memory hub, no sockets.
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+
+use common::*;
+use wardens_crypto::{KemDecapsKey, KemSeed};
+use wardens_protocol::ceremony::seed_commit;
+use wardens_protocol::package::{parse_package, pkg_digest};
+use wardens_protocol::params::ElectionParams;
+use wardens_protocol::state::{ElectionState, FailReason};
+use wardens_protocol::tally::{ExclusionSet, compute_tally, exclusion_digest, select_counted};
+use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, encode, hex32};
+
+fn err_code(r: Option<WardenToHub>) -> ErrorCode {
+    match r {
+        Some(WardenToHub::Error { code, .. }) => code,
+        other => panic!("expected an Error reply, got {other:?}"),
+    }
+}
+
+fn seed_path(dir: &std::path::Path, eid: &[u8; 32]) -> std::path::PathBuf {
+    dir.join("secrets").join(format!("{}.seed", hex32(eid)))
+}
+
+fn status_counts(h: &Harness) -> (i64, i64, i64) {
+    (
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'bad_transport'"),
+        h.count("SELECT COUNT(*) FROM packages WHERE status IS NULL"),
+    )
+}
+
+/// Shares and K_i the node recovers for `pkg` (computed here from its seed file).
+fn node_secrets_for(params: &ElectionParams, seed: &[u8; 64], pkg: &[u8]) -> (Vec<u8>, [u8; 32]) {
+    let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(*seed));
+    let p = parse_package(params, pkg).unwrap();
+    let k = dk.decaps(&p.cts[0]);
+    let shares = wardens_protocol::package::open_share(params, 1, &dk, &p).unwrap();
+    let bytes = shares.iter().flat_map(|s| s.to_le_bytes()).collect();
+    (bytes, *k.as_bytes())
+}
+
+#[tokio::test]
+async fn ceremony_writes_seed_before_reply_and_is_idempotent() {
+    let h = Harness::new("ceremony_idempotent", election(&[0, 1, 2], 2, 2, 1, 2, 1));
+    let eid = h.e.eid();
+    let r1 = h.node.handle_push(h.e.ceremony_request()).await;
+    let Some(WardenToHub::ElectionKey(key)) = r1.clone() else {
+        panic!("expected ElectionKey, got {r1:?}");
+    };
+    // The seed is on disk (0600) by the time the reply exists, and it is the key's seed.
+    let path = seed_path(&h.dir, &eid);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let seed = KemSeed::from_bytes(read_node_seed(&h.dir, &eid).unwrap());
+    assert_eq!(key.index, 1);
+    assert_eq!(key.g, seed_commit(&eid, 1, &seed));
+    assert_eq!(
+        key.ek,
+        KemDecapsKey::from_seed(&seed).encaps_key().to_bytes()
+    );
+    key.verify(&h.e.params, &h.e.params.digest(), &trusted_all())
+        .unwrap();
+    // A repeated request returns the stored key byte for byte (no new seed, no new signature).
+    let r2 = h.node.handle_push(h.e.ceremony_request()).await;
+    assert_eq!(r1, r2);
+    assert_eq!(read_node_seed(&h.dir, &eid).unwrap(), *seed.as_bytes());
+    assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 1);
+    let stored: Vec<u8> = h
+        .db()
+        .query_row("SELECT election_key FROM elections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, encode(&key).unwrap());
+}
+
+#[tokio::test]
+async fn ceremony_rejects_untrusted_committee_and_bad_organizer_sig() {
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 2);
+    let eid = e.eid();
+    // Warden 2 is not in this node's local trusted set.
+    let dir = tmpdir("ceremony_untrusted");
+    let hub = fake_hub::FakeHub::default();
+    let node = open_node(&dir, &hub, trusted(&[0, 1]));
+    assert_eq!(
+        err_code(node.handle_push(e.ceremony_request()).await),
+        ErrorCode::InvalidParams
+    );
+    assert!(!seed_path(&dir, &eid).exists());
+    // Tampered organizer signature.
+    let h = Harness::new("ceremony_bad_sig", e);
+    let mut sig = h.e.organizer_sig.clone();
+    sig[10] ^= 1;
+    let req = HubToWarden::KeyCeremonyRequest {
+        params: h.e.params.clone(),
+        organizer_sig: sig,
+    };
+    assert_eq!(
+        err_code(h.node.handle_push(req).await),
+        ErrorCode::BadSignature
+    );
+    // Not a committee member.
+    let other = election(&[1, 2, 3], 2, 2, 1, 2, 3);
+    assert_eq!(
+        err_code(h.node.handle_push(other.ceremony_request()).await),
+        ErrorCode::InvalidParams
+    );
+    // Duplicate committee member [A, A, B] (AC-U8 at the warden).
+    let mut dup = election(&[0, 1, 2], 2, 2, 1, 2, 4);
+    dup.params.committee[2] = dup.params.committee[1];
+    assert_eq!(
+        err_code(h.node.handle_push(dup.ceremony_request()).await),
+        ErrorCode::InvalidParams
+    );
+    assert!(!seed_path(&h.dir, &h.e.eid()).exists());
+    assert!(!seed_path(&h.dir, &other.eid()).exists());
+    assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
+}
+
+#[tokio::test]
+async fn custody_stores_then_acks_then_opens() {
+    let mut h = Harness::new(
+        "custody_store_ack_open",
+        election(&[0, 1, 2], 2, 2, 2, 3, 5),
+    );
+    h.ready().await;
+    let good = h.ballot(0, &[1, 2]);
+    let good2 = h.ballot(1, &[0, 3]);
+    let bad = h.bad_ballot(2, &[4, 4], 1);
+    let packages = vec![good.clone(), bad.clone(), good2.clone()];
+    let genesis = h.head;
+    let reply = h.node.handle_push(h.offer(0, genesis, &packages)).await;
+    let Some(WardenToHub::CustodyAck(ack)) = reply else {
+        panic!("expected CustodyAck, got {reply:?}");
+    };
+    ack.verify(&h.e.params, &trusted_all()).unwrap();
+    assert_eq!(
+        (ack.batch_no, ack.prev_head, ack.k, ack.index),
+        (0, genesis, 3, 1)
+    );
+    // Stored durably together with the ack.
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 3);
+    assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 1);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 0"),
+        1
+    );
+    // Opened after the reply; only statuses are persisted.
+    h.node.idle().await;
+    assert_eq!(status_counts(&h), (2, 1, 0));
+    let bad_status: String = h
+        .db()
+        .query_row("SELECT status FROM packages WHERE position = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(bad_status, "bad_transport");
+    let m = h.node.metrics();
+    assert_eq!((m.packages_opened, m.acks_signed), (3, 1));
+    // No recovered share, K_i or seed bytes anywhere in the DB files.
+    let seed = read_node_seed(&h.dir, &h.e.eid()).unwrap();
+    for p in [&good, &good2] {
+        let (shares, k) = node_secrets_for(&h.e.params, &seed, p);
+        assert_absent(&h.dir, &k, "K_i");
+        assert_absent(&h.dir, &shares, "recovered shares");
+    }
+    for f in ["warden.db", "warden.db-wal", "warden.db-shm"] {
+        if let Ok(bytes) = std::fs::read(h.dir.join(f)) {
+            assert!(!bytes.windows(64).any(|w| w == seed), "seed in {f}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn custody_refuses_conflicting_committed_batch() {
+    let mut h = Harness::new("custody_conflict", election(&[0, 1, 2], 2, 2, 1, 4, 6));
+    h.ready().await;
+    let genesis = h.head;
+    let batch0 = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
+    let ack = h.commit(batch0.clone()).await;
+    // The same committed batch again: the stored ack, byte for byte.
+    let r = h.node.handle_push(h.offer(0, genesis, &batch0)).await;
+    assert_eq!(r, Some(WardenToHub::CustodyAck(ack.clone())));
+    // A different batch under the committed batch_no.
+    let other = vec![h.ballot(2, &[1])];
+    assert_eq!(
+        err_code(h.node.handle_push(h.offer(0, genesis, &other)).await),
+        ErrorCode::Conflict
+    );
+    // D_b that does not recompute from the bytes.
+    let mut offer = h.offer(1, h.head, &other);
+    if let HubToWarden::CustodyOffer { d_b, .. } = &mut offer {
+        d_b[0] ^= 1;
+    }
+    assert_eq!(
+        err_code(h.node.handle_push(offer).await),
+        ErrorCode::BadRequest
+    );
+    // A repeated pending offer re-sends the stored ack (no second signature).
+    let r1 = h.node.handle_push(h.offer(1, h.head, &other)).await;
+    let r2 = h.node.handle_push(h.offer(1, h.head, &other)).await;
+    assert!(matches!(r1, Some(WardenToHub::CustodyAck(_))));
+    assert_eq!(r1, r2);
+    assert_eq!(h.node.metrics().acks_signed, 2);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn custody_offer_ahead_triggers_catch_up() {
+    let mut h = Harness::new("custody_catch_up", election(&[0, 1, 2], 2, 2, 1, 4, 7));
+    h.ready().await;
+    // Batch 0 was committed by wardens 2 and 3 while the node was away.
+    let batch0 = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
+    h.hub_commit(batch0, vec![], &[2, 3]);
+    let head0 = h.head;
+    let batch1 = vec![h.ballot(2, &[0])];
+    let reply = h.node.handle_push(h.offer(1, head0, &batch1)).await;
+    let Some(WardenToHub::CustodyAck(ack)) = reply else {
+        panic!("expected CustodyAck, got {reply:?}");
+    };
+    assert_eq!((ack.batch_no, ack.prev_head), (1, head0));
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        1
+    );
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 0"),
+        1
+    );
+    // No ack was signed for the caught-up batch.
+    assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 1);
+    h.node.idle().await;
+    assert_eq!(status_counts(&h), (3, 0, 0));
+}
+
+#[tokio::test]
+async fn catch_up_rejects_bad_certificate_and_broken_chain() {
+    let mut h = Harness::new("catch_up_rejects", election(&[0, 1, 2], 2, 2, 1, 4, 8));
+    h.ready().await;
+    let genesis = h.head;
+    let batch0 = vec![h.ballot(0, &[1])];
+    let entry = h.hub_commit(batch0.clone(), vec![], &[2, 3]);
+    let batch1 = vec![h.ballot(1, &[0])];
+    let offer1 = h.offer(1, h.head, &batch1);
+    let nothing_stored = |h: &Harness| h.count("SELECT COUNT(*) FROM batches") == 0;
+
+    // (a) Forged ack: position 3 signed with warden 2's key -> fewer than q valid acks.
+    let mut forged = entry.clone();
+    forged.cert.acks[1].sig = h.e.ack(2, 0, &genesis, &entry.d_b, 1).sig;
+    h.hub.with(|s| s.log[0] = forged.clone());
+    assert_eq!(
+        err_code(h.node.handle_push(offer1.clone()).await),
+        ErrorCode::Conflict
+    );
+    assert!(nothing_stored(&h));
+
+    // (b) Duplicated signer: the same valid ack twice counts once (< q distinct positions).
+    let mut dup = entry.clone();
+    dup.cert.acks[1] = dup.cert.acks[0].clone();
+    h.hub.with(|s| s.log[0] = dup.clone());
+    assert_eq!(
+        err_code(h.node.handle_push(offer1.clone()).await),
+        ErrorCode::Conflict
+    );
+    assert!(nothing_stored(&h));
+
+    // (c) Broken head chain.
+    let mut broken = entry.clone();
+    broken.log_head[0] ^= 1;
+    h.hub.with(|s| s.log[0] = broken.clone());
+    assert_eq!(
+        err_code(h.node.handle_push(offer1.clone()).await),
+        ErrorCode::Conflict
+    );
+    assert!(nothing_stored(&h));
+
+    // (d) Batch bytes that do not match D_b.
+    let mut tampered = batch0.clone();
+    tampered[0][200] ^= 1;
+    h.hub.with(|s| {
+        s.log[0] = entry.clone();
+        s.batches[0] = tampered;
+    });
+    assert_eq!(
+        err_code(h.node.handle_push(offer1.clone()).await),
+        ErrorCode::Conflict
+    );
+    assert!(nothing_stored(&h));
+
+    // (e) A key set that does not hold this warden's key.
+    h.hub.with(|s| s.batches[0] = batch0.clone());
+    let mut bad_ks = h.e.key_set(h.node_key.as_ref().unwrap());
+    let mut r = rng(55);
+    bad_ks.keys[0] = wardens_protocol::ceremony::WardenElectionKey::create(
+        &h.e.params,
+        1,
+        &KemSeed::generate(&mut r),
+        &warden_sk(0),
+        &mut r,
+    )
+    .unwrap();
+    let good_ks = h.hub.with(|s| {
+        let info = s.info.as_mut().unwrap();
+        info.key_set.replace(bad_ks)
+    });
+    assert_eq!(
+        err_code(h.node.handle_push(offer1.clone()).await),
+        ErrorCode::Conflict
+    );
+    assert!(nothing_stored(&h));
+
+    // With the honest log and key set the same offer is accepted.
+    h.hub.with(|s| s.info.as_mut().unwrap().key_set = good_ks);
+    assert!(matches!(
+        h.node.handle_push(offer1).await,
+        Some(WardenToHub::CustodyAck(_))
+    ));
+}
+
+#[tokio::test]
+async fn offers_rejected_after_closing_seen() {
+    let mut h = Harness::new("offers_after_closing", election(&[0, 1, 2], 2, 2, 1, 3, 9));
+    h.ready().await;
+    let b0 = vec![h.ballot(0, &[1])];
+    h.commit(b0).await;
+    h.tally_start().await;
+    let b1 = vec![h.ballot(1, &[1])];
+    assert_eq!(
+        err_code(h.node.handle_push(h.offer(1, h.head, &b1)).await),
+        ErrorCode::InvalidState
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 1);
+}
+
+#[tokio::test]
+async fn tally_start_reports_bad_transport_packages() {
+    let mut h = Harness::new("tally_start_report", election(&[0, 1, 2], 2, 2, 1, 4, 10));
+    h.ready().await;
+    let bad_here = h.bad_ballot(0, &[1], 1);
+    let bad_elsewhere = h.bad_ballot(1, &[1], 2);
+    let ok = h.ballot(2, &[1]);
+    h.commit(vec![ok, bad_here.clone(), bad_elsewhere]).await;
+    let report = h.tally_start().await;
+    report.verify(&h.e.params, &trusted_all()).unwrap();
+    assert_eq!(report.index, 1);
+    assert_eq!(report.manifest_head, h.head);
+    assert_eq!(report.bad, vec![pkg_digest(&bad_here)]);
+    // Re-sent unchanged (stored, not re-signed).
+    let again = h
+        .node
+        .handle_push(HubToWarden::TallyStart {
+            manifest: h.manifest(),
+        })
+        .await;
+    assert_eq!(again, Some(WardenToHub::ExclusionReport(report)));
+    assert_eq!(h.count("SELECT closing_seen FROM elections"), 1);
+}
+
+#[tokio::test]
+async fn tally_start_with_mismatched_head_is_refused() {
+    let mut h = Harness::new("tally_start_mismatch", election(&[0, 1, 2], 2, 2, 1, 2, 11));
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1])];
+
+    h.commit(batch).await;
+    let mut m = h.manifest();
+    m.manifest_head[0] ^= 1;
+    let r = h
+        .node
+        .handle_push(HubToWarden::TallyStart { manifest: m })
+        .await;
+    assert_eq!(err_code(r), ErrorCode::Conflict);
+    assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
+}
+
+/// Two batches with a revote; the node's partial and warden 2's partial interpolate to the
+/// tally of last votes.
+#[tokio::test]
+async fn partial_matches_expected_share_sum() {
+    let mut h = Harness::new("partial_sum", election(&[0, 1, 2], 2, 2, 2, 4, 12));
+    h.ready().await;
+    let b0 = vec![
+        h.ballot(0, &[1, 2]),
+        h.ballot(1, &[3, 0]),
+        h.ballot(2, &[5, 5]),
+    ];
+    h.commit(b0).await;
+    let b1 = vec![h.ballot(0, &[0, 7]), h.ballot(3, &[2, 1])]; // voter 0 revotes
+    h.commit(b1).await;
+    let mine = h.tally_start().await;
+    let theirs = h.e.report(2, h.head, vec![]);
+    let set = h.freeze(&[mine, theirs]);
+    let reply = h
+        .node
+        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
+        .await;
+    let Some(WardenToHub::PartialResult(p)) = reply.clone() else {
+        panic!("expected PartialResult, got {reply:?}");
+    };
+    p.verify(&h.e.params, &trusted_all()).unwrap();
+    assert_eq!(
+        (p.manifest_head, p.exclusion_digest),
+        (set.manifest_head, set.exclusion_digest)
+    );
+    // Expected: warden 2's share sums over the same counted set.
+    let logged = h.logged();
+    let counted = select_counted(
+        &logged.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+        &set.as_set(),
+    );
+    assert_eq!(counted.len(), 4);
+    let counted_bytes: Vec<Vec<u8>> = counted
+        .iter()
+        .map(|c| logged.iter().find(|(p, _)| p == c).unwrap().1.clone())
+        .collect();
+    let w2 = h.e.share_sum(2, &counted_bytes);
+    let mine = p.field_sums(&h.e.params).unwrap();
+    let out = compute_tally(2, 2, &[(1, mine), (2, w2)]).unwrap();
+    // Last votes: v0 [0,7] (revote), v1 [3,0], v2 [5,5], v3 [2,1].
+    assert_eq!(out.tally, vec![10, 13]);
+    // Re-sent byte-identical on a repeated ExclusionSet.
+    assert_eq!(
+        h.node.handle_push(HubToWarden::ExclusionSet { set }).await,
+        reply
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
+}
+
+/// AC-E14 unit: a counted package is bad at this warden and not in X -> Abstain.
+#[tokio::test]
+async fn sit_out_abstains_when_counted_package_bad() {
+    let mut h = Harness::new("sit_out", election(&[0, 1, 2], 2, 2, 1, 3, 13));
+    h.ready().await;
+    let bad = h.bad_ballot(0, &[1], 1);
+    let batch = vec![bad.clone(), h.ballot(1, &[1])];
+
+    h.commit(batch).await;
+    let mine = h.tally_start().await;
+    assert_eq!(mine.bad, vec![pkg_digest(&bad)]);
+    // X frozen before this warden's report arrived: only warden 2's (empty) report.
+    let set = h.freeze(&[h.e.report(2, h.head, vec![])]);
+    assert!(set.excluded.is_empty());
+    let reply = h
+        .node
+        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
+        .await;
+    let Some(WardenToHub::Abstain(a)) = reply else {
+        panic!("expected Abstain, got {reply:?}");
+    };
+    a.verify(&h.e.params, &trusted_all()).unwrap();
+    assert_eq!(
+        (a.index, a.manifest_head, a.exclusion_digest),
+        (1, set.manifest_head, set.exclusion_digest)
+    );
+    let kind: String = h
+        .db()
+        .query_row("SELECT kind FROM tally_output", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kind, "abstain");
+    // The seed is kept until the election is terminal.
+    assert!(read_node_seed(&h.dir, &h.e.eid()).is_some());
+}
+
+/// The sit-out decision uses the persisted status, not only a re-open: a counted package whose
+/// stored status is `bad_transport` makes the warden abstain even though its bytes open.
+#[tokio::test]
+async fn sit_out_follows_persisted_status() {
+    let mut h = Harness::new("sit_out_status", election(&[0, 1, 2], 2, 2, 1, 2, 25));
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
+    h.commit(batch).await;
+    let mine = h.tally_start().await;
+    assert!(mine.bad.is_empty());
+    h.db()
+        .execute(
+            "UPDATE packages SET status = 'bad_transport' WHERE position = 1",
+            [],
+        )
+        .unwrap();
+    let set = h.freeze(&[mine]);
+    let reply = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    assert!(matches!(reply, Some(WardenToHub::Abstain(_))), "{reply:?}");
+}
+
+/// AC-E13(a) unit.
+#[tokio::test]
+async fn conflicting_exclusion_set_answers_conflicting_tally_input_and_keeps_one_output() {
+    let mut h = Harness::new("conflicting_set", election(&[0, 1, 2], 2, 2, 1, 3, 14));
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
+
+    h.commit(batch).await;
+    let mine = h.tally_start().await;
+    let set = h.freeze(&[mine]);
+    let first = h
+        .node
+        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
+        .await;
+    assert!(matches!(first, Some(WardenToHub::PartialResult(_))));
+    let stored: Vec<u8> = h
+        .db()
+        .query_row("SELECT message FROM tally_output", [], |r| r.get(0))
+        .unwrap();
+    // set' = X plus one digest, digest recomputed.
+    let mut other = set.clone();
+    other.excluded.push([0xFF; 32]);
+    other.exclusion_digest =
+        exclusion_digest(&other.election_id, &other.manifest_head, &other.excluded);
+    other.check().unwrap();
+    assert_eq!(
+        err_code(
+            h.node
+                .handle_push(HubToWarden::ExclusionSet { set: other })
+                .await
+        ),
+        ErrorCode::ConflictingTallyInput
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
+    let after: Vec<u8> = h
+        .db()
+        .query_row("SELECT message FROM tally_output", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after, stored);
+    assert_eq!(h.count("SELECT halted FROM elections"), 1);
+    // Halted: nothing more is published, not even the stored output.
+    assert_eq!(
+        err_code(h.node.handle_push(HubToWarden::ExclusionSet { set }).await),
+        ErrorCode::ConflictingTallyInput
+    );
+    assert!(h.node.reconcile_all().await.is_empty());
+    // A different manifest is refused too.
+    let mut m = h.manifest();
+    m.batch_count += 1;
+    assert_eq!(
+        err_code(
+            h.node
+                .handle_push(HubToWarden::TallyStart { manifest: m })
+                .await
+        ),
+        ErrorCode::ConflictingTallyInput
+    );
+    // Halted still destroys its seed once the polled state is terminal (missed push).
+    h.hub
+        .with(|s| s.info.as_mut().unwrap().state = ElectionState::Failed(FailReason::Inconsistent));
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert!(read_node_seed(&h.dir, &h.e.eid()).is_none());
+    assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
+}
+
+/// Preflight F9 at the handler: an ExclusionSet before any TallyStart binds nothing.
+#[tokio::test]
+async fn exclusion_set_before_tally_start_is_invalid_state() {
+    let mut h = Harness::new("set_before_manifest", election(&[0, 1, 2], 2, 2, 1, 2, 15));
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1])];
+
+    h.commit(batch).await;
+    let set = ExclusionSet::from_reports(h.e.eid(), h.head, &[]);
+    assert_eq!(
+        err_code(h.node.handle_push(HubToWarden::ExclusionSet { set }).await),
+        ErrorCode::InvalidState
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_exclusion"), 0);
+    assert_eq!(h.count("SELECT halted FROM elections"), 0);
+}
+
+/// AC-E9 / E15 / E16 unit: terminal push, start-up retry, 24 h fallback.
+#[tokio::test]
+async fn destroy_on_terminal_and_startup_retry() {
+    // Finished push.
+    let mut h = Harness::new("destroy_terminal", election(&[0, 1, 2], 2, 2, 1, 2, 16));
+    h.ready().await;
+    let eid = h.e.eid();
+    assert!(seed_path(&h.dir, &eid).exists());
+    let r = h
+        .node
+        .handle_push(HubToWarden::Finished { election_id: eid })
+        .await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+    assert!(!seed_path(&h.dir, &eid).exists());
+    assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
+    let state: String = h
+        .db()
+        .query_row("SELECT hub_state FROM elections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "finished");
+    // Idempotent.
+    let r = h
+        .node
+        .handle_push(HubToWarden::Finished { election_id: eid })
+        .await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+
+    // ElectionFailed push (ceremony timeout) for a second election on the same node.
+    let e2 = election(&[0, 1, 2], 2, 2, 1, 2, 17);
+    assert!(matches!(
+        h.node.handle_push(e2.ceremony_request()).await,
+        Some(WardenToHub::ElectionKey(_))
+    ));
+    assert!(seed_path(&h.dir, &e2.eid()).exists());
+    let r = h
+        .node
+        .handle_push(HubToWarden::ElectionFailed {
+            election_id: e2.eid(),
+            reason: FailReason::CeremonyTimeout,
+        })
+        .await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+    assert!(!seed_path(&h.dir, &e2.eid()).exists());
+
+    // Start-up retry: a terminal row whose destruction did not happen (crash in between).
+    let mut h = Harness::new("destroy_startup", election(&[0, 1, 2], 2, 2, 1, 2, 18));
+    h.ready().await;
+    let eid = h.e.eid();
+    h.db()
+        .execute(
+            "UPDATE elections SET hub_state = 'failed_tally_timeout'",
+            [],
+        )
+        .unwrap();
+    assert!(seed_path(&h.dir, &eid).exists());
+    let Harness { dir, hub, node, .. } = h;
+    drop(node);
+    let node = open_node(&dir, &hub, trusted_all());
+    node.destroy_terminal_on_startup().unwrap();
+    assert!(!seed_path(&dir, &eid).exists());
+    let destroyed: i64 = rusqlite::Connection::open(dir.join("warden.db"))
+        .unwrap()
+        .query_row("SELECT secrets_destroyed FROM elections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(destroyed, 1);
+
+    // 24 h fallback (configured as 1 s): hub unreachable after end + window -> destroyed.
+    let mut h = Harness::new("destroy_unreachable", election(&[0, 1, 2], 2, 2, 1, 2, 19));
+    h.ready().await;
+    let eid = h.e.eid();
+    h.hub.with(|s| s.unreachable = true);
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert!(seed_path(&h.dir, &eid).exists(), "end not passed yet: kept");
+    h.db()
+        .execute("UPDATE elections SET end_time = ?1", [now() as i64 - 5])
+        .unwrap();
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert!(!seed_path(&h.dir, &eid).exists());
+    assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
+
+    // Polled terminal state destroys too (reconciliation, D7.0).
+    let mut h = Harness::new("destroy_polled", election(&[0, 1, 2], 2, 2, 1, 2, 20));
+    h.ready().await;
+    h.hub
+        .with(|s| s.info.as_mut().unwrap().state = ElectionState::Failed(FailReason::TallyTimeout));
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert!(!seed_path(&h.dir, &h.e.eid()).exists());
+}
+
+/// Preflight F10.
+#[tokio::test]
+async fn orphan_seed_without_election_row_is_destroyed_at_startup() {
+    let mut h = Harness::new("orphan_seed", election(&[0, 1, 2], 2, 2, 1, 2, 21));
+    h.ready().await;
+    let kept = h.e.eid();
+    // A seed written by a ceremony that crashed before inserting its row.
+    let e2 = election(&[0, 1, 2], 2, 2, 1, 2, 22);
+    let orphan = KemSeed::generate(&mut rng(5));
+    wardens_node::secrets::SecretStore::open(&h.dir)
+        .unwrap()
+        .write_seed(&e2.eid(), &orphan)
+        .unwrap();
+    let Harness { dir, hub, node, .. } = h;
+    drop(node);
+    let node = open_node(&dir, &hub, trusted_all());
+    node.destroy_terminal_on_startup().unwrap();
+    assert!(!seed_path(&dir, &e2.eid()).exists());
+    assert!(
+        seed_path(&dir, &kept).exists(),
+        "a live election keeps its seed"
+    );
+    // A repeated request generates a new seed.
+    let Some(WardenToHub::ElectionKey(key)) = node.handle_push(e2.ceremony_request()).await else {
+        panic!("expected ElectionKey");
+    };
+    let fresh = read_node_seed(&dir, &e2.eid()).unwrap();
+    assert_ne!(&fresh, orphan.as_bytes());
+    assert_eq!(
+        key.g,
+        seed_commit(&e2.eid(), 1, &KemSeed::from_bytes(fresh))
+    );
+}
+
+/// AC-E9 unit: the seed exists only in its own file and leaves no trace after destruction.
+#[tokio::test]
+async fn db_and_wal_contain_no_seed_bytes() {
+    let mut h = Harness::new("no_seed_bytes", election(&[0, 1, 2], 2, 2, 2, 3, 23));
+    h.ready().await;
+    let eid = h.e.eid();
+    let seed = read_node_seed(&h.dir, &eid).unwrap();
+    let batch = vec![h.ballot(0, &[1, 2]), h.ballot(1, &[2, 2])];
+    let secrets: Vec<_> = batch
+        .iter()
+        .map(|p| node_secrets_for(&h.e.params, &seed, p))
+        .collect();
+    h.commit(batch).await;
+    let mine = h.tally_start().await;
+    let set = h.freeze(&[mine]);
+    let out = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    assert!(matches!(out, Some(WardenToHub::PartialResult(_))));
+    // Before destruction the seed is only in secrets/<eid>.seed.
+    for f in ["warden.db", "warden.db-wal", "warden.db-shm"] {
+        if let Ok(bytes) = std::fs::read(h.dir.join(f)) {
+            assert!(!bytes.windows(64).any(|w| w == seed), "seed in {f}");
+        }
+    }
+    h.node
+        .handle_push(HubToWarden::Finished { election_id: eid })
+        .await;
+    assert_absent(&h.dir, &seed, "seed");
+    for (shares, k) in &secrets {
+        assert_absent(&h.dir, k, "K_i");
+        assert_absent(&h.dir, shares, "recovered shares");
+    }
+    assert_eq!(
+        std::fs::read_dir(h.dir.join("secrets")).unwrap().count(),
+        0,
+        "secrets dir is empty"
+    );
+}
+
+/// D7.0: reconciliation drives catch-up, the report and the partial from the polled state.
+#[tokio::test]
+async fn reconcile_reports_and_publishes_from_polled_state() {
+    let mut h = Harness::new("reconcile_polled", election(&[0, 1, 2], 2, 2, 1, 3, 24));
+    h.ready().await;
+    // The node misses everything after the ceremony.
+    let b0 = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
+    h.hub_commit(b0, vec![], &[2, 3]);
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        1
+    );
+    // Closing polled before the manifest is served: offers are refused from now on.
+    h.hub
+        .with(|s| s.info.as_mut().unwrap().state = ElectionState::Closing);
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert_eq!(h.count("SELECT closing_seen FROM elections"), 1);
+    // Closing: the report is returned for sending.
+    let m = h.manifest();
+    h.hub.with(|s| {
+        s.manifest = Some(m);
+        s.info.as_mut().unwrap().state = ElectionState::Closing;
+    });
+    let out = h.node.reconcile_all().await;
+    let [WardenToHub::ExclusionReport(r)] = out.as_slice() else {
+        panic!("expected one report, got {out:?}");
+    };
+    // Tallying: the stored output is returned, byte-identical on every poll.
+    h.freeze(std::slice::from_ref(r));
+    let out1 = h.node.reconcile_all().await;
+    assert!(matches!(out1.as_slice(), [WardenToHub::PartialResult(_)]));
+    assert_eq!(h.node.reconcile_all().await, out1);
+    // Finished: destroyed, then nothing more to reconcile.
+    h.hub
+        .with(|s| s.info.as_mut().unwrap().state = ElectionState::Finished);
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert!(!seed_path(&h.dir, &h.e.eid()).exists());
+    let calls = h.hub.with(|s| s.log_calls);
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert_eq!(h.hub.with(|s| s.log_calls), calls);
+}
+
+#[cfg(feature = "test-hooks")]
+mod hooks {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use wardens_crypto::Fp;
+    use wardens_node::hooks::{NodeCrashPoint, NodeHooks};
+
+    fn with_hooks(h: Harness, hooks: NodeHooks) -> Harness {
+        let Harness {
+            dir,
+            hub,
+            node,
+            e,
+            node_key,
+            vks,
+            head,
+            committed,
+            rng,
+        } = h;
+        drop(node);
+        let node = open_node(&dir, &hub, trusted_all()).with_hooks(hooks);
+        Harness {
+            dir,
+            hub,
+            node,
+            e,
+            node_key,
+            vks,
+            head,
+            committed,
+            rng,
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_hook_fires_once_after_durable_write() {
+        type Seen = Vec<([u8; 32], [u8; 64], bool)>;
+        let seen: Arc<Mutex<Seen>> = Arc::default();
+        let h = Harness::new("hook_seed", election(&[0, 1, 2], 2, 2, 1, 2, 30));
+        let dir = h.dir.clone();
+        let s2 = seen.clone();
+        let hooks = NodeHooks {
+            on_seed_written: Some(Arc::new(move |eid, seed| {
+                let on_disk = read_node_seed(&dir, &eid) == Some(seed);
+                s2.lock().unwrap().push((eid, seed, on_disk));
+            })),
+            ..NodeHooks::default()
+        };
+        let h = with_hooks(h, hooks);
+        h.node.handle_push(h.e.ceremony_request()).await;
+        h.node.handle_push(h.e.ceremony_request()).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, h.e.eid());
+        assert!(seen[0].2, "seed durable before the hook");
+        assert_eq!(read_node_seed(&h.dir, &h.e.eid()), Some(seen[0].1));
+    }
+
+    #[tokio::test]
+    async fn ignore_ceremony_sends_nothing_and_writes_no_seed() {
+        let h = Harness::new("hook_ignore", election(&[0, 1, 2], 2, 2, 1, 2, 31));
+        let h = with_hooks(
+            h,
+            NodeHooks {
+                ignore_ceremony: true,
+                ..NodeHooks::default()
+            },
+        );
+        assert_eq!(h.node.handle_push(h.e.ceremony_request()).await, None);
+        assert!(read_node_seed(&h.dir, &h.e.eid()).is_none());
+        assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
+    }
+
+    #[tokio::test]
+    async fn crash_after_packages_stored_leaves_packages_without_ack() {
+        let mut h = Harness::new("hook_crash_stored", election(&[0, 1, 2], 2, 2, 1, 2, 32));
+        h.ready().await;
+        let mut h = with_hooks(
+            h,
+            NodeHooks {
+                crash_at: Some(NodeCrashPoint::AfterPackagesStored),
+                ..NodeHooks::default()
+            },
+        );
+        let batch = vec![h.ballot(0, &[1])];
+        assert_eq!(h.node.handle_push(h.offer(0, h.head, &batch)).await, None);
+        assert!(h.node.is_dead());
+        assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 1);
+        assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0);
+        // Dead: nothing more is answered or stored.
+        assert_eq!(h.node.handle_push(h.offer(0, h.head, &batch)).await, None);
+        // After a restart without the crash point, the same offer is acked.
+        let h = with_hooks(h, NodeHooks::default());
+        assert!(matches!(
+            h.node.handle_push(h.offer(0, h.head, &batch)).await,
+            Some(WardenToHub::CustodyAck(_))
+        ));
+    }
+
+    /// AC-E13(b) unit.
+    #[tokio::test]
+    async fn crash_after_output_commit_resends_identical_bytes_after_restart() {
+        let mut h = Harness::new("hook_crash_output", election(&[0, 1, 2], 2, 2, 1, 2, 33));
+        h.ready().await;
+        let batch = vec![h.ballot(0, &[1])];
+
+        h.commit(batch).await;
+        let mine = h.tally_start().await;
+        let set = h.freeze(&[mine]);
+        let h = with_hooks(
+            h,
+            NodeHooks {
+                crash_at: Some(NodeCrashPoint::AfterOutputCommit),
+                ..NodeHooks::default()
+            },
+        );
+        assert_eq!(
+            h.node
+                .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
+                .await,
+            None
+        );
+        let stored: Vec<u8> = h
+            .db()
+            .query_row("SELECT message FROM tally_output", [], |r| r.get(0))
+            .unwrap();
+        let h = with_hooks(h, NodeHooks::default());
+        let reply = h
+            .node
+            .handle_push(HubToWarden::ExclusionSet { set })
+            .await
+            .unwrap();
+        assert_eq!(encode(&reply).unwrap(), stored);
+        assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
+    }
+
+    /// AC-E21 unit.
+    #[tokio::test]
+    async fn tamper_partial_adds_one_to_field_zero() {
+        let mut h = Harness::new("hook_tamper", election(&[0, 1, 2], 2, 2, 2, 2, 34));
+        h.ready().await;
+        let batch = vec![h.ballot(0, &[1, 2]), h.ballot(1, &[3, 4])];
+        h.commit(batch.clone()).await;
+        let mine = h.tally_start().await;
+        let set = h.freeze(&[mine]);
+        let h = with_hooks(
+            h,
+            NodeHooks {
+                tamper_partial: true,
+                ..NodeHooks::default()
+            },
+        );
+        let Some(WardenToHub::PartialResult(p)) =
+            h.node.handle_push(HubToWarden::ExclusionSet { set }).await
+        else {
+            panic!("expected PartialResult");
+        };
+        p.verify(&h.e.params, &trusted_all()).unwrap();
+        let seed = read_node_seed(&h.dir, &h.e.eid()).unwrap();
+        let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(seed));
+        let mut honest = vec![Fp::ZERO; 2];
+        for b in &batch {
+            let pkg = parse_package(&h.e.params, b).unwrap();
+            let s = wardens_protocol::package::open_share(&h.e.params, 1, &dk, &pkg).unwrap();
+            wardens_protocol::tally::accumulate(&mut honest, &s);
+        }
+        assert_eq!(p.sums[0], (honest[0] + Fp::from(1u8)).value());
+        assert_eq!(p.sums[1], honest[1].value());
+    }
+}

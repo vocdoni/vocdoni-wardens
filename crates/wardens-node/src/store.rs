@@ -1,0 +1,983 @@
+//! Warden sqlite store (D9): schema and the D7.8 publish-once primitives. No secrets are stored
+//! here (D8); `secure_delete` is on so deleted pages are zeroed.
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use wardens_protocol::batch::{CustodyAck, LogEntryInfo};
+use wardens_protocol::params::ElectionParams;
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage};
+use wardens_protocol::wire::{WardenToHub, decode, encode};
+use wardens_protocol::{Digest, ElectionId, VoterId};
+
+pub const NODE_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS elections (
+    election_id       BLOB PRIMARY KEY CHECK (length(election_id) = 32),
+    params            BLOB NOT NULL,              -- canonical(params)
+    organizer_sig     BLOB NOT NULL,
+    my_index          INTEGER NOT NULL CHECK (my_index BETWEEN 1 AND 16),
+    election_key      BLOB NOT NULL,              -- postcard WardenElectionKey (public), re-sent on repeat requests
+    genesis           BLOB,                       -- log_head_genesis from the verified key set (NULL until Ready)
+    end_time          INTEGER NOT NULL,
+    hub_state         TEXT NOT NULL,              -- last observed ElectionState::as_db_str()
+    closing_seen      INTEGER NOT NULL DEFAULT 0, -- 1 once Closing or later was seen: refuse offers
+    halted            INTEGER NOT NULL DEFAULT 0, -- 1 after ConflictingTallyInput: publish nothing more
+    secrets_destroyed INTEGER NOT NULL DEFAULT 0,
+    created_at        INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS batches (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    batch_no    INTEGER NOT NULL CHECK (batch_no >= 0),
+    d_b         BLOB NOT NULL,
+    prev_head   BLOB NOT NULL,
+    k           INTEGER NOT NULL CHECK (k >= 1),
+    committed   INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
+    log_head    BLOB,                             -- set when committed
+    PRIMARY KEY (election_id, batch_no)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS packages (
+    election_id BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    voter_id    BLOB NOT NULL,
+    bytes       BLOB NOT NULL,                    -- CanonicalPackage (public)
+    status      TEXT CHECK (status IN ('ok', 'bad_transport')), -- NULL until opened
+    PRIMARY KEY (election_id, batch_no, position),
+    FOREIGN KEY (election_id, batch_no) REFERENCES batches(election_id, batch_no) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS packages_by_digest ON packages(election_id, pkg_digest);
+
+CREATE TABLE IF NOT EXISTS acks (
+    election_id BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    d_b         BLOB NOT NULL,
+    ack         BLOB NOT NULL,                    -- postcard CustodyAck
+    PRIMARY KEY (election_id, batch_no, d_b)
+) STRICT;
+
+-- D7.8 warden binding: one row per election, written once by INSERT, never updated.
+CREATE TABLE IF NOT EXISTS tally_manifest (
+    election_id   BLOB PRIMARY KEY,
+    batch_count   INTEGER NOT NULL,
+    manifest_head BLOB NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS tally_exclusion (
+    election_id      BLOB PRIMARY KEY,
+    manifest_head    BLOB NOT NULL,
+    exclusion_digest BLOB NOT NULL,
+    excluded         BLOB NOT NULL                -- postcard Vec<Digest>
+) STRICT;
+
+-- The warden's own exclusion report, re-sent unchanged on request.
+CREATE TABLE IF NOT EXISTS exclusion_report (
+    election_id BLOB PRIMARY KEY,
+    message     BLOB NOT NULL                     -- postcard WardenToHub::ExclusionReport
+) STRICT;
+
+-- D7.8 publication: exactly one signed PartialResult or Abstain per election.
+CREATE TABLE IF NOT EXISTS tally_output (
+    election_id BLOB PRIMARY KEY,
+    kind        TEXT NOT NULL CHECK (kind IN ('partial', 'abstain')),
+    message     BLOB NOT NULL                     -- postcard WardenToHub, sent byte-identical
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS tally_manifest_immutable BEFORE UPDATE ON tally_manifest
+BEGIN SELECT RAISE(ABORT, 'tally_manifest is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS tally_exclusion_immutable BEFORE UPDATE ON tally_exclusion
+BEGIN SELECT RAISE(ABORT, 'tally_exclusion is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS tally_output_immutable BEFORE UPDATE ON tally_output
+BEGIN SELECT RAISE(ABORT, 'tally_output is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS tally_output_no_delete BEFORE DELETE ON tally_output
+BEGIN SELECT RAISE(ABORT, 'tally_output is append-only'); END;
+"#;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("stored bytes do not decode: {0}")]
+    Decode(#[from] wardens_protocol::error::DecodeError),
+    #[error("election {0:?} is halted after a conflicting tally input")]
+    Halted(ElectionId),
+    #[error("signing failed: {0}")]
+    Sign(String),
+    #[error("no manifest bound for election {0:?}")]
+    ManifestNotBound(ElectionId),
+    #[error("batch {0} is already committed with a different D_b")]
+    CommittedBatch(u32),
+    #[error("stored value out of range: {0}")]
+    Corrupt(&'static str),
+}
+
+/// Opens (or creates) the warden DB with WAL, `synchronous=FULL`, `secure_delete=ON`.
+pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.execute_batch(NODE_SCHEMA)?;
+    Ok(conn)
+}
+
+/// Outcome of binding a tally input (D7.8 rule 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// First time: stored now.
+    Fresh,
+    /// Same value as the stored one: idempotent.
+    Same,
+    /// Different value: the election is now halted; answer `ConflictingTallyInput`.
+    Conflict,
+}
+
+fn halt(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE elections SET halted = 1 WHERE election_id = ?1",
+        params![eid.as_slice()],
+    )?;
+    tracing::error!(election = %wardens_protocol::wire::hex32(eid), "conflicting tally input; election halted");
+    Ok(())
+}
+
+pub fn is_halted(conn: &Connection, eid: &ElectionId) -> Result<bool, StoreError> {
+    let v: Option<i64> = conn
+        .query_row(
+            "SELECT halted FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(v == Some(1))
+}
+
+/// First `TallyStart` binds `manifest_head`; a later different manifest halts the election.
+pub fn bind_manifest(conn: &mut Connection, m: &FinalManifest) -> Result<Binding, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO tally_manifest (election_id, batch_count, manifest_head) VALUES (?1, ?2, ?3)",
+        params![m.election_id.as_slice(), m.batch_count, m.manifest_head.as_slice()],
+    )?;
+    let out = if inserted == 1 {
+        Binding::Fresh
+    } else {
+        let (count, head): (u32, Vec<u8>) = tx.query_row(
+            "SELECT batch_count, manifest_head FROM tally_manifest WHERE election_id = ?1",
+            params![m.election_id.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if count == m.batch_count && head == m.manifest_head {
+            Binding::Same
+        } else {
+            halt(&tx, &m.election_id)?;
+            Binding::Conflict
+        }
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// First `ExclusionSet` binds `exclusion_digest`. A set whose `manifest_head` differs from the
+/// bound manifest, or a later different set, halts the election. Without a bound manifest the
+/// set is refused (`ManifestNotBound`) and nothing is bound (preflight F9). The caller checks
+/// `set.check()` (digest recomputes) before calling.
+pub fn bind_exclusion(conn: &mut Connection, set: &ExclusionSet) -> Result<Binding, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let eid = set.election_id.as_slice();
+    let bound_head: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT manifest_head FROM tally_manifest WHERE election_id = ?1",
+            params![eid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(h) = &bound_head else {
+        return Err(StoreError::ManifestNotBound(set.election_id));
+    };
+    if h.as_slice() != set.manifest_head.as_slice() {
+        halt(&tx, &set.election_id)?;
+        tx.commit()?;
+        return Ok(Binding::Conflict);
+    }
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO tally_exclusion (election_id, manifest_head, exclusion_digest, excluded)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![eid, set.manifest_head.as_slice(), set.exclusion_digest.as_slice(), encode(&set.excluded)?],
+    )?;
+    let out = if inserted == 1 {
+        Binding::Fresh
+    } else {
+        let digest: Vec<u8> = tx.query_row(
+            "SELECT exclusion_digest FROM tally_exclusion WHERE election_id = ?1",
+            params![eid],
+            |r| r.get(0),
+        )?;
+        if digest == set.exclusion_digest {
+            Binding::Same
+        } else {
+            halt(&tx, &set.election_id)?;
+            Binding::Conflict
+        }
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// The bound `(batch_count, manifest_head)`, if a `TallyStart` was bound.
+pub fn bound_manifest(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<(u32, Digest)>, StoreError> {
+    let row: Option<(u32, Vec<u8>)> = conn
+        .query_row(
+            "SELECT batch_count, manifest_head FROM tally_manifest WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(n, h)| Ok((n, to32(h, "manifest_head")?)))
+        .transpose()
+}
+
+/// The bound `(manifest_head, exclusion_digest, X)` once both inputs are bound.
+pub fn bound_tally_inputs(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<(Digest, Digest, Vec<Digest>)>, StoreError> {
+    let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT manifest_head, exclusion_digest, excluded FROM tally_exclusion WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((head, digest, excluded)) = row else {
+        return Ok(None);
+    };
+    let to32 = |v: Vec<u8>| -> Result<Digest, StoreError> {
+        v.try_into()
+            .map_err(|_| StoreError::Decode(wardens_protocol::error::DecodeError::Truncated))
+    };
+    Ok(Some((to32(head)?, to32(digest)?, decode(&excluded)?)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputKind {
+    Partial,
+    Abstain,
+}
+
+impl OutputKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            OutputKind::Partial => "partial",
+            OutputKind::Abstain => "abstain",
+        }
+    }
+}
+
+/// The stored tally output, if any (sent byte-identical on every reconnect or request).
+pub fn stored_output(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT message FROM tally_output WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// D7.8 rule 3. In one IMMEDIATE transaction: refuse if halted; if an output exists return it
+/// unchanged **without calling `sign`**; otherwise call `sign` (which builds and signs the
+/// `PartialResult` or `Abstain`), insert it and commit. Returns the bytes to send, which the
+/// caller sends only after this returns. Callers serialize per election (one tally task), and the
+/// IMMEDIATE lock makes the check-then-sign atomic against any other writer.
+pub fn publish_once(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    kind: OutputKind,
+    sign: impl FnOnce() -> Result<WardenToHub, StoreError>,
+) -> Result<Vec<u8>, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let halted: Option<i64> = tx
+        .query_row(
+            "SELECT halted FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if halted == Some(1) {
+        return Err(StoreError::Halted(*eid));
+    }
+    let existing: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT message FROM tally_output WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(bytes) = existing {
+        return Ok(bytes);
+    }
+    let bytes = encode(&sign()?)?;
+    tx.execute(
+        "INSERT INTO tally_output (election_id, kind, message) VALUES (?1, ?2, ?3)",
+        params![eid.as_slice(), kind.as_str(), bytes],
+    )?;
+    tx.commit()?;
+    Ok(bytes)
+}
+
+// ------------------------------------------------------------------ plain CRUD helpers
+// Every write below runs in one transaction (or one statement). No secret is ever passed to
+// this module: statuses are only `ok | bad_transport` (D8).
+
+/// Per-package result of opening (D6.5.6). The only per-package value derived from secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Ok,
+    BadTransport,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Ok => "ok",
+            Status::BadTransport => "bad_transport",
+        }
+    }
+
+    fn parse(s: Option<String>) -> Result<Option<Status>, StoreError> {
+        match s.as_deref() {
+            None => Ok(None),
+            Some("ok") => Ok(Some(Status::Ok)),
+            Some("bad_transport") => Ok(Some(Status::BadTransport)),
+            Some(_) => Err(StoreError::Corrupt("package status")),
+        }
+    }
+}
+
+/// One package as stored with its batch (public bytes only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageRow {
+    pub digest: Digest,
+    pub voter_id: VoterId,
+    pub bytes: Vec<u8>,
+}
+
+/// A row of `elections`, decoded.
+#[derive(Debug, Clone)]
+pub struct ElectionRow {
+    pub election_id: ElectionId,
+    pub params: ElectionParams,
+    pub organizer_sig: Vec<u8>,
+    pub my_index: u8,
+    /// postcard `WardenElectionKey` (public), re-sent on repeated ceremony requests.
+    pub election_key: Vec<u8>,
+    pub genesis: Option<Digest>,
+    pub end_time: u64,
+    pub hub_state: ElectionState,
+    pub closing_seen: bool,
+    pub halted: bool,
+    pub secrets_destroyed: bool,
+}
+
+const TERMINAL_STATES: [&str; 4] = [
+    "finished",
+    "failed_ceremony_timeout",
+    "failed_tally_timeout",
+    "failed_inconsistent",
+];
+
+fn terminal_list() -> String {
+    TERMINAL_STATES
+        .iter()
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn to32(v: Vec<u8>, what: &'static str) -> Result<Digest, StoreError> {
+    v.try_into().map_err(|_| StoreError::Corrupt(what))
+}
+
+pub fn insert_election(
+    conn: &Connection,
+    params: &ElectionParams,
+    organizer_sig: &[u8],
+    index: u8,
+    key_bytes: &[u8],
+    now: u64,
+) -> Result<(), StoreError> {
+    let end = i64::try_from(params.end).map_err(|_| StoreError::Corrupt("end"))?;
+    let now = i64::try_from(now).map_err(|_| StoreError::Corrupt("now"))?;
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            params.election_id.as_slice(),
+            params.canonical(),
+            organizer_sig,
+            index,
+            key_bytes,
+            end,
+            ElectionState::KeyCeremony.as_db_str(),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn has_election(conn: &Connection, eid: &ElectionId) -> Result<bool, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+pub fn election(conn: &Connection, eid: &ElectionId) -> Result<Option<ElectionRow>, StoreError> {
+    type Raw = (
+        Vec<u8>,
+        Vec<u8>,
+        u8,
+        Vec<u8>,
+        Option<Vec<u8>>,
+        i64,
+        String,
+        i64,
+        i64,
+        i64,
+    );
+    let raw: Option<Raw> = conn
+        .query_row(
+            "SELECT params, organizer_sig, my_index, election_key, genesis, end_time, hub_state,
+                    closing_seen, halted, secrets_destroyed
+             FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((params_b, sig, idx, key, genesis, end, state, closing, halted, destroyed)) = raw
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ElectionRow {
+        election_id: *eid,
+        params: ElectionParams::decode_canonical(&params_b)?,
+        organizer_sig: sig,
+        my_index: idx,
+        election_key: key,
+        genesis: genesis.map(|g| to32(g, "genesis")).transpose()?,
+        end_time: u64::try_from(end).map_err(|_| StoreError::Corrupt("end_time"))?,
+        hub_state: ElectionState::from_db_str(&state).ok_or(StoreError::Corrupt("hub_state"))?,
+        closing_seen: closing == 1,
+        halted: halted == 1,
+        secrets_destroyed: destroyed == 1,
+    }))
+}
+
+fn ids(conn: &Connection, sql: &str) -> Result<Vec<ElectionId>, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(to32(row?, "election_id")?);
+    }
+    Ok(out)
+}
+
+/// Elections whose last observed hub state is not terminal and whose secrets still exist
+/// (reconciliation set, D7.0).
+pub fn non_terminal(conn: &Connection) -> Result<Vec<ElectionId>, StoreError> {
+    ids(
+        conn,
+        &format!(
+            "SELECT election_id FROM elections WHERE hub_state NOT IN ({}) AND secrets_destroyed = 0
+             ORDER BY election_id",
+            terminal_list()
+        ),
+    )
+}
+
+/// Terminal elections whose secrets are not yet recorded as destroyed (start-up retry, D8).
+pub fn terminal_not_destroyed(conn: &Connection) -> Result<Vec<ElectionId>, StoreError> {
+    ids(
+        conn,
+        &format!(
+            "SELECT election_id FROM elections WHERE hub_state IN ({}) AND secrets_destroyed = 0
+             ORDER BY election_id",
+            terminal_list()
+        ),
+    )
+}
+
+/// Sets the genesis head once. Returns `false` if a different genesis is already stored.
+pub fn set_genesis(
+    conn: &Connection,
+    eid: &ElectionId,
+    genesis: &Digest,
+) -> Result<bool, StoreError> {
+    let n = conn.execute(
+        "UPDATE elections SET genesis = ?2
+         WHERE election_id = ?1 AND (genesis IS NULL OR genesis = ?2)",
+        params![eid.as_slice(), genesis.as_slice()],
+    )?;
+    Ok(n == 1)
+}
+
+/// Records the last observed hub state. A terminal state is never overwritten.
+pub fn set_hub_state(
+    conn: &Connection,
+    eid: &ElectionId,
+    state: ElectionState,
+) -> Result<(), StoreError> {
+    conn.execute(
+        &format!(
+            "UPDATE elections SET hub_state = ?2 WHERE election_id = ?1 AND hub_state NOT IN ({})",
+            terminal_list()
+        ),
+        params![eid.as_slice(), state.as_db_str()],
+    )?;
+    Ok(())
+}
+
+pub fn set_closing_seen(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE elections SET closing_seen = 1 WHERE election_id = ?1",
+        params![eid.as_slice()],
+    )?;
+    Ok(())
+}
+
+pub fn mark_destroyed(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE elections SET secrets_destroyed = 1 WHERE election_id = ?1",
+        params![eid.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Number of locally committed batches and the head after them (`genesis` for none). Batches
+/// are committed strictly in order, so they are `0..count`.
+pub fn committed_count_and_head(
+    conn: &Connection,
+    eid: &ElectionId,
+    genesis: &Digest,
+) -> Result<(u32, Digest), StoreError> {
+    let count: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM batches WHERE election_id = ?1 AND committed = 1",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?;
+    let Some(last) = count.checked_sub(1) else {
+        return Ok((0, *genesis));
+    };
+    let head: Option<Vec<u8>> = conn.query_row(
+        "SELECT log_head FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 1",
+        params![eid.as_slice(), last],
+        |r| r.get(0),
+    )?;
+    Ok((
+        count,
+        to32(head.ok_or(StoreError::Corrupt("log_head"))?, "log_head")?,
+    ))
+}
+
+/// `(d_b, log_head)` of committed batch `n`.
+pub fn committed_entry(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Option<(Digest, Digest)>, StoreError> {
+    let row: Option<(Vec<u8>, Option<Vec<u8>>)> = conn
+        .query_row(
+            "SELECT d_b, log_head FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 1",
+            params![eid.as_slice(), n],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(d, h)| {
+        Ok((
+            to32(d, "d_b")?,
+            to32(h.ok_or(StoreError::Corrupt("log_head"))?, "log_head")?,
+        ))
+    })
+    .transpose()
+}
+
+/// `(prev_head, d_b)` of the pending (uncommitted) entry for batch `n`.
+pub fn pending(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Option<(Digest, Digest)>, StoreError> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT prev_head, d_b FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0",
+            params![eid.as_slice(), n],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(p, d)| Ok((to32(p, "prev_head")?, to32(d, "d_b")?)))
+        .transpose()
+}
+
+fn insert_batch(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    n: u32,
+    prev_head: &Digest,
+    d_b: &Digest,
+    log_head: Option<&Digest>,
+    packages: &[PackageRow],
+) -> Result<(), StoreError> {
+    let k = u32::try_from(packages.len()).map_err(|_| StoreError::Corrupt("K"))?;
+    tx.execute(
+        "INSERT INTO batches (election_id, batch_no, d_b, prev_head, k, committed, log_head)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            eid.as_slice(),
+            n,
+            d_b.as_slice(),
+            prev_head.as_slice(),
+            k,
+            i64::from(log_head.is_some()),
+            log_head.map(|h| h.as_slice())
+        ],
+    )?;
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for (pos, p) in packages.iter().enumerate() {
+        let pos = u32::try_from(pos).map_err(|_| StoreError::Corrupt("position"))?;
+        stmt.execute(params![
+            eid.as_slice(),
+            n,
+            pos,
+            p.digest.as_slice(),
+            p.voter_id.as_slice(),
+            p.bytes
+        ])?;
+    }
+    Ok(())
+}
+
+fn committed_d_b(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT d_b FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 1",
+            params![eid.as_slice(), n],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// D6.5.4: durably stores the packages as the pending entry for `(eid, n)` in one transaction
+/// (`synchronous=FULL`), replacing any pending entry with the same `batch_no`.
+pub fn store_pending(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    n: u32,
+    prev_head: &Digest,
+    d_b: &Digest,
+    packages: &[PackageRow],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if committed_d_b(&tx, eid, n)?.is_some() {
+        return Err(StoreError::CommittedBatch(n));
+    }
+    tx.execute(
+        "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0",
+        params![eid.as_slice(), n],
+    )?;
+    insert_batch(&tx, eid, n, prev_head, d_b, None, packages)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn store_ack(conn: &Connection, ack: &CustodyAck) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO acks (election_id, batch_no, d_b, ack) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            ack.election_id.as_slice(),
+            ack.batch_no,
+            ack.d_b.as_slice(),
+            encode(ack)?
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn ack_for(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+    d_b: &Digest,
+) -> Result<Option<CustodyAck>, StoreError> {
+    let bytes: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT ack FROM acks WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3",
+            params![eid.as_slice(), n, d_b.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(bytes.map(|b| decode(&b)).transpose()?)
+}
+
+/// D6.7: marks the pending `(n, d_b)` committed with `log_head` and deletes a pending entry
+/// for `n` with a different `d_b`. Returns whether the entry was marked.
+pub fn mark_committed(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    n: u32,
+    d_b: &Digest,
+    log_head: &Digest,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0 AND d_b != ?3",
+        params![eid.as_slice(), n, d_b.as_slice()],
+    )?;
+    let marked = tx.execute(
+        "UPDATE batches SET committed = 1, log_head = ?4
+         WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3 AND committed = 0",
+        params![eid.as_slice(), n, d_b.as_slice(), log_head.as_slice()],
+    )?;
+    tx.commit()?;
+    Ok(marked == 1)
+}
+
+/// Catch-up (D6.8): stores a verified log entry as committed, replacing any pending entry with
+/// the same `batch_no` (preflight F13). A pending entry with the same `D_b` is kept with its
+/// statuses and marked committed.
+pub fn store_committed(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    entry: &LogEntryInfo,
+    packages: &[PackageRow],
+) -> Result<(), StoreError> {
+    let n = entry.batch_no;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(d) = committed_d_b(&tx, eid, n)? {
+        if d.as_slice() == entry.d_b.as_slice() {
+            return Ok(());
+        }
+        return Err(StoreError::CommittedBatch(n));
+    }
+    let kept = tx.execute(
+        "UPDATE batches SET committed = 1, log_head = ?5
+         WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3 AND prev_head = ?4 AND committed = 0",
+        params![
+            eid.as_slice(),
+            n,
+            entry.d_b.as_slice(),
+            entry.prev_head.as_slice(),
+            entry.log_head.as_slice()
+        ],
+    )?;
+    if kept == 0 {
+        tx.execute(
+            "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0",
+            params![eid.as_slice(), n],
+        )?;
+        insert_batch(
+            &tx,
+            eid,
+            n,
+            &entry.prev_head,
+            &entry.d_b,
+            Some(&entry.log_head),
+            packages,
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// A stored package that has no status yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unopened {
+    pub batch_no: u32,
+    pub position: u32,
+    pub digest: Digest,
+    pub bytes: Vec<u8>,
+}
+
+/// Persists opening results `(batch_no, position, pkg_digest, status)` in one transaction. The
+/// digest is part of the key, so a result never lands on a package that replaced the opened one.
+pub fn set_statuses(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    results: &[(u32, u32, Digest, Status)],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE packages SET status = ?5
+             WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3 AND pkg_digest = ?4",
+        )?;
+        for (n, pos, digest, st) in results {
+            stmt.execute(params![
+                eid.as_slice(),
+                n,
+                pos,
+                digest.as_slice(),
+                st.as_str()
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Up to `limit` packages not opened yet, in log order; `batch = None` covers every stored
+/// batch (pending and committed).
+pub fn unopened(
+    conn: &Connection,
+    eid: &ElectionId,
+    batch: Option<u32>,
+    limit: u32,
+) -> Result<Vec<Unopened>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT batch_no, position, pkg_digest, bytes FROM packages
+         WHERE election_id = ?1 AND status IS NULL AND (?2 IS NULL OR batch_no = ?2)
+         ORDER BY batch_no, position LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), batch, limit], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?, r.get(3)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (batch_no, position, digest, bytes) = row?;
+        out.push(Unopened {
+            batch_no,
+            position,
+            digest: to32(digest, "pkg_digest")?,
+            bytes,
+        });
+    }
+    Ok(out)
+}
+
+/// Every committed package in log order with its status (D7.4 input).
+pub fn logged_packages(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<(LoggedPackage, Option<Status>)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.batch_no, p.position, p.voter_id, p.pkg_digest, p.status
+         FROM packages p JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+         WHERE p.election_id = ?1 AND b.committed = 1
+         ORDER BY p.batch_no, p.position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((
+            r.get::<_, u32>(0)?,
+            r.get::<_, u32>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+            r.get::<_, Vec<u8>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (batch_no, position, voter, digest, status) = row?;
+        out.push((
+            LoggedPackage {
+                batch_no,
+                position,
+                voter_id: to32(voter, "voter_id")?,
+                digest: to32(digest, "pkg_digest")?,
+            },
+            Status::parse(status)?,
+        ));
+    }
+    Ok(out)
+}
+
+/// Bytes of one stored package.
+pub fn package_bytes(
+    conn: &Connection,
+    eid: &ElectionId,
+    batch_no: u32,
+    position: u32,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT bytes FROM packages WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+        )?
+        .query_row(params![eid.as_slice(), batch_no, position], |r| r.get(0))
+        .optional()?)
+}
+
+/// `pkgDigest`s of committed packages with status `bad_transport`, sorted and unique.
+pub fn bad_digests(conn: &Connection, eid: &ElectionId) -> Result<Vec<Digest>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT p.pkg_digest
+         FROM packages p JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+         WHERE p.election_id = ?1 AND b.committed = 1 AND p.status = 'bad_transport'
+         ORDER BY p.pkg_digest",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(to32(row?, "pkg_digest")?);
+    }
+    Ok(out)
+}
+
+/// Stores the warden's exclusion report message once; returns the stored bytes (the first
+/// stored report wins and is re-sent unchanged).
+pub fn store_report(
+    conn: &Connection,
+    eid: &ElectionId,
+    message: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO exclusion_report (election_id, message) VALUES (?1, ?2)",
+        params![eid.as_slice(), message],
+    )?;
+    stored_report(conn, eid)?.ok_or(StoreError::Corrupt("exclusion_report"))
+}
+
+pub fn stored_report(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT message FROM exclusion_report WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// D6.7: pending entries are deleted once the election is terminal.
+pub fn delete_pending(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM batches WHERE election_id = ?1 AND committed = 0",
+        params![eid.as_slice()],
+    )?;
+    Ok(())
+}

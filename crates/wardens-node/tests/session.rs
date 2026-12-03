@@ -1,0 +1,330 @@
+//! Session layer against a fake hub over real localhost sockets: challenge auth, frame ids
+//! (preflight F1), reconnect, kill/shutdown closing the socket (preflight F11), and the HTTP
+//! client used for catch-up.
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use wardens_node::hub_api::{HttpHubApi, HubApi};
+use wardens_node::{NodeError, NodeTimeouts, WardenConfig, WardenHandle, run};
+use wardens_protocol::params::TrustedWardens;
+use wardens_protocol::session::verify_session;
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::wire::{
+    ApiError, ElectionInfo, ErrorCode, Frame, HubToWarden, WardenToHub, decode, encode, hex32,
+};
+use wardens_protocol::{ElectionId, WardenId};
+
+type Ws = WebSocketStream<TcpStream>;
+const WAIT: Duration = Duration::from_secs(15);
+
+struct FakeWsHub {
+    listener: TcpListener,
+    registry: TrustedWardens,
+}
+
+impl FakeWsHub {
+    async fn bind() -> (FakeWsHub, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        (
+            FakeWsHub {
+                listener,
+                registry: trusted_all(),
+            },
+            url,
+        )
+    }
+
+    /// Accepts the next warden connection and runs the hub side of the handshake.
+    async fn accept(&self) -> (Ws, WardenId) {
+        let (tcp, _) = timeout(WAIT, self.listener.accept())
+            .await
+            .expect("warden connected")
+            .unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let challenge = [0x5A; 32];
+        send(&mut ws, 0, HubToWarden::Challenge { challenge }).await;
+        let auth = recv(&mut ws).await;
+        assert_eq!(auth.id, 0, "SessionAuth uses id 0");
+        let WardenToHub::SessionAuth { slh_pk, sig } = auth.msg else {
+            panic!("expected SessionAuth, got {:?}", auth.msg);
+        };
+        let id = verify_session(&challenge, &slh_pk, &sig, &self.registry).unwrap();
+        send(&mut ws, 0, HubToWarden::SessionAccepted { warden_id: id }).await;
+        (ws, id)
+    }
+}
+
+async fn send(ws: &mut Ws, id: u64, msg: HubToWarden) {
+    let bytes = encode(&Frame { id, msg }).unwrap();
+    ws.send(Message::Binary(bytes.into())).await.unwrap();
+}
+
+async fn recv(ws: &mut Ws) -> Frame<WardenToHub> {
+    loop {
+        match timeout(WAIT, ws.next()).await.expect("frame in time") {
+            Some(Ok(Message::Binary(b))) => return decode(&b).unwrap(),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            other => panic!("expected a binary frame, got {other:?}"),
+        }
+    }
+}
+
+/// True once the warden side closed the socket.
+async fn closed(ws: &mut Ws) -> bool {
+    loop {
+        match timeout(Duration::from_secs(5), ws.next()).await {
+            Err(_) => return false,
+            Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => return true,
+            Ok(Some(Ok(_))) => continue,
+        }
+    }
+}
+
+fn config(name: &str, hub_url: String) -> WardenConfig {
+    let dir = tmpdir(name);
+    // The node under test is warden 0 of the common fixtures.
+    std::fs::write(
+        dir.join(wardens_node::identity::IDENTITY_FILE),
+        warden_sk(0).to_bytes().as_slice(),
+    )
+    .unwrap();
+    let mut c = WardenConfig::with_defaults(hub_url, dir, trusted_all());
+    c.timeouts = NodeTimeouts {
+        backoff_min: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(200),
+        reconcile_interval: Duration::from_secs(3600),
+        unreachable_destroy_after: Duration::from_secs(3600),
+        http_timeout: Duration::from_secs(5),
+    };
+    c
+}
+
+async fn start(name: &str) -> (FakeWsHub, WardenHandle) {
+    let (hub, url) = FakeWsHub::bind().await;
+    let handle = run(config(name, url)).await.unwrap();
+    (hub, handle)
+}
+
+#[test]
+fn ws_url_is_derived_from_the_hub_url() {
+    let c = WardenConfig::with_defaults(
+        "http://127.0.0.1:8700/".into(),
+        "x".into(),
+        TrustedWardens::default(),
+    );
+    assert_eq!(
+        c.ws_url().unwrap(),
+        "ws://127.0.0.1:8700/v1/wardens/session"
+    );
+    let c = WardenConfig::with_defaults("ftp://h".into(), "x".into(), TrustedWardens::default());
+    assert!(c.ws_url().is_err());
+}
+
+#[tokio::test]
+async fn session_authenticates_and_answers_pushes_with_the_push_id() {
+    let (hub, handle) = start("session_ids").await;
+    let (mut ws, id) = hub.accept().await;
+    assert_eq!(id, handle.warden_id);
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 40);
+    send(&mut ws, 7, e.ceremony_request()).await;
+    let r = recv(&mut ws).await;
+    assert_eq!(r.id, 7);
+    let WardenToHub::ElectionKey(key) = r.msg else {
+        panic!("expected ElectionKey, got {:?}", r.msg);
+    };
+    assert_eq!((key.election_id, key.index), (e.eid(), 1));
+    // `Ok` is a reply to a warden-initiated frame: never answered. The next reply is for 9.
+    send(&mut ws, 8, HubToWarden::Ok).await;
+    send(
+        &mut ws,
+        9,
+        HubToWarden::BatchCommitted {
+            election_id: [0xEE; 32],
+            batch_no: 0,
+            d_b: [0; 32],
+            log_head: [0; 32],
+        },
+    )
+    .await;
+    let r = recv(&mut ws).await;
+    assert_eq!(r.id, 9);
+    assert!(matches!(
+        r.msg,
+        WardenToHub::Error {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+    // A handshake frame after the handshake is refused with the same id.
+    send(&mut ws, 10, HubToWarden::Challenge { challenge: [1; 32] }).await;
+    let r = recv(&mut ws).await;
+    assert_eq!(r.id, 10);
+    assert!(matches!(
+        r.msg,
+        WardenToHub::Error {
+            code: ErrorCode::BadRequest,
+            ..
+        }
+    ));
+    // A frame id with bit 63 is not a hub push: dropped, nothing answered.
+    send(&mut ws, (1 << 63) | 3, e.ceremony_request()).await;
+    send(&mut ws, 11, e.ceremony_request()).await;
+    let r = recv(&mut ws).await;
+    assert_eq!(r.id, 11);
+    assert_eq!(r.msg, WardenToHub::ElectionKey(key), "stored key re-sent");
+    handle.shutdown().await;
+    assert!(closed(&mut ws).await, "shutdown closes the session");
+}
+
+#[tokio::test]
+async fn reconnects_with_backoff_after_the_hub_drops_the_socket() {
+    let (hub, handle) = start("session_reconnect").await;
+    let (ws, _) = hub.accept().await;
+    drop(ws);
+    let (mut ws, id) = hub.accept().await;
+    assert_eq!(id, handle.warden_id);
+    // The new session works.
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 41);
+    send(&mut ws, 1, e.ceremony_request()).await;
+    assert_eq!(recv(&mut ws).await.id, 1);
+    handle.kill().await;
+}
+
+#[tokio::test]
+async fn kill_closes_every_warden_socket() {
+    let (hub, handle) = start("session_kill").await;
+    let (mut ws, _) = hub.accept().await;
+    let dir = handle.data_dir.clone();
+    handle.kill().await;
+    assert!(closed(&mut ws).await, "kill closes the session socket");
+    // No reconnect after kill.
+    assert!(
+        timeout(Duration::from_millis(800), hub.listener.accept())
+            .await
+            .is_err()
+    );
+    // The store is closed for this handle: a new run on the same dir starts cleanly.
+    let (hub2, url2) = FakeWsHub::bind().await;
+    let mut c = config("session_kill_restart", url2);
+    c.data_dir = dir;
+    let handle = run(c).await.unwrap();
+    let (_ws, id) = hub2.accept().await;
+    assert_eq!(id, handle.warden_id);
+    handle.kill().await;
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn inject_push_runs_through_the_election_queue() {
+    // No hub at all: the session loop keeps retrying while pushes are injected.
+    let url = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let handle = run(config("session_inject", url)).await.unwrap();
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 42);
+    let r = handle.inject_push(e.ceremony_request()).await;
+    assert!(matches!(r, Some(WardenToHub::ElectionKey(_))), "{r:?}");
+    let r = handle
+        .inject_push(HubToWarden::Finished {
+            election_id: e.eid(),
+        })
+        .await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+    assert!(read_node_seed(&handle.data_dir, &e.eid()).is_none());
+    handle.kill().await;
+}
+
+// ---------------------------------------------------------------- HTTP client
+
+/// Serves each request with `route(path) -> (status, body)` and closes the connection.
+async fn http_server(route: fn(&str) -> (u16, Vec<u8>)) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tcp.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&req);
+            let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, body) = route(&path);
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\ncontent-type: application/octet-stream\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = tcp.write_all(head.as_bytes()).await;
+            let _ = tcp.write_all(&body).await;
+        }
+    });
+    url
+}
+
+fn info_fixture() -> ElectionInfo {
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 43);
+    ElectionInfo {
+        params: e.params.clone(),
+        organizer_sig: e.organizer_sig.clone(),
+        state: ElectionState::Ready,
+        key_set: None,
+        batch_count: 3,
+        log_head: Some([4; 32]),
+    }
+}
+
+fn eid() -> ElectionId {
+    info_fixture().params.election_id
+}
+
+#[tokio::test]
+async fn http_hub_api_decodes_bodies_and_maps_errors() {
+    let url = http_server(|path| {
+        let base = format!("/v1/elections/{}", hex32(&eid()));
+        if path == base {
+            (200, encode(&info_fixture()).unwrap())
+        } else if path == format!("{base}/manifest") {
+            let e = ApiError {
+                code: ErrorCode::NotFound,
+                detail: "not closed".into(),
+                batch_errors: vec![],
+            };
+            (404, encode(&e).unwrap())
+        } else if path == format!("{base}/exclusions") {
+            let e = ApiError {
+                code: ErrorCode::InvalidState,
+                detail: "x".into(),
+                batch_errors: vec![],
+            };
+            (409, encode(&e).unwrap())
+        } else {
+            (500, b"oops".to_vec())
+        }
+    })
+    .await;
+    let api = HttpHubApi::new(&url, Duration::from_secs(5)).unwrap();
+    assert_eq!(api.election(&eid()).await.unwrap(), info_fixture());
+    assert_eq!(api.manifest(&eid()).await.unwrap(), None);
+    assert!(matches!(
+        api.exclusions(&eid()).await,
+        Err(NodeError::Hub {
+            code: ErrorCode::InvalidState,
+            ..
+        })
+    ));
+    assert!(matches!(api.log(&eid()).await, Err(NodeError::Http(_))));
+}

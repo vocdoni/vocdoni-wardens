@@ -1,0 +1,83 @@
+//! `warden keygen --data-dir DIR` prints the SLH-DSA public key (hex) for the hub registry.
+//! `warden run --data-dir DIR --hub URL --trusted FILE` runs the warden until Ctrl-C.
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
+use wardens_node::{WardenConfig, identity, run};
+use wardens_protocol::params::{TrustedWardens, parse_warden_list};
+use wardens_protocol::wire::hex32;
+
+#[derive(Parser)]
+#[command(name = "warden", about = "Masked Shamir wardens PoC: warden node")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Creates `<data-dir>/identity.key` if absent and prints its public key as hex.
+    Keygen {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
+    /// Runs the warden against a hub.
+    Run {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "http://127.0.0.1:8700")]
+        hub: String,
+        /// Trusted warden list (`<slh_pk hex> <name>` per line); local config, never the hub.
+        #[arg(long)]
+        trusted: PathBuf,
+        #[arg(long)]
+        reconcile_secs: Option<u64>,
+        #[arg(long)]
+        http_timeout_secs: Option<u64>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    match Cli::parse().cmd {
+        Cmd::Keygen { data_dir } => {
+            let sk = identity::load_or_create(&data_dir).context("identity key")?;
+            println!("{}", hex32(sk.public_key().as_bytes()));
+        }
+        Cmd::Run {
+            data_dir,
+            hub,
+            trusted,
+            reconcile_secs,
+            http_timeout_secs,
+        } => {
+            let text = std::fs::read_to_string(&trusted)
+                .with_context(|| format!("reading {}", trusted.display()))?;
+            let keys = parse_warden_list(&text).context("trusted warden list")?;
+            let trusted = TrustedWardens::from_public_keys(keys.into_iter().map(|(pk, _)| pk))
+                .context("trusted warden list")?;
+            let mut config = WardenConfig::with_defaults(hub, data_dir, trusted);
+            if let Some(s) = reconcile_secs {
+                config.timeouts.reconcile_interval = Duration::from_secs(s);
+            }
+            if let Some(s) = http_timeout_secs {
+                config.timeouts.http_timeout = Duration::from_secs(s);
+            }
+            let handle = run(config).await.context("starting warden")?;
+            tracing::info!(warden_id = %hex32(&handle.warden_id), "warden running");
+            tokio::signal::ctrl_c()
+                .await
+                .context("waiting for Ctrl-C")?;
+            handle.shutdown().await;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,536 @@
+//! D9 warden session: WebSocket client with challenge auth and reconnect with backoff, the
+//! per-election queues that serialize pushes and reconciliation, the reconciliation timer and
+//! the handle that stops or kills it all.
+//!
+//! Frame id rules (preflight F1, normative): hub ids are 1, 2, 3, ... without bit 63; every
+//! warden-initiated frame has bit 63 set; a reply to a push repeats the push id; `Challenge`,
+//! `SessionAuth` and `SessionAccepted` use id 0; the hub's `Ok`/`Error` replies to
+//! warden-initiated frames are never waited for and never answered.
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use wardens_crypto::os_rng;
+use wardens_protocol::session::answer_challenge;
+use wardens_protocol::wire::{
+    ErrorCode, Frame, HubToWarden, MAX_BODY_BYTES, WardenToHub, decode, encode,
+};
+use wardens_protocol::{ElectionId, WardenId};
+
+use crate::config::{NodeTimeouts, WardenConfig};
+use crate::error::NodeError;
+use crate::hub_api::{HttpHubApi, HubApi};
+use crate::metrics::Snapshot;
+use crate::{Node, blocking, election_of, identity, store};
+
+/// Bit 63 marks warden-initiated frame ids (preflight F1 rule 2).
+pub const INITIATED_BIT: u64 = 1 << 63;
+/// Largest accepted WebSocket message and frame.
+pub const MAX_WS_MESSAGE: usize = MAX_BODY_BYTES + (1 << 20);
+
+/// Id of the `counter`-th warden-initiated frame.
+pub fn initiated_id(counter: u64) -> u64 {
+    INITIATED_BIT | (counter & !INITIATED_BIT)
+}
+
+type Out = mpsc::UnboundedSender<Frame<WardenToHub>>;
+
+enum Reply {
+    /// Answer on the session the push came from, repeating its id.
+    Socket { id: u64, out: Out },
+    /// Test injection (`WardenHandle::inject_push`).
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    Direct(oneshot::Sender<Option<WardenToHub>>),
+}
+
+enum Job {
+    Push { msg: Box<HubToWarden>, reply: Reply },
+    Reconcile,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Shared<A: HubApi> {
+    node: Node<A>,
+    ws_url: String,
+    timeouts: NodeTimeouts,
+    /// Graceful stop; `node.core.dead` is the hard stop (preflight F11).
+    stop: watch::Sender<bool>,
+    queues: Mutex<HashMap<ElectionId, mpsc::UnboundedSender<Job>>>,
+    reconcile_queued: Mutex<HashSet<ElectionId>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    /// Sender of the live session, if any (warden-initiated frames).
+    outbound: Mutex<Option<Out>>,
+    next_id: AtomicU64,
+}
+
+impl<A: HubApi + 'static> Shared<A> {
+    fn is_halted(&self) -> bool {
+        *self.stop.borrow() || self.node.is_dead()
+    }
+
+    /// Resolves once a graceful stop or the dead flag is set.
+    async fn halted(&self) {
+        let mut stop = self.stop.subscribe();
+        let mut dead = self.node.core.dead.subscribe();
+        tokio::select! {
+            _ = stop.wait_for(|v| *v) => {}
+            _ = dead.wait_for(|v| *v) => {}
+        }
+    }
+
+    fn set_outbound(&self, out: Option<Out>) {
+        *lock(&self.outbound) = out;
+    }
+
+    /// Sends a warden-initiated frame on the live session; dropped without one (the next
+    /// reconciliation re-sends stored bytes).
+    fn send_initiated(&self, msg: WardenToHub) {
+        if let Some(out) = lock(&self.outbound).as_ref() {
+            let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
+            let _ = out.send(Frame { id, msg });
+        }
+    }
+
+    fn enqueue(self: &Arc<Self>, eid: ElectionId, job: Job) {
+        if self.is_halted() {
+            return;
+        }
+        let mut queues = lock(&self.queues);
+        let tx = queues.entry(eid).or_insert_with(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let handle = tokio::spawn(worker(self.clone(), eid, rx));
+            lock(&self.workers).push(handle);
+            tx
+        });
+        let _ = tx.send(job);
+    }
+
+    /// Queues one reconciliation per non-terminal election (at most one pending each).
+    async fn reconcile_all_queued(self: &Arc<Self>) {
+        let ids = match self.node.core.db(|c| store::non_terminal(c)).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!(error = %e, "reconciliation: cannot list elections");
+                return;
+            }
+        };
+        for eid in ids {
+            if lock(&self.reconcile_queued).insert(eid) {
+                self.enqueue(eid, Job::Reconcile);
+            }
+        }
+    }
+
+    /// Routes one hub frame (after the handshake).
+    fn route(self: &Arc<Self>, frame: Frame<HubToWarden>, out: &Out) {
+        if matches!(frame.msg, HubToWarden::Ok | HubToWarden::Error { .. }) {
+            // A reply to a warden-initiated frame: not waited for, never answered (F1 rule 7).
+            if let HubToWarden::Error { code, detail } = &frame.msg {
+                tracing::debug!(id = frame.id, ?code, %detail, "hub refused a warden-initiated frame");
+            }
+            return;
+        }
+        if frame.id == 0 || frame.id & INITIATED_BIT != 0 {
+            tracing::warn!(
+                id = frame.id,
+                "push with an id outside the hub id space; dropped"
+            );
+            return;
+        }
+        match election_of(&frame.msg) {
+            Some(eid) => self.enqueue(
+                eid,
+                Job::Push {
+                    msg: Box::new(frame.msg),
+                    reply: Reply::Socket {
+                        id: frame.id,
+                        out: out.clone(),
+                    },
+                },
+            ),
+            None => {
+                let _ = out.send(Frame {
+                    id: frame.id,
+                    msg: WardenToHub::Error {
+                        code: ErrorCode::BadRequest,
+                        detail: "handshake frame after the handshake".into(),
+                    },
+                });
+            }
+        }
+    }
+
+    fn abort_workers(&self) {
+        for h in lock(&self.workers).drain(..) {
+            h.abort();
+        }
+        lock(&self.queues).clear();
+    }
+}
+
+/// One task per election: pushes and reconciliation of that election run strictly in order.
+async fn worker<A: HubApi + 'static>(
+    sh: Arc<Shared<A>>,
+    eid: ElectionId,
+    mut rx: mpsc::UnboundedReceiver<Job>,
+) {
+    loop {
+        let job = tokio::select! {
+            j = rx.recv() => match j {
+                Some(j) => j,
+                None => return,
+            },
+            _ = sh.halted() => return,
+        };
+        match job {
+            Job::Push { msg, reply } => {
+                sh.node
+                    .handle_push_then(*msg, |r| match reply {
+                        Reply::Socket { id, out } => {
+                            if let Some(msg) = r {
+                                let _ = out.send(Frame { id, msg });
+                            }
+                        }
+                        Reply::Direct(tx) => {
+                            let _ = tx.send(r);
+                        }
+                    })
+                    .await;
+            }
+            Job::Reconcile => {
+                lock(&sh.reconcile_queued).remove(&eid);
+                for msg in sh.node.reconcile_one(&eid).await {
+                    sh.send_initiated(msg);
+                }
+            }
+        }
+    }
+}
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type WsRead = futures_util::stream::SplitStream<WsStream>;
+type WsWrite = futures_util::stream::SplitSink<WsStream, Message>;
+
+fn ws_err(e: impl std::fmt::Display) -> NodeError {
+    NodeError::Http(format!("websocket: {e}"))
+}
+
+/// Next binary frame from the hub (pings and pongs are skipped).
+async fn read_frame(stream: &mut WsRead) -> Result<Frame<HubToWarden>, NodeError> {
+    loop {
+        match stream.next().await {
+            Some(Ok(Message::Binary(b))) => return Ok(decode(&b)?),
+            Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
+            Some(Ok(Message::Text(_))) => return Err(ws_err("unexpected text frame")),
+            Some(Ok(Message::Close(_))) | None => return Err(ws_err("closed")),
+            Some(Err(e)) => return Err(ws_err(e)),
+        }
+    }
+}
+
+async fn send_frame(sink: &mut WsWrite, frame: &Frame<WardenToHub>) -> Result<(), NodeError> {
+    let bytes = encode(frame)?;
+    sink.send(Message::Binary(bytes.into()))
+        .await
+        .map_err(ws_err)
+}
+
+/// Connects and authenticates: `Challenge` -> `SessionAuth` -> `SessionAccepted` (all id 0).
+async fn connect_and_auth<A: HubApi + 'static>(
+    sh: &Arc<Shared<A>>,
+) -> Result<(WsWrite, WsRead), NodeError> {
+    let t = sh.timeouts.http_timeout;
+    let cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE))
+        .max_frame_size(Some(MAX_WS_MESSAGE));
+    let (ws, _) = tokio::time::timeout(
+        t,
+        tokio_tungstenite::connect_async_with_config(sh.ws_url.as_str(), Some(cfg), true),
+    )
+    .await
+    .map_err(|_| ws_err("connect timed out"))?
+    .map_err(ws_err)?;
+    let (mut sink, mut stream) = ws.split();
+    let first = tokio::time::timeout(t, read_frame(&mut stream))
+        .await
+        .map_err(|_| ws_err("no challenge"))??;
+    let challenge = match first {
+        Frame {
+            id: 0,
+            msg: HubToWarden::Challenge { challenge },
+        } => challenge,
+        _ => return Err(ws_err("expected Challenge with id 0")),
+    };
+    let core = sh.node.core.clone();
+    let (slh_pk, sig) =
+        blocking(move || Ok(answer_challenge(&challenge, &core.sk, &mut os_rng())?)).await?;
+    send_frame(
+        &mut sink,
+        &Frame {
+            id: 0,
+            msg: WardenToHub::SessionAuth { slh_pk, sig },
+        },
+    )
+    .await?;
+    let accepted = tokio::time::timeout(t, read_frame(&mut stream))
+        .await
+        .map_err(|_| ws_err("no SessionAccepted"))??;
+    match accepted {
+        Frame {
+            id: 0,
+            msg: HubToWarden::SessionAccepted { warden_id },
+        } if warden_id == sh.node.warden_id() => Ok((sink, stream)),
+        _ => Err(ws_err("expected SessionAccepted for this warden with id 0")),
+    }
+}
+
+/// Runs one authenticated session until the socket closes or the node stops.
+async fn run_session<A: HubApi + 'static>(
+    sh: &Arc<Shared<A>>,
+    mut sink: WsWrite,
+    mut stream: WsRead,
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Frame<WardenToHub>>();
+    sh.set_outbound(Some(tx.clone()));
+    tracing::info!("session accepted");
+    sh.reconcile_all_queued().await;
+    let writer = async {
+        while let Some(frame) = rx.recv().await {
+            if let Err(e) = send_frame(&mut sink, &frame).await {
+                tracing::warn!(error = %e, "session write failed");
+                return;
+            }
+        }
+    };
+    let reader = async {
+        loop {
+            match read_frame(&mut stream).await {
+                Ok(frame) => sh.route(frame, &tx),
+                Err(e) => {
+                    tracing::info!(error = %e, "session ended");
+                    return;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        _ = writer => {}
+        _ = reader => {}
+        _ = sh.halted() => {}
+    }
+    sh.set_outbound(None);
+}
+
+/// `d` with +-20% jitter from the OS RNG.
+fn jitter(d: Duration) -> Duration {
+    let r = f64::from(os_rng().next_u32()) / f64::from(u32::MAX); // 0..=1
+    d.mul_f64(0.8 + 0.4 * r)
+}
+
+async fn session_loop<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
+    let mut backoff = sh.timeouts.backoff_min;
+    while !sh.is_halted() {
+        let attempt = async {
+            match connect_and_auth(&sh).await {
+                Ok((sink, stream)) => {
+                    run_session(&sh, sink, stream).await;
+                    true
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "hub session not established");
+                    false
+                }
+            }
+        };
+        // Dropping the attempt on stop drops the socket (preflight F11).
+        let accepted = tokio::select! {
+            a = attempt => a,
+            _ = sh.halted() => break,
+        };
+        sh.set_outbound(None);
+        if accepted {
+            backoff = sh.timeouts.backoff_min;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(jitter(backoff)) => {}
+            _ = sh.halted() => break,
+        }
+        backoff = (backoff * 2).min(sh.timeouts.backoff_max);
+    }
+    sh.set_outbound(None);
+}
+
+/// D7.0 / preflight F10: runs whether or not a session is up, so the 24 h rule fires while the
+/// hub is unreachable.
+async fn reconcile_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(sh.timeouts.reconcile_interval) => {}
+            _ = sh.halted() => return,
+        }
+        sh.reconcile_all_queued().await;
+    }
+}
+
+/// Loads the identity key, opens the DB and secret store, retries destruction for terminal
+/// elections, then runs the session loop (connect, auth, reconcile, handle pushes, reconnect
+/// with backoff) until shutdown.
+pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
+    let ws_url = config.ws_url()?;
+    std::fs::create_dir_all(&config.data_dir)?;
+    let sk = identity::load_or_create(&config.data_dir)?;
+    let api = HttpHubApi::new(&config.hub_url, config.timeouts.http_timeout)?;
+    let node = Node::open(
+        &config.data_dir,
+        sk,
+        api,
+        config.trusted.clone(),
+        config.timeouts.clone(),
+    )?;
+    #[cfg(feature = "test-hooks")]
+    let node = node.with_hooks(config.hooks.clone());
+    let node = blocking(move || {
+        node.destroy_terminal_on_startup()?;
+        Ok(node)
+    })
+    .await?;
+    let warden_id = node.warden_id();
+    let sh = Arc::new(Shared {
+        node,
+        ws_url,
+        timeouts: config.timeouts.clone(),
+        stop: watch::Sender::new(false),
+        queues: Mutex::default(),
+        reconcile_queued: Mutex::default(),
+        workers: Mutex::default(),
+        outbound: Mutex::default(),
+        next_id: AtomicU64::new(1),
+    });
+    let main = vec![
+        tokio::spawn(session_loop(sh.clone())),
+        tokio::spawn(reconcile_timer(sh.clone())),
+    ];
+    Ok(WardenHandle {
+        warden_id,
+        data_dir: config.data_dir,
+        shared: sh,
+        main,
+    })
+}
+
+pub struct WardenHandle {
+    pub warden_id: WardenId,
+    pub data_dir: PathBuf,
+    shared: Arc<Shared<HttpHubApi>>,
+    main: Vec<JoinHandle<()>>,
+}
+
+impl WardenHandle {
+    /// Graceful: stop the session and timers, let queued work finish, wait for background
+    /// opens, then mark the node dead.
+    pub async fn shutdown(mut self) {
+        let sh = self.shared.clone();
+        sh.stop.send_replace(true);
+        for h in std::mem::take(&mut self.main) {
+            let _ = h.await;
+        }
+        let workers: Vec<_> = lock(&sh.workers).drain(..).collect();
+        for h in workers {
+            let _ = h.await;
+        }
+        sh.node.idle().await;
+        sh.node.core.dead.send_replace(true);
+        sh.abort_workers();
+    }
+
+    /// Simulated crash: set the dead flag (every loop drops its socket, the store refuses
+    /// writes), then abort every task (preflight F11).
+    pub async fn kill(mut self) {
+        let sh = self.shared.clone();
+        sh.node.core.dead.send_replace(true);
+        let mut handles = std::mem::take(&mut self.main);
+        handles.extend(lock(&sh.workers).drain(..));
+        for h in &handles {
+            h.abort();
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+        sh.abort_workers();
+    }
+
+    pub fn metrics(&self) -> Snapshot {
+        self.shared.node.metrics()
+    }
+
+    /// Resolves when a test-hooks crash point fired (the node then behaves as after `kill`).
+    #[cfg(feature = "test-hooks")]
+    pub async fn crashed(&self) {
+        let mut rx = self.shared.node.core.crashed.subscribe();
+        let _ = rx.wait_for(|v| *v).await;
+    }
+
+    /// Runs `Node::handle_push` through the election's queue as if the hub had sent it.
+    #[cfg(feature = "test-hooks")]
+    pub async fn inject_push(&self, msg: HubToWarden) -> Option<WardenToHub> {
+        let Some(eid) = election_of(&msg) else {
+            return self.shared.node.handle_push(msg).await;
+        };
+        let (tx, rx) = oneshot::channel();
+        self.shared.enqueue(
+            eid,
+            Job::Push {
+                msg: Box::new(msg),
+                reply: Reply::Direct(tx),
+            },
+        );
+        rx.await.unwrap_or(None)
+    }
+}
+
+impl Drop for WardenHandle {
+    fn drop(&mut self) {
+        // A handle dropped without shutdown/kill must not leave tasks behind.
+        self.shared.stop.send_replace(true);
+        if !self.main.is_empty() {
+            self.shared.node.core.dead.send_replace(true);
+        }
+        for h in self.main.drain(..) {
+            h.abort();
+        }
+        self.shared.abort_workers();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initiated_ids_have_bit_63_and_hub_ids_do_not() {
+        for c in [0u64, 1, 2, 1 << 40, u64::MAX] {
+            assert_ne!(initiated_id(c) & INITIATED_BIT, 0);
+        }
+        assert_ne!(initiated_id(1), initiated_id(2));
+    }
+
+    #[test]
+    fn jitter_stays_within_20_percent() {
+        for _ in 0..100 {
+            let d = jitter(Duration::from_millis(1000));
+            assert!(d >= Duration::from_millis(800) && d <= Duration::from_millis(1200));
+        }
+    }
+}

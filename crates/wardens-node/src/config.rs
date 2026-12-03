@@ -1,0 +1,76 @@
+//! Warden configuration. Outside tests it is built with [`WardenConfig::with_defaults`] followed
+//! by field assignments, never with a struct literal (preflight F6).
+use std::path::PathBuf;
+use std::time::Duration;
+
+use wardens_protocol::params::TrustedWardens;
+use wardens_protocol::wire::routes;
+
+use crate::error::NodeError;
+
+/// All node timeouts (config values; e2e tests set them explicitly).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeTimeouts {
+    /// First reconnect delay (100 ms).
+    pub backoff_min: Duration,
+    /// Reconnect delay cap (5 s); exponential with +-20% jitter.
+    pub backoff_max: Duration,
+    /// D7.0 reconciliation poll (30 s); runs with or without a session.
+    pub reconcile_interval: Duration,
+    /// D8: destroy the seed this long after `params.end` when the hub is unreachable (24 h).
+    pub unreachable_destroy_after: Duration,
+    /// HTTP request timeout and WebSocket handshake timeout (30 s).
+    pub http_timeout: Duration,
+}
+
+impl Default for NodeTimeouts {
+    fn default() -> Self {
+        NodeTimeouts {
+            backoff_min: Duration::from_millis(100),
+            backoff_max: Duration::from_secs(5),
+            reconcile_interval: Duration::from_secs(30),
+            unreachable_destroy_after: Duration::from_secs(24 * 3600),
+            http_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WardenConfig {
+    /// Hub base URL, e.g. `http://127.0.0.1:8700`; the session URL is derived from it.
+    pub hub_url: String,
+    pub data_dir: PathBuf,
+    /// From local config, never from the hub (D2 trust anchor).
+    pub trusted: TrustedWardens,
+    pub timeouts: NodeTimeouts,
+    #[cfg(feature = "test-hooks")]
+    pub hooks: crate::hooks::NodeHooks,
+}
+
+impl WardenConfig {
+    pub fn with_defaults(hub_url: String, data_dir: PathBuf, trusted: TrustedWardens) -> Self {
+        WardenConfig {
+            hub_url,
+            data_dir,
+            trusted,
+            timeouts: NodeTimeouts::default(),
+            #[cfg(feature = "test-hooks")]
+            hooks: crate::hooks::NodeHooks::default(),
+        }
+    }
+
+    /// `ws://<host>/v1/wardens/session` (or `wss://` for an `https://` hub).
+    pub fn ws_url(&self) -> Result<String, NodeError> {
+        let base = self.hub_url.trim_end_matches('/');
+        let rest = if let Some(r) = base.strip_prefix("http://") {
+            format!("ws://{r}")
+        } else if let Some(r) = base.strip_prefix("https://") {
+            format!("wss://{r}")
+        } else {
+            return Err(NodeError::Config(format!(
+                "hub url must start with http:// or https://: {base}"
+            )));
+        };
+        Ok(format!("{rest}{}", routes::SESSION))
+    }
+}

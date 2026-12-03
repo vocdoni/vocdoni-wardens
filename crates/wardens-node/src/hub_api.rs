@@ -1,0 +1,121 @@
+//! HTTP catch-up and reconciliation (D6.8, D7.0). A trait so handlers are testable offline.
+use std::future::Future;
+use std::time::Duration;
+
+use wardens_protocol::ElectionId;
+use wardens_protocol::tally::FinalManifest;
+use wardens_protocol::wire::{
+    ApiError, BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, LogResponse,
+    MAX_BODY_BYTES, ManifestResponse, decode, routes,
+};
+
+use crate::error::NodeError;
+
+pub trait HubApi: Send + Sync {
+    fn election(
+        &self,
+        id: &ElectionId,
+    ) -> impl Future<Output = Result<ElectionInfo, NodeError>> + Send;
+    fn log(&self, id: &ElectionId) -> impl Future<Output = Result<LogResponse, NodeError>> + Send;
+    fn batch(
+        &self,
+        id: &ElectionId,
+        n: u32,
+    ) -> impl Future<Output = Result<BatchResponse, NodeError>> + Send;
+    /// `None` before close (404 `NotFound`).
+    fn manifest(
+        &self,
+        id: &ElectionId,
+    ) -> impl Future<Output = Result<Option<FinalManifest>, NodeError>> + Send;
+    fn exclusions(
+        &self,
+        id: &ElectionId,
+    ) -> impl Future<Output = Result<ExclusionsResponse, NodeError>> + Send;
+}
+
+/// `reqwest` client against the hub's `/v1` API (postcard bodies).
+#[derive(Clone, Debug)]
+pub struct HttpHubApi {
+    client: reqwest::Client,
+    base: String,
+}
+
+impl HttpHubApi {
+    pub fn new(hub_url: &str, timeout: Duration) -> Result<HttpHubApi, NodeError> {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| NodeError::Http(e.to_string()))?;
+        Ok(HttpHubApi {
+            client,
+            base: hub_url.trim_end_matches('/').to_string(),
+        })
+    }
+
+    /// GET `path`; the body is read up to `MAX_BODY_BYTES`. A non-2xx body is an `ApiError`.
+    async fn get(&self, path: &str) -> Result<Vec<u8>, NodeError> {
+        let mut resp = self
+            .client
+            .get(format!("{}{path}", self.base))
+            .send()
+            .await
+            .map_err(|e| NodeError::Http(e.to_string()))?;
+        let status = resp.status();
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_BODY_BYTES as u64)
+        {
+            return Err(NodeError::Http("response body too large".into()));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| NodeError::Http(e.to_string()))?
+        {
+            if body.len() + chunk.len() > MAX_BODY_BYTES {
+                return Err(NodeError::Http("response body too large".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if status.is_success() {
+            return Ok(body);
+        }
+        match decode::<ApiError>(&body) {
+            Ok(e) => Err(NodeError::Hub {
+                code: e.code,
+                detail: e.detail,
+            }),
+            Err(_) => Err(NodeError::Http(format!("hub answered HTTP {status}"))),
+        }
+    }
+}
+
+impl HubApi for HttpHubApi {
+    async fn election(&self, id: &ElectionId) -> Result<ElectionInfo, NodeError> {
+        Ok(decode(&self.get(&routes::election(id)).await?)?)
+    }
+
+    async fn log(&self, id: &ElectionId) -> Result<LogResponse, NodeError> {
+        Ok(decode(&self.get(&routes::log(id)).await?)?)
+    }
+
+    async fn batch(&self, id: &ElectionId, n: u32) -> Result<BatchResponse, NodeError> {
+        Ok(decode(&self.get(&routes::batch(id, n)).await?)?)
+    }
+
+    async fn manifest(&self, id: &ElectionId) -> Result<Option<FinalManifest>, NodeError> {
+        match self.get(&routes::manifest(id)).await {
+            Ok(body) => Ok(Some(decode::<ManifestResponse>(&body)?.manifest)),
+            Err(NodeError::Hub {
+                code: ErrorCode::NotFound,
+                ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn exclusions(&self, id: &ElectionId) -> Result<ExclusionsResponse, NodeError> {
+        Ok(decode(&self.get(&routes::exclusions(id)).await?)?)
+    }
+}
