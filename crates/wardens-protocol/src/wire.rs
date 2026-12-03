@@ -1,0 +1,393 @@
+//! Wire types (D9), pinned here so hub, node and SDK can be built in parallel.
+//!
+//! HTTP bodies and WebSocket binary frames are postcard 1.x. Digests never depend on the wire
+//! format: every signature and hash is over the D3 canonical bytes.
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
+use crate::ceremony::{ElectionKeySet, WardenElectionKey};
+use crate::error::DecodeError;
+use crate::package::BallotEnvelope;
+use crate::params::ElectionParams;
+use crate::state::{ElectionState, FailReason};
+use crate::tally::{
+    Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, PartialResult,
+};
+use crate::{Digest, ElectionId, VoterId, WardenId};
+
+/// Maximum HTTP request body and WebSocket message (64 MiB).
+pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_BATCH: u32 = 512;
+pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 4;
+pub const CONTENT_TYPE: &str = "application/octet-stream";
+
+/// Route templates (axum 0.8 `{param}` syntax) and client path builders.
+pub mod routes {
+    use super::hex32;
+    use crate::ElectionId;
+
+    pub const HEALTH: &str = "/v1/health";
+    pub const ELECTIONS: &str = "/v1/elections";
+    pub const ELECTION: &str = "/v1/elections/{id}";
+    pub const CENSUS: &str = "/v1/elections/{id}/census";
+    pub const BATCHES: &str = "/v1/elections/{id}/batches";
+    pub const BATCH: &str = "/v1/elections/{id}/batches/{n}";
+    pub const CLOSE: &str = "/v1/elections/{id}/close";
+    pub const LOG: &str = "/v1/elections/{id}/log";
+    pub const MANIFEST: &str = "/v1/elections/{id}/manifest";
+    pub const EXCLUSIONS: &str = "/v1/elections/{id}/exclusions";
+    pub const RESULT: &str = "/v1/elections/{id}/result";
+    pub const WARDENS: &str = "/v1/wardens";
+    pub const SESSION: &str = "/v1/wardens/session";
+
+    pub fn election(id: &ElectionId) -> String {
+        format!("/v1/elections/{}", hex32(id))
+    }
+    pub fn census(id: &ElectionId) -> String {
+        format!("{}/census", election(id))
+    }
+    pub fn batches(id: &ElectionId) -> String {
+        format!("{}/batches", election(id))
+    }
+    pub fn batch(id: &ElectionId, n: u32) -> String {
+        format!("{}/batches/{n}", election(id))
+    }
+    pub fn close(id: &ElectionId) -> String {
+        format!("{}/close", election(id))
+    }
+    pub fn log(id: &ElectionId) -> String {
+        format!("{}/log", election(id))
+    }
+    pub fn manifest(id: &ElectionId) -> String {
+        format!("{}/manifest", election(id))
+    }
+    pub fn exclusions(id: &ElectionId) -> String {
+        format!("{}/exclusions", election(id))
+    }
+    pub fn result(id: &ElectionId) -> String {
+        format!("{}/result", election(id))
+    }
+}
+
+/// Lowercase hex of a 32-byte id (path segments, file names).
+pub fn hex32(b: &[u8; 32]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Strict inverse of [`hex32`] (64 lowercase or uppercase hex digits).
+pub fn parse_hex32(s: &str) -> Result<[u8; 32], DecodeError> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(DecodeError::InvalidValue("hex id"));
+    }
+    let mut out = [0u8; 32];
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (o, pair) in out.iter_mut().zip(pairs) {
+        let s = core::str::from_utf8(pair).map_err(|_| DecodeError::InvalidValue("hex id"))?;
+        *o = u8::from_str_radix(s, 16).map_err(|_| DecodeError::InvalidValue("hex id"))?;
+    }
+    Ok(out)
+}
+
+/// postcard encode.
+pub fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, DecodeError> {
+    postcard::to_allocvec(v).map_err(|e| DecodeError::Postcard(e.to_string()))
+}
+
+/// Strict postcard decode: trailing bytes are an error. Never panics; serde caps
+/// pre-allocation and postcard checks byte lengths against the remaining input.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
+    let (v, rest) =
+        postcard::take_from_bytes::<T>(bytes).map_err(|e| DecodeError::Postcard(e.to_string()))?;
+    if rest.is_empty() {
+        Ok(v)
+    } else {
+        Err(DecodeError::TrailingBytes)
+    }
+}
+
+/// Reads the envelope count of an encoded [`SubmitBatch`] without decoding any envelope
+/// (AC-E20: `K > max_batch` is rejected before any package is parsed).
+pub fn peek_envelope_count(body: &[u8]) -> Result<u64, DecodeError> {
+    let rest = body.get(32..).ok_or(DecodeError::Truncated)?;
+    let mut value: u64 = 0;
+    for (i, b) in rest.iter().take(10).enumerate() {
+        let chunk = u64::from(b & 0x7f);
+        let shift = 7 * u32::try_from(i).map_err(|_| DecodeError::InvalidValue("varint"))?;
+        value |= chunk
+            .checked_shl(shift)
+            .ok_or(DecodeError::InvalidValue("varint"))?;
+        if b & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(DecodeError::InvalidValue("varint"))
+}
+
+// ---------------------------------------------------------------- errors
+
+/// Error codes shared by HTTP responses and WebSocket `Error` frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorCode {
+    BadRequest,
+    BodyTooLarge,
+    BatchTooLarge,
+    EmptyBatch,
+    NotFound,
+    InvalidParams,
+    BadSignature,
+    ElectionExists,
+    CensusMismatch,
+    CommitteeNotConnected,
+    InvalidState,
+    NotOpen,
+    BatchRejected,
+    Busy,
+    InsufficientCustody,
+    Conflict,
+    ConflictingTallyInput,
+    Unauthorized,
+    Internal,
+}
+
+impl ErrorCode {
+    pub fn http_status(self) -> u16 {
+        match self {
+            ErrorCode::BadRequest
+            | ErrorCode::EmptyBatch
+            | ErrorCode::InvalidParams
+            | ErrorCode::BadSignature
+            | ErrorCode::CensusMismatch => 400,
+            ErrorCode::Unauthorized => 401,
+            ErrorCode::NotFound => 404,
+            ErrorCode::ElectionExists
+            | ErrorCode::CommitteeNotConnected
+            | ErrorCode::InvalidState
+            | ErrorCode::NotOpen
+            | ErrorCode::Conflict
+            | ErrorCode::ConflictingTallyInput => 409,
+            ErrorCode::BodyTooLarge | ErrorCode::BatchTooLarge => 413,
+            ErrorCode::BatchRejected => 422,
+            ErrorCode::Busy | ErrorCode::InsufficientCustody => 503,
+            ErrorCode::Internal => 500,
+        }
+    }
+}
+
+/// Why one envelope of a batch was rejected at admission (D6.2, AC-E11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdmissionError {
+    /// Wrong length, version or a non-canonical field element.
+    Malformed,
+    WrongElection,
+    /// `package.voter_id != H("voter-id", voter_pk)`.
+    VoterIdMismatch,
+    NotInCensus,
+    BadVoterSignature,
+    InvalidProof,
+    /// `pkgDigest` repeats within the batch or the committed log.
+    DuplicatePackage,
+    /// `(voter_id, nonce)` repeats within the batch or the committed log.
+    ReusedNonce,
+}
+
+/// Body of every non-2xx HTTP response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiError {
+    pub code: ErrorCode,
+    pub detail: String,
+    /// `(position, error)` for `BatchRejected`; empty otherwise.
+    pub batch_errors: Vec<(u32, AdmissionError)>,
+}
+
+// ---------------------------------------------------------------- WebSocket
+
+/// One binary WebSocket frame. A response repeats the request `id`; unknown ids are dropped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame<T> {
+    pub id: u64,
+    pub msg: T,
+}
+
+/// Hub -> warden.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HubToWarden {
+    /// First frame of every connection: a fresh 32-byte challenge.
+    Challenge {
+        challenge: [u8; 32],
+    },
+    /// Sent once the session signature is accepted; election data only after this.
+    SessionAccepted {
+        warden_id: WardenId,
+    },
+    KeyCeremonyRequest {
+        params: ElectionParams,
+        organizer_sig: Vec<u8>,
+    },
+    CustodyOffer {
+        election_id: ElectionId,
+        batch_no: u32,
+        prev_head: Digest,
+        d_b: Digest,
+        packages: Vec<Vec<u8>>,
+    },
+    BatchCommitted {
+        election_id: ElectionId,
+        batch_no: u32,
+        d_b: Digest,
+        log_head: Digest,
+    },
+    TallyStart {
+        manifest: FinalManifest,
+    },
+    ExclusionSet {
+        set: ExclusionSet,
+    },
+    Finished {
+        election_id: ElectionId,
+    },
+    ElectionFailed {
+        election_id: ElectionId,
+        reason: FailReason,
+    },
+    /// Positive response to a warden-initiated frame.
+    Ok,
+    Error {
+        code: ErrorCode,
+        detail: String,
+    },
+}
+
+/// Warden -> hub.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WardenToHub {
+    /// Answer to `Challenge` (tag `session`).
+    SessionAuth {
+        slh_pk: Vec<u8>,
+        sig: Vec<u8>,
+    },
+    ElectionKey(WardenElectionKey),
+    CustodyAck(CustodyAck),
+    ExclusionReport(ExclusionReport),
+    PartialResult(PartialResult),
+    Abstain(Abstain),
+    /// Positive response to a hub push that needs no payload (e.g. `BatchCommitted`).
+    Ok,
+    /// Negative response to a hub push, e.g. `Conflict` or `ConflictingTallyInput`.
+    Error {
+        code: ErrorCode,
+        detail: String,
+    },
+}
+
+// ---------------------------------------------------------------- HTTP
+
+/// `POST /v1/elections`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateElection {
+    pub params: ElectionParams,
+    pub census: Vec<VoterId>,
+    pub organizer_sig: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateElectionResponse {
+    pub election_id: ElectionId,
+    pub state: ElectionState,
+}
+
+/// `GET /v1/elections/{id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectionInfo {
+    pub params: ElectionParams,
+    pub organizer_sig: Vec<u8>,
+    pub state: ElectionState,
+    pub key_set: Option<ElectionKeySet>,
+    pub batch_count: u32,
+    pub log_head: Option<Digest>,
+}
+
+/// `GET /v1/elections/{id}/census`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CensusResponse {
+    pub census: Vec<VoterId>,
+}
+
+/// `POST /v1/elections/{id}/batches`. Field order is load-bearing for [`peek_envelope_count`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitBatch {
+    pub election_id: ElectionId,
+    pub envelopes: Vec<BallotEnvelope>,
+}
+
+/// 200 response of `POST /batches`: the batch is in the log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchCommittedResponse {
+    pub certificate: CustodyCertificate,
+    pub log_head: Digest,
+}
+
+/// `POST /v1/elections/{id}/close`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseElection {
+    pub election_id: ElectionId,
+    pub organizer_sig: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseResponse {
+    pub state: ElectionState,
+}
+
+/// `GET /v1/elections/{id}/log`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogResponse {
+    pub entries: Vec<LogEntryInfo>,
+}
+
+/// `GET /v1/elections/{id}/batches/{n}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchResponse {
+    pub entry: LogEntryInfo,
+    pub packages: Vec<Vec<u8>>,
+}
+
+/// `GET /v1/elections/{id}/manifest` (404 `NotFound` before close).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestResponse {
+    pub manifest: FinalManifest,
+}
+
+/// `GET /v1/elections/{id}/exclusions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExclusionsResponse {
+    /// Reports stored at the freeze; `X` is exactly their union.
+    pub frozen_reports: Vec<ExclusionReport>,
+    /// Reports that arrived after the freeze (diagnosis only, never change `X`).
+    pub late_reports: Vec<ExclusionReport>,
+    pub set: Option<ExclusionSet>,
+}
+
+/// `GET /v1/elections/{id}/result`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultResponse {
+    pub state: ElectionState,
+    pub result: Option<ElectionResult>,
+    pub partials: Vec<PartialResult>,
+    pub abstains: Vec<Abstain>,
+}
+
+/// `GET /v1/wardens` (informational only; never a trust anchor).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WardenInfo {
+    pub warden_id: WardenId,
+    pub slh_pk: Vec<u8>,
+    pub display_name: String,
+    pub connected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WardensResponse {
+    pub wardens: Vec<WardenInfo>,
+}

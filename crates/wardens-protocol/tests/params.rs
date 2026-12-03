@@ -1,0 +1,150 @@
+//! D2 validation, census, canonical params, organizer signatures. AC-U8 (committee), AC-U4 decoders.
+mod common;
+use common::*;
+use wardens_protocol::error::ParamsError;
+use wardens_protocol::params::*;
+
+#[test]
+fn params_validate_accepts_fixture() {
+    let f = fixture(3, 2, 2, 1, 4, 1);
+    f.params.validate(&f.trusted, Some(1_500)).unwrap();
+    assert_eq!(f.params.index_of(&f.params.committee[2]), Some(3));
+    assert_eq!(f.params.member(0), None);
+    assert_eq!(f.params.member(4), None);
+}
+
+#[test]
+fn committee_rejects_duplicate_member_a_a_b() {
+    let f = fixture(3, 2, 2, 1, 2, 2);
+    let mut p = f.params.clone();
+    p.committee = vec![p.committee[0], p.committee[0], p.committee[1]];
+    assert_eq!(
+        p.validate(&f.trusted, None),
+        Err(ParamsError::DuplicateMember)
+    );
+}
+
+#[test]
+fn trusted_set_rejects_duplicate_keys() {
+    let pk = warden_sk(0).public_key();
+    assert_eq!(
+        TrustedWardens::from_public_keys([pk, pk]),
+        Err(ParamsError::DuplicateKey)
+    );
+}
+
+#[test]
+fn committee_rejects_untrusted_member() {
+    let f = fixture(3, 2, 2, 1, 2, 3);
+    let partial =
+        TrustedWardens::from_public_keys((0..2).map(|i| warden_sk(i).public_key())).unwrap();
+    assert_eq!(
+        f.params.validate(&partial, None),
+        Err(ParamsError::UntrustedWarden)
+    );
+}
+
+#[test]
+fn params_bounds_are_enforced() {
+    let f = fixture(3, 2, 2, 1, 2, 4);
+    let t = &f.trusted;
+    let check = |m: &dyn Fn(&mut ElectionParams), e: ParamsError| {
+        let mut p = f.params.clone();
+        m(&mut p);
+        assert_eq!(p.validate(t, Some(1_500)), Err(e));
+    };
+    check(&|p| p.version = 2, ParamsError::Version);
+    check(&|p| p.nu = 17, ParamsError::Nu);
+    check(&|p| p.theta = 4, ParamsError::Theta);
+    check(&|p| p.theta = 1, ParamsError::ThetaOneNotAllowed);
+    check(&|p| p.quorum_q = 1, ParamsError::Quorum);
+    check(&|p| p.quorum_q = 4, ParamsError::Quorum);
+    check(&|p| p.num_fields = 0, ParamsError::NumFields);
+    check(&|p| p.num_fields = 17, ParamsError::NumFields);
+    check(&|p| p.flags = 0x02, ParamsError::Flags);
+    check(&|p| p.max_value = 0, ParamsError::MaxValue);
+    check(&|p| p.census_size = 0, ParamsError::CensusSize);
+    check(&|p| p.max_value = u64::MAX / 2, ParamsError::TallyOverflow);
+    check(&|p| p.start = p.end, ParamsError::Window);
+    check(&|p| p.end = 1_500, ParamsError::Expired);
+    check(&|p| p.organizer_nonce[0] ^= 1, ParamsError::ElectionId);
+    check(
+        &|p| {
+            p.committee.pop();
+        },
+        ParamsError::CommitteeSize,
+    );
+    let mut p = f.params.clone();
+    p.theta = 1;
+    p.quorum_q = 1;
+    p.flags = FLAG_ALLOW_THETA_ONE;
+    p.validate(t, None).unwrap();
+}
+
+#[test]
+fn census_root_requires_sorted_unique() {
+    let a = [1u8; 32];
+    let b = [2u8; 32];
+    assert!(census_root(&[a, b]).is_ok());
+    assert_eq!(census_root(&[b, a]), Err(ParamsError::CensusOrder));
+    assert_eq!(census_root(&[a, a]), Err(ParamsError::CensusOrder));
+    assert_eq!(census_root(&[]), Err(ParamsError::CensusSize));
+    let f = fixture(3, 2, 2, 1, 3, 5);
+    f.params.check_census(&f.census).unwrap();
+    assert_eq!(
+        f.params.check_census(&f.census[..2]),
+        Err(ParamsError::CensusMismatch)
+    );
+}
+
+#[test]
+fn canonical_params_round_trip_and_strict_decode() {
+    let f = fixture(3, 2, 2, 2, 2, 6);
+    let c = f.params.canonical();
+    assert_eq!(
+        c.len(),
+        1 + 32 + 32 + 4 + 8 * 3 + 1 + 4 + 1952 + 32 + 4 + 32 * 3
+    );
+    assert_eq!(ElectionParams::decode_canonical(&c).unwrap(), f.params);
+    assert!(ElectionParams::decode_canonical(&c[..c.len() - 1]).is_err());
+    let mut long = c.clone();
+    long.push(0);
+    assert!(ElectionParams::decode_canonical(&long).is_err());
+    // organizer_pk length prefix set to u32::MAX: rejected before reading the payload.
+    let mut huge = c.clone();
+    let off = 1 + 32 + 32 + 4 + 24 + 1;
+    huge[off..off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        ElectionParams::decode_canonical(&huge),
+        Err(wardens_protocol::error::DecodeError::LengthTooLarge { .. })
+    ));
+}
+
+#[test]
+fn organizer_signatures_verify_and_reject() {
+    let mut f = fixture(3, 2, 2, 1, 2, 7);
+    let sig = sign_create(&f.params, &f.organizer, &mut f.rng).unwrap();
+    f.params.verify_create_sig(&sig).unwrap();
+    let mut p = f.params.clone();
+    p.max_value += 1;
+    assert!(p.verify_create_sig(&sig).is_err());
+    let close = sign_close(&f.params.election_id, &f.organizer, &mut f.rng).unwrap();
+    f.params.verify_close_sig(&close).unwrap();
+    assert!(
+        f.params.verify_create_sig(&close).is_err(),
+        "tags separate create and close"
+    );
+}
+
+#[test]
+fn warden_list_parses_and_rejects_bad_lines() {
+    let pk = warden_sk(0).public_key();
+    let hex: String = pk.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let text = format!("# registry\n\n{hex} warden one\n");
+    let list = parse_warden_list(&text).unwrap();
+    assert_eq!(list, vec![(pk, "warden one".to_string())]);
+    assert!(parse_warden_list(&hex[1..]).is_err());
+    assert!(parse_warden_list(&format!("+{} x", &hex[1..])).is_err());
+    let t = TrustedWardens::from_public_keys(list.into_iter().map(|(k, _)| k)).unwrap();
+    assert!(t.contains(&warden_id(&pk)));
+}

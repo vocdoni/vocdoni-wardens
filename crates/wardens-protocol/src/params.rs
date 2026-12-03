@@ -1,0 +1,338 @@
+//! Election parameters, identities, the trusted warden set and the census (D2, D3, D5.1-2).
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use wardens_crypto::{Digest, P, USER_PK_LEN, UserPublicKey, UserSigningKey, WardenPublicKey, h};
+
+use crate::encoding::{Reader, Writer};
+use crate::error::{DecodeError, ParamsError};
+use crate::tags::{hash as ht, sig as st};
+use crate::{ElectionId, VoterId, WardenId};
+
+pub const PARAMS_VERSION: u8 = 1;
+pub const MAX_NU: u8 = 16;
+pub const MAX_FIELDS: u8 = 16;
+pub const MAX_CENSUS: u32 = 1_000_000;
+pub const FLAG_ALLOW_THETA_ONE: u8 = 0x01;
+const KNOWN_FLAGS: u8 = FLAG_ALLOW_THETA_ONE;
+
+/// `ElectionParams` (D2). Signed by the organizer as `canonical(params)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectionParams {
+    pub version: u8,
+    pub election_id: ElectionId,
+    pub organizer_nonce: [u8; 32],
+    pub nu: u8,
+    pub theta: u8,
+    pub quorum_q: u8,
+    pub num_fields: u8,
+    pub max_value: u64,
+    pub start: u64,
+    pub end: u64,
+    pub flags: u8,
+    pub organizer_pk: Vec<u8>,
+    pub census_root: Digest,
+    pub census_size: u32,
+    pub committee: Vec<WardenId>,
+}
+
+/// `warden_id = H("warden-id", slh_pk)`.
+pub fn warden_id(pk: &WardenPublicKey) -> WardenId {
+    h(ht::WARDEN_ID, &[pk.as_bytes()])
+}
+
+/// `voter_id = H("voter-id", mldsa_pk)`.
+pub fn voter_id(mldsa_pk: &[u8]) -> VoterId {
+    h(ht::VOTER_ID, &[mldsa_pk])
+}
+
+/// `election_id = H("election-id", len || organizer_pk || organizer_nonce)`.
+pub fn compute_election_id(organizer_pk: &[u8], organizer_nonce: &[u8; 32]) -> ElectionId {
+    let mut w = Writer::with_capacity(4 + organizer_pk.len() + 32);
+    w.var_bytes(organizer_pk).raw(organizer_nonce);
+    h(ht::ELECTION_ID, &[&w.finish()])
+}
+
+/// `census_root = H("census", census_size || id_1 || ... || id_n)`; ids sorted strictly ascending.
+pub fn census_root(ids: &[VoterId]) -> Result<Digest, ParamsError> {
+    let n = u32::try_from(ids.len()).map_err(|_| ParamsError::CensusSize)?;
+    if n == 0 || n > MAX_CENSUS {
+        return Err(ParamsError::CensusSize);
+    }
+    if ids.windows(2).any(|w| matches!(w, [a, b] if a >= b)) {
+        return Err(ParamsError::CensusOrder);
+    }
+    let mut w = Writer::with_capacity(4 + ids.len() * 32);
+    w.u32(n);
+    for id in ids {
+        w.raw(id);
+    }
+    Ok(h(ht::CENSUS, &[&w.finish()]))
+}
+
+/// The locally configured trusted warden set (D2 "Trust anchor"). Never loaded from the hub.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustedWardens {
+    keys: BTreeMap<WardenId, WardenPublicKey>,
+}
+
+impl TrustedWardens {
+    /// Builds the set from public keys; ids are computed here, so an id always matches its key.
+    pub fn from_public_keys(
+        keys: impl IntoIterator<Item = WardenPublicKey>,
+    ) -> Result<TrustedWardens, ParamsError> {
+        let mut map = BTreeMap::new();
+        for pk in keys {
+            if map.insert(warden_id(&pk), pk).is_some() {
+                return Err(ParamsError::DuplicateKey);
+            }
+        }
+        Ok(TrustedWardens { keys: map })
+    }
+
+    pub fn get(&self, id: &WardenId) -> Option<&WardenPublicKey> {
+        self.keys.get(id)
+    }
+
+    pub fn contains(&self, id: &WardenId) -> bool {
+        self.keys.contains_key(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&WardenId, &WardenPublicKey)> {
+        self.keys.iter()
+    }
+}
+
+impl ElectionParams {
+    /// `canonical(params)` (D3 table).
+    pub fn canonical(&self) -> Vec<u8> {
+        let mut w =
+            Writer::with_capacity(160 + self.organizer_pk.len() + 32 * self.committee.len());
+        w.u8(self.version)
+            .raw(&self.election_id)
+            .raw(&self.organizer_nonce)
+            .u8(self.nu)
+            .u8(self.theta)
+            .u8(self.quorum_q)
+            .u8(self.num_fields)
+            .u64(self.max_value)
+            .u64(self.start)
+            .u64(self.end)
+            .u8(self.flags)
+            .var_bytes(&self.organizer_pk)
+            .raw(&self.census_root)
+            .u32(self.census_size);
+        for id in &self.committee {
+            w.raw(id);
+        }
+        w.finish()
+    }
+
+    /// Strict inverse of [`ElectionParams::canonical`]; structural checks only (see `validate`).
+    pub fn decode_canonical(bytes: &[u8]) -> Result<ElectionParams, DecodeError> {
+        let mut r = Reader::new(bytes);
+        let version = r.u8()?;
+        let election_id = r.array()?;
+        let organizer_nonce = r.array()?;
+        let nu = r.u8()?;
+        if nu == 0 || nu > MAX_NU {
+            return Err(DecodeError::InvalidValue("nu"));
+        }
+        let theta = r.u8()?;
+        let quorum_q = r.u8()?;
+        let num_fields = r.u8()?;
+        let max_value = r.u64()?;
+        let start = r.u64()?;
+        let end = r.u64()?;
+        let flags = r.u8()?;
+        let organizer_pk = r.var_bytes(USER_PK_LEN)?.to_vec();
+        let census_root = r.array()?;
+        let census_size = r.u32()?;
+        let mut committee = Vec::with_capacity(usize::from(nu));
+        for _ in 0..nu {
+            committee.push(r.array()?);
+        }
+        r.finish()?;
+        Ok(ElectionParams {
+            version,
+            election_id,
+            organizer_nonce,
+            nu,
+            theta,
+            quorum_q,
+            num_fields,
+            max_value,
+            start,
+            end,
+            flags,
+            organizer_pk,
+            census_root,
+            census_size,
+            committee,
+        })
+    }
+
+    /// `params_digest = H("params", canonical(params))`.
+    pub fn digest(&self) -> Digest {
+        h(ht::PARAMS, &[&self.canonical()])
+    }
+
+    pub fn allow_theta_one(&self) -> bool {
+        self.flags & FLAG_ALLOW_THETA_ONE != 0
+    }
+
+    /// 1-based committee index of `id`.
+    pub fn index_of(&self, id: &WardenId) -> Option<u8> {
+        let pos = self.committee.iter().position(|c| c == id)?;
+        u8::try_from(pos + 1).ok()
+    }
+
+    /// Committee member at 1-based `index`.
+    pub fn member(&self, index: u8) -> Option<&WardenId> {
+        self.committee.get(usize::from(index).checked_sub(1)?)
+    }
+
+    /// D2 validation. `now = Some(t)` adds the creation-time check `end > t`.
+    pub fn validate(&self, trusted: &TrustedWardens, now: Option<u64>) -> Result<(), ParamsError> {
+        if self.version != PARAMS_VERSION {
+            return Err(ParamsError::Version);
+        }
+        if self.nu == 0 || self.nu > MAX_NU {
+            return Err(ParamsError::Nu);
+        }
+        if self.theta == 0 || self.theta > self.nu {
+            return Err(ParamsError::Theta);
+        }
+        if self.theta == 1 && !self.allow_theta_one() {
+            return Err(ParamsError::ThetaOneNotAllowed);
+        }
+        if self.quorum_q < self.theta || self.quorum_q > self.nu {
+            return Err(ParamsError::Quorum);
+        }
+        if self.num_fields == 0 || self.num_fields > MAX_FIELDS {
+            return Err(ParamsError::NumFields);
+        }
+        if self.flags & !KNOWN_FLAGS != 0 {
+            return Err(ParamsError::Flags);
+        }
+        if self.max_value == 0 {
+            return Err(ParamsError::MaxValue);
+        }
+        if self.census_size == 0 || self.census_size > MAX_CENSUS {
+            return Err(ParamsError::CensusSize);
+        }
+        let bound = u128::from(self.max_value) * u128::from(self.census_size);
+        if bound >= u128::from(P) {
+            return Err(ParamsError::TallyOverflow);
+        }
+        if self.start >= self.end {
+            return Err(ParamsError::Window);
+        }
+        if let Some(t) = now
+            && self.end <= t
+        {
+            return Err(ParamsError::Expired);
+        }
+        if self.organizer_pk.len() != USER_PK_LEN {
+            return Err(ParamsError::OrganizerKey);
+        }
+        if compute_election_id(&self.organizer_pk, &self.organizer_nonce) != self.election_id {
+            return Err(ParamsError::ElectionId);
+        }
+        if self.committee.len() != usize::from(self.nu) {
+            return Err(ParamsError::CommitteeSize);
+        }
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for id in &self.committee {
+            if !ids.insert(*id) {
+                return Err(ParamsError::DuplicateMember);
+            }
+            let pk = trusted.get(id).ok_or(ParamsError::UntrustedWarden)?;
+            if !keys.insert(*pk.as_bytes()) {
+                return Err(ParamsError::DuplicateKey);
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies the organizer's `organizer-request/create` signature over `canonical(params)`.
+    pub fn verify_create_sig(&self, sig: &[u8]) -> Result<(), ParamsError> {
+        let pk = UserPublicKey::from_bytes(&self.organizer_pk).map_err(ParamsError::Signature)?;
+        pk.verify(st::CREATE, &self.canonical(), sig)
+            .map_err(ParamsError::Signature)
+    }
+
+    /// Verifies the organizer's `organizer-request/close` signature over `election_id`.
+    pub fn verify_close_sig(&self, sig: &[u8]) -> Result<(), ParamsError> {
+        let pk = UserPublicKey::from_bytes(&self.organizer_pk).map_err(ParamsError::Signature)?;
+        pk.verify(st::CLOSE, &self.election_id, sig)
+            .map_err(ParamsError::Signature)
+    }
+
+    /// Checks a census list against `census_root` / `census_size` (D2, D5.2).
+    pub fn check_census(&self, ids: &[VoterId]) -> Result<(), ParamsError> {
+        if u32::try_from(ids.len()).ok() != Some(self.census_size) {
+            return Err(ParamsError::CensusMismatch);
+        }
+        if census_root(ids)? != self.census_root {
+            return Err(ParamsError::CensusMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Parses a warden list file: one `<slh_pk hex (64 chars)> <display name>` per line; blank
+/// lines and lines starting with `#` are ignored. Used for the hub registry (admin config) and
+/// for every client's local `TrustedWardens` (D2 "Trust anchor"); never fetched from the hub.
+pub fn parse_warden_list(text: &str) -> Result<Vec<(WardenPublicKey, String)>, DecodeError> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (hex, name) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(DecodeError::InvalidValue("warden public key hex"));
+        }
+        let mut pk = [0u8; 32];
+        for (o, i) in pk.iter_mut().zip((0..64).step_by(2)) {
+            let byte = hex
+                .get(i..i + 2)
+                .ok_or(DecodeError::InvalidValue("warden public key hex"))?;
+            *o = u8::from_str_radix(byte, 16)
+                .map_err(|_| DecodeError::InvalidValue("warden public key hex"))?;
+        }
+        let pk = WardenPublicKey::from_bytes(&pk)
+            .map_err(|_| DecodeError::InvalidValue("warden public key"))?;
+        out.push((pk, name.trim().to_string()));
+    }
+    Ok(out)
+}
+
+/// Organizer helper: signs `canonical(params)` with tag `organizer-request/create`.
+pub fn sign_create<R: rand_core::CryptoRng + ?Sized>(
+    params: &ElectionParams,
+    sk: &UserSigningKey,
+    rng: &mut R,
+) -> Result<Vec<u8>, wardens_crypto::CryptoError> {
+    sk.sign(st::CREATE, &params.canonical(), rng)
+}
+
+/// Organizer helper: signs `election_id` with tag `organizer-request/close`.
+pub fn sign_close<R: rand_core::CryptoRng + ?Sized>(
+    election_id: &ElectionId,
+    sk: &UserSigningKey,
+    rng: &mut R,
+) -> Result<Vec<u8>, wardens_crypto::CryptoError> {
+    sk.sign(st::CLOSE, election_id, rng)
+}
