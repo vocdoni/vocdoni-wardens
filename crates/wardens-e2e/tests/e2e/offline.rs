@@ -1,0 +1,215 @@
+//! AC-E4 (offline warden catches up), AC-E5 (nu - theta offline at tally), AC-E6 (fewer than q
+//! online: InsufficientCustody, log unchanged).
+use std::time::Duration;
+
+use wardens_hub::HubTimeouts;
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally::Consistency;
+use wardens_protocol::wire::ErrorCode;
+use wardens_sdk::SdkError;
+
+use crate::harness::*;
+
+/// `(batches committed, log_head of the last one)` in warden `i`'s DB.
+fn committed_in_db(c: &Cluster, i: usize, e: &Election) -> (u32, Option<Vec<u8>>) {
+    let db = c.warden_db(i);
+    let n: u32 = db
+        .query_row(
+            "SELECT COUNT(*) FROM batches WHERE election_id = ?1 AND committed = 1",
+            [e.id.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let head = db
+        .query_row(
+            "SELECT log_head FROM batches WHERE election_id = ?1 AND committed = 1 \
+             ORDER BY batch_no DESC LIMIT 1",
+            [e.id.as_slice()],
+            |r| r.get(0),
+        )
+        .ok();
+    (n, head)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac_e04_offline_warden_catches_up_and_contributes() {
+    let mut c = Cluster::start(
+        "e04",
+        ClusterConfig::new(
+            3,
+            HubTimeouts {
+                ack_timeout: Duration::from_secs(20),
+                ceremony_timeout: Duration::from_secs(30),
+                report_timeout: Duration::from_secs(10),
+                tally_deadline: Duration::from_secs(120),
+                // F8: the test asserts Consistent, so every partial must be in before the result.
+                partial_grace: Duration::from_secs(10),
+                tick: Duration::from_millis(200),
+                auth_timeout: Duration::from_secs(10),
+            },
+        ),
+    )
+    .await;
+    let voters: Vec<u32> = (0..30).collect();
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let votes: Vec<Vote> = voters
+        .iter()
+        .map(|n| (*n, vec![u64::from(n % 2)]))
+        .collect();
+    let ballots = build_ballots(&e.keys, &votes).await;
+
+    let first = c.submit(&e, ballots[0..10].to_vec()).await;
+    let head0 = first.log_head.to_vec();
+    wait_until("warden 3 commits batch 0", Duration::from_secs(30), || {
+        let done = committed_in_db(&c, 3, &e) == (1, Some(head0.clone()));
+        async move { done.then_some(()) }
+    })
+    .await;
+    // Warden 3 misses batches 1 and 2 (offers and BatchCommitted pushes).
+    c.kill_warden(3).await;
+    c.submit(&e, ballots[10..20].to_vec()).await;
+    let last = c.submit(&e, ballots[20..30].to_vec()).await;
+    assert!(last.certificate.acks.iter().all(|a| a.index != 3));
+
+    c.restart_warden(3).await;
+    c.wait_connected(&[3], CONNECT_TIMEOUT).await;
+    // Catch-up over HTTP (D_b, certificate and head chain verified before storing).
+    let head = last.log_head.to_vec();
+    wait_until("warden 3 catches up", Duration::from_secs(30), || {
+        let done = committed_in_db(&c, 3, &e) == (3, Some(head.clone()));
+        async move { done.then_some(()) }
+    })
+    .await;
+
+    c.close(&e).await;
+    let r = c
+        .wait_result(
+            "three partials",
+            &e.id,
+            |r| r.partials.len() == 3,
+            Duration::from_secs(60),
+        )
+        .await;
+    assert!(r.partials.iter().any(|p| p.index == 3));
+    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    assert_eq!(r.state, ElectionState::Finished);
+    let result = r.result.unwrap();
+    assert_eq!(result.consistency, Consistency::Consistent);
+    let expected = expected_tally(1, &votes, &[]);
+    assert_eq!(result.tally, expected);
+    let out = c.assert_verified(&e, &expected).await;
+    assert_eq!(
+        (out.partials, out.consistency),
+        (3, Consistency::Consistent)
+    );
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac_e05_nu_minus_theta_offline_during_tally() {
+    let mut c = Cluster::start(
+        "e05",
+        ClusterConfig::new(
+            5,
+            HubTimeouts {
+                ack_timeout: Duration::from_secs(20),
+                ceremony_timeout: Duration::from_secs(30),
+                report_timeout: Duration::from_secs(2),
+                tally_deadline: Duration::from_secs(120),
+                partial_grace: Duration::from_millis(300),
+                tick: Duration::from_millis(200),
+                auth_timeout: Duration::from_secs(10),
+            },
+        ),
+    )
+    .await;
+    let voters: Vec<u32> = (0..20).collect();
+    // nu = 5, theta = 3: nu - theta = 2 wardens go offline before the tally.
+    let e = c
+        .create(c.spec(&[1, 2, 3, 4, 5], 3, 3, 2, 5, 600), &voters)
+        .await;
+    let votes: Vec<Vote> = voters
+        .iter()
+        .map(|n| (*n, vec![u64::from(n % 6), 5 - u64::from(n % 6)]))
+        .collect();
+    let ballots = build_ballots(&e.keys, &votes).await;
+    c.submit(&e, ballots[..10].to_vec()).await;
+    c.submit(&e, ballots[10..].to_vec()).await;
+    c.kill_warden(2).await;
+    c.kill_warden(5).await;
+
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    let mut idx: Vec<u8> = r.partials.iter().map(|p| p.index).collect();
+    idx.sort_unstable();
+    assert_eq!(idx, vec![1, 3, 4]);
+    let result = r.result.unwrap();
+    assert_eq!(result.consistency, Consistency::Unchecked);
+    let expected = expected_tally(2, &votes, &[]);
+    assert_eq!(result.tally, expected);
+    let ex = c.client().exclusions(&e.id).await.unwrap();
+    assert_eq!(
+        ex.frozen_reports.len(),
+        3,
+        "X frozen at report_timeout with theta reports"
+    );
+    c.assert_verified(&e, &expected).await;
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac_e06_insufficient_custody_log_unchanged() {
+    let mut c = Cluster::start(
+        "e06",
+        ClusterConfig::new(
+            3,
+            HubTimeouts {
+                // Paid once when custody fails; generous so loaded machines still ack in time.
+                ack_timeout: Duration::from_secs(15),
+                ceremony_timeout: Duration::from_secs(30),
+                report_timeout: Duration::from_secs(10),
+                tally_deadline: Duration::from_secs(120),
+                partial_grace: Duration::from_millis(300),
+                tick: Duration::from_millis(200),
+                auth_timeout: Duration::from_secs(10),
+            },
+        ),
+    )
+    .await;
+    let voters: Vec<u32> = (0..10).collect();
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
+    let ballots = build_ballots(&e.keys, &votes).await;
+    c.submit(&e, ballots[..5].to_vec()).await;
+    let log_before = c.client().log(&e.id).await.unwrap();
+    let info_before = c.client().election(&e.id).await.unwrap();
+
+    // q = 2, only warden 1 online.
+    c.kill_warden(2).await;
+    c.kill_warden(3).await;
+    c.wait_until_disconnected(&[2, 3]).await;
+    match c.try_submit(&e, ballots[5..].to_vec()).await {
+        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
+        other => panic!("expected InsufficientCustody, got {other:?}"),
+    }
+    assert_eq!(c.client().log(&e.id).await.unwrap(), log_before);
+    let info_after = c.client().election(&e.id).await.unwrap();
+    assert_eq!(
+        (info_after.batch_count, info_after.log_head),
+        (info_before.batch_count, info_before.log_head)
+    );
+
+    // The rejected batch consumed no log index: with custody back it commits as batch 1.
+    c.restart_warden(2).await;
+    c.restart_warden(3).await;
+    c.wait_connected(&[2, 3], CONNECT_TIMEOUT).await;
+    let r = c.submit(&e, ballots[5..].to_vec()).await;
+    assert_eq!(r.certificate.batch_no, 1);
+    assert_eq!(r.certificate.prev_head, info_before.log_head.unwrap());
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    assert_eq!(r.state, ElectionState::Finished);
+    assert_eq!(r.result.unwrap().tally, vec![10]);
+    c.shutdown().await;
+}

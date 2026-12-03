@@ -1,0 +1,543 @@
+//! In-process cluster: a real `wardens-hub` and real warden nodes talking over localhost
+//! sockets, each with its own data directory under `CARGO_TARGET_TMPDIR/e2e/<test name>`.
+use std::collections::HashMap;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use wardens_crypto::WardenSigningKey;
+use wardens_hub::hooks::HubHooks;
+use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
+use wardens_node::hooks::NodeHooks;
+use wardens_node::{NodeTimeouts, WardenConfig, WardenHandle};
+use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::params::{ElectionParams, TrustedWardens};
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::wire::{
+    BatchCommittedResponse, HubToWarden, ResultResponse, WardenToHub, hex32,
+};
+use wardens_protocol::{ElectionId, WardenId};
+use wardens_sdk::{ElectionSpec, HubClient, Organizer, RetryPolicy, SdkError, Sequencer};
+
+use super::keys::{organizer_sk, voter_vid, warden_pk, warden_sk, warden_wid};
+use super::util::{now_s, wait_until};
+
+/// Generous client timeout: must exceed every hub `ack_timeout` used by the tests.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bound for start-up, reconnects and the key ceremony.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub struct ClusterConfig {
+    /// Registry size (3, 5 or 8). Cluster wardens are numbered 1..=n_wardens.
+    pub n_wardens: usize,
+    pub hub: HubTimeouts,
+    pub node: NodeTimeouts,
+    pub max_batch: u32,
+    pub max_queued_batches: usize,
+    pub hub_hooks: HubHooks,
+    /// Per warden (index 0 is warden 1); missing entries are the default hooks.
+    pub node_hooks: Vec<NodeHooks>,
+}
+
+/// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
+pub fn node_timeouts() -> NodeTimeouts {
+    NodeTimeouts {
+        backoff_min: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(500),
+        reconcile_interval: Duration::from_secs(1),
+        unreachable_destroy_after: Duration::from_secs(24 * 3600),
+        http_timeout: Duration::from_secs(20),
+    }
+}
+
+impl ClusterConfig {
+    /// `n` wardens, the given hub timeouts, `node_timeouts()`, `max_batch` 512, queue 4, no hooks.
+    pub fn new(n_wardens: usize, hub: HubTimeouts) -> ClusterConfig {
+        ClusterConfig {
+            n_wardens,
+            hub,
+            node: node_timeouts(),
+            max_batch: 512,
+            max_queued_batches: 4,
+            hub_hooks: HubHooks::default(),
+            node_hooks: Vec::new(),
+        }
+    }
+}
+
+type SeedLog = Arc<Mutex<HashMap<(usize, ElectionId), [u8; 64]>>>;
+
+struct WardenSlot {
+    config: WardenConfig,
+    handle: Option<WardenHandle>,
+}
+
+/// A created election whose key set the organizer verified (D5.5).
+#[derive(Clone)]
+pub struct Election {
+    pub id: ElectionId,
+    pub params: ElectionParams,
+    pub keys: VerifiedKeySet,
+}
+
+pub struct Cluster {
+    hub_config: HubConfig,
+    hub: Option<HubHandle>,
+    wardens: Vec<WardenSlot>,
+    trusted: TrustedWardens,
+    seeds: SeedLog,
+    client: HubClient,
+    organizer: Arc<Organizer>,
+}
+
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+}
+
+fn write_identity(dir: &std::path::Path, sk: &WardenSigningKey) {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).expect("warden dir");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join(wardens_node::identity::IDENTITY_FILE))
+        .expect("identity file");
+    f.write_all(&sk.to_bytes()).expect("write identity");
+}
+
+/// Adds the seed capture (AC-E9) to a warden's hooks unless the test installed its own.
+fn with_capture(mut hooks: NodeHooks, i: usize, seeds: &SeedLog) -> NodeHooks {
+    if hooks.on_seed_written.is_none() {
+        let seeds = seeds.clone();
+        hooks.on_seed_written = Some(Arc::new(move |eid, rho| {
+            seeds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert((i, eid), rho);
+        }));
+    }
+    hooks
+}
+
+impl Cluster {
+    /// Root = `CARGO_TARGET_TMPDIR/e2e/<name>`, wiped first. Hub on `127.0.0.1:0` (the bound port
+    /// is reused on restart); wardens get the deterministic keys; returns once every warden has
+    /// an authenticated session.
+    pub async fn start(name: &str, cfg: ClusterConfig) -> Cluster {
+        init_tracing();
+        assert!((1..=super::keys::MAX_WARDENS).contains(&cfg.n_wardens));
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join("e2e")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root dir");
+
+        let registry: Vec<RegisteredWarden> = (1..=cfg.n_wardens)
+            .map(|i| RegisteredWarden {
+                slh_pk: warden_pk(i),
+                display_name: format!("warden-{i}"),
+            })
+            .collect();
+        let trusted = TrustedWardens::from_public_keys((1..=cfg.n_wardens).map(warden_pk))
+            .expect("trusted set");
+        let mut hub_config = HubConfig::with_defaults(
+            "127.0.0.1:0".parse().expect("addr"),
+            root.join("hub"),
+            registry,
+        );
+        hub_config.timeouts = cfg.hub;
+        hub_config.max_batch = cfg.max_batch;
+        hub_config.max_queued_batches = cfg.max_queued_batches;
+        hub_config.hooks = cfg.hub_hooks.clone();
+        let hub = wardens_hub::run(hub_config.clone())
+            .await
+            .expect("hub start");
+        hub_config.listen = hub.addr;
+        let hub_url = format!("http://{}", hub.addr);
+
+        let seeds: SeedLog = Arc::default();
+        let mut wardens = Vec::new();
+        for i in 1..=cfg.n_wardens {
+            let dir = root.join(format!("warden-{i}"));
+            write_identity(&dir, warden_sk(i));
+            let mut config = WardenConfig::with_defaults(hub_url.clone(), dir, trusted.clone());
+            config.timeouts = cfg.node.clone();
+            let hooks = cfg.node_hooks.get(i - 1).cloned().unwrap_or_default();
+            config.hooks = with_capture(hooks, i, &seeds);
+            let handle = wardens_node::run(config.clone())
+                .await
+                .expect("warden start");
+            assert_eq!(handle.warden_id, warden_wid(i));
+            wardens.push(WardenSlot {
+                config,
+                handle: Some(handle),
+            });
+        }
+        let client = HubClient::new(&hub_url, CLIENT_TIMEOUT).expect("client");
+        let organizer = Arc::new(Organizer::new(organizer_sk(), client.clone()));
+        let cluster = Cluster {
+            hub_config,
+            hub: Some(hub),
+            wardens,
+            trusted,
+            seeds,
+            client,
+            organizer,
+        };
+        let all: Vec<usize> = (1..=cfg.n_wardens).collect();
+        cluster.wait_connected(&all, CONNECT_TIMEOUT).await;
+        cluster
+    }
+
+    pub fn hub_url(&self) -> String {
+        format!("http://{}", self.hub_config.listen)
+    }
+
+    pub fn hub_addr(&self) -> std::net::SocketAddr {
+        self.hub_config.listen
+    }
+
+    /// The trusted warden set from local config, as a client would load it.
+    pub fn trusted(&self) -> TrustedWardens {
+        self.trusted.clone()
+    }
+
+    pub fn client(&self) -> HubClient {
+        self.client.clone()
+    }
+
+    pub fn organizer(&self) -> Arc<Organizer> {
+        self.organizer.clone()
+    }
+
+    pub fn sequencer(&self) -> Sequencer {
+        Sequencer::new(self.client(), self.trusted())
+    }
+
+    pub fn warden_id(&self, i: usize) -> WardenId {
+        warden_wid(i)
+    }
+
+    pub fn warden_key(&self, i: usize) -> &'static WardenSigningKey {
+        warden_sk(i)
+    }
+
+    // ------------------------------------------------------------ hub lifecycle
+
+    /// Simulated crash: aborts every hub task (committed sqlite state survives).
+    pub async fn kill_hub(&mut self) {
+        if let Some(h) = self.hub.take() {
+            h.kill().await;
+        }
+    }
+
+    /// Restarts the hub on the same port with `crash_at = None` and the other hooks unchanged.
+    pub async fn restart_hub(&mut self) {
+        let mut hooks = self.hub_config.hooks.clone();
+        hooks.crash_at = None;
+        self.restart_hub_with(hooks).await;
+    }
+
+    pub async fn restart_hub_with(&mut self, hooks: HubHooks) {
+        assert!(self.hub.is_none(), "kill the hub before restarting it");
+        self.hub_config.hooks = hooks;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let hub = loop {
+            match wardens_hub::run(self.hub_config.clone()).await {
+                Ok(h) => break h,
+                // The port may still be held briefly by the aborted listener.
+                Err(e) if tokio::time::Instant::now() < deadline => {
+                    tracing::warn!(error = %e, "hub restart failed; retrying");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("hub restart failed: {e}"),
+            }
+        };
+        assert_eq!(hub.addr, self.hub_config.listen);
+        self.hub = Some(hub);
+        // Fresh HTTP clients: pooled connections to the dead hub are useless.
+        self.client = HubClient::new(&self.hub_url(), CLIENT_TIMEOUT).expect("client");
+        self.organizer = Arc::new(Organizer::new(organizer_sk(), self.client.clone()));
+    }
+
+    /// Resolves once a hub crash point fired.
+    pub async fn wait_hub_crashed(&self, timeout: Duration) {
+        let hub = self.hub.as_ref().expect("hub running");
+        tokio::time::timeout(timeout, hub.crashed())
+            .await
+            .expect("hub crash point did not fire");
+    }
+
+    // ------------------------------------------------------------ warden lifecycle
+
+    fn slot(&mut self, i: usize) -> &mut WardenSlot {
+        assert!((1..=self.wardens.len()).contains(&i), "no warden {i}");
+        &mut self.wardens[i - 1]
+    }
+
+    pub async fn kill_warden(&mut self, i: usize) {
+        if let Some(h) = self.slot(i).handle.take() {
+            h.kill().await;
+        }
+    }
+
+    /// Restarts warden `i` with `crash_at = None` and its other hooks unchanged.
+    pub async fn restart_warden(&mut self, i: usize) {
+        let mut hooks = self.slot(i).config.hooks.clone();
+        hooks.crash_at = None;
+        self.restart_warden_with(i, hooks).await;
+    }
+
+    pub async fn restart_warden_with(&mut self, i: usize, hooks: NodeHooks) {
+        let seeds = self.seeds.clone();
+        let slot = self.slot(i);
+        assert!(
+            slot.handle.is_none(),
+            "kill warden {i} before restarting it"
+        );
+        slot.config.hooks = with_capture(hooks, i, &seeds);
+        let handle = wardens_node::run(slot.config.clone())
+            .await
+            .expect("warden restart");
+        slot.handle = Some(handle);
+    }
+
+    /// Resolves once a crash point of warden `i` fired.
+    pub async fn wait_warden_crashed(&self, i: usize, timeout: Duration) {
+        let h = self.wardens[i - 1].handle.as_ref().expect("warden running");
+        tokio::time::timeout(timeout, h.crashed())
+            .await
+            .expect("warden crash point did not fire");
+    }
+
+    /// Runs a push through warden `i`'s election queue as if the hub had sent it.
+    pub async fn inject_push(&self, i: usize, msg: HubToWarden) -> Option<WardenToHub> {
+        let h = self.wardens[i - 1].handle.as_ref().expect("warden running");
+        h.inject_push(msg).await
+    }
+
+    pub fn warden_data_dir(&self, i: usize) -> PathBuf {
+        self.wardens[i - 1].config.data_dir.clone()
+    }
+
+    pub fn seed_path(&self, i: usize, id: &ElectionId) -> PathBuf {
+        self.warden_data_dir(i)
+            .join("secrets")
+            .join(format!("{}.seed", hex32(id)))
+    }
+
+    /// Read-only connection to warden `i`'s DB.
+    pub fn warden_db(&self, i: usize) -> rusqlite::Connection {
+        let path = self.warden_data_dir(i).join(wardens_node::DB_FILE);
+        rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open warden db")
+    }
+
+    /// `ρ_i` as captured by the `on_seed_written` hook.
+    pub fn captured_seed(&self, i: usize, id: &ElectionId) -> Option<[u8; 64]> {
+        self.seeds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(i, *id))
+            .copied()
+    }
+
+    // ------------------------------------------------------------ waiting
+
+    /// Waits until the hub reports every warden in `ids` as connected.
+    pub async fn wait_connected(&self, ids: &[usize], timeout: Duration) {
+        let want: Vec<WardenId> = ids.iter().map(|i| warden_wid(*i)).collect();
+        let client = self.client();
+        wait_until("wardens connected", timeout, || {
+            let client = client.clone();
+            let want = want.clone();
+            async move {
+                let r = client.wardens().await.ok()?;
+                want.iter()
+                    .all(|w| r.wardens.iter().any(|x| x.warden_id == *w && x.connected))
+                    .then_some(())
+            }
+        })
+        .await;
+    }
+
+    /// Waits until the hub no longer reports any warden in `ids` as connected.
+    pub async fn wait_until_disconnected(&self, ids: &[usize]) {
+        let gone: Vec<WardenId> = ids.iter().map(|i| warden_wid(*i)).collect();
+        let client = self.client();
+        wait_until("wardens disconnected", CONNECT_TIMEOUT, || {
+            let client = client.clone();
+            let gone = gone.clone();
+            async move {
+                let r = client.wardens().await.ok()?;
+                (!r.wardens
+                    .iter()
+                    .any(|x| x.connected && gone.contains(&x.warden_id)))
+                .then_some(())
+            }
+        })
+        .await;
+    }
+
+    /// Polls `GET /elections/{id}` until `want(state)`.
+    pub async fn wait_state(
+        &self,
+        id: &ElectionId,
+        want: impl Fn(ElectionState) -> bool,
+        timeout: Duration,
+    ) -> ElectionState {
+        let client = self.client();
+        let id = *id;
+        let want = &want;
+        wait_until("election state", timeout, || {
+            let client = client.clone();
+            async move {
+                let s = client.election(&id).await.ok()?.state;
+                want(s).then_some(s)
+            }
+        })
+        .await
+    }
+
+    /// Polls `GET /result` until `want(result)`.
+    pub async fn wait_result(
+        &self,
+        what: &str,
+        id: &ElectionId,
+        want: impl Fn(&ResultResponse) -> bool,
+        timeout: Duration,
+    ) -> ResultResponse {
+        let client = self.client();
+        let id = *id;
+        let want = &want;
+        wait_until(what, timeout, || {
+            let client = client.clone();
+            async move {
+                let r = client.result(&id).await.ok()?;
+                want(&r).then_some(r)
+            }
+        })
+        .await
+    }
+
+    /// Waits for a terminal state and returns the result response.
+    pub async fn wait_terminal(&self, id: &ElectionId, timeout: Duration) -> ResultResponse {
+        self.wait_result("terminal state", id, |r| r.state.is_terminal(), timeout)
+            .await
+    }
+
+    // ------------------------------------------------------------ elections
+
+    /// Spec with the committee = cluster wardens `committee` in that order (committee index
+    /// `k + 1` is `committee[k]`), `start = now`, `end = now + window_s`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spec(
+        &self,
+        committee: &[usize],
+        theta: u8,
+        quorum_q: u8,
+        num_fields: u8,
+        max_value: u64,
+        window_s: u64,
+    ) -> ElectionSpec {
+        let now = now_s();
+        ElectionSpec {
+            nu: u8::try_from(committee.len()).expect("nu"),
+            theta,
+            quorum_q,
+            num_fields,
+            max_value,
+            start: now,
+            end: now + window_s,
+            allow_theta_one: false,
+            committee: Some(committee.iter().map(|i| warden_wid(*i)).collect()),
+        }
+    }
+
+    /// Creates the election through the SDK organizer with the given voters as census and waits
+    /// for the verified key set.
+    pub async fn create(&self, spec: ElectionSpec, census: &[u32]) -> Election {
+        let census: Vec<_> = census.iter().map(|n| voter_vid(*n)).collect();
+        let org = self.organizer();
+        let params = org
+            .create_election(spec, census, &self.trusted)
+            .await
+            .expect("create election");
+        let keys = org
+            .wait_ready(&params.election_id, &self.trusted, CONNECT_TIMEOUT)
+            .await
+            .expect("key ceremony");
+        assert_eq!(keys.params, params);
+        Election {
+            id: params.election_id,
+            params,
+            keys,
+        }
+    }
+
+    /// Submits one batch through the SDK sequencer (one try) and returns the verified response.
+    pub async fn try_submit(
+        &self,
+        e: &Election,
+        envelopes: Vec<BallotEnvelope>,
+    ) -> Result<BatchCommittedResponse, SdkError> {
+        self.sequencer()
+            .submit_batch(
+                &e.keys,
+                envelopes,
+                RetryPolicy {
+                    attempts: 1,
+                    backoff: Duration::ZERO,
+                },
+            )
+            .await
+    }
+
+    pub async fn submit(
+        &self,
+        e: &Election,
+        envelopes: Vec<BallotEnvelope>,
+    ) -> BatchCommittedResponse {
+        self.try_submit(e, envelopes).await.expect("submit batch")
+    }
+
+    pub async fn close(&self, e: &Election) -> ElectionState {
+        self.organizer().close(&e.id).await.expect("close")
+    }
+
+    /// Runs the SDK's independent verification (D7.7) with the local trusted set and checks the
+    /// verified tally.
+    pub async fn assert_verified(
+        &self,
+        e: &Election,
+        expected: &[u64],
+    ) -> wardens_sdk::VerifiedOutcome {
+        let out = wardens_sdk::verify_election(&self.client(), &e.id, &self.trusted)
+            .await
+            .expect("verify_election");
+        assert_eq!(out.tally, expected, "verified tally");
+        out
+    }
+
+    /// Stops every warden (graceful, bounded) and then the hub.
+    pub async fn shutdown(mut self) {
+        for slot in &mut self.wardens {
+            if let Some(h) = slot.handle.take() {
+                // On timeout the dropped handle aborts its tasks.
+                let _ = tokio::time::timeout(Duration::from_secs(10), h.shutdown()).await;
+            }
+        }
+        if let Some(h) = self.hub.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(15), h.shutdown()).await;
+        }
+    }
+}

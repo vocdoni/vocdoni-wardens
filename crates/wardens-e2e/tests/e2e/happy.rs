@@ -1,0 +1,103 @@
+//! AC-E1, AC-E2: happy paths.
+use std::time::Duration;
+
+use wardens_hub::HubTimeouts;
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally::Consistency;
+use wardens_sdk::ElectionSpec;
+
+use crate::harness::*;
+
+fn timeouts() -> HubTimeouts {
+    HubTimeouts {
+        ack_timeout: Duration::from_secs(20),
+        ceremony_timeout: Duration::from_secs(30),
+        report_timeout: Duration::from_secs(10),
+        tally_deadline: Duration::from_secs(120),
+        partial_grace: Duration::from_millis(300),
+        tick: Duration::from_millis(200),
+        auth_timeout: Duration::from_secs(10),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac_e01_happy_path_nu3_theta2_50_voters() {
+    let c = Cluster::start("e01", ClusterConfig::new(3, timeouts())).await;
+    // The SDK fills the committee: connected trusted wardens in ascending WardenId order.
+    let now = now_s();
+    let spec = ElectionSpec {
+        nu: 3,
+        theta: 2,
+        quorum_q: 2,
+        num_fields: 1,
+        max_value: 1,
+        start: now,
+        end: now + 600,
+        allow_theta_one: false,
+        committee: None,
+    };
+    let voters: Vec<u32> = (0..50).collect();
+    let e = c.create(spec, &voters).await;
+    let mut expected_committee: Vec<_> = (1..=3).map(|i| c.warden_id(i)).collect();
+    expected_committee.sort_unstable();
+    assert_eq!(e.params.committee, expected_committee);
+
+    let votes: Vec<Vote> = voters
+        .iter()
+        .map(|n| (*n, vec![u64::from(n % 3 == 0)]))
+        .collect();
+    let ballots = build_ballots(&e.keys, &votes).await;
+    for (b, chunk) in ballots.chunks(10).enumerate() {
+        let r = c.submit(&e, chunk.to_vec()).await;
+        assert_eq!(r.certificate.batch_no, u32::try_from(b).unwrap());
+    }
+    assert_eq!(c.close(&e).await, ElectionState::Closing);
+    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let expected = expected_tally(1, &votes, &[]);
+    assert_eq!(r.state, ElectionState::Finished);
+    assert_eq!(r.result.as_ref().unwrap().tally, expected);
+    assert_eq!(expected, vec![17]);
+    c.assert_verified(&e, &expected).await;
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac_e02_nu5_theta3_q4_nf16_500_voters_20pct_revotes() {
+    let c = Cluster::start("e02", ClusterConfig::new(5, timeouts())).await;
+    let voters: Vec<u32> = (0..500).collect();
+    let e = c
+        .create(c.spec(&[1, 2, 3, 4, 5], 3, 4, 16, 10, 600), &voters)
+        .await;
+
+    let vote = |n: u32, round: u32| -> Vec<u64> {
+        (0..16u32)
+            .map(|f| u64::from((n * 7 + f * 3 + round * 5) % 11))
+            .collect()
+    };
+    let mut votes: Vec<Vote> = voters.iter().map(|n| (*n, vote(*n, 0))).collect();
+    // 20% revote (every fifth voter), in later batches.
+    votes.extend(
+        voters
+            .iter()
+            .filter(|n| *n % 5 == 2)
+            .map(|n| (*n, vote(*n, 1))),
+    );
+    assert_eq!(votes.len(), 600);
+    let ballots = build_ballots(&e.keys, &votes).await;
+    for chunk in ballots.chunks(100) {
+        c.submit(&e, chunk.to_vec()).await;
+    }
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, Duration::from_secs(120)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    let expected = expected_tally(16, &votes, &[]);
+    // The first-round votes differ from the revotes: last votes really are what counts.
+    assert_ne!(expected, expected_tally(16, &votes[..500], &[]));
+    assert_eq!(r.result.as_ref().unwrap().tally, expected);
+    let out = c.assert_verified(&e, &expected).await;
+    assert!(out.partials >= 3);
+    if out.partials > 3 {
+        assert_eq!(out.consistency, Consistency::Consistent);
+    }
+    c.shutdown().await;
+}
