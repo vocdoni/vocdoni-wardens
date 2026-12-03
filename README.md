@@ -21,60 +21,238 @@ assumes honest wardens. Do not use it for a real election.
 
 ## How it works
 
-The parties:
+### The idea in one example
 
-- A **warden** is a server that holds one share of every ballot. Its identity is an SLH-DSA
-  signing key.
-- The **committee** is the set of ν wardens that the organizer names for one election.
-- **θ** (theta) is the threshold: the number of wardens whose sums are needed to compute the tally.
-  Fewer than θ wardens learn nothing about individual votes.
-- The **hub** is a relay. It passes messages between the other parties and the wardens, and it
-  keeps the ordered log of ballot batches. It never holds a key, a share or a mask.
-- A **sequencer** collects ballots from voters and submits them to the hub in batches.
+Take three wardens and a threshold of two. A *warden* is a server that holds one share of every
+ballot. Ana wants to vote 1 on a yes/no question. She picks a random line that crosses the y-axis at
+her vote, say `1 + 5x`, and gives each warden one point of it: 6 to warden 1, 11 to warden 2, 16 to
+warden 3. Ben and Cleo do the same with their own lines.
+
+| Voter | Vote | Random line | Warden 1 gets | Warden 2 gets | Warden 3 gets |
+|---|---|---|---|---|---|
+| Ana | 1 | `1 + 5x` | 6 | 11 | 16 |
+| Ben | 0 | `0 + 2x` | 2 | 4 | 6 |
+| Cleo | 1 | `1 + 7x` | 8 | 15 | 22 |
+| Sum | 2 | `2 + 14x` | 16 | 30 | 44 |
+
+One share reveals nothing. Warden 1 holds 6 from Ana, and that fits a vote of 1 with slope 5 just
+as well as a vote of 0 with slope 6. Two shares give the line away, so two wardens together could
+read Ana's vote. That is the trust assumption: fewer wardens than the threshold never pool what
+they hold.
+
+The wardens never combine shares of a single ballot. Each warden adds up the shares it got from
+all voters and publishes only that sum: 16, 30 and 44. Adding lines gives another line, `2 + 14x`,
+and its value at zero is the sum of the votes. Any two of the published sums are enough to find it:
+the line through (1, 16) and (2, 30) crosses zero at 2. The third sum, 44, lies on the same line,
+which is how a wrong sum gets noticed.
 
 ```mermaid
 flowchart LR
-    Org[organizer] -->|params, close| Hub
-    V[voters] -->|ballots| Seq[sequencer]
-    Seq -->|batch| Hub
-    Hub -->|batch| W[wardens]
-    W -->|custody acks| Hub
-    Hub -->|certificate| Seq
-    W -->|reports, partial sums| Hub
-    Hub -->|log, result| Ver[verifier]
+    A["Ana: vote 1, line 1 + 5x"]
+    A -->|share 6| W1[warden 1]
+    A -->|share 11| W2[warden 2]
+    A -->|share 16| W3[warden 3]
+    W1 -->|sum 16| T["tally: 2"]
+    W2 -->|sum 30| T
+    W3 -.->|sum 44, cross-check| T
 ```
 
-One election goes through four steps.
+The real system is the same thing with bigger numbers:
 
-1. **Setup.** The organizer signs the election parameters: the committee, θ, the quorum q, the
-   number of ballot fields `nf` and the census root. The hub relays a key ceremony. Each warden
-   creates a fresh ML-KEM-768 key for this election from a seed it stores in `secrets/`, and signs
-   the public half. Voters and SDK clients check those signatures against a trusted warden list
-   that they load from local config. They never take the list from the hub.
+- The *committee* is the set of ν (nu) wardens that the organizer names for one election.
+- The *threshold* θ (theta) is the number of warden sums needed to compute the tally. Voters use a
+  polynomial of degree θ − 1 instead of a line, so fewer than θ wardens learn nothing about a vote.
+- The arithmetic is modulo a 64-bit prime (Goldilocks), so a single share is a uniformly random
+  number.
+- A ballot has up to 16 fields, and each field is shared separately.
+- Each share is encrypted for its warden. The voter uses the warden's ML-KEM-768 public key to
+  derive a one-time mask and adds the mask to the share. The ν masked shares of one ballot, with
+  the data each warden needs to remove its mask, form one *package*.
 
-2. **Voting.** The voter builds one *package*. For each field it makes ν Shamir shares, and it
-   masks the share of warden *i* with a keystream derived from an ML-KEM secret that only warden
-   *i* can recover. The voter signs the package with ML-DSA. A sequencer submits packages in
-   batches. The hub offers each batch to all wardens. A warden stores the batch on disk and
-   returns a **custody ack**: an SLH-DSA signature saying "I hold this batch". The ack covers the
-   election, the batch number, the previous log head and the batch digest. The **quorum q** is the
-   number of acks the hub needs before it appends the batch to the log. Those q acks form the
-   batch's custody certificate, which goes back to the sequencer.
+### The parties
 
-3. **Close and tally.** When the election closes, each warden reports the packages it could not
-   open. The hub joins those reports into one **exclusion set** and freezes it. The **counted set**
-   is each voter's last package, minus the exclusion set. A voter whose last package is excluded
-   counts nothing; no earlier package is restored. Each warden then opens its shares of the counted
-   packages, adds them up per field and publishes the result. That is its **partial sum**. A warden
-   that cannot open every counted package sits out: it publishes a signed abstain instead of a
-   sum. The hub interpolates the tally from the θ partial sums with the lowest warden indices and
-   checks any extra ones against it.
+- The organizer creates the election and may close it early.
+- Voters build packages. A *sequencer* collects them and submits them in batches.
+- The *hub* is a relay with a database. It passes messages between everyone else and the wardens,
+  and it keeps the ordered log of batches. It holds no decryption key, no share and no mask.
+- The wardens store every batch, sign for it, and later publish their sums. Each warden's identity
+  is an SLH-DSA signing key.
+- A verifier is anyone who re-checks the election afterwards.
 
-4. **Cleanup and verification.** Wardens destroy their seed once the election has finished or
-   failed. Anyone can then re-check the key set, the log chain, the certificates, the exclusion set
-   and the tally with `wardens_sdk::verify_election` and a local trusted warden list. That check
-   does not download the packages. `verify_certificate_offline` checks the bytes of one batch
-   against its certificate.
+Voters, sequencers, verifiers and wardens all load the list of trusted warden keys from a local
+file. They never take it from the hub.
+
+### One election, step by step
+
+```mermaid
+sequenceDiagram
+    participant O as Organizer
+    participant S as Voters + sequencer
+    participant H as Hub
+    participant W as Wardens
+    participant V as Verifier
+    Note over O,W: 1. Key ceremony
+    O->>H: signed election params
+    H->>W: key request
+    W-->>H: signed ML-KEM key
+    Note over S,W: 2. Voting, once per batch
+    S->>H: batch of packages
+    H->>W: custody offer
+    W-->>H: custody ack
+    H-->>S: certificate
+    Note over O,W: 3. Close
+    O->>H: close, or end time
+    H->>W: final manifest
+    W-->>H: exclusion report
+    H->>W: exclusion set
+    Note over H,W: 4. Tally
+    W-->>H: partial sum or abstain
+    H->>W: Finished
+    Note over W: destroy seed
+    Note over H,V: 5. Verification
+    V->>H: fetch log and result
+    Note over V: verify_election
+```
+
+1. **Key ceremony.** The organizer signs the election parameters: the committee, θ, the quorum q,
+   the number of ballot fields `nf`, the census root and the start and end times. The hub accepts
+   them only if every committee warden is connected (`CommitteeNotConnected` otherwise). Each
+   warden draws a random seed, stores it in `secrets/`, derives a fresh ML-KEM-768 key for this
+   election from it, and signs the public half. When all ν signed keys are in, the election is
+   `Ready`. Voters check every key signature against their local trusted list before they build a
+   ballot.
+
+2. **Voting.** The voter builds a package and signs it with ML-DSA. The sequencer submits packages
+   in batches. The hub checks each one (voter in the census, signature valid, no duplicate) and
+   offers the batch to all wardens. A warden writes the batch to disk and returns a *custody ack*:
+   an SLH-DSA signature that says "I hold this batch". The ack covers the election, the batch
+   number, the previous log head and the batch digest `D_b`. The *quorum* q is the number of acks
+   the hub needs before it appends the batch to the log. Those q acks form the batch's
+   *certificate*, which goes back to the sequencer as proof that the batch is stored. After
+   acking, each warden tries to open its share of every package and notes which ones fail. A voter
+   may vote again; the last package in the log wins.
+
+3. **Close.** The election closes when the organizer asks or when the end time passes. If a batch
+   is still collecting acks, the close waits for it to finish. The hub stores the *final manifest*
+   (the number of batches and the log head) and sends it to the wardens. Each warden makes sure it
+   holds the whole log, then sends a signed report listing the packages it cannot open. The hub
+   joins the reports into the *exclusion set* and freezes it. The *counted set* is each voter's
+   last package, minus the exclusion set. A voter whose last package is excluded counts nothing;
+   no earlier package is restored.
+
+4. **Tally.** Each warden publishes exactly one signed message. If it can open every package in
+   the counted set, it adds up its shares per field and publishes the result: its *partial sum*.
+   If even one counted package is missing or does not open, it publishes an *abstain* instead. A
+   sum over fewer packages would be wrong, so the warden sits out. When the hub has θ partial
+   sums it waits a short grace period for more, then interpolates the tally from the θ sums with
+   the lowest warden indices. With more than θ sums it checks that the extra ones lie on the same
+   polynomial and marks the result `Consistent`. With exactly θ there is nothing to compare, and
+   the result is marked `Unchecked`. If the sums disagree, no tally is published.
+
+5. **Cleanup and verification.** When a warden learns that the election has finished or failed,
+   it destroys its seed, so the shares can never be opened again. Anyone can then re-check the
+   key set, the log chain, the certificates, the exclusion set and the tally with
+   `wardens_sdk::verify_election` and a local trusted warden list. That check does not download
+   the packages. `verify_certificate_offline` checks the bytes of one batch against its
+   certificate.
+
+### Election states
+
+```mermaid
+stateDiagram-v2
+    state "Failed(CeremonyTimeout)" as FC
+    state "Failed(TallyTimeout)" as FT
+    state "Failed(Inconsistent)" as FI
+    [*] --> KeyCeremony: election created
+    KeyCeremony --> Ready: all ν keys in
+    KeyCeremony --> FC: ceremony_timeout
+    Ready --> Closing: close or end time
+    Closing --> Tallying: exclusion set frozen
+    Closing --> FT: tally_deadline
+    Tallying --> Finished: θ sums, all agree
+    Tallying --> FI: sums disagree
+    Tallying --> FT: tally_deadline
+    Finished --> [*]
+    FC --> [*]
+    FT --> [*]
+    FI --> [*]
+```
+
+`Finished` and the three `Failed` states are final. A failed election is never retried or
+retallied; the organizer has to create a new one. The timers are hub flags:
+
+| Timer | Default | What it bounds |
+|---|---|---|
+| `ceremony_timeout` | 60 s | From creation until all ν keys are in |
+| `ack_timeout` | 30 s | From offering a batch until q acks are in |
+| `report_timeout` | 120 s | From the close until the hub stops waiting for all ν reports and settles for θ |
+| `partial_grace` | 10 s | Extra wait for more partial sums after the θ-th arrives |
+| `tally_deadline` | 1 h | From the close until a result exists |
+
+### What if wardens are down?
+
+A warden can be down, slow or restarting at any time. The table shows what each stage needs.
+
+| Stage | What the stage needs | Wardens that may be down | If more are down |
+|---|---|---|---|
+| Creating the election | Every committee warden connected to the hub | 0 | The hub refuses with `CommitteeNotConnected`. Nothing is created |
+| Key ceremony | A signed key from all ν wardens within `ceremony_timeout`. A warden that reconnects in time gets the request again | 0 at the deadline | `Failed(CeremonyTimeout)`. Wardens destroy their seeds. Create a new election |
+| Voting | q custody acks per batch within `ack_timeout` | ν − q | The batch is rejected with `InsufficientCustody` and the log is unchanged. The election stays `Ready`, and the SDK sequencer retries |
+| Close | Exclusion reports. The hub freezes the exclusion set when all ν are in. After `report_timeout` it freezes as soon as θ are in | ν − θ | The hub keeps waiting. With fewer than θ reports at `tally_deadline`: `Failed(TallyTimeout)`, no tally |
+| Tally | θ partial sums | ν − θ, counting abstains | `Failed(TallyTimeout)` at `tally_deadline`, no tally. Fewer than θ published sums reveal nothing about the votes |
+| After the tally | Nothing | Any | The result stands. A warden that was down destroys its seed when it comes back |
+
+What a warden does when it comes back:
+
+- It restarts from its sqlite database and its seed file, reconnects to the hub (retrying every
+  100 ms to 5 s) and asks for the state of each open election. It repeats that poll every 30 s.
+- During voting it catches up. It downloads the log and the batches it missed from the hub, and
+  before storing anything it checks the key set, the chain of log heads, every certificate and the
+  bytes of every batch against `D_b`. It sends no ack for batches that are already in the log, and
+  it acks new ones as usual.
+- At the close it catches up first, then reports. A report that arrives after the freeze is stored
+  but never changes the exclusion set. If that warden cannot open a counted package, it abstains.
+- It never signs a second partial sum. The signed message is written to the database before it is
+  sent, and after a crash the warden sends the stored bytes again.
+- If the hub stays unreachable, the warden destroys its seed 24 hours after the election's end
+  time. An election that has not been tallied by then can no longer be tallied.
+
+### What the hub can and cannot do
+
+There is one hub and no replica. While it is down, nothing moves: no ballots are accepted and no
+tally is computed.
+
+A crash loses no committed data. The hub keeps everything in sqlite and resumes every open election
+when it restarts. The final manifest and the exclusion set are written once and never recomputed,
+so a restarted hub serves the same bytes as before. Wardens reconnect on their own. A batch that
+was still collecting acks is dropped, and the sequencer submits it again. The timers run on the
+wall clock from stored timestamps, so a hub that stays down past `ceremony_timeout` or
+`tally_deadline` fails the election when it comes back.
+
+The design assumes the hub is honest. A hub that misbehaves is still limited:
+
+| A misbehaving hub cannot | Why |
+|---|---|
+| Open a package or learn a share | It holds no ML-KEM key, share or mask |
+| Forge a warden key, custody ack, exclusion report, partial sum or abstain | Each one carries an SLH-DSA signature that is checked against the local trusted list |
+| Swap in its own wardens or KEM keys | Voters and wardens verify the key set against their local list. A warden also checks that the set holds its own key |
+| Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match. Before a batch is committed, though, honest wardens re-ack a replacement batch for the same position, so a certificate alone does not stop the hub from showing two versions of an uncommitted slot to outsiders |
+| Get a second partial sum from a warden | A warden binds to the first manifest and exclusion set it sees. A different one gets `ConflictingTallyInput`, and the warden publishes nothing more for that election |
+| Publish a tally that the partial sums do not give, or an exclusion set that the signed reports do not give, without `verify_election` failing | The verifier recomputes both from the signed messages |
+
+| A misbehaving hub can | Effect |
+|---|---|
+| Stop or stall the election | No result. The hub is trusted for liveness |
+| Refuse or delay ballots | Censorship |
+| Decide who is eligible and add packages under any voter id | Wardens and verifiers never see voter signatures. A forged later package replaces a voter's real one |
+| Choose which batches enter the log, and which reports make the freeze | It shapes the counted set |
+| Shrink the counted set to one ballot | The tally then equals that ballot. Wardens accept the exclusion set the hub sends; `verify_election` catches a false one only afterwards |
+
+Three mechanisms carry the "cannot" table. Every warden message is signed. The keys those
+signatures are checked against come from local config, never from the hub. And there is the
+publish-once rule: each warden publishes one partial sum per election and the hub stores one
+manifest and one exclusion set, because two sums over counted sets that differ by one ballot would
+reveal that ballot's share.
 
 ## Quick start
 
@@ -212,8 +390,8 @@ no contribution proofs and no zero-blinding ceremony; those are non-goals of thi
 
 The hub is a single honest process. It is trusted for liveness, for the content and order of the
 batch log, and for delivering one manifest and one exclusion set. Trusting the log includes
-trusting eligibility, because wardens do not re-check voter signatures or the census. The hub does
-not name warden keys: the trusted warden list is local config.
+trusting eligibility, because wardens do not re-check voter signatures or the census.
+[What the hub can and cannot do](#what-the-hub-can-and-cannot-do) spells this out.
 
 Voters may misbehave in two ways only: by sending a bad KEM ciphertext, which gets the package
 excluded, or by copying other packages. Value range and polynomial degree are not enforced, because
@@ -222,23 +400,15 @@ there is no ballot proof. `BallotValidator` is a no-proof interface in this mile
 ### Privacy
 
 Fewer than θ wardens, together with the hub and all public data, learn only the per-field tally of
-the counted set. This holds only if the hub chooses the counted set honestly. Wardens and
-`verify_election` check the manifest against the certified log and check that `exclusion_digest`
-recomputes. `verify_election` also rejects an exclusion set that is not the union of the frozen
-signed reports. But wardens acknowledge any batch the hub offers, so a dishonest hub can shape what
-gets counted.
+the counted set. This holds only if the hub chooses the counted set honestly. Wardens check the
+manifest against the certified log and check that `exclusion_digest` recomputes, but they
+acknowledge any batch and accept any exclusion set the hub offers.
 
 Who voted, when, how often and which packages were excluded are public by design. Publishing raw
 partial sums is safe only because the counted set is public. A protocol that hides voter identity
 also needs zero-blinding: each warden adds a share of a random sharing of zero to its sum before
 publishing it. With θ = 1 a single warden sees every vote, so that setting needs
 the `allow_theta_one` flag.
-
-### Publish once
-
-The hub stores one manifest and one exclusion set per election, and both are immutable. Each
-warden publishes at most one partial sum per election. There is no retally: two sums over counted
-sets that differ by one ballot would reveal that ballot's share.
 
 ### Secrets and backups
 
