@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 use wardens_protocol::batch::CustodyAck;
-use wardens_protocol::error::{CeremonyError, CustodyError, TallyError};
+use wardens_protocol::error::{CeremonyError, CustodyError, ParamsError, TallyError};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Consistency, ExclusionSet, PartialResult};
 use wardens_sdk::{ElectionData, VerifyError, verify_certificate_offline, verify_election_data};
@@ -289,4 +289,125 @@ fn certificate_offline_rejects_tampered_forged_duplicate_and_foreign() {
         verify_certificate_offline(&e.params, &e.trusted, &mismatched, &pkgs, log),
         Err(VerifyError::Custody(CustodyError::AckMismatch))
     ));
+}
+
+#[test]
+fn certificate_offline_validates_params_before_counting_acks() {
+    let e = election();
+    let log = &e.data.log;
+    let cert = log[0].cert.clone();
+    let pkgs = e.batch_packages[0].clone();
+
+    // Committee [A, A, B]: the ack body carries no index, so warden A's single ack relabelled
+    // as index 2 also verifies against committee[1] = A and would count as a second position.
+    let mut dup_params = e.params.clone();
+    dup_params.committee[1] = dup_params.committee[0];
+    let mut dup = cert.clone();
+    let a = cert.acks.iter().find(|x| x.index == 1).unwrap().clone();
+    let mut a2 = a.clone();
+    a2.index = 2;
+    dup.acks = vec![a, a2];
+    assert!(
+        dup.verify_with_packages(&dup_params, &e.trusted, &pkgs)
+            .is_ok()
+    );
+    assert_eq!(
+        verify_certificate_offline(&dup_params, &e.trusted, &dup, &pkgs, log),
+        Err(VerifyError::Params(ParamsError::DuplicateMember))
+    );
+
+    // quorum_q = 0: a certificate with no ack at all would pass the quorum count.
+    let mut zero_q = e.params.clone();
+    zero_q.quorum_q = 0;
+    let mut empty = cert.clone();
+    empty.acks.clear();
+    assert!(
+        empty
+            .verify_with_packages(&zero_q, &e.trusted, &pkgs)
+            .is_ok()
+    );
+    assert_eq!(
+        verify_certificate_offline(&zero_q, &e.trusted, &empty, &pkgs, log),
+        Err(VerifyError::Params(ParamsError::Quorum))
+    );
+}
+
+#[test]
+fn rejects_fewer_than_theta_frozen_reports() {
+    // Reports 1 and 2 are empty; report 3 names the excluded package, so removing empty
+    // reports keeps the union intact and only the report count changes.
+    let mut d = data();
+    let empty_at = |d: &ElectionData| {
+        d.exclusions
+            .frozen_reports
+            .iter()
+            .position(|r| r.bad.is_empty())
+            .unwrap()
+    };
+    let i = empty_at(&d);
+    d.exclusions.frozen_reports.remove(i);
+    assert_eq!(d.exclusions.frozen_reports.len(), usize::from(THETA));
+    verify(&d).unwrap();
+
+    let i = empty_at(&d);
+    d.exclusions.frozen_reports.remove(i);
+    assert_eq!(
+        verify(&d),
+        Err(VerifyError::TooFewReports {
+            got: 1,
+            theta: THETA
+        })
+    );
+
+    // No reports at all: also too few (the empty union would match an empty set).
+    let mut d = data();
+    d.exclusions.frozen_reports.clear();
+    assert_eq!(
+        verify(&d),
+        Err(VerifyError::TooFewReports {
+            got: 0,
+            theta: THETA
+        })
+    );
+}
+
+#[test]
+fn rejects_tally_above_max_value_times_counted_bound() {
+    let e = election();
+    let mut d = data();
+    // Every warden adds the same constant to field 0: the partials stay consistent (a degree-0
+    // shift) and are validly signed, but the tally moves past max_value * min(census, Σ K).
+    let shift = wardens_crypto::Fp::from_canonical(1000).unwrap();
+    for (n, p) in d.result.partials.iter_mut().enumerate() {
+        let mut sums: Vec<_> = p
+            .sums
+            .iter()
+            .map(|&v| wardens_crypto::Fp::from_canonical(v).unwrap())
+            .collect();
+        sums[0] += shift;
+        *p = PartialResult::create(
+            p.election_id,
+            p.index,
+            p.manifest_head,
+            p.exclusion_digest,
+            &sums,
+            &e.wardens[n],
+            &mut rng(40 + n as u64),
+        )
+        .unwrap();
+    }
+    let computed = wardens_protocol::tally::tally_partials(&e.params, &d.result.partials).unwrap();
+    assert_eq!(computed.consistency, Consistency::Consistent);
+    assert_eq!(computed.tally[0], e.expected_tally[0] + 1000);
+    let published = d.result.result.as_mut().unwrap();
+    published.tally = computed.tally.clone();
+    // census_size = 4, Σ K = 5, max_value = 10.
+    assert_eq!(
+        verify(&d),
+        Err(VerifyError::TallyOutOfRange {
+            field: 0,
+            value: e.expected_tally[0] + 1000,
+            bound: u128::from(MAX_VALUE) * 4,
+        })
+    );
 }

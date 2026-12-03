@@ -16,6 +16,7 @@ use wardens_protocol::{Digest, ElectionId, WardenId};
 use crate::admission::AdmittedBatch;
 use crate::custody::{AckOutcome, InFlight};
 use crate::error::{HubError, api_error, batch_rejected};
+use crate::sessions::EncodedPush;
 use crate::store::{self, HubStoreError};
 use crate::{AppState, now_ms, now_secs};
 
@@ -208,12 +209,16 @@ impl Worker {
         Ok(())
     }
 
-    /// Pushes to every connected committee member; returns how many got it.
+    /// Pushes to every connected committee member; returns how many got it. The message is
+    /// encoded once and its bytes shared by every session.
     fn push_committee(&self, msg: &HubToWarden) -> usize {
+        let Some(push) = EncodedPush::new(msg) else {
+            return 0;
+        };
         self.params
             .committee
             .iter()
-            .filter(|m| self.app.sessions.push(m, msg.clone()).is_some())
+            .filter(|m| self.app.sessions.push_encoded(m, &push).is_some())
             .count()
     }
 
@@ -668,10 +673,12 @@ impl Worker {
         };
         self.state = ElectionState::Tallying;
         tracing::info!(election = %self.eid_hex(), excluded = set.excluded.len(), "Tallying");
-        let msg = HubToWarden::ExclusionSet { set };
         let mut pushed = 0usize;
+        let push = EncodedPush::new(&HubToWarden::ExclusionSet { set });
         for m in &self.params.committee {
-            if self.app.sessions.push(m, msg.clone()).is_some() {
+            if let Some(push) = &push
+                && self.app.sessions.push_encoded(m, push).is_some()
+            {
                 pushed += 1;
                 if pushed == 1 {
                     crash_point!(self, AfterFirstExclusionPush);

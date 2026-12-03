@@ -59,6 +59,11 @@ pub struct HubConfig {
     pub timeouts: HubTimeouts,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::HubHooks,
+    /// Test hook: startup pause after the listener is bound and before persisted elections
+    /// are resumed, so a test can connect a warden in that window. Kept out of `HubHooks`,
+    /// which callers build as a struct literal.
+    #[cfg(feature = "test-hooks")]
+    pub recovery_delay: Option<Duration>,
 }
 
 impl HubConfig {
@@ -76,6 +81,8 @@ impl HubConfig {
             timeouts: HubTimeouts::default(),
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::HubHooks::default(),
+            #[cfg(feature = "test-hooks")]
+            recovery_delay: None,
         }
     }
 

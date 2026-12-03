@@ -31,4 +31,4 @@ pub use verifier::{
     ElectionData, VerifiedOutcome, verify_certificate_offline, verify_election,
     verify_election_data,
 };
-pub use voter::{Voter, fetch_verified_key_set};
+pub use voter::{Voter, VoterPolicy, fetch_verified_key_set, fetch_verified_key_set_with_policy};

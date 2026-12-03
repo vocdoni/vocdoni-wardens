@@ -14,7 +14,7 @@ use wardens_protocol::wire::{
     self, ApiError, BatchResponse, CensusResponse, CloseElection, CloseResponse, CreateElection,
     CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse, HubToWarden, LogResponse,
     MAX_BODY_BYTES, ManifestResponse, ResultResponse, SubmitBatch, WardenInfo, WardensResponse,
-    decode, parse_hex32, peek_envelope_count, routes,
+    parse_hex32, peek_envelope_count, routes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
@@ -94,6 +94,17 @@ async fn read_body(headers: &HeaderMap, body: Body) -> Result<Bytes, ApiErr> {
         .map_err(|_| err(ErrorCode::BodyTooLarge, "body over 64 MiB"))
 }
 
+/// Decodes a request body; large ones on the blocking pool (`decode_off_executor`).
+async fn decode_body<T>(bytes: Bytes) -> Result<T, ApiErr>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    crate::decode_off_executor(bytes)
+        .await
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiErr> {
     tokio::task::spawn_blocking(f)
         .await
@@ -108,9 +119,7 @@ async fn health() -> Response {
 
 async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: Body) -> ApiResult {
     let bytes = read_body(&headers, body).await?;
-    let req: CreateElection =
-        decode(&bytes).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-    drop(bytes);
+    let req: CreateElection = decode_body(bytes).await?;
     req.params
         .validate(&app.registry.trusted, Some(now_secs()))
         .map_err(|e| err(ErrorCode::InvalidParams, e.to_string()))?;
@@ -160,14 +169,13 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         .await?;
     tracing::info!(election = %wire::hex32(&eid), nu = params.nu, "election created: KeyCeremony");
     spawn_worker(app.clone(), eid);
-    for m in &params.committee {
-        app.sessions.push(
-            m,
-            HubToWarden::KeyCeremonyRequest {
-                params: params.clone(),
-                organizer_sig: organizer_sig.clone(),
-            },
-        );
+    if let Some(push) = sessions::EncodedPush::new(&HubToWarden::KeyCeremonyRequest {
+        params: params.clone(),
+        organizer_sig,
+    }) {
+        for m in &params.committee {
+            app.sessions.push_encoded(m, &push);
+        }
     }
     ok(&CreateElectionResponse {
         election_id: eid,
@@ -197,8 +205,7 @@ async fn submit_batch(
             format!("{count} envelopes, max_batch is {}", app.config.max_batch),
         ));
     }
-    let req: SubmitBatch = decode(&bytes).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-    drop(bytes);
+    let req: SubmitBatch = decode_body(bytes).await?;
     let Some(handle) = app.worker(&eid) else {
         return Err(not_open_or_missing(&app, eid).await);
     };
@@ -249,8 +256,7 @@ async fn close_election(
 ) -> ApiResult {
     let eid = parse_id(&id)?;
     let bytes = read_body(&headers, body).await?;
-    let req: CloseElection =
-        decode(&bytes).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+    let req: CloseElection = decode_body(bytes).await?;
     if req.election_id != eid {
         return Err(err(ErrorCode::BadRequest, "path id differs from body id"));
     }

@@ -236,7 +236,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Open a package or learn a share | It holds no ML-KEM key, share or mask |
 | Forge a warden key, custody ack, exclusion report, partial sum or abstain | Each one carries an SLH-DSA signature that is checked against the local trusted list |
 | Swap in its own wardens or KEM keys | Voters and wardens verify the key set against their local list. A warden also checks that the set holds its own key |
-| Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match. Before a batch is committed, though, honest wardens re-ack a replacement batch for the same position, so a certificate alone does not stop the hub from showing two versions of an uncommitted slot to outsiders |
+| Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match. A certificate binds a batch to its position, but before that position is committed an honest warden also acks a replacement batch offered for it. So the hub alone can collect valid certificates for two different batches at the same uncommitted position and show either one to outsiders |
 | Get a second partial sum from a warden | A warden binds to the first manifest and exclusion set it sees. A different one gets `ConflictingTallyInput`, and the warden publishes nothing more for that election |
 | Publish a tally that the partial sums do not give, or an exclusion set that the signed reports do not give, without `verify_election` failing | The verifier recomputes both from the signed messages |
 
@@ -397,18 +397,34 @@ Voters may misbehave in two ways only: by sending a bad KEM ciphertext, which ge
 excluded, or by copying other packages. Value range and polynomial degree are not enforced, because
 there is no ballot proof. `BallotValidator` is a no-proof interface in this milestone.
 
+That gap has a price. One census member with a modified client can put its shares on a
+polynomial of degree θ or more, or give unrelated shares to different wardens, and every warden
+still opens the package as valid. With more than θ partial sums the consistency check then fails
+and the election ends `Failed(Inconsistent)` with no tally. With exactly θ partial sums the hub
+publishes a wrong tally marked `Unchecked`, and its value depends on which θ wardens answered. The
+same client can also share a value above `max_value` on a correct polynomial: the partial sums
+stay consistent and the tally moves by that amount. `verify_election` rejects a field tally above
+`max_value` times a bound on the counted ballots (the smaller of `census_size` and the number of
+logged packages), which catches a large out-of-range value but not a small one.
+
 ### Privacy
 
 Fewer than θ wardens, together with the hub and all public data, learn only the per-field tally of
-the counted set. This holds only if the hub chooses the counted set honestly. Wardens check the
-manifest against the certified log and check that `exclusion_digest` recomputes, but they
-acknowledge any batch and accept any exclusion set the hub offers.
+the counted set, assuming ML-KEM-768 is IND-CCA and Blake3 behaves as a PRF. For the counted
+ballots this is the paper's Thm. 1 (machine-checked for uniform masks). Superseded and excluded
+ballots are outside that theorem's statement: they enter no sum, so they are hidden by Lemma 2 and
+the mask alone; this extension is argued, not machine-checked.
+
+All of this holds only if the hub chooses the counted set honestly. Wardens check the manifest
+against the certified log and check that `exclusion_digest` recomputes, but they acknowledge any
+batch and accept any exclusion set the hub offers.
 
 Who voted, when, how often and which packages were excluded are public by design. Publishing raw
 partial sums is safe only because the counted set is public. A protocol that hides voter identity
 also needs zero-blinding: each warden adds a share of a random sharing of zero to its sum before
-publishing it. With θ = 1 a single warden sees every vote, so that setting needs
-the `allow_theta_one` flag.
+publishing it. With θ = 1 a single warden sees every vote, so that setting needs the
+`allow_theta_one` flag, and the voter SDK refuses such an election unless the caller opts in with
+`VoterPolicy { allow_theta_one: true }`.
 
 ### Secrets and backups
 
@@ -424,6 +440,11 @@ are out of scope, so **exclude `secrets/` from backups**.
 relies on the database, and a restored one can sign a second partial sum over a different counted
 set.
 
+**Never restore or roll back the hub database for an election that has closed or has any partial
+sum published.** Treat that election as failed and create a new one instead: a rolled-back hub can
+close again over a different manifest, so different wardens would publish over different counted
+sets, and sums over two such sets together reveal the sub-tally of the ballots where they differ.
+
 ### Limits
 
 - ν ≤ 16 and `nf` ≤ 16.
@@ -435,6 +456,12 @@ set.
   at q = 16. A warden accepts at most 1 GiB, which is about 33,500 batches at q = 4 and 8,400 at
   q = 16. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.
   Paginated catch-up is future work.
+- A warden session queues at most 64 pushes. A warden that falls further behind is disconnected,
+  then reconnects and catches up.
+- The hub checks the 16 KiB size limit of the `SessionAuth` frame only after it has received it,
+  and the socket accepts messages of up to 65 MiB. So an unauthenticated WebSocket can make the
+  hub buffer up to 65 MiB for `auth_timeout` before it is dropped. Authenticating in the upgrade
+  request, or a handshake under a small message limit, is future work.
 
 Not in scope: TLS, rate limiting, hub replication, committee selection, on-chain anchoring, and the
 backup policy of warden machines.
@@ -487,6 +514,7 @@ published in this repository.
 |---|---|
 | CanonicalPackage v1 (with `voter_id`, 32-byte nonce) | v3 §5.1 CanonicalPackage (voteID, pkgCommit); the port maps `voter_id` to the slot / PQ key binding |
 | `pkgDigest = H("pkg-digest", ...)` (derive_key context) | v3 §5.1 unkeyed `Blake3(CanonicalPackage)`; the port switches to v3's |
+| No ciphertext digest `d`; `pkgDigest` (signed by the voter) covers the ciphertexts | paper §4 `d = H(c_1..c_ν)` in the `R_cast` statement; a port with a ballot proof must bind the ciphertexts (`d` or `pkgDigest`) into the proof statement |
 | `D_b`, `CustodyAck` (binds `batch_no`, `prev_head`), `CustodyCertificate` | proposal §4.3 (digest, ack) and §4.4 (acks verified in the ZisK batch guest; `D_b` in public outputs) |
 | Hub batch log + `log_head` | L1 `ProcessRegistry` state roots + `archiveAcc` |
 | Hub catch-up | warden peers / archives authenticated against `D_b` |

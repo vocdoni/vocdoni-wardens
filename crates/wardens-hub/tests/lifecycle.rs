@@ -419,6 +419,61 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
     c.kill().await;
 }
 
+/// S2: a warden that connects while a restarted hub is still resuming its elections must get
+/// the `KeyCeremonyRequest` again. The hub pauses between binding and resuming workers; the
+/// warden that never sent its key connects in that pause.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn warden_connected_during_startup_gets_the_key_request() {
+    let mut c = Cluster::start("life_startup", 3, |_| {}).await;
+    c.wardens[2].set_behavior(|b| b.ceremony = false);
+    let mut org = Org::new(160, &ElectionSpec::new(3, 2, 2, 1, 2));
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &org.create()).await;
+    c.wardens[2]
+        .wait_push(T, |m| matches!(m, HubToWarden::KeyCeremonyRequest { .. }))
+        .await
+        .expect("no key request");
+    // Wardens 0 and 1 answered; their keys are stored before the restart.
+    let (w0, w1) = (&c.wardens[0], &c.wardens[1]);
+    wait_for(T, || async {
+        (w0.key(&org.eid()).is_some() && w1.key(&org.eid()).is_some()).then_some(())
+    })
+    .await
+    .expect("keys not sent");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        c.http.info(&org.eid()).await.state,
+        ElectionState::KeyCeremony
+    );
+
+    let addr = c.addr();
+    for w in &mut c.wardens {
+        w.disconnect();
+    }
+    c.hub.take().unwrap().kill().await;
+    c.wardens[2].set_behavior(|b| b.ceremony = true);
+    let mut cfg = hub_config(&c.dir, 3);
+    cfg.listen = addr;
+    cfg.recovery_delay = Some(Duration::from_secs(5));
+    let starting = tokio::spawn(wardens_hub::run(cfg));
+    wait_for(T, || async {
+        tokio::net::TcpStream::connect(addr).await.ok().map(|_| ())
+    })
+    .await
+    .expect("hub did not bind");
+    // Warden 2 first: it connects while the hub is still in its startup pause.
+    c.wardens[2].reconnect(addr).await;
+    for i in 0..2 {
+        c.wardens[i].reconnect(addr).await;
+    }
+    c.hub = Some(starting.await.unwrap().unwrap());
+    c.http = Http::new(addr);
+    c.http
+        .wait_state(&org.eid(), T, |s| s == ElectionState::Ready)
+        .await;
+    c.kill().await;
+}
+
 /// One tally scenario: wardens 0..3 publish per `tallies`; returns the final result view.
 async fn tally_scenario(
     name: &str,

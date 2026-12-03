@@ -8,7 +8,7 @@ use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchResponse, CONTENT_TYPE as OCTETS, CensusResponse,
     CloseElection, CloseResponse, CreateElection, CreateElectionResponse, ElectionInfo,
-    ExclusionsResponse, LogResponse, ManifestResponse, ResultResponse, SubmitBatch,
+    ExclusionsResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse, ResultResponse, SubmitBatch,
     WardensResponse, decode, encode, routes,
 };
 
@@ -16,6 +16,12 @@ use crate::error::SdkError;
 
 /// Longest hub error body copied into `SdkError::Http`.
 const MAX_ERR_BODY: usize = 512;
+
+/// Largest accepted `GET /log` response, the same bound the warden node uses. The log carries
+/// every custody certificate (about 32 KB per batch at q = 4, 128 KB at q = 16), so it outgrows
+/// `MAX_BODY_BYTES` long before the spec limits are reached. 1 GiB is about 33,500 batches at
+/// q = 4 and 8,400 at q = 16. Every other response is capped at `MAX_BODY_BYTES`.
+pub const MAX_LOG_BYTES: usize = 1 << 30;
 
 #[derive(Clone, Debug)]
 pub struct HubClient {
@@ -36,12 +42,23 @@ impl HubClient {
         })
     }
 
-    async fn call(&self, req: reqwest::RequestBuilder) -> Result<Vec<u8>, SdkError> {
-        let resp = req.send().await.map_err(SdkError::Transport)?;
+    /// Sends `req` and reads the response up to `max` bytes (declared or streamed); a larger
+    /// body is `ResponseTooLarge`, so a hub cannot make the client buffer without bound.
+    async fn call(&self, req: reqwest::RequestBuilder, max: usize) -> Result<Vec<u8>, SdkError> {
+        let mut resp = req.send().await.map_err(SdkError::Transport)?;
         let status = resp.status();
-        let body = resp.bytes().await.map_err(SdkError::Transport)?;
+        if resp.content_length().is_some_and(|n| n > max as u64) {
+            return Err(SdkError::ResponseTooLarge { limit: max });
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(SdkError::Transport)? {
+            if body.len() + chunk.len() > max {
+                return Err(SdkError::ResponseTooLarge { limit: max });
+            }
+            body.extend_from_slice(&chunk);
+        }
         if status.is_success() {
-            return Ok(body.to_vec());
+            return Ok(body);
         }
         match decode::<ApiError>(&body) {
             Ok(e) => Err(SdkError::Api(e)),
@@ -55,15 +72,19 @@ impl HubClient {
         }
     }
 
-    async fn get(&self, path: &str) -> Result<Vec<u8>, SdkError> {
+    async fn get_limited(&self, path: &str, max: usize) -> Result<Vec<u8>, SdkError> {
         let url = format!("{}{path}", self.base);
-        self.call(self.http.get(url)).await
+        self.call(self.http.get(url), max).await
+    }
+
+    async fn get(&self, path: &str) -> Result<Vec<u8>, SdkError> {
+        self.get_limited(path, MAX_BODY_BYTES).await
     }
 
     async fn post(&self, path: &str, body: Vec<u8>) -> Result<Vec<u8>, SdkError> {
         let url = format!("{}{path}", self.base);
         let req = self.http.post(url).header(CONTENT_TYPE, OCTETS).body(body);
-        self.call(req).await
+        self.call(req, MAX_BODY_BYTES).await
     }
 
     pub async fn create_election(
@@ -116,7 +137,9 @@ impl HubClient {
     }
 
     pub async fn log(&self, id: &ElectionId) -> Result<LogResponse, SdkError> {
-        Ok(decode(&self.get(&routes::log(id)).await?)?)
+        Ok(decode(
+            &self.get_limited(&routes::log(id), MAX_LOG_BYTES).await?,
+        )?)
     }
 
     pub async fn batch(&self, id: &ElectionId, n: u32) -> Result<BatchResponse, SdkError> {

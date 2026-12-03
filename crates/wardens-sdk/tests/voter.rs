@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use common::*;
-use wardens_protocol::ceremony::ElectionKeySet;
+use wardens_protocol::ceremony::{ElectionKeySet, WardenElectionKey};
 use wardens_protocol::error::{CeremonyError, ParamsError};
 use wardens_protocol::params::TrustedWardens;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{ElectionInfo, encode, routes};
-use wardens_sdk::{HubClient, SdkError, VerifyError, Voter, fetch_verified_key_set};
+use wardens_sdk::{
+    HubClient, SdkError, VerifyError, Voter, VoterPolicy, fetch_verified_key_set,
+    fetch_verified_key_set_with_policy,
+};
 
 async fn client_serving(key_set: Option<ElectionKeySet>, route_id: [u8; 32]) -> HubClient {
     let e = election();
@@ -115,6 +118,52 @@ async fn voter_reports_missing_key_set() {
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::KeySetNotReady));
+}
+
+/// The fixture's committee and seeds, re-keyed for θ = 1 with `allow_theta_one` set.
+fn theta_one_key_set() -> ElectionKeySet {
+    let e = election();
+    let mut params = e.params.clone();
+    params.theta = 1;
+    params.flags = wardens_protocol::params::FLAG_ALLOW_THETA_ONE;
+    params.validate(&e.trusted, None).unwrap();
+    let mut r = rng(77);
+    let keys = (1..=NU)
+        .map(|i| {
+            let n = usize::from(i) - 1;
+            WardenElectionKey::create(&params, i, &e.seeds[n], &e.wardens[n], &mut r).unwrap()
+        })
+        .collect();
+    ElectionKeySet { params, keys }
+}
+
+#[tokio::test]
+async fn voter_refuses_theta_one_unless_opted_in() {
+    let e = election();
+    let ks = theta_one_key_set();
+    let id = ks.params.election_id;
+    let c = client_serving(Some(ks), id).await;
+    let err = fetch_verified_key_set(&c, &id, &e.trusted)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SdkError::Verify(VerifyError::ThetaBelowTwo { theta: 1 })
+    ));
+    let err = fetch_verified_key_set_with_policy(&c, &id, &e.trusted, VoterPolicy::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SdkError::Verify(VerifyError::ThetaBelowTwo { theta: 1 })
+    ));
+    let policy = VoterPolicy {
+        allow_theta_one: true,
+    };
+    let vks = fetch_verified_key_set_with_policy(&c, &id, &e.trusted, policy)
+        .await
+        .unwrap();
+    assert_eq!(vks.params.theta, 1);
 }
 
 #[test]
