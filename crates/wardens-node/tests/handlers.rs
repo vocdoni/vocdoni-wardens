@@ -982,3 +982,30 @@ async fn replaced_seed_is_refused_and_never_marks_packages_bad() {
         assert_eq!(status_counts(&h), (2, 0, 0), "{name}");
     }
 }
+
+/// Ruling S6: if storing the election fails after the seed was written, the seed is destroyed
+/// (no key was sent); a later request starts over with a fresh seed.
+#[tokio::test]
+async fn failed_election_insert_destroys_the_new_seed() {
+    let h = Harness::new("insert_fails", election(&[0, 1, 2], 2, 2, 1, 2, 63));
+    let eid = h.e.eid();
+    h.db()
+        .execute_batch(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON elections
+             BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;",
+        )
+        .unwrap();
+    let r = h.node.handle_push(h.e.ceremony_request()).await;
+    assert_eq!(err_code(r), ErrorCode::Internal);
+    assert!(!seed_path(&h.dir, &eid).exists(), "seed destroyed");
+    assert_eq!(std::fs::read_dir(h.dir.join("secrets")).unwrap().count(), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
+
+    h.db().execute_batch("DROP TRIGGER fail_insert").unwrap();
+    let Some(WardenToHub::ElectionKey(key)) = h.node.handle_push(h.e.ceremony_request()).await
+    else {
+        panic!("expected ElectionKey");
+    };
+    let seed = read_node_seed(&h.dir, &eid).unwrap();
+    assert_eq!(key.g, seed_commit(&eid, 1, &KemSeed::from_bytes(&seed)));
+}

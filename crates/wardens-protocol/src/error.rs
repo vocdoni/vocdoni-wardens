@@ -42,6 +42,8 @@ pub enum ParamsError {
     Flags,
     #[error("start must be < end")]
     Window,
+    #[error("end must be <= start + MAX_ELECTION_DURATION (366 days) and <= i64::MAX")]
+    Duration,
     #[error("election already ended (end <= now)")]
     Expired,
     #[error("organizer public key has the wrong length")]

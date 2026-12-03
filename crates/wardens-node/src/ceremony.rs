@@ -66,9 +66,25 @@ impl<A: HubApi> Node<A> {
                 .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))?;
             drop(seed);
             let key_bytes = encode(&key)?;
-            core.with_db(|c| {
+            let inserted = core.with_db(|c| {
                 store::insert_election(c, &params, &organizer_sig, index, &key_bytes, now)
-            })?;
+            });
+            match inserted {
+                Ok(()) => {}
+                // A dead node stores and deletes nothing; the orphan goes at start-up.
+                Err(NodeError::Stopped) => return Err(NodeError::Stopped),
+                Err(e) => {
+                    // No row references this seed and no key was sent: destroy it now (D8)
+                    // rather than leave an orphan until the next start-up. Never touch the
+                    // seed of an election whose row does exist.
+                    if !core.with_db(|c| store::has_election(c, &eid))? {
+                        core.secrets.destroy(&eid)?;
+                        tracing::warn!(election = %hex32(&eid), error = %e,
+                            "key ceremony: storing the election failed; seed destroyed");
+                    }
+                    return Err(e);
+                }
+            }
             tracing::info!(election = %hex32(&eid), index, "key ceremony: election key created");
             Ok(key)
         })
