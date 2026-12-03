@@ -9,15 +9,17 @@
 //! routes `ElectionKey`/`CustodyAck`/`ExclusionReport`/`PartialResult`/`Abstain` by the
 //! `election_id` in the payload and `Ok`/`Error` by the election recorded for the push id.
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 use wardens_protocol::session::verify_session;
 use wardens_protocol::wire::{
@@ -40,10 +42,45 @@ const MAX_OUTSTANDING: usize = 4096;
 /// Largest accepted `SessionAuth` frame: a 32-byte key, a 7,856-byte signature and postcard
 /// framing. Anything larger is dropped before it is decoded.
 const MAX_AUTH_FRAME: usize = 16 * 1024;
+/// Frames queued per session. A warden that falls this far behind is disconnected rather than
+/// buffered without bound; it reconnects and catches up (D6.8), and pushes never block.
+pub const SESSION_QUEUE: usize = 64;
+
+/// A push encoded once and shared by every session it goes to. postcard encodes
+/// `Frame { id, msg }` as `varint(id) || msg`, so only the id prefix is per session.
+#[derive(Clone)]
+pub struct EncodedPush {
+    election: Option<ElectionId>,
+    msg: Bytes,
+}
+
+impl EncodedPush {
+    pub fn new(msg: &HubToWarden) -> Option<EncodedPush> {
+        Some(EncodedPush {
+            election: push_election(msg),
+            msg: Bytes::from(encode(msg).ok()?),
+        })
+    }
+}
+
+/// One queued frame; the session writes `varint(id) || msg`.
+struct Outbound {
+    id: u64,
+    msg: Bytes,
+}
+
+/// The bytes of `Frame { id, msg }` from an already encoded `msg`.
+fn frame_bytes(id: u64, msg: &[u8]) -> Option<Vec<u8>> {
+    let mut out = encode(&id).ok()?;
+    out.extend_from_slice(msg);
+    Some(out)
+}
 
 struct SessionEntry {
     conn_id: u64,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::Sender<Outbound>,
+    /// Wakes the session task to close the socket (outbound queue overflow).
+    kick: Arc<Notify>,
     next_id: u64,
     outstanding: BTreeMap<u64, ElectionId>,
 }
@@ -82,61 +119,68 @@ impl Sessions {
 
     /// Sends a push with a fresh request id; records the id as outstanding for this session.
     pub fn push(&self, id: &WardenId, msg: HubToWarden) -> Option<u64> {
-        let eid = push_election(&msg);
-        let (frame_id, tx, conn_id) = {
-            let mut map = self.lock();
-            let e = map.get_mut(id)?;
-            let frame_id = e.next_id;
-            e.next_id = if e.next_id + 1 >= WARDEN_ID_BIT {
-                1
-            } else {
-                e.next_id + 1
-            };
-            if let Some(eid) = eid {
-                e.outstanding.insert(frame_id, eid);
-                while e.outstanding.len() > MAX_OUTSTANDING {
-                    e.outstanding.pop_first();
-                }
-            }
-            (frame_id, e.tx.clone(), e.conn_id)
-        };
-        let sent = encode(&Frame { id: frame_id, msg })
-            .ok()
-            .is_some_and(|bytes| tx.send(bytes).is_ok());
-        if sent {
-            Some(frame_id)
+        self.push_encoded(id, &EncodedPush::new(&msg)?)
+    }
+
+    /// [`Sessions::push`] of an already encoded message (one encoding for a whole committee).
+    /// Never waits: if the session's queue is full the session is dropped and closed.
+    pub fn push_encoded(&self, id: &WardenId, push: &EncodedPush) -> Option<u64> {
+        let mut map = self.lock();
+        let e = map.get_mut(id)?;
+        let frame_id = e.next_id;
+        e.next_id = if e.next_id + 1 >= WARDEN_ID_BIT {
+            1
         } else {
-            let mut map = self.lock();
-            if let Some(e) = map.get_mut(id)
-                && e.conn_id == conn_id
-            {
-                e.outstanding.remove(&frame_id);
+            e.next_id + 1
+        };
+        let out = Outbound {
+            id: frame_id,
+            msg: push.msg.clone(),
+        };
+        match e.tx.try_send(out) {
+            Ok(()) => {
+                if let Some(eid) = push.election {
+                    e.outstanding.insert(frame_id, eid);
+                    while e.outstanding.len() > MAX_OUTSTANDING {
+                        e.outstanding.pop_first();
+                    }
+                }
+                Some(frame_id)
             }
-            None
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!(warden = %hex32(id), "outbound queue full; closing the session");
+                if let Some(e) = map.remove(id) {
+                    e.kick.notify_one();
+                }
+                None
+            }
+            Err(TrySendError::Closed(_)) => None,
         }
     }
 
     /// Registers a new session, replacing (and so closing) any older one for this warden.
     /// `SessionAccepted` is queued first so no push can precede it.
-    fn register(&self, id: WardenId) -> Option<(u64, mpsc::UnboundedReceiver<Vec<u8>>)> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let accepted = encode(&Frame {
+    fn register(&self, id: WardenId) -> Option<(u64, mpsc::Receiver<Outbound>, Arc<Notify>)> {
+        let (tx, rx) = mpsc::channel(SESSION_QUEUE);
+        let accepted = encode(&HubToWarden::SessionAccepted { warden_id: id }).ok()?;
+        tx.try_send(Outbound {
             id: 0,
-            msg: HubToWarden::SessionAccepted { warden_id: id },
+            msg: Bytes::from(accepted),
         })
         .ok()?;
-        tx.send(accepted).ok()?;
         let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        let kick = Arc::new(Notify::new());
         self.lock().insert(
             id,
             SessionEntry {
                 conn_id,
                 tx,
+                kick: kick.clone(),
                 next_id: 1,
                 outstanding: BTreeMap::new(),
             },
         );
-        Some((conn_id, rx))
+        Some((conn_id, rx, kick))
     }
 
     fn unregister(&self, id: &WardenId, conn_id: u64) {
@@ -163,6 +207,18 @@ pub async fn ws_handler(ws: WebSocketUpgrade, State(app): State<AppState>) -> Re
 
 fn binary(frame: &Frame<HubToWarden>) -> Option<Message> {
     encode(frame).ok().map(|b| Message::Binary(b.into()))
+}
+
+/// Sends `m`, giving up when the session is kicked (a stalled socket must not pin it).
+async fn send_or_kicked<S>(sink: &mut S, kick: &Notify, m: Message) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    tokio::select! {
+        biased;
+        _ = kick.notified() => false,
+        r = sink.send(m) => r.is_ok(),
+    }
 }
 
 async fn handle_socket(socket: WebSocket, app: AppState) {
@@ -217,7 +273,7 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
     if app.dead.is_dead() {
         return;
     }
-    let Some((conn_id, mut rx)) = app.sessions.register(warden) else {
+    let Some((conn_id, mut rx, kick)) = app.sessions.register(warden) else {
         return;
     };
     tracing::info!(warden = %hex32(&warden), "warden session accepted");
@@ -231,7 +287,8 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                 // Frames handed to this session before the hub died still go out (as bytes
                 // already in a crashed process's socket buffer would), then the socket closes.
                 let flush = async {
-                    while let Ok(bytes) = rx.try_recv() {
+                    while let Ok(out) = rx.try_recv() {
+                        let Some(bytes) = frame_bytes(out.id, &out.msg) else { continue };
                         if sink.send(Message::Binary(bytes.into())).await.is_err() {
                             break;
                         }
@@ -240,9 +297,11 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                 let _ = tokio::time::timeout(FLUSH_ON_DEATH, flush).await;
                 break;
             }
+            _ = kick.notified() => break,
             out = rx.recv() => match out {
-                Some(bytes) => {
-                    if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                Some(out) => {
+                    let Some(bytes) = frame_bytes(out.id, &out.msg) else { continue };
+                    if !send_or_kicked(&mut sink, &kick, Message::Binary(bytes.into())).await {
                         break;
                     }
                 }
@@ -251,13 +310,14 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
             },
             Some(Ok((id, reply))) = pending.join_next() => {
                 let Some(m) = binary(&Frame { id, msg: reply }) else { continue };
-                if sink.send(m).await.is_err() {
+                if !send_or_kicked(&mut sink, &kick, m).await {
                     break;
                 }
             }
             incoming = stream.next() => match incoming {
                 Some(Ok(Message::Binary(bytes))) => {
-                    let Ok(frame) = decode::<Frame<WardenToHub>>(&bytes) else {
+                    let Ok(Ok(frame)) = crate::decode_off_executor::<Frame<WardenToHub>>(bytes).await
+                    else {
                         tracing::warn!(warden = %hex32(&warden), "undecodable frame; closing");
                         break;
                     };
@@ -453,6 +513,71 @@ mod tests {
     use super::*;
     use wardens_crypto::{WARDEN_PK_LEN, WARDEN_SIG_LEN, WardenSigningKey, os_rng};
     use wardens_protocol::session::answer_challenge;
+
+    fn finished(eid: u8) -> HubToWarden {
+        HubToWarden::Finished {
+            election_id: [eid; 32],
+        }
+    }
+
+    #[test]
+    fn shared_push_bytes_equal_the_encoded_frame() {
+        let msgs = [
+            HubToWarden::SessionAccepted { warden_id: [3; 32] },
+            finished(7),
+            HubToWarden::CustodyOffer {
+                election_id: [1; 32],
+                batch_no: 9,
+                prev_head: [2; 32],
+                d_b: [4; 32],
+                packages: vec![vec![5; 300], vec![6; 70_000]],
+            },
+        ];
+        for msg in msgs {
+            let push = EncodedPush::new(&msg).unwrap();
+            for id in [0, 1, 127, 128, 300, 1 << 40, WARDEN_ID_BIT - 1] {
+                let frame = Frame {
+                    id,
+                    msg: msg.clone(),
+                };
+                assert_eq!(frame_bytes(id, &push.msg).unwrap(), encode(&frame).unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn full_session_queue_closes_only_that_session() {
+        use futures_util::FutureExt;
+        let sessions = Sessions::default();
+        let (slow, fast) = ([1u8; 32], [2u8; 32]);
+        let (_, mut slow_rx, kick) = sessions.register(slow).unwrap();
+        let (_, mut fast_rx, _) = sessions.register(fast).unwrap();
+        let push = EncodedPush::new(&finished(9)).unwrap();
+        // `SessionAccepted` holds one slot; the rest fill up without blocking.
+        for n in 1..SESSION_QUEUE {
+            assert_eq!(sessions.push_encoded(&slow, &push), Some(n as u64));
+            assert!(sessions.push_encoded(&fast, &push).is_some());
+            fast_rx.try_recv().unwrap();
+        }
+        assert!(kick.notified().now_or_never().is_none());
+        // The next push overflows: the session is dropped and its task kicked.
+        assert_eq!(sessions.push_encoded(&slow, &push), None);
+        assert!(!sessions.is_connected(&slow));
+        assert!(kick.notified().now_or_never().is_some());
+        assert_eq!(sessions.push(&slow, finished(9)), None);
+        // The queued frames are still readable, then the channel ends.
+        let first = slow_rx.try_recv().unwrap();
+        assert_eq!(first.id, 0);
+        let mut n = 1;
+        while slow_rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, SESSION_QUEUE);
+        assert!(slow_rx.recv().await.is_none());
+        // The other warden is unaffected.
+        assert!(sessions.is_connected(&fast));
+        assert!(sessions.push_encoded(&fast, &push).is_some());
+    }
 
     #[test]
     fn real_session_auth_frame_fits_the_auth_limit() {

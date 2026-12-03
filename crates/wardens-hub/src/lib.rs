@@ -58,6 +58,24 @@ pub(crate) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Request bodies and WebSocket frames at least this large are decoded on the blocking pool;
+/// a 64 MiB postcard decode would otherwise hold an executor thread for its whole run.
+pub(crate) const BLOCKING_DECODE_BYTES: usize = 256 * 1024;
+
+/// Strict postcard decode, on the blocking pool from [`BLOCKING_DECODE_BYTES`] up. The outer
+/// error is a failed blocking task (runtime shutdown), the inner one a bad encoding.
+pub(crate) async fn decode_off_executor<T>(
+    bytes: axum::body::Bytes,
+) -> Result<Result<T, wardens_protocol::error::DecodeError>, tokio::task::JoinError>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    if bytes.len() < BLOCKING_DECODE_BYTES {
+        return Ok(wardens_protocol::wire::decode(&bytes));
+    }
+    tokio::task::spawn_blocking(move || wardens_protocol::wire::decode(&bytes)).await
+}
+
 /// The dead flag: set by `kill`, `shutdown` and crash points. Every ws handler, worker and the
 /// scheduler select on it; the store refuses writes once it is set.
 pub struct Dead {
@@ -330,5 +348,38 @@ impl Drop for HubHandle {
     fn drop(&mut self) {
         // A dropped handle must not leave sessions or workers running.
         self.app.dead.set();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wardens_protocol::wire::{decode, encode};
+
+    #[tokio::test]
+    async fn decode_off_executor_matches_decode_on_both_sides_of_the_threshold() {
+        for len in [10, BLOCKING_DECODE_BYTES + 1] {
+            let v = vec![7u8; len];
+            let bytes = encode(&v).unwrap();
+            assert!((bytes.len() >= BLOCKING_DECODE_BYTES) == (len > 10));
+            let got: Vec<u8> = decode_off_executor(bytes.clone().into())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, v);
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            let off = decode_off_executor::<Vec<u8>>(trailing.clone().into())
+                .await
+                .unwrap();
+            assert_eq!(off, decode::<Vec<u8>>(&trailing));
+            assert!(off.is_err());
+            let truncated = &bytes[..bytes.len() - 1];
+            let off = decode_off_executor::<Vec<u8>>(axum::body::Bytes::copy_from_slice(truncated))
+                .await
+                .unwrap();
+            assert_eq!(off, decode::<Vec<u8>>(truncated));
+            assert!(off.is_err());
+        }
     }
 }
