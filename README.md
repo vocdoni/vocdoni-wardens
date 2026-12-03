@@ -1,14 +1,149 @@
 # vocdoni-wardens
 
-Rust proof of concept of **masked Shamir wardens**: a voter Shamir-shares each ballot field, masks
-the share for warden *i* with a PRF keyed by an ML-KEM secret encapsulated to warden *i*, and a
-committee of ν wardens holds the packages under signed custody acknowledgements. After the close,
-θ wardens open their shares, sum them and publish partial sums; θ partials interpolate to the
-tally. Design: `docs/specs/2026-12-03-masked-shamir-wardens-design.md`. Plan:
-`docs/plans/2026-12-03-masked-shamir-wardens-plan.md`.
+A Rust proof of concept of **masked Shamir wardens**: a way to count encrypted votes with a
+committee, built only on cryptography that is expected to resist quantum computers. Each voter
+splits every ballot field into shares, one per committee member (a *warden*), and encrypts each
+share so that only its warden can open it. After the vote closes, each warden adds up its shares and
+publishes one sum. A threshold of those sums gives the tally, and no individual ballot is ever
+decrypted.
 
-This is a feasibility PoC for DAVINCI v3-PQ, not a product. Localhost only, no TLS, no ballot
-validity proofs.
+The wardens also store the ballots and sign for them, so the same committee works as the
+data-availability layer for the election. This repository measures what all of that costs when it
+runs end to end. It is the basis for the threshold encryption of
+[DAVINCI v3-PQ](https://spec.davinci.vote/v3-pq/), where it replaces threshold ElGamal.
+
+It is a proof of concept. It runs on localhost without TLS, it has no ballot validity proofs, and it
+assumes honest wardens. Do not use it for a real election.
+
+- Design: [`docs/specs/2026-12-03-masked-shamir-wardens-design.md`](docs/specs/2026-12-03-masked-shamir-wardens-design.md)
+- Implementation plan: [`docs/plans/2026-12-03-masked-shamir-wardens-plan.md`](docs/plans/2026-12-03-masked-shamir-wardens-plan.md)
+- Benchmark reports: [`docs/results/`](docs/results)
+
+## How it works
+
+The parties:
+
+- A **warden** is a server that holds one share of every ballot. Its identity is an SLH-DSA
+  signing key.
+- The **committee** is the set of ν wardens that the organizer names for one election.
+- **θ** (theta) is the threshold: the number of wardens whose sums are needed to compute the tally.
+  Fewer than θ wardens learn nothing about individual votes.
+- The **hub** is a relay. It passes messages between the other parties and the wardens, and it
+  keeps the ordered log of ballot batches. It never holds a key, a share or a mask.
+- A **sequencer** collects ballots from voters and submits them to the hub in batches.
+
+```mermaid
+flowchart LR
+    Org[organizer] -->|params, close| Hub
+    V[voters] -->|ballots| Seq[sequencer]
+    Seq -->|batch| Hub
+    Hub -->|batch| W[wardens]
+    W -->|custody acks| Hub
+    Hub -->|certificate| Seq
+    W -->|reports, partial sums| Hub
+    Hub -->|log, result| Ver[verifier]
+```
+
+One election goes through four steps.
+
+1. **Setup.** The organizer signs the election parameters: the committee, θ, the quorum q, the
+   number of ballot fields `nf` and the census root. The hub relays a key ceremony. Each warden
+   creates a fresh ML-KEM-768 key for this election from a seed it stores in `secrets/`, and signs
+   the public half. Voters and SDK clients check those signatures against a trusted warden list
+   that they load from local config. They never take the list from the hub.
+
+2. **Voting.** The voter builds one *package*. For each field it makes ν Shamir shares, and it
+   masks the share of warden *i* with a keystream derived from an ML-KEM secret that only warden
+   *i* can recover. The voter signs the package with ML-DSA. A sequencer submits packages in
+   batches. The hub offers each batch to all wardens. A warden stores the batch on disk and
+   returns a **custody ack**: an SLH-DSA signature saying "I hold this batch". The ack covers the
+   election, the batch number, the previous log head and the batch digest. The **quorum q** is the
+   number of acks the hub needs before it appends the batch to the log. Those q acks form the
+   batch's custody certificate, which goes back to the sequencer.
+
+3. **Close and tally.** When the election closes, each warden reports the packages it could not
+   open. The hub joins those reports into one **exclusion set** and freezes it. The **counted set**
+   is each voter's last package, minus the exclusion set. A voter whose last package is excluded
+   counts nothing; no earlier package is restored. Each warden then opens its shares of the counted
+   packages, adds them up per field and publishes the result. That is its **partial sum**. A warden
+   that cannot open every counted package sits out: it publishes a signed abstain instead of a
+   sum. The hub interpolates the tally from the θ partial sums with the lowest warden indices and
+   checks any extra ones against it.
+
+4. **Cleanup and verification.** Wardens destroy their seed once the election has finished or
+   failed. Anyone can then re-check the key set, the log chain, the certificates, the exclusion set
+   and the tally with `wardens_sdk::verify_election` and a local trusted warden list. That check
+   does not download the packages. `verify_certificate_offline` checks the bytes of one batch
+   against its certificate.
+
+## Quick start
+
+You need Rust 1.99 (pinned in `rust-toolchain.toml`).
+
+```sh
+cargo build --release -p wardens-sim -p wardens-hub -p wardens-node
+```
+
+The fastest way to see a full election is the simulator. This run starts a hub and five wardens as
+separate processes, casts 220 ballots, closes the election and verifies the result:
+
+```sh
+target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
+  --voters 200 --revote 0.10 --batch 256 --mode processes \
+  --work-dir ~/.cache/vocdoni-wardens/sim/smoke --out ~/.cache/vocdoni-wardens/sim/smoke.md
+```
+
+It prints `RESULT OK` and exits 0 only if two things hold: the hub's tally equals the expected tally
+(each voter's last vote), and `verify_election` passes against the locally loaded trusted list. It
+also writes a markdown report to `--out`.
+
+## Benchmarks
+
+Two runs of the simulator, each with 10,000 voters, 16 fields per ballot and 10% revotes, so
+11,000 ballots in 43 batches of up to 256. The hub and all wardens ran inside one process on one
+machine: an AMD Ryzen 9 9950X3D (16 cores, 32 threads). The machine was shared with other work,
+with a 1-minute load average between 2.7 and 4.2.
+
+| Metric | ν=5, θ=3, q=4 | ν=8, θ=5, q=6 | What it includes |
+|---|---|---|---|
+| Package size | 6,337 bytes | 10,081 bytes | One ballot as the wardens store it |
+| Envelope size | 11,598 bytes | 15,342 bytes | Package plus the voter's ML-DSA key and signature, as sent to the hub |
+| Ballot build time | p50 0.81 ms, p95 1.96 ms | p50 0.98 ms, p95 2.16 ms | Sharing, ν ML-KEM encapsulations, masking and the ML-DSA signature, in native code |
+| Warden open time per package | 63.1 µs mean | 68.3 µs mean | One warden: ML-KEM decapsulation, unmasking and the share check. Measured in the running wardens during ingest |
+| Custody ack latency per batch | p50 167 ms, p95 176 ms | p50 193 ms, p95 203 ms | From batch submission to a verified certificate: the hub checks every ballot signature, every warden stores the batch and signs with SLH-DSA, and the sequencer verifies the acks |
+| Ingest throughput | 1,518 ballots/s | 1,326 ballots/s | 11,000 ballots over the submission phase (7.2 s and 8.3 s) |
+| Close to result | 3.63 s | 3.24 s | From the close request to `Finished`, including the hub's 2 s partial grace |
+| Hub database | 88.9 MiB | 134.6 MiB | sqlite `.db` after `Finished`; the WAL adds 7.3 and 7.8 MiB |
+| Database per warden | 87.9 MiB | 109.3 MiB | sqlite `.db` after `Finished`; the WAL adds 4.8 and 5.8 MiB |
+
+The partial grace is the time the hub waits for partial sums beyond the first θ. The simulator sets
+it to 2 s; the hub's default is 10 s.
+
+What the numbers say about feasibility:
+
+- Package size grows linearly with the committee: `97 + ν·(1120 + 8·nf)` bytes. Almost all of it is
+  the 1,088-byte ML-KEM ciphertext per warden. Each warden keeps about 8 KiB per ballot at ν=5 and
+  10 KiB at ν=8.
+- SLH-DSA signing is slow by design, and it is expected to be the largest part of the custody ack
+  latency. The reports do not break the latency down, so this is not measured separately. A warden
+  signs once per batch, whatever the batch size. The hub handles the batches of one election one
+  at a time, which makes the throughput roughly the batch size divided by the ack latency.
+- Voter and tally costs are small. A ballot takes about 1 ms to build, and a warden opens a package
+  in under 70 µs, so re-opening 10,000 counted packages takes well under a second of CPU time.
+  Most of the close-to-result time is the 2 s grace.
+
+The full reports, with the machine details and the database sizes before and after the close, are
+in [`docs/results/2026-12-03-af1-nu5.md`](docs/results/2026-12-03-af1-nu5.md) and
+[`docs/results/2026-12-03-af2-nu8.md`](docs/results/2026-12-03-af2-nu8.md). To reproduce the first
+one:
+
+```sh
+target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
+  --voters 10000 --revote 0.10 --batch 256 --mode in-process \
+  --work-dir ~/.cache/vocdoni-wardens/sim/af1 --out ~/.cache/vocdoni-wardens/sim/af1.md
+```
+
+For the second, use `--nu 8 --theta 5 --q 6` and a different `--work-dir` and `--out`.
 
 ## Architecture
 
@@ -19,54 +154,35 @@ validity proofs.
 | `wardens-hub` | HTTP API, warden WebSocket sessions, sqlite batch log, election state machine, scheduler. Binary `wardens-hub`. |
 | `wardens-node` | Warden daemon: session, sqlite store, seed files, ceremony, custody, catch-up, tally, secret destruction. Binary `warden`. |
 | `wardens-sdk` | Organizer, voter, sequencer and verifier clients. |
-| `wardens-sim` | Voting simulator and feasibility runner (this README, below). |
+| `wardens-sim` | Voting simulator and feasibility runner. |
 | `wardens-e2e` | End-to-end tests over real sockets. |
 
-```mermaid
-flowchart LR
-    Org[organizer] -->|signed params| Hub
-    V[voters] -->|ballot envelopes| Seq[sequencer]
-    Seq -->|batch| Hub
-    Hub -->|CustodyOffer: batch packages| W[wardens 1..nu]
-    W -->|CustodyAck: SLH-DSA| Hub
-    Hub -->|certificate: q acks| Seq
-    Org -->|close| Hub
-    Hub -->|manifest, exclusion set| W
-    W -->|exclusion report, partial sum| Hub
-    Hub -->|result: theta partials| Ver[verifier]
-    Hub -.->|log, packages, result| Ver
-```
+## Running the simulator
 
-Data flow of one election:
+`wardens-sim run` creates an election, builds and submits the ballots, closes the election, waits
+for the result and writes the report. Voter keys and votes come from `--seed`. All ballot
+randomness comes from the OS CSPRNG.
 
-1. The organizer fills and signs the params (committee, θ, q, census root). The hub relays a key
-   ceremony. Each warden derives a fresh ML-KEM key from a seed it stores in `secrets/` and signs
-   its encapsulation key. Voters and the SDK check these signatures against a **local** trusted
-   warden list, never against the hub.
-2. A voter builds one package (`nf` fields, shares masked per warden) and signs it. A sequencer
-   submits batches. The hub appends a batch only after q distinct wardens return signed acks that
-   bind the election, batch number, previous log head and batch digest.
-3. On close the wardens report which packages fail their own transport check; the hub freezes one
-   exclusion set. Each warden re-opens the counted packages, sums its shares and returns a partial
-   sum (or sits out). The hub interpolates from the lowest θ indices and checks the rest.
-4. Wardens destroy their seed when the election is terminal. Anyone can re-verify the key set,
-   the log chain and certificates, the exclusion set and the tally with
-   `wardens_sdk::verify_election` and the local trusted list. It does not download the packages;
-   `verify_certificate_offline` checks one batch's bytes against its certificate.
+There are two modes:
 
-## Build
+- `--mode in-process` runs the hub and the wardens as tasks of the simulator process. The
+  benchmarks above use it.
+- `--mode processes` spawns `target/release/wardens-hub` and `target/release/warden`. The quick
+  start uses it.
 
-```sh
-cargo build --release -p wardens-sim -p wardens-hub -p wardens-node
-```
+`--work-dir` must be empty or absent. The other flags are `--hub-bin`, `--warden-bin`, `--seed`
+(default 1), `--ack-timeout-secs` (default 120) and `--partial-grace-secs` (default 2).
 
-Tests: `cargo test -p wardens-sim` (the three simulator unit tests). Each crate has its own tests.
+The report gives two warden open times. In in-process mode the first one comes from the running
+wardens (`WardenHandle::metrics`). The second is always a local `open_share` micro-benchmark on
+1,000 packages, and it is the only one available in processes mode.
 
-## Run the hub and wardens by hand
+## Running the hub and wardens by hand
 
-File format for both the hub registry and a warden's trusted list: one warden per line,
-`<SLH-DSA public key hex> <display name>`. The registry (hub) and the trusted file (wardens and
-SDK clients) are separate files on purpose. Only the trusted file is a trust anchor.
+The hub reads a registry file and each warden reads a trusted list. Both use the same format: one
+warden per line, `<SLH-DSA public key hex> <display name>`. They are separate files on purpose.
+The registry only tells the hub which wardens may connect. The trusted list is the trust anchor
+for wardens and SDK clients.
 
 ```sh
 D=~/.cache/vocdoni-wardens/demo; mkdir -p $D
@@ -82,79 +198,84 @@ done
 curl http://127.0.0.1:8700/v1/health
 ```
 
-Both binaries stop gracefully on SIGINT or SIGTERM. Timeouts of the hub are flags
-(`--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`,
-`--tally-deadline-secs`, `--partial-grace-secs`).
-
-## Run the simulator
-
-`wardens-sim run` creates an election, builds and submits ballots (voter keys and votes from
-`--seed`; all ballot randomness from the OS CSPRNG), closes, waits for the result, and writes a
-markdown report. It exits 0 and prints `RESULT OK` only if the hub's tally equals the expected tally
-(each voter's last vote) **and** `verify_election` passes against the locally loaded trusted list.
-
-```sh
-# in-process: hub and wardens are tasks of the simulator process
-target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
-  --voters 10000 --revote 0.10 --batch 256 --mode in-process \
-  --work-dir ~/.cache/vocdoni-wardens/sim/af1 --out docs/results/2026-12-03-af1-nu5.md
-
-# processes: spawns target/release/wardens-hub and target/release/warden
-target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
-  --voters 200 --revote 0.10 --batch 256 --mode processes \
-  --work-dir ~/.cache/vocdoni-wardens/sim/smoke --out ~/.cache/vocdoni-wardens/sim/smoke.md
-```
-
-`--work-dir` must be empty or absent. Other flags: `--hub-bin`, `--warden-bin`, `--seed`,
-`--ack-timeout-secs` (120), `--partial-grace-secs` (2, hub default 10).
-In processes mode the warden open time in the report is a local `open_share` micro-benchmark on
-1,000 packages; in-process it comes from `WardenHandle::metrics`.
-
-Results: `docs/results/2026-12-03-af1-nu5.md` (ν=5, θ=3, q=4) and
-`docs/results/2026-12-03-af2-nu8.md` (ν=8, θ=5, q=6), both with 10,000 voters, 16 fields and 10 %
-revotes. Package size is 6,337 bytes at ν=5 and 10,081 bytes at ν=8. Timings were taken on a shared
-machine; see the notes in each file.
+Both binaries stop gracefully on SIGINT or SIGTERM. The hub's timeouts are flags:
+`--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`
+and `--partial-grace-secs`. Elections are created through `wardens-sdk`; there is no CLI for that
+besides the simulator.
 
 ## Trust model and limits
 
-- **Wardens** are assumed honest, but may be offline, slow or restart. There are no complaint
-  proofs, contribution proofs or zero-blinding ceremony (Non-goals).
-- **The hub** is a single honest process. It is trusted for liveness, for the content and order of
-  the batch log (hence eligibility: wardens do not re-check voter signatures or the census), and
-  for delivering one manifest and one exclusion set. It never holds a KEM key, share or mask, and
-  it does not name warden keys: the trusted warden list is local config.
-- **Voters** may be malicious only in transport (a bad KEM ciphertext gets the package excluded) or
-  by copying other packages. Range and polynomial degree are not enforced; there is no ballot proof.
-  `BallotValidator` is a no-proof interface in this milestone.
-- **Privacy:** fewer than θ wardens plus the hub and all public data learn only the per-field tally
-  of the counted set. The hub is trusted to choose the counted set honestly: wardens and
-  `verify_election` check the manifest against the certified log and that `exclusion_digest`
-  recomputes, and `verify_election` rejects an exclusion set that is not the union of the frozen
-  signed reports, but wardens acknowledge any batch the hub offers. So "fewer than θ wardens plus
-  the hub" holds only for an honest hub's counted set. Who voted, when, how often and which
-  packages were excluded are public by design. Raw partial sums are safe only because the counted set is public; a port that hides voter
-  identity needs v3 zero-blinding. θ = 1 gives one warden every vote and needs `allow_theta_one`.
-- **Publish-once:** the hub stores one manifest and one exclusion set, immutable; each warden
-  publishes at most one partial per election. There is no retally.
-- **Secret lifecycle (D8):** the only persisted election secret is the per-election seed in
-  `<data_dir>/secrets/<election_id>.seed` (mode 0600). Shares and KEM keys are never written. The
-  seed is overwritten, fsynced and unlinked when the election is terminal, or 24 h after `end` if
-  the hub is unreachable. The warden database uses `secure_delete`. **Documented limit:** this is
-  logical erasure on an ordinary filesystem. SSD remapping, filesystem snapshots and backups are
-  out of scope, so **exclude `secrets/` from backups**. Never restore a warden database from a
-  backup during a live election: publish-once relies on it, and a restored database can sign a
-  second partial over a different counted set.
-- Not in scope: TLS, rate limiting, hub replication, committee selection, the DAVINCI state tree
-  and on-chain parts, and backup policy of warden machines.
-- Limits: ν ≤ 16, nf ≤ 16, `max_batch` 512 per batch (the simulator raises the hub's limit to its
-  `--batch` if larger), 4 queued batches per election, census ≤ 10^6, body ≤ 64 MiB,
-  `max_value * census_size < p`.
-  Catch-up fetches the whole batch log in one response (about 32 KB per batch at q = 4, 128 KB at
-  q = 16); a warden accepts at most 1 GiB, so about 33,500 batches at q = 4 and 8,400 at q = 16.
-  Raise `--http-timeout-secs` if you expect logs over a few hundred MiB. Paginated catch-up is
-  future work.
+### Who is trusted for what
 
-## Mapping to DAVINCI v3-PQ (spec D10)
+Wardens are assumed honest. They may be offline, slow or restart. There are no complaint proofs,
+no contribution proofs and no zero-blinding ceremony; those are non-goals of this milestone.
+
+The hub is a single honest process. It is trusted for liveness, for the content and order of the
+batch log, and for delivering one manifest and one exclusion set. Trusting the log includes
+trusting eligibility, because wardens do not re-check voter signatures or the census. The hub does
+not name warden keys: the trusted warden list is local config.
+
+Voters may misbehave in two ways only: by sending a bad KEM ciphertext, which gets the package
+excluded, or by copying other packages. Value range and polynomial degree are not enforced, because
+there is no ballot proof. `BallotValidator` is a no-proof interface in this milestone.
+
+### Privacy
+
+Fewer than θ wardens, together with the hub and all public data, learn only the per-field tally of
+the counted set. This holds only if the hub chooses the counted set honestly. Wardens and
+`verify_election` check the manifest against the certified log and check that `exclusion_digest`
+recomputes. `verify_election` also rejects an exclusion set that is not the union of the frozen
+signed reports. But wardens acknowledge any batch the hub offers, so a dishonest hub can shape what
+gets counted.
+
+Who voted, when, how often and which packages were excluded are public by design. Publishing raw
+partial sums is safe only because the counted set is public. A port that hides voter identity needs
+the zero-blinding of DAVINCI v3. With θ = 1 a single warden sees every vote, so that setting needs
+the `allow_theta_one` flag.
+
+### Publish once
+
+The hub stores one manifest and one exclusion set per election, and both are immutable. Each
+warden publishes at most one partial sum per election. There is no retally: two sums over counted
+sets that differ by one ballot would reveal that ballot's share.
+
+### Secrets and backups
+
+The only election secret a warden writes to disk is the per-election seed, in
+`<data_dir>/secrets/<election_id>.seed` (mode 0600). Shares and KEM keys are never written. The
+seed is overwritten, fsynced and unlinked when the election has finished or failed, or 24 hours
+after its `end` if the hub is unreachable. The warden database uses `secure_delete`.
+
+This is logical erasure on an ordinary filesystem. SSD remapping, filesystem snapshots and backups
+are out of scope, so **exclude `secrets/` from backups**.
+
+**Never restore a warden database from a backup during a live election.** The publish-once rule
+relies on the database, and a restored one can sign a second partial sum over a different counted
+set.
+
+### Limits
+
+- ν ≤ 16 and `nf` ≤ 16.
+- At most 512 packages per batch (`max_batch`; the simulator raises the hub's limit to its
+  `--batch` if that is larger) and 4 queued batches per election.
+- Census of at most 10^6 voters, request bodies of at most 64 MiB, and
+  `max_value * census_size < p`.
+- Catch-up fetches the whole batch log in one response: about 32 KB per batch at q = 4 and 128 KB
+  at q = 16. A warden accepts at most 1 GiB, which is about 33,500 batches at q = 4 and 8,400 at
+  q = 16. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.
+  Paginated catch-up is future work.
+
+Not in scope: TLS, rate limiting, hub replication, committee selection, the DAVINCI state tree and
+on-chain parts, and the backup policy of warden machines.
+
+One follow-up is required before any deployment where a warden shares a host with untrusted code:
+`Fp` add, sub and mul are variable-time. Replace them with a branch-free Goldilocks reduction
+(2^64 ≡ 2^32 − 1).
+
+## Mapping to DAVINCI v3-PQ
+
+This is the table from section D10 of the design. The left column is what the PoC does. The right
+column is what it becomes in the port.
 
 | PoC | DAVINCI v3-PQ |
 |---|---|
@@ -170,6 +291,16 @@ machine; see the notes in each file.
 | `BallotValidator` (no proof) | v3 §6 ballot STARK, or the light-validity / VOLE alternatives |
 | Per-election KEM keys, crypto-shredded seed | v3 §4 per-epoch registered keys (to be reconciled in v3) |
 
-Follow-up before deployment: `Fp` add, sub and mul are variable-time; replace them with a
-branch-free Goldilocks reduction (2^64 ≡ 2^32 − 1) before any deployment where a warden shares a
-host with untrusted code.
+## Development
+
+The workspace needs Rust 1.99 or newer (`rust-version` in `Cargo.toml`).
+
+```sh
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo fmt --check
+```
+
+The end-to-end tests in `wardens-e2e` start real hubs and wardens, so the full test run takes
+several minutes. `cargo test -p wardens-sim` runs only the simulator's three unit tests. CI runs
+the same checks, plus a release build and a simulator smoke run.
