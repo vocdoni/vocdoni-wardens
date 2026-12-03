@@ -611,9 +611,14 @@ async fn too_few_partials_after_abstains_fail_without_tally() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn end_time_during_in_flight_batch_closes_after_commit() {
-    let c = Cluster::start("life_end_inflight", 3, |_| {}).await;
+    // Acks are held past `end` (up to ~21.5 s); the ack timeout must outlast them.
+    let c = Cluster::start("life_end_inflight", 3, |cfg| {
+        cfg.timeouts.ack_timeout = Duration::from_secs(40)
+    })
+    .await;
     let mut spec = ElectionSpec::new(3, 2, 2, 1, 3);
-    spec.end = now_s() + 5;
+    // The ceremony must finish before `end`; 20 s leaves room for slow CI runners.
+    spec.end = now_s() + 20;
     let mut org = Org::new(190, &spec);
     let vks = c.ready(&mut org).await;
     // Acks arrive only after `end`: the tick at `end` must not close under the batch.
@@ -627,7 +632,7 @@ async fn end_time_during_in_flight_batch_closes_after_commit() {
     let (h, p) = (c.http.clone(), path.clone());
     let t1 = tokio::spawn(async move { h.post(&p, b1).await });
     let end = org.params.end;
-    wait_for(Duration::from_secs(10), || async move {
+    wait_for(Duration::from_secs(30), || async move {
         (now_s() >= end).then_some(())
     })
     .await
