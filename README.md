@@ -391,11 +391,16 @@ credential again with the stored weight. A different voter key is refused.
 
 Three conditions ship with the crate:
 
-- `Allowlist`: a CSV of identifiers with optional weights.
+- `Allowlist`: a CSV of identifiers with optional weights. It does not authenticate anyone: pass it
+  only an identifier your own layer has already verified (for example an SSO subject), or use it as
+  the eligibility list of `EmailOtp`.
 - `EmailOtp`: a one-time code sent by email.
 - `Passwords`: a per-voter password.
 
 For SSO, certificates or anything else, implement `Condition` yourself.
+
+The example trusts the identifier it is given. In a service that string must come from your own
+authentication, never from the request body.
 
 ```rust
 use wardens_csp::{Allowlist, Credential, CspSigningKey, Issuer, MemoryStore};
@@ -415,9 +420,32 @@ Caveats:
 - `MemoryStore` is not durable. After a restart, the same person could get a second credential.
   Implement `IssuanceStore` on your database with a unique key on `(eid, identity_key)`.
 - Use one condition per election, or conditions that return the same identity for the same person.
-- The crate does not rate-limit. Limit `send_code` and `issue` yourself, for example per IP and
-  with a captcha.
+- The built-in limits are per address or per user only (send cooldown and cap, tries per code,
+  password lockout). Add per-IP limits and a captcha in front of `send_code` and `issue`.
+- The `Passwords` lockout map holds 10,000 users; when it is full the oldest entry is dropped, even
+  a locked one. Without a per-IP limit in front, an attacker can evict a lock with 10,000 requests.
 - If you later run a weighted tally, keep `max_value × Σweights < p`.
+
+A custom condition is one `check` method. This one accepts a shared token:
+
+```rust
+use wardens_csp::{Condition, Denied, ElectionId, Grant, Identity};
+
+struct Token(ElectionId);
+
+impl Condition for Token {
+    type Proof = String;
+    fn check(&self, eid: &ElectionId, proof: &String) -> Result<Grant, Denied> {
+        if *eid != self.0 {
+            return Err(Denied::NotEligible);
+        }
+        if proof != "open-sesame" {
+            return Err(Denied::BadProof);
+        }
+        Ok(Grant { identity: Identity::new("member-1"), weight: 5 })
+    }
+}
+```
 
 Test vectors for other-language verifiers and the future STARK are in
 `crates/wardens-csp/tests/vectors/credential_v1.json`.
