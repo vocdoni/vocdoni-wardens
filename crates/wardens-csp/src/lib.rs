@@ -31,3 +31,4 @@ pub use credential::{
 };
 pub use email::{CapturingSender, EmailOtp, EmailSender, OtpConfig};
 pub use issuer::{IssuanceStore, IssueError, Issuer, MemoryStore, StoreError};
+pub use password::{Passwords, PasswordsError};
