@@ -23,7 +23,7 @@ pub mod sig;
 
 pub use error::CryptoError;
 pub use field::{FP_BYTES, Fp, P};
-pub use hash::{DOMAIN_PREFIX, Digest, h, mask_stream};
+pub use hash::{DOMAIN_PREFIX, Digest, h, h_secret, mask_stream};
 pub use kem::{CT_LEN, Ciphertext, EK_LEN, EncapsKey, KemDecapsKey, KemSeed, SEED_LEN, SharedKey};
 pub use rng::{os_rng, random_bytes};
 pub use shamir::{eval_poly, interpolate_at, lagrange_coefficients, reconstruct, share};
