@@ -44,6 +44,8 @@ pub enum VerifyError {
         value: u64,
         bound: u128,
     },
+    #[error("theta is {theta}: a single warden could open every ballot (see VoterPolicy)")]
+    ThetaBelowTwo { theta: u8 },
     #[error("partial or abstain from index {0} is bound to other inputs")]
     InputsMismatch(u8),
     #[error("election is not in a verifiable terminal state: {0:?}")]

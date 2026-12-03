@@ -9,18 +9,43 @@ use wardens_protocol::params::{TrustedWardens, voter_id};
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
 
-/// D5.5: fetch the key set and verify it against the local `TrustedWardens`. This is the only
-/// way to obtain a `VerifiedKeySet`, so a ballot can only be built over a verified ceremony.
+/// What a voter accepts beyond D5.5. The organizer chooses θ, and with θ = 1 a single warden
+/// can open every ballot, so the default refuses it even when the params set `allow_theta_one`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoterPolicy {
+    /// Accept an election with θ = 1.
+    pub allow_theta_one: bool,
+}
+
+/// D5.5: fetch the key set and verify it against the local `TrustedWardens`, with the default
+/// [`VoterPolicy`] (θ >= 2). This is the only way to obtain a `VerifiedKeySet` through the SDK,
+/// so a ballot can only be built over a verified ceremony.
 pub async fn fetch_verified_key_set(
     client: &HubClient,
     id: &ElectionId,
     trusted: &TrustedWardens,
+) -> Result<VerifiedKeySet, SdkError> {
+    fetch_verified_key_set_with_policy(client, id, trusted, VoterPolicy::default()).await
+}
+
+/// [`fetch_verified_key_set`] with an explicit policy; `allow_theta_one` opts in to θ = 1.
+pub async fn fetch_verified_key_set_with_policy(
+    client: &HubClient,
+    id: &ElectionId,
+    trusted: &TrustedWardens,
+    policy: VoterPolicy,
 ) -> Result<VerifiedKeySet, SdkError> {
     let info = client.election(id).await?;
     let key_set = info.key_set.ok_or(SdkError::KeySetNotReady)?;
     let vks = key_set.verify(trusted, None).map_err(VerifyError::KeySet)?;
     if vks.params.election_id != *id {
         return Err(VerifyError::WrongElection.into());
+    }
+    if vks.params.theta < 2 && !policy.allow_theta_one {
+        return Err(VerifyError::ThetaBelowTwo {
+            theta: vks.params.theta,
+        }
+        .into());
     }
     Ok(vks)
 }
