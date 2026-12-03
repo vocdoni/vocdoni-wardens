@@ -244,6 +244,70 @@ async fn inject_push_runs_through_the_election_queue() {
     handle.kill().await;
 }
 
+/// Polls until the warden holds `n` election queues.
+#[cfg(feature = "test-hooks")]
+async fn wait_queues(handle: &WardenHandle, n: usize) {
+    timeout(WAIT, async {
+        while handle.election_queues() != n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {n} queues, have {}", handle.election_queues()));
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn terminal_election_releases_its_queue_and_a_later_push_is_still_handled() {
+    let url = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let handle = run(config("session_release", url)).await.unwrap();
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 44);
+    let r = handle.inject_push(e.ceremony_request()).await;
+    assert!(matches!(r, Some(WardenToHub::ElectionKey(_))), "{r:?}");
+    // A live election keeps its worker and queue.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(handle.election_queues(), 1);
+    // Finished destroys the secrets; the worker then releases itself and its queue.
+    let r = handle
+        .inject_push(HubToWarden::Finished {
+            election_id: e.eid(),
+        })
+        .await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+    wait_queues(&handle, 0).await;
+    // A later push for the same election starts a fresh worker and is answered.
+    let r = handle.inject_push(e.ceremony_request()).await;
+    assert!(r.is_some(), "a push after the release is handled");
+    let r = handle
+        .inject_push(HubToWarden::Finished {
+            election_id: e.eid(),
+        })
+        .await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+    wait_queues(&handle, 0).await;
+    // A push naming an unknown election does not leave a queue behind either.
+    let r = handle
+        .inject_push(HubToWarden::BatchCommitted {
+            election_id: [0xEE; 32],
+            batch_no: 0,
+            d_b: [0; 32],
+            log_head: [0; 32],
+        })
+        .await;
+    assert!(matches!(
+        r,
+        Some(WardenToHub::Error {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+    wait_queues(&handle, 0).await;
+    handle.kill().await;
+}
+
 // ---------------------------------------------------------------- HTTP client
 
 /// Serves each request with `route(path) -> (status, body)` and closes the connection.

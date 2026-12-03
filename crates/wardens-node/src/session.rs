@@ -110,9 +110,13 @@ impl<A: HubApi + 'static> Shared<A> {
         let tx = queues.entry(eid).or_insert_with(|| {
             let (tx, rx) = mpsc::unbounded_channel();
             let handle = tokio::spawn(worker(self.clone(), eid, rx));
-            lock(&self.workers).push(handle);
+            let mut workers = lock(&self.workers);
+            // Workers of released elections have returned: drop their handles.
+            workers.retain(|h| !h.is_finished());
+            workers.push(handle);
             tx
         });
+        // Sent under the `queues` lock: a worker releasing its queue relies on it.
         let _ = tx.send(job);
     }
 
@@ -213,6 +217,27 @@ async fn worker<A: HubApi + 'static>(
                 for msg in sh.node.reconcile_one(&eid).await {
                     sh.send_initiated(msg);
                 }
+            }
+        }
+        if !rx.is_empty() {
+            continue;
+        }
+        // An election with no row or with destroyed secrets has no more work: release this
+        // task and its queue. A later push goes through `enqueue`, which starts a fresh worker.
+        let done = sh
+            .node
+            .core
+            .db(move |c| Ok(store::election(c, &eid)?.is_none_or(|r| r.secrets_destroyed)))
+            .await
+            .unwrap_or(false);
+        if done {
+            // `enqueue` sends while holding this lock, so an inbox seen empty here stays empty
+            // until the entry is gone. The map holds the only sender, so an open channel means
+            // the entry for `eid` is still this worker's own.
+            let mut queues = lock(&sh.queues);
+            if rx.is_empty() && !rx.is_closed() {
+                queues.remove(&eid);
+                return;
             }
         }
     }
@@ -480,6 +505,12 @@ impl WardenHandle {
     pub async fn crashed(&self) {
         let mut rx = self.shared.node.core.crashed.subscribe();
         let _ = rx.wait_for(|v| *v).await;
+    }
+
+    /// Elections that currently hold a worker task and a queue.
+    #[cfg(feature = "test-hooks")]
+    pub fn election_queues(&self) -> usize {
+        lock(&self.shared.queues).len()
     }
 
     /// Runs `Node::handle_push` through the election's queue as if the hub had sent it.
