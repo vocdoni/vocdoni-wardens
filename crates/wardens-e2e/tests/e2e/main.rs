@@ -2,6 +2,7 @@
 //! sockets, driven through the SDK. One test binary, so the warden keys are generated once.
 //!
 //! Run: `cargo test -p wardens-e2e -- --test-threads=4`. Set `RUST_LOG` to see hub and warden logs.
+#![forbid(unsafe_code)]
 mod harness;
 
 mod admission;

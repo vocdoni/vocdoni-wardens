@@ -1,5 +1,6 @@
 //! `wardens-hub`: the hub daemon. The warden registry is admin config only (D2): a file in the
 //! `parse_warden_list` format (`<slh_pk hex> <display name>` per line).
+#![forbid(unsafe_code)]
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;

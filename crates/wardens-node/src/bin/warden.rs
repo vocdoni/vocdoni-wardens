@@ -1,5 +1,6 @@
 //! `warden keygen --data-dir DIR` prints the SLH-DSA public key (hex) for the hub registry.
 //! `warden run --data-dir DIR --hub URL --trusted FILE` runs the warden until Ctrl-C.
+#![forbid(unsafe_code)]
 use std::path::PathBuf;
 use std::time::Duration;
 
