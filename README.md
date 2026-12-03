@@ -49,8 +49,10 @@ Data flow of one election:
 3. On close the wardens report which packages fail their own transport check; the hub freezes one
    exclusion set. Each warden re-opens the counted packages, sums its shares and returns a partial
    sum (or sits out). The hub interpolates from the lowest θ indices and checks the rest.
-4. Wardens destroy their seed when the election is terminal. Anyone can re-verify the whole
-   election with `wardens_sdk::verify_election` and the local trusted list.
+4. Wardens destroy their seed when the election is terminal. Anyone can re-verify the key set,
+   the log chain and certificates, the exclusion set and the tally with
+   `wardens_sdk::verify_election` and the local trusted list. It does not download the packages;
+   `verify_certificate_offline` checks one batch's bytes against its certificate.
 
 ## Build
 
@@ -125,8 +127,12 @@ machine; see the notes in each file.
   by copying other packages. Range and polynomial degree are not enforced; there is no ballot proof.
   `BallotValidator` is a no-proof interface in this milestone.
 - **Privacy:** fewer than θ wardens plus the hub and all public data learn only the per-field tally
-  of the counted set. Who voted, when, how often and which packages were excluded are public by
-  design. Raw partial sums are safe only because the counted set is public; a port that hides voter
+  of the counted set. The hub is trusted to choose the counted set honestly: wardens and
+  `verify_election` check the manifest against the certified log and that `exclusion_digest`
+  recomputes, and `verify_election` rejects an exclusion set that is not the union of the frozen
+  signed reports, but wardens acknowledge any batch the hub offers. So "fewer than θ wardens plus
+  the hub" holds only for an honest hub's counted set. Who voted, when, how often and which
+  packages were excluded are public by design. Raw partial sums are safe only because the counted set is public; a port that hides voter
   identity needs v3 zero-blinding. θ = 1 gives one warden every vote and needs `allow_theta_one`.
 - **Publish-once:** the hub stores one manifest and one exclusion set, immutable; each warden
   publishes at most one partial per election. There is no retally.
@@ -135,12 +141,18 @@ machine; see the notes in each file.
   seed is overwritten, fsynced and unlinked when the election is terminal, or 24 h after `end` if
   the hub is unreachable. The warden database uses `secure_delete`. **Documented limit:** this is
   logical erasure on an ordinary filesystem. SSD remapping, filesystem snapshots and backups are
-  out of scope, so **exclude `secrets/` from backups**.
+  out of scope, so **exclude `secrets/` from backups**. Never restore a warden database from a
+  backup during a live election: publish-once relies on it, and a restored database can sign a
+  second partial over a different counted set.
 - Not in scope: TLS, rate limiting, hub replication, committee selection, the DAVINCI state tree
   and on-chain parts, and backup policy of warden machines.
 - Limits: ν ≤ 16, nf ≤ 16, `max_batch` 512 per batch (the simulator raises the hub's limit to its
   `--batch` if larger), 4 queued batches per election, census ≤ 10^6, body ≤ 64 MiB,
   `max_value * census_size < p`.
+  Catch-up fetches the whole batch log in one response (about 32 KB per batch at q = 4, 128 KB at
+  q = 16); a warden accepts at most 1 GiB, so about 33,500 batches at q = 4 and 8,400 at q = 16.
+  Raise `--http-timeout-secs` if you expect logs over a few hundred MiB. Paginated catch-up is
+  future work.
 
 ## Mapping to DAVINCI v3-PQ (spec D10)
 
@@ -157,3 +169,7 @@ machine; see the notes in each file.
 | Sit-out rule | v3 §9.2 "complains in time or sits out" |
 | `BallotValidator` (no proof) | v3 §6 ballot STARK, or the light-validity / VOLE alternatives |
 | Per-election KEM keys, crypto-shredded seed | v3 §4 per-epoch registered keys (to be reconciled in v3) |
+
+Follow-up before deployment: `Fp` add, sub and mul are variable-time; replace them with a
+branch-free Goldilocks reduction (2^64 ≡ 2^32 − 1) before any deployment where a warden shares a
+host with untrusted code.
