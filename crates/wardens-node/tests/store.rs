@@ -154,12 +154,14 @@ fn pending_entries_are_replaced_and_committed_in_order() {
     store_pending(&mut conn, &eid, 0, &genesis, &[1; 32], &[pkg(1)]).unwrap();
     store_pending(&mut conn, &eid, 0, &genesis, &[2; 32], &[pkg(2), pkg(3)]).unwrap();
     assert_eq!(pending(&conn, &eid, 0).unwrap(), Some((genesis, [2; 32])));
-    assert_eq!(unopened(&conn, &eid, Some(0)).unwrap().len(), 2);
+    assert_eq!(unopened(&conn, &eid, Some(0), 100).unwrap().len(), 2);
     // Committing a different D_b marks nothing and drops the pending entry.
     assert!(!mark_committed(&mut conn, &eid, 0, &[9; 32], &[7; 32]).unwrap());
     assert_eq!(pending(&conn, &eid, 0).unwrap(), None);
     store_pending(&mut conn, &eid, 0, &genesis, &[2; 32], &[pkg(2), pkg(3)]).unwrap();
-    set_statuses(&mut conn, &eid, &[(0, 1, Status::BadTransport)]).unwrap();
+    // A result keyed by a digest that is not at that position changes nothing.
+    set_statuses(&mut conn, &eid, &[(0, 1, [2; 32], Status::Ok)]).unwrap();
+    set_statuses(&mut conn, &eid, &[(0, 1, [3; 32], Status::BadTransport)]).unwrap();
     assert!(mark_committed(&mut conn, &eid, 0, &[2; 32], &[7; 32]).unwrap());
     assert_eq!(
         committed_count_and_head(&conn, &eid, &genesis).unwrap(),

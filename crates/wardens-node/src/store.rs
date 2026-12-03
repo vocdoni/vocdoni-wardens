@@ -224,6 +224,22 @@ pub fn bind_exclusion(conn: &mut Connection, set: &ExclusionSet) -> Result<Bindi
     Ok(out)
 }
 
+/// The bound `(batch_count, manifest_head)`, if a `TallyStart` was bound.
+pub fn bound_manifest(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<(u32, Digest)>, StoreError> {
+    let row: Option<(u32, Vec<u8>)> = conn
+        .query_row(
+            "SELECT batch_count, manifest_head FROM tally_manifest WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(n, h)| Ok((n, to32(h, "manifest_head")?)))
+        .transpose()
+}
+
 /// The bound `(manifest_head, exclusion_digest, X)` once both inputs are bound.
 pub fn bound_tally_inputs(
     conn: &Connection,
@@ -488,12 +504,14 @@ fn ids(conn: &Connection, sql: &str) -> Result<Vec<ElectionId>, StoreError> {
     Ok(out)
 }
 
-/// Elections whose last observed hub state is not terminal (reconciliation set, D7.0).
+/// Elections whose last observed hub state is not terminal and whose secrets still exist
+/// (reconciliation set, D7.0).
 pub fn non_terminal(conn: &Connection) -> Result<Vec<ElectionId>, StoreError> {
     ids(
         conn,
         &format!(
-            "SELECT election_id FROM elections WHERE hub_state NOT IN ({}) ORDER BY election_id",
+            "SELECT election_id FROM elections WHERE hub_state NOT IN ({}) AND secrets_destroyed = 0
+             ORDER BY election_id",
             terminal_list()
         ),
     )
@@ -799,41 +817,69 @@ pub fn store_committed(
     Ok(())
 }
 
-/// Persists opening results `(batch_no, position, status)` in one transaction.
+/// A stored package that has no status yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unopened {
+    pub batch_no: u32,
+    pub position: u32,
+    pub digest: Digest,
+    pub bytes: Vec<u8>,
+}
+
+/// Persists opening results `(batch_no, position, pkg_digest, status)` in one transaction. The
+/// digest is part of the key, so a result never lands on a package that replaced the opened one.
 pub fn set_statuses(
     conn: &mut Connection,
     eid: &ElectionId,
-    results: &[(u32, u32, Status)],
+    results: &[(u32, u32, Digest, Status)],
 ) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
         let mut stmt = tx.prepare_cached(
-            "UPDATE packages SET status = ?4 WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+            "UPDATE packages SET status = ?5
+             WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3 AND pkg_digest = ?4",
         )?;
-        for (n, pos, st) in results {
-            stmt.execute(params![eid.as_slice(), n, pos, st.as_str()])?;
+        for (n, pos, digest, st) in results {
+            stmt.execute(params![
+                eid.as_slice(),
+                n,
+                pos,
+                digest.as_slice(),
+                st.as_str()
+            ])?;
         }
     }
     tx.commit()?;
     Ok(())
 }
 
-/// Packages not opened yet `(batch_no, position, bytes)`, in log order; `batch = None` covers
-/// every stored batch (pending and committed).
+/// Up to `limit` packages not opened yet, in log order; `batch = None` covers every stored
+/// batch (pending and committed).
 pub fn unopened(
     conn: &Connection,
     eid: &ElectionId,
     batch: Option<u32>,
-) -> Result<Vec<(u32, u32, Vec<u8>)>, StoreError> {
+    limit: u32,
+) -> Result<Vec<Unopened>, StoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT batch_no, position, bytes FROM packages
+        "SELECT batch_no, position, pkg_digest, bytes FROM packages
          WHERE election_id = ?1 AND status IS NULL AND (?2 IS NULL OR batch_no = ?2)
-         ORDER BY batch_no, position",
+         ORDER BY batch_no, position LIMIT ?3",
     )?;
-    let rows = stmt.query_map(params![eid.as_slice(), batch], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    let rows = stmt.query_map(params![eid.as_slice(), batch, limit], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?, r.get(3)?))
     })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut out = Vec::new();
+    for row in rows {
+        let (batch_no, position, digest, bytes) = row?;
+        out.push(Unopened {
+            batch_no,
+            position,
+            digest: to32(digest, "pkg_digest")?,
+            bytes,
+        });
+    }
+    Ok(out)
 }
 
 /// Every committed package in log order with its status (D7.4 input).

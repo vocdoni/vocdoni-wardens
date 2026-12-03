@@ -1,0 +1,78 @@
+//! D5.3 key ceremony: validate against the local `TrustedWardens`, durably write `rho_i`
+//! (file and directory fsynced) **before** the key is returned, sign `WardenElectionKey`.
+use wardens_crypto::{KemSeed, os_rng};
+use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::params::ElectionParams;
+use wardens_protocol::wire::{ErrorCode, WardenToHub, decode, encode, hex32};
+
+use crate::error::NodeError;
+use crate::hub_api::HubApi;
+use crate::{Node, Outcome, blocking, now_secs, store};
+
+impl<A: HubApi> Node<A> {
+    pub(crate) async fn on_key_ceremony(
+        &self,
+        params: ElectionParams,
+        organizer_sig: Vec<u8>,
+    ) -> Result<Outcome, NodeError> {
+        #[cfg(feature = "test-hooks")]
+        if self.core.hooks.ignore_ceremony {
+            return Ok(Outcome::Silent);
+        }
+        let core = self.core.clone();
+        let key = blocking(move || {
+            let now = now_secs();
+            params
+                .validate(&core.trusted, Some(now))
+                .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;
+            params
+                .verify_create_sig(&organizer_sig)
+                .map_err(|e| NodeError::refused(ErrorCode::BadSignature, e.to_string()))?;
+            let index = params.index_of(&core.warden_id).ok_or_else(|| {
+                NodeError::refused(
+                    ErrorCode::InvalidParams,
+                    "this warden is not in the committee",
+                )
+            })?;
+            let eid = params.election_id;
+            // A repeated request returns the stored key, never a new one (D5.3).
+            if let Some(row) = core.with_db(|c| store::election(c, &eid))? {
+                if row.params != params {
+                    return Err(NodeError::refused(
+                        ErrorCode::Conflict,
+                        "a different ceremony is stored for this election id",
+                    ));
+                }
+                return Ok(decode::<WardenElectionKey>(&row.election_key)?);
+            }
+            if core.is_dead() {
+                return Err(NodeError::Stopped);
+            }
+            // The row is inserted only after the seed is durable, and the reply only after the
+            // row: a seed without a row is an orphan destroyed at start-up (preflight F10).
+            let seed = match core.secrets.read_seed(&eid)? {
+                Some(s) => s,
+                None => {
+                    let s = KemSeed::generate(&mut os_rng());
+                    core.secrets.write_seed(&eid, &s)?;
+                    s
+                }
+            };
+            #[cfg(feature = "test-hooks")]
+            if let Some(f) = &core.hooks.on_seed_written {
+                f(eid, *seed.as_bytes());
+            }
+            let key = WardenElectionKey::create(&params, index, &seed, &core.sk, &mut os_rng())
+                .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))?;
+            drop(seed);
+            let key_bytes = encode(&key)?;
+            core.with_db(|c| {
+                store::insert_election(c, &params, &organizer_sig, index, &key_bytes, now)
+            })?;
+            tracing::info!(election = %hex32(&eid), index, "key ceremony: election key created");
+            Ok(key)
+        })
+        .await?;
+        Ok(Outcome::Reply(WardenToHub::ElectionKey(key)))
+    }
+}

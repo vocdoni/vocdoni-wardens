@@ -1,0 +1,463 @@
+//! Shared fixtures for the node tests: deterministic warden keys, an election with a real
+//! ceremony, ballots built with the real package code, and a node on an in-memory hub.
+#![allow(dead_code)]
+pub mod fake_hub;
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rand::SeedableRng;
+use rand::rngs::ChaCha20Rng;
+use wardens_crypto::{Fp, KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
+use wardens_node::{Node, NodeTimeouts};
+use wardens_protocol::batch::{
+    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
+};
+use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
+use wardens_protocol::package::{PackageLayout, build_package, open_share, parse_package};
+use wardens_protocol::params::{
+    ElectionParams, TrustedWardens, census_root, compute_election_id, sign_create, voter_id,
+    warden_id,
+};
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally::{ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage};
+use wardens_protocol::wire::{ElectionInfo, HubToWarden, WardenToHub};
+use wardens_protocol::{Digest, ElectionId, VoterId};
+
+use fake_hub::FakeHub;
+
+pub fn rng(seed: u64) -> ChaCha20Rng {
+    ChaCha20Rng::seed_from_u64(seed)
+}
+
+pub fn tmpdir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("wardens-node")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Five warden identities, generated once per test binary. Warden 0 is the node under test.
+pub fn warden_key_bytes() -> &'static Vec<Vec<u8>> {
+    static KEYS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut r = rng(0xBEEF);
+        (0..5)
+            .map(|_| WardenSigningKey::generate(&mut r).to_bytes().to_vec())
+            .collect()
+    })
+}
+
+pub fn warden_sk(i: usize) -> WardenSigningKey {
+    WardenSigningKey::from_bytes(&warden_key_bytes()[i]).unwrap()
+}
+
+pub fn trusted(ids: &[usize]) -> TrustedWardens {
+    TrustedWardens::from_public_keys(ids.iter().map(|&i| warden_sk(i).public_key())).unwrap()
+}
+
+pub fn trusted_all() -> TrustedWardens {
+    trusted(&[0, 1, 2, 3, 4])
+}
+
+/// A signed election whose committee is `members` (warden 0 = index 1 when listed first).
+pub struct Election {
+    pub params: ElectionParams,
+    pub organizer_sig: Vec<u8>,
+    pub voters: Vec<UserSigningKey>,
+    pub members: Vec<usize>,
+    /// Seeds of the simulated wardens, by committee position (`None` for the node).
+    pub seeds: Vec<Option<KemSeed>>,
+}
+
+pub fn election(
+    members: &[usize],
+    theta: u8,
+    q: u8,
+    nf: u8,
+    n_voters: usize,
+    seed: u64,
+) -> Election {
+    let mut r = rng(seed);
+    let organizer = UserSigningKey::generate(&mut r);
+    let voters: Vec<UserSigningKey> = (0..n_voters)
+        .map(|_| UserSigningKey::generate(&mut r))
+        .collect();
+    let mut census: Vec<VoterId> = voters
+        .iter()
+        .map(|v| voter_id(v.public_key().as_bytes()))
+        .collect();
+    census.sort_unstable();
+    let organizer_pk = organizer.public_key().as_bytes().to_vec();
+    let mut organizer_nonce = [0u8; 32];
+    organizer_nonce[..8].copy_from_slice(&seed.to_le_bytes());
+    let t = now();
+    let params = ElectionParams {
+        version: 1,
+        election_id: compute_election_id(&organizer_pk, &organizer_nonce),
+        organizer_nonce,
+        nu: members.len() as u8,
+        theta,
+        quorum_q: q,
+        num_fields: nf,
+        max_value: 10,
+        start: t - 10,
+        end: t + 3600,
+        flags: 0,
+        organizer_pk,
+        census_root: census_root(&census).unwrap(),
+        census_size: census.len() as u32,
+        committee: members
+            .iter()
+            .map(|&i| warden_id(&warden_sk(i).public_key()))
+            .collect(),
+    };
+    let organizer_sig = sign_create(&params, &organizer, &mut r).unwrap();
+    let seeds = members
+        .iter()
+        .map(|&i| (i != 0).then(|| KemSeed::generate(&mut r)))
+        .collect();
+    Election {
+        params,
+        organizer_sig,
+        voters,
+        members: members.to_vec(),
+        seeds,
+    }
+}
+
+impl Election {
+    pub fn eid(&self) -> ElectionId {
+        self.params.election_id
+    }
+
+    pub fn ceremony_request(&self) -> HubToWarden {
+        HubToWarden::KeyCeremonyRequest {
+            params: self.params.clone(),
+            organizer_sig: self.organizer_sig.clone(),
+        }
+    }
+
+    pub fn voter_id(&self, v: usize) -> VoterId {
+        voter_id(self.voters[v].public_key().as_bytes())
+    }
+
+    pub fn seed(&self, index: u8) -> &KemSeed {
+        self.seeds[usize::from(index) - 1].as_ref().unwrap()
+    }
+
+    pub fn sk(&self, index: u8) -> WardenSigningKey {
+        warden_sk(self.members[usize::from(index) - 1])
+    }
+
+    /// The full key set with the node's key at its position.
+    pub fn key_set(&self, node_key: &WardenElectionKey) -> ElectionKeySet {
+        let mut r = rng(7);
+        let keys = (1..=self.params.nu)
+            .map(|i| {
+                if self.members[usize::from(i) - 1] == 0 {
+                    node_key.clone()
+                } else {
+                    WardenElectionKey::create(&self.params, i, self.seed(i), &self.sk(i), &mut r)
+                        .unwrap()
+                }
+            })
+            .collect();
+        ElectionKeySet {
+            params: self.params.clone(),
+            keys,
+        }
+    }
+
+    pub fn ack(&self, index: u8, n: u32, prev: &Digest, d_b: &Digest, k: u32) -> CustodyAck {
+        CustodyAck::create(
+            self.eid(),
+            n,
+            *prev,
+            *d_b,
+            k,
+            index,
+            &self.sk(index),
+            &mut rng(n as u64),
+        )
+        .unwrap()
+    }
+
+    /// Shares of simulated warden `index` summed over `packages`.
+    pub fn share_sum(&self, index: u8, packages: &[Vec<u8>]) -> Vec<Fp> {
+        let dk = KemDecapsKey::from_seed(self.seed(index));
+        let mut sums = vec![Fp::ZERO; usize::from(self.params.num_fields)];
+        for p in packages {
+            let pkg = parse_package(&self.params, p).unwrap();
+            let s = open_share(&self.params, index, &dk, &pkg).unwrap();
+            wardens_protocol::tally::accumulate(&mut sums, &s);
+        }
+        sums
+    }
+
+    pub fn report(&self, index: u8, head: Digest, bad: Vec<Digest>) -> ExclusionReport {
+        ExclusionReport::create(self.eid(), index, head, bad, &self.sk(index), &mut rng(99))
+            .unwrap()
+    }
+}
+
+/// Flips one byte of `ct_index` (bad KEM ciphertext toward that warden only).
+pub fn corrupt_ct(params: &ElectionParams, mut pkg: Vec<u8>, index: u8) -> Vec<u8> {
+    let r = PackageLayout::new(params).ct_range(index).unwrap();
+    pkg[r.start + 5] ^= 0x01;
+    pkg
+}
+
+pub struct Harness {
+    pub dir: PathBuf,
+    pub hub: FakeHub,
+    pub node: Node<FakeHub>,
+    pub e: Election,
+    pub node_key: Option<WardenElectionKey>,
+    pub vks: Option<VerifiedKeySet>,
+    pub head: Digest,
+    pub committed: Vec<Vec<Vec<u8>>>,
+    pub rng: ChaCha20Rng,
+}
+
+pub fn open_node(dir: &Path, hub: &FakeHub, trusted: TrustedWardens) -> Node<FakeHub> {
+    Node::open(dir, warden_sk(0), hub.clone(), trusted, test_timeouts()).unwrap()
+}
+
+pub fn test_timeouts() -> NodeTimeouts {
+    NodeTimeouts {
+        unreachable_destroy_after: Duration::from_secs(1),
+        ..NodeTimeouts::default()
+    }
+}
+
+impl Harness {
+    /// A node (warden 0) on a fresh data dir, with the election known to the fake hub in
+    /// `KeyCeremony` state.
+    pub fn new(name: &str, e: Election) -> Harness {
+        let dir = tmpdir(name);
+        let hub = FakeHub::default();
+        hub.with(|s| {
+            s.info = Some(ElectionInfo {
+                params: e.params.clone(),
+                organizer_sig: e.organizer_sig.clone(),
+                state: ElectionState::KeyCeremony,
+                key_set: None,
+                batch_count: 0,
+                log_head: None,
+            })
+        });
+        let node = open_node(&dir, &hub, trusted_all());
+        Harness {
+            dir,
+            hub,
+            node,
+            e,
+            node_key: None,
+            vks: None,
+            head: [0; 32],
+            committed: vec![],
+            rng: rng(1234),
+        }
+    }
+
+    pub fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.dir.join(wardens_node::DB_FILE)).unwrap()
+    }
+
+    pub fn count(&self, sql: &str) -> i64 {
+        self.db().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// Runs the ceremony on the node and publishes the key set (hub `Ready`).
+    pub async fn ready(&mut self) {
+        let reply = self.node.handle_push(self.e.ceremony_request()).await;
+        let Some(WardenToHub::ElectionKey(key)) = reply else {
+            panic!("expected ElectionKey, got {reply:?}");
+        };
+        let ks = self.e.key_set(&key);
+        let vks = ks.verify(&trusted_all(), None).unwrap();
+        self.head = vks.genesis;
+        self.hub.with(|s| {
+            let info = s.info.as_mut().unwrap();
+            info.state = ElectionState::Ready;
+            info.key_set = Some(ks);
+            info.log_head = Some(vks.genesis);
+        });
+        self.node_key = Some(key);
+        self.vks = Some(vks);
+    }
+
+    pub fn ballot(&mut self, voter: usize, votes: &[u64]) -> Vec<u8> {
+        let vid = self.e.voter_id(voter);
+        build_package(self.vks.as_ref().unwrap(), &vid, votes, &mut self.rng).unwrap()
+    }
+
+    /// A ballot whose ciphertext toward warden `index` is corrupted.
+    pub fn bad_ballot(&mut self, voter: usize, votes: &[u64], index: u8) -> Vec<u8> {
+        let b = self.ballot(voter, votes);
+        corrupt_ct(&self.e.params, b, index)
+    }
+
+    pub fn offer(&self, n: u32, prev: Digest, packages: &[Vec<u8>]) -> HubToWarden {
+        HubToWarden::CustodyOffer {
+            election_id: self.e.eid(),
+            batch_no: n,
+            prev_head: prev,
+            d_b: batch_digest(&self.e.eid(), &package_digests(packages)),
+            packages: packages.to_vec(),
+        }
+    }
+
+    /// Appends a batch to the fake hub log with a certificate from `signers` (+ extra acks).
+    pub fn hub_commit(
+        &mut self,
+        packages: Vec<Vec<u8>>,
+        mut acks: Vec<CustodyAck>,
+        signers: &[u8],
+    ) -> LogEntryInfo {
+        let n = self.committed.len() as u32;
+        let k = packages.len() as u32;
+        let d_b = batch_digest(&self.e.eid(), &package_digests(&packages));
+        for &i in signers {
+            acks.push(self.e.ack(i, n, &self.head, &d_b, k));
+        }
+        let log_head = log_head_next(&self.head, n, &d_b);
+        let entry = LogEntryInfo {
+            batch_no: n,
+            prev_head: self.head,
+            d_b,
+            k,
+            cert: CustodyCertificate {
+                election_id: self.e.eid(),
+                batch_no: n,
+                prev_head: self.head,
+                d_b,
+                k,
+                acks,
+            },
+            log_head,
+        };
+        self.hub.with(|s| {
+            s.log.push(entry.clone());
+            s.batches.push(packages.clone());
+            s.info.as_mut().unwrap().log_head = Some(log_head);
+        });
+        self.head = log_head;
+        self.committed.push(packages);
+        entry
+    }
+
+    /// Offer -> node ack -> certificate (node + warden index 2) -> BatchCommitted.
+    pub async fn commit(&mut self, packages: Vec<Vec<u8>>) -> CustodyAck {
+        let n = self.committed.len() as u32;
+        let reply = self
+            .node
+            .handle_push(self.offer(n, self.head, &packages))
+            .await;
+        let Some(WardenToHub::CustodyAck(ack)) = reply else {
+            panic!("expected CustodyAck, got {reply:?}");
+        };
+        let entry = self.hub_commit(packages, vec![ack.clone()], &[2]);
+        let r = self
+            .node
+            .handle_push(HubToWarden::BatchCommitted {
+                election_id: self.e.eid(),
+                batch_no: n,
+                d_b: entry.d_b,
+                log_head: entry.log_head,
+            })
+            .await;
+        assert_eq!(r, Some(WardenToHub::Ok));
+        ack
+    }
+
+    pub fn manifest(&self) -> FinalManifest {
+        FinalManifest {
+            election_id: self.e.eid(),
+            batch_count: self.committed.len() as u32,
+            manifest_head: self.head,
+        }
+    }
+
+    /// Closes on the hub side and sends TallyStart; returns the node's report.
+    pub async fn tally_start(&mut self) -> ExclusionReport {
+        let m = self.manifest();
+        self.hub.with(|s| {
+            s.manifest = Some(m.clone());
+            s.info.as_mut().unwrap().state = ElectionState::Closing;
+        });
+        match self
+            .node
+            .handle_push(HubToWarden::TallyStart { manifest: m })
+            .await
+        {
+            Some(WardenToHub::ExclusionReport(r)) => r,
+            other => panic!("expected ExclusionReport, got {other:?}"),
+        }
+    }
+
+    /// Freezes X from `reports` on the hub side and returns the set.
+    pub fn freeze(&self, reports: &[ExclusionReport]) -> ExclusionSet {
+        let set = ExclusionSet::from_reports(self.e.eid(), self.head, reports);
+        self.hub.with(|s| {
+            s.set = Some(set.clone());
+            s.info.as_mut().unwrap().state = ElectionState::Tallying;
+        });
+        set
+    }
+
+    /// Every committed package of the fake log, in log order, for selection.
+    pub fn logged(&self) -> Vec<(LoggedPackage, Vec<u8>)> {
+        let mut out = vec![];
+        for (n, batch) in self.committed.iter().enumerate() {
+            for (pos, p) in batch.iter().enumerate() {
+                out.push((
+                    LoggedPackage {
+                        batch_no: n as u32,
+                        position: pos as u32,
+                        voter_id: p[33..65].try_into().unwrap(),
+                        digest: wardens_protocol::package::pkg_digest(p),
+                    },
+                    p.clone(),
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Fails if `needle` occurs in any file directly under `dir` or `dir/secrets`.
+pub fn assert_absent(dir: &Path, needle: &[u8], what: &str) {
+    for d in [dir.to_path_buf(), dir.join("secrets")] {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle),
+                    "{what} found in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+pub fn read_node_seed(dir: &Path, eid: &ElectionId) -> Option<[u8; 64]> {
+    let s = wardens_node::secrets::SecretStore::open(dir).unwrap();
+    s.read_seed(eid).unwrap().map(|k| *k.as_bytes())
+}
