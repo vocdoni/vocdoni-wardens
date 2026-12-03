@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use wardens_crypto::{Digest, Fp, WardenSigningKey, h, lagrange_coefficients};
+use zeroize::Zeroizing;
 
 use crate::encoding::Writer;
 use crate::error::TallyError;
@@ -267,7 +268,14 @@ impl PartialResult {
         sk: &WardenSigningKey,
         rng: &mut R,
     ) -> Result<PartialResult, wardens_crypto::CryptoError> {
-        let body = partial_body(&election_id, index, &manifest_head, &exclusion_digest, sums);
+        // The body holds the sums, not public until published: wiped after signing.
+        let body = Zeroizing::new(partial_body(
+            &election_id,
+            index,
+            &manifest_head,
+            &exclusion_digest,
+            sums,
+        ));
         let sig = sk.sign(st::PARTIAL, &body, rng)?;
         Ok(PartialResult {
             election_id,

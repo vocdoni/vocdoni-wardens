@@ -102,7 +102,7 @@ impl SecretStore {
         }
         let mut buf = Zeroizing::new([0u8; SEED_LEN]);
         f.read_exact(buf.as_mut())?;
-        Ok(Some(KemSeed::from_bytes(*buf)))
+        Ok(Some(KemSeed::from_bytes(&buf)))
     }
 
     /// D8 destruction: zero-overwrite, fsync, unlink, fsync dir. Idempotent; returns whether a

@@ -33,7 +33,7 @@ fn status_counts(h: &Harness) -> (i64, i64, i64) {
 
 /// Shares and K_i the node recovers for `pkg` (computed here from its seed file).
 fn node_secrets_for(params: &ElectionParams, seed: &[u8; 64], pkg: &[u8]) -> (Vec<u8>, [u8; 32]) {
-    let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(*seed));
+    let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(seed));
     let p = parse_package(params, pkg).unwrap();
     let k = dk.decaps(&p.cts[0]);
     let shares = wardens_protocol::package::open_share(params, 1, &dk, &p).unwrap();
@@ -53,7 +53,7 @@ async fn ceremony_writes_seed_before_reply_and_is_idempotent() {
     let path = seed_path(&h.dir, &eid);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    let seed = KemSeed::from_bytes(read_node_seed(&h.dir, &eid).unwrap());
+    let seed = KemSeed::from_bytes(&read_node_seed(&h.dir, &eid).unwrap());
     assert_eq!(key.index, 1);
     assert_eq!(key.g, seed_commit(&eid, 1, &seed));
     assert_eq!(
@@ -686,7 +686,7 @@ async fn orphan_seed_without_election_row_is_destroyed_at_startup() {
     assert_ne!(&fresh, orphan.as_bytes());
     assert_eq!(
         key.g,
-        seed_commit(&e2.eid(), 1, &KemSeed::from_bytes(fresh))
+        seed_commit(&e2.eid(), 1, &KemSeed::from_bytes(&fresh))
     );
 }
 
@@ -931,7 +931,7 @@ mod hooks {
         };
         p.verify(&h.e.params, &trusted_all()).unwrap();
         let seed = read_node_seed(&h.dir, &h.e.eid()).unwrap();
-        let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(seed));
+        let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(&seed));
         let mut honest = vec![Fp::ZERO; 2];
         for b in &batch {
             let pkg = parse_package(&h.e.params, b).unwrap();

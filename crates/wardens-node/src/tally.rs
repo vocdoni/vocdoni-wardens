@@ -15,6 +15,7 @@ use wardens_protocol::tally::{
     accumulate, select_counted,
 };
 use wardens_protocol::wire::{ErrorCode, WardenToHub, decode, encode, hex32};
+use zeroize::Zeroizing;
 
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
@@ -38,13 +39,14 @@ fn publish(
 
 /// Re-opens every counted package (D8: shares are recomputed, never stored) and sums the
 /// shares. `None` if a package is missing or no longer opens: the caller then abstains.
+/// The sums stay in zeroizing memory until the caller drops them.
 fn reopen_sum(
     core: &Core,
     eid: &ElectionId,
     params: &ElectionParams,
     index: u8,
     counted: &[LoggedPackage],
-) -> Result<Option<Vec<Fp>>, NodeError> {
+) -> Result<Option<Zeroizing<Vec<Fp>>>, NodeError> {
     let seed = core
         .secrets
         .read_seed(eid)?
@@ -52,7 +54,7 @@ fn reopen_sum(
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
     // Zeroized on every exit: a sum over a strict prefix of `C` must not linger (D7.8).
-    let mut sums = zeroize::Zeroizing::new(vec![Fp::ZERO; usize::from(params.num_fields)]);
+    let mut sums = Zeroizing::new(vec![Fp::ZERO; usize::from(params.num_fields)]);
     for p in counted {
         let (n, pos) = (p.batch_no, p.position);
         let Some(bytes) = core.with_db(|c| store::package_bytes(c, eid, n, pos))? else {
@@ -63,7 +65,7 @@ fn reopen_sum(
         };
         accumulate(&mut sums, &shares);
     }
-    Ok(Some(sums.to_vec()))
+    Ok(Some(sums))
 }
 
 impl<A: HubApi> Node<A> {
