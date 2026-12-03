@@ -83,7 +83,6 @@ pub struct Election {
 }
 
 pub struct Cluster {
-    root: PathBuf,
     hub_config: HubConfig,
     hub: Option<HubHandle>,
     wardens: Vec<WardenSlot>,
@@ -183,7 +182,6 @@ impl Cluster {
         let client = HubClient::new(&hub_url, CLIENT_TIMEOUT).expect("client");
         let organizer = Arc::new(Organizer::new(organizer_sk(), client.clone()));
         let cluster = Cluster {
-            root,
             hub_config,
             hub: Some(hub),
             wardens,
@@ -220,10 +218,6 @@ impl Cluster {
 
     pub fn sequencer(&self) -> Sequencer {
         Sequencer::new(self.client(), self.trusted())
-    }
-
-    pub fn n_wardens(&self) -> usize {
-        self.wardens.len()
     }
 
     pub fn warden_id(&self, i: usize) -> WardenId {
@@ -330,10 +324,6 @@ impl Cluster {
 
     pub fn warden_data_dir(&self, i: usize) -> PathBuf {
         self.wardens[i - 1].config.data_dir.clone()
-    }
-
-    pub fn hub_data_dir(&self) -> PathBuf {
-        self.hub_config.data_dir.clone()
     }
 
     pub fn seed_path(&self, i: usize, id: &ElectionId) -> PathBuf {
@@ -549,9 +539,5 @@ impl Cluster {
         if let Some(h) = self.hub.take() {
             let _ = tokio::time::timeout(Duration::from_secs(15), h.shutdown()).await;
         }
-    }
-
-    pub fn root(&self) -> &std::path::Path {
-        &self.root
     }
 }

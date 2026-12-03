@@ -1,0 +1,145 @@
+//! AC-E11: each admission rejection comes back as its specific `AdmissionError`.
+use std::time::Duration;
+
+use wardens_crypto::os_rng;
+use wardens_hub::HubTimeouts;
+use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
+use wardens_sdk::SdkError;
+
+use crate::harness::*;
+
+/// Offset of `voter_id` and of the first field element in a CanonicalPackage (D4).
+const VOTER_ID_AT: usize = 1 + 32;
+const E_AT: usize = 1 + 32 + 32 + 32;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac_e11_admission_specific_errors() {
+    let c = Cluster::start(
+        "e11",
+        ClusterConfig::new(
+            3,
+            HubTimeouts {
+                ack_timeout: Duration::from_secs(20),
+                ceremony_timeout: Duration::from_secs(30),
+                report_timeout: Duration::from_secs(10),
+                tally_deadline: Duration::from_secs(120),
+                partial_grace: Duration::from_millis(300),
+                tick: Duration::from_millis(200),
+                auth_timeout: Duration::from_secs(10),
+            },
+        ),
+    )
+    .await;
+    let voters: Vec<u32> = (0..10).collect();
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
+    let ballots = build_ballots(&e.keys, &votes).await;
+    c.submit(&e, ballots[..5].to_vec()).await;
+    let log_before = c.client().log(&e.id).await.unwrap();
+    let resign = |pkg: Vec<u8>, voter: u32| {
+        BallotEnvelope::sign(pkg, &voter_sk(voter), &mut os_rng()).unwrap()
+    };
+    let fresh = |k: usize| ballots[k].clone();
+
+    let client = c.client();
+    let reject = |envelopes: Vec<BallotEnvelope>| {
+        let client = client.clone();
+        let eid = e.id;
+        async move {
+            match client
+                .submit_batch(&SubmitBatch {
+                    election_id: eid,
+                    envelopes,
+                })
+                .await
+            {
+                Err(SdkError::Api(a)) => {
+                    assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}");
+                    a.batch_errors
+                }
+                other => panic!("expected BatchRejected, got {other:?}"),
+            }
+        }
+    };
+
+    // Ineligible voter: voter 99 is not in the census.
+    let outsider = build_ballots(&e.keys, &[(99, vec![1])]).await.remove(0);
+    assert_eq!(
+        reject(vec![outsider]).await,
+        vec![(0, AdmissionError::NotInCensus)]
+    );
+
+    // Bad voter signature.
+    let mut env = fresh(5);
+    env.voter_sig[10] ^= 1;
+    assert_eq!(
+        reject(vec![env]).await,
+        vec![(0, AdmissionError::BadVoterSignature)]
+    );
+
+    // voter_id does not match the signer: voter 6's package under voter 7's key and signature.
+    let env = resign(fresh(6).package, 7);
+    assert_eq!(
+        reject(vec![env]).await,
+        vec![(0, AdmissionError::VoterIdMismatch)]
+    );
+
+    // Duplicate package: against the committed log, and within one batch.
+    assert_eq!(
+        reject(vec![fresh(0)]).await,
+        vec![(0, AdmissionError::DuplicatePackage)]
+    );
+    assert_eq!(
+        reject(vec![fresh(6), fresh(6)]).await,
+        vec![(1, AdmissionError::DuplicatePackage)]
+    );
+
+    // Reused (voter_id, nonce) with different bytes: against the log, and within one batch.
+    let reuse = |k: usize| {
+        let mut pkg = fresh(k).package;
+        pkg[E_AT] ^= 1;
+        resign(pkg, u32::try_from(k).unwrap())
+    };
+    assert_eq!(
+        reject(vec![reuse(1)]).await,
+        vec![(0, AdmissionError::ReusedNonce)]
+    );
+    assert_eq!(
+        reject(vec![fresh(8), reuse(8)]).await,
+        vec![(1, AdmissionError::ReusedNonce)]
+    );
+
+    // Malformed: one byte short.
+    let mut pkg = fresh(5).package;
+    pkg.pop();
+    assert_eq!(
+        reject(vec![resign(pkg, 5)]).await,
+        vec![(0, AdmissionError::Malformed)]
+    );
+
+    // Wrong election id.
+    let mut pkg = fresh(5).package;
+    pkg[1] ^= 0xFF;
+    assert_eq!(
+        reject(vec![resign(pkg, 5)]).await,
+        vec![(0, AdmissionError::WrongElection)]
+    );
+
+    // A batch with one bad envelope is rejected whole, each error at its position.
+    let mut env = fresh(9);
+    env.package[VOTER_ID_AT] ^= 1;
+    let errs = reject(vec![fresh(5), resign(env.package, 9)]).await;
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0].0, 1);
+
+    // Nothing reached the log; the untouched envelopes still commit afterwards.
+    assert_eq!(c.client().log(&e.id).await.unwrap(), log_before);
+    c.submit(&e, ballots[5..].to_vec()).await;
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    assert_eq!(r.state, ElectionState::Finished);
+    assert_eq!(r.result.unwrap().tally, vec![10]);
+    c.shutdown().await;
+}

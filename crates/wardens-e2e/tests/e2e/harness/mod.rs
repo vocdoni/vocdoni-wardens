@@ -3,6 +3,6 @@ pub mod cluster;
 pub mod keys;
 pub mod util;
 
-pub use cluster::{CONNECT_TIMEOUT, Cluster, ClusterConfig, Election, node_timeouts};
+pub use cluster::{CONNECT_TIMEOUT, Cluster, ClusterConfig, Election};
 pub use keys::*;
 pub use util::*;
