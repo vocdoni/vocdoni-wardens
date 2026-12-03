@@ -167,8 +167,11 @@ pub async fn verify_election(
     Ok(verify_election_data(&data, trusted)?)
 }
 
-/// D6.9 offline: recompute `D_b` from `packages`, check the quorum of distinct valid acks, and
-/// check that `log` holds an entry with the certificate's position, `prev_head`, `D_b` and `K`.
+/// D6.9 offline: validate `params` against `trusted` (D2), recompute `D_b` from `packages`,
+/// check the quorum of distinct valid acks, and check that `log` holds an entry with the
+/// certificate's position, `prev_head`, `D_b` and `K`. The params come from the caller, so they
+/// are validated first: an ack carries no index in its signed body, and a committee that lists
+/// one warden twice, or a quorum of 0, would let one signature (or none) pass as a quorum.
 pub fn verify_certificate_offline(
     params: &ElectionParams,
     trusted: &TrustedWardens,
@@ -176,6 +179,7 @@ pub fn verify_certificate_offline(
     packages: &[Vec<u8>],
     log: &[LogEntryInfo],
 ) -> Result<(), VerifyError> {
+    params.validate(trusted, None)?;
     cert.verify_with_packages(params, trusted, packages)?;
     verify_cert_in_log(cert, log)?;
     Ok(())

@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 use wardens_protocol::batch::CustodyAck;
-use wardens_protocol::error::{CeremonyError, CustodyError, TallyError};
+use wardens_protocol::error::{CeremonyError, CustodyError, ParamsError, TallyError};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Consistency, ExclusionSet, PartialResult};
 use wardens_sdk::{ElectionData, VerifyError, verify_certificate_offline, verify_election_data};
@@ -289,4 +289,45 @@ fn certificate_offline_rejects_tampered_forged_duplicate_and_foreign() {
         verify_certificate_offline(&e.params, &e.trusted, &mismatched, &pkgs, log),
         Err(VerifyError::Custody(CustodyError::AckMismatch))
     ));
+}
+
+#[test]
+fn certificate_offline_validates_params_before_counting_acks() {
+    let e = election();
+    let log = &e.data.log;
+    let cert = log[0].cert.clone();
+    let pkgs = e.batch_packages[0].clone();
+
+    // Committee [A, A, B]: the ack body carries no index, so warden A's single ack relabelled
+    // as index 2 also verifies against committee[1] = A and would count as a second position.
+    let mut dup_params = e.params.clone();
+    dup_params.committee[1] = dup_params.committee[0];
+    let mut dup = cert.clone();
+    let a = cert.acks.iter().find(|x| x.index == 1).unwrap().clone();
+    let mut a2 = a.clone();
+    a2.index = 2;
+    dup.acks = vec![a, a2];
+    assert!(
+        dup.verify_with_packages(&dup_params, &e.trusted, &pkgs)
+            .is_ok()
+    );
+    assert_eq!(
+        verify_certificate_offline(&dup_params, &e.trusted, &dup, &pkgs, log),
+        Err(VerifyError::Params(ParamsError::DuplicateMember))
+    );
+
+    // quorum_q = 0: a certificate with no ack at all would pass the quorum count.
+    let mut zero_q = e.params.clone();
+    zero_q.quorum_q = 0;
+    let mut empty = cert.clone();
+    empty.acks.clear();
+    assert!(
+        empty
+            .verify_with_packages(&zero_q, &e.trusted, &pkgs)
+            .is_ok()
+    );
+    assert_eq!(
+        verify_certificate_offline(&zero_q, &e.trusted, &empty, &pkgs, log),
+        Err(VerifyError::Params(ParamsError::Quorum))
+    );
 }
