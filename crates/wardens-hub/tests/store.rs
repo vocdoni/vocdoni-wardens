@@ -1,0 +1,265 @@
+//! Hub sqlite store (D9, D7.8 hub rules): immutable manifest and exclusion set, log uniqueness.
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rusqlite::params;
+use wardens_hub::admission::AdmittedBatch;
+use wardens_hub::custody::InFlight;
+use wardens_hub::store as hub_store;
+use wardens_hub::store::HubStoreError;
+use wardens_protocol::batch::CustodyCertificate;
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally::ExclusionReport;
+use wardens_protocol::wire::AdmissionError;
+
+fn tmpdir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("wardens-hub-store")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn hub_manifest_and_exclusion_set_are_stored_once() {
+    let dir = tmpdir("hub");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [3u8; 32];
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis) VALUES (?1, x'00', x'00', 'ready', 0, ?2)",
+        params![eid.as_slice(), [4u8; 32].as_slice()],
+    ).unwrap();
+    let m = hub_store::close_and_store_manifest(&mut conn, &eid, 10).unwrap();
+    assert_eq!((m.batch_count, m.manifest_head), (0, [4u8; 32]));
+    assert_eq!(
+        hub_store::close_and_store_manifest(&mut conn, &eid, 11).unwrap(),
+        m
+    );
+    assert!(
+        conn.execute("UPDATE manifests SET bytes = x'00'", [])
+            .is_err()
+    );
+    let report = ExclusionReport {
+        election_id: eid,
+        index: 1,
+        manifest_head: [4; 32],
+        bad: vec![[5; 32]],
+        sig: vec![],
+    };
+    hub_store::insert_report(&conn, &report, 12).unwrap();
+    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 13).unwrap();
+    assert_eq!(set.excluded, vec![[5u8; 32]]);
+    let late = ExclusionReport {
+        index: 2,
+        bad: vec![[6; 32]],
+        ..report.clone()
+    };
+    hub_store::insert_report(&conn, &late, 14).unwrap();
+    drop(conn);
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    assert_eq!(
+        hub_store::freeze_exclusion_set(&mut conn, &eid, 15).unwrap(),
+        set
+    );
+    let frozen: Vec<(u8, i64)> = conn
+        .prepare("SELECT idx, frozen FROM exclusion_reports ORDER BY idx")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(frozen, vec![(1, 1), (2, 0)]);
+    let state: String = conn
+        .query_row("SELECT state FROM elections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, ElectionState::Tallying.as_db_str());
+}
+
+fn ready_election(conn: &rusqlite::Connection, eid: [u8; 32], genesis: [u8; 32]) {
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis) VALUES (?1, x'00', x'00', 'ready', 0, ?2)",
+        params![eid.as_slice(), genesis.as_slice()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn manifest_insert_is_rejected_by_trigger_on_update() {
+    let dir = tmpdir("triggers");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [8u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    let m = hub_store::close_and_store_manifest(&mut conn, &eid, 1).unwrap();
+    // A second row, an update and a delete are all refused; the stored bytes stay.
+    assert!(
+        conn.execute(
+            "INSERT INTO manifests (election_id, bytes) VALUES (?1, x'00')",
+            params![eid.as_slice()]
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute("UPDATE manifests SET bytes = x'00'", [])
+            .is_err()
+    );
+    assert!(conn.execute("DELETE FROM manifests", []).is_err());
+    assert_eq!(hub_store::stored_manifest(&conn, &eid).unwrap(), Some(m));
+    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 2).unwrap();
+    assert!(
+        conn.execute("UPDATE exclusion_sets SET bytes = x'00'", [])
+            .is_err()
+    );
+    assert!(conn.execute("DELETE FROM exclusion_sets", []).is_err());
+    assert_eq!(
+        hub_store::stored_exclusion_set(&conn, &eid).unwrap(),
+        Some(set)
+    );
+    // A close in a later state returns the stored manifest unchanged, never a new one.
+    assert_eq!(
+        hub_store::close_and_store_manifest(&mut conn, &eid, 3)
+            .unwrap()
+            .manifest_head,
+        [4; 32]
+    );
+}
+
+fn inflight(
+    batch_no: u32,
+    prev_head: [u8; 32],
+    rows: &[([u8; 32], [u8; 32], [u8; 32])],
+) -> InFlight {
+    InFlight {
+        batch_no,
+        prev_head,
+        d_b: [batch_no as u8 + 100; 32],
+        k: rows.len() as u32,
+        batch: Arc::new(AdmittedBatch {
+            packages: rows.iter().map(|(d, _, _)| d.to_vec()).collect(),
+            digests: rows.iter().map(|(d, _, _)| *d).collect(),
+            voter_ids: rows.iter().map(|(_, v, _)| *v).collect(),
+            nonces: rows.iter().map(|(_, _, n)| *n).collect(),
+        }),
+        acks: Default::default(),
+        deadline: tokio::time::Instant::now(),
+    }
+}
+
+fn cert(inf: &InFlight, eid: [u8; 32]) -> CustodyCertificate {
+    CustodyCertificate {
+        election_id: eid,
+        batch_no: inf.batch_no,
+        prev_head: inf.prev_head,
+        d_b: inf.d_b,
+        k: inf.k,
+        acks: vec![],
+    }
+}
+
+#[test]
+fn commit_batch_enforces_unique_digest_and_nonce() {
+    let dir = tmpdir("unique");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [9u8; 32];
+    let genesis = [1u8; 32];
+    ready_election(&conn, eid, genesis);
+    assert_eq!(
+        hub_store::log_len_and_head(&conn, &eid).unwrap(),
+        (0, genesis)
+    );
+
+    let b0 = inflight(
+        0,
+        genesis,
+        &[
+            ([10; 32], [20; 32], [30; 32]),
+            ([11; 32], [21; 32], [31; 32]),
+        ],
+    );
+    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1).unwrap();
+    assert_eq!(
+        hub_store::log_len_and_head(&conn, &eid).unwrap(),
+        (1, [50; 32])
+    );
+
+    // Same pkgDigest again, and the same (voter_id, nonce) under a new digest: both refused by
+    // the UNIQUE constraints, nothing of the batch is inserted.
+    let dup_digest = inflight(
+        1,
+        [50; 32],
+        &[
+            ([12; 32], [22; 32], [32; 32]),
+            ([10; 32], [23; 32], [33; 32]),
+        ],
+    );
+    assert!(
+        hub_store::commit_batch(
+            &mut conn,
+            &eid,
+            &dup_digest,
+            &cert(&dup_digest, eid),
+            &[51; 32],
+            2
+        )
+        .is_err()
+    );
+    let dup_nonce = inflight(1, [50; 32], &[([13; 32], [20; 32], [30; 32])]);
+    assert!(
+        hub_store::commit_batch(
+            &mut conn,
+            &eid,
+            &dup_nonce,
+            &cert(&dup_nonce, eid),
+            &[51; 32],
+            2
+        )
+        .is_err()
+    );
+    assert_eq!(
+        hub_store::log_len_and_head(&conn, &eid).unwrap(),
+        (1, [50; 32])
+    );
+    let n_pkgs: u32 = conn
+        .query_row("SELECT COUNT(*) FROM log_packages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n_pkgs, 2);
+
+    // The admission pre-check names DuplicatePackage before ReusedNonce.
+    let found = hub_store::digest_or_nonce_in_log(
+        &conn,
+        &eid,
+        &[[10; 32], [13; 32], [14; 32], [11; 32]],
+        &[
+            ([20; 32], [30; 32]),
+            ([20; 32], [30; 32]),
+            ([24; 32], [34; 32]),
+            ([99; 32], [99; 32]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        found,
+        vec![
+            (0, AdmissionError::DuplicatePackage),
+            (1, AdmissionError::ReusedNonce),
+            (3, AdmissionError::DuplicatePackage),
+        ]
+    );
+
+    // A batch at the wrong position is refused.
+    let skip = inflight(2, [50; 32], &[([15; 32], [25; 32], [35; 32])]);
+    assert!(matches!(
+        hub_store::commit_batch(&mut conn, &eid, &skip, &cert(&skip, eid), &[52; 32], 3),
+        Err(HubStoreError::InvalidState(ElectionState::Ready))
+    ));
+
+    // After the manifest no entry can be appended (D7.0 / preflight F4).
+    let m = hub_store::close_and_store_manifest(&mut conn, &eid, 4).unwrap();
+    assert_eq!((m.batch_count, m.manifest_head), (1, [50; 32]));
+    let late = inflight(1, [50; 32], &[([16; 32], [26; 32], [36; 32])]);
+    assert!(matches!(
+        hub_store::commit_batch(&mut conn, &eid, &late, &cert(&late, eid), &[53; 32], 5),
+        Err(HubStoreError::InvalidState(ElectionState::Closing))
+    ));
+    assert_eq!(hub_store::log_entries(&conn, &eid).unwrap().len(), 1);
+}

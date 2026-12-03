@@ -1,0 +1,86 @@
+//! Hub configuration (admin config only; wardens are never self-registered, D2).
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use wardens_crypto::WardenPublicKey;
+use wardens_protocol::wire::{DEFAULT_MAX_BATCH, DEFAULT_MAX_QUEUED_BATCHES};
+
+/// One registry entry: a warden identity key and a display name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredWarden {
+    pub slh_pk: WardenPublicKey,
+    pub display_name: String,
+}
+
+/// Every timeout of the D7.0 state machine and the session layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HubTimeouts {
+    /// Custody acks for one batch (D6.6).
+    pub ack_timeout: Duration,
+    /// `KeyCeremony` -> `Failed{CeremonyTimeout}`.
+    pub ceremony_timeout: Duration,
+    /// `Closing` -> freeze with >= theta reports.
+    pub report_timeout: Duration,
+    /// `Closing`/`Tallying` -> `Failed{TallyTimeout}`, measured from entering `Closing`.
+    pub tally_deadline: Duration,
+    /// Wait after the theta-th valid partial before computing the result.
+    pub partial_grace: Duration,
+    /// Scheduler period.
+    pub tick: Duration,
+    /// Deadline for the warden's `SessionAuth`.
+    pub auth_timeout: Duration,
+}
+
+impl Default for HubTimeouts {
+    fn default() -> Self {
+        HubTimeouts {
+            ack_timeout: Duration::from_secs(30),
+            ceremony_timeout: Duration::from_secs(60),
+            report_timeout: Duration::from_secs(120),
+            tally_deadline: Duration::from_secs(3600),
+            partial_grace: Duration::from_secs(10),
+            tick: Duration::from_secs(1),
+            auth_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Hub configuration. Outside tests it is built with [`HubConfig::with_defaults`] followed by
+/// field assignments, never with a struct literal (the `hooks` field exists only under
+/// `test-hooks`).
+#[derive(Clone, Debug)]
+pub struct HubConfig {
+    pub listen: SocketAddr,
+    pub data_dir: PathBuf,
+    pub wardens: Vec<RegisteredWarden>,
+    pub max_batch: u32,
+    pub max_queued_batches: usize,
+    pub timeouts: HubTimeouts,
+    #[cfg(feature = "test-hooks")]
+    pub hooks: crate::hooks::HubHooks,
+}
+
+impl HubConfig {
+    pub fn with_defaults(
+        listen: SocketAddr,
+        data_dir: PathBuf,
+        wardens: Vec<RegisteredWarden>,
+    ) -> Self {
+        HubConfig {
+            listen,
+            data_dir,
+            wardens,
+            max_batch: DEFAULT_MAX_BATCH,
+            max_queued_batches: DEFAULT_MAX_QUEUED_BATCHES,
+            timeouts: HubTimeouts::default(),
+            #[cfg(feature = "test-hooks")]
+            hooks: crate::hooks::HubHooks::default(),
+        }
+    }
+
+    /// The sqlite file inside `data_dir`.
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("hub.db")
+    }
+}
