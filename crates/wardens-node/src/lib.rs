@@ -16,6 +16,7 @@ pub mod identity;
 pub mod metrics;
 pub mod reconcile;
 pub mod secrets;
+pub mod session;
 pub mod store;
 pub mod tally;
 
@@ -34,6 +35,7 @@ use wardens_protocol::{ElectionId, WardenId};
 
 pub use config::{NodeTimeouts, WardenConfig};
 pub use error::NodeError;
+pub use session::{WardenHandle, run};
 
 use crate::hub_api::HubApi;
 use crate::metrics::{Metrics, Snapshot};
