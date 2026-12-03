@@ -8,3 +8,7 @@ mod harness;
 mod close;
 mod happy;
 mod offline;
+mod publish_once;
+mod restart;
+mod secrets;
+mod sitout;
