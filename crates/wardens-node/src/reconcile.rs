@@ -103,8 +103,7 @@ impl<A: HubApi> Node<A> {
         let Some(row) = self.core.db(move |c| store::election(c, &eid)).await? else {
             return Ok(Vec::new());
         };
-        // Preflight F13: a halted election sends nothing, including stored outputs.
-        if row.halted || row.secrets_destroyed {
+        if row.secrets_destroyed {
             return Ok(Vec::new());
         }
         if row.hub_state.is_terminal() {
@@ -128,10 +127,26 @@ impl<A: HubApi> Node<A> {
                 return Err(e);
             }
         };
+        if info.state.is_terminal() {
+            self.on_terminal(eid, info.state).await?;
+            return Ok(Vec::new());
+        }
+        // Preflight F13: a halted election sends nothing, including stored outputs. It still
+        // reaches the destruction paths above (terminal poll, unreachable fallback).
+        if row.halted {
+            return Ok(Vec::new());
+        }
         if info.params != row.params {
             return Err(NodeError::Verify(
                 "hub serves different params for this election".into(),
             ));
+        }
+        if matches!(info.state, ElectionState::Closing | ElectionState::Tallying)
+            && !row.closing_seen
+        {
+            self.core
+                .db(move |c| store::set_closing_seen(c, &eid))
+                .await?;
         }
         let reply = |o: Outcome| match o {
             Outcome::Reply(m) => vec![m],
@@ -156,10 +171,8 @@ impl<A: HubApi> Node<A> {
                     None => Ok(Vec::new()),
                 }
             }
-            ElectionState::Finished | ElectionState::Failed(_) => {
-                self.on_terminal(eid, info.state).await?;
-                Ok(Vec::new())
-            }
+            // Destroyed above.
+            ElectionState::Finished | ElectionState::Failed(_) => Ok(Vec::new()),
         }
     }
 }

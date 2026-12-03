@@ -542,6 +542,12 @@ async fn conflicting_exclusion_set_answers_conflicting_tally_input_and_keeps_one
         ),
         ErrorCode::ConflictingTallyInput
     );
+    // Halted still destroys its seed once the polled state is terminal (missed push).
+    h.hub
+        .with(|s| s.info.as_mut().unwrap().state = ElectionState::Failed(FailReason::Inconsistent));
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert!(read_node_seed(&h.dir, &h.e.eid()).is_none());
+    assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
 }
 
 /// Preflight F9 at the handler: an ExclusionSet before any TallyStart binds nothing.
@@ -735,6 +741,11 @@ async fn reconcile_reports_and_publishes_from_polled_state() {
         h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
         1
     );
+    // Closing polled before the manifest is served: offers are refused from now on.
+    h.hub
+        .with(|s| s.info.as_mut().unwrap().state = ElectionState::Closing);
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert_eq!(h.count("SELECT closing_seen FROM elections"), 1);
     // Closing: the report is returned for sending.
     let m = h.manifest();
     h.hub.with(|s| {
