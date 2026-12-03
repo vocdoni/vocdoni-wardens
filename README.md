@@ -326,6 +326,7 @@ For the second, use `--nu 8 --theta 5 --q 6` and a different `--work-dir` and `-
 | `wardens-hub` | HTTP API, warden WebSocket sessions, sqlite batch log, election state machine, scheduler. Binary `wardens-hub`. |
 | `wardens-node` | Warden daemon: session, sqlite store, seed files, ceremony, custody, catch-up, tally, secret destruction. Binary `warden`. |
 | `wardens-sdk` | Organizer, voter, sequencer and verifier clients. |
+| `csp` | Credential service provider: issues ML-DSA-65 voter credentials after an allowlist, email code or password check. No IO beyond your sender and store. |
 | `wardens-sim` | Voting simulator and feasibility runner. |
 | `wardens-e2e` | End-to-end tests over real sockets. |
 
@@ -374,6 +375,80 @@ Both binaries stop gracefully on SIGINT or SIGTERM. The hub's timeouts are flags
 `--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`
 and `--partial-grace-secs`. Elections are created through `wardens-sdk`; there is no CLI for that
 besides the simulator.
+
+## Credentials (CSP)
+
+`csp` is a credential service provider. It checks that a person may vote and hands out a
+credential. It is a library, not a service: you wrap it in your own HTTP layer.
+
+A credential is an ML-DSA-65 signature over `BLAKE3(eid, voter_id, weight)` with the
+`csp-credential` tag. It is 3,381 bytes. The weight is in `1..=2^32-1`. A verifier checks it with a
+locally configured CSP public key and the `eid` and `voter_id` it expects. No blind signatures are
+needed, because ballots are already hidden.
+
+Each person gets one credential per election. If they retry with the same voter key, they get the
+credential again with the stored weight. A different voter key is refused.
+
+Three conditions ship with the crate:
+
+- `Allowlist`: a CSV of identifiers with optional weights. It does not authenticate anyone: pass it
+  only an identifier your own layer has already verified (for example an SSO subject), or use it as
+  the eligibility list of `EmailOtp`.
+- `EmailOtp`: a one-time code sent by email.
+- `Passwords`: a per-voter password.
+
+For SSO, certificates or anything else, implement `Condition` yourself.
+
+The example trusts the identifier it is given. In a service that string must come from your own
+authentication, never from the request body.
+
+```rust
+use csp::{Allowlist, Credential, CspSigningKey, Issuer, MemoryStore};
+
+let eid = [1u8; 32];
+let voter_id = [2u8; 32];
+let list = Allowlist::from_csv(eid, "alice@example.org,7\n")?;
+let issuer = Issuer::new(CspSigningKey::from_seed(&[9u8; 32]), MemoryStore::new());
+
+let cred: Credential = issuer.issue(&list, &eid, &"alice@example.org".to_string(), &voter_id)?;
+let weight = cred.verify(&issuer.public_key(), &eid, &voter_id)?;
+assert_eq!(weight, 7);
+```
+
+Caveats:
+
+- `MemoryStore` is not durable. After a restart, the same person could get a second credential.
+  Implement `IssuanceStore` on your database with a unique key on `(eid, identity_key)`.
+- Use one condition per election, or conditions that return the same identity for the same person.
+- The built-in limits are per address or per user only (send cooldown and cap, tries per code,
+  password lockout). Add per-IP limits and a captcha in front of `send_code` and `issue`.
+- The `Passwords` lockout map holds 10,000 users; when it is full the oldest entry is dropped, even
+  a locked one. Without a per-IP limit in front, an attacker can evict a lock with 10,000 requests.
+- If you later run a weighted tally, keep `max_value × Σweights < p`.
+
+A custom condition is one `check` method. This one accepts a shared token:
+
+```rust
+use csp::{Condition, Denied, ElectionId, Grant, Identity};
+
+struct Token(ElectionId);
+
+impl Condition for Token {
+    type Proof = String;
+    fn check(&self, eid: &ElectionId, proof: &String) -> Result<Grant, Denied> {
+        if *eid != self.0 {
+            return Err(Denied::NotEligible);
+        }
+        if proof != "open-sesame" {
+            return Err(Denied::BadProof);
+        }
+        Ok(Grant { identity: Identity::new("member-1"), weight: 5 })
+    }
+}
+```
+
+Test vectors for other-language verifiers and the future STARK are in
+`crates/csp/tests/vectors/credential_v1.json`.
 
 ## Trust model and limits
 

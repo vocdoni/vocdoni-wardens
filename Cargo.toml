@@ -14,6 +14,7 @@ wardens-protocol = { path = "crates/wardens-protocol" }
 wardens-node = { path = "crates/wardens-node" }
 wardens-hub = { path = "crates/wardens-hub" }
 wardens-sdk = { path = "crates/wardens-sdk" }
+csp = { path = "crates/csp" }
 ml-kem = { version = "0.3.4", features = ["zeroize"] }
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
@@ -28,6 +29,7 @@ thiserror = "2"
 tracing = "0.1"
 proptest = "1"
 hex = "0.4"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash", "rand_core"] }
 # services (Tasks 3-7)
 tokio = { version = "1.54", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws"] }
