@@ -35,11 +35,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use tokio::sync::watch;
-use wardens_crypto::{KemDecapsKey, WardenSigningKey};
+use wardens_crypto::{KemDecapsKey, KemSeed, WardenSigningKey};
+use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
 use wardens_protocol::package::{open_share, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, warden_id};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, hex32};
+use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode, hex32};
 use wardens_protocol::{ElectionId, WardenId};
 
 pub use config::{NodeTimeouts, WardenConfig};
@@ -48,8 +49,8 @@ pub use session::{WardenHandle, run};
 
 use crate::hub_api::HubApi;
 use crate::metrics::{Metrics, Snapshot};
-use crate::secrets::SecretStore;
-use crate::store::{Status, StoreError};
+use crate::secrets::{SecretError, SecretStore};
+use crate::store::{ElectionRow, Status, StoreError};
 
 /// The warden DB file inside the data dir.
 pub const DB_FILE: &str = "warden.db";
@@ -171,6 +172,22 @@ impl Core {
         });
     }
 
+    /// Reads `rho_i` (`None` if destroyed) and checks it, in constant time, against the seed
+    /// commitment `g_i` of this warden's stored election key. A replaced or damaged seed file
+    /// is an error: it must never be used to open (and so mark `bad_transport`) any package.
+    pub(crate) fn load_seed(&self, row: &ElectionRow) -> Result<Option<KemSeed>, NodeError> {
+        let eid = &row.election_id;
+        let Some(seed) = self.secrets.read_seed(eid)? else {
+            return Ok(None);
+        };
+        let key = decode::<WardenElectionKey>(&row.election_key)?;
+        if !seed_matches_commit(eid, row.my_index, &seed, &key.g) {
+            tracing::error!(election = %hex32(eid), "seed file does not match the published seed commitment; refusing to use it");
+            return Err(SecretError::CommitmentMismatch.into());
+        }
+        Ok(Some(seed))
+    }
+
     /// Opens every unopened package of `batch` (or all) and persists only `ok | bad_transport`
     /// (D8: shares and `K_i` stay in zeroizing memory). Without a seed nothing can be opened.
     pub(crate) fn open_unopened(
@@ -181,7 +198,7 @@ impl Core {
         let Some(row) = self.with_db(|c| store::election(c, eid))? else {
             return Ok(());
         };
-        let Some(seed) = self.secrets.read_seed(eid)? else {
+        let Some(seed) = self.load_seed(&row)? else {
             return Ok(());
         };
         let dk = KemDecapsKey::from_seed(&seed);

@@ -1,9 +1,10 @@
 //! D8 secret lifecycle: the per-election seed file is the only persisted election secret.
 //! `<data_dir>/secrets/<election_id_hex>.seed`, mode 0600, fsynced (file and directory) before
 //! `WardenElectionKey` is sent; overwritten with zeros, fsynced, unlinked on destruction.
+//! A seed file is created exclusively and is never replaced.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use wardens_crypto::{KemSeed, SEED_LEN};
@@ -22,6 +23,8 @@ pub enum SecretError {
     AlreadyExists,
     #[error("seed file has the wrong length")]
     Corrupt,
+    #[error("seed file does not match this warden's published seed commitment")]
+    CommitmentMismatch,
 }
 
 pub struct SecretStore {
@@ -68,24 +71,38 @@ impl SecretStore {
         self.path(eid).exists()
     }
 
-    /// Durably writes `rho_i`: tmp file (0600) -> write -> fsync -> rename -> fsync dir.
+    /// Durably and exclusively writes `rho_i`: tmp file created with `O_EXCL` (0600) -> write
+    /// -> fsync -> `link(tmp, seed)` -> unlink tmp -> fsync dir. `link(2)` fails if the seed
+    /// file exists, so an existing seed is never replaced, even by a concurrent writer
+    /// (`rename(2)` would silently overwrite it). `AlreadyExists` if either file exists.
     pub fn write_seed(&self, eid: &ElectionId, seed: &KemSeed) -> Result<(), SecretError> {
         let path = self.path(eid);
+        let tmp = self.tmp_path(eid);
+        let exists = |e: io::Error| match e.kind() {
+            io::ErrorKind::AlreadyExists => SecretError::AlreadyExists,
+            _ => SecretError::Io(e),
+        };
         if path.exists() {
             return Err(SecretError::AlreadyExists);
         }
-        let tmp = self.tmp_path(eid);
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(seed.as_bytes())?;
-            f.sync_all()?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(exists)?;
+        let linked = f
+            .write_all(seed.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(SecretError::Io)
+            .and_then(|()| fs::hard_link(&tmp, &path).map_err(exists));
+        drop(f);
+        if let Err(e) = linked {
+            // Our own tmp file only (created exclusively above); the seed file is untouched.
+            let _ = zero_file(&tmp).and_then(|()| fs::remove_file(&tmp));
+            return Err(e);
         }
-        fs::rename(&tmp, &path)?;
+        fs::remove_file(&tmp)?;
         fsync_dir(&self.dir)?;
         Ok(())
     }
@@ -145,7 +162,11 @@ impl SecretStore {
         for entry in fs::read_dir(&self.dir)? {
             let path = entry?.path();
             if path.to_string_lossy().ends_with(&format!(".{TMP_EXT}")) {
-                zero_file(&path)?;
+                // A crash between `link` and `unlink` leaves the tmp name as a second link to
+                // the committed seed: unlink it without zeroing the shared contents.
+                if fs::metadata(&path)?.nlink() <= 1 {
+                    zero_file(&path)?;
+                }
                 fs::remove_file(&path)?;
                 fsync_dir(&self.dir)?;
             }

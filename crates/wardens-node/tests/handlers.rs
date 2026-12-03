@@ -942,3 +942,43 @@ mod hooks {
         assert_eq!(p.sums[1], honest[1].value());
     }
 }
+
+/// Ruling S5: a seed file that no longer opens the published commitment `g_i` (replaced or
+/// zeroed) is refused. No package is marked `bad_transport` and TallyStart answers an error
+/// instead of a report; with the right seed back, the same election tallies normally.
+#[tokio::test]
+async fn replaced_seed_is_refused_and_never_marks_packages_bad() {
+    let forged = *KemSeed::generate(&mut rng(61)).as_bytes();
+    for (name, seed_no, bytes) in [
+        ("seed_replaced", 60, forged),
+        ("seed_zeroed", 62, [0u8; 64]),
+    ] {
+        let mut h = Harness::new(name, election(&[0, 1, 2], 2, 2, 1, 3, seed_no));
+        h.ready().await;
+        let eid = h.e.eid();
+        let original = read_node_seed(&h.dir, &eid).unwrap();
+        std::fs::write(seed_path(&h.dir, &eid), bytes).unwrap();
+        let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
+        h.commit(batch).await;
+        h.node.idle().await;
+        assert_eq!(status_counts(&h), (0, 0, 2), "{name}: nothing opened");
+
+        let m = h.manifest();
+        h.hub.with(|s| {
+            s.manifest = Some(m.clone());
+            s.info.as_mut().unwrap().state = ElectionState::Closing;
+        });
+        let r = h
+            .node
+            .handle_push(HubToWarden::TallyStart { manifest: m })
+            .await;
+        assert_eq!(err_code(r), ErrorCode::Internal, "{name}");
+        assert_eq!(status_counts(&h), (0, 0, 2), "{name}: still nothing bad");
+        assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
+
+        std::fs::write(seed_path(&h.dir, &eid), original).unwrap();
+        let report = h.tally_start().await;
+        assert!(report.bad.is_empty(), "{name}");
+        assert_eq!(status_counts(&h), (2, 0, 0), "{name}");
+    }
+}

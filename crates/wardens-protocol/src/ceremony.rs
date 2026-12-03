@@ -1,5 +1,6 @@
 //! Key ceremony (D2 per-election keys, D5): warden keys, key sets and their verification.
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use wardens_crypto::{
     Digest, EK_LEN, EncapsKey, KemDecapsKey, KemSeed, WardenSigningKey, h, h_secret,
 };
@@ -14,6 +15,16 @@ use crate::tags::{hash as ht, sig as st};
 /// `g_i = H("seed-commit", election_id || i || rho_i)`.
 pub fn seed_commit(election_id: &ElectionId, index: u8, seed: &KemSeed) -> Digest {
     h_secret(ht::SEED_COMMIT, &[election_id, &[index], seed.as_bytes()])
+}
+
+/// Constant-time check that `seed` opens the published commitment `g` of warden `index`.
+pub fn seed_matches_commit(
+    election_id: &ElectionId,
+    index: u8,
+    seed: &KemSeed,
+    g: &Digest,
+) -> bool {
+    bool::from(seed_commit(election_id, index, seed).ct_eq(g))
 }
 
 /// Body of tag `key-ceremony`: `election_id || params_digest || i || ek_i || g_i`.

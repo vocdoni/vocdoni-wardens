@@ -8,7 +8,6 @@ use std::time::Instant;
 
 use wardens_crypto::{Digest, Fp, KemDecapsKey, os_rng};
 use wardens_protocol::ElectionId;
-use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
@@ -19,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
-use crate::store::{self, Binding, OutputKind, Status, StoreError};
+use crate::store::{self, Binding, ElectionRow, OutputKind, Status, StoreError};
 use crate::{Core, Node, Outcome, blocking, open_one};
 
 fn conflicting(detail: &str) -> NodeError {
@@ -42,14 +41,12 @@ fn publish(
 /// The sums stay in zeroizing memory until the caller drops them.
 fn reopen_sum(
     core: &Core,
-    eid: &ElectionId,
-    params: &ElectionParams,
-    index: u8,
+    row: &ElectionRow,
     counted: &[LoggedPackage],
 ) -> Result<Option<Zeroizing<Vec<Fp>>>, NodeError> {
+    let (eid, params, index) = (&row.election_id, &row.params, row.my_index);
     let seed = core
-        .secrets
-        .read_seed(eid)?
+        .load_seed(row)?
         .ok_or_else(|| NodeError::refused(ErrorCode::InvalidState, "seed already destroyed"))?;
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
@@ -214,7 +211,6 @@ impl<A: HubApi> Node<A> {
         self.open_all(eid).await?;
 
         let core = self.core.clone();
-        let params = row.params.clone();
         let index = row.my_index;
         let bytes = blocking(move || {
             let t = Instant::now();
@@ -231,7 +227,7 @@ impl<A: HubApi> Node<A> {
                 .iter()
                 .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
             let sums = if all_ok {
-                let sums = reopen_sum(&core, &eid, &params, index, &counted)?;
+                let sums = reopen_sum(&core, &row, &counted)?;
                 if sums.is_none() {
                     tracing::error!(election = %hex32(&eid), "a counted ok package no longer opens; abstaining");
                 }
