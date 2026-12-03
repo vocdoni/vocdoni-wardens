@@ -188,6 +188,7 @@ impl FakeWarden {
         });
         let push_tx = self.push_tx.clone();
         let r2 = replies.clone();
+        let obs = self.shared.clone();
         let reader = tokio::spawn(async move {
             while let Some(msg) = stream.next().await {
                 let Ok(Message::Binary(b)) = msg else {
@@ -206,6 +207,7 @@ impl FakeWarden {
                     continue;
                 }
                 let _ = push_tx.send(msg.clone());
+                observe(&obs, &msg);
                 let _ = job_tx.send((id, msg));
             }
             let _ = closed_tx.send(true);
@@ -325,6 +327,39 @@ where
     }
 }
 
+/// Storage side effects of a push, applied in arrival order by the reader (so a slow signature
+/// never delays them): offered packages become pending, `BatchCommitted` commits them.
+fn observe(s: &Shared, msg: &HubToWarden) {
+    let mut els = s.elections.lock().unwrap();
+    match msg {
+        HubToWarden::CustodyOffer {
+            election_id,
+            batch_no,
+            d_b,
+            packages,
+            ..
+        } => {
+            if let Some(e) = els.get_mut(election_id) {
+                e.pending.insert(*batch_no, (*d_b, packages.clone()));
+            }
+        }
+        HubToWarden::BatchCommitted {
+            election_id,
+            batch_no,
+            d_b,
+            ..
+        } => {
+            if let Some(e) = els.get_mut(election_id)
+                && let Some((pd, pkgs)) = e.pending.remove(batch_no)
+                && pd == *d_b
+            {
+                e.committed.insert(*batch_no, pkgs);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The scripted reaction to one push (runs on the blocking pool: it signs).
 fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
     let b = s.behavior.lock().unwrap().clone();
@@ -362,11 +397,8 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             packages,
         } => {
             let (index, k) = {
-                let mut els = s.elections.lock().unwrap();
-                let e = els.get_mut(&election_id)?;
-                let k = packages.len() as u32;
-                e.pending.insert(batch_no, (d_b, packages));
-                (e.index, k)
+                let els = s.elections.lock().unwrap();
+                (els.get(&election_id)?.index, packages.len() as u32)
             };
             if !b.ack {
                 return None;
@@ -384,21 +416,7 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             .unwrap();
             Some(WardenToHub::CustodyAck(ack))
         }
-        HubToWarden::BatchCommitted {
-            election_id,
-            batch_no,
-            d_b,
-            ..
-        } => {
-            let mut els = s.elections.lock().unwrap();
-            if let Some(e) = els.get_mut(&election_id)
-                && let Some((pd, pkgs)) = e.pending.remove(&batch_no)
-                && pd == d_b
-            {
-                e.committed.insert(batch_no, pkgs);
-            }
-            Some(WardenToHub::Ok)
-        }
+        HubToWarden::BatchCommitted { .. } => Some(WardenToHub::Ok),
         HubToWarden::TallyStart { manifest } => {
             if !b.report {
                 return None;

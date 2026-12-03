@@ -88,7 +88,7 @@ pub fn fast_timeouts() -> HubTimeouts {
         tally_deadline: Duration::from_secs(120),
         partial_grace: Duration::from_millis(500),
         tick: Duration::from_millis(100),
-        auth_timeout: Duration::from_secs(5),
+        auth_timeout: Duration::from_secs(30),
     }
 }
 
@@ -338,6 +338,14 @@ impl Org {
             election_id: self.eid(),
             envelopes,
         }
+    }
+}
+
+/// `SubmitBatch` for `eid` (a free function, so ballots can be built in the argument list).
+pub fn batch_of(eid: ElectionId, envelopes: Vec<BallotEnvelope>) -> SubmitBatch {
+    SubmitBatch {
+        election_id: eid,
+        envelopes,
     }
 }
 

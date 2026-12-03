@@ -33,6 +33,8 @@ type MakeCmd = Box<dyn FnOnce(oneshot::Sender<HubToWarden>) -> ElectionCmd + Sen
 
 /// Bit 63 marks warden-initiated frame ids.
 pub const WARDEN_ID_BIT: u64 = 1 << 63;
+/// Upper bound for flushing already-queued frames once the hub is dead.
+const FLUSH_ON_DEATH: std::time::Duration = std::time::Duration::from_secs(2);
 /// Outstanding push ids kept per session; the oldest are forgotten beyond this.
 const MAX_OUTSTANDING: usize = 4096;
 
@@ -219,7 +221,19 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
     loop {
         tokio::select! {
             biased;
-            _ = app.dead.wait() => break,
+            _ = app.dead.wait() => {
+                // Frames handed to this session before the hub died still go out (as bytes
+                // already in a crashed process's socket buffer would), then the socket closes.
+                let flush = async {
+                    while let Ok(bytes) = rx.try_recv() {
+                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(FLUSH_ON_DEATH, flush).await;
+                break;
+            }
             out = rx.recv() => match out {
                 Some(bytes) => {
                     if sink.send(Message::Binary(bytes.into())).await.is_err() {

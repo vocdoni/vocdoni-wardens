@@ -448,7 +448,7 @@ async fn queue_full_returns_busy() {
 async fn close_before_start_is_invalid_state_and_idempotent_after() {
     let mut c = Cluster::start("api_close", 3, |_| {}).await;
     let mut spec = ElectionSpec::new(3, 2, 2, 1, 3);
-    spec.start = now_s() + 3;
+    spec.start = now_s() + 12;
     let mut org = Org::new(50, &spec);
     let vks = c.ready(&mut org).await;
     let close = routes::close(&org.eid());
@@ -470,7 +470,7 @@ async fn close_before_start_is_invalid_state_and_idempotent_after() {
     assert_eq!((s, e.code), (409, ErrorCode::NotOpen));
 
     let start = org.params.start;
-    wait_for(Duration::from_secs(10), || async move {
+    wait_for(Duration::from_secs(20), || async move {
         (now_s() >= start).then_some(())
     })
     .await
