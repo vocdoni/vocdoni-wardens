@@ -19,6 +19,7 @@ pub mod error;
 pub mod organizer;
 pub mod sequencer;
 pub mod trusted;
+pub mod verifier;
 pub mod voter;
 
 pub use client::HubClient;
@@ -26,4 +27,8 @@ pub use error::{SdkError, VerifyError};
 pub use organizer::{ElectionSpec, Organizer};
 pub use sequencer::{RetryPolicy, Sequencer};
 pub use trusted::load_trusted_wardens;
+pub use verifier::{
+    ElectionData, VerifiedOutcome, verify_certificate_offline, verify_election,
+    verify_election_data,
+};
 pub use voter::{Voter, fetch_verified_key_set};
