@@ -1,0 +1,292 @@
+//! D7.7 independent verification (offline) and AC-E10 unit level.
+mod common;
+use common::*;
+use wardens_protocol::batch::CustodyAck;
+use wardens_protocol::error::{CeremonyError, CustodyError, TallyError};
+use wardens_protocol::state::{ElectionState, FailReason};
+use wardens_protocol::tally::{Consistency, ExclusionSet, PartialResult};
+use wardens_sdk::{ElectionData, VerifyError, verify_certificate_offline, verify_election_data};
+
+fn data() -> ElectionData {
+    election().data.clone()
+}
+
+fn verify(d: &ElectionData) -> Result<wardens_sdk::VerifiedOutcome, VerifyError> {
+    verify_election_data(d, &election().trusted)
+}
+
+#[test]
+fn verify_election_data_accepts_valid_election() {
+    let e = election();
+    let out = verify(&data()).unwrap();
+    assert_eq!(out.tally, e.expected_tally);
+    assert_eq!(out.consistency, Consistency::Consistent);
+    assert_eq!(out.excluded, 1);
+    assert_eq!(out.partials, 3);
+    assert_eq!(out.state, ElectionState::Finished);
+}
+
+#[test]
+fn rejects_untrusted_or_tampered_key_set() {
+    let mut d = data();
+    d.key_set.keys[0].g[0] ^= 1;
+    assert!(matches!(
+        verify(&d),
+        Err(VerifyError::KeySet(CeremonyError::Signature(_)))
+    ));
+}
+
+#[test]
+fn rejects_census_not_matching_root() {
+    let mut d = data();
+    d.census.pop();
+    assert!(matches!(verify(&d), Err(VerifyError::Params(_))));
+}
+
+#[test]
+fn rejects_tampered_partial() {
+    let mut d = data();
+    d.result.partials[0].sums[0] ^= 1;
+    assert!(matches!(
+        verify(&d),
+        Err(VerifyError::Tally(
+            TallyError::Signature(_) | TallyError::NonCanonical
+        ))
+    ));
+}
+
+#[test]
+fn rejects_exclusion_set_not_union_of_frozen_reports() {
+    let e = election();
+    let mut d = data();
+    // A well-formed set (digest recomputes) with one extra digest that no report named.
+    let set = d.exclusions.set.as_ref().unwrap();
+    let mut x = set.excluded.clone();
+    x.push([0xFF; 32]);
+    x.sort_unstable();
+    let forged = ExclusionSet {
+        election_id: set.election_id,
+        manifest_head: set.manifest_head,
+        exclusion_digest: wardens_protocol::tally::exclusion_digest(
+            &set.election_id,
+            &set.manifest_head,
+            &x,
+        ),
+        excluded: x,
+    };
+    assert!(forged.check().is_ok());
+    d.exclusions.set = Some(forged);
+    assert_eq!(verify(&d), Err(VerifyError::ExclusionNotUnion));
+    // A set whose digest does not recompute is rejected too.
+    let mut d = data();
+    d.exclusions.set.as_mut().unwrap().excluded.clear();
+    assert!(matches!(verify(&d), Err(VerifyError::Tally(_))));
+    // Dropping a frozen report that named a digest breaks the union.
+    let mut d = data();
+    d.exclusions.frozen_reports.retain(|r| r.bad.is_empty());
+    assert_eq!(verify(&d), Err(VerifyError::ExclusionNotUnion));
+    let _ = e;
+}
+
+#[test]
+fn rejects_missing_exclusion_set_and_duplicate_report() {
+    let mut d = data();
+    d.exclusions.set = None;
+    assert_eq!(verify(&d), Err(VerifyError::MissingExclusionSet));
+    let mut d = data();
+    let dup = d.exclusions.frozen_reports[0].clone();
+    d.exclusions.frozen_reports.push(dup);
+    assert_eq!(verify(&d), Err(VerifyError::DuplicateReport(1)));
+}
+
+#[test]
+fn rejects_partial_over_other_exclusion_digest() {
+    let e = election();
+    let mut d = data();
+    let old = &d.result.partials[0];
+    let sums: Vec<_> = old
+        .sums
+        .iter()
+        .map(|&v| wardens_crypto::Fp::from_canonical(v).unwrap())
+        .collect();
+    // Properly signed by warden 1, but over a different exclusion digest.
+    d.result.partials[0] = PartialResult::create(
+        old.election_id,
+        old.index,
+        old.manifest_head,
+        [0xAB; 32],
+        &sums,
+        &e.wardens[0],
+        &mut rng(1),
+    )
+    .unwrap();
+    assert_eq!(verify(&d), Err(VerifyError::InputsMismatch(1)));
+}
+
+#[test]
+fn rejects_result_mismatch() {
+    let mut d = data();
+    d.result.result.as_mut().unwrap().tally[0] += 1;
+    assert_eq!(verify(&d), Err(VerifyError::ResultMismatch));
+    let mut d = data();
+    d.result.result.as_mut().unwrap().consistency = Consistency::Unchecked;
+    assert_eq!(verify(&d), Err(VerifyError::ResultMismatch));
+    let mut d = data();
+    d.result.result = None;
+    assert_eq!(verify(&d), Err(VerifyError::MissingResult));
+}
+
+#[test]
+fn rejects_broken_head_chain() {
+    let mut d = data();
+    d.log[1].prev_head[0] ^= 1;
+    assert!(matches!(
+        verify(&d),
+        Err(VerifyError::Custody(CustodyError::HeadChain(1)))
+    ));
+    // Wrong manifest head.
+    let mut d = data();
+    d.manifest.manifest_head[0] ^= 1;
+    assert!(matches!(verify(&d), Err(VerifyError::HeadMismatch { .. })));
+    // Truncated log: the chain is intact but is shorter than the manifest.
+    let mut d = data();
+    d.log.pop();
+    assert!(matches!(verify(&d), Err(VerifyError::HeadMismatch { .. })));
+}
+
+#[test]
+fn rejects_batch_count_mismatch() {
+    let mut d = data();
+    d.manifest.batch_count = 5;
+    assert!(matches!(
+        verify(&d),
+        Err(VerifyError::BatchCountMismatch {
+            got: 2,
+            expected: 5
+        })
+    ));
+}
+
+#[test]
+fn accepts_failed_inconsistent_without_result() {
+    let e = election();
+    let mut d = data();
+    // Warden 3 signs a polynomial-breaking sum: a real signature over wrong data.
+    let old = d.result.partials[2].clone();
+    let mut sums: Vec<_> = old
+        .sums
+        .iter()
+        .map(|&v| wardens_crypto::Fp::from_canonical(v).unwrap())
+        .collect();
+    sums[0] += wardens_crypto::Fp::from(1u8);
+    d.result.partials[2] = PartialResult::create(
+        old.election_id,
+        3,
+        old.manifest_head,
+        old.exclusion_digest,
+        &sums,
+        &e.wardens[2],
+        &mut rng(2),
+    )
+    .unwrap();
+    d.result.state = ElectionState::Failed(FailReason::Inconsistent);
+    d.result.result = None;
+    let out = verify(&d).unwrap();
+    assert!(out.tally.is_empty());
+    assert_eq!(out.state, ElectionState::Failed(FailReason::Inconsistent));
+
+    // A published result on a failed election is rejected.
+    let mut with_result = d.clone();
+    with_result.result.result = data().result.result;
+    assert_eq!(verify(&with_result), Err(VerifyError::UnexpectedResult));
+
+    // The failure claim must be proven: consistent partials cannot be called inconsistent.
+    let mut false_claim = data();
+    false_claim.result.state = ElectionState::Failed(FailReason::Inconsistent);
+    false_claim.result.result = None;
+    assert_eq!(verify(&false_claim), Err(VerifyError::FailureNotProven));
+}
+
+#[test]
+fn rejects_non_terminal_and_timeout_states() {
+    let mut d = data();
+    d.result.state = ElectionState::Tallying;
+    assert!(matches!(verify(&d), Err(VerifyError::NotVerifiable(_))));
+}
+
+#[test]
+fn certificate_offline_rejects_tampered_forged_duplicate_and_foreign() {
+    let e = election();
+    let log = &e.data.log;
+    let cert = log[0].cert.clone();
+    let pkgs = e.batch_packages[0].clone();
+    verify_certificate_offline(&e.params, &e.trusted, &cert, &pkgs, log).unwrap();
+
+    // Tampered package bytes: D_b no longer recomputes.
+    let mut bad = pkgs.clone();
+    bad[0][120] ^= 1;
+    assert_eq!(
+        verify_certificate_offline(&e.params, &e.trusted, &cert, &bad, log),
+        Err(VerifyError::Custody(CustodyError::DigestMismatch))
+    );
+    // Wrong package count.
+    assert_eq!(
+        verify_certificate_offline(&e.params, &e.trusted, &cert, &pkgs[..2], log),
+        Err(VerifyError::Custody(CustodyError::CountMismatch))
+    );
+
+    // Forged ack: signature of warden 2 relabelled as warden 3 fails; so does a flipped byte.
+    let mut forged = cert.clone();
+    forged.acks[1].sig[5] ^= 1;
+    assert!(matches!(
+        verify_certificate_offline(&e.params, &e.trusted, &forged, &pkgs, log),
+        Err(VerifyError::Custody(CustodyError::Signature(_)))
+    ));
+    let mut relabelled = cert.clone();
+    relabelled.acks[1].index = 3;
+    assert!(matches!(
+        verify_certificate_offline(&e.params, &e.trusted, &relabelled, &pkgs, log),
+        Err(VerifyError::Custody(CustodyError::Signature(_)))
+    ));
+
+    // Duplicate acks of one warden count once: 1 distinct position < q = 2.
+    let mut dup = cert.clone();
+    dup.acks = vec![cert.acks[0].clone(), cert.acks[0].clone()];
+    assert!(matches!(
+        verify_certificate_offline(&e.params, &e.trusted, &dup, &pkgs, log),
+        Err(VerifyError::Custody(CustodyError::InsufficientQuorum {
+            got: 1,
+            quorum: 2
+        }))
+    ));
+
+    // Untrusted signer: a trust set without the signers rejects the certificate.
+    let others = wardens_protocol::params::TrustedWardens::from_public_keys(
+        [3usize, 4].map(|i| warden_sk(i).public_key()),
+    )
+    .unwrap();
+    assert!(verify_certificate_offline(&e.params, &others, &cert, &pkgs, log).is_err());
+
+    // Foreign certificate: a valid certificate whose log does not hold that entry.
+    assert!(matches!(
+        verify_certificate_offline(&e.params, &e.trusted, &cert, &pkgs, &log[1..]),
+        Err(VerifyError::Custody(CustodyError::CertNotInLog(0)))
+    ));
+    // A certificate of another election (acks bound to a different id).
+    let mut foreign = cert.clone();
+    foreign.election_id = [7u8; 32];
+    assert!(matches!(
+        verify_certificate_offline(&e.params, &e.trusted, &foreign, &pkgs, log),
+        Err(VerifyError::Custody(
+            CustodyError::DigestMismatch | CustodyError::WrongElection
+        ))
+    ));
+    // A genuine ack with a different D_b than the certificate.
+    let mut mismatched = cert.clone();
+    let other: &CustodyAck = &log[1].cert.acks[0];
+    mismatched.acks[0] = other.clone();
+    assert!(matches!(
+        verify_certificate_offline(&e.params, &e.trusted, &mismatched, &pkgs, log),
+        Err(VerifyError::Custody(CustodyError::AckMismatch))
+    ));
+}

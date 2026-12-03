@@ -1,1 +1,34 @@
+//! Consumer SDK of the masked Shamir wardens PoC: organizer, voter, sequencer and verifier
+//! clients (spec D5.1, D5.5, D6.1, D6.9, D7.7).
+//!
+//! Every check is made against a locally configured [`wardens_protocol::params::TrustedWardens`];
+//! nothing the hub returns is trusted without verification.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+pub mod client;
+pub mod error;
+pub mod organizer;
+pub mod sequencer;
+pub mod trusted;
+pub mod verifier;
+pub mod voter;
+
+pub use client::HubClient;
+pub use error::{SdkError, VerifyError};
+pub use organizer::{ElectionSpec, Organizer};
+pub use sequencer::{RetryPolicy, Sequencer};
+pub use trusted::load_trusted_wardens;
+pub use verifier::{
+    ElectionData, VerifiedOutcome, verify_certificate_offline, verify_election,
+    verify_election_data,
+};
+pub use voter::{Voter, fetch_verified_key_set};
