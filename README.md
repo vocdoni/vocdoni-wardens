@@ -15,10 +15,6 @@ threshold tallying and data-availability layer.
 It is a proof of concept. It runs on localhost without TLS, it has no ballot validity proofs, and it
 assumes honest wardens. Do not use it for a real election.
 
-- Design: [`docs/specs/2026-12-03-masked-shamir-wardens-design.md`](docs/specs/2026-12-03-masked-shamir-wardens-design.md)
-- Implementation plan: [`docs/plans/2026-12-03-masked-shamir-wardens-plan.md`](docs/plans/2026-12-03-masked-shamir-wardens-plan.md)
-- Benchmark reports: [`docs/results/`](docs/results)
-
 ## How it works
 
 ### The idea in one example
@@ -310,10 +306,8 @@ What the numbers say about feasibility:
   in under 70 µs, so re-opening 10,000 counted packages takes well under a second of CPU time.
   Most of the close-to-result time is the 2 s grace.
 
-The full reports, with the machine details and the database sizes before and after the close, are
-in [`docs/results/2026-12-03-af1-nu5.md`](docs/results/2026-12-03-af1-nu5.md) and
-[`docs/results/2026-12-03-af2-nu8.md`](docs/results/2026-12-03-af2-nu8.md). To reproduce the first
-one:
+The simulator writes a full report for each run, with the machine details and the database sizes
+before and after the close. To reproduce the first run:
 
 ```sh
 target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
@@ -506,7 +500,7 @@ masked Shamir shares replace threshold ElGamal for ballot secrecy and warden cus
 Ethereum blobs for data availability.
 
 The table maps each piece of this repository to its counterpart in DAVINCI v3-PQ. It comes from
-section D10 of the design. "Proposal" is Vocdoni's warden-custody data-availability proposal for
+the design notes. "Proposal" is Vocdoni's warden-custody data-availability proposal for
 DAVINCI, and "the paper" is the masked Shamir shares paper this design follows; neither is
 published in this repository.
 
