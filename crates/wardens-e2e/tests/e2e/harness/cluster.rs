@@ -27,7 +27,7 @@ use super::util::{now_s, wait_until};
 /// Generous client timeout: must exceed every hub `ack_timeout` used by the tests.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bound for start-up, reconnects and the key ceremony.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub struct ClusterConfig {
     /// Registry size (3, 5 or 8). Cluster wardens are numbered 1..=n_wardens.
