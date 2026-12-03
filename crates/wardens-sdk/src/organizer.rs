@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use wardens_crypto::{KemSeed, UserSigningKey, h, os_rng};
+use wardens_crypto::{UserSigningKey, os_rng, random_bytes};
 use wardens_protocol::ElectionId;
 use wardens_protocol::VoterId;
 use wardens_protocol::WardenId;
@@ -66,11 +66,8 @@ impl Organizer {
         };
         let organizer_pk = self.sk.public_key().as_bytes().to_vec();
         let mut rng = os_rng();
-        // Fresh 32 random bytes from the OS CSPRNG, domain-separated by a hash.
-        let organizer_nonce = h(
-            "sdk-organizer-nonce",
-            &[KemSeed::generate(&mut rng).as_bytes()],
-        );
+        // Fresh 32 random bytes from the OS CSPRNG.
+        let organizer_nonce = random_bytes::<32>();
         let params = ElectionParams {
             version: PARAMS_VERSION,
             election_id: compute_election_id(&organizer_pk, &organizer_nonce),
