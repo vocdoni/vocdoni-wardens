@@ -6,11 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[features]
-default = []
-# Test-only helpers. Never enabled in default builds (spec: test hooks behind `test-hooks`).
-test-hooks = []
-
 [dependencies]
 wardens-crypto.workspace = true
 serde.workspace = true

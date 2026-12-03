@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 default = []
 # Test-only hooks (crash points, seed capture, tampering). Never enabled in default builds.
-test-hooks = ["wardens-protocol/test-hooks"]
+test-hooks = []
 
 [dependencies]
 wardens-protocol.workspace = true
