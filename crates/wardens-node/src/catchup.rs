@@ -1,10 +1,12 @@
 //! D6.8 catch-up over HTTP. Everything the hub serves is checked against this warden's own
 //! `TrustedWardens` and its own ceremony data before anything is stored: the key set (and that
-//! it holds this warden's stored key over the stored params), the log head chain from genesis
-//! with every certificate, and `D_b`/`K` recomputed from each batch's bytes. No ack is sent.
+//! it holds this warden's stored key over the stored params), the log head chain with every
+//! certificate, and `D_b`/`K` recomputed from each batch's bytes. No ack is sent. The local
+//! committed log is already verified, so only the entries after it are verified (chained from
+//! the local head), and nothing is fetched when the hub reports the local `(count, head)`.
 use wardens_crypto::Digest;
 use wardens_protocol::ElectionId;
-use wardens_protocol::batch::verify_log;
+use wardens_protocol::batch::verify_log_from;
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::wire::{ErrorCode, decode, hex32};
 
@@ -71,21 +73,22 @@ impl<A: HubApi> Node<A> {
             return Err(verify_err("genesis differs from the stored one"));
         }
 
+        // Nothing new: the hub's log is where the local verified log already is (no GET /log).
+        let (count, local_head) = self
+            .core
+            .db(move |c| store::committed_count_and_head(c, &eid, &genesis))
+            .await?;
+        if (info.batch_count, info.log_head) == (count, Some(local_head)) {
+            return Ok(Some((count, local_head)));
+        }
+
         let entries = self.api.log(&eid).await?.entries;
-        let core = self.core.clone();
-        let params = row.params.clone();
-        let (entries, head) = blocking(move || {
-            let head = verify_log(&params, &core.trusted, &genesis, &entries)
-                .map_err(|e| verify_err(format!("log: {e}")))?;
-            Ok((entries, head))
-        })
-        .await?;
         let len = u32::try_from(entries.len()).map_err(|_| verify_err("log too long"))?;
         let local: Vec<(Digest, Digest)> = entries.iter().map(|e| (e.d_b, e.log_head)).collect();
-        let count = self
+        let (count, local_head) = self
             .core
             .db(move |c| {
-                let (count, _) = store::committed_count_and_head(c, &eid, &genesis)?;
+                let (count, head) = store::committed_count_and_head(c, &eid, &genesis)?;
                 if count > len {
                     return Ok(Err("hub log is shorter than the local log"));
                 }
@@ -94,10 +97,21 @@ impl<A: HubApi> Node<A> {
                         return Ok(Err("hub log diverges from the local log"));
                     }
                 }
-                Ok(Ok(count))
+                Ok(Ok((count, head)))
             })
             .await?
             .map_err(verify_err)?;
+        // The hub's prefix is the local, already verified log: verify only the new entries,
+        // chained from the local head (positions, head links and every certificate).
+        let core = self.core.clone();
+        let params = row.params.clone();
+        let (entries, head) = blocking(move || {
+            let new = entries.get(count as usize..).unwrap_or_default();
+            let head = verify_log_from(&params, &core.trusted, count, &local_head, new)
+                .map_err(|e| verify_err(format!("log: {e}")))?;
+            Ok((entries, head))
+        })
+        .await?;
 
         for (n, entry) in (count..len).zip(entries.into_iter().skip(count as usize)) {
             let b = self.api.batch(&eid, n).await?;

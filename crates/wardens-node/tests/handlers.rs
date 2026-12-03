@@ -1037,3 +1037,70 @@ async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
         i64::from(MAX_BATCH_PACKAGES)
     );
 }
+
+/// Ruling S8: reconciliation while the hub is at the local `(count, head)` fetches no log.
+#[tokio::test]
+async fn idle_reconciliation_fetches_no_log() {
+    let mut h = Harness::new("catch_up_idle", election(&[0, 1, 2], 2, 2, 1, 3, 65));
+    h.ready().await;
+    // Empty log, then one committed batch.
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert_eq!(h.hub.with(|s| s.log_calls), 0);
+    let b0 = vec![h.ballot(0, &[1])];
+    h.commit(b0).await;
+    h.node.idle().await;
+    for _ in 0..3 {
+        assert!(h.node.reconcile_all().await.is_empty());
+    }
+    assert_eq!(h.hub.with(|s| (s.log_calls, s.batch_calls.len())), (0, 0));
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        1
+    );
+}
+
+/// Ruling S8: a warden one batch behind fetches and verifies only that batch, chained from
+/// its local head; an entry that does not chain from the local head is refused.
+#[tokio::test]
+async fn catch_up_one_batch_behind_verifies_only_the_new_batch() {
+    let mut h = Harness::new("catch_up_incremental", election(&[0, 1, 2], 2, 2, 1, 4, 66));
+    h.ready().await;
+    let genesis = h.head;
+    let b0 = vec![h.ballot(0, &[1])];
+    h.commit(b0).await;
+    // Batch 1 was committed by wardens 2 and 3 while the node was away.
+    let b1 = vec![h.ballot(1, &[2]), h.ballot(2, &[0])];
+    h.hub_commit(b1, vec![], &[2, 3]);
+    // Entry 0 is the node's own verified log (same D_b and head): its certificate is not
+    // re-verified, so a forged ack on it is not even looked at.
+    h.hub.with(|s| {
+        s.log[0].cert.acks.truncate(1);
+        s.log_calls = 0;
+        s.batch_calls.clear();
+    });
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert_eq!(
+        h.hub.with(|s| (s.log_calls, s.batch_calls.clone())),
+        (1, vec![1])
+    );
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        2
+    );
+    h.node.idle().await;
+    assert_eq!(status_counts(&h), (3, 0, 0));
+
+    // Batch 2 whose entry does not chain from the local head: refused, nothing fetched.
+    let b2 = vec![h.ballot(3, &[1])];
+    h.hub_commit(b2, vec![], &[2, 3]);
+    h.hub.with(|s| {
+        s.log[2].prev_head = genesis;
+        s.batch_calls.clear();
+    });
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert!(h.hub.with(|s| s.batch_calls.is_empty()));
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        2
+    );
+}
