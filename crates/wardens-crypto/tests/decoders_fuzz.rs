@@ -39,12 +39,31 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(300))]
 
     #[test]
-    fn fuzz_full_length_signatures(seed in any::<u8>()) {
+    fn fuzz_constant_fill_signatures(seed in any::<u8>()) {
         let wsig = vec![seed; WARDEN_SIG_LEN];
         let pk = WardenPublicKey::from_bytes(&[seed; WARDEN_PK_LEN]).unwrap();
         prop_assert!(pk.verify("ack", b"m", &wsig).is_err());
         let usig = vec![seed; USER_SIG_LEN];
         let upk = UserPublicKey::from_bytes(&vec![seed; USER_PK_LEN]).unwrap();
+        prop_assert!(upk.verify("ballot", b"m", &usig).is_err());
+    }
+}
+
+proptest! {
+    // AC-U7: random full-length keys and signatures, so both verifiers parse and run to the end.
+    #![proptest_config(ProptestConfig::with_cases(10_000))]
+
+    #[test]
+    fn fuzz_full_length_signatures(
+        wpk in proptest::array::uniform32(any::<u8>()),
+        wsig in proptest::collection::vec(any::<u8>(), WARDEN_SIG_LEN..=WARDEN_SIG_LEN),
+        upk in proptest::collection::vec(any::<u8>(), USER_PK_LEN..=USER_PK_LEN),
+        usig in proptest::collection::vec(any::<u8>(), USER_SIG_LEN..=USER_SIG_LEN),
+    ) {
+        if let Ok(pk) = WardenPublicKey::from_bytes(&wpk) {
+            prop_assert!(pk.verify("ack", b"m", &wsig).is_err());
+        }
+        let upk = UserPublicKey::from_bytes(&upk).unwrap();
         prop_assert!(upk.verify("ballot", b"m", &usig).is_err());
     }
 }
