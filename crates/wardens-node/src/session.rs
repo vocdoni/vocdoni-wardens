@@ -52,7 +52,7 @@ enum Reply {
 }
 
 enum Job {
-    Push { msg: HubToWarden, reply: Reply },
+    Push { msg: Box<HubToWarden>, reply: Reply },
     Reconcile,
 }
 
@@ -152,7 +152,7 @@ impl<A: HubApi + 'static> Shared<A> {
             Some(eid) => self.enqueue(
                 eid,
                 Job::Push {
-                    msg: frame.msg,
+                    msg: Box::new(frame.msg),
                     reply: Reply::Socket {
                         id: frame.id,
                         out: out.clone(),
@@ -196,7 +196,7 @@ async fn worker<A: HubApi + 'static>(
         match job {
             Job::Push { msg, reply } => {
                 sh.node
-                    .handle_push_then(msg, |r| match reply {
+                    .handle_push_then(*msg, |r| match reply {
                         Reply::Socket { id, out } => {
                             if let Some(msg) = r {
                                 let _ = out.send(Frame { id, msg });
@@ -492,7 +492,7 @@ impl WardenHandle {
         self.shared.enqueue(
             eid,
             Job::Push {
-                msg,
+                msg: Box::new(msg),
                 reply: Reply::Direct(tx),
             },
         );

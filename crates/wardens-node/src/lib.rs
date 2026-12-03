@@ -3,6 +3,15 @@
 //! [`Node`] holds the handlers; they are independent of the socket so tests call
 //! [`Node::handle_push`] directly. [`run`] wraps a node in the WebSocket session loop.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 
 pub mod catchup;
 pub mod ceremony;
