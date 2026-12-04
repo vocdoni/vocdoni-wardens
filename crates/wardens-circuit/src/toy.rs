@@ -477,7 +477,7 @@ mod tests {
         let pd = setup(&PublicConfig::new(), &batch.airs, &batch.heights()).unwrap();
         let cfg = ProverConfig::from_os().unwrap();
         let proof = prove(&cfg, &pd, &batch.airs, &batch.traces, &pvs).unwrap();
-        let bytes = crate::wire::encode_proof(&proof, None).unwrap();
+        let bytes = crate::wire::encode_proof(&proof).unwrap();
 
         // Unit tests have no CARGO_TARGET_TMPDIR; the test binary lives under target/.
         let exe = std::env::current_exe().unwrap();
@@ -513,7 +513,7 @@ mod tests {
             return;
         };
         let bytes = std::fs::read(dir.join("proof.bin")).unwrap();
-        let (proof, _) = crate::wire::decode_proof(&bytes, None).unwrap();
+        let proof = crate::wire::decode_proof(&bytes).unwrap();
         let batch = cube_batch();
         let heights = batch.heights();
         let pvs = vec![vec![]; batch.airs.len()];

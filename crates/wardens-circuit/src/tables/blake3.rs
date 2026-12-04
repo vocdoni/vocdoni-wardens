@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn trace_refuses_a_schedule_of_another_length() {
-        let c = honest_case(3, 2, 1, false, false);
+        let c = honest_case(3, 2, 1);
         let t = Blake3Table::new(c.sched.len() + 1).unwrap();
         assert_eq!(blake3_trace(&t, &c.sched).err(), Some(TmssError::Schedule));
         assert_eq!(
@@ -157,7 +157,7 @@ mod tests {
     /// only the upstream compression constraints see it.
     #[test]
     fn neg_b3_air_forged_mask_output() {
-        let mut c: Case = honest_case(3, 2, 2, false, false);
+        let mut c: Case = honest_case(3, 2, 2);
         let r = c.row_of(2, ballot::blake3_ref::HashKind::MaskOut(0));
         c.patch_out(r, 1, |w| w ^ 0x10);
         c.recompute_pv();

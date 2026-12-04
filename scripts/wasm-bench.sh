@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 # Ballot prove time in WASM (Node 22 = V8, one thread, simd128 + BLAKE3 wasm SIMD) and natively,
-# on the same prover (crates/wasm). Usage: scripts/wasm-bench.sh ballot [runs] [level] [nu] [theta] [n]
+# on the same prover (crates/wasm). Usage: scripts/wasm-bench.sh ballot [runs] [nu] [theta] [n]
 # (defaults 3 L0 5 3 8). Fails if the cold WASM call exceeds WASM_BENCH_MAX_COLD_MS (15000) or
 # the proof exceeds 8 MiB.
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 ballot [runs] [level L0|L1|L2] [nu] [theta] [n]" >&2
+  echo "usage: $0 ballot [runs] [nu] [theta] [n]" >&2
   exit 2
 }
 [ "${1:-}" = ballot ] || usage
 runs=${2:-3}
-level=${3:-L0}
-nu=${4:-5}
-theta=${5:-3}
-n=${6:-8}
+nu=${3:-5}
+theta=${4:-3}
+n=${5:-8}
 max_cold_ms=${WASM_BENCH_MAX_COLD_MS:-15000}
 max_proof_bytes=$((8 << 20))
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -27,22 +26,18 @@ if [ "$have" != "$want" ]; then
   exit 1
 fi
 
-# L1/L2 publish credential data; the prover refuses them unless built with this feature.
-features=()
-[ "$level" = L0 ] || features=(--features fallback-levels)
-
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" \
-  cargo build --release -p wasm --lib --target wasm32-unknown-unknown "${features[@]}"
+  cargo build --release -p wasm --lib --target wasm32-unknown-unknown
 pkg=target/wasm-pkg
 wasm-bindgen --target nodejs --out-dir "$pkg" \
   target/wasm32-unknown-unknown/release/ballot_stark_wasm.wasm
 
 fixture=target/wasm-fixture
-cargo run --release -q -p wasm --example fixture -- "$fixture" "$level" "$nu" "$theta" "$n"
+cargo run --release -q -p wasm --example fixture -- "$fixture" "$nu" "$theta" "$n"
 summary=$(node crates/wasm/run.mjs "$root/$pkg/ballot_stark_wasm.js" "$root/$fixture" "$runs" |
   tee /dev/stderr | tail -n 1)
 cargo run --release -q -p wasm --example verify -- "$fixture"
-cargo run --release -q -p wasm --example native "${features[@]}" -- "$fixture" "$runs"
+cargo run --release -q -p wasm --example native -- "$fixture" "$runs"
 
 cold=$(sed -n 's/.*"cold_ms":\([0-9.]*\).*/\1/p' <<<"$summary")
 size=$(sed -n 's/.*"proof_bytes":\([0-9]*\).*/\1/p' <<<"$summary")

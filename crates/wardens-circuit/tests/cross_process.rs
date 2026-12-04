@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use ballot::mode::BallotMode;
-use ballot::params::{Level, StarkElectionParams};
+use ballot::params::StarkElectionParams;
 use ballot::testing::fixture;
 use circuit::circuit::ElectionCircuit;
 use circuit::config::ProverConfig;
@@ -31,7 +31,7 @@ fn cross_process_verify() {
         cost_from_weight: false,
         weighted: true,
     };
-    let f = fixture(5, 3, mode, 10, 6, Level::L0, 3);
+    let f = fixture(5, 3, mode, 10, 6, 3);
     let (bytes, pkg, witness) = f.ballot(
         4,
         &[3, 1, 0, 2, 3, 3, 0, 1],

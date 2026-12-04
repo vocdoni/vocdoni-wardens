@@ -58,22 +58,8 @@ with its ID, and why each group is sound.
 
 ## Levels
 
-The policy names a level. L0 is the one shipped and tested end to end: nothing of the
-credential is public.
-
-L1 and L2 were built first, as fallbacks in case the Keccak or SampleInBall tables did not work
-out, and remain in the code as internal fallbacks. They make part of the credential public and
-drop the tables that would have proved it:
-
-| Level | Public beyond the inputs above | Tables |
-|---|---|---|
-| L0 | nothing | Ballot, Tmss, Blake3, Keccak, Sponge, Sib, Poly |
-| L1 | `c̃` (the signature's challenge hash) | Ballot, Tmss, Blake3, Keccak, Sponge, Poly, PubC, PubCt |
-| L2 | `c̃`, `w1` and the weight | Ballot, Tmss, Blake3, Poly, PubC, PubW1 |
-
-At L1 and L2 the verifier redoes part of the check natively and rebuilds its setup for every
-ballot. L2 reveals the weight. Use L0: the browser prover (`crates/wasm`) refuses any other level
-unless built with the `fallback-levels` feature.
+The policy's level byte is 0, the only level: nothing of the credential is public. Any other
+byte is refused when the policy is decoded.
 
 ## Parameters and limits
 
@@ -266,7 +252,7 @@ cargo test --release -p e2e -- --nocapture   # the end-to-end run, with its timi
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/wasm-bench.sh ballot 3          # WASM and native timing, 3 runs
-# full form: scripts/wasm-bench.sh ballot [runs] [L0|L1|L2] [nu] [theta] [n]
+# full form: scripts/wasm-bench.sh ballot [runs] [nu] [theta] [n]
 ```
 
 Debug builds prove slowly and their constraint checks panic instead of returning an error, so run

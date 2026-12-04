@@ -13,8 +13,7 @@ use crate::config::ProverConfig;
 
 /// Packs `votes` with the credential's weight, builds the package, proves it and signs the
 /// envelope. The proof is verified before returning: one invalid envelope rejects its whole
-/// batch at the hub (spec F9). The proof is at the circuit's level: build the circuit from an L0
-/// policy, since L1 and L2 publish part of the credential.
+/// batch at the hub (spec F9).
 pub fn build_ballot<R: CryptoRng + ?Sized>(
     c: &ElectionCircuit,
     keys: &VerifiedKeySet,

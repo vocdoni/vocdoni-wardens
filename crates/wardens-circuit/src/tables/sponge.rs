@@ -1,5 +1,5 @@
 //! T_sponge (STATEMENT.md §SPONGE): the only table that knows SHAKE256. Row `r = P·ℓ + p` holds
-//! lane `ℓ` of permutation `p` (P = 8 at L1, 9 at L0): its input limbs, output bits and absorbed
+//! lane `ℓ` of permutation `p` (P = 9): its input limbs, output bits and absorbed
 //! block bits. The verifier fixes in preprocessed columns where every block limb comes from (a
 //! constant, the previous output, the credential digest or a w1 limb) and whether a permutation
 //! starts a sponge or chains the previous one, so μ, the w1 absorb and the padding are fixed.
@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 
 use crate::blind::RING_MAIN;
 use crate::bus::{
-    CTILDE_BUS, DIGEST_BUS, KECCAK_BUS, SIB_BYTE_BUS, SIB_SIGN_BUS, TAG_CT, TAG_DIGEST, TAG_KECCAK,
-    TAG_SIBB, TAG_SIGN, TAG_W1, W1_BUS,
+    DIGEST_BUS, KECCAK_BUS, SIB_BYTE_BUS, SIB_SIGN_BUS, TAG_DIGEST, TAG_KECCAK, TAG_SIBB, TAG_SIGN,
+    TAG_W1, W1_BUS,
 };
 use crate::config::Val;
 use crate::groups;
@@ -29,14 +29,11 @@ pub const SPG_KIN: &str = "SPG-KIN";
 pub const SPG_KOUT: &str = "SPG-KOUT";
 pub const SPG_DIG: &str = "SPG-DIG";
 pub const SPG_W1: &str = "SPG-W1";
-pub const SPG_CT: &str = "SPG-CT";
 pub const SPG_SIGN: &str = "SPG-SIGN";
 pub const SPG_BYTES: &str = "SPG-BYTES";
 
-/// μ and the seven blocks of `SHAKE256(μ || w1Encode(w1))`.
-pub const PERMS_L1: usize = 8;
-/// L1's permutations and the SampleInBall squeeze block.
-pub const PERMS_L0: usize = 9;
+/// μ, the seven blocks of `SHAKE256(μ || w1Encode(w1))` and the SampleInBall squeeze block.
+pub const SPONGE_PERMS: usize = 9;
 pub const SPONGE_HEIGHT: usize = 256;
 
 const LANES: usize = 25;
@@ -69,9 +66,7 @@ const TAG_OUT: usize = TAG_IN + 1;
 const SIGN_SEND: usize = TAG_OUT + 1;
 const BYTE_SEND: usize = SIGN_SEND + 1;
 const BTAG0: usize = BYTE_SEND + 1;
-const CT_SEND: usize = BTAG0 + 1;
-const CTAG: usize = CT_SEND + 1;
-pub const SPONGE_PRE_WIDTH: usize = CTAG + 1;
+pub const SPONGE_PRE_WIDTH: usize = BTAG0 + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SpongeError {
@@ -124,8 +119,8 @@ fn absorb_block(len: usize, b: usize, fresh: bool, msg: impl Fn(usize) -> Src) -
 
 /// The normative schedule: perm 0 is `μ = SHAKE256(tr || 0 || 0 || M, 64)` with the digest
 /// at bytes 100..131; perms 1..7 absorb `μ || w1Encode(w1)` (μ copied from perm 0's output);
-/// perm 8 (L0) absorbs `c̃'`, copied from perm 7's output.
-pub fn schedule(perms: usize, tr: &[u8; 64]) -> Vec<Block> {
+/// perm 8 absorbs `c̃'`, copied from perm 7's output.
+pub fn schedule(tr: &[u8; 64]) -> Vec<Block> {
     let mut mu_msg = [0u8; MU_MSG_LEN];
     mu_msg[..64].copy_from_slice(tr);
     mu_msg[66..].copy_from_slice(&credential_message(&[0; 32]));
@@ -143,18 +138,16 @@ pub fn schedule(perms: usize, tr: &[u8; 64]) -> Vec<Block> {
     let ct_len = 64 + W1_ENC_LEN;
     let mut out = vec![absorb_block(MU_MSG_LEN, 0, true, mu)];
     out.extend((0..=ct_len / RATE_SHAKE256).map(|b| absorb_block(ct_len, b, b == 0, ct)));
-    if perms == PERMS_L0 {
-        out.push(absorb_block(C_TILDE_LEN, 0, true, |_| Src::Copy));
-    }
+    out.push(absorb_block(C_TILDE_LEN, 0, true, |_| Src::Copy));
     out
 }
 
 /// Preprocessed rows as integers (`SPONGE_HEIGHT` rows, unused rows zero).
-fn pre_rows(perms: usize, tr: &[u8; 64]) -> Vec<[u32; SPONGE_PRE_WIDTH]> {
+fn pre_rows(tr: &[u8; 64]) -> Vec<[u32; SPONGE_PRE_WIDTH]> {
     let mut rows = vec![[0u32; SPONGE_PRE_WIDTH]; SPONGE_HEIGHT];
-    for (p, block) in schedule(perms, tr).iter().enumerate() {
+    for (p, block) in schedule(tr).iter().enumerate() {
         for (l, lane) in block.lanes.iter().enumerate() {
-            let r = perms * l + p;
+            let r = SPONGE_PERMS * l + p;
             let mut row = [0u32; SPONGE_PRE_WIDTH];
             row[USED] = 1;
             row[FRESH] = u32::from(block.fresh);
@@ -177,11 +170,7 @@ fn pre_rows(perms: usize, tr: &[u8; 64]) -> Vec<[u32; SPONGE_PRE_WIDTH]> {
                     _ => {}
                 }
             }
-            if perms == PERMS_L1 && p == 7 && l < C_TILDE_LEN / 8 {
-                row[CT_SEND] = 1;
-                row[CTAG] = TAG_CT + l as u32;
-            }
-            if perms == PERMS_L0 && p == 8 && l < RATE_LANES {
+            if p == 8 && l < RATE_LANES {
                 row[SIGN_SEND] = u32::from(l == 0);
                 row[BYTE_SEND] = u32::from(l > 0);
                 row[BTAG0] = TAG_SIBB + 8 * l as u32;
@@ -205,24 +194,16 @@ fn pre_rows(perms: usize, tr: &[u8; 64]) -> Vec<[u32; SPONGE_PRE_WIDTH]> {
 /// The sponge table of one statement, for the CSP key's `tr`.
 #[derive(Clone, Debug)]
 pub struct SpongeAir {
-    perms: usize,
     tr: [u8; 64],
 }
 
 impl SpongeAir {
-    pub fn new(perms: usize, tr: &[u8; 64]) -> Result<Self, SpongeError> {
-        if perms != PERMS_L1 && perms != PERMS_L0 {
-            return Err(SpongeError::Perms);
-        }
-        Ok(Self { perms, tr: *tr })
-    }
-
-    pub fn perms(&self) -> usize {
-        self.perms
+    pub fn new(tr: &[u8; 64]) -> Self {
+        Self { tr: *tr }
     }
 
     pub(crate) fn preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {
-        let values = (pre_rows(self.perms, &self.tr).iter())
+        let values = (pre_rows(&self.tr).iter())
             .flat_map(|row| row.map(F::from_u32))
             .collect();
         RowMajorMatrix::new(values, SPONGE_PRE_WIDTH)
@@ -296,34 +277,27 @@ impl SpongeAir {
                 b.push_interaction(W1_BUS, [tag, limb.clone()], count);
             }
         }
-        if self.perms == PERMS_L1 && groups::on(SPG_CT) {
-            let fields = core::iter::once(x(CTAG)).chain(out.clone());
-            b.push_interaction(CTILDE_BUS, fields, Count::bounded(x(CT_SEND), 1));
+        if groups::on(SPG_SIGN) {
+            let fields = core::iter::once(AB::Expr::from_u32(TAG_SIGN)).chain(out.clone());
+            b.push_interaction(SIB_SIGN_BUS, fields, Count::bounded(x(SIGN_SEND), 1));
         }
-        if self.perms == PERMS_L0 {
-            if groups::on(SPG_SIGN) {
-                let fields = core::iter::once(AB::Expr::from_u32(TAG_SIGN)).chain(out.clone());
-                b.push_interaction(SIB_SIGN_BUS, fields, Count::bounded(x(SIGN_SEND), 1));
-            }
-            if groups::on(SPG_BYTES) {
-                for u in 0..8 {
-                    let byte: AB::Expr =
-                        (0..8).map(|j| local[OB + 8 * u + j].into() * pow(j)).sum();
-                    let tag = x(BTAG0) + AB::Expr::from_usize(u);
-                    let count = Count::bounded(x(BYTE_SEND), 1);
-                    b.push_interaction(SIB_BYTE_BUS, [tag, byte], count);
-                }
+        if groups::on(SPG_BYTES) {
+            for u in 0..8 {
+                let byte: AB::Expr = (0..8).map(|j| local[OB + 8 * u + j].into() * pow(j)).sum();
+                let tag = x(BTAG0) + AB::Expr::from_usize(u);
+                let count = Count::bounded(x(BYTE_SEND), 1);
+                b.push_interaction(SIB_BYTE_BUS, [tag, byte], count);
             }
         }
     }
 }
 
-/// Full-width trace of `Table::Sponge` (zero ring columns) for exactly `air.perms()` inputs.
+/// Full-width trace of `Table::Sponge` (zero ring columns) for exactly `SPONGE_PERMS` inputs.
 pub fn sponge_trace(
     air: &SpongeAir,
     inputs: &[[u64; 25]],
 ) -> Result<RowMajorMatrix<Val>, SpongeError> {
-    if inputs.len() != air.perms {
+    if inputs.len() != SPONGE_PERMS {
         return Err(SpongeError::Inputs);
     }
     Ok(fill_sponge(air, inputs))
@@ -336,12 +310,12 @@ pub(crate) fn fill_sponge(air: &SpongeAir, inputs: &[[u64; 25]]) -> RowMajorMatr
     let mut t = RowMajorMatrix::new(Val::zero_vec(SPONGE_HEIGHT * width), width);
     let mut rows: Vec<&mut [Val]> = t.values.chunks_exact_mut(width).collect();
     let mut prev = Zeroizing::new([0u64; LANES]);
-    for (p, (input, block)) in inputs.iter().zip(schedule(air.perms, &air.tr)).enumerate() {
+    for (p, (input, block)) in inputs.iter().zip(schedule(&air.tr)).enumerate() {
         let mut out = Zeroizing::new(*input);
         keccak_f1600(&mut out);
         for (l, (&x, &y)) in input.iter().zip(out.iter()).enumerate() {
             let blk = if block.fresh { x } else { x ^ prev[l] };
-            if let Some(row) = rows.get_mut(air.perms * l + p) {
+            if let Some(row) = rows.get_mut(SPONGE_PERMS * l + p) {
                 write_lane(row, x, y, blk);
             }
         }
@@ -364,46 +338,74 @@ fn write_bits(cells: &mut [Val], x: u64) {
     }
 }
 
-/// Test-only sender of the `digest` and `w1` buses (it plays T_tmss and T_poly) from
-/// preprocessed values. Gated by `SPG-DIG` / `SPG-W1`, so a kill switch removes both ends.
+/// Test-only sender of the `digest` and `w1` buses (it plays T_tmss and T_poly) and, with
+/// `squeeze`, receiver of the `sib_sign` and `sib_byte` buses (T_sib). Each end is gated by the
+/// T_sponge group it talks to, so a kill switch removes both ends.
 #[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct Feed {
     pub digest: [u32; 8],
     pub w1: Box<[u64; crate::tables::pubdata::W1_LIMBS]>,
+    pub squeeze: Option<[u8; ballot::mldsa_ref::SIB_BLOCK]>,
 }
 
 #[cfg(test)]
 impl Feed {
-    pub const HEIGHT: usize = 512;
-    pub const PRE_WIDTH: usize = 4;
+    pub const HEIGHT: usize = 1024;
+    /// `(tag, v0..v3, wsend, dsend, sign_recv, byte_recv)`.
+    pub const PRE_WIDTH: usize = 9;
 
-    /// `(tag, value, wsend, dsend)`: the w1 limbs, then the digest words.
     pub fn preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {
         let mut values = F::zero_vec(Self::HEIGHT * Self::PRE_WIDTH);
+        let rows = values.as_chunks_mut::<{ Self::PRE_WIDTH }>().0;
+        let z = F::ZERO;
         let w1 = (self.w1.iter().enumerate()).map(|(j, &v)| {
             [
                 F::from_u32(TAG_W1 + j as u32),
                 F::from_u64(v),
+                z,
+                z,
+                z,
                 F::ONE,
-                F::ZERO,
+                z,
+                z,
+                z,
             ]
         });
         let dig = (self.digest.iter().enumerate()).map(|(w, &v)| {
             [
                 F::from_u32(TAG_DIGEST + w as u32),
                 F::from_u32(v),
-                F::ZERO,
+                z,
+                z,
+                z,
+                z,
                 F::ONE,
+                z,
+                z,
             ]
         });
-        for (dst, row) in values
-            .as_chunks_mut::<{ Self::PRE_WIDTH }>()
-            .0
-            .iter_mut()
-            .zip(w1.chain(dig))
-        {
-            dst.copy_from_slice(&row);
+        let mut sib = vec![];
+        if let Some(sq) = &self.squeeze {
+            let limb = |t: usize| F::from_u16(u16::from_le_bytes([sq[2 * t], sq[2 * t + 1]]));
+            sib.push([
+                F::from_u32(TAG_SIGN),
+                limb(0),
+                limb(1),
+                limb(2),
+                limb(3),
+                z,
+                z,
+                F::ONE,
+                z,
+            ]);
+            for (r, &byte) in sq[8..].iter().enumerate() {
+                let tag = F::from_usize(TAG_SIBB as usize + 8 + r);
+                sib.push([tag, F::from_u8(byte), z, z, z, z, z, z, F::ONE]);
+            }
+        }
+        for (dst, row) in rows.iter_mut().zip(w1.chain(dig).chain(sib)) {
+            *dst = row;
         }
         RowMajorMatrix::new(values, Self::PRE_WIDTH)
     }
@@ -412,10 +414,16 @@ impl Feed {
         let pre: Vec<AB::Var> = b.preprocessed().current_slice().to_vec();
         let x = |c: usize| -> AB::Expr { pre[c].into() };
         if groups::on(SPG_W1) {
-            b.push_interaction(W1_BUS, [x(0), x(1)], Count::bounded(x(2), 1));
+            b.push_interaction(W1_BUS, [x(0), x(1)], Count::bounded(x(5), 1));
         }
         if groups::on(SPG_DIG) {
-            b.push_interaction(DIGEST_BUS, [x(0), x(1)], Count::bounded(x(3), 1));
+            b.push_interaction(DIGEST_BUS, [x(0), x(1)], Count::bounded(x(6), 1));
+        }
+        if groups::on(SPG_SIGN) {
+            b.push_interaction(SIB_SIGN_BUS, (0..5).map(x), -Count::bounded(x(7), 1));
+        }
+        if groups::on(SPG_BYTES) {
+            b.push_interaction(SIB_BYTE_BUS, [x(0), x(1)], -Count::bounded(x(8), 1));
         }
     }
 }
@@ -424,15 +432,14 @@ impl Feed {
 /// the constraints. `tweak(p, state)` edits perm `p`'s input before it runs (forgeries).
 #[cfg(test)]
 pub(crate) fn absorb(
-    perms: usize,
     tr: &[u8; 64],
     digest: &[u8; 32],
     w1: &[u64],
     mut tweak: impl FnMut(usize, &mut [u64; 25]),
 ) -> Vec<[u64; 25]> {
-    let mut inputs = Vec::with_capacity(perms);
+    let mut inputs = Vec::with_capacity(SPONGE_PERMS);
     let mut prev = [0u64; LANES];
-    for (p, block) in schedule(perms, tr).iter().enumerate() {
+    for (p, block) in schedule(tr).iter().enumerate() {
         let mut state = [0u64; LANES];
         for (l, (lane, s)) in block.lanes.iter().zip(state.iter_mut()).enumerate() {
             let blk = (lane.iter().enumerate())
@@ -459,7 +466,7 @@ pub(crate) fn absorb(
     inputs
 }
 
-/// Batch harness of the T_keccak and T_sponge tests: Keccak + Sponge + PubCt + Feed, from a
+/// Batch harness of the T_keccak and T_sponge tests: Keccak + Sponge + Feed, from a
 /// real CSP signature.
 #[cfg(test)]
 pub(crate) mod testkit {
@@ -467,7 +474,7 @@ pub(crate) mod testkit {
     use std::sync::OnceLock;
 
     use ballot::cspvk::CspVk;
-    use ballot::mldsa_ref::verify_with_witness;
+    use ballot::mldsa_ref::{SIB_BLOCK, verify_with_witness};
     use p3_field::PrimeField64;
     use p3_keccak_air::{KeccakCols, NUM_KECCAK_COLS, NUM_ROUNDS};
     use p3_matrix::Matrix;
@@ -481,7 +488,7 @@ pub(crate) mod testkit {
     use crate::groups::with_disabled;
     use crate::stark::{StarkError, prove, setup, verify};
     use crate::tables::keccak::{KeccakTable, fill_keccak};
-    use crate::tables::pubdata::{PUBCT_HEIGHT, PubCtAir, w1_limbs};
+    use crate::tables::pubdata::w1_limbs;
     use crate::tables::{Table, fill_ring};
 
     /// `tr`, digest, w1 limbs and the 9 permutation inputs of one real signature.
@@ -515,38 +522,37 @@ pub(crate) mod testkit {
         pub inputs: Vec<[u64; 25]>,
         pub keccak: RowMajorMatrix<Val>,
         pub sponge: RowMajorMatrix<Val>,
-        pub c_tilde: [u8; C_TILDE_LEN],
         pub feed: Feed,
     }
 
-    /// `c̃'`: output lanes 0..5 of perm 7.
-    pub(crate) fn c_tilde_of(inputs: &[[u64; 25]]) -> [u8; C_TILDE_LEN] {
-        let mut s = inputs[PERMS_L1 - 1];
+    /// The squeeze block: perm 8's output, bytes 0..135.
+    pub(crate) fn squeeze_of(inputs: &[[u64; 25]]) -> [u8; SIB_BLOCK] {
+        let mut s = inputs[SPONGE_PERMS - 1];
         keccak_f1600(&mut s);
         let bytes: Vec<u8> = s.iter().flat_map(|l| l.to_le_bytes()).collect();
-        bytes[..C_TILDE_LEN].try_into().unwrap()
+        bytes[..SIB_BLOCK].try_into().unwrap()
     }
 
-    /// The L1 sponge of `digest` and `w1`, with `tweak` on the inputs; PubCt carries what the
-    /// trace outputs (a verifier that agrees) and Feed the honest digest and w1.
+    /// The sponge of `digest` and `w1`, with `tweak` on the inputs; Feed receives what the
+    /// trace squeezes (a T_sib that agrees) and sends the honest digest and w1.
     pub(crate) fn forged(
         digest: &[u8; 32],
         w1: &[u64],
         tweak: impl FnMut(usize, &mut [u64; 25]),
     ) -> Case {
         let b = base();
-        let air = SpongeAir::new(PERMS_L1, &b.tr).unwrap();
-        let inputs = absorb(PERMS_L1, &b.tr, digest, w1, tweak);
+        let air = SpongeAir::new(&b.tr);
+        let inputs = absorb(&b.tr, digest, w1, tweak);
         let words = core::array::from_fn(|w| {
             u32::from_le_bytes(b.digest[4 * w..4 * w + 4].try_into().unwrap())
         });
         Case {
             keccak: fill_keccak(&inputs),
             sponge: fill_sponge(&air, &inputs),
-            c_tilde: c_tilde_of(&inputs),
             feed: Feed {
                 digest: words,
                 w1: b.w1.clone(),
+                squeeze: Some(squeeze_of(&inputs)),
             },
             inputs,
             air,
@@ -561,7 +567,7 @@ pub(crate) mod testkit {
     impl Case {
         pub fn row(&mut self, lane: usize, p: usize) -> &mut [Val] {
             let w = self.sponge.width;
-            let r = self.air.perms() * lane + p;
+            let r = SPONGE_PERMS * lane + p;
             &mut self.sponge.values[r * w..(r + 1) * w]
         }
 
@@ -597,18 +603,12 @@ pub(crate) mod testkit {
 
         pub fn batch(&self) -> (Vec<Table>, Vec<RowMajorMatrix<Val>>) {
             let airs = vec![
-                Table::Keccak(KeccakTable::new(self.air.perms()).unwrap()),
+                Table::Keccak(KeccakTable::new(SPONGE_PERMS).unwrap()),
                 Table::Sponge(self.air.clone()),
-                Table::PubCt(PubCtAir::new(&self.c_tilde)),
                 Table::SpongeFeed(self.feed.clone()),
             ];
             let ring = |h: usize| RowMajorMatrix::new(Val::zero_vec(h * RING_MAIN), RING_MAIN);
-            let traces = vec![
-                self.keccak.clone(),
-                self.sponge.clone(),
-                ring(PUBCT_HEIGHT),
-                ring(Feed::HEIGHT),
-            ];
+            let traces = vec![self.keccak.clone(), self.sponge.clone(), ring(Feed::HEIGHT)];
             (airs, traces)
         }
     }
@@ -666,7 +666,6 @@ mod tests {
     use crate::groups::with_disabled;
     use crate::tables::Table;
     use crate::tables::keccak::{KEC_SEND, fill_keccak};
-    use crate::tables::pubdata::PUB_CT;
 
     fn code(lane: &[Src; 4]) -> String {
         match lane {
@@ -689,17 +688,12 @@ mod tests {
     #[test]
     fn schedule_matches_mldsa_ref_states() {
         let b = base();
-        for (p, block) in schedule(PERMS_L0, &b.tr).iter().enumerate() {
+        for (p, block) in schedule(&b.tr).iter().enumerate() {
             let lanes: Vec<String> = block.lanes[..RATE_LANES].iter().map(code).collect();
             let kind = if block.fresh { "fresh" } else { "chain" };
             eprintln!("perm {p} {kind}: {}", lanes.join(" "));
         }
-        assert_eq!(
-            absorb(PERMS_L0, &b.tr, &b.digest, &b.w1[..], |_, _| {}),
-            b.inputs
-        );
-        let l1 = absorb(PERMS_L1, &b.tr, &b.digest, &b.w1[..], |_, _| {});
-        assert_eq!(l1, b.inputs[..PERMS_L1]);
+        assert_eq!(absorb(&b.tr, &b.digest, &b.w1[..], |_, _| {}), b.inputs);
     }
 
     /// Every used row has one input rule and every block limb exactly one source; digest and
@@ -707,8 +701,9 @@ mod tests {
     #[test]
     fn every_block_limb_has_exactly_one_source() {
         let tr = base().tr;
-        for perms in [PERMS_L1, PERMS_L0] {
-            let rows = pre_rows(perms, &tr);
+        {
+            let perms = SPONGE_PERMS;
+            let rows = pre_rows(&tr);
             let (mut dtags, mut wtags) = (vec![], vec![]);
             for (r, row) in rows.iter().enumerate() {
                 let (l, p) = (r / perms, r % perms);
@@ -746,17 +741,16 @@ mod tests {
             wtags.sort_unstable();
             assert_eq!(wtags, (0..384).map(|j| TAG_W1 + j).collect::<Vec<_>>());
         }
-        assert_eq!(SpongeAir::new(7, &tr).err(), Some(SpongeError::Perms));
-        let air = SpongeAir::new(PERMS_L1, &tr).unwrap();
+        let air = SpongeAir::new(&tr);
         assert_eq!(
-            sponge_trace(&air, &[[0; 25]; 9]).err(),
+            sponge_trace(&air, &[[0; 25]; 8]).err(),
             Some(SpongeError::Inputs)
         );
     }
 
     #[test]
     fn constraint_degree_at_most_3() {
-        let t = Table::Sponge(SpongeAir::new(PERMS_L1, &base().tr).unwrap());
+        let t = Table::Sponge(SpongeAir::new(&base().tr));
         let sym = InteractionSymbolicBuilder::<Val, Challenge>::from_air(
             &t,
             AirLayout::from_air::<Val>(&t),
@@ -768,9 +762,9 @@ mod tests {
     }
 
     #[test]
-    fn honest_l1_sponge_verifies() {
+    fn honest_sponge_verifies() {
         let c = honest();
-        assert_eq!(c.inputs, base().inputs[..PERMS_L1]);
+        assert_eq!(c.inputs, base().inputs);
         run(&c).unwrap();
     }
 
@@ -877,24 +871,24 @@ mod tests {
     #[test]
     fn neg_spg_kout_output_bit_flipped() {
         let mut c = honest();
-        c.flip_out_bit(24, PERMS_L1 - 1, 5);
+        c.flip_out_bit(24, SPONGE_PERMS - 1, 5);
         assert_bus_caught(&[KEC_SEND, SPG_KIN, SPG_KOUT], &c);
     }
 
-    /// T_keccak permutes another perm-7 input; T_sponge keeps the honest input but takes the
-    /// new outputs (and PubCt the new c̃'), so only the input lane disagrees.
+    /// T_keccak permutes another perm-8 input; T_sponge keeps the honest input but takes the
+    /// new outputs (and the squeeze receiver the new block), so only the input lane disagrees.
     #[test]
     fn neg_spg_kin_keccak_on_another_input() {
         let mut c = honest();
         let mut other = c.inputs.clone();
-        other[PERMS_L1 - 1][24] ^= 1;
+        other[SPONGE_PERMS - 1][24] ^= 1;
         c.keccak = fill_keccak(&other);
-        let mut out = other[PERMS_L1 - 1];
+        let mut out = other[SPONGE_PERMS - 1];
         keccak_f1600(&mut out);
         for (l, &v) in out.iter().enumerate() {
-            write_bits(&mut c.row(l, PERMS_L1 - 1)[OB..BB], v);
+            write_bits(&mut c.row(l, SPONGE_PERMS - 1)[OB..BB], v);
         }
-        c.c_tilde = c_tilde_of(&other);
+        c.feed.squeeze = Some(squeeze_of(&other));
         assert_bus_caught(&[KEC_SEND, SPG_KIN, SPG_KOUT], &c);
     }
 
@@ -920,19 +914,5 @@ mod tests {
         }
         let c = forged(&b.digest, &w1[..], |_, _| {});
         assert_bus_caught(&[SPG_W1], &c);
-    }
-
-    #[test]
-    fn neg_spg_ct_public_c_tilde_changed() {
-        let mut c = honest();
-        c.c_tilde[0] ^= 1;
-        assert_bus_caught(&[SPG_CT, PUB_CT], &c);
-    }
-
-    #[test]
-    fn neg_pub_ct_last_limb_changed() {
-        let mut c = honest();
-        c.c_tilde[C_TILDE_LEN - 1] ^= 0x80;
-        assert_bus_caught(&[SPG_CT, PUB_CT], &c);
     }
 }

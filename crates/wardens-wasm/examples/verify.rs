@@ -25,7 +25,6 @@ fn main() -> ExitCode {
     let res = circuit.verify(&pkg, &proof);
     let t2 = Instant::now();
     let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1e3;
-    // At levels with public extras the per-ballot setup runs inside `verify`.
     println!(
         "{{\"target\":\"native-verify\",\"election_ms\":{:.1},\"verify_ms\":{:.1},\"proof_bytes\":{}}}",
         ms(t0, t1),
