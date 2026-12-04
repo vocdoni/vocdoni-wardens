@@ -351,7 +351,7 @@ impl Worker {
 
     async fn submit(
         &mut self,
-        batch: AdmittedBatch,
+        mut batch: AdmittedBatch,
         reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
     ) -> Step {
         if !self.is_open(now_secs()) {
@@ -395,25 +395,27 @@ impl Worker {
             return Ok(());
         };
         let d_b = batch_digest(&self.eid, &batch.digests);
-        let batch = Arc::new(batch);
-        self.inflight = Some(InFlight {
-            batch_no: n,
-            prev_head,
-            d_b,
-            k,
-            batch: batch.clone(),
-            acks: BTreeMap::new(),
-            deadline: Instant::now() + self.app.config.timeouts.ack_timeout,
-        });
+        // The offer owns the packages while it is encoded; they move back without a copy.
         let offer = HubToWarden::CustodyOffer {
             election_id: self.eid,
             batch_no: n,
             prev_head,
             d_b,
-            packages: batch.packages.clone(),
+            packages: std::mem::take(&mut batch.packages),
         };
         self.push_committee(&offer);
-        drop(offer);
+        if let HubToWarden::CustodyOffer { packages, .. } = offer {
+            batch.packages = packages;
+        }
+        self.inflight = Some(InFlight {
+            batch_no: n,
+            prev_head,
+            d_b,
+            k,
+            batch: Arc::new(batch),
+            acks: BTreeMap::new(),
+            deadline: Instant::now() + self.app.config.timeouts.ack_timeout,
+        });
         crash_point!(self, AfterCustodyOffer);
 
         match self.await_quorum().await? {

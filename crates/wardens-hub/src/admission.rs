@@ -10,6 +10,10 @@ use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::AdmissionError;
 use wardens_protocol::{Digest, VoterId};
 
+/// Upper bound on admission worker threads, and the smallest envelope count worth a thread.
+const MAX_ADMIT_THREADS: usize = 8;
+const MIN_CHUNK: usize = 8;
+
 /// The election's census as a lookup set.
 #[derive(Clone, Debug, Default)]
 pub struct CensusSet(HashSet<VoterId>);
@@ -53,6 +57,19 @@ pub fn admit(
     validator: &dyn BallotValidator,
     envelopes: &[BallotEnvelope],
 ) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
+    admit_owned(params, census, validator, envelopes.to_vec())
+}
+
+/// Same as [`admit`], moving each package into the result instead of copying it. The pure
+/// per-envelope checks run on up to [`MAX_ADMIT_THREADS`] threads; duplicate detection stays
+/// sequential so the outcome is independent of the thread count.
+pub fn admit_owned(
+    params: &ElectionParams,
+    census: &CensusSet,
+    validator: &dyn BallotValidator,
+    envelopes: Vec<BallotEnvelope>,
+) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
+    let checked = check_all(params, census, validator, &envelopes);
     let mut errors = Vec::new();
     let mut batch = AdmittedBatch {
         packages: Vec::with_capacity(envelopes.len()),
@@ -62,9 +79,9 @@ pub fn admit(
     };
     let mut seen_digests = HashSet::new();
     let mut seen_nonces = HashSet::new();
-    for (pos, env) in envelopes.iter().enumerate() {
+    for (pos, (env, res)) in envelopes.into_iter().zip(checked).enumerate() {
         let pos = u32::try_from(pos).unwrap_or(u32::MAX);
-        match check_one(params, census, validator, env) {
+        match res {
             Err(e) => errors.push((pos, e)),
             Ok((digest, vid, nonce)) => {
                 if !seen_digests.insert(digest) {
@@ -72,7 +89,7 @@ pub fn admit(
                 } else if !seen_nonces.insert((vid, nonce)) {
                     errors.push((pos, AdmissionError::ReusedNonce));
                 } else {
-                    batch.packages.push(env.package.clone());
+                    batch.packages.push(env.package);
                     batch.digests.push(digest);
                     batch.voter_ids.push(vid);
                     batch.nonces.push(nonce);
@@ -87,12 +104,51 @@ pub fn admit(
     }
 }
 
+type Checked = Result<(Digest, VoterId, [u8; 32]), AdmissionError>;
+
+/// `check_one` for every envelope, in input order, split over scoped threads.
+fn check_all(
+    params: &ElectionParams,
+    census: &CensusSet,
+    validator: &dyn BallotValidator,
+    envelopes: &[BallotEnvelope],
+) -> Vec<Checked> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_ADMIT_THREADS)
+        .min(envelopes.len().div_ceil(MIN_CHUNK))
+        .max(1);
+    if threads == 1 {
+        return envelopes
+            .iter()
+            .map(|e| check_one(params, census, validator, e))
+            .collect();
+    }
+    let chunk = envelopes.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = envelopes
+            .chunks(chunk)
+            .map(|part| {
+                s.spawn(move || {
+                    part.iter()
+                        .map(|e| check_one(params, census, validator, e))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    })
+}
+
 fn check_one(
     params: &ElectionParams,
     census: &CensusSet,
     validator: &dyn BallotValidator,
     env: &BallotEnvelope,
-) -> Result<(Digest, VoterId, [u8; 32]), AdmissionError> {
+) -> Checked {
     let package = parse_package(params, &env.package).map_err(|e| match e {
         PackageError::WrongElection => AdmissionError::WrongElection,
         _ => AdmissionError::Malformed,
