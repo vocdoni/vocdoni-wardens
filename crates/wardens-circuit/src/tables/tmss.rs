@@ -1,49 +1,60 @@
-//! T_tmss (STATEMENT.md §R-SHA, §R-MASK, §R-COM, §R-CRED): one row per BLAKE3 compression of
-//! `ballot::blake3_ref::schedule`, in its order. A preprocessed schedule fixes each row's hash,
-//! counter, length, flags and chaining rule (F11); the compressions come from T_blake3 over the
-//! `blake3` bus. Row 0 takes the lanes and weight from T_ballot over `ballot_out` and sends the
-//! public voter_id words and the weight to T_sponge over `cred`.
+//! T_tmss (STATEMENT.md §R-SHA, §R-MASK, §R-COM, §R-CRED): rows `2(i−1)`, `2(i−1)+1` hold warden
+//! `i`'s mask and commitment permutations, received from T_keccak under verifier-fixed tags. Row 0
+//! takes the lanes and weight from T_ballot and sends voter_id and the weight to T_sponge (`cred`).
 
-use core::ops::Range;
-
-use ballot::blake3_ref::{HashKind, SHARE_COMMIT_CONTEXT, Scheduled, context_key, schedule};
-use ballot::public::{PV_E, PV_EID, PV_NONCE, PV_VOTER_ID, num_public_values, pv_h};
+use ballot::keccak_ref::RATE_SHAKE256;
+use ballot::public::{PV_CTX, PV_E, PV_VOTER_ID, num_public_values, pv_h};
+use ballot::shake_ref::{RATE_LANES, ShakeKind, ShakePerm, shake_schedule};
 use p3_air::{AirBuilder, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
-use wardens_crypto::hash::MASK_LABEL;
 use wardens_crypto::{Fp, P, eval_poly};
-use wardens_protocol::package::PackageWitness;
+use wardens_protocol::package::{Package, PackageWitness};
 use wardens_protocol::params::MAX_NU;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::blind::RING_MAIN;
-use crate::bus::{BALLOT_OUT_BUS, BLAKE3_BUS, CRED_BUS, TAG_BALLOT, TAG_CRED};
+use crate::bus::{BALLOT_OUT_BUS, CRED_BUS, KECCAK_BUS, TAG_BALLOT, TAG_CRED, TAG_KECCAK};
 use crate::config::{MIN_TABLE_HEIGHT, Val};
 use crate::groups;
+use crate::tables::sponge::SPONGE_PERMS;
 
 pub const TMSS_CARRY: &str = "TMSS-CARRY";
-pub const TMSS_BITS: &str = "TMSS-BITS";
 pub const TMSS_BALLOT: &str = "TMSS-BALLOT";
+pub const KEC_RECV: &str = "KEC-RECV";
+pub const TMSS_BLK: &str = "TMSS-BLK";
+pub const TMSS_KEY: &str = "TMSS-KEY";
 pub const SHA_EVAL: &str = "SHA-EVAL";
-pub const COM_CANON: &str = "COM-CANON";
-pub const B3_RECV: &str = "B3-RECV";
-pub const B3_CV: &str = "B3-CV";
-pub const B3_MSG: &str = "B3-MSG";
 pub const MASK_E: &str = "MASK-E";
+pub const COM_CANON: &str = "COM-CANON";
 pub const COM_H: &str = "COM-H";
 pub const TMSS_CRED: &str = "TMSS-CRED";
 
 pub const TMSS_HEIGHT: usize = MIN_TABLE_HEIGHT;
 /// The ballot policy has at most 8 fields, hence at most 8 lanes.
 pub const MAX_LANES: u8 = 8;
-/// Kind columns: MB0, MO0, MO1, CB0..CB3.
-pub const KINDS: usize = 7;
-const SHARE_BITS: usize = 64;
-const KEY_BITS: usize = 256;
+/// 16-bit limbs of the 17 rate lanes of a permutation input.
+pub const IN_LIMBS: usize = 4 * RATE_LANES;
+/// 16-bit limbs of all 25 output lanes.
+pub const OUT_LIMBS: usize = 100;
+/// Keccak lanes of a permutation.
+const LANES: usize = 25;
+/// First limb of the shares (byte 68).
+const SHARE_LIMB: usize = 34;
 /// `2^32 − 1`, the high half of the only non-canonical 64-bit encodings (`s + p`).
 const HI_MAX: u64 = u32::MAX as u64;
+
+const _: () = assert!(IN_LIMBS == 68 && 2 * RATE_SHAKE256 == 4 * IN_LIMBS);
+
+/// Keccak permutation index of warden `i`'s mask or commitment (§Keccak permutation map).
+pub const fn tmss_perm(warden: u8, kind: ShakeKind) -> usize {
+    let commit = match kind {
+        ShakeKind::Mask => 0,
+        ShakeKind::Commit => 1,
+    };
+    SPONGE_PERMS + 2 * (warden as usize).saturating_sub(1) + commit
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TmssError {
@@ -51,69 +62,47 @@ pub enum TmssError {
     Policy,
     #[error("witness dimensions do not match the statement")]
     Shape,
-    #[error("compression schedule does not match the statement")]
+    #[error("permutation schedule does not match the statement")]
     Schedule,
 }
 
-/// Column of kind `k`, `None` for kinds outside the F11 schedule.
-fn kind_col(k: HashKind) -> Option<usize> {
-    match k {
-        HashKind::MaskB0 => Some(0),
-        HashKind::MaskOut(t @ 0..2) => Some(1 + usize::from(t)),
-        HashKind::Com(b @ 0..4) => Some(3 + usize::from(b)),
-        _ => None,
-    }
-}
-
-/// The public part of a scheduled compression: what the preprocessed trace fixes.
+/// What fixes input limb `j` of a row (STATEMENT.md §R-SHA limb map); each limb has one rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RowShape {
-    warden: Option<u8>,
-    kind: HashKind,
-    counter: u64,
-    block_len: u32,
-    flags: u32,
+pub(crate) enum Limb {
+    /// A constant (`TMSS-BLK`).
+    Const(u16),
+    /// `kind + 256·i`, the preprocessed `hdr1` (`TMSS-BLK`).
+    Hdr,
+    /// Limb `t` (0 low, 1 high) of ctx word `w`, against `pv[PV_CTX + w]` (`TMSS-BLK`).
+    Ctx(usize, usize),
+    /// Limb `q` of `K_i`, equal on both rows of a warden (`TMSS-KEY`).
+    Key(usize),
+    /// Limb `t` of share `l` (`SHA-EVAL`, `COM-CANON`, read by `MASK-E`).
+    Share(usize, usize),
 }
 
-impl RowShape {
-    fn of(s: &Scheduled) -> Self {
-        Self {
-            warden: s.warden,
-            kind: s.kind,
-            counter: s.c.counter,
-            block_len: s.c.block_len,
-            flags: s.c.flags,
-        }
-    }
-
-    /// Whether `next`'s cv is this row's `out[0..8]`.
-    fn chains_to(&self, next: &Self) -> bool {
-        use HashKind::*;
-        self.warden == next.warden
-            && match (self.kind, next.kind) {
-                (MaskB0, MaskOut(0)) => true,
-                (Com(a), Com(b)) => b == a + 1,
-                _ => false,
-            }
-    }
-
-    /// Whether `next` reruns this row's compression with another counter (XOF block).
-    fn same_cv_as(&self, next: &Self) -> bool {
-        matches!((self.kind, next.kind), (HashKind::MaskOut(a), HashKind::MaskOut(b)) if b == a + 1)
-            && self.warden == next.warden
+/// The rule of input limb `j` of a `kind` row: `H(kind, i) || K_i || ctx || shares || 0x1F … 0x80`.
+pub(crate) fn limb_rule(kind: ShakeKind, j: usize, lanes: usize) -> Limb {
+    let pad = SHARE_LIMB + 4 * if kind == ShakeKind::Commit { lanes } else { 0 };
+    match j {
+        0 => Limb::Const(0x0176),
+        1 => Limb::Hdr,
+        2..18 => Limb::Key(j - 2),
+        18..SHARE_LIMB => Limb::Ctx((j - 18) / 2, (j - 18) % 2),
+        _ if j < pad => Limb::Share((j - SHARE_LIMB) / 4, (j - SHARE_LIMB) % 4),
+        _ if j == pad => Limb::Const(0x001F),
+        _ if j == IN_LIMBS - 1 => Limb::Const(0x8000),
+        _ => Limb::Const(0),
     }
 }
 
-/// Main column offsets of T_tmss; `a`, `sb` are row-major (`[l][k]`).
+/// Main column offsets of T_tmss; `a` is row-major (`[l][k]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TmssLayout {
-    pub cv: usize,
-    pub blk: usize,
+    pub inp: usize,
     pub out: usize,
     pub weight: usize,
     pub a: usize,
-    pub kb: usize,
-    pub sb: usize,
     pub cinv: usize,
     pub width: usize,
     theta: usize,
@@ -123,31 +112,18 @@ impl TmssLayout {
     pub fn a(&self, l: usize, k: usize) -> usize {
         self.a + l * self.theta + k
     }
-
-    pub fn sb(&self, l: usize, k: usize) -> usize {
-        self.sb + l * SHARE_BITS + k
-    }
 }
 
 /// Preprocessed column offsets of T_tmss.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TmssPreLayout {
     pub hash_row: usize,
-    pub kind: usize,
-    pub com_last: usize,
+    pub mrow: usize,
+    pub crow: usize,
     pub wsel: usize,
-    pub index: usize,
+    pub hdr1: usize,
+    pub tag0: usize,
     pub ipow: usize,
-    pub ctr_lo: usize,
-    pub ctr_hi: usize,
-    pub len: usize,
-    pub flags: usize,
-    pub cv_key: usize,
-    pub cv_const: usize,
-    pub cvc: usize,
-    pub chain_next: usize,
-    pub same_cv_next: usize,
-    pub same_warden_next: usize,
     pub ballot_row: usize,
     pub width: usize,
 }
@@ -167,9 +143,6 @@ pub struct TmssAir {
     nu: u8,
     theta: u8,
     lanes: u8,
-    /// Derive-key context key of `share_commit`.
-    com_key: [u32; 8],
-    rows: Vec<RowShape>,
 }
 
 impl TmssAir {
@@ -177,37 +150,11 @@ impl TmssAir {
         if !(1..=MAX_NU).contains(&nu)
             || !(1..=nu).contains(&theta)
             || !(1..=MAX_LANES).contains(&lanes)
+            || 2 * usize::from(nu) > TMSS_HEIGHT
         {
             return Err(TmssError::Policy);
         }
-        // The shape of the schedule does not depend on the data it hashes.
-        let n = usize::from(nu);
-        let zero = vec![vec![0u64; usize::from(lanes)]; n];
-        let sched = schedule(&[0; 32], &[0; 32], &[0; 32], &vec![[0; 32]; n], &zero);
-        let air = Self {
-            nu,
-            theta,
-            lanes,
-            com_key: context_key(SHARE_COMMIT_CONTEXT),
-            rows: sched.iter().map(RowShape::of).collect(),
-        };
-        if air.rows.len() > TMSS_HEIGHT || air.rows.iter().any(|r| kind_col(r.kind).is_none()) {
-            return Err(TmssError::Policy);
-        }
-        // Every hash row has exactly one cv rule.
-        for r in 0..air.rows.len() {
-            let [cv_key, cv_const, ..] = air.cv_rules(r);
-            let prev = r.checked_sub(1).map_or([false; 4], |q| air.cv_rules(q));
-            if [cv_key, cv_const, prev[2], prev[3]]
-                .iter()
-                .filter(|&&x| x)
-                .count()
-                != 1
-            {
-                return Err(TmssError::Schedule);
-            }
-        }
-        Ok(air)
+        Ok(Self { nu, theta, lanes })
     }
 
     pub fn nu(&self) -> u8 {
@@ -222,27 +169,35 @@ impl TmssAir {
         self.lanes
     }
 
-    /// Number of scheduled compressions: the `used` rows of T_blake3.
-    pub fn hash_rows(&self) -> usize {
-        self.rows.len()
+    /// Keccak permutations T_tmss receives: `2ν`, from index `SPONGE_PERMS` on.
+    pub fn perms(&self) -> usize {
+        2 * usize::from(self.nu)
     }
 
-    /// `8 + 96 + ν·L + 8ν`.
+    /// `112 + ν·L + 8ν`.
     pub fn num_public_values(&self) -> usize {
         num_public_values(usize::from(self.nu), usize::from(self.lanes))
+    }
+
+    /// Warden and kind of row `r`, `None` on unused rows.
+    pub fn row(&self, r: usize) -> Option<(u8, ShakeKind)> {
+        let warden = u8::try_from(r / 2 + 1).ok()?;
+        let kind = if r.is_multiple_of(2) {
+            ShakeKind::Mask
+        } else {
+            ShakeKind::Commit
+        };
+        (r < self.perms()).then_some((warden, kind))
     }
 
     pub fn layout(&self) -> TmssLayout {
         let (l, theta) = (usize::from(self.lanes), usize::from(self.theta));
         let mut take = allocator();
         TmssLayout {
-            cv: take(8),
-            blk: take(16),
-            out: take(16),
+            inp: take(IN_LIMBS),
+            out: take(OUT_LIMBS),
             weight: take(1),
             a: take(l * theta),
-            kb: take(KEY_BITS),
-            sb: take(l * SHARE_BITS),
             cinv: take(l),
             width: take(0),
             theta,
@@ -253,88 +208,37 @@ impl TmssAir {
         let mut take = allocator();
         TmssPreLayout {
             hash_row: take(1),
-            kind: take(KINDS),
-            com_last: take(1),
+            mrow: take(1),
+            crow: take(1),
             wsel: take(usize::from(self.nu)),
-            index: take(1),
+            hdr1: take(1),
+            tag0: take(1),
             ipow: take(usize::from(self.theta)),
-            ctr_lo: take(1),
-            ctr_hi: take(1),
-            len: take(1),
-            flags: take(1),
-            cv_key: take(1),
-            cv_const: take(1),
-            cvc: take(8),
-            chain_next: take(1),
-            same_cv_next: take(1),
-            same_warden_next: take(1),
             ballot_row: take(1),
             width: take(0),
         }
     }
 
-    /// `[cv_key, cv_const, chain_next, same_cv_next]` of row `r`.
-    fn cv_rules(&self, r: usize) -> [bool; 4] {
-        let Some(row) = self.rows.get(r) else {
-            return [false; 4];
-        };
-        let next = self.rows.get(r + 1);
-        [
-            row.kind == HashKind::MaskB0,
-            row.kind == HashKind::Com(0),
-            next.is_some_and(|n| row.chains_to(n)),
-            next.is_some_and(|n| row.same_cv_as(n)),
-        ]
-    }
-
-    fn com_last(&self) -> HashKind {
-        let blocks = ballot::blake3_ref::ncom_blocks(usize::from(self.lanes));
-        HashKind::Com(u8::try_from(blocks.saturating_sub(1)).unwrap_or(u8::MAX))
-    }
-
     pub(crate) fn preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {
         let p = self.pre_layout();
         let mut m = RowMajorMatrix::new(F::zero_vec(TMSS_HEIGHT * p.width), p.width);
-        let com_last = self.com_last();
         for (r, row) in m.values.chunks_exact_mut(p.width).enumerate() {
             row[p.ballot_row] = F::from_bool(r == 0);
-            let Some(s) = self.rows.get(r) else {
+            let Some((i, kind)) = self.row(r) else {
                 continue;
             };
-            let [cv_key, cv_const, chain_next, same_cv_next] = self.cv_rules(r);
             row[p.hash_row] = F::ONE;
-            if let Some(k) = kind_col(s.kind) {
-                row[p.kind + k] = F::ONE;
-            }
-            row[p.com_last] = F::from_bool(s.kind == com_last);
-            if let Some(i) = s.warden {
-                row[p.wsel + usize::from(i) - 1] = F::ONE;
-                row[p.index] = F::from_u8(i);
+            row[p.mrow] = F::from_bool(kind == ShakeKind::Mask);
+            row[p.crow] = F::from_bool(kind == ShakeKind::Commit);
+            row[p.wsel + usize::from(i) - 1] = F::ONE;
+            row[p.hdr1] = F::from_u32(u32::from(kind.byte()) + 256 * u32::from(i));
+            row[p.tag0] = F::from_usize(TAG_KECCAK as usize + 64 * tmss_perm(i, kind));
+            if kind == ShakeKind::Commit {
                 let x = Fp::from(i);
                 for k in 0..usize::from(self.theta) {
                     row[p.ipow + k] = F::from_u64(x.pow(k as u64).value());
                 }
             }
-            row[p.ctr_lo] = F::from_u32(s.counter as u32);
-            row[p.ctr_hi] = F::from_u32((s.counter >> 32) as u32);
-            row[p.len] = F::from_u32(s.block_len);
-            row[p.flags] = F::from_u32(s.flags);
-            row[p.cv_key] = F::from_bool(cv_key);
-            row[p.cv_const] = F::from_bool(cv_const);
-            let key = (s.kind == HashKind::Com(0)).then_some(self.com_key);
-            for (cell, w) in row[p.cvc..p.cvc + 8]
-                .iter_mut()
-                .zip(key.unwrap_or_default())
-            {
-                *cell = F::from_u32(w);
-            }
-            row[p.chain_next] = F::from_bool(chain_next);
-            row[p.same_cv_next] = F::from_bool(same_cv_next);
-            let same_warden = self
-                .rows
-                .get(r + 1)
-                .is_some_and(|n| s.warden.is_some() && n.warden == s.warden);
-            row[p.same_warden_next] = F::from_bool(same_warden);
         }
         m
     }
@@ -362,28 +266,17 @@ impl TmssAir {
             usize::from(self.theta),
         );
         let k = |x: u64| AB::Expr::from_u64(x);
-        // Σ_i bits[i]·2^i over at most 64 bits, each `2^i < p`.
-        let bits = |cols: Range<usize>| -> AB::Expr {
-            cols.enumerate()
-                .map(|(i, c)| local[c].into() * k(1u64 << i))
-                .sum()
+        // Σ_t row[at + t]·2^(16t) over at most 4 limbs, so every constant is below p.
+        let limbs = |row: &[AB::Var], at: usize, n: usize| -> AB::Expr {
+            (0..n).map(|t| row[at + t].into() * k(1 << (16 * t))).sum()
         };
-        let share = |lane: usize| bits(l.sb(lane, 0)..l.sb(lane, SHARE_BITS));
+        let share = |row: &[AB::Var], lane: usize| limbs(row, l.inp + SHARE_LIMB + 4 * lane, 4);
         let weight: AB::Expr = local[l.weight].into();
 
         if groups::on(TMSS_CARRY) {
             let mut t = b.when_transition();
             for c in (l.a..l.a + lanes * theta).chain([l.weight]) {
                 t.assert_eq(next[c], local[c]);
-            }
-            let mut s = b.when(pre[p.same_warden_next]);
-            for c in l.kb..l.cinv {
-                s.assert_eq(next[c], local[c]);
-            }
-        }
-        if groups::on(TMSS_BITS) {
-            for &x in &local[l.kb..l.cinv] {
-                b.assert_bool(x);
             }
         }
         if groups::on(TMSS_BALLOT) {
@@ -397,103 +290,107 @@ impl TmssAir {
                 -Count::bounded(pre[p.ballot_row].into(), 1),
             );
         }
+        // All 50 lane tuples of the row's permutation; the capacity input is the constant 0.
+        if groups::on(KEC_RECV) {
+            for lane in 0..LANES {
+                let tag = |io: usize| -> AB::Expr {
+                    pre[p.tag0].into() + AB::Expr::from_usize(2 * lane + io)
+                };
+                let input: Vec<AB::Expr> = (0..4)
+                    .map(|t| {
+                        if lane < RATE_LANES {
+                            local[l.inp + 4 * lane + t].into()
+                        } else {
+                            AB::Expr::ZERO
+                        }
+                    })
+                    .collect();
+                let output = (0..4).map(|t| local[l.out + 4 * lane + t].into());
+                for fields in [
+                    core::iter::once(tag(0)).chain(input).collect::<Vec<_>>(),
+                    core::iter::once(tag(1)).chain(output).collect(),
+                ] {
+                    let count = -Count::bounded(pre[p.hash_row].into(), 1);
+                    b.push_interaction(KECCAK_BUS, fields, count);
+                }
+            }
+        }
+        if groups::on(TMSS_BLK) {
+            let zero = |rule: Limb, j: usize| -> Option<AB::Expr> {
+                let x: AB::Expr = local[l.inp + j].into();
+                match rule {
+                    Limb::Const(c) => Some(x - k(c.into())),
+                    Limb::Hdr => Some(x - pre[p.hdr1].into()),
+                    Limb::Ctx(w, 0) => Some(limbs(&local, l.inp + j, 2) - pv[PV_CTX + w].into()),
+                    _ => None,
+                }
+            };
+            for j in 0..IN_LIMBS {
+                let m = limb_rule(ShakeKind::Mask, j, lanes);
+                let c = limb_rule(ShakeKind::Commit, j, lanes);
+                let gated = if m == c {
+                    vec![(p.hash_row, m)]
+                } else {
+                    vec![(p.mrow, m), (p.crow, c)]
+                };
+                for (sel, rule) in gated {
+                    if let Some(z) = zero(rule, j) {
+                        b.when(pre[sel]).assert_zero(z);
+                    }
+                }
+            }
+        }
+        // The mask row is followed by the commitment row of the same warden.
+        if groups::on(TMSS_KEY) {
+            let mut g = b.when(pre[p.mrow]);
+            for j in 0..IN_LIMBS {
+                if matches!(limb_rule(ShakeKind::Mask, j, lanes), Limb::Key(_)) {
+                    g.assert_eq(next[l.inp + j], local[l.inp + j]);
+                }
+            }
+        }
         if groups::on(SHA_EVAL) {
-            let mut g = b.when(pre[p.kind]);
+            let mut g = b.when(pre[p.crow]);
             for lane in 0..lanes {
                 let eval: AB::Expr = (0..theta)
                     .map(|j| local[l.a(lane, j)].into() * pre[p.ipow + j].into())
                     .sum();
-                g.assert_eq(share(lane), eval);
+                g.assert_eq(share(&local, lane), eval);
             }
         }
-        // Ungated (F11): degree 3 already, so it holds on every row, padding included.
+        // `e = s + mask`: the shares are on the next (commitment) row; output lanes 2l, 2l+1
+        // are a u128, reduced mod p by the constants `2^(16k) mod p`.
+        if groups::on(MASK_E) {
+            let mut g = b.when(pre[p.mrow]);
+            for lane in 0..lanes {
+                let public: AB::Expr = (0..nu)
+                    .map(|i| pre[p.wsel + i].into() * pv[PV_E + i * lanes + lane].into())
+                    .sum();
+                let mask: AB::Expr = (0..8)
+                    .map(|q| local[l.out + 8 * lane + q].into() * k(pow2(16 * q)))
+                    .sum();
+                g.assert_eq(public, share(&next, lane) + mask);
+            }
+        }
+        // Ungated: gating would make it degree 4. Mask and unused rows have `hi ≠ 2^32 − 1`.
         if groups::on(COM_CANON) {
             for lane in 0..lanes {
-                let hi = bits(l.sb(lane, 32)..l.sb(lane, SHARE_BITS));
-                let lo = bits(l.sb(lane, 0)..l.sb(lane, 32));
+                let at = l.inp + SHARE_LIMB + 4 * lane;
+                let (lo, hi) = (limbs(&local, at, 2), limbs(&local, at + 2, 2));
                 let d = hi - k(HI_MAX);
                 let z = AB::Expr::ONE - d.clone() * local[l.cinv + lane].into();
                 b.assert_zero(d * z.clone());
                 b.assert_zero(z * lo);
             }
         }
-        if groups::on(B3_RECV) {
-            let fields: Vec<AB::Expr> = (l.cv..l.out)
-                .map(|c| local[c].into())
-                .chain([p.ctr_lo, p.ctr_hi, p.len, p.flags].map(|c| pre[c].into()))
-                .chain((l.out..l.out + 16).map(|c| local[c].into()))
-                .collect();
-            b.push_interaction(
-                BLAKE3_BUS,
-                fields,
-                -Count::bounded(pre[p.hash_row].into(), 1),
-            );
-        }
-        if groups::on(B3_CV) {
-            let mut g = b.when(pre[p.cv_key]);
-            for w in 0..8 {
-                g.assert_eq(local[l.cv + w], bits(l.kb + 32 * w..l.kb + 32 * (w + 1)));
-            }
-            let mut g = b.when(pre[p.cv_const]);
-            for w in 0..8 {
-                g.assert_eq(local[l.cv + w], pre[p.cvc + w]);
-            }
-            let mut g = b.when(pre[p.chain_next]);
-            for w in 0..8 {
-                g.assert_eq(next[l.cv + w], local[l.out + w]);
-            }
-            let mut g = b.when(pre[p.same_cv_next]);
-            for w in 0..8 {
-                g.assert_eq(next[l.cv + w], local[l.cv + w]);
-            }
-        }
-        if groups::on(B3_MSG) {
-            let byte = |src: Src| -> AB::Expr {
-                match src {
-                    Src::Const(c) => k(c.into()),
-                    Src::Pub(i) => pv[i].into(),
-                    Src::Index => pre[p.index].into(),
-                    Src::Key(q) => bits(l.kb + 8 * q..l.kb + 8 * q + 8),
-                    Src::Share(lane, q) => bits(l.sb(lane, 8 * q)..l.sb(lane, 8 * q + 8)),
-                }
-            };
-            for kind in self.kinds() {
-                let Some(col) = kind_col(kind) else { continue };
-                let mut g = b.when(pre[p.kind + col]);
-                for w in 0..16 {
-                    let want: AB::Expr = (message_word(kind, w, lanes).into_iter().enumerate())
-                        .map(|(t, s)| byte(s) * k(1 << (8 * t)))
-                        .sum();
-                    g.assert_eq(local[l.blk + w], want);
-                }
-            }
-        }
-        if groups::on(MASK_E) {
-            for t in 0..lanes.div_ceil(4) {
-                let mut g = b.when(pre[p.kind + 1 + t]);
-                for q in 0..4 {
-                    let lane = 4 * t + q;
-                    if lane >= lanes {
-                        break;
-                    }
-                    let public: AB::Expr = (0..nu)
-                        .map(|i| pre[p.wsel + i].into() * pv[PV_E + i * lanes + lane].into())
-                        .sum();
-                    let mask: AB::Expr = (0..4)
-                        .map(|r| local[l.out + 4 * q + r].into() * k(pow2(32 * r)))
-                        .sum();
-                    g.assert_eq(public, share(lane) + mask);
-                }
-            }
-        }
         if groups::on(COM_H) {
             let h0 = pv_h(nu, lanes);
-            let mut g = b.when(pre[p.com_last]);
+            let mut g = b.when(pre[p.crow]);
             for w in 0..8 {
                 let public: AB::Expr = (0..nu)
                     .map(|i| pre[p.wsel + i].into() * pv[h0 + 8 * i + w].into())
                     .sum();
-                g.assert_eq(local[l.out + w], public);
+                g.assert_eq(limbs(&local, l.out + 2 * w, 2), public);
             }
         }
         // Row 0 only: the public voter_id words and the weight T_ballot range-checked.
@@ -510,17 +407,6 @@ impl TmssAir {
             b.push_interaction(CRED_BUS, [tag, weight], send());
         }
     }
-
-    /// Kinds present in this statement's schedule, in column order.
-    fn kinds(&self) -> Vec<HashKind> {
-        let mut ks: Vec<HashKind> = Vec::new();
-        for r in &self.rows {
-            if !ks.contains(&r.kind) {
-                ks.push(r.kind);
-            }
-        }
-        ks
-    }
 }
 
 /// `2^k mod p` for `k < 128`.
@@ -528,56 +414,11 @@ fn pow2(k: usize) -> u64 {
     ((1u128 << k) % u128::from(P)) as u64
 }
 
-/// Where a message byte comes from (§Shared design message layouts).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Src {
-    Const(u8),
-    /// Public value index (eid, voter_id or nonce byte).
-    Pub(usize),
-    /// The warden index `i`, preprocessed.
-    Index,
-    /// Byte `q` of `K_i`.
-    Key(usize),
-    /// Byte `q` of `s_{i,l}` (LE).
-    Share(usize, usize),
-}
-
-/// `MASK_LABEL (23) || eid || voter_id || nonce || i`, zero-padded.
-fn mask_byte(p: usize) -> Src {
-    match p {
-        0..23 => Src::Const(MASK_LABEL.get(p).copied().unwrap_or(0)),
-        23..55 => Src::Pub(PV_EID + p - 23),
-        55..87 => Src::Pub(PV_VOTER_ID + p - 55),
-        87..119 => Src::Pub(PV_NONCE + p - 87),
-        119 => Src::Index,
-        _ => Src::Const(0),
-    }
-}
-
-/// `eid || voter_id || nonce || i || s_1..s_L (LE) || K_i`, zero-padded.
-fn com_byte(p: usize, lanes: usize) -> Src {
-    let s_end = 97 + 8 * lanes;
-    match p {
-        0..32 => Src::Pub(PV_EID + p),
-        32..64 => Src::Pub(PV_VOTER_ID + p - 32),
-        64..96 => Src::Pub(PV_NONCE + p - 64),
-        96 => Src::Index,
-        _ if p < s_end => Src::Share((p - 97) / 8, (p - 97) % 8),
-        _ if p < s_end + 32 => Src::Key(p - s_end),
-        _ => Src::Const(0),
-    }
-}
-
-/// Sources of the 4 bytes of block word `w` of a compression of kind `kind`.
-fn message_word(kind: HashKind, w: usize, lanes: usize) -> [Src; 4] {
-    let bytes = |base: usize, f: &dyn Fn(usize) -> Src| -> [Src; 4] {
-        core::array::from_fn(|t| f(base + 4 * w + t))
-    };
-    match kind {
-        HashKind::MaskB0 => bytes(0, &mask_byte),
-        HashKind::MaskOut(_) => bytes(64, &mask_byte),
-        HashKind::Com(b) => bytes(64 * usize::from(b), &|p| com_byte(p, lanes)),
-    }
+/// 16-bit limb `j` of a Keccak state, lanes little-endian.
+fn state_limb(state: &[u64; 25], j: usize) -> u64 {
+    state
+        .get(j / 4)
+        .map_or(0, |x| (x >> (16 * (j % 4))) & 0xFFFF)
 }
 
 /// The secret inputs of T_tmss. `shares[i−1][l]` is the u64 whose LE bytes are hashed (the
@@ -610,7 +451,6 @@ impl TmssWitness {
         }
     }
 
-    /// R-T8-1: `schedule` truncates silently, so dimensions are checked first.
     fn check(&self, air: &TmssAir) -> Result<(), TmssError> {
         let (nu, l, theta) = (
             usize::from(air.nu),
@@ -626,26 +466,29 @@ impl TmssWitness {
     }
 }
 
-/// The compressions of the statement in T_tmss row order, after checking the witness shape.
+/// The permutations of the statement in T_tmss row order, after checking the witness shape;
+/// ctx comes from the package's public fields.
 pub fn tmss_schedule(
     air: &TmssAir,
-    eid: &[u8; 32],
-    voter_id: &[u8; 32],
-    nonce: &[u8; 32],
+    pkg: &Package,
     w: &TmssWitness,
-) -> Result<Vec<Scheduled>, TmssError> {
+) -> Result<Vec<ShakePerm>, TmssError> {
     w.check(air)?;
-    let sched = schedule(eid, voter_id, nonce, &w.keys, &w.shares);
+    let sched = shake_schedule(
+        &pkg.election_id,
+        &pkg.voter_id,
+        &pkg.nonce,
+        &w.keys,
+        &w.shares,
+    )
+    .map_err(|_| TmssError::Shape)?;
     check_schedule(air, &sched)?;
     Ok(sched)
 }
 
-fn check_schedule(air: &TmssAir, sched: &[Scheduled]) -> Result<(), TmssError> {
-    let same = sched.len() == air.rows.len()
-        && sched
-            .iter()
-            .zip(&air.rows)
-            .all(|(s, r)| RowShape::of(s) == *r);
+fn check_schedule(air: &TmssAir, sched: &[ShakePerm]) -> Result<(), TmssError> {
+    let same = sched.len() == air.perms()
+        && (sched.iter().enumerate()).all(|(r, s)| air.row(r) == Some((s.warden, s.kind)));
     same.then_some(()).ok_or(TmssError::Schedule)
 }
 
@@ -653,7 +496,7 @@ fn check_schedule(air: &TmssAir, sched: &[Scheduled]) -> Result<(), TmssError> {
 /// another shape; does not check that the witness opens the package (the prover does).
 pub fn tmss_trace(
     air: &TmssAir,
-    sched: &[Scheduled],
+    sched: &[ShakePerm],
     w: &TmssWitness,
 ) -> Result<RowMajorMatrix<Val>, TmssError> {
     w.check(air)?;
@@ -661,9 +504,8 @@ pub fn tmss_trace(
     Ok(fill(air, sched, w))
 }
 
-/// Trace of the given values without checks. Row `r` takes the key and shares of the warden
-/// the AIR schedules there, so a test can splice compressions of other inputs into a row.
-pub(crate) fn fill(air: &TmssAir, sched: &[Scheduled], w: &TmssWitness) -> RowMajorMatrix<Val> {
+/// Trace of the given values without checks: row `r` holds the limbs of `sched[r]`.
+pub(crate) fn fill(air: &TmssAir, sched: &[ShakePerm], w: &TmssWitness) -> RowMajorMatrix<Val> {
     let l = air.layout();
     let width = l.width + RING_MAIN;
     let mut trace = RowMajorMatrix::new(Val::zero_vec(TMSS_HEIGHT * width), width);
@@ -675,47 +517,23 @@ pub(crate) fn fill(air: &TmssAir, sched: &[Scheduled], w: &TmssWitness) -> RowMa
                 row[l.a(lane, j)] = Val::from_u64(x);
             }
         }
-        let warden = air.rows.get(r).and_then(|s| s.warden);
-        let at = warden.map(|i| usize::from(i) - 1);
-        if let Some(key) = at.and_then(|i| w.keys.get(i)) {
-            for (q, byte) in key.iter().enumerate() {
-                write_bits(&mut row[l.kb + 8 * q..l.kb + 8 * q + 8], u64::from(*byte));
+        if let Some(s) = sched.get(r) {
+            for j in 0..IN_LIMBS {
+                row[l.inp + j] = Val::from_u64(state_limb(&s.input, j));
             }
-        }
-        if let Some(shares) = at.and_then(|i| w.shares.get(i)) {
-            for (lane, &s) in shares.iter().enumerate().take(lanes) {
-                write_bits(&mut row[l.sb(lane, 0)..l.sb(lane, SHARE_BITS)], s);
+            for j in 0..OUT_LIMBS {
+                row[l.out + j] = Val::from_u64(state_limb(&s.output, j));
             }
         }
         for lane in 0..lanes {
-            let hi = (32..SHARE_BITS)
-                .map(|k| row[l.sb(lane, k)] * Val::from_u64(1 << (k - 32)))
-                .sum::<Val>();
+            let at = l.inp + SHARE_LIMB + 4 * lane + 2;
+            let hi = row[at] + row[at + 1] * Val::from_u64(1 << 16);
             row[l.cinv + lane] = (hi - Val::from_u64(HI_MAX))
                 .try_inverse()
                 .unwrap_or(Val::ZERO);
         }
-        if let Some(s) = sched.get(r) {
-            let mut out = s.c.compress();
-            for (cell, &x) in row[l.cv..l.out]
-                .iter_mut()
-                .zip(s.c.cv.iter().chain(&s.c.block))
-            {
-                *cell = Val::from_u32(x);
-            }
-            for (cell, &x) in row[l.out..l.out + 16].iter_mut().zip(&out) {
-                *cell = Val::from_u32(x);
-            }
-            out.zeroize();
-        }
     }
     trace
-}
-
-fn write_bits(cells: &mut [Val], x: u64) {
-    for (i, cell) in cells.iter_mut().enumerate() {
-        *cell = Val::from_bool((x >> i) & 1 == 1);
-    }
 }
 
 /// Test-only `cred` receiver: preprocessed `sel` (row 0) and the 9 words T_sponge absorbs, i.e.
@@ -750,19 +568,15 @@ impl CredSink {
     }
 }
 
-/// Batch harness of the T_tmss and T_blake3 tests: Ballot + Tmss + Blake3 + CredSink, with
-/// a real package from the `ballot::testing` fixture.
+/// Batch harness of the T_tmss tests: Ballot + Tmss + Keccak (exporting only the T_tmss
+/// permutations) + CredSink, with a real package from the `ballot::testing` fixture.
 #[cfg(test)]
 pub(crate) mod testkit {
-    use core::borrow::BorrowMut;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use ballot::blake3_ref::Compression;
     use ballot::mode::BallotMode;
     use ballot::public::public_values;
     use ballot::testing::fixture;
-    use p3_air::utils::u32_to_bits_le;
-    use p3_blake3_air::{Blake3Cols, NUM_BLAKE3_COLS};
     use p3_field::PrimeField64;
     use p3_matrix::Matrix;
     use rand::SeedableRng;
@@ -774,7 +588,7 @@ pub(crate) mod testkit {
     use crate::groups::with_disabled;
     use crate::stark::{StarkError, prove, setup, verify};
     use crate::tables::ballot::{BallotAir, ballot_trace};
-    use crate::tables::blake3::{Blake3Table, blake3_trace, fill_blake3};
+    use crate::tables::keccak::{KeccakTable, fill_keccak};
     use crate::tables::sponge::cred_words;
     use crate::tables::{Table, fill_ring};
 
@@ -782,14 +596,12 @@ pub(crate) mod testkit {
         pub ballot: BallotAir,
         pub ballot_trace: RowMajorMatrix<Val>,
         pub air: TmssAir,
-        pub b3: Blake3Table,
-        pub eid: [u8; 32],
-        pub vid: [u8; 32],
-        pub nonce: [u8; 32],
+        pub kec: KeccakTable,
+        pub pkg: Package,
         pub wit: TmssWitness,
-        pub sched: Vec<Scheduled>,
+        pub sched: Vec<ShakePerm>,
         pub tmss: RowMajorMatrix<Val>,
-        pub blake3: RowMajorMatrix<Val>,
+        pub keccak: RowMajorMatrix<Val>,
         pub pv: Vec<u64>,
         /// What T_sponge absorbs from `cred`.
         pub cred: [u32; 9],
@@ -829,24 +641,24 @@ pub(crate) mod testkit {
         let (_, pkg, witness) = f.ballot(0, votes, WEIGHT, &mut StdRng::seed_from_u64(seed));
         let wit = TmssWitness::from_package(&witness, nu, WEIGHT);
         let air = TmssAir::new(nu, theta, lanes).unwrap();
-        let sched = tmss_schedule(&air, &pkg.election_id, &pkg.voter_id, &pkg.nonce, &wit).unwrap();
-        let b3 = Blake3Table::new(air.hash_rows()).unwrap();
+        let sched = tmss_schedule(&air, &pkg, &wit).unwrap();
+        let perms = SPONGE_PERMS + air.perms();
+        let kec = KeccakTable::exporting(perms, SPONGE_PERMS..perms).unwrap();
         let ballot = BallotAir::new(&f.policy).unwrap();
         let mut c = Case {
             ballot_trace: ballot_trace(&ballot, votes, WEIGHT).unwrap(),
             ballot,
             tmss: tmss_trace(&air, &sched, &wit).unwrap(),
-            blake3: blake3_trace(&b3, &sched).unwrap(),
+            keccak: RowMajorMatrix::new(vec![], 1),
             air,
-            b3,
-            eid: pkg.election_id,
-            vid: pkg.voter_id,
-            nonce: pkg.nonce,
+            kec,
             wit,
             sched,
             pv: public_values(&f.policy, &pkg).unwrap(),
             cred: cred_words(&pkg.voter_id, WEIGHT),
+            pkg,
         };
+        c.keccak = fill_keccak(&c.keccak_inputs(), c.kec.height());
         // The package's e and h are what the trace's constraints recompute.
         let public = c.pv.clone();
         c.recompute_pv();
@@ -859,16 +671,15 @@ pub(crate) mod testkit {
             usize::from(self.air.lanes)
         }
 
-        pub fn row_of(&self, warden: u8, kind: HashKind) -> usize {
-            (self.air.rows.iter())
-                .position(|r| r.warden == Some(warden) && r.kind == kind)
-                .expect("row in schedule")
+        pub fn row_of(&self, warden: u8, kind: ShakeKind) -> usize {
+            tmss_perm(warden, kind) - SPONGE_PERMS
         }
 
-        pub fn rows_of(&self, warden: Option<u8>) -> Vec<usize> {
-            (0..self.air.rows.len())
-                .filter(|&r| self.air.rows[r].warden == warden)
-                .collect()
+        /// T_keccak's inputs: zero states for the ML-DSA slots (not exported), then T_tmss's.
+        pub fn keccak_inputs(&self) -> Vec<[u64; 25]> {
+            let mut inputs = vec![[0u64; 25]; SPONGE_PERMS];
+            inputs.extend(self.sched.iter().map(|s| s.input));
+            inputs
         }
 
         /// The schedule of other inputs (same shape), for splicing rows into `sched`.
@@ -877,8 +688,15 @@ pub(crate) mod testkit {
             nonce: &[u8; 32],
             keys: &[[u8; 32]],
             shares: &[Vec<u64>],
-        ) -> Vec<Scheduled> {
-            schedule(&self.eid, &self.vid, nonce, keys, shares)
+        ) -> Vec<ShakePerm> {
+            shake_schedule(
+                &self.pkg.election_id,
+                &self.pkg.voter_id,
+                nonce,
+                keys,
+                shares,
+            )
+            .unwrap()
         }
 
         /// Shares `f_l(i)` of the witness coefficients.
@@ -895,17 +713,53 @@ pub(crate) mod testkit {
                 .collect()
         }
 
-        /// The attacker's statement for the current `nonce` and `wit`: schedule, traces, e, h.
+        /// The attacker's statement for `wit`: schedule, traces, e, h (pv ctx stays honest).
         pub fn reprove_inputs(&mut self) {
-            self.sched = self.schedule_of(&self.nonce, &self.wit.keys, &self.wit.shares);
+            self.sched = self.schedule_of(&self.pkg.nonce, &self.wit.keys, &self.wit.shares);
             self.rebuild();
             self.recompute_pv();
         }
 
-        /// Recomputes both traces from `sched` and `wit` (no shape checks).
+        /// Recomputes T_tmss and T_keccak from `sched` and `wit` (no shape checks).
         pub fn rebuild(&mut self) {
             self.tmss = fill(&self.air, &self.sched, &self.wit);
-            self.blake3 = fill_blake3(self.sched.iter().map(|s| &s.c));
+            self.keccak = fill_keccak(&self.keccak_inputs(), self.kec.height());
+        }
+
+        /// Row `r` permutes `input` in both tables, with e and h recomputed.
+        pub fn set_input(&mut self, r: usize, input: [u64; 25]) {
+            let mut output = input;
+            ballot::keccak_ref::keccak_f1600(&mut output);
+            let s = &self.sched[r];
+            self.sched[r] = ShakePerm {
+                warden: s.warden,
+                kind: s.kind,
+                input,
+                output,
+            };
+            self.rebuild();
+            self.recompute_pv();
+        }
+
+        /// Row `r` absorbs its rate block with `edit` applied.
+        pub fn edit_block(&mut self, r: usize, edit: impl FnOnce(&mut [u8; RATE_SHAKE256])) {
+            let mut input = self.sched[r].input;
+            let mut block = [0u8; RATE_SHAKE256];
+            for (dst, src) in block
+                .iter_mut()
+                .zip(input.iter().flat_map(|l| l.to_le_bytes()))
+            {
+                *dst = src;
+            }
+            edit(&mut block);
+            for (lane, bytes) in input.iter_mut().zip(block.as_chunks::<8>().0) {
+                *lane = u64::from_le_bytes(*bytes);
+            }
+            self.set_input(r, input);
+        }
+
+        pub fn get(&self, r: usize, c: usize) -> u64 {
+            self.tmss.values[r * self.tmss.width + c].as_canonical_u64()
         }
 
         pub fn tmss_row(&mut self, r: usize) -> &mut [Val] {
@@ -913,88 +767,57 @@ pub(crate) mod testkit {
             &mut self.tmss.values[r * w..(r + 1) * w]
         }
 
-        pub fn get(&self, r: usize, c: usize) -> u64 {
-            self.tmss.values[r * self.tmss.width + c].as_canonical_u64()
-        }
-
-        /// Writes `c` into row `r` of T_blake3 and its cv, block and output into T_tmss.
-        pub fn set_compression(&mut self, r: usize, c: &Compression) {
-            let w = self.blake3.width;
-            crate::blake3_trace::fill_row(&mut self.blake3.values[r * w..(r + 1) * w], c);
-            let l = self.air.layout();
-            let out = c.compress();
-            let row = self.tmss_row(r);
-            for (cell, &x) in row[l.cv..l.out].iter_mut().zip(c.cv.iter().chain(&c.block)) {
-                *cell = Val::from_u32(x);
-            }
-            for (cell, &x) in row[l.out..l.out + 16].iter_mut().zip(&out) {
-                *cell = Val::from_u32(x);
-            }
-        }
-
-        /// Replaces output word `w` of row `r` in both tables, leaving the rest of the row.
-        pub fn patch_out(&mut self, r: usize, w: usize, f: impl Fn(u32) -> u32) {
-            let out = self.air.layout().out + w;
-            let x = f(self.get(r, out) as u32);
-            self.tmss_row(r)[out] = Val::from_u32(x);
-            let width = self.blake3.width;
-            let row: &mut Blake3Cols<Val> =
-                self.blake3.values[r * width..r * width + NUM_BLAKE3_COLS].borrow_mut();
-            row.outputs[w / 4][w % 4] = u32_to_bits_le(x);
-        }
-
         /// e and h as the trace's constraints compute them (the attacker's package).
         pub fn recompute_pv(&mut self) {
             let l = self.air.layout();
             let (nu, lanes) = (usize::from(self.air.nu), self.lanes());
             let h0 = pv_h(nu, lanes);
-            let com_last = self.air.com_last();
-            for (r, s) in self.air.rows.clone().iter().enumerate() {
-                let Some(i) = s.warden.map(|i| usize::from(i) - 1) else {
+            let limbs = |c: &Self, r: usize, at: usize, n: usize| -> Val {
+                (0..n)
+                    .map(|t| Val::from_u64(c.get(r, at + t)) * Val::from_u64(1 << (16 * t)))
+                    .sum()
+            };
+            for r in 0..self.air.perms() {
+                let Some((i, kind)) = self.air.row(r) else {
                     continue;
                 };
-                if let HashKind::MaskOut(t) = s.kind {
-                    for q in 0..4 {
-                        let lane = 4 * usize::from(t) + q;
-                        if lane >= lanes {
-                            break;
+                let i = usize::from(i) - 1;
+                match kind {
+                    ShakeKind::Mask => {
+                        for lane in 0..lanes {
+                            let s = limbs(self, r + 1, l.inp + SHARE_LIMB + 4 * lane, 4);
+                            let mask: Val = (0..8)
+                                .map(|q| {
+                                    Val::from_u64(self.get(r, l.out + 8 * lane + q))
+                                        * Val::from_u64(pow2(16 * q))
+                                })
+                                .sum();
+                            self.pv[PV_E + i * lanes + lane] = (s + mask).as_canonical_u64();
                         }
-                        let share: Val = (0..SHARE_BITS)
-                            .map(|k| Val::from_u64(self.get(r, l.sb(lane, k)) * pow2(k)))
-                            .sum();
-                        let mask: Val = (0..4)
-                            .map(|j| {
-                                Val::from_u64(self.get(r, l.out + 4 * q + j))
-                                    * Val::from_u64(pow2(32 * j))
-                            })
-                            .sum();
-                        self.pv[PV_E + i * lanes + lane] = (share + mask).as_canonical_u64();
                     }
-                }
-                if s.kind == com_last {
-                    for w in 0..8 {
-                        self.pv[h0 + 8 * i + w] = self.get(r, l.out + w);
+                    ShakeKind::Commit => {
+                        for w in 0..8 {
+                            let h = limbs(self, r, l.out + 2 * w, 2);
+                            self.pv[h0 + 8 * i + w] = h.as_canonical_u64();
+                        }
                     }
                 }
             }
         }
 
         pub fn batch(&self) -> (Vec<Table>, Vec<RowMajorMatrix<Val>>, Vec<Vec<Val>>) {
-            let mut airs = vec![
+            let airs = vec![
                 Table::Ballot(self.ballot.clone()),
                 Table::Tmss(self.air.clone()),
-                Table::Blake3(self.b3.clone()),
+                Table::Keccak(self.kec.clone()),
+                Table::CredSink(CredSink { words: self.cred }),
             ];
-            let mut traces = vec![
+            let traces = vec![
                 self.ballot_trace.clone(),
                 self.tmss.clone(),
-                self.blake3.clone(),
+                self.keccak.clone(),
+                RowMajorMatrix::new(Val::zero_vec(TMSS_HEIGHT * RING_MAIN), RING_MAIN),
             ];
-            airs.push(Table::CredSink(CredSink { words: self.cred }));
-            traces.push(RowMajorMatrix::new(
-                Val::zero_vec(TMSS_HEIGHT * RING_MAIN),
-                RING_MAIN,
-            ));
             let mut pvs = vec![vec![]; airs.len()];
             pvs[1] = self.pv.iter().map(|&x| Val::from_u64(x)).collect();
             (airs, traces, pvs)
@@ -1074,10 +897,11 @@ pub(crate) mod testkit {
 
 #[cfg(test)]
 mod tests {
-    use ballot::blake3_ref::{CHUNK_END, Compression, ROOT, ncom_blocks};
+    use ballot::shake_ref::rate_block;
     use p3_air::symbolic::AirLayout;
     use p3_field::PrimeField64;
     use p3_lookup::InteractionSymbolicBuilder;
+    use wardens_crypto::ballot_ctx;
 
     use super::testkit::*;
     use super::*;
@@ -1085,39 +909,33 @@ mod tests {
     use crate::groups::with_disabled;
     use crate::tables::Table;
     use crate::tables::ballot::BUS_BALLOT;
-    use crate::tables::blake3::B3_SEND;
+    use crate::tables::keccak::{KEC_SEND, fill_keccak};
     use crate::tables::sponge::cred_words;
 
-    fn le_words(bytes: &[u8; 32]) -> [u32; 8] {
-        core::array::from_fn(|w| u32::from_le_bytes(bytes[4 * w..4 * w + 4].try_into().unwrap()))
-    }
-
-    // --- honest statements ---
+    // --- honest statements and shape ---
 
     #[test]
-    fn honest_nu3_theta2_l1() {
-        run(&honest_case(3, 2, 1)).unwrap();
+    fn honest_nu1_theta1_l1() {
+        run(&honest_case(1, 1, 1)).unwrap();
     }
 
     #[test]
-    fn honest_nu5_theta3_l2() {
-        run(&honest_case(5, 3, 2)).unwrap();
+    fn honest_nu3_theta2_l2() {
+        run(&honest_case(3, 2, 2)).unwrap();
     }
 
     #[test]
-    fn honest_nu3_theta3_l5() {
-        run(&honest_case(3, 3, 5)).unwrap();
+    fn honest_nu5_theta3_l8() {
+        run(&honest_case(5, 3, 8)).unwrap();
     }
 
     #[test]
-    fn honest_nu5_theta2_l8() {
-        run(&honest_case(5, 2, 8)).unwrap();
+    fn honest_nu16_theta16_l8() {
+        run(&honest_case(16, 16, 8)).unwrap();
     }
 
-    // --- shape and schedule ---
-
     #[test]
-    fn constraint_degree_at_most_3() {
+    fn constraint_degree_and_interactions() {
         for (nu, theta, lanes) in [(16, 16, 8), (1, 1, 1), (5, 3, 5)] {
             let t = Table::Tmss(TmssAir::new(nu, theta, lanes).unwrap());
             let sym = InteractionSymbolicBuilder::<Val, Challenge>::from_air(
@@ -1128,6 +946,8 @@ mod tests {
                 .map(|c| c.degree_multiple())
                 .max();
             assert_eq!(max, Some(3), "nu {nu} theta {theta} lanes {lanes}");
+            // 50 Keccak lanes, ballot_out, 9 cred words and the ring pair.
+            assert_eq!(sym.global_interactions().len(), 62);
         }
     }
 
@@ -1147,53 +967,91 @@ mod tests {
                 "{nu} {theta} {lanes}"
             );
         }
-        let a = TmssAir::new(16, 16, 8).unwrap();
-        assert_eq!(a.hash_rows(), 16 * 7);
+        assert_eq!(TmssAir::new(16, 16, 8).unwrap().perms(), 32);
     }
 
-    /// F11 values per row, read back from the preprocessed trace.
+    /// Each limb's rule rebuilds the block `shake_ref::rate_block` absorbs, on both rows.
     #[test]
-    fn preprocessed_schedule_fixes_flags_counters_and_lengths() {
-        for lanes in [8u8, 3] {
-            let a = TmssAir::new(2, 2, lanes).unwrap();
+    fn every_input_limb_has_exactly_one_rule() {
+        let (key, ctx) = ([0xA5u8; 32], [0x3Cu8; 32]);
+        for lanes in 1..=usize::from(MAX_LANES) {
+            let shares: Vec<u64> = (0..lanes as u64)
+                .map(|l| 0x0102_0304_0506_0708 + l)
+                .collect();
+            for kind in [ShakeKind::Mask, ShakeKind::Commit] {
+                let s = if kind == ShakeKind::Mask {
+                    &[][..]
+                } else {
+                    &shares[..]
+                };
+                let block = rate_block(kind, 9, &key, &ctx, s).unwrap();
+                let (mut keys, mut ctxs, mut shr) = (0, 0, 0);
+                for j in 0..IN_LIMBS {
+                    let got = u64::from(u16::from_le_bytes([block[2 * j], block[2 * j + 1]]));
+                    let half =
+                        |b: &[u8; 32], q: usize| u64::from(b[2 * q]) | u64::from(b[2 * q + 1]) << 8;
+                    let want = match limb_rule(kind, j, lanes) {
+                        Limb::Const(c) => u64::from(c),
+                        Limb::Hdr => u64::from(kind.byte()) + 256 * 9,
+                        Limb::Key(q) => {
+                            keys += 1;
+                            half(&key, q)
+                        }
+                        Limb::Ctx(w, t) => {
+                            ctxs += 1;
+                            half(&ctx, 2 * w + t)
+                        }
+                        Limb::Share(l, t) => {
+                            shr += 1;
+                            (shares[l] >> (16 * t)) & 0xFFFF
+                        }
+                    };
+                    assert_eq!(got, want, "{kind:?} lanes {lanes} limb {j}");
+                }
+                assert_eq!((keys, ctxs), (16, 16));
+                assert_eq!(
+                    shr,
+                    if kind == ShakeKind::Mask {
+                        0
+                    } else {
+                        4 * lanes
+                    }
+                );
+            }
+        }
+    }
+
+    /// `tag0` is the permutation index of the row's warden and kind; tags are unique.
+    #[test]
+    fn preprocessed_rows_follow_the_permutation_map() {
+        for (nu, theta) in [(16u8, 16u8), (3, 2)] {
+            let a = TmssAir::new(nu, theta, 2).unwrap();
             let p = a.pre_layout();
             let m = a.preprocessed::<Val>();
             let cell = |r: usize, c: usize| m.values[r * p.width + c].as_canonical_u64();
-            let l = usize::from(lanes);
-            let ncb = ncom_blocks(l);
-            let last_len = (129 + 8 * l - 64 * (ncb - 1)) as u64;
-            let mut want: Vec<(u64, u64, u64)> = Vec::new();
-            for _ in 0..2 {
-                want.push((0, 64, 17));
-                for t in 0..l.div_ceil(4) as u64 {
-                    want.push((t, 56, 26));
-                }
-                for b in 0..ncb {
-                    let flags = 64 | if b == 0 { 1 } else { 0 } | if b + 1 == ncb { 10 } else { 0 };
-                    let len = if b + 1 == ncb { last_len } else { 64 };
-                    want.push((0, len, flags));
-                }
-            }
+            let mut tags = std::collections::BTreeSet::new();
             for r in 0..TMSS_HEIGHT {
-                let got = (cell(r, p.ctr_lo), cell(r, p.len), cell(r, p.flags));
-                assert_eq!(got, want.get(r).copied().unwrap_or((0, 0, 0)), "row {r}");
-                assert_eq!(cell(r, p.hash_row), u64::from(r < want.len()));
-                assert_eq!(cell(r, p.ctr_hi), 0);
-                let kinds: u64 = (0..KINDS).map(|k| cell(r, p.kind + k)).sum();
-                assert_eq!(kinds, u64::from(r < want.len()), "row {r}");
+                let used = r < 2 * usize::from(nu);
+                assert_eq!(cell(r, p.hash_row), u64::from(used));
+                assert_eq!(cell(r, p.ballot_row), u64::from(r == 0));
+                assert_eq!(cell(r, p.mrow) + cell(r, p.crow), u64::from(used));
+                let wsel: u64 = (0..usize::from(nu)).map(|i| cell(r, p.wsel + i)).sum();
+                assert_eq!(wsel, u64::from(used));
+                let Some((i, kind)) = a.row(r) else { continue };
+                assert_eq!(cell(r, p.wsel + usize::from(i) - 1), 1);
+                assert_eq!(cell(r, p.crow), u64::from(kind == ShakeKind::Commit));
+                assert_eq!(cell(r, p.hdr1), u64::from(kind.byte()) + 256 * u64::from(i));
+                let tag = cell(r, p.tag0);
+                assert_eq!(tag, u64::from(TAG_KECCAK) + 64 * (10 + r as u64));
+                assert_eq!(tag, u64::from(TAG_KECCAK) + 64 * tmss_perm(i, kind) as u64);
+                assert!(tags.insert(tag));
             }
-            assert_eq!(
-                (0..TMSS_HEIGHT).map(|r| cell(r, p.ballot_row)).sum::<u64>(),
-                1
-            );
-            assert_eq!(cell(0, p.ballot_row), 1);
         }
     }
 
     #[test]
     fn schedule_and_trace_refuse_other_shapes() {
         let c = honest_case(3, 2, 2);
-        let ok = |w: &TmssWitness| tmss_schedule(&c.air, &c.eid, &c.vid, &c.nonce, w);
         let edits: [fn(&mut TmssWitness); 5] = [
             |w| w.keys.truncate(2),
             |w| w.shares.truncate(2),
@@ -1209,7 +1067,10 @@ mod tests {
                 weight: WEIGHT,
             };
             edit(&mut w);
-            assert_eq!(ok(&w).err(), Some(TmssError::Shape));
+            assert_eq!(
+                tmss_schedule(&c.air, &c.pkg, &w).err(),
+                Some(TmssError::Shape)
+            );
             assert_eq!(
                 tmss_trace(&c.air, &c.sched, &w).err(),
                 Some(TmssError::Shape)
@@ -1220,7 +1081,7 @@ mod tests {
             Some(TmssError::Schedule)
         );
         let mut sched = c.sched.clone();
-        sched[0].c.flags ^= ROOT;
+        sched.swap(0, 1);
         assert_eq!(
             tmss_trace(&c.air, &sched, &c.wit).err(),
             Some(TmssError::Schedule)
@@ -1239,7 +1100,7 @@ mod tests {
         }
     }
 
-    // --- R-SHA ---
+    // --- R-SHA: Shamir evaluation and carried values ---
 
     /// The paper's attack: shares shifted by `δ_i = g(i)` with `deg g = θ − 1`, while the
     /// coefficients stay; `g(0) = 1` would move the vote. e and h are recomputed honestly.
@@ -1316,13 +1177,11 @@ mod tests {
         let mut coeffs = c.wit.coeffs.clone();
         coeffs[0][1] = (Fp::from_canonical(coeffs[0][1]).unwrap() + Fp::from(1u8)).value();
         c.wit.shares[1] = c.shares_of(&coeffs)[1].clone();
-        c.sched = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares);
-        c.rebuild();
+        c.reprove_inputs();
         let col = c.air.layout().a(0, 1);
-        for r in c.rows_of(Some(2)) {
+        for r in [c.row_of(2, ShakeKind::Mask), c.row_of(2, ShakeKind::Commit)] {
             c.tmss_row(r)[col] = Val::from_u64(coeffs[0][1]);
         }
-        c.recompute_pv();
         c
     }
 
@@ -1336,58 +1195,184 @@ mod tests {
         with_disabled(&[TMSS_CARRY], || run(&coefficients_per_warden())).unwrap();
     }
 
-    #[test]
-    fn neg_tmss_carry_key_changes_mid_warden() {
+    // --- R-SHA: block layout ---
+
+    /// Warden 1's mask block under `K` and its commitment block under `K'`, e and h recomputed.
+    fn blocks_with_different_keys() -> Case {
         let mut c = honest_case(3, 2, 2);
         let mut keys = c.wit.keys.clone();
         keys[0][5] ^= 0x40;
-        let other = c.schedule_of(&c.nonce, &keys, &c.wit.shares);
-        let com: Vec<usize> = (0..ncom_blocks(2) as u8)
-            .map(|b| c.row_of(1, HashKind::Com(b)))
-            .collect();
-        for &r in &com {
-            c.sched[r] = other[r].clone();
-        }
+        let other = c.schedule_of(&c.pkg.nonce, &keys, &c.wit.shares);
+        let r = c.row_of(1, ShakeKind::Commit);
+        c.sched[r] = other[r].clone();
         c.rebuild();
-        let kb = c.air.layout().kb;
-        for &r in &com {
-            write_bits(&mut c.tmss_row(r)[kb + 40..kb + 48], u64::from(keys[0][5]));
-        }
         c.recompute_pv();
-        assert_caught_by(TMSS_CARRY, &c);
+        c
     }
 
-    fn key_bit_two() -> Case {
-        let mut c = honest_case(3, 2, 1);
-        let kb = c.air.layout().kb;
-        let r0 = c.row_of(1, HashKind::MaskB0);
-        // bit u = 0, bit u+1 = 1 becomes "bit u = 2": same byte, same word.
-        let u = (0..255)
-            .find(|&u| c.get(r0, kb + u) == 0 && c.get(r0, kb + u + 1) == 1 && (u + 1) % 8 != 0)
-            .expect("bit pattern in a random key");
-        for r in c.rows_of(Some(1)) {
-            c.tmss_row(r)[kb + u] = Val::TWO;
-            c.tmss_row(r)[kb + u + 1] = Val::ZERO;
+    #[test]
+    fn neg_tmss_key_blocks_with_different_keys() {
+        assert_rejected(&blocks_with_different_keys(), "OodEvaluationMismatch");
+    }
+
+    #[test]
+    fn kill_tmss_key_blocks_with_different_keys_verifies() {
+        with_disabled(&[TMSS_KEY], || run(&blocks_with_different_keys())).unwrap();
+    }
+
+    /// Warden 1's mask row absorbs the commitment header and its commitment row the mask header.
+    fn header_kind_swapped() -> Case {
+        let mut c = honest_case(3, 2, 2);
+        for (kind, other) in [
+            (ShakeKind::Mask, ShakeKind::Commit),
+            (ShakeKind::Commit, ShakeKind::Mask),
+        ] {
+            let r = c.row_of(1, kind);
+            c.edit_block(r, |b| b[2] = other.byte());
         }
         c
     }
 
     #[test]
-    fn neg_tmss_bits_key_bit_two() {
-        assert_rejected(&key_bit_two(), "OodEvaluationMismatch");
+    fn neg_tmss_blk_header_kind_swapped() {
+        assert_rejected(&header_kind_swapped(), "OodEvaluationMismatch");
     }
 
     #[test]
-    fn kill_tmss_bits_key_bit_two_verifies() {
-        with_disabled(&[TMSS_BITS], || run(&key_bit_two())).unwrap();
+    fn kill_tmss_blk_header_kind_swapped_verifies() {
+        with_disabled(&[TMSS_BLK], || run(&header_kind_swapped())).unwrap();
     }
 
-    // --- R-COM canonicity ---
+    /// Warden 2's mask and commitment hashed with index 3.
+    #[test]
+    fn neg_tmss_blk_header_index_other() {
+        let mut c = honest_case(3, 2, 2);
+        for kind in [ShakeKind::Mask, ShakeKind::Commit] {
+            let r = c.row_of(2, kind);
+            c.edit_block(r, |b| b[3] = 3);
+        }
+        assert_caught_by(TMSS_BLK, &c);
+    }
+
+    /// Every block absorbs the ctx of another nonce; e and h follow, `pv` ctx is the package's.
+    fn ctx_of_another_nonce() -> Case {
+        let mut c = honest_case(3, 2, 2);
+        let mut nonce = c.pkg.nonce;
+        nonce[0] ^= 0x80;
+        let sched = c.schedule_of(&nonce, &c.wit.keys, &c.wit.shares);
+        let ctx = ballot_ctx(&c.pkg.election_id, &c.pkg.voter_id, &nonce);
+        assert_eq!(
+            state_limb(&sched[0].input, 18),
+            u64::from(ctx[0]) | u64::from(ctx[1]) << 8
+        );
+        c.sched = sched;
+        c.rebuild();
+        c.recompute_pv();
+        c
+    }
+
+    #[test]
+    fn neg_tmss_blk_ctx_of_another_nonce() {
+        assert_rejected(&ctx_of_another_nonce(), "OodEvaluationMismatch");
+    }
+
+    #[test]
+    fn kill_tmss_blk_ctx_of_another_nonce_verifies() {
+        with_disabled(&[TMSS_BLK], || run(&ctx_of_another_nonce())).unwrap();
+    }
+
+    #[test]
+    fn neg_tmss_blk_padding_1e() {
+        let mut c = honest_case(3, 2, 1);
+        let r = c.row_of(2, ShakeKind::Mask);
+        c.edit_block(r, |b| b[68] = 0x1E);
+        assert_caught_by(TMSS_BLK, &c);
+    }
+
+    #[test]
+    fn neg_tmss_blk_commitment_padding_1e() {
+        let mut c = honest_case(3, 2, 2);
+        let r = c.row_of(3, ShakeKind::Commit);
+        c.edit_block(r, |b| b[68 + 16] = 0x1E);
+        assert_caught_by(TMSS_BLK, &c);
+    }
+
+    #[test]
+    fn neg_tmss_blk_final_padding_bit_cleared() {
+        let mut c = honest_case(3, 2, 8);
+        let r = c.row_of(1, ShakeKind::Commit);
+        c.edit_block(r, |b| b[RATE_SHAKE256 - 1] = 0);
+        assert_caught_by(TMSS_BLK, &c);
+    }
+
+    #[test]
+    fn neg_tmss_blk_unused_limb_nonzero() {
+        let mut c = honest_case(3, 2, 2);
+        let r = c.row_of(1, ShakeKind::Commit);
+        c.edit_block(r, |b| b[100] = 1);
+        assert_caught_by(TMSS_BLK, &c);
+    }
+
+    // --- KEC-RECV ---
+
+    /// Input lane 20 (capacity) is 1 in T_keccak; T_tmss's rate limbs and output follow.
+    fn capacity_lane_nonzero() -> Case {
+        let mut c = honest_case(3, 2, 2);
+        let r = c.row_of(2, ShakeKind::Commit);
+        let mut input = c.sched[r].input;
+        input[20] = 1;
+        c.set_input(r, input);
+        c
+    }
+
+    #[test]
+    fn neg_kec_recv_capacity_lane_nonzero() {
+        assert_rejected(&capacity_lane_nonzero(), "Lookup");
+    }
+
+    #[test]
+    fn kill_kec_recv_capacity_lane_nonzero_verifies() {
+        with_disabled(&[KEC_RECV, KEC_SEND], || run(&capacity_lane_nonzero())).unwrap();
+    }
+
+    /// T_keccak proves two of T_tmss's permutations in swapped slots; T_tmss is honest.
+    fn keccak_slots_swapped(a: (u8, ShakeKind), b: (u8, ShakeKind)) -> Case {
+        let mut c = honest_case(3, 2, 2);
+        let mut inputs = c.keccak_inputs();
+        inputs.swap(tmss_perm(a.0, a.1), tmss_perm(b.0, b.1));
+        c.keccak = fill_keccak(&inputs, c.kec.height());
+        c
+    }
+
+    #[test]
+    fn neg_kec_recv_mask_from_other_warden() {
+        let c = keccak_slots_swapped((1, ShakeKind::Mask), (2, ShakeKind::Mask));
+        assert_bus_caught(&[KEC_RECV, KEC_SEND], &c);
+    }
+
+    #[test]
+    fn neg_kec_recv_mask_from_commitment_perm() {
+        let c = keccak_slots_swapped((2, ShakeKind::Mask), (2, ShakeKind::Commit));
+        assert_bus_caught(&[KEC_RECV, KEC_SEND], &c);
+    }
+
+    /// T_tmss's output limbs of one row differ from the permutation T_keccak proves.
+    #[test]
+    fn neg_kec_recv_output_limb_forged() {
+        let mut c = honest_case(3, 2, 2);
+        let r = c.row_of(1, ShakeKind::Mask);
+        let col = c.air.layout().out + 3;
+        let x = c.get(r, col) ^ 1;
+        c.tmss_row(r)[col] = Val::from_u64(x);
+        c.recompute_pv();
+        assert_bus_caught(&[KEC_RECV, KEC_SEND], &c);
+    }
+
+    // --- R-COM canonicity and h, R-MASK e ---
 
     /// `s + p` has the same field value as `s` but other bytes: hashed into h, accepted by
     /// SHA-EVAL and MASK-E, refused only by COM-CANON.
-    #[test]
-    fn neg_com_canon_share_plus_p() {
+    fn share_plus_p() -> Case {
         let mut c = honest_case(3, 2, 1);
         // f(1) = a_0 + a_1 = 5.
         let a0 = Fp::from_canonical(c.wit.coeffs[0][0]).unwrap();
@@ -1398,164 +1383,86 @@ mod tests {
         run(&c).unwrap();
         c.wit.shares[0][0] = 5 + P;
         c.reprove_inputs();
-        assert_caught_by(COM_CANON, &c);
-    }
-
-    // --- BLAKE3 inputs: cv, message, schedule ---
-
-    fn key_of_other(c: &Case, warden: usize) -> Vec<[u8; 32]> {
-        let mut keys = c.wit.keys.clone();
-        keys[warden][0] ^= 1;
-        keys
+        c
     }
 
     #[test]
-    fn neg_b3_cv_wrong_key_mask_only() {
-        let mut c = honest_case(3, 2, 5);
-        let other = c.schedule_of(&c.nonce, &key_of_other(&c, 0), &c.wit.shares);
-        let mut rows = vec![c.row_of(1, HashKind::MaskB0)];
-        rows.extend((0..2).map(|t| c.row_of(1, HashKind::MaskOut(t))));
-        for r in rows {
-            c.sched[r] = other[r].clone();
-        }
-        c.rebuild();
-        c.recompute_pv();
-        assert_caught_by(B3_CV, &c);
+    fn neg_com_canon_share_plus_p() {
+        assert_rejected(&share_plus_p(), "OodEvaluationMismatch");
     }
 
     #[test]
-    fn neg_b3_cv_other_context() {
-        let mut c = honest_case(3, 2, 1);
-        let mut cv = context_key("vocdoni-wardens v1 other");
-        for b in 0..ncom_blocks(1) as u8 {
-            let r = c.row_of(2, HashKind::Com(b));
-            c.sched[r].c.cv = cv;
-            let out = c.sched[r].c.compress();
-            cv = core::array::from_fn(|i| out[i]);
-        }
-        c.rebuild();
-        c.recompute_pv();
-        assert_caught_by(B3_CV, &c);
+    fn kill_com_canon_share_plus_p_verifies() {
+        with_disabled(&[COM_CANON], || run(&share_plus_p())).unwrap();
+    }
+
+    /// The package's e uses only the low 64 bits of the mask's u128.
+    fn high_bits_dropped() -> Case {
+        let mut c = honest_case(5, 3, 2);
+        let (i, l) = (2usize, 1usize);
+        let r = c.row_of(i as u8 + 1, ShakeKind::Mask);
+        let low = Fp::from_u64_reduced(c.sched[r].output[2 * l]);
+        let s = Fp::from_canonical(c.wit.shares[i][l]).unwrap();
+        c.pv[PV_E + i * 2 + l] = (s + low).value();
+        c
     }
 
     #[test]
-    fn neg_b3_cv_broken_chain() {
-        let mut c = honest_case(3, 2, 5);
-        let key = le_words(&c.wit.keys[0]);
-        for t in 0..2 {
-            let r = c.row_of(1, HashKind::MaskOut(t));
-            c.sched[r].c.cv = key;
-        }
-        c.rebuild();
-        c.recompute_pv();
-        assert_caught_by(B3_CV, &c);
+    fn neg_mask_e_high_bits_dropped() {
+        assert_rejected(&high_bits_dropped(), "OodEvaluationMismatch");
     }
 
     #[test]
-    fn neg_b3_msg_wrong_key_commitment_only() {
-        let mut c = honest_case(3, 2, 2);
-        let other = c.schedule_of(&c.nonce, &key_of_other(&c, 1), &c.wit.shares);
-        for b in 0..ncom_blocks(2) as u8 {
-            let r = c.row_of(2, HashKind::Com(b));
-            c.sched[r] = other[r].clone();
-        }
-        c.rebuild();
-        c.recompute_pv();
-        assert_caught_by(B3_MSG, &c);
+    fn kill_mask_e_high_bits_dropped_verifies() {
+        with_disabled(&[MASK_E], || run(&high_bits_dropped())).unwrap();
     }
 
-    /// Warden 2's mask and commitment hashed with index 3.
-    #[test]
-    fn neg_b3_msg_wrong_index_byte() {
-        let mut c = honest_case(3, 2, 2);
-        let keys = vec![c.wit.keys[1]; 3];
-        let shares = vec![c.wit.shares[1].clone(); 3];
-        let other = c.schedule_of(&c.nonce, &keys, &shares);
-        let (two, three) = (c.rows_of(Some(2)), c.rows_of(Some(3)));
-        for (r2, r3) in two.into_iter().zip(three) {
-            c.sched[r2] = other[r3].clone();
-        }
-        c.rebuild();
-        c.recompute_pv();
-        assert_caught_by(B3_MSG, &c);
-    }
-
-    #[test]
-    fn neg_b3_msg_wrong_nonce_byte() {
-        let mut c = honest_case(3, 2, 1);
-        let mut nonce = c.nonce;
-        nonce[0] ^= 0x80;
-        c.sched = c.schedule_of(&nonce, &c.wit.keys, &c.wit.shares);
-        c.rebuild();
-        c.recompute_pv();
-        assert_caught_by(B3_MSG, &c);
-    }
-
-    /// Row `r` of T_blake3 computes `edit(c)` and T_tmss uses its output with e/h recomputed;
-    /// only the scheduled counter/len/flags on the bus differ.
-    fn flipped(edit: fn(&mut Compression)) {
-        let mut c = honest_case(3, 2, 1);
-        let r = c.row_of(1, c.air.com_last());
-        let mut comp = c.sched[r].c.clone();
-        edit(&mut comp);
-        c.set_compression(r, &comp);
-        c.recompute_pv();
-        assert_bus_caught(&[B3_RECV, B3_SEND], &c);
-    }
-
-    #[test]
-    fn neg_b3_recv_flipped_flag() {
-        flipped(|c| c.flags &= !(ROOT | CHUNK_END));
-    }
-
-    #[test]
-    fn neg_b3_recv_flipped_counter() {
-        flipped(|c| c.counter ^= 1);
-    }
-
-    #[test]
-    fn neg_b3_recv_flipped_len() {
-        flipped(|c| c.block_len ^= 1);
-    }
-
-    /// T_blake3 proves a different valid compression than the one T_tmss receives.
-    #[test]
-    fn neg_b3_send_row_of_another_compression() {
-        let mut c = honest_case(3, 2, 1);
-        let r = c.row_of(3, HashKind::MaskB0);
-        let mut comp = c.sched[r].c.clone();
-        comp.block[3] ^= 1;
-        let w = c.blake3.width;
-        crate::blake3_trace::fill_row(&mut c.blake3.values[r * w..(r + 1) * w], &comp);
-        assert_bus_caught(&[B3_RECV, B3_SEND], &c);
-    }
-
-    // --- public e and h ---
-
-    #[test]
-    fn neg_mask_e_public_e_plus_one() {
+    fn e_mismatch() -> Case {
         let mut c = honest_case(5, 3, 2);
         let at = PV_E + 2 * 4 + 1;
         c.pv[at] = (Fp::from_canonical(c.pv[at]).unwrap() + Fp::from(1u8)).value();
-        assert_caught_by(MASK_E, &c);
+        c
     }
 
     #[test]
-    fn neg_com_h_public_h_plus_one() {
+    fn neg_mask_e_e_mismatch() {
+        assert_rejected(&e_mismatch(), "OodEvaluationMismatch");
+    }
+
+    #[test]
+    fn kill_mask_e_e_mismatch_verifies() {
+        with_disabled(&[MASK_E], || run(&e_mismatch())).unwrap();
+    }
+
+    fn h_mismatch() -> Case {
         let mut c = honest_case(5, 3, 2);
         let at = pv_h(5, 2) + 8 * 3 + 6;
         c.pv[at] = (c.pv[at] + 1) % (1 << 32);
-        assert_caught_by(COM_H, &c);
+        c
     }
 
-    /// Warden 2's mask and commitment use `K_1` against the honest package: e_2 and h_2 differ.
     #[test]
-    fn neg_mask_e_key_of_another_warden() {
-        let mut c = honest_case(3, 2, 2);
-        c.wit.keys[1] = c.wit.keys[0];
-        c.sched = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares);
-        c.rebuild();
-        assert_caught_by_all(&[MASK_E, COM_H], &c);
+    fn neg_com_h_h_mismatch() {
+        assert_rejected(&h_mismatch(), "OodEvaluationMismatch");
+    }
+
+    #[test]
+    fn kill_com_h_h_mismatch_verifies() {
+        with_disabled(&[COM_H], || run(&h_mismatch())).unwrap();
+    }
+
+    /// Warden 2 uses `K_1` (both blocks, so TMSS-KEY holds) or a wrong key against the honest
+    /// package: e_2 and h_2 differ.
+    #[test]
+    fn neg_mask_e_key_of_another_warden_or_wrong_key() {
+        for key in [0usize, 1] {
+            let mut c = honest_case(3, 2, 2);
+            c.wit.keys[1] = c.wit.keys[0];
+            c.wit.keys[1][31] ^= key as u8;
+            c.sched = c.schedule_of(&c.pkg.nonce, &c.wit.keys, &c.wit.shares);
+            c.rebuild();
+            assert_caught_by_all(&[MASK_E, COM_H], &c);
+        }
     }
 
     // --- R-CRED ---
@@ -1564,7 +1471,7 @@ mod tests {
     #[test]
     fn neg_tmss_cred_voter_id_of_another_credential() {
         let mut c = honest_case(3, 2, 1);
-        let mut vid = c.vid;
+        let mut vid = c.pkg.voter_id;
         vid[9] ^= 1;
         c.cred = cred_words(&vid, WEIGHT);
         assert_bus_caught(&[TMSS_CRED], &c);
@@ -1573,7 +1480,7 @@ mod tests {
     /// T_sponge absorbs another weight than the one T_ballot range-checks and sends.
     fn cred_weight_differs() -> Case {
         let mut c = honest_case(3, 2, 1);
-        c.cred = cred_words(&c.vid, WEIGHT + 1);
+        c.cred = cred_words(&c.pkg.voter_id, WEIGHT + 1);
         c
     }
 

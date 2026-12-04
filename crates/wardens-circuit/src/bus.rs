@@ -4,7 +4,6 @@
 pub use crate::blind::BLIND_BUS;
 
 pub const BALLOT_OUT_BUS: &str = "ballot_out";
-pub const BLAKE3_BUS: &str = "blake3";
 pub const CRED_BUS: &str = "cred";
 pub const KECCAK_BUS: &str = "keccak";
 pub const W1_BUS: &str = "w1";
@@ -28,7 +27,6 @@ pub const TAG_C: u32 = 0x600;
 pub const TAG_KECCAK: u32 = 0x1000;
 
 pub const BLIND_WIDTH: usize = 2;
-pub const BLAKE3_WIDTH: usize = 44;
 pub const CRED_WIDTH: usize = 2;
 pub const KECCAK_WIDTH: usize = 5;
 pub const W1_WIDTH: usize = 2;

@@ -1,7 +1,7 @@
 //! AC3 and audit F14: every constraint group of STATEMENT.md is wired to a kill switch, has a
 //! negative test `neg_<id_snake>_…` and a test that turns its switch off; the mandatory groups
-//! (R-SHA, R-PACK, R-CRED, SPONGE and the R-MLDSA range checks) also have a `kill_<id_snake>_…`
-//! test.
+//! (R-SHA, R-PACK, R-MASK, R-COM, R-CRED, SPONGE and the R-MLDSA range checks) also have a
+//! `kill_<id_snake>_…` test.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -10,7 +10,7 @@ use std::path::Path;
 const MLDSA_RANGES: [&str; 4] = ["POLY-ZR", "POLY-QR", "POLY-DEC", "POLY-HSUM"];
 
 /// Sections whose every group needs a `kill_` test (audit F14).
-const KILL_SECTIONS: [&str; 4] = ["R-SHA", "R-PACK", "R-CRED", "SPONGE"];
+const KILL_SECTIONS: [&str; 6] = ["R-SHA", "R-PACK", "R-MASK", "R-COM", "R-CRED", "SPONGE"];
 
 /// Test helpers that run their body with group switches off; `with_ring_disabled` takes none.
 const KILL_CALLS: [&str; 5] = [

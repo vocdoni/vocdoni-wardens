@@ -150,9 +150,9 @@ mod tests {
     use ballot::testing::fixture;
     use p3_air::BaseAir;
     use p3_air::symbolic::AirLayout;
-    use p3_blake3_air::Blake3Air;
     use p3_field::PrimeCharacteristicRing;
     use p3_field::coset::TwoAdicMultiplicativeCoset;
+    use p3_keccak_air::KeccakAir;
     use p3_lookup::InteractionSymbolicBuilder;
     use p3_uni_stark::{ConjecturedSecurity, StarkSecurityParams};
     use wardens_protocol::params::MAX_NU;
@@ -178,7 +178,7 @@ mod tests {
         let f = fixture(nu, theta, mode, 1 << 20, 4, 1);
         let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
         let st = Statement::new(&f.policy, &vk).unwrap();
-        assert_eq!(st.tables.len(), 7, "the L0 batch has seven tables");
+        assert_eq!(st.tables.len(), 6, "the L0 batch has six tables");
         let hiding = p3_uni_stark::OpeningShape::hiding(NUM_RANDOM_CODEWORDS);
         let (mut constraints, mut batched, mut log_height) = (0, 0, 0);
         for (air, &height) in st.tables.iter().zip(&st.heights) {
@@ -203,8 +203,8 @@ mod tests {
         let fri = fri_parameters(());
         let mut params = StarkSecurityParams::from_air::<Val, Challenge, _>(
             fri.security_regime(),
-            &Blake3Air {},
-            AirLayout::from_air::<Val>(&Blake3Air {}),
+            &KeccakAir {},
+            AirLayout::from_air::<Val>(&KeccakAir {}),
             TwoAdicMultiplicativeCoset::new(Val::ONE, log_height).unwrap(),
             128,
             128,
@@ -223,7 +223,7 @@ mod tests {
         bits
     }
 
-    /// F3: the real L0 batch (all seven tables, LogUp included) at the target shape and at the
+    /// F3: the real L0 batch (all six tables, LogUp included) at the target shape and at the
     /// largest policy (most wardens and fields).
     #[test]
     fn conjectured_security_at_least_100_bits() {

@@ -21,7 +21,6 @@ csp = { path = "../vocdoni-wardens/crates/csp" }
 p3-air = "=0.8.0"
 p3-batch-stark = "=0.8.0"
 p3-blake3 = "=0.8.0"
-p3-blake3-air = "=0.8.0"
 p3-challenger = "=0.8.0"
 p3-commit = "=0.8.0"
 p3-dft = "=0.8.0"

@@ -2,11 +2,11 @@
 //! package and satisfies the policy before building any trace, so a failing trace is never
 //! proved; errors carry no witness data.
 
-use ballot::blake3_ref::{HashKind, Scheduled, mask_lane};
 use ballot::mldsa_ref::MldsaWitness;
 use ballot::mode::{BallotError, check_ballot};
 use ballot::packing::PackError;
 use ballot::params::StarkElectionParams;
+use ballot::shake_ref::{ShakeKind, ShakePerm, commitment, mask_lane};
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
 use wardens_crypto::Fp;
@@ -17,12 +17,11 @@ use crate::blind::RingValues;
 use crate::config::Val;
 use crate::statement::Statement;
 use crate::tables::ballot::ballot_trace;
-use crate::tables::blake3::blake3_trace;
 use crate::tables::keccak::keccak_trace;
 use crate::tables::poly::poly_trace;
 use crate::tables::sib::{SibError, sib_trace};
 use crate::tables::sponge::{SPONGE_PERMS, SpongeError, sponge_trace};
-use crate::tables::tmss::{TmssError, TmssWitness, tmss_schedule, tmss_trace};
+use crate::tables::tmss::{TmssError, TmssWitness, tmss_perm, tmss_schedule, tmss_trace};
 use crate::tables::{Table, fill_ring};
 
 /// Why a witness cannot be proved. Carries no witness value.
@@ -55,8 +54,8 @@ pub struct BallotWitness {
     votes: Zeroizing<Vec<u64>>,
     weight: u64,
     tmss: TmssWitness,
-    /// The compressions T_tmss proves, in row order.
-    sched: Vec<Scheduled>,
+    /// The permutations T_tmss proves, in row order.
+    sched: Vec<ShakePerm>,
     /// The credential's ML-DSA witness, for T_poly, T_keccak, T_sponge and T_sib.
     mldsa: Option<Box<MldsaWitness>>,
 }
@@ -64,7 +63,7 @@ pub struct BallotWitness {
 impl BallotWitness {
     /// Checks `w` against the policy and `pkg`: shape, nonce, votes unpacked from the Shamir
     /// constants `coeffs[l][0]` under the mode, and every `e` and `h` recomputed from the
-    /// compressions T_tmss proves.
+    /// permutations T_tmss proves.
     pub fn new(
         p: &StarkElectionParams,
         st: &Statement,
@@ -97,8 +96,7 @@ impl BallotWitness {
         check_ballot(&p.mode, &votes, weight, p.max_weight).map_err(WitnessError::Ballot)?;
         let tmss = TmssWitness::from_package(w, nu, weight);
         let air = st.tmss().ok_or(WitnessError::UnsupportedTable)?;
-        let sched = tmss_schedule(air, &pkg.election_id, &pkg.voter_id, &pkg.nonce, &tmss)
-            .map_err(WitnessError::Table)?;
+        let sched = tmss_schedule(air, pkg, &tmss).map_err(WitnessError::Table)?;
         if !opens(&sched, &tmss, pkg, lanes) {
             return Err(WitnessError::Package);
         }
@@ -121,9 +119,18 @@ impl BallotWitness {
     pub fn traces(&self, st: &Statement, rho: &RingValues) -> Result<Traces, WitnessError> {
         let sched = &self.sched;
         let mldsa = self.mldsa.as_deref();
-        let inputs = |perms: usize| {
-            (mldsa.and_then(|m| m.keccak_inputs.get(..perms))).ok_or(WitnessError::Credential)
-        };
+        let sponge = (mldsa.and_then(|m| m.keccak_inputs.get(..SPONGE_PERMS)))
+            .ok_or(WitnessError::Credential)?;
+        // Permutation-index order: the ML-DSA sponge, then T_tmss's rows (`tmss_perm`).
+        let in_order = (sched.iter().enumerate())
+            .all(|(r, s)| tmss_perm(s.warden, s.kind) == SPONGE_PERMS + r);
+        if !in_order {
+            return Err(WitnessError::Table(TmssError::Schedule));
+        }
+        let mut keccak: Zeroizing<Vec<[u64; 25]>> =
+            Zeroizing::new(Vec::with_capacity(SPONGE_PERMS + sched.len()));
+        keccak.extend_from_slice(sponge);
+        keccak.extend(sched.iter().map(|s| s.input));
         let mut traces = Traces(Vec::with_capacity(st.tables.len()));
         for table in &st.tables {
             let t = match table {
@@ -131,13 +138,8 @@ impl BallotWitness {
                     ballot_trace(a, &self.votes, self.weight).map_err(WitnessError::Ballot)?
                 }
                 Table::Tmss(a) => tmss_trace(a, sched, &self.tmss).map_err(WitnessError::Table)?,
-                Table::Blake3(b) => blake3_trace(b, sched).map_err(WitnessError::Table)?,
-                Table::Keccak(t) => {
-                    keccak_trace(t, inputs(t.perms())?).map_err(WitnessError::Sponge)?
-                }
-                Table::Sponge(a) => {
-                    sponge_trace(a, inputs(SPONGE_PERMS)?).map_err(WitnessError::Sponge)?
-                }
+                Table::Keccak(t) => keccak_trace(t, &keccak).map_err(WitnessError::Sponge)?,
+                Table::Sponge(a) => sponge_trace(a, sponge).map_err(WitnessError::Sponge)?,
                 Table::Sib(_) => {
                     let m = mldsa.ok_or(WitnessError::Credential)?;
                     sib_trace(&m.sib).map_err(WitnessError::Sib)?
@@ -153,42 +155,23 @@ impl BallotWitness {
     }
 }
 
-/// Whether the schedule's mask outputs plus the shares give `pkg.e` and its last commitment
-/// block gives `pkg.h`, for every warden.
-fn opens(sched: &[Scheduled], w: &TmssWitness, pkg: &Package, lanes: usize) -> bool {
-    let com_blocks = |i: u8| {
-        sched
-            .iter()
-            .filter(|s| s.warden == Some(i) && matches!(s.kind, HashKind::Com(_)))
-            .count()
-    };
+/// Whether each warden's mask output plus its shares gives `pkg.e` and its commitment output
+/// gives `pkg.h`.
+fn opens(sched: &[ShakePerm], w: &TmssWitness, pkg: &Package, lanes: usize) -> bool {
     let mut ok = true;
     for s in sched {
-        let Some(i) = s.warden else { continue };
-        let at = usize::from(i).wrapping_sub(1);
-        let out = Zeroizing::new(s.c.compress());
+        let at = usize::from(s.warden).wrapping_sub(1);
         match s.kind {
-            HashKind::MaskOut(t) => {
-                for q in 0..4 {
-                    let lane = 4 * usize::from(t) + q;
-                    if lane >= lanes {
-                        break;
-                    }
+            ShakeKind::Mask => {
+                for lane in 0..lanes {
                     let share = w.shares.get(at).and_then(|s| s.get(lane)).copied();
-                    let e = share.map(|s| {
-                        Fp::from_u64_reduced(s) + Fp::from_u128_reduced(mask_lane(&out, q))
+                    let e = share.map(|x| {
+                        Fp::from_u64_reduced(x) + Fp::from_u64_reduced(mask_lane(&s.output, lane))
                     });
                     ok &= e.is_some() && e == pkg.e.get(at * lanes + lane).copied();
                 }
             }
-            HashKind::Com(b) if usize::from(b) + 1 == com_blocks(i) => {
-                let mut h = [0u8; 32];
-                for (c, word) in h.as_chunks_mut::<4>().0.iter_mut().zip(out.iter()) {
-                    c.copy_from_slice(&word.to_le_bytes());
-                }
-                ok &= pkg.h.get(at) == Some(&h);
-            }
-            _ => {}
+            ShakeKind::Commit => ok &= pkg.h.get(at) == Some(&commitment(&s.output)),
         }
     }
     ok

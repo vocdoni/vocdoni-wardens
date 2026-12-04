@@ -380,13 +380,48 @@ macro_rules! level_suite {
     };
 }
 
-level_suite!(l0, 7);
+level_suite!(l0, 6);
 
 /// Level L0 beyond the shared suite: several credentials of one election.
 mod l0_credentials {
+    use std::time::Instant;
+
     use circuit::config::ProverConfig;
 
     use super::*;
+
+    /// AC3: honest proofs at both T_keccak heights, up to the largest committee (θ = ⌈ν/2⌉, n = 8).
+    #[test]
+    fn l0_honest_proofs_across_committee_sizes() {
+        let votes = [3, 0, 15, 7, 1, 2, 9, 4];
+        for nu in [3u8, 5, 8, 16] {
+            let theta = nu.div_ceil(2);
+            let f = fixture(
+                nu,
+                theta,
+                mode(8, true, false),
+                1 << 20,
+                4,
+                60 + u64::from(nu),
+            );
+            let v = StarkValidator::new();
+            v.register(f.policy.clone()).unwrap();
+            let c = v.get(&f.policy.wardens.election_id).unwrap();
+            let (_, pkg, w) = f.ballot(1, &votes, 3, &mut StdRng::seed_from_u64(61));
+            let cfg = ProverConfig::from_os().unwrap();
+            let t = Instant::now();
+            let proof = c.prove(&cfg, &pkg, &w, &f.credential(1, 3)).unwrap();
+            let prove = t.elapsed();
+            let t = Instant::now();
+            v.check(&f.policy.wardens, &pkg, Some(&proof))
+                .unwrap_or_else(|e| panic!("nu {nu}: {e}"));
+            eprintln!(
+                "l0 nu={nu} theta={theta} n=8: prove {prove:?}, verify {:?}, proof {} bytes",
+                t.elapsed(),
+                proof.len()
+            );
+        }
+    }
 
     #[test]
     fn l0_honest_ballots_for_five_credentials() {
