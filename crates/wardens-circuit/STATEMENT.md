@@ -28,23 +28,23 @@ order: table `i` receives the blind pair of table `i−1 mod m`.
 |---|---|
 | Ballot, Tmss, Keccak (`10 + 2ν` perms), Sponge (perms 0..9), Sib, Poly | — |
 
-Proof bytes: `PROOF_VERSION (0x02 for P8, 0x12 for P16) || postcard(BatchProof)`. The size cap applies before decoding;
+Proof bytes: `PROOF_VERSION (0x03 for P8, 0x13 for P16) || postcard(BatchProof)`. The size cap applies before decoding;
 trailing or missing bytes and any other version are rejected.
 
 Verification, in order: decode the proof; the statement and its setup are the election's, built
 once from the policy and the trusted CSP key (`tr` for T_sponge, `Â`, `T̂` for T_poly); public
-values from the package and the policy, `ctx` computed there (§Public values); `stark::verify`;
-then the LogUp `β` check of §BLIND. Nothing of the credential is public or checked natively: the
-full chain `(eid, voter_id, weight)` → `μ` → `c̃'` → `c` → `w1` is in the STARK (§R-CRED, §SPONGE,
-§SIB, §R-MLDSA).
+values from the package and the policy, `ctx` and the package digest computed there (§Public
+values); `stark::verify`; then the LogUp `β` check of §BLIND. Nothing of the credential is public
+or checked natively: the full chain `(eid, voter_id, weight)` → `μ` → `c̃'` → `c` → `w1` is in the
+STARK (§R-CRED, §SPONGE, §SIB, §R-MLDSA).
 The prover maps a credential whose SampleInBall exhausts one squeeze block to
 `ProveError::Exhausted`.
 
 ## §Public values
 
 `ballot::public::public_values` builds them from the parsed package and the verifier's policy,
-never from a proof; it refuses a package of another election or with the wrong `e` or `h` count.
-A word is the LE u32 of 4 bytes; total `112 + νL + 8ν`.
+never from a proof; it refuses a package of another election or with the wrong `e`, `h` or
+ciphertext count. A word is the LE u32 of 4 bytes; total `120 + νL + 8ν`.
 
 | Offset | Count | Value |
 |---|---|---|
@@ -53,13 +53,36 @@ A word is the LE u32 of 4 bytes; total `112 + νL + 8ν`.
 | 40 | 32 | voter_id bytes (`TMSS-CRED`) |
 | 72 | 32 | nonce bytes |
 | 104 (`PV_CTX`) | 8 | words of `ctx = ballot_ctx(eid, voter_id, nonce)` (`TMSS-BLK`) |
-| 112 (`PV_E`) | `νL` | `e_{i,l}`, warden-major (`MASK-E`) |
-| `112 + νL` | `8ν` | words of `h_i` (`COM-H`) |
+| 112 (`PV_PKG_DIGEST`) | 8 | words of `pkg_digest(package_bytes(pkg))` (transcript only) |
+| 120 (`PV_E`) | `νL` | `e_{i,l}`, warden-major (`MASK-E`) |
+| `120 + νL` | `8ν` | words of `h_i` (`COM-H`) |
 
 No constraint reads the eid or nonce bytes: eid is a T_sponge constant from the policy (§R-CRED)
 and the nonce enters through `ctx`, which only the verifier computes. A proof whose nonce bytes
-are another package's but whose `ctx` is its own satisfies every constraint and is rejected for
-that package (`ctx_is_recomputed_from_the_package_nonce`). All public values enter the transcript.
+and package digest are another package's but whose `ctx` is its own satisfies every constraint
+and is rejected for that package (`ctx_is_recomputed_from_the_package_nonce`). All public values
+enter the transcript.
+
+The package digest is the wardens `pkg_digest` (BLAKE3 under the `pkg-digest` tag), the digest the
+hub computes, over `ballot::public::package_bytes`, which re-encodes the parsed package byte for byte
+(`parse_package` is strict, so it has one encoding; `package_bytes_round_trip_builder_packages`).
+It covers what no other public value does, the ML-KEM ciphertexts, so the proof binds the whole
+package without the voter's signature: a relay that changes or swaps a ciphertext gets the proof
+rejected (`ac4_proof_for_another_ciphertext_or_nonce`).
+
+No constraint reads these words. They are bound by the transcript only: p3-batch-stark 0.8.0
+absorbs every instance's public values after the main commitment and before any challenge, on
+both sides (`prover.rs:271` → `transcript.rs:601-612`, `add_public_scalars` absorbing each value at
+p3-challenger `fs/state/prover.rs:182-206`; `verifier/mod.rs:650` → `transcript.rs:805-815`,
+`observe_public_scalars` at `fs/state/verifier.rs:574-598`). The first draw is the lookup grind
+and `α, β` (`transcript.rs:644-652` and `878-887`, called at `prover.rs:282` and
+`verifier/mod.rs:658`); the verifier rejects a public-value count other than the AIR's
+(`verifier/mod.rs:487`). So another digest gives other challenges, and reusing the proof needs a
+new one, which needs the witness. The voter, who has the witness, can prove any digest, but the
+verifier only takes the one of the package it holds. This is non-malleability, not plain
+soundness: it rests on the proof being zero-knowledge (hiding PCS) and on the simulation
+extractability of the Fiat-Shamir transform, and is no stronger than the profile's conjectured
+bits.
 
 ## §R-BAL
 
@@ -166,7 +189,7 @@ Soundness.
 
 Mask of warden `i`: `SHAKE256(H(0x02, i) || K_i || ctx)`; field `l < L` is `from_u128_reduced` of
 squeeze bytes `16l..16l+16`, i.e. output lanes `2l` (low) and `2l+1`. With
-`pv_e(i, l) = pv[112 + (i−1)·L + l]`:
+`pv_e(i, l) = pv[120 + (i−1)·L + l]`:
 
 | ID | Constraint |
 |---|---|
@@ -179,7 +202,7 @@ canonical share (§R-COM) and `pv_e` is canonical from the verifier, so `e = s +
 ## §R-COM
 
 Commitment of warden `i`: `h_i = SHAKE256(H(0x03, i) || K_i || ctx || s_{i,0} || … ||
-s_{i,L−1})[0..32]`, shares u64 LE. With `pv_h(i, w) = pv[112 + νL + 8(i−1) + w]` and, per lane,
+s_{i,L−1})[0..32]`, shares u64 LE. With `pv_h(i, w) = pv[120 + νL + 8(i−1) + w]` and, per lane,
 `lo = in[34+4l] + 2^16·in[35+4l]`, `hi = in[36+4l] + 2^16·in[37+4l]`, `d = hi − (2^32−1)`,
 `z = 1 − d·cinv_l`:
 

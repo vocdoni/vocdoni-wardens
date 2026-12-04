@@ -25,6 +25,35 @@ fn mode(num_fields: u8, weighted: bool, cost_from_weight: bool) -> BallotMode {
     }
 }
 
+/// `package_bytes` inverts `parse_package` on packages the builder never emits: random
+/// ciphertexts, voter id and nonce, every `e = p − 1` and all-zero commitments.
+#[test]
+fn package_bytes_inverts_parse_on_unusual_packages() {
+    use ballot::public::package_bytes;
+    use rand::Rng;
+    use wardens_crypto::P;
+    use wardens_protocol::package::{HEADER_LEN, PackageLayout, parse_package};
+
+    let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
+    let params = &f.policy.wardens;
+    let layout = PackageLayout::new(params);
+    let mut rng = StdRng::seed_from_u64(0x5eed_0b01);
+    for _ in 0..4 {
+        let (mut b, _, _) = f.ballot(0, &[1, 2], 1, &mut rng);
+        rng.fill_bytes(&mut b[33..HEADER_LEN]);
+        for i in 1..=params.nu {
+            rng.fill_bytes(&mut b[layout.ct_range(i).unwrap()]);
+            for at in layout.e_range(i).unwrap().step_by(8) {
+                b[at..at + 8].copy_from_slice(&(P - 1).to_le_bytes());
+            }
+            b[layout.h_range(i).unwrap()].fill(0);
+        }
+        let pkg = parse_package(params, &b).unwrap();
+        assert!(pkg.e.iter().all(|e| e.value() == P - 1));
+        assert_eq!(package_bytes(&pkg), b);
+    }
+}
+
 #[test]
 fn unregistered_election_is_rejected() {
     let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
@@ -44,15 +73,19 @@ macro_rules! level_suite {
             use std::sync::{Arc, OnceLock};
             use std::time::Instant;
 
+            use ballot::public::{PV_E, PV_PKG_DIGEST, package_bytes, public_values, words_le};
             use ballot::testing::Fixture;
-            use circuit::circuit::{ElectionCircuit, ProveError};
+            use circuit::circuit::{ElectionCircuit, ProveError, VerifyError};
             use circuit::config::ProverConfig;
+            use circuit::stark::StarkError;
             use circuit::statement::CircuitError;
             use circuit::voter::build_ballot;
             use circuit::wire::{MAX_PROOF_BYTES, PROOF_VERSION, decode_proof};
             use circuit::witness::WitnessError;
             use rand::{Rng, RngExt};
-            use wardens_protocol::package::{Package, PackageWitness, parse_package};
+            use wardens_protocol::package::{
+                HEADER_LEN, Package, PackageLayout, PackageWitness, parse_package, pkg_digest,
+            };
             use wardens_protocol::params::ElectionParams;
 
             use super::*;
@@ -76,6 +109,7 @@ macro_rules! level_suite {
             }
 
             struct Ballot {
+                bytes: Vec<u8>,
                 pkg: Package,
                 witness: PackageWitness,
                 proof: Vec<u8>,
@@ -83,11 +117,12 @@ macro_rules! level_suite {
 
             impl Election {
                 fn ballot(&self, voter: usize, votes: &[u64], weight: u64, seed: u64) -> Ballot {
-                    let (_, pkg, witness) =
+                    let (bytes, pkg, witness) =
                         self.f
                             .ballot(voter, votes, weight, &mut StdRng::seed_from_u64(seed));
                     let proof = self.prove(&pkg, &witness, voter, weight).unwrap();
                     Ballot {
+                        bytes,
                         pkg,
                         witness,
                         proof,
@@ -108,6 +143,27 @@ macro_rules! level_suite {
 
                 fn check(&self, pkg: &Package, proof: Option<&[u8]>) -> Result<(), ValidityError> {
                     self.v.check(&self.f.policy.wardens, pkg, proof)
+                }
+
+                /// `b`'s package bytes after `edit`, parsed as the hub parses them; the digest
+                /// the verifier recomputes covers exactly these bytes.
+                fn reparse(&self, b: &Ballot, edit: impl FnOnce(&mut Vec<u8>)) -> Package {
+                    let mut bytes = b.bytes.clone();
+                    edit(&mut bytes);
+                    let pkg = parse_package(&self.f.policy.wardens, &bytes).unwrap();
+                    assert_eq!(package_bytes(&pkg), bytes);
+                    pkg
+                }
+
+                /// Rejected by the validator, and by the STARK itself rather than a shape check.
+                fn assert_unbound(&self, pkg: &Package, proof: &[u8], what: &str) {
+                    self.assert_invalid(pkg, Some(proof), what);
+                    match self.c.verify(pkg, proof) {
+                        Err(VerifyError::Stark(StarkError::Verify(e))) => {
+                            assert!(!e.contains("InvalidProofShape"), "{what}: {e}");
+                        }
+                        res => panic!("{what}: {res:?}"),
+                    }
                 }
 
                 fn assert_invalid(&self, pkg: &Package, proof: Option<&[u8]>, what: &str) {
@@ -200,6 +256,46 @@ macro_rules! level_suite {
                 let (_, other, _) =
                     e.f.ballot(0, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(11));
                 e.assert_invalid(&other, Some(&b.proof), "another package of the voter");
+            }
+
+            /// The proof binds the package digest, so the ML-KEM ciphertexts no constraint reads:
+            /// one flipped ciphertext byte, a flipped nonce byte and two swapped ciphertexts.
+            #[test]
+            fn ac4_proof_for_another_ciphertext_or_nonce() {
+                let (e, b) = base();
+                e.check(&e.reparse(b, |_| {}), Some(&b.proof)).unwrap();
+                let layout = PackageLayout::new(&e.f.policy.wardens);
+                for i in [1, e.f.policy.wardens.nu] {
+                    let at = layout.ct_range(i).unwrap().start + 17;
+                    let pkg = e.reparse(b, |x| x[at] ^= 1);
+                    assert_eq!(
+                        (&pkg.e, &pkg.h, pkg.nonce),
+                        (&b.pkg.e, &b.pkg.h, b.pkg.nonce)
+                    );
+                    assert_ne!(pkg.cts, b.pkg.cts);
+                    e.assert_unbound(&pkg, &b.proof, &format!("ct_{i} byte"));
+                }
+                let pkg = e.reparse(b, |x| x[HEADER_LEN - 1] ^= 1);
+                assert_ne!(pkg.nonce, b.pkg.nonce);
+                e.assert_unbound(&pkg, &b.proof, "nonce byte");
+                let (r1, r2) = (layout.ct_range(1).unwrap(), layout.ct_range(2).unwrap());
+                let pkg = e.reparse(b, |x| {
+                    let first = x[r1.clone()].to_vec();
+                    x.copy_within(r2.clone(), r1.start);
+                    x[r2].copy_from_slice(&first);
+                });
+                assert_eq!((&pkg.cts[0], &pkg.cts[1]), (&b.pkg.cts[1], &b.pkg.cts[0]));
+                assert_eq!((&pkg.e, &pkg.h), (&b.pkg.e, &b.pkg.h));
+                e.assert_unbound(&pkg, &b.proof, "ct_1 and ct_2 swapped");
+            }
+
+            /// The public values carry the digest the hub computes over the voter's bytes.
+            #[test]
+            fn public_values_carry_the_package_digest() {
+                let (e, b) = base();
+                assert_eq!(package_bytes(&b.pkg), b.bytes);
+                let pv = public_values(&e.f.policy, &b.pkg).unwrap();
+                assert_eq!(pv[PV_PKG_DIGEST..PV_E], words_le(&pkg_digest(&b.bytes)));
             }
 
             #[test]

@@ -181,13 +181,13 @@ impl Fixture {
 #[cfg(test)]
 mod tests {
     use wardens_crypto::reconstruct;
-    use wardens_protocol::package::open_share;
+    use wardens_protocol::package::{open_share, pkg_digest};
 
     use super::*;
     use crate::mode::check_ballot;
     use crate::public::{
-        PV_CTX, PV_E, PV_EID, PV_NONCE, PV_VOTER_ID, num_public_values, public_values, pv_h,
-        words_le,
+        PV_CTX, PV_E, PV_EID, PV_NONCE, PV_PKG_DIGEST, PV_VOTER_ID, num_public_values,
+        package_bytes, public_values, pv_h, words_le,
     };
     use crate::witness::{decode_witness, encode_witness};
 
@@ -267,14 +267,17 @@ mod tests {
     fn public_values_layout() {
         let f = fx();
         let mut rng = StdRng::seed_from_u64(10);
-        let (_, pkg, _) = f.ballot(1, &[1, 2, 3, 4], 2, &mut rng);
+        let (bytes, pkg, _) = f.ballot(1, &[1, 2, 3, 4], 2, &mut rng);
         let pv = public_values(&f.policy, &pkg).unwrap();
         assert_eq!(pv.len(), num_public_values(5, 2));
-        assert_eq!(pv.len(), 8 + 96 + 8 + 10 + 40);
-        assert_eq!(pv_h(5, 2), 122);
+        assert_eq!(pv.len(), 8 + 96 + 8 + 8 + 10 + 40);
+        assert_eq!(pv_h(5, 2), 130);
         let ctx = wardens_crypto::ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
         assert_eq!(pv[PV_CTX..PV_CTX + 8], words_le(&ctx));
-        assert_eq!(PV_CTX + 8, PV_E);
+        assert_eq!(PV_CTX + 8, PV_PKG_DIGEST);
+        // The digest the hub computes over the builder's bytes.
+        assert_eq!(pv[PV_PKG_DIGEST..PV_E], words_le(&pkg_digest(&bytes)));
+        assert_eq!(PV_PKG_DIGEST + 8, PV_E);
         assert_eq!(pv[..8], words_le(&f.policy.digest()));
         assert_eq!(pv[PV_EID], u64::from(pkg.election_id[0]));
         assert_eq!(pv[PV_VOTER_ID + 31], u64::from(pkg.voter_id[31]));
@@ -288,8 +291,29 @@ mod tests {
         let mut short = pkg.clone();
         short.e.pop();
         assert_eq!(public_values(&f.policy, &short), Err(E::ECount));
-        let mut few = pkg;
+        let mut few = pkg.clone();
         few.h.pop();
         assert_eq!(public_values(&f.policy, &few), Err(E::HCount));
+        let mut few = pkg;
+        few.cts.pop();
+        assert_eq!(public_values(&f.policy, &few), Err(E::CtCount));
+    }
+
+    /// `package_bytes` mirrors the wardens wire format: both round trips hold on builder output.
+    #[test]
+    fn package_bytes_round_trip_builder_packages() {
+        let shapes = [
+            (fx(), [1, 2, 3, 4]),
+            (fixture(3, 2, mode(), 1 << 20, 4, 2), [15, 0, 0, 15]),
+        ];
+        for (f, votes) in shapes {
+            for (voter, seed) in [(0, 20), (3, 21)] {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let (bytes, pkg, _) = f.ballot(voter, &votes, 1, &mut rng);
+                let enc = package_bytes(&pkg);
+                assert_eq!(enc, bytes, "encode(parse(b)) == b");
+                assert_eq!(parse_package(&f.policy.wardens, &enc).unwrap(), pkg);
+            }
+        }
     }
 }
