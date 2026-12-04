@@ -76,30 +76,38 @@ where
 /// Proves `traces` against `pd` from `setup`.
 ///
 /// Only an OS-seeded config is accepted:
-/// ```no_run
-/// use circuit::config::{ProverConfig, PublicConfig};
-/// use circuit::stark;
-/// use circuit::toy::{Batch, push_cube_pair};
+/// ```
+/// use circuit::config::{Config, ProverConfig, Val};
+/// use circuit::stark::{self, StarkError};
+/// use circuit::tables::Table;
+/// use p3_batch_stark::{BatchProof, ProverData};
+/// use p3_matrix::dense::RowMajorMatrix;
 ///
-/// let mut batch = Batch { airs: vec![], traces: vec![] };
-/// push_cube_pair(&mut batch, 128);
-/// let pd = stark::setup(&PublicConfig::new(), &batch.airs, &batch.heights()).unwrap();
-/// let pvs = vec![vec![]; batch.airs.len()];
-/// let cfg = ProverConfig::from_os().unwrap();
-/// stark::prove(&cfg, &pd, &batch.airs, &batch.traces, &pvs).unwrap();
+/// fn prove(
+///     pd: &ProverData<Config>,
+///     tables: &[Table],
+///     traces: &[RowMajorMatrix<Val>],
+///     pvs: &[Vec<Val>],
+/// ) -> Result<BatchProof<Config>, StarkError> {
+///     stark::prove(&ProverConfig::from_os()?, pd, tables, traces, pvs)
+/// }
 /// ```
 /// The public config, whose salts anyone can recompute, does not type-check:
 /// ```compile_fail,E0308
-/// use circuit::config::{ProverConfig, PublicConfig};
-/// use circuit::stark;
-/// use circuit::toy::{Batch, push_cube_pair};
+/// use circuit::config::{Config, PublicConfig, Val};
+/// use circuit::stark::{self, StarkError};
+/// use circuit::tables::Table;
+/// use p3_batch_stark::{BatchProof, ProverData};
+/// use p3_matrix::dense::RowMajorMatrix;
 ///
-/// let mut batch = Batch { airs: vec![], traces: vec![] };
-/// push_cube_pair(&mut batch, 128);
-/// let pd = stark::setup(&PublicConfig::new(), &batch.airs, &batch.heights()).unwrap();
-/// let pvs = vec![vec![]; batch.airs.len()];
-/// let cfg = PublicConfig::new();
-/// stark::prove(&cfg, &pd, &batch.airs, &batch.traces, &pvs).unwrap();
+/// fn prove(
+///     pd: &ProverData<Config>,
+///     tables: &[Table],
+///     traces: &[RowMajorMatrix<Val>],
+///     pvs: &[Vec<Val>],
+/// ) -> Result<BatchProof<Config>, StarkError> {
+///     stark::prove(&PublicConfig::new(), pd, tables, traces, pvs)
+/// }
 /// ```
 pub fn prove<
     #[cfg(debug_assertions)] A: for<'a> Air<p3_air::DebugConstraintBuilder<'a, Val, Challenge>>

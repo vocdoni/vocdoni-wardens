@@ -1,25 +1,52 @@
 #!/usr/bin/env bash
-# Single-thread prove time of a batch in WASM (Node 22 = V8, simd128 + BLAKE3 wasm SIMD) and
-# natively. Usage: scripts/wasm-bench.sh [shape] [runs]; shape syntax in BenchShape::parse.
+# Ballot prove time in WASM (Node 22 = V8, one thread, simd128 + BLAKE3 wasm SIMD) and natively,
+# on the same prover (crates/wasm). Usage: scripts/wasm-bench.sh ballot [runs] [level] [nu] [theta] [n]
+# (defaults 3 L0 5 3 8). Fails if the cold WASM call exceeds WASM_BENCH_MAX_COLD_MS (15000) or
+# the proof exceeds 8 MiB.
 set -euo pipefail
 
-shape=${1:-target}
+usage() {
+  echo "usage: $0 ballot [runs] [level L0|L1|L2] [nu] [theta] [n]" >&2
+  exit 2
+}
+[ "${1:-}" = ballot ] || usage
 runs=${2:-3}
+level=${3:-L0}
+nu=${4:-5}
+theta=${5:-3}
+n=${6:-8}
+max_cold_ms=${WASM_BENCH_MAX_COLD_MS:-15000}
+max_proof_bytes=$((8 << 20))
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-command -v wasm-bindgen >/dev/null || {
-  echo "wasm-bindgen not found: cargo install wasm-bindgen-cli --version \
-$(grep -A1 'name = "wasm-bindgen"' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')" >&2
+want=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')
+have=$(wasm-bindgen --version 2>/dev/null | awk '{print $2}' || true)
+if [ "$have" != "$want" ]; then
+  echo "wasm-bindgen $want needed (found '${have:-none}'): cargo install wasm-bindgen-cli --version $want" >&2
   exit 1
-}
+fi
 
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" \
   cargo build --release -p wasm --lib --target wasm32-unknown-unknown
 pkg=target/wasm-pkg
 wasm-bindgen --target nodejs --out-dir "$pkg" \
   target/wasm32-unknown-unknown/release/ballot_stark_wasm.wasm
-ls -l target/wasm32-unknown-unknown/release/ballot_stark_wasm.wasm "$pkg/ballot_stark_wasm_bg.wasm"
 
-node crates/wasm/run.mjs "$root/$pkg/ballot_stark_wasm.js" "$shape" "$runs"
-cargo run --release -q -p circuit --example bench -- "$shape" "$runs"
+fixture=target/wasm-fixture
+cargo run --release -q -p wasm --example fixture -- "$fixture" "$level" "$nu" "$theta" "$n"
+summary=$(node crates/wasm/run.mjs "$root/$pkg/ballot_stark_wasm.js" "$root/$fixture" "$runs" |
+  tee /dev/stderr | tail -n 1)
+cargo run --release -q -p wasm --example verify -- "$fixture"
+cargo run --release -q -p wasm --example native -- "$fixture" "$runs"
+
+cold=$(sed -n 's/.*"cold_ms":\([0-9.]*\).*/\1/p' <<<"$summary")
+size=$(sed -n 's/.*"proof_bytes":\([0-9]*\).*/\1/p' <<<"$summary")
+if awk -v c="$cold" -v m="$max_cold_ms" 'BEGIN { exit !(c > m) }'; then
+  echo "FAIL: cold WASM prove ${cold} ms > ${max_cold_ms} ms" >&2
+  exit 1
+fi
+if [ "$size" -gt "$max_proof_bytes" ]; then
+  echo "FAIL: proof ${size} bytes > ${max_proof_bytes}" >&2
+  exit 1
+fi
