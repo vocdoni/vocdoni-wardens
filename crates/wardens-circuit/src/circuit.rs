@@ -16,11 +16,11 @@ use p3_batch_stark::{BatchProof, ProverData};
 use p3_field::PrimeCharacteristicRing;
 use wardens_protocol::package::{Package, PackageWitness};
 
-use crate::blind::RingValues;
+use crate::blind::{self, RingValues};
 use crate::config::{Config, ConfigError, ProverConfig, PublicConfig, Val};
 use crate::stark::{self, StarkError};
 use crate::statement::{CircuitError, LevelExtras, Statement, extras_len, per_election};
-use crate::tables::Table;
+use crate::tables::{Table, fill_ring};
 use crate::wire::{WireError, decode_proof, encode_proof};
 use crate::witness::{BallotWitness, Traces, WitnessError};
 
@@ -55,6 +55,9 @@ pub enum ProveError {
     Build(String),
     #[error("public values: {0}")]
     Layout(#[from] LayoutError),
+    /// Every attempt drew a LogUp `beta` in the base field (each about 2^-64).
+    #[error("lookup challenge in the base field on every attempt")]
+    BaseFieldChallenge,
 }
 
 /// Why a proof is rejected.
@@ -70,7 +73,12 @@ pub enum VerifyError {
     Stark(#[from] StarkError),
     #[error("public c_tilde is not the challenge of the credential digest and w1")]
     Challenge,
+    #[error("lookup challenge in the base field: the blind ring would not hide the terminals")]
+    BaseFieldChallenge,
 }
+
+/// Proofs drawn before giving up on a base-field LogUp `beta` (STATEMENT.md §BLIND).
+const PROVE_ATTEMPTS: usize = 3;
 
 /// A proof with its secret, ring-filled traces (zeroed on drop) and its public extras.
 pub(crate) struct Proved {
@@ -136,7 +144,7 @@ struct Checked {
 
 pub struct ElectionCircuit {
     params: StarkElectionParams,
-    vk: Option<Arc<CspVk>>,
+    vk: Arc<CspVk>,
     cached: Option<Setup>,
 }
 
@@ -145,7 +153,7 @@ impl ElectionCircuit {
     /// statement and its setup.
     pub fn new(params: StarkElectionParams) -> Result<ElectionCircuit, CircuitError> {
         params.validate()?;
-        let vk = Some(Arc::new(CspVk::new(&params.csp_pk)?));
+        let vk = Arc::new(CspVk::new(&params.csp_pk)?);
         let mut c = ElectionCircuit {
             params,
             vk,
@@ -161,14 +169,14 @@ impl ElectionCircuit {
         &self.params
     }
 
-    /// The CSP verification key of the credential tables (L2 and below).
-    pub fn vk(&self) -> Option<&Arc<CspVk>> {
-        self.vk.as_ref()
+    /// The CSP verification key of the credential tables.
+    pub fn vk(&self) -> &Arc<CspVk> {
+        &self.vk
     }
 
     /// Statement and setup from the policy and the ballot's public extras, public config only.
     pub(crate) fn setup(&self, extras: Option<&LevelExtras>) -> Result<Setup, CircuitError> {
-        let statement = Statement::new(&self.params, self.vk.as_ref(), extras)?;
+        let statement = Statement::new(&self.params, &self.vk, extras)?;
         let pd = stark::setup(&PublicConfig::new(), &statement.tables, &statement.heights)?;
         Ok(Setup { statement, pd })
     }
@@ -246,22 +254,16 @@ impl ElectionCircuit {
         if weight > p.max_weight {
             return Err(ProveError::Weight);
         }
-        let mldsa = match &self.vk {
-            Some(vk) => {
-                let digest = credential_digest(&pkg.election_id, &pkg.voter_id, weight);
-                let w = verify_with_witness(vk, &credential_message(&digest), &cred.signature)
-                    .map_err(|e| match e {
-                        MldsaError::Exhausted => ProveError::Exhausted,
-                        e => ProveError::Mldsa(e),
-                    })?;
-                Some(Box::new(w))
-            }
-            None => None,
-        };
-        let extras = (mldsa.as_deref()).and_then(|m| LevelExtras::from_witness(p.level, m, weight));
+        let digest = credential_digest(&pkg.election_id, &pkg.voter_id, weight);
+        let mldsa = verify_with_witness(&self.vk, &credential_message(&digest), &cred.signature)
+            .map_err(|e| match e {
+                MldsaError::Exhausted => ProveError::Exhausted,
+                e => ProveError::Mldsa(e),
+            })?;
+        let extras = LevelExtras::from_witness(p.level, &mldsa, weight);
         Ok(Checked {
             weight,
-            mldsa,
+            mldsa: Some(Box::new(mldsa)),
             extras,
         })
     }
@@ -285,7 +287,9 @@ impl ElectionCircuit {
         self.prove_checked(cfg, pkg, w, checked, &mut Clock::new(&no_clock))
     }
 
-    /// Setup (per ballot at L1/L2), witness, traces and the STARK proof of `checked`.
+    /// Setup (per ballot at L1/L2), witness, traces and the STARK proof of `checked`. A proof
+    /// whose LogUp `beta` is in the base field is discarded and proved again with fresh salts
+    /// and ring values (STATEMENT.md §BLIND).
     fn prove_checked(
         &self,
         cfg: &ProverConfig,
@@ -315,16 +319,33 @@ impl ElectionCircuit {
         }
         clock.phases.witness_ms += clock.lap();
         let pvs = self.instance_pvs(st, pkg, extras.as_ref())?;
-        let rho = RingValues::from_os(st.tables.len())?;
-        let traces = bw.traces(st, &rho)?;
+        let mut traces = bw.traces(st, &RingValues::from_os(st.tables.len())?)?;
         drop(bw);
         clock.phases.trace_ms += clock.lap();
-        let proof = stark::prove(cfg, &s.pd, &st.tables, &traces.0, &pvs)?;
-        Ok(Proved {
-            proof,
-            traces,
-            extras,
-        })
+        let mut fresh = None;
+        for _ in 0..PROVE_ATTEMPTS {
+            let proof = stark::prove(
+                fresh.as_ref().unwrap_or(cfg),
+                &s.pd,
+                &st.tables,
+                &traces.0,
+                &pvs,
+            )?;
+            if blind::ring_hides(&st.tables, &pvs, &proof, &s.pd.common) {
+                return Ok(Proved {
+                    proof,
+                    traces,
+                    extras,
+                });
+            }
+            fresh = Some(ProverConfig::from_os()?);
+            fill_ring(
+                &st.tables,
+                &mut traces.0,
+                &RingValues::from_os(st.tables.len())?,
+            );
+        }
+        Err(ProveError::BaseFieldChallenge)
     }
 
     /// Public values of every instance: only T_tmss has any, built from the package, the
@@ -364,12 +385,7 @@ impl ElectionCircuit {
     /// with `tr` from the trusted CSP key and `M` from the credential digest of the package's
     /// eid and voter_id and the public weight. The STARK proves `w1` from `c = SampleInBall(c_tilde)`.
     fn check_challenge(&self, pkg: &Package, x: &LevelExtras) -> Result<(), VerifyError> {
-        if self.params.level != Level::L2 {
-            return Err(CircuitError::UnsupportedLevel.into());
-        }
-        let (Some(vk), Some(c_tilde), Some(w1), Some(weight)) =
-            (&self.vk, &x.c_tilde, &x.w1, x.weight)
-        else {
+        let (Some(c_tilde), Some(w1), Some(weight)) = (&x.c_tilde, &x.w1, x.weight) else {
             return Err(CircuitError::Extras.into());
         };
         if pkg.election_id != self.params.wardens.election_id {
@@ -377,7 +393,7 @@ impl ElectionCircuit {
         }
         let digest = credential_digest(&pkg.election_id, &pkg.voter_id, weight);
         let mut xof = Sponge::shake256();
-        xof.absorb(&vk.tr);
+        xof.absorb(&self.vk.tr);
         xof.absorb(&[0, 0]);
         xof.absorb(&credential_message(&digest));
         let mut mu = [0u8; 64];
@@ -393,7 +409,8 @@ impl ElectionCircuit {
         Ok(())
     }
 
-    /// The STARK part of `verify`, with the statement rebuilt from the policy and the extras.
+    /// The STARK part of `verify`, with the statement rebuilt from the policy and the extras. A
+    /// proof whose LogUp `beta` is in the base field is refused, as the prover never emits one.
     pub(crate) fn verify_statement(
         &self,
         pkg: &Package,
@@ -418,6 +435,9 @@ impl ElectionCircuit {
             proof,
             &pvs,
         )?;
+        if !blind::ring_hides(&st.tables, &pvs, proof, &s.pd.common) {
+            return Err(VerifyError::BaseFieldChallenge);
+        }
         Ok(())
     }
 }
@@ -542,7 +562,7 @@ mod l2_tests {
         // Lanes packed with weight 4, credential for weight 3.
         let (pkg, w) = ballot(0, WEIGHT + 1);
         let cred = l2().f.credential(0, WEIGHT);
-        let m = || mldsa(l2().c.vk().unwrap(), &pkg, WEIGHT, &cred);
+        let m = || mldsa(l2().c.vk(), &pkg, WEIGHT, &cred);
         // Public weight of the credential: the signature checks, TMSS-WPV does not.
         let (proof, x) = forge(&pkg, &w, WEIGHT + 1, m(), WEIGHT);
         let res = full_verify(&pkg, &proof, &x);
@@ -566,7 +586,7 @@ mod l2_tests {
             &pkg,
             &w,
             WEIGHT,
-            mldsa(l2().c.vk().unwrap(), &pkg1, WEIGHT, &cred),
+            mldsa(l2().c.vk(), &pkg1, WEIGHT, &cred),
             WEIGHT,
         );
         let res = full_verify(&pkg, &proof, &x);
@@ -583,7 +603,7 @@ mod l2_tests {
             &pkg,
             &w,
             WEIGHT,
-            mldsa(l2().c.vk().unwrap(), &pkg, WEIGHT, &cred),
+            mldsa(l2().c.vk(), &pkg, WEIGHT, &cred),
             WEIGHT,
         );
         l2().c.verify_statement(&pkg, &proof, Some(&x)).unwrap();
@@ -676,7 +696,7 @@ mod l1_tests {
         let bytes = l1().c.prove(&cfg, &pkg, &w, &cred).unwrap();
         l1().c.verify(&pkg, &bytes).unwrap();
         let (_, extras) = decode_proof(&bytes, extras_len(Level::L1)).unwrap();
-        let vk = l1().c.vk().unwrap();
+        let vk = l1().c.vk();
         let digest = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
         let m = verify_with_witness(vk, &credential_message(&digest), &cred.signature).unwrap();
         assert_eq!(extras, m.c_tilde);
@@ -689,7 +709,7 @@ mod l1_tests {
     fn neg_dig_send_other_weight_l1() {
         let (pkg, w) = ballot(0, WEIGHT + 1);
         let cred = l1().f.credential(0, WEIGHT);
-        let vk = l1().c.vk().unwrap();
+        let vk = l1().c.vk();
         let digest = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT + 1);
         let forged = || {
             let own = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
@@ -732,7 +752,7 @@ mod l0_tests {
     use rand::rngs::StdRng;
 
     use super::*;
-    use crate::blind::{unmasked_terminal, with_ring_disabled};
+    use crate::blind::{unmasked_terminal, with_base_field_beta, with_ring_disabled};
     use crate::tables::pubdata::w1_limbs;
     use crate::tables::sponge::{PERMS_L0, absorb};
 
@@ -793,7 +813,7 @@ mod l0_tests {
     fn neg_dig_send_other_weight_l0() {
         let (pkg, w) = ballot(0, WEIGHT + 1);
         let cred = fx().credential(0, WEIGHT);
-        let vk = l0().vk().unwrap();
+        let vk = l0().vk();
         let own = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
         let mut m = verify_with_witness(vk, &credential_message(&own), &cred.signature).unwrap();
         let digest = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT + 1);
@@ -818,6 +838,31 @@ mod l0_tests {
         }
         let bytes = l0().encode(&p.proof, None).unwrap();
         assert!(l0().verify(&pkg, &bytes).is_err());
+    }
+
+    /// A base-field LogUp `beta` (forced: a real one has probability about 2^-64) is never emitted:
+    /// the prover proves again and gives up after `PROVE_ATTEMPTS`; the verifier refuses it.
+    #[test]
+    fn base_field_beta_is_reproved_and_refused() {
+        let (pkg, w) = ballot(0, WEIGHT);
+        let cred = fx().credential(0, WEIGHT);
+        let cfg = ProverConfig::from_os().unwrap();
+        let prove = || l0().prove(&cfg, &pkg, &w, &cred);
+        let (bytes, left) = with_base_field_beta(PROVE_ATTEMPTS - 1, prove);
+        assert_eq!(left, 0, "the prover did not check every attempt");
+        let bytes = bytes.unwrap();
+        l0().verify(&pkg, &bytes).unwrap();
+        let (res, left) = with_base_field_beta(1, || l0().verify(&pkg, &bytes));
+        assert!(
+            matches!(res, Err(VerifyError::BaseFieldChallenge)),
+            "{res:?}"
+        );
+        assert_eq!(left, 0);
+        let (res, _) = with_base_field_beta(PROVE_ATTEMPTS, prove);
+        assert!(
+            matches!(res, Err(ProveError::BaseFieldChallenge)),
+            "{res:?}"
+        );
     }
 
     /// AC9(a) at L0: two proofs of one witness differ in bytes and in every table's terminal.

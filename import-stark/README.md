@@ -72,7 +72,8 @@ drop the tables that would have proved it:
 | L2 | `c̃`, `w1` and the weight | Ballot, Tmss, Blake3, Poly, PubC, PubW1 |
 
 At L1 and L2 the verifier redoes part of the check natively and rebuilds its setup for every
-ballot. L2 reveals the weight. Use L0.
+ballot. L2 reveals the weight. Use L0: the browser prover (`crates/wasm`) refuses any other level
+unless built with the `fallback-levels` feature.
 
 ## Parameters and limits
 
@@ -139,7 +140,8 @@ batch.
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 
 The vocdoni-wardens crates come in as path dependencies, so this repo must sit next to a
-`vocdoni-wardens` checkout.
+`vocdoni-wardens` checkout at `91d1909` or later (the validator injection `2e42926` and the
+witness export `18d6597`).
 
 The L0 proof has seven tables. Each one does one job and passes values to the others over LogUp
 buses with tagged tuples:
@@ -183,8 +185,9 @@ on the policy, so it is built once per election and cached.
 ## Security
 
 - Proof system. Plonky3 0.8.0 (`=0.8.0`): `p3-batch-stark` with `p3-lookup` LogUp, Goldilocks
-  with its quadratic extension, `log_blowup = 3`, 34 FRI queries, no proof of work, constraint
-  degree at most 3 everywhere.
+  with its quadratic extension, `log_blowup = 3`, 34 FRI queries, no proof of work, AIR
+  constraint degree at most 3; the packed LogUp fraction constraints reach 4, within the 8
+  quotient chunks of `log_blowup = 3`.
 - Zero knowledge. Hiding FRI PCS (two random codewords) and a hiding Merkle MMCS over BLAKE3
   with salted leaves. The Fiat-Shamir challenger is BLAKE3 as well. Proving salts and blinding
   come from OS entropy (`getrandom`, `crypto.getRandomValues` in the browser). Proving fails if
@@ -194,10 +197,15 @@ on the policy, so it is built once per election and cached.
   that sum could leak the private values sent on a bus. Every table therefore sends a fresh random
   pair to the next table in a ring and receives one from the previous table. Each published sum
   is then uniformly random among sums that add to zero. Tests show the unmasked sum can be
-  recomputed with the ring off and cannot with it on, for every L0 table.
-- Soundness. About 100 bits of conjectured FRI soundness, not 128. A unit test computes it
-  with Plonky3's security module over the real L0 batch (all seven tables, LogUp included) and
-  fails below 100 bits.
+  recomputed with the ring off and cannot with it on, for every L0 table. The masks are uniform
+  only while the LogUp combiner `β` lies outside the base field (it does except with probability
+  about 2^-64): the prover replays the transcript and proves again with fresh randomness if it
+  does not, and the verifier rejects such a proof (STATEMENT.md §BLIND).
+- Soundness. About 100 bits of conjectured FRI soundness, not 128. The proven bound of the same
+  Plonky3 module for these parameters is 50 bits (list decoding), so the 100-bit figure rests on
+  its proximity-gap conjecture. No proof of work is used; raising the query count or adding query
+  grinding is the lever. A unit test computes the conjectured figure with Plonky3's security
+  module over the real L0 batch (all seven tables, LogUp included) and fails below 100 bits.
 - Binding. The policy digest is a public value, so a proof is bound to one election's
   parameters. Everything else public comes from the package.
 - Untrusted input. Proofs above 8 MiB are refused before decoding. Decoding is strict
@@ -286,3 +294,7 @@ takes more than 15 s or the proof exceeds 8 MiB.
   automatically yet.
 - Policy distribution. The policy reaches the hub and the voters out of band; the wardens'
   `ElectionParams` does not carry it yet.
+- Hub binary. The stock `wardens-hub` binary runs `NoProofValidator`. A hub for a STARK election
+  must be built as a program that sets `HubConfig.validator` to a `StarkValidator` and registers
+  each election's policy before the election is created and after every restart; there is no
+  command-line or admin path for this yet.

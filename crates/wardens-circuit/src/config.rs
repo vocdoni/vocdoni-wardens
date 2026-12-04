@@ -178,7 +178,7 @@ mod tests {
         };
         let f = fixture(nu, theta, mode, 1 << 20, 4, Level::L0, 1);
         let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
-        let st = Statement::new(&f.policy, Some(&vk), None).unwrap();
+        let st = Statement::new(&f.policy, &vk, None).unwrap();
         assert_eq!(st.tables.len(), 7, "the L0 batch has seven tables");
         let hiding = p3_uni_stark::OpeningShape::hiding(NUM_RANDOM_CODEWORDS);
         let (mut constraints, mut batched, mut log_height) = (0, 0, 0);
@@ -199,7 +199,8 @@ mod tests {
             );
             log_height = log_height.max(height.trailing_zeros() as usize);
         }
-        // Degree-3 probe: every table's constraints have degree <= 3 (the quotient budget).
+        // Degree-3 probe: AIR constraints have degree <= 3; packed LogUp fractions reach 4,
+        // inside the same quotient budget.
         let fri = fri_parameters(());
         let mut params = StarkSecurityParams::from_air::<Val, Challenge, _>(
             fri.security_regime(),

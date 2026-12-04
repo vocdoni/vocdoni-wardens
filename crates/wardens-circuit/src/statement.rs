@@ -28,8 +28,6 @@ pub const EXTRAS_LEN_L2: usize = C_TILDE_LEN + W1_ENC_LEN + 8;
 pub enum CircuitError {
     #[error(transparent)]
     Policy(#[from] PolicyError),
-    #[error("level not supported by this build")]
-    UnsupportedLevel,
     #[error("public extras missing or not allowed at this level")]
     Extras,
     #[error("table shape: {0}")]
@@ -138,12 +136,12 @@ pub fn per_election(level: Level) -> bool {
 }
 
 impl Statement {
-    /// `vk` is needed from L2 on, `extras` exactly at L1/L2. At L1/L2, `c` is SampleInBall of
-    /// the public `c_tilde`; PubC carries `c`, PubW1 `w1` (L2) and PubCt `c_tilde` (L1) in
-    /// their preprocessed columns. At L0, T_sib proves `c` from the private challenge.
+    /// `extras` exactly at L1/L2. At L1/L2, `c` is SampleInBall of the public `c_tilde`; PubC
+    /// carries `c`, PubW1 `w1` (L2) and PubCt `c_tilde` (L1) in their preprocessed columns. At
+    /// L0, T_sib proves `c` from the private challenge.
     pub fn new(
         p: &StarkElectionParams,
-        vk: Option<&Arc<CspVk>>,
+        vk: &Arc<CspVk>,
         extras: Option<&LevelExtras>,
     ) -> Result<Statement, CircuitError> {
         p.validate()?;
@@ -170,7 +168,6 @@ impl Statement {
         ];
         match p.level {
             Level::L2 => {
-                let vk = vk.ok_or(CircuitError::Extras)?;
                 let x = extras.ok_or(CircuitError::Extras)?;
                 let (Some(c_tilde), Some(w1), Some(_)) = (&x.c_tilde, &x.w1, x.weight) else {
                     return Err(CircuitError::Extras);
@@ -182,7 +179,6 @@ impl Statement {
                 ]);
             }
             Level::L1 => {
-                let vk = vk.ok_or(CircuitError::Extras)?;
                 let x = extras.ok_or(CircuitError::Extras)?;
                 let (Some(c_tilde), None, None) = (&x.c_tilde, &x.w1, x.weight) else {
                     return Err(CircuitError::Extras);
@@ -197,7 +193,6 @@ impl Statement {
             }
             // Nothing of the credential is public: T_sib derives `c` from the sponge's squeeze.
             Level::L0 => {
-                let vk = vk.ok_or(CircuitError::Extras)?;
                 tables.extend([
                     Table::Keccak(KeccakTable::new(PERMS_L0)?),
                     Table::Sponge(SpongeAir::new(PERMS_L0, &vk.tr)?),

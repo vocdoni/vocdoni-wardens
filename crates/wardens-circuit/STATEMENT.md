@@ -2,7 +2,21 @@
 
 ## §Conventions
 
-TODO
+- Field: Goldilocks, `p = 2^64 − 2^32 + 1`; challenges are in its quadratic extension. Every equation is
+  over `F_p`. Where a section argues about integers, it names the range checks that make the field
+  equation exact.
+- Columns are main (witness, committed by the prover) or preprocessed (public, committed by prover and
+  verifier from the policy with the public config). AIR constants come from the policy or the CSP key.
+- `bits(x[0..m]) = Σ_k x_k·2^k`. A bit column is Boolean only where a group says so.
+- A word is the little-endian u32 of 4 consecutive bytes. A 64-bit Keccak lane travels as four 16-bit
+  limbs, little-endian.
+- `pv[i]` is public value `i` of the T_tmss instance (`ballot::public`); no other instance has any.
+- A transition constraint holds on every row but the last. A selector that gates a transition is stored
+  on the local row and named `*_next`; no constraint reads a preprocessed next row.
+- On a bus, a send has count `+c` and a receive `−c`; every count is a preprocessed 0/1 selector or the
+  constant 1. A bus balances when the sent and received tuples are equal as multisets.
+- Each row of an `ID` table is one constraint group with a kill switch (`circuit::groups`), which only
+  unit tests can turn off.
 
 ## §Levels
 
@@ -225,8 +239,9 @@ is not used (always 0). Preprocessed: `kperm = ⌊r/24⌋`, `kexp` (1 on row `24
 | `KEC-AIR` | the upstream `KeccakAir` constraints on every row |
 | `KEC-SEND` | for each lane `ℓ = x + 5y`: send `(TAG_KECCAK + 64·kperm + 2ℓ, preimage[y][x][0..4])` and `(TAG_KECCAK + 64·kperm + 2ℓ + 1, a'''[y][x][0..4])` on `keccak` with count `kexp` |
 
-The 50 sends of one row and the ring pair give 52 LogUp fraction columns plus the accumulator
-(53 extension columns). `a'''` on the final round row is the permutation output; limbs are 16-bit
+The 50 sends of one row and the ring pair are 52 interactions; batch-stark packs same-bus
+interactions into shared fraction columns within the quotient budget, which leaves 17 fraction
+columns plus the accumulator (18 extension columns). `a'''` on the final round row is the permutation output; limbs are 16-bit
 (range-checked by the AIR's bit decompositions). The tag holds the permutation index, so the
 prover cannot reorder permutations.
 
@@ -441,6 +456,15 @@ two preprocessed columns `b_send` (1 on row 0) and `b_recv` (1 on row 1) after i
 (`tables::Table`). Ring order is instance order: table `i` receives the pair table `i−1 mod m`
 sends. The prover draws each pair uniformly in `[0, p)^2` from OS entropy, separately from the
 proving salts. Each published LogUp terminal is then uniform among vectors that sum to zero.
+
+That holds only while the shared combiner `β ∈ F_{p^2}` is outside `F_p`. The `blind` denominator
+is `prefix(blind) − (β·rho0 + rho1)`; for `β ∉ F_p` the map `(rho0, rho1) ↦ β·rho0 + rho1` is a
+bijection of `F_p^2`, so the denominator is uniform whatever `α` is. For `β ∈ F_p` (probability
+about 2^-64) it stays on a line, the masks are not uniform, and an observer could test candidate
+ballots against the terminals. So both sides replay the transcript from public data
+(`blind::ring_hides`): the prover discards such a proof and proves again with fresh salts and ring
+pairs (at most three attempts), and the verifier rejects a proof whose `β` is in `F_p`. This is a
+privacy guard, not a soundness one.
 
 | ID | Constraint |
 |---|---|

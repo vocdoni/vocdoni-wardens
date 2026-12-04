@@ -3,13 +3,17 @@
 //! row 0 and receives the previous table's pair (ring order = instance order) on row 1. Each
 //! terminal is then uniform among vectors summing to zero, which is all a proof reveals.
 
-use p3_air::WindowAccess;
-use p3_field::{PrimeCharacteristicRing, PrimeField64};
-use p3_lookup::{Count, InteractionBuilder};
+use p3_air::{BaseAir, WindowAccess};
+use p3_batch_stark::{
+    BatchProof, BatchShape, BatchVerifierTranscript, CommonData, StarkGenericConfig,
+};
+use p3_commit::UnivariateStarkPcs;
+use p3_field::{ExtensionField, PrimeCharacteristicRing, PrimeField64};
+use p3_lookup::{Count, InteractionBuilder, LogUpGadget};
 use p3_matrix::dense::RowMajorMatrix;
 use zeroize::Zeroizing;
 
-use crate::config::{ConfigError, Val};
+use crate::config::{Challenge, Challenger, Config, ConfigError, Pcs, PublicConfig, Val};
 use crate::groups;
 
 pub const BLIND_BUS: &str = "blind";
@@ -126,26 +130,14 @@ pub fn with_ring_disabled<R>(f: impl FnOnce() -> R) -> R {
     groups::with_disabled(&[BLIND_RING], f)
 }
 
-/// The terminal instance `i` would publish without its `blind` lookups: what an observer who
-/// knows or guesses the witness recomputes from the proof's public challenges.
-#[cfg(test)]
-pub fn unmasked_terminal<A>(
+/// The LogUp challenges of every instance, `[prefix(bus), beta]` per lookup, replayed from the
+/// public data of an accepted proof exactly as `verify_batch` draws them.
+pub(crate) fn lookup_challenges<A: BaseAir<Val>>(
     airs: &[A],
-    i: usize,
-    traces: &[RowMajorMatrix<Val>],
     pvs: &[Vec<Val>],
-    proof: &p3_batch_stark::BatchProof<crate::config::Config>,
-    common: &p3_batch_stark::CommonData<crate::config::Config>,
-) -> Option<crate::config::Challenge>
-where
-    A: p3_air::BaseAir<Val>,
-{
-    use p3_batch_stark::{BatchShape, BatchVerifierTranscript, StarkGenericConfig};
-    use p3_commit::UnivariateStarkPcs;
-    use p3_lookup::{Kind, LogUpGadget, LookupProtocol};
-
-    use crate::config::{Challenge, Challenger, Pcs, PublicConfig};
-
+    proof: &BatchProof<Config>,
+    common: &CommonData<Config>,
+) -> Option<Vec<Vec<Challenge>>> {
     let public = PublicConfig::new();
     let cfg = public.inner();
     let preprocessed_widths = (0..airs.len())
@@ -156,7 +148,7 @@ where
         })
         .collect();
     let shape = BatchShape {
-        trace_widths: airs.iter().map(p3_air::BaseAir::<Val>::width).collect(),
+        trace_widths: airs.iter().map(BaseAir::<Val>::width).collect(),
         public_value_counts: pvs.iter().map(Vec::len).collect(),
         preprocessed_widths,
         has_preprocessed_commitment: common.preprocessed.is_some(),
@@ -177,8 +169,71 @@ where
     );
     // The transcript driver panics if dropped before its pattern completes.
     t.abort();
-    let challenges = challenges.ok()?;
+    challenges.ok()
+}
 
+/// Whether the ring hides the terminals of an accepted proof: false when the shared combiner
+/// `beta` lies in `F_p` (probability about 2^-64), or when no challenge can be replayed.
+pub(crate) fn ring_hides<A: BaseAir<Val>>(
+    airs: &[A],
+    pvs: &[Vec<Val>],
+    proof: &BatchProof<Config>,
+    common: &CommonData<Config>,
+) -> bool {
+    let challenges = lookup_challenges(airs, pvs, proof, common);
+    let beta = challenges
+        .as_ref()
+        .and_then(|c| c.iter().find_map(|i| i.get(1)));
+    beta.is_some_and(|b| !in_base_field(b))
+}
+
+/// With `beta` in `F_p`, `beta·rho0 + rho1` stays in `F_p`, so the masks are not uniform.
+fn in_base_field(beta: &Challenge) -> bool {
+    #[cfg(test)]
+    if FORCED_BASE_FIELD.with(|n| n.get().checked_sub(1).map(|k| n.set(k)).is_some()) {
+        return true;
+    }
+    ExtensionField::<Val>::is_in_basefield(beta)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_BASE_FIELD: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Runs `f` with the next `times` beta checks on this thread reporting a base-field `beta`,
+/// which no real transcript can be made to produce. Returns `f`'s result and the unused checks.
+#[cfg(test)]
+pub(crate) fn with_base_field_beta<R>(times: usize, f: impl FnOnce() -> R) -> (R, usize) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCED_BASE_FIELD.with(|n| n.set(0));
+        }
+    }
+    let _reset = Reset;
+    FORCED_BASE_FIELD.with(|n| n.set(times));
+    let r = f();
+    (r, FORCED_BASE_FIELD.with(|n| n.get()))
+}
+
+/// The terminal instance `i` would publish without its `blind` lookups: what an observer who
+/// knows or guesses the witness recomputes from the proof's public challenges.
+#[cfg(test)]
+pub fn unmasked_terminal<A>(
+    airs: &[A],
+    i: usize,
+    traces: &[RowMajorMatrix<Val>],
+    pvs: &[Vec<Val>],
+    proof: &BatchProof<Config>,
+    common: &CommonData<Config>,
+) -> Option<Challenge>
+where
+    A: BaseAir<Val>,
+{
+    use p3_lookup::{Kind, LookupProtocol};
+
+    let challenges = lookup_challenges(airs, pvs, proof, common)?;
     let blind = Kind::Global(BLIND_BUS.into());
     let mut lookups = Vec::new();
     let mut pairs = Vec::new();
@@ -188,7 +243,7 @@ where
         l.column = lookups.len();
         lookups.push(l);
     }
-    let pre = p3_air::BaseAir::<Val>::preprocessed_trace(airs.get(i)?);
+    let pre = BaseAir::<Val>::preprocessed_trace(airs.get(i)?);
     let (_, terminal) = LogUpGadget::new().generate_permutation::<Val, Challenge>(
         traces.get(i)?,
         &pre,
@@ -346,6 +401,17 @@ mod tests {
             Err(e) => panic!("rejected for another reason: {e}"),
             Ok(_) => panic!("proved with one random codeword"),
         }
+    }
+
+    #[test]
+    fn base_field_beta_is_detected() {
+        assert!(in_base_field(&Challenge::from(Val::from_u64(5))));
+        assert!(in_base_field(&Challenge::ZERO));
+        let ext = Challenge::new([Val::ONE, Val::TWO]);
+        assert!(!in_base_field(&ext));
+        let (forced, left) = with_base_field_beta(1, || in_base_field(&ext));
+        assert!(forced && left == 0);
+        assert!(!in_base_field(&ext));
     }
 
     #[test]

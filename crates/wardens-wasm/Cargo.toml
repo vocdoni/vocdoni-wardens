@@ -10,6 +10,10 @@ publish.workspace = true
 name = "ballot_stark_wasm"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# L1/L2 publish part of the credential (L2: the weight); only the timing harness enables them.
+fallback-levels = []
+
 [dependencies]
 circuit.workspace = true
 ballot.workspace = true
