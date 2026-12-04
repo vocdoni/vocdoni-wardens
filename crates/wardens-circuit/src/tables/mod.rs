@@ -98,7 +98,7 @@ impl Table {
             Self::Ballot(_) => ballot::BALLOT_HEIGHT,
             Self::Tmss(_) => tmss::TMSS_HEIGHT,
             Self::Blake3(_) => blake3::BLAKE3_HEIGHT,
-            Self::Keccak(_) => keccak::KECCAK_HEIGHT,
+            Self::Keccak(t) => t.height(),
             Self::Sponge(_) => sponge::SPONGE_HEIGHT,
             Self::Sib(_) => sib::SIB_HEIGHT,
             Self::Poly(_) => poly::POLY_HEIGHT,

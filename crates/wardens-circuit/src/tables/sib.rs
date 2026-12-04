@@ -503,7 +503,7 @@ mod tests {
             Table::SibFeed(c),
         ];
         let traces = vec![
-            fill_keccak(&b.inputs),
+            fill_keccak(&b.inputs, KeccakTable::new(SPONGE_PERMS).unwrap().height()),
             fill_sponge(&air, &b.inputs),
             sib,
             ring(sponge::Feed::HEIGHT),

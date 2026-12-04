@@ -547,7 +547,7 @@ pub(crate) mod testkit {
             u32::from_le_bytes(b.digest[4 * w..4 * w + 4].try_into().unwrap())
         });
         Case {
-            keccak: fill_keccak(&inputs),
+            keccak: fill_keccak(&inputs, KeccakTable::new(SPONGE_PERMS).unwrap().height()),
             sponge: fill_sponge(&air, &inputs),
             feed: Feed {
                 digest: words,
@@ -665,7 +665,7 @@ mod tests {
     use crate::config::Challenge;
     use crate::groups::with_disabled;
     use crate::tables::Table;
-    use crate::tables::keccak::{KEC_SEND, fill_keccak};
+    use crate::tables::keccak::{KEC_SEND, KeccakTable, fill_keccak};
 
     fn code(lane: &[Src; 4]) -> String {
         match lane {
@@ -882,7 +882,7 @@ mod tests {
         let mut c = honest();
         let mut other = c.inputs.clone();
         other[SPONGE_PERMS - 1][24] ^= 1;
-        c.keccak = fill_keccak(&other);
+        c.keccak = fill_keccak(&other, KeccakTable::new(SPONGE_PERMS).unwrap().height());
         let mut out = other[SPONGE_PERMS - 1];
         keccak_f1600(&mut out);
         for (l, &v) in out.iter().enumerate() {
