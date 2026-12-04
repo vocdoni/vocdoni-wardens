@@ -10,7 +10,8 @@
 - `bits(x[0..m]) = Σ_k x_k·2^k`. A bit column is Boolean only where a group says so.
 - A word is the little-endian u32 of 4 consecutive bytes. A 64-bit Keccak lane travels as four 16-bit
   limbs, little-endian.
-- `pv[i]` is public value `i` of the T_tmss instance (`ballot::public`); no other instance has any.
+- The statement has six tables (§Levels). `pv[i]` is public value `i` of the T_tmss instance, laid
+  out as in §Public values (`ballot::public`); no other instance has any.
 - A transition constraint holds on every row but the last. A selector that gates a transition is stored
   on the local row and named `*_next`; no constraint reads a preprocessed next row.
 - On a bus, a send has count `+c` and a receive `−c`; every count is a preprocessed 0/1 selector or the
@@ -32,11 +33,33 @@ trailing or missing bytes and any other version are rejected.
 
 Verification, in order: decode the proof; the statement and its setup are the election's, built
 once from the policy and the trusted CSP key (`tr` for T_sponge, `Â`, `T̂` for T_poly); public
-values from the package and the policy, `ctx` computed there (§R-SHA); `stark::verify`. Nothing of the credential is public and nothing is checked natively: the
+values from the package and the policy, `ctx` computed there (§Public values); `stark::verify`;
+then the LogUp `β` check of §BLIND. Nothing of the credential is public or checked natively: the
 full chain `(eid, voter_id, weight)` → `μ` → `c̃'` → `c` → `w1` is in the STARK (§R-CRED, §SPONGE,
 §SIB, §R-MLDSA).
 The prover maps a credential whose SampleInBall exhausts one squeeze block to
 `ProveError::Exhausted`.
+
+## §Public values
+
+`ballot::public::public_values` builds them from the parsed package and the verifier's policy,
+never from a proof; it refuses a package of another election or with the wrong `e` or `h` count.
+A word is the LE u32 of 4 bytes; total `112 + νL + 8ν`.
+
+| Offset | Count | Value |
+|---|---|---|
+| 0 | 8 | params_digest words of the policy |
+| 8 | 32 | eid bytes |
+| 40 | 32 | voter_id bytes (`TMSS-CRED`) |
+| 72 | 32 | nonce bytes |
+| 104 (`PV_CTX`) | 8 | words of `ctx = ballot_ctx(eid, voter_id, nonce)` (`TMSS-BLK`) |
+| 112 (`PV_E`) | `νL` | `e_{i,l}`, warden-major (`MASK-E`) |
+| `112 + νL` | `8ν` | words of `h_i` (`COM-H`) |
+
+No constraint reads the eid or nonce bytes: eid is a T_sponge constant from the policy (§R-CRED)
+and the nonce enters through `ctx`, which only the verifier computes. A proof whose nonce bytes
+are another package's but whose `ctx` is its own satisfies every constraint and is rejected for
+that package (`ctx_is_recomputed_from_the_package_nonce`). All public values enter the transcript.
 
 ## §R-BAL
 
@@ -133,8 +156,11 @@ Soundness.
 - `a[l][0]` is the lane T_ballot packed, and the θ coefficients are the same on every row, so
   `s_{i,l} = f_l(i)` with `deg f_l < θ` for every warden: the shares are a Shamir sharing of the
   lanes by construction. Shares shifted by `δ_i = g(i)` while `a` stays fail `SHA-EVAL`.
-- Domain separation: every wardens SHAKE input starts with `76 01`, has 68 or `68 + 8L` bytes and
-  is absorbed in one block; ML-DSA's SHAKE inputs start with `tr` or `μ` (§SPONGE).
+- Domain separation (audit F8, as in the wardens README): the wardens SHAKE inputs here are 68
+  bytes (mask) and `68 + 8L ≤ 132` (commitment, `L ≤ 8`), the ML-DSA ones 172 (`μ`), 832 (`c̃'`)
+  and 48 (SampleInBall, §SPONGE), so no length is shared. Beyond this statement the only shared
+  length is 172, a commitment at 13 fields, where equality needs `ctx = tr[36..64] ‖ 00 00 ‖ "vo"`,
+  a BLAKE3 preimage. Within wardens, `kind` and `i` separate the inputs.
 
 ## §R-MASK
 
@@ -345,8 +371,11 @@ Soundness.
   by the policy and voter_id and the ballot's private weight from T_tmss (§R-CRED), derives
   `c̃' = SHAKE256(μ || w1Encode(w1))` with `w1` from T_poly and squeezes perm 9 from `c̃'`, T_sib
   samples `c` from it, and T_poly proves `w1 = UseHint(h, A·z − c·t1·2^13)`. A credential for
-  another weight gives another `c` than the one T_poly verifies (`neg_tmss_cred_other_weight_l0`,
-  rejected on `cred` or `c_coef`).
+  another weight or voter gives another `c` than the one T_poly verifies
+  (`neg_tmss_cred_other_weight_l0`, `neg_tmss_cred_voter_id_other_credential_l0`, rejected on
+  `cred` or `c_coef`); one for another election or under another CSP key absorbs an `eid` or `tr`
+  other than T_sponge's constants (`neg_spg_fix_eid_other_election_l0`,
+  `neg_spg_fix_other_csp_key_l0`).
 
 ## §R-MLDSA
 
