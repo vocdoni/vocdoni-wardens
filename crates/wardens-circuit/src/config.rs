@@ -13,6 +13,7 @@ use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
 use p3_uni_stark::StarkConfig;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use zeroize::Zeroizing;
 
 pub type Val = Goldilocks;
 pub type Challenge = BinomialExtensionField<Val, 2>;
@@ -58,7 +59,7 @@ pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
     }
 }
 
-fn config_from_seeds(mmcs_seed: [u8; 32], pcs_seed: [u8; 32]) -> Config {
+fn config_from_seeds(mmcs_seed: [u8; 32], pcs_seed: [u8; 32], codewords: usize) -> Config {
     let mmcs = Mmcs::new(
         FieldHash::new(Blake3),
         Compress::new(Blake3),
@@ -70,36 +71,74 @@ fn config_from_seeds(mmcs_seed: [u8; 32], pcs_seed: [u8; 32]) -> Config {
         Dft::default(),
         mmcs,
         fri,
-        NUM_RANDOM_CODEWORDS,
+        codewords,
         StdRng::from_seed(pcs_seed),
     );
     Config::new(pcs, Challenger::from_hasher(vec![], Blake3))
 }
 
-/// Prover config: Merkle salts and random codewords come from OS randomness
-/// (`crypto.getRandomValues` in the browser).
-pub fn prover_config() -> Result<Config, ConfigError> {
-    let mut seeds = [[0u8; 32]; 2];
-    for seed in &mut seeds {
-        getrandom::fill(seed).map_err(ConfigError::Entropy)?;
+/// The only config `stark::prove` accepts: Merkle salts and random codewords come from OS
+/// randomness (`crypto.getRandomValues` in the browser), fresh for every proof.
+pub struct ProverConfig(Config);
+
+/// Config for committing the public preprocessed traces and for verifying. Its seeds are public,
+/// so proving with it would break zero knowledge; the type keeps it out of `stark::prove`.
+pub struct PublicConfig(Config);
+
+impl ProverConfig {
+    /// Draws two independent seeds, one for the Merkle salts and one for the PCS codewords.
+    pub fn from_os() -> Result<Self, ConfigError> {
+        let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
+        for seed in seeds.iter_mut() {
+            getrandom::fill(seed).map_err(ConfigError::Entropy)?;
+        }
+        Ok(Self(config_from_seeds(
+            seeds[0],
+            seeds[1],
+            NUM_RANDOM_CODEWORDS,
+        )))
     }
-    Ok(config_from_seeds(seeds[0], seeds[1]))
+
+    /// Deterministic prover config, for reproducible tests only.
+    #[cfg(test)]
+    pub(crate) fn seeded(seed: u64) -> Self {
+        let mut s = [0u8; 32];
+        s[..8].copy_from_slice(&seed.to_le_bytes());
+        let mut t = s;
+        t[31] = 1;
+        Self(config_from_seeds(s, t, NUM_RANDOM_CODEWORDS))
+    }
+
+    pub(crate) const fn inner(&self) -> &Config {
+        &self.0
+    }
 }
 
-/// Public config for committing preprocessed traces and for verifying. Proving with it would
-/// make every salt public and break zero knowledge.
-pub fn public_config() -> Config {
-    config_from_seeds(PUBLIC_SETUP_SEED, PUBLIC_SETUP_SEED)
+impl PublicConfig {
+    pub fn new() -> Self {
+        Self(config_from_seeds(
+            PUBLIC_SETUP_SEED,
+            PUBLIC_SETUP_SEED,
+            NUM_RANDOM_CODEWORDS,
+        ))
+    }
+
+    pub(crate) const fn inner(&self) -> &Config {
+        &self.0
+    }
 }
 
-/// Deterministic prover config, for reproducible tests only.
+impl Default for PublicConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Seeded prover config with `n` random codewords, to show that hiding below the extension
+/// degree is refused.
 #[cfg(test)]
-pub(crate) fn seeded_prover_config(seed: u64) -> Config {
-    let mut s = [0u8; 32];
-    s[..8].copy_from_slice(&seed.to_le_bytes());
-    let mut t = s;
-    t[31] = 1;
-    config_from_seeds(s, t)
+pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
+    ProverConfig(config_from_seeds([3; 32], [4; 32], n))
 }
 
 #[cfg(test)]

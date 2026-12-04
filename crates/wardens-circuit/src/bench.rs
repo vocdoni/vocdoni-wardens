@@ -7,10 +7,9 @@ use p3_keccak_air::NUM_ROUNDS;
 use p3_matrix::dense::RowMajorMatrix;
 
 use crate::blake3_trace::{Compression, IV};
-use crate::config::{MIN_TABLE_HEIGHT, Val};
-use crate::toy::{
-    Batch, Error, Table, WideAir, prove, push_blake3, push_cube_pair, push_keccak, setup, verify,
-};
+use crate::config::{MIN_TABLE_HEIGHT, ProverConfig, PublicConfig, Val};
+use crate::stark::{StarkError, prove, setup, verify};
+use crate::toy::{Batch, Table, WideAir, push_blake3, push_cube_pair, push_keccak};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BenchShape {
@@ -167,20 +166,34 @@ impl fmt::Display for BenchReport {
 }
 
 /// Builds, proves and verifies `shape`; `now` returns milliseconds from any fixed origin.
-pub fn run(shape: &BenchShape, now: &dyn Fn() -> f64) -> Result<BenchReport, Error> {
+pub fn run(shape: &BenchShape, now: &dyn Fn() -> f64) -> Result<BenchReport, StarkError> {
     use p3_matrix::Matrix;
     let t0 = now();
     let batch = shape.build();
     let t1 = now();
     let heights = batch.heights();
-    let data = setup(&batch.airs, &heights)?;
+    let pvs = vec![vec![]; batch.airs.len()];
+    let data = setup(&PublicConfig::new(), &batch.airs, &heights)?;
     let t2 = now();
-    let proof = prove(&data, &batch)?;
+    let proof = prove(
+        &ProverConfig::from_os()?,
+        &data,
+        &batch.airs,
+        &batch.traces,
+        &pvs,
+    )?;
     let t3 = now();
-    verify(&data.common, &batch.airs, &heights, &proof)?;
+    verify(
+        &PublicConfig::new(),
+        &data.common,
+        &batch.airs,
+        &heights,
+        &proof,
+        &pvs,
+    )?;
     let t4 = now();
     let proof_bytes = postcard::to_allocvec(&proof)
-        .map_err(|e| Error::Prove(e.to_string()))?
+        .map_err(|e| StarkError::Prove(e.to_string()))?
         .len();
     Ok(BenchReport {
         cells: batch.cells(),
