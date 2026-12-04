@@ -14,7 +14,7 @@ if (!pkgPath || !dir || !(runs >= 1)) {
 }
 const now = () => performance.now();
 const t0 = now();
-const { prove_timed } = createRequire(import.meta.url)(pkgPath);
+const { prove_timed, memory_bytes } = createRequire(import.meta.url)(pkgPath);
 const loadMs = now() - t0;
 const read = (name) => readFileSync(join(dir, name));
 const [policy, pkg, witness, credential] =
@@ -30,7 +30,7 @@ for (let run = 1; run <= runs; run++) {
   last = out.proof;
   const kind = run === 1 ? 'cold' : 'warm';
   console.log(`{"target":"wasm","run":${run},"kind":"${kind}","wall_ms":${wall.toFixed(1)},` +
-    `"timings":${out.timings}}`);
+    `"mem_bytes":${memory_bytes()},"timings":${out.timings}}`);
 }
 writeFileSync(join(dir, 'proof.bin'), last);
 const warm = walls.slice(1);
@@ -39,5 +39,6 @@ console.log(JSON.stringify({
   cold_ms: Number(walls[0].toFixed(1)),
   warm_ms: warmMs === null ? null : Number(warmMs.toFixed(1)),
   proof_bytes: last.length,
+  mem_bytes: memory_bytes(),
   load_ms: Number(loadMs.toFixed(1)),
 }));

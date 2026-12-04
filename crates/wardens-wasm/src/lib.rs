@@ -155,6 +155,12 @@ mod web {
         super::prove_bytes(policy, package, witness, credential).map_err(|e| JsError::new(&e))
     }
 
+    /// Bytes of WASM linear memory; it only grows, so the value after a call is the peak so far.
+    #[wasm_bindgen]
+    pub fn memory_bytes() -> f64 {
+        (core::arch::wasm32::memory_size::<0>() * 65536) as f64
+    }
+
     #[wasm_bindgen(getter_with_clone)]
     pub struct TimedProof {
         pub proof: Vec<u8>,
