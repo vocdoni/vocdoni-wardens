@@ -128,8 +128,8 @@ batch.
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 
 The vocdoni-wardens crates come in as path dependencies, so this repo must sit next to a
-`vocdoni-wardens` checkout at `91d1909` or later (the validator injection `2e42926` and the
-witness export `18d6597`).
+`vocdoni-wardens` checkout at `2b3d169` or later (SHAKE256 masks and commitments, raw-tuple
+credentials, package version 2).
 
 The proof has six tables. Each one does one job and passes values to the others over LogUp
 buses with tagged tuples:
