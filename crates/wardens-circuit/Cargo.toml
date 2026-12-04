@@ -35,7 +35,7 @@ thiserror.workspace = true
 
 [features]
 # FRI profile P16 instead of the default P8; prover and verifier must be built alike.
-fri-p16 = []
+fri-p8 = []
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }

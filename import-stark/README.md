@@ -198,16 +198,18 @@ on the policy, so it is built once per election and cached.
 
   | Profile | Conjectured bits | Proven bits |
   |---|---|---|
-  | P8 (default) | 100.3 (100.26 to 100.33) | about 51 (50.95 to 50.98) |
-  | P16 (`fri-p16`) | 101.2 to 102.3 | about 60 (59.97 to 59.98) |
+  | P16 (default) | 101.2 to 102.3 | about 60 (59.97 to 59.98) |
+  | P8 (`fri-p8`) | 100.3 (100.26 to 100.33) | about 51 (50.95 to 50.98) |
 
-- FRI profiles. P8 is the default: blow-up 8 (`log_blowup = 3`), 34 queries, no proof of work.
-  P16 (cargo feature `fri-p16`) uses blow-up 16, 22 queries, a 16-bit proof of work on the
-  queries (the prover grinds about 2^16 hashes) and a 2-bit proof of work on the batch
-  combination. P16 buys a smaller proof (about 1.5 MB instead of 2.2 MB) and a proven bound
-  about 9 bits higher, and costs about 1.6 times the prove time and about twice the WASM memory.
-  Pick P8 when browser speed and memory matter, P16 when proof size or the proven bound matter.
-  Neither reaches 128 bits.
+- FRI profiles. P16 is the default: blow-up 16 (`log_blowup = 4`), 22 queries, a 16-bit proof
+  of work on the queries (the prover grinds about 2^16 hashes) and a 2-bit proof of work on the
+  batch combination. It is the default for its security margin: slightly higher conjectured
+  security and a proven bound about 9 bits higher than P8, plus a third smaller proof (about
+  1.5 MB instead of 2.2 MB). It costs about 1.6 times the prove time and about twice the WASM
+  memory (about 1 GB from 6 wardens up). P8 (cargo feature `fri-p8`: blow-up 8, 34 queries, no
+  proof of work) still meets the 100-bit conjectured target and suits low-end phones where
+  browser speed or memory matters more. Prover and verifier must be built with the same profile;
+  a proof from the other one is rejected by its version byte. Neither reaches 128 bits.
 - Binding. The policy digest is a public value, so a proof is bound to one election's
   parameters. Everything else public comes from the package. `ctx` is recomputed by the verifier
   from the package, so a proof cannot reuse another package's nonce.
@@ -268,15 +270,15 @@ cargo test --release -p e2e -- --nocapture   # the end-to-end run, with its timi
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/wasm-bench.sh ballot 3          # WASM and native timing, 3 runs
-# full form: [FRI_PROFILE=p16] [WASM_BENCH_REPORT_ONLY=1] scripts/wasm-bench.sh ballot [runs] [nu] [theta] [n]
-cargo test --release --workspace --features circuit/fri-p16   # the P16 profile
+# full form: [FRI_PROFILE=p8] [WASM_BENCH_REPORT_ONLY=1] scripts/wasm-bench.sh ballot [runs] [nu] [theta] [n]
+cargo test --release --workspace --features circuit/fri-p8    # the P8 profile
 ```
 
 Debug builds prove slowly and their constraint checks panic instead of returning an error, so run
 the tests in release. `scripts/wasm-bench.sh` needs the `wasm-bindgen` CLI at the version in
 `Cargo.lock` (it prints the install command if it is missing). It fails if the cold WASM call
 takes more than 15 s or the proof exceeds 8 MiB (`WASM_BENCH_REPORT_ONLY=1` reports instead), and
-it prints the WASM memory. `FRI_PROFILE=p16` builds everything with the `fri-p16` feature.
+it prints the WASM memory. `FRI_PROFILE=p8` builds everything with the `fri-p8` feature (P16 is the default).
 
 ## Known limits and follow-ups
 

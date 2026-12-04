@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Ballot prove time in WASM (Node 22 = V8, one thread, simd128 + BLAKE3 wasm SIMD) and natively,
 # on the same prover (crates/wasm). Usage: scripts/wasm-bench.sh ballot [runs] [nu] [theta] [n]
-# (defaults 3 5 3 8). FRI_PROFILE=p16 builds with --features fri-p16. Fails if the cold WASM call
+# (defaults 3 5 3 8). The default build uses the P16 FRI profile; FRI_PROFILE=p8 builds with
+# --features fri-p8. Fails if the cold WASM call
 # exceeds WASM_BENCH_MAX_COLD_MS (15000) or the proof exceeds 8 MiB; WASM_BENCH_REPORT_ONLY=1
 # reports instead. mem_bytes is the WASM linear memory after the cold call (its peak).
 set -euo pipefail
@@ -18,7 +19,7 @@ n=${5:-8}
 max_cold_ms=${WASM_BENCH_MAX_COLD_MS:-15000}
 max_proof_bytes=$((8 << 20))
 feat=()
-[ "${FRI_PROFILE:-p8}" = p16 ] && feat=(--features fri-p16)
+[ "${FRI_PROFILE:-p16}" = p8 ] && feat=(--features fri-p8)
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 

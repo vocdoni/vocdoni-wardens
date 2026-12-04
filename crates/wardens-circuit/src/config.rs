@@ -29,9 +29,15 @@ pub type Config = StarkConfig<Pcs, Challenge, Challenger>;
 
 pub use profile::*;
 
-/// FRI profile P8 (default) or P16 (feature `fri-p16`). A build has one, so neither a proof nor
+/// FRI profile P16 (default) or P8 (feature `fri-p8`). A build has one, so neither a proof nor
 /// a policy can pick the verifier's parameters; prover and verifier builds must agree.
-#[cfg(not(feature = "fri-p16"))]
+///
+/// P16 is the default because it has more security margin: about 101-102 conjectured and 60
+/// proven bits against P8's 100.3 and 51, with a third smaller proof (1.5 MB vs 2.2 MB). Its cost
+/// is about twice the proving time and memory (~1 GB of WASM memory from 6 wardens up). Build
+/// with `--features fri-p8` where browser speed or memory matters more (low-end phones): P8 still
+/// meets the 100-bit conjectured target.
+#[cfg(feature = "fri-p8")]
 mod profile {
     pub const PROFILE: &str = "P8";
     pub const LOG_BLOWUP: usize = 3;
@@ -43,7 +49,7 @@ mod profile {
     pub const MIN_PROVEN_LDR_BITS: f64 = 50.0;
 }
 
-#[cfg(feature = "fri-p16")]
+#[cfg(not(feature = "fri-p8"))]
 mod profile {
     pub const PROFILE: &str = "P16";
     pub const LOG_BLOWUP: usize = 4;
@@ -362,10 +368,10 @@ mod tests {
             fri.log_final_poly_len,
             fri.max_log_arity,
         );
-        let want = if cfg!(feature = "fri-p16") {
-            ("P16", (4, 22, 16, 2, 0, 0, 1), 59.0)
-        } else {
+        let want = if cfg!(feature = "fri-p8") {
             ("P8", (3, 34, 0, 0, 0, 0, 1), 50.0)
+        } else {
+            ("P16", (4, 22, 16, 2, 0, 0, 1), 59.0)
         };
         assert_eq!((PROFILE, got, MIN_PROVEN_LDR_BITS), want);
         assert_eq!(
