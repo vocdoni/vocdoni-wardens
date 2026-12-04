@@ -2,7 +2,7 @@
 //! config, `prove` only the OS-seeded one, so salts are never public and the preprocessed
 //! commitment is always rebuilt from public data, never read from a proof.
 
-use p3_air::Air;
+use p3_air::{Air, BaseAir};
 use p3_batch_stark::folder::{
     ProverConstraintFolderWithLookups, VerifierConstraintFolderWithLookups,
 };
@@ -60,6 +60,12 @@ where
         return Err(StarkError::Shape);
     }
     let bits = ext_degree_bits(cfg, heights).ok_or(StarkError::Shape)?;
+    // batch-stark asserts this instead of returning an error.
+    for (air, &h) in airs.iter().zip(heights) {
+        if BaseAir::<Val>::preprocessed_trace(air).is_some_and(|p| p.height() != h) {
+            return Err(StarkError::Shape);
+        }
+    }
     let pd = ProverData::from_airs_and_degrees(cfg, airs, &bits)
         .map_err(|e| StarkError::Setup(format!("{e:?}")))?;
     // batch-stark leaves the uniform-width check of every bus to the caller.
@@ -215,6 +221,13 @@ mod tests {
             let res = setup(&PublicConfig::new(), &airs, heights);
             assert!(matches!(res, Err(StarkError::Shape)), "{heights:?}");
         }
+    }
+
+    #[test]
+    fn setup_refuses_preprocessed_height_mismatch() {
+        let airs = [Table::Producer(Producer { height: 256 })];
+        let res = setup(&PublicConfig::new(), &airs, &[128]);
+        assert!(matches!(res, Err(StarkError::Shape)));
     }
 
     #[test]
