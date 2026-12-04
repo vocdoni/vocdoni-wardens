@@ -1,13 +1,12 @@
-//! T_tmss (STATEMENT.md §R-SHA, §R-MASK, §R-COM, §R-DIG): one row per BLAKE3 compression of
+//! T_tmss (STATEMENT.md §R-SHA, §R-MASK, §R-COM, §R-CRED): one row per BLAKE3 compression of
 //! `ballot::blake3_ref::schedule`, in its order. A preprocessed schedule fixes each row's hash,
 //! counter, length, flags and chaining rule (F11); the compressions come from T_blake3 over the
-//! `blake3` bus, and row 0 takes the lanes and weight from T_ballot over `ballot_out`.
+//! `blake3` bus. Row 0 takes the lanes and weight from T_ballot over `ballot_out` and sends the
+//! public voter_id words and the weight to T_sponge over `cred`.
 
 use core::ops::Range;
 
-use ballot::blake3_ref::{
-    CREDENTIAL_CONTEXT, HashKind, SHARE_COMMIT_CONTEXT, Scheduled, context_key, schedule,
-};
+use ballot::blake3_ref::{HashKind, SHARE_COMMIT_CONTEXT, Scheduled, context_key, schedule};
 use ballot::public::{PV_E, PV_EID, PV_NONCE, PV_VOTER_ID, num_public_values, pv_h};
 use p3_air::{AirBuilder, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing};
@@ -20,7 +19,7 @@ use wardens_protocol::params::MAX_NU;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::blind::RING_MAIN;
-use crate::bus::{BALLOT_OUT_BUS, BLAKE3_BUS, DIGEST_BUS, TAG_BALLOT, TAG_DIGEST};
+use crate::bus::{BALLOT_OUT_BUS, BLAKE3_BUS, CRED_BUS, TAG_BALLOT, TAG_CRED};
 use crate::config::{MIN_TABLE_HEIGHT, Val};
 use crate::groups;
 
@@ -34,13 +33,13 @@ pub const B3_CV: &str = "B3-CV";
 pub const B3_MSG: &str = "B3-MSG";
 pub const MASK_E: &str = "MASK-E";
 pub const COM_H: &str = "COM-H";
-pub const DIG_SEND: &str = "DIG-SEND";
+pub const TMSS_CRED: &str = "TMSS-CRED";
 
 pub const TMSS_HEIGHT: usize = MIN_TABLE_HEIGHT;
 /// The ballot policy has at most 8 fields, hence at most 8 lanes.
 pub const MAX_LANES: u8 = 8;
-/// Kind columns: MB0, MO0, MO1, CB0..CB3, DB0, DB1.
-pub const KINDS: usize = 9;
+/// Kind columns: MB0, MO0, MO1, CB0..CB3.
+pub const KINDS: usize = 7;
 const SHARE_BITS: usize = 64;
 const KEY_BITS: usize = 256;
 /// `2^32 − 1`, the high half of the only non-canonical 64-bit encodings (`s + p`).
@@ -62,7 +61,6 @@ fn kind_col(k: HashKind) -> Option<usize> {
         HashKind::MaskB0 => Some(0),
         HashKind::MaskOut(t @ 0..2) => Some(1 + usize::from(t)),
         HashKind::Com(b @ 0..4) => Some(3 + usize::from(b)),
-        HashKind::Dig(b @ 0..2) => Some(7 + usize::from(b)),
         _ => None,
     }
 }
@@ -93,7 +91,7 @@ impl RowShape {
         use HashKind::*;
         self.warden == next.warden
             && match (self.kind, next.kind) {
-                (MaskB0, MaskOut(0)) | (Dig(0), Dig(1)) => true,
+                (MaskB0, MaskOut(0)) => true,
                 (Com(a), Com(b)) => b == a + 1,
                 _ => false,
             }
@@ -151,7 +149,6 @@ pub struct TmssPreLayout {
     pub same_cv_next: usize,
     pub same_warden_next: usize,
     pub ballot_row: usize,
-    pub dig_send: usize,
     pub width: usize,
 }
 
@@ -164,14 +161,14 @@ fn allocator() -> impl FnMut(usize) -> usize {
     }
 }
 
-/// The TMSS table of one statement, with the credential digest rows.
+/// The TMSS table of one statement.
 #[derive(Clone, Debug)]
 pub struct TmssAir {
     nu: u8,
     theta: u8,
     lanes: u8,
-    /// Derive-key context keys of `share_commit` and of the credential digest.
-    ctx_keys: [[u32; 8]; 2],
+    /// Derive-key context key of `share_commit`.
+    com_key: [u32; 8],
     rows: Vec<RowShape>,
 }
 
@@ -186,22 +183,12 @@ impl TmssAir {
         // The shape of the schedule does not depend on the data it hashes.
         let n = usize::from(nu);
         let zero = vec![vec![0u64; usize::from(lanes)]; n];
-        let sched = schedule(
-            &[0; 32],
-            &[0; 32],
-            &[0; 32],
-            &vec![[0; 32]; n],
-            &zero,
-            Some(0),
-        );
+        let sched = schedule(&[0; 32], &[0; 32], &[0; 32], &vec![[0; 32]; n], &zero);
         let air = Self {
             nu,
             theta,
             lanes,
-            ctx_keys: [
-                context_key(SHARE_COMMIT_CONTEXT),
-                context_key(CREDENTIAL_CONTEXT),
-            ],
+            com_key: context_key(SHARE_COMMIT_CONTEXT),
             rows: sched.iter().map(RowShape::of).collect(),
         };
         if air.rows.len() > TMSS_HEIGHT || air.rows.iter().any(|r| kind_col(r.kind).is_none()) {
@@ -282,7 +269,6 @@ impl TmssAir {
             same_cv_next: take(1),
             same_warden_next: take(1),
             ballot_row: take(1),
-            dig_send: take(1),
             width: take(0),
         }
     }
@@ -295,7 +281,7 @@ impl TmssAir {
         let next = self.rows.get(r + 1);
         [
             row.kind == HashKind::MaskB0,
-            matches!(row.kind, HashKind::Com(0) | HashKind::Dig(0)),
+            row.kind == HashKind::Com(0),
             next.is_some_and(|n| row.chains_to(n)),
             next.is_some_and(|n| row.same_cv_as(n)),
         ]
@@ -335,11 +321,7 @@ impl TmssAir {
             row[p.flags] = F::from_u32(s.flags);
             row[p.cv_key] = F::from_bool(cv_key);
             row[p.cv_const] = F::from_bool(cv_const);
-            let key = match s.kind {
-                HashKind::Com(0) => Some(self.ctx_keys[0]),
-                HashKind::Dig(0) => Some(self.ctx_keys[1]),
-                _ => None,
-            };
+            let key = (s.kind == HashKind::Com(0)).then_some(self.com_key);
             for (cell, w) in row[p.cvc..p.cvc + 8]
                 .iter_mut()
                 .zip(key.unwrap_or_default())
@@ -353,7 +335,6 @@ impl TmssAir {
                 .get(r + 1)
                 .is_some_and(|n| s.warden.is_some() && n.warden == s.warden);
             row[p.same_warden_next] = F::from_bool(same_warden);
-            row[p.dig_send] = F::from_bool(s.kind == HashKind::Dig(1));
         }
         m
     }
@@ -480,12 +461,9 @@ impl TmssAir {
                 let Some(col) = kind_col(kind) else { continue };
                 let mut g = b.when(pre[p.kind + col]);
                 for w in 0..16 {
-                    let want = match message_word(kind, w, lanes) {
-                        Word::Weight => weight.clone(),
-                        Word::Bytes(srcs) => (srcs.into_iter().enumerate())
-                            .map(|(t, s)| byte(s) * k(1 << (8 * t)))
-                            .sum(),
-                    };
+                    let want: AB::Expr = (message_word(kind, w, lanes).into_iter().enumerate())
+                        .map(|(t, s)| byte(s) * k(1 << (8 * t)))
+                        .sum();
                     g.assert_eq(local[l.blk + w], want);
                 }
             }
@@ -518,15 +496,18 @@ impl TmssAir {
                 g.assert_eq(local[l.out + w], public);
             }
         }
-        if groups::on(DIG_SEND) {
-            for w in 0..8u32 {
-                let fields = [k((TAG_DIGEST + w).into()), local[l.out + w as usize].into()];
-                b.push_interaction(
-                    DIGEST_BUS,
-                    fields,
-                    Count::bounded(pre[p.dig_send].into(), 1),
-                );
+        // Row 0 only: the public voter_id words and the weight T_ballot range-checked.
+        if groups::on(TMSS_CRED) {
+            let send = || Count::bounded(pre[p.ballot_row].into(), 1);
+            for w in 0..8 {
+                let word: AB::Expr = (0..4)
+                    .map(|t| pv[PV_VOTER_ID + 4 * w + t].into() * k(1 << (8 * t)))
+                    .sum();
+                let tag = k(u64::from(TAG_CRED) + w as u64);
+                b.push_interaction(CRED_BUS, [tag, word], send());
             }
+            let tag = k(u64::from(TAG_CRED) + 8);
+            b.push_interaction(CRED_BUS, [tag, weight], send());
         }
     }
 
@@ -561,12 +542,6 @@ enum Src {
     Share(usize, usize),
 }
 
-enum Word {
-    Bytes([Src; 4]),
-    /// DB1 word 0: the weight itself, which word 1 = 0 then bounds below `2^32`.
-    Weight,
-}
-
 /// `MASK_LABEL (23) || eid || voter_id || nonce || i`, zero-padded.
 fn mask_byte(p: usize) -> Src {
     match p {
@@ -593,27 +568,15 @@ fn com_byte(p: usize, lanes: usize) -> Src {
     }
 }
 
-/// `eid || voter_id` of the digest message; its weight word is handled by [`message_word`].
-fn dig_byte(p: usize) -> Src {
-    match p {
-        0..32 => Src::Pub(PV_EID + p),
-        32..64 => Src::Pub(PV_VOTER_ID + p - 32),
-        _ => Src::Const(0),
-    }
-}
-
-/// Source of block word `w` of a compression of kind `kind`.
-fn message_word(kind: HashKind, w: usize, lanes: usize) -> Word {
-    let bytes = |base: usize, f: &dyn Fn(usize) -> Src| {
-        Word::Bytes(core::array::from_fn(|t| f(base + 4 * w + t)))
+/// Sources of the 4 bytes of block word `w` of a compression of kind `kind`.
+fn message_word(kind: HashKind, w: usize, lanes: usize) -> [Src; 4] {
+    let bytes = |base: usize, f: &dyn Fn(usize) -> Src| -> [Src; 4] {
+        core::array::from_fn(|t| f(base + 4 * w + t))
     };
     match kind {
         HashKind::MaskB0 => bytes(0, &mask_byte),
         HashKind::MaskOut(_) => bytes(64, &mask_byte),
         HashKind::Com(b) => bytes(64 * usize::from(b), &|p| com_byte(p, lanes)),
-        HashKind::Dig(0) => bytes(0, &dig_byte),
-        HashKind::Dig(_) if w == 0 => Word::Weight,
-        HashKind::Dig(_) => Word::Bytes([Src::Const(0); 4]),
     }
 }
 
@@ -672,7 +635,7 @@ pub fn tmss_schedule(
     w: &TmssWitness,
 ) -> Result<Vec<Scheduled>, TmssError> {
     w.check(air)?;
-    let sched = schedule(eid, voter_id, nonce, &w.keys, &w.shares, Some(w.weight));
+    let sched = schedule(eid, voter_id, nonce, &w.keys, &w.shares);
     check_schedule(air, &sched)?;
     Ok(sched)
 }
@@ -755,17 +718,17 @@ fn write_bits(cells: &mut [Val], x: u64) {
     }
 }
 
-/// Test-only `digest` receiver: preprocessed `sel` (row 0) and the 8 expected digest words,
-/// i.e. the test plays T_sponge. Gated by `DIG-SEND` too, so the kill switch removes both ends.
+/// Test-only `cred` receiver: preprocessed `sel` (row 0) and the 9 words T_sponge absorbs, i.e.
+/// the test plays T_sponge. Gated by `TMSS-CRED` too, so the kill switch removes both ends.
 #[cfg(test)]
 #[derive(Clone, Debug)]
-pub struct DigestSink {
-    pub words: [u32; 8],
+pub struct CredSink {
+    pub words: [u32; 9],
 }
 
 #[cfg(test)]
-impl DigestSink {
-    pub const PRE_WIDTH: usize = 9;
+impl CredSink {
+    pub const PRE_WIDTH: usize = 10;
 
     pub fn preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {
         let mut values = F::zero_vec(TMSS_HEIGHT * Self::PRE_WIDTH);
@@ -778,19 +741,16 @@ impl DigestSink {
 
     pub fn eval<AB: InteractionBuilder>(&self, b: &mut AB) {
         let pre: Vec<AB::Var> = b.preprocessed().current_slice().to_vec();
-        if groups::on(DIG_SEND) {
-            for w in 0..8u32 {
-                let fields = [
-                    AB::Expr::from_u32(TAG_DIGEST + w),
-                    pre[1 + w as usize].into(),
-                ];
-                b.push_interaction(DIGEST_BUS, fields, -Count::bounded(pre[0].into(), 1));
+        if groups::on(TMSS_CRED) {
+            for w in 0..9u32 {
+                let fields = [AB::Expr::from_u32(TAG_CRED + w), pre[1 + w as usize].into()];
+                b.push_interaction(CRED_BUS, fields, -Count::bounded(pre[0].into(), 1));
             }
         }
     }
 }
 
-/// Batch harness of the T_tmss and T_blake3 tests: Ballot + Tmss + Blake3 (+ DigestSink), with
+/// Batch harness of the T_tmss and T_blake3 tests: Ballot + Tmss + Blake3 + CredSink, with
 /// a real package from the `ballot::testing` fixture.
 #[cfg(test)]
 pub(crate) mod testkit {
@@ -815,6 +775,7 @@ pub(crate) mod testkit {
     use crate::stark::{StarkError, prove, setup, verify};
     use crate::tables::ballot::{BallotAir, ballot_trace};
     use crate::tables::blake3::{Blake3Table, blake3_trace, fill_blake3};
+    use crate::tables::sponge::cred_words;
     use crate::tables::{Table, fill_ring};
 
     pub(crate) struct Case {
@@ -830,7 +791,8 @@ pub(crate) mod testkit {
         pub tmss: RowMajorMatrix<Val>,
         pub blake3: RowMajorMatrix<Val>,
         pub pv: Vec<u64>,
-        pub digest: [u32; 8],
+        /// What T_sponge absorbs from `cred`.
+        pub cred: [u32; 9],
     }
 
     /// `(n, weighted, max_weight)` giving `lanes` lanes at census 4 (B = 6, 26, 36, 36).
@@ -883,12 +845,7 @@ pub(crate) mod testkit {
             wit,
             sched,
             pv: public_values(&f.policy, &pkg).unwrap(),
-            digest: {
-                let d = csp::credential::credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
-                core::array::from_fn(|w| {
-                    u32::from_le_bytes(d[4 * w..4 * w + 4].try_into().unwrap())
-                })
-            },
+            cred: cred_words(&pkg.voter_id, WEIGHT),
         };
         // The package's e and h are what the trace's constraints recompute.
         let public = c.pv.clone();
@@ -920,9 +877,8 @@ pub(crate) mod testkit {
             nonce: &[u8; 32],
             keys: &[[u8; 32]],
             shares: &[Vec<u64>],
-            weight: u64,
         ) -> Vec<Scheduled> {
-            schedule(&self.eid, &self.vid, nonce, keys, shares, Some(weight))
+            schedule(&self.eid, &self.vid, nonce, keys, shares)
         }
 
         /// Shares `f_l(i)` of the witness coefficients.
@@ -939,15 +895,9 @@ pub(crate) mod testkit {
                 .collect()
         }
 
-        pub fn row_of_digest(&self, block: u8) -> usize {
-            (self.air.rows.iter())
-                .position(|r| r.kind == HashKind::Dig(block))
-                .expect("digest row")
-        }
-
         /// The attacker's statement for the current `nonce` and `wit`: schedule, traces, e, h.
         pub fn reprove_inputs(&mut self) {
-            self.sched = self.schedule_of(&self.nonce, &self.wit.keys, &self.wit.shares, WEIGHT);
+            self.sched = self.schedule_of(&self.nonce, &self.wit.keys, &self.wit.shares);
             self.rebuild();
             self.recompute_pv();
         }
@@ -1040,7 +990,7 @@ pub(crate) mod testkit {
                 self.tmss.clone(),
                 self.blake3.clone(),
             ];
-            airs.push(Table::DigestSink(DigestSink { words: self.digest }));
+            airs.push(Table::CredSink(CredSink { words: self.cred }));
             traces.push(RowMajorMatrix::new(
                 Val::zero_vec(TMSS_HEIGHT * RING_MAIN),
                 RING_MAIN,
@@ -1136,6 +1086,7 @@ mod tests {
     use crate::tables::Table;
     use crate::tables::ballot::BUS_BALLOT;
     use crate::tables::blake3::B3_SEND;
+    use crate::tables::sponge::cred_words;
 
     fn le_words(bytes: &[u8; 32]) -> [u32; 8] {
         core::array::from_fn(|w| u32::from_le_bytes(bytes[4 * w..4 * w + 4].try_into().unwrap()))
@@ -1154,12 +1105,12 @@ mod tests {
     }
 
     #[test]
-    fn honest_nu3_theta3_l5_digest() {
+    fn honest_nu3_theta3_l5() {
         run(&honest_case(3, 3, 5)).unwrap();
     }
 
     #[test]
-    fn honest_nu5_theta2_l8_digest() {
+    fn honest_nu5_theta2_l8() {
         run(&honest_case(5, 2, 8)).unwrap();
     }
 
@@ -1197,7 +1148,7 @@ mod tests {
             );
         }
         let a = TmssAir::new(16, 16, 8).unwrap();
-        assert_eq!(a.hash_rows(), 16 * 7 + 2);
+        assert_eq!(a.hash_rows(), 16 * 7);
     }
 
     /// F11 values per row, read back from the preprocessed trace.
@@ -1223,7 +1174,6 @@ mod tests {
                     want.push((0, len, flags));
                 }
             }
-            want.extend([(0, 64, 65), (0, 8, 74)]);
             for r in 0..TMSS_HEIGHT {
                 let got = (cell(r, p.ctr_lo), cell(r, p.len), cell(r, p.flags));
                 assert_eq!(got, want.get(r).copied().unwrap_or((0, 0, 0)), "row {r}");
@@ -1236,8 +1186,7 @@ mod tests {
                 (0..TMSS_HEIGHT).map(|r| cell(r, p.ballot_row)).sum::<u64>(),
                 1
             );
-            let dig: u64 = (0..TMSS_HEIGHT).map(|r| cell(r, p.dig_send)).sum();
-            assert_eq!(dig, 1);
+            assert_eq!(cell(0, p.ballot_row), 1);
         }
     }
 
@@ -1367,7 +1316,7 @@ mod tests {
         let mut coeffs = c.wit.coeffs.clone();
         coeffs[0][1] = (Fp::from_canonical(coeffs[0][1]).unwrap() + Fp::from(1u8)).value();
         c.wit.shares[1] = c.shares_of(&coeffs)[1].clone();
-        c.sched = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares, WEIGHT);
+        c.sched = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares);
         c.rebuild();
         let col = c.air.layout().a(0, 1);
         for r in c.rows_of(Some(2)) {
@@ -1392,7 +1341,7 @@ mod tests {
         let mut c = honest_case(3, 2, 2);
         let mut keys = c.wit.keys.clone();
         keys[0][5] ^= 0x40;
-        let other = c.schedule_of(&c.nonce, &keys, &c.wit.shares, WEIGHT);
+        let other = c.schedule_of(&c.nonce, &keys, &c.wit.shares);
         let com: Vec<usize> = (0..ncom_blocks(2) as u8)
             .map(|b| c.row_of(1, HashKind::Com(b)))
             .collect();
@@ -1405,23 +1354,6 @@ mod tests {
             write_bits(&mut c.tmss_row(r)[kb + 40..kb + 48], u64::from(keys[0][5]));
         }
         c.recompute_pv();
-        assert_caught_by(TMSS_CARRY, &c);
-    }
-
-    #[test]
-    fn neg_tmss_carry_weight_on_digest_row() {
-        let mut c = honest_case(3, 2, 1);
-        let other = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares, WEIGHT + 1);
-        let r = c.row_of_digest(1);
-        c.sched[r] = other[r].clone();
-        c.rebuild();
-        let col = c.air.layout().weight;
-        c.tmss_row(r)[col] = Val::from_u64(WEIGHT + 1);
-        c.digest = le_words(&csp::credential::credential_digest(
-            &c.eid,
-            &c.vid,
-            WEIGHT + 1,
-        ));
         assert_caught_by(TMSS_CARRY, &c);
     }
 
@@ -1480,7 +1412,7 @@ mod tests {
     #[test]
     fn neg_b3_cv_wrong_key_mask_only() {
         let mut c = honest_case(3, 2, 5);
-        let other = c.schedule_of(&c.nonce, &key_of_other(&c, 0), &c.wit.shares, WEIGHT);
+        let other = c.schedule_of(&c.nonce, &key_of_other(&c, 0), &c.wit.shares);
         let mut rows = vec![c.row_of(1, HashKind::MaskB0)];
         rows.extend((0..2).map(|t| c.row_of(1, HashKind::MaskOut(t))));
         for r in rows {
@@ -1522,7 +1454,7 @@ mod tests {
     #[test]
     fn neg_b3_msg_wrong_key_commitment_only() {
         let mut c = honest_case(3, 2, 2);
-        let other = c.schedule_of(&c.nonce, &key_of_other(&c, 1), &c.wit.shares, WEIGHT);
+        let other = c.schedule_of(&c.nonce, &key_of_other(&c, 1), &c.wit.shares);
         for b in 0..ncom_blocks(2) as u8 {
             let r = c.row_of(2, HashKind::Com(b));
             c.sched[r] = other[r].clone();
@@ -1538,7 +1470,7 @@ mod tests {
         let mut c = honest_case(3, 2, 2);
         let keys = vec![c.wit.keys[1]; 3];
         let shares = vec![c.wit.shares[1].clone(); 3];
-        let other = c.schedule_of(&c.nonce, &keys, &shares, WEIGHT);
+        let other = c.schedule_of(&c.nonce, &keys, &shares);
         let (two, three) = (c.rows_of(Some(2)), c.rows_of(Some(3)));
         for (r2, r3) in two.into_iter().zip(three) {
             c.sched[r2] = other[r3].clone();
@@ -1553,25 +1485,9 @@ mod tests {
         let mut c = honest_case(3, 2, 1);
         let mut nonce = c.nonce;
         nonce[0] ^= 0x80;
-        c.sched = c.schedule_of(&nonce, &c.wit.keys, &c.wit.shares, WEIGHT);
+        c.sched = c.schedule_of(&nonce, &c.wit.keys, &c.wit.shares);
         c.rebuild();
         c.recompute_pv();
-        assert_caught_by(B3_MSG, &c);
-    }
-
-    /// The digest is over another weight than the one T_ballot range-checks.
-    #[test]
-    fn neg_b3_msg_digest_weight_differs() {
-        let mut c = honest_case(3, 2, 1);
-        let other = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares, WEIGHT + 1);
-        let r = c.row_of_digest(1);
-        c.sched[r] = other[r].clone();
-        c.rebuild();
-        c.digest = le_words(&csp::credential::credential_digest(
-            &c.eid,
-            &c.vid,
-            WEIGHT + 1,
-        ));
         assert_caught_by(B3_MSG, &c);
     }
 
@@ -1614,7 +1530,7 @@ mod tests {
         assert_bus_caught(&[B3_RECV, B3_SEND], &c);
     }
 
-    // --- public e, h and digest ---
+    // --- public e and h ---
 
     #[test]
     fn neg_mask_e_public_e_plus_one() {
@@ -1637,15 +1553,37 @@ mod tests {
     fn neg_mask_e_key_of_another_warden() {
         let mut c = honest_case(3, 2, 2);
         c.wit.keys[1] = c.wit.keys[0];
-        c.sched = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares, WEIGHT);
+        c.sched = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares);
         c.rebuild();
         assert_caught_by_all(&[MASK_E, COM_H], &c);
     }
 
+    // --- R-CRED ---
+
+    /// T_sponge absorbs the voter_id of another credential; T_tmss sends the package's.
     #[test]
-    fn neg_dig_send_digest_word_changed() {
+    fn neg_tmss_cred_voter_id_of_another_credential() {
         let mut c = honest_case(3, 2, 1);
-        c.digest[3] ^= 1;
-        assert_bus_caught(&[DIG_SEND], &c);
+        let mut vid = c.vid;
+        vid[9] ^= 1;
+        c.cred = cred_words(&vid, WEIGHT);
+        assert_bus_caught(&[TMSS_CRED], &c);
+    }
+
+    /// T_sponge absorbs another weight than the one T_ballot range-checks and sends.
+    fn cred_weight_differs() -> Case {
+        let mut c = honest_case(3, 2, 1);
+        c.cred = cred_words(&c.vid, WEIGHT + 1);
+        c
+    }
+
+    #[test]
+    fn neg_tmss_cred_weight_differs() {
+        assert_rejected(&cred_weight_differs(), "Lookup");
+    }
+
+    #[test]
+    fn kill_tmss_cred_weight_differs_verifies() {
+        with_disabled(&[TMSS_CRED], || run(&cred_weight_differs())).unwrap();
     }
 }

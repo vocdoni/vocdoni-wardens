@@ -167,7 +167,7 @@ mod tests {
     use crate::config::Challenge;
     use crate::tables::Table;
     use crate::tables::sponge::testkit::{Case, assert_bus_caught, assert_caught_by, honest};
-    use crate::tables::sponge::{SPG_KIN, SPG_KOUT, SPONGE_PERMS};
+    use crate::tables::sponge::{PERM_SIB, SPG_KIN, SPG_KOUT, SPONGE_PERMS};
 
     #[test]
     fn shape_and_lookup_columns() {
@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn neg_kec_air_forged_output() {
         let mut c: Case = honest();
-        let (p, lane) = (SPONGE_PERMS - 1, 24);
+        let (p, lane) = (PERM_SIB, 24);
         c.flip_keccak_output_bit(p, lane);
         c.flip_out_bit(lane, p, 0);
         assert_caught_by(KEC_AIR, &c);

@@ -185,9 +185,8 @@ mod tests {
             &[3; 32],
             &[[4; 32], [5; 32]],
             &shares,
-            Some(7),
         );
-        assert_eq!(rows.len(), 2 * (1 + 2 + 4) + 2);
+        assert_eq!(rows.len(), 2 * (1 + 2 + 4));
         for r in &rows {
             let mut row = Val::zero_vec(NUM_BLAKE3_COLS);
             fill_row(&mut row, &r.c);

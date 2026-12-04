@@ -1,7 +1,7 @@
 //! `mldsa_ref::verify_with_witness` against ml-dsa 0.1.2 (accept/reject) and the witness it emits
 //! against the relations the STARK tables check.
 use ballot::cspvk::CspVk;
-use ballot::keccak_ref::keccak_f1600;
+use ballot::keccak_ref::{Sponge, keccak_f1600};
 use ballot::mldsa_ref::{
     C_TILDE_LEN, GAMMA2, K, MldsaError, MldsaWitness, N, OMEGA, Q, QUOT_BOUND, SIG_LEN, TAU,
     Z_BOUND, credential_message, verify_with_witness, w1_encode,
@@ -9,15 +9,16 @@ use ballot::mldsa_ref::{
 use ballot::rq_ref::{identity_holds_at_roots, identity_holds_schoolbook, lattice_y};
 use csp::{
     Condition, Credential, CspPublicKey, CspSigningKey, Denied, ElectionId, Grant, Identity,
-    Issuer, MAX_WEIGHT, MemoryStore, credential_digest,
+    Issuer, MAX_WEIGHT, MemoryStore, credential_tuple,
 };
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use serde_json::Value;
+use wardens_crypto::signing_message;
 
 const VECTOR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../vocdoni-wardens/crates/csp/tests/vectors/credential_v1.json"
+    "/../../../vocdoni-wardens/crates/csp/tests/vectors/credential_v2.json"
 );
 
 /// Grants whatever identity and weight the proof names.
@@ -51,14 +52,14 @@ impl Oracle {
         Signature::<MlDsa65>::try_from(sig).is_ok_and(|s| self.ml.verify_with_context(msg, &[], &s))
     }
 
-    /// Asserts equal accept/reject and returns ours.
-    fn check(&self, digest: &[u8; 32], sig: &[u8]) -> Result<MldsaWitness, MldsaError> {
-        let msg = credential_message(digest);
+    /// Asserts equal accept/reject on the message of `(eid, voter_id, weight)` and returns ours.
+    fn check(&self, t: &Tuple, sig: &[u8]) -> Result<MldsaWitness, MldsaError> {
+        let msg = credential_message(&t.0, &t.1, t.2);
         let ours = verify_with_witness(&self.vk, &msg, sig);
         assert_ne!(ours.as_ref().err(), Some(&MldsaError::Exhausted));
         assert_eq!(ours.is_ok(), self.ml_accepts(&msg, sig));
         if let Ok(w) = &ours {
-            check_witness(&self.vk, w);
+            check_witness(&self.vk, &msg, w);
         }
         ours
     }
@@ -74,8 +75,15 @@ fn permuted(s: &[u64; 25]) -> [u64; 25] {
     t
 }
 
+/// `(eid, voter_id, weight)` of a credential.
+type Tuple = ([u8; 32], [u8; 32], u64);
+
+fn tuple_of(c: &Credential) -> Tuple {
+    (c.eid, c.voter_id, c.weight)
+}
+
 /// The relations of T_poly, T_sponge and T_sib, recomputed from the witness alone.
-fn check_witness(vk: &CspVk, w: &MldsaWitness) {
+fn check_witness(vk: &CspVk, msg: &[u8], w: &MldsaWitness) {
     assert!(w.z.iter().flatten().all(|v| i64::from(*v).abs() <= Z_BOUND));
     assert!(w.h.iter().flatten().filter(|b| **b).count() <= OMEGA);
     assert_eq!(w.c.iter().filter(|v| **v != 0).count(), TAU);
@@ -107,10 +115,31 @@ fn check_witness(vk: &CspVk, w: &MldsaWitness) {
         &vk.a_eval, &vk.t_eval, &w.z, &w.c, &u
     ));
 
-    // Sponge schedule: μ block, seven c̃' blocks, the SampleInBall block.
+    // Sponge schedule: two μ blocks, seven c̃' blocks, the SampleInBall block.
     let ins = &w.keccak_inputs;
-    assert_eq!(ins.len(), 9);
-    assert_eq!(lanes_bytes(&permuted(&ins[0]), 64), w.mu);
+    assert_eq!(ins.len(), 10);
+    let mut mu_xof = Sponge::shake256();
+    mu_xof.absorb(&vk.tr);
+    mu_xof.absorb(&[0, 0]);
+    mu_xof.absorb(msg);
+    let mut mu = [0u8; 64];
+    mu_xof.squeeze(&mut mu);
+    assert_eq!(mu_xof.perm_inputs(), &ins[..2]);
+    assert_eq!(mu, w.mu);
+    let mut mu_in = vk.tr.to_vec();
+    mu_in.extend_from_slice(&[0, 0]);
+    mu_in.extend_from_slice(msg);
+    assert_eq!(mu_in.len(), 172);
+    mu_in.push(0x1F);
+    mu_in.resize(2 * 136, 0);
+    mu_in[2 * 136 - 1] |= 0x80;
+    assert_eq!(lanes_bytes(&ins[0], 136), mu_in[..136]);
+    assert!(ins[0][17..].iter().all(|l| *l == 0), "capacity");
+    let p0 = permuted(&ins[0]);
+    let block1: Vec<u64> = ins[1].iter().zip(&p0).map(|(a, b)| a ^ b).collect();
+    assert_eq!(lanes_bytes(&block1.try_into().unwrap(), 136), mu_in[136..]);
+    assert_eq!(ins[1][17..], p0[17..], "capacity");
+    assert_eq!(lanes_bytes(&permuted(&ins[1]), 64), w.mu);
     let mut stream = w.mu.to_vec();
     stream.extend_from_slice(&w1_encode(&w.w1));
     stream.push(0x1F);
@@ -118,7 +147,7 @@ fn check_witness(vk: &CspVk, w: &MldsaWitness) {
     stream[7 * 136 - 1] |= 0x80;
     let mut prev = [0u64; 25];
     for p in 0..7 {
-        let block: Vec<u64> = ins[1 + p]
+        let block: Vec<u64> = ins[2 + p]
             .iter()
             .zip(prev.iter())
             .map(|(a, b)| a ^ b)
@@ -128,22 +157,22 @@ fn check_witness(vk: &CspVk, w: &MldsaWitness) {
             stream[136 * p..136 * (p + 1)]
         );
         assert!(
-            ins[1 + p][17..]
+            ins[2 + p][17..]
                 .iter()
                 .zip(&prev[17..])
                 .all(|(a, b)| a == b),
             "capacity"
         );
-        prev = permuted(&ins[1 + p]);
+        prev = permuted(&ins[2 + p]);
     }
     assert_eq!(lanes_bytes(&prev, C_TILDE_LEN), w.c_tilde);
     let mut seed = w.c_tilde.to_vec();
     seed.push(0x1F);
     seed.resize(136, 0);
     seed[135] |= 0x80;
-    assert_eq!(lanes_bytes(&ins[8], 136), seed);
-    assert!(ins[8][17..].iter().all(|l| *l == 0));
-    assert_eq!(lanes_bytes(&permuted(&ins[8]), 136), w.sib.squeeze);
+    assert_eq!(lanes_bytes(&ins[9], 136), seed);
+    assert!(ins[9][17..].iter().all(|l| *l == 0));
+    assert_eq!(lanes_bytes(&permuted(&ins[9]), 136), w.sib.squeeze);
     assert_eq!(w.sib.accepts.iter().filter(|a| **a).count(), TAU);
 }
 
@@ -155,21 +184,22 @@ fn load_vector() -> (CspPublicKey, Credential, Value) {
     (pk, cred, v)
 }
 
-fn digest_of(c: &Credential) -> [u8; 32] {
-    credential_digest(&c.eid, &c.voter_id, c.weight)
-}
-
 #[test]
 fn credential_vector_is_accepted() {
     let (pk, cred, v) = load_vector();
-    let digest = digest_of(&cred);
-    assert_eq!(hex::encode(digest), v["digest"].as_str().unwrap());
+    let tuple = credential_tuple(&cred.eid, &cred.voter_id, cred.weight);
+    assert_eq!(hex::encode(tuple), v["tuple"].as_str().unwrap());
+    let msg = credential_message(&cred.eid, &cred.voter_id, cred.weight);
+    assert_eq!(msg.to_vec(), signing_message(csp::CREDENTIAL_TAG, &tuple));
+    assert_eq!(hex::encode(msg), v["message"].as_str().unwrap());
+    let max = &v["max_weight_vector"];
+    let w = max["weight"].as_u64().unwrap();
     assert_eq!(
-        hex::encode(credential_message(&digest)),
-        v["message"].as_str().unwrap()
+        hex::encode(credential_message(&cred.eid, &cred.voter_id, w)),
+        max["message"].as_str().unwrap()
     );
     let o = Oracle::new(&pk);
-    assert!(o.check(&digest, &cred.signature).is_ok());
+    assert!(o.check(&tuple_of(&cred), &cred.signature).is_ok());
 }
 
 fn issued(n_keys: u8, per_key: usize) -> Vec<(CspPublicKey, Vec<Credential>)> {
@@ -197,7 +227,7 @@ fn random_credentials_accept_like_ml_dsa() {
     for (pk, creds) in issued(4, 50) {
         let o = Oracle::new(&pk);
         for c in &creds {
-            let w = o.check(&digest_of(c), &c.signature).unwrap();
+            let w = o.check(&tuple_of(c), &c.signature).unwrap();
             hint_counts.push(w.h.iter().flatten().filter(|b| **b).count());
         }
     }
@@ -206,7 +236,7 @@ fn random_credentials_accept_like_ml_dsa() {
 }
 
 #[test]
-fn other_key_and_other_weight_are_rejected() {
+fn other_key_weight_voter_or_election_are_rejected() {
     let sets = issued(2, 3);
     let (pk_a, creds_a) = &sets[0];
     let (pk_b, _) = &sets[1];
@@ -214,7 +244,7 @@ fn other_key_and_other_weight_are_rejected() {
     let oa = Oracle::new(pk_a);
     for c in creds_a {
         assert_eq!(
-            ob.check(&digest_of(c), &c.signature).err(),
+            ob.check(&tuple_of(c), &c.signature).err(),
             Some(MldsaError::Reject)
         );
         let other = if c.weight == MAX_WEIGHT {
@@ -222,8 +252,17 @@ fn other_key_and_other_weight_are_rejected() {
         } else {
             c.weight + 1
         };
-        let d = credential_digest(&c.eid, &c.voter_id, other);
-        assert_eq!(oa.check(&d, &c.signature).err(), Some(MldsaError::Reject));
+        let (mut eid, mut vid) = (c.eid, c.voter_id);
+        eid[31] ^= 1;
+        vid[0] ^= 0x80;
+        for t in [
+            (c.eid, c.voter_id, other),
+            (c.eid, c.voter_id, c.weight | 1 << 32),
+            (c.eid, vid, c.weight),
+            (eid, c.voter_id, c.weight),
+        ] {
+            assert_eq!(oa.check(&t, &c.signature).err(), Some(MldsaError::Reject));
+        }
     }
 }
 
@@ -231,7 +270,7 @@ fn other_key_and_other_weight_are_rejected() {
 fn single_bit_mutations_match_ml_dsa() {
     let (pk, cred, _) = load_vector();
     let o = Oracle::new(&pk);
-    let digest = digest_of(&cred);
+    let tuple = tuple_of(&cred);
     let mut r = StdRng::seed_from_u64(0xb17_f11b);
     let mut decode_errors = 0;
     for n in 0..1000 {
@@ -243,7 +282,7 @@ fn single_bit_mutations_match_ml_dsa() {
         };
         let mut sig = cred.signature.clone();
         sig[bit / 8] ^= 1 << (bit % 8);
-        let res = o.check(&digest, &sig);
+        let res = o.check(&tuple, &sig);
         assert!(res.is_err(), "bit {bit}");
         if matches!(res, Err(MldsaError::SigDecode | MldsaError::HintDecode)) {
             decode_errors += 1;
@@ -268,16 +307,16 @@ fn with_z0(sig: &[u8], z: i64) -> Vec<u8> {
 fn z_bound_matches_ml_dsa_decoding() {
     let (pk, cred, _) = load_vector();
     let o = Oracle::new(&pk);
-    let digest = digest_of(&cred);
+    let tuple = tuple_of(&cred);
     for z in [Z_BOUND, -Z_BOUND] {
         let sig = with_z0(&cred.signature, z);
         assert!(Signature::<MlDsa65>::try_from(sig.as_slice()).is_ok());
-        assert_eq!(o.check(&digest, &sig).err(), Some(MldsaError::Reject));
+        assert_eq!(o.check(&tuple, &sig).err(), Some(MldsaError::Reject));
     }
     for z in [Z_BOUND + 1, -Z_BOUND - 1, 1 << 19, -(1 << 19) + 1] {
         let sig = with_z0(&cred.signature, z);
         assert!(Signature::<MlDsa65>::try_from(sig.as_slice()).is_err());
-        assert_eq!(o.check(&digest, &sig).err(), Some(MldsaError::SigDecode));
+        assert_eq!(o.check(&tuple, &sig).err(), Some(MldsaError::SigDecode));
     }
 }
 
@@ -285,7 +324,7 @@ fn z_bound_matches_ml_dsa_decoding() {
 fn hint_count_and_encoding_match_ml_dsa() {
     let (pk, cred, _) = load_vector();
     let o = Oracle::new(&pk);
-    let digest = digest_of(&cred);
+    let tuple = tuple_of(&cred);
     let h0 = SIG_LEN - OMEGA - K;
     let with_hints = |idx: &[u8], cuts: [u8; K]| {
         let mut s = cred.signature.clone();
@@ -298,33 +337,33 @@ fn hint_count_and_encoding_match_ml_dsa() {
     // 55 hints decode (and the signature is then rejected), in both.
     let s55 = with_hints(&idx55, [10, 20, 30, 40, 50, 55]);
     assert!(Signature::<MlDsa65>::try_from(s55.as_slice()).is_ok());
-    assert_eq!(o.check(&digest, &s55).err(), Some(MldsaError::Reject));
+    assert_eq!(o.check(&tuple, &s55).err(), Some(MldsaError::Reject));
     // A 56th hint cannot be encoded: a cut of 56 is a decode error in both.
     let s56 = with_hints(&idx55, [10, 20, 30, 40, 50, 56]);
-    assert_eq!(o.check(&digest, &s56).err(), Some(MldsaError::HintDecode));
+    assert_eq!(o.check(&tuple, &s56).err(), Some(MldsaError::HintDecode));
     // Non-zero padding, decreasing cuts, repeated index.
     let pad = with_hints(&idx55, [10, 20, 30, 40, 50, 54]);
-    assert_eq!(o.check(&digest, &pad).err(), Some(MldsaError::HintDecode));
+    assert_eq!(o.check(&tuple, &pad).err(), Some(MldsaError::HintDecode));
     let dec = with_hints(&idx55, [10, 20, 9, 40, 50, 55]);
-    assert_eq!(o.check(&digest, &dec).err(), Some(MldsaError::HintDecode));
+    assert_eq!(o.check(&tuple, &dec).err(), Some(MldsaError::HintDecode));
     let mut rep = idx55.clone();
     rep[3] = rep[2];
     let rep = with_hints(&rep, [10, 20, 30, 40, 50, 55]);
-    assert_eq!(o.check(&digest, &rep).err(), Some(MldsaError::HintDecode));
+    assert_eq!(o.check(&tuple, &rep).err(), Some(MldsaError::HintDecode));
     // An index repeated across polynomials is fine (strictness is per polynomial).
     let across = with_hints(&[5, 5], [1, 2, 2, 2, 2, 2]);
-    assert_eq!(o.check(&digest, &across).err(), Some(MldsaError::Reject));
+    assert_eq!(o.check(&tuple, &across).err(), Some(MldsaError::Reject));
 }
 
 #[test]
 fn wrong_lengths_are_decode_errors() {
     let (pk, cred, _) = load_vector();
     let o = Oracle::new(&pk);
-    let digest = digest_of(&cred);
+    let tuple = tuple_of(&cred);
     for len in [0, SIG_LEN - 1, SIG_LEN + 1] {
         let mut sig = cred.signature.clone();
         sig.resize(len, 0);
-        assert_eq!(o.check(&digest, &sig).err(), Some(MldsaError::SigDecode));
+        assert_eq!(o.check(&tuple, &sig).err(), Some(MldsaError::SigDecode));
     }
     let _ = Q;
 }

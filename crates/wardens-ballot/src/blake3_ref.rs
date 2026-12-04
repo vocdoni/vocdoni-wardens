@@ -24,13 +24,9 @@ pub const BLOCK_LEN: usize = 64;
 
 /// Derive-key context of `share_commit` (`DOMAIN_PREFIX` + tag `share-commit`).
 pub const SHARE_COMMIT_CONTEXT: &str = "vocdoni-wardens v1 share-commit";
-/// Derive-key context of `csp::credential_digest` (`DOMAIN_PREFIX` + tag `csp-credential`).
-pub const CREDENTIAL_CONTEXT: &str = "vocdoni-wardens v1 csp-credential";
 
 /// `MASK_LABEL (23) || eid || voter_id || nonce || index`.
 pub const MASK_MSG_LEN: usize = 120;
-/// `eid || voter_id || weight u64 LE`.
-pub const DIGEST_MSG_LEN: usize = 72;
 // T_tmss places the straddling mask bytes at offsets 23, 55 and 87.
 const _: () = assert!(MASK_LABEL.len() == 23);
 
@@ -123,16 +119,15 @@ impl Compression {
 }
 
 /// Which hash a scheduled compression belongs to. `MaskOut(t)` is XOF output block `t`;
-/// `Com(b)` and `Dig(b)` are message block `b`.
+/// `Com(b)` is message block `b`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HashKind {
     MaskB0,
     MaskOut(u8),
     Com(u8),
-    Dig(u8),
 }
 
-/// A compression of the schedule; `warden` is the 1-based index `i`, `None` for the digest.
+/// A compression of the schedule; `warden` is the 1-based index `i`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scheduled {
     pub warden: Option<u8>,
@@ -169,15 +164,13 @@ pub fn mask_lane(out: &[u32; 16], l: usize) -> u128 {
 }
 
 /// Every compression T_tmss proves, in its row order: per warden `i = 1..ν` (pairing `keys[i-1]`
-/// with `shares[i-1]`, lanes `shares[i-1][l]`) MaskB0, MaskOut(0..ceil(L/4)), Com(0..ncb); then
-/// Dig(0), Dig(1) when `weight` is given.
+/// with `shares[i-1]`, lanes `shares[i-1][l]`) MaskB0, MaskOut(0..ceil(L/4)), Com(0..ncb).
 pub fn schedule(
     eid: &[u8; 32],
     vid: &[u8; 32],
     nonce: &[u8; 32],
     keys: &[[u8; 32]],
     shares: &[Vec<u64>],
-    weight: Option<u64>,
 ) -> Vec<Scheduled> {
     let com_key = context_key(SHARE_COMMIT_CONTEXT);
     let mut rows = Vec::new();
@@ -223,20 +216,6 @@ pub fn schedule(
             rows.push(Scheduled {
                 warden,
                 kind: HashKind::Com(b),
-                c,
-            });
-        }
-    }
-    if let Some(w) = weight {
-        let mut msg = Vec::with_capacity(DIGEST_MSG_LEN);
-        msg.extend_from_slice(eid);
-        msg.extend_from_slice(vid);
-        msg.extend_from_slice(&w.to_le_bytes());
-        let key = context_key(CREDENTIAL_CONTEXT);
-        for (b, c) in (0..=u8::MAX).zip(one_chunk(key, &msg, DERIVE_KEY_MATERIAL)) {
-            rows.push(Scheduled {
-                warden: None,
-                kind: HashKind::Dig(b),
                 c,
             });
         }
@@ -329,15 +308,11 @@ mod tests {
             SHARE_COMMIT_CONTEXT,
             format!("{DOMAIN_PREFIX}{SHARE_COMMIT}")
         );
-        assert_eq!(
-            CREDENTIAL_CONTEXT,
-            format!("{DOMAIN_PREFIX}{}", csp::credential::CREDENTIAL_TAG)
-        );
     }
 
     #[test]
     fn context_keys_equal_blake3_derive_key() {
-        for ctx in [SHARE_COMMIT_CONTEXT, CREDENTIAL_CONTEXT, "", "x"] {
+        for ctx in [SHARE_COMMIT_CONTEXT, "", "x"] {
             let key = context_key(ctx);
             assert_eq!(
                 bytes_of(&key),
@@ -378,15 +353,14 @@ mod tests {
         nonce: &[u8; 32],
         keys: &[[u8; 32]],
         shares: &[Vec<u64>],
-        weight: Option<u64>,
     ) -> Vec<Vec<Fp>> {
         let nu = keys.len();
         let l = shares[0].len();
         let nmask = l.div_ceil(4);
         let ncb = ncom_blocks(l);
-        let rows = schedule(eid, vid, nonce, keys, shares, weight);
+        let rows = schedule(eid, vid, nonce, keys, shares);
         let per = 1 + nmask + ncb;
-        assert_eq!(rows.len(), nu * per + if weight.is_some() { 2 } else { 0 });
+        assert_eq!(rows.len(), nu * per);
         let mut lanes_out = Vec::new();
         for (i, key) in keys.iter().enumerate() {
             let index = (i + 1) as u8;
@@ -464,21 +438,6 @@ mod tests {
             );
             assert_eq!(digest_of(&com[ncb - 1].c), h.to_vec());
         }
-        if let Some(wt) = weight {
-            let d = &rows[nu * per..];
-            assert_eq!(d[0].kind, HashKind::Dig(0));
-            assert_eq!(d[1].kind, HashKind::Dig(1));
-            assert!(d.iter().all(|r| r.warden.is_none()));
-            assert_eq!(d[0].c.cv, context_key(CREDENTIAL_CONTEXT));
-            assert_eq!(
-                (d[0].c.counter, d[0].c.block_len, d[0].c.flags),
-                (0, 64, 65)
-            );
-            assert_eq!(d[1].c.cv, first_half(&d[0].c.compress()));
-            assert_eq!((d[1].c.counter, d[1].c.block_len, d[1].c.flags), (0, 8, 74));
-            let want = csp::credential::credential_digest(eid, vid, wt);
-            assert_eq!(digest_of(&d[1].c), want.to_vec());
-        }
         lanes_out
     }
 
@@ -493,9 +452,7 @@ mod tests {
                 let shares: Vec<Vec<u64>> = (0..nu)
                     .map(|_| (0..l).map(|_| rng.random_range(0..P)).collect())
                     .collect();
-                let weight = rng.random_range(0..=u64::from(u32::MAX));
-                check_schedule(&eid, &vid, &nonce, &keys, &shares, Some(weight));
-                check_schedule(&eid, &vid, &nonce, &keys, &shares, None);
+                check_schedule(&eid, &vid, &nonce, &keys, &shares);
             }
         }
     }
@@ -550,8 +507,8 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            let rows = schedule(&pkg.election_id, &vid, &wit.nonce, &keys, &shares, None);
-            let lanes = check_schedule(&pkg.election_id, &vid, &wit.nonce, &keys, &shares, None);
+            let rows = schedule(&pkg.election_id, &vid, &wit.nonce, &keys, &shares);
+            let lanes = check_schedule(&pkg.election_id, &vid, &wit.nonce, &keys, &shares);
             let coms: Vec<&Scheduled> = rows
                 .iter()
                 .filter(|r| r.kind == HashKind::Com(ncom_blocks(nf.into()) as u8 - 1))
