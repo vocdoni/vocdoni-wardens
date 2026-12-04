@@ -533,8 +533,13 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 - ν ≤ 16 and `nf` ≤ 16.
 - At most 512 packages per batch (`max_batch`; the simulator raises the hub's limit to its
   `--batch` if that is larger) and 16 batches per election queued or in admission
-  (`--max-queued-batches`). A full queue answers 503 `Busy` with `Retry-After` before any
-  signature is checked; the SDK backs off exponentially with jitter.
+  (`--max-queued-batches`). On a full queue up to 16 submissions per election
+  (`--max-batch-waiters`) wait for a slot in arrival order, for at most 5 s
+  (`--batch-queue-wait-ms`); the others, and those that time out, get 503 `Busy` with a random
+  1-3 s `Retry-After`, before any signature is checked. The SDK backs off exponentially with
+  jitter (`RetryPolicy::default()` keeps retrying for up to 60 s). A waiting submission holds
+  its body, so waiting bodies take at most 16 × 64 MiB per election; bodies still being
+  uploaded are not bounded by this.
 - Census of at most 10^6 voters, request bodies of at most 64 MiB, and
   `max_value * census_size < p`.
 - Catch-up fetches the whole batch log in one response: about 32 KB per batch at q = 4 and 128 KB

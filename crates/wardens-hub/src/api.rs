@@ -5,21 +5,24 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use rand::RngExt;
 use serde::Serialize;
+use tokio::sync::mpsc::OwnedPermit;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 use wardens_protocol::ElectionId;
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    self, ApiError, BatchResponse, CensusResponse, CloseElection, CloseResponse, CreateElection,
-    CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse, HubToWarden, LogResponse,
-    MAX_BODY_BYTES, ManifestResponse, RETRY_AFTER_SECS, ResultResponse, SubmitBatch, WardenInfo,
-    WardensResponse, parse_hex32, peek_envelope_count, routes,
+    self, ApiError, BUSY_RETRY_AFTER_SECS, BatchResponse, CensusResponse, CloseElection,
+    CloseResponse, CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode,
+    ExclusionsResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, ManifestResponse,
+    RETRY_AFTER_SECS, ResultResponse, SubmitBatch, WardenInfo, WardensResponse, parse_hex32,
+    peek_envelope_count, routes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
-use crate::worker::{ElectionCmd, spawn_worker};
+use crate::worker::{ElectionCmd, WorkerHandle, spawn_worker};
 use crate::{AppState, now_ms, now_secs, sessions, store};
 
 pub fn router(app: AppState) -> Router {
@@ -63,8 +66,13 @@ impl IntoResponse for ApiErr {
         let body = wire::encode(&self.0).unwrap_or_default();
         let mut resp = (status, [(header::CONTENT_TYPE, wire::CONTENT_TYPE)], body).into_response();
         if self.0.code.is_retryable() {
+            let secs = if self.0.code == ErrorCode::Busy {
+                wardens_crypto::os_rng().random_range(BUSY_RETRY_AFTER_SECS)
+            } else {
+                RETRY_AFTER_SECS
+            };
             resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }
         resp
     }
@@ -232,12 +240,7 @@ async fn submit_batch(
     // The queue slot is taken before decoding and admission, so a full queue costs no
     // signature checks; dropping the permit on any rejection below frees it.
     let permit = match app.worker(&eid) {
-        Some(handle) => Some(handle.batches.try_reserve_owned().map_err(|e| match e {
-            TrySendError::Full(_) => err(ErrorCode::Busy, "batch queue is full"),
-            TrySendError::Closed(_) => {
-                unless_stopping(&app, err(ErrorCode::NotOpen, "election is not open"))
-            }
-        })?),
+        Some(handle) => Some(reserve_slot(&app, &handle).await?),
         None => None,
     };
     let req: SubmitBatch = decode_body(bytes).await?;
@@ -266,6 +269,38 @@ async fn submit_batch(
             &app,
             err(ErrorCode::Internal, "election worker stopped"),
         )),
+    }
+}
+
+/// A batch queue slot, or a FIFO wait for one (mpsc `reserve` is fair; `try_reserve` does not
+/// overtake waiters) by at most `max_batch_waiters` requests for at most `batch_queue_wait`, then
+/// `Busy`. Bodies are read before this, so a slow upload holds no slot or waiter seat.
+async fn reserve_slot(
+    app: &AppState,
+    h: &WorkerHandle,
+) -> Result<OwnedPermit<ElectionCmd>, ApiErr> {
+    let closed = || unless_stopping(app, err(ErrorCode::NotOpen, "election is not open"));
+    let busy = || err(ErrorCode::Busy, "batch queue is full");
+    match h.batches.clone().try_reserve_owned() {
+        Ok(p) => return Ok(p),
+        Err(TrySendError::Closed(_)) => return Err(closed()),
+        Err(TrySendError::Full(_)) => {}
+    }
+    let Ok(_seat) = h.batch_waiters.try_acquire() else {
+        return Err(busy());
+    };
+    let wait = tokio::time::timeout(
+        app.config.batch_queue_wait,
+        h.batches.clone().reserve_owned(),
+    );
+    tokio::select! {
+        biased;
+        _ = app.dead.wait() => Err(unavailable()),
+        r = wait => match r {
+            Ok(Ok(p)) => Ok(p),
+            Ok(Err(_)) => Err(closed()),
+            Err(_) => Err(busy()),
+        },
     }
 }
 

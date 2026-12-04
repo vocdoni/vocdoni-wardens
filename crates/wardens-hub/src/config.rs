@@ -9,6 +9,9 @@ use wardens_crypto::WardenPublicKey;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{DEFAULT_MAX_BATCH, DEFAULT_MAX_QUEUED_BATCHES};
 
+/// Default of [`HubConfig::batch_queue_wait`]: well inside the SDK's 60 s retry budget.
+pub const DEFAULT_BATCH_QUEUE_WAIT: Duration = Duration::from_secs(5);
+
 /// One registry entry: a warden identity key and a display name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredWarden {
@@ -59,8 +62,13 @@ pub struct HubConfig {
     pub data_dir: PathBuf,
     pub wardens: Vec<RegisteredWarden>,
     pub max_batch: u32,
-    /// Batches per election queued or in admission before `Busy` (default 16).
+    /// Batches per election queued or in admission before a submission has to wait (default 16).
     pub max_queued_batches: usize,
+    /// Longest wait for a slot in a full batch queue before `Busy` (default 5 s, zero: no wait).
+    pub batch_queue_wait: Duration,
+    /// Submissions per election waiting for a queue slot; the next one gets `Busy` at once
+    /// (default 16). Each waiter holds its request body.
+    pub max_batch_waiters: usize,
     pub timeouts: HubTimeouts,
     /// Ballot validator; `None` is `NoProofValidator`.
     pub validator: Option<Arc<dyn BallotValidator>>,
@@ -81,6 +89,8 @@ impl fmt::Debug for HubConfig {
             .field("wardens", &self.wardens)
             .field("max_batch", &self.max_batch)
             .field("max_queued_batches", &self.max_queued_batches)
+            .field("batch_queue_wait", &self.batch_queue_wait)
+            .field("max_batch_waiters", &self.max_batch_waiters)
             .field("timeouts", &self.timeouts)
             .field("validator", &self.validator.as_ref().map(|_| "<validator>"));
         #[cfg(feature = "test-hooks")]
@@ -102,6 +112,8 @@ impl HubConfig {
             wardens,
             max_batch: DEFAULT_MAX_BATCH,
             max_queued_batches: DEFAULT_MAX_QUEUED_BATCHES,
+            batch_queue_wait: DEFAULT_BATCH_QUEUE_WAIT,
+            max_batch_waiters: DEFAULT_MAX_QUEUED_BATCHES,
             timeouts: HubTimeouts::default(),
             validator: None,
             #[cfg(feature = "test-hooks")]
@@ -132,6 +144,8 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(c.max_queued_batches, 16);
+        assert_eq!(c.max_batch_waiters, 16);
+        assert_eq!(c.batch_queue_wait, Duration::from_secs(5));
         assert_eq!(c.timeouts, t);
     }
 }

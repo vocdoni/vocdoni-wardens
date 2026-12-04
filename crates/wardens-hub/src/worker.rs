@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest, log_head_next};
 use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
@@ -59,12 +59,14 @@ pub enum ElectionCmd {
 }
 
 /// The two inboxes of a worker. The batch queue is bounded (`max_queued_batches`: the API reserves
-/// a slot before admission and answers `Busy` when none is free); every other command uses the unbounded channel so a full
-/// batch queue never blocks acks, ticks or close.
+/// a slot before admission, see `api::reserve_slot`); every other command uses the unbounded
+/// channel so a full batch queue never blocks acks, ticks or close.
 #[derive(Clone)]
 pub struct WorkerHandle {
     pub batches: mpsc::Sender<ElectionCmd>,
     pub cmds: mpsc::UnboundedSender<ElectionCmd>,
+    /// Seats for submissions waiting on a full batch queue (`max_batch_waiters`).
+    pub batch_waiters: Arc<Semaphore>,
 }
 
 /// Spawns the worker of `eid` and registers its handle in the app.
@@ -74,6 +76,7 @@ pub fn spawn_worker(app: AppState, eid: ElectionId) -> WorkerHandle {
     let handle = WorkerHandle {
         batches: btx,
         cmds: ctx,
+        batch_waiters: Arc::new(Semaphore::new(app.config.max_batch_waiters)),
     };
     app.insert_worker(eid, handle.clone());
     let task_app = app.clone();
