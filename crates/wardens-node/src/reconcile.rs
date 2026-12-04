@@ -15,8 +15,8 @@ pub const SMALL_LAG: u32 = 3;
 pub struct LiveHint {
     /// A reconcile ran its catch-up on this session already (not a fresh or reconnected one).
     pub synced: bool,
-    /// Pushes (offers) for this election are queued behind the reconcile job.
-    pub queue_busy: bool,
+    /// Jobs queued behind the reconcile job; they can explain a lag of that many batches.
+    pub queued: usize,
 }
 
 /// How a hinted reconcile treated the catch-up.
@@ -203,7 +203,10 @@ impl<A: HubApi> Node<A> {
                         .await?
                         .0;
                     let lag = info.batch_count.saturating_sub(local);
-                    if h.queue_busy {
+                    let explained = u32::try_from(h.queued)
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(SMALL_LAG);
+                    if h.queued > 0 && lag <= explained {
                         *outcome = CatchUpOutcome::DeferredBusy;
                         return Ok(Vec::new());
                     }

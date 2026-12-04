@@ -241,7 +241,7 @@ async fn worker<A: HubApi + 'static>(
                 lock(&sh.reconcile_queued).remove(&eid);
                 let hint = lock(&sh.outbound).is_some().then(|| LiveHint {
                     synced: lock(&sh.synced).contains(&eid),
-                    queue_busy: !rx.is_empty(),
+                    queued: rx.len(),
                 });
                 let (msgs, outcome) = sh.node.reconcile_hinted(&eid, hint).await;
                 {

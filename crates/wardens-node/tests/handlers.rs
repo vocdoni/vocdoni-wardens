@@ -1121,13 +1121,13 @@ async fn live_reconcile_defers_catch_up_for_queued_offers_and_small_lag() {
     let eid = h.e.eid();
     let busy = LiveHint {
         synced: false,
-        queue_busy: true,
+        queued: 1,
     };
     let (_, o) = h.node.reconcile_hinted(&eid, Some(busy)).await;
     assert_eq!(o, CatchUpOutcome::DeferredBusy);
     let synced = LiveHint {
         synced: true,
-        queue_busy: false,
+        queued: 0,
     };
     let (_, o) = h.node.reconcile_hinted(&eid, Some(synced)).await;
     assert_eq!(o, CatchUpOutcome::DeferredLag);
@@ -1135,7 +1135,7 @@ async fn live_reconcile_defers_catch_up_for_queued_offers_and_small_lag() {
     // Fresh session: no deferral for a lag.
     let fresh = LiveHint {
         synced: false,
-        queue_busy: false,
+        queued: 0,
     };
     let (_, o) = h.node.reconcile_hinted(&eid, Some(fresh)).await;
     assert_eq!(o, CatchUpOutcome::Synced);
@@ -1143,6 +1143,13 @@ async fn live_reconcile_defers_catch_up_for_queued_offers_and_small_lag() {
         h.hub.with(|s| (s.log_calls, s.batch_calls.clone())),
         (1, vec![0])
     );
+    // A busy queue whose jobs cannot explain the lag still catches up.
+    for i in 0..=SMALL_LAG + 1 {
+        let b = vec![h.ballot(usize::try_from(i).unwrap() % 4, &[1])];
+        h.hub_commit(b, vec![], &[2, 3]);
+    }
+    let (_, o) = h.node.reconcile_hinted(&eid, Some(busy)).await;
+    assert_eq!(o, CatchUpOutcome::Synced);
     // A real gap on a synced session catches up.
     for i in 0..=SMALL_LAG {
         let b = vec![h.ballot(usize::try_from(i).unwrap() % 4, &[1])];
@@ -1152,6 +1159,6 @@ async fn live_reconcile_defers_catch_up_for_queued_offers_and_small_lag() {
     assert_eq!(o, CatchUpOutcome::Synced);
     assert_eq!(
         h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
-        SMALL_LAG as i64 + 2
+        2 * SMALL_LAG as i64 + 4
     );
 }
