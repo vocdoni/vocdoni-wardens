@@ -30,7 +30,8 @@ pub struct HubClient {
 }
 
 impl HubClient {
-    /// `timeout` must exceed the hub's `ack_timeout`, or a slow batch fails client-side.
+    /// `timeout` must exceed the hub's `batch_queue_wait` and `ack_timeout` plus the time to
+    /// drain a full batch queue, or a slow batch fails client-side.
     pub fn new(base_url: &str, timeout: Duration) -> Result<Self, SdkError> {
         let http = reqwest::Client::builder()
             .timeout(timeout)

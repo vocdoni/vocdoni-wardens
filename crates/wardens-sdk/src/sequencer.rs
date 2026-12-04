@@ -19,6 +19,17 @@ pub struct RetryPolicy {
     pub backoff: Duration,
 }
 
+/// 250 ms base backoff and enough attempts that [`RetryPolicy::MAX_TOTAL_WAIT`], not the
+/// attempt count, ends a call.
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        RetryPolicy {
+            attempts: 16,
+            backoff: Duration::from_millis(250),
+        }
+    }
+}
+
 impl RetryPolicy {
     /// Longest wait before one retry, jitter excluded; also bounds a hub's `Retry-After`.
     pub const MAX_DELAY: Duration = Duration::from_secs(10);
@@ -75,6 +86,19 @@ impl Sequencer {
         envelopes: Vec<BallotEnvelope>,
         retry: RetryPolicy,
     ) -> Result<BatchCommittedResponse, SdkError> {
+        self.submit_batch_observed(keys, envelopes, retry, |_, _| {})
+            .await
+    }
+
+    /// [`Self::submit_batch`], calling `on_retry` with each retryable error and the wait before
+    /// the next attempt (for logs and metrics).
+    pub async fn submit_batch_observed(
+        &self,
+        keys: &VerifiedKeySet,
+        envelopes: Vec<BallotEnvelope>,
+        retry: RetryPolicy,
+        mut on_retry: impl FnMut(&SdkError, Duration),
+    ) -> Result<BatchCommittedResponse, SdkError> {
         let election_id = keys.params.election_id;
         let packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
         let req = SubmitBatch {
@@ -84,10 +108,11 @@ impl Sequencer {
         let mut last = None;
         let mut waited = Duration::ZERO;
         for attempt in 0..retry.attempts.max(1) {
-            if let Some((_, hint)) = &last {
+            if let Some((e, hint)) = &last {
                 let Some(d) = retry.next_wait(attempt, *hint, waited, jitter()) else {
                     break;
                 };
+                on_retry(e, d);
                 tokio::time::sleep(d).await;
                 waited += d;
             }
@@ -212,6 +237,18 @@ mod tests {
         }
         assert_eq!(waited, RetryPolicy::MAX_TOTAL_WAIT);
         assert!(retry > 2);
+    }
+
+    #[test]
+    fn default_policy_spends_the_whole_budget() {
+        let p = RetryPolicy::default();
+        let (mut waited, mut retry) = (Duration::ZERO, 1);
+        while let Some(d) = p.next_wait(retry, None, waited, 0) {
+            waited += d;
+            retry += 1;
+        }
+        assert_eq!(waited, RetryPolicy::MAX_TOTAL_WAIT);
+        assert!(retry <= p.attempts, "{retry} retries");
     }
 
     #[test]
