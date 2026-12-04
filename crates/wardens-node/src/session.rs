@@ -29,6 +29,7 @@ use crate::config::{NodeTimeouts, WardenConfig};
 use crate::error::NodeError;
 use crate::hub_api::{HttpHubApi, HubApi};
 use crate::metrics::Snapshot;
+use crate::reconcile::{CatchUpOutcome, LiveHint};
 use crate::{Node, blocking, election_of, identity, store};
 
 /// Bit 63 marks warden-initiated frame ids (preflight F1 rule 2).
@@ -72,6 +73,8 @@ struct Shared<A: HubApi> {
     stop: watch::Sender<bool>,
     queues: Mutex<HashMap<ElectionId, mpsc::Sender<Job>>>,
     reconcile_queued: Mutex<HashSet<ElectionId>>,
+    /// Elections whose catch-up ran on the current session; cleared when the session changes.
+    synced: Mutex<HashSet<ElectionId>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     /// Sender of the live session, if any (warden-initiated frames).
     outbound: Mutex<Option<Out>>,
@@ -94,6 +97,7 @@ impl<A: HubApi + 'static> Shared<A> {
     }
 
     fn set_outbound(&self, out: Option<Out>) {
+        lock(&self.synced).clear();
         *lock(&self.outbound) = out;
     }
 
@@ -235,7 +239,24 @@ async fn worker<A: HubApi + 'static>(
             }
             Job::Reconcile => {
                 lock(&sh.reconcile_queued).remove(&eid);
-                for msg in sh.node.reconcile_one(&eid).await {
+                let hint = lock(&sh.outbound).is_some().then(|| LiveHint {
+                    synced: lock(&sh.synced).contains(&eid),
+                    queued: rx.len(),
+                });
+                let (msgs, outcome) = sh.node.reconcile_hinted(&eid, hint).await;
+                {
+                    let mut synced = lock(&sh.synced);
+                    match outcome {
+                        CatchUpOutcome::Synced => {
+                            synced.insert(eid);
+                        }
+                        CatchUpOutcome::DeferredLag | CatchUpOutcome::Unsynced => {
+                            synced.remove(&eid);
+                        }
+                        CatchUpOutcome::DeferredBusy => {}
+                    }
+                }
+                for msg in msgs {
                     sh.send_initiated(msg);
                 }
             }
@@ -460,6 +481,7 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         stop: watch::Sender::new(false),
         queues: Mutex::default(),
         reconcile_queued: Mutex::default(),
+        synced: Mutex::default(),
         workers: Mutex::default(),
         outbound: Mutex::default(),
         next_id: AtomicU64::new(1),
