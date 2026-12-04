@@ -1,4 +1,4 @@
-//! Proof wire format and size caps. L0/Dev: `PROOF_VERSION || postcard(BatchProof)`. Levels with
+//! Proof wire format and size caps. L0: `PROOF_VERSION || postcard(BatchProof)`. Levels with
 //! public extras: `PROOF_VERSION || u32 LE proof length || postcard(BatchProof) || extras`.
 //! Decoding checks the size cap first and rejects trailing or missing bytes.
 

@@ -1,4 +1,4 @@
-//! `ElectionCircuit`: the prover and verifier of one election's ballots. At L0 and Dev the
+//! `ElectionCircuit`: the prover and verifier of one election's ballots. At L0 the
 //! statement and its setup are the same for every ballot and are built once, with the public
 //! config, from the policy alone.
 
@@ -79,7 +79,7 @@ pub(crate) struct Proved {
     pub extras: Option<LevelExtras>,
 }
 
-/// A statement with its setup: built once per election at L0/Dev, per ballot at L1/L2.
+/// A statement with its setup: built once per election at L0, per ballot at L1/L2.
 pub(crate) struct Setup {
     pub statement: Statement,
     pub pd: ProverData<Config>,
@@ -92,15 +92,11 @@ pub struct ElectionCircuit {
 }
 
 impl ElectionCircuit {
-    /// Validates the policy, derives the CSP verifier constants and, at L0/Dev, builds the
+    /// Validates the policy, derives the CSP verifier constants and, at L0, builds the
     /// statement and its setup.
     pub fn new(params: StarkElectionParams) -> Result<ElectionCircuit, CircuitError> {
         params.validate()?;
-        let vk = match params.level {
-            #[cfg(feature = "dev-no-credential")]
-            Level::DevNoCredential => None,
-            Level::L0 | Level::L1 | Level::L2 => Some(Arc::new(CspVk::new(&params.csp_pk)?)),
-        };
+        let vk = Some(Arc::new(CspVk::new(&params.csp_pk)?));
         let mut c = ElectionCircuit {
             params,
             vk,

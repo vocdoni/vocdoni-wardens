@@ -132,7 +132,7 @@ pub fn extras_len(level: Level) -> Option<usize> {
 }
 
 /// Whether the statement at `level` is the same for every ballot of an election, so its
-/// setup can be cached (L0, Dev); L1/L2 rebuild per ballot from the extras.
+/// setup can be cached (L0); L1/L2 rebuild per ballot from the extras.
 pub fn per_election(level: Level) -> bool {
     extras_len(level).is_none()
 }
@@ -154,8 +154,6 @@ impl Statement {
         let (digest_rows, weight_pv) = match p.level {
             Level::L0 | Level::L1 => (true, false),
             Level::L2 => (false, true),
-            #[cfg(feature = "dev-no-credential")]
-            Level::DevNoCredential => (false, false),
         };
         let tmss = TmssAir::new(
             p.wardens.nu,
@@ -171,8 +169,6 @@ impl Statement {
             Table::Blake3(blake3),
         ];
         match p.level {
-            #[cfg(feature = "dev-no-credential")]
-            Level::DevNoCredential => {}
             Level::L2 => {
                 let vk = vk.ok_or(CircuitError::Extras)?;
                 let x = extras.ok_or(CircuitError::Extras)?;

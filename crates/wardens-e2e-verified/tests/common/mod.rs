@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ballot::mode::BallotMode;
 use ballot::packing::wardens_shape;
@@ -14,7 +14,10 @@ use ballot::params::{Level, StarkElectionParams};
 use circuit::circuit::ElectionCircuit;
 use circuit::validator::StarkValidator;
 use circuit::voter::build_ballot;
-use csp::{Allowlist, Credential, CspSigningKey, Issuer, MemoryStore};
+use csp::{
+    Allowlist, CapturingSender, Credential, CspSigningKey, EmailOtp, Issuer, MemoryStore,
+    OtpConfig, SystemClock,
+};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use wardens_crypto::{UserSigningKey, os_rng};
@@ -86,7 +89,7 @@ pub struct Cluster {
     pub committee: Vec<WardenId>,
 }
 
-/// One voter: signing key and CSP credential (CSV identifier `voter-<i>`).
+/// One voter: signing key and CSP credential (allowlist identifier `email(i)`).
 pub struct Voter {
     pub sk: UserSigningKey,
     pub cred: Credential,
@@ -97,7 +100,14 @@ pub struct Election {
     pub keys: VerifiedKeySet,
     pub circuit: Arc<ElectionCircuit>,
     pub voters: Vec<Voter>,
+    /// The election's CSP, kept to issue credentials after the census is fixed.
+    pub csp: Issuer<MemoryStore>,
     organizer: UserSigningKey,
+}
+
+/// Allowlist identifier of voter `i`.
+pub fn email(i: usize) -> String {
+    format!("voter-{i}@example.org")
 }
 
 impl Election {
@@ -175,7 +185,8 @@ impl Cluster {
 
     /// Creates an election in the F5 order (eid, CSP credentials with voter `i` at `weights[i]`,
     /// sorted census, params and policy, validator registration, `CreateElection`) and waits for
-    /// the verified key set and the `Ready` state.
+    /// the verified key set and the `Ready` state. Odd voters prove their address by email code,
+    /// even ones are issued from the allowlist directly.
     pub async fn create_election(
         &self,
         rng: &mut StdRng,
@@ -195,15 +206,34 @@ impl Cluster {
         rng.fill_bytes(&mut csp_seed);
         let csp = Issuer::new(CspSigningKey::from_seed(&csp_seed), MemoryStore::new());
         let csv: String = (weights.iter().enumerate())
-            .map(|(i, w)| format!("voter-{i},{w}\n"))
+            .map(|(i, w)| format!("{},{w}\n", email(i)))
             .collect();
-        let allow = Allowlist::from_csv(eid, &csv).expect("allowlist");
+        let allow = Arc::new(Allowlist::from_csv(eid, &csv).expect("allowlist"));
+        let outbox = CapturingSender::new();
+        let otp = {
+            let allow = allow.clone();
+            let eligible = move |addr: &str| allow.weight_of(addr);
+            EmailOtp::new(
+                eid,
+                eligible,
+                outbox.clone(),
+                OtpConfig::default(),
+                SystemClock,
+            )
+        };
         let voters: Vec<Voter> = (0..weights.len())
             .map(|i| {
                 let sk = UserSigningKey::generate(rng);
                 let vid = voter_id(sk.public_key().as_bytes());
-                let cred =
-                    (csp.issue(&allow, &eid, &format!("voter-{i}"), &vid)).expect("credential");
+                let cred = if i % 2 == 1 {
+                    otp.send_code(&email(i)).expect("send code");
+                    let (to, code) = outbox.sent().pop().expect("code sent");
+                    assert_eq!(to, email(i));
+                    csp.issue(&otp, &eid, &(email(i), code), &vid)
+                } else {
+                    csp.issue(&*allow, &eid, &email(i), &vid)
+                }
+                .expect("credential");
                 assert_eq!(cred.weight, weights[i]);
                 Voter { sk, cred }
             })
@@ -263,6 +293,7 @@ impl Cluster {
             keys,
             circuit,
             voters,
+            csp,
             organizer,
         }
     }
@@ -331,13 +362,14 @@ impl Cluster {
     }
 }
 
-/// Builds and proves `(voter, votes)` ballots on scoped threads, one per ballot, in input order.
-/// Package randomness comes from `seed`; proving salts and blinding from the OS.
+/// Builds and proves `(voter, votes)` ballots on scoped threads, one per ballot, in input order,
+/// each with its build time. Package randomness comes from `seed`; proving salts and blinding
+/// from the OS.
 pub fn build_ballots(
     e: &Election,
     ballots: &[(usize, Vec<u64>)],
     seed: u64,
-) -> Vec<BallotEnvelope> {
+) -> Vec<(BallotEnvelope, Duration)> {
     tokio::task::block_in_place(|| {
         std::thread::scope(|s| {
             let handles: Vec<_> = (ballots.iter().zip(seed..))
@@ -345,8 +377,11 @@ pub fn build_ballots(
                     s.spawn(move || {
                         let v = &e.voters[*i];
                         let mut rng = StdRng::seed_from_u64(seed);
-                        build_ballot(&e.circuit, &e.keys, &v.sk, votes, &v.cred, &mut rng)
-                            .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"))
+                        let t = Instant::now();
+                        let env =
+                            build_ballot(&e.circuit, &e.keys, &v.sk, votes, &v.cred, &mut rng)
+                                .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
+                        (env, t.elapsed())
                     })
                 })
                 .collect();

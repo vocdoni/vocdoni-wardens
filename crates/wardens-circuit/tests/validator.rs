@@ -1,5 +1,4 @@
-//! `StarkValidator` and the ballot prover (AC2, AC4, AC10b), at L0 and, with the
-//! `dev-no-credential` feature, at the Dev level; the file compiles without it (F2).
+//! `StarkValidator` and the ballot prover (AC2, AC4, AC10b) at L0.
 
 use ballot::mode::BallotMode;
 use ballot::params::Level;
@@ -383,8 +382,6 @@ macro_rules! level_suite {
     };
 }
 
-#[cfg(feature = "dev-no-credential")]
-level_suite!(dev, Level::DevNoCredential, 3);
 level_suite!(l0, Level::L0, 7);
 
 /// Level L0 beyond the shared suite: several credentials of one election.

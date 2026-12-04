@@ -6,24 +6,22 @@ TODO
 
 ## §Levels
 
-The policy fixes the level (F8). `DevNoCredential = 0xFE` exists only under the cargo feature
-`dev-no-credential` (no credential in the statement; removed in T14). Instance order is ring order:
-table `i` receives the blind pair of table `i−1 mod m`.
+The policy fixes the level (F8). Instance order is ring order: table `i` receives the blind pair
+of table `i−1 mod m`.
 
 | Level | Instances in order | Public beyond §Public values |
 |---|---|---|
-| Dev | Ballot, Tmss (no digest rows), Blake3 | — |
 | L2 | Ballot, Tmss (no digest rows, weight public value), Blake3, Poly, PubC, PubW1 | `c_tilde`, `w1`, `weight` |
 | L1 | Ballot, Tmss, Blake3, Keccak (8 perms), Sponge (perms 0..7), Poly, PubC, PubCt | `c_tilde` |
 | L0 | Ballot, Tmss, Blake3, Keccak (9 perms), Sponge (perms 0..8), Sib, Poly | — |
 
-Proof bytes (F8 deviation record). L0/Dev: `0x01 || postcard(BatchProof)`. L1/L2:
+Proof bytes (F8 deviation record). L0: `0x01 || postcard(BatchProof)`. L1/L2:
 `0x01 || u32 LE len || postcard(BatchProof) || extras`, with extras L1 = `c_tilde` (48 B) and
 L2 = `c_tilde (48) || w1Encode(w1) (768) || weight u64 LE (8)`. The size cap applies before
 decoding; the extras length is fixed by the level and anything else is rejected.
 
 L1/L2 carry per-ballot public data in the PREPROCESSED columns of the `Pub*` tables, so their
-setup is per ballot (with the public config); at L0/Dev it is per election and cached. The
+setup is per ballot (with the public config); at L0 it is per election and cached. The
 verifier never reads a preprocessed commitment from a proof. L2 verification, in order:
 1. decode the proof and the extras (every `w1` coefficient is a nibble, so `< 16` by decoding);
 2. natively: `digest = credential_digest(eid, voter_id, weight)` from the package and the public
