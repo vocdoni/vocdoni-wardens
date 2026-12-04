@@ -27,8 +27,12 @@ if [ "$have" != "$want" ]; then
   exit 1
 fi
 
+# L1/L2 publish credential data; the prover refuses them unless built with this feature.
+features=()
+[ "$level" = L0 ] || features=(--features fallback-levels)
+
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" \
-  cargo build --release -p wasm --lib --target wasm32-unknown-unknown
+  cargo build --release -p wasm --lib --target wasm32-unknown-unknown "${features[@]}"
 pkg=target/wasm-pkg
 wasm-bindgen --target nodejs --out-dir "$pkg" \
   target/wasm32-unknown-unknown/release/ballot_stark_wasm.wasm
@@ -38,7 +42,7 @@ cargo run --release -q -p wasm --example fixture -- "$fixture" "$level" "$nu" "$
 summary=$(node crates/wasm/run.mjs "$root/$pkg/ballot_stark_wasm.js" "$root/$fixture" "$runs" |
   tee /dev/stderr | tail -n 1)
 cargo run --release -q -p wasm --example verify -- "$fixture"
-cargo run --release -q -p wasm --example native -- "$fixture" "$runs"
+cargo run --release -q -p wasm --example native "${features[@]}" -- "$fixture" "$runs"
 
 cold=$(sed -n 's/.*"cold_ms":\([0-9.]*\).*/\1/p' <<<"$summary")
 size=$(sed -n 's/.*"proof_bytes":\([0-9]*\).*/\1/p' <<<"$summary")

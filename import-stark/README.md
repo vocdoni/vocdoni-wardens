@@ -72,7 +72,8 @@ drop the tables that would have proved it:
 | L2 | `c̃`, `w1` and the weight | Ballot, Tmss, Blake3, Poly, PubC, PubW1 |
 
 At L1 and L2 the verifier redoes part of the check natively and rebuilds its setup for every
-ballot. L2 reveals the weight. Use L0.
+ballot. L2 reveals the weight. Use L0: the browser prover (`crates/wasm`) refuses any other level
+unless built with the `fallback-levels` feature.
 
 ## Parameters and limits
 

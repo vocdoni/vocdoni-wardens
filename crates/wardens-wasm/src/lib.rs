@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ballot::params::StarkElectionParams;
+use ballot::params::{Level, StarkElectionParams};
 use ballot::witness::decode_witness;
 use circuit::circuit::ElectionCircuit;
 use circuit::config::ProverConfig;
@@ -100,6 +100,10 @@ pub fn prove_timed(
 ) -> Result<(Vec<u8>, Timings), String> {
     let t0 = now();
     let params = StarkElectionParams::decode(policy).map_err(|e| format!("policy: {e}"))?;
+    // L1 and L2 publish credential data (L2 the weight); policy bytes must not choose that.
+    if params.level != Level::L0 && !cfg!(feature = "fallback-levels") {
+        return Err("policy: this prover only proves level L0".into());
+    }
     let pkg = parse_package(&params.wardens, package).map_err(|e| format!("package: {e}"))?;
     let w = decode_witness(witness).map_err(|e| format!("witness: {e}"))?;
     let cred = Credential::from_bytes(credential).map_err(|e| format!("credential: {e}"))?;
