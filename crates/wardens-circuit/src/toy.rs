@@ -5,9 +5,6 @@
 use core::borrow::{Borrow, BorrowMut};
 
 use p3_air::{Air, BaseAir, WindowAccess};
-use p3_batch_stark::{
-    BatchProof, CommonData, ProverData, StarkInstance, prove_batch, verify_batch,
-};
 use p3_blake3_air::{Blake3Air, Blake3Cols, NUM_BLAKE3_COLS};
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_keccak::KeccakF;
@@ -19,7 +16,7 @@ use p3_symmetric::Permutation;
 use p3_uni_stark::SubAirBuilder;
 
 use crate::blake3_trace::{BUS_WORDS, Compression, fill_row};
-use crate::config::{Config, ConfigError, MIN_TABLE_HEIGHT, Val, prover_config, public_config};
+use crate::config::{MIN_TABLE_HEIGHT, Val};
 
 pub const CUBE_BUS: &str = "cube";
 pub const BLAKE3_BUS: &str = "blake3";
@@ -234,72 +231,6 @@ impl Batch {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error(transparent)]
-    Config(#[from] ConfigError),
-    #[error("setup failed: {0}")]
-    Setup(String),
-    #[error("proving failed: {0}")]
-    Prove(String),
-    #[error("verification failed: {0}")]
-    Verify(String),
-    #[error("proof shape does not match the expected table heights")]
-    Shape,
-}
-
-fn ext_degree_bits(heights: &[usize]) -> Vec<usize> {
-    // ZK doubles every trace domain.
-    heights
-        .iter()
-        .map(|h| h.trailing_zeros() as usize + 1)
-        .collect()
-}
-
-/// Preprocessed commitment and lookup layout, derived from public data only: prover and
-/// verifier each run this and get the same commitment.
-pub fn setup(airs: &[Table], heights: &[usize]) -> Result<ProverData<Config>, Error> {
-    if heights
-        .iter()
-        .any(|h| !h.is_power_of_two() || *h < MIN_TABLE_HEIGHT)
-    {
-        return Err(Error::Shape);
-    }
-    ProverData::from_airs_and_degrees(&public_config(), airs, &ext_degree_bits(heights))
-        .map_err(|e| Error::Setup(format!("{e:?}")))
-}
-
-/// Proves with OS randomness.
-pub fn prove(setup: &ProverData<Config>, batch: &Batch) -> Result<BatchProof<Config>, Error> {
-    prove_with(&prover_config()?, setup, batch)
-}
-
-pub(crate) fn prove_with(
-    config: &Config,
-    setup: &ProverData<Config>,
-    batch: &Batch,
-) -> Result<BatchProof<Config>, Error> {
-    let traces: Vec<&RowMajorMatrix<Val>> = batch.traces.iter().collect();
-    let pvs = vec![vec![]; batch.airs.len()];
-    let instances = StarkInstance::new_multiple(&batch.airs, &traces, &pvs);
-    prove_batch(config, &instances, setup).map_err(|e| Error::Prove(format!("{e:?}")))
-}
-
-/// Verifies against table heights fixed by the verifier, never taken from the proof.
-pub fn verify(
-    common: &CommonData<Config>,
-    airs: &[Table],
-    heights: &[usize],
-    proof: &BatchProof<Config>,
-) -> Result<(), Error> {
-    if proof.degree_bits != ext_degree_bits(heights) {
-        return Err(Error::Shape);
-    }
-    let pvs = vec![vec![]; airs.len()];
-    verify_batch(&public_config(), airs, proof, &pvs, common)
-        .map_err(|e| Error::Verify(format!("{e:?}")))
-}
-
 /// Producer with `x = 0..height` and a consumer holding the same rows in another order.
 pub fn push_cube_pair(batch: &mut Batch, height: usize) {
     let cube = |x: u64| {
@@ -392,15 +323,25 @@ mod tests {
 
     use super::*;
     use crate::blake3_trace::{CHUNK_END, CHUNK_START, DERIVE_KEY_MATERIAL, IV, KEYED_HASH, ROOT};
-    use crate::config::seeded_prover_config;
+    use crate::config::{ProverConfig, PublicConfig};
+    use crate::stark::{StarkError, prove, setup, verify};
 
-    fn prove_and_verify(batch: &Batch) -> Result<usize, Error> {
+    fn prove_and_verify(batch: &Batch) -> Result<usize, StarkError> {
         let heights = batch.heights();
-        let prover_setup = setup(&batch.airs, &heights)?;
-        let proof = prove(&prover_setup, batch)?;
+        let pvs = vec![vec![]; batch.airs.len()];
+        let prover_setup = setup(&PublicConfig::new(), &batch.airs, &heights)?;
+        let cfg = ProverConfig::from_os()?;
+        let proof = prove(&cfg, &prover_setup, &batch.airs, &batch.traces, &pvs)?;
         // The verifier rebuilds its own setup from the AIRs and heights.
-        let verifier_setup = setup(&batch.airs, &heights)?;
-        verify(&verifier_setup.common, &batch.airs, &heights, &proof)?;
+        let vd = setup(&PublicConfig::new(), &batch.airs, &heights)?;
+        verify(
+            &PublicConfig::new(),
+            &vd.common,
+            &batch.airs,
+            &heights,
+            &proof,
+            &pvs,
+        )?;
         Ok(postcard::to_allocvec(&proof).unwrap().len())
     }
 
@@ -410,7 +351,9 @@ mod tests {
         match catch_unwind(AssertUnwindSafe(|| prove_and_verify(batch))) {
             Err(_) if cfg!(debug_assertions) => {}
             Err(_) => panic!("prover panicked in a release build"),
-            Ok(Err(Error::Verify(e))) => assert!(e.contains("Lookup"), "unexpected rejection: {e}"),
+            Ok(Err(StarkError::Verify(e))) => {
+                assert!(e.contains("Lookup"), "unexpected rejection: {e}")
+            }
             Ok(other) => panic!("tampered batch not rejected by the bus: {other:?}"),
         }
     }
@@ -491,39 +434,5 @@ mod tests {
         let w = BLAKE3_TABLE_WIDTH;
         batch.traces[2].values[100 * w + NUM_BLAKE3_COLS] = Val::ONE;
         assert_rejected(&batch);
-    }
-
-    #[test]
-    fn verifier_rejects_wrong_heights() {
-        let batch = cube_batch();
-        let heights = batch.heights();
-        let prover_setup = setup(&batch.airs, &heights).unwrap();
-        let proof = prove(&prover_setup, &batch).unwrap();
-        // The consumer has no fixed column, so its height can change without breaking setup.
-        let other = [256, 512];
-        let verifier_setup = setup(&batch.airs, &other).unwrap();
-        assert!(matches!(
-            verify(&verifier_setup.common, &batch.airs, &other, &proof),
-            Err(Error::Shape)
-        ));
-    }
-
-    #[test]
-    fn tables_under_the_zk_minimum_are_refused() {
-        let airs = [Table::Consumer(Consumer)];
-        assert!(matches!(setup(&airs, &[64]), Err(Error::Shape)));
-    }
-
-    #[test]
-    fn os_randomness_changes_the_proof_and_seeds_reproduce_it() {
-        let batch = cube_batch();
-        let s = setup(&batch.airs, &batch.heights()).unwrap();
-        let bytes = |p: &BatchProof<Config>| postcard::to_allocvec(p).unwrap();
-        let a = bytes(&prove(&s, &batch).unwrap());
-        let b = bytes(&prove(&s, &batch).unwrap());
-        assert_ne!(a, b);
-        let c = bytes(&prove_with(&seeded_prover_config(7), &s, &batch).unwrap());
-        let d = bytes(&prove_with(&seeded_prover_config(7), &s, &batch).unwrap());
-        assert_eq!(c, d);
     }
 }
