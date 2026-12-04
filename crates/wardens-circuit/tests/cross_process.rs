@@ -1,7 +1,6 @@
 //! AC10(a) on the real statement: a ballot proof verifies in another process that rebuilt the
 //! circuit and its setup from the policy bytes alone, so nothing is shared in memory with the
-//! prover. The parent re-runs this test binary to verify. Dev level until L0 exists.
-#![cfg(feature = "dev-no-credential")]
+//! prover. The parent re-runs this test binary to verify, at L0.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -32,7 +31,7 @@ fn cross_process_verify() {
         cost_from_weight: false,
         weighted: true,
     };
-    let f = fixture(5, 3, mode, 10, 6, Level::DevNoCredential, 3);
+    let f = fixture(5, 3, mode, 10, 6, Level::L0, 3);
     let (bytes, pkg, witness) = f.ballot(
         4,
         &[3, 1, 0, 2, 3, 3, 0, 1],

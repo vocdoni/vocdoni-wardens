@@ -33,6 +33,10 @@ pub enum ProveError {
     Weight,
     #[error("credential signature: {0}")]
     Mldsa(MldsaError),
+    /// SampleInBall needs a second squeeze block (honest probability about 2^-140); the
+    /// statement fixes one block, so this credential cannot be proved.
+    #[error("credential challenge needs more than one sampleinball squeeze block")]
+    Exhausted,
     #[error("package is for another election or voter")]
     Package,
     #[error(transparent)]
@@ -174,7 +178,10 @@ impl ElectionCircuit {
             Some(vk) => {
                 let digest = credential_digest(&pkg.election_id, &pkg.voter_id, weight);
                 let w = verify_with_witness(vk, &credential_message(&digest), &cred.signature)
-                    .map_err(ProveError::Mldsa)?;
+                    .map_err(|e| match e {
+                        MldsaError::Exhausted => ProveError::Exhausted,
+                        e => ProveError::Mldsa(e),
+                    })?;
                 Some(Box::new(w))
             }
             None => None,
@@ -310,60 +317,6 @@ impl ElectionCircuit {
             &pvs,
         )?;
         Ok(())
-    }
-}
-
-#[cfg(all(test, feature = "dev-no-credential"))]
-mod tests {
-    use ballot::mode::BallotMode;
-    use ballot::params::Level;
-    use ballot::testing::fixture;
-    use rand::SeedableRng;
-    use rand::rngs::StdRng;
-
-    use super::*;
-    use crate::blind::unmasked_terminal;
-
-    /// AC9(b) on the production path (R-T9a-1): the prover fills the ring from OS entropy, so
-    /// no table publishes the terminal an observer recomputes from the witness. With rho zero
-    /// the two would be equal (`blind::tests::ac9b_ring_masks_terminal`).
-    #[test]
-    fn ac9b_production_ring_masks_every_terminal() {
-        let mode = BallotMode {
-            num_fields: 4,
-            min_value: 0,
-            max_value: 15,
-            unique_values: false,
-            cost_exponent: 1,
-            max_value_sum: 60,
-            min_value_sum: 0,
-            cost_from_weight: false,
-            weighted: false,
-        };
-        let f = fixture(3, 2, mode, 9, 4, Level::DevNoCredential, 5);
-        let (_, pkg, w) = f.ballot(1, &[1, 2, 3, 4], 2, &mut StdRng::seed_from_u64(6));
-        let c = ElectionCircuit::new(f.policy.clone()).unwrap();
-        let cfg = ProverConfig::from_os().unwrap();
-        let Proved { proof, traces, .. } =
-            c.prove_parts(&cfg, &pkg, &w, &f.credential(1, 2)).unwrap();
-        let cached = c.cached.as_ref().unwrap();
-        let pvs = c.instance_pvs(&cached.statement, &pkg, None).unwrap();
-        let tables = &cached.statement.tables;
-        for i in 0..tables.len() {
-            let unmasked = unmasked_terminal(tables, i, &traces.0, &pvs, &proof, &cached.pd.common);
-            let published = proof.lookup_terminals[i].map(|t| t.0);
-            assert!(unmasked.is_some() && published.is_some(), "table {i}");
-            assert_ne!(unmasked, published, "table {i}");
-        }
-        stark::verify(
-            &PublicConfig::new(),
-            &cached.pd.common,
-            tables,
-            &cached.statement.heights,
-            &proof,
-            &pvs,
-        )
-        .unwrap();
     }
 }
 
@@ -660,5 +613,157 @@ mod l1_tests {
             let bytes = l1().c.encode(&p.proof, Some(&x)).unwrap();
             assert_bus_rejects(l1().c.verify(&pkg, &bytes));
         }
+    }
+}
+
+/// L0 (nothing of the credential public): the prover's paths with the native checks bypassed,
+/// and AC9 on every table of the L0 batch (F13: unit tests, they need the secret traces).
+#[cfg(test)]
+mod l0_tests {
+    use std::sync::{Arc, OnceLock};
+
+    use ballot::keccak_ref::keccak_f1600;
+    use ballot::mldsa_ref::{SIB_BLOCK, SibTrace, sample_in_ball_block};
+    use ballot::mode::BallotMode;
+    use ballot::testing::{Fixture, fixture};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    use super::*;
+    use crate::blind::{unmasked_terminal, with_ring_disabled};
+    use crate::tables::pubdata::w1_limbs;
+    use crate::tables::sponge::{PERMS_L0, absorb};
+
+    const VOTES: [u64; 4] = [3, 0, 2, 1];
+    const WEIGHT: u64 = 3;
+
+    fn mode() -> BallotMode {
+        BallotMode {
+            num_fields: 4,
+            min_value: 0,
+            max_value: 3,
+            unique_values: false,
+            cost_exponent: 1,
+            max_value_sum: 12,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: true,
+        }
+    }
+
+    fn fx() -> &'static Arc<Fixture> {
+        static F: OnceLock<Arc<Fixture>> = OnceLock::new();
+        F.get_or_init(|| fixture(3, 2, mode(), 10, 4, Level::L0, 23))
+    }
+
+    fn l0() -> &'static ElectionCircuit {
+        static C: OnceLock<ElectionCircuit> = OnceLock::new();
+        C.get_or_init(|| ElectionCircuit::new(fx().policy.clone()).unwrap())
+    }
+
+    fn ballot(voter: usize, weight: u64) -> (Package, PackageWitness) {
+        let (_, pkg, w) = fx().ballot(voter, &VOTES, weight, &mut StdRng::seed_from_u64(8));
+        (pkg, w)
+    }
+
+    fn terminals(p: &BatchProof<Config>) -> Vec<Option<crate::config::Challenge>> {
+        p.lookup_terminals.iter().map(|t| t.map(|t| t.0)).collect()
+    }
+
+    #[test]
+    fn l0_honest_proof_has_no_public_extras() {
+        let (pkg, w) = ballot(1, WEIGHT);
+        let cfg = ProverConfig::from_os().unwrap();
+        let bytes = l0()
+            .prove(&cfg, &pkg, &w, &fx().credential(1, WEIGHT))
+            .unwrap();
+        l0().verify(&pkg, &bytes).unwrap();
+        let (_, extras) = decode_proof(&bytes, None).unwrap();
+        assert!(extras.is_empty());
+        let st = &l0().cached.as_ref().unwrap().statement;
+        assert_eq!(st.tables.len(), 7);
+        assert!(matches!(st.tables[5], Table::Sib(_)));
+    }
+
+    /// F9: ballot tables for weight `w + 1`, credential and T_poly for `w`, T_sponge and T_sib
+    /// honest on the digest of `w + 1`: T_sib's `c` is not the one T_poly verifies (`c_coef`).
+    #[test]
+    fn neg_dig_send_other_weight_l0() {
+        let (pkg, w) = ballot(0, WEIGHT + 1);
+        let cred = fx().credential(0, WEIGHT);
+        let vk = l0().vk().unwrap();
+        let own = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
+        let mut m = verify_with_witness(vk, &credential_message(&own), &cred.signature).unwrap();
+        let digest = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT + 1);
+        m.keccak_inputs = absorb(PERMS_L0, &vk.tr, &digest, &w1_limbs(&m.w1)[..], |_, _| {});
+        let mut out = m.keccak_inputs[PERMS_L0 - 1];
+        keccak_f1600(&mut out);
+        let mut squeeze = [0u8; SIB_BLOCK];
+        for (dst, src) in squeeze
+            .iter_mut()
+            .zip(out.iter().flat_map(|l| l.to_le_bytes()))
+        {
+            *dst = src;
+        }
+        let (c, accepts) = sample_in_ball_block(&squeeze).unwrap();
+        assert_ne!(c, m.c);
+        m.sib = SibTrace { squeeze, accepts };
+        let cfg = ProverConfig::from_os().unwrap();
+        let p = (l0().prove_witness(&cfg, &pkg, &w, WEIGHT + 1, Some(Box::new(m)), None)).unwrap();
+        match l0().verify_statement(&pkg, &p.proof, None) {
+            Err(VerifyError::Stark(StarkError::Verify(e))) => assert!(e.contains("Lookup"), "{e}"),
+            other => panic!("not rejected by a bus: {other:?}"),
+        }
+        let bytes = l0().encode(&p.proof, None).unwrap();
+        assert!(l0().verify(&pkg, &bytes).is_err());
+    }
+
+    /// AC9(a) at L0: two proofs of one witness differ in bytes and in every table's terminal.
+    #[test]
+    fn ac9a_l0_every_terminal_differs_between_proofs() {
+        let (pkg, w) = ballot(2, WEIGHT);
+        let cred = fx().credential(2, WEIGHT);
+        let cfg = ProverConfig::from_os().unwrap();
+        let [a, b] = [0, 1].map(|_| l0().prove_parts(&cfg, &pkg, &w, &cred).unwrap());
+        let (ta, tb) = (terminals(&a.proof), terminals(&b.proof));
+        assert_eq!(ta.len(), 7);
+        for (i, (x, y)) in ta.iter().zip(&tb).enumerate() {
+            assert!(x.is_some() && y.is_some(), "table {i} is outside the ring");
+            assert_ne!(x, y, "table {i}");
+        }
+        let bytes = |p: &Proved| l0().encode(&p.proof, None).unwrap();
+        assert_ne!(bytes(&a), bytes(&b));
+    }
+
+    /// AC9(b) at L0: with the ring on, no table publishes the terminal an observer recomputes
+    /// from the witness and the public challenges; with the ring off, every table does.
+    #[test]
+    fn ac9b_l0_ring_masks_every_terminal() {
+        let (pkg, w) = ballot(3, WEIGHT);
+        let cred = fx().credential(3, WEIGHT);
+        let check = |c: &ElectionCircuit, masked: bool| {
+            let cfg = ProverConfig::from_os().unwrap();
+            let Proved { proof, traces, .. } = c.prove_parts(&cfg, &pkg, &w, &cred).unwrap();
+            let s = c.cached.as_ref().unwrap();
+            let pvs = c.instance_pvs(&s.statement, &pkg, None).unwrap();
+            let tables = &s.statement.tables;
+            assert_eq!(tables.len(), 7);
+            for i in 0..tables.len() {
+                let unmasked = unmasked_terminal(tables, i, &traces.0, &pvs, &proof, &s.pd.common);
+                assert!(unmasked.is_some(), "table {i} has no data bus");
+                let published = terminals(&proof)[i];
+                if masked {
+                    assert_ne!(unmasked, published, "table {i}");
+                } else {
+                    assert_eq!(unmasked, published, "table {i}");
+                }
+            }
+            c.verify_statement(&pkg, &proof, None).unwrap();
+        };
+        check(l0(), true);
+        with_ring_disabled(|| {
+            let c = ElectionCircuit::new(fx().policy.clone()).unwrap();
+            check(&c, false);
+        });
     }
 }

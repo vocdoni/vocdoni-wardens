@@ -143,27 +143,46 @@ pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use ballot::cspvk::CspVk;
+    use ballot::mode::{BallotMode, MAX_NUM_FIELDS};
+    use ballot::params::Level;
+    use ballot::testing::fixture;
     use p3_air::BaseAir;
     use p3_air::symbolic::AirLayout;
     use p3_blake3_air::Blake3Air;
     use p3_field::PrimeCharacteristicRing;
     use p3_field::coset::TwoAdicMultiplicativeCoset;
     use p3_lookup::InteractionSymbolicBuilder;
-    use p3_matrix::Matrix;
-    use p3_uni_stark::{ConjecturedSecurity, OpeningShape, StarkSecurityParams};
+    use p3_uni_stark::{ConjecturedSecurity, StarkSecurityParams};
+    use wardens_protocol::params::MAX_NU;
 
     use super::*;
-    use crate::bench::BenchShape;
+    use crate::statement::Statement;
 
-    /// Conjectured soundness of the target-shaped batch, charged conservatively: one FRI opening
-    /// batches every table's columns, the constraints of all tables are summed, LogUp adds three
-    /// constraints per interaction, and every table is assumed to use the full quotient budget.
-    #[test]
-    fn conjectured_security_at_least_100_bits() {
-        let batch = BenchShape::target().build();
-        let hiding = OpeningShape::hiding(NUM_RANDOM_CODEWORDS);
+    /// Conjectured soundness of the L0 statement of `(nu, theta, num_fields)`, charged
+    /// conservatively: one FRI opening batches all tables, their constraints are summed (LogUp adds
+    /// three per interaction) and every table is charged the full quotient budget.
+    fn l0_security_bits(nu: u8, theta: u8, num_fields: u8) -> usize {
+        let mode = BallotMode {
+            num_fields,
+            min_value: 0,
+            max_value: 3,
+            unique_values: false,
+            cost_exponent: 2,
+            max_value_sum: 9 * u64::from(num_fields),
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: true,
+        };
+        let f = fixture(nu, theta, mode, 1 << 20, 4, Level::L0, 1);
+        let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
+        let st = Statement::new(&f.policy, Some(&vk), None).unwrap();
+        assert_eq!(st.tables.len(), 7, "the L0 batch has seven tables");
+        let hiding = p3_uni_stark::OpeningShape::hiding(NUM_RANDOM_CODEWORDS);
         let (mut constraints, mut batched, mut log_height) = (0, 0, 0);
-        for (air, trace) in batch.airs.iter().zip(&batch.traces) {
+        for (air, &height) in st.tables.iter().zip(&st.heights) {
             let layout = AirLayout::from_air::<Val>(air);
             let b = InteractionSymbolicBuilder::<Val, Challenge>::from_air(air, layout);
             let interactions = b.global_interactions().len();
@@ -172,14 +191,15 @@ mod tests {
                 BaseAir::<Val>::width(air),
                 !BaseAir::<Val>::main_next_row_columns(air).is_empty(),
                 BaseAir::<Val>::preprocessed_width(air),
-                false,
+                !BaseAir::<Val>::preprocessed_next_row_columns(air).is_empty(),
                 1 << LOG_BLOWUP,
                 interactions,
                 2,
                 hiding,
             );
-            log_height = log_height.max(trace.height().trailing_zeros() as usize);
+            log_height = log_height.max(height.trailing_zeros() as usize);
         }
+        // Degree-3 probe: every table's constraints have degree <= 3 (the quotient budget).
         let fri = fri_parameters(());
         let mut params = StarkSecurityParams::from_air::<Val, Challenge, _>(
             fri.security_regime(),
@@ -196,6 +216,20 @@ mod tests {
         params.num_batched_functions = batched;
         // ZK doubles the trace domain.
         let bits = ConjecturedSecurity::compute_from_params(&params, log_height + 1).security_bits;
-        assert!(bits >= 100, "conjectured security {bits} < 100 bits");
+        eprintln!(
+            "L0 nu={nu} theta={theta} n={num_fields}: {constraints} constraints, {batched} \
+             batched functions, 2^{log_height} rows, {NUM_QUERIES} queries: {bits} bits"
+        );
+        bits
+    }
+
+    /// F3: the real L0 batch (all seven tables, LogUp included) at the target shape and at the
+    /// largest policy (most wardens and fields).
+    #[test]
+    fn conjectured_security_at_least_100_bits() {
+        for (nu, theta, n) in [(5, 3, 8), (MAX_NU, MAX_NU, MAX_NUM_FIELDS)] {
+            let bits = l0_security_bits(nu, theta, n);
+            assert!(bits >= 100, "conjectured security {bits} < 100 bits");
+        }
     }
 }
