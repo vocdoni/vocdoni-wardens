@@ -1,5 +1,6 @@
 //! Batch admission (D6.2, AC-E11): per-envelope checks before anything is offered to wardens.
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wardens_crypto::{USER_PK_LEN, UserPublicKey};
 use wardens_protocol::error::PackageError;
@@ -61,8 +62,8 @@ pub fn admit(
 }
 
 /// Same as [`admit`], moving each package into the result instead of copying it. The pure
-/// per-envelope checks run on up to [`MAX_ADMIT_THREADS`] threads; duplicate detection stays
-/// sequential so the outcome is independent of the thread count.
+/// per-envelope checks run on up to [`MAX_ADMIT_THREADS`] threads under a global cap; duplicate
+/// detection stays sequential so the outcome is independent of the thread count.
 pub fn admit_owned(
     params: &ElectionParams,
     census: &CensusSet,
@@ -106,40 +107,77 @@ pub fn admit_owned(
 
 type Checked = Result<(Digest, VoterId, [u8; 32]), AdmissionError>;
 
-/// `check_one` for every envelope, in input order, split over scoped threads.
+/// Extra admission threads alive across all batches, capped at the core count so concurrent
+/// admissions neither oversubscribe the cores nor multiply OS threads per batch.
+static EXTRA_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// A share of an extra-thread budget, returned on drop.
+struct ThreadLease<'a> {
+    pool: &'a AtomicUsize,
+    n: usize,
+}
+
+impl<'a> ThreadLease<'a> {
+    /// Up to `want` threads of `pool`'s `cap`; zero when the budget is spent.
+    fn take(pool: &'a AtomicUsize, cap: usize, want: usize) -> Self {
+        let mut n = 0;
+        let _ = pool.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            n = want.min(cap.saturating_sub(used));
+            (n > 0).then_some(used + n)
+        });
+        ThreadLease { pool, n }
+    }
+}
+
+impl Drop for ThreadLease<'_> {
+    fn drop(&mut self) {
+        if self.n > 0 {
+            self.pool.fetch_sub(self.n, Ordering::AcqRel);
+        }
+    }
+}
+
+/// `check_one` for every envelope, in input order. The caller's thread checks the first chunk;
+/// the others go to scoped threads leased from [`EXTRA_THREADS`], and a chunk whose thread cannot
+/// be spawned is checked on the caller's thread.
 fn check_all(
     params: &ElectionParams,
     census: &CensusSet,
     validator: &dyn BallotValidator,
     envelopes: &[BallotEnvelope],
 ) -> Vec<Checked> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
+    let check = |part: &[BallotEnvelope]| -> Vec<Checked> {
+        part.iter()
+            .map(|e| check_one(params, census, validator, e))
+            .collect()
+    };
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = cores
         .min(MAX_ADMIT_THREADS)
         .min(envelopes.len().div_ceil(MIN_CHUNK))
         .max(1);
-    if threads == 1 {
-        return envelopes
-            .iter()
-            .map(|e| check_one(params, census, validator, e))
-            .collect();
+    let lease = ThreadLease::take(&EXTRA_THREADS, cores, threads - 1);
+    if lease.n == 0 {
+        return check(envelopes);
     }
-    let chunk = envelopes.len().div_ceil(threads);
+    let mut chunks = envelopes.chunks(envelopes.len().div_ceil(lease.n + 1));
+    let own = chunks.next().unwrap_or_default();
     std::thread::scope(|s| {
-        let handles: Vec<_> = envelopes
-            .chunks(chunk)
+        let spawned: Vec<_> = chunks
             .map(|part| {
-                s.spawn(move || {
-                    part.iter()
-                        .map(|e| check_one(params, census, validator, e))
-                        .collect::<Vec<_>>()
-                })
+                std::thread::Builder::new()
+                    .spawn_scoped(s, move || check(part))
+                    .map_err(|_| part)
             })
             .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-            .collect()
+        let mut out = check(own);
+        for h in spawned {
+            match h {
+                Ok(h) => out.extend(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))),
+                Err(part) => out.extend(check(part)),
+            }
+        }
+        out
     })
 }
 
@@ -171,4 +209,22 @@ fn check_one(
         .check(params, &package, env.validity_proof.as_deref())
         .map_err(|_| AdmissionError::InvalidProof)?;
     Ok((digest, package.voter_id, package.nonce))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_leases_share_one_capped_budget() {
+        let pool = AtomicUsize::new(0);
+        let a = ThreadLease::take(&pool, 4, 3);
+        let b = ThreadLease::take(&pool, 4, 3);
+        let c = ThreadLease::take(&pool, 4, 3);
+        assert_eq!((a.n, b.n, c.n), (3, 1, 0));
+        drop(a);
+        assert_eq!(ThreadLease::take(&pool, 4, 7).n, 3);
+        drop((b, c));
+        assert_eq!(pool.load(Ordering::SeqCst), 0);
+    }
 }
