@@ -5,7 +5,7 @@ use wardens_protocol::error::{
     CeremonyError, CustodyError, DecodeError, PackageError, ParamsError, TallyError,
 };
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{ApiError, ErrorCode};
+use wardens_protocol::wire::ApiError;
 
 /// A check of hub-supplied data against the local trust anchor failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -97,11 +97,12 @@ pub enum SdkError {
 }
 
 impl SdkError {
-    /// Busy, insufficient custody and connection errors are worth retrying (D6.6).
+    /// Busy, insufficient custody, a stopping hub and connection errors are worth retrying
+    /// (D6.6).
     pub fn is_retryable(&self) -> bool {
         match self {
             SdkError::Transport(_) => true,
-            SdkError::Api(e) => matches!(e.code, ErrorCode::Busy | ErrorCode::InsufficientCustody),
+            SdkError::Api(e) => e.code.is_retryable(),
             _ => false,
         }
     }

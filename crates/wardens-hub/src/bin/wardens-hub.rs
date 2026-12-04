@@ -26,7 +26,7 @@ struct Args {
     /// Maximum envelopes per batch.
     #[arg(long)]
     max_batch: Option<u32>,
-    /// Admitted batches queued per election before `Busy`.
+    /// Batches queued or in admission per election before `Busy` (default 16).
     #[arg(long)]
     max_queued_batches: Option<usize>,
     /// Custody ack timeout per batch (default 30).
@@ -35,7 +35,7 @@ struct Args {
     /// Key ceremony timeout (default 60).
     #[arg(long)]
     ceremony_timeout_secs: Option<u64>,
-    /// Exclusion report timeout after close (default 120).
+    /// Exclusion report timeout after close (default 30).
     #[arg(long)]
     report_timeout_secs: Option<u64>,
     /// Tally deadline after close (default 3600).

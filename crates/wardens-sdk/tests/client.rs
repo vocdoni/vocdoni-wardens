@@ -213,6 +213,53 @@ async fn sequencer_retries_busy_then_succeeds_and_gives_up() {
 }
 
 #[tokio::test]
+async fn sequencer_retries_unavailable_after_retry_after() {
+    let e = election();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let body = encode(&committed(0)).unwrap();
+    let c2 = calls.clone();
+    let handler: Handler = Arc::new(move |_, _, _| {
+        if c2.fetch_add(1, Ordering::SeqCst) < 2 {
+            api_err(ErrorCode::Unavailable, vec![])
+        } else {
+            (200, body.clone())
+        }
+    });
+    let c = HubClient::new(&serve_with(handler, Some(1)).await, Duration::from_secs(5)).unwrap();
+    let start = std::time::Instant::now();
+    // backoff is 10 ms: only the hub's Retry-After explains a 1 s wait per retry.
+    Sequencer::new(c, e.trusted.clone())
+        .submit_batch(&e.verified, envelopes(e, 0), policy(3))
+        .await
+        .unwrap();
+    let took = start.elapsed();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(took >= Duration::from_secs(2), "{took:?}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
+#[test]
+fn unavailable_is_retryable_and_not_open_is_not() {
+    let api = |code| {
+        SdkError::Api(ApiError {
+            code,
+            detail: String::new(),
+            batch_errors: vec![],
+        })
+    };
+    for code in [
+        ErrorCode::Busy,
+        ErrorCode::InsufficientCustody,
+        ErrorCode::Unavailable,
+    ] {
+        assert!(api(code).is_retryable(), "{code:?}");
+    }
+    for code in [ErrorCode::NotOpen, ErrorCode::Internal, ErrorCode::NotFound] {
+        assert!(!api(code).is_retryable(), "{code:?}");
+    }
+}
+
+#[tokio::test]
 async fn duplicate_resubmission_returns_the_committed_certificate() {
     let e = election();
     let id = e.params.election_id;

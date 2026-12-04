@@ -96,6 +96,25 @@ fn error_codes_map_to_http_status() {
     assert_eq!(ErrorCode::InsufficientCustody.http_status(), 503);
     assert_eq!(ErrorCode::BatchRejected.http_status(), 422);
     assert_eq!(ErrorCode::InvalidState.http_status(), 409);
+    assert_eq!(ErrorCode::Unavailable.http_status(), 503);
+}
+
+#[test]
+fn retryable_codes_are_the_503s() {
+    for code in [
+        ErrorCode::Busy,
+        ErrorCode::InsufficientCustody,
+        ErrorCode::Unavailable,
+    ] {
+        assert!(code.is_retryable(), "{code:?}");
+        assert_eq!(code.http_status(), 503);
+    }
+    for code in [ErrorCode::NotOpen, ErrorCode::Internal, ErrorCode::NotFound] {
+        assert!(!code.is_retryable(), "{code:?}");
+    }
+    // Appended last: the postcard index of the older codes is unchanged.
+    assert_eq!(encode(&ErrorCode::Internal).unwrap(), [18]);
+    assert_eq!(encode(&ErrorCode::Unavailable).unwrap(), [19]);
 }
 
 #[test]
