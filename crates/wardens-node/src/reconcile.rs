@@ -15,7 +15,8 @@ pub const SMALL_LAG: u32 = 3;
 pub struct LiveHint {
     /// A reconcile ran its catch-up on this session already (not a fresh or reconnected one).
     pub synced: bool,
-    /// Jobs queued behind the reconcile job; they can explain a lag of that many batches.
+    /// Jobs of any kind queued behind the reconcile job; each is counted as one batch of lag the
+    /// push path may still close.
     pub queued: usize,
 }
 
@@ -24,7 +25,7 @@ pub struct LiveHint {
 pub enum CatchUpOutcome {
     /// Caught up (or nothing to catch up in this state) without error.
     Synced,
-    /// Skipped: offers are queued and will commit through the push path.
+    /// Skipped: queued jobs may commit the missing batches through the push path.
     DeferredBusy,
     /// Skipped once for a small lag; the next tick catches up.
     DeferredLag,
@@ -118,7 +119,7 @@ impl<A: HubApi> Node<A> {
     }
 
     /// As [`Self::reconcile_one`]; with a hint from a live session the catch-up is skipped
-    /// while offers are queued, or once for a small lag on an already synced session.
+    /// while queued jobs can explain the lag, or once for a small lag on an already synced session.
     pub async fn reconcile_hinted(
         &self,
         eid: &ElectionId,
