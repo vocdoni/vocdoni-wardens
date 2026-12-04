@@ -85,6 +85,55 @@ pub(crate) struct Setup {
     pub pd: ProverData<Config>,
 }
 
+/// Milliseconds of each phase of one [`ElectionCircuit::prove_timed`] call.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProvePhases {
+    /// Native checks and witness: credential, ML-DSA witness, package opening, TMSS schedule.
+    pub witness_ms: f64,
+    /// Per-ballot statement and setup; zero at L0, whose setup is per election.
+    pub setup_ms: f64,
+    /// Public values, blind ring and the trace of every table.
+    pub trace_ms: f64,
+    /// STARK proving and proof encoding.
+    pub prove_ms: f64,
+}
+
+/// Lap timer over the caller's millisecond clock.
+struct Clock<'a> {
+    now: &'a dyn Fn() -> f64,
+    last: f64,
+    phases: ProvePhases,
+}
+
+impl<'a> Clock<'a> {
+    fn new(now: &'a dyn Fn() -> f64) -> Self {
+        Clock {
+            now,
+            last: now(),
+            phases: ProvePhases::default(),
+        }
+    }
+
+    /// Milliseconds since the previous lap.
+    fn lap(&mut self) -> f64 {
+        let t = (self.now)();
+        let d = t - self.last;
+        self.last = t;
+        d
+    }
+}
+
+fn no_clock() -> f64 {
+    0.0
+}
+
+/// What the native credential checks hand to the prover.
+struct Checked {
+    weight: u64,
+    mldsa: Option<Box<MldsaWitness>>,
+    extras: Option<LevelExtras>,
+}
+
 pub struct ElectionCircuit {
     params: StarkElectionParams,
     vk: Option<Arc<CspVk>>,
@@ -133,13 +182,32 @@ impl ElectionCircuit {
         w: &PackageWitness,
         cred: &Credential,
     ) -> Result<Vec<u8>, ProveError> {
+        self.prove_timed(cfg, pkg, w, cred, &no_clock)
+            .map(|(proof, _)| proof)
+    }
+
+    /// [`prove`](Self::prove) with the time of each phase, read from `now` in milliseconds from
+    /// any origin; the caller brings the clock because `std::time::Instant` panics on wasm32.
+    pub fn prove_timed(
+        &self,
+        cfg: &ProverConfig,
+        pkg: &Package,
+        w: &PackageWitness,
+        cred: &Credential,
+        now: &dyn Fn() -> f64,
+    ) -> Result<(Vec<u8>, ProvePhases), ProveError> {
+        let mut clock = Clock::new(now);
+        let checked = self.check(pkg, cred)?;
+        clock.phases.witness_ms += clock.lap();
         let Proved {
             proof,
             traces,
             extras,
-        } = self.prove_parts(cfg, pkg, w, cred)?;
+        } = self.prove_checked(cfg, pkg, w, checked, &mut clock)?;
         drop(traces);
-        self.encode(&proof, extras.as_ref())
+        let bytes = self.encode(&proof, extras.as_ref())?;
+        clock.phases.prove_ms += clock.lap();
+        Ok((bytes, clock.phases))
     }
 
     pub(crate) fn encode(
@@ -153,6 +221,7 @@ impl ElectionCircuit {
         Ok(encode_proof(proof, extras.as_deref())?)
     }
 
+    #[cfg(test)]
     pub(crate) fn prove_parts(
         &self,
         cfg: &ProverConfig,
@@ -160,6 +229,13 @@ impl ElectionCircuit {
         w: &PackageWitness,
         cred: &Credential,
     ) -> Result<Proved, ProveError> {
+        let checked = self.check(pkg, cred)?;
+        self.prove_checked(cfg, pkg, w, checked, &mut Clock::new(&no_clock))
+    }
+
+    /// The native checks: package of this election, credential of this voter within
+    /// `max_weight`, and the ML-DSA witness of its signature.
+    fn check(&self, pkg: &Package, cred: &Credential) -> Result<Checked, ProveError> {
         let p = &self.params;
         if pkg.election_id != p.wardens.election_id {
             return Err(ProveError::Package);
@@ -183,11 +259,15 @@ impl ElectionCircuit {
             None => None,
         };
         let extras = (mldsa.as_deref()).and_then(|m| LevelExtras::from_witness(p.level, m, weight));
-        self.prove_witness(cfg, pkg, w, weight, mldsa, extras)
+        Ok(Checked {
+            weight,
+            mldsa,
+            extras,
+        })
     }
 
-    /// Proves witnesses that `prove_parts` checked; tests call it directly to bypass the
-    /// native checks and show that the STARK alone rejects.
+    /// Proves witnesses without the native checks, to show that the STARK alone rejects.
+    #[cfg(test)]
     pub(crate) fn prove_witness(
         &self,
         cfg: &ProverConfig,
@@ -197,6 +277,28 @@ impl ElectionCircuit {
         mldsa: Option<Box<MldsaWitness>>,
         extras: Option<LevelExtras>,
     ) -> Result<Proved, ProveError> {
+        let checked = Checked {
+            weight,
+            mldsa,
+            extras,
+        };
+        self.prove_checked(cfg, pkg, w, checked, &mut Clock::new(&no_clock))
+    }
+
+    /// Setup (per ballot at L1/L2), witness, traces and the STARK proof of `checked`.
+    fn prove_checked(
+        &self,
+        cfg: &ProverConfig,
+        pkg: &Package,
+        w: &PackageWitness,
+        checked: Checked,
+        clock: &mut Clock,
+    ) -> Result<Proved, ProveError> {
+        let Checked {
+            weight,
+            mldsa,
+            extras,
+        } = checked;
         let owned;
         let s = match &self.cached {
             Some(s) => s,
@@ -206,13 +308,17 @@ impl ElectionCircuit {
             }
         };
         let st = &s.statement;
+        clock.phases.setup_ms += clock.lap();
         let mut bw = BallotWitness::new(&self.params, st, pkg, w, weight)?;
         if let Some(m) = mldsa {
             bw = bw.with_credential(m);
         }
+        clock.phases.witness_ms += clock.lap();
         let pvs = self.instance_pvs(st, pkg, extras.as_ref())?;
         let rho = RingValues::from_os(st.tables.len())?;
         let traces = bw.traces(st, &rho)?;
+        drop(bw);
+        clock.phases.trace_ms += clock.lap();
         let proof = stark::prove(cfg, &s.pd, &st.tables, &traces.0, &pvs)?;
         Ok(Proved {
             proof,

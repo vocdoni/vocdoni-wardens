@@ -15,8 +15,6 @@ circuit.workspace = true
 ballot.workspace = true
 wardens-protocol.workspace = true
 csp.workspace = true
-p3-batch-stark.workspace = true
-p3-field.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true
