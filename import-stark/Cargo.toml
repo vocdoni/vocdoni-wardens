@@ -12,6 +12,12 @@ publish = false
 [workspace.dependencies]
 ballot = { path = "crates/ballot" }
 circuit = { path = "crates/circuit" }
+wardens-protocol = { path = "../vocdoni-wardens/crates/wardens-protocol" }
+wardens-crypto = { path = "../vocdoni-wardens/crates/wardens-crypto" }
+wardens-hub = { path = "../vocdoni-wardens/crates/wardens-hub" }
+wardens-node = { path = "../vocdoni-wardens/crates/wardens-node" }
+wardens-sdk = { path = "../vocdoni-wardens/crates/wardens-sdk" }
+csp = { path = "../vocdoni-wardens/crates/csp" }
 p3-air = "=0.8.0"
 p3-batch-stark = "=0.8.0"
 p3-blake3 = "=0.8.0"
@@ -34,6 +40,16 @@ getrandom = "0.4"
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 thiserror = "2"
 blake3 = "1.8"
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+zeroize = { version = "1.8", features = ["derive"] }
+rand_core = "0.10"
+tokio = { version = "1.54", features = ["full"] }
+hex = "0.4"
+serde_json = "1"
+shake = "0.1"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
 
 # p3-goldilocks 0.8.0 depends on p3-poseidon1/2 unconditionally; the vendored copy drops them
 # (the owner rule is no Poseidon anywhere, checked by the no_poseidon_in_lockfile test).

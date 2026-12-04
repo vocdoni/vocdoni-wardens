@@ -3,5 +3,16 @@
 
 pub mod bench;
 pub mod blake3_trace;
+pub mod blind;
+pub mod bus;
+pub mod circuit;
 pub mod config;
+pub mod groups;
+pub mod stark;
+pub mod statement;
+pub mod tables;
 pub mod toy;
+pub mod validator;
+pub mod voter;
+pub mod wire;
+pub mod witness;

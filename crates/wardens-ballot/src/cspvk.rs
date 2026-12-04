@@ -1,0 +1,1 @@
+//! CSP verification key type.

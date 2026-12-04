@@ -6,7 +6,15 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+dev-no-credential = ["ballot/dev-no-credential"]
+
 [dependencies]
+ballot.workspace = true
+wardens-protocol.workspace = true
+wardens-crypto.workspace = true
+csp.workspace = true
+zeroize.workspace = true
 p3-air.workspace = true
 p3-batch-stark.workspace = true
 p3-blake3.workspace = true
@@ -33,4 +41,5 @@ thiserror.workspace = true
 getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
+ballot = { workspace = true, features = ["testing"] }
 blake3.workspace = true
