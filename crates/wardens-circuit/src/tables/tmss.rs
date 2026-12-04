@@ -1182,6 +1182,7 @@ mod tests {
     use super::testkit::*;
     use super::*;
     use crate::config::Challenge;
+    use crate::groups::with_disabled;
     use crate::tables::Table;
     use crate::tables::ballot::BUS_BALLOT;
     use crate::tables::blake3::B3_SEND;
@@ -1356,18 +1357,29 @@ mod tests {
 
     /// The paper's attack: shares shifted by `δ_i = g(i)` with `deg g = θ − 1`, while the
     /// coefficients stay; `g(0) = 1` would move the vote. e and h are recomputed honestly.
+    fn delta_attack(g0: u64) -> Case {
+        let mut c = honest_case(5, 3, 2, false, false);
+        let g: Vec<u64> = [g0, 7, 11].to_vec();
+        let delta = c.shares_of(&[g]);
+        for (s, d) in c.wit.shares.iter_mut().zip(&delta) {
+            s[0] = (Fp::from_canonical(s[0]).unwrap() + Fp::from_canonical(d[0]).unwrap()).value();
+        }
+        c.reprove_inputs();
+        c
+    }
+
     #[test]
     fn neg_sha_eval_delta_attack() {
         for g0 in [0u64, 1] {
-            let mut c = honest_case(5, 3, 2, false, false);
-            let g: Vec<u64> = [g0, 7, 11].to_vec();
-            let delta = c.shares_of(&[g]);
-            for (s, d) in c.wit.shares.iter_mut().zip(&delta) {
-                s[0] =
-                    (Fp::from_canonical(s[0]).unwrap() + Fp::from_canonical(d[0]).unwrap()).value();
-            }
-            c.reprove_inputs();
-            assert_caught_by(SHA_EVAL, &c);
+            assert_rejected(&delta_attack(g0), "OodEvaluationMismatch");
+        }
+    }
+
+    /// Audit F14: with `SHA-EVAL` off the delta attack verifies, so `SHA-EVAL` is what stops it.
+    #[test]
+    fn kill_sha_eval_delta_attack_verifies() {
+        for g0 in [0u64, 1] {
+            with_disabled(&[SHA_EVAL], || run(&delta_attack(g0))).unwrap();
         }
     }
 
@@ -1392,20 +1404,28 @@ mod tests {
         assert_caught_by(SHA_EVAL, &c);
     }
 
-    #[test]
-    fn neg_tmss_ballot_lane_differs() {
+    /// A consistent sharing of `lane_0 + 1`.
+    fn ballot_lane_differs() -> Case {
         let mut c = honest_case(3, 2, 2, false, false);
-        // A consistent sharing of lane_0 + 1.
         c.wit.coeffs[0][0] =
             (Fp::from_canonical(c.wit.coeffs[0][0]).unwrap() + Fp::from(1u8)).value();
         c.wit.shares = c.shares_of(&c.wit.coeffs.clone());
         c.reprove_inputs();
-        assert_bus_caught(&[TMSS_BALLOT, BUS_BALLOT], &c);
+        c
+    }
+
+    #[test]
+    fn neg_tmss_ballot_lane_differs() {
+        assert_rejected(&ballot_lane_differs(), "Lookup");
+    }
+
+    #[test]
+    fn kill_tmss_ballot_lane_differs_verifies() {
+        with_disabled(&[TMSS_BALLOT, BUS_BALLOT], || run(&ballot_lane_differs())).unwrap();
     }
 
     /// Warden 2 gets a share of another polynomial with the same constant term.
-    #[test]
-    fn neg_tmss_carry_coefficients_per_warden() {
+    fn coefficients_per_warden() -> Case {
         let mut c = honest_case(3, 2, 1, false, false);
         let mut coeffs = c.wit.coeffs.clone();
         coeffs[0][1] = (Fp::from_canonical(coeffs[0][1]).unwrap() + Fp::from(1u8)).value();
@@ -1417,7 +1437,17 @@ mod tests {
             c.tmss_row(r)[col] = Val::from_u64(coeffs[0][1]);
         }
         c.recompute_pv();
-        assert_caught_by(TMSS_CARRY, &c);
+        c
+    }
+
+    #[test]
+    fn neg_tmss_carry_coefficients_per_warden() {
+        assert_rejected(&coefficients_per_warden(), "OodEvaluationMismatch");
+    }
+
+    #[test]
+    fn kill_tmss_carry_coefficients_per_warden_verifies() {
+        with_disabled(&[TMSS_CARRY], || run(&coefficients_per_warden())).unwrap();
     }
 
     #[test]
@@ -1458,8 +1488,7 @@ mod tests {
         assert_caught_by(TMSS_CARRY, &c);
     }
 
-    #[test]
-    fn neg_tmss_bits_key_bit_two() {
+    fn key_bit_two() -> Case {
         let mut c = honest_case(3, 2, 1, false, false);
         let kb = c.air.layout().kb;
         let r0 = c.row_of(1, HashKind::MaskB0);
@@ -1471,7 +1500,17 @@ mod tests {
             c.tmss_row(r)[kb + u] = Val::TWO;
             c.tmss_row(r)[kb + u + 1] = Val::ZERO;
         }
-        assert_caught_by(TMSS_BITS, &c);
+        c
+    }
+
+    #[test]
+    fn neg_tmss_bits_key_bit_two() {
+        assert_rejected(&key_bit_two(), "OodEvaluationMismatch");
+    }
+
+    #[test]
+    fn kill_tmss_bits_key_bit_two_verifies() {
+        with_disabled(&[TMSS_BITS], || run(&key_bit_two())).unwrap();
     }
 
     #[test]
