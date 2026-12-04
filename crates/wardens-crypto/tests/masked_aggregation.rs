@@ -2,7 +2,7 @@
 //! masks per ballot (Remark 1).
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
-use wardens_crypto::{Fp, KemDecapsKey, KemSeed, ballot_ctx, mask_stream, reconstruct, share};
+use wardens_crypto::{Fp, KemDecapsKey, KemSeed, ballot_ctx, reconstruct, share, warden_stream};
 
 #[test]
 fn masked_sums_interpolate_to_vote_sum() {
@@ -31,11 +31,11 @@ fn masked_sums_interpolate_to_vote_sum() {
         for i in 0..usize::from(nu) {
             let idx = (i + 1) as u8;
             let (ct, k) = eks[i].encaps(&mut rng);
-            let mask = mask_stream(&k, &ctx, idx, nf);
+            let (_, mask) = warden_stream(&k, &ctx, idx, nf);
             let masked: Vec<Fp> = (0..nf).map(|f| shares[f][i] + mask[f]).collect();
             // warden side
             let k2 = dks[i].decaps(&ct);
-            let mask2 = mask_stream(&k2, &ctx, idx, nf);
+            let (_, mask2) = warden_stream(&k2, &ctx, idx, nf);
             for f in 0..nf {
                 warden_sums[i][f] += masked[f] - mask2[f];
             }
@@ -63,15 +63,21 @@ fn masks_differ_across_ctx_index_and_key() {
     let (ct1, k1) = ek.encaps(&mut rng);
     let (ct2, k2) = ek.encaps(&mut rng);
     assert_ne!(ct1, ct2, "fresh encapsulation per ballot");
-    let m1 = mask_stream(&k1, &ctx1, 1, 16);
-    // Another key, ctx or index changes the stream.
-    assert_ne!(*m1, *mask_stream(&k2, &ctx1, 1, 16));
-    assert_ne!(*m1, *mask_stream(&k1, &ctx2, 1, 16));
-    assert_ne!(*m1, *mask_stream(&k1, &ctx1, 2, 16));
+    let s1 = warden_stream(&k1, &ctx1, 1, 16);
+    // Another key, ctx or index changes the masks and h.
+    for other in [
+        warden_stream(&k2, &ctx1, 1, 16),
+        warden_stream(&k1, &ctx2, 1, 16),
+        warden_stream(&k1, &ctx1, 2, 16),
+    ] {
+        assert_ne!(*s1.1, *other.1);
+        assert_ne!(s1.0, other.0);
+    }
     // Determinism and prefix property of the XOF.
-    assert_eq!(*m1, *mask_stream(&k1, &ctx1, 1, 16));
-    let m5 = mask_stream(&k1, &ctx1, 1, 4);
-    assert_eq!(&m1[..4], &m5[..]);
+    let again = warden_stream(&k1, &ctx1, 1, 16);
+    assert_eq!((s1.0, &*s1.1), (again.0, &*again.1));
+    let s5 = warden_stream(&k1, &ctx1, 1, 4);
+    assert_eq!(&s1.1[..4], &s5.1[..]);
 }
 
 #[test]

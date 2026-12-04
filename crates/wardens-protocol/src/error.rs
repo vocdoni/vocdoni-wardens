@@ -108,7 +108,7 @@ pub enum PackageError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum OpenError {
-    /// Bad KEM ciphertext or share commitment toward this warden (D4 opening).
+    /// Bad KEM ciphertext or `h_i` toward this warden (D4 opening).
     #[error("bad transport toward this warden")]
     BadTransport,
     #[error("warden index out of range")]

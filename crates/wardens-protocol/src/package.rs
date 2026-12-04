@@ -1,12 +1,12 @@
-//! CanonicalPackage v2: build (voter), parse (hub, warden), open (warden) (D4).
+//! CanonicalPackage v3: build (voter), parse (hub, warden), open (warden) (D4).
 use core::ops::Range;
 
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use wardens_crypto::{
-    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, SHAKE_KIND_COMMIT, SharedKey, UserSigningKey,
-    ballot_ctx, h, mask_stream, shake_keyed, share_with_coeffs,
+    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, SharedKey, UserSigningKey, ballot_ctx, h,
+    share_with_coeffs, warden_stream,
 };
 use zeroize::Zeroizing;
 
@@ -17,8 +17,9 @@ use crate::params::ElectionParams;
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId};
 
-/// SHAKE256 masks and commitments over [`ballot_ctx`]; parse refuses any other version.
-pub const PACKAGE_VERSION: u8 = 2;
+/// One SHAKE256 stream per warden gives its masks and `h_i` ([`warden_stream`] over
+/// [`ballot_ctx`]); parse refuses any other version.
+pub const PACKAGE_VERSION: u8 = 3;
 /// `version (1) || election_id (32) || voter_id (32) || nonce (32)`.
 pub const HEADER_LEN: usize = 97;
 
@@ -87,17 +88,6 @@ pub struct Package {
 /// `pkgDigest = H("pkg-digest", CanonicalPackage)`.
 pub fn pkg_digest(bytes: &[u8]) -> Digest {
     h(ht::PKG_DIGEST, &[bytes])
-}
-
-/// `h_i = SHAKE256(H(0x03, i) || K_i || ctx || s_{i,0} LE || ... || s_{i,nf-1} LE)[0..32]`.
-pub fn share_commit(ctx: &Digest, index: u8, shares: &[Fp], key: &SharedKey) -> Digest {
-    let mut tail = Zeroizing::new(Vec::with_capacity(8 * shares.len()));
-    for s in shares {
-        tail.extend_from_slice(&s.to_le_bytes());
-    }
-    let mut out = [0u8; 32];
-    shake_keyed(SHAKE_KIND_COMMIT, index, key, ctx, &tail, &mut out);
-    out
 }
 
 /// Strict parse: exact length, [`PACKAGE_VERSION`], the election's id, canonical field elements.
@@ -206,7 +196,7 @@ pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
     for (i, ek) in keys.eks.iter().enumerate() {
         let index = u8::try_from(i + 1).map_err(|_| PackageError::KeyCount)?;
         let (ct, k) = ek.encaps(rng);
-        let mask = mask_stream(&k, &ctx, index, nf);
+        let (h_i, mask) = warden_stream(&k, &ctx, index, nf);
         let mut s_i: Zeroizing<Vec<Fp>> = Zeroizing::new(Vec::with_capacity(nf));
         for sf in &shares {
             s_i.push(*sf.get(i).ok_or(PackageError::KeyCount)?);
@@ -215,7 +205,7 @@ pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
             e.fp(*s + *m);
         }
         cts.raw(ct.as_bytes());
-        hs.raw(&share_commit(&ctx, index, &s_i, &k));
+        hs.raw(&h_i);
         ks.push(k);
     }
     let mut w = Writer::with_capacity(layout.len());
@@ -234,7 +224,8 @@ pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
     Ok((w.finish(), witness))
 }
 
-/// Warden side (D4 "Opening"): decapsulate (total), unmask, recompute `h_i` in constant time.
+/// Warden side (D4 "Opening"): decapsulate (total), recompute `h_i` in constant time, unmask.
+/// `h_i` binds `K_i` only, so an altered `e_i` opens to a shifted share (README, hub table).
 pub fn open_share(
     params: &ElectionParams,
     index: u8,
@@ -248,15 +239,13 @@ pub fn open_share(
     let e = pkg.e.get(i * nf..(i + 1) * nf).ok_or(OpenError::Index)?;
     let k = dk.decaps(ct);
     let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
-    let mask = mask_stream(&k, &ctx, index, nf);
-    let shares: Zeroizing<Vec<Fp>> =
-        Zeroizing::new(e.iter().zip(mask.iter()).map(|(e, m)| *e - *m).collect());
-    let got = share_commit(&ctx, index, &shares, &k);
-    if bool::from(got.ct_eq(expected)) {
-        Ok(shares)
-    } else {
-        Err(OpenError::BadTransport)
+    let (got, mask) = warden_stream(&k, &ctx, index, nf);
+    if !bool::from(got.ct_eq(expected)) {
+        return Err(OpenError::BadTransport);
     }
+    Ok(Zeroizing::new(
+        e.iter().zip(mask.iter()).map(|(e, m)| *e - *m).collect(),
+    ))
 }
 
 /// Submission envelope (D4.5): voter -> sequencer -> hub, never sent to wardens.

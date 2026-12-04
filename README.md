@@ -66,17 +66,26 @@ The real system is the same thing with bigger numbers:
   the data each warden needs to remove its mask, form one *package*.
 
 Concretely, a voter and a warden share a 32-byte key `K_i` (from the ML-KEM-768 encapsulation) and
-a ballot context `ctx = H("ballot-ctx", eid || voter_id || nonce)`, a 32-byte Blake3 hash. The
-mask of field `f` comes from `SHAKE256(tag_mask || K_i || ctx)`: bytes `16f..16f+16` of the output,
-read as a little-endian number and reduced modulo the prime. The commitment that lets a warden check
-its opened shares is the first 32 bytes of `SHAKE256(tag_commit || K_i || ctx || s_0 || ... ||
-s_{nf-1})`, with each share as 8 little-endian bytes. The two tags (`0x76 0x01 kind i`, kind 2 for
-masks and 3 for commitments, `i` the warden index) keep the two uses apart. The only input length
-shared with ML-DSA or ML-KEM hashing is 172 bytes, a commitment at nf = 13, and a collision there
-would need a Blake3 preimage for `ctx`.
+a ballot context `ctx = H("ballot-ctx", eid || voter_id || nonce)`, a 32-byte Blake3 hash. Each
+warden gets one stream `X_i = SHAKE256(0x76 0x02 0x04 i || K_i || ctx)`, with `i` the warden index;
+the input is always 68 bytes. The stream is read in 136-byte blocks (the SHAKE256 rate), and the
+last 8 bytes of each block are discarded so no value straddles two blocks:
 
-Packages carry version 2. A warden or the hub rejects a version 1 package outright; there is no
-migration, because the mask and commitment formats changed.
+- block 0, bytes `0..32`: the commitment `h_i`;
+- block 0, bytes `32..128`: mask fields 0 to 5;
+- block `b >= 1`, bytes `0..128`: mask fields `6 + 8(b-1)` onwards, eight per block.
+
+Each mask field is 16 bytes read as a little-endian number and reduced modulo the prime. Up to 6
+fields cost one Keccak permutation per warden, up to 14 two and 16 three. Separate mask and
+commitment hashes would cost two up to 8 fields and four from 9, and a ballot proof has to show
+every permutation. `h_i` binds `K_i` only, not the shares: a warden recomputes `X_i` from the
+decapsulated key, accepts if `h_i` matches in constant time, and subtracts the masks. `h_i` is a
+256-bit tag: 128-bit collision binding classically, about 2^85 quantum collision queries, as in
+version 2.
+
+Packages carry version 3. A warden or the hub rejects a version 1 or 2 package outright; there is
+no migration, because the mask and commitment formats changed. See the
+[upgrade note](#running-the-hub-and-wardens-by-hand).
 
 ### The parties
 
@@ -254,6 +263,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Stop or stall the election | No result. The hub is trusted for liveness |
 | Refuse or delay ballots | Censorship |
 | Decide who is eligible and add packages under any voter id | Wardens and verifiers never see voter signatures. A forged later package replaces a voter's real one |
+| Alter an honest package before it is committed | `h_i` binds only `K_i`, so a warden opens a changed `e_i` to its share shifted by the change and counts the ballot. The forgery can be a function of the honest ballot (its vote plus a delta, without knowing the vote). The warden open does not detect it; a change that is not on one polynomial across the wardens shows only as inconsistent partial sums when more than θ wardens answer. Detection needs the ballot proof kept and audited against the logged package, or the voter's receipt digest; both are future work |
 | Choose which batches enter the log, and which reports make the freeze | It shapes the counted set |
 | Shrink the counted set to one ballot | The tally then equals that ballot. Wardens accept the exclusion set the hub sends; `verify_election` catches a false one only afterwards |
 
@@ -334,7 +344,7 @@ For the second, use `--nu 8 --theta 5 --q 6` and a different `--work-dir` and `-
 
 | Crate | Role |
 |---|---|
-| `wardens-crypto` | Goldilocks field, Shamir, ML-KEM-768, SHAKE256 mask stream and share commitments, Blake3 hashing, SLH-DSA (wardens) and ML-DSA (voters, organizer) wrappers. No IO. |
+| `wardens-crypto` | Goldilocks field, Shamir, ML-KEM-768, SHAKE256 per-warden stream (masks and commitment), Blake3 hashing, SLH-DSA (wardens) and ML-DSA (voters, organizer) wrappers. No IO. |
 | `wardens-protocol` | Canonical encodings, params, key ceremony, ballot packages, batches and custody certificates, selection, tally, wire types. No IO. |
 | `wardens-hub` | HTTP API, warden WebSocket sessions, sqlite batch log, election state machine, scheduler. Binary `wardens-hub`. |
 | `wardens-node` | Warden daemon: session, sqlite store, seed files, ceremony, custody, catch-up, tally, secret destruction. Binary `warden`. |
@@ -454,6 +464,10 @@ in one transaction that logs its start and end. It needs free disk of about twic
 (the file also ends about twice its size), so back up `warden.db` first. The migration cannot be
 undone: an older warden binary starts on a migrated database but fails every offer and open.
 
+Never upgrade a warden while an election it serves is live. Packages are stored as received, and a
+release with a new package version cannot open the old ones: after the upgrade the warden reports
+every stored package of the old version as `bad_transport`, which excludes those ballots.
+
 ## Credentials (CSP)
 
 `csp` is a credential service provider. It checks that a person may vote and hands out a
@@ -557,7 +571,8 @@ logged packages), which catches a large out-of-range value but not a small one.
 ### Privacy
 
 Fewer than θ wardens, together with the hub and all public data, learn only the per-field tally of
-the counted set, assuming ML-KEM-768 is IND-CCA and SHAKE256 keyed with the 32-byte `K_i` behaves as a PRF. For the counted
+the counted set, assuming ML-KEM-768 is IND-CCA and SHAKE256 keyed with the 32-byte `K_i` behaves
+as a PRF (the public `h_i` and the masks are disjoint parts of its output). For the counted
 ballots this is the paper's Thm. 1 (machine-checked for uniform masks). Superseded and excluded
 ballots are outside that theorem's statement: they enter no sum, so they are hidden by Lemma 2 and
 the mask alone; this extension is argued, not machine-checked.
