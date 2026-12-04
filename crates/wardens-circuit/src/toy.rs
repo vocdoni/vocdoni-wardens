@@ -1,6 +1,7 @@
 //! S0 spike tables. `Table` is the enum dispatch every batch uses (`prove_batch` takes one AIR
 //! type); later tables become new variants. Upstream hash AIRs are embedded unmodified, with
-//! wrapper columns after theirs and one bus send each.
+//! wrapper columns after theirs and one bus send each. Every table joins the blind ring
+//! (`crate::blind`): its ring columns follow its own main and preprocessed columns.
 
 use core::borrow::{Borrow, BorrowMut};
 
@@ -16,6 +17,7 @@ use p3_symmetric::Permutation;
 use p3_uni_stark::SubAirBuilder;
 
 use crate::blake3_trace::{BUS_WORDS, Compression, fill_row};
+use crate::blind::{self, RING_MAIN, RING_PRE, RingValues};
 use crate::config::{MIN_TABLE_HEIGHT, Val};
 
 pub const CUBE_BUS: &str = "cube";
@@ -36,16 +38,22 @@ pub struct Producer {
 /// Main `(a, b)`; receives `(a, b)` on `cube` once per row, so `b = a^3` holds only through
 /// the bus.
 #[derive(Clone, Debug)]
-pub struct Consumer;
+pub struct Consumer {
+    pub height: usize,
+}
 
 /// Upstream `Blake3Air` plus a boolean `used` column; each used row sends its 44 words.
 #[derive(Clone, Debug)]
-pub struct Blake3Table;
+pub struct Blake3Table {
+    pub height: usize,
+}
 
 /// Upstream `KeccakAir`; its own `export` flag (boolean, set only on a final round row) is
 /// the multiplicity of the send, so no wrapper column is needed.
 #[derive(Clone, Debug)]
-pub struct KeccakTable;
+pub struct KeccakTable {
+    pub height: usize,
+}
 
 /// Receives `width`-element tuples on `bus` on the first `used` rows, selected by a fixed
 /// column so the verifier fixes how many messages are consumed.
@@ -61,6 +69,7 @@ pub struct Sink {
 #[derive(Clone, Debug)]
 pub struct WideAir {
     pub width: usize,
+    pub height: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -73,8 +82,9 @@ pub enum Table {
     Wide(WideAir),
 }
 
-impl<F: Field> BaseAir<F> for Table {
-    fn width(&self) -> usize {
+impl Table {
+    /// Main width without the ring columns.
+    pub const fn inner_width(&self) -> usize {
         match self {
             Self::Producer(_) | Self::Consumer(_) => 2,
             Self::Blake3(_) => BLAKE3_TABLE_WIDTH,
@@ -82,6 +92,39 @@ impl<F: Field> BaseAir<F> for Table {
             Self::Sink(s) => s.width,
             Self::Wide(w) => w.width,
         }
+    }
+
+    const fn inner_preprocessed_width(&self) -> usize {
+        matches!(self, Self::Producer(_) | Self::Sink(_)) as usize
+    }
+
+    const fn height(&self) -> usize {
+        match self {
+            Self::Producer(Producer { height })
+            | Self::Consumer(Consumer { height })
+            | Self::Blake3(Blake3Table { height })
+            | Self::Keccak(KeccakTable { height })
+            | Self::Sink(Sink { height, .. })
+            | Self::Wide(WideAir { height, .. }) => *height,
+        }
+    }
+
+    fn inner_preprocessed<F: Field>(&self) -> Option<RowMajorMatrix<F>> {
+        match self {
+            Self::Producer(p) => Some(RowMajorMatrix::new_col(
+                (0..p.height as u64).map(F::from_u64).collect(),
+            )),
+            Self::Sink(s) => Some(RowMajorMatrix::new_col(
+                (0..s.height).map(|r| F::from_bool(r < s.used)).collect(),
+            )),
+            _ => None,
+        }
+    }
+}
+
+impl<F: Field> BaseAir<F> for Table {
+    fn width(&self) -> usize {
+        self.inner_width() + RING_MAIN
     }
 
     fn main_next_row_columns(&self) -> Vec<usize> {
@@ -100,19 +143,14 @@ impl<F: Field> BaseAir<F> for Table {
     }
 
     fn preprocessed_trace(&self) -> Option<RowMajorMatrix<F>> {
-        match self {
-            Self::Producer(p) => Some(RowMajorMatrix::new_col(
-                (0..p.height as u64).map(F::from_u64).collect(),
-            )),
-            Self::Sink(s) => Some(RowMajorMatrix::new_col(
-                (0..s.height).map(|r| F::from_bool(r < s.used)).collect(),
-            )),
-            _ => None,
-        }
+        Some(blind::with_ring_preprocessed(
+            self.inner_preprocessed(),
+            self.height(),
+        ))
     }
 
     fn preprocessed_width(&self) -> usize {
-        matches!(self, Self::Producer(_) | Self::Sink(_)) as usize
+        self.inner_preprocessed_width() + RING_PRE
     }
 
     fn preprocessed_next_row_columns(&self) -> Vec<usize> {
@@ -174,9 +212,11 @@ where
                 builder.push_interaction(BLAKE3_BUS, fields, Count::bounded(used.into(), 1));
             }
             Self::Keccak(_) => {
-                KeccakAir {}.eval(builder);
+                let mut sub =
+                    SubAirBuilder::<AB, KeccakAir, AB::Var>::new(builder, 0..NUM_KECCAK_COLS);
+                KeccakAir {}.eval(&mut sub);
                 let main = builder.main();
-                let cols: &KeccakCols<AB::Var> = main.current_slice().borrow();
+                let cols: &KeccakCols<AB::Var> = main.current_slice()[..NUM_KECCAK_COLS].borrow();
                 let mut fields: Vec<AB::Var> = Vec::with_capacity(KECCAK_BUS_WIDTH);
                 for y in 0..5 {
                     for x in 0..5 {
@@ -192,7 +232,7 @@ where
             }
             Self::Sink(s) => {
                 let main = builder.main();
-                let fields: Vec<AB::Var> = main.current_slice().to_vec();
+                let fields: Vec<AB::Var> = main.current_slice()[..s.width].to_vec();
                 let sel = builder.preprocessed().current_slice()[0];
                 builder.push_interaction(s.bus, fields, -Count::bounded(sel.into(), 1));
             }
@@ -207,10 +247,12 @@ where
                 }
             }
         }
+        blind::eval_ring(builder, self.inner_width(), self.inner_preprocessed_width());
     }
 }
 
 /// AIRs and traces of one batch proof, in instance order.
+#[derive(Clone)]
 pub struct Batch {
     pub airs: Vec<Table>,
     pub traces: Vec<RowMajorMatrix<Val>>,
@@ -225,9 +267,24 @@ impl Batch {
         self.traces.iter().map(|t| t.width() * t.height()).sum()
     }
 
+    /// Appends `air` with its own columns `trace`; its ring columns start at zero, so the batch
+    /// proves without masking until `fill_ring`.
     pub fn push(&mut self, air: Table, trace: RowMajorMatrix<Val>) {
+        let inner = trace.width();
+        let width = inner + RING_MAIN;
+        let mut values = Val::zero_vec(trace.height() * width);
+        for (row, src) in values.chunks_exact_mut(width).zip(trace.row_slices()) {
+            row[..inner].copy_from_slice(src);
+        }
         self.airs.push(air);
-        self.traces.push(trace);
+        self.traces.push(RowMajorMatrix::new(values, width));
+    }
+
+    /// Writes the ring values; `rho` holds one pair per table, in instance order.
+    pub fn fill_ring(&mut self, rho: &RingValues) {
+        for (i, (air, trace)) in self.airs.iter().zip(&mut self.traces).enumerate() {
+            rho.fill(i, trace, air.inner_width());
+        }
     }
 }
 
@@ -245,7 +302,10 @@ pub fn push_cube_pair(batch: &mut Batch, height: usize) {
         Table::Producer(Producer { height }),
         RowMajorMatrix::new(prod, 2),
     );
-    batch.push(Table::Consumer(Consumer), RowMajorMatrix::new(cons, 2));
+    batch.push(
+        Table::Consumer(Consumer { height }),
+        RowMajorMatrix::new(cons, 2),
+    );
 }
 
 /// Blake3 table over `inputs` (padded with unused all-zero compressions to `height`) and its
@@ -271,7 +331,7 @@ pub fn push_blake3(batch: &mut Batch, inputs: &[Compression], height: usize) {
             (height - inputs.len()) * BUS_WORDS,
         ))
         .collect();
-    batch.push(Table::Blake3(Blake3Table), trace);
+    batch.push(Table::Blake3(Blake3Table { height }), trace);
     push_sink(batch, BLAKE3_BUS, BUS_WORDS, inputs.len(), sink);
 }
 
@@ -299,7 +359,7 @@ pub fn push_keccak(batch: &mut Batch, inputs: &[[u64; 25]]) {
         })
         .collect();
     sink.resize(height * KECCAK_BUS_WIDTH, Val::ZERO);
-    batch.push(Table::Keccak(KeccakTable), trace);
+    batch.push(Table::Keccak(KeccakTable { height }), trace);
     push_sink(batch, KECCAK_BUS, KECCAK_BUS_WIDTH, inputs.len(), sink);
 }
 
@@ -318,15 +378,52 @@ fn push_sink(batch: &mut Batch, bus: &'static str, width: usize, used: usize, va
 }
 
 #[cfg(test)]
+fn cube_batch() -> Batch {
+    let mut batch = Batch {
+        airs: vec![],
+        traces: vec![],
+    };
+    push_cube_pair(&mut batch, 256);
+    batch
+}
+
+/// Cube pair, Blake3 table and sink, Keccak table and sink: every toy bus, six tables.
+#[cfg(test)]
+pub(crate) fn hash_batch() -> Batch {
+    use crate::blake3_trace::{CHUNK_END, CHUNK_START, DERIVE_KEY_MATERIAL, IV, KEYED_HASH, ROOT};
+    let compressions: Vec<Compression> = (0..5u32)
+        .map(|i| Compression {
+            cv: if i % 2 == 0 { IV } else { [i; 8] },
+            block: core::array::from_fn(|j| i * 1000 + j as u32),
+            counter: u64::from(i) << 31,
+            block_len: 64 - i,
+            flags: [
+                CHUNK_START | CHUNK_END | ROOT,
+                KEYED_HASH,
+                DERIVE_KEY_MATERIAL,
+            ][i as usize % 3],
+        })
+        .collect();
+    let mut batch = cube_batch();
+    push_blake3(&mut batch, &compressions, 128);
+    let inputs: Vec<[u64; 25]> = (0..2u64)
+        .map(|p| core::array::from_fn(|i| p.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ i as u64))
+        .collect();
+    push_keccak(&mut batch, &inputs);
+    batch
+}
+
+#[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
-    use crate::blake3_trace::{CHUNK_END, CHUNK_START, DERIVE_KEY_MATERIAL, IV, KEYED_HASH, ROOT};
     use crate::config::{ProverConfig, PublicConfig};
     use crate::stark::{StarkError, prove, setup, verify};
 
     fn prove_and_verify(batch: &Batch) -> Result<usize, StarkError> {
+        let mut batch = batch.clone();
+        batch.fill_ring(&RingValues::from_os(batch.airs.len())?);
         let heights = batch.heights();
         let pvs = vec![vec![]; batch.airs.len()];
         let prover_setup = setup(&PublicConfig::new(), &batch.airs, &heights)?;
@@ -358,41 +455,6 @@ mod tests {
         }
     }
 
-    fn cube_batch() -> Batch {
-        let mut batch = Batch {
-            airs: vec![],
-            traces: vec![],
-        };
-        push_cube_pair(&mut batch, 256);
-        batch
-    }
-
-    fn compressions() -> Vec<Compression> {
-        (0..5u32)
-            .map(|i| Compression {
-                cv: if i % 2 == 0 { IV } else { [i; 8] },
-                block: core::array::from_fn(|j| i * 1000 + j as u32),
-                counter: u64::from(i) << 31,
-                block_len: 64 - i,
-                flags: [
-                    CHUNK_START | CHUNK_END | ROOT,
-                    KEYED_HASH,
-                    DERIVE_KEY_MATERIAL,
-                ][i as usize % 3],
-            })
-            .collect()
-    }
-
-    fn hash_batch() -> Batch {
-        let mut batch = cube_batch();
-        push_blake3(&mut batch, &compressions(), 128);
-        let inputs: Vec<[u64; 25]> = (0..2u64)
-            .map(|p| core::array::from_fn(|i| p.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ i as u64))
-            .collect();
-        push_keccak(&mut batch, &inputs);
-        batch
-    }
-
     #[test]
     fn cube_pair_proves_and_verifies() {
         prove_and_verify(&cube_batch()).unwrap();
@@ -402,7 +464,8 @@ mod tests {
     fn tampered_consumer_is_rejected() {
         let mut batch = cube_batch();
         // b != a^3 on one consumer row; only the bus catches it.
-        batch.traces[1].values[2 * 5 + 1] += Val::ONE;
+        let w = batch.traces[1].width;
+        batch.traces[1].values[5 * w + 1] += Val::ONE;
         assert_rejected(&batch);
     }
 
@@ -431,7 +494,7 @@ mod tests {
     fn unused_blake3_row_cannot_be_sent() {
         let mut batch = hash_batch();
         // A padding row flagged as used sends a tuple no sink row receives.
-        let w = BLAKE3_TABLE_WIDTH;
+        let w = batch.traces[2].width;
         batch.traces[2].values[100 * w + NUM_BLAKE3_COLS] = Val::ONE;
         assert_rejected(&batch);
     }

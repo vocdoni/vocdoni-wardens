@@ -106,6 +106,7 @@ impl BenchShape {
             batch.push(
                 Table::Wide(WideAir {
                     width: self.wide_cols,
+                    height: self.wide_rows,
                 }),
                 wide_trace(self.wide_cols, self.wide_rows, &mut x),
             );
