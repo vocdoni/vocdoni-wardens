@@ -1,0 +1,9 @@
+[package]
+name = "e2e"
+description = "End-to-end test: CSP issuance, ballot proofs, hub admission and warden tally"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]

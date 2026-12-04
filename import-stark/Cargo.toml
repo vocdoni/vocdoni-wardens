@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+ballot = { path = "crates/ballot" }
+circuit = { path = "crates/circuit" }
+p3-air = "=0.8.0"
+p3-batch-stark = "=0.8.0"
+p3-blake3 = "=0.8.0"
+p3-blake3-air = "=0.8.0"
+p3-challenger = "=0.8.0"
+p3-commit = "=0.8.0"
+p3-dft = "=0.8.0"
+p3-field = "=0.8.0"
+p3-fri = "=0.8.0"
+p3-goldilocks = "=0.8.0"
+p3-keccak = "=0.8.0"
+p3-keccak-air = "=0.8.0"
+p3-lookup = "=0.8.0"
+p3-matrix = "=0.8.0"
+p3-merkle-tree = "=0.8.0"
+p3-symmetric = "=0.8.0"
+p3-uni-stark = "=0.8.0"
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
+getrandom = "0.4"
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+thiserror = "2"
+blake3 = "1.8"
+
+# p3-goldilocks 0.8.0 depends on p3-poseidon1/2 unconditionally; the vendored copy drops them
+# (the owner rule is no Poseidon anywhere, checked by the no_poseidon_in_lockfile test).
+[patch.crates-io]
+p3-goldilocks = { path = "vendor/p3-goldilocks" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = 3
