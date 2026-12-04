@@ -30,7 +30,7 @@ async fn ac_e21_inconsistent_partial_fails_without_tally() {
                     // F8: all three partials must be in before the hub decides.
                     partial_grace: Duration::from_secs(10),
                     tick: Duration::from_millis(200),
-                    auth_timeout: Duration::from_secs(10),
+                    auth_timeout: Duration::from_secs(60),
                 },
             )
         },

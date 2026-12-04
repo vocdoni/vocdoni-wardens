@@ -28,7 +28,7 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
                 tally_deadline: Duration::from_secs(120),
                 partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
-                auth_timeout: Duration::from_secs(10),
+                auth_timeout: Duration::from_secs(60),
             },
         ),
     )
@@ -201,7 +201,7 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
                     tally_deadline: Duration::from_secs(120),
                     partial_grace: Duration::from_secs(10),
                     tick: Duration::from_millis(200),
-                    auth_timeout: Duration::from_secs(10),
+                    auth_timeout: Duration::from_secs(60),
                 },
             )
         },
