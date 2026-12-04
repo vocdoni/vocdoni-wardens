@@ -116,6 +116,7 @@ pub struct ProcSummary {
     pub max_fds: usize,
     pub max_threads: usize,
     pub write_bytes: u64,
+    pub read_bytes: u64,
 }
 
 fn mean(v: &[f64]) -> f64 {
@@ -141,6 +142,7 @@ pub fn proc_summaries(points: &[Point], submit: (f64, f64)) -> Vec<ProcSummary> 
             let mine: Vec<&&Point> = ps.iter().filter(|p| p.pid == *pid).collect();
             s.cpu_secs += mine.iter().map(|p| p.cpu_secs).fold(0.0, f64::max);
             s.write_bytes += mine.iter().map(|p| p.write_bytes).max().unwrap_or(0);
+            s.read_bytes += mine.iter().map(|p| p.read_bytes).max().unwrap_or(0);
         }
         let in_submit: Vec<&&Point> = ps
             .iter()
@@ -435,7 +437,7 @@ pub fn render(run: &StressRun) -> String {
     for p in &procs {
         let _ = writeln!(
             s,
-            "| {} | {} | {:.1} | {:.0} | {:.0} | {:.0} ({}) | {} | {} / {:.2} | {:.0} | {} | {} | {:.0} |",
+            "| {} | {} | {:.1} | {:.0} | {:.0} | {:.0} ({}) | {} | {} / {:.2} | {:.0} | {} | {} | {:.0} | {:.0} |",
             p.name,
             p.pids,
             p.cpu_secs,
@@ -449,7 +451,8 @@ pub fn render(run: &StressRun) -> String {
             p.peak_rss_kb as f64 / 1024.0,
             p.max_fds,
             p.max_threads,
-            mib(p.write_bytes)
+            mib(p.write_bytes),
+            mib(p.read_bytes)
         );
     }
 
@@ -595,6 +598,7 @@ pub fn json(run: &StressRun) -> Value {
                 "max_busy_threads": p.max_busy_threads, "max_d_threads": p.max_d_threads,
                 "avg_d_threads_submit": p.avg_d_threads_submit, "peak_rss_kb": p.peak_rss_kb,
                 "max_fds": p.max_fds, "max_threads": p.max_threads, "write_bytes": p.write_bytes,
+                "read_bytes": p.read_bytes,
             })
         })
         .collect();
@@ -605,7 +609,7 @@ pub fn json(run: &StressRun) -> Value {
             json!({
                 "t": p.t, "name": p.name, "pid": p.pid, "cpu_pct": p.cpu_pct, "top_thread_pct": p.top_thread_pct,
                 "busy_threads": p.busy_threads, "d_threads": p.d_threads, "threads": p.threads,
-                "rss_kb": p.rss_kb, "fds": p.fds, "write_bytes": p.write_bytes,
+                "rss_kb": p.rss_kb, "fds": p.fds, "write_bytes": p.write_bytes, "read_bytes": p.read_bytes,
             })
         })
         .collect();

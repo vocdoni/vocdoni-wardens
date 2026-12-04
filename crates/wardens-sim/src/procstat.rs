@@ -22,6 +22,8 @@ pub struct Point {
     pub hwm_kb: u64,
     pub fds: usize,
     pub write_bytes: u64,
+    /// Bytes read from storage (page-cache hits excluded).
+    pub read_bytes: u64,
     /// CPU seconds of this pid since it started.
     pub cpu_secs: f64,
 }
@@ -121,6 +123,7 @@ impl Sampler {
                 hwm_kb: status_kb(pid, "VmHWM:"),
                 fds: std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |d| d.count()),
                 write_bytes: io_field(pid, "write_bytes:"),
+                read_bytes: io_field(pid, "read_bytes:"),
                 cpu_secs: st.ticks as f64 / self.hz,
                 ..Point::default()
             };
