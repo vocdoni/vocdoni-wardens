@@ -291,3 +291,7 @@ takes more than 15 s or the proof exceeds 8 MiB.
   automatically yet.
 - Policy distribution. The policy reaches the hub and the voters out of band; the wardens'
   `ElectionParams` does not carry it yet.
+- Hub binary. The stock `wardens-hub` binary runs `NoProofValidator`. A hub for a STARK election
+  must be built as a program that sets `HubConfig.validator` to a `StarkValidator` and registers
+  each election's policy before the election is created and after every restart; there is no
+  command-line or admin path for this yet.
