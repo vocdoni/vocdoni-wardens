@@ -353,7 +353,9 @@ mod l0_tests {
     use ballot::keccak_ref::keccak_f1600;
     use ballot::mldsa_ref::{SIB_BLOCK, SibTrace, sample_in_ball_block};
     use ballot::mode::BallotMode;
+    use ballot::public::{PV_CTX, PV_NONCE};
     use ballot::testing::{Fixture, fixture};
+    use csp::{Allowlist, CspSigningKey, Issuer, MemoryStore};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
@@ -412,33 +414,30 @@ mod l0_tests {
         assert!(matches!(st.tables[4], Table::Sib(_)));
     }
 
-    /// F9: a credential of weight `w` proved as `w + 1`. With its own sponge, T_sponge absorbs `w`
-    /// while T_tmss sends `w + 1` (`cred`); with a sponge honest on μ of `w + 1`, T_sib's `c` is
-    /// not the one T_poly verifies (`c_coef`).
-    #[test]
-    fn neg_tmss_cred_other_weight_l0() {
-        let (pkg, w) = ballot(0, WEIGHT + 1);
-        let cred = fx().credential(0, WEIGHT);
-        let vk = l0().vk();
-        let own = credential_message(&pkg.election_id, &pkg.voter_id, WEIGHT);
-        let rejected = |m: MldsaWitness| {
-            let cfg = ProverConfig::from_os().unwrap();
-            let p = (l0().prove_witness(&cfg, &pkg, &w, WEIGHT + 1, Some(Box::new(m)))).unwrap();
-            match l0().verify_statement(&pkg, &p.proof) {
-                Err(VerifyError::Stark(StarkError::Verify(e))) => {
-                    assert!(e.contains("Lookup"), "{e}")
-                }
-                other => panic!("not rejected by a bus: {other:?}"),
-            }
-            let bytes = l0().encode(&p.proof).unwrap();
-            assert!(l0().verify(&pkg, &bytes).is_err());
-        };
-        rejected(verify_with_witness(vk, &own, &cred.signature).unwrap());
+    const LOOKUP: &str = "Lookup";
+    const OOD: &str = "OodEvaluationMismatch";
 
-        let mut m = verify_with_witness(vk, &own, &cred.signature).unwrap();
-        let words = cred_words(&pkg.voter_id, WEIGHT + 1);
+    fn mldsa(
+        vk: &CspVk,
+        eid: &[u8; 32],
+        voter_id: &[u8; 32],
+        weight: u64,
+        sig: &[u8],
+    ) -> MldsaWitness {
+        verify_with_witness(vk, &credential_message(eid, voter_id, weight), sig).unwrap()
+    }
+
+    /// `m` with T_sponge's permutations recomputed on μ of `eid`, `voter_id` and `weight`, and
+    /// the SampleInBall squeeze that follows: only T_poly's `c` is still the signature's.
+    fn responge(
+        mut m: MldsaWitness,
+        eid: &[u8; 32],
+        voter_id: &[u8; 32],
+        weight: u64,
+    ) -> MldsaWitness {
         let w1 = w1_limbs(&m.w1);
-        m.keccak_inputs = absorb(&vk.tr, &pkg.election_id, &words, &w1[..], |_, _| {});
+        let words = cred_words(voter_id, weight);
+        m.keccak_inputs = absorb(&l0().vk().tr, eid, &words, &w1[..], |_, _| {});
         let mut out = m.keccak_inputs[PERM_SIB];
         keccak_f1600(&mut out);
         let mut squeeze = [0u8; SIB_BLOCK];
@@ -451,7 +450,137 @@ mod l0_tests {
         let (c, accepts) = sample_in_ball_block(&squeeze).unwrap();
         assert_ne!(c, m.c);
         m.sib = SibTrace { squeeze, accepts };
-        rejected(m);
+        m
+    }
+
+    /// `m` proved for `pkg` with the native checks bypassed: the STARK rejects with `want`, and
+    /// so does `verify` on the encoded proof.
+    fn assert_rejected(
+        pkg: &Package,
+        w: &PackageWitness,
+        weight: u64,
+        m: MldsaWitness,
+        want: &str,
+    ) {
+        let cfg = ProverConfig::from_os().unwrap();
+        let p = (l0().prove_witness(&cfg, pkg, w, weight, Some(Box::new(m)))).unwrap();
+        match l0().verify_statement(pkg, &p.proof) {
+            Err(VerifyError::Stark(StarkError::Verify(e))) => assert!(e.contains(want), "{e}"),
+            other => panic!("not rejected: {other:?}"),
+        }
+        let bytes = l0().encode(&p.proof).unwrap();
+        assert!(l0().verify(pkg, &bytes).is_err());
+    }
+
+    /// F9: a credential of weight `w` proved as `w + 1`. With its own sponge, T_sponge absorbs `w`
+    /// while T_tmss sends `w + 1` (`cred`); with a sponge honest on μ of `w + 1`, T_sib's `c` is
+    /// not the one T_poly verifies (`c_coef`).
+    #[test]
+    fn neg_tmss_cred_other_weight_l0() {
+        let (pkg, w) = ballot(0, WEIGHT + 1);
+        let sig = fx().credential(0, WEIGHT).signature;
+        let (eid, vid) = (pkg.election_id, pkg.voter_id);
+        let m = || mldsa(l0().vk(), &eid, &vid, WEIGHT, &sig);
+        assert_rejected(&pkg, &w, WEIGHT + 1, m(), LOOKUP);
+        let m = responge(m(), &eid, &vid, WEIGHT + 1);
+        assert_rejected(&pkg, &w, WEIGHT + 1, m, LOOKUP);
+    }
+
+    /// Voter 1's credential for voter 0's package: T_sponge absorbs voter 1's id while T_tmss
+    /// sends voter 0's (`cred`); with a sponge on voter 0's μ, `c` is not the signature's.
+    #[test]
+    fn neg_tmss_cred_voter_id_other_credential_l0() {
+        let (pkg, w) = ballot(0, WEIGHT);
+        let other = fx().voter_id(1);
+        let sig = fx().credential(1, WEIGHT).signature;
+        let eid = pkg.election_id;
+        let m = || mldsa(l0().vk(), &eid, &other, WEIGHT, &sig);
+        assert_rejected(&pkg, &w, WEIGHT, m(), LOOKUP);
+        let m = responge(m(), &eid, &pkg.voter_id, WEIGHT);
+        assert_rejected(&pkg, &w, WEIGHT, m, LOOKUP);
+    }
+
+    /// A credential the same CSP signed for another election: T_sponge's fixed eid is not the
+    /// one absorbed (SPG-FIX); with a sponge on this election's μ, `c` is not the signature's.
+    #[test]
+    fn neg_spg_fix_eid_other_election_l0() {
+        let (pkg, w) = ballot(0, WEIGHT);
+        let mut other = pkg.election_id;
+        other[0] ^= 1;
+        let allow = Allowlist::from_csv(other, &format!("other-election,{WEIGHT}\n")).unwrap();
+        let cred = (fx().csp)
+            .issue(&allow, &other, &"other-election".into(), &pkg.voter_id)
+            .unwrap();
+        let vid = pkg.voter_id;
+        let m = || mldsa(l0().vk(), &other, &vid, WEIGHT, &cred.signature);
+        assert_rejected(&pkg, &w, WEIGHT, m(), OOD);
+        let m = responge(m(), &pkg.election_id, &vid, WEIGHT);
+        assert_rejected(&pkg, &w, WEIGHT, m, LOOKUP);
+    }
+
+    /// A signature under another CSP key, with the witness of that key's `CspVk`: its `tr` is
+    /// not the fixed one (SPG-FIX), and T_poly holds the election key's Â and T̂.
+    #[test]
+    fn neg_spg_fix_other_csp_key_l0() {
+        let (pkg, w) = ballot(0, WEIGHT);
+        let eid = pkg.election_id;
+        let csp = Issuer::new(CspSigningKey::from_seed(&[0x42; 32]), MemoryStore::new());
+        let allow = Allowlist::from_csv(eid, &format!("x,{WEIGHT}\n")).unwrap();
+        let cred = csp.issue(&allow, &eid, &"x".into(), &pkg.voter_id).unwrap();
+        let vk = CspVk::new(&csp.public_key()).unwrap();
+        let m = mldsa(&vk, &eid, &pkg.voter_id, WEIGHT, &cred.signature);
+        assert_rejected(&pkg, &w, WEIGHT, m, OOD);
+    }
+
+    /// The verifier computes ctx from the package (F10, F14): a proof whose public nonce bytes
+    /// are another package's but whose ctx is its own satisfies every constraint, as none reads
+    /// the nonce, and is still rejected for that package.
+    #[test]
+    fn ctx_is_recomputed_from_the_package_nonce() {
+        let (pkg, w) = ballot(0, WEIGHT);
+        let c = l0();
+        let (s, st) = (&c.cached, &c.cached.statement);
+        let checked = c.check(&pkg, &fx().credential(0, WEIGHT)).unwrap();
+        let mut bw = BallotWitness::new(&c.params, st, &pkg, &w, WEIGHT).unwrap();
+        bw = bw.with_credential(checked.mldsa.unwrap());
+        let traces = bw
+            .traces(st, &RingValues::from_os(st.tables.len()).unwrap())
+            .unwrap();
+        let mut other = pkg.clone();
+        other.nonce[31] ^= 1;
+        let mut pvs = c.instance_pvs(st, &pkg).unwrap();
+        let tmss = st
+            .tables
+            .iter()
+            .position(|t| matches!(t, Table::Tmss(_)))
+            .unwrap();
+        for (pv, &b) in pvs[tmss][PV_NONCE..PV_CTX].iter_mut().zip(&other.nonce) {
+            *pv = Val::from_u8(b);
+        }
+        let cfg = ProverConfig::from_os().unwrap();
+        let proof = stark::prove(&cfg, &s.pd, &st.tables, &traces.0, &pvs).unwrap();
+        let verify = |pvs: &[Vec<Val>]| {
+            stark::verify(
+                &PublicConfig::new(),
+                &s.pd.common,
+                &st.tables,
+                &st.heights,
+                &proof,
+                pvs,
+            )
+        };
+        verify(&pvs).unwrap();
+        let own = c.instance_pvs(st, &other).unwrap();
+        let differ: Vec<usize> = (0..own[tmss].len())
+            .filter(|&i| own[tmss][i] != pvs[tmss][i])
+            .collect();
+        assert!(!differ.is_empty() && differ.iter().all(|i| (PV_CTX..PV_CTX + 8).contains(i)));
+        let res = c.verify_statement(&other, &proof);
+        assert!(
+            matches!(res, Err(VerifyError::Stark(StarkError::Verify(_)))),
+            "{res:?}"
+        );
+        assert!(c.verify(&other, &c.encode(&proof).unwrap()).is_err());
     }
 
     /// A base-field LogUp `beta` (forced: a real one has probability about 2^-64) is never emitted:

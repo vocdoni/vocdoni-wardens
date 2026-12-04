@@ -386,7 +386,10 @@ level_suite!(l0, 6);
 mod l0_credentials {
     use std::time::Instant;
 
+    use ballot::cspvk::CspVk;
+    use ballot::mldsa_ref::{credential_message, verify_with_witness};
     use circuit::config::ProverConfig;
+    use csp::Credential;
 
     use super::*;
 
@@ -438,6 +441,43 @@ mod l0_credentials {
                 .unwrap();
             v.check(&f.policy.wardens, &pkg, Some(&proof))
                 .unwrap_or_else(|e| panic!("voter {voter} weight {weight}: {e}"));
+        }
+    }
+
+    /// F6: among 200 credentials of one voter (one per weight), the ones with the fewest and
+    /// the most ML-DSA hints prove and verify.
+    #[test]
+    fn l0_honest_ballots_at_the_extreme_hint_counts() {
+        let f = fixture(5, 3, mode(8, true, false), 1 << 20, 6, 41);
+        let v = StarkValidator::new();
+        v.register(f.policy.clone()).unwrap();
+        let c = v.get(&f.policy.wardens.election_id).unwrap();
+        let vk = CspVk::new(&f.policy.csp_pk).unwrap();
+        let (eid, vid) = (f.policy.wardens.election_id, f.voter_id(1));
+        // Signing is randomized: the credential counted is the one proved.
+        let creds: Vec<(usize, u64, Credential)> = (1..=200)
+            .map(|weight| {
+                let cred = f.credential(1, weight);
+                let msg = credential_message(&eid, &vid, weight);
+                let w = verify_with_witness(&vk, &msg, &cred.signature).unwrap();
+                (w.h.iter().flatten().filter(|&&h| h).count(), weight, cred)
+            })
+            .collect();
+        let min = creds.iter().min_by_key(|x| (x.0, x.1)).unwrap();
+        let max = creds.iter().max_by_key(|x| (x.0, x.1)).unwrap();
+        eprintln!(
+            "hint counts over 200 credentials: min {} max {}",
+            min.0, max.0
+        );
+        assert!(min.0 < max.0);
+        let votes = [3, 0, 15, 7, 1, 2, 9, 4];
+        for (hints, weight, cred) in [min, max] {
+            let (hints, weight) = (*hints, *weight);
+            let (_, pkg, w) = f.ballot(1, &votes, weight, &mut StdRng::seed_from_u64(weight));
+            let cfg = ProverConfig::from_os().unwrap();
+            let proof = c.prove(&cfg, &pkg, &w, cred).unwrap();
+            v.check(&f.policy.wardens, &pkg, Some(&proof))
+                .unwrap_or_else(|e| panic!("{hints} hints, weight {weight}: {e}"));
         }
     }
 }
