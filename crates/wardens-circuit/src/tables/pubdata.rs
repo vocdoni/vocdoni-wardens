@@ -1,6 +1,7 @@
-//! Per-ballot public-data tables of L1/L2 (STATEMENT.md §R-MLDSA, §Levels): their preprocessed
-//! columns hold `c` and `w1` as the verifier rebuilds them from the proof's extras, so the
-//! preprocessed commitment binds the tables to those public values. Main = ring columns only.
+//! Per-ballot public-data tables of L1/L2 (STATEMENT.md §R-MLDSA, §SPONGE, §Levels): their
+//! preprocessed columns hold `c`, `w1` and `c̃` as the verifier rebuilds them from the proof's
+//! extras, so the preprocessed commitment binds the tables to those public values. Main = ring
+//! columns only.
 
 use ballot::keccak_ref::Sponge;
 use ballot::mldsa_ref::{C_TILDE_LEN, K, MldsaError, N, SIB_BLOCK, sample_in_ball_block};
@@ -9,11 +10,13 @@ use p3_field::{Field, PrimeCharacteristicRing};
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
 
-use crate::bus::{C_COEF_BUS, TAG_C, TAG_W1, W1_BUS};
+use crate::bus::{C_COEF_BUS, CTILDE_BUS, TAG_C, TAG_CT, TAG_W1, W1_BUS};
+use crate::config::MIN_TABLE_HEIGHT;
 use crate::groups;
 
 pub const PUB_C: &str = "PUB-C";
 pub const PUB_W1: &str = "PUB-W1";
+pub const PUB_CT: &str = "PUB-CT";
 
 pub const PUBC_HEIGHT: usize = N;
 /// `(TAG_C + m, c[m])`.
@@ -23,6 +26,9 @@ pub const W1_LIMBS: usize = K * N / 4;
 pub const PUBW1_HEIGHT: usize = W1_LIMBS.next_power_of_two();
 /// `(tag, limb, used)`.
 pub const PUBW1_PRE_WIDTH: usize = 3;
+pub const PUBCT_HEIGHT: usize = MIN_TABLE_HEIGHT;
+/// `(TAG_CT + ℓ, limb0..3, used)`.
+pub const PUBCT_PRE_WIDTH: usize = 6;
 
 /// `c = SampleInBall(c_tilde)` from the first SHAKE256 squeeze block; `Exhausted` if it needs
 /// more (the statement fixes one block, spec R-MLDSA).
@@ -127,6 +133,44 @@ impl PubW1Air {
         };
         if groups::on(PUB_W1) {
             b.push_interaction(W1_BUS, [tag, limb], -Count::bounded(used.into(), 1));
+        }
+    }
+}
+
+/// PubCt: receives the six lanes `(TAG_CT + ℓ, limb0..3)` of `c̃` on `ctilde`, count `−used`.
+#[derive(Clone, Debug)]
+pub struct PubCtAir {
+    c_tilde: [u8; C_TILDE_LEN],
+}
+
+impl PubCtAir {
+    pub fn new(c_tilde: &[u8; C_TILDE_LEN]) -> Self {
+        Self { c_tilde: *c_tilde }
+    }
+
+    pub(crate) fn preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {
+        let mut m =
+            RowMajorMatrix::new(F::zero_vec(PUBCT_HEIGHT * PUBCT_PRE_WIDTH), PUBCT_PRE_WIDTH);
+        let rows = m.values.as_chunks_mut::<PUBCT_PRE_WIDTH>().0.iter_mut();
+        for ((l, row), lane) in rows.enumerate().zip(self.c_tilde.as_chunks::<8>().0) {
+            row[0] = F::from_u32(TAG_CT + l as u32);
+            for (cell, limb) in row[1..5].iter_mut().zip(lane.as_chunks::<2>().0) {
+                *cell = F::from_u16(u16::from_le_bytes(*limb));
+            }
+            row[5] = F::ONE;
+        }
+        m
+    }
+
+    pub(crate) fn eval<AB: InteractionBuilder>(&self, b: &mut AB) {
+        let pre: Vec<AB::Var> = b.preprocessed().current_slice().to_vec();
+        let (Some(fields), Some(&used)) = (pre.get(..5), pre.get(5)) else {
+            b.assert_zero(AB::Expr::ONE);
+            return;
+        };
+        if groups::on(PUB_CT) {
+            let fields = fields.to_vec();
+            b.push_interaction(CTILDE_BUS, fields, -Count::bounded(used.into(), 1));
         }
     }
 }

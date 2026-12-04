@@ -12,8 +12,10 @@ use crate::stark::StarkError;
 use crate::tables::Table;
 use crate::tables::ballot::BallotAir;
 use crate::tables::blake3::Blake3Table;
+use crate::tables::keccak::KeccakTable;
 use crate::tables::poly::PolyAir;
-use crate::tables::pubdata::{PubCAir, PubW1Air, challenge};
+use crate::tables::pubdata::{PubCAir, PubCtAir, PubW1Air, challenge};
+use crate::tables::sponge::{PERMS_L1, SpongeAir, SpongeError};
 use crate::tables::tmss::{TmssAir, TmssError};
 
 /// L1 extras: `c_tilde`.
@@ -31,6 +33,8 @@ pub enum CircuitError {
     Extras,
     #[error("table shape: {0}")]
     Table(#[from] TmssError),
+    #[error("table shape: {0}")]
+    Sponge(#[from] SpongeError),
     #[error(transparent)]
     Stark(#[from] StarkError),
     #[error("another policy is registered for this election")]
@@ -133,8 +137,9 @@ pub fn per_election(level: Level) -> bool {
 }
 
 impl Statement {
-    /// `vk` is needed from L2 on, `extras` exactly at L1/L2. At L2, `c` is SampleInBall of the
-    /// public `c_tilde` and PubC/PubW1 carry `c` and `w1` in their preprocessed columns.
+    /// `vk` is needed from L2 on, `extras` exactly at L1/L2. At L1/L2, `c` is SampleInBall of
+    /// the public `c_tilde`; PubC carries `c`, PubW1 `w1` (L2) and PubCt `c_tilde` (L1) in
+    /// their preprocessed columns.
     pub fn new(
         p: &StarkElectionParams,
         vk: Option<&Arc<CspVk>>,
@@ -180,8 +185,23 @@ impl Statement {
                 ]);
                 true
             }
-            // The credential tables of L1 and L0 are appended here by their tasks.
-            Level::L0 | Level::L1 => false,
+            Level::L1 => {
+                let vk = vk.ok_or(CircuitError::Extras)?;
+                let x = extras.ok_or(CircuitError::Extras)?;
+                let (Some(c_tilde), None, None) = (&x.c_tilde, &x.w1, x.weight) else {
+                    return Err(CircuitError::Extras);
+                };
+                tables.extend([
+                    Table::Keccak(KeccakTable::new(PERMS_L1)?),
+                    Table::Sponge(SpongeAir::new(PERMS_L1, &vk.tr)?),
+                    Table::Poly(PolyAir::new(vk.clone())),
+                    Table::PubC(PubCAir::new(&challenge(c_tilde)?)),
+                    Table::PubCt(PubCtAir::new(c_tilde)),
+                ]);
+                true
+            }
+            // The credential tables of L0 are appended here by its task.
+            Level::L0 => false,
         };
         if !complete {
             return Err(CircuitError::UnsupportedLevel);

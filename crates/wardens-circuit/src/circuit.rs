@@ -104,9 +104,6 @@ impl ElectionCircuit {
         };
         if per_election(c.params.level) {
             c.cached = Some(c.setup(None)?);
-        } else if c.params.level != Level::L2 {
-            // L1 sets up per ballot too; its task adds that path.
-            return Err(CircuitError::UnsupportedLevel);
         }
         Ok(c)
     }
@@ -240,14 +237,15 @@ impl ElectionCircuit {
 
     /// Verifies untrusted proof bytes for `pkg`: public values from the package and the policy,
     /// never from the proof; size cap and strict decoding before verification. At L2 the
-    /// extras are checked natively against the CSP key before the per-ballot setup.
+    /// extras are checked natively against the CSP key before the per-ballot setup; at L1 the
+    /// STARK itself derives `c_tilde` from the digest and `w1`.
     pub fn verify(&self, pkg: &Package, proof: &[u8]) -> Result<(), VerifyError> {
         let level = self.params.level;
         let (proof, extras) = decode_proof(proof, extras_len(level))?;
         let extras = (extras_len(level).is_some())
             .then(|| LevelExtras::decode(level, &extras))
             .transpose()?;
-        if let Some(x) = &extras {
+        if let Some(x) = extras.as_ref().filter(|_| level == Level::L2) {
             self.check_challenge(pkg, x)?;
         }
         self.verify_statement(pkg, &proof, extras.as_ref())
@@ -553,6 +551,114 @@ mod l2_tests {
                 matches!(res, Err(VerifyError::Challenge)),
                 "edit {n}: {res:?}"
             );
+        }
+    }
+}
+
+/// L1 paths with the native checks bypassed: the weight is private, so only the STARK ties the
+/// ballot's weight to the credential (F9).
+#[cfg(test)]
+mod l1_tests {
+    use std::sync::{Arc, OnceLock};
+
+    use ballot::mode::BallotMode;
+    use ballot::testing::{Fixture, fixture};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    use super::*;
+    use crate::tables::pubdata::w1_limbs;
+    use crate::tables::sponge::testkit::c_tilde_of;
+    use crate::tables::sponge::{PERMS_L1, absorb};
+
+    const VOTES: [u64; 4] = [3, 0, 2, 1];
+    const WEIGHT: u64 = 3;
+
+    struct L1 {
+        f: Arc<Fixture>,
+        c: ElectionCircuit,
+    }
+
+    fn l1() -> &'static L1 {
+        static L1: OnceLock<L1> = OnceLock::new();
+        L1.get_or_init(|| {
+            let mode = BallotMode {
+                num_fields: 4,
+                min_value: 0,
+                max_value: 3,
+                unique_values: false,
+                cost_exponent: 1,
+                max_value_sum: 12,
+                min_value_sum: 0,
+                cost_from_weight: false,
+                weighted: true,
+            };
+            let f = fixture(3, 2, mode, 10, 4, Level::L1, 22);
+            let c = ElectionCircuit::new(f.policy.clone()).unwrap();
+            L1 { f, c }
+        })
+    }
+
+    fn ballot(voter: usize, weight: u64) -> (Package, PackageWitness) {
+        let (_, pkg, w) = l1()
+            .f
+            .ballot(voter, &VOTES, weight, &mut StdRng::seed_from_u64(7));
+        (pkg, w)
+    }
+
+    fn assert_bus_rejects(res: Result<(), VerifyError>) {
+        match res {
+            Err(VerifyError::Stark(StarkError::Verify(e))) => assert!(e.contains("Lookup"), "{e}"),
+            other => panic!("not rejected by a bus: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn l1_honest_proof_publishes_only_c_tilde() {
+        let (pkg, w) = ballot(1, WEIGHT);
+        let cred = l1().f.credential(1, WEIGHT);
+        let cfg = ProverConfig::from_os().unwrap();
+        let bytes = l1().c.prove(&cfg, &pkg, &w, &cred).unwrap();
+        l1().c.verify(&pkg, &bytes).unwrap();
+        let (_, extras) = decode_proof(&bytes, extras_len(Level::L1)).unwrap();
+        let vk = l1().c.vk().unwrap();
+        let digest = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
+        let m = verify_with_witness(vk, &credential_message(&digest), &cred.signature).unwrap();
+        assert_eq!(extras, m.c_tilde);
+    }
+
+    /// F9: ballot tables for weight `w + 1`, credential and T_poly for `w`, the sponge honest on
+    /// the digest of `w + 1`. Its challenge is not the credential's (`ctilde`); publishing it
+    /// instead gives another `c` than T_poly's (`c_coef`).
+    #[test]
+    fn neg_dig_send_other_weight_l1() {
+        let (pkg, w) = ballot(0, WEIGHT + 1);
+        let cred = l1().f.credential(0, WEIGHT);
+        let vk = l1().c.vk().unwrap();
+        let digest = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT + 1);
+        let forged = || {
+            let own = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
+            let mut m =
+                verify_with_witness(vk, &credential_message(&own), &cred.signature).unwrap();
+            m.keccak_inputs = absorb(PERMS_L1, &vk.tr, &digest, &w1_limbs(&m.w1)[..], |_, _| {});
+            Box::new(m)
+        };
+        let m = forged();
+        let real = LevelExtras::from_witness(Level::L1, &m, WEIGHT).unwrap();
+        let sponge = LevelExtras {
+            c_tilde: Some(c_tilde_of(&m.keccak_inputs)),
+            ..LevelExtras::default()
+        };
+        assert_ne!(real, sponge);
+        drop(m);
+        let cfg = ProverConfig::from_os().unwrap();
+        for x in [real, sponge] {
+            let p = (l1().c)
+                .prove_witness(&cfg, &pkg, &w, WEIGHT + 1, Some(forged()), Some(x.clone()))
+                .unwrap();
+            assert_bus_rejects(l1().c.verify_statement(&pkg, &p.proof, Some(&x)));
+            let bytes = l1().c.encode(&p.proof, Some(&x)).unwrap();
+            assert_bus_rejects(l1().c.verify(&pkg, &bytes));
         }
     }
 }
