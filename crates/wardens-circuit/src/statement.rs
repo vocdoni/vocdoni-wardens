@@ -5,18 +5,21 @@
 use std::sync::Arc;
 
 use ballot::cspvk::CspVk;
+use ballot::mldsa_ref::{C_TILDE_LEN, K, MldsaError, MldsaWitness, N, W1_ENC_LEN, w1_encode};
 use ballot::params::{Level, PolicyError, StarkElectionParams};
 
 use crate::stark::StarkError;
 use crate::tables::Table;
 use crate::tables::ballot::BallotAir;
 use crate::tables::blake3::Blake3Table;
+use crate::tables::poly::PolyAir;
+use crate::tables::pubdata::{PubCAir, PubW1Air, challenge};
 use crate::tables::tmss::{TmssAir, TmssError};
 
 /// L1 extras: `c_tilde`.
-pub const EXTRAS_LEN_L1: usize = 48;
+pub const EXTRAS_LEN_L1: usize = C_TILDE_LEN;
 /// L2 extras: `c_tilde (48) || w1Encode (768) || weight u64 LE (8)`.
-pub const EXTRAS_LEN_L2: usize = 48 + 768 + 8;
+pub const EXTRAS_LEN_L2: usize = C_TILDE_LEN + W1_ENC_LEN + 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CircuitError {
@@ -32,15 +35,78 @@ pub enum CircuitError {
     Stark(#[from] StarkError),
     #[error("another policy is registered for this election")]
     Conflict,
+    #[error("csp key or public challenge: {0}")]
+    Mldsa(#[from] MldsaError),
 }
 
 /// Per-ballot public data of L1/L2, decoded from the proof's extras and rebuilt into the
-/// preprocessed columns of the `Pub*` tables (filled by the L1/L2 tasks).
-#[derive(Clone, Debug, Default)]
+/// preprocessed columns of the `Pub*` tables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LevelExtras {
-    pub c_tilde: Option<[u8; 48]>,
-    pub w1: Option<Box<[[u8; 256]; 6]>>,
+    pub c_tilde: Option<[u8; C_TILDE_LEN]>,
+    pub w1: Option<Box<[[u8; N]; K]>>,
     pub weight: Option<u64>,
+}
+
+impl LevelExtras {
+    /// What a proof at `level` publishes of the credential witness `w` of weight `weight`;
+    /// `None` at levels without extras.
+    pub fn from_witness(level: Level, w: &MldsaWitness, weight: u64) -> Option<LevelExtras> {
+        match level {
+            Level::L1 => Some(LevelExtras {
+                c_tilde: Some(w.c_tilde),
+                ..LevelExtras::default()
+            }),
+            Level::L2 => Some(LevelExtras {
+                c_tilde: Some(w.c_tilde),
+                w1: Some(Box::new(w.w1)),
+                weight: Some(weight),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The extras bytes of `level` (plan §Levels); `None` if a field the level needs is
+    /// missing.
+    pub fn encode(&self, level: Level) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(extras_len(level)?);
+        out.extend_from_slice(self.c_tilde.as_ref()?);
+        if level == Level::L2 {
+            out.extend_from_slice(&w1_encode(self.w1.as_ref()?));
+            out.extend_from_slice(&self.weight?.to_le_bytes());
+        }
+        Some(out)
+    }
+
+    /// Decodes exactly `extras_len(level)` bytes. Every w1 coefficient is a nibble, so `< 16`
+    /// holds by decoding.
+    pub fn decode(level: Level, bytes: &[u8]) -> Result<LevelExtras, CircuitError> {
+        if Some(bytes.len()) != extras_len(level) {
+            return Err(CircuitError::Extras);
+        }
+        let (c_tilde, rest) = bytes
+            .split_first_chunk::<C_TILDE_LEN>()
+            .ok_or(CircuitError::Extras)?;
+        let mut extras = LevelExtras {
+            c_tilde: Some(*c_tilde),
+            ..LevelExtras::default()
+        };
+        if level == Level::L2 {
+            let (enc, weight) = rest
+                .split_first_chunk::<W1_ENC_LEN>()
+                .ok_or(CircuitError::Extras)?;
+            let weight: [u8; 8] = weight.try_into().map_err(|_| CircuitError::Extras)?;
+            let mut w1 = Box::new([[0u8; N]; K]);
+            for (poly, bytes) in w1.iter_mut().zip(enc.as_chunks::<{ N / 2 }>().0) {
+                for (pair, &b) in poly.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+                    *pair = [b & 15, b >> 4];
+                }
+            }
+            extras.w1 = Some(w1);
+            extras.weight = Some(u64::from_le_bytes(weight));
+        }
+        Ok(extras)
+    }
 }
 
 /// Tables in instance order and their heights.
@@ -67,10 +133,11 @@ pub fn per_election(level: Level) -> bool {
 }
 
 impl Statement {
-    /// `vk` is needed from L2 on, `extras` exactly at L1/L2.
+    /// `vk` is needed from L2 on, `extras` exactly at L1/L2. At L2, `c` is SampleInBall of the
+    /// public `c_tilde` and PubC/PubW1 carry `c` and `w1` in their preprocessed columns.
     pub fn new(
         p: &StarkElectionParams,
-        _vk: Option<&Arc<CspVk>>,
+        vk: Option<&Arc<CspVk>>,
         extras: Option<&LevelExtras>,
     ) -> Result<Statement, CircuitError> {
         p.validate()?;
@@ -92,7 +159,7 @@ impl Statement {
             weight_pv,
         )?;
         let blake3 = Blake3Table::new(tmss.hash_rows())?;
-        let tables = vec![
+        let mut tables = vec![
             Table::Ballot(BallotAir::new(p)?),
             Table::Tmss(tmss),
             Table::Blake3(blake3),
@@ -100,8 +167,21 @@ impl Statement {
         let complete = match p.level {
             #[cfg(feature = "dev-no-credential")]
             Level::DevNoCredential => true,
-            // The credential tables are appended here by the L2, L1 and L0 tasks.
-            Level::L0 | Level::L1 | Level::L2 => false,
+            Level::L2 => {
+                let vk = vk.ok_or(CircuitError::Extras)?;
+                let x = extras.ok_or(CircuitError::Extras)?;
+                let (Some(c_tilde), Some(w1), Some(_)) = (&x.c_tilde, &x.w1, x.weight) else {
+                    return Err(CircuitError::Extras);
+                };
+                tables.extend([
+                    Table::Poly(PolyAir::new(vk.clone())),
+                    Table::PubC(PubCAir::new(&challenge(c_tilde)?)),
+                    Table::PubW1(PubW1Air::new(w1)),
+                ]);
+                true
+            }
+            // The credential tables of L1 and L0 are appended here by their tasks.
+            Level::L0 | Level::L1 => false,
         };
         if !complete {
             return Err(CircuitError::UnsupportedLevel);

@@ -24,6 +24,9 @@ pub enum Table {
     Ballot(ballot::BallotAir),
     Tmss(tmss::TmssAir),
     Blake3(blake3::Blake3Table),
+    Poly(poly::PolyAir),
+    PubC(pubdata::PubCAir),
+    PubW1(pubdata::PubW1Air),
     /// Test stand-in for the `ballot_out` receiver, playing the verifier (F11).
     #[cfg(test)]
     BallotSink(ballot::BallotSink),
@@ -39,6 +42,8 @@ impl Table {
             Self::Ballot(a) => a.layout().width,
             Self::Tmss(a) => a.layout().width,
             Self::Blake3(_) => blake3::BLAKE3_WIDTH,
+            Self::Poly(_) => poly::POLY_WIDTH,
+            Self::PubC(_) | Self::PubW1(_) => 0,
             #[cfg(test)]
             Self::BallotSink(_) | Self::DigestSink(_) => 0,
         }
@@ -50,6 +55,9 @@ impl Table {
             Self::Ballot(_) => ballot::BALLOT_PRE_WIDTH,
             Self::Tmss(a) => a.pre_layout().width,
             Self::Blake3(_) => blake3::BLAKE3_PRE_WIDTH,
+            Self::Poly(_) => poly::POLY_PRE_WIDTH,
+            Self::PubC(_) => pubdata::PUBC_PRE_WIDTH,
+            Self::PubW1(_) => pubdata::PUBW1_PRE_WIDTH,
             #[cfg(test)]
             Self::BallotSink(s) => s.preprocessed_width(),
             #[cfg(test)]
@@ -63,6 +71,9 @@ impl Table {
             Self::Ballot(_) => ballot::BALLOT_HEIGHT,
             Self::Tmss(_) => tmss::TMSS_HEIGHT,
             Self::Blake3(_) => blake3::BLAKE3_HEIGHT,
+            Self::Poly(_) => poly::POLY_HEIGHT,
+            Self::PubC(_) => pubdata::PUBC_HEIGHT,
+            Self::PubW1(_) => pubdata::PUBW1_HEIGHT,
             #[cfg(test)]
             Self::BallotSink(_) => ballot::BALLOT_HEIGHT,
             #[cfg(test)]
@@ -75,6 +86,9 @@ impl Table {
             Self::Ballot(_) => Some(ballot::ballot_preprocessed()),
             Self::Tmss(a) => Some(a.preprocessed()),
             Self::Blake3(t) => Some(t.preprocessed()),
+            Self::Poly(_) => Some(poly::poly_preprocessed()),
+            Self::PubC(t) => Some(t.preprocessed()),
+            Self::PubW1(t) => Some(t.preprocessed()),
             #[cfg(test)]
             Self::BallotSink(s) => Some(s.preprocessed()),
             #[cfg(test)]
@@ -88,10 +102,10 @@ impl<F: Field> BaseAir<F> for Table {
         self.inner_width() + RING_MAIN
     }
 
-    /// F1: the own columns for tables with transition constraints (Tmss), `[]` otherwise.
+    /// F1: the own columns for tables with transition constraints (Tmss, Poly), `[]` otherwise.
     fn main_next_row_columns(&self) -> Vec<usize> {
         match self {
-            Self::Tmss(_) => (0..self.inner_width()).collect(),
+            Self::Tmss(_) | Self::Poly(_) => (0..self.inner_width()).collect(),
             _ => vec![],
         }
     }
@@ -139,6 +153,9 @@ where
             Self::Ballot(a) => a.eval(builder),
             Self::Tmss(a) => a.eval(builder),
             Self::Blake3(t) => t.eval(builder),
+            Self::Poly(a) => a.eval(builder),
+            Self::PubC(t) => t.eval(builder),
+            Self::PubW1(t) => t.eval(builder),
             #[cfg(test)]
             Self::BallotSink(s) => s.eval(builder),
             #[cfg(test)]

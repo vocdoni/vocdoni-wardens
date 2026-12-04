@@ -374,3 +374,185 @@ mod dev {
         );
     }
 }
+
+/// Level L2 (R-MLDSA lattice core in the STARK; `c_tilde`, `w1` and the weight public).
+mod l2 {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::{Arc, OnceLock};
+    use std::time::Instant;
+
+    use ballot::cspvk::CspVk;
+    use ballot::mldsa_ref::{C_TILDE_LEN, W1_ENC_LEN, credential_message, verify_with_witness};
+    use ballot::testing::Fixture;
+    use circuit::circuit::{ElectionCircuit, ProveError};
+    use circuit::config::ProverConfig;
+    use circuit::statement::EXTRAS_LEN_L2;
+    use circuit::voter::build_ballot;
+    use csp::credential_digest;
+    use rand::RngExt;
+    use wardens_protocol::package::{Package, parse_package};
+
+    use super::*;
+
+    const VOTES: [u64; 8] = [3, 0, 15, 7, 1, 2, 9, 4];
+    const WEIGHT: u64 = 3;
+
+    struct Election {
+        f: Arc<Fixture>,
+        v: StarkValidator,
+        c: Arc<ElectionCircuit>,
+    }
+
+    impl Election {
+        fn prove(&self, voter: usize, weight: u64, seed: u64) -> (Package, Vec<u8>) {
+            let (_, pkg, w) =
+                self.f
+                    .ballot(voter, &VOTES, weight, &mut StdRng::seed_from_u64(seed));
+            let cred = self.f.credential(voter, weight);
+            let cfg = ProverConfig::from_os().unwrap();
+            let proof = self.c.prove(&cfg, &pkg, &w, &cred).unwrap();
+            (pkg, proof)
+        }
+
+        fn assert_invalid(&self, pkg: &Package, proof: &[u8], what: &str) {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                self.v.check(&self.f.policy.wardens, pkg, Some(proof))
+            }));
+            assert!(
+                matches!(res, Ok(Err(ValidityError::Invalid(_)))),
+                "{what}: {res:?}"
+            );
+        }
+    }
+
+    /// ν = 5, θ = 3, n = 8 weighted, and one honest proof of voter 0, shared.
+    fn base() -> &'static (Election, Package, Vec<u8>) {
+        static BASE: OnceLock<(Election, Package, Vec<u8>)> = OnceLock::new();
+        BASE.get_or_init(|| {
+            let f = fixture(5, 3, mode(8, true, false), 1 << 20, 4, Level::L2, 31);
+            let v = StarkValidator::new();
+            v.register(f.policy.clone()).unwrap();
+            let c = v.get(&f.policy.wardens.election_id).unwrap();
+            let e = Election { f, v, c };
+            let t = Instant::now();
+            let (pkg, proof) = e.prove(0, WEIGHT, 1);
+            let prove = t.elapsed();
+            let t = Instant::now();
+            e.v.check(&e.f.policy.wardens, &pkg, Some(&proof)).unwrap();
+            eprintln!(
+                "l2 nu=5 n=8 L={}: prove {prove:?}, verify {:?}, proof {} bytes",
+                e.f.policy.packing().lanes,
+                t.elapsed(),
+                proof.len()
+            );
+            (e, pkg, proof)
+        })
+    }
+
+    #[test]
+    fn l2_honest_ballots_at_the_extreme_hint_counts() {
+        let (e, _, _) = base();
+        let vk = CspVk::new(&e.f.policy.csp_pk).unwrap();
+        let eid = e.f.policy.wardens.election_id;
+        let vid = e.f.voter_id(1);
+        // Hint count of 200 credentials of voter 1 (one per weight).
+        let counts: Vec<(usize, u64)> = (1..=200)
+            .map(|weight| {
+                let cred = e.f.credential(1, weight);
+                let msg = credential_message(&credential_digest(&eid, &vid, weight));
+                let w = verify_with_witness(&vk, &msg, &cred.signature).unwrap();
+                (w.h.iter().flatten().filter(|&&h| h).count(), weight)
+            })
+            .collect();
+        let (min, max) = (counts.iter().min().unwrap(), counts.iter().max().unwrap());
+        eprintln!(
+            "hint counts over 200 credentials: min {} max {}",
+            min.0, max.0
+        );
+        for (seed, &(_, weight)) in [min, max].into_iter().enumerate() {
+            let (pkg, proof) = e.prove(1, weight, 40 + seed as u64);
+            e.v.check(&e.f.policy.wardens, &pkg, Some(&proof)).unwrap();
+        }
+        let (pkg, proof) = e.prove(2, 7, 42);
+        e.v.check(&e.f.policy.wardens, &pkg, Some(&proof)).unwrap();
+    }
+
+    #[test]
+    fn l2_changed_public_extras_are_rejected() {
+        let (e, pkg, proof) = base();
+        let at = proof.len() - EXTRAS_LEN_L2;
+        let fields = [
+            ("c_tilde", at, at + C_TILDE_LEN),
+            ("w1", at + C_TILDE_LEN, at + C_TILDE_LEN + W1_ENC_LEN),
+            ("weight", proof.len() - 8, proof.len()),
+        ];
+        for (what, start, end) in fields {
+            for pos in [start, (start + end) / 2, end - 1] {
+                let mut bad = proof.clone();
+                bad[pos] ^= 1;
+                e.assert_invalid(pkg, &bad, &format!("{what} byte {pos}"));
+            }
+        }
+        let mut bad = proof.clone();
+        bad[proof.len() - 8..].copy_from_slice(&0u64.to_le_bytes());
+        e.assert_invalid(pkg, &bad, "weight 0");
+    }
+
+    #[test]
+    fn l2_proof_of_another_voter_or_package() {
+        let (e, pkg, proof) = base();
+        let (_, pkg1, _) = e.f.ballot(1, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(1));
+        e.assert_invalid(&pkg1, proof, "package of voter 1");
+        let (_, again, _) = e.f.ballot(0, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(2));
+        e.assert_invalid(&again, proof, "another package of voter 0");
+        let mut other = pkg.clone();
+        other.voter_id = e.f.voter_id(2);
+        e.assert_invalid(&other, proof, "voter_id");
+    }
+
+    #[test]
+    fn l2_malformed_and_mutated_proofs_are_rejected() {
+        let (e, pkg, proof) = base();
+        let n = proof.len();
+        for cut in [0, 1, 5, n / 2, n - EXTRAS_LEN_L2, n - 1] {
+            e.assert_invalid(pkg, &proof[..cut], &format!("cut at {cut}"));
+        }
+        let mut long = proof.clone();
+        long.push(0);
+        e.assert_invalid(pkg, &long, "trailing byte");
+        let mut rng = StdRng::seed_from_u64(0x5eed_0a12);
+        for i in 0..200 {
+            let mut bad = proof.clone();
+            let pos = rng.random_range(0..n);
+            bad[pos] ^= rng.random_range(1..=255u8);
+            match catch_unwind(AssertUnwindSafe(|| e.c.verify(pkg, &bad))) {
+                Ok(Err(_)) => {}
+                Ok(Ok(())) => panic!("mutation {i} at {pos} accepted"),
+                Err(_) => panic!("mutation {i} at {pos} panicked"),
+            }
+        }
+    }
+
+    #[test]
+    fn l2_prover_refuses_a_credential_it_cannot_prove() {
+        let (e, _, _) = base();
+        let (_, pkg, w) = e.f.ballot(0, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(3));
+        let cfg = ProverConfig::from_os().unwrap();
+        // Another voter's credential; the right voter with another weight.
+        let res = e.c.prove(&cfg, &pkg, &w, &e.f.credential(1, WEIGHT));
+        assert!(matches!(res, Err(ProveError::Credential(_))), "{res:?}");
+        let res = e.c.prove(&cfg, &pkg, &w, &e.f.credential(0, WEIGHT + 1));
+        assert!(matches!(res, Err(ProveError::Witness(_))), "{res:?}");
+    }
+
+    #[test]
+    fn l2_build_ballot_returns_a_checked_envelope() {
+        let (e, _, _) = base();
+        let cred = e.f.credential(3, 5);
+        let mut rng = StdRng::seed_from_u64(4);
+        let env = build_ballot(&e.c, &e.f.keys, &e.f.voters[3], &VOTES, &cred, &mut rng).unwrap();
+        let pkg = parse_package(&e.f.policy.wardens, &env.package).unwrap();
+        e.v.check(&e.f.policy.wardens, &pkg, env.validity_proof.as_deref())
+            .unwrap();
+    }
+}
