@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ballot::params::{Level, StarkElectionParams};
+use ballot::params::StarkElectionParams;
 use ballot::witness::decode_witness;
 use circuit::circuit::ElectionCircuit;
 use circuit::config::ProverConfig;
@@ -16,7 +16,6 @@ use wardens_protocol::package::parse_package;
 /// Milliseconds per phase of one proof, and the shape it was proved at.
 #[derive(Clone, Debug, Default)]
 pub struct Timings {
-    pub level: u8,
     pub nu: u8,
     pub theta: u8,
     pub fields: u8,
@@ -25,9 +24,9 @@ pub struct Timings {
     pub cached: bool,
     /// Decoding the four inputs.
     pub decode_ms: f64,
-    /// Per-election state: CSP verifier constants, and the setup at levels that cache it.
+    /// Per-election state: CSP verifier constants and the statement setup.
     pub election_ms: f64,
-    /// Per-ballot statement and setup (levels whose statement carries public extras).
+    /// Per-ballot setup; zero, the setup is per election.
     pub setup_ms: f64,
     /// Native checks: credential, ML-DSA witness, package opening and TMSS schedule.
     pub witness_ms: f64,
@@ -43,11 +42,10 @@ impl Timings {
         let tracegen = self.witness_ms + self.trace_ms;
         let total = self.decode_ms + self.election_ms + self.setup_ms + tracegen + self.prove_ms;
         format!(
-            "{{\"level\":\"L{}\",\"nu\":{},\"theta\":{},\"n\":{},\"L\":{},\"cached\":{},\
+            "{{\"nu\":{},\"theta\":{},\"n\":{},\"L\":{},\"cached\":{},\
              \"decode_ms\":{:.1},\"election_ms\":{:.1},\"setup_ms\":{:.1},\"witness_ms\":{:.1},\
              \"trace_ms\":{:.1},\"tracegen_ms\":{:.1},\"prove_ms\":{:.1},\
              \"tracegen_prove_ms\":{:.1},\"total_ms\":{:.1},\"proof_bytes\":{}}}",
-            self.level,
             self.nu,
             self.theta,
             self.fields,
@@ -100,10 +98,6 @@ pub fn prove_timed(
 ) -> Result<(Vec<u8>, Timings), String> {
     let t0 = now();
     let params = StarkElectionParams::decode(policy).map_err(|e| format!("policy: {e}"))?;
-    // L1 and L2 publish credential data (L2 the weight); policy bytes must not choose that.
-    if params.level != Level::L0 && !cfg!(feature = "fallback-levels") {
-        return Err("policy: this prover only proves level L0".into());
-    }
     let pkg = parse_package(&params.wardens, package).map_err(|e| format!("package: {e}"))?;
     let w = decode_witness(witness).map_err(|e| format!("witness: {e}"))?;
     let cred = Credential::from_bytes(credential).map_err(|e| format!("credential: {e}"))?;
@@ -119,7 +113,6 @@ pub fn prove_timed(
     Ok((
         bytes,
         Timings {
-            level: p.level.as_u8(),
             nu: p.wardens.nu,
             theta: p.wardens.theta,
             fields: p.mode.num_fields,

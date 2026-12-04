@@ -8,7 +8,7 @@ use core::ops::Range;
 use ballot::blake3_ref::{
     CREDENTIAL_CONTEXT, HashKind, SHARE_COMMIT_CONTEXT, Scheduled, context_key, schedule,
 };
-use ballot::public::{PV_E, PV_EID, PV_NONCE, PV_VOTER_ID, pv_h, pv_weight};
+use ballot::public::{PV_E, PV_EID, PV_NONCE, PV_VOTER_ID, num_public_values, pv_h};
 use p3_air::{AirBuilder, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_lookup::{Count, InteractionBuilder};
@@ -27,7 +27,6 @@ use crate::groups;
 pub const TMSS_CARRY: &str = "TMSS-CARRY";
 pub const TMSS_BITS: &str = "TMSS-BITS";
 pub const TMSS_BALLOT: &str = "TMSS-BALLOT";
-pub const TMSS_WPV: &str = "TMSS-WPV";
 pub const SHA_EVAL: &str = "SHA-EVAL";
 pub const COM_CANON: &str = "COM-CANON";
 pub const B3_RECV: &str = "B3-RECV";
@@ -165,28 +164,19 @@ fn allocator() -> impl FnMut(usize) -> usize {
     }
 }
 
-/// The TMSS table of one statement. `digest_rows` adds the credential digest (L0/L1),
-/// `weight_pv` binds the weight to the last public value (L2).
+/// The TMSS table of one statement, with the credential digest rows.
 #[derive(Clone, Debug)]
 pub struct TmssAir {
     nu: u8,
     theta: u8,
     lanes: u8,
-    digest_rows: bool,
-    weight_pv: bool,
     /// Derive-key context keys of `share_commit` and of the credential digest.
     ctx_keys: [[u32; 8]; 2],
     rows: Vec<RowShape>,
 }
 
 impl TmssAir {
-    pub fn new(
-        nu: u8,
-        theta: u8,
-        lanes: u8,
-        digest_rows: bool,
-        weight_pv: bool,
-    ) -> Result<Self, TmssError> {
+    pub fn new(nu: u8, theta: u8, lanes: u8) -> Result<Self, TmssError> {
         if !(1..=MAX_NU).contains(&nu)
             || !(1..=nu).contains(&theta)
             || !(1..=MAX_LANES).contains(&lanes)
@@ -202,14 +192,12 @@ impl TmssAir {
             &[0; 32],
             &vec![[0; 32]; n],
             &zero,
-            digest_rows.then_some(0),
+            Some(0),
         );
         let air = Self {
             nu,
             theta,
             lanes,
-            digest_rows,
-            weight_pv,
             ctx_keys: [
                 context_key(SHARE_COMMIT_CONTEXT),
                 context_key(CREDENTIAL_CONTEXT),
@@ -247,23 +235,14 @@ impl TmssAir {
         self.lanes
     }
 
-    pub fn digest_rows(&self) -> bool {
-        self.digest_rows
-    }
-
-    pub fn weight_pv(&self) -> bool {
-        self.weight_pv
-    }
-
     /// Number of scheduled compressions: the `used` rows of T_blake3.
     pub fn hash_rows(&self) -> usize {
         self.rows.len()
     }
 
-    /// `8 + 96 + ν·L + 8ν`, plus the weight when `weight_pv`.
+    /// `8 + 96 + ν·L + 8ν`.
     pub fn num_public_values(&self) -> usize {
-        let (nu, l) = (usize::from(self.nu), usize::from(self.lanes));
-        pv_weight(nu, l) + usize::from(self.weight_pv)
+        num_public_values(usize::from(self.nu), usize::from(self.lanes))
     }
 
     pub fn layout(&self) -> TmssLayout {
@@ -437,11 +416,6 @@ impl TmssAir {
                 -Count::bounded(pre[p.ballot_row].into(), 1),
             );
         }
-        if self.weight_pv && groups::on(TMSS_WPV) {
-            let w = pv[pv_weight(nu, lanes)];
-            b.when(pre[p.ballot_row])
-                .assert_eq(weight.clone(), w.into());
-        }
         if groups::on(SHA_EVAL) {
             let mut g = b.when(pre[p.kind]);
             for lane in 0..lanes {
@@ -544,7 +518,7 @@ impl TmssAir {
                 g.assert_eq(local[l.out + w], public);
             }
         }
-        if self.digest_rows && groups::on(DIG_SEND) {
+        if groups::on(DIG_SEND) {
             for w in 0..8u32 {
                 let fields = [k((TAG_DIGEST + w).into()), local[l.out + w as usize].into()];
                 b.push_interaction(
@@ -698,14 +672,7 @@ pub fn tmss_schedule(
     w: &TmssWitness,
 ) -> Result<Vec<Scheduled>, TmssError> {
     w.check(air)?;
-    let sched = schedule(
-        eid,
-        voter_id,
-        nonce,
-        &w.keys,
-        &w.shares,
-        air.digest_rows.then_some(w.weight),
-    );
+    let sched = schedule(eid, voter_id, nonce, &w.keys, &w.shares, Some(w.weight));
     check_schedule(air, &sched)?;
     Ok(sched)
 }
@@ -832,7 +799,6 @@ pub(crate) mod testkit {
 
     use ballot::blake3_ref::Compression;
     use ballot::mode::BallotMode;
-    use ballot::params::Level;
     use ballot::public::public_values;
     use ballot::testing::fixture;
     use p3_air::utils::u32_to_bits_le;
@@ -864,7 +830,7 @@ pub(crate) mod testkit {
         pub tmss: RowMajorMatrix<Val>,
         pub blake3: RowMajorMatrix<Val>,
         pub pv: Vec<u64>,
-        pub digest: Option<[u32; 8]>,
+        pub digest: [u32; 8],
     }
 
     /// `(n, weighted, max_weight)` giving `lanes` lanes at census 4 (B = 6, 26, 36, 36).
@@ -892,22 +858,15 @@ pub(crate) mod testkit {
 
     pub(crate) const WEIGHT: u64 = 5;
 
-    pub(crate) fn honest_case(
-        nu: u8,
-        theta: u8,
-        lanes: u8,
-        digest_rows: bool,
-        weight_pv: bool,
-    ) -> Case {
+    pub(crate) fn honest_case(nu: u8, theta: u8, lanes: u8) -> Case {
         let (mode, max_weight) = mode_for(lanes);
-        let level = if weight_pv { Level::L2 } else { Level::L0 };
-        let f = fixture(nu, theta, mode, max_weight, 4, level, 1);
+        let f = fixture(nu, theta, mode, max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
         let votes = &[3, 0, 15, 7, 1, 2, 9, 4][..usize::from(mode.num_fields)];
         let seed = u64::from(nu) << 16 | u64::from(theta) << 8 | u64::from(lanes);
         let (_, pkg, witness) = f.ballot(0, votes, WEIGHT, &mut StdRng::seed_from_u64(seed));
         let wit = TmssWitness::from_package(&witness, nu, WEIGHT);
-        let air = TmssAir::new(nu, theta, lanes, digest_rows, weight_pv).unwrap();
+        let air = TmssAir::new(nu, theta, lanes).unwrap();
         let sched = tmss_schedule(&air, &pkg.election_id, &pkg.voter_id, &pkg.nonce, &wit).unwrap();
         let b3 = Blake3Table::new(air.hash_rows()).unwrap();
         let ballot = BallotAir::new(&f.policy).unwrap();
@@ -923,13 +882,13 @@ pub(crate) mod testkit {
             nonce: pkg.nonce,
             wit,
             sched,
-            pv: public_values(&f.policy, &pkg, weight_pv.then_some(WEIGHT)).unwrap(),
-            digest: digest_rows.then(|| {
+            pv: public_values(&f.policy, &pkg).unwrap(),
+            digest: {
                 let d = csp::credential::credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
                 core::array::from_fn(|w| {
                     u32::from_le_bytes(d[4 * w..4 * w + 4].try_into().unwrap())
                 })
-            }),
+            },
         };
         // The package's e and h are what the trace's constraints recompute.
         let public = c.pv.clone();
@@ -963,14 +922,7 @@ pub(crate) mod testkit {
             shares: &[Vec<u64>],
             weight: u64,
         ) -> Vec<Scheduled> {
-            schedule(
-                &self.eid,
-                &self.vid,
-                nonce,
-                keys,
-                shares,
-                self.air.digest_rows.then_some(weight),
-            )
+            schedule(&self.eid, &self.vid, nonce, keys, shares, Some(weight))
         }
 
         /// Shares `f_l(i)` of the witness coefficients.
@@ -1088,13 +1040,11 @@ pub(crate) mod testkit {
                 self.tmss.clone(),
                 self.blake3.clone(),
             ];
-            if let Some(words) = self.digest {
-                airs.push(Table::DigestSink(DigestSink { words }));
-                traces.push(RowMajorMatrix::new(
-                    Val::zero_vec(TMSS_HEIGHT * RING_MAIN),
-                    RING_MAIN,
-                ));
-            }
+            airs.push(Table::DigestSink(DigestSink { words: self.digest }));
+            traces.push(RowMajorMatrix::new(
+                Val::zero_vec(TMSS_HEIGHT * RING_MAIN),
+                RING_MAIN,
+            ));
             let mut pvs = vec![vec![]; airs.len()];
             pvs[1] = self.pv.iter().map(|&x| Val::from_u64(x)).collect();
             (airs, traces, pvs)
@@ -1195,32 +1145,22 @@ mod tests {
 
     #[test]
     fn honest_nu3_theta2_l1() {
-        run(&honest_case(3, 2, 1, false, false)).unwrap();
+        run(&honest_case(3, 2, 1)).unwrap();
     }
 
     #[test]
     fn honest_nu5_theta3_l2() {
-        run(&honest_case(5, 3, 2, false, false)).unwrap();
+        run(&honest_case(5, 3, 2)).unwrap();
     }
 
     #[test]
     fn honest_nu3_theta3_l5_digest() {
-        run(&honest_case(3, 3, 5, true, false)).unwrap();
+        run(&honest_case(3, 3, 5)).unwrap();
     }
 
     #[test]
     fn honest_nu5_theta2_l8_digest() {
-        run(&honest_case(5, 2, 8, true, false)).unwrap();
-    }
-
-    #[test]
-    fn honest_nu5_theta3_l2_weight_pv() {
-        run(&honest_case(5, 3, 2, false, true)).unwrap();
-    }
-
-    #[test]
-    fn honest_nu3_theta2_l8_weight_pv() {
-        run(&honest_case(3, 2, 8, false, true)).unwrap();
+        run(&honest_case(5, 2, 8)).unwrap();
     }
 
     // --- shape and schedule ---
@@ -1228,7 +1168,7 @@ mod tests {
     #[test]
     fn constraint_degree_at_most_3() {
         for (nu, theta, lanes) in [(16, 16, 8), (1, 1, 1), (5, 3, 5)] {
-            let t = Table::Tmss(TmssAir::new(nu, theta, lanes, true, true).unwrap());
+            let t = Table::Tmss(TmssAir::new(nu, theta, lanes).unwrap());
             let sym = InteractionSymbolicBuilder::<Val, Challenge>::from_air(
                 &t,
                 AirLayout::from_air::<Val>(&t),
@@ -1251,20 +1191,20 @@ mod tests {
             (3, 2, 9),
         ] {
             assert_eq!(
-                TmssAir::new(nu, theta, lanes, true, false).err(),
+                TmssAir::new(nu, theta, lanes).err(),
                 Some(TmssError::Policy),
                 "{nu} {theta} {lanes}"
             );
         }
-        let a = TmssAir::new(16, 16, 8, true, true).unwrap();
+        let a = TmssAir::new(16, 16, 8).unwrap();
         assert_eq!(a.hash_rows(), 16 * 7 + 2);
     }
 
     /// F11 values per row, read back from the preprocessed trace.
     #[test]
     fn preprocessed_schedule_fixes_flags_counters_and_lengths() {
-        for (lanes, digest) in [(8u8, true), (3, false)] {
-            let a = TmssAir::new(2, 2, lanes, digest, false).unwrap();
+        for lanes in [8u8, 3] {
+            let a = TmssAir::new(2, 2, lanes).unwrap();
             let p = a.pre_layout();
             let m = a.preprocessed::<Val>();
             let cell = |r: usize, c: usize| m.values[r * p.width + c].as_canonical_u64();
@@ -1283,9 +1223,7 @@ mod tests {
                     want.push((0, len, flags));
                 }
             }
-            if digest {
-                want.extend([(0, 64, 65), (0, 8, 74)]);
-            }
+            want.extend([(0, 64, 65), (0, 8, 74)]);
             for r in 0..TMSS_HEIGHT {
                 let got = (cell(r, p.ctr_lo), cell(r, p.len), cell(r, p.flags));
                 assert_eq!(got, want.get(r).copied().unwrap_or((0, 0, 0)), "row {r}");
@@ -1299,13 +1237,13 @@ mod tests {
                 1
             );
             let dig: u64 = (0..TMSS_HEIGHT).map(|r| cell(r, p.dig_send)).sum();
-            assert_eq!(dig, u64::from(digest));
+            assert_eq!(dig, 1);
         }
     }
 
     #[test]
     fn schedule_and_trace_refuse_other_shapes() {
-        let c = honest_case(3, 2, 2, false, false);
+        let c = honest_case(3, 2, 2);
         let ok = |w: &TmssWitness| tmss_schedule(&c.air, &c.eid, &c.vid, &c.nonce, w);
         let edits: [fn(&mut TmssWitness); 5] = [
             |w| w.keys.truncate(2),
@@ -1328,9 +1266,8 @@ mod tests {
                 Some(TmssError::Shape)
             );
         }
-        let other = TmssAir::new(3, 2, 2, true, false).unwrap();
         assert_eq!(
-            tmss_trace(&other, &c.sched, &c.wit).err(),
+            tmss_trace(&c.air, &c.sched[1..], &c.wit).err(),
             Some(TmssError::Schedule)
         );
         let mut sched = c.sched.clone();
@@ -1343,7 +1280,7 @@ mod tests {
 
     #[test]
     fn every_public_value_is_bound() {
-        let c = honest_case(3, 2, 1, false, false);
+        let c = honest_case(3, 2, 1);
         let p = prove_case(&c).unwrap();
         verify_proved(&p, &p.pvs).unwrap();
         for i in 0..p.pvs[1].len() {
@@ -1358,7 +1295,7 @@ mod tests {
     /// The paper's attack: shares shifted by `δ_i = g(i)` with `deg g = θ − 1`, while the
     /// coefficients stay; `g(0) = 1` would move the vote. e and h are recomputed honestly.
     fn delta_attack(g0: u64) -> Case {
-        let mut c = honest_case(5, 3, 2, false, false);
+        let mut c = honest_case(5, 3, 2);
         let g: Vec<u64> = [g0, 7, 11].to_vec();
         let delta = c.shares_of(&[g]);
         for (s, d) in c.wit.shares.iter_mut().zip(&delta) {
@@ -1385,7 +1322,7 @@ mod tests {
 
     #[test]
     fn neg_sha_eval_degree_theta() {
-        let mut c = honest_case(3, 2, 2, false, false);
+        let mut c = honest_case(3, 2, 2);
         // f_1 + 9·x^2: degree θ, one more than the trace's coefficients allow.
         for (i, s) in (1u8..).zip(c.wit.shares.iter_mut()) {
             let x = Fp::from(i);
@@ -1397,7 +1334,7 @@ mod tests {
 
     #[test]
     fn neg_sha_eval_share_plus_one() {
-        let mut c = honest_case(3, 2, 1, false, false);
+        let mut c = honest_case(3, 2, 1);
         c.wit.shares[2][0] =
             (Fp::from_canonical(c.wit.shares[2][0]).unwrap() + Fp::from(1u8)).value();
         c.reprove_inputs();
@@ -1406,7 +1343,7 @@ mod tests {
 
     /// A consistent sharing of `lane_0 + 1`.
     fn ballot_lane_differs() -> Case {
-        let mut c = honest_case(3, 2, 2, false, false);
+        let mut c = honest_case(3, 2, 2);
         c.wit.coeffs[0][0] =
             (Fp::from_canonical(c.wit.coeffs[0][0]).unwrap() + Fp::from(1u8)).value();
         c.wit.shares = c.shares_of(&c.wit.coeffs.clone());
@@ -1426,7 +1363,7 @@ mod tests {
 
     /// Warden 2 gets a share of another polynomial with the same constant term.
     fn coefficients_per_warden() -> Case {
-        let mut c = honest_case(3, 2, 1, false, false);
+        let mut c = honest_case(3, 2, 1);
         let mut coeffs = c.wit.coeffs.clone();
         coeffs[0][1] = (Fp::from_canonical(coeffs[0][1]).unwrap() + Fp::from(1u8)).value();
         c.wit.shares[1] = c.shares_of(&coeffs)[1].clone();
@@ -1452,7 +1389,7 @@ mod tests {
 
     #[test]
     fn neg_tmss_carry_key_changes_mid_warden() {
-        let mut c = honest_case(3, 2, 2, false, false);
+        let mut c = honest_case(3, 2, 2);
         let mut keys = c.wit.keys.clone();
         keys[0][5] ^= 0x40;
         let other = c.schedule_of(&c.nonce, &keys, &c.wit.shares, WEIGHT);
@@ -1473,23 +1410,23 @@ mod tests {
 
     #[test]
     fn neg_tmss_carry_weight_on_digest_row() {
-        let mut c = honest_case(3, 2, 1, true, false);
+        let mut c = honest_case(3, 2, 1);
         let other = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares, WEIGHT + 1);
         let r = c.row_of_digest(1);
         c.sched[r] = other[r].clone();
         c.rebuild();
         let col = c.air.layout().weight;
         c.tmss_row(r)[col] = Val::from_u64(WEIGHT + 1);
-        c.digest = Some(le_words(&csp::credential::credential_digest(
+        c.digest = le_words(&csp::credential::credential_digest(
             &c.eid,
             &c.vid,
             WEIGHT + 1,
-        )));
+        ));
         assert_caught_by(TMSS_CARRY, &c);
     }
 
     fn key_bit_two() -> Case {
-        let mut c = honest_case(3, 2, 1, false, false);
+        let mut c = honest_case(3, 2, 1);
         let kb = c.air.layout().kb;
         let r0 = c.row_of(1, HashKind::MaskB0);
         // bit u = 0, bit u+1 = 1 becomes "bit u = 2": same byte, same word.
@@ -1513,22 +1450,13 @@ mod tests {
         with_disabled(&[TMSS_BITS], || run(&key_bit_two())).unwrap();
     }
 
-    #[test]
-    fn neg_tmss_wpv_weight_differs() {
-        let mut c = honest_case(3, 2, 1, false, true);
-        let last = c.pv.len() - 1;
-        assert_eq!(c.pv[last], WEIGHT);
-        c.pv[last] = WEIGHT + 1;
-        assert_caught_by(TMSS_WPV, &c);
-    }
-
     // --- R-COM canonicity ---
 
     /// `s + p` has the same field value as `s` but other bytes: hashed into h, accepted by
     /// SHA-EVAL and MASK-E, refused only by COM-CANON.
     #[test]
     fn neg_com_canon_share_plus_p() {
-        let mut c = honest_case(3, 2, 1, false, false);
+        let mut c = honest_case(3, 2, 1);
         // f(1) = a_0 + a_1 = 5.
         let a0 = Fp::from_canonical(c.wit.coeffs[0][0]).unwrap();
         c.wit.coeffs[0][1] = (Fp::from(5u8) - a0).value();
@@ -1551,7 +1479,7 @@ mod tests {
 
     #[test]
     fn neg_b3_cv_wrong_key_mask_only() {
-        let mut c = honest_case(3, 2, 5, false, false);
+        let mut c = honest_case(3, 2, 5);
         let other = c.schedule_of(&c.nonce, &key_of_other(&c, 0), &c.wit.shares, WEIGHT);
         let mut rows = vec![c.row_of(1, HashKind::MaskB0)];
         rows.extend((0..2).map(|t| c.row_of(1, HashKind::MaskOut(t))));
@@ -1565,7 +1493,7 @@ mod tests {
 
     #[test]
     fn neg_b3_cv_other_context() {
-        let mut c = honest_case(3, 2, 1, false, false);
+        let mut c = honest_case(3, 2, 1);
         let mut cv = context_key("vocdoni-wardens v1 other");
         for b in 0..ncom_blocks(1) as u8 {
             let r = c.row_of(2, HashKind::Com(b));
@@ -1580,7 +1508,7 @@ mod tests {
 
     #[test]
     fn neg_b3_cv_broken_chain() {
-        let mut c = honest_case(3, 2, 5, false, false);
+        let mut c = honest_case(3, 2, 5);
         let key = le_words(&c.wit.keys[0]);
         for t in 0..2 {
             let r = c.row_of(1, HashKind::MaskOut(t));
@@ -1593,7 +1521,7 @@ mod tests {
 
     #[test]
     fn neg_b3_msg_wrong_key_commitment_only() {
-        let mut c = honest_case(3, 2, 2, false, false);
+        let mut c = honest_case(3, 2, 2);
         let other = c.schedule_of(&c.nonce, &key_of_other(&c, 1), &c.wit.shares, WEIGHT);
         for b in 0..ncom_blocks(2) as u8 {
             let r = c.row_of(2, HashKind::Com(b));
@@ -1607,7 +1535,7 @@ mod tests {
     /// Warden 2's mask and commitment hashed with index 3.
     #[test]
     fn neg_b3_msg_wrong_index_byte() {
-        let mut c = honest_case(3, 2, 2, false, false);
+        let mut c = honest_case(3, 2, 2);
         let keys = vec![c.wit.keys[1]; 3];
         let shares = vec![c.wit.shares[1].clone(); 3];
         let other = c.schedule_of(&c.nonce, &keys, &shares, WEIGHT);
@@ -1622,7 +1550,7 @@ mod tests {
 
     #[test]
     fn neg_b3_msg_wrong_nonce_byte() {
-        let mut c = honest_case(3, 2, 1, false, false);
+        let mut c = honest_case(3, 2, 1);
         let mut nonce = c.nonce;
         nonce[0] ^= 0x80;
         c.sched = c.schedule_of(&nonce, &c.wit.keys, &c.wit.shares, WEIGHT);
@@ -1634,23 +1562,23 @@ mod tests {
     /// The digest is over another weight than the one T_ballot range-checks.
     #[test]
     fn neg_b3_msg_digest_weight_differs() {
-        let mut c = honest_case(3, 2, 1, true, false);
+        let mut c = honest_case(3, 2, 1);
         let other = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares, WEIGHT + 1);
         let r = c.row_of_digest(1);
         c.sched[r] = other[r].clone();
         c.rebuild();
-        c.digest = Some(le_words(&csp::credential::credential_digest(
+        c.digest = le_words(&csp::credential::credential_digest(
             &c.eid,
             &c.vid,
             WEIGHT + 1,
-        )));
+        ));
         assert_caught_by(B3_MSG, &c);
     }
 
     /// Row `r` of T_blake3 computes `edit(c)` and T_tmss uses its output with e/h recomputed;
     /// only the scheduled counter/len/flags on the bus differ.
     fn flipped(edit: fn(&mut Compression)) {
-        let mut c = honest_case(3, 2, 1, false, false);
+        let mut c = honest_case(3, 2, 1);
         let r = c.row_of(1, c.air.com_last());
         let mut comp = c.sched[r].c.clone();
         edit(&mut comp);
@@ -1677,7 +1605,7 @@ mod tests {
     /// T_blake3 proves a different valid compression than the one T_tmss receives.
     #[test]
     fn neg_b3_send_row_of_another_compression() {
-        let mut c = honest_case(3, 2, 1, false, false);
+        let mut c = honest_case(3, 2, 1);
         let r = c.row_of(3, HashKind::MaskB0);
         let mut comp = c.sched[r].c.clone();
         comp.block[3] ^= 1;
@@ -1690,7 +1618,7 @@ mod tests {
 
     #[test]
     fn neg_mask_e_public_e_plus_one() {
-        let mut c = honest_case(5, 3, 2, false, false);
+        let mut c = honest_case(5, 3, 2);
         let at = PV_E + 2 * 4 + 1;
         c.pv[at] = (Fp::from_canonical(c.pv[at]).unwrap() + Fp::from(1u8)).value();
         assert_caught_by(MASK_E, &c);
@@ -1698,7 +1626,7 @@ mod tests {
 
     #[test]
     fn neg_com_h_public_h_plus_one() {
-        let mut c = honest_case(5, 3, 2, false, false);
+        let mut c = honest_case(5, 3, 2);
         let at = pv_h(5, 2) + 8 * 3 + 6;
         c.pv[at] = (c.pv[at] + 1) % (1 << 32);
         assert_caught_by(COM_H, &c);
@@ -1707,7 +1635,7 @@ mod tests {
     /// Warden 2's mask and commitment use `K_1` against the honest package: e_2 and h_2 differ.
     #[test]
     fn neg_mask_e_key_of_another_warden() {
-        let mut c = honest_case(3, 2, 2, false, false);
+        let mut c = honest_case(3, 2, 2);
         c.wit.keys[1] = c.wit.keys[0];
         c.sched = c.schedule_of(&c.nonce, &c.wit.keys, &c.wit.shares, WEIGHT);
         c.rebuild();
@@ -1716,10 +1644,8 @@ mod tests {
 
     #[test]
     fn neg_dig_send_digest_word_changed() {
-        let mut c = honest_case(3, 2, 1, true, false);
-        if let Some(d) = c.digest.as_mut() {
-            d[3] ^= 1;
-        }
+        let mut c = honest_case(3, 2, 1);
+        c.digest[3] ^= 1;
         assert_bus_caught(&[DIG_SEND], &c);
     }
 }

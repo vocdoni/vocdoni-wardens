@@ -6,6 +6,7 @@ pub mod ballot;
 pub mod blake3;
 pub mod keccak;
 pub mod poly;
+#[cfg(test)]
 pub mod pubdata;
 pub mod sib;
 pub mod sponge;
@@ -28,9 +29,12 @@ pub enum Table {
     Sponge(sponge::SpongeAir),
     Sib(sib::SibAir),
     Poly(poly::PolyAir),
+    /// Test stand-in for the `c_coef` sender, playing the verifier.
+    #[cfg(test)]
     PubC(pubdata::PubCAir),
+    /// Test stand-in for the `w1` receiver, playing the verifier.
+    #[cfg(test)]
     PubW1(pubdata::PubW1Air),
-    PubCt(pubdata::PubCtAir),
     /// Test stand-in for the `ballot_out` receiver, playing the verifier (F11).
     #[cfg(test)]
     BallotSink(ballot::BallotSink),
@@ -56,7 +60,8 @@ impl Table {
             Self::Sponge(_) => sponge::SPONGE_WIDTH,
             Self::Sib(_) => sib::SIB_WIDTH,
             Self::Poly(_) => poly::POLY_WIDTH,
-            Self::PubC(_) | Self::PubW1(_) | Self::PubCt(_) => 0,
+            #[cfg(test)]
+            Self::PubC(_) | Self::PubW1(_) => 0,
             #[cfg(test)]
             Self::BallotSink(_) | Self::DigestSink(_) | Self::SpongeFeed(_) | Self::SibFeed(_) => 0,
         }
@@ -72,9 +77,10 @@ impl Table {
             Self::Sponge(_) => sponge::SPONGE_PRE_WIDTH,
             Self::Sib(_) => sib::SIB_PRE_WIDTH,
             Self::Poly(_) => poly::POLY_PRE_WIDTH,
+            #[cfg(test)]
             Self::PubC(_) => pubdata::PUBC_PRE_WIDTH,
+            #[cfg(test)]
             Self::PubW1(_) => pubdata::PUBW1_PRE_WIDTH,
-            Self::PubCt(_) => pubdata::PUBCT_PRE_WIDTH,
             #[cfg(test)]
             Self::BallotSink(s) => s.preprocessed_width(),
             #[cfg(test)]
@@ -96,9 +102,10 @@ impl Table {
             Self::Sponge(_) => sponge::SPONGE_HEIGHT,
             Self::Sib(_) => sib::SIB_HEIGHT,
             Self::Poly(_) => poly::POLY_HEIGHT,
+            #[cfg(test)]
             Self::PubC(_) => pubdata::PUBC_HEIGHT,
+            #[cfg(test)]
             Self::PubW1(_) => pubdata::PUBW1_HEIGHT,
-            Self::PubCt(_) => pubdata::PUBCT_HEIGHT,
             #[cfg(test)]
             Self::BallotSink(_) => ballot::BALLOT_HEIGHT,
             #[cfg(test)]
@@ -119,9 +126,10 @@ impl Table {
             Self::Sponge(t) => Some(t.preprocessed()),
             Self::Sib(t) => Some(t.preprocessed()),
             Self::Poly(_) => Some(poly::poly_preprocessed()),
+            #[cfg(test)]
             Self::PubC(t) => Some(t.preprocessed()),
+            #[cfg(test)]
             Self::PubW1(t) => Some(t.preprocessed()),
-            Self::PubCt(t) => Some(t.preprocessed()),
             #[cfg(test)]
             Self::BallotSink(s) => Some(s.preprocessed()),
             #[cfg(test)]
@@ -199,9 +207,10 @@ where
             Self::Sponge(t) => t.eval(builder),
             Self::Sib(t) => t.eval(builder),
             Self::Poly(a) => a.eval(builder),
+            #[cfg(test)]
             Self::PubC(t) => t.eval(builder),
+            #[cfg(test)]
             Self::PubW1(t) => t.eval(builder),
-            Self::PubCt(t) => t.eval(builder),
             #[cfg(test)]
             Self::BallotSink(s) => s.eval(builder),
             #[cfg(test)]

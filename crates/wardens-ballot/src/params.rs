@@ -20,8 +20,6 @@ pub const MAX_POLICY_LEN: usize = 8192;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Level {
     L0 = 0,
-    L1 = 1,
-    L2 = 2,
 }
 
 impl Level {
@@ -32,8 +30,6 @@ impl Level {
     pub fn from_u8(b: u8) -> Result<Level, PolicyError> {
         match b {
             0 => Ok(Level::L0),
-            1 => Ok(Level::L1),
-            2 => Ok(Level::L2),
             _ => Err(PolicyError::Level),
         }
     }
@@ -414,6 +410,9 @@ mod tests {
             edit(&mut p);
             assert_eq!(p.validate(), Err(want), "{name}");
         }
+        assert_eq!(Level::from_u8(0), Ok(Level::L0));
+        assert_eq!(Level::from_u8(1), Err(PolicyError::Level));
+        assert_eq!(Level::from_u8(2), Err(PolicyError::Level));
         assert_eq!(Level::from_u8(3), Err(PolicyError::Level));
         assert_eq!(Level::from_u8(0xFE), Err(PolicyError::Level));
     }
@@ -437,7 +436,6 @@ mod tests {
     fn params_digest_changes_with_every_field() {
         type Edit = fn(&mut StarkElectionParams);
         let edits: &[Edit] = &[
-            |p| p.level = Level::L1,
             |p| p.wardens.start += 1,
             |p| p.wardens.committee[0][0] ^= 1,
             |p| p.csp_pk = CspSigningKey::from_seed(&[6; 32]).public_key(),
@@ -487,7 +485,7 @@ mod tests {
             Err(PolicyError::Decode)
         );
         let mut level = bytes.clone();
-        level[1] = 7;
+        level[1] = 1;
         assert_eq!(StarkElectionParams::decode(&level), Err(PolicyError::Level));
         // Every single-byte flip is rejected or decodes to a policy that re-encodes to it.
         for i in 0..bytes.len() {

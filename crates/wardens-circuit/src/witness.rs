@@ -13,7 +13,7 @@ use wardens_crypto::Fp;
 use wardens_protocol::package::{Package, PackageWitness};
 use zeroize::Zeroizing;
 
-use crate::blind::{RING_MAIN, RingValues};
+use crate::blind::RingValues;
 use crate::config::Val;
 use crate::statement::Statement;
 use crate::tables::ballot::ballot_trace;
@@ -21,7 +21,7 @@ use crate::tables::blake3::blake3_trace;
 use crate::tables::keccak::keccak_trace;
 use crate::tables::poly::poly_trace;
 use crate::tables::sib::{SibError, sib_trace};
-use crate::tables::sponge::{SpongeError, sponge_trace};
+use crate::tables::sponge::{SPONGE_PERMS, SpongeError, sponge_trace};
 use crate::tables::tmss::{TmssError, TmssWitness, tmss_schedule, tmss_trace};
 use crate::tables::{Table, fill_ring};
 
@@ -136,17 +136,13 @@ impl BallotWitness {
                     keccak_trace(t, inputs(t.perms())?).map_err(WitnessError::Sponge)?
                 }
                 Table::Sponge(a) => {
-                    sponge_trace(a, inputs(a.perms())?).map_err(WitnessError::Sponge)?
+                    sponge_trace(a, inputs(SPONGE_PERMS)?).map_err(WitnessError::Sponge)?
                 }
                 Table::Sib(_) => {
                     let m = mldsa.ok_or(WitnessError::Credential)?;
                     sib_trace(&m.sib).map_err(WitnessError::Sib)?
                 }
                 Table::Poly(a) => poly_trace(a, mldsa.ok_or(WitnessError::Credential)?),
-                // Public-data tables: only the ring columns are witness.
-                Table::PubC(_) | Table::PubW1(_) | Table::PubCt(_) => {
-                    RowMajorMatrix::new(Val::zero_vec(table.height() * RING_MAIN), RING_MAIN)
-                }
                 #[cfg(test)]
                 _ => return Err(WitnessError::UnsupportedTable),
             };

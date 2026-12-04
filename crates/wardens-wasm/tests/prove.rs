@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use ballot::mode::BallotMode;
-use ballot::params::Level;
 use ballot::testing::{Fixture, fixture};
 use ballot::witness::encode_witness;
 use ballot_stark_wasm::{prove_bytes, prove_timed};
@@ -27,7 +26,7 @@ fn fx() -> Arc<Fixture> {
         cost_from_weight: false,
         weighted: true,
     };
-    fixture(3, 2, mode, 10, 4, Level::L0, 21)
+    fixture(3, 2, mode, 10, 4, 21)
 }
 
 /// policy, package, witness and credential bytes of voter 0.
@@ -95,8 +94,6 @@ fn bad_inputs_are_errors() {
     let mut other = good.clone();
     other[2] = encode_witness(&w1).to_vec();
     cases.push(("witness of another package", other));
-    let l2 = fixture(3, 2, f.policy.mode, 10, 4, Level::L2, 21);
-    cases.push(("policy below L0", inputs(&l2)));
     for (name, i) in &cases {
         assert!(prove(i).is_err(), "{name}");
     }

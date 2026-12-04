@@ -139,7 +139,7 @@ mod tests {
     use crate::config::Challenge;
     use crate::tables::Table;
     use crate::tables::sponge::testkit::{Case, assert_bus_caught, assert_caught_by, honest};
-    use crate::tables::sponge::{PERMS_L0, PERMS_L1, SPG_KIN, SPG_KOUT};
+    use crate::tables::sponge::{SPG_KIN, SPG_KOUT, SPONGE_PERMS};
 
     #[test]
     fn shape_and_lookup_columns() {
@@ -148,34 +148,34 @@ mod tests {
             KeccakTable::new(MAX_PERMS + 1).err(),
             Some(SpongeError::Perms)
         );
-        let t = KeccakTable::new(PERMS_L1).unwrap();
+        let t = KeccakTable::new(SPONGE_PERMS).unwrap();
         assert_eq!(
-            keccak_trace(&t, &[[0; 25]; 9]).err(),
+            keccak_trace(&t, &[[0; 25]; 8]).err(),
             Some(SpongeError::Inputs)
         );
-        for perms in [PERMS_L1, PERMS_L0] {
-            let t = Table::Keccak(KeccakTable::new(perms).unwrap());
-            let sym = InteractionSymbolicBuilder::<Val, Challenge>::from_air(
-                &t,
-                AirLayout::from_air::<Val>(&t),
-            );
-            let max = (sym.base_constraints().iter())
-                .map(|c| c.degree_multiple())
-                .max();
-            assert_eq!(max, Some(3));
-            // 50 sends and the ring pair: 52 fraction columns and one accumulator, i.e. 53
-            // extension columns (106 base columns) of LogUp aux trace.
-            assert_eq!(sym.global_interactions().len(), 52);
-        }
+        let t = Table::Keccak(t);
+        let sym = InteractionSymbolicBuilder::<Val, Challenge>::from_air(
+            &t,
+            AirLayout::from_air::<Val>(&t),
+        );
+        let max = (sym.base_constraints().iter())
+            .map(|c| c.degree_multiple())
+            .max();
+        assert_eq!(max, Some(3));
+        // 50 sends and the ring pair: 52 fraction columns and one accumulator, i.e. 53
+        // extension columns (106 base columns) of LogUp aux trace.
+        assert_eq!(sym.global_interactions().len(), 52);
     }
 
     #[test]
     fn exported_rows_are_final_rounds_of_used_permutations() {
-        let pre = KeccakTable::new(PERMS_L1).unwrap().preprocessed::<Val>();
+        let pre = KeccakTable::new(SPONGE_PERMS)
+            .unwrap()
+            .preprocessed::<Val>();
         let kexp: Vec<usize> = (0..KECCAK_HEIGHT)
             .filter(|&r| pre.values[r * KECCAK_PRE_WIDTH + 1] == Val::ONE)
             .collect();
-        let want: Vec<usize> = (0..PERMS_L1).map(|p| 24 * p + 23).collect();
+        let want: Vec<usize> = (0..SPONGE_PERMS).map(|p| 24 * p + 23).collect();
         assert_eq!(kexp, want);
     }
 
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn neg_kec_air_forged_output() {
         let mut c: Case = honest();
-        let (p, lane) = (PERMS_L1 - 1, 24);
+        let (p, lane) = (SPONGE_PERMS - 1, 24);
         c.flip_keccak_output_bit(p, lane);
         c.flip_out_bit(lane, p, 0);
         assert_caught_by(KEC_AIR, &c);

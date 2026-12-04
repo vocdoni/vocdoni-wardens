@@ -408,14 +408,14 @@ mod tests {
     use crate::stark::{StarkError, prove, setup, verify};
     use crate::tables::keccak::{KeccakTable, fill_keccak};
     use crate::tables::sponge::testkit::base;
-    use crate::tables::sponge::{self, PERMS_L0, SPG_BYTES, SPG_SIGN, SpongeAir, fill_sponge};
+    use crate::tables::sponge::{self, SPG_BYTES, SPG_SIGN, SPONGE_PERMS, SpongeAir, fill_sponge};
     use crate::tables::{Table, fill_ring};
 
     type Batch = (Vec<Table>, Vec<RowMajorMatrix<Val>>);
 
     /// The squeeze block of a real credential signature: perm 8's output, bytes 0..135.
     fn squeeze() -> [u8; SIB_BLOCK] {
-        let mut s = base().inputs[PERMS_L0 - 1];
+        let mut s = base().inputs[SPONGE_PERMS - 1];
         keccak_f1600(&mut s);
         let bytes: Vec<u8> = s.iter().flat_map(|l| l.to_le_bytes()).collect();
         bytes[..SIB_BLOCK].try_into().unwrap()
@@ -482,20 +482,21 @@ mod tests {
     /// the sponge, and a `c` receiver for what T_sib emits.
     fn sponge_to_sib(sib: RowMajorMatrix<Val>) -> Batch {
         let b = base();
-        let air = SpongeAir::new(PERMS_L0, &b.tr).unwrap();
+        let air = SpongeAir::new(&b.tr);
         let words = core::array::from_fn(|w| {
             u32::from_le_bytes(b.digest[4 * w..4 * w + 4].try_into().unwrap())
         });
         let feed = sponge::Feed {
             digest: words,
             w1: b.w1.clone(),
+            squeeze: None,
         };
         let c = Feed {
             squeeze: None,
             c: emitted(&sib),
         };
         let airs = vec![
-            Table::Keccak(KeccakTable::new(PERMS_L0).unwrap()),
+            Table::Keccak(KeccakTable::new(SPONGE_PERMS).unwrap()),
             Table::Sponge(air.clone()),
             Table::Sib(SibAir),
             Table::SpongeFeed(feed),

@@ -147,7 +147,6 @@ mod tests {
 
     use ballot::cspvk::CspVk;
     use ballot::mode::{BallotMode, MAX_NUM_FIELDS};
-    use ballot::params::Level;
     use ballot::testing::fixture;
     use p3_air::BaseAir;
     use p3_air::symbolic::AirLayout;
@@ -176,9 +175,9 @@ mod tests {
             cost_from_weight: false,
             weighted: true,
         };
-        let f = fixture(nu, theta, mode, 1 << 20, 4, Level::L0, 1);
+        let f = fixture(nu, theta, mode, 1 << 20, 4, 1);
         let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
-        let st = Statement::new(&f.policy, &vk, None).unwrap();
+        let st = Statement::new(&f.policy, &vk).unwrap();
         assert_eq!(st.tables.len(), 7, "the L0 batch has seven tables");
         let hiding = p3_uni_stark::OpeningShape::hiding(NUM_RANDOM_CODEWORDS);
         let (mut constraints, mut batched, mut log_height) = (0, 0, 0);

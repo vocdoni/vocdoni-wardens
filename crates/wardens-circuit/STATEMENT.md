@@ -20,47 +20,22 @@
 
 ## §Levels
 
-The policy fixes the level (F8). Instance order is ring order: table `i` receives the blind pair
-of table `i−1 mod m`.
+The policy's level byte is 0 and nothing of the credential is public. Instance order is ring
+order: table `i` receives the blind pair of table `i−1 mod m`.
 
-| Level | Instances in order | Public beyond §Public values |
-|---|---|---|
-| L2 | Ballot, Tmss (no digest rows, weight public value), Blake3, Poly, PubC, PubW1 | `c_tilde`, `w1`, `weight` |
-| L1 | Ballot, Tmss, Blake3, Keccak (8 perms), Sponge (perms 0..7), Poly, PubC, PubCt | `c_tilde` |
-| L0 | Ballot, Tmss, Blake3, Keccak (9 perms), Sponge (perms 0..8), Sib, Poly | — |
+| Instances in order | Public beyond §Public values |
+|---|---|
+| Ballot, Tmss, Blake3, Keccak (9 perms), Sponge (perms 0..8), Sib, Poly | — |
 
-Proof bytes (F8 deviation record). L0: `0x01 || postcard(BatchProof)`. L1/L2:
-`0x01 || u32 LE len || postcard(BatchProof) || extras`, with extras L1 = `c_tilde` (48 B) and
-L2 = `c_tilde (48) || w1Encode(w1) (768) || weight u64 LE (8)`. The size cap applies before
-decoding; the extras length is fixed by the level and anything else is rejected.
+Proof bytes: `PROOF_VERSION (0x02) || postcard(BatchProof)`. The size cap applies before decoding;
+trailing or missing bytes and any other version are rejected.
 
-L1/L2 carry per-ballot public data in the PREPROCESSED columns of the `Pub*` tables, so their
-setup is per ballot (with the public config); at L0 it is per election and cached. The
-verifier never reads a preprocessed commitment from a proof. L2 verification, in order:
-1. decode the proof and the extras (every `w1` coefficient is a nibble, so `< 16` by decoding);
-2. natively: `digest = credential_digest(eid, voter_id, weight)` from the package and the public
-   weight, `μ = SHAKE256(tr || 0x00 || 0x00 || M, 64)` with `tr` of the trusted CSP key and `M`
-   the 66-byte credential message, then `c_tilde = SHAKE256(μ || w1Encode(w1), 48)`, else reject;
-3. `c = SampleInBall(c_tilde)` on the first squeeze block (more is rejected), PubC from `c`,
-   PubW1 from `w1`, the statement and its setup;
-4. public values with `weight` last (`TMSS-WPV` binds it to T_ballot's weight); `stark::verify`.
-
-At L2 only step 2 ties the signature to `voter_id` and to the public weight; the STARK proves the
-lattice relation for that `c` and `w1` and that the ballot's weight is the public one.
-
-L0 verification, in order: decode the proof (unframed, no extras); the statement and its setup
-are the election's, built once from the policy and the trusted CSP key (`tr` for T_sponge, `Â`, `T̂`
-for T_poly); public values without a weight; `stark::verify`. Nothing of the credential is public
-and nothing is checked natively: the full chain digest → `μ` → `c̃'` → `c` → `w1` is in the STARK
-(§R-DIG, §SPONGE, §SIB, §R-MLDSA). The prover maps a credential whose SampleInBall exhausts one
-squeeze block to `ProveError::Exhausted`.
-
-L1 verification, in order: decode the proof and `c_tilde`; `c = SampleInBall(c_tilde)` on the first
-squeeze block (more is rejected); PubC from `c`, PubCt from `c_tilde`, T_sponge's constants from
-`tr` of the trusted CSP key; the statement and its setup; public values without a weight;
-`stark::verify`. Nothing is checked natively: T_tmss digests `eid || voter_id || weight` with the
-ballot's private weight (§R-DIG), T_sponge derives `μ` from it and `c̃' = SHAKE256(μ || w1Encode(w1))`
-with `w1` from T_poly (§SPONGE), and `SPG-CT` binds `c̃'` to the public `c_tilde`.
+Verification, in order: decode the proof; the statement and its setup are the election's, built
+once from the policy and the trusted CSP key (`tr` for T_sponge, `Â`, `T̂` for T_poly); public
+values; `stark::verify`. Nothing of the credential is public and nothing is checked natively: the
+full chain digest → `μ` → `c̃'` → `c` → `w1` is in the STARK (§R-DIG, §SPONGE, §SIB, §R-MLDSA).
+The prover maps a credential whose SampleInBall exhausts one squeeze block to
+`ProveError::Exhausted`.
 
 ## §R-BAL
 
@@ -115,7 +90,7 @@ The receiver (T_tmss) takes `lane_l` as the Shamir constant `a_{l,0}` and `weigh
 
 Table T_tmss (`tables/tmss.rs`), height 128: one row per compression of
 `ballot::blake3_ref::schedule`, in its order. Per warden `i = 1..ν`: `MB0`, `MO0` (`MO1` if
-`L > 4`), `CB0..CB2` (`CB3` if `L = 8`); then `DB0`, `DB1` at L0/L1 (`digest_rows`). At most
+`L > 4`), `CB0..CB2` (`CB3` if `L = 8`); then `DB0`, `DB1`. At most
 `16·7 + 2 = 114` rows; the rest are padding. Row 0 also receives `ballot_out`.
 
 Main columns: `cv[8]`, `blk[16]`, `out[16]` (32-bit word values), `weight`, `a[L][θ]`, `kb[256]`
@@ -172,14 +147,12 @@ encapsulates `K_i`; the warden's recomputation of `h_i` does.
 
 ## §R-DIG
 
-Credential digest (rows `DB0`, `DB1`, L0/L1 only): BLAKE3 derive-key with context
-`"vocdoni-wardens v1 csp-credential"` over `eid || voter_id || weight (u64 LE)` (72 bytes). At L2
-there are no digest rows and the weight is the last public value.
+Credential digest (rows `DB0`, `DB1`): BLAKE3 derive-key with context
+`"vocdoni-wardens v1 csp-credential"` over `eid || voter_id || weight (u64 LE)` (72 bytes).
 
 | ID | Constraint |
 |---|---|
 | `DIG-SEND` | send `(TAG_DIGEST + w, out_w)` on `digest` with count `dig_send` (`DB1`), `w < 8` |
-| `TMSS-WPV` | L2 only: `ballot_row·(weight − pv[104 + νL + 8ν]) = 0` |
 
 `DB1` word 0 is `weight` and word 1 is 0 (`B3-MSG`), so the digested weight is the integer
 `< 2^32` that T_ballot range-checks and `TMSS-CARRY` carries from row 0.
@@ -230,7 +203,7 @@ of the commitment.
 Table T_keccak (`tables/keccak.rs`), height 256: the upstream `p3-keccak-air` 0.8.0 `KeccakAir`
 under `SubAirBuilder` on its own columns, unmodified (24 rows per permutation, round flags fixed
 from row 0, every state bit Boolean, `preimage` carried through the 24 rows and equal to the first
-round's input). Trace: `generate_trace_rows` over the `P` permutation inputs (P = 8 at L1, 9 at L0),
+round's input). Trace: `generate_trace_rows` over the `P` permutation inputs (P = 9),
 padded with all-zero permutations to 10 (240 rows, rounded to 256). The upstream `export` column
 is not used (always 0). Preprocessed: `kperm = ⌊r/24⌋`, `kexp` (1 on row `24p + 23` for `p < P`).
 
@@ -253,7 +226,7 @@ preprocessed zero). Main: `in[4]` (input limbs), `ob[64]` (output bits), `bb[64]
 `out_t = Σ_{k<16} ob[16t+k]·2^k`, `blk_t = Σ_{k<16} bb[16t+k]·2^k`, `byte_u = Σ_{k<8} ob[8u+k]·2^k`.
 Preprocessed (F1: transition selectors are stored on the row before): `used`, `fresh`,
 `chain_next`, `copy_next`, `fix[4]`, `cblk[4]`, `dsel[2]`, `dtag[2]`, `wsel`, `wtag0`, `tag_in`,
-`tag_out`, `sign_send`, `byte_send`, `btag0`, `ct_send`, `ctag`.
+`tag_out`, `sign_send`, `byte_send`, `btag0`.
 
 | ID | Constraint |
 |---|---|
@@ -266,10 +239,8 @@ Preprocessed (F1: transition selectors are stored on the row before): `used`, `f
 | `SPG-KOUT` | receive `(tag_out, out_0..3)` on `keccak` with count `−used` |
 | `SPG-DIG` | receive `(dtag_s, blk_{2s} + 2^16·blk_{2s+1})` on `digest` with count `−dsel_s`, `s ∈ {0, 1}` |
 | `SPG-W1` | receive `(wtag0 + t, blk_t)` on `w1` with count `−wsel`, `t < 4` |
-| `SPG-CT` | L1: send `(ctag, out_0..3)` on `ctilde` with count `ct_send` |
-| `SPG-SIGN` | L0: send `(TAG_SIGN, out_0..3)` on `sib_sign` with count `sign_send` |
-| `SPG-BYTES` | L0: send `(btag0 + u, byte_u)` on `sib_byte` with count `byte_send`, `u < 8` |
-| `PUB-CT` | PubCt (height 128, main = ring only): receive preprocessed `(TAG_CT + ℓ, c̃ limbs of lane ℓ)` on `ctilde` with count `−used` (rows `ℓ < 6`) |
+| `SPG-SIGN` | send `(TAG_SIGN, out_0..3)` on `sib_sign` with count `sign_send` |
+| `SPG-BYTES` | send `(btag0 + u, byte_u)` on `sib_byte` with count `byte_send`, `u < 8` |
 
 Schedule (normative, built by `sponge::schedule`; `tag_in = TAG_KECCAK + 64p + 2ℓ`,
 `tag_out = tag_in + 1` on every used row). Lanes `ℓ ≥ 17` (capacity) have block 0 (`fix`) in
@@ -283,8 +254,8 @@ every permutation. Padding is SHAKE's `0x1F` after the message and `0x80` in byt
   `ℓ 0..7` `copy` of perm 0's output (μ); `ℓ 8..16` w1 lanes `0..8` (`wtag0 = TAG_W1 + 4Λ`).
 - `p = 2..6` (`chain`): `ℓ 0..16` w1 lane `Λ = 9 + 17(p − 2) + ℓ`.
 - `p = 7` (`chain`): `ℓ 0, 1` w1 lanes 94, 95; `ℓ 2` limb 0 = `0x001F`; `ℓ 16` limb 3 = `0x8000`;
-  other rate limbs 0. L1: rows `ℓ < 6` send `c̃' = out` lanes 0..5 on `ctilde` (`ctag = TAG_CT + ℓ`).
-- `p = 8` (L0, `fresh`; SampleInBall): `ℓ 0..5` `copy` of perm 7's output (`c̃'` is never a
+  other rate limbs 0.
+- `p = 8` (`fresh`; SampleInBall): `ℓ 0..5` `copy` of perm 7's output (`c̃'` is never a
   witness); `ℓ 6` limb 0 = `0x001F`; `ℓ 16` limb 3 = `0x8000`. Row `ℓ = 0` sends the sign lane,
   rows `ℓ 1..16` send squeeze bytes `8ℓ..8ℓ+7` (`btag0 = TAG_SIBB + 8ℓ`).
 
@@ -301,11 +272,11 @@ Soundness.
   `eid || voter_id || weight` with the ballot's weight); a word is `< 2^32` on both sides.
   `SPG-W1` receives the 384 limbs T_poly sends (`POLY-W1`, the w1Encode byte order, tags unique),
   so the absorbed message is `μ || w1Encode(w1)` byte for byte.
-- `SPG-CT` + `PUB-CT`: `c̃'` equals the public `c_tilde`, from which the verifier builds PubC's `c`.
-  Together with T_poly this is ML-DSA-65 verification of the credential message for the ballot's
-  weight: a credential for another weight gives another digest, μ and `c̃'` (`neg_dig_send_other_weight_l1`).
-- L0: `SPG-SIGN` and `SPG-BYTES` send perm 8's squeeze block (sign lane, then bytes 8..135 with
-  unique tags) to T_sib, which samples the private `c` from it (§SIB); no `ctilde` bus.
+- With T_poly this is ML-DSA-65 verification of the credential message for the ballot's weight: a
+  credential for another weight gives another digest, μ and `c̃'`, hence another `c` than the one
+  T_poly verifies (`neg_dig_send_other_weight_l0`).
+- `SPG-SIGN` and `SPG-BYTES` send perm 8's squeeze block (sign lane, then bytes 8..135 with
+  unique tags) to T_sib, which samples the private `c` from it (§SIB).
 - Every constraint has degree ≤ 3 (`SPG-CHAIN` is 3); T_sponge opens all own columns on the next
   row, T_keccak `KeccakAir`'s list (F1).
 
@@ -380,7 +351,7 @@ Soundness.
 
 Table T_poly (`tables/poly.rs`), height 256; row `r` holds coefficient `m = 255 − r` of every
 polynomial. It proves `w1 = UseHint(h, A·z − c·t1·2^13)`, `‖z‖∞ ≤ 524091` and `Σh ≤ 55` for
-`c` received on `c_coef` and `w1` sent on `w1`. T_poly is the same table at L2, L1 and L0.
+`c` received on `c_coef` and `w1` sent on `w1`.
 
 AIR constants, derived by the verifier from the trusted CSP key (`ballot::cspvk::CspVk`), never from
 a proof: `w_k = ψ^(2k+1)` (`ψ = 7^((p−1)/512)`, the 256 roots of `X^256 + 1` in Goldilocks),
@@ -405,8 +376,6 @@ Main columns: `zb[5][20]`, `zs[5][20]`, `z[5]`, `c`; per `i < 6`: `r1b[4]`, `mb[
 | `POLY-HSUM` | `hs` Boolean; first row `H = Σ_i h_i`; transition `next.H = H + Σ_i next.h_i`; last row `55 − H = bits(hs)` |
 | `POLY-W1` | first row `W_i = w1_i`; transition `next.W_i = (1 − gstart_next)·16·W_i + next.w1_i`; send `(TAG_W1 + 64·i + lidx, W_i)` on `w1` with count `lend` |
 | `POLY-ACC` | for each `(i, k)`, `E_ik = Σ_j Â[i][j][k]·z_j − T̂[i][k]·c − u_i`: first row `D_ik = 0`; transition `next.D_ik = w_k·D_ik + E_ik`; last row `w_k·D_ik + E_ik = 0` |
-| `PUB-C` | PubC (height 256, main = ring only): send preprocessed `(TAG_C + m, c[m])` on `c_coef` with count `+1` on row `m` |
-| `PUB-W1` | PubW1 (height 512, main = ring only): receive preprocessed `(TAG_W1 + 64·i + g, limb_{i,g})` on `w1` with count `−used` (rows `< 384`) |
 
 Each range check (bits and its equation) is one group with one kill switch (F8); the mandatory kill
 tests are `POLY-ZR`, `POLY-QR`, `POLY-DEC` and `POLY-HSUM`. Every constraint has degree ≤ 3; only
@@ -438,8 +407,7 @@ Soundness.
   `(r1, r0) = Decompose(Y_i mod q)` by uniqueness.
 - `POLY-W1`: the limb sent for group `g` is `Σ_{u<4} w1[4g+u]·16^u` (rows `m = 4g+3 .. 4g`),
   bytes `2g, 2g+1` of `w1Encode` little-endian; tags `TAG_W1 + 64·i + g` are unique.
-- `POLY-C`, `PUB-C`: `c` is ternary; at L1/L2 it is SampleInBall of the public `c_tilde`, computed
-  by the verifier (§Levels), so the receive with constant count binds every coefficient.
+- `POLY-C`: `c` is ternary and is the one T_sib emits on `c_coef` (§SIB).
 
 Consult resolution: root-evaluation accumulators (Fable §1.6, spec) instead of a 512-point
 Goldilocks NTT (plonky3-research §4): the identity lives in `Z[X]/(X^256 + 1)`, so 256 evaluations
@@ -483,8 +451,7 @@ Boolean-constrained. This section has no group ID.
 | `blake3` | 44 | `(cv[8], block[16], ctr_lo, ctr_hi, len, flags, out[16])` | Blake3 `+used` → Tmss `−hash_row` |
 | `digest` | 2 | `(0x100+w, word_w)` | Tmss `+dig_send` → Sponge `−dsel_s` |
 | `keccak` | 5 | `(0x1000+64p+2ℓ+io, limb0..3)` | Keccak `+kexp` → Sponge `−used` |
-| `w1` | 2 | `(0x200+64i+g, limb16)` | Poly `+lend` → Sponge `−wsel` (L0/L1) or PubW1 `−used` (L2) |
+| `w1` | 2 | `(0x200+64i+g, limb16)` | Poly `+lend` → Sponge `−wsel` |
 | `sib_sign` | 5 | `(0x400, limb0..3)` | Sponge `+sign_send` → Sib `−first` |
 | `sib_byte` | 2 | `(0x500+idx, byte)` | Sponge `+byte_send` → Sib `−proc` |
-| `c_coef` | 2 | `(0x600+m, c[m])` | Sib `+emit` (L0) or PubC `+1` (L1/L2) → Poly `−1` |
-| `ctilde` | 5 | `(0x700+ℓ, limb0..3)` | Sponge `+ct_send` (L1) → PubCt `−used` |
+| `c_coef` | 2 | `(0x600+m, c[m])` | Sib `+emit` → Poly `−1` |
