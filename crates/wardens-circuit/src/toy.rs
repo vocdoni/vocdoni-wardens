@@ -263,10 +263,6 @@ impl Batch {
         self.traces.iter().map(|t| t.height()).collect()
     }
 
-    pub fn cells(&self) -> usize {
-        self.traces.iter().map(|t| t.width() * t.height()).sum()
-    }
-
     /// Appends `air` with its own columns `trace`; its ring columns start at zero, so the batch
     /// proves without masking until `fill_ring`.
     pub fn push(&mut self, air: Table, trace: RowMajorMatrix<Val>) {
