@@ -40,6 +40,71 @@ fn build_parse_open_all_wardens_ok() {
 }
 
 #[test]
+fn build_open_round_trip_across_sizes() {
+    for (nu, theta) in [(1u8, 1u8), (5, 3), (16, 9)] {
+        let mut f = fixture(nu, theta, theta, 16, 1, 60 + u64::from(nu));
+        let vid = voter_id(f.voters[0].public_key().as_bytes());
+        let dks: Vec<KemDecapsKey> = f.seeds.iter().map(KemDecapsKey::from_seed).collect();
+        for nf in [1u8, 8, 16] {
+            // Package build and open read only nu, theta, nf and the encapsulation keys, so
+            // one ceremony serves every nf.
+            let mut keys = f.verified.clone();
+            keys.params.num_fields = nf;
+            let votes: Vec<u64> = (0..u64::from(nf)).map(|v| v % 11).collect();
+            let bytes = build_package(&keys, &vid, &votes, &mut f.rng).unwrap();
+            let pkg = parse_package(&keys.params, &bytes).unwrap();
+            let opened: Vec<_> = (1..=nu)
+                .map(|i| open_share(&keys.params, i, &dks[usize::from(i) - 1], &pkg).unwrap())
+                .collect();
+            for (field, &vote) in votes.iter().enumerate() {
+                let pts: Vec<(u8, Fp)> = (1..=theta)
+                    .map(|i| (i, opened[usize::from(i) - 1][field]))
+                    .collect();
+                assert_eq!(
+                    wardens_crypto::reconstruct(&pts).unwrap().value(),
+                    vote,
+                    "nu {nu} nf {nf} field {field}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn open_is_bound_to_the_warden_index_and_the_nonce() {
+    let mut f = fixture(3, 2, 2, 2, 1, 61);
+    let vid = voter_id(f.voters[0].public_key().as_bytes());
+    let mut bytes = build_package(&f.verified, &vid, &[4, 9], &mut f.rng).unwrap();
+    let dk1 = KemDecapsKey::from_seed(&f.seeds[0]);
+    // Warden 1's slot copied into slot 2: K_1 decapsulates, but index 2 changes mask and h.
+    let layout = PackageLayout::new(&f.params);
+    for range in [
+        PackageLayout::e_range,
+        PackageLayout::ct_range,
+        PackageLayout::h_range,
+    ] {
+        let (r1, r2) = (range(&layout, 1).unwrap(), range(&layout, 2).unwrap());
+        bytes.copy_within(r1, r2.start);
+    }
+    let pkg = parse_package(&f.params, &bytes).unwrap();
+    assert!(open_share(&f.params, 1, &dk1, &pkg).is_ok());
+    assert_eq!(
+        open_share(&f.params, 2, &dk1, &pkg).unwrap_err(),
+        OpenError::BadTransport
+    );
+    let mut other_nonce = bytes.clone();
+    other_nonce[65] ^= 1;
+    let pkg = parse_package(&f.params, &other_nonce).unwrap();
+    for i in 1..=3u8 {
+        let dk = KemDecapsKey::from_seed(&f.seeds[usize::from(i) - 1]);
+        assert_eq!(
+            open_share(&f.params, i, &dk, &pkg).unwrap_err(),
+            OpenError::BadTransport
+        );
+    }
+}
+
+#[test]
 fn parse_rejects_malformed_packages() {
     let mut f = fixture(3, 2, 2, 2, 1, 11);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
@@ -55,9 +120,15 @@ fn parse_rejects_malformed_packages() {
         parse_package(&f.params, &long),
         Err(PackageError::Length { .. })
     ));
-    let mut v = bytes.clone();
-    v[0] = 2;
-    assert_eq!(parse_package(&f.params, &v), Err(PackageError::Version(2)));
+    assert_eq!(bytes[0], PACKAGE_VERSION);
+    for version in [1u8, 3] {
+        let mut v = bytes.clone();
+        v[0] = version;
+        assert_eq!(
+            parse_package(&f.params, &v),
+            Err(PackageError::Version(version))
+        );
+    }
     let mut e = bytes.clone();
     e[1] ^= 1;
     assert_eq!(
@@ -226,24 +297,11 @@ fn witness_build_is_byte_identical_and_reproduces_the_package() {
             .iter()
             .map(|c| wardens_crypto::eval_poly(c, Fp::from(index)))
             .collect();
-        let mask = wardens_crypto::mask_stream(
-            &w.keys[i],
-            &f.params.election_id,
-            &vid,
-            &w.nonce,
-            index,
-            2,
-        );
+        let ctx = wardens_crypto::ballot_ctx(&f.params.election_id, &vid, &w.nonce);
+        let mask = wardens_crypto::mask_stream(&w.keys[i], &ctx, index, 2);
         let e: Vec<Fp> = s_i.iter().zip(mask.iter()).map(|(s, m)| *s + *m).collect();
         assert_eq!(e, pkg.e[i * 2..i * 2 + 2]);
-        let h = share_commit(
-            &f.params.election_id,
-            &vid,
-            &w.nonce,
-            index,
-            &s_i,
-            &w.keys[i],
-        );
+        let h = share_commit(&ctx, index, &s_i, &w.keys[i]);
         assert_eq!(h, pkg.h[i]);
         let dk = KemDecapsKey::from_seed(&f.seeds[i]);
         let opened = open_share(&f.params, index, &dk, &pkg).unwrap();

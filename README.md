@@ -65,6 +65,19 @@ The real system is the same thing with bigger numbers:
   derive a one-time mask and adds the mask to the share. The ν masked shares of one ballot, with
   the data each warden needs to remove its mask, form one *package*.
 
+Concretely, a voter and a warden share a 32-byte key `K_i` (from the ML-KEM-768 encapsulation) and
+a ballot context `ctx = H("ballot-ctx", eid || voter_id || nonce)`, a 32-byte Blake3 hash. The
+mask of field `f` comes from `SHAKE256(tag_mask || K_i || ctx)`: bytes `16f..16f+16` of the output,
+read as a little-endian number and reduced modulo the prime. The commitment that lets a warden check
+its opened shares is the first 32 bytes of `SHAKE256(tag_commit || K_i || ctx || s_0 || ... ||
+s_{nf-1})`, with each share as 8 little-endian bytes. The two tags (`0x76 0x01 kind i`, kind 2 for
+masks and 3 for commitments, `i` the warden index) keep the two uses apart. The only input length
+shared with ML-DSA or ML-KEM hashing is 172 bytes, a commitment at nf = 13, and a collision there
+would need a Blake3 preimage for `ctx`.
+
+Packages carry version 2. A warden or the hub rejects a version 1 package outright; there is no
+migration, because the mask and commitment formats changed.
+
 ### The parties
 
 - The organizer creates the election and may close it early.
@@ -321,7 +334,7 @@ For the second, use `--nu 8 --theta 5 --q 6` and a different `--work-dir` and `-
 
 | Crate | Role |
 |---|---|
-| `wardens-crypto` | Goldilocks field, Shamir, ML-KEM-768, Blake3 hashing and mask XOF, SLH-DSA (wardens) and ML-DSA (voters, organizer) wrappers. No IO. |
+| `wardens-crypto` | Goldilocks field, Shamir, ML-KEM-768, SHAKE256 mask stream and share commitments, Blake3 hashing, SLH-DSA (wardens) and ML-DSA (voters, organizer) wrappers. No IO. |
 | `wardens-protocol` | Canonical encodings, params, key ceremony, ballot packages, batches and custody certificates, selection, tally, wire types. No IO. |
 | `wardens-hub` | HTTP API, warden WebSocket sessions, sqlite batch log, election state machine, scheduler. Binary `wardens-hub`. |
 | `wardens-node` | Warden daemon: session, sqlite store, seed files, ceremony, custody, catch-up, tally, secret destruction. Binary `warden`. |
@@ -381,8 +394,8 @@ besides the simulator.
 `csp` is a credential service provider. It checks that a person may vote and hands out a
 credential. It is a library, not a service: you wrap it in your own HTTP layer.
 
-A credential is an ML-DSA-65 signature over `BLAKE3(eid, voter_id, weight)` with the
-`csp-credential` tag. It is 3,381 bytes. The weight is in `1..=2^32-1`. A verifier checks it with a
+A credential is an ML-DSA-65 signature over `eid || voter_id || weight` (the weight as 8
+little-endian bytes), with the `csp-credential` tag. It is 3,381 bytes. The weight is in `1..=2^32-1`. A verifier checks it with a
 locally configured CSP public key and the `eid` and `voter_id` it expects. No blind signatures are
 needed, because ballots are already hidden.
 
@@ -448,7 +461,7 @@ impl Condition for Token {
 ```
 
 Test vectors for other-language verifiers and the future STARK are in
-`crates/csp/tests/vectors/credential_v1.json`.
+`crates/csp/tests/vectors/credential_v2.json`.
 
 ## Trust model and limits
 
@@ -479,7 +492,7 @@ logged packages), which catches a large out-of-range value but not a small one.
 ### Privacy
 
 Fewer than θ wardens, together with the hub and all public data, learn only the per-field tally of
-the counted set, assuming ML-KEM-768 is IND-CCA and Blake3 behaves as a PRF. For the counted
+the counted set, assuming ML-KEM-768 is IND-CCA and SHAKE256 keyed with the 32-byte `K_i` behaves as a PRF. For the counted
 ballots this is the paper's Thm. 1 (machine-checked for uniform masks). Superseded and excluded
 ballots are outside that theorem's statement: they enter no sum, so they are hidden by Lemma 2 and
 the mask alone; this extension is argued, not machine-checked.

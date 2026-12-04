@@ -26,8 +26,8 @@ pub use condition::{
     VoterId,
 };
 pub use credential::{
-    CREDENTIAL_LEN, CREDENTIAL_TAG, Credential, CspPublicKey, CspSigningKey, DecodeError,
-    IDENTITY_TAG, VerifyError, credential_digest,
+    CREDENTIAL_LEN, CREDENTIAL_TAG, CREDENTIAL_TUPLE_LEN, Credential, CspPublicKey, CspSigningKey,
+    DecodeError, IDENTITY_TAG, VerifyError, credential_tuple,
 };
 pub use email::{CapturingSender, EmailOtp, EmailSender, OtpConfig};
 pub use issuer::{IssuanceStore, IssueError, Issuer, MemoryStore, StoreError};

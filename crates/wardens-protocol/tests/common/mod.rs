@@ -8,19 +8,20 @@ use wardens_crypto::{KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::params::{
-    ElectionParams, TrustedWardens, census_root, compute_election_id, voter_id, warden_id,
+    ElectionParams, FLAG_ALLOW_THETA_ONE, TrustedWardens, census_root, compute_election_id,
+    voter_id, warden_id,
 };
 
 pub fn rng(seed: u64) -> ChaCha20Rng {
     ChaCha20Rng::seed_from_u64(seed)
 }
 
-/// Eight warden identities, generated once per test binary.
+/// Sixteen warden identities (`MAX_NU`), generated once per test binary.
 pub fn warden_key_bytes() -> &'static Vec<Vec<u8>> {
     static KEYS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let mut r = rng(0xA11CE);
-        (0..8)
+        (0..16)
             .map(|_| WardenSigningKey::generate(&mut r).to_bytes().to_vec())
             .collect()
     })
@@ -31,7 +32,7 @@ pub fn warden_sk(i: usize) -> WardenSigningKey {
 }
 
 pub fn trusted_all() -> TrustedWardens {
-    TrustedWardens::from_public_keys((0..8).map(|i| warden_sk(i).public_key())).unwrap()
+    TrustedWardens::from_public_keys((0..16).map(|i| warden_sk(i).public_key())).unwrap()
 }
 
 pub struct Fixture {
@@ -68,7 +69,7 @@ pub fn base_params(
         max_value: 10,
         start: 1_000,
         end: 2_000,
-        flags: 0,
+        flags: if theta == 1 { FLAG_ALLOW_THETA_ONE } else { 0 },
         organizer_pk,
         census_root: census_root(census).unwrap(),
         census_size: census.len() as u32,
