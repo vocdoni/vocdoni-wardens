@@ -1,1 +1,203 @@
-//! T_keccak: Keccak permutation table.
+//! T_keccak (STATEMENT.md §KECCAK): the upstream `KeccakAir`, unmodified, one permutation per 24
+//! rows. On the final round row of each used permutation (`kexp`) it sends the 25 input and 25
+//! output lanes on `keccak`, tagged with the permutation index `kperm` the verifier fixes.
+
+use p3_air::{Air, BaseAir, WindowAccess};
+use p3_field::{Field, PrimeCharacteristicRing};
+use p3_keccak_air::{
+    KeccakAir, KeccakCols, NUM_KECCAK_COLS, NUM_ROUNDS, U64_LIMBS, generate_trace_rows,
+};
+use p3_lookup::{Count, InteractionBuilder};
+use p3_matrix::dense::RowMajorMatrix;
+use p3_uni_stark::SubAirBuilder;
+
+use crate::blind::RING_MAIN;
+use crate::bus::{KECCAK_BUS, TAG_KECCAK};
+use crate::config::Val;
+use crate::groups;
+use crate::tables::sponge::SpongeError;
+
+pub const KEC_AIR: &str = "KEC-AIR";
+pub const KEC_SEND: &str = "KEC-SEND";
+
+pub const KECCAK_HEIGHT: usize = 256;
+pub const KECCAK_WIDTH: usize = NUM_KECCAK_COLS;
+/// Own preprocessed columns: `kperm`, `kexp`.
+pub const KECCAK_PRE_WIDTH: usize = 2;
+/// Whole permutations that fit the table.
+pub const MAX_PERMS: usize = KECCAK_HEIGHT / NUM_ROUNDS;
+
+/// The permutation table of one statement; `perms` permutations are exported.
+#[derive(Clone, Debug)]
+pub struct KeccakTable {
+    perms: usize,
+}
+
+impl KeccakTable {
+    pub fn new(perms: usize) -> Result<Self, SpongeError> {
+        if perms == 0 || perms > MAX_PERMS {
+            return Err(SpongeError::Perms);
+        }
+        Ok(Self { perms })
+    }
+
+    pub fn perms(&self) -> usize {
+        self.perms
+    }
+
+    /// `kperm = r / 24`; `kexp` on the final round row of every exported permutation.
+    pub(crate) fn preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {
+        let values = (0..KECCAK_HEIGHT)
+            .flat_map(|r| {
+                let p = r / NUM_ROUNDS;
+                let last = r % NUM_ROUNDS == NUM_ROUNDS - 1;
+                [F::from_usize(p), F::from_bool(last && p < self.perms)]
+            })
+            .collect();
+        RowMajorMatrix::new(values, KECCAK_PRE_WIDTH)
+    }
+
+    pub(crate) fn main_next_row_columns() -> Vec<usize> {
+        <KeccakAir as BaseAir<Val>>::main_next_row_columns(&KeccakAir {})
+    }
+
+    pub(crate) fn max_constraint_degree() -> Option<usize> {
+        <KeccakAir as BaseAir<Val>>::max_constraint_degree(&KeccakAir {})
+    }
+
+    pub(crate) fn eval<AB: InteractionBuilder>(&self, b: &mut AB) {
+        if groups::on(KEC_AIR) {
+            let mut sub = SubAirBuilder::<AB, KeccakAir, AB::Var>::new(b, 0..NUM_KECCAK_COLS);
+            KeccakAir {}.eval(&mut sub);
+        }
+        if !groups::on(KEC_SEND) {
+            return;
+        }
+        let local: Vec<AB::Var> = b.main().current_slice().to_vec();
+        let pre: Vec<AB::Var> = b.preprocessed().current_slice().to_vec();
+        let (Some(cols), Some(&kperm), Some(&kexp)) =
+            (local.get(..NUM_KECCAK_COLS), pre.first(), pre.get(1))
+        else {
+            // Unreachable: every builder sizes the window from `width()`. Fail closed anyway.
+            b.assert_zero(AB::Expr::ONE);
+            return;
+        };
+        let cols: &KeccakCols<AB::Var> = core::borrow::Borrow::borrow(cols);
+        for y in 0..5 {
+            for x in 0..5 {
+                let lane = (x + 5 * y) as u32;
+                let tag = |io: u32| {
+                    AB::Expr::from_u32(TAG_KECCAK + 2 * lane + io)
+                        + kperm.into() * AB::Expr::from_u32(64)
+                };
+                let input = cols.preimage[y][x].map(Into::into);
+                let output: [AB::Expr; U64_LIMBS] =
+                    core::array::from_fn(|l| cols.a_prime_prime_prime(y, x, l).into());
+                for (io, limbs) in [(0, input), (1, output)] {
+                    let fields = core::iter::once(tag(io)).chain(limbs);
+                    b.push_interaction(KECCAK_BUS, fields, Count::bounded(kexp.into(), 1));
+                }
+            }
+        }
+    }
+}
+
+/// Full-width trace of `Table::Keccak` (zero ring columns) for exactly `t.perms()` inputs.
+pub fn keccak_trace(
+    t: &KeccakTable,
+    inputs: &[[u64; 25]],
+) -> Result<RowMajorMatrix<Val>, SpongeError> {
+    if inputs.len() != t.perms {
+        return Err(SpongeError::Inputs);
+    }
+    Ok(fill_keccak(inputs))
+}
+
+/// Rows of `inputs` (at most `MAX_PERMS`), then all-zero permutations; no shape check.
+pub(crate) fn fill_keccak(inputs: &[[u64; 25]]) -> RowMajorMatrix<Val> {
+    let mut padded = inputs.to_vec();
+    padded.resize(MAX_PERMS.max(inputs.len()), [0; 25]);
+    let mut inner = generate_trace_rows::<Val>(padded, 0);
+    let width = KECCAK_WIDTH + RING_MAIN;
+    let mut t = RowMajorMatrix::new(Val::zero_vec(KECCAK_HEIGHT * width), width);
+    for (dst, src) in
+        (t.values.chunks_exact_mut(width)).zip(inner.values.as_chunks::<KECCAK_WIDTH>().0)
+    {
+        dst[..KECCAK_WIDTH].copy_from_slice(src);
+    }
+    inner.values.fill(Val::ZERO);
+    core::hint::black_box(&inner.values);
+    t
+}
+
+#[cfg(test)]
+mod tests {
+    use p3_air::symbolic::AirLayout;
+    use p3_lookup::InteractionSymbolicBuilder;
+
+    use super::*;
+    use crate::config::Challenge;
+    use crate::tables::Table;
+    use crate::tables::sponge::testkit::{Case, assert_bus_caught, assert_caught_by, honest};
+    use crate::tables::sponge::{PERMS_L0, PERMS_L1, SPG_KIN, SPG_KOUT};
+
+    #[test]
+    fn shape_and_lookup_columns() {
+        assert_eq!(KeccakTable::new(0).err(), Some(SpongeError::Perms));
+        assert_eq!(
+            KeccakTable::new(MAX_PERMS + 1).err(),
+            Some(SpongeError::Perms)
+        );
+        let t = KeccakTable::new(PERMS_L1).unwrap();
+        assert_eq!(
+            keccak_trace(&t, &[[0; 25]; 9]).err(),
+            Some(SpongeError::Inputs)
+        );
+        for perms in [PERMS_L1, PERMS_L0] {
+            let t = Table::Keccak(KeccakTable::new(perms).unwrap());
+            let sym = InteractionSymbolicBuilder::<Val, Challenge>::from_air(
+                &t,
+                AirLayout::from_air::<Val>(&t),
+            );
+            let max = (sym.base_constraints().iter())
+                .map(|c| c.degree_multiple())
+                .max();
+            assert_eq!(max, Some(3));
+            // 50 sends and the ring pair: 52 fraction columns and one accumulator, i.e. 53
+            // extension columns (106 base columns) of LogUp aux trace.
+            assert_eq!(sym.global_interactions().len(), 52);
+        }
+    }
+
+    #[test]
+    fn exported_rows_are_final_rounds_of_used_permutations() {
+        let pre = KeccakTable::new(PERMS_L1).unwrap().preprocessed::<Val>();
+        let kexp: Vec<usize> = (0..KECCAK_HEIGHT)
+            .filter(|&r| pre.values[r * KECCAK_PRE_WIDTH + 1] == Val::ONE)
+            .collect();
+        let want: Vec<usize> = (0..PERMS_L1).map(|p| 24 * p + 23).collect();
+        assert_eq!(kexp, want);
+    }
+
+    /// One output bit forged in T_keccak and in T_sponge alike: the bus balances, so only the
+    /// upstream permutation constraints see it.
+    #[test]
+    fn neg_kec_air_forged_output() {
+        let mut c: Case = honest();
+        let (p, lane) = (PERMS_L1 - 1, 24);
+        c.flip_keccak_output_bit(p, lane);
+        c.flip_out_bit(lane, p, 0);
+        assert_caught_by(KEC_AIR, &c);
+    }
+
+    /// T_keccak proves two permutations in swapped order: its tags come from the verifier's
+    /// `kperm`, so the sponge's inputs and outputs no longer match.
+    #[test]
+    fn neg_kec_send_perms_swapped() {
+        let mut c: Case = honest();
+        let mut swapped = c.inputs.clone();
+        swapped.swap(3, 4);
+        c.keccak = fill_keccak(&swapped);
+        assert_bus_caught(&[KEC_SEND, SPG_KIN, SPG_KOUT], &c);
+    }
+}

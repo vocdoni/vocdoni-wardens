@@ -18,7 +18,9 @@ use crate::config::Val;
 use crate::statement::Statement;
 use crate::tables::ballot::ballot_trace;
 use crate::tables::blake3::blake3_trace;
+use crate::tables::keccak::keccak_trace;
 use crate::tables::poly::poly_trace;
+use crate::tables::sponge::{SpongeError, sponge_trace};
 use crate::tables::tmss::{TmssError, TmssWitness, tmss_schedule, tmss_trace};
 use crate::tables::{Table, fill_ring};
 
@@ -41,6 +43,8 @@ pub enum WitnessError {
     UnsupportedTable,
     #[error("statement needs the credential's ml-dsa witness")]
     Credential,
+    #[error("table: {0}")]
+    Sponge(SpongeError),
 }
 
 /// The secret inputs of one ballot proof, checked against its package.
@@ -50,7 +54,7 @@ pub struct BallotWitness {
     tmss: TmssWitness,
     /// The compressions T_tmss proves, in row order.
     sched: Vec<Scheduled>,
-    /// The credential's ML-DSA witness, for T_poly.
+    /// The credential's ML-DSA witness, for T_poly, T_keccak and T_sponge.
     mldsa: Option<Box<MldsaWitness>>,
 }
 
@@ -113,6 +117,10 @@ impl BallotWitness {
     /// Full-width traces of every table of `st`, ring filled from `rho`.
     pub fn traces(&self, st: &Statement, rho: &RingValues) -> Result<Traces, WitnessError> {
         let sched = &self.sched;
+        let mldsa = self.mldsa.as_deref();
+        let inputs = |perms: usize| {
+            (mldsa.and_then(|m| m.keccak_inputs.get(..perms))).ok_or(WitnessError::Credential)
+        };
         let mut traces = Traces(Vec::with_capacity(st.tables.len()));
         for table in &st.tables {
             let t = match table {
@@ -121,11 +129,15 @@ impl BallotWitness {
                 }
                 Table::Tmss(a) => tmss_trace(a, sched, &self.tmss).map_err(WitnessError::Table)?,
                 Table::Blake3(b) => blake3_trace(b, sched).map_err(WitnessError::Table)?,
-                Table::Poly(a) => {
-                    poly_trace(a, self.mldsa.as_deref().ok_or(WitnessError::Credential)?)
+                Table::Keccak(t) => {
+                    keccak_trace(t, inputs(t.perms())?).map_err(WitnessError::Sponge)?
                 }
+                Table::Sponge(a) => {
+                    sponge_trace(a, inputs(a.perms())?).map_err(WitnessError::Sponge)?
+                }
+                Table::Poly(a) => poly_trace(a, mldsa.ok_or(WitnessError::Credential)?),
                 // Public-data tables: only the ring columns are witness.
-                Table::PubC(_) | Table::PubW1(_) => {
+                Table::PubC(_) | Table::PubW1(_) | Table::PubCt(_) => {
                     RowMajorMatrix::new(Val::zero_vec(table.height() * RING_MAIN), RING_MAIN)
                 }
                 #[cfg(test)]

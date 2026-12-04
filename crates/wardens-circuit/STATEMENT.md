@@ -36,6 +36,13 @@ verifier never reads a preprocessed commitment from a proof. L2 verification, in
 At L2 only step 2 ties the signature to `voter_id` and to the public weight; the STARK proves the
 lattice relation for that `c` and `w1` and that the ballot's weight is the public one.
 
+L1 verification, in order: decode the proof and `c_tilde`; `c = SampleInBall(c_tilde)` on the first
+squeeze block (more is rejected); PubC from `c`, PubCt from `c_tilde`, T_sponge's constants from
+`tr` of the trusted CSP key; the statement and its setup; public values without a weight;
+`stark::verify`. Nothing is checked natively: T_tmss digests `eid || voter_id || weight` with the
+ballot's private weight (§R-DIG), T_sponge derives `μ` from it and `c̃' = SHAKE256(μ || w1Encode(w1))`
+with `w1` from T_poly (§SPONGE), and `SPG-CT` binds `c̃'` to the public `c_tilde`.
+
 ## §R-BAL
 
 Table T_ballot (`tables/ballot.rs`), height 128. Every constraint is multiplied by the
@@ -201,11 +208,84 @@ of the commitment.
 
 ## §KECCAK
 
-TODO
+Table T_keccak (`tables/keccak.rs`), height 256: the upstream `p3-keccak-air` 0.8.0 `KeccakAir`
+under `SubAirBuilder` on its own columns, unmodified (24 rows per permutation, round flags fixed
+from row 0, every state bit Boolean, `preimage` carried through the 24 rows and equal to the first
+round's input). Trace: `generate_trace_rows` over the `P` permutation inputs (P = 8 at L1, 9 at L0),
+padded with all-zero permutations to 10 (240 rows, rounded to 256). The upstream `export` column
+is not used (always 0). Preprocessed: `kperm = ⌊r/24⌋`, `kexp` (1 on row `24p + 23` for `p < P`).
+
+| ID | Constraint |
+|---|---|
+| `KEC-AIR` | the upstream `KeccakAir` constraints on every row |
+| `KEC-SEND` | for each lane `ℓ = x + 5y`: send `(TAG_KECCAK + 64·kperm + 2ℓ, preimage[y][x][0..4])` and `(TAG_KECCAK + 64·kperm + 2ℓ + 1, a'''[y][x][0..4])` on `keccak` with count `kexp` |
+
+The 50 sends of one row and the ring pair give 52 LogUp fraction columns plus the accumulator
+(53 extension columns). `a'''` on the final round row is the permutation output; limbs are 16-bit
+(range-checked by the AIR's bit decompositions). The tag holds the permutation index, so the
+prover cannot reorder permutations.
 
 ## §SPONGE
 
-TODO
+Table T_sponge (`tables/sponge.rs`), height 256: the only table that knows SHAKE256. Row
+`r = P·ℓ + p` holds lane `ℓ < 25` of permutation `p < P`; rows `≥ 25P` are unused (all
+preprocessed zero). Main: `in[4]` (input limbs), `ob[64]` (output bits), `bb[64]` (block bits);
+`out_t = Σ_{k<16} ob[16t+k]·2^k`, `blk_t = Σ_{k<16} bb[16t+k]·2^k`, `byte_u = Σ_{k<8} ob[8u+k]·2^k`.
+Preprocessed (F1: transition selectors are stored on the row before): `used`, `fresh`,
+`chain_next`, `copy_next`, `fix[4]`, `cblk[4]`, `dsel[2]`, `dtag[2]`, `wsel`, `wtag0`, `tag_in`,
+`tag_out`, `sign_send`, `byte_send`, `btag0`, `ct_send`, `ctag`.
+
+| ID | Constraint |
+|---|---|
+| `SPG-BITS` | `ob`, `bb` Boolean |
+| `SPG-FIX` | `fix_t·(blk_t − cblk_t) = 0` |
+| `SPG-COPY` | `copy_next·(next.blk_t − out_t) = 0` |
+| `SPG-FRESH` | `fresh·(in_t − blk_t) = 0` |
+| `SPG-CHAIN` | `chain_next·(next.in_t − Σ_k (ob_{16t+k} + next.bb_{16t+k} − 2·ob_{16t+k}·next.bb_{16t+k})·2^k) = 0` |
+| `SPG-KIN` | receive `(tag_in, in_0..3)` on `keccak` with count `−used` |
+| `SPG-KOUT` | receive `(tag_out, out_0..3)` on `keccak` with count `−used` |
+| `SPG-DIG` | receive `(dtag_s, blk_{2s} + 2^16·blk_{2s+1})` on `digest` with count `−dsel_s`, `s ∈ {0, 1}` |
+| `SPG-W1` | receive `(wtag0 + t, blk_t)` on `w1` with count `−wsel`, `t < 4` |
+| `SPG-CT` | L1: send `(ctag, out_0..3)` on `ctilde` with count `ct_send` |
+| `SPG-SIGN` | L0: send `(TAG_SIGN, out_0..3)` on `sib_sign` with count `sign_send` |
+| `SPG-BYTES` | L0: send `(btag0 + u, byte_u)` on `sib_byte` with count `byte_send`, `u < 8` |
+| `PUB-CT` | PubCt (height 128, main = ring only): receive preprocessed `(TAG_CT + ℓ, c̃ limbs of lane ℓ)` on `ctilde` with count `−used` (rows `ℓ < 6`) |
+
+Schedule (normative, built by `sponge::schedule`; `tag_in = TAG_KECCAK + 64p + 2ℓ`,
+`tag_out = tag_in + 1` on every used row). Lanes `ℓ ≥ 17` (capacity) have block 0 (`fix`) in
+every permutation. Padding is SHAKE's `0x1F` after the message and `0x80` in byte 135.
+- `p = 0` (`fresh`; `μ = SHAKE256(tr || 0x00 0x00 || tag(33) || 0x00 || digest(32), 64)`, 132 bytes):
+  `ℓ 0..7` `cblk = tr`; `ℓ 8..11` constants (`00 00`, tag bytes 0..29); `ℓ 12` limbs 0, 1 constants
+  (tag bytes 30..32, `0x00`), limbs 2, 3 digest word 0 (`dsel_1`); `ℓ 13..15` digest words
+  `2ℓ − 25` (`dsel_0`) and `2ℓ − 24` (`dsel_1`); `ℓ 16` limbs 0, 1 digest word 7 (`dsel_0`),
+  limb 2 = `0x001F`, limb 3 = `0x8000`.
+- `p = 1` (`fresh`; first block of `SHAKE256(μ || w1Encode(w1))`, 832 bytes = 7 blocks):
+  `ℓ 0..7` `copy` of perm 0's output (μ); `ℓ 8..16` w1 lanes `0..8` (`wtag0 = TAG_W1 + 4Λ`).
+- `p = 2..6` (`chain`): `ℓ 0..16` w1 lane `Λ = 9 + 17(p − 2) + ℓ`.
+- `p = 7` (`chain`): `ℓ 0, 1` w1 lanes 94, 95; `ℓ 2` limb 0 = `0x001F`; `ℓ 16` limb 3 = `0x8000`;
+  other rate limbs 0. L1: rows `ℓ < 6` send `c̃' = out` lanes 0..5 on `ctilde` (`ctag = TAG_CT + ℓ`).
+- `p = 8` (L0, `fresh`; SampleInBall): `ℓ 0..5` `copy` of perm 7's output (`c̃'` is never a
+  witness); `ℓ 6` limb 0 = `0x001F`; `ℓ 16` limb 3 = `0x8000`. Row `ℓ = 0` sends the sign lane,
+  rows `ℓ 1..16` send squeeze bytes `8ℓ..8ℓ+7` (`btag0 = TAG_SIBB + 8ℓ`).
+
+Soundness.
+- Each used row has exactly one input rule (`fresh`, or `chain_next` on the row before) and each
+  block limb exactly one source (`fix`, `copy_next` on the row before, `dsel`, `wsel`); a unit test
+  checks both on the preprocessed columns, and that the schedule evaluated natively equals the nine
+  permutation inputs `mldsa_ref` records.
+- `SPG-KIN`/`SPG-KOUT` against `KEC-SEND` with unique tags: the sponge's `(in, out)` of every
+  `(p, ℓ)` are the input and output of T_keccak's permutation `p`, so `out = Keccak-f(in)`.
+- Fresh rows: `in = blk`, so the capacity starts at zero. Chain rows: `in = out_prev ⊕ blk` limb by
+  limb, with `ob`, `bb` Boolean (the XOR is exact on bits), and capacity blocks fixed to 0.
+- `SPG-DIG` receives the 8 words T_tmss sends (`DIG-SEND`, the BLAKE3 credential digest of
+  `eid || voter_id || weight` with the ballot's weight); a word is `< 2^32` on both sides.
+  `SPG-W1` receives the 384 limbs T_poly sends (`POLY-W1`, the w1Encode byte order, tags unique),
+  so the absorbed message is `μ || w1Encode(w1)` byte for byte.
+- `SPG-CT` + `PUB-CT`: `c̃'` equals the public `c_tilde`, from which the verifier builds PubC's `c`.
+  Together with T_poly this is ML-DSA-65 verification of the credential message for the ballot's
+  weight: a credential for another weight gives another digest, μ and `c̃'` (`neg_dig_send_other_weight_l1`).
+- Every constraint has degree ≤ 3 (`SPG-CHAIN` is 3); T_sponge opens all own columns on the next
+  row, T_keccak `KeccakAir`'s list (F1).
 
 ## §SIB
 
