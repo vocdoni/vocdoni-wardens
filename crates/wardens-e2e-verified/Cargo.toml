@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+dev-no-credential = ["circuit/dev-no-credential", "ballot/dev-no-credential"]
+
 [dev-dependencies]
 circuit.workspace = true
 ballot = { workspace = true, features = ["testing"] }

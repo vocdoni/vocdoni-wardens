@@ -2447,6 +2447,7 @@ dependencies = [
  "csp",
  "js-sys",
  "p3-blake3",
+ "rand 0.10.4",
  "wardens-protocol",
  "wasm-bindgen",
 ]

@@ -20,3 +20,7 @@ csp.workspace = true
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 p3-blake3 = { workspace = true, features = ["wasm32-simd"] }
+
+[dev-dependencies]
+ballot = { workspace = true, features = ["testing"] }
+rand.workspace = true
