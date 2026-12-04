@@ -11,6 +11,7 @@ ml-kem.workspace = true
 slh-dsa.workspace = true
 ml-dsa.workspace = true
 blake3.workspace = true
+shake.workspace = true
 zeroize.workspace = true
 subtle.workspace = true
 rand_core.workspace = true
