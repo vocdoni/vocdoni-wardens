@@ -2,7 +2,21 @@
 
 ## §Conventions
 
-TODO
+- Field: Goldilocks, `p = 2^64 − 2^32 + 1`; challenges are in its quadratic extension. Every equation is
+  over `F_p`. Where a section argues about integers, it names the range checks that make the field
+  equation exact.
+- Columns are main (witness, committed by the prover) or preprocessed (public, committed by prover and
+  verifier from the policy with the public config). AIR constants come from the policy or the CSP key.
+- `bits(x[0..m]) = Σ_k x_k·2^k`. A bit column is Boolean only where a group says so.
+- A word is the little-endian u32 of 4 consecutive bytes. A 64-bit Keccak lane travels as four 16-bit
+  limbs, little-endian.
+- `pv[i]` is public value `i` of the T_tmss instance (`ballot::public`); no other instance has any.
+- A transition constraint holds on every row but the last. A selector that gates a transition is stored
+  on the local row and named `*_next`; no constraint reads a preprocessed next row.
+- On a bus, a send has count `+c` and a receive `−c`; every count is a preprocessed 0/1 selector or the
+  constant 1. A bus balances when the sent and received tuples are equal as multisets.
+- Each row of an `ID` table is one constraint group with a kill switch (`circuit::groups`), which only
+  unit tests can turn off.
 
 ## §Levels
 
