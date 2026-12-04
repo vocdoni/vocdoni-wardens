@@ -776,8 +776,14 @@ mod tests {
         assert_caught_by(BAL_W, &a, fill_trace(&a, &[1, 2], 6));
     }
 
-    #[test]
-    fn neg_pack_t_not_weight_times_v() {
+    /// The cheat verifies once `group` is off: `group` alone rejects it (audit F14).
+    fn assert_killed_by(group: &'static str, air: &BallotAir, trace: RowMajorMatrix<Val>) {
+        let tuple = sent_tuple(air, &trace);
+        with_disabled(&[group], || run(air, trace, tuple)).unwrap();
+    }
+
+    /// `t_0 = weight·v_0 + 1`, with the lanes packed from it.
+    fn t_not_weight_times_v() -> (BallotAir, RowMajorMatrix<Val>) {
         let mut m = mode(2, 1, (0, 9), (0, 10));
         m.weighted = true;
         let a = air(m, 5);
@@ -785,15 +791,40 @@ mod tests {
         let r = row(&a, &mut trace);
         r[a.layout().t.start] += Val::ONE;
         derive(&a, r, Stage::Lanes);
-        assert_caught_by(PACK_T, &a, trace);
+        (a, trace)
+    }
+
+    #[test]
+    fn neg_pack_t_not_weight_times_v() {
+        let (a, trace) = t_not_weight_times_v();
+        let tuple = sent_tuple(&a, &trace);
+        assert_rejected(&a, &trace, &tuple, "OodEvaluationMismatch");
+    }
+
+    #[test]
+    fn kill_pack_t_not_weight_times_v_verifies() {
+        let (a, trace) = t_not_weight_times_v();
+        assert_killed_by(PACK_T, &a, trace);
+    }
+
+    fn lane_not_packing() -> (BallotAir, RowMajorMatrix<Val>) {
+        let a = air(mode(2, 1, (0, 9), (0, 10)), 1);
+        let mut trace = fill_trace(&a, &[1, 2], 1);
+        row(&a, &mut trace)[a.layout().lane.start] += Val::ONE;
+        (a, trace)
     }
 
     #[test]
     fn neg_pack_lane_not_packing() {
-        let a = air(mode(2, 1, (0, 9), (0, 10)), 1);
-        let mut trace = fill_trace(&a, &[1, 2], 1);
-        row(&a, &mut trace)[a.layout().lane.start] += Val::ONE;
-        assert_caught_by(PACK_LANE, &a, trace);
+        let (a, trace) = lane_not_packing();
+        let tuple = sent_tuple(&a, &trace);
+        assert_rejected(&a, &trace, &tuple, "OodEvaluationMismatch");
+    }
+
+    #[test]
+    fn kill_pack_lane_not_packing_verifies() {
+        let (a, trace) = lane_not_packing();
+        assert_killed_by(PACK_LANE, &a, trace);
     }
 
     #[test]
@@ -815,10 +846,18 @@ mod tests {
         let mut tuple = sent_tuple(&a, &trace);
         tuple[2] += 1;
         assert_rejected(&a, &trace, &tuple, "Lookup");
-        with_disabled(&[BUS_BALLOT], || run(&a, trace.clone(), tuple)).unwrap();
         let mut tuple = sent_tuple(&a, &trace);
         tuple[1] -= 1;
         assert_rejected(&a, &trace, &tuple, "Lookup");
+    }
+
+    #[test]
+    fn kill_bus_ballot_lane_differs_from_receiver_verifies() {
+        let a = air(mode(2, 1, (0, 9), (0, 10)), 3);
+        let trace = ballot_trace(&a, &[1, 2], 3).unwrap();
+        let mut tuple = sent_tuple(&a, &trace);
+        tuple[2] += 1;
+        with_disabled(&[BUS_BALLOT], || run(&a, trace, tuple)).unwrap();
     }
 
     /// AC9(b) on T_ballot: its published terminal hides the `ballot_out` sum with the ring on,
