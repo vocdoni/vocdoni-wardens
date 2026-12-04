@@ -192,11 +192,25 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         )));
     }
     tx.execute_batch(NODE_SCHEMA)?;
+    let mut migrated = None;
     if from_v0 {
+        let rows: i64 = tx.query_row("SELECT COUNT(*) FROM packages", [], |r| r.get(0))?;
+        tracing::info!(
+            packages = rows,
+            "migrating warden.db to schema version {NODE_SCHEMA_VERSION}; needs free disk of \
+             about twice the database and cannot be undone"
+        );
         tx.execute_batch(MIGRATE_V0_TO_V1)?;
+        migrated = Some(rows);
     }
     tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
     tx.commit()?;
+    if let Some(rows) = migrated {
+        tracing::info!(
+            packages = rows,
+            "warden.db migrated to schema version {NODE_SCHEMA_VERSION}"
+        );
+    }
     Ok(())
 }
 
