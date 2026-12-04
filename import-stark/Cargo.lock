@@ -441,6 +441,7 @@ dependencies = [
 [[package]]
 name = "csp"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
 dependencies = [
  "argon2",
  "rand_core 0.10.1",
@@ -2330,6 +2331,7 @@ dependencies = [
 [[package]]
 name = "wardens-crypto"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
 dependencies = [
  "blake3",
  "ml-dsa",
@@ -2346,6 +2348,7 @@ dependencies = [
 [[package]]
 name = "wardens-hub"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
 dependencies = [
  "anyhow",
  "axum",
@@ -2366,6 +2369,7 @@ dependencies = [
 [[package]]
 name = "wardens-node"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
 dependencies = [
  "anyhow",
  "clap",
@@ -2386,6 +2390,7 @@ dependencies = [
 [[package]]
 name = "wardens-protocol"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
 dependencies = [
  "postcard",
  "rand_core 0.10.1",
@@ -2399,6 +2404,7 @@ dependencies = [
 [[package]]
 name = "wardens-sdk"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
 dependencies = [
  "reqwest",
  "thiserror",

@@ -361,34 +361,42 @@ impl Cluster {
     }
 }
 
-/// Builds and proves `(voter, votes)` ballots on scoped threads, one per ballot, in input order,
-/// each with its build time. Package randomness comes from `seed`; proving salts and blinding
-/// from the OS.
+/// Builds and proves `(voter, votes)` ballots on scoped threads, at most one per available core
+/// at a time (bounds memory on small CI runners), in input order, each with its build time.
+/// Package randomness comes from `seed`; proving salts and blinding from the OS.
 pub fn build_ballots(
     e: &Election,
     ballots: &[(usize, Vec<u64>)],
     seed: u64,
 ) -> Vec<(BallotEnvelope, Duration)> {
+    let width = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let jobs: Vec<_> = ballots.iter().zip(seed..).collect();
     tokio::task::block_in_place(|| {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (ballots.iter().zip(seed..))
-                .map(|((i, votes), seed)| {
-                    s.spawn(move || {
-                        let v = &e.voters[*i];
-                        let mut rng = StdRng::seed_from_u64(seed);
-                        let t = Instant::now();
-                        let env =
-                            build_ballot(&e.circuit, &e.keys, &v.sk, votes, &v.cred, &mut rng)
-                                .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
-                        (env, t.elapsed())
+        let mut out = Vec::with_capacity(jobs.len());
+        for chunk in jobs.chunks(width) {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&((i, votes), seed)| {
+                        s.spawn(move || {
+                            let v = &e.voters[*i];
+                            let mut rng = StdRng::seed_from_u64(seed);
+                            let t = Instant::now();
+                            let env =
+                                build_ballot(&e.circuit, &e.keys, &v.sk, votes, &v.cred, &mut rng)
+                                    .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
+                            (env, t.elapsed())
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("prover thread"))
-                .collect()
-        })
+                    .collect();
+                out.extend(
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("prover thread")),
+                );
+            });
+        }
+        out
     })
 }
 

@@ -12,12 +12,12 @@ publish = false
 [workspace.dependencies]
 ballot = { path = "crates/ballot" }
 circuit = { path = "crates/circuit" }
-wardens-protocol = { path = "../vocdoni-wardens/crates/wardens-protocol" }
-wardens-crypto = { path = "../vocdoni-wardens/crates/wardens-crypto" }
-wardens-hub = { path = "../vocdoni-wardens/crates/wardens-hub" }
-wardens-node = { path = "../vocdoni-wardens/crates/wardens-node" }
-wardens-sdk = { path = "../vocdoni-wardens/crates/wardens-sdk" }
-csp = { path = "../vocdoni-wardens/crates/csp" }
+wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "de977b65742df5a3d20e89322a6c0cbdecf07c58" }
+wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "de977b65742df5a3d20e89322a6c0cbdecf07c58" }
+wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "de977b65742df5a3d20e89322a6c0cbdecf07c58" }
+wardens-node = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "de977b65742df5a3d20e89322a6c0cbdecf07c58" }
+wardens-sdk = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "de977b65742df5a3d20e89322a6c0cbdecf07c58" }
+csp = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "de977b65742df5a3d20e89322a6c0cbdecf07c58" }
 p3-air = "=0.8.0"
 p3-batch-stark = "=0.8.0"
 p3-blake3 = "=0.8.0"
