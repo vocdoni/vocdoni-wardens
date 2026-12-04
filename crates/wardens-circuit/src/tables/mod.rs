@@ -3,9 +3,9 @@
 //! `RING_PRE` preprocessed columns (`crate::blind`). No table is outside the ring.
 
 pub mod ballot;
-pub mod blake3;
 pub mod keccak;
 pub mod poly;
+#[cfg(test)]
 pub mod pubdata;
 pub mod sib;
 pub mod sponge;
@@ -23,21 +23,23 @@ use crate::config::Val;
 pub enum Table {
     Ballot(ballot::BallotAir),
     Tmss(tmss::TmssAir),
-    Blake3(blake3::Blake3Table),
     Keccak(keccak::KeccakTable),
     Sponge(sponge::SpongeAir),
     Sib(sib::SibAir),
     Poly(poly::PolyAir),
+    /// Test stand-in for the `c_coef` sender, playing the verifier.
+    #[cfg(test)]
     PubC(pubdata::PubCAir),
+    /// Test stand-in for the `w1` receiver, playing the verifier.
+    #[cfg(test)]
     PubW1(pubdata::PubW1Air),
-    PubCt(pubdata::PubCtAir),
     /// Test stand-in for the `ballot_out` receiver, playing the verifier (F11).
     #[cfg(test)]
     BallotSink(ballot::BallotSink),
-    /// Test stand-in for the `digest` receiver (T_sponge), playing the verifier.
+    /// Test stand-in for the `cred` receiver (T_sponge), playing the verifier.
     #[cfg(test)]
-    DigestSink(tmss::DigestSink),
-    /// Test stand-in for the `digest` and `w1` senders of T_sponge, playing the verifier.
+    CredSink(tmss::CredSink),
+    /// Test stand-in for the `cred` and `w1` senders of T_sponge, playing the verifier.
     #[cfg(test)]
     SpongeFeed(sponge::Feed),
     /// Test stand-in for T_sib's neighbours (sign lane, bytes, `c` receiver), playing the verifier.
@@ -51,14 +53,14 @@ impl Table {
         match self {
             Self::Ballot(a) => a.layout().width,
             Self::Tmss(a) => a.layout().width,
-            Self::Blake3(_) => blake3::BLAKE3_WIDTH,
             Self::Keccak(_) => keccak::KECCAK_WIDTH,
             Self::Sponge(_) => sponge::SPONGE_WIDTH,
             Self::Sib(_) => sib::SIB_WIDTH,
             Self::Poly(_) => poly::POLY_WIDTH,
-            Self::PubC(_) | Self::PubW1(_) | Self::PubCt(_) => 0,
             #[cfg(test)]
-            Self::BallotSink(_) | Self::DigestSink(_) | Self::SpongeFeed(_) | Self::SibFeed(_) => 0,
+            Self::PubC(_) | Self::PubW1(_) => 0,
+            #[cfg(test)]
+            Self::BallotSink(_) | Self::CredSink(_) | Self::SpongeFeed(_) | Self::SibFeed(_) => 0,
         }
     }
 
@@ -67,18 +69,18 @@ impl Table {
         match self {
             Self::Ballot(_) => ballot::BALLOT_PRE_WIDTH,
             Self::Tmss(a) => a.pre_layout().width,
-            Self::Blake3(_) => blake3::BLAKE3_PRE_WIDTH,
             Self::Keccak(_) => keccak::KECCAK_PRE_WIDTH,
             Self::Sponge(_) => sponge::SPONGE_PRE_WIDTH,
             Self::Sib(_) => sib::SIB_PRE_WIDTH,
             Self::Poly(_) => poly::POLY_PRE_WIDTH,
+            #[cfg(test)]
             Self::PubC(_) => pubdata::PUBC_PRE_WIDTH,
+            #[cfg(test)]
             Self::PubW1(_) => pubdata::PUBW1_PRE_WIDTH,
-            Self::PubCt(_) => pubdata::PUBCT_PRE_WIDTH,
             #[cfg(test)]
             Self::BallotSink(s) => s.preprocessed_width(),
             #[cfg(test)]
-            Self::DigestSink(_) => tmss::DigestSink::PRE_WIDTH,
+            Self::CredSink(_) => tmss::CredSink::PRE_WIDTH,
             #[cfg(test)]
             Self::SpongeFeed(_) => sponge::Feed::PRE_WIDTH,
             #[cfg(test)]
@@ -91,18 +93,18 @@ impl Table {
         match self {
             Self::Ballot(_) => ballot::BALLOT_HEIGHT,
             Self::Tmss(_) => tmss::TMSS_HEIGHT,
-            Self::Blake3(_) => blake3::BLAKE3_HEIGHT,
-            Self::Keccak(_) => keccak::KECCAK_HEIGHT,
+            Self::Keccak(t) => t.height(),
             Self::Sponge(_) => sponge::SPONGE_HEIGHT,
             Self::Sib(_) => sib::SIB_HEIGHT,
             Self::Poly(_) => poly::POLY_HEIGHT,
+            #[cfg(test)]
             Self::PubC(_) => pubdata::PUBC_HEIGHT,
+            #[cfg(test)]
             Self::PubW1(_) => pubdata::PUBW1_HEIGHT,
-            Self::PubCt(_) => pubdata::PUBCT_HEIGHT,
             #[cfg(test)]
             Self::BallotSink(_) => ballot::BALLOT_HEIGHT,
             #[cfg(test)]
-            Self::DigestSink(_) => tmss::TMSS_HEIGHT,
+            Self::CredSink(_) => tmss::TMSS_HEIGHT,
             #[cfg(test)]
             Self::SpongeFeed(_) => sponge::Feed::HEIGHT,
             #[cfg(test)]
@@ -114,18 +116,18 @@ impl Table {
         match self {
             Self::Ballot(_) => Some(ballot::ballot_preprocessed()),
             Self::Tmss(a) => Some(a.preprocessed()),
-            Self::Blake3(t) => Some(t.preprocessed()),
             Self::Keccak(t) => Some(t.preprocessed()),
             Self::Sponge(t) => Some(t.preprocessed()),
             Self::Sib(t) => Some(t.preprocessed()),
             Self::Poly(_) => Some(poly::poly_preprocessed()),
+            #[cfg(test)]
             Self::PubC(t) => Some(t.preprocessed()),
+            #[cfg(test)]
             Self::PubW1(t) => Some(t.preprocessed()),
-            Self::PubCt(t) => Some(t.preprocessed()),
             #[cfg(test)]
             Self::BallotSink(s) => Some(s.preprocessed()),
             #[cfg(test)]
-            Self::DigestSink(s) => Some(s.preprocessed()),
+            Self::CredSink(s) => Some(s.preprocessed()),
             #[cfg(test)]
             Self::SpongeFeed(s) => Some(s.preprocessed()),
             #[cfg(test)]
@@ -153,9 +155,6 @@ impl<F: Field> BaseAir<F> for Table {
 
     fn max_constraint_degree(&self) -> Option<usize> {
         match self {
-            Self::Blake3(_) => <p3_blake3_air::Blake3Air as BaseAir<F>>::max_constraint_degree(
-                &p3_blake3_air::Blake3Air {},
-            ),
             Self::Keccak(_) => keccak::KeccakTable::max_constraint_degree(),
             _ => None,
         }
@@ -194,18 +193,18 @@ where
         match self {
             Self::Ballot(a) => a.eval(builder),
             Self::Tmss(a) => a.eval(builder),
-            Self::Blake3(t) => t.eval(builder),
             Self::Keccak(t) => t.eval(builder),
             Self::Sponge(t) => t.eval(builder),
             Self::Sib(t) => t.eval(builder),
             Self::Poly(a) => a.eval(builder),
+            #[cfg(test)]
             Self::PubC(t) => t.eval(builder),
+            #[cfg(test)]
             Self::PubW1(t) => t.eval(builder),
-            Self::PubCt(t) => t.eval(builder),
             #[cfg(test)]
             Self::BallotSink(s) => s.eval(builder),
             #[cfg(test)]
-            Self::DigestSink(s) => s.eval(builder),
+            Self::CredSink(s) => s.eval(builder),
             #[cfg(test)]
             Self::SpongeFeed(s) => s.eval(builder),
             #[cfg(test)]

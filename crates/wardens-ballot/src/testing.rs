@@ -32,7 +32,7 @@ pub struct Fixture {
     pub organizer: UserSigningKey,
 }
 
-type Key = (u8, u8, BallotMode, u64, usize, Level, u64);
+type Key = (u8, u8, BallotMode, u64, usize, u64);
 
 /// One fixture per argument tuple, built once per test binary and shared.
 pub fn fixture(
@@ -41,18 +41,17 @@ pub fn fixture(
     mode: BallotMode,
     max_weight: u64,
     n_voters: usize,
-    level: Level,
     seed: u64,
 ) -> Arc<Fixture> {
     static CACHE: OnceLock<Mutex<HashMap<Key, Arc<Fixture>>>> = OnceLock::new();
-    let key = (nu, theta, mode, max_weight, n_voters, level, seed);
+    let key = (nu, theta, mode, max_weight, n_voters, seed);
     let mut cache = CACHE
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     cache
         .entry(key)
-        .or_insert_with(|| Arc::new(build(nu, theta, mode, max_weight, n_voters, level, seed)))
+        .or_insert_with(|| Arc::new(build(nu, theta, mode, max_weight, n_voters, seed)))
         .clone()
 }
 
@@ -62,7 +61,6 @@ fn build(
     mode: BallotMode,
     max_weight: u64,
     n_voters: usize,
-    level: Level,
     seed: u64,
 ) -> Fixture {
     let mut rng = StdRng::seed_from_u64(seed);
@@ -121,7 +119,7 @@ fn build(
     let mut csp_seed = [0u8; 32];
     rand::Rng::fill_bytes(&mut rng, &mut csp_seed);
     let csp = Issuer::new(CspSigningKey::from_seed(&csp_seed), MemoryStore::new());
-    let policy = StarkElectionParams::new(params, csp.public_key(), mode, max_weight, level)
+    let policy = StarkElectionParams::new(params, csp.public_key(), mode, max_weight, Level::L0)
         .expect("fixture policy");
     Fixture {
         policy,
@@ -188,7 +186,8 @@ mod tests {
     use super::*;
     use crate::mode::check_ballot;
     use crate::public::{
-        PV_E, PV_EID, PV_NONCE, PV_VOTER_ID, num_public_values, public_values, pv_h, words_le,
+        PV_CTX, PV_E, PV_EID, PV_NONCE, PV_VOTER_ID, num_public_values, public_values, pv_h,
+        words_le,
     };
     use crate::witness::{decode_witness, encode_witness};
 
@@ -208,7 +207,7 @@ mod tests {
     }
 
     fn fx() -> Arc<Fixture> {
-        fixture(5, 3, mode(), 1 << 20, 4, Level::L2, 1)
+        fixture(5, 3, mode(), 1 << 20, 4, 1)
     }
 
     #[test]
@@ -269,38 +268,28 @@ mod tests {
         let f = fx();
         let mut rng = StdRng::seed_from_u64(10);
         let (_, pkg, _) = f.ballot(1, &[1, 2, 3, 4], 2, &mut rng);
-        let pv = public_values(&f.policy, &pkg, Some(2)).unwrap();
-        assert_eq!(pv.len(), num_public_values(5, 2, Level::L2));
-        assert_eq!(pv.len(), 8 + 96 + 10 + 40 + 1);
+        let pv = public_values(&f.policy, &pkg).unwrap();
+        assert_eq!(pv.len(), num_public_values(5, 2));
+        assert_eq!(pv.len(), 8 + 96 + 8 + 10 + 40);
+        assert_eq!(pv_h(5, 2), 122);
+        let ctx = wardens_crypto::ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
+        assert_eq!(pv[PV_CTX..PV_CTX + 8], words_le(&ctx));
+        assert_eq!(PV_CTX + 8, PV_E);
         assert_eq!(pv[..8], words_le(&f.policy.digest()));
         assert_eq!(pv[PV_EID], u64::from(pkg.election_id[0]));
         assert_eq!(pv[PV_VOTER_ID + 31], u64::from(pkg.voter_id[31]));
         assert_eq!(pv[PV_NONCE], u64::from(pkg.nonce[0]));
         assert_eq!(pv[PV_E + 3], pkg.e[3].value());
         assert_eq!(pv[pv_h(5, 2) + 8 * 4..pv_h(5, 2) + 40], words_le(&pkg.h[4]));
-        assert_eq!(pv[pv.len() - 1], 2);
         use crate::public::LayoutError as E;
-        assert_eq!(public_values(&f.policy, &pkg, None), Err(E::Weight));
-        assert_eq!(public_values(&f.policy, &pkg, Some(0)), Err(E::Weight));
-        assert_eq!(
-            public_values(&f.policy, &pkg, Some((1 << 20) + 1)),
-            Err(E::Weight)
-        );
-        let mut l0 = f.policy.clone();
-        l0.level = Level::L0;
-        assert_eq!(public_values(&l0, &pkg, Some(2)), Err(E::Weight));
-        assert_eq!(public_values(&l0, &pkg, None).unwrap().len(), 154);
         let mut other = pkg.clone();
         other.election_id[0] ^= 1;
-        assert_eq!(
-            public_values(&f.policy, &other, Some(2)),
-            Err(E::WrongElection)
-        );
+        assert_eq!(public_values(&f.policy, &other), Err(E::WrongElection));
         let mut short = pkg.clone();
         short.e.pop();
-        assert_eq!(public_values(&f.policy, &short, Some(2)), Err(E::ECount));
+        assert_eq!(public_values(&f.policy, &short), Err(E::ECount));
         let mut few = pkg;
         few.h.pop();
-        assert_eq!(public_values(&f.policy, &few, Some(2)), Err(E::HCount));
+        assert_eq!(public_values(&f.policy, &few), Err(E::HCount));
     }
 }

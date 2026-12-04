@@ -451,7 +451,7 @@ mod tests {
     use crate::config::{Challenge, ProverConfig, PublicConfig};
     use crate::groups::with_disabled;
     use crate::stark::{StarkError, prove, setup, verify};
-    use crate::tables::pubdata::{PUB_C, PUB_W1, PubCAir, PubW1Air, W1_LIMBS};
+    use crate::tables::pubdata::{PubCAir, PubW1Air, W1_LIMBS};
     use crate::tables::{Table, fill_ring};
 
     fn csp_key(seed: u8) -> (UserSigningKey, Arc<CspVk>) {
@@ -460,11 +460,12 @@ mod tests {
         (sk, Arc::new(vk))
     }
 
-    /// The witness of a real CSP signature over `digest`.
-    fn signed(sk: &UserSigningKey, vk: &CspVk, digest: [u8; 32]) -> Box<MldsaWitness> {
-        let mut rng = StdRng::seed_from_u64(u64::from(digest[0]));
-        let sig = sk.sign(csp::CREDENTIAL_TAG, &digest, &mut rng).unwrap();
-        Box::new(verify_with_witness(vk, &credential_message(&digest), &sig).unwrap())
+    /// The witness of a real CSP credential over `(eid, eid, 1)`.
+    fn signed(sk: &UserSigningKey, vk: &CspVk, eid: [u8; 32]) -> Box<MldsaWitness> {
+        let mut rng = StdRng::seed_from_u64(u64::from(eid[0]));
+        let tuple = csp::credential_tuple(&eid, &eid, 1);
+        let sig = sk.sign(csp::CREDENTIAL_TAG, &tuple, &mut rng).unwrap();
+        Box::new(verify_with_witness(vk, &credential_message(&eid, &eid, 1), &sig).unwrap())
     }
 
     /// Key 1 and the values of one of its signatures, shared.
@@ -920,7 +921,7 @@ mod tests {
         // The limb sent on row m = 4 (group 1) is off by one; PubW1 receives what is sent.
         *cell(&mut t, 4, at(3, W)) += Val::ONE;
         assert_constraint_fails(air, &t);
-        assert_killed_by(&[POLY_W1, PUB_W1], air, t);
+        assert_killed_by(&[POLY_W1], air, t);
     }
 
     #[test]
@@ -945,7 +946,7 @@ mod tests {
         let m = c.iter().position(|&x| x != 0).unwrap();
         c[m] = -c[m];
         assert_rejected(air, &t, Some((PubCAir::from_coeffs(c), pw)), "Lookup");
-        with_disabled(&[PUB_C, POLY_C], || run(air, t)).unwrap();
+        with_disabled(&[POLY_C], || run(air, t)).unwrap();
     }
 
     // --- POLY-ACC: the identity at the 256 roots, F10 boundaries ---

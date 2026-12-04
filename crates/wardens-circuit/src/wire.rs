@@ -1,12 +1,17 @@
-//! Proof wire format and size caps. L0: `PROOF_VERSION || postcard(BatchProof)`. Levels with
-//! public extras: `PROOF_VERSION || u32 LE proof length || postcard(BatchProof) || extras`.
-//! Decoding checks the size cap first and rejects trailing or missing bytes.
+//! Proof wire format and size caps: `PROOF_VERSION || postcard(BatchProof)`. Decoding checks the
+//! size cap first and rejects trailing or missing bytes.
 
 use p3_batch_stark::BatchProof;
 
 use crate::config::Config;
 
-pub const PROOF_VERSION: u8 = 1;
+/// `0x02` for the P8 profile, `0x12` for P16, so a build of the other profile gets
+/// `WireError::Version` instead of a generic verify failure.
+pub const PROOF_VERSION: u8 = if cfg!(feature = "fri-p16") {
+    0x12
+} else {
+    0x02
+};
 pub const MAX_PROOF_BYTES: usize = 8 << 20;
 
 #[derive(Debug, thiserror::Error)]
@@ -21,60 +26,33 @@ pub enum WireError {
     Postcard(postcard::Error),
     #[error("trailing bytes after the proof")]
     TrailingBytes,
-    #[error("extras are {got} bytes, expected {expected}")]
-    ExtrasLength { expected: usize, got: usize },
 }
 
-/// Encodes `p`, framed with its length when `extras` is present.
-pub fn encode_proof(p: &BatchProof<Config>, extras: Option<&[u8]>) -> Result<Vec<u8>, WireError> {
+/// Encodes `p` as `PROOF_VERSION || postcard(p)`.
+pub fn encode_proof(p: &BatchProof<Config>) -> Result<Vec<u8>, WireError> {
     let body = postcard::to_allocvec(p).map_err(WireError::Postcard)?;
     let mut out = vec![PROOF_VERSION];
-    if extras.is_some() {
-        let len = u32::try_from(body.len()).map_err(|_| WireError::TooLarge(body.len()))?;
-        out.extend_from_slice(&len.to_le_bytes());
-    }
     out.extend_from_slice(&body);
-    out.extend_from_slice(extras.unwrap_or_default());
     if out.len() > MAX_PROOF_BYTES {
         return Err(WireError::TooLarge(out.len()));
     }
     Ok(out)
 }
 
-/// Decodes untrusted proof bytes. `extras_len` is fixed by the verifier's policy level: `None`
-/// for the unframed format, `Some(n)` for exactly `n` bytes of extras after the framed proof.
-pub fn decode_proof(
-    bytes: &[u8],
-    extras_len: Option<usize>,
-) -> Result<(BatchProof<Config>, Vec<u8>), WireError> {
+/// Decodes untrusted proof bytes.
+pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
     if bytes.len() > MAX_PROOF_BYTES {
         return Err(WireError::TooLarge(bytes.len()));
     }
-    let (&version, rest) = bytes.split_first().ok_or(WireError::Truncated)?;
+    let (&version, body) = bytes.split_first().ok_or(WireError::Truncated)?;
     if version != PROOF_VERSION {
         return Err(WireError::Version(version));
     }
-    let (body, extras) = match extras_len {
-        None => (rest, &[][..]),
-        Some(n) => {
-            let (len, rest) = rest.split_first_chunk::<4>().ok_or(WireError::Truncated)?;
-            let len =
-                usize::try_from(u32::from_le_bytes(*len)).map_err(|_| WireError::Truncated)?;
-            let (body, extras) = rest.split_at_checked(len).ok_or(WireError::Truncated)?;
-            if extras.len() != n {
-                return Err(WireError::ExtrasLength {
-                    expected: n,
-                    got: extras.len(),
-                });
-            }
-            (body, extras)
-        }
-    };
     let (proof, remainder) = postcard::take_from_bytes(body).map_err(WireError::Postcard)?;
     if !remainder.is_empty() {
         return Err(WireError::TrailingBytes);
     }
-    Ok((proof, extras.to_vec()))
+    Ok(proof)
 }
 
 #[cfg(test)]
@@ -114,7 +92,7 @@ mod tests {
             &pvs,
         )
         .unwrap();
-        let bytes = encode_proof(&proof, None).unwrap();
+        let bytes = encode_proof(&proof).unwrap();
         Fixture {
             airs: batch.airs,
             heights,
@@ -127,7 +105,7 @@ mod tests {
         /// Decodes and verifies `bytes`; `Err(())` if any step panicked.
         fn check(&self, bytes: &[u8]) -> Result<Result<(), String>, ()> {
             catch_unwind(AssertUnwindSafe(|| {
-                let (proof, _) = decode_proof(bytes, None).map_err(|e| e.to_string())?;
+                let proof = decode_proof(bytes).map_err(|e| e.to_string())?;
                 let pvs = vec![vec![]; self.airs.len()];
                 verify(
                     &PublicConfig::new(),
@@ -159,29 +137,6 @@ mod tests {
     }
 
     #[test]
-    fn framed_extras_round_trip_and_are_exact() {
-        let f = fixture();
-        let (proof, _) = decode_proof(&f.bytes, None).unwrap();
-        let extras = [7u8; 48];
-        let framed = encode_proof(&proof, Some(&extras)).unwrap();
-        let (_, got) = decode_proof(&framed, Some(48)).unwrap();
-        assert_eq!(got, extras);
-        for n in [0, 47, 49] {
-            assert!(decode_proof(&framed, Some(n)).is_err(), "extras_len {n}");
-        }
-        assert!(decode_proof(&framed, None).is_err());
-        // A length prefix that disagrees with the body.
-        for delta in [-1i64, 1] {
-            let mut bad = framed.clone();
-            let len = u32::from_le_bytes(bad[1..5].try_into().unwrap());
-            let len = u32::try_from(i64::from(len) + delta).unwrap();
-            bad[1..5].copy_from_slice(&len.to_le_bytes());
-            assert!(decode_proof(&bad, Some(48)).is_err(), "delta {delta}");
-        }
-        assert!(decode_proof(&f.bytes, Some(0)).is_err());
-    }
-
-    #[test]
     fn truncated_proofs_are_rejected() {
         let f = fixture();
         let n = f.bytes.len();
@@ -196,7 +151,7 @@ mod tests {
         let mut big = f.bytes.clone();
         big.resize(MAX_PROOF_BYTES + 1, 0);
         assert!(matches!(
-            decode_proof(&big, None),
+            decode_proof(&big),
             Err(WireError::TooLarge(n)) if n == MAX_PROOF_BYTES + 1
         ));
         f.assert_rejected(&big, "oversize");
@@ -208,7 +163,7 @@ mod tests {
         let mut bytes = f.bytes.clone();
         bytes.push(0);
         assert!(matches!(
-            decode_proof(&bytes, None),
+            decode_proof(&bytes),
             Err(WireError::TrailingBytes)
         ));
     }
@@ -216,10 +171,15 @@ mod tests {
     #[test]
     fn wrong_version_is_rejected() {
         let f = fixture();
-        for v in [0, 2, 0xff] {
+        let other = if cfg!(feature = "fri-p16") {
+            0x02
+        } else {
+            0x12
+        };
+        for v in [0, 1, 3, other, 0xff] {
             let mut bytes = f.bytes.clone();
             bytes[0] = v;
-            assert!(matches!(decode_proof(&bytes, None), Err(WireError::Version(x)) if x == v));
+            assert!(matches!(decode_proof(&bytes), Err(WireError::Version(x)) if x == v));
         }
     }
 

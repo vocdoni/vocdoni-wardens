@@ -15,7 +15,6 @@ zeroize.workspace = true
 p3-air.workspace = true
 p3-batch-stark.workspace = true
 p3-blake3.workspace = true
-p3-blake3-air.workspace = true
 p3-challenger.workspace = true
 p3-commit.workspace = true
 p3-dft.workspace = true
@@ -34,9 +33,13 @@ getrandom.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
 
+[features]
+# FRI profile P16 instead of the default P8; prover and verifier must be built alike.
+fri-p16 = []
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
 ballot = { workspace = true, features = ["testing"] }
-blake3.workspace = true
+p3-security.workspace = true

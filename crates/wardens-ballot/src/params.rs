@@ -9,7 +9,7 @@ use crate::packing::Packing;
 /// derive-key context of `params_digest`.
 pub const PARAMS_DIGEST_CONTEXT: &str = "vocdoni-wardens-stark v1 params";
 /// First byte of the `params_digest` input.
-pub const PARAMS_ENCODING_VERSION: u8 = 0x01;
+pub const PARAMS_ENCODING_VERSION: u8 = 0x02;
 /// First field of the policy bytes.
 pub const POLICY_VERSION: u8 = 0x01;
 /// Upper bound on policy bytes, checked before decoding.
@@ -20,8 +20,6 @@ pub const MAX_POLICY_LEN: usize = 8192;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Level {
     L0 = 0,
-    L1 = 1,
-    L2 = 2,
 }
 
 impl Level {
@@ -32,8 +30,6 @@ impl Level {
     pub fn from_u8(b: u8) -> Result<Level, PolicyError> {
         match b {
             0 => Ok(Level::L0),
-            1 => Ok(Level::L1),
-            2 => Ok(Level::L2),
             _ => Err(PolicyError::Level),
         }
     }
@@ -155,7 +151,7 @@ impl StarkElectionParams {
         blake3::derive_key(PARAMS_DIGEST_CONTEXT, &self.digest_input())
     }
 
-    /// `enc = 0x01 || level || u32 LE len || wardens.canonical() || csp_pk || n || min_value,
+    /// `enc = 0x02 || level || u32 LE len || wardens.canonical() || csp_pk || n || min_value,
     /// max_value, max_value_sum, min_value_sum, max_weight (u64 LE) || e || flags || B || k || L`.
     fn digest_input(&self) -> Vec<u8> {
         let wardens = self.wardens.canonical();
@@ -414,12 +410,15 @@ mod tests {
             edit(&mut p);
             assert_eq!(p.validate(), Err(want), "{name}");
         }
+        assert_eq!(Level::from_u8(0), Ok(Level::L0));
+        assert_eq!(Level::from_u8(1), Err(PolicyError::Level));
+        assert_eq!(Level::from_u8(2), Err(PolicyError::Level));
         assert_eq!(Level::from_u8(3), Err(PolicyError::Level));
         assert_eq!(Level::from_u8(0xFE), Err(PolicyError::Level));
     }
 
     /// Pinned once; a change means every deployed prover and verifier disagree.
-    const GOLDEN_DIGEST: &str = "494db36f55c74682356ab1af628db9459a0b2c21075a763ce4decda3711d1553";
+    const GOLDEN_DIGEST: &str = "d226d695653ec4ecf50c87ee31a7df0c4eaa28ce43bc4dede9e41b6fbf171077";
 
     #[test]
     fn params_digest_golden_vector() {
@@ -427,7 +426,7 @@ mod tests {
         let enc = p.digest_input();
         let canon = p.wardens.canonical();
         assert_eq!(enc.len(), 2 + 4 + canon.len() + 1952 + 1 + 40 + 1 + 1 + 3);
-        assert_eq!(enc[..2], [0x01, 0x00]);
+        assert_eq!(enc[..2], [0x02, 0x00]);
         assert_eq!(enc[2..6], u32::try_from(canon.len()).unwrap().to_le_bytes());
         assert_eq!(enc[enc.len() - 5..], [2, 0b100, 21, 3, 2]);
         assert_eq!(hex::encode(p.digest()), GOLDEN_DIGEST);
@@ -437,7 +436,6 @@ mod tests {
     fn params_digest_changes_with_every_field() {
         type Edit = fn(&mut StarkElectionParams);
         let edits: &[Edit] = &[
-            |p| p.level = Level::L1,
             |p| p.wardens.start += 1,
             |p| p.wardens.committee[0][0] ^= 1,
             |p| p.csp_pk = CspSigningKey::from_seed(&[6; 32]).public_key(),
@@ -487,7 +485,7 @@ mod tests {
             Err(PolicyError::Decode)
         );
         let mut level = bytes.clone();
-        level[1] = 7;
+        level[1] = 1;
         assert_eq!(StarkElectionParams::decode(&level), Err(PolicyError::Level));
         // Every single-byte flip is rejected or decodes to a policy that re-encodes to it.
         for i in 0..bytes.len() {
