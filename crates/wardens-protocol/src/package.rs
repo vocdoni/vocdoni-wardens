@@ -1,12 +1,12 @@
-//! CanonicalPackage v1: build (voter), parse (hub, warden), open (warden) (D4).
+//! CanonicalPackage v2: build (voter), parse (hub, warden), open (warden) (D4).
 use core::ops::Range;
 
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use wardens_crypto::{
-    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, SharedKey, UserSigningKey, h, h_secret,
-    mask_stream, share_with_coeffs,
+    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, SHAKE_KIND_COMMIT, SharedKey, UserSigningKey,
+    ballot_ctx, h, mask_stream, shake_keyed, share_with_coeffs,
 };
 use zeroize::Zeroizing;
 
@@ -17,7 +17,8 @@ use crate::params::ElectionParams;
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId};
 
-pub const PACKAGE_VERSION: u8 = 1;
+/// SHAKE256 masks and commitments over [`ballot_ctx`]; parse refuses any other version.
+pub const PACKAGE_VERSION: u8 = 2;
 /// `version (1) || election_id (32) || voter_id (32) || nonce (32)`.
 pub const HEADER_LEN: usize = 97;
 
@@ -88,28 +89,18 @@ pub fn pkg_digest(bytes: &[u8]) -> Digest {
     h(ht::PKG_DIGEST, &[bytes])
 }
 
-/// `h_i = H("share-commit", election_id || voter_id || nonce || i || s_{i,1..nf} || K_i)`.
-pub fn share_commit(
-    election_id: &ElectionId,
-    voter_id: &VoterId,
-    nonce: &[u8; 32],
-    index: u8,
-    shares: &[Fp],
-    key: &SharedKey,
-) -> Digest {
-    let mut w = Zeroizing::new(Vec::with_capacity(97 + 8 * shares.len() + 32));
-    w.extend_from_slice(election_id);
-    w.extend_from_slice(voter_id);
-    w.extend_from_slice(nonce);
-    w.push(index);
+/// `h_i = SHAKE256(H(0x03, i) || K_i || ctx || s_{i,0} LE || ... || s_{i,nf-1} LE)[0..32]`.
+pub fn share_commit(ctx: &Digest, index: u8, shares: &[Fp], key: &SharedKey) -> Digest {
+    let mut tail = Zeroizing::new(Vec::with_capacity(8 * shares.len()));
     for s in shares {
-        w.extend_from_slice(&s.to_le_bytes());
+        tail.extend_from_slice(&s.to_le_bytes());
     }
-    w.extend_from_slice(key.as_bytes());
-    h_secret(ht::SHARE_COMMIT, &[&w])
+    let mut out = [0u8; 32];
+    shake_keyed(SHAKE_KIND_COMMIT, index, key, ctx, &tail, &mut out);
+    out
 }
 
-/// Strict parse: exact length, version 1, the election's id, canonical field elements.
+/// Strict parse: exact length, [`PACKAGE_VERSION`], the election's id, canonical field elements.
 pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {
     let layout = PackageLayout::new(params);
     if bytes.len() != layout.len() {
@@ -198,6 +189,7 @@ pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
     }
     let mut nonce = [0u8; 32];
     rng.fill_bytes(&mut nonce);
+    let ctx = ballot_ctx(&params.election_id, voter_id, &nonce);
     // shares[f][i] = P_f(i+1)
     let mut shares: Vec<Zeroizing<Vec<Fp>>> = Vec::with_capacity(nf);
     let mut coeffs: Vec<Zeroizing<Vec<Fp>>> = Vec::with_capacity(nf);
@@ -214,7 +206,7 @@ pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
     for (i, ek) in keys.eks.iter().enumerate() {
         let index = u8::try_from(i + 1).map_err(|_| PackageError::KeyCount)?;
         let (ct, k) = ek.encaps(rng);
-        let mask = mask_stream(&k, &params.election_id, voter_id, &nonce, index, nf);
+        let mask = mask_stream(&k, &ctx, index, nf);
         let mut s_i: Zeroizing<Vec<Fp>> = Zeroizing::new(Vec::with_capacity(nf));
         for sf in &shares {
             s_i.push(*sf.get(i).ok_or(PackageError::KeyCount)?);
@@ -223,14 +215,7 @@ pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
             e.fp(*s + *m);
         }
         cts.raw(ct.as_bytes());
-        hs.raw(&share_commit(
-            &params.election_id,
-            voter_id,
-            &nonce,
-            index,
-            &s_i,
-            &k,
-        ));
+        hs.raw(&share_commit(&ctx, index, &s_i, &k));
         ks.push(k);
     }
     let mut w = Writer::with_capacity(layout.len());
@@ -262,17 +247,11 @@ pub fn open_share(
     let expected = pkg.h.get(i).ok_or(OpenError::Index)?;
     let e = pkg.e.get(i * nf..(i + 1) * nf).ok_or(OpenError::Index)?;
     let k = dk.decaps(ct);
-    let mask = mask_stream(&k, &pkg.election_id, &pkg.voter_id, &pkg.nonce, index, nf);
+    let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
+    let mask = mask_stream(&k, &ctx, index, nf);
     let shares: Zeroizing<Vec<Fp>> =
         Zeroizing::new(e.iter().zip(mask.iter()).map(|(e, m)| *e - *m).collect());
-    let got = share_commit(
-        &pkg.election_id,
-        &pkg.voter_id,
-        &pkg.nonce,
-        index,
-        &shares,
-        &k,
-    );
+    let got = share_commit(&ctx, index, &shares, &k);
     if bool::from(got.ct_eq(expected)) {
         Ok(shares)
     } else {

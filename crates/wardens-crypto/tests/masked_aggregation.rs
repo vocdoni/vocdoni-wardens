@@ -2,7 +2,7 @@
 //! masks per ballot (Remark 1).
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
-use wardens_crypto::{Fp, KemDecapsKey, KemSeed, mask_stream, reconstruct, share};
+use wardens_crypto::{Fp, KemDecapsKey, KemSeed, ballot_ctx, mask_stream, reconstruct, share};
 
 #[test]
 fn masked_sums_interpolate_to_vote_sum() {
@@ -19,6 +19,7 @@ fn masked_sums_interpolate_to_vote_sum() {
         let vid = [v as u8; 32];
         let mut nonce = [0u8; 32];
         rand::Rng::fill_bytes(&mut rng, &mut nonce);
+        let ctx = ballot_ctx(&eid, &vid, &nonce);
         let votes: Vec<u64> = (0..nf).map(|f| ((v + f) % 3) as u64).collect();
         for (e, b) in expected.iter_mut().zip(&votes) {
             *e += *b;
@@ -30,11 +31,11 @@ fn masked_sums_interpolate_to_vote_sum() {
         for i in 0..usize::from(nu) {
             let idx = (i + 1) as u8;
             let (ct, k) = eks[i].encaps(&mut rng);
-            let mask = mask_stream(&k, &eid, &vid, &nonce, idx, nf);
+            let mask = mask_stream(&k, &ctx, idx, nf);
             let masked: Vec<Fp> = (0..nf).map(|f| shares[f][i] + mask[f]).collect();
             // warden side
             let k2 = dks[i].decaps(&ct);
-            let mask2 = mask_stream(&k2, &eid, &vid, &nonce, idx, nf);
+            let mask2 = mask_stream(&k2, &ctx, idx, nf);
             for f in 0..nf {
                 warden_sums[i][f] += masked[f] - mask2[f];
             }
@@ -50,24 +51,26 @@ fn masked_sums_interpolate_to_vote_sum() {
 }
 
 #[test]
-fn masks_differ_across_nonces_and_wardens() {
+fn masks_differ_across_ctx_index_and_key() {
     let mut rng = ChaCha20Rng::seed_from_u64(3);
     let dk = KemDecapsKey::from_seed(&KemSeed::generate(&mut rng));
     let ek = dk.encaps_key();
     let (eid, vid) = ([9u8; 32], [8u8; 32]);
+    let (ctx1, ctx2) = (
+        ballot_ctx(&eid, &vid, &[1u8; 32]),
+        ballot_ctx(&eid, &vid, &[2u8; 32]),
+    );
     let (ct1, k1) = ek.encaps(&mut rng);
     let (ct2, k2) = ek.encaps(&mut rng);
     assert_ne!(ct1, ct2, "fresh encapsulation per ballot");
-    let m1 = mask_stream(&k1, &eid, &vid, &[1u8; 32], 1, 16);
-    let m2 = mask_stream(&k2, &eid, &vid, &[2u8; 32], 1, 16);
-    assert_ne!(*m1, *m2);
-    // Same key, different nonce or index still changes the stream.
-    let m3 = mask_stream(&k1, &eid, &vid, &[2u8; 32], 1, 16);
-    let m4 = mask_stream(&k1, &eid, &vid, &[1u8; 32], 2, 16);
-    assert_ne!(*m1, *m3);
-    assert_ne!(*m1, *m4);
+    let m1 = mask_stream(&k1, &ctx1, 1, 16);
+    // Another key, ctx or index changes the stream.
+    assert_ne!(*m1, *mask_stream(&k2, &ctx1, 1, 16));
+    assert_ne!(*m1, *mask_stream(&k1, &ctx2, 1, 16));
+    assert_ne!(*m1, *mask_stream(&k1, &ctx1, 2, 16));
     // Determinism and prefix property of the XOF.
-    let m5 = mask_stream(&k1, &eid, &vid, &[1u8; 32], 1, 4);
+    assert_eq!(*m1, *mask_stream(&k1, &ctx1, 1, 16));
+    let m5 = mask_stream(&k1, &ctx1, 1, 4);
     assert_eq!(&m1[..4], &m5[..]);
 }
 

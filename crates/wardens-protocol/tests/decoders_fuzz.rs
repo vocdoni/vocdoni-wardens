@@ -57,7 +57,7 @@ proptest! {
     fn fuzz_package_parser_exact_length(seed in any::<u8>(), flip in 0usize..3505) {
         // nu = 3, nf = 2 -> 3505 bytes; exercise the field/ciphertext paths, not just the length check.
         let mut bytes = vec![seed; 3505];
-        bytes[0] = 1;
+        bytes[0] = wardens_protocol::package::PACKAGE_VERSION;
         bytes[1..33].copy_from_slice(&[0; 32]);
         bytes[flip] ^= 0x55;
         let _ = wardens_protocol::package::parse_package(&minimal_params(3, 2), &bytes);
