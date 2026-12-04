@@ -3,6 +3,7 @@
 //! proved; errors carry no witness data.
 
 use ballot::blake3_ref::{HashKind, Scheduled, mask_lane};
+use ballot::mldsa_ref::MldsaWitness;
 use ballot::mode::{BallotError, check_ballot};
 use ballot::packing::PackError;
 use ballot::params::StarkElectionParams;
@@ -12,11 +13,12 @@ use wardens_crypto::Fp;
 use wardens_protocol::package::{Package, PackageWitness};
 use zeroize::Zeroizing;
 
-use crate::blind::RingValues;
+use crate::blind::{RING_MAIN, RingValues};
 use crate::config::Val;
 use crate::statement::Statement;
 use crate::tables::ballot::ballot_trace;
 use crate::tables::blake3::blake3_trace;
+use crate::tables::poly::poly_trace;
 use crate::tables::tmss::{TmssError, TmssWitness, tmss_schedule, tmss_trace};
 use crate::tables::{Table, fill_ring};
 
@@ -37,6 +39,8 @@ pub enum WitnessError {
     Table(TmssError),
     #[error("statement has a table without a witness")]
     UnsupportedTable,
+    #[error("statement needs the credential's ml-dsa witness")]
+    Credential,
 }
 
 /// The secret inputs of one ballot proof, checked against its package.
@@ -46,6 +50,8 @@ pub struct BallotWitness {
     tmss: TmssWitness,
     /// The compressions T_tmss proves, in row order.
     sched: Vec<Scheduled>,
+    /// The credential's ML-DSA witness, for T_poly.
+    mldsa: Option<Box<MldsaWitness>>,
 }
 
 impl BallotWitness {
@@ -94,7 +100,14 @@ impl BallotWitness {
             weight,
             tmss,
             sched,
+            mldsa: None,
         })
+    }
+
+    /// Adds the ML-DSA witness of the credential, which `verify_with_witness` accepted.
+    pub fn with_credential(mut self, w: Box<MldsaWitness>) -> Self {
+        self.mldsa = Some(w);
+        self
     }
 
     /// Full-width traces of every table of `st`, ring filled from `rho`.
@@ -108,6 +121,13 @@ impl BallotWitness {
                 }
                 Table::Tmss(a) => tmss_trace(a, sched, &self.tmss).map_err(WitnessError::Table)?,
                 Table::Blake3(b) => blake3_trace(b, sched).map_err(WitnessError::Table)?,
+                Table::Poly(a) => {
+                    poly_trace(a, self.mldsa.as_deref().ok_or(WitnessError::Credential)?)
+                }
+                // Public-data tables: only the ring columns are witness.
+                Table::PubC(_) | Table::PubW1(_) => {
+                    RowMajorMatrix::new(Val::zero_vec(table.height() * RING_MAIN), RING_MAIN)
+                }
                 #[cfg(test)]
                 _ => return Err(WitnessError::UnsupportedTable),
             };
