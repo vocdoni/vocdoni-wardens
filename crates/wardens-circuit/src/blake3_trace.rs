@@ -1,6 +1,7 @@
 //! Trace rows for the upstream `Blake3Air` with caller-chosen chaining value, counter, block
 //! length and flags. The upstream generator is bench-only: it fixes `flags = 0`,
-//! `counter = row index` and `block_len = number of rows`.
+//! `counter = row index` and `block_len = number of rows`. `Compression` and the schedule
+//! values live in `ballot::blake3_ref`.
 
 use core::array;
 use core::borrow::BorrowMut;
@@ -9,93 +10,11 @@ use p3_air::utils::u32_to_bits_le;
 use p3_blake3_air::{Blake3Cols, Blake3State, FullRound, NUM_BLAKE3_COLS};
 use p3_field::PrimeField64;
 
-pub const IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
-];
-const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-
-pub const CHUNK_START: u32 = 1 << 0;
-pub const CHUNK_END: u32 = 1 << 1;
-pub const ROOT: u32 = 1 << 3;
-pub const KEYED_HASH: u32 = 1 << 4;
-pub const DERIVE_KEY_CONTEXT: u32 = 1 << 5;
-pub const DERIVE_KEY_MATERIAL: u32 = 1 << 6;
-
-/// Words on the `blake3` bus: cv 8, block 16, counter lo/hi, block_len, flags, output 16.
-pub const BUS_WORDS: usize = 8 + 16 + 4 + 16;
-
-/// One BLAKE3 compression: the inputs of a `Blake3Air` row.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Compression {
-    pub cv: [u32; 8],
-    pub block: [u32; 16],
-    pub counter: u64,
-    pub block_len: u32,
-    pub flags: u32,
-}
-
-impl Compression {
-    fn initial_state(&self) -> [u32; 16] {
-        let mut s = [0u32; 16];
-        s[..8].copy_from_slice(&self.cv);
-        s[8..12].copy_from_slice(&IV[..4]);
-        s[12] = self.counter as u32;
-        s[13] = (self.counter >> 32) as u32;
-        s[14] = self.block_len;
-        s[15] = self.flags;
-        s
-    }
-
-    /// Native compression with the full 16-word output (the extended output the XOF uses).
-    pub fn compress(&self) -> [u32; 16] {
-        fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
-            s[a] = s[a].wrapping_add(s[b]).wrapping_add(x);
-            s[d] = (s[d] ^ s[a]).rotate_right(16);
-            s[c] = s[c].wrapping_add(s[d]);
-            s[b] = (s[b] ^ s[c]).rotate_right(12);
-            s[a] = s[a].wrapping_add(s[b]).wrapping_add(y);
-            s[d] = (s[d] ^ s[a]).rotate_right(8);
-            s[c] = s[c].wrapping_add(s[d]);
-            s[b] = (s[b] ^ s[c]).rotate_right(7);
-        }
-        let mut s = self.initial_state();
-        let mut m = self.block;
-        for round in 0..7 {
-            g(&mut s, 0, 4, 8, 12, m[0], m[1]);
-            g(&mut s, 1, 5, 9, 13, m[2], m[3]);
-            g(&mut s, 2, 6, 10, 14, m[4], m[5]);
-            g(&mut s, 3, 7, 11, 15, m[6], m[7]);
-            g(&mut s, 0, 5, 10, 15, m[8], m[9]);
-            g(&mut s, 1, 6, 11, 12, m[10], m[11]);
-            g(&mut s, 2, 7, 8, 13, m[12], m[13]);
-            g(&mut s, 3, 4, 9, 14, m[14], m[15]);
-            if round < 6 {
-                m = array::from_fn(|i| m[MSG_PERMUTATION[i]]);
-            }
-        }
-        array::from_fn(|i| {
-            if i < 8 {
-                s[i] ^ s[i + 8]
-            } else {
-                s[i] ^ self.cv[i - 8]
-            }
-        })
-    }
-
-    /// The tuple this compression sends on the `blake3` bus, in `Blake3Air` column order.
-    pub fn bus_words(&self) -> [u32; BUS_WORDS] {
-        let out = self.compress();
-        let mut w = [0u32; BUS_WORDS];
-        w[..8].copy_from_slice(&self.cv);
-        w[8..24].copy_from_slice(&self.block);
-        w[24] = self.counter as u32;
-        w[25] = (self.counter >> 32) as u32;
-        w[26] = self.block_len;
-        w[27] = self.flags;
-        w[28..].copy_from_slice(&out);
-        w
-    }
-}
+use ballot::blake3_ref::MSG_PERMUTATION;
+pub use ballot::blake3_ref::{
+    BUS_WORDS, CHUNK_END, CHUNK_START, Compression, DERIVE_KEY_CONTEXT, DERIVE_KEY_MATERIAL, IV,
+    KEYED_HASH, ROOT,
+};
 
 /// Fills `row` (exactly `NUM_BLAKE3_COLS` cells) with the `Blake3Air` witness of `c`.
 pub fn fill_row<F: PrimeField64>(row: &mut [F], c: &Compression) {
@@ -255,5 +174,33 @@ mod tests {
         assert_eq!(out, c.compress().to_vec());
         assert_eq!(bits_to_u32(&cols.flags), c.flags);
         assert_eq!(bits_to_u32(&cols.counter_hi), 1);
+    }
+
+    #[test]
+    fn air_rows_equal_the_ballot_schedule() {
+        let shares = vec![(0..8u64).map(|l| l * 0x1_0000_0001).collect::<Vec<_>>(); 2];
+        let rows = ballot::blake3_ref::schedule(
+            &[1; 32],
+            &[2; 32],
+            &[3; 32],
+            &[[4; 32], [5; 32]],
+            &shares,
+            Some(7),
+        );
+        assert_eq!(rows.len(), 2 * (1 + 2 + 4) + 2);
+        for r in &rows {
+            let mut row = Val::zero_vec(NUM_BLAKE3_COLS);
+            fill_row(&mut row, &r.c);
+            let cols: &Blake3Cols<Val> = row.as_slice().borrow();
+            let out: Vec<u32> = cols
+                .outputs
+                .iter()
+                .flat_map(|o| o.iter().map(bits_to_u32))
+                .collect();
+            assert_eq!(out, r.c.bus_words()[28..].to_vec());
+            assert_eq!(bits_to_u32(&cols.flags), r.c.flags);
+            assert_eq!(bits_to_u32(&cols.block_len), r.c.block_len);
+            assert_eq!(bits_to_u32(&cols.counter_low), r.c.counter as u32);
+        }
     }
 }
