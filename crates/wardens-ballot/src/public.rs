@@ -1,8 +1,9 @@
 //! Public values layout of the T_tmss instance (spec F6, plan §Public values).
 //!
 //! One field element each: params_digest as 8 words; eid, voter_id, nonce as 32 bytes each;
-//! `e_{i,l}` warden-major (`Package.e` order); `h_i` as 8 words per warden.
-//! A word is the little-endian u32 of 4 consecutive bytes (BLAKE3 word order).
+//! ctx as 8 words; `e_{i,l}` warden-major (`Package.e` order); `h_i` as 8 words per warden.
+//! A word is the little-endian u32 of 4 consecutive bytes.
+use wardens_crypto::ballot_ctx;
 use wardens_protocol::package::Package;
 
 use crate::params::StarkElectionParams;
@@ -15,8 +16,10 @@ pub const PV_EID: usize = 8;
 pub const PV_VOTER_ID: usize = 40;
 /// Offset of the nonce bytes.
 pub const PV_NONCE: usize = 72;
+/// Offset of the ballot context words, `ballot_ctx(eid, voter_id, nonce)` (F10, F14).
+pub const PV_CTX: usize = 104;
 /// Offset of `e_{1,1}`.
-pub const PV_E: usize = 104;
+pub const PV_E: usize = 112;
 
 /// Why public values cannot be built from a package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -34,7 +37,7 @@ pub fn pv_h(nu: usize, lanes: usize) -> usize {
     PV_E.saturating_add(nu.saturating_mul(lanes))
 }
 
-/// `8 + 96 + ν·L + 8ν`.
+/// `112 + ν·L + 8ν`.
 pub fn num_public_values(nu: usize, lanes: usize) -> usize {
     pv_h(nu, lanes).saturating_add(nu.saturating_mul(8))
 }
@@ -49,7 +52,7 @@ pub fn words_le(bytes: &[u8; 32]) -> [u64; 8] {
 }
 
 /// Builds the public values from the parsed package and the verifier's own policy, never from
-/// a proof.
+/// a proof; ctx is computed here, never taken from a caller.
 pub fn public_values(p: &StarkElectionParams, pkg: &Package) -> Result<Vec<u64>, LayoutError> {
     let nu = usize::from(p.wardens.nu);
     let lanes = usize::from(p.packing().lanes);
@@ -67,6 +70,11 @@ pub fn public_values(p: &StarkElectionParams, pkg: &Package) -> Result<Vec<u64>,
     for bytes in [&pkg.election_id, &pkg.voter_id, &pkg.nonce] {
         pv.extend(bytes.iter().map(|&b| u64::from(b)));
     }
+    pv.extend(words_le(&ballot_ctx(
+        &pkg.election_id,
+        &pkg.voter_id,
+        &pkg.nonce,
+    )));
     pv.extend(pkg.e.iter().map(|e| e.value()));
     for h in &pkg.h {
         pv.extend(words_le(h));
@@ -80,8 +88,8 @@ mod tests {
 
     #[test]
     fn layout_offsets_for_nu5_l2() {
-        assert_eq!(pv_h(5, 2), 114);
-        assert_eq!(num_public_values(5, 2), 154);
+        assert_eq!(pv_h(5, 2), 122);
+        assert_eq!(num_public_values(5, 2), 162);
     }
 
     #[test]

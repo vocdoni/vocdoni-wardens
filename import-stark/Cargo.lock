@@ -2352,6 +2352,7 @@ dependencies = [
  "ml-kem",
  "rand 0.10.4",
  "rand_core 0.10.1",
+ "shake",
  "slh-dsa",
  "subtle",
  "thiserror",
