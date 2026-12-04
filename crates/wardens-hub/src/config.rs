@@ -27,7 +27,8 @@ pub struct HubTimeouts {
     /// `KeyCeremony` -> `Failed{CeremonyTimeout}`.
     pub ceremony_timeout: Duration,
     /// `Closing` -> freeze with >= theta reports. Every close with a committee member down
-    /// waits this long, so it is kept short (default 30 s).
+    /// waits this long, so it is kept short (default 30 s); it must still exceed the report time
+    /// of the slowest healthy warden, or the freeze settles for the theta fastest.
     pub report_timeout: Duration,
     /// `Closing`/`Tallying` -> `Failed{TallyTimeout}`, measured from entering `Closing`.
     pub tally_deadline: Duration,
