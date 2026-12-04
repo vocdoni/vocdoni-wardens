@@ -808,6 +808,48 @@ async fn batch_in_admission_when_the_election_turns_terminal_is_not_open() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_disconnect_frees_queue_slot_and_waiter_seat() {
+    let v = SlowValidator::new(Duration::from_millis(1500));
+    let hook = v.clone();
+    let c = Cluster::start("api_disconnect", 3, |cfg| {
+        cfg.max_queued_batches = 1;
+        cfg.max_batch_waiters = 1;
+        cfg.batch_queue_wait = Duration::from_secs(10);
+        cfg.validator = Some(hook);
+    })
+    .await;
+    let mut org = Org::new(48, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    let path = routes::batches(&org.eid());
+    let mut bodies = batches(&mut org, &vks, 0..4);
+    let post = |body: Vec<u8>| {
+        let (h, p) = (c.http.clone(), path.clone());
+        tokio::spawn(async move { h.post(&p, body).await })
+    };
+    v.slow.store(true, Ordering::SeqCst);
+    // One request in admission holds the only slot, one waits on the only seat.
+    let in_admission = post(bodies.remove(0));
+    v.wait_checks(1).await;
+    let waiting = post(bodies.remove(0));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Clients disconnect: the waiter first, so it cannot take the slot freed by the other.
+    waiting.abort();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    in_admission.abort();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A leaked slot keeps the next batch out of admission; a leaked seat answers Busy at once.
+    let next = post(bodies.remove(0));
+    v.wait_checks(2).await;
+    let queued = post(bodies.remove(0));
+    for t in [next, queued] {
+        let (s, b) = t.await.unwrap();
+        assert_eq!(s, 200, "{:?}", decode::<ApiError>(&b).map(|e| e.detail));
+    }
+    assert_eq!(c.http.info(&org.eid()).await.batch_count, 2);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_before_start_is_invalid_state_and_idempotent_after() {
     let mut c = Cluster::start("api_close", 3, |_| {}).await;
     let mut spec = ElectionSpec::new(3, 2, 2, 1, 3);
