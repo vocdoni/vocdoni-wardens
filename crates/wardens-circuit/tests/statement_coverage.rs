@@ -178,7 +178,11 @@ fn every_statement_group_has_negative_and_kill_tests() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let md = std::fs::read_to_string(root.join("STATEMENT.md")).unwrap();
     let groups = statement_groups(&md);
-    assert!(groups.len() >= 60, "only {} group IDs parsed", groups.len());
+    assert_eq!(
+        groups.len(),
+        60,
+        "STATEMENT.md group count changed; update this test"
+    );
 
     let mut sources = Vec::new();
     rust_sources(&root.join("src"), &mut sources);
