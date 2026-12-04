@@ -1,0 +1,104 @@
+diff -ru upstream/src/aarch64_neon/mod.rs vendored/src/aarch64_neon/mod.rs
+--- upstream/src/aarch64_neon/mod.rs
++++ vendored/src/aarch64_neon/mod.rs
+@@ -1,14 +1,8 @@
+ mod mds;
+ mod packing;
+-mod poseidon1;
+-mod poseidon1_asm;
+-mod poseidon2;
+-mod poseidon2_asm;
+ mod utils;
+ 
+ pub use mds::MdsNeonGoldilocks;
+ pub use packing::*;
+-pub use poseidon1::*;
+-pub use poseidon2::*;
+ #[cfg(test)]
+ pub(super) use utils::tests::{EDGE_VALUES, danger_array, danger_u64};
+Only in upstream/src/aarch64_neon: poseidon1.rs
+Only in upstream/src/aarch64_neon: poseidon1_asm.rs
+Only in upstream/src/aarch64_neon: poseidon2.rs
+Only in upstream/src/aarch64_neon: poseidon2_asm.rs
+Only in upstream/src: bin
+diff -ru upstream/src/lib.rs vendored/src/lib.rs
+--- upstream/src/lib.rs
++++ vendored/src/lib.rs
+@@ -7,13 +7,9 @@
+ mod extension;
+ mod goldilocks;
+ mod mds;
+-mod poseidon2;
+ 
+ pub use goldilocks::*;
+ pub use mds::*;
+-pub use poseidon2::*;
+-
+-pub mod poseidon1;
+ 
+ #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+ mod aarch64_neon;
+Only in upstream/src: poseidon1.rs
+Only in upstream/src: poseidon2.rs
+diff -ru upstream/src/wasm32_simd128/mds.rs vendored/src/wasm32_simd128/mds.rs
+--- upstream/src/wasm32_simd128/mds.rs
++++ vendored/src/wasm32_simd128/mds.rs
+@@ -265,28 +265,6 @@
+         };
+     }
+ 
+-    fn check_poseidon1<const WIDTH: usize>(
+-        perm: impl Permutation<[Goldilocks; WIDTH]> + Permutation<[PackedGoldilocksWasmSimd128; WIDTH]>,
+-    ) {
+-        let mut rng = SmallRng::seed_from_u64(0x905E1);
+-        for _ in 0..16 {
+-            let lanes: [[Goldilocks; WIDTH]; 2] =
+-                core::array::from_fn(|_| core::array::from_fn(|_| Goldilocks::new(rng.random())));
+-            let packed =
+-                core::array::from_fn(|i| PackedGoldilocksWasmSimd128([lanes[0][i], lanes[1][i]]));
+-            let actual = perm.permute(packed);
+-            for (lane, input) in lanes.into_iter().enumerate() {
+-                assert_eq!(actual.map(|x| x.0[lane]), perm.permute(input));
+-            }
+-        }
+-    }
+-
+-    #[test]
+-    fn packed_poseidon1_matches_scalar() {
+-        check_poseidon1(crate::poseidon1::default_goldilocks_poseidon1_8());
+-        check_poseidon1(crate::poseidon1::default_goldilocks_poseidon1_12());
+-    }
+-
+     test_wasm_mds!(test_wasm_mds_width_8, 8);
+     test_wasm_mds!(test_wasm_mds_width_12, 12);
+     test_wasm_mds!(test_wasm_mds_width_16, 16);
+diff -ru upstream/src/wasm32_simd128/mod.rs vendored/src/wasm32_simd128/mod.rs
+--- upstream/src/wasm32_simd128/mod.rs
++++ vendored/src/wasm32_simd128/mod.rs
+@@ -1,5 +1,3 @@
+ mod mds;
+ mod packing;
+-mod poseidon2;
+ pub use packing::*;
+-pub use poseidon2::*;
+Only in upstream/src/wasm32_simd128: poseidon2.rs
+diff -ru upstream/src/x86_64_avx2/mod.rs vendored/src/x86_64_avx2/mod.rs
+--- upstream/src/x86_64_avx2/mod.rs
++++ vendored/src/x86_64_avx2/mod.rs
+@@ -1,5 +1,3 @@
+ mod mds;
+ mod packing;
+-mod poseidon2;
+ pub use packing::*;
+-pub use poseidon2::*;
+Only in upstream/src/x86_64_avx2: poseidon2.rs
+diff -ru upstream/src/x86_64_avx512/mod.rs vendored/src/x86_64_avx512/mod.rs
+--- upstream/src/x86_64_avx512/mod.rs
++++ vendored/src/x86_64_avx512/mod.rs
+@@ -1,5 +1,3 @@
+ mod mds;
+ mod packing;
+-mod poseidon2;
+ pub use packing::*;
+-pub use poseidon2::*;
+Only in upstream/src/x86_64_avx512: poseidon2.rs
