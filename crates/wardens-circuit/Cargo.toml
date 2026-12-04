@@ -6,9 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[features]
-dev-no-credential = ["ballot/dev-no-credential"]
-
 [dependencies]
 ballot.workspace = true
 wardens-protocol.workspace = true

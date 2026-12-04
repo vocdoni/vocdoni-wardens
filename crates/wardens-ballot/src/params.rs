@@ -22,8 +22,6 @@ pub enum Level {
     L0 = 0,
     L1 = 1,
     L2 = 2,
-    #[cfg(feature = "dev-no-credential")]
-    DevNoCredential = 0xFE,
 }
 
 impl Level {
@@ -36,8 +34,6 @@ impl Level {
             0 => Ok(Level::L0),
             1 => Ok(Level::L1),
             2 => Ok(Level::L2),
-            #[cfg(feature = "dev-no-credential")]
-            0xFE => Ok(Level::DevNoCredential),
             _ => Err(PolicyError::Level),
         }
     }
@@ -419,10 +415,7 @@ mod tests {
             assert_eq!(p.validate(), Err(want), "{name}");
         }
         assert_eq!(Level::from_u8(3), Err(PolicyError::Level));
-        assert_eq!(
-            Level::from_u8(0xFE).is_ok(),
-            cfg!(feature = "dev-no-credential")
-        );
+        assert_eq!(Level::from_u8(0xFE), Err(PolicyError::Level));
     }
 
     /// Pinned once; a change means every deployed prover and verifier disagree.

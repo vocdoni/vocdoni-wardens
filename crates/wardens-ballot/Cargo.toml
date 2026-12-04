@@ -8,7 +8,6 @@ publish.workspace = true
 
 [features]
 testing = ["dep:rand"]
-dev-no-credential = []
 
 [dependencies]
 wardens-protocol.workspace = true
