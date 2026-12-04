@@ -38,10 +38,10 @@ pub enum Table {
     /// Test stand-in for the `ballot_out` receiver, playing the verifier (F11).
     #[cfg(test)]
     BallotSink(ballot::BallotSink),
-    /// Test stand-in for the `digest` receiver (T_sponge), playing the verifier.
+    /// Test stand-in for the `cred` receiver (T_sponge), playing the verifier.
     #[cfg(test)]
-    DigestSink(tmss::DigestSink),
-    /// Test stand-in for the `digest` and `w1` senders of T_sponge, playing the verifier.
+    CredSink(tmss::CredSink),
+    /// Test stand-in for the `cred` and `w1` senders of T_sponge, playing the verifier.
     #[cfg(test)]
     SpongeFeed(sponge::Feed),
     /// Test stand-in for T_sib's neighbours (sign lane, bytes, `c` receiver), playing the verifier.
@@ -63,7 +63,7 @@ impl Table {
             #[cfg(test)]
             Self::PubC(_) | Self::PubW1(_) => 0,
             #[cfg(test)]
-            Self::BallotSink(_) | Self::DigestSink(_) | Self::SpongeFeed(_) | Self::SibFeed(_) => 0,
+            Self::BallotSink(_) | Self::CredSink(_) | Self::SpongeFeed(_) | Self::SibFeed(_) => 0,
         }
     }
 
@@ -84,7 +84,7 @@ impl Table {
             #[cfg(test)]
             Self::BallotSink(s) => s.preprocessed_width(),
             #[cfg(test)]
-            Self::DigestSink(_) => tmss::DigestSink::PRE_WIDTH,
+            Self::CredSink(_) => tmss::CredSink::PRE_WIDTH,
             #[cfg(test)]
             Self::SpongeFeed(_) => sponge::Feed::PRE_WIDTH,
             #[cfg(test)]
@@ -109,7 +109,7 @@ impl Table {
             #[cfg(test)]
             Self::BallotSink(_) => ballot::BALLOT_HEIGHT,
             #[cfg(test)]
-            Self::DigestSink(_) => tmss::TMSS_HEIGHT,
+            Self::CredSink(_) => tmss::TMSS_HEIGHT,
             #[cfg(test)]
             Self::SpongeFeed(_) => sponge::Feed::HEIGHT,
             #[cfg(test)]
@@ -133,7 +133,7 @@ impl Table {
             #[cfg(test)]
             Self::BallotSink(s) => Some(s.preprocessed()),
             #[cfg(test)]
-            Self::DigestSink(s) => Some(s.preprocessed()),
+            Self::CredSink(s) => Some(s.preprocessed()),
             #[cfg(test)]
             Self::SpongeFeed(s) => Some(s.preprocessed()),
             #[cfg(test)]
@@ -214,7 +214,7 @@ where
             #[cfg(test)]
             Self::BallotSink(s) => s.eval(builder),
             #[cfg(test)]
-            Self::DigestSink(s) => s.eval(builder),
+            Self::CredSink(s) => s.eval(builder),
             #[cfg(test)]
             Self::SpongeFeed(s) => s.eval(builder),
             #[cfg(test)]

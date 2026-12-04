@@ -460,11 +460,12 @@ mod tests {
         (sk, Arc::new(vk))
     }
 
-    /// The witness of a real CSP signature over `digest`.
-    fn signed(sk: &UserSigningKey, vk: &CspVk, digest: [u8; 32]) -> Box<MldsaWitness> {
-        let mut rng = StdRng::seed_from_u64(u64::from(digest[0]));
-        let sig = sk.sign(csp::CREDENTIAL_TAG, &digest, &mut rng).unwrap();
-        Box::new(verify_with_witness(vk, &credential_message(&digest), &sig).unwrap())
+    /// The witness of a real CSP credential over `(eid, eid, 1)`.
+    fn signed(sk: &UserSigningKey, vk: &CspVk, eid: [u8; 32]) -> Box<MldsaWitness> {
+        let mut rng = StdRng::seed_from_u64(u64::from(eid[0]));
+        let tuple = csp::credential_tuple(&eid, &eid, 1);
+        let sig = sk.sign(csp::CREDENTIAL_TAG, &tuple, &mut rng).unwrap();
+        Box::new(verify_with_witness(vk, &credential_message(&eid, &eid, 1), &sig).unwrap())
     }
 
     /// Key 1 and the values of one of its signatures, shared.

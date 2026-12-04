@@ -8,7 +8,7 @@ use ballot::cspvk::CspVk;
 use ballot::mldsa_ref::{MldsaError, MldsaWitness, credential_message, verify_with_witness};
 use ballot::params::StarkElectionParams;
 use ballot::public::{LayoutError, public_values};
-use csp::{Credential, credential_digest};
+use csp::Credential;
 use p3_batch_stark::{BatchProof, ProverData};
 use p3_field::PrimeCharacteristicRing;
 use wardens_protocol::package::{Package, PackageWitness};
@@ -229,12 +229,11 @@ impl ElectionCircuit {
         if weight > p.max_weight {
             return Err(ProveError::Weight);
         }
-        let digest = credential_digest(&pkg.election_id, &pkg.voter_id, weight);
-        let mldsa = verify_with_witness(&self.vk, &credential_message(&digest), &cred.signature)
-            .map_err(|e| match e {
-                MldsaError::Exhausted => ProveError::Exhausted,
-                e => ProveError::Mldsa(e),
-            })?;
+        let msg = credential_message(&pkg.election_id, &pkg.voter_id, weight);
+        let mldsa = verify_with_witness(&self.vk, &msg, &cred.signature).map_err(|e| match e {
+            MldsaError::Exhausted => ProveError::Exhausted,
+            e => ProveError::Mldsa(e),
+        })?;
         Ok(Checked {
             weight,
             mldsa: Some(Box::new(mldsa)),
@@ -361,7 +360,7 @@ mod l0_tests {
     use super::*;
     use crate::blind::{unmasked_terminal, with_base_field_beta, with_ring_disabled};
     use crate::tables::pubdata::w1_limbs;
-    use crate::tables::sponge::{SPONGE_PERMS, absorb};
+    use crate::tables::sponge::{PERM_SIB, absorb, cred_words};
 
     const VOTES: [u64; 4] = [3, 0, 2, 1];
     const WEIGHT: u64 = 3;
@@ -400,7 +399,7 @@ mod l0_tests {
     }
 
     #[test]
-    fn honest_proof_verifies() {
+    fn l0_honest_proof_verifies() {
         let (pkg, w) = ballot(1, WEIGHT);
         let cfg = ProverConfig::from_os().unwrap();
         let bytes = l0()
@@ -412,18 +411,34 @@ mod l0_tests {
         assert!(matches!(st.tables[5], Table::Sib(_)));
     }
 
-    /// F9: ballot tables for weight `w + 1`, credential and T_poly for `w`, T_sponge and T_sib
-    /// honest on the digest of `w + 1`: T_sib's `c` is not the one T_poly verifies (`c_coef`).
+    /// F9: a credential of weight `w` proved as `w + 1`. With its own sponge, T_sponge absorbs `w`
+    /// while T_tmss sends `w + 1` (`cred`); with a sponge honest on μ of `w + 1`, T_sib's `c` is
+    /// not the one T_poly verifies (`c_coef`).
     #[test]
-    fn neg_dig_send_other_weight_l0() {
+    fn neg_tmss_cred_other_weight_l0() {
         let (pkg, w) = ballot(0, WEIGHT + 1);
         let cred = fx().credential(0, WEIGHT);
         let vk = l0().vk();
-        let own = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
-        let mut m = verify_with_witness(vk, &credential_message(&own), &cred.signature).unwrap();
-        let digest = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT + 1);
-        m.keccak_inputs = absorb(&vk.tr, &digest, &w1_limbs(&m.w1)[..], |_, _| {});
-        let mut out = m.keccak_inputs[SPONGE_PERMS - 1];
+        let own = credential_message(&pkg.election_id, &pkg.voter_id, WEIGHT);
+        let rejected = |m: MldsaWitness| {
+            let cfg = ProverConfig::from_os().unwrap();
+            let p = (l0().prove_witness(&cfg, &pkg, &w, WEIGHT + 1, Some(Box::new(m)))).unwrap();
+            match l0().verify_statement(&pkg, &p.proof) {
+                Err(VerifyError::Stark(StarkError::Verify(e))) => {
+                    assert!(e.contains("Lookup"), "{e}")
+                }
+                other => panic!("not rejected by a bus: {other:?}"),
+            }
+            let bytes = l0().encode(&p.proof).unwrap();
+            assert!(l0().verify(&pkg, &bytes).is_err());
+        };
+        rejected(verify_with_witness(vk, &own, &cred.signature).unwrap());
+
+        let mut m = verify_with_witness(vk, &own, &cred.signature).unwrap();
+        let words = cred_words(&pkg.voter_id, WEIGHT + 1);
+        let w1 = w1_limbs(&m.w1);
+        m.keccak_inputs = absorb(&vk.tr, &pkg.election_id, &words, &w1[..], |_, _| {});
+        let mut out = m.keccak_inputs[PERM_SIB];
         keccak_f1600(&mut out);
         let mut squeeze = [0u8; SIB_BLOCK];
         for (dst, src) in squeeze
@@ -435,14 +450,7 @@ mod l0_tests {
         let (c, accepts) = sample_in_ball_block(&squeeze).unwrap();
         assert_ne!(c, m.c);
         m.sib = SibTrace { squeeze, accepts };
-        let cfg = ProverConfig::from_os().unwrap();
-        let p = (l0().prove_witness(&cfg, &pkg, &w, WEIGHT + 1, Some(Box::new(m)))).unwrap();
-        match l0().verify_statement(&pkg, &p.proof) {
-            Err(VerifyError::Stark(StarkError::Verify(e))) => assert!(e.contains("Lookup"), "{e}"),
-            other => panic!("not rejected by a bus: {other:?}"),
-        }
-        let bytes = l0().encode(&p.proof).unwrap();
-        assert!(l0().verify(&pkg, &bytes).is_err());
+        rejected(m);
     }
 
     /// A base-field LogUp `beta` (forced: a real one has probability about 2^-64) is never emitted:

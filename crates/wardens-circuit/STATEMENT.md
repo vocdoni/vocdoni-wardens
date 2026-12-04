@@ -25,7 +25,7 @@ order: table `i` receives the blind pair of table `i−1 mod m`.
 
 | Instances in order | Public beyond §Public values |
 |---|---|
-| Ballot, Tmss, Blake3, Keccak (9 perms), Sponge (perms 0..8), Sib, Poly | — |
+| Ballot, Tmss, Blake3, Keccak (10 perms), Sponge (perms 0..9), Sib, Poly | — |
 
 Proof bytes: `PROOF_VERSION (0x02) || postcard(BatchProof)`. The size cap applies before decoding;
 trailing or missing bytes and any other version are rejected.
@@ -33,7 +33,8 @@ trailing or missing bytes and any other version are rejected.
 Verification, in order: decode the proof; the statement and its setup are the election's, built
 once from the policy and the trusted CSP key (`tr` for T_sponge, `Â`, `T̂` for T_poly); public
 values; `stark::verify`. Nothing of the credential is public and nothing is checked natively: the
-full chain digest → `μ` → `c̃'` → `c` → `w1` is in the STARK (§R-DIG, §SPONGE, §SIB, §R-MLDSA).
+full chain `(eid, voter_id, weight)` → `μ` → `c̃'` → `c` → `w1` is in the STARK (§R-CRED, §SPONGE,
+§SIB, §R-MLDSA).
 The prover maps a credential whose SampleInBall exhausts one squeeze block to
 `ProveError::Exhausted`.
 
@@ -84,22 +85,22 @@ to lane `j / k`, slot `j % k`. `t_j = weight·v_j < 2^52` when `weighted`, else 
 | `PACK-LANE` | `active·(lane_l − Σ_{j: j/k = l} t_j·2^(B·(j%k))) = 0` |
 | `BUS-BALLOT` | send `(TAG_BALLOT, weight, lane_0..lane_{L−1})` on `ballot_out` with count `active` |
 
-The receiver (T_tmss) takes `lane_l` as the Shamir constant `a_{l,0}` and `weight` for R-DIG.
+The receiver (T_tmss) takes `lane_l` as the Shamir constant `a_{l,0}` and `weight` for R-CRED.
 
 ## §R-SHA
 
 Table T_tmss (`tables/tmss.rs`), height 128: one row per compression of
 `ballot::blake3_ref::schedule`, in its order. Per warden `i = 1..ν`: `MB0`, `MO0` (`MO1` if
-`L > 4`), `CB0..CB2` (`CB3` if `L = 8`); then `DB0`, `DB1`. At most
-`16·7 + 2 = 114` rows; the rest are padding. Row 0 also receives `ballot_out`.
+`L > 4`), `CB0..CB2` (`CB3` if `L = 8`). At most `16·7 = 112` rows; the rest are padding. Row 0
+also receives `ballot_out` and sends `cred` (§R-CRED).
 
 Main columns: `cv[8]`, `blk[16]`, `out[16]` (32-bit word values), `weight`, `a[L][θ]`, `kb[256]`
 (bits of `K_i`, bit `u` of byte `q` at `8q+u`), `sb[L][64]` (bits of `s_{i,l}`), `cinv[L]`.
-Preprocessed: `hash_row`, kind one-hot `{MB0, MO0, MO1, CB0..CB3, DB0, DB1}`, `com_last`,
+Preprocessed: `hash_row`, kind one-hot `{MB0, MO0, MO1, CB0..CB3}`, `com_last`,
 `wsel[ν]` (1 on the rows of warden `i`), `index` (`i`), `ipow[θ]` (`i^k`), `ctr_lo`, `ctr_hi`,
 `len`, `flags`, `cv_key`, `cv_const`, `cvc[8]`, `chain_next`, `same_cv_next`,
-`same_warden_next`, `ballot_row` (row 0), `dig_send` (`DB1`). Transition selectors are stored on
-the local row (`*_next`); no constraint reads a preprocessed next row (F1).
+`same_warden_next`, `ballot_row` (row 0). Transition selectors are stored on the local row
+(`*_next`); no constraint reads a preprocessed next row (F1).
 `S_l = Σ_k sb[l][k]·2^k` (in the field).
 
 | ID | Constraint |
@@ -145,17 +146,21 @@ i.e. the 64-bit integer is `< p`: the bytes hashed are `Fp::to_le_bytes` of the 
 `s_{i,l}`, which the warden's `open_share` recomputes. The STARK does not prove that `ct_i`
 encapsulates `K_i`; the warden's recomputation of `h_i` does.
 
-## §R-DIG
+## §R-CRED
 
-Credential digest (rows `DB0`, `DB1`): BLAKE3 derive-key with context
-`"vocdoni-wardens v1 csp-credential"` over `eid || voter_id || weight (u64 LE)` (72 bytes).
+The CSP credential is an ML-DSA-65 signature over the raw tuple `eid || voter_id || weight (u64
+LE)`; T_sponge absorbs it into `μ` (§SPONGE). `eid` is a T_sponge constant from the policy, which
+`public_values` requires to equal the package's. Row 0 of T_tmss sends the other two fields:
 
 | ID | Constraint |
 |---|---|
-| `DIG-SEND` | send `(TAG_DIGEST + w, out_w)` on `digest` with count `dig_send` (`DB1`), `w < 8` |
+| `TMSS-CRED` | send `(TAG_CRED + w, Σ_{t<4} pv[40 + 4w + t]·256^t)` for `w < 8` and `(TAG_CRED + 8, weight)` on `cred` with count `ballot_row` |
 
-`DB1` word 0 is `weight` and word 1 is 0 (`B3-MSG`), so the digested weight is the integer
-`< 2^32` that T_ballot range-checks and `TMSS-CARRY` carries from row 0.
+`pv[40..72]` are the package's voter_id bytes, set by the verifier. `weight` on row 0 is the value
+`TMSS-BALLOT` receives from T_ballot, which range-checks it to `[1, max_weight]`, below `2^32`.
+T_sponge receives each word as `blk_{2s} + 2^16·blk_{2s+1}` of Boolean bits (`SPG-CRED`) and fixes
+the weight's high word to 0, so `μ` absorbs exactly the voter's id and the u64 LE bytes of the
+ballot's weight.
 
 ## §BLAKE3
 
@@ -179,8 +184,6 @@ chunk, chunk counter 0, unused bytes zero.
 | `MO_t` | `MO0`: `chain_next` from `MB0`; `MO1`: `same_cv_next` from `MO0` | `t` | 56 | 26 | mask 64..119 |
 | `CB0` | `cv_const`: share-commit context key | 0 | 64 | 65 | commitment 0..63 |
 | `CB_b`, `b ≥ 1` | `chain_next` from `CB_{b−1}` | 0 | 64, last `129 + 8L − 64(n−1)` | 64 (`+10` if last) | commitment `64b..` |
-| `DB0` | `cv_const`: credential context key | 0 | 64 | 65 | digest 0..63 |
-| `DB1` | `chain_next` from `DB0` | 0 | 8 | 74 | digest 64..71 |
 
 Context keys are BLAKE3 of the context string with DERIVE_KEY_CONTEXT (flags 43), computed
 natively by prover and verifier (`blake3_ref::context_key`). `TmssAir::new` refuses a schedule
@@ -193,8 +196,8 @@ in which a hash row has other than exactly one cv rule. T_tmss constraints:
 | `B3-MSG` | per kind and word: `kind·(blk_w − Σ_t byte(4w+t)·256^t) = 0` |
 
 `byte(p)` is a constant (label or 0), a public byte (`pv[8..104]`), `index`, a `K_i` byte
-`Σ_u kb[8q+u]·2^u` or an `s_{i,l}` byte `Σ_u sb[l][8q+u]·2^u`, following the layouts of §R-MASK,
-§R-COM and §R-DIG; `DB1` word 0 is `weight`, word 1 is 0. Bytes built from Boolean bits are in
+`Σ_u kb[8q+u]·2^u` or an `s_{i,l}` byte `Σ_u sb[l][8q+u]·2^u`, following the layouts of §R-MASK
+and §R-COM. Bytes built from Boolean bits are in
 `[0, 255]`, so one set of bits gives both the aligned key words of `MB0` and the shifted bytes
 of the commitment.
 
@@ -238,7 +241,7 @@ Preprocessed (F1: transition selectors are stored on the row before): `used`, `f
 | `SPG-CHAIN` | `chain_next·(next.in_t − Σ_k (ob_{16t+k} + next.bb_{16t+k} − 2·ob_{16t+k}·next.bb_{16t+k})·2^k) = 0` |
 | `SPG-KIN` | receive `(tag_in, in_0..3)` on `keccak` with count `−used` |
 | `SPG-KOUT` | receive `(tag_out, out_0..3)` on `keccak` with count `−used` |
-| `SPG-DIG` | receive `(dtag_s, blk_{2s} + 2^16·blk_{2s+1})` on `digest` with count `−dsel_s`, `s ∈ {0, 1}` |
+| `SPG-CRED` | receive `(dtag_s, blk_{2s} + 2^16·blk_{2s+1})` on `cred` with count `−dsel_s`, `s ∈ {0, 1}` |
 | `SPG-W1` | receive `(wtag0 + t, blk_t)` on `w1` with count `−wsel`, `t < 4` |
 | `SPG-SIGN` | send `(TAG_SIGN, out_0..3)` on `sib_sign` with count `sign_send` |
 | `SPG-BYTES` | send `(btag0 + u, byte_u)` on `sib_byte` with count `byte_send`, `u < 8` |
@@ -246,37 +249,45 @@ Preprocessed (F1: transition selectors are stored on the row before): `used`, `f
 Schedule (normative, built by `sponge::schedule`; `tag_in = TAG_KECCAK + 64p + 2ℓ`,
 `tag_out = tag_in + 1` on every used row). Lanes `ℓ ≥ 17` (capacity) have block 0 (`fix`) in
 every permutation. Padding is SHAKE's `0x1F` after the message and `0x80` in byte 135.
-- `p = 0` (`fresh`; `μ = SHAKE256(tr || 0x00 0x00 || tag(33) || 0x00 || digest(32), 64)`, 132 bytes):
-  `ℓ 0..7` `cblk = tr`; `ℓ 8..11` constants (`00 00`, tag bytes 0..29); `ℓ 12` limbs 0, 1 constants
-  (tag bytes 30..32, `0x00`), limbs 2, 3 digest word 0 (`dsel_1`); `ℓ 13..15` digest words
-  `2ℓ − 25` (`dsel_0`) and `2ℓ − 24` (`dsel_1`); `ℓ 16` limbs 0, 1 digest word 7 (`dsel_0`),
-  limb 2 = `0x001F`, limb 3 = `0x8000`.
-- `p = 1` (`fresh`; first block of `SHAKE256(μ || w1Encode(w1))`, 832 bytes = 7 blocks):
-  `ℓ 0..7` `copy` of perm 0's output (μ); `ℓ 8..16` w1 lanes `0..8` (`wtag0 = TAG_W1 + 4Λ`).
-- `p = 2..6` (`chain`): `ℓ 0..16` w1 lane `Λ = 9 + 17(p − 2) + ℓ`.
-- `p = 7` (`chain`): `ℓ 0, 1` w1 lanes 94, 95; `ℓ 2` limb 0 = `0x001F`; `ℓ 16` limb 3 = `0x8000`;
+- `p = 0, 1` (`μ = SHAKE256(tr || 0x00 0x00 || tag(33) || 0x00 || eid || voter_id || weight u64 LE,
+  64)`, 172 bytes: `eid` at 100, voter_id at 132, weight at 164, `0x1F` at 172, `0x80` at 271).
+  `p = 0` (`fresh`): `ℓ 0..7` `cblk = tr`; `ℓ 8..11` and `ℓ 12` limbs 0, 1 constants (`00 00`, tag
+  bytes, `0x00`); `ℓ 12` limbs 2, 3 to `ℓ 16` limbs 0, 1 `eid` (constants from the policy);
+  `ℓ 16` limbs 2, 3 `cred` word 0 (`dsel_1`). `p = 1` (`chain`): `ℓ 0..2` `cred` words `2ℓ + 1`
+  (`dsel_0`) and `2ℓ + 2` (`dsel_1`); `ℓ 3` `cred` word 7 (`dsel_0`) and word 8, the weight
+  (`dsel_1`); `ℓ 4` limbs 0, 1 = 0 (the weight's high word), limb 2 = `0x001F`, limb 3 = 0;
+  `ℓ 5..15` 0; `ℓ 16` limbs 0..2 = 0, limb 3 = `0x8000`.
+- `p = 2` (`fresh`; first block of `SHAKE256(μ || w1Encode(w1))`, 832 bytes = 7 blocks):
+  `ℓ 0..7` `copy` of perm 1's output (μ); `ℓ 8..16` w1 lanes `0..8` (`wtag0 = TAG_W1 + 4Λ`).
+- `p = 3..7` (`chain`): `ℓ 0..16` w1 lane `Λ = 9 + 17(p − 3) + ℓ`.
+- `p = 8` (`chain`): `ℓ 0, 1` w1 lanes 94, 95; `ℓ 2` limb 0 = `0x001F`; `ℓ 16` limb 3 = `0x8000`;
   other rate limbs 0.
-- `p = 8` (`fresh`; SampleInBall): `ℓ 0..5` `copy` of perm 7's output (`c̃'` is never a
+- `p = 9` (`fresh`; SampleInBall): `ℓ 0..5` `copy` of perm 8's output (`c̃'` is never a
   witness); `ℓ 6` limb 0 = `0x001F`; `ℓ 16` limb 3 = `0x8000`. Row `ℓ = 0` sends the sign lane,
   rows `ℓ 1..16` send squeeze bytes `8ℓ..8ℓ+7` (`btag0 = TAG_SIBB + 8ℓ`).
+
+`SpongeAir::new(tr, eid)`: the preprocessed trace holds the CSP key's `tr` and the election's
+`eid`, so the setup is per election.
 
 Soundness.
 - Each used row has exactly one input rule (`fresh`, or `chain_next` on the row before) and each
   block limb exactly one source (`fix`, `copy_next` on the row before, `dsel`, `wsel`); a unit test
-  checks both on the preprocessed columns, and that the schedule evaluated natively equals the nine
-  permutation inputs `mldsa_ref` records.
+  checks both on the preprocessed columns, that `dsel` is set exactly on the nine `cred` word
+  positions above, and that the schedule evaluated natively equals the ten permutation inputs
+  `mldsa_ref` records.
 - `SPG-KIN`/`SPG-KOUT` against `KEC-SEND` with unique tags: the sponge's `(in, out)` of every
   `(p, ℓ)` are the input and output of T_keccak's permutation `p`, so `out = Keccak-f(in)`.
 - Fresh rows: `in = blk`, so the capacity starts at zero. Chain rows: `in = out_prev ⊕ blk` limb by
   limb, with `ob`, `bb` Boolean (the XOR is exact on bits), and capacity blocks fixed to 0.
-- `SPG-DIG` receives the 8 words T_tmss sends (`DIG-SEND`, the BLAKE3 credential digest of
-  `eid || voter_id || weight` with the ballot's weight); a word is `< 2^32` on both sides.
+- `SPG-CRED` receives the 9 words T_tmss sends (`TMSS-CRED`: the public voter_id and the ballot's
+  weight); a word is `< 2^32` on both sides, and `eid` is fixed, so the μ input carries the
+  credential tuple of this election, voter and ballot weight byte for byte.
   `SPG-W1` receives the 384 limbs T_poly sends (`POLY-W1`, the w1Encode byte order, tags unique),
   so the absorbed message is `μ || w1Encode(w1)` byte for byte.
 - With T_poly this is ML-DSA-65 verification of the credential message for the ballot's weight: a
-  credential for another weight gives another digest, μ and `c̃'`, hence another `c` than the one
-  T_poly verifies (`neg_dig_send_other_weight_l0`).
-- `SPG-SIGN` and `SPG-BYTES` send perm 8's squeeze block (sign lane, then bytes 8..135 with
+  credential for another weight gives another μ and `c̃'`, hence another `c` than the one T_poly
+  verifies (`neg_tmss_cred_other_weight_l0`).
+- `SPG-SIGN` and `SPG-BYTES` send perm 9's squeeze block (sign lane, then bytes 8..135 with
   unique tags) to T_sib, which samples the private `c` from it (§SIB).
 - Every constraint has degree ≤ 3 (`SPG-CHAIN` is 3); T_sponge opens all own columns on the next
   row, T_keccak `KeccakAir`'s list (F1).
@@ -284,8 +295,8 @@ Soundness.
 ## §SIB
 
 Table T_sib (`tables/sib.rs`), height 256: `c = SampleInBall(c̃')` exactly as FIPS 204 Algorithm 29
-(ml-dsa 0.1.2 `sampling.rs`) on the first SHAKE256 squeeze block of perm 8 (§SPONGE), whose input is
-`c̃'` copied from perm 7's output, so `c̃'` is never a witness. Bytes 0..7 are the sign bits
+(ml-dsa 0.1.2 `sampling.rs`) on the first SHAKE256 squeeze block of perm 9 (§SPONGE), whose input is
+`c̃'` copied from perm 8's output, so `c̃'` is never a witness. Bytes 0..7 are the sign bits
 (LE u64), bytes 8..135 the position candidates. Row `r < 128` holds the state before byte `8 + r`;
 row 128 holds the final state; rows 128..255 emit it. Step `s < 49` places position `i = 207 + s`.
 
@@ -335,18 +346,19 @@ Soundness.
 - Signs: `hb` is the received sign lane (16-bit limbs of the squeeze's lane 0, `SPG-SIGN`), carried
   unchanged, and step `s` uses bit `s` = bit `i + τ − 256` of FIPS 204.
 - Bytes: `SIB-BYTE` against `SPG-BYTES` with unique tags `TAG_SIBB + 8 + r` binds row `r` to squeeze
-  byte `8 + r` of perm 8; both sides decompose the byte into 8 Boolean bits.
+  byte `8 + r` of perm 9; both sides decompose the byte into 8 Boolean bits.
 - Exhaustion: `SIB-DONE` requires all 49 steps within the 128 candidate bytes of one block (spec
   R-MLDSA; an honest signature needs more with probability about 2^-140, and the prover returns
   `ProveError::Exhausted`). Exactly 49 positions are written, so `c` has weight 49.
 - Emit: `SIB-SHIFT` moves the frozen state two positions per row, so row `128 + t` holds
   `c[2t]`, `c[2t+1]` in its first two columns, sent with tags `TAG_C + 2t`, `TAG_C + 2t + 1`.
   T_poly receives each `(TAG_C + m, c[m])` once (`POLY-C`), so T_poly verifies with this `c`.
-- Credential binding at L0: T_tmss digests `eid || voter_id || weight` with the ballot's private
-  weight (§R-DIG), T_sponge derives `μ` and `c̃' = SHAKE256(μ || w1Encode(w1))` with `w1` from
-  T_poly and squeezes perm 8 from `c̃'`, T_sib samples `c` from it, and T_poly proves
-  `w1 = UseHint(h, A·z − c·t1·2^13)`. A credential for another weight gives another `c` than the
-  one T_poly verifies (`neg_dig_send_other_weight_l0`, rejected on `c_coef`).
+- Credential binding at L0: T_sponge absorbs `eid || voter_id || weight` into `μ`, with `eid` fixed
+  by the policy and voter_id and the ballot's private weight from T_tmss (§R-CRED), derives
+  `c̃' = SHAKE256(μ || w1Encode(w1))` with `w1` from T_poly and squeezes perm 9 from `c̃'`, T_sib
+  samples `c` from it, and T_poly proves `w1 = UseHint(h, A·z − c·t1·2^13)`. A credential for
+  another weight gives another `c` than the one T_poly verifies (`neg_tmss_cred_other_weight_l0`,
+  rejected on `cred` or `c_coef`).
 
 ## §R-MLDSA
 
@@ -450,7 +462,7 @@ Boolean-constrained. This section has no group ID.
 | `blind` | 2 | `(rho0, rho1)` | every table `+b_send` → next table `−b_recv` |
 | `ballot_out` | 2+L | `(TAG_BALLOT=1, weight, lane_0..lane_{L−1})` | Ballot `+active` → Tmss `−ballot_row` |
 | `blake3` | 44 | `(cv[8], block[16], ctr_lo, ctr_hi, len, flags, out[16])` | Blake3 `+used` → Tmss `−hash_row` |
-| `digest` | 2 | `(0x100+w, word_w)` | Tmss `+dig_send` → Sponge `−dsel_s` |
+| `cred` | 2 | `(0x100+w, word_w)`, `w < 8` voter_id words, `w = 8` weight | Tmss `+ballot_row` ×9 → Sponge `−dsel_s` |
 | `keccak` | 5 | `(0x1000+64p+2ℓ+io, limb0..3)` | Keccak `+kexp` → Sponge `−used` |
 | `w1` | 2 | `(0x200+64i+g, limb16)` | Poly `+lend` → Sponge `−wsel` |
 | `sib_sign` | 5 | `(0x400, limb0..3)` | Sponge `+sign_send` → Sib `−first` |

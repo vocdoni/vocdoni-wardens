@@ -53,7 +53,7 @@ impl Statement {
             Table::Tmss(tmss),
             Table::Blake3(blake3),
             Table::Keccak(KeccakTable::new(SPONGE_PERMS)?),
-            Table::Sponge(SpongeAir::new(&vk.tr)),
+            Table::Sponge(SpongeAir::new(&vk.tr, &p.wardens.election_id)),
             Table::Sib(SibAir),
             Table::Poly(PolyAir::new(vk.clone())),
         ];

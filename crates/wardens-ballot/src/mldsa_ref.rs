@@ -29,15 +29,17 @@ const Z_POLY_LEN: usize = 640;
 const HINT_LEN: usize = OMEGA + K;
 pub const SIG_LEN: usize = C_TILDE_LEN + L * Z_POLY_LEN + HINT_LEN;
 pub const W1_ENC_LEN: usize = K * N / 2;
-/// `"vocdoni-wardens v1 csp-credential" || 0x00 || digest`.
-pub const MSG_LEN: usize = 66;
+/// `"vocdoni-wardens v1 csp-credential" || 0x00 || eid || voter_id || weight u64 LE`.
+pub const MSG_LEN: usize = 106;
 /// Bytes of the SampleInBall squeeze block (one SHAKE256 rate).
 pub const SIB_BLOCK: usize = 136;
 
 const _: () = assert!(PK_LEN == wardens_crypto::USER_PK_LEN);
 const _: () = assert!(SIG_LEN == wardens_crypto::USER_SIG_LEN);
-const _: () =
-    assert!(wardens_crypto::DOMAIN_PREFIX.len() + csp::CREDENTIAL_TAG.len() + 1 + 32 == MSG_LEN);
+const _: () = assert!(
+    wardens_crypto::DOMAIN_PREFIX.len() + csp::CREDENTIAL_TAG.len() + 1 + csp::CREDENTIAL_TUPLE_LEN
+        == MSG_LEN
+);
 
 const QU: u64 = Q as u64;
 
@@ -64,8 +66,8 @@ pub struct SibTrace {
 }
 
 /// Everything T_poly, T_keccak, T_sponge and T_sib need; secret, so no Debug or Clone.
-/// Coefficient vectors are indexed `[poly][m]`; `keccak_inputs` holds 9 permutation input
-/// states: 0 = μ block, 1..7 = the blocks of `SHAKE256(μ || w1Encode(w1))`, 8 = SampleInBall.
+/// Coefficient vectors are indexed `[poly][m]`; `keccak_inputs` holds 10 permutation input
+/// states: 0, 1 = μ blocks, 2..8 = the blocks of `SHAKE256(μ || w1Encode(w1))`, 9 = SampleInBall.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct MldsaWitness {
     pub z: [[i32; N]; L],
@@ -99,14 +101,17 @@ impl MldsaWitness {
     }
 }
 
-/// The 66-byte message the CSP signs: `"vocdoni-wardens v1 csp-credential" || 0x00 || digest`.
-pub fn credential_message(digest: &[u8; 32]) -> [u8; MSG_LEN] {
+/// The 106-byte message the CSP signs: `"vocdoni-wardens v1 csp-credential" || 0x00 || tuple`,
+/// `tuple = eid || voter_id || weight u64 LE` (`csp::credential_tuple`).
+pub fn credential_message(eid: &[u8; 32], voter_id: &[u8; 32], weight: u64) -> [u8; MSG_LEN] {
     let mut out = [0u8; MSG_LEN];
     let src = wardens_crypto::DOMAIN_PREFIX
         .bytes()
         .chain(csp::CREDENTIAL_TAG.bytes())
         .chain([0])
-        .chain(digest.iter().copied());
+        .chain(eid.iter().copied())
+        .chain(voter_id.iter().copied())
+        .chain(weight.to_le_bytes());
     for (o, b) in out.iter_mut().zip(src) {
         *o = b;
     }
@@ -408,7 +413,7 @@ pub fn verify_with_witness(
 ) -> Result<MldsaWitness, MldsaError> {
     let (c_tilde, z, h) = sig_decode(sig)?;
 
-    // μ = SHAKE256(tr || 0x00 || 0x00 || M, 64): one block.
+    // μ = SHAKE256(tr || 0x00 || 0x00 || M, 64): 172 bytes, two absorb blocks.
     let mut mu_xof = Sponge::shake256();
     mu_xof.absorb(&vk.tr);
     mu_xof.absorb(&[0, 0]);
@@ -433,7 +438,7 @@ pub fn verify_with_witness(
         r0: [[0; N]; K],
         quot: [[0; N]; K],
         w1: [[0; N]; K],
-        keccak_inputs: Vec::with_capacity(9),
+        keccak_inputs: Vec::with_capacity(10),
         sib: SibTrace { squeeze, accepts },
     };
     let y = Zeroizing::new(lattice_y(&vk.a_coeff, &vk.t1_2d, &w.z, &w.c));
@@ -588,9 +593,12 @@ mod tests {
 
     #[test]
     fn credential_message_matches_signing_message() {
-        let digest = [0xA5; 32];
-        let want = wardens_crypto::signing_message(csp::CREDENTIAL_TAG, &digest);
-        assert_eq!(credential_message(&digest).to_vec(), want);
+        let (eid, vid) = ([0xA5; 32], [0x5A; 32]);
+        for weight in [1, 7, u64::from(u32::MAX), u64::MAX] {
+            let tuple = csp::credential_tuple(&eid, &vid, weight);
+            let want = wardens_crypto::signing_message(csp::CREDENTIAL_TAG, &tuple);
+            assert_eq!(credential_message(&eid, &vid, weight).to_vec(), want);
+        }
     }
 
     /// Algorithm 29 with an unbounded squeeze, as ml-dsa runs it.

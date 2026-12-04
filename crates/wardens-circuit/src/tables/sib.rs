@@ -408,14 +408,16 @@ mod tests {
     use crate::stark::{StarkError, prove, setup, verify};
     use crate::tables::keccak::{KeccakTable, fill_keccak};
     use crate::tables::sponge::testkit::base;
-    use crate::tables::sponge::{self, SPG_BYTES, SPG_SIGN, SPONGE_PERMS, SpongeAir, fill_sponge};
+    use crate::tables::sponge::{
+        self, PERM_SIB, SPG_BYTES, SPG_SIGN, SPONGE_PERMS, SpongeAir, fill_sponge,
+    };
     use crate::tables::{Table, fill_ring};
 
     type Batch = (Vec<Table>, Vec<RowMajorMatrix<Val>>);
 
-    /// The squeeze block of a real credential signature: perm 8's output, bytes 0..135.
+    /// The squeeze block of a real credential signature: perm 9's output, bytes 0..135.
     fn squeeze() -> [u8; SIB_BLOCK] {
-        let mut s = base().inputs[SPONGE_PERMS - 1];
+        let mut s = base().inputs[PERM_SIB];
         keccak_f1600(&mut s);
         let bytes: Vec<u8> = s.iter().flat_map(|l| l.to_le_bytes()).collect();
         bytes[..SIB_BLOCK].try_into().unwrap()
@@ -478,16 +480,13 @@ mod tests {
         move |r| if r == row { tw } else { Tweak::default() }
     }
 
-    /// T_keccak and T_sponge of the real L0 sponge, T_sib over `sib`, the digest and w1 feed of
+    /// T_keccak and T_sponge of the real L0 sponge, T_sib over `sib`, the `cred` and w1 feed of
     /// the sponge, and a `c` receiver for what T_sib emits.
     fn sponge_to_sib(sib: RowMajorMatrix<Val>) -> Batch {
         let b = base();
-        let air = SpongeAir::new(&b.tr);
-        let words = core::array::from_fn(|w| {
-            u32::from_le_bytes(b.digest[4 * w..4 * w + 4].try_into().unwrap())
-        });
+        let air = SpongeAir::new(&b.tr, &b.eid);
         let feed = sponge::Feed {
-            digest: words,
+            cred: b.cred,
             w1: b.w1.clone(),
             squeeze: None,
         };
@@ -854,21 +853,37 @@ mod tests {
         run(&sponge_to_sib(fill_sib(&squeeze(), |_| Tweak::default()).0)).unwrap();
     }
 
-    /// T_sib's sign lane differs from perm 8's output lane 0 in one limb.
-    #[test]
-    fn neg_spg_sign_lane_limb_changed() {
+    /// T_sib's sign lane differs from perm 9's output lane 0 in one limb.
+    fn sign_lane_limb_changed() -> Batch {
         let mut other = squeeze();
         other[5] ^= 0x10;
-        let batch = sponge_to_sib(fill_sib(&other, |_| Tweak::default()).0);
-        assert_bus_caught(&[SPG_SIGN, SIB_SIGN], &batch);
+        sponge_to_sib(fill_sib(&other, |_| Tweak::default()).0)
     }
 
-    /// T_sib consumes another squeeze byte than perm 8 output.
     #[test]
-    fn neg_spg_bytes_squeeze_byte_changed() {
+    fn neg_spg_sign_lane_limb_changed() {
+        assert_rejected(&sign_lane_limb_changed(), "Lookup");
+    }
+
+    #[test]
+    fn kill_spg_sign_lane_limb_changed_verifies() {
+        with_disabled(&[SPG_SIGN, SIB_SIGN], || run(&sign_lane_limb_changed())).unwrap();
+    }
+
+    /// T_sib consumes another squeeze byte than perm 9 output.
+    fn squeeze_byte_changed() -> Batch {
         let mut other = squeeze();
         other[SIB_BLOCK - 1] ^= 0x80;
-        let batch = sponge_to_sib(fill_sib(&other, |_| Tweak::default()).0);
-        assert_bus_caught(&[SPG_BYTES, SIB_BYTE], &batch);
+        sponge_to_sib(fill_sib(&other, |_| Tweak::default()).0)
+    }
+
+    #[test]
+    fn neg_spg_bytes_squeeze_byte_changed() {
+        assert_rejected(&squeeze_byte_changed(), "Lookup");
+    }
+
+    #[test]
+    fn kill_spg_bytes_squeeze_byte_changed_verifies() {
+        with_disabled(&[SPG_BYTES, SIB_BYTE], || run(&squeeze_byte_changed())).unwrap();
     }
 }
