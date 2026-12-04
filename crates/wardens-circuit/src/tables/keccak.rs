@@ -142,6 +142,8 @@ pub fn keccak_trace(
 }
 
 /// Rows of `inputs`, then all-zero permutations up to `height` rows; no shape check.
+/// `padded` holds `K_i` and shares and is moved into upstream `generate_trace_rows`, which
+/// drops it unwiped; no upstream API borrows, so this copy is not zeroized.
 pub(crate) fn fill_keccak(inputs: &[[u64; 25]], height: usize) -> RowMajorMatrix<Val> {
     let mut padded = inputs.to_vec();
     padded.resize((height / NUM_ROUNDS).max(inputs.len()), [0; 25]);

@@ -266,7 +266,7 @@ macro_rules! level_suite {
                 let mut big = b.proof.clone();
                 big.resize(MAX_PROOF_BYTES + 1, 0);
                 e.assert_invalid(&b.pkg, Some(&big), "oversize");
-                for v in [0, 1, PROOF_VERSION + 1, 0xff] {
+                for v in [0, 1, PROOF_VERSION + 1, PROOF_VERSION ^ 0x10, 0xff] {
                     let mut bad = b.proof.clone();
                     bad[0] = v;
                     e.assert_invalid(&b.pkg, Some(&bad), &format!("version {v}"));

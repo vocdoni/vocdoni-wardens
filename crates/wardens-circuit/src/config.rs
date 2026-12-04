@@ -266,7 +266,7 @@ mod tests {
         Instance {
             air: StarkAirParams {
                 num_constraints: constraints,
-                max_constraint_degree: 3,
+                max_constraint_degree: 4,
                 num_quotient_chunks: 8,
                 max_combo: 2,
             },

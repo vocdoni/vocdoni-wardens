@@ -28,7 +28,7 @@ order: table `i` receives the blind pair of table `i−1 mod m`.
 |---|---|
 | Ballot, Tmss, Keccak (`10 + 2ν` perms), Sponge (perms 0..9), Sib, Poly | — |
 
-Proof bytes: `PROOF_VERSION (0x02) || postcard(BatchProof)`. The size cap applies before decoding;
+Proof bytes: `PROOF_VERSION (0x02 for P8, 0x12 for P16) || postcard(BatchProof)`. The size cap applies before decoding;
 trailing or missing bytes and any other version are rejected.
 
 Verification, in order: decode the proof; the statement and its setup are the election's, built
