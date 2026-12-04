@@ -43,7 +43,8 @@ ballot mode, the degree bound and the shares from item 4, the masks and their or
 public `e_i` and `h_i`, and freshness from `eid`, `voter_id` and `nonce`, which go into `ctx` and so into every hash.
 A voter who shifts the shares by `δ_i = g(i)` (the attack that moves the tally) fails item 4.
 
-The public inputs are the policy digest, `eid`, `voter_id`, `nonce`, every `e_i` and every
+The public inputs are the policy digest, `eid`, `voter_id`, `nonce`, `ctx`, the package digest
+(the wardens `pkg_digest` of the whole package, ciphertexts included), every `e_i` and every
 `h_i`. The verifier rebuilds them from the package and its own copy of the policy. It never reads
 them from the proof.
 
@@ -54,6 +55,11 @@ The STARK does not prove that the ciphertext for warden
 the mask and the commitment `h_i`, and the proof has already tied `h_i` to the share. A bad
 ciphertext only stops that warden from opening the voter's own ballot. It cannot move another
 ballot or the tally. Leaving ML-KEM out keeps the proof much smaller.
+
+The ciphertexts are still bound to the proof, through the package digest in the public inputs.
+No constraint reads that digest; the Fiat-Shamir transcript binds it. A relay that changes or swaps
+a ciphertext therefore gets the proof rejected and cannot have an honest ballot excluded at the
+tally, even without the voter's signature over the package.
 
 `crates/circuit/STATEMENT.md` is the exact statement: every table, column and constraint group
 with its ID, and why each group is sound.
@@ -212,7 +218,8 @@ on the policy, so it is built once per election and cached.
   a proof from the other one is rejected by its version byte. Neither reaches 128 bits.
 - Binding. The policy digest is a public value, so a proof is bound to one election's
   parameters. Everything else public comes from the package. `ctx` is recomputed by the verifier
-  from the package, so a proof cannot reuse another package's nonce.
+  from the package, so a proof cannot reuse another package's nonce. The package digest is
+  recomputed the same way, so a proof covers the whole package, ML-KEM ciphertexts included.
 - Untrusted input. Proofs above 8 MiB are refused before decoding. Decoding is strict
   (version byte, exact framing), the validator never panics (it also catches unwinds), and
   library crates forbid `unsafe` and never `unwrap` untrusted bytes.

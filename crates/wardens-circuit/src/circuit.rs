@@ -353,7 +353,7 @@ mod l0_tests {
     use ballot::keccak_ref::keccak_f1600;
     use ballot::mldsa_ref::{SIB_BLOCK, SibTrace, sample_in_ball_block};
     use ballot::mode::BallotMode;
-    use ballot::public::{PV_CTX, PV_NONCE};
+    use ballot::public::{PV_CTX, PV_E, PV_NONCE, PV_PKG_DIGEST};
     use ballot::testing::{Fixture, fixture};
     use csp::{Allowlist, CspSigningKey, Issuer, MemoryStore};
     use rand::SeedableRng;
@@ -532,9 +532,9 @@ mod l0_tests {
         assert_rejected(&pkg, &w, WEIGHT, m, OOD);
     }
 
-    /// The verifier computes ctx from the package (F10, F14): a proof whose public nonce bytes
-    /// are another package's but whose ctx is its own satisfies every constraint, as none reads
-    /// the nonce, and is still rejected for that package.
+    /// The verifier computes ctx from the package (F10, F14): a proof whose nonce and package
+    /// digest are another package's but whose ctx is its own satisfies every constraint, as none
+    /// reads the nonce or the digest, and is still rejected for that package.
     #[test]
     fn ctx_is_recomputed_from_the_package_nonce() {
         let (pkg, w) = ballot(0, WEIGHT);
@@ -548,14 +548,15 @@ mod l0_tests {
             .unwrap();
         let mut other = pkg.clone();
         other.nonce[31] ^= 1;
+        let own = c.instance_pvs(st, &other).unwrap();
         let mut pvs = c.instance_pvs(st, &pkg).unwrap();
         let tmss = st
             .tables
             .iter()
             .position(|t| matches!(t, Table::Tmss(_)))
             .unwrap();
-        for (pv, &b) in pvs[tmss][PV_NONCE..PV_CTX].iter_mut().zip(&other.nonce) {
-            *pv = Val::from_u8(b);
+        for i in (PV_NONCE..PV_CTX).chain(PV_PKG_DIGEST..PV_E) {
+            pvs[tmss][i] = own[tmss][i];
         }
         let cfg = ProverConfig::from_os().unwrap();
         let proof = stark::prove(&cfg, &s.pd, &st.tables, &traces.0, &pvs).unwrap();
@@ -570,7 +571,6 @@ mod l0_tests {
             )
         };
         verify(&pvs).unwrap();
-        let own = c.instance_pvs(st, &other).unwrap();
         let differ: Vec<usize> = (0..own[tmss].len())
             .filter(|&i| own[tmss][i] != pvs[tmss][i])
             .collect();

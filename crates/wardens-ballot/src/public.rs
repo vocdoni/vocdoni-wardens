@@ -1,10 +1,11 @@
 //! Public values layout of the T_tmss instance (spec F6, plan §Public values).
 //!
 //! One field element each: params_digest as 8 words; eid, voter_id, nonce as 32 bytes each;
-//! ctx as 8 words; `e_{i,l}` warden-major (`Package.e` order); `h_i` as 8 words per warden.
-//! A word is the little-endian u32 of 4 consecutive bytes.
-use wardens_crypto::ballot_ctx;
-use wardens_protocol::package::Package;
+//! ctx as 8 words; the package digest as 8 words; `e_{i,l}` warden-major (`Package.e` order);
+//! `h_i` as 8 words per warden. A word is the little-endian u32 of 4 consecutive bytes.
+use wardens_crypto::{CT_LEN, ballot_ctx};
+use wardens_protocol::encoding::Writer;
+use wardens_protocol::package::{HEADER_LEN, PACKAGE_VERSION, Package, pkg_digest};
 
 use crate::params::StarkElectionParams;
 
@@ -18,8 +19,11 @@ pub const PV_VOTER_ID: usize = 40;
 pub const PV_NONCE: usize = 72;
 /// Offset of the ballot context words, `ballot_ctx(eid, voter_id, nonce)` (F10, F14).
 pub const PV_CTX: usize = 104;
+/// Offset of the words of `pkg_digest(package_bytes(pkg))`, the digest the hub computes. No
+/// constraint reads them: only the transcript binds them, and with them the ciphertexts.
+pub const PV_PKG_DIGEST: usize = 112;
 /// Offset of `e_{1,1}`.
-pub const PV_E: usize = 112;
+pub const PV_E: usize = 120;
 
 /// Why public values cannot be built from a package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -30,6 +34,8 @@ pub enum LayoutError {
     ECount,
     #[error("package has the wrong number of commitments")]
     HCount,
+    #[error("package has the wrong number of ciphertexts")]
+    CtCount,
 }
 
 /// Offset of the `h_1` words.
@@ -37,7 +43,7 @@ pub fn pv_h(nu: usize, lanes: usize) -> usize {
     PV_E.saturating_add(nu.saturating_mul(lanes))
 }
 
-/// `112 + ν·L + 8ν`.
+/// `120 + ν·L + 8ν`.
 pub fn num_public_values(nu: usize, lanes: usize) -> usize {
     pv_h(nu, lanes).saturating_add(nu.saturating_mul(8))
 }
@@ -49,6 +55,29 @@ pub fn words_le(bytes: &[u8; 32]) -> [u64; 8] {
         *o = u64::from(u32::from_le_bytes(*c));
     }
     out
+}
+
+/// The wire bytes `parse_package` read `pkg` from: that parse is strict, so this is its inverse.
+pub fn package_bytes(pkg: &Package) -> Vec<u8> {
+    let len = HEADER_LEN
+        .saturating_add(pkg.e.len().saturating_mul(8))
+        .saturating_add(pkg.cts.len().saturating_mul(CT_LEN))
+        .saturating_add(pkg.h.len().saturating_mul(32));
+    let mut w = Writer::with_capacity(len);
+    w.u8(PACKAGE_VERSION)
+        .raw(&pkg.election_id)
+        .raw(&pkg.voter_id)
+        .raw(&pkg.nonce);
+    for &e in &pkg.e {
+        w.fp(e);
+    }
+    for ct in &pkg.cts {
+        w.raw(ct.as_bytes());
+    }
+    for h in &pkg.h {
+        w.raw(h);
+    }
+    w.finish()
 }
 
 /// Builds the public values from the parsed package and the verifier's own policy, never from
@@ -65,6 +94,9 @@ pub fn public_values(p: &StarkElectionParams, pkg: &Package) -> Result<Vec<u64>,
     if pkg.h.len() != nu {
         return Err(LayoutError::HCount);
     }
+    if pkg.cts.len() != nu {
+        return Err(LayoutError::CtCount);
+    }
     let mut pv = Vec::with_capacity(num_public_values(nu, lanes));
     pv.extend(words_le(&p.digest()));
     for bytes in [&pkg.election_id, &pkg.voter_id, &pkg.nonce] {
@@ -75,6 +107,7 @@ pub fn public_values(p: &StarkElectionParams, pkg: &Package) -> Result<Vec<u64>,
         &pkg.voter_id,
         &pkg.nonce,
     )));
+    pv.extend(words_le(&pkg_digest(&package_bytes(pkg))));
     pv.extend(pkg.e.iter().map(|e| e.value()));
     for h in &pkg.h {
         pv.extend(words_le(h));
@@ -88,8 +121,10 @@ mod tests {
 
     #[test]
     fn layout_offsets_for_nu5_l2() {
-        assert_eq!(pv_h(5, 2), 122);
-        assert_eq!(num_public_values(5, 2), 162);
+        assert_eq!(PV_CTX + 8, PV_PKG_DIGEST);
+        assert_eq!(PV_PKG_DIGEST + 8, PV_E);
+        assert_eq!(pv_h(5, 2), 130);
+        assert_eq!(num_public_values(5, 2), 170);
     }
 
     #[test]
