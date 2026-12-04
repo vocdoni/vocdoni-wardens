@@ -224,3 +224,291 @@ fn pending_entries_are_replaced_and_committed_in_order() {
         b"first".to_vec()
     );
 }
+
+/// The unversioned (version 0) warden schema, as shipped before `package_blobs`.
+const V0_SCHEMA: &str = r#"
+CREATE TABLE elections (
+    election_id       BLOB PRIMARY KEY CHECK (length(election_id) = 32),
+    params            BLOB NOT NULL,
+    organizer_sig     BLOB NOT NULL,
+    my_index          INTEGER NOT NULL CHECK (my_index BETWEEN 1 AND 16),
+    election_key      BLOB NOT NULL,
+    genesis           BLOB,
+    end_time          INTEGER NOT NULL,
+    hub_state         TEXT NOT NULL,
+    closing_seen      INTEGER NOT NULL DEFAULT 0,
+    halted            INTEGER NOT NULL DEFAULT 0,
+    secrets_destroyed INTEGER NOT NULL DEFAULT 0,
+    created_at        INTEGER NOT NULL
+) STRICT;
+CREATE TABLE batches (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    batch_no    INTEGER NOT NULL CHECK (batch_no >= 0),
+    d_b         BLOB NOT NULL,
+    prev_head   BLOB NOT NULL,
+    k           INTEGER NOT NULL CHECK (k >= 1),
+    committed   INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
+    log_head    BLOB,
+    PRIMARY KEY (election_id, batch_no)
+) STRICT;
+CREATE TABLE packages (
+    election_id BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    voter_id    BLOB NOT NULL,
+    bytes       BLOB NOT NULL,
+    status      TEXT CHECK (status IN ('ok', 'bad_transport')),
+    PRIMARY KEY (election_id, batch_no, position),
+    FOREIGN KEY (election_id, batch_no) REFERENCES batches(election_id, batch_no) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX packages_by_digest ON packages(election_id, pkg_digest);
+CREATE TABLE acks (
+    election_id BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    d_b         BLOB NOT NULL,
+    ack         BLOB NOT NULL,
+    PRIMARY KEY (election_id, batch_no, d_b)
+) STRICT;
+CREATE TABLE tally_manifest (
+    election_id   BLOB PRIMARY KEY,
+    batch_count   INTEGER NOT NULL,
+    manifest_head BLOB NOT NULL
+) STRICT;
+CREATE TABLE tally_exclusion (
+    election_id      BLOB PRIMARY KEY,
+    manifest_head    BLOB NOT NULL,
+    exclusion_digest BLOB NOT NULL,
+    excluded         BLOB NOT NULL
+) STRICT;
+CREATE TABLE exclusion_report (
+    election_id BLOB PRIMARY KEY,
+    message     BLOB NOT NULL
+) STRICT;
+CREATE TABLE tally_output (
+    election_id BLOB PRIMARY KEY,
+    kind        TEXT NOT NULL CHECK (kind IN ('partial', 'abstain')),
+    message     BLOB NOT NULL
+) STRICT;
+CREATE TRIGGER tally_manifest_immutable BEFORE UPDATE ON tally_manifest
+BEGIN SELECT RAISE(ABORT, 'tally_manifest is immutable'); END;
+CREATE TRIGGER tally_exclusion_immutable BEFORE UPDATE ON tally_exclusion
+BEGIN SELECT RAISE(ABORT, 'tally_exclusion is immutable'); END;
+CREATE TRIGGER tally_output_immutable BEFORE UPDATE ON tally_output
+BEGIN SELECT RAISE(ABORT, 'tally_output is immutable'); END;
+CREATE TRIGGER tally_output_no_delete BEFORE DELETE ON tally_output
+BEGIN SELECT RAISE(ABORT, 'tally_output is append-only'); END;
+"#;
+
+fn count(conn: &rusqlite::Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn user_version(conn: &rusqlite::Connection) -> i64 {
+    count(conn, "PRAGMA user_version")
+}
+
+#[test]
+fn version0_database_is_migrated_in_place() {
+    let dir = tmpdir("migrate_v0");
+    let path = dir.join("warden.db");
+    let eid = [5u8; 32];
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.pragma_update(None, "journal_mode", "WAL").unwrap();
+        old.execute_batch(V0_SCHEMA).unwrap();
+        old.execute(
+            "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+             VALUES (?1, x'00', x'00', 1, x'00', 0, 'closing', 0)",
+            params![eid.as_slice()],
+        )
+        .unwrap();
+        for (n, committed) in [(0u32, 1), (1, 0)] {
+            old.execute(
+                "INSERT INTO batches (election_id, batch_no, d_b, prev_head, k, committed, log_head)
+                 VALUES (?1, ?2, ?3, x'00', 3, ?4, ?5)",
+                params![
+                    eid.as_slice(),
+                    n,
+                    [n as u8 + 1; 32].as_slice(),
+                    committed,
+                    (committed == 1).then_some([7u8; 32].as_slice())
+                ],
+            )
+            .unwrap();
+            for pos in 0..3u32 {
+                let tag = (n * 3 + pos) as u8;
+                let status = match pos {
+                    0 => Some("ok"),
+                    1 => Some("bad_transport"),
+                    _ => None,
+                };
+                old.execute(
+                    "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, bytes, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        eid.as_slice(),
+                        n,
+                        pos,
+                        [tag; 32].as_slice(),
+                        [tag.wrapping_add(100); 32].as_slice(),
+                        vec![tag; 9000],
+                        status
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        old.execute(
+            "INSERT INTO tally_output (election_id, kind, message) VALUES (?1, 'partial', x'0102')",
+            params![eid.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(user_version(&old), 0);
+    }
+
+    let mut conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('packages') ORDER BY cid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!columns.iter().any(|c| c == "bytes"), "{columns:?}");
+    assert_eq!(
+        count(&conn, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+        0
+    );
+    assert_eq!(
+        conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    // Every blob, status and row survived.
+    for n in 0..2u32 {
+        for pos in 0..3u32 {
+            let tag = (n * 3 + pos) as u8;
+            assert_eq!(
+                package_bytes(&conn, &eid, n, pos).unwrap(),
+                Some(vec![tag; 9000])
+            );
+        }
+    }
+    let logged = logged_packages(&conn, &eid).unwrap();
+    let statuses: Vec<_> = logged.iter().map(|(_, s)| *s).collect();
+    assert_eq!(
+        statuses,
+        vec![Some(Status::Ok), Some(Status::BadTransport), None]
+    );
+    assert_eq!(logged[2].0.voter_id, [102u8; 32]);
+    assert_eq!(bad_digests(&conn, &eid).unwrap(), vec![[1u8; 32]]);
+    let un = unopened(&conn, &eid, None, 10).unwrap();
+    assert_eq!(
+        un.iter()
+            .map(|u| (u.batch_no, u.position))
+            .collect::<Vec<_>>(),
+        vec![(0, 2), (1, 2)]
+    );
+    assert_eq!(un[1].bytes, vec![5u8; 9000]);
+    assert!(matches!(
+        publish_once(&mut conn, &eid, OutputKind::Partial, || panic!("published")),
+        Ok(b) if b == vec![1, 2]
+    ));
+    // The pending batch still cascades: replacing it drops its packages and blobs.
+    store_pending(&mut conn, &eid, 1, &[7; 32], &[9; 32], &[pkg(40)]).unwrap();
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM packages"), 4);
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM package_blobs"), 4);
+    drop(conn);
+    // Reopening a migrated database is a no-op.
+    let conn = open(&path).unwrap();
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM package_blobs"), 4);
+}
+
+#[test]
+fn newer_or_unknown_schemas_are_refused() {
+    let dir = tmpdir("refuse_schema");
+    let newer = dir.join("newer.db");
+    drop(open(&newer).unwrap());
+    rusqlite::Connection::open(&newer)
+        .unwrap()
+        .pragma_update(None, "user_version", NODE_SCHEMA_VERSION + 1)
+        .unwrap();
+    assert!(matches!(open(&newer), Err(StoreError::Schema(_))));
+
+    let unknown = dir.join("unknown.db");
+    rusqlite::Connection::open(&unknown)
+        .unwrap()
+        .execute_batch("CREATE TABLE packages (election_id BLOB, bytes BLOB)")
+        .unwrap();
+    assert!(matches!(open(&unknown), Err(StoreError::Schema(_))));
+    // The refused database is left untouched.
+    let conn = rusqlite::Connection::open(&unknown).unwrap();
+    assert_eq!(user_version(&conn), 0);
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_schema"), 1);
+}
+
+#[test]
+fn status_updates_do_not_rewrite_package_bytes() {
+    let dir = tmpdir("status_write_size");
+    let eid = [6u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    assert_eq!(
+        conn.query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    const K: u8 = 64;
+    const SIZE: usize = 16 * 1024;
+    let packages: Vec<PackageRow> = (0..K)
+        .map(|t| PackageRow {
+            bytes: vec![t; SIZE],
+            ..pkg(t)
+        })
+        .collect();
+    store_pending(&mut conn, &eid, 0, &[0; 32], &[1; 32], &packages).unwrap();
+    // The unopened scan walks the partial index, never the blob table.
+    let plan: Vec<String> = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT p.batch_no, p.position, p.pkg_digest, b.bytes
+             FROM packages p
+             JOIN package_blobs b
+               ON b.election_id = p.election_id AND b.batch_no = p.batch_no AND b.position = p.position
+             WHERE p.election_id = ?1 AND p.status IS NULL AND (?2 IS NULL OR p.batch_no = ?2)
+             ORDER BY p.batch_no, p.position LIMIT ?3",
+        )
+        .unwrap()
+        .query_map(params![eid.as_slice(), None::<u32>, 10], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|l| l.contains("packages_unopened")),
+        "{plan:?}"
+    );
+
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    let wal = dir.join("warden.db-wal");
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    let results: Vec<_> = packages
+        .iter()
+        .enumerate()
+        .map(|(pos, p)| (0, pos as u32, p.digest, Status::Ok))
+        .collect();
+    set_statuses(&mut conn, &eid, &results).unwrap();
+    // A rewrite of the rows would log at least the 1 MiB of blobs; the narrow rows and the
+    // partial index fit in a few pages.
+    let written = std::fs::metadata(&wal).unwrap().len();
+    assert!(
+        written < 64 * 1024,
+        "status update wrote {written} WAL bytes"
+    );
+    assert!(unopened(&conn, &eid, None, 10).unwrap().is_empty());
+    assert_eq!(
+        package_bytes(&conn, &eid, 0, 63).unwrap(),
+        Some(vec![63; SIZE])
+    );
+}

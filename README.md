@@ -513,7 +513,8 @@ publishing it. With θ = 1 a single warden sees every vote, so that setting need
 The only election secret a warden writes to disk is the per-election seed, in
 `<data_dir>/secrets/<election_id>.seed` (mode 0600). Shares and KEM keys are never written. The
 seed is overwritten, fsynced and unlinked when the election has finished or failed, or 24 hours
-after its `end` if the hub is unreachable. The warden database uses `secure_delete`.
+after its `end` if the hub is unreachable. The warden database holds only public data, so it
+does not use `secure_delete`.
 
 This is logical erasure on an ordinary filesystem. SSD remapping, filesystem snapshots and backups
 are out of scope, so **exclude `secrets/` from backups**.
