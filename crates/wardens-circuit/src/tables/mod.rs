@@ -22,9 +22,14 @@ use crate::config::Val;
 #[derive(Clone, Debug)]
 pub enum Table {
     Ballot(ballot::BallotAir),
+    Tmss(tmss::TmssAir),
+    Blake3(blake3::Blake3Table),
     /// Test stand-in for the `ballot_out` receiver, playing the verifier (F11).
     #[cfg(test)]
     BallotSink(ballot::BallotSink),
+    /// Test stand-in for the `digest` receiver (T_sponge), playing the verifier.
+    #[cfg(test)]
+    DigestSink(tmss::DigestSink),
 }
 
 impl Table {
@@ -32,8 +37,10 @@ impl Table {
     pub fn inner_width(&self) -> usize {
         match self {
             Self::Ballot(a) => a.layout().width,
+            Self::Tmss(a) => a.layout().width,
+            Self::Blake3(_) => blake3::BLAKE3_WIDTH,
             #[cfg(test)]
-            Self::BallotSink(_) => 0,
+            Self::BallotSink(_) | Self::DigestSink(_) => 0,
         }
     }
 
@@ -41,8 +48,12 @@ impl Table {
     pub fn inner_preprocessed_width(&self) -> usize {
         match self {
             Self::Ballot(_) => ballot::BALLOT_PRE_WIDTH,
+            Self::Tmss(a) => a.pre_layout().width,
+            Self::Blake3(_) => blake3::BLAKE3_PRE_WIDTH,
             #[cfg(test)]
             Self::BallotSink(s) => s.preprocessed_width(),
+            #[cfg(test)]
+            Self::DigestSink(_) => tmss::DigestSink::PRE_WIDTH,
         }
     }
 
@@ -50,16 +61,24 @@ impl Table {
     pub fn height(&self) -> usize {
         match self {
             Self::Ballot(_) => ballot::BALLOT_HEIGHT,
+            Self::Tmss(_) => tmss::TMSS_HEIGHT,
+            Self::Blake3(_) => blake3::BLAKE3_HEIGHT,
             #[cfg(test)]
             Self::BallotSink(_) => ballot::BALLOT_HEIGHT,
+            #[cfg(test)]
+            Self::DigestSink(_) => tmss::TMSS_HEIGHT,
         }
     }
 
     fn inner_preprocessed<F: Field>(&self) -> Option<RowMajorMatrix<F>> {
         match self {
             Self::Ballot(_) => Some(ballot::ballot_preprocessed()),
+            Self::Tmss(a) => Some(a.preprocessed()),
+            Self::Blake3(t) => Some(t.preprocessed()),
             #[cfg(test)]
             Self::BallotSink(s) => Some(s.preprocessed()),
+            #[cfg(test)]
+            Self::DigestSink(s) => Some(s.preprocessed()),
         }
     }
 }
@@ -69,9 +88,29 @@ impl<F: Field> BaseAir<F> for Table {
         self.inner_width() + RING_MAIN
     }
 
-    /// F1: `[]` for tables without transition constraints (Ballot).
+    /// F1: the own columns for tables with transition constraints (Tmss), `[]` otherwise.
     fn main_next_row_columns(&self) -> Vec<usize> {
-        vec![]
+        match self {
+            Self::Tmss(_) => (0..self.inner_width()).collect(),
+            _ => vec![],
+        }
+    }
+
+    fn max_constraint_degree(&self) -> Option<usize> {
+        match self {
+            Self::Blake3(_) => <p3_blake3_air::Blake3Air as BaseAir<F>>::max_constraint_degree(
+                &p3_blake3_air::Blake3Air {},
+            ),
+            _ => None,
+        }
+    }
+
+    /// Only T_tmss has public values (F6).
+    fn num_public_values(&self) -> usize {
+        match self {
+            Self::Tmss(a) => a.num_public_values(),
+            _ => 0,
+        }
     }
 
     fn preprocessed_trace(&self) -> Option<RowMajorMatrix<F>> {
@@ -98,8 +137,12 @@ where
     fn eval(&self, builder: &mut AB) {
         match self {
             Self::Ballot(a) => a.eval(builder),
+            Self::Tmss(a) => a.eval(builder),
+            Self::Blake3(t) => t.eval(builder),
             #[cfg(test)]
             Self::BallotSink(s) => s.eval(builder),
+            #[cfg(test)]
+            Self::DigestSink(s) => s.eval(builder),
         }
         blind::eval_ring(builder, self.inner_width(), self.inner_preprocessed_width());
     }

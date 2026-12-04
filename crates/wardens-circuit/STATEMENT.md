@@ -59,23 +59,117 @@ The receiver (T_tmss) takes `lane_l` as the Shamir constant `a_{l,0}` and `weigh
 
 ## §R-SHA
 
-TODO
+Table T_tmss (`tables/tmss.rs`), height 128: one row per compression of
+`ballot::blake3_ref::schedule`, in its order. Per warden `i = 1..ν`: `MB0`, `MO0` (`MO1` if
+`L > 4`), `CB0..CB2` (`CB3` if `L = 8`); then `DB0`, `DB1` at L0/L1 (`digest_rows`). At most
+`16·7 + 2 = 114` rows; the rest are padding. Row 0 also receives `ballot_out`.
+
+Main columns: `cv[8]`, `blk[16]`, `out[16]` (32-bit word values), `weight`, `a[L][θ]`, `kb[256]`
+(bits of `K_i`, bit `u` of byte `q` at `8q+u`), `sb[L][64]` (bits of `s_{i,l}`), `cinv[L]`.
+Preprocessed: `hash_row`, kind one-hot `{MB0, MO0, MO1, CB0..CB3, DB0, DB1}`, `com_last`,
+`wsel[ν]` (1 on the rows of warden `i`), `index` (`i`), `ipow[θ]` (`i^k`), `ctr_lo`, `ctr_hi`,
+`len`, `flags`, `cv_key`, `cv_const`, `cvc[8]`, `chain_next`, `same_cv_next`,
+`same_warden_next`, `ballot_row` (row 0), `dig_send` (`DB1`). Transition selectors are stored on
+the local row (`*_next`); no constraint reads a preprocessed next row (F1).
+`S_l = Σ_k sb[l][k]·2^k` (in the field).
+
+| ID | Constraint |
+|---|---|
+| `TMSS-CARRY` | transition: `next.a = a`, `next.weight = weight`; `same_warden_next·(next.x − x) = 0` for `x ∈ kb ∪ sb` |
+| `TMSS-BITS` | every `kb`, `sb` Boolean (every row) |
+| `TMSS-BALLOT` | receive `(TAG_BALLOT, weight, a[0][0]..a[L−1][0])` on `ballot_out` with count `−ballot_row` |
+| `SHA-EVAL` | `MB0·(S_l − Σ_k a[l][k]·ipow_k) = 0` for every lane |
+
+`a[l][0]` is the lane T_ballot packed, and the θ coefficients are the same on every row, so
+`s_{i,l} = f_l(i)` with `deg f_l < θ` for every warden: the shares are a Shamir sharing of the
+lanes by construction. Shares shifted by `δ_i = g(i)` while `a` stays fail `SHA-EVAL`.
 
 ## §R-MASK
 
-TODO
+Mask of warden `i`: BLAKE3 keyed by `K_i` over the 120-byte message
+`"vocdoni-wardens v1 mask" (23) || eid || voter_id || nonce || i`; lane `l` is bytes
+`16·(l mod 4)..+16` of XOF output block `l div 4`, read as a u128 LE and reduced mod `p`. With
+`pv_e(i, l) = pv[104 + (i−1)·L + l]` (lanes `l = 0..L−1`):
+
+| ID | Constraint |
+|---|---|
+| `MASK-E` | on `MO_t` rows, lane `l = 4t+q < L`: `MO_t·(Σ_i wsel_i·pv_e(i,l) − S_l − Σ_{r<4} out[4q+r]·2^{32r}) = 0` |
+
+The 128 output bits summed with weights `2^k` are exactly `from_u128_reduced`; `out` words are
+32-bit through the `blake3` bus. Constants `2^{32r}` are taken mod `p`.
 
 ## §R-COM
 
-TODO
+Commitment of warden `i`: BLAKE3 derive-key with context `"vocdoni-wardens v1 share-commit"`
+over `eid || voter_id || nonce || i || s_{i,1}..s_{i,L} (u64 LE) || K_i` (`129 + 8L` bytes);
+`s_{i,l}` and `K_i` start at the unaligned offsets 97 and `97 + 8L`. With
+`pv_h(i, w) = pv[104 + νL + 8(i−1) + w]`:
+
+| ID | Constraint |
+|---|---|
+| `COM-CANON` | per lane, `hi = Σ_{k≥32} sb·2^{k−32}`, `lo = Σ_{k<32} sb·2^k`, `d = hi − (2^32−1)`, `z = 1 − d·cinv`: `d·z = 0`, `z·lo = 0` |
+| `COM-H` | `com_last·(out_w − Σ_i wsel_i·pv_h(i,w)) = 0`, `w < 8` |
+
+`COM-CANON` is degree 3, so it is ungated and holds on every row; the trace generator writes
+`cinv = (−(2^32−1))^{−1}` on rows with `sb = 0` (F11). It holds iff `hi < 2^32−1` or `lo = 0`,
+i.e. the 64-bit integer is `< p`: the bytes hashed are `Fp::to_le_bytes` of the canonical
+`s_{i,l}`, which the warden's `open_share` recomputes. The STARK does not prove that `ct_i`
+encapsulates `K_i`; the warden's recomputation of `h_i` does.
 
 ## §R-DIG
 
-TODO
+Credential digest (rows `DB0`, `DB1`, L0/L1 only): BLAKE3 derive-key with context
+`"vocdoni-wardens v1 csp-credential"` over `eid || voter_id || weight (u64 LE)` (72 bytes). At L2
+there are no digest rows and the weight is the last public value.
+
+| ID | Constraint |
+|---|---|
+| `DIG-SEND` | send `(TAG_DIGEST + w, out_w)` on `digest` with count `dig_send` (`DB1`), `w < 8` |
+| `TMSS-WPV` | L2 only: `ballot_row·(weight − pv[104 + νL + 8ν]) = 0` |
+
+`DB1` word 0 is `weight` and word 1 is 0 (`B3-MSG`), so the digested weight is the integer
+`< 2^32` that T_ballot range-checks and `TMSS-CARRY` carries from row 0.
 
 ## §BLAKE3
 
-TODO
+Table T_blake3 (`tables/blake3.rs`), height 128: the upstream `p3-blake3-air` 0.8.0 `Blake3Air`
+under `SubAirBuilder` on its own columns, unmodified (one compression per row, all 16 output
+words, every input bit Boolean). Preprocessed `used` is 1 on the first `hash_rows` rows (the
+T_tmss schedule length); padding rows are valid zero compressions that send nothing.
+
+| ID | Constraint |
+|---|---|
+| `B3-AIR` | the upstream `Blake3Air` constraints on every row |
+| `B3-SEND` | send `(cv[8], block[16], ctr_lo, ctr_hi, len, flags, out[16])` on `blake3`, each word `Σ b_i·2^i`, with count `used` |
+
+Schedule (F11, normative; all preprocessed in T_tmss, so no mode is prover-chosen). Flags:
+CHUNK_START 1, CHUNK_END 2, ROOT 8, KEYED_HASH 16, DERIVE_KEY_MATERIAL 64. Every message is one
+chunk, chunk counter 0, unused bytes zero.
+
+| Row | cv rule | counter | len | flags | message bytes |
+|---|---|---|---|---|---|
+| `MB0` | `cv_key`: `cv = K_i` words | 0 | 64 | 17 | mask 0..63 |
+| `MO_t` | `MO0`: `chain_next` from `MB0`; `MO1`: `same_cv_next` from `MO0` | `t` | 56 | 26 | mask 64..119 |
+| `CB0` | `cv_const`: share-commit context key | 0 | 64 | 65 | commitment 0..63 |
+| `CB_b`, `b ≥ 1` | `chain_next` from `CB_{b−1}` | 0 | 64, last `129 + 8L − 64(n−1)` | 64 (`+10` if last) | commitment `64b..` |
+| `DB0` | `cv_const`: credential context key | 0 | 64 | 65 | digest 0..63 |
+| `DB1` | `chain_next` from `DB0` | 0 | 8 | 74 | digest 64..71 |
+
+Context keys are BLAKE3 of the context string with DERIVE_KEY_CONTEXT (flags 43), computed
+natively by prover and verifier (`blake3_ref::context_key`). `TmssAir::new` refuses a schedule
+in which a hash row has other than exactly one cv rule. T_tmss constraints:
+
+| ID | Constraint |
+|---|---|
+| `B3-RECV` | receive `(cv, blk, ctr_lo, ctr_hi, len, flags, out)` on `blake3` with count `−hash_row`; `ctr`, `len`, `flags` are preprocessed |
+| `B3-CV` | `cv_key·(cv_w − Σ_b kb[32w+b]·2^b)`, `cv_const·(cv_w − cvc_w)`, `chain_next·(next.cv_w − out_w)`, `same_cv_next·(next.cv_w − cv_w)` |
+| `B3-MSG` | per kind and word: `kind·(blk_w − Σ_t byte(4w+t)·256^t) = 0` |
+
+`byte(p)` is a constant (label or 0), a public byte (`pv[8..104]`), `index`, a `K_i` byte
+`Σ_u kb[8q+u]·2^u` or an `s_{i,l}` byte `Σ_u sb[l][8q+u]·2^u`, following the layouts of §R-MASK,
+§R-COM and §R-DIG; `DB1` word 0 is `weight`, word 1 is 0. Bytes built from Boolean bits are in
+`[0, 255]`, so one set of bits gives both the aligned key words of `MB0` and the shifted bytes
+of the commitment.
 
 ## §KECCAK
 
