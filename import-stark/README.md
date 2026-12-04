@@ -6,7 +6,7 @@ a credential from the election's CSP. The hub checks the proof before it admits 
 proof reveals nothing about the vote, the weight or the credential beyond what the package already
 shows.
 
-The proof is a Plonky3 0.8.0 batch STARK over Goldilocks: seven tables linked by LogUp buses,
+The proof is a Plonky3 0.8.0 batch STARK over Goldilocks: six tables linked by LogUp buses,
 with hiding FRI and BLAKE3 Merkle trees. There is no Poseidon anywhere in the build.
 
 ## What the proof shows
@@ -16,12 +16,12 @@ A voter sends the hub a package: for every warden `i`, masked shares `e_i` and a
 following about that package, with everything secret kept private (the votes, the weight, the
 Shamir polynomials, the keys `K_i` and the credential signature).
 
-1. The voter has a CSP credential. The election's CSP signed, with ML-DSA-65, the digest
-   `BLAKE3-derive-key("vocdoni-wardens v1 csp-credential", eid || voter_id || weight)`. The whole
-   FIPS 204 verification runs in the STARK: `μ = SHAKE256(tr || 0 || 0 || M)`, the lattice
+1. The voter has a CSP credential. The election's CSP signed, with ML-DSA-65, the raw tuple
+   `eid || voter_id || weight` (weight as a u64, little endian). There is no credential digest:
+   the tuple goes straight into `μ`. The whole FIPS 204 verification runs in the STARK: `μ = SHAKE256(tr || 0 || 0 || M)`, the lattice
    relation `A·z − c·t1·2^13`, the norm bound `‖z‖∞ ≤ 524091`, Decompose and UseHint, at most 55
    hints, `c̃ = SHAKE256(μ || w1Encode(w1))`, and `c = SampleInBall(c̃)` with every rejected and
-   accepted byte enforced. The weight in the digest is the weight the ballot uses.
+   accepted byte enforced. The weight in the tuple is the weight the ballot uses.
 2. The ballot follows the election's rules (the DAVINCI ballot modes). There are `n` fields,
    each value in `[min_value, max_value]`, values unique if the mode asks for it, and a cost
    `Σ v^e` within `[min_value_sum, limit]`. The limit is the voter's weight when
@@ -31,14 +31,16 @@ Shamir polynomials, the keys `K_i` and the credential signature).
    [Packing](#packing)).
 4. The package is a correct masked Shamir sharing of those lanes. For each lane there is a
    polynomial `f` of degree below the threshold `θ`, with `f(0)` the lane, and warden `i` gets the
-   share `s_i = f(i)`. The masked share is `e_i = s_i + mask_i`, where the mask is the BLAKE3
-   keyed XOF (key `K_i`) over `"vocdoni-wardens v1 mask" || eid || voter_id || nonce || i`. The
-   commitment is `h_i = BLAKE3-derive-key("vocdoni-wardens v1 share-commit", eid || voter_id ||
-   nonce || i || s_i || K_i)`, and every `s_i` is a canonical field element.
+   share `s_i = f(i)`. The masked share is `e_i = s_i + mask_i`, where the mask is a SHAKE256 stream
+   keyed with `K_i` and bound to the ballot through `ctx`. The commitment `h_i` is a SHAKE256
+   hash of `K_i`, `ctx` and the shares `s_i`, and every `s_i` is a canonical field element. Each
+   mask and each commitment is one Keccak permutation in the STARK. `ctx` is
+   `BLAKE3(eid || voter_id || nonce)` under the wardens `ballot-ctx` tag; the verifier computes
+   it from the package, and the proof never contains it as a free value.
 
 Together these are the seven checks of the masked-shares paper: the vote range comes from the
 ballot mode, the degree bound and the shares from item 4, the masks and their origin from the
-public `e_i` and `h_i`, and freshness from `eid`, `voter_id` and `nonce`, which go into every hash.
+public `e_i` and `h_i`, and freshness from `eid`, `voter_id` and `nonce`, which go into `ctx` and so into every hash.
 A voter who shifts the shares by `δ_i = g(i)` (the attack that moves the tally) fails item 4.
 
 The public inputs are the policy digest, `eid`, `voter_id`, `nonce`, every `e_i` and every
@@ -119,7 +121,7 @@ batch.
 
 | Crate | What it holds |
 |---|---|
-| `crates/ballot` | No Plonky3. Ballot modes and their native check, policy and its digest, packing and the tally decoder, public-value layout, witness encoding, and the native references: `blake3_ref` (the BLAKE3 compression schedule), `keccak_ref`, `mldsa_ref` (ML-DSA-65 verification that records the witness), `rq_ref` and `cspvk` (the constants derived from the CSP key). |
+| `crates/ballot` | No Plonky3. Ballot modes and their native check, policy and its digest, packing and the tally decoder, public-value layout, witness encoding, and the native references: `shake_ref` (the SHAKE256 schedule of masks and commitments), `keccak_ref`, `mldsa_ref` (ML-DSA-65 verification that records the witness), `rq_ref` and `cspvk` (the constants derived from the CSP key). |
 | `crates/circuit` | The tables, the statement, the prover and verifier (`ElectionCircuit`), the proof wire format, the hub's `StarkValidator` and the voter's `build_ballot`. `STATEMENT.md` documents the AIR. |
 | `crates/wasm` | The wasm-bindgen entry `prove(policy, package, witness, credential)`, its timed variant, and the timing harness (`run.mjs`, examples `fixture`, `native`, `verify`). |
 | `crates/e2e` | The end-to-end test: CSP issuance, a real hub and five warden nodes in one process, the tally. |
@@ -129,38 +131,36 @@ The vocdoni-wardens crates come in as path dependencies, so this repo must sit n
 `vocdoni-wardens` checkout at `91d1909` or later (the validator injection `2e42926` and the
 witness export `18d6597`).
 
-The L0 proof has seven tables. Each one does one job and passes values to the others over LogUp
+The proof has six tables. Each one does one job and passes values to the others over LogUp
 buses with tagged tuples:
 
 | Table | Rows | Job |
 |---|---|---|
 | T_ballot | 128 | Ballot-mode rules, weight range, packing |
-| T_tmss | 128 | Shamir evaluation, mask and commitment message layout, credential digest message |
-| T_blake3 | 128 | One BLAKE3 compression per row (upstream `Blake3Air`, unmodified) |
-| T_keccak | 256 | Nine Keccak-f permutations (upstream `KeccakAir`, unmodified) |
-| T_sponge | 256 | SHAKE256 absorb and squeeze for `μ`, `c̃` and the SampleInBall block |
+| T_tmss | 128 | Shamir evaluation, SHAKE256 absorb block of each mask and commitment, credential tuple |
+| T_keccak | 512 or 1024 | `10 + 2ν` Keccak-f permutations (upstream `KeccakAir`, unmodified) |
+| T_sponge | 256 | SHAKE256 absorb and squeeze for `μ`, `c̃` and the SampleInBall block (ten permutations) |
 | T_sib | 256 | SampleInBall, step by step, with FIPS 204 rejection |
 | T_poly | 256 | `A·z − c·t1·2^13` at the 256 roots of `X^256 + 1`, norm bounds, Decompose, UseHint, `w1` |
 
 ```mermaid
 flowchart LR
   Ballot["T_ballot<br/>mode rules, packing"]
-  Tmss["T_tmss<br/>Shamir, masks, commitments, digest"]
-  Blake3["T_blake3<br/>BLAKE3 compressions"]
+  Tmss["T_tmss<br/>Shamir, mask and commitment blocks, credential tuple"]
   Keccak["T_keccak<br/>Keccak-f"]
   Sponge["T_sponge<br/>SHAKE256"]
   Sib["T_sib<br/>SampleInBall"]
   Poly["T_poly<br/>ML-DSA lattice check"]
 
   Ballot -- "ballot_out (weight, lanes)" --> Tmss
-  Blake3 -- "blake3 (cv, block, out)" --> Tmss
-  Tmss -- "digest (credential digest)" --> Sponge
+  Keccak -- "keccak (permutation in/out)" --> Tmss
+  Tmss -- "cred (voter_id, weight)" --> Sponge
   Keccak -- "keccak (permutation in/out)" --> Sponge
   Poly -- "w1 (w1Encode limbs)" --> Sponge
   Sponge -- "sib_sign, sib_byte (squeeze block)" --> Sib
   Sib -- "c_coef (c)" --> Poly
 
-  Ballot -. blind .-> Tmss -. blind .-> Blake3 -. blind .-> Keccak -. blind .-> Sponge -. blind .-> Sib -. blind .-> Poly -. blind .-> Ballot
+  Ballot -. blind .-> Tmss -. blind .-> Keccak -. blind .-> Sponge -. blind .-> Sib -. blind .-> Poly -. blind .-> Ballot
 ```
 
 The dotted `blind` ring is explained under Security. Everything that depends on the CSP key (the
@@ -171,9 +171,10 @@ on the policy, so it is built once per election and cached.
 ## Security
 
 - Proof system. Plonky3 0.8.0 (`=0.8.0`): `p3-batch-stark` with `p3-lookup` LogUp, Goldilocks
-  with its quadratic extension, `log_blowup = 3`, 34 FRI queries, no proof of work, AIR
-  constraint degree at most 3; the packed LogUp fraction constraints reach 4, within the 8
-  quotient chunks of `log_blowup = 3`.
+  with its quadratic extension, AIR constraint degree at most 3 (the packed LogUp fraction
+  constraints reach 4, within the quotient chunks of `log_blowup = 3`). The FRI parameters are
+  chosen when the binary is built, not by a proof or a policy, so prover and verifier builds must
+  use the same profile (see "FRI profiles").
 - Zero knowledge. Hiding FRI PCS (two random codewords) and a hiding Merkle MMCS over BLAKE3
   with salted leaves. The Fiat-Shamir challenger is BLAKE3 as well. Proving salts and blinding
   come from OS entropy (`getrandom`, `crypto.getRandomValues` in the browser). Proving fails if
@@ -183,17 +184,32 @@ on the policy, so it is built once per election and cached.
   that sum could leak the private values sent on a bus. Every table therefore sends a fresh random
   pair to the next table in a ring and receives one from the previous table. Each published sum
   is then uniformly random among sums that add to zero. Tests show the unmasked sum can be
-  recomputed with the ring off and cannot with it on, for every L0 table. The masks are uniform
+  recomputed with the ring off and cannot with it on, for every table. The masks are uniform
   only while the LogUp combiner `β` lies outside the base field (it does except with probability
   about 2^-64): the prover replays the transcript and proves again with fresh randomness if it
   does not, and the verifier rejects such a proof (STATEMENT.md §BLIND).
-- Soundness. About 100 bits of conjectured FRI soundness, not 128. The proven bound of the same
-  Plonky3 module for these parameters is 50 bits (list decoding), so the 100-bit figure rests on
-  its proximity-gap conjecture. No proof of work is used; raising the query count or adding query
-  grinding is the lever. A unit test computes the conjectured figure with Plonky3's security
-  module over the real L0 batch (all seven tables, LogUp included) and fails below 100 bits.
+- Soundness. Two numbers matter. The conjectured figure assumes the usual proximity-gap
+  conjecture for Reed-Solomon codes and is what deployed STARKs quote; the proven figure rests
+  only on list-decoding theorems and is much lower. Plonky3's security module computes both on the
+  real batch (all six tables, LogUp fingerprint included), and a unit test fails below 100
+  conjectured bits and below the profile's proven floor, at six shapes up to 16 wardens and 8
+  lanes. Results:
+
+  | Profile | Conjectured bits | Proven bits |
+  |---|---|---|
+  | P8 (default) | 100.3 (100.26 to 100.33) | about 51 (50.95 to 50.98) |
+  | P16 (`fri-p16`) | 101.2 to 102.3 | about 60 (59.97 to 59.98) |
+
+- FRI profiles. P8 is the default: blow-up 8 (`log_blowup = 3`), 34 queries, no proof of work.
+  P16 (cargo feature `fri-p16`) uses blow-up 16, 22 queries, a 16-bit proof of work on the
+  queries (the prover grinds about 2^16 hashes) and a 2-bit proof of work on the batch
+  combination. P16 buys a smaller proof (about 1.5 MB instead of 2.2 MB) and a proven bound
+  about 9 bits higher, and costs about 1.6 times the prove time and about twice the WASM memory.
+  Pick P8 when browser speed and memory matter, P16 when proof size or the proven bound matter.
+  Neither reaches 128 bits.
 - Binding. The policy digest is a public value, so a proof is bound to one election's
-  parameters. Everything else public comes from the package.
+  parameters. Everything else public comes from the package. `ctx` is recomputed by the verifier
+  from the package, so a proof cannot reuse another package's nonce.
 - Untrusted input. Proofs above 8 MiB are refused before decoding. Decoding is strict
   (version byte, exact framing), the validator never panics (it also catches unwinds), and
   library crates forbid `unsafe` and never `unwrap` untrusted bytes.
@@ -209,37 +225,36 @@ on the policy, so it is built once per election and cached.
 
 ## Measured numbers
 
-Measured on an AMD Ryzen 9 9950X3D desktop, one thread per proof, at L0 with 5 wardens,
-threshold 3 and 8 fields (2 lanes), from `scripts/wasm-bench.sh ballot 3` (Node 22, V8, simd128).
-"Cold" is the first call in a fresh process and includes the per-election setup; "warm" reuses it.
+Measured on an AMD Ryzen 9 9950X3D desktop, one thread per proof, with 8 fields (2 lanes), from
+`scripts/wasm-bench.sh ballot 3 <ν> <θ> 8` (Node 22, V8, simd128). "Cold" is the first call in a
+fresh process and includes the per-election setup; "warm" is the mean of the next two calls.
+Native is the same prover built for the host. Memory is the WASM linear memory after the last
+call, which only grows, so it is the peak. Verification is measured natively only: the hub
+verifies, the browser does not. The 15 s cold-prove and 2 GB limits are the browser budget; every
+shape below is inside both.
 
-| | Cold | Warm |
-|---|---|---|
-| WASM prove, whole call | 1.54 s | 1.36 s |
-| of which STARK proving | 1.47 s | 1.34 s |
-| of which per-election setup | 41 ms | 0 |
-| of which credential check, witness and traces | 24 ms | 14 ms |
-| Native prove, whole call | 0.71 s | 0.67 s |
-| Native verify (hub) | 29 ms, plus 29 ms per-election setup once | |
-| Proof size | 4.93 MB (4,930,177 bytes) | |
+| Profile | ν / θ | Native prove cold / warm | WASM prove cold / warm | WASM memory | Verify (hub) | Proof |
+|---|---|---|---|---|---|---|
+| P8 | 5 / 3 | 0.59 s / 0.58 s | 1.34 s / 1.20 s | 419 MB | 11 ms | 2.19 MB |
+| P8 | 6 / 4 | 0.96 s / 0.94 s | 2.14 s / 1.94 s | 536 MB | 11 ms | 2.22 MB |
+| P8 | 8 / 5 | 0.96 s / 0.93 s | 2.15 s / 1.94 s | 536 MB | 11 ms | 2.22 MB |
+| P8 | 16 / 9 | 0.96 s / 0.94 s | 2.15 s / 1.94 s | 536 MB | 11 ms | 2.22 MB |
+| P16 | 5 / 3 | 0.97 s / 0.94 s | 2.17 s / 1.92 s | 789 MB | 10 ms | 1.51 MB |
+| P16 | 6 / 4 | 1.57 s / 1.56 s | 3.53 s / 3.19 s | 1169 MB | 10 ms | 1.52 MB |
+| P16 | 8 / 5 | 1.56 s / 1.53 s | 3.50 s / 3.15 s | 1022 MB | 10 ms | 1.52 MB |
+| P16 | 16 / 9 | 1.56 s / 1.55 s | 3.51 s / 3.15 s | 1023 MB | 10 ms | 1.53 MB |
 
-The budget is a cold WASM prove under 15 s, which leaves about ten times the measured time for
-slower laptops and phones.
+Verification also builds the per-election state once: 14 ms (P8) or 17 ms (P16). Proof sizes
+vary by a few kilobytes between runs because of the hiding randomness.
+
+The step from ν = 5 to ν = 6 is the Keccak table: it holds `10 + 2ν` permutations of 24 rows, so
+it is 512 rows up to ν = 5 and 1024 rows from ν = 6 to ν = 16. Within each band the cost is flat,
+and ν = 16 costs the same as ν = 6.
 
 The end-to-end test (`crates/e2e/tests/full.rs`) uses 5 wardens, threshold 3, 8 fields and 24
 voters: CSP issuance, a real hub and five warden nodes in one process, two revotes, and four
 forged envelopes (another voter's proof, no proof, a credential from a foreign CSP, a voter
-outside the census), all rejected at admission. One run gave:
-
-| Step | Time |
-|---|---|
-| 26 ballots proved and self-verified, 26 threads in parallel | 2.28 s (2.06 s mean per ballot) |
-| Hub admission of the 26 envelopes in 5 batches, proofs verified | 1.63 s |
-| Close, tally and decode | 0.71 s |
-| Whole test | 6.8 s |
-
-The conjectured soundness test reports 100 bits for this shape and for the largest one (16
-wardens, threshold 16, 8 fields).
+outside the census), all rejected at admission.
 
 ## Running it
 
@@ -252,21 +267,24 @@ cargo test --release -p e2e -- --nocapture   # the end-to-end run, with its timi
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/wasm-bench.sh ballot 3          # WASM and native timing, 3 runs
-# full form: scripts/wasm-bench.sh ballot [runs] [nu] [theta] [n]
+# full form: [FRI_PROFILE=p16] [WASM_BENCH_REPORT_ONLY=1] scripts/wasm-bench.sh ballot [runs] [nu] [theta] [n]
+cargo test --release --workspace --features circuit/fri-p16   # the P16 profile
 ```
 
 Debug builds prove slowly and their constraint checks panic instead of returning an error, so run
 the tests in release. `scripts/wasm-bench.sh` needs the `wasm-bindgen` CLI at the version in
 `Cargo.lock` (it prints the install command if it is missing). It fails if the cold WASM call
-takes more than 15 s or the proof exceeds 8 MiB.
+takes more than 15 s or the proof exceeds 8 MiB (`WASM_BENCH_REPORT_ONLY=1` reports instead), and
+it prints the WASM memory. `FRI_PROFILE=p16` builds everything with the `fri-p16` feature.
 
 ## Known limits and follow-ups
 
-- Proof size. A proof is about 4.9 MB. Each FRI query opens a full row of every table, so size
-  follows total width, and the upstream BLAKE3 AIR alone (about 9.2k columns) is more than half
-  of it. The planned fix is a narrower BLAKE3 AIR with one round per row (about 1.3k columns),
-  which should about halve the proof. The hub stores and checks every proof, so this costs
-  bandwidth and disk, not correctness.
+- Proof size. A proof is 1.5 to 2.2 MB, depending on the profile. Each FRI query opens a full row
+  of every table, so size follows total width and query count. The hub stores and checks every
+  proof, so this costs bandwidth and disk, not correctness.
+- Keccak slots. T_keccak has room for 21 permutations up to ν = 5 and 42 from ν = 6; ν = 16
+  uses all 42, so one more permutation would double the table and the prove time. ν = 6 is where
+  the table steps up (see Measured numbers).
 - Open census. Voters must get credentials before the election is created. An open census,
   where CSP voters are not known in advance and the STARK alone admits them, is not built.
 - Every-warden verification. Only the hub verifies proofs (see the trust model above).
