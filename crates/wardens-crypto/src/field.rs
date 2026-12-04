@@ -38,7 +38,7 @@ impl Fp {
         if v >= P { Fp(v - P) } else { Fp(v) }
     }
 
-    /// Reduces any u128 modulo p (used by the mask XOF, D3).
+    /// Reduces any u128 modulo p (used by the mask stream, D3).
     pub const fn from_u128_reduced(v: u128) -> Fp {
         Fp((v % (P as u128)) as u64)
     }
