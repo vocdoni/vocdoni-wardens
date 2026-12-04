@@ -263,3 +263,37 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
     ));
     assert_eq!(hub_store::log_entries(&conn, &eid).unwrap().len(), 1);
 }
+
+#[test]
+fn hub_schema_is_versioned_and_newer_versions_are_refused() {
+    let dir = tmpdir("schema_version");
+    let path = dir.join("hub.db");
+    let version = |c: &rusqlite::Connection| {
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    // An unversioned database gets stamped with its rows kept.
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
+        old.execute(
+            "INSERT INTO elections (election_id, params, organizer_sig, state, created_at) VALUES (?1, x'00', x'00', 'ready', 0)",
+            params![[1u8; 32].as_slice()],
+        )
+        .unwrap();
+        assert_eq!(version(&old), 0);
+    }
+    let conn = hub_store::open(&path).unwrap();
+    assert_eq!(version(&conn), hub_store::HUB_SCHEMA_VERSION);
+    assert_eq!(
+        hub_store::election_state(&conn, &[1u8; 32]).unwrap(),
+        Some(ElectionState::Ready)
+    );
+    conn.pragma_update(None, "user_version", hub_store::HUB_SCHEMA_VERSION + 1)
+        .unwrap();
+    drop(conn);
+    assert!(matches!(
+        hub_store::open(&path),
+        Err(HubStoreError::Schema(_))
+    ));
+}

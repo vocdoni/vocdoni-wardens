@@ -1,5 +1,5 @@
 //! Warden sqlite store (D9): schema and the D7.8 publish-once primitives. No secrets are stored
-//! here (D8); `secure_delete` is on so deleted pages are zeroed.
+//! here (D8): the election seed is a file (`secrets.rs`), so `secure_delete` is off.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyAck, LogEntryInfo};
 use wardens_protocol::params::ElectionParams;
@@ -35,18 +35,31 @@ CREATE TABLE IF NOT EXISTS batches (
     PRIMARY KEY (election_id, batch_no)
 ) STRICT;
 
+-- The package bytes live in package_blobs so that a status update rewrites only this narrow row
+-- and the status scans never walk a blob's overflow pages.
 CREATE TABLE IF NOT EXISTS packages (
     election_id BLOB NOT NULL,
     batch_no    INTEGER NOT NULL,
     position    INTEGER NOT NULL,
     pkg_digest  BLOB NOT NULL,
     voter_id    BLOB NOT NULL,
-    bytes       BLOB NOT NULL,                    -- CanonicalPackage (public)
     status      TEXT CHECK (status IN ('ok', 'bad_transport')), -- NULL until opened
     PRIMARY KEY (election_id, batch_no, position),
     FOREIGN KEY (election_id, batch_no) REFERENCES batches(election_id, batch_no) ON DELETE CASCADE
 ) STRICT;
 CREATE INDEX IF NOT EXISTS packages_by_digest ON packages(election_id, pkg_digest);
+CREATE INDEX IF NOT EXISTS packages_unopened ON packages(election_id, batch_no, position)
+    WHERE status IS NULL;
+
+CREATE TABLE IF NOT EXISTS package_blobs (
+    election_id BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    bytes       BLOB NOT NULL,                    -- CanonicalPackage (public)
+    PRIMARY KEY (election_id, batch_no, position),
+    FOREIGN KEY (election_id, batch_no, position)
+        REFERENCES packages(election_id, batch_no, position) ON DELETE CASCADE
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS acks (
     election_id BLOB NOT NULL,
@@ -108,17 +121,83 @@ pub enum StoreError {
     CommittedBatch(u32),
     #[error("stored value out of range: {0}")]
     Corrupt(&'static str),
+    #[error("unsupported warden database schema: {0}")]
+    Schema(String),
 }
 
-/// Opens (or creates) the warden DB with WAL, `synchronous=FULL`, `secure_delete=ON`.
+/// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout with
+/// `bytes` and `status` in one `packages` row; [`open`] migrates it in place.
+pub const NODE_SCHEMA_VERSION: i64 = 1;
+
+/// `packages` columns of the version 0 layout, in table order.
+const V0_PACKAGE_COLUMNS: [&str; 7] = [
+    "election_id",
+    "batch_no",
+    "position",
+    "pkg_digest",
+    "voter_id",
+    "bytes",
+    "status",
+];
+
+/// Version 0 to 1, run after `NODE_SCHEMA` has created `package_blobs`.
+const MIGRATE_V0_TO_V1: &str = r#"
+INSERT INTO package_blobs (election_id, batch_no, position, bytes)
+    SELECT election_id, batch_no, position, bytes FROM packages;
+ALTER TABLE packages DROP COLUMN bytes;
+"#;
+
+/// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`, then
+/// brings the schema to [`NODE_SCHEMA_VERSION`]. A newer or unknown layout is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    conn.pragma_update(None, "secure_delete", "ON")?;
+    // Every table holds public data (D8), so zeroing freed pages would only add writes.
+    conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.execute_batch(NODE_SCHEMA)?;
+    migrate(&mut conn)?;
     Ok(conn)
+}
+
+fn schema_version(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+/// Creates or upgrades the schema in one IMMEDIATE transaction, so a crash leaves either the
+/// old layout or the new one.
+fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+    if schema_version(conn)? == NODE_SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match schema_version(&tx)? {
+        NODE_SCHEMA_VERSION => return Ok(()),
+        0 => {}
+        v => {
+            return Err(StoreError::Schema(format!(
+                "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION})"
+            )));
+        }
+    }
+    let columns: Vec<String> = tx
+        .prepare("SELECT name FROM pragma_table_info('packages') ORDER BY cid")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    // No `packages` table: a new database, or a version 0 one created only in part.
+    let from_v0 = !columns.is_empty();
+    if from_v0 && columns != V0_PACKAGE_COLUMNS {
+        return Err(StoreError::Schema(format!(
+            "unversioned database with unknown packages columns {columns:?}"
+        )));
+    }
+    tx.execute_batch(NODE_SCHEMA)?;
+    if from_v0 {
+        tx.execute_batch(MIGRATE_V0_TO_V1)?;
+    }
+    tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Outcome of binding a tally input (D7.8 rule 2).
@@ -663,20 +742,23 @@ fn insert_batch(
             log_head.map(|h| h.as_slice())
         ],
     )?;
-    let mut stmt = tx.prepare_cached(
-        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, bytes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    let mut meta = tx.prepare_cached(
+        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut blob = tx.prepare_cached(
+        "INSERT INTO package_blobs (election_id, batch_no, position, bytes) VALUES (?1, ?2, ?3, ?4)",
     )?;
     for (pos, p) in packages.iter().enumerate() {
         let pos = u32::try_from(pos).map_err(|_| StoreError::Corrupt("position"))?;
-        stmt.execute(params![
+        meta.execute(params![
             eid.as_slice(),
             n,
             pos,
             p.digest.as_slice(),
-            p.voter_id.as_slice(),
-            p.bytes
+            p.voter_id.as_slice()
         ])?;
+        blob.execute(params![eid.as_slice(), n, pos, p.bytes])?;
     }
     Ok(())
 }
@@ -862,9 +944,12 @@ pub fn unopened(
     limit: u32,
 ) -> Result<Vec<Unopened>, StoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT batch_no, position, pkg_digest, bytes FROM packages
-         WHERE election_id = ?1 AND status IS NULL AND (?2 IS NULL OR batch_no = ?2)
-         ORDER BY batch_no, position LIMIT ?3",
+        "SELECT p.batch_no, p.position, p.pkg_digest, b.bytes
+         FROM packages p
+         JOIN package_blobs b
+           ON b.election_id = p.election_id AND b.batch_no = p.batch_no AND b.position = p.position
+         WHERE p.election_id = ?1 AND p.status IS NULL AND (?2 IS NULL OR p.batch_no = ?2)
+         ORDER BY p.batch_no, p.position LIMIT ?3",
     )?;
     let rows = stmt.query_map(params![eid.as_slice(), batch, limit], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?, r.get(3)?))
@@ -927,7 +1012,7 @@ pub fn package_bytes(
 ) -> Result<Option<Vec<u8>>, StoreError> {
     Ok(conn
         .prepare_cached(
-            "SELECT bytes FROM packages WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+            "SELECT bytes FROM package_blobs WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
         )?
         .query_row(params![eid.as_slice(), batch_no, position], |r| r.get(0))
         .optional()?)
