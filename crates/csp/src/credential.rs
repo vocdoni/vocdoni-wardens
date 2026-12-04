@@ -1,10 +1,10 @@
-//! Credentials: an ML-DSA-65 signature over `BLAKE3(eid, voter_id, weight)`.
+//! Credentials: an ML-DSA-65 signature over `eid || voter_id || weight`.
 use rand_core::CryptoRng;
-use wardens_crypto::{CryptoError, USER_PK_LEN, USER_SIG_LEN, UserPublicKey, UserSigningKey, h};
+use wardens_crypto::{CryptoError, USER_PK_LEN, USER_SIG_LEN, UserPublicKey, UserSigningKey};
 
 use crate::condition::{ElectionId, MAX_WEIGHT, VoterId};
 
-/// Hash and signature tag of a credential.
+/// Signature tag of a credential.
 pub const CREDENTIAL_TAG: &str = "csp-credential";
 /// Hash tag of the per-identity store key.
 pub const IDENTITY_TAG: &str = "csp-identity";
@@ -31,12 +31,19 @@ pub enum DecodeError {
     InvalidWeight,
 }
 
-/// `h(CREDENTIAL_TAG, [eid || voter_id || weight as u64 LE])`.
-pub fn credential_digest(eid: &ElectionId, voter_id: &VoterId, weight: u64) -> [u8; 32] {
-    h(
-        CREDENTIAL_TAG,
-        &[eid.as_slice(), voter_id.as_slice(), &weight.to_le_bytes()],
-    )
+/// `eid (32) || voter_id (32) || weight u64 LE (8)`: the bytes a credential signs.
+pub const CREDENTIAL_TUPLE_LEN: usize = 72;
+
+pub fn credential_tuple(
+    eid: &ElectionId,
+    voter_id: &VoterId,
+    weight: u64,
+) -> [u8; CREDENTIAL_TUPLE_LEN] {
+    let mut out = [0u8; CREDENTIAL_TUPLE_LEN];
+    out[..32].copy_from_slice(eid);
+    out[32..64].copy_from_slice(voter_id);
+    out[64..].copy_from_slice(&weight.to_le_bytes());
+    out
 }
 
 /// The CSP signing key. Debug is redacted; the seed is zeroized by ml-dsa.
@@ -63,8 +70,8 @@ impl CspSigningKey {
         weight: u64,
         rng: &mut R,
     ) -> Result<Credential, CryptoError> {
-        let digest = credential_digest(eid, voter_id, weight);
-        let signature = self.0.sign(CREDENTIAL_TAG, &digest, rng)?;
+        let tuple = credential_tuple(eid, voter_id, weight);
+        let signature = self.0.sign(CREDENTIAL_TAG, &tuple, rng)?;
         Ok(Credential {
             eid: *eid,
             voter_id: *voter_id,
@@ -163,10 +170,10 @@ impl Credential {
         if !weight_in_range(self.weight) {
             return Err(VerifyError::InvalidWeight);
         }
-        let digest = credential_digest(&self.eid, &self.voter_id, self.weight);
+        let tuple = credential_tuple(&self.eid, &self.voter_id, self.weight);
         csp_pk
             .0
-            .verify(CREDENTIAL_TAG, &digest, &self.signature)
+            .verify(CREDENTIAL_TAG, &tuple, &self.signature)
             .map_err(|_| VerifyError::BadSignature)?;
         Ok(self.weight)
     }
@@ -176,6 +183,8 @@ impl Credential {
 mod tests {
     use rand::SeedableRng;
     use rand::rngs::ChaCha20Rng;
+
+    use wardens_crypto::h;
 
     use super::*;
 
@@ -245,6 +254,36 @@ mod tests {
         swapped.weight = 8;
         assert_eq!(
             swapped.verify(&pk, &EID, &VID),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn v1_digest_signature_is_rejected() {
+        let k = key(1);
+        let digest = h(CREDENTIAL_TAG, &[&EID, &VID, &7u64.to_le_bytes()]);
+        let signature =
+            k.0.sign(CREDENTIAL_TAG, &digest, &mut ChaCha20Rng::seed_from_u64(1))
+                .unwrap();
+        let c = Credential {
+            eid: EID,
+            voter_id: VID,
+            weight: 7,
+            signature,
+        };
+        assert_eq!(
+            c.verify(&k.public_key(), &EID, &VID),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn signature_does_not_cover_another_weight() {
+        let k = key(1);
+        let mut c = sign(&k, 7);
+        c.weight = 8;
+        assert_eq!(
+            c.verify(&k.public_key(), &EID, &VID),
             Err(VerifyError::BadSignature)
         );
     }

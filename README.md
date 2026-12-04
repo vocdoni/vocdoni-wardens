@@ -448,7 +448,7 @@ impl Condition for Token {
 ```
 
 Test vectors for other-language verifiers and the future STARK are in
-`crates/csp/tests/vectors/credential_v1.json`.
+`crates/csp/tests/vectors/credential_v2.json`.
 
 ## Trust model and limits
 
