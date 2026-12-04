@@ -1,7 +1,7 @@
 //! Known-answer vectors for credentials (AC3) and tag uniqueness (AC12).
 use csp::{
-    CREDENTIAL_LEN, CREDENTIAL_TAG, Credential, CspPublicKey, CspSigningKey, IDENTITY_TAG,
-    MAX_WEIGHT, credential_digest,
+    CREDENTIAL_LEN, CREDENTIAL_TAG, CREDENTIAL_TUPLE_LEN, Credential, CspPublicKey, CspSigningKey,
+    IDENTITY_TAG, MAX_WEIGHT, credential_tuple,
 };
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
@@ -11,7 +11,7 @@ use wardens_protocol::tags;
 
 const PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/vectors/credential_v1.json"
+    "/tests/vectors/credential_v2.json"
 );
 const EID: [u8; 32] = [0x11; 32];
 const VID: [u8; 32] = [0x22; 32];
@@ -35,9 +35,9 @@ fn field(v: &Value, name: &str) -> Vec<u8> {
 fn regenerate_credential_vectors() {
     let seed = seed();
     let key = UserSigningKey::from_seed(&seed);
-    let digest = credential_digest(&EID, &VID, 7);
+    let tuple = credential_tuple(&EID, &VID, 7);
     let signature = key
-        .sign(CREDENTIAL_TAG, &digest, &mut ChaCha20Rng::seed_from_u64(1))
+        .sign(CREDENTIAL_TAG, &tuple, &mut ChaCha20Rng::seed_from_u64(1))
         .unwrap();
     let credential = Credential {
         eid: EID,
@@ -45,7 +45,7 @@ fn regenerate_credential_vectors() {
         weight: 7,
         signature,
     };
-    let max_digest = credential_digest(&EID, &VID, MAX_WEIGHT);
+    let max_tuple = credential_tuple(&EID, &VID, MAX_WEIGHT);
     let v = json!({
         "seed": hex::encode(seed),
         "public_key": hex::encode(key.public_key().as_bytes()),
@@ -53,13 +53,14 @@ fn regenerate_credential_vectors() {
         "voter_id": hex::encode(VID),
         "weight": 7,
         "weight_le": hex::encode(7u64.to_le_bytes()),
-        "digest": hex::encode(digest),
-        "message": hex::encode(signing_message(CREDENTIAL_TAG, &digest)),
+        "tuple": hex::encode(tuple),
+        "message": hex::encode(signing_message(CREDENTIAL_TAG, &tuple)),
         "credential": hex::encode(credential.to_bytes()),
         "max_weight_vector": {
             "weight": MAX_WEIGHT,
             "weight_le": hex::encode(MAX_WEIGHT.to_le_bytes()),
-            "digest": hex::encode(max_digest),
+            "tuple": hex::encode(max_tuple),
+            "message": hex::encode(signing_message(CREDENTIAL_TAG, &max_tuple)),
         },
     });
     let mut text = serde_json::to_string_pretty(&v).unwrap();
@@ -83,11 +84,16 @@ fn credential_vector_matches() {
     assert_eq!(key.public_key().as_bytes(), pk_bytes);
     let pk = CspPublicKey::from_bytes(&pk_bytes).unwrap();
 
-    let digest = credential_digest(&eid, &vid, weight);
-    assert_eq!(field(&v, "digest"), digest);
+    let tuple = credential_tuple(&eid, &vid, weight);
+    assert_eq!(tuple.len(), CREDENTIAL_TUPLE_LEN);
+    assert_eq!(field(&v, "tuple"), tuple);
     let message = field(&v, "message");
-    assert_eq!(message.len(), 66);
-    assert_eq!(message, signing_message(CREDENTIAL_TAG, &digest));
+    assert_eq!(message.len(), 106);
+    assert_eq!(message, signing_message(CREDENTIAL_TAG, &tuple));
+    assert_eq!(&message[..34], b"vocdoni-wardens v1 csp-credential\0");
+    assert_eq!(message[34..66], eid);
+    assert_eq!(message[66..98], vid);
+    assert_eq!(message[98..106], weight.to_le_bytes());
 
     let bytes = field(&v, "credential");
     assert_eq!(bytes.len(), CREDENTIAL_LEN);
@@ -106,10 +112,9 @@ fn max_weight_vector_matches() {
     assert_eq!(MAX_WEIGHT, 4_294_967_295);
     assert_eq!(field(m, "weight_le"), MAX_WEIGHT.to_le_bytes());
     assert_eq!(field(m, "weight_le"), [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
-    assert_eq!(
-        field(m, "digest"),
-        credential_digest(&eid, &vid, MAX_WEIGHT)
-    );
+    let tuple = credential_tuple(&eid, &vid, MAX_WEIGHT);
+    assert_eq!(field(m, "tuple"), tuple);
+    assert_eq!(field(m, "message"), signing_message(CREDENTIAL_TAG, &tuple));
 }
 
 #[test]
