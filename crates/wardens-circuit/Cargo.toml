@@ -15,7 +15,6 @@ zeroize.workspace = true
 p3-air.workspace = true
 p3-batch-stark.workspace = true
 p3-blake3.workspace = true
-p3-blake3-air.workspace = true
 p3-challenger.workspace = true
 p3-commit.workspace = true
 p3-dft.workspace = true
@@ -39,4 +38,3 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
 ballot = { workspace = true, features = ["testing"] }
-blake3.workspace = true

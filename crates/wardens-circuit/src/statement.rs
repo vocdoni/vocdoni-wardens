@@ -11,7 +11,6 @@ use ballot::params::{Level, PolicyError, StarkElectionParams};
 use crate::stark::StarkError;
 use crate::tables::Table;
 use crate::tables::ballot::BallotAir;
-use crate::tables::blake3::Blake3Table;
 use crate::tables::keccak::KeccakTable;
 use crate::tables::poly::PolyAir;
 use crate::tables::sib::SibAir;
@@ -47,12 +46,11 @@ impl Statement {
     pub fn new(p: &StarkElectionParams, vk: &Arc<CspVk>) -> Result<Statement, CircuitError> {
         p.validate()?;
         let tmss = TmssAir::new(p.wardens.nu, p.wardens.theta, p.packing().lanes)?;
-        let blake3 = Blake3Table::new(tmss.hash_rows())?;
+        let keccak = KeccakTable::new(SPONGE_PERMS + tmss.perms())?;
         let tables = vec![
             Table::Ballot(BallotAir::new(p)?),
             Table::Tmss(tmss),
-            Table::Blake3(blake3),
-            Table::Keccak(KeccakTable::new(SPONGE_PERMS)?),
+            Table::Keccak(keccak),
             Table::Sponge(SpongeAir::new(&vk.tr, &p.wardens.election_id)),
             Table::Sib(SibAir),
             Table::Poly(PolyAir::new(vk.clone())),

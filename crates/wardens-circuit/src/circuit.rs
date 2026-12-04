@@ -407,8 +407,9 @@ mod l0_tests {
             .unwrap();
         l0().verify(&pkg, &bytes).unwrap();
         let st = &l0().cached.statement;
-        assert_eq!(st.tables.len(), 7);
-        assert!(matches!(st.tables[5], Table::Sib(_)));
+        assert_eq!(st.tables.len(), 6);
+        assert!(matches!(st.tables[2], Table::Keccak(_)));
+        assert!(matches!(st.tables[4], Table::Sib(_)));
     }
 
     /// F9: a credential of weight `w` proved as `w + 1`. With its own sponge, T_sponge absorbs `w`
@@ -486,7 +487,7 @@ mod l0_tests {
         let cfg = ProverConfig::from_os().unwrap();
         let [a, b] = [0, 1].map(|_| l0().prove_parts(&cfg, &pkg, &w, &cred).unwrap());
         let (ta, tb) = (terminals(&a.proof), terminals(&b.proof));
-        assert_eq!(ta.len(), 7);
+        assert_eq!(ta.len(), 6);
         for (i, (x, y)) in ta.iter().zip(&tb).enumerate() {
             assert!(x.is_some() && y.is_some(), "table {i} is outside the ring");
             assert_ne!(x, y, "table {i}");
@@ -507,7 +508,7 @@ mod l0_tests {
             let s = &c.cached;
             let pvs = c.instance_pvs(&s.statement, &pkg).unwrap();
             let tables = &s.statement.tables;
-            assert_eq!(tables.len(), 7);
+            assert_eq!(tables.len(), 6);
             for i in 0..tables.len() {
                 let unmasked = unmasked_terminal(tables, i, &traces.0, &pvs, &proof, &s.pd.common);
                 assert!(unmasked.is_some(), "table {i} has no data bus");

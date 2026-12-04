@@ -186,7 +186,8 @@ mod tests {
     use super::*;
     use crate::mode::check_ballot;
     use crate::public::{
-        PV_E, PV_EID, PV_NONCE, PV_VOTER_ID, num_public_values, public_values, pv_h, words_le,
+        PV_CTX, PV_E, PV_EID, PV_NONCE, PV_VOTER_ID, num_public_values, public_values, pv_h,
+        words_le,
     };
     use crate::witness::{decode_witness, encode_witness};
 
@@ -269,7 +270,11 @@ mod tests {
         let (_, pkg, _) = f.ballot(1, &[1, 2, 3, 4], 2, &mut rng);
         let pv = public_values(&f.policy, &pkg).unwrap();
         assert_eq!(pv.len(), num_public_values(5, 2));
-        assert_eq!(pv.len(), 8 + 96 + 10 + 40);
+        assert_eq!(pv.len(), 8 + 96 + 8 + 10 + 40);
+        assert_eq!(pv_h(5, 2), 122);
+        let ctx = wardens_crypto::ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
+        assert_eq!(pv[PV_CTX..PV_CTX + 8], words_le(&ctx));
+        assert_eq!(PV_CTX + 8, PV_E);
         assert_eq!(pv[..8], words_le(&f.policy.digest()));
         assert_eq!(pv[PV_EID], u64::from(pkg.election_id[0]));
         assert_eq!(pv[PV_VOTER_ID + 31], u64::from(pkg.voter_id[31]));

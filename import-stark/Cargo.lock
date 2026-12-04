@@ -291,13 +291,11 @@ name = "circuit"
 version = "0.1.0"
 dependencies = [
  "ballot",
- "blake3",
  "csp",
  "getrandom 0.4.3",
  "p3-air",
  "p3-batch-stark",
  "p3-blake3",
- "p3-blake3-air",
  "p3-challenger",
  "p3-commit",
  "p3-dft",
@@ -1207,21 +1205,6 @@ dependencies = [
  "blake3",
  "p3-symmetric",
  "p3-util",
-]
-
-[[package]]
-name = "p3-blake3-air"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88bfaf8f1723c78ba5bc4d2cb5d294639abba7504f046a5ca3cdcff12894c0af"
-dependencies = [
- "itertools",
- "p3-air",
- "p3-field",
- "p3-matrix",
- "p3-maybe-rayon",
- "rand 0.10.4",
- "tracing",
 ]
 
 [[package]]
@@ -2352,6 +2335,7 @@ dependencies = [
  "ml-kem",
  "rand 0.10.4",
  "rand_core 0.10.1",
+ "shake",
  "slh-dsa",
  "subtle",
  "thiserror",

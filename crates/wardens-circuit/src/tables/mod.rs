@@ -3,7 +3,6 @@
 //! `RING_PRE` preprocessed columns (`crate::blind`). No table is outside the ring.
 
 pub mod ballot;
-pub mod blake3;
 pub mod keccak;
 pub mod poly;
 #[cfg(test)]
@@ -24,7 +23,6 @@ use crate::config::Val;
 pub enum Table {
     Ballot(ballot::BallotAir),
     Tmss(tmss::TmssAir),
-    Blake3(blake3::Blake3Table),
     Keccak(keccak::KeccakTable),
     Sponge(sponge::SpongeAir),
     Sib(sib::SibAir),
@@ -55,7 +53,6 @@ impl Table {
         match self {
             Self::Ballot(a) => a.layout().width,
             Self::Tmss(a) => a.layout().width,
-            Self::Blake3(_) => blake3::BLAKE3_WIDTH,
             Self::Keccak(_) => keccak::KECCAK_WIDTH,
             Self::Sponge(_) => sponge::SPONGE_WIDTH,
             Self::Sib(_) => sib::SIB_WIDTH,
@@ -72,7 +69,6 @@ impl Table {
         match self {
             Self::Ballot(_) => ballot::BALLOT_PRE_WIDTH,
             Self::Tmss(a) => a.pre_layout().width,
-            Self::Blake3(_) => blake3::BLAKE3_PRE_WIDTH,
             Self::Keccak(_) => keccak::KECCAK_PRE_WIDTH,
             Self::Sponge(_) => sponge::SPONGE_PRE_WIDTH,
             Self::Sib(_) => sib::SIB_PRE_WIDTH,
@@ -97,7 +93,6 @@ impl Table {
         match self {
             Self::Ballot(_) => ballot::BALLOT_HEIGHT,
             Self::Tmss(_) => tmss::TMSS_HEIGHT,
-            Self::Blake3(_) => blake3::BLAKE3_HEIGHT,
             Self::Keccak(t) => t.height(),
             Self::Sponge(_) => sponge::SPONGE_HEIGHT,
             Self::Sib(_) => sib::SIB_HEIGHT,
@@ -121,7 +116,6 @@ impl Table {
         match self {
             Self::Ballot(_) => Some(ballot::ballot_preprocessed()),
             Self::Tmss(a) => Some(a.preprocessed()),
-            Self::Blake3(t) => Some(t.preprocessed()),
             Self::Keccak(t) => Some(t.preprocessed()),
             Self::Sponge(t) => Some(t.preprocessed()),
             Self::Sib(t) => Some(t.preprocessed()),
@@ -161,9 +155,6 @@ impl<F: Field> BaseAir<F> for Table {
 
     fn max_constraint_degree(&self) -> Option<usize> {
         match self {
-            Self::Blake3(_) => <p3_blake3_air::Blake3Air as BaseAir<F>>::max_constraint_degree(
-                &p3_blake3_air::Blake3Air {},
-            ),
             Self::Keccak(_) => keccak::KeccakTable::max_constraint_degree(),
             _ => None,
         }
@@ -202,7 +193,6 @@ where
         match self {
             Self::Ballot(a) => a.eval(builder),
             Self::Tmss(a) => a.eval(builder),
-            Self::Blake3(t) => t.eval(builder),
             Self::Keccak(t) => t.eval(builder),
             Self::Sponge(t) => t.eval(builder),
             Self::Sib(t) => t.eval(builder),
