@@ -490,6 +490,70 @@ mod tests {
         assert_rejected(&batch);
     }
 
+    const CHILD_DIR_ENV: &str = "STARK_TOY_CHILD_DIR";
+
+    /// AC10(a) on the toy batch: the parent re-runs this test binary, whose child rebuilds the
+    /// setup and verifies; nothing is shared in memory with the prover.
+    #[test]
+    fn cross_process_verify() {
+        let batch = cube_batch();
+        let pvs = vec![vec![]; batch.airs.len()];
+        let pd = setup(&PublicConfig::new(), &batch.airs, &batch.heights()).unwrap();
+        let cfg = ProverConfig::from_os().unwrap();
+        let proof = prove(&cfg, &pd, &batch.airs, &batch.traces, &pvs).unwrap();
+        let bytes = crate::wire::encode_proof(&proof, None).unwrap();
+
+        // Unit tests have no CARGO_TARGET_TMPDIR; the test binary lives under target/.
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe
+            .parent()
+            .unwrap()
+            .join(format!("toy_cross_process_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("proof.bin"), &bytes).unwrap();
+        let marker = dir.join("verified");
+        let _ = std::fs::remove_file(&marker);
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "toy::tests::child_verify",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD_DIR_ENV, &dir)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "child failed:\n{log}");
+        assert!(marker.exists(), "child did not verify:\n{log}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Run only by `cross_process_verify`, which sets `STARK_TOY_CHILD_DIR`.
+    #[test]
+    #[ignore = "child process of cross_process_verify"]
+    fn child_verify() {
+        let Some(dir) = std::env::var_os(CHILD_DIR_ENV).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let bytes = std::fs::read(dir.join("proof.bin")).unwrap();
+        let (proof, _) = crate::wire::decode_proof(&bytes, None).unwrap();
+        let batch = cube_batch();
+        let heights = batch.heights();
+        let pvs = vec![vec![]; batch.airs.len()];
+        let vd = setup(&PublicConfig::new(), &batch.airs, &heights).unwrap();
+        verify(
+            &PublicConfig::new(),
+            &vd.common,
+            &batch.airs,
+            &heights,
+            &proof,
+            &pvs,
+        )
+        .unwrap();
+        std::fs::write(dir.join("verified"), b"ok").unwrap();
+    }
+
     #[test]
     fn unused_blake3_row_cannot_be_sent() {
         let mut batch = hash_batch();
