@@ -23,7 +23,8 @@ pub struct HubTimeouts {
     pub ack_timeout: Duration,
     /// `KeyCeremony` -> `Failed{CeremonyTimeout}`.
     pub ceremony_timeout: Duration,
-    /// `Closing` -> freeze with >= theta reports.
+    /// `Closing` -> freeze with >= theta reports. Every close with a committee member down
+    /// waits this long, so it is kept short (default 30 s).
     pub report_timeout: Duration,
     /// `Closing`/`Tallying` -> `Failed{TallyTimeout}`, measured from entering `Closing`.
     pub tally_deadline: Duration,
@@ -40,7 +41,7 @@ impl Default for HubTimeouts {
         HubTimeouts {
             ack_timeout: Duration::from_secs(30),
             ceremony_timeout: Duration::from_secs(60),
-            report_timeout: Duration::from_secs(120),
+            report_timeout: Duration::from_secs(30),
             tally_deadline: Duration::from_secs(3600),
             partial_grace: Duration::from_secs(10),
             tick: Duration::from_secs(1),
@@ -58,6 +59,7 @@ pub struct HubConfig {
     pub data_dir: PathBuf,
     pub wardens: Vec<RegisteredWarden>,
     pub max_batch: u32,
+    /// Batches per election queued or in admission before `Busy` (default 16).
     pub max_queued_batches: usize,
     pub timeouts: HubTimeouts,
     /// Ballot validator; `None` is `NoProofValidator`.
@@ -112,5 +114,24 @@ impl HubConfig {
     /// The sqlite file inside `data_dir`.
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("hub.db")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        let t = HubTimeouts::default();
+        assert_eq!(t.report_timeout, Duration::from_secs(30));
+        assert_eq!(t.ack_timeout, Duration::from_secs(30));
+        let c = HubConfig::with_defaults(
+            "127.0.0.1:0".parse().unwrap(),
+            PathBuf::from("unused"),
+            Vec::new(),
+        );
+        assert_eq!(c.max_queued_batches, 16);
+        assert_eq!(c.timeouts, t);
     }
 }

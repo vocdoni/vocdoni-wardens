@@ -49,6 +49,7 @@ impl From<&HubError> for ApiError {
             HubError::Store(HubStoreError::Exists) => {
                 api_error(ErrorCode::ElectionExists, "election already exists")
             }
+            HubError::Stopped => api_error(ErrorCode::Unavailable, "hub is stopping"),
             other => api_error(ErrorCode::Internal, other.to_string()),
         }
     }
