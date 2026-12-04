@@ -1,45 +1,139 @@
 //! Multi-process mode: the hub and every warden are separate OS processes started from the
 //! release binaries (`wardens-hub`, `warden`).
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::process::{Child, Command};
 
 use crate::{Cluster, ClusterOpts, write_lists};
 
+/// One managed process: how to start it again and its current child, if running.
+struct Proc {
+    name: String,
+    bin: PathBuf,
+    args: Vec<OsString>,
+    work: PathBuf,
+    child: Option<Child>,
+}
+
+impl Proc {
+    /// Spawns the process; logs append, so a restart keeps the earlier output.
+    fn spawn(&mut self) -> Result<()> {
+        let log = |suffix: &str| -> Result<Stdio> {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.work.join(format!("{}{suffix}", self.name)))?;
+            Ok(Stdio::from(f))
+        };
+        let child = Command::new(&self.bin)
+            .args(&self.args)
+            .env("NO_COLOR", "1")
+            .stdout(log(".log")?)
+            .stderr(log(".err.log")?)
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("spawning {}", self.name))?;
+        self.child = Some(child);
+        Ok(())
+    }
+}
+
+/// Signal used to stop one process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopSignal {
+    /// SIGTERM: both binaries shut down gracefully.
+    Term,
+    /// SIGKILL: a crash.
+    Kill,
+}
+
 pub struct Running {
-    children: Vec<(String, Child)>,
+    procs: Vec<Proc>,
+}
+
+async fn signal(pid: u32, sig: &str) {
+    let _ = Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .status()
+        .await;
 }
 
 impl Running {
     /// SIGTERM (graceful shutdown of both binaries), then wait; kill if it does not exit.
     pub async fn shutdown(mut self) {
-        for (name, child) in self.children.iter_mut().rev() {
+        for p in self.procs.iter_mut().rev() {
+            let Some(mut child) = p.child.take() else {
+                continue;
+            };
             if let Some(pid) = child.id() {
-                let _ = Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .status()
-                    .await;
+                signal(pid, "-TERM").await;
             }
-            let wait = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait());
+            let wait = tokio::time::timeout(Duration::from_secs(20), child.wait());
             if wait.await.is_err() {
-                tracing::warn!(%name, "did not exit after SIGTERM, killing");
+                tracing::warn!(name = %p.name, "did not exit after SIGTERM, killing");
                 let _ = child.kill().await;
             }
         }
+    }
+
+    /// `(name, pid)` of every process that is currently running.
+    pub fn pids(&self) -> Vec<(String, u32)> {
+        self.procs
+            .iter()
+            .filter_map(|p| Some((p.name.clone(), p.child.as_ref()?.id()?)))
+            .collect()
+    }
+
+    fn proc_mut(&mut self, name: &str) -> Result<&mut Proc> {
+        self.procs
+            .iter_mut()
+            .find(|p| p.name == name)
+            .with_context(|| format!("no process named {name}"))
+    }
+
+    /// Stops `name` with `sig` and waits for it to exit (SIGKILL after 20 s for SIGTERM).
+    pub async fn stop(&mut self, name: &str, sig: StopSignal) -> Result<()> {
+        let p = self.proc_mut(name)?;
+        let Some(mut child) = p.child.take() else {
+            bail!("{name} is not running");
+        };
+        if let Some(pid) = child.id() {
+            signal(
+                pid,
+                match sig {
+                    StopSignal::Term => "-TERM",
+                    StopSignal::Kill => "-KILL",
+                },
+            )
+            .await;
+        }
+        if tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(%name, "did not exit after the signal, killing");
+            let _ = child.kill().await;
+        }
+        Ok(())
+    }
+
+    /// Starts `name` again with the arguments of its first start.
+    pub fn restart(&mut self, name: &str) -> Result<()> {
+        let p = self.proc_mut(name)?;
+        if p.child.is_some() {
+            bail!("{name} is still running");
+        }
+        p.spawn()
     }
 }
 
 fn free_port() -> Result<u16> {
     let l = std::net::TcpListener::bind("127.0.0.1:0").context("finding a free port")?;
     Ok(l.local_addr()?.port())
-}
-
-fn log_file(work: &Path, name: &str) -> Result<Stdio> {
-    Ok(Stdio::from(std::fs::File::create(
-        work.join(format!("{name}.log")),
-    )?))
 }
 
 pub async fn start(
@@ -84,53 +178,55 @@ pub async fn start(
 
     let port = free_port()?;
     let hub_url = format!("http://127.0.0.1:{port}");
-    let mut children = Vec::new();
-    let hub = Command::new(hub_bin)
-        .arg("--listen")
-        .arg(format!("127.0.0.1:{port}"))
-        .arg("--data-dir")
-        .arg(&hub_dir)
-        .arg("--registry")
-        .arg(&registry)
-        .arg("--max-batch")
-        .arg(opts.batch.max(512).to_string())
-        .arg("--ack-timeout-secs")
-        .arg(opts.ack_timeout_secs.to_string())
-        .arg("--partial-grace-secs")
-        .arg(opts.partial_grace_secs.to_string())
-        .stdout(log_file(work, "hub")?)
-        .stderr(Stdio::from(std::fs::File::create(
-            work.join("hub.err.log"),
-        )?))
-        .kill_on_drop(true)
-        .spawn()
-        .context("spawning hub")?;
-    children.push(("hub".to_string(), hub));
+    let mut hub_args: Vec<OsString> = vec![
+        "--listen".into(),
+        format!("127.0.0.1:{port}").into(),
+        "--data-dir".into(),
+        hub_dir.clone().into(),
+        "--registry".into(),
+        registry.into(),
+        "--max-batch".into(),
+        opts.batch.max(512).to_string().into(),
+        "--ack-timeout-secs".into(),
+        opts.ack_timeout_secs.to_string().into(),
+        "--partial-grace-secs".into(),
+        opts.partial_grace_secs.to_string().into(),
+    ];
+    hub_args.extend(opts.hub_args.iter().map(OsString::from));
+    let mut hub = Proc {
+        name: "hub".into(),
+        bin: hub_bin.to_path_buf(),
+        args: hub_args,
+        work: work.to_path_buf(),
+        child: None,
+    };
+    hub.spawn()?;
+    let mut procs = vec![hub];
     crate::wait_health(&hub_url).await?;
     for (i, dir) in warden_dirs.iter().enumerate() {
-        let name = format!("warden-{}", i + 1);
-        let child = Command::new(warden_bin)
-            .arg("run")
-            .arg("--data-dir")
-            .arg(dir)
-            .arg("--hub")
-            .arg(&hub_url)
-            .arg("--trusted")
-            .arg(&trusted_file)
-            .stdout(log_file(work, &name)?)
-            .stderr(Stdio::from(std::fs::File::create(
-                work.join(format!("{name}.err.log")),
-            )?))
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("spawning {name}"))?;
-        children.push((name, child));
+        let mut p = Proc {
+            name: format!("warden-{}", i + 1),
+            bin: warden_bin.to_path_buf(),
+            args: vec![
+                "run".into(),
+                "--data-dir".into(),
+                dir.clone().into(),
+                "--hub".into(),
+                hub_url.clone().into(),
+                "--trusted".into(),
+                trusted_file.clone().into(),
+            ],
+            work: work.to_path_buf(),
+            child: None,
+        };
+        p.spawn()?;
+        procs.push(p);
     }
     Ok(Cluster {
         hub_url,
         trusted_file,
         hub_dir,
         warden_dirs,
-        backend: crate::Backend::Processes(Running { children }),
+        backend: crate::Backend::Processes(Running { procs }),
     })
 }

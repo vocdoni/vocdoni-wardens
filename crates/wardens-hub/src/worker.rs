@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest, log_head_next};
 use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
@@ -58,13 +58,15 @@ pub enum ElectionCmd {
     Tick,
 }
 
-/// The two inboxes of a worker. The batch queue is bounded (`max_queued_batches`, the API uses
-/// `try_send` and answers `Busy`); every other command uses the unbounded channel so a full
-/// batch queue never blocks acks, ticks or close.
+/// The two inboxes of a worker. The batch queue is bounded (`max_queued_batches`: the API reserves
+/// a slot before admission, see `api::reserve_slot`); every other command uses the unbounded
+/// channel so a full batch queue never blocks acks, ticks or close.
 #[derive(Clone)]
 pub struct WorkerHandle {
     pub batches: mpsc::Sender<ElectionCmd>,
     pub cmds: mpsc::UnboundedSender<ElectionCmd>,
+    /// Seats for submissions waiting on a full batch queue (`max_batch_waiters`).
+    pub batch_waiters: Arc<Semaphore>,
 }
 
 /// Spawns the worker of `eid` and registers its handle in the app.
@@ -74,6 +76,7 @@ pub fn spawn_worker(app: AppState, eid: ElectionId) -> WorkerHandle {
     let handle = WorkerHandle {
         batches: btx,
         cmds: ctx,
+        batch_waiters: Arc::new(Semaphore::new(app.config.max_batch_waiters)),
     };
     app.insert_worker(eid, handle.clone());
     let task_app = app.clone();
@@ -351,7 +354,7 @@ impl Worker {
 
     async fn submit(
         &mut self,
-        batch: AdmittedBatch,
+        mut batch: AdmittedBatch,
         reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
     ) -> Step {
         if !self.is_open(now_secs()) {
@@ -395,25 +398,27 @@ impl Worker {
             return Ok(());
         };
         let d_b = batch_digest(&self.eid, &batch.digests);
-        let batch = Arc::new(batch);
-        self.inflight = Some(InFlight {
-            batch_no: n,
-            prev_head,
-            d_b,
-            k,
-            batch: batch.clone(),
-            acks: BTreeMap::new(),
-            deadline: Instant::now() + self.app.config.timeouts.ack_timeout,
-        });
+        // The offer owns the packages while it is encoded; they move back without a copy.
         let offer = HubToWarden::CustodyOffer {
             election_id: self.eid,
             batch_no: n,
             prev_head,
             d_b,
-            packages: batch.packages.clone(),
+            packages: std::mem::take(&mut batch.packages),
         };
         self.push_committee(&offer);
-        drop(offer);
+        if let HubToWarden::CustodyOffer { packages, .. } = offer {
+            batch.packages = packages;
+        }
+        self.inflight = Some(InFlight {
+            batch_no: n,
+            prev_head,
+            d_b,
+            k,
+            batch: Arc::new(batch),
+            acks: BTreeMap::new(),
+            deadline: Instant::now() + self.app.config.timeouts.ack_timeout,
+        });
         crash_point!(self, AfterCustodyOffer);
 
         match self.await_quorum().await? {

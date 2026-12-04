@@ -178,6 +178,28 @@ impl Http {
         (s, r.bytes().await.unwrap().to_vec())
     }
 
+    /// POST returning `(status, Retry-After header, body)`.
+    pub async fn post_retry_after(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> (u16, Option<String>, Vec<u8>) {
+        let r = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .header("content-type", "application/octet-stream")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let s = r.status().as_u16();
+        let ra = r
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_string());
+        (s, ra, r.bytes().await.unwrap().to_vec())
+    }
+
     pub async fn get_ok<T: DeserializeOwned>(&self, path: &str) -> T {
         let (s, b) = self.get(path).await;
         assert_eq!(s, 200, "GET {path}: {:?}", decode::<ApiError>(&b));

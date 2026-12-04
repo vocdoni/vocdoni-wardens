@@ -2,18 +2,20 @@
 //! before parsing (AC-E20), batch queue, close semantics.
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::*;
 use wardens_crypto::UserSigningKey;
-use wardens_protocol::ceremony::key_set_digest;
+use wardens_protocol::ceremony::{VerifiedKeySet, key_set_digest};
 use wardens_protocol::package::{BallotEnvelope, PackageLayout, build_package};
 use wardens_protocol::params::voter_id;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, BatchCommittedResponse, CensusResponse, CloseResponse,
-    CreateElectionResponse, ErrorCode, HubToWarden, MAX_BODY_BYTES, WardensResponse, decode,
-    encode, routes,
+    AdmissionError, ApiError, BUSY_RETRY_AFTER_SECS, BatchCommittedResponse, CensusResponse,
+    CloseResponse, CreateElectionResponse, ErrorCode, HubToWarden, MAX_BODY_BYTES, WardensResponse,
+    decode, encode, routes,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -391,11 +393,31 @@ async fn body_over_64_mib_and_batch_over_max_are_rejected_before_parsing() {
     hub.kill().await;
 }
 
+/// Counts the envelopes admission hands to the validator; accepts all of them.
+#[derive(Default)]
+struct CountingValidator(AtomicUsize);
+
+impl wardens_protocol::validator::BallotValidator for CountingValidator {
+    fn check(
+        &self,
+        _params: &wardens_protocol::params::ElectionParams,
+        _package: &wardens_protocol::package::Package,
+        _proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn queue_full_returns_busy() {
+async fn queue_full_returns_busy_before_admission() {
+    let counter = Arc::new(CountingValidator::default());
+    let v = counter.clone();
     let mut c = Cluster::start("api_busy", 3, |cfg| {
         cfg.max_queued_batches = 1;
+        cfg.batch_queue_wait = Duration::ZERO;
         cfg.timeouts.ack_timeout = Duration::from_secs(4);
+        cfg.validator = Some(v);
     })
     .await;
     let mut org = Org::new(40, &ElectionSpec::new(3, 2, 2, 1, 3));
@@ -414,10 +436,11 @@ async fn queue_full_returns_busy() {
         org.batch(vec![b])
     })
     .unwrap();
-    let b3 = {
+    let b3 = encode(&{
         let b = org.ballot(&vks, 2, &[1]);
         org.batch(vec![b])
-    };
+    })
+    .unwrap();
     let h = c.http.clone();
     let p = path.clone();
     let t1 = tokio::spawn(async move { h.post(&p, b1).await });
@@ -431,8 +454,15 @@ async fn queue_full_returns_busy() {
     let p = path.clone();
     let t2 = tokio::spawn(async move { h.post(&p, b2).await });
     tokio::time::sleep(Duration::from_millis(800)).await;
-    let (s, e) = c.http.post_err(&path, &b3).await;
-    assert_eq!((s, e.code), (503, ErrorCode::Busy));
+    assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+    let (s, retry_after, b) = c.http.post_retry_after(&path, b3).await;
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (503, ErrorCode::Busy)
+    );
+    assert_busy_retry_after(retry_after.as_deref());
+    // b3 was refused without reaching admission.
+    assert_eq!(counter.0.load(Ordering::SeqCst), 2);
     for t in [t1, t2] {
         let (s, b) = t.await.unwrap();
         assert_eq!(
@@ -441,6 +471,381 @@ async fn queue_full_returns_busy() {
         );
     }
     assert_eq!(c.http.info(&org.eid()).await.batch_count, 0);
+    c.kill().await;
+}
+
+fn assert_busy_retry_after(v: Option<&str>) -> u64 {
+    let secs: u64 = v.expect("Busy carries Retry-After").parse().unwrap();
+    assert!(BUSY_RETRY_AFTER_SECS.contains(&secs), "Retry-After {secs}");
+    secs
+}
+
+/// One encoded single-ballot batch per voter in `voters`.
+fn batches(org: &mut Org, vks: &VerifiedKeySet, voters: std::ops::Range<usize>) -> Vec<Vec<u8>> {
+    voters
+        .map(|v| {
+            let b = org.ballot(vks, v, &[1]);
+            encode(&org.batch(vec![b])).unwrap()
+        })
+        .collect()
+}
+
+/// Puts batch 0 in flight and batch 1 in the (single-slot) queue; the queue is then full.
+async fn fill_queue(
+    c: &mut Cluster,
+    path: &str,
+    bodies: &mut Vec<Vec<u8>>,
+) -> Vec<tokio::task::JoinHandle<(u16, Option<String>, Vec<u8>)>> {
+    let mut tasks = Vec::new();
+    for i in 0..2 {
+        let (h, p, body) = (c.http.clone(), path.to_string(), bodies.remove(0));
+        tasks.push(tokio::spawn(
+            async move { h.post_retry_after(&p, body).await },
+        ));
+        if i == 0 {
+            c.wardens[0]
+                .wait_push(Duration::from_secs(5), |m| {
+                    matches!(m, HubToWarden::CustodyOffer { .. })
+                })
+                .await
+                .unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tasks
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_queue_serves_waiters_in_arrival_order() {
+    let mut c = Cluster::start("api_wait_fifo", 3, |cfg| {
+        cfg.max_queued_batches = 1;
+        cfg.batch_queue_wait = Duration::from_secs(30);
+    })
+    .await;
+    let mut org = Org::new(43, &ElectionSpec::new(3, 2, 2, 1, 8));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack_delay = Duration::from_millis(300));
+    }
+    let path = routes::batches(&org.eid());
+    let mut bodies = batches(&mut org, &vks, 0..6);
+    let mut tasks = fill_queue(&mut c, &path, &mut bodies).await;
+    // Four waiters, 100 ms apart; each batch then takes about 300 ms to commit.
+    for body in bodies {
+        let (h, p) = (c.http.clone(), path.clone());
+        tasks.push(tokio::spawn(
+            async move { h.post_retry_after(&p, body).await },
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut order = Vec::new();
+    for t in tasks {
+        let (s, _, b) = t.await.unwrap();
+        assert_eq!(s, 200, "{:?}", decode::<ApiError>(&b).map(|e| e.detail));
+        order.push(
+            decode::<BatchCommittedResponse>(&b)
+                .unwrap()
+                .certificate
+                .batch_no,
+        );
+    }
+    assert_eq!(order, (0..6).collect::<Vec<u32>>());
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiter_cap_answers_busy_at_once_with_random_retry_after() {
+    let counter = Arc::new(CountingValidator::default());
+    let v = counter.clone();
+    let mut c = Cluster::start("api_wait_cap", 3, |cfg| {
+        cfg.max_queued_batches = 1;
+        cfg.max_batch_waiters = 1;
+        cfg.batch_queue_wait = Duration::from_secs(30);
+        cfg.timeouts.ack_timeout = Duration::from_secs(30);
+        cfg.validator = Some(v);
+    })
+    .await;
+    let mut org = Org::new(44, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let path = routes::batches(&org.eid());
+    let mut bodies = batches(&mut org, &vks, 0..4);
+    let _held = fill_queue(&mut c, &path, &mut bodies).await;
+    let (h, p, body) = (c.http.clone(), path.clone(), bodies.remove(0));
+    let _waiter = tokio::spawn(async move { h.post_retry_after(&p, body).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..30 {
+        let t = std::time::Instant::now();
+        let (s, retry_after, b) = c.http.post_retry_after(&path, bodies[0].clone()).await;
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(
+            (s, decode::<ApiError>(&b).unwrap().code),
+            (503, ErrorCode::Busy)
+        );
+        seen.insert(assert_busy_retry_after(retry_after.as_deref()));
+    }
+    assert!(seen.len() > 1, "Retry-After never varied: {seen:?}");
+    // Only the batch in flight and the queued one reached admission.
+    assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_wait_times_out_with_busy() {
+    let mut c = Cluster::start("api_wait_timeout", 3, |cfg| {
+        cfg.max_queued_batches = 1;
+        cfg.batch_queue_wait = Duration::from_millis(700);
+        cfg.timeouts.ack_timeout = Duration::from_secs(30);
+    })
+    .await;
+    let mut org = Org::new(45, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let path = routes::batches(&org.eid());
+    let mut bodies = batches(&mut org, &vks, 0..3);
+    let _held = fill_queue(&mut c, &path, &mut bodies).await;
+    let t = std::time::Instant::now();
+    let (s, retry_after, b) = c.http.post_retry_after(&path, bodies.remove(0)).await;
+    let waited = t.elapsed();
+    assert_eq!(
+        (s, decode::<ApiError>(&b).unwrap().code),
+        (503, ErrorCode::Busy)
+    );
+    assert!(
+        Duration::from_millis(650) <= waited && waited < Duration::from_secs(5),
+        "{waited:?}"
+    );
+    assert_busy_retry_after(retry_after.as_deref());
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_wakes_queue_waiters_with_unavailable() {
+    let mut c = Cluster::start("api_wait_shutdown", 3, |cfg| {
+        cfg.max_queued_batches = 1;
+        cfg.batch_queue_wait = Duration::from_secs(60);
+        cfg.timeouts.ack_timeout = Duration::from_secs(60);
+    })
+    .await;
+    let mut org = Org::new(46, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let path = routes::batches(&org.eid());
+    let mut bodies = batches(&mut org, &vks, 0..4);
+    let mut tasks = fill_queue(&mut c, &path, &mut bodies).await;
+    for body in bodies {
+        let (h, p) = (c.http.clone(), path.clone());
+        tasks.push(tokio::spawn(
+            async move { h.post_retry_after(&p, body).await },
+        ));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let hub = c.hub.take().unwrap();
+    let t = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), hub.shutdown())
+        .await
+        .unwrap();
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    for t in tasks {
+        let (s, retry_after, b) = t.await.unwrap();
+        let e = decode::<ApiError>(&b).unwrap();
+        assert_eq!((s, e.code), (503, ErrorCode::Unavailable), "{}", e.detail);
+        assert_eq!(retry_after.as_deref(), Some("1"));
+    }
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_batch_frees_its_queue_slot() {
+    let c = Cluster::start("api_busy_release", 3, |cfg| {
+        cfg.max_queued_batches = 1;
+        cfg.validator = Some(Arc::new(RejectProofless));
+    })
+    .await;
+    let mut org = Org::new(41, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let path = routes::batches(&org.eid());
+    // With a single slot, a leaked permit would turn the second rejection into Busy.
+    for v in 0..2 {
+        let b = org.ballot(&vks, v, &[1]);
+        let (s, e) = c.http.post_err(&path, &org.batch(vec![b])).await;
+        assert_eq!((s, e.code), (422, ErrorCode::BatchRejected));
+    }
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graceful_shutdown_answers_retryable_unavailable() {
+    let mut c = Cluster::start("api_shutdown", 3, |cfg| {
+        cfg.timeouts.ack_timeout = Duration::from_secs(30);
+    })
+    .await;
+    let mut org = Org::new(42, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ack = false);
+    }
+    let path = routes::batches(&org.eid());
+    let mut tasks = Vec::new();
+    for v in 0..2 {
+        let body = encode(&{
+            let b = org.ballot(&vks, v, &[1]);
+            org.batch(vec![b])
+        })
+        .unwrap();
+        let (h, p) = (c.http.clone(), path.clone());
+        tasks.push(tokio::spawn(
+            async move { h.post_retry_after(&p, body).await },
+        ));
+        if v == 0 {
+            c.wardens[0]
+                .wait_push(Duration::from_secs(5), |m| {
+                    matches!(m, HubToWarden::CustodyOffer { .. })
+                })
+                .await
+                .unwrap();
+        }
+    }
+    // Batch 0 waits for acks, batch 1 sits in the queue.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let hub = c.hub.take().unwrap();
+    tokio::time::timeout(Duration::from_secs(20), hub.shutdown())
+        .await
+        .unwrap();
+    for t in tasks {
+        let (s, retry_after, b) = t.await.unwrap();
+        let e = decode::<ApiError>(&b).unwrap();
+        assert_eq!((s, e.code), (503, ErrorCode::Unavailable), "{}", e.detail);
+        assert!(e.code.is_retryable());
+        assert_eq!(retry_after.as_deref(), Some("1"));
+    }
+    c.kill().await;
+}
+
+/// Accepts every envelope; while `slow` is set each check sleeps `delay`. Counts the checks.
+struct SlowValidator {
+    slow: AtomicBool,
+    delay: Duration,
+    checks: AtomicUsize,
+}
+
+impl SlowValidator {
+    fn new(delay: Duration) -> Arc<Self> {
+        Arc::new(SlowValidator {
+            slow: AtomicBool::new(false),
+            delay,
+            checks: AtomicUsize::new(0),
+        })
+    }
+
+    async fn wait_checks(&self, n: usize) {
+        wait_for(Duration::from_secs(5), || async {
+            (self.checks.load(Ordering::SeqCst) >= n).then_some(())
+        })
+        .await
+        .unwrap_or_else(|| panic!("admission never reached check {n}"));
+    }
+}
+
+impl wardens_protocol::validator::BallotValidator for SlowValidator {
+    fn check(
+        &self,
+        _params: &wardens_protocol::params::ElectionParams,
+        _package: &wardens_protocol::package::Package,
+        _proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        if self.slow.load(Ordering::SeqCst) {
+            std::thread::sleep(self.delay);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_in_admission_when_the_election_turns_terminal_is_not_open() {
+    let v = SlowValidator::new(Duration::from_secs(3));
+    let hook = v.clone();
+    let c = Cluster::start("api_admit_terminal", 3, |cfg| {
+        cfg.timeouts.tally_deadline = Duration::from_secs(1);
+        cfg.validator = Some(hook);
+    })
+    .await;
+    let mut org = Org::new(47, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let path = routes::batches(&org.eid());
+    let b = org.ballot(&vks, 0, &[1]);
+    let _: BatchCommittedResponse = c.http.post_ok(&path, &org.batch(vec![b])).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.report = false);
+    }
+    v.slow.store(true, Ordering::SeqCst);
+    let body = batches(&mut org, &vks, 1..2).remove(0);
+    let (h, p) = (c.http.clone(), path.clone());
+    let submit = tokio::spawn(async move { h.post(&p, body).await });
+    v.wait_checks(2).await;
+    // The election fails (no reports by the 1 s tally deadline) while admission still runs.
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    c.http
+        .wait_state(&org.eid(), Duration::from_secs(10), |s| {
+            matches!(s, ElectionState::Failed(_))
+        })
+        .await;
+    let (s, b) = submit.await.unwrap();
+    let e = decode::<ApiError>(&b).unwrap();
+    assert_eq!((s, e.code), (409, ErrorCode::NotOpen), "{}", e.detail);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_disconnect_frees_queue_slot_and_waiter_seat() {
+    let v = SlowValidator::new(Duration::from_millis(1500));
+    let hook = v.clone();
+    let c = Cluster::start("api_disconnect", 3, |cfg| {
+        cfg.max_queued_batches = 1;
+        cfg.max_batch_waiters = 1;
+        cfg.batch_queue_wait = Duration::from_secs(10);
+        cfg.validator = Some(hook);
+    })
+    .await;
+    let mut org = Org::new(48, &ElectionSpec::new(3, 2, 2, 1, 4));
+    let vks = c.ready(&mut org).await;
+    let path = routes::batches(&org.eid());
+    let mut bodies = batches(&mut org, &vks, 0..4);
+    let post = |body: Vec<u8>| {
+        let (h, p) = (c.http.clone(), path.clone());
+        tokio::spawn(async move { h.post(&p, body).await })
+    };
+    v.slow.store(true, Ordering::SeqCst);
+    // One request in admission holds the only slot, one waits on the only seat.
+    let in_admission = post(bodies.remove(0));
+    v.wait_checks(1).await;
+    let waiting = post(bodies.remove(0));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Clients disconnect: the waiter first, so it cannot take the slot freed by the other.
+    waiting.abort();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    in_admission.abort();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A leaked slot keeps the next batch out of admission; a leaked seat answers Busy at once.
+    let next = post(bodies.remove(0));
+    v.wait_checks(2).await;
+    let queued = post(bodies.remove(0));
+    for t in [next, queued] {
+        let (s, b) = t.await.unwrap();
+        assert_eq!(s, 200, "{:?}", decode::<ApiError>(&b).map(|e| e.detail));
+    }
+    assert_eq!(c.http.info(&org.eid()).await.batch_count, 2);
     c.kill().await;
 }
 

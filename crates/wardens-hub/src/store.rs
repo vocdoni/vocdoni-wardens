@@ -142,14 +142,40 @@ pub enum HubStoreError {
     Exists,
     #[error("corrupt row: {0}")]
     Corrupt(&'static str),
+    #[error("unsupported hub database schema: {0}")]
+    Schema(String),
 }
 
+/// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout, which is
+/// identical to version 1; [`open`] stamps it.
+pub const HUB_SCHEMA_VERSION: i64 = 1;
+
+/// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to
+/// [`HUB_SCHEMA_VERSION`] in one IMMEDIATE transaction. A newer version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
+    // The hub stores only public data, so freed pages need not be zeroed.
+    conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.execute_batch(HUB_SCHEMA)?;
+    let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    if version(&conn)? != HUB_SCHEMA_VERSION {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match version(&tx)? {
+            0 => {
+                tx.execute_batch(HUB_SCHEMA)?;
+                tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
+                tx.commit()?;
+            }
+            HUB_SCHEMA_VERSION => {}
+            v => {
+                return Err(HubStoreError::Schema(format!(
+                    "version {v} is not supported (this build reads version {HUB_SCHEMA_VERSION})"
+                )));
+            }
+        }
+    }
     Ok(conn)
 }
 

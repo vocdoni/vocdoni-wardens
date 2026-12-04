@@ -375,16 +375,20 @@ async fn http_server(route: fn(&str) -> (u16, Vec<u8>)) -> String {
     url
 }
 
+/// Built once: `election` reads the wall clock, so two builds can differ across a second.
 fn info_fixture() -> ElectionInfo {
-    let e = election(&[0, 1, 2], 2, 2, 1, 2, 43);
-    ElectionInfo {
-        params: e.params.clone(),
-        organizer_sig: e.organizer_sig.clone(),
-        state: ElectionState::Ready,
-        key_set: None,
-        batch_count: 3,
-        log_head: Some([4; 32]),
-    }
+    static INFO: std::sync::LazyLock<ElectionInfo> = std::sync::LazyLock::new(|| {
+        let e = election(&[0, 1, 2], 2, 2, 1, 2, 43);
+        ElectionInfo {
+            params: e.params.clone(),
+            organizer_sig: e.organizer_sig.clone(),
+            state: ElectionState::Ready,
+            key_set: None,
+            batch_count: 3,
+            log_head: Some([4; 32]),
+        }
+    });
+    INFO.clone()
 }
 
 fn eid() -> ElectionId {

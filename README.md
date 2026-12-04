@@ -194,7 +194,7 @@ retallied; the organizer has to create a new one. The timers are hub flags:
 |---|---|---|
 | `ceremony_timeout` | 60 s | From creation until all ν keys are in |
 | `ack_timeout` | 30 s | From offering a batch until q acks are in |
-| `report_timeout` | 120 s | From the close until the hub stops waiting for all ν reports and settles for θ |
+| `report_timeout` | 30 s | From the close until the hub stops waiting for all ν reports and settles for θ. Keep it above the report time of the slowest healthy warden (see "Sizing") |
 | `partial_grace` | 10 s | Extra wait for more partial sums after the θ-th arrives |
 | `tally_deadline` | 1 h | From the close until a result exists |
 
@@ -363,6 +363,64 @@ The report gives two warden open times. In in-process mode the first one comes f
 wardens (`WardenHandle::metrics`). The second is always a local `open_share` micro-benchmark on
 1,000 packages, and it is the only one available in processes mode.
 
+### Load testing: `wardens-sim stress`
+
+`wardens-sim stress` starts the hub and N wardens as separate processes and runs K elections in
+parallel on them, each with its own committee (ν of the N wardens), voters, revotes and concurrent
+submitters. Every election goes through the key ceremony, submission, close and tally, and the
+result is checked with `verify_election`. The report gives throughput, per-batch latency
+percentiles, close times, and CPU, memory and database size per process. `--sdk-retry` submits
+through the stock SDK `Sequencer` and its default `RetryPolicy`.
+
+```sh
+target/release/wardens-sim stress --wardens 8 --elections 8 --nu 5 --theta 3 --q 4 --nf 16 \
+  --voters 5000 --revote 0.2 --work-dir ~/.cache/stress/b8 --out b8.md
+```
+
+Measured on one 32-thread machine, every process on the same host, with ballots that carry no
+validity proof, with the harness's hub flags `--ack-timeout-secs 120 --partial-grace-secs 2`
+(not the hub defaults):
+
+| Load | Throughput | Batch latency p50 / p99 |
+|---|---|---|
+| 1 election, 5 wardens, batches of 256 | 1,838 ballots/s | 136 ms / 157 ms |
+| 8 elections in parallel, 8 wardens, 20 % revotes (the command above) | 8,575 ballots/s | 438 ms / 606 ms |
+| 8 elections in parallel, 8 wardens, 10,000 voters each | 8,508 ballots/s | 446 ms / 551 ms |
+| 16 elections in parallel (the host is saturated) | 8,887 ballots/s | 861 ms / 1,183 ms |
+| 4 elections, batches of 16, 32 submitters each | 526 ballots/s | 3.9 s / 3.9 s first attempt to certificate |
+
+Every tally matched. On the current code that includes a SIGTERM of the hub during submission
+and a warden killed at close; earlier versions were also tested with a warden or the hub killed
+(`kill -9` or SIGTERM) during the key ceremony, submission or close, and the end-to-end tests
+cover restarts at small scale. A graceful hub restart costs a client using the stock SDK at most a
+few retries (worst batch 4.3 s).
+
+Sizing:
+
+- A warden spends about 120 ms of one core signing each custody ack (SLH-DSA-SHA2-128s), whatever
+  the batch size. One warden acks at most about `cores / 0.12` batches per second across all its
+  elections, so use large batches (256 or more) and give each warden its own machine.
+- Within one election the hub keeps one batch in custody at a time, so one election moves at most
+  about one batch per ack round trip (about 2,000 ballots/s with batches of 256 on separate
+  hosts).
+- A full election queue makes a submission wait in FIFO order (hub flag `--batch-queue-wait-ms`,
+  at most 16 waiters per election) before it gets 503 `Busy` with a randomized `Retry-After`. The SDK's default
+  `RetryPolicy` backs off with jitter and honours it.
+- Run the hub and the wardens with `MALLOC_ARENA_MAX=2`: under constant load glibc's per-thread
+  arenas grow the hub to about 425 MiB over a 440,000-ballot run. An earlier version measured
+  485 MiB without the cap and about 154 MiB with it, at the same throughput; the capped run was
+  not repeated.
+- One warden down at close adds up to `report_timeout` (30 s) before the hub freezes the
+  exclusion set with θ reports.
+- `report_timeout` must exceed the time the slowest healthy warden needs to report, or every
+  close freezes with only the θ fastest reports and spends the ν − θ margin of the tally. A warden
+  holding about 275,000 packages reported in about 8 s (NVMe, hot cache), roughly linear in its
+  packages, so near 10^6 packages per warden raise `--report-timeout-secs` well above 30 s.
+
+Known scaling limits, not addressed yet: the per-batch SLH-DSA ack (a faster ack key or hub-side
+coalescing of small batches would raise it), one SQLite connection per process with fsync under its
+lock (about 94 batches/s for the hub and 41 per warden), and no metrics endpoint.
+
 ## Running the hub and wardens by hand
 
 The hub reads a registry file and each warden reads a trusted list. Both use the same format: one
@@ -384,10 +442,17 @@ done
 curl http://127.0.0.1:8700/v1/health
 ```
 
-Both binaries stop gracefully on SIGINT or SIGTERM. The hub's timeouts are flags:
+Both binaries stop gracefully on SIGINT or SIGTERM. While the hub stops, requests get 503
+`Unavailable` with `Retry-After: 1`, which the SDK retries. The hub's timeouts are flags:
 `--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`
-and `--partial-grace-secs`. Elections are created through `wardens-sdk`; there is no CLI for that
-besides the simulator.
+and `--partial-grace-secs`. The batch queue has `--max-batch`, `--max-queued-batches`,
+`--batch-queue-wait-ms` and `--max-batch-waiters` (see "Limits"). Elections are created through
+`wardens-sdk`; there is no CLI for that besides the simulator.
+
+Upgrading a warden from a release without a schema version migrates `warden.db` once at startup,
+in one transaction that logs its start and end. It needs free disk of about twice the database
+(the file also ends about twice its size), so back up `warden.db` first. The migration cannot be
+undone: an older warden binary starts on a migrated database but fails every offer and open.
 
 ## Credentials (CSP)
 
@@ -513,7 +578,8 @@ publishing it. With θ = 1 a single warden sees every vote, so that setting need
 The only election secret a warden writes to disk is the per-election seed, in
 `<data_dir>/secrets/<election_id>.seed` (mode 0600). Shares and KEM keys are never written. The
 seed is overwritten, fsynced and unlinked when the election has finished or failed, or 24 hours
-after its `end` if the hub is unreachable. The warden database uses `secure_delete`.
+after its `end` if the hub is unreachable. The warden database holds only public data, so it
+does not use `secure_delete`.
 
 This is logical erasure on an ordinary filesystem. SSD remapping, filesystem snapshots and backups
 are out of scope, so **exclude `secrets/` from backups**.
@@ -531,7 +597,21 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 
 - ν ≤ 16 and `nf` ≤ 16.
 - At most 512 packages per batch (`max_batch`; the simulator raises the hub's limit to its
-  `--batch` if that is larger) and 4 queued batches per election.
+  `--batch` if that is larger) and 16 batches per election queued or in admission
+  (`--max-queued-batches`). On a full queue up to 16 submissions per election
+  (`--max-batch-waiters`) wait for a slot in arrival order, for at most 5 s
+  (`--batch-queue-wait-ms`); the others, and those that time out, get 503 `Busy` with a random
+  1-3 s `Retry-After`, before any signature is checked. The SDK backs off exponentially with
+  jitter. `RetryPolicy::default()` sleeps at most 60 s in total between its up to 16 attempts,
+  but each attempt can itself wait `--batch-queue-wait-ms` and then for custody, so one call can
+  last well over 60 s. `RetryPolicy::backoff` is the base of that exponential wait, no longer a
+  fixed wait between attempts, so a policy of many short attempts now ends on the 60 s budget.
+  The SDK also retries a 502, 503 or 504 whose body is not a hub error, as from a proxy. A
+  waiting submission holds its body, so waiting bodies take at most 16 × 64 MiB per election;
+  bodies still being uploaded are not bounded by this.
+- A submission takes its queue slot or waiter seat before its signatures are checked, so
+  unauthenticated requests with a plausible header can hold them and push honest submitters of
+  one election to `Busy`. Put a per-client rate limit in front of the batch route.
 - Census of at most 10^6 voters, request bodies of at most 64 MiB, and
   `max_value * census_size < p`.
 - Catch-up fetches the whole batch log in one response: about 32 KB per batch at q = 4 and 128 KB

@@ -2,23 +2,27 @@
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use rand::RngExt;
 use serde::Serialize;
+use tokio::sync::mpsc::OwnedPermit;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 use wardens_protocol::ElectionId;
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    self, ApiError, BatchResponse, CensusResponse, CloseElection, CloseResponse, CreateElection,
-    CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse, HubToWarden, LogResponse,
-    MAX_BODY_BYTES, ManifestResponse, ResultResponse, SubmitBatch, WardenInfo, WardensResponse,
-    parse_hex32, peek_envelope_count, routes,
+    self, ApiError, BUSY_RETRY_AFTER_SECS, BatchResponse, CensusResponse, CloseElection,
+    CloseResponse, CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode,
+    ExclusionsResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, ManifestResponse,
+    RETRY_AFTER_SECS, ResultResponse, SubmitBatch, WardenInfo, WardensResponse, parse_hex32,
+    peek_envelope_count, routes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
-use crate::worker::{ElectionCmd, spawn_worker};
+use crate::worker::{ElectionCmd, WorkerHandle, spawn_worker};
 use crate::{AppState, now_ms, now_secs, sessions, store};
 
 pub fn router(app: AppState) -> Router {
@@ -60,7 +64,17 @@ impl IntoResponse for ApiErr {
         let status = StatusCode::from_u16(self.0.code.http_status())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body = wire::encode(&self.0).unwrap_or_default();
-        (status, [(header::CONTENT_TYPE, wire::CONTENT_TYPE)], body).into_response()
+        let mut resp = (status, [(header::CONTENT_TYPE, wire::CONTENT_TYPE)], body).into_response();
+        if self.0.code.is_retryable() {
+            let secs = if self.0.code == ErrorCode::Busy {
+                wardens_crypto::os_rng().random_range(BUSY_RETRY_AFTER_SECS)
+            } else {
+                RETRY_AFTER_SECS
+            };
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
+        resp
     }
 }
 
@@ -73,6 +87,21 @@ fn err(code: ErrorCode, detail: impl Into<String>) -> ApiErr {
 fn ok<T: Serialize>(v: &T) -> ApiResult {
     let body = wire::encode(v).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
     Ok(([(header::CONTENT_TYPE, wire::CONTENT_TYPE)], body).into_response())
+}
+
+/// Answer to any request the hub cannot serve because it is shutting down.
+fn unavailable() -> ApiErr {
+    err(ErrorCode::Unavailable, "hub is stopping")
+}
+
+/// `fallback`, or `Unavailable` once the dead flag is set: a worker that stopped for shutdown
+/// is not a closed election or a hub fault.
+fn unless_stopping(app: &AppState, fallback: ApiErr) -> ApiErr {
+    if app.dead.is_dead() {
+        unavailable()
+    } else {
+        fallback
+    }
 }
 
 fn parse_id(s: &str) -> Result<ElectionId, ApiErr> {
@@ -156,7 +185,7 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         ));
     }
     if app.dead.is_dead() {
-        return Err(err(ErrorCode::Internal, "hub is stopping"));
+        return Err(unavailable());
     }
     let CreateElection {
         params,
@@ -190,6 +219,9 @@ async fn submit_batch(
     body: Body,
 ) -> ApiResult {
     let eid = parse_id(&id)?;
+    if app.dead.is_dead() {
+        return Err(unavailable());
+    }
     let bytes = read_body(&headers, body).await?;
     if bytes.get(..32) != Some(eid.as_slice()) {
         return Err(err(ErrorCode::BadRequest, "path id differs from body id"));
@@ -205,8 +237,14 @@ async fn submit_batch(
             format!("{count} envelopes, max_batch is {}", app.config.max_batch),
         ));
     }
+    // The queue slot is taken before decoding and admission, so a full queue costs no
+    // signature checks; dropping the permit on any rejection below frees it.
+    let permit = match app.worker(&eid) {
+        Some(handle) => Some(reserve_slot(&app, &handle).await?),
+        None => None,
+    };
     let req: SubmitBatch = decode_body(bytes).await?;
-    let Some(handle) = app.worker(&eid) else {
+    let Some(permit) = permit else {
         return Err(not_open_or_missing(&app, eid).await);
     };
     let Some(ctx) = app.ctx(&eid).await? else {
@@ -214,37 +252,74 @@ async fn submit_batch(
     };
     let validator = app.validator.clone();
     let admitted = blocking(move || {
-        crate::admission::admit(&ctx.params, &ctx.census, validator.as_ref(), &req.envelopes)
+        crate::admission::admit_owned(&ctx.params, &ctx.census, validator.as_ref(), req.envelopes)
     })
     .await?
     .map_err(|errors| ApiErr(batch_rejected(errors)))?;
     let (tx, rx) = oneshot::channel();
-    handle
-        .batches
-        .try_send(ElectionCmd::SubmitBatch {
-            batch: admitted,
-            reply: tx,
-        })
-        .map_err(|e| match e {
-            tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                err(ErrorCode::Busy, "batch queue is full")
-            }
-            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                err(ErrorCode::NotOpen, "election is not open")
-            }
-        })?;
+    permit.send(ElectionCmd::SubmitBatch {
+        batch: admitted,
+        reply: tx,
+    });
     match rx.await {
         Ok(Ok(resp)) => ok(&resp),
+        Ok(Err(e)) if e.code == ErrorCode::Internal => Err(unless_stopping(&app, ApiErr(e))),
         Ok(Err(e)) => Err(ApiErr(e)),
-        Err(_) => Err(err(ErrorCode::Internal, "election worker stopped")),
+        Err(_) => Err(worker_dropped_batch(&app, eid).await),
+    }
+}
+
+/// The worker dropped a queued batch: it stopped because the election turned terminal during
+/// admission (`NotOpen`), or it failed on a live election (`Internal`).
+async fn worker_dropped_batch(app: &AppState, eid: ElectionId) -> ApiErr {
+    match app.db.read(move |c| store::election_state(c, &eid)).await {
+        Ok(Some(s)) if !s.is_terminal() => {
+            unless_stopping(app, err(ErrorCode::Internal, "election worker stopped"))
+        }
+        _ => not_open_or_missing(app, eid).await,
+    }
+}
+
+/// A batch queue slot, or a FIFO wait for one (mpsc `reserve` is fair; `try_reserve` does not
+/// overtake waiters) by at most `max_batch_waiters` requests for at most `batch_queue_wait`, then
+/// `Busy`. Bodies are read before this, so a slow upload holds no slot or waiter seat.
+async fn reserve_slot(
+    app: &AppState,
+    h: &WorkerHandle,
+) -> Result<OwnedPermit<ElectionCmd>, ApiErr> {
+    let closed = || unless_stopping(app, err(ErrorCode::NotOpen, "election is not open"));
+    let busy = || err(ErrorCode::Busy, "batch queue is full");
+    match h.batches.clone().try_reserve_owned() {
+        Ok(p) => return Ok(p),
+        Err(TrySendError::Closed(_)) => return Err(closed()),
+        Err(TrySendError::Full(_)) => {}
+    }
+    let Ok(_seat) = h.batch_waiters.try_acquire() else {
+        return Err(busy());
+    };
+    let wait = tokio::time::timeout(
+        app.config.batch_queue_wait,
+        h.batches.clone().reserve_owned(),
+    );
+    tokio::select! {
+        biased;
+        _ = app.dead.wait() => Err(unavailable()),
+        r = wait => match r {
+            Ok(Ok(p)) => Ok(p),
+            Ok(Err(_)) => Err(closed()),
+            Err(_) => Err(busy()),
+        },
     }
 }
 
 async fn not_open_or_missing(app: &AppState, eid: ElectionId) -> ApiErr {
+    if app.dead.is_dead() {
+        return unavailable();
+    }
     match app.db.read(move |c| store::election_state(c, &eid)).await {
-        Ok(Some(_)) => err(ErrorCode::NotOpen, "election is not open"),
+        Ok(Some(_)) => unless_stopping(app, err(ErrorCode::NotOpen, "election is not open")),
         Ok(None) => err(ErrorCode::NotFound, "election not found"),
-        Err(e) => e.into(),
+        Err(e) => unless_stopping(app, e.into()),
     }
 }
 
@@ -274,6 +349,7 @@ async fn close_election(
         {
             return match r {
                 Ok(state) => ok(&CloseResponse { state }),
+                Err(e) if e.code == ErrorCode::Internal => Err(unless_stopping(&app, ApiErr(e))),
                 Err(e) => Err(ApiErr(e)),
             };
         }
@@ -281,7 +357,10 @@ async fn close_election(
     // No worker: terminal elections answer with their stored state.
     match app.db.read(move |c| store::election_state(c, &eid)).await? {
         Some(state) if state.is_terminal() => ok(&CloseResponse { state }),
-        Some(_) => Err(err(ErrorCode::Internal, "election worker stopped")),
+        Some(_) => Err(unless_stopping(
+            &app,
+            err(ErrorCode::Internal, "election worker stopped"),
+        )),
         None => Err(err(ErrorCode::NotFound, "election not found")),
     }
 }

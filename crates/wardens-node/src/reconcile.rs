@@ -7,6 +7,32 @@ use crate::error::NodeError;
 use crate::hub_api::HubApi;
 use crate::{Core, Node, Outcome, blocking, now_secs, store};
 
+/// Batches a live, already synced warden may lag before reconciliation catches up.
+pub const SMALL_LAG: u32 = 3;
+
+/// What the live session knows when it reconciles an election.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveHint {
+    /// A reconcile ran its catch-up on this session already (not a fresh or reconnected one).
+    pub synced: bool,
+    /// Jobs of any kind queued behind the reconcile job; each is counted as one batch of lag the
+    /// push path may still close.
+    pub queued: usize,
+}
+
+/// How a hinted reconcile treated the catch-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchUpOutcome {
+    /// Caught up (or nothing to catch up in this state) without error.
+    Synced,
+    /// Skipped: queued jobs may commit the missing batches through the push path.
+    DeferredBusy,
+    /// Skipped once for a small lag; the next tick catches up.
+    DeferredLag,
+    /// Failed or not reached.
+    Unsynced,
+}
+
 impl Core {
     /// D8 destruction: records the terminal state (if given) and drops pending entries, then
     /// zero-overwrites, fsyncs and unlinks the seed and fsyncs the directory, then records the
@@ -89,17 +115,33 @@ impl<A: HubApi> Node<A> {
 
     /// Reconciles one election against the polled hub state (authoritative, D7.0).
     pub(crate) async fn reconcile_one(&self, eid: &ElectionId) -> Vec<WardenToHub> {
-        match self.reconcile_inner(*eid).await {
-            Ok(v) => v,
-            Err(NodeError::Stopped) => Vec::new(),
+        self.reconcile_hinted(eid, None).await.0
+    }
+
+    /// As [`Self::reconcile_one`]; with a hint from a live session the catch-up is skipped
+    /// while queued jobs can explain the lag, or once for a small lag on an already synced session.
+    pub async fn reconcile_hinted(
+        &self,
+        eid: &ElectionId,
+        hint: Option<LiveHint>,
+    ) -> (Vec<WardenToHub>, CatchUpOutcome) {
+        let mut outcome = CatchUpOutcome::Unsynced;
+        match self.reconcile_inner(*eid, hint, &mut outcome).await {
+            Ok(v) => (v, outcome),
+            Err(NodeError::Stopped) => (Vec::new(), CatchUpOutcome::Unsynced),
             Err(e) => {
                 tracing::warn!(election = %hex32(eid), error = %e, "reconciliation step failed");
-                Vec::new()
+                (Vec::new(), CatchUpOutcome::Unsynced)
             }
         }
     }
 
-    async fn reconcile_inner(&self, eid: ElectionId) -> Result<Vec<WardenToHub>, NodeError> {
+    async fn reconcile_inner(
+        &self,
+        eid: ElectionId,
+        hint: Option<LiveHint>,
+        outcome: &mut CatchUpOutcome,
+    ) -> Result<Vec<WardenToHub>, NodeError> {
         let Some(row) = self.core.db(move |c| store::election(c, &eid)).await? else {
             return Ok(Vec::new());
         };
@@ -155,7 +197,27 @@ impl<A: HubApi> Node<A> {
         match info.state {
             ElectionState::KeyCeremony => Ok(Vec::new()),
             ElectionState::Ready => {
+                if let Some(h) = hint {
+                    let local = self
+                        .core
+                        .db(move |c| store::committed_count_and_head(c, &eid, &[0; 32]))
+                        .await?
+                        .0;
+                    let lag = info.batch_count.saturating_sub(local);
+                    let explained = u32::try_from(h.queued)
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(SMALL_LAG);
+                    if h.queued > 0 && lag <= explained {
+                        *outcome = CatchUpOutcome::DeferredBusy;
+                        return Ok(Vec::new());
+                    }
+                    if h.synced && lag <= SMALL_LAG {
+                        *outcome = CatchUpOutcome::DeferredLag;
+                        return Ok(Vec::new());
+                    }
+                }
                 self.catch_up(&eid).await?;
+                *outcome = CatchUpOutcome::Synced;
                 Ok(Vec::new())
             }
             ElectionState::Closing => match self.api.manifest(&eid).await? {

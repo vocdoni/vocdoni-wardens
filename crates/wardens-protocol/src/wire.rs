@@ -22,7 +22,13 @@ pub const DEFAULT_MAX_BATCH: u32 = 512;
 /// Hard upper bound on the packages of one batch (`K`), whatever a hub's configured
 /// `max_batch`: a warden refuses a `CustodyOffer` with more before storing anything.
 pub const MAX_BATCH_PACKAGES: u32 = 4096;
-pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 4;
+/// Batches queued per election, admission in progress included, before a submission waits.
+pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 16;
+/// `Retry-After` (seconds) the hub sends with every retryable 503 but `Busy`.
+pub const RETRY_AFTER_SECS: u64 = 1;
+/// Range of the random `Retry-After` (seconds) sent with `Busy`, so that refused sequencers
+/// do not all retry at the same moment.
+pub const BUSY_RETRY_AFTER_SECS: std::ops::RangeInclusive<u64> = 1..=3;
 pub const CONTENT_TYPE: &str = "application/octet-stream";
 
 /// Route templates (axum 0.8 `{param}` syntax) and client path builders.
@@ -152,6 +158,9 @@ pub enum ErrorCode {
     ConflictingTallyInput,
     Unauthorized,
     Internal,
+    /// The hub is shutting down; the request may succeed once it is back.
+    /// Last so the postcard index of every older code is unchanged.
+    Unavailable,
 }
 
 impl ErrorCode {
@@ -172,9 +181,18 @@ impl ErrorCode {
             | ErrorCode::ConflictingTallyInput => 409,
             ErrorCode::BodyTooLarge | ErrorCode::BatchTooLarge => 413,
             ErrorCode::BatchRejected => 422,
-            ErrorCode::Busy | ErrorCode::InsufficientCustody => 503,
+            ErrorCode::Busy | ErrorCode::InsufficientCustody | ErrorCode::Unavailable => 503,
             ErrorCode::Internal => 500,
         }
+    }
+
+    /// Transient: the same request may succeed later. The hub answers these with 503 and a
+    /// `Retry-After` header.
+    pub fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            ErrorCode::Busy | ErrorCode::InsufficientCustody | ErrorCode::Unavailable
+        )
     }
 }
 

@@ -1104,3 +1104,61 @@ async fn catch_up_one_batch_behind_verifies_only_the_new_batch() {
         2
     );
 }
+
+/// Finding 9: a live session with queued offers, or one small lag on a synced session, does
+/// not catch up; a real gap or a fresh session does.
+#[tokio::test]
+async fn live_reconcile_defers_catch_up_for_queued_offers_and_small_lag() {
+    use wardens_node::reconcile::{CatchUpOutcome, LiveHint, SMALL_LAG};
+    let mut h = Harness::new("catch_up_deferred", election(&[0, 1, 2], 2, 2, 1, 4, 67));
+    h.ready().await;
+    let b0 = vec![h.ballot(0, &[1])];
+    h.hub_commit(b0, vec![], &[2, 3]);
+    h.hub.with(|s| {
+        s.log_calls = 0;
+        s.batch_calls.clear();
+    });
+    let eid = h.e.eid();
+    let busy = LiveHint {
+        synced: false,
+        queued: 1,
+    };
+    let (_, o) = h.node.reconcile_hinted(&eid, Some(busy)).await;
+    assert_eq!(o, CatchUpOutcome::DeferredBusy);
+    let synced = LiveHint {
+        synced: true,
+        queued: 0,
+    };
+    let (_, o) = h.node.reconcile_hinted(&eid, Some(synced)).await;
+    assert_eq!(o, CatchUpOutcome::DeferredLag);
+    assert_eq!(h.hub.with(|s| (s.log_calls, s.batch_calls.len())), (0, 0));
+    // Fresh session: no deferral for a lag.
+    let fresh = LiveHint {
+        synced: false,
+        queued: 0,
+    };
+    let (_, o) = h.node.reconcile_hinted(&eid, Some(fresh)).await;
+    assert_eq!(o, CatchUpOutcome::Synced);
+    assert_eq!(
+        h.hub.with(|s| (s.log_calls, s.batch_calls.clone())),
+        (1, vec![0])
+    );
+    // A busy queue whose jobs cannot explain the lag still catches up.
+    for i in 0..=SMALL_LAG + 1 {
+        let b = vec![h.ballot(usize::try_from(i).unwrap() % 4, &[1])];
+        h.hub_commit(b, vec![], &[2, 3]);
+    }
+    let (_, o) = h.node.reconcile_hinted(&eid, Some(busy)).await;
+    assert_eq!(o, CatchUpOutcome::Synced);
+    // A real gap on a synced session catches up.
+    for i in 0..=SMALL_LAG {
+        let b = vec![h.ballot(usize::try_from(i).unwrap() % 4, &[1])];
+        h.hub_commit(b, vec![], &[2, 3]);
+    }
+    let (_, o) = h.node.reconcile_hinted(&eid, Some(synced)).await;
+    assert_eq!(o, CatchUpOutcome::Synced);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        2 * SMALL_LAG as i64 + 4
+    );
+}

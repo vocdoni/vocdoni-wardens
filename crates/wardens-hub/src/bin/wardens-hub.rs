@@ -26,16 +26,22 @@ struct Args {
     /// Maximum envelopes per batch.
     #[arg(long)]
     max_batch: Option<u32>,
-    /// Admitted batches queued per election before `Busy`.
+    /// Batches queued or in admission per election before a submission waits (default 16).
     #[arg(long)]
     max_queued_batches: Option<usize>,
+    /// Longest wait for a queue slot before `Busy`, in milliseconds (default 5000).
+    #[arg(long)]
+    batch_queue_wait_ms: Option<u64>,
+    /// Submissions per election waiting for a queue slot before `Busy` (default 16).
+    #[arg(long)]
+    max_batch_waiters: Option<usize>,
     /// Custody ack timeout per batch (default 30).
     #[arg(long)]
     ack_timeout_secs: Option<u64>,
     /// Key ceremony timeout (default 60).
     #[arg(long)]
     ceremony_timeout_secs: Option<u64>,
-    /// Exclusion report timeout after close (default 120).
+    /// Exclusion report timeout after close (default 30).
     #[arg(long)]
     report_timeout_secs: Option<u64>,
     /// Tally deadline after close (default 3600).
@@ -104,6 +110,12 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(n) = args.max_queued_batches {
         cfg.max_queued_batches = n;
+    }
+    if let Some(ms) = args.batch_queue_wait_ms {
+        cfg.batch_queue_wait = Duration::from_millis(ms);
+    }
+    if let Some(n) = args.max_batch_waiters {
+        cfg.max_batch_waiters = n;
     }
     let t = &mut cfg.timeouts;
     secs(args.ack_timeout_secs, &mut t.ack_timeout);

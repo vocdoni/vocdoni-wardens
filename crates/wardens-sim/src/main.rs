@@ -4,7 +4,10 @@
 mod inprocess;
 mod metrics;
 mod processes;
+mod procstat;
 mod report;
+mod stress;
+mod stress_report;
 mod workload;
 
 use std::path::{Path, PathBuf};
@@ -45,6 +48,8 @@ enum Mode {
 enum Cmd {
     /// Runs one election end to end and writes the markdown report.
     Run(RunArgs),
+    /// Runs many elections in parallel on one multi-process cluster and writes a load report.
+    Stress(stress::StressArgs),
 }
 
 #[derive(Parser)]
@@ -90,10 +95,13 @@ struct RunArgs {
 
 /// What the modes need to start a cluster.
 pub struct ClusterOpts {
+    /// Number of wardens to start.
     pub nu: u8,
     pub batch: u32,
     pub ack_timeout_secs: u64,
     pub partial_grace_secs: u64,
+    /// Extra `wardens-hub` flags (processes mode only).
+    pub hub_args: Vec<String>,
 }
 
 pub enum Backend {
@@ -149,7 +157,7 @@ pub async fn wait_health(hub_url: &str) -> Result<()> {
     bail!("hub at {hub_url} did not become healthy")
 }
 
-async fn wait_wardens(client: &HubClient, nu: usize) -> Result<()> {
+pub async fn wait_wardens(client: &HubClient, nu: usize) -> Result<()> {
     for _ in 0..600 {
         if let Ok(w) = client.wardens().await
             && w.wardens.iter().filter(|w| w.connected).count() >= nu
@@ -161,7 +169,7 @@ async fn wait_wardens(client: &HubClient, nu: usize) -> Result<()> {
     bail!("{nu} wardens did not connect to the hub")
 }
 
-fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -175,7 +183,7 @@ fn sizes(cluster: &Cluster) -> Result<Vec<DbSize>> {
     Ok(v)
 }
 
-fn prepare_work_dir(dir: &Path) -> Result<()> {
+pub fn prepare_work_dir(dir: &Path) -> Result<()> {
     if dir.exists() {
         let empty = std::fs::read_dir(dir)?.next().is_none();
         if !empty {
@@ -325,6 +333,7 @@ async fn run(args: RunArgs) -> Result<bool> {
         batch: args.batch,
         ack_timeout_secs: args.ack_timeout_secs,
         partial_grace_secs: args.partial_grace_secs,
+        hub_args: Vec::new(),
     };
     let cluster = match args.mode {
         Mode::InProcess => inprocess::start(&args.work_dir, &opts).await?,
@@ -392,8 +401,11 @@ async fn main() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
-    let Cmd::Run(args) = Cli::parse().cmd;
-    match run(args).await {
+    let r = match Cli::parse().cmd {
+        Cmd::Run(args) => run(args).await,
+        Cmd::Stress(args) => stress::run(args).await,
+    };
+    match r {
         Ok(true) => {
             println!("RESULT OK");
             ExitCode::SUCCESS
