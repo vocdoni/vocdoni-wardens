@@ -265,10 +265,18 @@ async fn submit_batch(
         Ok(Ok(resp)) => ok(&resp),
         Ok(Err(e)) if e.code == ErrorCode::Internal => Err(unless_stopping(&app, ApiErr(e))),
         Ok(Err(e)) => Err(ApiErr(e)),
-        Err(_) => Err(unless_stopping(
-            &app,
-            err(ErrorCode::Internal, "election worker stopped"),
-        )),
+        Err(_) => Err(worker_dropped_batch(&app, eid).await),
+    }
+}
+
+/// The worker dropped a queued batch: it stopped because the election turned terminal during
+/// admission (`NotOpen`), or it failed on a live election (`Internal`).
+async fn worker_dropped_batch(app: &AppState, eid: ElectionId) -> ApiErr {
+    match app.db.read(move |c| store::election_state(c, &eid)).await {
+        Ok(Some(s)) if !s.is_terminal() => {
+            unless_stopping(app, err(ErrorCode::Internal, "election worker stopped"))
+        }
+        _ => not_open_or_missing(app, eid).await,
     }
 }
 

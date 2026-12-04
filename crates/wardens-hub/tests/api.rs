@@ -3,7 +3,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::*;
@@ -726,6 +726,84 @@ async fn graceful_shutdown_answers_retryable_unavailable() {
         assert!(e.code.is_retryable());
         assert_eq!(retry_after.as_deref(), Some("1"));
     }
+    c.kill().await;
+}
+
+/// Accepts every envelope; while `slow` is set each check sleeps `delay`. Counts the checks.
+struct SlowValidator {
+    slow: AtomicBool,
+    delay: Duration,
+    checks: AtomicUsize,
+}
+
+impl SlowValidator {
+    fn new(delay: Duration) -> Arc<Self> {
+        Arc::new(SlowValidator {
+            slow: AtomicBool::new(false),
+            delay,
+            checks: AtomicUsize::new(0),
+        })
+    }
+
+    async fn wait_checks(&self, n: usize) {
+        wait_for(Duration::from_secs(5), || async {
+            (self.checks.load(Ordering::SeqCst) >= n).then_some(())
+        })
+        .await
+        .unwrap_or_else(|| panic!("admission never reached check {n}"));
+    }
+}
+
+impl wardens_protocol::validator::BallotValidator for SlowValidator {
+    fn check(
+        &self,
+        _params: &wardens_protocol::params::ElectionParams,
+        _package: &wardens_protocol::package::Package,
+        _proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        if self.slow.load(Ordering::SeqCst) {
+            std::thread::sleep(self.delay);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_in_admission_when_the_election_turns_terminal_is_not_open() {
+    let v = SlowValidator::new(Duration::from_secs(3));
+    let hook = v.clone();
+    let c = Cluster::start("api_admit_terminal", 3, |cfg| {
+        cfg.timeouts.tally_deadline = Duration::from_secs(1);
+        cfg.validator = Some(hook);
+    })
+    .await;
+    let mut org = Org::new(47, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let path = routes::batches(&org.eid());
+    let b = org.ballot(&vks, 0, &[1]);
+    let _: BatchCommittedResponse = c.http.post_ok(&path, &org.batch(vec![b])).await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.report = false);
+    }
+    v.slow.store(true, Ordering::SeqCst);
+    let body = batches(&mut org, &vks, 1..2).remove(0);
+    let (h, p) = (c.http.clone(), path.clone());
+    let submit = tokio::spawn(async move { h.post(&p, body).await });
+    v.wait_checks(2).await;
+    // The election fails (no reports by the 1 s tally deadline) while admission still runs.
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    c.http
+        .wait_state(&org.eid(), Duration::from_secs(10), |s| {
+            matches!(s, ElectionState::Failed(_))
+        })
+        .await;
+    let (s, b) = submit.await.unwrap();
+    let e = decode::<ApiError>(&b).unwrap();
+    assert_eq!((s, e.code), (409, ErrorCode::NotOpen), "{}", e.detail);
     c.kill().await;
 }
 
