@@ -174,7 +174,7 @@ impl TmssAir {
         2 * usize::from(self.nu)
     }
 
-    /// `112 + ν·L + 8ν`.
+    /// `120 + ν·L + 8ν`.
     pub fn num_public_values(&self) -> usize {
         num_public_values(usize::from(self.nu), usize::from(self.lanes))
     }

@@ -25,6 +25,35 @@ fn mode(num_fields: u8, weighted: bool, cost_from_weight: bool) -> BallotMode {
     }
 }
 
+/// `package_bytes` inverts `parse_package` on packages the builder never emits: random
+/// ciphertexts, voter id and nonce, every `e = p − 1` and all-zero commitments.
+#[test]
+fn package_bytes_inverts_parse_on_unusual_packages() {
+    use ballot::public::package_bytes;
+    use rand::Rng;
+    use wardens_crypto::P;
+    use wardens_protocol::package::{HEADER_LEN, PackageLayout, parse_package};
+
+    let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
+    let params = &f.policy.wardens;
+    let layout = PackageLayout::new(params);
+    let mut rng = StdRng::seed_from_u64(0x5eed_0b01);
+    for _ in 0..4 {
+        let (mut b, _, _) = f.ballot(0, &[1, 2], 1, &mut rng);
+        rng.fill_bytes(&mut b[33..HEADER_LEN]);
+        for i in 1..=params.nu {
+            rng.fill_bytes(&mut b[layout.ct_range(i).unwrap()]);
+            for at in layout.e_range(i).unwrap().step_by(8) {
+                b[at..at + 8].copy_from_slice(&(P - 1).to_le_bytes());
+            }
+            b[layout.h_range(i).unwrap()].fill(0);
+        }
+        let pkg = parse_package(params, &b).unwrap();
+        assert!(pkg.e.iter().all(|e| e.value() == P - 1));
+        assert_eq!(package_bytes(&pkg), b);
+    }
+}
+
 #[test]
 fn unregistered_election_is_rejected() {
     let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
@@ -116,21 +145,25 @@ macro_rules! level_suite {
                     self.v.check(&self.f.policy.wardens, pkg, proof)
                 }
 
-                /// `b`'s package bytes after `edit`, parsed as the hub parses them.
+                /// `b`'s package bytes after `edit`, parsed as the hub parses them; the digest
+                /// the verifier recomputes covers exactly these bytes.
                 fn reparse(&self, b: &Ballot, edit: impl FnOnce(&mut Vec<u8>)) -> Package {
                     let mut bytes = b.bytes.clone();
                     edit(&mut bytes);
-                    parse_package(&self.f.policy.wardens, &bytes).unwrap()
+                    let pkg = parse_package(&self.f.policy.wardens, &bytes).unwrap();
+                    assert_eq!(package_bytes(&pkg), bytes);
+                    pkg
                 }
 
                 /// Rejected by the validator, and by the STARK itself rather than a shape check.
                 fn assert_unbound(&self, pkg: &Package, proof: &[u8], what: &str) {
                     self.assert_invalid(pkg, Some(proof), what);
-                    let res = self.c.verify(pkg, proof);
-                    assert!(
-                        matches!(res, Err(VerifyError::Stark(StarkError::Verify(_)))),
-                        "{what}: {res:?}"
-                    );
+                    match self.c.verify(pkg, proof) {
+                        Err(VerifyError::Stark(StarkError::Verify(e))) => {
+                            assert!(!e.contains("InvalidProofShape"), "{what}: {e}");
+                        }
+                        res => panic!("{what}: {res:?}"),
+                    }
                 }
 
                 fn assert_invalid(&self, pkg: &Package, proof: Option<&[u8]>, what: &str) {

@@ -79,7 +79,10 @@ and `α, β` (`transcript.rs:644-652` and `878-887`, called at `prover.rs:282` a
 `verifier/mod.rs:658`); the verifier rejects a public-value count other than the AIR's
 (`verifier/mod.rs:487`). So another digest gives other challenges, and reusing the proof needs a
 new one, which needs the witness. The voter, who has the witness, can prove any digest, but the
-verifier only takes the one of the package it holds.
+verifier only takes the one of the package it holds. This is non-malleability, not plain
+soundness: it rests on the proof being zero-knowledge (hiding PCS) and on the simulation
+extractability of the Fiat-Shamir transform, and is no stronger than the profile's conjectured
+bits.
 
 ## §R-BAL
 
