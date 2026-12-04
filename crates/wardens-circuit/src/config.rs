@@ -27,9 +27,39 @@ pub type Challenger = SerializingChallenger64<Val, HashChallenger<u8, Blake3, 32
 pub type Pcs = HidingFriPcs<Val, Dft, Mmcs, ChallengeMmcs, StdRng>;
 pub type Config = StarkConfig<Pcs, Challenge, Challenger>;
 
-pub const LOG_BLOWUP: usize = 3;
-pub const NUM_QUERIES: usize = 34;
-pub const POW_BITS: usize = 0;
+pub use profile::*;
+
+/// FRI profile P8 (default) or P16 (feature `fri-p16`). A build has one, so neither a proof nor
+/// a policy can pick the verifier's parameters; prover and verifier builds must agree.
+#[cfg(not(feature = "fri-p16"))]
+mod profile {
+    pub const PROFILE: &str = "P8";
+    pub const LOG_BLOWUP: usize = 3;
+    pub const NUM_QUERIES: usize = 34;
+    pub const QUERY_POW_BITS: usize = 0;
+    pub const BATCH_POW_BITS: usize = 0;
+    pub const COMMIT_POW_BITS: usize = 0;
+    #[cfg(test)]
+    pub const MIN_PROVEN_LDR_BITS: f64 = 50.0;
+}
+
+#[cfg(feature = "fri-p16")]
+mod profile {
+    pub const PROFILE: &str = "P16";
+    pub const LOG_BLOWUP: usize = 4;
+    /// The smallest count passing `security_bound_holds_on_supported_shapes`.
+    pub const NUM_QUERIES: usize = 22;
+    pub const QUERY_POW_BITS: usize = 16;
+    /// Lifts the batched-openings term, which binds at blowup 4 and no query can raise.
+    pub const BATCH_POW_BITS: usize = 2;
+    pub const COMMIT_POW_BITS: usize = 0;
+    #[cfg(test)]
+    pub const MIN_PROVEN_LDR_BITS: f64 = 59.0;
+}
+
+// p3-challenger asserts `bits < usize::BITS`, which is 32 in the browser (wasm32).
+const _: () = assert!(QUERY_POW_BITS < 32 && BATCH_POW_BITS < 32 && COMMIT_POW_BITS < 32);
+
 /// p3-fri 0.8.0 rejects fewer than `Challenge::DIMENSION` random codewords.
 pub const NUM_RANDOM_CODEWORDS: usize = 2;
 pub const SALT_ELEMS: usize = 2;
@@ -52,9 +82,9 @@ pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
         log_final_poly_len: 0,
         max_log_arity: 1,
         num_queries: NUM_QUERIES,
-        batch_proof_of_work_bits: POW_BITS,
-        commit_proof_of_work_bits: POW_BITS,
-        query_proof_of_work_bits: POW_BITS,
+        batch_proof_of_work_bits: BATCH_POW_BITS,
+        commit_proof_of_work_bits: COMMIT_POW_BITS,
+        query_proof_of_work_bits: QUERY_POW_BITS,
         mmcs,
     }
 }
@@ -146,90 +176,258 @@ mod tests {
     use std::sync::Arc;
 
     use ballot::cspvk::CspVk;
-    use ballot::mode::{BallotMode, MAX_NUM_FIELDS};
+    use ballot::mode::BallotMode;
     use ballot::testing::fixture;
     use p3_air::BaseAir;
     use p3_air::symbolic::AirLayout;
-    use p3_field::PrimeCharacteristicRing;
-    use p3_field::coset::TwoAdicMultiplicativeCoset;
-    use p3_keccak_air::KeccakAir;
+    use p3_batch_stark::BatchProof;
+    use p3_challenger::{CanObserve, GrindingChallenger};
+    use p3_field::{PrimeCharacteristicRing, PrimeField64};
     use p3_lookup::InteractionSymbolicBuilder;
-    use p3_uni_stark::{ConjecturedSecurity, StarkSecurityParams};
-    use wardens_protocol::params::MAX_NU;
+    use p3_security::fri::FriRegime;
+    use p3_security::logup::{self, LogUpAir};
+    use p3_security::stark::{conjectured_security_report, proven_security_report};
+    use p3_security::{GrindingSites, InstanceShape, StarkAirParams};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
 
     use super::*;
+    use crate::circuit::{ElectionCircuit, VerifyError};
+    use crate::stark::StarkError;
     use crate::statement::Statement;
+    use crate::wire::{decode_proof, encode_proof};
 
-    /// Conjectured soundness of the L0 statement of `(nu, theta, num_fields)`, charged
-    /// conservatively: one FRI opening batches all tables, their constraints are summed (LogUp adds
-    /// three per interaction) and every table is charged the full quotient budget.
-    fn l0_security_bits(nu: u8, theta: u8, num_fields: u8) -> usize {
-        let mode = BallotMode {
+    /// F2's (ν, θ, L): the bound depends only on the largest height and on log2 of the summed
+    /// widths, and these reach both Keccak heights and the widest T_tmss and T_ballot.
+    const SHAPES: [(u8, u8, u8); 6] = [
+        (1, 1, 1),
+        (5, 3, 2),
+        (5, 5, 8),
+        (6, 6, 8),
+        (16, 16, 1),
+        (16, 16, 8),
+    ];
+
+    /// 36-bit slots (15 · 2^30 · census 4) leave one slot per lane, so `L = n`.
+    fn mode(num_fields: u8) -> BallotMode {
+        BallotMode {
             num_fields,
             min_value: 0,
-            max_value: 3,
-            unique_values: false,
-            cost_exponent: 2,
-            max_value_sum: 9 * u64::from(num_fields),
+            max_value: 15,
+            unique_values: true,
+            cost_exponent: 3,
+            max_value_sum: 1 << 30,
             min_value_sum: 0,
             cost_from_weight: false,
             weighted: true,
-        };
-        let f = fixture(nu, theta, mode, 1 << 20, 4, 1);
+        }
+    }
+
+    /// The statement's side of the bound, charged conservatively: one FRI opening batches all
+    /// tables, their constraints are summed (LogUp adds three per interaction) and every
+    /// interaction is charged at the largest height.
+    struct Instance {
+        air: StarkAirParams,
+        shape: InstanceShape,
+        logup: LogUpAir,
+    }
+
+    fn instance(nu: u8, theta: u8, lanes: u8) -> Instance {
+        let f = fixture(nu, theta, mode(lanes), 1 << 30, 4, 1);
+        assert_eq!(f.policy.packing().lanes, lanes);
         let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
         let st = Statement::new(&f.policy, &vk).unwrap();
         assert_eq!(st.tables.len(), 6, "the L0 batch has six tables");
         let hiding = p3_uni_stark::OpeningShape::hiding(NUM_RANDOM_CODEWORDS);
-        let (mut constraints, mut batched, mut log_height) = (0, 0, 0);
+        let (mut constraints, mut batched, mut interactions, mut width, mut log_height) =
+            (0, 0, 0, 0, 0);
         for (air, &height) in st.tables.iter().zip(&st.heights) {
             let layout = AirLayout::from_air::<Val>(air);
             let b = InteractionSymbolicBuilder::<Val, Challenge>::from_air(air, layout);
-            let interactions = b.global_interactions().len();
-            constraints += b.base_constraints().len() + 3 * interactions;
+            let globals = b.global_interactions();
+            constraints += b.base_constraints().len() + 3 * globals.len();
             batched += p3_batch_stark::num_batched_openings(
                 BaseAir::<Val>::width(air),
                 !BaseAir::<Val>::main_next_row_columns(air).is_empty(),
                 BaseAir::<Val>::preprocessed_width(air),
                 !BaseAir::<Val>::preprocessed_next_row_columns(air).is_empty(),
                 1 << LOG_BLOWUP,
-                interactions,
+                globals.len(),
                 2,
                 hiding,
             );
+            interactions += globals.len();
+            width = globals
+                .iter()
+                .map(|i| i.fields.len())
+                .fold(width, usize::max);
             log_height = log_height.max(height.trailing_zeros() as usize);
         }
-        // Degree-3 probe: AIR constraints have degree <= 3; packed LogUp fractions reach 4,
-        // inside the same quotient budget.
-        let fri = fri_parameters(());
-        let mut params = StarkSecurityParams::from_air::<Val, Challenge, _>(
-            fri.security_regime(),
-            &KeccakAir {},
-            AirLayout::from_air::<Val>(&KeccakAir {}),
-            TwoAdicMultiplicativeCoset::new(Val::ONE, log_height).unwrap(),
-            128,
-            128,
-            2,
-            hiding,
-            fri.grinding_sites(),
-        );
-        params.num_constraints = constraints;
-        params.num_batched_functions = batched;
-        // ZK doubles the trace domain.
-        let bits = ConjecturedSecurity::compute_from_params(&params, log_height + 1).security_bits;
-        eprintln!(
-            "L0 nu={nu} theta={theta} n={num_fields}: {constraints} constraints, {batched} \
-             batched functions, 2^{log_height} rows, {NUM_QUERIES} queries: {bits} bits"
-        );
-        bits
+        Instance {
+            air: StarkAirParams {
+                num_constraints: constraints,
+                max_constraint_degree: 3,
+                num_quotient_chunks: 8,
+                max_combo: 2,
+            },
+            // ZK doubles the trace domain.
+            shape: InstanceShape {
+                log_trace_length: log_height + 1,
+                modulus_bits: 128,
+                collision_resistance: 128,
+                num_batched_functions: batched,
+            },
+            logup: LogUpAir {
+                num_interactions: interactions,
+                max_message_width: width,
+            },
+        }
     }
 
-    /// F3: the real L0 batch (all six tables, LogUp included) at the target shape and at the
-    /// largest policy (most wardens and fields).
+    /// Conjectured bits, proven list-decoding bits and both binding labels at `regime`.
+    fn bounds(
+        regime: &FriRegime,
+        grinding: &GrindingSites,
+        i: &Instance,
+    ) -> (f64, f64, &'static str, &'static str, f64) {
+        let logup = logup::security_term(&i.logup, &i.shape, grinding);
+        let conj =
+            conjectured_security_report(regime, &i.air, &i.shape, logup.as_slice(), grinding);
+        let prov = proven_security_report(regime, &i.air, &i.shape, logup.as_slice(), grinding);
+        let ldr = prov.ldr.as_ref();
+        (
+            conj.security_bits(),
+            ldr.map_or(0.0, |r| r.security_bits()),
+            conj.binding().label,
+            ldr.map_or("none", |r| r.binding().label),
+            logup.map_or(f64::INFINITY, |t| t.bits.bits()),
+        )
+    }
+
+    fn passes(conj: f64, ldr: f64) -> bool {
+        conj >= 100.0 && ldr >= MIN_PROVEN_LDR_BITS
+    }
+
+    /// F2: conjectured >= 100 bits and the profile's proven list-decoding floor on the real L0
+    /// tables, LogUp fingerprint term included; one query fewer fails at some shape.
     #[test]
-    fn conjectured_security_at_least_100_bits() {
-        for (nu, theta, n) in [(5, 3, 8), (MAX_NU, MAX_NU, MAX_NUM_FIELDS)] {
-            let bits = l0_security_bits(nu, theta, n);
-            assert!(bits >= 100, "conjectured security {bits} < 100 bits");
+    fn security_bound_holds_on_supported_shapes() {
+        let fri = fri_parameters(());
+        let (regime, grinding) = (fri.security_regime(), fri.grinding_sites());
+        let fewer = FriRegime {
+            num_queries: NUM_QUERIES - 1,
+            ..regime
+        };
+        let mut fewer_fails = false;
+        for (nu, theta, lanes) in SHAPES {
+            let i = instance(nu, theta, lanes);
+            let (conj, ldr, conj_by, ldr_by, logup) = bounds(&regime, &grinding, &i);
+            eprintln!(
+                "{PROFILE} nu={nu} theta={theta} L={lanes}: conj {conj:.2} (binding {conj_by}), \
+                 proven ldr {ldr:.2} (binding {ldr_by}), logup {logup:.2}; {} constraints, \
+                 {} batched, 2^{} rows, {} interactions of width <= {}",
+                i.air.num_constraints,
+                i.shape.num_batched_functions,
+                i.shape.log_trace_length - 1,
+                i.logup.num_interactions,
+                i.logup.max_message_width,
+            );
+            assert!(
+                conj >= 100.0,
+                "{PROFILE} {nu}/{theta}/{lanes}: conjectured {conj}"
+            );
+            assert!(
+                ldr >= MIN_PROVEN_LDR_BITS,
+                "{PROFILE} {nu}/{theta}/{lanes}: proven {ldr} < {MIN_PROVEN_LDR_BITS}"
+            );
+            let (conj, ldr, ..) = bounds(&fewer, &grinding, &i);
+            fewer_fails |= !passes(conj, ldr);
+        }
+        assert!(
+            fewer_fails,
+            "{PROFILE}: {} queries also pass",
+            NUM_QUERIES - 1
+        );
+    }
+
+    #[test]
+    fn profile_constants_match_fri_parameters() {
+        let fri = fri_parameters(());
+        let got = (
+            fri.log_blowup,
+            fri.num_queries,
+            fri.query_proof_of_work_bits,
+            fri.batch_proof_of_work_bits,
+            fri.commit_proof_of_work_bits,
+            fri.log_final_poly_len,
+            fri.max_log_arity,
+        );
+        let want = if cfg!(feature = "fri-p16") {
+            ("P16", (4, 22, 16, 2, 0, 0, 1), 59.0)
+        } else {
+            ("P8", (3, 34, 0, 0, 0, 0, 1), 50.0)
+        };
+        assert_eq!((PROFILE, got, MIN_PROVEN_LDR_BITS), want);
+        assert_eq!(
+            fri.grinding_sites().batch_combination,
+            BATCH_POW_BITS,
+            "the batch PoW reaches the security composite"
+        );
+    }
+
+    /// The browser grinds with this challenger: a witness above 2^32 is checked as a full
+    /// Goldilocks element on a 32-bit `usize`, and other witnesses or transcripts are refused.
+    #[test]
+    fn pow_witness_above_2_32_is_checked_in_full() {
+        const BITS: usize = 16;
+        let mut ch = Challenger::from_hasher(vec![], Blake3);
+        ch.observe(Val::from_u64(7));
+        let passes = |c: &Challenger, w: u64| c.clone().check_witness(BITS, Val::from_u64(w));
+        let w = ((1u64 << 32)..).find(|&w| passes(&ch, w)).unwrap();
+        assert!(
+            !passes(&ch, w & u64::from(u32::MAX)),
+            "the low 32 bits alone"
+        );
+        assert!(!passes(&ch, w ^ 1));
+        let mut other = ch.clone();
+        other.observe(Val::ONE);
+        assert!(!passes(&other, w), "the witness of another transcript");
+        let ground = ch.clone().grind(BITS);
+        assert!(passes(&ch, ground.as_canonical_u64()));
+    }
+
+    /// A proof whose FRI query or batch PoW witness is replaced by another value (above 2^32)
+    /// is refused; at a zero difficulty only the zero witness is accepted.
+    #[test]
+    fn tampered_pow_witness_is_refused() {
+        let m = BallotMode {
+            num_fields: 4,
+            max_value: 3,
+            unique_values: false,
+            cost_exponent: 1,
+            max_value_sum: 12,
+            ..mode(4)
+        };
+        let f = fixture(3, 2, m, 10, 4, 23);
+        let (_, pkg, w) = f.ballot(0, &[3, 0, 2, 1], 3, &mut StdRng::seed_from_u64(8));
+        let c = ElectionCircuit::new(f.policy.clone()).unwrap();
+        let cfg = ProverConfig::from_os().unwrap();
+        let bytes = c.prove(&cfg, &pkg, &w, &f.credential(0, 3)).unwrap();
+        c.verify(&pkg, &bytes).unwrap();
+        let shift = Val::from_u64(1 << 32);
+        let tampers: [fn(&mut BatchProof<Config>, Val); 2] = [
+            |p, d| p.opening_proof.1.query_pow_witness += d,
+            |p, d| p.opening_proof.1.batch_pow_witness += d,
+        ];
+        for tamper in tampers {
+            let mut p = decode_proof(&bytes).unwrap();
+            tamper(&mut p, shift);
+            match c.verify(&pkg, &encode_proof(&p).unwrap()) {
+                Err(VerifyError::Stark(StarkError::Verify(e))) => {
+                    assert!(e.contains("PowWitness"), "{e}")
+                }
+                other => panic!("not refused by the PoW check: {other:?}"),
+            }
         }
     }
 }

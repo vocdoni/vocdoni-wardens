@@ -10,6 +10,9 @@ publish.workspace = true
 name = "ballot_stark_wasm"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+fri-p16 = ["circuit/fri-p16"]
+
 [dependencies]
 circuit.workspace = true
 ballot.workspace = true
