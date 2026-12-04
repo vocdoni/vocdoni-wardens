@@ -194,7 +194,7 @@ retallied; the organizer has to create a new one. The timers are hub flags:
 |---|---|---|
 | `ceremony_timeout` | 60 s | From creation until all ν keys are in |
 | `ack_timeout` | 30 s | From offering a batch until q acks are in |
-| `report_timeout` | 120 s | From the close until the hub stops waiting for all ν reports and settles for θ |
+| `report_timeout` | 30 s | From the close until the hub stops waiting for all ν reports and settles for θ |
 | `partial_grace` | 10 s | Extra wait for more partial sums after the θ-th arrives |
 | `tally_deadline` | 1 h | From the close until a result exists |
 
@@ -532,7 +532,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 
 - ν ≤ 16 and `nf` ≤ 16.
 - At most 512 packages per batch (`max_batch`; the simulator raises the hub's limit to its
-  `--batch` if that is larger) and 4 queued batches per election.
+  `--batch` if that is larger) and 16 batches per election queued or in admission
+  (`--max-queued-batches`). A full queue answers 503 `Busy` with `Retry-After` before any
+  signature is checked; the SDK backs off exponentially with jitter.
 - Census of at most 10^6 voters, request bodies of at most 64 MiB, and
   `max_value * census_size < p`.
 - Catch-up fetches the whole batch log in one response: about 32 KB per batch at q = 4 and 128 KB

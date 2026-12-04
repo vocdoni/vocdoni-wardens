@@ -249,7 +249,7 @@ async fn submit_batch(
     };
     let validator = app.validator.clone();
     let admitted = blocking(move || {
-        crate::admission::admit(&ctx.params, &ctx.census, validator.as_ref(), &req.envelopes)
+        crate::admission::admit_owned(&ctx.params, &ctx.census, validator.as_ref(), req.envelopes)
     })
     .await?
     .map_err(|errors| ApiErr(batch_rejected(errors)))?;

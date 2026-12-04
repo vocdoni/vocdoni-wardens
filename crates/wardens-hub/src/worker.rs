@@ -58,8 +58,8 @@ pub enum ElectionCmd {
     Tick,
 }
 
-/// The two inboxes of a worker. The batch queue is bounded (`max_queued_batches`, the API uses
-/// `try_send` and answers `Busy`); every other command uses the unbounded channel so a full
+/// The two inboxes of a worker. The batch queue is bounded (`max_queued_batches`: the API reserves
+/// a slot before admission and answers `Busy` when none is free); every other command uses the unbounded channel so a full
 /// batch queue never blocks acks, ticks or close.
 #[derive(Clone)]
 pub struct WorkerHandle {
