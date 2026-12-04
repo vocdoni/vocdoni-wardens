@@ -6,7 +6,6 @@
 use core::borrow::{Borrow, BorrowMut};
 
 use p3_air::{Air, BaseAir, WindowAccess};
-use p3_blake3_air::{Blake3Air, Blake3Cols, NUM_BLAKE3_COLS};
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_keccak::KeccakF;
 use p3_keccak_air::{KeccakAir, KeccakCols, NUM_KECCAK_COLS, NUM_ROUNDS, U64_LIMBS};
@@ -16,17 +15,13 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_symmetric::Permutation;
 use p3_uni_stark::SubAirBuilder;
 
-use crate::blake3_trace::{BUS_WORDS, Compression, fill_row};
 use crate::blind::{self, RING_MAIN, RING_PRE, RingValues};
 use crate::config::{MIN_TABLE_HEIGHT, Val};
 
 pub const CUBE_BUS: &str = "cube";
-pub const BLAKE3_BUS: &str = "blake3";
 pub const KECCAK_BUS: &str = "keccak";
 /// Keccak bus tuple: 25 input lanes then 25 output lanes, four 16-bit limbs each.
 pub const KECCAK_BUS_WIDTH: usize = 2 * 25 * U64_LIMBS;
-/// Blake3 table: upstream columns, then the `used` multiplicity.
-pub const BLAKE3_TABLE_WIDTH: usize = NUM_BLAKE3_COLS + 1;
 
 /// Fixed column `x = row`; main `(x, y)` with `x` equal to the fixed column and `y = x^3`;
 /// sends `(x, y)` on `cube` once per row.
@@ -39,12 +34,6 @@ pub struct Producer {
 /// the bus.
 #[derive(Clone, Debug)]
 pub struct Consumer {
-    pub height: usize,
-}
-
-/// Upstream `Blake3Air` plus a boolean `used` column; each used row sends its 44 words.
-#[derive(Clone, Debug)]
-pub struct Blake3Table {
     pub height: usize,
 }
 
@@ -69,7 +58,6 @@ pub struct Sink {
 pub enum Table {
     Producer(Producer),
     Consumer(Consumer),
-    Blake3(Blake3Table),
     Keccak(KeccakTable),
     Sink(Sink),
 }
@@ -79,7 +67,6 @@ impl Table {
     pub const fn inner_width(&self) -> usize {
         match self {
             Self::Producer(_) | Self::Consumer(_) => 2,
-            Self::Blake3(_) => BLAKE3_TABLE_WIDTH,
             Self::Keccak(_) => NUM_KECCAK_COLS,
             Self::Sink(s) => s.width,
         }
@@ -93,7 +80,6 @@ impl Table {
         match self {
             Self::Producer(Producer { height })
             | Self::Consumer(Consumer { height })
-            | Self::Blake3(Blake3Table { height })
             | Self::Keccak(KeccakTable { height })
             | Self::Sink(Sink { height, .. }) => *height,
         }
@@ -126,7 +112,6 @@ impl<F: Field> BaseAir<F> for Table {
 
     fn max_constraint_degree(&self) -> Option<usize> {
         match self {
-            Self::Blake3(_) => <Blake3Air as BaseAir<F>>::max_constraint_degree(&Blake3Air {}),
             Self::Keccak(_) => <KeccakAir as BaseAir<F>>::max_constraint_degree(&KeccakAir {}),
             _ => None,
         }
@@ -166,40 +151,6 @@ where
                 let main = builder.main();
                 let (a, b) = (main.current_slice()[0], main.current_slice()[1]);
                 builder.push_interaction(CUBE_BUS, [a, b], -1);
-            }
-            Self::Blake3(_) => {
-                let main = builder.main();
-                let local = main.current_slice();
-                let cols: &Blake3Cols<AB::Var> = local[..NUM_BLAKE3_COLS].borrow();
-                let used = local[NUM_BLAKE3_COLS];
-                let mut sub =
-                    SubAirBuilder::<AB, Blake3Air, AB::Var>::new(builder, 0..NUM_BLAKE3_COLS);
-                Blake3Air {}.eval(&mut sub);
-                builder.assert_bool(used);
-                // Not `pack_bits_le`: its doubling chain shares subterms, and symbolic passes
-                // that walk the tree unshared blow up exponentially on 32 bits.
-                let word = |bits: &[AB::Var; 32]| -> AB::Expr {
-                    (bits.iter())
-                        .enumerate()
-                        .map(|(i, &b)| b.into() * AB::Expr::from_u32(1 << i))
-                        .sum()
-                };
-                let fields: Vec<AB::Expr> = cols
-                    .chaining_values
-                    .iter()
-                    .flatten()
-                    .chain(cols.inputs.iter())
-                    .chain([
-                        &cols.counter_low,
-                        &cols.counter_hi,
-                        &cols.block_len,
-                        &cols.flags,
-                    ])
-                    .chain(cols.outputs.iter().flatten())
-                    .map(word)
-                    .collect();
-                debug_assert_eq!(fields.len(), BUS_WORDS);
-                builder.push_interaction(BLAKE3_BUS, fields, Count::bounded(used.into(), 1));
             }
             Self::Keccak(_) => {
                 let mut sub =
@@ -284,33 +235,6 @@ pub fn push_cube_pair(batch: &mut Batch, height: usize) {
     );
 }
 
-/// Blake3 table over `inputs` (padded with unused all-zero compressions to `height`) and its
-/// sink.
-pub fn push_blake3(batch: &mut Batch, inputs: &[Compression], height: usize) {
-    assert!(inputs.len() <= height);
-    let mut trace = RowMajorMatrix::new(
-        Val::zero_vec(height * BLAKE3_TABLE_WIDTH),
-        BLAKE3_TABLE_WIDTH,
-    );
-    let padding = Compression::default();
-    let rows = trace.values.as_chunks_mut::<BLAKE3_TABLE_WIDTH>().0;
-    for (r, row) in rows.iter_mut().enumerate() {
-        let used = r < inputs.len();
-        fill_row(row, inputs.get(r).unwrap_or(&padding));
-        row[NUM_BLAKE3_COLS] = Val::from_bool(used);
-    }
-    let sink = inputs
-        .iter()
-        .flat_map(|c| c.bus_words().map(Val::from_u32))
-        .chain(core::iter::repeat_n(
-            Val::ZERO,
-            (height - inputs.len()) * BUS_WORDS,
-        ))
-        .collect();
-    batch.push(Table::Blake3(Blake3Table { height }), trace);
-    push_sink(batch, BLAKE3_BUS, BUS_WORDS, inputs.len(), sink);
-}
-
 /// Keccak table over `inputs` (at least `MIN_TABLE_HEIGHT` rows) and its sink.
 pub fn push_keccak(batch: &mut Batch, inputs: &[[u64; 25]]) {
     // Fewer than three permutations would round to 64 rows, under the ZK minimum.
@@ -363,25 +287,10 @@ fn cube_batch() -> Batch {
     batch
 }
 
-/// Cube pair, Blake3 table and sink, Keccak table and sink: every toy bus, six tables.
+/// Cube pair, Keccak table and sink: every toy bus, four tables.
 #[cfg(test)]
 pub(crate) fn hash_batch() -> Batch {
-    use crate::blake3_trace::{CHUNK_END, CHUNK_START, DERIVE_KEY_MATERIAL, IV, KEYED_HASH, ROOT};
-    let compressions: Vec<Compression> = (0..5u32)
-        .map(|i| Compression {
-            cv: if i % 2 == 0 { IV } else { [i; 8] },
-            block: core::array::from_fn(|j| i * 1000 + j as u32),
-            counter: u64::from(i) << 31,
-            block_len: 64 - i,
-            flags: [
-                CHUNK_START | CHUNK_END | ROOT,
-                KEYED_HASH,
-                DERIVE_KEY_MATERIAL,
-            ][i as usize % 3],
-        })
-        .collect();
     let mut batch = cube_batch();
-    push_blake3(&mut batch, &compressions, 128);
     let inputs: Vec<[u64; 25]> = (0..2u64)
         .map(|p| core::array::from_fn(|i| p.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ i as u64))
         .collect();
@@ -452,17 +361,9 @@ mod tests {
     }
 
     #[test]
-    fn wrong_blake3_output_in_sink_is_rejected() {
-        let mut batch = hash_batch();
-        // Sink of the blake3 table (index 3): first output word of the first compression.
-        batch.traces[3].values[28] += Val::ONE;
-        assert_rejected(&batch);
-    }
-
-    #[test]
     fn wrong_keccak_output_in_sink_is_rejected() {
         let mut batch = hash_batch();
-        batch.traces[5].values[KECCAK_BUS_WIDTH / 2] += Val::ONE;
+        batch.traces[3].values[KECCAK_BUS_WIDTH / 2] += Val::ONE;
         assert_rejected(&batch);
     }
 
@@ -528,14 +429,5 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("verified"), b"ok").unwrap();
-    }
-
-    #[test]
-    fn unused_blake3_row_cannot_be_sent() {
-        let mut batch = hash_batch();
-        // A padding row flagged as used sends a tuple no sink row receives.
-        let w = batch.traces[2].width;
-        batch.traces[2].values[100 * w + NUM_BLAKE3_COLS] = Val::ONE;
-        assert_rejected(&batch);
     }
 }

@@ -200,11 +200,12 @@ of the commitment.
 
 ## §KECCAK
 
-Table T_keccak (`tables/keccak.rs`), height 256: the upstream `p3-keccak-air` 0.8.0 `KeccakAir`
+Table T_keccak (`tables/keccak.rs`), height `max(128, next_pow2(24·P))` for its `P` permutations
+(`1 ≤ P ≤ 42 = 10 + 2·16`; 256 for P = 9, 10; 512 for 11..21; 1024 for 22..42): the upstream `p3-keccak-air` 0.8.0 `KeccakAir`
 under `SubAirBuilder` on its own columns, unmodified (24 rows per permutation, round flags fixed
 from row 0, every state bit Boolean, `preimage` carried through the 24 rows and equal to the first
-round's input). Trace: `generate_trace_rows` over the `P` permutation inputs (P = 9),
-padded with all-zero permutations to 10 (240 rows, rounded to 256). The upstream `export` column
+round's input). Trace: `generate_trace_rows` over the `P` permutation inputs, padded with
+all-zero permutations to `height / 24`. The upstream `export` column
 is not used (always 0). Preprocessed: `kperm = ⌊r/24⌋`, `kexp` (1 on row `24p + 23` for `p < P`).
 
 | ID | Constraint |
