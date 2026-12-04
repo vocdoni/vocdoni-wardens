@@ -8,7 +8,6 @@ pub mod hash {
     pub const VOTER_ID: &str = "voter-id";
     pub const CENSUS: &str = "census";
     pub const SEED_COMMIT: &str = "seed-commit";
-    pub const SHARE_COMMIT: &str = "share-commit";
     pub const BALLOT_CTX: &str = wardens_crypto::hash::BALLOT_CTX_TAG;
     pub const PKG_DIGEST: &str = "pkg-digest";
     pub const BATCH_DIGEST: &str = "batch-digest";

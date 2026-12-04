@@ -126,7 +126,7 @@ fn tags_are_unique_across_the_protocol() {
         tags::hash::VOTER_ID,
         tags::hash::CENSUS,
         tags::hash::SEED_COMMIT,
-        tags::hash::SHARE_COMMIT,
+        tags::hash::BALLOT_CTX,
         tags::hash::PKG_DIGEST,
         tags::hash::BATCH_DIGEST,
         tags::hash::KEY_SET_DIGEST,
