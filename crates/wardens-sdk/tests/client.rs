@@ -257,6 +257,16 @@ fn unavailable_is_retryable_and_not_open_is_not() {
     for code in [ErrorCode::NotOpen, ErrorCode::Internal, ErrorCode::NotFound] {
         assert!(!api(code).is_retryable(), "{code:?}");
     }
+    let http = |status| SdkError::Http {
+        status,
+        body: String::new(),
+    };
+    for status in [502, 503, 504] {
+        assert!(http(status).is_retryable(), "{status}");
+    }
+    for status in [400, 404, 500, 501, 505] {
+        assert!(!http(status).is_retryable(), "{status}");
+    }
 }
 
 #[tokio::test]

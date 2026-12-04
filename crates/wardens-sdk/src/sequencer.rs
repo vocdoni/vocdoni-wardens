@@ -10,9 +10,9 @@ use wardens_protocol::wire::{AdmissionError, BatchCommittedResponse, ErrorCode, 
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
 
-/// Retries retryable hub codes and connection errors, `attempts` tries in total. Retry `n`
-/// waits `backoff * 2^(n-1)` or the hub's `Retry-After` if longer, capped at [`Self::MAX_DELAY`],
-/// plus up to 50 % jitter; one call waits at most [`Self::MAX_TOTAL_WAIT`] in total.
+/// Retries retryable errors, up to `attempts` tries. Retry `n` waits `backoff * 2^(n-1)`, not a
+/// fixed `backoff`, or a longer `Retry-After`, capped at [`Self::MAX_DELAY`] plus up to 50 %
+/// jitter; a call stops after [`Self::MAX_TOTAL_WAIT`] of waits even with tries left.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
     pub attempts: u32,
