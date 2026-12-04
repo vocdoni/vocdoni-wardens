@@ -1,38 +1,56 @@
-//! AC10(a): a proof verifies in another process that rebuilt the setup itself, so nothing is
-//! shared in memory with the prover. The parent re-runs this test binary to verify.
+//! AC10(a) on the real statement: a ballot proof verifies in another process that rebuilt the
+//! circuit and its setup from the policy bytes alone, so nothing is shared in memory with the
+//! prover. The parent re-runs this test binary to verify. Dev level until L0 exists.
+#![cfg(feature = "dev-no-credential")]
 
 use std::path::PathBuf;
 use std::process::Command;
 
-use circuit::config::{ProverConfig, PublicConfig};
-use circuit::stark;
-use circuit::toy::{Batch, push_cube_pair};
-use circuit::wire::{decode_proof, encode_proof};
+use ballot::mode::BallotMode;
+use ballot::params::{Level, StarkElectionParams};
+use ballot::testing::fixture;
+use circuit::circuit::ElectionCircuit;
+use circuit::config::ProverConfig;
+use circuit::validator::StarkValidator;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use wardens_protocol::package::parse_package;
+use wardens_protocol::validator::BallotValidator;
 
 const DIR_ENV: &str = "STARK_CHILD_DIR";
 
-fn toy_batch() -> Batch {
-    let mut batch = Batch {
-        airs: vec![],
-        traces: vec![],
-    };
-    push_cube_pair(&mut batch, 256);
-    batch
-}
-
 #[test]
 fn cross_process_verify() {
-    let batch = toy_batch();
-    let pvs = vec![vec![]; batch.airs.len()];
-    let pd = stark::setup(&PublicConfig::new(), &batch.airs, &batch.heights()).unwrap();
+    let mode = BallotMode {
+        num_fields: 8,
+        min_value: 0,
+        max_value: 3,
+        unique_values: false,
+        cost_exponent: 2,
+        max_value_sum: 72,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: true,
+    };
+    let f = fixture(5, 3, mode, 10, 6, Level::DevNoCredential, 3);
+    let (bytes, pkg, witness) = f.ballot(
+        4,
+        &[3, 1, 0, 2, 3, 3, 0, 1],
+        7,
+        &mut StdRng::seed_from_u64(4),
+    );
+    let circuit = ElectionCircuit::new(f.policy.clone()).unwrap();
     let cfg = ProverConfig::from_os().unwrap();
-    let proof = stark::prove(&cfg, &pd, &batch.airs, &batch.traces, &pvs).unwrap();
-    let bytes = encode_proof(&proof, None).unwrap();
+    let proof = circuit
+        .prove(&cfg, &pkg, &witness, &f.credential(4, 7))
+        .unwrap();
 
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("cross_process_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("proof.bin"), &bytes).unwrap();
+    std::fs::write(dir.join("policy.bin"), f.policy.encode()).unwrap();
+    std::fs::write(dir.join("package.bin"), &bytes).unwrap();
+    std::fs::write(dir.join("proof.bin"), &proof).unwrap();
     let marker = dir.join("verified");
     let _ = std::fs::remove_file(&marker);
 
@@ -55,13 +73,22 @@ fn child_verify() {
     let Some(dir) = std::env::var_os(DIR_ENV).map(PathBuf::from) else {
         return;
     };
-    let bytes = std::fs::read(dir.join("proof.bin")).unwrap();
-    let (proof, _) = decode_proof(&bytes, None).unwrap();
-    let batch = toy_batch();
-    let heights = batch.heights();
-    let pvs = vec![vec![]; batch.airs.len()];
-    let cfg = PublicConfig::new();
-    let vd = stark::setup(&cfg, &batch.airs, &heights).unwrap();
-    stark::verify(&cfg, &vd.common, &batch.airs, &heights, &proof, &pvs).unwrap();
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    let policy = StarkElectionParams::decode(&read("policy.bin")).unwrap();
+    let pkg = parse_package(&policy.wardens, &read("package.bin")).unwrap();
+    let proof = read("proof.bin");
+    let validator = StarkValidator::new();
+    validator.register(policy.clone()).unwrap();
+    validator
+        .check(&policy.wardens, &pkg, Some(&proof))
+        .unwrap();
+    // The proof is bound to its package.
+    let mut other = pkg.clone();
+    other.nonce[0] ^= 1;
+    assert!(
+        validator
+            .check(&policy.wardens, &other, Some(&proof))
+            .is_err()
+    );
     std::fs::write(dir.join("verified"), b"ok").unwrap();
 }
