@@ -36,6 +36,13 @@ verifier never reads a preprocessed commitment from a proof. L2 verification, in
 At L2 only step 2 ties the signature to `voter_id` and to the public weight; the STARK proves the
 lattice relation for that `c` and `w1` and that the ballot's weight is the public one.
 
+L0 verification, in order: decode the proof (unframed, no extras); the statement and its setup
+are the election's, built once from the policy and the trusted CSP key (`tr` for T_sponge, `Â`, `T̂`
+for T_poly); public values without a weight; `stark::verify`. Nothing of the credential is public
+and nothing is checked natively: the full chain digest → `μ` → `c̃'` → `c` → `w1` is in the STARK
+(§R-DIG, §SPONGE, §SIB, §R-MLDSA). The prover maps a credential whose SampleInBall exhausts one
+squeeze block to `ProveError::Exhausted`.
+
 L1 verification, in order: decode the proof and `c_tilde`; `c = SampleInBall(c_tilde)` on the first
 squeeze block (more is rejected); PubC from `c`, PubCt from `c_tilde`, T_sponge's constants from
 `tr` of the trusted CSP key; the statement and its setup; public values without a weight;
@@ -284,12 +291,77 @@ Soundness.
 - `SPG-CT` + `PUB-CT`: `c̃'` equals the public `c_tilde`, from which the verifier builds PubC's `c`.
   Together with T_poly this is ML-DSA-65 verification of the credential message for the ballot's
   weight: a credential for another weight gives another digest, μ and `c̃'` (`neg_dig_send_other_weight_l1`).
+- L0: `SPG-SIGN` and `SPG-BYTES` send perm 8's squeeze block (sign lane, then bytes 8..135 with
+  unique tags) to T_sib, which samples the private `c` from it (§SIB); no `ctilde` bus.
 - Every constraint has degree ≤ 3 (`SPG-CHAIN` is 3); T_sponge opens all own columns on the next
   row, T_keccak `KeccakAir`'s list (F1).
 
 ## §SIB
 
-TODO
+Table T_sib (`tables/sib.rs`), height 256: `c = SampleInBall(c̃')` exactly as FIPS 204 Algorithm 29
+(ml-dsa 0.1.2 `sampling.rs`) on the first SHAKE256 squeeze block of perm 8 (§SPONGE), whose input is
+`c̃'` copied from perm 7's output, so `c̃'` is never a witness. Bytes 0..7 are the sign bits
+(LE u64), bytes 8..135 the position candidates. Row `r < 128` holds the state before byte `8 + r`;
+row 128 holds the final state; rows 128..255 emit it. Step `s < 49` places position `i = 207 + s`.
+
+Main: `c[256]` (state), `hb[64]` (sign bits, carried), `st[50]` (one-hot step, `st[49]` = done),
+`bb[8]` (byte bits), `db[8]` (comparison gap bits), `acc`, `as[49]`, `sel[256]`, `sgn`, `mv` (694
+columns). Preprocessed (transition selectors on the local row, F1): `proc` (rows 0..127), `stc`
+(rows 0..128), `first` (row 0), `done_chk` (row 128), `shift` (rows 128..254), `emit` (rows
+128..255), `btag = TAG_SIBB + 8 + r` (rows 0..127), `mtag = TAG_C + 2(r − 128)` (rows 128..255).
+With `b = Σ bb_k·2^k`, `i = Σ_{s<49} st_s·(207 + s) + 255·st_49`, `ae = Σ_{s<49} as_s`:
+
+| ID | Constraint (all rows unless stated) |
+|---|---|
+| `SIB-BITS` | `hb`, `st`, `bb`, `acc`, `sel` Boolean |
+| `SIB-INIT` | first row: `c[k] = 0` for every `k`, `st_0 = 1`, `st_s = 0` for `s ≥ 1` |
+| `SIB-ONE` | `stc·(Σ_s st_s − 1) = 0` |
+| `SIB-BYTE` | receive `(btag, b)` on `sib_byte` with count `−proc` |
+| `SIB-CMP` | `db` Boolean; `proc·(i − b + 256·(1 − acc) − Σ db_k·2^k) = 0` |
+| `SIB-AS` | `as_s = st_s·acc`, `s < 49` |
+| `SIB-SEL` | `proc·(Σ_k sel_k − ae) = 0`; `proc·(Σ_k k·sel_k − b·ae) = 0` |
+| `SIB-SGN` | `sgn = Σ_{s<49} st_s·hb_s` |
+| `SIB-MV` | `mv = Σ_k sel_k·c[k]` |
+| `SIB-UPD` | transition: `proc·(next.c[k] − c[k] − sel_k·(1 − 2·sgn − c[k]) − [k ≥ 207]·as_{k−207}·mv) = 0` |
+| `SIB-STEP` | transition: `proc·(next.st_s − st_s + as_s − as_{s−1}) = 0`, `s ≤ 49` (`as_{−1} = as_49 = 0`) |
+| `SIB-HB` | transition: `next.hb = hb` |
+| `SIB-SIGN` | receive `(TAG_SIGN, Σ_{k<16} hb_{16t+k}·2^k for t < 4)` on `sib_sign` with count `−first` |
+| `SIB-DONE` | `done_chk·(st_49 − 1) = 0` |
+| `SIB-SHIFT` | transition: `shift·(next.c[k] − c[k+2]) = 0`, `k < 254` |
+| `SIB-EMIT` | send `(mtag, c[0])` and `(mtag + 1, c[1])` on `c_coef` with count `emit` |
+
+Every constraint has degree ≤ 3 (`SIB-SEL`, `SIB-UPD`); all own columns are opened on the next row
+(F1). `SIB-CMP`'s gap bits belong to its group (F8), so its kill switch removes the whole range check.
+
+Soundness.
+- Steps: `SIB-INIT`, `SIB-AS` and `SIB-STEP` keep `st` one-hot on rows 0..128 and advance it by `acc`
+  exactly when a position is placed (`SIB-ONE` restates this as defence in depth); `i` is the
+  current step's position, and 255 once done.
+- Comparison: `i ∈ [207, 255]` and `b ∈ [0, 255]` give `i − b ∈ [−48, 255]`. With `acc = 1` the gap
+  `i − b` must be an 8-bit value, so `b ≤ i`; with `acc = 0` the gap `i − b + 256` must be one, so
+  `b > i`. Hence `acc = [b ≤ i]` on every processing row: every rejected byte and the first
+  acceptable byte of each step are forced (FIPS 204 Alg. 29). Once done, `i = 255` forces
+  `acc = 1` and `as = 0`, so the remaining bytes change nothing.
+- Placement: on an accepting step `ae = 1` and `SIB-SEL` makes `sel` one-hot at `j = b ≤ i`;
+  otherwise `sel = 0`. `SIB-UPD` then sets `c[j] = 1 − 2·sgn` (sign bit 1 gives −1, ml-dsa
+  `sampling.rs`) and adds `mv = c[j]` (the old value) at position `i`. This is `c[i] ← c[j]`,
+  `c[j] ← ±1` because `c[i] = 0` before step `i`: every earlier write is at a position ≤ an
+  earlier `i`, and nothing else changes `c` while `proc = 1`. For `j = i` it gives `c[i] = ±1`.
+- Signs: `hb` is the received sign lane (16-bit limbs of the squeeze's lane 0, `SPG-SIGN`), carried
+  unchanged, and step `s` uses bit `s` = bit `i + τ − 256` of FIPS 204.
+- Bytes: `SIB-BYTE` against `SPG-BYTES` with unique tags `TAG_SIBB + 8 + r` binds row `r` to squeeze
+  byte `8 + r` of perm 8; both sides decompose the byte into 8 Boolean bits.
+- Exhaustion: `SIB-DONE` requires all 49 steps within the 128 candidate bytes of one block (spec
+  R-MLDSA; an honest signature needs more with probability about 2^-140, and the prover returns
+  `ProveError::Exhausted`). Exactly 49 positions are written, so `c` has weight 49.
+- Emit: `SIB-SHIFT` moves the frozen state two positions per row, so row `128 + t` holds
+  `c[2t]`, `c[2t+1]` in its first two columns, sent with tags `TAG_C + 2t`, `TAG_C + 2t + 1`.
+  T_poly receives each `(TAG_C + m, c[m])` once (`POLY-C`), so T_poly verifies with this `c`.
+- Credential binding at L0: T_tmss digests `eid || voter_id || weight` with the ballot's private
+  weight (§R-DIG), T_sponge derives `μ` and `c̃' = SHAKE256(μ || w1Encode(w1))` with `w1` from
+  T_poly and squeezes perm 8 from `c̃'`, T_sib samples `c` from it, and T_poly proves
+  `w1 = UseHint(h, A·z − c·t1·2^13)`. A credential for another weight gives another `c` than the
+  one T_poly verifies (`neg_dig_send_other_weight_l0`, rejected on `c_coef`).
 
 ## §R-MLDSA
 

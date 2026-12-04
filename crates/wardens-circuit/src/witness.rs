@@ -20,6 +20,7 @@ use crate::tables::ballot::ballot_trace;
 use crate::tables::blake3::blake3_trace;
 use crate::tables::keccak::keccak_trace;
 use crate::tables::poly::poly_trace;
+use crate::tables::sib::{SibError, sib_trace};
 use crate::tables::sponge::{SpongeError, sponge_trace};
 use crate::tables::tmss::{TmssError, TmssWitness, tmss_schedule, tmss_trace};
 use crate::tables::{Table, fill_ring};
@@ -45,6 +46,8 @@ pub enum WitnessError {
     Credential,
     #[error("table: {0}")]
     Sponge(SpongeError),
+    #[error("table: {0}")]
+    Sib(SibError),
 }
 
 /// The secret inputs of one ballot proof, checked against its package.
@@ -54,7 +57,7 @@ pub struct BallotWitness {
     tmss: TmssWitness,
     /// The compressions T_tmss proves, in row order.
     sched: Vec<Scheduled>,
-    /// The credential's ML-DSA witness, for T_poly, T_keccak and T_sponge.
+    /// The credential's ML-DSA witness, for T_poly, T_keccak, T_sponge and T_sib.
     mldsa: Option<Box<MldsaWitness>>,
 }
 
@@ -134,6 +137,10 @@ impl BallotWitness {
                 }
                 Table::Sponge(a) => {
                     sponge_trace(a, inputs(a.perms())?).map_err(WitnessError::Sponge)?
+                }
+                Table::Sib(_) => {
+                    let m = mldsa.ok_or(WitnessError::Credential)?;
+                    sib_trace(&m.sib).map_err(WitnessError::Sib)?
                 }
                 Table::Poly(a) => poly_trace(a, mldsa.ok_or(WitnessError::Credential)?),
                 // Public-data tables: only the ring columns are witness.

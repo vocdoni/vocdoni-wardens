@@ -65,13 +65,6 @@ pub struct Sink {
     pub used: usize,
 }
 
-/// Benchmark filler: `out[i] = in[i]^2 * in[i+1]`, every constraint degree 3.
-#[derive(Clone, Debug)]
-pub struct WideAir {
-    pub width: usize,
-    pub height: usize,
-}
-
 #[derive(Clone, Debug)]
 pub enum Table {
     Producer(Producer),
@@ -79,7 +72,6 @@ pub enum Table {
     Blake3(Blake3Table),
     Keccak(KeccakTable),
     Sink(Sink),
-    Wide(WideAir),
 }
 
 impl Table {
@@ -90,7 +82,6 @@ impl Table {
             Self::Blake3(_) => BLAKE3_TABLE_WIDTH,
             Self::Keccak(_) => NUM_KECCAK_COLS,
             Self::Sink(s) => s.width,
-            Self::Wide(w) => w.width,
         }
     }
 
@@ -104,8 +95,7 @@ impl Table {
             | Self::Consumer(Consumer { height })
             | Self::Blake3(Blake3Table { height })
             | Self::Keccak(KeccakTable { height })
-            | Self::Sink(Sink { height, .. })
-            | Self::Wide(WideAir { height, .. }) => *height,
+            | Self::Sink(Sink { height, .. }) => *height,
         }
     }
 
@@ -235,16 +225,6 @@ where
                 let fields: Vec<AB::Var> = main.current_slice()[..s.width].to_vec();
                 let sel = builder.preprocessed().current_slice()[0];
                 builder.push_interaction(s.bus, fields, -Count::bounded(sel.into(), 1));
-            }
-            Self::Wide(w) => {
-                let main = builder.main();
-                let local = main.current_slice();
-                let h = w.width / 2;
-                for i in 0..h {
-                    let a: AB::Expr = local[i].into();
-                    let b: AB::Expr = local[(i + 1) % h].into();
-                    builder.assert_eq(local[h + i], a.square() * b);
-                }
             }
         }
         blind::eval_ring(builder, self.inner_width(), self.inner_preprocessed_width());
