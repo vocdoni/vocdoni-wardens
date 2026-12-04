@@ -184,8 +184,9 @@ on the policy, so it is built once per election and cached.
 ## Security
 
 - Proof system. Plonky3 0.8.0 (`=0.8.0`): `p3-batch-stark` with `p3-lookup` LogUp, Goldilocks
-  with its quadratic extension, `log_blowup = 3`, 34 FRI queries, no proof of work, constraint
-  degree at most 3 everywhere.
+  with its quadratic extension, `log_blowup = 3`, 34 FRI queries, no proof of work, AIR
+  constraint degree at most 3; the packed LogUp fraction constraints reach 4, within the 8
+  quotient chunks of `log_blowup = 3`.
 - Zero knowledge. Hiding FRI PCS (two random codewords) and a hiding Merkle MMCS over BLAKE3
   with salted leaves. The Fiat-Shamir challenger is BLAKE3 as well. Proving salts and blinding
   come from OS entropy (`getrandom`, `crypto.getRandomValues` in the browser). Proving fails if

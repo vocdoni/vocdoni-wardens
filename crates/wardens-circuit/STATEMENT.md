@@ -239,8 +239,9 @@ is not used (always 0). Preprocessed: `kperm = ⌊r/24⌋`, `kexp` (1 on row `24
 | `KEC-AIR` | the upstream `KeccakAir` constraints on every row |
 | `KEC-SEND` | for each lane `ℓ = x + 5y`: send `(TAG_KECCAK + 64·kperm + 2ℓ, preimage[y][x][0..4])` and `(TAG_KECCAK + 64·kperm + 2ℓ + 1, a'''[y][x][0..4])` on `keccak` with count `kexp` |
 
-The 50 sends of one row and the ring pair give 52 LogUp fraction columns plus the accumulator
-(53 extension columns). `a'''` on the final round row is the permutation output; limbs are 16-bit
+The 50 sends of one row and the ring pair are 52 interactions; batch-stark packs same-bus
+interactions into shared fraction columns within the quotient budget, which leaves 17 fraction
+columns plus the accumulator (18 extension columns). `a'''` on the final round row is the permutation output; limbs are 16-bit
 (range-checked by the AIR's bit decompositions). The tag holds the permutation index, so the
 prover cannot reorder permutations.
 

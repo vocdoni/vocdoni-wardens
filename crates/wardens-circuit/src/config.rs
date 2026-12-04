@@ -199,7 +199,8 @@ mod tests {
             );
             log_height = log_height.max(height.trailing_zeros() as usize);
         }
-        // Degree-3 probe: every table's constraints have degree <= 3 (the quotient budget).
+        // Degree-3 probe: AIR constraints have degree <= 3; packed LogUp fractions reach 4,
+        // inside the same quotient budget.
         let fri = fri_parameters(());
         let mut params = StarkSecurityParams::from_air::<Val, Challenge, _>(
             fri.security_regime(),
