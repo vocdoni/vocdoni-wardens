@@ -1,0 +1,36 @@
+[package]
+name = "circuit"
+description = "Plonky3 tables, trace generation, prover and verifier for the per-ballot STARK"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+p3-air.workspace = true
+p3-batch-stark.workspace = true
+p3-blake3.workspace = true
+p3-blake3-air.workspace = true
+p3-challenger.workspace = true
+p3-commit.workspace = true
+p3-dft.workspace = true
+p3-field.workspace = true
+p3-fri.workspace = true
+p3-goldilocks.workspace = true
+p3-keccak.workspace = true
+p3-keccak-air.workspace = true
+p3-lookup.workspace = true
+p3-matrix.workspace = true
+p3-merkle-tree.workspace = true
+p3-symmetric.workspace = true
+p3-uni-stark.workspace = true
+rand.workspace = true
+getrandom.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[dev-dependencies]
+blake3.workspace = true
