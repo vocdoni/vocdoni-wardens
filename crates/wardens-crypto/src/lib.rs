@@ -26,7 +26,9 @@ pub use field::{FP_BYTES, Fp, P};
 pub use hash::{DOMAIN_PREFIX, Digest, h, h_secret, mask_stream};
 pub use kem::{CT_LEN, Ciphertext, EK_LEN, EncapsKey, KemDecapsKey, KemSeed, SEED_LEN, SharedKey};
 pub use rng::{os_rng, random_bytes};
-pub use shamir::{eval_poly, interpolate_at, lagrange_coefficients, reconstruct, share};
+pub use shamir::{
+    eval_poly, interpolate_at, lagrange_coefficients, reconstruct, share, share_with_coeffs,
+};
 pub use sig::{
     USER_PK_LEN, USER_SIG_LEN, UserPublicKey, UserSigningKey, WARDEN_PK_LEN, WARDEN_SIG_LEN,
     WARDEN_SK_LEN, WardenPublicKey, WardenSigningKey, signing_message,

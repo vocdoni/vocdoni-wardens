@@ -202,3 +202,52 @@ fn envelope_signature_binds_pkg_digest() {
         .unwrap();
     assert_eq!(voter_id(&env.voter_pk), vid);
 }
+
+#[test]
+fn witness_build_is_byte_identical_and_reproduces_the_package() {
+    let f = fixture(3, 2, 2, 2, 1, 40);
+    let vid = voter_id(f.voters[0].public_key().as_bytes());
+    let votes = [3u64, 7];
+    let plain = build_package(&f.verified, &vid, &votes, &mut rng(41)).unwrap();
+    let (bytes, w) = build_package_with_witness(&f.verified, &vid, &votes, &mut rng(41)).unwrap();
+    assert_eq!(plain, bytes);
+    let pkg = parse_package(&f.params, &bytes).unwrap();
+    assert_eq!(w.nonce, pkg.nonce);
+    assert_eq!(w.keys.len(), 3);
+    assert_eq!(w.coeffs.len(), 2);
+    for (c, v) in w.coeffs.iter().zip(votes) {
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].value(), v);
+    }
+    for i in 0..3usize {
+        let index = (i + 1) as u8;
+        let s_i: Vec<Fp> = w
+            .coeffs
+            .iter()
+            .map(|c| wardens_crypto::eval_poly(c, Fp::from(index)))
+            .collect();
+        let mask = wardens_crypto::mask_stream(
+            &w.keys[i],
+            &f.params.election_id,
+            &vid,
+            &w.nonce,
+            index,
+            2,
+        );
+        let e: Vec<Fp> = s_i.iter().zip(mask.iter()).map(|(s, m)| *s + *m).collect();
+        assert_eq!(e, pkg.e[i * 2..i * 2 + 2]);
+        let h = share_commit(
+            &f.params.election_id,
+            &vid,
+            &w.nonce,
+            index,
+            &s_i,
+            &w.keys[i],
+        );
+        assert_eq!(h, pkg.h[i]);
+        let dk = KemDecapsKey::from_seed(&f.seeds[i]);
+        let opened = open_share(&f.params, index, &dk, &pkg).unwrap();
+        assert_eq!(*opened, s_i);
+    }
+    assert_eq!(format!("{w:?}"), "PackageWitness(<redacted>)");
+}

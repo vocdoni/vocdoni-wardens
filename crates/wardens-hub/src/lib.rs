@@ -118,7 +118,7 @@ pub struct AppInner {
     pub registry: Registry,
     pub db: Db,
     pub sessions: Sessions,
-    /// Milestone 1: `NoProofValidator`; a later milestone injects a real one.
+    /// From `HubConfig::validator`, `NoProofValidator` by default.
     pub validator: Arc<dyn BallotValidator>,
     pub dead: Dead,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
@@ -249,12 +249,16 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let db = Db::new(conn, dead.flag.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let addr = listener.local_addr()?;
+    let validator = config
+        .validator
+        .clone()
+        .unwrap_or_else(|| Arc::new(NoProofValidator));
     let app = AppState(Arc::new(AppInner {
         config,
         registry,
         db,
         sessions: Sessions::default(),
-        validator: Arc::new(NoProofValidator),
+        validator,
         dead,
         workers: Mutex::new(HashMap::new()),
         contexts: Mutex::new(HashMap::new()),

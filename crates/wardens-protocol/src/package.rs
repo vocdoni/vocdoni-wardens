@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use wardens_crypto::{
     CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, SharedKey, UserSigningKey, h, h_secret,
-    mask_stream, share,
+    mask_stream, share_with_coeffs,
 };
 use zeroize::Zeroizing;
 
@@ -152,6 +152,21 @@ pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, P
     })
 }
 
+/// Voter-side secrets a ballot validity proof is built from.
+pub struct PackageWitness {
+    pub nonce: [u8; 32],
+    /// Per field, the theta polynomial coefficients; `coeffs[f][0]` is the vote.
+    pub coeffs: Vec<Zeroizing<Vec<Fp>>>,
+    /// `K_i` per warden, in index order.
+    pub keys: Vec<SharedKey>,
+}
+
+impl core::fmt::Debug for PackageWitness {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PackageWitness(<redacted>)")
+    }
+}
+
 /// Voter side (D4 steps 1-4). `votes[f] <= max_value` is enforced client-side only.
 pub fn build_package<R: CryptoRng + ?Sized>(
     keys: &VerifiedKeySet,
@@ -159,6 +174,16 @@ pub fn build_package<R: CryptoRng + ?Sized>(
     votes: &[u64],
     rng: &mut R,
 ) -> Result<Vec<u8>, PackageError> {
+    build_package_with_witness(keys, voter_id, votes, rng).map(|(bytes, _)| bytes)
+}
+
+/// [`build_package`] that also returns the witness, for a voter that attaches a validity proof.
+pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
+    keys: &VerifiedKeySet,
+    voter_id: &VoterId,
+    votes: &[u64],
+    rng: &mut R,
+) -> Result<(Vec<u8>, PackageWitness), PackageError> {
     let params = &keys.params;
     let layout = PackageLayout::new(params);
     let (nu, nf) = (layout.nu, layout.nf);
@@ -175,10 +200,14 @@ pub fn build_package<R: CryptoRng + ?Sized>(
     rng.fill_bytes(&mut nonce);
     // shares[f][i] = P_f(i+1)
     let mut shares: Vec<Zeroizing<Vec<Fp>>> = Vec::with_capacity(nf);
+    let mut coeffs: Vec<Zeroizing<Vec<Fp>>> = Vec::with_capacity(nf);
     for &v in votes {
         let b = Fp::from_canonical(v).ok_or(PackageError::VoteOutOfRange)?;
-        shares.push(share(b, params.theta, params.nu, rng)?);
+        let (c, sh) = share_with_coeffs(b, params.theta, params.nu, rng)?;
+        coeffs.push(c);
+        shares.push(sh);
     }
+    let mut ks: Vec<SharedKey> = Vec::with_capacity(nu);
     let mut e = Writer::with_capacity(nu * nf * 8);
     let mut cts = Writer::with_capacity(nu * CT_LEN);
     let mut hs = Writer::with_capacity(nu * 32);
@@ -202,6 +231,7 @@ pub fn build_package<R: CryptoRng + ?Sized>(
             &s_i,
             &k,
         ));
+        ks.push(k);
     }
     let mut w = Writer::with_capacity(layout.len());
     w.u8(PACKAGE_VERSION)
@@ -211,7 +241,12 @@ pub fn build_package<R: CryptoRng + ?Sized>(
         .raw(&e.finish())
         .raw(&cts.finish())
         .raw(&hs.finish());
-    Ok(w.finish())
+    let witness = PackageWitness {
+        nonce,
+        coeffs,
+        keys: ks,
+    };
+    Ok((w.finish(), witness))
 }
 
 /// Warden side (D4 "Opening"): decapsulate (total), unmask, recompute `h_i` in constant time.

@@ -10,6 +10,9 @@ pub fn eval_poly(coeffs: &[Fp], x: Fp) -> Fp {
     coeffs.iter().rev().fold(Fp::ZERO, |acc, c| acc * x + *c)
 }
 
+/// `(coefficients, shares)` of one sharing.
+pub type CoeffsAndShares = (Zeroizing<Vec<Fp>>, Zeroizing<Vec<Fp>>);
+
 /// Shares `secret` with a uniform polynomial of degree <= theta-1; returns `[P(1), ..., P(nu)]`.
 /// The polynomial coefficients are zeroized on return.
 pub fn share<R: CryptoRng + ?Sized>(
@@ -18,6 +21,17 @@ pub fn share<R: CryptoRng + ?Sized>(
     nu: u8,
     rng: &mut R,
 ) -> Result<Zeroizing<Vec<Fp>>, CryptoError> {
+    share_with_coeffs(secret, theta, nu, rng).map(|(_, shares)| shares)
+}
+
+/// [`share`] that also returns the `theta` polynomial coefficients (`coeffs[0] = secret`),
+/// the witness of a validity proof. Both are secret, so the caller must keep them zeroizing.
+pub fn share_with_coeffs<R: CryptoRng + ?Sized>(
+    secret: Fp,
+    theta: u8,
+    nu: u8,
+    rng: &mut R,
+) -> Result<CoeffsAndShares, CryptoError> {
     if theta == 0 || theta > nu {
         return Err(CryptoError::InvalidThreshold);
     }
@@ -27,7 +41,7 @@ pub fn share<R: CryptoRng + ?Sized>(
         coeffs.push(Fp::random(rng));
     }
     let shares = (1..=nu).map(|i| eval_poly(&coeffs, Fp::from(i))).collect();
-    Ok(Zeroizing::new(shares))
+    Ok((coeffs, Zeroizing::new(shares)))
 }
 
 fn check_indices(xs: &[u8]) -> Result<(), CryptoError> {

@@ -1,9 +1,12 @@
 //! Hub configuration (admin config only; wardens are never self-registered, D2).
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use wardens_crypto::WardenPublicKey;
+use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{DEFAULT_MAX_BATCH, DEFAULT_MAX_QUEUED_BATCHES};
 
 /// One registry entry: a warden identity key and a display name.
@@ -49,7 +52,7 @@ impl Default for HubTimeouts {
 /// Hub configuration. Outside tests it is built with [`HubConfig::with_defaults`] followed by
 /// field assignments, never with a struct literal (the `hooks` field exists only under
 /// `test-hooks`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HubConfig {
     pub listen: SocketAddr,
     pub data_dir: PathBuf,
@@ -57,6 +60,8 @@ pub struct HubConfig {
     pub max_batch: u32,
     pub max_queued_batches: usize,
     pub timeouts: HubTimeouts,
+    /// Ballot validator; `None` is `NoProofValidator`.
+    pub validator: Option<Arc<dyn BallotValidator>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::HubHooks,
     /// Test hook: startup pause after the listener is bound and before persisted elections
@@ -64,6 +69,23 @@ pub struct HubConfig {
     /// which callers build as a struct literal.
     #[cfg(feature = "test-hooks")]
     pub recovery_delay: Option<Duration>,
+}
+
+impl fmt::Debug for HubConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("HubConfig");
+        d.field("listen", &self.listen)
+            .field("data_dir", &self.data_dir)
+            .field("wardens", &self.wardens)
+            .field("max_batch", &self.max_batch)
+            .field("max_queued_batches", &self.max_queued_batches)
+            .field("timeouts", &self.timeouts)
+            .field("validator", &self.validator.as_ref().map(|_| "<validator>"));
+        #[cfg(feature = "test-hooks")]
+        d.field("hooks", &self.hooks)
+            .field("recovery_delay", &self.recovery_delay);
+        d.finish()
+    }
 }
 
 impl HubConfig {
@@ -79,6 +101,7 @@ impl HubConfig {
             max_batch: DEFAULT_MAX_BATCH,
             max_queued_batches: DEFAULT_MAX_QUEUED_BATCHES,
             timeouts: HubTimeouts::default(),
+            validator: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::HubHooks::default(),
             #[cfg(feature = "test-hooks")]

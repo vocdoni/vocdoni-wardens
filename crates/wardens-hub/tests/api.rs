@@ -539,3 +539,51 @@ async fn max_batch_outside_what_wardens_accept_is_refused_at_startup() {
         }
     }
 }
+
+struct RejectProofless;
+
+impl wardens_protocol::validator::BallotValidator for RejectProofless {
+    fn check(
+        &self,
+        _params: &wardens_protocol::params::ElectionParams,
+        _package: &wardens_protocol::package::Package,
+        proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        match proof {
+            Some(_) => Ok(()),
+            None => Err(wardens_protocol::validator::ValidityError::Invalid(
+                "proof required".into(),
+            )),
+        }
+    }
+}
+
+#[tokio::test]
+async fn injected_validator_decides_admission() {
+    let c = Cluster::start("api_validator", 3, |cfg| {
+        cfg.validator = Some(std::sync::Arc::new(RejectProofless));
+    })
+    .await;
+    let mut org = Org::new(40, &ElectionSpec::new(3, 2, 2, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let b = org.ballot(&vks, 0, &[1, 2]);
+    let (s, e) = c
+        .http
+        .post_err(&routes::batches(&org.eid()), &org.batch(vec![b]))
+        .await;
+    assert_eq!((s, e.code), (422, ErrorCode::BatchRejected));
+    assert_eq!(e.batch_errors, vec![(0, AdmissionError::InvalidProof)]);
+    c.kill().await;
+
+    // The default config accepts the same proof-less ballot.
+    let c = Cluster::start("api_validator_default", 3, |_| {}).await;
+    let mut org = Org::new(40, &ElectionSpec::new(3, 2, 2, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let b = org.ballot(&vks, 0, &[1, 2]);
+    let r: BatchCommittedResponse = c
+        .http
+        .post_ok(&routes::batches(&org.eid()), &org.batch(vec![b]))
+        .await;
+    assert_eq!(r.certificate.batch_no, 0);
+    c.kill().await;
+}
