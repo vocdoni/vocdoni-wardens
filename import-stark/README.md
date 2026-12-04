@@ -196,9 +196,11 @@ on the policy, so it is built once per election and cached.
   pair to the next table in a ring and receives one from the previous table. Each published sum
   is then uniformly random among sums that add to zero. Tests show the unmasked sum can be
   recomputed with the ring off and cannot with it on, for every L0 table.
-- Soundness. About 100 bits of conjectured FRI soundness, not 128. A unit test computes it
-  with Plonky3's security module over the real L0 batch (all seven tables, LogUp included) and
-  fails below 100 bits.
+- Soundness. About 100 bits of conjectured FRI soundness, not 128. The proven bound of the same
+  Plonky3 module for these parameters is 50 bits (list decoding), so the 100-bit figure rests on
+  its proximity-gap conjecture. No proof of work is used; raising the query count or adding query
+  grinding is the lever. A unit test computes the conjectured figure with Plonky3's security
+  module over the real L0 batch (all seven tables, LogUp included) and fails below 100 bits.
 - Binding. The policy digest is a public value, so a proof is bound to one election's
   parameters. Everything else public comes from the package.
 - Untrusted input. Proofs above 8 MiB are refused before decoding. Decoding is strict
