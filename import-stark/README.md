@@ -197,7 +197,10 @@ on the policy, so it is built once per election and cached.
   that sum could leak the private values sent on a bus. Every table therefore sends a fresh random
   pair to the next table in a ring and receives one from the previous table. Each published sum
   is then uniformly random among sums that add to zero. Tests show the unmasked sum can be
-  recomputed with the ring off and cannot with it on, for every L0 table.
+  recomputed with the ring off and cannot with it on, for every L0 table. The masks are uniform
+  only while the LogUp combiner `β` lies outside the base field (it does except with probability
+  about 2^-64): the prover replays the transcript and proves again with fresh randomness if it
+  does not, and the verifier rejects such a proof (STATEMENT.md §BLIND).
 - Soundness. About 100 bits of conjectured FRI soundness, not 128. The proven bound of the same
   Plonky3 module for these parameters is 50 bits (list decoding), so the 100-bit figure rests on
   its proximity-gap conjecture. No proof of work is used; raising the query count or adding query
