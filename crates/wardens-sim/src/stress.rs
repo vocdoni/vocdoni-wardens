@@ -70,6 +70,11 @@ pub struct StressArgs {
     pub retry_backoff_ms: u64,
     #[arg(long, default_value_t = 2000)]
     pub max_attempts: u32,
+    /// Submit each batch with one stock `Sequencer::submit_batch` call under
+    /// `RetryPolicy::default()` instead of the loop above. A call that still fails is counted
+    /// as `sdk call failed: <kind>` and the batch goes out again in a new call.
+    #[arg(long)]
+    pub sdk_retry: bool,
     /// Deadline of each phase (ceremony, submission, close to result).
     #[arg(long, default_value_t = 900)]
     pub phase_timeout_secs: u64,
@@ -525,8 +530,29 @@ async fn submit_chunks(
                 let mut backoff = Duration::from_millis(ctx.args.retry_backoff_ms);
                 loop {
                     rec.attempts += 1;
-                    let t = Instant::now();
-                    match seq.submit_batch(&keys, chunk.clone(), once).await {
+                    let mut t = Instant::now();
+                    let res = if ctx.args.sdk_retry {
+                        let policy = RetryPolicy::default();
+                        let mut retried = 0;
+                        let r = seq
+                            .submit_batch_observed(&keys, chunk.clone(), policy, |e, wait| {
+                                ctx.shared.status(status_of(e));
+                                *errs.entry(kind_of(e)).or_default() += 1;
+                                retried += 1;
+                                t = Instant::now() + wait;
+                            })
+                            .await;
+                        rec.attempts += retried;
+                        if let Err(e) = &r {
+                            *errs
+                                .entry(format!("sdk call failed: {}", kind_of(e)))
+                                .or_default() += 1;
+                        }
+                        r
+                    } else {
+                        seq.submit_batch(&keys, chunk.clone(), once).await
+                    };
+                    match res {
                         Ok(resp) => {
                             ctx.shared.status("200 submit".into());
                             rec.attempt_ms = t.elapsed().as_secs_f64() * 1e3;

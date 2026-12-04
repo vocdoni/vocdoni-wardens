@@ -308,8 +308,12 @@ pub fn render(run: &StressRun) -> String {
     let _ = writeln!(s, "| faults | `{}` |", a.faults.join(" "));
     let _ = writeln!(
         s,
-        "| retry backoff / max attempts | {} ms / {} |",
-        a.retry_backoff_ms, a.max_attempts
+        "| retry backoff / max attempts | {} |",
+        if a.sdk_retry {
+            "stock SDK `RetryPolicy::default()` per call".to_string()
+        } else {
+            format!("{} ms / {}", a.retry_backoff_ms, a.max_attempts)
+        }
     );
     let m = &run.machine;
     let _ = writeln!(
@@ -625,7 +629,7 @@ pub fn json(run: &StressRun) -> Value {
             "nf": a.nf, "max_value": a.max_value, "voters": a.voters, "revote": a.revote, "batch": a.batch,
             "submitters": a.submitters, "committee_stride": a.committee_stride, "hub_args": a.hub_args,
             "faults": a.faults, "ack_timeout_secs": a.ack_timeout_secs, "partial_grace_secs": a.partial_grace_secs,
-            "retry_backoff_ms": a.retry_backoff_ms, "max_attempts": a.max_attempts, "seed": a.seed,
+            "retry_backoff_ms": a.retry_backoff_ms, "max_attempts": a.max_attempts, "sdk_retry": a.sdk_retry, "seed": a.seed,
         },
         "machine": {"cpu": run.machine.cpu_model, "cores": run.machine.cores,
                     "load_start": run.machine.loadavg_start, "load_end": run.machine.loadavg_end},
