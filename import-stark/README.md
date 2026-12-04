@@ -134,7 +134,7 @@ batch.
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 
 The vocdoni-wardens crates come in as git dependencies pinned to
-[vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens) commit `de977b6` (SHAKE256 masks and
+[vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens) commit `55e58b5` (SHAKE256 masks and
 commitments, raw-tuple credentials, package version 2). To work on both repos at once, point the
 six entries in the root `Cargo.toml` at a local checkout with `path = "../vocdoni-wardens/crates/…"`.
 
