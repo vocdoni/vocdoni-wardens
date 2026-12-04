@@ -190,13 +190,17 @@ mod tests {
         let pvs = vec![vec![]; 2];
         let cfg = ProverConfig::from_os().unwrap();
         let proof = prove(&cfg, &pd, &batch.airs, &batch.traces, &pvs).unwrap();
-        // The consumer has no fixed column, so its height can change without breaking setup.
+        // A verifier expecting a taller consumer builds its own AIRs and setup for that height.
         let other = [256, 512];
-        let vd = setup(&PublicConfig::new(), &batch.airs, &other).unwrap();
+        let airs = [
+            batch.airs[0].clone(),
+            Table::Consumer(Consumer { height: 512 }),
+        ];
+        let vd = setup(&PublicConfig::new(), &airs, &other).unwrap();
         let res = verify(
             &PublicConfig::new(),
             &vd.common,
-            &batch.airs,
+            &airs,
             &other,
             &proof,
             &pvs,
@@ -206,7 +210,7 @@ mod tests {
 
     #[test]
     fn setup_refuses_bad_heights_and_lengths() {
-        let airs = [Table::Consumer(Consumer)];
+        let airs = [Table::Consumer(Consumer { height: 128 })];
         for heights in [&[64][..], &[192], &[], &[256, 256]] {
             let res = setup(&PublicConfig::new(), &airs, heights);
             assert!(matches!(res, Err(StarkError::Shape)), "{heights:?}");
