@@ -178,7 +178,7 @@ mod tests {
         };
         let f = fixture(nu, theta, mode, 1 << 20, 4, Level::L0, 1);
         let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
-        let st = Statement::new(&f.policy, Some(&vk), None).unwrap();
+        let st = Statement::new(&f.policy, &vk, None).unwrap();
         assert_eq!(st.tables.len(), 7, "the L0 batch has seven tables");
         let hiding = p3_uni_stark::OpeningShape::hiding(NUM_RANDOM_CODEWORDS);
         let (mut constraints, mut batched, mut log_height) = (0, 0, 0);

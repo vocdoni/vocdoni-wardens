@@ -136,7 +136,7 @@ struct Checked {
 
 pub struct ElectionCircuit {
     params: StarkElectionParams,
-    vk: Option<Arc<CspVk>>,
+    vk: Arc<CspVk>,
     cached: Option<Setup>,
 }
 
@@ -145,7 +145,7 @@ impl ElectionCircuit {
     /// statement and its setup.
     pub fn new(params: StarkElectionParams) -> Result<ElectionCircuit, CircuitError> {
         params.validate()?;
-        let vk = Some(Arc::new(CspVk::new(&params.csp_pk)?));
+        let vk = Arc::new(CspVk::new(&params.csp_pk)?);
         let mut c = ElectionCircuit {
             params,
             vk,
@@ -161,14 +161,14 @@ impl ElectionCircuit {
         &self.params
     }
 
-    /// The CSP verification key of the credential tables (L2 and below).
-    pub fn vk(&self) -> Option<&Arc<CspVk>> {
-        self.vk.as_ref()
+    /// The CSP verification key of the credential tables.
+    pub fn vk(&self) -> &Arc<CspVk> {
+        &self.vk
     }
 
     /// Statement and setup from the policy and the ballot's public extras, public config only.
     pub(crate) fn setup(&self, extras: Option<&LevelExtras>) -> Result<Setup, CircuitError> {
-        let statement = Statement::new(&self.params, self.vk.as_ref(), extras)?;
+        let statement = Statement::new(&self.params, &self.vk, extras)?;
         let pd = stark::setup(&PublicConfig::new(), &statement.tables, &statement.heights)?;
         Ok(Setup { statement, pd })
     }
@@ -246,22 +246,16 @@ impl ElectionCircuit {
         if weight > p.max_weight {
             return Err(ProveError::Weight);
         }
-        let mldsa = match &self.vk {
-            Some(vk) => {
-                let digest = credential_digest(&pkg.election_id, &pkg.voter_id, weight);
-                let w = verify_with_witness(vk, &credential_message(&digest), &cred.signature)
-                    .map_err(|e| match e {
-                        MldsaError::Exhausted => ProveError::Exhausted,
-                        e => ProveError::Mldsa(e),
-                    })?;
-                Some(Box::new(w))
-            }
-            None => None,
-        };
-        let extras = (mldsa.as_deref()).and_then(|m| LevelExtras::from_witness(p.level, m, weight));
+        let digest = credential_digest(&pkg.election_id, &pkg.voter_id, weight);
+        let mldsa = verify_with_witness(&self.vk, &credential_message(&digest), &cred.signature)
+            .map_err(|e| match e {
+                MldsaError::Exhausted => ProveError::Exhausted,
+                e => ProveError::Mldsa(e),
+            })?;
+        let extras = LevelExtras::from_witness(p.level, &mldsa, weight);
         Ok(Checked {
             weight,
-            mldsa,
+            mldsa: Some(Box::new(mldsa)),
             extras,
         })
     }
@@ -364,12 +358,7 @@ impl ElectionCircuit {
     /// with `tr` from the trusted CSP key and `M` from the credential digest of the package's
     /// eid and voter_id and the public weight. The STARK proves `w1` from `c = SampleInBall(c_tilde)`.
     fn check_challenge(&self, pkg: &Package, x: &LevelExtras) -> Result<(), VerifyError> {
-        if self.params.level != Level::L2 {
-            return Err(CircuitError::UnsupportedLevel.into());
-        }
-        let (Some(vk), Some(c_tilde), Some(w1), Some(weight)) =
-            (&self.vk, &x.c_tilde, &x.w1, x.weight)
-        else {
+        let (Some(c_tilde), Some(w1), Some(weight)) = (&x.c_tilde, &x.w1, x.weight) else {
             return Err(CircuitError::Extras.into());
         };
         if pkg.election_id != self.params.wardens.election_id {
@@ -377,7 +366,7 @@ impl ElectionCircuit {
         }
         let digest = credential_digest(&pkg.election_id, &pkg.voter_id, weight);
         let mut xof = Sponge::shake256();
-        xof.absorb(&vk.tr);
+        xof.absorb(&self.vk.tr);
         xof.absorb(&[0, 0]);
         xof.absorb(&credential_message(&digest));
         let mut mu = [0u8; 64];
@@ -542,7 +531,7 @@ mod l2_tests {
         // Lanes packed with weight 4, credential for weight 3.
         let (pkg, w) = ballot(0, WEIGHT + 1);
         let cred = l2().f.credential(0, WEIGHT);
-        let m = || mldsa(l2().c.vk().unwrap(), &pkg, WEIGHT, &cred);
+        let m = || mldsa(l2().c.vk(), &pkg, WEIGHT, &cred);
         // Public weight of the credential: the signature checks, TMSS-WPV does not.
         let (proof, x) = forge(&pkg, &w, WEIGHT + 1, m(), WEIGHT);
         let res = full_verify(&pkg, &proof, &x);
@@ -566,7 +555,7 @@ mod l2_tests {
             &pkg,
             &w,
             WEIGHT,
-            mldsa(l2().c.vk().unwrap(), &pkg1, WEIGHT, &cred),
+            mldsa(l2().c.vk(), &pkg1, WEIGHT, &cred),
             WEIGHT,
         );
         let res = full_verify(&pkg, &proof, &x);
@@ -583,7 +572,7 @@ mod l2_tests {
             &pkg,
             &w,
             WEIGHT,
-            mldsa(l2().c.vk().unwrap(), &pkg, WEIGHT, &cred),
+            mldsa(l2().c.vk(), &pkg, WEIGHT, &cred),
             WEIGHT,
         );
         l2().c.verify_statement(&pkg, &proof, Some(&x)).unwrap();
@@ -676,7 +665,7 @@ mod l1_tests {
         let bytes = l1().c.prove(&cfg, &pkg, &w, &cred).unwrap();
         l1().c.verify(&pkg, &bytes).unwrap();
         let (_, extras) = decode_proof(&bytes, extras_len(Level::L1)).unwrap();
-        let vk = l1().c.vk().unwrap();
+        let vk = l1().c.vk();
         let digest = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
         let m = verify_with_witness(vk, &credential_message(&digest), &cred.signature).unwrap();
         assert_eq!(extras, m.c_tilde);
@@ -689,7 +678,7 @@ mod l1_tests {
     fn neg_dig_send_other_weight_l1() {
         let (pkg, w) = ballot(0, WEIGHT + 1);
         let cred = l1().f.credential(0, WEIGHT);
-        let vk = l1().c.vk().unwrap();
+        let vk = l1().c.vk();
         let digest = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT + 1);
         let forged = || {
             let own = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
@@ -793,7 +782,7 @@ mod l0_tests {
     fn neg_dig_send_other_weight_l0() {
         let (pkg, w) = ballot(0, WEIGHT + 1);
         let cred = fx().credential(0, WEIGHT);
-        let vk = l0().vk().unwrap();
+        let vk = l0().vk();
         let own = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT);
         let mut m = verify_with_witness(vk, &credential_message(&own), &cred.signature).unwrap();
         let digest = credential_digest(&pkg.election_id, &pkg.voter_id, WEIGHT + 1);

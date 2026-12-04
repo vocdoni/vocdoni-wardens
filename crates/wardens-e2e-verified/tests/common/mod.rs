@@ -1,6 +1,5 @@
 //! Shared e2e harness: a real hub with a `StarkValidator` and ν warden nodes in this process,
 //! and the election setup in the order of spec F5 (eid, CSP issuance, census, policy).
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::future::Future;
