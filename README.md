@@ -363,6 +363,55 @@ The report gives two warden open times. In in-process mode the first one comes f
 wardens (`WardenHandle::metrics`). The second is always a local `open_share` micro-benchmark on
 1,000 packages, and it is the only one available in processes mode.
 
+### Load testing: `wardens-sim stress`
+
+`wardens-sim stress` starts the hub and N wardens as separate processes and runs K elections in
+parallel on them, each with its own committee (ν of the N wardens), voters, revotes and concurrent
+submitters. Every election goes through the key ceremony, submission, close and tally, and the
+result is checked with `verify_election`. The report gives throughput, per-batch latency
+percentiles, close times, and CPU, memory and database size per process. `--sdk-retry` submits
+through the stock SDK `Sequencer` and its default `RetryPolicy`.
+
+```sh
+target/release/wardens-sim stress --wardens 8 --elections 8 --nu 5 --theta 3 --q 4 --nf 16 \
+  --voters 5000 --revote 0.2 --work-dir ~/.cache/stress/b8 --out b8.md
+```
+
+Measured on one 32-thread machine, every process on the same host, with ballots that carry no
+validity proof:
+
+| Load | Throughput | Batch latency p50 / p99 |
+|---|---|---|
+| 1 election, 5 wardens, batches of 256 | 1,838 ballots/s | 136 ms / under 200 ms |
+| 8 elections in parallel, 8 wardens | 8,508 ballots/s | about 450 ms / 600 ms |
+| 16 elections in parallel | 8,887 ballots/s (the host is saturated) | under 1 s |
+| 4 elections, batches of 16, 32 submitters each | 526 ballots/s | 3.9 s / 3.9 s first attempt to certificate |
+
+Every tally matched, also with a warden or the hub killed (`kill -9` or SIGTERM) during the key
+ceremony, submission or close. A graceful hub restart costs a client using the stock SDK at most a
+few retries (worst batch 4.3 s).
+
+Sizing:
+
+- A warden spends about 120 ms of one core signing each custody ack (SLH-DSA-SHA2-128s), whatever
+  the batch size. One warden acks at most about `cores / 0.12` batches per second across all its
+  elections, so use large batches (256 or more) and give each warden its own machine.
+- Within one election the hub keeps one batch in custody at a time, so one election moves at most
+  about one batch per ack round trip (about 2,000 ballots/s with batches of 256 on separate
+  hosts).
+- A full election queue makes a submission wait in FIFO order (hub flag `--batch-queue-wait-ms`,
+  at most 16 waiters per election) before it gets 503 `Busy` with a randomized `Retry-After`. The SDK's default
+  `RetryPolicy` backs off with jitter and honours it.
+- Run the hub and the wardens with `MALLOC_ARENA_MAX=2`: under constant load glibc's per-thread
+  arenas grow the hub to about 485 MiB, against about 154 MiB with the cap, at the same
+  throughput.
+- One warden down at close adds up to `report_timeout` (30 s) before the hub freezes the
+  exclusion set with θ reports.
+
+Known scaling limits, not addressed yet: the per-batch SLH-DSA ack (a faster ack key or hub-side
+coalescing of small batches would raise it), one SQLite connection per process with fsync under its
+lock (about 94 batches/s for the hub and 41 per warden), and no metrics endpoint.
+
 ## Running the hub and wardens by hand
 
 The hub reads a registry file and each warden reads a trusted list. Both use the same format: one
