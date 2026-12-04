@@ -1,1 +1,519 @@
-//! Policy parameters and digests.
+//! Policy parameters and digests (spec §"Election parameters and binding", F8).
+use csp::CspPublicKey;
+use serde::{Deserialize, Serialize};
+use wardens_protocol::params::{ElectionParams, MAX_NU};
+
+use crate::mode::BallotMode;
+use crate::packing::Packing;
+
+/// derive-key context of `params_digest`.
+pub const PARAMS_DIGEST_CONTEXT: &str = "vocdoni-wardens-stark v1 params";
+/// First byte of the `params_digest` input.
+pub const PARAMS_ENCODING_VERSION: u8 = 0x01;
+/// First field of the policy bytes.
+pub const POLICY_VERSION: u8 = 0x01;
+/// Upper bound on policy bytes, checked before decoding.
+pub const MAX_POLICY_LEN: usize = 8192;
+
+/// Delivery level of the proof (spec §Statement, F8); a verifier accepts only its policy's level.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Level {
+    L0 = 0,
+    L1 = 1,
+    L2 = 2,
+    #[cfg(feature = "dev-no-credential")]
+    DevNoCredential = 0xFE,
+}
+
+impl Level {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(b: u8) -> Result<Level, PolicyError> {
+        match b {
+            0 => Ok(Level::L0),
+            1 => Ok(Level::L1),
+            2 => Ok(Level::L2),
+            #[cfg(feature = "dev-no-credential")]
+            0xFE => Ok(Level::DevNoCredential),
+            _ => Err(PolicyError::Level),
+        }
+    }
+}
+
+/// Why a policy is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PolicyError {
+    #[error("num_fields must be 1..=8")]
+    NumFields,
+    #[error("cost_exponent must be 1..=3")]
+    CostExponent,
+    #[error("max_value must be 1..2^20")]
+    MaxValue,
+    #[error("min_value above max_value")]
+    MinValue,
+    #[error("num_fields · max_value^cost_exponent reaches 2^62")]
+    CostBound,
+    #[error("max_value_sum or min_value_sum reaches 2^62")]
+    SumBound,
+    #[error("max_value_sum must be >= 1 unless cost_from_weight")]
+    MaxValueSum,
+    #[error("weighted and cost_from_weight are exclusive")]
+    WeightedCostFromWeight,
+    #[error("max_weight must be 1..=csp::MAX_WEIGHT")]
+    MaxWeight,
+    #[error("census_size must be 1..=MAX_CENSUS")]
+    CensusSize,
+    #[error("the tally bound needs more than 63 bits per slot")]
+    Packing,
+    #[error("nu must be 1..=16")]
+    Nu,
+    #[error("theta must be 1..=nu")]
+    Theta,
+    #[error("wardens num_fields is not the lane count")]
+    WardensNumFields,
+    #[error("wardens max_value is not the lane maximum")]
+    WardensMaxValue,
+    #[error("stored packing differs from the derived one")]
+    PackingMismatch,
+    #[error("unknown level")]
+    Level,
+    #[error("malformed policy bytes")]
+    Decode,
+}
+
+/// The election policy: wardens params, CSP key, ballot mode, weight bound and level.
+/// `packing` is derived by [`StarkElectionParams::new`] and rechecked by `validate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StarkElectionParams {
+    pub wardens: ElectionParams,
+    pub csp_pk: CspPublicKey,
+    pub mode: BallotMode,
+    pub max_weight: u64,
+    pub level: Level,
+    packing: Packing,
+}
+
+/// Wire mirror of the policy; postcard-encoded.
+#[derive(Serialize, Deserialize)]
+struct PolicyWire {
+    version: u8,
+    level: u8,
+    wardens: Vec<u8>,
+    csp_pk: Vec<u8>,
+    mode: BallotMode,
+    max_weight: u64,
+}
+
+impl StarkElectionParams {
+    pub fn new(
+        wardens: ElectionParams,
+        csp_pk: CspPublicKey,
+        mode: BallotMode,
+        max_weight: u64,
+        level: Level,
+    ) -> Result<Self, PolicyError> {
+        let packing = Packing::derive(&mode, max_weight, wardens.census_size)?;
+        let p = StarkElectionParams {
+            wardens,
+            csp_pk,
+            mode,
+            max_weight,
+            level,
+            packing,
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    pub fn packing(&self) -> Packing {
+        self.packing
+    }
+
+    /// Mode bounds, packing (recomputed and compared), ν/θ and the wardens shape (plan T4).
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        let packing = Packing::derive(&self.mode, self.max_weight, self.wardens.census_size)?;
+        if packing != self.packing {
+            return Err(PolicyError::PackingMismatch);
+        }
+        if self.wardens.nu == 0 || self.wardens.nu > MAX_NU {
+            return Err(PolicyError::Nu);
+        }
+        if self.wardens.theta == 0 || self.wardens.theta > self.wardens.nu {
+            return Err(PolicyError::Theta);
+        }
+        if self.wardens.num_fields != packing.lanes {
+            return Err(PolicyError::WardensNumFields);
+        }
+        let lane_max = packing.lane_max(Packing::slot_max(&self.mode, self.max_weight));
+        if self.wardens.max_value != lane_max {
+            return Err(PolicyError::WardensMaxValue);
+        }
+        Ok(())
+    }
+
+    /// `params_digest = blake3::derive_key(PARAMS_DIGEST_CONTEXT, enc)` (F8).
+    pub fn digest(&self) -> [u8; 32] {
+        blake3::derive_key(PARAMS_DIGEST_CONTEXT, &self.digest_input())
+    }
+
+    /// `enc = 0x01 || level || u32 LE len || wardens.canonical() || csp_pk || n || min_value,
+    /// max_value, max_value_sum, min_value_sum, max_weight (u64 LE) || e || flags || B || k || L`.
+    fn digest_input(&self) -> Vec<u8> {
+        let wardens = self.wardens.canonical();
+        let pk = self.csp_pk.as_bytes();
+        let m = &self.mode;
+        let mut enc = Vec::with_capacity(2 + 4 + wardens.len() + pk.len() + 1 + 40 + 5);
+        enc.push(PARAMS_ENCODING_VERSION);
+        enc.push(self.level.as_u8());
+        enc.extend_from_slice(
+            &u32::try_from(wardens.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        enc.extend_from_slice(&wardens);
+        enc.extend_from_slice(pk);
+        enc.push(m.num_fields);
+        for v in [
+            m.min_value,
+            m.max_value,
+            m.max_value_sum,
+            m.min_value_sum,
+            self.max_weight,
+        ] {
+            enc.extend_from_slice(&v.to_le_bytes());
+        }
+        enc.push(m.cost_exponent);
+        enc.push(
+            u8::from(m.unique_values)
+                | (u8::from(m.cost_from_weight) << 1)
+                | (u8::from(m.weighted) << 2),
+        );
+        enc.extend_from_slice(&[self.packing.bits, self.packing.slots, self.packing.lanes]);
+        enc
+    }
+
+    /// Policy bytes for voters and the WASM prover (postcard of a private mirror).
+    pub fn encode(&self) -> Vec<u8> {
+        let wire = PolicyWire {
+            version: POLICY_VERSION,
+            level: self.level.as_u8(),
+            wardens: self.wardens.canonical(),
+            csp_pk: self.csp_pk.as_bytes().to_vec(),
+            mode: self.mode,
+            max_weight: self.max_weight,
+        };
+        postcard::to_allocvec(&wire).unwrap_or_default()
+    }
+
+    /// Strict inverse of [`StarkElectionParams::encode`]: size cap, no trailing bytes, canonical
+    /// re-encoding, then `new` (derive + validate).
+    pub fn decode(bytes: &[u8]) -> Result<Self, PolicyError> {
+        if bytes.len() > MAX_POLICY_LEN {
+            return Err(PolicyError::Decode);
+        }
+        let (wire, rest): (PolicyWire, &[u8]) =
+            postcard::take_from_bytes(bytes).map_err(|_| PolicyError::Decode)?;
+        if !rest.is_empty() || wire.version != POLICY_VERSION {
+            return Err(PolicyError::Decode);
+        }
+        let level = Level::from_u8(wire.level)?;
+        let wardens =
+            ElectionParams::decode_canonical(&wire.wardens).map_err(|_| PolicyError::Decode)?;
+        let csp_pk = CspPublicKey::from_bytes(&wire.csp_pk).map_err(|_| PolicyError::Decode)?;
+        let p = StarkElectionParams::new(wardens, csp_pk, wire.mode, wire.max_weight, level)?;
+        if p.encode() != bytes {
+            return Err(PolicyError::Decode);
+        }
+        Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use csp::CspSigningKey;
+    use wardens_crypto::UserSigningKey;
+    use wardens_protocol::params::compute_election_id;
+
+    use super::*;
+    use crate::packing::wardens_shape;
+
+    fn mode() -> BallotMode {
+        BallotMode {
+            num_fields: 4,
+            min_value: 0,
+            max_value: 15,
+            unique_values: false,
+            cost_exponent: 2,
+            max_value_sum: 900,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: true,
+        }
+    }
+
+    fn wardens(mode: &BallotMode, max_weight: u64) -> ElectionParams {
+        let organizer_pk = UserSigningKey::from_seed(&[7; 32])
+            .public_key()
+            .as_bytes()
+            .to_vec();
+        let organizer_nonce = [0x42; 32];
+        let (num_fields, max_value) = wardens_shape(mode, max_weight, 1000).unwrap();
+        ElectionParams {
+            version: 1,
+            election_id: compute_election_id(&organizer_pk, &organizer_nonce),
+            organizer_nonce,
+            nu: 5,
+            theta: 3,
+            quorum_q: 3,
+            num_fields,
+            max_value,
+            start: 1_000,
+            end: 2_000,
+            flags: 0,
+            organizer_pk,
+            census_root: [9; 32],
+            census_size: 1000,
+            committee: (1..=5).map(|i| [i; 32]).collect(),
+        }
+    }
+
+    fn policy() -> StarkElectionParams {
+        let m = mode();
+        StarkElectionParams::new(
+            wardens(&m, 100),
+            CspSigningKey::from_seed(&[5; 32]).public_key(),
+            m,
+            100,
+            Level::L0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn validate_rejects_each_rule() {
+        type Edit = fn(&mut StarkElectionParams);
+        let cases: &[(&str, Edit, PolicyError)] = &[
+            ("n = 0", |p| p.mode.num_fields = 0, PolicyError::NumFields),
+            ("n = 9", |p| p.mode.num_fields = 9, PolicyError::NumFields),
+            (
+                "e = 0",
+                |p| p.mode.cost_exponent = 0,
+                PolicyError::CostExponent,
+            ),
+            (
+                "e = 4",
+                |p| p.mode.cost_exponent = 4,
+                PolicyError::CostExponent,
+            ),
+            (
+                "max_value = 0",
+                |p| p.mode.max_value = 0,
+                PolicyError::MaxValue,
+            ),
+            (
+                "max_value = 2^20",
+                |p| p.mode.max_value = 1 << 20,
+                PolicyError::MaxValue,
+            ),
+            (
+                "min > max",
+                |p| p.mode.min_value = 16,
+                PolicyError::MinValue,
+            ),
+            (
+                // n·max^e = 2^62 exactly needs max = 2^20; 5·(2^20−1)^3 is the first value past it.
+                "n · max^e >= 2^62",
+                |p| {
+                    p.mode.num_fields = 5;
+                    p.mode.max_value = (1 << 20) - 1;
+                    p.mode.cost_exponent = 3;
+                },
+                PolicyError::CostBound,
+            ),
+            (
+                "max_value_sum = 2^62",
+                |p| p.mode.max_value_sum = 1 << 62,
+                PolicyError::SumBound,
+            ),
+            (
+                "min_value_sum = 2^62",
+                |p| p.mode.min_value_sum = 1 << 62,
+                PolicyError::SumBound,
+            ),
+            (
+                "max_value_sum = 0",
+                |p| p.mode.max_value_sum = 0,
+                PolicyError::MaxValueSum,
+            ),
+            (
+                "weighted && cost_from_weight",
+                |p| p.mode.cost_from_weight = true,
+                PolicyError::WeightedCostFromWeight,
+            ),
+            (
+                "max_weight = 0",
+                |p| p.max_weight = 0,
+                PolicyError::MaxWeight,
+            ),
+            (
+                "max_weight = 2^32",
+                |p| p.max_weight = 1 << 32,
+                PolicyError::MaxWeight,
+            ),
+            (
+                "census 0",
+                |p| p.wardens.census_size = 0,
+                PolicyError::CensusSize,
+            ),
+            (
+                "k = 0",
+                |p| {
+                    p.mode.max_value = (1 << 20) - 1;
+                    p.max_weight = csp::MAX_WEIGHT;
+                    p.wardens.census_size = 1_000_000;
+                },
+                PolicyError::Packing,
+            ),
+            (
+                "stored packing",
+                |p| p.packing.lanes = 3,
+                PolicyError::PackingMismatch,
+            ),
+            (
+                "wardens num_fields",
+                |p| p.wardens.num_fields = 3,
+                PolicyError::WardensNumFields,
+            ),
+            (
+                "wardens max_value",
+                |p| p.wardens.max_value += 1,
+                PolicyError::WardensMaxValue,
+            ),
+        ];
+        assert_eq!(policy().validate(), Ok(()));
+        let mut largest = mode();
+        (largest.num_fields, largest.max_value, largest.cost_exponent) = (4, (1 << 20) - 1, 3);
+        assert_eq!(largest.validate(1), Ok(()), "4·(2^20−1)^3 < 2^62");
+        for &(name, edit, want) in cases {
+            let mut p = policy();
+            edit(&mut p);
+            // A changed mode changes the derived packing; restore it so the rule under test fires.
+            if want != PolicyError::PackingMismatch
+                && let Ok(pk) = Packing::derive(&p.mode, p.max_weight, p.wardens.census_size)
+            {
+                p.packing = pk;
+            }
+            assert_eq!(p.validate(), Err(want), "{name}");
+        }
+        for (name, edit, want) in [
+            ("nu = 0", (|p| p.wardens.nu = 0) as Edit, PolicyError::Nu),
+            ("nu = 17", |p| p.wardens.nu = 17, PolicyError::Nu),
+            ("theta = 0", |p| p.wardens.theta = 0, PolicyError::Theta),
+            ("theta > nu", |p| p.wardens.theta = 6, PolicyError::Theta),
+        ] {
+            let mut p = policy();
+            edit(&mut p);
+            assert_eq!(p.validate(), Err(want), "{name}");
+        }
+        assert_eq!(Level::from_u8(3), Err(PolicyError::Level));
+        assert_eq!(
+            Level::from_u8(0xFE).is_ok(),
+            cfg!(feature = "dev-no-credential")
+        );
+    }
+
+    /// Pinned once; a change means every deployed prover and verifier disagree.
+    const GOLDEN_DIGEST: &str = "494db36f55c74682356ab1af628db9459a0b2c21075a763ce4decda3711d1553";
+
+    #[test]
+    fn params_digest_golden_vector() {
+        let p = policy();
+        let enc = p.digest_input();
+        let canon = p.wardens.canonical();
+        assert_eq!(enc.len(), 2 + 4 + canon.len() + 1952 + 1 + 40 + 1 + 1 + 3);
+        assert_eq!(enc[..2], [0x01, 0x00]);
+        assert_eq!(enc[2..6], u32::try_from(canon.len()).unwrap().to_le_bytes());
+        assert_eq!(enc[enc.len() - 5..], [2, 0b100, 21, 3, 2]);
+        assert_eq!(hex::encode(p.digest()), GOLDEN_DIGEST);
+    }
+
+    #[test]
+    fn params_digest_changes_with_every_field() {
+        type Edit = fn(&mut StarkElectionParams);
+        let edits: &[Edit] = &[
+            |p| p.level = Level::L1,
+            |p| p.wardens.start += 1,
+            |p| p.wardens.committee[0][0] ^= 1,
+            |p| p.csp_pk = CspSigningKey::from_seed(&[6; 32]).public_key(),
+            |p| p.mode.num_fields += 1,
+            |p| p.mode.min_value += 1,
+            |p| p.mode.max_value += 1,
+            |p| p.mode.max_value_sum += 1,
+            |p| p.mode.min_value_sum += 1,
+            |p| p.max_weight += 1,
+            |p| p.mode.cost_exponent += 1,
+            |p| p.mode.unique_values ^= true,
+            |p| p.mode.cost_from_weight ^= true,
+            |p| p.mode.weighted ^= true,
+            |p| p.packing.bits += 1,
+            |p| p.packing.slots += 1,
+            |p| p.packing.lanes += 1,
+        ];
+        let base = policy().digest();
+        for (i, edit) in edits.iter().enumerate() {
+            let mut p = policy();
+            edit(&mut p);
+            assert_ne!(p.digest(), base, "edit {i}");
+        }
+    }
+
+    #[test]
+    fn policy_bytes_round_trip_strictly() {
+        let p = policy();
+        let bytes = p.encode();
+        assert_eq!(StarkElectionParams::decode(&bytes), Ok(p.clone()));
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(
+            StarkElectionParams::decode(&trailing),
+            Err(PolicyError::Decode)
+        );
+        for cut in [0, 1, bytes.len() / 2, bytes.len() - 1] {
+            assert!(
+                StarkElectionParams::decode(&bytes[..cut]).is_err(),
+                "cut {cut}"
+            );
+        }
+        let mut version = bytes.clone();
+        version[0] = 2;
+        assert_eq!(
+            StarkElectionParams::decode(&version),
+            Err(PolicyError::Decode)
+        );
+        let mut level = bytes.clone();
+        level[1] = 7;
+        assert_eq!(StarkElectionParams::decode(&level), Err(PolicyError::Level));
+        // Every single-byte flip is rejected or decodes to a policy that re-encodes to it.
+        for i in 0..bytes.len() {
+            let mut b = bytes.clone();
+            b[i] ^= 0x80;
+            if let Ok(q) = StarkElectionParams::decode(&b) {
+                assert_eq!(q.encode(), b);
+            }
+        }
+        // An invalid mode is refused after decoding.
+        let mut bad = p;
+        bad.mode.max_value_sum = 0;
+        assert_eq!(
+            StarkElectionParams::decode(&bad.encode()),
+            Err(PolicyError::MaxValueSum)
+        );
+        assert_eq!(
+            StarkElectionParams::decode(&vec![0; MAX_POLICY_LEN + 1]),
+            Err(PolicyError::Decode)
+        );
+    }
+}
