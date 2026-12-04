@@ -334,6 +334,11 @@ pub type Handler = Arc<dyn Fn(&str, &str, &[u8]) -> (u16, Vec<u8>) + Send + Sync
 
 /// Minimal HTTP/1.1 server (one request per connection). Returns its base URL.
 pub async fn serve(handler: Handler) -> String {
+    serve_with(handler, None).await
+}
+
+/// `serve`, adding `Retry-After: <secs>` to every 503 when `retry_after` is set.
+pub async fn serve_with(handler: Handler, retry_after: Option<u64>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -373,8 +378,12 @@ pub async fn serve(handler: Handler) -> String {
                 let method = it.next().unwrap_or("").to_string();
                 let path = it.next().unwrap_or("").to_string();
                 let (status, body) = h(&method, &path, &buf[head_end..head_end + content_len]);
+                let extra = match retry_after {
+                    Some(secs) if status == 503 => format!("retry-after: {secs}\r\n"),
+                    _ => String::new(),
+                };
                 let resp = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\n{extra}connection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;

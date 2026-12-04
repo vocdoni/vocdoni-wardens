@@ -1,7 +1,7 @@
 //! Typed HTTP client: one method per hub route (D9). Bodies are postcard.
 use std::time::Duration;
 
-use reqwest::header::CONTENT_TYPE;
+use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use wardens_protocol::ElectionId;
 use wardens_protocol::VoterId;
 use wardens_protocol::tally::FinalManifest;
@@ -42,10 +42,32 @@ impl HubClient {
         })
     }
 
-    /// Sends `req` and reads the response up to `max` bytes (declared or streamed); a larger
-    /// body is `ResponseTooLarge`, so a hub cannot make the client buffer without bound.
     async fn call(&self, req: reqwest::RequestBuilder, max: usize) -> Result<Vec<u8>, SdkError> {
-        let mut resp = req.send().await.map_err(SdkError::Transport)?;
+        self.call_hinted(req, max).await.0
+    }
+
+    /// Sends `req` and reads the response up to `max` bytes (declared or streamed); a larger
+    /// body is `ResponseTooLarge`, so a hub cannot make the client buffer without bound. Also
+    /// returns the response's `Retry-After`, in seconds (HTTP dates are ignored).
+    async fn call_hinted(
+        &self,
+        req: reqwest::RequestBuilder,
+        max: usize,
+    ) -> (Result<Vec<u8>, SdkError>, Option<Duration>) {
+        let mut resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return (Err(SdkError::Transport(e)), None),
+        };
+        let retry_after = resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
+        (Self::read_body(&mut resp, max).await, retry_after)
+    }
+
+    async fn read_body(resp: &mut reqwest::Response, max: usize) -> Result<Vec<u8>, SdkError> {
         let status = resp.status();
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(SdkError::ResponseTooLarge { limit: max });
@@ -82,9 +104,17 @@ impl HubClient {
     }
 
     async fn post(&self, path: &str, body: Vec<u8>) -> Result<Vec<u8>, SdkError> {
+        self.post_hinted(path, body).await.0
+    }
+
+    async fn post_hinted(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> (Result<Vec<u8>, SdkError>, Option<Duration>) {
         let url = format!("{}{path}", self.base);
         let req = self.http.post(url).header(CONTENT_TYPE, OCTETS).body(body);
-        self.call(req, MAX_BODY_BYTES).await
+        self.call_hinted(req, MAX_BODY_BYTES).await
     }
 
     pub async fn create_election(
@@ -109,6 +139,21 @@ impl HubClient {
         req: &SubmitBatch,
     ) -> Result<BatchCommittedResponse, SdkError> {
         self.submit_raw_inner(&req.election_id, encode(req)?).await
+    }
+
+    /// `submit_batch` plus the hub's `Retry-After`, for the sequencer's backoff.
+    pub(crate) async fn submit_batch_hinted(
+        &self,
+        req: &SubmitBatch,
+    ) -> (Result<BatchCommittedResponse, SdkError>, Option<Duration>) {
+        let body = match encode(req) {
+            Ok(b) => b,
+            Err(e) => return (Err(e.into()), None),
+        };
+        let (r, hint) = self
+            .post_hinted(&routes::batches(&req.election_id), body)
+            .await;
+        (r.and_then(|b| Ok(decode(&b)?)), hint)
     }
 
     /// Posts an arbitrary body to the batch route (AC-E20 oversize and malformed bodies).

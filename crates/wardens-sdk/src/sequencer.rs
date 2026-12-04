@@ -10,11 +10,51 @@ use wardens_protocol::wire::{AdmissionError, BatchCommittedResponse, ErrorCode, 
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
 
-/// Retries `Busy`, `InsufficientCustody` and connection errors, `attempts` tries in total.
+/// Retries retryable hub codes and connection errors, `attempts` tries in total. Retry `n`
+/// waits `backoff * 2^(n-1)` or the hub's `Retry-After` if longer, capped at [`Self::MAX_DELAY`],
+/// plus up to 50 % jitter; one call waits at most [`Self::MAX_TOTAL_WAIT`] in total.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
     pub attempts: u32,
     pub backoff: Duration,
+}
+
+impl RetryPolicy {
+    /// Longest wait before one retry, jitter excluded; also bounds a hub's `Retry-After`.
+    pub const MAX_DELAY: Duration = Duration::from_secs(10);
+    /// Longest total wait across the retries of one call.
+    pub const MAX_TOTAL_WAIT: Duration = Duration::from_secs(60);
+
+    /// Wait before retry `retry` (1-based) after `waited` in total, or `None` once the budget
+    /// is spent. `jitter` is a uniform random `u64`.
+    fn next_wait(
+        &self,
+        retry: u32,
+        retry_after: Option<Duration>,
+        waited: Duration,
+        jitter: u64,
+    ) -> Option<Duration> {
+        let left = Self::MAX_TOTAL_WAIT.checked_sub(waited)?;
+        if left.is_zero() {
+            return None;
+        }
+        let exp = self
+            .backoff
+            .saturating_mul(1u32 << retry.saturating_sub(1).min(31));
+        let base = exp
+            .max(retry_after.unwrap_or_default())
+            .min(Self::MAX_DELAY);
+        let extra = base.mul_f64((jitter % 1001) as f64 / 2000.0);
+        Some((base + extra).min(left))
+    }
+}
+
+/// A random `u64` for retry jitter, from the std per-instance SipHash keys.
+fn jitter() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
 }
 
 pub struct Sequencer {
@@ -42,11 +82,17 @@ impl Sequencer {
             envelopes,
         };
         let mut last = None;
+        let mut waited = Duration::ZERO;
         for attempt in 0..retry.attempts.max(1) {
-            if attempt > 0 {
-                tokio::time::sleep(retry.backoff).await;
+            if let Some((_, hint)) = &last {
+                let Some(d) = retry.next_wait(attempt, *hint, waited, jitter()) else {
+                    break;
+                };
+                tokio::time::sleep(d).await;
+                waited += d;
             }
-            match self.client.submit_batch(&req).await {
+            let (res, hint) = self.client.submit_batch_hinted(&req).await;
+            match res {
                 Ok(resp) => return self.check(keys, &packages, &resp).map(|()| resp),
                 Err(SdkError::Api(e))
                     if e.code == ErrorCode::BatchRejected
@@ -61,11 +107,11 @@ impl Sequencer {
                         None => Err(SdkError::Api(e)),
                     };
                 }
-                Err(e) if e.is_retryable() => last = Some(e),
+                Err(e) if e.is_retryable() => last = Some((e, hint)),
                 Err(e) => return Err(e),
             }
         }
-        Err(last.unwrap_or(SdkError::InvalidInput("no attempts made")))
+        Err(last.map_or(SdkError::InvalidInput("no attempts made"), |(e, _)| e))
     }
 
     fn check(
@@ -102,5 +148,80 @@ impl Sequencer {
         };
         self.check(keys, packages, &resp)?;
         Ok(Some(resp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn policy(backoff: Duration) -> RetryPolicy {
+        RetryPolicy {
+            attempts: 100,
+            backoff,
+        }
+    }
+
+    #[test]
+    fn waits_grow_exponentially_with_bounded_jitter() {
+        let p = policy(100 * MS);
+        for (retry, base) in [(1, 100), (2, 200), (3, 400), (4, 800)] {
+            let lo = p.next_wait(retry, None, Duration::ZERO, 0).unwrap();
+            let hi = p.next_wait(retry, None, Duration::ZERO, 1000).unwrap();
+            assert_eq!(lo, base * MS);
+            assert_eq!(hi, base * MS * 3 / 2);
+            for seed in [1, 7, 499, 12345, u64::MAX] {
+                let d = p.next_wait(retry, None, Duration::ZERO, seed).unwrap();
+                assert!(lo <= d && d <= hi, "retry {retry} seed {seed}: {d:?}");
+            }
+        }
+        // Capped at MAX_DELAY before jitter, also for absurd retry counts.
+        assert_eq!(
+            p.next_wait(60, None, Duration::ZERO, 0),
+            Some(RetryPolicy::MAX_DELAY)
+        );
+    }
+
+    #[test]
+    fn retry_after_raises_the_wait_up_to_the_cap() {
+        let p = policy(10 * MS);
+        let s = Duration::from_secs(1);
+        assert_eq!(p.next_wait(1, Some(s), Duration::ZERO, 0), Some(s));
+        assert!(p.next_wait(1, Some(s), Duration::ZERO, 1000).unwrap() <= s * 3 / 2);
+        assert_eq!(
+            p.next_wait(1, Some(Duration::from_secs(3600)), Duration::ZERO, 0),
+            Some(RetryPolicy::MAX_DELAY)
+        );
+        // A hint shorter than the backoff does not shorten it.
+        assert_eq!(
+            policy(2 * s).next_wait(1, Some(s), Duration::ZERO, 0),
+            Some(2 * s)
+        );
+    }
+
+    #[test]
+    fn total_wait_is_bounded() {
+        let p = policy(Duration::from_secs(1));
+        let mut waited = Duration::ZERO;
+        let mut retry = 1;
+        while let Some(d) = p.next_wait(retry, Some(Duration::from_secs(3600)), waited, u64::MAX) {
+            waited += d;
+            retry += 1;
+        }
+        assert_eq!(waited, RetryPolicy::MAX_TOTAL_WAIT);
+        assert!(retry > 2);
+    }
+
+    #[test]
+    fn jitter_varies() {
+        assert!(
+            (0..8)
+                .map(|_| jitter())
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                > 1
+        );
     }
 }
