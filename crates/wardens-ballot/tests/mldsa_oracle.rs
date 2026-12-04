@@ -18,7 +18,7 @@ use wardens_crypto::signing_message;
 
 const VECTOR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../vocdoni-wardens/crates/csp/tests/vectors/credential_v2.json"
+    "/tests/vectors/csp_credential_v2.json"
 );
 
 /// Grants whatever identity and weight the proof names.
