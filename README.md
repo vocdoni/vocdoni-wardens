@@ -12,8 +12,9 @@ data-availability layer for the election. This repository measures what all of t
 runs end to end. It is a standalone building block: any voting protocol can use it as its
 threshold tallying and data-availability layer.
 
-It is a proof of concept. It runs on localhost without TLS, it has no ballot validity proofs, and it
-assumes honest wardens. Do not use it for a real election.
+It is a proof of concept. It runs on localhost without TLS, it ships no ballot validity proof of
+its own (a [verified election](#verified-mode) plugs one in), and it assumes honest wardens. Do not
+use it for a real election.
 
 ## How it works
 
@@ -174,6 +175,30 @@ sequenceDiagram
    the packages. `verify_certificate_offline` checks the bytes of one batch against its
    certificate.
 
+### Verified mode
+
+An election whose signed params carry `FLAG_VERIFIED` (`ElectionSpec { verified: true, .. }`)
+needs a ballot validity proof on every ballot, checked by an injected `BallotValidator`. This
+repository ships none; a proof system such as the ballot STARK implements the trait. The flag is
+part of the params digest, so the hub cannot drop it. Elections without the flag behave as
+described above.
+
+- The hub refuses to create a verified election unless it has a validator (`InvalidParams`). It
+  rejects a ballot without a proof, or with one over 8 MiB, as `InvalidProof`, and keeps every
+  admitted proof next to its package.
+- The custody offer and every catch-up batch (`GET /batches/{n}`) carry the proofs. Before a
+  warden acks, it checks that it has a validator, that every package parses for this election
+  with a `(voter_id, nonce)` unique in the batch, and that every proof verifies. Otherwise it
+  stores nothing and answers the offer with `BatchRejected` and the reason instead of an ack.
+  Catch-up applies the same checks before it stores a batch. A warden started without a validator
+  (the `warden` binary has no option for one) therefore never acks a verified batch.
+- A package is excluded only when at least ν − θ + 1 distinct wardens report it, so fewer than θ
+  could open it. With θ < ν one lying warden cannot exclude an honest ballot: the wardens that
+  reported a counted package abstain, and the tally comes from the others. `verify_election`
+  recomputes the set with the same rule.
+- Batches are capped by bytes, not by count; see [Limits](#limits). `Sequencer::submit_batches`
+  splits a verified batch to fit.
+
 ### Election states
 
 ```mermaid
@@ -257,13 +282,14 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match. A certificate binds a batch to its position, but before that position is committed an honest warden also acks a replacement batch offered for it. So the hub alone can collect valid certificates for two different batches at the same uncommitted position and show either one to outsiders |
 | Get a second partial sum from a warden | A warden binds to the first manifest and exclusion set it sees. A different one gets `ConflictingTallyInput`, and the warden publishes nothing more for that election |
 | Publish a tally that the partial sums do not give, or an exclusion set that the signed reports do not give, without `verify_election` failing | The verifier recomputes both from the signed messages |
+| In a verified election, get an altered package, or one without a valid ballot proof, acked or stored by a warden | Every warden checks every package's proof with its own validator before it acks a batch, and before it stores a batch during catch-up. The proof binds `e` and the package digest |
 
 | A misbehaving hub can | Effect |
 |---|---|
 | Stop or stall the election | No result. The hub is trusted for liveness |
 | Refuse or delay ballots | Censorship |
 | Decide who is eligible and add packages under any voter id | Wardens and verifiers never see voter signatures. A forged later package replaces a voter's real one |
-| Alter an honest package before it is committed | `h_i` binds only `K_i`, so a warden opens a changed `e_i` to its share shifted by the change and counts the ballot. The forgery can be a function of the honest ballot (its vote plus a delta, without knowing the vote). The warden open does not detect it; a change that is not on one polynomial across the wardens shows only as inconsistent partial sums when more than θ wardens answer. Detection needs the ballot proof kept and audited against the logged package, or the voter's receipt digest; both are future work |
+| Alter an honest package before it is committed, in an election without the verified flag | `h_i` binds only `K_i`, so a warden opens a changed `e_i` to its share shifted by the change and counts the ballot. The forgery can be a function of the honest ballot (its vote plus a delta, without knowing the vote). The warden open does not detect it; a change that is not on one polynomial across the wardens shows only as inconsistent partial sums when more than θ wardens answer. [Verified mode](#verified-mode) closes this |
 | Choose which batches enter the log, and which reports make the freeze | It shapes the counted set |
 | Shrink the counted set to one ballot | The tally then equals that ballot. Wardens accept the exclusion set the hub sends; `verify_election` catches a false one only afterwards |
 
@@ -464,6 +490,10 @@ in one transaction that logs its start and end. It needs free disk of about twic
 (the file also ends about twice its size), so back up `warden.db` first. The migration cannot be
 undone: an older warden binary starts on a migrated database but fails every offer and open.
 
+This release changes the custody offer and `GET /batches/{n}` (both carry proofs), so upgrade the
+hub and every warden together. The hub migrates `hub.db` to schema version 2 at startup by adding
+one empty table.
+
 Never upgrade a warden while an election it serves is live. Packages are stored as received, and a
 release with a new package version cannot open the old ones: after the upgrade the warden reports
 every stored package of the old version as `bad_transport`, which excludes those ballots.
@@ -555,15 +585,16 @@ trusting eligibility, because wardens do not re-check voter signatures or the ce
 [What the hub can and cannot do](#what-the-hub-can-and-cannot-do) spells this out.
 
 Voters may misbehave in two ways only: by sending a bad KEM ciphertext, which gets the package
-excluded, or by copying other packages. Value range and polynomial degree are not enforced, because
-there is no ballot proof. `BallotValidator` is a no-proof interface in this milestone.
+excluded, or by copying other packages. Value range and polynomial degree are not enforced unless
+the election is [verified](#verified-mode) and its validator proves them; the default
+`NoProofValidator` checks nothing.
 
-That gap has a price. One census member with a modified client can put its shares on a
-polynomial of degree θ or more, or give unrelated shares to different wardens, and every warden
-still opens the package as valid. With more than θ partial sums the consistency check then fails
-and the election ends `Failed(Inconsistent)` with no tally. With exactly θ partial sums the hub
-publishes a wrong tally marked `Unchecked`, and its value depends on which θ wardens answered. The
-same client can also share a value above `max_value` on a correct polynomial: the partial sums
+Without such a proof that gap has a price. One census member with a modified client can put its
+shares on a polynomial of degree θ or more, or give unrelated shares to different wardens, and every
+warden still opens the package as valid. With more than θ partial sums the consistency check then
+fails and the election ends `Failed(Inconsistent)` with no tally. With exactly θ partial sums the
+hub publishes a wrong tally marked `Unchecked`, and its value depends on which θ wardens answered.
+The same client can also share a value above `max_value` on a correct polynomial: the partial sums
 stay consistent and the tally moves by that amount. `verify_election` rejects a field tally above
 `max_value` times a bound on the counted ballots (the smaller of `census_size` and the number of
 logged packages), which catches a large out-of-range value but not a small one.
@@ -633,6 +664,15 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   at q = 16. A warden accepts at most 1 GiB, which is about 33,500 batches at q = 4 and 8,400 at
   q = 16. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.
   Paginated catch-up is future work.
+- Verified elections: a ballot proof takes at most 8 MiB, and a batch's packages and proofs at
+  most 48 MiB with framing (`MAX_VERIFIED_BATCH_BYTES`); the hub refuses a larger batch with
+  `BatchTooLarge` before admission. So a custody offer stays under the 65 MiB WebSocket limit and
+  each catch-up batch response, certificate included, under the warden's 64 MiB response limit.
+  Catch-up fetches one batch per request; only the log itself is fetched whole (above).
+- Verified elections need ν − θ + 1 reports to exclude a package. When the freeze settles for
+  fewer reports at `report_timeout`, a package every warden fails to open can stay counted; the
+  wardens that cannot open it abstain, and with fewer than θ sums left the election ends
+  `Failed(TallyTimeout)`.
 - A warden session queues at most 64 pushes. A warden that falls further behind is disconnected,
   then reconnects and catches up.
 - The hub checks the 16 KiB size limit of the `SessionAuth` frame only after it has received it,
@@ -654,7 +694,7 @@ top of them has to add what this proof of concept leaves out:
 
 | This repository | What a production protocol adds |
 |---|---|
-| `BallotValidator` with no proof | A ballot validity proof (each value in range, sharing degree < θ, masks and commitments consistent), for example a STARK |
+| `BallotValidator` trait, verified mode with no proof system in this repository | A ballot validity proof (each value in range, sharing degree < θ, masks and commitments consistent), for example a STARK |
 | Exclusion set from honest warden reports | Complaint proofs, so a warden must prove a package is bad before it is excluded |
 | Raw partial sums, public `voter_id` | Zero-blinding of partial sums, required once voter identity is hidden |
 | Hub batch log and `log_head` | Anchoring the log head somewhere the voters trust, such as a blockchain |
