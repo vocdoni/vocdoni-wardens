@@ -223,7 +223,7 @@ on the policy, so it is built once per election and cached.
   batch combination. It is the default for its security margin: slightly higher conjectured
   security and a proven bound about 9 bits higher than P8, plus a third smaller proof (about
   1.5 MB instead of 2.2 MB). It costs about 1.6 times the prove time and about twice the WASM
-  memory (about 1 GB from 6 wardens up). P8 (cargo feature `fri-p8`: blow-up 8, 34 queries, no
+  memory (about 1 GB from 12 wardens up). P8 (cargo feature `fri-p8`: blow-up 8, 34 queries, no
   proof of work) still meets the 100-bit conjectured target and suits low-end phones where
   browser speed or memory matters more. Prover and verifier must be built with the same profile;
   a proof from the other one is rejected by its version byte. Neither reaches 128 bits.
@@ -256,21 +256,26 @@ shape below is inside both.
 
 | Profile | ν / θ | Native prove cold / warm | WASM prove cold / warm | WASM memory | Verify (hub) | Proof |
 |---|---|---|---|---|---|---|
-| P8 | 5 / 3 | 0.59 s / 0.58 s | 1.34 s / 1.20 s | 419 MB | 11 ms | 2.19 MB |
-| P8 | 6 / 4 | 0.96 s / 0.94 s | 2.14 s / 1.94 s | 536 MB | 11 ms | 2.22 MB |
-| P8 | 8 / 5 | 0.96 s / 0.93 s | 2.15 s / 1.94 s | 536 MB | 11 ms | 2.22 MB |
-| P8 | 16 / 9 | 0.96 s / 0.94 s | 2.15 s / 1.94 s | 536 MB | 11 ms | 2.22 MB |
-| P16 | 5 / 3 | 0.97 s / 0.94 s | 2.17 s / 1.92 s | 789 MB | 10 ms | 1.51 MB |
-| P16 | 6 / 4 | 1.57 s / 1.56 s | 3.53 s / 3.19 s | 1169 MB | 10 ms | 1.52 MB |
-| P16 | 8 / 5 | 1.56 s / 1.53 s | 3.50 s / 3.15 s | 1022 MB | 10 ms | 1.52 MB |
-| P16 | 16 / 9 | 1.56 s / 1.55 s | 3.51 s / 3.15 s | 1023 MB | 10 ms | 1.53 MB |
+| P8 | 5 / 3 | 0.60 s / 0.59 s | 1.36 s / 1.20 s | 419 MB | 12 ms | 2.20 MB |
+| P8 | 6 / 4 | 0.61 s / 0.59 s | 1.35 s / 1.20 s | 345 MB | 11 ms | 2.20 MB |
+| P8 | 8 / 5 | 0.60 s / 0.59 s | 1.35 s / 1.20 s | 419 MB | 12 ms | 2.20 MB |
+| P8 | 11 / 6 | 0.61 s / 0.59 s | 1.36 s / 1.20 s | 345 MB | 11 ms | 2.20 MB |
+| P8 | 12 / 7 | 0.99 s / 0.97 s | 2.16 s / 1.95 s | 536 MB | 11 ms | 2.22 MB |
+| P8 | 16 / 9 | 1.00 s / 0.97 s | 2.19 s / 1.98 s | 536 MB | 12 ms | 2.22 MB |
+| P16 | 5 / 3 | 0.98 s / 0.95 s | 2.17 s / 1.93 s | 643 MB | 10 ms | 1.51 MB |
+| P16 | 6 / 4 | 0.97 s / 0.95 s | 2.18 s / 1.93 s | 789 MB | 10 ms | 1.51 MB |
+| P16 | 8 / 5 | 0.98 s / 0.95 s | 2.18 s / 1.93 s | 789 MB | 10 ms | 1.51 MB |
+| P16 | 11 / 6 | 0.97 s / 0.95 s | 2.17 s / 1.94 s | 644 MB | 10 ms | 1.51 MB |
+| P16 | 12 / 7 | 1.59 s / 1.55 s | 3.52 s / 3.17 s | 1022 MB | 10 ms | 1.53 MB |
+| P16 | 16 / 9 | 1.58 s / 1.55 s | 3.55 s / 3.17 s | 1169 MB | 10 ms | 1.53 MB |
 
-Verification also builds the per-election state once: 14 ms (P8) or 17 ms (P16). Proof sizes
-vary by a few kilobytes between runs because of the hiding randomness.
+Verification also builds the per-election state once: 13 to 14 ms (P8) or 16 to 20 ms (P16).
+Proof sizes vary by a few kilobytes between runs because of the hiding randomness; the WASM
+memory varies by up to about 150 MB within a band.
 
-The step from ν = 5 to ν = 6 is the Keccak table: it holds `10 + 2ν` permutations of 24 rows, so
-it is 512 rows up to ν = 5 and 1024 rows from ν = 6 to ν = 16. Within each band the cost is flat,
-and ν = 16 costs the same as ν = 6.
+The step from ν = 11 to ν = 12 is the Keccak table: it holds `10 + ν` permutations of 24 rows,
+so it is 512 rows up to ν = 11 and 1024 rows from ν = 12 to ν = 16. Within each band the cost is
+flat, and ν = 16 costs the same as ν = 12.
 
 The end-to-end test (`crates/e2e/tests/full.rs`) uses 5 wardens, threshold 3, 8 fields and 24
 voters: CSP issuance, a real hub and five warden nodes in one process, two revotes, and four
