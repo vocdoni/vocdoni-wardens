@@ -40,7 +40,7 @@ pub struct VerifiedOutcome {
 /// D7.7, pure:
 /// 1. key set (D5.5) -> genesis; 2. census against `census_root`; 3. log chain from genesis to
 ///    `manifest_head` and `batch_count`; 4. at least θ distinct valid frozen reports, and `X` =
-///    their union; 5. every partial and abstain verifies over `(manifest_head,
+///    the digests named by `exclusion_min_reports` of them (their union unless verified); 5. every partial and abstain verifies over `(manifest_head,
 ///    exclusion_digest)`; 6. the tally recomputed from the partials equals the published result
 ///    and no field exceeds `max_value` times the counted-set bound (or, for
 ///    `Failed(Inconsistent)`, the partials really are inconsistent and no result exists).
@@ -97,8 +97,13 @@ pub fn verify_election_data(
     if set.election_id != *eid || set.manifest_head != manifest_head {
         return Err(VerifyError::ManifestHeadMismatch);
     }
-    let union = ExclusionSet::from_reports(*eid, manifest_head, &data.exclusions.frozen_reports);
-    if union != *set {
+    let recomputed = ExclusionSet::from_reports_min(
+        *eid,
+        manifest_head,
+        &data.exclusions.frozen_reports,
+        params.exclusion_min_reports(),
+    );
+    if recomputed != *set {
         return Err(VerifyError::ExclusionNotUnion);
     }
 

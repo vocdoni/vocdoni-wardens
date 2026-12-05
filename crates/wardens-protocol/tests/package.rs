@@ -338,3 +338,47 @@ fn witness_build_is_byte_identical_and_reproduces_the_package() {
     }
     assert_eq!(format!("{w:?}"), "PackageWitness(<redacted>)");
 }
+
+/// Accepts a proof iff it is the package's first `e` byte repeated, so altering `e` breaks it.
+struct FirstEByte;
+
+impl wardens_protocol::validator::BallotValidator for FirstEByte {
+    fn check(
+        &self,
+        _params: &wardens_protocol::params::ElectionParams,
+        package: &wardens_protocol::package::Package,
+        proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        let want = [package.e[0].to_le_bytes()[0]; 4];
+        (proof == Some(&want[..])).then_some(()).ok_or(
+            wardens_protocol::validator::ValidityError::Invalid("x".into()),
+        )
+    }
+}
+
+#[test]
+fn verified_batch_check_fails_closed() {
+    use wardens_protocol::validator::check_verified_batch;
+    let mut f = fixture(3, 2, 2, 1, 2, 77);
+    let vid = voter_id(f.voters[0].public_key().as_bytes());
+    let pkgs: Vec<Vec<u8>> = (0..2)
+        .map(|_| build_package(&f.verified, &vid, &[1], &mut f.rng).unwrap())
+        .collect();
+    let proof = |p: &[u8]| vec![p[HEADER_LEN]; 4];
+    let proofs: Vec<Vec<u8>> = pkgs.iter().map(|p| proof(p)).collect();
+    let v: &dyn wardens_protocol::validator::BallotValidator = &FirstEByte;
+    let check = |pk: &[Vec<u8>], pr: &[Vec<u8>], v| check_verified_batch(&f.params, v, pk, pr);
+    check(&pkgs, &proofs, Some(v)).unwrap();
+    // No validator, a missing proof, a wrong proof, an altered e, a repeated package.
+    assert!(check(&pkgs, &proofs, None).is_err());
+    assert!(check(&pkgs, &proofs[..1], Some(v)).is_err());
+    let mut wrong = proofs.clone();
+    wrong[1][0] ^= 1;
+    assert!(check(&pkgs, &wrong, Some(v)).is_err());
+    let mut altered = pkgs.clone();
+    altered[0][HEADER_LEN] ^= 1;
+    assert!(check(&altered, &proofs, Some(v)).is_err());
+    let twice = vec![pkgs[0].clone(), pkgs[0].clone()];
+    let twice_proofs = vec![proofs[0].clone(), proofs[0].clone()];
+    assert!(check(&twice, &twice_proofs, Some(v)).is_err());
+}

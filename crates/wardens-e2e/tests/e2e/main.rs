@@ -20,3 +20,4 @@ mod sdk_refusal;
 mod secrets;
 mod session;
 mod sitout;
+mod verified;

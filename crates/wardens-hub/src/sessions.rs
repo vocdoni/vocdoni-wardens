@@ -531,6 +531,7 @@ mod tests {
                 prev_head: [2; 32],
                 d_b: [4; 32],
                 packages: vec![vec![5; 300], vec![6; 70_000]],
+                proofs: vec![vec![7; 40]],
             },
         ];
         for msg in msgs {

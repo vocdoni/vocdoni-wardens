@@ -363,6 +363,7 @@ async fn ceremony(
         start: now.saturating_sub(10),
         end: now + 24 * 3600,
         allow_theta_one: false,
+        verified: false,
         committee: Some(
             committee
                 .iter()

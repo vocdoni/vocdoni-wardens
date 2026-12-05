@@ -17,7 +17,10 @@ pub const MAX_CENSUS: u32 = 1_000_000;
 /// the stores' signed 64-bit columns and cannot defer the 24 h destruction fallback forever.
 pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
 pub const FLAG_ALLOW_THETA_ONE: u8 = 0x01;
-const KNOWN_FLAGS: u8 = FLAG_ALLOW_THETA_ONE;
+/// Verified mode: the hub and every warden refuse a package without a valid ballot proof, and an
+/// exclusion needs `nu - theta + 1` reports (README "Verified mode").
+pub const FLAG_VERIFIED: u8 = 0x02;
+const KNOWN_FLAGS: u8 = FLAG_ALLOW_THETA_ONE | FLAG_VERIFIED;
 
 /// `ElectionParams` (D2). Signed by the organizer as `canonical(params)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +193,20 @@ impl ElectionParams {
 
     pub fn allow_theta_one(&self) -> bool {
         self.flags & FLAG_ALLOW_THETA_ONE != 0
+    }
+
+    pub fn verified(&self) -> bool {
+        self.flags & FLAG_VERIFIED != 0
+    }
+
+    /// Distinct reports that exclude a package: any one, or in verified mode enough that fewer
+    /// than theta wardens could open it, so one lying warden cannot exclude an honest ballot.
+    pub fn exclusion_min_reports(&self) -> usize {
+        if self.verified() {
+            usize::from(self.nu.saturating_sub(self.theta)) + 1
+        } else {
+            1
+        }
     }
 
     /// 1-based committee index of `id`.

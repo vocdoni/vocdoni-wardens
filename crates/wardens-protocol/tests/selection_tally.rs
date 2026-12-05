@@ -196,3 +196,30 @@ fn signed_tally_messages_and_exclusion_set() {
         Err(TallyError::MismatchedInputs)
     );
 }
+
+#[test]
+fn exclusion_threshold_counts_distinct_reporters() {
+    let report = |index: u8, bad: Vec<[u8; 32]>| ExclusionReport {
+        election_id: [1; 32],
+        index,
+        manifest_head: [2; 32],
+        bad,
+        sig: vec![],
+    };
+    // d7 by 1 and 2, d8 by 1, 2 and 3, d9 by warden 1 twice (counts once).
+    let reports = [
+        report(1, vec![[7; 32], [8; 32], [9; 32]]),
+        report(2, vec![[7; 32], [8; 32]]),
+        report(3, vec![[8; 32]]),
+        report(1, vec![[9; 32]]),
+    ];
+    let at = |n| ExclusionSet::from_reports_min([1; 32], [2; 32], &reports, n).excluded;
+    assert_eq!(at(1), vec![[7; 32], [8; 32], [9; 32]]);
+    assert_eq!(at(2), vec![[7; 32], [8; 32]]);
+    assert_eq!(at(3), vec![[8; 32]]);
+    assert!(at(4).is_empty());
+    assert_eq!(
+        ExclusionSet::from_reports([1; 32], [2; 32], &reports),
+        ExclusionSet::from_reports_min([1; 32], [2; 32], &reports, 1)
+    );
+}

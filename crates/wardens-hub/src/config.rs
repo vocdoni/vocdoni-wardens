@@ -71,7 +71,7 @@ pub struct HubConfig {
     /// (default 16). Each waiter holds its request body.
     pub max_batch_waiters: usize,
     pub timeouts: HubTimeouts,
-    /// Ballot validator; `None` is `NoProofValidator`.
+    /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
     pub validator: Option<Arc<dyn BallotValidator>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::HubHooks,
@@ -80,6 +80,10 @@ pub struct HubConfig {
     /// which callers build as a struct literal.
     #[cfg(feature = "test-hooks")]
     pub recovery_delay: Option<Duration>,
+    /// Test hook: a dishonest hub that flips one bit of the first package's `e` in every
+    /// custody offer (after admission, with `D_b` recomputed). Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub alter_offered_e: bool,
 }
 
 impl fmt::Debug for HubConfig {
@@ -96,7 +100,8 @@ impl fmt::Debug for HubConfig {
             .field("validator", &self.validator.as_ref().map(|_| "<validator>"));
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
-            .field("recovery_delay", &self.recovery_delay);
+            .field("recovery_delay", &self.recovery_delay)
+            .field("alter_offered_e", &self.alter_offered_e);
         d.finish()
     }
 }
@@ -121,6 +126,8 @@ impl HubConfig {
             hooks: crate::hooks::HubHooks::default(),
             #[cfg(feature = "test-hooks")]
             recovery_delay: None,
+            #[cfg(feature = "test-hooks")]
+            alter_offered_e: false,
         }
     }
 

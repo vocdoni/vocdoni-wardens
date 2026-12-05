@@ -397,18 +397,31 @@ impl Worker {
             )));
             return Ok(());
         };
+        #[cfg(feature = "test-hooks")]
+        if self.app.config.alter_offered_e
+            && let (Some(p), Some(d)) = (batch.packages.first_mut(), batch.digests.first_mut())
+            && let Some(b) = p.get_mut(wardens_protocol::package::HEADER_LEN)
+        {
+            *b ^= 1;
+            *d = wardens_protocol::package::pkg_digest(p);
+        }
         let d_b = batch_digest(&self.eid, &batch.digests);
-        // The offer owns the packages while it is encoded; they move back without a copy.
+        // The offer owns the packages and proofs while it is encoded; they move back unchanged.
         let offer = HubToWarden::CustodyOffer {
             election_id: self.eid,
             batch_no: n,
             prev_head,
             d_b,
             packages: std::mem::take(&mut batch.packages),
+            proofs: std::mem::take(&mut batch.proofs),
         };
         self.push_committee(&offer);
-        if let HubToWarden::CustodyOffer { packages, .. } = offer {
+        if let HubToWarden::CustodyOffer {
+            packages, proofs, ..
+        } = offer
+        {
             batch.packages = packages;
+            batch.proofs = proofs;
         }
         self.inflight = Some(InFlight {
             batch_no: n,
@@ -664,11 +677,12 @@ impl Worker {
     /// `Closing -> Tallying`: freeze `X`, push the stored `ExclusionSet`.
     async fn do_freeze(&mut self) -> Step {
         let (eid, now) = (self.eid, now_ms());
+        let min_reports = self.params.exclusion_min_reports();
         let r = self
             .app
             .db
             .write(move |c| {
-                store::freeze_exclusion_set(c, &eid, now)?;
+                store::freeze_exclusion_set(c, &eid, now, min_reports)?;
                 store::stored_exclusion_set(c, &eid)?.ok_or(HubStoreError::NotFound)
             })
             .await;
@@ -970,6 +984,7 @@ impl Worker {
                             prev_head: inf.prev_head,
                             d_b: inf.d_b,
                             packages: inf.batch.packages.clone(),
+                            proofs: inf.batch.proofs.clone(),
                         },
                     );
                 }

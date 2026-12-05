@@ -61,7 +61,7 @@ fn params_bounds_are_enforced() {
     check(&|p| p.quorum_q = 4, ParamsError::Quorum);
     check(&|p| p.num_fields = 0, ParamsError::NumFields);
     check(&|p| p.num_fields = 17, ParamsError::NumFields);
-    check(&|p| p.flags = 0x02, ParamsError::Flags);
+    check(&|p| p.flags = 0x04, ParamsError::Flags);
     check(&|p| p.max_value = 0, ParamsError::MaxValue);
     check(&|p| p.census_size = 0, ParamsError::CensusSize);
     check(&|p| p.max_value = u64::MAX / 2, ParamsError::TallyOverflow);
@@ -180,4 +180,18 @@ fn warden_list_parses_and_rejects_bad_lines() {
     assert!(parse_warden_list(&format!("+{} x", &hex[1..])).is_err());
     let t = TrustedWardens::from_public_keys(list.into_iter().map(|(k, _)| k)).unwrap();
     assert!(t.contains(&warden_id(&pk)));
+}
+
+#[test]
+fn verified_flag_is_known_signed_and_sets_the_exclusion_threshold() {
+    let f = fixture(5, 3, 4, 1, 2, 4);
+    assert!(!f.params.verified());
+    assert_eq!(f.params.exclusion_min_reports(), 1);
+    let mut v = f.params.clone();
+    v.flags |= wardens_protocol::params::FLAG_VERIFIED;
+    v.validate(&f.trusted, None).unwrap();
+    assert!(v.verified());
+    assert_eq!(v.exclusion_min_reports(), 3);
+    // The flag is part of the signed params, so it changes the params digest.
+    assert_ne!(v.digest(), f.params.digest());
 }

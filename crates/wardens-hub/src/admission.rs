@@ -8,7 +8,7 @@ use wardens_protocol::package::{BallotEnvelope, parse_package, pkg_digest};
 use wardens_protocol::params::{ElectionParams, voter_id};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::validator::BallotValidator;
-use wardens_protocol::wire::AdmissionError;
+use wardens_protocol::wire::{AdmissionError, MAX_PROOF_BYTES};
 use wardens_protocol::{Digest, VoterId};
 
 /// Upper bound on admission worker threads, and the smallest envelope count worth a thread.
@@ -44,13 +44,17 @@ pub struct AdmittedBatch {
     pub digests: Vec<Digest>,
     pub voter_ids: Vec<VoterId>,
     pub nonces: Vec<[u8; 32]>,
+    /// Verified elections: each package's validity proof, forwarded to the wardens and stored
+    /// with the batch. Empty otherwise.
+    pub proofs: Vec<Vec<u8>>,
 }
 
 /// D6.2 per-envelope checks in this order: parse (Length/Version/Decode -> Malformed,
 /// WrongElection -> WrongElection), voter_id == H(voter_pk) (else VoterIdMismatch; a voter_pk of
 /// the wrong length is BadVoterSignature), census -> NotInCensus, voter_sig -> BadVoterSignature,
 /// validator -> InvalidProof, in-batch duplicate pkgDigest -> DuplicatePackage, in-batch
-/// duplicate (voter_id, nonce) -> ReusedNonce. CPU-bound: callers run it in `spawn_blocking`.
+/// duplicate (voter_id, nonce) -> ReusedNonce. In a verified election a missing proof or one over
+/// `MAX_PROOF_BYTES` is InvalidProof. CPU-bound: callers run it in `spawn_blocking`.
 /// Every envelope is checked; each failing one is reported once, with its first error.
 pub fn admit(
     params: &ElectionParams,
@@ -77,6 +81,7 @@ pub fn admit_owned(
         digests: Vec::with_capacity(envelopes.len()),
         voter_ids: Vec::with_capacity(envelopes.len()),
         nonces: Vec::with_capacity(envelopes.len()),
+        proofs: Vec::new(),
     };
     let mut seen_digests = HashSet::new();
     let mut seen_nonces = HashSet::new();
@@ -90,6 +95,9 @@ pub fn admit_owned(
                 } else if !seen_nonces.insert((vid, nonce)) {
                     errors.push((pos, AdmissionError::ReusedNonce));
                 } else {
+                    if params.verified() {
+                        batch.proofs.push(env.validity_proof.unwrap_or_default());
+                    }
                     batch.packages.push(env.package);
                     batch.digests.push(digest);
                     batch.voter_ids.push(vid);
@@ -205,6 +213,14 @@ fn check_one(
         UserPublicKey::from_bytes(&env.voter_pk).map_err(|_| AdmissionError::BadVoterSignature)?;
     pk.verify(st::BALLOT, &digest, &env.voter_sig)
         .map_err(|_| AdmissionError::BadVoterSignature)?;
+    if params.verified()
+        && env
+            .validity_proof
+            .as_ref()
+            .is_none_or(|p| p.len() > MAX_PROOF_BYTES)
+    {
+        return Err(AdmissionError::InvalidProof);
+    }
     validator
         .check(params, &package, env.validity_proof.as_deref())
         .map_err(|_| AdmissionError::InvalidProof)?;

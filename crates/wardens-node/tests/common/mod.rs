@@ -316,6 +316,7 @@ impl Harness {
             prev_head: prev,
             d_b: batch_digest(&self.e.eid(), &package_digests(packages)),
             packages: packages.to_vec(),
+            proofs: vec![],
         }
     }
 

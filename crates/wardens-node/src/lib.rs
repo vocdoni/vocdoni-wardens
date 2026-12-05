@@ -40,6 +40,7 @@ use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
 use wardens_protocol::package::{open_share, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, warden_id};
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode, hex32};
 use wardens_protocol::{ElectionId, WardenId};
 
@@ -64,6 +65,8 @@ pub(crate) struct Core {
     db: Mutex<Connection>,
     pub(crate) secrets: SecretStore,
     pub(crate) trusted: TrustedWardens,
+    /// Checks the ballot proofs of verified elections; without one such batches get no ack.
+    pub(crate) validator: Option<Arc<dyn BallotValidator>>,
     pub(crate) timeouts: NodeTimeouts,
     pub(crate) metrics: Metrics,
     /// Preflight F11: set by `kill()` and by crash points; every loop selects on it and the
@@ -277,6 +280,7 @@ impl<A: HubApi> Node<A> {
                 db: Mutex::new(db),
                 secrets,
                 trusted,
+                validator: None,
                 timeouts,
                 metrics: Metrics::default(),
                 dead: watch::Sender::new(false),
@@ -302,6 +306,15 @@ impl<A: HubApi> Node<A> {
         let db = store::open(&data_dir.join(DB_FILE))?;
         let secrets = SecretStore::open(data_dir)?;
         Ok(Node::new(sk, db, secrets, api, trusted, timeouts))
+    }
+
+    /// Installs the ballot validator of verified elections; call before the node is shared.
+    pub fn with_validator(mut self, validator: Option<Arc<dyn BallotValidator>>) -> Node<A> {
+        match Arc::get_mut(&mut self.core) {
+            Some(core) => core.validator = validator,
+            None => tracing::error!("with_validator called on a shared node; not installed"),
+        }
+        self
     }
 
     /// Installs test hooks; call before the node is shared.
@@ -376,8 +389,9 @@ impl<A: HubApi> Node<A> {
                 prev_head,
                 d_b,
                 packages,
+                proofs,
             } => {
-                self.on_custody_offer(election_id, batch_no, prev_head, d_b, packages)
+                self.on_custody_offer(election_id, batch_no, prev_head, d_b, packages, proofs)
                     .await
             }
             HubToWarden::BatchCommitted {

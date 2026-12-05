@@ -139,8 +139,28 @@ impl ExclusionSet {
         manifest_head: Digest,
         reports: &[ExclusionReport],
     ) -> ExclusionSet {
-        let x: BTreeSet<Digest> = reports.iter().flat_map(|r| r.bad.iter().copied()).collect();
-        let excluded: Vec<Digest> = x.into_iter().collect();
+        Self::from_reports_min(election_id, manifest_head, reports, 1)
+    }
+
+    /// `X` = digests named by at least `min_reports` distinct report indices (see
+    /// `ElectionParams::exclusion_min_reports`); a repeated index counts once.
+    pub fn from_reports_min(
+        election_id: ElectionId,
+        manifest_head: Digest,
+        reports: &[ExclusionReport],
+        min_reports: usize,
+    ) -> ExclusionSet {
+        let mut by: BTreeMap<Digest, BTreeSet<u8>> = BTreeMap::new();
+        for r in reports {
+            for d in &r.bad {
+                by.entry(*d).or_default().insert(r.index);
+            }
+        }
+        let excluded: Vec<Digest> = by
+            .into_iter()
+            .filter(|(_, who)| who.len() >= min_reports)
+            .map(|(d, _)| d)
+            .collect();
         ExclusionSet {
             exclusion_digest: exclusion_digest(&election_id, &manifest_head, &excluded),
             election_id,

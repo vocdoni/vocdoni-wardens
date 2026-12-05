@@ -22,6 +22,12 @@ pub const DEFAULT_MAX_BATCH: u32 = 512;
 /// Hard upper bound on the packages of one batch (`K`), whatever a hub's configured
 /// `max_batch`: a warden refuses a `CustodyOffer` with more before storing anything.
 pub const MAX_BATCH_PACKAGES: u32 = 4096;
+/// Largest validity proof a verified election admits (the STARK wire's `MAX_PROOF_BYTES`).
+pub const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
+/// Cap on [`verified_batch_bytes`] of one verified batch. Its custody offer and its catch-up
+/// `BatchResponse` (plus a certificate of at most 16 acks) stay far below the 64 MiB body and
+/// 65 MiB WebSocket limits.
+pub const MAX_VERIFIED_BATCH_BYTES: usize = 48 * 1024 * 1024;
 /// Batches queued per election, admission in progress included, before a submission waits.
 pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 16;
 /// `Retry-After` (seconds) the hub sends with every retryable 503 but `Busy`.
@@ -114,6 +120,23 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
     } else {
         Err(DecodeError::TrailingBytes)
     }
+}
+
+/// Bytes of a custody offer besides its packages and proofs (ids, digests, lengths), rounded up.
+pub const BATCH_FRAMING_BYTES: usize = 1024;
+
+/// Upper bound of one package and its proof in an encoded offer: two varint lengths included.
+pub fn batch_item_bytes(package_len: usize, proof_len: usize) -> usize {
+    package_len.saturating_add(proof_len).saturating_add(20)
+}
+
+/// Upper bound of the encoded size of a custody offer with these `(package, proof)` lengths.
+pub fn verified_batch_bytes(items: impl IntoIterator<Item = (usize, usize)>) -> usize {
+    items
+        .into_iter()
+        .fold(BATCH_FRAMING_BYTES, |acc, (pkg, proof)| {
+            acc.saturating_add(batch_item_bytes(pkg, proof))
+        })
 }
 
 /// Reads the envelope count of an encoded [`SubmitBatch`] without decoding any envelope
@@ -252,6 +275,8 @@ pub enum HubToWarden {
         prev_head: Digest,
         d_b: Digest,
         packages: Vec<Vec<u8>>,
+        /// Verified elections: the validity proof of each package, same order. Empty otherwise.
+        proofs: Vec<Vec<u8>>,
     },
     BatchCommitted {
         election_id: ElectionId,
@@ -372,6 +397,8 @@ pub struct LogResponse {
 pub struct BatchResponse {
     pub entry: LogEntryInfo,
     pub packages: Vec<Vec<u8>>,
+    /// As in `CustodyOffer`: one proof per package in verified elections, else empty.
+    pub proofs: Vec<Vec<u8>>,
 }
 
 /// `GET /v1/elections/{id}/manifest` (404 `NotFound` before close).

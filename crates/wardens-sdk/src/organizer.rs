@@ -9,8 +9,8 @@ use wardens_protocol::VoterId;
 use wardens_protocol::WardenId;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::params::{
-    ElectionParams, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, sign_close, sign_create,
+    ElectionParams, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
+    census_root, compute_election_id, sign_close, sign_create,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{CloseElection, CreateElection, ResultResponse};
@@ -30,6 +30,9 @@ pub struct ElectionSpec {
     pub start: u64,
     pub end: u64,
     pub allow_theta_one: bool,
+    /// Verified mode (`FLAG_VERIFIED`): every ballot needs a validity proof that the hub and
+    /// every warden check.
+    pub verified: bool,
     /// `None`: the connected trusted wardens in ascending `WardenId` order, first `nu`.
     pub committee: Option<Vec<WardenId>>,
 }
@@ -83,7 +86,7 @@ impl Organizer {
                 FLAG_ALLOW_THETA_ONE
             } else {
                 0
-            },
+            } | if spec.verified { FLAG_VERIFIED } else { 0 },
             organizer_pk,
             census_root: census_root(&census)?,
             census_size: u32::try_from(census.len())

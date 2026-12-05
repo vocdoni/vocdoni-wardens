@@ -15,6 +15,7 @@ use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{
     BatchCommittedResponse, HubToWarden, ResultResponse, WardenToHub, hex32,
 };
@@ -39,6 +40,13 @@ pub struct ClusterConfig {
     pub hub_hooks: HubHooks,
     /// Per warden (index 0 is warden 1); missing entries are the default hooks.
     pub node_hooks: Vec<NodeHooks>,
+    /// The hub's ballot validator (`None`: the hub default, which refuses verified elections).
+    pub hub_validator: Option<Arc<dyn BallotValidator>>,
+    /// Every warden's ballot validator, except the wardens in `without_validator`.
+    pub node_validator: Option<Arc<dyn BallotValidator>>,
+    pub without_validator: Vec<usize>,
+    /// The hub flips a bit of `e` in every custody offer (a dishonest hub).
+    pub alter_offered_e: bool,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -63,6 +71,10 @@ impl ClusterConfig {
             max_queued_batches: 4,
             hub_hooks: HubHooks::default(),
             node_hooks: Vec::new(),
+            hub_validator: None,
+            node_validator: None,
+            without_validator: Vec::new(),
+            alter_offered_e: false,
         }
     }
 }
@@ -155,6 +167,8 @@ impl Cluster {
         hub_config.max_batch = cfg.max_batch;
         hub_config.max_queued_batches = cfg.max_queued_batches;
         hub_config.hooks = cfg.hub_hooks.clone();
+        hub_config.validator = cfg.hub_validator.clone();
+        hub_config.alter_offered_e = cfg.alter_offered_e;
         let hub = wardens_hub::run(hub_config.clone())
             .await
             .expect("hub start");
@@ -168,6 +182,9 @@ impl Cluster {
             write_identity(&dir, warden_sk(i));
             let mut config = WardenConfig::with_defaults(hub_url.clone(), dir, trusted.clone());
             config.timeouts = cfg.node.clone();
+            if !cfg.without_validator.contains(&i) {
+                config.validator = cfg.node_validator.clone();
+            }
             let hooks = cfg.node_hooks.get(i - 1).cloned().unwrap_or_default();
             config.hooks = with_capture(hooks, i, &seeds);
             let handle = wardens_node::run(config.clone())
@@ -197,6 +214,11 @@ impl Cluster {
 
     pub fn hub_url(&self) -> String {
         format!("http://{}", self.hub_config.listen)
+    }
+
+    /// The hub's sqlite file (tests open it next to the running hub to play a dishonest one).
+    pub fn hub_db_path(&self) -> PathBuf {
+        self.hub_config.db_path()
     }
 
     pub fn hub_addr(&self) -> std::net::SocketAddr {
@@ -459,6 +481,7 @@ impl Cluster {
             start: now,
             end: now + window_s,
             allow_theta_one: false,
+            verified: false,
             committee: Some(committee.iter().map(|i| warden_wid(*i)).collect()),
         }
     }

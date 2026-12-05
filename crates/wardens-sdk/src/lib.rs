@@ -25,7 +25,7 @@ pub mod voter;
 pub use client::HubClient;
 pub use error::{SdkError, VerifyError};
 pub use organizer::{ElectionSpec, Organizer};
-pub use sequencer::{RetryPolicy, Sequencer};
+pub use sequencer::{RetryPolicy, Sequencer, split_for_submission};
 pub use trusted::load_trusted_wardens;
 pub use verifier::{
     ElectionData, VerifiedOutcome, verify_certificate_offline, verify_election,

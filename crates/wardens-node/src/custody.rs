@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use wardens_crypto::{Digest, os_rng};
 use wardens_protocol::batch::{CustodyAck, batch_digest, log_head_next, package_digests};
+use wardens_protocol::validator::check_verified_batch;
 use wardens_protocol::wire::{ErrorCode, MAX_BATCH_PACKAGES, WardenToHub, hex32};
 use wardens_protocol::{ElectionId, VoterId};
 
@@ -47,6 +48,7 @@ impl<A: HubApi> Node<A> {
         prev_head: Digest,
         d_b: Digest,
         packages: Vec<Vec<u8>>,
+        proofs: Vec<Vec<u8>>,
     ) -> Handled {
         let row = self
             .core
@@ -124,8 +126,15 @@ impl<A: HubApi> Node<A> {
                 )),
             };
         }
-        // D6.5.5.3: recompute every pkgDigest and D_b from the bytes.
+        // D6.5.5.3: recompute every pkgDigest and D_b from the bytes; in a verified election
+        // also check every ballot proof, so an altered or unproven package is never acked.
+        let core = self.core.clone();
+        let params = row.params.clone();
         let rows = blocking(move || {
+            if params.verified() {
+                check_verified_batch(&params, core.validator.as_deref(), &packages, &proofs)
+                    .map_err(|e| refused(ErrorCode::BatchRejected, &e.to_string()))?;
+            }
             let (digests, rows) = package_rows(packages);
             if batch_digest(&eid, &digests) != d_b {
                 return Err(refused(

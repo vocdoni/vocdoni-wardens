@@ -30,7 +30,7 @@ pub enum VerifyError {
     CertHead,
     #[error("no exclusion set published")]
     MissingExclusionSet,
-    #[error("exclusion set is not the union of the frozen reports")]
+    #[error("exclusion set does not recompute from the frozen reports")]
     ExclusionNotUnion,
     #[error("exclusion set or report is bound to another manifest head")]
     ManifestHeadMismatch,

@@ -128,6 +128,20 @@ CREATE TRIGGER IF NOT EXISTS results_immutable BEFORE UPDATE ON results
 BEGIN SELECT RAISE(ABORT, 'results are immutable'); END;
 "#;
 
+/// Version 1 to 2: the validity proofs of verified elections, one row per package. A table of
+/// their own keeps megabyte proofs out of the `log_packages` rows that admission scans.
+pub const MIGRATE_V1_TO_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS log_proofs (
+    election_id BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    proof       BLOB NOT NULL,
+    PRIMARY KEY (election_id, batch_no, position),
+    FOREIGN KEY (election_id, batch_no, position)
+        REFERENCES log_packages(election_id, batch_no, position)
+) STRICT;
+"#;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HubStoreError {
     #[error("sqlite: {0}")]
@@ -147,8 +161,8 @@ pub enum HubStoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout, which is
-/// identical to version 1; [`open`] stamps it.
-pub const HUB_SCHEMA_VERSION: i64 = 1;
+/// identical to version 1; version 2 adds `log_proofs` ([`MIGRATE_V1_TO_V2`]).
+pub const HUB_SCHEMA_VERSION: i64 = 2;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to
 /// [`HUB_SCHEMA_VERSION`] in one IMMEDIATE transaction. A newer version is refused.
@@ -163,10 +177,14 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     if version(&conn)? != HUB_SCHEMA_VERSION {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match version(&tx)? {
-            0 => {
-                tx.execute_batch(HUB_SCHEMA)?;
+            v @ (0 | 1) => {
+                if v == 0 {
+                    tx.execute_batch(HUB_SCHEMA)?;
+                }
+                tx.execute_batch(MIGRATE_V1_TO_V2)?;
                 tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
                 tx.commit()?;
+                tracing::info!("hub.db at schema version {HUB_SCHEMA_VERSION} (from {v})");
             }
             HUB_SCHEMA_VERSION => {}
             v => {
@@ -283,13 +301,15 @@ pub fn insert_report(
     Ok(())
 }
 
-/// `Closing -> Tallying` (D7.0, D7.3): in one transaction, freeze `X` = union of the reports
-/// received so far, mark them frozen, store the immutable `ExclusionSet` and move to `Tallying`.
-/// If a set already exists it is returned unchanged; late reports never change it.
+/// `Closing -> Tallying` (D7.0, D7.3): in one transaction, freeze `X` = the digests named by at
+/// least `min_reports` of the reports received so far (`exclusion_min_reports`), mark them
+/// frozen, store the immutable `ExclusionSet` and move to `Tallying`. If a set already exists it
+/// is returned unchanged; late reports never change it.
 pub fn freeze_exclusion_set(
     conn: &mut Connection,
     eid: &ElectionId,
     now: i64,
+    min_reports: usize,
 ) -> Result<ExclusionSet, HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(s) = stored_exclusion_set(&tx, eid)? {
@@ -313,7 +333,7 @@ pub fn freeze_exclusion_set(
         }
         out
     };
-    let set = ExclusionSet::from_reports(*eid, manifest.manifest_head, &reports);
+    let set = ExclusionSet::from_reports_min(*eid, manifest.manifest_head, &reports, min_reports);
     for r in &reports {
         tx.execute(
             "UPDATE exclusion_reports SET frozen = 1 WHERE election_id = ?1 AND idx = ?2",
@@ -692,6 +712,13 @@ pub fn commit_batch(
                 bytes
             ])?;
         }
+        let mut stmt = tx.prepare(
+            "INSERT INTO log_proofs (election_id, batch_no, position, proof) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (pos, proof) in b.proofs.iter().enumerate() {
+            let pos = u32::try_from(pos).map_err(|_| HubStoreError::Corrupt("position"))?;
+            stmt.execute(params![eid.as_slice(), inflight.batch_no, pos, proof])?;
+        }
     }
     tx.commit()?;
     Ok(())
@@ -741,10 +768,10 @@ pub fn log_entries(
     Ok(out)
 }
 
-/// A log entry and its packages in position order.
-pub type StoredBatch = (LogEntryInfo, Vec<Vec<u8>>);
+/// A log entry, its packages in position order and their proofs (empty unless verified).
+pub type StoredBatch = (LogEntryInfo, Vec<Vec<u8>>, Vec<Vec<u8>>);
 
-/// One log entry with its packages in position order.
+/// One log entry with its packages and proofs in position order.
 pub fn batch(
     conn: &Connection,
     eid: &ElectionId,
@@ -778,7 +805,18 @@ pub fn batch(
     for r in rows {
         packages.push(r?);
     }
-    Ok(Some((entry, packages)))
+    let mut stmt = conn.prepare(
+        "SELECT proof FROM log_proofs WHERE election_id = ?1 AND batch_no = ?2 ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut proofs = Vec::new();
+    for r in rows {
+        proofs.push(r?);
+    }
+    if !proofs.is_empty() && proofs.len() != packages.len() {
+        return Err(HubStoreError::Corrupt("log_proofs"));
+    }
+    Ok(Some((entry, packages, proofs)))
 }
 
 /// Every stored report with its `frozen` flag, `ORDER BY idx`.

@@ -21,6 +21,7 @@ fn ws_frames_round_trip() {
             prev_head: [2; 32],
             d_b: [3; 32],
             packages: vec![vec![9; 10]],
+            proofs: vec![vec![8; 3]],
         },
         HubToWarden::TallyStart {
             manifest: FinalManifest {

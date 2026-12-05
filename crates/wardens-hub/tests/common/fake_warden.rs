@@ -395,6 +395,7 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             prev_head,
             d_b,
             packages,
+            ..
         } => {
             let (index, k) = {
                 let els = s.elections.lock().unwrap();

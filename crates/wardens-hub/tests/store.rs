@@ -48,7 +48,7 @@ fn hub_manifest_and_exclusion_set_are_stored_once() {
         sig: vec![],
     };
     hub_store::insert_report(&conn, &report, 12).unwrap();
-    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 13).unwrap();
+    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 13, 1).unwrap();
     assert_eq!(set.excluded, vec![[5u8; 32]]);
     let late = ExclusionReport {
         index: 2,
@@ -59,7 +59,7 @@ fn hub_manifest_and_exclusion_set_are_stored_once() {
     drop(conn);
     let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
     assert_eq!(
-        hub_store::freeze_exclusion_set(&mut conn, &eid, 15).unwrap(),
+        hub_store::freeze_exclusion_set(&mut conn, &eid, 15, 1).unwrap(),
         set
     );
     let frozen: Vec<(u8, i64)> = conn
@@ -105,7 +105,7 @@ fn manifest_insert_is_rejected_by_trigger_on_update() {
     );
     assert!(conn.execute("DELETE FROM manifests", []).is_err());
     assert_eq!(hub_store::stored_manifest(&conn, &eid).unwrap(), Some(m));
-    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 2).unwrap();
+    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 2, 1).unwrap();
     assert!(
         conn.execute("UPDATE exclusion_sets SET bytes = x'00'", [])
             .is_err()
@@ -139,6 +139,7 @@ fn inflight(
             digests: rows.iter().map(|(d, _, _)| *d).collect(),
             voter_ids: rows.iter().map(|(_, v, _)| *v).collect(),
             nonces: rows.iter().map(|(_, _, n)| *n).collect(),
+            proofs: vec![],
         }),
         acks: Default::default(),
         deadline: tokio::time::Instant::now(),
@@ -296,4 +297,67 @@ fn hub_schema_is_versioned_and_newer_versions_are_refused() {
         hub_store::open(&path),
         Err(HubStoreError::Schema(_))
     ));
+}
+
+#[test]
+fn hub_schema_v1_migrates_to_v2_with_proof_storage() {
+    let dir = tmpdir("schema_v1_to_v2");
+    let path = dir.join("hub.db");
+    let (eid, genesis) = ([7u8; 32], [1u8; 32]);
+    let b0 = inflight(0, genesis, &[([10; 32], [20; 32], [30; 32])]);
+    // A version 1 database: one committed batch and no `log_proofs` table.
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
+        old.pragma_update(None, "user_version", 1).unwrap();
+        ready_election(&old, eid, genesis);
+        old.execute(
+            "INSERT INTO log_entries (election_id, batch_no, prev_head, d_b, k, cert, log_head, committed_at)
+             VALUES (?1, 0, ?2, ?3, 1, ?4, ?5, 0)",
+            params![
+                eid.as_slice(),
+                genesis.as_slice(),
+                b0.d_b.as_slice(),
+                wardens_protocol::wire::encode(&cert(&b0, eid)).unwrap(),
+                [50u8; 32].as_slice()
+            ],
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, bytes)
+             VALUES (?1, 0, 0, ?2, ?3, ?4, ?2)",
+            params![
+                eid.as_slice(),
+                [10u8; 32].as_slice(),
+                [20u8; 32].as_slice(),
+                [30u8; 32].as_slice()
+            ],
+        )
+        .unwrap();
+    }
+    let mut conn = hub_store::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    // The old batch is served unchanged, without proofs.
+    let (entry, packages, proofs) = hub_store::batch(&conn, &eid, 0).unwrap().unwrap();
+    assert_eq!((entry.batch_no, packages.len(), proofs.len()), (0, 1, 0));
+    // A verified batch keeps one proof per package, in position order.
+    let mut b1 = inflight(
+        1,
+        [50; 32],
+        &[
+            ([11; 32], [21; 32], [31; 32]),
+            ([12; 32], [22; 32], [32; 32]),
+        ],
+    );
+    Arc::get_mut(&mut b1.batch).unwrap().proofs = vec![vec![1; 5], vec![2; 9]];
+    hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 1).unwrap();
+    let (_, _, proofs) = hub_store::batch(&conn, &eid, 1).unwrap().unwrap();
+    assert_eq!(proofs, vec![vec![1; 5], vec![2; 9]]);
+    drop(conn);
+    // Reopening is a no-op.
+    let conn = hub_store::open(&path).unwrap();
+    assert_eq!(hub_store::log_entries(&conn, &eid).unwrap().len(), 2);
 }

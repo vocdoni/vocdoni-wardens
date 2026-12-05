@@ -1,9 +1,11 @@
 //! Warden configuration. Outside tests it is built with [`WardenConfig::with_defaults`] followed
 //! by field assignments, never with a struct literal (preflight F6).
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use wardens_protocol::params::TrustedWardens;
+use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::routes;
 
 use crate::error::NodeError;
@@ -43,6 +45,8 @@ pub struct WardenConfig {
     /// From local config, never from the hub (D2 trust anchor).
     pub trusted: TrustedWardens,
     pub timeouts: NodeTimeouts,
+    /// Ballot proof checker for verified elections; `None` refuses every verified batch.
+    pub validator: Option<Arc<dyn BallotValidator>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::NodeHooks,
 }
@@ -54,6 +58,7 @@ impl WardenConfig {
             data_dir,
             trusted,
             timeouts: NodeTimeouts::default(),
+            validator: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::NodeHooks::default(),
         }

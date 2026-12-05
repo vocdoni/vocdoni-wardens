@@ -16,9 +16,9 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
     self, ApiError, BUSY_RETRY_AFTER_SECS, BatchResponse, CensusResponse, CloseElection,
     CloseResponse, CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode,
-    ExclusionsResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, ManifestResponse,
-    RETRY_AFTER_SECS, ResultResponse, SubmitBatch, WardenInfo, WardensResponse, parse_hex32,
-    peek_envelope_count, routes,
+    ExclusionsResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, MAX_VERIFIED_BATCH_BYTES,
+    ManifestResponse, RETRY_AFTER_SECS, ResultResponse, SubmitBatch, WardenInfo, WardensResponse,
+    parse_hex32, peek_envelope_count, routes, verified_batch_bytes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
@@ -152,6 +152,12 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     req.params
         .validate(&app.registry.trusted, Some(now_secs()))
         .map_err(|e| err(ErrorCode::InvalidParams, e.to_string()))?;
+    if req.params.verified() && app.config.validator.is_none() {
+        return Err(err(
+            ErrorCode::InvalidParams,
+            "verified election, but this hub has no ballot validator",
+        ));
+    }
     let (req, sig_ok) = blocking(move || {
         let r = req.params.verify_create_sig(&req.organizer_sig);
         (req, r)
@@ -250,6 +256,20 @@ async fn submit_batch(
     let Some(ctx) = app.ctx(&eid).await? else {
         return Err(not_open_or_missing(&app, eid).await);
     };
+    if ctx.params.verified() {
+        let bytes = verified_batch_bytes(req.envelopes.iter().map(|e| {
+            let proof = e.validity_proof.as_ref().map_or(0, Vec::len);
+            (e.package.len(), proof)
+        }));
+        if bytes > MAX_VERIFIED_BATCH_BYTES {
+            return Err(err(
+                ErrorCode::BatchTooLarge,
+                format!(
+                    "{bytes} bytes with proofs, a verified batch takes at most {MAX_VERIFIED_BATCH_BYTES}"
+                ),
+            ));
+        }
+    }
     let validator = app.validator.clone();
     let admitted = blocking(move || {
         crate::admission::admit_owned(&ctx.params, &ctx.census, validator.as_ref(), req.envelopes)
@@ -445,12 +465,16 @@ async fn get_batch(
     let n: u32 = n
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
-    let (entry, packages) = app
+    let (entry, packages, proofs) = app
         .db
         .read(move |c| store::batch(c, &eid, n))
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok(&BatchResponse { entry, packages })
+    ok(&BatchResponse {
+        entry,
+        packages,
+        proofs,
+    })
 }
 
 async fn get_manifest(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
