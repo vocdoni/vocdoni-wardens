@@ -14,12 +14,12 @@ ballot = { path = "crates/ballot" }
 circuit = { path = "crates/circuit" }
 complaint = { path = "crates/complaint" }
 tally-poc = { path = "crates/tally-poc" }
-wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "55e58b5172854eabe0cb7e3236d84e8e3c61d434" }
-wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "55e58b5172854eabe0cb7e3236d84e8e3c61d434" }
-wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "55e58b5172854eabe0cb7e3236d84e8e3c61d434" }
-wardens-node = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "55e58b5172854eabe0cb7e3236d84e8e3c61d434" }
-wardens-sdk = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "55e58b5172854eabe0cb7e3236d84e8e3c61d434" }
-csp = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "55e58b5172854eabe0cb7e3236d84e8e3c61d434" }
+wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
+wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
+wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
+wardens-node = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
+wardens-sdk = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
+csp = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
 p3-air = "=0.8.0"
 p3-batch-stark = "=0.8.0"
 p3-blake3 = "=0.8.0"
@@ -65,12 +65,3 @@ codegen-units = 1
 
 [profile.dev.package."*"]
 opt-level = 3
-
-# Temporary: build against the local wardens verified-tally checkout until it is pushed and pinned by rev.
-[patch."https://github.com/vocdoni/vocdoni-wardens"]
-wardens-protocol = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-84f84ae/crates/wardens-protocol" }
-wardens-crypto = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-84f84ae/crates/wardens-crypto" }
-wardens-hub = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-84f84ae/crates/wardens-hub" }
-wardens-node = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-84f84ae/crates/wardens-node" }
-wardens-sdk = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-84f84ae/crates/wardens-sdk" }
-csp = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-84f84ae/crates/csp" }

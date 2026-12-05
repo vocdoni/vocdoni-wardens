@@ -60,8 +60,8 @@ pub struct HubArgs {
     /// Unreversed NACK strikes at which a warden's NACKs are ignored (default 8).
     #[arg(long)]
     pub max_unproven_nacks: Option<u32>,
-    /// Batches in a row a connected warden may leave unanswered before `nack_grace` stops
-    /// waiting for it (default 3).
+    /// First offers in a row a connected warden may leave unanswered before it is no longer
+    /// waited for, until it answers an offer within `nack_grace` (default 3).
     #[arg(long)]
     pub silent_batches: Option<u32>,
     /// Packages of one voter rejected by valid complaints beyond which its packages are refused
