@@ -580,7 +580,8 @@ mod tests {
     #[test]
     fn relation_rejects_each_tamper() {
         let (_, p, w) = kat_chunk(&KATS[1]);
-        let cases: [(fn(&mut ChunkPublic, &mut ChunkWitness), RelationError); 12] = [
+        type Edit = fn(&mut ChunkPublic, &mut ChunkWitness);
+        let cases: [(Edit, RelationError); 12] = [
             (|_, w| w.keys[1][0] ^= 1, RelationError::H(1)),
             (
                 |p, _| p.ballots[2].ctx = p.ballots[0].ctx,

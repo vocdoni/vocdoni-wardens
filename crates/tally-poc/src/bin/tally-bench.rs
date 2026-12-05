@@ -1,7 +1,6 @@
-//! Proves and verifies one middle chunk (both ends committed) of random honest ballots and prints
-//! its costs. Build with `--features parallel` for more than one thread, and with `fri-p8` for P8.
-//!
-//! `tally-bench --n <ballots> --lanes <L> [--threads <t>] [--max-gb <GB>]`
+//! `tally-bench --n <ballots> --lanes <L> [--threads <t>] [--max-gb <GB>]`: proves and verifies one
+//! middle chunk (both ends committed) of random honest ballots and prints its costs. More than one
+//! thread needs `--features parallel`; P8 needs `fri-p8`.
 
 use std::time::Instant;
 
@@ -138,7 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let st = Statement::new(&p)?;
     let widths: Vec<usize> = (st.tables.iter())
-        .map(|t| p3_air::BaseAir::<tally_poc::Val>::width(t))
+        .map(p3_air::BaseAir::<tally_poc::Val>::width)
         .collect();
     // Main LDE: ZK doubles each trace, then the blow-up; Goldilocks elements are 8 bytes.
     let lde_gb = (st.heights.iter().zip(&widths))
