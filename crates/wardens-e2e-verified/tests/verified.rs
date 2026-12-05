@@ -79,7 +79,12 @@ fn first_votes(n: usize) -> Vec<(usize, Vec<u64>)> {
 
 /// Closes `e`, waits for `Finished` and checks the decoded tally against `ballots`.
 async fn close_and_tally(c: &Cluster, e: &Election, ballots: &[(usize, Vec<u64>)]) -> Vec<u64> {
-    assert_eq!(c.close(e).await, ElectionState::Closing);
+    // `Ready` while held packages are still re-offered; the close then follows on its own.
+    let state = c.close(e).await;
+    assert!(
+        matches!(state, ElectionState::Closing | ElectionState::Ready),
+        "{state:?}"
+    );
     let r = c.wait_terminal(e, Duration::from_secs(120)).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     let tally = r.result.expect("result").tally;
@@ -556,6 +561,7 @@ async fn verified_bad_ciphertexts_are_rejected_at_admission_by_proven_complaints
         t.elapsed()
     );
     assert_eq!(r.certificate.k, 6, "the honest packages are logged at once");
+    assert!(r.refused.is_empty());
     let mut held = r.quarantined.clone();
     held.sort_unstable();
     let mut want: Vec<Digest> = bad.iter().map(|b| pkg_digest(&b.package)).collect();
@@ -563,7 +569,6 @@ async fn verified_bad_ciphertexts_are_rejected_at_admission_by_proven_complaints
     assert_eq!(held, want);
 
     let t = Instant::now();
-    let key_set = (c.client.election(&e.id()).await.expect("election").key_set).expect("keys");
     let cv = WardensComplaintVerifier;
     for (env, at) in bad.iter().zip(targets) {
         let d = pkg_digest(&env.package);
@@ -573,12 +578,10 @@ async fn verified_bad_ciphertexts_are_rejected_at_admission_by_proven_complaints
         })
         .await;
         assert!(at.contains(&index), "rejected by {index}, targets {at:?}");
-        verify_rejection(&e.keys, &key_set, &env.package, index, &proof, &cv)
+        verify_rejection(&e.keys, &env.package, index, &proof, &cv)
             .expect("the rejection verifies");
         // The proof is bound to its package: it does not reject the copy victim's.
-        assert!(
-            verify_rejection(&e.keys, &key_set, &honest[0].package, index, &proof, &cv).is_err()
-        );
+        assert!(verify_rejection(&e.keys, &honest[0].package, index, &proof, &cv).is_err());
     }
     eprintln!(
         "three complaints proved and checked during voting in {:?}",

@@ -54,6 +54,12 @@ pub struct HubArgs {
     /// Packages held in quarantine at once per election (default 10000).
     #[arg(long)]
     pub max_quarantine: Option<usize>,
+    /// Held packages one warden's NACKs may keep without its complaint (default 1000).
+    #[arg(long)]
+    pub max_held_per_warden: Option<usize>,
+    /// Unreversed NACK strikes at which a warden's NACKs are ignored (default 8).
+    #[arg(long)]
+    pub max_unproven_nacks: Option<u32>,
     /// Custody ack timeout per batch (default 30).
     #[arg(long)]
     pub ack_timeout_secs: Option<u64>,
@@ -78,7 +84,7 @@ pub struct HubArgs {
     /// A NACKed package without a valid complaint is offered again after this (default 120).
     #[arg(long)]
     pub quarantine_timeout_secs: Option<u64>,
-    /// Wait for unanswered wardens' NACKs after a custody quorum (default 2).
+    /// Longest wait for unanswered wardens' NACKs after a custody quorum (default 10).
     #[arg(long)]
     pub nack_grace_secs: Option<u64>,
     /// A disconnected warden counts as down this long after it was last heard (default 30).
@@ -127,6 +133,12 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     }
     if let Some(n) = args.max_quarantine {
         cfg.max_quarantine = n;
+    }
+    if let Some(n) = args.max_held_per_warden {
+        cfg.max_held_per_warden = n;
+    }
+    if let Some(n) = args.max_unproven_nacks {
+        cfg.max_unproven_nacks = n;
     }
     let t = &mut cfg.timeouts;
     secs(args.ack_timeout_secs, &mut t.ack_timeout);

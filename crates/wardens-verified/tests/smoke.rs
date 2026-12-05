@@ -358,8 +358,7 @@ async fn binaries_run_a_verified_election() {
     .await;
     assert_eq!(index, 1);
     let cv = WardensComplaintVerifier;
-    verify_rejection(&keys, &key_set, &envelopes[2].package, index, &proof, &cv)
-        .expect("rejection verifies");
+    verify_rejection(&keys, &envelopes[2].package, index, &proof, &cv).expect("rejection verifies");
 
     let organizer_sig = sign_close(&eid, &organizer, &mut os_rng()).expect("sign close");
     let close = CloseElection {
