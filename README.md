@@ -219,22 +219,43 @@ prover and a verifier implement the `ComplaintProver` and `ComplaintVerifier` tr
 
 **Admission-time complaints.** Before it acks a verified batch, each warden opens every
 package (in parallel) and checks `h_i`. If some do not open it acks nothing and answers with a
-signed `CustodyNack` listing them. The hub moves each NACKed package to a quarantine (persisted,
-per election), offers the rest of the batch again at once, so a bad package never delays the
-honest ones, and answers the submitter with the batch as logged and the list of held packages
-(`BatchCommittedResponse.quarantined`; a batch of only held packages is refused with
-`AdmissionError::Quarantined`). After a custody quorum the hub waits up to `nack_grace` (2 s) for
-connected wardens that have not answered, so a slow warden's NACK still counts. The NACKing
-warden proves the complaint in the background and uploads it; the hub checks it once, off the
-election worker on a parallel pool, and a valid one rejects the package for good. A held package
-without a valid complaint after `quarantine_timeout` (2 min) is offered again; then its NACKing
-warden acks nothing and q others must, and if that warden lied it can still open the package. At
-the close every held package is offered again first, so a lying NACK never keeps an honest
-ballot out. Only a voter's latest package stays held (an older one is dropped when superseded),
-and an election holds at most `max_quarantine` (10,000) at once; beyond that a NACK holds nothing
-and the batch needs q acks of the other wardens. `GET /packages/{digest}` tells a submitter what
-became of a package (logged, quarantined with the NACKing indices, or rejected with the warden
-and its proof, checkable with `verify_rejection`).
+signed `CustodyNack` listing them. A NACKed package never stays in an offer with others: the hub
+moves it to a quarantine (persisted, per election), or refuses it to the submitter when the
+quarantine is full, and offers the rest of the batch again at once, so a bad package never
+delays the honest ones. The submitter gets the batch as logged and the packages left out
+(`BatchCommittedResponse.quarantined` and `.refused`; a batch left empty is refused with
+`AdmissionError::Quarantined` or `QuarantineFull` per package). An offer that more than ν − q
+wardens NACK without anything left to take out ends at once with `InsufficientCustody` instead
+of waiting `ack_timeout`. After q acks the hub waits until every connected warden whose NACK
+still counts has answered, or `nack_grace` (10 s) has passed, so a warden still checking ballot
+proofs on a large batch is not missed; the price is up to `nack_grace` per batch while one
+connected warden is slow or silent. The NACKing warden proves the complaint in the background
+and uploads it; the hub checks it once, off the election worker on a parallel pool, and a valid
+one rejects the package for good (the hub keeps that one complaint and tells the committee with
+`QuarantineResolved`, so the others stop proving it).
+
+A held package without a valid complaint after `quarantine_timeout` (2 min) is offered again, in
+batches cut by count (`max_batch`) and bytes (48 MiB). It stays held until the transaction that
+logs it: a re-admission batch that is not logged leaves its packages held, and they are tried
+again after another `quarantine_timeout`. Its NACKing wardens ack nothing and q others must; a
+package NACKed again in a re-admission batch is offered alone, so it cannot keep the others from
+a quorum. The close waits until no package is held (it answers `Ready` and runs from a later
+tick): each held package gets its full `quarantine_timeout` for a complaint and is then offered
+again, at every tick, up to `end + tally_deadline`, after which the close runs and logs those
+still held as an error. So a lying NACK delays an honest ballot but never keeps it out.
+
+Abuse is bounded per voter and per warden. Only a voter's latest package stays held: holding a
+newer one drops the older (the committee is told), and a package logged later drops the voter's
+held one. A digest ever quarantined is a duplicate when sent again, so resending a bad package
+costs no offer. An election holds at most `max_quarantine` (10,000) packages; one warden's NACKs
+hold at most `max_held_per_warden` (1,000) packages not yet offered again, and beyond that its
+NACK holds nothing (it simply does not ack). Only one NACK per warden acts on a batch, across
+its offers. Each package re-admitted and logged with other wardens' acks and no valid complaint
+gives its NACKing wardens a strike; a warden with `max_unproven_nacks` (8) strikes, or one whose
+Ready or complaint failed its check, has its NACKs ignored for the rest of the election (both
+persisted). `GET /packages/{digest}` tells a submitter what became of a package (logged,
+quarantined with the NACKing indices, or rejected with the warden and its proof, checkable with
+`verify_rejection`).
 
 **Complaint proving.** The warden proves complaints in the background, on up to
 `complaint_threads` threads (default: one per core while each gets 0.6 GiB of `MemAvailable`, at
@@ -381,11 +402,13 @@ What it no longer trusts: wardens for exclusions. An honest ballot has no valid 
 set of wardens can reject or exclude it, and malicious voters can only get their own ballots
 rejected. A bad package is resolved during voting: NACKed at custody, proved, uploaded, checked
 once by the hub and rejected, while honest packages are logged without waiting; it costs the
-close nothing. What reaches the close is the residual: packages logged while a targeted warden
-was offline at their admission (it proves them after catching up), and packages held at the
-close without a complaint yet. Only a residual larger than the targeted wardens can prove by
-`ready_deadline`, aimed at the same ν − r + 1 wardens, fails the election (see "Sizing" under
-[Limits](#limits) for the number). A Byzantine warden can still keep the hub waiting until
+close nothing. What reaches the close is the residual: every bad final package logged without a
+proof of its targeted warden at the close. That is a package logged while the warden was offline
+at its admission (it proves it after catching up), one it NACKed when its NACKs no longer held
+(at `max_held_per_warden`, ignored after strikes, or after `nack_grace` because it was slow),
+and one re-admitted after `quarantine_timeout` because its proving was behind. Only a residual
+larger than the targeted wardens can prove by `ready_deadline`, aimed at the same ν − r + 1
+wardens, fails the election (see "Sizing" under [Limits](#limits) for the number). A Byzantine warden can still keep the hub waiting until
 `ready_deadline` by lowering its progress count slowly; it cannot keep any honest Ready out.
 
 ### Election states
@@ -422,8 +445,8 @@ close. The timers are hub flags:
 | `ack_timeout` | 30 s | From offering a batch until q acks are in |
 | `report_timeout` | 30 s | From the close until the hub stops waiting for all ν reports and settles for θ. Verified: after it the hub freezes with r Ready messages once every missing warden is disconnected, refused or silent for this long; it bounds silence, not proving time (a proving warden reports progress), so keep it above the wardens' `progress_interval` (10 s) and well above one proof (0.9 s at P16) |
 | `ready_deadline` | 30 min | Verified: from the close, the latest freeze with r Ready messages while wardens still report progress. A warden clears about `complaint_threads` × this / 0.9 s complaints in it at P16 (4 threads: about 8,000), counting only packages that arrived too late to be proved during voting (see "Sizing" under [Limits](#limits)) |
-| `quarantine_timeout` | 2 min | Verified: a package held after a custody NACK without a valid complaint for this long is offered again |
-| `nack_grace` | 2 s | Verified: after a custody quorum, the wait for connected wardens that have not answered, so their NACK counts |
+| `quarantine_timeout` | 2 min | Verified: a package held after a custody NACK without a valid complaint for this long is offered again; one whose re-admission is not logged is tried again after another period (every tick once the close is pending). The close waits for held packages up to `end + tally_deadline` |
+| `nack_grace` | 10 s | Verified: after a custody quorum, the longest wait for connected wardens that have not answered, so a slow warden's NACK counts; a batch commits as soon as all have answered |
 | `reconnect_grace` | 30 s | Verified close: a disconnected warden counts as down this long after its last message |
 | `progress_stall` | 60 s | Verified close: progress keeps a warden waited for only if its count went down within this |
 | `partial_grace` | 10 s | Extra wait for more partial sums after the θ-th arrives |
@@ -494,7 +517,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Choose which batches enter the log, and which reports make the freeze | It shapes the counted set |
 | Shrink the counted set to one ballot | The tally then equals that ballot. Wardens accept the exclusion set the hub sends; `verify_election` catches a false one only afterwards. A verified election excludes only proven-bad packages, so the hub can shrink the counted set only by censoring batches before they are logged |
 | In a verified election, keep a warden's Ready or complaints from reaching the freeze | Packages that only that warden proved bad stay counted (it abstains); only provably bad packages move (see "A late option on a bad ballot" above) |
-| In a verified election, keep an honest package out with a lying NACK (a dishonest warden) | It is held at most `quarantine_timeout`, and every held package is offered again before the close; the liar's "complaint" fails and the hub refuses it from then on |
+| In a verified election, keep an honest package out with a lying NACK (a dishonest warden) | It is held at most `quarantine_timeout`, then offered again (alone if NACKed again) until logged, and the close waits for it. One warden holds at most `max_held_per_warden` packages at once, one NACK per batch acts, and after `max_unproven_nacks` packages logged without its complaint its NACKs are ignored; a "complaint" that fails refuses it from then on |
 
 Three mechanisms carry the "cannot" table. Every warden message is signed. The keys those
 signatures are checked against come from local config, never from the hub. And there is the
@@ -694,10 +717,12 @@ in one transaction that logs its start and end. It needs free disk of about twic
 undone: an older warden binary starts on a migrated database but fails every offer and open.
 
 This release adds proven complaints, resolved at admission, and chunked transfer. Wire changes:
-the session handshake carries a protocol version (`Challenge` and `SessionAuth`), and a mismatch
-is refused at connect with `ProtocolVersion`; in verified elections a warden answers an offer it
-cannot fully open with `CustodyNack`, the submit response lists the quarantined packages
-(`BatchCommittedResponse.quarantined`, `AdmissionError::Quarantined`), and wardens send `Ready`,
+the session handshake carries a protocol version (`Challenge` and `SessionAuth`, now version 2),
+and a mismatch is refused at connect with `ProtocolVersion`; in verified elections a warden
+answers an offer it cannot fully open with `CustodyNack`, the submit response lists the packages
+left out (`BatchCommittedResponse.quarantined` and `.refused`, `AdmissionError::Quarantined` and
+`QuarantineFull`), the hub pushes `QuarantineResolved` when a held package is rejected or
+superseded, and wardens send `Ready`,
 `Complaint` and `Progress` instead of `ExclusionReport`; `FreezeRequest` carries Ready messages
 instead of exclusion reports; a `FreezeCertificate` holds r acks instead of ν; both sides send
 any message over 8 MiB as `Chunk`s, and the WebSocket message limit drops to 8 MiB plus framing.
@@ -705,11 +730,14 @@ any message over 8 MiB as `Chunk`s, and the WebSocket message limit drops to 8 M
 `GET /readys/{index}/status`, `GET /complaints/{index}/{digest}`, `GET /packages/{digest}` and
 `POST /extend`. Upgrade the hub and every warden together, and only between elections: a verified
 election closed under an older release cannot finish under this one. At startup the hub migrates
-`hub.db` to schema version 6 (the `readys`, `complaints` and `quarantine` tables with write-once
-triggers, and a stored tally deadline; a version 5 file from an earlier build of this release is
-migrated in place, its complaint rows copied with their proof digests), and each warden migrates
-`warden.db` to schema version 5 (the `complaints` queue with proof digests and upload flags, and
-the `quarantine` table). The previous release added the verified tally (`FreezeRequest`,
+`hub.db` to schema version 6 (the `readys`, `complaints`, `quarantine` and `warden_flags` tables
+with write-once triggers, and a stored tally deadline that only moves later; a released version 5
+file is migrated, its complaint rows copied with their proof digests). A `hub.db` written by a
+pre-release build of this release (version 5 with Ready completeness, or version 6 without
+`quarantine.offered`) is refused at startup with a message saying so; start it from a new file.
+Each warden migrates `warden.db` to schema version 5 (the `complaints` queue with proof digests
+and upload flags, and the `quarantine` table). `verify_rejection` now takes only the verified key
+set. The hub's default `transfer_budget` rises to 1,539 MiB. The previous release added the verified tally (`FreezeRequest`,
 `FreezeCertificate`, `FreezeAck`, `ProvenPartial`, `GET /freeze`, `GET /tally-proofs/{index}`,
 `GET /batches/{n}/packages`, hub schema 4, warden schema 3).
 
@@ -905,10 +933,13 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 - Large messages travel in chunks of 8 MiB (`CHUNK_BYTES`) under one frame id, one open transfer
   per session, and the receiver checks a digest of the whole message on reassembly. One chunked
   message is at most 768 MiB (`MAX_TRANSFER_BYTES`), and a warden's at most 513 MiB (a proven
-  partial). All warden sessions together hold at most `transfer_budget` (1 GiB) in open
-  transfers, counted on bytes received; a chunk that finds no room waits up to `transfer_idle`
-  (60 s), and a transfer whose next chunk does not arrive within `transfer_idle`, or that is not
-  complete within `transfer_deadline` (15 min), is dropped with its session. A tally proof takes at most 512 MiB (`MAX_TALLY_PROOF_BYTES`) and a complaint proof
+  partial). All warden sessions together hold at most `transfer_budget` (1,539 MiB, three such
+  messages) in open transfers, counted on bytes received, and one session at most a third of
+  it, so two sessions never leave a third without room. A chunk that finds no room within
+  `transfer_idle` (60 s, served in arrival order) drops its transfer with `Busy` and the session
+  stays; the warden sends it again at its next reconciliation. A transfer whose next chunk does
+  not arrive within `transfer_idle`, or that is not complete within `transfer_deadline` (15 min),
+  is dropped with its session. A tally proof takes at most 512 MiB (`MAX_TALLY_PROOF_BYTES`) and a complaint proof
   at most 8 MiB (`MAX_COMPLAINT_PROOF_BYTES`). The counted set is bounded by the injected tally
   prover's proof size under 512 MiB (the end-to-end tests' prover needs 32 bytes per counted
   ballot), not by a message cap. No message holds more than one complaint proof, so the number of
@@ -918,24 +949,36 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   election worker queues at most 1024 commands; a full queue answers `Busy`, drops a tick, or
   makes a close wait. The hub checks complaint proofs on a hub-wide pool of up to 8 threads.
 - Verified elections hold at most `max_quarantine` (10,000) packages in quarantine at once per
-  election, a voter's latest only.
+  election, a voter's latest only, and at most `max_held_per_warden` (1,000) on one warden's
+  NACKs; a dropped or re-admitted package keeps only its digest.
 - Sizing. The complaint prover of the ballot STARK (stark repository, `crates/complaint`) takes
   0.90 s per proof on one thread at P16 (0.20 s with 32 threads on one proof), with a 1.25 MB
-  proof and 0.57 GB of memory per proof in flight; at P8, 0.57 s and 1.82 MB. The time to check
-  one is not measured yet. With `complaint_threads` = k a warden proves k / 0.9 complaints a
-  second (4 threads: 4.4; 32 cores with about 19 GiB free: 35). A bad package sent during voting is
-  NACKed, proved, uploaded and rejected at that rate while voting goes on, and the hub checks it
-  once, off the election worker; it costs the close nothing. The close carries only the residual:
-  packages logged while a targeted warden was offline at their admission, which that warden proves
-  after catching up, and packages still held at the close, which are offered again and proved by
-  their NACKing warden meanwhile. The election fails only if, for one of ν − r + 1 targeted
-  wardens, that residual exceeds what it proves before `ready_deadline`: about k × (time left after
-  it caught up, `ready_deadline` included) / 0.9 s, or 4 × 1800 / 0.9 ≈ 8,000 packages for a warden
-  back at the close with 4 threads and 64,000 with 32 cores. Each needs its own census credential
-  and a valid ballot proof, and names its `voter_id` publicly. At the freeze each warden and each
-  verifier checks one complaint per excluded package (ν × m proofs of hub egress for m excluded,
-  not ν² × m), skipping the packages it listed itself. Raise `complaint_threads` or
-  `ready_deadline` (and `tally_deadline` with it) for a larger margin.
+  proof and 0.57 GB of memory per proof in flight; at P8, 0.57 s and 1.82 MB. Checking one takes
+  about 25 ms with the STARK verifier, on a hub pool of up to 8 threads. The hub's own path
+  (load, parse, store on the election worker) took 44 ms per 1 MiB complaint sent one at a time
+  in a release build with an instant verifier
+  (`the_hub_checks_an_uploaded_complaint_in_bounded_time`), so size about 70 ms per complaint end
+  to end; its throughput with uploads in parallel is not measured. With
+  `complaint_threads` = k a warden proves k / 0.9 complaints a second (4 threads: 4.4; 32 cores
+  with about 19 GiB free: 35), complaints of logged packages first. A bad package sent during
+  voting is NACKed, proved, uploaded and rejected at that rate while voting goes on; it costs the
+  close nothing. The close carries only the residual: every bad final package logged without its
+  targeted warden's proof. That is a package logged while the warden was offline at its admission;
+  one it NACKed when its NACKs no longer held (beyond `max_held_per_warden`, after
+  `max_unproven_nacks` strikes, or later than `nack_grace` because it was busy); and one
+  re-admitted after `quarantine_timeout` because the warden's proving was behind, which needs more
+  than k × 120 / 0.9 bad packages aimed at it within one `quarantine_timeout` (about 530 with 4
+  threads). All but the first need only voters, sent in the last minutes or under sustained load.
+  A package NACKed while the quarantine is full is refused, not logged. The election fails only
+  if, for one of ν − r + 1 targeted wardens, that residual exceeds what it proves before
+  `ready_deadline`: about k × (time left after it caught up, `ready_deadline` included) / 0.9 s, or
+  4 × 1800 / 0.9 ≈ 8,000 packages for a warden back at the close with 4 threads and 64,000 with 32
+  cores, and only while q of the other wardens can still ack them at admission. Each needs its own
+  census credential and a valid ballot proof, and names its `voter_id` publicly. At the freeze each
+  warden and each verifier checks one complaint per excluded package, skipping the packages it
+  listed itself: (ν − 1) × residual × 1.25 MB of hub egress to the wardens (ν = 5 and 8,000
+  packages: 40 GB) plus residual × 1.25 MB per verifier, and residual × 25 ms of checking each.
+  Raise `complaint_threads` or `ready_deadline` (and `tally_deadline` with it) for a larger margin.
 - Bandwidth. Every warden downloads every ballot proof, so hub egress is about ν × the ballot
   proof size per ballot (ν = 5 with 1.5 MB proofs: 7.5 MB per ballot, about 750 GB for 100,000
   ballots), and every auditor also downloads one complaint proof per excluded package. Smaller
