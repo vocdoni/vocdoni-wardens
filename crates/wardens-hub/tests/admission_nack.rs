@@ -152,6 +152,32 @@ impl Setup {
 /// Well under the 30 s `ack_timeout` of these tests (signing is slow in debug builds).
 const PROMPT: Duration = Duration::from_secs(15);
 
+/// One custody round on this machine: two SLH-DSA signatures' time (debug builds on a small
+/// runner sign far slower), at least 0.5 s. Timing tests scale their timeouts with it.
+async fn round() -> Duration {
+    let t = tokio::task::spawn_blocking(|| {
+        let t = Instant::now();
+        let sk = warden_sk(0);
+        wardens_protocol::batch::CustodyAck::create(
+            [0; 32],
+            0,
+            [0; 32],
+            [0; 32],
+            1,
+            1,
+            &sk,
+            &mut wardens_crypto::os_rng(),
+        )
+        .unwrap();
+        t.elapsed()
+    })
+    .await
+    .unwrap();
+    let u = (t * 2).max(Duration::from_millis(500));
+    eprintln!("custody round: {u:?}");
+    u
+}
+
 fn d(e: &BallotEnvelope) -> Digest {
     pkg_digest(&e.package)
 }
@@ -960,10 +986,14 @@ async fn a_mute_member_does_not_hold_alone_offers_for_ack_timeout() {
 async fn a_recovered_warden_clears_its_flag_on_readmission_offers() {
     // Warden 4 is flagged silent, then answers again; warden 1 holds P and NACKs it at
     // re-admission, and no first offer follows. Warden 4's answer to an ended re-admission
-    // offer clears its flag, so P is logged within two backoff steps.
+    // offer clears its flag, so P is logged within two backoff steps. Times scale with a round:
+    // the grace fits an alone offer's acks, and P is due after both first offers.
+    let u = round().await;
+    let grace = (u * 3).max(Duration::from_secs(4));
+    let qt = grace + u * 4;
     let mut s = Setup::new("flag-recovered", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(10);
-        cfg.timeouts.nack_grace = Duration::from_secs(4);
+        cfg.timeouts.quarantine_timeout = qt;
+        cfg.timeouts.nack_grace = grace;
         cfg.silent_batches = 1;
     })
     .await;
@@ -972,14 +1002,21 @@ async fn a_recovered_warden_clears_its_flag_on_readmission_offers() {
     s.submit(&[p.clone(), h]).await.expect("commits");
     s.c.wardens[3].set_behavior(|b| b.ack = false);
     s.submit(std::slice::from_ref(&x)).await.expect("commits");
-    s.c.wardens[3].set_behavior(|b| b.ack = true);
+    // Wardens 2-4 ack one round late, so warden 1's NACK ends each alone offer first: only a
+    // cleared flag lets the next one wait for their acks.
+    for w in 1..4 {
+        s.c.wardens[w].set_behavior(|b| {
+            b.ack = true;
+            b.ack_delay = u;
+        });
+    }
     let t = Instant::now();
     loop {
         if logged(&s.status(&p).await) {
             break;
         }
         assert!(
-            t.elapsed() < Duration::from_secs(45),
+            t.elapsed() < qt * 3 + grace * 2,
             "P kept out by a stale flag"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1070,16 +1107,18 @@ async fn a_late_answer_read_while_the_next_offer_waits_clears_the_flag() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_after_ack_timeout_but_within_the_grace_is_read() {
-    // The quorum comes before ack_timeout (2 s); warden 4's NACK comes after it but within
-    // nack_grace. The ack loop must keep reading commands until the grace ends.
+    // The quorum comes well before ack_timeout (3 rounds); warden 4's NACK comes after it (its
+    // delay is 4 rounds) but within nack_grace (8 rounds). The ack loop must keep reading
+    // commands until the grace ends.
+    let u = round().await;
     let mut s = Setup::new("grace-after-deadline", |cfg| {
-        cfg.timeouts.ack_timeout = Duration::from_secs(2);
-        cfg.timeouts.nack_grace = Duration::from_secs(10);
+        cfg.timeouts.ack_timeout = u * 3;
+        cfg.timeouts.nack_grace = u * 8;
     })
     .await;
     let (bad, h) = (s.ballot(0), s.ballot(1));
     s.nack(3, &[&bad]);
-    s.c.wardens[3].set_behavior(|b| b.ack_delay = Duration::from_secs(4));
+    s.c.wardens[3].set_behavior(|b| b.ack_delay = u * 4);
     let r = s.submit(&[bad.clone(), h]).await.expect("commits");
     assert_eq!(r.quarantined, vec![d(&bad)]);
     s.c.kill().await;
