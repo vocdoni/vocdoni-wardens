@@ -174,7 +174,7 @@ pub(crate) fn lookup_challenges<A: BaseAir<Val>>(
 
 /// Whether the ring hides the terminals of an accepted proof: false when the shared combiner
 /// `beta` lies in `F_p` (probability about 2^-64), or when no challenge can be replayed.
-pub(crate) fn ring_hides<A: BaseAir<Val>>(
+pub fn ring_hides<A: BaseAir<Val>>(
     airs: &[A],
     pvs: &[Vec<Val>],
     proof: &BatchProof<Config>,
@@ -219,7 +219,7 @@ pub(crate) fn with_base_field_beta<R>(times: usize, f: impl FnOnce() -> R) -> (R
 
 /// The terminal instance `i` would publish without its `blind` lookups: what an observer who
 /// knows or guesses the witness recomputes from the proof's public challenges.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub fn unmasked_terminal<A>(
     airs: &[A],
     i: usize,

@@ -83,26 +83,37 @@ pub enum ConfigError {
 }
 
 pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
+    fri_parameters_with(mmcs, BATCH_POW_BITS)
+}
+
+/// The profile's FRI parameters with another batch PoW, for statements taller than the ballot's
+/// (the batch-combination term loses a bit per doubling of the trace).
+pub const fn fri_parameters_with<M>(mmcs: M, batch_pow_bits: usize) -> FriParameters<M> {
     FriParameters {
         log_blowup: LOG_BLOWUP,
         log_final_poly_len: 0,
         max_log_arity: 1,
         num_queries: NUM_QUERIES,
-        batch_proof_of_work_bits: BATCH_POW_BITS,
+        batch_proof_of_work_bits: batch_pow_bits,
         commit_proof_of_work_bits: COMMIT_POW_BITS,
         query_proof_of_work_bits: QUERY_POW_BITS,
         mmcs,
     }
 }
 
-fn config_from_seeds(mmcs_seed: [u8; 32], pcs_seed: [u8; 32], codewords: usize) -> Config {
+fn config_from_seeds(
+    mmcs_seed: [u8; 32],
+    pcs_seed: [u8; 32],
+    codewords: usize,
+    batch_pow_bits: usize,
+) -> Config {
     let mmcs = Mmcs::new(
         FieldHash::new(Blake3),
         Compress::new(Blake3),
         0,
         StdRng::from_seed(mmcs_seed),
     );
-    let fri = fri_parameters(ChallengeMmcs::new(mmcs.clone()));
+    let fri = fri_parameters_with(ChallengeMmcs::new(mmcs.clone()), batch_pow_bits);
     let pcs = Pcs::new(
         Dft::default(),
         mmcs,
@@ -124,6 +135,12 @@ pub struct PublicConfig(Config);
 impl ProverConfig {
     /// Draws two independent seeds, one for the Merkle salts and one for the PCS codewords.
     pub fn from_os() -> Result<Self, ConfigError> {
+        Self::from_os_with_batch_pow::<BATCH_POW_BITS>()
+    }
+
+    /// `from_os` with batch PoW `B`; the verifier must use `PublicConfig::with_batch_pow::<B>`.
+    pub fn from_os_with_batch_pow<const B: usize>() -> Result<Self, ConfigError> {
+        const { assert!(B < 32) };
         let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
         for seed in seeds.iter_mut() {
             getrandom::fill(seed).map_err(ConfigError::Entropy)?;
@@ -132,6 +149,7 @@ impl ProverConfig {
             seeds[0],
             seeds[1],
             NUM_RANDOM_CODEWORDS,
+            B,
         )))
     }
 
@@ -142,7 +160,12 @@ impl ProverConfig {
         s[..8].copy_from_slice(&seed.to_le_bytes());
         let mut t = s;
         t[31] = 1;
-        Self(config_from_seeds(s, t, NUM_RANDOM_CODEWORDS))
+        Self(config_from_seeds(
+            s,
+            t,
+            NUM_RANDOM_CODEWORDS,
+            BATCH_POW_BITS,
+        ))
     }
 
     pub(crate) const fn inner(&self) -> &Config {
@@ -152,10 +175,17 @@ impl ProverConfig {
 
 impl PublicConfig {
     pub fn new() -> Self {
+        Self::with_batch_pow::<BATCH_POW_BITS>()
+    }
+
+    /// The public config of a statement proved with `ProverConfig::from_os_with_batch_pow::<B>`.
+    pub fn with_batch_pow<const B: usize>() -> Self {
+        const { assert!(B < 32) };
         Self(config_from_seeds(
             PUBLIC_SETUP_SEED,
             PUBLIC_SETUP_SEED,
             NUM_RANDOM_CODEWORDS,
+            B,
         ))
     }
 
@@ -174,7 +204,7 @@ impl Default for PublicConfig {
 /// degree is refused.
 #[cfg(test)]
 pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
-    ProverConfig(config_from_seeds([3; 32], [4; 32], n))
+    ProverConfig(config_from_seeds([3; 32], [4; 32], n, BATCH_POW_BITS))
 }
 
 #[cfg(test)]
@@ -184,21 +214,16 @@ mod tests {
     use ballot::cspvk::CspVk;
     use ballot::mode::BallotMode;
     use ballot::testing::fixture;
-    use p3_air::BaseAir;
-    use p3_air::symbolic::AirLayout;
     use p3_batch_stark::BatchProof;
     use p3_challenger::{CanObserve, GrindingChallenger};
     use p3_field::{PrimeCharacteristicRing, PrimeField64};
-    use p3_lookup::InteractionSymbolicBuilder;
     use p3_security::fri::FriRegime;
-    use p3_security::logup::{self, LogUpAir};
-    use p3_security::stark::{conjectured_security_report, proven_security_report};
-    use p3_security::{GrindingSites, InstanceShape, StarkAirParams};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
     use super::*;
     use crate::circuit::{ElectionCircuit, VerifyError};
+    use crate::security::{Instance, bounds};
     use crate::stark::StarkError;
     use crate::statement::Statement;
     use crate::wire::{decode_proof, encode_proof};
@@ -233,85 +258,13 @@ mod tests {
         }
     }
 
-    /// The statement's side of the bound, charged conservatively: one FRI opening batches all
-    /// tables, their constraints are summed (LogUp adds three per interaction) and every
-    /// interaction is charged at the largest height.
-    struct Instance {
-        air: StarkAirParams,
-        shape: InstanceShape,
-        logup: LogUpAir,
-    }
-
     fn instance(nu: u8, theta: u8, n: u8, max_weight: u64, lanes: u8) -> Instance {
         let f = fixture(nu, theta, mode(n), max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
         let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
         let st = Statement::new(&f.policy, &vk).unwrap();
         assert_eq!(st.tables.len(), 6, "the L0 batch has six tables");
-        let hiding = p3_uni_stark::OpeningShape::hiding(NUM_RANDOM_CODEWORDS);
-        let (mut constraints, mut batched, mut interactions, mut width, mut log_height) =
-            (0, 0, 0, 0, 0);
-        for (air, &height) in st.tables.iter().zip(&st.heights) {
-            let layout = AirLayout::from_air::<Val>(air);
-            let b = InteractionSymbolicBuilder::<Val, Challenge>::from_air(air, layout);
-            let globals = b.global_interactions();
-            constraints += b.base_constraints().len() + 3 * globals.len();
-            batched += p3_batch_stark::num_batched_openings(
-                BaseAir::<Val>::width(air),
-                !BaseAir::<Val>::main_next_row_columns(air).is_empty(),
-                BaseAir::<Val>::preprocessed_width(air),
-                !BaseAir::<Val>::preprocessed_next_row_columns(air).is_empty(),
-                1 << LOG_BLOWUP,
-                globals.len(),
-                2,
-                hiding,
-            );
-            interactions += globals.len();
-            width = globals
-                .iter()
-                .map(|i| i.fields.len())
-                .fold(width, usize::max);
-            log_height = log_height.max(height.trailing_zeros() as usize);
-        }
-        Instance {
-            air: StarkAirParams {
-                num_constraints: constraints,
-                max_constraint_degree: 4,
-                num_quotient_chunks: 8,
-                max_combo: 2,
-            },
-            // ZK doubles the trace domain.
-            shape: InstanceShape {
-                log_trace_length: log_height + 1,
-                modulus_bits: 128,
-                collision_resistance: 128,
-                num_batched_functions: batched,
-            },
-            logup: LogUpAir {
-                num_interactions: interactions,
-                max_message_width: width,
-            },
-        }
-    }
-
-    /// Conjectured bits, proven list-decoding bits and both binding labels at `regime`.
-    fn bounds(
-        regime: &FriRegime,
-        grinding: &GrindingSites,
-        i: &Instance,
-    ) -> (f64, f64, &'static str, &'static str, f64) {
-        let logup = logup::security_term(&i.logup, &i.shape, grinding);
-        let conj =
-            conjectured_security_report(regime, &i.air, &i.shape, logup.as_slice(), grinding);
-        let prov = proven_security_report(regime, &i.air, &i.shape, logup.as_slice(), grinding);
-        let ldr = prov.ldr.as_ref();
-        (
-            conj.security_bits(),
-            ldr.map_or(0.0, |r| r.security_bits()),
-            conj.binding().label,
-            ldr.map_or("none", |r| r.binding().label),
-            logup.map_or(f64::INFINITY, |t| t.bits.bits()),
-        )
+        crate::security::instance(&st.tables, &st.heights)
     }
 
     fn passes(conj: f64, ldr: f64) -> bool {
