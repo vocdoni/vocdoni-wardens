@@ -219,7 +219,7 @@ pub(crate) fn with_base_field_beta<R>(times: usize, f: impl FnOnce() -> R) -> (R
 
 /// The terminal instance `i` would publish without its `blind` lookups: what an observer who
 /// knows or guesses the witness recomputes from the proof's public challenges.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub fn unmasked_terminal<A>(
     airs: &[A],
     i: usize,

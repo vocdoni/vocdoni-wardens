@@ -6,6 +6,8 @@ pub mod bus;
 pub mod circuit;
 pub mod config;
 pub mod groups;
+#[cfg(any(test, feature = "security"))]
+pub mod security;
 pub mod stark;
 pub mod statement;
 pub mod tables;
