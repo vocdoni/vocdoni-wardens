@@ -281,7 +281,7 @@ impl FakeWarden {
         let (tx, rx) = oneshot::channel();
         conn.replies.lock().unwrap().insert(id, tx);
         conn.out.send(Frame { id, msg }).ok()?;
-        tokio::time::timeout(Duration::from_secs(20), rx)
+        tokio::time::timeout(super::sc(Duration::from_secs(20)), rx)
             .await
             .ok()?
             .ok()
@@ -355,7 +355,7 @@ async fn next_frame<S>(stream: &mut S) -> Option<Frame<HubToWarden>>
 where
     S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    let m = tokio::time::timeout(Duration::from_secs(10), stream.next())
+    let m = tokio::time::timeout(super::sc(Duration::from_secs(10)), stream.next())
         .await
         .ok()??
         .ok()?;

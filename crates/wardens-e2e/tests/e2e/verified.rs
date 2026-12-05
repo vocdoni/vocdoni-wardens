@@ -10,23 +10,24 @@ use wardens_sdk::{RetryPolicy, SdkError};
 
 use crate::harness::*;
 
+/// Every timer scales with signing speed (`harness::slowdown`).
 pub fn timeouts(ack: Duration) -> HubTimeouts {
     HubTimeouts {
-        ack_timeout: ack,
-        ceremony_timeout: Duration::from_secs(30),
-        report_timeout: Duration::from_secs(10),
-        tally_deadline: Duration::from_secs(120),
-        partial_grace: Duration::from_millis(300),
+        ack_timeout: sc(ack),
+        ceremony_timeout: sc(Duration::from_secs(30)),
+        report_timeout: sc(Duration::from_secs(10)),
+        tally_deadline: sc(Duration::from_secs(120)),
+        partial_grace: sc(Duration::from_millis(300)),
         tick: Duration::from_millis(200),
-        auth_timeout: Duration::from_secs(60),
-        ready_deadline: Duration::from_secs(60),
-        transfer_idle: Duration::from_secs(60),
-        transfer_deadline: Duration::from_secs(900),
-        quarantine_timeout: Duration::from_secs(120),
-        nack_grace: Duration::from_secs(10),
-        reconnect_grace: Duration::from_secs(2),
-        progress_stall: Duration::from_secs(60),
-        max_tally_deadline: Duration::from_secs(24 * 3600),
+        auth_timeout: sc(Duration::from_secs(60)),
+        ready_deadline: sc(Duration::from_secs(60)),
+        transfer_idle: sc(Duration::from_secs(60)),
+        transfer_deadline: sc(Duration::from_secs(900)),
+        quarantine_timeout: sc(Duration::from_secs(120)),
+        nack_grace: sc(Duration::from_secs(10)),
+        reconnect_grace: sc(Duration::from_secs(2)),
+        progress_stall: sc(Duration::from_secs(60)),
+        max_tally_deadline: sc(Duration::from_secs(24 * 3600)),
     }
 }
 
@@ -128,7 +129,7 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
     assert_eq!(served.proofs, want, "the hub serves each package's proof");
 
     c.close(&e).await;
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     let expected = expected_tally(1, &votes, &[]);
     assert_eq!(r.result.unwrap().tally, expected);
@@ -220,7 +221,7 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
 
     // A dishonest hub serves batch 0 with one proof replaced.
     let hub_db = rusqlite::Connection::open(c.hub_db_path()).unwrap();
-    hub_db.busy_timeout(Duration::from_secs(10)).unwrap();
+    hub_db.busy_timeout(sc(Duration::from_secs(10))).unwrap();
     let original: Vec<u8> = hub_db
         .query_row(
             "SELECT proof FROM log_proofs WHERE batch_no = 0 AND position = 1",
@@ -244,9 +245,11 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
     c.restart_warden(3).await;
     c.wait_connected(&[3], CONNECT_TIMEOUT).await;
     // Reconcile rounds try the catch-up; wait until two were refused, and none stored the batch.
-    wait_until("two refused catch-ups", Duration::from_secs(60), || async {
-        (c.warden_metrics(3).batches_refused >= 2).then_some(())
-    })
+    wait_until(
+        "two refused catch-ups",
+        sc(Duration::from_secs(60)),
+        || async { (c.warden_metrics(3).batches_refused >= 2).then_some(()) },
+    )
     .await;
     assert_eq!(
         stored_packages(&c, 3),
@@ -256,9 +259,11 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
 
     // With the real proof back the same catch-up stores it: the proof was the only obstacle.
     set_proof(&original);
-    wait_until("warden 3 caught up", Duration::from_secs(30), || async {
-        (stored_packages(&c, 3) == 4).then_some(())
-    })
+    wait_until(
+        "warden 3 caught up",
+        sc(Duration::from_secs(30)),
+        || async { (stored_packages(&c, 3) == 4).then_some(()) },
+    )
     .await;
     c.shutdown().await;
 }
@@ -288,7 +293,7 @@ async fn verified_one_valid_complaint_excludes() {
     c.submit(&e, with_proofs(ballots)).await;
     c.close(&e).await;
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     let ex = c.client().exclusions(&e.id).await.unwrap();
     assert!(

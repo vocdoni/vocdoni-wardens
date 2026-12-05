@@ -82,9 +82,14 @@ fn base(cfg: &mut wardens_hub::HubConfig) {
     cfg.validator = Some(Arc::new(AnyProof));
     cfg.complaint_verifier = Some(Arc::new(Verifiers));
     cfg.tally_verifier = Some(Arc::new(Verifiers));
-    cfg.timeouts.ack_timeout = Duration::from_secs(30);
+    cfg.timeouts.ack_timeout = sc(Duration::from_secs(30));
     // Every warden answers, so the adaptive wait ends early; a slow NACK still counts.
-    cfg.timeouts.nack_grace = Duration::from_secs(20);
+    cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
+    // The rest of the shared fast timeouts this file relies on, scaled the same way.
+    let t = &mut cfg.timeouts;
+    t.ceremony_timeout = sc(t.ceremony_timeout);
+    t.reconnect_grace = sc(t.reconnect_grace);
+    t.quarantine_timeout = sc(t.quarantine_timeout);
 }
 
 impl Setup {
@@ -138,7 +143,10 @@ impl Setup {
             if ok(&s) {
                 return;
             }
-            assert!(t.elapsed() < Duration::from_secs(30), "{what}: still {s:?}");
+            assert!(
+                t.elapsed() < sc(Duration::from_secs(30)),
+                "{what}: still {s:?}"
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -149,33 +157,15 @@ impl Setup {
     }
 }
 
-/// Well under the 30 s `ack_timeout` of these tests (signing is slow in debug builds).
-const PROMPT: Duration = Duration::from_secs(15);
+/// Well under the `ack_timeout` of these tests (half of it; both scale with signing speed).
+fn prompt() -> Duration {
+    sc(Duration::from_secs(15))
+}
 
-/// One custody round on this machine: two SLH-DSA signatures' time (debug builds on a small
-/// runner sign far slower), at least 0.5 s. Timing tests scale their timeouts with it.
+/// One custody round here: 5.7 s on the machine the timings were tuned on, scaled (see
+/// `common::slowdown`).
 async fn round() -> Duration {
-    let t = tokio::task::spawn_blocking(|| {
-        let t = Instant::now();
-        let sk = warden_sk(0);
-        wardens_protocol::batch::CustodyAck::create(
-            [0; 32],
-            0,
-            [0; 32],
-            [0; 32],
-            1,
-            1,
-            &sk,
-            &mut wardens_crypto::os_rng(),
-        )
-        .unwrap();
-        t.elapsed()
-    })
-    .await
-    .unwrap();
-    let u = (t * 2).max(Duration::from_millis(500));
-    eprintln!("custody round: {u:?}");
-    u
+    sc(Duration::from_millis(5700))
 }
 
 fn d(e: &BallotEnvelope) -> Digest {
@@ -194,7 +184,7 @@ async fn a_package_two_wardens_nack_is_held_and_the_rest_commits_at_once() {
     s.nack(1, &[&b[1]]);
     let t = Instant::now();
     let r = s.submit(&b).await.expect("the rest commits");
-    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     assert_eq!(r.quarantined, vec![d(&b[1])]);
     assert!(r.refused.is_empty());
     assert_eq!(r.certificate.k, 2);
@@ -214,14 +204,14 @@ async fn a_refused_hold_takes_the_package_out_and_never_times_the_batch_out() {
     s.nack(1, &[&b[1], &b[2]]);
     let t = Instant::now();
     let r = s.submit(&b[..2]).await.expect("the rest commits");
-    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     assert_eq!((r.refused, r.quarantined), (vec![d(&b[1])], vec![]));
     assert_eq!(s.status(&b[1]).await, PackageStatus::Unknown);
     // Alone in its batch: refused to the submitter, at once.
     let e = s.submit(&b[2..]).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::BatchRejected);
     assert_eq!(e.batch_errors, vec![(0, AdmissionError::QuarantineFull)]);
-    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     s.c.kill().await;
 }
 
@@ -235,7 +225,7 @@ async fn more_than_nu_minus_q_nacks_end_the_offer_at_once() {
     let t = Instant::now();
     let e = s.submit(&[b]).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::InsufficientCustody);
-    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     s.c.kill().await;
 }
 
@@ -278,7 +268,7 @@ async fn resending_a_superseded_package_is_a_duplicate() {
     );
     // p2 cancelled p1 (the committee is told), and p1 sent again costs no offer.
     let resolved = s.c.wardens[2]
-        .wait_push(Duration::from_secs(5), |m| {
+        .wait_push(sc(Duration::from_secs(5)), |m| {
             matches!(m, HubToWarden::QuarantineResolved { digests, .. } if digests == &[d(&p1)])
         })
         .await;
@@ -327,8 +317,8 @@ async fn a_valid_complaint_rejects_once_and_later_ones_are_not_stored() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_readmission_is_retried_and_not_lost() {
     let mut s = Setup::new("readmit-retry", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
-        cfg.timeouts.ack_timeout = Duration::from_secs(10);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
+        cfg.timeouts.ack_timeout = sc(Duration::from_secs(10));
     })
     .await;
     let b = [s.ballot(0), s.ballot(1)];
@@ -340,7 +330,7 @@ async fn a_failed_readmission_is_retried_and_not_lost() {
     }
     let r = s.submit(&b).await.expect("commits");
     assert_eq!(r.quarantined, vec![held]);
-    tokio::time::sleep(Duration::from_secs(14)).await;
+    tokio::time::sleep(sc(Duration::from_secs(14))).await;
     assert!(matches!(
         s.status(&b[1]).await,
         PackageStatus::Quarantined { .. }
@@ -355,8 +345,8 @@ async fn a_failed_readmission_is_retried_and_not_lost() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_close_waits_until_no_package_is_held() {
     let mut s = Setup::new("close-waits", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
-        cfg.timeouts.ack_timeout = Duration::from_secs(10);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
+        cfg.timeouts.ack_timeout = sc(Duration::from_secs(10));
     })
     .await;
     let b = [s.ballot(0), s.ballot(1)];
@@ -373,13 +363,13 @@ async fn the_close_waits_until_no_package_is_held() {
         ElectionState::Ready,
         "the close waits for the held package"
     );
-    tokio::time::sleep(Duration::from_secs(14)).await;
+    tokio::time::sleep(sc(Duration::from_secs(14))).await;
     assert_eq!(s.c.http.info(&eid).await.state, ElectionState::Ready);
     for w in 1..4 {
         s.c.wardens[w].set_behavior(|b| b.silent_for.clear());
     }
     s.c.http
-        .wait_state(&eid, Duration::from_secs(30), |st| {
+        .wait_state(&eid, sc(Duration::from_secs(30)), |st| {
             st != ElectionState::Ready
         })
         .await;
@@ -390,7 +380,7 @@ async fn the_close_waits_until_no_package_is_held() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_warden_whose_nacks_go_unproven_is_ignored_for_good() {
     let mut s = Setup::new("nack-strikes", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
         cfg.max_unproven_nacks = 1;
     })
     .await;
@@ -411,7 +401,7 @@ async fn a_warden_whose_nacks_go_unproven_is_ignored_for_good() {
         cfg.validator = Some(Arc::new(AnyProof));
         cfg.complaint_verifier = Some(Arc::new(Verifiers));
         cfg.tally_verifier = Some(Arc::new(Verifiers));
-        cfg.timeouts.nack_grace = Duration::from_secs(20);
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
         cfg.max_unproven_nacks = 1;
     })
     .await;
@@ -440,7 +430,7 @@ async fn a_warden_at_its_hold_cap_holds_nothing_more() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_package_nacked_again_at_readmission_is_offered_alone() {
     let mut s = Setup::new("readmit-isolate", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
     })
     .await;
     let b = [s.ballot(0), s.ballot(1), s.ballot(2)];
@@ -484,14 +474,14 @@ async fn the_hub_checks_an_uploaded_complaint_in_bounded_time() {
     }
     let each = t.elapsed() / 32;
     eprintln!("hub complaint check with an instant verifier: {each:?} per 1 MiB complaint");
-    assert!(each < Duration::from_secs(1), "{each:?}");
+    assert!(each < sc(Duration::from_secs(1)), "{each:?}");
     s.c.kill().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stays_ignored() {
     let mut s = Setup::new("nack-reversal", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
         cfg.max_unproven_nacks = 2;
     })
     .await;
@@ -588,7 +578,7 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
         assert_eq!(r, Some(HubToWarden::Ok));
     }
     s.c.http
-        .wait_state(&eid, Duration::from_secs(30), |st| {
+        .wait_state(&eid, sc(Duration::from_secs(30)), |st| {
             st == ElectionState::Tallying
         })
         .await;
@@ -602,8 +592,8 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_early_close_survives_a_hub_restart() {
     let tweak = |cfg: &mut wardens_hub::HubConfig| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
-        cfg.timeouts.ack_timeout = Duration::from_secs(10);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
+        cfg.timeouts.ack_timeout = sc(Duration::from_secs(10));
     };
     let mut s = Setup::new("close-restart", tweak).await;
     let b = [s.ballot(0), s.ballot(1)];
@@ -625,7 +615,7 @@ async fn an_early_close_survives_a_hub_restart() {
         s.c.wardens[w].set_behavior(|b| b.silent_for.clear());
     }
     s.c.http
-        .wait_state(&eid, Duration::from_secs(30), |st| {
+        .wait_state(&eid, sc(Duration::from_secs(30)), |st| {
             st != ElectionState::Ready
         })
         .await;
@@ -638,7 +628,7 @@ async fn unloggable_held_packages_do_not_delay_honest_batches() {
     // Sixteen held packages that warden 1 NACKs, and warden 4 down: none can reach q = 3 again.
     // Their re-admission offers end at once and take turns with honest batches.
     let mut s = Setup::new("readmit-flood", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
     })
     .await;
     let bad: Vec<BallotEnvelope> = (0..16).map(|v| s.ballot(v)).collect();
@@ -649,10 +639,10 @@ async fn unloggable_held_packages_do_not_delay_honest_batches() {
     let r = s.submit(&first).await.expect("the honest one commits");
     assert_eq!(r.quarantined.len(), 16);
     s.c.wardens[3].disconnect();
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(sc(Duration::from_secs(3))).await;
     let t = Instant::now();
     s.submit(std::slice::from_ref(&h2)).await.expect("commits");
-    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     assert!(matches!(
         s.status(&bad[0]).await,
         PackageStatus::Quarantined { .. }
@@ -668,7 +658,7 @@ async fn nacks_that_hold_nothing_take_a_package_out_once_q_is_out_of_reach() {
     let mut s = Setup::new("nack-parked", |cfg| {
         cfg.max_held_per_warden = 1;
         // p0 stays unoffered, so both wardens stay at their cap.
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(600);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(600));
     })
     .await;
     let (p0, p1, bad, h, h2) = (
@@ -687,24 +677,24 @@ async fn nacks_that_hold_nothing_take_a_package_out_once_q_is_out_of_reach() {
         .submit(&[h.clone(), bad.clone()])
         .await
         .expect("the honest one commits");
-    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     assert_eq!(r.quarantined, vec![d(&bad)]);
     assert!(logged(&s.status(&h).await));
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(sc(Duration::from_secs(3))).await;
     assert!(matches!(
         s.status(&bad).await,
         PackageStatus::Quarantined { .. }
     ));
     let t = Instant::now();
     s.submit(std::slice::from_ref(&h2)).await.expect("commits");
-    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     s.c.kill().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
     let mut s = Setup::new("readmit-complaint", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(6);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(6));
     })
     .await;
     let b = [s.ballot(0), s.ballot(1)];
@@ -712,12 +702,12 @@ async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
     s.submit(&b).await.expect("commits");
     // The others ack the re-admission offer slowly; warden 1's proof lands meanwhile.
     for w in 1..4 {
-        s.c.wardens[w].set_behavior(|b| b.ack_delay = Duration::from_secs(6));
+        s.c.wardens[w].set_behavior(|b| b.ack_delay = sc(Duration::from_secs(6)));
     }
     s.c.wardens[0].drain_pushes();
     let bytes = b[1].package.clone();
     let offered = s.c.wardens[0]
-        .wait_push(Duration::from_secs(20), |m| {
+        .wait_push(sc(Duration::from_secs(20)), |m| {
             matches!(m, HubToWarden::CustodyOffer { packages, .. } if packages.contains(&bytes))
         })
         .await;
@@ -732,7 +722,7 @@ async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
         s.c.wardens[0].send_initiated(up).await,
         Some(HubToWarden::Ok)
     );
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    tokio::time::sleep(sc(Duration::from_secs(10))).await;
     assert!(
         matches!(
             s.status(&b[1]).await,
@@ -746,7 +736,7 @@ async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_warden_stops_being_waited_for_until_it_answers_again() {
     let mut s = Setup::new("nack-silent", |cfg| {
-        cfg.timeouts.nack_grace = Duration::from_secs(8);
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(8));
         cfg.silent_batches = 2;
     })
     .await;
@@ -759,11 +749,11 @@ async fn a_silent_warden_stops_being_waited_for_until_it_answers_again() {
         took.push(t.elapsed());
     }
     assert!(
-        took[..2].iter().all(|t| *t >= Duration::from_secs(8)),
+        took[..2].iter().all(|t| *t >= sc(Duration::from_secs(8))),
         "{took:?}"
     );
     assert!(
-        took[2..].iter().all(|t| *t < Duration::from_secs(7)),
+        took[2..].iter().all(|t| *t < sc(Duration::from_secs(7))),
         "{took:?}"
     );
     s.c.kill().await;
@@ -796,16 +786,16 @@ async fn an_unloggable_package_backs_off_between_offers() {
     // Held, then unloggable (warden 1 NACKs it, warden 4 is down): offered again 3, 6, 12 s
     // apart, not at every step.
     let mut s = Setup::new("readmit-backoff", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(3);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(3));
     })
     .await;
     let (bad, h) = (s.ballot(0), s.ballot(1));
     s.nack(0, &[&bad]);
     s.submit(&[bad.clone(), h]).await.expect("commits");
     s.c.wardens[3].disconnect();
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(sc(Duration::from_secs(5))).await;
     s.c.wardens[1].drain_pushes();
-    tokio::time::sleep(Duration::from_secs(12)).await;
+    tokio::time::sleep(sc(Duration::from_secs(12))).await;
     let offers = s.c.wardens[1]
         .drain_pushes()
         .iter()
@@ -820,19 +810,19 @@ async fn a_warden_reconnecting_within_the_grace_still_acks_the_offer() {
     // Warden 1 NACKs every offer (nothing to take out), so q = 3 needs wardens 2-4; warden 4
     // is away when the batch is offered and back 2 s later, within reconnect_grace.
     let mut s = Setup::new("offer-reconnect", |cfg| {
-        cfg.timeouts.reconnect_grace = Duration::from_secs(10);
+        cfg.timeouts.reconnect_grace = sc(Duration::from_secs(10));
     })
     .await;
     s.c.wardens[0].set_behavior(|b| b.nack_bogus = true);
     let e = s.ballot(0);
     s.c.wardens[3].disconnect();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(sc(Duration::from_millis(500))).await;
     let (http, path) = (s.c.http.clone(), routes::batches(&s.org.eid()));
     let body = encode(&s.org.batch(vec![e.clone()])).unwrap();
     let addr = s.c.addr();
     let w4 = &mut s.c.wardens[3];
     let back = async {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(sc(Duration::from_secs(2))).await;
         w4.reconnect(addr).await;
     };
     let ((status, body), ()) = tokio::join!(http.post(&path, body), back);
@@ -847,8 +837,8 @@ async fn readmission_commits_do_not_flag_a_slow_warden_silent() {
     // grace) go without it; it must still be waited for, so its later NACK holds.
     let mut s = Setup::new("silent-readmit", |cfg| {
         // Both packages are held before either is due, and due some seconds apart.
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(25);
-        cfg.timeouts.nack_grace = Duration::from_secs(8);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(25));
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(8));
         cfg.silent_batches = 2;
     })
     .await;
@@ -856,7 +846,7 @@ async fn readmission_commits_do_not_flag_a_slow_warden_silent() {
     let held: Vec<BallotEnvelope> = (0..2).map(|v| s.ballot(v)).collect();
     let digests: Vec<Digest> = held.iter().map(d).collect();
     s.c.wardens[3].set_behavior(|b| {
-        b.ack_delay = Duration::from_secs(3);
+        b.ack_delay = sc(Duration::from_secs(3));
         b.silent_for = digests;
     });
     s.nack(0, &held.iter().collect::<Vec<_>>());
@@ -879,7 +869,7 @@ async fn readmission_commits_do_not_flag_a_slow_warden_silent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_answer_within_the_grace_clears_the_silent_flag() {
     let mut s = Setup::new("silent-late", |cfg| {
-        cfg.timeouts.nack_grace = Duration::from_secs(8);
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(8));
         cfg.silent_batches = 1;
     })
     .await;
@@ -889,11 +879,11 @@ async fn a_late_answer_within_the_grace_clears_the_silent_flag() {
     s.submit(std::slice::from_ref(&a)).await.expect("commits");
     s.c.wardens[3].set_behavior(|b| {
         b.ack = true;
-        b.ack_delay = Duration::from_secs(2);
+        b.ack_delay = sc(Duration::from_secs(2));
     });
     let b = s.ballot(1);
     s.submit(std::slice::from_ref(&b)).await.expect("commits");
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(sc(Duration::from_secs(3))).await;
     // Its late answer cleared the flag: its NACK of the next batch is waited for and holds.
     let (bad, h) = (s.ballot(2), s.ballot(3));
     s.nack(3, &[&bad]);
@@ -908,7 +898,7 @@ async fn held_honest_packages_are_readmitted_while_alone_offers_are_queued() {
     // window), each alone offer slowed by their NACK delay; a package warden 2 lies about is held
     // after them. The queues alternate: it is logged while most alone offers are still queued.
     let mut s = Setup::new("readmit-alternate", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(2);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(2));
     })
     .await;
     let bad: Vec<BallotEnvelope> = (0..16).map(|v| s.ballot(v)).collect();
@@ -918,9 +908,9 @@ async fn held_honest_packages_are_readmitted_while_alone_offers_are_queued() {
     s.nack(1, &[&honest]);
     assert!(s.submit(&bad).await.is_err(), "all held");
     for w in [0, 2] {
-        s.c.wardens[w].set_behavior(|b| b.ack_delay = Duration::from_secs(1));
+        s.c.wardens[w].set_behavior(|b| b.ack_delay = sc(Duration::from_secs(1)));
     }
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(sc(Duration::from_secs(5))).await;
     assert!(
         s.submit(std::slice::from_ref(&honest)).await.is_err(),
         "held"
@@ -940,7 +930,7 @@ async fn held_honest_packages_are_readmitted_while_alone_offers_are_queued() {
         if logged(&s.status(&honest).await) {
             break;
         }
-        assert!(t.elapsed() < Duration::from_secs(60), "never logged");
+        assert!(t.elapsed() < sc(Duration::from_secs(60)), "never logged");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
@@ -957,8 +947,8 @@ async fn a_mute_member_does_not_hold_alone_offers_for_ack_timeout() {
     // package warden 1 NACKs then cannot reach q = 3 at re-admission, and its offers must end
     // at once instead of lasting ack_timeout (30 s) ahead of honest batches.
     let mut s = Setup::new("readmit-mute", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
-        cfg.timeouts.nack_grace = Duration::from_secs(1);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(1));
         cfg.silent_batches = 2;
     })
     .await;
@@ -970,11 +960,11 @@ async fn a_mute_member_does_not_hold_alone_offers_for_ack_timeout() {
     let (bad, h) = (s.ballot(5), s.ballot(6));
     s.nack(0, &[&bad]);
     s.submit(&[bad.clone(), h]).await.expect("commits");
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(sc(Duration::from_secs(3))).await;
     let e = s.ballot(7);
     let t = Instant::now();
     s.submit(std::slice::from_ref(&e)).await.expect("commits");
-    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     assert!(matches!(
         s.status(&bad).await,
         PackageStatus::Quarantined { .. }
@@ -989,7 +979,7 @@ async fn a_recovered_warden_clears_its_flag_on_readmission_offers() {
     // offer clears its flag, so P is logged within two backoff steps. Times scale with a round:
     // the grace fits an alone offer's acks, and P is due after both first offers.
     let u = round().await;
-    let grace = (u * 3).max(Duration::from_secs(4));
+    let grace = (u * 3).max(sc(Duration::from_secs(4)));
     let qt = grace + u * 4;
     let mut s = Setup::new("flag-recovered", |cfg| {
         cfg.timeouts.quarantine_timeout = qt;
@@ -1033,7 +1023,7 @@ async fn flag_cleared_by(
     then: impl Fn(&mut Behavior),
 ) -> bool {
     let mut s = Setup::new(name, |cfg| {
-        cfg.timeouts.nack_grace = Duration::from_secs(grace_s);
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(grace_s));
         cfg.silent_batches = 1;
     })
     .await;
@@ -1047,15 +1037,15 @@ async fn flag_cleared_by(
     let b = s.ballot(1);
     s.submit(std::slice::from_ref(&b)).await.expect("commits");
     if wait_before_c {
-        tokio::time::sleep(Duration::from_secs(7)).await;
+        tokio::time::sleep(sc(Duration::from_secs(7))).await;
         s.c.wardens[3].set_behavior(|b| {
             b.ack_tamper = AckTamper::None;
-            b.ack_delay = Duration::from_secs(1);
+            b.ack_delay = sc(Duration::from_secs(1));
         });
     } else {
         // Batch C reaches q (about 4 s in) after warden 4's late answer to B (about 2.5 s in)
         // and before its NACK of C (about 6 s in): only a cleared flag waits for that NACK.
-        s.c.wardens[1].set_behavior(|b| b.ack_delay = Duration::from_secs(3));
+        s.c.wardens[1].set_behavior(|b| b.ack_delay = sc(Duration::from_secs(3)));
     }
     let (bad, h) = (s.ballot(2), s.ballot(3));
     s.nack(3, &[&bad]);
@@ -1066,7 +1056,7 @@ async fn flag_cleared_by(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_answers_outside_the_grace_or_forged_do_not_clear_the_flag() {
-    let late = |b: &mut Behavior| b.ack_delay = Duration::from_secs(5);
+    let late = |b: &mut Behavior| b.ack_delay = sc(Duration::from_secs(5));
     assert!(
         !flag_cleared_by("late-outside", 3, true, late).await,
         "outside nack_grace"
@@ -1074,7 +1064,7 @@ async fn late_answers_outside_the_grace_or_forged_do_not_clear_the_flag() {
     // Forged acks come late (after the commit, within the grace), as a real late answer does.
     let wrong = |b: &mut Behavior| {
         b.ack_tamper = AckTamper::WrongDb;
-        b.ack_delay = Duration::from_millis(1500);
+        b.ack_delay = sc(Duration::from_millis(1500));
     };
     assert!(
         !flag_cleared_by("late-wrong-db", 3, true, wrong).await,
@@ -1082,7 +1072,7 @@ async fn late_answers_outside_the_grace_or_forged_do_not_clear_the_flag() {
     );
     let other = |b: &mut Behavior| {
         b.ack_tamper = AckTamper::OtherIndex;
-        b.ack_delay = Duration::from_millis(1500);
+        b.ack_delay = sc(Duration::from_millis(1500));
     };
     assert!(
         !flag_cleared_by("late-other-index", 3, true, other).await,
@@ -1090,7 +1080,7 @@ async fn late_answers_outside_the_grace_or_forged_do_not_clear_the_flag() {
     );
     let forged = |b: &mut Behavior| {
         b.ack_tamper = AckTamper::BadSig;
-        b.ack_delay = Duration::from_millis(1500);
+        b.ack_delay = sc(Duration::from_millis(1500));
     };
     assert!(
         !flag_cleared_by("late-bad-sig", 3, true, forged).await,
@@ -1101,7 +1091,7 @@ async fn late_answers_outside_the_grace_or_forged_do_not_clear_the_flag() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_answer_read_while_the_next_offer_waits_clears_the_flag() {
     // Its answer to batch B arrives while batch C is offered (the ack-loop path).
-    let slow = |b: &mut Behavior| b.ack_delay = Duration::from_millis(2500);
+    let slow = |b: &mut Behavior| b.ack_delay = sc(Duration::from_millis(2500));
     assert!(flag_cleared_by("late-in-loop", 8, false, slow).await);
 }
 
@@ -1129,8 +1119,8 @@ async fn an_alone_readmission_offer_waits_at_most_nack_grace() {
     // Warden 4 acks first offers but ignores re-admission offers of P (never flagged), and
     // warden 1 NACKs P: its alone offer ends at nack_grace, not ack_timeout (30 s).
     let mut s = Setup::new("alone-cap", |cfg| {
-        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
-        cfg.timeouts.nack_grace = Duration::from_secs(2);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(2));
     })
     .await;
     let (p, h) = (s.ballot(0), s.ballot(1));
@@ -1138,10 +1128,10 @@ async fn an_alone_readmission_offer_waits_at_most_nack_grace() {
     let held = d(&p);
     s.c.wardens[3].set_behavior(|b| b.silent_for = vec![held]);
     s.submit(&[p.clone(), h]).await.expect("commits");
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(sc(Duration::from_secs(3))).await;
     let e = s.ballot(2);
     let t = Instant::now();
     s.submit(std::slice::from_ref(&e)).await.expect("commits");
-    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     s.c.kill().await;
 }

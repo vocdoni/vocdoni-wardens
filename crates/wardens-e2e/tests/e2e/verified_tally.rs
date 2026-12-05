@@ -30,7 +30,7 @@ fn warden_rows(c: &Cluster, i: usize, table: &str) -> i64 {
 
 fn hub_db(c: &Cluster) -> rusqlite::Connection {
     let db = rusqlite::Connection::open(c.hub_db_path()).unwrap();
-    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.busy_timeout(sc(Duration::from_secs(10))).unwrap();
     db
 }
 
@@ -41,8 +41,8 @@ fn attacked_cluster(attack: FreezeAttack) -> ClusterConfig {
         freeze_attack: Some(attack),
         ..verified_cluster(3, Duration::from_secs(20))
     };
-    cfg.hub.tally_deadline = Duration::from_secs(20);
-    cfg.node.reconcile_interval = Duration::from_secs(600);
+    cfg.hub.tally_deadline = sc(Duration::from_secs(20));
+    cfg.node.reconcile_interval = sc(Duration::from_secs(600));
     cfg
 }
 
@@ -74,7 +74,7 @@ async fn verified_tally_and_voter_receipts() {
     // waits a grace period after theta sums and nothing observable orders the third, so this
     // test keeps a long grace.
     let mut cfg = verified_cluster(3, Duration::from_secs(20));
-    cfg.hub.partial_grace = Duration::from_secs(5);
+    cfg.hub.partial_grace = sc(Duration::from_secs(5));
     let c = Cluster::start("vt-happy", cfg).await;
     let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
     // Batch 0: voters 0-4 vote 1; voter 5's package fails at wardens 1 and 2, which NACK it
@@ -91,7 +91,7 @@ async fn verified_tally_and_voter_receipts() {
         r0.certificate.k, 5,
         "the honest packages are logged at once"
     );
-    let status = wait_until("voter 5 rejected", Duration::from_secs(30), || async {
+    let status = wait_until("voter 5 rejected", sc(Duration::from_secs(30)), || async {
         match c
             .client()
             .package_status(&e.id, &pkg_digest(&b0[5].package))
@@ -119,7 +119,7 @@ async fn verified_tally_and_voter_receipts() {
     c.submit(&e, b1.clone()).await;
     c.close(&e).await;
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     let expected = vec![4];
     assert_eq!(
@@ -285,7 +285,7 @@ async fn verified_lying_wardens_are_rejected() {
         .await;
     c.close(&e).await;
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     let mut partials: Vec<u8> = r.partials.iter().map(|p| p.index).collect();
     partials.sort_unstable();
@@ -330,7 +330,7 @@ async fn verified_warden_without_prover_publishes_nothing() {
         .await;
     c.close(&e).await;
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     let mut partials: Vec<u8> = r.partials.iter().map(|p| p.index).collect();
     partials.sort_unstable();
@@ -370,7 +370,7 @@ async fn verified_split_freeze_releases_nothing() {
     c.submit(&e, with_proofs(ballots)).await;
     c.close(&e).await;
 
-    wait_until("four freeze acks", Duration::from_secs(60), || async {
+    wait_until("four freeze acks", sc(Duration::from_secs(60)), || async {
         (1..=4)
             .all(|i| warden_rows(&c, i, "freeze_ack") == 1)
             .then_some(())
@@ -445,7 +445,7 @@ async fn verified_split_freeze_releases_nothing() {
         other => panic!("expected BadRequest, got {other:?}"),
     }
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Failed(FailReason::TallyTimeout));
     assert!(r.partials.is_empty() && r.abstains.is_empty(), "{r:?}");
     for i in 1..=4 {
@@ -504,7 +504,7 @@ async fn verified_resurrected_package_gets_no_freeze_ack() {
 
     // The request the hub sends, rebuilt here: the stored `X`, a counted set that counts voter
     // 3's earlier package. Every warden refuses it, so the outcome below is not a timeout race.
-    let stored = wait_until("stored freeze", Duration::from_secs(60), || async {
+    let stored = wait_until("stored freeze", sc(Duration::from_secs(60)), || async {
         c.stored_freeze_request(&e.id)
     })
     .await;
@@ -538,7 +538,7 @@ async fn verified_resurrected_package_gets_no_freeze_ack() {
         }
     }
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Failed(FailReason::TallyTimeout));
     assert!(r.partials.is_empty() && r.abstains.is_empty(), "{r:?}");
     for i in 1..=3 {
@@ -589,7 +589,7 @@ async fn verified_bad_packages_are_rejected_at_admission() {
         let d = pkg_digest(&b.package);
         wait_until(
             "rejected during voting",
-            Duration::from_secs(30),
+            sc(Duration::from_secs(30)),
             || async {
                 matches!(
                     c.client().package_status(&e.id, &d).await.ok()?,
@@ -607,7 +607,7 @@ async fn verified_bad_packages_are_rejected_at_admission() {
     }
     c.close(&e).await;
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(90)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(90))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(
         r.result.as_ref().unwrap().tally,
@@ -632,7 +632,7 @@ async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
     // then on), and after quarantine_timeout the package is offered again and logged with
     // the acks of wardens 2-4. It counts.
     let mut cfg = verified_cluster(4, Duration::from_secs(20));
-    cfg.hub.quarantine_timeout = Duration::from_secs(3);
+    cfg.hub.quarantine_timeout = sc(Duration::from_secs(3));
     cfg.node_hooks = vec![NodeHooks {
         nack_openable: true,
         ..NodeHooks::default()
@@ -646,7 +646,7 @@ async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
     assert_eq!(r.quarantined, vec![d0]);
     wait_until(
         "voter 0 logged after the timeout",
-        Duration::from_secs(30),
+        sc(Duration::from_secs(30)),
         || async {
             matches!(
                 c.client().package_status(&e.id, &d0).await.ok()?,
@@ -657,7 +657,7 @@ async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
     )
     .await;
     c.close(&e).await;
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![4], "voter 0 counts");
     c.assert_verified(&e, &[4]).await;
@@ -669,7 +669,7 @@ async fn verified_held_packages_are_readmitted_before_the_close() {
     // As above, but the close comes before quarantine_timeout: the close waits until the held
     // honest package is offered again and logged, so the lying NACK costs it only a delay.
     let mut cfg = verified_cluster(4, Duration::from_secs(20));
-    cfg.hub.quarantine_timeout = Duration::from_secs(5);
+    cfg.hub.quarantine_timeout = sc(Duration::from_secs(5));
     cfg.node_hooks = vec![NodeHooks {
         nack_openable: true,
         ..NodeHooks::default()
@@ -684,14 +684,14 @@ async fn verified_held_packages_are_readmitted_before_the_close() {
     c.wait_state(
         &e.id,
         |s| s != ElectionState::Ready,
-        Duration::from_secs(60),
+        sc(Duration::from_secs(60)),
     )
     .await;
     assert!(matches!(
         c.client().package_status(&e.id, &d0).await.unwrap(),
         wardens_protocol::wire::PackageStatus::Logged { .. }
     ));
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![4], "voter 0 counts");
     c.shutdown().await;
@@ -720,7 +720,7 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
     let hub = c.hub_db_path();
     wait_until(
         "the complaint uploaded during voting",
-        Duration::from_secs(60),
+        sc(Duration::from_secs(60)),
         || async {
             (hub_count(&hub, "SELECT COUNT(*) FROM complaints WHERE idx = 3") == 1).then_some(())
         },
@@ -731,7 +731,7 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
         ElectionState::Ready
     );
     c.close(&e).await;
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![4]);
     let req = c.freeze_request(&e.id).await.unwrap();
@@ -761,7 +761,7 @@ async fn verified_false_complaint_invalidates_only_its_ready() {
     // nu = 4, quorum 3. Warden 1 lies: its Ready also lists voter 0's package, which opens. The
     // hub refuses that Ready and freezes from wardens 2-4 after report_timeout; voter 0 counts.
     let mut cfg = verified_cluster(4, Duration::from_secs(20));
-    cfg.hub.report_timeout = Duration::from_secs(3);
+    cfg.hub.report_timeout = sc(Duration::from_secs(3));
     cfg.node_hooks = vec![NodeHooks {
         list_openable: true,
         ..NodeHooks::default()
@@ -773,7 +773,7 @@ async fn verified_false_complaint_invalidates_only_its_ready() {
     c.submit(&e, ballots.clone()).await;
     c.close(&e).await;
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(
         r.result.as_ref().unwrap().tally,
@@ -819,7 +819,7 @@ async fn verified_one_warden_down_at_close_still_finishes() {
     let gate = move || hub_count(&hub, "SELECT COUNT(*) FROM abstains WHERE idx = 4") >= 1;
     let gated: Arc<GatedProver> = Arc::new(GatedProver::new(gate));
     let mut cfg = verified_cluster(4, Duration::from_secs(20));
-    cfg.hub.report_timeout = Duration::from_secs(3);
+    cfg.hub.report_timeout = sc(Duration::from_secs(3));
     cfg.provers = vec![(1, gated.clone()), (2, gated.clone()), (3, gated)];
     let mut c = Cluster::start("vt-down", cfg).await;
     let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
@@ -835,13 +835,17 @@ async fn verified_one_warden_down_at_close_still_finishes() {
     c.close(&e).await;
 
     let hub = c.hub_db_path();
-    wait_until("freeze certificate", Duration::from_secs(60), || async {
-        (hub_count(
-            &hub,
-            "SELECT COUNT(*) FROM freezes WHERE certificate IS NOT NULL",
-        ) == 1)
-            .then_some(())
-    })
+    wait_until(
+        "freeze certificate",
+        sc(Duration::from_secs(60)),
+        || async {
+            (hub_count(
+                &hub,
+                "SELECT COUNT(*) FROM freezes WHERE certificate IS NOT NULL",
+            ) == 1)
+                .then_some(())
+        },
+    )
     .await;
     let f = c.client().freeze(&e.id).await.unwrap();
     let mut signers: Vec<u8> = f
@@ -863,7 +867,7 @@ async fn verified_one_warden_down_at_close_still_finishes() {
     );
 
     c.restart_warden(4).await;
-    let r = c.wait_terminal(&e.id, Duration::from_secs(120)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(120))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![6], "voter 5 counts");
     assert_eq!(
@@ -908,7 +912,7 @@ async fn verified_six_hundred_complaints_still_finish() {
     let hub = c.hub_db_path();
     wait_until(
         "600 rejected during voting",
-        Duration::from_secs(180),
+        sc(Duration::from_secs(180)),
         || async {
             (hub_count(
                 &hub,
@@ -920,7 +924,7 @@ async fn verified_six_hundred_complaints_still_finish() {
     .await;
     c.close(&e).await;
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(240)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(240))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![10]);
     let req = c.freeze_request(&e.id).await.unwrap();
@@ -943,9 +947,9 @@ async fn verified_slow_wardens_are_waited_for() {
     // for the wardens reporting progress, so their Ready messages are in the freeze, they can
     // ack, and six acks make the certificate. Freezing without them would leave four acks.
     let mut cfg = verified_cluster(8, Duration::from_secs(20));
-    cfg.hub.report_timeout = Duration::from_secs(2);
+    cfg.hub.report_timeout = sc(Duration::from_secs(2));
     let slow: Arc<dyn wardens_protocol::complaint::ComplaintProver> =
-        Arc::new(SlowComplaintProver(Duration::from_secs(6)));
+        Arc::new(SlowComplaintProver(sc(Duration::from_secs(6))));
     cfg.complaint_provers = vec![(1, slow.clone()), (2, slow)];
     // Wardens 1 and 2 ack without opening (as if offline at the admission), so the package is
     // logged and complained about at the close.
@@ -966,7 +970,7 @@ async fn verified_slow_wardens_are_waited_for() {
     c.submit(&e, ballots).await;
     c.close(&e).await;
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(90)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(90))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![4]);
     let req = c.freeze_request(&e.id).await.unwrap();
@@ -996,7 +1000,7 @@ async fn verified_empty_counted_set_finishes_with_zero() {
         c.close(e).await;
     }
     for e in [&none, &bad] {
-        let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+        let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
         assert_eq!(r.state, ElectionState::Finished, "{r:?}");
         assert_eq!(r.result.as_ref().unwrap().tally, vec![0]);
         assert!(r.partials.is_empty() && r.abstains.is_empty(), "{r:?}");
@@ -1038,7 +1042,7 @@ async fn verified_large_messages_travel_in_chunks() {
     );
     c.close(&e).await;
 
-    let r = c.wait_terminal(&e.id, Duration::from_secs(120)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(120))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![4]);
     assert!(r.partials.iter().any(|p| p.index == 1), "{r:?}");
@@ -1096,7 +1100,7 @@ async fn verified_slow_prover_keeps_sessions_serving() {
     let (o, t) = (open.clone(), since.clone());
     let gate = move || {
         let started = *t.get_or_init(Instant::now);
-        o.load(Ordering::SeqCst) && started.elapsed() >= Duration::from_secs(5)
+        o.load(Ordering::SeqCst) && started.elapsed() >= sc(Duration::from_secs(5))
     };
     let slow = Arc::new(GatedProver::new(gate));
     let entered = slow.entered.clone();
@@ -1110,9 +1114,11 @@ async fn verified_slow_prover_keeps_sessions_serving() {
         .await;
     c.close(&e).await;
 
-    wait_until("three provers running", Duration::from_secs(60), || async {
-        (entered.load(Ordering::SeqCst) >= 3).then_some(())
-    })
+    wait_until(
+        "three provers running",
+        sc(Duration::from_secs(60)),
+        || async { (entered.load(Ordering::SeqCst) >= 3).then_some(()) },
+    )
     .await;
     let r = c
         .try_submit(
@@ -1126,10 +1132,11 @@ async fn verified_slow_prover_keeps_sessions_serving() {
         c.client().election(&e.id).await.unwrap().state,
         ElectionState::Tallying
     );
-    c.wait_connected(&[1, 2, 3], Duration::from_secs(5)).await;
+    c.wait_connected(&[1, 2, 3], sc(Duration::from_secs(5)))
+        .await;
 
     open.store(true, Ordering::SeqCst);
-    let r = c.wait_terminal(&e.id, Duration::from_secs(120)).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(120))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     c.assert_verified(&e, &[4]).await;
     c.shutdown().await;
@@ -1141,7 +1148,7 @@ async fn verified_retry_after_a_partial_quarantine_is_resolved_by_package_status
     // position is a duplicate, and the SDK resolves it by `GET /packages` into the committed
     // certificate with the held package left out, instead of surfacing DuplicatePackage.
     let mut cfg = verified_cluster(4, Duration::from_secs(20));
-    cfg.hub.quarantine_timeout = Duration::from_secs(600);
+    cfg.hub.quarantine_timeout = sc(Duration::from_secs(600));
     cfg.node_hooks = vec![NodeHooks {
         nack_openable: true,
         ..NodeHooks::default()
@@ -1165,7 +1172,7 @@ async fn verified_partial_duplicate_retry_sends_the_rest_once() {
     // position is a duplicate; the SDK checks it with `GET /packages`, leaves it out and sends
     // the new package once more.
     let mut cfg = verified_cluster(4, Duration::from_secs(20));
-    cfg.hub.quarantine_timeout = Duration::from_secs(600);
+    cfg.hub.quarantine_timeout = sc(Duration::from_secs(600));
     cfg.node_hooks = vec![NodeHooks {
         nack_openable: true,
         ..NodeHooks::default()

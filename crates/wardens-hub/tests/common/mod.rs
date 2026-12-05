@@ -421,7 +421,7 @@ impl Cluster {
             self.http.post_ok(routes::ELECTIONS, &body).await;
         let info = self
             .http
-            .wait_state(&org.eid(), Duration::from_secs(30), |s| {
+            .wait_state(&org.eid(), sc(Duration::from_secs(30)), |s| {
                 s == ElectionState::Ready
             })
             .await;
@@ -455,4 +455,40 @@ impl Cluster {
             h.kill().await;
         }
     }
+}
+
+/// How much slower than the machine these timing tests were tuned on this one is (at least 1):
+/// four SLH-DSA signatures at once, as one custody round signs, against their 2.85 s there.
+/// Debug builds on a small runner sign far slower; every test timing scales with this.
+pub fn slowdown() -> f64 {
+    static F: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                s.spawn(move || {
+                    wardens_protocol::batch::CustodyAck::create(
+                        [0; 32],
+                        0,
+                        [0; 32],
+                        [0; 32],
+                        1,
+                        1,
+                        &warden_sk(i),
+                        &mut wardens_crypto::os_rng(),
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let raw = t.elapsed().as_secs_f64();
+        let f = (raw / 2.85).max(1.0);
+        eprintln!("timing slowdown: {f:.2} (four signatures in {raw:.2} s)");
+        f
+    })
+}
+
+/// `d` scaled by [`slowdown`].
+pub fn sc(d: Duration) -> Duration {
+    d.mul_f64(slowdown())
 }

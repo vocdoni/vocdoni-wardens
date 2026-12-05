@@ -75,7 +75,7 @@ pub fn node_timeouts() -> NodeTimeouts {
         backoff_max: Duration::from_millis(500),
         reconcile_interval: Duration::from_secs(1),
         unreachable_destroy_after: Duration::from_secs(24 * 3600),
-        http_timeout: Duration::from_secs(20),
+        http_timeout: super::util::sc(Duration::from_secs(20)),
         progress_interval: Duration::from_millis(500),
         complaint_retry: Duration::from_millis(200),
     }
