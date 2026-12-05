@@ -29,6 +29,8 @@ async fn ac_e03_close_by_organizer_and_by_scheduler() {
                 partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
             },
         ),
     )

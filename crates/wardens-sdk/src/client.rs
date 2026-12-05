@@ -5,12 +5,13 @@ use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::VoterId;
+use wardens_protocol::complaint::Ready;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
     CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CreateElection,
     CreateElectionResponse, ElectionInfo, ExclusionsResponse, FreezeResponse, LogResponse,
-    MAX_BODY_BYTES, MAX_TALLY_PROOF_BYTES, MAX_TRANSFER_BYTES, ManifestResponse, ResultResponse,
+    MAX_BODY_BYTES, MAX_TALLY_PROOF_BYTES, ManifestResponse, ReadyResponse, ResultResponse,
     SubmitBatch, TallyProofResponse, WardensResponse, decode, encode, routes,
 };
 
@@ -203,13 +204,18 @@ impl HubClient {
         Ok(decode(&self.get(&routes::batch_packages(id, n)).await?)?)
     }
 
-    /// Verified elections: the freeze request and certificate, each once it exists.
+    /// Verified elections: the freeze summary and certificate, each once it exists.
     pub async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, SdkError> {
-        Ok(decode(
-            &self
-                .get_limited(&routes::freeze(id), MAX_TRANSFER_BYTES)
-                .await?,
-        )?)
+        Ok(decode(&self.get(&routes::freeze(id)).await?)?)
+    }
+
+    /// Verified elections: the stored Ready of warden `index`.
+    pub async fn ready(&self, id: &ElectionId, index: u8) -> Result<Ready, SdkError> {
+        let r: ReadyResponse = decode(&self.get(&routes::ready(id, index)).await?)?;
+        if r.ready.index != index || r.ready.election_id != *id {
+            return Err(SdkError::InvalidInput("hub served another Ready"));
+        }
+        Ok(r.ready)
     }
 
     /// Verified elections: the complaint proof warden `index` listed for package `digest`.

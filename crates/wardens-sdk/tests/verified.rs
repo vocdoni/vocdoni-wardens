@@ -355,6 +355,7 @@ fn build(variant: Variant) -> Fixture {
             evidence: TallyEvidence {
                 request: Some(request),
                 complaints,
+                checked_complaints: Default::default(),
                 certificate: Some(FreezeCertificate { freeze, acks }),
                 batches,
                 proofs,
@@ -567,20 +568,40 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
     let mut none = f.data.clone();
     none.evidence.request = None;
     assert_eq!(check(&none), Err(VerifyError::MissingFreezeRequest));
-    // A complaint proof replaced, or missing: the request, and so the election, fails.
+    // Wardens 2 and 3 both prove the excluded package: one valid complaint is enough.
+    let keys: Vec<_> = f.data.evidence.complaints.keys().copied().collect();
+    assert_eq!(keys.len(), 2);
+    let mut one_bad = f.data.clone();
+    one_bad.evidence.complaints.insert(keys[0], vec![0; 32]);
+    assert_eq!(check(&one_bad).unwrap().tally, vec![2]);
+    // Both replaced, or both missing: the exclusion is unproven and the election fails.
     let mut swapped = f.data.clone();
-    let key = *swapped.evidence.complaints.keys().next().unwrap();
-    swapped.evidence.complaints.insert(key, vec![0; 32]);
+    for k in &keys {
+        swapped.evidence.complaints.insert(*k, vec![0; 32]);
+    }
     assert!(matches!(
         check(&swapped),
         Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
     ));
     let mut missing = f.data.clone();
-    missing.evidence.complaints.remove(&key);
+    missing.evidence.complaints.clear();
     assert!(matches!(
         check(&missing),
         Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
     ));
+    // A complaint checked while fetching stands in for the proof.
+    let mut fetched = missing.clone();
+    let req = fetched.evidence.request.clone().unwrap();
+    let (i, e) = req
+        .readys
+        .iter()
+        .find_map(|r| r.unopenable.first().map(|e| (r.index, *e)))
+        .unwrap();
+    fetched
+        .evidence
+        .checked_complaints
+        .insert((i, e.digest, e.proof_digest));
+    assert_eq!(check(&fetched).unwrap().tally, vec![2]);
     // One Ready fewer than the quorum.
     let mut few = f.data.clone();
     few.evidence.request.as_mut().unwrap().readys.pop();

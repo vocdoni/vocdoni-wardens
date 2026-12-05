@@ -1,11 +1,10 @@
 //! Pluggable ballot validity (D6.2). Milestone 1 ships only `NoProofValidator`.
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
 
 use thiserror::Error;
 
 use crate::package::{Package, parse_package};
+use crate::parallel::first_failure;
 use crate::params::ElectionParams;
 use crate::wire::MAX_PROOF_BYTES;
 
@@ -57,9 +56,7 @@ pub fn check_verified_batch(
     packages: &[Vec<u8>],
     proofs: &[Vec<u8>],
 ) -> Result<(), ValidityError> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(MAX_PROOF_THREADS);
+    let threads = crate::parallel::threads(MAX_PROOF_THREADS);
     check_verified_batch_on(params, validator, packages, proofs, threads)
 }
 
@@ -99,44 +96,4 @@ pub fn check_verified_batch_on(
         validator.check(params, pkg, Some(proof))
     })
     .map_err(|(pos, e)| bad(pos, &e))
-}
-
-/// Runs `check` on every item on up to `threads` threads and returns the error of the lowest
-/// failing position, which does not depend on scheduling: positions are handed out in order,
-/// and a thread stops only past a known failure, so every lower position is still checked.
-fn first_failure<T: Sync, E: Send>(
-    items: &[T],
-    threads: usize,
-    check: impl Fn(&T) -> Result<(), E> + Sync,
-) -> Result<(), (usize, E)> {
-    let next = AtomicUsize::new(0);
-    let first_bad = AtomicUsize::new(usize::MAX);
-    let failure: Mutex<Option<(usize, E)>> = Mutex::new(None);
-    let work = || {
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(i) else { return };
-            if i > first_bad.load(Ordering::Relaxed) {
-                return;
-            }
-            if let Err(e) = check(item) {
-                first_bad.fetch_min(i, Ordering::Relaxed);
-                let mut f = failure.lock().unwrap_or_else(PoisonError::into_inner);
-                if f.as_ref().is_none_or(|(j, _)| i < *j) {
-                    *f = Some((i, e));
-                }
-            }
-        }
-    };
-    std::thread::scope(|s| {
-        // A thread that cannot be spawned is skipped: the caller's thread works too.
-        for _ in 1..threads.min(items.len()) {
-            let _ = std::thread::Builder::new().spawn_scoped(s, work);
-        }
-        work();
-    });
-    match failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
-        Some(f) => Err(f),
-        None => Ok(()),
-    }
 }

@@ -9,10 +9,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures_util::StreamExt;
 use wardens_crypto::{Digest, Fp, KemDecapsKey, SharedKey, os_rng};
 use wardens_protocol::ElectionId;
-use wardens_protocol::ceremony::WardenElectionKey;
-use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest, complaint_inputs};
+use wardens_protocol::complaint::{
+    Ready, ReadyEntry, ReadyProgress, check_entry, complaint_digest,
+};
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
@@ -24,15 +26,17 @@ use wardens_protocol::tally::{
 };
 use wardens_protocol::tally_proof::{TallyEntry, TallyProver};
 use wardens_protocol::wire::{
-    ErrorCode, MAX_COMPLAINT_PROOF_BYTES, MAX_TALLY_PROOF_BYTES, MAX_TRANSFER_BYTES, WardenToHub,
-    decode, encode, hex32,
+    ErrorCode, FreezeSummary, MAX_TALLY_PROOF_BYTES, WardenToHub, decode, encode, hex32,
 };
 use zeroize::Zeroizing;
 
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
 use crate::store::{self, Binding, ElectionRow, OutputKind, Status, StoreError};
-use crate::{Core, Node, Outcome, blocking};
+use crate::{Core, Node, Outcome, blocking, locked};
+
+/// Complaint proofs fetched and checked at once while checking a freeze request.
+const COMPLAINT_CHECKS: usize = 4;
 
 fn conflicting(detail: &str) -> NodeError {
     NodeError::refused(ErrorCode::ConflictingTallyInput, detail)
@@ -220,16 +224,16 @@ fn tally_and_publish(
     Ok(bytes)
 }
 
-/// The encoded Ready of a verified election (spec C2): every final package of the manifest log
-/// this warden cannot open, each with a complaint proved here. Superseded packages are never
-/// listed. Runs on the blocking pool; proving may take minutes per package.
-fn ready_message(
-    core: &Core,
+/// Verified close (spec C2): the warden's Ready over every final package of the manifest log it
+/// cannot open, from the complaints proved in the background. While some are still missing it
+/// returns a `Progress` instead and keeps the prover going. Superseded packages are never listed.
+fn ready_or_progress(
+    core: &Arc<Core>,
     row: &ElectionRow,
     manifest: &FinalManifest,
-) -> Result<Vec<u8>, NodeError> {
-    let (eid, params, index) = (&row.election_id, &row.params, row.my_index);
-    let log = core.with_db(|c| store::logged_packages(c, eid))?;
+) -> Result<WardenToHub, NodeError> {
+    let (eid, index) = (row.election_id, row.my_index);
+    let log = core.with_db(|c| store::logged_packages(c, &eid))?;
     let packages: Vec<LoggedPackage> = log.iter().map(|(p, _)| *p).collect();
     let finals = final_digests(&packages);
     #[allow(unused_mut)]
@@ -244,52 +248,41 @@ fn ready_message(
     {
         unopenable.insert(p.digest, *p);
     }
+    let rows: Vec<_> = unopenable
+        .values()
+        .map(|p| (p.batch_no, p.position, p.digest))
+        .collect();
+    core.with_db(|c| store::queue_complaints(c, &eid, &rows))?;
     let mut entries = Vec::with_capacity(unopenable.len());
-    let mut complaints = Vec::with_capacity(unopenable.len());
-    if !unopenable.is_empty() {
-        let prover = core.complaint_prover.clone().ok_or_else(|| {
-            NodeError::refused(
-                ErrorCode::InvalidState,
-                "no complaint prover configured; no Ready",
-            )
-        })?;
-        let seed = core
-            .load_seed(row)?
-            .ok_or_else(|| NodeError::refused(ErrorCode::InvalidState, "seed already destroyed"))?;
-        let ek = decode::<WardenElectionKey>(&row.election_key)?.ek;
-        let corrupt = || NodeError::Store(StoreError::Corrupt("unopenable package"));
-        // In digest order, the order `Ready::create` sorts the list into.
-        for p in unopenable.values() {
-            let bytes = core
-                .with_db(|c| store::package_bytes(c, eid, p.batch_no, p.position))?
-                .ok_or_else(corrupt)?;
-            let pkg = parse_package(params, &bytes).map_err(|_| corrupt())?;
-            let (ct, ctx, h) = complaint_inputs(index, &pkg).ok_or_else(corrupt)?;
-            let proof = prover
-                .prove(params, index, &seed, &ek, ct, &ctx, h)
-                .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))?;
-            if proof.len() > MAX_COMPLAINT_PROOF_BYTES {
-                return Err(NodeError::refused(
-                    ErrorCode::Internal,
-                    "complaint proof over MAX_COMPLAINT_PROOF_BYTES; no Ready",
-                ));
-            }
-            entries.push(ReadyEntry {
-                digest: p.digest,
+    let mut missing = 0u32;
+    for d in unopenable.keys() {
+        match core.with_db(|c| store::complaint_proof(c, &eid, d))? {
+            Some(proof) => entries.push(ReadyEntry {
+                digest: *d,
                 proof_digest: complaint_digest(&proof),
-            });
-            complaints.push(proof);
+            }),
+            None => missing += 1,
         }
     }
-    let ready = Ready::create(manifest, index, entries, &core.sk, &mut os_rng())?;
-    let msg = encode(&WardenToHub::Ready { ready, complaints })?;
-    if msg.len() > MAX_TRANSFER_BYTES {
-        return Err(NodeError::refused(
-            ErrorCode::Internal,
-            "Ready over MAX_TRANSFER_BYTES; not sent",
-        ));
+    if missing > 0 {
+        if core.complaint_prover.is_none() {
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "no complaint prover configured; no Ready",
+            ));
+        }
+        locked(&core.proving_at_close).insert(eid);
+        core.kick_prover(eid);
+        return Ok(WardenToHub::Progress(ReadyProgress {
+            election_id: eid,
+            index,
+            manifest_head: manifest.manifest_head,
+            remaining: missing,
+        }));
     }
-    Ok(msg)
+    locked(&core.proving_at_close).remove(&eid);
+    let ready = Ready::create(manifest, index, entries, &core.sk, &mut os_rng())?;
+    Ok(WardenToHub::Ready(ready))
 }
 
 impl<A: HubApi> Node<A> {
@@ -375,26 +368,25 @@ impl<A: HubApi> Node<A> {
         self.open_all(eid).await?;
         let core = self.core.clone();
         let manifest = m.clone();
-        let verified = row.params.verified();
-        let bytes = blocking(move || {
+        let msg = blocking(move || {
             let msg = if row.params.verified() {
-                ready_message(&core, &row, &manifest)?
+                ready_or_progress(&core, &row, &manifest)?
             } else {
                 let bad = core.with_db(|c| store::bad_digests(c, &eid))?;
                 let (head, index) = (manifest.manifest_head, row.my_index);
                 let r = ExclusionReport::create(eid, index, head, bad, &core.sk, &mut os_rng())?;
-                encode(&WardenToHub::ExclusionReport(r))?
+                WardenToHub::ExclusionReport(r)
             };
-            core.with_db(|c| store::store_report(c, &eid, &msg))
+            // Progress is not stored: the next call reports the count then.
+            if matches!(msg, WardenToHub::Progress(_)) {
+                return Ok(msg);
+            }
+            let bytes = core.with_db(|c| store::store_report(c, &eid, &encode(&msg)?))?;
+            tracing::info!(election = %hex32(&eid), "Ready or exclusion report stored");
+            Ok(decode(&bytes)?)
         })
         .await?;
-        let what = if verified {
-            "Ready"
-        } else {
-            "exclusion report"
-        };
-        tracing::info!(election = %hex32(&eid), "{what} stored");
-        Ok(Outcome::Reply(decode(&bytes)?))
+        Ok(Outcome::Reply(msg))
     }
 
     pub(crate) async fn on_exclusion_set(&self, set: &ExclusionSet) -> Result<Outcome, NodeError> {
@@ -509,8 +501,70 @@ impl<A: HubApi> Node<A> {
         .await
     }
 
-    /// Checks `req` against this warden's own log (already at the manifest), the verified key
-    /// set and every complaint, fetched from the hub. Returns the freeze and whether every
+    /// Verified elections: the complaints this warden's stored Ready lists that the hub does not
+    /// hold yet (all of them while the hub has no Ready of this warden).
+    pub(crate) async fn missing_uploads(&self, eid: &ElectionId) -> Result<Vec<Digest>, NodeError> {
+        let id = *eid;
+        let Some(bytes) = self.core.db(move |c| store::stored_report(c, &id)).await? else {
+            return Ok(Vec::new());
+        };
+        let WardenToHub::Ready(ready) = decode(&bytes)? else {
+            return Ok(Vec::new());
+        };
+        if ready.unopenable.is_empty() {
+            return Ok(Vec::new());
+        }
+        let status = self.api.ready_status(eid, ready.index).await?;
+        Ok(match (status.stored, status.complete) {
+            (_, true) => Vec::new(),
+            (true, false) => status.missing,
+            (false, _) => ready.digests().copied().collect(),
+        })
+    }
+
+    /// The upload of this warden's stored complaint against `digest`.
+    pub(crate) async fn complaint_message(
+        &self,
+        eid: &ElectionId,
+        digest: Digest,
+    ) -> Result<Option<WardenToHub>, NodeError> {
+        let id = *eid;
+        let found = self
+            .core
+            .db(move |c| {
+                let index = store::election(c, &id)?.map(|r| r.my_index);
+                Ok((index, store::complaint_proof(c, &id, &digest)?))
+            })
+            .await?;
+        Ok(match found {
+            (Some(index), Some(proof)) => Some(WardenToHub::Complaint {
+                election_id: id,
+                index,
+                digest,
+                proof,
+            }),
+            _ => None,
+        })
+    }
+
+    /// The hub's freeze request: its summary and each Ready fetched on its own.
+    pub(crate) async fn fetch_freeze_request(
+        &self,
+        eid: &ElectionId,
+        summary: FreezeSummary,
+    ) -> Result<FreezeRequest, NodeError> {
+        let mut readys = Vec::with_capacity(summary.ready_indices.len());
+        for &i in &summary.ready_indices {
+            readys.push(self.api.ready(eid, i).await?.ready);
+        }
+        summary
+            .with_readys(readys)
+            .ok_or_else(|| NodeError::Verify("hub served Ready messages of other indices".into()))
+    }
+
+    /// Checks `req` against this warden's own log (already at the manifest) and the verified
+    /// key set, then every complaint: fetched from the hub, checked and dropped one at a time, a
+    /// few in parallel (already checked ones are skipped). Returns the freeze and whether every
     /// counted package opens here.
     async fn check_freeze_request(
         &self,
@@ -518,40 +572,18 @@ impl<A: HubApi> Node<A> {
         req: &FreezeRequest,
     ) -> Result<(Freeze, bool), NodeError> {
         let eid = row.election_id;
-        let eks = self.verified_eks(row).await?;
-        let mut proofs = BTreeMap::new();
-        for (i, d) in req.listed() {
-            let proof = self.api.complaint(&eid, i, &d).await?;
-            proofs.insert((i, d), proof);
-        }
+        let eks = Arc::new(self.verified_eks(row).await?);
         let core = self.core.clone();
         let (r, params) = (req.clone(), row.params.clone());
-        blocking(move || {
+        let (freeze, opens) = blocking(move || {
             let log = core.with_db(|c| store::logged_packages(c, &eid))?;
             let packages: Vec<LoggedPackage> = log.iter().map(|(p, _)| *p).collect();
-            // A listed package missing here fails the check below as not final or missing.
-            let mut parsed = BTreeMap::new();
-            for (_, d) in r.listed() {
-                if parsed.contains_key(&d) {
-                    continue;
-                }
-                if let Some(bytes) =
-                    core.with_db(|c| store::committed_package_by_digest(c, &eid, &d))?
-                    && let Ok(pkg) = parse_package(&params, &bytes)
-                {
-                    parsed.insert(d, pkg);
-                }
-            }
             let cx = FreezeContext {
                 params: &params,
                 trusted: &core.trusted,
-                eks: &eks,
                 log: &packages,
-                packages: &parsed,
-                proofs: &proofs,
-                verifier: core.complaint_verifier.as_deref(),
             };
-            let freeze = r.check(&cx).map_err(|e| {
+            let freeze = r.check_lists(&cx).map_err(|e| {
                 NodeError::refused(ErrorCode::BadRequest, format!("freeze request: {e}"))
             })?;
             let statuses: HashMap<(u32, u32), Option<Status>> = log
@@ -563,7 +595,54 @@ impl<A: HubApi> Node<A> {
                 .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
             Ok((freeze, opens))
         })
-        .await
+        .await?;
+        let entries: Vec<(u8, ReadyEntry)> = req
+            .readys
+            .iter()
+            .flat_map(|r| r.unopenable.iter().map(move |e| (r.index, *e)))
+            .filter(|(i, e)| {
+                !locked(&self.core.checked_complaints).contains(&(
+                    eid,
+                    *i,
+                    e.digest,
+                    e.proof_digest,
+                ))
+            })
+            .collect();
+        let mut checks = futures_util::stream::iter(entries)
+            .map(|(i, e)| {
+                let (core, eks, params) = (self.core.clone(), eks.clone(), row.params.clone());
+                async move {
+                    let proof = self.api.complaint(&eid, i, &e.digest).await?;
+                    blocking(move || {
+                        let bad = |why: String| {
+                            NodeError::refused(
+                                ErrorCode::BadRequest,
+                                format!("freeze request: {why}"),
+                            )
+                        };
+                        let bytes = core
+                            .with_db(|c| store::committed_package_by_digest(c, &eid, &e.digest))?
+                            .ok_or_else(|| bad("listed package not in this warden's log".into()))?;
+                        let pkg = parse_package(&params, &bytes).map_err(|x| bad(x.to_string()))?;
+                        let ek = usize::from(i)
+                            .checked_sub(1)
+                            .and_then(|k| eks.get(k))
+                            .ok_or_else(|| bad("index outside the committee".into()))?;
+                        let verifier = core.complaint_verifier.as_deref();
+                        check_entry(&params, i, &e, ek, &pkg, &proof, verifier)
+                            .map_err(|x| bad(x.to_string()))?;
+                        locked(&core.checked_complaints).insert((eid, i, e.digest, e.proof_digest));
+                        Ok(())
+                    })
+                    .await
+                }
+            })
+            .buffer_unordered(COMPLAINT_CHECKS);
+        while let Some(r) = checks.next().await {
+            r?;
+        }
+        Ok((freeze, opens))
     }
 
     /// `TallyStart` before a freeze check. A manifest conflict stops; a failed Ready (no
@@ -624,6 +703,10 @@ impl<A: HubApi> Node<A> {
                 "a counted package does not open here; no ack (the certificate gets an abstain)",
             ));
         }
+        #[cfg(feature = "test-hooks")]
+        if self.core.hooks.withhold_freeze_ack {
+            return Ok(Outcome::Silent);
+        }
         self.bind_verified_exclusion(&req.set).await?;
         let core = self.core.clone();
         let index = row.my_index;
@@ -676,9 +759,18 @@ impl<A: HubApi> Node<A> {
             }
             Some(_) => {}
             None => {
-                let req = self.api.freeze(&eid).await?.request.ok_or_else(|| {
+                let summary = self.api.freeze(&eid).await?.summary.ok_or_else(|| {
                     NodeError::refused(ErrorCode::InvalidState, "no freeze request to check")
                 })?;
+                if summary.counted_set_digest != cert.freeze.counted_set_digest
+                    || summary.set.exclusion_digest != cert.freeze.exclusion_digest
+                {
+                    return Err(NodeError::refused(
+                        ErrorCode::BadRequest,
+                        "certificate is not over the hub's freeze request",
+                    ));
+                }
+                let req = self.fetch_freeze_request(&eid, summary).await?;
                 if req.freeze() != cert.freeze {
                     return Err(NodeError::refused(
                         ErrorCode::BadRequest,

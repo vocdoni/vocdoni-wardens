@@ -441,8 +441,60 @@ fn hub_schema_v3_gets_the_write_once_triggers() {
 }
 
 #[test]
-fn readys_freeze_to_their_union_and_are_written_once() {
-    use wardens_protocol::complaint::{Ready, ReadyEntry};
+fn hub_schema_v4_migrates_to_the_ready_tables_keeping_its_rows() {
+    let dir = tmpdir("schema_v4_to_v5");
+    let path = dir.join("hub.db");
+    let eid = [6u8; 32];
+    {
+        // A real version 4 file: every earlier step, then a verified election past its freeze.
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V2_TO_V3).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V3_TO_V4).unwrap();
+        old.pragma_update(None, "user_version", 4).unwrap();
+        old.execute(
+            "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis) VALUES (?1, x'00', x'00', 'tallying', 0, ?2)",
+            params![eid.as_slice(), [4u8; 32].as_slice()],
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO freezes (election_id, counted_set_digest) VALUES (?1, ?2)",
+            params![eid.as_slice(), [7u8; 32].as_slice()],
+        )
+        .unwrap();
+    }
+    let conn = hub_store::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
+    assert_eq!(version, 5);
+    let kept: Vec<u8> = conn
+        .query_row("SELECT counted_set_digest FROM freezes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, vec![7u8; 32]);
+    assert_eq!(
+        hub_store::complete_readys(&conn, &eid).unwrap(),
+        Vec::<u8>::new()
+    );
+    let triggers: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger'
+             AND (name LIKE 'readys_%' OR name LIKE 'complaints_%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(triggers, 5);
+    // Opening again is a no-op.
+    drop(conn);
+    hub_store::open(&path).unwrap();
+}
+
+#[test]
+fn readys_complete_with_their_complaints_and_freeze_to_their_union() {
+    use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest};
     let dir = tmpdir("readys");
     let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
     let eid = [9u8; 32];
@@ -458,46 +510,54 @@ fn readys_freeze_to_their_union_and_are_written_once() {
             .iter()
             .map(|d| ReadyEntry {
                 digest: [*d; 32],
-                proof_digest: [0; 32],
+                proof_digest: complaint_digest(&[*d, index]),
             })
             .collect(),
         sig: vec![],
     };
-    let first = ready(1, &[5, 6]);
+    let proof = |d: u8, index: u8| vec![d, index];
+    // A complaint may come before its Ready; the Ready completes with the last one.
+    hub_store::insert_complaint(&conn, &eid, 1, &[5; 32], &proof(5, 1)).unwrap();
+    let (_, complete) = hub_store::insert_ready(&mut conn, &ready(1, &[5, 6]), 2).unwrap();
+    assert!(!complete);
+    let first = hub_store::stored_ready(&conn, &eid, 1).unwrap().unwrap().0;
     assert_eq!(
-        hub_store::insert_ready(&mut conn, &first, &[vec![1], vec![2]], 2).unwrap(),
-        1
+        hub_store::missing_complaints(&conn, &eid, &first).unwrap(),
+        vec![[6; 32]]
     );
-    // A second Ready of the same warden is ignored, with its proofs.
-    assert_eq!(
-        hub_store::insert_ready(&mut conn, &ready(1, &[7]), &[vec![3]], 3).unwrap(),
-        1
+    // A proof other than the signed one does not complete it.
+    hub_store::insert_complaint(&conn, &eid, 1, &[6; 32], b"other").unwrap();
+    assert!(
+        !hub_store::complete_if_ready(&conn, &eid, 1)
+            .unwrap()
+            .unwrap()
+            .1
     );
-    assert_eq!(
-        hub_store::insert_ready(&mut conn, &ready(2, &[6, 8]), &[vec![4], vec![5]], 4).unwrap(),
-        2
-    );
-    assert_eq!(
-        hub_store::complaint(&conn, &eid, 1, &[6; 32]).unwrap(),
-        Some(vec![2])
-    );
-    assert_eq!(
-        hub_store::complaint(&conn, &eid, 1, &[7; 32]).unwrap(),
-        None
-    );
-    let set = hub_store::freeze_readys(&mut conn, &eid, 5).unwrap();
-    assert_eq!(set.excluded, vec![[5; 32], [6; 32], [8; 32]]);
-    // A late Ready is stored but never changes the frozen set.
-    hub_store::insert_ready(&mut conn, &ready(3, &[9]), &[vec![6]], 6).unwrap();
+    // The first Ready per warden is kept.
+    let (kept, _) = hub_store::insert_ready(&mut conn, &ready(1, &[7]), 3).unwrap();
+    assert_eq!(kept, first);
+    let (_, complete) = hub_store::insert_ready(&mut conn, &ready(2, &[]), 4).unwrap();
+    assert!(complete);
+    for d in [6, 8] {
+        hub_store::insert_complaint(&conn, &eid, 3, &[d; 32], &proof(d, 3)).unwrap();
+    }
+    let (_, complete) = hub_store::insert_ready(&mut conn, &ready(3, &[6, 8]), 5).unwrap();
+    assert!(complete);
+    assert_eq!(hub_store::complete_readys(&conn, &eid).unwrap(), vec![2, 3]);
+    // X is the union of the complete Ready messages only.
+    let set = hub_store::freeze_readys(&mut conn, &eid, 6).unwrap();
+    assert_eq!(set.excluded, vec![[6; 32], [8; 32]]);
     assert_eq!(hub_store::freeze_readys(&mut conn, &eid, 7).unwrap(), set);
-    let frozen: Vec<u8> = hub_store::readys(&conn, &eid, true)
-        .unwrap()
-        .iter()
-        .map(|r| r.index)
-        .collect();
-    assert_eq!(frozen, vec![1, 2]);
+    assert_eq!(
+        hub_store::frozen_ready_indices(&conn, &eid).unwrap(),
+        vec![2, 3]
+    );
+    // No complaint of a frozen Ready can be added afterwards; others still can.
+    assert!(hub_store::insert_complaint(&conn, &eid, 3, &[9; 32], &proof(9, 3)).is_err());
+    hub_store::insert_complaint(&conn, &eid, 1, &[9; 32], &proof(9, 1)).unwrap();
     assert!(conn.execute("UPDATE readys SET ready = x'00'", []).is_err());
     assert!(conn.execute("UPDATE readys SET frozen = 0", []).is_err());
+    assert!(conn.execute("UPDATE readys SET complete = 0", []).is_err());
     assert!(conn.execute("DELETE FROM readys", []).is_err());
     assert!(
         conn.execute("UPDATE complaints SET proof = x'00'", [])

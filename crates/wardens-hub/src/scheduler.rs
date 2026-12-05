@@ -13,7 +13,7 @@ pub(crate) async fn run(app: AppState) {
             _ = app.dead.wait() => return,
             _ = interval.tick() => {
                 for h in app.worker_handles() {
-                    let _ = h.cmds.send(ElectionCmd::Tick);
+                    let _ = h.cmds.try_send(ElectionCmd::Tick);
                 }
             }
         }

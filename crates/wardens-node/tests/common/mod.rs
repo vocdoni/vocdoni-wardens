@@ -504,22 +504,46 @@ impl Harness {
         }
     }
 
-    /// Verified elections: closes on the hub side and sends TallyStart; returns the node's
-    /// Ready and its complaint proofs.
+    /// Verified elections: closes on the hub side and sends TallyStart until the node answers
+    /// with its Ready (it reports progress while the background prover runs); returns the Ready
+    /// and its complaint proofs, from the node's database, in list order.
     pub async fn tally_start_ready(&mut self) -> (Ready, Vec<Vec<u8>>) {
         let m = self.manifest();
         self.hub.with(|s| {
             s.manifest = Some(m.clone());
             s.info.as_mut().unwrap().state = ElectionState::Closing;
         });
-        match self
-            .node
-            .handle_push(HubToWarden::TallyStart { manifest: m })
-            .await
-        {
-            Some(WardenToHub::Ready { ready, complaints }) => (ready, complaints),
-            other => panic!("expected Ready, got {other:?}"),
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let push = HubToWarden::TallyStart {
+                manifest: m.clone(),
+            };
+            match self.node.handle_push(push).await {
+                Some(WardenToHub::Ready(ready)) => {
+                    let proofs = ready
+                        .digests()
+                        .map(|d| self.node_proof(d).unwrap())
+                        .collect();
+                    return (ready, proofs);
+                }
+                Some(WardenToHub::Progress(p)) if std::time::Instant::now() < deadline => {
+                    assert!(p.remaining > 0);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => panic!("expected Ready, got {other:?}"),
+            }
         }
+    }
+
+    /// The complaint proof the node stored for `digest`.
+    pub fn node_proof(&self, digest: &Digest) -> Option<Vec<u8>> {
+        self.db()
+            .query_row(
+                "SELECT proof FROM complaints WHERE pkg_digest = ?1 AND state = 'proved'",
+                [digest.as_slice()],
+                |r| r.get(0),
+            )
+            .ok()
     }
 
     /// Freezes X from `reports` on the hub side and returns the set.

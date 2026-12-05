@@ -70,6 +70,8 @@ async fn ac_e09_secrets_destroyed_after_finished() {
                 partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
             },
         ),
     )
@@ -123,6 +125,8 @@ async fn ac_e15_ceremony_timeout_destroys_seeds() {
                     partial_grace: Duration::from_millis(300),
                     tick: Duration::from_millis(200),
                     auth_timeout: Duration::from_secs(60),
+                    ready_deadline: Duration::from_secs(60),
+                    transfer_idle: Duration::from_secs(60),
                 },
             )
         },
@@ -169,6 +173,8 @@ async fn ac_e16_tally_timeout_destroys_secrets() {
                 partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
             },
         ),
     )

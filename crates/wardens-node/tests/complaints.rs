@@ -1,0 +1,211 @@
+//! Eager complaint proving at the warden: proved in the background as soon as a committed
+//! package fails to open, persisted across restarts, retried with backoff on a prover error
+//! without holding up the others, skipped once the voter has a later package, and reported as
+//! progress until the Ready can be signed.
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::fake_hub::FakeHub;
+use common::*;
+use wardens_crypto::{Ciphertext, Digest, KemSeed};
+use wardens_node::Node;
+use wardens_protocol::complaint::{ComplaintError, ComplaintProver};
+use wardens_protocol::complaint_testing::complaint_tag;
+use wardens_protocol::package::parse_package;
+use wardens_protocol::params::ElectionParams;
+use wardens_protocol::wire::{HubToWarden, WardenToHub};
+
+/// The test tag prover, with a call counter, refusing the statements `fail` says, and holding
+/// every call while `gate` is closed.
+struct Counting {
+    calls: Arc<AtomicUsize>,
+    fail: Box<dyn Fn(&Digest) -> bool + Send + Sync>,
+    gate: Arc<AtomicBool>,
+}
+
+impl Counting {
+    fn new(fail: impl Fn(&Digest) -> bool + Send + Sync + 'static) -> Counting {
+        Counting {
+            calls: Arc::default(),
+            fail: Box::new(fail),
+            gate: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
+impl ComplaintProver for Counting {
+    fn prove(
+        &self,
+        _: &ElectionParams,
+        index: u8,
+        _: &KemSeed,
+        ek: &[u8],
+        ct: &Ciphertext,
+        ctx: &Digest,
+        h: &Digest,
+    ) -> Result<Vec<u8>, ComplaintError> {
+        while !self.gate.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if (self.fail)(h) {
+            return Err(ComplaintError::Prover("flaky prover".into()));
+        }
+        Ok(complaint_tag(index, ek, ct, ctx, h))
+    }
+}
+
+fn node_with(h: &Harness, prover: Option<Arc<dyn ComplaintProver>>) -> Node<FakeHub> {
+    let mut t = test_timeouts();
+    t.complaint_retry = Duration::from_millis(300);
+    Node::open(&h.dir, warden_sk(0), h.hub.clone(), trusted_all(), t)
+        .unwrap()
+        .with_validator(Some(Arc::new(AnyProof)))
+        .with_tally_prover(Some(Arc::new(TestProver)))
+        .with_complaints(prover, Some(complaint_verifier(&h.dir, &h.e)))
+        .with_complaint_threads(2)
+}
+
+/// `h_1` of a package: what the prover sees for it as warden 1.
+fn h1(h: &Harness, bytes: &[u8]) -> Digest {
+    parse_package(&h.e.params, bytes).unwrap().h[0]
+}
+
+fn row(h: &Harness, digest: &Digest) -> (String, i64, Option<String>) {
+    h.db()
+        .query_row(
+            "SELECT state, attempts, last_error FROM complaints WHERE pkg_digest = ?1",
+            [digest.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+async fn wait(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn ready_harness(name: &str) -> Harness {
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 5, 41);
+    let mut h = Harness::new(name, e);
+    h.ready().await;
+    h
+}
+
+#[tokio::test]
+async fn a_prover_error_is_retried_with_backoff_and_blocks_no_other_package() {
+    let mut h = ready_harness("complaint_retry").await;
+    let (a, b) = (h.bad_ballot(0, &[1], 1), h.bad_ballot(1, &[1], 1));
+    let (da, db) = (
+        wardens_protocol::package::pkg_digest(&a),
+        wardens_protocol::package::pkg_digest(&b),
+    );
+    let target = h1(&h, &a);
+    let left = Arc::new(AtomicUsize::new(2));
+    let l = left.clone();
+    let prover = Counting::new(move |hi| {
+        *hi == target
+            && l.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+    });
+    h.node = node_with(&h, Some(Arc::new(prover)));
+    h.commit(vec![a, b]).await;
+    // B is proved at once, while A waits for its retry.
+    wait("B proved and A failed once", || {
+        row(&h, &db).0 == "proved" && row(&h, &da).1 >= 1
+    })
+    .await;
+    let (state, attempts, err) = row(&h, &da);
+    assert_eq!((state.as_str(), attempts), ("pending", 1));
+    assert!(err.unwrap().contains("flaky"));
+    // The close keeps kicking the prover; A succeeds on its third try.
+    let (ready, proofs) = h.tally_start_ready().await;
+    assert_eq!(ready.unopenable.len(), 2);
+    assert_eq!(proofs.len(), 2);
+    let (state, attempts, err) = row(&h, &da);
+    assert_eq!((state.as_str(), attempts, err), ("proved", 2, None));
+    assert_eq!(left.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn proofs_survive_a_restart_and_superseded_packages_are_skipped() {
+    let mut h = ready_harness("complaint_restart").await;
+    let (a, b, c) = (
+        h.bad_ballot(0, &[1], 1),
+        h.bad_ballot(1, &[1], 1),
+        h.bad_ballot(2, &[1], 1),
+    );
+    let digest = wardens_protocol::package::pkg_digest;
+    let (da, db, dc) = (digest(&a), digest(&b), digest(&c));
+    let ha = h1(&h, &a);
+    // Before the restart only A can be proved.
+    let first = Counting::new(move |hi| *hi != ha);
+    h.node = node_with(&h, Some(Arc::new(first)));
+    h.commit(vec![a, b, c]).await;
+    wait("A proved", || row(&h, &da).0 == "proved").await;
+    let proof_a = h.node_proof(&da).unwrap();
+
+    // Restart without a prover; voter 2 votes again, so C is no longer final.
+    h.node = node_with(&h, None);
+    let again = h.ballot(2, &[0]);
+    h.commit(vec![again]).await;
+
+    // Restart with a prover: only B is still to prove, A's proof is reused, C is skipped.
+    let second = Counting::new(|_| false);
+    let calls = second.calls.clone();
+    h.node = node_with(&h, Some(Arc::new(second)));
+    let (ready, _) = h.tally_start_ready().await;
+    let mut listed: Vec<Digest> = ready.digests().copied().collect();
+    listed.sort();
+    let mut want = vec![da, db];
+    want.sort();
+    assert_eq!(listed, want);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "only B was proved again");
+    assert_eq!(
+        h.node_proof(&da).unwrap(),
+        proof_a,
+        "A's proof is the stored one"
+    );
+    assert_eq!(row(&h, &dc).0, "skipped");
+}
+
+#[tokio::test]
+async fn the_close_reports_progress_until_the_ready_can_be_signed() {
+    let mut h = ready_harness("complaint_progress").await;
+    let prover = Counting::new(|_| false);
+    let gate = prover.gate.clone();
+    gate.store(false, Ordering::SeqCst);
+    h.node = node_with(&h, Some(Arc::new(prover)));
+    let bad = h.bad_ballot(0, &[1], 1);
+    let ok = h.ballot(1, &[1]);
+    h.commit(vec![bad, ok]).await;
+    let m = h.manifest();
+    h.hub.with(|s| {
+        s.manifest = Some(m.clone());
+        s.info.as_mut().unwrap().state = wardens_protocol::state::ElectionState::Closing;
+    });
+    match h
+        .node
+        .handle_push(HubToWarden::TallyStart { manifest: m })
+        .await
+    {
+        Some(WardenToHub::Progress(p)) => {
+            assert_eq!((p.index, p.remaining), (1, 1));
+            assert_eq!(p.manifest_head, h.head);
+        }
+        other => panic!("expected Progress, got {other:?}"),
+    }
+    // Nothing is stored while proving: the Ready is signed once, when complete.
+    assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
+    gate.store(true, Ordering::SeqCst);
+    let (ready, _) = h.tally_start_ready().await;
+    assert_eq!(ready.unopenable.len(), 1);
+    assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 1);
+}

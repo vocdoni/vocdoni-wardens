@@ -233,6 +233,10 @@ impl<A: HubApi> Node<A> {
         if !marked {
             self.catch_up(&eid).await?;
         }
+        // Complaints are proved once their package is committed: start them now, during voting.
+        if row.params.verified() {
+            self.core.kick_prover(eid);
+        }
         Ok(Outcome::Reply(WardenToHub::Ok))
     }
 }

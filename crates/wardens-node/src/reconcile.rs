@@ -50,6 +50,8 @@ impl Core {
             }
             Ok(known)
         })?;
+        crate::locked(&self.proving_at_close).remove(eid);
+        crate::locked(&self.checked_complaints).retain(|(e, ..)| e != eid);
         let removed = self.secrets.destroy(eid)?;
         if known {
             self.with_db(|c| store::mark_destroyed(c, eid))?;
@@ -194,6 +196,10 @@ impl<A: HubApi> Node<A> {
             Outcome::Reply(m) => vec![m],
             Outcome::Silent => Vec::new(),
         };
+        // Retries failed complaint proofs, and resumes proving after a restart.
+        if row.params.verified() {
+            self.core.kick_prover(eid);
+        }
         match info.state {
             ElectionState::KeyCeremony => Ok(Vec::new()),
             ElectionState::Ready => {
@@ -225,20 +231,27 @@ impl<A: HubApi> Node<A> {
                 None => Ok(Vec::new()),
             },
             ElectionState::Tallying => {
+                let mut out = Vec::new();
                 if let Some(m) = self.api.manifest(&eid).await? {
-                    self.on_tally_start(&m).await?;
+                    let o = self.on_tally_start(&m).await?;
+                    // A late Ready or progress still goes to the hub; a report is not needed.
+                    if row.params.verified() {
+                        out.extend(reply(o));
+                    }
                 }
                 if row.params.verified() {
                     // Publish under a certificate (acked or not); before one exists, ack the
                     // freeze or re-send the stored ack.
                     let freeze = self.api.freeze(&eid).await?;
                     if let Some(cert) = freeze.certificate {
-                        return Ok(reply(self.on_freeze_certificate(&cert).await?));
+                        out.extend(reply(self.on_freeze_certificate(&cert).await?));
+                        return Ok(out);
                     }
-                    return match freeze.request {
-                        Some(req) => Ok(reply(self.on_freeze_request(&req).await?)),
-                        None => Ok(Vec::new()),
-                    };
+                    if let Some(summary) = freeze.summary {
+                        let req = self.fetch_freeze_request(&eid, summary).await?;
+                        out.extend(reply(self.on_freeze_request(&req).await?));
+                    }
+                    return Ok(out);
                 }
                 match self.api.exclusions(&eid).await?.set {
                     Some(set) => Ok(reply(self.on_exclusion_set(&set).await?)),

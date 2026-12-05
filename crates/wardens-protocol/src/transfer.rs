@@ -59,17 +59,36 @@ struct Open {
 }
 
 /// One session's receiving side: at most one open transfer, whose chunks arrive in order.
-#[derive(Default)]
 pub struct Reassembler {
     open: Option<Open>,
+    limit: u64,
+}
+
+impl Default for Reassembler {
+    fn default() -> Self {
+        Reassembler::with_limit(MAX_TRANSFER_BYTES)
+    }
 }
 
 impl Reassembler {
+    /// A reassembler refusing messages over `limit` bytes (at most `MAX_TRANSFER_BYTES`).
+    pub fn with_limit(limit: usize) -> Reassembler {
+        Reassembler {
+            open: None,
+            limit: limit.min(MAX_TRANSFER_BYTES) as u64,
+        }
+    }
+
+    /// True while a transfer is open: the next chunk must continue it.
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// Adds a chunk received under frame `id`; returns the whole message and its declared digest
     /// once complete (check both with [`finish`]). Any error is a protocol violation: the caller
     /// drops the session.
     pub fn push(&mut self, id: u64, c: Chunk) -> Result<Option<(Vec<u8>, Digest)>, TransferError> {
-        if c.total <= CHUNK_BYTES as u64 || c.total > MAX_TRANSFER_BYTES as u64 {
+        if c.total <= CHUNK_BYTES as u64 || c.total > self.limit {
             return Err(TransferError::Size(c.total));
         }
         let open = match &mut self.open {

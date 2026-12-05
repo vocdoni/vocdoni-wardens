@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use wardens_crypto::{Digest, WardenSigningKey, h};
 
 use crate::ElectionId;
-use crate::complaint::{ComplaintVerifier, Ready};
+use crate::complaint::{ComplaintVerifier, Ready, check_entry};
 use crate::encoding::Writer;
 use crate::error::TallyError;
 use crate::package::Package;
@@ -143,14 +143,18 @@ pub struct FreezeRequest {
     pub counted_set_digest: Digest,
 }
 
-/// What a freeze request is checked against: the checker's own log and verified key set, every
-/// listed package and the complaint proofs, which travel apart from the signed lists.
+/// What a freeze request's lists are checked against: the checker's own log.
 pub struct FreezeContext<'a> {
     pub params: &'a ElectionParams,
     pub trusted: &'a TrustedWardens,
+    pub log: &'a [LoggedPackage],
+}
+
+/// The complaints of a freeze request held in memory (tests, small elections). Wardens and the
+/// SDK fetch and check them one at a time instead (README "Limits").
+pub struct ComplaintSet<'a> {
     /// `ek` of committee index `i` at position `i - 1`, from a verified key set.
     pub eks: &'a [Vec<u8>],
-    pub log: &'a [LoggedPackage],
     /// Every listed package, parsed, by digest.
     pub packages: &'a BTreeMap<Digest, Package>,
     /// The complaint proof of each listed `(index, package digest)`.
@@ -176,11 +180,10 @@ impl FreezeRequest {
             .flat_map(|r| r.digests().map(move |d| (r.index, *d)))
     }
 
-    /// Check before an ack (warden) or a verification (SDK), `cx.log` being the checker's own
-    /// log already matched to the manifest: a quorum of Ready messages of distinct wardens,
-    /// each valid with a valid complaint for every listed package, `X` their union, and the
-    /// counted set recomputed from the log and `X` gives `counted_set_digest`.
-    pub fn check(&self, cx: &FreezeContext<'_>) -> Result<Freeze, TallyError> {
+    /// Everything but the complaint proofs, against the checker's own log: a quorum of distinct
+    /// signed Ready messages listing final packages only, `X` their union, and the counted set
+    /// from the log and `X`. The caller then checks every complaint ([`check_entry`]).
+    pub fn check_lists(&self, cx: &FreezeContext<'_>) -> Result<Freeze, TallyError> {
         let (params, m, set) = (cx.params, &self.manifest, &self.set);
         if m.election_id != params.election_id
             || set.election_id != params.election_id
@@ -216,20 +219,44 @@ impl FreezeRequest {
         if counted_set_digest(&params.election_id, &counted) != self.counted_set_digest {
             return Err(TallyError::CountedSetMismatch);
         }
-        // Proofs last: they are the costly part.
-        for r in &self.readys {
-            let ek = usize::from(r.index)
-                .checked_sub(1)
-                .and_then(|i| cx.eks.get(i))
-                .ok_or(TallyError::BadIndex(r.index))?;
-            r.check_complaints(
-                params,
-                ek,
-                cx.packages,
-                |d| cx.proofs.get(&(r.index, *d)).map(Vec::as_slice),
-                cx.verifier,
-            )?;
-        }
         Ok(self.freeze())
+    }
+
+    /// [`Self::check_lists`], then every complaint from `cs`, in parallel; the error reported
+    /// is the one of the first failing entry in list order.
+    pub fn check(
+        &self,
+        cx: &FreezeContext<'_>,
+        cs: &ComplaintSet<'_>,
+    ) -> Result<Freeze, TallyError> {
+        let freeze = self.check_lists(cx)?;
+        let entries: Vec<_> = self
+            .readys
+            .iter()
+            .flat_map(|r| r.unopenable.iter().map(move |e| (r.index, e)))
+            .collect();
+        let threads = crate::parallel::threads(crate::validator::MAX_PROOF_THREADS);
+        crate::parallel::first_failure(&entries, threads, |(index, e)| {
+            let missing = |what: &str| TallyError::BadComplaint {
+                index: *index,
+                digest: e.digest,
+                reason: format!("{what} missing"),
+            };
+            let ek = usize::from(*index)
+                .checked_sub(1)
+                .and_then(|i| cs.eks.get(i))
+                .ok_or(TallyError::BadIndex(*index))?;
+            let pkg = cs
+                .packages
+                .get(&e.digest)
+                .ok_or_else(|| missing("package"))?;
+            let proof = cs
+                .proofs
+                .get(&(*index, e.digest))
+                .ok_or_else(|| missing("proof"))?;
+            check_entry(cx.params, *index, e, ek, pkg, proof, cs.verifier)
+        })
+        .map_err(|(_, e)| e)?;
+        Ok(freeze)
     }
 }

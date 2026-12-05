@@ -8,7 +8,8 @@ use wardens_protocol::batch::LogEntryInfo;
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
 use wardens_protocol::tally::{ExclusionSet, FinalManifest};
 use wardens_protocol::wire::{
-    BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, LogResponse,
+    BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, FreezeSummary,
+    LogResponse, ReadyResponse, ReadyStatus,
 };
 use wardens_protocol::{Digest, ElectionId};
 
@@ -113,9 +114,35 @@ impl HubApi for FakeHub {
     async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, NodeError> {
         self.check(id)?;
         Ok(self.with(|s| FreezeResponse {
-            request: s.freeze_request.clone(),
+            summary: s.freeze_request.as_ref().map(FreezeSummary::of),
             certificate: s.certificate.clone(),
         }))
+    }
+
+    async fn ready(&self, id: &ElectionId, index: u8) -> Result<ReadyResponse, NodeError> {
+        self.check(id)?;
+        self.with(|s| {
+            s.freeze_request
+                .as_ref()
+                .and_then(|r| r.readys.iter().find(|x| x.index == index).cloned())
+        })
+        .map(|ready| ReadyResponse {
+            ready,
+            complete: true,
+        })
+        .ok_or_else(|| NodeError::Hub {
+            code: ErrorCode::NotFound,
+            detail: "no stored Ready".into(),
+        })
+    }
+
+    async fn ready_status(&self, id: &ElectionId, _index: u8) -> Result<ReadyStatus, NodeError> {
+        self.check(id)?;
+        Ok(ReadyStatus {
+            stored: true,
+            complete: true,
+            missing: Vec::new(),
+        })
     }
 
     async fn complaint(

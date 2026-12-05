@@ -25,4 +25,6 @@ pub struct NodeHooks {
     pub ignore_ceremony: bool,
     /// A lying warden: its Ready also lists the first final package, which opens.
     pub list_openable: bool,
+    /// A withholding warden: checks every freeze request but never acks one.
+    pub withhold_freeze_ack: bool,
 }

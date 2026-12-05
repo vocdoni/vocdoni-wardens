@@ -46,6 +46,8 @@ async fn ac_e04_offline_warden_catches_up_and_contributes() {
                 partial_grace: Duration::from_secs(10),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
             },
         ),
     )
@@ -119,6 +121,8 @@ async fn ac_e05_nu_minus_theta_offline_during_tally() {
                 partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
             },
         ),
     )
@@ -173,6 +177,8 @@ async fn ac_e06_insufficient_custody_log_unchanged() {
                 partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
             },
         ),
     )

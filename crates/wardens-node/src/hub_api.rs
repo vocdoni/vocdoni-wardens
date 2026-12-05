@@ -7,8 +7,8 @@ use wardens_protocol::ElectionId;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchResponse, ComplaintResponse, ElectionInfo, ErrorCode, ExclusionsResponse,
-    FreezeResponse, LogResponse, MAX_BODY_BYTES, MAX_TRANSFER_BYTES, ManifestResponse, decode,
-    routes,
+    FreezeResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse, ReadyResponse, ReadyStatus,
+    decode, routes,
 };
 
 use crate::error::NodeError;
@@ -38,6 +38,19 @@ pub trait HubApi: Send + Sync {
         &self,
         id: &ElectionId,
     ) -> impl Future<Output = Result<FreezeResponse, NodeError>> + Send;
+    /// Verified elections: the stored Ready of warden `index`.
+    fn ready(
+        &self,
+        id: &ElectionId,
+        index: u8,
+    ) -> impl Future<Output = Result<ReadyResponse, NodeError>> + Send;
+    /// Verified elections: whether the hub holds warden `index`'s Ready and which of its
+    /// complaints are missing.
+    fn ready_status(
+        &self,
+        id: &ElectionId,
+        index: u8,
+    ) -> impl Future<Output = Result<ReadyStatus, NodeError>> + Send;
     /// Verified elections: the complaint proof warden `index` listed for package `digest`.
     fn complaint(
         &self,
@@ -143,11 +156,19 @@ impl HubApi for HttpHubApi {
     }
 
     async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, NodeError> {
-        Ok(decode(
-            &self
-                .get_limited(&routes::freeze(id), MAX_TRANSFER_BYTES)
-                .await?,
-        )?)
+        Ok(decode(&self.get(&routes::freeze(id)).await?)?)
+    }
+
+    async fn ready(&self, id: &ElectionId, index: u8) -> Result<ReadyResponse, NodeError> {
+        let r: ReadyResponse = decode(&self.get(&routes::ready(id, index)).await?)?;
+        if r.ready.index != index || r.ready.election_id != *id {
+            return Err(NodeError::Verify("hub served another Ready".into()));
+        }
+        Ok(r)
+    }
+
+    async fn ready_status(&self, id: &ElectionId, index: u8) -> Result<ReadyStatus, NodeError> {
+        Ok(decode(&self.get(&routes::ready_status(id, index)).await?)?)
     }
 
     async fn complaint(

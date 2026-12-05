@@ -24,8 +24,8 @@ use tokio::task::JoinSet;
 use wardens_protocol::session::verify_session;
 use wardens_protocol::transfer::{Reassembler, chunks, finish, needs_chunks, transfer_digest};
 use wardens_protocol::wire::{
-    ErrorCode, Frame, HubToWarden, MAX_TRANSFER_BYTES, MAX_WS_MESSAGE_BYTES, WardenToHub, decode,
-    encode, hex32,
+    ErrorCode, Frame, HubToWarden, MAX_TALLY_PROOF_BYTES, MAX_TRANSFER_BYTES, MAX_WS_MESSAGE_BYTES,
+    PROTOCOL_VERSION, WardenToHub, decode, encode, hex32,
 };
 use wardens_protocol::{Digest, ElectionId, WardenId};
 
@@ -47,6 +47,11 @@ const MAX_AUTH_FRAME: usize = 16 * 1024;
 /// Frames queued per session. A warden that falls this far behind is disconnected rather than
 /// buffered without bound; it reconnects and catches up (D6.8), and pushes never block.
 pub const SESSION_QUEUE: usize = 64;
+/// Warden-initiated frames of one session being handled at once; more get `Busy` at once, so
+/// a warden cannot queue unbounded work (each frame may hold a proof) on the hub.
+pub const MAX_PENDING_FRAMES: usize = 32;
+/// Largest message a warden sends in chunks: a proven partial with its tally proof.
+pub const MAX_WARDEN_TRANSFER: usize = MAX_TALLY_PROOF_BYTES + (1 << 20);
 
 /// A push encoded once and shared by every session it goes to. postcard encodes
 /// `Frame { id, msg }` as `varint(id) || msg`, so only the id prefix is per session.
@@ -269,7 +274,10 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
     wardens_crypto::os_rng().fill_bytes(&mut challenge);
     let Some(first) = binary(&Frame {
         id: 0,
-        msg: HubToWarden::Challenge { challenge },
+        msg: HubToWarden::Challenge {
+            challenge,
+            protocol: PROTOCOL_VERSION,
+        },
     }) else {
         return;
     };
@@ -290,12 +298,33 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
         return;
     }
     let Ok(Frame {
-        msg: WardenToHub::SessionAuth { slh_pk, sig },
+        msg:
+            WardenToHub::SessionAuth {
+                slh_pk,
+                sig,
+                protocol,
+            },
         ..
     }) = decode::<Frame<WardenToHub>>(&bytes)
     else {
         return;
     };
+    if protocol != PROTOCOL_VERSION {
+        tracing::warn!(protocol, "warden speaks another session protocol; refused");
+        let refusal = binary(&Frame {
+            id: 0,
+            msg: HubToWarden::Error {
+                code: ErrorCode::ProtocolVersion,
+                detail: format!(
+                    "warden speaks session protocol {protocol}, this hub {PROTOCOL_VERSION}; upgrade both together"
+                ),
+            },
+        });
+        if let Some(m) = refusal {
+            let _ = sink.send(m).await;
+        }
+        return;
+    }
     let verify_app = app.clone();
     let verified = tokio::task::spawn_blocking(move || {
         verify_session(&challenge, &slh_pk, &sig, &verify_app.registry.trusted)
@@ -319,7 +348,12 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
     app.notify_connected(&warden);
 
     let mut pending: JoinSet<(u64, HubToWarden)> = JoinSet::new();
-    let mut reassembler = Reassembler::default();
+    let mut reassembler = Reassembler::with_limit(MAX_WARDEN_TRANSFER);
+    // The share of the hub-wide transfer budget held by this session's open transfer, and when
+    // that transfer is dropped if no chunk arrives.
+    let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    let idle = app.config.timeouts.transfer_idle;
+    let mut idle_at = tokio::time::Instant::now();
     loop {
         tokio::select! {
             biased;
@@ -339,6 +373,10 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                 break;
             }
             _ = kick.notified() => break,
+            _ = tokio::time::sleep_until(idle_at), if held.is_some() => {
+                tracing::warn!(warden = %hex32(&warden), "chunked transfer idle; closing");
+                break;
+            }
             out = rx.recv() => match out {
                 Some(out) => {
                     let mut sent = true;
@@ -369,9 +407,24 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                         break;
                     };
                     let frame = match frame {
-                        Frame { id, msg: WardenToHub::Chunk(c) } => match reassembler.push(id, c) {
+                        Frame { id, msg: WardenToHub::Chunk(c) } => {
+                            if !reassembler.is_open() {
+                                // KiB units: a u32 count covers MAX_TRANSFER_BYTES.
+                                let kib = u32::try_from(c.total.div_ceil(1024)).unwrap_or(u32::MAX);
+                                match app.transfers.clone().try_acquire_many_owned(kib) {
+                                    Ok(p) => held = Some(p),
+                                    Err(_) => {
+                                        tracing::warn!(warden = %hex32(&warden), total = c.total,
+                                            "hub transfer budget exhausted; closing");
+                                        break;
+                                    }
+                                }
+                            }
+                            idle_at = tokio::time::Instant::now() + idle;
+                            match reassembler.push(id, c) {
                             Ok(None) => continue,
                             Ok(Some((whole, digest))) => {
+                                held = None;
                                 let msg = tokio::task::spawn_blocking(move || {
                                     finish::<WardenToHub>(&whole, &digest)
                                 })
@@ -390,7 +443,8 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                                 tracing::warn!(warden = %hex32(&warden), error = %e, "bad chunk; closing");
                                 break;
                             }
-                        },
+                            }
+                        }
                         f => f,
                     };
                     on_frame(&app, &warden, conn_id, frame, &mut pending);
@@ -414,6 +468,18 @@ fn on_frame(
     let Frame { id, msg } = frame;
     if id & WARDEN_ID_BIT == 0 {
         on_response(app, from, conn_id, id, msg);
+        return;
+    }
+    if pending.len() >= MAX_PENDING_FRAMES {
+        pending.spawn(async move {
+            (
+                id,
+                HubToWarden::Error {
+                    code: ErrorCode::Busy,
+                    detail: "too many frames in progress on this session".into(),
+                },
+            )
+        });
         return;
     }
     // Warden-initiated: only tally messages; answered with Ok/Error under the same id.
@@ -470,14 +536,38 @@ fn on_frame(
                 }),
             )
         }
-        WardenToHub::Ready { ready, complaints } => {
+        WardenToHub::Ready(ready) => {
             let from = *from;
             (
                 ready.election_id,
-                Box::new(move |reply| ElectionCmd::Ready {
+                Box::new(move |reply| ElectionCmd::Ready { from, ready, reply }),
+            )
+        }
+        WardenToHub::Complaint {
+            election_id,
+            index,
+            digest,
+            proof,
+        } => {
+            let from = *from;
+            (
+                election_id,
+                Box::new(move |reply| ElectionCmd::Complaint {
                     from,
-                    ready,
-                    complaints,
+                    index,
+                    digest,
+                    proof,
+                    reply,
+                }),
+            )
+        }
+        WardenToHub::Progress(progress) => {
+            let from = *from;
+            (
+                progress.election_id,
+                Box::new(move |reply| ElectionCmd::Progress {
+                    from,
+                    progress,
                     reply,
                 }),
             )
@@ -504,13 +594,16 @@ fn on_frame(
         let reply = match app.worker(&eid) {
             Some(handle) => {
                 let (tx, rx) = oneshot::channel();
-                if handle.cmds.send(make(tx)).is_ok() {
-                    match rx.await {
+                match handle.cmds.try_send(make(tx)) {
+                    Ok(()) => match rx.await {
                         Ok(r) => r,
                         Err(_) => terminal_or_missing(&app, &eid).await,
-                    }
-                } else {
-                    terminal_or_missing(&app, &eid).await
+                    },
+                    Err(TrySendError::Full(_)) => HubToWarden::Error {
+                        code: ErrorCode::Busy,
+                        detail: "election worker queue full".into(),
+                    },
+                    Err(TrySendError::Closed(_)) => terminal_or_missing(&app, &eid).await,
                 }
             }
             None => terminal_or_missing(&app, &eid).await,
@@ -549,8 +642,10 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
     };
     let from = *from;
     let route = |eid: &ElectionId, cmd: ElectionCmd| {
+        // A full queue drops the response; the hub re-pushes on reconnect and the warden
+        // re-sends stored messages on reconciliation.
         if let Some(h) = app.worker(eid) {
-            let _ = h.cmds.send(cmd);
+            let _ = h.cmds.try_send(cmd);
         }
     };
     match msg {
@@ -616,19 +711,26 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
                 },
             );
         }
-        WardenToHub::Ready { ready, complaints } => {
+        WardenToHub::Ready(ready) => {
             let (reply, _) = oneshot::channel();
             route(
                 &ready.election_id.clone(),
-                ElectionCmd::Ready {
+                ElectionCmd::Ready { from, ready, reply },
+            );
+        }
+        WardenToHub::Progress(progress) => {
+            let (reply, _) = oneshot::channel();
+            route(
+                &progress.election_id.clone(),
+                ElectionCmd::Progress {
                     from,
-                    ready,
-                    complaints,
+                    progress,
                     reply,
                 },
             );
         }
-        WardenToHub::Ok | WardenToHub::Chunk(_) => {}
+        // Complaints are warden-initiated only.
+        WardenToHub::Ok | WardenToHub::Chunk(_) | WardenToHub::Complaint { .. } => {}
         WardenToHub::Error { code, detail } => match code {
             ErrorCode::ConflictingTallyInput => tracing::error!(
                 warden = %hex32(&from), election = %hex32(&push_eid), ?code, %detail,
@@ -722,7 +824,11 @@ mod tests {
         assert_eq!((slh_pk.len(), sig.len()), (WARDEN_PK_LEN, WARDEN_SIG_LEN));
         let frame = Frame {
             id: 0,
-            msg: WardenToHub::SessionAuth { slh_pk, sig },
+            msg: WardenToHub::SessionAuth {
+                slh_pk,
+                sig,
+                protocol: wardens_protocol::wire::PROTOCOL_VERSION,
+            },
         };
         let len = encode(&frame).unwrap().len();
         // id, variant and two length prefixes add a handful of bytes to 32 + 7,856.

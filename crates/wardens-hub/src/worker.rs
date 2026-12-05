@@ -7,15 +7,17 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest, log_head_next};
 use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
-use wardens_protocol::complaint::Ready;
+use wardens_protocol::complaint::{Ready, ReadyProgress, check_entry};
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
 use wardens_protocol::package::parse_package;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    Abstain, Consistency, ElectionResult, ExclusionReport, PartialResult, final_digests,
+    Abstain, Consistency, ElectionResult, ExclusionReport, FinalManifest, PartialResult,
+    final_digests,
 };
 use wardens_protocol::tally_proof::verify_tally_proof;
+use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 use wardens_protocol::wire::{ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, hex32};
 use wardens_protocol::{Digest, ElectionId, WardenId};
 
@@ -72,7 +74,18 @@ pub enum ElectionCmd {
     Ready {
         from: WardenId,
         ready: Ready,
-        complaints: Vec<Vec<u8>>,
+        reply: oneshot::Sender<HubToWarden>,
+    },
+    Complaint {
+        from: WardenId,
+        index: u8,
+        digest: Digest,
+        proof: Vec<u8>,
+        reply: oneshot::Sender<HubToWarden>,
+    },
+    Progress {
+        from: WardenId,
+        progress: ReadyProgress,
         reply: oneshot::Sender<HubToWarden>,
     },
     WardenConnected {
@@ -81,13 +94,17 @@ pub enum ElectionCmd {
     Tick,
 }
 
+/// Commands queued for one worker besides batches. Senders never wait (`try_send`): a full queue
+/// answers `Busy` to a warden, drops a tick, and makes a close wait (backpressure).
+pub const WORKER_QUEUE: usize = 1024;
+
 /// The two inboxes of a worker. The batch queue is bounded (`max_queued_batches`: the API reserves
-/// a slot before admission, see `api::reserve_slot`); every other command uses the unbounded
-/// channel so a full batch queue never blocks acks, ticks or close.
+/// a slot before admission, see `api::reserve_slot`); every other command uses the second
+/// channel, so a full batch queue never blocks acks, ticks or close.
 #[derive(Clone)]
 pub struct WorkerHandle {
     pub batches: mpsc::Sender<ElectionCmd>,
-    pub cmds: mpsc::UnboundedSender<ElectionCmd>,
+    pub cmds: mpsc::Sender<ElectionCmd>,
     /// Seats for submissions waiting on a full batch queue (`max_batch_waiters`).
     pub batch_waiters: Arc<Semaphore>,
 }
@@ -95,7 +112,7 @@ pub struct WorkerHandle {
 /// Spawns the worker of `eid` and registers its handle in the app.
 pub fn spawn_worker(app: AppState, eid: ElectionId) -> WorkerHandle {
     let (btx, brx) = mpsc::channel(app.config.max_queued_batches.max(1));
-    let (ctx, crx) = mpsc::unbounded_channel();
+    let (ctx, crx) = mpsc::channel(WORKER_QUEUE);
     let handle = WorkerHandle {
         batches: btx,
         cmds: ctx,
@@ -145,44 +162,6 @@ fn ms(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Off-executor part of `on_ready`: signature and list against the manifest log, then each
-/// complaint against the signer's key and the logged package.
-#[allow(clippy::too_many_arguments)]
-fn check_ready(
-    params: &ElectionParams,
-    app: &AppState,
-    ready: &Ready,
-    complaints: &[Vec<u8>],
-    manifest: &wardens_protocol::tally::FinalManifest,
-    log: &[wardens_protocol::tally::LoggedPackage],
-    ek: &[u8],
-    packages: Vec<(Digest, Option<Vec<u8>>)>,
-) -> Result<(), String> {
-    ready
-        .verify(params, &app.registry.trusted, manifest, &final_digests(log))
-        .map_err(|e| e.to_string())?;
-    let mut parsed = std::collections::BTreeMap::new();
-    for (d, bytes) in packages {
-        let bytes = bytes.ok_or("listed package not in the log")?;
-        let pkg = parse_package(params, &bytes).map_err(|e| e.to_string())?;
-        parsed.insert(d, pkg);
-    }
-    let proofs: std::collections::BTreeMap<Digest, &[u8]> = ready
-        .digests()
-        .copied()
-        .zip(complaints.iter().map(Vec::as_slice))
-        .collect();
-    ready
-        .check_complaints(
-            params,
-            ek,
-            &parsed,
-            |d| proofs.get(d).copied(),
-            app.config.complaint_verifier.as_deref(),
-        )
-        .map_err(|e| e.to_string())
-}
-
 struct Worker {
     app: AppState,
     eid: ElectionId,
@@ -197,7 +176,22 @@ struct Worker {
     close_pending: bool,
     close_waiters: Vec<oneshot::Sender<Result<ElectionState, ApiError>>>,
     batches: mpsc::Receiver<ElectionCmd>,
-    cmds: mpsc::UnboundedReceiver<ElectionCmd>,
+    cmds: mpsc::Receiver<ElectionCmd>,
+    /// Verified elections after the close: manifest, final packages and keys, loaded once.
+    close_ctx: Option<Arc<CloseCtx>>,
+    /// Last Ready, complaint or progress from each committee index (ms), for the freeze rule.
+    last_heard: BTreeMap<u8, i64>,
+    /// Indices whose signed Ready or uploaded complaint failed its check: refused from then on.
+    banned: std::collections::BTreeSet<u8>,
+    /// When this worker started: after a hub restart every warden counts as heard from then.
+    started_at: i64,
+}
+
+/// What every Ready and complaint of a verified election is checked against.
+struct CloseCtx {
+    manifest: FinalManifest,
+    finals: std::collections::BTreeSet<Digest>,
+    eks: Vec<Vec<u8>>,
 }
 
 impl Worker {
@@ -205,7 +199,7 @@ impl Worker {
         app: AppState,
         eid: ElectionId,
         batches: mpsc::Receiver<ElectionCmd>,
-        cmds: mpsc::UnboundedReceiver<ElectionCmd>,
+        cmds: mpsc::Receiver<ElectionCmd>,
     ) -> Result<Option<Worker>, HubError> {
         let Some(e) = app.db.read(move |c| store::load_election(c, &eid)).await? else {
             return Ok(None);
@@ -237,6 +231,10 @@ impl Worker {
             close_waiters: Vec::new(),
             batches,
             cmds,
+            close_ctx: None,
+            last_heard: BTreeMap::new(),
+            banned: Default::default(),
+            started_at: now_ms(),
         }))
     }
 
@@ -356,13 +354,26 @@ impl Worker {
                 let r = self.on_proven_partial(from, partial, proof).await?;
                 let _ = reply.send(r);
             }
-            ElectionCmd::Ready {
+            ElectionCmd::Ready { from, ready, reply } => {
+                let r = self.on_ready(from, ready).await?;
+                let _ = reply.send(r);
+            }
+            ElectionCmd::Complaint {
                 from,
-                ready,
-                complaints,
+                index,
+                digest,
+                proof,
                 reply,
             } => {
-                let r = self.on_ready(from, ready, complaints).await?;
+                let r = self.on_complaint(from, index, digest, proof).await?;
+                let _ = reply.send(r);
+            }
+            ElectionCmd::Progress {
+                from,
+                progress,
+                reply,
+            } => {
+                let r = self.on_progress(from, progress).await;
                 let _ = reply.send(r);
             }
             ElectionCmd::WardenConnected { id } => self.on_connected(id).await?,
@@ -797,103 +808,293 @@ impl Worker {
         Ok(HubToWarden::Ok)
     }
 
-    /// A verified election's Ready: signed by its committee member over the stored manifest,
-    /// listing final packages only, with a valid complaint for each (README "Verified tally").
-    /// A Ready that fails any check is refused and the freeze is built from the others.
-    async fn on_ready(
-        &mut self,
-        from: WardenId,
-        ready: Ready,
-        complaints: Vec<Vec<u8>>,
-    ) -> Result<HubToWarden, Stop> {
+    /// Checks shared by Ready, complaint and progress: state, signer position, verified mode,
+    /// not refused earlier. Records the sender as heard from.
+    fn ready_precheck(&mut self, from: &WardenId, index: u8) -> Option<HubToWarden> {
         if !matches!(self.state, ElectionState::Closing | ElectionState::Tallying) {
-            return Ok(werr(
+            return Some(werr(
                 ErrorCode::InvalidState,
                 format!("election is {:?}", self.state),
             ));
         }
-        if self.params.member(ready.index) != Some(&from) {
-            return Ok(werr(
+        if self.params.member(index) != Some(from) {
+            return Some(werr(
                 ErrorCode::Unauthorized,
                 "signer is not committee[index-1]",
             ));
         }
         if !self.params.verified() {
-            return Ok(werr(ErrorCode::BadRequest, "not a verified election"));
+            return Some(werr(ErrorCode::BadRequest, "not a verified election"));
         }
-        if complaints.len() != ready.unopenable.len() {
-            return Ok(werr(
+        if self.banned.contains(&index) {
+            return Some(werr(
                 ErrorCode::BadRequest,
-                "one complaint per listed package",
+                "an earlier Ready or complaint of this warden failed its check",
             ));
         }
-        let (eid, index) = (self.eid, ready.index);
-        let listed: Vec<_> = ready.digests().copied().collect();
-        let loaded = self
+        self.last_heard.insert(index, now_ms());
+        None
+    }
+
+    /// The close context, loaded from the store once.
+    async fn close_ctx(&mut self) -> Result<Option<Arc<CloseCtx>>, Stop> {
+        if let Some(c) = &self.close_ctx {
+            return Ok(Some(c.clone()));
+        }
+        let eid = self.eid;
+        let r = self
             .app
             .db
             .read(move |c| {
-                let manifest = store::stored_manifest(c, &eid)?.ok_or(HubStoreError::NotFound)?;
-                let log = store::logged_packages(c, &eid)?;
-                let ek = store::keys(c, &eid)?
-                    .into_iter()
-                    .find(|k| k.index == index)
-                    .map(|k| k.ek);
-                let mut packages = Vec::with_capacity(listed.len());
-                for d in &listed {
-                    packages.push((*d, store::package_by_digest(c, &eid, d)?));
-                }
-                Ok((manifest, log, ek, packages))
+                let Some(manifest) = store::stored_manifest(c, &eid)? else {
+                    return Ok(None);
+                };
+                let finals = final_digests(&store::logged_packages(c, &eid)?);
+                let eks = store::keys(c, &eid)?.into_iter().map(|k| k.ek).collect();
+                Ok(Some(CloseCtx {
+                    manifest,
+                    finals,
+                    eks,
+                }))
             })
             .await;
-        let (manifest, log, ek, packages) = match loaded {
-            Ok((m, l, Some(ek), p)) => (m, l, ek, p),
-            Ok(_) => return Ok(werr(ErrorCode::Internal, "no key stored for this index")),
+        match r {
+            Ok(c) => {
+                self.close_ctx = c.map(Arc::new);
+                Ok(self.close_ctx.clone())
+            }
             Err(e) => {
-                self.db_failed("load Ready inputs", &e)?;
+                self.db_failed("load close context", &e)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// A verified election's Ready, alone: signed over the stored manifest, final packages only;
+    /// it counts once every listed complaint is stored with the signed proof digest. An
+    /// identical re-send is answered at once, another Ready of the same warden is refused.
+    async fn on_ready(&mut self, from: WardenId, ready: Ready) -> Result<HubToWarden, Stop> {
+        if let Some(e) = self.ready_precheck(&from, ready.index) {
+            return Ok(e);
+        }
+        let (eid, index) = (self.eid, ready.index);
+        match self
+            .app
+            .db
+            .read(move |c| store::stored_ready(c, &eid, index))
+            .await
+        {
+            Ok(Some((stored, _, _))) if stored == ready => return Ok(HubToWarden::Ok),
+            Ok(Some(_)) => {
+                return Ok(werr(
+                    ErrorCode::Conflict,
+                    "this warden already sent another Ready",
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.db_failed("load Ready", &e)?;
                 return Ok(werr(ErrorCode::Internal, e.to_string()));
             }
+        }
+        let Some(cx) = self.close_ctx().await? else {
+            return Ok(werr(ErrorCode::InvalidState, "no manifest stored"));
         };
         let (params, app) = (self.params.clone(), self.app.clone());
         let checked = tokio::task::spawn_blocking(move || {
-            let r = check_ready(
-                &params,
-                &app,
-                &ready,
-                &complaints,
-                &manifest,
-                &log,
-                &ek,
-                packages,
-            );
-            (ready, complaints, r)
+            let r = ready.verify(&params, &app.registry.trusted, &cx.manifest, &cx.finals);
+            (ready, r)
         })
         .await;
-        let (ready, complaints) = match checked {
-            Ok((r, c, Ok(()))) => (r, c),
-            Ok((_, _, Err(why))) => {
+        let ready = match checked {
+            Ok((r, Ok(()))) => r,
+            Ok((_, Err(why))) => {
+                // A forged signature says nothing about the warden; a signed bad list does.
+                if !matches!(why, wardens_protocol::error::TallyError::Signature(_)) {
+                    self.banned.insert(index);
+                }
                 tracing::warn!(election = %self.eid_hex(), index, %why, "Ready refused");
                 return Ok(werr(ErrorCode::BadRequest, format!("Ready refused: {why}")));
             }
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
         let now = now_ms();
-        let count = match self
+        match self
             .app
             .db
-            .write(move |c| store::insert_ready(c, &ready, &complaints, now))
+            .write(move |c| store::insert_ready(c, &ready, now))
             .await
         {
-            Ok(n) => n,
+            Ok((_, true)) => self.maybe_freeze_verified().await?,
+            Ok((_, false)) => {}
             Err(e) => {
                 self.db_failed("store Ready", &e)?;
                 return Ok(werr(ErrorCode::Internal, e.to_string()));
             }
-        };
-        if self.state == ElectionState::Closing && count >= u32::from(self.params.nu) {
-            self.do_freeze().await?;
         }
         Ok(HubToWarden::Ok)
+    }
+
+    /// One complaint proof, uploaded on its own: against a final package of the manifest log,
+    /// checked once and stored; a complaint that fails its check refuses that warden from then
+    /// on. Completes a stored Ready of that warden when it was the last one missing.
+    async fn on_complaint(
+        &mut self,
+        from: WardenId,
+        index: u8,
+        digest: Digest,
+        proof: Vec<u8>,
+    ) -> Result<HubToWarden, Stop> {
+        if let Some(e) = self.ready_precheck(&from, index) {
+            return Ok(e);
+        }
+        if proof.len() > MAX_COMPLAINT_PROOF_BYTES {
+            return Ok(werr(ErrorCode::BadRequest, "complaint proof over the cap"));
+        }
+        let Some(cx) = self.close_ctx().await? else {
+            return Ok(werr(ErrorCode::InvalidState, "no manifest stored"));
+        };
+        if !cx.finals.contains(&digest) {
+            return Ok(werr(
+                ErrorCode::BadRequest,
+                "not a final package of the log",
+            ));
+        }
+        let eid = self.eid;
+        let pre = self
+            .app
+            .db
+            .read(move |c| {
+                let have = store::has_complaint(c, &eid, index, &digest)?;
+                let frozen = store::stored_ready(c, &eid, index)?.is_some_and(|(_, _, f)| f);
+                let bytes = if have || frozen {
+                    None
+                } else {
+                    store::package_by_digest(c, &eid, &digest)?
+                };
+                Ok((have, frozen, bytes))
+            })
+            .await;
+        let bytes = match pre {
+            Ok((true, _, _)) => return Ok(HubToWarden::Ok),
+            Ok((_, true, _)) => return Ok(werr(ErrorCode::InvalidState, "Ready already frozen")),
+            Ok((_, _, Some(b))) => b,
+            Ok((_, _, None)) => return Ok(werr(ErrorCode::Internal, "final package not stored")),
+            Err(e) => {
+                self.db_failed("load complaint inputs", &e)?;
+                return Ok(werr(ErrorCode::Internal, e.to_string()));
+            }
+        };
+        let Some(ek) = usize::from(index)
+            .checked_sub(1)
+            .and_then(|i| cx.eks.get(i))
+            .cloned()
+        else {
+            return Ok(werr(ErrorCode::Internal, "no key stored for this index"));
+        };
+        let (params, app) = (self.params.clone(), self.app.clone());
+        let checked = tokio::task::spawn_blocking(move || {
+            let pkg = parse_package(&params, &bytes).map_err(|e| e.to_string())?;
+            let entry = wardens_protocol::complaint::ReadyEntry {
+                digest,
+                proof_digest: wardens_protocol::complaint::complaint_digest(&proof),
+            };
+            let verifier = app.config.complaint_verifier.as_deref();
+            check_entry(&params, index, &entry, &ek, &pkg, &proof, verifier)
+                .map(|()| proof)
+                .map_err(|e| e.to_string())
+        })
+        .await;
+        let proof = match checked {
+            Ok(Ok(p)) => p,
+            Ok(Err(why)) => {
+                self.banned.insert(index);
+                tracing::warn!(election = %self.eid_hex(), index, %why, "complaint refused; warden refused from now on");
+                return Ok(werr(
+                    ErrorCode::BadRequest,
+                    format!("complaint refused: {why}"),
+                ));
+            }
+            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
+        };
+        let r = self
+            .app
+            .db
+            .write(move |c| {
+                store::insert_complaint(c, &eid, index, &digest, &proof)?;
+                store::complete_if_ready(c, &eid, index)
+            })
+            .await;
+        match r {
+            Ok(Some((_, true))) => self.maybe_freeze_verified().await?,
+            Ok(_) => {}
+            Err(e) => {
+                self.db_failed("store complaint", &e)?;
+                return Ok(werr(ErrorCode::Internal, e.to_string()));
+            }
+        }
+        Ok(HubToWarden::Ok)
+    }
+
+    /// A warden still proving: keeps the freeze waiting for it, up to `ready_deadline`.
+    async fn on_progress(&mut self, from: WardenId, p: ReadyProgress) -> HubToWarden {
+        if let Some(e) = self.ready_precheck(&from, p.index) {
+            return e;
+        }
+        tracing::debug!(election = %self.eid_hex(), index = p.index, remaining = p.remaining, "proving progress");
+        HubToWarden::Ok
+    }
+
+    /// Verified freeze rule (README "Freeze certificate"): every member complete; or a quorum
+    /// after `report_timeout` once the others are down, refused or silent for that long; or a
+    /// quorum at `ready_deadline`. The freeze holds every complete Ready.
+    async fn maybe_freeze_verified(&mut self) -> Step {
+        if self.state != ElectionState::Closing {
+            return Ok(());
+        }
+        let eid = self.eid;
+        let complete = match self
+            .app
+            .db
+            .read(move |c| store::complete_readys(c, &eid))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return self.db_failed("count Ready messages", &e),
+        };
+        let (now, t) = (now_ms(), self.app.config.timeouts);
+        let closing_at = self.closing_at.unwrap_or(now);
+        let quorum = complete.len() >= self.params.freeze_quorum();
+        let freeze = if complete.len() == usize::from(self.params.nu) {
+            true
+        } else if !quorum || now < closing_at.saturating_add(ms(t.report_timeout)) {
+            false
+        } else if now >= closing_at.saturating_add(ms(t.ready_deadline)) {
+            true
+        } else {
+            // Waiting only for members that are connected and spoke within report_timeout.
+            let silent_after = ms(t.report_timeout);
+            (1..=self.params.nu)
+                .filter(|i| !complete.contains(i))
+                .all(|i| {
+                    let connected = self
+                        .params
+                        .member(i)
+                        .is_some_and(|m| self.app.sessions.is_connected(m));
+                    let heard = self
+                        .last_heard
+                        .get(&i)
+                        .copied()
+                        .unwrap_or(closing_at.max(self.started_at));
+                    !connected
+                        || self.banned.contains(&i)
+                        || now >= heard.saturating_add(silent_after)
+                })
+        };
+        if freeze {
+            self.do_freeze().await?;
+        }
+        Ok(())
     }
 
     /// `Closing -> Tallying`: freeze `X`, push the stored `ExclusionSet`, or in a verified
@@ -1370,29 +1571,19 @@ impl Worker {
             _ => {}
         }
         let closing_at = self.closing_at.unwrap_or(now);
-        if self.state == ElectionState::Closing
+        if self.state == ElectionState::Closing && self.params.verified() {
+            self.maybe_freeze_verified().await?;
+        } else if self.state == ElectionState::Closing
             && now >= closing_at.saturating_add(ms(t.report_timeout))
         {
-            let (eid, verified) = (self.eid, self.params.verified());
-            // Verified: a freeze quorum of checked Ready messages; otherwise theta reports.
-            let need = if verified {
-                u32::try_from(self.params.freeze_quorum()).unwrap_or(u32::MAX)
-            } else {
-                u32::from(self.params.theta)
-            };
+            let eid = self.eid;
             match self
                 .app
                 .db
-                .read(move |c| {
-                    if verified {
-                        store::ready_count(c, &eid)
-                    } else {
-                        store::report_count(c, &eid)
-                    }
-                })
+                .read(move |c| store::report_count(c, &eid))
                 .await
             {
-                Ok(n) if n >= need => self.do_freeze().await?,
+                Ok(n) if n >= u32::from(self.params.theta) => self.do_freeze().await?,
                 Ok(_) => {}
                 Err(e) => self.db_failed("report count", &e)?,
             }

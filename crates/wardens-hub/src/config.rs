@@ -14,6 +14,9 @@ use wardens_protocol::wire::{DEFAULT_MAX_BATCH, DEFAULT_MAX_QUEUED_BATCHES};
 /// Default of [`HubConfig::batch_queue_wait`]: well inside the SDK's 60 s retry budget.
 pub const DEFAULT_BATCH_QUEUE_WAIT: Duration = Duration::from_secs(5);
 
+/// Default of [`HubConfig::transfer_budget`].
+pub const DEFAULT_TRANSFER_BUDGET: usize = 1 << 30;
+
 /// One registry entry: a warden identity key and a display name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredWarden {
@@ -33,6 +36,10 @@ pub struct HubTimeouts {
     /// 30 s); it must still exceed the report time of the slowest healthy warden, which in a
     /// verified election includes proving its complaints (README "Sizing").
     pub report_timeout: Duration,
+    /// Verified elections: from the close, the latest freeze with a quorum of Ready messages
+    /// while connected wardens still report proving progress (README "Sizing"). Keep it well
+    /// below `tally_deadline`, which must also cover the acks and the tally proofs.
+    pub ready_deadline: Duration,
     /// `Closing`/`Tallying` -> `Failed{TallyTimeout}`, measured from entering `Closing`.
     pub tally_deadline: Duration,
     /// Wait after the theta-th valid partial before computing the result.
@@ -41,6 +48,9 @@ pub struct HubTimeouts {
     pub tick: Duration,
     /// Deadline for the warden's `SessionAuth`.
     pub auth_timeout: Duration,
+    /// A chunked message whose next chunk does not arrive within this is dropped with its
+    /// session.
+    pub transfer_idle: Duration,
 }
 
 impl Default for HubTimeouts {
@@ -49,10 +59,12 @@ impl Default for HubTimeouts {
             ack_timeout: Duration::from_secs(30),
             ceremony_timeout: Duration::from_secs(60),
             report_timeout: Duration::from_secs(30),
+            ready_deadline: Duration::from_secs(1800),
             tally_deadline: Duration::from_secs(3600),
             partial_grace: Duration::from_secs(10),
             tick: Duration::from_secs(1),
             auth_timeout: Duration::from_secs(10),
+            transfer_idle: Duration::from_secs(60),
         }
     }
 }
@@ -74,6 +86,9 @@ pub struct HubConfig {
     /// (default 16). Each waiter holds its request body.
     pub max_batch_waiters: usize,
     pub timeouts: HubTimeouts,
+    /// Bytes all sessions together may hold in open chunked transfers (default 1 GiB); a
+    /// transfer that does not fit closes its session.
+    pub transfer_budget: usize,
     /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
     pub validator: Option<Arc<dyn BallotValidator>>,
     /// Checks the tally proof of every partial of a verified election; without one, verified
@@ -114,6 +129,7 @@ impl fmt::Debug for HubConfig {
             .field("batch_queue_wait", &self.batch_queue_wait)
             .field("max_batch_waiters", &self.max_batch_waiters)
             .field("timeouts", &self.timeouts)
+            .field("transfer_budget", &self.transfer_budget)
             .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
             .field(
                 "tally_verifier",
@@ -151,6 +167,7 @@ impl HubConfig {
             batch_queue_wait: DEFAULT_BATCH_QUEUE_WAIT,
             max_batch_waiters: DEFAULT_MAX_QUEUED_BATCHES,
             timeouts: HubTimeouts::default(),
+            transfer_budget: DEFAULT_TRANSFER_BUDGET,
             validator: None,
             tally_verifier: None,
             complaint_verifier: None,

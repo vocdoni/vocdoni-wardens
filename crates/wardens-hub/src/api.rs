@@ -17,9 +17,9 @@ use wardens_protocol::wire::{
     self, ApiError, BUSY_RETRY_AFTER_SECS, BatchPackagesResponse, BatchResponse, CensusResponse,
     CloseElection, CloseResponse, ComplaintResponse, CreateElection, CreateElectionResponse,
     ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, HubToWarden, LogResponse,
-    MAX_BODY_BYTES, MAX_VERIFIED_BATCH_BYTES, ManifestResponse, RETRY_AFTER_SECS, ResultResponse,
-    SubmitBatch, TallyProofResponse, WardenInfo, WardensResponse, parse_hex32, peek_envelope_count,
-    routes, verified_batch_bytes,
+    MAX_BODY_BYTES, MAX_VERIFIED_BATCH_BYTES, ManifestResponse, RETRY_AFTER_SECS, ReadyResponse,
+    ReadyStatus, ResultResponse, SubmitBatch, TallyProofResponse, WardenInfo, WardensResponse,
+    parse_hex32, peek_envelope_count, routes, verified_batch_bytes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
@@ -43,6 +43,8 @@ pub fn router(app: AppState) -> Router {
         .route(routes::FREEZE, get(get_freeze))
         .route(routes::TALLY_PROOF, get(get_tally_proof))
         .route(routes::COMPLAINT, get(get_complaint))
+        .route(routes::READY, get(get_ready))
+        .route(routes::READY_STATUS, get(get_ready_status))
         .route(routes::WARDENS, get(get_wardens))
         .route(routes::SESSION, get(sessions::ws_handler))
         .layer(DefaultBodyLimit::disable())
@@ -392,7 +394,7 @@ async fn close_election(
         .map_err(|e| err(ErrorCode::BadSignature, e.to_string()))?;
     if let Some(h) = app.worker(&eid) {
         let (tx, rx) = oneshot::channel();
-        if h.cmds.send(ElectionCmd::Close { reply: tx }).is_ok()
+        if h.cmds.send(ElectionCmd::Close { reply: tx }).await.is_ok()
             && let Ok(r) = rx.await
         {
             return match r {
@@ -574,14 +576,23 @@ async fn get_result(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
 
 async fn get_freeze(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
+    #[cfg(feature = "test-hooks")]
+    let withhold = app.config.freeze_attack.is_some();
     let resp = app
         .db
         .read(move |c| {
             if store::election_state(c, &eid)?.is_none() {
                 return Ok(None);
             }
+            #[allow(unused_mut)]
+            let mut summary = store::freeze_summary(c, &eid)?;
+            // A dishonest hub that pushes a forged freeze does not serve the real one either.
+            #[cfg(feature = "test-hooks")]
+            if withhold {
+                summary = None;
+            }
             Ok(Some(FreezeResponse {
-                request: store::freeze_request(c, &eid)?,
+                summary,
                 certificate: store::freeze_certificate(c, &eid)?,
             }))
         })
@@ -626,6 +637,50 @@ async fn get_complaint(
         digest,
         proof,
     })
+}
+
+fn parse_index(index: &str) -> Result<u8, ApiErr> {
+    index
+        .parse()
+        .map_err(|_| err(ErrorCode::BadRequest, "index must be a u8"))
+}
+
+async fn get_ready(
+    State(app): State<AppState>,
+    Path((id, index)): Path<(String, String)>,
+) -> ApiResult {
+    let (eid, index) = (parse_id(&id)?, parse_index(&index)?);
+    let (ready, complete, _) = app
+        .db
+        .read(move |c| store::stored_ready(c, &eid, index))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "no stored Ready"))?;
+    ok(&ReadyResponse { ready, complete })
+}
+
+async fn get_ready_status(
+    State(app): State<AppState>,
+    Path((id, index)): Path<(String, String)>,
+) -> ApiResult {
+    let (eid, index) = (parse_id(&id)?, parse_index(&index)?);
+    let status = app
+        .db
+        .read(move |c| {
+            Ok(match store::stored_ready(c, &eid, index)? {
+                Some((ready, complete, _)) => ReadyStatus {
+                    stored: true,
+                    complete,
+                    missing: store::missing_complaints(c, &eid, &ready)?,
+                },
+                None => ReadyStatus {
+                    stored: false,
+                    complete: false,
+                    missing: Vec::new(),
+                },
+            })
+        })
+        .await?;
+    ok(&status)
 }
 
 /// Informational only (never a trust anchor); ascending `WardenId` order.

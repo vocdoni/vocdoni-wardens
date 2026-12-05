@@ -121,6 +121,8 @@ pub struct AppInner {
     /// From `HubConfig::validator`, `NoProofValidator` by default.
     pub validator: Arc<dyn BallotValidator>,
     pub dead: Dead,
+    /// The hub-wide budget of open chunked transfers, in KiB (`HubConfig::transfer_budget`).
+    pub transfers: Arc<tokio::sync::Semaphore>,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
     contexts: Mutex<HashMap<ElectionId, Arc<ElectionCtx>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -171,7 +173,7 @@ impl AppState {
     /// Tells every worker that a warden (re)connected; non-members ignore it.
     pub(crate) fn notify_connected(&self, id: &wardens_protocol::WardenId) {
         for h in self.worker_handles() {
-            let _ = h.cmds.send(ElectionCmd::WardenConnected { id: *id });
+            let _ = h.cmds.try_send(ElectionCmd::WardenConnected { id: *id });
         }
     }
 
@@ -253,7 +255,9 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         .validator
         .clone()
         .unwrap_or_else(|| Arc::new(NoProofValidator));
+    let transfers = Arc::new(tokio::sync::Semaphore::new(config.transfer_budget / 1024));
     let app = AppState(Arc::new(AppInner {
+        transfers,
         config,
         registry,
         db,
@@ -276,7 +280,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let eids = app.db.read(store::non_terminal_elections).await?;
     for eid in eids {
         let h = spawn_worker(app.clone(), eid);
-        let _ = h.cmds.send(ElectionCmd::Tick);
+        let _ = h.cmds.try_send(ElectionCmd::Tick);
     }
     let router = api::router(app.clone());
     let signal_app = app.clone();

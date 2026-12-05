@@ -2198,6 +2198,7 @@ dependencies = [
 name = "wardens-sdk"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "rand 0.10.4",
  "reqwest",
  "thiserror",

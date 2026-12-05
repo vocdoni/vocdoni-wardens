@@ -210,6 +210,26 @@ impl TallyVerifier for PaddedTallyVerifier {
     }
 }
 
+/// The test complaint prover, taking `.0` per proof (a slow warden).
+pub struct SlowComplaintProver(pub std::time::Duration);
+
+impl wardens_protocol::complaint::ComplaintProver for SlowComplaintProver {
+    fn prove(
+        &self,
+        params: &ElectionParams,
+        index: u8,
+        seed: &wardens_crypto::KemSeed,
+        ek: &[u8],
+        ct: &wardens_crypto::Ciphertext,
+        ctx: &Digest,
+        h: &Digest,
+    ) -> Result<Vec<u8>, wardens_protocol::complaint::ComplaintError> {
+        std::thread::sleep(self.0);
+        wardens_protocol::complaint_testing::TagComplaintProver
+            .prove(params, index, seed, ek, ct, ctx, h)
+    }
+}
+
 /// A warden's prover that returns bytes no verifier accepts.
 pub struct GarbageTallyProver;
 

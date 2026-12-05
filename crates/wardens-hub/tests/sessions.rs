@@ -33,7 +33,7 @@ async fn raw_connect(addr: std::net::SocketAddr) -> (Ws, [u8; 32]) {
     match decode::<Frame<HubToWarden>>(&b).unwrap() {
         Frame {
             id: 0,
-            msg: HubToWarden::Challenge { challenge },
+            msg: HubToWarden::Challenge { challenge, .. },
         } => (ws, challenge),
         other => panic!("expected challenge, got {other:?}"),
     }
@@ -42,7 +42,11 @@ async fn raw_connect(addr: std::net::SocketAddr) -> (Ws, [u8; 32]) {
 async fn send_auth(ws: &mut Ws, slh_pk: Vec<u8>, sig: Vec<u8>) {
     let f = Frame {
         id: 0,
-        msg: WardenToHub::SessionAuth { slh_pk, sig },
+        msg: WardenToHub::SessionAuth {
+            slh_pk,
+            sig,
+            protocol: wardens_protocol::wire::PROTOCOL_VERSION,
+        },
     };
     ws.send(Message::Binary(encode(&f).unwrap().into()))
         .await
@@ -242,4 +246,79 @@ async fn kill_closes_every_warden_socket() {
             w.i
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_of_another_protocol_version_is_refused_with_a_clear_error() {
+    let dir = tmpdir("session_protocol");
+    let hub = start_hub(hub_config(&dir, 1)).await;
+    let (mut ws, challenge) = raw_connect(hub.addr).await;
+    let (slh_pk, sig) = sign_challenge(0, challenge);
+    let f = Frame {
+        id: 0,
+        msg: WardenToHub::SessionAuth {
+            slh_pk,
+            sig,
+            protocol: wardens_protocol::wire::PROTOCOL_VERSION + 1,
+        },
+    };
+    ws.send(Message::Binary(encode(&f).unwrap().into()))
+        .await
+        .unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Binary(b) = m else {
+        panic!("expected the refusal, got {m:?}")
+    };
+    match decode::<Frame<HubToWarden>>(&b).unwrap().msg {
+        HubToWarden::Error { code, detail } => {
+            assert_eq!(code, wardens_protocol::wire::ErrorCode::ProtocolVersion);
+            assert!(detail.contains("protocol"), "{detail}");
+        }
+        other => panic!("expected ProtocolVersion, got {other:?}"),
+    }
+    assert_closed_without_data(&mut ws).await;
+    hub.kill().await;
+}
+
+/// The first chunk of a message of `total` bytes, under initiated id `id`.
+fn first_chunk(id: u64, total: u64) -> Frame<WardenToHub> {
+    Frame {
+        id,
+        msg: WardenToHub::Chunk(wardens_protocol::wire::Chunk {
+            total,
+            digest: [0; 32],
+            offset: 0,
+            data: vec![0; 1024],
+        }),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chunked_transfers_are_bounded_hub_wide_and_in_time() {
+    let dir = tmpdir("session_transfers");
+    let mut cfg = hub_config(&dir, 2);
+    cfg.transfer_budget = 64 << 20;
+    cfg.timeouts.transfer_idle = Duration::from_secs(1);
+    let hub = start_hub(cfg).await;
+    let big = fake_warden::FakeWarden::connect(hub.addr, 0).await;
+    let idle = fake_warden::FakeWarden::connect(hub.addr, 1).await;
+    // Over the hub-wide budget: the session is closed at the first chunk, well before the
+    // idle timeout could close it.
+    big.send_raw(first_chunk(fake_warden::INITIATED | 1, 100 << 20));
+    assert!(
+        big.wait_closed(Duration::from_millis(500)).await,
+        "over budget"
+    );
+    // Within the budget, but no next chunk within transfer_idle: closed too.
+    idle.send_raw(first_chunk(fake_warden::INITIATED | 1, 16 << 20));
+    assert!(!idle.wait_closed(Duration::from_millis(300)).await);
+    assert!(
+        idle.wait_closed(Duration::from_secs(5)).await,
+        "idle transfer"
+    );
+    hub.kill().await;
 }

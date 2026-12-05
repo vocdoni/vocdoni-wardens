@@ -51,12 +51,27 @@ impl FakeWsHub {
             .unwrap();
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
         let challenge = [0x5A; 32];
-        send(&mut ws, 0, HubToWarden::Challenge { challenge }).await;
+        let protocol = wardens_protocol::wire::PROTOCOL_VERSION;
+        send(
+            &mut ws,
+            0,
+            HubToWarden::Challenge {
+                challenge,
+                protocol,
+            },
+        )
+        .await;
         let auth = recv(&mut ws).await;
         assert_eq!(auth.id, 0, "SessionAuth uses id 0");
-        let WardenToHub::SessionAuth { slh_pk, sig } = auth.msg else {
+        let WardenToHub::SessionAuth {
+            slh_pk,
+            sig,
+            protocol: p,
+        } = auth.msg
+        else {
             panic!("expected SessionAuth, got {:?}", auth.msg);
         };
+        assert_eq!(p, protocol, "the warden sends its protocol version");
         let id = verify_session(&challenge, &slh_pk, &sig, &self.registry).unwrap();
         send(&mut ws, 0, HubToWarden::SessionAccepted { warden_id: id }).await;
         (ws, id)
@@ -104,6 +119,7 @@ fn config(name: &str, hub_url: String) -> WardenConfig {
         reconcile_interval: Duration::from_secs(3600),
         unreachable_destroy_after: Duration::from_secs(3600),
         http_timeout: Duration::from_secs(5),
+        ..NodeTimeouts::default()
     };
     c
 }
@@ -165,7 +181,16 @@ async fn session_authenticates_and_answers_pushes_with_the_push_id() {
         }
     ));
     // A handshake frame after the handshake is refused with the same id.
-    send(&mut ws, 10, HubToWarden::Challenge { challenge: [1; 32] }).await;
+    let protocol = wardens_protocol::wire::PROTOCOL_VERSION;
+    send(
+        &mut ws,
+        10,
+        HubToWarden::Challenge {
+            challenge: [1; 32],
+            protocol,
+        },
+    )
+    .await;
     let r = recv(&mut ws).await;
     assert_eq!(r.id, 10);
     assert!(matches!(

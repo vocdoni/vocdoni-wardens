@@ -35,6 +35,8 @@ async fn ac_e14_sit_out_abstains_result_correct() {
                 partial_grace: Duration::from_secs(10),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
             },
         ),
     )
@@ -111,6 +113,8 @@ async fn ac_e14_too_many_sit_outs_fail_without_tally() {
                 partial_grace: Duration::from_secs(10),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
             },
         ),
     )

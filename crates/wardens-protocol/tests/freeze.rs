@@ -11,7 +11,7 @@ use wardens_protocol::complaint::{
 };
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
-    FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
+    ComplaintSet, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::{Package, PackageLayout, build_package, parse_package, pkg_digest};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
@@ -170,13 +170,15 @@ impl World {
         let cx = FreezeContext {
             params: &self.params,
             trusted: &self.f.trusted,
-            eks: &self.eks,
             log: &self.log,
+        };
+        let cs = ComplaintSet {
+            eks: &self.eks,
             packages: &self.packages,
             proofs,
             verifier: Some(&self.verifier),
         };
-        req.check(&cx)
+        req.check(&cx, &cs)
     }
 }
 
@@ -312,13 +314,15 @@ fn every_complaint_must_be_the_signed_valid_proof() {
     let cx = FreezeContext {
         params: &w.params,
         trusted: &w.f.trusted,
-        eks: &w.eks,
         log: &w.log,
+    };
+    let cs = ComplaintSet {
+        eks: &w.eks,
         packages: &w.packages,
         proofs: &proofs,
         verifier: None,
     };
-    match req.check(&cx) {
+    match req.check(&cx, &cs) {
         Err(TallyError::BadComplaint { reason, .. }) => {
             assert!(reason.contains("no complaint verifier"), "{reason}")
         }

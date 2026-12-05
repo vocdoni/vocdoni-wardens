@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
 use wardens_protocol::ceremony::WardenElectionKey;
-use wardens_protocol::complaint::Ready;
+use wardens_protocol::complaint::{Ready, complaint_digest};
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
@@ -207,28 +207,29 @@ CREATE TRIGGER IF NOT EXISTS rejected_partials_no_delete BEFORE DELETE ON reject
 BEGIN SELECT RAISE(ABORT, 'rejected_partials are written once'); END;
 "#;
 
-/// Version 4 to 5: the checked Ready messages of verified elections and their complaint proofs,
-/// one row per listed package so that each is served by digest.
+/// Version 4 to 5: the Ready messages of verified elections and their complaint proofs, one row
+/// per proof so that each is uploaded and served on its own; a proof may arrive before its Ready.
 pub const MIGRATE_V4_TO_V5: &str = r#"
 CREATE TABLE IF NOT EXISTS readys (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
     idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
-    ready       BLOB NOT NULL,                    -- postcard Ready, checked with its complaints
-    frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)), -- 1 = part of the freeze
+    ready       BLOB NOT NULL,                    -- postcard Ready, signature and list checked
+    complete    INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1)), -- 1 = every complaint in
+    frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)),   -- 1 = part of the freeze
     received_at INTEGER NOT NULL,
     PRIMARY KEY (election_id, idx)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS complaints (
-    election_id BLOB NOT NULL,
-    idx         INTEGER NOT NULL,
-    pkg_digest  BLOB NOT NULL,
-    proof       BLOB NOT NULL,
-    PRIMARY KEY (election_id, idx, pkg_digest),
-    FOREIGN KEY (election_id, idx) REFERENCES readys(election_id, idx)
+    election_id  BLOB NOT NULL REFERENCES elections(election_id),
+    idx          INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    pkg_digest   BLOB NOT NULL,
+    proof_digest BLOB NOT NULL,                   -- H("complaint-proof", proof)
+    proof        BLOB NOT NULL,                   -- checked against the logged package
+    PRIMARY KEY (election_id, idx, pkg_digest)
 ) STRICT;
 CREATE TRIGGER IF NOT EXISTS readys_set_once BEFORE UPDATE ON readys
 WHEN NEW.ready IS NOT OLD.ready OR NEW.election_id IS NOT OLD.election_id
-    OR NEW.idx IS NOT OLD.idx OR NEW.frozen < OLD.frozen
+    OR NEW.idx IS NOT OLD.idx OR NEW.frozen < OLD.frozen OR NEW.complete < OLD.complete
 BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
 CREATE TRIGGER IF NOT EXISTS readys_no_delete BEFORE DELETE ON readys
 BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
@@ -236,6 +237,9 @@ CREATE TRIGGER IF NOT EXISTS complaints_immutable BEFORE UPDATE ON complaints
 BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
 CREATE TRIGGER IF NOT EXISTS complaints_no_delete BEFORE DELETE ON complaints
 BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
+CREATE TRIGGER IF NOT EXISTS complaints_closed_by_freeze BEFORE INSERT ON complaints
+WHEN EXISTS (SELECT 1 FROM readys WHERE election_id = NEW.election_id AND idx = NEW.idx AND frozen = 1)
+BEGIN SELECT RAISE(ABORT, 'the Ready of this warden is frozen'); END;
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -457,58 +461,156 @@ pub fn freeze_exclusion_set(
     Ok(set)
 }
 
-/// Stores a checked Ready and its complaint proofs (list order) in one transaction; the first
-/// Ready per warden is kept. Returns the number of stored Ready messages.
+/// Stores a checked complaint proof; the first one per `(index, digest)` is kept.
+pub fn insert_complaint(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    digest: &Digest,
+    proof: &[u8],
+) -> Result<(), HubStoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO complaints (election_id, idx, pkg_digest, proof_digest, proof)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            eid.as_slice(),
+            index,
+            digest.as_slice(),
+            complaint_digest(proof).as_slice(),
+            proof
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn has_complaint(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    digest: &Digest,
+) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+        )?
+        .exists(params![eid.as_slice(), index, digest.as_slice()])?)
+}
+
+/// A stored Ready with its `(complete, frozen)` flags.
+pub fn stored_ready(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+) -> Result<Option<(Ready, bool, bool)>, HubStoreError> {
+    let row: Option<(Vec<u8>, bool, bool)> = conn
+        .query_row(
+            "SELECT ready, complete, frozen FROM readys WHERE election_id = ?1 AND idx = ?2",
+            params![eid.as_slice(), index],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(b, c, f)| Ok((decode(&b)?, c, f))).transpose()
+}
+
+/// Listed packages of `ready` without a stored complaint carrying the signed proof digest.
+pub fn missing_complaints(
+    conn: &Connection,
+    eid: &ElectionId,
+    ready: &Ready,
+) -> Result<Vec<Digest>, HubStoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT proof_digest FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+    )?;
+    let mut out = Vec::new();
+    for e in &ready.unopenable {
+        let pd: Option<Vec<u8>> = stmt
+            .query_row(
+                params![eid.as_slice(), ready.index, e.digest.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if pd.as_deref() != Some(e.proof_digest.as_slice()) {
+            out.push(e.digest);
+        }
+    }
+    Ok(out)
+}
+
+/// Stores a checked Ready (the first per warden is kept) and marks it complete once every
+/// listed complaint is stored with the signed proof digest. Returns `(stored ready, complete)`.
 pub fn insert_ready(
     conn: &mut Connection,
     ready: &Ready,
-    complaints: &[Vec<u8>],
     now: i64,
-) -> Result<u32, HubStoreError> {
-    let tx = conn.transaction()?;
+) -> Result<(Ready, bool), HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let eid = ready.election_id;
-    let fresh = tx.execute(
-        "INSERT OR IGNORE INTO readys (election_id, idx, ready, frozen, received_at) VALUES (?1, ?2, ?3, 0, ?4)",
+    tx.execute(
+        "INSERT OR IGNORE INTO readys (election_id, idx, ready, complete, frozen, received_at)
+         VALUES (?1, ?2, ?3, 0, 0, ?4)",
         params![eid.as_slice(), ready.index, encode(ready)?, now],
-    )? == 1;
-    if fresh {
-        let mut stmt = tx.prepare(
-            "INSERT INTO complaints (election_id, idx, pkg_digest, proof) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for (d, proof) in ready.digests().zip(complaints) {
-            stmt.execute(params![eid.as_slice(), ready.index, d.as_slice(), proof])?;
-        }
-    }
-    let n = ready_count(&tx, &eid)?;
+    )?;
+    let out = complete_if_ready(&tx, &eid, ready.index)?;
     tx.commit()?;
-    Ok(n)
+    out.ok_or(HubStoreError::Corrupt("ready row"))
 }
 
-pub fn ready_count(conn: &Connection, eid: &ElectionId) -> Result<u32, HubStoreError> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM readys WHERE election_id = ?1",
-        params![eid.as_slice()],
-        |r| r.get(0),
-    )?)
+/// Marks the stored Ready of `index` complete if every complaint is in; `None` without one.
+pub fn complete_if_ready(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+) -> Result<Option<(Ready, bool)>, HubStoreError> {
+    let Some((stored, complete, _)) = stored_ready(conn, eid, index)? else {
+        return Ok(None);
+    };
+    if complete {
+        return Ok(Some((stored, true)));
+    }
+    let done = missing_complaints(conn, eid, &stored)?.is_empty();
+    if done {
+        conn.execute(
+            "UPDATE readys SET complete = 1 WHERE election_id = ?1 AND idx = ?2",
+            params![eid.as_slice(), index],
+        )?;
+    }
+    Ok(Some((stored, done)))
 }
 
-/// Stored Ready messages, `ORDER BY idx`; only the frozen ones with `frozen_only`.
+/// Indices of the complete Ready messages.
+pub fn complete_readys(conn: &Connection, eid: &ElectionId) -> Result<Vec<u8>, HubStoreError> {
+    let mut stmt = conn
+        .prepare("SELECT idx FROM readys WHERE election_id = ?1 AND complete = 1 ORDER BY idx")?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, u8>(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Complete (`frozen_only`: frozen) Ready messages, `ORDER BY idx`.
 pub fn readys(
     conn: &Connection,
     eid: &ElectionId,
     frozen_only: bool,
 ) -> Result<Vec<Ready>, HubStoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT ready FROM readys WHERE election_id = ?1 AND (frozen = 1 OR ?2 = 0) ORDER BY idx",
-    )?;
-    let rows = stmt.query_map(params![eid.as_slice(), frozen_only], |r| {
-        r.get::<_, Vec<u8>>(0)
-    })?;
+    let sql = if frozen_only {
+        "SELECT ready FROM readys WHERE election_id = ?1 AND frozen = 1 ORDER BY idx"
+    } else {
+        "SELECT ready FROM readys WHERE election_id = ?1 AND complete = 1 ORDER BY idx"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
     let mut out = Vec::new();
     for r in rows {
         out.push(decode(&r?)?);
     }
     Ok(out)
+}
+
+/// Indices of the frozen Ready messages.
+pub fn frozen_ready_indices(conn: &Connection, eid: &ElectionId) -> Result<Vec<u8>, HubStoreError> {
+    let mut stmt =
+        conn.prepare("SELECT idx FROM readys WHERE election_id = ?1 AND frozen = 1 ORDER BY idx")?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, u8>(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The complaint proof warden `index` listed for `digest`.
@@ -542,7 +644,7 @@ pub fn package_by_digest(
 }
 
 /// Verified `Closing -> Tallying`: in one transaction, freeze `X` = the union of the lists of
-/// every stored (checked) Ready, mark them frozen, store the immutable `ExclusionSet` and move to
+/// every complete Ready, mark them frozen, store the immutable `ExclusionSet` and move to
 /// `Tallying`. An existing set is returned unchanged; later Ready messages never change it.
 pub fn freeze_readys(
     conn: &mut Connection,
@@ -565,7 +667,7 @@ pub fn freeze_readys(
         readys.iter().flat_map(|r| r.digests().copied()),
     );
     tx.execute(
-        "UPDATE readys SET frozen = 1 WHERE election_id = ?1",
+        "UPDATE readys SET frozen = 1 WHERE election_id = ?1 AND complete = 1",
         params![eid.as_slice()],
     )?;
     tx.execute(
@@ -1327,6 +1429,28 @@ pub fn stored_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freez
         manifest_head: m.manifest_head,
         exclusion_digest: set.exclusion_digest,
         counted_set_digest: d32(digest)?,
+    }))
+}
+
+/// `GET /freeze`: the stored freeze with the indices of its Ready messages.
+pub fn freeze_summary(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<wardens_protocol::wire::FreezeSummary>, HubStoreError> {
+    let Some(freeze) = stored_freeze(conn, eid)? else {
+        return Ok(None);
+    };
+    let (Some(manifest), Some(set)) = (
+        stored_manifest(conn, eid)?,
+        stored_exclusion_set(conn, eid)?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(wardens_protocol::wire::FreezeSummary {
+        manifest,
+        set,
+        ready_indices: frozen_ready_indices(conn, eid)?,
+        counted_set_digest: freeze.counted_set_digest,
     }))
 }
 

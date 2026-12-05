@@ -105,7 +105,7 @@ async fn verified_tally_and_voter_receipts() {
     let f = c.client().freeze(&e.id).await.unwrap();
     let cert = f.certificate.expect("freeze certificate");
     assert_eq!(cert.acks.len(), 3);
-    assert_eq!(f.request.unwrap().freeze(), cert.freeze);
+    assert_eq!(c.freeze_request(&e.id).await.unwrap().freeze(), cert.freeze);
     for i in 1..=3 {
         assert_eq!(warden_rows(&c, i, "freeze_ack"), 1);
     }
@@ -114,9 +114,10 @@ async fn verified_tally_and_voter_receipts() {
         other => panic!("expected TallyVerifierRequired, got {other:?}"),
     }
 
-    let data = fetch_verified_election_data(&c.client(), &e.id, true)
-        .await
-        .unwrap();
+    let data =
+        fetch_verified_election_data(&c.client(), &e.id, true, c.complaint_verifier().as_ref())
+            .await
+            .unwrap();
     let trusted = c.trusted();
     let cv = c.complaint_verifier();
     let check = |d: &wardens_sdk::VerifiedElectionData, receipt: &[u8]| {
@@ -158,11 +159,14 @@ async fn verified_tally_and_voter_receipts() {
     let req = data.evidence.request.as_ref().unwrap();
     let excluded_digest = pkg_digest(&b0[5].package);
     assert_eq!(req.set.excluded, vec![excluded_digest]);
-    assert_eq!(data.evidence.complaints.len(), 2);
+    // One complaint per excluded package was fetched, checked and dropped.
+    assert_eq!(data.evidence.checked_complaints.len(), 1);
+    assert!(data.evidence.complaints.is_empty());
+    // Without it, a held proof that does not verify proves nothing.
     let mut forged = data.clone();
-    for p in forged.evidence.complaints.values_mut() {
-        p[0] ^= 1;
-    }
+    let (i, d, _) = *forged.evidence.checked_complaints.iter().next().unwrap();
+    forged.evidence.checked_complaints.clear();
+    forged.evidence.complaints.insert((i, d), vec![0; 32]);
     assert!(matches!(
         check(&forged, &b0[1].package),
         Err(ReceiptError::Verify(VerifyError::Tally(
@@ -433,7 +437,7 @@ async fn attacked_request(
     e: &Election,
     index: u8,
 ) -> wardens_protocol::freeze::FreezeRequest {
-    let mut req = c.client().freeze(&e.id).await.unwrap().request.unwrap();
+    let mut req = c.stored_freeze_request(&e.id).unwrap();
     let drop = if index <= e.params.nu / 2 {
         e.params.nu
     } else {
@@ -467,7 +471,7 @@ async fn verified_resurrected_package_gets_no_freeze_ack() {
     // The request the hub sends, rebuilt here: the stored `X`, a counted set that counts voter
     // 3's earlier package. Every warden refuses it, so the outcome below is not a timeout race.
     let stored = wait_until("stored freeze", Duration::from_secs(60), || async {
-        c.client().freeze(&e.id).await.ok()?.request
+        c.stored_freeze_request(&e.id)
     })
     .await;
     let x = stored.set.as_set();
@@ -540,7 +544,7 @@ async fn verified_two_bad_voters_only_exclude_themselves() {
         "the six honest votes"
     );
     assert!(r.abstains.is_empty(), "{r:?}");
-    let req = c.client().freeze(&e.id).await.unwrap().request.unwrap();
+    let req = c.freeze_request(&e.id).await.unwrap();
     let mut x = vec![da, db];
     x.sort();
     assert_eq!(req.set.excluded, x);
@@ -556,9 +560,10 @@ async fn verified_two_bad_voters_only_exclude_themselves() {
     assert!(listed(5).is_empty());
     c.assert_verified(&e, &[6]).await;
 
-    let data = fetch_verified_election_data(&c.client(), &e.id, false)
-        .await
-        .unwrap();
+    let data =
+        fetch_verified_election_data(&c.client(), &e.id, false, c.complaint_verifier().as_ref())
+            .await
+            .unwrap();
     let cv = c.complaint_verifier();
     let check = |receipt: &[u8]| {
         verify_ballot_counted(
@@ -607,19 +612,28 @@ async fn verified_false_complaint_invalidates_only_its_ready() {
         vec![4],
         "voter 0 is counted"
     );
-    let req = c.client().freeze(&e.id).await.unwrap().request.unwrap();
+    let req = c.freeze_request(&e.id).await.unwrap();
     assert_eq!(
         req.readys.iter().map(|r| r.index).collect::<Vec<_>>(),
         vec![2, 3, 4]
     );
     assert!(req.set.excluded.is_empty());
+    // Its Ready is stored but never completes: the false complaint was refused.
     assert_eq!(
         hub_count(
             &c.hub_db_path(),
-            "SELECT COUNT(*) FROM readys WHERE idx = 1"
+            "SELECT COUNT(*) FROM readys WHERE idx = 1 AND (complete = 1 OR frozen = 1)"
         ),
         0,
-        "the lying Ready is not stored"
+        "the lying Ready never counts"
+    );
+    assert_eq!(
+        hub_count(
+            &c.hub_db_path(),
+            "SELECT COUNT(*) FROM complaints WHERE idx = 1"
+        ),
+        0,
+        "its false complaint is not stored"
     );
     // The liar can open every counted package, so it acked and summed like the others.
     assert_eq!(warden_rows(&c, 1, "freeze_ack"), 1);
@@ -670,7 +684,14 @@ async fn verified_one_warden_down_at_close_still_finishes() {
         .collect();
     signers.sort_unstable();
     assert_eq!(signers, vec![1, 2, 3]);
-    assert!(f.request.unwrap().set.excluded.is_empty());
+    assert!(
+        c.freeze_request(&e.id)
+            .await
+            .unwrap()
+            .set
+            .excluded
+            .is_empty()
+    );
 
     c.restart_warden(4).await;
     let r = c.wait_terminal(&e.id, Duration::from_secs(120)).await;
@@ -683,6 +704,83 @@ async fn verified_one_warden_down_at_close_still_finishes() {
     assert_eq!(warden_rows(&c, 4, "freeze_ack"), 0, "warden 4 never acked");
     assert_eq!(warden_rows(&c, 4, "tally_output"), 1);
     c.assert_verified(&e, &[6]).await;
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_six_hundred_complaints_still_finish() {
+    // Gate audit 2 H1: 600 voters send a bad ciphertext to warden 1. Its Ready is signed alone
+    // and each of the 600 proofs travels on its own; every warden checks them one at a time.
+    let c = Cluster::start("vt-many", verified_cluster(3, Duration::from_secs(60))).await;
+    let mut spec = c.spec(&[1, 2, 3], 2, 3, 1, 1, 600);
+    spec.verified = true;
+    let census: Vec<u32> = (0..610).collect();
+    let e = c.create(spec, &census).await;
+    let honest: Vec<Vote> = (600..610).map(|n| (n, vec![1])).collect();
+    let mut ballots = with_proofs(build_ballots(&e.keys, &honest).await);
+    for n in 0..600 {
+        ballots.push(build_corrupt_ballot(&e.keys, n, vec![1], vec![1]).await);
+    }
+    let ballots = with_proofs(ballots);
+    for chunk in ballots.chunks(305) {
+        c.sequencer()
+            .submit_batches(&e.keys, chunk.to_vec(), wardens_sdk::RetryPolicy::default())
+            .await
+            .expect("submit");
+    }
+    c.close(&e).await;
+
+    let r = c.wait_terminal(&e.id, Duration::from_secs(240)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_eq!(r.result.as_ref().unwrap().tally, vec![10]);
+    let req = c.freeze_request(&e.id).await.unwrap();
+    assert_eq!(req.set.excluded.len(), 600);
+    assert_eq!(
+        hub_count(
+            &c.hub_db_path(),
+            "SELECT COUNT(*) FROM complaints WHERE idx = 1"
+        ),
+        600
+    );
+    c.assert_verified(&e, &[10]).await;
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_slow_wardens_are_waited_for() {
+    // Gate audit 2 H3: nu = 7, theta = 3, quorum 5. Voter 4 sends bad ciphertexts to wardens 1
+    // and 2, whose proofs outlast report_timeout; warden 7 never acks a freeze. The hub waits
+    // for the wardens reporting progress, so their Ready messages are in the freeze, they can
+    // ack, and six acks make the certificate. Freezing without them would leave four acks.
+    let mut cfg = verified_cluster(8, Duration::from_secs(20));
+    cfg.hub.report_timeout = Duration::from_secs(2);
+    let slow: Arc<dyn wardens_protocol::complaint::ComplaintProver> =
+        Arc::new(SlowComplaintProver(Duration::from_secs(6)));
+    cfg.complaint_provers = vec![(1, slow.clone()), (2, slow)];
+    cfg.node_hooks = (1..=7)
+        .map(|i| NodeHooks {
+            withhold_freeze_ack: i == 7,
+            ..NodeHooks::default()
+        })
+        .collect();
+    let c = Cluster::start("vt-slow-wardens", cfg).await;
+    let e = verified_election(&c, &[1, 2, 3, 4, 5, 6, 7], 3, 5).await;
+    let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
+    let mut ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    ballots.extend(with_proofs(vec![
+        build_corrupt_ballot(&e.keys, 4, vec![1], vec![1, 2]).await,
+    ]));
+    c.submit(&e, ballots).await;
+    c.close(&e).await;
+
+    let r = c.wait_terminal(&e.id, Duration::from_secs(90)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_eq!(r.result.as_ref().unwrap().tally, vec![4]);
+    let req = c.freeze_request(&e.id).await.unwrap();
+    assert_eq!(req.readys.len(), 7, "every Ready is in the freeze");
+    assert_eq!(req.set.excluded.len(), 1);
+    assert_eq!(warden_rows(&c, 7, "freeze_ack"), 0);
+    c.assert_verified(&e, &[4]).await;
     c.shutdown().await;
 }
 

@@ -89,6 +89,8 @@ pub fn fast_timeouts() -> HubTimeouts {
         partial_grace: Duration::from_millis(500),
         tick: Duration::from_millis(100),
         auth_timeout: Duration::from_secs(30),
+        ready_deadline: Duration::from_secs(60),
+        transfer_idle: Duration::from_secs(60),
     }
 }
 

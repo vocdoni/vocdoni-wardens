@@ -19,6 +19,7 @@ pub mod encoding;
 pub mod error;
 pub mod freeze;
 pub mod package;
+pub mod parallel;
 pub mod params;
 pub mod session;
 pub mod state;

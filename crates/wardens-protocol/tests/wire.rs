@@ -10,7 +10,10 @@ use wardens_protocol::wire::*;
 fn ws_frames_round_trip() {
     let f = fixture(3, 2, 2, 1, 1, 50);
     let msgs = vec![
-        HubToWarden::Challenge { challenge: [7; 32] },
+        HubToWarden::Challenge {
+            challenge: [7; 32],
+            protocol: wardens_protocol::wire::PROTOCOL_VERSION,
+        },
         HubToWarden::KeyCeremonyRequest {
             params: f.params.clone(),
             organizer_sig: vec![1, 2, 3],

@@ -106,6 +106,24 @@ CREATE TABLE IF NOT EXISTS freeze_ack (
     message     BLOB NOT NULL                     -- postcard WardenToHub::FreezeAck, re-sent unchanged
 ) STRICT;
 
+-- Verified elections: one complaint per package this warden cannot open, proved in the
+-- background as soon as the open fails, and kept across restarts.
+CREATE TABLE IF NOT EXISTS complaints (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    state       TEXT NOT NULL CHECK (state IN ('pending', 'proved', 'skipped')),
+    proof       BLOB,                             -- set once, when proved
+    attempts    INTEGER NOT NULL DEFAULT 0,       -- failed prover runs
+    next_try_at INTEGER NOT NULL DEFAULT 0,       -- unix ms; retry backoff after a failure
+    last_error  TEXT,
+    PRIMARY KEY (election_id, pkg_digest)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS complaints_proof_once BEFORE UPDATE ON complaints
+WHEN OLD.proof IS NOT NULL AND NEW.proof IS NOT OLD.proof
+BEGIN SELECT RAISE(ABORT, 'a complaint proof is written once'); END;
+
 CREATE TRIGGER IF NOT EXISTS freeze_ack_immutable BEFORE UPDATE ON freeze_ack
 BEGIN SELECT RAISE(ABORT, 'freeze_ack is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS freeze_ack_no_delete BEFORE DELETE ON freeze_ack
@@ -144,8 +162,9 @@ pub enum StoreError {
 
 /// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout with
 /// `bytes` and `status` in one `packages` row; [`open`] migrates it in place. Version 2 adds
-/// `freeze_ack`, which `NODE_SCHEMA` creates if missing; version 3 the `nonce` column.
-pub const NODE_SCHEMA_VERSION: i64 = 3;
+/// `freeze_ack`, which `NODE_SCHEMA` creates if missing; version 3 the `nonce` column; version 4
+/// the `complaints` queue, also created by `NODE_SCHEMA`.
+pub const NODE_SCHEMA_VERSION: i64 = 4;
 
 /// `packages` columns of the version 0 layout, in table order.
 const V0_PACKAGE_COLUMNS: [&str; 7] = [
@@ -205,7 +224,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     let from = schema_version(&tx)?;
     match from {
         NODE_SCHEMA_VERSION => return Ok(()),
-        0..=2 => {}
+        0..=3 => {}
         v => {
             return Err(StoreError::Schema(format!(
                 "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION})"
@@ -1172,6 +1191,144 @@ pub fn package_bytes(
         )?
         .query_row(params![eid.as_slice(), batch_no, position], |r| r.get(0))
         .optional()?)
+}
+
+/// A complaint queued for proving: its package's position and the failed attempts so far.
+#[derive(Clone, Debug)]
+pub struct QueuedComplaint {
+    pub digest: Digest,
+    pub batch_no: u32,
+    pub position: u32,
+    pub attempts: u32,
+}
+
+/// Queues a complaint for each `(batch, position, digest)`; already queued ones are kept.
+pub fn queue_complaints(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    rows: &[(u32, u32, Digest)],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO complaints (election_id, pkg_digest, batch_no, position, state)
+             VALUES (?1, ?2, ?3, ?4, 'pending')",
+        )?;
+        for (n, pos, d) in rows {
+            stmt.execute(params![eid.as_slice(), d.as_slice(), n, pos])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Up to `limit` pending complaints due at `now` whose package is committed, in log order. A
+/// complaint whose voter has a later committed package is marked `skipped` instead: only final
+/// packages are ever listed.
+pub fn due_complaints(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    now: i64,
+    limit: u32,
+) -> Result<Vec<QueuedComplaint>, StoreError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE complaints SET state = 'skipped'
+         WHERE election_id = ?1 AND state = 'pending' AND EXISTS (
+            SELECT 1 FROM packages p JOIN packages later
+              ON later.election_id = p.election_id AND later.voter_id = p.voter_id
+             AND (later.batch_no > p.batch_no
+                  OR (later.batch_no = p.batch_no AND later.position > p.position))
+            JOIN batches b ON b.election_id = later.election_id AND b.batch_no = later.batch_no
+            WHERE p.election_id = complaints.election_id AND p.batch_no = complaints.batch_no
+              AND p.position = complaints.position AND b.committed = 1)",
+        params![eid.as_slice()],
+    )?;
+    let out = {
+        let mut stmt = tx.prepare(
+            "SELECT c.pkg_digest, c.batch_no, c.position, c.attempts FROM complaints c
+             JOIN batches b ON b.election_id = c.election_id AND b.batch_no = c.batch_no
+             WHERE c.election_id = ?1 AND c.state = 'pending' AND c.next_try_at <= ?2
+               AND b.committed = 1
+             ORDER BY c.batch_no, c.position LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![eid.as_slice(), now, limit], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, u32>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (d, batch_no, position, attempts) = row?;
+            out.push(QueuedComplaint {
+                digest: to32(d, "pkg_digest")?,
+                batch_no,
+                position,
+                attempts,
+            });
+        }
+        out
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Stores a proof once.
+pub fn record_proof(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    proof: &[u8],
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE complaints SET state = 'proved', proof = ?3, last_error = NULL
+         WHERE election_id = ?1 AND pkg_digest = ?2 AND proof IS NULL",
+        params![eid.as_slice(), digest.as_slice(), proof],
+    )?;
+    Ok(())
+}
+
+/// Records a failed prover run; the complaint is retried from `next_try_at`.
+pub fn record_failure(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    next_try_at: i64,
+    error: &str,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE complaints SET attempts = attempts + 1, next_try_at = ?3, last_error = ?4
+         WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'pending'",
+        params![eid.as_slice(), digest.as_slice(), next_try_at, error],
+    )?;
+    Ok(())
+}
+
+/// The stored proof of the complaint against `digest`, if proved.
+pub fn complaint_proof(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT proof FROM complaints WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'proved'",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
+        .optional()?
+        .flatten())
+}
+
+/// Pending complaints of one election (any due time).
+pub fn pending_complaints(conn: &Connection, eid: &ElectionId) -> Result<u32, StoreError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM complaints WHERE election_id = ?1 AND state = 'pending'",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?)
 }
 
 /// The bytes of the committed package with this digest.

@@ -3,7 +3,7 @@
 //! `Ready`; a package is excluded only with such a proof. This repository ships no proof
 //! system; one implements both traits. Every public input is rebuilt by the checker from the
 //! logged package and the verified key set, never taken from the prover.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,38 @@ pub fn verify_complaint(
     let (ct, ctx, hi) = complaint_inputs(index, pkg)
         .ok_or_else(|| ComplaintError::Invalid("index outside the committee".into()))?;
     verifier.verify(params, index, ek, ct, &ctx, hi, proof)
+}
+
+/// Warden `index` is still proving `remaining` complaints before it can sign its Ready. Sent on
+/// the authenticated session, so the hub keeps waiting for a warden that makes progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyProgress {
+    pub election_id: ElectionId,
+    pub index: u8,
+    pub manifest_head: Digest,
+    pub remaining: u32,
+}
+
+/// One complaint: `proof` hashes to the digest signed in `entry` and verifies against `ek`
+/// (warden `index`'s key from a verified key set) and the logged package `pkg`.
+pub fn check_entry(
+    params: &ElectionParams,
+    index: u8,
+    entry: &ReadyEntry,
+    ek: &[u8],
+    pkg: &Package,
+    proof: &[u8],
+    verifier: Option<&dyn ComplaintVerifier>,
+) -> Result<(), TallyError> {
+    let bad = |reason: &dyn core::fmt::Display| TallyError::BadComplaint {
+        index,
+        digest: entry.digest,
+        reason: reason.to_string(),
+    };
+    if complaint_digest(proof) != entry.proof_digest {
+        return Err(bad(&"proof is not the signed one"));
+    }
+    verify_complaint(verifier, params, index, ek, pkg, proof).map_err(|e| bad(&e))
 }
 
 /// One listed package of a [`Ready`] and the digest of its complaint proof.
@@ -201,32 +233,10 @@ impl Ready {
         verify_warden_sig(params, trusted, self.index, st::READY, &body, &self.sig)
     }
 
-    /// Every complaint of this Ready: `proof(digest)` gives a proof whose digest is the signed
-    /// one, and it verifies against `ek` (the signer's key from a verified key set) and the
-    /// logged package in `packages`.
-    pub fn check_complaints<'p>(
-        &self,
-        params: &ElectionParams,
-        ek: &[u8],
-        packages: &BTreeMap<Digest, Package>,
-        proof: impl Fn(&Digest) -> Option<&'p [u8]>,
-        verifier: Option<&dyn ComplaintVerifier>,
-    ) -> Result<(), TallyError> {
-        let bad = |digest: &Digest, reason: &dyn core::fmt::Display| TallyError::BadComplaint {
-            index: self.index,
-            digest: *digest,
-            reason: reason.to_string(),
-        };
-        for e in &self.unopenable {
-            let d = &e.digest;
-            let p = proof(d).ok_or_else(|| bad(d, &"proof missing"))?;
-            if complaint_digest(p) != e.proof_digest {
-                return Err(bad(d, &"proof is not the signed one"));
-            }
-            let pkg = packages.get(d).ok_or_else(|| bad(d, &"package missing"))?;
-            verify_complaint(verifier, params, self.index, ek, pkg, p)
-                .map_err(|err| bad(d, &err))?;
-        }
-        Ok(())
+    pub fn entry(&self, digest: &Digest) -> Option<&ReadyEntry> {
+        self.unopenable
+            .binary_search_by_key(digest, |e| e.digest)
+            .ok()
+            .and_then(|i| self.unopenable.get(i))
     }
 }

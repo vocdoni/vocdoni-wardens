@@ -64,6 +64,8 @@ pub struct ClusterConfig {
     /// The test complaint pair on the hub and every warden: the verifier decapsulates with the
     /// seeds the cluster captures.
     pub complaints: bool,
+    /// Per-warden complaint prover overrides (a slow warden).
+    pub complaint_provers: Vec<(usize, Arc<dyn wardens_protocol::complaint::ComplaintProver>)>,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -74,6 +76,8 @@ pub fn node_timeouts() -> NodeTimeouts {
         reconcile_interval: Duration::from_secs(1),
         unreachable_destroy_after: Duration::from_secs(24 * 3600),
         http_timeout: Duration::from_secs(20),
+        progress_interval: Duration::from_millis(500),
+        complaint_retry: Duration::from_millis(200),
     }
 }
 
@@ -99,6 +103,7 @@ impl ClusterConfig {
             freeze_attack: None,
             replay_logged: false,
             complaints: false,
+            complaint_provers: Vec::new(),
         }
     }
 }
@@ -263,6 +268,9 @@ impl Cluster {
                 config.complaint_prover = Some(Arc::new(TagComplaintProver));
                 config.complaint_verifier = complaint_verifier.clone();
             }
+            if let Some((_, p)) = cfg.complaint_provers.iter().find(|(w, _)| *w == i) {
+                config.complaint_prover = Some(p.clone());
+            }
             let hooks = cfg.node_hooks.get(i - 1).cloned().unwrap_or_default();
             config.hooks = with_capture(hooks, i, &seeds);
             let handle = wardens_node::run(config.clone())
@@ -336,6 +344,30 @@ impl Cluster {
 
     pub fn warden_key(&self, i: usize) -> &'static WardenSigningKey {
         warden_sk(i)
+    }
+
+    /// The hub's freeze request: its summary and each Ready, as a client fetches them.
+    pub async fn freeze_request(
+        &self,
+        id: &ElectionId,
+    ) -> Option<wardens_protocol::freeze::FreezeRequest> {
+        let summary = self.client.freeze(id).await.ok()?.summary?;
+        let mut readys = Vec::new();
+        for &i in &summary.ready_indices {
+            readys.push(self.client.ready(id, i).await.ok()?);
+        }
+        summary.with_readys(readys)
+    }
+
+    /// The freeze request as the hub stored it, read from its database (for tests whose hub
+    /// does not serve it).
+    pub fn stored_freeze_request(
+        &self,
+        id: &ElectionId,
+    ) -> Option<wardens_protocol::freeze::FreezeRequest> {
+        let conn = rusqlite::Connection::open(self.hub_db_path()).ok()?;
+        conn.busy_timeout(Duration::from_secs(10)).ok()?;
+        wardens_hub::store::freeze_request(&conn, id).ok()?
     }
 
     /// The test complaint verifier (`ClusterConfig::complaints`).

@@ -145,7 +145,7 @@ impl FakeWarden {
         let challenge = match next_frame(&mut stream).await {
             Some(Frame {
                 id: 0,
-                msg: HubToWarden::Challenge { challenge },
+                msg: HubToWarden::Challenge { challenge, .. },
             }) => challenge,
             other => panic!("expected challenge, got {other:?}"),
         };
@@ -157,7 +157,11 @@ impl FakeWarden {
         .unwrap();
         let auth = Frame {
             id: 0,
-            msg: WardenToHub::SessionAuth { slh_pk, sig },
+            msg: WardenToHub::SessionAuth {
+                slh_pk,
+                sig,
+                protocol: wardens_protocol::wire::PROTOCOL_VERSION,
+            },
         };
         sink.send(Message::Binary(encode(&auth).unwrap().into()))
             .await

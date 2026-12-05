@@ -25,6 +25,11 @@ pub struct NodeTimeouts {
     pub unreachable_destroy_after: Duration,
     /// HTTP request timeout and WebSocket handshake timeout (30 s).
     pub http_timeout: Duration,
+    /// Verified elections: how often a warden still proving at the close tells the hub (10 s).
+    /// Keep it well below the hub's `report_timeout`, after which a quiet warden is skipped.
+    pub progress_interval: Duration,
+    /// First retry delay of a failed complaint proof, doubled per failure up to 5 min (5 s).
+    pub complaint_retry: Duration,
 }
 
 impl Default for NodeTimeouts {
@@ -35,6 +40,8 @@ impl Default for NodeTimeouts {
             reconcile_interval: Duration::from_secs(30),
             unreachable_destroy_after: Duration::from_secs(24 * 3600),
             http_timeout: Duration::from_secs(30),
+            progress_interval: Duration::from_secs(10),
+            complaint_retry: Duration::from_secs(5),
         }
     }
 }
@@ -56,6 +63,8 @@ pub struct WardenConfig {
     pub complaint_prover: Option<Arc<dyn ComplaintProver>>,
     /// Complaint checker for verified elections; `None` acks no freeze holding a complaint.
     pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
+    /// Complaints proved at once (default: the machine's parallelism, at most 4).
+    pub complaint_threads: usize,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::NodeHooks,
 }
@@ -71,6 +80,7 @@ impl WardenConfig {
             tally_prover: None,
             complaint_prover: None,
             complaint_verifier: None,
+            complaint_threads: wardens_protocol::parallel::threads(4),
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::NodeHooks::default(),
         }

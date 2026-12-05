@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
 use crate::ceremony::{ElectionKeySet, WardenElectionKey};
-use crate::complaint::Ready;
+use crate::complaint::{Ready, ReadyProgress};
 use crate::error::DecodeError;
 use crate::freeze::{FreezeAck, FreezeCertificate, FreezeRequest};
 use crate::package::BallotEnvelope;
@@ -18,6 +18,9 @@ use crate::tally::{
 };
 use crate::{Digest, ElectionId, VoterId, WardenId};
 
+/// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
+/// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
+pub const PROTOCOL_VERSION: u16 = 1;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (README
@@ -72,6 +75,8 @@ pub mod routes {
     pub const FREEZE: &str = "/v1/elections/{id}/freeze";
     pub const TALLY_PROOF: &str = "/v1/elections/{id}/tally-proofs/{index}";
     pub const COMPLAINT: &str = "/v1/elections/{id}/complaints/{index}/{digest}";
+    pub const READY: &str = "/v1/elections/{id}/readys/{index}";
+    pub const READY_STATUS: &str = "/v1/elections/{id}/readys/{index}/status";
     pub const WARDENS: &str = "/v1/wardens";
     pub const SESSION: &str = "/v1/wardens/session";
 
@@ -113,6 +118,12 @@ pub mod routes {
     }
     pub fn complaint(id: &ElectionId, index: u8, digest: &[u8; 32]) -> String {
         format!("{}/complaints/{index}/{}", election(id), hex32(digest))
+    }
+    pub fn ready(id: &ElectionId, index: u8) -> String {
+        format!("{}/readys/{index}", election(id))
+    }
+    pub fn ready_status(id: &ElectionId, index: u8) -> String {
+        format!("{}/readys/{index}/status", election(id))
     }
 }
 
@@ -215,6 +226,8 @@ pub enum ErrorCode {
     /// The hub is shutting down; the request may succeed once it is back.
     /// Last so the postcard index of every older code is unchanged.
     Unavailable,
+    /// The other side speaks another session protocol version (handshake).
+    ProtocolVersion,
 }
 
 impl ErrorCode {
@@ -224,7 +237,8 @@ impl ErrorCode {
             | ErrorCode::EmptyBatch
             | ErrorCode::InvalidParams
             | ErrorCode::BadSignature
-            | ErrorCode::CensusMismatch => 400,
+            | ErrorCode::CensusMismatch
+            | ErrorCode::ProtocolVersion => 400,
             ErrorCode::Unauthorized => 401,
             ErrorCode::NotFound => 404,
             ErrorCode::ElectionExists
@@ -303,6 +317,7 @@ pub enum HubToWarden {
     /// First frame of every connection: a fresh 32-byte challenge.
     Challenge {
         challenge: [u8; 32],
+        protocol: u16,
     },
     /// Sent once the session signature is accepted; election data only after this.
     SessionAccepted {
@@ -364,6 +379,7 @@ pub enum WardenToHub {
     SessionAuth {
         slh_pk: Vec<u8>,
         sig: Vec<u8>,
+        protocol: u16,
     },
     ElectionKey(WardenElectionKey),
     CustodyAck(CustodyAck),
@@ -383,13 +399,19 @@ pub enum WardenToHub {
         partial: PartialResult,
         proof: Vec<u8>,
     },
-    /// Verified elections, instead of `ExclusionReport`: the warden's signed list and one
-    /// complaint proof per listed package, in list order.
-    Ready {
-        ready: Ready,
-        complaints: Vec<Vec<u8>>,
-    },
+    /// Verified elections, instead of `ExclusionReport`: the warden's signed list alone; each
+    /// complaint proof travels as its own `Complaint`.
+    Ready(Ready),
     Chunk(Chunk),
+    /// Verified elections: one complaint proof of warden `index` against package `digest`.
+    Complaint {
+        election_id: ElectionId,
+        index: u8,
+        digest: Digest,
+        proof: Vec<u8>,
+    },
+    /// Verified elections: complaints still being proved before the Ready can be signed.
+    Progress(ReadyProgress),
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -498,11 +520,64 @@ pub struct ResultResponse {
     pub abstains: Vec<Abstain>,
 }
 
-/// `GET /v1/elections/{id}/freeze`: verified elections, once the exclusion set is frozen.
+/// `GET /v1/elections/{id}/freeze`: verified elections, once the exclusion set is frozen. The
+/// Ready messages are served one by one (`GET /readys/{index}`), so this stays small.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreezeResponse {
-    pub request: Option<FreezeRequest>,
+    pub summary: Option<FreezeSummary>,
     pub certificate: Option<FreezeCertificate>,
+}
+
+/// A [`FreezeRequest`] with only the indices of its Ready messages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreezeSummary {
+    pub manifest: FinalManifest,
+    pub set: ExclusionSet,
+    pub ready_indices: Vec<u8>,
+    pub counted_set_digest: Digest,
+}
+
+impl FreezeSummary {
+    pub fn of(r: &FreezeRequest) -> FreezeSummary {
+        FreezeSummary {
+            manifest: r.manifest.clone(),
+            set: r.set.clone(),
+            ready_indices: r.readys.iter().map(|x| x.index).collect(),
+            counted_set_digest: r.counted_set_digest,
+        }
+    }
+
+    /// The request, given the Ready of each index in `ready_indices`, in that order.
+    pub fn with_readys(self, readys: Vec<Ready>) -> Option<FreezeRequest> {
+        let same = readys.len() == self.ready_indices.len()
+            && readys
+                .iter()
+                .zip(&self.ready_indices)
+                .all(|(r, i)| r.index == *i);
+        same.then_some(FreezeRequest {
+            manifest: self.manifest,
+            set: self.set,
+            readys,
+            counted_set_digest: self.counted_set_digest,
+        })
+    }
+}
+
+/// `GET /v1/elections/{id}/readys/{index}`: the stored Ready of a warden.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyResponse {
+    pub ready: Ready,
+    /// Every listed complaint is stored and checked.
+    pub complete: bool,
+}
+
+/// `GET /v1/elections/{id}/readys/{index}/status`: what a warden still has to upload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyStatus {
+    pub stored: bool,
+    pub complete: bool,
+    /// Listed packages whose complaint is not stored with the signed proof digest.
+    pub missing: Vec<Digest>,
 }
 
 /// `GET /v1/elections/{id}/tally-proofs/{index}`: the proof of an accepted partial (404 without).

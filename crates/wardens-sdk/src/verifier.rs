@@ -7,11 +7,12 @@ use wardens_protocol::batch::{
     CustodyCertificate, LogEntryInfo, batch_digest, package_digests, verify_cert_in_log, verify_log,
 };
 use wardens_protocol::ceremony::ElectionKeySet;
-use wardens_protocol::complaint::ComplaintVerifier;
+use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry, check_entry};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
     Freeze, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
+use wardens_protocol::package::pkg_digest;
 use wardens_protocol::package::{Package, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::state::{ElectionState, FailReason};
@@ -43,8 +44,12 @@ pub struct ElectionData {
 pub struct TallyEvidence {
     /// The freeze request: the Ready messages whose lists make the exclusion set.
     pub request: Option<FreezeRequest>,
-    /// The complaint proof of every `(index, package digest)` the request's Ready messages list.
+    /// Complaint proofs held in memory by `(index, package digest)`: one per excluded package
+    /// is enough. Offline data carries them here.
     pub complaints: BTreeMap<(u8, Digest), Vec<u8>>,
+    /// Complaints [`fetch_verified_election_data`] fetched, checked and dropped, one per
+    /// excluded package: `(index, package digest, proof digest)`.
+    pub checked_complaints: BTreeSet<(u8, Digest, Digest)>,
     pub certificate: Option<FreezeCertificate>,
     /// The packages of every logged batch, in log order.
     pub batches: Vec<Vec<Vec<u8>>>,
@@ -387,24 +392,13 @@ fn check_tally_evidence(
     if req.manifest != data.manifest || req.set != *set {
         return Err(VerifyError::FreezeMismatch);
     }
-    let eks: Vec<Vec<u8>> = data.key_set.keys.iter().map(|k| k.ek.clone()).collect();
-    let listed: BTreeMap<Digest, Package> = req
-        .listed()
-        .filter_map(|(_, d)| {
-            let pkg = parsed.get(by_digest.get(&d)?)?;
-            Some((d, pkg.clone()))
-        })
-        .collect();
     let cx = FreezeContext {
         params,
         trusted,
-        eks: &eks,
         log: &log,
-        packages: &listed,
-        proofs: &ev.complaints,
-        verifier: Some(check.complaints),
     };
-    let requested = req.check(&cx)?;
+    let requested = req.check_lists(&cx)?;
+    check_exclusions(params, data, req, ev, check.complaints, &by_digest, &parsed)?;
     let cert = ev
         .certificate
         .as_ref()
@@ -468,6 +462,65 @@ fn check_tally_evidence(
     })
 }
 
+/// Every excluded package needs one valid complaint, enough for "excluded by a valid complaint"
+/// (the rule that every complaint of a Ready is valid is the wardens' rule): one checked while
+/// fetching (`checked_complaints`) or one held in `complaints`, checked here in parallel.
+fn check_exclusions(
+    params: &ElectionParams,
+    data: &ElectionData,
+    req: &FreezeRequest,
+    ev: &TallyEvidence,
+    verifier: &dyn ComplaintVerifier,
+    by_digest: &HashMap<Digest, (u32, u32)>,
+    parsed: &HashMap<(u32, u32), Package>,
+) -> Result<(), VerifyError> {
+    let package = |d: &Digest| by_digest.get(d).and_then(|at| parsed.get(at));
+    let mut to_check = Vec::new();
+    for d in &req.set.excluded {
+        let listings: Vec<(u8, &ReadyEntry)> = req
+            .readys
+            .iter()
+            .filter_map(|r| r.entry(d).map(|e| (r.index, e)))
+            .collect();
+        if listings.iter().any(|(i, e)| {
+            ev.checked_complaints
+                .contains(&(*i, e.digest, e.proof_digest))
+        }) {
+            continue;
+        }
+        let held: Vec<(u8, ReadyEntry, &Vec<u8>)> = listings
+            .into_iter()
+            .filter_map(|(i, e)| ev.complaints.get(&(i, *d)).map(|p| (i, *e, p)))
+            .collect();
+        to_check.push((*d, held));
+    }
+    let threads =
+        wardens_protocol::parallel::threads(wardens_protocol::validator::MAX_PROOF_THREADS);
+    wardens_protocol::parallel::first_failure(&to_check, threads, |(d, held)| {
+        let mut last = TallyError::BadComplaint {
+            index: 0,
+            digest: *d,
+            reason: "no valid complaint for an excluded package".into(),
+        };
+        for (i, e, proof) in held {
+            let ek = usize::from(*i)
+                .checked_sub(1)
+                .and_then(|k| data.key_set.keys.get(k))
+                .map(|k| k.ek.as_slice())
+                .ok_or(TallyError::BadIndex(*i))?;
+            let Some(pkg) = package(d) else {
+                break;
+            };
+            match check_entry(params, *i, e, ek, pkg, proof, Some(verifier)) {
+                Ok(()) => return Ok(()),
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    })
+    .map_err(|(_, e)| VerifyError::Tally(e))
+}
+
 /// No ballot proof bounds a voter's values, so a modified client can push a field tally past
 /// what honest ballots allow. Each counted ballot adds at most `max_value` per field, and the
 /// counted set holds at most one package per census member and at most every logged package,
@@ -512,7 +565,7 @@ pub async fn verify_verified_election(
     complaints: &dyn ComplaintVerifier,
     validator: Option<&dyn BallotValidator>,
 ) -> Result<VerifiedOutcome, SdkError> {
-    let d = fetch_verified_election_data(client, id, validator.is_some()).await?;
+    let d = fetch_verified_election_data(client, id, validator.is_some(), complaints).await?;
     Ok(verify_verified_election_data(
         &d, trusted, verifier, complaints, validator,
     )?)
@@ -520,11 +573,14 @@ pub async fn verify_verified_election(
 
 /// What [`verify_verified_election_data`] and [`verify_ballot_counted`] check, from the hub
 /// or any mirror serving its API; `ballot_proofs` also fetches every package's ballot proof.
-/// Nothing here is trusted before those checks.
+/// For each excluded package one complaint proof is fetched, checked with `complaints` and
+/// dropped, a window at a time in parallel, so no proof set is held in memory; the rest is
+/// checked by the verification, and nothing here is trusted before it.
 pub async fn fetch_verified_election_data(
     client: &HubClient,
     id: &ElectionId,
     ballot_proofs: bool,
+    complaints: &dyn ComplaintVerifier,
 ) -> Result<VerifiedElectionData, SdkError> {
     let data = fetch_election_data(client, id).await?;
     let mut batches = Vec::with_capacity(data.log.len());
@@ -539,12 +595,22 @@ pub async fn fetch_verified_election_data(
         }
     }
     let freeze = client.freeze(id).await?;
-    let mut complaints = BTreeMap::new();
-    if let Some(req) = &freeze.request {
-        for (i, d) in req.listed() {
-            complaints.insert((i, d), client.complaint(id, i, &d).await?);
+    let request = match freeze.summary {
+        Some(summary) => {
+            let mut readys = Vec::with_capacity(summary.ready_indices.len());
+            for &i in &summary.ready_indices {
+                readys.push(client.ready(id, i).await?);
+            }
+            Some(summary.with_readys(readys).ok_or(SdkError::InvalidInput(
+                "hub served Ready messages of other indices",
+            ))?)
         }
-    }
+        None => None,
+    };
+    let checked_complaints = match &request {
+        Some(req) => check_fetched_complaints(client, id, &data, &batches, req, complaints).await?,
+        None => BTreeSet::new(),
+    };
     let mut proofs = Vec::new();
     for p in &data.result.partials {
         if let Some(proof) = client.tally_proof(id, p.index).await? {
@@ -554,14 +620,105 @@ pub async fn fetch_verified_election_data(
     Ok(VerifiedElectionData {
         data,
         evidence: TallyEvidence {
-            request: freeze.request,
-            complaints,
+            request,
+            complaints: BTreeMap::new(),
+            checked_complaints,
             certificate: freeze.certificate,
             batches,
             proofs,
             ballot_proofs: ballot_proofs.then_some(all_proofs),
         },
     })
+}
+
+/// Complaint proofs checked at once by [`fetch_verified_election_data`].
+const COMPLAINT_WINDOW: usize = 8;
+
+/// One valid complaint per excluded package: fetched (trying the next listing Ready if one
+/// fails), checked against the served package bytes and the key set, dropped. The
+/// verification re-derives everything else; this only stands in for holding the proofs.
+async fn check_fetched_complaints(
+    client: &HubClient,
+    id: &ElectionId,
+    data: &ElectionData,
+    batches: &[Vec<Vec<u8>>],
+    req: &FreezeRequest,
+    verifier: &dyn ComplaintVerifier,
+) -> Result<BTreeSet<(u8, Digest, Digest)>, SdkError> {
+    let params = &data.key_set.params;
+    let mut bytes_of: HashMap<Digest, &[u8]> = HashMap::new();
+    for b in batches.iter().flatten() {
+        bytes_of.insert(pkg_digest(b), b);
+    }
+    // Candidates per excluded package, in Ready order.
+    let mut pending: Vec<(Digest, Vec<(u8, ReadyEntry)>)> = req
+        .set
+        .excluded
+        .iter()
+        .map(|d| {
+            let c = req
+                .readys
+                .iter()
+                .filter_map(|r| r.entry(d).map(|e| (r.index, *e)))
+                .collect();
+            (*d, c)
+        })
+        .collect();
+    let mut checked = BTreeSet::new();
+    let bytes_of = &bytes_of;
+    while !pending.is_empty() {
+        let take = pending.len().min(COMPLAINT_WINDOW);
+        let window: Vec<_> = pending.drain(..take).collect();
+        let fetched = futures_util::future::join_all(window.iter().map(|(d, c)| async move {
+            match c.first() {
+                Some((i, _)) => client.complaint(id, *i, d).await.ok(),
+                None => None,
+            }
+        }))
+        .await;
+        let results: Vec<bool> = std::thread::scope(|s| {
+            let handles: Vec<_> = window
+                .iter()
+                .zip(&fetched)
+                .map(|((d, c), proof)| {
+                    s.spawn(move || {
+                        let (Some((i, e)), Some(proof), Some(bytes)) =
+                            (c.first(), proof.as_ref(), bytes_of.get(d))
+                        else {
+                            return false;
+                        };
+                        let Ok(pkg) = wardens_protocol::package::parse_package(params, bytes)
+                        else {
+                            return false;
+                        };
+                        let Some(ek) = usize::from(*i)
+                            .checked_sub(1)
+                            .and_then(|k| data.key_set.keys.get(k))
+                        else {
+                            return false;
+                        };
+                        check_entry(params, *i, e, &ek.ek, &pkg, proof, Some(verifier)).is_ok()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(false))
+                .collect()
+        });
+        for ((d, mut c), ok) in window.into_iter().zip(results) {
+            if ok {
+                if let Some((i, e)) = c.first() {
+                    checked.insert((*i, e.digest, e.proof_digest));
+                }
+            } else if c.len() > 1 {
+                c.remove(0);
+                pending.push((d, c));
+            }
+            // With no candidate left the verification reports the package as unproven.
+        }
+    }
+    Ok(checked)
 }
 
 /// The [`ElectionData`] of a closed election, as served.
