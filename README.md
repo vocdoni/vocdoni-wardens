@@ -14,8 +14,8 @@ threshold tallying and data-availability layer.
 
 It is a proof of concept. It runs on localhost without TLS, it ships no ballot validity or tally
 proof of its own (a [verified election](#verified-mode) plugs them in), and it assumes honest
-wardens (a verified election still trusts them for liveness and exclusions, and for ballot
-validity unless the verifier audits the ballot proofs). Do not use it for a real election.
+wardens (a verified election still trusts a quorum of them for liveness, and trusts them for
+ballot validity unless the verifier audits the ballot proofs). Do not use it for a real election.
 
 ## How it works
 
@@ -198,36 +198,62 @@ described above.
   or committed. Otherwise a hub could replay a voter's earlier package, with its valid proof,
   after a re-vote and so revert the vote. The hub refuses the same at admission, and
   `verify_verified_election` rejects a log with a repeat.
-- A package is excluded only when at least ν − θ + 1 distinct wardens report it, so fewer than θ
-  could open it. With θ < ν one lying warden cannot exclude an honest ballot: the wardens that
-  reported a counted package abstain, and the tally comes from the others. `verify_election`
-  recomputes the set with the same rule.
+- A package is excluded only with a valid complaint: a zero-knowledge proof by a warden that its
+  share of that package does not open (see [Verified tally](#verified-tally)). An honest package
+  has no valid complaint, so no warden, and no group of wardens, can exclude it; a voter who
+  sends bad ciphertexts only gets its own ballot excluded.
 - Batches are capped by bytes, not by count; see [Limits](#limits). `Sequencer::submit_batches`
   splits a verified batch to fit.
 
 ### Verified tally
 
-A verified election also proves its tally. No partial sum is released before every warden has
-agreed on what is counted, and no sum is used without a tally proof. This repository ships no
-tally proof system: a prover and a verifier implement the `TallyProver` and `TallyVerifier`
-traits of `wardens_protocol::tally_proof`. The hub refuses to create a verified election without
-a `TallyVerifier` (`InvalidParams`).
+A verified election also proves its exclusions and its tally. No partial sum is released before
+a quorum of wardens has agreed on what is counted, nothing is excluded without a complaint
+proof, and no sum is used without a tally proof. This repository ships no proof system: a
+prover and a verifier implement the `ComplaintProver` and `ComplaintVerifier` traits of
+`wardens_protocol::complaint` and the `TallyProver` and `TallyVerifier` traits of
+`wardens_protocol::tally_proof`. The hub refuses to create a verified election without a
+`TallyVerifier` and a `ComplaintVerifier` (`InvalidParams`).
 
-**Freeze certificate.** Once the hub has frozen the exclusion set, it sends each warden a
-`FreezeRequest` instead of the `ExclusionSet`: the final manifest, the set, the signed reports
-that justify it, and the digest of the counted set,
+**Complaints and Ready messages.** At the close each warden opens every package, takes the
+final package of each voter (its last in log order; a superseded package never needs a
+complaint) and lists those it cannot open. For each it proves a complaint on a blocking thread:
+the prover gets the params, the warden index, the warden's `KemSeed`, its signed encapsulation
+key `ek` from the key set, and the package's `ct_i`, `ctx` and `h_i`, and proves in zero
+knowledge that decapsulating `ct_i` gives no key whose stream under `ctx` starts with `h_i`
+(relation C1 of `docs/specs/2026-12-05-proven-complaints-design.md`). The warden then signs one
+`Ready` per election, `(election, manifest_head, batch_count, L_i)`, with `L_i` the sorted list of
+`(pkgDigest, H("complaint-proof", proof))`, and sends it with the proofs. It proves its own list
+without being asked. A warden without a `ComplaintProver` sends no Ready while one of its final
+packages does not open. The hub checks every Ready before it stores it: the signer is that
+committee member, the manifest is the stored one, every listed package is a final package of the
+log, and every complaint verifies against the signer's `ek` and the logged package. A Ready that
+fails any check, for example one that lists an honest package, is refused, and the freeze is
+built from the others. The proofs are served by `GET /complaints/{index}/{digest}`.
+
+**Freeze certificate.** The freeze quorum is r = ⌊(ν + θ − 1) / 2⌋ + 1 (ν = 3, θ = 2: 3;
+ν = 4, θ = 2: 3; ν = 5, θ = 3: 4; ν = 7, θ = 4: 6). The hub freezes when every committee member's
+Ready is in, or after `report_timeout` once r valid ones are in. It sends every warden a
+`FreezeRequest` instead of the `ExclusionSet`: the final manifest, every valid Ready it holds (at
+least r), the exclusion set X = the union of their lists, and the digest of the counted set,
 `H("counted-set", election_id || count || pkgDigest_1 || ...)` over the counted packages in log
-order. Each warden checks that the manifest matches its own log, that every report is signed by
-its committee member, that at least θ distinct wardens reported, that the set follows the
-ν − θ + 1 rule over those reports, and that the counted set it computes from its own log gives
-the same digest. The counted set is each voter's last package, then minus the exclusion set; an
-earlier package is never counted instead. The warden then stores and signs one `FreezeAck`. A
-different freeze later gets `ConflictingTallyInput` and the warden publishes nothing more for
-that election. The hub collects all ν acks into a `FreezeCertificate` and sends it on. A warden
-publishes its partial sum or abstain only after it has checked ν distinct valid signatures over
-the freeze it acked. A warden acks only one freeze, so two certificates over different counted
-sets cannot exist. A hub that shows different freezes to different wardens gets no certificate,
-nobody publishes, and the election ends `Failed(TallyTimeout)`.
+order. Each warden checks that the manifest matches its own log, that at least r Ready messages
+of distinct committee members are there, each valid as above with every complaint verified by
+its own `ComplaintVerifier` (the proofs fetched from the hub, the keys from the verified key set),
+that X is exactly their union, and that the counted set it computes from its own log gives the
+same digest. The counted set is each voter's last package, then minus X; an earlier package is
+never counted instead. The warden then stores and signs one `FreezeAck`, but only if it can open
+every counted package, so every signer can sum. A different freeze later gets
+`ConflictingTallyInput` and the warden publishes nothing more for that election. The hub collects
+r acks into a `FreezeCertificate` and sends it on. A warden publishes its partial sum or abstain
+only after it has checked r distinct valid signatures over one freeze: the freeze it acked, or,
+if it acked none, the hub's freeze request, which it then checks in full and binds. So a warden
+that was down, or that cannot open a counted package, still publishes under the certificate. Two
+certificates over different freezes would share 2r − ν > θ − 1 signers, so at least one honest
+warden would have acked both, which it never does. A hub that shows different freezes to
+different wardens gets no certificate, nobody publishes, and the election ends
+`Failed(TallyTimeout)`. A certified counted set that is empty needs no sum: the hub finishes with
+a zero tally and no partial.
 
 **Tally proofs.** A warden in a verified election needs a `TallyProver`; without one it acks
 the freeze but publishes nothing, not even an abstain. The prover gets the public inputs
@@ -242,12 +268,14 @@ comes from the others, and with fewer than θ accepted sums the election fails a
 `tally_deadline`. An abstain carries no proof, and it is not a zero share.
 
 **Verification.** `verify_verified_election` (or `verify_verified_election_data` on fetched
-data) takes a `TallyVerifier`. On top of `verify_election` it checks the freeze certificate,
-downloads every logged package, and recomputes each package digest, each `D_b` and the counted
-set and its digest. It rejects a log in which a package digest or `(voter_id, nonce)` repeats,
-allows one partial or abstain per index, and checks the proven signature and the tally proof of
-every published partial against entries it builds itself. `verify_election` refuses a verified
-election (`TallyVerifierRequired`).
+data) takes a `TallyVerifier` and a `ComplaintVerifier`. On top of `verify_election` it downloads
+every logged package and recomputes each package digest, each `D_b` and the counted set and its
+digest. It checks the freeze request as a warden does (at least r valid Ready messages, every
+complaint, X their union) and the quorum certificate over that freeze. It rejects a log in which a
+package digest or `(voter_id, nonce)` repeats, allows one partial or abstain per index, checks
+the proven signature and the tally proof of every published partial against entries it builds
+itself, and accepts a zero tally without partials only for an empty certified counted set.
+`verify_election` refuses a verified election (`TallyVerifierRequired`).
 
 Ballot validity and eligibility are a separate matter. Without an audit they rest on the
 wardens' checks: every custody certificate and the freeze certificate then hold at least one
@@ -257,34 +285,42 @@ verification removes that trust: it fetches every logged package's ballot proof
 (`GET /batches/{n}`) and checks each, and a missing proof is an error.
 
 **Voter check.** `verify_ballot_counted(trusted, expected_params, receipt_digest, data, verifier,
-validator)`
-answers "my ballot was counted" from data served by the hub or any mirror. `expected_params`
+complaints, validator)` answers "my ballot was counted" from data served by the hub or any mirror. `expected_params`
 are the params the ballot was built under (committee, θ, flags and the rest must be equal). It
 runs every check above, then finds the receipt's package in the log. That package is in a batch
 whose `D_b` chains to the manifest head in the freeze certificate. It must also be the last
 package of its voter and outside the exclusion set. The answer is a `CountedReceipt` with the
-verified tally, or `NotFound`, `NotCounted(Superseded)` or `NotCounted(Excluded)`. A custody
-certificate alone shows only that a batch was stored; the positive answer rests on the freeze
-certificate. The data it needs comes from `GET /freeze`, `GET /batches/{n}/packages` and
-`GET /tally-proofs/{index}` besides the usual routes (`fetch_verified_election_data`).
+verified tally, or `NotFound`, `NotCounted(Superseded)` or `NotCounted(Excluded)`;
+`NotCounted(Excluded)` means a warden proved the package unopenable with a valid complaint. A
+custody certificate alone shows only that a batch was stored; the positive answer rests on the
+freeze certificate. The data it needs comes from `GET /freeze`, `GET /complaints/{index}/{digest}`,
+`GET /batches/{n}/packages` and `GET /tally-proofs/{index}` besides the usual routes
+(`fetch_verified_election_data`).
 
 What a verified election still trusts:
 
-- Liveness. The hub can stall, and the freeze needs an ack from every one of the ν wardens before
-  `tally_deadline`: one warden that stays down fails the election.
-- Exclusions. ν − θ + 1 colluding wardens can report an honest package as unopenable and so
-  exclude it. The voter sees `NotCounted(Excluded)`, but nobody can prove the wardens lied
-  without complaint proofs, which are out of scope.
+- Liveness. The hub can stall. The freeze needs r Ready messages and r acks before
+  `tally_deadline`, so ν − r wardens may be silent (ν = 4, θ = 2: one; ν = 5, θ = 3: one; ν = 9,
+  θ = 5: two). That also bounds Byzantine silence: θ − 1 colluding wardens can block every freeze
+  (they cannot break privacy) unless ν ≥ 3(θ − 1) + 1 (θ = 2: ν ≥ 4; θ = 3: ν ≥ 7). The hub logs a
+  warning when a verified election is created below that.
 - Eligibility. The CSP decides who may vote, and the hub can still add packages under any voter
   id (see the table below).
 - Ballot validity, unless the verifier passes a `BallotValidator` (see Verification above).
-- Voters, for completing the election. Two or more census members can fail it: each sends bad
-  ML-KEM ciphertexts to a different set of ν − θ wardens (the ballot proof does not cover
-  ML-KEM). No package reaches ν − θ + 1 reports, so all stay counted, each warden that cannot
-  open one abstains, and with fewer than θ sums left the election ends `Failed(TallyTimeout)`.
-  The signed exclusion reports name the packages, and the log names their `voter_id`s, so the
-  culprits are identified, but the election is lost. The fix is complaint proofs, in which a
-  warden proves in zero knowledge that decapsulation failed; that is future work.
+- The proof systems. A false complaint censors one ballot, so complaint soundness rests on the
+  injected proof system (for the ballot STARK's P16 profile about 100 bits conjectured, 60
+  proven). The complaint witness is the warden's decapsulation key, proved on statements a voter
+  chooses, so the prover must be zero-knowledge per proof with hedged randomness (rulings C3).
+- Honest key generation for the decryption failure rate. A warden whose secret and error
+  coefficients are all ±2 still passes the complaint relation and raises the decryption failure
+  of an honest ciphertext to about 2^-42 (2^-165 for an honestly generated key), so it can get
+  random honest ballots excluded with that probability per ballot, not targeted ones (ruling C6).
+
+What it no longer trusts: wardens for exclusions. An honest ballot has no valid complaint, so no
+set of wardens can exclude it, and malicious voters can only get their own ballots excluded.
+They cannot fail the election either, as long as the complaints they force fit the timers: each
+bad package costs each warden it targets one complaint proof (see "Sizing" under
+[Limits](#limits)).
 
 ### Election states
 
@@ -297,7 +333,7 @@ stateDiagram-v2
     KeyCeremony --> Ready: all ν keys in
     KeyCeremony --> FC: ceremony_timeout
     Ready --> Closing: close or end time
-    Closing --> Tallying: exclusion set frozen (verified: then ν freeze acks)
+    Closing --> Tallying: exclusion set frozen (verified: then r freeze acks)
     Closing --> FT: tally_deadline
     Tallying --> Finished: θ sums, all agree
     Tallying --> FI: sums disagree
@@ -315,7 +351,7 @@ retallied; the organizer has to create a new one. The timers are hub flags:
 |---|---|---|
 | `ceremony_timeout` | 60 s | From creation until all ν keys are in |
 | `ack_timeout` | 30 s | From offering a batch until q acks are in |
-| `report_timeout` | 30 s | From the close until the hub stops waiting for all ν reports and settles for θ. Keep it above the report time of the slowest healthy warden (see "Sizing") |
+| `report_timeout` | 30 s | From the close until the hub stops waiting for all ν reports and settles for θ (verified: all ν Ready messages, then r). Keep it above the report time of the slowest healthy warden, complaint proving included (see "Sizing" under [Limits](#limits)) |
 | `partial_grace` | 10 s | Extra wait for more partial sums after the θ-th arrives |
 | `tally_deadline` | 1 h | From the close until a result exists |
 
@@ -328,7 +364,7 @@ A warden can be down, slow or restarting at any time. The table shows what each 
 | Creating the election | Every committee warden connected to the hub | 0 | The hub refuses with `CommitteeNotConnected`. Nothing is created |
 | Key ceremony | A signed key from all ν wardens within `ceremony_timeout`. A warden that reconnects in time gets the request again | 0 at the deadline | `Failed(CeremonyTimeout)`. Wardens destroy their seeds. Create a new election |
 | Voting | q custody acks per batch within `ack_timeout` | ν − q | The batch is rejected with `InsufficientCustody` and the log is unchanged. The election stays `Ready`, and the SDK sequencer retries |
-| Close | Exclusion reports. The hub freezes the exclusion set when all ν are in. After `report_timeout` it freezes as soon as θ are in | ν − θ | The hub keeps waiting. With fewer than θ reports at `tally_deadline`: `Failed(TallyTimeout)`, no tally |
+| Close | Exclusion reports (verified: Ready messages). The hub freezes the exclusion set when all ν are in. After `report_timeout` it freezes as soon as θ are in (verified: r valid ones, then r freeze acks) | ν − θ (verified: ν − r) | The hub keeps waiting. With too few at `tally_deadline`: `Failed(TallyTimeout)`, no tally |
 | Tally | θ partial sums | ν − θ, counting abstains | `Failed(TallyTimeout)` at `tally_deadline`, no tally. Fewer than θ published sums reveal nothing about the votes |
 | After the tally | Nothing | Any | The result stands. A warden that was down destroys its seed when it comes back |
 
@@ -370,7 +406,8 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Get a second partial sum from a warden | A warden binds to the first manifest and exclusion set it sees. A different one gets `ConflictingTallyInput`, and the warden publishes nothing more for that election |
 | Publish a tally that the partial sums do not give, or an exclusion set that the signed reports do not give, without `verify_election` failing | The verifier recomputes both from the signed messages |
 | In a verified election, get an altered package, or one without a valid ballot proof, acked or stored by a warden | Every warden checks every package's proof with its own validator before it acks a batch, and before it stores a batch during catch-up. The proof binds `e` and the package digest |
-| In a verified election, get a sum over a counted set that some warden did not check, or over two different counted sets | Each warden recomputes the counted set and acks one freeze, and publishes only under a certificate of all ν acks over it |
+| In a verified election, get a sum over a counted set that no honest warden checked, or over two different counted sets | Each warden recomputes the counted set and acks one freeze, and publishes only under a certificate of r acks; two certificates would need an honest warden to ack twice |
+| In a verified election, exclude an honest package | An exclusion needs a valid complaint proof, which an honest package does not have; hub, wardens and verifiers check every complaint |
 | In a verified election, count a wrong sum | The hub and every verifier check each sum's tally proof against entries they rebuild from the log |
 | Replay a voter's earlier package after a re-vote | Every warden refuses a batch with a package digest or `(voter_id, nonce)` already in its stored log |
 
@@ -381,7 +418,8 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Decide who is eligible and add packages under any voter id | Wardens and verifiers never see voter signatures. A forged later package replaces a voter's real one |
 | Alter an honest package before it is committed, in an election without the verified flag | `h_i` binds only `K_i`, so a warden opens a changed `e_i` to its share shifted by the change and counts the ballot. The forgery can be a function of the honest ballot (its vote plus a delta, without knowing the vote). The warden open does not detect it; a change that is not on one polynomial across the wardens shows only as inconsistent partial sums when more than θ wardens answer. [Verified mode](#verified-mode) closes this |
 | Choose which batches enter the log, and which reports make the freeze | It shapes the counted set |
-| Shrink the counted set to one ballot | The tally then equals that ballot. Wardens accept the exclusion set the hub sends; `verify_election` catches a false one only afterwards. In a verified election each warden checks the set against the signed reports before it acks, but ν − θ + 1 colluding wardens can still report all but one ballot (see [Privacy](#privacy)) |
+| Shrink the counted set to one ballot | The tally then equals that ballot. Wardens accept the exclusion set the hub sends; `verify_election` catches a false one only afterwards. A verified election excludes only proven-bad packages, so the hub can shrink the counted set only by censoring batches before they are logged |
+| In a verified election, choose which Ready messages beyond r make the freeze | Packages that only the left-out wardens proved bad stay counted (those wardens abstain); only provably bad packages move, and the left-out wardens' complaints are public |
 
 Three mechanisms carry the "cannot" table. Every warden message is signed. The keys those
 signatures are checked against come from local config, never from the hub. And there is the
@@ -580,14 +618,19 @@ in one transaction that logs its start and end. It needs free disk of about twic
 (the file also ends about twice its size), so back up `warden.db` first. The migration cannot be
 undone: an older warden binary starts on a migrated database but fails every offer and open.
 
-This release adds the verified tally: four WebSocket messages (`FreezeRequest` and
-`FreezeCertificate` from the hub, `FreezeAck` and `ProvenPartial` from wardens, appended so the
-older messages keep their encoding) and three routes (`GET /freeze`, `GET /tally-proofs/{index}`
-and `GET /batches/{n}/packages`). The previous release changed the custody offer and
-`GET /batches/{n}` (both carry proofs). Upgrade the hub and every warden together. At startup the
-hub migrates `hub.db` to schema version 4 by adding empty tables and write-once triggers. Each
-warden migrates `warden.db` to schema version 3: it adds a table, and a `nonce` column filled
-from the stored packages with an index on it.
+This release adds proven complaints and chunked transfer. Wire changes: `FreezeRequest` carries
+Ready messages instead of exclusion reports, a `FreezeCertificate` holds r acks instead of ν,
+wardens send `Ready` instead of `ExclusionReport` in verified elections, and both sides send any
+message over 8 MiB as `Chunk`s (new variants appended, so older messages keep their encoding, but
+the WebSocket message limit drops to 8 MiB plus framing). One route is new,
+`GET /complaints/{index}/{digest}`. Upgrade the hub and every warden together, and only between
+elections: a verified election closed under the old release cannot finish under the new one. At
+startup the hub migrates `hub.db` to schema version 5 by adding the empty `readys` and
+`complaints` tables with write-once triggers. `warden.db` stays at schema version 3; its
+`exclusion_report` table now also holds the warden's Ready. The previous release added the
+verified tally (`FreezeRequest`, `FreezeCertificate`, `FreezeAck`, `ProvenPartial`,
+`GET /freeze`, `GET /tally-proofs/{index}`, `GET /batches/{n}/packages`, hub schema 4, warden
+schema 3).
 
 Never upgrade a warden while an election it serves is live. Packages are stored as received, and a
 release with a new package version cannot open the old ones: after the upgrade the warden reports
@@ -671,10 +714,11 @@ Test vectors for other-language verifiers and the future STARK are in
 
 ### Who is trusted for what
 
-Wardens are assumed honest. They may be offline, slow or restart. There are no complaint proofs,
-no contribution proofs and no zero-blinding ceremony; those are non-goals of this milestone. A
-[verified tally](#verified-tally) removes the trust in the wardens' arithmetic and has every
-warden check the hub's counted set, but not the trust for liveness and exclusions.
+Wardens are assumed honest. They may be offline, slow or restart. There are no contribution
+proofs and no zero-blinding ceremony; those are non-goals of this milestone. A
+[verified tally](#verified-tally) removes the trust in the wardens' arithmetic and in their
+exclusions (an exclusion needs a complaint proof) and has every warden check the hub's counted
+set, but a quorum of r wardens is still needed for liveness.
 
 The hub is a single honest process. It is trusted for liveness, for the content and order of the
 batch log, and for delivering one manifest and one exclusion set. Trusting the log includes
@@ -682,7 +726,7 @@ trusting eligibility, because wardens do not re-check voter signatures or the ce
 [What the hub can and cannot do](#what-the-hub-can-and-cannot-do) spells this out.
 
 Voters may misbehave in two ways only: by sending a bad KEM ciphertext, which gets the package
-excluded, or by copying other packages. Value range and polynomial degree are not enforced unless
+excluded (in a verified election once a warden proves it), or by copying other packages. Value range and polynomial degree are not enforced unless
 the election is [verified](#verified-mode) and its validator proves them; the default
 `NoProofValidator` checks nothing.
 
@@ -708,15 +752,14 @@ the mask alone; this extension is argued, not machine-checked.
 All of this holds only if the hub chooses the counted set honestly. Wardens check the manifest
 against the certified log and check that `exclusion_digest` recomputes, but they acknowledge any
 batch and accept any exclusion set the hub offers. In a verified election each warden also
-checks the set against the signed reports and recomputes the counted set before it acks the
-freeze, and no sum is released without a certificate of all ν acks, so no two sums cover
-different counted sets. The hub still chooses which batches and reports make the freeze.
+checks every complaint behind the set and recomputes the counted set before it acks the freeze,
+and no sum is released without a quorum certificate, so no two sums cover different counted
+sets. Only provably bad packages can be excluded, so with a colluding hub the privacy bound stays
+at θ colluding wardens; the hub still chooses which batches enter the log.
 
-With a colluding hub, a verified election also lowers the bound. ν − θ + 1 wardens can report
-every ballot but one as unopenable; that freeze follows the rule, so the honest wardens ack it,
-and the tally is the one remaining ballot. The bound is therefore min(θ, ν − θ + 1) colluding
-wardens. Choose θ ≤ (ν + 1) / 2 to keep it at θ; the hub logs a warning when a verified
-election is created with ν − θ + 1 < θ.
+The complaints themselves reveal only the bit "this warden's decapsulation does not reproduce
+`h_i`", which the signed Ready list states anyway; the proofs must be zero-knowledge for the
+warden's key (see "What a verified election still trusts").
 
 Who voted, when, how often and which packages were excluded are public by design. Publishing raw
 partial sums is safe only because the counted set is public. A protocol that hides voter identity
@@ -772,35 +815,41 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   Paginated catch-up is future work.
 - Verified elections: a ballot proof takes at most 8 MiB, and a batch's packages and proofs at
   most 48 MiB with framing (`MAX_VERIFIED_BATCH_BYTES`); the hub refuses a larger batch with
-  `BatchTooLarge` before admission. So a custody offer stays under the 65 MiB WebSocket limit and
-  each catch-up batch response, certificate included, under the warden's 64 MiB response limit.
+  `BatchTooLarge` before admission. So each catch-up batch response, certificate included, stays
+  under the warden's 64 MiB response limit; a custody offer over 8 MiB travels in chunks (below).
   Catch-up fetches one batch per request; only the log itself is fetched whole (above).
-- Verified elections need ν − θ + 1 reports to exclude a package. When the freeze settles for
-  fewer reports at `report_timeout`, a package every warden fails to open can stay counted; the
-  wardens that cannot open it abstain, and with fewer than θ sums left the election ends
-  `Failed(TallyTimeout)`.
-- In a verified election, two census members that each send bad ciphertexts to a different set
-  of ν − θ wardens fail the election (see [Verified tally](#verified-tally)).
 - A tally proof can take minutes. The warden runs the prover on a blocking thread, so its
   session and its other elections keep going; the hub drops no warden for being slow, and the
   only bound on a sum is `tally_deadline`.
-- Verified elections need a freeze ack from all ν wardens before `tally_deadline`; with one warden
-  down until then the election fails. The freeze request carries every frozen report and is sent
-  only under 64 MiB, so all reports together can list about 2 million digests; a larger one is
-  not sent and the election fails.
-- A tally proof takes at most 60 MiB (`MAX_TALLY_PROOF_BYTES`), so a proven partial stays under
-  the 64 MiB WebSocket and response limits. The largest counted set is the largest whose proof
-  the injected prover keeps under that cap. The end-to-end tests' prover, which reveals its
-  witness, needs 32 bytes per counted ballot, about 1.9 million ballots, above the 10^6 census
-  limit; a real prover's proof size sets the actual bound. Chunked proof upload is future work.
+- Large messages travel in chunks of 8 MiB (`CHUNK_BYTES`) under one frame id, one open transfer
+  per session, and the receiver checks a digest of the whole message on reassembly. One chunked
+  message is at most 768 MiB (`MAX_TRANSFER_BYTES`), so the receiving side of each session holds
+  at most that much. A tally proof takes at most 512 MiB (`MAX_TALLY_PROOF_BYTES`) and a complaint
+  proof at most 8 MiB (`MAX_COMPLAINT_PROOF_BYTES`). The counted set is bounded by the injected
+  tally prover's proof size under 512 MiB (the end-to-end tests' prover needs 32 bytes per counted
+  ballot), not by a message cap. A warden's Ready message, all its complaint proofs included, must
+  fit one transfer: at least 95 complaints of the 8 MiB maximum, about 500 of 1.5 MB; proving time
+  bounds the list long before that (below). A freeze request carries 64 bytes per listed package
+  plus ν signatures, and complaint proofs are fetched one per request.
+- Sizing. Each bad final package makes each warden it targets prove one complaint before its
+  Ready leaves, so m bad packages aimed at one warden delay its Ready by about m × t_prove, and
+  the freeze waits for r Ready messages. Set `report_timeout` above the expected
+  m × t_prove of the r-th fastest warden, and `tally_deadline` above that plus the tally proof
+  time; a bad package costs its voter a valid ballot proof and a publicly named `voter_id`.
+- Bandwidth. Every warden downloads every ballot proof, so hub egress is about ν × the ballot
+  proof size per ballot (ν = 5 with 1.5 MB proofs: 7.5 MB per ballot, about 750 GB for 100,000
+  ballots), and every auditor also downloads one complaint proof per listed package. Smaller
+  profiles, a larger FRI blowup or proof aggregation reduce it.
+- Wardens verify the ballot proofs of a batch on up to 8 threads (`MAX_PROOF_THREADS`); the
+  reported failure is the lowest failing position.
 - The hub rebuilds the counted entries from its log for every partial of a verified election
   (it reads every counted package), and `verify_verified_election` downloads every logged
   package (without ballot proofs) and every tally proof.
 - A warden session queues at most 64 pushes. A warden that falls further behind is disconnected,
   then reconnects and catches up.
 - The hub checks the 16 KiB size limit of the `SessionAuth` frame only after it has received it,
-  and the socket accepts messages of up to 65 MiB. So an unauthenticated WebSocket can make the
-  hub buffer up to 65 MiB for `auth_timeout` before it is dropped. Authenticating in the upgrade
+  and the socket accepts messages of up to 8 MiB plus framing. So an unauthenticated WebSocket can
+  make the hub buffer that much for `auth_timeout` before it is dropped. Authenticating in the upgrade
   request, or a handshake under a small message limit, is future work.
 
 Not in scope: TLS, rate limiting, hub replication, committee selection, on-chain anchoring, and the
@@ -818,8 +867,8 @@ top of them has to add what this proof of concept leaves out:
 | This repository | What a production protocol adds |
 |---|---|
 | `BallotValidator` trait, verified mode with no proof system in this repository | A ballot validity proof (each value in range, sharing degree < θ, masks and commitments consistent), for example a STARK |
-| `TallyProver` and `TallyVerifier` traits, no tally proof system in this repository | A zero-knowledge tally proof of each partial sum over the counted set, chunked if it outgrows one message |
-| Exclusion set from honest warden reports | Complaint proofs, so a warden must prove a package is bad before it is excluded |
+| `TallyProver` and `TallyVerifier` traits, no tally proof system in this repository | A zero-knowledge tally proof of each partial sum over the counted set |
+| `ComplaintProver` and `ComplaintVerifier` traits, no complaint proof system in this repository | A zero-knowledge proof of ML-KEM-768 decapsulation and the `h_i` mismatch (relation C1), statistically zero-knowledge per proof |
 | Raw partial sums, public `voter_id` | Zero-blinding of partial sums, required once voter identity is hidden |
 | Hub batch log and `log_head` | Anchoring the log head somewhere the voters trust, such as a blockchain |
 | Catch-up from the hub | Catch-up from other wardens or archives, checked against the batch digest `D_b` |
