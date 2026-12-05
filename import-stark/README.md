@@ -216,6 +216,7 @@ the unpushed checkout named under [Architecture](#architecture).
 | `crates/circuit` | The tables, the statement, the prover and verifier (`ElectionCircuit`), the proof wire format, the hub's `StarkValidator` and the voter's `build_ballot`. `STATEMENT.md` documents the AIR. |
 | `crates/wasm` | The wasm-bindgen entry `prove(policy, package, witness, credential)`, its timed variant, and the timing harness (`run.mjs`, examples `fixture`, `native`, `verify`). |
 | `crates/tally-poc` | The warden tally proof: one chunk proves that warden `i`'s shares of `n` counted ballots move a committed subtotal forward, chained into one proof per warden; `tally_poc::wardens` implements the wardens `TallyProver` and `TallyVerifier` with it. `README.md` has the statement and the numbers. |
+| `crates/complaint` | Proven complaints: a zero-knowledge proof that warden `i`'s ML-KEM-768 decapsulation of a package's ciphertext does not reproduce its `h_i`, revealing nothing else, with the native ML-KEM reference and its ml-kem 0.3.4 differentials. `README.md` has the relation, the constraints and the numbers. |
 | `crates/e2e` | The end-to-end tests: CSP issuance, a real hub and five warden nodes in one process, the tally (`full.rs`) and the verified tally with voter receipts (`verified.rs`). |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 
