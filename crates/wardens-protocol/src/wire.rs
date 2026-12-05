@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
 use crate::ceremony::{ElectionKeySet, WardenElectionKey};
+use crate::complaint::Ready;
 use crate::error::DecodeError;
 use crate::freeze::{FreezeAck, FreezeCertificate, FreezeRequest};
 use crate::package::BallotEnvelope;
@@ -17,8 +18,16 @@ use crate::tally::{
 };
 use crate::{Digest, ElectionId, VoterId, WardenId};
 
-/// Maximum HTTP request body and WebSocket message (64 MiB).
+/// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (README
+/// "Limits"), so no WebSocket message exceeds [`MAX_WS_MESSAGE_BYTES`].
+pub const CHUNK_BYTES: usize = 8 * 1024 * 1024;
+/// Largest WebSocket message and frame either side accepts: one chunk with its framing.
+pub const MAX_WS_MESSAGE_BYTES: usize = CHUNK_BYTES + 64 * 1024;
+/// Largest message sent in chunks (its encoding). Below sqlite's default 1e9-byte blob limit, so
+/// a stored message fits one row.
+pub const MAX_TRANSFER_BYTES: usize = 768 * 1024 * 1024;
 pub const DEFAULT_MAX_BATCH: u32 = 512;
 /// Hard upper bound on the packages of one batch (`K`), whatever a hub's configured
 /// `max_batch`: a warden refuses a `CustodyOffer` with more before storing anything.
@@ -29,9 +38,11 @@ pub const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
 /// `BatchResponse` (plus a certificate of at most 16 acks) stay far below the 64 MiB body and
 /// 65 MiB WebSocket limits.
 pub const MAX_VERIFIED_BATCH_BYTES: usize = 48 * 1024 * 1024;
-/// Largest tally proof. A proven partial (proof, sums, signature) stays under 64 MiB on the
-/// WebSocket, and its `GET` response under the clients' 64 MiB body limit.
-pub const MAX_TALLY_PROOF_BYTES: usize = 60 * 1024 * 1024;
+/// Largest tally proof. A proven partial (proof, sums, signature) stays under
+/// [`MAX_TRANSFER_BYTES`]; clients read `GET /tally-proofs/{index}` up to this size.
+pub const MAX_TALLY_PROOF_BYTES: usize = 512 * 1024 * 1024;
+/// Largest complaint proof (as the ballot proof cap).
+pub const MAX_COMPLAINT_PROOF_BYTES: usize = 8 * 1024 * 1024;
 /// Batches queued per election, admission in progress included, before a submission waits.
 pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 16;
 /// `Retry-After` (seconds) the hub sends with every retryable 503 but `Busy`.
@@ -60,6 +71,7 @@ pub mod routes {
     pub const RESULT: &str = "/v1/elections/{id}/result";
     pub const FREEZE: &str = "/v1/elections/{id}/freeze";
     pub const TALLY_PROOF: &str = "/v1/elections/{id}/tally-proofs/{index}";
+    pub const COMPLAINT: &str = "/v1/elections/{id}/complaints/{index}/{digest}";
     pub const WARDENS: &str = "/v1/wardens";
     pub const SESSION: &str = "/v1/wardens/session";
 
@@ -98,6 +110,9 @@ pub mod routes {
     }
     pub fn tally_proof(id: &ElectionId, index: u8) -> String {
         format!("{}/tally-proofs/{index}", election(id))
+    }
+    pub fn complaint(id: &ElectionId, index: u8, digest: &[u8; 32]) -> String {
+        format!("{}/complaints/{index}/{}", election(id), hex32(digest))
     }
 }
 
@@ -263,6 +278,18 @@ pub struct ApiError {
 
 // ---------------------------------------------------------------- WebSocket
 
+/// One piece of a message whose encoding exceeds [`CHUNK_BYTES`]. Every chunk of a message
+/// travels in a frame with that message's id, in order (see `transfer`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chunk {
+    /// Encoded length of the whole message, the same in every chunk.
+    pub total: u64,
+    /// `H("transfer", message)`, the same in every chunk; checked on reassembly.
+    pub digest: Digest,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
 /// One binary WebSocket frame. A response repeats the request `id`; unknown ids are dropped.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Frame<T> {
@@ -323,10 +350,11 @@ pub enum HubToWarden {
     FreezeRequest {
         request: FreezeRequest,
     },
-    /// Verified elections: the acks of all nu wardens; a warden publishes only after it.
+    /// Verified elections: the acks of a freeze quorum; a warden publishes only after it.
     FreezeCertificate {
         certificate: FreezeCertificate,
     },
+    Chunk(Chunk),
 }
 
 /// Warden -> hub.
@@ -355,6 +383,13 @@ pub enum WardenToHub {
         partial: PartialResult,
         proof: Vec<u8>,
     },
+    /// Verified elections, instead of `ExclusionReport`: the warden's signed list and one
+    /// complaint proof per listed package, in list order.
+    Ready {
+        ready: Ready,
+        complaints: Vec<Vec<u8>>,
+    },
+    Chunk(Chunk),
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -474,6 +509,14 @@ pub struct FreezeResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TallyProofResponse {
     pub index: u8,
+    pub proof: Vec<u8>,
+}
+
+/// `GET /v1/elections/{id}/complaints/{index}/{digest}`: a complaint of a stored Ready.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComplaintResponse {
+    pub index: u8,
+    pub digest: Digest,
     pub proof: Vec<u8>,
 }
 

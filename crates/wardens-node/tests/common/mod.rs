@@ -15,6 +15,8 @@ use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
+use wardens_protocol::complaint::{ComplaintVerifier, Ready};
+use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
 use wardens_protocol::package::{Package, PackageLayout, build_package, open_share, parse_package};
 use wardens_protocol::params::{
     ElectionParams, FLAG_VERIFIED, TrustedWardens, census_root, compute_election_id, sign_create,
@@ -301,11 +303,26 @@ impl TallyProver for TestProver {
     }
 }
 
-/// A node with the test validator and prover, for verified elections.
-pub fn open_verified_node(dir: &Path, hub: &FakeHub) -> Node<FakeHub> {
+/// The test complaint verifier over the simulated wardens' seeds and the node's own seed file.
+pub fn complaint_verifier(dir: &Path, e: &Election) -> Arc<dyn ComplaintVerifier> {
+    let sims: Vec<[u8; 64]> = e.seeds.iter().flatten().map(|s| *s.as_bytes()).collect();
+    let (dir, eid) = (dir.to_path_buf(), e.eid());
+    Arc::new(DecapsComplaintVerifier::new(Arc::new(move |ek| {
+        let mut all = sims.clone();
+        all.extend(read_node_seed(&dir, &eid));
+        lookup_in(all)(ek)
+    })))
+}
+
+/// A node with the test validator, tally prover and complaint pair, for verified elections.
+pub fn open_verified_node(dir: &Path, hub: &FakeHub, e: &Election) -> Node<FakeHub> {
     open_node(dir, hub, trusted_all())
         .with_validator(Some(Arc::new(AnyProof)))
         .with_tally_prover(Some(Arc::new(TestProver)))
+        .with_complaints(
+            Some(Arc::new(TagComplaintProver)),
+            Some(complaint_verifier(dir, e)),
+        )
 }
 
 pub fn test_timeouts() -> NodeTimeouts {
@@ -484,6 +501,24 @@ impl Harness {
         {
             Some(WardenToHub::ExclusionReport(r)) => r,
             other => panic!("expected ExclusionReport, got {other:?}"),
+        }
+    }
+
+    /// Verified elections: closes on the hub side and sends TallyStart; returns the node's
+    /// Ready and its complaint proofs.
+    pub async fn tally_start_ready(&mut self) -> (Ready, Vec<Vec<u8>>) {
+        let m = self.manifest();
+        self.hub.with(|s| {
+            s.manifest = Some(m.clone());
+            s.info.as_mut().unwrap().state = ElectionState::Closing;
+        });
+        match self
+            .node
+            .handle_push(HubToWarden::TallyStart { manifest: m })
+            .await
+        {
+            Some(WardenToHub::Ready { ready, complaints }) => (ready, complaints),
+            other => panic!("expected Ready, got {other:?}"),
         }
     }
 

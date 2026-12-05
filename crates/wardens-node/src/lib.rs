@@ -37,6 +37,7 @@ use rusqlite::Connection;
 use tokio::sync::watch;
 use wardens_crypto::{KemDecapsKey, KemSeed, WardenSigningKey};
 use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
+use wardens_protocol::complaint::{ComplaintProver, ComplaintVerifier};
 use wardens_protocol::package::{open_share, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, warden_id};
 use wardens_protocol::state::ElectionState;
@@ -70,6 +71,9 @@ pub(crate) struct Core {
     pub(crate) validator: Option<Arc<dyn BallotValidator>>,
     /// Proves the partial sums of verified elections; without one such elections get nothing.
     pub(crate) tally_prover: Option<Arc<dyn TallyProver>>,
+    /// Proves this warden's complaints and checks everyone's, in verified elections.
+    pub(crate) complaint_prover: Option<Arc<dyn ComplaintProver>>,
+    pub(crate) complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
     pub(crate) timeouts: NodeTimeouts,
     pub(crate) metrics: Metrics,
     /// Preflight F11: set by `kill()` and by crash points; every loop selects on it and the
@@ -265,7 +269,8 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
         HubToWarden::Challenge { .. }
         | HubToWarden::SessionAccepted { .. }
         | HubToWarden::Ok
-        | HubToWarden::Error { .. } => None,
+        | HubToWarden::Error { .. }
+        | HubToWarden::Chunk(_) => None,
     }
 }
 
@@ -294,6 +299,8 @@ impl<A: HubApi> Node<A> {
                 trusted,
                 validator: None,
                 tally_prover: None,
+                complaint_prover: None,
+                complaint_verifier: None,
                 timeouts,
                 metrics: Metrics::default(),
                 dead: watch::Sender::new(false),
@@ -339,6 +346,23 @@ impl<A: HubApi> Node<A> {
         self
     }
 
+    /// Installs the complaint prover and verifier of verified elections; call before the node is
+    /// shared.
+    pub fn with_complaints(
+        mut self,
+        prover: Option<Arc<dyn ComplaintProver>>,
+        verifier: Option<Arc<dyn ComplaintVerifier>>,
+    ) -> Node<A> {
+        match Arc::get_mut(&mut self.core) {
+            Some(core) => {
+                core.complaint_prover = prover;
+                core.complaint_verifier = verifier;
+            }
+            None => tracing::error!("with_complaints called on a shared node; not installed"),
+        }
+        self
+    }
+
     /// Installs test hooks; call before the node is shared.
     #[cfg(feature = "test-hooks")]
     pub fn with_hooks(mut self, hooks: hooks::NodeHooks) -> Node<A> {
@@ -369,6 +393,9 @@ impl<A: HubApi> Node<A> {
             }
             if core.tally_prover.is_none() {
                 tracing::error!(election = %hex32(&eid), "verified election, but no tally prover: no sum or abstain will be published");
+            }
+            if core.complaint_prover.is_none() || core.complaint_verifier.is_none() {
+                tracing::error!(election = %hex32(&eid), "verified election, but no complaint prover or verifier: no complaint will be proved or checked");
             }
         }
         Ok(())
@@ -472,9 +499,12 @@ impl<A: HubApi> Node<A> {
                 .map(|o| (o, None)),
             // Responses to warden-initiated frames: never answered (preflight F1 rule 7).
             HubToWarden::Ok | HubToWarden::Error { .. } => return (None, None),
-            HubToWarden::Challenge { .. } | HubToWarden::SessionAccepted { .. } => Err(
-                NodeError::refused(ErrorCode::BadRequest, "handshake frame after the handshake"),
-            ),
+            HubToWarden::Challenge { .. }
+            | HubToWarden::SessionAccepted { .. }
+            | HubToWarden::Chunk(_) => Err(NodeError::refused(
+                ErrorCode::BadRequest,
+                "handshake frame after the handshake, or a chunk outside a transfer",
+            )),
         };
         match res {
             Ok((Outcome::Reply(m), after)) => (Some(m), after),

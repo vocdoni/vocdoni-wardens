@@ -2,15 +2,16 @@
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
+use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::VoterId;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
-    CensusResponse, CloseElection, CloseResponse, CreateElection, CreateElectionResponse,
-    ElectionInfo, ExclusionsResponse, FreezeResponse, LogResponse, MAX_BODY_BYTES,
-    ManifestResponse, ResultResponse, SubmitBatch, TallyProofResponse, WardensResponse, decode,
-    encode, routes,
+    CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CreateElection,
+    CreateElectionResponse, ElectionInfo, ExclusionsResponse, FreezeResponse, LogResponse,
+    MAX_BODY_BYTES, MAX_TALLY_PROOF_BYTES, MAX_TRANSFER_BYTES, ManifestResponse, ResultResponse,
+    SubmitBatch, TallyProofResponse, WardensResponse, decode, encode, routes,
 };
 
 use crate::error::SdkError;
@@ -204,7 +205,25 @@ impl HubClient {
 
     /// Verified elections: the freeze request and certificate, each once it exists.
     pub async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, SdkError> {
-        Ok(decode(&self.get(&routes::freeze(id)).await?)?)
+        Ok(decode(
+            &self
+                .get_limited(&routes::freeze(id), MAX_TRANSFER_BYTES)
+                .await?,
+        )?)
+    }
+
+    /// Verified elections: the complaint proof warden `index` listed for package `digest`.
+    pub async fn complaint(
+        &self,
+        id: &ElectionId,
+        index: u8,
+        digest: &Digest,
+    ) -> Result<Vec<u8>, SdkError> {
+        let r: ComplaintResponse = decode(&self.get(&routes::complaint(id, index, digest)).await?)?;
+        if (r.index, r.digest) != (index, *digest) {
+            return Err(SdkError::InvalidInput("hub served another complaint"));
+        }
+        Ok(r.proof)
     }
 
     /// The tally proof of index `index`'s accepted partial; `None` without one (404).
@@ -213,7 +232,11 @@ impl HubClient {
         id: &ElectionId,
         index: u8,
     ) -> Result<Option<Vec<u8>>, SdkError> {
-        match self.get(&routes::tally_proof(id, index)).await {
+        let limit = MAX_TALLY_PROOF_BYTES + (1 << 20);
+        match self
+            .get_limited(&routes::tally_proof(id, index), limit)
+            .await
+        {
             Ok(b) => {
                 let r: TallyProofResponse = decode(&b)?;
                 if r.index != index {

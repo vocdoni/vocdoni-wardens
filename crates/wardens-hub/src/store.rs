@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
 use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::complaint::Ready;
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
@@ -206,6 +207,37 @@ CREATE TRIGGER IF NOT EXISTS rejected_partials_no_delete BEFORE DELETE ON reject
 BEGIN SELECT RAISE(ABORT, 'rejected_partials are written once'); END;
 "#;
 
+/// Version 4 to 5: the checked Ready messages of verified elections and their complaint proofs,
+/// one row per listed package so that each is served by digest.
+pub const MIGRATE_V4_TO_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS readys (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    ready       BLOB NOT NULL,                    -- postcard Ready, checked with its complaints
+    frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)), -- 1 = part of the freeze
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (election_id, idx)
+) STRICT;
+CREATE TABLE IF NOT EXISTS complaints (
+    election_id BLOB NOT NULL,
+    idx         INTEGER NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    proof       BLOB NOT NULL,
+    PRIMARY KEY (election_id, idx, pkg_digest),
+    FOREIGN KEY (election_id, idx) REFERENCES readys(election_id, idx)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS readys_set_once BEFORE UPDATE ON readys
+WHEN NEW.ready IS NOT OLD.ready OR NEW.election_id IS NOT OLD.election_id
+    OR NEW.idx IS NOT OLD.idx OR NEW.frozen < OLD.frozen
+BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
+CREATE TRIGGER IF NOT EXISTS readys_no_delete BEFORE DELETE ON readys
+BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
+CREATE TRIGGER IF NOT EXISTS complaints_immutable BEFORE UPDATE ON complaints
+BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
+CREATE TRIGGER IF NOT EXISTS complaints_no_delete BEFORE DELETE ON complaints
+BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
+"#;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HubStoreError {
     #[error("sqlite: {0}")]
@@ -226,8 +258,9 @@ pub enum HubStoreError {
 
 /// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout, which is
 /// identical to version 1; version 2 adds `log_proofs` ([`MIGRATE_V1_TO_V2`]), version 3 the
-/// verified-tally tables ([`MIGRATE_V2_TO_V3`]) and version 4 their write-once triggers.
-pub const HUB_SCHEMA_VERSION: i64 = 4;
+/// verified-tally tables ([`MIGRATE_V2_TO_V3`]), version 4 their write-once triggers and
+/// version 5 the Ready messages and complaints ([`MIGRATE_V4_TO_V5`]).
+pub const HUB_SCHEMA_VERSION: i64 = 5;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to
 /// [`HUB_SCHEMA_VERSION`] in one IMMEDIATE transaction. A newer version is refused.
@@ -242,7 +275,7 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     if version(&conn)? != HUB_SCHEMA_VERSION {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match version(&tx)? {
-            v @ 0..=3 => {
+            v @ 0..=4 => {
                 if v == 0 {
                     tx.execute_batch(HUB_SCHEMA)?;
                 }
@@ -252,7 +285,10 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
                 if v <= 2 {
                     tx.execute_batch(MIGRATE_V2_TO_V3)?;
                 }
-                tx.execute_batch(MIGRATE_V3_TO_V4)?;
+                if v <= 3 {
+                    tx.execute_batch(MIGRATE_V3_TO_V4)?;
+                }
+                tx.execute_batch(MIGRATE_V4_TO_V5)?;
                 tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
                 tx.commit()?;
                 tracing::info!("hub.db at schema version {HUB_SCHEMA_VERSION} (from {v})");
@@ -372,15 +408,13 @@ pub fn insert_report(
     Ok(())
 }
 
-/// `Closing -> Tallying` (D7.0, D7.3): in one transaction, freeze `X` = the digests named by at
-/// least `min_reports` of the reports received so far (`exclusion_min_reports`), mark them
-/// frozen, store the immutable `ExclusionSet` and move to `Tallying`. If a set already exists it
-/// is returned unchanged; late reports never change it.
+/// `Closing -> Tallying` (D7.0, D7.3): in one transaction, freeze `X` = the union of the reports
+/// received so far, mark them frozen, store the immutable `ExclusionSet` and move to
+/// `Tallying`. If a set already exists it is returned unchanged; late reports never change it.
 pub fn freeze_exclusion_set(
     conn: &mut Connection,
     eid: &ElectionId,
     now: i64,
-    min_reports: usize,
 ) -> Result<ExclusionSet, HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(s) = stored_exclusion_set(&tx, eid)? {
@@ -404,13 +438,136 @@ pub fn freeze_exclusion_set(
         }
         out
     };
-    let set = ExclusionSet::from_reports_min(*eid, manifest.manifest_head, &reports, min_reports);
+    let set = ExclusionSet::from_reports(*eid, manifest.manifest_head, &reports);
     for r in &reports {
         tx.execute(
             "UPDATE exclusion_reports SET frozen = 1 WHERE election_id = ?1 AND idx = ?2",
             params![eid.as_slice(), r.index],
         )?;
     }
+    tx.execute(
+        "INSERT INTO exclusion_sets (election_id, bytes) VALUES (?1, ?2)",
+        params![eid.as_slice(), encode(&set)?],
+    )?;
+    tx.execute(
+        "UPDATE elections SET state = ?2, tallying_at = ?3 WHERE election_id = ?1",
+        params![eid.as_slice(), ElectionState::Tallying.as_db_str(), now],
+    )?;
+    tx.commit()?;
+    Ok(set)
+}
+
+/// Stores a checked Ready and its complaint proofs (list order) in one transaction; the first
+/// Ready per warden is kept. Returns the number of stored Ready messages.
+pub fn insert_ready(
+    conn: &mut Connection,
+    ready: &Ready,
+    complaints: &[Vec<u8>],
+    now: i64,
+) -> Result<u32, HubStoreError> {
+    let tx = conn.transaction()?;
+    let eid = ready.election_id;
+    let fresh = tx.execute(
+        "INSERT OR IGNORE INTO readys (election_id, idx, ready, frozen, received_at) VALUES (?1, ?2, ?3, 0, ?4)",
+        params![eid.as_slice(), ready.index, encode(ready)?, now],
+    )? == 1;
+    if fresh {
+        let mut stmt = tx.prepare(
+            "INSERT INTO complaints (election_id, idx, pkg_digest, proof) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (d, proof) in ready.digests().zip(complaints) {
+            stmt.execute(params![eid.as_slice(), ready.index, d.as_slice(), proof])?;
+        }
+    }
+    let n = ready_count(&tx, &eid)?;
+    tx.commit()?;
+    Ok(n)
+}
+
+pub fn ready_count(conn: &Connection, eid: &ElectionId) -> Result<u32, HubStoreError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM readys WHERE election_id = ?1",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Stored Ready messages, `ORDER BY idx`; only the frozen ones with `frozen_only`.
+pub fn readys(
+    conn: &Connection,
+    eid: &ElectionId,
+    frozen_only: bool,
+) -> Result<Vec<Ready>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT ready FROM readys WHERE election_id = ?1 AND (frozen = 1 OR ?2 = 0) ORDER BY idx",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), frozen_only], |r| {
+        r.get::<_, Vec<u8>>(0)
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(decode(&r?)?);
+    }
+    Ok(out)
+}
+
+/// The complaint proof warden `index` listed for `digest`.
+pub fn complaint(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, HubStoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT proof FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+            params![eid.as_slice(), index, digest.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// A logged package's bytes by digest.
+pub fn package_by_digest(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT bytes FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
+        .optional()?)
+}
+
+/// Verified `Closing -> Tallying`: in one transaction, freeze `X` = the union of the lists of
+/// every stored (checked) Ready, mark them frozen, store the immutable `ExclusionSet` and move to
+/// `Tallying`. An existing set is returned unchanged; later Ready messages never change it.
+pub fn freeze_readys(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    now: i64,
+) -> Result<ExclusionSet, HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(s) = stored_exclusion_set(&tx, eid)? {
+        return Ok(s);
+    }
+    let state = state_of(&tx, eid)?;
+    if state != ElectionState::Closing {
+        return Err(HubStoreError::InvalidState(state));
+    }
+    let manifest = stored_manifest(&tx, eid)?.ok_or(HubStoreError::NotFound)?;
+    let readys = readys(&tx, eid, false)?;
+    let set = ExclusionSet::from_digests(
+        *eid,
+        manifest.manifest_head,
+        readys.iter().flat_map(|r| r.digests().copied()),
+    );
+    tx.execute(
+        "UPDATE readys SET frozen = 1 WHERE election_id = ?1",
+        params![eid.as_slice()],
+    )?;
     tx.execute(
         "INSERT INTO exclusion_sets (election_id, bytes) VALUES (?1, ?2)",
         params![eid.as_slice(), encode(&set)?],
@@ -1173,7 +1330,7 @@ pub fn stored_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freez
     }))
 }
 
-/// The freeze request every warden gets: the stored freeze with the frozen reports.
+/// The freeze request every warden gets: the stored freeze with the frozen Ready messages.
 pub fn freeze_request(
     conn: &Connection,
     eid: &ElectionId,
@@ -1187,14 +1344,10 @@ pub fn freeze_request(
     ) else {
         return Ok(None);
     };
-    let reports = reports(conn, eid)?
-        .into_iter()
-        .filter_map(|(r, frozen)| frozen.then_some(r))
-        .collect();
     Ok(Some(FreezeRequest {
         manifest,
         set,
-        reports,
+        readys: readys(conn, eid, true)?,
         counted_set_digest: freeze.counted_set_digest,
     }))
 }

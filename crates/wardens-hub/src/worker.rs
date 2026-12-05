@@ -7,14 +7,16 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest, log_head_next};
 use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
-use wardens_protocol::freeze::{FreezeAck, FreezeCertificate};
+use wardens_protocol::complaint::Ready;
+use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
+use wardens_protocol::package::parse_package;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
-use wardens_protocol::tally::{Abstain, ExclusionReport, PartialResult};
-use wardens_protocol::tally_proof::verify_tally_proof;
-use wardens_protocol::wire::{
-    ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, MAX_BODY_BYTES, hex32,
+use wardens_protocol::tally::{
+    Abstain, Consistency, ElectionResult, ExclusionReport, PartialResult, final_digests,
 };
+use wardens_protocol::tally_proof::verify_tally_proof;
+use wardens_protocol::wire::{ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, hex32};
 use wardens_protocol::{Digest, ElectionId, WardenId};
 
 use crate::admission::AdmittedBatch;
@@ -65,6 +67,12 @@ pub enum ElectionCmd {
         from: WardenId,
         partial: PartialResult,
         proof: Vec<u8>,
+        reply: oneshot::Sender<HubToWarden>,
+    },
+    Ready {
+        from: WardenId,
+        ready: Ready,
+        complaints: Vec<Vec<u8>>,
         reply: oneshot::Sender<HubToWarden>,
     },
     WardenConnected {
@@ -137,6 +145,44 @@ fn ms(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// Off-executor part of `on_ready`: signature and list against the manifest log, then each
+/// complaint against the signer's key and the logged package.
+#[allow(clippy::too_many_arguments)]
+fn check_ready(
+    params: &ElectionParams,
+    app: &AppState,
+    ready: &Ready,
+    complaints: &[Vec<u8>],
+    manifest: &wardens_protocol::tally::FinalManifest,
+    log: &[wardens_protocol::tally::LoggedPackage],
+    ek: &[u8],
+    packages: Vec<(Digest, Option<Vec<u8>>)>,
+) -> Result<(), String> {
+    ready
+        .verify(params, &app.registry.trusted, manifest, &final_digests(log))
+        .map_err(|e| e.to_string())?;
+    let mut parsed = std::collections::BTreeMap::new();
+    for (d, bytes) in packages {
+        let bytes = bytes.ok_or("listed package not in the log")?;
+        let pkg = parse_package(params, &bytes).map_err(|e| e.to_string())?;
+        parsed.insert(d, pkg);
+    }
+    let proofs: std::collections::BTreeMap<Digest, &[u8]> = ready
+        .digests()
+        .copied()
+        .zip(complaints.iter().map(Vec::as_slice))
+        .collect();
+    ready
+        .check_complaints(
+            params,
+            ek,
+            &parsed,
+            |d| proofs.get(d).copied(),
+            app.config.complaint_verifier.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+}
+
 struct Worker {
     app: AppState,
     eid: ElectionId,
@@ -172,6 +218,9 @@ impl Worker {
         }
         if e.params.verified() && app.config.tally_verifier.is_none() {
             tracing::error!(election = %hex32(&eid), "verified election, but this hub has no tally verifier: no partial sum will be accepted");
+        }
+        if e.params.verified() && app.config.complaint_verifier.is_none() {
+            tracing::error!(election = %hex32(&eid), "verified election, but this hub has no complaint verifier: no Ready with a complaint will be accepted");
         }
         Ok(Some(Worker {
             params_digest: e.params.digest(),
@@ -305,6 +354,15 @@ impl Worker {
                 reply,
             } => {
                 let r = self.on_proven_partial(from, partial, proof).await?;
+                let _ = reply.send(r);
+            }
+            ElectionCmd::Ready {
+                from,
+                ready,
+                complaints,
+                reply,
+            } => {
+                let r = self.on_ready(from, ready, complaints).await?;
                 let _ = reply.send(r);
             }
             ElectionCmd::WardenConnected { id } => self.on_connected(id).await?,
@@ -695,6 +753,12 @@ impl Worker {
                 "signer is not committee[index-1]",
             ));
         }
+        if self.params.verified() {
+            return Ok(werr(
+                ErrorCode::BadRequest,
+                "a verified election excludes only with Ready messages and complaints",
+            ));
+        }
         let (params, app) = (self.params.clone(), self.app.clone());
         let checked = tokio::task::spawn_blocking(move || {
             r.verify(&params, &app.registry.trusted).map(|_| r)
@@ -733,19 +797,119 @@ impl Worker {
         Ok(HubToWarden::Ok)
     }
 
+    /// A verified election's Ready: signed by its committee member over the stored manifest,
+    /// listing final packages only, with a valid complaint for each (README "Verified tally").
+    /// A Ready that fails any check is refused and the freeze is built from the others.
+    async fn on_ready(
+        &mut self,
+        from: WardenId,
+        ready: Ready,
+        complaints: Vec<Vec<u8>>,
+    ) -> Result<HubToWarden, Stop> {
+        if !matches!(self.state, ElectionState::Closing | ElectionState::Tallying) {
+            return Ok(werr(
+                ErrorCode::InvalidState,
+                format!("election is {:?}", self.state),
+            ));
+        }
+        if self.params.member(ready.index) != Some(&from) {
+            return Ok(werr(
+                ErrorCode::Unauthorized,
+                "signer is not committee[index-1]",
+            ));
+        }
+        if !self.params.verified() {
+            return Ok(werr(ErrorCode::BadRequest, "not a verified election"));
+        }
+        if complaints.len() != ready.unopenable.len() {
+            return Ok(werr(
+                ErrorCode::BadRequest,
+                "one complaint per listed package",
+            ));
+        }
+        let (eid, index) = (self.eid, ready.index);
+        let listed: Vec<_> = ready.digests().copied().collect();
+        let loaded = self
+            .app
+            .db
+            .read(move |c| {
+                let manifest = store::stored_manifest(c, &eid)?.ok_or(HubStoreError::NotFound)?;
+                let log = store::logged_packages(c, &eid)?;
+                let ek = store::keys(c, &eid)?
+                    .into_iter()
+                    .find(|k| k.index == index)
+                    .map(|k| k.ek);
+                let mut packages = Vec::with_capacity(listed.len());
+                for d in &listed {
+                    packages.push((*d, store::package_by_digest(c, &eid, d)?));
+                }
+                Ok((manifest, log, ek, packages))
+            })
+            .await;
+        let (manifest, log, ek, packages) = match loaded {
+            Ok((m, l, Some(ek), p)) => (m, l, ek, p),
+            Ok(_) => return Ok(werr(ErrorCode::Internal, "no key stored for this index")),
+            Err(e) => {
+                self.db_failed("load Ready inputs", &e)?;
+                return Ok(werr(ErrorCode::Internal, e.to_string()));
+            }
+        };
+        let (params, app) = (self.params.clone(), self.app.clone());
+        let checked = tokio::task::spawn_blocking(move || {
+            let r = check_ready(
+                &params,
+                &app,
+                &ready,
+                &complaints,
+                &manifest,
+                &log,
+                &ek,
+                packages,
+            );
+            (ready, complaints, r)
+        })
+        .await;
+        let (ready, complaints) = match checked {
+            Ok((r, c, Ok(()))) => (r, c),
+            Ok((_, _, Err(why))) => {
+                tracing::warn!(election = %self.eid_hex(), index, %why, "Ready refused");
+                return Ok(werr(ErrorCode::BadRequest, format!("Ready refused: {why}")));
+            }
+            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
+        };
+        let now = now_ms();
+        let count = match self
+            .app
+            .db
+            .write(move |c| store::insert_ready(c, &ready, &complaints, now))
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                self.db_failed("store Ready", &e)?;
+                return Ok(werr(ErrorCode::Internal, e.to_string()));
+            }
+        };
+        if self.state == ElectionState::Closing && count >= u32::from(self.params.nu) {
+            self.do_freeze().await?;
+        }
+        Ok(HubToWarden::Ok)
+    }
+
     /// `Closing -> Tallying`: freeze `X`, push the stored `ExclusionSet`, or in a verified
     /// election store the counted-set digest and push the freeze request instead.
     async fn do_freeze(&mut self) -> Step {
         let (eid, now) = (self.eid, now_ms());
-        let min_reports = self.params.exclusion_min_reports();
         let verified = self.params.verified();
         let r = self
             .app
             .db
             .write(move |c| {
-                store::freeze_exclusion_set(c, &eid, now, min_reports)?;
                 if verified {
+                    store::freeze_readys(c, &eid, now)?;
                     store::ensure_freeze(c, &eid)?;
+                } else {
+                    store::freeze_exclusion_set(c, &eid, now)?;
                 }
                 store::stored_exclusion_set(c, &eid)?.ok_or(HubStoreError::NotFound)
             })
@@ -905,8 +1069,7 @@ impl Worker {
 
     // ------------------------------------------------------------ verified tally
 
-    /// Pushes the stored freeze request to `member`, unless it would exceed the message limit
-    /// (then no certificate can form and the election fails at `tally_deadline`).
+    /// Pushes the stored freeze request to `member` (in chunks if large).
     async fn push_freeze_request(&self, member: &WardenId) -> Step {
         let eid = self.eid;
         let req = match self
@@ -940,15 +1103,10 @@ impl Worker {
             }
             None => req,
         };
-        let Some(push) = EncodedPush::new(&HubToWarden::FreezeRequest { request: req }) else {
-            return Ok(());
-        };
-        if push.byte_len() > MAX_BODY_BYTES {
-            tracing::error!(election = %self.eid_hex(), bytes = push.byte_len(),
-                "freeze request over the message limit; no freeze certificate can form");
-            return Ok(());
+        // `None` only over MAX_TRANSFER_BYTES (logged there): no certificate can form.
+        if let Some(push) = EncodedPush::new(&HubToWarden::FreezeRequest { request: req }) {
+            self.app.sessions.push_encoded(member, &push);
         }
-        self.app.sessions.push_encoded(member, &push);
         Ok(())
     }
 
@@ -998,7 +1156,7 @@ impl Worker {
             Ok(Err(e)) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
-        let (eid, nu) = (self.eid, usize::from(self.params.nu));
+        let (eid, quorum) = (self.eid, self.params.freeze_quorum());
         let res = self
             .app
             .db
@@ -1013,7 +1171,7 @@ impl Worker {
                 }
                 store::insert_freeze_ack(&tx, &ack)?;
                 let acks = store::freeze_acks(&tx, &eid)?;
-                if acks.len() < nu || store::freeze_certificate(&tx, &eid)?.is_some() {
+                if acks.len() < quorum || store::freeze_certificate(&tx, &eid)?.is_some() {
                     tx.commit()?;
                     return Ok(Ok(None));
                 }
@@ -1215,14 +1373,26 @@ impl Worker {
         if self.state == ElectionState::Closing
             && now >= closing_at.saturating_add(ms(t.report_timeout))
         {
-            let eid = self.eid;
+            let (eid, verified) = (self.eid, self.params.verified());
+            // Verified: a freeze quorum of checked Ready messages; otherwise theta reports.
+            let need = if verified {
+                u32::try_from(self.params.freeze_quorum()).unwrap_or(u32::MAX)
+            } else {
+                u32::from(self.params.theta)
+            };
             match self
                 .app
                 .db
-                .read(move |c| store::report_count(c, &eid))
+                .read(move |c| {
+                    if verified {
+                        store::ready_count(c, &eid)
+                    } else {
+                        store::report_count(c, &eid)
+                    }
+                })
                 .await
             {
-                Ok(n) if n >= u32::from(self.params.theta) => self.do_freeze().await?,
+                Ok(n) if n >= need => self.do_freeze().await?,
                 Ok(_) => {}
                 Err(e) => self.db_failed("report count", &e)?,
             }
@@ -1240,6 +1410,23 @@ impl Worker {
 
     async fn maybe_finish(&mut self, now: i64) -> Step {
         let eid = self.eid;
+        if self.params.verified() {
+            match self
+                .app
+                .db
+                .read(move |c| {
+                    let cert = store::freeze_certificate(c, &eid)?;
+                    Ok(cert.is_some_and(|c| {
+                        c.freeze.counted_set_digest == counted_set_digest(&eid, &[])
+                    }))
+                })
+                .await
+            {
+                Ok(true) => return self.finish_empty().await,
+                Ok(false) => {}
+                Err(e) => return self.db_failed("load freeze certificate", &e),
+            }
+        }
         let partials = match self.app.db.read(move |c| store::partials(c, &eid)).await {
             Ok(p) => p,
             Err(e) => return self.db_failed("load partials", &e),
@@ -1288,6 +1475,33 @@ impl Worker {
                 }
             }
             Err(reason) => self.fail(reason).await,
+        }
+    }
+
+    /// A verified election whose certified counted set is empty: a zero tally, no partial and
+    /// no tally proof needed.
+    async fn finish_empty(&mut self) -> Step {
+        let eid = self.eid;
+        let result = ElectionResult {
+            election_id: eid,
+            tally: vec![0; usize::from(self.params.num_fields)],
+            consistency: Consistency::Consistent,
+        };
+        match self
+            .app
+            .db
+            .write(move |c| store::finish(c, &eid, &result))
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(election = %self.eid_hex(), "Finished: empty counted set");
+                self.state = ElectionState::Finished;
+                self.push_committee(&HubToWarden::Finished {
+                    election_id: self.eid,
+                });
+                Ok(())
+            }
+            Err(e) => self.db_failed("finish", &e),
         }
     }
 

@@ -22,10 +22,12 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 use wardens_protocol::session::verify_session;
+use wardens_protocol::transfer::{Reassembler, chunks, finish, needs_chunks, transfer_digest};
 use wardens_protocol::wire::{
-    ErrorCode, Frame, HubToWarden, MAX_BODY_BYTES, WardenToHub, decode, encode, hex32,
+    ErrorCode, Frame, HubToWarden, MAX_TRANSFER_BYTES, MAX_WS_MESSAGE_BYTES, WardenToHub, decode,
+    encode, hex32,
 };
-use wardens_protocol::{ElectionId, WardenId};
+use wardens_protocol::{Digest, ElectionId, WardenId};
 
 use crate::AppState;
 use crate::worker::ElectionCmd;
@@ -52,13 +54,25 @@ pub const SESSION_QUEUE: usize = 64;
 pub struct EncodedPush {
     election: Option<ElectionId>,
     msg: Bytes,
+    /// Transfer digest of a message sent in chunks.
+    digest: Option<Digest>,
 }
 
 impl EncodedPush {
+    /// `None` if the message does not encode or exceeds `MAX_TRANSFER_BYTES` (logged).
     pub fn new(msg: &HubToWarden) -> Option<EncodedPush> {
+        let bytes = encode(msg).ok()?;
+        if bytes.len() > MAX_TRANSFER_BYTES {
+            tracing::error!(
+                bytes = bytes.len(),
+                "push over MAX_TRANSFER_BYTES; not sent"
+            );
+            return None;
+        }
         Some(EncodedPush {
             election: push_election(msg),
-            msg: Bytes::from(encode(msg).ok()?),
+            digest: needs_chunks(&bytes).then(|| transfer_digest(&bytes)),
+            msg: Bytes::from(bytes),
         })
     }
 
@@ -68,10 +82,25 @@ impl EncodedPush {
     }
 }
 
-/// One queued frame; the session writes `varint(id) || msg`.
+/// One queued push; the session writes `varint(id) || msg`, or its chunks.
 struct Outbound {
     id: u64,
     msg: Bytes,
+    digest: Option<Digest>,
+}
+
+/// The WebSocket messages of one queued push: the frame itself, or one frame per chunk.
+fn wire_frames(out: &Outbound) -> Box<dyn Iterator<Item = Vec<u8>> + Send + '_> {
+    match out.digest {
+        None => Box::new(frame_bytes(out.id, &out.msg).into_iter()),
+        Some(digest) => Box::new(chunks(&out.msg, digest).filter_map(|c| {
+            encode(&Frame {
+                id: out.id,
+                msg: HubToWarden::Chunk(c),
+            })
+            .ok()
+        })),
+    }
 }
 
 /// The bytes of `Frame { id, msg }` from an already encoded `msg`.
@@ -111,7 +140,8 @@ fn push_election(msg: &HubToWarden) -> Option<ElectionId> {
         HubToWarden::Challenge { .. }
         | HubToWarden::SessionAccepted { .. }
         | HubToWarden::Ok
-        | HubToWarden::Error { .. } => None,
+        | HubToWarden::Error { .. }
+        | HubToWarden::Chunk(_) => None,
     }
 }
 
@@ -143,6 +173,7 @@ impl Sessions {
         let out = Outbound {
             id: frame_id,
             msg: push.msg.clone(),
+            digest: push.digest,
         };
         match e.tx.try_send(out) {
             Ok(()) => {
@@ -173,6 +204,7 @@ impl Sessions {
         tx.try_send(Outbound {
             id: 0,
             msg: Bytes::from(accepted),
+            digest: None,
         })
         .ok()?;
         let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
@@ -207,8 +239,8 @@ impl Sessions {
 
 /// `GET /v1/wardens/session`.
 pub async fn ws_handler(ws: WebSocketUpgrade, State(app): State<AppState>) -> Response {
-    ws.max_message_size(MAX_BODY_BYTES + (1 << 20))
-        .max_frame_size(MAX_BODY_BYTES + (1 << 20))
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| handle_socket(socket, app))
 }
 
@@ -287,6 +319,7 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
     app.notify_connected(&warden);
 
     let mut pending: JoinSet<(u64, HubToWarden)> = JoinSet::new();
+    let mut reassembler = Reassembler::default();
     loop {
         tokio::select! {
             biased;
@@ -295,9 +328,10 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                 // already in a crashed process's socket buffer would), then the socket closes.
                 let flush = async {
                     while let Ok(out) = rx.try_recv() {
-                        let Some(bytes) = frame_bytes(out.id, &out.msg) else { continue };
-                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
-                            break;
+                        for bytes in wire_frames(&out) {
+                            if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                                return;
+                            }
                         }
                     }
                 };
@@ -307,8 +341,14 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
             _ = kick.notified() => break,
             out = rx.recv() => match out {
                 Some(out) => {
-                    let Some(bytes) = frame_bytes(out.id, &out.msg) else { continue };
-                    if !send_or_kicked(&mut sink, &kick, Message::Binary(bytes.into())).await {
+                    let mut sent = true;
+                    for bytes in wire_frames(&out) {
+                        if !send_or_kicked(&mut sink, &kick, Message::Binary(bytes.into())).await {
+                            sent = false;
+                            break;
+                        }
+                    }
+                    if !sent {
                         break;
                     }
                 }
@@ -327,6 +367,31 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                     else {
                         tracing::warn!(warden = %hex32(&warden), "undecodable frame; closing");
                         break;
+                    };
+                    let frame = match frame {
+                        Frame { id, msg: WardenToHub::Chunk(c) } => match reassembler.push(id, c) {
+                            Ok(None) => continue,
+                            Ok(Some((whole, digest))) => {
+                                let msg = tokio::task::spawn_blocking(move || {
+                                    finish::<WardenToHub>(&whole, &digest)
+                                })
+                                .await;
+                                match msg {
+                                    Ok(Ok(msg)) if !matches!(msg, WardenToHub::Chunk(_)) => {
+                                        Frame { id, msg }
+                                    }
+                                    _ => {
+                                        tracing::warn!(warden = %hex32(&warden), "bad chunked message; closing");
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(warden = %hex32(&warden), error = %e, "bad chunk; closing");
+                                break;
+                            }
+                        },
+                        f => f,
                     };
                     on_frame(&app, &warden, conn_id, frame, &mut pending);
                 }
@@ -405,7 +470,20 @@ fn on_frame(
                 }),
             )
         }
-        WardenToHub::Ok | WardenToHub::Error { .. } => return,
+        WardenToHub::Ready { ready, complaints } => {
+            let from = *from;
+            (
+                ready.election_id,
+                Box::new(move |reply| ElectionCmd::Ready {
+                    from,
+                    ready,
+                    complaints,
+                    reply,
+                }),
+            )
+        }
+        // Reassembled before this point.
+        WardenToHub::Ok | WardenToHub::Error { .. } | WardenToHub::Chunk(_) => return,
         WardenToHub::SessionAuth { .. }
         | WardenToHub::ElectionKey(_)
         | WardenToHub::CustodyAck(_) => {
@@ -538,7 +616,19 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
                 },
             );
         }
-        WardenToHub::Ok => {}
+        WardenToHub::Ready { ready, complaints } => {
+            let (reply, _) = oneshot::channel();
+            route(
+                &ready.election_id.clone(),
+                ElectionCmd::Ready {
+                    from,
+                    ready,
+                    complaints,
+                    reply,
+                },
+            );
+        }
+        WardenToHub::Ok | WardenToHub::Chunk(_) => {}
         WardenToHub::Error { code, detail } => match code {
             ErrorCode::ConflictingTallyInput => tracing::error!(
                 warden = %hex32(&from), election = %hex32(&push_eid), ?code, %detail,

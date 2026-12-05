@@ -23,8 +23,8 @@ pub struct HubHooks {
 /// A dishonest hub's freeze in a verified election (test-only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreezeAttack {
-    /// Committee index 1 gets a freeze built without the report of index 2; the others get the
-    /// stored one.
+    /// The lower half of the committee gets a freeze built without the Ready of the highest
+    /// index, the upper half one without the Ready of index 1.
     Split,
     /// Every warden gets the stored `X` with a counted set that, for a voter whose last
     /// package is excluded, counts the voter's last package outside `X` instead.
@@ -44,18 +44,17 @@ pub(crate) fn attack_freeze(
     use wardens_protocol::tally::{ExclusionSet, select_counted};
     let eid = params.election_id;
     match attack {
-        FreezeAttack::Split if index == 1 => {
-            req.reports.retain(|r| r.index != 2);
-            req.set = ExclusionSet::from_reports_min(
+        FreezeAttack::Split => {
+            let drop = if index <= params.nu / 2 { params.nu } else { 1 };
+            req.readys.retain(|r| r.index != drop);
+            req.set = ExclusionSet::from_digests(
                 eid,
                 req.manifest.manifest_head,
-                &req.reports,
-                params.exclusion_min_reports(),
+                req.readys.iter().flat_map(|r| r.digests().copied()),
             );
             let counted = select_counted(log, &req.set.as_set());
             req.counted_set_digest = counted_set_digest(&eid, &counted);
         }
-        FreezeAttack::Split => {}
         FreezeAttack::Resurrect => {
             let x = req.set.as_set();
             let mut last = BTreeMap::new();

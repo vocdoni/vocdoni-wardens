@@ -12,6 +12,9 @@
 
 pub mod batch;
 pub mod ceremony;
+pub mod complaint;
+#[cfg(feature = "test-complaints")]
+pub mod complaint_testing;
 pub mod encoding;
 pub mod error;
 pub mod freeze;
@@ -22,6 +25,7 @@ pub mod state;
 pub mod tags;
 pub mod tally;
 pub mod tally_proof;
+pub mod transfer;
 pub mod validator;
 pub mod wire;
 

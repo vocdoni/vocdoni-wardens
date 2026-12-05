@@ -15,11 +15,11 @@ use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
     self, ApiError, BUSY_RETRY_AFTER_SECS, BatchPackagesResponse, BatchResponse, CensusResponse,
-    CloseElection, CloseResponse, CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode,
-    ExclusionsResponse, FreezeResponse, HubToWarden, LogResponse, MAX_BODY_BYTES,
-    MAX_VERIFIED_BATCH_BYTES, ManifestResponse, RETRY_AFTER_SECS, ResultResponse, SubmitBatch,
-    TallyProofResponse, WardenInfo, WardensResponse, parse_hex32, peek_envelope_count, routes,
-    verified_batch_bytes,
+    CloseElection, CloseResponse, ComplaintResponse, CreateElection, CreateElectionResponse,
+    ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, HubToWarden, LogResponse,
+    MAX_BODY_BYTES, MAX_VERIFIED_BATCH_BYTES, ManifestResponse, RETRY_AFTER_SECS, ResultResponse,
+    SubmitBatch, TallyProofResponse, WardenInfo, WardensResponse, parse_hex32, peek_envelope_count,
+    routes, verified_batch_bytes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
@@ -42,6 +42,7 @@ pub fn router(app: AppState) -> Router {
         .route(routes::RESULT, get(get_result))
         .route(routes::FREEZE, get(get_freeze))
         .route(routes::TALLY_PROOF, get(get_tally_proof))
+        .route(routes::COMPLAINT, get(get_complaint))
         .route(routes::WARDENS, get(get_wardens))
         .route(routes::SESSION, get(sessions::ws_handler))
         .layer(DefaultBodyLimit::disable())
@@ -168,14 +169,21 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
             "verified election, but this hub has no tally verifier",
         ));
     }
-    // README "Privacy": with a colluding hub, nu - theta + 1 wardens can exclude all but one
-    // ballot, so the privacy bound drops below theta.
-    let (nu, theta) = (req.params.nu, req.params.theta);
-    if req.params.verified() && nu.saturating_sub(theta) + 1 < theta {
+    if req.params.verified() && app.config.complaint_verifier.is_none() {
+        return Err(err(
+            ErrorCode::InvalidParams,
+            "verified election, but this hub has no complaint verifier",
+        ));
+    }
+    // README "Trust model": the freeze quorum leaves nu - r wardens that may be silent, which
+    // covers theta - 1 silent (Byzantine) wardens only from nu = 3(theta - 1) + 1 on.
+    let (nu, theta) = (u32::from(req.params.nu), u32::from(req.params.theta));
+    if req.params.verified() && nu < 3 * theta.saturating_sub(1) + 1 {
         tracing::warn!(
             nu,
             theta,
-            "verified election with nu - theta + 1 < theta: the privacy bound is nu - theta + 1 colluding wardens, not theta"
+            quorum = req.params.freeze_quorum(),
+            "verified election with nu < 3(theta - 1) + 1: theta - 1 silent wardens can stall the tally"
         );
     }
     let (req, sig_ok) = blocking(move || {
@@ -596,6 +604,28 @@ async fn get_tally_proof(
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "no accepted partial with a proof"))?;
     ok(&TallyProofResponse { index, proof })
+}
+
+async fn get_complaint(
+    State(app): State<AppState>,
+    Path((id, index, digest)): Path<(String, String, String)>,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let index: u8 = index
+        .parse()
+        .map_err(|_| err(ErrorCode::BadRequest, "index must be a u8"))?;
+    let digest = parse_hex32(&digest)
+        .map_err(|_| err(ErrorCode::BadRequest, "digest must be 64 hex digits"))?;
+    let proof = app
+        .db
+        .read(move |c| store::complaint(c, &eid, index, &digest))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "no stored complaint"))?;
+    ok(&ComplaintResponse {
+        index,
+        digest,
+        proof,
+    })
 }
 
 /// Informational only (never a trust anchor); ascending `WardenId` order.

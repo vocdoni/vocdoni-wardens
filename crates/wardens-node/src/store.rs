@@ -86,10 +86,10 @@ CREATE TABLE IF NOT EXISTS tally_exclusion (
     excluded         BLOB NOT NULL                -- postcard Vec<Digest>
 ) STRICT;
 
--- The warden's own exclusion report, re-sent unchanged on request.
+-- The warden's own exclusion report (verified elections: its Ready), re-sent unchanged.
 CREATE TABLE IF NOT EXISTS exclusion_report (
     election_id BLOB PRIMARY KEY,
-    message     BLOB NOT NULL                     -- postcard WardenToHub::ExclusionReport
+    message     BLOB NOT NULL                     -- postcard WardenToHub::ExclusionReport or ::Ready
 ) STRICT;
 
 -- D7.8 publication: exactly one signed PartialResult or Abstain per election.
@@ -1171,6 +1171,24 @@ pub fn package_bytes(
             "SELECT bytes FROM package_blobs WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
         )?
         .query_row(params![eid.as_slice(), batch_no, position], |r| r.get(0))
+        .optional()?)
+}
+
+/// The bytes of the committed package with this digest.
+pub fn committed_package_by_digest(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT pb.bytes FROM packages p
+             JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+             JOIN package_blobs pb ON pb.election_id = p.election_id
+                AND pb.batch_no = p.batch_no AND pb.position = p.position
+             WHERE p.election_id = ?1 AND p.pkg_digest = ?2 AND b.committed = 1",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
         .optional()?)
 }
 

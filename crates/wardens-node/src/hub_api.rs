@@ -2,11 +2,13 @@
 use std::future::Future;
 use std::time::Duration;
 
+use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
-    ApiError, BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse,
-    LogResponse, MAX_BODY_BYTES, ManifestResponse, decode, routes,
+    ApiError, BatchResponse, ComplaintResponse, ElectionInfo, ErrorCode, ExclusionsResponse,
+    FreezeResponse, LogResponse, MAX_BODY_BYTES, MAX_TRANSFER_BYTES, ManifestResponse, decode,
+    routes,
 };
 
 use crate::error::NodeError;
@@ -36,6 +38,13 @@ pub trait HubApi: Send + Sync {
         &self,
         id: &ElectionId,
     ) -> impl Future<Output = Result<FreezeResponse, NodeError>> + Send;
+    /// Verified elections: the complaint proof warden `index` listed for package `digest`.
+    fn complaint(
+        &self,
+        id: &ElectionId,
+        index: u8,
+        digest: &Digest,
+    ) -> impl Future<Output = Result<Vec<u8>, NodeError>> + Send;
 }
 
 /// Largest accepted `GET /log` response. The log carries every custody certificate (about
@@ -134,6 +143,23 @@ impl HubApi for HttpHubApi {
     }
 
     async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, NodeError> {
-        Ok(decode(&self.get(&routes::freeze(id)).await?)?)
+        Ok(decode(
+            &self
+                .get_limited(&routes::freeze(id), MAX_TRANSFER_BYTES)
+                .await?,
+        )?)
+    }
+
+    async fn complaint(
+        &self,
+        id: &ElectionId,
+        index: u8,
+        digest: &Digest,
+    ) -> Result<Vec<u8>, NodeError> {
+        let r: ComplaintResponse = decode(&self.get(&routes::complaint(id, index, digest)).await?)?;
+        if (r.index, r.digest) != (index, *digest) {
+            return Err(NodeError::Verify("hub served another complaint".into()));
+        }
+        Ok(r.proof)
     }
 }

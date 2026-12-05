@@ -64,6 +64,8 @@ pub enum VerifyError {
     NotVerifiedElection,
     #[error("no freeze certificate published")]
     MissingFreezeCertificate,
+    #[error("no freeze request published")]
+    MissingFreezeRequest,
     #[error("freeze certificate does not match the manifest, exclusion set or counted set")]
     FreezeMismatch,
     #[error("batch {0}: packages do not match K or D_b of the log")]
@@ -89,6 +91,7 @@ pub enum VerifyError {
 pub enum NotCounted {
     #[error("a later package of the same voter replaced it")]
     Superseded,
+    /// In a verified election: a warden proved it unopenable with a valid complaint.
     #[error("it is in the exclusion set")]
     Excluded,
 }

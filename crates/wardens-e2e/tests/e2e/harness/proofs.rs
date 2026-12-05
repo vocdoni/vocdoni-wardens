@@ -60,6 +60,25 @@ impl BallotValidator for DigestProofValidator {
     }
 }
 
+/// Accepts a proof that starts with [`test_proof`] of the package: lets a test pad proofs.
+pub struct PrefixProofValidator;
+
+impl BallotValidator for PrefixProofValidator {
+    fn check(
+        &self,
+        _params: &ElectionParams,
+        package: &Package,
+        proof: Option<&[u8]>,
+    ) -> Result<(), ValidityError> {
+        match proof {
+            Some(p) if p.starts_with(&test_proof(&canonical(package))) => Ok(()),
+            _ => Err(ValidityError::Invalid(
+                "proof is not for this package".into(),
+            )),
+        }
+    }
+}
+
 /// A careless hub's validator: every ballot passes, with or without a proof.
 pub struct AcceptAllValidator;
 
@@ -137,6 +156,57 @@ impl TallyVerifier for WitnessTallyVerifier {
             return bad("sum does not match the entries");
         }
         Ok(())
+    }
+}
+
+const PADDED: &[u8; 8] = b"PADDING!";
+
+/// The witness proof padded to `.0` bytes, followed by its length and a marker.
+pub struct PaddedTallyProver(pub usize);
+
+impl TallyProver for PaddedTallyProver {
+    fn prove(
+        &self,
+        params: &ElectionParams,
+        index: u8,
+        counted_set_digest: &Digest,
+        entries: &[TallyEntry],
+        keys: &[SharedKey],
+        sums: &[Fp],
+    ) -> Result<Vec<u8>, TallyProofError> {
+        let mut p =
+            WitnessTallyProver.prove(params, index, counted_set_digest, entries, keys, sums)?;
+        let n = p.len() as u64;
+        p.resize(self.0, 0xAB);
+        p.extend_from_slice(&n.to_le_bytes());
+        p.extend_from_slice(PADDED);
+        Ok(p)
+    }
+}
+
+/// [`WitnessTallyVerifier`] that strips the padding of [`PaddedTallyProver`] first.
+pub struct PaddedTallyVerifier;
+
+impl TallyVerifier for PaddedTallyVerifier {
+    fn verify(
+        &self,
+        params: &ElectionParams,
+        index: u8,
+        counted_set_digest: &Digest,
+        entries: &[TallyEntry],
+        sums: &[Fp],
+        proof: &[u8],
+    ) -> Result<(), TallyProofError> {
+        let inner = match proof.strip_suffix(PADDED.as_slice()) {
+            Some(rest) => {
+                let (body, len) = rest.split_at(rest.len().saturating_sub(8));
+                let n = u64::from_le_bytes(len.try_into().unwrap_or([0xFF; 8]));
+                body.get(..n as usize)
+                    .ok_or(TallyProofError::Invalid("bad padding".into()))?
+            }
+            None => proof,
+        };
+        WitnessTallyVerifier.verify(params, index, counted_set_digest, entries, sums, inner)
     }
 }
 

@@ -48,7 +48,7 @@ fn hub_manifest_and_exclusion_set_are_stored_once() {
         sig: vec![],
     };
     hub_store::insert_report(&conn, &report, 12).unwrap();
-    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 13, 1).unwrap();
+    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 13).unwrap();
     assert_eq!(set.excluded, vec![[5u8; 32]]);
     let late = ExclusionReport {
         index: 2,
@@ -59,7 +59,7 @@ fn hub_manifest_and_exclusion_set_are_stored_once() {
     drop(conn);
     let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
     assert_eq!(
-        hub_store::freeze_exclusion_set(&mut conn, &eid, 15, 1).unwrap(),
+        hub_store::freeze_exclusion_set(&mut conn, &eid, 15).unwrap(),
         set
     );
     let frozen: Vec<(u8, i64)> = conn
@@ -105,7 +105,7 @@ fn manifest_insert_is_rejected_by_trigger_on_update() {
     );
     assert!(conn.execute("DELETE FROM manifests", []).is_err());
     assert_eq!(hub_store::stored_manifest(&conn, &eid).unwrap(), Some(m));
-    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 2, 1).unwrap();
+    let set = hub_store::freeze_exclusion_set(&mut conn, &eid, 2).unwrap();
     assert!(
         conn.execute("UPDATE exclusion_sets SET bytes = x'00'", [])
             .is_err()
@@ -438,4 +438,70 @@ fn hub_schema_v3_gets_the_write_once_triggers() {
         )
         .unwrap();
     assert_eq!(triggers, 8);
+}
+
+#[test]
+fn readys_freeze_to_their_union_and_are_written_once() {
+    use wardens_protocol::complaint::{Ready, ReadyEntry};
+    let dir = tmpdir("readys");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [9u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    hub_store::close_and_store_manifest(&mut conn, &eid, 1).unwrap();
+    // The store keeps what the worker checked; it does not check signatures itself.
+    let ready = |index: u8, listed: &[u8]| Ready {
+        election_id: eid,
+        index,
+        batch_count: 0,
+        manifest_head: [4; 32],
+        unopenable: listed
+            .iter()
+            .map(|d| ReadyEntry {
+                digest: [*d; 32],
+                proof_digest: [0; 32],
+            })
+            .collect(),
+        sig: vec![],
+    };
+    let first = ready(1, &[5, 6]);
+    assert_eq!(
+        hub_store::insert_ready(&mut conn, &first, &[vec![1], vec![2]], 2).unwrap(),
+        1
+    );
+    // A second Ready of the same warden is ignored, with its proofs.
+    assert_eq!(
+        hub_store::insert_ready(&mut conn, &ready(1, &[7]), &[vec![3]], 3).unwrap(),
+        1
+    );
+    assert_eq!(
+        hub_store::insert_ready(&mut conn, &ready(2, &[6, 8]), &[vec![4], vec![5]], 4).unwrap(),
+        2
+    );
+    assert_eq!(
+        hub_store::complaint(&conn, &eid, 1, &[6; 32]).unwrap(),
+        Some(vec![2])
+    );
+    assert_eq!(
+        hub_store::complaint(&conn, &eid, 1, &[7; 32]).unwrap(),
+        None
+    );
+    let set = hub_store::freeze_readys(&mut conn, &eid, 5).unwrap();
+    assert_eq!(set.excluded, vec![[5; 32], [6; 32], [8; 32]]);
+    // A late Ready is stored but never changes the frozen set.
+    hub_store::insert_ready(&mut conn, &ready(3, &[9]), &[vec![6]], 6).unwrap();
+    assert_eq!(hub_store::freeze_readys(&mut conn, &eid, 7).unwrap(), set);
+    let frozen: Vec<u8> = hub_store::readys(&conn, &eid, true)
+        .unwrap()
+        .iter()
+        .map(|r| r.index)
+        .collect();
+    assert_eq!(frozen, vec![1, 2]);
+    assert!(conn.execute("UPDATE readys SET ready = x'00'", []).is_err());
+    assert!(conn.execute("UPDATE readys SET frozen = 0", []).is_err());
+    assert!(conn.execute("DELETE FROM readys", []).is_err());
+    assert!(
+        conn.execute("UPDATE complaints SET proof = x'00'", [])
+            .is_err()
+    );
+    assert!(conn.execute("DELETE FROM complaints", []).is_err());
 }

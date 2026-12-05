@@ -1,27 +1,31 @@
 //! D7.2 exclusion report, D7.5 sit-out rule and partial sums, D7.8 publish-once, and the
-//! verified-mode freeze ack and proven partial (README "Verified tally").
+//! verified-mode Ready with its complaints, freeze ack and proven partial (README "Verified
+//! tally").
 //!
 //! [`publish`] holds the crate's single call of `store::publish_once`: the signed output is
 //! committed before the caller gets the bytes, and the stored bytes are what is sent, unchanged,
 //! on every later request, reconnect or restart.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
 use wardens_crypto::{Digest, Fp, KemDecapsKey, SharedKey, os_rng};
 use wardens_protocol::ElectionId;
+use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest, complaint_inputs};
 use wardens_protocol::freeze::{
-    Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
+    Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::{open_share_keyed, parse_package};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
-    accumulate, select_counted,
+    accumulate, final_digests, select_counted,
 };
 use wardens_protocol::tally_proof::{TallyEntry, TallyProver};
 use wardens_protocol::wire::{
-    ErrorCode, MAX_TALLY_PROOF_BYTES, WardenToHub, decode, encode, hex32,
+    ErrorCode, MAX_COMPLAINT_PROOF_BYTES, MAX_TALLY_PROOF_BYTES, MAX_TRANSFER_BYTES, WardenToHub,
+    decode, encode, hex32,
 };
 use zeroize::Zeroizing;
 
@@ -216,6 +220,78 @@ fn tally_and_publish(
     Ok(bytes)
 }
 
+/// The encoded Ready of a verified election (spec C2): every final package of the manifest log
+/// this warden cannot open, each with a complaint proved here. Superseded packages are never
+/// listed. Runs on the blocking pool; proving may take minutes per package.
+fn ready_message(
+    core: &Core,
+    row: &ElectionRow,
+    manifest: &FinalManifest,
+) -> Result<Vec<u8>, NodeError> {
+    let (eid, params, index) = (&row.election_id, &row.params, row.my_index);
+    let log = core.with_db(|c| store::logged_packages(c, eid))?;
+    let packages: Vec<LoggedPackage> = log.iter().map(|(p, _)| *p).collect();
+    let finals = final_digests(&packages);
+    #[allow(unused_mut)]
+    let mut unopenable: BTreeMap<Digest, LoggedPackage> = log
+        .iter()
+        .filter(|(p, s)| finals.contains(&p.digest) && *s == Some(Status::BadTransport))
+        .map(|(p, _)| (p.digest, *p))
+        .collect();
+    #[cfg(feature = "test-hooks")]
+    if core.hooks.list_openable
+        && let Some((p, _)) = log.iter().find(|(p, _)| finals.contains(&p.digest))
+    {
+        unopenable.insert(p.digest, *p);
+    }
+    let mut entries = Vec::with_capacity(unopenable.len());
+    let mut complaints = Vec::with_capacity(unopenable.len());
+    if !unopenable.is_empty() {
+        let prover = core.complaint_prover.clone().ok_or_else(|| {
+            NodeError::refused(
+                ErrorCode::InvalidState,
+                "no complaint prover configured; no Ready",
+            )
+        })?;
+        let seed = core
+            .load_seed(row)?
+            .ok_or_else(|| NodeError::refused(ErrorCode::InvalidState, "seed already destroyed"))?;
+        let ek = decode::<WardenElectionKey>(&row.election_key)?.ek;
+        let corrupt = || NodeError::Store(StoreError::Corrupt("unopenable package"));
+        // In digest order, the order `Ready::create` sorts the list into.
+        for p in unopenable.values() {
+            let bytes = core
+                .with_db(|c| store::package_bytes(c, eid, p.batch_no, p.position))?
+                .ok_or_else(corrupt)?;
+            let pkg = parse_package(params, &bytes).map_err(|_| corrupt())?;
+            let (ct, ctx, h) = complaint_inputs(index, &pkg).ok_or_else(corrupt)?;
+            let proof = prover
+                .prove(params, index, &seed, &ek, ct, &ctx, h)
+                .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))?;
+            if proof.len() > MAX_COMPLAINT_PROOF_BYTES {
+                return Err(NodeError::refused(
+                    ErrorCode::Internal,
+                    "complaint proof over MAX_COMPLAINT_PROOF_BYTES; no Ready",
+                ));
+            }
+            entries.push(ReadyEntry {
+                digest: p.digest,
+                proof_digest: complaint_digest(&proof),
+            });
+            complaints.push(proof);
+        }
+    }
+    let ready = Ready::create(manifest, index, entries, &core.sk, &mut os_rng())?;
+    let msg = encode(&WardenToHub::Ready { ready, complaints })?;
+    if msg.len() > MAX_TRANSFER_BYTES {
+        return Err(NodeError::refused(
+            ErrorCode::Internal,
+            "Ready over MAX_TRANSFER_BYTES; not sent",
+        ));
+    }
+    Ok(msg)
+}
+
 impl<A: HubApi> Node<A> {
     /// Brings the local committed log to the manifest (catching up if needed) and checks
     /// `count == batch_count` and `head == manifest_head` (D7.2).
@@ -298,16 +374,26 @@ impl<A: HubApi> Node<A> {
             .await?;
         self.open_all(eid).await?;
         let core = self.core.clone();
-        let head = m.manifest_head;
-        let index = row.my_index;
+        let manifest = m.clone();
+        let verified = row.params.verified();
         let bytes = blocking(move || {
-            let bad = core.with_db(|c| store::bad_digests(c, &eid))?;
-            let r = ExclusionReport::create(eid, index, head, bad, &core.sk, &mut os_rng())?;
-            let msg = encode(&WardenToHub::ExclusionReport(r))?;
+            let msg = if row.params.verified() {
+                ready_message(&core, &row, &manifest)?
+            } else {
+                let bad = core.with_db(|c| store::bad_digests(c, &eid))?;
+                let (head, index) = (manifest.manifest_head, row.my_index);
+                let r = ExclusionReport::create(eid, index, head, bad, &core.sk, &mut os_rng())?;
+                encode(&WardenToHub::ExclusionReport(r))?
+            };
             core.with_db(|c| store::store_report(c, &eid, &msg))
         })
         .await?;
-        tracing::info!(election = %hex32(&eid), "exclusion report stored");
+        let what = if verified {
+            "Ready"
+        } else {
+            "exclusion report"
+        };
+        tracing::info!(election = %hex32(&eid), "{what} stored");
         Ok(Outcome::Reply(decode(&bytes)?))
     }
 
@@ -401,33 +487,102 @@ impl<A: HubApi> Node<A> {
         Ok(row)
     }
 
-    /// Checks the freeze against this warden's own log and keys, then acks it once. A
-    /// different freeze later halts the election (`ConflictingTallyInput`).
-    pub(crate) async fn on_freeze_request(
+    /// The committee's `ek`s from the hub's key set, verified against the trusted list and
+    /// bound to this warden's genesis.
+    async fn verified_eks(&self, row: &ElectionRow) -> Result<Vec<Vec<u8>>, NodeError> {
+        let info = self.api.election(&row.election_id).await?;
+        let ks = info
+            .key_set
+            .ok_or_else(|| NodeError::Verify("hub serves no key set".into()))?;
+        let (core, row) = (self.core.clone(), row.clone());
+        blocking(move || {
+            let vks = ks
+                .verify(&core.trusted, None)
+                .map_err(|e| NodeError::Verify(format!("key set: {e}")))?;
+            if ks.params != row.params || Some(vks.genesis) != row.genesis {
+                return Err(NodeError::Verify(
+                    "hub key set differs from this warden's election".into(),
+                ));
+            }
+            Ok(ks.keys.into_iter().map(|k| k.ek).collect())
+        })
+        .await
+    }
+
+    /// Checks `req` against this warden's own log (already at the manifest), the verified key
+    /// set and every complaint, fetched from the hub. Returns the freeze and whether every
+    /// counted package opens here.
+    async fn check_freeze_request(
         &self,
+        row: &ElectionRow,
         req: &FreezeRequest,
-    ) -> Result<Outcome, NodeError> {
-        let m = &req.manifest;
-        let eid = m.election_id;
-        let row = self.verified_row(eid).await?;
-        // Binds the manifest as `TallyStart` does (a different one halts) and stores our report.
-        self.on_tally_start(m).await?;
-        self.ensure_at_manifest(eid, m.batch_count, m.manifest_head)
-            .await?;
+    ) -> Result<(Freeze, bool), NodeError> {
+        let eid = row.election_id;
+        let eks = self.verified_eks(row).await?;
+        let mut proofs = BTreeMap::new();
+        for (i, d) in req.listed() {
+            let proof = self.api.complaint(&eid, i, &d).await?;
+            proofs.insert((i, d), proof);
+        }
         let core = self.core.clone();
         let (r, params) = (req.clone(), row.params.clone());
-        let freeze: Freeze = blocking(move || {
-            let log: Vec<LoggedPackage> = core
-                .with_db(|c| store::logged_packages(c, &eid))?
-                .into_iter()
-                .map(|(p, _)| p)
-                .collect();
-            r.check(&params, &core.trusted, &log).map_err(|e| {
+        blocking(move || {
+            let log = core.with_db(|c| store::logged_packages(c, &eid))?;
+            let packages: Vec<LoggedPackage> = log.iter().map(|(p, _)| *p).collect();
+            // A listed package missing here fails the check below as not final or missing.
+            let mut parsed = BTreeMap::new();
+            for (_, d) in r.listed() {
+                if parsed.contains_key(&d) {
+                    continue;
+                }
+                if let Some(bytes) =
+                    core.with_db(|c| store::committed_package_by_digest(c, &eid, &d))?
+                    && let Ok(pkg) = parse_package(&params, &bytes)
+                {
+                    parsed.insert(d, pkg);
+                }
+            }
+            let cx = FreezeContext {
+                params: &params,
+                trusted: &core.trusted,
+                eks: &eks,
+                log: &packages,
+                packages: &parsed,
+                proofs: &proofs,
+                verifier: core.complaint_verifier.as_deref(),
+            };
+            let freeze = r.check(&cx).map_err(|e| {
                 NodeError::refused(ErrorCode::BadRequest, format!("freeze request: {e}"))
-            })
+            })?;
+            let statuses: HashMap<(u32, u32), Option<Status>> = log
+                .iter()
+                .map(|(p, s)| ((p.batch_no, p.position), *s))
+                .collect();
+            let opens = select_counted(&packages, &r.set.as_set())
+                .iter()
+                .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
+            Ok((freeze, opens))
         })
-        .await?;
-        let set = req.set.clone();
+        .await
+    }
+
+    /// `TallyStart` before a freeze check. A manifest conflict stops; a failed Ready (no
+    /// prover, a proving error) does not: this warden can still check, ack or abstain.
+    async fn tally_start_for_freeze(&self, m: &FinalManifest) -> Result<(), NodeError> {
+        match self.on_tally_start(m).await {
+            Ok(_) => Ok(()),
+            Err(NodeError::Stopped) => Err(NodeError::Stopped),
+            Err(e) if e.code() == ErrorCode::ConflictingTallyInput => Err(e),
+            Err(e) => {
+                tracing::warn!(election = %hex32(&m.election_id), error = %e, "no Ready sent; checking the freeze anyway");
+                Ok(())
+            }
+        }
+    }
+
+    /// Binds the exclusion set of a checked freeze; a different one halts the election.
+    async fn bind_verified_exclusion(&self, set: &ExclusionSet) -> Result<(), NodeError> {
+        let (eid, set) = (set.election_id, set.clone());
         let binding = self
             .core
             .db(move |c| {
@@ -443,6 +598,33 @@ impl<A: HubApi> Node<A> {
                 "exclusion set differs from the bound one; election halted",
             ));
         }
+        Ok(())
+    }
+
+    /// Checks the freeze (Ready quorum, complaints, union, counted set) against this warden's
+    /// own log and keys, then acks it once, and only if every counted package opens here. A
+    /// different freeze later halts the election (`ConflictingTallyInput`).
+    pub(crate) async fn on_freeze_request(
+        &self,
+        req: &FreezeRequest,
+    ) -> Result<Outcome, NodeError> {
+        let m = &req.manifest;
+        let eid = m.election_id;
+        let row = self.verified_row(eid).await?;
+        // Binds the manifest as `TallyStart` does (a different one halts) and stores our Ready.
+        self.tally_start_for_freeze(m).await?;
+        self.ensure_at_manifest(eid, m.batch_count, m.manifest_head)
+            .await?;
+        self.open_all(eid).await?;
+        let (freeze, opens) = self.check_freeze_request(&row, req).await?;
+        // Every certificate signer can then sum, so r acks give r sums (spec C2).
+        if !opens {
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "a counted package does not open here; no ack (the certificate gets an abstain)",
+            ));
+        }
+        self.bind_verified_exclusion(&req.set).await?;
         let core = self.core.clone();
         let index = row.my_index;
         let (binding, bytes) = blocking(move || {
@@ -466,8 +648,10 @@ impl<A: HubApi> Node<A> {
         Ok(Outcome::Reply(decode(&bytes)?))
     }
 
-    /// Publishes the proven partial sum or abstain only under a certificate of all nu wardens
-    /// over the freeze this warden acked. Without a tally prover nothing is published.
+    /// Publishes the proven partial sum or abstain only under a quorum certificate over the
+    /// freeze this warden acked, or, without an ack, over the hub's freeze request once this
+    /// warden has checked it. Without a tally prover nothing is published; with an empty
+    /// counted set nothing is needed.
     pub(crate) async fn on_freeze_certificate(
         &self,
         cert: &FreezeCertificate,
@@ -477,19 +661,6 @@ impl<A: HubApi> Node<A> {
         if row.halted {
             return Err(conflicting("election halted; publishing nothing"));
         }
-        let acked = self
-            .core
-            .db(move |c| store::acked_freeze(c, &eid))
-            .await?
-            .ok_or_else(|| {
-                NodeError::refused(
-                    ErrorCode::InvalidState,
-                    "no freeze acked; certificate refused",
-                )
-            })?;
-        if cert.freeze != acked {
-            return Err(conflicting("certificate is over another freeze"));
-        }
         let core = self.core.clone();
         let (c2, params) = (cert.clone(), row.params.clone());
         blocking(move || {
@@ -498,8 +669,37 @@ impl<A: HubApi> Node<A> {
             })
         })
         .await?;
+        let acked = self.core.db(move |c| store::acked_freeze(c, &eid)).await?;
+        match acked {
+            Some(a) if a != cert.freeze => {
+                return Err(conflicting("certificate is over another freeze"));
+            }
+            Some(_) => {}
+            None => {
+                let req = self.api.freeze(&eid).await?.request.ok_or_else(|| {
+                    NodeError::refused(ErrorCode::InvalidState, "no freeze request to check")
+                })?;
+                if req.freeze() != cert.freeze {
+                    return Err(NodeError::refused(
+                        ErrorCode::BadRequest,
+                        "certificate is not over the hub's freeze request",
+                    ));
+                }
+                let m = &req.manifest;
+                self.tally_start_for_freeze(m).await?;
+                self.ensure_at_manifest(eid, m.batch_count, m.manifest_head)
+                    .await?;
+                self.open_all(eid).await?;
+                self.check_freeze_request(&row, &req).await?;
+                self.bind_verified_exclusion(&req.set).await?;
+            }
+        }
         if let Some(bytes) = self.core.db(move |c| store::stored_output(c, &eid)).await? {
             return Ok(Outcome::Reply(decode(&bytes)?));
+        }
+        let freeze = &cert.freeze;
+        if freeze.counted_set_digest == counted_set_digest(&eid, &[]) {
+            return Ok(Outcome::Silent);
         }
         let prover = self.core.tally_prover.clone().ok_or_else(|| {
             tracing::error!(election = %hex32(&eid), "no tally prover configured; publishing nothing");
@@ -508,7 +708,7 @@ impl<A: HubApi> Node<A> {
                 "no tally prover configured; publishing nothing",
             )
         })?;
-        self.ensure_at_manifest(eid, acked.batch_count, acked.manifest_head)
+        self.ensure_at_manifest(eid, freeze.batch_count, freeze.manifest_head)
             .await?;
         self.open_all(eid).await?;
         let (manifest_head, exclusion_digest, excluded) = self
@@ -516,9 +716,9 @@ impl<A: HubApi> Node<A> {
             .db(move |c| store::bound_tally_inputs(c, &eid))
             .await?
             .ok_or(NodeError::Store(StoreError::Corrupt("bound tally inputs")))?;
-        if (manifest_head, exclusion_digest) != (acked.manifest_head, acked.exclusion_digest) {
+        if (manifest_head, exclusion_digest) != (freeze.manifest_head, freeze.exclusion_digest) {
             return Err(NodeError::Store(StoreError::Corrupt(
-                "freeze ack and bound inputs",
+                "certified freeze and bound inputs",
             )));
         }
         let core = self.core.clone();
@@ -526,7 +726,7 @@ impl<A: HubApi> Node<A> {
             manifest_head,
             exclusion_digest,
             excluded,
-            proving: Some((prover, acked.counted_set_digest)),
+            proving: Some((prover, freeze.counted_set_digest)),
         };
         let bytes = blocking(move || tally_and_publish(&core, &row, inputs)).await?;
         tracing::info!(election = %hex32(&eid), "proven tally output published");

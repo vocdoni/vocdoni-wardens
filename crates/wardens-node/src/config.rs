@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use wardens_protocol::complaint::{ComplaintProver, ComplaintVerifier};
 use wardens_protocol::params::TrustedWardens;
 use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::validator::BallotValidator;
@@ -50,6 +51,11 @@ pub struct WardenConfig {
     pub validator: Option<Arc<dyn BallotValidator>>,
     /// Tally prover for verified elections; `None` publishes no sum or abstain in them.
     pub tally_prover: Option<Arc<dyn TallyProver>>,
+    /// Complaint prover for verified elections; `None` sends no Ready while a final package
+    /// does not open.
+    pub complaint_prover: Option<Arc<dyn ComplaintProver>>,
+    /// Complaint checker for verified elections; `None` acks no freeze holding a complaint.
+    pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::NodeHooks,
 }
@@ -63,6 +69,8 @@ impl WardenConfig {
             timeouts: NodeTimeouts::default(),
             validator: None,
             tally_prover: None,
+            complaint_prover: None,
+            complaint_verifier: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::NodeHooks::default(),
         }

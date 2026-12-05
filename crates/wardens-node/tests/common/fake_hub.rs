@@ -1,14 +1,16 @@
 //! In-memory `HubApi` serving protocol objects built with real keys.
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use wardens_node::NodeError;
 use wardens_node::hub_api::HubApi;
-use wardens_protocol::ElectionId;
 use wardens_protocol::batch::LogEntryInfo;
+use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
 use wardens_protocol::tally::{ExclusionSet, FinalManifest};
 use wardens_protocol::wire::{
     BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, LogResponse,
 };
+use wardens_protocol::{Digest, ElectionId};
 
 #[derive(Default)]
 pub struct State {
@@ -21,6 +23,10 @@ pub struct State {
     pub log_calls: usize,
     /// Batch numbers requested with `GET /batches/{n}`, in order.
     pub batch_calls: Vec<u32>,
+    pub freeze_request: Option<FreezeRequest>,
+    pub certificate: Option<FreezeCertificate>,
+    /// Complaint proofs by `(index, package digest)`.
+    pub complaints: BTreeMap<(u8, Digest), Vec<u8>>,
 }
 
 #[derive(Clone, Default)]
@@ -106,9 +112,23 @@ impl HubApi for FakeHub {
 
     async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, NodeError> {
         self.check(id)?;
-        Ok(FreezeResponse {
-            request: None,
-            certificate: None,
-        })
+        Ok(self.with(|s| FreezeResponse {
+            request: s.freeze_request.clone(),
+            certificate: s.certificate.clone(),
+        }))
+    }
+
+    async fn complaint(
+        &self,
+        id: &ElectionId,
+        index: u8,
+        digest: &Digest,
+    ) -> Result<Vec<u8>, NodeError> {
+        self.check(id)?;
+        self.with(|s| s.complaints.get(&(index, *digest)).cloned())
+            .ok_or_else(|| NodeError::Hub {
+                code: ErrorCode::NotFound,
+                detail: "no stored complaint".into(),
+            })
     }
 }

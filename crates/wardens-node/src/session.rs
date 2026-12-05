@@ -20,8 +20,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use wardens_crypto::os_rng;
 use wardens_protocol::session::answer_challenge;
+use wardens_protocol::transfer::{Reassembler, chunks, finish, needs_chunks, transfer_digest};
 use wardens_protocol::wire::{
-    ErrorCode, Frame, HubToWarden, MAX_BODY_BYTES, WardenToHub, decode, encode, hex32,
+    ErrorCode, Frame, HubToWarden, MAX_TRANSFER_BYTES, MAX_WS_MESSAGE_BYTES, WardenToHub, decode,
+    encode, hex32,
 };
 use wardens_protocol::{ElectionId, WardenId};
 
@@ -34,8 +36,8 @@ use crate::{Node, blocking, election_of, identity, store};
 
 /// Bit 63 marks warden-initiated frame ids (preflight F1 rule 2).
 pub const INITIATED_BIT: u64 = 1 << 63;
-/// Largest accepted WebSocket message and frame.
-pub const MAX_WS_MESSAGE: usize = MAX_BODY_BYTES + (1 << 20);
+/// Largest accepted WebSocket message and frame; larger messages travel in chunks.
+pub const MAX_WS_MESSAGE: usize = MAX_WS_MESSAGE_BYTES;
 /// Jobs one election's queue holds. A push that finds it full is dropped with a warning (the
 /// hub re-sends, and reconciliation and catch-up recover): the session reader never blocks and
 /// a flooding hub cannot grow the warden's memory without bound.
@@ -307,11 +309,62 @@ async fn read_frame(stream: &mut WsRead) -> Result<Frame<HubToWarden>, NodeError
     }
 }
 
+/// Sends one frame, or its message in chunks under the frame's id when it is larger than one
+/// chunk. A message over `MAX_TRANSFER_BYTES` is dropped (logged); the session stays up.
 async fn send_frame(sink: &mut WsWrite, frame: &Frame<WardenToHub>) -> Result<(), NodeError> {
-    let bytes = encode(frame)?;
-    sink.send(Message::Binary(bytes.into()))
-        .await
-        .map_err(ws_err)
+    let msg = encode(&frame.msg)?;
+    if !needs_chunks(&msg) {
+        let bytes = encode(frame)?;
+        return sink
+            .send(Message::Binary(bytes.into()))
+            .await
+            .map_err(ws_err);
+    }
+    if msg.len() > MAX_TRANSFER_BYTES {
+        tracing::error!(
+            bytes = msg.len(),
+            "message over MAX_TRANSFER_BYTES; not sent"
+        );
+        return Ok(());
+    }
+    let (msg, digest) = blocking(move || {
+        let d = transfer_digest(&msg);
+        Ok((msg, d))
+    })
+    .await?;
+    for c in chunks(&msg, digest) {
+        let bytes = encode(&Frame {
+            id: frame.id,
+            msg: WardenToHub::Chunk(c),
+        })?;
+        sink.send(Message::Binary(bytes.into()))
+            .await
+            .map_err(ws_err)?;
+    }
+    Ok(())
+}
+
+/// A whole hub frame: a chunk is added to `reassembler` and yields the message once complete.
+/// `Ok(None)` while a transfer is open; an error ends the session.
+async fn reassemble(
+    reassembler: &mut Reassembler,
+    frame: Frame<HubToWarden>,
+) -> Result<Option<Frame<HubToWarden>>, NodeError> {
+    let Frame {
+        id,
+        msg: HubToWarden::Chunk(c),
+    } = frame
+    else {
+        return Ok(Some(frame));
+    };
+    let Some((whole, digest)) = reassembler.push(id, c).map_err(ws_err)? else {
+        return Ok(None);
+    };
+    let msg = blocking(move || finish::<HubToWarden>(&whole, &digest).map_err(ws_err)).await?;
+    if matches!(msg, HubToWarden::Chunk(_)) {
+        return Err(ws_err("chunk inside a chunked message"));
+    }
+    Ok(Some(Frame { id, msg }))
 }
 
 /// Connects and authenticates: `Challenge` -> `SessionAuth` -> `SessionAccepted` (all id 0).
@@ -382,9 +435,15 @@ async fn run_session<A: HubApi + 'static>(
         }
     };
     let reader = async {
+        let mut reassembler = Reassembler::default();
         loop {
-            match read_frame(&mut stream).await {
-                Ok(frame) => sh.route(frame, &tx),
+            let frame = match read_frame(&mut stream).await {
+                Ok(frame) => reassemble(&mut reassembler, frame).await,
+                Err(e) => Err(e),
+            };
+            match frame {
+                Ok(Some(frame)) => sh.route(frame, &tx),
+                Ok(None) => {}
                 Err(e) => {
                     tracing::info!(error = %e, "session ended");
                     return;
@@ -467,7 +526,11 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         config.timeouts.clone(),
     )?
     .with_validator(config.validator.clone())
-    .with_tally_prover(config.tally_prover.clone());
+    .with_tally_prover(config.tally_prover.clone())
+    .with_complaints(
+        config.complaint_prover.clone(),
+        config.complaint_verifier.clone(),
+    );
     #[cfg(feature = "test-hooks")]
     let node = node.with_hooks(config.hooks.clone());
     let node = blocking(move || {

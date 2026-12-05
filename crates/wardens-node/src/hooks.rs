@@ -23,4 +23,6 @@ pub struct NodeHooks {
     pub crash_at: Option<NodeCrashPoint>,
     /// Ignores every KeyCeremonyRequest: no seed, no reply (AC-E15).
     pub ignore_ceremony: bool,
+    /// A lying warden: its Ready also lists the first final package, which opens.
+    pub list_openable: bool,
 }

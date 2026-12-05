@@ -1,11 +1,10 @@
 //! Verified mode (`FLAG_VERIFIED`): proofs kept and forwarded by the hub, checked by every
-//! warden on custody and catch-up, and the `nu - theta + 1` exclusion threshold.
+//! warden on custody and catch-up, and exclusion by one valid complaint.
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
 use wardens_protocol::package::pkg_digest;
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::tally::Consistency;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
 use wardens_sdk::{RetryPolicy, SdkError};
 
@@ -31,6 +30,7 @@ pub fn verified_cluster(n: usize, ack: Duration) -> ClusterConfig {
         node_validator: digest_validator(),
         hub_tally_verifier: witness_verifier(),
         node_prover: witness_prover(),
+        complaints: true,
         ..ClusterConfig::new(n, timeouts(ack))
     }
 }
@@ -256,22 +256,17 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_exclusion_needs_nu_minus_theta_plus_one_reports() {
-    // Wardens 3-5 prove only once the hub holds the abstains of 1 and 2, so both are in the
-    // result without a long grace.
-    let hub = hub_db_path_of("v-threshold");
-    let gate = move || hub_count(&hub, "SELECT COUNT(*) FROM abstains") >= 2;
-    let mut cfg = verified_cluster(5, Duration::from_secs(20));
-    cfg.node_prover = Some(std::sync::Arc::new(GatedProver::new(gate)));
-    let c = Cluster::start("v-threshold", cfg).await;
+async fn verified_one_valid_complaint_excludes() {
+    // Voter 10's package fails at wardens 1 and 2, voter 11's at 3, 4 and 5: each targeted
+    // warden proves its complaint and both packages are excluded. No warden abstains.
+    let c = Cluster::start("v-complaint", verified_cluster(5, Duration::from_secs(20))).await;
     let e = verified_election(&c, &[1, 2, 3, 4, 5], 3, 4).await;
     let honest: Vec<Vote> = (0..10).map(|n| (n, vec![1])).collect();
     let mut ballots = build_ballots(&e.keys, &honest).await;
-    // Voter 10's package fails at wardens 1 and 2 (2 reports: kept, 1 and 2 abstain); voter
-    // 11's fails at 3, 4 and 5 (3 = nu - theta + 1 reports: excluded).
     let two = build_corrupt_ballot(&e.keys, 10, vec![1], vec![1, 2]).await;
     let three = build_corrupt_ballot(&e.keys, 11, vec![1], vec![3, 4, 5]).await;
-    let three_digest = pkg_digest(&three.package);
+    let mut x = vec![pkg_digest(&two.package), pkg_digest(&three.package)];
+    x.sort();
     ballots.push(two);
     ballots.push(three);
     c.submit(&e, with_proofs(ballots)).await;
@@ -280,25 +275,15 @@ async fn verified_exclusion_needs_nu_minus_theta_plus_one_reports() {
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     let ex = c.client().exclusions(&e.id).await.unwrap();
-    assert_eq!(ex.frozen_reports.len(), 5);
-    assert_eq!(ex.set.unwrap().excluded, vec![three_digest]);
-    let mut abstains: Vec<u8> = r.abstains.iter().map(|a| a.index).collect();
-    abstains.sort_unstable();
-    assert_eq!(abstains, vec![1, 2]);
-    let mut partials: Vec<u8> = r.partials.iter().map(|p| p.index).collect();
-    partials.sort_unstable();
-    assert_eq!(partials, vec![3, 4, 5]);
-    let mut counted = honest.clone();
-    counted.push((10, vec![1]));
-    let expected = expected_tally(1, &counted, &[]);
-    assert_eq!(
-        expected,
-        vec![11],
-        "10 honest votes and voter 10's, not voter 11's"
+    assert!(
+        ex.frozen_reports.is_empty(),
+        "no unproven report in verified mode"
     );
-    let result = r.result.unwrap();
-    assert_eq!(result.tally, expected);
-    assert_eq!(result.consistency, Consistency::Unchecked);
+    assert_eq!(ex.set.unwrap().excluded, x);
+    assert!(r.abstains.is_empty(), "{r:?}");
+    let expected = expected_tally(1, &honest, &[]);
+    assert_eq!(expected, vec![10]);
+    assert_eq!(r.result.unwrap().tally, expected);
     c.assert_verified(&e, &expected).await;
     c.shutdown().await;
 }

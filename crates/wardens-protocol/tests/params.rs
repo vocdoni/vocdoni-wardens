@@ -183,15 +183,41 @@ fn warden_list_parses_and_rejects_bad_lines() {
 }
 
 #[test]
-fn verified_flag_is_known_signed_and_sets_the_exclusion_threshold() {
+fn verified_flag_is_known_and_signed() {
     let f = fixture(5, 3, 4, 1, 2, 4);
     assert!(!f.params.verified());
-    assert_eq!(f.params.exclusion_min_reports(), 1);
     let mut v = f.params.clone();
     v.flags |= wardens_protocol::params::FLAG_VERIFIED;
     v.validate(&f.trusted, None).unwrap();
     assert!(v.verified());
-    assert_eq!(v.exclusion_min_reports(), 3);
     // The flag is part of the signed params, so it changes the params digest.
     assert_ne!(v.digest(), f.params.digest());
+}
+
+#[test]
+fn freeze_quorum_is_minimal_with_an_honest_overlap() {
+    let f = fixture(3, 2, 2, 1, 2, 5);
+    for (nu, theta, r) in [
+        (3u8, 2u8, 3usize),
+        (4, 2, 3),
+        (5, 3, 4),
+        (7, 4, 6),
+        (9, 5, 7),
+    ] {
+        let mut p = f.params.clone();
+        (p.nu, p.theta) = (nu, theta);
+        assert_eq!(p.freeze_quorum(), r, "nu {nu} theta {theta}");
+    }
+    // For every valid (nu, theta): theta <= r <= nu, two quorums share more than theta - 1
+    // wardens, and r - 1 would not.
+    for nu in 1..=16u8 {
+        for theta in 1..=nu {
+            let mut p = f.params.clone();
+            (p.nu, p.theta) = (nu, theta);
+            let (r, nu, f) = (p.freeze_quorum(), usize::from(nu), usize::from(theta) - 1);
+            assert!(usize::from(theta) <= r && r <= nu, "nu {nu} theta {theta}");
+            assert!(2 * r > nu + f, "nu {nu} theta {theta}");
+            assert!(2 * (r - 1) <= nu + f, "nu {nu} theta {theta}");
+        }
+    }
 }

@@ -1,19 +1,23 @@
 //! Independent election verification (D7.7), the verified-election tally and voter checks
 //! (README "Verified tally") and offline certificate checking (D6.9). Everything is checked
 //! against the caller's `TrustedWardens`; the hub or a mirror is just a data source.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use wardens_protocol::batch::{
     CustodyCertificate, LogEntryInfo, batch_digest, package_digests, verify_cert_in_log, verify_log,
 };
 use wardens_protocol::ceremony::ElectionKeySet;
+use wardens_protocol::complaint::ComplaintVerifier;
 use wardens_protocol::error::TallyError;
-use wardens_protocol::freeze::{Freeze, FreezeCertificate, counted_set_digest};
+use wardens_protocol::freeze::{
+    Freeze, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
+};
 use wardens_protocol::package::{Package, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    Consistency, ExclusionSet, FinalManifest, LoggedPackage, select_counted, tally_partials,
+    Consistency, ExclusionSet, FinalManifest, LoggedPackage, TallyOutcome, select_counted,
+    tally_partials,
 };
 use wardens_protocol::tally_proof::{TallyEntry, TallyVerifier, verify_tally_proof};
 use wardens_protocol::validator::{BallotValidator, check_verified_batch};
@@ -37,6 +41,10 @@ pub struct ElectionData {
 /// What a verified election adds to [`ElectionData`].
 #[derive(Clone, Debug)]
 pub struct TallyEvidence {
+    /// The freeze request: the Ready messages whose lists make the exclusion set.
+    pub request: Option<FreezeRequest>,
+    /// The complaint proof of every `(index, package digest)` the request's Ready messages list.
+    pub complaints: BTreeMap<(u8, Digest), Vec<u8>>,
     pub certificate: Option<FreezeCertificate>,
     /// The packages of every logged batch, in log order.
     pub batches: Vec<Vec<Vec<u8>>>,
@@ -76,10 +84,11 @@ pub struct VerifiedOutcome {
 /// D7.7, pure:
 /// 1. key set (D5.5) -> genesis; 2. census against `census_root`; 3. log chain from genesis to
 ///    `manifest_head` and `batch_count`; 4. at least θ distinct valid frozen reports, and `X` =
-///    the digests named by `exclusion_min_reports` of them (their union unless verified); 5. every partial and abstain verifies over `(manifest_head,
+///    their union; 5. every partial and abstain verifies over `(manifest_head,
 ///    exclusion_digest)`; 6. the tally recomputed from the partials equals the published result
 ///    and no field exceeds `max_value` times the counted-set bound (or, for
 ///    `Failed(Inconsistent)`, the partials really are inconsistent and no result exists).
+///    A verified election is refused here: see [`verify_verified_election_data`].
 pub fn verify_election_data(
     data: &ElectionData,
     trusted: &TrustedWardens,
@@ -87,19 +96,23 @@ pub fn verify_election_data(
     verify_inner(data, trusted, None).map(|(o, _)| o)
 }
 
-/// [`verify_election_data`] of a verified election, plus the freeze certificate, every logged
-/// package against `D_b`, the counted set recomputed, one record per index, and every partial's
-/// proven signature and tally proof over entries rebuilt from the packages. With a `validator`,
-/// every logged package's ballot proof too, instead of trusting the wardens that checked them.
+/// [`verify_election_data`] of a verified election: every logged package against `D_b`, the
+/// freeze request (a quorum of valid Ready messages, every complaint checked with `complaints`,
+/// `X` their union), the quorum certificate over the counted set recomputed, one record per
+/// index, and every partial's proven signature and tally proof over entries rebuilt from the
+/// packages. With a `validator`, every logged package's ballot proof too, instead of trusting
+/// the wardens that checked them.
 pub fn verify_verified_election_data(
     d: &VerifiedElectionData,
     trusted: &TrustedWardens,
     verifier: &dyn TallyVerifier,
+    complaints: &dyn ComplaintVerifier,
     validator: Option<&dyn BallotValidator>,
 ) -> Result<VerifiedOutcome, VerifyError> {
     let check = TallyCheck {
         evidence: &d.evidence,
         verifier,
+        complaints,
         validator,
     };
     verify_inner(&d.data, trusted, Some(check)).map(|(o, _)| o)
@@ -107,13 +120,15 @@ pub fn verify_verified_election_data(
 
 /// "My ballot was counted": [`verify_verified_election_data`] with the params pinned to
 /// `expected`, then `receipt` must be logged, the last package of its voter and not excluded.
-/// The positive answer rests on the freeze certificate, not on custody certificates.
+/// The positive answer rests on the freeze certificate, not on custody certificates;
+/// `NotCounted(Excluded)` means a warden proved the package unopenable with a valid complaint.
 pub fn verify_ballot_counted(
     trusted: &TrustedWardens,
     expected: &ElectionParams,
     receipt: &Digest,
     d: &VerifiedElectionData,
     verifier: &dyn TallyVerifier,
+    complaints: &dyn ComplaintVerifier,
     validator: Option<&dyn BallotValidator>,
 ) -> Result<CountedReceipt, ReceiptError> {
     if d.data.key_set.params != *expected {
@@ -125,6 +140,7 @@ pub fn verify_ballot_counted(
     let check = TallyCheck {
         evidence: &d.evidence,
         verifier,
+        complaints,
         validator,
     };
     let (outcome, view) = verify_inner(&d.data, trusted, Some(check))?;
@@ -159,6 +175,7 @@ pub fn verify_ballot_counted(
 struct TallyCheck<'a> {
     evidence: &'a TallyEvidence,
     verifier: &'a dyn TallyVerifier,
+    complaints: &'a dyn ComplaintVerifier,
     validator: Option<&'a dyn BallotValidator>,
 }
 
@@ -166,6 +183,7 @@ struct TallyCheck<'a> {
 struct CountedView {
     log: Vec<LoggedPackage>,
     excluded: BTreeSet<Digest>,
+    counted_empty: bool,
 }
 
 fn verify_inner(
@@ -195,24 +213,6 @@ fn verify_inner(
         });
     }
     let manifest_head = data.manifest.manifest_head;
-
-    let mut seen = BTreeSet::new();
-    for r in &data.exclusions.frozen_reports {
-        r.verify(params, trusted)?;
-        if r.manifest_head != manifest_head {
-            return Err(VerifyError::ManifestHeadMismatch);
-        }
-        if !seen.insert(r.index) {
-            return Err(VerifyError::DuplicateReport(r.index));
-        }
-    }
-    // The hub freezes `X` only with at least θ reports (D7.0); fewer means it skipped the rule.
-    if seen.len() < usize::from(params.theta) {
-        return Err(VerifyError::TooFewReports {
-            got: seen.len(),
-            theta: params.theta,
-        });
-    }
     let set = data
         .exclusions
         .set
@@ -222,14 +222,30 @@ fn verify_inner(
     if set.election_id != *eid || set.manifest_head != manifest_head {
         return Err(VerifyError::ManifestHeadMismatch);
     }
-    let recomputed = ExclusionSet::from_reports_min(
-        *eid,
-        manifest_head,
-        &data.exclusions.frozen_reports,
-        params.exclusion_min_reports(),
-    );
-    if recomputed != *set {
-        return Err(VerifyError::ExclusionNotUnion);
+    // A verified election excludes by Ready lists and complaints, checked with its evidence.
+    if !params.verified() {
+        let mut seen = BTreeSet::new();
+        for r in &data.exclusions.frozen_reports {
+            r.verify(params, trusted)?;
+            if r.manifest_head != manifest_head {
+                return Err(VerifyError::ManifestHeadMismatch);
+            }
+            if !seen.insert(r.index) {
+                return Err(VerifyError::DuplicateReport(r.index));
+            }
+        }
+        // The hub freezes `X` only with at least θ reports (D7.0); fewer means it skipped the rule.
+        if seen.len() < usize::from(params.theta) {
+            return Err(VerifyError::TooFewReports {
+                got: seen.len(),
+                theta: params.theta,
+            });
+        }
+        let recomputed =
+            ExclusionSet::from_reports(*eid, manifest_head, &data.exclusions.frozen_reports);
+        if recomputed != *set {
+            return Err(VerifyError::ExclusionNotUnion);
+        }
     }
 
     let res = &data.result;
@@ -267,7 +283,14 @@ fn verify_inner(
     match res.state {
         ElectionState::Finished => {
             let published = res.result.as_ref().ok_or(VerifyError::MissingResult)?;
-            let computed = tally_partials(params, &res.partials)?;
+            // A certified empty counted set needs no partial: its tally is zero.
+            let computed = match &view {
+                Some(v) if v.counted_empty && res.partials.is_empty() => TallyOutcome {
+                    tally: vec![0; usize::from(params.num_fields)],
+                    consistency: Consistency::Consistent,
+                },
+                _ => tally_partials(params, &res.partials)?,
+            };
             if published.election_id != *eid
                 || published.tally != computed.tally
                 || published.consistency != computed.consistency
@@ -327,6 +350,7 @@ fn check_tally_evidence(
     }
     let mut log = Vec::new();
     let mut parsed: HashMap<(u32, u32), Package> = HashMap::new();
+    let mut by_digest: HashMap<Digest, (u32, u32)> = HashMap::new();
     // D6.2: a package digest or `(voter_id, nonce)` appears once in the whole log; a replayed
     // earlier package would otherwise become its voter's last.
     let (mut digests_seen, mut nonces_seen) = (BTreeSet::new(), BTreeSet::new());
@@ -352,9 +376,35 @@ fn check_tally_evidence(
                 voter_id: pkg.voter_id,
                 digest,
             });
+            by_digest.insert(digest, (batch_no, position));
             parsed.insert((batch_no, position), pkg);
         }
     }
+    let req = ev
+        .request
+        .as_ref()
+        .ok_or(VerifyError::MissingFreezeRequest)?;
+    if req.manifest != data.manifest || req.set != *set {
+        return Err(VerifyError::FreezeMismatch);
+    }
+    let eks: Vec<Vec<u8>> = data.key_set.keys.iter().map(|k| k.ek.clone()).collect();
+    let listed: BTreeMap<Digest, Package> = req
+        .listed()
+        .filter_map(|(_, d)| {
+            let pkg = parsed.get(by_digest.get(&d)?)?;
+            Some((d, pkg.clone()))
+        })
+        .collect();
+    let cx = FreezeContext {
+        params,
+        trusted,
+        eks: &eks,
+        log: &log,
+        packages: &listed,
+        proofs: &ev.complaints,
+        verifier: Some(check.complaints),
+    };
+    let requested = req.check(&cx)?;
     let cert = ev
         .certificate
         .as_ref()
@@ -370,7 +420,7 @@ fn check_tally_evidence(
         exclusion_digest: set.exclusion_digest,
         counted_set_digest: csd,
     };
-    if cert.freeze != want {
+    if cert.freeze != want || requested != want {
         return Err(VerifyError::FreezeMismatch);
     }
     let res = &data.result;
@@ -411,7 +461,11 @@ fn check_tally_evidence(
             }
         })?;
     }
-    Ok(CountedView { log, excluded })
+    Ok(CountedView {
+        log,
+        excluded,
+        counted_empty: counted.is_empty(),
+    })
 }
 
 /// No ballot proof bounds a voter's values, so a modified client can push a field tally past
@@ -448,18 +502,19 @@ pub async fn verify_election(
     Ok(verify_election_data(&data, trusted)?)
 }
 
-/// Fetches everything, every logged package and the tally proofs included (and the ballot
-/// proofs when `validator` is given), and runs [`verify_verified_election_data`].
+/// Fetches everything, every logged package, complaint and tally proof included (and the
+/// ballot proofs when `validator` is given), and runs [`verify_verified_election_data`].
 pub async fn verify_verified_election(
     client: &HubClient,
     id: &ElectionId,
     trusted: &TrustedWardens,
     verifier: &dyn TallyVerifier,
+    complaints: &dyn ComplaintVerifier,
     validator: Option<&dyn BallotValidator>,
 ) -> Result<VerifiedOutcome, SdkError> {
     let d = fetch_verified_election_data(client, id, validator.is_some()).await?;
     Ok(verify_verified_election_data(
-        &d, trusted, verifier, validator,
+        &d, trusted, verifier, complaints, validator,
     )?)
 }
 
@@ -483,7 +538,13 @@ pub async fn fetch_verified_election_data(
             batches.push(client.batch_packages(id, e.batch_no).await?.packages);
         }
     }
-    let certificate = client.freeze(id).await?.certificate;
+    let freeze = client.freeze(id).await?;
+    let mut complaints = BTreeMap::new();
+    if let Some(req) = &freeze.request {
+        for (i, d) in req.listed() {
+            complaints.insert((i, d), client.complaint(id, i, &d).await?);
+        }
+    }
     let mut proofs = Vec::new();
     for p in &data.result.partials {
         if let Some(proof) = client.tally_proof(id, p.index).await? {
@@ -493,7 +554,9 @@ pub async fn fetch_verified_election_data(
     Ok(VerifiedElectionData {
         data,
         evidence: TallyEvidence {
-            certificate,
+            request: freeze.request,
+            complaints,
+            certificate: freeze.certificate,
             batches,
             proofs,
             ballot_proofs: ballot_proofs.then_some(all_proofs),

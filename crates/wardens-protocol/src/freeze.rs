@@ -1,19 +1,22 @@
-//! Verified-mode freeze (README "Verified tally"): every warden checks the frozen exclusion set
-//! and recomputes the counted set before it signs one `FreezeAck`, and releases its sum only
-//! under a `FreezeCertificate` holding the acks of all nu wardens over the same freeze.
-use std::collections::BTreeSet;
+//! Verified-mode freeze (README "Verified tally"): the exclusion set is the union of the lists
+//! of a quorum of `Ready` messages, each listed package with a valid complaint. Every warden
+//! checks that and recomputes the counted set before it signs one `FreezeAck`, and releases its
+//! sum only under a `FreezeCertificate` holding a quorum of acks over the same freeze.
+use std::collections::{BTreeMap, BTreeSet};
 
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use wardens_crypto::{Digest, WardenSigningKey, h};
 
 use crate::ElectionId;
+use crate::complaint::{ComplaintVerifier, Ready};
 use crate::encoding::Writer;
 use crate::error::TallyError;
+use crate::package::Package;
 use crate::params::{ElectionParams, TrustedWardens};
 use crate::tags::{hash as ht, sig as st};
 use crate::tally::{
-    ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, select_counted, verify_warden_sig,
+    ExclusionSet, FinalManifest, LoggedPackage, final_digests, select_counted, verify_warden_sig,
 };
 
 /// `H("counted-set", election_id || count || pkgDigest_1 || ... )`, digests in log order.
@@ -88,7 +91,7 @@ impl FreezeAck {
     }
 }
 
-/// The acks of every committee member over one [`Freeze`].
+/// The acks of at least `freeze_quorum` committee members over one [`Freeze`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreezeCertificate {
     pub freeze: Freeze,
@@ -96,8 +99,9 @@ pub struct FreezeCertificate {
 }
 
 impl FreezeCertificate {
-    /// Exactly nu acks, one per committee index, each over this freeze and valid against
-    /// `trusted`. Since a warden acks once, no two different certificates can verify.
+    /// `freeze_quorum` to nu acks with distinct committee indices, each over this freeze and
+    /// valid against `trusted`. Two quorums share an honest warden, which acks once, so no two
+    /// different certificates verify.
     pub fn verify(
         &self,
         params: &ElectionParams,
@@ -107,10 +111,11 @@ impl FreezeCertificate {
             return Err(TallyError::MismatchedInputs);
         }
         // Count first, so a long list costs no signature checks.
-        if self.acks.len() != usize::from(params.nu) {
+        let need = params.freeze_quorum();
+        if self.acks.len() < need || self.acks.len() > usize::from(params.nu) {
             return Err(TallyError::IncompleteCertificate {
                 got: self.acks.len(),
-                nu: params.nu,
+                need,
             });
         }
         let mut seen = BTreeSet::new();
@@ -127,13 +132,30 @@ impl FreezeCertificate {
     }
 }
 
-/// Hub -> warden: the frozen inputs with the signed reports that justify `X`.
+/// Hub -> warden: the frozen inputs with the Ready messages that justify `X`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreezeRequest {
     pub manifest: FinalManifest,
     pub set: ExclusionSet,
-    pub reports: Vec<ExclusionReport>,
+    /// At least `freeze_quorum` valid Ready messages of distinct wardens; `X` is the union of
+    /// their lists.
+    pub readys: Vec<Ready>,
     pub counted_set_digest: Digest,
+}
+
+/// What a freeze request is checked against: the checker's own log and verified key set, every
+/// listed package and the complaint proofs, which travel apart from the signed lists.
+pub struct FreezeContext<'a> {
+    pub params: &'a ElectionParams,
+    pub trusted: &'a TrustedWardens,
+    /// `ek` of committee index `i` at position `i - 1`, from a verified key set.
+    pub eks: &'a [Vec<u8>],
+    pub log: &'a [LoggedPackage],
+    /// Every listed package, parsed, by digest.
+    pub packages: &'a BTreeMap<Digest, Package>,
+    /// The complaint proof of each listed `(index, package digest)`.
+    pub proofs: &'a BTreeMap<(u8, Digest), Vec<u8>>,
+    pub verifier: Option<&'a dyn ComplaintVerifier>,
 }
 
 impl FreezeRequest {
@@ -147,16 +169,19 @@ impl FreezeRequest {
         }
     }
 
-    /// Warden check before it acks, `log` being its own log already matched to the manifest:
-    /// theta or more valid reports with distinct indices, `X` by `exclusion_min_reports` over
-    /// them, and the counted set recomputed from `log` and `X` gives `counted_set_digest`.
-    pub fn check(
-        &self,
-        params: &ElectionParams,
-        trusted: &TrustedWardens,
-        log: &[LoggedPackage],
-    ) -> Result<Freeze, TallyError> {
-        let (m, set) = (&self.manifest, &self.set);
+    /// Every `(index, package digest)` its Ready messages list: the proofs a checker fetches.
+    pub fn listed(&self) -> impl Iterator<Item = (u8, Digest)> + '_ {
+        self.readys
+            .iter()
+            .flat_map(|r| r.digests().map(move |d| (r.index, *d)))
+    }
+
+    /// Check before an ack (warden) or a verification (SDK), `cx.log` being the checker's own
+    /// log already matched to the manifest: a quorum of Ready messages of distinct wardens,
+    /// each valid with a valid complaint for every listed package, `X` their union, and the
+    /// counted set recomputed from the log and `X` gives `counted_set_digest`.
+    pub fn check(&self, cx: &FreezeContext<'_>) -> Result<Freeze, TallyError> {
+        let (params, m, set) = (cx.params, &self.manifest, &self.set);
         if m.election_id != params.election_id
             || set.election_id != params.election_id
             || set.manifest_head != m.manifest_head
@@ -164,34 +189,46 @@ impl FreezeRequest {
             return Err(TallyError::MismatchedInputs);
         }
         set.check()?;
+        let need = params.freeze_quorum();
+        if self.readys.len() < need || self.readys.len() > usize::from(params.nu) {
+            return Err(TallyError::TooFewReadys {
+                got: self.readys.len(),
+                need,
+            });
+        }
+        let finals = final_digests(cx.log);
         let mut seen = BTreeSet::new();
-        for r in &self.reports {
-            r.verify(params, trusted)?;
-            if r.manifest_head != m.manifest_head {
-                return Err(TallyError::MismatchedInputs);
-            }
+        for r in &self.readys {
             if !seen.insert(r.index) {
                 return Err(TallyError::DuplicateIndex(r.index));
             }
+            r.verify(params, cx.trusted, m, &finals)?;
         }
-        if seen.len() < usize::from(params.theta) {
-            return Err(TallyError::TooFewReports {
-                got: seen.len(),
-                theta: params.theta,
-            });
-        }
-        let rule = ExclusionSet::from_reports_min(
+        let union = ExclusionSet::from_digests(
             params.election_id,
             m.manifest_head,
-            &self.reports,
-            params.exclusion_min_reports(),
+            self.listed().map(|(_, d)| d),
         );
-        if rule != *set {
+        if union != *set {
             return Err(TallyError::ExclusionMismatch);
         }
-        let counted = select_counted(log, &set.as_set());
+        let counted = select_counted(cx.log, &set.as_set());
         if counted_set_digest(&params.election_id, &counted) != self.counted_set_digest {
             return Err(TallyError::CountedSetMismatch);
+        }
+        // Proofs last: they are the costly part.
+        for r in &self.readys {
+            let ek = usize::from(r.index)
+                .checked_sub(1)
+                .and_then(|i| cx.eks.get(i))
+                .ok_or(TallyError::BadIndex(r.index))?;
+            r.check_complaints(
+                params,
+                ek,
+                cx.packages,
+                |d| cx.proofs.get(&(r.index, *d)).map(Vec::as_slice),
+                cx.verifier,
+            )?;
         }
         Ok(self.freeze())
     }

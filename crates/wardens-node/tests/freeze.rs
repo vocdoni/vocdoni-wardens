@@ -1,44 +1,108 @@
-//! Verified-mode freeze at the warden: the ack is checked, signed once and re-sent unchanged,
-//! a different freeze halts the election, and a sum is released only under a certificate of
-//! all nu wardens over the acked freeze.
+//! Verified-mode freeze at the warden: its Ready lists its unopenable final packages with
+//! complaints, the freeze request is checked (Ready quorum, complaints, union, counted set),
+//! the ack is signed once and only when every counted package opens, a different freeze halts,
+//! and a sum or abstain is released only under a quorum certificate, by signers and non-signers.
 mod common;
 
 use common::*;
 use wardens_crypto::Digest;
+use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest, complaint_inputs};
+use wardens_protocol::complaint_testing::complaint_tag;
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::tally::{ExclusionReport, ExclusionSet, LoggedPackage, select_counted};
+use wardens_protocol::package::parse_package;
+use wardens_protocol::tally::{ExclusionSet, LoggedPackage, select_counted};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
-/// A verified election (node = index 1 of 3, theta 2) with one committed batch of three
-/// ballots, closed: returns the harness and the node's own report.
-async fn closed(name: &str) -> (Harness, ExclusionReport) {
-    let e = verified_election(&[0, 1, 2], 2, 2, 1, 3, 31);
+/// A verified election (node = index 1 of `nu`, theta 2) with one committed batch: voters
+/// 0..n vote 1, and the voters in `bad` send a ciphertext that fails at the given index.
+async fn closed(name: &str, nu: usize, n: usize, bad: &[(usize, u8)]) -> (Harness, Ready) {
+    let members: Vec<usize> = (0..nu).collect();
+    let e = verified_election(&members, 2, 2, 1, n + 2, 31);
     let mut h = Harness::new(name, e);
-    h.node = open_verified_node(&h.dir, &h.hub);
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
-    let packages = (0..3).map(|v| h.ballot(v, &[1])).collect();
+    let packages = (0..n)
+        .map(|v| match bad.iter().find(|(b, _)| *b == v) {
+            Some((_, i)) => h.bad_ballot(v, &[1], *i),
+            None => h.ballot(v, &[1]),
+        })
+        .collect();
     h.commit(packages).await;
-    let report = h.tally_start().await;
-    (h, report)
+    let (ready, complaints) = h.tally_start_ready().await;
+    store(&h, &ready, &complaints);
+    (h, ready)
 }
 
-/// The node's report, warden 2's and (if `with3`) warden 3's, each naming `bad`; `X` and the
-/// counted set follow the verified-mode rule.
-fn request(h: &Harness, own: &ExclusionReport, bad: &[Digest], with3: bool) -> FreezeRequest {
-    let mut reports = vec![own.clone(), h.e.report(2, h.head, bad.to_vec())];
-    if with3 {
-        reports.push(h.e.report(3, h.head, bad.to_vec()));
+/// Puts a Ready's complaints on the fake hub, where the node fetches them.
+fn store(h: &Harness, ready: &Ready, complaints: &[Vec<u8>]) {
+    h.hub.with(|s| {
+        for (d, p) in ready.digests().zip(complaints) {
+            s.complaints.insert((ready.index, *d), p.clone());
+        }
+    });
+}
+
+fn digest(h: &Harness, pos: usize) -> Digest {
+    h.logged()[pos].0.digest
+}
+
+/// Simulated warden `index`'s Ready listing the packages at `positions` (true or not), with
+/// test complaints stored on the fake hub.
+fn sim_ready(h: &Harness, index: u8, positions: &[usize]) -> Ready {
+    let ek = h.hub.with(|s| {
+        let ks = s.info.as_ref().unwrap().key_set.clone().unwrap();
+        ks.keys[usize::from(index - 1)].ek.clone()
+    });
+    let logged = h.logged();
+    let mut entries = Vec::new();
+    let mut proofs = Vec::new();
+    for &pos in positions {
+        let (lp, bytes) = &logged[pos];
+        let pkg = parse_package(&h.e.params, bytes).unwrap();
+        let (ct, ctx, hi) = complaint_inputs(index, &pkg).unwrap();
+        let proof = complaint_tag(index, &ek, ct, &ctx, hi);
+        entries.push(ReadyEntry {
+            digest: lp.digest,
+            proof_digest: complaint_digest(&proof),
+        });
+        proofs.push(proof);
     }
-    let min = h.e.params.exclusion_min_reports();
-    let set = ExclusionSet::from_reports_min(h.e.eid(), h.head, &reports, min);
+    entries.sort_by_key(|e| e.digest);
+    let ready = Ready::create(
+        &h.manifest(),
+        index,
+        entries,
+        &h.e.sk(index),
+        &mut rng(u64::from(index)),
+    )
+    .unwrap();
+    // Proofs in list order.
+    let proofs: Vec<Vec<u8>> = ready
+        .digests()
+        .map(|d| {
+            let pos = logged.iter().position(|(lp, _)| lp.digest == *d).unwrap();
+            proofs[positions.iter().position(|p| *p == pos).unwrap()].clone()
+        })
+        .collect();
+    store(h, &ready, &proofs);
+    ready
+}
+
+/// A request over `readys`: `X` their union and the counted set that follows.
+fn request(h: &Harness, readys: Vec<Ready>) -> FreezeRequest {
+    let set = ExclusionSet::from_digests(
+        h.e.eid(),
+        h.head,
+        readys.iter().flat_map(|r| r.digests().copied()),
+    );
     let log: Vec<LoggedPackage> = h.logged().into_iter().map(|(p, _)| p).collect();
     let counted = select_counted(&log, &set.as_set());
     FreezeRequest {
         manifest: h.manifest(),
         set,
-        reports,
+        readys,
         counted_set_digest: counted_set_digest(&h.e.eid(), &counted),
     }
 }
@@ -59,52 +123,134 @@ async fn push(h: &Harness, msg: HubToWarden) -> Option<WardenToHub> {
     h.node.handle_push(msg).await
 }
 
-fn refused(reply: Option<WardenToHub>) -> ErrorCode {
+fn freeze_msg(r: &FreezeRequest) -> HubToWarden {
+    HubToWarden::FreezeRequest { request: r.clone() }
+}
+
+fn cert_msg(c: FreezeCertificate) -> HubToWarden {
+    HubToWarden::FreezeCertificate { certificate: c }
+}
+
+fn refused(reply: Option<WardenToHub>) -> (ErrorCode, String) {
     match reply {
-        Some(WardenToHub::Error { code, .. }) => code,
+        Some(WardenToHub::Error { code, detail }) => (code, detail),
         other => panic!("expected an error, got {other:?}"),
     }
 }
 
 #[tokio::test]
-async fn freeze_ack_is_signed_once_and_resent_after_a_restart() {
-    let (mut h, own) = closed("freeze_ack_restart").await;
-    let req = request(&h, &own, &[], true);
-    let Some(WardenToHub::FreezeAck(first)) = push(
-        &h,
-        HubToWarden::FreezeRequest {
-            request: req.clone(),
-        },
+async fn the_ready_lists_unopenable_final_packages_with_valid_complaints() {
+    // The packages of voters 1 and 2 fail at the node; voter 3's fails at warden 2 only.
+    let (h, own) = closed("ready_lists", 3, 4, &[(1, 1), (2, 1), (3, 2)]).await;
+    assert_eq!(own.index, 1);
+    let mut want = vec![digest(&h, 1), digest(&h, 2)];
+    want.sort();
+    assert_eq!(own.digests().copied().collect::<Vec<_>>(), want);
+    let verifier = complaint_verifier(&h.dir, &h.e);
+    let ek = h.node_key.as_ref().unwrap().ek.clone();
+    for d in own.digests() {
+        let bytes = &h
+            .logged()
+            .into_iter()
+            .find(|(p, _)| p.digest == *d)
+            .unwrap()
+            .1;
+        let pkg = parse_package(&h.e.params, bytes).unwrap();
+        let proof = h.hub.with(|s| s.complaints[&(1, *d)].clone());
+        wardens_protocol::complaint::verify_complaint(
+            Some(verifier.as_ref()),
+            &h.e.params,
+            1,
+            &ek,
+            &pkg,
+            &proof,
+        )
+        .unwrap();
+    }
+    own.verify(
+        &h.e.params,
+        &trusted_all(),
+        &h.manifest(),
+        &own.digests().copied().collect(),
     )
-    .await
-    else {
+    .unwrap();
+    assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 1);
+}
+
+#[tokio::test]
+async fn a_superseded_package_is_never_listed() {
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 32);
+    let mut h = Harness::new("ready_superseded", e);
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.ready().await;
+    let first = vec![h.bad_ballot(0, &[1], 1), h.ballot(1, &[1])];
+    h.commit(first).await;
+    let again = vec![h.ballot(0, &[0])];
+    h.commit(again).await;
+    let (own, complaints) = h.tally_start_ready().await;
+    assert!(
+        own.unopenable.is_empty() && complaints.is_empty(),
+        "{own:?}"
+    );
+}
+
+#[tokio::test]
+async fn freeze_ack_is_signed_once_and_resent_after_a_restart() {
+    let (mut h, own) = closed("freeze_ack_restart", 3, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let Some(WardenToHub::FreezeAck(first)) = push(&h, freeze_msg(&req)).await else {
         panic!("expected a FreezeAck");
     };
     assert_eq!((first.freeze.clone(), first.index), (req.freeze(), 1));
     first.verify(&h.e.params, &trusted_all()).unwrap();
 
-    h.node = open_verified_node(&h.dir, &h.hub);
-    let again = push(&h, HubToWarden::FreezeRequest { request: req }).await;
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    let again = push(&h, freeze_msg(&req)).await;
     assert_eq!(again, Some(WardenToHub::FreezeAck(first)), "same bytes");
     assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 1);
 }
 
 #[tokio::test]
 async fn a_freeze_request_that_fails_its_check_binds_nothing() {
-    let (h, own) = closed("freeze_refused").await;
-    let mut wrong = request(&h, &own, &[], true);
+    // Voter 0's package fails at warden 2, which lists it.
+    let (h, own) = closed("freeze_refused", 3, 3, &[(0, 2)]).await;
+    let honest = request(
+        &h,
+        vec![own.clone(), sim_ready(&h, 2, &[0]), sim_ready(&h, 3, &[])],
+    );
+    assert_eq!(honest.set.excluded, vec![digest(&h, 0)]);
+
+    let mut wrong = honest.clone();
     wrong.counted_set_digest = [0; 32];
-    let code = refused(push(&h, HubToWarden::FreezeRequest { request: wrong }).await);
+    let (code, detail) = refused(push(&h, freeze_msg(&wrong)).await);
+    assert_eq!(code, ErrorCode::BadRequest, "{detail}");
+    let few = request(&h, honest.readys[..2].to_vec());
+    let (code, detail) = refused(push(&h, freeze_msg(&few)).await);
     assert_eq!(code, ErrorCode::BadRequest);
-    let mut few = request(&h, &own, &[], true);
-    few.reports.truncate(1);
-    let code = refused(push(&h, HubToWarden::FreezeRequest { request: few }).await);
+    assert!(detail.contains("quorum"), "{detail}");
+    // `X` other than the union of the lists: voter 0 kept although warden 2 proved it bad.
+    let mut not_union = honest.clone();
+    not_union.set = ExclusionSet::from_digests(h.e.eid(), h.head, []);
+    let log: Vec<LoggedPackage> = h.logged().into_iter().map(|(p, _)| p).collect();
+    not_union.counted_set_digest =
+        counted_set_digest(&h.e.eid(), &select_counted(&log, &Default::default()));
+    let (code, detail) = refused(push(&h, freeze_msg(&not_union)).await);
     assert_eq!(code, ErrorCode::BadRequest);
+    assert!(detail.contains("exclusion set"), "{detail}");
+    // Warden 3 lies about voter 1's package, which opens: its complaint fails.
+    let lying = request(
+        &h,
+        vec![own, sim_ready(&h, 2, &[0]), sim_ready(&h, 3, &[1])],
+    );
+    let (code, detail) = refused(push(&h, freeze_msg(&lying)).await);
+    assert_eq!(code, ErrorCode::BadRequest);
+    assert!(detail.contains("opens"), "{detail}");
+
     assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_exclusion"), 0);
     assert_eq!(h.count("SELECT halted FROM elections"), 0);
     // The honest request is still acked.
-    let req = request(&h, &own, &[], true);
-    let reply = push(&h, HubToWarden::FreezeRequest { request: req }).await;
+    let reply = push(&h, freeze_msg(&honest)).await;
     assert!(
         matches!(reply, Some(WardenToHub::FreezeAck(_))),
         "{reply:?}"
@@ -113,56 +259,56 @@ async fn a_freeze_request_that_fails_its_check_binds_nothing() {
 
 #[tokio::test]
 async fn a_different_freeze_halts_the_warden() {
-    let (h, own) = closed("freeze_conflict").await;
-    let b0 = h.logged()[0].0.digest;
-    // Wardens 2 and 3 name package 0: excluded. Without report 3 it stays counted.
-    let a = request(&h, &own, &[b0], true);
-    let b = request(&h, &own, &[b0], false);
-    assert_eq!(a.set.excluded, vec![b0]);
-    assert!(b.set.excluded.is_empty());
-    let reply = push(&h, HubToWarden::FreezeRequest { request: a.clone() }).await;
+    // Voter 0's package fails at warden 2, which signs two Ready messages: with and without it.
+    let (h, own) = closed("freeze_conflict", 3, 3, &[(0, 2)]).await;
+    let a = request(
+        &h,
+        vec![own.clone(), sim_ready(&h, 2, &[0]), sim_ready(&h, 3, &[])],
+    );
+    let b = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    assert_ne!(a.freeze(), b.freeze());
+    let reply = push(&h, freeze_msg(&a)).await;
     assert!(
         matches!(reply, Some(WardenToHub::FreezeAck(_))),
         "{reply:?}"
     );
-    let code = refused(push(&h, HubToWarden::FreezeRequest { request: b }).await);
+    let (code, _) = refused(push(&h, freeze_msg(&b)).await);
     assert_eq!(code, ErrorCode::ConflictingTallyInput);
     assert_eq!(h.count("SELECT halted FROM elections"), 1);
     // Halted: the first freeze and even its certificate get nothing more.
-    let code = refused(push(&h, HubToWarden::FreezeRequest { request: a.clone() }).await);
+    let (code, _) = refused(push(&h, freeze_msg(&a)).await);
     assert_eq!(code, ErrorCode::ConflictingTallyInput);
-    let cert = certificate(&h, &a.freeze(), &[1, 2, 3]);
-    let code = refused(push(&h, HubToWarden::FreezeCertificate { certificate: cert }).await);
+    let (code, _) = refused(push(&h, cert_msg(certificate(&h, &a.freeze(), &[1, 2, 3]))).await);
     assert_eq!(code, ErrorCode::ConflictingTallyInput);
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 }
 
 #[tokio::test]
-async fn a_sum_needs_a_full_certificate_over_the_acked_freeze() {
-    let (h, own) = closed("freeze_certificate").await;
-    let req = request(&h, &own, &[], true);
+async fn a_sum_needs_a_quorum_certificate_over_the_acked_freeze() {
+    let (h, own) = closed("freeze_certificate", 4, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
     let f = req.freeze();
-    let cert_msg = |c: FreezeCertificate| HubToWarden::FreezeCertificate { certificate: c };
-    // Before the warden's own ack: refused, even with every signature valid.
-    let code = refused(push(&h, cert_msg(certificate(&h, &f, &[1, 2, 3]))).await);
+    // Before any ack and with no request on the hub: refused, even with valid signatures.
+    let (code, _) = refused(push(&h, cert_msg(certificate(&h, &f, &[2, 3, 4]))).await);
     assert_eq!(code, ErrorCode::InvalidState);
 
-    let reply = push(&h, HubToWarden::FreezeRequest { request: req }).await;
+    let reply = push(&h, freeze_msg(&req)).await;
     assert!(
         matches!(reply, Some(WardenToHub::FreezeAck(_))),
         "{reply:?}"
     );
-    let code = refused(push(&h, cert_msg(certificate(&h, &f, &[1, 2]))).await);
-    assert_eq!(code, ErrorCode::BadRequest, "nu - 1 acks");
-    let code = refused(push(&h, cert_msg(certificate(&h, &f, &[1, 2, 2]))).await);
+    let (code, _) = refused(push(&h, cert_msg(certificate(&h, &f, &[1, 2]))).await);
+    assert_eq!(code, ErrorCode::BadRequest, "below the quorum of 3");
+    let (code, _) = refused(push(&h, cert_msg(certificate(&h, &f, &[1, 2, 2]))).await);
     assert_eq!(code, ErrorCode::BadRequest, "a repeated index");
     let mut other = f.clone();
     other.counted_set_digest = [9; 32];
-    let code = refused(push(&h, cert_msg(certificate(&h, &other, &[1, 2, 3]))).await);
+    let (code, _) = refused(push(&h, cert_msg(certificate(&h, &other, &[1, 2, 3]))).await);
     assert_eq!(code, ErrorCode::ConflictingTallyInput, "another freeze");
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 
-    let valid = certificate(&h, &f, &[1, 2, 3]);
+    // A quorum of 3 of 4, the node among them.
+    let valid = certificate(&h, &f, &[1, 3, 4]);
     let reply = push(&h, cert_msg(valid.clone())).await;
     let Some(WardenToHub::ProvenPartial { partial, proof }) = reply.clone() else {
         panic!("expected a ProvenPartial, got {reply:?}");
@@ -174,4 +320,56 @@ async fn a_sum_needs_a_full_certificate_over_the_acked_freeze() {
     assert_eq!(proof, test_tally_proof(&f.counted_set_digest, &sums));
     assert_eq!(push(&h, cert_msg(valid)).await, reply, "re-sent unchanged");
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
+}
+
+#[tokio::test]
+async fn a_non_signer_checks_the_request_and_publishes_under_the_certificate() {
+    // nu = 4, quorum 3. Voter 1's package fails at the node only, voter 2's at warden 2 only,
+    // and the freeze carries the Ready messages of wardens 2-4, not the node's: voter 1 counts
+    // and the node cannot sum.
+    let (h, _own) = closed("freeze_non_signer", 4, 3, &[(1, 1), (2, 2)]).await;
+    let (r3, r4) = (sim_ready(&h, 3, &[]), sim_ready(&h, 4, &[]));
+    let req = request(&h, vec![sim_ready(&h, 2, &[2]), r3.clone(), r4.clone()]);
+    assert_eq!(req.set.excluded, vec![digest(&h, 2)]);
+    let (code, detail) = refused(push(&h, freeze_msg(&req)).await);
+    assert_eq!(code, ErrorCode::InvalidState, "{detail}");
+    assert!(detail.contains("does not open"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_exclusion"), 0);
+
+    let cert = certificate(&h, &req.freeze(), &[2, 3, 4]);
+    // The hub serves a valid request other than the certified one (warden 2 equivocated and
+    // left voter 2 out): refused, and nothing is bound.
+    let other = request(&h, vec![sim_ready(&h, 2, &[]), r3, r4]);
+    h.hub.with(|s| s.freeze_request = Some(other));
+    let (code, _) = refused(push(&h, cert_msg(cert.clone())).await);
+    assert_eq!(code, ErrorCode::BadRequest);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_exclusion"), 0);
+
+    h.hub.with(|s| s.freeze_request = Some(req.clone()));
+    match push(&h, cert_msg(cert.clone())).await {
+        Some(WardenToHub::Abstain(a)) => {
+            assert_eq!(a.exclusion_digest, req.set.exclusion_digest);
+            a.verify(&h.e.params, &trusted_all()).unwrap();
+        }
+        other => panic!("expected an Abstain, got {other:?}"),
+    }
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_exclusion"), 1);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
+}
+
+#[tokio::test]
+async fn an_empty_counted_set_publishes_nothing() {
+    // The only ballot fails at the node, which proves it: nothing is counted.
+    let (h, own) = closed("freeze_empty", 3, 1, &[(0, 1)]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    assert_eq!(req.counted_set_digest, counted_set_digest(&h.e.eid(), &[]));
+    let reply = push(&h, freeze_msg(&req)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+    let reply = push(&h, cert_msg(certificate(&h, &req.freeze(), &[1, 2, 3]))).await;
+    assert_eq!(reply, None);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 }

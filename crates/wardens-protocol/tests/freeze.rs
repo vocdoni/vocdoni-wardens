@@ -1,210 +1,406 @@
-//! Verified-mode freeze: the warden's freeze-request check, the unanimous certificate and the
-//! proven partial signature.
+//! Verified-mode freeze: the Ready quorum, complaints checked against the logged packages, `X`
+//! as the union of the lists, the quorum certificate and the proven partial signature.
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::*;
-use wardens_crypto::{Digest, Fp};
+use wardens_crypto::{Ciphertext, Digest, Fp, KemDecapsKey, h, warden_stream};
+use wardens_protocol::complaint::{
+    ComplaintError, ComplaintVerifier, Ready, ReadyEntry, complaint_digest, complaint_inputs,
+};
 use wardens_protocol::error::TallyError;
-use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest};
+use wardens_protocol::freeze::{
+    FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
+};
+use wardens_protocol::package::{Package, PackageLayout, build_package, parse_package, pkg_digest};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
-use wardens_protocol::tally::{ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage};
+use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage, select_counted};
 
 const HEAD: Digest = [7; 32];
 
-fn pkg(batch_no: u32, position: u32, voter: u8, digest: u8) -> LoggedPackage {
-    LoggedPackage {
-        batch_no,
-        position,
-        voter_id: [voter; 32],
-        digest: [digest; 32],
+/// A sound test verifier: the proof is a tag over the statement, and the verifier decapsulates
+/// with the warden's seed and accepts only a package that does not open.
+struct Decaps(Vec<[u8; 64]>);
+
+fn tag(index: u8, ek: &[u8], ct: &Ciphertext, ctx: &Digest, hi: &Digest) -> Vec<u8> {
+    h(
+        "freeze-test-complaint",
+        &[&[index], ek, ct.as_bytes(), ctx, hi],
+    )
+    .to_vec()
+}
+
+impl ComplaintVerifier for Decaps {
+    fn verify(
+        &self,
+        params: &ElectionParams,
+        index: u8,
+        ek: &[u8],
+        ct: &Ciphertext,
+        ctx: &Digest,
+        hi: &Digest,
+        proof: &[u8],
+    ) -> Result<(), ComplaintError> {
+        let invalid = |w: &str| Err(ComplaintError::Invalid(w.into()));
+        if proof != tag(index, ek, ct, ctx, hi).as_slice() {
+            return invalid("not a proof of this statement");
+        }
+        let seed = wardens_crypto::KemSeed::from_bytes(&self.0[usize::from(index - 1)]);
+        let dk = KemDecapsKey::from_seed(&seed);
+        if dk.encaps_key().to_bytes() != ek {
+            return invalid("wrong key");
+        }
+        let nf = usize::from(params.num_fields);
+        if warden_stream(&dk.decaps(ct), ctx, index, nf).0 == *hi {
+            return invalid("the package opens");
+        }
+        Ok(())
     }
 }
 
-/// Voter 1 votes twice (digests 1 then 4); voter 2 once (2); voter 3 once (3).
-fn log() -> Vec<LoggedPackage> {
-    vec![
-        pkg(0, 0, 1, 1),
-        pkg(0, 1, 2, 2),
-        pkg(0, 2, 3, 3),
-        pkg(1, 0, 1, 4),
-    ]
+struct World {
+    f: Fixture,
+    params: ElectionParams,
+    log: Vec<LoggedPackage>,
+    packages: BTreeMap<Digest, Package>,
+    eks: Vec<Vec<u8>>,
+    verifier: Decaps,
 }
 
-fn verified(f: &Fixture) -> ElectionParams {
-    let mut p = f.params.clone();
-    p.flags |= FLAG_VERIFIED;
-    p
-}
-
-fn report(f: &mut Fixture, params: &ElectionParams, index: u8, bad: &[u8]) -> ExclusionReport {
-    let bad = bad.iter().map(|b| [*b; 32]).collect();
-    let sk = &f.wardens[usize::from(index - 1)];
-    ExclusionReport::create(params.election_id, index, HEAD, bad, sk, &mut f.rng).unwrap()
-}
-
-/// nu = 3, theta = 2: `X` needs 2 reports. Wardens 1 and 2 report voter 1's last package (4).
-fn honest(f: &mut Fixture, params: &ElectionParams) -> FreezeRequest {
-    let reports = vec![
-        report(f, params, 1, &[4]),
-        report(f, params, 2, &[4]),
-        report(f, params, 3, &[]),
-    ];
-    let set = ExclusionSet::from_reports_min(params.election_id, HEAD, &reports, 2);
-    let counted = [pkg(0, 1, 2, 2), pkg(0, 2, 3, 3)];
-    FreezeRequest {
-        manifest: FinalManifest {
-            election_id: params.election_id,
-            batch_count: 2,
-            manifest_head: HEAD,
-        },
-        set,
-        reports,
-        counted_set_digest: counted_set_digest(&params.election_id, &counted),
+/// nu = 4, theta = 2 (quorum 3). Voter 0 honest (A); voter 1's package fails at warden 1 (B);
+/// voter 2's at warden 2 (C); voter 3 first sends one failing at warden 3 (E1), then an honest
+/// one (E2), so E1 is superseded and never needs a complaint.
+fn world(seed: u64) -> World {
+    let mut f = fixture(4, 2, 2, 1, 4, seed);
+    let mut params = f.params.clone();
+    params.flags |= FLAG_VERIFIED;
+    let layout = PackageLayout::new(&params);
+    let mut bytes = Vec::new();
+    for (voter, bad) in [
+        (0, None),
+        (1, Some(1)),
+        (2, Some(2)),
+        (3, Some(3)),
+        (3, None),
+    ] {
+        let vid = f.census[voter];
+        let mut p = build_package(&f.verified, &vid, &[1], &mut f.rng).unwrap();
+        if let Some(i) = bad {
+            p[layout.ct_range(i).unwrap().start + 3] ^= 1;
+        }
+        bytes.push(p);
     }
+    let mut log = Vec::new();
+    let mut packages = BTreeMap::new();
+    for (pos, b) in bytes.iter().enumerate() {
+        let pkg = parse_package(&params, b).unwrap();
+        log.push(LoggedPackage {
+            batch_no: 0,
+            position: pos as u32,
+            voter_id: pkg.voter_id,
+            digest: pkg_digest(b),
+        });
+        packages.insert(pkg_digest(b), pkg);
+    }
+    World {
+        eks: f.key_set.keys.iter().map(|k| k.ek.clone()).collect(),
+        verifier: Decaps(f.seeds.iter().map(|s| *s.as_bytes()).collect()),
+        f,
+        params,
+        log,
+        packages,
+    }
+}
+
+fn manifest(w: &World) -> FinalManifest {
+    FinalManifest {
+        election_id: w.params.election_id,
+        batch_count: 1,
+        manifest_head: HEAD,
+    }
+}
+
+impl World {
+    fn digest(&self, pos: usize) -> Digest {
+        self.log[pos].digest
+    }
+
+    /// Warden `index`'s Ready listing the packages at `positions`, with tag proofs.
+    fn ready(&mut self, index: u8, positions: &[usize]) -> (Ready, Vec<(Digest, Vec<u8>)>) {
+        let ek = &self.eks[usize::from(index - 1)];
+        let mut proofs = Vec::new();
+        let mut entries = Vec::new();
+        for &pos in positions {
+            let d = self.digest(pos);
+            let (ct, ctx, hi) = complaint_inputs(index, &self.packages[&d]).unwrap();
+            let proof = tag(index, ek, ct, &ctx, hi);
+            entries.push(ReadyEntry {
+                digest: d,
+                proof_digest: complaint_digest(&proof),
+            });
+            proofs.push((d, proof));
+        }
+        let sk = &self.f.wardens[usize::from(index - 1)];
+        let r = Ready::create(&manifest(self), index, entries, sk, &mut self.f.rng).unwrap();
+        (r, proofs)
+    }
+
+    /// A request over `readys` with `X` their union and the counted set that follows.
+    fn request(&self, readys: Vec<Ready>) -> FreezeRequest {
+        let set = ExclusionSet::from_digests(
+            self.params.election_id,
+            HEAD,
+            readys.iter().flat_map(|r| r.digests().copied()),
+        );
+        let counted = select_counted(&self.log, &set.as_set());
+        FreezeRequest {
+            manifest: manifest(self),
+            set,
+            readys,
+            counted_set_digest: counted_set_digest(&self.params.election_id, &counted),
+        }
+    }
+
+    fn check(
+        &self,
+        req: &FreezeRequest,
+        proofs: &BTreeMap<(u8, Digest), Vec<u8>>,
+    ) -> Result<wardens_protocol::freeze::Freeze, TallyError> {
+        let cx = FreezeContext {
+            params: &self.params,
+            trusted: &self.f.trusted,
+            eks: &self.eks,
+            log: &self.log,
+            packages: &self.packages,
+            proofs,
+            verifier: Some(&self.verifier),
+        };
+        req.check(&cx)
+    }
+}
+
+/// The honest request: Ready messages of wardens 1, 2 and 3 (warden 4's is late), and proofs.
+fn honest(w: &mut World) -> (FreezeRequest, BTreeMap<(u8, Digest), Vec<u8>>) {
+    let mut proofs = BTreeMap::new();
+    let mut readys = Vec::new();
+    for (i, pos) in [(1u8, vec![1]), (2, vec![2]), (3, vec![])] {
+        let (r, p) = w.ready(i, &pos);
+        proofs.extend(p.into_iter().map(|(d, b)| ((i, d), b)));
+        readys.push(r);
+    }
+    (w.request(readys), proofs)
 }
 
 #[test]
-fn honest_freeze_request_passes_and_names_the_counted_set() {
-    let mut f = fixture(3, 2, 3, 1, 1, 1);
-    let params = verified(&f);
-    let req = honest(&mut f, &params);
-    assert_eq!(req.set.excluded, vec![[4; 32]]);
-    let freeze = req.check(&params, &f.trusted, &log()).unwrap();
-    assert_eq!(freeze, req.freeze());
+fn honest_request_excludes_the_proven_packages() {
+    let mut w = world(1);
+    let (req, proofs) = honest(&mut w);
+    let mut x = vec![w.digest(1), w.digest(2)];
+    x.sort();
+    assert_eq!(req.set.excluded, x);
+    assert_eq!(w.check(&req, &proofs).unwrap(), req.freeze());
+    // Counted: voter 0's package and voter 3's last; the superseded E1 needed no complaint.
+    let counted = [w.log[0], w.log[4]];
+    assert_eq!(
+        req.counted_set_digest,
+        counted_set_digest(&w.params.election_id, &counted)
+    );
+}
+
+#[test]
+fn a_request_needs_a_quorum_of_distinct_readys() {
+    let mut w = world(2);
+    let (req, proofs) = honest(&mut w);
+    let mut few = req.clone();
+    few.readys.pop();
+    let few = w.request(few.readys);
+    assert_eq!(
+        w.check(&few, &proofs),
+        Err(TallyError::TooFewReadys { got: 2, need: 3 })
+    );
+    let mut dup = req.clone();
+    dup.readys[2] = dup.readys[1].clone();
+    let dup = w.request(dup.readys);
+    assert_eq!(w.check(&dup, &proofs), Err(TallyError::DuplicateIndex(2)));
+    // A Ready moved to another index does not verify for it.
+    let mut forged = req;
+    forged.readys[2].index = 4;
+    assert!(matches!(
+        w.check(&forged, &proofs),
+        Err(TallyError::Signature(_))
+    ));
+}
+
+#[test]
+fn x_must_be_the_union_of_the_lists() {
+    let mut w = world(3);
+    let (mut req, proofs) = honest(&mut w);
+    // Drop C from X: voter 2 would count without anyone being able to open its share at 2.
+    let keep = w.digest(1);
+    req.set = ExclusionSet::from_digests(w.params.election_id, HEAD, [keep]);
+    let counted = select_counted(&w.log, &req.set.as_set());
+    req.counted_set_digest = counted_set_digest(&w.params.election_id, &counted);
+    assert_eq!(w.check(&req, &proofs), Err(TallyError::ExclusionMismatch));
+}
+
+#[test]
+fn a_false_complaint_makes_the_request_invalid() {
+    let mut w = world(4);
+    let (req, mut proofs) = honest(&mut w);
+    // Warden 3 lists voter 0's package, which opens: its tag proof is refused.
+    let (liar, p) = w.ready(3, &[0]);
+    proofs.extend(p.into_iter().map(|(d, b)| ((3, d), b)));
+    let mut readys = req.readys.clone();
+    readys[2] = liar;
+    let lying = w.request(readys);
+    match w.check(&lying, &proofs) {
+        Err(TallyError::BadComplaint {
+            index: 3, reason, ..
+        }) => {
+            assert!(reason.contains("opens"), "{reason}")
+        }
+        other => panic!("expected BadComplaint, got {other:?}"),
+    }
+    // Warden 3 cannot list the superseded E1 either.
+    let (stale, p) = w.ready(3, &[3]);
+    proofs.extend(p.into_iter().map(|(d, b)| ((3, d), b)));
+    let mut readys = req.readys.clone();
+    readys[2] = stale;
+    let stale = w.request(readys);
+    assert!(matches!(
+        w.check(&stale, &proofs),
+        Err(TallyError::NotFinal { index: 3, .. })
+    ));
+}
+
+#[test]
+fn every_complaint_must_be_the_signed_valid_proof() {
+    let mut w = world(5);
+    let (req, proofs) = honest(&mut w);
+    let b = (1u8, w.digest(1));
+    let mut swapped = proofs.clone();
+    swapped.insert(b, vec![0; 32]);
+    assert!(matches!(
+        w.check(&req, &swapped),
+        Err(TallyError::BadComplaint { index: 1, .. })
+    ));
+    // A valid proof, but warden 1 signed the digest of another one.
+    let entry = ReadyEntry {
+        digest: b.1,
+        proof_digest: complaint_digest(b"another proof"),
+    };
+    let sk = &w.f.wardens[0];
+    let unsigned = Ready::create(&manifest(&w), 1, vec![entry], sk, &mut w.f.rng).unwrap();
+    let mut readys = req.readys.clone();
+    readys[0] = unsigned;
+    match w.check(&w.request(readys), &proofs) {
+        Err(TallyError::BadComplaint {
+            index: 1, reason, ..
+        }) => {
+            assert!(reason.contains("not the signed one"), "{reason}")
+        }
+        other => panic!("expected BadComplaint, got {other:?}"),
+    }
+    let mut missing = proofs.clone();
+    missing.remove(&b);
+    assert!(matches!(
+        w.check(&req, &missing),
+        Err(TallyError::BadComplaint { index: 1, .. })
+    ));
+    // No verifier: refused, never accepted.
+    let cx = FreezeContext {
+        params: &w.params,
+        trusted: &w.f.trusted,
+        eks: &w.eks,
+        log: &w.log,
+        packages: &w.packages,
+        proofs: &proofs,
+        verifier: None,
+    };
+    match req.check(&cx) {
+        Err(TallyError::BadComplaint { reason, .. }) => {
+            assert!(reason.contains("no complaint verifier"), "{reason}")
+        }
+        other => panic!("expected BadComplaint, got {other:?}"),
+    }
 }
 
 #[test]
 fn a_resurrected_package_changes_the_counted_set_digest() {
-    let mut f = fixture(3, 2, 3, 1, 1, 2);
-    let params = verified(&f);
-    let mut req = honest(&mut f, &params);
-    // Voter 1's last package is excluded; counting the earlier one (1) instead is refused.
-    let resurrected = [pkg(0, 0, 1, 1), pkg(0, 1, 2, 2), pkg(0, 2, 3, 3)];
-    req.counted_set_digest = counted_set_digest(&params.election_id, &resurrected);
-    assert_eq!(
-        req.check(&params, &f.trusted, &log()),
-        Err(TallyError::CountedSetMismatch)
-    );
-}
-
-#[test]
-fn freeze_request_refuses_a_set_off_the_threshold_rule() {
-    let mut f = fixture(3, 2, 3, 1, 1, 3);
-    let params = verified(&f);
-    let mut req = honest(&mut f, &params);
-    // The union of the reports (one report suffices) is not the verified-mode rule.
-    let r3 = report(&mut f, &params, 3, &[2]);
-    req.reports[2] = r3;
-    req.set = ExclusionSet::from_reports(params.election_id, HEAD, &req.reports);
-    let counted = [pkg(0, 2, 3, 3)];
-    req.counted_set_digest = counted_set_digest(&params.election_id, &counted);
-    assert_eq!(
-        req.check(&params, &f.trusted, &log()),
-        Err(TallyError::ExclusionMismatch)
-    );
-}
-
-#[test]
-fn freeze_request_needs_theta_distinct_valid_reports() {
-    let mut f = fixture(3, 2, 3, 1, 1, 4);
-    let params = verified(&f);
-    let req = honest(&mut f, &params);
-
-    let mut few = req.clone();
-    few.reports.truncate(1);
-    assert!(matches!(
-        few.check(&params, &f.trusted, &log()),
-        Err(TallyError::TooFewReports { got: 1, theta: 2 })
-    ));
-
-    let mut dup = req.clone();
-    dup.reports[1] = dup.reports[0].clone();
-    assert_eq!(
-        dup.check(&params, &f.trusted, &log()),
-        Err(TallyError::DuplicateIndex(1))
-    );
-
-    let mut forged = req.clone();
-    forged.reports[2].index = 1;
-    forged.reports.swap(0, 2);
-    forged.reports.truncate(2);
-    assert!(matches!(
-        forged.check(&params, &f.trusted, &log()),
-        Err(TallyError::Signature(_))
-    ));
-
+    let mut w = world(6);
+    let (mut req, proofs) = honest(&mut w);
+    // Voter 3's last package counts, never its earlier E1.
+    let resurrected = [w.log[0], w.log[3]];
+    req.counted_set_digest = counted_set_digest(&w.params.election_id, &resurrected);
+    assert_eq!(w.check(&req, &proofs), Err(TallyError::CountedSetMismatch));
     let mut other_head = req;
-    other_head.counted_set_digest = [0; 32];
     other_head.manifest.manifest_head = [8; 32];
     assert_eq!(
-        other_head.check(&params, &f.trusted, &log()),
+        w.check(&other_head, &proofs),
         Err(TallyError::MismatchedInputs)
     );
 }
 
 #[test]
-fn certificate_needs_every_warden_over_one_freeze() {
-    let mut f = fixture(3, 2, 3, 1, 1, 5);
-    let params = verified(&f);
-    let freeze = honest(&mut f, &params).freeze();
-    let acks: Vec<FreezeAck> = (1..=3u8)
+fn certificate_needs_a_quorum_over_one_freeze() {
+    let mut w = world(7);
+    let freeze = honest(&mut w).0.freeze();
+    let acks: Vec<FreezeAck> = (1..=4u8)
         .map(|i| {
-            FreezeAck::create(
-                freeze.clone(),
-                i,
-                &f.wardens[usize::from(i - 1)],
-                &mut f.rng,
-            )
-            .unwrap()
+            let sk = &w.f.wardens[usize::from(i - 1)];
+            FreezeAck::create(freeze.clone(), i, sk, &mut w.f.rng).unwrap()
         })
         .collect();
-    let cert = FreezeCertificate {
+    let cert = |acks: Vec<FreezeAck>| FreezeCertificate {
         freeze: freeze.clone(),
-        acks: acks.clone(),
+        acks,
     };
-    cert.verify(&params, &f.trusted).unwrap();
-
-    let mut short = cert.clone();
-    short.acks.pop();
+    let (params, trusted) = (&w.params, &w.f.trusted);
+    cert(acks.clone()).verify(params, trusted).unwrap();
+    cert(acks[1..].to_vec()).verify(params, trusted).unwrap();
     assert_eq!(
-        short.verify(&params, &f.trusted),
-        Err(TallyError::IncompleteCertificate { got: 2, nu: 3 })
+        cert(acks[2..].to_vec()).verify(params, trusted),
+        Err(TallyError::IncompleteCertificate { got: 2, need: 3 })
     );
-
-    let mut dup = cert.clone();
-    dup.acks[2] = dup.acks[1].clone();
+    let mut dup = acks[..3].to_vec();
+    dup[2] = dup[1].clone();
     assert_eq!(
-        dup.verify(&params, &f.trusted),
+        cert(dup).verify(params, trusted),
         Err(TallyError::DuplicateIndex(2))
     );
-
     // An ack moved to another index does not verify for that index.
-    let mut forged = cert.clone();
-    forged.acks[0] = FreezeAck {
-        index: 1,
+    let mut forged = acks[..3].to_vec();
+    forged[0] = FreezeAck {
+        index: 4,
         ..acks[1].clone()
     };
     assert!(matches!(
-        forged.verify(&params, &f.trusted),
+        cert(forged).verify(params, trusted),
         Err(TallyError::Signature(_))
     ));
-
     // A warden's ack over another freeze cannot complete this certificate.
     let mut other = freeze.clone();
     other.exclusion_digest = [9; 32];
-    let mut split = cert;
-    split.acks[0] = FreezeAck::create(other, 1, &f.wardens[0], &mut f.rng).unwrap();
+    let mut split = acks[..3].to_vec();
+    split[0] = FreezeAck::create(other, 1, &w.f.wardens[0], &mut w.f.rng).unwrap();
     assert_eq!(
-        split.verify(&params, &f.trusted),
+        cert(split).verify(params, trusted),
         Err(TallyError::FreezeMismatch)
     );
 }
 
 #[test]
 fn counted_set_digest_binds_order_and_content() {
+    let pkg = |position: u32, voter: u8, digest: u8| LoggedPackage {
+        batch_no: 0,
+        position,
+        voter_id: [voter; 32],
+        digest: [digest; 32],
+    };
     let eid = [3u8; 32];
-    let a = [pkg(0, 0, 1, 1), pkg(0, 1, 2, 2)];
-    let b = [pkg(0, 1, 2, 2), pkg(0, 0, 1, 1)];
+    let a = [pkg(0, 1, 1), pkg(1, 2, 2)];
+    let b = [pkg(1, 2, 2), pkg(0, 1, 1)];
     assert_ne!(counted_set_digest(&eid, &a), counted_set_digest(&eid, &b));
     assert_ne!(
         counted_set_digest(&eid, &a),
@@ -229,8 +425,8 @@ fn counted_set_digest_binds_order_and_content() {
 #[test]
 fn proven_partial_binds_counted_set_and_proof() {
     use wardens_protocol::tally::PartialResult;
-    let mut f = fixture(3, 2, 3, 1, 1, 6);
-    let params = verified(&f);
+    let mut w = world(8);
+    let params = w.params.clone();
     let sums = [Fp::from(5u8)];
     let p = PartialResult::create_proven(
         params.election_id,
@@ -240,35 +436,36 @@ fn proven_partial_binds_counted_set_and_proof() {
         [2; 32],
         b"proof",
         &sums,
-        &f.wardens[1],
-        &mut f.rng,
+        &w.f.wardens[1],
+        &mut w.f.rng,
     )
     .unwrap();
-    p.verify_proven(&params, &f.trusted, &[2; 32], b"proof")
+    let trusted = &w.f.trusted;
+    p.verify_proven(&params, trusted, &[2; 32], b"proof")
         .unwrap();
     assert!(
-        p.verify_proven(&params, &f.trusted, &[2; 32], b"other")
+        p.verify_proven(&params, trusted, &[2; 32], b"other")
             .is_err()
     );
     assert!(
-        p.verify_proven(&params, &f.trusted, &[3; 32], b"proof")
+        p.verify_proven(&params, trusted, &[3; 32], b"proof")
             .is_err()
     );
     // Separate tags: neither kind of partial passes for the other.
-    assert!(p.verify(&params, &f.trusted).is_err());
+    assert!(p.verify(&params, trusted).is_err());
     let plain = PartialResult::create(
         params.election_id,
         2,
         HEAD,
         [1; 32],
         &sums,
-        &f.wardens[1],
-        &mut f.rng,
+        &w.f.wardens[1],
+        &mut w.f.rng,
     )
     .unwrap();
     assert!(
         plain
-            .verify_proven(&params, &f.trusted, &[2; 32], b"proof")
+            .verify_proven(&params, trusted, &[2; 32], b"proof")
             .is_err()
     );
 }

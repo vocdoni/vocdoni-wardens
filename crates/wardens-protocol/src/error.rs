@@ -175,6 +175,16 @@ pub enum TallyError {
     CountedSetMismatch,
     #[error("freeze ack is over another freeze")]
     FreezeMismatch,
-    #[error("freeze certificate holds {got} acks, nu is {nu}")]
-    IncompleteCertificate { got: usize, nu: u8 },
+    #[error("freeze certificate holds {got} acks, it needs {need} to nu")]
+    IncompleteCertificate { got: usize, need: usize },
+    #[error("{got} Ready messages, the freeze quorum is {need}")]
+    TooFewReadys { got: usize, need: usize },
+    #[error("Ready of index {index} lists {digest:02x?}, which is not a final package of the log")]
+    NotFinal { index: u8, digest: [u8; 32] },
+    #[error("complaint of index {index} against {digest:02x?}: {reason}")]
+    BadComplaint {
+        index: u8,
+        digest: [u8; 32],
+        reason: String,
+    },
 }

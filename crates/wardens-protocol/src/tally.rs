@@ -143,8 +143,8 @@ impl ExclusionSet {
         Self::from_reports_min(election_id, manifest_head, reports, 1)
     }
 
-    /// `X` = digests named by at least `min_reports` distinct report indices (see
-    /// `ElectionParams::exclusion_min_reports`); a repeated index counts once.
+    /// `X` = digests named by at least `min_reports` distinct report indices; a repeated index
+    /// counts once.
     pub fn from_reports_min(
         election_id: ElectionId,
         manifest_head: Digest,
@@ -161,6 +161,25 @@ impl ExclusionSet {
             .into_iter()
             .filter(|(_, who)| who.len() >= min_reports)
             .map(|(d, _)| d)
+            .collect();
+        ExclusionSet {
+            exclusion_digest: exclusion_digest(&election_id, &manifest_head, &excluded),
+            election_id,
+            manifest_head,
+            excluded,
+        }
+    }
+
+    /// `X` = the given digests (verified mode: the union of the frozen Ready lists).
+    pub fn from_digests(
+        election_id: ElectionId,
+        manifest_head: Digest,
+        digests: impl IntoIterator<Item = Digest>,
+    ) -> ExclusionSet {
+        let excluded: Vec<Digest> = digests
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         ExclusionSet {
             exclusion_digest: exclusion_digest(&election_id, &manifest_head, &excluded),
@@ -456,6 +475,14 @@ pub fn select_counted(log: &[LoggedPackage], excluded: &BTreeSet<Digest>) -> Vec
         .collect();
     counted.sort_by_key(|p| (p.batch_no, p.position));
     counted
+}
+
+/// Digests of every voter's final package (the packages a Ready may list).
+pub fn final_digests(log: &[LoggedPackage]) -> BTreeSet<Digest> {
+    select_counted(log, &BTreeSet::new())
+        .into_iter()
+        .map(|p| p.digest)
+        .collect()
 }
 
 /// Adds one package's recovered shares into the running partial sums.

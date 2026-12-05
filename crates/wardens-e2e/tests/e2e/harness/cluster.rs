@@ -6,12 +6,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use wardens_crypto::WardenSigningKey;
+use wardens_crypto::{KemDecapsKey, KemSeed, WardenSigningKey};
 use wardens_hub::hooks::HubHooks;
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_node::hooks::NodeHooks;
 use wardens_node::{NodeTimeouts, WardenConfig, WardenHandle};
 use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::complaint::ComplaintVerifier;
+use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver};
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::state::ElectionState;
@@ -59,6 +61,9 @@ pub struct ClusterConfig {
     pub freeze_attack: Option<wardens_hub::hooks::FreezeAttack>,
     /// The hub appends batch 0's first package to every later offer (a replaying hub).
     pub replay_logged: bool,
+    /// The test complaint pair on the hub and every warden: the verifier decapsulates with the
+    /// seeds the cluster captures.
+    pub complaints: bool,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -93,6 +98,7 @@ impl ClusterConfig {
             provers: Vec::new(),
             freeze_attack: None,
             replay_logged: false,
+            complaints: false,
         }
     }
 }
@@ -120,6 +126,26 @@ pub struct Cluster {
     seeds: SeedLog,
     client: HubClient,
     organizer: Arc<Organizer>,
+    complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
+}
+
+/// The test complaint verifier over the seeds the cluster captured.
+fn decaps_verifier(seeds: &SeedLog) -> Arc<dyn ComplaintVerifier> {
+    let seeds = seeds.clone();
+    Arc::new(DecapsComplaintVerifier::new(Arc::new(
+        move |ek: &[u8]| {
+            let all: Vec<[u8; 64]> = seeds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .copied()
+                .collect();
+            all.iter().find_map(|b| {
+                let seed = KemSeed::from_bytes(b);
+                (KemDecapsKey::from_seed(&seed).encaps_key().to_bytes() == ek).then_some(seed)
+            })
+        },
+    )))
 }
 
 fn init_tracing() {
@@ -210,13 +236,15 @@ impl Cluster {
         hub_config.tally_verifier = cfg.hub_tally_verifier.clone();
         hub_config.freeze_attack = cfg.freeze_attack;
         hub_config.replay_logged = cfg.replay_logged;
+        let seeds: SeedLog = Arc::default();
+        let complaint_verifier = cfg.complaints.then(|| decaps_verifier(&seeds));
+        hub_config.complaint_verifier = complaint_verifier.clone();
         let hub = wardens_hub::run(hub_config.clone())
             .await
             .expect("hub start");
         hub_config.listen = hub.addr;
         let hub_url = format!("http://{}", hub.addr);
 
-        let seeds: SeedLog = Arc::default();
         let mut wardens = Vec::new();
         for i in 1..=cfg.n_wardens {
             let dir = root.join(format!("warden-{i}"));
@@ -231,6 +259,10 @@ impl Cluster {
                 None if cfg.without_prover.contains(&i) => None,
                 None => cfg.node_prover.clone(),
             };
+            if cfg.complaints {
+                config.complaint_prover = Some(Arc::new(TagComplaintProver));
+                config.complaint_verifier = complaint_verifier.clone();
+            }
             let hooks = cfg.node_hooks.get(i - 1).cloned().unwrap_or_default();
             config.hooks = with_capture(hooks, i, &seeds);
             let handle = wardens_node::run(config.clone())
@@ -252,6 +284,7 @@ impl Cluster {
             seeds,
             client,
             organizer,
+            complaint_verifier,
         };
         let all: Vec<usize> = (1..=cfg.n_wardens).collect();
         cluster.wait_connected(&all, CONNECT_TIMEOUT).await;
@@ -303,6 +336,13 @@ impl Cluster {
 
     pub fn warden_key(&self, i: usize) -> &'static WardenSigningKey {
         warden_sk(i)
+    }
+
+    /// The test complaint verifier (`ClusterConfig::complaints`).
+    pub fn complaint_verifier(&self) -> Arc<dyn ComplaintVerifier> {
+        self.complaint_verifier
+            .clone()
+            .expect("cluster without the test complaint pair")
     }
 
     // ------------------------------------------------------------ hub lifecycle
@@ -605,6 +645,7 @@ impl Cluster {
                 &e.id,
                 &self.trusted,
                 &super::proofs::WitnessTallyVerifier,
+                self.complaint_verifier().as_ref(),
                 None,
             )
             .await

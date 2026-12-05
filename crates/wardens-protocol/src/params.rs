@@ -18,7 +18,7 @@ pub const MAX_CENSUS: u32 = 1_000_000;
 pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
 pub const FLAG_ALLOW_THETA_ONE: u8 = 0x01;
 /// Verified mode: the hub and every warden refuse a package without a valid ballot proof, and an
-/// exclusion needs `nu - theta + 1` reports (README "Verified mode").
+/// exclusion needs a valid complaint proof (README "Verified mode").
 pub const FLAG_VERIFIED: u8 = 0x02;
 const KNOWN_FLAGS: u8 = FLAG_ALLOW_THETA_ONE | FLAG_VERIFIED;
 
@@ -199,14 +199,11 @@ impl ElectionParams {
         self.flags & FLAG_VERIFIED != 0
     }
 
-    /// Distinct reports that exclude a package: any one, or in verified mode enough that fewer
-    /// than theta wardens could open it, so one lying warden cannot exclude an honest ballot.
-    pub fn exclusion_min_reports(&self) -> usize {
-        if self.verified() {
-            usize::from(self.nu.saturating_sub(self.theta)) + 1
-        } else {
-            1
-        }
+    /// `r = floor((nu + theta - 1) / 2) + 1`: the Ready messages a verified freeze carries and the
+    /// acks its certificate holds. Two quorums share `2r - nu > theta - 1` wardens, so at least
+    /// one honest warden, and an honest warden acks one freeze only.
+    pub fn freeze_quorum(&self) -> usize {
+        (usize::from(self.nu) + usize::from(self.theta).saturating_sub(1)) / 2 + 1
     }
 
     /// 1-based committee index of `id`.

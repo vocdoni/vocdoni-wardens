@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wardens_crypto::WardenPublicKey;
+use wardens_protocol::complaint::ComplaintVerifier;
 use wardens_protocol::tally_proof::TallyVerifier;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{DEFAULT_MAX_BATCH, DEFAULT_MAX_QUEUED_BATCHES};
@@ -27,9 +28,10 @@ pub struct HubTimeouts {
     pub ack_timeout: Duration,
     /// `KeyCeremony` -> `Failed{CeremonyTimeout}`.
     pub ceremony_timeout: Duration,
-    /// `Closing` -> freeze with >= theta reports. Every close with a committee member down
-    /// waits this long, so it is kept short (default 30 s); it must still exceed the report time
-    /// of the slowest healthy warden, or the freeze settles for the theta fastest.
+    /// `Closing` -> freeze with >= theta reports (verified: a freeze quorum of Ready messages).
+    /// Every close with a committee member down waits this long, so it is kept short (default
+    /// 30 s); it must still exceed the report time of the slowest healthy warden, which in a
+    /// verified election includes proving its complaints (README "Sizing").
     pub report_timeout: Duration,
     /// `Closing`/`Tallying` -> `Failed{TallyTimeout}`, measured from entering `Closing`.
     pub tally_deadline: Duration,
@@ -77,6 +79,9 @@ pub struct HubConfig {
     /// Checks the tally proof of every partial of a verified election; without one, verified
     /// elections are refused.
     pub tally_verifier: Option<Arc<dyn TallyVerifier>>,
+    /// Checks the complaint proofs of every Ready of a verified election; without one, verified
+    /// elections are refused.
+    pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::HubHooks,
     /// Test hook: startup pause after the listener is bound and before persisted elections
@@ -113,6 +118,13 @@ impl fmt::Debug for HubConfig {
             .field(
                 "tally_verifier",
                 &self.tally_verifier.as_ref().map(|_| "<tally verifier>"),
+            )
+            .field(
+                "complaint_verifier",
+                &self
+                    .complaint_verifier
+                    .as_ref()
+                    .map(|_| "<complaint verifier>"),
             );
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
@@ -141,6 +153,7 @@ impl HubConfig {
             timeouts: HubTimeouts::default(),
             validator: None,
             tally_verifier: None,
+            complaint_verifier: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::HubHooks::default(),
             #[cfg(feature = "test-hooks")]
