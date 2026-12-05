@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use ballot::mode::BallotMode;
 use ballot::params::Level;
 use circuit::validator::StarkValidator;
-use common::{Cluster, Election, Setup, build_ballots, expected_tally, timeouts};
+use common::{Cluster, Election, NoComplaints, Setup, build_ballots, expected_tally, timeouts};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tally_poc::wardens::{WardensTallyProver, WardensTallyVerifier};
@@ -134,15 +134,23 @@ async fn verified_tally_and_voter_receipts() {
     let tally = close_and_tally(&c, &e, &ballots).await;
     eprintln!("close, freeze and proven tally in {:?}", t.elapsed());
 
+    // Every Ready is in the freeze; the certificate stops at the quorum r = 4 of ν = 5, θ = 3.
     let freeze = c.client.freeze(&e.id()).await.expect("freeze");
-    assert_eq!(freeze.certificate.expect("certificate").acks.len(), 5);
+    assert_eq!(freeze.summary.expect("freeze").ready_indices.len(), 5);
+    assert_eq!(freeze.certificate.expect("certificate").acks.len(), 4);
     let audit = auditor(&e);
     let audit: Option<&dyn BallotValidator> = Some(&audit);
     let t = Instant::now();
-    let out =
-        verify_verified_election(&c.client, &e.id(), &c.trusted, &WardensTallyVerifier, audit)
-            .await
-            .expect("verify verified election");
+    let out = verify_verified_election(
+        &c.client,
+        &e.id(),
+        &c.trusted,
+        &WardensTallyVerifier,
+        &NoComplaints,
+        audit,
+    )
+    .await
+    .expect("verify verified election");
     eprintln!("verified election with ballot audit in {:?}", t.elapsed());
     assert_eq!(out.state, ElectionState::Finished);
     assert_eq!(out.tally, tally);
@@ -150,7 +158,7 @@ async fn verified_tally_and_voter_receipts() {
     assert_eq!(out.consistency, Consistency::Consistent);
 
     let t = Instant::now();
-    let data = fetch_verified_election_data(&c.client, &e.id(), true)
+    let data = fetch_verified_election_data(&c.client, &e.id(), true, &NoComplaints)
         .await
         .expect("fetch");
     assert_eq!(data.evidence.proofs.len(), usize::from(NU));
@@ -163,6 +171,7 @@ async fn verified_tally_and_voter_receipts() {
             r,
             d,
             &WardensTallyVerifier,
+            &NoComplaints,
             v,
         )
     };
@@ -330,9 +339,16 @@ async fn verified_lying_wardens_are_rejected() {
                 .is_none()
         );
     }
-    let out = verify_verified_election(&c.client, &e.id(), &c.trusted, &WardensTallyVerifier, None)
-        .await
-        .expect("verify verified election");
+    let out = verify_verified_election(
+        &c.client,
+        &e.id(),
+        &c.trusted,
+        &WardensTallyVerifier,
+        &NoComplaints,
+        None,
+    )
+    .await
+    .expect("verify verified election");
     assert_eq!((out.tally, out.partials), (tally, 3));
     c.shutdown().await;
 }

@@ -67,9 +67,9 @@ opt-level = 3
 
 # Temporary: build against the local wardens verified-tally checkout until it is pushed and pinned by rev.
 [patch."https://github.com/vocdoni/vocdoni-wardens"]
-wardens-protocol = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-b4bb157/crates/wardens-protocol" }
-wardens-crypto = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-b4bb157/crates/wardens-crypto" }
-wardens-hub = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-b4bb157/crates/wardens-hub" }
-wardens-node = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-b4bb157/crates/wardens-node" }
-wardens-sdk = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-b4bb157/crates/wardens-sdk" }
-csp = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-b4bb157/crates/csp" }
+wardens-protocol = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-e375ae2/crates/wardens-protocol" }
+wardens-crypto = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-e375ae2/crates/wardens-crypto" }
+wardens-hub = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-e375ae2/crates/wardens-hub" }
+wardens-node = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-e375ae2/crates/wardens-node" }
+wardens-sdk = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-e375ae2/crates/wardens-sdk" }
+csp = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-e375ae2/crates/csp" }

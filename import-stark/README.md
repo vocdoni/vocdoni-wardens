@@ -223,9 +223,9 @@ the unpushed checkout named under [Architecture](#architecture).
 The vocdoni-wardens crates come in as git dependencies pinned to
 [vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens) commit `55e58b5`, overridden by a
 temporary `[patch]` block in the root `Cargo.toml` that builds against a local checkout of the
-unpushed commit `b4bb157` of the `feat/verified-tally` branch (package version 3, where one SHAKE256
+unpushed commit `e375ae2` of the `feat/verified-tally` branch (package version 3, where one SHAKE256
 stream per warden gives its masks and `h_i`; verified mode, the freeze certificate, the tally
-proof hooks and replay refusal). To work on both repos at once, point the six entries in the root `Cargo.toml` at a local
+and complaint proof hooks, the Ready quorum freeze and replay refusal). To work on both repos at once, point the six entries in the root `Cargo.toml` at a local
 checkout with `path = "../vocdoni-wardens/crates/…"`.
 
 The proof has six tables. Each one does one job and passes values to the others over LogUp

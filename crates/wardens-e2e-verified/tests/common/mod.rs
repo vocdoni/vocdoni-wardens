@@ -22,10 +22,11 @@ use csp::{
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tally_poc::wardens::{WardensTallyProver, WardensTallyVerifier};
-use wardens_crypto::{UserSigningKey, os_rng};
+use wardens_crypto::{Ciphertext, Digest, UserSigningKey, os_rng};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_node::{WardenConfig, WardenHandle, identity};
 use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::complaint::{ComplaintError, ComplaintVerifier};
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{
     ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
@@ -49,10 +50,30 @@ pub fn timeouts() -> HubTimeouts {
         ack_timeout: Duration::from_secs(20),
         ceremony_timeout: Duration::from_secs(30),
         report_timeout: Duration::from_secs(10),
+        ready_deadline: Duration::from_secs(60),
         tally_deadline: Duration::from_secs(120),
         partial_grace: Duration::from_millis(300),
         tick: Duration::from_millis(200),
         auth_timeout: Duration::from_secs(60),
+        transfer_idle: Duration::from_secs(60),
+    }
+}
+
+/// Refuses every complaint: the honest-only elections here never need one.
+pub struct NoComplaints;
+
+impl ComplaintVerifier for NoComplaints {
+    fn verify(
+        &self,
+        _: &ElectionParams,
+        _: u8,
+        _: &[u8],
+        _: &Ciphertext,
+        _: &Digest,
+        _: &Digest,
+        _: &[u8],
+    ) -> Result<(), ComplaintError> {
+        Err(ComplaintError::Invalid("no complaint expected".into()))
     }
 }
 
@@ -179,6 +200,7 @@ impl Cluster {
         cfg.validator = Some(validator.clone());
         if setup.verified {
             cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
+            cfg.complaint_verifier = Some(Arc::new(NoComplaints));
         }
         cfg.alter_offered_e = setup.alter_offered_e;
         cfg.replay_logged = setup.replay_logged;
