@@ -109,7 +109,6 @@ async fn verified_tally_and_voter_receipts() {
     assert!(index == 1 || index == 2, "{index}");
     wardens_sdk::verify_rejection(
         &e.keys,
-        &c.client().election(&e.id).await.unwrap().key_set.unwrap(),
         &b0[5].package,
         index,
         &proof,
@@ -667,10 +666,10 @@ async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_held_packages_are_readmitted_before_the_close() {
-    // As above, but the close comes long before quarantine_timeout: the held honest package is
-    // offered again before the manifest is fixed, so the lying NACK costs it nothing.
+    // As above, but the close comes before quarantine_timeout: the close waits until the held
+    // honest package is offered again and logged, so the lying NACK costs it only a delay.
     let mut cfg = verified_cluster(4, Duration::from_secs(20));
-    cfg.hub.quarantine_timeout = Duration::from_secs(600);
+    cfg.hub.quarantine_timeout = Duration::from_secs(5);
     cfg.node_hooks = vec![NodeHooks {
         nack_openable: true,
         ..NodeHooks::default()
@@ -681,7 +680,13 @@ async fn verified_held_packages_are_readmitted_before_the_close() {
     let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
     let d0 = pkg_digest(&ballots[0].package);
     assert_eq!(c.submit(&e, ballots).await.quarantined, vec![d0]);
-    c.close(&e).await;
+    assert_eq!(c.close(&e).await, ElectionState::Ready, "the close waits");
+    c.wait_state(
+        &e.id,
+        |s| s != ElectionState::Ready,
+        Duration::from_secs(60),
+    )
+    .await;
     assert!(matches!(
         c.client().package_status(&e.id, &d0).await.unwrap(),
         wardens_protocol::wire::PackageStatus::Logged { .. }

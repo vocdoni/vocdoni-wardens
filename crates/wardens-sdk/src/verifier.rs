@@ -725,7 +725,6 @@ async fn check_fetched_complaints(
 /// proved that its share of `package` does not open, against its key in the verified key set.
 pub fn verify_rejection(
     keys: &wardens_protocol::ceremony::VerifiedKeySet,
-    key_set: &ElectionKeySet,
     package: &[u8],
     index: u8,
     proof: &[u8],
@@ -738,13 +737,13 @@ pub fn verify_rejection(
     })?;
     let ek = usize::from(index)
         .checked_sub(1)
-        .and_then(|k| key_set.keys.get(k))
+        .and_then(|k| keys.eks.get(k))
         .ok_or(TallyError::BadIndex(index))?;
     wardens_protocol::complaint::verify_complaint(
         Some(verifier),
         params,
         index,
-        &ek.ek,
+        &ek.to_bytes(),
         &pkg,
         proof,
     )

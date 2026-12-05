@@ -14,8 +14,9 @@ use wardens_protocol::wire::{DEFAULT_MAX_BATCH, DEFAULT_MAX_QUEUED_BATCHES};
 /// Default of [`HubConfig::batch_queue_wait`]: well inside the SDK's 60 s retry budget.
 pub const DEFAULT_BATCH_QUEUE_WAIT: Duration = Duration::from_secs(5);
 
-/// Default of [`HubConfig::transfer_budget`].
-pub const DEFAULT_TRANSFER_BUDGET: usize = 1 << 30;
+/// Default of [`HubConfig::transfer_budget`]: three of the largest warden messages, as one
+/// session holds at most a third.
+pub const DEFAULT_TRANSFER_BUDGET: usize = 3 * crate::sessions::MAX_WARDEN_TRANSFER;
 
 /// One registry entry: a warden identity key and a display name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,8 +57,9 @@ pub struct HubTimeouts {
     /// Verified elections: a package held in quarantine without a valid complaint for this
     /// long is offered again (README "Admission-time complaints").
     pub quarantine_timeout: Duration,
-    /// Verified elections: after a custody quorum, connected members that have not answered get
-    /// this long to NACK a package before the batch commits.
+    /// Verified elections: after a custody quorum, the batch commits once every connected member
+    /// whose NACK still counts has answered, or after this (default 10 s): a slow honest NACK is
+    /// not missed, at the price of this delay per batch while one connected warden stays silent.
     pub nack_grace: Duration,
     /// Verified close: a disconnected warden counts as down only this long after it was last
     /// heard.
@@ -83,7 +85,7 @@ impl Default for HubTimeouts {
             transfer_idle: Duration::from_secs(60),
             transfer_deadline: Duration::from_secs(900),
             quarantine_timeout: Duration::from_secs(120),
-            nack_grace: Duration::from_secs(2),
+            nack_grace: Duration::from_secs(10),
             reconnect_grace: Duration::from_secs(30),
             progress_stall: Duration::from_secs(60),
             max_tally_deadline: Duration::from_secs(24 * 3600),
@@ -108,12 +110,18 @@ pub struct HubConfig {
     /// (default 16). Each waiter holds its request body.
     pub max_batch_waiters: usize,
     pub timeouts: HubTimeouts,
-    /// Bytes all sessions together may hold in open chunked transfers (default 1 GiB); a
-    /// transfer that does not fit closes its session.
+    /// Bytes all sessions together may hold in open chunked transfers (default 1,539 MiB); one
+    /// session holds at most a third, and a transfer that does not fit is answered `Busy`.
     pub transfer_budget: usize,
     /// Verified elections: packages held in quarantine at once per election (default 10,000);
-    /// beyond it a NACK holds nothing and the batch needs q acks of the other wardens.
+    /// beyond it a NACKed package is refused to its submitter (`QuarantineFull`).
     pub max_quarantine: usize,
+    /// Verified elections: held packages one warden's NACKs may keep without its complaint
+    /// (default 1,000); beyond it that warden's NACKs hold nothing and it simply does not ack.
+    pub max_held_per_warden: usize,
+    /// Verified elections: re-admitted packages a warden may have NACKed without a valid
+    /// complaint (default 8) before its NACKs are ignored for the rest of the election.
+    pub max_unproven_nacks: u32,
     /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
     pub validator: Option<Arc<dyn BallotValidator>>,
     /// Checks the tally proof of every partial of a verified election; without one, verified
@@ -156,6 +164,8 @@ impl fmt::Debug for HubConfig {
             .field("timeouts", &self.timeouts)
             .field("transfer_budget", &self.transfer_budget)
             .field("max_quarantine", &self.max_quarantine)
+            .field("max_held_per_warden", &self.max_held_per_warden)
+            .field("max_unproven_nacks", &self.max_unproven_nacks)
             .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
             .field(
                 "tally_verifier",
@@ -195,6 +205,8 @@ impl HubConfig {
             timeouts: HubTimeouts::default(),
             transfer_budget: DEFAULT_TRANSFER_BUDGET,
             max_quarantine: 10_000,
+            max_held_per_warden: 1_000,
+            max_unproven_nacks: 8,
             validator: None,
             tally_verifier: None,
             complaint_verifier: None,

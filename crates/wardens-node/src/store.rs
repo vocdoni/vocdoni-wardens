@@ -1240,7 +1240,9 @@ pub struct QueuedComplaint {
     pub attempts: u32,
 }
 
-/// Queues a complaint for each `(batch, position, digest)`; already queued ones are kept.
+/// Queues a complaint for each `(batch, position, digest)`; already queued ones are kept. A
+/// package NACKed at custody and logged later gets its position, and is proved and uploaded
+/// even if the hub had reported it out of quarantine.
 pub fn queue_complaints(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1249,8 +1251,13 @@ pub fn queue_complaints(
     let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO complaints (election_id, pkg_digest, batch_no, position, state)
-             VALUES (?1, ?2, ?3, ?4, 'pending')",
+            "INSERT INTO complaints (election_id, pkg_digest, batch_no, position, state)
+             VALUES (?1, ?2, ?3, ?4, 'pending')
+             ON CONFLICT (election_id, pkg_digest) DO UPDATE SET
+                batch_no = excluded.batch_no, position = excluded.position,
+                state = CASE WHEN state = 'skipped' THEN 'pending' ELSE state END,
+                uploaded = CASE WHEN uploaded = 2 THEN 0 ELSE uploaded END
+             WHERE complaints.batch_no < 0",
         )?;
         for (n, pos, d) in rows {
             stmt.execute(params![eid.as_slice(), d.as_slice(), n, pos])?;
@@ -1260,9 +1267,9 @@ pub fn queue_complaints(
     Ok(())
 }
 
-/// Up to `limit` pending complaints due at `now` whose package is committed, in log order. A
-/// complaint whose voter has a later committed package is marked `skipped` instead: only final
-/// packages are ever listed.
+/// Up to `limit` pending complaints due at `now`: those of committed packages first, in log
+/// order (the Ready needs them), then those of quarantined ones. A complaint whose voter has a
+/// later committed package is marked `skipped` instead: only final packages are ever listed.
 pub fn due_complaints(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1289,7 +1296,7 @@ pub fn due_complaints(
                AND (c.batch_no < 0 OR EXISTS (SELECT 1 FROM batches b
                     WHERE b.election_id = c.election_id AND b.batch_no = c.batch_no
                       AND b.committed = 1))
-             ORDER BY c.batch_no, c.position LIMIT ?3",
+             ORDER BY c.batch_no < 0, c.batch_no, c.position LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![eid.as_slice(), now, limit], |r| {
             Ok((
@@ -1317,7 +1324,7 @@ pub fn due_complaints(
     Ok(out)
 }
 
-/// Stores a proof once.
+/// Stores a proof once, into a complaint still pending (one skipped meanwhile drops it).
 pub fn record_proof(
     conn: &Connection,
     eid: &ElectionId,
@@ -1326,7 +1333,7 @@ pub fn record_proof(
 ) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE complaints SET state = 'proved', proof = ?3, proof_digest = ?4, last_error = NULL
-         WHERE election_id = ?1 AND pkg_digest = ?2 AND proof IS NULL",
+         WHERE election_id = ?1 AND pkg_digest = ?2 AND proof IS NULL AND state = 'pending'",
         params![
             eid.as_slice(),
             digest.as_slice(),
@@ -1401,16 +1408,53 @@ pub fn pending_uploads(
     Ok(out)
 }
 
-/// The hub accepted (or for good refused) the upload of this complaint.
+/// The hub accepted the upload of this complaint, or (`obsolete`) does not need it: either way
+/// it is not uploaded again during voting (`uploaded` 1 or 2; the Ready re-sends what it lists).
 pub fn mark_uploaded(
     conn: &Connection,
     eid: &ElectionId,
     digest: &Digest,
+    obsolete: bool,
 ) -> Result<(), StoreError> {
     conn.execute(
-        "UPDATE complaints SET uploaded = 1 WHERE election_id = ?1 AND pkg_digest = ?2",
-        params![eid.as_slice(), digest.as_slice()],
+        "UPDATE complaints SET uploaded = ?3 WHERE election_id = ?1 AND pkg_digest = ?2",
+        params![
+            eid.as_slice(),
+            digest.as_slice(),
+            if obsolete { 2 } else { 1 }
+        ],
     )?;
+    Ok(())
+}
+
+/// The hub reports these quarantined packages rejected or superseded: their complaints are
+/// not proved (or not uploaded) and their bytes are dropped. Logged packages are not touched.
+pub fn resolve_quarantined(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    digests: &[Digest],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    for d in digests {
+        let p = params![eid.as_slice(), d.as_slice()];
+        tx.execute(
+            "UPDATE complaints SET state = 'skipped'
+             WHERE election_id = ?1 AND pkg_digest = ?2 AND batch_no < 0 AND state = 'pending'",
+            p,
+        )?;
+        tx.execute(
+            "UPDATE complaints SET uploaded = 2 WHERE election_id = ?1 AND pkg_digest = ?2
+             AND batch_no < 0 AND state = 'proved' AND uploaded = 0",
+            p,
+        )?;
+        tx.execute(
+            "DELETE FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2
+             AND NOT EXISTS (SELECT 1 FROM complaints WHERE election_id = ?1 AND pkg_digest = ?2
+                             AND batch_no >= 0)",
+            p,
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

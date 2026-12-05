@@ -12,8 +12,8 @@ use wardens_protocol::session::answer_challenge;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::PartialResult;
 use wardens_protocol::wire::{
-    CreateElectionResponse, Frame, HubToWarden, WardenToHub, WardensResponse, decode, encode,
-    routes,
+    CreateElectionResponse, ErrorCode, Frame, HubToWarden, WardenToHub, WardensResponse, decode,
+    encode, routes,
 };
 
 type Ws =
@@ -300,15 +300,18 @@ fn first_chunk(id: u64, total: u64) -> Frame<WardenToHub> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chunked_transfers_are_bounded_hub_wide_and_in_time() {
     let dir = tmpdir("session_transfers");
-    let mut cfg = hub_config(&dir, 3);
-    cfg.transfer_budget = 64 << 20;
+    let mut cfg = hub_config(&dir, 4);
+    // A third of it, 16 MiB, per session.
+    cfg.transfer_budget = 48 << 20;
     cfg.timeouts.transfer_idle = Duration::from_secs(3);
     let hub = start_hub(cfg).await;
     let big = fake_warden::FakeWarden::connect(hub.addr, 0).await;
-    let small = fake_warden::FakeWarden::connect(hub.addr, 1).await;
-    let fill = fake_warden::FakeWarden::connect(hub.addr, 2).await;
+    let hog1 = fake_warden::FakeWarden::connect(hub.addr, 1).await;
+    let hog2 = fake_warden::FakeWarden::connect(hub.addr, 2).await;
+    let small = fake_warden::FakeWarden::connect(hub.addr, 3).await;
+    let id = fake_warden::INITIATED | 1;
     let chunk = |offset: u64, len: usize, total: u64| Frame {
-        id: fake_warden::INITIATED | 1,
+        id,
         msg: WardenToHub::Chunk(wardens_protocol::wire::Chunk {
             total,
             digest: [0; 32],
@@ -318,29 +321,39 @@ async fn chunked_transfers_are_bounded_hub_wide_and_in_time() {
     };
     // The budget counts bytes received, not the declared total: a 100 MiB declaration with
     // 1 KiB sent holds 1 KiB and keeps its session.
-    big.send_raw(first_chunk(fake_warden::INITIATED | 1, 100 << 20));
+    big.send_raw(first_chunk(id, 100 << 20));
     assert!(
         !big.wait_closed(Duration::from_secs(1)).await,
         "declared size counted"
     );
-    // So another warden's 9 MiB transfer completes at once (its wrong digest then closes it),
-    // instead of waiting behind the declared 100 MiB.
+    // Two wardens try to fill the budget; each gets its share and `Busy` beyond it, and keeps
+    // its session.
+    let busy = hog1.reply_for(id).unwrap();
+    for hog in [&hog1, &hog2] {
+        for k in 0..3u64 {
+            hog.send_raw(chunk(k * (8 << 20), 8 << 20, 100 << 20));
+        }
+    }
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), busy).await,
+        Ok(Ok(HubToWarden::Error {
+            code: ErrorCode::Busy,
+            ..
+        }))
+    ));
+    assert!(
+        !hog1.wait_closed(Duration::from_millis(500)).await,
+        "Busy keeps the session"
+    );
+    // So a third warden's 9 MiB transfer completes at once (its wrong digest then closes it),
+    // instead of waiting behind them.
     small.send_raw(chunk(0, 8 << 20, 9 << 20));
     small.send_raw(chunk(8 << 20, 1 << 20, 9 << 20));
     assert!(
         small.wait_closed(Duration::from_millis(1500)).await,
         "the 9 MiB transfer was not reassembled at once"
     );
-    // A warden filling the budget with real chunks: its chunk that finds no room waits
-    // transfer_idle and then closes that session.
-    for k in 0..9u64 {
-        fill.send_raw(chunk(k * (8 << 20), 8 << 20, 100 << 20));
-    }
-    assert!(
-        fill.wait_closed(Duration::from_secs(10)).await,
-        "no room within transfer_idle"
-    );
-    // The first warden's transfer has no next chunk within transfer_idle: closed too.
+    // The first warden's transfer has no next chunk within transfer_idle: closed with it.
     assert!(
         big.wait_closed(Duration::from_secs(5)).await,
         "idle transfer"

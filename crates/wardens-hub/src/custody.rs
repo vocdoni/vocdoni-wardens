@@ -20,6 +20,10 @@ pub struct InFlight {
     pub acks: BTreeMap<u8, CustodyAck>,
     /// Committee indices whose valid NACK of this offer arrived.
     pub nacked: std::collections::BTreeSet<u8>,
+    /// Indices whose NACK already acted on this batch (one each, across its offers).
+    pub spent: std::collections::BTreeSet<u8>,
+    /// A re-admission batch of held packages.
+    pub readmission: bool,
     pub deadline: tokio::time::Instant,
 }
 

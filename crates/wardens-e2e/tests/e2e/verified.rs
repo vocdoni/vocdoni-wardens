@@ -23,7 +23,7 @@ pub fn timeouts(ack: Duration) -> HubTimeouts {
         transfer_idle: Duration::from_secs(60),
         transfer_deadline: Duration::from_secs(900),
         quarantine_timeout: Duration::from_secs(120),
-        nack_grace: Duration::from_millis(300),
+        nack_grace: Duration::from_secs(10),
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
         max_tally_deadline: Duration::from_secs(24 * 3600),

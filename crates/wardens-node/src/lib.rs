@@ -412,7 +412,8 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
         HubToWarden::CustodyOffer { election_id, .. }
         | HubToWarden::BatchCommitted { election_id, .. }
         | HubToWarden::Finished { election_id }
-        | HubToWarden::ElectionFailed { election_id, .. } => Some(*election_id),
+        | HubToWarden::ElectionFailed { election_id, .. }
+        | HubToWarden::QuarantineResolved { election_id, .. } => Some(*election_id),
         HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
@@ -664,6 +665,15 @@ impl<A: HubApi> Node<A> {
                 .on_terminal(election_id, ElectionState::Failed(reason))
                 .await
                 .map(|o| (o, None)),
+            // Only stops work on packages that are not logged (`store::resolve_quarantined`).
+            HubToWarden::QuarantineResolved {
+                election_id,
+                digests,
+            } => self
+                .core
+                .db(move |c| store::resolve_quarantined(c, &election_id, &digests))
+                .await
+                .map(|()| (Outcome::Reply(WardenToHub::Ok), None)),
             // Responses to warden-initiated frames: never answered (preflight F1 rule 7).
             HubToWarden::Ok | HubToWarden::Error { .. } => return (None, None),
             HubToWarden::Challenge { .. }

@@ -301,3 +301,48 @@ async fn a_panicking_prover_is_one_failed_attempt_retried_with_backoff() {
     assert_eq!(ready.unopenable.len(), 1);
     assert_eq!(row(&h, &d).0, "proved");
 }
+
+#[tokio::test]
+async fn a_quarantined_package_the_hub_resolves_is_not_proved() {
+    let mut h = ready_harness("complaint_resolved").await;
+    let prover = Counting::new(|_| false);
+    let (calls, gate) = (prover.calls.clone(), prover.gate.clone());
+    gate.store(false, Ordering::SeqCst);
+    h.node = node_with(&h, Some(Arc::new(prover)));
+    let (bad1, bad2) = (h.bad_ballot(1, &[1], 1), h.bad_ballot(2, &[1], 1));
+    let (d1, d2) = (
+        wardens_protocol::package::pkg_digest(&bad1),
+        wardens_protocol::package::pkg_digest(&bad2),
+    );
+    let offer = h.offer(0, h.head, &[bad1, bad2]);
+    assert!(matches!(
+        h.node.handle_push(offer).await,
+        Some(WardenToHub::CustodyNack(_))
+    ));
+    // The prover holds both calls; the hub then reports both packages resolved.
+    wait("both in the prover", || {
+        h.count("SELECT COUNT(*) FROM complaints WHERE state = 'pending'") == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let resolved = HubToWarden::QuarantineResolved {
+        election_id: h.e.params.election_id,
+        digests: vec![d1, d2],
+    };
+    assert_eq!(h.node.handle_push(resolved).await, Some(WardenToHub::Ok));
+    gate.store(true, Ordering::SeqCst);
+    wait("both rows settled", || {
+        [d1, d2].iter().all(|d| row(&h, d).0 != "pending")
+    })
+    .await;
+    // The calls in flight finish; their proofs are dropped and never uploaded.
+    wait("the held calls ran", || calls.load(Ordering::SeqCst) == 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(row(&h, &d1).0, "skipped");
+    assert_eq!(row(&h, &d2).0, "skipped");
+    assert_eq!(h.count("SELECT COUNT(*) FROM quarantine"), 0);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM complaints WHERE uploaded = 0 AND state = 'proved'"),
+        0
+    );
+}

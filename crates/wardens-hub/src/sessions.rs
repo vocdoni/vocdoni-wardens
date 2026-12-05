@@ -137,7 +137,8 @@ fn push_election(msg: &HubToWarden) -> Option<ElectionId> {
         HubToWarden::CustodyOffer { election_id, .. }
         | HubToWarden::BatchCommitted { election_id, .. }
         | HubToWarden::Finished { election_id }
-        | HubToWarden::ElectionFailed { election_id, .. } => Some(*election_id),
+        | HubToWarden::ElectionFailed { election_id, .. }
+        | HubToWarden::QuarantineResolved { election_id, .. } => Some(*election_id),
         HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
@@ -355,6 +356,10 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
     let idle = app.config.timeouts.transfer_idle;
     let mut idle_at = tokio::time::Instant::now();
     let mut transfer_until = tokio::time::Instant::now();
+    // A transfer answered `Busy`: its remaining chunks are dropped, the session stays.
+    let mut discard: Option<u64> = None;
+    // One session holds at most a third of the budget, so any two leave room for a third.
+    let share_kib = u32::try_from(app.config.transfer_budget / 3 / 1024).unwrap_or(u32::MAX);
     loop {
         tokio::select! {
             biased;
@@ -409,6 +414,13 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                     };
                     let frame = match frame {
                         Frame { id, msg: WardenToHub::Chunk(c) } => {
+                            let last = c.offset.saturating_add(c.data.len() as u64) >= c.total;
+                            if discard == Some(id) {
+                                if last {
+                                    discard = None;
+                                }
+                                continue;
+                            }
                             let now = tokio::time::Instant::now();
                             if !reassembler.is_open() {
                                 transfer_until = now + app.config.timeouts.transfer_deadline;
@@ -418,20 +430,37 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                                 break;
                             }
                             // The budget is charged on bytes received (KiB), not on the declared
-                            // total; a chunk that does not fit waits for room up to transfer_idle.
+                            // total. A chunk over this session's share, or that finds no room
+                            // within transfer_idle (FIFO), drops its transfer with `Busy`.
                             let kib = u32::try_from(c.data.len().div_ceil(1024)).unwrap_or(u32::MAX);
-                            let room = tokio::time::timeout(
-                                idle,
-                                app.transfers.clone().acquire_many_owned(kib),
-                            )
-                            .await;
+                            let mine = held.as_ref().map_or(0, |h| h.num_permits());
+                            let room = if mine.saturating_add(kib as usize) > share_kib as usize {
+                                None
+                            } else {
+                                tokio::time::timeout(idle, app.transfers.clone().acquire_many_owned(kib))
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                            };
                             match (room, held.as_mut()) {
-                                (Ok(Ok(p)), Some(h)) => h.merge(p),
-                                (Ok(Ok(p)), None) => held = Some(p),
-                                _ => {
+                                (Some(p), Some(h)) => h.merge(p),
+                                (Some(p), None) => held = Some(p),
+                                (None, _) => {
                                     tracing::warn!(warden = %hex32(&warden),
-                                        "no room in the hub transfer budget within transfer_idle; closing");
-                                    break;
+                                        "no room for a chunked transfer in this session's share of the budget; Busy");
+                                    held = None;
+                                    reassembler = Reassembler::with_limit(MAX_WARDEN_TRANSFER);
+                                    discard = (!last).then_some(id);
+                                    let busy = HubToWarden::Error {
+                                        code: ErrorCode::Busy,
+                                        detail: "no room in the hub transfer budget; send again later".into(),
+                                    };
+                                    if let Some(m) = binary(&Frame { id, msg: busy })
+                                        && !send_or_kicked(&mut sink, &kick, m).await
+                                    {
+                                        break;
+                                    }
+                                    continue;
                                 }
                             }
                             idle_at = tokio::time::Instant::now() + idle;
@@ -671,16 +700,26 @@ async fn check_complaint(
                 .map(|k| k.ek);
             let bytes = match crate::store::package_by_digest(c, &eid, &digest)? {
                 Some(b) => Some(b),
-                None => crate::store::quarantined_package(c, &eid, &digest)?,
+                None => crate::store::held_package(c, &eid, &digest)?,
             };
-            Ok(Some((ek, bytes)))
+            let gone = bytes.is_none() && crate::store::in_quarantine(c, &eid, &digest)?;
+            Ok(Some((ek, bytes, gone)))
         })
         .await;
     let (ek, bytes) = match loaded {
         Ok(None) => return HubToWarden::Ok,
-        Ok(Some((Some(ek), Some(bytes)))) => (ek, bytes),
-        Ok(Some((None, _))) => return hub_err(ErrorCode::Internal, "no key stored for this index"),
-        Ok(Some((_, None))) => return hub_err(ErrorCode::NotFound, "unknown package"),
+        Ok(Some((Some(ek), Some(bytes), _))) => (ek, bytes),
+        Ok(Some((None, _, _))) => {
+            return hub_err(ErrorCode::Internal, "no key stored for this index");
+        }
+        // Rejected or superseded: the warden drops it. Unknown: it may still be held soon.
+        Ok(Some((_, None, true))) => {
+            return hub_err(
+                ErrorCode::InvalidState,
+                "package left quarantine: complaint no longer needed",
+            );
+        }
+        Ok(Some((_, None, false))) => return hub_err(ErrorCode::NotFound, "unknown package"),
         Err(e) => return hub_err(ErrorCode::Internal, e.to_string()),
     };
     let Ok(permit) = app.complaint_checks.clone().acquire_owned().await else {

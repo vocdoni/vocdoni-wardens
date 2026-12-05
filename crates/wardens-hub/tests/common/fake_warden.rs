@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use wardens_crypto::{Fp, KemDecapsKey, KemSeed, WardenSigningKey, os_rng};
-use wardens_protocol::batch::CustodyAck;
+use wardens_protocol::batch::{CustodyAck, CustodyNack};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::package::{open_share, parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
@@ -43,6 +43,14 @@ pub struct Behavior {
     pub report: bool,
     pub report_bad: Vec<Digest>,
     pub tally: Tally,
+    /// NACKs an offer holding any of these packages (listing those present) instead of acking.
+    pub nack: Vec<Digest>,
+    /// Lists only the first of them in each NACK.
+    pub nack_one_at_a_time: bool,
+    /// NACKs every offer, listing a package that is not in it.
+    pub nack_bogus: bool,
+    /// Answers nothing to an offer holding any of these packages.
+    pub silent_for: Vec<Digest>,
 }
 
 impl Default for Behavior {
@@ -54,6 +62,10 @@ impl Default for Behavior {
             report: true,
             report_bad: Vec::new(),
             tally: Tally::Partial,
+            nack: Vec::new(),
+            nack_one_at_a_time: false,
+            nack_bogus: false,
+            silent_for: Vec::new(),
         }
     }
 }
@@ -260,6 +272,13 @@ impl FakeWarden {
             .ok()
     }
 
+    /// The hub's answer to warden-initiated frame `id` (sent with `send_raw`).
+    pub fn reply_for(&self, id: u64) -> Option<oneshot::Receiver<HubToWarden>> {
+        let (tx, rx) = oneshot::channel();
+        self.conn.as_ref()?.replies.lock().unwrap().insert(id, tx);
+        Some(rx)
+    }
+
     /// Sends a raw frame (any id).
     pub fn send_raw(&self, frame: Frame<WardenToHub>) {
         if let Some(c) = &self.conn {
@@ -405,7 +424,36 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
                 let els = s.elections.lock().unwrap();
                 (els.get(&election_id)?.index, packages.len() as u32)
             };
-            if !b.ack {
+            let mut bad: Vec<Digest> = packages
+                .iter()
+                .map(|p| pkg_digest(p))
+                .filter(|d| b.nack.contains(d))
+                .collect();
+            if b.nack_one_at_a_time {
+                bad.truncate(1);
+            }
+            if b.nack_bogus {
+                bad = vec![[0xEE; 32]];
+            }
+            if !bad.is_empty() {
+                let nack = CustodyNack::create(
+                    election_id,
+                    batch_no,
+                    prev_head,
+                    d_b,
+                    index,
+                    bad,
+                    &s.sk,
+                    &mut rng,
+                )
+                .unwrap();
+                return Some(WardenToHub::CustodyNack(nack));
+            }
+            if !b.ack
+                || packages
+                    .iter()
+                    .any(|p| b.silent_for.contains(&pkg_digest(p)))
+            {
                 return None;
             }
             let ack = CustodyAck::create(

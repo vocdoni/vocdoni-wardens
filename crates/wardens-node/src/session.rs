@@ -44,6 +44,8 @@ pub const MAX_WS_MESSAGE: usize = MAX_WS_MESSAGE_BYTES;
 pub const ELECTION_QUEUE_CAPACITY: usize = 256;
 /// Complaint proofs uploaded at once, each awaiting the hub's answer before the next window.
 pub const UPLOAD_WINDOW: usize = 8;
+/// Uploads answered `NotFound` before the complaint is marked as not needed.
+const UPLOAD_NOT_FOUND_TRIES: u32 = 5;
 
 /// Id of the `counter`-th warden-initiated frame.
 pub fn initiated_id(counter: u64) -> u64 {
@@ -90,6 +92,8 @@ struct Shared<A: HubApi> {
     next_id: AtomicU64,
     /// Warden-initiated frames whose answer someone awaits (complaint uploads).
     awaited: Mutex<HashMap<u64, oneshot::Sender<HubToWarden>>>,
+    /// Complaint uploads answered `NotFound`: tries so far and the next try.
+    upload_retry: Mutex<HashMap<(ElectionId, Digest), (u32, tokio::time::Instant)>>,
 }
 
 impl<A: HubApi + 'static> Shared<A> {
@@ -169,29 +173,53 @@ impl<A: HubApi + 'static> Shared<A> {
         }
     }
 
-    /// Sends `todo` a window at a time; `mark`: record accepted or for good refused uploads.
+    /// Sends `todo` a window at a time; `mark`: record accepted or no longer needed uploads.
+    /// A package the hub does not know yet (its NACK may still be queued) is tried again with
+    /// backoff, `UPLOAD_NOT_FOUND_TRIES` times; any other final answer is never re-sent.
     async fn upload_window(&self, eid: ElectionId, todo: &[Digest], mark: bool) -> bool {
+        let now = tokio::time::Instant::now();
+        let todo: Vec<Digest> = {
+            let retry = lock(&self.upload_retry);
+            todo.iter()
+                .filter(|d| !mark || retry.get(&(eid, **d)).is_none_or(|(_, at)| *at <= now))
+                .copied()
+                .collect()
+        };
         for window in todo.chunks(UPLOAD_WINDOW) {
             let sends = window.iter().map(|d| async move {
                 let answer = match self.node.complaint_message(&eid, *d).await {
                     Ok(Some(msg)) => self.send_awaited(msg).await,
                     _ => None,
                 };
-                // Busy, no answer or a stopping hub: pause the pass. A package the hub does not
-                // hold yet (its NACK still queued): try it again next pass. Others are final.
-                let (pause, later) = match &answer {
-                    Some(HubToWarden::Ok) => (false, false),
-                    Some(HubToWarden::Error { code, .. }) => (
-                        matches!(
-                            code,
-                            ErrorCode::Busy | ErrorCode::Unavailable | ErrorCode::Internal
-                        ),
-                        *code == ErrorCode::NotFound,
+                // Busy, no answer or a stopping hub: pause the pass.
+                let pause = match &answer {
+                    Some(HubToWarden::Ok) => false,
+                    Some(HubToWarden::Error { code, .. }) => matches!(
+                        code,
+                        ErrorCode::Busy | ErrorCode::Unavailable | ErrorCode::Internal
                     ),
-                    _ => (true, false),
+                    _ => true,
                 };
-                if mark && !pause && !later {
-                    let _ = self.node.complaint_uploaded(&eid, *d).await;
+                if mark && !pause {
+                    let not_found = matches!(
+                        &answer,
+                        Some(HubToWarden::Error {
+                            code: ErrorCode::NotFound,
+                            ..
+                        })
+                    );
+                    let give_up = not_found && {
+                        let mut retry = lock(&self.upload_retry);
+                        let e = retry.entry((eid, *d)).or_insert((0, now));
+                        e.0 += 1;
+                        e.1 = tokio::time::Instant::now() + Duration::from_secs(1 << e.0.min(8));
+                        e.0 >= UPLOAD_NOT_FOUND_TRIES
+                    };
+                    if !not_found || give_up {
+                        lock(&self.upload_retry).remove(&(eid, *d));
+                        let ok = matches!(answer, Some(HubToWarden::Ok));
+                        let _ = self.node.complaint_uploaded(&eid, *d, !ok).await;
+                    }
                 }
                 (answer, pause)
             });
@@ -719,6 +747,7 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         outbound: Mutex::default(),
         next_id: AtomicU64::new(1),
         awaited: Mutex::default(),
+        upload_retry: Mutex::default(),
     });
     let main = vec![
         tokio::spawn(session_loop(sh.clone())),

@@ -541,15 +541,16 @@ impl<A: HubApi> Node<A> {
             .await
     }
 
-    /// The hub accepted this complaint, or refused it for good.
+    /// The hub accepted this complaint, or (`obsolete`) does not need it.
     pub(crate) async fn complaint_uploaded(
         &self,
         eid: &ElectionId,
         digest: Digest,
+        obsolete: bool,
     ) -> Result<(), NodeError> {
         let id = *eid;
         self.core
-            .db(move |c| store::mark_uploaded(c, &id, &digest))
+            .db(move |c| store::mark_uploaded(c, &id, &digest, obsolete))
             .await
     }
 

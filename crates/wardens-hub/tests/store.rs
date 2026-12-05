@@ -143,6 +143,8 @@ fn inflight(
         }),
         acks: Default::default(),
         nacked: Default::default(),
+        spent: Default::default(),
+        readmission: false,
         deadline: tokio::time::Instant::now(),
     }
 }
@@ -560,7 +562,37 @@ fn hub_schema_v5_as_first_released_migrates_to_v6() {
 }
 
 #[test]
-fn quarantine_holds_the_latest_package_of_a_voter_within_its_bound() {
+fn pre_release_hub_layouts_are_refused_with_a_clear_error() {
+    let dir = tmpdir("schema_pre_release");
+    let five = dir.join("five.db");
+    {
+        // Schema 5 as a pre-release build changed it in place (Ready completeness added).
+        let old = rusqlite::Connection::open(&five).unwrap();
+        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V2_TO_V3).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V3_TO_V4).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V4_TO_V5).unwrap();
+        old.execute_batch("ALTER TABLE readys ADD COLUMN complete INTEGER NOT NULL DEFAULT 0")
+            .unwrap();
+        old.pragma_update(None, "user_version", 5).unwrap();
+    }
+    let e = hub_store::open(&five).expect_err("refused").to_string();
+    assert!(e.contains("pre-release") && e.contains("version 5"), "{e}");
+    let six = dir.join("six.db");
+    {
+        let c = hub_store::open(&six).unwrap();
+        c.execute_batch(
+            "DROP TRIGGER quarantine_final; ALTER TABLE quarantine DROP COLUMN offered;",
+        )
+        .unwrap();
+    }
+    let e = hub_store::open(&six).expect_err("refused").to_string();
+    assert!(e.contains("pre-release") && e.contains("version 6"), "{e}");
+}
+
+#[test]
+fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     use hub_store::{Hold, QuarantineIn};
     use wardens_protocol::wire::PackageStatus;
     let dir = tmpdir("quarantine");
@@ -574,13 +606,15 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bound() {
         package: b"pkg",
         proof: b"proof",
     };
-    let hold = |c: &mut rusqlite::Connection, d: u8, v: u8, i: u8, max: usize| {
-        hub_store::hold(c, &eid, &q(d, v), i, 1, max).unwrap()
+    // max 3 held, at most 2 per warden not yet offered.
+    let hold = |c: &mut rusqlite::Connection, d: u8, v: u8, i: u8| {
+        hub_store::hold(c, &eid, &q(d, v), i, 1, 3, 2).unwrap()
     };
-    assert_eq!(hold(&mut conn, 1, 1, 2, 3), Hold::Held);
+    let held = Hold::Held { cancelled: None };
+    assert_eq!(hold(&mut conn, 1, 1, 2), held);
     assert_eq!(
-        hold(&mut conn, 1, 1, 3, 3),
-        Hold::Held,
+        hold(&mut conn, 1, 1, 3),
+        held,
         "a second NACK adds its index"
     );
     assert_eq!(
@@ -589,22 +623,41 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bound() {
             nacked_by: vec![2, 3]
         }
     );
-    // Voter 1's newer package replaces its held one.
-    assert_eq!(hold(&mut conn, 2, 1, 2, 3), Hold::Held);
+    // Voter 1's newer package cancels its held one, whose bytes go; resending it is a duplicate.
+    assert_eq!(
+        hold(&mut conn, 2, 1, 3),
+        Hold::Held {
+            cancelled: Some([1; 32])
+        }
+    );
     assert_eq!(
         hub_store::package_status(&conn, &eid, &[1; 32]).unwrap(),
         PackageStatus::Unknown
     );
-    assert_eq!(hold(&mut conn, 3, 3, 2, 3), Hold::Held);
-    assert_eq!(hold(&mut conn, 4, 4, 2, 3), Hold::Held);
+    assert!(hub_store::in_quarantine(&conn, &eid, &[1; 32]).unwrap());
     assert_eq!(
-        hold(&mut conn, 5, 5, 2, 3),
-        Hold::Refused,
-        "the quarantine is full"
+        hub_store::held_package(&conn, &eid, &[1; 32]).unwrap(),
+        None
     );
-    // Re-admitted packages are not held again; a complaint rejects a held one for good.
-    hub_store::mark_readmitted(&conn, &eid, &[[3; 32]]).unwrap();
-    assert_eq!(hold(&mut conn, 3, 3, 1, 9), Hold::Refused);
+    // Warden 3 holds 2 (packages 2 and 3): its next NACK holds nothing.
+    assert_eq!(hold(&mut conn, 3, 3, 3), held);
+    assert_eq!(hold(&mut conn, 4, 4, 3), Hold::WardenCap);
+    assert_eq!(hold(&mut conn, 4, 4, 2), held);
+    assert_eq!(hold(&mut conn, 5, 5, 4), Hold::Full, "3 held");
+    // Offered for re-admission, a package no longer counts against its NACKers' cap.
+    hub_store::mark_offered(&conn, &eid, &[[2; 32]]).unwrap();
+    assert_eq!(
+        hub_store::held_since(&conn, &eid, i64::MAX).unwrap(),
+        vec![[2; 32], [3; 32], [4; 32]]
+    );
+    let loaded = hub_store::load_held(&conn, &eid, &[[9; 32], [2; 32], [3; 32]], 9).unwrap();
+    assert_eq!(
+        loaded.len(),
+        1,
+        "cut by bytes, at least one, unknown skipped"
+    );
+    assert_eq!(loaded[0].digest, [2; 32]);
+    // A complaint rejects a held package for good.
     hub_store::insert_complaint(&conn, &eid, 2, &[4; 32], b"c").unwrap();
     assert!(hub_store::reject_held(&conn, &eid, &[4; 32], 2).unwrap());
     assert_eq!(
@@ -614,15 +667,50 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bound() {
             proof: b"c".to_vec()
         }
     );
-    assert!(!hub_store::reject_held(&conn, &eid, &[3; 32], 2).unwrap());
-    // A logged package of voter 1 drops its held one.
-    hub_store::drop_superseded(&conn, &eid, &[[1; 32]]).unwrap();
-    let held: Vec<_> = hub_store::held_since(&conn, &eid, i64::MAX, 10)
-        .unwrap()
-        .iter()
-        .map(|h| h.digest[0])
-        .collect();
-    assert_eq!(held, Vec::<u8>::new());
+    assert!(!hub_store::reject_held(&conn, &eid, &[4; 32], 3).unwrap());
+    assert_eq!(
+        hold(&mut conn, 4, 9, 3),
+        Hold::Full,
+        "a rejected package is not held again"
+    );
+    // Logging package 2 re-admits it in the commit transaction (a strike for warden 3, its
+    // only NACKer) and drops voter 3's held package 3, superseded by package 8.
+    let b0 = inflight(
+        0,
+        [4; 32],
+        &[([2; 32], [1; 32], [2; 32]), ([8; 32], [3; 32], [8; 32])],
+    );
+    let dropped =
+        hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1).unwrap();
+    assert_eq!(dropped, vec![[3; 32]]);
+    let flags = hub_store::warden_flags(&conn, &eid).unwrap();
+    assert_eq!(flags.get(&3), Some(&(1, false)));
+    assert_eq!(flags.get(&2), None);
+    let (state, bytes): (String, Vec<u8>) = conn
+        .query_row(
+            "SELECT state, package FROM quarantine WHERE pkg_digest = ?1",
+            [[2u8; 32].as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((state.as_str(), bytes.len()), ("readmitted", 0));
+    assert!(
+        hub_store::held_since(&conn, &eid, i64::MAX)
+            .unwrap()
+            .is_empty()
+    );
+    // Flags never go back; a ban is stored.
+    hub_store::ban(&conn, &eid, 3).unwrap();
+    assert_eq!(hub_store::warden_flags(&conn, &eid).unwrap()[&3], (1, true));
+    assert!(
+        conn.execute("UPDATE warden_flags SET banned = 0", [])
+            .is_err()
+    );
+    assert!(
+        conn.execute("UPDATE warden_flags SET strikes = 0", [])
+            .is_err()
+    );
+    // Rows are kept; final rows never change; a held row's bytes never change.
     assert!(conn.execute("DELETE FROM quarantine", []).is_err());
     assert!(
         conn.execute(
@@ -631,6 +719,34 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bound() {
         )
         .is_err()
     );
+    assert_eq!(hold(&mut conn, 6, 6, 4), held);
+    assert!(
+        conn.execute(
+            "UPDATE quarantine SET package = X'00' WHERE state = 'held'",
+            []
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn the_tally_deadline_is_set_after_the_close_and_only_moves_later() {
+    let dir = tmpdir("deadline-trigger");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [7u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    assert!(
+        hub_store::set_tally_deadline(&conn, &eid, 100).is_err(),
+        "not closed"
+    );
+    hub_store::close_and_store_manifest(&mut conn, &eid, 3).unwrap();
+    hub_store::set_tally_deadline(&conn, &eid, 100).unwrap();
+    assert!(
+        hub_store::set_tally_deadline(&conn, &eid, 100).is_ok(),
+        "unchanged"
+    );
+    assert!(hub_store::set_tally_deadline(&conn, &eid, 99).is_err());
+    hub_store::set_tally_deadline(&conn, &eid, 101).unwrap();
 }
 
 #[test]

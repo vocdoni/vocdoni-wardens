@@ -211,17 +211,18 @@ impl Sequencer {
         resp: &BatchCommittedResponse,
     ) -> Result<(), SdkError> {
         let c = &resp.certificate;
-        // Quarantined packages (verified elections) are left out of the batch, order kept.
+        // Quarantined or refused packages (verified elections) are left out, order kept.
         let digests = package_digests(packages);
-        if resp.quarantined.iter().any(|q| !digests.contains(q)) {
+        let out = || resp.quarantined.iter().chain(&resp.refused);
+        if out().any(|q| !digests.contains(q)) {
             return Err(SdkError::InvalidInput(
-                "hub quarantined a package it was not sent",
+                "hub left out a package it was not sent",
             ));
         }
         let logged: Vec<Vec<u8>> = packages
             .iter()
             .zip(&digests)
-            .filter(|(_, d)| !resp.quarantined.contains(d))
+            .filter(|(_, d)| !out().any(|q| q == *d))
             .map(|(p, _)| p.clone())
             .collect();
         c.verify_with_packages(&keys.params, &self.trusted, &logged)
@@ -249,6 +250,7 @@ impl Sequencer {
             certificate: entry.cert.clone(),
             log_head: entry.log_head,
             quarantined: Vec::new(),
+            refused: Vec::new(),
         };
         self.check(keys, packages, &resp)?;
         Ok(Some(resp))

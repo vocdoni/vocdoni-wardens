@@ -635,3 +635,48 @@ fn version4_complaints_get_their_proof_digests() {
     );
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM quarantine"), 0);
 }
+
+#[test]
+fn complaints_of_logged_packages_come_first_and_resolved_ones_stop() {
+    let dir = tmpdir("complaint_order");
+    let eid = [4u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    let genesis = [0xAA; 32];
+    // Two packages NACKed at custody (quarantined), then one logged package.
+    quarantine_packages(&mut conn, &eid, &[([8; 32], vec![8]), ([9; 32], vec![9])]).unwrap();
+    store_pending(&mut conn, &eid, 0, &genesis, &[2; 32], &[pkg(2)]).unwrap();
+    assert!(mark_committed(&mut conn, &eid, 0, &[2; 32], &[7; 32]).unwrap());
+    queue_complaints(&mut conn, &eid, &[(0, 0, [2; 32])]).unwrap();
+    let due: Vec<_> = due_complaints(&mut conn, &eid, 0, 10)
+        .unwrap()
+        .iter()
+        .map(|q| q.digest[0])
+        .collect();
+    assert_eq!(due, vec![2, 8, 9], "the logged package's complaint first");
+    // Package 8 left quarantine: not proved, its bytes dropped. Package 9 is proved but its
+    // upload is no longer needed.
+    record_proof(&conn, &eid, &[9; 32], b"p9").unwrap();
+    resolve_quarantined(&mut conn, &eid, &[[8; 32], [9; 32]]).unwrap();
+    let due: Vec<_> = due_complaints(&mut conn, &eid, 0, 10)
+        .unwrap()
+        .iter()
+        .map(|q| q.digest[0])
+        .collect();
+    assert_eq!(due, vec![2]);
+    assert_eq!(quarantined_bytes(&conn, &eid, &[8; 32]).unwrap(), None);
+    assert!(pending_uploads(&conn, &eid, 10).unwrap().is_empty());
+    // Logged after all (a dishonest hub said otherwise): proved and uploaded again.
+    queue_complaints(&mut conn, &eid, &[(3, 1, [8; 32]), (3, 2, [9; 32])]).unwrap();
+    let st: String = conn
+        .query_row(
+            "SELECT state FROM complaints WHERE pkg_digest = ?1",
+            [[8u8; 32].as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(st, "pending");
+    assert_eq!(pending_uploads(&conn, &eid, 10).unwrap(), vec![[9u8; 32]]);
+    // Accepted or not needed: either way not uploaded again.
+    mark_uploaded(&conn, &eid, &[9; 32], true).unwrap();
+    assert!(pending_uploads(&conn, &eid, 10).unwrap().is_empty());
+}

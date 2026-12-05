@@ -20,7 +20,7 @@ use crate::{Digest, ElectionId, VoterId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (README
@@ -290,6 +290,9 @@ pub enum AdmissionError {
     /// Verified elections: a warden could not open the package; it is held in quarantine until
     /// a complaint rejects it or `quarantine_timeout` re-admits it (`GET /packages/{digest}`).
     Quarantined,
+    /// Verified elections: a warden could not open the package and the quarantine had no room
+    /// for it; it is neither logged nor held and may be submitted again later.
+    QuarantineFull,
 }
 
 /// Body of every non-2xx HTTP response.
@@ -381,6 +384,12 @@ pub enum HubToWarden {
         certificate: FreezeCertificate,
     },
     Chunk(Chunk),
+    /// Verified elections: these quarantined packages left quarantine without being logged
+    /// (rejected or superseded); their complaints are no longer needed.
+    QuarantineResolved {
+        election_id: ElectionId,
+        digests: Vec<Digest>,
+    },
 }
 
 /// Warden -> hub.
@@ -475,6 +484,9 @@ pub struct BatchCommittedResponse {
     /// Verified elections: submitted packages a warden could not open, held in quarantine and
     /// not in this batch (the certificate covers the others, in submission order).
     pub quarantined: Vec<Digest>,
+    /// Verified elections: submitted packages a warden could not open that the quarantine had
+    /// no room for; not in this batch and not held.
+    pub refused: Vec<Digest>,
 }
 
 /// `GET /v1/elections/{id}/packages/{digest}`: what became of a submitted package.
