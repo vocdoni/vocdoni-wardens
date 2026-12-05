@@ -1014,9 +1014,11 @@ impl Worker {
         Ok(())
     }
 
-    /// True while the offer in flight can still reach q acks: members that acked, plus the
-    /// connected ones that have not NACKed it.
+    /// True while the offer in flight can still reach q acks: members that acked, plus those
+    /// that have not NACKed it and are connected or away for less than `reconnect_grace` (a
+    /// reconnect gets the offer again). Ticks re-check it, so an offer ends soon after the grace.
     fn quorum_possible(&self, inf: &InFlight) -> bool {
+        let grace = self.app.config.timeouts.reconnect_grace;
         let possible = self
             .params
             .committee
@@ -1025,7 +1027,7 @@ impl Worker {
             .filter(|(pos, m)| {
                 let i = u8::try_from(pos + 1).unwrap_or(0);
                 inf.acks.contains_key(&i)
-                    || (!inf.nacked.contains(&i) && self.app.sessions.is_connected(m))
+                    || (!inf.nacked.contains(&i) && self.app.sessions.connected_within(m, grace))
             })
             .count();
         possible >= usize::from(self.params.quorum_q)

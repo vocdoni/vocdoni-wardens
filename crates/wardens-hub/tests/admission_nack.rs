@@ -787,3 +787,29 @@ async fn an_unloggable_package_backs_off_between_offers() {
     assert!(offers <= 3, "{offers} offers in 12 s");
     s.c.kill().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_warden_reconnecting_within_the_grace_still_acks_the_offer() {
+    // Warden 1 NACKs every offer (nothing to take out), so q = 3 needs wardens 2-4; warden 4
+    // is away when the batch is offered and back 2 s later, within reconnect_grace.
+    let mut s = Setup::new("offer-reconnect", |cfg| {
+        cfg.timeouts.reconnect_grace = Duration::from_secs(10);
+    })
+    .await;
+    s.c.wardens[0].set_behavior(|b| b.nack_bogus = true);
+    let e = s.ballot(0);
+    s.c.wardens[3].disconnect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (http, path) = (s.c.http.clone(), routes::batches(&s.org.eid()));
+    let body = encode(&s.org.batch(vec![e.clone()])).unwrap();
+    let addr = s.c.addr();
+    let w4 = &mut s.c.wardens[3];
+    let back = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        w4.reconnect(addr).await;
+    };
+    let ((status, body), ()) = tokio::join!(http.post(&path, body), back);
+    assert_eq!(status, 200, "{:?}", decode::<ApiError>(&body));
+    assert!(logged(&s.status(&e).await));
+    s.c.kill().await;
+}

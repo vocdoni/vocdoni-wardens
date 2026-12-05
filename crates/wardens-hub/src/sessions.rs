@@ -125,10 +125,23 @@ struct SessionEntry {
 }
 
 /// Live sessions by warden id.
-#[derive(Default)]
 pub struct Sessions {
     inner: Mutex<HashMap<WardenId, SessionEntry>>,
     next_conn: AtomicU64,
+    /// When each warden's last session ended; one never seen counts from `started`.
+    gone: Mutex<HashMap<WardenId, std::time::Instant>>,
+    started: std::time::Instant,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Sessions {
+            inner: Mutex::default(),
+            next_conn: AtomicU64::new(0),
+            gone: Mutex::default(),
+            started: std::time::Instant::now(),
+        }
+    }
 }
 
 fn push_election(msg: &HubToWarden) -> Option<ElectionId> {
@@ -194,6 +207,7 @@ impl Sessions {
             Err(TrySendError::Full(_)) => {
                 tracing::warn!(warden = %hex32(id), "outbound queue full; closing the session");
                 if let Some(e) = map.remove(id) {
+                    self.mark_gone(id);
                     e.kick.notify_one();
                 }
                 None
@@ -232,7 +246,30 @@ impl Sessions {
         let mut map = self.lock();
         if map.get(id).is_some_and(|e| e.conn_id == conn_id) {
             map.remove(id);
+            self.mark_gone(id);
         }
+    }
+
+    fn mark_gone(&self, id: &WardenId) {
+        self.gone
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(*id, std::time::Instant::now());
+    }
+
+    /// Connected, or disconnected (or not seen since the hub started) for less than `grace`.
+    pub fn connected_within(&self, id: &WardenId, grace: std::time::Duration) -> bool {
+        if self.is_connected(id) {
+            return true;
+        }
+        let since = self
+            .gone
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .copied()
+            .unwrap_or(self.started);
+        since.elapsed() < grace
     }
 
     /// Removes and returns the election of an outstanding push of this connection.

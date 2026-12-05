@@ -230,7 +230,9 @@ warden at `max_held_per_warden`, ignored, or already counted for this batch) lea
 in, since q others may still ack; only once the offer can no longer reach q are such packages
 taken out, held and offered alone after the rest commits, never refused. An offer ends at once,
 with `InsufficientCustody`, when the members that acked plus the connected ones that have not
-NACKed it are fewer than q, instead of waiting `ack_timeout`. After q acks the hub waits until
+NACKed it are fewer than q, instead of waiting `ack_timeout`. A member away for less than
+`reconnect_grace` (30 s) still counts, since a reconnect gets the offer again; such an offer
+ends at `reconnect_grace` or `ack_timeout`, whichever comes first. After q acks the hub waits until
 every connected warden whose NACK still counts has answered, or `nack_grace` (10 s) has passed,
 so a warden still checking ballot proofs on a large batch is not missed. A connected warden that
 leaves `silent_batches` (3) batches in a row unanswered is not waited for until it answers one
@@ -471,7 +473,7 @@ close. The timers are hub flags:
 | `ready_deadline` | 30 min | Verified: from the close, the latest freeze with r Ready messages while wardens still report progress. A warden clears about `complaint_threads` × this / 0.9 s complaints in it at P16 (4 threads: about 8,000), counting only packages that arrived too late to be proved during voting (see "Sizing" under [Limits](#limits)) |
 | `quarantine_timeout` | 2 min | Verified: a package held after a custody NACK without a valid complaint for this long is offered again; one not logged backs off, doubling up to 16 times this. The close waits for held packages up to `tally_deadline` after the close request or the scheduled end |
 | `nack_grace` | 10 s | Verified: after a custody quorum, the longest wait for connected wardens that have not answered, so a slow warden's NACK counts; a batch commits as soon as all have answered, and a warden silent for `silent_batches` (3) batches in a row is not waited for until it answers in time |
-| `reconnect_grace` | 30 s | Verified close: a disconnected warden counts as down this long after its last message |
+| `reconnect_grace` | 30 s | Verified close: a disconnected warden counts as down this long after its last message. Verified admission: a warden disconnected for less than this may still ack the offer in flight |
 | `progress_stall` | 60 s | Verified close: progress keeps a warden waited for only if its count went down within this |
 | `partial_grace` | 10 s | Extra wait for more partial sums after the θ-th arrives |
 | `tally_deadline` | 1 h | From the close until a result exists; keep it above `ready_deadline` plus the acks and the tally proofs. The organizer can extend it, up to `max_tally_deadline` (24 h) |
@@ -972,6 +974,11 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 - A session handles at most 32 warden-initiated frames at once (more get `Busy`), and each
   election worker queues at most 1024 commands; a full queue answers `Busy`, drops a tick, or
   makes a close wait. The hub checks complaint proofs on a hub-wide pool of up to 8 threads.
+- The re-admission backoff of each held package, and whether it is offered only alone, live in
+  the hub's memory. After a hub restart every package held for `quarantine_timeout` is due
+  again (still one offer per worker step, between batches), its backoff starts over, and one
+  that was offered alone may go once into a window, where a NACK isolates it again. Rows,
+  strikes and the close request are persisted.
 - Verified elections hold at most `max_quarantine` (10,000) packages in quarantine at once per
   election, a voter's latest only, and at most `max_held_per_warden` (1,000) on one warden's
   NACKs; a dropped or re-admitted package keeps only its digest.
