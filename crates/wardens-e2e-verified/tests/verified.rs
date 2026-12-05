@@ -155,7 +155,7 @@ async fn verified_tally_and_voter_receipts() {
 
     let freeze = c.client.freeze(&e.id()).await.expect("freeze");
     assert_eq!(freeze.certificate.expect("certificate").acks.len(), 5);
-    let out = verify_verified_election(&c.client, &e.id(), &c.trusted, &WardensTallyVerifier)
+    let out = verify_verified_election(&c.client, &e.id(), &c.trusted, &WardensTallyVerifier, None)
         .await
         .expect("verify verified election");
     assert_eq!(out.state, ElectionState::Finished);
@@ -164,7 +164,7 @@ async fn verified_tally_and_voter_receipts() {
     assert_eq!(out.consistency, Consistency::Consistent);
 
     let t = Instant::now();
-    let data = fetch_verified_election_data(&c.client, &e.id())
+    let data = fetch_verified_election_data(&c.client, &e.id(), false)
         .await
         .expect("fetch");
     assert_eq!(data.evidence.proofs.len(), usize::from(NU));
@@ -175,6 +175,7 @@ async fn verified_tally_and_voter_receipts() {
             receipt,
             &data,
             &WardensTallyVerifier,
+            None,
         )
     };
     // Each voter's last envelope is counted, the two overwritten ones are not.
@@ -328,7 +329,7 @@ async fn verified_lying_wardens_are_rejected() {
                 .is_none()
         );
     }
-    let out = verify_verified_election(&c.client, &e.id(), &c.trusted, &WardensTallyVerifier)
+    let out = verify_verified_election(&c.client, &e.id(), &c.trusted, &WardensTallyVerifier, None)
         .await
         .expect("verify verified election");
     assert_eq!((out.tally, out.partials), (tally, 3));
