@@ -380,6 +380,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
+name = "complaint"
+version = "0.1.0"
+dependencies = [
+ "ballot",
+ "circuit",
+ "ml-kem",
+ "p3-air",
+ "p3-batch-stark",
+ "p3-field",
+ "p3-lookup",
+ "p3-matrix",
+ "p3-maybe-rayon",
+ "postcard",
+ "rand 0.10.4",
+ "rayon",
+ "sha3 0.12.0",
+ "shake",
+ "subtle",
+ "thiserror",
+ "wardens-crypto",
+ "wardens-protocol",
+ "zeroize",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -413,6 +438,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -441,7 +491,7 @@ dependencies = [
 [[package]]
 name = "csp"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "argon2",
  "rand_core 0.10.1",
@@ -515,8 +565,11 @@ version = "0.1.0"
 dependencies = [
  "ballot",
  "circuit",
+ "complaint",
  "csp",
  "rand 0.10.4",
+ "rusqlite",
+ "tally-poc",
  "tokio",
  "wardens-crypto",
  "wardens-hub",
@@ -1116,6 +1169,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ballot",
+ "blake3",
+ "circuit",
+ "clap",
+ "complaint",
+ "csp",
+ "hex",
+ "rand 0.10.4",
+ "tally-poc",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wardens-crypto",
+ "wardens-hub",
+ "wardens-node",
+ "wardens-protocol",
+ "wardens-sdk",
+ "zeroize",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1371,6 +1449,9 @@ name = "p3-maybe-rayon"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe1d83295d958b3d098e11b7868ac35c866c9c0432ce5266b90f7844dad513de"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "p3-mds"
@@ -1645,6 +1726,26 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
 
 [[package]]
 name = "redox_syscall"
@@ -2039,6 +2140,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tally-poc"
+version = "0.1.0"
+dependencies = [
+ "ballot",
+ "circuit",
+ "getrandom 0.4.3",
+ "p3-air",
+ "p3-batch-stark",
+ "p3-field",
+ "p3-keccak-air",
+ "p3-lookup",
+ "p3-matrix",
+ "p3-maybe-rayon",
+ "postcard",
+ "rand 0.10.4",
+ "rayon",
+ "thiserror",
+ "wardens-crypto",
+ "wardens-protocol",
+ "zeroize",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2331,7 +2455,7 @@ dependencies = [
 [[package]]
 name = "wardens-crypto"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "blake3",
  "ml-dsa",
@@ -2348,7 +2472,7 @@ dependencies = [
 [[package]]
 name = "wardens-hub"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "anyhow",
  "axum",
@@ -2369,7 +2493,7 @@ dependencies = [
 [[package]]
 name = "wardens-node"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "anyhow",
  "clap",
@@ -2390,7 +2514,7 @@ dependencies = [
 [[package]]
 name = "wardens-protocol"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "postcard",
  "rand_core 0.10.1",
@@ -2404,8 +2528,9 @@ dependencies = [
 [[package]]
 name = "wardens-sdk"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=de977b65742df5a3d20e89322a6c0cbdecf07c58#de977b65742df5a3d20e89322a6c0cbdecf07c58"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
+ "futures-util",
  "reqwest",
  "thiserror",
  "tokio",

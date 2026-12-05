@@ -5,6 +5,7 @@ use wardens_protocol::params::{ElectionParams, MAX_NU};
 
 use crate::mode::BallotMode;
 use crate::packing::Packing;
+use crate::shake_ref::MAX_SHAKE_LANES;
 
 /// derive-key context of `params_digest`.
 pub const PARAMS_DIGEST_CONTEXT: &str = "vocdoni-wardens-stark v1 params";
@@ -60,6 +61,8 @@ pub enum PolicyError {
     CensusSize,
     #[error("the tally bound needs more than 63 bits per slot")]
     Packing,
+    #[error("the packing needs more than 6 lanes, the package v3 limit of the STARK")]
+    Lanes,
     #[error("nu must be 1..=16")]
     Nu,
     #[error("theta must be 1..=nu")]
@@ -135,6 +138,10 @@ impl StarkElectionParams {
         }
         if self.wardens.theta == 0 || self.wardens.theta > self.wardens.nu {
             return Err(PolicyError::Theta);
+        }
+        // A seventh mask field starts the second squeeze block, which T_tmss does not prove.
+        if usize::from(packing.lanes) > MAX_SHAKE_LANES {
+            return Err(PolicyError::Lanes);
         }
         if self.wardens.num_fields != packing.lanes {
             return Err(PolicyError::WardensNumFields);
@@ -370,6 +377,22 @@ mod tests {
                 PolicyError::Packing,
             ),
             (
+                "L = 7",
+                |p| {
+                    p.mode.num_fields = 7;
+                    p.max_weight = 1 << 22;
+                },
+                PolicyError::Lanes,
+            ),
+            (
+                "L = 8",
+                |p| {
+                    p.mode.num_fields = 8;
+                    p.max_weight = 1 << 22;
+                },
+                PolicyError::Lanes,
+            ),
+            (
                 "stored packing",
                 |p| p.packing.lanes = 3,
                 PolicyError::PackingMismatch,
@@ -415,6 +438,30 @@ mod tests {
         assert_eq!(Level::from_u8(2), Err(PolicyError::Level));
         assert_eq!(Level::from_u8(3), Err(PolicyError::Level));
         assert_eq!(Level::from_u8(0xFE), Err(PolicyError::Level));
+    }
+
+    /// One lane per field (`B = 36`): six fields fit one squeeze block, seven and eight do not.
+    #[test]
+    fn lanes_above_six_are_refused() {
+        for (n, want) in [
+            (6, Ok(6)),
+            (7, Err(PolicyError::Lanes)),
+            (8, Err(PolicyError::Lanes)),
+        ] {
+            let m = BallotMode {
+                num_fields: n,
+                ..mode()
+            };
+            let max_weight = 1 << 22;
+            let p = StarkElectionParams::new(
+                wardens(&m, max_weight),
+                CspSigningKey::from_seed(&[5; 32]).public_key(),
+                m,
+                max_weight,
+                Level::L0,
+            );
+            assert_eq!(p.map(|p| p.packing().lanes), want, "n = {n}");
+        }
     }
 
     /// Pinned once; a change means every deployed prover and verifier disagree.

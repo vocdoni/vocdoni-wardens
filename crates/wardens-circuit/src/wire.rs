@@ -5,9 +5,9 @@ use p3_batch_stark::BatchProof;
 
 use crate::config::Config;
 
-/// `0x03` for the P8 profile, `0x13` for P16. A proof of the other profile or of another
-/// public-value layout gets `WireError::Version` instead of a generic verify failure.
-pub const PROOF_VERSION: u8 = if cfg!(feature = "fri-p8") { 0x03 } else { 0x13 };
+/// `0x04` for the P8 profile, `0x14` for P16. A proof of the other profile or of another
+/// statement (package v2: `0x03`, `0x13`) gets `WireError::Version`, not a verify failure.
+pub const PROOF_VERSION: u8 = if cfg!(feature = "fri-p8") { 0x04 } else { 0x14 };
 pub const MAX_PROOF_BYTES: usize = 8 << 20;
 
 #[derive(Debug, thiserror::Error)]
@@ -167,9 +167,9 @@ mod tests {
     #[test]
     fn wrong_version_is_rejected() {
         let f = fixture();
-        let other = if cfg!(feature = "fri-p8") { 0x13 } else { 0x03 };
-        // 0x02 and 0x12 are the versions of another public-value layout.
-        for v in [0, 1, 0x02, 0x12, other, 0xff] {
+        let other = if cfg!(feature = "fri-p8") { 0x14 } else { 0x04 };
+        // 0x02, 0x12: another public-value layout; 0x03, 0x13: the package v2 statement.
+        for v in [0, 1, 0x02, 0x12, 0x03, 0x13, other, 0xff] {
             let mut bytes = f.bytes.clone();
             bytes[0] = v;
             assert!(matches!(decode_proof(&bytes), Err(WireError::Version(x)) if x == v));

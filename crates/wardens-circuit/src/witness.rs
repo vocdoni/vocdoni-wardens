@@ -6,10 +6,10 @@ use ballot::mldsa_ref::MldsaWitness;
 use ballot::mode::{BallotError, check_ballot};
 use ballot::packing::PackError;
 use ballot::params::StarkElectionParams;
-use ballot::shake_ref::{ShakeKind, ShakePerm, commitment, mask_lane};
+use ballot::shake_ref::{ShakePerm, commitment, mask_lane};
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
-use wardens_crypto::Fp;
+use wardens_crypto::{Fp, eval_poly};
 use wardens_protocol::package::{Package, PackageWitness};
 use zeroize::Zeroizing;
 
@@ -94,10 +94,10 @@ impl BallotWitness {
                 .map_err(WitnessError::Unpack)?,
         );
         check_ballot(&p.mode, &votes, weight, p.max_weight).map_err(WitnessError::Ballot)?;
-        let tmss = TmssWitness::from_package(w, nu, weight);
+        let tmss = TmssWitness::from_package(w, weight);
         let air = st.tmss().ok_or(WitnessError::UnsupportedTable)?;
         let sched = tmss_schedule(air, pkg, &tmss).map_err(WitnessError::Table)?;
-        if !opens(&sched, &tmss, pkg, lanes) {
+        if !opens(&sched, w, pkg, lanes) {
             return Err(WitnessError::Package);
         }
         Ok(BallotWitness {
@@ -122,8 +122,8 @@ impl BallotWitness {
         let sponge = (mldsa.and_then(|m| m.keccak_inputs.get(..SPONGE_PERMS)))
             .ok_or(WitnessError::Credential)?;
         // Permutation-index order: the ML-DSA sponge, then T_tmss's rows (`tmss_perm`).
-        let in_order = (sched.iter().enumerate())
-            .all(|(r, s)| tmss_perm(s.warden, s.kind) == SPONGE_PERMS + r);
+        let in_order =
+            (sched.iter().enumerate()).all(|(r, s)| tmss_perm(s.warden) == SPONGE_PERMS + r);
         if !in_order {
             return Err(WitnessError::Table(TmssError::Schedule));
         }
@@ -155,23 +155,18 @@ impl BallotWitness {
     }
 }
 
-/// Whether each warden's mask output plus its shares gives `pkg.e` and its commitment output
-/// gives `pkg.h`.
-fn opens(sched: &[ShakePerm], w: &TmssWitness, pkg: &Package, lanes: usize) -> bool {
+/// Whether each warden's stream output gives `pkg.h` and, with the shares `f_l(i)` of the
+/// witness polynomials, `pkg.e`.
+fn opens(sched: &[ShakePerm], w: &PackageWitness, pkg: &Package, lanes: usize) -> bool {
     let mut ok = true;
     for s in sched {
         let at = usize::from(s.warden).wrapping_sub(1);
-        match s.kind {
-            ShakeKind::Mask => {
-                for lane in 0..lanes {
-                    let share = w.shares.get(at).and_then(|s| s.get(lane)).copied();
-                    let e = share.map(|x| {
-                        Fp::from_u64_reduced(x) + Fp::from_u64_reduced(mask_lane(&s.output, lane))
-                    });
-                    ok &= e.is_some() && e == pkg.e.get(at * lanes + lane).copied();
-                }
-            }
-            ShakeKind::Commit => ok &= pkg.h.get(at) == Some(&commitment(&s.output)),
+        ok &= pkg.h.get(at) == Some(&commitment(&s.output));
+        for lane in 0..lanes {
+            let share = w.coeffs.get(lane).map(|c| eval_poly(c, Fp::from(s.warden)));
+            let mask = mask_lane(&s.output, lane).map(Fp::from_u64_reduced);
+            let e = share.zip(mask).map(|(s, m)| s + m);
+            ok &= e.is_some() && e == pkg.e.get(at * lanes + lane).copied();
         }
     }
     ok

@@ -26,10 +26,10 @@ order: table `i` receives the blind pair of table `i−1 mod m`.
 
 | Instances in order | Public beyond §Public values |
 |---|---|
-| Ballot, Tmss, Keccak (`10 + 2ν` perms), Sponge (perms 0..9), Sib, Poly | — |
+| Ballot, Tmss, Keccak (`10 + ν` perms), Sponge (perms 0..9), Sib, Poly | — |
 
-Proof bytes: `PROOF_VERSION (0x03 for P8, 0x13 for P16) || postcard(BatchProof)`. The size cap applies before decoding;
-trailing or missing bytes and any other version are rejected.
+Proof bytes: `PROOF_VERSION (0x04 for P8, 0x14 for P16) || postcard(BatchProof)`. The size cap applies before decoding;
+trailing or missing bytes and any other version are rejected, the package v2 statement's `0x03` and `0x13` included.
 
 Verification, in order: decode the proof; the statement and its setup are the election's, built
 once from the policy and the trusted CSP key (`tr` for T_sponge, `Â`, `T̂` for T_poly); public
@@ -135,88 +135,83 @@ The receiver (T_tmss) takes `lane_l` as the Shamir constant `a_{l,0}` and `weigh
 
 ## §R-SHA
 
-Table T_tmss (`tables/tmss.rs`), height 128: row `2(i−1)` holds the mask permutation and row
-`2(i−1)+1` the commitment permutation of warden `i = 1..ν` (`ballot::shake_ref::shake_schedule`);
-rows `≥ 2ν` are unused. Each row is one Keccak-f permutation of a fresh state that absorbs one
-padded SHAKE256 rate block (136 bytes): `H(kind, i) || K_i || ctx`, then for the commitment
-`s_{i,0..L−1}` (u64 LE), then `0x1F`, zeros and `0x80` in byte 135, with `H(kind, i) = 76 01 kind i`
-(mask 0x02, commitment 0x03) and `ctx = ballot_ctx(eid, voter_id, nonce)` (wardens BLAKE3 `h`,
-32 bytes; computed by the verifier, never proved). Row 0 also receives `ballot_out` and sends
-`cred` (§R-CRED).
+Table T_tmss (`tables/tmss.rs`), height 128: row `i−1` holds the stream permutation of warden
+`i = 1..ν` (`ballot::shake_ref::shake_schedule`, wardens package v3); rows `≥ ν` are unused. Each
+row is one Keccak-f permutation of a fresh state that absorbs one padded SHAKE256 rate block (136
+bytes): `H(i) || K_i || ctx`, `0x1F` in byte 68, zeros and `0x80` in byte 135, with
+`H(i) = 76 02 04 i` (format 0x02, stream kind 0x04) and `ctx = ballot_ctx(eid, voter_id, nonce)`
+(wardens BLAKE3 `h`, 32 bytes; computed by the verifier, never proved). Its output is the first
+squeeze block of `X_i = SHAKE256(H(i) || K_i || ctx)`, which gives both `h_i` (§R-COM) and the
+masks (§R-MASK). Row 0 also receives `ballot_out` and sends `cred` (§R-CRED).
 
 Main columns: `in[68]` (16-bit limbs of the input's rate lanes 0..16, limb `j` = bytes `2j, 2j+1`
-LE), `out[100]` (limbs of all 25 output lanes), `weight`, `a[L][θ]`, `cinv[L]`; no bit columns:
-the limbs are 16-bit because `KEC-AIR` decomposes T_keccak's input and output into bits and the
-bus forces equality. Preprocessed: `hash_row` (rows `< 2ν`), `mrow` (mask rows), `crow`
-(commitment rows), `wsel[ν]` (both rows of warden `i`), `hdr1` (`kind + 256·i`), `tag0`
-(`TAG_KECCAK + 64·p`, `p = 10 + 2(i−1)` for the mask, `+1` for the commitment), `ipow[θ]`
-(`i^k` on commitment rows), `ballot_row` (row 0). No constraint reads a preprocessed next row (F1).
-`S_l(row) = Σ_{t<4} row.in[34+4l+t]·2^{16t}`.
+LE), `out[100]` (limbs of all 25 output lanes), `weight`, `a[L][θ]`; no bit columns: the limbs are
+16-bit because `KEC-AIR` decomposes T_keccak's input and output into bits and the bus forces
+equality. Preprocessed: `hash_row` (rows `< ν`), `wsel[ν]` (the row of warden `i`), `hdr1`
+(`0x04 + 256·i`), `tag0` (`TAG_KECCAK + 64·p`, `p = 10 + (i−1)`), `ipow[θ]` (`i^k`), `ballot_row`
+(row 0). No constraint reads a preprocessed next row (F1).
 
-Limb map (one rule per limb, unit-tested against `shake_ref::rate_block`): `in[0] = 0x0176`,
-`in[1] = hdr1`, `in[2..18] = K_i`, `in[18..34] = ctx` (word `w = in[18+2w] + 2^16·in[19+2w]`);
-mask row: `in[34] = 0x001F`, `in[35..67] = 0`, `in[67] = 0x8000`; commitment row: shares
-`in[34+4l..38+4l]` (`l < L`), `in[34+4L] = 0x001F`, `in[35+4L..67] = 0`, `in[67] = 0x8000`.
+Limb map (one rule per limb, unit-tested against `shake_ref::rate_block`): `in[0] = 0x0276`,
+`in[1] = hdr1`, `in[2..18] = K_i`, `in[18..34] = ctx` (word `w = in[18+2w] + 2^16·in[19+2w]`),
+`in[34] = 0x001F`, `in[35..67] = 0`, `in[67] = 0x8000`.
 
 | ID | Constraint |
 |---|---|
 | `TMSS-CARRY` | transition: `next.a = a`, `next.weight = weight` |
 | `TMSS-BALLOT` | receive `(TAG_BALLOT, weight, a[0][0]..a[L−1][0])` on `ballot_out` with count `−ballot_row` |
 | `KEC-RECV` | for `ℓ < 17` receive `(tag0 + 2ℓ, in[4ℓ..4ℓ+4])`; for `17 ≤ ℓ < 25` receive `(tag0 + 2ℓ, 0, 0, 0, 0)`; for `ℓ < 25` receive `(tag0 + 2ℓ + 1, out[4ℓ..4ℓ+4])`; all on `keccak` with count `−hash_row` |
-| `TMSS-BLK` | `hash_row·(in[0] − 0x0176)`, `hash_row·(in[1] − hdr1)`, `hash_row·(in[18+2w] + 2^16·in[19+2w] − pv[104+w])` (`w < 8`); `mrow·(in[j] − m_j)` and `crow·(in[j] − c_j)` for the constant limbs of the map |
-| `TMSS-KEY` | `mrow·(next.in[j] − in[j]) = 0`, `j ∈ 2..18` |
-| `SHA-EVAL` | `crow·(S_l − Σ_k a[l][k]·ipow_k) = 0` for every lane |
+| `TMSS-BLK` | `hash_row·(in[0] − 0x0276)`, `hash_row·(in[1] − hdr1)`, `hash_row·(in[18+2w] + 2^16·in[19+2w] − pv[104+w])` (`w < 8`), `hash_row·(in[j] − c_j)` for the other constant limbs of the map |
 
 Soundness.
 - `KEC-RECV` against `KEC-SEND` (unique tags, `tag0` preprocessed): the row's `in` and `out` are
   the input and output of T_keccak's permutation `p`, its capacity input is zero, and every one of
-  the 50 tuples T_keccak sends for `p ≥ 10` is consumed. A row cannot take another warden's or
-  another kind's permutation.
-- With `TMSS-BLK` every rate limb is the padded block of `H(kind, i) || K_i || ctx || …`, `kind`,
-  `i` and the padding fixed by the verifier and ctx by the public values; `TMSS-KEY` makes both
-  blocks of a warden absorb the same `K_i` (`mrow` is 0 on the last row, so it never wraps).
-  `K_i` itself is a witness, bound only through `e` and `h_i`.
+  the 50 tuples T_keccak sends for `p ≥ 10` is consumed. A row cannot take another warden's
+  permutation or a T_sponge slot.
+- With `TMSS-BLK` every rate limb is the padded block of `H(i) || K_i || ctx`, `i` and the padding
+  fixed by the verifier and ctx by the public values. `K_i` itself is a witness, bound only through
+  `e` and `h_i`; both come from the one permutation of the row, so they are of the same `K_i`
+  without a constraint across rows.
 - `a[l][0]` is the lane T_ballot packed, and the θ coefficients are the same on every row, so
-  `s_{i,l} = f_l(i)` with `deg f_l < θ` for every warden: the shares are a Shamir sharing of the
-  lanes by construction. Shares shifted by `δ_i = g(i)` while `a` stays fail `SHA-EVAL`.
-- Domain separation (audit F8, as in the wardens README): the wardens SHAKE inputs here are 68
-  bytes (mask) and `68 + 8L ≤ 132` (commitment, `L ≤ 8`), the ML-DSA ones 172 (`μ`), 832 (`c̃'`)
-  and 48 (SampleInBall, §SPONGE), so no length is shared. Beyond this statement the only shared
-  length is 172, a commitment at 13 fields, where equality needs `ctx = tr[36..64] ‖ 00 00 ‖ "vo"`,
-  a BLAKE3 preimage. Within wardens, `kind` and `i` separate the inputs.
+  `MASK-E` (§R-MASK) masks `s_{i,l} = f_l(i)` with `deg f_l < θ` for every warden: the shares are
+  a Shamir sharing of the lanes by construction. No column holds a share; it exists only as
+  `Σ_k a[l][k]·i^k` inside `MASK-E`, so shares shifted by `δ_i = g(i)` while `a` stays fail it.
+- Domain separation (audit F8, as in the wardens README): every wardens SHAKE input is 68 bytes,
+  the ML-DSA ones 172 (`μ`), 832 (`c̃'`) and 48 (SampleInBall, §SPONGE), so no length is shared.
+  Within wardens, `i` separates the inputs, and format 0x02 with kind 0x04 separates them from
+  package v2's `76 01 02 i` (mask) and `76 01 03 i` (commitment).
 
 ## §R-MASK
 
-Mask of warden `i`: `SHAKE256(H(0x02, i) || K_i || ctx)`; field `l < L` is `from_u128_reduced` of
-squeeze bytes `16l..16l+16`, i.e. output lanes `2l` (low) and `2l+1`. With
-`pv_e(i, l) = pv[120 + (i−1)·L + l]`:
+Mask field `l` of warden `i` is `from_u128_reduced` of `X_i` bytes `32+16l..48+16l`, i.e. output
+lanes `4+2l` (low) and `5+2l`, limbs `out[16+8l..24+8l]`. `L ≤ 6` keeps every field in the first
+squeeze block, which the row's permutation outputs: the policy refuses `L > 6`
+(`PolicyError::Lanes`) and so does `TmssAir::new`. With `pv_e(i, l) = pv[120 + (i−1)·L + l]`:
 
 | ID | Constraint |
 |---|---|
-| `MASK-E` | `mrow·(Σ_i wsel_i·pv_e(i,l) − S_l(next) − Σ_{k<8} out[8l+k]·c_k) = 0`, `l < L`, `c_k = 2^{16k} mod p` |
+| `MASK-E` | `hash_row·(Σ_i wsel_i·pv_e(i,l) − Σ_k a[l][k]·ipow_k − Σ_{q<8} out[16+8l+q]·c_q) = 0`, `l < L`, `c_q = 2^{16q} mod p` |
 
-The shares are on the next row, the warden's commitment row. The eight 16-bit limbs summed with
-weights `2^{16k}` reduced mod `p` give exactly `from_u128_reduced` of the u128; `S_l` is the
-canonical share (§R-COM) and `pv_e` is canonical from the verifier, so `e = s + mask` in `F_p`.
+`Σ_k a[l][k]·ipow_k = f_l(i)` is the share (§R-SHA). The eight 16-bit limbs summed with weights
+`2^{16q}` reduced mod `p` give exactly `from_u128_reduced` of the u128, and `pv_e` is canonical
+from the verifier, so `e_{i,l} = s_{i,l} + mask_{i,l}` in `F_p`, which the warden's `open_share`
+inverts. The constraint has degree 3 (`hash_row·a·ipow`). No share is ever encoded as bytes, so
+no canonicity check is needed.
 
 ## §R-COM
 
-Commitment of warden `i`: `h_i = SHAKE256(H(0x03, i) || K_i || ctx || s_{i,0} || … ||
-s_{i,L−1})[0..32]`, shares u64 LE. With `pv_h(i, w) = pv[120 + νL + 8(i−1) + w]` and, per lane,
-`lo = in[34+4l] + 2^16·in[35+4l]`, `hi = in[36+4l] + 2^16·in[37+4l]`, `d = hi − (2^32−1)`,
-`z = 1 − d·cinv_l`:
+`h_i = X_i[0..32]`, output lanes 0..3. With `pv_h(i, w) = pv[120 + νL + 8(i−1) + w]`:
 
 | ID | Constraint |
 |---|---|
-| `COM-CANON` | `d·z = 0`, `z·lo = 0` for `l < L`, on every row |
-| `COM-H` | `crow·(out[2w] + 2^16·out[2w+1] − Σ_i wsel_i·pv_h(i,w)) = 0`, `w < 8` |
+| `COM-H` | `hash_row·(out[2w] + 2^16·out[2w+1] − Σ_i wsel_i·pv_h(i,w)) = 0`, `w < 8` |
 
-`COM-CANON` is degree 3, so it is ungated (gating would make it degree 4) and holds on every row.
-On commitment rows it holds iff `hi < 2^32−1` or `lo = 0`, i.e. the 64-bit integer is `< p`: the
-bytes hashed are `Fp::to_le_bytes` of the canonical `s_{i,l}`, which the warden's `open_share`
-recomputes. On mask and unused rows those limbs hold `0x001F` or 0, so `hi = 0` and the trace
-writes `cinv = d^{−1}`. `out[2w] + 2^16·out[2w+1]` is output lanes 0..3 as LE u32 words. The
-STARK does not prove that `ct_i` encapsulates `K_i`; the warden's recomputation of `h_i` does.
+`out[2w] + 2^16·out[2w+1]` is output lanes 0..3 as LE u32 words. `h_i` binds `K_i` (and `i`,
+ctx) only, not the shares. A warden that decapsulates `K' ≠ K_i` accepts only on a 256-bit
+collision of truncated SHAKE256, and with `K_i` fixed, `s_i = e_i − mask_i` is the share
+`MASK-E` proves. `e_i` itself is bound by the proof's public values and the package digest
+(§Public values), not by `h_i`: an `e_i` altered after proving opens at the warden to a shifted
+share, but the package no longer verifies against the proof. The STARK does not prove that `ct_i`
+encapsulates `K_i`; the warden's recomputation of `h_i` does.
 
 ## §R-CRED
 
@@ -237,11 +232,10 @@ ballot's weight.
 ## §KECCAK
 
 Table T_keccak (`tables/keccak.rs`), height `max(128, next_pow2(24·P))` for its `P` permutations
-(`1 ≤ P ≤ 42 = 10 + 2·16`; 256 for P = 9, 10; 512 for 11..21; 1024 for 22..42). The statement has
-`P = 10 + 2ν`: permutations 0..9 are T_sponge's, `10 + 2(i−1)` and `11 + 2(i−1)` warden `i`'s mask
-and commitment (§R-SHA). That is 512 rows for `ν ≤ 5` (21 slots) and 1024 for `ν` 6..16 (42
-slots, all used at `ν = 16`; one more permutation would double the table). Every height is at
-least 128, above the hiding budget `2·(queries + 2·openings)`. The table is the upstream
+(`1 ≤ P ≤ 26 = 10 + 16`; 256 for P = 9, 10; 512 for 11..21; 1024 for 22..26). The statement has
+`P = 10 + ν`: permutations 0..9 are T_sponge's, `10 + (i−1)` warden `i`'s stream (§R-SHA). That
+is 512 rows for `ν ≤ 11` (21 slots) and 1024 for `ν` 12..16 (26 of 42 slots used at `ν = 16`).
+Every height is at least 128, above the hiding budget `2·(queries + 2·openings)`. The table is the upstream
 `p3-keccak-air` 0.8.0 `KeccakAir` under `SubAirBuilder` on its own columns, unmodified (24 rows per
 permutation, round flags fixed from row 0, every state bit Boolean, `preimage` carried through the
 24 rows and equal to the first round's input). Trace: `generate_trace_rows` over the `P`

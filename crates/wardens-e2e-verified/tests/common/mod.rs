@@ -1,5 +1,7 @@
 //! Shared e2e harness: a real hub with a `StarkValidator` and ν warden nodes in this process,
 //! and the election setup in the order of spec F5 (eid, CSP issuance, census, policy).
+// Each test binary uses its own subset of the harness.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -11,24 +13,30 @@ use ballot::mode::BallotMode;
 use ballot::packing::wardens_shape;
 use ballot::params::{Level, StarkElectionParams};
 use circuit::circuit::ElectionCircuit;
+use circuit::config::ProverConfig;
 use circuit::validator::StarkValidator;
 use circuit::voter::build_ballot;
+use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
 use csp::{
     Allowlist, CapturingSender, Credential, CspSigningKey, EmailOtp, Issuer, MemoryStore,
     OtpConfig, SystemClock,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use tally_poc::wardens::{WardensTallyProver, WardensTallyVerifier};
 use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
+use wardens_node::hooks::NodeHooks;
 use wardens_node::{WardenConfig, WardenHandle, identity};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::complaint::ComplaintProver;
+use wardens_protocol::package::{BallotEnvelope, build_package_with_witness, parse_package};
 use wardens_protocol::params::{
-    ElectionParams, PARAMS_VERSION, TrustedWardens, census_root, compute_election_id, sign_close,
-    sign_create, voter_id, warden_id,
+    ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::wire::{
     AdmissionError, BatchCommittedResponse, CloseElection, CreateElection, ErrorCode,
     ResultResponse, SubmitBatch,
@@ -40,15 +48,23 @@ const POLL: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Short hub timeouts, as the wardens e2e happy path uses.
-fn timeouts() -> HubTimeouts {
+pub fn timeouts() -> HubTimeouts {
     HubTimeouts {
         ack_timeout: Duration::from_secs(20),
         ceremony_timeout: Duration::from_secs(30),
         report_timeout: Duration::from_secs(10),
+        ready_deadline: Duration::from_secs(60),
         tally_deadline: Duration::from_secs(120),
         partial_grace: Duration::from_millis(300),
         tick: Duration::from_millis(200),
-        auth_timeout: Duration::from_secs(10),
+        auth_timeout: Duration::from_secs(60),
+        transfer_idle: Duration::from_secs(60),
+        transfer_deadline: Duration::from_secs(900),
+        quarantine_timeout: Duration::from_secs(120),
+        nack_grace: Duration::from_secs(10),
+        reconnect_grace: Duration::from_secs(2),
+        progress_stall: Duration::from_secs(60),
+        max_tally_deadline: Duration::from_secs(24 * 3600),
     }
 }
 
@@ -78,10 +94,41 @@ where
     }
 }
 
+/// What a cluster changes from the plain one of `full.rs` (`Setup::default()`).
+#[derive(Default)]
+pub struct Setup {
+    /// Verified mode: elections carry `FLAG_VERIFIED`, the hub checks tally proofs with the real
+    /// verifier, and every warden has its own `StarkValidator` and the real tally prover.
+    pub verified: bool,
+    /// Tally provers that replace the real one, by committee index.
+    pub provers: Vec<(u8, Arc<dyn TallyProver>)>,
+    /// Complaint provers that replace the real one, by committee index.
+    pub complaint_provers: Vec<(u8, Arc<dyn ComplaintProver>)>,
+    /// Committee indexes whose node adds 1 to field 0 of its sums before signing (test hook).
+    pub tamper_partial: Vec<u8>,
+    /// Committee indexes whose Ready also lists the first final package, which opens (test hook).
+    pub list_openable: Vec<u8>,
+    /// Committee indexes that NACK the first package of their first verified offer, which
+    /// opens (test hook).
+    pub nack_openable: Vec<u8>,
+    /// The hub flips one bit of the first package's `e` in every custody offer (test hook).
+    pub alter_offered_e: bool,
+    /// The hub appends batch 0's first package and proof to every later offer (test hook).
+    pub replay_logged: bool,
+    /// Hub timeouts instead of [`timeouts`].
+    pub timeouts: Option<HubTimeouts>,
+}
+
 pub struct Cluster {
     hub: HubHandle,
     wardens: Vec<WardenHandle>,
+    /// Each warden's config, kept so a stopped warden restarts on the same data dir.
+    configs: Vec<(WardenId, WardenConfig)>,
     pub validator: Arc<StarkValidator>,
+    /// One per warden; each registers the election policy itself.
+    warden_validators: Vec<Arc<StarkValidator>>,
+    verified: bool,
+    pub hub_db: PathBuf,
     pub trusted: TrustedWardens,
     pub client: HubClient,
     /// Warden ids in ascending order: committee index `k + 1` is `committee[k]`.
@@ -119,6 +166,11 @@ impl Cluster {
     /// Starts the hub (with a `StarkValidator`) and `nu` warden nodes under a fresh
     /// `CARGO_TARGET_TMPDIR/<name>` and waits until every warden is connected.
     pub async fn start(name: &str, nu: u8) -> Cluster {
+        Self::start_with(name, nu, Setup::default()).await
+    }
+
+    /// [`Cluster::start`] with the changes of `setup`.
+    pub async fn start_with(name: &str, nu: u8, setup: Setup) -> Cluster {
         let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         // A hub db left by an earlier run would resume elections nobody registered.
         let _ = std::fs::remove_dir_all(&work);
@@ -144,22 +196,64 @@ impl Cluster {
         let validator = Arc::new(StarkValidator::new());
         let listen = "127.0.0.1:0".parse().expect("listen address");
         let mut cfg = HubConfig::with_defaults(listen, work.join("hub"), registry);
-        cfg.timeouts = timeouts();
+        cfg.timeouts = setup.timeouts.unwrap_or_else(timeouts);
         cfg.validator = Some(validator.clone());
+        if setup.verified {
+            cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
+            cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
+        }
+        cfg.alter_offered_e = setup.alter_offered_e;
+        cfg.replay_logged = setup.replay_logged;
+        let hub_db = cfg.db_path();
         let hub = wardens_hub::run(cfg).await.expect("hub");
         let url = format!("http://{}", hub.addr);
+        let mut committee: Vec<WardenId> = keys.iter().map(warden_id).collect();
+        committee.sort_unstable();
         let mut wardens = Vec::new();
-        for dir in dirs {
-            let cfg = WardenConfig::with_defaults(url.clone(), dir, trusted.clone());
+        let mut configs = Vec::new();
+        let mut warden_validators = Vec::new();
+        for (dir, pk) in dirs.into_iter().zip(&keys) {
+            let pos = committee.iter().position(|w| *w == warden_id(pk));
+            let index = u8::try_from(pos.expect("in committee") + 1).expect("index");
+            let mut cfg = WardenConfig::with_defaults(url.clone(), dir, trusted.clone());
+            if setup.verified {
+                let v = Arc::new(StarkValidator::new());
+                cfg.validator = Some(v.clone());
+                warden_validators.push(v);
+                let prover = setup.provers.iter().find(|(i, _)| *i == index);
+                cfg.tally_prover = Some(match prover {
+                    Some((_, p)) => p.clone(),
+                    None => Arc::new(WardensTallyProver),
+                });
+                let prover = setup.complaint_provers.iter().find(|(i, _)| *i == index);
+                cfg.complaint_prover = Some(match prover {
+                    Some((_, p)) => p.clone(),
+                    None => Arc::new(WardensComplaintProver),
+                });
+                cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
+                // One proof at a time per warden bounds memory on CI runners; a short progress
+                // period keeps a warden still proving at the close inside `report_timeout`.
+                cfg.complaint_threads = 1;
+                cfg.timeouts.progress_interval = Duration::from_secs(1);
+            }
+            cfg.hooks = NodeHooks {
+                tamper_partial: setup.tamper_partial.contains(&index),
+                list_openable: setup.list_openable.contains(&index),
+                nack_openable: setup.nack_openable.contains(&index),
+                ..NodeHooks::default()
+            };
+            configs.push((warden_id(pk), cfg.clone()));
             wardens.push(wardens_node::run(cfg).await.expect("warden"));
         }
         let client = HubClient::new(&url, Duration::from_secs(30)).expect("client");
-        let mut committee: Vec<WardenId> = keys.iter().map(warden_id).collect();
-        committee.sort_unstable();
         let c = Cluster {
             hub,
             wardens,
+            configs,
             validator,
+            warden_validators,
+            verified: setup.verified,
+            hub_db,
             trusted,
             client,
             committee,
@@ -180,6 +274,37 @@ impl Cluster {
             w.shutdown().await;
         }
         self.hub.shutdown().await;
+    }
+
+    /// Shuts committee member `index` down and waits until the hub sees it disconnected.
+    pub async fn stop_warden(&mut self, index: u8) {
+        let id = self.committee[usize::from(index) - 1];
+        let pos = self.wardens.iter().position(|w| w.warden_id == id);
+        self.wardens.remove(pos.expect("running")).shutdown().await;
+        let client = &self.client;
+        wait_until("warden disconnected", CONNECT_TIMEOUT, || async move {
+            let r = client.wardens().await.ok()?;
+            (r.wardens.iter())
+                .any(|x| x.warden_id == id && !x.connected)
+                .then_some(())
+        })
+        .await;
+    }
+
+    /// Starts committee member `index` again from its data dir and waits until it is connected.
+    pub async fn restart_warden(&mut self, index: u8) {
+        let id = self.committee[usize::from(index) - 1];
+        let (_, cfg) = (self.configs.iter().find(|(w, _)| *w == id)).expect("config");
+        self.wardens
+            .push(wardens_node::run(cfg.clone()).await.expect("warden"));
+        let client = &self.client;
+        wait_until("warden reconnected", CONNECT_TIMEOUT, || async move {
+            let r = client.wardens().await.ok()?;
+            (r.wardens.iter())
+                .any(|x| x.warden_id == id && x.connected)
+                .then_some(())
+        })
+        .await;
     }
 
     /// Creates an election in the F5 order (eid, CSP credentials with voter `i` at `weights[i]`,
@@ -255,7 +380,7 @@ impl Cluster {
             max_value,
             start,
             end: start + 600,
-            flags: 0,
+            flags: if self.verified { FLAG_VERIFIED } else { 0 },
             organizer_pk,
             census_root: census_root(&census).expect("census root"),
             census_size,
@@ -265,6 +390,9 @@ impl Cluster {
             StarkElectionParams::new(params.clone(), csp.public_key(), mode, max_weight, level)
                 .expect("policy");
         self.validator.register(policy.clone()).expect("register");
+        for v in &self.warden_validators {
+            v.register(policy.clone()).expect("register at a warden");
+        }
         let circuit = self.validator.get(&eid).expect("registered");
 
         let organizer_sig = sign_create(&params, &organizer, &mut os_rng()).expect("sign");
@@ -361,34 +489,15 @@ impl Cluster {
     }
 }
 
-/// Builds and proves `(voter, votes)` ballots on scoped threads, at most one per available core
-/// at a time (bounds memory on small CI runners), in input order, each with its build time.
-/// Package randomness comes from `seed`; proving salts and blinding from the OS.
-pub fn build_ballots(
-    e: &Election,
-    ballots: &[(usize, Vec<u64>)],
-    seed: u64,
-) -> Vec<(BallotEnvelope, Duration)> {
+/// Runs `f` over `jobs` on scoped threads, at most one per available core at a time (bounds
+/// memory on small CI runners), and returns the results in input order.
+fn on_cores<T: Sync, R: Send>(jobs: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let width = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let jobs: Vec<_> = ballots.iter().zip(seed..).collect();
     tokio::task::block_in_place(|| {
         let mut out = Vec::with_capacity(jobs.len());
         for chunk in jobs.chunks(width) {
             std::thread::scope(|s| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|&((i, votes), seed)| {
-                        s.spawn(move || {
-                            let v = &e.voters[*i];
-                            let mut rng = StdRng::seed_from_u64(seed);
-                            let t = Instant::now();
-                            let env =
-                                build_ballot(&e.circuit, &e.keys, &v.sk, votes, &v.cred, &mut rng)
-                                    .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
-                            (env, t.elapsed())
-                        })
-                    })
-                    .collect();
+                let handles: Vec<_> = chunk.iter().map(|j| s.spawn(|| f(j))).collect();
                 out.extend(
                     handles
                         .into_iter()
@@ -397,6 +506,56 @@ pub fn build_ballots(
             });
         }
         out
+    })
+}
+
+/// Builds and proves `(voter, votes)` ballots on [`on_cores`], each with its build time.
+/// Package randomness comes from `seed`; proving salts and blinding from the OS.
+pub fn build_ballots(
+    e: &Election,
+    ballots: &[(usize, Vec<u64>)],
+    seed: u64,
+) -> Vec<(BallotEnvelope, Duration)> {
+    let jobs: Vec<_> = ballots.iter().zip(seed..).collect();
+    on_cores(&jobs, |&((i, votes), seed)| {
+        let v = &e.voters[*i];
+        let mut rng = StdRng::seed_from_u64(seed);
+        let t = Instant::now();
+        let env = build_ballot(&e.circuit, &e.keys, &v.sk, votes, &v.cred, &mut rng)
+            .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
+        (env, t.elapsed())
+    })
+}
+
+/// Edits the package bytes of a ballot before it is proved.
+pub type Edit = Box<dyn Fn(&mut [u8], &mut StdRng) + Send + Sync>;
+
+/// [`build_ballots`] with each package edited between building and proving. The ballot STARK
+/// binds the package bytes but not that `ct_i` encapsulates `K_i`, so an edited ciphertext
+/// keeps a valid proof.
+pub fn build_edited_ballots(
+    e: &Election,
+    ballots: &[(usize, Vec<u64>, Edit)],
+    seed: u64,
+) -> Vec<BallotEnvelope> {
+    let jobs: Vec<_> = ballots.iter().zip(seed..).collect();
+    on_cores(&jobs, |&((i, votes, edit), seed)| {
+        let (v, p) = (&e.voters[*i], &e.policy);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let lanes = (p.packing().pack(&p.mode, votes, v.cred.weight)).expect("pack");
+        let vid = voter_id(v.sk.public_key().as_bytes());
+        let (mut bytes, witness) =
+            build_package_with_witness(&e.keys, &vid, &lanes, &mut rng).expect("package");
+        edit(&mut bytes, &mut rng);
+        let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
+        let cfg = ProverConfig::from_os().expect("prover config");
+        let proof = (e.circuit.prove(&cfg, &pkg, &witness, &v.cred)).expect("ballot proof");
+        e.circuit
+            .verify(&pkg, &proof)
+            .expect("valid for the edited package");
+        let mut env = BallotEnvelope::sign(bytes, &v.sk, &mut rng).expect("sign");
+        env.validity_proof = Some(proof);
+        env
     })
 }
 

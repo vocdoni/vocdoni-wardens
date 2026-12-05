@@ -47,7 +47,7 @@ jobs:
       - run: cargo test --release --workspace --locked -- --test-threads=2
 
   p8:
-    name: circuit tests (fri-p8 profile)
+    name: circuit, tally-poc and complaint tests (fri-p8 profile)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -57,6 +57,8 @@ jobs:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release -p circuit --features fri-p8 --locked -- --test-threads=2
+      - run: cargo test --release -p tally-poc --features fri-p8 --locked -- --test-threads=2
+      - run: cargo test --release -p complaint --features fri-p8 --locked -- --test-threads=2
 
   wasm:
     name: wasm32 build

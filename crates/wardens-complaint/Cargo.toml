@@ -1,0 +1,43 @@
+[package]
+name = "complaint"
+description = "Zero-knowledge proof that a warden cannot open an ML-KEM-768 package (proven complaint)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ballot.workspace = true
+circuit = { workspace = true, features = ["security"] }
+p3-air.workspace = true
+p3-batch-stark.workspace = true
+p3-field.workspace = true
+p3-lookup.workspace = true
+p3-matrix.workspace = true
+p3-maybe-rayon = "=0.8.0"
+postcard.workspace = true
+rayon = { version = "1.12", optional = true }
+sha3 = { version = "=0.12.0", default-features = false, features = ["zeroize"] }
+shake = { workspace = true, features = ["zeroize"] }
+subtle = "2.6"
+thiserror.workspace = true
+wardens-crypto.workspace = true
+wardens-protocol.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+circuit = { workspace = true, features = ["security", "test-utils"] }
+# The independent implementation the tests cross-check against; `hazmat` for its deterministic
+# encapsulation. Not a library dependency.
+ml-kem = { version = "=0.3.4", features = ["zeroize", "hazmat"] }
+rand.workspace = true
+
+[features]
+# FRI profile P8 instead of P16, forwarded to the circuit crate.
+fri-p8 = ["circuit/fri-p8"]
+# Multithreaded Plonky3. Not default: the kill switches are thread-local.
+parallel = ["p3-maybe-rayon/parallel", "dep:rayon"]
+
+[[bin]]
+name = "complaint-bench"
+path = "src/bin/complaint-bench.rs"
