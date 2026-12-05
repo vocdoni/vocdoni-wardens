@@ -133,25 +133,29 @@ pub(crate) struct Witness {
 }
 
 impl Witness {
+    /// Filled in place, so the secrets have one copy, wiped on drop.
     pub(crate) fn new(p: &Public, sk: SecretKey) -> Self {
-        let (_, sigma) = g_keygen(&sk.d);
-        let m = decrypt(&sk, &p.ct);
-        let (kp, rp) = g(&m, &p.pk.h_ek);
-        let prf = core::array::from_fn(|n| {
-            if n < PRF_CALLS {
-                prf(&rp, n as u8)
-            } else {
-                prf(&sigma, (n - PRF_CALLS) as u8)
-            }
-        });
-        Self {
+        let mut w = Self {
             sk,
-            sigma,
-            m,
-            kp,
-            rp,
-            prf,
+            sigma: [0; 32],
+            m: [0; 32],
+            kp: [0; 32],
+            rp: [0; 32],
+            prf: [[0; PRF_LEN]; SLOTS],
+        };
+        let kg = Zeroizing::new(g_keygen(&w.sk.d));
+        w.sigma = kg.1;
+        w.m = decrypt(&w.sk, &p.ct);
+        let gm = Zeroizing::new(g(&w.m, &p.pk.h_ek));
+        (w.kp, w.rp) = *gm;
+        for (n, out) in w.prf.iter_mut().enumerate() {
+            *out = if n < PRF_CALLS {
+                prf(&w.rp, n as u8)
+            } else {
+                prf(&w.sigma, (n - PRF_CALLS) as u8)
+            };
         }
+        w
     }
 
     /// The values both private tables are filled from.
@@ -306,15 +310,27 @@ pub fn prove_complaint(
     if !cv.in_range() {
         return Err(ComplaintError::Witness);
     }
-    let st = Statement::new(&p)?;
+    prove_checked(&p, &cv, &hv, &hedge_mix(seed, &p))
+}
+
+/// Proves the values and verifies the proof before returning it, so a witness or circuit bug
+/// surfaces at the warden, not as a rejected complaint.
+pub(crate) fn prove_checked(
+    p: &Public,
+    cv: &CpolyValues,
+    hv: &HashValues,
+    mix: &[u8; 32],
+) -> Result<Vec<u8>, ComplaintError> {
+    let st = Statement::new(p)?;
     let pd = st.setup()?;
-    let mut traces = st.traces(&cv, &hv);
-    drop((cv, hv));
-    let proof = st.prove(&pd, &mut traces, &hedge_mix(seed, &p));
+    let mut traces = st.traces(cv, hv);
+    let proof = st.prove(&pd, &mut traces, mix);
     for t in &mut traces {
         t.values.fill(Val::ZERO);
     }
-    encode_proof(&proof?)
+    let bytes = encode_proof(&proof?)?;
+    st.verify(&pd.common, &decode_proof(&bytes)?)?;
+    Ok(bytes)
 }
 
 /// Verifies untrusted complaint `proof` bytes against the public side; never panics.

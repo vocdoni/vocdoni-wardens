@@ -5,10 +5,9 @@
 use std::time::Instant;
 
 use circuit::config::PROFILE;
-use complaint::native::{PublicKey, stream_h};
+use complaint::native::{PublicKey, encrypt, g, stream_h};
 use complaint::proof::{COMPLAINT_BATCH_POW_BITS, Public, Statement};
 use complaint::{prove_complaint, verify_complaint};
-use ml_kem::{EncapsulationKey, MlKem768};
 use wardens_crypto::{KemDecapsKey, KemSeed};
 
 struct Args {
@@ -74,12 +73,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let seed = KemSeed::from_bytes(&[0x42; 64]);
     let ek = KemDecapsKey::from_seed(&seed).encaps_key().to_bytes();
-    let ml_ek = EncapsulationKey::<MlKem768>::new(&ek.as_slice().try_into()?)?;
-    let (ct, key) = ml_ek.encapsulate_deterministic(&[7u8; 32].into());
-    let mut ct = ct.to_vec();
+    let pk = PublicKey::from_bytes(&ek)?;
+    // FIPS 203 Algorithm 17 with m = 7^32: (K, r) = G(m || H(ek)), ct = K-PKE.Encrypt(ek, m, r).
+    let m = [7u8; 32];
+    let (k, r) = g(&m, &pk.h_ek);
+    let mut ct = encrypt(&pk, &m, &r);
     let (index, ctx) = (3u8, [0xC7u8; 32]);
-    let mut k = [0u8; 32];
-    k.copy_from_slice(key.as_slice());
     let mut h = stream_h(&k, &ctx, index);
     if a.garbage {
         ct.iter_mut()
@@ -92,7 +91,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let p = Public::new(&ek, &ct, index, &ctx, &h)?;
     let st = Statement::new(&p)?;
     let bits = complaint::security::bits(&st);
-    let pk = PublicKey::from_bytes(&ek)?;
     println!(
         "profile {PROFILE} (complaint batch PoW {COMPLAINT_BATCH_POW_BITS}), kind {}, threads \
          {threads}, parallel {}, H(ek) {:02x?}",

@@ -93,7 +93,8 @@ impl RingValues {
     pub fn hedged(tables: usize, mix: &[u8; 32]) -> Result<Self, ConfigError> {
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
-        let mut rng = StdRng::from_seed(crate::config::hedge(mix, 0xB1)?);
+        let seed = Zeroizing::new(crate::config::hedge(mix, 0xB1)?);
+        let mut rng = StdRng::from_seed(*seed);
         let mut draw = || loop {
             let v = rng.next_u64();
             if v < Val::ORDER_U64 {

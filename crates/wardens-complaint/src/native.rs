@@ -187,13 +187,14 @@ pub fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 
 /// `G(m || H(ek)) = (K', r')`, SHA3-512.
 pub fn g(m: &[u8; 32], h_ek: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    let d = Sha3_512::new()
+    let mut d = Sha3_512::new()
         .chain_update(m)
         .chain_update(h_ek)
         .finalize();
     let (mut k, mut r) = ([0u8; 32], [0u8; 32]);
     k.copy_from_slice(&d[..32]);
     r.copy_from_slice(&d[32..]);
+    d.as_mut_slice().zeroize();
     (k, r)
 }
 
@@ -326,13 +327,14 @@ pub fn ek_from(rho: &[u8; 32], a: &[[Poly; K]; K], s: &[Poly; K], e: &[Poly; K])
 
 /// `(ρ, σ) = G(d || k)` (FIPS 203 Algorithm 13, line 1).
 pub fn g_keygen(d: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    let out = Sha3_512::new()
+    let mut out = Sha3_512::new()
         .chain_update(d)
         .chain_update([K as u8])
         .finalize();
     let (mut rho, mut sigma) = ([0u8; 32], [0u8; 32]);
     rho.copy_from_slice(&out[..32]);
     sigma.copy_from_slice(&out[32..]);
+    out.as_mut_slice().zeroize();
     (rho, sigma)
 }
 
@@ -414,7 +416,8 @@ pub fn encrypt_uv(pk: &PublicKey, m: &[u8; 32], r: &[u8; 32]) -> (Box<[Poly; K]>
 
 /// K-PKE.Encrypt (FIPS 203 Algorithm 14).
 pub fn encrypt(pk: &PublicKey, m: &[u8; 32], r: &[u8; 32]) -> Vec<u8> {
-    let (u, v) = encrypt_uv(pk, m, r);
+    let (mut u, v) = encrypt_uv(pk, m, r);
+    let v = Zeroizing::new(v);
     let mut out = vec![0u8; CT_LEN];
     let poly_len = 32 * DU as usize;
     for (i, ui) in u.iter().enumerate() {
@@ -422,6 +425,7 @@ pub fn encrypt(pk: &PublicKey, m: &[u8; 32], r: &[u8; 32]) -> Vec<u8> {
         byte_encode(DU, &c, &mut out[i * poly_len..(i + 1) * poly_len]);
     }
     byte_encode(DV, &v.map(|x| compress(DV, x)), &mut out[C1_LEN..]);
+    u.zeroize();
     out
 }
 
@@ -432,7 +436,8 @@ pub fn decaps(pk: &PublicKey, sk: &SecretKey, ct: &Ciphertext) -> [u8; 32] {
     let (kp, r) = g(&m, &pk.h_ek);
     let (kp, r) = (Zeroizing::new(kp), Zeroizing::new(r));
     let kbar = Zeroizing::new(j(&sk.z, &ct.bytes));
-    let same = encrypt(pk, &m, &r).as_slice().ct_eq(ct.bytes.as_slice());
+    let c = Zeroizing::new(encrypt(pk, &m, &r));
+    let same = c.as_slice().ct_eq(ct.bytes.as_slice());
     core::array::from_fn(|i| u8::conditional_select(&kbar[i], &kp[i], same))
 }
 

@@ -9,19 +9,16 @@ publish.workspace = true
 [dependencies]
 ballot.workspace = true
 circuit = { workspace = true, features = ["security"] }
-# `hazmat` documents the deterministic encapsulation the tests cross-check against.
-ml-kem = { version = "=0.3.4", features = ["zeroize", "hazmat"] }
 p3-air.workspace = true
 p3-batch-stark.workspace = true
 p3-field.workspace = true
-p3-keccak-air.workspace = true
 p3-lookup.workspace = true
 p3-matrix.workspace = true
 p3-maybe-rayon = "=0.8.0"
 postcard.workspace = true
 rayon = { version = "1.12", optional = true }
-sha3 = { version = "=0.12.0", default-features = false }
-shake.workspace = true
+sha3 = { version = "=0.12.0", default-features = false, features = ["zeroize"] }
+shake = { workspace = true, features = ["zeroize"] }
 subtle = "2.6"
 thiserror.workspace = true
 wardens-crypto.workspace = true
@@ -29,6 +26,9 @@ zeroize.workspace = true
 
 [dev-dependencies]
 circuit = { workspace = true, features = ["security", "test-utils"] }
+# The independent implementation the tests cross-check against; `hazmat` for its deterministic
+# encapsulation. Not a library dependency.
+ml-kem = { version = "=0.3.4", features = ["zeroize", "hazmat"] }
 rand.workspace = true
 
 [features]
