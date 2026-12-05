@@ -1168,6 +1168,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ballot",
+ "blake3",
+ "circuit",
+ "clap",
+ "complaint",
+ "csp",
+ "hex",
+ "rand 0.10.4",
+ "tally-poc",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wardens-crypto",
+ "wardens-hub",
+ "wardens-node",
+ "wardens-protocol",
+ "wardens-sdk",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
