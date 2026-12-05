@@ -1,9 +1,9 @@
-//! `warden-verified keygen|run|policy`: the warden node with the verified-election proof systems
-//! injected.
+//! `warden-verified keygen|run|policy [sign]`: the warden node with the verified-election
+//! proof systems injected.
 #![forbid(unsafe_code)]
 use anyhow::Context;
 use clap::Parser;
-use node::warden::{Cli, Cmd, describe_policy, start};
+use node::warden::{Cli, Cmd, PolicyArgs, PolicyCmd, describe_policy, sign_policy_file, start};
 use wardens_node::identity;
 
 #[tokio::main]
@@ -20,7 +20,19 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("shutting down");
             warden.shutdown().await;
         }
-        Cmd::Policy { file } => print!("{}", describe_policy(&file)?),
+        Cmd::Policy(PolicyArgs {
+            cmd:
+                Some(PolicyCmd::Sign {
+                    key,
+                    input,
+                    out_dir,
+                }),
+            ..
+        }) => println!("{}", sign_policy_file(&key, &input, &out_dir)?.display()),
+        Cmd::Policy(PolicyArgs {
+            file: Some(file), ..
+        }) => print!("{}", describe_policy(&file)?),
+        Cmd::Policy(_) => anyhow::bail!("policy: give --file F, or the sign subcommand"),
     }
     Ok(())
 }

@@ -1189,6 +1189,7 @@ dependencies = [
  "wardens-node",
  "wardens-protocol",
  "wardens-sdk",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,12 +1,13 @@
 //! `warden-verified`: the stock `warden` subcommands with `--policy-dir`, a `StarkValidator`, the
-//! tally-poc prover and the complaint prover and verifier always injected, plus `policy` to
-//! inspect a policy file before installing it.
+//! tally-poc prover and the complaint prover and verifier always injected, plus `policy` to check
+//! a policy file and `policy sign` for the organizer.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use ballot::params::StarkElectionParams;
 use circuit::validator::StarkValidator;
 use clap::{Args, Parser, Subcommand};
 use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
@@ -14,7 +15,7 @@ use tally_poc::wardens::WardensTallyProver;
 use wardens_node::{WardenConfig, WardenHandle};
 use wardens_protocol::params::{TrustedWardens, parse_warden_list};
 
-use crate::policy::{PolicyDir, read_policy};
+use crate::policy::{PolicyDir, read_organizer_key, read_policy, write_policy};
 
 #[derive(Parser)]
 #[command(
@@ -36,10 +37,32 @@ pub enum Cmd {
     },
     /// Runs the warden against a hub.
     Run(RunArgs),
-    /// Prints what a policy file commits to, for an out-of-band check before installing it.
-    Policy {
+    /// Checks a signed policy file and prints what it commits to and its signer; `sign` makes one.
+    Policy(PolicyArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct PolicyArgs {
+    /// Signed policy file to check and print.
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    #[command(subcommand)]
+    pub cmd: Option<PolicyCmd>,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum PolicyCmd {
+    /// Organizer side: signs an encoded policy and writes `<out-dir>/<election id hex>.policy`.
+    Sign {
+        /// Organizer key file: the 32-byte ML-DSA-65 seed as 64 hex digits.
         #[arg(long)]
-        file: PathBuf,
+        key: PathBuf,
+        /// The policy as `StarkElectionParams::encode()` bytes.
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
     },
 }
 
@@ -52,7 +75,7 @@ pub struct RunArgs {
     /// Trusted warden list (`<slh_pk hex> <name>` per line); local config, never the hub.
     #[arg(long)]
     pub trusted: PathBuf,
-    /// Directory of `<election id hex>.policy` files, rescanned every `--policy-rescan-secs`.
+    /// Directory of organizer-signed `<election id hex>.policy` files, rescanned periodically.
     #[arg(long)]
     pub policy_dir: PathBuf,
     /// Policy directory rescan period in seconds.
@@ -139,16 +162,27 @@ pub async fn start(args: &RunArgs) -> anyhow::Result<VerifiedWarden> {
     })
 }
 
-/// The `policy` subcommand's report: election, policy digest, committee shape and CSP key.
-pub fn describe_policy(file: &std::path::Path) -> anyhow::Result<String> {
+/// `policy sign`: signs the encoded policy at `input` with the organizer key at `key` into
+/// `out_dir`, refusing a key that is not the policy's organizer key.
+pub fn sign_policy_file(key: &Path, input: &Path, out_dir: &Path) -> anyhow::Result<PathBuf> {
+    let organizer = read_organizer_key(key)?;
+    let bytes = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+    let policy = StarkElectionParams::decode(&bytes).map_err(|e| anyhow::anyhow!("policy: {e}"))?;
+    write_policy(out_dir, &policy, &organizer)
+}
+
+/// The `policy` report of a signed policy file that passed every loader check.
+pub fn describe_policy(file: &Path) -> anyhow::Result<String> {
     let p = read_policy(file).with_context(|| format!("policy {}", file.display()))?;
     let w = &p.wardens;
     Ok(format!(
-        "election       {}\npolicy digest  {}\nverified       {}\nnu / theta / q {} / {} / {}\n\
-         census size    {}\nstart / end    {} / {}\nlanes          {}\n\
-         csp key blake3 {}\nmode           {:?}\nmax weight     {}\n",
+        "election       {}\npolicy digest  {}\nsigned by      organizer key blake3 {} (valid)\n\
+         verified       {}\nnu / theta / q {} / {} / {}\ncensus size    {}\n\
+         start / end    {} / {}\nlanes          {}\ncsp key blake3 {}\nmode           {:?}\n\
+         max weight     {}\n",
         hex::encode(w.election_id),
         hex::encode(p.digest()),
+        blake3::hash(&w.organizer_pk).to_hex(),
         w.verified(),
         w.nu,
         w.theta,

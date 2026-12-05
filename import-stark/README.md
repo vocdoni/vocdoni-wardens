@@ -502,7 +502,7 @@ hand"), with the proof systems of this repository always injected:
 | Binary | Injected | Extra flags |
 |---|---|---|
 | `wardens-hub-verified` | `StarkValidator` for every election, `WardensTallyVerifier`, `WardensComplaintVerifier` | `--policy-dir`, `--policy-rescan-secs`, `--max-quarantine` and the verified timers: `--ready-deadline-secs`, `--max-tally-deadline-secs`, `--quarantine-timeout-secs`, `--nack-grace-secs`, `--reconnect-grace-secs`, `--progress-stall-secs` |
-| `warden-verified` | its own `StarkValidator`, `WardensTallyProver`, `WardensComplaintProver`, `WardensComplaintVerifier` | `run`: `--policy-dir`, `--policy-rescan-secs`, `--complaint-threads`, `--progress-interval-secs`; `policy --file F` prints what a policy file commits to |
+| `warden-verified` | its own `StarkValidator`, `WardensTallyProver`, `WardensComplaintProver`, `WardensComplaintVerifier` | `run`: `--policy-dir`, `--policy-rescan-secs`, `--complaint-threads`, `--progress-interval-secs`; `policy --file F` checks a signed policy file and prints what it commits to and its signer; `policy sign --key K --input P --out-dir D` signs one (organizer side) |
 
 Build them on their own, so no test-only feature of the wardens crates is unified in, with the
 same FRI profile as the voters' prover and every verifier:
@@ -512,22 +512,38 @@ cargo build --release --locked -p node --features parallel   # add fri-p8 for th
 ```
 
 The ballot policy, which carries the CSP public key, the ballot mode, the weight bound and the
-election params, reaches the binaries as a file. For each election the organizer builds
+election params, reaches the binaries as a file signed by the election's organizer: the ML-DSA-65
+key whose public half is the `organizer_pk` of the params, the key that signs `CreateElection`.
+For each election the organizer builds
 `ballot::params::StarkElectionParams::new(params, csp.public_key(), mode, max_weight, Level::L0)`
-after fixing the census and writes it with `node::policy::write_policy(dir, &policy)`, which
-creates `<election id hex>.policy` holding `policy.encode()` (the bytes voters give the WASM
-prover). The file goes into the policy directory of the hub and of every warden before
-`CreateElection`. Each binary registers every file in its directory at startup, so resumed
-elections check ballots from the first one, and rescans it every `--policy-rescan-secs` (5 s).
-A file that does not decode, whose name is not its election id, or that conflicts with a policy
-already registered for the election is logged and registers nothing; a file caught half copied
-is read again once its content changes. Fail-closed: the hub admits no ballot of an election
-without a registered policy (`InvalidProof`), a warden acks no verified batch without one, and a
-registered policy is never replaced. Since the hub's validator covers every election, this hub
-serves ballot-STARK elections only. The file is not signed: each
-operator checks it out of band before installing it, for example by comparing the output of
-`warden-verified policy --file F` (election id, policy digest, committee shape, CSP key digest)
-with what the organizer publishes.
+after fixing the census and signs it, in Rust with `node::policy::write_policy(dir, &policy,
+&organizer_key)` or with `warden-verified policy sign --key K --input P --out-dir D`, where `P`
+holds `policy.encode()` (the bytes voters give the WASM prover) and `K` the organizer's 32-byte
+ML-DSA seed as 64 hex digits. Either writes `<election id hex>.policy`:
+
+| Bytes | Field |
+|---|---|
+| 1 | envelope version `0x01` |
+| 4 | `len`, u32 little-endian, at most 8,192 |
+| `len` | `policy.encode()` |
+| 3,309 | ML-DSA-65 signature over `"vocdoni-wardens v1 stark-policy" \|\| 0x00 \|\| policy.encode()` (the wardens signing scheme with its own tag) |
+
+The file goes into the policy directory of the hub and of every warden before `CreateElection`.
+Each binary checks every file in its directory at startup, so resumed elections check ballots
+from the first one, and again every `--policy-rescan-secs` (5 s). It registers a policy only if
+the envelope has exactly that layout, the policy decodes strictly, its election id is
+`compute_election_id(organizer_pk, organizer_nonce)` of its own params (so no other key can sign
+a policy for that election), the signature verifies under that `organizer_pk`, the file name is the
+election id, and no other policy is registered for the election. Equality with the election's
+organizer-signed params is then checked on every ballot: the `StarkValidator` refuses a ballot
+whose election params differ from the policy's. A refused, oversized or unreadable file is logged
+once per content (per error for an unreadable one) and checked again when it changes.
+Fail-closed: the hub admits no ballot of an election without a registered policy
+(`InvalidProof`), a warden acks no verified batch without one, and a registered policy is never
+replaced. Since the hub's validator covers every election, this hub serves ballot-STARK
+elections only. Operators can still compare the output of `warden-verified policy --file F`
+(election id, policy digest, organizer key digest, committee shape, CSP key digest) with what
+the organizer publishes.
 
 An example with three wardens on one machine (`ν = 3`, `θ = 2`):
 
@@ -544,7 +560,7 @@ for i in 1 2 3; do
   target/release/warden-verified run --data-dir $D/w$i --hub http://127.0.0.1:8700 \
     --trusted $D/trusted.txt --policy-dir $D/w$i/policies --complaint-threads 4 &
 done
-# per election, before CreateElection: install the organizer's policy file everywhere
+# per election, before CreateElection: install the organizer-signed policy file everywhere
 for d in $D/hub/policies $D/w1/policies $D/w2/policies $D/w3/policies; do
   cp <election id hex>.policy $d/
 done
@@ -580,9 +596,11 @@ P16, 6 GB at P8) and for `complaint_threads` × 0.6 GB of complaint proofs, and 
   signing is randomized, so the new signature has a new challenge). Nothing does this
   automatically yet.
 - Policy distribution. The policy reaches the hub, the wardens and the voters out of band as an
-  unsigned file in each policy directory; the wardens' `ElectionParams` does not carry it, and
-  there is no CLI to build one (the organizer uses the Rust API). A policy cannot be revoked
-  without restarting the binary with the file removed.
+  organizer-signed file in each policy directory; the wardens' `ElectionParams` does not carry it,
+  and there is no CLI to build one (the organizer uses the Rust API; `policy sign` only signs). The
+  organizer can sign two policies for one election, and each binary keeps the first it loads, so
+  binaries that load different ones disagree on ballots (fail-closed, not silent). A policy cannot
+  be revoked without restarting the binary with the file removed.
 - Production binaries. `wardens-hub-verified` serves ballot-STARK elections only. The binaries
   mirror the stock flags rather than share their code (the stock CLI is private to its binary),
   so a new stock flag has to be added here too. Built together with the e2e tests, the wardens

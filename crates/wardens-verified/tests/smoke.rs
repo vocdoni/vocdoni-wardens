@@ -17,8 +17,8 @@ use clap::Parser;
 use complaint::wardens::WardensComplaintVerifier;
 use csp::{Allowlist, Credential, CspSigningKey, Issuer, MemoryStore};
 use node::hub::HubArgs;
-use node::policy::write_policy;
-use node::warden::{Cli, Cmd};
+use node::policy::policy_file_name;
+use node::warden::{Cli, Cmd, PolicyArgs, PolicyCmd, describe_policy, sign_policy_file};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tally_poc::wardens::WardensTallyVerifier;
@@ -193,7 +193,9 @@ async fn binaries_run_a_verified_election() {
 
     // Organizer: eid, CSP credentials from an allowlist, census, params and policy.
     let mut rng = StdRng::seed_from_u64(0x5E_01);
-    let organizer = UserSigningKey::generate(&mut rng);
+    let mut organizer_seed = [0u8; 32];
+    rng.fill_bytes(&mut organizer_seed);
+    let organizer = UserSigningKey::from_seed(&organizer_seed);
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let mut organizer_nonce = [0u8; 32];
     rng.fill_bytes(&mut organizer_nonce);
@@ -282,10 +284,48 @@ async fn binaries_run_a_verified_election() {
         other => panic!("expected BatchRejected, got {other:?}"),
     }
 
-    // Install the policy everywhere; the watchers register it within a rescan.
-    write_policy(&hub_policies, &policy).expect("hub policy");
-    for i in 1..=NU {
-        write_policy(&work.join(format!("w{i}-policies")), &policy).expect("warden policy");
+    // `warden-verified policy sign` with the organizer's key file, then install the signed file
+    // everywhere; the watchers register it within a rescan.
+    let (key_file, unsigned) = (work.join("organizer.key"), work.join("policy.bin"));
+    std::fs::write(&key_file, hex::encode(organizer_seed)).expect("key file");
+    std::fs::write(&unsigned, policy.encode()).expect("policy bytes");
+    let signed_dir = work.join("signed");
+    let cli = Cli::try_parse_from([
+        "warden-verified",
+        "policy",
+        "sign",
+        "--key",
+        &s(&key_file),
+        "--input",
+        &s(&unsigned),
+        "--out-dir",
+        &s(&signed_dir),
+    ])
+    .expect("sign args");
+    let Cmd::Policy(PolicyArgs {
+        cmd:
+            Some(PolicyCmd::Sign {
+                key,
+                input,
+                out_dir,
+            }),
+        ..
+    }) = cli.cmd
+    else {
+        panic!("policy sign subcommand")
+    };
+    let signed = sign_policy_file(&key, &input, &out_dir).expect("sign");
+    assert_eq!(signed, signed_dir.join(policy_file_name(&eid)));
+    assert!(
+        describe_policy(&signed)
+            .expect("describe")
+            .contains("(valid)")
+    );
+    let dirs = std::iter::once(hub_policies.clone())
+        .chain((1..=NU).map(|i| work.join(format!("w{i}-policies"))));
+    for d in dirs {
+        std::fs::create_dir_all(&d).expect("policy dir");
+        std::fs::copy(&signed, d.join(policy_file_name(&eid))).expect("install");
     }
     let validators: Vec<Arc<StarkValidator>> = std::iter::once(hub.validator.clone())
         .chain(wardens.iter().map(|w| w.validator.clone()))

@@ -33,7 +33,7 @@ pub struct HubArgs {
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
     #[arg(long)]
     pub registry: PathBuf,
-    /// Directory of `<election id hex>.policy` files, rescanned every `--policy-rescan-secs`.
+    /// Directory of organizer-signed `<election id hex>.policy` files, rescanned periodically.
     #[arg(long)]
     pub policy_dir: PathBuf,
     /// Policy directory rescan period in seconds.

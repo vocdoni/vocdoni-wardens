@@ -21,7 +21,9 @@ tally-poc.workspace = true
 wardens-hub.workspace = true
 wardens-node.workspace = true
 wardens-protocol.workspace = true
+wardens-crypto.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 hex.workspace = true
 blake3.workspace = true
 anyhow = "1"
@@ -32,6 +34,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 ballot = { workspace = true, features = ["testing"] }
 csp.workspace = true
-wardens-crypto.workspace = true
 wardens-sdk.workspace = true
 rand.workspace = true
