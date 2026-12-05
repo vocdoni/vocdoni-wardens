@@ -122,6 +122,12 @@ pub struct HubConfig {
     /// Verified elections: unreversed strikes (packages it NACKed, re-admitted and logged without
     /// its valid complaint; default 8) at which a warden's NACKs are ignored.
     pub max_unproven_nacks: u32,
+    /// Verified elections: batches in a row a connected warden may leave unanswered before
+    /// `nack_grace` stops waiting for it, until it answers one before its commit (default 3).
+    pub silent_batches: u32,
+    /// Verified elections: packages of one voter rejected by valid complaints (default 3)
+    /// beyond which its packages are refused (`TooManyRejected`).
+    pub max_rejected_per_voter: u32,
     /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
     pub validator: Option<Arc<dyn BallotValidator>>,
     /// Checks the tally proof of every partial of a verified election; without one, verified
@@ -166,6 +172,8 @@ impl fmt::Debug for HubConfig {
             .field("max_quarantine", &self.max_quarantine)
             .field("max_held_per_warden", &self.max_held_per_warden)
             .field("max_unproven_nacks", &self.max_unproven_nacks)
+            .field("silent_batches", &self.silent_batches)
+            .field("max_rejected_per_voter", &self.max_rejected_per_voter)
             .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
             .field(
                 "tally_verifier",
@@ -207,6 +215,8 @@ impl HubConfig {
             max_quarantine: 10_000,
             max_held_per_warden: 1_000,
             max_unproven_nacks: 8,
+            silent_batches: 3,
+            max_rejected_per_voter: 3,
             validator: None,
             tally_verifier: None,
             complaint_verifier: None,

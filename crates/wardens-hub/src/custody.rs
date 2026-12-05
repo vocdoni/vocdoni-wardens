@@ -24,6 +24,9 @@ pub struct InFlight {
     pub spent: std::collections::BTreeSet<u8>,
     /// A re-admission batch of held packages.
     pub readmission: bool,
+    /// Packages of this offer listed by NACKs that hold nothing, with their wardens' bits:
+    /// taken out (and parked) only if the offer can no longer reach q.
+    pub parked: BTreeMap<wardens_protocol::Digest, i64>,
     pub deadline: tokio::time::Instant,
 }
 

@@ -605,3 +605,185 @@ async fn an_early_close_survives_a_hub_restart() {
     assert!(logged(&s.status(&b[1]).await), "logged before the close");
     s.c.kill().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unloggable_held_packages_do_not_delay_honest_batches() {
+    // Sixteen held packages that warden 1 NACKs, and warden 4 down: none can reach q = 3 again.
+    // Their re-admission offers end at once and take turns with honest batches.
+    let mut s = Setup::new("readmit-flood", |cfg| {
+        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
+    })
+    .await;
+    let bad: Vec<BallotEnvelope> = (0..16).map(|v| s.ballot(v)).collect();
+    let (h1, h2) = (s.ballot(20), s.ballot(21));
+    s.nack(0, &bad.iter().collect::<Vec<_>>());
+    let mut first = bad.clone();
+    first.push(h1);
+    let r = s.submit(&first).await.expect("the honest one commits");
+    assert_eq!(r.quarantined.len(), 16);
+    s.c.wardens[3].disconnect();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let t = Instant::now();
+    s.submit(std::slice::from_ref(&h2)).await.expect("commits");
+    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(matches!(
+        s.status(&bad[0]).await,
+        PackageStatus::Quarantined { .. }
+    ));
+    s.c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nacks_that_hold_nothing_take_a_package_out_once_q_is_out_of_reach() {
+    // Wardens 1 and 2 are at their cap of one held package; both NACK the bad package of a
+    // batch, so it cannot reach q = 3 with it: it is parked (held, offered alone) and the
+    // honest package commits. Its alone offer ends at once and blocks nobody.
+    let mut s = Setup::new("nack-parked", |cfg| {
+        cfg.max_held_per_warden = 1;
+        // p0 stays unoffered, so both wardens stay at their cap.
+        cfg.timeouts.quarantine_timeout = Duration::from_secs(600);
+    })
+    .await;
+    let (p0, p1, bad, h, h2) = (
+        s.ballot(0),
+        s.ballot(4),
+        s.ballot(1),
+        s.ballot(2),
+        s.ballot(3),
+    );
+    s.nack(0, &[&p0, &bad]);
+    s.nack(1, &[&p1, &bad]);
+    assert!(s.submit(std::slice::from_ref(&p0)).await.is_err(), "held");
+    assert!(s.submit(std::slice::from_ref(&p1)).await.is_err(), "held");
+    let t = Instant::now();
+    let r = s
+        .submit(&[h.clone(), bad.clone()])
+        .await
+        .expect("the honest one commits");
+    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert_eq!(r.quarantined, vec![d(&bad)]);
+    assert!(logged(&s.status(&h).await));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(matches!(
+        s.status(&bad).await,
+        PackageStatus::Quarantined { .. }
+    ));
+    let t = Instant::now();
+    s.submit(std::slice::from_ref(&h2)).await.expect("commits");
+    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    s.c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
+    let mut s = Setup::new("readmit-complaint", |cfg| {
+        cfg.timeouts.quarantine_timeout = Duration::from_secs(6);
+    })
+    .await;
+    let b = [s.ballot(0), s.ballot(1)];
+    s.nack(0, &[&b[1]]);
+    s.submit(&b).await.expect("commits");
+    // The others ack the re-admission offer slowly; warden 1's proof lands meanwhile.
+    for w in 1..4 {
+        s.c.wardens[w].set_behavior(|b| b.ack_delay = Duration::from_secs(6));
+    }
+    s.c.wardens[0].drain_pushes();
+    let bytes = b[1].package.clone();
+    let offered = s.c.wardens[0]
+        .wait_push(Duration::from_secs(20), |m| {
+            matches!(m, HubToWarden::CustodyOffer { packages, .. } if packages.contains(&bytes))
+        })
+        .await;
+    assert!(offered.is_some(), "re-admission offer");
+    let up = WardenToHub::Complaint {
+        election_id: s.org.eid(),
+        index: 1,
+        digest: d(&b[1]),
+        proof: vec![1],
+    };
+    assert_eq!(
+        s.c.wardens[0].send_initiated(up).await,
+        Some(HubToWarden::Ok)
+    );
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(
+        matches!(
+            s.status(&b[1]).await,
+            PackageStatus::Rejected { index: 1, .. }
+        ),
+        "rejected and never logged"
+    );
+    s.c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_warden_stops_being_waited_for_until_it_answers_again() {
+    let mut s = Setup::new("nack-silent", |cfg| {
+        cfg.timeouts.nack_grace = Duration::from_secs(8);
+        cfg.silent_batches = 2;
+    })
+    .await;
+    s.c.wardens[3].set_behavior(|b| b.ack = false);
+    let mut took = Vec::new();
+    for v in 0..4 {
+        let e = s.ballot(v);
+        let t = Instant::now();
+        s.submit(std::slice::from_ref(&e)).await.expect("commits");
+        took.push(t.elapsed());
+    }
+    assert!(
+        took[..2].iter().all(|t| *t >= Duration::from_secs(8)),
+        "{took:?}"
+    );
+    assert!(
+        took[2..].iter().all(|t| *t < Duration::from_secs(7)),
+        "{took:?}"
+    );
+    s.c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_with_rejected_packages_is_refused() {
+    let mut s = Setup::new("nack-voter-cap", |cfg| cfg.max_rejected_per_voter = 1).await;
+    let (p1, p2) = (s.ballot(0), s.ballot(0));
+    s.nack(0, &[&p1]);
+    s.nack(1, &[&p1]);
+    assert!(s.submit(std::slice::from_ref(&p1)).await.is_err(), "held");
+    let up = WardenToHub::Complaint {
+        election_id: s.org.eid(),
+        index: 1,
+        digest: d(&p1),
+        proof: vec![1],
+    };
+    assert_eq!(
+        s.c.wardens[0].send_initiated(up).await,
+        Some(HubToWarden::Ok)
+    );
+    let e = s.submit(std::slice::from_ref(&p2)).await.unwrap_err();
+    assert_eq!(e.batch_errors, vec![(0, AdmissionError::TooManyRejected)]);
+    s.c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unloggable_package_backs_off_between_offers() {
+    // Held, then unloggable (warden 1 NACKs it, warden 4 is down): offered again 3, 6, 12 s
+    // apart, not at every step.
+    let mut s = Setup::new("readmit-backoff", |cfg| {
+        cfg.timeouts.quarantine_timeout = Duration::from_secs(3);
+    })
+    .await;
+    let (bad, h) = (s.ballot(0), s.ballot(1));
+    s.nack(0, &[&bad]);
+    s.submit(&[bad.clone(), h]).await.expect("commits");
+    s.c.wardens[3].disconnect();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    s.c.wardens[1].drain_pushes();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let offers = s.c.wardens[1]
+        .drain_pushes()
+        .iter()
+        .filter(|m| matches!(m, HubToWarden::CustodyOffer { packages, .. } if packages.contains(&bad.package)))
+        .count();
+    assert!(offers <= 3, "{offers} offers in 12 s");
+    s.c.kill().await;
+}

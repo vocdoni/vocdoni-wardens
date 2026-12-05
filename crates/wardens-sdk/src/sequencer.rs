@@ -6,7 +6,7 @@ use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::wire::{
-    AdmissionError, BATCH_FRAMING_BYTES, BatchCommittedResponse, ErrorCode,
+    AdmissionError, ApiError, BATCH_FRAMING_BYTES, BatchCommittedResponse, ErrorCode,
     MAX_VERIFIED_BATCH_BYTES, SubmitBatch, batch_item_bytes, verified_batch_bytes,
 };
 
@@ -191,11 +191,15 @@ impl Sequencer {
                             .iter()
                             .all(|(_, a)| *a == AdmissionError::DuplicatePackage) =>
                 {
-                    // A resubmission after a hub crash that had already committed the batch.
-                    return match self.committed_copy(keys, &packages).await? {
-                        Some(resp) => Ok(resp),
-                        None => Err(SdkError::Api(e)),
-                    };
+                    // A resubmission after a hub crash that had already committed the batch, or
+                    // (verified) after a timeout that followed a commit leaving packages out.
+                    if let Some(resp) = self.committed_copy(keys, &packages).await? {
+                        return Ok(resp);
+                    }
+                    if keys.params.verified() {
+                        return self.settled_copy(keys, &packages, e).await;
+                    }
+                    return Err(SdkError::Api(e));
                 }
                 Err(e) if e.is_retryable() => last = Some((e, hint)),
                 Err(e) => return Err(e),
@@ -231,6 +235,56 @@ impl Sequencer {
             return Err(VerifyError::CertHead.into());
         }
         Ok(())
+    }
+
+    /// Verified elections, by `GET /packages`: the verified certificate of the one batch that
+    /// logged the packages not held or rejected (those are listed as left out), the first
+    /// answer's refusal if none was logged, else `dup` unchanged.
+    async fn settled_copy(
+        &self,
+        keys: &VerifiedKeySet,
+        packages: &[Vec<u8>],
+        dup: ApiError,
+    ) -> Result<BatchCommittedResponse, SdkError> {
+        use wardens_protocol::wire::PackageStatus;
+        let id = keys.params.election_id;
+        let digests = package_digests(packages);
+        let (mut out, mut batches) = (Vec::new(), std::collections::BTreeSet::new());
+        for d in &digests {
+            match self.client.package_status(&id, d).await? {
+                PackageStatus::Logged { batch_no, .. } => {
+                    batches.insert(batch_no);
+                }
+                PackageStatus::Quarantined { .. } | PackageStatus::Rejected { .. } => out.push(*d),
+                PackageStatus::Unknown => return Err(SdkError::Api(dup)),
+            }
+        }
+        let Some(&n) = batches.iter().next() else {
+            let errors = (0..u32::try_from(out.len()).unwrap_or(u32::MAX))
+                .map(|p| (p, AdmissionError::Quarantined))
+                .collect();
+            return Err(SdkError::Api(ApiError {
+                code: ErrorCode::BatchRejected,
+                detail: "every package is quarantined or rejected".into(),
+                batch_errors: errors,
+            }));
+        };
+        if batches.len() > 1 {
+            return Err(SdkError::Api(dup));
+        }
+        let log = self.client.log(&id).await?.entries;
+        let Some(entry) = log.get(n as usize) else {
+            return Err(SdkError::Api(dup));
+        };
+        verify_cert_in_log(&entry.cert, &log).map_err(VerifyError::Custody)?;
+        let resp = BatchCommittedResponse {
+            certificate: entry.cert.clone(),
+            log_head: entry.log_head,
+            quarantined: out,
+            refused: Vec::new(),
+        };
+        self.check(keys, packages, &resp)?;
+        Ok(resp)
     }
 
     /// Looks the batch up in `GET /log` by `D_b` and returns its verified certificate.

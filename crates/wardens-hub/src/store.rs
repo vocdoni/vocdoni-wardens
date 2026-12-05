@@ -278,10 +278,11 @@ CREATE INDEX IF NOT EXISTS quarantine_held ON quarantine(election_id, state, hel
 CREATE TRIGGER IF NOT EXISTS quarantine_no_delete BEFORE DELETE ON quarantine
 BEGIN SELECT RAISE(ABORT, 'quarantine rows are kept'); END;
 -- Rows stay as tombstones (a resent digest is a duplicate); a dropped or re-admitted row's
--- bytes are cleared, a held row's never change.
+-- bytes are cleared and a rejected row's ballot proof, a held row's never change.
 CREATE TRIGGER IF NOT EXISTS quarantine_final BEFORE UPDATE ON quarantine
 WHEN OLD.state != 'held' OR NEW.offered < OLD.offered
-    OR ((NEW.state IN ('held', 'rejected')) AND (NEW.package IS NOT OLD.package OR NEW.proof IS NOT OLD.proof))
+    OR (NEW.state = 'held' AND (NEW.package IS NOT OLD.package OR NEW.proof IS NOT OLD.proof))
+    OR (NEW.state = 'rejected' AND NEW.package IS NOT OLD.package)
 BEGIN SELECT RAISE(ABORT, 'only a held package changes state'); END;
 -- Per warden of an election: strikes issued (a package it NACKed re-admitted and logged without
 -- its complaint) and reversed (its valid complaint came later), and whether a Ready or complaint
@@ -782,7 +783,8 @@ pub struct QuarantineIn<'a> {
     pub proof: &'a [u8],
 }
 
-fn bit(index: u8) -> i64 {
+/// The quarantine bit of committee index `index`.
+pub fn bit(index: u8) -> i64 {
     1i64 << (index.saturating_sub(1) & 15)
 }
 
@@ -865,6 +867,63 @@ pub fn hold(
     };
     tx.commit()?;
     Ok(out)
+}
+
+/// Holds a package taken out of an offer that could not reach q because NACKs that hold
+/// nothing listed it (`bits`: their wardens): due for re-admission at once, alone, and outside
+/// every cap, so a liar's NACK never refuses it. Returns the voter's older held package, dropped.
+pub fn park(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    q: &QuarantineIn<'_>,
+    bits: i64,
+    due: i64,
+) -> Result<Option<Digest>, HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists = tx
+        .prepare_cached("SELECT 1 FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2")?
+        .exists(params![eid.as_slice(), q.digest.as_slice()])?;
+    if exists {
+        return Ok(None);
+    }
+    let cancelled: Option<Vec<u8>> = tx
+        .query_row(
+            "UPDATE quarantine SET state = 'dropped', package = X'', proof = X''
+             WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held' RETURNING pkg_digest",
+            params![eid.as_slice(), q.voter_id.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    tx.execute(
+        "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, package, proof,
+             nacked_by, state, held_at, offered)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'held', ?8, 1)",
+        params![
+            eid.as_slice(),
+            q.digest.as_slice(),
+            q.voter_id.as_slice(),
+            q.nonce.as_slice(),
+            q.package,
+            q.proof,
+            bits,
+            due
+        ],
+    )?;
+    tx.commit()?;
+    cancelled.map(d32).transpose()
+}
+
+/// Packages of `voter` rejected by a valid complaint in this election.
+pub fn rejected_count(
+    conn: &Connection,
+    eid: &ElectionId,
+    voter: &VoterId,
+) -> Result<u32, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM quarantine WHERE election_id = ?1 AND voter_id = ?2 AND state = 'rejected'",
+        )?
+        .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
 }
 
 /// A held package's bytes, voter, nonce and ballot proof, for re-admission.
@@ -1008,10 +1067,13 @@ pub fn request_close(conn: &Connection, eid: &ElectionId, now: i64) -> Result<()
     Ok(())
 }
 
-/// True if an organizer close was accepted for the election.
-pub fn close_requested(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreError> {
+/// When an organizer close was accepted for the election (unix ms), if one was.
+pub fn close_requested_at(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<i64>, HubStoreError> {
     Ok(conn.query_row(
-        "SELECT close_requested_at IS NOT NULL FROM elections WHERE election_id = ?1",
+        "SELECT close_requested_at FROM elections WHERE election_id = ?1",
         params![eid.as_slice()],
         |r| r.get(0),
     )?)
@@ -1076,7 +1138,7 @@ pub fn reject_held(
     index: u8,
 ) -> Result<bool, HubStoreError> {
     Ok(conn.execute(
-        "UPDATE quarantine SET state = 'rejected', rejected_by = ?3
+        "UPDATE quarantine SET state = 'rejected', rejected_by = ?3, proof = X''
          WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
         params![eid.as_slice(), digest.as_slice(), index],
     )? == 1)

@@ -1134,3 +1134,27 @@ async fn verified_slow_prover_keeps_sessions_serving() {
     c.assert_verified(&e, &[4]).await;
     c.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_retry_after_a_partial_quarantine_is_resolved_by_package_status() {
+    // A sequencer that lost the answer to a batch with a held package sends it again: every
+    // position is a duplicate, and the SDK resolves it by `GET /packages` into the committed
+    // certificate with the held package left out, instead of surfacing DuplicatePackage.
+    let mut cfg = verified_cluster(4, Duration::from_secs(20));
+    cfg.hub.quarantine_timeout = Duration::from_secs(600);
+    cfg.node_hooks = vec![NodeHooks {
+        nack_openable: true,
+        ..NodeHooks::default()
+    }];
+    let c = Cluster::start("vt-retry-settled", cfg).await;
+    let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
+    let votes: Vec<Vote> = (0..3).map(|n| (n, vec![1])).collect();
+    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let d0 = pkg_digest(&ballots[0].package);
+    let first = c.submit(&e, ballots.clone()).await;
+    assert_eq!(first.quarantined, vec![d0]);
+    let again = c.try_submit(&e, ballots).await.expect("resolved");
+    assert_eq!(again.certificate, first.certificate);
+    assert_eq!(again.quarantined, vec![d0]);
+    c.shutdown().await;
+}

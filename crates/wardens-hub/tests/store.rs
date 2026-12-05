@@ -145,6 +145,7 @@ fn inflight(
         nacked: Default::default(),
         spent: Default::default(),
         readmission: false,
+        parked: Default::default(),
         deadline: tokio::time::Instant::now(),
     }
 }

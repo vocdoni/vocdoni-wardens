@@ -293,6 +293,9 @@ pub enum AdmissionError {
     /// Verified elections: a warden could not open the package and the quarantine had no room
     /// for it; it is neither logged nor held and may be submitted again later.
     QuarantineFull,
+    /// Verified elections: this voter already has `max_rejected_per_voter` packages rejected by
+    /// a valid complaint (no honest package ever is); its packages are refused.
+    TooManyRejected,
 }
 
 /// Body of every non-2xx HTTP response.

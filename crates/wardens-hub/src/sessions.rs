@@ -688,6 +688,10 @@ async fn check_complaint(
     if proof.len() > wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES {
         return hub_err(ErrorCode::BadRequest, "complaint proof over the cap");
     }
+    // Without a verifier no proof can be checked; the warden is not to blame for that.
+    if app.config.complaint_verifier.is_none() {
+        return hub_err(ErrorCode::Unavailable, "this hub has no complaint verifier");
+    }
     let loaded = app
         .db
         .read(move |c| {
