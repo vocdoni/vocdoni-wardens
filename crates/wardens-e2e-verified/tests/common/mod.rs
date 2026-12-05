@@ -13,8 +13,10 @@ use ballot::mode::BallotMode;
 use ballot::packing::wardens_shape;
 use ballot::params::{Level, StarkElectionParams};
 use circuit::circuit::ElectionCircuit;
+use circuit::config::ProverConfig;
 use circuit::validator::StarkValidator;
 use circuit::voter::build_ballot;
+use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
 use csp::{
     Allowlist, CapturingSender, Credential, CspSigningKey, EmailOtp, Issuer, MemoryStore,
     OtpConfig, SystemClock,
@@ -22,12 +24,13 @@ use csp::{
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tally_poc::wardens::{WardensTallyProver, WardensTallyVerifier};
-use wardens_crypto::{Ciphertext, Digest, UserSigningKey, os_rng};
+use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
+use wardens_node::hooks::NodeHooks;
 use wardens_node::{WardenConfig, WardenHandle, identity};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::complaint::{ComplaintError, ComplaintVerifier};
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::complaint::ComplaintProver;
+use wardens_protocol::package::{BallotEnvelope, build_package_with_witness, parse_package};
 use wardens_protocol::params::{
     ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
     compute_election_id, sign_close, sign_create, voter_id, warden_id,
@@ -56,24 +59,6 @@ pub fn timeouts() -> HubTimeouts {
         tick: Duration::from_millis(200),
         auth_timeout: Duration::from_secs(60),
         transfer_idle: Duration::from_secs(60),
-    }
-}
-
-/// Refuses every complaint: the honest-only elections here never need one.
-pub struct NoComplaints;
-
-impl ComplaintVerifier for NoComplaints {
-    fn verify(
-        &self,
-        _: &ElectionParams,
-        _: u8,
-        _: &[u8],
-        _: &Ciphertext,
-        _: &Digest,
-        _: &Digest,
-        _: &[u8],
-    ) -> Result<(), ComplaintError> {
-        Err(ComplaintError::Invalid("no complaint expected".into()))
     }
 }
 
@@ -111,8 +96,12 @@ pub struct Setup {
     pub verified: bool,
     /// Tally provers that replace the real one, by committee index.
     pub provers: Vec<(u8, Arc<dyn TallyProver>)>,
+    /// Complaint provers that replace the real one, by committee index.
+    pub complaint_provers: Vec<(u8, Arc<dyn ComplaintProver>)>,
     /// Committee indexes whose node adds 1 to field 0 of its sums before signing (test hook).
     pub tamper_partial: Vec<u8>,
+    /// Committee indexes whose Ready also lists the first final package, which opens (test hook).
+    pub list_openable: Vec<u8>,
     /// The hub flips one bit of the first package's `e` in every custody offer (test hook).
     pub alter_offered_e: bool,
     /// The hub appends batch 0's first package and proof to every later offer (test hook).
@@ -200,7 +189,7 @@ impl Cluster {
         cfg.validator = Some(validator.clone());
         if setup.verified {
             cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
-            cfg.complaint_verifier = Some(Arc::new(NoComplaints));
+            cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
         }
         cfg.alter_offered_e = setup.alter_offered_e;
         cfg.replay_logged = setup.replay_logged;
@@ -224,8 +213,22 @@ impl Cluster {
                     Some((_, p)) => p.clone(),
                     None => Arc::new(WardensTallyProver),
                 });
+                let prover = setup.complaint_provers.iter().find(|(i, _)| *i == index);
+                cfg.complaint_prover = Some(match prover {
+                    Some((_, p)) => p.clone(),
+                    None => Arc::new(WardensComplaintProver),
+                });
+                cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
+                // One proof at a time per warden bounds memory on CI runners; a short progress
+                // period keeps a warden still proving at the close inside `report_timeout`.
+                cfg.complaint_threads = 1;
+                cfg.timeouts.progress_interval = Duration::from_secs(1);
             }
-            cfg.hooks.tamper_partial = setup.tamper_partial.contains(&index);
+            cfg.hooks = NodeHooks {
+                tamper_partial: setup.tamper_partial.contains(&index),
+                list_openable: setup.list_openable.contains(&index),
+                ..NodeHooks::default()
+            };
             wardens.push(wardens_node::run(cfg).await.expect("warden"));
         }
         let client = HubClient::new(&url, Duration::from_secs(30)).expect("client");
@@ -256,6 +259,21 @@ impl Cluster {
             w.shutdown().await;
         }
         self.hub.shutdown().await;
+    }
+
+    /// Shuts committee member `index` down and waits until the hub sees it disconnected.
+    pub async fn stop_warden(&mut self, index: u8) {
+        let id = self.committee[usize::from(index) - 1];
+        let pos = self.wardens.iter().position(|w| w.warden_id == id);
+        self.wardens.remove(pos.expect("running")).shutdown().await;
+        let client = &self.client;
+        wait_until("warden disconnected", CONNECT_TIMEOUT, || async move {
+            let r = client.wardens().await.ok()?;
+            (r.wardens.iter())
+                .any(|x| x.warden_id == id && !x.connected)
+                .then_some(())
+        })
+        .await;
     }
 
     /// Creates an election in the F5 order (eid, CSP credentials with voter `i` at `weights[i]`,
@@ -440,34 +458,15 @@ impl Cluster {
     }
 }
 
-/// Builds and proves `(voter, votes)` ballots on scoped threads, at most one per available core
-/// at a time (bounds memory on small CI runners), in input order, each with its build time.
-/// Package randomness comes from `seed`; proving salts and blinding from the OS.
-pub fn build_ballots(
-    e: &Election,
-    ballots: &[(usize, Vec<u64>)],
-    seed: u64,
-) -> Vec<(BallotEnvelope, Duration)> {
+/// Runs `f` over `jobs` on scoped threads, at most one per available core at a time (bounds
+/// memory on small CI runners), and returns the results in input order.
+fn on_cores<T: Sync, R: Send>(jobs: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let width = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let jobs: Vec<_> = ballots.iter().zip(seed..).collect();
     tokio::task::block_in_place(|| {
         let mut out = Vec::with_capacity(jobs.len());
         for chunk in jobs.chunks(width) {
             std::thread::scope(|s| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|&((i, votes), seed)| {
-                        s.spawn(move || {
-                            let v = &e.voters[*i];
-                            let mut rng = StdRng::seed_from_u64(seed);
-                            let t = Instant::now();
-                            let env =
-                                build_ballot(&e.circuit, &e.keys, &v.sk, votes, &v.cred, &mut rng)
-                                    .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
-                            (env, t.elapsed())
-                        })
-                    })
-                    .collect();
+                let handles: Vec<_> = chunk.iter().map(|j| s.spawn(|| f(j))).collect();
                 out.extend(
                     handles
                         .into_iter()
@@ -476,6 +475,56 @@ pub fn build_ballots(
             });
         }
         out
+    })
+}
+
+/// Builds and proves `(voter, votes)` ballots on [`on_cores`], each with its build time.
+/// Package randomness comes from `seed`; proving salts and blinding from the OS.
+pub fn build_ballots(
+    e: &Election,
+    ballots: &[(usize, Vec<u64>)],
+    seed: u64,
+) -> Vec<(BallotEnvelope, Duration)> {
+    let jobs: Vec<_> = ballots.iter().zip(seed..).collect();
+    on_cores(&jobs, |&((i, votes), seed)| {
+        let v = &e.voters[*i];
+        let mut rng = StdRng::seed_from_u64(seed);
+        let t = Instant::now();
+        let env = build_ballot(&e.circuit, &e.keys, &v.sk, votes, &v.cred, &mut rng)
+            .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
+        (env, t.elapsed())
+    })
+}
+
+/// Edits the package bytes of a ballot before it is proved.
+pub type Edit = Box<dyn Fn(&mut [u8], &mut StdRng) + Send + Sync>;
+
+/// [`build_ballots`] with each package edited between building and proving. The ballot STARK
+/// binds the package bytes but not that `ct_i` encapsulates `K_i`, so an edited ciphertext
+/// keeps a valid proof.
+pub fn build_edited_ballots(
+    e: &Election,
+    ballots: &[(usize, Vec<u64>, Edit)],
+    seed: u64,
+) -> Vec<BallotEnvelope> {
+    let jobs: Vec<_> = ballots.iter().zip(seed..).collect();
+    on_cores(&jobs, |&((i, votes, edit), seed)| {
+        let (v, p) = (&e.voters[*i], &e.policy);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let lanes = (p.packing().pack(&p.mode, votes, v.cred.weight)).expect("pack");
+        let vid = voter_id(v.sk.public_key().as_bytes());
+        let (mut bytes, witness) =
+            build_package_with_witness(&e.keys, &vid, &lanes, &mut rng).expect("package");
+        edit(&mut bytes, &mut rng);
+        let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
+        let cfg = ProverConfig::from_os().expect("prover config");
+        let proof = (e.circuit.prove(&cfg, &pkg, &witness, &v.cred)).expect("ballot proof");
+        e.circuit
+            .verify(&pkg, &proof)
+            .expect("valid for the edited package");
+        let mut env = BallotEnvelope::sign(bytes, &v.sk, &mut rng).expect("sign");
+        env.validity_proof = Some(proof);
+        env
     })
 }
 

@@ -564,6 +564,7 @@ version = "0.1.0"
 dependencies = [
  "ballot",
  "circuit",
+ "complaint",
  "csp",
  "rand 0.10.4",
  "rusqlite",

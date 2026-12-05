@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 ballot = { path = "crates/ballot" }
 circuit = { path = "crates/circuit" }
+complaint = { path = "crates/complaint" }
 tally-poc = { path = "crates/tally-poc" }
 wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "55e58b5172854eabe0cb7e3236d84e8e3c61d434" }
 wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "55e58b5172854eabe0cb7e3236d84e8e3c61d434" }
