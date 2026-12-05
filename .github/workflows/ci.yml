@@ -36,7 +36,7 @@ jobs:
   test:
     name: unit and integration tests
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -45,7 +45,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # GitHub runners have 4 slow vCPUs; SLH-DSA-heavy tests (ceremonies, custody acks) run one
       # at a time so their real-time timeouts measure the protocol, not CPU contention.
-      - run: cargo test --workspace --all-features --locked --exclude wardens-e2e -- --test-threads=1
+      # Release because the timing-scaled admission tests sign many times and debug SLH-DSA is far slower.
+      - run: cargo test --release --workspace --all-features --locked --exclude wardens-e2e -- --test-threads=1
 
   e2e:
     name: end-to-end tests
@@ -58,7 +59,7 @@ jobs:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@v2
       # Real hub and wardens over localhost; SLH-DSA signing is CPU-heavy, so one test at a time.
-      - run: cargo test -p wardens-e2e --locked -- --test-threads=1
+      - run: cargo test --release -p wardens-e2e --locked -- --test-threads=1
 
   release:
     name: release build and simulator smoke
