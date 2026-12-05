@@ -14,8 +14,8 @@ threshold tallying and data-availability layer.
 
 It is a proof of concept. It runs on localhost without TLS, it ships no ballot validity or tally
 proof of its own (a [verified election](#verified-mode) plugs them in), and it assumes honest
-wardens (a verified election trusts them only for liveness and exclusions). Do not use it for a
-real election.
+wardens (a verified election still trusts them for liveness and exclusions, and for ballot
+validity unless the verifier audits the ballot proofs). Do not use it for a real election.
 
 ## How it works
 
@@ -193,6 +193,11 @@ described above.
   stores nothing and answers the offer with `BatchRejected` and the reason instead of an ack.
   Catch-up applies the same checks before it stores a batch. A warden started without a validator
   (the `warden` binary has no option for one) therefore never acks a verified batch.
+- In every election a warden also refuses, on custody and on catch-up, a batch holding a package
+  digest or a `(voter_id, nonce)` that repeats inside it or is already in its stored log, pending
+  or committed. Otherwise a hub could replay a voter's earlier package, with its valid proof,
+  after a re-vote and so revert the vote. The hub refuses the same at admission, and
+  `verify_verified_election` rejects a log with a repeat.
 - A package is excluded only when at least ν − θ + 1 distinct wardens report it, so fewer than θ
   could open it. With θ < ν one lying warden cannot exclude an honest ballot: the wardens that
   reported a counted package abstain, and the tally comes from the others. `verify_election`
@@ -239,11 +244,20 @@ comes from the others, and with fewer than θ accepted sums the election fails a
 **Verification.** `verify_verified_election` (or `verify_verified_election_data` on fetched
 data) takes a `TallyVerifier`. On top of `verify_election` it checks the freeze certificate,
 downloads every logged package, and recomputes each package digest, each `D_b` and the counted
-set and its digest. It allows one partial or abstain per index, and it checks the proven
-signature and the tally proof of every published partial against entries it builds itself.
-`verify_election` refuses a verified election (`TallyVerifierRequired`).
+set and its digest. It rejects a log in which a package digest or `(voter_id, nonce)` repeats,
+allows one partial or abstain per index, and checks the proven signature and the tally proof of
+every published partial against entries it builds itself. `verify_election` refuses a verified
+election (`TallyVerifierRequired`).
 
-**Voter check.** `verify_ballot_counted(trusted, expected_params, receipt_digest, data, verifier)`
+Ballot validity and eligibility are a separate matter. Without an audit they rest on the
+wardens' checks: every custody certificate and the freeze certificate then hold at least one
+honest warden that ran the validator, as long as fewer than q wardens are dishonest. With all
+wardens and the hub colluding, stuffed ballots would pass. Given a `BallotValidator`, the
+verification removes that trust: it fetches every logged package's ballot proof
+(`GET /batches/{n}`) and checks each, and a missing proof is an error.
+
+**Voter check.** `verify_ballot_counted(trusted, expected_params, receipt_digest, data, verifier,
+validator)`
 answers "my ballot was counted" from data served by the hub or any mirror. `expected_params`
 are the params the ballot was built under (committee, θ, flags and the rest must be equal). It
 runs every check above, then finds the receipt's package in the log. That package is in a batch
@@ -263,6 +277,14 @@ What a verified election still trusts:
   without complaint proofs, which are out of scope.
 - Eligibility. The CSP decides who may vote, and the hub can still add packages under any voter
   id (see the table below).
+- Ballot validity, unless the verifier passes a `BallotValidator` (see Verification above).
+- Voters, for completing the election. Two or more census members can fail it: each sends bad
+  ML-KEM ciphertexts to a different set of ν − θ wardens (the ballot proof does not cover
+  ML-KEM). No package reaches ν − θ + 1 reports, so all stay counted, each warden that cannot
+  open one abstains, and with fewer than θ sums left the election ends `Failed(TallyTimeout)`.
+  The signed exclusion reports name the packages, and the log names their `voter_id`s, so the
+  culprits are identified, but the election is lost. The fix is complaint proofs, in which a
+  warden proves in zero knowledge that decapsulation failed; that is future work.
 
 ### Election states
 
@@ -350,6 +372,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | In a verified election, get an altered package, or one without a valid ballot proof, acked or stored by a warden | Every warden checks every package's proof with its own validator before it acks a batch, and before it stores a batch during catch-up. The proof binds `e` and the package digest |
 | In a verified election, get a sum over a counted set that some warden did not check, or over two different counted sets | Each warden recomputes the counted set and acks one freeze, and publishes only under a certificate of all ν acks over it |
 | In a verified election, count a wrong sum | The hub and every verifier check each sum's tally proof against entries they rebuild from the log |
+| Replay a voter's earlier package after a re-vote | Every warden refuses a batch with a package digest or `(voter_id, nonce)` already in its stored log |
 
 | A misbehaving hub can | Effect |
 |---|---|
@@ -358,7 +381,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Decide who is eligible and add packages under any voter id | Wardens and verifiers never see voter signatures. A forged later package replaces a voter's real one |
 | Alter an honest package before it is committed, in an election without the verified flag | `h_i` binds only `K_i`, so a warden opens a changed `e_i` to its share shifted by the change and counts the ballot. The forgery can be a function of the honest ballot (its vote plus a delta, without knowing the vote). The warden open does not detect it; a change that is not on one polynomial across the wardens shows only as inconsistent partial sums when more than θ wardens answer. [Verified mode](#verified-mode) closes this |
 | Choose which batches enter the log, and which reports make the freeze | It shapes the counted set |
-| Shrink the counted set to one ballot | The tally then equals that ballot. Wardens accept the exclusion set the hub sends; `verify_election` catches a false one only afterwards. In a verified election each warden checks the set against the signed reports before it acks |
+| Shrink the counted set to one ballot | The tally then equals that ballot. Wardens accept the exclusion set the hub sends; `verify_election` catches a false one only afterwards. In a verified election each warden checks the set against the signed reports before it acks, but ν − θ + 1 colluding wardens can still report all but one ballot (see [Privacy](#privacy)) |
 
 Three mechanisms carry the "cannot" table. Every warden message is signed. The keys those
 signatures are checked against come from local config, never from the hub. And there is the
@@ -562,8 +585,9 @@ This release adds the verified tally: four WebSocket messages (`FreezeRequest` a
 older messages keep their encoding) and three routes (`GET /freeze`, `GET /tally-proofs/{index}`
 and `GET /batches/{n}/packages`). The previous release changed the custody offer and
 `GET /batches/{n}` (both carry proofs). Upgrade the hub and every warden together. At startup the
-hub migrates `hub.db` to schema version 3 and each warden migrates `warden.db` to schema version
-2, both only by adding empty tables.
+hub migrates `hub.db` to schema version 4 by adding empty tables and write-once triggers. Each
+warden migrates `warden.db` to schema version 3: it adds a table, and a `nonce` column filled
+from the stored packages with an index on it.
 
 Never upgrade a warden while an election it serves is live. Packages are stored as received, and a
 release with a new package version cannot open the old ones: after the upgrade the warden reports
@@ -688,6 +712,12 @@ checks the set against the signed reports and recomputes the counted set before 
 freeze, and no sum is released without a certificate of all ν acks, so no two sums cover
 different counted sets. The hub still chooses which batches and reports make the freeze.
 
+With a colluding hub, a verified election also lowers the bound. ν − θ + 1 wardens can report
+every ballot but one as unopenable; that freeze follows the rule, so the honest wardens ack it,
+and the tally is the one remaining ballot. The bound is therefore min(θ, ν − θ + 1) colluding
+wardens. Choose θ ≤ (ν + 1) / 2 to keep it at θ; the hub logs a warning when a verified
+election is created with ν − θ + 1 < θ.
+
 Who voted, when, how often and which packages were excluded are public by design. Publishing raw
 partial sums is safe only because the counted set is public. A protocol that hides voter identity
 also needs zero-blinding: each warden adds a share of a random sharing of zero to its sum before
@@ -749,6 +779,11 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   fewer reports at `report_timeout`, a package every warden fails to open can stay counted; the
   wardens that cannot open it abstain, and with fewer than θ sums left the election ends
   `Failed(TallyTimeout)`.
+- In a verified election, two census members that each send bad ciphertexts to a different set
+  of ν − θ wardens fail the election (see [Verified tally](#verified-tally)).
+- A tally proof can take minutes. The warden runs the prover on a blocking thread, so its
+  session and its other elections keep going; the hub drops no warden for being slow, and the
+  only bound on a sum is `tally_deadline`.
 - Verified elections need a freeze ack from all ν wardens before `tally_deadline`; with one warden
   down until then the election fails. The freeze request carries every frozen report and is sent
   only under 64 MiB, so all reports together can list about 2 million digests; a larger one is
