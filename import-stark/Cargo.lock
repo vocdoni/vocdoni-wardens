@@ -541,6 +541,8 @@ dependencies = [
  "circuit",
  "csp",
  "rand 0.10.4",
+ "rusqlite",
+ "tally-poc",
  "tokio",
  "wardens-crypto",
  "wardens-hub",

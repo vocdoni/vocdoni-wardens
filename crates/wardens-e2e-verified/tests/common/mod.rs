@@ -1,5 +1,7 @@
 //! Shared e2e harness: a real hub with a `StarkValidator` and ν warden nodes in this process,
 //! and the election setup in the order of spec F5 (eid, CSP issuance, census, policy).
+// Each test binary uses its own subset of the harness.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -19,16 +21,18 @@ use csp::{
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use tally_poc::wardens::{WardensTallyProver, WardensTallyVerifier};
 use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_node::{WardenConfig, WardenHandle, identity};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{
-    ElectionParams, PARAMS_VERSION, TrustedWardens, census_root, compute_election_id, sign_close,
-    sign_create, voter_id, warden_id,
+    ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::wire::{
     AdmissionError, BatchCommittedResponse, CloseElection, CreateElection, ErrorCode,
     ResultResponse, SubmitBatch,
@@ -40,7 +44,7 @@ const POLL: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Short hub timeouts, as the wardens e2e happy path uses.
-fn timeouts() -> HubTimeouts {
+pub fn timeouts() -> HubTimeouts {
     HubTimeouts {
         ack_timeout: Duration::from_secs(20),
         ceremony_timeout: Duration::from_secs(30),
@@ -78,10 +82,30 @@ where
     }
 }
 
+/// What a cluster changes from the plain one of `full.rs` (`Setup::default()`).
+#[derive(Default)]
+pub struct Setup {
+    /// Verified mode: elections carry `FLAG_VERIFIED`, the hub checks tally proofs with the real
+    /// verifier, and every warden has its own `StarkValidator` and the real tally prover.
+    pub verified: bool,
+    /// Tally provers that replace the real one, by committee index.
+    pub provers: Vec<(u8, Arc<dyn TallyProver>)>,
+    /// Committee indexes whose node adds 1 to field 0 of its sums before signing (test hook).
+    pub tamper_partial: Vec<u8>,
+    /// The hub flips one bit of the first package's `e` in every custody offer (test hook).
+    pub alter_offered_e: bool,
+    /// Hub timeouts instead of [`timeouts`].
+    pub timeouts: Option<HubTimeouts>,
+}
+
 pub struct Cluster {
     hub: HubHandle,
     wardens: Vec<WardenHandle>,
     pub validator: Arc<StarkValidator>,
+    /// One per warden; each registers the election policy itself.
+    warden_validators: Vec<Arc<StarkValidator>>,
+    verified: bool,
+    pub hub_db: PathBuf,
     pub trusted: TrustedWardens,
     pub client: HubClient,
     /// Warden ids in ascending order: committee index `k + 1` is `committee[k]`.
@@ -119,6 +143,11 @@ impl Cluster {
     /// Starts the hub (with a `StarkValidator`) and `nu` warden nodes under a fresh
     /// `CARGO_TARGET_TMPDIR/<name>` and waits until every warden is connected.
     pub async fn start(name: &str, nu: u8) -> Cluster {
+        Self::start_with(name, nu, Setup::default()).await
+    }
+
+    /// [`Cluster::start`] with the changes of `setup`.
+    pub async fn start_with(name: &str, nu: u8, setup: Setup) -> Cluster {
         let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         // A hub db left by an earlier run would resume elections nobody registered.
         let _ = std::fs::remove_dir_all(&work);
@@ -144,22 +173,44 @@ impl Cluster {
         let validator = Arc::new(StarkValidator::new());
         let listen = "127.0.0.1:0".parse().expect("listen address");
         let mut cfg = HubConfig::with_defaults(listen, work.join("hub"), registry);
-        cfg.timeouts = timeouts();
+        cfg.timeouts = setup.timeouts.unwrap_or_else(timeouts);
         cfg.validator = Some(validator.clone());
+        if setup.verified {
+            cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
+        }
+        cfg.alter_offered_e = setup.alter_offered_e;
+        let hub_db = cfg.db_path();
         let hub = wardens_hub::run(cfg).await.expect("hub");
         let url = format!("http://{}", hub.addr);
+        let mut committee: Vec<WardenId> = keys.iter().map(warden_id).collect();
+        committee.sort_unstable();
         let mut wardens = Vec::new();
-        for dir in dirs {
-            let cfg = WardenConfig::with_defaults(url.clone(), dir, trusted.clone());
+        let mut warden_validators = Vec::new();
+        for (dir, pk) in dirs.into_iter().zip(&keys) {
+            let pos = committee.iter().position(|w| *w == warden_id(pk));
+            let index = u8::try_from(pos.expect("in committee") + 1).expect("index");
+            let mut cfg = WardenConfig::with_defaults(url.clone(), dir, trusted.clone());
+            if setup.verified {
+                let v = Arc::new(StarkValidator::new());
+                cfg.validator = Some(v.clone());
+                warden_validators.push(v);
+                let prover = setup.provers.iter().find(|(i, _)| *i == index);
+                cfg.tally_prover = Some(match prover {
+                    Some((_, p)) => p.clone(),
+                    None => Arc::new(WardensTallyProver),
+                });
+            }
+            cfg.hooks.tamper_partial = setup.tamper_partial.contains(&index);
             wardens.push(wardens_node::run(cfg).await.expect("warden"));
         }
         let client = HubClient::new(&url, Duration::from_secs(30)).expect("client");
-        let mut committee: Vec<WardenId> = keys.iter().map(warden_id).collect();
-        committee.sort_unstable();
         let c = Cluster {
             hub,
             wardens,
             validator,
+            warden_validators,
+            verified: setup.verified,
+            hub_db,
             trusted,
             client,
             committee,
@@ -255,7 +306,7 @@ impl Cluster {
             max_value,
             start,
             end: start + 600,
-            flags: 0,
+            flags: if self.verified { FLAG_VERIFIED } else { 0 },
             organizer_pk,
             census_root: census_root(&census).expect("census root"),
             census_size,
@@ -265,6 +316,9 @@ impl Cluster {
             StarkElectionParams::new(params.clone(), csp.public_key(), mode, max_weight, level)
                 .expect("policy");
         self.validator.register(policy.clone()).expect("register");
+        for v in &self.warden_validators {
+            v.register(policy.clone()).expect("register at a warden");
+        }
         let circuit = self.validator.get(&eid).expect("registered");
 
         let organizer_sig = sign_create(&params, &organizer, &mut os_rng()).expect("sign");

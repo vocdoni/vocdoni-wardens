@@ -1,6 +1,6 @@
 [package]
 name = "e2e"
-description = "End-to-end test: CSP issuance, ballot proofs, hub admission and warden tally"
+description = "End-to-end tests: CSP issuance, ballot proofs, hub admission, warden tally and the verified tally"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,11 +9,14 @@ publish.workspace = true
 [dev-dependencies]
 circuit.workspace = true
 ballot = { workspace = true, features = ["testing"] }
-wardens-hub.workspace = true
-wardens-node.workspace = true
+tally-poc.workspace = true
+# Test hooks for the dishonest hub and warden of verified.rs.
+wardens-hub = { workspace = true, features = ["test-hooks"] }
+wardens-node = { workspace = true, features = ["test-hooks"] }
 wardens-sdk.workspace = true
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
 csp.workspace = true
 tokio.workspace = true
 rand.workspace = true
+rusqlite = "0.43"
