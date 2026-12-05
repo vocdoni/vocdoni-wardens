@@ -308,7 +308,7 @@ it after catching up, and its Ready lists it for exclusion at the freeze), one i
 NACKs no longer held (beyond `max_held_per_warden`, after `max_unproven_nacks` strikes, or later
 than `nack_grace`), and one re-admitted after `quarantine_timeout` because its proving was behind
 (more than about 530 bad packages aimed at it within one `quarantine_timeout` with 4 threads).
-Bad packages sent while every warden is online and keeping up cost the close nothing. The election fails only if, for one of ν − r + 1 targeted wardens, the residual
+Bad packages sent while every warden is online and keeping up cost the close nothing. The election fails only if, for each of ν − r + 1 targeted wardens, its residual
 exceeds what it proves before `ready_deadline` (default 30 min): about `complaint_threads` × (time
 left after it caught up) / 0.9 s at P16, so about 4 × 1800 / 0.9 ≈ 8,000 packages for a warden
 back at the close with 4 threads and 64,000 with 32 cores, and only while q of the other wardens
