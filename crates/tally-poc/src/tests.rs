@@ -324,12 +324,11 @@ fn terminals_are_masked() {
     }
 }
 
-/// Conjectured bits of small chunks under the tally profile; the full chunk is asserted in
-/// `security::tests`.
+/// Every measured chunk size up to capacity keeps 100 conjectured bits under the tally profile.
 #[test]
-fn security_bits_of_small_chunks() {
+fn security_bits_of_measured_chunks() {
     let (p, _) = middle(5);
-    for n in [1usize, 64, 128] {
+    for n in [1usize, 64, 128, 256, 512, CHUNK_CAPACITY] {
         let q = ChunkPublic {
             ballots: vec![p.ballots[0].clone(); n],
             ..p.clone()

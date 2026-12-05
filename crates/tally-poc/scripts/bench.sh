@@ -16,11 +16,11 @@ run() {
   return "${PIPESTATUS[0]}"
 }
 for prof in p16 p8; do
-  for n in 64 128 256 512 1024 2048 4096; do
+  for n in 64 128 256 512 680; do
     run "target/bench/tally-bench-$prof" --n "$n" --lanes 2 --threads 32 --max-gb 20 || break
     run "target/bench/tally-bench-$prof" --n "$n" --lanes 2 --threads 1 --max-gb 20
   done
 done
 for t in 32 1; do
-  run target/bench/tally-bench-p16 --n 512 --lanes 6 --threads "$t" --max-gb 20
+  run target/bench/tally-bench-p16 --n 680 --lanes 6 --threads "$t" --max-gb 20
 done
