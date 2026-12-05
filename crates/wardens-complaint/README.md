@@ -9,7 +9,7 @@ relation is the one after the Fable audit (M4 option: no `J`, no `z`, no ceremon
 proved from `d` (audit L1).
 
 One complaint per proof. A complaint proves in 0.92 s on one thread (0.20 s on 32) and verifies in 26 ms at
-P16, with a 1.25 MB proof and 100.47 conjectured bits ([Measurements](#measurements)).
+P16, with a 1.25 MB proof and 101.47 conjectured bits ([Measurements](#measurements)).
 
 The stack is `crates/circuit`'s: Plonky3 0.8.0 batch STARK with LogUp over Goldilocks, hiding FRI with
 salted BLAKE3 Merkle trees, the stock `p3-keccak-air` behind `KeccakTable`, the FRI profiles (P16
@@ -174,9 +174,9 @@ Every constraint has degree ≤ 3.
   are preprocessed, in the commitment the verifier recomputes; `A`, `t`, `u'`, `v'`, `ρ`, `H(ek)`, `i`, ctx
   and `h` are AIR constants the verifier derives from the public inputs, covered by the digest. A proof for
   one statement does not verify for another (`wrong_h_is_a_valid_complaint`).
-- Bits. 100.47 conjectured at P16 (binding: batch combination) and 100.33 at P8 (query phase), with batch
-  PoW 0 on both (the fewest that keep 100; one bit of PoW adds about one at P16); proven list-decoding
-  60.0 (P16) and 51.0 (P8). A forged complaint censors one ballot, so the README relies on the
+- Bits. 101.47 conjectured at P16 (binding: batch combination) and 100.33 at P8 (query phase), with one
+  bit of batch PoW on both: without it P16 has 100.47, so the bit is margin; at P8 the batch term does not
+  bind and the bit changes nothing. Proven list-decoding 60.0 (P16) and 51.0 (P8). A forged complaint censors one ballot, so the README relies on the
   conjectured figure, as the ballot proof does (audit L5).
 
 ## Zero knowledge
@@ -231,10 +231,10 @@ ciphertext cost the same.
 
 | Profile | Threads | Prove | Verify | Proof | Peak RSS | Conjectured bits |
 |---|---|---|---|---|---|---|
-| P16 | 1 | 0.920 s | 0.026 s | 1 249 982 B | 0.57 GB | 100.47 |
-| P16 | 32 | 0.199 s | 0.025 s | 1 248 414 B | 0.61 GB | 100.47 |
-| P8 | 1 | 0.594 s | 0.027 s | 1 816 943 B | 0.32 GB | 100.33 |
-| P8 | 32 | 0.136 s | 0.025 s | 1 818 095 B | 0.35 GB | 100.33 |
+| P16 | 1 | 0.923 s | 0.026 s | 1 252 383 B | 0.57 GB | 101.47 |
+| P16 | 32 | 0.194 s | 0.025 s | 1 252 671 B | 0.59 GB | 101.47 |
+| P8 | 1 | 0.584 s | 0.026 s | 1 815 375 B | 0.32 GB | 100.33 |
+| P8 | 32 | 0.140 s | 0.025 s | 1 813 903 B | 0.35 GB | 100.33 |
 
 Proving KeyGen (seven permutations, T_keccak from 256 to 512 rows, six more CBD slots) cost about
 0.33 s of the 0.92 s at P16 on one thread, and 15 KB of proof.

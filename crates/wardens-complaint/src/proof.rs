@@ -24,9 +24,9 @@ use crate::native::{
 };
 use crate::table::{CplTable, fill_ring};
 
-/// Batch PoW of the complaint profile: the fewest bits that keep 100 conjectured bits
-/// (`complaint_keeps_100_bits`): zero on both profiles.
-pub const COMPLAINT_BATCH_POW_BITS: usize = 0;
+/// Batch PoW of the complaint profile: one bit above the fewest that keep 100 conjectured bits,
+/// as margin on the batch-combination term that binds at P16 (`complaint_keeps_100_bits`).
+pub const COMPLAINT_BATCH_POW_BITS: usize = 1;
 /// `0x63` for P8, `0x64` for P16: never a ballot (`0x04`, `0x14`) or tally (`0x5x`) version.
 pub const COMPLAINT_PROOF_VERSION: u8 = 0x60 | LOG_BLOWUP as u8;
 /// A complaint proof is about 1.25 MB at P16 and 1.8 MB at P8 (README §Measurements).

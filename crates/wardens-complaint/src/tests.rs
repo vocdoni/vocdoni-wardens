@@ -455,21 +455,23 @@ fn terminals_are_masked() {
     }
 }
 
-/// 100 conjectured bits under the complaint profile, and fewer with one batch PoW bit less.
+/// 100 conjectured bits under the complaint profile without the batch PoW, and the one bit of
+/// PoW kept as margin: at P16 it lifts the binding batch-combination term past 101.
 #[test]
 fn complaint_keeps_100_bits() {
     let st = Statement::new(&proved().0).unwrap();
     assert_eq!(st.heights, [256, 128, 512]);
+    assert_eq!(COMPLAINT_BATCH_POW_BITS, 1);
     let b = crate::security::bits(&st);
+    let none = crate::security::bits_with(&st, 0);
     eprintln!(
-        "{} batch PoW {COMPLAINT_BATCH_POW_BITS}: {b}",
+        "{} batch PoW {COMPLAINT_BATCH_POW_BITS}: {b}; without: {none}",
         circuit::config::PROFILE
     );
-    assert!(b.conjectured >= 100.0, "{b}");
-    if let Some(fewer) = COMPLAINT_BATCH_POW_BITS.checked_sub(1) {
-        let f = crate::security::bits_with(&st, fewer);
-        assert!(f.conjectured < 100.0, "{f}");
-    }
+    assert!(none.conjectured >= 100.0, "{none}");
+    assert!(b.conjectured >= none.conjectured, "{b}");
+    let margin = if LOG_BLOWUP == 4 { 101.0 } else { 100.0 };
+    assert!(b.conjectured >= margin, "{b}");
 }
 
 #[test]
