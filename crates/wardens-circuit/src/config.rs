@@ -203,18 +203,22 @@ mod tests {
     use crate::statement::Statement;
     use crate::wire::{decode_proof, encode_proof};
 
-    /// F2's (ν, θ, L): the bound depends only on the largest height and on log2 of the summed
-    /// widths, and these reach both Keccak heights and the widest T_tmss and T_ballot.
-    const SHAPES: [(u8, u8, u8); 6] = [
-        (1, 1, 1),
-        (5, 3, 2),
-        (5, 5, 8),
-        (6, 6, 8),
-        (16, 16, 1),
-        (16, 16, 8),
+    /// F2's (ν, θ, n, max_weight, L): the bound depends only on the largest height and on log2
+    /// of the summed widths, and these reach both Keccak heights (ν = 11, 12), the widest T_tmss
+    /// (L = 6) and the widest T_ballot (n = 8).
+    const SHAPES: [(u8, u8, u8, u64, u8); 8] = [
+        (1, 1, 1, 1 << 30, 1),
+        (5, 3, 2, 1 << 30, 2),
+        (5, 5, 6, 1 << 30, 6),
+        (11, 11, 6, 1 << 30, 6),
+        (12, 12, 6, 1 << 30, 6),
+        (16, 16, 1, 1 << 30, 1),
+        (16, 16, 6, 1 << 30, 6),
+        (16, 16, 8, 1 << 20, 4),
     ];
 
-    /// 36-bit slots (15 · 2^30 · census 4) leave one slot per lane, so `L = n`.
+    /// At census 4, 36-bit slots (15 · 2^30) leave one slot per lane, so `L = n`; 26-bit slots
+    /// (15 · 2^20) leave two.
     fn mode(num_fields: u8) -> BallotMode {
         BallotMode {
             num_fields,
@@ -238,8 +242,8 @@ mod tests {
         logup: LogUpAir,
     }
 
-    fn instance(nu: u8, theta: u8, lanes: u8) -> Instance {
-        let f = fixture(nu, theta, mode(lanes), 1 << 30, 4, 1);
+    fn instance(nu: u8, theta: u8, n: u8, max_weight: u64, lanes: u8) -> Instance {
+        let f = fixture(nu, theta, mode(n), max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
         let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
         let st = Statement::new(&f.policy, &vk).unwrap();
@@ -325,11 +329,11 @@ mod tests {
             ..regime
         };
         let mut fewer_fails = false;
-        for (nu, theta, lanes) in SHAPES {
-            let i = instance(nu, theta, lanes);
+        for (nu, theta, n, max_weight, lanes) in SHAPES {
+            let i = instance(nu, theta, n, max_weight, lanes);
             let (conj, ldr, conj_by, ldr_by, logup) = bounds(&regime, &grinding, &i);
             eprintln!(
-                "{PROFILE} nu={nu} theta={theta} L={lanes}: conj {conj:.2} (binding {conj_by}), \
+                "{PROFILE} nu={nu} theta={theta} n={n} L={lanes}: conj {conj:.2} (binding {conj_by}), \
                  proven ldr {ldr:.2} (binding {ldr_by}), logup {logup:.2}; {} constraints, \
                  {} batched, 2^{} rows, {} interactions of width <= {}",
                 i.air.num_constraints,
@@ -340,11 +344,11 @@ mod tests {
             );
             assert!(
                 conj >= 100.0,
-                "{PROFILE} {nu}/{theta}/{lanes}: conjectured {conj}"
+                "{PROFILE} {nu}/{theta}/n{n}: conjectured {conj}"
             );
             assert!(
                 ldr >= MIN_PROVEN_LDR_BITS,
-                "{PROFILE} {nu}/{theta}/{lanes}: proven {ldr} < {MIN_PROVEN_LDR_BITS}"
+                "{PROFILE} {nu}/{theta}/n{n}: proven {ldr} < {MIN_PROVEN_LDR_BITS}"
             );
             let (conj, ldr, ..) = bounds(&fewer, &grinding, &i);
             fewer_fails |= !passes(conj, ldr);

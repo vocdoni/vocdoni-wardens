@@ -25,8 +25,8 @@ pub const KEC_SEND: &str = "KEC-SEND";
 pub const KECCAK_WIDTH: usize = NUM_KECCAK_COLS;
 /// Own preprocessed columns: `kperm`, `kexp`.
 pub const KECCAK_PRE_WIDTH: usize = 2;
-/// `10 + 2ν` at the largest warden count, ν = 16.
-pub const MAX_PERMS: usize = 42;
+/// `10 + ν` at the largest warden count, ν = 16.
+pub const MAX_PERMS: usize = 26;
 
 /// The permutation table of one statement; permutations `export` are exported.
 #[derive(Clone, Debug)]
@@ -216,12 +216,12 @@ mod tests {
             (11, 512),
             (21, 512),
             (22, 1024),
-            (42, 1024),
+            (26, 1024),
         ] {
             assert_eq!(KeccakTable::new(perms).unwrap().height(), height, "{perms}");
         }
         assert_eq!(KeccakTable::new(0).err(), Some(SpongeError::Perms));
-        assert_eq!(KeccakTable::new(43).err(), Some(SpongeError::Perms));
+        assert_eq!(KeccakTable::new(27).err(), Some(SpongeError::Perms));
     }
 
     #[test]

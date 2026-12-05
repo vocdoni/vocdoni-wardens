@@ -10,28 +10,33 @@ use circuit::wire::decode_proof;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
+/// The widest T_tmss (n = 6, one slot per lane: L = 6) and the widest T_ballot (n = 8, two slots
+/// per lane: L = 4).
 #[test]
 fn quotient_chunks_fit_the_fri_rate() {
-    let mode = BallotMode {
-        num_fields: 8,
-        min_value: 0,
-        max_value: 15,
-        unique_values: true,
-        cost_exponent: 3,
-        max_value_sum: 1 << 30,
-        min_value_sum: 0,
-        cost_from_weight: false,
-        weighted: true,
-    };
-    let f = fixture(5, 3, mode, 1 << 30, 4, 79);
-    let votes: Vec<u64> = (0..8).map(|j| 15 - j).collect();
-    let (_, pkg, w) = f.ballot(1, &votes, 7, &mut StdRng::seed_from_u64(5));
-    let c = ElectionCircuit::new(f.policy.clone()).unwrap();
-    let cfg = ProverConfig::from_os().unwrap();
-    let bytes = c.prove(&cfg, &pkg, &w, &f.credential(1, 7)).unwrap();
-    let proof = decode_proof(&bytes).unwrap();
-    for (i, inst) in proof.opened_values.instances.iter().enumerate() {
-        let chunks = inst.base_opened_values.quotient_chunks.len();
-        assert!(chunks <= 1 << LOG_BLOWUP, "table {i}: {chunks}");
+    for (n, max_weight, lanes) in [(6u8, 1 << 30, 6), (8, 1 << 20, 4)] {
+        let mode = BallotMode {
+            num_fields: n,
+            min_value: 0,
+            max_value: 15,
+            unique_values: true,
+            cost_exponent: 3,
+            max_value_sum: 1 << 30,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: true,
+        };
+        let f = fixture(5, 3, mode, max_weight, 4, 79);
+        assert_eq!(f.policy.packing().lanes, lanes);
+        let votes: Vec<u64> = (0..u64::from(n)).map(|j| 15 - j).collect();
+        let (_, pkg, w) = f.ballot(1, &votes, 7, &mut StdRng::seed_from_u64(5));
+        let c = ElectionCircuit::new(f.policy.clone()).unwrap();
+        let cfg = ProverConfig::from_os().unwrap();
+        let bytes = c.prove(&cfg, &pkg, &w, &f.credential(1, 7)).unwrap();
+        let proof = decode_proof(&bytes).unwrap();
+        for (i, inst) in proof.opened_values.instances.iter().enumerate() {
+            let chunks = inst.base_opened_values.quotient_chunks.len();
+            assert!(chunks <= 1 << LOG_BLOWUP, "n {n}, table {i}: {chunks}");
+        }
     }
 }

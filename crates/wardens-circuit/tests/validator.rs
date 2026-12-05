@@ -80,7 +80,7 @@ macro_rules! level_suite {
             use circuit::stark::StarkError;
             use circuit::statement::CircuitError;
             use circuit::voter::build_ballot;
-            use circuit::wire::{MAX_PROOF_BYTES, PROOF_VERSION, decode_proof};
+            use circuit::wire::{MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
             use circuit::witness::WitnessError;
             use rand::{Rng, RngExt};
             use wardens_protocol::package::{
@@ -362,10 +362,17 @@ macro_rules! level_suite {
                 let mut big = b.proof.clone();
                 big.resize(MAX_PROOF_BYTES + 1, 0);
                 e.assert_invalid(&b.pkg, Some(&big), "oversize");
-                for v in [0, 1, PROOF_VERSION + 1, PROOF_VERSION ^ 0x10, 0xff] {
+                // `PROOF_VERSION - 1` is the package v2 statement's version.
+                let old = PROOF_VERSION - 1;
+                for v in [0, 1, old, PROOF_VERSION + 1, PROOF_VERSION ^ 0x10, 0xff] {
                     let mut bad = b.proof.clone();
                     bad[0] = v;
                     e.assert_invalid(&b.pkg, Some(&bad), &format!("version {v}"));
+                    let res = e.c.verify(&b.pkg, &bad);
+                    assert!(
+                        matches!(res, Err(VerifyError::Wire(WireError::Version(x))) if x == v),
+                        "version {v}: {res:?}"
+                    );
                 }
                 let mut rng = StdRng::seed_from_u64(0x5eed_0a04);
                 for i in 0..100 {

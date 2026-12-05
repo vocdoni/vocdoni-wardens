@@ -180,7 +180,7 @@ fn every_statement_group_has_negative_and_kill_tests() {
     let groups = statement_groups(&md);
     assert_eq!(
         groups.len(),
-        60,
+        57,
         "STATEMENT.md group count changed; update this test"
     );
 

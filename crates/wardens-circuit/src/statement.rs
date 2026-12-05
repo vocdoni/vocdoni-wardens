@@ -63,3 +63,49 @@ impl Statement {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ballot::mode::BallotMode;
+    use ballot::testing::fixture;
+
+    use super::*;
+
+    /// One permutation per warden: T_keccak holds `10 + ν`, 512 rows up to ν = 11 and 1024 from
+    /// ν = 12.
+    #[test]
+    fn keccak_height_steps_between_nu_11_and_12() {
+        let mode = BallotMode {
+            num_fields: 4,
+            min_value: 0,
+            max_value: 15,
+            unique_values: false,
+            cost_exponent: 1,
+            max_value_sum: 60,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: true,
+        };
+        for (nu, height) in [
+            (1u8, 512),
+            (5, 512),
+            (6, 512),
+            (11, 512),
+            (12, 1024),
+            (16, 1024),
+        ] {
+            let f = fixture(nu, nu.div_ceil(2), mode, 1 << 20, 4, 1);
+            let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
+            let st = Statement::new(&f.policy, &vk).unwrap();
+            let keccak = (st.tables.iter().zip(&st.heights)).find_map(|(t, &h)| match t {
+                Table::Keccak(k) => Some((k.perms(), h)),
+                _ => None,
+            });
+            assert_eq!(
+                keccak,
+                Some((SPONGE_PERMS + usize::from(nu), height)),
+                "nu {nu}"
+            );
+        }
+    }
+}

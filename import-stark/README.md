@@ -31,12 +31,12 @@ Shamir polynomials, the keys `K_i` and the credential signature).
    [Packing](#packing)).
 4. The package is a correct masked Shamir sharing of those lanes. For each lane there is a
    polynomial `f` of degree below the threshold `θ`, with `f(0)` the lane, and warden `i` gets the
-   share `s_i = f(i)`. The masked share is `e_i = s_i + mask_i`, where the mask is a SHAKE256 stream
-   keyed with `K_i` and bound to the ballot through `ctx`. The commitment `h_i` is a SHAKE256
-   hash of `K_i`, `ctx` and the shares `s_i`, and every `s_i` is a canonical field element. Each
-   mask and each commitment is one Keccak permutation in the STARK. `ctx` is
-   `BLAKE3(eid || voter_id || nonce)` under the wardens `ballot-ctx` tag; the verifier computes
-   it from the package, and the proof never contains it as a free value.
+   share `s_i = f(i)`. Warden `i` has one SHAKE256 stream (package v3), keyed with `K_i` and bound
+   to the ballot through `ctx`: its first 32 bytes are the commitment `h_i` and the next 16-byte
+   chunks the masks, so `e_i = s_i + mask_i`. `h_i` binds `K_i` only, not the shares. Each warden's
+   stream is one Keccak permutation in the STARK. `ctx` is `BLAKE3(eid || voter_id || nonce)`
+   under the wardens `ballot-ctx` tag; the verifier computes it from the package, and the proof
+   never contains it as a free value.
 
 Together these are the seven checks of the masked-shares paper: the vote range comes from the
 ballot mode, the degree bound and the shares from item 4, the masks and their origin from the
@@ -52,9 +52,16 @@ them from the proof.
 
 The STARK does not prove that the ciphertext for warden
 `i` really carries `K_i`. It does not need to. When warden `i` decapsulates `K_i`, it recomputes
-the mask and the commitment `h_i`, and the proof has already tied `h_i` to the share. A bad
-ciphertext only stops that warden from opening the voter's own ballot. It cannot move another
-ballot or the tally. Leaving ML-KEM out keeps the proof much smaller.
+the stream and accepts only if `h_i` matches, and the proof has already tied `h_i` and the mask to
+the same `K_i`, so `e_i − mask_i` is the share the proof shows. A bad ciphertext only stops that
+warden from opening the voter's own ballot. It cannot move another ballot or the tally. Leaving
+ML-KEM out keeps the proof much smaller.
+
+`h_i` does not hash the shares, so it does not protect `e_i`: an `e_i` changed after proving
+opens at the warden to a shifted share instead of being refused. `e_i` is bound by the
+proof's public values and the package digest, so the changed package fails verification against
+its proof; but only the hub verifies, and nobody keeps the proofs to check later (see the trust
+model below).
 
 The ciphertexts are still bound to the proof, through the package digest in the public inputs.
 No constraint reads that digest; the Fiat-Shamir transcript binds it. A relay that changes or swaps
@@ -83,6 +90,9 @@ these bounds:
 - `max_value_sum ≥ 1` unless the cost limit is the weight. A zero never turns the limit off.
 - `weighted` and `cost_from_weight` cannot both be set.
 - `1 ≤ max_weight ≤ 2^32 − 1`. Up to 16 wardens, threshold `θ ≤ ν`, census up to 1,000,000.
+- At most 6 lanes (`L`, below): the masks of one warden are the six 16-byte fields of one
+  SHAKE256 squeeze block. With one slot per lane (`B ≥ 32`), 7 or 8 fields give 7 or 8 lanes and
+  the policy is refused (`PolicyError::Lanes`).
 
 ### Packing
 
@@ -118,16 +128,17 @@ was fixed is still valid, but the hub refuses that voter as not in the census.
 
 The hub runs `circuit::validator::StarkValidator` as its `BallotValidator`. It admits a package
 only with a valid proof. Wardens do not verify proofs; they trust the hub, as in vocdoni-wardens
-today. A malicious hub could skip the check. The paper's model, where every warden verifies every
-counted ballot, is a follow-up. The voter SDK (`circuit::voter::build_ballot`) verifies its own
-proof before it returns the envelope, because one bad envelope makes the hub reject its whole
-batch.
+today. A malicious hub could skip the check, or change a ballot's `e_i` after checking it: the
+wardens would open shifted shares and the tally would move. The paper's model, where every warden
+verifies every counted ballot, is a follow-up. The voter SDK (`circuit::voter::build_ballot`)
+verifies its own proof before it returns the envelope, because one bad envelope makes the hub
+reject its whole batch.
 
 ## Architecture
 
 | Crate | What it holds |
 |---|---|
-| `crates/ballot` | No Plonky3. Ballot modes and their native check, policy and its digest, packing and the tally decoder, public-value layout, witness encoding, and the native references: `shake_ref` (the SHAKE256 schedule of masks and commitments), `keccak_ref`, `mldsa_ref` (ML-DSA-65 verification that records the witness), `rq_ref` and `cspvk` (the constants derived from the CSP key). |
+| `crates/ballot` | No Plonky3. Ballot modes and their native check, policy and its digest, packing and the tally decoder, public-value layout, witness encoding, and the native references: `shake_ref` (the per-warden SHAKE256 stream permutation that gives `h_i` and the masks), `keccak_ref`, `mldsa_ref` (ML-DSA-65 verification that records the witness), `rq_ref` and `cspvk` (the constants derived from the CSP key). |
 | `crates/circuit` | The tables, the statement, the prover and verifier (`ElectionCircuit`), the proof wire format, the hub's `StarkValidator` and the voter's `build_ballot`. `STATEMENT.md` documents the AIR. |
 | `crates/wasm` | The wasm-bindgen entry `prove(policy, package, witness, credential)`, its timed variant, and the timing harness (`run.mjs`, examples `fixture`, `native`, `verify`). |
 | `crates/e2e` | The end-to-end test: CSP issuance, a real hub and five warden nodes in one process, the tally. |
@@ -144,8 +155,8 @@ buses with tagged tuples:
 | Table | Rows | Job |
 |---|---|---|
 | T_ballot | 128 | Ballot-mode rules, weight range, packing |
-| T_tmss | 128 | Shamir evaluation, SHAKE256 absorb block of each mask and commitment, credential tuple |
-| T_keccak | 512 or 1024 | `10 + 2ν` Keccak-f permutations (upstream `KeccakAir`, unmodified) |
+| T_tmss | 128 | Shamir evaluation, the SHAKE256 stream block of each warden (`h_i` and masks), credential tuple |
+| T_keccak | 512 or 1024 | `10 + ν` Keccak-f permutations (upstream `KeccakAir`, unmodified) |
 | T_sponge | 256 | SHAKE256 absorb and squeeze for `μ`, `c̃` and the SampleInBall block (ten permutations) |
 | T_sib | 256 | SampleInBall, step by step, with FIPS 204 rejection |
 | T_poly | 256 | `A·z − c·t1·2^13` at the 256 roots of `X^256 + 1`, norm bounds, Decompose, UseHint, `w1` |
@@ -153,7 +164,7 @@ buses with tagged tuples:
 ```mermaid
 flowchart LR
   Ballot["T_ballot<br/>mode rules, packing"]
-  Tmss["T_tmss<br/>Shamir, mask and commitment blocks, credential tuple"]
+  Tmss["T_tmss<br/>Shamir, stream blocks, credential tuple"]
   Keccak["T_keccak<br/>Keccak-f"]
   Sponge["T_sponge<br/>SHAKE256"]
   Sib["T_sib<br/>SampleInBall"]
@@ -199,13 +210,13 @@ on the policy, so it is built once per election and cached.
   conjecture for Reed-Solomon codes and is what deployed STARKs quote; the proven figure rests
   only on list-decoding theorems and is much lower. Plonky3's security module computes both on the
   real batch (all six tables, LogUp fingerprint included), and a unit test fails below 100
-  conjectured bits and below the profile's proven floor, at six shapes up to 16 wardens and 8
-  lanes. Results:
+  conjectured bits and below the profile's proven floor, at eight shapes up to 16 wardens, 6
+  lanes and 8 fields. Results:
 
   | Profile | Conjectured bits | Proven bits |
   |---|---|---|
-  | P16 (default) | 101.2 to 102.3 | about 60 (59.97 to 59.98) |
-  | P8 (`fri-p8`) | 100.3 (100.26 to 100.33) | about 51 (50.95 to 50.98) |
+  | P16 (default) | 101.3 to 102.3 | about 60 (59.97 to 59.98) |
+  | P8 (`fri-p8`) | 100.3 (100.28 to 100.33) | about 51 (50.95 to 50.98) |
 
 - FRI profiles. P16 is the default: blow-up 16 (`log_blowup = 4`), 22 queries, a 16-bit proof
   of work on the queries (the prover grinds about 2^16 hashes) and a 2-bit proof of work on the
@@ -292,9 +303,11 @@ it prints the WASM memory. `FRI_PROFILE=p8` builds everything with the `fri-p8` 
 - Proof size. A proof is 1.5 to 2.2 MB, depending on the profile. Each FRI query opens a full row
   of every table, so size follows total width and query count. The hub stores and checks every
   proof, so this costs bandwidth and disk, not correctness.
-- Keccak slots. T_keccak has room for 21 permutations up to ν = 5 and 42 from ν = 6; ν = 16
-  uses all 42, so one more permutation would double the table and the prove time. ν = 6 is where
-  the table steps up (see Measured numbers).
+- Keccak slots. T_keccak has room for 21 permutations up to ν = 11 and 42 from ν = 12; ν = 16
+  uses 26. ν = 12 is where the table steps up (see Measured numbers).
+- Lanes. Package v3 gives each warden one squeeze block, six mask fields. Seven or eight lanes
+  would need a second block, which T_tmss does not prove (a squeeze row chained to the first),
+  so such policies are refused.
 - Open census. Voters must get credentials before the election is created. An open census,
   where CSP voters are not known in advance and the STARK alone admits them, is not built.
 - Every-warden verification. Only the hub verifies proofs (see the trust model above).
