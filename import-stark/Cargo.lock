@@ -400,6 +400,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "wardens-crypto",
+ "wardens-protocol",
  "zeroize",
 ]
 

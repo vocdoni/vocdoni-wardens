@@ -10,6 +10,7 @@ pub mod native;
 pub mod proof;
 pub mod security;
 pub mod table;
+pub mod wardens;
 
 pub use circuit::config::Val;
 pub use proof::{ComplaintError, prove_complaint, verify_complaint};

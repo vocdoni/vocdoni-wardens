@@ -49,6 +49,10 @@ complaint::prove_complaint(&seed, &ek, &ct, i, &ctx, &h) -> Result<Vec<u8>, Comp
 complaint::verify_complaint(&ek, &ct, i, &ctx, &h, &proof) -> Result<(), ComplaintError>
 ```
 
+`complaint::wardens` plugs these two into the wardens `ComplaintProver` and `ComplaintVerifier` traits,
+refusing an index outside the committee (`1 ≤ i ≤ ν`); the wardens side passes `ek` from the verified key
+set and rebuilds `ct`, ctx and `h` from the logged package.
+
 ## Design
 
 Three tables, in ring order, all with the blind ring columns after their own:
