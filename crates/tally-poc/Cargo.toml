@@ -1,0 +1,36 @@
+[package]
+name = "tally-poc"
+description = "Proof of concept of the warden tally proof (package format v3), on the ballot circuit's stack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ballot.workspace = true
+circuit.workspace = true
+p3-air.workspace = true
+p3-batch-stark.workspace = true
+p3-field.workspace = true
+p3-lookup.workspace = true
+p3-matrix.workspace = true
+p3-maybe-rayon = "=0.8.0"
+p3-security.workspace = true
+p3-uni-stark.workspace = true
+rayon = { version = "1.12", optional = true }
+getrandom.workspace = true
+postcard.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[features]
+# FRI profile P8 instead of P16, forwarded to the circuit crate.
+fri-p8 = ["circuit/fri-p8"]
+# Multithreaded Plonky3. Not default: feature unification would make every workspace test
+# parallel, and the kill switches are thread-local.
+parallel = ["p3-maybe-rayon/parallel", "dep:rayon"]
+
+[[bin]]
+name = "tally-bench"
+path = "src/bin/tally-bench.rs"
