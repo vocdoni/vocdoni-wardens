@@ -11,23 +11,25 @@ use circuit::tables::keccak::{KeccakTable, fill_keccak};
 use p3_batch_stark::{BatchProof, CommonData, ProverData};
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
-use wardens_crypto::{KemDecapsKey, KemSeed};
+use subtle::{Choice, ConstantTimeEq};
+use wardens_crypto::KemSeed;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::Val;
 use crate::cpoly::{CpolyAir, CpolyValues, fill_cpoly};
 use crate::hash::{Absorbed, HashAir, HashValues, PERMS, fill_hash, perm_inputs};
 use crate::native::{
-    Ciphertext, NativeError, PRF_CALLS, PRF_LEN, PublicKey, SecretKey, decrypt, g, prf, stream_h,
+    Ciphertext, KEY_PRFS, NativeError, PRF_CALLS, PRF_LEN, PublicKey, SLOTS, SecretKey, decaps,
+    decrypt, g, g_keygen, prf, stream_h,
 };
 use crate::table::{CplTable, fill_ring};
 
 /// Batch PoW of the complaint profile: the fewest bits that keep 100 conjectured bits
-/// (`complaint_keeps_100_bits`); zero on both profiles, as the tallest table has 256 rows.
+/// (`complaint_keeps_100_bits`): zero on both profiles.
 pub const COMPLAINT_BATCH_POW_BITS: usize = 0;
 /// `0x63` for P8, `0x64` for P16: never a ballot (`0x04`, `0x14`) or tally (`0x5x`) version.
 pub const COMPLAINT_PROOF_VERSION: u8 = 0x60 | LOG_BLOWUP as u8;
-/// A complaint proof is about 1 MB (README §Measurements).
+/// A complaint proof is about 1.25 MB at P16 and 1.8 MB at P8 (README §Measurements).
 pub const MAX_COMPLAINT_PROOF_BYTES: usize = 4 << 20;
 /// Proofs drawn before giving up on a base-field LogUp `beta` (circuit STATEMENT.md §BLIND).
 const PROVE_ATTEMPTS: usize = 3;
@@ -109,6 +111,7 @@ impl Public {
 
     pub(crate) fn hash_air(&self) -> HashAir {
         HashAir {
+            rho: self.pk.rho,
             h_ek: self.pk.h_ek,
             index: self.index,
             ctx: self.ctx,
@@ -117,38 +120,57 @@ impl Public {
     }
 }
 
-/// Every private value of a complaint: the key's `s`, `e`, then `m'`, `K'`, `r'` and the PRF
-/// outputs, computed unconditionally whatever the ciphertext.
+/// Every private value of a complaint: KeyGen's `d`, `σ`, then `m'`, `K'`, `r'` and the PRF
+/// outputs of all CBD slots, computed unconditionally whatever the ciphertext.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub(crate) struct Witness {
     pub sk: SecretKey,
+    pub sigma: [u8; 32],
     pub m: [u8; 32],
     pub kp: [u8; 32],
     pub rp: [u8; 32],
-    pub prf: [[u8; PRF_LEN]; PRF_CALLS],
+    pub prf: [[u8; PRF_LEN]; SLOTS],
 }
 
 impl Witness {
     pub(crate) fn new(p: &Public, sk: SecretKey) -> Self {
+        let (_, sigma) = g_keygen(&sk.d);
         let m = decrypt(&sk, &p.ct);
         let (kp, rp) = g(&m, &p.pk.h_ek);
-        let prf = core::array::from_fn(|n| prf(&rp, n as u8));
-        Self { sk, m, kp, rp, prf }
+        let prf = core::array::from_fn(|n| {
+            if n < PRF_CALLS {
+                prf(&rp, n as u8)
+            } else {
+                prf(&sigma, (n - PRF_CALLS) as u8)
+            }
+        });
+        Self {
+            sk,
+            sigma,
+            m,
+            kp,
+            rp,
+            prf,
+        }
     }
 
     /// The values both private tables are filled from.
     pub(crate) fn values(&self, p: &Public) -> (Box<CpolyValues>, HashValues) {
         let air = p.hash_air();
         let abs = Absorbed {
+            d: &self.sk.d,
+            sigma: &self.sigma,
             m: &self.m,
             r: &self.rp,
             k: &self.kp,
         };
         let hv = HashValues::new(&air, perm_inputs(&air, &abs));
-        let cv = CpolyValues::new(&p.pk, &p.ct, &self.sk.s, &self.sk.e, &self.prf, hv.eqh);
+        let cv = CpolyValues::new(&p.pk, &p.ct, &self.prf, hv.eqh);
         (cv, hv)
     }
 }
+
+const _: () = assert!(SLOTS == PRF_CALLS + KEY_PRFS);
 
 /// The tables, heights and public values of a complaint, from its public side alone.
 pub struct Statement {
@@ -270,15 +292,15 @@ pub fn prove_complaint(
 ) -> Result<Vec<u8>, ComplaintError> {
     let p = Public::new(ek, ct, index, ctx, h)?;
     let sk = SecretKey::from_seed(seed, &p.pk)?;
-    let wct = wardens_crypto::Ciphertext::from_slice(ct).map_err(|_| NativeError::Ct)?;
-    let key = KemDecapsKey::from_seed(seed).decaps(&wct);
-    if stream_h(key.as_bytes(), ctx, index) == *h {
-        return Err(ComplaintError::Opens);
-    }
+    // The warden's own Decaps (constant-time, cross-checked against ml-kem) decides; whether a
+    // complaint exists is public, so only the final branch depends on it.
+    let key = Zeroizing::new(decaps(&p.pk, &sk, &p.ct));
+    let opens = stream_h(&key, ctx, index).ct_eq(h);
     let w = Witness::new(&p, sk);
     let (cv, hv) = w.values(&p);
     drop(w);
-    if cv.eqc && hv.eqh {
+    let both = Choice::from(u8::from(cv.eqc)) & Choice::from(u8::from(hv.eqh));
+    if bool::from(opens | both) {
         return Err(ComplaintError::Opens);
     }
     if !cv.in_range() {

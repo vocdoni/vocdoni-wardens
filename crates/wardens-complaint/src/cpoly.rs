@@ -1,5 +1,6 @@
 //! T_cpoly (README §T_cpoly): the lattice part of the complaint. Row `r` holds coefficient
-//! `m = 255 − r` of every polynomial. Four ring identities (the key `t = A·s + e`, the
+//! `m = 255 − r` of every polynomial; `s`, `e` and Encrypt's noise are CBD of PRF outputs T_hash
+//! computes. Four ring identities (the key `t = A·s + e`, the
 //! decryption `v' − sᵀ·u'`, and the re-encryption `u = Aᵀ·r + e1`, `v = tᵀ·r + e2 + μ`) hold over
 //! `Z[X]/(X^256 + 1)` with range-checked quotients, checked by 2048 accumulators that evaluate
 //! them at the 256 roots of `X^256 + 1` (as T_poly, circuit STATEMENT.md §R-MLDSA).
@@ -15,14 +16,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::Val;
 use crate::groups;
-use crate::hash::{CPL_BUS, PRF_LIMBS, TAG_EQH, TAG_M, TAG_PRF, inv_or_zero};
+use crate::hash::{CPL_BUS, PRF_LIMBS, TAG_EQH, TAG_M, TAG_PRF, first_set, inv_or_zero};
 use crate::native::{
-    Ciphertext, DU, DV, HALF_Q, K, N, PRF_CALLS, PRF_LEN, Poly, PublicKey, Q, cbd2, compress,
-    mul_add,
+    Ciphertext, DU, DV, HALF_Q, K, N, PRF_CALLS, PRF_LEN, Poly, PublicKey, Q, SLOTS, cbd2,
+    compress, modq, mul_add,
 };
+use subtle::{Choice, ConstantTimeEq};
 
-pub const CP_SR: &str = "CP-SR";
-pub const CP_ER: &str = "CP-ER";
 pub const CP_Q1: &str = "CP-Q1";
 pub const CP_KEY: &str = "CP-KEY";
 pub const CP_BIT: &str = "CP-BIT";
@@ -73,19 +73,18 @@ const ID_U: usize = K + 1;
 const ID_V: usize = 2 * K + 1;
 const IDS: usize = 2 * K + 2;
 
+/// CBD slot of `s_0` (then `s_1`, `s_2`, `e_0..2`): KeyGen's PRF outputs follow Encrypt's.
+const KEY0: usize = PRF_CALLS;
+
 // Main columns.
-pub(crate) const S: usize = 0;
-const SQ: usize = S + K;
-pub(crate) const E: usize = SQ + K;
-const ESQ: usize = E + K;
-pub(crate) const Q1B: usize = ESQ + K;
+pub(crate) const Q1B: usize = 0;
 pub(crate) const B: usize = Q1B + K * QBITS;
 pub(crate) const YB: usize = B + 1;
 pub(crate) const YS: usize = YB + YBITS;
 pub(crate) const Q2B: usize = YS + YBITS;
 pub(crate) const RB: usize = Q2B + QBITS;
-pub(crate) const PW: usize = RB + 4 * PRF_CALLS;
-pub(crate) const MW: usize = PW + PRF_CALLS;
+pub(crate) const PW: usize = RB + 4 * SLOTS;
+pub(crate) const MW: usize = PW + SLOTS;
 /// The blocks of `u_0..2` and `v`: value bits, slack bits, quotient bits, compress quotient and
 /// remainder bits.
 const UBLK: usize = MW + 1;
@@ -194,7 +193,7 @@ struct RowTerms<T> {
     b: T,
     y: T,
     q2: T,
-    cbd: [T; PRF_CALLS],
+    cbd: [T; SLOTS],
     u: [T; K],
     qu: [T; K],
     v: T,
@@ -212,14 +211,15 @@ where
     };
     let off = |x: T| x - T::from_i64(Q_OFFSET);
     let bit = |n: usize, t: usize| col(RB + 4 * n + t);
+    let cbd = |n: usize| bit(n, 0) + bit(n, 1) - bit(n, 2) - bit(n, 3);
     RowTerms {
-        s: core::array::from_fn(|j| col(S + j)),
-        e: core::array::from_fn(|i| col(E + i)),
+        s: core::array::from_fn(|j| cbd(KEY0 + j)),
+        e: core::array::from_fn(|i| cbd(KEY0 + K + i)),
         q1: core::array::from_fn(|i| off(bits(Q1B + i * QBITS, QBITS))),
         b: col(B),
         y: bits(YB, YBITS) - T::from_i64(Y_OFF),
         q2: off(bits(Q2B, QBITS)),
-        cbd: core::array::from_fn(|n| bit(n, 0) + bit(n, 1) - bit(n, 2) - bit(n, 3)),
+        cbd: core::array::from_fn(cbd),
         u: core::array::from_fn(|i| bits(cblk(i).val, VBITS)),
         qu: core::array::from_fn(|i| off(bits(cblk(i).quot, QBITS))),
         v: bits(cblk(K).val, VBITS),
@@ -341,16 +341,6 @@ impl CpolyAir {
         };
         let t: RowTerms<AB::Expr> = row_terms(&local);
 
-        // s, e ∈ [−2, 2]: x² ∈ {0, 1, 4} has exactly the roots 0, ±1, ±2 in F_p.
-        for (group, val, sq) in [(CP_SR, S, SQ), (CP_ER, E, ESQ)] {
-            if groups::on(group) {
-                for j in 0..K {
-                    let (v, w) = (col(&local, val + j), col(&local, sq + j));
-                    b.assert_eq(w.clone(), v.square());
-                    b.assert_zero(w.clone() * (w.clone() - k(1)) * (w - k(4)));
-                }
-            }
-        }
         if groups::on(CP_Q1) {
             assert_bits(b, Q1B, K * QBITS);
         }
@@ -377,13 +367,14 @@ impl CpolyAir {
             let tag = x(P_MIDX) + AB::Expr::from_u32(TAG_M);
             b.push_interaction(CPL_BUS, [tag, mw], Count::bounded(x(P_MEND), 1));
         }
-        // PRF limb g = Σ_u nibble[4g + u]·16^u; coefficient m's noise is b0 + b1 − b2 − b3.
+        // PRF limb g = Σ_u nibble[4g + u]·16^u; coefficient m's noise is b0 + b1 − b2 − b3, so
+        // Boolean bits put s, e and Encrypt's noise in [−2, 2] with the CBD_2 distribution.
         if groups::on(CP_CBD) {
-            assert_bits(b, RB, 4 * PRF_CALLS);
+            assert_bits(b, RB, 4 * SLOTS);
         }
         let nib = |row: &[AB::Var], n: usize| bits(row, RB + 4 * n, 4);
         let restart = AB::Expr::ONE - x(P_GSTART_NEXT);
-        for n in 0..PRF_CALLS {
+        for n in 0..SLOTS {
             let pw = col(&local, PW + n);
             if groups::on(CP_PW) {
                 b.when_first_row().assert_eq(pw.clone(), nib(&local, n));
@@ -491,74 +482,78 @@ impl CpolyAir {
 /// from `CpolyValues::new`; tests edit them to build cheating traces.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct CpolyValues {
-    pub s: [Poly; K],
-    pub e: [Poly; K],
+    /// PRF outputs of the CBD slots (Encrypt's seven, then KeyGen's six) and their CBD noise,
+    /// which tests may edit apart from the bytes.
+    pub prf: [[u8; PRF_LEN]; SLOTS],
+    pub noise: [Poly; SLOTS],
     pub q1: [Poly; K],
     /// `m'` bits.
     pub b: Poly,
     pub y: Poly,
     pub q2: Poly,
-    pub prf: [[u8; PRF_LEN]; PRF_CALLS],
     /// `u_0..2` then `v`, each with its reduction quotient and `Compress_d` quotient, remainder.
     pub val: [Poly; K + 1],
     pub quot: [Poly; K + 1],
     pub c: [Poly; K + 1],
     pub rem: [Poly; K + 1],
     pub eqc: bool,
-    /// `(poly, m)` of the coefficient whose difference is inverted when `eqc = 0`.
-    pub pick: Option<(usize, usize)>,
+    /// `poly·N + m` of the coefficient whose difference is inverted when `eqc = 0`.
+    pub pick: u32,
     pub eqh: bool,
 }
 
 /// `q`-reduction `(x mod q, (x − x mod q)/q)`.
 fn reduce(x: i64) -> (i64, i64) {
-    let r = x.rem_euclid(Q);
+    let r = modq(x);
     (r, (x - r) / Q)
 }
 
 impl CpolyValues {
-    /// Every value from the secret, the PRF outputs and the public side; the same work whatever
-    /// the ciphertext.
+    /// Every value from the PRF outputs and the public side; the same work whatever the
+    /// ciphertext.
     pub(crate) fn new(
         pk: &PublicKey,
         ct: &Ciphertext,
-        s: &[Poly; K],
-        e: &[Poly; K],
-        prf: &[[u8; PRF_LEN]; PRF_CALLS],
+        prf: &[[u8; PRF_LEN]; SLOTS],
         eqh: bool,
     ) -> Box<Self> {
         let mut v = Box::new(CpolyValues {
-            s: *s,
-            e: *e,
+            prf: *prf,
+            noise: core::array::from_fn(|n| cbd2(&prf[n])),
             q1: [[0; N]; K],
             b: [0; N],
             y: [0; N],
             q2: [0; N],
-            prf: *prf,
             val: [[0; N]; K + 1],
             quot: [[0; N]; K + 1],
             c: [[0; N]; K + 1],
             rem: [[0; N]; K + 1],
             eqc: false,
-            pick: None,
+            pick: 0,
             eqh,
         });
         v.key_part(pk);
         v.dec_part(ct);
-        let mut noise: [Poly; PRF_CALLS] = core::array::from_fn(|n| cbd2(&prf[n]));
-        v.enc_part(pk, ct, &noise);
-        noise.zeroize();
+        v.enc_part(pk, ct);
         v
+    }
+
+    pub(crate) fn s(&self) -> &[Poly] {
+        &self.noise[KEY0..KEY0 + K]
+    }
+
+    pub(crate) fn e(&self) -> &[Poly] {
+        &self.noise[KEY0 + K..]
     }
 
     /// `q1 = (A·s + e − t)/q`.
     pub(crate) fn key_part(&mut self, pk: &PublicKey) {
-        for (i, q1) in self.q1.iter_mut().enumerate() {
-            let mut x = self.e[i];
-            for (aij, sj) in pk.a[i].iter().zip(self.s.iter()) {
+        for i in 0..K {
+            let mut x = self.e()[i];
+            for (aij, sj) in pk.a[i].iter().zip(self.s()) {
                 mul_add(&mut x, aij, sj);
             }
-            for ((q, xm), tm) in q1.iter_mut().zip(&x).zip(&pk.t[i]) {
+            for ((q, xm), tm) in self.q1[i].iter_mut().zip(&x).zip(&pk.t[i]) {
                 *q = (xm - tm) / Q;
             }
             x.zeroize();
@@ -568,7 +563,7 @@ impl CpolyValues {
     /// `b = Compress_1(w)`, `y` and `q2` for `w = v' − sᵀ·u'`.
     pub(crate) fn dec_part(&mut self, ct: &Ciphertext) {
         let mut w = ct.v;
-        for (uj, sj) in ct.u.iter().zip(self.s.iter()) {
+        for (uj, sj) in ct.u.iter().zip(self.s()) {
             let mut su = [0i64; N];
             mul_add(&mut su, uj, sj);
             for (x, s) in w.iter_mut().zip(&su) {
@@ -577,7 +572,7 @@ impl CpolyValues {
             su.zeroize();
         }
         for (m, &wm) in w.iter().enumerate() {
-            let b = compress(1, wm.rem_euclid(Q));
+            let b = compress(1, modq(wm));
             // y ≡ w − b·⌈q/2⌋ centered: in [−832, 832 − b] exactly when b is Compress_1(w).
             let (r, _) = reduce(wm - HALF_Q * b);
             let y = r - Q * i64::from(r > Q / 2);
@@ -588,9 +583,10 @@ impl CpolyValues {
         w.zeroize();
     }
 
-    /// `u = Aᵀ·r + e1`, `v = tᵀ·r + e2 + ⌈q/2⌋·b` reduced and compressed, for the given noise
-    /// `r_0..2, e1_0..2, e2`, then the `eqC` flag.
-    pub(crate) fn enc_part(&mut self, pk: &PublicKey, ct: &Ciphertext, noise: &[Poly; PRF_CALLS]) {
+    /// `u = Aᵀ·r + e1`, `v = tᵀ·r + e2 + ⌈q/2⌋·b` reduced and compressed, from Encrypt's noise
+    /// slots `r_0..2, e1_0..2, e2`, then the `eqC` flag.
+    pub(crate) fn enc_part(&mut self, pk: &PublicKey, ct: &Ciphertext) {
+        let noise = &self.noise;
         let mut sums = [[0i64; N]; K + 1];
         for (i, sum) in sums.iter_mut().take(K).enumerate() {
             *sum = noise[K + i];
@@ -617,30 +613,32 @@ impl CpolyValues {
         self.refresh_eq(ct);
     }
 
-    /// `eqC` and the first differing coefficient from the compress quotients `c`.
+    /// `eqC` and the first differing coefficient from the compress quotients `c`, by a
+    /// constant-time scan of all 1024.
     pub(crate) fn refresh_eq(&mut self, ct: &Ciphertext) {
-        let mut pick = None;
-        for xi in (0..=K).rev() {
+        let differs = (0..=K).flat_map(|xi| {
             let d = if xi < K { DU } else { DV };
-            for m in (0..N).rev() {
-                let differs = self.c[xi][m] & ((1 << d) - 1) != ct_coeff(ct, xi, m);
-                pick = if differs { Some((xi, m)) } else { pick };
-            }
-        }
-        self.eqc = pick.is_none();
+            let c = &self.c[xi];
+            (0..N).map(move |m| {
+                let low = (c[m] & ((1 << d) - 1)) as u64;
+                !low.ct_eq(&(ct_coeff(ct, xi, m) as u64))
+            })
+        });
+        let (found, pick) = first_set(differs);
+        self.eqc = bool::from(!found);
         self.pick = pick;
     }
 
-    /// Whether every value is in the range its constraints allow (an honest witness always is).
+    /// Whether every value is in the range its constraints allow (an honest witness always is);
+    /// no early exit.
     pub(crate) fn in_range(&self) -> bool {
         let q = |x: &i64| (-Q_OFFSET..Q_OFFSET).contains(x);
-        let small = |p: &[Poly; K]| p.iter().flatten().all(|c| c.abs() <= 2);
-        small(&self.s)
-            && small(&self.e)
-            && self.q1.iter().flatten().all(q)
-            && self.q2.iter().all(q)
-            && self.quot.iter().flatten().all(q)
-            && (0..N).all(|m| (-Y_OFF..=Y_OFF - self.b[m]).contains(&self.y[m]))
+        let mut ok = self.q1.iter().flatten().fold(true, |a, x| a & q(x));
+        ok &= self.q2.iter().fold(true, |a, x| a & q(x));
+        ok &= self.quot.iter().flatten().fold(true, |a, x| a & q(x));
+        (0..N).fold(ok, |a, m| {
+            a & (-Y_OFF..=Y_OFF - self.b[m]).contains(&self.y[m])
+        })
     }
 }
 
@@ -669,10 +667,6 @@ pub(crate) fn fill_cpoly(air: &CpolyAir, v: &CpolyValues, ring: usize) -> RowMaj
 
 fn fill_row(air: &CpolyAir, row: &mut [Val], v: &CpolyValues, m: usize) {
     for j in 0..K {
-        row[S + j] = Val::from_i64(v.s[j][m]);
-        row[SQ + j] = Val::from_i64(v.s[j][m] * v.s[j][m]);
-        row[E + j] = Val::from_i64(v.e[j][m]);
-        row[ESQ + j] = Val::from_i64(v.e[j][m] * v.e[j][m]);
         write_bits(&mut row[Q1B + j * QBITS..][..QBITS], v.q1[j][m] + Q_OFFSET);
     }
     row[B] = Val::from_i64(v.b[m]);
@@ -694,7 +688,8 @@ fn fill_row(air: &CpolyAir, row: &mut [Val], v: &CpolyValues, m: usize) {
         write_bits(&mut row[cb.rslack..][..VBITS], Q - 1 - rem);
         let low = v.c[xi][m] & ((1 << cb.d) - 1);
         let d = Val::from_i64(low - air.c.c[xi][m]);
-        row[PK + xi] = Val::from_bool(v.pick == Some((xi, m)));
+        let picked = v.pick.ct_eq(&((xi * N + m) as u32)) & !Choice::from(u8::from(v.eqc));
+        row[PK + xi] = Val::from_u8(picked.unwrap_u8());
         row[PI + xi] = inv_or_zero(d);
     }
     row[EQC] = Val::from_bool(v.eqc);
@@ -706,7 +701,7 @@ fn fill_row(air: &CpolyAir, row: &mut [Val], v: &CpolyValues, m: usize) {
 pub(crate) fn derive(air: &CpolyAir, t: &mut RowMajorMatrix<Val>) {
     let width = t.width;
     let (mut mw, mut pks) = (Val::ZERO, Val::ZERO);
-    let mut pw = [Val::ZERO; PRF_CALLS];
+    let mut pw = [Val::ZERO; SLOTS];
     let bits = |row: &[Val], start: usize, n: usize| -> Val {
         (0..n).map(|i| row[start + i] * Val::from_u64(1 << i)).sum()
     };

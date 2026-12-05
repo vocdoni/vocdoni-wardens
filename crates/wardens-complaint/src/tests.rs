@@ -146,42 +146,51 @@ fn qinv() -> Val {
     Val::from_i64(Q).inverse()
 }
 
-/// The PRF rows' outputs become T_cpoly's noise, the re-encryption and `eqH` follow `inputs`.
+/// The Encrypt PRF rows' outputs become T_cpoly's noise; the re-encryption and `eqH` follow
+/// `inputs`.
 fn sync(p: &Public, cv: &mut CpolyValues, inputs: Vec<[u64; 25]>) -> HashValues {
     for n in 0..PRF_CALLS {
-        let mut st = inputs[1 + n];
+        let mut st = inputs[ROW_G + 1 + n];
         keccak_f1600(&mut st);
         let bytes: Vec<u8> = st.iter().flat_map(|l| l.to_le_bytes()).collect();
         cv.prf[n].copy_from_slice(&bytes[..PRF_LEN]);
+        cv.noise[n] = cbd2(&cv.prf[n]);
     }
-    let noise: [Poly; PRF_CALLS] = core::array::from_fn(|n| cbd2(&cv.prf[n]));
-    cv.enc_part(&p.pk, &p.ct, &noise);
+    cv.enc_part(&p.pk, &p.ct);
     let hv = HashValues::new(&p.hash_air(), Zeroizing::new(inputs));
     cv.eqh = hv.eqh;
     hv
 }
 
-/// G absorbs `m2` instead of `cv`'s bits; everything after G follows it.
-fn regen(p: &Public, cv: &mut CpolyValues, m2: &[u8; 32]) -> HashValues {
-    let (kp, rp) = g(m2, &p.pk.h_ek);
+/// The rows of warden `f` absorbing `m`, `r'`, `K'`.
+fn inputs_for(f: &Fx, m: &[u8; 32], r: &[u8; 32], k: &[u8; 32]) -> Vec<[u64; 25]> {
+    let sigma = g_keygen(&f.sk.d).1;
     let abs = Absorbed {
-        m: m2,
-        r: &rp,
-        k: &kp,
+        d: &f.sk.d,
+        sigma: &sigma,
+        m,
+        r,
+        k,
     };
-    sync(p, cv, perm_inputs(&p.hash_air(), &abs).to_vec())
+    perm_inputs(&f.p.hash_air(), &abs).to_vec()
+}
+
+/// G absorbs `m2` instead of `cv`'s bits; everything after G follows it.
+fn regen(f: &Fx, cv: &mut CpolyValues, m2: &[u8; 32]) -> HashValues {
+    let (kp, rp) = g(m2, &f.p.pk.h_ek);
+    sync(&f.p, cv, inputs_for(f, m2, &rp, &kp))
 }
 
 /// The honest rows with G's input replaced by `edit` of it; the PRF and stream rows absorb the
 /// `r'` and `K'` of the new G output.
 fn regen_from_g(
-    p: &Public,
+    f: &Fx,
     cv: &mut CpolyValues,
     m: &[u8; 32],
     edit: impl FnOnce(&mut [u64; 25]),
 ) -> HashValues {
-    let (kp, rp) = g(m, &p.pk.h_ek);
-    let mut g_in = perm_inputs(&p.hash_air(), &Absorbed { m, r: &rp, k: &kp })[ROW_G];
+    let (kp, rp) = g(m, &f.p.pk.h_ek);
+    let mut g_in = inputs_for(f, m, &rp, &kp)[ROW_G];
     edit(&mut g_in);
     let mut out = g_in;
     keccak_f1600(&mut out);
@@ -190,9 +199,9 @@ fn regen_from_g(
         bytes[..32].try_into().unwrap(),
         bytes[32..64].try_into().unwrap(),
     );
-    let mut inputs = perm_inputs(&p.hash_air(), &Absorbed { m, r: &rp, k: &kp }).to_vec();
+    let mut inputs = inputs_for(f, m, &rp, &kp);
     inputs[ROW_G] = g_in;
-    sync(p, cv, inputs)
+    sync(&f.p, cv, inputs)
 }
 
 fn set_limb(st: &mut [u64; 25], j: usize, v: u64) {
@@ -450,7 +459,7 @@ fn terminals_are_masked() {
 #[test]
 fn complaint_keeps_100_bits() {
     let st = Statement::new(&proved().0).unwrap();
-    assert_eq!(st.heights, [256, 128, 256]);
+    assert_eq!(st.heights, [256, 128, 512]);
     let b = crate::security::bits(&st);
     eprintln!(
         "{} batch PoW {COMPLAINT_BATCH_POW_BITS}: {b}",
@@ -491,95 +500,106 @@ fn quotient_chunks_fit_the_fri_rate() {
     }
 }
 
-// --- CP-SR, CP-ER: s, e ∈ [−2, 2] ---
+// --- CG-RHO, CP-Q1, CP-KEY, CP-CBD: s, e from KeyGen(d), and t = A·s + e ---
 
-/// A key whose `s_0[5]` (or `e_1[7]`) is `x`, valid encoding and every other value honest.
-fn odd_key(in_s: bool, x: i64) -> Fx {
-    let base = fx(Kind::WrongH);
-    let mut sk = base.sk.clone();
-    if in_s {
-        sk.s[0][5] = x;
-    } else {
-        sk.e[1][7] = x;
-    }
-    let ek = ek_from(&base.p.pk.rho, &base.p.pk.a, &sk.s, &sk.e);
+/// The in-circuit KeyGen against ml-kem: the KeyGen G row outputs `ek`'s `ρ`, and the CBD of
+/// the KeyGen PRF slots re-encodes ml-kem's `ek` from `from_seed((d, z))`.
+#[test]
+fn keygen_rows_match_ml_kem() {
+    use ml_kem::kem::KeyExport;
+    let f = fx(Kind::WrongH);
+    let (cv, hv) = f.values();
+    let t = traces(&f.p, &cv, &hv);
+    let kg = &t[1].values[ROW_KG * t[1].width..];
+    let out: Vec<u8> = (0..32)
+        .flat_map(|j| (kg[OUT + j].as_canonical_u64() as u16).to_le_bytes())
+        .collect();
+    assert_eq!(&out[..32], &f.p.pk.rho[..]);
+    assert_eq!(
+        &out[32..],
+        &g_keygen(&f.seed.as_bytes()[..32].try_into().unwrap()).1[..]
+    );
+    let (s, e): ([Poly; K], [Poly; K]) = (cv.s().try_into().unwrap(), cv.e().try_into().unwrap());
+    let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem768>::from_seed(ml_kem::Seed::from(
+        *f.seed.as_bytes(),
+    ));
+    let ek = ek_from(&f.p.pk.rho, &f.p.pk.a, &s, &e);
+    assert_eq!(ek, dk.encapsulation_key().to_bytes().as_slice());
+}
+
+/// Warden `f`'s statement with `ek = ρ_f || NTT(A_f·s + e)` for `(s, e)` given, a fresh valid
+/// ciphertext to it and a wrong `h`.
+fn with_key(f: &Fx, s: &[Poly; K], e: &[Poly; K], sk: SecretKey) -> Fx {
+    let ek = ek_from(&f.p.pk.rho, &f.p.pk.a, s, e);
     let pk = PublicKey::from_bytes(&ek).unwrap();
     let (ct, key) = encaps(&pk, &[3; 32]);
     let mut h = stream_h(&key, &CTX, INDEX);
     h[0] ^= 1;
-    let p = Public::new(&ek, &ct, INDEX, &CTX, &h).unwrap();
     Fx {
-        seed: base.seed,
+        seed: KemSeed::from_bytes(f.seed.as_bytes()),
         sk,
-        p,
+        p: Public::new(&ek, &ct, INDEX, &CTX, &h).unwrap(),
         key,
     }
 }
 
+/// Warden 24's `d` under an `ek` with warden 21's `ρ` and warden 24's `t`: everything holds but
+/// KeyGen's `ρ` (wrong `d`).
 #[test]
-fn neg_cp_sr_s_three() {
-    for x in [3, -3] {
-        let f = odd_key(true, x);
-        let (cv, hv) = f.values();
-        assert!(!cv.in_range());
-        assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    }
+fn neg_cg_rho_wrong_d() {
+    let (f, o) = (fx(Kind::WrongH), fx_with(24, Kind::WrongH));
+    let c = with_key(&f, &o.sk.s, &o.sk.e, o.sk.clone());
+    let (cv, hv) = c.values();
+    assert!(cv.in_range());
+    assert_rejected(|| run(&c.p, &cv, &hv), OOD);
+    kill(&[CG_RHO], || run(&c.p, &cv, &hv));
+}
+
+/// Warden 21's `d` under an `ek` with its `ρ` but warden 24's `t` (ek from another `d`): only
+/// the key identity fails.
+fn t_not_from_d() -> Fx {
+    let (f, o) = (fx(Kind::WrongH), fx_with(24, Kind::WrongH));
+    with_key(&f, &o.sk.s, &o.sk.e, f.sk.clone())
 }
 
 #[test]
-fn kill_cp_sr_s_three_verifies() {
-    let f = odd_key(true, 3);
-    let (cv, hv) = f.values();
-    kill(&[CP_SR], || run(&f.p, &cv, &hv));
+fn neg_cp_key_t_not_from_d() {
+    let c = t_not_from_d();
+    let (cv, hv) = c.values();
+    assert_rejected(|| run(&c.p, &cv, &hv), OOD);
+    kill(&[CP_KEY], || run(&c.p, &cv, &hv));
 }
 
-#[test]
-fn neg_cp_er_e_three() {
-    for x in [3, -3] {
-        let f = odd_key(false, x);
-        let (cv, hv) = f.values();
-        assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    }
-}
-
-#[test]
-fn kill_cp_er_e_minus_three_verifies() {
-    let f = odd_key(false, -3);
-    let (cv, hv) = f.values();
-    kill(&[CP_ER], || run(&f.p, &cv, &hv));
-}
-
-// --- CP-Q1, CP-KEY: t = A·s + e ---
-
-/// `s = e = 0` with the key quotients solved in `F_p`: a complaint without the key.
-fn keyless() -> (Public, Vec<RowMajorMatrix<Val>>) {
-    let f = fx(Kind::WrongH);
-    let zero = SecretKey {
-        s: Box::new([[0; N]; K]),
-        e: Box::new([[0; N]; K]),
-    };
-    let (cv, hv) = Witness::new(&f.p, zero).values(&f.p);
-    let st = Statement::new(&f.p).unwrap();
+/// The same `t` hidden by key quotients solved in `F_p`: the warden's `s` with a `t` it did
+/// not derive, which would let it decrypt otherwise than the voters encrypt.
+fn free_q1() -> (Public, Vec<RowMajorMatrix<Val>>) {
+    let c = t_not_from_d();
+    let (cv, hv) = c.values();
+    let st = Statement::new(&c.p).unwrap();
     let mut t = st.traces(&cv, &hv);
     for i in 0..K {
-        for m in 0..N {
-            let q1 = -Val::from_i64(f.p.pk.t[i][m]) * qinv() + Val::from_i64(Q_OFFSET);
+        let mut x = cv.e()[i];
+        for (aij, sj) in c.p.pk.a[i].iter().zip(cv.s()) {
+            mul_add(&mut x, aij, sj);
+        }
+        for (m, (&xm, &tm)) in x.iter().zip(&c.p.pk.t[i]).enumerate() {
+            let q1 = Val::from_i64(xm - tm) * qinv() + Val::from_i64(Q_OFFSET);
             set_free(&mut t[0], m, Q1B + i * QBITS, QBITS, q1);
         }
     }
     derive(st.cpoly(), &mut t[0]);
-    (f.p, t)
+    (c.p, t)
 }
 
 #[test]
-fn neg_cp_q1_keyless_complaint() {
-    let (p, t) = keyless();
+fn neg_cp_q1_free_quotient_hides_a_foreign_t() {
+    let (p, t) = free_q1();
     assert_rejected(|| run_traces(&p, t, &p), OOD);
 }
 
 #[test]
-fn kill_cp_q1_keyless_complaint_verifies() {
-    let (p, t) = keyless();
+fn kill_cp_q1_free_quotient_hides_a_foreign_t_verifies() {
+    let (p, t) = free_q1();
     kill(&[CP_Q1], || run_traces(&p, t, &p));
 }
 
@@ -592,14 +612,52 @@ fn neg_cp_key_quotient_off_by_one() {
     kill(&[CP_KEY], || run(&f.p, &cv, &hv));
 }
 
-/// Another warden's `s`, `e` under this warden's `ek`: only the key identity fails.
+/// Another warden's `d` under this warden's `ek`: KeyGen's `ρ` and the key identity fail.
 #[test]
-fn neg_cp_key_witness_of_another_key() {
+fn neg_another_wardens_d() {
     let f = fx(Kind::WrongH);
     let other = fx_with(24, Kind::WrongH);
     let (cv, hv) = Witness::new(&f.p, other.sk.clone()).values(&f.p);
     assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CP_KEY], || run(&f.p, &cv, &hv));
+    kill(&[CG_RHO, CP_KEY], || run(&f.p, &cv, &hv));
+}
+
+/// A key outside CBD: `s_0` one larger at a coefficient whose KeyGen nibble `(0, 1, b2, b3)` is
+/// re-encoded `(2, 0, b2, b3)`, under the `ek` of that `s`. Only the bit check fails.
+fn key_cbd_bit_two() -> (Public, Vec<RowMajorMatrix<Val>>) {
+    let f = fx(Kind::WrongH);
+    let (cv0, _) = f.values();
+    let slot = PRF_CALLS;
+    let nib = |m: usize| (cv0.prf[slot][m / 2] >> (4 * (m % 2))) & 15;
+    let m = (0..N).find(|&m| nib(m) & 3 == 2).unwrap();
+    let mut s = *f.sk.s;
+    s[0][m] += 1;
+    let c = with_key(&f, &s, &f.sk.e, f.sk.clone());
+    let (mut cv, _) = c.values();
+    cv.noise[slot][m] += 1;
+    cv.key_part(&c.p.pk);
+    cv.dec_part(&c.p.ct);
+    let mut m2 = [0u8; 32];
+    byte_encode(1, &cv.b, &mut m2);
+    let hv = regen(&c, &mut cv, &m2);
+    let st = Statement::new(&c.p).unwrap();
+    let mut t = st.traces(&cv, &hv);
+    *cp_cell(&mut t[0], m, RB + 4 * slot) = Val::TWO;
+    *cp_cell(&mut t[0], m, RB + 4 * slot + 1) = Val::ZERO;
+    derive(st.cpoly(), &mut t[0]);
+    (c.p.clone(), t)
+}
+
+#[test]
+fn neg_cp_cbd_key_outside_cbd() {
+    let (p, t) = key_cbd_bit_two();
+    assert_rejected(|| run_traces(&p, t, &p), OOD);
+}
+
+#[test]
+fn kill_cp_cbd_key_outside_cbd_verifies() {
+    let (p, t) = key_cbd_bit_two();
+    kill(&[CP_CBD], || run_traces(&p, t, &p));
 }
 
 // --- CP-BIT, CP-RND, CP-Q2, CP-DEC: m' = Compress_1(v' − sᵀ·u') ---
@@ -618,7 +676,7 @@ fn bit_two() -> (Public, Box<CpolyValues>, HashValues) {
     cv.q2[m] -= 1;
     let mut m2 = w.m;
     m2[(m + 1) / 8] |= 1 << ((m + 1) % 8);
-    let hv = regen(&f.p, &mut cv, &m2);
+    let hv = regen(&f, &mut cv, &m2);
     (f.p.clone(), cv, hv)
 }
 
@@ -647,7 +705,7 @@ fn rounded_down() -> (Public, Box<CpolyValues>, HashValues) {
     assert!(cv.y[m] + Y_OFF < 1 << 11 && cv.y[m] + Y_OFF > 1664);
     let mut m2 = w.m;
     m2[m / 8] &= !(1 << (m % 8));
-    let hv = regen(&f.p, &mut cv, &m2);
+    let hv = regen(&f, &mut cv, &m2);
     (f.p.clone(), cv, hv)
 }
 
@@ -674,7 +732,7 @@ fn neg_cp_rnd_bit_rounded_up() {
     cv.y[m] -= HALF_Q;
     let mut m2 = w.m;
     m2[m / 8] |= 1 << (m % 8);
-    let hv = regen(&f.p, &mut cv, &m2);
+    let hv = regen(&f, &mut cv, &m2);
     let st = Statement::new(&f.p).unwrap();
     let mut t = st.traces(&cv, &hv);
     let y = Val::from_i64(cv.y[m] + Y_OFF);
@@ -695,7 +753,7 @@ fn free_q2() -> (Public, Vec<RowMajorMatrix<Val>>) {
     cv.b[m] ^= 1;
     let mut m2 = w.m;
     m2[m / 8] ^= 1 << (m % 8);
-    let hv = regen(&f.p, &mut cv, &m2);
+    let hv = regen(&f, &mut cv, &m2);
     let st = Statement::new(&f.p).unwrap();
     let mut t = st.traces(&cv, &hv);
     let q2 = Val::from_i64(wm - HALF_Q * cv.b[m] - cv.y[m]) * qinv() + Val::from_i64(Q_OFFSET);
@@ -737,7 +795,7 @@ fn neg_cp_dec_wrong_m_bit() {
     cv.b[m] = 1;
     let mut m2 = w.m;
     m2[m / 8] |= 1 << (m % 8);
-    let hv = regen(&f.p, &mut cv, &m2);
+    let hv = regen(&f, &mut cv, &m2);
     assert_rejected(|| run(&f.p, &cv, &hv), OOD);
     kill(&[CP_DEC], || run(&f.p, &cv, &hv));
 }
@@ -754,7 +812,7 @@ fn neg_cp_m_limb_not_the_bits() {
     assert!(limb < u16::MAX);
     let mut m2 = w.m;
     m2[6..8].copy_from_slice(&(limb + 1).to_le_bytes());
-    let hv = regen(&f.p, &mut cv, &m2);
+    let hv = regen(&f, &mut cv, &m2);
     let mut t = traces(&f.p, &cv, &hv);
     // Limb 3 ends on row m = 48, where its sum is sent.
     *cp_cell(&mut t[0], 48, MW) += Val::ONE;
@@ -772,9 +830,8 @@ fn cbd_bit_two() -> (Public, Vec<RowMajorMatrix<Val>>) {
         .map(|x| (x / N, x % N))
         .find(|&(n, m)| nib(n, m) & 3 == 2)
         .unwrap();
-    let mut noise: [Poly; PRF_CALLS] = core::array::from_fn(|k| cbd2(&cv.prf[k]));
-    noise[n][m] += 1;
-    cv.enc_part(&f.p.pk, &f.p.ct, &noise);
+    cv.noise[n][m] += 1;
+    cv.enc_part(&f.p.pk, &f.p.ct);
     let st = Statement::new(&f.p).unwrap();
     let mut t = st.traces(&cv, &hv);
     *cp_cell(&mut t[0], m, RB + 4 * n) = Val::TWO;
@@ -805,8 +862,8 @@ fn neg_cp_pw_limb_not_the_nibbles() {
     let mut t = st.traces(&cv, &hv);
     let sent = *cp_cell(&mut t[0], 4, PW);
     cv.prf[0][2] ^= 0x01;
-    let noise: [Poly; PRF_CALLS] = core::array::from_fn(|n| cbd2(&cv.prf[n]));
-    cv.enc_part(&f.p.pk, &f.p.ct, &noise);
+    cv.noise[0] = cbd2(&cv.prf[0]);
+    cv.enc_part(&f.p.pk, &f.p.ct);
     let mut t = st.traces(&cv, &hv);
     // Limb 1 (coefficients 4..7) ends on row m = 4.
     *cp_cell(&mut t[0], 4, PW) = sent;
@@ -910,7 +967,7 @@ fn neg_cp_cu_cv_wrong_rounding() {
 fn neg_cp_eqc_claims_equal() {
     let f = fx(Kind::Garbage);
     let (mut cv, hv) = f.values();
-    (cv.eqc, cv.pick) = (true, None);
+    cv.eqc = true;
     assert_rejected(|| run(&f.p, &cv, &hv), OOD);
     kill(&[CP_EQC], || run(&f.p, &cv, &hv));
 }
@@ -921,7 +978,7 @@ fn neg_cp_eqc_claims_equal() {
 fn neg_cp_eqc_claims_different() {
     let f = fx(Kind::Honest);
     let (mut cv, hv) = f.values();
-    (cv.eqc, cv.pick) = (false, Some((0, 0)));
+    (cv.eqc, cv.pick) = (false, 0);
     assert_rejected(|| run(&f.p, &cv, &hv), OOD);
     kill(&[CP_EQC], || run(&f.p, &cv, &hv));
 }
@@ -941,7 +998,7 @@ fn neg_cp_eqh_flag_not_the_one_sent() {
 fn neg_cg_eqh_claims_different() {
     let f = fx(Kind::Honest);
     let (mut cv, mut hv) = f.values();
-    (hv.eqh, hv.pick, cv.eqh) = (false, Some(0), false);
+    (hv.eqh, hv.pick, cv.eqh) = (false, 0, false);
     assert_rejected(|| run(&f.p, &cv, &hv), OOD);
     kill(&[CG_EQH, CP_EQH], || run(&f.p, &cv, &hv));
 }
@@ -951,7 +1008,7 @@ fn neg_cg_eqh_claims_different() {
 fn neg_cg_eqh_claims_equal() {
     let f = fx(Kind::Garbage);
     let (mut cv, mut hv) = f.values();
-    (hv.eqh, hv.pick, cv.eqh) = (true, None, true);
+    (hv.eqh, cv.eqh) = (true, true);
     assert_rejected(|| run(&f.p, &cv, &hv), OOD);
     kill(&[CG_EQH, CP_EQH], || run(&f.p, &cv, &hv));
 }
@@ -964,7 +1021,7 @@ fn neg_cg_eqh_claims_equal() {
 fn neg_cg_recv_stream_output_forged() {
     let f = fx(Kind::Honest);
     let (mut cv, mut hv) = f.values();
-    (hv.eqh, hv.pick, cv.eqh) = (false, Some(0), false);
+    (hv.eqh, hv.pick, cv.eqh) = (false, 0, false);
     let mut t = traces(&f.p, &cv, &hv);
     let w = t[1].width;
     let row = &mut t[1].values[ROW_STREAM * w..(ROW_STREAM + 1) * w];
@@ -979,7 +1036,7 @@ fn g_padding() -> (Public, Box<CpolyValues>, HashValues) {
     let f = fx(Kind::Honest);
     let w = f.witness();
     let (mut cv, _) = f.values();
-    let hv = regen_from_g(&f.p, &mut cv, &w.m, |st| st[8] ^= 0x0100);
+    let hv = regen_from_g(&f, &mut cv, &w.m, |st| st[8] ^= 0x0100);
     assert!(!hv.eqh);
     (f.p.clone(), cv, hv)
 }
@@ -1003,7 +1060,7 @@ fn neg_cg_hek_other_key_hash() {
     let w = f.witness();
     let (mut cv, _) = f.values();
     let other = keypair(32).1.h_ek;
-    let hv = regen_from_g(&f.p, &mut cv, &w.m, |st| {
+    let hv = regen_from_g(&f, &mut cv, &w.m, |st| {
         for j in 0..16 {
             set_limb(st, 16 + j, le16(&other, j).into());
         }
@@ -1044,7 +1101,7 @@ fn neg_cg_m_g_absorbs_another_message() {
     let (mut cv, _) = f.values();
     let mut m2 = w.m;
     m2[6] ^= 1;
-    let hv = regen(&f.p, &mut cv, &m2);
+    let hv = regen(&f, &mut cv, &m2);
     assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
     kill(&[CG_M, CP_MSEND], || run(&f.p, &cv, &hv));
 }
@@ -1068,13 +1125,13 @@ fn neg_cg_r_prf_rows_absorb_another_seed() {
     let f = fx(Kind::Honest);
     let (mut cv, hv0) = f.values();
     let mut inputs = hv0.inputs.to_vec();
-    for st in &mut inputs[1..ROW_STREAM] {
+    for st in &mut inputs[ROW_G + 1..ROW_STREAM] {
         st[0] ^= 1;
     }
     let hv = sync(&f.p, &mut cv, inputs);
     assert!(!cv.eqc);
     assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
-    kill(&[CG_R], || run(&f.p, &cv, &hv));
+    kill(&[CG_SEED], || run(&f.p, &cv, &hv));
 }
 
 /// T_cpoly's noise from PRF outputs of another seed than the PRF rows', on an honest package.
@@ -1082,9 +1139,11 @@ fn neg_cg_r_prf_rows_absorb_another_seed() {
 fn neg_cg_prf_noise_not_the_prf_outputs() {
     let f = fx(Kind::Honest);
     let (mut cv, hv) = f.values();
-    cv.prf = core::array::from_fn(|n| prf(&[0xEE; 32], n as u8));
-    let noise: [Poly; PRF_CALLS] = core::array::from_fn(|n| cbd2(&cv.prf[n]));
-    cv.enc_part(&f.p.pk, &f.p.ct, &noise);
+    for n in 0..PRF_CALLS {
+        cv.prf[n] = prf(&[0xEE; 32], n as u8);
+        cv.noise[n] = cbd2(&cv.prf[n]);
+    }
+    cv.enc_part(&f.p.pk, &f.p.ct);
     assert!(!cv.eqc);
     assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
     kill(&[CG_PRF, CP_PRF], || run(&f.p, &cv, &hv));

@@ -22,6 +22,7 @@ postcard.workspace = true
 rayon = { version = "1.12", optional = true }
 sha3 = { version = "=0.12.0", default-features = false }
 shake.workspace = true
+subtle = "2.6"
 thiserror.workspace = true
 wardens-crypto.workspace = true
 zeroize.workspace = true

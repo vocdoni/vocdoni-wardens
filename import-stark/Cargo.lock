@@ -398,6 +398,7 @@ dependencies = [
  "rayon",
  "sha3 0.12.0",
  "shake",
+ "subtle",
  "thiserror",
  "wardens-crypto",
  "zeroize",

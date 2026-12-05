@@ -5,10 +5,11 @@ package's `h_i`. Verified mode then needs to exclude the package on one warden's
 if that word is a proof. This crate proves it: a zero-knowledge STARK that the FIPS 203 decapsulation by
 warden `i`'s key does not reproduce `h_i`, revealing nothing else (no `m'`, no key, no shares), and the
 native code around it. Design: `vocdoni-wardens/docs/specs/2026-12-05-proven-complaints-design.md`; the
-relation is the one after the Fable audit (M4 option: no `J`, no `z`, no ceremony change).
+relation is the one after the Fable audit (M4 option: no `J`, no `z`, no ceremony change), with KeyGen
+proved from `d` (audit L1).
 
-One complaint per proof. A complaint proves in 0.59 s on one thread (0.13 s on 32) and verifies in 23 ms at
-P16, with a 1.23 MB proof and 101.5 conjectured bits ([Measurements](#measurements)).
+One complaint per proof. A complaint proves in 0.92 s on one thread (0.20 s on 32) and verifies in 26 ms at
+P16, with a 1.25 MB proof and 100.47 conjectured bits ([Measurements](#measurements)).
 
 The stack is `crates/circuit`'s: Plonky3 0.8.0 batch STARK with LogUp over Goldilocks, hiding FRI with
 salted BLAKE3 Merkle trees, the stock `p3-keccak-air` behind `KeccakTable`, the FRI profiles (P16
@@ -21,9 +22,10 @@ additive and leaves the ballot proof unchanged: `ProverConfig::hedged_with_batch
 Public, rebuilt by the verifier from the trusted key set and the logged package: the warden's
 encapsulation key `ek` (so `A = INTT(ExpandA(ρ))`, `t = INTT(t̂)` in coefficient form in `[0, q)`, and
 `H(ek) = SHA3-256(ek)`), the ciphertext `ct = c1 || c2`, the warden index `i ≥ 1`, `ctx` and `h`.
-Private: `s, e ∈ R_q^3` and every intermediate value. With `q = 3329`, `n = 256`, `k = 3`, `η = 2`:
+Private: KeyGen's seed `d` and every intermediate value. With `q = 3329`, `n = 256`, `k = 3`, `η = 2`:
 
-1. `t = A·s + e` in `R_q`, every coefficient of `s` and `e` in `[−2, 2]`.
+1. K-PKE.KeyGen from `d` (FIPS 203 Algorithm 13): `(ρ_d, σ) = G(d || 3)` with `ρ_d = ρ`,
+   `s_j = CBD_2(PRF(σ, j))`, `e_j = CBD_2(PRF(σ, 3 + j))`, and `t = A·s + e` in `R_q`.
 2. `m' = ByteEncode_1(Compress_1(Decompress_4(c2) − sᵀ·Decompress_10(c1)))`.
 3. `(K', r') = G(m' || H(ek))` (SHA3-512, `K'` first); `r_j = CBD_2(PRF(r', j))`, `e1_j = CBD_2(PRF(r', 3 + j))`,
    `e2 = CBD_2(PRF(r', 6))` with `PRF(r', N) = SHAKE256(r' || N, 128)`; `u = Aᵀ·r + e1`,
@@ -34,13 +36,13 @@ Private: `s, e ∈ R_q^3` and every intermediate value. With `q = 3329`, `n = 25
 Why this is "the warden cannot open": FIPS 203 Decaps (Algorithm 18, ml-kem 0.3.4 `decapsulate`) returns
 `K'` when `c' = ct` and `J(z || ct)` otherwise. If `eqC = 1` the warden's key is `K'` and `eqH = 0` says its
 stream misses `h`. If `eqC = 0` its key is `J(z || ct)`, which matches `h` only if the voter knows the
-warden's secret `z` (probability 2^-256). An honest package has `c' = ct` (decryption failure 2^-164.8 for
-an honestly generated key, see L1 below) and `h = stream(K')`, so `eqC = eqH = 1`: no valid complaint
+warden's secret `z` (probability 2^-256). An honest package has `c' = ct` (decryption failure 2^-164.8, as
+`s`, `e` are KeyGen's from some `d`) and `h = stream(K')`, so `eqC = eqH = 1`: no valid complaint
 exists, and the prover refuses (`ComplaintError::Opens`). A copied honest ciphertext in another package
 (another ctx) has a valid complaint, which reveals only that the copier's `h` is wrong.
 
-`s, e` come from the warden's seed: K-PKE.KeyGen from `d = seed[0..32]` (ml-kem's `(d, z)` split),
-checked by re-encoding `ek` byte for byte, so they are exactly ml-kem's.
+The prover takes `d = seed[0..32]` (ml-kem's `(d, z)` split) and refuses a seed whose KeyGen does not
+re-encode `ek` byte for byte, so `s`, `e` are exactly ml-kem's.
 
 ```rust
 complaint::prove_complaint(&seed, &ek, &ct, i, &ctx, &h) -> Result<Vec<u8>, ComplaintError>
@@ -53,11 +55,11 @@ Three tables, in ring order, all with the blind ring columns after their own:
 
 | Table | Height | Width (ring included) | Rows |
 |---|---|---|---|
-| T_cpoly | 256 | 2460 | row `r` holds coefficient `m = 255 − r` of every polynomial |
-| T_hash | 128 | 205 | rows 0..8: G, `PRF(r', 0..6)`, the stream; the rest unused |
-| T_keccak | 256 | 2637 | upstream `KeccakAir`, nine permutations, 24 rows each |
+| T_cpoly | 256 | 2478 | row `r` holds coefficient `m = 255 − r` of every polynomial |
+| T_hash | 128 | 205 | rows 0..15: `G(d‖3)`, `PRF(σ, 0..5)`, `G(m'‖H(ek))`, `PRF(r', 0..6)`, the stream |
+| T_keccak | 512 | 2637 | upstream `KeccakAir`, sixteen permutations, 24 rows each |
 
-Every hash is one fresh single-block sponge (64, 33 and 68 bytes), so no permutation chains another and
+Every hash is one fresh single-block sponge (33, 64, 33 and 68 bytes), so no permutation chains another and
 T_hash needs no bit columns: its limbs are 16-bit because T_keccak decomposes them and the `keccak` bus
 forces equality. T_hash follows T_tmss and the tally PoC: one row per permutation, the 50 lane tuples
 received from T_keccak under the tag `0x1000 + 64·p + 2ℓ + io`, and one rule per input limb and row kind.
@@ -74,10 +76,12 @@ Buses: `keccak` (width 5), `blind` (2) and the statement's `cpl` (2), `(tag, val
 |---|---|---|
 | `0x01` | `eqH` | T_hash stream row → T_cpoly row 0 |
 | `0x10 + j` | limb `j` of `m'` | T_cpoly (row `m = 16j`) → T_hash G row |
-| `0x20 + j` | limb `j` of `r'` | T_hash G row, count 7 → each PRF row |
+| `0x20 + j` | limb `j` of `r'` | T_hash G row, count 7 → each Encrypt PRF row |
 | `0x30 + j` | limb `j` of `K'` | T_hash G row → stream row |
-| `0x100 + 64N + g` | limb `g` of `PRF(r', N)` | T_hash PRF row `N` → T_cpoly (row `m = 4g`) |
+| `0x40 + j` | limb `j` of `σ` | T_hash KeyGen G row, count 6 → each KeyGen PRF row |
+| `0x100 + 64n + g` | limb `g` of CBD slot `n` | T_hash PRF row → T_cpoly (row `m = 4g`) |
 
+Slots 0..6 are Encrypt's `PRF(r', n)` (`r`, `e1`, `e2`), slots 7..12 KeyGen's `PRF(σ, n − 7)` (`s`, `e`).
 Limbs are 16-bit LE. `m'` limb `j = Σ_u b[16j + u]·2^u`; PRF limb `g = Σ_u nibble[4g + u]·16^u`, and
 coefficient `m`'s nibble bits `b0..b3` (bits `4m..4m+3` of the PRF output) give `CBD_2 = b0 + b1 − b2 − b3`.
 
@@ -92,8 +96,6 @@ T_cpoly (`cpoly.rs`):
 
 | ID | Constraint |
 |---|---|
-| `CP-SR` | `sq_j = s_j²`, `sq_j·(sq_j − 1)·(sq_j − 4) = 0` |
-| `CP-ER` | the same for `e_i` |
 | `CP-Q1` | key quotient bits Boolean |
 | `CP-KEY` | accumulators of `Σ_j A_ij·s_j + e_i − q·Q1_i − t_i` |
 | `CP-BIT` | `b` (bit of `m'`) Boolean |
@@ -102,9 +104,9 @@ T_cpoly (`cpoly.rs`):
 | `CP-DEC` | accumulators of `v' − Σ_j u'_j·s_j − 1665·b − y − q·Q2` |
 | `CP-M` | `MW = b` on row 0; `MW' = (1 − mstart')·2·MW + b'` |
 | `CP-MSEND` | send `(0x10 + m/16, MW)` on `cpl` on the last row of each limb |
-| `CP-CBD` | CBD nibble bits Boolean |
-| `CP-PW` | `PW_N = nibble_N` on row 0; `PW_N' = (1 − gstart')·16·PW_N + nibble_N'` |
-| `CP-PRF` | receive `(0x100 + 64N + m/4, PW_N)` on `cpl` on the last row of each limb |
+| `CP-CBD` | CBD nibble bits of all 13 slots Boolean (`s`, `e`, `r`, `e1`, `e2` are their CBD) |
+| `CP-PW` | `PW_n = nibble_n` on row 0; `PW_n' = (1 − gstart')·16·PW_n + nibble_n'` |
+| `CP-PRF` | receive `(0x100 + 64n + m/4, PW_n)` on `cpl` on the last row of each limb |
 | `CP-UR` | `u_i` value and slack bits Boolean; `slack = 3328 − val` |
 | `CP-QU` | `u_i` quotient bits Boolean |
 | `CP-ENCU` | accumulators of `Σ_j A_ji·r_j + e1_i − u_i − q·Qu_i` |
@@ -122,13 +124,14 @@ T_hash (`hash.rs`):
 | ID | Constraint |
 |---|---|
 | `CG-RECV` | receive the 50 lane tuples of the row's permutation on `keccak`, capacity input 0 |
-| `CG-BLK` | constant limbs and paddings per row kind; PRF limb 16 `= N + 0x1F00` |
+| `CG-BLK` | constant limbs and paddings per row kind (KeyGen G limb 16 `= 0x0603`: `k = 3`, then `0x06`); PRF limb 16 `= N + 0x1F00` |
+| `CG-RHO` | KeyGen G row: output limbs 0..15 `= ρ` of `ek` |
 | `CG-HEK` | G row: limbs 16..31 `= H(ek)` |
 | `CG-CTX` | stream row: limb 1 `= 0x04 + 256·i`, limbs 18..33 `= ctx` |
 | `CG-M` | G row receives `m'` limbs 0..15 |
 | `CG-K` | G row sends output limbs 0..15 (`K'`); the stream row receives them as limbs 2..17 |
-| `CG-R` | G row sends output limbs 16..31 (`r'`) with count 7; each PRF row receives them as limbs 0..15 |
-| `CG-PRF` | each PRF row sends output limbs 0..63 |
+| `CG-SEED` | KeyGen G sends output limbs 16..31 (`σ`) with count 6, Decaps' G (`r'`) with count 7; each PRF row receives its seed as limbs 0..15 |
+| `CG-PRF` | each PRF row sends output limbs 0..63 under its slot's tag |
 | `CG-EQH` | `eqH`, `pick_j` Boolean; stream row: `eqH·(X_j − h_j) = 0`, `Σ pick_j = 1 − eqH`; `pick_j·((X_j − h_j)·inv_j − 1) = 0`, picks only on the stream row; send `(0x01, eqH)` |
 
 T_keccak keeps `KEC-AIR` and `KEC-SEND` (circuit STATEMENT.md §KECCAK) and every table `BLIND-RING`.
@@ -136,10 +139,15 @@ Every constraint has degree ≤ 3.
 
 ## Soundness
 
-- Ranges. `x² ∈ {0, 1, 4}` has exactly the roots `0, ±1, ±2` in `F_p`, so `CP-SR`/`CP-ER` are the exact
-  two-sided `[−2, 2]` check on all 1536 coefficients. Values in `[0, q)` have value and slack bits; the
-  quotients are 12-bit with offset 2048, honest `|Q| ≤ 1538`. Without a quotient range the identities
-  hold mod `p` for any `s`, `m'` or `c'`: `CP-Q1`'s kill test proves a complaint with `s = e = 0`.
+- Key. `s`, `e` are `b0 + b1 − b2 − b3` of Boolean bits (`CP-CBD`) whose 16-bit limbs are the outputs
+  of `PRF(σ, 0..5)`, `σ` the second half of `G(d || 3)` whose first half is `ek`'s `ρ` (`CG-RHO`). So they
+  are exactly KeyGen's for some `d`, in `[−2, 2]` by construction (no separate range check), and a
+  second `d` with the same `ρ` but another `σ` is a 256-bit partial collision of SHA3-512. `CP-KEY` then
+  binds `ek`'s `t` to them: without it a warden could publish a `t` it did not derive and decrypt
+  otherwise than the voters encrypt.
+- Ranges. Values in `[0, q)` have value and slack bits; the quotients are 12-bit with offset 2048,
+  honest `|Q| ≤ 1538`. Without a quotient range the identities hold mod `p` for any `t`, `m'` or `c'`:
+  `CP-Q1`'s kill test proves a complaint under a `t` the warden's `d` does not give.
 - Exact identities. With the ranges, every coefficient of each identity is an integer below
   `3·256·3328·2 + 3329·2048 + 6000 < 2^25 ≪ p/2`, so `P(w_k) = 0` at the 256 distinct roots gives
   `P = 0` over the integers (`identities_stay_below_half_p`).
@@ -156,22 +164,20 @@ Every constraint has degree ≤ 3.
 - Binding to the key. For hash-derived `A`, a second small `(s', e')` with `t = A·s' + e'` needs a nonzero
   `(Δs, Δe) ∈ [−4, 4]^1536` with `A·Δs = Δe`: about 2^4869 candidates against 2^8985 images, so none exists
   except with negligible probability over `ρ` (audit, statistical, ExpandA as a random oracle). So `m'`
-  is the decryption under the warden's real `s`.
+  is the decryption under the warden's real `s`, which is KeyGen's: the decryption failure bound of an
+  honest key, 2^-164.8, holds for every warden (audit L1, closed).
 - Hashes. Each T_hash row is bound to T_keccak's permutation `p` by unique tags and fixed capacity zero;
-  its rate limbs are constants, AIR constants (`H(ek)`, `i`, ctx, `h`) or bus values from a unique sender.
+  its rate limbs are constants, AIR constants (`H(ek)`, `i`, ctx, `h`), bus values from a unique sender,
+  or `d`, which is free and pinned by `ρ`.
 - Statement binding. T_cpoly's public values are the BLAKE3 statement digest of `(ek, ct, i, ctx, h)`,
   absorbed before any challenge (as the ballot proof's package digest). `ct`'s compressed coefficients
-  are preprocessed, in the commitment the verifier recomputes; `A`, `t`, `u'`, `v'`, `H(ek)`, `i`, ctx and
-  `h` are AIR constants the verifier derives from the public inputs, covered by the digest. A proof for
+  are preprocessed, in the commitment the verifier recomputes; `A`, `t`, `u'`, `v'`, `ρ`, `H(ek)`, `i`, ctx
+  and `h` are AIR constants the verifier derives from the public inputs, covered by the digest. A proof for
   one statement does not verify for another (`wrong_h_is_a_valid_complaint`).
-- Bits. 101.49 conjectured at P16 (binding: batch combination) and 100.33 at P8 (query phase), with batch
-  PoW 0 on both; proven list-decoding 59.9 (P16) and 50.9 (P8). A forged complaint censors one ballot,
-  so the README relies on the conjectured figure, as the ballot proof does (audit L5).
-- L1 (not closed). The relation accepts any key with `s, e ∈ [−2, 2]`, not only CBD keys. For a key with
-  every coefficient at ±2 the decryption failure rate is about 2^-42 per ciphertext, so a malicious warden
-  could exclude a random honest ballot with probability about `n·2^-42` (not targetable). Proving KeyGen
-  from `d` (G and six PRF calls) would restore 2^-164.8, at seven more permutations, which doubles
-  T_keccak to 512 rows.
+- Bits. 100.47 conjectured at P16 (binding: batch combination) and 100.33 at P8 (query phase), with batch
+  PoW 0 on both (the fewest that keep 100; one bit of PoW adds about one at P16); proven list-decoding
+  60.0 (P16) and 51.0 (P8). A forged complaint censors one ballot, so the README relies on the
+  conjectured figure, as the ballot proof does (audit L5).
 
 ## Zero knowledge
 
@@ -184,7 +190,7 @@ proof must be zero knowledge on its own:
   at `ζ`, `g·ζ` (trace) and at the `NUM_QUERIES` FRI query points of the extended domain (22 at P16, 34 at
   P8), all outside the trace domain. Each randomized polynomial has at least `height` random
   coefficients, and every table is at least `2·(queries + 2·openings)` rows tall (76 at P8; 128, 256
-  and 256 here), the budget circuit `config.rs` sets as `MIN_TABLE_HEIGHT` for the ballot proof, so the
+  and 512 here), the budget circuit `config.rs` sets as `MIN_TABLE_HEIGHT` for the ballot proof, so the
   opened values are statistically independent of the witness. Quotient chunks are randomized as in
   eprint 2024/1037 §4.2.
   Merkle leaves carry 128-bit salts (`MerkleTreeHidingMmcs`), so unopened leaves reveal nothing either.
@@ -197,11 +203,15 @@ proof must be zero knowledge on its own:
   `BLAKE3("stark-hedge", os32 || mix || domain)` with fresh OS bytes per proof attempt and
   `mix = BLAKE3("complaint-hedge", seed || digest)`: a broken OS RNG alone cannot repeat salts across two
   statements, and public data alone never determines them.
-- Shape and timing. Heights are fixed (256, 128, 256), all nine permutations and both flag branches are
-  always computed, and the proving work does not depend on `eqC`, `eqH`, `m'` or `s`. Witness code that
-  handles `s` is branch-free where it can be: schoolbook products skip zero coefficients of the public
-  operand only, centering and inverses (`x^(p−2)`) do not branch. Remaining data-dependent choices: the
-  index of the first differing coefficient or limb, and ml-kem's own decapsulation in the refusal check.
+- Shape and timing. Heights are fixed (256, 128, 512), all sixteen permutations and both flag branches
+  are always computed, and the proving work does not depend on `d`, `eqC`, `eqH`, `m'` or `s`. The
+  witness code that touches secrets does not branch on them: schoolbook products skip zero coefficients
+  of the public operand only; reductions use `modq` (`rem_euclid` has a sign branch); inverses are one
+  fixed exponentiation `x^(p−2)`; the first differing coefficient or limb comes from `first_set`, a
+  `subtle` scan of every flag with no early exit; the range check folds without short-circuit. The
+  refusal check runs the crate's own Decaps (both keys computed, `subtle` comparison and select,
+  cross-checked against ml-kem), not ml-kem's, and its only branch is on the public outcome. Out of scope:
+  Plonky3's field arithmetic and prover, which are not written to be constant time.
 - Hygiene. Proving runs on the warden; the witness, values and traces are zeroized after proving, except
   the copy upstream `generate_trace_rows` takes (circuit `fill_keccak` documents it).
 
@@ -221,10 +231,13 @@ ciphertext cost the same.
 
 | Profile | Threads | Prove | Verify | Proof | Peak RSS | Conjectured bits |
 |---|---|---|---|---|---|---|
-| P16 | 1 | 0.590 s | 0.023 s | 1 234 255 B | 0.38 GB | 101.49 |
-| P16 | 32 | 0.129 s | 0.022 s | 1 236 400 B | 0.41 GB | 101.49 |
-| P8 | 1 | 0.375 s | 0.024 s | 1 787 580 B | 0.21 GB | 100.33 |
-| P8 | 32 | 0.100 s | 0.024 s | 1 789 308 B | 0.24 GB | 100.33 |
+| P16 | 1 | 0.920 s | 0.026 s | 1 249 982 B | 0.57 GB | 100.47 |
+| P16 | 32 | 0.199 s | 0.025 s | 1 248 414 B | 0.61 GB | 100.47 |
+| P8 | 1 | 0.594 s | 0.027 s | 1 816 943 B | 0.32 GB | 100.33 |
+| P8 | 32 | 0.136 s | 0.025 s | 1 818 095 B | 0.35 GB | 100.33 |
+
+Proving KeyGen (seven permutations, T_keccak from 256 to 512 rows, six more CBD slots) cost about
+0.33 s of the 0.92 s at P16 on one thread, and 15 KB of proof.
 
 ## Tests
 
@@ -232,7 +245,8 @@ ciphertext cost the same.
 constraints in the prover, which panics first.
 
 - ml-kem differentials: compress and decompress against the rational FIPS roundings for every residue
-  (ties of Decompress included); NTT round trip and FIPS zetas; KeyGen from `d` re-encodes ml-kem's `ek`;
+  (ties of Decompress included); NTT round trip and FIPS zetas; KeyGen from `d` re-encodes ml-kem's `ek`,
+  natively and from the circuit's KeyGen rows and CBD slots (`keygen_rows_match_ml_kem`);
   native encrypt, decrypt and `G` against ml-kem's deterministic encapsulation; native Decaps against
   ml-kem's on the audit L3 ciphertexts (valid, a bit flipped in `c1` and in `c2`, all zero, all `0xFF`,
   Decompress ties 512 and 8, valid for another key, random); in the circuit, the trace's `eqC` and the
@@ -245,13 +259,14 @@ constraints in the prover, which panics first.
 - A negative test per group, each with a kill test showing the cheat verifies once that group is off;
   a bus group is killed with its counterpart across the bus (`CG-M` with `CP-MSEND`, `CG-PRF` with
   `CP-PRF`, `CG-EQH` with `CP-EQH`). `CG-RECV` has a negative test only, as T_keccak's sends stay on.
+  KeyGen: a wrong `d` (`CG-RHO`), an `ek` whose `t` another `d` gives (`CP-KEY`, and `CP-Q1` with free
+  quotients), a key outside CBD by a re-encoded nibble (`CP-CBD`), another warden's `d`.
   `kill_switches_cover_the_readme` checks the constraint tables against the code and the kill calls.
 
 ## Limitations
 
-- One complaint per proof. Batching a warden's complaints would share the key identity: one key table
-  with `s`, `e` and `CP-KEY`, and per complaint a T_cpoly without it, linked to `s` by a bus, plus nine
-  permutations each. Not done.
-- L1 above: proving KeyGen from `d` is the fix if the 2^-42 bound for malicious keys is not acceptable.
+- One complaint per proof. Batching a warden's complaints would share KeyGen and the key identity (seven
+  permutations, `CP-KEY`) and add per complaint a T_cpoly part linked to `s` by a bus and nine
+  permutations. Not done.
 - The wardens integration (Ready messages, freeze rule, gossip) is out of scope; `ek` and the package
   are inputs the caller must take from the signed key set and the log (audit M4).

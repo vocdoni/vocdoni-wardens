@@ -5,6 +5,7 @@
 
 use sha3::{Digest, Sha3_256, Sha3_512};
 use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
+use subtle::{ConditionallySelectable, ConstantTimeEq};
 use wardens_crypto::{CT_LEN, EK_LEN, EncapsKey, KemSeed, SharedKey, warden_stream};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -21,6 +22,10 @@ pub const C1_LEN: usize = K * 32 * DU as usize;
 pub const PRF_LEN: usize = 64 * ETA as usize;
 /// PRF calls of K-PKE.Encrypt: `r` (N = 0..2), `e1` (3..5), `e2` (6).
 pub const PRF_CALLS: usize = 2 * K + 1;
+/// PRF calls of K-PKE.KeyGen: `s` (N = 0..2), `e` (3..5).
+pub const KEY_PRFS: usize = 2 * K;
+/// CBD noise slots of the statement: Encrypt's seven, then KeyGen's six.
+pub const SLOTS: usize = PRF_CALLS + KEY_PRFS;
 const _: () = assert!(C1_LEN + 32 * DV as usize == CT_LEN && 32 + K * POLY12 == EK_LEN);
 
 pub type Poly = [i64; N];
@@ -33,8 +38,6 @@ pub enum NativeError {
     Ct,
     #[error("the seed's encapsulation key is not the given one")]
     KeyMismatch,
-    #[error("the decapsulation key does not have small s and e for this encapsulation key")]
-    NotSmall,
 }
 
 /// `Compress_d(x) = round(2^d·x / q) mod 2^d` for `x ∈ [0, q)`; ties cannot occur as `q` is odd.
@@ -45,6 +48,12 @@ pub fn compress(d: u32, x: i64) -> i64 {
 /// `Decompress_d(y) = round(q·y / 2^d)`.
 pub fn decompress(d: u32, y: i64) -> i64 {
     (Q * y + (1 << (d - 1))) >> d
+}
+
+/// `x mod q` in `[0, q)` without a branch on the sign of `x` (`rem_euclid` has one).
+pub fn modq(x: i64) -> i64 {
+    let r = x % Q;
+    r + (Q & (r >> 63))
 }
 
 /// ByteDecode_d of `32·d` bytes, without the reduction mod `q` (callers check `d = 12` values).
@@ -87,7 +96,7 @@ pub fn ntt(f: &mut Poly) {
             i += 1;
             for j in start..start + len {
                 let t = z * f[j + len] % Q;
-                f[j + len] = (f[j] - t).rem_euclid(Q);
+                f[j + len] = modq(f[j] - t);
                 f[j] = (f[j] + t) % Q;
             }
         }
@@ -105,7 +114,7 @@ pub fn intt(f: &mut Poly) {
             for j in start..start + len {
                 let t = f[j];
                 f[j] = (t + f[j + len]) % Q;
-                f[j + len] = (z * (f[j + len] - t)).rem_euclid(Q);
+                f[j + len] = modq(z * (f[j + len] - t));
             }
         }
         len *= 2;
@@ -188,8 +197,7 @@ pub fn g(m: &[u8; 32], h_ek: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     (k, r)
 }
 
-/// `J(z || c) = SHAKE256(z || c, 32)`, the implicit-rejection key (tests only: not in the relation).
-#[cfg(test)]
+/// `J(z || c) = SHAKE256(z || c, 32)`, the implicit-rejection key (not in the relation).
 pub fn j(z: &[u8; 32], ct: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     shake256(&[z, ct], &mut out);
@@ -283,9 +291,11 @@ impl core::fmt::Debug for Ciphertext {
     }
 }
 
-/// The warden's `s` and `e`, centered in `[−η, η]` for an honest key.
+/// The warden's KeyGen seed `d`, its rejection secret `z` and the `s`, `e` that `d` gives.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SecretKey {
+    pub d: [u8; 32],
+    pub z: [u8; 32],
     pub s: Box<[Poly; K]>,
     pub e: Box<[Poly; K]>,
 }
@@ -294,12 +304,6 @@ impl core::fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("SecretKey(<redacted>)")
     }
-}
-
-/// `x mod q` in `(−q/2, q/2]`, without a branch on `x`.
-fn centered(x: i64) -> i64 {
-    let r = x.rem_euclid(Q);
-    r - Q * i64::from(r > Q / 2)
 }
 
 /// `ByteEncode_12(NTT(A·s + e mod q)) || ρ`, the encapsulation key of `(s, e)` under `ρ`.
@@ -311,7 +315,7 @@ pub fn ek_from(rho: &[u8; 32], a: &[[Poly; K]; K], s: &[Poly; K], e: &[Poly; K])
             mul_add(&mut t, aij, sj);
         }
         for c in t.iter_mut() {
-            *c = c.rem_euclid(Q);
+            *c = modq(*c);
         }
         ntt(&mut t);
         byte_encode(12, &t, &mut ek[i * POLY12..(i + 1) * POLY12]);
@@ -320,46 +324,45 @@ pub fn ek_from(rho: &[u8; 32], a: &[[Poly; K]; K], s: &[Poly; K], e: &[Poly; K])
     ek
 }
 
+/// `(ρ, σ) = G(d || k)` (FIPS 203 Algorithm 13, line 1).
+pub fn g_keygen(d: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let out = Sha3_512::new()
+        .chain_update(d)
+        .chain_update([K as u8])
+        .finalize();
+    let (mut rho, mut sigma) = ([0u8; 32], [0u8; 32]);
+    rho.copy_from_slice(&out[..32]);
+    sigma.copy_from_slice(&out[32..]);
+    (rho, sigma)
+}
+
 impl SecretKey {
-    /// K-PKE.KeyGen from `d = seed[0..32]` (FIPS 203 Algorithm 13, ml-kem's `(d, z)` split):
-    /// `(ρ, σ) = G(d || 3)`, `s = CBD(PRF(σ, 0..2))`, `e = CBD(PRF(σ, 3..5))`. Refuses a seed
-    /// whose re-encoded key is not `pk`, so `s` and `e` are exactly ml-kem's.
-    pub fn from_seed(seed: &KemSeed, pk: &PublicKey) -> Result<Self, NativeError> {
-        let d = Sha3_512::new()
-            .chain_update(&seed.as_bytes()[..32])
-            .chain_update([K as u8])
-            .finalize();
-        let mut sigma = Zeroizing::new([0u8; 32]);
-        sigma.copy_from_slice(&d[32..]);
+    /// K-PKE.KeyGen from `d` (FIPS 203 Algorithm 13): `s = CBD(PRF(σ, 0..2))`,
+    /// `e = CBD(PRF(σ, 3..5))`. Not checked against any key.
+    pub fn from_d(d: &[u8; 32], z: &[u8; 32]) -> (Self, [u8; 32]) {
+        let (rho, sigma) = g_keygen(d);
+        let sigma = Zeroizing::new(sigma);
         let sk = Self {
+            d: *d,
+            z: *z,
             s: Box::new(core::array::from_fn(|n| cbd2(&prf(&sigma, n as u8)))),
             e: Box::new(core::array::from_fn(|n| cbd2(&prf(&sigma, (K + n) as u8)))),
         };
-        if d[..32] != pk.rho || ek_from(&pk.rho, &pk.a, &sk.s, &sk.e) != pk.ek {
+        (sk, rho)
+    }
+
+    /// From the warden's seed, split `(d, z)` as ml-kem's `from_seed`; refuses a seed whose
+    /// re-encoded key is not `pk`, so `s` and `e` are exactly ml-kem's.
+    pub fn from_seed(seed: &KemSeed, pk: &PublicKey) -> Result<Self, NativeError> {
+        let mut d = Zeroizing::new([0u8; 32]);
+        let mut z = Zeroizing::new([0u8; 32]);
+        d.copy_from_slice(&seed.as_bytes()[..32]);
+        z.copy_from_slice(&seed.as_bytes()[32..]);
+        let (sk, rho) = Self::from_d(&d, &z);
+        if rho != pk.rho || ek_from(&pk.rho, &pk.a, &sk.s, &sk.e) != pk.ek {
             return Err(NativeError::KeyMismatch);
         }
         Ok(sk)
-    }
-
-    /// `e = t − A·s` for a given `s` (tests build keys this way); refuses unless both are small.
-    pub fn with_s(s: Box<[Poly; K]>, pk: &PublicKey) -> Result<Self, NativeError> {
-        let mut e = Box::new(*pk.t);
-        for (i, ei) in e.iter_mut().enumerate() {
-            let mut a_s = Zeroizing::new([0i64; N]);
-            for (aij, sj) in pk.a[i].iter().zip(s.iter()) {
-                mul_add(&mut a_s, aij, sj);
-            }
-            for (c, x) in ei.iter_mut().zip(a_s.iter()) {
-                *c = centered(*c - x);
-            }
-        }
-        let sk = Self { s, e };
-        let small = |p: &[Poly; K]| p.iter().flatten().all(|c| c.abs() <= ETA);
-        if small(&sk.s) && small(&sk.e) {
-            Ok(sk)
-        } else {
-            Err(NativeError::NotSmall)
-        }
     }
 }
 
@@ -375,7 +378,7 @@ pub fn decrypt_w(sk: &SecretKey, ct: &Ciphertext) -> Poly {
 /// K-PKE.Decrypt (FIPS 203 Algorithm 15): `ByteEncode_1(Compress_1(v' − sᵀ·u'))`.
 pub fn decrypt(sk: &SecretKey, ct: &Ciphertext) -> [u8; 32] {
     let w = Zeroizing::new(decrypt_w(sk, ct));
-    let bits = Zeroizing::new(w.map(|x| compress(1, x.rem_euclid(Q))));
+    let bits = Zeroizing::new(w.map(|x| compress(1, modq(x))));
     let mut m = [0u8; 32];
     byte_encode(1, &bits, &mut m);
     m
@@ -395,7 +398,7 @@ pub fn encrypt_uv(pk: &PublicKey, m: &[u8; 32], r: &[u8; 32]) -> (Box<[Poly; K]>
             mul_add(ui, &pk.a[j][i], &noise[j]);
         }
         for (c, e) in ui.iter_mut().zip(&noise[K + i]) {
-            *c = (*c + e).rem_euclid(Q);
+            *c = modq(*c + e);
         }
     }
     let mu = byte_decode(1, m);
@@ -404,7 +407,7 @@ pub fn encrypt_uv(pk: &PublicKey, m: &[u8; 32], r: &[u8; 32]) -> (Box<[Poly; K]>
         mul_add(&mut v, tj, rj);
     }
     for ((c, e), b) in v.iter_mut().zip(&noise[2 * K]).zip(&mu) {
-        *c = (*c + e + HALF_Q * b).rem_euclid(Q);
+        *c = modq(*c + e + HALF_Q * b);
     }
     (u, v)
 }
@@ -422,17 +425,15 @@ pub fn encrypt(pk: &PublicKey, m: &[u8; 32], r: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-/// ML-KEM.Decaps_internal (FIPS 203 Algorithm 18) with the rejection secret `z = seed[32..64]`.
-#[cfg(test)]
-pub fn decaps(pk: &PublicKey, sk: &SecretKey, z: &[u8; 32], ct: &Ciphertext) -> [u8; 32] {
+/// ML-KEM.Decaps_internal (FIPS 203 Algorithm 18). Both keys are always computed and the
+/// choice is a constant-time select on the constant-time comparison of `c'` with `ct`.
+pub fn decaps(pk: &PublicKey, sk: &SecretKey, ct: &Ciphertext) -> [u8; 32] {
     let m = Zeroizing::new(decrypt(sk, ct));
     let (kp, r) = g(&m, &pk.h_ek);
     let (kp, r) = (Zeroizing::new(kp), Zeroizing::new(r));
-    if encrypt(pk, &m, &r) == ct.bytes {
-        *kp
-    } else {
-        j(z, &ct.bytes)
-    }
+    let kbar = Zeroizing::new(j(&sk.z, &ct.bytes));
+    let same = encrypt(pk, &m, &r).as_slice().ct_eq(ct.bytes.as_slice());
+    core::array::from_fn(|i| u8::conditional_select(&kbar[i], &kp[i], same))
 }
 
 /// `X[0..32]` of the wardens stream `SHAKE256(76 02 04 i || key || ctx)`: what `h_i` must equal.
@@ -467,10 +468,6 @@ pub(crate) mod tests {
         let mut k = [0u8; 32];
         k.copy_from_slice(key.as_slice());
         (ct.to_vec(), k)
-    }
-
-    fn z_of(seed: &KemSeed) -> [u8; 32] {
-        seed.as_bytes()[32..].try_into().unwrap()
     }
 
     /// The exact integer formula is `round(2^d·x / q) mod 2^d` with rationals, for every residue.
@@ -511,8 +508,9 @@ pub(crate) mod tests {
         assert_eq!(f, g);
     }
 
-    /// KeyGen from `d` re-encodes ml-kem's key byte for byte, so `s`, `e`, ExpandA, the NTT and
-    /// ByteEncode_12 agree with ml-kem; `with_s` recovers the same `e` from `t − A·s`.
+    /// KeyGen from `d = seed[0..32]` re-encodes ml-kem's key byte for byte, so `s`, `e`, ExpandA,
+    /// the NTT and ByteEncode_12 agree with ml-kem, and `z = seed[32..64]` is ml-kem's (pinned
+    /// by the invalid-ciphertext Decaps differential).
     #[test]
     fn seed_gives_ml_kem_s_and_e() {
         let (seed, pk) = keypair(3);
@@ -524,16 +522,12 @@ pub(crate) mod tests {
                 .flatten()
                 .all(|c| c.abs() <= ETA)
         );
-        let again = SecretKey::with_s(sk.s.clone(), &pk).unwrap();
-        assert_eq!(again.e, sk.e);
+        assert_eq!(&sk.d[..], &seed.as_bytes()[..32]);
+        assert_eq!(g_keygen(&sk.d).0, pk.rho);
         let (_, other) = keypair(4);
         assert_eq!(
             SecretKey::from_seed(&seed, &other).err(),
             Some(NativeError::KeyMismatch)
-        );
-        assert_eq!(
-            SecretKey::with_s(sk.s.clone(), &other).err(),
-            Some(NativeError::NotSmall)
         );
         let mut bad = pk.ek.clone();
         bad[..2].copy_from_slice(&[0xFF, 0xFF]);
@@ -542,6 +536,13 @@ pub(crate) mod tests {
             Ciphertext::from_bytes(&[0; CT_LEN - 1]).err(),
             Some(NativeError::Ct)
         );
+    }
+
+    #[test]
+    fn modq_matches_rem_euclid() {
+        for x in [-(1i64 << 40), -3330, -3329, -1, 0, 1, 3328, 3329, 1 << 40] {
+            assert_eq!(modq(x), x.rem_euclid(Q), "{x}");
+        }
     }
 
     /// Native encrypt, decrypt and `G` against ml-kem's deterministic encapsulation.
@@ -607,11 +608,7 @@ pub(crate) mod tests {
         for (what, ct) in l3_ciphertexts(&pk, &other) {
             let want = dk.decapsulate(&ct.as_slice().try_into().unwrap());
             let c = Ciphertext::from_bytes(&ct).unwrap();
-            assert_eq!(
-                &decaps(&pk, &sk, &z_of(&seed), &c)[..],
-                want.as_slice(),
-                "{what}"
-            );
+            assert_eq!(&decaps(&pk, &sk, &c)[..], want.as_slice(), "{what}");
             let m = decrypt(&sk, &c);
             let (kp, r) = g(&m, &pk.h_ek);
             let valid = encrypt(&pk, &m, &r) == ct;
