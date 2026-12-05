@@ -124,15 +124,87 @@ credentials (which collects the voter IDs), fix the census from those IDs, regis
 with the hub's `StarkValidator`, then create the election. A credential issued after the census
 was fixed is still valid, but the hub refuses that voter as not in the census.
 
-### Trust model: only the hub verifies proofs
+### Trust model: who verifies proofs
 
 The hub runs `circuit::validator::StarkValidator` as its `BallotValidator`. It admits a package
-only with a valid proof. Wardens do not verify proofs; they trust the hub, as in vocdoni-wardens
-today. A malicious hub could skip the check, or change a ballot's `e_i` after checking it: the
-wardens would open shifted shares and the tally would move. The paper's model, where every warden
-verifies every counted ballot, is a follow-up. The voter SDK (`circuit::voter::build_ballot`)
+only with a valid proof. In a plain election the wardens do not verify proofs; they trust the
+hub, as in vocdoni-wardens today. A malicious hub could skip the check, or change a ballot's `e_i`
+after checking it: the wardens would open shifted shares and the tally would move. A verified
+election removes that trust: every warden checks every proof too, and the tally is proven (see
+[Verified tally (PoC)](#verified-tally-poc)). The voter SDK (`circuit::voter::build_ballot`)
 verifies its own proof before it returns the envelope, because one bad envelope makes the hub
 reject its whole batch.
+
+## Verified tally (PoC)
+
+A voter can check that its ballot was counted without trusting the hub. The election's params
+carry `FLAG_VERIFIED` (vocdoni-wardens README, "Verified mode" and "Verified tally"), and the
+policy is registered with that flag, so it is part of the circuit's params digest. Then:
+
+- The hub and every warden run their own `StarkValidator`. A warden acks custody of a batch only
+  after every ballot proof in it verifies against the package it stores.
+- After the close, all ν wardens sign one freeze over the counted set: each voter's last package,
+  minus the exclusion set. A warden publishes its partial sum only with the tally proof of
+  `crates/tally-poc`, which shows, with the keys `K_v` private, that the sum is
+  `Σ_v (e_v − mask_v)` over exactly those packages. `tally_poc::wardens` plugs that proof into
+  the wardens `TallyProver` and `TallyVerifier` traits (`eid` and `L = num_fields` from the
+  params). The hub drops a partial whose proof fails, and the tally comes from the others.
+- The voter runs `wardens_sdk::verify_ballot_counted` with its receipt (the package digest), the
+  params it voted under and the trusted warden keys, on data from the hub or any mirror.
+
+```mermaid
+flowchart LR
+    V[Voter] -->|package + ballot STARK| H[Hub]
+    H -->|custody offer + proofs| W[Wardens x ν]
+    W -->|STARK ok: custody acks| H
+    H -->|freeze request| W
+    W -->|ν freeze acks| H
+    W -->|partial sum + tally proof| H
+    H -->|log, freeze cert, packages, proofs| V
+    V -->|verify_ballot_counted| R[Counted / NotCounted / NotFound]
+```
+
+`Counted` establishes that the receipt's package is in the log under the freeze certificate of
+all ν wardens, that it is its voter's last package and not excluded, and that every published
+partial sum is proven over counted entries the voter rebuilt from the logged packages. So the
+published tally contains the ballot's shares exactly as its ballot STARK bound them, and every
+counted ballot passed the STARK at each warden that acked it. Anyone can also fetch every logged
+package with its proof (`GET /batches/{n}`) and verify it, as the e2e test does.
+
+What stays trusted:
+
+- Liveness. The hub can stall or drop a ballot before custody (the voter then has no custody
+  certificate and resubmits). The freeze needs all ν wardens, so one warden down fails the
+  election.
+- Eligibility. The CSP decides who gets a credential, and so who may vote and with what weight.
+- Exclusions. ν − θ + 1 colluding wardens can report an honest package as unopenable and exclude
+  it. The voter sees `NotCounted(Excluded)` but cannot prove the wardens lied.
+- Privacy. Fewer than θ wardens learn nothing about a vote; θ colluding wardens can open any
+  ballot. The tally proofs are zero knowledge and reveal no share, key or subtotal.
+
+Tally proof cost (`crates/tally-poc/README.md`, one 680-ballot chunk, the protocol's unit):
+
+| Profile | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS |
+|---|---|---|---|---|
+| P16 | 21.45 s / 4.03 s | 77 ms | 0.76 MB | 11.9 GB |
+| P8 | 12.82 s / 2.43 s | 49 ms | 1.09 MB | 6.1 GB |
+
+Cost is linear in the counted ballots: a million per warden is 1,471 chunks, about 8.8 CPU-hours
+and 1.12 GB of proof at P16 (5.2 hours and 1.60 GB at P8), and each warden proves its own sum.
+A verifier pays the verify column once per chunk and warden.
+
+The test is `crates/e2e/tests/verified.rs`: ν = 5, θ = 3, 12 weighted voters in three batches
+with two revotes, every warden with its own `StarkValidator` and the real prover. It checks the
+unanimous freeze, five proven sums, `verify_verified_election`, `Counted` for every voter's last
+receipt, `NotCounted(Superseded)` for the two overwritten ones and `NotFound` for a random digest,
+and audits every ballot proof. Two more runs show a warden that signs its sum plus one with the
+proof of its true sum, and one that replays another warden's proof, rejected by the hub with the
+tally still verified; and a hub that alters `e` in a custody offer getting no custody
+(`InsufficientCustody`). The three take about 18 s together.
+
+PoC limits: an election with no counted ballot cannot finish verified (the tally proof needs at
+least one entry), lanes are at most six, as for the ballot proof, and the wardens crates come from
+the unpushed checkout named under [Architecture](#architecture).
 
 ## Architecture
 
@@ -141,7 +213,8 @@ reject its whole batch.
 | `crates/ballot` | No Plonky3. Ballot modes and their native check, policy and its digest, packing and the tally decoder, public-value layout, witness encoding, and the native references: `shake_ref` (the per-warden SHAKE256 stream permutation that gives `h_i` and the masks), `keccak_ref`, `mldsa_ref` (ML-DSA-65 verification that records the witness), `rq_ref` and `cspvk` (the constants derived from the CSP key). |
 | `crates/circuit` | The tables, the statement, the prover and verifier (`ElectionCircuit`), the proof wire format, the hub's `StarkValidator` and the voter's `build_ballot`. `STATEMENT.md` documents the AIR. |
 | `crates/wasm` | The wasm-bindgen entry `prove(policy, package, witness, credential)`, its timed variant, and the timing harness (`run.mjs`, examples `fixture`, `native`, `verify`). |
-| `crates/e2e` | The end-to-end test: CSP issuance, a real hub and five warden nodes in one process, the tally. |
+| `crates/tally-poc` | The warden tally proof: one chunk proves that warden `i`'s shares of `n` counted ballots move a committed subtotal forward, chained into one proof per warden; `tally_poc::wardens` implements the wardens `TallyProver` and `TallyVerifier` with it. `README.md` has the statement and the numbers. |
+| `crates/e2e` | The end-to-end tests: CSP issuance, a real hub and five warden nodes in one process, the tally (`full.rs`) and the verified tally with voter receipts (`verified.rs`). |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 
 The vocdoni-wardens crates come in as git dependencies pinned to
@@ -318,7 +391,8 @@ it prints the WASM memory. `FRI_PROFILE=p8` builds everything with the `fri-p8` 
   so such policies are refused.
 - Open census. Voters must get credentials before the election is created. An open census,
   where CSP voters are not known in advance and the STARK alone admits them, is not built.
-- Every-warden verification. Only the hub verifies proofs (see the trust model above).
+- Every-warden verification. Only verified elections have the wardens check proofs (see
+  [Verified tally (PoC)](#verified-tally-poc)); in a plain election only the hub does.
 - Browser page. The WASM prover runs and is timed in Node (V8). There is no browser page or
   web worker wrapper yet, and the package itself is still built natively; building it in WASM is
   a follow-up.
@@ -332,4 +406,5 @@ it prints the WASM memory. `FRI_PROFILE=p8` builds everything with the `fri-p8` 
 - Hub binary. The stock `wardens-hub` binary runs `NoProofValidator`. A hub for a STARK election
   must be built as a program that sets `HubConfig.validator` to a `StarkValidator` and registers
   each election's policy before the election is created and after every restart; there is no
-  command-line or admin path for this yet.
+  command-line or admin path for this yet. The stock `warden` binary has the same gap for
+  verified elections: `WardenConfig.validator` and `WardenConfig.tally_prover` are set in code.
