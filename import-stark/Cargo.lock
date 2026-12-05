@@ -380,6 +380,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
+name = "complaint"
+version = "0.1.0"
+dependencies = [
+ "ballot",
+ "circuit",
+ "ml-kem",
+ "p3-air",
+ "p3-batch-stark",
+ "p3-field",
+ "p3-keccak-air",
+ "p3-lookup",
+ "p3-matrix",
+ "p3-maybe-rayon",
+ "postcard",
+ "rand 0.10.4",
+ "rayon",
+ "sha3 0.12.0",
+ "shake",
+ "thiserror",
+ "wardens-crypto",
+ "zeroize",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
