@@ -46,6 +46,41 @@ impl Default for NodeTimeouts {
     }
 }
 
+/// Memory one complaint proof needs in flight, with margin (0.57 GB measured at P16).
+pub const COMPLAINT_PROOF_MEMORY: u64 = 644_245_094; // 0.6 GiB
+
+/// Complaint threads for `cores` cores and `mem_available` bytes free: one per core while each
+/// gets [`COMPLAINT_PROOF_MEMORY`]; with the memory unknown, at most 4. Always at least 1.
+pub fn complaint_threads_for(cores: usize, mem_available: Option<u64>) -> usize {
+    let by_memory = match mem_available {
+        Some(bytes) => usize::try_from(bytes / COMPLAINT_PROOF_MEMORY).unwrap_or(usize::MAX),
+        None => 4,
+    };
+    cores.min(by_memory).max(1)
+}
+
+/// [`complaint_threads_for`] of this machine: its parallelism and `MemAvailable` (Linux).
+pub fn default_complaint_threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    complaint_threads_for(cores, mem_available())
+}
+
+/// `MemAvailable` of `/proc/meminfo` in bytes; `None` where it cannot be read.
+fn mem_available() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_mem_available(&info)
+}
+
+fn parse_mem_available(info: &str) -> Option<u64> {
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let mut fields = line.split_whitespace().skip(1);
+    let kib: u64 = fields.next()?.parse().ok()?;
+    match fields.next() {
+        Some("kB") => kib.checked_mul(1024),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct WardenConfig {
     /// Hub base URL, e.g. `http://127.0.0.1:8700`; the session URL is derived from it.
@@ -63,8 +98,7 @@ pub struct WardenConfig {
     pub complaint_prover: Option<Arc<dyn ComplaintProver>>,
     /// Complaint checker for verified elections; `None` acks no freeze holding a complaint.
     pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
-    /// Complaints proved at once (default: every core). Each proof needs its own memory (about
-    /// 0.57 GB at P16), so lower it on a machine with less than that per core.
+    /// Complaints proved at once (default: [`default_complaint_threads`]); an explicit value wins.
     pub complaint_threads: usize,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::NodeHooks,
@@ -81,7 +115,7 @@ impl WardenConfig {
             tally_prover: None,
             complaint_prover: None,
             complaint_verifier: None,
-            complaint_threads: wardens_protocol::parallel::threads(usize::MAX),
+            complaint_threads: default_complaint_threads(),
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::NodeHooks::default(),
         }
@@ -100,5 +134,40 @@ impl WardenConfig {
             )));
         };
         Ok(format!("{rest}{}", routes::SESSION))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn complaint_threads_are_capped_by_cores_and_memory() {
+        // One thread per 0.6 GiB, never more than the cores, never fewer than one.
+        assert_eq!(complaint_threads_for(32, Some(64 * GIB)), 32);
+        assert_eq!(complaint_threads_for(32, Some(8 * GIB)), 13);
+        assert_eq!(complaint_threads_for(8, Some(GIB)), 1);
+        assert_eq!(complaint_threads_for(8, Some(0)), 1);
+        assert_eq!(complaint_threads_for(2, Some(64 * GIB)), 2);
+        assert_eq!(
+            complaint_threads_for(16, Some(5 * COMPLAINT_PROOF_MEMORY - 1)),
+            4
+        );
+        // Memory unknown: at most 4.
+        assert_eq!(complaint_threads_for(32, None), 4);
+        assert_eq!(complaint_threads_for(2, None), 2);
+        assert_eq!(complaint_threads_for(0, None), 1);
+        assert!(default_complaint_threads() >= 1);
+    }
+
+    #[test]
+    fn mem_available_is_read_from_meminfo() {
+        let info = "MemTotal:       65536000 kB\nMemFree:  100 kB\nMemAvailable:   8388608 kB\n";
+        assert_eq!(parse_mem_available(info), Some(8 * GIB));
+        assert_eq!(parse_mem_available("MemTotal: 1 kB\n"), None);
+        assert_eq!(parse_mem_available("MemAvailable: x kB\n"), None);
+        assert_eq!(parse_mem_available("MemAvailable: 5 MB\n"), None);
     }
 }

@@ -217,8 +217,8 @@ prover and a verifier implement the `ComplaintProver` and `ComplaintVerifier` tr
 
 **Complaints, proved while voting goes on.** As soon as a committed package does not open at a
 warden, the warden queues a complaint and proves it in the background, on up to
-`complaint_threads` threads (default: every core; each proof takes about 0.57 GB, see "Sizing"
-under [Limits](#limits)), and stores each proof
+`complaint_threads` threads (default: one per core while each gets 0.6 GiB of `MemAvailable`, at
+most 4 where that cannot be read; see "Sizing" under [Limits](#limits)), and stores each proof
 in its database, so proofs survive a restart. The prover gets the params, the warden index, the
 warden's `KemSeed`, its signed encapsulation key `ek` from the key set, and the package's `ct_i`,
 `ctx` and `h_i`, and proves in zero knowledge that decapsulating `ct_i` gives no key whose stream
@@ -878,7 +878,8 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   (stark repository, `crates/complaint`) takes 0.90 s per proof on one thread at P16 (0.20 s with
   32 threads on one proof), with a 1.25 MB proof and 0.57 GB of memory per proof in flight; at P8,
   0.57 s and 1.82 MB. So with the default 30 min, 4 threads clear about 4 × 1800 / 0.9 ≈ 8,000
-  packages and 32 cores about 64,000 (and need about 18 GB of memory for 32 proofs at once). The
+  packages and 32 cores about 64,000 (with about 19 GiB free, since the default gives each
+  thread 0.6 GiB of `MemAvailable`). The
   election fails only if more bad packages than that, sent in the last minutes before the close,
   each target the same ν − r + 1 wardens; each needs its own census credential and a valid ballot
   proof, and names its `voter_id` publicly. Raise `complaint_threads` or `ready_deadline` (and
