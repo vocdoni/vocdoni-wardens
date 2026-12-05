@@ -1158,3 +1158,30 @@ async fn verified_retry_after_a_partial_quarantine_is_resolved_by_package_status
     assert_eq!(again.quarantined, vec![d0]);
     c.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_partial_duplicate_retry_sends_the_rest_once() {
+    // A batch holding one package already held in quarantine and one new package: the held
+    // position is a duplicate; the SDK checks it with `GET /packages`, leaves it out and sends
+    // the new package once more.
+    let mut cfg = verified_cluster(4, Duration::from_secs(20));
+    cfg.hub.quarantine_timeout = Duration::from_secs(600);
+    cfg.node_hooks = vec![NodeHooks {
+        nack_openable: true,
+        ..NodeHooks::default()
+    }];
+    let c = Cluster::start("vt-retry-partial", cfg).await;
+    let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
+    let votes: Vec<Vote> = (0..3).map(|n| (n, vec![1])).collect();
+    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let d0 = pkg_digest(&ballots[0].package);
+    let first = c.submit(&e, ballots[..2].to_vec()).await;
+    assert_eq!(first.quarantined, vec![d0]);
+    let r = c
+        .try_submit(&e, vec![ballots[0].clone(), ballots[2].clone()])
+        .await
+        .expect("the rest is sent once more");
+    assert_eq!(r.certificate.k, 1);
+    assert_eq!(r.quarantined, vec![d0]);
+    c.shutdown().await;
+}

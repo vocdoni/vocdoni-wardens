@@ -265,6 +265,11 @@ struct Worker {
     silent: BTreeMap<u8, u32>,
     /// A complaint just rejected this held package (it may be in the offer).
     just_rejected: Option<Digest>,
+    /// The last committed first offer (batch number, `D_b`, when it reached q): an answer to
+    /// it within `nack_grace` of that clears its warden's silent count.
+    last_commit: Option<(u32, Digest, Instant)>,
+    /// The next re-admission step serves the alone queue first (the two alternate).
+    solo_turn: bool,
     /// When an organizer close was accepted (unix ms), if one was.
     close_requested_at: Option<i64>,
 }
@@ -339,6 +344,8 @@ impl Worker {
             readmit_turn: false,
             silent: BTreeMap::new(),
             just_rejected: None,
+            last_commit: None,
+            solo_turn: false,
             close_requested_at,
         }))
     }
@@ -423,7 +430,12 @@ impl Worker {
                 )));
             }
             // No batch in flight: a late or stray ack or NACK.
-            ElectionCmd::Ack { .. } | ElectionCmd::Nack { .. } => {}
+            ElectionCmd::Ack { from, ack } => {
+                self.late_answer(&from, ack.index, ack.batch_no, &ack.d_b)
+            }
+            ElectionCmd::Nack { from, nack } => {
+                self.late_answer(&from, nack.index, nack.batch_no, &nack.d_b);
+            }
             ElectionCmd::Extend { deadline_ms, reply } => {
                 let r = self.on_extend(deadline_ms).await?;
                 let _ = reply.send(r);
@@ -889,12 +901,9 @@ impl Worker {
         Ok(())
     }
 
-    /// Queues the packages held for `quarantine_timeout` whose backoff has passed, unless the
-    /// queues still hold work.
+    /// Queues the packages held for `quarantine_timeout` whose backoff has passed and that are
+    /// not queued yet.
     async fn queue_due(&mut self) -> Step {
-        if !self.readmit_queue.is_empty() || !self.solo_queue.is_empty() {
-            return Ok(());
-        }
         let (eid, now, timeout) = (self.eid, now_ms(), self.quarantine_ms());
         let held = match self
             .app
@@ -907,7 +916,13 @@ impl Worker {
         };
         let live: std::collections::HashSet<Digest> = held.iter().copied().collect();
         self.backoff.retain(|d, _| live.contains(d));
-        for d in held {
+        let queued: std::collections::HashSet<Digest> = self
+            .readmit_queue
+            .iter()
+            .chain(&self.solo_queue)
+            .copied()
+            .collect();
+        for d in held.into_iter().filter(|d| !queued.contains(d)) {
             match self.backoff.get(&d) {
                 Some((_, next, _)) if *next > now => {}
                 Some((_, _, true)) => self.solo_queue.push_back(d),
@@ -917,11 +932,23 @@ impl Worker {
         Ok(())
     }
 
-    /// One re-admission offer: the next package to offer alone, else the next window of the
-    /// queue cut by count and bytes. Packages not logged back off (README).
+    /// One re-admission offer, from the alone queue and the window queue in turn, so neither
+    /// starves the other. Packages not logged back off (README).
     async fn readmit_step(&mut self) -> Step {
+        self.solo_turn = !self.solo_turn;
+        if self.solo_turn {
+            if !self.readmit_alone().await? {
+                self.readmit_window().await?;
+            }
+        } else if !self.readmit_window().await? {
+            self.readmit_alone().await?;
+        }
+        Ok(())
+    }
+
+    /// Offers the next held package of the alone queue; false if none was left.
+    async fn readmit_alone(&mut self) -> Result<bool, Stop> {
         let eid = self.eid;
-        let max = (self.app.config.max_batch as usize).max(1);
         while let Some(d) = self.solo_queue.pop_front() {
             let one = match self
                 .app
@@ -930,12 +957,19 @@ impl Worker {
                 .await
             {
                 Ok(h) => h,
-                Err(e) => return self.db_failed("load held package", &e),
+                Err(e) => return self.db_failed("load held package", &e).map(|()| false),
             };
             if !one.is_empty() {
-                return self.offer_held(one, true).await;
+                self.offer_held(one, true).await?;
+                return Ok(true);
             }
         }
+        Ok(false)
+    }
+
+    /// Offers the next window of the queue, cut by count and bytes; false if none was left.
+    async fn readmit_window(&mut self) -> Result<bool, Stop> {
+        let (eid, max) = (self.eid, (self.app.config.max_batch as usize).max(1));
         while !self.readmit_queue.is_empty() {
             let window: Vec<Digest> = self.readmit_queue.iter().take(max).copied().collect();
             let w2 = window.clone();
@@ -953,7 +987,7 @@ impl Worker {
                 .await
             {
                 Ok(h) => h,
-                Err(e) => return self.db_failed("load held packages", &e),
+                Err(e) => return self.db_failed("load held packages", &e).map(|()| false),
             };
             // Everything up to the last loaded digest leaves the queue (gone ones included).
             let upto = held
@@ -963,10 +997,11 @@ impl Worker {
             self.readmit_queue.drain(..upto);
             if !held.is_empty() {
                 tracing::info!(election = %self.eid_hex(), count = held.len(), "re-admitting quarantined packages without a valid complaint");
-                return self.offer_held(held, false).await;
+                self.offer_held(held, false).await?;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// One re-admission offer of held packages, marked offered first. Packages not logged
@@ -1019,6 +1054,9 @@ impl Worker {
     /// reconnect gets the offer again). Ticks re-check it, so an offer ends soon after the grace.
     fn quorum_possible(&self, inf: &InFlight) -> bool {
         let grace = self.app.config.timeouts.reconnect_grace;
+        let silent_max = self.app.config.silent_batches;
+        // A re-admission offer does not wait for a member flagged silent.
+        let mute = |i: u8| inf.readmission && self.silent.get(&i).is_some_and(|n| *n >= silent_max);
         let possible = self
             .params
             .committee
@@ -1027,7 +1065,9 @@ impl Worker {
             .filter(|(pos, m)| {
                 let i = u8::try_from(pos + 1).unwrap_or(0);
                 inf.acks.contains_key(&i)
-                    || (!inf.nacked.contains(&i) && self.app.sessions.connected_within(m, grace))
+                    || (!inf.nacked.contains(&i)
+                        && !mute(i)
+                        && self.app.sessions.connected_within(m, grace))
             })
             .count();
         possible >= usize::from(self.params.quorum_q)
@@ -1055,6 +1095,19 @@ impl Worker {
             BatchEnd::NoQuorum
         } else {
             BatchEnd::Removed(parked)
+        }
+    }
+
+    /// An answer of member `index` to the last committed first offer within `nack_grace` of its
+    /// quorum: had the hub waited for it, it would have counted.
+    fn late_answer(&mut self, from: &WardenId, index: u8, batch_no: u32, d_b: &Digest) {
+        let grace = self.app.config.timeouts.nack_grace;
+        if self.params.member(index) == Some(from)
+            && self
+                .last_commit
+                .is_some_and(|(n, d, at)| (n, d) == (batch_no, *d_b) && at.elapsed() < grace)
+        {
+            self.silent.remove(&index);
         }
     }
 
@@ -1101,7 +1154,11 @@ impl Worker {
                     })
                 });
                 if all || Instant::now() >= q + grace {
-                    self.count_silence();
+                    // A re-admission offer has no grace: its commit says nothing of silence.
+                    if let Some(inf) = self.inflight.as_ref().filter(|i| !i.readmission) {
+                        self.last_commit = Some((inf.batch_no, inf.d_b, q));
+                        self.count_silence();
+                    }
                     return Ok(BatchEnd::Quorum);
                 }
             } else if self
@@ -1126,6 +1183,7 @@ impl Worker {
                 cmd = self.cmds.recv() => match cmd {
                     None => return Err(Stop),
                     Some(ElectionCmd::Ack { from, ack }) => {
+                        self.late_answer(&from, ack.index, ack.batch_no, &ack.d_b);
                         let Some(mut inf) = self.inflight.take() else {
                             return Ok(BatchEnd::Failed);
                         };
@@ -1146,6 +1204,7 @@ impl Worker {
                         }
                     }
                     Some(ElectionCmd::Nack { from, nack }) => {
+                        self.late_answer(&from, nack.index, nack.batch_no, &nack.d_b);
                         if let Some(out) = self.on_nack(from, nack).await? {
                             return Ok(BatchEnd::Removed(out));
                         }

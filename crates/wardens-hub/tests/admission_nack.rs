@@ -813,3 +813,121 @@ async fn a_warden_reconnecting_within_the_grace_still_acks_the_offer() {
     assert!(logged(&s.status(&e).await));
     s.c.kill().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readmission_commits_do_not_flag_a_slow_warden_silent() {
+    // Warden 4 is slow but answers within nack_grace. Two re-admission commits in a row (no
+    // grace) go without it; it must still be waited for, so its later NACK holds.
+    let mut s = Setup::new("silent-readmit", |cfg| {
+        // Both packages are held before either is due, and due some seconds apart.
+        cfg.timeouts.quarantine_timeout = Duration::from_secs(25);
+        cfg.timeouts.nack_grace = Duration::from_secs(8);
+        cfg.silent_batches = 2;
+    })
+    .await;
+    // It never answers the re-admission offers, so no late answer clears anything.
+    let held: Vec<BallotEnvelope> = (0..2).map(|v| s.ballot(v)).collect();
+    let digests: Vec<Digest> = held.iter().map(d).collect();
+    s.c.wardens[3].set_behavior(|b| {
+        b.ack_delay = Duration::from_secs(3);
+        b.silent_for = digests;
+    });
+    s.nack(0, &held.iter().collect::<Vec<_>>());
+    for (v, p) in held.iter().enumerate() {
+        let h = s.ballot(10 + v);
+        s.submit(&[p.clone(), h]).await.expect("commits");
+    }
+    s.nack(0, &[]);
+    for p in &held {
+        s.wait_status(p, "re-admitted without warden 4", logged)
+            .await;
+    }
+    let (bad, h) = (s.ballot(5), s.ballot(15));
+    s.nack(3, &[&bad]);
+    let r = s.submit(&[bad.clone(), h]).await.expect("commits");
+    assert_eq!(r.quarantined, vec![d(&bad)], "warden 4 was waited for");
+    s.c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_answer_within_the_grace_clears_the_silent_flag() {
+    let mut s = Setup::new("silent-late", |cfg| {
+        cfg.timeouts.nack_grace = Duration::from_secs(8);
+        cfg.silent_batches = 1;
+    })
+    .await;
+    // One batch unanswered flags warden 4; it then answers, but after the other three.
+    s.c.wardens[3].set_behavior(|b| b.ack = false);
+    let a = s.ballot(0);
+    s.submit(std::slice::from_ref(&a)).await.expect("commits");
+    s.c.wardens[3].set_behavior(|b| {
+        b.ack = true;
+        b.ack_delay = Duration::from_secs(2);
+    });
+    let b = s.ballot(1);
+    s.submit(std::slice::from_ref(&b)).await.expect("commits");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Its late answer cleared the flag: its NACK of the next batch is waited for and holds.
+    let (bad, h) = (s.ballot(2), s.ballot(3));
+    s.nack(3, &[&bad]);
+    let r = s.submit(&[bad.clone(), h]).await.expect("commits");
+    assert_eq!(r.quarantined, vec![d(&bad)]);
+    s.c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_honest_packages_are_readmitted_while_alone_offers_are_queued() {
+    // Sixteen packages that wardens 1 and 3 NACK go to the alone queue (isolated in their first
+    // window); a package warden 2 lies about is held after them. The queues alternate, so it is
+    // offered and logged without waiting for the sixteen alone offers.
+    let mut s = Setup::new("readmit-alternate", |cfg| {
+        cfg.timeouts.quarantine_timeout = Duration::from_secs(2);
+    })
+    .await;
+    let bad: Vec<BallotEnvelope> = (0..16).map(|v| s.ballot(v)).collect();
+    let honest = s.ballot(20);
+    s.nack(0, &bad.iter().collect::<Vec<_>>());
+    s.nack(2, &bad.iter().collect::<Vec<_>>());
+    s.nack(1, &[&honest]);
+    assert!(s.submit(&bad).await.is_err(), "all held");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let t = Instant::now();
+    assert!(
+        s.submit(std::slice::from_ref(&honest)).await.is_err(),
+        "held"
+    );
+    s.wait_status(&honest, "re-admitted", logged).await;
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    s.c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mute_member_does_not_hold_alone_offers_for_ack_timeout() {
+    // Warden 4 is connected but never answers; after two batches it is flagged silent. A held
+    // package warden 1 NACKs then cannot reach q = 3 at re-admission, and its offers must end
+    // at once instead of lasting ack_timeout (30 s) ahead of honest batches.
+    let mut s = Setup::new("readmit-mute", |cfg| {
+        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
+        cfg.timeouts.nack_grace = Duration::from_secs(1);
+        cfg.silent_batches = 2;
+    })
+    .await;
+    s.c.wardens[3].set_behavior(|b| b.ack = false);
+    for v in 0..2 {
+        let e = s.ballot(v);
+        s.submit(std::slice::from_ref(&e)).await.expect("commits");
+    }
+    let (bad, h) = (s.ballot(5), s.ballot(6));
+    s.nack(0, &[&bad]);
+    s.submit(&[bad.clone(), h]).await.expect("commits");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let e = s.ballot(7);
+    let t = Instant::now();
+    s.submit(std::slice::from_ref(&e)).await.expect("commits");
+    assert!(t.elapsed() < PROMPT, "{:?}", t.elapsed());
+    assert!(matches!(
+        s.status(&bad).await,
+        PackageStatus::Quarantined { .. }
+    ));
+    s.c.kill().await;
+}

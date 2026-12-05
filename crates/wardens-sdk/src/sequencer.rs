@@ -196,6 +196,9 @@ impl Sequencer {
                     if let Some(resp) = self.committed_copy(keys, &packages).await? {
                         return Ok(resp);
                     }
+                    if keys.params.verified() && e.batch_errors.len() < packages.len() {
+                        return self.resubmit_unsettled(keys, &req, e).await;
+                    }
                     if keys.params.verified() {
                         return self.settled_copy(keys, &packages, e).await;
                     }
@@ -235,6 +238,49 @@ impl Sequencer {
             return Err(VerifyError::CertHead.into());
         }
         Ok(())
+    }
+
+    /// Verified elections, some positions duplicates: if `GET /packages` shows each of them
+    /// logged, held or rejected, the rest is sent once more; the held or rejected ones are
+    /// listed as left out of its answer. Otherwise `dup` unchanged.
+    async fn resubmit_unsettled(
+        &self,
+        keys: &VerifiedKeySet,
+        req: &SubmitBatch,
+        dup: ApiError,
+    ) -> Result<BatchCommittedResponse, SdkError> {
+        use wardens_protocol::wire::PackageStatus;
+        let id = keys.params.election_id;
+        let mut drop = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for (pos, _) in &dup.batch_errors {
+            let Some(env) = req.envelopes.get(*pos as usize) else {
+                return Err(SdkError::Api(dup));
+            };
+            let d = wardens_protocol::package::pkg_digest(&env.package);
+            match self.client.package_status(&id, &d).await? {
+                PackageStatus::Logged { .. } => {}
+                PackageStatus::Quarantined { .. } | PackageStatus::Rejected { .. } => out.push(d),
+                PackageStatus::Unknown => return Err(SdkError::Api(dup)),
+            }
+            drop.insert(*pos as usize);
+        }
+        let envelopes: Vec<BallotEnvelope> = req
+            .envelopes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !drop.contains(i))
+            .map(|(_, e)| e.clone())
+            .collect();
+        let packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
+        let rest = SubmitBatch {
+            election_id: id,
+            envelopes,
+        };
+        let mut resp = self.client.submit_batch_hinted(&rest).await.0?;
+        self.check(keys, &packages, &resp)?;
+        resp.quarantined.extend(out);
+        Ok(resp)
     }
 
     /// Verified elections, by `GET /packages`: the verified certificate of the one batch that
