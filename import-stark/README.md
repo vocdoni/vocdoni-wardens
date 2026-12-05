@@ -204,7 +204,7 @@ What stays trusted:
 
 What it no longer trusts: wardens for exclusions. A package is rejected or excluded only with a
 valid complaint, which an honest package does not have, so no set of wardens can keep it out (a
-lying NACK delays it, and the close waits until it is logged), and a voter who sends
+lying NACK only delays it, and the close waits for held packages), and a voter who sends
 bad ciphertexts only gets its own ballot out. `NotCounted(Excluded)` and a `Rejected` status rest
 on a complaint proof the voter checks itself (`verify_ballot_counted`, `verify_rejection`).
 
@@ -275,14 +275,19 @@ uploads it during voting; the hub checks it once and rejects the package for goo
 `GET /packages/{digest}` then answers `Rejected { index, proof }`, which anyone checks with
 `wardens_sdk::verify_rejection` against the verified key set. After a custody quorum the batch
 commits once every connected warden whose NACK still counts has answered, or after `nack_grace`
-(10 s). A held package with no valid complaint after `quarantine_timeout` (2 min) is offered again
-(its NACKing wardens then ack nothing and q others must) and stays held until a batch logs it. A
-close requested while packages are held answers `Ready` and runs once none is, so a lying NACK
-delays an honest ballot but never keeps it out. Abuse is bounded: a full quarantine
-(`max_quarantine`, 10,000) refuses the package to its submitter
+(10 s); a warden that leaves `silent_batches` (3) batches in a row unanswered is not waited for
+until it answers again. A held package with no valid complaint after `quarantine_timeout` (2 min)
+is offered again (its NACKing wardens then ack nothing and q others must), one re-admission offer
+per worker step between queued batches, and stays held until a batch logs it; one not logged backs
+off (2, 4, 8, 16, then every 32 min). A close requested while packages are held answers `Ready`
+and runs once none is, waiting at most `tally_deadline` from the close request or the scheduled
+end, so a lying NACK delays an honest ballot but never keeps it out. Abuse is bounded: a full
+quarantine (`max_quarantine`, 10,000) refuses the package to its submitter
 (`BatchCommittedResponse.refused`); one warden's NACKs hold at most `max_held_per_warden` (1,000)
 packages; each package it NACKed that is logged without its valid complaint is a strike, and at
-`max_unproven_nacks` (8) unreversed strikes its NACKs are ignored until late proofs reverse them.
+`max_unproven_nacks` (8) unreversed strikes its NACKs are ignored until late proofs reverse them;
+a voter with `max_rejected_per_voter` (3) rejected packages has the next ones refused
+(`TooManyRejected`).
 
 This removes the two-malicious-voters failure (wardens gate audit H1). A report used to be an
 unproven claim, so a package was excluded only when ν − θ + 1 wardens reported it. Two voters
@@ -344,11 +349,11 @@ Five runs in `crates/e2e/tests/verified.rs` use the real ballot, complaint and t
 The vocdoni-wardens crates come in as git dependencies pinned to
 [vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens) commit `55e58b5`, overridden by a
 temporary `[patch]` block in the root `Cargo.toml` that builds against a local checkout of the
-unpushed commit `274d3f8` of the `feat/verified-tally` branch (package version 3, where one SHAKE256
+unpushed commit `84f84ae` of the `feat/verified-tally` branch (package version 3, where one SHAKE256
 stream per warden gives its masks and `h_i`; verified mode, the freeze certificate, the tally
 and complaint proof hooks, the Ready quorum freeze, replay refusal, and admission-time NACKs,
-quarantine, complaints, NACK strikes and the close that waits for held packages; protocol
-version 2, hub schema 6). To work on both repos at once, point the six entries in the root `Cargo.toml` at a local
+quarantine, complaints, NACK strikes, re-admission backoff and the close that waits for held
+packages; protocol version 2, hub schema 6). To work on both repos at once, point the six entries in the root `Cargo.toml` at a local
 checkout with `path = "../vocdoni-wardens/crates/…"`.
 
 The proof has six tables. Each one does one job and passes values to the others over LogUp
@@ -513,7 +518,7 @@ hand"), with the proof systems of this repository always injected:
 
 | Binary | Injected | Extra flags |
 |---|---|---|
-| `wardens-hub-verified` | `StarkValidator` for every election, `WardensTallyVerifier`, `WardensComplaintVerifier` | `--policy-dir`, `--policy-rescan-secs`, `--max-quarantine`, `--max-held-per-warden`, `--max-unproven-nacks` and the verified timers: `--ready-deadline-secs`, `--max-tally-deadline-secs`, `--quarantine-timeout-secs`, `--nack-grace-secs`, `--reconnect-grace-secs`, `--progress-stall-secs` |
+| `wardens-hub-verified` | `StarkValidator` for every election, `WardensTallyVerifier`, `WardensComplaintVerifier` | `--policy-dir`, `--policy-rescan-secs`, `--max-quarantine`, `--max-held-per-warden`, `--max-unproven-nacks`, `--silent-batches`, `--max-rejected-per-voter` and the verified timers: `--ready-deadline-secs`, `--max-tally-deadline-secs`, `--quarantine-timeout-secs`, `--nack-grace-secs`, `--reconnect-grace-secs`, `--progress-stall-secs` |
 | `warden-verified` | its own `StarkValidator`, `WardensTallyProver`, `WardensComplaintProver`, `WardensComplaintVerifier` | `run`: `--policy-dir`, `--policy-rescan-secs`, `--complaint-threads`, `--progress-interval-secs`; `policy --file F` checks a signed policy file and prints what it commits to and its signer; `policy sign --key K --input P --out-dir D` signs one (organizer side) |
 
 Build them on their own, so no test-only feature of the wardens crates is unified in, with the
@@ -621,10 +626,11 @@ P16, 6 GB at P8) and for `complaint_threads` × 0.6 GB of complaint proofs, and 
   `ready_deadline` still fails the election ([Proven complaints](#proven-complaints)); all but the
   offline case need only voters, sent in the last minutes or under sustained load. The hub path of
   one complaint is about 70 ms end to end; its throughput under parallel uploads is not measured.
-- Liveness under a lying warden. A lying NACK holds an honest package for `quarantine_timeout`
-  (2 min) per round, and the close waits for held packages up to `end + tally_deadline`; a silent
-  connected warden costs every batch up to `nack_grace` (10 s); a warden that lowers its progress
+- Liveness under a lying warden. A lying NACK holds an honest package for at least
+  `quarantine_timeout` (2 min, longer after backoff), and the close waits for held packages up to
+  `tally_deadline` from the close request or the scheduled end; a silent connected warden costs at
+  most `silent_batches` × `nack_grace` (30 s) per silent spell; a warden that lowers its progress
   slowly can keep the freeze waiting until `ready_deadline`.
-- Unpushed dependency. The wardens crates come from the local `274d3f8` checkout through a
+- Unpushed dependency. The wardens crates come from the local `84f84ae` checkout through a
   temporary `[patch]` block; the build is not reproducible elsewhere until they are pushed and
   pinned by rev.
