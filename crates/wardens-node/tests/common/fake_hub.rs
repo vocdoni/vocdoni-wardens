@@ -76,7 +76,11 @@ impl HubApi for FakeHub {
                 (Some(e), Some(p)) => Ok(BatchResponse {
                     entry: e.clone(),
                     packages: p.clone(),
-                    proofs: vec![],
+                    proofs: if s.info.as_ref().is_some_and(|i| i.params.verified()) {
+                        vec![vec![1]; p.len()]
+                    } else {
+                        vec![]
+                    },
                 }),
                 _ => Err(NodeError::Hub {
                     code: ErrorCode::NotFound,

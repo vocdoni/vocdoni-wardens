@@ -363,7 +363,7 @@ fn hub_schema_v1_migrates_with_proof_storage() {
 }
 
 #[test]
-fn hub_schema_v2_migrates_to_v3_with_freeze_storage() {
+fn hub_schema_v2_migrates_with_write_once_freeze_storage() {
     let dir = tmpdir("schema_v2_to_v3");
     let path = dir.join("hub.db");
     let (eid, genesis) = ([8u8; 32], [1u8; 32]);
@@ -378,7 +378,7 @@ fn hub_schema_v2_migrates_to_v3_with_freeze_storage() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
     assert_eq!(hub_store::freeze_certificate(&conn, &eid).unwrap(), None);
     assert!(hub_store::freeze_acks(&conn, &eid).unwrap().is_empty());
     assert!(!hub_store::is_rejected(&conn, &eid, 1).unwrap());
@@ -395,4 +395,47 @@ fn hub_schema_v2_migrates_to_v3_with_freeze_storage() {
         )
         .is_err()
     );
+    // So are freeze acks and rejected partials (version 4 triggers).
+    conn.execute(
+        "INSERT INTO freeze_acks (election_id, idx, ack) VALUES (?1, 1, x'01')",
+        params![eid.as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO rejected_partials (election_id, idx, partial, reason, received_at)
+         VALUES (?1, 1, x'01', 'r', 0)",
+        params![eid.as_slice()],
+    )
+    .unwrap();
+    for sql in [
+        "UPDATE freeze_acks SET ack = x'02'",
+        "DELETE FROM freeze_acks",
+        "UPDATE rejected_partials SET reason = 'x'",
+        "DELETE FROM rejected_partials",
+    ] {
+        assert!(conn.execute(sql, []).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn hub_schema_v3_gets_the_write_once_triggers() {
+    let dir = tmpdir("schema_v3_to_v4");
+    let path = dir.join("hub.db");
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V2_TO_V3).unwrap();
+        old.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let conn = hub_store::open(&path).unwrap();
+    let triggers: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger' AND (name LIKE 'log_proofs_%'
+             OR name LIKE 'freeze_acks_%' OR name LIKE 'partial_proofs_%' OR name LIKE 'rejected_partials_%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(triggers, 8);
 }

@@ -168,6 +168,16 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
             "verified election, but this hub has no tally verifier",
         ));
     }
+    // README "Privacy": with a colluding hub, nu - theta + 1 wardens can exclude all but one
+    // ballot, so the privacy bound drops below theta.
+    let (nu, theta) = (req.params.nu, req.params.theta);
+    if req.params.verified() && nu.saturating_sub(theta) + 1 < theta {
+        tracing::warn!(
+            nu,
+            theta,
+            "verified election with nu - theta + 1 < theta: the privacy bound is nu - theta + 1 colluding wardens, not theta"
+        );
+    }
     let (req, sig_ok) = blocking(move || {
         let r = req.params.verify_create_sig(&req.organizer_sig);
         (req, r)

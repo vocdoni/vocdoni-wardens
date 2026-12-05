@@ -21,6 +21,11 @@ pub(crate) fn voter_id_of(bytes: &[u8]) -> VoterId {
         .unwrap_or([0; 32])
 }
 
+/// `nonce` from the CanonicalPackage header (bytes 65..97), if the bytes hold one.
+fn nonce_of(bytes: &[u8]) -> Option<[u8; 32]> {
+    bytes.get(65..97).and_then(|s| <[u8; 32]>::try_from(s).ok())
+}
+
 /// Package rows with `pkgDigest` recomputed from the bytes.
 pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageRow>) {
     let digests = package_digests(&packages);
@@ -30,6 +35,7 @@ pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageR
         .map(|(bytes, d)| PackageRow {
             digest: *d,
             voter_id: voter_id_of(&bytes),
+            nonce: nonce_of(&bytes),
             bytes,
         })
         .collect();
@@ -133,7 +139,10 @@ impl<A: HubApi> Node<A> {
         let rows = blocking(move || {
             if params.verified() {
                 check_verified_batch(&params, core.validator.as_deref(), &packages, &proofs)
-                    .map_err(|e| refused(ErrorCode::BatchRejected, &e.to_string()))?;
+                    .map_err(|e| {
+                        core.metrics.batch_refused();
+                        refused(ErrorCode::BatchRejected, &e.to_string())
+                    })?;
             }
             let (digests, rows) = package_rows(packages);
             if batch_digest(&eid, &digests) != d_b {
@@ -153,7 +162,8 @@ impl<A: HubApi> Node<A> {
                 }
                 Ok(())
             })
-            .await?;
+            .await
+            .inspect_err(|e| self.core.count_refusal(e))?;
         #[cfg(feature = "test-hooks")]
         if self
             .core

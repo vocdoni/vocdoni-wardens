@@ -136,14 +136,18 @@ impl<A: HubApi> Node<A> {
                         &b.packages,
                         &b.proofs,
                     )
-                    .map_err(|e| verify_err(format!("batch {n}: {e}")))?;
+                    .map_err(|e| {
+                        core.metrics.batch_refused();
+                        verify_err(format!("batch {n}: {e}"))
+                    })?;
                 }
                 Ok(package_rows(b.packages).1)
             })
             .await?;
             self.core
                 .db(move |c| store::store_committed(c, &eid, &entry, &rows))
-                .await?;
+                .await
+                .inspect_err(|e| self.core.count_refusal(e))?;
             self.core.spawn_open(eid, Some(n));
             tracing::info!(election = %hex32(&eid), batch = n, "caught up batch");
         }

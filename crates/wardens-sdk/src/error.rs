@@ -76,6 +76,12 @@ pub enum VerifyError {
     TallyProof { index: u8, reason: String },
     #[error("index {0} published more than one partial or abstain")]
     DuplicateRecord(u8),
+    #[error("batch {batch_no} position {position}: package digest or (voter_id, nonce) repeats")]
+    RepeatedPackage { batch_no: u32, position: u32 },
+    #[error("a ballot audit needs the ballot proof of every logged package")]
+    MissingBallotProofs,
+    #[error("batch {batch_no}: {reason}")]
+    BallotProof { batch_no: u32, reason: String },
 }
 
 /// Why a logged receipt package is not counted.

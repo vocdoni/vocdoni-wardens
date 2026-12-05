@@ -1,5 +1,7 @@
 //! Warden sqlite store (D9): schema and the D7.8 publish-once primitives. No secrets are stored
 //! here (D8): the election seed is a file (`secrets.rs`), so `secure_delete` is off.
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyAck, LogEntryInfo};
 use wardens_protocol::freeze::Freeze;
@@ -45,6 +47,7 @@ CREATE TABLE IF NOT EXISTS packages (
     pkg_digest  BLOB NOT NULL,
     voter_id    BLOB NOT NULL,
     status      TEXT CHECK (status IN ('ok', 'bad_transport')), -- NULL until opened
+    nonce       BLOB,                             -- header nonce; NULL if the bytes are too short
     PRIMARY KEY (election_id, batch_no, position),
     FOREIGN KEY (election_id, batch_no) REFERENCES batches(election_id, batch_no) ON DELETE CASCADE
 ) STRICT;
@@ -135,12 +138,14 @@ pub enum StoreError {
     Corrupt(&'static str),
     #[error("unsupported warden database schema: {0}")]
     Schema(String),
+    #[error("package {position}: its {what} repeats in the batch or the stored log")]
+    Duplicate { position: u32, what: &'static str },
 }
 
 /// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout with
 /// `bytes` and `status` in one `packages` row; [`open`] migrates it in place. Version 2 adds
-/// `freeze_ack`, which `NODE_SCHEMA` creates if missing.
-pub const NODE_SCHEMA_VERSION: i64 = 2;
+/// `freeze_ack`, which `NODE_SCHEMA` creates if missing; version 3 the `nonce` column.
+pub const NODE_SCHEMA_VERSION: i64 = 3;
 
 /// `packages` columns of the version 0 layout, in table order.
 const V0_PACKAGE_COLUMNS: [&str; 7] = [
@@ -159,6 +164,19 @@ INSERT INTO package_blobs (election_id, batch_no, position, bytes)
     SELECT election_id, batch_no, position, bytes FROM packages;
 ALTER TABLE packages DROP COLUMN bytes;
 "#;
+
+/// Version 2 to 3, for a `packages` table without `nonce`: the column, filled from the blobs.
+const ADD_NONCE: &str = r#"
+ALTER TABLE packages ADD COLUMN nonce BLOB;
+UPDATE packages SET nonce = (
+    SELECT substr(b.bytes, 66, 32) FROM package_blobs b
+    WHERE b.election_id = packages.election_id AND b.batch_no = packages.batch_no
+      AND b.position = packages.position AND length(b.bytes) >= 97);
+"#;
+
+/// Created after `nonce` exists (a version 0 to 2 table gets it from [`ADD_NONCE`]).
+const NONCE_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS packages_by_nonce ON packages(election_id, voter_id, nonce);";
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`, then
 /// brings the schema to [`NODE_SCHEMA_VERSION`]. A newer or unknown layout is refused.
@@ -184,28 +202,19 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         return Ok(());
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match schema_version(&tx)? {
+    let from = schema_version(&tx)?;
+    match from {
         NODE_SCHEMA_VERSION => return Ok(()),
-        1 => {
-            tx.execute_batch(NODE_SCHEMA)?;
-            tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
-            tx.commit()?;
-            tracing::info!("warden.db migrated to schema version {NODE_SCHEMA_VERSION} (from 1)");
-            return Ok(());
-        }
-        0 => {}
+        0..=2 => {}
         v => {
             return Err(StoreError::Schema(format!(
                 "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION})"
             )));
         }
     }
-    let columns: Vec<String> = tx
-        .prepare("SELECT name FROM pragma_table_info('packages') ORDER BY cid")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    // No `packages` table: a new database, or a version 0 one created only in part.
-    let from_v0 = !columns.is_empty();
+    let columns = package_columns(&tx)?;
+    // Version 0 only; no `packages` table: a new database, or one created only in part.
+    let from_v0 = from == 0 && !columns.is_empty();
     if from_v0 && columns != V0_PACKAGE_COLUMNS {
         return Err(StoreError::Schema(format!(
             "unversioned database with unknown packages columns {columns:?}"
@@ -223,15 +232,26 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch(MIGRATE_V0_TO_V1)?;
         migrated = Some(rows);
     }
+    if !package_columns(&tx)?.iter().any(|c| c == "nonce") {
+        tx.execute_batch(ADD_NONCE)?;
+    }
+    tx.execute_batch(NONCE_INDEX)?;
     tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
     tx.commit()?;
-    if let Some(rows) = migrated {
+    if from > 0 || migrated.is_some() {
         tracing::info!(
-            packages = rows,
-            "warden.db migrated to schema version {NODE_SCHEMA_VERSION}"
+            packages = migrated,
+            "warden.db migrated to schema version {NODE_SCHEMA_VERSION} (from {from})"
         );
     }
     Ok(())
+}
+
+fn package_columns(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    Ok(conn
+        .prepare("SELECT name FROM pragma_table_info('packages') ORDER BY cid")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
 }
 
 /// Outcome of binding a tally input (D7.8 rule 2).
@@ -528,6 +548,8 @@ impl Status {
 pub struct PackageRow {
     pub digest: Digest,
     pub voter_id: VoterId,
+    /// `None` for bytes too short to hold the header (they never parse).
+    pub nonce: Option<[u8; 32]>,
     pub bytes: Vec<u8>,
 }
 
@@ -829,8 +851,8 @@ fn insert_batch(
         ],
     )?;
     let mut meta = tx.prepare_cached(
-        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, nonce)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut blob = tx.prepare_cached(
         "INSERT INTO package_blobs (election_id, batch_no, position, bytes) VALUES (?1, ?2, ?3, ?4)",
@@ -842,9 +864,55 @@ fn insert_batch(
             n,
             pos,
             p.digest.as_slice(),
-            p.voter_id.as_slice()
+            p.voter_id.as_slice(),
+            p.nonce.as_ref().map(|x| x.as_slice())
         ])?;
         blob.execute(params![eid.as_slice(), n, pos, p.bytes])?;
+    }
+    Ok(())
+}
+
+/// D6.2 against the stored log: refuses a batch whose `pkgDigest` or `(voter_id, nonce)` repeats
+/// inside it or matches a stored package of another batch number, so a hub cannot replay a
+/// voter's earlier package after a later one. Entry `n` itself is being replaced or kept.
+fn check_unique(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    n: u32,
+    packages: &[PackageRow],
+) -> Result<(), StoreError> {
+    let mut by_digest = tx.prepare_cached(
+        "SELECT 1 FROM packages WHERE election_id = ?1 AND pkg_digest = ?2 AND batch_no != ?3",
+    )?;
+    let mut by_nonce = tx.prepare_cached(
+        "SELECT 1 FROM packages
+         WHERE election_id = ?1 AND voter_id = ?2 AND nonce = ?3 AND batch_no != ?4",
+    )?;
+    let (mut digests, mut nonces) = (BTreeSet::new(), BTreeSet::new());
+    for (pos, p) in packages.iter().enumerate() {
+        let position = u32::try_from(pos).map_err(|_| StoreError::Corrupt("position"))?;
+        if !digests.insert(p.digest)
+            || by_digest.exists(params![eid.as_slice(), p.digest.as_slice(), n])?
+        {
+            return Err(StoreError::Duplicate {
+                position,
+                what: "package digest",
+            });
+        }
+        if let Some(nonce) = &p.nonce
+            && (!nonces.insert((p.voter_id, *nonce))
+                || by_nonce.exists(params![
+                    eid.as_slice(),
+                    p.voter_id.as_slice(),
+                    nonce.as_slice(),
+                    n
+                ])?)
+        {
+            return Err(StoreError::Duplicate {
+                position,
+                what: "(voter_id, nonce)",
+            });
+        }
     }
     Ok(())
 }
@@ -877,6 +945,7 @@ pub fn store_pending(
     if committed_d_b(&tx, eid, n)?.is_some() {
         return Err(StoreError::CommittedBatch(n));
     }
+    check_unique(&tx, eid, n, packages)?;
     tx.execute(
         "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0",
         params![eid.as_slice(), n],
@@ -955,6 +1024,7 @@ pub fn store_committed(
         }
         return Err(StoreError::CommittedBatch(n));
     }
+    check_unique(&tx, eid, n, packages)?;
     let kept = tx.execute(
         "UPDATE batches SET committed = 1, log_head = ?5
          WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3 AND prev_head = ?4 AND committed = 0",

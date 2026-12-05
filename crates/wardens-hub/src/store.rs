@@ -186,6 +186,26 @@ CREATE TABLE IF NOT EXISTS rejected_partials (
 ) STRICT;
 "#;
 
+/// Version 3 to 4: rows of these tables are written once (they are only ever inserted).
+pub const MIGRATE_V3_TO_V4: &str = r#"
+CREATE TRIGGER IF NOT EXISTS log_proofs_immutable BEFORE UPDATE ON log_proofs
+BEGIN SELECT RAISE(ABORT, 'log_proofs are written once'); END;
+CREATE TRIGGER IF NOT EXISTS log_proofs_no_delete BEFORE DELETE ON log_proofs
+BEGIN SELECT RAISE(ABORT, 'log_proofs are written once'); END;
+CREATE TRIGGER IF NOT EXISTS freeze_acks_immutable BEFORE UPDATE ON freeze_acks
+BEGIN SELECT RAISE(ABORT, 'freeze_acks are written once'); END;
+CREATE TRIGGER IF NOT EXISTS freeze_acks_no_delete BEFORE DELETE ON freeze_acks
+BEGIN SELECT RAISE(ABORT, 'freeze_acks are written once'); END;
+CREATE TRIGGER IF NOT EXISTS partial_proofs_immutable BEFORE UPDATE ON partial_proofs
+BEGIN SELECT RAISE(ABORT, 'partial_proofs are written once'); END;
+CREATE TRIGGER IF NOT EXISTS partial_proofs_no_delete BEFORE DELETE ON partial_proofs
+BEGIN SELECT RAISE(ABORT, 'partial_proofs are written once'); END;
+CREATE TRIGGER IF NOT EXISTS rejected_partials_immutable BEFORE UPDATE ON rejected_partials
+BEGIN SELECT RAISE(ABORT, 'rejected_partials are written once'); END;
+CREATE TRIGGER IF NOT EXISTS rejected_partials_no_delete BEFORE DELETE ON rejected_partials
+BEGIN SELECT RAISE(ABORT, 'rejected_partials are written once'); END;
+"#;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HubStoreError {
     #[error("sqlite: {0}")]
@@ -205,9 +225,9 @@ pub enum HubStoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout, which is
-/// identical to version 1; version 2 adds `log_proofs` ([`MIGRATE_V1_TO_V2`]) and version 3 the
-/// verified-tally tables ([`MIGRATE_V2_TO_V3`]).
-pub const HUB_SCHEMA_VERSION: i64 = 3;
+/// identical to version 1; version 2 adds `log_proofs` ([`MIGRATE_V1_TO_V2`]), version 3 the
+/// verified-tally tables ([`MIGRATE_V2_TO_V3`]) and version 4 their write-once triggers.
+pub const HUB_SCHEMA_VERSION: i64 = 4;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to
 /// [`HUB_SCHEMA_VERSION`] in one IMMEDIATE transaction. A newer version is refused.
@@ -222,14 +242,17 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     if version(&conn)? != HUB_SCHEMA_VERSION {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match version(&tx)? {
-            v @ 0..=2 => {
+            v @ 0..=3 => {
                 if v == 0 {
                     tx.execute_batch(HUB_SCHEMA)?;
                 }
                 if v <= 1 {
                     tx.execute_batch(MIGRATE_V1_TO_V2)?;
                 }
-                tx.execute_batch(MIGRATE_V2_TO_V3)?;
+                if v <= 2 {
+                    tx.execute_batch(MIGRATE_V2_TO_V3)?;
+                }
+                tx.execute_batch(MIGRATE_V3_TO_V4)?;
                 tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
                 tx.commit()?;
                 tracing::info!("hub.db at schema version {HUB_SCHEMA_VERSION} (from {v})");

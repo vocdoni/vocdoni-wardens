@@ -472,6 +472,7 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
     let node = node.with_hooks(config.hooks.clone());
     let node = blocking(move || {
         node.destroy_terminal_on_startup()?;
+        node.log_unservable_verified()?;
         Ok(node)
     })
     .await?;

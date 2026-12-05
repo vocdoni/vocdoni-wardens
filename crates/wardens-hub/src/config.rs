@@ -92,6 +92,10 @@ pub struct HubConfig {
     /// `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub freeze_attack: Option<crate::hooks::FreezeAttack>,
+    /// Test hook: a dishonest hub that appends the first package of batch 0 (and its proof) to
+    /// every later custody offer, replaying a voter's earlier ballot. Kept out of `HubHooks`.
+    #[cfg(feature = "test-hooks")]
+    pub replay_logged: bool,
 }
 
 impl fmt::Debug for HubConfig {
@@ -114,7 +118,8 @@ impl fmt::Debug for HubConfig {
         d.field("hooks", &self.hooks)
             .field("recovery_delay", &self.recovery_delay)
             .field("alter_offered_e", &self.alter_offered_e)
-            .field("freeze_attack", &self.freeze_attack);
+            .field("freeze_attack", &self.freeze_attack)
+            .field("replay_logged", &self.replay_logged);
         d.finish()
     }
 }
@@ -144,6 +149,8 @@ impl HubConfig {
             alter_offered_e: false,
             #[cfg(feature = "test-hooks")]
             freeze_attack: None,
+            #[cfg(feature = "test-hooks")]
+            replay_logged: false,
         }
     }
 

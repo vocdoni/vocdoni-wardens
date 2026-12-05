@@ -167,6 +167,12 @@ impl Worker {
         if e.state.is_terminal() {
             return Ok(None);
         }
+        if e.params.verified() && app.config.validator.is_none() {
+            tracing::error!(election = %hex32(&eid), "verified election, but this hub has no ballot validator: every ballot will be refused");
+        }
+        if e.params.verified() && app.config.tally_verifier.is_none() {
+            tracing::error!(election = %hex32(&eid), "verified election, but this hub has no tally verifier: no partial sum will be accepted");
+        }
         Ok(Some(Worker {
             params_digest: e.params.digest(),
             params: Arc::new(e.params),
@@ -425,6 +431,31 @@ impl Worker {
             )));
             return Ok(());
         };
+        #[cfg(feature = "test-hooks")]
+        if self.app.config.replay_logged && n > 0 {
+            let r = self.app.db.read(move |c| store::batch(c, &eid, 0)).await;
+            if let Ok(Some((_, packages, proofs))) = r
+                && let Some(p) = packages.into_iter().next()
+            {
+                batch
+                    .digests
+                    .push(wardens_protocol::package::pkg_digest(&p));
+                batch.voter_ids.push(
+                    p.get(33..65)
+                        .and_then(|s| s.try_into().ok())
+                        .unwrap_or([0; 32]),
+                );
+                batch.nonces.push(
+                    p.get(65..97)
+                        .and_then(|s| s.try_into().ok())
+                        .unwrap_or([0; 32]),
+                );
+                batch.packages.push(p);
+                if let Some(proof) = proofs.into_iter().next() {
+                    batch.proofs.push(proof);
+                }
+            }
+        }
         #[cfg(feature = "test-hooks")]
         if self.app.config.alter_offered_e
             && let (Some(p), Some(d)) = (batch.packages.first_mut(), batch.digests.first_mut())

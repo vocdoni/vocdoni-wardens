@@ -4,24 +4,26 @@
 pub mod fake_hub;
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
-use wardens_crypto::{Fp, KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
+use wardens_crypto::{Fp, KemDecapsKey, KemSeed, SharedKey, UserSigningKey, WardenSigningKey};
 use wardens_node::{Node, NodeTimeouts};
 use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
-use wardens_protocol::package::{PackageLayout, build_package, open_share, parse_package};
+use wardens_protocol::package::{Package, PackageLayout, build_package, open_share, parse_package};
 use wardens_protocol::params::{
-    ElectionParams, TrustedWardens, census_root, compute_election_id, sign_create, voter_id,
-    warden_id,
+    ElectionParams, FLAG_VERIFIED, TrustedWardens, census_root, compute_election_id, sign_create,
+    voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage};
+use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyProver};
+use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{ElectionInfo, HubToWarden, WardenToHub};
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
@@ -88,6 +90,30 @@ pub fn election(
     n_voters: usize,
     seed: u64,
 ) -> Election {
+    election_flags(members, theta, q, nf, n_voters, seed, 0)
+}
+
+/// [`election`] with `FLAG_VERIFIED`.
+pub fn verified_election(
+    members: &[usize],
+    theta: u8,
+    q: u8,
+    nf: u8,
+    n_voters: usize,
+    seed: u64,
+) -> Election {
+    election_flags(members, theta, q, nf, n_voters, seed, FLAG_VERIFIED)
+}
+
+fn election_flags(
+    members: &[usize],
+    theta: u8,
+    q: u8,
+    nf: u8,
+    n_voters: usize,
+    seed: u64,
+    flags: u8,
+) -> Election {
     let mut r = rng(seed);
     let organizer = UserSigningKey::generate(&mut r);
     let voters: Vec<UserSigningKey> = (0..n_voters)
@@ -113,7 +139,7 @@ pub fn election(
         max_value: 10,
         start: t - 10,
         end: t + 3600,
-        flags: 0,
+        flags,
         organizer_pk,
         census_root: census_root(&census).unwrap(),
         census_size: census.len() as u32,
@@ -234,6 +260,54 @@ pub fn open_node(dir: &Path, hub: &FakeHub, trusted: TrustedWardens) -> Node<Fak
     Node::open(dir, warden_sk(0), hub.clone(), trusted, test_timeouts()).unwrap()
 }
 
+/// Accepts any package that carries a proof (the node tests do not test proof systems).
+pub struct AnyProof;
+
+impl BallotValidator for AnyProof {
+    fn check(
+        &self,
+        _: &ElectionParams,
+        _: &Package,
+        proof: Option<&[u8]>,
+    ) -> Result<(), ValidityError> {
+        proof
+            .map(|_| ())
+            .ok_or(ValidityError::Invalid("missing proof".into()))
+    }
+}
+
+/// The proof [`TestProver`] returns: the counted-set digest and the sums.
+pub fn test_tally_proof(csd: &Digest, sums: &[Fp]) -> Vec<u8> {
+    let mut out = csd.to_vec();
+    for s in sums {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+pub struct TestProver;
+
+impl TallyProver for TestProver {
+    fn prove(
+        &self,
+        _: &ElectionParams,
+        _: u8,
+        csd: &Digest,
+        _: &[TallyEntry],
+        _: &[SharedKey],
+        sums: &[Fp],
+    ) -> Result<Vec<u8>, TallyProofError> {
+        Ok(test_tally_proof(csd, sums))
+    }
+}
+
+/// A node with the test validator and prover, for verified elections.
+pub fn open_verified_node(dir: &Path, hub: &FakeHub) -> Node<FakeHub> {
+    open_node(dir, hub, trusted_all())
+        .with_validator(Some(Arc::new(AnyProof)))
+        .with_tally_prover(Some(Arc::new(TestProver)))
+}
+
 pub fn test_timeouts() -> NodeTimeouts {
     NodeTimeouts {
         unreachable_destroy_after: Duration::from_secs(1),
@@ -310,13 +384,18 @@ impl Harness {
     }
 
     pub fn offer(&self, n: u32, prev: Digest, packages: &[Vec<u8>]) -> HubToWarden {
+        let proofs = if self.e.params.verified() {
+            vec![vec![1]; packages.len()]
+        } else {
+            vec![]
+        };
         HubToWarden::CustodyOffer {
             election_id: self.e.eid(),
             batch_no: n,
             prev_head: prev,
             d_b: batch_digest(&self.e.eid(), &package_digests(packages)),
             packages: packages.to_vec(),
-            proofs: vec![],
+            proofs,
         }
     }
 

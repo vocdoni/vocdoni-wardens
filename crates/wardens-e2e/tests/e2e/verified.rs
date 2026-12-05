@@ -228,11 +228,18 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
             )
             .unwrap();
     };
+    // A dishonest hub owns its database: the write-once trigger does not stop it.
+    hub_db
+        .execute_batch("DROP TRIGGER log_proofs_immutable")
+        .unwrap();
     set_proof(&[0u8; 32]);
     c.restart_warden(3).await;
     c.wait_connected(&[3], CONNECT_TIMEOUT).await;
-    // Several reconcile rounds (1 s each) try the catch-up; none stores the batch.
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Reconcile rounds try the catch-up; wait until two were refused, and none stored the batch.
+    wait_until("two refused catch-ups", Duration::from_secs(60), || async {
+        (c.warden_metrics(3).batches_refused >= 2).then_some(())
+    })
+    .await;
     assert_eq!(
         stored_packages(&c, 3),
         0,
@@ -250,9 +257,12 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_exclusion_needs_nu_minus_theta_plus_one_reports() {
-    // A long grace so the two abstains land before the result.
+    // Wardens 3-5 prove only once the hub holds the abstains of 1 and 2, so both are in the
+    // result without a long grace.
+    let hub = hub_db_path_of("v-threshold");
+    let gate = move || hub_count(&hub, "SELECT COUNT(*) FROM abstains") >= 2;
     let mut cfg = verified_cluster(5, Duration::from_secs(20));
-    cfg.hub.partial_grace = Duration::from_secs(3);
+    cfg.node_prover = Some(std::sync::Arc::new(GatedProver::new(gate)));
     let c = Cluster::start("v-threshold", cfg).await;
     let e = verified_election(&c, &[1, 2, 3, 4, 5], 3, 4).await;
     let honest: Vec<Vote> = (0..10).map(|n| (n, vec![1])).collect();

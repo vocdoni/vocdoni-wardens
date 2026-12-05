@@ -152,6 +152,13 @@ impl Core {
         blocking(move || core.with_db(f)).await
     }
 
+    /// Counts a batch the store refused for a repeated package.
+    pub(crate) fn count_refusal(&self, e: &NodeError) {
+        if matches!(e, NodeError::Store(StoreError::Duplicate { .. })) {
+            self.metrics.batch_refused();
+        }
+    }
+
     /// Fires a test crash point: the node becomes dead (socket dropped, store refuses writes).
     #[cfg(feature = "test-hooks")]
     pub(crate) fn crash_at(&self, point: hooks::NodeCrashPoint) -> bool {
@@ -344,6 +351,27 @@ impl<A: HubApi> Node<A> {
 
     pub fn warden_id(&self) -> WardenId {
         self.core.warden_id
+    }
+
+    /// Logs an error for each open verified election this node cannot serve: without a
+    /// validator it acks no batch, without a tally prover it publishes nothing.
+    pub fn log_unservable_verified(&self) -> Result<(), NodeError> {
+        let core = &self.core;
+        for eid in core.with_db(|c| store::non_terminal(c))? {
+            let Some(row) = core.with_db(|c| store::election(c, &eid))? else {
+                continue;
+            };
+            if !row.params.verified() {
+                continue;
+            }
+            if core.validator.is_none() {
+                tracing::error!(election = %hex32(&eid), "verified election, but no ballot validator: no batch will be acked");
+            }
+            if core.tally_prover.is_none() {
+                tracing::error!(election = %hex32(&eid), "verified election, but no tally prover: no sum or abstain will be published");
+            }
+        }
+        Ok(())
     }
 
     pub fn metrics(&self) -> Snapshot {

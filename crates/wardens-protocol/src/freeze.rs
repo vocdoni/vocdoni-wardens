@@ -106,6 +106,13 @@ impl FreezeCertificate {
         if self.freeze.election_id != params.election_id {
             return Err(TallyError::MismatchedInputs);
         }
+        // Count first, so a long list costs no signature checks.
+        if self.acks.len() != usize::from(params.nu) {
+            return Err(TallyError::IncompleteCertificate {
+                got: self.acks.len(),
+                nu: params.nu,
+            });
+        }
         let mut seen = BTreeSet::new();
         for ack in &self.acks {
             if ack.freeze != self.freeze {
@@ -115,12 +122,6 @@ impl FreezeCertificate {
                 return Err(TallyError::DuplicateIndex(ack.index));
             }
             ack.verify(params, trusted)?;
-        }
-        if seen.len() != usize::from(params.nu) {
-            return Err(TallyError::IncompleteCertificate {
-                got: seen.len(),
-                nu: params.nu,
-            });
         }
         Ok(())
     }

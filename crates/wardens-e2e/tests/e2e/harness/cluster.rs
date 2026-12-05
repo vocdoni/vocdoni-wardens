@@ -57,6 +57,8 @@ pub struct ClusterConfig {
     pub provers: Vec<(usize, Arc<dyn TallyProver>)>,
     /// A dishonest hub's freeze request in verified elections.
     pub freeze_attack: Option<wardens_hub::hooks::FreezeAttack>,
+    /// The hub appends batch 0's first package to every later offer (a replaying hub).
+    pub replay_logged: bool,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -90,6 +92,7 @@ impl ClusterConfig {
             without_prover: Vec::new(),
             provers: Vec::new(),
             freeze_attack: None,
+            replay_logged: false,
         }
     }
 }
@@ -152,6 +155,28 @@ fn with_capture(mut hooks: NodeHooks, i: usize, seeds: &SeedLog) -> NodeHooks {
     hooks
 }
 
+/// Data root of the cluster `name`, wiped by [`Cluster::start`].
+fn root_of(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("e2e")
+        .join(name)
+}
+
+/// The hub DB of the cluster `name`, known before it starts (for prover gates).
+pub fn hub_db_path_of(name: &str) -> PathBuf {
+    root_of(name).join("hub").join("hub.db")
+}
+
+/// `SELECT COUNT(*)` on a hub DB; 0 while it cannot be read.
+pub fn hub_count(path: &std::path::Path, sql: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .and_then(|c| {
+            c.busy_timeout(Duration::from_secs(5))?;
+            c.query_row(sql, [], |r| r.get(0))
+        })
+        .unwrap_or(0)
+}
+
 impl Cluster {
     /// Root = `CARGO_TARGET_TMPDIR/e2e/<name>`, wiped first. Hub on `127.0.0.1:0` (the bound port
     /// is reused on restart); wardens get the deterministic keys; returns once every warden has
@@ -159,9 +184,7 @@ impl Cluster {
     pub async fn start(name: &str, cfg: ClusterConfig) -> Cluster {
         init_tracing();
         assert!((1..=super::keys::MAX_WARDENS).contains(&cfg.n_wardens));
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join("e2e")
-            .join(name);
+        let root = root_of(name);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("root dir");
 
@@ -186,6 +209,7 @@ impl Cluster {
         hub_config.alter_offered_e = cfg.alter_offered_e;
         hub_config.tally_verifier = cfg.hub_tally_verifier.clone();
         hub_config.freeze_attack = cfg.freeze_attack;
+        hub_config.replay_logged = cfg.replay_logged;
         let hub = wardens_hub::run(hub_config.clone())
             .await
             .expect("hub start");
@@ -236,6 +260,15 @@ impl Cluster {
 
     pub fn hub_url(&self) -> String {
         format!("http://{}", self.hub_config.listen)
+    }
+
+    /// Counters of warden `i`.
+    pub fn warden_metrics(&self, i: usize) -> wardens_node::metrics::Snapshot {
+        self.wardens[i - 1]
+            .handle
+            .as_ref()
+            .expect("warden running")
+            .metrics()
     }
 
     /// The hub's sqlite file (tests open it next to the running hub to play a dishonest one).
@@ -572,6 +605,7 @@ impl Cluster {
                 &e.id,
                 &self.trusted,
                 &super::proofs::WitnessTallyVerifier,
+                None,
             )
             .await
         } else {

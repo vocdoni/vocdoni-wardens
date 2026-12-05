@@ -157,6 +157,44 @@ impl TallyProver for GarbageTallyProver {
     }
 }
 
+/// Holds `prove` until `gate` holds (polled every 50 ms, at most 120 s), then proves with the
+/// witness prover. Orders a warden's partial after an observable state instead of a grace
+/// period, or keeps it proving for as long as a test needs.
+pub struct GatedProver {
+    pub gate: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// How many `prove` calls started.
+    pub entered: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl GatedProver {
+    pub fn new(gate: impl Fn() -> bool + Send + Sync + 'static) -> GatedProver {
+        GatedProver {
+            gate: Arc::new(gate),
+            entered: Arc::default(),
+        }
+    }
+}
+
+impl TallyProver for GatedProver {
+    fn prove(
+        &self,
+        params: &ElectionParams,
+        index: u8,
+        counted_set_digest: &Digest,
+        entries: &[TallyEntry],
+        keys: &[SharedKey],
+        sums: &[Fp],
+    ) -> Result<Vec<u8>, TallyProofError> {
+        self.entered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !(self.gate)() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        WitnessTallyProver.prove(params, index, counted_set_digest, entries, keys, sums)
+    }
+}
+
 pub fn witness_prover() -> Option<Arc<dyn TallyProver>> {
     Some(Arc::new(WitnessTallyProver))
 }

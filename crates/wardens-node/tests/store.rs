@@ -136,6 +136,7 @@ fn pkg(tag: u8) -> PackageRow {
     PackageRow {
         digest: [tag; 32],
         voter_id: [tag.wrapping_add(100); 32],
+        nonce: Some([tag.wrapping_add(200); 32]),
         bytes: vec![tag; 8],
     }
 }
@@ -511,4 +512,90 @@ fn status_updates_do_not_rewrite_package_bytes() {
         package_bytes(&conn, &eid, 0, 63).unwrap(),
         Some(vec![63; SIZE])
     );
+}
+
+#[test]
+fn bind_freeze_acks_once_and_its_rows_are_write_once() {
+    use wardens_protocol::freeze::Freeze;
+    let dir = tmpdir("bind_freeze");
+    let eid = [8u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    let f = Freeze {
+        election_id: eid,
+        batch_count: 2,
+        manifest_head: [1; 32],
+        exclusion_digest: [2; 32],
+        counted_set_digest: [3; 32],
+    };
+    let (b, first) = bind_freeze(&mut conn, &f, || Ok(WardenToHub::Ok)).unwrap();
+    assert_eq!(b, Binding::Fresh);
+    let (b, again) = bind_freeze(&mut conn, &f, || panic!("signed twice")).unwrap();
+    assert_eq!((b, again), (Binding::Same, first));
+    assert_eq!(acked_freeze(&conn, &eid).unwrap(), Some(f.clone()));
+    for sql in [
+        "UPDATE freeze_ack SET message = x'00'",
+        "DELETE FROM freeze_ack",
+    ] {
+        assert!(conn.execute(sql, []).is_err(), "{sql}");
+    }
+    let other = Freeze {
+        counted_set_digest: [4; 32],
+        ..f.clone()
+    };
+    let (b, _) = bind_freeze(&mut conn, &other, || panic!("signed a conflict")).unwrap();
+    assert_eq!(b, Binding::Conflict);
+    assert!(is_halted(&conn, &eid).unwrap());
+    assert!(matches!(
+        bind_freeze(&mut conn, &f, || panic!("signed when halted")),
+        Err(StoreError::Halted(_))
+    ));
+    assert_eq!(acked_freeze(&conn, &eid).unwrap(), Some(f));
+}
+
+#[test]
+fn version1_and_2_databases_gain_freeze_acks_and_nonces() {
+    for from in [1i64, 2] {
+        let dir = tmpdir(&format!("migrate_v{from}"));
+        let path = dir.join("warden.db");
+        let eid = [9u8; 32];
+        {
+            let mut conn = node_with_election(&dir, eid);
+            let mut bytes = vec![0u8; 120];
+            bytes[65..97].copy_from_slice(&[7; 32]);
+            let row = PackageRow {
+                digest: [1; 32],
+                voter_id: [2; 32],
+                nonce: Some([7; 32]),
+                bytes,
+            };
+            store_pending(&mut conn, &eid, 0, &[0; 32], &[5; 32], &[row]).unwrap();
+            // Back to the older layout: no nonce column, and before version 2 no freeze_ack.
+            conn.execute_batch(
+                "DROP INDEX packages_by_nonce; ALTER TABLE packages DROP COLUMN nonce;",
+            )
+            .unwrap();
+            if from == 1 {
+                conn.execute_batch(
+                    "DROP TRIGGER freeze_ack_immutable; DROP TRIGGER freeze_ack_no_delete;
+                     DROP TABLE freeze_ack;",
+                )
+                .unwrap();
+            }
+            conn.pragma_update(None, "user_version", from).unwrap();
+        }
+        let conn = open(&path).unwrap();
+        assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
+        let nonce: Vec<u8> = conn
+            .query_row("SELECT nonce FROM packages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(nonce, vec![7u8; 32], "filled from the stored bytes");
+        assert_eq!(acked_freeze(&conn, &eid).unwrap(), None);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('packages_by_nonce', 'freeze_ack_immutable')"
+            ),
+            2
+        );
+    }
 }
