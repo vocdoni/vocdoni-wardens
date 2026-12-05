@@ -232,6 +232,16 @@ pub fn open_share(
     dk: &KemDecapsKey,
     pkg: &Package,
 ) -> Result<Zeroizing<Vec<Fp>>, OpenError> {
+    open_share_keyed(params, index, dk, pkg).map(|(shares, _)| shares)
+}
+
+/// [`open_share`] that also returns `K_i`, the private input of a tally proof.
+pub fn open_share_keyed(
+    params: &ElectionParams,
+    index: u8,
+    dk: &KemDecapsKey,
+    pkg: &Package,
+) -> Result<(Zeroizing<Vec<Fp>>, SharedKey), OpenError> {
     let nf = usize::from(params.num_fields);
     let i = usize::from(index).checked_sub(1).ok_or(OpenError::Index)?;
     let ct = pkg.cts.get(i).ok_or(OpenError::Index)?;
@@ -243,9 +253,8 @@ pub fn open_share(
     if !bool::from(got.ct_eq(expected)) {
         return Err(OpenError::BadTransport);
     }
-    Ok(Zeroizing::new(
-        e.iter().zip(mask.iter()).map(|(e, m)| *e - *m).collect(),
-    ))
+    let shares = Zeroizing::new(e.iter().zip(mask.iter()).map(|(e, m)| *e - *m).collect());
+    Ok((shares, k))
 }
 
 /// Submission envelope (D4.5): voter -> sequencer -> hub, never sent to wardens.

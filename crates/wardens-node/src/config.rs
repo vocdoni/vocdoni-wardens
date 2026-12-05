@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wardens_protocol::params::TrustedWardens;
+use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::routes;
 
@@ -47,6 +48,8 @@ pub struct WardenConfig {
     pub timeouts: NodeTimeouts,
     /// Ballot proof checker for verified elections; `None` refuses every verified batch.
     pub validator: Option<Arc<dyn BallotValidator>>,
+    /// Tally prover for verified elections; `None` publishes no sum or abstain in them.
+    pub tally_prover: Option<Arc<dyn TallyProver>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::NodeHooks,
 }
@@ -59,6 +62,7 @@ impl WardenConfig {
             trusted,
             timeouts: NodeTimeouts::default(),
             validator: None,
+            tally_prover: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::NodeHooks::default(),
         }

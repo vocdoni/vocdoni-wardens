@@ -6,11 +6,16 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
 use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::freeze::{
+    Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
+};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, PartialResult,
+    Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
+    PartialResult, select_counted,
 };
+use wardens_protocol::tally_proof::{TallyEntry, tally_entry};
 use wardens_protocol::wire::{AdmissionError, decode, encode};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
@@ -142,6 +147,45 @@ CREATE TABLE IF NOT EXISTS log_proofs (
 ) STRICT;
 "#;
 
+/// Version 2 to 3: the verified-mode freeze, its acks and certificate, the tally proofs of
+/// accepted partials and the partials refused for a missing or failing proof.
+pub const MIGRATE_V2_TO_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS freezes (
+    election_id        BLOB PRIMARY KEY REFERENCES elections(election_id),
+    counted_set_digest BLOB NOT NULL,
+    certificate        BLOB                       -- postcard FreezeCertificate, once all nu acks are in
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS freezes_set_once BEFORE UPDATE ON freezes
+WHEN OLD.certificate IS NOT NULL OR NEW.counted_set_digest != OLD.counted_set_digest
+BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
+CREATE TRIGGER IF NOT EXISTS freezes_no_delete BEFORE DELETE ON freezes
+BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
+
+CREATE TABLE IF NOT EXISTS freeze_acks (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    ack         BLOB NOT NULL,                    -- postcard FreezeAck over the stored freeze
+    PRIMARY KEY (election_id, idx)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS partial_proofs (
+    election_id BLOB NOT NULL,
+    idx         INTEGER NOT NULL,
+    proof       BLOB NOT NULL,
+    PRIMARY KEY (election_id, idx),
+    FOREIGN KEY (election_id, idx) REFERENCES partials(election_id, idx)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS rejected_partials (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    partial     BLOB NOT NULL,                    -- postcard PartialResult (first one kept)
+    reason      TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY (election_id, idx)
+) STRICT;
+"#;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HubStoreError {
     #[error("sqlite: {0}")]
@@ -161,8 +205,9 @@ pub enum HubStoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout, which is
-/// identical to version 1; version 2 adds `log_proofs` ([`MIGRATE_V1_TO_V2`]).
-pub const HUB_SCHEMA_VERSION: i64 = 2;
+/// identical to version 1; version 2 adds `log_proofs` ([`MIGRATE_V1_TO_V2`]) and version 3 the
+/// verified-tally tables ([`MIGRATE_V2_TO_V3`]).
+pub const HUB_SCHEMA_VERSION: i64 = 3;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to
 /// [`HUB_SCHEMA_VERSION`] in one IMMEDIATE transaction. A newer version is refused.
@@ -177,11 +222,14 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     if version(&conn)? != HUB_SCHEMA_VERSION {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match version(&tx)? {
-            v @ (0 | 1) => {
+            v @ 0..=2 => {
                 if v == 0 {
                     tx.execute_batch(HUB_SCHEMA)?;
                 }
-                tx.execute_batch(MIGRATE_V1_TO_V2)?;
+                if v <= 1 {
+                    tx.execute_batch(MIGRATE_V1_TO_V2)?;
+                }
+                tx.execute_batch(MIGRATE_V2_TO_V3)?;
                 tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
                 tx.commit()?;
                 tracing::info!("hub.db at schema version {HUB_SCHEMA_VERSION} (from {v})");
@@ -777,6 +825,32 @@ pub fn batch(
     eid: &ElectionId,
     n: u32,
 ) -> Result<Option<StoredBatch>, HubStoreError> {
+    let Some((entry, packages)) = batch_packages(conn, eid, n)? else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT proof FROM log_proofs WHERE election_id = ?1 AND batch_no = ?2 ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut proofs = Vec::new();
+    for r in rows {
+        proofs.push(r?);
+    }
+    if !proofs.is_empty() && proofs.len() != packages.len() {
+        return Err(HubStoreError::Corrupt("log_proofs"));
+    }
+    Ok(Some((entry, packages, proofs)))
+}
+
+/// A log entry and its packages in position order.
+pub type StoredPackages = (LogEntryInfo, Vec<Vec<u8>>);
+
+/// One log entry with its packages in position order (no proofs).
+pub fn batch_packages(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Option<StoredPackages>, HubStoreError> {
     let row = conn
         .query_row(
             "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries WHERE election_id = ?1 AND batch_no = ?2",
@@ -805,18 +879,7 @@ pub fn batch(
     for r in rows {
         packages.push(r?);
     }
-    let mut stmt = conn.prepare(
-        "SELECT proof FROM log_proofs WHERE election_id = ?1 AND batch_no = ?2 ORDER BY position",
-    )?;
-    let rows = stmt.query_map(params![eid.as_slice(), n], |r| r.get::<_, Vec<u8>>(0))?;
-    let mut proofs = Vec::new();
-    for r in rows {
-        proofs.push(r?);
-    }
-    if !proofs.is_empty() && proofs.len() != packages.len() {
-        return Err(HubStoreError::Corrupt("log_proofs"));
-    }
-    Ok(Some((entry, packages, proofs)))
+    Ok(Some((entry, packages)))
 }
 
 /// Every stored report with its `frozen` flag, `ORDER BY idx`.
@@ -999,6 +1062,252 @@ pub fn stored_result(
         )
         .optional()?;
     Ok(b.map(|b| decode(&b)).transpose()?)
+}
+
+// ------------------------------------------------------------------ verified tally
+
+/// Every committed package in log order (`select_counted` input).
+pub fn logged_packages(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<LoggedPackage>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT batch_no, position, voter_id, pkg_digest FROM log_packages
+         WHERE election_id = ?1 ORDER BY batch_no, position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((
+            r.get::<_, u32>(0)?,
+            r.get::<_, u32>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+            r.get::<_, Vec<u8>>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (batch_no, position, voter, digest) = r?;
+        out.push(LoggedPackage {
+            batch_no,
+            position,
+            voter_id: d32(voter)?,
+            digest: d32(digest)?,
+        });
+    }
+    Ok(out)
+}
+
+/// The counted set of the frozen exclusion set, from the hub's own log.
+fn counted(conn: &Connection, eid: &ElectionId) -> Result<Vec<LoggedPackage>, HubStoreError> {
+    let set = stored_exclusion_set(conn, eid)?.ok_or(HubStoreError::NotFound)?;
+    Ok(select_counted(&logged_packages(conn, eid)?, &set.as_set()))
+}
+
+/// Stores the counted-set digest of the frozen exclusion set once and returns it. Idempotent:
+/// the log and `X` are immutable by then, so a recomputation after a crash gives the same value.
+pub fn ensure_freeze(conn: &mut Connection, eid: &ElectionId) -> Result<Digest, HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let stored: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT counted_set_digest FROM freezes WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(d) = stored {
+        return d32(d);
+    }
+    let digest = counted_set_digest(eid, &counted(&tx, eid)?);
+    tx.execute(
+        "INSERT INTO freezes (election_id, counted_set_digest) VALUES (?1, ?2)",
+        params![eid.as_slice(), digest.as_slice()],
+    )?;
+    tx.commit()?;
+    Ok(digest)
+}
+
+/// The stored freeze (manifest, `X`, counted-set digest), once [`ensure_freeze`] ran.
+pub fn stored_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freeze>, HubStoreError> {
+    let digest: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT counted_set_digest FROM freezes WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let (Some(digest), Some(m), Some(set)) = (
+        digest,
+        stored_manifest(conn, eid)?,
+        stored_exclusion_set(conn, eid)?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(Freeze {
+        election_id: *eid,
+        batch_count: m.batch_count,
+        manifest_head: m.manifest_head,
+        exclusion_digest: set.exclusion_digest,
+        counted_set_digest: d32(digest)?,
+    }))
+}
+
+/// The freeze request every warden gets: the stored freeze with the frozen reports.
+pub fn freeze_request(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<FreezeRequest>, HubStoreError> {
+    let Some(freeze) = stored_freeze(conn, eid)? else {
+        return Ok(None);
+    };
+    let (Some(manifest), Some(set)) = (
+        stored_manifest(conn, eid)?,
+        stored_exclusion_set(conn, eid)?,
+    ) else {
+        return Ok(None);
+    };
+    let reports = reports(conn, eid)?
+        .into_iter()
+        .filter_map(|(r, frozen)| frozen.then_some(r))
+        .collect();
+    Ok(Some(FreezeRequest {
+        manifest,
+        set,
+        reports,
+        counted_set_digest: freeze.counted_set_digest,
+    }))
+}
+
+/// Stores a verified ack over the stored freeze (first one per index kept).
+pub fn insert_freeze_ack(conn: &Connection, ack: &FreezeAck) -> Result<(), HubStoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO freeze_acks (election_id, idx, ack) VALUES (?1, ?2, ?3)",
+        params![ack.freeze.election_id.as_slice(), ack.index, encode(ack)?],
+    )?;
+    Ok(())
+}
+
+/// Stored freeze acks, `ORDER BY idx`.
+pub fn freeze_acks(conn: &Connection, eid: &ElectionId) -> Result<Vec<FreezeAck>, HubStoreError> {
+    let mut stmt =
+        conn.prepare("SELECT ack FROM freeze_acks WHERE election_id = ?1 ORDER BY idx")?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(decode(&r?)?);
+    }
+    Ok(out)
+}
+
+pub fn store_certificate(
+    conn: &Connection,
+    eid: &ElectionId,
+    cert: &FreezeCertificate,
+) -> Result<(), HubStoreError> {
+    conn.execute(
+        "UPDATE freezes SET certificate = ?2 WHERE election_id = ?1 AND certificate IS NULL",
+        params![eid.as_slice(), encode(cert)?],
+    )?;
+    Ok(())
+}
+
+pub fn freeze_certificate(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<FreezeCertificate>, HubStoreError> {
+    let b: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            "SELECT certificate FROM freezes WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(b.flatten().map(|b| decode(&b)).transpose()?)
+}
+
+/// The counted-set digest and warden `index`'s tally entries, rebuilt from the hub's own log:
+/// the public input of that warden's tally proof.
+pub fn counted_entries(
+    conn: &Connection,
+    params: &ElectionParams,
+    index: u8,
+) -> Result<(Digest, Vec<TallyEntry>), HubStoreError> {
+    let eid = &params.election_id;
+    let counted = counted(conn, eid)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT bytes FROM log_packages WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+    )?;
+    let mut entries = Vec::with_capacity(counted.len());
+    for p in &counted {
+        let bytes: Vec<u8> = stmt
+            .query_row(params![eid.as_slice(), p.batch_no, p.position], |r| {
+                r.get(0)
+            })?;
+        entries.push(
+            tally_entry(params, index, &bytes)
+                .map_err(|_| HubStoreError::Corrupt("logged package"))?,
+        );
+    }
+    Ok((counted_set_digest(eid, &counted), entries))
+}
+
+/// Stores a proof-checked partial and its tally proof in one transaction.
+pub fn insert_proven_partial(
+    conn: &mut Connection,
+    p: &PartialResult,
+    proof: &[u8],
+    now: i64,
+) -> Result<bool, HubStoreError> {
+    let tx = conn.transaction()?;
+    let fresh = insert_partial(&tx, p, now)?;
+    if fresh {
+        tx.execute(
+            "INSERT INTO partial_proofs (election_id, idx, proof) VALUES (?1, ?2, ?3)",
+            params![p.election_id.as_slice(), p.index, proof],
+        )?;
+    }
+    tx.commit()?;
+    Ok(fresh)
+}
+
+pub fn partial_proof(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+) -> Result<Option<Vec<u8>>, HubStoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT proof FROM partial_proofs WHERE election_id = ?1 AND idx = ?2",
+            params![eid.as_slice(), index],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn has_partial(conn: &Connection, eid: &ElectionId, index: u8) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM partials WHERE election_id = ?1 AND idx = ?2")?
+        .exists(params![eid.as_slice(), index])?)
+}
+
+/// Records a partial refused for a missing or failing tally proof (first one per index kept);
+/// it counts as absent.
+pub fn insert_rejected(
+    conn: &Connection,
+    p: &PartialResult,
+    reason: &str,
+    now: i64,
+) -> Result<(), HubStoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO rejected_partials (election_id, idx, partial, reason, received_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![p.election_id.as_slice(), p.index, encode(p)?, reason, now],
+    )?;
+    Ok(())
+}
+
+pub fn is_rejected(conn: &Connection, eid: &ElectionId, index: u8) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM rejected_partials WHERE election_id = ?1 AND idx = ?2")?
+        .exists(params![eid.as_slice(), index])?)
 }
 
 // ------------------------------------------------------------------ async wrapper

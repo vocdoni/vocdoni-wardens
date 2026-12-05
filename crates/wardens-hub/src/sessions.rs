@@ -61,6 +61,11 @@ impl EncodedPush {
             msg: Bytes::from(encode(msg).ok()?),
         })
     }
+
+    /// Encoded size of the message (the frame adds only its id).
+    pub fn byte_len(&self) -> usize {
+        self.msg.len()
+    }
 }
 
 /// One queued frame; the session writes `varint(id) || msg`.
@@ -101,6 +106,8 @@ fn push_election(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::ElectionFailed { election_id, .. } => Some(*election_id),
         HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
+        HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
+        HubToWarden::FreezeCertificate { certificate } => Some(certificate.freeze.election_id),
         HubToWarden::Challenge { .. }
         | HubToWarden::SessionAccepted { .. }
         | HubToWarden::Ok
@@ -379,6 +386,25 @@ fn on_frame(
                 }),
             )
         }
+        WardenToHub::FreezeAck(ack) => {
+            let from = *from;
+            (
+                ack.freeze.election_id,
+                Box::new(move |reply| ElectionCmd::FreezeAck { from, ack, reply }),
+            )
+        }
+        WardenToHub::ProvenPartial { partial, proof } => {
+            let from = *from;
+            (
+                partial.election_id,
+                Box::new(move |reply| ElectionCmd::ProvenPartial {
+                    from,
+                    partial,
+                    proof,
+                    reply,
+                }),
+            )
+        }
         WardenToHub::Ok | WardenToHub::Error { .. } => return,
         WardenToHub::SessionAuth { .. }
         | WardenToHub::ElectionKey(_)
@@ -489,6 +515,25 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
                 ElectionCmd::Abstain {
                     from,
                     abstain,
+                    reply,
+                },
+            );
+        }
+        WardenToHub::FreezeAck(ack) => {
+            let (reply, _) = oneshot::channel();
+            route(
+                &ack.freeze.election_id.clone(),
+                ElectionCmd::FreezeAck { from, ack, reply },
+            );
+        }
+        WardenToHub::ProvenPartial { partial, proof } => {
+            let (reply, _) = oneshot::channel();
+            route(
+                &partial.election_id.clone(),
+                ElectionCmd::ProvenPartial {
+                    from,
+                    partial,
+                    proof,
                     reply,
                 },
             );

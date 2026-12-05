@@ -5,8 +5,8 @@ use std::time::Duration;
 use wardens_protocol::ElectionId;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
-    ApiError, BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, LogResponse,
-    MAX_BODY_BYTES, ManifestResponse, decode, routes,
+    ApiError, BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse,
+    LogResponse, MAX_BODY_BYTES, ManifestResponse, decode, routes,
 };
 
 use crate::error::NodeError;
@@ -31,6 +31,11 @@ pub trait HubApi: Send + Sync {
         &self,
         id: &ElectionId,
     ) -> impl Future<Output = Result<ExclusionsResponse, NodeError>> + Send;
+    /// Verified elections: the freeze request and certificate, each once it exists.
+    fn freeze(
+        &self,
+        id: &ElectionId,
+    ) -> impl Future<Output = Result<FreezeResponse, NodeError>> + Send;
 }
 
 /// Largest accepted `GET /log` response. The log carries every custody certificate (about
@@ -126,5 +131,9 @@ impl HubApi for HttpHubApi {
 
     async fn exclusions(&self, id: &ElectionId) -> Result<ExclusionsResponse, NodeError> {
         Ok(decode(&self.get(&routes::exclusions(id)).await?)?)
+    }
+
+    async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, NodeError> {
+        Ok(decode(&self.get(&routes::freeze(id)).await?)?)
     }
 }

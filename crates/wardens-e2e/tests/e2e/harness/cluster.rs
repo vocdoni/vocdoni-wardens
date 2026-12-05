@@ -15,6 +15,7 @@ use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally_proof::{TallyProver, TallyVerifier};
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{
     BatchCommittedResponse, HubToWarden, ResultResponse, WardenToHub, hex32,
@@ -47,6 +48,15 @@ pub struct ClusterConfig {
     pub without_validator: Vec<usize>,
     /// The hub flips a bit of `e` in every custody offer (a dishonest hub).
     pub alter_offered_e: bool,
+    /// The hub's tally verifier (`None`: verified elections are refused).
+    pub hub_tally_verifier: Option<Arc<dyn TallyVerifier>>,
+    /// Every warden's tally prover, except the wardens in `without_prover` and `provers`.
+    pub node_prover: Option<Arc<dyn TallyProver>>,
+    pub without_prover: Vec<usize>,
+    /// Per-warden prover overrides (a lying warden).
+    pub provers: Vec<(usize, Arc<dyn TallyProver>)>,
+    /// A dishonest hub's freeze request in verified elections.
+    pub freeze_attack: Option<wardens_hub::hooks::FreezeAttack>,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -75,6 +85,11 @@ impl ClusterConfig {
             node_validator: None,
             without_validator: Vec::new(),
             alter_offered_e: false,
+            hub_tally_verifier: None,
+            node_prover: None,
+            without_prover: Vec::new(),
+            provers: Vec::new(),
+            freeze_attack: None,
         }
     }
 }
@@ -169,6 +184,8 @@ impl Cluster {
         hub_config.hooks = cfg.hub_hooks.clone();
         hub_config.validator = cfg.hub_validator.clone();
         hub_config.alter_offered_e = cfg.alter_offered_e;
+        hub_config.tally_verifier = cfg.hub_tally_verifier.clone();
+        hub_config.freeze_attack = cfg.freeze_attack;
         let hub = wardens_hub::run(hub_config.clone())
             .await
             .expect("hub start");
@@ -185,6 +202,11 @@ impl Cluster {
             if !cfg.without_validator.contains(&i) {
                 config.validator = cfg.node_validator.clone();
             }
+            config.tally_prover = match cfg.provers.iter().find(|(w, _)| *w == i) {
+                Some((_, p)) => Some(p.clone()),
+                None if cfg.without_prover.contains(&i) => None,
+                None => cfg.node_prover.clone(),
+            };
             let hooks = cfg.node_hooks.get(i - 1).cloned().unwrap_or_default();
             config.hooks = with_capture(hooks, i, &seeds);
             let handle = wardens_node::run(config.clone())
@@ -538,15 +560,24 @@ impl Cluster {
     }
 
     /// Runs the SDK's independent verification (D7.7) with the local trusted set and checks the
-    /// verified tally.
+    /// verified tally; a verified election is checked with its tally proofs.
     pub async fn assert_verified(
         &self,
         e: &Election,
         expected: &[u64],
     ) -> wardens_sdk::VerifiedOutcome {
-        let out = wardens_sdk::verify_election(&self.client(), &e.id, &self.trusted)
+        let out = if e.params.verified() {
+            wardens_sdk::verify_verified_election(
+                &self.client(),
+                &e.id,
+                &self.trusted,
+                &super::proofs::WitnessTallyVerifier,
+            )
             .await
-            .expect("verify_election");
+        } else {
+            wardens_sdk::verify_election(&self.client(), &e.id, &self.trusted).await
+        }
+        .expect("verify_election");
         assert_eq!(out.tally, expected, "verified tally");
         out
     }

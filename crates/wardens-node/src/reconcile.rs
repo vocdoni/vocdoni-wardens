@@ -228,6 +228,18 @@ impl<A: HubApi> Node<A> {
                 if let Some(m) = self.api.manifest(&eid).await? {
                     self.on_tally_start(&m).await?;
                 }
+                if row.params.verified() {
+                    // Ack the freeze (or re-send the stored ack), then publish under a certificate.
+                    let freeze = self.api.freeze(&eid).await?;
+                    let mut out = Vec::new();
+                    if let Some(req) = freeze.request {
+                        out.extend(reply(self.on_freeze_request(&req).await?));
+                    }
+                    if let Some(cert) = freeze.certificate {
+                        out.extend(reply(self.on_freeze_certificate(&cert).await?));
+                    }
+                    return Ok(out);
+                }
                 match self.api.exclusions(&eid).await?.set {
                     Some(set) => Ok(reply(self.on_exclusion_set(&set).await?)),
                     None => Ok(Vec::new()),

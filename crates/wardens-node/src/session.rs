@@ -466,7 +466,8 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         config.trusted.clone(),
         config.timeouts.clone(),
     )?
-    .with_validator(config.validator.clone());
+    .with_validator(config.validator.clone())
+    .with_tally_prover(config.tally_prover.clone());
     #[cfg(feature = "test-hooks")]
     let node = node.with_hooks(config.hooks.clone());
     let node = blocking(move || {

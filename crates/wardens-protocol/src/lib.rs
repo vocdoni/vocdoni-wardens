@@ -14,12 +14,14 @@ pub mod batch;
 pub mod ceremony;
 pub mod encoding;
 pub mod error;
+pub mod freeze;
 pub mod package;
 pub mod params;
 pub mod session;
 pub mod state;
 pub mod tags;
 pub mod tally;
+pub mod tally_proof;
 pub mod validator;
 pub mod wire;
 

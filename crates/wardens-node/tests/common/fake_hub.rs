@@ -7,7 +7,7 @@ use wardens_protocol::ElectionId;
 use wardens_protocol::batch::LogEntryInfo;
 use wardens_protocol::tally::{ExclusionSet, FinalManifest};
 use wardens_protocol::wire::{
-    BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, LogResponse,
+    BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, LogResponse,
 };
 
 #[derive(Default)]
@@ -98,5 +98,13 @@ impl HubApi for FakeHub {
             late_reports: vec![],
             set: s.set.clone(),
         }))
+    }
+
+    async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, NodeError> {
+        self.check(id)?;
+        Ok(FreezeResponse {
+            request: None,
+            certificate: None,
+        })
     }
 }

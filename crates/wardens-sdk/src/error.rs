@@ -58,6 +58,46 @@ pub enum VerifyError {
     ResultMismatch,
     #[error("failed state claimed but the partials are consistent")]
     FailureNotProven,
+    #[error("a verified election needs a tally verifier and its tally evidence")]
+    TallyVerifierRequired,
+    #[error("not a verified election")]
+    NotVerifiedElection,
+    #[error("no freeze certificate published")]
+    MissingFreezeCertificate,
+    #[error("freeze certificate does not match the manifest, exclusion set or counted set")]
+    FreezeMismatch,
+    #[error("batch {0}: packages do not match K or D_b of the log")]
+    BatchDataMismatch(u32),
+    #[error("batch {batch_no} position {position}: package does not parse")]
+    MalformedPackage { batch_no: u32, position: u32 },
+    #[error("no tally proof for the partial of index {0}")]
+    MissingTallyProof(u8),
+    #[error("tally proof of index {index}: {reason}")]
+    TallyProof { index: u8, reason: String },
+    #[error("index {0} published more than one partial or abstain")]
+    DuplicateRecord(u8),
+}
+
+/// Why a logged receipt package is not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum NotCounted {
+    #[error("a later package of the same voter replaced it")]
+    Superseded,
+    #[error("it is in the exclusion set")]
+    Excluded,
+}
+
+/// Outcome of `verify_ballot_counted` other than counted.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ReceiptError {
+    #[error("verification: {0}")]
+    Verify(#[from] VerifyError),
+    #[error("the receipt package is not in the log")]
+    NotFound,
+    #[error("the receipt package is logged but not counted: {0}")]
+    NotCounted(NotCounted),
+    #[error("the election is {0:?}: no verified tally")]
+    NoTally(ElectionState),
 }
 
 #[derive(Debug, Error)]

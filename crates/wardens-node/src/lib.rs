@@ -40,6 +40,7 @@ use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
 use wardens_protocol::package::{open_share, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, warden_id};
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode, hex32};
 use wardens_protocol::{ElectionId, WardenId};
@@ -67,6 +68,8 @@ pub(crate) struct Core {
     pub(crate) trusted: TrustedWardens,
     /// Checks the ballot proofs of verified elections; without one such batches get no ack.
     pub(crate) validator: Option<Arc<dyn BallotValidator>>,
+    /// Proves the partial sums of verified elections; without one such elections get nothing.
+    pub(crate) tally_prover: Option<Arc<dyn TallyProver>>,
     pub(crate) timeouts: NodeTimeouts,
     pub(crate) metrics: Metrics,
     /// Preflight F11: set by `kill()` and by crash points; every loop selects on it and the
@@ -250,6 +253,8 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::ElectionFailed { election_id, .. } => Some(*election_id),
         HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
+        HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
+        HubToWarden::FreezeCertificate { certificate } => Some(certificate.freeze.election_id),
         HubToWarden::Challenge { .. }
         | HubToWarden::SessionAccepted { .. }
         | HubToWarden::Ok
@@ -281,6 +286,7 @@ impl<A: HubApi> Node<A> {
                 secrets,
                 trusted,
                 validator: None,
+                tally_prover: None,
                 timeouts,
                 metrics: Metrics::default(),
                 dead: watch::Sender::new(false),
@@ -313,6 +319,15 @@ impl<A: HubApi> Node<A> {
         match Arc::get_mut(&mut self.core) {
             Some(core) => core.validator = validator,
             None => tracing::error!("with_validator called on a shared node; not installed"),
+        }
+        self
+    }
+
+    /// Installs the tally prover of verified elections; call before the node is shared.
+    pub fn with_tally_prover(mut self, prover: Option<Arc<dyn TallyProver>>) -> Node<A> {
+        match Arc::get_mut(&mut self.core) {
+            Some(core) => core.tally_prover = prover,
+            None => tracing::error!("with_tally_prover called on a shared node; not installed"),
         }
         self
     }
@@ -409,6 +424,13 @@ impl<A: HubApi> Node<A> {
             HubToWarden::ExclusionSet { set } => {
                 self.on_exclusion_set(&set).await.map(|o| (o, None))
             }
+            HubToWarden::FreezeRequest { request } => {
+                self.on_freeze_request(&request).await.map(|o| (o, None))
+            }
+            HubToWarden::FreezeCertificate { certificate } => self
+                .on_freeze_certificate(&certificate)
+                .await
+                .map(|o| (o, None)),
             HubToWarden::Finished { election_id } => self
                 .on_terminal(election_id, ElectionState::Finished)
                 .await

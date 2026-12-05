@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wardens_crypto::WardenPublicKey;
+use wardens_protocol::tally_proof::TallyVerifier;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{DEFAULT_MAX_BATCH, DEFAULT_MAX_QUEUED_BATCHES};
 
@@ -73,6 +74,9 @@ pub struct HubConfig {
     pub timeouts: HubTimeouts,
     /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
     pub validator: Option<Arc<dyn BallotValidator>>,
+    /// Checks the tally proof of every partial of a verified election; without one, verified
+    /// elections are refused.
+    pub tally_verifier: Option<Arc<dyn TallyVerifier>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::HubHooks,
     /// Test hook: startup pause after the listener is bound and before persisted elections
@@ -84,6 +88,10 @@ pub struct HubConfig {
     /// custody offer (after admission, with `D_b` recomputed). Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub alter_offered_e: bool,
+    /// Test hook: a dishonest hub's freeze request in verified elections. Kept out of
+    /// `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub freeze_attack: Option<crate::hooks::FreezeAttack>,
 }
 
 impl fmt::Debug for HubConfig {
@@ -97,11 +105,16 @@ impl fmt::Debug for HubConfig {
             .field("batch_queue_wait", &self.batch_queue_wait)
             .field("max_batch_waiters", &self.max_batch_waiters)
             .field("timeouts", &self.timeouts)
-            .field("validator", &self.validator.as_ref().map(|_| "<validator>"));
+            .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
+            .field(
+                "tally_verifier",
+                &self.tally_verifier.as_ref().map(|_| "<tally verifier>"),
+            );
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
             .field("recovery_delay", &self.recovery_delay)
-            .field("alter_offered_e", &self.alter_offered_e);
+            .field("alter_offered_e", &self.alter_offered_e)
+            .field("freeze_attack", &self.freeze_attack);
         d.finish()
     }
 }
@@ -122,12 +135,15 @@ impl HubConfig {
             max_batch_waiters: DEFAULT_MAX_QUEUED_BATCHES,
             timeouts: HubTimeouts::default(),
             validator: None,
+            tally_verifier: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::HubHooks::default(),
             #[cfg(feature = "test-hooks")]
             recovery_delay: None,
             #[cfg(feature = "test-hooks")]
             alter_offered_e: false,
+            #[cfg(feature = "test-hooks")]
+            freeze_attack: None,
         }
     }
 

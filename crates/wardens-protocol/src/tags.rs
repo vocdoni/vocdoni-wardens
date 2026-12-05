@@ -14,6 +14,8 @@ pub mod hash {
     pub const KEY_SET_DIGEST: &str = "key-set-digest";
     pub const MANIFEST: &str = "manifest";
     pub const EXCLUSION: &str = "exclusion";
+    pub const COUNTED_SET: &str = "counted-set";
+    pub const TALLY_PROOF: &str = "tally-proof";
 }
 
 /// Tags of signed messages `"vocdoni-wardens v1 " + tag || 0x00 || body`.
@@ -27,4 +29,6 @@ pub mod sig {
     pub const EXCLUSION_REPORT: &str = "exclusion-report";
     pub const ABSTAIN: &str = "abstain";
     pub const PARTIAL: &str = "partial";
+    pub const FREEZE_ACK: &str = "freeze-ack";
+    pub const PARTIAL_PROVEN: &str = "partial-proven";
 }

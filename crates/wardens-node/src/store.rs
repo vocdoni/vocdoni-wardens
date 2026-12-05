@@ -2,6 +2,7 @@
 //! here (D8): the election seed is a file (`secrets.rs`), so `secure_delete` is off.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyAck, LogEntryInfo};
+use wardens_protocol::freeze::Freeze;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage};
@@ -95,6 +96,17 @@ CREATE TABLE IF NOT EXISTS tally_output (
     message     BLOB NOT NULL                     -- postcard WardenToHub, sent byte-identical
 ) STRICT;
 
+-- Verified elections: the one freeze this warden acked, written once.
+CREATE TABLE IF NOT EXISTS freeze_ack (
+    election_id BLOB PRIMARY KEY,
+    freeze      BLOB NOT NULL,                    -- postcard Freeze
+    message     BLOB NOT NULL                     -- postcard WardenToHub::FreezeAck, re-sent unchanged
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS freeze_ack_immutable BEFORE UPDATE ON freeze_ack
+BEGIN SELECT RAISE(ABORT, 'freeze_ack is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS freeze_ack_no_delete BEFORE DELETE ON freeze_ack
+BEGIN SELECT RAISE(ABORT, 'freeze_ack is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS tally_manifest_immutable BEFORE UPDATE ON tally_manifest
 BEGIN SELECT RAISE(ABORT, 'tally_manifest is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS tally_exclusion_immutable BEFORE UPDATE ON tally_exclusion
@@ -126,8 +138,9 @@ pub enum StoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout with
-/// `bytes` and `status` in one `packages` row; [`open`] migrates it in place.
-pub const NODE_SCHEMA_VERSION: i64 = 1;
+/// `bytes` and `status` in one `packages` row; [`open`] migrates it in place. Version 2 adds
+/// `freeze_ack`, which `NODE_SCHEMA` creates if missing.
+pub const NODE_SCHEMA_VERSION: i64 = 2;
 
 /// `packages` columns of the version 0 layout, in table order.
 const V0_PACKAGE_COLUMNS: [&str; 7] = [
@@ -173,6 +186,13 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match schema_version(&tx)? {
         NODE_SCHEMA_VERSION => return Ok(()),
+        1 => {
+            tx.execute_batch(NODE_SCHEMA)?;
+            tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
+            tx.commit()?;
+            tracing::info!("warden.db migrated to schema version {NODE_SCHEMA_VERSION} (from 1)");
+            return Ok(());
+        }
         0 => {}
         v => {
             return Err(StoreError::Schema(format!(
@@ -353,6 +373,58 @@ pub fn bound_tally_inputs(
             .map_err(|_| StoreError::Decode(wardens_protocol::error::DecodeError::Truncated))
     };
     Ok(Some((to32(head)?, to32(digest)?, decode(&excluded)?)))
+}
+
+/// Verified mode: in one IMMEDIATE transaction, refuse if halted; return the stored ack for the
+/// same freeze; halt on a different one (`Conflict`); otherwise call `sign` (the `FreezeAck`),
+/// store it and commit. The caller checks the freeze first.
+pub fn bind_freeze(
+    conn: &mut Connection,
+    freeze: &Freeze,
+    sign: impl FnOnce() -> Result<WardenToHub, StoreError>,
+) -> Result<(Binding, Vec<u8>), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let eid = freeze.election_id;
+    if is_halted(&tx, &eid)? {
+        return Err(StoreError::Halted(eid));
+    }
+    let encoded = encode(freeze)?;
+    let stored: Option<(Vec<u8>, Vec<u8>)> = tx
+        .query_row(
+            "SELECT freeze, message FROM freeze_ack WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let out = match stored {
+        Some((f, message)) if f == encoded => (Binding::Same, message),
+        Some(_) => {
+            halt(&tx, &eid)?;
+            (Binding::Conflict, Vec::new())
+        }
+        None => {
+            let message = encode(&sign()?)?;
+            tx.execute(
+                "INSERT INTO freeze_ack (election_id, freeze, message) VALUES (?1, ?2, ?3)",
+                params![eid.as_slice(), encoded, message],
+            )?;
+            (Binding::Fresh, message)
+        }
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// The freeze this warden acked, if any.
+pub fn acked_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freeze>, StoreError> {
+    let b: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT freeze FROM freeze_ack WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(b.map(|b| decode(&b)).transpose()?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

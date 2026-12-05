@@ -300,7 +300,7 @@ fn hub_schema_is_versioned_and_newer_versions_are_refused() {
 }
 
 #[test]
-fn hub_schema_v1_migrates_to_v2_with_proof_storage() {
+fn hub_schema_v1_migrates_with_proof_storage() {
     let dir = tmpdir("schema_v1_to_v2");
     let path = dir.join("hub.db");
     let (eid, genesis) = ([7u8; 32], [1u8; 32]);
@@ -339,7 +339,7 @@ fn hub_schema_v1_migrates_to_v2_with_proof_storage() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
     // The old batch is served unchanged, without proofs.
     let (entry, packages, proofs) = hub_store::batch(&conn, &eid, 0).unwrap().unwrap();
     assert_eq!((entry.batch_no, packages.len(), proofs.len()), (0, 1, 0));
@@ -360,4 +360,39 @@ fn hub_schema_v1_migrates_to_v2_with_proof_storage() {
     // Reopening is a no-op.
     let conn = hub_store::open(&path).unwrap();
     assert_eq!(hub_store::log_entries(&conn, &eid).unwrap().len(), 2);
+}
+
+#[test]
+fn hub_schema_v2_migrates_to_v3_with_freeze_storage() {
+    let dir = tmpdir("schema_v2_to_v3");
+    let path = dir.join("hub.db");
+    let (eid, genesis) = ([8u8; 32], [1u8; 32]);
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
+        old.pragma_update(None, "user_version", 2).unwrap();
+        ready_election(&old, eid, genesis);
+    }
+    let conn = hub_store::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 3);
+    assert_eq!(hub_store::freeze_certificate(&conn, &eid).unwrap(), None);
+    assert!(hub_store::freeze_acks(&conn, &eid).unwrap().is_empty());
+    assert!(!hub_store::is_rejected(&conn, &eid, 1).unwrap());
+    // A stored freeze is written once.
+    conn.execute(
+        "INSERT INTO freezes (election_id, counted_set_digest) VALUES (?1, ?2)",
+        params![eid.as_slice(), [3u8; 32].as_slice()],
+    )
+    .unwrap();
+    assert!(
+        conn.execute(
+            "UPDATE freezes SET counted_set_digest = ?2 WHERE election_id = ?1",
+            params![eid.as_slice(), [4u8; 32].as_slice()],
+        )
+        .is_err()
+    );
 }

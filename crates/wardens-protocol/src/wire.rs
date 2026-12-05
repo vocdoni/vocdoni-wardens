@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
 use crate::ceremony::{ElectionKeySet, WardenElectionKey};
 use crate::error::DecodeError;
+use crate::freeze::{FreezeAck, FreezeCertificate, FreezeRequest};
 use crate::package::BallotEnvelope;
 use crate::params::ElectionParams;
 use crate::state::{ElectionState, FailReason};
@@ -28,6 +29,9 @@ pub const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
 /// `BatchResponse` (plus a certificate of at most 16 acks) stay far below the 64 MiB body and
 /// 65 MiB WebSocket limits.
 pub const MAX_VERIFIED_BATCH_BYTES: usize = 48 * 1024 * 1024;
+/// Largest tally proof. A proven partial (proof, sums, signature) stays under 64 MiB on the
+/// WebSocket, and its `GET` response under the clients' 64 MiB body limit.
+pub const MAX_TALLY_PROOF_BYTES: usize = 60 * 1024 * 1024;
 /// Batches queued per election, admission in progress included, before a submission waits.
 pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 16;
 /// `Retry-After` (seconds) the hub sends with every retryable 503 but `Busy`.
@@ -48,11 +52,14 @@ pub mod routes {
     pub const CENSUS: &str = "/v1/elections/{id}/census";
     pub const BATCHES: &str = "/v1/elections/{id}/batches";
     pub const BATCH: &str = "/v1/elections/{id}/batches/{n}";
+    pub const BATCH_PACKAGES: &str = "/v1/elections/{id}/batches/{n}/packages";
     pub const CLOSE: &str = "/v1/elections/{id}/close";
     pub const LOG: &str = "/v1/elections/{id}/log";
     pub const MANIFEST: &str = "/v1/elections/{id}/manifest";
     pub const EXCLUSIONS: &str = "/v1/elections/{id}/exclusions";
     pub const RESULT: &str = "/v1/elections/{id}/result";
+    pub const FREEZE: &str = "/v1/elections/{id}/freeze";
+    pub const TALLY_PROOF: &str = "/v1/elections/{id}/tally-proofs/{index}";
     pub const WARDENS: &str = "/v1/wardens";
     pub const SESSION: &str = "/v1/wardens/session";
 
@@ -68,6 +75,9 @@ pub mod routes {
     pub fn batch(id: &ElectionId, n: u32) -> String {
         format!("{}/batches/{n}", election(id))
     }
+    pub fn batch_packages(id: &ElectionId, n: u32) -> String {
+        format!("{}/batches/{n}/packages", election(id))
+    }
     pub fn close(id: &ElectionId) -> String {
         format!("{}/close", election(id))
     }
@@ -82,6 +92,12 @@ pub mod routes {
     }
     pub fn result(id: &ElectionId) -> String {
         format!("{}/result", election(id))
+    }
+    pub fn freeze(id: &ElectionId) -> String {
+        format!("{}/freeze", election(id))
+    }
+    pub fn tally_proof(id: &ElectionId, index: u8) -> String {
+        format!("{}/tally-proofs/{index}", election(id))
     }
 }
 
@@ -303,6 +319,14 @@ pub enum HubToWarden {
         code: ErrorCode,
         detail: String,
     },
+    /// Verified elections, instead of `ExclusionSet`: every warden checks it and acks once.
+    FreezeRequest {
+        request: FreezeRequest,
+    },
+    /// Verified elections: the acks of all nu wardens; a warden publishes only after it.
+    FreezeCertificate {
+        certificate: FreezeCertificate,
+    },
 }
 
 /// Warden -> hub.
@@ -324,6 +348,12 @@ pub enum WardenToHub {
     Error {
         code: ErrorCode,
         detail: String,
+    },
+    FreezeAck(FreezeAck),
+    /// Verified elections: a partial signed with `create_proven` and its tally proof.
+    ProvenPartial {
+        partial: PartialResult,
+        proof: Vec<u8>,
     },
 }
 
@@ -401,6 +431,13 @@ pub struct BatchResponse {
     pub proofs: Vec<Vec<u8>>,
 }
 
+/// `GET /v1/elections/{id}/batches/{n}/packages`: as `BatchResponse`, without the proofs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchPackagesResponse {
+    pub entry: LogEntryInfo,
+    pub packages: Vec<Vec<u8>>,
+}
+
 /// `GET /v1/elections/{id}/manifest` (404 `NotFound` before close).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestResponse {
@@ -424,6 +461,20 @@ pub struct ResultResponse {
     pub result: Option<ElectionResult>,
     pub partials: Vec<PartialResult>,
     pub abstains: Vec<Abstain>,
+}
+
+/// `GET /v1/elections/{id}/freeze`: verified elections, once the exclusion set is frozen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreezeResponse {
+    pub request: Option<FreezeRequest>,
+    pub certificate: Option<FreezeCertificate>,
+}
+
+/// `GET /v1/elections/{id}/tally-proofs/{index}`: the proof of an accepted partial (404 without).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TallyProofResponse {
+    pub index: u8,
+    pub proof: Vec<u8>,
 }
 
 /// `GET /v1/wardens` (informational only; never a trust anchor).

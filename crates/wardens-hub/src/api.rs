@@ -14,11 +14,12 @@ use wardens_protocol::ElectionId;
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    self, ApiError, BUSY_RETRY_AFTER_SECS, BatchResponse, CensusResponse, CloseElection,
-    CloseResponse, CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode,
-    ExclusionsResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, MAX_VERIFIED_BATCH_BYTES,
-    ManifestResponse, RETRY_AFTER_SECS, ResultResponse, SubmitBatch, WardenInfo, WardensResponse,
-    parse_hex32, peek_envelope_count, routes, verified_batch_bytes,
+    self, ApiError, BUSY_RETRY_AFTER_SECS, BatchPackagesResponse, BatchResponse, CensusResponse,
+    CloseElection, CloseResponse, CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode,
+    ExclusionsResponse, FreezeResponse, HubToWarden, LogResponse, MAX_BODY_BYTES,
+    MAX_VERIFIED_BATCH_BYTES, ManifestResponse, RETRY_AFTER_SECS, ResultResponse, SubmitBatch,
+    TallyProofResponse, WardenInfo, WardensResponse, parse_hex32, peek_envelope_count, routes,
+    verified_batch_bytes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
@@ -33,11 +34,14 @@ pub fn router(app: AppState) -> Router {
         .route(routes::CENSUS, get(get_census))
         .route(routes::BATCHES, post(submit_batch))
         .route(routes::BATCH, get(get_batch))
+        .route(routes::BATCH_PACKAGES, get(get_batch_packages))
         .route(routes::CLOSE, post(close_election))
         .route(routes::LOG, get(get_log))
         .route(routes::MANIFEST, get(get_manifest))
         .route(routes::EXCLUSIONS, get(get_exclusions))
         .route(routes::RESULT, get(get_result))
+        .route(routes::FREEZE, get(get_freeze))
+        .route(routes::TALLY_PROOF, get(get_tally_proof))
         .route(routes::WARDENS, get(get_wardens))
         .route(routes::SESSION, get(sessions::ws_handler))
         .layer(DefaultBodyLimit::disable())
@@ -156,6 +160,12 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         return Err(err(
             ErrorCode::InvalidParams,
             "verified election, but this hub has no ballot validator",
+        ));
+    }
+    if req.params.verified() && app.config.tally_verifier.is_none() {
+        return Err(err(
+            ErrorCode::InvalidParams,
+            "verified election, but this hub has no tally verifier",
         ));
     }
     let (req, sig_ok) = blocking(move || {
@@ -477,6 +487,22 @@ async fn get_batch(
     })
 }
 
+async fn get_batch_packages(
+    State(app): State<AppState>,
+    Path((id, n)): Path<(String, String)>,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let n: u32 = n
+        .parse()
+        .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
+    let (entry, packages) = app
+        .db
+        .read(move |c| store::batch_packages(c, &eid, n))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
+    ok(&BatchPackagesResponse { entry, packages })
+}
+
 async fn get_manifest(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
     let manifest = app
@@ -526,6 +552,40 @@ async fn get_result(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
         .await?
         .ok_or_else(not_found)?;
     ok(&resp)
+}
+
+async fn get_freeze(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let resp = app
+        .db
+        .read(move |c| {
+            if store::election_state(c, &eid)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(FreezeResponse {
+                request: store::freeze_request(c, &eid)?,
+                certificate: store::freeze_certificate(c, &eid)?,
+            }))
+        })
+        .await?
+        .ok_or_else(not_found)?;
+    ok(&resp)
+}
+
+async fn get_tally_proof(
+    State(app): State<AppState>,
+    Path((id, index)): Path<(String, String)>,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let index: u8 = index
+        .parse()
+        .map_err(|_| err(ErrorCode::BadRequest, "index must be a u8"))?;
+    let proof = app
+        .db
+        .read(move |c| store::partial_proof(c, &eid, index))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "no accepted partial with a proof"))?;
+    ok(&TallyProofResponse { index, proof })
 }
 
 /// Informational only (never a trust anchor); ascending `WardenId` order.

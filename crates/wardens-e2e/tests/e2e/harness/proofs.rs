@@ -1,9 +1,12 @@
-//! Stand-in ballot proofs for verified elections: a proof is a tagged hash of the package
-//! digest, so it binds every byte of the package (and so `e`) like the real ballot STARK.
+//! Stand-in ballot and tally proofs for verified elections. A ballot proof is a tagged hash of
+//! the package digest, so it binds every byte of the package (and so `e`) like the real ballot
+//! STARK; a tally proof reveals its witness (see `WitnessTallyProver`).
 use std::sync::Arc;
 
+use wardens_crypto::{Digest, Fp, SharedKey, warden_stream};
 use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, Package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
+use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyProver, TallyVerifier};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
 /// The proof the test validator accepts for these package bytes.
@@ -73,4 +76,91 @@ impl BallotValidator for AcceptAllValidator {
 
 pub fn digest_validator() -> Option<Arc<dyn BallotValidator>> {
     Some(Arc::new(DigestProofValidator))
+}
+
+/// A tally "proof" that reveals its witness: the counted-set digest, then every `K_v`. The
+/// verifier recomputes each `X_v`, checks `h_v` and the sum, so a wrong sum is caught exactly
+/// as a sound proof would catch it. Test-only: it hides nothing.
+pub struct WitnessTallyProver;
+
+impl TallyProver for WitnessTallyProver {
+    fn prove(
+        &self,
+        _params: &ElectionParams,
+        _index: u8,
+        counted_set_digest: &Digest,
+        _entries: &[TallyEntry],
+        keys: &[SharedKey],
+        _sums: &[Fp],
+    ) -> Result<Vec<u8>, TallyProofError> {
+        let mut out = counted_set_digest.to_vec();
+        for k in keys {
+            out.extend_from_slice(k.as_bytes());
+        }
+        Ok(out)
+    }
+}
+
+pub struct WitnessTallyVerifier;
+
+impl TallyVerifier for WitnessTallyVerifier {
+    fn verify(
+        &self,
+        params: &ElectionParams,
+        index: u8,
+        counted_set_digest: &Digest,
+        entries: &[TallyEntry],
+        sums: &[Fp],
+        proof: &[u8],
+    ) -> Result<(), TallyProofError> {
+        let bad = |why: &str| Err(TallyProofError::Invalid(why.into()));
+        let Some((csd, keys)) = proof.split_first_chunk::<32>() else {
+            return bad("short proof");
+        };
+        if csd != counted_set_digest || keys.len() != 32 * entries.len() {
+            return bad("proof is for another counted set");
+        }
+        let nf = usize::from(params.num_fields);
+        let mut total = vec![Fp::ZERO; nf];
+        let (keys, _) = keys.as_chunks::<32>();
+        for (entry, k) in entries.iter().zip(keys) {
+            let key = SharedKey::from_bytes(*k);
+            let (h, mask) = warden_stream(&key, &entry.ctx, index, nf);
+            if h != entry.h {
+                return bad("h does not match the key");
+            }
+            for ((t, e), m) in total.iter_mut().zip(&entry.e).zip(mask.iter()) {
+                *t += *e - *m;
+            }
+        }
+        if total != sums {
+            return bad("sum does not match the entries");
+        }
+        Ok(())
+    }
+}
+
+/// A warden's prover that returns bytes no verifier accepts.
+pub struct GarbageTallyProver;
+
+impl TallyProver for GarbageTallyProver {
+    fn prove(
+        &self,
+        _params: &ElectionParams,
+        _index: u8,
+        _counted_set_digest: &Digest,
+        _entries: &[TallyEntry],
+        _keys: &[SharedKey],
+        _sums: &[Fp],
+    ) -> Result<Vec<u8>, TallyProofError> {
+        Ok(vec![0xA5; 64])
+    }
+}
+
+pub fn witness_prover() -> Option<Arc<dyn TallyProver>> {
+    Some(Arc::new(WitnessTallyProver))
+}
+
+pub fn witness_verifier() -> Option<Arc<dyn TallyVerifier>> {
+    Some(Arc::new(WitnessTallyVerifier))
 }

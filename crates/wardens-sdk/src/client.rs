@@ -6,10 +6,11 @@ use wardens_protocol::ElectionId;
 use wardens_protocol::VoterId;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
-    ApiError, BatchCommittedResponse, BatchResponse, CONTENT_TYPE as OCTETS, CensusResponse,
-    CloseElection, CloseResponse, CreateElection, CreateElectionResponse, ElectionInfo,
-    ExclusionsResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse, ResultResponse, SubmitBatch,
-    WardensResponse, decode, encode, routes,
+    ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
+    CensusResponse, CloseElection, CloseResponse, CreateElection, CreateElectionResponse,
+    ElectionInfo, ExclusionsResponse, FreezeResponse, LogResponse, MAX_BODY_BYTES,
+    ManifestResponse, ResultResponse, SubmitBatch, TallyProofResponse, WardensResponse, decode,
+    encode, routes,
 };
 
 use crate::error::SdkError;
@@ -190,6 +191,41 @@ impl HubClient {
 
     pub async fn batch(&self, id: &ElectionId, n: u32) -> Result<BatchResponse, SdkError> {
         Ok(decode(&self.get(&routes::batch(id, n)).await?)?)
+    }
+
+    /// A batch's packages without their ballot proofs.
+    pub async fn batch_packages(
+        &self,
+        id: &ElectionId,
+        n: u32,
+    ) -> Result<BatchPackagesResponse, SdkError> {
+        Ok(decode(&self.get(&routes::batch_packages(id, n)).await?)?)
+    }
+
+    /// Verified elections: the freeze request and certificate, each once it exists.
+    pub async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, SdkError> {
+        Ok(decode(&self.get(&routes::freeze(id)).await?)?)
+    }
+
+    /// The tally proof of index `index`'s accepted partial; `None` without one (404).
+    pub async fn tally_proof(
+        &self,
+        id: &ElectionId,
+        index: u8,
+    ) -> Result<Option<Vec<u8>>, SdkError> {
+        match self.get(&routes::tally_proof(id, index)).await {
+            Ok(b) => {
+                let r: TallyProofResponse = decode(&b)?;
+                if r.index != index {
+                    return Err(SdkError::InvalidInput("tally proof for another index"));
+                }
+                Ok(Some(r.proof))
+            }
+            Err(SdkError::Api(e)) if e.code == wardens_protocol::wire::ErrorCode::NotFound => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// `None` while the election is not closed (hub answers 404 `NotFound`).

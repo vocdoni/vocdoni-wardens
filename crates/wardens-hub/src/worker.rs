@@ -7,10 +7,14 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest, log_head_next};
 use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
+use wardens_protocol::freeze::{FreezeAck, FreezeCertificate};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Abstain, ExclusionReport, PartialResult};
-use wardens_protocol::wire::{ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, hex32};
+use wardens_protocol::tally_proof::verify_tally_proof;
+use wardens_protocol::wire::{
+    ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, MAX_BODY_BYTES, hex32,
+};
 use wardens_protocol::{Digest, ElectionId, WardenId};
 
 use crate::admission::AdmittedBatch;
@@ -50,6 +54,17 @@ pub enum ElectionCmd {
     Abstain {
         from: WardenId,
         abstain: Abstain,
+        reply: oneshot::Sender<HubToWarden>,
+    },
+    FreezeAck {
+        from: WardenId,
+        ack: FreezeAck,
+        reply: oneshot::Sender<HubToWarden>,
+    },
+    ProvenPartial {
+        from: WardenId,
+        partial: PartialResult,
+        proof: Vec<u8>,
         reply: oneshot::Sender<HubToWarden>,
     },
     WardenConnected {
@@ -271,6 +286,19 @@ impl Worker {
                 reply,
             } => {
                 let r = self.on_abstain(from, abstain).await?;
+                let _ = reply.send(r);
+            }
+            ElectionCmd::FreezeAck { from, ack, reply } => {
+                let r = self.on_freeze_ack(from, ack).await?;
+                let _ = reply.send(r);
+            }
+            ElectionCmd::ProvenPartial {
+                from,
+                partial,
+                proof,
+                reply,
+            } => {
+                let r = self.on_proven_partial(from, partial, proof).await?;
                 let _ = reply.send(r);
             }
             ElectionCmd::WardenConnected { id } => self.on_connected(id).await?,
@@ -674,15 +702,20 @@ impl Worker {
         Ok(HubToWarden::Ok)
     }
 
-    /// `Closing -> Tallying`: freeze `X`, push the stored `ExclusionSet`.
+    /// `Closing -> Tallying`: freeze `X`, push the stored `ExclusionSet`, or in a verified
+    /// election store the counted-set digest and push the freeze request instead.
     async fn do_freeze(&mut self) -> Step {
         let (eid, now) = (self.eid, now_ms());
         let min_reports = self.params.exclusion_min_reports();
+        let verified = self.params.verified();
         let r = self
             .app
             .db
             .write(move |c| {
                 store::freeze_exclusion_set(c, &eid, now, min_reports)?;
+                if verified {
+                    store::ensure_freeze(c, &eid)?;
+                }
                 store::stored_exclusion_set(c, &eid)?.ok_or(HubStoreError::NotFound)
             })
             .await;
@@ -692,6 +725,12 @@ impl Worker {
         };
         self.state = ElectionState::Tallying;
         tracing::info!(election = %self.eid_hex(), excluded = set.excluded.len(), "Tallying");
+        if verified {
+            for m in self.params.committee.clone() {
+                self.push_freeze_request(&m).await?;
+            }
+            return Ok(());
+        }
         let mut pushed = 0usize;
         let push = EncodedPush::new(&HubToWarden::ExclusionSet { set });
         for m in &self.params.committee {
@@ -741,6 +780,9 @@ impl Worker {
             Ok(Err(e)) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
+        if self.params.verified() {
+            return self.reject_partial(p, "no tally proof".into()).await;
+        }
         let (eid, now, theta) = (self.eid, now_ms(), usize::from(self.params.theta));
         let res = self
             .app
@@ -798,7 +840,7 @@ impl Worker {
             Ok(Err(e)) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
-        let eid = self.eid;
+        let (eid, verified) = (self.eid, self.params.verified());
         let res = self
             .app
             .db
@@ -806,6 +848,7 @@ impl Worker {
                 let set = store::stored_exclusion_set(c, &eid)?.ok_or(HubStoreError::NotFound)?;
                 if set.manifest_head != a.manifest_head
                     || set.exclusion_digest != a.exclusion_digest
+                    || (verified && store::freeze_certificate(c, &eid)?.is_none())
                 {
                     return Ok(false);
                 }
@@ -817,13 +860,305 @@ impl Worker {
             Ok(true) => Ok(HubToWarden::Ok),
             Ok(false) => Ok(werr(
                 ErrorCode::BadRequest,
-                "(manifest_head, exclusion_digest) differ from the stored set",
+                "(manifest_head, exclusion_digest) differ from the stored set, or no freeze certificate",
             )),
             Err(HubError::Store(HubStoreError::InvalidState(s))) => {
                 Ok(werr(ErrorCode::InvalidState, format!("election is {s:?}")))
             }
             Err(e) => {
                 self.db_failed("store abstain", &e)?;
+                Ok(werr(ErrorCode::Internal, e.to_string()))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ verified tally
+
+    /// Pushes the stored freeze request to `member`, unless it would exceed the message limit
+    /// (then no certificate can form and the election fails at `tally_deadline`).
+    async fn push_freeze_request(&self, member: &WardenId) -> Step {
+        let eid = self.eid;
+        let req = match self
+            .app
+            .db
+            .write(move |c| {
+                // Idempotent: also stores the freeze after a crash right after the set's freeze.
+                store::ensure_freeze(c, &eid)?;
+                store::freeze_request(c, &eid)
+            })
+            .await
+        {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()),
+            Err(e) => return self.db_failed("load freeze request", &e),
+        };
+        #[cfg(feature = "test-hooks")]
+        let req = match self.app.config.freeze_attack {
+            Some(attack) => {
+                let log = match self
+                    .app
+                    .db
+                    .read(move |c| store::logged_packages(c, &eid))
+                    .await
+                {
+                    Ok(l) => l,
+                    Err(e) => return self.db_failed("load log", &e),
+                };
+                let index = self.params.index_of(member).unwrap_or(0);
+                crate::hooks::attack_freeze(attack, &self.params, index, req, &log)
+            }
+            None => req,
+        };
+        let Some(push) = EncodedPush::new(&HubToWarden::FreezeRequest { request: req }) else {
+            return Ok(());
+        };
+        if push.byte_len() > MAX_BODY_BYTES {
+            tracing::error!(election = %self.eid_hex(), bytes = push.byte_len(),
+                "freeze request over the message limit; no freeze certificate can form");
+            return Ok(());
+        }
+        self.app.sessions.push_encoded(member, &push);
+        Ok(())
+    }
+
+    /// Reconnect of a member in a verified `Tallying` election: the freeze request if its ack
+    /// is missing, and the certificate once it exists.
+    async fn resend_freeze(&self, id: &WardenId, index: u8) -> Step {
+        let eid = self.eid;
+        let r = self
+            .app
+            .db
+            .read(move |c| {
+                let acked = store::freeze_acks(c, &eid)?
+                    .iter()
+                    .any(|a| a.index == index);
+                Ok((acked, store::freeze_certificate(c, &eid)?))
+            })
+            .await;
+        let (acked, cert) = match r {
+            Ok(v) => v,
+            Err(e) => return self.db_failed("load freeze", &e),
+        };
+        if !acked {
+            self.push_freeze_request(id).await?;
+        }
+        if let Some(certificate) = cert {
+            self.app
+                .sessions
+                .push(id, HubToWarden::FreezeCertificate { certificate });
+        }
+        Ok(())
+    }
+
+    async fn on_freeze_ack(&mut self, from: WardenId, ack: FreezeAck) -> Result<HubToWarden, Stop> {
+        if let Some(e) = self.tally_msg_precheck(&from, ack.index) {
+            return Ok(e);
+        }
+        if !self.params.verified() {
+            return Ok(werr(ErrorCode::BadRequest, "not a verified election"));
+        }
+        let (params, app) = (self.params.clone(), self.app.clone());
+        let checked = tokio::task::spawn_blocking(move || {
+            ack.verify(&params, &app.registry.trusted).map(|_| ack)
+        })
+        .await;
+        let ack = match checked {
+            Ok(Ok(a)) => a,
+            Ok(Err(e)) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
+            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
+        };
+        let (eid, nu) = (self.eid, usize::from(self.params.nu));
+        let res = self
+            .app
+            .db
+            .write(move |c| {
+                store::ensure_freeze(c, &eid)?;
+                let tx = c.transaction()?;
+                let Some(freeze) = store::stored_freeze(&tx, &eid)? else {
+                    return Ok(Err("no freeze stored"));
+                };
+                if ack.freeze != freeze {
+                    return Ok(Err("ack is over another freeze"));
+                }
+                store::insert_freeze_ack(&tx, &ack)?;
+                let acks = store::freeze_acks(&tx, &eid)?;
+                if acks.len() < nu || store::freeze_certificate(&tx, &eid)?.is_some() {
+                    tx.commit()?;
+                    return Ok(Ok(None));
+                }
+                let cert = FreezeCertificate { freeze, acks };
+                store::store_certificate(&tx, &eid, &cert)?;
+                tx.commit()?;
+                Ok(Ok(Some(cert)))
+            })
+            .await;
+        match res {
+            Ok(Ok(Some(certificate))) => {
+                tracing::info!(election = %self.eid_hex(), "freeze certificate complete");
+                self.push_committee(&HubToWarden::FreezeCertificate { certificate });
+                Ok(HubToWarden::Ok)
+            }
+            Ok(Ok(None)) => Ok(HubToWarden::Ok),
+            Ok(Err(why)) => Ok(werr(ErrorCode::BadRequest, why)),
+            Err(e) => {
+                self.db_failed("store freeze ack", &e)?;
+                Ok(werr(ErrorCode::Internal, e.to_string()))
+            }
+        }
+    }
+
+    /// Records a partial without a valid tally proof; it counts as absent.
+    async fn reject_partial(&self, p: PartialResult, reason: String) -> Result<HubToWarden, Stop> {
+        tracing::warn!(election = %self.eid_hex(), index = p.index, %reason, "partial rejected");
+        let (now, why) = (now_ms(), reason.clone());
+        if let Err(e) = self
+            .app
+            .db
+            .write(move |c| store::insert_rejected(c, &p, &why, now))
+            .await
+        {
+            self.db_failed("store rejected partial", &e)?;
+        }
+        Ok(werr(
+            ErrorCode::BadRequest,
+            format!("partial rejected: {reason}"),
+        ))
+    }
+
+    /// A verified election's partial: signed over the certificate's counted set and the proof,
+    /// and the proof checked against entries the hub rebuilds from its own log.
+    async fn on_proven_partial(
+        &mut self,
+        from: WardenId,
+        p: PartialResult,
+        proof: Vec<u8>,
+    ) -> Result<HubToWarden, Stop> {
+        if let Some(e) = self.tally_msg_precheck(&from, p.index) {
+            return Ok(e);
+        }
+        if !self.params.verified() {
+            return Ok(werr(ErrorCode::BadRequest, "not a verified election"));
+        }
+        let Some(verifier) = self.app.config.tally_verifier.clone() else {
+            return Ok(werr(
+                ErrorCode::InvalidState,
+                "this hub has no tally verifier",
+            ));
+        };
+        let (eid, index) = (self.eid, p.index);
+        let pre = self
+            .app
+            .db
+            .read(move |c| {
+                Ok((
+                    store::freeze_certificate(c, &eid)?,
+                    store::stored_exclusion_set(c, &eid)?,
+                    store::has_partial(c, &eid, index)?,
+                    store::is_rejected(c, &eid, index)?,
+                ))
+            })
+            .await;
+        let (cert, set) = match pre {
+            // A re-send of an accepted partial, as for plain partials.
+            Ok((_, _, true, _)) => return Ok(HubToWarden::Ok),
+            Ok((_, _, _, true)) => {
+                return Ok(werr(ErrorCode::BadRequest, "partial rejected earlier"));
+            }
+            Ok((Some(cert), Some(set), _, _)) => (cert, set),
+            Ok(_) => return Ok(werr(ErrorCode::InvalidState, "no freeze certificate yet")),
+            Err(e) => {
+                self.db_failed("load freeze", &e)?;
+                return Ok(werr(ErrorCode::Internal, e.to_string()));
+            }
+        };
+        if set.manifest_head != p.manifest_head || set.exclusion_digest != p.exclusion_digest {
+            return Ok(werr(
+                ErrorCode::BadRequest,
+                "(manifest_head, exclusion_digest) differ from the stored set",
+            ));
+        }
+        let csd = cert.freeze.counted_set_digest;
+        let (params, app) = (self.params.clone(), self.app.clone());
+        let r = tokio::task::spawn_blocking(move || {
+            let r = p.verify_proven(&params, &app.registry.trusted, &csd, &proof);
+            (p, proof, r)
+        })
+        .await;
+        let (p, proof) = match r {
+            Ok((p, proof, Ok(()))) => (p, proof),
+            Ok((_, _, Err(e))) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
+            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
+        };
+        let params = self.params.clone();
+        let entries = match self
+            .app
+            .db
+            .read(move |c| store::counted_entries(c, &params, index))
+            .await
+        {
+            Ok((digest, entries)) if digest == csd => entries,
+            Ok(_) => {
+                tracing::error!(election = %self.eid_hex(), "counted set differs from the certificate");
+                return Ok(werr(
+                    ErrorCode::Internal,
+                    "counted set differs from the certificate",
+                ));
+            }
+            Err(e) => {
+                self.db_failed("rebuild tally entries", &e)?;
+                return Ok(werr(ErrorCode::Internal, e.to_string()));
+            }
+        };
+        let params = self.params.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            let r = p
+                .field_sums(&params)
+                .map_err(|e| e.to_string())
+                .and_then(|sums| {
+                    verify_tally_proof(
+                        verifier.as_ref(),
+                        &params,
+                        index,
+                        &csd,
+                        &entries,
+                        &sums,
+                        &proof,
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            (p, proof, r)
+        })
+        .await;
+        let (p, proof) = match r {
+            Ok((p, proof, Ok(()))) => (p, proof),
+            Ok((p, _, Err(why))) => return self.reject_partial(p, why).await,
+            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
+        };
+        let (now, theta) = (now_ms(), usize::from(self.params.theta));
+        let res = self
+            .app
+            .db
+            .write(move |c| {
+                store::insert_proven_partial(c, &p, &proof, now)?;
+                if store::partials(c, &eid)?.len() >= theta {
+                    store::set_theta_reached(c, &eid, now)
+                } else {
+                    Ok(None)
+                }
+            })
+            .await;
+        match res {
+            Ok(reached) => {
+                if reached.is_some() {
+                    self.theta_reached_at = reached;
+                }
+                Ok(HubToWarden::Ok)
+            }
+            Err(HubError::Store(HubStoreError::InvalidState(s))) => {
+                Ok(werr(ErrorCode::InvalidState, format!("election is {s:?}")))
+            }
+            Err(e) => {
+                self.db_failed("store partial", &e)?;
                 Ok(werr(ErrorCode::Internal, e.to_string()))
             }
         }
@@ -1007,7 +1342,9 @@ impl Worker {
                                 .sessions
                                 .push(&id, HubToWarden::TallyStart { manifest });
                         }
-                        if self.state == ElectionState::Tallying
+                        if self.state == ElectionState::Tallying && self.params.verified() {
+                            self.resend_freeze(&id, index).await?;
+                        } else if self.state == ElectionState::Tallying
                             && let Some(set) = s
                         {
                             self.app

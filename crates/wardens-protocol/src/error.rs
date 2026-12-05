@@ -167,4 +167,14 @@ pub enum TallyError {
     Signature(CryptoError),
     #[error("crypto: {0}")]
     Crypto(CryptoError),
+    #[error("{got} exclusion reports, theta is {theta}")]
+    TooFewReports { got: usize, theta: u8 },
+    #[error("exclusion set does not follow from the reports")]
+    ExclusionMismatch,
+    #[error("counted set digest does not recompute from the log and the exclusion set")]
+    CountedSetMismatch,
+    #[error("freeze ack is over another freeze")]
+    FreezeMismatch,
+    #[error("freeze certificate holds {got} acks, nu is {nu}")]
+    IncompleteCertificate { got: usize, nu: u8 },
 }

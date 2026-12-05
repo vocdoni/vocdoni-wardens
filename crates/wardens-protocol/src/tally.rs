@@ -11,6 +11,7 @@ use crate::encoding::Writer;
 use crate::error::TallyError;
 use crate::params::{ElectionParams, TrustedWardens};
 use crate::tags::{hash as ht, sig as st};
+use crate::tally_proof::proof_digest;
 use crate::{ElectionId, VoterId};
 
 /// `FinalManifest {election_id, batch_count, manifest_head = log_head}` (D7.1). Immutable.
@@ -53,7 +54,7 @@ pub struct ExclusionReport {
     pub sig: Vec<u8>,
 }
 
-fn verify_warden_sig(
+pub(crate) fn verify_warden_sig(
     params: &ElectionParams,
     trusted: &TrustedWardens,
     index: u8,
@@ -267,6 +268,30 @@ pub fn partial_body(
     w.finish()
 }
 
+/// Body of tag `partial-proven` (verified elections): `election_id || i || manifest_head ||
+/// exclusion_digest || counted_set_digest || proof_digest || sums[nf]`.
+pub fn proven_partial_body(
+    election_id: &ElectionId,
+    index: u8,
+    manifest_head: &Digest,
+    exclusion_digest: &Digest,
+    counted_set_digest: &Digest,
+    proof_digest: &Digest,
+    sums: &[Fp],
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(161 + 8 * sums.len());
+    w.raw(election_id)
+        .u8(index)
+        .raw(manifest_head)
+        .raw(exclusion_digest)
+        .raw(counted_set_digest)
+        .raw(proof_digest);
+    for s in sums {
+        w.fp(*s);
+    }
+    w.finish()
+}
+
 /// `PartialResult` (D7.5): `S_{i,f}` as canonical u64 values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialResult {
@@ -305,6 +330,71 @@ impl PartialResult {
             sums: sums.iter().map(|s| s.value()).collect(),
             sig,
         })
+    }
+
+    /// Verified elections: the signature also covers the counted set and the tally proof's
+    /// digest, under its own tag, so a plain partial never passes for a proven one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_proven<R: CryptoRng + ?Sized>(
+        election_id: ElectionId,
+        index: u8,
+        manifest_head: Digest,
+        exclusion_digest: Digest,
+        counted_set_digest: Digest,
+        proof: &[u8],
+        sums: &[Fp],
+        sk: &WardenSigningKey,
+        rng: &mut R,
+    ) -> Result<PartialResult, wardens_crypto::CryptoError> {
+        let body = Zeroizing::new(proven_partial_body(
+            &election_id,
+            index,
+            &manifest_head,
+            &exclusion_digest,
+            &counted_set_digest,
+            &proof_digest(proof),
+            sums,
+        ));
+        let sig = sk.sign(st::PARTIAL_PROVEN, &body, rng)?;
+        Ok(PartialResult {
+            election_id,
+            index,
+            manifest_head,
+            exclusion_digest,
+            sums: sums.iter().map(|s| s.value()).collect(),
+            sig,
+        })
+    }
+
+    /// Signature check of a partial made with [`Self::create_proven`].
+    pub fn verify_proven(
+        &self,
+        params: &ElectionParams,
+        trusted: &TrustedWardens,
+        counted_set_digest: &Digest,
+        proof: &[u8],
+    ) -> Result<(), TallyError> {
+        if self.election_id != params.election_id {
+            return Err(TallyError::MismatchedInputs);
+        }
+        let sums = self.field_sums(params)?;
+        let body = proven_partial_body(
+            &self.election_id,
+            self.index,
+            &self.manifest_head,
+            &self.exclusion_digest,
+            counted_set_digest,
+            &proof_digest(proof),
+            &sums,
+        );
+        verify_warden_sig(
+            params,
+            trusted,
+            self.index,
+            st::PARTIAL_PROVEN,
+            &body,
+            &self.sig,
+        )
     }
 
     /// Canonical field values; `num_fields` entries.

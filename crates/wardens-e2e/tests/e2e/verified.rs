@@ -11,7 +11,7 @@ use wardens_sdk::{RetryPolicy, SdkError};
 
 use crate::harness::*;
 
-fn timeouts(ack: Duration) -> HubTimeouts {
+pub fn timeouts(ack: Duration) -> HubTimeouts {
     HubTimeouts {
         ack_timeout: ack,
         ceremony_timeout: Duration::from_secs(30),
@@ -23,16 +23,19 @@ fn timeouts(ack: Duration) -> HubTimeouts {
     }
 }
 
-/// Hub and wardens all check the test proofs.
-fn verified_cluster(n: usize, ack: Duration) -> ClusterConfig {
+/// Hub and wardens all check the test ballot proofs; wardens prove their sums and the hub
+/// checks those proofs.
+pub fn verified_cluster(n: usize, ack: Duration) -> ClusterConfig {
     ClusterConfig {
         hub_validator: digest_validator(),
         node_validator: digest_validator(),
+        hub_tally_verifier: witness_verifier(),
+        node_prover: witness_prover(),
         ..ClusterConfig::new(n, timeouts(ack))
     }
 }
 
-async fn verified_election(c: &Cluster, committee: &[usize], theta: u8, q: u8) -> Election {
+pub async fn verified_election(c: &Cluster, committee: &[usize], theta: u8, q: u8) -> Election {
     let mut spec = c.spec(committee, theta, q, 1, 1, 600);
     spec.verified = true;
     let voters: Vec<u32> = (0..20).collect();
