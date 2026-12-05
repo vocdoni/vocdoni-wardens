@@ -217,7 +217,8 @@ prover and a verifier implement the `ComplaintProver` and `ComplaintVerifier` tr
 
 **Complaints, proved while voting goes on.** As soon as a committed package does not open at a
 warden, the warden queues a complaint and proves it in the background, on up to
-`complaint_threads` threads (default: the machine's parallelism, at most 4), and stores each proof
+`complaint_threads` threads (default: every core; each proof takes about 0.57 GB, see "Sizing"
+under [Limits](#limits)), and stores each proof
 in its database, so proofs survive a restart. The prover gets the params, the warden index, the
 warden's `KemSeed`, its signed encapsulation key `ek` from the key set, and the package's `ct_i`,
 `ctx` and `h_i`, and proves in zero knowledge that decapsulating `ct_i` gives no key whose stream
@@ -384,8 +385,8 @@ retallied; the organizer has to create a new one. The timers are hub flags:
 |---|---|---|
 | `ceremony_timeout` | 60 s | From creation until all ν keys are in |
 | `ack_timeout` | 30 s | From offering a batch until q acks are in |
-| `report_timeout` | 30 s | From the close until the hub stops waiting for all ν reports and settles for θ. Verified: after it the hub freezes with r Ready messages once every missing warden is disconnected, refused or silent for this long; keep it above the wardens' `progress_interval` (10 s) |
-| `ready_deadline` | 30 min | Verified: from the close, the latest freeze with r Ready messages while wardens still report progress (see "Sizing" under [Limits](#limits)) |
+| `report_timeout` | 30 s | From the close until the hub stops waiting for all ν reports and settles for θ. Verified: after it the hub freezes with r Ready messages once every missing warden is disconnected, refused or silent for this long; it bounds silence, not proving time (a proving warden reports progress), so keep it above the wardens' `progress_interval` (10 s) and well above one proof (0.9 s at P16) |
+| `ready_deadline` | 30 min | Verified: from the close, the latest freeze with r Ready messages while wardens still report progress. A warden clears about `complaint_threads` × this / 0.9 s complaints in it at P16 (4 threads: about 8,000), counting only packages that arrived too late to be proved during voting (see "Sizing" under [Limits](#limits)) |
 | `partial_grace` | 10 s | Extra wait for more partial sums after the θ-th arrives |
 | `tally_deadline` | 1 h | From the close until a result exists; keep it above `ready_deadline` plus the acks and the tally proofs |
 
@@ -873,13 +874,16 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 - Sizing. A warden proves a complaint as soon as the package is committed, so packages sent during
   voting cost nothing at the close. At the close a targeted warden still has to prove what came in
   last: with `complaint_threads` = k and t_prove per proof, it clears about k × `ready_deadline` /
-  t_prove packages before the hub freezes without it. The election fails only if more bad packages
-  than that, sent in the last minutes before the close, each target the same ν − r + 1 wardens,
-  costing their voters a valid ballot proof and a publicly named `voter_id` each. No complaint
-  prover ships here, so t_prove is not measured; with an assumed t_prove of 60 s, k = 4 and the
-  default 30 min, that is about 120 such packages. Raise `complaint_threads` or `ready_deadline`
-  (and `tally_deadline` with it) for a larger margin, and size `tally_deadline` above
-  `ready_deadline` plus the acks and the tally proofs.
+  t_prove packages before the hub freezes without it. The complaint prover of the ballot STARK
+  (stark repository, `crates/complaint`) takes 0.90 s per proof on one thread at P16 (0.20 s with
+  32 threads on one proof), with a 1.25 MB proof and 0.57 GB of memory per proof in flight; at P8,
+  0.57 s and 1.82 MB. So with the default 30 min, 4 threads clear about 4 × 1800 / 0.9 ≈ 8,000
+  packages and 32 cores about 64,000 (and need about 18 GB of memory for 32 proofs at once). The
+  election fails only if more bad packages than that, sent in the last minutes before the close,
+  each target the same ν − r + 1 wardens; each needs its own census credential and a valid ballot
+  proof, and names its `voter_id` publicly. Raise `complaint_threads` or `ready_deadline` (and
+  `tally_deadline` with it) for a larger margin, and size `tally_deadline` above `ready_deadline`
+  plus the acks and the tally proofs.
 - Bandwidth. Every warden downloads every ballot proof, so hub egress is about ν × the ballot
   proof size per ballot (ν = 5 with 1.5 MB proofs: 7.5 MB per ballot, about 750 GB for 100,000
   ballots), and every auditor also downloads one complaint proof per listed package. Smaller

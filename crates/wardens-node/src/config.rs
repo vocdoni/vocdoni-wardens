@@ -63,7 +63,8 @@ pub struct WardenConfig {
     pub complaint_prover: Option<Arc<dyn ComplaintProver>>,
     /// Complaint checker for verified elections; `None` acks no freeze holding a complaint.
     pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
-    /// Complaints proved at once (default: the machine's parallelism, at most 4).
+    /// Complaints proved at once (default: every core). Each proof needs its own memory (about
+    /// 0.57 GB at P16), so lower it on a machine with less than that per core.
     pub complaint_threads: usize,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::NodeHooks,
@@ -80,7 +81,7 @@ impl WardenConfig {
             tally_prover: None,
             complaint_prover: None,
             complaint_verifier: None,
-            complaint_threads: wardens_protocol::parallel::threads(4),
+            complaint_threads: wardens_protocol::parallel::threads(usize::MAX),
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::NodeHooks::default(),
         }
