@@ -265,9 +265,10 @@ struct Worker {
     silent: BTreeMap<u8, u32>,
     /// A complaint just rejected this held package (it may be in the offer).
     just_rejected: Option<Digest>,
-    /// The last committed first offer (batch number, `D_b`, when it reached q): an answer to
-    /// it within `nack_grace` of that clears its warden's silent count.
-    last_commit: Option<(u32, Digest, Instant)>,
+    /// Offers of the last `nack_grace` (batch number, `D_b`, when a first offer reached q or a
+    /// re-admission offer ended): a signed answer to one within `nack_grace` of that clears its
+    /// warden's silent count, so a recovered warden is waited for again.
+    recent: std::collections::VecDeque<(u32, Digest, Instant)>,
     /// The next re-admission step serves the alone queue first (the two alternate).
     solo_turn: bool,
     /// When an organizer close was accepted (unix ms), if one was.
@@ -344,7 +345,7 @@ impl Worker {
             readmit_turn: false,
             silent: BTreeMap::new(),
             just_rejected: None,
-            last_commit: None,
+            recent: Default::default(),
             solo_turn: false,
             close_requested_at,
         }))
@@ -430,12 +431,8 @@ impl Worker {
                 )));
             }
             // No batch in flight: a late or stray ack or NACK.
-            ElectionCmd::Ack { from, ack } => {
-                self.late_answer(&from, ack.index, ack.batch_no, &ack.d_b)
-            }
-            ElectionCmd::Nack { from, nack } => {
-                self.late_answer(&from, nack.index, nack.batch_no, &nack.d_b);
-            }
+            ElectionCmd::Ack { from, ack } => self.late_ack(&from, &ack).await,
+            ElectionCmd::Nack { from, nack } => self.late_nack(&from, &nack).await,
             ElectionCmd::Extend { deadline_ms, reply } => {
                 let r = self.on_extend(deadline_ms).await?;
                 let _ = reply.send(r);
@@ -729,6 +726,7 @@ impl Worker {
                 batch.packages = packages;
                 batch.proofs = proofs;
             }
+            let t = self.app.config.timeouts;
             self.inflight = Some(InFlight {
                 batch_no: n,
                 prev_head,
@@ -740,11 +738,21 @@ impl Worker {
                 spent: std::mem::take(&mut spent),
                 readmission,
                 parked: BTreeMap::new(),
-                deadline: Instant::now() + self.app.config.timeouts.ack_timeout,
+                // An alone re-admission offer waits at most nack_grace (README).
+                deadline: Instant::now()
+                    + if readmission && k == 1 {
+                        t.ack_timeout.min(t.nack_grace)
+                    } else {
+                        t.ack_timeout
+                    },
             });
             crash_point!(self, AfterCustodyOffer);
 
-            match self.await_quorum().await? {
+            let end = self.await_quorum().await?;
+            if readmission {
+                self.note_offer(n, d_b, Instant::now());
+            }
+            match end {
                 BatchEnd::Quorum => {
                     if let Some(inf) = self.inflight.take() {
                         let pick = |f: Fate| removed.iter().filter(move |r| r.1 == f).map(|r| r.0);
@@ -1098,16 +1106,48 @@ impl Worker {
         }
     }
 
-    /// An answer of member `index` to the last committed first offer within `nack_grace` of its
-    /// quorum: had the hub waited for it, it would have counted.
-    fn late_answer(&mut self, from: &WardenId, index: u8, batch_no: u32, d_b: &Digest) {
+    /// Remembers an offer for late answers, dropping those older than `nack_grace`.
+    fn note_offer(&mut self, batch_no: u32, d_b: Digest, at: Instant) {
         let grace = self.app.config.timeouts.nack_grace;
-        if self.params.member(index) == Some(from)
+        self.recent.retain(|(_, _, t)| t.elapsed() < grace);
+        self.recent.push_back((batch_no, d_b, at));
+    }
+
+    /// True if member `index` (as `from`) has a silent count and this answers a recent offer
+    /// within `nack_grace`: had the hub waited for it, it would have counted.
+    fn late_candidate(&self, from: &WardenId, index: u8, batch_no: u32, d_b: &Digest) -> bool {
+        let grace = self.app.config.timeouts.nack_grace;
+        self.params.member(index) == Some(from)
+            && self.silent.contains_key(&index)
             && self
-                .last_commit
-                .is_some_and(|(n, d, at)| (n, d) == (batch_no, *d_b) && at.elapsed() < grace)
-        {
-            self.silent.remove(&index);
+                .recent
+                .iter()
+                .any(|(n, d, at)| (*n, *d) == (batch_no, *d_b) && at.elapsed() < grace)
+    }
+
+    /// A late ack: once its signature checks, its warden's silent count is cleared.
+    async fn late_ack(&mut self, from: &WardenId, ack: &CustodyAck) {
+        if !self.late_candidate(from, ack.index, ack.batch_no, &ack.d_b) {
+            return;
+        }
+        let (params, app, a) = (self.params.clone(), self.app.clone(), ack.clone());
+        let ok =
+            tokio::task::spawn_blocking(move || a.verify(&params, &app.registry.trusted).is_ok());
+        if matches!(ok.await, Ok(true)) {
+            self.silent.remove(&ack.index);
+        }
+    }
+
+    /// A late NACK, as [`Worker::late_ack`].
+    async fn late_nack(&mut self, from: &WardenId, nack: &CustodyNack) {
+        if !self.late_candidate(from, nack.index, nack.batch_no, &nack.d_b) {
+            return;
+        }
+        let (params, app, n) = (self.params.clone(), self.app.clone(), nack.clone());
+        let ok =
+            tokio::task::spawn_blocking(move || n.verify(&params, &app.registry.trusted).is_ok());
+        if matches!(ok.await, Ok(true)) {
+            self.silent.remove(&nack.index);
         }
     }
 
@@ -1155,21 +1195,21 @@ impl Worker {
                 });
                 if all || Instant::now() >= q + grace {
                     // A re-admission offer has no grace: its commit says nothing of silence.
-                    if let Some(inf) = self.inflight.as_ref().filter(|i| !i.readmission) {
-                        self.last_commit = Some((inf.batch_no, inf.d_b, q));
+                    if let Some((n, d)) = self
+                        .inflight
+                        .as_ref()
+                        .filter(|i| !i.readmission)
+                        .map(|i| (i.batch_no, i.d_b))
+                    {
+                        self.note_offer(n, d, q);
                         self.count_silence();
                     }
                     return Ok(BatchEnd::Quorum);
                 }
-            } else if self
-                .inflight
-                .as_ref()
-                .is_some_and(|i| !self.quorum_possible(i))
-            {
-                return Ok(self.no_quorum());
             }
+            // After the quorum only the grace counts: a passed deadline would spin the loop.
             let wake = match quorum_at {
-                Some(q) => (q + grace).min(deadline),
+                Some(q) => q + grace,
                 None => deadline,
             };
             tokio::select! {
@@ -1183,7 +1223,7 @@ impl Worker {
                 cmd = self.cmds.recv() => match cmd {
                     None => return Err(Stop),
                     Some(ElectionCmd::Ack { from, ack }) => {
-                        self.late_answer(&from, ack.index, ack.batch_no, &ack.d_b);
+                        self.late_ack(&from, &ack).await;
                         let Some(mut inf) = self.inflight.take() else {
                             return Ok(BatchEnd::Failed);
                         };
@@ -1204,9 +1244,13 @@ impl Worker {
                         }
                     }
                     Some(ElectionCmd::Nack { from, nack }) => {
-                        self.late_answer(&from, nack.index, nack.batch_no, &nack.d_b);
+                        self.late_nack(&from, &nack).await;
                         if let Some(out) = self.on_nack(from, nack).await? {
                             return Ok(BatchEnd::Removed(out));
+                        }
+                        // Checked after a NACK or a tick, never before the first answers are read.
+                        if quorum_at.is_none() && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i)) {
+                            return Ok(self.no_quorum());
                         }
                     }
                     Some(ElectionCmd::Close { reply }) => {
@@ -1221,6 +1265,9 @@ impl Worker {
                             self.close_pending = true;
                         }
                         self.readmit_due = true;
+                        if quorum_at.is_none() && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i)) {
+                            return Ok(self.no_quorum());
+                        }
                     }
                     Some(other) => {
                         self.handle(other).await?;
@@ -1406,6 +1453,7 @@ impl Worker {
                     log_head,
                     quarantined,
                     refused,
+                    already_logged: Vec::new(),
                 }));
                 self.push_committee(&HubToWarden::BatchCommitted {
                     election_id: self.eid,

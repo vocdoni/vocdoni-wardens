@@ -111,6 +111,13 @@ pub fn split_for_submission(
     out
 }
 
+/// Positions to drop from a retried batch, with its held and its already logged digests.
+type SettledPositions = (
+    std::collections::BTreeSet<usize>,
+    Vec<wardens_protocol::Digest>,
+    Vec<wardens_protocol::Digest>,
+);
+
 pub struct Sequencer {
     client: HubClient,
     trusted: TrustedWardens,
@@ -165,14 +172,27 @@ impl Sequencer {
                 "verified batch over MAX_VERIFIED_BATCH_BYTES; use submit_batches",
             ));
         }
-        let packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
-        let req = SubmitBatch {
+        let mut packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
+        let mut req = SubmitBatch {
             election_id,
             envelopes,
         };
+        // Position in `req` -> the caller's position, once settled duplicates are stripped.
+        let mut index: Vec<u32> = (0..u32::try_from(packages.len()).unwrap_or(u32::MAX)).collect();
+        let (mut out, mut logged, mut stripped) = (Vec::new(), Vec::new(), false);
+        let remap = |e: SdkError, index: &[u32]| match e {
+            SdkError::Api(mut a) => {
+                for (p, _) in &mut a.batch_errors {
+                    *p = index.get(*p as usize).copied().unwrap_or(*p);
+                }
+                SdkError::Api(a)
+            }
+            e => e,
+        };
         let mut last = None;
         let mut waited = Duration::ZERO;
-        for attempt in 0..retry.attempts.max(1) {
+        let mut attempt = 0;
+        while attempt < retry.attempts.max(1) {
             if let Some((e, hint)) = &last {
                 let Some(d) = retry.next_wait(attempt, *hint, waited, jitter()) else {
                     break;
@@ -181,9 +201,10 @@ impl Sequencer {
                 tokio::time::sleep(d).await;
                 waited += d;
             }
+            attempt += 1;
             let (res, hint) = self.client.submit_batch_hinted(&req).await;
-            match res {
-                Ok(resp) => return self.check(keys, &packages, &resp).map(|()| resp),
+            let res = match res {
+                Ok(resp) => self.check(keys, &packages, &resp).map(|()| resp),
                 Err(SdkError::Api(e))
                     if e.code == ErrorCode::BatchRejected
                         && !e.batch_errors.is_empty()
@@ -194,21 +215,60 @@ impl Sequencer {
                     // A resubmission after a hub crash that had already committed the batch, or
                     // (verified) after a timeout that followed a commit leaving packages out.
                     if let Some(resp) = self.committed_copy(keys, &packages).await? {
-                        return Ok(resp);
+                        Ok(resp)
+                    } else if keys.params.verified() && e.batch_errors.len() < packages.len() {
+                        match self.settle_positions(keys, &req, &e).await? {
+                            Some((drop, o, l)) if !stripped => {
+                                // The rest goes on under the caller's policy; this costs no try.
+                                stripped = true;
+                                out.extend(o);
+                                logged.extend(l);
+                                let keep = |i: &usize| !drop.contains(i);
+                                req.envelopes = std::mem::take(&mut req.envelopes)
+                                    .into_iter()
+                                    .enumerate()
+                                    .filter(|(i, _)| keep(i))
+                                    .map(|(_, x)| x)
+                                    .collect();
+                                packages =
+                                    req.envelopes.iter().map(|x| x.package.clone()).collect();
+                                index = index
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, _)| keep(i))
+                                    .map(|(_, p)| *p)
+                                    .collect();
+                                last = None;
+                                attempt -= 1;
+                                continue;
+                            }
+                            _ => Err(SdkError::Api(e)),
+                        }
+                    } else if keys.params.verified() {
+                        self.settled_copy(keys, &packages, e).await
+                    } else {
+                        Err(SdkError::Api(e))
                     }
-                    if keys.params.verified() && e.batch_errors.len() < packages.len() {
-                        return self.resubmit_unsettled(keys, &req, e).await;
-                    }
-                    if keys.params.verified() {
-                        return self.settled_copy(keys, &packages, e).await;
-                    }
-                    return Err(SdkError::Api(e));
                 }
-                Err(e) if e.is_retryable() => last = Some((e, hint)),
-                Err(e) => return Err(e),
-            }
+                Err(e) if e.is_retryable() => {
+                    last = Some((e, hint));
+                    continue;
+                }
+                Err(e) => Err(e),
+            };
+            return match res {
+                Ok(mut resp) => {
+                    resp.quarantined.extend(out);
+                    resp.already_logged.extend(logged);
+                    Ok(resp)
+                }
+                Err(e) => Err(remap(e, &index)),
+            };
         }
-        Err(last.map_or(SdkError::InvalidInput("no attempts made"), |(e, _)| e))
+        Err(remap(
+            last.map_or(SdkError::InvalidInput("no attempts made"), |(e, _)| e),
+            &index,
+        ))
     }
 
     fn check(
@@ -240,47 +300,52 @@ impl Sequencer {
         Ok(())
     }
 
-    /// Verified elections, some positions duplicates: if `GET /packages` shows each of them
-    /// logged, held or rejected, the rest is sent once more; the held or rejected ones are
-    /// listed as left out of its answer. Otherwise `dup` unchanged.
-    async fn resubmit_unsettled(
+    /// Verified elections, some positions duplicates: each must be held or rejected, or logged
+    /// at the batch and position `GET /packages` names, checked against the verified log. Returns
+    /// the positions to drop with the held and the logged digests, or `None`.
+    async fn settle_positions(
         &self,
         keys: &VerifiedKeySet,
         req: &SubmitBatch,
-        dup: ApiError,
-    ) -> Result<BatchCommittedResponse, SdkError> {
+        dup: &ApiError,
+    ) -> Result<Option<SettledPositions>, SdkError> {
         use wardens_protocol::wire::PackageStatus;
         let id = keys.params.election_id;
-        let mut drop = std::collections::BTreeSet::new();
-        let mut out = Vec::new();
+        let (mut drop, mut out, mut logged) = (std::collections::BTreeSet::new(), vec![], vec![]);
+        let mut log = None;
         for (pos, _) in &dup.batch_errors {
             let Some(env) = req.envelopes.get(*pos as usize) else {
-                return Err(SdkError::Api(dup));
+                return Ok(None);
             };
             let d = wardens_protocol::package::pkg_digest(&env.package);
             match self.client.package_status(&id, &d).await? {
-                PackageStatus::Logged { .. } => {}
+                PackageStatus::Logged { batch_no, position } => {
+                    if log.is_none() {
+                        log = Some(self.client.log(&id).await?.entries);
+                    }
+                    let entries = log.as_deref().unwrap_or_default();
+                    let Some(entry) = entries.get(batch_no as usize) else {
+                        return Ok(None);
+                    };
+                    let batch = self.client.batch(&id, batch_no).await?;
+                    let at = batch.packages.get(position as usize);
+                    if verify_cert_in_log(&entry.cert, entries).is_err()
+                        || entry
+                            .cert
+                            .verify_with_packages(&keys.params, &self.trusted, &batch.packages)
+                            .is_err()
+                        || at.map(|p| wardens_protocol::package::pkg_digest(p)) != Some(d)
+                    {
+                        return Ok(None);
+                    }
+                    logged.push(d);
+                }
                 PackageStatus::Quarantined { .. } | PackageStatus::Rejected { .. } => out.push(d),
-                PackageStatus::Unknown => return Err(SdkError::Api(dup)),
+                PackageStatus::Unknown => return Ok(None),
             }
             drop.insert(*pos as usize);
         }
-        let envelopes: Vec<BallotEnvelope> = req
-            .envelopes
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !drop.contains(i))
-            .map(|(_, e)| e.clone())
-            .collect();
-        let packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
-        let rest = SubmitBatch {
-            election_id: id,
-            envelopes,
-        };
-        let mut resp = self.client.submit_batch_hinted(&rest).await.0?;
-        self.check(keys, &packages, &resp)?;
-        resp.quarantined.extend(out);
-        Ok(resp)
+        Ok(Some((drop, out, logged)))
     }
 
     /// Verified elections, by `GET /packages`: the verified certificate of the one batch that
@@ -328,6 +393,7 @@ impl Sequencer {
             log_head: entry.log_head,
             quarantined: out,
             refused: Vec::new(),
+            already_logged: Vec::new(),
         };
         self.check(keys, packages, &resp)?;
         Ok(resp)
@@ -351,6 +417,7 @@ impl Sequencer {
             log_head: entry.log_head,
             quarantined: Vec::new(),
             refused: Vec::new(),
+            already_logged: Vec::new(),
         };
         self.check(keys, packages, &resp)?;
         Ok(Some(resp))

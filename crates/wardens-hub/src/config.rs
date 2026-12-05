@@ -117,13 +117,14 @@ pub struct HubConfig {
     /// beyond it a NACKed package is refused to its submitter (`QuarantineFull`).
     pub max_quarantine: usize,
     /// Verified elections: held packages one warden's NACKs may keep without its complaint
-    /// (default 1,000); beyond it that warden's NACKs hold nothing and it simply does not ack.
+    /// (default 1,000); beyond it its NACK holds nothing, and the package is parked only if the
+    /// offer can no longer reach q.
     pub max_held_per_warden: usize,
     /// Verified elections: unreversed strikes (packages it NACKed, re-admitted and logged without
     /// its valid complaint; default 8) at which a warden's NACKs are ignored.
     pub max_unproven_nacks: u32,
-    /// Verified elections: batches in a row a connected warden may leave unanswered before
-    /// `nack_grace` stops waiting for it, until it answers one before its commit (default 3).
+    /// Verified elections: first offers in a row a connected warden may leave unanswered before
+    /// it is no longer waited for, until it answers an offer within `nack_grace` (default 3).
     pub silent_batches: u32,
     /// Verified elections: packages of one voter rejected by valid complaints (default 3)
     /// beyond which its packages are refused (`TooManyRejected`).

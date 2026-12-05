@@ -35,6 +35,19 @@ pub enum Tally {
     Silent,
 }
 
+/// How an ack is spoiled, to test that the hub ignores it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AckTamper {
+    #[default]
+    None,
+    /// Signed over another `D_b`.
+    WrongDb,
+    /// Signed with this warden's key under another committee index.
+    OtherIndex,
+    /// A broken signature.
+    BadSig,
+}
+
 #[derive(Clone, Debug)]
 pub struct Behavior {
     pub ceremony: bool,
@@ -51,6 +64,7 @@ pub struct Behavior {
     pub nack_bogus: bool,
     /// Answers nothing to an offer holding any of these packages.
     pub silent_for: Vec<Digest>,
+    pub ack_tamper: AckTamper,
 }
 
 impl Default for Behavior {
@@ -66,6 +80,7 @@ impl Default for Behavior {
             nack_one_at_a_time: false,
             nack_bogus: false,
             silent_for: Vec::new(),
+            ack_tamper: AckTamper::None,
         }
     }
 }
@@ -456,7 +471,13 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             {
                 return None;
             }
-            let ack = CustodyAck::create(
+            let (mut d_b, mut index) = (d_b, index);
+            match b.ack_tamper {
+                AckTamper::WrongDb => d_b[0] ^= 1,
+                AckTamper::OtherIndex => index = index % 4 + 1,
+                _ => {}
+            }
+            let mut ack = CustodyAck::create(
                 election_id,
                 batch_no,
                 prev_head,
@@ -467,6 +488,9 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
                 &mut rng,
             )
             .unwrap();
+            if b.ack_tamper == AckTamper::BadSig {
+                ack.sig[0] ^= 1;
+            }
             Some(WardenToHub::CustodyAck(ack))
         }
         HubToWarden::BatchCommitted { .. } => Some(WardenToHub::Ok),

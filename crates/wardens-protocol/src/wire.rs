@@ -490,6 +490,9 @@ pub struct BatchCommittedResponse {
     /// Verified elections: submitted packages a warden could not open that the quarantine had
     /// no room for; not in this batch and not held.
     pub refused: Vec<Digest>,
+    /// Submitted packages found logged by an earlier batch, verified against the log. Only the
+    /// SDK fills it, on a retry; the hub sends it empty.
+    pub already_logged: Vec<Digest>,
 }
 
 /// `GET /v1/elections/{id}/packages/{digest}`: what became of a submitted package.

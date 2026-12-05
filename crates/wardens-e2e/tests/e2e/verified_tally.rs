@@ -1185,3 +1185,24 @@ async fn verified_partial_duplicate_retry_sends_the_rest_once() {
     assert_eq!(r.quarantined, vec![d0]);
     c.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_retry_of_a_logged_and_a_new_package_verifies_the_logged_one() {
+    let c = Cluster::start(
+        "vt-retry-logged",
+        verified_cluster(4, Duration::from_secs(20)),
+    )
+    .await;
+    let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
+    let votes: Vec<Vote> = (0..2).map(|n| (n, vec![1])).collect();
+    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let d0 = pkg_digest(&ballots[0].package);
+    c.submit(&e, ballots[..1].to_vec()).await;
+    let r = c
+        .try_submit(&e, ballots)
+        .await
+        .expect("the new one is sent");
+    assert_eq!(r.certificate.k, 1);
+    assert_eq!(r.already_logged, vec![d0]);
+    c.shutdown().await;
+}
