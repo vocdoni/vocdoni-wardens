@@ -110,6 +110,9 @@ pub struct Setup {
     pub tamper_partial: Vec<u8>,
     /// Committee indexes whose Ready also lists the first final package, which opens (test hook).
     pub list_openable: Vec<u8>,
+    /// Committee indexes that NACK the first package of their first verified offer, which
+    /// opens (test hook).
+    pub nack_openable: Vec<u8>,
     /// The hub flips one bit of the first package's `e` in every custody offer (test hook).
     pub alter_offered_e: bool,
     /// The hub appends batch 0's first package and proof to every later offer (test hook).
@@ -121,6 +124,8 @@ pub struct Setup {
 pub struct Cluster {
     hub: HubHandle,
     wardens: Vec<WardenHandle>,
+    /// Each warden's config, kept so a stopped warden restarts on the same data dir.
+    configs: Vec<(WardenId, WardenConfig)>,
     pub validator: Arc<StarkValidator>,
     /// One per warden; each registers the election policy itself.
     warden_validators: Vec<Arc<StarkValidator>>,
@@ -207,6 +212,7 @@ impl Cluster {
         let mut committee: Vec<WardenId> = keys.iter().map(warden_id).collect();
         committee.sort_unstable();
         let mut wardens = Vec::new();
+        let mut configs = Vec::new();
         let mut warden_validators = Vec::new();
         for (dir, pk) in dirs.into_iter().zip(&keys) {
             let pos = committee.iter().position(|w| *w == warden_id(pk));
@@ -235,14 +241,17 @@ impl Cluster {
             cfg.hooks = NodeHooks {
                 tamper_partial: setup.tamper_partial.contains(&index),
                 list_openable: setup.list_openable.contains(&index),
+                nack_openable: setup.nack_openable.contains(&index),
                 ..NodeHooks::default()
             };
+            configs.push((warden_id(pk), cfg.clone()));
             wardens.push(wardens_node::run(cfg).await.expect("warden"));
         }
         let client = HubClient::new(&url, Duration::from_secs(30)).expect("client");
         let c = Cluster {
             hub,
             wardens,
+            configs,
             validator,
             warden_validators,
             verified: setup.verified,
@@ -279,6 +288,22 @@ impl Cluster {
             let r = client.wardens().await.ok()?;
             (r.wardens.iter())
                 .any(|x| x.warden_id == id && !x.connected)
+                .then_some(())
+        })
+        .await;
+    }
+
+    /// Starts committee member `index` again from its data dir and waits until it is connected.
+    pub async fn restart_warden(&mut self, index: u8) {
+        let id = self.committee[usize::from(index) - 1];
+        let (_, cfg) = (self.configs.iter().find(|(w, _)| *w == id)).expect("config");
+        self.wardens
+            .push(wardens_node::run(cfg.clone()).await.expect("warden"));
+        let client = &self.client;
+        wait_until("warden reconnected", CONNECT_TIMEOUT, || async move {
+            let r = client.wardens().await.ok()?;
+            (r.wardens.iter())
+                .any(|x| x.warden_id == id && x.connected)
                 .then_some(())
         })
         .await;

@@ -1,6 +1,7 @@
 //! Verified tally (README "Verified tally (PoC)"): every ballot carries its STARK, the hub and
-//! each warden check it, a package is excluded only with a complaint proof, each warden proves
-//! its partial sum with the tally-poc proof, and a voter checks its receipt against hub data.
+//! each warden check it, a package is rejected at admission or excluded at the freeze only with
+//! a complaint proof, each warden proves its partial sum with the tally-poc proof, and a voter
+//! checks its receipt against hub data.
 
 mod common;
 
@@ -13,6 +14,7 @@ use ballot::params::Level;
 use circuit::validator::StarkValidator;
 use common::{
     Cluster, Edit, Election, Setup, build_ballots, build_edited_ballots, expected_tally, timeouts,
+    wait_until,
 };
 use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
 use rand::SeedableRng;
@@ -26,10 +28,11 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::Consistency;
 use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyProver};
 use wardens_protocol::validator::BallotValidator;
-use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
+use wardens_protocol::wire::{AdmissionError, ErrorCode, PackageStatus, SubmitBatch};
 use wardens_sdk::{
     NotCounted, ReceiptError, SdkError, VerifiedElectionData, VerifyError,
-    fetch_verified_election_data, verify_ballot_counted, verify_verified_election,
+    fetch_verified_election_data, verify_ballot_counted, verify_rejection,
+    verify_verified_election,
 };
 
 const NU: u8 = 5;
@@ -491,13 +494,26 @@ fn bad_votes() -> Vec<u64> {
     vec![3, 3, 3, 3, 3, 0, 0, 0]
 }
 
-/// Gate audit H1 with the real proofs: ν = 5, θ = 3. Voter 6 swaps the ciphertexts of wardens 1
-/// and 2 for fresh ones, voter 7 flips a bit in those of wardens 3 and 4 (disjoint sets of
-/// ν − θ), and voter 8 copies voter 0's ciphertexts of wardens 4 and 5. All three ballot proofs
-/// are valid. Each targeted warden proves its complaint, the three are excluded, the tally is
-/// the honest voters', and voter 0 is still counted.
+/// The hub's status of package `d` once `pick` accepts it.
+async fn wait_status<T>(
+    c: &Cluster,
+    e: &Election,
+    d: &Digest,
+    what: &str,
+    pick: impl Fn(PackageStatus) -> Option<T>,
+) -> T {
+    let (client, eid, pick) = (&c.client, e.id(), &pick);
+    wait_until(what, Duration::from_secs(120), || async move {
+        pick(client.package_status(&eid, d).await.ok()?)
+    })
+    .await
+}
+
+/// Gate audit H1 at admission: voters 6-8 send fresh, flipped and copied (from voter 0) `ct_i` to
+/// wardens {1, 2}, {3, 4} and {4, 5}. The six honest ballots of the batch are logged at once, each
+/// bad one is rejected by a real complaint proof during voting, and voter 0 is counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_bad_ciphertexts_are_excluded_by_proven_complaints() {
+async fn verified_bad_ciphertexts_are_rejected_at_admission_by_proven_complaints() {
     let t0 = Instant::now();
     let c = Cluster::start_with("verified-complaints", NU, verified(patient())).await;
     let mut rng = StdRng::seed_from_u64(0xF0_1A);
@@ -530,45 +546,64 @@ async fn verified_bad_ciphertexts_are_excluded_by_proven_complaints() {
         (audit.check(&e.policy.wardens, &pkg, env.validity_proof.as_deref())).expect("valid proof");
     }
     eprintln!("9 ballot proofs in {:?}", t0.elapsed());
-    let [da, db, dc] = [0, 1, 2].map(|k| pkg_digest(&bad[k].package));
+    let targets: [&[u8]; 3] = [&[1, 2], &[3, 4], &[4, 5]];
     let mut all = honest.clone();
     all.extend(bad.iter().cloned());
-    c.submit(&e, all).await;
+    let t = Instant::now();
+    let r = c.submit(&e, all).await;
+    eprintln!(
+        "batch with three NACKed packages committed in {:?}",
+        t.elapsed()
+    );
+    assert_eq!(r.certificate.k, 6, "the honest packages are logged at once");
+    let mut held = r.quarantined.clone();
+    held.sort_unstable();
+    let mut want: Vec<Digest> = bad.iter().map(|b| pkg_digest(&b.package)).collect();
+    want.sort_unstable();
+    assert_eq!(held, want);
+
+    let t = Instant::now();
+    let key_set = (c.client.election(&e.id()).await.expect("election").key_set).expect("keys");
+    let cv = WardensComplaintVerifier;
+    for (env, at) in bad.iter().zip(targets) {
+        let d = pkg_digest(&env.package);
+        let (index, proof) = wait_status(&c, &e, &d, "rejected during voting", |s| match s {
+            PackageStatus::Rejected { index, proof } => Some((index, proof)),
+            _ => None,
+        })
+        .await;
+        assert!(at.contains(&index), "rejected by {index}, targets {at:?}");
+        verify_rejection(&e.keys, &key_set, &env.package, index, &proof, &cv)
+            .expect("the rejection verifies");
+        // The proof is bound to its package: it does not reject the copy victim's.
+        assert!(
+            verify_rejection(&e.keys, &key_set, &honest[0].package, index, &proof, &cv).is_err()
+        );
+    }
+    eprintln!(
+        "three complaints proved and checked during voting in {:?}",
+        t.elapsed()
+    );
+    // Rejected for good: the package cannot be submitted again.
+    assert_eq!(
+        c.reject(&e, vec![bad[0].clone()]).await,
+        vec![(0, AdmissionError::DuplicatePackage)]
+    );
 
     let t = Instant::now();
     let tally = close_and_tally(&c, &e, &honest_votes).await;
-    eprintln!(
-        "close, complaints, freeze and proven tally in {:?}",
-        t.elapsed()
-    );
-    assert_eq!(
-        hub_count(&c, "SELECT COUNT(*) FROM complaints"),
-        6,
-        "one complaint per targeted warden and package"
-    );
-
-    let audit: Option<&dyn BallotValidator> = Some(&audit);
-    let cv = WardensComplaintVerifier;
+    eprintln!("close, freeze and proven tally in {:?}", t.elapsed());
     let data = fetch_verified_election_data(&c.client, &e.id(), true, &cv)
         .await
         .expect("fetch");
     let req = data.evidence.request.as_ref().expect("freeze request");
-    let mut x = vec![da, db, dc];
-    x.sort_unstable();
-    assert_eq!(req.set.excluded, x);
-    let listed = |i: u8| {
-        let r = req.readys.iter().find(|r| r.index == i).expect("ready");
-        r.digests().copied().collect::<BTreeSet<_>>()
-    };
-    assert_eq!(listed(1), BTreeSet::from([da]));
-    assert_eq!(listed(2), BTreeSet::from([da]));
-    assert_eq!(listed(3), BTreeSet::from([db]));
-    assert_eq!(listed(4), BTreeSet::from([db, dc]));
-    assert_eq!(listed(5), BTreeSet::from([dc]));
-    // One complaint per excluded package was fetched, checked with the real verifier and dropped.
-    assert_eq!(data.evidence.checked_complaints.len(), 3);
+    assert!(req.set.excluded.is_empty());
+    assert!(
+        req.readys.iter().all(|r| r.digests().next().is_none()),
+        "no complaint left for the close"
+    );
 
-    let t = Instant::now();
+    let audit: Option<&dyn BallotValidator> = Some(&audit);
     let out = verify_verified_election(
         &c.client,
         &e.id(),
@@ -579,8 +614,191 @@ async fn verified_bad_ciphertexts_are_excluded_by_proven_complaints() {
     )
     .await
     .expect("verify verified election");
-    eprintln!("verified election with ballot audit in {:?}", t.elapsed());
-    assert_eq!((out.state, out.excluded), (ElectionState::Finished, 3));
+    assert_eq!((out.state, out.excluded), (ElectionState::Finished, 0));
+    assert_eq!(out.tally, tally);
+    let check = |receipt: &[u8]| {
+        verify_ballot_counted(
+            &c.trusted,
+            &e.policy.wardens,
+            &pkg_digest(receipt),
+            &data,
+            &WardensTallyVerifier,
+            &cv,
+            audit,
+        )
+    };
+    for env in &bad {
+        assert_eq!(check(&env.package), Err(ReceiptError::NotFound));
+    }
+    for (i, env) in honest.iter().enumerate() {
+        let counted = check(&env.package).expect("counted");
+        assert_eq!(counted.tally, tally, "voter {i}");
+    }
+    eprintln!("total {:?}", t0.elapsed());
+    c.shutdown().await;
+}
+
+/// Warden 1 NACKs voter 0's honest package at custody and uploads a forged complaint (a valid
+/// proof for another `h`). The hub refuses it, so nothing rejects the package; after
+/// `quarantine_timeout` the hub offers it again, the other wardens ack, and voter 0 is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
+    const LIAR: u8 = 1;
+    let forged = Forged::default();
+    let setup = Setup {
+        nack_openable: vec![LIAR],
+        complaint_provers: vec![(LIAR, Arc::new(ForgingProver(forged.clone())))],
+        ..verified(Some(wardens_hub::HubTimeouts {
+            quarantine_timeout: Duration::from_secs(3),
+            ..patient().expect("timeouts")
+        }))
+    };
+    let c = Cluster::start_with("verified-lying-nack", NU, setup).await;
+    let mut rng = StdRng::seed_from_u64(0xF0_1D);
+    let e = (c.create_election(
+        &mut rng,
+        THETA,
+        mode(),
+        MAX_WEIGHT,
+        Level::L0,
+        &WEIGHTS[..4],
+    ))
+    .await;
+    let ballots = first_votes(4);
+    let envelopes: Vec<BallotEnvelope> = build_ballots(&e, &ballots, 900)
+        .into_iter()
+        .map(|(env, _)| env)
+        .collect();
+    let d0 = pkg_digest(&envelopes[0].package);
+    let r = c.submit(&e, envelopes.clone()).await;
+    assert_eq!(r.quarantined, vec![d0]);
+    assert_eq!(r.certificate.k, 3);
+    wait_status(
+        &c,
+        &e,
+        &d0,
+        "voter 0 logged after the timeout",
+        |s| match s {
+            PackageStatus::Logged { .. } => Some(()),
+            PackageStatus::Rejected { index, .. } => panic!("rejected by {index}"),
+            _ => None,
+        },
+    )
+    .await;
+    assert_eq!(
+        hub_count(&c, "SELECT COUNT(*) FROM complaints"),
+        0,
+        "the forged complaint is not stored"
+    );
+    let tally = close_and_tally(&c, &e, &ballots).await;
+    // The liar did upload a proof: valid for the flipped `h` only.
+    let (ct, ctx, h, proof) = forged.lock().expect("slot").clone().expect("forged");
+    let ek = e.keys.eks[usize::from(LIAR) - 1].to_bytes();
+    let mut other = h;
+    other[0] ^= 1;
+    let cv = WardensComplaintVerifier;
+    let p = &e.policy.wardens;
+    cv.verify(p, LIAR, &ek, &ct, &ctx, &other, &proof)
+        .expect("valid for the flipped h");
+    assert!(cv.verify(p, LIAR, &ek, &ct, &ctx, &h, &proof).is_err());
+    let data = fetch_verified_election_data(&c.client, &e.id(), false, &cv)
+        .await
+        .expect("fetch");
+    let counted = verify_ballot_counted(
+        &c.trusted,
+        &e.policy.wardens,
+        &d0,
+        &data,
+        &WardensTallyVerifier,
+        &cv,
+        None,
+    )
+    .expect("voter 0 is counted");
+    assert_eq!(counted.tally, tally);
+    c.shutdown().await;
+}
+
+/// The residual path: warden 5 is down while voters 4 and 5, whose packages only warden 5
+/// cannot open, are logged with the other four acks. Back, warden 5 catches up and proves both
+/// complaints during voting; the freeze excludes the two packages and the election finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_complaint() {
+    const OFFLINE: u8 = 5;
+    let mut c = Cluster::start_with("verified-residual", NU, verified(patient())).await;
+    let mut rng = StdRng::seed_from_u64(0xF0_1E);
+    let e = (c.create_election(
+        &mut rng,
+        THETA,
+        mode(),
+        MAX_WEIGHT,
+        Level::L0,
+        &WEIGHTS[..6],
+    ))
+    .await;
+    let honest_votes = first_votes(4);
+    let honest: Vec<BallotEnvelope> = build_ballots(&e, &honest_votes, 1000)
+        .into_iter()
+        .map(|(env, _)| env)
+        .collect();
+    let bad = build_edited_ballots(
+        &e,
+        &[
+            (4, bad_votes(), fresh_ct(&e, &[OFFLINE])),
+            (5, bad_votes(), flip_ct(&e, &[OFFLINE])),
+        ],
+        1010,
+    );
+    let [da, db] = [0, 1].map(|k| pkg_digest(&bad[k].package));
+    c.stop_warden(OFFLINE).await;
+    let mut all = honest.clone();
+    all.extend(bad.iter().cloned());
+    let r = c.submit(&e, all).await;
+    assert!(r.quarantined.is_empty(), "wardens 1-4 open every package");
+    assert_eq!(r.certificate.k, 6);
+
+    let t = Instant::now();
+    c.restart_warden(OFFLINE).await;
+    let sql = format!("SELECT COUNT(*) FROM complaints WHERE idx = {OFFLINE}");
+    wait_until(
+        "both complaints uploaded during voting",
+        Duration::from_secs(120),
+        || async { (hub_count(&c, &sql) == 2).then_some(()) },
+    )
+    .await;
+    eprintln!("catch-up and two complaints in {:?}", t.elapsed());
+    let state = c.client.election(&e.id()).await.expect("election").state;
+    assert_eq!(state, ElectionState::Ready);
+    let tally = close_and_tally(&c, &e, &honest_votes).await;
+
+    let cv = WardensComplaintVerifier;
+    let data = fetch_verified_election_data(&c.client, &e.id(), false, &cv)
+        .await
+        .expect("fetch");
+    let req = data.evidence.request.as_ref().expect("freeze request");
+    let mut x = vec![da, db];
+    x.sort_unstable();
+    assert_eq!(req.set.excluded, x);
+    let r5 = req
+        .readys
+        .iter()
+        .find(|r| r.index == OFFLINE)
+        .expect("ready");
+    assert_eq!(
+        r5.digests().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([da, db])
+    );
+    assert_eq!(data.evidence.checked_complaints.len(), 2);
+    let out = verify_verified_election(
+        &c.client,
+        &e.id(),
+        &c.trusted,
+        &WardensTallyVerifier,
+        &cv,
+        None,
+    )
+    .await
+    .expect("verify verified election");
+    assert_eq!((out.state, out.excluded), (ElectionState::Finished, 2));
     assert_eq!(out.tally, tally);
 
     let check = |d: &VerifiedElectionData, receipt: &[u8]| {
@@ -591,7 +809,7 @@ async fn verified_bad_ciphertexts_are_excluded_by_proven_complaints() {
             d,
             &WardensTallyVerifier,
             &cv,
-            audit,
+            None,
         )
     };
     for env in &bad {
@@ -605,25 +823,17 @@ async fn verified_bad_ciphertexts_are_excluded_by_proven_complaints() {
         assert_eq!(counted.tally, tally, "voter {i}");
     }
 
-    // Offline data holding the proofs instead: they verify, and one moved to another listed
-    // package does not.
+    // Offline data holding the proofs instead: they verify, and one moved to the other
+    // excluded package does not.
     let mut held = data.clone();
     held.evidence.checked_complaints.clear();
-    for r in &req.readys {
-        for d in r.digests() {
-            let proof = c
-                .client
-                .complaint(&e.id(), r.index, d)
-                .await
-                .expect("proof");
-            held.evidence.complaints.insert((r.index, *d), proof);
-        }
+    for d in [da, db] {
+        let proof = (c.client.complaint(&e.id(), OFFLINE, &d).await).expect("proof");
+        held.evidence.complaints.insert((OFFLINE, d), proof);
     }
     assert!(check(&held, &honest[0].package).is_ok());
-    let moved = held.evidence.complaints[&(4, db)].clone();
-    for i in [4, 5] {
-        held.evidence.complaints.insert((i, dc), moved.clone());
-    }
+    let moved = held.evidence.complaints[&(OFFLINE, da)].clone();
+    held.evidence.complaints.insert((OFFLINE, db), moved);
     assert!(
         matches!(
             check(&held, &honest[0].package),
@@ -632,7 +842,6 @@ async fn verified_bad_ciphertexts_are_excluded_by_proven_complaints() {
         "{:?}",
         check(&held, &honest[0].package)
     );
-    eprintln!("total {:?}", t0.elapsed());
     c.shutdown().await;
 }
 
@@ -743,8 +952,8 @@ async fn verified_forged_complaint_is_refused() {
     c.shutdown().await;
 }
 
-/// Warden 5 is down at the close. The other four make the freeze (the quorum r = 4), exclude a
-/// package that warden 1 cannot open, sign the certificate and prove the tally.
+/// Warden 5 is down at the close. The other four make the freeze (the quorum r = 4), sign the
+/// certificate and prove the tally.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_one_warden_down_at_close_finishes_on_the_quorum() {
     let setup = verified(Some(wardens_hub::HubTimeouts {
@@ -759,16 +968,14 @@ async fn verified_one_warden_down_at_close_finishes_on_the_quorum() {
         mode(),
         MAX_WEIGHT,
         Level::L0,
-        &WEIGHTS[..5],
+        &WEIGHTS[..4],
     ))
     .await;
     let ballots = first_votes(4);
-    let mut envelopes: Vec<BallotEnvelope> = build_ballots(&e, &ballots, 800)
+    let envelopes: Vec<BallotEnvelope> = build_ballots(&e, &ballots, 800)
         .into_iter()
         .map(|(env, _)| env)
         .collect();
-    let bad = build_edited_ballots(&e, &[(4, bad_votes(), fresh_ct(&e, &[1]))], 810);
-    envelopes.extend(bad.iter().cloned());
     c.submit(&e, envelopes).await;
     c.stop_warden(5).await;
     let tally = close_and_tally(&c, &e, &ballots).await;
@@ -776,7 +983,7 @@ async fn verified_one_warden_down_at_close_finishes_on_the_quorum() {
     let freeze = c.client.freeze(&e.id()).await.expect("freeze");
     let summary = freeze.summary.expect("freeze");
     assert_eq!(summary.ready_indices, vec![1, 2, 3, 4]);
-    assert_eq!(summary.set.excluded, vec![pkg_digest(&bad[0].package)]);
+    assert!(summary.set.excluded.is_empty());
     let mut signers: Vec<u8> = (freeze.certificate.expect("certificate").acks.iter())
         .map(|a| a.index)
         .collect();
@@ -793,6 +1000,6 @@ async fn verified_one_warden_down_at_close_finishes_on_the_quorum() {
     )
     .await
     .expect("verify verified election");
-    assert_eq!((out.tally, out.partials, out.excluded), (tally, 4, 1));
+    assert_eq!((out.tally, out.partials, out.excluded), (tally, 4, 0));
     c.shutdown().await;
 }
