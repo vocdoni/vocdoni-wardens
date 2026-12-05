@@ -247,7 +247,7 @@ struct Worker {
     tally_deadline_at: Option<i64>,
     /// A quarantine timeout may have passed: re-admit from the run loop.
     readmit_due: bool,
-    /// Per index: re-admitted packages it NACKed without a valid complaint (persisted).
+    /// Per index: unreversed strikes (README "Admission-time complaints"; persisted).
     strikes: BTreeMap<u8, u32>,
     /// Held packages whose re-admission failed, and when to try again (unix ms; in memory).
     readmit_after: std::collections::HashMap<Digest, i64>,
@@ -270,13 +270,17 @@ impl Worker {
             .db
             .read(move |c| {
                 let e = store::load_election(c, &eid)?;
-                Ok(e.map(|e| (e, store::warden_flags(c, &eid))))
+                Ok(e.map(|e| {
+                    let more = store::warden_flags(c, &eid)
+                        .and_then(|f| Ok((f, store::close_requested(c, &eid)?)));
+                    (e, more)
+                }))
             })
             .await?
         else {
             return Ok(None);
         };
-        let flags = flags?;
+        let (flags, close_requested) = flags?;
         if e.state.is_terminal() {
             return Ok(None);
         }
@@ -300,7 +304,7 @@ impl Worker {
             app,
             eid,
             inflight: None,
-            close_pending: false,
+            close_pending: close_requested && e.state == ElectionState::Ready,
             close_waiters: Vec::new(),
             batches,
             cmds,
@@ -963,8 +967,7 @@ impl Worker {
                     }
                     Some(ElectionCmd::Close { reply }) => {
                         if self.state == ElectionState::Ready && now_secs() >= self.params.start {
-                            self.close_pending = true;
-                            self.close_waiters.push(reply);
+                            self.accept_close(reply).await?;
                         } else {
                             self.on_close(reply).await?;
                         }
@@ -1089,7 +1092,8 @@ impl Worker {
         }
     }
 
-    /// A refused warden's NACKs, or those of one with `max_unproven_nacks` strikes, hold nothing.
+    /// A refused warden's NACKs, or those of one with `max_unproven_nacks` unreversed strikes,
+    /// hold nothing.
     fn nacks_ignored(&self, index: u8) -> bool {
         self.banned.contains(&index)
             || self.strikes.get(&index).copied().unwrap_or(0) >= self.app.config.max_unproven_nacks
@@ -1167,8 +1171,7 @@ impl Worker {
         match self.state {
             // Run by `after_step`, once nothing is in flight.
             ElectionState::Ready if now_secs() >= self.params.start => {
-                self.close_pending = true;
-                self.close_waiters.push(reply);
+                self.accept_close(reply).await?;
             }
             ElectionState::Ready | ElectionState::KeyCeremony => {
                 let _ = reply.send(Err(api_error(
@@ -1180,6 +1183,26 @@ impl Worker {
                 let _ = reply.send(Ok(s));
             }
         }
+        Ok(())
+    }
+
+    /// An organizer close of an open election: persisted, so a restart during the close wait
+    /// resumes it; run by `after_step`.
+    async fn accept_close(
+        &mut self,
+        reply: oneshot::Sender<Result<ElectionState, ApiError>>,
+    ) -> Step {
+        let (eid, now) = (self.eid, now_ms());
+        if let Err(e) = self
+            .app
+            .db
+            .write(move |c| store::request_close(c, &eid, now))
+            .await
+        {
+            self.db_failed("store close request", &e)?;
+        }
+        self.close_pending = true;
+        self.close_waiters.push(reply);
         Ok(())
     }
 
@@ -1446,14 +1469,24 @@ impl Worker {
                         "package is neither logged nor held: complaint no longer needed",
                     )));
                 }
-                store::insert_complaint(c, &eid, index, &digest, &proof)?;
+                let new = store::insert_complaint(c, &eid, index, &digest, &proof)?;
                 let rejected = store::reject_held(c, &eid, &digest, index)?;
-                Ok(Ok((rejected, store::complete_if_ready(c, &eid, index)?)))
+                // A late proof of a re-admitted package clears that strike (README).
+                if new {
+                    store::reverse_strike(c, &eid, index, &digest)?;
+                }
+                let flags = store::warden_flags(c, &eid)?;
+                Ok(Ok((
+                    rejected,
+                    store::complete_if_ready(c, &eid, index)?,
+                    flags,
+                )))
             })
             .await;
         match r {
             Ok(Err(e)) => Ok(e),
-            Ok(Ok((rejected, complete))) => {
+            Ok(Ok((rejected, complete, flags))) => {
+                self.strikes = flags.into_iter().map(|(i, f)| (i, f.0)).collect();
                 if rejected {
                     tracing::info!(election = %self.eid_hex(), index, "quarantined package rejected by a valid complaint");
                     self.push_resolved(vec![digest]);

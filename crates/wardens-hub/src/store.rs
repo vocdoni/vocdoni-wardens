@@ -283,19 +283,23 @@ CREATE TRIGGER IF NOT EXISTS quarantine_final BEFORE UPDATE ON quarantine
 WHEN OLD.state != 'held' OR NEW.offered < OLD.offered
     OR ((NEW.state IN ('held', 'rejected')) AND (NEW.package IS NOT OLD.package OR NEW.proof IS NOT OLD.proof))
 BEGIN SELECT RAISE(ABORT, 'only a held package changes state'); END;
--- Per warden of an election: re-admitted packages it NACKed without a valid complaint, and
--- whether a Ready or complaint of it failed its check. Neither ever goes back.
+-- Per warden of an election: strikes issued (a package it NACKed re-admitted and logged without
+-- its complaint) and reversed (its valid complaint came later), and whether a Ready or complaint
+-- of it failed its check. None ever goes back.
 CREATE TABLE IF NOT EXISTS warden_flags (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
     idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
     strikes     INTEGER NOT NULL DEFAULT 0,
+    reversed    INTEGER NOT NULL DEFAULT 0,
     banned      INTEGER NOT NULL DEFAULT 0 CHECK (banned IN (0, 1)),
     PRIMARY KEY (election_id, idx)
 ) STRICT;
 CREATE TRIGGER IF NOT EXISTS warden_flags_monotonic BEFORE UPDATE ON warden_flags
-WHEN NEW.strikes < OLD.strikes OR NEW.banned < OLD.banned
+WHEN NEW.strikes < OLD.strikes OR NEW.reversed < OLD.reversed OR NEW.banned < OLD.banned
 BEGIN SELECT RAISE(ABORT, 'warden flags never go back'); END;
 ALTER TABLE elections ADD COLUMN tally_deadline_at INTEGER; -- unix ms; NULL: closing_at + config
+-- An organizer close accepted while packages were held: the close waits, across restarts.
+ALTER TABLE elections ADD COLUMN close_requested_at INTEGER;
 CREATE TRIGGER IF NOT EXISTS tally_deadline_monotonic BEFORE UPDATE OF tally_deadline_at ON elections
 WHEN NEW.tally_deadline_at IS NOT OLD.tally_deadline_at AND (NEW.closing_at IS NULL
     OR NEW.tally_deadline_at IS NULL OR NEW.tally_deadline_at <= OLD.tally_deadline_at)
@@ -417,10 +421,10 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
             }
         }
     }
-    if !has_column(&conn, "quarantine", "offered")? {
+    if !has_column(&conn, "elections", "close_requested_at")? {
         return Err(HubStoreError::Schema(
-            "version 6 without quarantine.offered was written by a pre-release build and has \
-             no migration; start from a new hub.db"
+            "version 6 without elections.close_requested_at was written by a pre-release build \
+             and has no migration; start from a new hub.db"
                 .into(),
         ));
     }
@@ -587,15 +591,16 @@ pub fn freeze_exclusion_set(
     Ok(set)
 }
 
-/// Stores a checked complaint proof; the first one per `(index, digest)` is kept.
+/// Stores a checked complaint proof; the first one per `(index, digest)` is kept. True if
+/// this one was stored.
 pub fn insert_complaint(
     conn: &Connection,
     eid: &ElectionId,
     index: u8,
     digest: &Digest,
     proof: &[u8],
-) -> Result<(), HubStoreError> {
-    conn.execute(
+) -> Result<bool, HubStoreError> {
+    let n = conn.execute(
         "INSERT OR IGNORE INTO complaints (election_id, idx, pkg_digest, proof_digest, proof)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
@@ -606,7 +611,7 @@ pub fn insert_complaint(
             proof
         ],
     )?;
-    Ok(())
+    Ok(n == 1)
 }
 
 pub fn has_complaint(
@@ -952,13 +957,14 @@ pub fn mark_offered(
     Ok(())
 }
 
-/// Strikes and the banned flag of each warden of the election that has a row.
+/// Unreversed strikes and the banned flag of each warden of the election that has a row.
 pub fn warden_flags(
     conn: &Connection,
     eid: &ElectionId,
 ) -> Result<BTreeMap<u8, (u32, bool)>, HubStoreError> {
-    let mut stmt = conn
-        .prepare_cached("SELECT idx, strikes, banned FROM warden_flags WHERE election_id = ?1")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT idx, max(strikes - reversed, 0), banned FROM warden_flags WHERE election_id = ?1",
+    )?;
     let rows = stmt.query_map(params![eid.as_slice()], |r| {
         Ok((
             r.get::<_, u8>(0)?,
@@ -966,6 +972,49 @@ pub fn warden_flags(
         ))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Warden `index`'s valid complaint against `digest` was just stored: if the package earned it a
+/// strike (re-admitted and logged with its NACK), that strike is reversed. Call it only when
+/// the complaint was newly stored, so each pair reverses once.
+pub fn reverse_strike(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    digest: &Digest,
+) -> Result<bool, HubStoreError> {
+    let struck = conn
+        .prepare_cached(
+            "SELECT 1 FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2
+             AND state = 'readmitted' AND nacked_by & ?3 != 0",
+        )?
+        .exists(params![eid.as_slice(), digest.as_slice(), bit(index)])?;
+    if struck {
+        conn.execute(
+            "UPDATE warden_flags SET reversed = reversed + 1 WHERE election_id = ?1 AND idx = ?2",
+            params![eid.as_slice(), index],
+        )?;
+    }
+    Ok(struck)
+}
+
+/// Records an organizer close accepted while the close waits (kept across restarts).
+pub fn request_close(conn: &Connection, eid: &ElectionId, now: i64) -> Result<(), HubStoreError> {
+    conn.execute(
+        "UPDATE elections SET close_requested_at = coalesce(close_requested_at, ?2)
+         WHERE election_id = ?1",
+        params![eid.as_slice(), now],
+    )?;
+    Ok(())
+}
+
+/// True if an organizer close was accepted for the election.
+pub fn close_requested(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreError> {
+    Ok(conn.query_row(
+        "SELECT close_requested_at IS NOT NULL FROM elections WHERE election_id = ?1",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?)
 }
 
 /// A Ready or complaint of warden `index` failed its check: it is refused from now on.

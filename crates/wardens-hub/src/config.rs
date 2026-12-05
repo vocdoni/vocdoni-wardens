@@ -119,8 +119,8 @@ pub struct HubConfig {
     /// Verified elections: held packages one warden's NACKs may keep without its complaint
     /// (default 1,000); beyond it that warden's NACKs hold nothing and it simply does not ack.
     pub max_held_per_warden: usize,
-    /// Verified elections: re-admitted packages a warden may have NACKed without a valid
-    /// complaint (default 8) before its NACKs are ignored for the rest of the election.
+    /// Verified elections: unreversed strikes (packages it NACKed, re-admitted and logged without
+    /// its valid complaint; default 8) at which a warden's NACKs are ignored.
     pub max_unproven_nacks: u32,
     /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
     pub validator: Option<Arc<dyn BallotValidator>>,

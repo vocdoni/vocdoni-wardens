@@ -11,15 +11,17 @@ use std::time::{Duration, Instant};
 use common::*;
 use wardens_crypto::{Ciphertext, Digest, Fp};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::complaint::{ComplaintError, ComplaintVerifier};
+use wardens_protocol::complaint::{
+    ComplaintError, ComplaintVerifier, Ready, ReadyEntry, complaint_digest,
+};
 use wardens_protocol::package::{BallotEnvelope, Package, pkg_digest};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, BatchCommittedResponse, CloseResponse, ErrorCode, HubToWarden,
-    PackageStatus, WardenToHub, decode, encode, routes,
+    AdmissionError, ApiError, BatchCommittedResponse, CloseResponse, ErrorCode, FreezeResponse,
+    HubToWarden, ManifestResponse, PackageStatus, WardenToHub, decode, encode, routes,
 };
 
 /// Any validity proof passes; the fake wardens check none.
@@ -74,15 +76,20 @@ struct Setup {
     vks: VerifiedKeySet,
 }
 
+/// The verifiers and timeouts of every test hub (also after a restart).
+fn base(cfg: &mut wardens_hub::HubConfig) {
+    cfg.validator = Some(Arc::new(AnyProof));
+    cfg.complaint_verifier = Some(Arc::new(Verifiers));
+    cfg.tally_verifier = Some(Arc::new(Verifiers));
+    cfg.timeouts.ack_timeout = Duration::from_secs(30);
+    // Every warden answers, so the adaptive wait ends early; a slow NACK still counts.
+    cfg.timeouts.nack_grace = Duration::from_secs(20);
+}
+
 impl Setup {
     async fn new(name: &str, tweak: impl FnOnce(&mut wardens_hub::HubConfig)) -> Setup {
         let c = Cluster::start(name, 4, |cfg| {
-            cfg.validator = Some(Arc::new(AnyProof));
-            cfg.complaint_verifier = Some(Arc::new(Verifiers));
-            cfg.tally_verifier = Some(Arc::new(Verifiers));
-            cfg.timeouts.ack_timeout = Duration::from_secs(30);
-            // Every warden answers, so the adaptive wait ends early; a slow NACK still counts.
-            cfg.timeouts.nack_grace = Duration::from_secs(20);
+            base(cfg);
             tweak(cfg);
         })
         .await;
@@ -451,5 +458,150 @@ async fn the_hub_checks_an_uploaded_complaint_in_bounded_time() {
     let each = t.elapsed() / 32;
     eprintln!("hub complaint check with an instant verifier: {each:?} per 1 MiB complaint");
     assert!(each < Duration::from_secs(1), "{each:?}");
+    s.c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stays_ignored() {
+    let mut s = Setup::new("nack-reversal", |cfg| {
+        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
+        cfg.max_unproven_nacks = 2;
+    })
+    .await;
+    for w in &s.c.wardens {
+        w.set_behavior(|b| b.report = false);
+    }
+    // Warden 1 is honest but behind on proving (a1, a2, x, y do not open for it); warden 2
+    // lies about l1, l2 and z.
+    let [a1, a2, x, y, l1, l2, z] = std::array::from_fn(|v| s.ballot(v));
+    s.nack(0, &[&a1, &a2, &x, &y]);
+    s.nack(1, &[&l1, &l2, &z]);
+    for e in [&a1, &a2, &l1, &l2] {
+        let r = s.submit(std::slice::from_ref(e)).await.unwrap_err();
+        assert_eq!(r.batch_errors, vec![(0, AdmissionError::Quarantined)]);
+    }
+    for e in [&a1, &a2, &l1, &l2] {
+        s.wait_status(e, "re-admitted without a proof", logged)
+            .await;
+    }
+    // Two strikes each: both are ignored, so x is logged with the others' acks.
+    assert!(
+        s.submit(std::slice::from_ref(&x))
+            .await
+            .unwrap()
+            .quarantined
+            .is_empty()
+    );
+    // Warden 1's proofs land: its strikes are reversed and its NACKs hold again.
+    let eid = s.org.eid();
+    let complaint = |e: &BallotEnvelope| WardenToHub::Complaint {
+        election_id: eid,
+        index: 1,
+        digest: d(e),
+        proof: d(e).to_vec(),
+    };
+    for e in [&a1, &a2, &x] {
+        let r = s.c.wardens[0].send_initiated(complaint(e)).await;
+        assert_eq!(r, Some(HubToWarden::Ok));
+    }
+    let r = s.submit(std::slice::from_ref(&y)).await.unwrap_err();
+    assert_eq!(
+        r.batch_errors,
+        vec![(0, AdmissionError::Quarantined)],
+        "held again"
+    );
+    assert_eq!(
+        s.c.wardens[0].send_initiated(complaint(&y)).await,
+        Some(HubToWarden::Ok)
+    );
+    assert!(matches!(
+        s.status(&y).await,
+        PackageStatus::Rejected { index: 1, .. }
+    ));
+    // The liar proves nothing and stays ignored.
+    assert!(
+        s.submit(std::slice::from_ref(&z))
+            .await
+            .unwrap()
+            .quarantined
+            .is_empty()
+    );
+    // At the freeze warden 1's Ready excludes its three logged bad packages.
+    let r: CloseResponse = s.c.http.post_ok(&routes::close(&eid), &s.org.close()).await;
+    assert_eq!(r.state, ElectionState::Closing);
+    let m =
+        s.c.http
+            .get_ok::<ManifestResponse>(&routes::manifest(&eid))
+            .await
+            .manifest;
+    for w in 0..4 {
+        let entries = if w == 0 {
+            [&a1, &a2, &x]
+                .iter()
+                .map(|e| ReadyEntry {
+                    digest: d(e),
+                    proof_digest: complaint_digest(&d(e)),
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let index = u8::try_from(w + 1).unwrap();
+        let ready = Ready::create(
+            &m,
+            index,
+            entries,
+            s.c.wardens[w].sk(),
+            &mut wardens_crypto::os_rng(),
+        )
+        .unwrap();
+        let r = s.c.wardens[w]
+            .send_initiated(WardenToHub::Ready(ready))
+            .await;
+        assert_eq!(r, Some(HubToWarden::Ok));
+    }
+    s.c.http
+        .wait_state(&eid, Duration::from_secs(30), |st| {
+            st == ElectionState::Tallying
+        })
+        .await;
+    let f: FreezeResponse = s.c.http.get_ok(&routes::freeze(&eid)).await;
+    let mut want = vec![d(&a1), d(&a2), d(&x)];
+    want.sort_unstable();
+    assert_eq!(f.summary.unwrap().set.excluded, want);
+    s.c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_early_close_survives_a_hub_restart() {
+    let tweak = |cfg: &mut wardens_hub::HubConfig| {
+        cfg.timeouts.quarantine_timeout = Duration::from_secs(1);
+        cfg.timeouts.ack_timeout = Duration::from_secs(10);
+    };
+    let mut s = Setup::new("close-restart", tweak).await;
+    let b = [s.ballot(0), s.ballot(1)];
+    s.nack(0, &[&b[1]]);
+    let held = d(&b[1]);
+    for w in 1..4 {
+        s.c.wardens[w].set_behavior(|b| b.silent_for = vec![held]);
+    }
+    s.submit(&b).await.expect("commits");
+    let eid = s.org.eid();
+    let r: CloseResponse = s.c.http.post_ok(&routes::close(&eid), &s.org.close()).await;
+    assert_eq!(r.state, ElectionState::Ready, "the close waits");
+    s.c.restart(|cfg| {
+        base(cfg);
+        tweak(cfg);
+    })
+    .await;
+    for w in 1..4 {
+        s.c.wardens[w].set_behavior(|b| b.silent_for.clear());
+    }
+    s.c.http
+        .wait_state(&eid, Duration::from_secs(30), |st| {
+            st != ElectionState::Ready
+        })
+        .await;
+    assert!(logged(&s.status(&b[1]).await), "logged before the close");
     s.c.kill().await;
 }

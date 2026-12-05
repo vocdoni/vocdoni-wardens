@@ -239,8 +239,8 @@ batches cut by count (`max_batch`) and bytes (48 MiB). It stays held until the t
 logs it: a re-admission batch that is not logged leaves its packages held, and they are tried
 again after another `quarantine_timeout`. Its NACKing wardens ack nothing and q others must; a
 package NACKed again in a re-admission batch is offered alone, so it cannot keep the others from
-a quorum. The close waits until no package is held (it answers `Ready` and runs from a later
-tick): each held package gets its full `quarantine_timeout` for a complaint and is then offered
+a quorum. The close waits until no package is held (it answers `Ready`, keeps the request
+across a hub restart, and runs from a later tick): each held package gets its full `quarantine_timeout` for a complaint and is then offered
 again, at every tick, up to `end + tally_deadline`, after which the close runs and logs those
 still held as an error. So a lying NACK delays an honest ballot but never keeps it out.
 
@@ -251,9 +251,11 @@ costs no offer. An election holds at most `max_quarantine` (10,000) packages; on
 hold at most `max_held_per_warden` (1,000) packages not yet offered again, and beyond that its
 NACK holds nothing (it simply does not ack). Only one NACK per warden acts on a batch, across
 its offers. Each package re-admitted and logged with other wardens' acks and no valid complaint
-gives its NACKing wardens a strike; a warden with `max_unproven_nacks` (8) strikes, or one whose
-Ready or complaint failed its check, has its NACKs ignored for the rest of the election (both
-persisted). `GET /packages/{digest}` tells a submitter what became of a package (logged,
+gives its NACKing wardens a strike, and a valid complaint of that warden arriving later (the
+package is then excluded at the freeze) reverses it. A warden with `max_unproven_nacks` (8)
+unreversed strikes has its NACKs ignored until its proofs bring it below that, so an honest
+warden only behind on proving during a flood gets its NACKs back; one whose Ready or complaint
+failed its check has them ignored for good (both persisted). `GET /packages/{digest}` tells a submitter what became of a package (logged,
 quarantined with the NACKing indices, or rejected with the warden and its proof, checkable with
 `verify_rejection`).
 
@@ -517,7 +519,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Choose which batches enter the log, and which reports make the freeze | It shapes the counted set |
 | Shrink the counted set to one ballot | The tally then equals that ballot. Wardens accept the exclusion set the hub sends; `verify_election` catches a false one only afterwards. A verified election excludes only proven-bad packages, so the hub can shrink the counted set only by censoring batches before they are logged |
 | In a verified election, keep a warden's Ready or complaints from reaching the freeze | Packages that only that warden proved bad stay counted (it abstains); only provably bad packages move (see "A late option on a bad ballot" above) |
-| In a verified election, keep an honest package out with a lying NACK (a dishonest warden) | It is held at most `quarantine_timeout`, then offered again (alone if NACKed again) until logged, and the close waits for it. One warden holds at most `max_held_per_warden` packages at once, one NACK per batch acts, and after `max_unproven_nacks` packages logged without its complaint its NACKs are ignored; a "complaint" that fails refuses it from then on |
+| In a verified election, keep an honest package out with a lying NACK (a dishonest warden) | It is held at most `quarantine_timeout`, then offered again (alone if NACKed again) until logged, and the close waits for it. One warden holds at most `max_held_per_warden` packages at once, one NACK per batch acts, and with `max_unproven_nacks` packages logged without its complaint its NACKs are ignored until late proofs reverse those strikes; a "complaint" that fails refuses it from then on |
 
 Three mechanisms carry the "cannot" table. Every warden message is signed. The keys those
 signatures are checked against come from local config, never from the hub. And there is the

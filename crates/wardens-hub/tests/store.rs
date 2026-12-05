@@ -582,10 +582,8 @@ fn pre_release_hub_layouts_are_refused_with_a_clear_error() {
     let six = dir.join("six.db");
     {
         let c = hub_store::open(&six).unwrap();
-        c.execute_batch(
-            "DROP TRIGGER quarantine_final; ALTER TABLE quarantine DROP COLUMN offered;",
-        )
-        .unwrap();
+        c.execute_batch("ALTER TABLE elections DROP COLUMN close_requested_at;")
+            .unwrap();
     }
     let e = hub_store::open(&six).expect_err("refused").to_string();
     assert!(e.contains("pre-release") && e.contains("version 6"), "{e}");
@@ -686,6 +684,20 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     let flags = hub_store::warden_flags(&conn, &eid).unwrap();
     assert_eq!(flags.get(&3), Some(&(1, false)));
     assert_eq!(flags.get(&2), None);
+    // Warden 3's proof of package 2 comes late: that strike is reversed; a complaint of a
+    // warden that did not NACK it reverses nothing.
+    assert!(hub_store::insert_complaint(&conn, &eid, 3, &[2; 32], b"late").unwrap());
+    assert!(!hub_store::insert_complaint(&conn, &eid, 3, &[2; 32], b"again").unwrap());
+    assert!(hub_store::reverse_strike(&conn, &eid, 3, &[2; 32]).unwrap());
+    assert!(!hub_store::reverse_strike(&conn, &eid, 2, &[2; 32]).unwrap());
+    assert_eq!(
+        hub_store::warden_flags(&conn, &eid).unwrap()[&3],
+        (0, false)
+    );
+    assert!(
+        conn.execute("UPDATE warden_flags SET reversed = 0", [])
+            .is_err()
+    );
     let (state, bytes): (String, Vec<u8>) = conn
         .query_row(
             "SELECT state, package FROM quarantine WHERE pkg_digest = ?1",
@@ -701,7 +713,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     );
     // Flags never go back; a ban is stored.
     hub_store::ban(&conn, &eid, 3).unwrap();
-    assert_eq!(hub_store::warden_flags(&conn, &eid).unwrap()[&3], (1, true));
+    assert_eq!(hub_store::warden_flags(&conn, &eid).unwrap()[&3], (0, true));
     assert!(
         conn.execute("UPDATE warden_flags SET banned = 0", [])
             .is_err()
