@@ -60,6 +60,14 @@ pub struct HubArgs {
     /// Unreversed NACK strikes at which a warden's NACKs are ignored (default 8).
     #[arg(long)]
     pub max_unproven_nacks: Option<u32>,
+    /// Batches in a row a connected warden may leave unanswered before `nack_grace` stops
+    /// waiting for it (default 3).
+    #[arg(long)]
+    pub silent_batches: Option<u32>,
+    /// Packages of one voter rejected by valid complaints beyond which its packages are refused
+    /// (default 3).
+    #[arg(long)]
+    pub max_rejected_per_voter: Option<u32>,
     /// Custody ack timeout per batch (default 30).
     #[arg(long)]
     pub ack_timeout_secs: Option<u64>,
@@ -139,6 +147,12 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     }
     if let Some(n) = args.max_unproven_nacks {
         cfg.max_unproven_nacks = n;
+    }
+    if let Some(n) = args.silent_batches {
+        cfg.silent_batches = n;
+    }
+    if let Some(n) = args.max_rejected_per_voter {
+        cfg.max_rejected_per_voter = n;
     }
     let t = &mut cfg.timeouts;
     secs(args.ack_timeout_secs, &mut t.ack_timeout);
