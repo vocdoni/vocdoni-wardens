@@ -145,9 +145,11 @@ reject its whole batch.
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 
 The vocdoni-wardens crates come in as git dependencies pinned to
-[vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens) commit `55e58b5` (SHAKE256 masks and
-commitments, raw-tuple credentials, package version 2). To work on both repos at once, point the
-six entries in the root `Cargo.toml` at a local checkout with `path = "../vocdoni-wardens/crates/…"`.
+[vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens) commit `55e58b5`, overridden by a
+temporary `[patch]` block in the root `Cargo.toml` that builds against a local checkout of the
+unpushed commit `584251d` (package version 3: one SHAKE256 stream per warden gives its masks and
+`h_i`). To work on both repos at once, point the six entries in the root `Cargo.toml` at a local
+checkout with `path = "../vocdoni-wardens/crates/…"`.
 
 The proof has six tables. Each one does one job and passes values to the others over LogUp
 buses with tagged tuples:
