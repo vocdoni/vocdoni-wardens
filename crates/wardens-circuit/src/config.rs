@@ -82,6 +82,16 @@ pub enum ConfigError {
     Entropy(getrandom::Error),
 }
 
+/// `BLAKE3(os || mix || domain)` under the `stark-hedge` tag, with 32 fresh OS bytes.
+pub(crate) fn hedge(mix: &[u8; 32], domain: u8) -> Result<[u8; 32], ConfigError> {
+    let mut os = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *os).map_err(ConfigError::Entropy)?;
+    Ok(wardens_crypto::h_secret(
+        "stark-hedge",
+        &[&*os, mix, &[domain]],
+    ))
+}
+
 pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
     fri_parameters_with(mmcs, BATCH_POW_BITS)
 }
@@ -144,6 +154,22 @@ impl ProverConfig {
         let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
         for seed in seeds.iter_mut() {
             getrandom::fill(seed).map_err(ConfigError::Entropy)?;
+        }
+        Ok(Self(config_from_seeds(
+            seeds[0],
+            seeds[1],
+            NUM_RANDOM_CODEWORDS,
+            B,
+        )))
+    }
+
+    /// `from_os_with_batch_pow` with each seed hedged: BLAKE3 of fresh OS bytes and `mix`, so a
+    /// broken OS RNG alone cannot give two statements over a long-lived secret the same salts.
+    pub fn hedged_with_batch_pow<const B: usize>(mix: &[u8; 32]) -> Result<Self, ConfigError> {
+        const { assert!(B < 32) };
+        let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
+        for (i, seed) in (0u8..).zip(seeds.iter_mut()) {
+            *seed = hedge(mix, i)?;
         }
         Ok(Self(config_from_seeds(
             seeds[0],

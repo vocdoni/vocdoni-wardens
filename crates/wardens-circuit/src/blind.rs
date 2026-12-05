@@ -89,6 +89,22 @@ impl RingValues {
         Ok(Self(pairs))
     }
 
+    /// `from_os` drawn from a generator seeded by `config::hedge` (OS bytes mixed with `mix`).
+    pub fn hedged(tables: usize, mix: &[u8; 32]) -> Result<Self, ConfigError> {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        let mut rng = StdRng::from_seed(crate::config::hedge(mix, 0xB1)?);
+        let mut draw = || loop {
+            let v = rng.next_u64();
+            if v < Val::ORDER_U64 {
+                return v;
+            }
+        };
+        Ok(Self(Zeroizing::new(
+            (0..tables).map(|_| [draw(), draw()]).collect(),
+        )))
+    }
+
     /// Deterministic pairs, for reproducible tests only.
     #[cfg(test)]
     pub fn seeded(tables: usize, seed: u64) -> Self {
@@ -412,6 +428,23 @@ mod tests {
         let (forced, left) = with_base_field_beta(1, || in_base_field(&ext));
         assert!(forced && left == 0);
         assert!(!in_base_field(&ext));
+    }
+
+    #[test]
+    fn hedged_ring_values_are_canonical_and_fresh() {
+        let mix = [7u8; 32];
+        let (a, b) = (
+            RingValues::hedged(4, &mix).unwrap(),
+            RingValues::hedged(4, &mix).unwrap(),
+        );
+        assert_eq!(a.0.len(), 4);
+        assert!(
+            a.0.iter()
+                .chain(b.0.iter())
+                .flatten()
+                .all(|&v| v < Val::ORDER_U64)
+        );
+        assert_ne!(*a.0, *b.0, "fresh OS bytes enter every draw");
     }
 
     #[test]
