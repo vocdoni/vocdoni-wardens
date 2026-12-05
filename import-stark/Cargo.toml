@@ -64,11 +64,11 @@ codegen-units = 1
 [profile.dev.package."*"]
 opt-level = 3
 
-# Temporary: build against the local wardens v3 checkout until it is pushed and pinned by rev.
+# Temporary: build against the local wardens verified-tally checkout until it is pushed and pinned by rev.
 [patch."https://github.com/vocdoni/vocdoni-wardens"]
-wardens-protocol = { path = "/home/p4u/.cache/vocdoni-wardens/wt/v3-584251d/crates/wardens-protocol" }
-wardens-crypto = { path = "/home/p4u/.cache/vocdoni-wardens/wt/v3-584251d/crates/wardens-crypto" }
-wardens-hub = { path = "/home/p4u/.cache/vocdoni-wardens/wt/v3-584251d/crates/wardens-hub" }
-wardens-node = { path = "/home/p4u/.cache/vocdoni-wardens/wt/v3-584251d/crates/wardens-node" }
-wardens-sdk = { path = "/home/p4u/.cache/vocdoni-wardens/wt/v3-584251d/crates/wardens-sdk" }
-csp = { path = "/home/p4u/.cache/vocdoni-wardens/wt/v3-584251d/crates/csp" }
+wardens-protocol = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-a207ae4/crates/wardens-protocol" }
+wardens-crypto = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-a207ae4/crates/wardens-crypto" }
+wardens-hub = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-a207ae4/crates/wardens-hub" }
+wardens-node = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-a207ae4/crates/wardens-node" }
+wardens-sdk = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-a207ae4/crates/wardens-sdk" }
+csp = { path = "/home/p4u/.cache/vocdoni-wardens/wt/vt-a207ae4/crates/csp" }

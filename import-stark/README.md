@@ -147,8 +147,9 @@ reject its whole batch.
 The vocdoni-wardens crates come in as git dependencies pinned to
 [vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens) commit `55e58b5`, overridden by a
 temporary `[patch]` block in the root `Cargo.toml` that builds against a local checkout of the
-unpushed commit `584251d` (package version 3: one SHAKE256 stream per warden gives its masks and
-`h_i`). To work on both repos at once, point the six entries in the root `Cargo.toml` at a local
+unpushed commit `a207ae4` of the `feat/verified-tally` branch (package version 3, where one SHAKE256
+stream per warden gives its masks and `h_i`; verified mode, the freeze certificate and the tally
+proof hooks). To work on both repos at once, point the six entries in the root `Cargo.toml` at a local
 checkout with `path = "../vocdoni-wardens/crates/…"`.
 
 The proof has six tables. Each one does one job and passes values to the others over LogUp
