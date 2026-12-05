@@ -3,6 +3,7 @@
 
 use ballot::keccak_ref::{RATE_SHAKE256, keccak_f1600, shake256};
 use p3_field::{PrimeCharacteristicRing, PrimeField64};
+use wardens_crypto::{SHAKE_KIND_STREAM, shake_header};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::Val;
@@ -11,10 +12,11 @@ use crate::Val;
 pub const P: u64 = Val::ORDER_U64;
 /// One squeeze block holds `h` and six 16-byte mask fields.
 pub const MAX_LANES: usize = 6;
-/// Header `76 02 kind i`: format 2 (package v3), kind 4 the ballot stream, kind 5 a boundary.
-pub const HDR0: u8 = 0x76;
-pub const HDR_FORMAT: u8 = 0x02;
-pub const KIND_STREAM: u8 = 0x04;
+/// Header `76 02 kind i`, taken from `wardens_crypto::shake_header`: format 2 (package v3), kind 4
+/// the ballot stream, kind 5 a boundary.
+pub const HDR0: u8 = shake_header(0)[0];
+pub const HDR_FORMAT: u8 = shake_header(0)[1];
+pub const KIND_STREAM: u8 = SHAKE_KIND_STREAM;
 pub const KIND_TALLY: u8 = 0x05;
 /// Bytes of a stream input: header, `K`, `ctx`.
 pub const STREAM_LEN: usize = 68;
@@ -89,10 +91,10 @@ pub enum RelationError {
     Reveal,
 }
 
-/// `76 02 kind i`. Becomes `wardens_crypto::shake_header` once this crate builds against wardens
-/// v3 (the integration branch).
-pub const fn header(kind: u8, warden: u8) -> [u8; 4] {
-    [HDR0, HDR_FORMAT, kind, warden]
+/// `76 02 05 i`: kind 5 is tally-only, so wardens v3 has no header for it; it shares the stream
+/// header's prefix and differs only in the kind byte.
+pub const fn tally_header(warden: u8) -> [u8; 4] {
+    [HDR0, HDR_FORMAT, KIND_TALLY, warden]
 }
 
 /// The padded rate block absorbing `msg` (at most 134 bytes) as a fresh-state Keccak input.
@@ -112,7 +114,7 @@ pub fn padded_state(msg: &[u8]) -> [u64; 25] {
 
 pub fn stream_input(warden: u8, key: &[u8; 32], ctx: &[u8; 32]) -> [u8; STREAM_LEN] {
     let mut m = [0u8; STREAM_LEN];
-    m[..4].copy_from_slice(&header(KIND_STREAM, warden));
+    m[..4].copy_from_slice(&shake_header(warden));
     m[4..36].copy_from_slice(key);
     m[36..].copy_from_slice(ctx);
     m
@@ -120,7 +122,7 @@ pub fn stream_input(warden: u8, key: &[u8; 32], ctx: &[u8; 32]) -> [u8; STREAM_L
 
 /// `76 02 05 i || T || boundary (u32 LE) || s as u64 LE || r`: `72 + 8L` bytes, one block.
 pub fn tally_input(warden: u8, t: &[u8; 32], boundary: u32, s: &[u64], r: &[u8; 32]) -> Vec<u8> {
-    let mut m = header(KIND_TALLY, warden).to_vec();
+    let mut m = tally_header(warden).to_vec();
     m.extend_from_slice(t);
     m.extend_from_slice(&boundary.to_le_bytes());
     for x in s {
@@ -548,6 +550,41 @@ mod tests {
             let c_in = p.c_in.unwrap();
             for (input, c) in [(&inputs[0], c_in), (&inputs[inputs.len() - 1], c_out)] {
                 assert_eq!(squeeze(input)[..32], c);
+            }
+        }
+    }
+
+    /// `open` and the input block the AIR proves agree with the wardens v3 stream and with the
+    /// ballot circuit's `shake_ref` for random keys and contexts.
+    #[test]
+    fn stream_matches_wardens_and_ballot() {
+        use ballot::shake_ref::{
+            MAX_SHAKE_LANES, SHAKE_PREFIX_LEN, ShakePerm, commitment, mask_lane, rate_block,
+        };
+        use rand::rngs::StdRng;
+        use rand::{RngExt, SeedableRng};
+        use wardens_crypto::{SharedKey, warden_stream};
+
+        assert_eq!((STREAM_LEN, MAX_LANES), (SHAKE_PREFIX_LEN, MAX_SHAKE_LANES));
+        let mut rng = StdRng::seed_from_u64(0x7a11_5eed);
+        for warden in [1u8, 5, 16] {
+            for lanes in [1usize, 2, 6] {
+                for _ in 0..8 {
+                    let (key, ctx): ([u8; 32], [u8; 32]) = (rng.random(), rng.random());
+                    let (h, masks) = open(warden, &key, &ctx, lanes);
+                    let (wh, wm) = warden_stream(&SharedKey::from_bytes(key), &ctx, warden, lanes);
+                    let wm: Vec<u64> = wm.iter().map(|m| m.value()).collect();
+                    assert_eq!((h, &masks), (wh, &wm), "wardens: i={warden} L={lanes}");
+
+                    let input = padded_state(&stream_input(warden, &key, &ctx));
+                    let perm = ShakePerm::of_block(warden, &rate_block(warden, &key, &ctx));
+                    assert_eq!(input, perm.input, "ballot input: i={warden} L={lanes}");
+                    assert_eq!(permute(&input), perm.output);
+                    assert_eq!(commitment(&perm.output), h);
+                    for (l, m) in masks.iter().enumerate() {
+                        assert_eq!(mask_lane(&perm.output, l), Some(*m), "ballot mask {l}");
+                    }
+                }
             }
         }
     }

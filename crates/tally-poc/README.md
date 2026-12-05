@@ -301,8 +301,9 @@ capacity; `--max-gb` (default 20) refuses a size whose estimated LDE is larger.
 - The counted-set digest `D` comes from the caller. This crate binds it into `T` but cannot check it
   against the entries, because its format is the wardens'. Who verifies every warden is outside this
   spike.
-- `native::header` hardcodes `76 02 kind i`. It becomes `wardens_crypto::shake_header` once the crate
-  builds against wardens v3 (the integration branch).
+- The stream header is `wardens_crypto::shake_header`, and a test checks `native::open` against
+  `wardens_crypto::warden_stream` and the ballot circuit's `shake_ref`. Kind 5 (boundary commitments)
+  is tally-only: `native::tally_header` builds it locally from the same `76 02` prefix.
 - Only L ≤ 6 (one squeeze block). L = 7, 8 would need a second squeeze row per ballot, as in the v3
   design's S3 step.
 - Not done: proof aggregation or recursion (a recursive or folding layer would make the total proof and

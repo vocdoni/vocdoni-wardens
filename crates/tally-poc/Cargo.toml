@@ -21,6 +21,7 @@ getrandom.workspace = true
 postcard.workspace = true
 rand.workspace = true
 thiserror.workspace = true
+wardens-crypto.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
