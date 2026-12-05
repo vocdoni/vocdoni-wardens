@@ -47,6 +47,18 @@ impl KeccakTable {
         })
     }
 
+    /// Any positive permutation count, every one exported: for statements outside the ballot
+    /// circuit (the warden tally proof), whose permutation count grows with its ballots.
+    pub fn with_perms(perms: usize) -> Result<Self, SpongeError> {
+        if perms == 0 {
+            return Err(SpongeError::Perms);
+        }
+        Ok(Self {
+            perms,
+            export: 0..perms,
+        })
+    }
+
     /// Test-only: export just `export`, a sub-range of `0..perms`.
     #[cfg(test)]
     pub(crate) fn exporting(perms: usize, export: Range<usize>) -> Result<Self, SpongeError> {
@@ -71,7 +83,7 @@ impl KeccakTable {
     }
 
     /// `kperm = r / 24`; `kexp` on the final round row of every exported permutation.
-    pub(crate) fn preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {
+    pub fn preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {
         let values = (0..self.height())
             .flat_map(|r| {
                 let p = r / NUM_ROUNDS;
@@ -85,15 +97,15 @@ impl KeccakTable {
         RowMajorMatrix::new(values, KECCAK_PRE_WIDTH)
     }
 
-    pub(crate) fn main_next_row_columns() -> Vec<usize> {
+    pub fn main_next_row_columns() -> Vec<usize> {
         <KeccakAir as BaseAir<Val>>::main_next_row_columns(&KeccakAir {})
     }
 
-    pub(crate) fn max_constraint_degree() -> Option<usize> {
+    pub fn max_constraint_degree() -> Option<usize> {
         <KeccakAir as BaseAir<Val>>::max_constraint_degree(&KeccakAir {})
     }
 
-    pub(crate) fn eval<AB: InteractionBuilder>(&self, b: &mut AB) {
+    pub fn eval<AB: InteractionBuilder>(&self, b: &mut AB) {
         if groups::on(KEC_AIR) {
             let mut sub = SubAirBuilder::<AB, KeccakAir, AB::Var>::new(b, 0..NUM_KECCAK_COLS);
             KeccakAir {}.eval(&mut sub);
@@ -144,7 +156,7 @@ pub fn keccak_trace(
 /// Rows of `inputs`, then all-zero permutations up to `height` rows; no shape check.
 /// `padded` holds `K_i` and shares and is moved into upstream `generate_trace_rows`, which
 /// drops it unwiped; no upstream API borrows, so this copy is not zeroized.
-pub(crate) fn fill_keccak(inputs: &[[u64; 25]], height: usize) -> RowMajorMatrix<Val> {
+pub fn fill_keccak(inputs: &[[u64; 25]], height: usize) -> RowMajorMatrix<Val> {
     let mut padded = inputs.to_vec();
     padded.resize((height / NUM_ROUNDS).max(inputs.len()), [0; 25]);
     let mut inner = generate_trace_rows::<Val>(padded, 0);
@@ -222,6 +234,16 @@ mod tests {
         }
         assert_eq!(KeccakTable::new(0).err(), Some(SpongeError::Perms));
         assert_eq!(KeccakTable::new(43).err(), Some(SpongeError::Perms));
+        assert_eq!(KeccakTable::with_perms(0).err(), Some(SpongeError::Perms));
+        let t = KeccakTable::with_perms(4098).unwrap();
+        assert_eq!((t.height(), t.perms()), (131_072, 4098));
+        let kexp = t
+            .preprocessed::<Val>()
+            .values
+            .chunks(KECCAK_PRE_WIDTH)
+            .filter(|r| r[1] == Val::ONE)
+            .count();
+        assert_eq!(kexp, 4098);
     }
 
     #[test]
