@@ -236,15 +236,18 @@ ends at `reconnect_grace` or `ack_timeout`, whichever comes first. After q acks 
 every connected warden whose NACK still counts has answered, or `nack_grace` (10 s) has passed,
 so a warden still checking ballot proofs on a large batch is not missed. A connected warden that
 leaves `silent_batches` (3) first offers in a row unanswered by their commit is flagged silent
-and not waited for; an answer that comes within `nack_grace` of an offer's quorum (before or
-after its commit) clears the flag. Re-admission offers have no grace and count no silence. One
-silent warden costs at most 3 × 10 s per silent spell, where waiting on every batch would cap
-admission at one 48 MiB batch (about 32 ballots with 1.5 MB proofs) per 10 s, about 3 ballots a
-second. A re-admission offer also stops counting a flagged member as a possible ack, so it ends
-as soon as q is out of reach; until the flag is set (3 first offers), a connected member that
-never answers can make each alone re-admission offer of a package bad for exactly ν − q wardens
-last `ack_timeout` (30 s), and with the 1:1 share honest admission then falls to one batch per
-30 s for that spell. The NACKing warden proves the complaint in the background and
+and not waited for. A signed answer to a recent offer clears the flag: to a first offer within
+`nack_grace` of its quorum (before or after its commit), or to a re-admission offer within
+`nack_grace` of its end, committed or not, so a warden that recovers after the close request,
+when no first offer comes any more, is waited for again at the next re-admission. Re-admission
+offers have no grace and count no silence. One silent warden costs at most 3 × 10 s per silent
+spell, where waiting on every batch would cap admission at one 48 MiB batch (about 32 ballots
+with 1.5 MB proofs) per 10 s, about 3 ballots a second. A re-admission offer also stops
+counting a flagged member as a possible ack, so it ends as soon as q is out of reach, and an
+offer alone lasts at most `nack_grace` (10 s), which also covers a warden that acks first offers
+but ignores re-admission ones; with the 1:1 share, honest admission then keeps at least one
+batch per 10 s while such offers are queued. Whether q is still reachable is checked when a NACK
+or a tick arrives, never before the first answers to an offer are read. The NACKing warden proves the complaint in the background and
 uploads it; the hub checks it once, off the election worker on a parallel pool, and a valid one
 rejects the package for good (the hub keeps that one complaint and its package, drops the
 ballot proof, and tells the committee with `QuarantineResolved`, so the others stop proving
@@ -296,9 +299,12 @@ persisted). `GET /packages/{digest}` tells a submitter what became of a package 
 quarantined with the NACKing indices, or rejected with the warden and its proof, checkable with
 `verify_rejection`). `Sequencer::submit_batch` uses it when a retry finds packages already
 there (after a timeout or a hub crash): if every package is there and the logged ones are in one
-batch it returns that batch's certificate with the held packages left out; if only some are, and
-each of those is logged, held or rejected, it sends the rest once more and lists the held ones
-as left out. Otherwise it returns `DuplicatePackage`.
+batch it returns that batch's certificate with the held packages left out. If only some are, and
+each of those is held, rejected, or logged at the batch and position the hub names (checked
+against the verified log and that batch's packages), it drops them and sends the rest within
+the caller's `RetryPolicy` (the resubmission costs no attempt), lists the held ones as left out
+and the logged ones in `BatchCommittedResponse.already_logged`, and reports errors at the
+caller's positions. Otherwise it returns `DuplicatePackage`.
 
 **Complaint proving.** The warden proves complaints in the background, on up to
 `complaint_threads` threads (default: one per core while each gets 0.6 GiB of `MemAvailable`, at
@@ -765,8 +771,9 @@ This release adds proven complaints, resolved at admission, and chunked transfer
 the session handshake carries a protocol version (`Challenge` and `SessionAuth`, now version 2),
 and a mismatch is refused at connect with `ProtocolVersion`; in verified elections a warden
 answers an offer it cannot fully open with `CustodyNack`, the submit response lists the packages
-left out (`BatchCommittedResponse.quarantined` and `.refused`, `AdmissionError::Quarantined` and
-`QuarantineFull`), the hub pushes `QuarantineResolved` when a held package is rejected or
+left out (`BatchCommittedResponse.quarantined` and `.refused`, `AdmissionError::Quarantined`,
+`QuarantineFull` and `TooManyRejected`; `.already_logged` is filled by the SDK only), the hub
+pushes `QuarantineResolved` when a held package is rejected or
 superseded, and wardens send `Ready`,
 `Complaint` and `Progress` instead of `ExclusionReport`; `FreezeRequest` carries Ready messages
 instead of exclusion reports; a `FreezeCertificate` holds r acks instead of ν; both sides send
