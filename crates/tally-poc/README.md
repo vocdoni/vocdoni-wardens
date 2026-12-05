@@ -58,6 +58,9 @@ TallyProver::new(TallyParams::new(eid, lanes)).prove(i, &digest, &entries, &keys
 TallyVerifier::new(TallyParams::new(eid, lanes)).verify(i, &digest, &entries, &sum, &proof) -> Result<()>
 ```
 
+`wardens.rs` implements the wardens `TallyProver` and `TallyVerifier` traits with this API, taking
+`eid` and `L = num_fields` from the election params (root README, "Verified tally (PoC)").
+
 The proof is one opaque blob, `TALLY_PROOF_VERSION || postcard([(C_{k+1} unless last, chunk proof)])`.
 The verifier checks the inputs (index, `L`, non-empty set, canonical `e` and `S`), derives `m`, `T` and
 the ranges, and refuses a blob with any other chunk count, a middle chunk without `C_{k+1}`, or a last
@@ -240,7 +243,7 @@ for an interactive one. Nothing in the statement is super-linear. The constant f
 
 ## Tests
 
-`cargo test --release -p tally-poc -- --test-threads=2` (56 tests, about 20 s; CI runs them under both
+`cargo test --release -p tally-poc -- --test-threads=2` (58 tests, about 20 s; CI runs them under both
 profiles):
 - Native reference against Python `hashlib.shake_256` vectors (`scripts/kat.py`, pasted as KATs) for
   L = 1, 2, 6: `h`, masks, `T`, `C_k` and the full chunk relation. The one-permutation schedule the AIR
@@ -299,8 +302,8 @@ capacity; `--max-gb` (default 20) refuses a size whose estimated LDE is larger.
 - A low-blowup server profile (`log_blowup = 1`) was not added: it is not a one-line change in
   `circuit::config` (feature, profile module, proof version).
 - The counted-set digest `D` comes from the caller. This crate binds it into `T` but cannot check it
-  against the entries, because its format is the wardens'. Who verifies every warden is outside this
-  spike.
+  against the entries, because its format is the wardens'. The wardens hub and SDK recompute it from
+  their own log before they call the verifier.
 - The stream header is `wardens_crypto::shake_header`, and a test checks `native::open` against
   `wardens_crypto::warden_stream` and the ballot circuit's `shake_ref`. Kind 5 (boundary commitments)
   is tally-only: `native::tally_header` builds it locally from the same `76 02` prefix.

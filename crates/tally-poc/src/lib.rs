@@ -8,6 +8,7 @@ pub mod groups;
 pub mod native;
 pub mod security;
 pub mod table;
+pub mod wardens;
 
 pub use circuit::config::Val;
 
