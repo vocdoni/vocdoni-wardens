@@ -1,14 +1,15 @@
-//! Honest proofs, the chain, and a negative test per cheat; each `kill_*` test turns off the
-//! group that rejects a cheat and shows the cheat then verifies. Run in release: debug builds
-//! check constraints in the prover and panic first.
+//! Honest proofs, the protocol API, ZK, and a negative test per cheat; each `kill_*` test turns
+//! off the group that rejects a cheat and shows the cheat then verifies. Run in release: debug
+//! builds check constraints in the prover and panic first.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use circuit::blind::{BLIND_RING, unmasked_terminal};
 use circuit::stark::StarkError;
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 use crate::Val;
 use crate::air::*;
@@ -18,8 +19,22 @@ use crate::native::*;
 
 const WARDEN: u8 = 4;
 const EID: [u8; 32] = [0xE1; 32];
+const DIGEST: [u8; 32] = [0xD1; 32];
 
-/// Chunk `k` of a chain of `chunks` chunks of `n` ballots each.
+/// `n` random entries for `warden` and their keys.
+fn ballots(seed: u64, warden: u8, lanes: usize, n: usize) -> (Vec<BallotPublic>, Vec<[u8; 32]>) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    random_ballots(&mut rng, warden, lanes, n)
+        .into_iter()
+        .map(|b| (b.public, b.key))
+        .unzip()
+}
+
+fn salts(n: usize) -> Vec<[u8; 32]> {
+    (0..n).map(|k| [k as u8 + 0x60; 32]).collect()
+}
+
+/// Chunk `k` of `chunks` chunks of capacity `n`.
 fn honest(
     n: usize,
     lanes: usize,
@@ -27,16 +42,19 @@ fn honest(
     chunks: usize,
     seed: u64,
 ) -> (ChunkPublic, ChunkWitness) {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let ballots = random_ballots(&mut rng, WARDEN, lanes, chunks * n);
-    let (_, mut parts) = chain(EID, WARDEN, lanes, &ballots, n, || salt(&mut rng));
+    let (entries, keys) = ballots(seed, WARDEN, lanes, chunks * n);
+    let mut parts = plan(
+        &EID,
+        WARDEN,
+        lanes,
+        &DIGEST,
+        &entries,
+        &keys,
+        n,
+        &salts(chunks - 1),
+    )
+    .unwrap();
     parts.swap_remove(k)
-}
-
-fn salt(rng: &mut StdRng) -> [u8; 32] {
-    let mut r = [0u8; 32];
-    rng.fill_bytes(&mut r);
-    r
 }
 
 /// A middle chunk: both ends are commitments.
@@ -66,16 +84,20 @@ fn reclaim(p: &mut ChunkPublic, w: &mut ChunkWitness) {
     };
 }
 
+fn verify(p: &ChunkPublic, bytes: &[u8]) -> Result<(), TallyError> {
+    verify_chunk(p, bytes, CHUNK_CAPACITY)
+}
+
 /// Proves `traces` against `prover`'s statement, no native checks; verifies against `verifier`.
 fn run_traces(
     prover: &ChunkPublic,
     mut traces: Vec<RowMajorMatrix<Val>>,
     verifier: &ChunkPublic,
 ) -> Result<(), TallyError> {
-    let st = Statement::new(prover)?;
+    let st = Statement::new(prover, CHUNK_CAPACITY)?;
     let pd = st.setup()?;
-    let bytes = encode(&st.prove(&pd, &mut traces)?)?;
-    verify_chunk(verifier, &bytes)
+    let bytes = encode_chunk(&st.prove(&pd, &mut traces)?)?;
+    verify(verifier, &bytes)
 }
 
 fn run(
@@ -83,7 +105,11 @@ fn run(
     inputs: &[[u64; 25]],
     verifier: &ChunkPublic,
 ) -> Result<(), TallyError> {
-    run_traces(prover, Statement::new(prover)?.traces(inputs), verifier)
+    run_traces(
+        prover,
+        Statement::new(prover, CHUNK_CAPACITY)?.traces(inputs),
+        verifier,
+    )
 }
 
 /// Release: the verifier rejects with `want` in its error. Debug: the prover may panic first.
@@ -99,37 +125,81 @@ fn assert_rejected(f: impl FnOnce() -> Result<(), TallyError>, want: &str) {
 }
 
 fn prove(p: &ChunkPublic, w: &ChunkWitness) -> Vec<u8> {
-    prove_chunk(p, w).unwrap()
+    prove_chunk(p, w, CHUNK_CAPACITY).unwrap()
 }
 
-/// A proved chain of `7` ballots in chunks of `3`, with its context.
-fn proved_chain(
-    seed: u64,
-    eid: [u8; 32],
-) -> (
-    TallyContext,
-    Vec<ChunkClaim>,
-    Vec<(ChunkPublic, ChunkWitness)>,
-) {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let ballots = random_ballots(&mut rng, WARDEN, 2, 7);
-    let (ctx, parts) = chain(eid, WARDEN, 2, &ballots, 3, || salt(&mut rng));
-    let claims = parts
-        .iter()
-        .map(|(p, w)| ChunkClaim::of(p, prove(p, w)))
-        .collect();
-    (ctx, claims, parts)
+/// A counted set with its keys and true sum, under capacity `cap`.
+struct Tally {
+    params: TallyParams,
+    entries: Vec<BallotPublic>,
+    keys: Vec<[u8; 32]>,
+    sum: Vec<u64>,
 }
 
-fn chain_err(r: Result<Vec<u64>, TallyError>) -> bool {
+impl Tally {
+    fn new(seed: u64, eid: [u8; 32], n: usize, cap: usize) -> Self {
+        let lanes = 2;
+        let (entries, keys) = ballots(seed, WARDEN, lanes, n);
+        let mut sum = vec![0; lanes];
+        for (b, k) in entries.iter().zip(&keys) {
+            let (_, masks) = open(WARDEN, k, &b.ctx, lanes);
+            sum = add(
+                &sum,
+                &b.e.iter()
+                    .zip(&masks)
+                    .map(|(&e, &m)| share(e, m))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        Self {
+            params: TallyParams::with_capacity(eid, lanes, cap),
+            entries,
+            keys,
+            sum,
+        }
+    }
+
+    fn chunks(&self) -> usize {
+        self.entries.len().div_ceil(self.params.cap())
+    }
+
+    fn prove(&self) -> Vec<u8> {
+        TallyProver::new(self.params.clone())
+            .prove_with_salts(
+                WARDEN,
+                &DIGEST,
+                &self.entries,
+                &self.keys,
+                &self.sum,
+                &salts(self.chunks() - 1),
+            )
+            .unwrap()
+    }
+
+    fn verify(&self, proof: &[u8]) -> Result<(), TallyError> {
+        TallyVerifier::new(self.params.clone()).verify(
+            WARDEN,
+            &DIGEST,
+            &self.entries,
+            &self.sum,
+            proof,
+        )
+    }
+
+    fn blob(&self, proof: &[u8]) -> Vec<BlobChunk> {
+        decode_blob(proof, self.chunks()).unwrap()
+    }
+}
+
+fn chain_err(r: Result<(), TallyError>) -> bool {
     matches!(r, Err(TallyError::Chain(_)))
 }
 
-fn stark_err(r: Result<Vec<u64>, TallyError>) -> bool {
+fn stark_err(r: Result<(), TallyError>) -> bool {
     matches!(r, Err(TallyError::Stark(_)))
 }
 
-// --- honest proofs ---
+// --- honest proofs and the protocol API ---
 
 /// Middle chunks (both ends committed) and single-chunk counts (zero start, revealed end).
 #[test]
@@ -140,73 +210,270 @@ fn honest_chunks_verify() {
     {
         for (k, chunks) in [(1, 3), (0, 1)] {
             let (p, w) = honest(n, lanes, k, chunks, (n * 10 + lanes) as u64);
-            verify_chunk(&p, &prove(&p, &w))
+            verify(&p, &prove(&p, &w))
                 .unwrap_or_else(|e| panic!("n {n} L {lanes} k {k}/{chunks}: {e}"));
         }
     }
 }
 
+/// Seven entries in chunks of three through the public prover (OS salts) and verifier.
 #[test]
-fn three_chunk_chain_reveals_the_native_sum() {
-    let lanes = 2;
-    let mut rng = StdRng::seed_from_u64(77);
-    let mut want = vec![0u64; lanes];
-    let ballots: Vec<Counted> = (0..7)
-        .map(|_| {
-            let (k, c) = (salt(&mut rng), salt(&mut rng));
-            let s: Vec<u64> = (0..lanes).map(|_| rng.next_u64() >> 40).collect();
-            want = add(&want, &s);
-            make_ballot(WARDEN, k, c, &s)
-        })
-        .collect();
-    let (ctx, parts) = chain(EID, WARDEN, lanes, &ballots, 3, || salt(&mut rng));
-    assert_eq!(parts.len(), 3);
-    let claims: Vec<ChunkClaim> = parts
-        .iter()
-        .map(|(p, w)| ChunkClaim::of(p, prove(p, w)))
-        .collect();
-    assert_eq!(verify_tally(&ctx, &claims).unwrap(), want);
+fn three_chunk_tally_verifies_its_sum_only() {
+    let t = Tally::new(77, EID, 7, 3);
+    let proof = TallyProver::new(t.params.clone())
+        .prove(WARDEN, &DIGEST, &t.entries, &t.keys, &t.sum)
+        .unwrap();
+    assert_eq!(t.blob(&proof).len(), 3);
+    t.verify(&proof).unwrap();
+    let mut other = t.sum.clone();
+    other[1] = (other[1] + 1) % P;
+    let v = TallyVerifier::new(t.params.clone());
+    assert!(stark_err(
+        v.verify(WARDEN, &DIGEST, &t.entries, &other, &proof)
+    ));
+    assert!(stark_err(
+        v.verify(WARDEN, &[0; 32], &t.entries, &t.sum, &proof)
+    ));
+    assert!(
+        v.verify(WARDEN + 1, &DIGEST, &t.entries, &t.sum, &proof)
+            .is_err()
+    );
+    let p = TallyProver::new(t.params.clone());
+    assert!(matches!(
+        p.prove(WARDEN, &DIGEST, &t.entries, &t.keys, &other),
+        Err(TallyError::Relation(RelationError::Reveal))
+    ));
 }
 
 #[test]
 fn wire_is_strict() {
-    let (p, w) = honest(1, 1, 0, 1, 3);
-    let bytes = prove(&p, &w);
-    assert_eq!(bytes[0], TALLY_PROOF_VERSION);
-    let mut other = bytes.clone();
+    let t = Tally::new(3, EID, 2, 3);
+    let proof = t.prove();
+    assert_eq!(proof[0], TALLY_PROOF_VERSION);
+    let mut other = proof.clone();
     other[0] = circuit::wire::PROOF_VERSION;
-    assert!(matches!(verify_chunk(&p, &other), Err(TallyError::Wire(_))));
-    let mut trailing = bytes.clone();
+    assert!(matches!(t.verify(&other), Err(TallyError::Wire(_))));
+    let mut trailing = proof.clone();
     trailing.push(0);
+    assert!(matches!(t.verify(&trailing), Err(TallyError::Wire(_))));
+    let mut big = proof.clone();
+    big.resize(MAX_CHUNK_PROOF_BYTES + 100, 0);
     assert!(matches!(
-        verify_chunk(&p, &trailing),
-        Err(TallyError::Wire(_))
+        t.verify(&big),
+        Err(TallyError::Wire("over the size cap"))
     ));
-    assert!(verify_chunk(&p, &bytes[..bytes.len() - 1]).is_err());
 }
 
-/// The ballot circuit's profiles keep 100 conjectured bits up to 64 ballots a chunk and lose
-/// them above (README §Security); prints the bits and the grinding that would restore them.
+/// Truncations and byte flips of a valid proof are refused, and never by a panic.
 #[test]
-fn security_bits_of_measured_shapes() {
+fn mutated_proofs_never_panic() {
+    let t = Tally::new(4, EID, 2, 3);
+    let proof = t.prove();
+    t.verify(&proof).unwrap();
+    let refused = |bytes: &[u8], what: &str| match t.verify(bytes) {
+        Ok(()) => panic!("{what}: accepted"),
+        Err(TallyError::Panic) => panic!("{what}: panicked"),
+        Err(_) => {}
+    };
+    let n = proof.len();
+    for cut in [0, 1, 2, 40, n / 2, n - 8, n - 1] {
+        refused(&proof[..cut], &format!("cut at {cut}"));
+    }
+    let mut rng = StdRng::seed_from_u64(0x5eed);
+    for i in 0..200 {
+        let mut bytes = proof.clone();
+        let pos = rng.random_range(0..n);
+        bytes[pos] ^= rng.random_range(1..=255u8);
+        refused(&bytes, &format!("flip {i} at {pos}"));
+    }
+}
+
+#[test]
+fn two_proofs_of_one_chunk_differ() {
+    let (p, w) = middle(6);
+    let (a, b) = (prove(&p, &w), prove(&p, &w));
+    assert_ne!(a, b);
+    verify(&p, &a).unwrap();
+    verify(&p, &b).unwrap();
+}
+
+/// Each table's published LogUp terminal differs from the one its own tuples give, which an
+/// observer could recompute from a guessed witness; with the ring off they are equal.
+#[test]
+fn terminals_are_masked() {
+    let (p, w) = middle(7);
+    let proved = || {
+        let st = Statement::new(&p, CHUNK_CAPACITY).unwrap();
+        let pd = st.setup().unwrap();
+        let mut traces = st.traces(&chunk_inputs(&p, &w));
+        let proof = st.prove(&pd, &mut traces).unwrap();
+        (0..2)
+            .map(|i| {
+                let published = proof.lookup_terminals[i].as_ref().map(|t| t.0);
+                let own = unmasked_terminal(&st.tables, i, &traces, &st.pvs, &proof, &pd.common);
+                assert!(own.is_some() && published.is_some(), "table {i}");
+                (published, own)
+            })
+            .collect::<Vec<_>>()
+    };
+    for (i, (published, own)) in proved().into_iter().enumerate() {
+        assert_ne!(published, own, "table {i} is not masked");
+    }
+    for (i, (published, own)) in with_disabled(&[BLIND_RING], proved).into_iter().enumerate() {
+        assert_eq!(published, own, "table {i} without the ring");
+    }
+}
+
+/// Conjectured bits of small chunks under the tally profile; the full chunk is asserted in
+/// `security::tests`.
+#[test]
+fn security_bits_of_small_chunks() {
     let (p, _) = middle(5);
-    for n in [1usize, 64, 128, 512, 4096] {
+    for n in [1usize, 64, 128] {
         let q = ChunkPublic {
             ballots: vec![p.ballots[0].clone(); n],
             ..p.clone()
         };
-        let st = Statement::new(&q).unwrap();
+        let st = Statement::new(&q, CHUNK_CAPACITY).unwrap();
         let b = crate::security::bits(&st);
         eprintln!(
             "{} n={n} heights {:?}: {b}",
             circuit::config::PROFILE,
             st.heights
         );
-        if n <= 64 {
-            assert!(b.conjectured >= 100.0, "n {n}: {b}");
-        }
-        assert!(b.fix_for_100.is_some(), "n {n}: {b}");
+        assert!(b.conjectured >= 100.0, "n {n}: {b}");
     }
+}
+
+// --- chunking is derived, not chosen ---
+
+#[test]
+fn neg_chunk_over_cap() {
+    let (p, _) = honest(4, 2, 0, 1, 40);
+    assert!(matches!(
+        Statement::new(&p, 3),
+        Err(TallyError::Relation(RelationError::Shape))
+    ));
+    // A prover chunking six entries by four, against a verifier deriving chunks of three.
+    let t = Tally::new(41, EID, 6, 3);
+    let wide = Tally {
+        params: TallyParams::with_capacity(EID, 2, 4),
+        ..Tally::new(41, EID, 6, 4)
+    };
+    let proof = wide.prove();
+    wide.verify(&proof).unwrap();
+    assert_eq!(t.chunks(), wide.chunks());
+    assert!(stark_err(t.verify(&proof)));
+}
+
+#[test]
+fn neg_chunk_count_not_derived() {
+    let t = Tally::new(42, EID, 7, 3);
+    let proof = t.prove();
+    // Chunks of two give four proofs where the verifier derives three.
+    let narrow = Tally::new(42, EID, 7, 2);
+    assert!(chain_err(t.verify(&narrow.prove())));
+    let blob = t.blob(&proof);
+    let mut extra = blob.clone();
+    extra.insert(1, blob[1].clone());
+    let mut fewer = blob.clone();
+    fewer.remove(1);
+    for b in [extra, fewer, vec![]] {
+        assert!(chain_err(t.verify(&encode_blob(&b).unwrap())));
+    }
+}
+
+/// Only the last chunk reveals: a middle chunk without `C_{k+1}`, or a last one with it.
+#[test]
+fn neg_middle_reveals_or_last_commits() {
+    let t = Tally::new(43, EID, 7, 3);
+    let blob = t.blob(&t.prove());
+    let mut a = blob.clone();
+    a[1].0 = None;
+    let mut b = blob.clone();
+    b[2].0 = Some([7; 32]);
+    for x in [a, b] {
+        assert!(chain_err(t.verify(&encode_blob(&x).unwrap())));
+    }
+}
+
+/// Chunk proofs swapped between positions 1 and 2, with or without their commitments.
+#[test]
+fn neg_chunk_proof_reordered() {
+    let t = Tally::new(44, EID, 10, 3);
+    let blob = t.blob(&t.prove());
+    let mut proofs = blob.clone();
+    proofs[1].1 = blob[2].1.clone();
+    proofs[2].1 = blob[1].1.clone();
+    let mut both = blob.clone();
+    both.swap(1, 2);
+    for x in [proofs, both] {
+        assert!(stark_err(t.verify(&encode_blob(&x).unwrap())));
+    }
+}
+
+/// Chunk 1 of the same entries proved under another eid spliced in.
+#[test]
+fn neg_chunk_spliced_from_another_context() {
+    let t = Tally::new(45, EID, 7, 3);
+    let other = Tally::new(45, [0xE2; 32], 7, 3);
+    let theirs = other.prove();
+    other.verify(&theirs).unwrap();
+    let mut blob = t.blob(&t.prove());
+    blob[1] = other.blob(&theirs)[1].clone();
+    assert!(stark_err(t.verify(&encode_blob(&blob).unwrap())));
+}
+
+/// Chunk 1 restarted from another subtotal: valid alone, refused in the tally.
+#[test]
+fn neg_chain_broken() {
+    let t = Tally::new(46, EID, 7, 3);
+    let mut parts = plan(&EID, WARDEN, 2, &DIGEST, &t.entries, &t.keys, 3, &salts(2)).unwrap();
+    let (mut p, mut w) = parts.swap_remove(1);
+    w.s_in = add(&w.s_in, &[1, 0]);
+    p.c_in = Some(commit(WARDEN, &p.t, 1, &w.s_in, &w.r_in));
+    reclaim(&mut p, &mut w);
+    let bytes = prove_chunk(&p, &w, 3).unwrap();
+    verify_chunk(&p, &bytes, 3).unwrap();
+    let mut blob = t.blob(&t.prove());
+    blob[1].1 = bytes;
+    assert!(stark_err(t.verify(&encode_blob(&blob).unwrap())));
+}
+
+#[test]
+fn neg_empty_oversized_or_non_canonical_inputs() {
+    let t = Tally::new(47, EID, 4, 3);
+    let proof = t.prove();
+    let v = TallyVerifier::new(t.params.clone());
+    let shape = |r| matches!(r, Err(TallyError::Relation(RelationError::Shape)));
+    let enc = |r| matches!(r, Err(TallyError::Relation(RelationError::Encoding)));
+    assert!(shape(v.verify(WARDEN, &DIGEST, &[], &t.sum, &proof)));
+    assert!(shape(v.verify(0, &DIGEST, &t.entries, &t.sum, &proof)));
+    // The revealed sum as `S + p`: the same field element, not its canonical encoding.
+    let mut sum_p = t.sum.clone();
+    assert!(sum_p[0] < u64::MAX - P);
+    sum_p[0] += P;
+    assert!(enc(v.verify(WARDEN, &DIGEST, &t.entries, &sum_p, &proof)));
+    // A non-canonical `e` in the verifier's own entries.
+    let mut entries = t.entries.clone();
+    entries[1].e[0] = P;
+    assert!(enc(v.verify(WARDEN, &DIGEST, &entries, &t.sum, &proof)));
+    let p = TallyProver::new(t.params.clone());
+    assert!(enc(p
+        .prove(WARDEN, &DIGEST, &entries, &t.keys, &t.sum)
+        .map(|_| ())));
+    assert!(enc(p
+        .prove(WARDEN, &DIGEST, &t.entries, &t.keys, &sum_p)
+        .map(|_| ())));
+    // A chunk count whose length prefix overflows, and a blob over its derived size cap.
+    let mut huge = vec![TALLY_PROOF_VERSION];
+    huge.extend_from_slice(&[0xFF; 10]);
+    assert!(matches!(t.verify(&huge), Err(TallyError::Postcard(_))));
+    let over = vec![TALLY_PROOF_VERSION; 2 * (MAX_CHUNK_PROOF_BYTES + 64) + 17];
+    assert!(matches!(
+        t.verify(&over),
+        Err(TallyError::Wire("over the size cap"))
+    ));
 }
 
 // --- TAL-H: wrong key ---
@@ -238,13 +505,15 @@ fn neg_e_changed_after_proving() {
     let bytes = prove(&p, &w);
     let mut q = p.clone();
     q.ballots[1].e[0] = (q.ballots[1].e[0] + 1) % P;
-    assert_rejected(|| verify_chunk(&q, &bytes), "");
+    assert_rejected(|| verify(&q, &bytes), "");
 }
 
 /// The prover keeps the honest `acc` (and `C_out`) but proves against changed `e`.
 fn e_changed() -> (ChunkPublic, Vec<RowMajorMatrix<Val>>) {
     let (p, w) = middle(13);
-    let traces = Statement::new(&p).unwrap().traces(&chunk_inputs(&p, &w));
+    let traces = Statement::new(&p, CHUNK_CAPACITY)
+        .unwrap()
+        .traces(&chunk_inputs(&p, &w));
     let mut q = p.clone();
     q.ballots[2].e[1] = (q.ballots[2].e[1] + 1) % P;
     (q, traces)
@@ -273,13 +542,10 @@ fn neg_entry_omitted_in_chunk() {
     dw.keys.remove(10);
     reclaim(&mut d, &mut dw);
     let bytes = prove(&d, &dw);
-    verify_chunk(&d, &bytes).unwrap();
+    verify(&d, &bytes).unwrap();
     let mut q = p.clone();
     q.end = d.end.clone();
-    assert!(matches!(
-        verify_chunk(&q, &bytes),
-        Err(TallyError::Stark(_))
-    ));
+    assert!(matches!(verify(&q, &bytes), Err(TallyError::Stark(_))));
 }
 
 /// A proof counting entry 0 twice in place of entry 2.
@@ -293,64 +559,7 @@ fn neg_entry_repeated_in_chunk() {
     let bytes = prove(&d, &dw);
     let mut q = p.clone();
     q.end = d.end.clone();
-    assert_rejected(|| verify_chunk(&q, &bytes), "");
-}
-
-/// Claims whose ranges leave a gap, overlap, stop short or come in another order.
-#[test]
-fn neg_coverage_gap_overlap_short_reordered() {
-    let (ctx, claims, _) = proved_chain(30, EID);
-    assert_eq!(verify_tally(&ctx, &claims).unwrap().len(), 2);
-    let edits: [fn(&mut Vec<ChunkClaim>); 5] = [
-        |c| c[1].first += 1,
-        |c| c[1].first -= 1,
-        |c| c[2].count -= 1,
-        |c| c.swap(1, 2),
-        |c| {
-            c.remove(1);
-        },
-    ];
-    for (i, edit) in edits.into_iter().enumerate() {
-        let mut c = claims.clone();
-        edit(&mut c);
-        assert!(chain_err(verify_tally(&ctx, &c)), "edit {i}");
-    }
-    // The counted set itself has one more entry than the claims cover.
-    let mut longer = ctx.clone();
-    longer.entries.push(ctx.entries[0].clone());
-    assert!(stark_err(verify_tally(&longer, &claims)));
-}
-
-/// Chunk 2's proof put in place of chunk 1, ranges kept: its `k`, `C_k` and entries differ.
-#[test]
-fn neg_chunk_proof_reordered() {
-    let (ctx, claims, _) = proved_chain(31, EID);
-    let mut c = claims.clone();
-    c[1].proof = claims[2].proof.clone();
-    assert!(stark_err(verify_tally(&ctx, &c)));
-}
-
-/// Chunk 1 of the same ballots counted under another context (another eid) spliced in.
-#[test]
-fn neg_chunk_spliced_from_another_context() {
-    let (ctx, claims, _) = proved_chain(32, EID);
-    let (other, theirs, _) = proved_chain(32, [0xE2; 32]);
-    assert_eq!(other.entries, ctx.entries);
-    assert_ne!(other.t(), ctx.t());
-    let mut c = claims.clone();
-    c[1] = theirs[1].clone();
-    assert!(stark_err(verify_tally(&ctx, &c)));
-    // Its own context accepts it.
-    verify_tally(&other, &theirs).unwrap();
-}
-
-/// The same chain announced with another chunk count: `T` differs, so no proof carries over.
-#[test]
-fn neg_chunk_count_changed() {
-    let (ctx, claims, _) = proved_chain(33, EID);
-    let mut c = ctx.clone();
-    c.chunks = 4;
-    assert!(chain_err(verify_tally(&c, &claims)));
+    assert_rejected(|| verify(&q, &bytes), "");
 }
 
 // --- TAL-T, TAL-K: boundary commitments bind the context and the index ---
@@ -400,7 +609,7 @@ fn nonzero_start() -> (ChunkPublic, Vec<RowMajorMatrix<Val>>) {
     assert_eq!(p.c_in, None);
     w.s_out = add(&w.s_out, &[5, 0]);
     p.end = ChunkEnd::Commit(commit(WARDEN, &p.t, 1, &w.s_out, &w.r_out));
-    let st = Statement::new(&p).unwrap();
+    let st = Statement::new(&p, CHUNK_CAPACITY).unwrap();
     let mut traces = st.traces(&chunk_inputs(&p, &w));
     let (acc, width) = (st.tally().layout().acc, traces[0].width);
     for row in traces[0].values.chunks_exact_mut(width) {
@@ -460,14 +669,13 @@ fn neg_wrong_warden_index_after_proving() {
     let bytes = prove(&p, &w);
     let mut q = p.clone();
     q.warden = WARDEN + 1;
-    assert_rejected(|| verify_chunk(&q, &bytes), "");
+    assert_rejected(|| verify(&q, &bytes), "");
 }
 
 /// Every block hashes warden 5's index while the public index is 4 (ballots made for 5).
 fn other_index() -> (ChunkPublic, Vec<[u64; 25]>) {
-    let mut rng = StdRng::seed_from_u64(18);
-    let ballots = random_ballots(&mut rng, WARDEN + 1, 2, 9);
-    let (_, mut parts) = chain(EID, WARDEN + 1, 2, &ballots, 3, || salt(&mut rng));
+    let (entries, keys) = ballots(18, WARDEN + 1, 2, 9);
+    let mut parts = plan(&EID, WARDEN + 1, 2, &DIGEST, &entries, &keys, 3, &salts(2)).unwrap();
     let (mut p, w) = parts.swap_remove(1);
     let inputs = chunk_inputs(&p, &w);
     p.warden = WARDEN;
@@ -530,7 +738,7 @@ fn kill_tal_blk_pad_1e_verifies() {
 #[test]
 fn neg_tal_recv_output_limb_forged() {
     let (p, w) = middle(20);
-    let st = Statement::new(&p).unwrap();
+    let st = Statement::new(&p, CHUNK_CAPACITY).unwrap();
     let mut traces = st.traces(&chunk_inputs(&p, &w));
     let l = st.tally().layout();
     // Capacity output lane 20 of ballot 1: no other constraint reads it.
@@ -540,22 +748,6 @@ fn neg_tal_recv_output_limb_forged() {
 }
 
 // --- boundaries: TAL-CIN, TAL-OPEN, TAL-CANON, TAL-COUT, TAL-REVEAL ---
-
-/// Chunk 1 restarted from another subtotal: valid alone, refused in the chain.
-#[test]
-fn neg_chain_broken() {
-    let (ctx, claims, parts) = proved_chain(21, EID);
-    verify_tally(&ctx, &claims).unwrap();
-    let (mut p, mut w) = parts[1].clone();
-    w.s_in = add(&w.s_in, &[1, 0]);
-    p.c_in = Some(commit(WARDEN, &p.t, 1, &w.s_in, &w.r_in));
-    reclaim(&mut p, &mut w);
-    let bytes = prove(&p, &w);
-    verify_chunk(&p, &bytes).unwrap();
-    let mut c = claims.clone();
-    c[1] = ChunkClaim::of(&p, bytes);
-    assert!(stark_err(verify_tally(&ctx, &c)));
-}
 
 /// The chunk claims `C_k` but row 0 opens another subtotal.
 fn c_in_not_opened() -> (ChunkPublic, Vec<[u64; 25]>) {
@@ -630,7 +822,7 @@ fn neg_tal_cout_other_commitment() {
     let bytes = prove(&p, &w);
     let q = other_c_out(&p);
     // Other public values give another transcript; any check may fail first.
-    assert_rejected(|| verify_chunk(&q, &bytes), "");
+    assert_rejected(|| verify(&q, &bytes), "");
     let inputs = chunk_inputs(&p, &w);
     assert_rejected(|| run(&q, &inputs, &q), "OodEvaluationMismatch");
 }
@@ -657,7 +849,7 @@ fn neg_tal_reveal_wrong_final_sum() {
     let (p, w) = honest(3, 2, 2, 3, 26);
     let bytes = prove(&p, &w);
     let q = other_sum(&p);
-    assert_rejected(|| verify_chunk(&q, &bytes), "");
+    assert_rejected(|| verify(&q, &bytes), "");
     let inputs = chunk_inputs(&p, &w);
     assert_rejected(|| run(&q, &inputs, &q), "OodEvaluationMismatch");
 }
@@ -670,6 +862,50 @@ fn kill_tal_reveal_wrong_final_sum_verifies() {
     with_disabled(&[TAL_REVEAL], || run(&q, &inputs, &q)).unwrap();
 }
 
+/// `C_k` hashes lane 0 of `S_k` as `S + p`; row 0 opens it to the same field element.
+fn s_in_plus_p() -> (ChunkPublic, Vec<[u64; 25]>) {
+    let (mut p, mut w) = middle(28);
+    assert!(w.s_in[0] < u64::MAX - P);
+    w.s_in[0] += P;
+    p.c_in = Some(commit(WARDEN, &p.t, p.k, &w.s_in, &w.r_in));
+    (p.clone(), chunk_inputs(&p, &w))
+}
+
+#[test]
+fn neg_tal_canon_s_in_plus_p() {
+    let (p, inputs) = s_in_plus_p();
+    assert_rejected(|| run(&p, &inputs, &p), "OodEvaluationMismatch");
+}
+
+#[test]
+fn kill_tal_canon_s_in_plus_p_verifies() {
+    let (p, inputs) = s_in_plus_p();
+    with_disabled(&[TAL_CANON], || run(&p, &inputs, &p)).unwrap();
+}
+
+/// T_tally reads mask limb 0 of ballot 1 one higher than T_keccak outputs, with `acc` and
+/// `C_{k+1}` following it: only the bus sees it.
+#[test]
+fn neg_tal_recv_mask_limb_forged() {
+    let (mut p, mut w) = middle(29);
+    w.s_out = add(&w.s_out, &[P - 1, 0]);
+    p.end = ChunkEnd::Commit(commit(WARDEN, &p.t, p.k + 1, &w.s_out, &w.r_out));
+    let st = Statement::new(&p, CHUNK_CAPACITY).unwrap();
+    let mut traces = st.traces(&chunk_inputs(&p, &w));
+    let l = st.tally().layout();
+    let width = traces[0].width;
+    // Mask field 0 starts at output lane 4; a one in its lowest limb lowers acc by one.
+    let at = 2 * width + l.out + 16;
+    let limb = traces[0].values[at];
+    assert_ne!(limb, Val::from_u64(0xFFFF));
+    traces[0].values[at] = limb + Val::ONE;
+    let height = traces[0].values.len() / width;
+    for r in 3..height {
+        traces[0].values[r * width + l.acc] -= Val::ONE;
+    }
+    assert_rejected(|| run_traces(&p, traces, &p), "Lookup");
+}
+
 /// The prover refuses cheats natively before building traces.
 #[test]
 fn prover_checks_the_relation() {
@@ -677,18 +913,23 @@ fn prover_checks_the_relation() {
     let mut w2 = w.clone();
     w2.keys[0][0] ^= 1;
     assert!(matches!(
-        prove_chunk(&p, &w2),
+        prove_chunk(&p, &w2, 3),
         Err(TallyError::Relation(RelationError::H(0)))
     ));
     let q = other_c_out(&p);
     assert!(matches!(
-        prove_chunk(&q, &w),
+        prove_chunk(&q, &w, 3),
         Err(TallyError::Relation(RelationError::COut))
     ));
     let (p, mut w) = honest(3, 2, 0, 3, 28);
     w.s_in[0] = 1;
     assert!(matches!(
-        prove_chunk(&p, &w),
+        prove_chunk(&p, &w, 3),
         Err(TallyError::Relation(RelationError::ZeroStart))
     ));
+    let t = Tally::new(48, EID, 4, 3);
+    let mut keys = t.keys.clone();
+    keys[2][5] ^= 1;
+    let r = TallyProver::new(t.params.clone()).prove(WARDEN, &DIGEST, &t.entries, &keys, &t.sum);
+    assert!(matches!(r, Err(TallyError::Relation(_))));
 }

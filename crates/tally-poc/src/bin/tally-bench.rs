@@ -1,16 +1,18 @@
-//! `tally-bench --n <ballots> --lanes <L> [--threads <t>] [--max-gb <GB>]`: proves and verifies one
-//! middle chunk (both ends committed) of random honest ballots and prints its costs. More than one
-//! thread needs `--features parallel`; P8 needs `fri-p8`.
+//! `tally-bench [--n <ballots, default the capacity>] [--lanes <L>] [--threads <t>] [--max-gb <GB>]`:
+//! proves and verifies one middle chunk (both ends committed) of random honest ballots and prints
+//! its costs. More than one thread needs `--features parallel`; P8 needs `fri-p8`.
 
 use std::time::Instant;
 
 use circuit::config::{LOG_BLOWUP, PROFILE};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use tally_poc::chunk::{Statement, decode, encode};
+use tally_poc::chunk::{
+    CHUNK_CAPACITY, Statement, TALLY_BATCH_POW_BITS, decode_chunk, encode_chunk,
+};
 use tally_poc::native::{
-    ChunkEnd, ChunkPublic, ChunkWitness, TallyContext, add, check_chunk, chunk_inputs, commit,
-    random_ballots, share,
+    BallotPublic, ChunkEnd, ChunkPublic, ChunkWitness, add, check_chunk, chunk_inputs, commit,
+    context_t, random_ballots, set_digest, share,
 };
 use tally_poc::table::TallyTable;
 
@@ -25,7 +27,7 @@ struct Args {
 
 fn args() -> Result<Args, String> {
     let mut a = Args {
-        n: 64,
+        n: CHUNK_CAPACITY,
         lanes: 2,
         threads: None,
         max_gb: 20.0,
@@ -81,14 +83,8 @@ fn middle_chunk(rng: &mut StdRng, n: usize, lanes: usize) -> (ChunkPublic, Chunk
         r
     };
     let (eid, r_in, r_out) = (salt(), salt(), salt());
-    let ctx = TallyContext {
-        eid,
-        warden: WARDEN,
-        lanes,
-        entries: ballots.iter().map(|b| b.public.clone()).collect(),
-        chunks: 3,
-    };
-    let t = ctx.t();
+    let entries: Vec<BallotPublic> = ballots.iter().map(|b| b.public.clone()).collect();
+    let t = context_t(&eid, WARDEN, &set_digest(lanes, &entries), 3);
     let s_in: Vec<u64> = (0..lanes as u64).map(|l| 1000 + l).collect();
     let mut s_out = s_in.clone();
     for b in &ballots {
@@ -104,8 +100,7 @@ fn middle_chunk(rng: &mut StdRng, n: usize, lanes: usize) -> (ChunkPublic, Chunk
         t,
         k: 1,
         chunks: 3,
-        first: 0,
-        ballots: ctx.entries.clone(),
+        ballots: entries,
         c_in: Some(commit(WARDEN, &t, 1, &s_in, &r_in)),
         end: ChunkEnd::Commit(commit(WARDEN, &t, 2, &s_out, &r_out)),
     };
@@ -121,6 +116,9 @@ fn middle_chunk(rng: &mut StdRng, n: usize, lanes: usize) -> (ChunkPublic, Chunk
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = args()?;
+    if a.n == 0 || a.n > CHUNK_CAPACITY {
+        return Err(format!("--n must be in 1..={CHUNK_CAPACITY}, the chunk capacity").into());
+    }
     #[cfg(feature = "parallel")]
     if let Some(t) = a.threads {
         rayon::ThreadPoolBuilder::new()
@@ -135,7 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rng = StdRng::seed_from_u64(a.n as u64 ^ (a.lanes as u64) << 32);
     let (p, w) = middle_chunk(&mut rng, a.n, a.lanes);
 
-    let st = Statement::new(&p)?;
+    let st = Statement::new(&p, CHUNK_CAPACITY)?;
     let widths: Vec<usize> = (st.tables.iter())
         .map(p3_air::BaseAir::<tally_poc::Val>::width)
         .collect();
@@ -146,7 +144,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         / 1e9;
     let bits = tally_poc::security::bits(&st);
     println!(
-        "profile {PROFILE}, n {}, L {}, threads {threads}, parallel {}",
+        "profile {PROFILE} (tally batch PoW {TALLY_BATCH_POW_BITS}), n {}, L {}, threads {threads}, \
+         parallel {}",
         a.n,
         a.lanes,
         cfg!(feature = "parallel")
@@ -173,17 +172,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut traces = st.traces(&inputs);
     let t_trace = t0.elapsed().as_secs_f64() - t_check - t_setup;
     let proof = st.prove(&pd, &mut traces)?;
-    let bytes = encode(&proof)?;
+    let bytes = encode_chunk(&proof)?;
     let (prove_s, prove_cpu) = (t0.elapsed().as_secs_f64(), cpu_s() - c0);
     let t_stark = prove_s - t_check - t_setup - t_trace;
     drop((traces, pd, proof));
     let prove_hwm = status_kb("VmHWM:");
 
     let (t1, c1) = (Instant::now(), cpu_s());
-    let vst = Statement::new(&p)?;
+    let vst = Statement::new(&p, CHUNK_CAPACITY)?;
     let vd = vst.setup()?;
     let v_setup = t1.elapsed().as_secs_f64();
-    vst.verify(&vd.common, &decode(&bytes)?)?;
+    vst.verify(&vd.common, &decode_chunk(&bytes)?)?;
     let (verify_s, verify_cpu) = (t1.elapsed().as_secs_f64(), cpu_s() - c1);
 
     println!(

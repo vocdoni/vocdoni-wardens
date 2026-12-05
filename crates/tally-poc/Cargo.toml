@@ -8,21 +8,23 @@ publish.workspace = true
 
 [dependencies]
 ballot.workspace = true
-circuit.workspace = true
+circuit = { workspace = true, features = ["security"] }
 p3-air.workspace = true
 p3-batch-stark.workspace = true
 p3-field.workspace = true
 p3-lookup.workspace = true
+p3-keccak-air.workspace = true
 p3-matrix.workspace = true
 p3-maybe-rayon = "=0.8.0"
-p3-security.workspace = true
-p3-uni-stark.workspace = true
 rayon = { version = "1.12", optional = true }
 getrandom.workspace = true
 postcard.workspace = true
 rand.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+circuit = { workspace = true, features = ["security", "test-utils"] }
 
 [features]
 # FRI profile P8 instead of P16, forwarded to the circuit crate.

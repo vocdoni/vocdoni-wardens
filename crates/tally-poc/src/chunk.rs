@@ -1,5 +1,8 @@
-//! Chunk proofs and the chain check. Proving checks the relation natively first; verifying
-//! rebuilds the tables and public values from the chunk's public side, never from the proof.
+//! The tally protocol (`TallyProver`, `TallyVerifier`: one opaque proof per warden) and the chunk
+//! proofs under it. The verifier derives the chunking, every chunk's public side and its tables
+//! from its own data, never from the proof.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use circuit::blind::{RingValues, ring_hides};
 use circuit::config::{Config, ConfigError, LOG_BLOWUP, ProverConfig, PublicConfig};
@@ -7,18 +10,36 @@ use circuit::stark::{self, StarkError};
 use circuit::tables::keccak::{KeccakTable, fill_keccak};
 use p3_batch_stark::{BatchProof, CommonData, ProverData};
 use p3_field::PrimeCharacteristicRing;
+use p3_keccak_air::NUM_ROUNDS;
 use p3_matrix::dense::RowMajorMatrix;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::Val;
 use crate::air::{TallyAir, fill_tally, public_values};
 use crate::native::{
-    ChunkEnd, ChunkPublic, ChunkWitness, RelationError, TallyContext, check_chunk, chunk_inputs,
+    BallotPublic, ChunkEnd, ChunkPublic, ChunkWitness, MAX_LANES, RelationError, canonical,
+    check_chunk, chunk_count, chunk_inputs, context_t, plan,
 };
 use crate::table::{TallyTable, fill_ring};
 
-/// `0x43` for P8, `0x44` for P16: never a ballot proof's version byte.
-pub const TALLY_PROOF_VERSION: u8 = 0x40 | LOG_BLOWUP as u8;
-pub const MAX_TALLY_PROOF_BYTES: usize = 64 << 20;
+/// Ballots a chunk holds when a middle chunk's `cap + 2` permutations fill `2^log_height` rows.
+pub const fn capacity(log_height: u32) -> usize {
+    (1usize << log_height) / NUM_ROUNDS - 2
+}
+
+/// T_keccak height of a full chunk: the largest whose LDE stays under 20 GB at P16.
+pub const CHUNK_LOG_HEIGHT: u32 = 14;
+/// The protocol's chunk capacity, 680; every chunk but the last holds exactly this many.
+pub const CHUNK_CAPACITY: usize = capacity(CHUNK_LOG_HEIGHT);
+/// Batch PoW of the tally profile, the fewest bits that keep a full chunk at 100 conjectured bits
+/// (`security::tests`); the ballot circuit keeps its own `BATCH_POW_BITS`.
+pub const TALLY_BATCH_POW_BITS: usize = if LOG_BLOWUP == 3 { 3 } else { 4 };
+/// `0x53` for P8, `0x54` for P16: never a ballot proof's version byte.
+pub const TALLY_PROOF_VERSION: u8 = 0x50 | LOG_BLOWUP as u8;
+/// A full chunk's proof is about 0.8 MB at P16 and 1.1 MB at P8 (README §Measurements).
+pub const MAX_CHUNK_PROOF_BYTES: usize = 2 << 20;
+/// Per-chunk framing in the blob: the optional `C_{k+1}` and two length prefixes.
+const CHUNK_FRAMING: usize = 64;
 /// Proofs drawn before giving up on a base-field LogUp `beta` (circuit STATEMENT.md §BLIND).
 const PROVE_ATTEMPTS: usize = 3;
 
@@ -38,6 +59,208 @@ pub enum TallyError {
     BaseFieldChallenge,
     #[error("chain: {0}")]
     Chain(&'static str),
+    #[error("the verifier panicked")]
+    Panic,
+}
+
+pub fn public_config() -> PublicConfig {
+    PublicConfig::with_batch_pow::<TALLY_BATCH_POW_BITS>()
+}
+
+fn prover_config() -> Result<ProverConfig, ConfigError> {
+    ProverConfig::from_os_with_batch_pow::<TALLY_BATCH_POW_BITS>()
+}
+
+/// The election side of a tally: `eid` and the lane count `L`.
+#[derive(Clone, Debug)]
+pub struct TallyParams {
+    pub eid: [u8; 32],
+    pub lanes: usize,
+    cap: usize,
+}
+
+impl TallyParams {
+    pub fn new(eid: [u8; 32], lanes: usize) -> Self {
+        Self {
+            eid,
+            lanes,
+            cap: CHUNK_CAPACITY,
+        }
+    }
+
+    /// A smaller chunk capacity, so tests prove multi-chunk tallies in milliseconds.
+    #[cfg(test)]
+    pub(crate) fn with_capacity(eid: [u8; 32], lanes: usize, cap: usize) -> Self {
+        Self { eid, lanes, cap }
+    }
+
+    /// Ballots per chunk: `CHUNK_CAPACITY` outside tests.
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Checks the public inputs both sides share and returns the derived chunk count.
+    fn check(&self, warden: u8, entries: &[BallotPublic], sum: &[u64]) -> Result<u32, TallyError> {
+        if warden == 0 || !(1..=MAX_LANES).contains(&self.lanes) || entries.is_empty() {
+            return Err(RelationError::Shape.into());
+        }
+        if !canonical(sum, self.lanes) || !entries.iter().all(|b| canonical(&b.e, self.lanes)) {
+            return Err(RelationError::Encoding.into());
+        }
+        Ok(chunk_count(entries.len(), self.cap).ok_or(RelationError::Shape)?)
+    }
+}
+
+/// Warden `i`'s prover: one proof blob for its whole counted set.
+pub struct TallyProver {
+    params: TallyParams,
+}
+
+impl TallyProver {
+    pub fn new(params: TallyParams) -> Self {
+        Self { params }
+    }
+
+    /// Proves that `sum` is the sum of warden `warden`'s shares of `entries` (the counted set in
+    /// log order, `digest` its authenticated digest), whose stream keys are `keys`.
+    pub fn prove(
+        &self,
+        warden: u8,
+        digest: &[u8; 32],
+        entries: &[BallotPublic],
+        keys: &[[u8; 32]],
+        sum: &[u64],
+    ) -> Result<Vec<u8>, TallyError> {
+        let m = self.params.check(warden, entries, sum)?;
+        let mut salts = Zeroizing::new(vec![[0u8; 32]; m as usize - 1]);
+        for s in salts.iter_mut() {
+            getrandom::fill(s).map_err(ConfigError::Entropy)?;
+        }
+        self.prove_with_salts(warden, digest, entries, keys, sum, &salts)
+    }
+
+    /// `prove` with the boundary salts given, for reproducible tests and tampered chains.
+    pub(crate) fn prove_with_salts(
+        &self,
+        warden: u8,
+        digest: &[u8; 32],
+        entries: &[BallotPublic],
+        keys: &[[u8; 32]],
+        sum: &[u64],
+        salts: &[[u8; 32]],
+    ) -> Result<Vec<u8>, TallyError> {
+        self.params.check(warden, entries, sum)?;
+        let p = &self.params;
+        let chunks = plan(&p.eid, warden, p.lanes, digest, entries, keys, p.cap, salts)?;
+        if chunks.last().map(|(c, _)| &c.end) != Some(&ChunkEnd::Reveal(sum.to_vec())) {
+            return Err(RelationError::Reveal.into());
+        }
+        let mut blob = Vec::with_capacity(chunks.len());
+        for (c, w) in &chunks {
+            let c_out = match c.end {
+                ChunkEnd::Commit(x) => Some(x),
+                ChunkEnd::Reveal(_) => None,
+            };
+            blob.push((c_out, prove_chunk(c, w, p.cap)?));
+        }
+        encode_blob(&blob)
+    }
+}
+
+/// Anyone's verifier of warden proofs.
+pub struct TallyVerifier {
+    params: TallyParams,
+}
+
+impl TallyVerifier {
+    pub fn new(params: TallyParams) -> Self {
+        Self { params }
+    }
+
+    /// Verifies untrusted `proof` bytes for warden `warden`'s `sum` over `entries`; never panics.
+    pub fn verify(
+        &self,
+        warden: u8,
+        digest: &[u8; 32],
+        entries: &[BallotPublic],
+        sum: &[u64],
+        proof: &[u8],
+    ) -> Result<(), TallyError> {
+        catch_unwind(AssertUnwindSafe(|| {
+            self.verify_inner(warden, digest, entries, sum, proof)
+        }))
+        .unwrap_or(Err(TallyError::Panic))
+    }
+
+    fn verify_inner(
+        &self,
+        warden: u8,
+        digest: &[u8; 32],
+        entries: &[BallotPublic],
+        sum: &[u64],
+        proof: &[u8],
+    ) -> Result<(), TallyError> {
+        let p = &self.params;
+        let m = self.params.check(warden, entries, sum)?;
+        let blob = decode_blob(proof, m as usize)?;
+        if blob.len() != m as usize {
+            return Err(TallyError::Chain("chunk proofs are not the derived count"));
+        }
+        let t = context_t(&p.eid, warden, digest, m);
+        let mut c_in = None;
+        for ((k, part), (c_out, bytes)) in (0u32..).zip(entries.chunks(p.cap)).zip(&blob) {
+            let end = match (c_out, k + 1 == m) {
+                (Some(c), false) => ChunkEnd::Commit(*c),
+                (None, true) => ChunkEnd::Reveal(sum.to_vec()),
+                _ => return Err(TallyError::Chain("only the last chunk reveals")),
+            };
+            let chunk = ChunkPublic {
+                warden,
+                lanes: p.lanes,
+                t,
+                k,
+                chunks: m,
+                ballots: part.to_vec(),
+                c_in,
+                end,
+            };
+            verify_chunk(&chunk, bytes, p.cap)?;
+            c_in = *c_out;
+        }
+        Ok(())
+    }
+}
+
+/// One chunk in the blob: `C_{k+1}` unless last, and the chunk's proof bytes.
+pub(crate) type BlobChunk = (Option<[u8; 32]>, Vec<u8>);
+
+/// `TALLY_PROOF_VERSION || postcard([BlobChunk])`.
+pub(crate) fn encode_blob(chunks: &[BlobChunk]) -> Result<Vec<u8>, TallyError> {
+    let mut out = vec![TALLY_PROOF_VERSION];
+    out.extend_from_slice(&postcard::to_allocvec(chunks).map_err(TallyError::Postcard)?);
+    Ok(out)
+}
+
+/// Strict decoding of a blob of `m` chunks: size cap first, then the version, no trailing bytes.
+pub(crate) fn decode_blob(bytes: &[u8], m: usize) -> Result<Vec<BlobChunk>, TallyError> {
+    let cap = m
+        .checked_mul(MAX_CHUNK_PROOF_BYTES + CHUNK_FRAMING)
+        .and_then(|x| x.checked_add(16))
+        .ok_or(TallyError::Wire("over the size cap"))?;
+    if bytes.len() > cap {
+        return Err(TallyError::Wire("over the size cap"));
+    }
+    match bytes.split_first() {
+        Some((&TALLY_PROOF_VERSION, body)) => {
+            let (blob, rest) = postcard::take_from_bytes(body).map_err(TallyError::Postcard)?;
+            if !rest.is_empty() {
+                return Err(TallyError::Wire("trailing bytes"));
+            }
+            Ok(blob)
+        }
+        Some(_) => Err(TallyError::Wire("unsupported version")),
+        None => Err(TallyError::Wire("empty")),
+    }
 }
 
 /// The tables, heights and public values of one chunk, from its public side alone.
@@ -48,7 +271,11 @@ pub struct Statement {
 }
 
 impl Statement {
-    pub fn new(p: &ChunkPublic) -> Result<Self, TallyError> {
+    /// Refuses a chunk of more than `cap` ballots.
+    pub fn new(p: &ChunkPublic, cap: usize) -> Result<Self, TallyError> {
+        if p.ballots.len() > cap {
+            return Err(RelationError::Shape.into());
+        }
         let tally = TallyAir::new(p)?;
         let keccak = KeccakTable::with_perms(tally.perms()).map_err(|_| RelationError::Shape)?;
         let tables = vec![TallyTable::Tally(tally), TallyTable::Keccak(keccak)];
@@ -78,11 +305,7 @@ impl Statement {
 
     /// Preprocessed commitment of this chunk, public config only.
     pub fn setup(&self) -> Result<ProverData<Config>, TallyError> {
-        Ok(stark::setup(
-            &PublicConfig::new(),
-            &self.tables,
-            &self.heights,
-        )?)
+        Ok(stark::setup(&public_config(), &self.tables, &self.heights)?)
     }
 
     /// Proves `traces` with fresh ring pairs and salts; no native check, the STARK alone
@@ -98,8 +321,9 @@ impl Statement {
                 traces,
                 &RingValues::from_os(self.tables.len())?,
             );
-            let cfg = ProverConfig::from_os()?;
-            let proof = stark::prove(&cfg, pd, &self.tables, traces, &self.pvs)?;
+            let proof = stark::prove(&prover_config()?, pd, &self.tables, traces, &self.pvs)?;
+            // The transcript up to the LogUp challenges does not depend on FRI parameters, so
+            // `ring_hides` replays it correctly under the tally profile.
             if ring_hides(&self.tables, &self.pvs, &proof, &pd.common) {
                 return Ok(proof);
             }
@@ -113,7 +337,7 @@ impl Statement {
         proof: &BatchProof<Config>,
     ) -> Result<(), TallyError> {
         stark::verify(
-            &PublicConfig::new(),
+            &public_config(),
             common,
             &self.tables,
             &self.heights,
@@ -127,117 +351,50 @@ impl Statement {
     }
 }
 
-/// Proves one chunk after checking its relation natively; the traces are wiped afterwards.
-pub fn prove_chunk(p: &ChunkPublic, w: &ChunkWitness) -> Result<Vec<u8>, TallyError> {
+/// One chunk's proof after checking its relation natively; inputs and traces are wiped after.
+pub(crate) fn prove_chunk(
+    p: &ChunkPublic,
+    w: &ChunkWitness,
+    cap: usize,
+) -> Result<Vec<u8>, TallyError> {
     check_chunk(p, w)?;
-    let st = Statement::new(p)?;
+    let st = Statement::new(p, cap)?;
     let pd = st.setup()?;
-    let mut traces = st.traces(&chunk_inputs(p, w));
+    let mut inputs = chunk_inputs(p, w);
+    let mut traces = st.traces(&inputs);
+    inputs.zeroize();
     let proof = st.prove(&pd, &mut traces);
     for t in &mut traces {
         t.values.fill(Val::ZERO);
     }
-    encode(&proof?)
+    encode_chunk(&proof?)
 }
 
-/// Verifies untrusted proof bytes for a chunk whose public side the verifier holds.
-pub fn verify_chunk(p: &ChunkPublic, bytes: &[u8]) -> Result<(), TallyError> {
-    let proof = decode(bytes)?;
-    let st = Statement::new(p)?;
+/// One chunk's proof bytes against its public side, as `TallyVerifier` derives it; internal,
+/// since only the verifier's derivation makes the public side trustworthy.
+pub(crate) fn verify_chunk(p: &ChunkPublic, bytes: &[u8], cap: usize) -> Result<(), TallyError> {
+    let proof = decode_chunk(bytes)?;
+    let st = Statement::new(p, cap)?;
     let vd = st.setup()?;
     st.verify(&vd.common, &proof)
 }
 
-/// What warden `i` publishes per chunk: the entries it covers, its end and its proof.
-#[derive(Clone, Debug)]
-pub struct ChunkClaim {
-    pub first: usize,
-    pub count: usize,
-    pub end: ChunkEnd,
-    pub proof: Vec<u8>,
-}
-
-impl ChunkClaim {
-    pub fn of(p: &ChunkPublic, proof: Vec<u8>) -> Self {
-        Self {
-            first: p.first,
-            count: p.ballots.len(),
-            end: p.end.clone(),
-            proof,
-        }
-    }
-}
-
-/// Verifies warden `i`'s whole count and returns its revealed sum. Every chunk's public side
-/// comes from `ctx`: its entries from the verifier's counted set, which the claims must tile in
-/// order, and its `C_k` from the previous claim; only the last chunk reveals.
-pub fn verify_tally(ctx: &TallyContext, claims: &[ChunkClaim]) -> Result<Vec<u64>, TallyError> {
-    ctx.check()?;
-    if claims.len() != ctx.chunks as usize {
-        return Err(TallyError::Chain(
-            "claim count is not the announced chunk count",
-        ));
-    }
-    let t = ctx.t();
-    let (mut next, mut c_in, mut sum) = (0usize, None, None);
-    for (k, c) in (0u32..).zip(claims) {
-        let range = c.first..c.first.saturating_add(c.count);
-        if c.first != next || c.count == 0 || range.end > ctx.entries.len() {
-            return Err(TallyError::Chain(
-                "chunks do not tile the counted set in order",
-            ));
-        }
-        let p = ChunkPublic {
-            warden: ctx.warden,
-            lanes: ctx.lanes,
-            t,
-            k,
-            chunks: ctx.chunks,
-            first: c.first,
-            ballots: ctx.entries[range.clone()].to_vec(),
-            c_in,
-            end: c.end.clone(),
-        };
-        p.check().map_err(|e| match e {
-            RelationError::Shape => TallyError::Chain("only the last chunk reveals"),
-            e => e.into(),
-        })?;
-        verify_chunk(&p, &c.proof)?;
-        match &c.end {
-            ChunkEnd::Commit(x) => c_in = Some(*x),
-            ChunkEnd::Reveal(s) => sum = Some(s.clone()),
-        }
-        next = range.end;
-    }
-    if next != ctx.entries.len() {
-        return Err(TallyError::Chain("chunks do not cover the counted set"));
-    }
-    sum.ok_or(TallyError::Chain("no chunk reveals"))
-}
-
-pub fn encode(p: &BatchProof<Config>) -> Result<Vec<u8>, TallyError> {
-    let mut out = vec![TALLY_PROOF_VERSION];
-    out.extend_from_slice(&postcard::to_allocvec(p).map_err(TallyError::Postcard)?);
-    if out.len() > MAX_TALLY_PROOF_BYTES {
-        return Err(TallyError::Wire("over the size cap"));
+pub fn encode_chunk(p: &BatchProof<Config>) -> Result<Vec<u8>, TallyError> {
+    let out = postcard::to_allocvec(p).map_err(TallyError::Postcard)?;
+    if out.len() > MAX_CHUNK_PROOF_BYTES {
+        return Err(TallyError::Wire("chunk proof over the size cap"));
     }
     Ok(out)
 }
 
-/// Strict decoding: size cap first, then the version byte, no trailing bytes.
-pub fn decode(bytes: &[u8]) -> Result<BatchProof<Config>, TallyError> {
-    if bytes.len() > MAX_TALLY_PROOF_BYTES {
-        return Err(TallyError::Wire("over the size cap"));
+/// Strict decoding of one chunk proof: size cap first, no trailing bytes.
+pub fn decode_chunk(bytes: &[u8]) -> Result<BatchProof<Config>, TallyError> {
+    if bytes.len() > MAX_CHUNK_PROOF_BYTES {
+        return Err(TallyError::Wire("chunk proof over the size cap"));
     }
-    match bytes.split_first() {
-        Some((&TALLY_PROOF_VERSION, body)) => {
-            let (proof, rest) = postcard::take_from_bytes(body).map_err(TallyError::Postcard)?;
-            if !rest.is_empty() {
-                return Err(TallyError::Wire("trailing bytes"));
-            }
-            Ok(proof)
-        }
-        Some(_) => Err(TallyError::Wire("unsupported version")),
-        None => Err(TallyError::Wire("empty")),
+    let (proof, rest) = postcard::take_from_bytes(bytes).map_err(TallyError::Postcard)?;
+    if !rest.is_empty() {
+        return Err(TallyError::Wire("trailing bytes"));
     }
+    Ok(proof)
 }

@@ -1,28 +1,17 @@
-//! Conjectured and proven soundness bits of a chunk's batch, computed with `p3-security` the way
-//! the ballot circuit's `config.rs` test does (one FRI opening for all tables, every interaction
-//! charged at the largest height).
+//! Soundness bits of a chunk under the tally profile (the build's FRI profile with
+//! `TALLY_BATCH_POW_BITS`), from the ballot circuit's shared `circuit::security`.
 
-use circuit::config::{Challenge, LOG_BLOWUP, NUM_QUERIES, NUM_RANDOM_CODEWORDS, fri_parameters};
-use p3_air::BaseAir;
-use p3_air::symbolic::AirLayout;
-use p3_lookup::InteractionSymbolicBuilder;
-use p3_security::fri::FriRegime;
-use p3_security::logup::{self, LogUpAir};
-use p3_security::stark::{conjectured_security_report, proven_security_report};
-use p3_security::{GrindingSites, InstanceShape, StarkAirParams};
+use circuit::config::fri_parameters_with;
 
-use crate::Val;
-use crate::chunk::Statement;
+use crate::chunk::{Statement, TALLY_BATCH_POW_BITS};
 
-/// Soundness of one chunk's batch under the build's FRI profile.
+/// Conjectured and proven list-decoding bits and their binding terms.
 #[derive(Clone, Copy, Debug)]
 pub struct Bits {
     pub conjectured: f64,
     pub proven: f64,
     pub conjectured_binding: &'static str,
     pub proven_binding: &'static str,
-    /// Fewest batch PoW bits, then fewest queries, that reach 100 conjectured bits.
-    pub fix_for_100: Option<(usize, usize)>,
 }
 
 impl core::fmt::Display for Bits {
@@ -30,84 +19,81 @@ impl core::fmt::Display for Bits {
         write!(
             f,
             "conjectured {:.2} (binding {}), proven {:.2} (binding {})",
-            self.conjectured, self.conjectured_binding, self.proven, self.proven_binding,
-        )?;
-        match self.fix_for_100 {
-            Some((b, q)) => write!(f, "; 100 bits at batch PoW {b}, {q} queries"),
-            None => write!(f, "; 100 bits out of reach"),
-        }
+            self.conjectured, self.conjectured_binding, self.proven, self.proven_binding
+        )
     }
 }
 
 pub fn bits(st: &Statement) -> Bits {
-    let hiding = p3_uni_stark::OpeningShape::hiding(NUM_RANDOM_CODEWORDS);
-    let (mut constraints, mut batched, mut interactions, mut width, mut log_height) =
-        (0, 0, 0, 0, 0);
-    for (air, &height) in st.tables.iter().zip(&st.heights) {
-        let layout = AirLayout::from_air::<Val>(air);
-        let b = InteractionSymbolicBuilder::<Val, Challenge>::from_air(air, layout);
-        let globals = b.global_interactions();
-        constraints += b.base_constraints().len() + 3 * globals.len();
-        batched += p3_batch_stark::num_batched_openings(
-            BaseAir::<Val>::width(air),
-            !BaseAir::<Val>::main_next_row_columns(air).is_empty(),
-            BaseAir::<Val>::preprocessed_width(air),
-            !BaseAir::<Val>::preprocessed_next_row_columns(air).is_empty(),
-            1 << LOG_BLOWUP,
-            globals.len(),
-            2,
-            hiding,
-        );
-        interactions += globals.len();
-        width = globals
-            .iter()
-            .map(|i| i.fields.len())
-            .fold(width, usize::max);
-        log_height = log_height.max(height.trailing_zeros() as usize);
-    }
-    let air = StarkAirParams {
-        num_constraints: constraints,
-        max_constraint_degree: 4,
-        num_quotient_chunks: 8,
-        max_combo: 2,
-    };
-    // ZK doubles the trace domain.
-    let shape = InstanceShape {
-        log_trace_length: log_height + 1,
-        modulus_bits: 128,
-        collision_resistance: 128,
-        num_batched_functions: batched,
-    };
-    let lu = LogUpAir {
-        num_interactions: interactions,
-        max_message_width: width,
-    };
-    let fri = fri_parameters(());
-    let (regime, grinding) = (fri.security_regime(), fri.grinding_sites());
-    let term = logup::security_term(&lu, &shape, &grinding);
-    let conj = conjectured_security_report(&regime, &air, &shape, term.as_slice(), &grinding);
-    let prov = proven_security_report(&regime, &air, &shape, term.as_slice(), &grinding);
-    let ldr = prov.ldr.as_ref();
-    let fix_for_100 = (grinding.batch_combination..=24).find_map(|b| {
-        let g = GrindingSites {
-            batch_combination: b,
-            ..grinding
-        };
-        let t = logup::security_term(&lu, &shape, &g);
-        (NUM_QUERIES..=4 * NUM_QUERIES).find_map(|q| {
-            let r = FriRegime {
-                num_queries: q,
-                ..regime
-            };
-            let c = conjectured_security_report(&r, &air, &shape, t.as_slice(), &g);
-            (c.security_bits() >= 100.0).then_some((b, q))
-        })
-    });
+    bits_with(st, TALLY_BATCH_POW_BITS)
+}
+
+/// `bits` with another batch PoW.
+pub fn bits_with(st: &Statement, batch_pow_bits: usize) -> Bits {
+    let fri = fri_parameters_with((), batch_pow_bits);
+    let i = circuit::security::instance(&st.tables, &st.heights);
+    let (conjectured, proven, conjectured_binding, proven_binding, _) =
+        circuit::security::bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
     Bits {
-        conjectured: conj.security_bits(),
-        proven: ldr.map_or(0.0, |r| r.security_bits()),
-        conjectured_binding: conj.binding().label,
-        proven_binding: ldr.map_or("none", |r| r.binding().label),
-        fix_for_100,
+        conjectured,
+        proven,
+        conjectured_binding,
+        proven_binding,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::{CHUNK_CAPACITY, CHUNK_LOG_HEIGHT, capacity};
+    use crate::native::{BallotPublic, ChunkEnd, ChunkPublic};
+
+    /// A middle chunk (both ends committed) of `n` placeholder entries.
+    fn middle(n: usize) -> Statement {
+        let b = BallotPublic {
+            ctx: [1; 32],
+            e: vec![5, 6],
+            h: [2; 32],
+        };
+        let p = ChunkPublic {
+            warden: 1,
+            lanes: 2,
+            t: [3; 32],
+            k: 1,
+            chunks: 3,
+            ballots: vec![b; n],
+            c_in: Some([4; 32]),
+            end: ChunkEnd::Commit([5; 32]),
+        };
+        Statement::new(&p, n).unwrap()
+    }
+
+    /// A full chunk fills `2^14` T_keccak rows exactly, keeps 100 conjectured bits under the tally
+    /// profile, and loses them with one batch PoW bit fewer.
+    #[test]
+    fn chunk_capacity_keeps_100_bits() {
+        assert_eq!(CHUNK_CAPACITY, 680);
+        let full = middle(CHUNK_CAPACITY);
+        assert_eq!(full.heights, [1024, 1 << CHUNK_LOG_HEIGHT]);
+        assert_eq!(
+            middle(CHUNK_CAPACITY + 1).heights[1],
+            1 << (CHUNK_LOG_HEIGHT + 1)
+        );
+        let b = bits(&full);
+        let fewer = bits_with(&full, TALLY_BATCH_POW_BITS - 1);
+        eprintln!(
+            "{} c={CHUNK_CAPACITY}, batch PoW {TALLY_BATCH_POW_BITS}: {b}; one bit fewer: {:.2}",
+            circuit::config::PROFILE,
+            fewer.conjectured
+        );
+        assert!(b.conjectured >= 100.0, "{b}");
+        assert!(fewer.conjectured < 100.0, "{fewer}");
+        // Smaller chunks are shorter traces, so at least as sound.
+        for h in 7..CHUNK_LOG_HEIGHT {
+            assert!(
+                bits(&middle(capacity(h))).conjectured >= b.conjectured,
+                "2^{h}"
+            );
+        }
     }
 }

@@ -99,7 +99,10 @@ where
             Self::Tally(a) => a.eval(builder),
             Self::Keccak(t) => t.eval(builder),
         }
-        blind::eval_ring(builder, self.inner_width(), self.inner_preprocessed_width());
+        // Gated here too, so the tests can show what the ring hides.
+        if crate::groups::on(blind::BLIND_RING) {
+            blind::eval_ring(builder, self.inner_width(), self.inner_preprocessed_width());
+        }
     }
 }
 

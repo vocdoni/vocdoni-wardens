@@ -38,19 +38,8 @@ pub enum ChunkEnd {
     Reveal(Vec<u64>),
 }
 
-/// Warden `i`'s whole count as the verifier sees it: the counted set in log order and the
-/// number of chunks the warden announced.
-#[derive(Clone, Debug)]
-pub struct TallyContext {
-    pub eid: [u8; 32],
-    pub warden: u8,
-    pub lanes: usize,
-    pub entries: Vec<BallotPublic>,
-    pub chunks: u32,
-}
-
-/// One chunk's public side: chunk `k` of `chunks` covers `ballots`, the entries from `first` on,
-/// and proves boundaries `k` and `k + 1`.
+/// One chunk's public side: chunk `k` of `chunks` covers `ballots`, entries `[k·c, (k+1)·c)` of
+/// the counted set, and proves boundaries `k` and `k + 1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkPublic {
     pub warden: u8,
@@ -59,8 +48,6 @@ pub struct ChunkPublic {
     pub t: [u8; 32],
     pub k: u32,
     pub chunks: u32,
-    /// Coverage only, checked by `verify_tally`; the AIR never reads it.
-    pub first: usize,
     pub ballots: Vec<BallotPublic>,
     /// `C_k`; absent at `k = 0`, whose subtotal is the constant 0.
     pub c_in: Option<[u8; 32]>,
@@ -81,7 +68,10 @@ pub struct ChunkWitness {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RelationError {
-    #[error("warden index 0, lanes outside 1..=6, no ballots or chunk index out of range")]
+    #[error(
+        "warden index 0, lanes outside 1..=6, no ballots, more ballots than a chunk holds, or \
+         a start or end that does not match the chunk index"
+    )]
     Shape,
     #[error("a value has the wrong length or is not a canonical field element")]
     Encoding,
@@ -99,7 +89,8 @@ pub enum RelationError {
     Reveal,
 }
 
-/// `76 02 kind i`.
+/// `76 02 kind i`. Becomes `wardens_crypto::shake_header` once this crate builds against wardens
+/// v3 (the integration branch).
 pub const fn header(kind: u8, warden: u8) -> [u8; 4] {
     [HDR0, HDR_FORMAT, kind, warden]
 }
@@ -183,31 +174,21 @@ pub fn set_digest(lanes: usize, entries: &[BallotPublic]) -> [u8; 32] {
     d
 }
 
-impl TallyContext {
-    pub fn check(&self) -> Result<(), RelationError> {
-        let n = self.entries.len();
-        if self.warden == 0
-            || !(1..=MAX_LANES).contains(&self.lanes)
-            || self.chunks == 0
-            || self.chunks as usize > n
-        {
-            return Err(RelationError::Shape);
-        }
-        let ok = self.entries.iter().all(|b| canonical(&b.e, self.lanes));
-        ok.then_some(()).ok_or(RelationError::Encoding)
-    }
+/// `T = SHAKE256(tag || eid || i || counted-set digest || chunks u32 LE)[0..32]`.
+pub fn context_t(eid: &[u8; 32], warden: u8, digest: &[u8; 32], chunks: u32) -> [u8; 32] {
+    let mut m = CONTEXT_TAG.to_vec();
+    m.extend_from_slice(eid);
+    m.push(warden);
+    m.extend_from_slice(digest);
+    m.extend_from_slice(&chunks.to_le_bytes());
+    let mut t = [0u8; 32];
+    shake256(&m, &mut t);
+    t
+}
 
-    /// `T = SHAKE256(tag || eid || i || set digest || chunks u32 LE)[0..32]`.
-    pub fn t(&self) -> [u8; 32] {
-        let mut m = CONTEXT_TAG.to_vec();
-        m.extend_from_slice(&self.eid);
-        m.push(self.warden);
-        m.extend_from_slice(&set_digest(self.lanes, &self.entries));
-        m.extend_from_slice(&self.chunks.to_le_bytes());
-        let mut t = [0u8; 32];
-        shake256(&m, &mut t);
-        t
-    }
+/// The chunk count the verifier derives: `⌈n / cap⌉`.
+pub fn chunk_count(n: usize, cap: usize) -> Option<u32> {
+    u32::try_from(n.div_ceil(cap.max(1))).ok()
 }
 
 pub fn share(e: u64, mask: u64) -> u64 {
@@ -229,7 +210,7 @@ pub fn words(b: &[u8; 32]) -> [u32; 8] {
     })
 }
 
-fn canonical(v: &[u64], lanes: usize) -> bool {
+pub fn canonical(v: &[u64], lanes: usize) -> bool {
     v.len() == lanes && v.iter().all(|&x| x < P)
 }
 
@@ -363,38 +344,40 @@ pub fn random_ballots(
         .collect()
 }
 
-/// Splits `ballots` into chunks of at most `chunk` and builds the context and every chunk's
-/// public side and witness; `salt` draws a fresh `r_k` for each inner boundary.
-pub fn chain(
-    eid: [u8; 32],
+/// Every chunk's public side and witness for the counted set `entries` with keys `keys`, in
+/// chunks of `cap` (the last one shorter); `salts[k − 1]` is `r_k` for each inner boundary.
+#[allow(clippy::too_many_arguments)]
+pub fn plan(
+    eid: &[u8; 32],
     warden: u8,
     lanes: usize,
-    ballots: &[Counted],
-    chunk: usize,
-    mut salt: impl FnMut() -> [u8; 32],
-) -> (TallyContext, Vec<(ChunkPublic, ChunkWitness)>) {
-    let parts: Vec<&[Counted]> = ballots.chunks(chunk.max(1)).collect();
-    let ctx = TallyContext {
-        eid,
-        warden,
-        lanes,
-        entries: ballots.iter().map(|b| b.public.clone()).collect(),
-        chunks: parts.len() as u32,
-    };
-    let t = ctx.t();
-    let (mut s_in, mut r_in, mut c_in, mut first) = (vec![0u64; lanes], [0u8; 32], None, 0);
-    let mut out = Vec::with_capacity(parts.len());
-    for (k, part) in (0u32..).zip(&parts) {
+    digest: &[u8; 32],
+    entries: &[BallotPublic],
+    keys: &[[u8; 32]],
+    cap: usize,
+    salts: &[[u8; 32]],
+) -> Result<Vec<(ChunkPublic, ChunkWitness)>, RelationError> {
+    let chunks = chunk_count(entries.len(), cap).ok_or(RelationError::Shape)?;
+    if entries.is_empty() || cap == 0 || keys.len() != entries.len() {
+        return Err(RelationError::Shape);
+    }
+    if salts.len() + 1 != chunks as usize {
+        return Err(RelationError::Encoding);
+    }
+    let t = context_t(eid, warden, digest, chunks);
+    let (mut s_in, mut r_in, mut c_in) = (vec![0u64; lanes], [0u8; 32], None);
+    let mut out = Vec::with_capacity(chunks as usize);
+    for (k, (part, ks)) in (0u32..).zip(entries.chunks(cap).zip(keys.chunks(cap))) {
         let mut s_out = s_in.clone();
-        for b in *part {
-            let (_, masks) = open(warden, &b.key, &b.public.ctx, lanes);
-            let s: Vec<u64> = (b.public.e.iter().zip(&masks))
+        for (b, key) in part.iter().zip(ks) {
+            let (_, masks) = open(warden, key, &b.ctx, lanes);
+            let s: Vec<u64> = (b.e.iter().zip(&masks))
                 .map(|(&e, &m)| share(e, m))
                 .collect();
             s_out = add(&s_out, &s);
         }
-        let last = k + 1 == ctx.chunks;
-        let r_out = if last { [0; 32] } else { salt() };
+        let last = k + 1 == chunks;
+        let r_out = if last { [0; 32] } else { salts[k as usize] };
         let end = if last {
             ChunkEnd::Reveal(s_out.clone())
         } else {
@@ -405,20 +388,18 @@ pub fn chain(
             lanes,
             t,
             k,
-            chunks: ctx.chunks,
-            first,
-            ballots: part.iter().map(|b| b.public.clone()).collect(),
+            chunks,
+            ballots: part.to_vec(),
             c_in,
             end,
         };
-        first += part.len();
         if let ChunkEnd::Commit(c) = &public.end {
             c_in = Some(*c);
         }
         out.push((
             public,
             ChunkWitness {
-                keys: part.iter().map(|b| b.key).collect(),
+                keys: ks.to_vec(),
                 s_in: core::mem::replace(&mut s_in, s_out.clone()),
                 r_in: core::mem::replace(&mut r_in, r_out),
                 s_out,
@@ -426,7 +407,7 @@ pub fn chain(
             },
         ));
     }
-    (ctx, out)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -498,7 +479,8 @@ mod tests {
         ] },
     ];
 
-    fn kat_chunk(k: &Kat) -> (TallyContext, ChunkPublic, ChunkWitness) {
+    /// The KAT's chunk and the `T` this crate derives for it.
+    fn kat_chunk(k: &Kat) -> ([u8; 32], ChunkPublic, ChunkWitness) {
         let ballots: Vec<BallotPublic> = (k.ballots.iter())
             .map(|(_, ctx, h, e)| BallotPublic {
                 ctx: hex32(ctx),
@@ -506,20 +488,13 @@ mod tests {
                 h: hex32(h),
             })
             .collect();
-        let ctx = TallyContext {
-            eid: hex32(k.eid),
-            warden: k.warden,
-            lanes: k.lanes,
-            entries: ballots.clone(),
-            chunks: 3,
-        };
+        let t = context_t(&hex32(k.eid), k.warden, &set_digest(k.lanes, &ballots), 3);
         let p = ChunkPublic {
             warden: k.warden,
             lanes: k.lanes,
             t: hex32(k.t),
             k: 1,
             chunks: 3,
-            first: 0,
             ballots,
             c_in: Some(hex32(k.c_in)),
             end: ChunkEnd::Commit(hex32(k.c_out)),
@@ -531,14 +506,14 @@ mod tests {
             s_out: k.s_out.to_vec(),
             r_out: hex32(k.r_out),
         };
-        (ctx, p, w)
+        (t, p, w)
     }
 
     #[test]
     fn python_kats() {
         for k in &KATS {
-            let (ctx, p, w) = kat_chunk(k);
-            assert_eq!(ctx.t(), p.t);
+            let (t, p, w) = kat_chunk(k);
+            assert_eq!(t, p.t);
             check_chunk(&p, &w).unwrap();
             for (v, (b, key)) in p.ballots.iter().zip(&w.keys).enumerate() {
                 assert_eq!(open(k.warden, key, &b.ctx, k.lanes).0, b.h, "ballot {v}");
@@ -618,21 +593,35 @@ mod tests {
     }
 
     #[test]
-    fn chain_sums_shares_across_chunks() {
+    fn plan_sums_shares_across_chunks() {
         let lanes = 2;
         let ballots: Vec<Counted> = (0..7u8)
             .map(|v| make_ballot(5, [v; 32], [v ^ 0x5A; 32], &[u64::from(v), P - 1]))
             .collect();
-        let mut n = 0u8;
-        let (ctx, chunks) = chain([1; 32], 5, lanes, &ballots, 3, || {
-            n += 1;
-            [n; 32]
-        });
-        assert_eq!((ctx.chunks, chunks.len()), (3, 3));
-        ctx.check().unwrap();
+        let entries: Vec<BallotPublic> = ballots.iter().map(|b| b.public.clone()).collect();
+        let keys: Vec<[u8; 32]> = ballots.iter().map(|b| b.key).collect();
+        let d = set_digest(lanes, &entries);
+        assert_eq!(
+            plan(&[1; 32], 5, lanes, &d, &entries, &keys, 3, &[[1; 32]]).err(),
+            Some(RelationError::Encoding),
+            "one salt per inner boundary"
+        );
+        let chunks = plan(
+            &[1; 32],
+            5,
+            lanes,
+            &d,
+            &entries,
+            &keys,
+            3,
+            &[[1; 32], [2; 32]],
+        )
+        .unwrap();
+        assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].0.c_in, None);
         for (k, (p, w)) in chunks.iter().enumerate() {
-            assert_eq!((p.t, p.first), (ctx.t(), 3 * k));
+            assert_eq!(p.t, context_t(&[1; 32], 5, &d, 3));
+            assert_eq!(p.ballots[..], entries[3 * k..(3 * k + 3).min(7)]);
             check_chunk(p, w).unwrap();
             if k > 0 {
                 assert_eq!(ChunkEnd::Commit(p.c_in.unwrap()), chunks[k - 1].0.end);
@@ -641,25 +630,28 @@ mod tests {
         assert_eq!(chunks[2].0.end, ChunkEnd::Reveal(vec![21, P - 7]));
     }
 
-    /// `T` changes with each of its inputs.
+    /// `T` changes with each of its inputs, and the set digest with the entries and their order.
     #[test]
     fn context_binds_every_field() {
-        let ballots: Vec<Counted> = (0..3u8)
-            .map(|v| make_ballot(2, [v; 32], [v; 32], &[1]))
+        let entries: Vec<BallotPublic> = (0..3u8)
+            .map(|v| make_ballot(2, [v; 32], [v; 32], &[1]).public)
             .collect();
-        let (ctx, _) = chain([1; 32], 2, 1, &ballots, 1, || [0; 32]);
-        let t = ctx.t();
-        let edits: [fn(&mut TallyContext); 5] = [
-            |c| c.eid[0] ^= 1,
-            |c| c.warden = 3,
-            |c| c.chunks = 2,
-            |c| c.entries.swap(0, 1),
-            |c| c.entries[2].e[0] ^= 1,
-        ];
-        for edit in edits {
-            let mut c = ctx.clone();
-            edit(&mut c);
-            assert_ne!(c.t(), t);
+        let d = set_digest(1, &entries);
+        let t = context_t(&[1; 32], 2, &d, 3);
+        for other in [
+            context_t(&[2; 32], 2, &d, 3),
+            context_t(&[1; 32], 3, &d, 3),
+            context_t(&[1; 32], 2, &[0; 32], 3),
+            context_t(&[1; 32], 2, &d, 2),
+        ] {
+            assert_ne!(other, t);
         }
+        let mut swapped = entries.clone();
+        swapped.swap(0, 1);
+        let mut changed = entries.clone();
+        changed[2].e[0] ^= 1;
+        assert_ne!(set_digest(1, &swapped), d);
+        assert_ne!(set_digest(1, &changed), d);
+        assert_ne!(set_digest(2, &entries), d);
     }
 }
