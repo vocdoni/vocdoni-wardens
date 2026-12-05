@@ -20,6 +20,7 @@ use crate::native::{KEY_PRFS, PRF_CALLS};
 
 pub const CG_RECV: &str = "CG-RECV";
 pub const CG_BLK: &str = "CG-BLK";
+pub const CG_PRFN: &str = "CG-PRFN";
 pub const CG_RHO: &str = "CG-RHO";
 pub const CG_HEK: &str = "CG-HEK";
 pub const CG_CTX: &str = "CG-CTX";
@@ -28,6 +29,8 @@ pub const CG_K: &str = "CG-K";
 pub const CG_SEED: &str = "CG-SEED";
 pub const CG_PRF: &str = "CG-PRF";
 pub const CG_EQH: &str = "CG-EQH";
+pub const CG_HPICK: &str = "CG-HPICK";
+pub const CG_EQHSEND: &str = "CG-EQHSEND";
 
 /// The statement's private limb bus, `(tag, value)`, between T_cpoly and T_hash.
 pub const CPL_BUS: &str = "cpl";
@@ -276,9 +279,11 @@ impl HashAir {
                     }
                     b.assert_zero(sel * (inp(j) - k(c.into())));
                 }
-                if prf_rule(j) == Limb::PrfN {
-                    b.assert_zero(prow.clone() * (inp(j) - x(PRFN) - k(0x1F00)));
-                }
+            }
+        }
+        if groups::on(CG_PRFN) {
+            for j in (0..IN_LIMBS).filter(|&j| prf_rule(j) == Limb::PrfN) {
+                b.assert_zero(prow.clone() * (inp(j) - x(PRFN) - k(0x1F00)));
             }
         }
         // KeyGen's ρ is the one in ek.
@@ -340,22 +345,28 @@ impl HashAir {
                 b.push_interaction(CPL_BUS, [t, out(g)], Count::bounded(prow.clone(), 1));
             }
         }
-        // eqH = [X[0..32] == h], both ways: eqH = 1 forces every limb equal; eqH = 0 needs one
-        // picked limb whose difference has an inverse.
+        // eqH = [X[0..32] == h], both ways: eqH = 1 forces every limb equal (CG-EQH); eqH = 0 needs
+        // one picked limb, on the stream row, whose difference has an inverse (CG-HPICK).
+        let eqh: AB::Expr = local[EQH].into();
+        let d = |j: usize| out(j) - k(le16(&self.h, j).into());
         if groups::on(CG_EQH) {
-            let eqh: AB::Expr = local[EQH].into();
             b.assert_bool(eqh.clone());
+            for j in 0..16 {
+                b.assert_zero(srow.clone() * eqh.clone() * d(j));
+            }
+        }
+        if groups::on(CG_HPICK) {
             let mut picks = AB::Expr::ZERO;
             for j in 0..16 {
-                let d = out(j) - k(le16(&self.h, j).into());
                 let pick: AB::Expr = local[PICK + j].into();
                 b.assert_bool(pick.clone());
-                b.assert_zero(srow.clone() * eqh.clone() * d.clone());
                 b.assert_zero((AB::Expr::ONE - srow.clone()) * pick.clone());
-                b.assert_zero(pick.clone() * (d * local[PINV + j].into() - AB::Expr::ONE));
+                b.assert_zero(pick.clone() * (d(j) * local[PINV + j].into() - AB::Expr::ONE));
                 picks += pick;
             }
             b.assert_zero(srow.clone() * (picks + eqh.clone() - AB::Expr::ONE));
+        }
+        if groups::on(CG_EQHSEND) {
             b.push_interaction(
                 CPL_BUS,
                 [AB::Expr::from_u32(TAG_EQH), eqh],

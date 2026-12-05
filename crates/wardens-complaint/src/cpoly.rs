@@ -43,6 +43,8 @@ pub const CP_QV: &str = "CP-QV";
 pub const CP_ENCV: &str = "CP-ENCV";
 pub const CP_CV: &str = "CP-CV";
 pub const CP_EQC: &str = "CP-EQC";
+pub const CP_EQK: &str = "CP-EQK";
+pub const CP_PICK: &str = "CP-PICK";
 pub const CP_EQH: &str = "CP-EQH";
 pub const CP_NOTBOTH: &str = "CP-NOTBOTH";
 
@@ -416,18 +418,26 @@ impl CpolyAir {
                 );
             }
         }
-        // eqC = [c' == ct], both ways: eqC = 1 forces every compressed coefficient equal; eqC = 0
-        // needs exactly one picked coefficient whose difference has an inverse.
+        // eqC = [c' == ct], both ways: eqC = 1 forces every compressed coefficient equal (CP-EQC);
+        // eqC = 0 needs exactly one picked coefficient whose difference has an inverse (CP-PICK).
+        let eqc = col(&local, EQC);
         if groups::on(CP_EQC) {
-            let eqc = col(&local, EQC);
             b.assert_bool(eqc.clone());
+            for xi in 0..=K {
+                let cb = cblk(xi);
+                let d = bits(&local, cb.c, cb.d as usize) - x(P_C + xi);
+                b.assert_zero(eqc.clone() * d);
+            }
+        }
+        if groups::on(CP_EQK) {
             b.when_transition().assert_eq(col(&next, EQC), eqc.clone());
+        }
+        if groups::on(CP_PICK) {
             for xi in 0..=K {
                 let cb = cblk(xi);
                 let d = bits(&local, cb.c, cb.d as usize) - x(P_C + xi);
                 let pick = col(&local, PK + xi);
                 b.assert_bool(pick.clone());
-                b.assert_zero(eqc.clone() * d.clone());
                 b.assert_zero(pick * (d * col(&local, PI + xi) - AB::Expr::ONE));
             }
             let picks = |row: &[AB::Var]| -> AB::Expr { (0..=K).map(|xi| col(row, PK + xi)).sum() };

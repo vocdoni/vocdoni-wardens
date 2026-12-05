@@ -115,7 +115,9 @@ T_cpoly (`cpoly.rs`):
 | `CP-QV` | `v` quotient bits Boolean |
 | `CP-ENCV` | accumulators of `Σ_j t_j·r_j + e2 + 1665·b − v − q·Qv` |
 | `CP-CV` | as `CP-CU` with `16·v + 1664 = 3329·c + rem` |
-| `CP-EQC` | `eqC` Boolean and constant; `eqC·d_x = 0`; `pick_x` Boolean, `pick_x·(d_x·inv_x − 1) = 0`; running pick sum `= 1 − eqC` on the last row |
+| `CP-EQC` | `eqC` Boolean; `eqC·d_x = 0` |
+| `CP-EQK` | `eqC' = eqC`: one flag for all rows |
+| `CP-PICK` | `pick_x` Boolean, `pick_x·(d_x·inv_x − 1) = 0`; running pick sum `= 1 − eqC` on the last row |
 | `CP-EQH` | receive `(0x01, eqH)` on `cpl` on row 0 |
 | `CP-NOTBOTH` | row 0: `eqC·eqH = 0` |
 
@@ -124,7 +126,8 @@ T_hash (`hash.rs`):
 | ID | Constraint |
 |---|---|
 | `CG-RECV` | receive the 50 lane tuples of the row's permutation on `keccak`, capacity input 0 |
-| `CG-BLK` | constant limbs and paddings per row kind (KeyGen G limb 16 `= 0x0603`: `k = 3`, then `0x06`); PRF limb 16 `= N + 0x1F00` |
+| `CG-BLK` | constant limbs and paddings per row kind (KeyGen G limb 16 `= 0x0603`: `k = 3`, then `0x06`) |
+| `CG-PRFN` | PRF rows: limb 16 `= N + 0x1F00`, `N` the row's counter |
 | `CG-RHO` | KeyGen G row: output limbs 0..15 `= ρ` of `ek` |
 | `CG-HEK` | G row: limbs 16..31 `= H(ek)` |
 | `CG-CTX` | stream row: limb 1 `= 0x04 + 256·i`, limbs 18..33 `= ctx` |
@@ -132,7 +135,9 @@ T_hash (`hash.rs`):
 | `CG-K` | G row sends output limbs 0..15 (`K'`); the stream row receives them as limbs 2..17 |
 | `CG-SEED` | KeyGen G sends output limbs 16..31 (`σ`) with count 6, Decaps' G (`r'`) with count 7; each PRF row receives its seed as limbs 0..15 |
 | `CG-PRF` | each PRF row sends output limbs 0..63 under its slot's tag |
-| `CG-EQH` | `eqH`, `pick_j` Boolean; stream row: `eqH·(X_j − h_j) = 0`, `Σ pick_j = 1 − eqH`; `pick_j·((X_j − h_j)·inv_j − 1) = 0`, picks only on the stream row; send `(0x01, eqH)` |
+| `CG-EQH` | `eqH` Boolean; stream row: `eqH·(X_j − h_j) = 0` |
+| `CG-HPICK` | `pick_j` Boolean, picks only on the stream row, `pick_j·((X_j − h_j)·inv_j − 1) = 0`; stream row: `Σ pick_j = 1 − eqH` |
+| `CG-EQHSEND` | stream row sends `(0x01, eqH)` on `cpl` |
 
 T_keccak keeps `KEC-AIR` and `KEC-SEND` (circuit STATEMENT.md §KECCAK) and every table `BLIND-RING`.
 Every constraint has degree ≤ 3.
@@ -176,8 +181,9 @@ Every constraint has degree ≤ 3.
   one statement does not verify for another (`wrong_h_is_a_valid_complaint`).
 - Bits. 101.47 conjectured at P16 (binding: batch combination) and 100.33 at P8 (query phase), with one
   bit of batch PoW on both: without it P16 has 100.47, so the bit is margin; at P8 the batch term does not
-  bind and the bit changes nothing. Proven list-decoding 60.0 (P16) and 51.0 (P8). A forged complaint censors one ballot, so the README relies on the
-  conjectured figure, as the ballot proof does (audit L5).
+  bind and the bit changes nothing. Proven list-decoding bits are 59.97 (P16) and 50.95 (P8). Soundness
+  relies on the conjectured figure, as the ballot proof does (audit L5): a forged complaint would censor
+  one ballot.
 
 ## Zero knowledge
 
@@ -212,29 +218,35 @@ proof must be zero knowledge on its own:
   refusal check runs the crate's own Decaps (both keys computed, `subtle` comparison and select,
   cross-checked against ml-kem), not ml-kem's, and its only branch is on the public outcome. Out of scope:
   Plonky3's field arithmetic and prover, which are not written to be constant time.
-- Hygiene. Proving runs on the warden; the witness, values and traces are zeroized after proving, except
-  the copy upstream `generate_trace_rows` takes (circuit `fill_keccak` documents it).
+- Hygiene. Proving runs on the warden. Wiped: the crate's witness (`d`, `σ`, `m'`, `K'`, `r'`, PRF
+  outputs), its trace values and the traces after proving, SHA3/SHAKE states (`zeroize` features), hash
+  outputs and Decaps temporaries, and the hedge seeds. Not wiped: Plonky3's internal copies (LDEs,
+  commitments' prover data, the rows upstream `generate_trace_rows` takes, see circuit `fill_keccak`).
 
 ## Wire format
 
 `COMPLAINT_PROOF_VERSION (0x63 for P8, 0x64 for P16) || postcard(BatchProof)`, never a ballot (`0x04`,
 `0x14`) or tally (`0x53`, `0x54`) version. The 4 MiB cap applies before decoding; any other version,
-trailing or missing bytes are refused; `verify_complaint` catches panics and returns `Panic`.
+trailing or missing bytes are refused; `verify_complaint` catches panics and returns `Panic`. That catch
+does not help under `panic = "abort"` (and on wasm32, where unwinding is off by default), so robustness
+rests on the strict decoder and verifier: `mutated_proofs_never_panic` and `mixed_mutations_never_panic`
+feed truncations, flips, overwrites, insertions, deletions and spliced ranges of a valid proof.
+`prove_complaint` verifies its own proof before returning it (`prove_checked_refuses_a_bad_witness`).
 
 ## Measurements
 
 `scripts/bench.sh` (each run in a `systemd-run` scope capped at 8 GB), `complaint-bench`, medians of
 5 runs, `--features parallel` with rayon at 1 or 32 threads, on this 32-thread machine. Prove is
-`prove_complaint` end to end (key derivation, refusal check, setup, traces, STARK); verify is
+`prove_complaint` end to end (key derivation, refusal check, setup, traces, STARK, self-check); verify is
 `verify_complaint` (statement, setup, STARK). A valid ciphertext with a wrong `h` and a garbage
 ciphertext cost the same.
 
 | Profile | Threads | Prove | Verify | Proof | Peak RSS | Conjectured bits |
 |---|---|---|---|---|---|---|
-| P16 | 1 | 0.923 s | 0.026 s | 1 252 383 B | 0.57 GB | 101.47 |
-| P16 | 32 | 0.194 s | 0.025 s | 1 252 671 B | 0.59 GB | 101.47 |
-| P8 | 1 | 0.584 s | 0.026 s | 1 815 375 B | 0.32 GB | 100.33 |
-| P8 | 32 | 0.140 s | 0.025 s | 1 813 903 B | 0.35 GB | 100.33 |
+| P16 | 1 | 0.900 s | 0.025 s | 1 249 182 B | 0.57 GB | 101.47 |
+| P16 | 32 | 0.199 s | 0.023 s | 1 252 991 B | 0.60 GB | 101.47 |
+| P8 | 1 | 0.573 s | 0.025 s | 1 812 751 B | 0.32 GB | 100.33 |
+| P8 | 32 | 0.145 s | 0.024 s | 1 819 407 B | 0.34 GB | 100.33 |
 
 Proving KeyGen (seven permutations, T_keccak from 256 to 512 rows, six more CBD slots) cost about
 0.33 s of the 0.92 s at P16 on one thread, and 15 KB of proof.
@@ -244,21 +256,26 @@ Proving KeyGen (seven permutations, T_keccak from 256 to 512 rows, six more CBD 
 `cargo test --release -p complaint` (and `--features fri-p8`). Release only: debug builds check the
 constraints in the prover, which panics first.
 
-- ml-kem differentials: compress and decompress against the rational FIPS roundings for every residue
+- ml-kem differentials (ml-kem 0.3.4 is a dev-dependency only, so library users do not get its
+  `hazmat` API): compress and decompress against the rational FIPS roundings for every residue
   (ties of Decompress included); NTT round trip and FIPS zetas; KeyGen from `d` re-encodes ml-kem's `ek`,
   natively and from the circuit's KeyGen rows and CBD slots (`keygen_rows_match_ml_kem`);
   native encrypt, decrypt and `G` against ml-kem's deterministic encapsulation; native Decaps against
   ml-kem's on the audit L3 ciphertexts (valid, a bit flipped in `c1` and in `c2`, all zero, all `0xFF`,
   Decompress ties 512 and 8, valid for another key, random); in the circuit, the trace's `eqC` and the
   G row's `K'` against ml-kem's Decaps on the same ciphertexts; T_hash's rows against the sha3, shake and
-  wardens crates.
+  wardens crates. No ACVP or Wycheproof vectors: ml-kem 0.3.4's `tests/wycheproof.rs` reads them from
+  `../thirdparty/wycheproof`, which the published crate does not ship, and none are on this machine.
 - Protocol: a wrong `h` and a garbage ciphertext are valid complaints (and the real decapsulation misses
   `h`); an honest package is refused and its forced proof fails; a copied ciphertext is a valid complaint
   revealing nothing; every other public input refuses the proof; wire strictness, mutated proofs never
   panic, two proofs differ, terminals masked, 100 bits, degree ≤ 3, quotient chunks within the FRI rate.
 - A negative test per group, each with a kill test showing the cheat verifies once that group is off;
   a bus group is killed with its counterpart across the bus (`CG-M` with `CP-MSEND`, `CG-PRF` with
-  `CP-PRF`, `CG-EQH` with `CP-EQH`). `CG-RECV` has a negative test only, as T_keccak's sends stay on.
+  `CP-PRF`, `CG-EQHSEND` with `CP-EQH`). `CG-RECV` has negative tests only (a forged output, a nonzero
+  capacity), as T_keccak's sends stay on. Each flag's three parts have their own cheat: a flag that
+  lies, a flag that changes between rows, a claim of difference without a pick. Every constant limb
+  kind is tampered once: headers, paddings, PRF counters (Encrypt and KeyGen), KeyGen's domain byte.
   KeyGen: a wrong `d` (`CG-RHO`), an `ek` whose `t` another `d` gives (`CP-KEY`, and `CP-Q1` with free
   quotients), a key outside CBD by a re-encoded nibble (`CP-CBD`), another warden's `d`.
   `kill_switches_cover_the_readme` checks the constraint tables against the code and the kill calls.
@@ -269,4 +286,5 @@ constraints in the prover, which panics first.
   permutations, `CP-KEY`) and add per complaint a T_cpoly part linked to `s` by a bus and nine
   permutations. Not done.
 - The wardens integration (Ready messages, freeze rule, gossip) is out of scope; `ek` and the package
-  are inputs the caller must take from the signed key set and the log (audit M4).
+  are inputs the caller must take from the signed key set and the log (audit M4). The caller binds `ek`
+  to warden `i` through that key set and checks `1 ≤ i ≤ ν`; the crate only refuses `i = 0`.

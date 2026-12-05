@@ -532,7 +532,11 @@ fn keygen_rows_match_ml_kem() {
 /// Warden `f`'s statement with `ek = ρ_f || NTT(A_f·s + e)` for `(s, e)` given, a fresh valid
 /// ciphertext to it and a wrong `h`.
 fn with_key(f: &Fx, s: &[Poly; K], e: &[Poly; K], sk: SecretKey) -> Fx {
-    let ek = ek_from(&f.p.pk.rho, &f.p.pk.a, s, e);
+    with_ek(f, ek_from(&f.p.pk.rho, &f.p.pk.a, s, e), sk)
+}
+
+/// Warden `f`'s seed and `sk` under `ek`, a fresh valid ciphertext to it and a wrong `h`.
+fn with_ek(f: &Fx, ek: Vec<u8>, sk: SecretKey) -> Fx {
     let pk = PublicKey::from_bytes(&ek).unwrap();
     let (ct, key) = encaps(&pk, &[3; 32]);
     let mut h = stream_h(&key, &CTX, INDEX);
@@ -982,7 +986,7 @@ fn neg_cp_eqc_claims_different() {
     let (mut cv, hv) = f.values();
     (cv.eqc, cv.pick) = (false, 0);
     assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CP_EQC], || run(&f.p, &cv, &hv));
+    kill(&[CP_PICK], || run(&f.p, &cv, &hv));
 }
 
 /// An honest package whose T_cpoly reads `eqH = 0` while T_hash sends 1.
@@ -992,7 +996,7 @@ fn neg_cp_eqh_flag_not_the_one_sent() {
     let (mut cv, hv) = f.values();
     cv.eqh = false;
     assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
-    kill(&[CP_EQH, CG_EQH], || run(&f.p, &cv, &hv));
+    kill(&[CP_EQH, CG_EQHSEND], || run(&f.p, &cv, &hv));
 }
 
 /// `eqH = 0` for an honest package (the censorship attempt): the picked limb has no inverse.
@@ -1002,7 +1006,7 @@ fn neg_cg_eqh_claims_different() {
     let (mut cv, mut hv) = f.values();
     (hv.eqh, hv.pick, cv.eqh) = (false, 0, false);
     assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CG_EQH, CP_EQH], || run(&f.p, &cv, &hv));
+    kill(&[CG_HPICK], || run(&f.p, &cv, &hv));
 }
 
 /// `eqH = 1` for a garbage ciphertext (`eqC = 0` keeps CP-NOTBOTH met): `X ≠ h`.
@@ -1012,7 +1016,7 @@ fn neg_cg_eqh_claims_equal() {
     let (mut cv, mut hv) = f.values();
     (hv.eqh, cv.eqh) = (true, true);
     assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CG_EQH, CP_EQH], || run(&f.p, &cv, &hv));
+    kill(&[CG_EQH], || run(&f.p, &cv, &hv));
 }
 
 // --- T_hash: the permutations and what they absorb ---
@@ -1177,12 +1181,21 @@ fn kill_switches_cover_the_readme() {
     sorted_consts.sort();
     assert_eq!(sorted_ids, sorted_consts, "README groups vs code constants");
     let tests = include_str!("tests.rs");
-    let kills: String = tests
+    // `kill(&[..])` calls, and the group the row-edit helpers kill (their first argument).
+    let mut kills: Vec<&str> = tests
         .split("kill(&[")
         .skip(1)
         .filter_map(|s| s.split(']').next())
-        .collect::<Vec<_>>()
-        .join(",");
+        .collect();
+    for helper in ["assert_row_edit(", "assert_keygen_edit("] {
+        kills.extend(
+            tests
+                .split(helper)
+                .skip(2)
+                .filter_map(|s| s.split(',').next()),
+        );
+    }
+    let kills = kills.join(",");
     // The u/v tests kill `groups_of(x)[..]` for both polynomials.
     let of = tests.split("fn groups_of").nth(1).unwrap();
     let of = &of[..of.find("\n}\n").unwrap()];
@@ -1199,5 +1212,235 @@ fn kill_switches_cover_the_readme() {
             kills.split(',').any(|k| k.trim() == name),
             "{id} has no kill test"
         );
+    }
+}
+
+// --- constraints whose removal no other test caught ---
+
+/// The rows of `f` with KeyGen seed `sigma` and Decaps' G absorbing `cv`'s bits, edited by
+/// `edit`; T_cpoly's Encrypt slots and both flags follow.
+fn assemble(
+    f: &Fx,
+    cv: &mut CpolyValues,
+    sigma: &[u8; 32],
+    edit: impl FnOnce(&mut Vec<[u64; 25]>),
+) -> HashValues {
+    let mut m2 = [0u8; 32];
+    byte_encode(1, &cv.b, &mut m2);
+    let (kp, rp) = g(&m2, &f.p.pk.h_ek);
+    let abs = Absorbed {
+        d: &f.sk.d,
+        sigma,
+        m: &m2,
+        r: &rp,
+        k: &kp,
+    };
+    let mut inputs = perm_inputs(&f.p.hash_air(), &abs).to_vec();
+    edit(&mut inputs);
+    sync(&f.p, cv, inputs)
+}
+
+/// An honest package whose row edit by `edit` changes what Decaps sees: rejected by `group` only.
+fn assert_row_edit(group: &'static str, edit: impl Fn(&mut Vec<[u64; 25]>)) {
+    let f = fx(Kind::Honest);
+    let (mut cv, _) = f.values();
+    let sigma = g_keygen(&f.sk.d).1;
+    let hv = assemble(&f, &mut cv, &sigma, edit);
+    assert!(
+        !(cv.eqc && hv.eqh),
+        "the edit must make the complaint look valid"
+    );
+    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
+    kill(&[group], || run(&f.p, &cv, &hv));
+}
+
+/// KeyGen rows edited (`kg` on `G(d‖3)`, `prf` on `PRF(σ', n)`) under an `ek` made to match
+/// them, so only the edited constant is wrong: the complaint is from a key outside ML-KEM-768.
+fn keygen_edit(
+    kg: impl Fn(&mut [u64; 25]),
+    prf_edit: impl Fn(usize, &mut [u64; 25]),
+) -> (Public, Box<CpolyValues>, HashValues) {
+    let f = fx(Kind::WrongH);
+    let mut inputs = inputs_for(&f, &[0; 32], &[0; 32], &[0; 32]);
+    kg(&mut inputs[ROW_KG]);
+    let bytes = |st: &[u64; 25]| -> Vec<u8> {
+        let mut o = *st;
+        keccak_f1600(&mut o);
+        o.iter().flat_map(|l| l.to_le_bytes()).collect()
+    };
+    let g_out = bytes(&inputs[ROW_KG]);
+    let (rho, sigma): ([u8; 32], [u8; 32]) = (
+        g_out[..32].try_into().unwrap(),
+        g_out[32..64].try_into().unwrap(),
+    );
+    let mut key_rows = Vec::new();
+    let mut key_prf = [[0u8; PRF_LEN]; KEY_PRFS];
+    for (n, out) in key_prf.iter_mut().enumerate() {
+        let mut st = inputs[ROW_KG + 1 + n];
+        for j in 0..16 {
+            set_limb(&mut st, j, le16(&sigma, j).into());
+        }
+        prf_edit(n, &mut st);
+        out.copy_from_slice(&bytes(&st)[..PRF_LEN]);
+        key_rows.push(st);
+    }
+    let s: [Poly; K] = core::array::from_fn(|j| cbd2(&key_prf[j]));
+    let e: [Poly; K] = core::array::from_fn(|j| cbd2(&key_prf[K + j]));
+    let mut tmp = vec![0u8; wardens_crypto::EK_LEN];
+    tmp[wardens_crypto::EK_LEN - 32..].copy_from_slice(&rho);
+    let a = PublicKey::from_bytes(&tmp).unwrap().a;
+    let c = with_ek(&f, ek_from(&rho, &a, &s, &e), f.sk.clone());
+    let (mut cv, _) = c.values();
+    for (n, bytes) in key_prf.iter().enumerate() {
+        cv.prf[PRF_CALLS + n] = *bytes;
+        cv.noise[PRF_CALLS + n] = cbd2(bytes);
+    }
+    cv.key_part(&c.p.pk);
+    cv.dec_part(&c.p.ct);
+    let g_in = inputs[ROW_KG];
+    let hv = assemble(&c, &mut cv, &sigma, |inp| {
+        inp[ROW_KG] = g_in;
+        inp[ROW_KG + 1..ROW_G].copy_from_slice(&key_rows);
+    });
+    assert!(cv.in_range());
+    (c.p.clone(), cv, hv)
+}
+
+fn assert_keygen_edit(
+    group: &'static str,
+    kg: impl Fn(&mut [u64; 25]),
+    prf_edit: impl Fn(usize, &mut [u64; 25]),
+) {
+    let (p, cv, hv) = keygen_edit(kg, prf_edit);
+    assert_rejected(|| run(&p, &cv, &hv), OOD);
+    kill(&[group], || run(&p, &cv, &hv));
+}
+
+/// `eqC = 0` on row 0 only and 1 on every other row, no pick, on an honest package: row 0
+/// satisfies CP-NOTBOTH and the last row the pick sum.
+#[test]
+fn neg_cp_eqk_flag_changes_between_rows() {
+    let f = fx(Kind::Honest);
+    let (cv, hv) = f.values();
+    let mut t = traces(&f.p, &cv, &hv);
+    *cp_cell(&mut t[0], N - 1, EQC) = Val::ZERO;
+    assert_rejected(|| run_traces(&f.p, t.clone(), &f.p), OOD);
+    kill(&[CP_EQK], || run_traces(&f.p, t, &f.p));
+}
+
+#[test]
+fn neg_cp_pick_claims_different_without_a_pick() {
+    let f = fx(Kind::Honest);
+    let (mut cv, hv) = f.values();
+    (cv.eqc, cv.pick) = (false, u32::MAX);
+    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
+    kill(&[CP_PICK], || run(&f.p, &cv, &hv));
+}
+
+#[test]
+fn neg_cg_hpick_claims_different_without_a_pick() {
+    let f = fx(Kind::Honest);
+    let (mut cv, mut hv) = f.values();
+    (hv.eqh, hv.pick, cv.eqh) = (false, 16, false);
+    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
+    kill(&[CG_HPICK], || run(&f.p, &cv, &hv));
+}
+
+/// An Encrypt PRF row (`e1_0`'s, `N = 3` → 4) and a KeyGen PRF row (`s_0`'s, `N = 0` → 1)
+/// absorbing another counter.
+#[test]
+fn neg_cg_prfn_counter() {
+    assert_row_edit(CG_PRFN, |inp| set_limb(&mut inp[ROW_G + 4], 16, 4 | 0x1F00));
+    assert_keygen_edit(
+        CG_PRFN,
+        |_| {},
+        |n, st| {
+            if n == 0 {
+                set_limb(st, 16, 1 | 0x1F00);
+            }
+        },
+    );
+}
+
+/// The stream header (`76 01` for `76 02`), the stream's and an Encrypt PRF's padding on an
+/// honest package; KeyGen's domain byte (`k = 2`) and a KeyGen PRF's padding under a matching
+/// `ek`.
+#[test]
+fn neg_cg_blk_headers_and_pads() {
+    assert_row_edit(CG_BLK, |inp| set_limb(&mut inp[ROW_STREAM], 0, 0x0176));
+    assert_row_edit(CG_BLK, |inp| set_limb(&mut inp[ROW_STREAM], 34, 0x011F));
+    assert_row_edit(CG_BLK, |inp| set_limb(&mut inp[ROW_G + 1], 67, 0x8001));
+    assert_keygen_edit(CG_BLK, |st| set_limb(st, 16, 0x0602), |_, _| {});
+    assert_keygen_edit(
+        CG_BLK,
+        |_| {},
+        |n, st| {
+            if n == 4 {
+                set_limb(st, 67, 0x8001);
+            }
+        },
+    );
+}
+
+/// The stream permutation with a nonzero capacity lane: T_keccak permutes that state, T_hash
+/// receives capacity zero.
+#[test]
+fn neg_cg_recv_capacity_nonzero() {
+    let f = fx(Kind::Honest);
+    let (mut cv, hv0) = f.values();
+    let mut inputs = hv0.inputs.to_vec();
+    inputs[ROW_STREAM][20] ^= 1;
+    let hv = sync(&f.p, &mut cv, inputs);
+    assert!(!hv.eqh);
+    assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
+}
+
+/// `prove_complaint`'s last step: a proof that does not verify is not returned.
+#[test]
+fn prove_checked_refuses_a_bad_witness() {
+    let f = fx(Kind::Honest);
+    let (cv, hv) = f.values();
+    assert_rejected(|| prove_checked(&f.p, &cv, &hv, &MIX).map(|_| ()), OOD);
+    let f = fx(Kind::WrongH);
+    let (cv, hv) = f.values();
+    let bytes = prove_checked(&f.p, &cv, &hv, &MIX).unwrap();
+    verify_public(&f.p, &bytes).unwrap();
+}
+
+/// Mixed mutations (flips, overwrites, insertions, deletions, spliced ranges) of a valid proof
+/// are refused without a panic.
+#[test]
+fn mixed_mutations_never_panic() {
+    let (p, proof) = proved();
+    let mut rng = StdRng::seed_from_u64(0xF022);
+    for i in 0..300 {
+        let mut b = proof.clone();
+        let n = b.len();
+        let pos = rng.random_range(0..n);
+        match i % 5 {
+            0 => b[pos] = rng.random(),
+            1 => b.insert(pos, rng.random()),
+            2 => {
+                b.remove(pos);
+            }
+            3 => {
+                let len = rng.random_range(1..64).min(n - pos);
+                rng.fill_bytes(&mut b[pos..pos + len]);
+            }
+            _ => {
+                let from = rng.random_range(0..n - 64);
+                let chunk = b[from..from + 64].to_vec();
+                let at = rng.random_range(0..n - 64);
+                b[at..at + 64].copy_from_slice(&chunk);
+            }
+        }
+        if b == *proof {
+            continue;
+        }
+        match verify_complaint(&p.pk.ek, &p.ct.bytes, p.index, &p.ctx, &p.h, &b) {
+            Ok(()) => panic!("mutation {i}: accepted"),
+            Err(ComplaintError::Panic) => panic!("mutation {i}: panicked"),
+            Err(_) => {}
+        }
     }
 }
