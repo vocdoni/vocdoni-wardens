@@ -168,8 +168,9 @@ flowchart LR
 all ν wardens, that it is its voter's last package and not excluded, and that every published
 partial sum is proven over counted entries the voter rebuilt from the logged packages. So the
 published tally contains the ballot's shares exactly as its ballot STARK bound them, and every
-counted ballot passed the STARK at each warden that acked it. Anyone can also fetch every logged
-package with its proof (`GET /batches/{n}`) and verify it, as the e2e test does.
+counted ballot passed the STARK at each warden that acked it. Given a `StarkValidator`, the SDK
+also fetches every logged package's ballot proof and verifies it, so ballot validity need not rest
+on the wardens (`fetch_verified_election_data(.., true)` and `Some(&validator)`).
 
 What stays trusted:
 
@@ -197,10 +198,11 @@ The test is `crates/e2e/tests/verified.rs`: ν = 5, θ = 3, 12 weighted voters i
 with two revotes, every warden with its own `StarkValidator` and the real prover. It checks the
 unanimous freeze, five proven sums, `verify_verified_election`, `Counted` for every voter's last
 receipt, `NotCounted(Superseded)` for the two overwritten ones and `NotFound` for a random digest,
-and audits every ballot proof. Two more runs show a warden that signs its sum plus one with the
-proof of its true sum, and one that replays another warden's proof, rejected by the hub with the
-tally still verified; and a hub that alters `e` in a custody offer getting no custody
-(`InsufficientCustody`). The three take about 18 s together.
+each with the SDK's ballot audit, which a mirror's altered ballot proof fails. Three more runs show
+a warden that signs its sum plus one with the proof of its true sum, and one that replays another
+warden's proof, rejected by the hub with the tally still verified; a hub that alters `e` in a
+custody offer; and a hub that replays a voter's earlier package, with its valid proof, next to the
+re-vote. The last two get no custody (`InsufficientCustody`). The four take about 21 s together.
 
 PoC limits: an election with no counted ballot cannot finish verified (the tally proof needs at
 least one entry), lanes are at most six, as for the ballot proof, and the wardens crates come from
