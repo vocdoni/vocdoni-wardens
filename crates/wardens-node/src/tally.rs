@@ -12,9 +12,7 @@ use std::time::Instant;
 use futures_util::StreamExt;
 use wardens_crypto::{Digest, Fp, KemDecapsKey, SharedKey, os_rng};
 use wardens_protocol::ElectionId;
-use wardens_protocol::complaint::{
-    Ready, ReadyEntry, ReadyProgress, check_entry, complaint_digest,
-};
+use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry};
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
@@ -256,10 +254,11 @@ fn ready_or_progress(
     let mut entries = Vec::with_capacity(unopenable.len());
     let mut missing = 0u32;
     for d in unopenable.keys() {
-        match core.with_db(|c| store::complaint_proof(c, &eid, d))? {
-            Some(proof) => entries.push(ReadyEntry {
+        // The stored digest: no proof is read or hashed here (it runs on every progress tick).
+        match core.with_db(|c| store::complaint_proof_digest(c, &eid, d))? {
+            Some(proof_digest) => entries.push(ReadyEntry {
                 digest: *d,
-                proof_digest: complaint_digest(&proof),
+                proof_digest,
             }),
             None => missing += 1,
         }
@@ -280,7 +279,10 @@ fn ready_or_progress(
             remaining: missing,
         }));
     }
-    locked(&core.proving_at_close).remove(&eid);
+    // Kept in `proving_at_close` until the hub holds every listed complaint (`missing_uploads`).
+    if entries.is_empty() {
+        locked(&core.proving_at_close).remove(&eid);
+    }
     let ready = Ready::create(manifest, index, entries, &core.sk, &mut os_rng())?;
     Ok(WardenToHub::Ready(ready))
 }
@@ -515,11 +517,40 @@ impl<A: HubApi> Node<A> {
             return Ok(Vec::new());
         }
         let status = self.api.ready_status(eid, ready.index).await?;
-        Ok(match (status.stored, status.complete) {
-            (_, true) => Vec::new(),
-            (true, false) => status.missing,
-            (false, _) => ready.digests().copied().collect(),
+        if status.complete {
+            locked(&self.core.proving_at_close).remove(eid);
+            return Ok(Vec::new());
+        }
+        locked(&self.core.proving_at_close).insert(*eid);
+        Ok(if status.stored {
+            status.missing
+        } else {
+            ready.digests().copied().collect()
         })
+    }
+
+    /// Proved complaints the hub has not accepted yet, uploaded during voting too.
+    pub(crate) async fn unsent_complaints(
+        &self,
+        eid: &ElectionId,
+        limit: u32,
+    ) -> Result<Vec<Digest>, NodeError> {
+        let id = *eid;
+        self.core
+            .db(move |c| store::pending_uploads(c, &id, limit))
+            .await
+    }
+
+    /// The hub accepted this complaint, or refused it for good.
+    pub(crate) async fn complaint_uploaded(
+        &self,
+        eid: &ElectionId,
+        digest: Digest,
+    ) -> Result<(), NodeError> {
+        let id = *eid;
+        self.core
+            .db(move |c| store::mark_uploaded(c, &id, &digest))
+            .await
     }
 
     /// The upload of this warden's stored complaint against `digest`.
@@ -596,46 +627,78 @@ impl<A: HubApi> Node<A> {
             Ok((freeze, opens))
         })
         .await?;
-        let entries: Vec<(u8, ReadyEntry)> = req
+        // One valid complaint per excluded package is enough (the hub checked every one and
+        // refused any warden with a bad one); this warden's own listings need none.
+        let own: BTreeSet<Digest> = req
             .readys
             .iter()
-            .flat_map(|r| r.unopenable.iter().map(move |e| (r.index, *e)))
-            .filter(|(i, e)| {
-                !locked(&self.core.checked_complaints).contains(&(
-                    eid,
-                    *i,
-                    e.digest,
-                    e.proof_digest,
-                ))
+            .filter(|r| r.index == row.my_index)
+            .flat_map(|r| r.digests().copied())
+            .collect();
+        let todo: Vec<(Digest, Vec<(u8, ReadyEntry)>)> = req
+            .set
+            .excluded
+            .iter()
+            .filter(|d| !own.contains(*d))
+            .map(|d| {
+                let listings = req
+                    .readys
+                    .iter()
+                    .filter_map(|r| r.entry(d).map(|e| (r.index, *e)))
+                    .collect();
+                (*d, listings)
             })
             .collect();
-        let mut checks = futures_util::stream::iter(entries)
-            .map(|(i, e)| {
-                let (core, eks, params) = (self.core.clone(), eks.clone(), row.params.clone());
+        let mut checks = futures_util::stream::iter(todo)
+            .map(|(d, listings)| {
+                let (eks, params) = (eks.clone(), row.params.clone());
                 async move {
-                    let proof = self.api.complaint(&eid, i, &e.digest).await?;
-                    blocking(move || {
-                        let bad = |why: String| {
-                            NodeError::refused(
-                                ErrorCode::BadRequest,
-                                format!("freeze request: {why}"),
-                            )
+                    let mut last = None;
+                    for (i, e) in listings {
+                        let key = (eid, i, e.digest, e.proof_digest);
+                        if locked(&self.core.checked_complaints).contains(&key) {
+                            return Ok(());
+                        }
+                        let proof = match self.api.complaint(&eid, i, &e.digest).await {
+                            Ok(p) => p,
+                            Err(err) => {
+                                last = Some(err.to_string());
+                                continue;
+                            }
                         };
-                        let bytes = core
-                            .with_db(|c| store::committed_package_by_digest(c, &eid, &e.digest))?
-                            .ok_or_else(|| bad("listed package not in this warden's log".into()))?;
-                        let pkg = parse_package(&params, &bytes).map_err(|x| bad(x.to_string()))?;
-                        let ek = usize::from(i)
-                            .checked_sub(1)
-                            .and_then(|k| eks.get(k))
-                            .ok_or_else(|| bad("index outside the committee".into()))?;
-                        let verifier = core.complaint_verifier.as_deref();
-                        check_entry(&params, i, &e, ek, &pkg, &proof, verifier)
-                            .map_err(|x| bad(x.to_string()))?;
-                        locked(&core.checked_complaints).insert((eid, i, e.digest, e.proof_digest));
-                        Ok(())
-                    })
-                    .await
+                        let (core, eks, params) = (self.core.clone(), eks.clone(), params.clone());
+                        let r = blocking(move || {
+                            let bytes = core
+                                .with_db(|c| {
+                                    store::committed_package_by_digest(c, &eid, &e.digest)
+                                })?
+                                .ok_or_else(|| NodeError::Verify("not in this log".into()))?;
+                            let pkg = parse_package(&params, &bytes)
+                                .map_err(|x| NodeError::Verify(x.to_string()))?;
+                            let ek = usize::from(i)
+                                .checked_sub(1)
+                                .and_then(|k| eks.get(k))
+                                .ok_or_else(|| NodeError::Verify("index".into()))?;
+                            let verifier = core.complaint_verifier.as_deref();
+                            check_entry(&params, i, &e, ek, &pkg, &proof, verifier)
+                                .map_err(|x| NodeError::Verify(x.to_string()))?;
+                            locked(&core.checked_complaints).insert(key);
+                            Ok(())
+                        })
+                        .await;
+                        match r {
+                            Ok(()) => return Ok(()),
+                            Err(err) => last = Some(err.to_string()),
+                        }
+                    }
+                    Err(NodeError::refused(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "freeze request: no valid complaint for excluded package {}: {}",
+                            hex32(&d),
+                            last.unwrap_or_else(|| "none listed".into())
+                        ),
+                    ))
                 }
             })
             .buffer_unordered(COMPLAINT_CHECKS);

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyAck, LogEntryInfo};
+use wardens_protocol::complaint::complaint_digest;
 use wardens_protocol::freeze::Freeze;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
@@ -120,6 +121,15 @@ CREATE TABLE IF NOT EXISTS complaints (
     last_error  TEXT,
     PRIMARY KEY (election_id, pkg_digest)
 ) STRICT;
+
+-- Verified elections: packages of an offer that did not open here (NACKed at custody), kept to
+-- prove their complaint; their `complaints` rows have batch_no = position = -1.
+CREATE TABLE IF NOT EXISTS quarantine (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    bytes       BLOB NOT NULL,
+    PRIMARY KEY (election_id, pkg_digest)
+) STRICT;
 CREATE TRIGGER IF NOT EXISTS complaints_proof_once BEFORE UPDATE ON complaints
 WHEN OLD.proof IS NOT NULL AND NEW.proof IS NOT OLD.proof
 BEGIN SELECT RAISE(ABORT, 'a complaint proof is written once'); END;
@@ -163,8 +173,9 @@ pub enum StoreError {
 /// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout with
 /// `bytes` and `status` in one `packages` row; [`open`] migrates it in place. Version 2 adds
 /// `freeze_ack`, which `NODE_SCHEMA` creates if missing; version 3 the `nonce` column; version 4
-/// the `complaints` queue, also created by `NODE_SCHEMA`.
-pub const NODE_SCHEMA_VERSION: i64 = 4;
+/// the `complaints` queue, also created by `NODE_SCHEMA`; version 5 its `proof_digest` and
+/// `uploaded` columns and the `quarantine` table.
+pub const NODE_SCHEMA_VERSION: i64 = 5;
 
 /// `packages` columns of the version 0 layout, in table order.
 const V0_PACKAGE_COLUMNS: [&str; 7] = [
@@ -224,7 +235,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     let from = schema_version(&tx)?;
     match from {
         NODE_SCHEMA_VERSION => return Ok(()),
-        0..=3 => {}
+        0..=4 => {}
         v => {
             return Err(StoreError::Schema(format!(
                 "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION})"
@@ -255,6 +266,13 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch(ADD_NONCE)?;
     }
     tx.execute_batch(NONCE_INDEX)?;
+    let cols: Vec<String> = tx
+        .prepare("SELECT name FROM pragma_table_info('complaints') ORDER BY cid")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if !cols.iter().any(|c| c == "proof_digest") {
+        add_complaint_columns(&tx)?;
+    }
     tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
     tx.commit()?;
     if from > 0 || migrated.is_some() {
@@ -262,6 +280,26 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
             packages = migrated,
             "warden.db migrated to schema version {NODE_SCHEMA_VERSION} (from {from})"
         );
+    }
+    Ok(())
+}
+
+/// Version 4 to 5: the proof digest of every stored complaint (computed here; SQL cannot) and
+/// the upload flag (re-uploading is harmless: the hub keeps the first copy).
+fn add_complaint_columns(tx: &Connection) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "ALTER TABLE complaints ADD COLUMN proof_digest BLOB;
+         ALTER TABLE complaints ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = tx
+        .prepare("SELECT election_id, pkg_digest, proof FROM complaints WHERE proof IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut stmt = tx.prepare(
+        "UPDATE complaints SET proof_digest = ?3 WHERE election_id = ?1 AND pkg_digest = ?2",
+    )?;
+    for (eid, d, proof) in rows {
+        stmt.execute(params![eid, d, complaint_digest(&proof).as_slice()])?;
     }
     Ok(())
 }
@@ -1197,8 +1235,8 @@ pub fn package_bytes(
 #[derive(Clone, Debug)]
 pub struct QueuedComplaint {
     pub digest: Digest,
-    pub batch_no: u32,
-    pub position: u32,
+    /// `(batch, position)` of a logged package; `None` for one held in `quarantine`.
+    pub at: Option<(u32, u32)>,
     pub attempts: u32,
 }
 
@@ -1247,26 +1285,29 @@ pub fn due_complaints(
     let out = {
         let mut stmt = tx.prepare(
             "SELECT c.pkg_digest, c.batch_no, c.position, c.attempts FROM complaints c
-             JOIN batches b ON b.election_id = c.election_id AND b.batch_no = c.batch_no
              WHERE c.election_id = ?1 AND c.state = 'pending' AND c.next_try_at <= ?2
-               AND b.committed = 1
+               AND (c.batch_no < 0 OR EXISTS (SELECT 1 FROM batches b
+                    WHERE b.election_id = c.election_id AND b.batch_no = c.batch_no
+                      AND b.committed = 1))
              ORDER BY c.batch_no, c.position LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![eid.as_slice(), now, limit], |r| {
             Ok((
                 r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, u32>(1)?,
-                r.get::<_, u32>(2)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
                 r.get::<_, u32>(3)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
             let (d, batch_no, position, attempts) = row?;
+            let at = u32::try_from(batch_no)
+                .ok()
+                .zip(u32::try_from(position).ok());
             out.push(QueuedComplaint {
                 digest: to32(d, "pkg_digest")?,
-                batch_no,
-                position,
+                at,
                 attempts,
             });
         }
@@ -1284,9 +1325,14 @@ pub fn record_proof(
     proof: &[u8],
 ) -> Result<(), StoreError> {
     conn.execute(
-        "UPDATE complaints SET state = 'proved', proof = ?3, last_error = NULL
+        "UPDATE complaints SET state = 'proved', proof = ?3, proof_digest = ?4, last_error = NULL
          WHERE election_id = ?1 AND pkg_digest = ?2 AND proof IS NULL",
-        params![eid.as_slice(), digest.as_slice(), proof],
+        params![
+            eid.as_slice(),
+            digest.as_slice(),
+            proof,
+            complaint_digest(proof).as_slice()
+        ],
     )?;
     Ok(())
 }
@@ -1320,6 +1366,99 @@ pub fn complaint_proof(
         .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
         .optional()?
         .flatten())
+}
+
+/// The proof digest of the complaint against `digest`, if proved (no proof read).
+pub fn complaint_proof_digest(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Digest>, StoreError> {
+    let d: Option<Option<Vec<u8>>> = conn
+        .prepare_cached(
+            "SELECT proof_digest FROM complaints WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'proved'",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
+        .optional()?;
+    d.flatten().map(|v| to32(v, "proof_digest")).transpose()
+}
+
+/// Up to `limit` proved complaints not yet accepted by the hub.
+pub fn pending_uploads(
+    conn: &Connection,
+    eid: &ElectionId,
+    limit: u32,
+) -> Result<Vec<Digest>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT pkg_digest FROM complaints WHERE election_id = ?1 AND state = 'proved' AND uploaded = 0
+         ORDER BY batch_no, position LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), limit], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(to32(r?, "pkg_digest")?);
+    }
+    Ok(out)
+}
+
+/// The hub accepted (or for good refused) the upload of this complaint.
+pub fn mark_uploaded(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE complaints SET uploaded = 1 WHERE election_id = ?1 AND pkg_digest = ?2",
+        params![eid.as_slice(), digest.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Non-terminal elections with proved complaints the hub has not accepted yet.
+pub fn elections_with_uploads(conn: &Connection) -> Result<Vec<ElectionId>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT election_id FROM complaints WHERE state = 'proved' AND uploaded = 0",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(to32(r?, "election_id")?);
+    }
+    Ok(out)
+}
+
+/// Keeps a NACKed package to prove its complaint, and queues the complaint.
+pub fn quarantine_packages(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    packages: &[(Digest, Vec<u8>)],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    for (d, bytes) in packages {
+        tx.execute(
+            "INSERT OR IGNORE INTO quarantine (election_id, pkg_digest, bytes) VALUES (?1, ?2, ?3)",
+            params![eid.as_slice(), d.as_slice(), bytes],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO complaints (election_id, pkg_digest, batch_no, position, state)
+             VALUES (?1, ?2, -1, -1, 'pending')",
+            params![eid.as_slice(), d.as_slice()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The bytes of a package NACKed at custody.
+pub fn quarantined_bytes(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT bytes FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2")?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
+        .optional()?)
 }
 
 /// Pending complaints of one election (any due time).

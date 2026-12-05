@@ -29,7 +29,8 @@ async fn closed(name: &str, nu: usize, n: usize, bad: &[(usize, u8)]) -> (Harnes
             None => h.ballot(v, &[1]),
         })
         .collect();
-    h.commit(packages).await;
+    // Bad packages would be NACKed at custody: commit by catch-up, the residual path.
+    h.commit_by_catch_up(packages).await;
     let (ready, complaints) = h.tally_start_ready().await;
     store(&h, &ready, &complaints);
     (h, ready)
@@ -184,9 +185,9 @@ async fn a_superseded_package_is_never_listed() {
     h.node = open_verified_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     let first = vec![h.bad_ballot(0, &[1], 1), h.ballot(1, &[1])];
-    h.commit(first).await;
+    h.commit_by_catch_up(first).await;
     let again = vec![h.ballot(0, &[0])];
-    h.commit(again).await;
+    h.commit_by_catch_up(again).await;
     let (own, complaints) = h.tally_start_ready().await;
     assert!(
         own.unopenable.is_empty() && complaints.is_empty(),

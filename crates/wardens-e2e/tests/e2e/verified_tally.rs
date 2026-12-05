@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use wardens_hub::hooks::FreezeAttack;
 use wardens_node::hooks::NodeHooks;
-use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, counted_set_digest};
 use wardens_protocol::package::{HEADER_LEN, pkg_digest};
 use wardens_protocol::params::FLAG_ALLOW_THETA_ONE;
@@ -78,14 +77,45 @@ async fn verified_tally_and_voter_receipts() {
     cfg.hub.partial_grace = Duration::from_secs(5);
     let c = Cluster::start("vt-happy", cfg).await;
     let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
-    // Batch 0: voters 0-4 vote 1; voter 5's package fails at wardens 1 and 2, which prove it:
-    // excluded. Batch 1: voter 0 votes 0, superseding its first package.
+    // Batch 0: voters 0-4 vote 1; voter 5's package fails at wardens 1 and 2, which NACK it
+    // at custody and prove it: rejected during voting, never logged. Batch 1: voter 0 votes 0,
+    // superseding its first package.
     let first: Vec<Vote> = (0..5).map(|n| (n, vec![1])).collect();
     let mut b0 = build_ballots(&e.keys, &first).await;
-    let excluded = build_corrupt_ballot(&e.keys, 5, vec![1], vec![1, 2]).await;
-    b0.push(excluded);
+    let rejected = build_corrupt_ballot(&e.keys, 5, vec![1], vec![1, 2]).await;
+    b0.push(rejected);
     let b0 = with_proofs(b0);
-    c.submit(&e, b0.clone()).await;
+    let r0 = c.submit(&e, b0.clone()).await;
+    assert_eq!(r0.quarantined, vec![pkg_digest(&b0[5].package)]);
+    assert_eq!(
+        r0.certificate.k, 5,
+        "the honest packages are logged at once"
+    );
+    let status = wait_until("voter 5 rejected", Duration::from_secs(30), || async {
+        match c
+            .client()
+            .package_status(&e.id, &pkg_digest(&b0[5].package))
+            .await
+            .ok()?
+        {
+            s @ wardens_protocol::wire::PackageStatus::Rejected { .. } => Some(s),
+            _ => None,
+        }
+    })
+    .await;
+    let wardens_protocol::wire::PackageStatus::Rejected { index, proof } = status else {
+        unreachable!()
+    };
+    assert!(index == 1 || index == 2, "{index}");
+    wardens_sdk::verify_rejection(
+        &e.keys,
+        &c.client().election(&e.id).await.unwrap().key_set.unwrap(),
+        &b0[5].package,
+        index,
+        &proof,
+        c.complaint_verifier().as_ref(),
+    )
+    .expect("the rejection is checkable");
     let b1 = with_proofs(build_ballots(&e.keys, &[(0, vec![0])]).await);
     c.submit(&e, b1.clone()).await;
     c.close(&e).await;
@@ -141,7 +171,8 @@ async fn verified_tally_and_voter_receipts() {
     );
     assert_eq!(
         check(&data, &b0[5].package),
-        Err(ReceiptError::NotCounted(NotCounted::Excluded))
+        Err(ReceiptError::NotFound),
+        "rejected at admission, never logged"
     );
     assert_eq!(
         verify_ballot_counted(
@@ -155,24 +186,10 @@ async fn verified_tally_and_voter_receipts() {
         ),
         Err(ReceiptError::NotFound)
     );
-    // The exclusion rests on the complaints: the two wardens' Ready lists and valid proofs.
+    // Nothing is left to exclude at the close: no Ready lists a package.
     let req = data.evidence.request.as_ref().unwrap();
-    let excluded_digest = pkg_digest(&b0[5].package);
-    assert_eq!(req.set.excluded, vec![excluded_digest]);
-    // One complaint per excluded package was fetched, checked and dropped.
-    assert_eq!(data.evidence.checked_complaints.len(), 1);
-    assert!(data.evidence.complaints.is_empty());
-    // Without it, a held proof that does not verify proves nothing.
-    let mut forged = data.clone();
-    let (i, d, _) = *forged.evidence.checked_complaints.iter().next().unwrap();
-    forged.evidence.checked_complaints.clear();
-    forged.evidence.complaints.insert((i, d), vec![0; 32]);
-    assert!(matches!(
-        check(&forged, &b0[1].package),
-        Err(ReceiptError::Verify(VerifyError::Tally(
-            TallyError::BadComplaint { .. }
-        )))
-    ));
+    assert!(req.set.excluded.is_empty());
+    assert!(req.readys.iter().all(|r| r.unopenable.is_empty()));
 
     // A mirror serving one altered package byte is caught before any receipt answer.
     let mut tampered = data.clone();
@@ -334,6 +351,17 @@ async fn verified_split_freeze_releases_nothing() {
     // wardens 3 and 4 one without warden 1's (voter 4 counts). Both are valid; each gets 2 acks.
     let mut cfg = attacked_cluster(FreezeAttack::Split);
     cfg.n_wardens = 4;
+    // The bad packages must be logged (as for wardens offline at their admission).
+    let skip = NodeHooks {
+        skip_custody_open: true,
+        ..NodeHooks::default()
+    };
+    cfg.node_hooks = vec![
+        skip.clone(),
+        NodeHooks::default(),
+        NodeHooks::default(),
+        skip,
+    ];
     let c = Cluster::start("vt-split", cfg).await;
     let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
@@ -457,7 +485,14 @@ async fn attacked_request(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_resurrected_package_gets_no_freeze_ack() {
-    let c = Cluster::start("vt-resurrect", attacked_cluster(FreezeAttack::Resurrect)).await;
+    let mut cfg = attacked_cluster(FreezeAttack::Resurrect);
+    // The bad re-vote must be logged (as for wardens offline at its admission).
+    let skip = NodeHooks {
+        skip_custody_open: true,
+        ..NodeHooks::default()
+    };
+    cfg.node_hooks = vec![skip.clone(), skip];
+    let c = Cluster::start("vt-resurrect", cfg).await;
     let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
     // Voter 3 votes, then votes again with a package wardens 1 and 2 cannot open: its last
     // package is excluded and the earlier one must stay uncounted.
@@ -520,20 +555,57 @@ async fn verified_resurrected_package_gets_no_freeze_ack() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_two_bad_voters_only_exclude_themselves() {
-    // Gate audit H1: nu = 5, theta = 3. Voter 6 sends bad ciphertexts to wardens 1 and 2,
-    // voter 7 to wardens 3 and 4: disjoint sets of nu - theta. Each targeted warden proves its
-    // complaint, both packages are excluded, and every warden sums the rest.
+async fn verified_bad_packages_are_rejected_at_admission() {
+    // nu = 5, theta = 3. Voters 6-9 send bad ciphertexts to different warden sets (gate audit
+    // H1's disjoint sets among them). Each targeted warden NACKs at custody, the honest
+    // packages of the same batch are logged at once, each bad one is rejected by a complaint
+    // during voting, and the close needs no complaint at all.
     let c = Cluster::start("vt-two-bad", verified_cluster(5, Duration::from_secs(20))).await;
     let e = verified_election(&c, &[1, 2, 3, 4, 5], 3, 3).await;
     let votes: Vec<Vote> = (0..6).map(|n| (n, vec![1])).collect();
     let honest = with_proofs(build_ballots(&e.keys, &votes).await);
-    let a = build_corrupt_ballot(&e.keys, 6, vec![1], vec![1, 2]).await;
-    let b = build_corrupt_ballot(&e.keys, 7, vec![1], vec![3, 4]).await;
-    let (da, db) = (pkg_digest(&a.package), pkg_digest(&b.package));
+    let mut bad = Vec::new();
+    for (v, at) in [
+        (6, vec![1, 2]),
+        (7, vec![3, 4]),
+        (8, vec![5]),
+        (9, vec![1, 2, 3, 4, 5]),
+    ] {
+        bad.push(build_corrupt_ballot(&e.keys, v, vec![1], at).await);
+    }
+    let bad = with_proofs(bad);
     let mut ballots = honest.clone();
-    ballots.extend(with_proofs(vec![a.clone(), b.clone()]));
-    c.submit(&e, ballots).await;
+    ballots.extend(bad.clone());
+    let r = c.submit(&e, ballots).await;
+    assert_eq!(
+        r.certificate.k, 6,
+        "the honest packages are logged without delay"
+    );
+    let mut held = r.quarantined.clone();
+    held.sort();
+    let mut want: Vec<_> = bad.iter().map(|b| pkg_digest(&b.package)).collect();
+    want.sort();
+    assert_eq!(held, want);
+    for b in &bad {
+        let d = pkg_digest(&b.package);
+        wait_until(
+            "rejected during voting",
+            Duration::from_secs(30),
+            || async {
+                matches!(
+                    c.client().package_status(&e.id, &d).await.ok()?,
+                    wardens_protocol::wire::PackageStatus::Rejected { .. }
+                )
+                .then_some(())
+            },
+        )
+        .await;
+    }
+    // Rejected for good: submitting one again is refused as a duplicate.
+    match c.try_submit(&e, vec![bad[0].clone()]).await {
+        Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}"),
+        other => panic!("expected BatchRejected, got {other:?}"),
+    }
     c.close(&e).await;
 
     let r = c.wait_terminal(&e.id, Duration::from_secs(90)).await;
@@ -545,46 +617,137 @@ async fn verified_two_bad_voters_only_exclude_themselves() {
     );
     assert!(r.abstains.is_empty(), "{r:?}");
     let req = c.freeze_request(&e.id).await.unwrap();
-    let mut x = vec![da, db];
-    x.sort();
-    assert_eq!(req.set.excluded, x);
-    let listed = |i: u8| {
-        req.readys
-            .iter()
-            .find(|r| r.index == i)
-            .map(|r| r.digests().copied().collect::<Vec<_>>())
-            .unwrap()
-    };
-    assert_eq!((listed(1), listed(2)), (vec![da], vec![da]));
-    assert_eq!((listed(3), listed(4)), (vec![db], vec![db]));
-    assert!(listed(5).is_empty());
+    assert!(req.set.excluded.is_empty());
+    assert!(
+        req.readys.iter().all(|r| r.unopenable.is_empty()),
+        "no complaint at the close"
+    );
     c.assert_verified(&e, &[6]).await;
+    c.shutdown().await;
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
+    // nu = 4, theta = 2, q = 3. Warden 1 NACKs the first package of every offer, which opens:
+    // voter 0's package is held, its "complaint" fails at the hub (warden 1 is refused from
+    // then on), and after quarantine_timeout the package is offered again and logged with
+    // the acks of wardens 2-4. It counts.
+    let mut cfg = verified_cluster(4, Duration::from_secs(20));
+    cfg.hub.quarantine_timeout = Duration::from_secs(3);
+    cfg.node_hooks = vec![NodeHooks {
+        nack_openable: true,
+        ..NodeHooks::default()
+    }];
+    let c = Cluster::start("vt-lying-nack", cfg).await;
+    let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
+    let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
+    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let d0 = pkg_digest(&ballots[0].package);
+    let r = c.submit(&e, ballots).await;
+    assert_eq!(r.quarantined, vec![d0]);
+    wait_until(
+        "voter 0 logged after the timeout",
+        Duration::from_secs(30),
+        || async {
+            matches!(
+                c.client().package_status(&e.id, &d0).await.ok()?,
+                wardens_protocol::wire::PackageStatus::Logged { .. }
+            )
+            .then_some(())
+        },
+    )
+    .await;
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_eq!(r.result.as_ref().unwrap().tally, vec![4], "voter 0 counts");
+    c.assert_verified(&e, &[4]).await;
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_held_packages_are_readmitted_before_the_close() {
+    // As above, but the close comes long before quarantine_timeout: the held honest package is
+    // offered again before the manifest is fixed, so the lying NACK costs it nothing.
+    let mut cfg = verified_cluster(4, Duration::from_secs(20));
+    cfg.hub.quarantine_timeout = Duration::from_secs(600);
+    cfg.node_hooks = vec![NodeHooks {
+        nack_openable: true,
+        ..NodeHooks::default()
+    }];
+    let c = Cluster::start("vt-readmit-close", cfg).await;
+    let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
+    let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
+    let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let d0 = pkg_digest(&ballots[0].package);
+    assert_eq!(c.submit(&e, ballots).await.quarantined, vec![d0]);
+    c.close(&e).await;
+    assert!(matches!(
+        c.client().package_status(&e.id, &d0).await.unwrap(),
+        wardens_protocol::wire::PackageStatus::Logged { .. }
+    ));
+    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_eq!(r.result.as_ref().unwrap().tally, vec![4], "voter 0 counts");
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_complaint() {
+    // nu = 3, theta = 2, q = 2. Warden 3 is down when voter 4's package, bad only for it, is
+    // logged with the acks of wardens 1 and 2. Back, warden 3 catches up, proves the complaint
+    // and uploads it during voting; at the freeze its Ready excludes the package and the other
+    // wardens check that one complaint.
+    let mut c = Cluster::start("vt-residual", verified_cluster(3, Duration::from_secs(20))).await;
+    let e = verified_election(&c, &[1, 2, 3], 2, 2).await;
+    c.kill_warden(3).await;
+    c.wait_until_disconnected(&[3]).await;
+    let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
+    let mut ballots = with_proofs(build_ballots(&e.keys, &votes).await);
+    let bad = with_proofs(vec![
+        build_corrupt_ballot(&e.keys, 4, vec![1], vec![3]).await,
+    ]);
+    ballots.extend(bad.clone());
+    let r = c.submit(&e, ballots).await;
+    assert!(r.quarantined.is_empty(), "wardens 1 and 2 open it");
+    let d = pkg_digest(&bad[0].package);
+    c.restart_warden(3).await;
+    let hub = c.hub_db_path();
+    wait_until(
+        "the complaint uploaded during voting",
+        Duration::from_secs(60),
+        || async {
+            (hub_count(&hub, "SELECT COUNT(*) FROM complaints WHERE idx = 3") == 1).then_some(())
+        },
+    )
+    .await;
+    assert_eq!(
+        c.client().election(&e.id).await.unwrap().state,
+        ElectionState::Ready
+    );
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_eq!(r.result.as_ref().unwrap().tally, vec![4]);
+    let req = c.freeze_request(&e.id).await.unwrap();
+    assert_eq!(req.set.excluded, vec![d]);
+    c.assert_verified(&e, &[4]).await;
     let data =
         fetch_verified_election_data(&c.client(), &e.id, false, c.complaint_verifier().as_ref())
             .await
             .unwrap();
-    let cv = c.complaint_verifier();
-    let check = |receipt: &[u8]| {
+    assert_eq!(
         verify_ballot_counted(
             &c.trusted(),
             &e.params,
-            &pkg_digest(receipt),
+            &d,
             &data,
             &WitnessTallyVerifier,
-            cv.as_ref(),
+            c.complaint_verifier().as_ref(),
             None,
-        )
-    };
-    for bad in [&a, &b] {
-        assert_eq!(
-            check(&bad.package),
-            Err(ReceiptError::NotCounted(NotCounted::Excluded))
-        );
-    }
-    for h in &honest {
-        assert_eq!(check(&h.package).unwrap().tally, vec![6]);
-    }
+        ),
+        Err(ReceiptError::NotCounted(NotCounted::Excluded))
+    );
     c.shutdown().await;
 }
 
@@ -660,9 +823,10 @@ async fn verified_one_warden_down_at_close_still_finishes() {
     ballots.extend(with_proofs(vec![
         build_corrupt_ballot(&e.keys, 5, vec![1], vec![4]).await,
     ]));
-    c.submit(&e, ballots).await;
+    // Down before the submission: nobody NACKs voter 5, so it is logged.
     c.kill_warden(4).await;
     c.wait_until_disconnected(&[4]).await;
+    c.submit(&e, ballots).await;
     c.close(&e).await;
 
     let hub = c.hub_db_path();
@@ -709,8 +873,9 @@ async fn verified_one_warden_down_at_close_still_finishes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_six_hundred_complaints_still_finish() {
-    // Gate audit 2 H1: 600 voters send a bad ciphertext to warden 1. Its Ready is signed alone
-    // and each of the 600 proofs travels on its own; every warden checks them one at a time.
+    // Gate audit 2 H1: 600 voters send a bad ciphertext to warden 1. Warden 1 NACKs each at
+    // custody, proves them from quarantine and uploads each proof on its own; the hub rejects
+    // all 600 during voting, so the close carries none.
     let c = Cluster::start("vt-many", verified_cluster(3, Duration::from_secs(60))).await;
     let mut spec = c.spec(&[1, 2, 3], 2, 3, 1, 1, 600);
     spec.verified = true;
@@ -723,18 +888,38 @@ async fn verified_six_hundred_complaints_still_finish() {
     }
     let ballots = with_proofs(ballots);
     for chunk in ballots.chunks(305) {
-        c.sequencer()
-            .submit_batches(&e.keys, chunk.to_vec(), wardens_sdk::RetryPolicy::default())
-            .await
-            .expect("submit");
+        // A batch of only bad packages is refused whole: every one is held in quarantine.
+        match c.try_submit(&e, chunk.to_vec()).await {
+            Ok(r) => assert_eq!(r.certificate.k, 10, "{} held", r.quarantined.len()),
+            Err(SdkError::Api(a)) => assert!(
+                a.batch_errors
+                    .iter()
+                    .all(|(_, x)| *x == wardens_protocol::wire::AdmissionError::Quarantined),
+                "{a:?}"
+            ),
+            Err(other) => panic!("{other:?}"),
+        }
     }
+    let hub = c.hub_db_path();
+    wait_until(
+        "600 rejected during voting",
+        Duration::from_secs(180),
+        || async {
+            (hub_count(
+                &hub,
+                "SELECT COUNT(*) FROM quarantine WHERE state = 'rejected'",
+            ) == 600)
+                .then_some(())
+        },
+    )
+    .await;
     c.close(&e).await;
 
     let r = c.wait_terminal(&e.id, Duration::from_secs(240)).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![10]);
     let req = c.freeze_request(&e.id).await.unwrap();
-    assert_eq!(req.set.excluded.len(), 600);
+    assert!(req.set.excluded.is_empty(), "nothing left for the close");
     assert_eq!(
         hub_count(
             &c.hub_db_path(),
@@ -757,9 +942,12 @@ async fn verified_slow_wardens_are_waited_for() {
     let slow: Arc<dyn wardens_protocol::complaint::ComplaintProver> =
         Arc::new(SlowComplaintProver(Duration::from_secs(6)));
     cfg.complaint_provers = vec![(1, slow.clone()), (2, slow)];
+    // Wardens 1 and 2 ack without opening (as if offline at the admission), so the package is
+    // logged and complained about at the close.
     cfg.node_hooks = (1..=7)
         .map(|i| NodeHooks {
             withhold_freeze_ack: i == 7,
+            skip_custody_open: i <= 2,
             ..NodeHooks::default()
         })
         .collect();
@@ -787,11 +975,18 @@ async fn verified_slow_wardens_are_waited_for() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_empty_counted_set_finishes_with_zero() {
     let c = Cluster::start("vt-empty", verified_cluster(3, Duration::from_secs(20))).await;
-    // No ballot at all, and one whose only ballot warden 1 proves bad.
+    // No ballot at all, and one whose only ballot warden 1 cannot open.
     let none = verified_election(&c, &[1, 2, 3], 2, 3).await;
     let bad = verified_election(&c, &[1, 2, 3], 2, 3).await;
     let ballot = build_corrupt_ballot(&bad.keys, 0, vec![1], vec![1]).await;
-    c.submit(&bad, with_proofs(vec![ballot])).await;
+    // Held in quarantine, so the batch logs nothing.
+    match c.try_submit(&bad, with_proofs(vec![ballot])).await {
+        Err(SdkError::Api(a)) => assert_eq!(
+            a.batch_errors,
+            vec![(0, wardens_protocol::wire::AdmissionError::Quarantined)]
+        ),
+        other => panic!("expected a quarantined batch, got {other:?}"),
+    }
     for e in [&none, &bad] {
         c.close(e).await;
     }

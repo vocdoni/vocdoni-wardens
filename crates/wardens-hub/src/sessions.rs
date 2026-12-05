@@ -354,6 +354,7 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
     let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let idle = app.config.timeouts.transfer_idle;
     let mut idle_at = tokio::time::Instant::now();
+    let mut transfer_until = tokio::time::Instant::now();
     loop {
         tokio::select! {
             biased;
@@ -408,16 +409,29 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
                     };
                     let frame = match frame {
                         Frame { id, msg: WardenToHub::Chunk(c) } => {
+                            let now = tokio::time::Instant::now();
                             if !reassembler.is_open() {
-                                // KiB units: a u32 count covers MAX_TRANSFER_BYTES.
-                                let kib = u32::try_from(c.total.div_ceil(1024)).unwrap_or(u32::MAX);
-                                match app.transfers.clone().try_acquire_many_owned(kib) {
-                                    Ok(p) => held = Some(p),
-                                    Err(_) => {
-                                        tracing::warn!(warden = %hex32(&warden), total = c.total,
-                                            "hub transfer budget exhausted; closing");
-                                        break;
-                                    }
+                                transfer_until = now + app.config.timeouts.transfer_deadline;
+                            }
+                            if now >= transfer_until {
+                                tracing::warn!(warden = %hex32(&warden), "chunked transfer too slow; closing");
+                                break;
+                            }
+                            // The budget is charged on bytes received (KiB), not on the declared
+                            // total; a chunk that does not fit waits for room up to transfer_idle.
+                            let kib = u32::try_from(c.data.len().div_ceil(1024)).unwrap_or(u32::MAX);
+                            let room = tokio::time::timeout(
+                                idle,
+                                app.transfers.clone().acquire_many_owned(kib),
+                            )
+                            .await;
+                            match (room, held.as_mut()) {
+                                (Ok(Ok(p)), Some(h)) => h.merge(p),
+                                (Ok(Ok(p)), None) => held = Some(p),
+                                _ => {
+                                    tracing::warn!(warden = %hex32(&warden),
+                                        "no room in the hub transfer budget within transfer_idle; closing");
+                                    break;
                                 }
                             }
                             idle_at = tokio::time::Instant::now() + idle;
@@ -549,17 +563,12 @@ fn on_frame(
             digest,
             proof,
         } => {
-            let from = *from;
-            (
-                election_id,
-                Box::new(move |reply| ElectionCmd::Complaint {
-                    from,
-                    index,
-                    digest,
-                    proof,
-                    reply,
-                }),
-            )
+            let (app, from) = (app.clone(), *from);
+            pending.spawn(async move {
+                let r = check_complaint(app, from, election_id, index, digest, proof).await;
+                (id, r)
+            });
+            return;
         }
         WardenToHub::Progress(progress) => {
             let from = *from;
@@ -572,8 +581,11 @@ fn on_frame(
                 }),
             )
         }
-        // Reassembled before this point.
-        WardenToHub::Ok | WardenToHub::Error { .. } | WardenToHub::Chunk(_) => return,
+        // Reassembled before this point; a NACK is a response to an offer.
+        WardenToHub::Ok
+        | WardenToHub::Error { .. }
+        | WardenToHub::Chunk(_)
+        | WardenToHub::CustodyNack(_) => return,
         WardenToHub::SessionAuth { .. }
         | WardenToHub::ElectionKey(_)
         | WardenToHub::CustodyAck(_) => {
@@ -610,6 +622,104 @@ fn on_frame(
         };
         (id, reply)
     });
+}
+
+fn hub_err(code: ErrorCode, detail: impl Into<String>) -> HubToWarden {
+    HubToWarden::Error {
+        code,
+        detail: detail.into(),
+    }
+}
+
+/// An uploaded complaint, checked off the election worker on the hub-wide pool, then handed to
+/// the worker, which stores it (rejecting a held package) or refuses the warden. A complaint
+/// already stored is answered at once, without a check.
+async fn check_complaint(
+    app: AppState,
+    from: WardenId,
+    eid: ElectionId,
+    index: u8,
+    digest: wardens_protocol::Digest,
+    proof: Vec<u8>,
+) -> HubToWarden {
+    use wardens_protocol::complaint::{ReadyEntry, check_entry, complaint_digest};
+    let Some(handle) = app.worker(&eid) else {
+        return terminal_or_missing(&app, &eid).await;
+    };
+    let params = match app.ctx(&eid).await {
+        Ok(Some(ctx)) => ctx.params.clone(),
+        _ => return terminal_or_missing(&app, &eid).await,
+    };
+    if params.member(index) != Some(&from) {
+        return hub_err(ErrorCode::Unauthorized, "signer is not committee[index-1]");
+    }
+    if !params.verified() {
+        return hub_err(ErrorCode::BadRequest, "not a verified election");
+    }
+    if proof.len() > wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES {
+        return hub_err(ErrorCode::BadRequest, "complaint proof over the cap");
+    }
+    let loaded = app
+        .db
+        .read(move |c| {
+            if crate::store::has_complaint(c, &eid, index, &digest)? {
+                return Ok(None);
+            }
+            let ek = crate::store::keys(c, &eid)?
+                .into_iter()
+                .find(|k| k.index == index)
+                .map(|k| k.ek);
+            let bytes = match crate::store::package_by_digest(c, &eid, &digest)? {
+                Some(b) => Some(b),
+                None => crate::store::quarantined_package(c, &eid, &digest)?,
+            };
+            Ok(Some((ek, bytes)))
+        })
+        .await;
+    let (ek, bytes) = match loaded {
+        Ok(None) => return HubToWarden::Ok,
+        Ok(Some((Some(ek), Some(bytes)))) => (ek, bytes),
+        Ok(Some((None, _))) => return hub_err(ErrorCode::Internal, "no key stored for this index"),
+        Ok(Some((_, None))) => return hub_err(ErrorCode::NotFound, "unknown package"),
+        Err(e) => return hub_err(ErrorCode::Internal, e.to_string()),
+    };
+    let Ok(permit) = app.complaint_checks.clone().acquire_owned().await else {
+        return hub_err(ErrorCode::Unavailable, "hub is stopping");
+    };
+    let verifier = app.config.complaint_verifier.clone();
+    let p2 = proof.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        let pkg =
+            wardens_protocol::package::parse_package(&params, &bytes).map_err(|e| e.to_string())?;
+        let entry = ReadyEntry {
+            digest,
+            proof_digest: complaint_digest(&p2),
+        };
+        check_entry(&params, index, &entry, &ek, &pkg, &p2, verifier.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    drop(permit);
+    // A failed check task (a panicking verifier) refuses nobody.
+    let Ok(valid) = checked else {
+        return hub_err(ErrorCode::Internal, "complaint check failed");
+    };
+    let (tx, rx) = oneshot::channel();
+    match handle.cmds.try_send(ElectionCmd::Complaint {
+        from,
+        index,
+        digest,
+        proof,
+        valid,
+        reply: tx,
+    }) {
+        Ok(()) => match rx.await {
+            Ok(r) => r,
+            Err(_) => terminal_or_missing(&app, &eid).await,
+        },
+        Err(TrySendError::Full(_)) => hub_err(ErrorCode::Busy, "election worker queue full"),
+        Err(TrySendError::Closed(_)) => terminal_or_missing(&app, &eid).await,
+    }
 }
 
 /// Answer for an election without a worker: terminal -> `InvalidState`, unknown -> `NotFound`.
@@ -728,6 +838,9 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
                     reply,
                 },
             );
+        }
+        WardenToHub::CustodyNack(nack) => {
+            route(&nack.election_id.clone(), ElectionCmd::Nack { from, nack });
         }
         // Complaints are warden-initiated only.
         WardenToHub::Ok | WardenToHub::Chunk(_) | WardenToHub::Complaint { .. } => {}

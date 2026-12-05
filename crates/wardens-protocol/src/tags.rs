@@ -34,4 +34,6 @@ pub mod sig {
     pub const FREEZE_ACK: &str = "freeze-ack";
     pub const PARTIAL_PROVEN: &str = "partial-proven";
     pub const READY: &str = "ready";
+    pub const NACK: &str = "custody-nack";
+    pub const EXTEND: &str = "organizer-request/extend";
 }

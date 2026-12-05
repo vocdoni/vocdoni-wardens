@@ -142,6 +142,7 @@ fn inflight(
             proofs: vec![],
         }),
         acks: Default::default(),
+        nacked: Default::default(),
         deadline: tokio::time::Instant::now(),
     }
 }
@@ -469,7 +470,7 @@ fn hub_schema_v4_migrates_to_the_ready_tables_keeping_its_rows() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let kept: Vec<u8> = conn
         .query_row("SELECT counted_set_digest FROM freezes", [], |r| r.get(0))
         .unwrap();
@@ -490,6 +491,146 @@ fn hub_schema_v4_migrates_to_the_ready_tables_keeping_its_rows() {
     // Opening again is a no-op.
     drop(conn);
     hub_store::open(&path).unwrap();
+}
+
+#[test]
+fn hub_schema_v5_as_first_released_migrates_to_v6() {
+    use wardens_protocol::complaint::complaint_digest;
+    let dir = tmpdir("schema_v5_to_v6");
+    let path = dir.join("hub.db");
+    let eid = [5u8; 32];
+    {
+        // A version 5 file as 2c111e1 wrote it: a Ready stored with its checked proof.
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V2_TO_V3).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V3_TO_V4).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V4_TO_V5).unwrap();
+        old.pragma_update(None, "user_version", 5).unwrap();
+        old.execute(
+            "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis) VALUES (?1, x'00', x'00', 'closing', 0, ?2)",
+            params![eid.as_slice(), [4u8; 32].as_slice()],
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO readys (election_id, idx, ready, frozen, received_at) VALUES (?1, 2, x'01', 0, 1)",
+            params![eid.as_slice()],
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO complaints (election_id, idx, pkg_digest, proof) VALUES (?1, 2, ?2, x'0a0b')",
+            params![eid.as_slice(), [9u8; 32].as_slice()],
+        )
+        .unwrap();
+    }
+    let conn = hub_store::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+    // The Ready was stored with every proof: complete. The proof keeps its bytes and gets its
+    // digest; the new tables exist.
+    let complete: i64 = conn
+        .query_row("SELECT complete FROM readys WHERE idx = 2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(complete, 1);
+    let (proof, pd): (Vec<u8>, Vec<u8>) = conn
+        .query_row("SELECT proof, proof_digest FROM complaints", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(proof, vec![0x0a, 0x0b]);
+    assert_eq!(pd, complaint_digest(&proof).to_vec());
+    assert_eq!(
+        hub_store::complaint(&conn, &eid, 2, &[9; 32]).unwrap(),
+        Some(proof)
+    );
+    let held: i64 = conn
+        .query_row("SELECT COUNT(*) FROM quarantine", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(held, 0);
+    assert!(conn.execute("DELETE FROM complaints", []).is_err());
+    let deadline: Option<i64> = conn
+        .query_row("SELECT tally_deadline_at FROM elections", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(deadline, None);
+}
+
+#[test]
+fn quarantine_holds_the_latest_package_of_a_voter_within_its_bound() {
+    use hub_store::{Hold, QuarantineIn};
+    use wardens_protocol::wire::PackageStatus;
+    let dir = tmpdir("quarantine");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [7u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    let q = |d: u8, v: u8| QuarantineIn {
+        digest: [d; 32],
+        voter_id: [v; 32],
+        nonce: [d; 32],
+        package: b"pkg",
+        proof: b"proof",
+    };
+    let hold = |c: &mut rusqlite::Connection, d: u8, v: u8, i: u8, max: usize| {
+        hub_store::hold(c, &eid, &q(d, v), i, 1, max).unwrap()
+    };
+    assert_eq!(hold(&mut conn, 1, 1, 2, 3), Hold::Held);
+    assert_eq!(
+        hold(&mut conn, 1, 1, 3, 3),
+        Hold::Held,
+        "a second NACK adds its index"
+    );
+    assert_eq!(
+        hub_store::package_status(&conn, &eid, &[1; 32]).unwrap(),
+        PackageStatus::Quarantined {
+            nacked_by: vec![2, 3]
+        }
+    );
+    // Voter 1's newer package replaces its held one.
+    assert_eq!(hold(&mut conn, 2, 1, 2, 3), Hold::Held);
+    assert_eq!(
+        hub_store::package_status(&conn, &eid, &[1; 32]).unwrap(),
+        PackageStatus::Unknown
+    );
+    assert_eq!(hold(&mut conn, 3, 3, 2, 3), Hold::Held);
+    assert_eq!(hold(&mut conn, 4, 4, 2, 3), Hold::Held);
+    assert_eq!(
+        hold(&mut conn, 5, 5, 2, 3),
+        Hold::Refused,
+        "the quarantine is full"
+    );
+    // Re-admitted packages are not held again; a complaint rejects a held one for good.
+    hub_store::mark_readmitted(&conn, &eid, &[[3; 32]]).unwrap();
+    assert_eq!(hold(&mut conn, 3, 3, 1, 9), Hold::Refused);
+    hub_store::insert_complaint(&conn, &eid, 2, &[4; 32], b"c").unwrap();
+    assert!(hub_store::reject_held(&conn, &eid, &[4; 32], 2).unwrap());
+    assert_eq!(
+        hub_store::package_status(&conn, &eid, &[4; 32]).unwrap(),
+        PackageStatus::Rejected {
+            index: 2,
+            proof: b"c".to_vec()
+        }
+    );
+    assert!(!hub_store::reject_held(&conn, &eid, &[3; 32], 2).unwrap());
+    // A logged package of voter 1 drops its held one.
+    hub_store::drop_superseded(&conn, &eid, &[[1; 32]]).unwrap();
+    let held: Vec<_> = hub_store::held_since(&conn, &eid, i64::MAX, 10)
+        .unwrap()
+        .iter()
+        .map(|h| h.digest[0])
+        .collect();
+    assert_eq!(held, Vec::<u8>::new());
+    assert!(conn.execute("DELETE FROM quarantine", []).is_err());
+    assert!(
+        conn.execute(
+            "UPDATE quarantine SET state = 'held' WHERE state = 'rejected'",
+            []
+        )
+        .is_err()
+    );
 }
 
 #[test]

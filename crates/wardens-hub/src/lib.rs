@@ -123,6 +123,8 @@ pub struct AppInner {
     pub dead: Dead,
     /// The hub-wide budget of open chunked transfers, in KiB (`HubConfig::transfer_budget`).
     pub transfers: Arc<tokio::sync::Semaphore>,
+    /// Complaint proofs checked at once, hub-wide, off the election workers.
+    pub complaint_checks: Arc<tokio::sync::Semaphore>,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
     contexts: Mutex<HashMap<ElectionId, Arc<ElectionCtx>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -256,8 +258,12 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         .clone()
         .unwrap_or_else(|| Arc::new(NoProofValidator));
     let transfers = Arc::new(tokio::sync::Semaphore::new(config.transfer_budget / 1024));
+    let complaint_checks = Arc::new(tokio::sync::Semaphore::new(
+        wardens_protocol::parallel::threads(wardens_protocol::validator::MAX_PROOF_THREADS),
+    ));
     let app = AppState(Arc::new(AppInner {
         transfers,
+        complaint_checks,
         config,
         registry,
         db,

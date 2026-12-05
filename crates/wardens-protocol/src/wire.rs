@@ -5,7 +5,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
+use crate::batch::{CustodyAck, CustodyCertificate, CustodyNack, LogEntryInfo};
 use crate::ceremony::{ElectionKeySet, WardenElectionKey};
 use crate::complaint::{Ready, ReadyProgress};
 use crate::error::DecodeError;
@@ -77,6 +77,8 @@ pub mod routes {
     pub const COMPLAINT: &str = "/v1/elections/{id}/complaints/{index}/{digest}";
     pub const READY: &str = "/v1/elections/{id}/readys/{index}";
     pub const READY_STATUS: &str = "/v1/elections/{id}/readys/{index}/status";
+    pub const PACKAGE: &str = "/v1/elections/{id}/packages/{digest}";
+    pub const EXTEND: &str = "/v1/elections/{id}/extend";
     pub const WARDENS: &str = "/v1/wardens";
     pub const SESSION: &str = "/v1/wardens/session";
 
@@ -124,6 +126,12 @@ pub mod routes {
     }
     pub fn ready_status(id: &ElectionId, index: u8) -> String {
         format!("{}/readys/{index}/status", election(id))
+    }
+    pub fn package(id: &ElectionId, digest: &[u8; 32]) -> String {
+        format!("{}/packages/{}", election(id), hex32(digest))
+    }
+    pub fn extend(id: &ElectionId) -> String {
+        format!("{}/extend", election(id))
     }
 }
 
@@ -279,6 +287,9 @@ pub enum AdmissionError {
     DuplicatePackage,
     /// `(voter_id, nonce)` repeats within the batch or the committed log.
     ReusedNonce,
+    /// Verified elections: a warden could not open the package; it is held in quarantine until
+    /// a complaint rejects it or `quarantine_timeout` re-admits it (`GET /packages/{digest}`).
+    Quarantined,
 }
 
 /// Body of every non-2xx HTTP response.
@@ -412,6 +423,8 @@ pub enum WardenToHub {
     },
     /// Verified elections: complaints still being proved before the Ready can be signed.
     Progress(ReadyProgress),
+    /// Verified elections, instead of `CustodyAck`: packages of the offer that do not open.
+    CustodyNack(CustodyNack),
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -459,6 +472,43 @@ pub struct SubmitBatch {
 pub struct BatchCommittedResponse {
     pub certificate: CustodyCertificate,
     pub log_head: Digest,
+    /// Verified elections: submitted packages a warden could not open, held in quarantine and
+    /// not in this batch (the certificate covers the others, in submission order).
+    pub quarantined: Vec<Digest>,
+}
+
+/// `GET /v1/elections/{id}/packages/{digest}`: what became of a submitted package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PackageStatus {
+    Unknown,
+    Logged {
+        batch_no: u32,
+        position: u32,
+    },
+    /// Held: the listed committee indices could not open it; a complaint or the quarantine
+    /// timeout decides.
+    Quarantined {
+        nacked_by: Vec<u8>,
+    },
+    /// Rejected for good by a valid complaint of warden `index` (checkable with the SDK).
+    Rejected {
+        index: u8,
+        proof: Vec<u8>,
+    },
+}
+
+/// `POST /v1/elections/{id}/extend`: an organizer-signed later `tally_deadline`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtendTallyDeadline {
+    pub election_id: ElectionId,
+    /// Unix seconds; later than the current deadline, at most `max_tally_deadline` after close.
+    pub tally_deadline: u64,
+    pub organizer_sig: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtendResponse {
+    pub tally_deadline: u64,
 }
 
 /// `POST /v1/elections/{id}/close`.

@@ -10,9 +10,10 @@ use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
     CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CreateElection,
-    CreateElectionResponse, ElectionInfo, ExclusionsResponse, FreezeResponse, LogResponse,
-    MAX_BODY_BYTES, MAX_TALLY_PROOF_BYTES, ManifestResponse, ReadyResponse, ResultResponse,
-    SubmitBatch, TallyProofResponse, WardensResponse, decode, encode, routes,
+    CreateElectionResponse, ElectionInfo, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline,
+    FreezeResponse, LogResponse, MAX_BODY_BYTES, MAX_TALLY_PROOF_BYTES, ManifestResponse,
+    PackageStatus, ReadyResponse, ResultResponse, SubmitBatch, TallyProofResponse, WardensResponse,
+    decode, encode, routes,
 };
 
 use crate::error::SdkError;
@@ -183,6 +184,23 @@ impl HubClient {
             .post(&routes::close(&req.election_id), encode(req)?)
             .await?;
         Ok(decode(&b)?)
+    }
+
+    /// `POST /extend`: an organizer-signed later tally deadline.
+    pub async fn extend(&self, req: &ExtendTallyDeadline) -> Result<ExtendResponse, SdkError> {
+        let b = self
+            .post(&routes::extend(&req.election_id), encode(req)?)
+            .await?;
+        Ok(decode(&b)?)
+    }
+
+    /// Verified elections: what became of a submitted package (logged, quarantined, rejected).
+    pub async fn package_status(
+        &self,
+        id: &ElectionId,
+        digest: &Digest,
+    ) -> Result<PackageStatus, SdkError> {
+        Ok(decode(&self.get(&routes::package(id, digest)).await?)?)
     }
 
     pub async fn log(&self, id: &ElectionId) -> Result<LogResponse, SdkError> {

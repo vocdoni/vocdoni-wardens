@@ -211,7 +211,20 @@ impl Sequencer {
         resp: &BatchCommittedResponse,
     ) -> Result<(), SdkError> {
         let c = &resp.certificate;
-        c.verify_with_packages(&keys.params, &self.trusted, packages)
+        // Quarantined packages (verified elections) are left out of the batch, order kept.
+        let digests = package_digests(packages);
+        if resp.quarantined.iter().any(|q| !digests.contains(q)) {
+            return Err(SdkError::InvalidInput(
+                "hub quarantined a package it was not sent",
+            ));
+        }
+        let logged: Vec<Vec<u8>> = packages
+            .iter()
+            .zip(&digests)
+            .filter(|(_, d)| !resp.quarantined.contains(d))
+            .map(|(p, _)| p.clone())
+            .collect();
+        c.verify_with_packages(&keys.params, &self.trusted, &logged)
             .map_err(VerifyError::Custody)?;
         if log_head_next(&c.prev_head, c.batch_no, &c.d_b) != resp.log_head {
             return Err(VerifyError::CertHead.into());
@@ -235,6 +248,7 @@ impl Sequencer {
         let resp = BatchCommittedResponse {
             certificate: entry.cert.clone(),
             log_head: entry.log_head,
+            quarantined: Vec::new(),
         };
         self.check(keys, packages, &resp)?;
         Ok(Some(resp))

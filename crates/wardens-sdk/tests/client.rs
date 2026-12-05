@@ -33,6 +33,7 @@ fn committed(batch: usize) -> BatchCommittedResponse {
     BatchCommittedResponse {
         certificate: entry.cert.clone(),
         log_head: entry.log_head,
+        quarantined: Vec::new(),
     }
 }
 

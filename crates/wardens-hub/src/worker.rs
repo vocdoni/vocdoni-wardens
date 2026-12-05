@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
-use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest, log_head_next};
+use wardens_protocol::batch::{
+    CustodyAck, CustodyCertificate, CustodyNack, batch_digest, log_head_next,
+};
 use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
-use wardens_protocol::complaint::{Ready, ReadyProgress, check_entry};
+use wardens_protocol::complaint::{Ready, ReadyProgress};
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
-use wardens_protocol::package::parse_package;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -17,8 +18,9 @@ use wardens_protocol::tally::{
     final_digests,
 };
 use wardens_protocol::tally_proof::verify_tally_proof;
-use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
-use wardens_protocol::wire::{ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, hex32};
+use wardens_protocol::wire::{
+    AdmissionError, ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, hex32,
+};
 use wardens_protocol::{Digest, ElectionId, WardenId};
 
 use crate::admission::AdmittedBatch;
@@ -41,6 +43,16 @@ pub enum ElectionCmd {
     Ack {
         from: WardenId,
         ack: CustodyAck,
+    },
+    /// Verified elections: a warden's NACK of the batch in flight.
+    Nack {
+        from: WardenId,
+        nack: CustodyNack,
+    },
+    /// Verified elections: an organizer-signed later tally deadline (signature checked).
+    Extend {
+        deadline_ms: i64,
+        reply: oneshot::Sender<Result<i64, ApiError>>,
     },
     Close {
         reply: oneshot::Sender<Result<ElectionState, ApiError>>,
@@ -76,11 +88,13 @@ pub enum ElectionCmd {
         ready: Ready,
         reply: oneshot::Sender<HubToWarden>,
     },
+    /// A complaint already checked off the worker (`sessions::check_complaint`).
     Complaint {
         from: WardenId,
         index: u8,
         digest: Digest,
         proof: Vec<u8>,
+        valid: Result<(), String>,
         reply: oneshot::Sender<HubToWarden>,
     },
     Progress {
@@ -149,6 +163,9 @@ enum BatchEnd {
     Quorum,
     Timeout,
     Failed,
+    /// Verified elections: these packages were NACKed and are now held in quarantine; the rest
+    /// is offered again at once.
+    Held(Vec<Digest>),
 }
 
 fn werr(code: ErrorCode, detail: impl Into<String>) -> HubToWarden {
@@ -156,6 +173,23 @@ fn werr(code: ErrorCode, detail: impl Into<String>) -> HubToWarden {
         code,
         detail: detail.into(),
     }
+}
+
+/// `batch` without the packages of `digests`, positions kept in order.
+fn remove_digests(batch: &mut AdmittedBatch, digests: &[Digest]) {
+    let keep: Vec<bool> = batch.digests.iter().map(|d| !digests.contains(d)).collect();
+    let filter = |v: &mut Vec<_>| {
+        let mut it = keep.iter();
+        v.retain(|_| *it.next().unwrap_or(&true));
+    };
+    filter(&mut batch.packages);
+    filter(&mut batch.proofs);
+    let mut it = keep.iter();
+    batch.digests.retain(|_| *it.next().unwrap_or(&true));
+    let mut it = keep.iter();
+    batch.voter_ids.retain(|_| *it.next().unwrap_or(&true));
+    let mut it = keep.iter();
+    batch.nonces.retain(|_| *it.next().unwrap_or(&true));
 }
 
 fn ms(d: std::time::Duration) -> i64 {
@@ -181,17 +215,24 @@ struct Worker {
     close_ctx: Option<Arc<CloseCtx>>,
     /// Last Ready, complaint or progress from each committee index (ms), for the freeze rule.
     last_heard: BTreeMap<u8, i64>,
+    /// Last message of any kind (progress included) from each index (ms): the reconnect grace.
+    last_seen: BTreeMap<u8, i64>,
     /// Indices whose signed Ready or uploaded complaint failed its check: refused from then on.
     banned: std::collections::BTreeSet<u8>,
     /// When this worker started: after a hub restart every warden counts as heard from then.
     started_at: i64,
+    /// Last `remaining` of each warden's progress and when it last went down (ms).
+    progress: BTreeMap<u8, (u32, i64)>,
+    /// Organizer-extended tally deadline (unix ms).
+    tally_deadline_at: Option<i64>,
+    /// A quarantine timeout may have passed: re-admit from the run loop.
+    readmit_due: bool,
 }
 
 /// What every Ready and complaint of a verified election is checked against.
 struct CloseCtx {
     manifest: FinalManifest,
     finals: std::collections::BTreeSet<Digest>,
-    eks: Vec<Vec<u8>>,
 }
 
 impl Worker {
@@ -233,8 +274,12 @@ impl Worker {
             cmds,
             close_ctx: None,
             last_heard: BTreeMap::new(),
+            last_seen: BTreeMap::new(),
             banned: Default::default(),
             started_at: now_ms(),
+            progress: BTreeMap::new(),
+            tally_deadline_at: e.tally_deadline_at,
+            readmit_due: true,
         }))
     }
 
@@ -254,6 +299,9 @@ impl Worker {
                 },
             };
             if step.is_err() {
+                return;
+            }
+            if self.after_step().await.is_err() {
                 return;
             }
         }
@@ -314,8 +362,12 @@ impl Worker {
                     "batch on the command channel",
                 )));
             }
-            // No batch in flight: a late or stray ack.
-            ElectionCmd::Ack { .. } => {}
+            // No batch in flight: a late or stray ack or NACK.
+            ElectionCmd::Ack { .. } | ElectionCmd::Nack { .. } => {}
+            ElectionCmd::Extend { deadline_ms, reply } => {
+                let r = self.on_extend(deadline_ms).await?;
+                let _ = reply.send(r);
+            }
             ElectionCmd::Close { reply } => self.on_close(reply).await?,
             ElectionCmd::Report {
                 from,
@@ -363,9 +415,10 @@ impl Worker {
                 index,
                 digest,
                 proof,
+                valid,
                 reply,
             } => {
-                let r = self.on_complaint(from, index, digest, proof).await?;
+                let r = self.on_complaint(from, index, digest, proof, valid).await?;
                 let _ = reply.send(r);
             }
             ElectionCmd::Progress {
@@ -457,13 +510,24 @@ impl Worker {
 
     async fn submit(
         &mut self,
-        mut batch: AdmittedBatch,
+        batch: AdmittedBatch,
         reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
     ) -> Step {
         if !self.is_open(now_secs()) {
             let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is not open")));
             return Ok(());
         }
+        self.submit_inner(batch, reply).await
+    }
+
+    /// Offers `batch` until it commits, times out, or is emptied by NACKs: every NACKed
+    /// package that can be held goes to quarantine and the rest is offered again at once, so a
+    /// bad package never delays the honest ones. Re-admitted packages are not held again.
+    async fn submit_inner(
+        &mut self,
+        mut batch: AdmittedBatch,
+        reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
+    ) -> Step {
         let eid = self.eid;
         let digests = batch.digests.clone();
         let voter_nonces: Vec<_> = batch
@@ -472,11 +536,21 @@ impl Worker {
             .copied()
             .zip(batch.nonces.iter().copied())
             .collect();
+        let verified = self.params.verified();
         let pre = self
             .app
             .db
             .read(move |c| {
-                let dups = store::digest_or_nonce_in_log(c, &eid, &digests, &voter_nonces)?;
+                let mut dups = store::digest_or_nonce_in_log(c, &eid, &digests, &voter_nonces)?;
+                // A quarantined package is not submitted again (re-admission is the hub's).
+                if verified {
+                    for (pos, d) in digests.iter().enumerate() {
+                        let p = u32::try_from(pos).unwrap_or(u32::MAX);
+                        if store::in_quarantine(c, &eid, d)? && !dups.iter().any(|(q, _)| *q == p) {
+                            dups.push((p, AdmissionError::DuplicatePackage));
+                        }
+                    }
+                }
                 let head = store::log_len_and_head(c, &eid)?;
                 Ok((dups, head))
             })
@@ -492,13 +566,6 @@ impl Worker {
                 let _ = reply.send(Err(ApiError::from(&e)));
                 return Ok(());
             }
-        };
-        let Ok(k) = u32::try_from(batch.packages.len()) else {
-            let _ = reply.send(Err(api_error(
-                ErrorCode::BatchTooLarge,
-                "too many packages",
-            )));
-            return Ok(());
         };
         #[cfg(feature = "test-hooks")]
         if self.app.config.replay_logged && n > 0 {
@@ -533,81 +600,192 @@ impl Worker {
             *b ^= 1;
             *d = wardens_protocol::package::pkg_digest(p);
         }
-        let d_b = batch_digest(&self.eid, &batch.digests);
-        // The offer owns the packages and proofs while it is encoded; they move back unchanged.
-        let offer = HubToWarden::CustodyOffer {
-            election_id: self.eid,
-            batch_no: n,
-            prev_head,
-            d_b,
-            packages: std::mem::take(&mut batch.packages),
-            proofs: std::mem::take(&mut batch.proofs),
-        };
-        self.push_committee(&offer);
-        if let HubToWarden::CustodyOffer {
-            packages, proofs, ..
-        } = offer
-        {
-            batch.packages = packages;
-            batch.proofs = proofs;
-        }
-        self.inflight = Some(InFlight {
-            batch_no: n,
-            prev_head,
-            d_b,
-            k,
-            batch: Arc::new(batch),
-            acks: BTreeMap::new(),
-            deadline: Instant::now() + self.app.config.timeouts.ack_timeout,
-        });
-        crash_point!(self, AfterCustodyOffer);
+        let mut quarantined = Vec::new();
+        loop {
+            let Ok(k) = u32::try_from(batch.packages.len()) else {
+                let _ = reply.send(Err(api_error(
+                    ErrorCode::BatchTooLarge,
+                    "too many packages",
+                )));
+                return Ok(());
+            };
+            if k == 0 {
+                let errors = (0..u32::try_from(quarantined.len()).unwrap_or(u32::MAX))
+                    .map(|p| (p, AdmissionError::Quarantined))
+                    .collect();
+                let _ = reply.send(Err(batch_rejected(errors)));
+                return Ok(());
+            }
+            let d_b = batch_digest(&self.eid, &batch.digests);
+            // The offer owns the packages and proofs while it is encoded; they move back.
+            let offer = HubToWarden::CustodyOffer {
+                election_id: self.eid,
+                batch_no: n,
+                prev_head,
+                d_b,
+                packages: std::mem::take(&mut batch.packages),
+                proofs: std::mem::take(&mut batch.proofs),
+            };
+            self.push_committee(&offer);
+            if let HubToWarden::CustodyOffer {
+                packages, proofs, ..
+            } = offer
+            {
+                batch.packages = packages;
+                batch.proofs = proofs;
+            }
+            self.inflight = Some(InFlight {
+                batch_no: n,
+                prev_head,
+                d_b,
+                k,
+                batch: Arc::new(batch),
+                acks: BTreeMap::new(),
+                nacked: Default::default(),
+                deadline: Instant::now() + self.app.config.timeouts.ack_timeout,
+            });
+            crash_point!(self, AfterCustodyOffer);
 
-        match self.await_quorum().await? {
-            BatchEnd::Quorum => {
-                if let Some(inf) = self.inflight.take() {
-                    self.commit(inf, reply).await?;
-                } else {
-                    let _ = reply.send(Err(api_error(ErrorCode::Internal, "batch lost")));
+            match self.await_quorum().await? {
+                BatchEnd::Quorum => {
+                    if let Some(inf) = self.inflight.take() {
+                        self.commit(inf, reply, quarantined).await?;
+                    } else {
+                        let _ = reply.send(Err(api_error(ErrorCode::Internal, "batch lost")));
+                    }
+                    return Ok(());
+                }
+                BatchEnd::Held(held) => {
+                    let Some(inf) = self.inflight.take() else {
+                        let _ = reply.send(Err(api_error(ErrorCode::Internal, "batch lost")));
+                        return Ok(());
+                    };
+                    let mut b = Arc::try_unwrap(inf.batch).unwrap_or_else(|a| (*a).clone());
+                    remove_digests(&mut b, &held);
+                    tracing::info!(election = %self.eid_hex(), batch_no = n, held = held.len(), "packages held in quarantine; offering the rest");
+                    quarantined.extend(held);
+                    batch = b;
+                }
+                BatchEnd::Timeout => {
+                    self.inflight = None;
+                    tracing::warn!(election = %self.eid_hex(), batch_no = n, "insufficient custody");
+                    let _ = reply.send(Err(api_error(
+                        ErrorCode::InsufficientCustody,
+                        "fewer than quorum_q custody acks before ack_timeout",
+                    )));
+                    return Ok(());
+                }
+                BatchEnd::Failed => {
+                    self.inflight = None;
+                    let _ =
+                        reply.send(Err(api_error(ErrorCode::Internal, "ack processing failed")));
+                    return Ok(());
                 }
             }
-            BatchEnd::Timeout => {
-                self.inflight = None;
-                tracing::warn!(election = %self.eid_hex(), batch_no = n, "insufficient custody");
-                let _ = reply.send(Err(api_error(
-                    ErrorCode::InsufficientCustody,
-                    "fewer than quorum_q custody acks before ack_timeout",
-                )));
-            }
-            BatchEnd::Failed => {
-                self.inflight = None;
-                let _ = reply.send(Err(api_error(ErrorCode::Internal, "ack processing failed")));
-            }
         }
-        // A close requested (or due) during the batch runs right after it ends (D7.0).
+    }
+
+    /// After every command of the run loop: re-admit held packages whose quarantine timed
+    /// out, and run a pending close once no batch is in flight (verified: after re-admitting
+    /// every held package, so a lying NACK never keeps an honest ballot out).
+    async fn after_step(&mut self) -> Step {
+        if self.state != ElectionState::Ready || self.inflight.is_some() {
+            return Ok(());
+        }
         if self.close_pending {
             self.close_pending = false;
+            if self.params.verified() {
+                self.readmit(i64::MAX).await?;
+            }
             if self.state == ElectionState::Ready {
                 self.do_close().await?;
             }
             for w in self.close_waiters.drain(..) {
                 let _ = w.send(Ok(self.state));
             }
+            return Ok(());
+        }
+        if self.readmit_due && self.params.verified() {
+            self.readmit_due = false;
+            let timeout = ms(self.app.config.timeouts.quarantine_timeout);
+            self.readmit(now_ms().saturating_sub(timeout)).await?;
         }
         Ok(())
     }
 
-    /// Ack loop of the batch in flight. Acks are verified off the executor; `Close` (and a tick
-    /// whose only effect would be the close) set `close_pending`; every other command is
-    /// handled normally.
+    /// Re-admits the packages held since `before` (unix ms) without a valid complaint, a batch
+    /// at a time: their NACKing wardens then simply do not ack, and q others must.
+    async fn readmit(&mut self, before: i64) -> Step {
+        let (eid, max) = (self.eid, self.app.config.max_batch as usize);
+        loop {
+            let held = match self
+                .app
+                .db
+                .write(move |c| {
+                    let held = store::held_since(c, &eid, before, max)?;
+                    let digests: Vec<Digest> = held.iter().map(|h| h.digest).collect();
+                    store::mark_readmitted(c, &eid, &digests)?;
+                    Ok(held)
+                })
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => return self.db_failed("load held packages", &e),
+            };
+            if held.is_empty() {
+                return Ok(());
+            }
+            tracing::info!(election = %self.eid_hex(), count = held.len(), "re-admitting quarantined packages without a valid complaint");
+            let batch = AdmittedBatch {
+                digests: held.iter().map(|h| h.digest).collect(),
+                voter_ids: held.iter().map(|h| h.voter_id).collect(),
+                nonces: held.iter().map(|h| h.nonce).collect(),
+                proofs: held.iter().map(|h| h.proof.clone()).collect(),
+                packages: held.into_iter().map(|h| h.package).collect(),
+            };
+            let (tx, rx) = oneshot::channel();
+            self.submit_inner(batch, tx).await?;
+            if let Ok(Err(e)) = rx.await {
+                tracing::warn!(election = %self.eid_hex(), code = ?e.code, detail = %e.detail, "re-admission batch not logged");
+                return Ok(());
+            }
+        }
+    }
+
+    /// Ack loop of the batch in flight; acks and NACKs are verified off the executor, `Close`
+    /// and a closing tick set `close_pending`. After the quorum, connected members that have not
+    /// answered get `nack_grace` to NACK a package before the batch commits.
     async fn await_quorum(&mut self) -> Result<BatchEnd, Stop> {
+        let mut quorum_at: Option<Instant> = None;
         loop {
             let Some(deadline) = self.inflight.as_ref().map(|i| i.deadline) else {
                 return Ok(BatchEnd::Failed);
             };
+            if let Some(q) = quorum_at {
+                let all = self.inflight.as_ref().is_some_and(|inf| {
+                    self.params.committee.iter().enumerate().all(|(pos, m)| {
+                        let i = u8::try_from(pos + 1).unwrap_or(0);
+                        inf.acks.contains_key(&i)
+                            || inf.nacked.contains(&i)
+                            || !self.app.sessions.is_connected(m)
+                    })
+                });
+                if all || Instant::now() >= q + self.app.config.timeouts.nack_grace {
+                    return Ok(BatchEnd::Quorum);
+                }
+            }
+            let wake = match quorum_at {
+                Some(q) => (q + self.app.config.timeouts.nack_grace).min(deadline),
+                None => deadline,
+            };
             tokio::select! {
                 biased;
                 _ = self.app.dead.wait() => return Err(Stop),
-                _ = tokio::time::sleep_until(deadline) => return Ok(BatchEnd::Timeout),
+                _ = tokio::time::sleep_until(wake) => {
+                    if quorum_at.is_none() {
+                        return Ok(BatchEnd::Timeout);
+                    }
+                }
                 cmd = self.cmds.recv() => match cmd {
                     None => return Err(Stop),
                     Some(ElectionCmd::Ack { from, ack }) => {
@@ -623,11 +801,16 @@ impl Worker {
                         match r {
                             Ok((inf, outcome)) => {
                                 self.inflight = Some(inf);
-                                if outcome == AckOutcome::QuorumReached {
-                                    return Ok(BatchEnd::Quorum);
+                                if outcome == AckOutcome::QuorumReached && quorum_at.is_none() {
+                                    quorum_at = Some(Instant::now());
                                 }
                             }
                             Err(_) => return Ok(BatchEnd::Failed),
+                        }
+                    }
+                    Some(ElectionCmd::Nack { from, nack }) => {
+                        if let Some(held) = self.on_nack(from, nack).await? {
+                            return Ok(BatchEnd::Held(held));
                         }
                     }
                     Some(ElectionCmd::Close { reply }) => {
@@ -649,10 +832,86 @@ impl Worker {
         }
     }
 
+    /// A NACK of the batch in flight: checked, then each listed package of the batch is held
+    /// in quarantine unless it was re-admitted before or the quarantine is full. Returns the
+    /// held digests, or `None` (nothing held: wait on for acks).
+    async fn on_nack(
+        &mut self,
+        from: WardenId,
+        nack: CustodyNack,
+    ) -> Result<Option<Vec<Digest>>, Stop> {
+        let Some(inf) = self.inflight.as_ref() else {
+            return Ok(None);
+        };
+        // A NACK of an earlier offer of this batch still holds its packages that remain.
+        if !self.params.verified()
+            || self.params.member(nack.index) != Some(&from)
+            || (nack.batch_no, nack.prev_head) != (inf.batch_no, inf.prev_head)
+        {
+            return Ok(None);
+        }
+        let current = nack.d_b == inf.d_b;
+        let (params, app) = (self.params.clone(), self.app.clone());
+        let checked = tokio::task::spawn_blocking(move || {
+            nack.verify(&params, &app.registry.trusted).map(|()| nack)
+        })
+        .await;
+        let Ok(Ok(nack)) = checked else {
+            tracing::warn!(election = %self.eid_hex(), "invalid custody NACK ignored");
+            return Ok(None);
+        };
+        let batch = inf.batch.clone();
+        if current && let Some(inf) = self.inflight.as_mut() {
+            inf.nacked.insert(nack.index);
+        }
+        let (eid, index, now) = (self.eid, nack.index, now_ms());
+        let max = self.app.config.max_quarantine;
+        let r = self
+            .app
+            .db
+            .write(move |c| {
+                let mut held = Vec::new();
+                for d in &nack.bad {
+                    let Some(pos) = batch.digests.iter().position(|x| x == d) else {
+                        continue;
+                    };
+                    let (Some(package), Some(proof), Some(voter_id), Some(nonce)) = (
+                        batch.packages.get(pos),
+                        batch.proofs.get(pos),
+                        batch.voter_ids.get(pos),
+                        batch.nonces.get(pos),
+                    ) else {
+                        continue;
+                    };
+                    let q = store::QuarantineIn {
+                        digest: *d,
+                        voter_id: *voter_id,
+                        nonce: *nonce,
+                        package,
+                        proof,
+                    };
+                    if store::hold(c, &eid, &q, index, now, max)? == store::Hold::Held {
+                        held.push(*d);
+                    }
+                }
+                Ok(held)
+            })
+            .await;
+        match r {
+            Ok(held) if held.is_empty() => Ok(None),
+            Ok(held) => Ok(Some(held)),
+            Err(e) => {
+                self.db_failed("hold NACKed packages", &e)?;
+                Ok(None)
+            }
+        }
+    }
+
     async fn commit(
         &mut self,
         inf: InFlight,
         reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
+        quarantined: Vec<Digest>,
     ) -> Step {
         let cert = CustodyCertificate {
             election_id: self.eid,
@@ -669,7 +928,11 @@ impl Worker {
         let r = self
             .app
             .db
-            .write(move |c| store::commit_batch(c, &eid, &inf, &c2, &log_head, now))
+            .write(move |c| {
+                store::commit_batch(c, &eid, &inf, &c2, &log_head, now)?;
+                // A voter's logged package supersedes its older held one.
+                store::drop_superseded(c, &eid, &inf.batch.voter_ids)
+            })
             .await;
         match r {
             Ok(()) => {
@@ -677,6 +940,7 @@ impl Worker {
                 let _ = reply.send(Ok(BatchCommittedResponse {
                     certificate: cert,
                     log_head,
+                    quarantined,
                 }));
                 self.push_committee(&HubToWarden::BatchCommitted {
                     election_id: self.eid,
@@ -700,14 +964,10 @@ impl Worker {
 
     async fn on_close(&mut self, reply: oneshot::Sender<Result<ElectionState, ApiError>>) -> Step {
         match self.state {
+            // Run by `after_step`, once nothing is in flight.
             ElectionState::Ready if now_secs() >= self.params.start => {
-                self.do_close().await?;
-                let r = if self.state == ElectionState::Ready {
-                    Err(api_error(ErrorCode::Internal, "close failed"))
-                } else {
-                    Ok(self.state)
-                };
-                let _ = reply.send(r);
+                self.close_pending = true;
+                self.close_waiters.push(reply);
             }
             ElectionState::Ready | ElectionState::KeyCeremony => {
                 let _ = reply.send(Err(api_error(
@@ -811,7 +1071,20 @@ impl Worker {
     /// Checks shared by Ready, complaint and progress: state, signer position, verified mode,
     /// not refused earlier. Records the sender as heard from.
     fn ready_precheck(&mut self, from: &WardenId, index: u8) -> Option<HubToWarden> {
-        if !matches!(self.state, ElectionState::Closing | ElectionState::Tallying) {
+        self.precheck(from, index, false, true)
+    }
+
+    /// `voting`: also accepted while voting (complaints); `heard`: counts as a sign of life.
+    fn precheck(
+        &mut self,
+        from: &WardenId,
+        index: u8,
+        voting: bool,
+        heard: bool,
+    ) -> Option<HubToWarden> {
+        let open = matches!(self.state, ElectionState::Closing | ElectionState::Tallying)
+            || (voting && self.state == ElectionState::Ready);
+        if !open {
             return Some(werr(
                 ErrorCode::InvalidState,
                 format!("election is {:?}", self.state),
@@ -832,7 +1105,11 @@ impl Worker {
                 "an earlier Ready or complaint of this warden failed its check",
             ));
         }
-        self.last_heard.insert(index, now_ms());
+        let now = now_ms();
+        self.last_seen.insert(index, now);
+        if heard {
+            self.last_heard.insert(index, now);
+        }
         None
     }
 
@@ -850,12 +1127,7 @@ impl Worker {
                     return Ok(None);
                 };
                 let finals = final_digests(&store::logged_packages(c, &eid)?);
-                let eks = store::keys(c, &eid)?.into_iter().map(|k| k.ek).collect();
-                Ok(Some(CloseCtx {
-                    manifest,
-                    finals,
-                    eks,
-                }))
+                Ok(Some(CloseCtx { manifest, finals }))
             })
             .await;
         match r {
@@ -935,111 +1207,121 @@ impl Worker {
         Ok(HubToWarden::Ok)
     }
 
-    /// One complaint proof, uploaded on its own: against a final package of the manifest log,
-    /// checked once and stored; a complaint that fails its check refuses that warden from then
-    /// on. Completes a stored Ready of that warden when it was the last one missing.
+    /// A complaint uploaded at any time from voting on, checked off the worker
+    /// (`sessions::check_complaint`): stored once, it rejects a held package for good and may
+    /// complete a stored Ready. One that failed its check refuses its warden from then on.
     async fn on_complaint(
         &mut self,
         from: WardenId,
         index: u8,
         digest: Digest,
         proof: Vec<u8>,
+        valid: Result<(), String>,
     ) -> Result<HubToWarden, Stop> {
-        if let Some(e) = self.ready_precheck(&from, index) {
+        if let Some(e) = self.precheck(&from, index, true, true) {
             return Ok(e);
         }
-        if proof.len() > MAX_COMPLAINT_PROOF_BYTES {
-            return Ok(werr(ErrorCode::BadRequest, "complaint proof over the cap"));
-        }
-        let Some(cx) = self.close_ctx().await? else {
-            return Ok(werr(ErrorCode::InvalidState, "no manifest stored"));
-        };
-        if !cx.finals.contains(&digest) {
+        if let Err(why) = valid {
+            self.banned.insert(index);
+            tracing::warn!(election = %self.eid_hex(), index, %why, "complaint refused; warden refused from now on");
             return Ok(werr(
                 ErrorCode::BadRequest,
-                "not a final package of the log",
+                format!("complaint refused: {why}"),
             ));
         }
         let eid = self.eid;
-        let pre = self
-            .app
-            .db
-            .read(move |c| {
-                let have = store::has_complaint(c, &eid, index, &digest)?;
-                let frozen = store::stored_ready(c, &eid, index)?.is_some_and(|(_, _, f)| f);
-                let bytes = if have || frozen {
-                    None
-                } else {
-                    store::package_by_digest(c, &eid, &digest)?
-                };
-                Ok((have, frozen, bytes))
-            })
-            .await;
-        let bytes = match pre {
-            Ok((true, _, _)) => return Ok(HubToWarden::Ok),
-            Ok((_, true, _)) => return Ok(werr(ErrorCode::InvalidState, "Ready already frozen")),
-            Ok((_, _, Some(b))) => b,
-            Ok((_, _, None)) => return Ok(werr(ErrorCode::Internal, "final package not stored")),
-            Err(e) => {
-                self.db_failed("load complaint inputs", &e)?;
-                return Ok(werr(ErrorCode::Internal, e.to_string()));
-            }
-        };
-        let Some(ek) = usize::from(index)
-            .checked_sub(1)
-            .and_then(|i| cx.eks.get(i))
-            .cloned()
-        else {
-            return Ok(werr(ErrorCode::Internal, "no key stored for this index"));
-        };
-        let (params, app) = (self.params.clone(), self.app.clone());
-        let checked = tokio::task::spawn_blocking(move || {
-            let pkg = parse_package(&params, &bytes).map_err(|e| e.to_string())?;
-            let entry = wardens_protocol::complaint::ReadyEntry {
-                digest,
-                proof_digest: wardens_protocol::complaint::complaint_digest(&proof),
-            };
-            let verifier = app.config.complaint_verifier.as_deref();
-            check_entry(&params, index, &entry, &ek, &pkg, &proof, verifier)
-                .map(|()| proof)
-                .map_err(|e| e.to_string())
-        })
-        .await;
-        let proof = match checked {
-            Ok(Ok(p)) => p,
-            Ok(Err(why)) => {
-                self.banned.insert(index);
-                tracing::warn!(election = %self.eid_hex(), index, %why, "complaint refused; warden refused from now on");
-                return Ok(werr(
-                    ErrorCode::BadRequest,
-                    format!("complaint refused: {why}"),
-                ));
-            }
-            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
-        };
         let r = self
             .app
             .db
             .write(move |c| {
+                if store::stored_ready(c, &eid, index)?.is_some_and(|(_, _, f)| f) {
+                    return Ok(None);
+                }
                 store::insert_complaint(c, &eid, index, &digest, &proof)?;
-                store::complete_if_ready(c, &eid, index)
+                if store::reject_held(c, &eid, &digest, index)? {
+                    tracing::info!(election = %hex32(&eid), index, "quarantined package rejected by a valid complaint");
+                }
+                Ok(Some(store::complete_if_ready(c, &eid, index)?))
             })
             .await;
         match r {
-            Ok(Some((_, true))) => self.maybe_freeze_verified().await?,
-            Ok(_) => {}
+            Ok(None) => Ok(werr(ErrorCode::InvalidState, "Ready already frozen")),
+            Ok(Some(Some((_, true)))) => {
+                self.maybe_freeze_verified().await?;
+                Ok(HubToWarden::Ok)
+            }
+            Ok(Some(_)) => Ok(HubToWarden::Ok),
             Err(e) => {
                 self.db_failed("store complaint", &e)?;
-                return Ok(werr(ErrorCode::Internal, e.to_string()));
+                Ok(werr(ErrorCode::Internal, e.to_string()))
             }
         }
-        Ok(HubToWarden::Ok)
+    }
+
+    /// An organizer-signed later tally deadline (signature checked by the API): after the
+    /// close, before the current deadline, later than it, at most `max_tally_deadline` after the
+    /// close.
+    async fn on_extend(&mut self, deadline_ms: i64) -> Result<Result<i64, ApiError>, Stop> {
+        let Some(closing_at) = self.closing_at else {
+            return Ok(Err(api_error(
+                ErrorCode::InvalidState,
+                "election is not closed",
+            )));
+        };
+        if !matches!(self.state, ElectionState::Closing | ElectionState::Tallying) {
+            return Ok(Err(api_error(
+                ErrorCode::InvalidState,
+                format!("election is {:?}", self.state),
+            )));
+        }
+        let t = self.app.config.timeouts;
+        let current = self.tally_deadline(closing_at);
+        let cap = closing_at.saturating_add(ms(t.max_tally_deadline));
+        if now_ms() >= current || deadline_ms <= current || deadline_ms > cap {
+            return Ok(Err(api_error(
+                ErrorCode::BadRequest,
+                "the new deadline must be later than the current one, set before it, within max_tally_deadline of the close",
+            )));
+        }
+        let eid = self.eid;
+        match self
+            .app
+            .db
+            .write(move |c| store::set_tally_deadline(c, &eid, deadline_ms))
+            .await
+        {
+            Ok(()) => {
+                self.tally_deadline_at = Some(deadline_ms);
+                tracing::info!(election = %self.eid_hex(), deadline_ms, "tally deadline extended");
+                Ok(Ok(deadline_ms))
+            }
+            Err(e) => {
+                self.db_failed("extend tally deadline", &e)?;
+                Ok(Err(api_error(ErrorCode::Internal, e.to_string())))
+            }
+        }
+    }
+
+    /// The tally deadline (unix ms): extended by the organizer, or `tally_deadline` after close.
+    fn tally_deadline(&self, closing_at: i64) -> i64 {
+        self.tally_deadline_at.unwrap_or_else(|| {
+            closing_at.saturating_add(ms(self.app.config.timeouts.tally_deadline))
+        })
     }
 
     /// A warden still proving: keeps the freeze waiting for it, up to `ready_deadline`.
     async fn on_progress(&mut self, from: WardenId, p: ReadyProgress) -> HubToWarden {
-        if let Some(e) = self.ready_precheck(&from, p.index) {
+        if let Some(e) = self.precheck(&from, p.index, false, false) {
             return e;
+        }
+        // Progress counts only while `remaining` goes down (README "Freeze certificate").
+        let now = now_ms();
+        let down = self
+            .progress
+            .get(&p.index)
+            .is_none_or(|(prev, _)| p.remaining < *prev);
+        if down {
+            self.progress.insert(p.index, (p.remaining, now));
         }
         tracing::debug!(election = %self.eid_hex(), index = p.index, remaining = p.remaining, "proving progress");
         HubToWarden::Ok
@@ -1072,8 +1354,8 @@ impl Worker {
         } else if now >= closing_at.saturating_add(ms(t.ready_deadline)) {
             true
         } else {
-            // Waiting only for members that are connected and spoke within report_timeout.
-            let silent_after = ms(t.report_timeout);
+            // Waiting only for members alive: connected (or within reconnect_grace) and either
+            // heard within report_timeout or with progress going down within progress_stall.
             (1..=self.params.nu)
                 .filter(|i| !complete.contains(i))
                 .all(|i| {
@@ -1086,9 +1368,14 @@ impl Worker {
                         .get(&i)
                         .copied()
                         .unwrap_or(closing_at.max(self.started_at));
-                    !connected
-                        || self.banned.contains(&i)
-                        || now >= heard.saturating_add(silent_after)
+                    let seen = self.last_seen.get(&i).copied().unwrap_or(heard).max(heard);
+                    let down = !connected && now >= seen.saturating_add(ms(t.reconnect_grace));
+                    let progressing = self
+                        .progress
+                        .get(&i)
+                        .is_some_and(|(_, at)| now < at.saturating_add(ms(t.progress_stall)));
+                    let silent = now >= heard.saturating_add(ms(t.report_timeout)) && !progressing;
+                    down || silent || self.banned.contains(&i)
                 })
         };
         if freeze {
@@ -1567,7 +1854,7 @@ impl Worker {
                     return self.fail(FailReason::CeremonyTimeout).await;
                 }
             }
-            ElectionState::Ready if now_s >= self.params.end => self.do_close().await?,
+            ElectionState::Ready if now_s >= self.params.end => self.close_pending = true,
             _ => {}
         }
         let closing_at = self.closing_at.unwrap_or(now);
@@ -1588,8 +1875,11 @@ impl Worker {
                 Err(e) => self.db_failed("report count", &e)?,
             }
         }
+        if self.state == ElectionState::Ready {
+            self.readmit_due = true;
+        }
         if matches!(self.state, ElectionState::Closing | ElectionState::Tallying)
-            && now >= closing_at.saturating_add(ms(t.tally_deadline))
+            && now >= self.tally_deadline(closing_at)
         {
             return self.fail(FailReason::TallyTimeout).await;
         }

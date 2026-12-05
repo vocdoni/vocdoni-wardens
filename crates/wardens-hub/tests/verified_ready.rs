@@ -1,7 +1,8 @@
 //! The verified Ready phase at the hub, over real sessions: an identical Ready re-sent is
-//! answered at once, another Ready of the same warden is refused, a warden reporting proving
-//! progress keeps the freeze waiting until `ready_deadline`, the freeze holds every complete
-//! Ready, and a late Ready is stored without changing it.
+//! answered at once, another Ready of the same warden is refused, a warden whose progress goes
+//! down keeps the freeze waiting until `ready_deadline` (stalled progress counts as silence), a
+//! disconnected warden gets `reconnect_grace`, the freeze holds every complete Ready, a late
+//! Ready is stored without changing it, and the organizer can extend the tally deadline.
 mod common;
 
 use std::sync::Arc;
@@ -94,16 +95,18 @@ async fn the_hub_waits_for_progress_up_to_ready_deadline_and_keeps_late_readys()
     };
     let send = |w: usize, msg: WardenToHub| c.wardens[w].send_initiated(msg);
 
-    // Warden 4 reports progress from the close on, and never stops.
-    let progress = WardenToHub::Progress(ReadyProgress {
-        election_id: eid,
-        index: 4,
-        manifest_head: m.manifest_head,
-        remaining: 3,
-    });
+    // Warden 4 reports progress from the close on, its count going down, and never ends.
+    let progress = |remaining: u32| {
+        WardenToHub::Progress(ReadyProgress {
+            election_id: eid,
+            index: 4,
+            manifest_head: m.manifest_head,
+            remaining,
+        })
+    };
     let pump = async {
-        loop {
-            ok(send(3, progress.clone()).await);
+        for remaining in (1..10_000u32).rev() {
+            ok(send(3, progress(remaining)).await);
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
@@ -148,5 +151,193 @@ async fn the_hub_waits_for_progress_up_to_ready_deadline_and_keeps_late_readys()
     assert_eq!(f.summary.unwrap().ready_indices, vec![1, 2, 3]);
     let (status, _) = c.http.get(&routes::ready(&eid, 9)).await;
     assert_eq!(status, 404);
+    c.kill().await;
+}
+
+/// A verified election of 4 fake wardens (quorum 3), closed; returns the manifest.
+async fn closed(
+    name: &str,
+    tweak: impl FnOnce(&mut wardens_hub::HubConfig),
+) -> (Cluster, Org, FinalManifest) {
+    let c = Cluster::start(name, 4, |cfg| {
+        cfg.validator = Some(Arc::new(NoProofValidator));
+        cfg.tally_verifier = Some(Arc::new(RefuseAll));
+        cfg.complaint_verifier = Some(Arc::new(RefuseAll));
+        tweak(cfg);
+    })
+    .await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.report = false);
+    }
+    let mut org = Org::new(6, &ElectionSpec::new(4, 2, 2, 1, 2));
+    org.params.flags |= FLAG_VERIFIED;
+    c.ready(&mut org).await;
+    let eid = org.eid();
+    let _: wardens_protocol::wire::CloseResponse =
+        c.http.post_ok(&routes::close(&eid), &org.close()).await;
+    let m: FinalManifest = c
+        .http
+        .get_ok::<ManifestResponse>(&routes::manifest(&eid))
+        .await
+        .manifest;
+    (c, org, m)
+}
+
+async fn readys_of_three(c: &Cluster, m: &FinalManifest) {
+    for w in 0..3 {
+        let index = u8::try_from(w + 1).unwrap();
+        let r = Ready::create(m, index, vec![], c.wardens[w].sk(), &mut os_rng()).unwrap();
+        ok(c.wardens[w].send_initiated(WardenToHub::Ready(r)).await);
+    }
+}
+
+async fn frozen_after(c: &Cluster, eid: &wardens_protocol::ElectionId, since: Instant) -> Duration {
+    loop {
+        if c.http.info(eid).await.state == ElectionState::Tallying {
+            return since.elapsed();
+        }
+        assert!(since.elapsed() < Duration::from_secs(20), "never frozen");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_progress_counts_as_silence() {
+    // report_timeout 1 s, progress_stall 2 s, ready_deadline 20 s: a warden repeating the same
+    // count is waited for no longer than progress_stall after its last decrease.
+    let (c, org, m) = closed("verified-stall", |cfg| {
+        cfg.timeouts.report_timeout = Duration::from_secs(1);
+        cfg.timeouts.progress_stall = Duration::from_secs(2);
+        cfg.timeouts.ready_deadline = Duration::from_secs(20);
+    })
+    .await;
+    let eid = org.eid();
+    let stuck = WardenToHub::Progress(ReadyProgress {
+        election_id: eid,
+        index: 4,
+        manifest_head: m.manifest_head,
+        remaining: 5,
+    });
+    // Warden 4 repeats the same count from the close on, while the others send their Ready.
+    let start = Instant::now();
+    let pump = async {
+        loop {
+            ok(c.wardens[3].send_initiated(stuck.clone()).await);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let main = async {
+        readys_of_three(&c, &m).await;
+        frozen_after(&c, &eid, start).await
+    };
+    let at = tokio::select! {
+        _ = pump => unreachable!(),
+        at = main => at,
+    };
+    assert!(
+        at < Duration::from_secs(8),
+        "frozen after {at:?}, waited for a stalled warden"
+    );
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disconnected_warden_gets_the_reconnect_grace() {
+    // report_timeout 1 s, progress_stall 10 s, reconnect_grace 4 s: warden 4 drops its session
+    // right after a progress message; the hub waits the grace, not the stall, before it treats
+    // it as down.
+    let (mut c, org, m) = closed("verified-grace", |cfg| {
+        cfg.timeouts.report_timeout = Duration::from_secs(1);
+        cfg.timeouts.reconnect_grace = Duration::from_secs(4);
+        cfg.timeouts.progress_stall = Duration::from_secs(10);
+    })
+    .await;
+    let eid = org.eid();
+    let p = WardenToHub::Progress(ReadyProgress {
+        election_id: eid,
+        index: 4,
+        manifest_head: m.manifest_head,
+        remaining: 1,
+    });
+    ok(c.wardens[3].send_initiated(p).await);
+    readys_of_three(&c, &m).await;
+    let p = WardenToHub::Progress(ReadyProgress {
+        election_id: eid,
+        index: 4,
+        manifest_head: m.manifest_head,
+        remaining: 0,
+    });
+    ok(c.wardens[3].send_initiated(p).await);
+    let gone = Instant::now();
+    c.wardens[3].disconnect();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        c.http.info(&eid).await.state,
+        ElectionState::Closing,
+        "within the reconnect grace"
+    );
+    let at = frozen_after(&c, &eid, gone).await;
+    assert!(
+        at >= Duration::from_millis(3500) && at < Duration::from_secs(9),
+        "frozen after {at:?}"
+    );
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_organizer_extends_the_tally_deadline_before_it_passes() {
+    use wardens_protocol::params::sign_extend;
+    use wardens_protocol::wire::{ExtendResponse, ExtendTallyDeadline};
+    let (c, mut org, _) = closed("verified-extend", |cfg| {
+        cfg.timeouts.tally_deadline = Duration::from_secs(4);
+        cfg.timeouts.max_tally_deadline = Duration::from_secs(60);
+    })
+    .await;
+    let eid = org.eid();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let extend = |org: &mut Org, at: u64| ExtendTallyDeadline {
+        election_id: eid,
+        tally_deadline: at,
+        organizer_sig: sign_extend(&eid, at, &org.sk, &mut org.rng).unwrap(),
+    };
+    let target = now() + 12;
+    let r: ExtendResponse = c
+        .http
+        .post_ok(&routes::extend(&eid), &extend(&mut org, target))
+        .await;
+    assert_eq!(r.tally_deadline, target);
+    // Not later than the current one, past the cap, or signed by someone else: refused.
+    let (status, _) = c
+        .http
+        .post_err(&routes::extend(&eid), &extend(&mut org, target - 1))
+        .await;
+    assert_eq!(status, 400);
+    let (status, _) = c
+        .http
+        .post_err(&routes::extend(&eid), &extend(&mut org, now() + 3600))
+        .await;
+    assert_eq!(status, 400);
+    let mut forged = extend(&mut org, target + 5);
+    forged.tally_deadline += 1;
+    let (status, _) = c.http.post_err(&routes::extend(&eid), &forged).await;
+    assert_eq!(status, 400);
+    // Past the original 4 s deadline the election is still open, then fails at the new one.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let s = c.http.info(&eid).await.state;
+    assert!(!s.is_terminal(), "{s:?}");
+    let s = c
+        .http
+        .wait_state(&eid, Duration::from_secs(20), |s| s.is_terminal())
+        .await
+        .state;
+    assert_eq!(
+        s,
+        ElectionState::Failed(wardens_protocol::state::FailReason::TallyTimeout)
+    );
     c.kill().await;
 }

@@ -51,6 +51,22 @@ pub struct HubTimeouts {
     /// A chunked message whose next chunk does not arrive within this is dropped with its
     /// session.
     pub transfer_idle: Duration,
+    /// A chunked message not complete within this from its first chunk is dropped too.
+    pub transfer_deadline: Duration,
+    /// Verified elections: a package held in quarantine without a valid complaint for this
+    /// long is offered again (README "Admission-time complaints").
+    pub quarantine_timeout: Duration,
+    /// Verified elections: after a custody quorum, connected members that have not answered get
+    /// this long to NACK a package before the batch commits.
+    pub nack_grace: Duration,
+    /// Verified close: a disconnected warden counts as down only this long after it was last
+    /// heard.
+    pub reconnect_grace: Duration,
+    /// Verified close: progress keeps a warden waited for only if `remaining` went down within
+    /// this.
+    pub progress_stall: Duration,
+    /// The latest tally deadline an organizer extension may set, from the close.
+    pub max_tally_deadline: Duration,
 }
 
 impl Default for HubTimeouts {
@@ -65,6 +81,12 @@ impl Default for HubTimeouts {
             tick: Duration::from_secs(1),
             auth_timeout: Duration::from_secs(10),
             transfer_idle: Duration::from_secs(60),
+            transfer_deadline: Duration::from_secs(900),
+            quarantine_timeout: Duration::from_secs(120),
+            nack_grace: Duration::from_secs(2),
+            reconnect_grace: Duration::from_secs(30),
+            progress_stall: Duration::from_secs(60),
+            max_tally_deadline: Duration::from_secs(24 * 3600),
         }
     }
 }
@@ -89,6 +111,9 @@ pub struct HubConfig {
     /// Bytes all sessions together may hold in open chunked transfers (default 1 GiB); a
     /// transfer that does not fit closes its session.
     pub transfer_budget: usize,
+    /// Verified elections: packages held in quarantine at once per election (default 10,000);
+    /// beyond it a NACK holds nothing and the batch needs q acks of the other wardens.
+    pub max_quarantine: usize,
     /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
     pub validator: Option<Arc<dyn BallotValidator>>,
     /// Checks the tally proof of every partial of a verified election; without one, verified
@@ -130,6 +155,7 @@ impl fmt::Debug for HubConfig {
             .field("max_batch_waiters", &self.max_batch_waiters)
             .field("timeouts", &self.timeouts)
             .field("transfer_budget", &self.transfer_budget)
+            .field("max_quarantine", &self.max_quarantine)
             .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
             .field(
                 "tally_verifier",
@@ -168,6 +194,7 @@ impl HubConfig {
             max_batch_waiters: DEFAULT_MAX_QUEUED_BATCHES,
             timeouts: HubTimeouts::default(),
             transfer_budget: DEFAULT_TRANSFER_BUDGET,
+            max_quarantine: 10_000,
             validator: None,
             tally_verifier: None,
             complaint_verifier: None,

@@ -207,29 +207,28 @@ CREATE TRIGGER IF NOT EXISTS rejected_partials_no_delete BEFORE DELETE ON reject
 BEGIN SELECT RAISE(ABORT, 'rejected_partials are written once'); END;
 "#;
 
-/// Version 4 to 5: the Ready messages of verified elections and their complaint proofs, one row
-/// per proof so that each is uploaded and served on its own; a proof may arrive before its Ready.
+/// Version 4 to 5: the Ready messages of verified elections and their complaint proofs, as
+/// first released (a Ready stored only with every proof); version 6 reworks both.
 pub const MIGRATE_V4_TO_V5: &str = r#"
 CREATE TABLE IF NOT EXISTS readys (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
     idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
-    ready       BLOB NOT NULL,                    -- postcard Ready, signature and list checked
-    complete    INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1)), -- 1 = every complaint in
-    frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)),   -- 1 = part of the freeze
+    ready       BLOB NOT NULL,                    -- postcard Ready, checked with its complaints
+    frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)), -- 1 = part of the freeze
     received_at INTEGER NOT NULL,
     PRIMARY KEY (election_id, idx)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS complaints (
-    election_id  BLOB NOT NULL REFERENCES elections(election_id),
-    idx          INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
-    pkg_digest   BLOB NOT NULL,
-    proof_digest BLOB NOT NULL,                   -- H("complaint-proof", proof)
-    proof        BLOB NOT NULL,                   -- checked against the logged package
-    PRIMARY KEY (election_id, idx, pkg_digest)
+    election_id BLOB NOT NULL,
+    idx         INTEGER NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    proof       BLOB NOT NULL,
+    PRIMARY KEY (election_id, idx, pkg_digest),
+    FOREIGN KEY (election_id, idx) REFERENCES readys(election_id, idx)
 ) STRICT;
 CREATE TRIGGER IF NOT EXISTS readys_set_once BEFORE UPDATE ON readys
 WHEN NEW.ready IS NOT OLD.ready OR NEW.election_id IS NOT OLD.election_id
-    OR NEW.idx IS NOT OLD.idx OR NEW.frozen < OLD.frozen OR NEW.complete < OLD.complete
+    OR NEW.idx IS NOT OLD.idx OR NEW.frozen < OLD.frozen
 BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
 CREATE TRIGGER IF NOT EXISTS readys_no_delete BEFORE DELETE ON readys
 BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
@@ -237,10 +236,91 @@ CREATE TRIGGER IF NOT EXISTS complaints_immutable BEFORE UPDATE ON complaints
 BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
 CREATE TRIGGER IF NOT EXISTS complaints_no_delete BEFORE DELETE ON complaints
 BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
-CREATE TRIGGER IF NOT EXISTS complaints_closed_by_freeze BEFORE INSERT ON complaints
+"#;
+
+/// Version 5 to 6, before the complaint rows are copied: Ready completeness, the per-proof
+/// complaint table (a proof may arrive before its Ready, during voting), the quarantine of
+/// packages a warden could not open at custody, and an organizer-extended tally deadline.
+const MIGRATE_V5_TO_V6_PRE: &str = r#"
+ALTER TABLE readys ADD COLUMN complete INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1));
+-- Version 5 stored a Ready only together with every proof, already checked.
+UPDATE readys SET complete = 1;
+DROP TRIGGER readys_set_once;
+CREATE TRIGGER readys_set_once BEFORE UPDATE ON readys
+WHEN NEW.ready IS NOT OLD.ready OR NEW.election_id IS NOT OLD.election_id
+    OR NEW.idx IS NOT OLD.idx OR NEW.frozen < OLD.frozen OR NEW.complete < OLD.complete
+BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
+CREATE TABLE complaints_v6 (
+    election_id  BLOB NOT NULL REFERENCES elections(election_id),
+    idx          INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    pkg_digest   BLOB NOT NULL,
+    proof_digest BLOB NOT NULL,                   -- H("complaint-proof", proof)
+    proof        BLOB NOT NULL,                   -- checked against the package
+    PRIMARY KEY (election_id, idx, pkg_digest)
+) STRICT;
+CREATE TABLE IF NOT EXISTS quarantine (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    pkg_digest  BLOB NOT NULL,
+    voter_id    BLOB NOT NULL,
+    nonce       BLOB NOT NULL,
+    package     BLOB NOT NULL,
+    proof       BLOB NOT NULL,                    -- the ballot validity proof
+    nacked_by   INTEGER NOT NULL,                 -- bit i-1: committee index i could not open it
+    state       TEXT NOT NULL CHECK (state IN ('held', 'rejected', 'readmitted', 'dropped')),
+    rejected_by INTEGER,
+    held_at     INTEGER NOT NULL,
+    PRIMARY KEY (election_id, pkg_digest)
+) STRICT;
+CREATE INDEX IF NOT EXISTS quarantine_by_voter ON quarantine(election_id, voter_id);
+CREATE INDEX IF NOT EXISTS quarantine_held ON quarantine(election_id, state, held_at);
+CREATE TRIGGER IF NOT EXISTS quarantine_no_delete BEFORE DELETE ON quarantine
+BEGIN SELECT RAISE(ABORT, 'quarantine rows are kept'); END;
+CREATE TRIGGER IF NOT EXISTS quarantine_final BEFORE UPDATE ON quarantine
+WHEN OLD.state != 'held' OR NEW.package IS NOT OLD.package OR NEW.proof IS NOT OLD.proof
+BEGIN SELECT RAISE(ABORT, 'only a held package changes state'); END;
+ALTER TABLE elections ADD COLUMN tally_deadline_at INTEGER; -- unix ms; NULL: closing_at + config
+"#;
+
+/// Version 5 to 6, after the copy: the new complaint table replaces the old one.
+const MIGRATE_V5_TO_V6_POST: &str = r#"
+DROP TABLE complaints;
+ALTER TABLE complaints_v6 RENAME TO complaints;
+CREATE TRIGGER complaints_immutable BEFORE UPDATE ON complaints
+BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
+CREATE TRIGGER complaints_no_delete BEFORE DELETE ON complaints
+BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
+CREATE TRIGGER complaints_closed_by_freeze BEFORE INSERT ON complaints
 WHEN EXISTS (SELECT 1 FROM readys WHERE election_id = NEW.election_id AND idx = NEW.idx AND frozen = 1)
 BEGIN SELECT RAISE(ABORT, 'the Ready of this warden is frozen'); END;
 "#;
+
+/// Version 5 to 6 (README upgrade note): the old complaint rows are copied with their proof
+/// digests, which SQL cannot compute.
+fn migrate_v5_to_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError> {
+    tx.execute_batch(MIGRATE_V5_TO_V6_PRE)?;
+    {
+        let mut read = tx.prepare("SELECT election_id, idx, pkg_digest, proof FROM complaints")?;
+        let mut write = tx.prepare(
+            "INSERT INTO complaints_v6 (election_id, idx, pkg_digest, proof_digest, proof)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let rows = read.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (eid, idx, digest, proof) = row?;
+            let pd = complaint_digest(&proof);
+            write.execute(params![eid, idx, digest, pd.as_slice(), proof])?;
+        }
+    }
+    tx.execute_batch(MIGRATE_V5_TO_V6_POST)?;
+    Ok(())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum HubStoreError {
@@ -263,8 +343,9 @@ pub enum HubStoreError {
 /// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout, which is
 /// identical to version 1; version 2 adds `log_proofs` ([`MIGRATE_V1_TO_V2`]), version 3 the
 /// verified-tally tables ([`MIGRATE_V2_TO_V3`]), version 4 their write-once triggers and
-/// version 5 the Ready messages and complaints ([`MIGRATE_V4_TO_V5`]).
-pub const HUB_SCHEMA_VERSION: i64 = 5;
+/// version 5 the Ready messages and complaints ([`MIGRATE_V4_TO_V5`]), version 6 Ready
+/// completeness, per-proof complaints, the quarantine and the tally deadline column.
+pub const HUB_SCHEMA_VERSION: i64 = 6;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to
 /// [`HUB_SCHEMA_VERSION`] in one IMMEDIATE transaction. A newer version is refused.
@@ -279,7 +360,7 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     if version(&conn)? != HUB_SCHEMA_VERSION {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match version(&tx)? {
-            v @ 0..=4 => {
+            v @ 0..=5 => {
                 if v == 0 {
                     tx.execute_batch(HUB_SCHEMA)?;
                 }
@@ -292,7 +373,10 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
                 if v <= 3 {
                     tx.execute_batch(MIGRATE_V3_TO_V4)?;
                 }
-                tx.execute_batch(MIGRATE_V4_TO_V5)?;
+                if v <= 4 {
+                    tx.execute_batch(MIGRATE_V4_TO_V5)?;
+                }
+                migrate_v5_to_v6(&tx)?;
                 tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
                 tx.commit()?;
                 tracing::info!("hub.db at schema version {HUB_SCHEMA_VERSION} (from {v})");
@@ -629,6 +713,266 @@ pub fn complaint(
         .optional()?)
 }
 
+/// What happened when a warden's NACK asked to hold a package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// Held now (or already held; the warden's bit is added).
+    Held,
+    /// Not held: re-admitted, rejected or dropped earlier, or the quarantine is full.
+    Refused,
+}
+
+/// One package to hold.
+pub struct QuarantineIn<'a> {
+    pub digest: Digest,
+    pub voter_id: VoterId,
+    pub nonce: [u8; 32],
+    pub package: &'a [u8],
+    pub proof: &'a [u8],
+}
+
+/// Holds a package a warden could not open, in one transaction: the voter's other held package
+/// is dropped (only the latest stays), and a full quarantine (`max` held) refuses new ones.
+pub fn hold(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    q: &QuarantineIn<'_>,
+    index: u8,
+    now: i64,
+    max: usize,
+) -> Result<Hold, HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let bit = 1i64 << (index.saturating_sub(1) & 15);
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2",
+            params![eid.as_slice(), q.digest.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let out = match state.as_deref() {
+        Some("held") => {
+            tx.execute(
+                "UPDATE quarantine SET nacked_by = nacked_by | ?3 WHERE election_id = ?1 AND pkg_digest = ?2",
+                params![eid.as_slice(), q.digest.as_slice(), bit],
+            )?;
+            Hold::Held
+        }
+        Some(_) => Hold::Refused,
+        None => {
+            let held: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM quarantine WHERE election_id = ?1 AND state = 'held'",
+                params![eid.as_slice()],
+                |r| r.get(0),
+            )?;
+            if usize::try_from(held).unwrap_or(usize::MAX) >= max {
+                Hold::Refused
+            } else {
+                tx.execute(
+                    "UPDATE quarantine SET state = 'dropped'
+                     WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held'",
+                    params![eid.as_slice(), q.voter_id.as_slice()],
+                )?;
+                tx.execute(
+                    "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, package, proof,
+                         nacked_by, state, held_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'held', ?8)",
+                    params![
+                        eid.as_slice(),
+                        q.digest.as_slice(),
+                        q.voter_id.as_slice(),
+                        q.nonce.as_slice(),
+                        q.package,
+                        q.proof,
+                        bit,
+                        now
+                    ],
+                )?;
+                Hold::Held
+            }
+        }
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Drops the held packages of these voters: a later package of theirs is in the log.
+pub fn drop_superseded(
+    conn: &Connection,
+    eid: &ElectionId,
+    voters: &[VoterId],
+) -> Result<(), HubStoreError> {
+    let mut stmt = conn.prepare_cached(
+        "UPDATE quarantine SET state = 'dropped' WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held'",
+    )?;
+    for v in voters {
+        stmt.execute(params![eid.as_slice(), v.as_slice()])?;
+    }
+    Ok(())
+}
+
+/// A held package's bytes, voter, nonce and ballot proof, for re-admission.
+pub struct Held {
+    pub digest: Digest,
+    pub voter_id: VoterId,
+    pub nonce: [u8; 32],
+    pub package: Vec<u8>,
+    pub proof: Vec<u8>,
+}
+
+/// Up to `limit` packages held since `before` (unix ms) or earlier, oldest first; all held ones
+/// with `before = i64::MAX`.
+pub fn held_since(
+    conn: &Connection,
+    eid: &ElectionId,
+    before: i64,
+    limit: usize,
+) -> Result<Vec<Held>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT pkg_digest, voter_id, nonce, package, proof FROM quarantine
+         WHERE election_id = ?1 AND state = 'held' AND held_at <= ?2 ORDER BY held_at LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            eid.as_slice(),
+            before,
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ],
+        |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+            ))
+        },
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (d, v, n, package, proof) = row?;
+        out.push(Held {
+            digest: d32(d)?,
+            voter_id: d32(v)?,
+            nonce: d32(n)?,
+            package,
+            proof,
+        });
+    }
+    Ok(out)
+}
+
+/// Marks held packages re-admitted: a NACK no longer holds them.
+pub fn mark_readmitted(
+    conn: &Connection,
+    eid: &ElectionId,
+    digests: &[Digest],
+) -> Result<(), HubStoreError> {
+    let mut stmt = conn.prepare_cached(
+        "UPDATE quarantine SET state = 'readmitted' WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
+    )?;
+    for d in digests {
+        stmt.execute(params![eid.as_slice(), d.as_slice()])?;
+    }
+    Ok(())
+}
+
+/// A valid complaint of warden `index` rejects a held package for good.
+pub fn reject_held(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    index: u8,
+) -> Result<bool, HubStoreError> {
+    Ok(conn.execute(
+        "UPDATE quarantine SET state = 'rejected', rejected_by = ?3
+         WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
+        params![eid.as_slice(), digest.as_slice(), index],
+    )? == 1)
+}
+
+/// A quarantined package's bytes (any state).
+pub fn quarantined_package(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT package FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
+        .optional()?)
+}
+
+/// `GET /packages/{digest}`.
+pub fn package_status(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<wardens_protocol::wire::PackageStatus, HubStoreError> {
+    use wardens_protocol::wire::PackageStatus;
+    let logged: Option<(u32, u32)> = conn
+        .query_row(
+            "SELECT batch_no, position FROM log_packages WHERE election_id = ?1 AND pkg_digest = ?2",
+            params![eid.as_slice(), digest.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((batch_no, position)) = logged {
+        return Ok(PackageStatus::Logged { batch_no, position });
+    }
+    let q: Option<(String, i64, Option<u8>)> = conn
+        .query_row(
+            "SELECT state, nacked_by, rejected_by FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2",
+            params![eid.as_slice(), digest.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(match q {
+        Some((state, _, Some(index))) if state == "rejected" => PackageStatus::Rejected {
+            index,
+            proof: complaint(conn, eid, index, digest)?.unwrap_or_default(),
+        },
+        Some((state, nacked, _)) if state == "held" || state == "readmitted" => {
+            PackageStatus::Quarantined {
+                nacked_by: (1..=16u8)
+                    .filter(|i| nacked & (1 << (i - 1)) != 0)
+                    .collect(),
+            }
+        }
+        _ => PackageStatus::Unknown,
+    })
+}
+
+/// True if `digest` is held or rejected: submitting it again is a duplicate. A re-admitted
+/// package goes through the hub's own batch, and a dropped one may come again.
+pub fn in_quarantine(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2
+             AND state IN ('held', 'rejected')",
+        )?
+        .exists(params![eid.as_slice(), digest.as_slice()])?)
+}
+
+/// Stores an organizer-extended tally deadline (unix ms).
+pub fn set_tally_deadline(
+    conn: &Connection,
+    eid: &ElectionId,
+    at: i64,
+) -> Result<(), HubStoreError> {
+    conn.execute(
+        "UPDATE elections SET tally_deadline_at = ?2 WHERE election_id = ?1",
+        params![eid.as_slice(), at],
+    )?;
+    Ok(())
+}
+
 /// A logged package's bytes by digest.
 pub fn package_by_digest(
     conn: &Connection,
@@ -713,6 +1057,8 @@ pub struct StoredElection {
     pub theta_reached_at: Option<i64>,
     pub key_set_digest: Option<Digest>,
     pub genesis: Option<Digest>,
+    /// Organizer-extended tally deadline (unix ms), if any.
+    pub tally_deadline_at: Option<i64>,
 }
 
 /// Mirrors the configured registry into the `wardens` table (informational).
@@ -782,10 +1128,11 @@ pub fn load_election(
         Option<i64>,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
+        Option<i64>,
     );
     let row: Option<Row> = conn
         .query_row(
-            "SELECT params, organizer_sig, state, created_at, closing_at, tallying_at, theta_reached_at, key_set_digest, genesis
+            "SELECT params, organizer_sig, state, created_at, closing_at, tallying_at, theta_reached_at, key_set_digest, genesis, tally_deadline_at
              FROM elections WHERE election_id = ?1",
             params![eid.as_slice()],
             |r| {
@@ -799,12 +1146,23 @@ pub fn load_election(
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
+                    r.get(9)?,
                 ))
             },
         )
         .optional()?;
-    let Some((p, sig, state, created_at, closing_at, tallying_at, theta_reached_at, ksd, genesis)) =
-        row
+    let Some((
+        p,
+        sig,
+        state,
+        created_at,
+        closing_at,
+        tallying_at,
+        theta_reached_at,
+        ksd,
+        genesis,
+        tally_deadline_at,
+    )) = row
     else {
         return Ok(None);
     };
@@ -818,6 +1176,7 @@ pub fn load_election(
         theta_reached_at,
         key_set_digest: opt_d32(ksd)?,
         genesis: opt_d32(genesis)?,
+        tally_deadline_at,
     }))
 }
 

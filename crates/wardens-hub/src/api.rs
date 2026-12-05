@@ -16,10 +16,11 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
     self, ApiError, BUSY_RETRY_AFTER_SECS, BatchPackagesResponse, BatchResponse, CensusResponse,
     CloseElection, CloseResponse, ComplaintResponse, CreateElection, CreateElectionResponse,
-    ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, HubToWarden, LogResponse,
-    MAX_BODY_BYTES, MAX_VERIFIED_BATCH_BYTES, ManifestResponse, RETRY_AFTER_SECS, ReadyResponse,
-    ReadyStatus, ResultResponse, SubmitBatch, TallyProofResponse, WardenInfo, WardensResponse,
-    parse_hex32, peek_envelope_count, routes, verified_batch_bytes,
+    ElectionInfo, ErrorCode, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline,
+    FreezeResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, MAX_VERIFIED_BATCH_BYTES,
+    ManifestResponse, RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch,
+    TallyProofResponse, WardenInfo, WardensResponse, parse_hex32, peek_envelope_count, routes,
+    verified_batch_bytes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
@@ -45,6 +46,8 @@ pub fn router(app: AppState) -> Router {
         .route(routes::COMPLAINT, get(get_complaint))
         .route(routes::READY, get(get_ready))
         .route(routes::READY_STATUS, get(get_ready_status))
+        .route(routes::PACKAGE, get(get_package))
+        .route(routes::EXTEND, post(extend_tally_deadline))
         .route(routes::WARDENS, get(get_wardens))
         .route(routes::SESSION, get(sessions::ws_handler))
         .layer(DefaultBodyLimit::disable())
@@ -681,6 +684,78 @@ async fn get_ready_status(
         })
         .await?;
     ok(&status)
+}
+
+/// What became of a submitted package: logged, held in quarantine, or rejected with the
+/// complaint that rejected it (checkable with the SDK).
+async fn get_package(
+    State(app): State<AppState>,
+    Path((id, digest)): Path<(String, String)>,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let digest = parse_hex32(&digest)
+        .map_err(|_| err(ErrorCode::BadRequest, "digest must be 64 hex digits"))?;
+    let status = app
+        .db
+        .read(move |c| {
+            if store::election_state(c, &eid)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(store::package_status(c, &eid, &digest)?))
+        })
+        .await?
+        .ok_or_else(not_found)?;
+    ok(&status)
+}
+
+/// An organizer-signed later tally deadline (README "Election states").
+async fn extend_tally_deadline(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let bytes = read_body(&headers, body).await?;
+    let req: ExtendTallyDeadline = decode_body(bytes).await?;
+    if req.election_id != eid {
+        return Err(err(ErrorCode::BadRequest, "path id differs from body id"));
+    }
+    let Some(stored) = app.db.read(move |c| store::load_election(c, &eid)).await? else {
+        return Err(err(ErrorCode::NotFound, "election not found"));
+    };
+    let (params, deadline, sig) = (stored.params, req.tally_deadline, req.organizer_sig);
+    blocking(move || params.verify_extend_sig(deadline, &sig))
+        .await?
+        .map_err(|e| err(ErrorCode::BadSignature, e.to_string()))?;
+    let Some(h) = app.worker(&eid) else {
+        return Err(err(ErrorCode::InvalidState, "election is terminal"));
+    };
+    let deadline_ms = i64::try_from(deadline.saturating_mul(1000)).unwrap_or(i64::MAX);
+    let (tx, rx) = oneshot::channel();
+    if h.cmds
+        .send(ElectionCmd::Extend {
+            deadline_ms,
+            reply: tx,
+        })
+        .await
+        .is_err()
+    {
+        return Err(unless_stopping(
+            &app,
+            err(ErrorCode::InvalidState, "election is terminal"),
+        ));
+    }
+    match rx.await {
+        Ok(Ok(at)) => ok(&ExtendResponse {
+            tally_deadline: u64::try_from(at / 1000).unwrap_or(0),
+        }),
+        Ok(Err(e)) => Err(ApiErr(e)),
+        Err(_) => Err(unless_stopping(
+            &app,
+            err(ErrorCode::InvalidState, "election is terminal"),
+        )),
+    }
 }
 
 /// Informational only (never a trust anchor); ascending `WardenId` order.

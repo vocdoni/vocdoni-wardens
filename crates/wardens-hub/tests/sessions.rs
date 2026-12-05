@@ -300,24 +300,49 @@ fn first_chunk(id: u64, total: u64) -> Frame<WardenToHub> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chunked_transfers_are_bounded_hub_wide_and_in_time() {
     let dir = tmpdir("session_transfers");
-    let mut cfg = hub_config(&dir, 2);
+    let mut cfg = hub_config(&dir, 3);
     cfg.transfer_budget = 64 << 20;
-    cfg.timeouts.transfer_idle = Duration::from_secs(1);
+    cfg.timeouts.transfer_idle = Duration::from_secs(3);
     let hub = start_hub(cfg).await;
     let big = fake_warden::FakeWarden::connect(hub.addr, 0).await;
-    let idle = fake_warden::FakeWarden::connect(hub.addr, 1).await;
-    // Over the hub-wide budget: the session is closed at the first chunk, well before the
-    // idle timeout could close it.
+    let small = fake_warden::FakeWarden::connect(hub.addr, 1).await;
+    let fill = fake_warden::FakeWarden::connect(hub.addr, 2).await;
+    let chunk = |offset: u64, len: usize, total: u64| Frame {
+        id: fake_warden::INITIATED | 1,
+        msg: WardenToHub::Chunk(wardens_protocol::wire::Chunk {
+            total,
+            digest: [0; 32],
+            offset,
+            data: vec![0; len],
+        }),
+    };
+    // The budget counts bytes received, not the declared total: a 100 MiB declaration with
+    // 1 KiB sent holds 1 KiB and keeps its session.
     big.send_raw(first_chunk(fake_warden::INITIATED | 1, 100 << 20));
     assert!(
-        big.wait_closed(Duration::from_millis(500)).await,
-        "over budget"
+        !big.wait_closed(Duration::from_secs(1)).await,
+        "declared size counted"
     );
-    // Within the budget, but no next chunk within transfer_idle: closed too.
-    idle.send_raw(first_chunk(fake_warden::INITIATED | 1, 16 << 20));
-    assert!(!idle.wait_closed(Duration::from_millis(300)).await);
+    // So another warden's 9 MiB transfer completes at once (its wrong digest then closes it),
+    // instead of waiting behind the declared 100 MiB.
+    small.send_raw(chunk(0, 8 << 20, 9 << 20));
+    small.send_raw(chunk(8 << 20, 1 << 20, 9 << 20));
     assert!(
-        idle.wait_closed(Duration::from_secs(5)).await,
+        small.wait_closed(Duration::from_millis(1500)).await,
+        "the 9 MiB transfer was not reassembled at once"
+    );
+    // A warden filling the budget with real chunks: its chunk that finds no room waits
+    // transfer_idle and then closes that session.
+    for k in 0..9u64 {
+        fill.send_raw(chunk(k * (8 << 20), 8 << 20, 100 << 20));
+    }
+    assert!(
+        fill.wait_closed(Duration::from_secs(10)).await,
+        "no room within transfer_idle"
+    );
+    // The first warden's transfer has no next chunk within transfer_idle: closed too.
+    assert!(
+        big.wait_closed(Duration::from_secs(5)).await,
         "idle transfer"
     );
     hub.kill().await;

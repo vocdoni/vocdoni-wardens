@@ -298,6 +298,18 @@ impl ElectionParams {
             .map_err(ParamsError::Signature)
     }
 
+    /// Verifies the organizer's `organizer-request/extend` signature over `election_id ||
+    /// tally_deadline` (unix seconds).
+    pub fn verify_extend_sig(&self, tally_deadline: u64, sig: &[u8]) -> Result<(), ParamsError> {
+        let pk = UserPublicKey::from_bytes(&self.organizer_pk).map_err(ParamsError::Signature)?;
+        pk.verify(
+            st::EXTEND,
+            &extend_body(&self.election_id, tally_deadline),
+            sig,
+        )
+        .map_err(ParamsError::Signature)
+    }
+
     /// Checks a census list against `census_root` / `census_size` (D2, D5.2).
     pub fn check_census(&self, ids: &[VoterId]) -> Result<(), ParamsError> {
         if u32::try_from(ids.len()).ok() != Some(self.census_size) {
@@ -355,4 +367,21 @@ pub fn sign_close<R: rand_core::CryptoRng + ?Sized>(
     rng: &mut R,
 ) -> Result<Vec<u8>, wardens_crypto::CryptoError> {
     sk.sign(st::CLOSE, election_id, rng)
+}
+
+/// Body of tag `organizer-request/extend`: `election_id || tally_deadline` (u64, unix seconds).
+pub fn extend_body(election_id: &ElectionId, tally_deadline: u64) -> Vec<u8> {
+    let mut w = Writer::with_capacity(40);
+    w.raw(election_id).u64(tally_deadline);
+    w.finish()
+}
+
+/// Organizer helper: signs a new `tally_deadline` (unix seconds) for `election_id`.
+pub fn sign_extend<R: rand_core::CryptoRng + ?Sized>(
+    election_id: &ElectionId,
+    tally_deadline: u64,
+    sk: &UserSigningKey,
+    rng: &mut R,
+) -> Result<Vec<u8>, wardens_crypto::CryptoError> {
+    sk.sign(st::EXTEND, &extend_body(election_id, tally_deadline), rng)
 }

@@ -479,6 +479,23 @@ impl Harness {
         ack
     }
 
+    /// A batch the hub committed with the acks of wardens 2 and 3 while this node was away
+    /// (or acked nothing): the node learns it by catch-up, as after an outage.
+    pub async fn commit_by_catch_up(&mut self, packages: Vec<Vec<u8>>) {
+        let n = self.committed.len() as u32;
+        let entry = self.hub_commit(packages, vec![], &[2, 3]);
+        let r = self
+            .node
+            .handle_push(HubToWarden::BatchCommitted {
+                election_id: self.e.eid(),
+                batch_no: n,
+                d_b: entry.d_b,
+                log_head: entry.log_head,
+            })
+            .await;
+        assert_eq!(r, Some(WardenToHub::Ok));
+    }
+
     pub fn manifest(&self) -> FinalManifest {
         FinalManifest {
             election_id: self.e.eid(),

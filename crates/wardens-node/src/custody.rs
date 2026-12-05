@@ -1,16 +1,21 @@
 //! D6.5 custody intake in the order store -> ack -> open, and D6.7 `BatchCommitted`.
 use std::time::Instant;
 
+use std::sync::Arc;
 use wardens_crypto::{Digest, os_rng};
-use wardens_protocol::batch::{CustodyAck, batch_digest, log_head_next, package_digests};
-use wardens_protocol::validator::check_verified_batch;
+
+use wardens_crypto::KemDecapsKey;
+use wardens_protocol::batch::{
+    CustodyAck, CustodyNack, batch_digest, log_head_next, package_digests,
+};
+use wardens_protocol::validator::{MAX_PROOF_THREADS, check_verified_batch};
 use wardens_protocol::wire::{ErrorCode, MAX_BATCH_PACKAGES, WardenToHub, hex32};
 use wardens_protocol::{ElectionId, VoterId};
 
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
-use crate::store::{self, PackageRow};
-use crate::{After, Handled, Node, Outcome, blocking};
+use crate::store::{self, ElectionRow, PackageRow};
+use crate::{After, Core, Handled, Node, Outcome, blocking, open_one};
 
 /// `voter_id` from the CanonicalPackage header (bytes 33..65). A package too short to hold one
 /// is stored with a zero id; it cannot parse, so it is `bad_transport` at every warden.
@@ -40,6 +45,76 @@ pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageR
         })
         .collect();
     (digests, rows)
+}
+
+/// What the custody open found.
+enum Opened {
+    /// Every package opens: their statuses are `ok` already.
+    All,
+    /// Not opened here (no seed): the background open sets the statuses.
+    Unchecked,
+    Nack(CustodyNack),
+}
+
+/// Verified custody (README "Admission-time complaints"): opens every offered package, in
+/// parallel. If some do not open, keeps them to prove their complaints in the background and
+/// returns the signed NACK listing them.
+fn nack_unopenable(
+    core: &Arc<Core>,
+    row: &ElectionRow,
+    n: u32,
+    prev_head: Digest,
+    d_b: Digest,
+    rows: &[PackageRow],
+) -> Result<Opened, NodeError> {
+    #[cfg(feature = "test-hooks")]
+    if core.hooks.skip_custody_open {
+        return Ok(Opened::Unchecked);
+    }
+    let Some(seed) = core.load_seed(row)? else {
+        return Ok(Opened::Unchecked);
+    };
+    let dk = KemDecapsKey::from_seed(&seed);
+    drop(seed);
+    let (params, index) = (&row.params, row.my_index);
+    let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
+    #[allow(unused_mut)]
+    let mut opens = wardens_protocol::parallel::map(rows, threads, |r| {
+        open_one(params, index, &dk, &r.bytes).is_some()
+    });
+    // The lying warden lies once, about the first package of its first offer.
+    #[cfg(feature = "test-hooks")]
+    if core.hooks.nack_openable
+        && !core.lied.swap(true, std::sync::atomic::Ordering::SeqCst)
+        && let Some(first) = opens.first_mut()
+    {
+        *first = false;
+    }
+    let bad: Vec<(Digest, Vec<u8>)> = rows
+        .iter()
+        .zip(&opens)
+        .filter(|(_, ok)| !**ok)
+        .map(|(r, _)| (r.digest, r.bytes.clone()))
+        .collect();
+    if bad.is_empty() {
+        return Ok(Opened::All);
+    }
+    let eid = row.election_id;
+    core.with_db(|c| store::quarantine_packages(c, &eid, &bad))?;
+    core.kick_prover(eid);
+    let digests = bad.into_iter().map(|(d, _)| d).collect();
+    let nack = CustodyNack::create(
+        eid,
+        n,
+        prev_head,
+        d_b,
+        index,
+        digests,
+        &core.sk,
+        &mut os_rng(),
+    )?;
+    tracing::info!(election = %hex32(&eid), batch = n, bad = nack.bad.len(), "custody NACK: packages do not open here");
+    Ok(Opened::Nack(nack))
 }
 
 fn refused(code: ErrorCode, detail: &str) -> NodeError {
@@ -154,11 +229,34 @@ impl<A: HubApi> Node<A> {
             Ok(rows)
         })
         .await?;
+        // Verified elections: every package must open here before anything is acked; the ones
+        // that do not are NACKed, kept to prove their complaint, and nothing is stored.
+        let opened = if row.params.verified() {
+            let (core, r2, rows2) = (self.core.clone(), row.clone(), rows.clone());
+            match blocking(move || nack_unopenable(&core, &r2, n, prev_head, d_b, &rows2)).await? {
+                Opened::Nack(nack) => {
+                    return Ok((Outcome::Reply(WardenToHub::CustodyNack(nack)), None));
+                }
+                Opened::All => true,
+                Opened::Unchecked => false,
+            }
+        } else {
+            false
+        };
         // D6.5.5.4: durable store (one transaction, synchronous=FULL) before any ack.
         self.core
             .db(move |c| {
                 if store::pending(c, &eid, n)? != Some((prev_head, d_b)) {
+                    let statuses: Vec<_> = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(pos, r)| (n, pos as u32, r.digest, store::Status::Ok))
+                        .collect();
                     store::store_pending(c, &eid, n, &prev_head, &d_b, &rows)?;
+                    // Already opened above: the background open has nothing left to do.
+                    if opened {
+                        store::set_statuses(c, &eid, &statuses)?;
+                    }
                 }
                 Ok(())
             })

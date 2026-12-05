@@ -27,4 +27,9 @@ pub struct NodeHooks {
     pub list_openable: bool,
     /// A withholding warden: checks every freeze request but never acks one.
     pub withhold_freeze_ack: bool,
+    /// Acks verified offers without opening the packages (as if it had been offline at their
+    /// admission and caught up later).
+    pub skip_custody_open: bool,
+    /// A lying warden: NACKs the first package of its first verified offer, which opens.
+    pub nack_openable: bool,
 }

@@ -599,3 +599,39 @@ fn version1_and_2_databases_gain_freeze_acks_and_nonces() {
         );
     }
 }
+
+#[test]
+fn version4_complaints_get_their_proof_digests() {
+    let dir = tmpdir("schema_v4_to_v5");
+    let path = dir.join("warden.db");
+    drop(open(&path).unwrap());
+    {
+        // Back to the version 4 layout, with one proved complaint.
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "ALTER TABLE complaints DROP COLUMN proof_digest;
+             ALTER TABLE complaints DROP COLUMN uploaded;
+             DROP TABLE quarantine;",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO complaints (election_id, pkg_digest, batch_no, position, state, proof)
+             VALUES (?1, ?2, 0, 0, 'proved', x'0102')",
+            params![[1u8; 32].as_slice(), [2u8; 32].as_slice()],
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", 4).unwrap();
+    }
+    let conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
+    assert_eq!(NODE_SCHEMA_VERSION, 5);
+    assert_eq!(
+        complaint_proof_digest(&conn, &[1; 32], &[2; 32]).unwrap(),
+        Some(wardens_protocol::complaint::complaint_digest(&[1, 2]))
+    );
+    assert_eq!(
+        pending_uploads(&conn, &[1; 32], 10).unwrap(),
+        vec![[2u8; 32]]
+    );
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM quarantine"), 0);
+}

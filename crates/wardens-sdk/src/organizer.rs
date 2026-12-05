@@ -10,10 +10,10 @@ use wardens_protocol::WardenId;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::params::{
     ElectionParams, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
-    census_root, compute_election_id, sign_close, sign_create,
+    census_root, compute_election_id, sign_close, sign_create, sign_extend,
 };
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{CloseElection, CreateElection, ResultResponse};
+use wardens_protocol::wire::{CloseElection, CreateElection, ExtendTallyDeadline, ResultResponse};
 
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
@@ -185,6 +185,26 @@ impl Organizer {
             })
             .await?;
         Ok(resp.state)
+    }
+
+    /// Moves the tally deadline to `tally_deadline` (unix seconds): later than the current one,
+    /// sent before it passes, within the hub's `max_tally_deadline` of the close. Returns the
+    /// deadline the hub set.
+    pub async fn extend_tally_deadline(
+        &self,
+        id: &ElectionId,
+        tally_deadline: u64,
+    ) -> Result<u64, SdkError> {
+        let organizer_sig = sign_extend(id, tally_deadline, &self.sk, &mut os_rng())?;
+        let resp = self
+            .client
+            .extend(&ExtendTallyDeadline {
+                election_id: *id,
+                tally_deadline,
+                organizer_sig,
+            })
+            .await?;
+        Ok(resp.tally_deadline)
     }
 
     /// Polls `GET /result` until the election is terminal.

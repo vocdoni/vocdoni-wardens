@@ -1,7 +1,8 @@
-//! Eager complaint proving at the warden: proved in the background as soon as a committed
-//! package fails to open, persisted across restarts, retried with backoff on a prover error
-//! without holding up the others, skipped once the voter has a later package, and reported as
-//! progress until the Ready can be signed.
+//! Complaint proving at the warden: a verified offer with a package that does not open is
+//! NACKed and the package proved from quarantine; a logged package that fails to open (caught
+//! up after an outage) is proved in the background; proofs persist across restarts, a prover
+//! error or panic is retried with backoff without holding up the others, superseded packages
+//! are skipped, and the close reports progress until the Ready can be signed.
 mod common;
 
 use std::sync::Arc;
@@ -74,6 +75,7 @@ fn h1(h: &Harness, bytes: &[u8]) -> Digest {
     parse_package(&h.e.params, bytes).unwrap().h[0]
 }
 
+/// `(state, attempts, last_error)` of a complaint; `"none"` before it is queued.
 fn row(h: &Harness, digest: &Digest) -> (String, i64, Option<String>) {
     h.db()
         .query_row(
@@ -81,7 +83,7 @@ fn row(h: &Harness, digest: &Digest) -> (String, i64, Option<String>) {
             [digest.as_slice()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .unwrap()
+        .unwrap_or(("none".into(), 0, None))
 }
 
 async fn wait(what: &str, mut f: impl FnMut() -> bool) {
@@ -116,7 +118,7 @@ async fn a_prover_error_is_retried_with_backoff_and_blocks_no_other_package() {
                 .is_ok()
     });
     h.node = node_with(&h, Some(Arc::new(prover)));
-    h.commit(vec![a, b]).await;
+    h.commit_by_catch_up(vec![a, b]).await;
     // B is proved at once, while A waits for its retry.
     wait("B proved and A failed once", || {
         row(&h, &db).0 == "proved" && row(&h, &da).1 >= 1
@@ -148,14 +150,14 @@ async fn proofs_survive_a_restart_and_superseded_packages_are_skipped() {
     // Before the restart only A can be proved.
     let first = Counting::new(move |hi| *hi != ha);
     h.node = node_with(&h, Some(Arc::new(first)));
-    h.commit(vec![a, b, c]).await;
+    h.commit_by_catch_up(vec![a, b, c]).await;
     wait("A proved", || row(&h, &da).0 == "proved").await;
     let proof_a = h.node_proof(&da).unwrap();
 
     // Restart without a prover; voter 2 votes again, so C is no longer final.
     h.node = node_with(&h, None);
     let again = h.ballot(2, &[0]);
-    h.commit(vec![again]).await;
+    h.commit_by_catch_up(vec![again]).await;
 
     // Restart with a prover: only B is still to prove, A's proof is reused, C is skipped.
     let second = Counting::new(|_| false);
@@ -185,7 +187,7 @@ async fn the_close_reports_progress_until_the_ready_can_be_signed() {
     h.node = node_with(&h, Some(Arc::new(prover)));
     let bad = h.bad_ballot(0, &[1], 1);
     let ok = h.ballot(1, &[1]);
-    h.commit(vec![bad, ok]).await;
+    h.commit_by_catch_up(vec![bad, ok]).await;
     let m = h.manifest();
     h.hub.with(|s| {
         s.manifest = Some(m.clone());
@@ -208,4 +210,94 @@ async fn the_close_reports_progress_until_the_ready_can_be_signed() {
     let (ready, _) = h.tally_start_ready().await;
     assert_eq!(ready.unopenable.len(), 1);
     assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 1);
+}
+
+#[tokio::test]
+async fn a_package_that_does_not_open_is_nacked_at_custody_and_proved_from_quarantine() {
+    let mut h = ready_harness("complaint_nack").await;
+    let prover = Counting::new(|_| false);
+    let calls = prover.calls.clone();
+    h.node = node_with(&h, Some(Arc::new(prover)));
+    let (ok, bad) = (h.ballot(0, &[1]), h.bad_ballot(1, &[1], 1));
+    let db = wardens_protocol::package::pkg_digest(&bad);
+    let offer = h.offer(0, h.head, &[ok.clone(), bad.clone()]);
+    let nack = match h.node.handle_push(offer).await {
+        Some(WardenToHub::CustodyNack(n)) => n,
+        other => panic!("expected a CustodyNack, got {other:?}"),
+    };
+    nack.verify(&h.e.params, &trusted_all()).unwrap();
+    assert_eq!(
+        (nack.index, nack.batch_no, nack.bad.clone()),
+        (1, 0, vec![db])
+    );
+    // Nothing of the batch is stored or acked; the bad package is kept and proved.
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM quarantine"), 1);
+    wait("the quarantined complaint proved", || {
+        row(&h, &db).0 == "proved"
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let pd: Vec<u8> = h
+        .db()
+        .query_row(
+            "SELECT proof_digest FROM complaints WHERE pkg_digest = ?1",
+            [db.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let proof = h.node_proof(&db).unwrap();
+    assert_eq!(
+        pd,
+        wardens_protocol::complaint::complaint_digest(&proof).to_vec(),
+        "the proof digest is stored with the proof"
+    );
+    // The same batch without it is acked at once, its package opened already.
+    match h.node.handle_push(h.offer(0, h.head, &[ok])).await {
+        Some(WardenToHub::CustodyAck(_)) => {}
+        other => panic!("expected a CustodyAck, got {other:?}"),
+    }
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
+        1
+    );
+}
+
+/// Panics on its first call, then proves.
+struct PanicsOnce(AtomicBool);
+
+impl ComplaintProver for PanicsOnce {
+    fn prove(
+        &self,
+        _: &ElectionParams,
+        index: u8,
+        _: &KemSeed,
+        ek: &[u8],
+        ct: &Ciphertext,
+        ctx: &Digest,
+        h: &Digest,
+    ) -> Result<Vec<u8>, ComplaintError> {
+        if !self.0.swap(true, Ordering::SeqCst) {
+            panic!("prover bug");
+        }
+        Ok(complaint_tag(index, ek, ct, ctx, h))
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_prover_is_one_failed_attempt_retried_with_backoff() {
+    let mut h = ready_harness("complaint_panic").await;
+    h.node = node_with(&h, Some(Arc::new(PanicsOnce(AtomicBool::new(false)))));
+    let bad = h.bad_ballot(0, &[1], 1);
+    let d = wardens_protocol::package::pkg_digest(&bad);
+    h.commit_by_catch_up(vec![bad]).await;
+    wait("the panic recorded", || row(&h, &d).1 == 1).await;
+    let (state, _, err) = row(&h, &d);
+    assert_eq!(state, "pending");
+    assert!(err.unwrap().contains("panicked"));
+    // The prover entry was cleared: the next kick (at the close) proves it.
+    let (ready, _) = h.tally_start_ready().await;
+    assert_eq!(ready.unopenable.len(), 1);
+    assert_eq!(row(&h, &d).0, "proved");
 }

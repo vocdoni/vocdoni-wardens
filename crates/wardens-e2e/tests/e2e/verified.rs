@@ -21,6 +21,12 @@ pub fn timeouts(ack: Duration) -> HubTimeouts {
         auth_timeout: Duration::from_secs(60),
         ready_deadline: Duration::from_secs(60),
         transfer_idle: Duration::from_secs(60),
+        transfer_deadline: Duration::from_secs(900),
+        quarantine_timeout: Duration::from_secs(120),
+        nack_grace: Duration::from_millis(300),
+        reconnect_grace: Duration::from_secs(2),
+        progress_stall: Duration::from_secs(60),
+        max_tally_deadline: Duration::from_secs(24 * 3600),
     }
 }
 
@@ -259,9 +265,17 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_one_valid_complaint_excludes() {
-    // Voter 10's package fails at wardens 1 and 2, voter 11's at 3, 4 and 5: each targeted
-    // warden proves its complaint and both packages are excluded. No warden abstains.
-    let c = Cluster::start("v-complaint", verified_cluster(5, Duration::from_secs(20))).await;
+    // Wardens 1-5 ack without opening (as if offline at the admission), so the bad packages are
+    // logged: voter 10's fails at wardens 1 and 2, voter 11's at 3, 4 and 5. Each targeted
+    // warden proves its complaint, both packages are excluded, and no warden abstains.
+    let mut cfg = verified_cluster(5, Duration::from_secs(20));
+    cfg.node_hooks = (0..5)
+        .map(|_| wardens_node::hooks::NodeHooks {
+            skip_custody_open: true,
+            ..Default::default()
+        })
+        .collect();
+    let c = Cluster::start("v-complaint", cfg).await;
     let e = verified_election(&c, &[1, 2, 3, 4, 5], 3, 4).await;
     let honest: Vec<Vote> = (0..10).map(|n| (n, vec![1])).collect();
     let mut ballots = build_ballots(&e.keys, &honest).await;

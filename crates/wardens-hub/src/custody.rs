@@ -18,6 +18,8 @@ pub struct InFlight {
     pub batch: Arc<AdmittedBatch>,
     /// Valid acks by committee index (distinct positions).
     pub acks: BTreeMap<u8, CustodyAck>,
+    /// Committee indices whose valid NACK of this offer arrived.
+    pub nacked: std::collections::BTreeSet<u8>,
     pub deadline: tokio::time::Instant,
 }
 

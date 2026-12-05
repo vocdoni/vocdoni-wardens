@@ -96,6 +96,9 @@ pub(crate) struct Core {
     pub(crate) hooks: hooks::NodeHooks,
     #[cfg(feature = "test-hooks")]
     pub(crate) crashed: watch::Sender<bool>,
+    /// `NodeHooks::nack_openable` lied already.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) lied: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -132,6 +135,15 @@ pub(crate) fn open_one(
 ) -> Option<zeroize::Zeroizing<Vec<wardens_crypto::Fp>>> {
     let pkg = parse_package(params, bytes).ok()?;
     open_share(params, index, dk, &pkg).ok()
+}
+
+/// Removes an election's prover entry when its task ends, even by a panic.
+struct ProverGuard(Arc<Core>, ElectionId);
+
+impl Drop for ProverGuard {
+    fn drop(&mut self) {
+        locked(&self.0.provers).remove(&self.1);
+    }
 }
 
 pub(crate) fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -248,6 +260,8 @@ impl Core {
         };
         let core = self.clone();
         handle.spawn_blocking(move || {
+            // Clears the entry however the task ends, so a later kick starts a new one.
+            let _guard = ProverGuard(core.clone(), eid);
             loop {
                 let worked = core.prove_due(&eid).unwrap_or_else(|e| {
                     tracing::warn!(election = %hex32(&eid), error = %e, "complaint prover pass failed");
@@ -257,7 +271,6 @@ impl Core {
                 let mut running = locked(&core.provers);
                 let again = running.get_mut(&eid).map(std::mem::take).unwrap_or(false);
                 if (worked == 0 && !again) || core.is_dead() {
-                    running.remove(&eid);
                     return;
                 }
             }
@@ -289,15 +302,21 @@ impl Core {
         let (params, index) = (&row.params, row.my_index);
         let prove = |q: &store::QueuedComplaint| -> Result<Vec<u8>, String> {
             let bytes = self
-                .with_db(|c| store::package_bytes(c, eid, q.batch_no, q.position))
+                .with_db(|c| match q.at {
+                    Some((n, pos)) => store::package_bytes(c, eid, n, pos),
+                    None => store::quarantined_bytes(c, eid, &q.digest),
+                })
                 .map_err(|e| e.to_string())?
                 .ok_or("package bytes missing")?;
             let pkg = parse_package(params, &bytes).map_err(|e| e.to_string())?;
             let (ct, ctx, h) =
                 complaint_inputs(index, &pkg).ok_or("index outside the committee")?;
-            let proof = prover
-                .prove(params, index, &seed, &ek, ct, &ctx, h)
-                .map_err(|e| e.to_string())?;
+            // A panicking prover is one failed attempt of this package, retried with backoff.
+            let proved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prover.prove(params, index, &seed, &ek, ct, &ctx, h)
+            }))
+            .map_err(|_| "complaint prover panicked".to_string())?;
+            let proof = proved.map_err(|e| e.to_string())?;
             if proof.len() > MAX_COMPLAINT_PROOF_BYTES {
                 return Err("proof over MAX_COMPLAINT_PROOF_BYTES".into());
             }
@@ -446,6 +465,8 @@ impl<A: HubApi> Node<A> {
                 hooks: hooks::NodeHooks::default(),
                 #[cfg(feature = "test-hooks")]
                 crashed: watch::Sender::new(false),
+                #[cfg(feature = "test-hooks")]
+                lied: std::sync::atomic::AtomicBool::new(false),
             }),
             api,
         }

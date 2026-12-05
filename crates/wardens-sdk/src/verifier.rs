@@ -721,6 +721,42 @@ async fn check_fetched_complaints(
     Ok(checked)
 }
 
+/// Checks the complaint that rejected a submitted package (`PackageStatus::Rejected`): `index`
+/// proved that its share of `package` does not open, against its key in the verified key set.
+pub fn verify_rejection(
+    keys: &wardens_protocol::ceremony::VerifiedKeySet,
+    key_set: &ElectionKeySet,
+    package: &[u8],
+    index: u8,
+    proof: &[u8],
+    verifier: &dyn ComplaintVerifier,
+) -> Result<(), VerifyError> {
+    let params = &keys.params;
+    let pkg = parse_package(params, package).map_err(|_| VerifyError::MalformedPackage {
+        batch_no: 0,
+        position: 0,
+    })?;
+    let ek = usize::from(index)
+        .checked_sub(1)
+        .and_then(|k| key_set.keys.get(k))
+        .ok_or(TallyError::BadIndex(index))?;
+    wardens_protocol::complaint::verify_complaint(
+        Some(verifier),
+        params,
+        index,
+        &ek.ek,
+        &pkg,
+        proof,
+    )
+    .map_err(|e| {
+        VerifyError::Tally(TallyError::BadComplaint {
+            index,
+            digest: pkg_digest(package),
+            reason: e.to_string(),
+        })
+    })
+}
+
 /// The [`ElectionData`] of a closed election, as served.
 pub async fn fetch_election_data(
     client: &HubClient,

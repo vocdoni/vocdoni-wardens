@@ -25,7 +25,7 @@ use wardens_protocol::wire::{
     ErrorCode, Frame, HubToWarden, MAX_TRANSFER_BYTES, MAX_WS_MESSAGE_BYTES, PROTOCOL_VERSION,
     WardenToHub, decode, encode, hex32,
 };
-use wardens_protocol::{ElectionId, WardenId};
+use wardens_protocol::{Digest, ElectionId, WardenId};
 
 use crate::config::{NodeTimeouts, WardenConfig};
 use crate::error::NodeError;
@@ -61,8 +61,13 @@ enum Reply {
 }
 
 enum Job {
-    Push { msg: Box<HubToWarden>, reply: Reply },
+    Push {
+        msg: Box<HubToWarden>,
+        reply: Reply,
+    },
     Reconcile,
+    /// Upload the proved complaints the hub has not accepted yet.
+    Upload,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -144,29 +149,59 @@ impl<A: HubApi + 'static> Shared<A> {
         }
     }
 
-    /// Uploads the complaints of this warden's Ready that the hub lacks, a window at a time;
-    /// stops at the first answer other than `Ok` (the next reconciliation resumes).
+    /// Uploads, a window at a time, every proved complaint the hub has not accepted (during
+    /// voting too), then those of this warden's Ready the hub still lacks. Stops at an answer
+    /// that may change (`Busy`, no answer); the next pass resumes.
     async fn upload_complaints(&self, eid: ElectionId) {
-        let todo = match self.node.missing_uploads(&eid).await {
-            Ok(t) => t,
+        // One pass over everything unsent; what the hub cannot take yet waits for the next.
+        if let Ok(todo) = self.node.unsent_complaints(&eid, u32::MAX).await
+            && !self.upload_window(eid, &todo, true).await
+        {
+            return;
+        }
+        match self.node.missing_uploads(&eid).await {
+            Ok(todo) => {
+                self.upload_window(eid, &todo, false).await;
+            }
             Err(e) => {
                 tracing::debug!(election = %hex32(&eid), error = %e, "complaint upload plan failed");
-                return;
-            }
-        };
-        for window in todo.chunks(UPLOAD_WINDOW) {
-            let sends = window.iter().map(|d| async move {
-                match self.node.complaint_message(&eid, *d).await {
-                    Ok(Some(msg)) => self.send_awaited(msg).await,
-                    _ => None,
-                }
-            });
-            let answers = futures_util::future::join_all(sends).await;
-            if let Some(a) = answers.iter().find(|a| !matches!(a, Some(HubToWarden::Ok))) {
-                tracing::debug!(election = %hex32(&eid), answer = ?a, "complaint upload paused");
-                return;
             }
         }
+    }
+
+    /// Sends `todo` a window at a time; `mark`: record accepted or for good refused uploads.
+    async fn upload_window(&self, eid: ElectionId, todo: &[Digest], mark: bool) -> bool {
+        for window in todo.chunks(UPLOAD_WINDOW) {
+            let sends = window.iter().map(|d| async move {
+                let answer = match self.node.complaint_message(&eid, *d).await {
+                    Ok(Some(msg)) => self.send_awaited(msg).await,
+                    _ => None,
+                };
+                // Busy, no answer or a stopping hub: pause the pass. A package the hub does not
+                // hold yet (its NACK still queued): try it again next pass. Others are final.
+                let (pause, later) = match &answer {
+                    Some(HubToWarden::Ok) => (false, false),
+                    Some(HubToWarden::Error { code, .. }) => (
+                        matches!(
+                            code,
+                            ErrorCode::Busy | ErrorCode::Unavailable | ErrorCode::Internal
+                        ),
+                        *code == ErrorCode::NotFound,
+                    ),
+                    _ => (true, false),
+                };
+                if mark && !pause && !later {
+                    let _ = self.node.complaint_uploaded(&eid, *d).await;
+                }
+                (answer, pause)
+            });
+            let answers = futures_util::future::join_all(sends).await;
+            if let Some((a, _)) = answers.iter().find(|(_, retry)| *retry) {
+                tracing::debug!(election = %hex32(&eid), answer = ?a, "complaint upload paused");
+                return false;
+            }
+        }
+        true
     }
 
     /// Queues `job` on the election's worker without ever waiting; `false` if it was dropped
@@ -311,6 +346,7 @@ async fn worker<A: HubApi + 'static>(
                     sh.queue_reconcile(eid);
                 }
             }
+            Job::Upload => sh.upload_complaints(eid).await,
             Job::Reconcile => {
                 lock(&sh.reconcile_queued).remove(&eid);
                 let hint = lock(&sh.outbound).is_some().then(|| LiveHint {
@@ -597,22 +633,33 @@ async fn session_loop<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     sh.set_outbound(None);
 }
 
-/// Verified elections still proving at the close: a reconciliation (which sends the progress,
-/// or the Ready once complete) every `progress_interval` and after each prover pass.
+/// Verified elections: after each prover pass and every `progress_interval`, an upload of the
+/// proved complaints the hub lacks; every `progress_interval`, a reconciliation of the
+/// elections still proving or uploading after the close (progress, or the Ready).
 async fn progress_ticker<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     let mut events = sh.node.core.prover_events.subscribe();
+    let mut next_tick = tokio::time::Instant::now() + sh.timeouts.progress_interval;
     loop {
-        tokio::select! {
-            _ = tokio::time::sleep(sh.timeouts.progress_interval) => {}
-            r = events.changed() => if r.is_err() { return },
+        let tick = tokio::select! {
+            _ = tokio::time::sleep_until(next_tick) => true,
+            r = events.changed() => if r.is_err() { return } else { false },
             _ = sh.halted() => return,
+        };
+        if let Ok(ids) = sh.node.core.db(|c| store::elections_with_uploads(c)).await {
+            for eid in ids {
+                sh.enqueue(eid, Job::Upload);
+            }
         }
-        let proving: Vec<ElectionId> = crate::locked(&sh.node.core.proving_at_close)
-            .iter()
-            .copied()
-            .collect();
-        for eid in proving {
-            sh.queue_reconcile(eid);
+        // Reconciliations (three hub GETs each) at most once per progress_interval.
+        if tick {
+            next_tick = tokio::time::Instant::now() + sh.timeouts.progress_interval;
+            let proving: Vec<ElectionId> = crate::locked(&sh.node.core.proving_at_close)
+                .iter()
+                .copied()
+                .collect();
+            for eid in proving {
+                sh.queue_reconcile(eid);
+            }
         }
     }
 }
