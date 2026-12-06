@@ -77,8 +77,9 @@ by the verifier.
 16-bit limbs: `dummy + 2b` per entry, the 19 limbs of each sorted row (voter id, `ord`,
 `dummy + 2b`), and each table row's multiplicity `m` (two limbs).
 
-**Challenges.** `T = H("selection-challenge", statement digest || m || D_0 || … || D_{m−1})`
-(BLAKE3, `wardens_crypto::h`), and `α, γ ∈ F_{p²}` from `T`. Every message of the two global buses
+**Challenges.** `T = H("selection-challenge", statement digest || version || c_e || c_t || m ||
+D_0 || … || D_{m−1})` (BLAKE3, `wardens_crypto::h`; the capacities and `m` as u32 LE), and
+`α, γ ∈ F_{p²}` from `T`. Every message of the two global buses
 adds `count/(γ − Σ_i α^i f_i)`:
 
 | Global bus | Fields `f_0..` | Sent by | Received by |
@@ -174,7 +175,7 @@ Soundness notes:
   every multiplicity by `D_x`, which `T` hashes. `H-BOOL`, `S-BOOL` and `S-B` make each
   `dummy + 2b` limb decompose one way; without them a prover could pick the bits after `α, γ`.
 - The global LogUp over `F_{p²}`: at the caps (3·2^16 + 2^20 messages of width 12) its
-  Schwartz-Zippel term is about 104 bits (`global_logup_term_at_the_caps`).
+  Schwartz-Zippel term is about 104 bits (§Soundness).
 - `C-PAD` is not defence in depth: off the table, `ip` is unconstrained, so a nonzero `m` there
   could cancel any imbalance (`neg_and_kill_census_padding_row`). Likewise `H-COUT`
   (`neg_and_kill_boundary_sum_shifted`).
@@ -187,6 +188,32 @@ Soundness notes:
   `neg_chunks_reordered_dropped_or_relabelled`). `acc` and `cnt` are opened as u64 limbs without a
   canonicity check: both chunks open the same bytes, so the field values agree.
 - `n_selected ≤ N < p`, so the count is exact; the verifier also refuses `n_selected > N`.
+
+## Soundness
+
+A proof has up to `MAX_CHUNKS = 512` chunk proofs (the table cap, `2^20 / 2048`, at any `ν`) and
+the global LogUp, so `security::composed_security_bits` takes the union bound of every error term
+of every chunk (all of a chunk's conjectured terms summed, not only the smallest), plus the global
+LogUp term and 128 bits for the binding of `D_x`, `C_x` and `T`. A full chunk under the ballot's
+FRI profile and batch PoW 4 / 3 has about 99.6 bits with its terms summed, which 512 chunks bring
+to about 91, so every chunk runs under `SELECTION_PROFILE`, which lifts each term that
+`p3-security` charges below 112 bits:
+
+| Term | Before (P16 / P8) | `SELECTION_PROFILE` (P16 / P8) | Lever |
+|---|---|---|---|
+| batch-combination | 100.2 / 101.2 | 112.2 | batch PoW 16 / 15 |
+| ldt-query-phase | 102.7 / 100.3 | 112.6 / 112.3 | 24 queries and query PoW 18 / 34 queries and PoW 12 |
+| logup-fingerprint | 101.7 | 112.7 | lookup PoW 11 |
+| deep-ali | 109.8 | 112.8 | out-of-domain PoW 3 |
+| ldt-commit-phase | 109 / 110 | 112 | commit PoW 3 / 2 |
+| air-composition, collision | 116, 128 | 116, 128 | none needed |
+
+Every chunk shape (middle, first, last, single and census-only, for every `1 ≤ θ ≤ ν ≤ 16`) then
+has at least 110.0 bits with its terms summed (`full_chunks_keep_100_bits`, above the 109 that
+`100 + log2(512)` asks), and a whole proof at the caps at least 101.1 bits for every `ν`
+(`composed_bound_at_the_caps`), the global LogUp at 104.2. The grinding adds about 2^18 (P16) or
+2^15 (P8) hashes per chunk to the prover; at P16 the two extra queries should grow each chunk proof
+by under a tenth (not re-measured).
 
 ## Zero knowledge
 
@@ -232,8 +259,10 @@ are proven one after another, so it is one chunk's.
 | P8 | 256 | 16 / 9 | 1 | 2 | 20.4 s | 20.4 s | 170 ms | 2.48 MB | 6.2 GB |
 | P8 | 256 | 5 / 3 | 1 | 1 | 13.9 s | 13.9 s | 110 ms | 1.25 MB | 6.2 GB |
 
-Every chunk shape has 100.17 to 100.18 (P16) or 100.20 to 100.21 (P8) conjectured bits and 59.98 or
-50.98 proven list-decoding bits; the batch-combination term binds.
+The table was measured under the previous profile (the ballot's FRI parameters with batch PoW
+4 / 3), with 100.17 to 100.21 conjectured bits per chunk; it has not been re-run under
+`SELECTION_PROFILE` (§Soundness), whose chunks have 112.0 conjectured (the commit phase binds) and
+66.0 (P16) or 63.0 (P8) proven list-decoding bits.
 
 What the numbers say:
 - Linear in the chunk count, about 4.2 s of wall time per chunk at 32 threads (P16) and 2.5 s (P8),
@@ -258,8 +287,9 @@ What the numbers say:
   voter's earlier entry stays unselected; a single voter; a single entry; all dummies; the empty log
   (with and without lists); census-only chunks (five chunks); a voter whose entries straddle a
   chunk boundary in sorted order; the public API at the protocol capacities with `min_selected`.
-- Security: a full chunk at every tested `(ν, θ)` keeps 100 conjectured bits with
-  `SELECTION_BATCH_POW_BITS` and loses them with one bit fewer; the global LogUp term at the caps.
+- Security: every chunk shape for every `1 ≤ θ ≤ ν ≤ 16` keeps `100 + log2(512)` bits with its
+  terms summed under `SELECTION_PROFILE` and not under the ballot's parameters; a whole proof keeps
+  100 bits at the caps (census-only tails included); `T` binds the capacities.
 - ZK: `terminals_are_masked`, `two_proofs_differ`.
 - Robustness: strict wire, size cap, an overflowing length prefix, truncations and 120 byte flips
   (never a panic), chunks swapped, dropped, added, relabelled or spliced from another statement,

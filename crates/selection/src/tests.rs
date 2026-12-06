@@ -5,7 +5,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use circuit::blind::{BLIND_RING, unmasked_terminal};
+use circuit::blind::{BLIND_RING, unmasked_terminal_with};
 use circuit::stark::StarkError;
 use p3_field::PrimeCharacteristicRing;
 use rand::rngs::StdRng;
@@ -17,7 +17,7 @@ use crate::groups::with_disabled;
 use crate::hash::*;
 use crate::logup::{Challenges, census_fields};
 use crate::native::*;
-use crate::plan::{CENSUS_CAP, Caps, ChunkPublic, Range, ranges};
+use crate::plan::{CENSUS_CAP, Caps, ranges};
 use crate::proof::*;
 use crate::sort::{S_B, S_BND, S_DATA, S_ORD, S_PERM, S_RANGE};
 
@@ -362,6 +362,24 @@ fn wire_is_strict() {
     assert!(verify(&f.p, &huge).is_err());
 }
 
+/// `T` absorbs both capacities (and the version byte): capacities that derive the same chunks
+/// still give other challenges, so the blob is refused.
+#[test]
+fn seed_binds_the_capacities() {
+    let f = revotes(18);
+    let proof = prove_with_caps(&f.p, &f.w, CAPS).unwrap();
+    let wide = Caps {
+        entries: 8,
+        census: 16,
+    };
+    let table = f.p.census.len() + f.p.dummies.len();
+    assert_eq!(ranges(f.p.n(), table, wide), ranges(f.p.n(), table, CAPS));
+    assert!(matches!(
+        verify_with_caps(&f.p, wide, &proof),
+        Err(SelectionError::Stark(_))
+    ));
+}
+
 fn verify(p: &SelectionPublic, proof: &[u8]) -> Result<u64, SelectionError> {
     verify_with_caps(p, CAPS, proof)
 }
@@ -517,7 +535,9 @@ fn terminals_are_masked() {
         (0..st.tables.len())
             .map(|i| {
                 let published = proof.lookup_terminals[i].as_ref().map(|t| t.0);
-                let own = unmasked_terminal(&st.tables, i, &traces, &st.pvs, &proof, &pd.common);
+                let (tables, cfg) = (&st.tables, public_config());
+                let own =
+                    unmasked_terminal_with(&cfg, tables, i, &traces, &st.pvs, &proof, &pd.common);
                 assert!(own.is_some() && published.is_some(), "table {i}");
                 (published, own)
             })
@@ -533,89 +553,108 @@ fn terminals_are_masked() {
 
 // --- security ---
 
-/// A full chunk at the protocol capacities: `n` entries, a full table slice, both boundaries.
-fn full_chunk(nu: u8, theta: u8) -> Statement {
-    let caps = Caps::protocol(usize::from(nu));
-    let n = caps.entries;
-    let p = SelectionPublic {
-        eid: [1; 32],
-        handles: vec![[2; 32]; 3 * n],
-        ords: (0..3 * n as u32).collect(),
-        excluded: vec![],
-        census: (0..3 * CENSUS_CAP as u32)
-            .map(|i| {
-                let mut v = [0u8; 32];
-                v[28..].copy_from_slice(&i.to_be_bytes());
-                v
-            })
-            .collect(),
-        dummies: vec![],
-        nu,
-        theta,
-        flag_tags: vec![[3; 32]; usize::from(nu)],
-        flags: vec![0; 3 * n * usize::from(nu)],
-        min_selected: 0,
-    };
-    let table = p.table();
-    let r = Range {
-        e0: n,
-        e1: 2 * n,
-        c0: CENSUS_CAP,
-        c1: 2 * CENSUS_CAP,
-    };
-    let cp = ChunkPublic::new(
-        &p,
-        &r,
-        1,
-        3,
-        &table,
-        &p.excluded_bits(),
-        [4; 32],
-        [5; 32],
-        Some([6; 32]),
-        Some([7; 32]),
-        None,
-    );
-    Statement::new(cp).unwrap()
+/// The chunk shapes the plan derives at the protocol capacities: middle, first, last and single
+/// full chunks, and a census-only tail.
+fn chunk_shapes(nu: u8, theta: u8) -> Vec<(&'static str, Statement)> {
+    let ne = Caps::protocol(usize::from(nu)).entries;
+    let shapes = [
+        ("middle", ne, true, true),
+        ("first", ne, false, true),
+        ("last", ne, true, false),
+        ("single", ne, false, false),
+        ("census-only", 0, true, true),
+    ];
+    (shapes.into_iter())
+        .map(|(what, n, i, o)| {
+            let c = crate::security::placeholder(nu, theta, n, CENSUS_CAP, i, o);
+            (what, Statement::new(c).unwrap())
+        })
+        .collect()
 }
 
-/// A full chunk fills at most `2^14` T_keccak rows, keeps 100 conjectured bits under the
-/// selection profile for every warden count, and loses them with one batch PoW bit fewer.
+/// Every chunk shape for every `1 ≤ θ ≤ ν ≤ 16` fits `2^14` T_keccak rows and keeps 100 bits
+/// plus `log2(MAX_CHUNKS)`, all its error terms summed; the previous profile (the ballot's with
+/// batch PoW 4 / 3) does not.
 #[test]
 fn full_chunks_keep_100_bits() {
-    let mut fewer_fails = false;
-    for (nu, theta) in [(1, 1), (4, 2), (5, 3), (7, 3), (16, 6), (16, 16)] {
-        let st = full_chunk(nu, theta);
-        assert_eq!(st.heights[4], 1 << crate::plan::CHUNK_LOG_HEIGHT, "nu {nu}");
-        assert!(
-            st.heights
-                .iter()
-                .all(|&h| h <= 1 << crate::plan::CHUNK_LOG_HEIGHT)
-        );
-        let b = crate::security::bits(&st);
-        let fewer = crate::security::bits_with(&st, SELECTION_BATCH_POW_BITS - 1);
-        eprintln!(
-            "{} nu={nu} theta={theta} heights {:?}, batch PoW {SELECTION_BATCH_POW_BITS}: {b}; \
-             one bit fewer: {:.2}",
-            circuit::config::PROFILE,
-            st.heights,
-            fewer.conjectured
-        );
-        assert!(b.conjectured >= 100.0, "nu {nu}: {b}");
-        fewer_fails |= fewer.conjectured < 100.0;
+    let need = 100.0 + (crate::plan::MAX_CHUNKS as f64).log2();
+    let previous = circuit::config::Profile::with_batch_pow(if circuit::config::LOG_BLOWUP == 3 {
+        3
+    } else {
+        4
+    });
+    let mut lowest = f64::INFINITY;
+    for nu in 1..=16u8 {
+        for theta in 1..=nu {
+            for (what, st) in chunk_shapes(nu, theta) {
+                assert!(
+                    st.heights
+                        .iter()
+                        .all(|&h| h <= 1 << crate::plan::CHUNK_LOG_HEIGHT),
+                    "nu {nu} theta {theta} {what}: {:?}",
+                    st.heights
+                );
+                let bits = crate::security::chunk_bits(&st, &SELECTION_PROFILE);
+                assert!(
+                    bits >= need,
+                    "nu {nu} theta {theta} {what}: {bits:.2} {:?}",
+                    circuit::security::conjectured_terms(
+                        &SELECTION_PROFILE,
+                        &circuit::security::instance(&st.tables, &st.heights)
+                    )
+                );
+                lowest = lowest.min(bits);
+                if what == "middle" {
+                    assert_eq!(st.heights[4], 1 << crate::plan::CHUNK_LOG_HEIGHT);
+                    if theta == nu || theta == 1 {
+                        let old = crate::security::chunk_bits(&st, &previous);
+                        assert!(old < need, "nu {nu}: {old:.2}");
+                    }
+                }
+            }
+        }
     }
-    assert!(fewer_fails, "one batch PoW bit fewer also passes");
+    eprintln!(
+        "{} chunk bits, every term summed: at least {lowest:.2} (need {need:.2}); {}",
+        circuit::config::PROFILE,
+        crate::security::bits(&chunk_shapes(16, 16).swap_remove(0).1)
+    );
 }
 
-/// The global LogUp's Schwartz-Zippel term at the hard caps, over `F_{p^2}`.
+/// A whole proof keeps 100 bits at the hard caps, census-only tails included, for every `ν`.
 #[test]
-fn global_logup_term_at_the_caps() {
-    // Messages: two sends per entry, a receive per sorted row and per table row.
-    let msgs = (3 * MAX_ENTRIES + MAX_CENSUS) as f64;
-    let fields = crate::logup::PERM_FIELDS as f64;
-    let bits = 128.0 - (msgs * fields).log2();
-    eprintln!("global LogUp: {bits:.1} bits");
-    assert!(bits >= 100.0);
+fn composed_bound_at_the_caps() {
+    assert_eq!(
+        ranges(MAX_ENTRIES, MAX_CENSUS, Caps::protocol(16)).len(),
+        512
+    );
+    let cases = [
+        (MAX_ENTRIES, MAX_CENSUS),
+        (MAX_ENTRIES, 1),
+        (1, MAX_CENSUS),
+        (MAX_ENTRIES / 3, 2 * CENSUS_CAP + 1),
+    ];
+    let mut lowest = f64::INFINITY;
+    for nu in 1..=16u8 {
+        for theta in [1, nu.div_ceil(2), nu] {
+            for (n, table) in cases {
+                let caps = Caps::protocol(usize::from(nu));
+                assert!(ranges(n, table, caps).len() <= crate::plan::MAX_CHUNKS);
+                let b = crate::security::composed_security_bits(nu, theta, n, table);
+                assert!(
+                    b >= 100.0,
+                    "nu {nu} theta {theta} N {n} table {table}: {b:.2}"
+                );
+                lowest = lowest.min(b);
+            }
+        }
+    }
+    let global = crate::security::global_logup_bits(MAX_ENTRIES, MAX_CENSUS);
+    eprintln!(
+        "{} composed: at least {lowest:.2} bits; global LogUp {global:.2}",
+        circuit::config::PROFILE
+    );
+    assert!(global >= 100.0);
 }
 
 // --- H-OUT: handles open, tags bind the keys ---

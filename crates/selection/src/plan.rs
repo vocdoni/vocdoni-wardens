@@ -5,7 +5,7 @@
 use p3_keccak_air::NUM_ROUNDS;
 
 use crate::logup::Challenges;
-use crate::native::{PADS_PER_BLOCK, SelectionPublic};
+use crate::native::{MAX_CENSUS, MAX_ENTRIES, MAX_WARDENS, PADS_PER_BLOCK, SelectionPublic};
 
 /// T_keccak height of a full chunk, as the tally's: its LDE stays under about 12 GB at P16.
 pub const CHUNK_LOG_HEIGHT: u32 = 14;
@@ -58,6 +58,21 @@ impl Caps {
         }
     }
 }
+
+/// The most chunks a proof the verifier accepts can have: 512, from the table cap at any `ν`.
+pub const MAX_CHUNKS: usize = {
+    let (mut nu, mut most) = (1, 0);
+    while nu <= MAX_WARDENS {
+        let e = MAX_ENTRIES.div_ceil(Caps::protocol(nu).entries);
+        let t = MAX_CENSUS.div_ceil(CENSUS_CAP);
+        let m = if e > t { e } else { t };
+        if m > most {
+            most = m;
+        }
+        nu += 1;
+    }
+    most
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {

@@ -6,8 +6,10 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use circuit::blind::{RING_MAIN, RingValues, ring_hides};
-use circuit::config::{Challenge, Config, ConfigError, LOG_BLOWUP, ProverConfig, PublicConfig};
+use circuit::blind::{RING_MAIN, RingValues, ring_hides_with};
+use circuit::config::{
+    Challenge, Config, ConfigError, LOG_BLOWUP, Profile, ProverConfig, PublicConfig,
+};
 use circuit::stark::{self, StarkError};
 use circuit::tables::keccak::{KeccakTable, fill_keccak};
 use p3_batch_stark::{BatchProof, CommonData, ProverData};
@@ -29,9 +31,28 @@ use crate::plan::{BLOCK_LIMBS, Caps, ChunkPublic, Range, blocks, ranges};
 use crate::sort::{SortAir, SortRow, fill_sort, sort_contrib};
 use crate::table::{SelTable, fill_ring};
 
-/// Batch PoW of the selection profile: the fewest bits that keep a full chunk at 100 conjectured
-/// bits (`security::tests`), as the tally's.
-pub const SELECTION_BATCH_POW_BITS: usize = if LOG_BLOWUP == 3 { 3 } else { 4 };
+/// The selection profile: every site raised so a whole proof of up to `MAX_CHUNKS` chunks keeps
+/// 100 bits (README §Soundness, `security::composed_security_bits`).
+pub const SELECTION_PROFILE: Profile = if LOG_BLOWUP == 3 {
+    Profile {
+        queries: 34,
+        batch_pow: 15,
+        query_pow: 12,
+        commit_pow: 2,
+        lookup_pow: 11,
+        ood_pow: 3,
+    }
+} else {
+    Profile {
+        queries: 24,
+        batch_pow: 16,
+        query_pow: 18,
+        commit_pow: 3,
+        lookup_pow: 11,
+        ood_pow: 3,
+    }
+}
+.checked();
 /// `0x83` for P8, `0x84` for P16: never a ballot, tally (`0x5x`), complaint (`0x6x`) or zero
 /// (`0x7x`) version.
 pub const SELECTION_PROOF_VERSION: u8 = 0x80 | LOG_BLOWUP as u8;
@@ -67,7 +88,7 @@ pub enum SelectionError {
 }
 
 pub fn public_config() -> PublicConfig {
-    PublicConfig::with_batch_pow::<SELECTION_BATCH_POW_BITS>()
+    PublicConfig::with(&SELECTION_PROFILE)
 }
 
 /// One chunk in the blob: `D_x`, `C_{x+1}` unless last, and the chunk's proof bytes.
@@ -84,10 +105,12 @@ pub(crate) struct Blob {
     pub chunks: Vec<BlobChunk>,
 }
 
-/// `T = H("selection-challenge", statement digest || m || D_0 || … || D_{m−1})`.
-pub fn challenge_seed(digest: &[u8; 32], ds: &[[u8; 32]]) -> [u8; 32] {
-    let m = (ds.len() as u32).to_le_bytes();
-    let mut parts: Vec<&[u8]> = vec![digest, &m];
+/// `T = H("selection-challenge", statement digest || version || c_e || c_t || m || D_0 || … ||
+/// D_{m−1})`, the capacities and `m` as u32 LE.
+pub fn challenge_seed(digest: &[u8; 32], caps: Caps, ds: &[[u8; 32]]) -> [u8; 32] {
+    let u32le = |x: usize| (x as u32).to_le_bytes();
+    let (ce, ct, m) = (u32le(caps.entries), u32le(caps.census), u32le(ds.len()));
+    let mut parts: Vec<&[u8]> = vec![digest, &[SELECTION_PROOF_VERSION], &ce, &ct, &m];
     parts.extend(ds.iter().map(|d| &d[..]));
     wardens_crypto::h("selection-challenge", &parts)
 }
@@ -162,11 +185,15 @@ impl Statement {
         for _ in 0..PROVE_ATTEMPTS {
             let rho = RingValues::hedged(self.tables.len(), mix)?;
             fill_ring(&self.tables, traces, &rho);
-            let cfg = ProverConfig::hedged_with_batch_pow::<SELECTION_BATCH_POW_BITS>(mix)?;
+            let cfg = ProverConfig::hedged_with(&SELECTION_PROFILE, mix)?;
             let proof = stark::prove(&cfg, pd, &self.tables, traces, &self.pvs)?;
-            // The transcript up to the LogUp challenges does not depend on FRI parameters, so
-            // `ring_hides` replays it correctly under the selection profile.
-            if ring_hides(&self.tables, &self.pvs, &proof, &pd.common) {
+            if ring_hides_with(
+                &public_config(),
+                &self.tables,
+                &self.pvs,
+                &proof,
+                &pd.common,
+            ) {
                 return Ok(proof);
             }
         }
@@ -186,7 +213,7 @@ impl Statement {
             proof,
             &self.pvs,
         )?;
-        if !ring_hides(&self.tables, &self.pvs, proof, common) {
+        if !ring_hides_with(&public_config(), &self.tables, &self.pvs, proof, common) {
             return Err(SelectionError::BaseFieldChallenge);
         }
         Ok(())
@@ -449,7 +476,7 @@ impl<'a> Prover<'a> {
         let ds: Vec<[u8; 32]> = (commits.iter())
             .map(|c| digest_of(&permute(c.last().expect("one block at least"))))
             .collect();
-        let t = challenge_seed(&p.digest(), &ds);
+        let t = challenge_seed(&p.digest(), caps, &ds);
         Self {
             p,
             a,
@@ -667,7 +694,7 @@ pub(crate) fn verify_with_caps(
         return Err(SelectionError::Wire("n_selected above the entry count"));
     }
     let ds: Vec<[u8; 32]> = blob.chunks.iter().map(|c| c.d).collect();
-    let t = challenge_seed(&p.digest(), &ds);
+    let t = challenge_seed(&p.digest(), caps, &ds);
     let mut c_in = None;
     for (x, (r, c)) in rs.iter().zip(&blob.chunks).enumerate() {
         let n = (x + 1 == m).then_some(n_sel);

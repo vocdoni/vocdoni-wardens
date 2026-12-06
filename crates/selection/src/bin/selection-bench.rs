@@ -12,7 +12,7 @@ use selection::native::{
     Opening, SelectionPublic, SelectionWitness, flag_tag, handle, masked_flags, select,
 };
 use selection::plan::{Caps, ChunkPublic, Range, perms, ranges};
-use selection::proof::{SELECTION_BATCH_POW_BITS, Statement};
+use selection::proof::{SELECTION_PROFILE, Statement};
 use selection::{prove_selection, verify_selection};
 
 struct Args {
@@ -187,7 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         / 1e9;
     let bits = selection::security::bits(&st);
     println!(
-        "profile {PROFILE} (selection batch PoW {SELECTION_BATCH_POW_BITS}), N {}, nu {nu}, theta {}, \
+        "profile {PROFILE} ({SELECTION_PROFILE:?}), N {}, nu {nu}, theta {}, \
          census {census} + {} dummies, threads {threads}, parallel {}",
         p.n(),
         a.theta,
