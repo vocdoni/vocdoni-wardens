@@ -153,7 +153,7 @@ pub enum RelationError {
     #[error("the exclusion list is not strictly increasing positions of the log")]
     Excluded,
     #[error(
-        "fewer than theta zero entries, a dealer twice or 0, or a ctx that is not its dealer's"
+        "fewer than theta zero entries, a dealer twice or outside 1..=nu, or a ctx that is not its dealer's"
     )]
     Dealers,
     #[error("item {0}: h does not match the key")]
@@ -264,14 +264,20 @@ pub struct TallySecrets<'a> {
 }
 
 impl TallyPublic<'_> {
-    /// At least `theta` zero entries, one per dealer, each with its dealer's `ctx` (spec RC1: one
-    /// honest dealer among them makes the masks uniform).
-    pub fn check_dealers(&self, eid: &[u8; 32], theta: usize) -> Result<(), RelationError> {
+    /// At least `theta` zero entries, one per dealer of `1..=nu`, each with its dealer's `ctx`
+    /// (spec RC1: one honest dealer among them makes the masks uniform).
+    pub fn check_dealers(
+        &self,
+        eid: &[u8; 32],
+        nu: usize,
+        theta: usize,
+    ) -> Result<(), RelationError> {
         let mut dealers: Vec<u8> = self.zeros.iter().map(|z| z.dealer).collect();
         dealers.sort_unstable();
         let ok = theta >= 1
             && self.zeros.len() >= theta
             && dealers.windows(2).all(|w| w[0] < w[1])
+            && dealers.iter().all(|&d| (1..=nu).contains(&usize::from(d)))
             && self.zeros.iter().all(|z| z.is_dealers(eid));
         ok.then_some(()).ok_or(RelationError::Dealers)
     }

@@ -24,6 +24,8 @@ const EID: [u8; 32] = [0xE1; 32];
 const FREEZE: [u8; 32] = [0xF1; 32];
 /// The chunk budget of the chunk-level tests.
 const CAP: usize = 6;
+/// The fixtures' committee size: dealers and wardens are `1..=NU`.
+const NU: usize = 16;
 
 /// Warden `warden`'s view of a tally: the log with masked flags, `X`, the zero entries, every
 /// key, `Kf` and the true sum.
@@ -37,6 +39,7 @@ struct Fixture {
     excluded: Vec<u32>,
     zeros: Vec<ZeroEntry>,
     zero_keys: Vec<[u8; 32]>,
+    nu: usize,
     theta: usize,
     kf: [u8; 32],
     hf: [u8; 32],
@@ -83,6 +86,7 @@ impl Fixture {
             excluded: excluded.to_vec(),
             zeros,
             zero_keys,
+            nu: NU,
             theta: 1,
             kf,
             hf: flag_tag(warden, &kf),
@@ -129,7 +133,7 @@ impl Fixture {
     }
 
     fn params(&self) -> TallyParams {
-        TallyParams::with_capacity(EID, self.lanes, self.theta, self.cap)
+        TallyParams::with_capacity(EID, self.lanes, self.nu, self.theta, self.cap)
     }
 
     fn m(&self) -> usize {
@@ -390,7 +394,7 @@ fn honest_tallies_verify_their_sum_only() {
         };
         assert!(stark_err(v.verify(&freeze, &proof)), "freeze digest");
         // Another eid: the zero entries' ctx are no longer their dealers'.
-        let eid = TallyVerifier::new(TallyParams::with_capacity([2; 32], fx.lanes, 1, fx.cap));
+        let eid = TallyVerifier::new(TallyParams::with_capacity([2; 32], fx.lanes, NU, 1, fx.cap));
         assert!(eid.verify(&fx.public(), &proof).is_err(), "eid");
         let warden = TallyPublic {
             warden: fx.warden + 1,
@@ -485,6 +489,7 @@ fn sums_reconstruct_the_selected_tally() {
                 excluded: excluded.to_vec(),
                 zeros,
                 zero_keys,
+                nu: usize::from(nu),
                 theta: usize::from(theta),
                 kf,
                 hf: flag_tag(i, &kf),
@@ -677,7 +682,7 @@ fn inputs_are_checked() {
         v.verify(&TallyPublic { zeros: &many, ..p }, &proof),
         RelationError::Shape,
     );
-    let lanes7 = TallyVerifier::new(TallyParams::with_capacity(EID, 7, 1, CAP));
+    let lanes7 = TallyVerifier::new(TallyParams::with_capacity(EID, 7, NU, 1, CAP));
     rel(lanes7.verify(&p, &proof), RelationError::Shape);
     // The prover refuses a wrong Kf, a missing key or a false sum before any STARK work.
     let pv = TallyProver::new(fx.params());
@@ -718,8 +723,8 @@ fn inputs_are_checked() {
     ));
 }
 
-/// A tally needs `θ` zero entries of distinct dealers, each with its dealer's `ctx`: `θ − 1`, a
-/// dealer twice, another nonce or dealer 0 are refused by the prover and the verifier.
+/// A tally needs `θ` zero entries of distinct dealers in `1..=ν`, each with its dealer's `ctx`:
+/// `θ − 1`, a dealer twice, another nonce, dealer 0 or `ν + 1` are refused by both sides.
 #[test]
 fn zero_dealers_are_checked() {
     let fx = Fixture::new(48, WARDEN, 2, 5, &[1], 3).with_cap(8);
@@ -729,6 +734,7 @@ fn zero_dealers_are_checked() {
     };
     let proof = theta(3).prove();
     theta(3).verify(&proof).unwrap();
+    Fixture { nu: 3, ..theta(3) }.verify(&proof).unwrap();
     let dealers = |r: Result<(), TallyError>| {
         matches!(r, Err(TallyError::RelationV2(RelationError::Dealers)))
     };
@@ -747,6 +753,12 @@ fn zero_dealers_are_checked() {
     let mut zero = theta(1);
     zero.zeros[0] = zero_entry(WARDEN, 0, [9; 32], [9; 32], &[1, 2]);
     cases.push(("dealer 0", zero));
+    // Dealers 1, 2, 3 with `ν = 2`; `ν = 3` accepts them.
+    let over = Fixture { nu: 2, ..theta(3) };
+    cases.push(("a dealer above nu", over));
+    let mut over = theta(1);
+    over.zeros[0] = zero_entry(WARDEN, 17, [9; 32], [9; 32], &[1, 2]);
+    cases.push(("dealer nu + 1", over));
     for (what, f) in cases {
         assert!(dealers(f.verify(&proof)), "{what}: verifier");
         assert!(dealers(prover(&f)), "{what}: prover");
@@ -877,7 +889,7 @@ fn chunk_count_is_capped() {
     };
     let entry = LogEntry { ballot: b, flag: 0 };
     let zeros = [zero_entry(WARDEN, 1, [1; 32], [1; 32], &[0, 0])];
-    let v = TallyVerifier::new(TallyParams::with_capacity(EID, 2, 1, 2));
+    let v = TallyVerifier::new(TallyParams::with_capacity(EID, 2, NU, 1, 2));
     // At budget 2 each log chunk holds one entry and its pad block.
     for (n, refused) in [(MAX_CHUNKS - 1, false), (MAX_CHUNKS, true)] {
         let log = vec![entry.clone(); n];

@@ -69,21 +69,23 @@ pub fn public_config() -> PublicConfig {
 
 const _: () = assert!(FULL_CHUNK_ENTRIES + FULL_CHUNK_ENTRIES.div_ceil(8) == CHUNK_BUDGET);
 
-/// The election side of a tally: `eid`, the lane count `L` and the threshold `θ`, the fewest
-/// zero entries (one per dealer) a tally takes.
+/// The election side of a tally: `eid`, the lane count `L`, the committee size `ν` (dealers are
+/// `1..=ν`) and the threshold `θ`, the fewest zero entries (one per dealer) a tally takes.
 #[derive(Clone, Debug)]
 pub struct TallyParams {
     pub eid: [u8; 32],
     pub lanes: usize,
+    pub nu: usize,
     pub theta: usize,
     cap: usize,
 }
 
 impl TallyParams {
-    pub fn new(eid: [u8; 32], lanes: usize, theta: usize) -> Self {
+    pub fn new(eid: [u8; 32], lanes: usize, nu: usize, theta: usize) -> Self {
         Self {
             eid,
             lanes,
+            nu,
             theta,
             cap: CHUNK_BUDGET,
         }
@@ -91,10 +93,17 @@ impl TallyParams {
 
     /// A smaller chunk budget, so tests prove multi-chunk tallies in milliseconds.
     #[cfg(test)]
-    pub(crate) fn with_capacity(eid: [u8; 32], lanes: usize, theta: usize, cap: usize) -> Self {
+    pub(crate) fn with_capacity(
+        eid: [u8; 32],
+        lanes: usize,
+        nu: usize,
+        theta: usize,
+        cap: usize,
+    ) -> Self {
         Self {
             eid,
             lanes,
+            nu,
             theta,
             cap,
         }
@@ -113,7 +122,7 @@ impl TallyParams {
         if !canonical(p.sum, self.lanes) {
             return Err(RelationError::Encoding.into());
         }
-        p.check_dealers(&self.eid, self.theta)?;
+        p.check_dealers(&self.eid, self.nu, self.theta)?;
         let items = p.chunk_items(self.lanes, self.cap)?;
         if items.len() > MAX_CHUNKS {
             return Err(RelationError::Shape.into());
