@@ -1845,6 +1845,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "selection"
+version = "0.1.0"
+dependencies = [
+ "ballot",
+ "circuit",
+ "getrandom 0.4.3",
+ "p3-air",
+ "p3-batch-stark",
+ "p3-field",
+ "p3-keccak-air",
+ "p3-lookup",
+ "p3-matrix",
+ "p3-maybe-rayon",
+ "postcard",
+ "rand 0.10.4",
+ "rayon",
+ "serde",
+ "thiserror",
+ "wardens-crypto",
+ "zeroize",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
