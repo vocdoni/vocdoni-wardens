@@ -10,6 +10,8 @@ pub enum FailReason {
     SelectionFailed,
     /// Verified elections: fewer than `min_selected` ballots count (RM1).
     BelowMinSelected,
+    /// Verified elections: a dummy identity gave no admissible ballot, checked before `Ready`.
+    DummiesUnprovable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +42,7 @@ impl ElectionState {
             ElectionState::Failed(FailReason::Inconsistent) => "failed_inconsistent",
             ElectionState::Failed(FailReason::SelectionFailed) => "failed_selection",
             ElectionState::Failed(FailReason::BelowMinSelected) => "failed_below_min_selected",
+            ElectionState::Failed(FailReason::DummiesUnprovable) => "failed_dummies_unprovable",
         }
     }
 
@@ -55,6 +58,7 @@ impl ElectionState {
             "failed_inconsistent" => ElectionState::Failed(FailReason::Inconsistent),
             "failed_selection" => ElectionState::Failed(FailReason::SelectionFailed),
             "failed_below_min_selected" => ElectionState::Failed(FailReason::BelowMinSelected),
+            "failed_dummies_unprovable" => ElectionState::Failed(FailReason::DummiesUnprovable),
             _ => return None,
         })
     }

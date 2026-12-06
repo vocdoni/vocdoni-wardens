@@ -11,7 +11,8 @@ use wardens_protocol::wire::DummyMaterial;
 
 /// Builds one dummy ballot: a package v4 under a fresh handle of `voter_id` (whose secret
 /// material is `material`), its opening and a valid ballot proof. Runs on a blocking thread;
-/// the hub admits the result like any ballot before it offers it.
+/// the hub admits the result like any ballot before it offers it. Once per dummy identity
+/// after the key ceremony, an `Err` or an inadmissible ballot fails the election.
 pub trait DummyProver: Send + Sync {
     fn prove(
         &self,

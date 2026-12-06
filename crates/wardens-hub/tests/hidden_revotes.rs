@@ -466,10 +466,12 @@ async fn a_voters_packages_are_arranged_like_anyones_and_keep_their_intake_order
     c.kill().await;
 }
 
-/// Fails its first `fail` proofs, then proves `bad` dummy ballots for an id outside both rolls
-/// (admission refuses them), then proves honestly.
+/// Proves its first `skip` honestly (the check before Ready), then fails `fail` proofs, then
+/// proves `bad` dummy ballots for an id outside both rolls (admission refuses them), then
+/// proves honestly.
 struct Flaky {
     calls: std::sync::atomic::AtomicUsize,
+    skip: usize,
     fail: usize,
     bad: usize,
 }
@@ -482,6 +484,9 @@ impl wardens_hub::dummy::DummyProver for Flaky {
         material: &wardens_protocol::wire::DummyMaterial,
     ) -> Result<BallotEnvelope, String> {
         let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let Some(n) = n.checked_sub(self.skip) else {
+            return dummy_prover().prove(keys, voter_id, material);
+        };
         if n < self.fail {
             return Err("prover down".into());
         }
@@ -499,18 +504,20 @@ async fn an_epoch_waits_for_every_drawn_dummy() {
     // R3: two or three dummies per epoch. The prover fails three times (a draw half-fails),
     // then two of its ballots fail admission; the epoch holds, the submission waits, and it is
     // offered only with every drawn dummy.
-    let flaky = Arc::new(Flaky {
-        calls: Default::default(),
-        fail: 3,
-        bad: 2,
-    });
-    let p = flaky.clone();
-    let c = cluster("hr-dummies-held", move |cfg| cfg.dummy_prover = Some(p)).await;
     let mut o = org(34, |r| {
         r.epoch_secs = 2;
         r.dummies_min = 2;
         r.dummies_max = 3;
     });
+    let skip = o.dummies.len();
+    let flaky = Arc::new(Flaky {
+        calls: Default::default(),
+        skip,
+        fail: 3,
+        bad: 2,
+    });
+    let p = flaky.clone();
+    let c = cluster("hr-dummies-held", move |cfg| cfg.dummy_prover = Some(p)).await;
     let vks = c.ready(&mut o).await;
     let e = o.ballot(&vks, 0, &[1]);
     let r = submit(&c, &o, std::slice::from_ref(&e)).await.unwrap();
@@ -521,10 +528,48 @@ async fn an_epoch_waits_for_every_drawn_dummy() {
         (3..=4).contains(&b.digests.len()),
         "the package and every dummy"
     );
-    assert!(flaky.calls.load(std::sync::atomic::Ordering::SeqCst) >= 7);
+    assert!(flaky.calls.load(std::sync::atomic::Ordering::SeqCst) >= skip + 7);
     // Nothing was logged while the dummies were short.
     let log = slots(&c, &o).await;
     assert!(log.iter().all(|b| (2..=4).contains(&b.len())), "{log:?}");
+    c.kill().await;
+}
+
+/// Refuses one dummy identity, as a prover does for a material that gives no valid ballot.
+struct RefuseOne(wardens_protocol::VoterId);
+
+impl wardens_hub::dummy::DummyProver for RefuseOne {
+    fn prove(
+        &self,
+        keys: &wardens_protocol::ceremony::VerifiedKeySet,
+        voter_id: &wardens_protocol::VoterId,
+        material: &wardens_protocol::wire::DummyMaterial,
+    ) -> Result<BallotEnvelope, String> {
+        if *voter_id == self.0 {
+            return Err("no valid ballot for this dummy".into());
+        }
+        dummy_prover().prove(keys, voter_id, material)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dummy_that_cannot_vote_fails_the_election_before_ready() {
+    // Every dummy identity proves one admissible ballot after the key ceremony; one that cannot
+    // fails the election there, before any epoch could be held for it.
+    let mut o = org(36, |r| r.epoch_secs = 3600);
+    let bad = o.dummies[1].voter_id();
+    let c = cluster("hr-dummy-unprovable", move |cfg| {
+        cfg.dummy_prover = Some(Arc::new(RefuseOne(bad)))
+    })
+    .await;
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &o.create()).await;
+    c.http
+        .wait_state(&o.eid(), sc(Duration::from_secs(30)), |s| s.is_terminal())
+        .await;
+    assert_eq!(
+        c.http.info(&o.eid()).await.state,
+        ElectionState::Failed(FailReason::DummiesUnprovable)
+    );
     c.kill().await;
 }
 

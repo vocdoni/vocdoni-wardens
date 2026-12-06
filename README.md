@@ -256,10 +256,12 @@ The claim does not cover (RH5):
   `max_epoch_intake` and `min_selected` (`RevoteParams`, signed with the params). The organizer
   hands the hub each dummy's secret material in `CreateElection.dummies`; the hub derives the
   ids, checks them against `dummy_root` and refuses a dummy that is also in the census.
-  `GET /census` serves both lists. A verified election also needs `nu >= 3 theta - 2` (2 theta - 1
-  sums at the tally with theta - 1 wardens withholding): the hub refuses it at creation and a
-  warden at the key ceremony (`ParamsError::LivenessMargin`), and the hub needs a
-  `DummyProver`.
+  `GET /census` serves both lists. After the key ceremony, before `Ready`, the hub proves one
+  ballot per dummy identity and runs it through admission (nothing is logged); an identity that
+  gives none fails the election (`DummiesUnprovable`). A verified election also needs
+  `nu >= 3 theta - 2` (2 theta - 1 sums at the tally with theta - 1 wardens withholding): the
+  hub refuses it at creation and a warden at the key ceremony (`ParamsError::LivenessMargin`),
+  and the hub needs a `DummyProver`.
 - **Epochs.** From `start`, every `epoch_secs` the hub ends an epoch, whether or not anyone
   submitted (B5). First it needs that epoch's dummy ballots: a uniformly random number in
   `dummies_min..=dummies_max`, drawn once from private randomness, each for a uniformly drawn

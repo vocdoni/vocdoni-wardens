@@ -397,6 +397,8 @@ struct Worker {
     selection_retry_at: i64,
     /// R4: the key openings, dummy secrets and flag keys are sealed under (verified only).
     secret: Option<crate::secrets::ElectionKey>,
+    /// Every dummy identity proved an admissible ballot (checked once, before `Ready`).
+    dummies_checked: bool,
     /// R1: the last intake sequence number given out.
     last_seq: u64,
     /// Submissions taken into an epoch queue by this worker (seeds the test-hook draws).
@@ -495,6 +497,7 @@ impl Worker {
             selection_failures: 0,
             selection_retry_at: 0,
             secret: None,
+            dummies_checked: false,
             last_seq: 0,
             intake_count: 0,
             draw: Box::new(wardens_crypto::os_rng()),
@@ -821,6 +824,28 @@ impl Worker {
     async fn try_ready(&mut self) -> Step {
         let (eid, nu, digest) = (self.eid, usize::from(self.params.nu), self.params_digest);
         let verified = self.params.verified();
+        if verified && !self.dummies_checked {
+            let all_in = self
+                .app
+                .db
+                .read(move |c| {
+                    let acks = store::flag_acks(c, &eid)?
+                        .len()
+                        .min(store::zero_digests(c, &eid)?.len());
+                    Ok(store::keys(c, &eid)?.len() == nu && acks == nu)
+                })
+                .await;
+            match all_in {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(e) => return self.db_failed("load key ceremony", &e),
+            }
+            if let Err(e) = self.check_dummies().await {
+                tracing::error!(election = %self.eid_hex(), error = %e, "a dummy identity gives no admissible ballot");
+                return self.fail(FailReason::DummiesUnprovable).await;
+            }
+            self.dummies_checked = true;
+        }
         let r = self
             .app
             .db
@@ -856,6 +881,43 @@ impl Worker {
             Ok(false) => Ok(()),
             Err(e) => self.db_failed("store key", &e),
         }
+    }
+
+    /// Proves one ballot per dummy identity and runs it through admission, so a dummy that cannot
+    /// vote fails the election before `Ready` instead of holding an epoch later.
+    async fn check_dummies(&self) -> Result<(), String> {
+        let (Some(prover), Some(key)) = (self.app.config.dummy_prover.clone(), self.secret.clone())
+        else {
+            return Err("no dummy prover or election key".into());
+        };
+        let (eid, params) = (self.eid, (*self.params).clone());
+        let (keys, secrets) = self
+            .app
+            .db
+            .read(move |c| Ok((store::keys(c, &eid)?, store::dummy_secrets(c, &eid)?)))
+            .await
+            .map_err(|e| e.to_string())?;
+        let vks = ElectionKeySet { params, keys }
+            .verify(&self.app.registry.trusted, None)
+            .map_err(|e| e.to_string())?;
+        let census = match self.app.ctx(&eid).await {
+            Ok(Some(c)) => c.census.clone(),
+            Ok(None) => return Err("no election context".into()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let validator = self.app.validator.clone();
+        tokio::task::spawn_blocking(move || {
+            for (id, sealed) in &secrets {
+                let material = crate::secrets::unseal_dummy(&key, &eid, id, sealed)
+                    .ok_or("dummy secret does not open")?;
+                let env = prover.prove(&vks, id, &material)?;
+                crate::admission::admit_owned(&vks.params, &census, validator.as_ref(), vec![env])
+                    .map_err(|e| format!("dummy ballot failed admission: {e:?}"))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     /// Verified elections entering (or resuming) `Ready`: the key set dummies are built on,
