@@ -283,7 +283,7 @@ async fn binaries_run_a_verified_election() {
             dummy_count: DUMMIES,
             epoch_secs: EPOCH_SECS,
             dummies_min: 1,
-            dummies_max: 1,
+            dummies_max: 2,
             max_epoch_intake: 16,
             min_selected: 2,
         },
@@ -407,7 +407,10 @@ async fn binaries_run_a_verified_election() {
     let bad = pkg_digest(&envelopes[2].package);
     assert_eq!(r.quarantined, vec![bad]);
     let logged: Vec<_> = r.batches.iter().flat_map(|b| b.digests.clone()).collect();
-    assert_eq!(logged.len(), 3, "two ballots and the epoch's dummy");
+    assert!(
+        (3..=4).contains(&logged.len()),
+        "two ballots and the epoch's dummies"
+    );
     let (index, proof) = wait_until("rejected", Duration::from_secs(120), || async move {
         match c.package_status(&eid, &bad).await.ok()? {
             PackageStatus::Rejected { index, proof } => Some((index, proof)),
@@ -459,7 +462,7 @@ async fn binaries_run_a_verified_election() {
         .await
         .expect("verified election");
     assert_eq!((out.state, out.tally), (ElectionState::Finished, tally));
-    let data = fetch_verified_election_data(&client, &eid, false, &cv)
+    let data = fetch_verified_election_data(&client, &eid, &trusted, false, &cv)
         .await
         .expect("fetch");
     let vs = Verifiers {

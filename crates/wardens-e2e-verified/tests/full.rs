@@ -177,8 +177,9 @@ async fn honest_election_with_hidden_revotes() {
         for env in batch {
             assert!(digests.contains(&pkg_digest(&env.package)), "epoch {k}");
         }
-        // The epoch's dummy rides along.
-        assert_eq!(digests.len(), batch.len() + 1, "epoch {k}");
+        // The epoch's one or two dummies ride along.
+        let dummies = digests.len() - batch.len();
+        assert!((1..=2).contains(&dummies), "epoch {k}: {dummies} dummies");
     }
     eprintln!("3 epochs admitted in {:?}", t.elapsed());
 
@@ -226,9 +227,15 @@ async fn honest_election_with_hidden_revotes() {
     assert!(out.partials >= 2 * usize::from(THETA) - 1, "{out:?}");
 
     let t = Instant::now();
-    let data = fetch_verified_election_data(&c.client, &e.id(), true, verifiers(None).complaints)
-        .await
-        .expect("fetch");
+    let data = fetch_verified_election_data(
+        &c.client,
+        &e.id(),
+        &c.trusted,
+        true,
+        verifiers(None).complaints,
+    )
+    .await
+    .expect("fetch");
     let check_with = |d: &VerifiedElectionData, v: Option<&dyn BallotValidator>, r: &Digest| {
         verify_ballot_included(&c.trusted, &e.policy.wardens, r, d, &verifiers(v))
     };

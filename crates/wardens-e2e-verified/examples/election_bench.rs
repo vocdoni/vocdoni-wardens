@@ -247,9 +247,15 @@ async fn main() {
         .expect("verify with audit");
     let verify_audit = t.elapsed();
     let t = Instant::now();
-    let data = fetch_verified_election_data(&c.client, &e.id(), false, verifiers(None).complaints)
-        .await
-        .expect("fetch");
+    let data = fetch_verified_election_data(
+        &c.client,
+        &e.id(),
+        &c.trusted,
+        false,
+        verifiers(None).complaints,
+    )
+    .await
+    .expect("fetch");
     let fetch = t.elapsed();
     let receipt = pkg_digest(&envs[0].package);
     let t = Instant::now();

@@ -184,14 +184,14 @@ pub struct Revotes {
 }
 
 impl Default for Revotes {
-    /// One dummy ballot per epoch among three dummy voters; epochs of an hour, so only
-    /// submissions (with `epoch_per_submission`) and the close end them.
+    /// One or two dummy ballots per epoch (the params need `dummies_max > dummies_min`) among three
+    /// dummy voters; epochs of an hour, so only submissions and the close end them.
     fn default() -> Self {
         Revotes {
             dummies: 3,
             epoch_secs: 3600,
             dummies_min: 1,
-            dummies_max: 1,
+            dummies_max: 2,
             max_epoch_intake: 64,
             min_selected: 1,
         }
@@ -288,6 +288,7 @@ impl Cluster {
             Some(p) => p.clone(),
             None => Arc::new(WardensSelectionProver),
         });
+        cfg.selection_verifier = Some(Arc::new(WardensSelectionVerifier));
         cfg.zero_verifier = Some(Arc::new(WardensZeroVerifier));
         cfg.hooks = HubHooks {
             epoch_per_submission: !setup.clocked_epochs,

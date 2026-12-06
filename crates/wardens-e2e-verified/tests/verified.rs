@@ -233,9 +233,15 @@ async fn excluded_last_ballot_does_not_resurrect_the_earlier_one() {
     assert_eq!((out.state, out.excluded), (ElectionState::Finished, 1));
     assert_eq!(out.tally, tally);
 
-    let data = fetch_verified_election_data(&c.client, &e.id(), false, &WardensComplaintVerifier)
-        .await
-        .expect("fetch");
+    let data = fetch_verified_election_data(
+        &c.client,
+        &e.id(),
+        &c.trusted,
+        false,
+        &WardensComplaintVerifier,
+    )
+    .await
+    .expect("fetch");
     assert_eq!(
         inclusion(&c, &e, &data, &revote[0].package),
         BallotInclusion::Excluded
@@ -317,7 +323,7 @@ async fn bad_ciphertexts_are_rejected_at_admission_by_proven_complaints() {
     );
 
     let tally = close_and_tally(&c, &e, &honest_votes).await;
-    let data = fetch_verified_election_data(&c.client, &e.id(), true, &cv)
+    let data = fetch_verified_election_data(&c.client, &e.id(), &c.trusted, true, &cv)
         .await
         .expect("fetch");
     let req = data.evidence.request.as_ref().expect("freeze request");
@@ -683,9 +689,15 @@ async fn lying_nack_is_readmitted_after_the_quarantine_timeout() {
     );
     let tally = close_and_tally(&c, &e, &ballots).await;
     check_forgery(&e, LIAR, &forged);
-    let data = fetch_verified_election_data(&c.client, &e.id(), false, &WardensComplaintVerifier)
-        .await
-        .expect("fetch");
+    let data = fetch_verified_election_data(
+        &c.client,
+        &e.id(),
+        &c.trusted,
+        false,
+        &WardensComplaintVerifier,
+    )
+    .await
+    .expect("fetch");
     match inclusion(&c, &e, &data, &envs[0].package) {
         BallotInclusion::Included { tally: t, .. } => assert_eq!(t, tally),
         other => panic!("{other:?}"),
@@ -714,9 +726,15 @@ async fn forged_complaint_is_refused() {
     close_and_tally(&c, &e, &ballots).await;
 
     let ctx = check_forgery(&e, LIAR, &forged);
-    let data = fetch_verified_election_data(&c.client, &e.id(), false, &WardensComplaintVerifier)
-        .await
-        .expect("fetch");
+    let data = fetch_verified_election_data(
+        &c.client,
+        &e.id(),
+        &c.trusted,
+        false,
+        &WardensComplaintVerifier,
+    )
+    .await
+    .expect("fetch");
     // The listed package is a logged one (a voter's or a dummy's: the epoch shuffles them).
     let p = &e.policy.wardens;
     let listed = (data.evidence.batches.iter().flatten()).any(|b| {
@@ -759,11 +777,14 @@ fn kind(s: &PackageStatus) -> &'static str {
 }
 
 /// Voter 0 casts `p` while watched; in a later epoch it votes again (`revote`) or voter 1 votes
-/// instead. Clocked epochs of `EPOCH` seconds, one dummy each, real ballot and dummy proofs.
+/// instead. Clocked epochs of `EPOCH` seconds, one or two seeded dummies each, real ballot and
+/// dummy proofs.
 async fn coerced_run(name: &str, revote: bool) -> Seen {
     const EPOCH: u64 = 8;
     let s = Setup {
         clocked_epochs: true,
+        // The same draws in both runs, so the dummy counts do not differ by noise either.
+        epoch_seed: Some(0x5EED),
         ..setup(patient())
     };
     let c = Cluster::start_with(name, NU, s).await;
@@ -822,7 +843,10 @@ async fn a_hidden_revote_leaves_nothing_a_coercer_can_see() {
     assert_eq!(with.answer, (1, 0, 0), "{with:?}");
     assert_eq!(with.at_boundary, vec![true, true], "{with:?}");
     assert_eq!(with.statuses, vec!["logged", "logged"], "{with:?}");
-    assert_eq!(with.sizes, vec![2, 2], "one dummy per epoch: {with:?}");
+    assert!(
+        with.sizes.iter().all(|n| (2..=3).contains(n)),
+        "one ballot and one or two dummies per epoch: {with:?}"
+    );
     assert_eq!(with.resent, vec![(0, AdmissionError::DuplicatePackage)]);
     assert_eq!(with, without);
 }

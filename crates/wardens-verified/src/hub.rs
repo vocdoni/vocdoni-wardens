@@ -11,7 +11,7 @@ use anyhow::{Context, anyhow};
 use circuit::validator::StarkValidator;
 use clap::Parser;
 use complaint::wardens::WardensComplaintVerifier;
-use selection::wardens::WardensSelectionProver;
+use selection::wardens::{WardensSelectionProver, WardensSelectionVerifier};
 use tally_poc::wardens::WardensTallyVerifier;
 use wardens_hub::{HubConfig, HubHandle, RegisteredWarden};
 use wardens_protocol::params::parse_warden_list;
@@ -113,7 +113,7 @@ fn secs(v: Option<u64>, target: &mut Duration) {
 }
 
 /// The hub config of `args` with `validator`, the dummy prover over it, the selection prover and
-/// the zero, tally and complaint verifiers.
+/// the selection, zero, tally and complaint verifiers.
 pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Result<HubConfig> {
     let text = std::fs::read_to_string(&args.registry)
         .with_context(|| format!("reading registry {}", args.registry.display()))?;
@@ -173,6 +173,7 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
     cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
     cfg.selection_prover = Some(Arc::new(WardensSelectionProver));
+    cfg.selection_verifier = Some(Arc::new(WardensSelectionVerifier));
     cfg.zero_verifier = Some(Arc::new(WardensZeroVerifier));
     Ok(cfg)
 }
