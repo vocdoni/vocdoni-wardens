@@ -110,12 +110,13 @@ A dealer proves once per election, and a verifier checks `ν` zero proofs.
 
 ## Tests
 
-`cargo test --release -p zero -- --test-threads=2` (25 tests):
+`cargo test --release -p zero -- --test-threads=2` (26 tests):
 - Python KATs (`scripts/kat.py`, `hashlib.shake_256` only) for `t_d` and for one sharing's `e` and `h`
   under a given ctx; parameter and package parsing checks.
 - Honest proofs for `(ν, θ, L)` in `(1,1,1)`, `(4,2,1)`, `(5,2,2)`, `(7,3,2)`, `(16,6,6)`, `(16,8,2)`;
   the shares open like ballot shares and interpolate to 0 from any `2θ − 1` wardens.
-- Binding: a ciphertext, the nonce, `e` or `h` changed after proving, another dealer index, eid or `θ`.
+- Binding: a ciphertext, the nonce, `e` or `h` changed after proving, another dealer index, eid or `θ`;
+  a degree-4 dealing proved under `θ = 3` is refused under `θ = 2`.
 - Robustness: strict wire, 200 byte flips and truncations never panic, size cap.
 - Security: every shape up to `ν = 16`, `L = 6`, `θ = 8` keeps 100 conjectured bits (102.68 at P16,
   100.33 at P8).

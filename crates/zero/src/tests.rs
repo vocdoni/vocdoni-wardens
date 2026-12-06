@@ -241,6 +241,24 @@ fn proof_binds_the_package() {
     assert!(other(theta, c.dealer).is_err(), "another degree bound");
 }
 
+/// A dealing of degree 4 proved under `θ = 3` is refused under the election's `θ = 2`, whose
+/// wardens reconstruct from 3 sums; the package itself parses under either.
+#[test]
+fn neg_proof_for_a_higher_degree_bound() {
+    let c = case(5, 3, 2, 12);
+    let proof = prove_zero(&c.params, c.dealer, &c.bytes, &c.wit).unwrap();
+    verify(&c, &proof).unwrap();
+    let lower = ZeroParams {
+        theta: 2,
+        ..c.params
+    };
+    ZeroPublic::from_package(&lower, c.dealer, &c.bytes).unwrap();
+    assert!(matches!(
+        verify_zero(&lower, c.dealer, &c.bytes, &proof),
+        Err(ZeroError::Stark(_))
+    ));
+}
+
 #[test]
 fn prover_checks_the_relation() {
     let c = small(11);

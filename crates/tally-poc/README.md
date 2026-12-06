@@ -400,7 +400,9 @@ profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 68 tests):
   the block (`TAL-FLAG`), a zero entry weighted 2 (`TAL-ZW`), an unweighted product and a changed `e`
   (`TAL-SUM`), pads of another key (`TAL-KF`), `kf` switched after the tag row (`TAL-KFC`), a `Kf` that
   does not match `hf` (`TAL-HF`), the pad of another block (`TAL-BIDX`), a forged pad on the pad row
-  (`TAL-PAD`) and after it (`TAL-PKEEP`), and the v1 cheats ported to v2 (`TAL-H`, `TAL-CTX`, `TAL-IDX`,
+  (`TAL-PAD`) and after it (`TAL-PKEEP`), a pad row whose block index has a nonzero high word, a pad
+  or tag message one byte longer (`TAL-BLK`), a pad row under the tag's kind (`TAL-IDX`), and the v1
+  cheats ported to v2 (`TAL-H`, `TAL-CTX`, `TAL-IDX`,
   `TAL-BLK`, `TAL-T`, `TAL-K`, `TAL-ZERO`, `TAL-CIN`, `TAL-OPEN`, `TAL-CANON` twice, `TAL-COUT`,
   `TAL-REVEAL`; `TAL-RECV` by the bus, without a kill test).
 

@@ -1219,6 +1219,122 @@ fn kill_tal_bidx_pad_of_another_block_verifies() {
     with_disabled(&[TAL_BIDX], || run_traces(&q, traces, &q)).unwrap();
 }
 
+/// The first pad row absorbs `msg` in place of its honest block (the trace and the end follow).
+fn first_pad_absorbs(
+    seed: u64,
+    msg: impl Fn(u8, &[u8; 32], u32) -> Vec<u8> + 'static,
+) -> (ChunkPublic, Vec<RowMajorMatrix<Val>>) {
+    let (p, w) = middle(seed);
+    let kf = w.kf;
+    cheat(
+        &p,
+        &w,
+        &move |q, inp| {
+            let row = *(q.rows().iter())
+                .find(|r| matches!(r, Row::Pad(_)))
+                .unwrap();
+            let Row::Pad(j) = row else { unreachable!() };
+            inp[perm_of(q, row)] = crate::native::padded_state(&msg(q.warden, &kf, j));
+        },
+        NO_TRACE,
+    )
+}
+
+/// Block `j + 2^32`: its low word is `j`, which is all `TAL-BIDX` reads.
+fn pad_high_block_word(seed: u64) -> (ChunkPublic, Vec<RowMajorMatrix<Val>>) {
+    first_pad_absorbs(seed, |i, kf, j| {
+        let mut m = pad_input(i, kf, j).to_vec();
+        m[40] = 1;
+        m
+    })
+}
+
+#[test]
+fn neg_tal_blk_pad_high_block_word() {
+    let (q, traces) = pad_high_block_word(71);
+    assert_rejected(|| run_traces(&q, traces, &q), OOD);
+}
+
+#[test]
+fn kill_tal_blk_pad_high_block_word_verifies() {
+    let (q, traces) = pad_high_block_word(71);
+    with_disabled(&[TAL_BLK], || run_traces(&q, traces, &q)).unwrap();
+}
+
+/// A pad message one byte longer than the 44 bytes of `76 02 0A i || Kf || j`.
+fn pad_longer(seed: u64) -> (ChunkPublic, Vec<RowMajorMatrix<Val>>) {
+    first_pad_absorbs(seed, |i, kf, j| {
+        let mut m = pad_input(i, kf, j).to_vec();
+        m.push(0x42);
+        m
+    })
+}
+
+#[test]
+fn neg_tal_blk_pad_longer_message() {
+    let (q, traces) = pad_longer(72);
+    assert_rejected(|| run_traces(&q, traces, &q), OOD);
+}
+
+#[test]
+fn kill_tal_blk_pad_longer_message_verifies() {
+    let (q, traces) = pad_longer(72);
+    with_disabled(&[TAL_BLK], || run_traces(&q, traces, &q)).unwrap();
+}
+
+/// A pad row under the tag's header kind: `76 02 0B i || Kf || j`.
+fn pad_with_tag_kind(seed: u64) -> (ChunkPublic, Vec<RowMajorMatrix<Val>>) {
+    first_pad_absorbs(seed, |i, kf, j| {
+        let mut m = pad_input(i, kf, j).to_vec();
+        m[2] = KIND_FLAG_TAG;
+        m
+    })
+}
+
+#[test]
+fn neg_tal_idx_pad_with_tag_kind() {
+    let (q, traces) = pad_with_tag_kind(73);
+    assert_rejected(|| run_traces(&q, traces, &q), OOD);
+}
+
+#[test]
+fn kill_tal_idx_pad_with_tag_kind_verifies() {
+    let (q, traces) = pad_with_tag_kind(73);
+    with_disabled(&[TAL_IDX], || run_traces(&q, traces, &q)).unwrap();
+}
+
+/// The tag row absorbs `76 02 0B i || Kf || 42`, and the public `hf` is that message's digest.
+fn tag_longer(seed: u64) -> (ChunkPublic, Vec<RowMajorMatrix<Val>>) {
+    let (p, w) = middle(seed);
+    let kf = w.kf;
+    cheat(
+        &p,
+        &w,
+        &move |q, inp| {
+            let mut m = tag_input(q.warden, &kf).to_vec();
+            m.push(0x42);
+            let at = perm_of(q, Row::Tag);
+            inp[at] = crate::native::padded_state(&m);
+            let out = crate::native::permute(&inp[at]);
+            let bytes: Vec<u8> = out[..4].iter().flat_map(|l| l.to_le_bytes()).collect();
+            q.hf.copy_from_slice(&bytes);
+        },
+        NO_TRACE,
+    )
+}
+
+#[test]
+fn neg_tal_blk_tag_longer_message() {
+    let (q, traces) = tag_longer(74);
+    assert_rejected(|| run_traces(&q, traces, &q), OOD);
+}
+
+#[test]
+fn kill_tal_blk_tag_longer_message_verifies() {
+    let (q, traces) = tag_longer(74);
+    with_disabled(&[TAL_BLK], || run_traces(&q, traces, &q)).unwrap();
+}
+
 /// Pad `c` of the first pad row and the rows it carries to raised by one.
 fn pad_forged(seed: u64, from_next_row: bool) -> (ChunkPublic, Vec<RowMajorMatrix<Val>>) {
     let (p, w) = middle(seed);
