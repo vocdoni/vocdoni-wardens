@@ -97,7 +97,7 @@ fn build_election() -> Election {
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let nonce = [0x42u8; 32];
     let params = ElectionParams {
-        version: 1,
+        version: wardens_protocol::params::PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &nonce),
         organizer_nonce: nonce,
         nu: NU,
@@ -114,6 +114,7 @@ fn build_election() -> Election {
         committee: (0..usize::from(NU))
             .map(|i| warden_id(&warden_sk(i).public_key()))
             .collect(),
+        revotes: Default::default(),
     };
     let wardens: Vec<WardenSigningKey> = (0..usize::from(NU)).map(warden_sk).collect();
     let seeds: Vec<KemSeed> = (0..NU).map(|_| KemSeed::generate(&mut r)).collect();
@@ -239,7 +240,7 @@ fn build_election() -> Election {
             logged.push(LoggedPackage {
                 batch_no: b as u32,
                 position: pos as u32,
-                voter_id: pkg.voter_id,
+                voter_id: pkg.handle,
                 digest: pkg_digest(p),
             });
         }

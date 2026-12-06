@@ -23,6 +23,15 @@ async fn ac_e12_three_overlapping_elections_8_wardens() {
                 // All 8 wardens sign their SLH-DSA challenge responses at once on this host. On
                 // 4 vCPUs that can take over 10 s, and then every retry round times out together.
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
+                transfer_deadline: Duration::from_secs(900),
+                quarantine_timeout: Duration::from_secs(120),
+                nack_grace: Duration::from_millis(300),
+                reconnect_grace: Duration::from_secs(2),
+                progress_stall: Duration::from_secs(60),
+                max_tally_deadline: Duration::from_secs(24 * 3600),
+                selection_deadline: Duration::from_secs(600),
             },
         ),
     )
@@ -72,7 +81,7 @@ async fn ac_e12_three_overlapping_elections_8_wardens() {
         let rs = futures_util::future::join_all(subs).await;
         assert!(
             rs.iter()
-                .all(|r| r.certificate.batch_no == u32::try_from(round).unwrap())
+                .all(|r| r.batches[0].certificate.batch_no == u32::try_from(round).unwrap())
         );
     }
     for e in &elections {

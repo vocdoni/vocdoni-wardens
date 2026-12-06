@@ -231,7 +231,7 @@ async fn admission_errors_are_specific() {
         .http
         .post_ok(&routes::batches(&org.eid()), &org.batch(vec![e0.clone()]))
         .await;
-    assert_eq!(r.certificate.batch_no, 0);
+    assert_eq!(r.batches[0].certificate.batch_no, 0);
     let (_, e) = c
         .http
         .post_err(&routes::batches(&org.eid()), &org.batch(vec![e0]))
@@ -543,8 +543,7 @@ async fn full_queue_serves_waiters_in_arrival_order() {
         let (s, _, b) = t.await.unwrap();
         assert_eq!(s, 200, "{:?}", decode::<ApiError>(&b).map(|e| e.detail));
         order.push(
-            decode::<BatchCommittedResponse>(&b)
-                .unwrap()
+            decode::<BatchCommittedResponse>(&b).unwrap().batches[0]
                 .certificate
                 .batch_no,
         );
@@ -989,6 +988,6 @@ async fn injected_validator_decides_admission() {
         .http
         .post_ok(&routes::batches(&org.eid()), &org.batch(vec![b]))
         .await;
-    assert_eq!(r.certificate.batch_no, 0);
+    assert_eq!(r.batches[0].certificate.batch_no, 0);
     c.kill().await;
 }

@@ -1,11 +1,16 @@
 //! Warden sqlite store (D9): schema and the D7.8 publish-once primitives. No secrets are stored
 //! here (D8): the election seed is a file (`secrets.rs`), so `secure_delete` is off.
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyAck, LogEntryInfo};
+use wardens_protocol::complaint::complaint_digest;
+use wardens_protocol::freeze::Freeze;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage};
 use wardens_protocol::wire::{WardenToHub, decode, encode};
+use wardens_protocol::zero::ZeroPackage;
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 pub const NODE_SCHEMA: &str = r#"
@@ -42,8 +47,9 @@ CREATE TABLE IF NOT EXISTS packages (
     batch_no    INTEGER NOT NULL,
     position    INTEGER NOT NULL,
     pkg_digest  BLOB NOT NULL,
-    voter_id    BLOB NOT NULL,
+    voter_id    BLOB NOT NULL,                    -- the package's identity field (handle in v4)
     status      TEXT CHECK (status IN ('ok', 'bad_transport')), -- NULL until opened
+    nonce       BLOB,                             -- header nonce; NULL if the bytes are too short
     PRIMARY KEY (election_id, batch_no, position),
     FOREIGN KEY (election_id, batch_no) REFERENCES batches(election_id, batch_no) ON DELETE CASCADE
 ) STRICT;
@@ -82,10 +88,10 @@ CREATE TABLE IF NOT EXISTS tally_exclusion (
     excluded         BLOB NOT NULL                -- postcard Vec<Digest>
 ) STRICT;
 
--- The warden's own exclusion report, re-sent unchanged on request.
+-- The warden's own exclusion report (verified elections: its Ready), re-sent unchanged.
 CREATE TABLE IF NOT EXISTS exclusion_report (
     election_id BLOB PRIMARY KEY,
-    message     BLOB NOT NULL                     -- postcard WardenToHub::ExclusionReport
+    message     BLOB NOT NULL                     -- postcard WardenToHub::ExclusionReport or ::Ready
 ) STRICT;
 
 -- D7.8 publication: exactly one signed PartialResult or Abstain per election.
@@ -95,6 +101,68 @@ CREATE TABLE IF NOT EXISTS tally_output (
     message     BLOB NOT NULL                     -- postcard WardenToHub, sent byte-identical
 ) STRICT;
 
+-- Verified elections: the one freeze this warden acked, written once.
+CREATE TABLE IF NOT EXISTS freeze_ack (
+    election_id BLOB PRIMARY KEY,
+    freeze      BLOB NOT NULL,                    -- postcard Freeze
+    message     BLOB NOT NULL                     -- postcard WardenToHub::FreezeAck, re-sent unchanged
+) STRICT;
+
+-- Verified elections: one complaint per package this warden cannot open, proved in the
+-- background as soon as the open fails, and kept across restarts.
+CREATE TABLE IF NOT EXISTS complaints (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    state       TEXT NOT NULL CHECK (state IN ('pending', 'proved', 'skipped')),
+    proof       BLOB,                             -- set once, when proved
+    attempts    INTEGER NOT NULL DEFAULT 0,       -- failed prover runs
+    next_try_at INTEGER NOT NULL DEFAULT 0,       -- unix ms; retry backoff after a failure
+    last_error  TEXT,
+    PRIMARY KEY (election_id, pkg_digest)
+) STRICT;
+
+-- Verified elections: packages of an offer that did not open here (NACKed at custody), kept to
+-- prove their complaint; their `complaints` rows have batch_no = position = -1.
+CREATE TABLE IF NOT EXISTS quarantine (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    bytes       BLOB NOT NULL,
+    PRIMARY KEY (election_id, pkg_digest)
+) STRICT;
+-- Verified elections: this warden's flag-key encapsulation and tag. Kf_i itself is never stored:
+-- it decapsulates from `ct` with the election seed, so it goes with the seed (and this row).
+CREATE TABLE IF NOT EXISTS flag_keys (
+    election_id BLOB PRIMARY KEY,
+    ct          BLOB NOT NULL,
+    tag         BLOB NOT NULL,
+    ack         BLOB NOT NULL                     -- postcard WardenToHub::FlagKeyAck, re-sent unchanged
+) STRICT;
+-- Verified elections: the committee's zero packages (RC1), one per dealer. `mine = 1` is the one
+-- this warden dealt (its reply re-sent unchanged); the others are the hub's copies, fetched at
+-- the close. `status` is whether it opens here; a complaint row of one has batch_no = -2.
+CREATE TABLE IF NOT EXISTS zero_packages (
+    election_id BLOB NOT NULL,
+    dealer      INTEGER NOT NULL CHECK (dealer BETWEEN 1 AND 16),
+    pkg_digest  BLOB NOT NULL,
+    zero        BLOB NOT NULL,                    -- postcard ZeroPackage
+    mine        INTEGER NOT NULL DEFAULT 0 CHECK (mine IN (0, 1)),
+    message     BLOB,                             -- mine: postcard WardenToHub::ZeroPackage
+    status      TEXT CHECK (status IN ('ok', 'bad_transport')),
+    PRIMARY KEY (election_id, dealer)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS zero_packages_immutable BEFORE UPDATE OF pkg_digest, zero, mine, message
+ON zero_packages
+BEGIN SELECT RAISE(ABORT, 'a zero package is written once'); END;
+CREATE TRIGGER IF NOT EXISTS complaints_proof_once BEFORE UPDATE ON complaints
+WHEN OLD.proof IS NOT NULL AND NEW.proof IS NOT OLD.proof
+BEGIN SELECT RAISE(ABORT, 'a complaint proof is written once'); END;
+
+CREATE TRIGGER IF NOT EXISTS freeze_ack_immutable BEFORE UPDATE ON freeze_ack
+BEGIN SELECT RAISE(ABORT, 'freeze_ack is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS freeze_ack_no_delete BEFORE DELETE ON freeze_ack
+BEGIN SELECT RAISE(ABORT, 'freeze_ack is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS tally_manifest_immutable BEFORE UPDATE ON tally_manifest
 BEGIN SELECT RAISE(ABORT, 'tally_manifest is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS tally_exclusion_immutable BEFORE UPDATE ON tally_exclusion
@@ -123,11 +191,17 @@ pub enum StoreError {
     Corrupt(&'static str),
     #[error("unsupported warden database schema: {0}")]
     Schema(String),
+    #[error("package {position}: its {what} repeats in the batch or the stored log")]
+    Duplicate { position: u32, what: &'static str },
 }
 
 /// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout with
-/// `bytes` and `status` in one `packages` row; [`open`] migrates it in place.
-pub const NODE_SCHEMA_VERSION: i64 = 1;
+/// `bytes` and `status` in one `packages` row; [`open`] migrates it in place. Version 2 adds
+/// `freeze_ack`, which `NODE_SCHEMA` creates if missing; version 3 the `nonce` column; version 4
+/// the `complaints` queue, also created by `NODE_SCHEMA`; version 5 its `proof_digest` and
+/// `uploaded` columns and the `quarantine` table; version 6 the `flag_keys` table, created by
+/// `NODE_SCHEMA` too; version 7 the `zero_packages` table, likewise.
+pub const NODE_SCHEMA_VERSION: i64 = 7;
 
 /// `packages` columns of the version 0 layout, in table order.
 const V0_PACKAGE_COLUMNS: [&str; 7] = [
@@ -146,6 +220,19 @@ INSERT INTO package_blobs (election_id, batch_no, position, bytes)
     SELECT election_id, batch_no, position, bytes FROM packages;
 ALTER TABLE packages DROP COLUMN bytes;
 "#;
+
+/// Version 2 to 3, for a `packages` table without `nonce`: the column, filled from the blobs.
+const ADD_NONCE: &str = r#"
+ALTER TABLE packages ADD COLUMN nonce BLOB;
+UPDATE packages SET nonce = (
+    SELECT substr(b.bytes, 66, 32) FROM package_blobs b
+    WHERE b.election_id = packages.election_id AND b.batch_no = packages.batch_no
+      AND b.position = packages.position AND length(b.bytes) >= 97);
+"#;
+
+/// Created after `nonce` exists (a version 0 to 2 table gets it from [`ADD_NONCE`]).
+const NONCE_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS packages_by_nonce ON packages(election_id, voter_id, nonce);";
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`, then
 /// brings the schema to [`NODE_SCHEMA_VERSION`]. A newer or unknown layout is refused.
@@ -171,21 +258,19 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         return Ok(());
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match schema_version(&tx)? {
+    let from = schema_version(&tx)?;
+    match from {
         NODE_SCHEMA_VERSION => return Ok(()),
-        0 => {}
+        0..=6 => {}
         v => {
             return Err(StoreError::Schema(format!(
                 "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION})"
             )));
         }
     }
-    let columns: Vec<String> = tx
-        .prepare("SELECT name FROM pragma_table_info('packages') ORDER BY cid")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    // No `packages` table: a new database, or a version 0 one created only in part.
-    let from_v0 = !columns.is_empty();
+    let columns = package_columns(&tx)?;
+    // Version 0 only; no `packages` table: a new database, or one created only in part.
+    let from_v0 = from == 0 && !columns.is_empty();
     if from_v0 && columns != V0_PACKAGE_COLUMNS {
         return Err(StoreError::Schema(format!(
             "unversioned database with unknown packages columns {columns:?}"
@@ -203,15 +288,53 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch(MIGRATE_V0_TO_V1)?;
         migrated = Some(rows);
     }
+    if !package_columns(&tx)?.iter().any(|c| c == "nonce") {
+        tx.execute_batch(ADD_NONCE)?;
+    }
+    tx.execute_batch(NONCE_INDEX)?;
+    let cols: Vec<String> = tx
+        .prepare("SELECT name FROM pragma_table_info('complaints') ORDER BY cid")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if !cols.iter().any(|c| c == "proof_digest") {
+        add_complaint_columns(&tx)?;
+    }
     tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
     tx.commit()?;
-    if let Some(rows) = migrated {
+    if from > 0 || migrated.is_some() {
         tracing::info!(
-            packages = rows,
-            "warden.db migrated to schema version {NODE_SCHEMA_VERSION}"
+            packages = migrated,
+            "warden.db migrated to schema version {NODE_SCHEMA_VERSION} (from {from})"
         );
     }
     Ok(())
+}
+
+/// Version 4 to 5: the proof digest of every stored complaint (computed here; SQL cannot) and
+/// the upload flag (re-uploading is harmless: the hub keeps the first copy).
+fn add_complaint_columns(tx: &Connection) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "ALTER TABLE complaints ADD COLUMN proof_digest BLOB;
+         ALTER TABLE complaints ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = tx
+        .prepare("SELECT election_id, pkg_digest, proof FROM complaints WHERE proof IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut stmt = tx.prepare(
+        "UPDATE complaints SET proof_digest = ?3 WHERE election_id = ?1 AND pkg_digest = ?2",
+    )?;
+    for (eid, d, proof) in rows {
+        stmt.execute(params![eid, d, complaint_digest(&proof).as_slice()])?;
+    }
+    Ok(())
+}
+
+fn package_columns(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    Ok(conn
+        .prepare("SELECT name FROM pragma_table_info('packages') ORDER BY cid")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
 }
 
 /// Outcome of binding a tally input (D7.8 rule 2).
@@ -355,6 +478,58 @@ pub fn bound_tally_inputs(
     Ok(Some((to32(head)?, to32(digest)?, decode(&excluded)?)))
 }
 
+/// Verified mode: in one IMMEDIATE transaction, refuse if halted; return the stored ack for the
+/// same freeze; halt on a different one (`Conflict`); otherwise call `sign` (the `FreezeAck`),
+/// store it and commit. The caller checks the freeze first.
+pub fn bind_freeze(
+    conn: &mut Connection,
+    freeze: &Freeze,
+    sign: impl FnOnce() -> Result<WardenToHub, StoreError>,
+) -> Result<(Binding, Vec<u8>), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let eid = freeze.election_id;
+    if is_halted(&tx, &eid)? {
+        return Err(StoreError::Halted(eid));
+    }
+    let encoded = encode(freeze)?;
+    let stored: Option<(Vec<u8>, Vec<u8>)> = tx
+        .query_row(
+            "SELECT freeze, message FROM freeze_ack WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let out = match stored {
+        Some((f, message)) if f == encoded => (Binding::Same, message),
+        Some(_) => {
+            halt(&tx, &eid)?;
+            (Binding::Conflict, Vec::new())
+        }
+        None => {
+            let message = encode(&sign()?)?;
+            tx.execute(
+                "INSERT INTO freeze_ack (election_id, freeze, message) VALUES (?1, ?2, ?3)",
+                params![eid.as_slice(), encoded, message],
+            )?;
+            (Binding::Fresh, message)
+        }
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// The freeze this warden acked, if any.
+pub fn acked_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freeze>, StoreError> {
+    let b: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT freeze FROM freeze_ack WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(b.map(|b| decode(&b)).transpose()?)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputKind {
     Partial,
@@ -456,6 +631,8 @@ impl Status {
 pub struct PackageRow {
     pub digest: Digest,
     pub voter_id: VoterId,
+    /// `None` for bytes too short to hold the header (they never parse).
+    pub nonce: Option<[u8; 32]>,
     pub bytes: Vec<u8>,
 }
 
@@ -757,8 +934,8 @@ fn insert_batch(
         ],
     )?;
     let mut meta = tx.prepare_cached(
-        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, nonce)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut blob = tx.prepare_cached(
         "INSERT INTO package_blobs (election_id, batch_no, position, bytes) VALUES (?1, ?2, ?3, ?4)",
@@ -770,9 +947,55 @@ fn insert_batch(
             n,
             pos,
             p.digest.as_slice(),
-            p.voter_id.as_slice()
+            p.voter_id.as_slice(),
+            p.nonce.as_ref().map(|x| x.as_slice())
         ])?;
         blob.execute(params![eid.as_slice(), n, pos, p.bytes])?;
+    }
+    Ok(())
+}
+
+/// D6.2 against the stored log: refuses a batch whose `pkgDigest` or `(voter_id, nonce)` repeats
+/// inside it or matches a stored package of another batch number, so a hub cannot replay a
+/// voter's earlier package after a later one. Entry `n` itself is being replaced or kept.
+fn check_unique(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    n: u32,
+    packages: &[PackageRow],
+) -> Result<(), StoreError> {
+    let mut by_digest = tx.prepare_cached(
+        "SELECT 1 FROM packages WHERE election_id = ?1 AND pkg_digest = ?2 AND batch_no != ?3",
+    )?;
+    let mut by_nonce = tx.prepare_cached(
+        "SELECT 1 FROM packages
+         WHERE election_id = ?1 AND voter_id = ?2 AND nonce = ?3 AND batch_no != ?4",
+    )?;
+    let (mut digests, mut nonces) = (BTreeSet::new(), BTreeSet::new());
+    for (pos, p) in packages.iter().enumerate() {
+        let position = u32::try_from(pos).map_err(|_| StoreError::Corrupt("position"))?;
+        if !digests.insert(p.digest)
+            || by_digest.exists(params![eid.as_slice(), p.digest.as_slice(), n])?
+        {
+            return Err(StoreError::Duplicate {
+                position,
+                what: "package digest",
+            });
+        }
+        if let Some(nonce) = &p.nonce
+            && (!nonces.insert((p.voter_id, *nonce))
+                || by_nonce.exists(params![
+                    eid.as_slice(),
+                    p.voter_id.as_slice(),
+                    nonce.as_slice(),
+                    n
+                ])?)
+        {
+            return Err(StoreError::Duplicate {
+                position,
+                what: "(voter_id, nonce)",
+            });
+        }
     }
     Ok(())
 }
@@ -805,6 +1028,7 @@ pub fn store_pending(
     if committed_d_b(&tx, eid, n)?.is_some() {
         return Err(StoreError::CommittedBatch(n));
     }
+    check_unique(&tx, eid, n, packages)?;
     tx.execute(
         "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0",
         params![eid.as_slice(), n],
@@ -883,6 +1107,7 @@ pub fn store_committed(
         }
         return Err(StoreError::CommittedBatch(n));
     }
+    check_unique(&tx, eid, n, packages)?;
     let kept = tx.execute(
         "UPDATE batches SET committed = 1, log_head = ?5
          WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3 AND prev_head = ?4 AND committed = 0",
@@ -981,7 +1206,8 @@ pub fn unopened(
     Ok(out)
 }
 
-/// Every committed package in log order with its status (D7.4 input).
+/// Every committed package in log order with its status (D7.4 input; in a verified election
+/// the selection entries, `k` being the position in this list).
 pub fn logged_packages(
     conn: &Connection,
     eid: &ElectionId,
@@ -989,6 +1215,8 @@ pub fn logged_packages(
     let mut stmt = conn.prepare(
         "SELECT p.batch_no, p.position, p.voter_id, p.pkg_digest, p.status
          FROM packages p JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+         JOIN package_blobs x ON x.election_id = p.election_id AND x.batch_no = p.batch_no
+              AND x.position = p.position
          WHERE p.election_id = ?1 AND b.committed = 1
          ORDER BY p.batch_no, p.position",
     )?;
@@ -1029,6 +1257,407 @@ pub fn package_bytes(
             "SELECT bytes FROM package_blobs WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
         )?
         .query_row(params![eid.as_slice(), batch_no, position], |r| r.get(0))
+        .optional()?)
+}
+
+/// A complaint queued for proving: its package's position and the failed attempts so far.
+#[derive(Clone, Debug)]
+pub struct QueuedComplaint {
+    pub digest: Digest,
+    /// `(batch, position)` of a logged package; `None` for one held in `quarantine`.
+    pub at: Option<(u32, u32)>,
+    pub attempts: u32,
+}
+
+/// Queues a complaint for each `(batch, position, digest)`; already queued ones are kept. A
+/// package NACKed at custody and logged later gets its position, and is proved and uploaded
+/// even if the hub had reported it out of quarantine.
+pub fn queue_complaints(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    rows: &[(u32, u32, Digest)],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO complaints (election_id, pkg_digest, batch_no, position, state)
+             VALUES (?1, ?2, ?3, ?4, 'pending')
+             ON CONFLICT (election_id, pkg_digest) DO UPDATE SET
+                batch_no = excluded.batch_no, position = excluded.position,
+                state = CASE WHEN state = 'skipped' THEN 'pending' ELSE state END,
+                uploaded = CASE WHEN uploaded = 2 THEN 0 ELSE uploaded END
+             WHERE complaints.batch_no < 0",
+        )?;
+        for (n, pos, d) in rows {
+            stmt.execute(params![eid.as_slice(), d.as_slice(), n, pos])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Up to `limit` pending complaints due at `now`: those of committed packages first, in log
+/// order (the Ready needs them), then those of quarantined ones. Every logged package gets its
+/// complaint: a warden cannot tell which ones a later package supersedes.
+pub fn due_complaints(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    now: i64,
+    limit: u32,
+) -> Result<Vec<QueuedComplaint>, StoreError> {
+    let tx = conn.transaction()?;
+    let out = {
+        let mut stmt = tx.prepare(
+            "SELECT c.pkg_digest, c.batch_no, c.position, c.attempts FROM complaints c
+             WHERE c.election_id = ?1 AND c.state = 'pending' AND c.next_try_at <= ?2
+               AND (c.batch_no < 0 OR EXISTS (SELECT 1 FROM batches b
+                    WHERE b.election_id = c.election_id AND b.batch_no = c.batch_no
+                      AND b.committed = 1))
+             ORDER BY c.batch_no < 0, c.batch_no, c.position LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![eid.as_slice(), now, limit], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, u32>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (d, batch_no, position, attempts) = row?;
+            let at = u32::try_from(batch_no)
+                .ok()
+                .zip(u32::try_from(position).ok());
+            out.push(QueuedComplaint {
+                digest: to32(d, "pkg_digest")?,
+                at,
+                attempts,
+            });
+        }
+        out
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Stores a proof once, into a complaint still pending (one skipped meanwhile drops it).
+pub fn record_proof(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    proof: &[u8],
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE complaints SET state = 'proved', proof = ?3, proof_digest = ?4, last_error = NULL
+         WHERE election_id = ?1 AND pkg_digest = ?2 AND proof IS NULL AND state = 'pending'",
+        params![
+            eid.as_slice(),
+            digest.as_slice(),
+            proof,
+            complaint_digest(proof).as_slice()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Records a failed prover run; the complaint is retried from `next_try_at`.
+pub fn record_failure(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    next_try_at: i64,
+    error: &str,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE complaints SET attempts = attempts + 1, next_try_at = ?3, last_error = ?4
+         WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'pending'",
+        params![eid.as_slice(), digest.as_slice(), next_try_at, error],
+    )?;
+    Ok(())
+}
+
+/// The stored proof of the complaint against `digest`, if proved.
+pub fn complaint_proof(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT proof FROM complaints WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'proved'",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
+        .optional()?
+        .flatten())
+}
+
+/// The proof digest of the complaint against `digest`, if proved (no proof read).
+pub fn complaint_proof_digest(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Digest>, StoreError> {
+    let d: Option<Option<Vec<u8>>> = conn
+        .prepare_cached(
+            "SELECT proof_digest FROM complaints WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'proved'",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
+        .optional()?;
+    d.flatten().map(|v| to32(v, "proof_digest")).transpose()
+}
+
+/// Up to `limit` proved complaints not yet accepted by the hub.
+pub fn pending_uploads(
+    conn: &Connection,
+    eid: &ElectionId,
+    limit: u32,
+) -> Result<Vec<Digest>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT pkg_digest FROM complaints WHERE election_id = ?1 AND state = 'proved' AND uploaded = 0
+         ORDER BY batch_no, position LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), limit], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(to32(r?, "pkg_digest")?);
+    }
+    Ok(out)
+}
+
+/// The hub accepted the upload of this complaint, or (`obsolete`) does not need it: either way
+/// it is not uploaded again during voting (`uploaded` 1 or 2; the Ready re-sends what it lists).
+pub fn mark_uploaded(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    obsolete: bool,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE complaints SET uploaded = ?3 WHERE election_id = ?1 AND pkg_digest = ?2",
+        params![
+            eid.as_slice(),
+            digest.as_slice(),
+            if obsolete { 2 } else { 1 }
+        ],
+    )?;
+    Ok(())
+}
+
+/// The hub reports these quarantined packages rejected or superseded: their complaints are
+/// not proved (or not uploaded) and their bytes are dropped. Logged packages are not touched.
+pub fn resolve_quarantined(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    digests: &[Digest],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    for d in digests {
+        let p = params![eid.as_slice(), d.as_slice()];
+        tx.execute(
+            "UPDATE complaints SET state = 'skipped'
+             WHERE election_id = ?1 AND pkg_digest = ?2 AND batch_no < 0 AND state = 'pending'",
+            p,
+        )?;
+        tx.execute(
+            "UPDATE complaints SET uploaded = 2 WHERE election_id = ?1 AND pkg_digest = ?2
+             AND batch_no < 0 AND state = 'proved' AND uploaded = 0",
+            p,
+        )?;
+        tx.execute(
+            "DELETE FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2
+             AND NOT EXISTS (SELECT 1 FROM complaints WHERE election_id = ?1 AND pkg_digest = ?2
+                             AND batch_no >= 0)",
+            p,
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Non-terminal elections with proved complaints the hub has not accepted yet.
+pub fn elections_with_uploads(conn: &Connection) -> Result<Vec<ElectionId>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT election_id FROM complaints WHERE state = 'proved' AND uploaded = 0",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(to32(r?, "election_id")?);
+    }
+    Ok(out)
+}
+
+/// Keeps a NACKed package to prove its complaint, and queues the complaint.
+pub fn quarantine_packages(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    packages: &[(Digest, Vec<u8>)],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    for (d, bytes) in packages {
+        tx.execute(
+            "INSERT OR IGNORE INTO quarantine (election_id, pkg_digest, bytes) VALUES (?1, ?2, ?3)",
+            params![eid.as_slice(), d.as_slice(), bytes],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO complaints (election_id, pkg_digest, batch_no, position, state)
+             VALUES (?1, ?2, -1, -1, 'pending')",
+            params![eid.as_slice(), d.as_slice()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Stores the zero package this warden dealt and its reply once; returns the stored reply.
+pub fn store_dealt_zero(
+    conn: &Connection,
+    z: &ZeroPackage,
+    message: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO zero_packages (election_id, dealer, pkg_digest, zero, mine, message)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+        params![
+            z.election_id.as_slice(),
+            z.dealer,
+            z.digest().as_slice(),
+            encode(z)?,
+            message
+        ],
+    )?;
+    dealt_zero(conn, &z.election_id)?.ok_or(StoreError::Corrupt("dealt zero package"))
+}
+
+/// The reply carrying the zero package this warden dealt, once dealt.
+pub fn dealt_zero(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT message FROM zero_packages WHERE election_id = ?1 AND mine = 1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Stores the hub's copy of a dealer's zero package unless one is stored; returns the stored
+/// digest of that dealer (a different one means the hub changed it).
+pub fn insert_zero(conn: &Connection, z: &ZeroPackage) -> Result<Digest, StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO zero_packages (election_id, dealer, pkg_digest, zero) VALUES (?1, ?2, ?3, ?4)",
+        params![z.election_id.as_slice(), z.dealer, z.digest().as_slice(), encode(z)?],
+    )?;
+    let d: Vec<u8> = conn.query_row(
+        "SELECT pkg_digest FROM zero_packages WHERE election_id = ?1 AND dealer = ?2",
+        params![z.election_id.as_slice(), z.dealer],
+        |r| r.get(0),
+    )?;
+    to32(d, "pkg_digest")
+}
+
+/// `(dealer, pkgDigest, status)` of every stored zero package, by dealer.
+pub fn zero_rows(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<(u8, Digest, Option<Status>)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT dealer, pkg_digest, status FROM zero_packages WHERE election_id = ?1 ORDER BY dealer",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((
+            r.get::<_, u8>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (d, p, s) = row?;
+        out.push((d, to32(p, "pkg_digest")?, Status::parse(s)?));
+    }
+    Ok(out)
+}
+
+/// A stored zero package's bytes by digest.
+pub fn zero_package_bytes(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let z: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT zero FROM zero_packages WHERE election_id = ?1 AND pkg_digest = ?2",
+            params![eid.as_slice(), digest.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(z.map(|b| decode::<ZeroPackage>(&b))
+        .transpose()?
+        .map(|z| z.package))
+}
+
+/// Records whether a zero package opens here; one that does not gets a complaint queued
+/// (batch_no = -2, position = dealer).
+pub fn set_zero_status(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    dealer: u8,
+    digest: &Digest,
+    status: Status,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE zero_packages SET status = ?3 WHERE election_id = ?1 AND dealer = ?2",
+        params![eid.as_slice(), dealer, status.as_str()],
+    )?;
+    if status == Status::BadTransport {
+        tx.execute(
+            "INSERT OR IGNORE INTO complaints (election_id, pkg_digest, batch_no, position, state)
+             VALUES (?1, ?2, -2, ?3, 'pending')",
+            params![eid.as_slice(), digest.as_slice(), dealer],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The bytes of a package NACKed at custody.
+pub fn quarantined_bytes(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT bytes FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2")?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
+        .optional()?)
+}
+
+/// Pending complaints of one election (any due time).
+pub fn pending_complaints(conn: &Connection, eid: &ElectionId) -> Result<u32, StoreError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM complaints WHERE election_id = ?1 AND state = 'pending'",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?)
+}
+
+/// The bytes of the committed package with this digest.
+pub fn committed_package_by_digest(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT pb.bytes FROM packages p
+             JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+             JOIN package_blobs pb ON pb.election_id = p.election_id
+                AND pb.batch_no = p.batch_no AND pb.position = p.position
+             WHERE p.election_id = ?1 AND p.pkg_digest = ?2 AND b.committed = 1",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))
         .optional()?)
 }
 
@@ -1076,6 +1705,46 @@ pub fn stored_report(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u
 pub fn delete_pending(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
     conn.execute(
         "DELETE FROM batches WHERE election_id = ?1 AND committed = 0",
+        params![eid.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Stores this warden's flag-key encapsulation, tag and signed ack (first one kept).
+pub fn store_flag_key(
+    conn: &Connection,
+    eid: &ElectionId,
+    ct: &[u8],
+    tag: &Digest,
+    ack: &WardenToHub,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO flag_keys (election_id, ct, tag, ack) VALUES (?1, ?2, ?3, ?4)",
+        params![eid.as_slice(), ct, tag.as_slice(), encode(ack)?],
+    )?;
+    Ok(())
+}
+
+/// The stored flag-key `(ct, tag, ack)` of an election, if any.
+pub fn flag_key(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<(Vec<u8>, Digest, WardenToHub)>, StoreError> {
+    let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT ct, tag, ack FROM flag_keys WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(ct, tag, ack)| Ok((ct, to32(tag, "tag")?, decode(&ack)?)))
+        .transpose()
+}
+
+/// Drops the election's flag-key row when its seed is destroyed.
+pub fn delete_flag_key(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM flag_keys WHERE election_id = ?1",
         params![eid.as_slice()],
     )?;
     Ok(())

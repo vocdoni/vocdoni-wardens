@@ -20,10 +20,12 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use wardens_crypto::os_rng;
 use wardens_protocol::session::answer_challenge;
+use wardens_protocol::transfer::{Reassembler, chunks, finish, needs_chunks, transfer_digest};
 use wardens_protocol::wire::{
-    ErrorCode, Frame, HubToWarden, MAX_BODY_BYTES, WardenToHub, decode, encode, hex32,
+    ErrorCode, Frame, HubToWarden, MAX_TRANSFER_BYTES, MAX_WS_MESSAGE_BYTES, PROTOCOL_VERSION,
+    WardenToHub, decode, encode, hex32,
 };
-use wardens_protocol::{ElectionId, WardenId};
+use wardens_protocol::{Digest, ElectionId, WardenId};
 
 use crate::config::{NodeTimeouts, WardenConfig};
 use crate::error::NodeError;
@@ -34,12 +36,16 @@ use crate::{Node, blocking, election_of, identity, store};
 
 /// Bit 63 marks warden-initiated frame ids (preflight F1 rule 2).
 pub const INITIATED_BIT: u64 = 1 << 63;
-/// Largest accepted WebSocket message and frame.
-pub const MAX_WS_MESSAGE: usize = MAX_BODY_BYTES + (1 << 20);
+/// Largest accepted WebSocket message and frame; larger messages travel in chunks.
+pub const MAX_WS_MESSAGE: usize = MAX_WS_MESSAGE_BYTES;
 /// Jobs one election's queue holds. A push that finds it full is dropped with a warning (the
 /// hub re-sends, and reconciliation and catch-up recover): the session reader never blocks and
 /// a flooding hub cannot grow the warden's memory without bound.
 pub const ELECTION_QUEUE_CAPACITY: usize = 256;
+/// Complaint proofs uploaded at once, each awaiting the hub's answer before the next window.
+pub const UPLOAD_WINDOW: usize = 8;
+/// Uploads answered `NotFound` before the complaint is marked as not needed.
+const UPLOAD_NOT_FOUND_TRIES: u32 = 5;
 
 /// Id of the `counter`-th warden-initiated frame.
 pub fn initiated_id(counter: u64) -> u64 {
@@ -57,8 +63,13 @@ enum Reply {
 }
 
 enum Job {
-    Push { msg: Box<HubToWarden>, reply: Reply },
+    Push {
+        msg: Box<HubToWarden>,
+        reply: Reply,
+    },
     Reconcile,
+    /// Upload the proved complaints the hub has not accepted yet.
+    Upload,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -79,6 +90,10 @@ struct Shared<A: HubApi> {
     /// Sender of the live session, if any (warden-initiated frames).
     outbound: Mutex<Option<Out>>,
     next_id: AtomicU64,
+    /// Warden-initiated frames whose answer someone awaits (complaint uploads).
+    awaited: Mutex<HashMap<u64, oneshot::Sender<HubToWarden>>>,
+    /// Complaint uploads answered `NotFound`: tries so far and the next try.
+    upload_retry: Mutex<HashMap<(ElectionId, Digest), (u32, tokio::time::Instant)>>,
 }
 
 impl<A: HubApi + 'static> Shared<A> {
@@ -108,6 +123,113 @@ impl<A: HubApi + 'static> Shared<A> {
             let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
             let _ = out.send(Frame { id, msg });
         }
+    }
+
+    /// Sends a warden-initiated frame and waits for the hub's answer (`None`: no session, or no
+    /// answer within the HTTP timeout).
+    async fn send_awaited(&self, msg: WardenToHub) -> Option<HubToWarden> {
+        let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        lock(&self.awaited).insert(id, tx);
+        let sent = lock(&self.outbound)
+            .as_ref()
+            .is_some_and(|out| out.send(Frame { id, msg }).is_ok());
+        let answer = if sent {
+            tokio::time::timeout(self.timeouts.http_timeout, rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        lock(&self.awaited).remove(&id);
+        answer
+    }
+
+    /// Queues one reconciliation of `eid` unless one is pending.
+    fn queue_reconcile(self: &Arc<Self>, eid: ElectionId) {
+        if lock(&self.reconcile_queued).insert(eid) && !self.enqueue(eid, Job::Reconcile) {
+            lock(&self.reconcile_queued).remove(&eid);
+        }
+    }
+
+    /// Uploads, a window at a time, every proved complaint the hub has not accepted (during
+    /// voting too), then those of this warden's Ready the hub still lacks. Stops at an answer
+    /// that may change (`Busy`, no answer); the next pass resumes.
+    async fn upload_complaints(&self, eid: ElectionId) {
+        // One pass over everything unsent; what the hub cannot take yet waits for the next.
+        if let Ok(todo) = self.node.unsent_complaints(&eid, u32::MAX).await
+            && !self.upload_window(eid, &todo, true).await
+        {
+            return;
+        }
+        match self.node.missing_uploads(&eid).await {
+            Ok(todo) => {
+                self.upload_window(eid, &todo, false).await;
+            }
+            Err(e) => {
+                tracing::debug!(election = %hex32(&eid), error = %e, "complaint upload plan failed");
+            }
+        }
+    }
+
+    /// Sends `todo` a window at a time; `mark`: record accepted or no longer needed uploads.
+    /// A package the hub does not know yet (its NACK may still be queued) is tried again with
+    /// backoff, `UPLOAD_NOT_FOUND_TRIES` times; any other final answer is never re-sent.
+    async fn upload_window(&self, eid: ElectionId, todo: &[Digest], mark: bool) -> bool {
+        let now = tokio::time::Instant::now();
+        let todo: Vec<Digest> = {
+            let retry = lock(&self.upload_retry);
+            todo.iter()
+                .filter(|d| !mark || retry.get(&(eid, **d)).is_none_or(|(_, at)| *at <= now))
+                .copied()
+                .collect()
+        };
+        for window in todo.chunks(UPLOAD_WINDOW) {
+            let sends = window.iter().map(|d| async move {
+                let answer = match self.node.complaint_message(&eid, *d).await {
+                    Ok(Some(msg)) => self.send_awaited(msg).await,
+                    _ => None,
+                };
+                // Busy, no answer or a stopping hub: pause the pass.
+                let pause = match &answer {
+                    Some(HubToWarden::Ok) => false,
+                    Some(HubToWarden::Error { code, .. }) => matches!(
+                        code,
+                        ErrorCode::Busy | ErrorCode::Unavailable | ErrorCode::Internal
+                    ),
+                    _ => true,
+                };
+                if mark && !pause {
+                    let not_found = matches!(
+                        &answer,
+                        Some(HubToWarden::Error {
+                            code: ErrorCode::NotFound,
+                            ..
+                        })
+                    );
+                    let give_up = not_found && {
+                        let mut retry = lock(&self.upload_retry);
+                        let e = retry.entry((eid, *d)).or_insert((0, now));
+                        e.0 += 1;
+                        e.1 = tokio::time::Instant::now() + Duration::from_secs(1 << e.0.min(8));
+                        e.0 >= UPLOAD_NOT_FOUND_TRIES
+                    };
+                    if !not_found || give_up {
+                        lock(&self.upload_retry).remove(&(eid, *d));
+                        let ok = matches!(answer, Some(HubToWarden::Ok));
+                        let _ = self.node.complaint_uploaded(&eid, *d, !ok).await;
+                    }
+                }
+                (answer, pause)
+            });
+            let answers = futures_util::future::join_all(sends).await;
+            if let Some((a, _)) = answers.iter().find(|(_, retry)| *retry) {
+                tracing::debug!(election = %hex32(&eid), answer = ?a, "complaint upload paused");
+                return false;
+            }
+        }
+        true
     }
 
     /// Queues `job` on the election's worker without ever waiting; `false` if it was dropped
@@ -161,6 +283,12 @@ impl<A: HubApi + 'static> Shared<A> {
 
     /// Routes one hub frame (after the handshake).
     fn route(self: &Arc<Self>, frame: Frame<HubToWarden>, out: &Out) {
+        if matches!(frame.msg, HubToWarden::Ok | HubToWarden::Error { .. })
+            && let Some(tx) = lock(&self.awaited).remove(&frame.id)
+        {
+            let _ = tx.send(frame.msg);
+            return;
+        }
         if matches!(frame.msg, HubToWarden::Ok | HubToWarden::Error { .. }) {
             // A reply to a warden-initiated frame: not waited for, never answered (F1 rule 7).
             if let HubToWarden::Error { code, detail } = &frame.msg {
@@ -224,6 +352,12 @@ async fn worker<A: HubApi + 'static>(
         };
         match job {
             Job::Push { msg, reply } => {
+                // After the close, a reconciliation sends the Ready or progress and uploads
+                // the complaints the hub lacks.
+                let follow = matches!(
+                    *msg,
+                    HubToWarden::TallyStart { .. } | HubToWarden::FreezeRequest { .. }
+                );
                 sh.node
                     .handle_push_then(*msg, |r| match reply {
                         Reply::Socket { id, out } => {
@@ -236,7 +370,11 @@ async fn worker<A: HubApi + 'static>(
                         }
                     })
                     .await;
+                if follow {
+                    sh.queue_reconcile(eid);
+                }
             }
+            Job::Upload => sh.upload_complaints(eid).await,
             Job::Reconcile => {
                 lock(&sh.reconcile_queued).remove(&eid);
                 let hint = lock(&sh.outbound).is_some().then(|| LiveHint {
@@ -259,6 +397,7 @@ async fn worker<A: HubApi + 'static>(
                 for msg in msgs {
                     sh.send_initiated(msg);
                 }
+                sh.upload_complaints(eid).await;
             }
         }
         if !rx.is_empty() {
@@ -307,11 +446,62 @@ async fn read_frame(stream: &mut WsRead) -> Result<Frame<HubToWarden>, NodeError
     }
 }
 
+/// Sends one frame, or its message in chunks under the frame's id when it is larger than one
+/// chunk. A message over `MAX_TRANSFER_BYTES` is dropped (logged); the session stays up.
 async fn send_frame(sink: &mut WsWrite, frame: &Frame<WardenToHub>) -> Result<(), NodeError> {
-    let bytes = encode(frame)?;
-    sink.send(Message::Binary(bytes.into()))
-        .await
-        .map_err(ws_err)
+    let msg = encode(&frame.msg)?;
+    if !needs_chunks(&msg) {
+        let bytes = encode(frame)?;
+        return sink
+            .send(Message::Binary(bytes.into()))
+            .await
+            .map_err(ws_err);
+    }
+    if msg.len() > MAX_TRANSFER_BYTES {
+        tracing::error!(
+            bytes = msg.len(),
+            "message over MAX_TRANSFER_BYTES; not sent"
+        );
+        return Ok(());
+    }
+    let (msg, digest) = blocking(move || {
+        let d = transfer_digest(&msg);
+        Ok((msg, d))
+    })
+    .await?;
+    for c in chunks(&msg, digest) {
+        let bytes = encode(&Frame {
+            id: frame.id,
+            msg: WardenToHub::Chunk(c),
+        })?;
+        sink.send(Message::Binary(bytes.into()))
+            .await
+            .map_err(ws_err)?;
+    }
+    Ok(())
+}
+
+/// A whole hub frame: a chunk is added to `reassembler` and yields the message once complete.
+/// `Ok(None)` while a transfer is open; an error ends the session.
+async fn reassemble(
+    reassembler: &mut Reassembler,
+    frame: Frame<HubToWarden>,
+) -> Result<Option<Frame<HubToWarden>>, NodeError> {
+    let Frame {
+        id,
+        msg: HubToWarden::Chunk(c),
+    } = frame
+    else {
+        return Ok(Some(frame));
+    };
+    let Some((whole, digest)) = reassembler.push(id, c).map_err(ws_err)? else {
+        return Ok(None);
+    };
+    let msg = blocking(move || finish::<HubToWarden>(&whole, &digest).map_err(ws_err)).await?;
+    if matches!(msg, HubToWarden::Chunk(_)) {
+        return Err(ws_err("chunk inside a chunked message"));
+    }
+    Ok(Some(Frame { id, msg }))
 }
 
 /// Connects and authenticates: `Challenge` -> `SessionAuth` -> `SessionAccepted` (all id 0).
@@ -336,8 +526,23 @@ async fn connect_and_auth<A: HubApi + 'static>(
     let challenge = match first {
         Frame {
             id: 0,
-            msg: HubToWarden::Challenge { challenge },
-        } => challenge,
+            msg:
+                HubToWarden::Challenge {
+                    challenge,
+                    protocol,
+                },
+        } if protocol == PROTOCOL_VERSION => challenge,
+        Frame {
+            id: 0,
+            msg: HubToWarden::Challenge { protocol, .. },
+        } => {
+            tracing::error!(
+                protocol,
+                ours = PROTOCOL_VERSION,
+                "hub speaks another session protocol; upgrade the hub and wardens together"
+            );
+            return Err(ws_err("session protocol version mismatch"));
+        }
         _ => return Err(ws_err("expected Challenge with id 0")),
     };
     let core = sh.node.core.clone();
@@ -347,7 +552,11 @@ async fn connect_and_auth<A: HubApi + 'static>(
         &mut sink,
         &Frame {
             id: 0,
-            msg: WardenToHub::SessionAuth { slh_pk, sig },
+            msg: WardenToHub::SessionAuth {
+                slh_pk,
+                sig,
+                protocol: PROTOCOL_VERSION,
+            },
         },
     )
     .await?;
@@ -359,6 +568,13 @@ async fn connect_and_auth<A: HubApi + 'static>(
             id: 0,
             msg: HubToWarden::SessionAccepted { warden_id },
         } if warden_id == sh.node.warden_id() => Ok((sink, stream)),
+        Frame {
+            msg: HubToWarden::Error { code, detail },
+            ..
+        } => {
+            tracing::error!(?code, %detail, "hub refused the session");
+            Err(ws_err(format!("hub refused the session: {detail}")))
+        }
         _ => Err(ws_err("expected SessionAccepted for this warden with id 0")),
     }
 }
@@ -382,9 +598,15 @@ async fn run_session<A: HubApi + 'static>(
         }
     };
     let reader = async {
+        let mut reassembler = Reassembler::default();
         loop {
-            match read_frame(&mut stream).await {
-                Ok(frame) => sh.route(frame, &tx),
+            let frame = match read_frame(&mut stream).await {
+                Ok(frame) => reassemble(&mut reassembler, frame).await,
+                Err(e) => Err(e),
+            };
+            match frame {
+                Ok(Some(frame)) => sh.route(frame, &tx),
+                Ok(None) => {}
                 Err(e) => {
                     tracing::info!(error = %e, "session ended");
                     return;
@@ -439,6 +661,37 @@ async fn session_loop<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     sh.set_outbound(None);
 }
 
+/// Verified elections: after each prover pass and every `progress_interval`, an upload of the
+/// proved complaints the hub lacks; every `progress_interval`, a reconciliation of the
+/// elections still proving or uploading after the close (progress, or the Ready).
+async fn progress_ticker<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
+    let mut events = sh.node.core.prover_events.subscribe();
+    let mut next_tick = tokio::time::Instant::now() + sh.timeouts.progress_interval;
+    loop {
+        let tick = tokio::select! {
+            _ = tokio::time::sleep_until(next_tick) => true,
+            r = events.changed() => if r.is_err() { return } else { false },
+            _ = sh.halted() => return,
+        };
+        if let Ok(ids) = sh.node.core.db(|c| store::elections_with_uploads(c)).await {
+            for eid in ids {
+                sh.enqueue(eid, Job::Upload);
+            }
+        }
+        // Reconciliations (three hub GETs each) at most once per progress_interval.
+        if tick {
+            next_tick = tokio::time::Instant::now() + sh.timeouts.progress_interval;
+            let proving: Vec<ElectionId> = crate::locked(&sh.node.core.proving_at_close)
+                .iter()
+                .copied()
+                .collect();
+            for eid in proving {
+                sh.queue_reconcile(eid);
+            }
+        }
+    }
+}
+
 /// D7.0 / preflight F10: runs whether or not a session is up, so the 24 h rule fires while the
 /// hub is unreachable.
 async fn reconcile_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
@@ -465,11 +718,24 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         api,
         config.trusted.clone(),
         config.timeouts.clone(),
-    )?;
+    )?
+    .with_validator(config.validator.clone())
+    .with_tally_prover(config.tally_prover.clone())
+    .with_complaints(
+        config.complaint_prover.clone(),
+        config.complaint_verifier.clone(),
+    )
+    .with_revotes(
+        config.zero_prover.clone(),
+        config.zero_verifier.clone(),
+        config.selection_verifier.clone(),
+    )
+    .with_complaint_threads(config.complaint_threads);
     #[cfg(feature = "test-hooks")]
     let node = node.with_hooks(config.hooks.clone());
     let node = blocking(move || {
         node.destroy_terminal_on_startup()?;
+        node.log_unservable_verified()?;
         Ok(node)
     })
     .await?;
@@ -485,10 +751,13 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         workers: Mutex::default(),
         outbound: Mutex::default(),
         next_id: AtomicU64::new(1),
+        awaited: Mutex::default(),
+        upload_retry: Mutex::default(),
     });
     let main = vec![
         tokio::spawn(session_loop(sh.clone())),
         tokio::spawn(reconcile_timer(sh.clone())),
+        tokio::spawn(progress_ticker(sh.clone())),
     ];
     Ok(WardenHandle {
         warden_id,

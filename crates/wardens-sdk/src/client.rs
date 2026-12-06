@@ -2,14 +2,18 @@
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
+use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::VoterId;
+use wardens_protocol::complaint::Ready;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
-    ApiError, BatchCommittedResponse, BatchResponse, CONTENT_TYPE as OCTETS, CensusResponse,
-    CloseElection, CloseResponse, CreateElection, CreateElectionResponse, ElectionInfo,
-    ExclusionsResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse, ResultResponse, SubmitBatch,
-    WardensResponse, decode, encode, routes,
+    ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
+    CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CreateElection,
+    CreateElectionResponse, ElectionInfo, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline,
+    FreezeResponse, LogResponse, MAX_BODY_BYTES, MAX_TALLY_PROOF_BYTES, ManifestResponse,
+    PackageStatus, ReadyResponse, ResultResponse, SubmitBatch, TallyProofResponse, WardensResponse,
+    decode, encode, routes,
 };
 
 use crate::error::SdkError;
@@ -131,8 +135,43 @@ impl HubClient {
     }
 
     pub async fn census(&self, id: &ElectionId) -> Result<Vec<VoterId>, SdkError> {
-        let r: CensusResponse = decode(&self.get(&routes::census(id)).await?)?;
-        Ok(r.census)
+        Ok(self.rolls(id).await?.census)
+    }
+
+    /// The census and (verified elections) the dummy voter ids.
+    pub async fn rolls(&self, id: &ElectionId) -> Result<CensusResponse, SdkError> {
+        Ok(decode(&self.get(&routes::census(id)).await?)?)
+    }
+
+    /// Verified elections: one dealer's zero package.
+    pub async fn zero_package(
+        &self,
+        id: &ElectionId,
+        dealer: u8,
+    ) -> Result<wardens_protocol::zero::ZeroPackage, SdkError> {
+        let r: wardens_protocol::wire::ZeroPackageResponse =
+            decode(&self.get(&routes::zero_package(id, dealer)).await?)?;
+        if (r.package.election_id, r.package.dealer) != (*id, dealer) {
+            return Err(SdkError::InvalidInput("hub served another zero package"));
+        }
+        Ok(r.package)
+    }
+
+    /// Verified elections: the published selection, `None` before the hub stored it.
+    pub async fn selection(
+        &self,
+        id: &ElectionId,
+    ) -> Result<Option<wardens_protocol::selection::SelectionOutput>, SdkError> {
+        let max = wardens_protocol::selection::MAX_SELECTION_RESPONSE_BYTES;
+        match self.get_limited(&routes::selection(id), max).await {
+            Ok(b) => Ok(Some(
+                decode::<wardens_protocol::wire::SelectionResponse>(&b)?.output,
+            )),
+            Err(SdkError::Api(e)) if e.code == wardens_protocol::wire::ErrorCode::NotFound => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn submit_batch(
@@ -182,6 +221,23 @@ impl HubClient {
         Ok(decode(&b)?)
     }
 
+    /// `POST /extend`: an organizer-signed later tally deadline.
+    pub async fn extend(&self, req: &ExtendTallyDeadline) -> Result<ExtendResponse, SdkError> {
+        let b = self
+            .post(&routes::extend(&req.election_id), encode(req)?)
+            .await?;
+        Ok(decode(&b)?)
+    }
+
+    /// Verified elections: what became of a submitted package (logged, quarantined, rejected).
+    pub async fn package_status(
+        &self,
+        id: &ElectionId,
+        digest: &Digest,
+    ) -> Result<PackageStatus, SdkError> {
+        Ok(decode(&self.get(&routes::package(id, digest)).await?)?)
+    }
+
     pub async fn log(&self, id: &ElectionId) -> Result<LogResponse, SdkError> {
         Ok(decode(
             &self.get_limited(&routes::log(id), MAX_LOG_BYTES).await?,
@@ -190,6 +246,68 @@ impl HubClient {
 
     pub async fn batch(&self, id: &ElectionId, n: u32) -> Result<BatchResponse, SdkError> {
         Ok(decode(&self.get(&routes::batch(id, n)).await?)?)
+    }
+
+    /// A batch's packages without their ballot proofs.
+    pub async fn batch_packages(
+        &self,
+        id: &ElectionId,
+        n: u32,
+    ) -> Result<BatchPackagesResponse, SdkError> {
+        Ok(decode(&self.get(&routes::batch_packages(id, n)).await?)?)
+    }
+
+    /// Verified elections: the freeze summary and certificate, each once it exists.
+    pub async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, SdkError> {
+        Ok(decode(&self.get(&routes::freeze(id)).await?)?)
+    }
+
+    /// Verified elections: the stored Ready of warden `index`.
+    pub async fn ready(&self, id: &ElectionId, index: u8) -> Result<Ready, SdkError> {
+        let r: ReadyResponse = decode(&self.get(&routes::ready(id, index)).await?)?;
+        if r.ready.index != index || r.ready.election_id != *id {
+            return Err(SdkError::InvalidInput("hub served another Ready"));
+        }
+        Ok(r.ready)
+    }
+
+    /// Verified elections: the complaint proof warden `index` listed for package `digest`.
+    pub async fn complaint(
+        &self,
+        id: &ElectionId,
+        index: u8,
+        digest: &Digest,
+    ) -> Result<Vec<u8>, SdkError> {
+        let r: ComplaintResponse = decode(&self.get(&routes::complaint(id, index, digest)).await?)?;
+        if (r.index, r.digest) != (index, *digest) {
+            return Err(SdkError::InvalidInput("hub served another complaint"));
+        }
+        Ok(r.proof)
+    }
+
+    /// The tally proof of index `index`'s accepted partial; `None` without one (404).
+    pub async fn tally_proof(
+        &self,
+        id: &ElectionId,
+        index: u8,
+    ) -> Result<Option<Vec<u8>>, SdkError> {
+        let limit = MAX_TALLY_PROOF_BYTES + (1 << 20);
+        match self
+            .get_limited(&routes::tally_proof(id, index), limit)
+            .await
+        {
+            Ok(b) => {
+                let r: TallyProofResponse = decode(&b)?;
+                if r.index != index {
+                    return Err(SdkError::InvalidInput("tally proof for another index"));
+                }
+                Ok(Some(r.proof))
+            }
+            Err(SdkError::Api(e)) if e.code == wardens_protocol::wire::ErrorCode::NotFound => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// `None` while the election is not closed (hub answers 404 `NotFound`).

@@ -136,6 +136,7 @@ fn pkg(tag: u8) -> PackageRow {
     PackageRow {
         digest: [tag; 32],
         voter_id: [tag.wrapping_add(100); 32],
+        nonce: Some([tag.wrapping_add(200); 32]),
         bytes: vec![tag; 8],
     }
 }
@@ -511,4 +512,215 @@ fn status_updates_do_not_rewrite_package_bytes() {
         package_bytes(&conn, &eid, 0, 63).unwrap(),
         Some(vec![63; SIZE])
     );
+}
+
+#[test]
+fn bind_freeze_acks_once_and_its_rows_are_write_once() {
+    use wardens_protocol::freeze::Freeze;
+    let dir = tmpdir("bind_freeze");
+    let eid = [8u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    let f = Freeze {
+        election_id: eid,
+        batch_count: 2,
+        manifest_head: [1; 32],
+        exclusion_digest: [2; 32],
+        selection_digest: [3; 32],
+        flag_digest: [4; 32],
+        zero_set_digest: [5; 32],
+        n_selected: 6,
+    };
+    let (b, first) = bind_freeze(&mut conn, &f, || Ok(WardenToHub::Ok)).unwrap();
+    assert_eq!(b, Binding::Fresh);
+    let (b, again) = bind_freeze(&mut conn, &f, || panic!("signed twice")).unwrap();
+    assert_eq!((b, again), (Binding::Same, first));
+    assert_eq!(acked_freeze(&conn, &eid).unwrap(), Some(f.clone()));
+    for sql in [
+        "UPDATE freeze_ack SET message = x'00'",
+        "DELETE FROM freeze_ack",
+    ] {
+        assert!(conn.execute(sql, []).is_err(), "{sql}");
+    }
+    let other = Freeze {
+        flag_digest: [9; 32],
+        ..f.clone()
+    };
+    let (b, _) = bind_freeze(&mut conn, &other, || panic!("signed a conflict")).unwrap();
+    assert_eq!(b, Binding::Conflict);
+    assert!(is_halted(&conn, &eid).unwrap());
+    assert!(matches!(
+        bind_freeze(&mut conn, &f, || panic!("signed when halted")),
+        Err(StoreError::Halted(_))
+    ));
+    assert_eq!(acked_freeze(&conn, &eid).unwrap(), Some(f));
+}
+
+#[test]
+fn version1_and_2_databases_gain_freeze_acks_and_nonces() {
+    for from in [1i64, 2] {
+        let dir = tmpdir(&format!("migrate_v{from}"));
+        let path = dir.join("warden.db");
+        let eid = [9u8; 32];
+        {
+            let mut conn = node_with_election(&dir, eid);
+            let mut bytes = vec![0u8; 120];
+            bytes[65..97].copy_from_slice(&[7; 32]);
+            let row = PackageRow {
+                digest: [1; 32],
+                voter_id: [2; 32],
+                nonce: Some([7; 32]),
+                bytes,
+            };
+            store_pending(&mut conn, &eid, 0, &[0; 32], &[5; 32], &[row]).unwrap();
+            // Back to the older layout: no nonce column, and before version 2 no freeze_ack.
+            conn.execute_batch(
+                "DROP INDEX packages_by_nonce; ALTER TABLE packages DROP COLUMN nonce;",
+            )
+            .unwrap();
+            if from == 1 {
+                conn.execute_batch(
+                    "DROP TRIGGER freeze_ack_immutable; DROP TRIGGER freeze_ack_no_delete;
+                     DROP TABLE freeze_ack;",
+                )
+                .unwrap();
+            }
+            conn.pragma_update(None, "user_version", from).unwrap();
+        }
+        let conn = open(&path).unwrap();
+        assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
+        let nonce: Vec<u8> = conn
+            .query_row("SELECT nonce FROM packages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(nonce, vec![7u8; 32], "filled from the stored bytes");
+        assert_eq!(acked_freeze(&conn, &eid).unwrap(), None);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('packages_by_nonce', 'freeze_ack_immutable')"
+            ),
+            2
+        );
+    }
+}
+
+#[test]
+fn version4_complaints_get_their_proof_digests() {
+    let dir = tmpdir("schema_v4_to_v5");
+    let path = dir.join("warden.db");
+    drop(open(&path).unwrap());
+    {
+        // Back to the version 4 layout, with one proved complaint.
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "ALTER TABLE complaints DROP COLUMN proof_digest;
+             ALTER TABLE complaints DROP COLUMN uploaded;
+             DROP TABLE quarantine;",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO complaints (election_id, pkg_digest, batch_no, position, state, proof)
+             VALUES (?1, ?2, 0, 0, 'proved', x'0102')",
+            params![[1u8; 32].as_slice(), [2u8; 32].as_slice()],
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", 4).unwrap();
+    }
+    let conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
+    assert_eq!(NODE_SCHEMA_VERSION, 7);
+    assert_eq!(
+        complaint_proof_digest(&conn, &[1; 32], &[2; 32]).unwrap(),
+        Some(wardens_protocol::complaint::complaint_digest(&[1, 2]))
+    );
+    assert_eq!(
+        pending_uploads(&conn, &[1; 32], 10).unwrap(),
+        vec![[2u8; 32]]
+    );
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM quarantine"), 0);
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM flag_keys"), 0);
+}
+
+#[test]
+fn version5_gets_the_flag_key_table() {
+    let dir = tmpdir("schema_v5_to_v6");
+    let path = dir.join("warden.db");
+    drop(open(&path).unwrap());
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch("DROP TABLE flag_keys;").unwrap();
+        c.pragma_update(None, "user_version", 5).unwrap();
+    }
+    let conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), 7);
+    let eid = [3u8; 32];
+    let ack = wardens_protocol::wire::WardenToHub::Ok;
+    store_flag_key(&conn, &eid, b"ct", &[9; 32], &ack).unwrap();
+    store_flag_key(&conn, &eid, b"other", &[8; 32], &ack).unwrap();
+    assert_eq!(
+        flag_key(&conn, &eid).unwrap(),
+        Some((b"ct".to_vec(), [9; 32], ack)),
+        "the first one is kept"
+    );
+    delete_flag_key(&conn, &eid).unwrap();
+    assert_eq!(flag_key(&conn, &eid).unwrap(), None);
+}
+
+#[test]
+fn complaints_of_logged_packages_come_first_and_resolved_ones_stop() {
+    let dir = tmpdir("complaint_order");
+    let eid = [4u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    let genesis = [0xAA; 32];
+    // Two packages NACKed at custody (quarantined), then one logged package.
+    quarantine_packages(&mut conn, &eid, &[([8; 32], vec![8]), ([9; 32], vec![9])]).unwrap();
+    store_pending(&mut conn, &eid, 0, &genesis, &[2; 32], &[pkg(2)]).unwrap();
+    assert!(mark_committed(&mut conn, &eid, 0, &[2; 32], &[7; 32]).unwrap());
+    queue_complaints(&mut conn, &eid, &[(0, 0, [2; 32])]).unwrap();
+    let due: Vec<_> = due_complaints(&mut conn, &eid, 0, 10)
+        .unwrap()
+        .iter()
+        .map(|q| q.digest[0])
+        .collect();
+    assert_eq!(due, vec![2, 8, 9], "the logged package's complaint first");
+    // Package 8 left quarantine: not proved, its bytes dropped. Package 9 is proved but its
+    // upload is no longer needed.
+    record_proof(&conn, &eid, &[9; 32], b"p9").unwrap();
+    resolve_quarantined(&mut conn, &eid, &[[8; 32], [9; 32]]).unwrap();
+    let due: Vec<_> = due_complaints(&mut conn, &eid, 0, 10)
+        .unwrap()
+        .iter()
+        .map(|q| q.digest[0])
+        .collect();
+    assert_eq!(due, vec![2]);
+    assert_eq!(quarantined_bytes(&conn, &eid, &[8; 32]).unwrap(), None);
+    assert!(pending_uploads(&conn, &eid, 10).unwrap().is_empty());
+    // Logged after all (a dishonest hub said otherwise): proved and uploaded again.
+    queue_complaints(&mut conn, &eid, &[(3, 1, [8; 32]), (3, 2, [9; 32])]).unwrap();
+    let st: String = conn
+        .query_row(
+            "SELECT state FROM complaints WHERE pkg_digest = ?1",
+            [[8u8; 32].as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(st, "pending");
+    assert_eq!(pending_uploads(&conn, &eid, 10).unwrap(), vec![[9u8; 32]]);
+    // Accepted or not needed: either way not uploaded again.
+    mark_uploaded(&conn, &eid, &[9; 32], true).unwrap();
+    assert!(pending_uploads(&conn, &eid, 10).unwrap().is_empty());
+}
+
+#[test]
+fn version6_gets_the_zero_package_table() {
+    let dir = tmpdir("schema_v6_to_v7");
+    let path = dir.join("warden.db");
+    drop(open(&path).unwrap());
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch("DROP TABLE zero_packages;").unwrap();
+        c.pragma_update(None, "user_version", 6).unwrap();
+    }
+    let conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), 7);
+    assert!(zero_rows(&conn, &[3; 32]).unwrap().is_empty());
 }

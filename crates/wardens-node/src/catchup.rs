@@ -3,11 +3,13 @@
 //! it holds this warden's stored key over the stored params), the log head chain with every
 //! certificate, and `D_b`/`K` recomputed from each batch's bytes. No ack is sent. The local
 //! committed log is already verified, so only the entries after it are verified (chained from
-//! the local head), and nothing is fetched when the hub reports the local `(count, head)`.
+//! the local head), and nothing is fetched when the hub reports the local `(count, head)`. In a
+//! verified election every package's ballot proof is checked too, as for a custody offer.
 use wardens_crypto::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::batch::verify_log_from;
 use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::validator::check_verified_batch;
 use wardens_protocol::wire::{ErrorCode, decode, hex32};
 
 use crate::custody::package_rows;
@@ -127,12 +129,25 @@ impl<A: HubApi> Node<A> {
                     .cert
                     .verify_with_packages(&params, &core.trusted, &b.packages)
                     .map_err(|e| verify_err(format!("batch {n}: {e}")))?;
+                if params.verified() {
+                    check_verified_batch(
+                        &params,
+                        core.validator.as_deref(),
+                        &b.packages,
+                        &b.proofs,
+                    )
+                    .map_err(|e| {
+                        core.metrics.batch_refused();
+                        verify_err(format!("batch {n}: {e}"))
+                    })?;
+                }
                 Ok(package_rows(b.packages).1)
             })
             .await?;
             self.core
                 .db(move |c| store::store_committed(c, &eid, &entry, &rows))
-                .await?;
+                .await
+                .inspect_err(|e| self.core.count_refusal(e))?;
             self.core.spawn_open(eid, Some(n));
             tracing::info!(election = %hex32(&eid), batch = n, "caught up batch");
         }

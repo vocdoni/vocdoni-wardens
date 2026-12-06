@@ -58,6 +58,99 @@ pub fn ack_body(
     w.finish()
 }
 
+/// Body of tag `custody-nack`: `election_id || batch_no || prev_head || d_b || i || count ||
+/// pkgDigest*` (sorted).
+pub fn nack_body(
+    election_id: &ElectionId,
+    batch_no: u32,
+    prev_head: &Digest,
+    d_b: &Digest,
+    index: u8,
+    bad: &[Digest],
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(105 + 32 * bad.len());
+    w.raw(election_id)
+        .u32(batch_no)
+        .raw(prev_head)
+        .raw(d_b)
+        .u8(index)
+        .len_prefix(bad.len());
+    for d in bad {
+        w.raw(d);
+    }
+    w.finish()
+}
+
+/// Verified elections: warden `index` acks nothing of the offered batch because the listed
+/// packages do not open for it (README "Admission-time complaints"). No proof yet: the warden
+/// proves each complaint afterwards, and the hub holds the packages in quarantine meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyNack {
+    pub election_id: ElectionId,
+    pub batch_no: u32,
+    pub prev_head: Digest,
+    pub d_b: Digest,
+    pub index: u8,
+    pub bad: Vec<Digest>,
+    pub sig: Vec<u8>,
+}
+
+impl CustodyNack {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create<R: CryptoRng + ?Sized>(
+        election_id: ElectionId,
+        batch_no: u32,
+        prev_head: Digest,
+        d_b: Digest,
+        index: u8,
+        mut bad: Vec<Digest>,
+        sk: &WardenSigningKey,
+        rng: &mut R,
+    ) -> Result<CustodyNack, wardens_crypto::CryptoError> {
+        bad.sort_unstable();
+        bad.dedup();
+        let body = nack_body(&election_id, batch_no, &prev_head, &d_b, index, &bad);
+        let sig = sk.sign(st::NACK, &body, rng)?;
+        Ok(CustodyNack {
+            election_id,
+            batch_no,
+            prev_head,
+            d_b,
+            index,
+            bad,
+            sig,
+        })
+    }
+
+    /// Signer = `committee[index-1]` per `trusted`, a sorted non-empty list.
+    pub fn verify(
+        &self,
+        params: &ElectionParams,
+        trusted: &TrustedWardens,
+    ) -> Result<(), CustodyError> {
+        if self.election_id != params.election_id {
+            return Err(CustodyError::WrongElection);
+        }
+        if self.bad.is_empty() || !self.bad.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
+            return Err(CustodyError::AckMismatch);
+        }
+        let member = params
+            .member(self.index)
+            .ok_or(CustodyError::BadIndex(self.index))?;
+        let pk = trusted.get(member).ok_or(CustodyError::UntrustedSigner)?;
+        let body = nack_body(
+            &self.election_id,
+            self.batch_no,
+            &self.prev_head,
+            &self.d_b,
+            self.index,
+            &self.bad,
+        );
+        pk.verify(st::NACK, &body, &self.sig)
+            .map_err(CustodyError::Signature)
+    }
+}
+
 /// `CustodyAck` (D6.5.5). Attests storage, not validity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodyAck {
@@ -180,10 +273,20 @@ impl CustodyCertificate {
         trusted: &TrustedWardens,
         packages: &[Vec<u8>],
     ) -> Result<(), CustodyError> {
-        if u32::try_from(packages.len()).ok() != Some(self.k) {
+        self.verify_with_digests(params, trusted, &package_digests(packages))
+    }
+
+    /// D6.9 with the slot digests: recompute `K` and `D_b`, then [`Self::verify`].
+    pub fn verify_with_digests(
+        &self,
+        params: &ElectionParams,
+        trusted: &TrustedWardens,
+        digests: &[Digest],
+    ) -> Result<(), CustodyError> {
+        if u32::try_from(digests.len()).ok() != Some(self.k) {
             return Err(CustodyError::CountMismatch);
         }
-        if batch_digest(&self.election_id, &package_digests(packages)) != self.d_b {
+        if batch_digest(&self.election_id, digests) != self.d_b {
             return Err(CustodyError::DigestMismatch);
         }
         self.verify(params, trusted)

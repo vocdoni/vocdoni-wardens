@@ -228,7 +228,9 @@ async fn drive(
         start: now.saturating_sub(10),
         end: now + 24 * 3600,
         allow_theta_one: false,
+        verified: false,
         committee: None,
+        revotes: Default::default(),
     };
     let params = organizer.create_election(spec, census, &trusted).await?;
     let id = params.election_id;

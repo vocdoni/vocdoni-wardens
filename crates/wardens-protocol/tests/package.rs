@@ -26,7 +26,7 @@ fn build_parse_open_all_wardens_ok() {
     let bytes = build_package(&f.verified, &vid, &[3, 7], &mut f.rng).unwrap();
     assert_eq!(bytes.len(), PackageLayout::new(&f.params).len());
     let pkg = parse_package(&f.params, &bytes).unwrap();
-    assert_eq!(pkg.voter_id, vid);
+    assert_eq!(pkg.handle, vid);
     let mut pts0 = vec![];
     let mut pts1 = vec![];
     for i in 1..=3u8 {
@@ -120,8 +120,10 @@ fn parse_rejects_malformed_packages() {
         parse_package(&f.params, &long),
         Err(PackageError::Length { .. })
     ));
-    assert_eq!(bytes[0], PACKAGE_VERSION);
-    for version in [1u8, 3] {
+    assert_eq!(bytes[0], 4);
+    // Version 3 binds ctx to the voter id instead of the handle: it is refused, never opened
+    // as v4; so are the older and unknown versions.
+    for version in [1u8, 2, 3, 5, 0xF4] {
         let mut v = bytes.clone();
         v[0] = version;
         assert_eq!(
@@ -179,6 +181,35 @@ fn corrupted_h_is_bad_transport_only_at_that_warden() {
         open_share(&f.params, 4, &dk, &pkg).unwrap_err(),
         OpenError::Index
     );
+}
+
+#[test]
+fn altered_e_opens_to_a_share_shifted_by_the_delta() {
+    // h_i binds K_i only: the open does not detect a changed e_i (README, hub table).
+    let mut f = fixture(3, 2, 2, 2, 1, 19);
+    let vid = voter_id(f.voters[0].public_key().as_bytes());
+    let bytes = build_package(&f.verified, &vid, &[5, 8], &mut f.rng).unwrap();
+    let honest = parse_package(&f.params, &bytes).unwrap();
+    let dks: Vec<KemDecapsKey> = f.seeds.iter().map(KemDecapsKey::from_seed).collect();
+    let delta = Fp::from_canonical(12_345).unwrap();
+    let r = PackageLayout::new(&f.params).e_range(2).unwrap();
+    // Warden 2, field 1: e is warden-major, so e[nf + 1].
+    let e_2_1 = honest.e[3] + delta;
+    let mut altered = bytes.clone();
+    altered[r.start + 8..r.start + 16].copy_from_slice(&e_2_1.to_le_bytes());
+    let pkg = parse_package(&f.params, &altered).unwrap();
+    assert_eq!(pkg.e[3], e_2_1);
+    for i in 1..=3u8 {
+        let dk = &dks[usize::from(i) - 1];
+        let want = open_share(&f.params, i, dk, &honest).unwrap();
+        let got = open_share(&f.params, i, dk, &pkg).unwrap();
+        if i == 2 {
+            assert_eq!(got[0], want[0]);
+            assert_eq!(got[1], want[1] + delta);
+        } else {
+            assert_eq!(*got, *want);
+        }
+    }
 }
 
 #[test]
@@ -298,14 +329,78 @@ fn witness_build_is_byte_identical_and_reproduces_the_package() {
             .map(|c| wardens_crypto::eval_poly(c, Fp::from(index)))
             .collect();
         let ctx = wardens_crypto::ballot_ctx(&f.params.election_id, &vid, &w.nonce);
-        let mask = wardens_crypto::mask_stream(&w.keys[i], &ctx, index, 2);
+        let (h, mask) = wardens_crypto::warden_stream(&w.keys[i], &ctx, index, 2);
         let e: Vec<Fp> = s_i.iter().zip(mask.iter()).map(|(s, m)| *s + *m).collect();
         assert_eq!(e, pkg.e[i * 2..i * 2 + 2]);
-        let h = share_commit(&ctx, index, &s_i, &w.keys[i]);
         assert_eq!(h, pkg.h[i]);
         let dk = KemDecapsKey::from_seed(&f.seeds[i]);
         let opened = open_share(&f.params, index, &dk, &pkg).unwrap();
         assert_eq!(*opened, s_i);
     }
     assert_eq!(format!("{w:?}"), "PackageWitness(<redacted>)");
+}
+
+/// Accepts a proof iff it is the package's first `e` byte repeated, so altering `e` breaks it.
+struct FirstEByte;
+
+impl wardens_protocol::validator::BallotValidator for FirstEByte {
+    fn check(
+        &self,
+        _params: &wardens_protocol::params::ElectionParams,
+        package: &wardens_protocol::package::Package,
+        proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        let want = [package.e[0].to_le_bytes()[0]; 4];
+        (proof == Some(&want[..])).then_some(()).ok_or(
+            wardens_protocol::validator::ValidityError::Invalid("x".into()),
+        )
+    }
+}
+
+#[test]
+fn verified_batch_check_fails_closed() {
+    use wardens_protocol::validator::check_verified_batch;
+    let mut f = fixture(3, 2, 2, 1, 2, 77);
+    let vid = voter_id(f.voters[0].public_key().as_bytes());
+    let pkgs: Vec<Vec<u8>> = (0..2)
+        .map(|_| build_package(&f.verified, &vid, &[1], &mut f.rng).unwrap())
+        .collect();
+    let proof = |p: &[u8]| vec![p[HEADER_LEN]; 4];
+    let proofs: Vec<Vec<u8>> = pkgs.iter().map(|p| proof(p)).collect();
+    let v: &dyn wardens_protocol::validator::BallotValidator = &FirstEByte;
+    let check = |pk: &[Vec<u8>], pr: &[Vec<u8>], v| check_verified_batch(&f.params, v, pk, pr);
+    check(&pkgs, &proofs, Some(v)).unwrap();
+    // No validator, a missing proof, a wrong proof, an altered e, a repeated package.
+    assert!(check(&pkgs, &proofs, None).is_err());
+    assert!(check(&pkgs, &proofs[..1], Some(v)).is_err());
+    let mut wrong = proofs.clone();
+    wrong[1][0] ^= 1;
+    assert!(check(&pkgs, &wrong, Some(v)).is_err());
+    let mut altered = pkgs.clone();
+    altered[0][HEADER_LEN] ^= 1;
+    assert!(check(&altered, &proofs, Some(v)).is_err());
+    let twice = vec![pkgs[0].clone(), pkgs[0].clone()];
+    let twice_proofs = vec![proofs[0].clone(), proofs[0].clone()];
+    assert!(check(&twice, &twice_proofs, Some(v)).is_err());
+}
+
+#[test]
+fn ctx_binds_the_handle() {
+    let mut f = fixture(3, 2, 2, 2, 1, 15);
+    let opening = HandleOpening::random([7; 32], &mut f.rng);
+    let t = opening.handle(&f.params.election_id);
+    assert_eq!(
+        t,
+        wardens_crypto::handle(&f.params.election_id, &[7; 32], &opening.rho)
+    );
+    let bytes = build_package(&f.verified, &t, &[1, 0], &mut f.rng).unwrap();
+    let pkg = parse_package(&f.params, &bytes).unwrap();
+    assert_eq!(pkg.handle, t);
+    let dk = KemDecapsKey::from_seed(&f.seeds[0]);
+    open_share(&f.params, 1, &dk, &pkg).unwrap();
+    // The same bytes with another handle open to nothing: ctx changed.
+    let mut moved = pkg.clone();
+    moved.handle[0] ^= 1;
+    assert!(open_share(&f.params, 1, &dk, &moved).is_err());
+    assert_eq!(format!("{opening:?}"), "HandleOpening(<redacted>)");
 }

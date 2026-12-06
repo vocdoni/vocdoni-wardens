@@ -10,11 +10,14 @@ pub mod admission;
 pub mod api;
 pub mod config;
 pub mod custody;
+pub mod dummy;
+pub mod epoch;
 pub mod error;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
 pub mod registry;
 pub mod scheduler;
+pub mod secrets;
 pub mod sessions;
 pub mod store;
 pub mod tally;
@@ -121,7 +124,15 @@ pub struct AppInner {
     /// From `HubConfig::validator`, `NoProofValidator` by default.
     pub validator: Arc<dyn BallotValidator>,
     pub dead: Dead,
+    /// The hub-wide budget of open chunked transfers, in KiB (`HubConfig::transfer_budget`).
+    pub transfers: Arc<tokio::sync::Semaphore>,
+    /// Complaint proofs checked at once, hub-wide, off the election workers.
+    pub complaint_checks: Arc<tokio::sync::Semaphore>,
+    /// R4: per-election keys of the sealed secrets.
+    pub keys: secrets::KeyStore,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
+    /// The last selection served (immutable once stored; up to the response cap, so one only).
+    selection: Mutex<Option<(ElectionId, axum::body::Bytes)>>,
     contexts: Mutex<HashMap<ElectionId, Arc<ElectionCtx>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(feature = "test-hooks")]
@@ -162,6 +173,17 @@ impl AppState {
         locked(&self.contexts).remove(eid);
     }
 
+    pub(crate) fn selection_cache(&self, eid: &ElectionId) -> Option<axum::body::Bytes> {
+        locked(&self.selection)
+            .as_ref()
+            .filter(|(e, _)| e == eid)
+            .map(|(_, b)| b.clone())
+    }
+
+    pub(crate) fn cache_selection(&self, eid: ElectionId, bytes: axum::body::Bytes) {
+        *locked(&self.selection) = Some((eid, bytes));
+    }
+
     pub(crate) fn track(&self, task: JoinHandle<()>) {
         let mut tasks = locked(&self.tasks);
         tasks.retain(|t| !t.is_finished());
@@ -171,7 +193,7 @@ impl AppState {
     /// Tells every worker that a warden (re)connected; non-members ignore it.
     pub(crate) fn notify_connected(&self, id: &wardens_protocol::WardenId) {
         for h in self.worker_handles() {
-            let _ = h.cmds.send(ElectionCmd::WardenConnected { id: *id });
+            let _ = h.cmds.try_send(ElectionCmd::WardenConnected { id: *id });
         }
     }
 
@@ -253,7 +275,15 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         .validator
         .clone()
         .unwrap_or_else(|| Arc::new(NoProofValidator));
+    let transfers = Arc::new(tokio::sync::Semaphore::new(config.transfer_budget / 1024));
+    let complaint_checks = Arc::new(tokio::sync::Semaphore::new(
+        wardens_protocol::parallel::threads(wardens_protocol::validator::MAX_PROOF_THREADS),
+    ));
+    let keys = secrets::KeyStore::open(&config.data_dir)?;
     let app = AppState(Arc::new(AppInner {
+        keys,
+        transfers,
+        complaint_checks,
         config,
         registry,
         db,
@@ -261,6 +291,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         validator,
         dead,
         workers: Mutex::new(HashMap::new()),
+        selection: Mutex::new(None),
         contexts: Mutex::new(HashMap::new()),
         tasks: Mutex::new(Vec::new()),
         #[cfg(feature = "test-hooks")]
@@ -274,9 +305,15 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         tokio::time::sleep(d).await;
     }
     let eids = app.db.read(store::non_terminal_elections).await?;
+    // R4: a crash between an election's terminal commit and its key destruction leaves the key.
+    for eid in app.keys.list()? {
+        if !eids.contains(&eid) {
+            app.keys.destroy(&eid)?;
+        }
+    }
     for eid in eids {
         let h = spawn_worker(app.clone(), eid);
-        let _ = h.cmds.send(ElectionCmd::Tick);
+        let _ = h.cmds.try_send(ElectionCmd::Tick);
     }
     let router = api::router(app.clone());
     let signal_app = app.clone();

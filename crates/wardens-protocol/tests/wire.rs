@@ -10,7 +10,10 @@ use wardens_protocol::wire::*;
 fn ws_frames_round_trip() {
     let f = fixture(3, 2, 2, 1, 1, 50);
     let msgs = vec![
-        HubToWarden::Challenge { challenge: [7; 32] },
+        HubToWarden::Challenge {
+            challenge: [7; 32],
+            protocol: wardens_protocol::wire::PROTOCOL_VERSION,
+        },
         HubToWarden::KeyCeremonyRequest {
             params: f.params.clone(),
             organizer_sig: vec![1, 2, 3],
@@ -21,6 +24,7 @@ fn ws_frames_round_trip() {
             prev_head: [2; 32],
             d_b: [3; 32],
             packages: vec![vec![9; 10]],
+            proofs: vec![vec![8; 3]],
         },
         HubToWarden::TallyStart {
             manifest: FinalManifest {
@@ -64,6 +68,7 @@ fn peek_envelope_count_reads_without_decoding_envelopes() {
             voter_pk: vec![],
             voter_sig: vec![],
             validity_proof: None,
+            opening: None,
         };
         let body = encode(&SubmitBatch {
             election_id: [3; 32],

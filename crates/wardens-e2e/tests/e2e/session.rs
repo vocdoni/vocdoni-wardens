@@ -28,7 +28,7 @@ async fn connect(c: &Cluster) -> (Ws, [u8; 32]) {
     match decode::<Frame<HubToWarden>>(&b).expect("frame") {
         Frame {
             id: 0,
-            msg: HubToWarden::Challenge { challenge },
+            msg: HubToWarden::Challenge { challenge, .. },
         } => (ws, challenge),
         other => panic!("expected Challenge, got {other:?}"),
     }
@@ -37,7 +37,11 @@ async fn connect(c: &Cluster) -> (Ws, [u8; 32]) {
 async fn send_auth(ws: &mut Ws, slh_pk: Vec<u8>, sig: Vec<u8>) {
     let frame = Frame {
         id: 0,
-        msg: WardenToHub::SessionAuth { slh_pk, sig },
+        msg: WardenToHub::SessionAuth {
+            slh_pk,
+            sig,
+            protocol: wardens_protocol::wire::PROTOCOL_VERSION,
+        },
     };
     ws.send(Message::Binary(encode(&frame).unwrap().into()))
         .await
@@ -85,6 +89,15 @@ async fn ac_e17_bad_sessions_get_no_election_data() {
                     partial_grace: Duration::from_millis(300),
                     tick: Duration::from_millis(200),
                     auth_timeout: Duration::from_secs(10),
+                    ready_deadline: Duration::from_secs(60),
+                    transfer_idle: Duration::from_secs(60),
+                    transfer_deadline: Duration::from_secs(900),
+                    quarantine_timeout: Duration::from_secs(120),
+                    nack_grace: Duration::from_millis(300),
+                    reconnect_grace: Duration::from_secs(2),
+                    progress_stall: Duration::from_secs(60),
+                    max_tally_deadline: Duration::from_secs(24 * 3600),
+                    selection_deadline: Duration::from_secs(600),
                 },
             )
         },

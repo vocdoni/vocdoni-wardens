@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# A test-only complaint prover and a verifier that decapsulates with the committee's seeds.
+# Never enabled in default builds.
+test-complaints = []
+
 [dependencies]
 wardens-crypto.workspace = true
 serde.workspace = true

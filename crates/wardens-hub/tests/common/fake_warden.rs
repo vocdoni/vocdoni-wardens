@@ -13,8 +13,8 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use wardens_crypto::{Fp, KemDecapsKey, KemSeed, WardenSigningKey, os_rng};
-use wardens_protocol::batch::CustodyAck;
-use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::batch::{CustodyAck, CustodyNack};
+use wardens_protocol::ceremony::{FlagKeyAck, WardenElectionKey, open_flag_key};
 use wardens_protocol::package::{open_share, parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::session::answer_challenge;
@@ -35,6 +35,19 @@ pub enum Tally {
     Silent,
 }
 
+/// How an ack is spoiled, to test that the hub ignores it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AckTamper {
+    #[default]
+    None,
+    /// Signed over another `D_b`.
+    WrongDb,
+    /// Signed with this warden's key under another committee index.
+    OtherIndex,
+    /// A broken signature.
+    BadSig,
+}
+
 #[derive(Clone, Debug)]
 pub struct Behavior {
     pub ceremony: bool,
@@ -43,6 +56,19 @@ pub struct Behavior {
     pub report: bool,
     pub report_bad: Vec<Digest>,
     pub tally: Tally,
+    /// NACKs an offer holding any of these packages (listing those present) instead of acking.
+    pub nack: Vec<Digest>,
+    /// Lists only the first of them in each NACK.
+    pub nack_one_at_a_time: bool,
+    /// NACKs every offer, listing a package that is not in it.
+    pub nack_bogus: bool,
+    /// Answers nothing to an offer holding any of these packages.
+    pub silent_for: Vec<Digest>,
+    pub ack_tamper: AckTamper,
+    /// Answers the flag-key push (verified elections) with a signed ack.
+    pub flag_key: bool,
+    /// Answers the zero-deal push (verified elections) with its signed zero package.
+    pub zero: bool,
 }
 
 impl Default for Behavior {
@@ -54,6 +80,13 @@ impl Default for Behavior {
             report: true,
             report_bad: Vec::new(),
             tally: Tally::Partial,
+            nack: Vec::new(),
+            nack_one_at_a_time: false,
+            nack_bogus: false,
+            silent_for: Vec::new(),
+            ack_tamper: AckTamper::None,
+            flag_key: true,
+            zero: true,
         }
     }
 }
@@ -145,7 +178,7 @@ impl FakeWarden {
         let challenge = match next_frame(&mut stream).await {
             Some(Frame {
                 id: 0,
-                msg: HubToWarden::Challenge { challenge },
+                msg: HubToWarden::Challenge { challenge, .. },
             }) => challenge,
             other => panic!("expected challenge, got {other:?}"),
         };
@@ -157,7 +190,11 @@ impl FakeWarden {
         .unwrap();
         let auth = Frame {
             id: 0,
-            msg: WardenToHub::SessionAuth { slh_pk, sig },
+            msg: WardenToHub::SessionAuth {
+                slh_pk,
+                sig,
+                protocol: wardens_protocol::wire::PROTOCOL_VERSION,
+            },
         };
         sink.send(Message::Binary(encode(&auth).unwrap().into()))
             .await
@@ -250,10 +287,17 @@ impl FakeWarden {
         let (tx, rx) = oneshot::channel();
         conn.replies.lock().unwrap().insert(id, tx);
         conn.out.send(Frame { id, msg }).ok()?;
-        tokio::time::timeout(Duration::from_secs(20), rx)
+        tokio::time::timeout(super::sc(Duration::from_secs(20)), rx)
             .await
             .ok()?
             .ok()
+    }
+
+    /// The hub's answer to warden-initiated frame `id` (sent with `send_raw`).
+    pub fn reply_for(&self, id: u64) -> Option<oneshot::Receiver<HubToWarden>> {
+        let (tx, rx) = oneshot::channel();
+        self.conn.as_ref()?.replies.lock().unwrap().insert(id, tx);
+        Some(rx)
     }
 
     /// Sends a raw frame (any id).
@@ -317,7 +361,7 @@ async fn next_frame<S>(stream: &mut S) -> Option<Frame<HubToWarden>>
 where
     S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    let m = tokio::time::timeout(Duration::from_secs(10), stream.next())
+    let m = tokio::time::timeout(super::sc(Duration::from_secs(10)), stream.next())
         .await
         .ok()??
         .ok()?;
@@ -395,15 +439,51 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             prev_head,
             d_b,
             packages,
+            ..
         } => {
             let (index, k) = {
                 let els = s.elections.lock().unwrap();
                 (els.get(&election_id)?.index, packages.len() as u32)
             };
-            if !b.ack {
+            let mut bad: Vec<Digest> = packages
+                .iter()
+                .map(|p| pkg_digest(p))
+                .filter(|d| b.nack.contains(d))
+                .collect();
+            if b.nack_one_at_a_time {
+                bad.truncate(1);
+            }
+            if b.nack_bogus {
+                bad = vec![[0xEE; 32]];
+            }
+            if !bad.is_empty() {
+                let nack = CustodyNack::create(
+                    election_id,
+                    batch_no,
+                    prev_head,
+                    d_b,
+                    index,
+                    bad,
+                    &s.sk,
+                    &mut rng,
+                )
+                .unwrap();
+                return Some(WardenToHub::CustodyNack(nack));
+            }
+            if !b.ack
+                || packages
+                    .iter()
+                    .any(|p| b.silent_for.contains(&pkg_digest(p)))
+            {
                 return None;
             }
-            let ack = CustodyAck::create(
+            let (mut d_b, mut index) = (d_b, index);
+            match b.ack_tamper {
+                AckTamper::WrongDb => d_b[0] ^= 1,
+                AckTamper::OtherIndex => index = index % 4 + 1,
+                _ => {}
+            }
+            let mut ack = CustodyAck::create(
                 election_id,
                 batch_no,
                 prev_head,
@@ -414,9 +494,43 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
                 &mut rng,
             )
             .unwrap();
+            if b.ack_tamper == AckTamper::BadSig {
+                ack.sig[0] ^= 1;
+            }
             Some(WardenToHub::CustodyAck(ack))
         }
         HubToWarden::BatchCommitted { .. } => Some(WardenToHub::Ok),
+        HubToWarden::FlagKey {
+            election_id,
+            index,
+            ct,
+            tag,
+        } => {
+            let els = s.elections.lock().unwrap();
+            let e = els.get(&election_id)?;
+            if !b.flag_key || index != e.index {
+                return None;
+            }
+            open_flag_key(&e.params, index, &e.seed, &ct, &tag)?;
+            Some(WardenToHub::FlagKeyAck(
+                FlagKeyAck::create(&e.params, index, tag, &s.sk, &mut rng).unwrap(),
+            ))
+        }
+        HubToWarden::ZeroDeal { key_set } => {
+            use wardens_protocol::zero::{ZeroPackage, ZeroProver};
+            let els = s.elections.lock().unwrap();
+            let e = els.get(&key_set.params.election_id)?;
+            if !b.zero {
+                return None;
+            }
+            let vks = key_set.verify(&super::trusted(8), None).ok()?;
+            let (pkg, proof) = wardens_protocol::testing::WitnessZeroProver
+                .deal(&e.params, e.index, &vks.eks)
+                .ok()?;
+            Some(WardenToHub::ZeroPackage(
+                ZeroPackage::create(&e.params, e.index, pkg, proof, &s.sk, &mut rng).unwrap(),
+            ))
+        }
         HubToWarden::TallyStart { manifest } => {
             if !b.report {
                 return None;
@@ -490,7 +604,7 @@ fn partial_sums(e: &Elec, excluded: &std::collections::BTreeSet<Digest>) -> Opti
             log.push(LoggedPackage {
                 batch_no: *bn,
                 position: pos as u32,
-                voter_id: pkg.voter_id,
+                voter_id: pkg.handle,
                 digest: d,
             });
             by_digest.insert(d, pkg);

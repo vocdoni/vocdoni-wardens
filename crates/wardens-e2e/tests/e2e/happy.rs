@@ -17,6 +17,15 @@ fn timeouts() -> HubTimeouts {
         partial_grace: Duration::from_millis(300),
         tick: Duration::from_millis(200),
         auth_timeout: Duration::from_secs(60),
+        ready_deadline: Duration::from_secs(60),
+        transfer_idle: Duration::from_secs(60),
+        transfer_deadline: Duration::from_secs(900),
+        quarantine_timeout: Duration::from_secs(120),
+        nack_grace: Duration::from_millis(300),
+        reconnect_grace: Duration::from_secs(2),
+        progress_stall: Duration::from_secs(60),
+        max_tally_deadline: Duration::from_secs(24 * 3600),
+        selection_deadline: Duration::from_secs(600),
     }
 }
 
@@ -34,7 +43,9 @@ async fn ac_e01_happy_path_nu3_theta2_50_voters() {
         start: now,
         end: now + 600,
         allow_theta_one: false,
+        verified: false,
         committee: None,
+        revotes: Default::default(),
     };
     let voters: Vec<u32> = (0..50).collect();
     let e = c.create(spec, &voters).await;
@@ -49,7 +60,7 @@ async fn ac_e01_happy_path_nu3_theta2_50_voters() {
     let ballots = build_ballots(&e.keys, &votes).await;
     for (b, chunk) in ballots.chunks(10).enumerate() {
         let r = c.submit(&e, chunk.to_vec()).await;
-        assert_eq!(r.certificate.batch_no, u32::try_from(b).unwrap());
+        assert_eq!(r.batches[0].certificate.batch_no, u32::try_from(b).unwrap());
     }
     assert_eq!(c.close(&e).await, ElectionState::Closing);
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;

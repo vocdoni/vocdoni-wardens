@@ -9,6 +9,7 @@ pub struct Metrics {
     acks_signed: AtomicU64,
     ack_sign_ns_total: AtomicU64,
     tally_ns: AtomicU64,
+    batches_refused: AtomicU64,
 }
 
 /// A plain copy of the counters.
@@ -19,6 +20,8 @@ pub struct Snapshot {
     pub acks_signed: u64,
     pub ack_sign_ns_total: u64,
     pub tally_ns: u64,
+    /// Offered or caught-up batches refused for a bad ballot proof or a repeated package.
+    pub batches_refused: u64,
 }
 
 fn ns(d: Duration) -> u64 {
@@ -41,6 +44,10 @@ impl Metrics {
         self.tally_ns.fetch_add(ns(took), Ordering::Relaxed);
     }
 
+    pub(crate) fn batch_refused(&self) {
+        self.batches_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             packages_opened: self.packages_opened.load(Ordering::Relaxed),
@@ -48,6 +55,7 @@ impl Metrics {
             acks_signed: self.acks_signed.load(Ordering::Relaxed),
             ack_sign_ns_total: self.ack_sign_ns_total.load(Ordering::Relaxed),
             tally_ns: self.tally_ns.load(Ordering::Relaxed),
+            batches_refused: self.batches_refused.load(Ordering::Relaxed),
         }
     }
 }

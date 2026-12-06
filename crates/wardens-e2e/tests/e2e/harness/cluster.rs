@@ -6,15 +6,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use wardens_crypto::WardenSigningKey;
+use wardens_crypto::{KemDecapsKey, KemSeed, WardenSigningKey};
 use wardens_hub::hooks::HubHooks;
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_node::hooks::NodeHooks;
 use wardens_node::{NodeTimeouts, WardenConfig, WardenHandle};
 use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::complaint::ComplaintVerifier;
+use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver};
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally_proof::{TallyProver, TallyVerifier};
+use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{
     BatchCommittedResponse, HubToWarden, ResultResponse, WardenToHub, hex32,
 };
@@ -39,6 +43,29 @@ pub struct ClusterConfig {
     pub hub_hooks: HubHooks,
     /// Per warden (index 0 is warden 1); missing entries are the default hooks.
     pub node_hooks: Vec<NodeHooks>,
+    /// The hub's ballot validator (`None`: the hub default, which refuses verified elections).
+    pub hub_validator: Option<Arc<dyn BallotValidator>>,
+    /// Every warden's ballot validator, except the wardens in `without_validator`.
+    pub node_validator: Option<Arc<dyn BallotValidator>>,
+    pub without_validator: Vec<usize>,
+    /// The hub flips a bit of `e` in every custody offer (a dishonest hub).
+    pub alter_offered_e: bool,
+    /// The hub's tally verifier (`None`: verified elections are refused).
+    pub hub_tally_verifier: Option<Arc<dyn TallyVerifier>>,
+    /// Every warden's tally prover, except the wardens in `without_prover` and `provers`.
+    pub node_prover: Option<Arc<dyn TallyProver>>,
+    pub without_prover: Vec<usize>,
+    /// Per-warden prover overrides (a lying warden).
+    pub provers: Vec<(usize, Arc<dyn TallyProver>)>,
+    /// A dishonest hub's freeze request in verified elections.
+    pub freeze_attack: Option<wardens_hub::hooks::FreezeAttack>,
+    /// The hub appends batch 0's first package to every later offer (a replaying hub).
+    pub replay_logged: bool,
+    /// The test complaint pair on the hub and every warden: the verifier decapsulates with the
+    /// seeds the cluster captures.
+    pub complaints: bool,
+    /// Per-warden complaint prover overrides (a slow warden).
+    pub complaint_provers: Vec<(usize, Arc<dyn wardens_protocol::complaint::ComplaintProver>)>,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -48,7 +75,9 @@ pub fn node_timeouts() -> NodeTimeouts {
         backoff_max: Duration::from_millis(500),
         reconcile_interval: Duration::from_secs(1),
         unreachable_destroy_after: Duration::from_secs(24 * 3600),
-        http_timeout: Duration::from_secs(20),
+        http_timeout: super::util::sc(Duration::from_secs(20)),
+        progress_interval: Duration::from_millis(500),
+        complaint_retry: Duration::from_millis(200),
     }
 }
 
@@ -63,6 +92,18 @@ impl ClusterConfig {
             max_queued_batches: 4,
             hub_hooks: HubHooks::default(),
             node_hooks: Vec::new(),
+            hub_validator: None,
+            node_validator: None,
+            without_validator: Vec::new(),
+            alter_offered_e: false,
+            hub_tally_verifier: None,
+            node_prover: None,
+            without_prover: Vec::new(),
+            provers: Vec::new(),
+            freeze_attack: None,
+            replay_logged: false,
+            complaints: false,
+            complaint_provers: Vec::new(),
         }
     }
 }
@@ -90,6 +131,26 @@ pub struct Cluster {
     seeds: SeedLog,
     client: HubClient,
     organizer: Arc<Organizer>,
+    complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
+}
+
+/// The test complaint verifier over the seeds the cluster captured.
+fn decaps_verifier(seeds: &SeedLog) -> Arc<dyn ComplaintVerifier> {
+    let seeds = seeds.clone();
+    Arc::new(DecapsComplaintVerifier::new(Arc::new(
+        move |ek: &[u8]| {
+            let all: Vec<[u8; 64]> = seeds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .copied()
+                .collect();
+            all.iter().find_map(|b| {
+                let seed = KemSeed::from_bytes(b);
+                (KemDecapsKey::from_seed(&seed).encaps_key().to_bytes() == ek).then_some(seed)
+            })
+        },
+    )))
 }
 
 fn init_tracing() {
@@ -125,6 +186,28 @@ fn with_capture(mut hooks: NodeHooks, i: usize, seeds: &SeedLog) -> NodeHooks {
     hooks
 }
 
+/// Data root of the cluster `name`, wiped by [`Cluster::start`].
+fn root_of(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("e2e")
+        .join(name)
+}
+
+/// The hub DB of the cluster `name`, known before it starts (for prover gates).
+pub fn hub_db_path_of(name: &str) -> PathBuf {
+    root_of(name).join("hub").join("hub.db")
+}
+
+/// `SELECT COUNT(*)` on a hub DB; 0 while it cannot be read.
+pub fn hub_count(path: &std::path::Path, sql: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .and_then(|c| {
+            c.busy_timeout(Duration::from_secs(5))?;
+            c.query_row(sql, [], |r| r.get(0))
+        })
+        .unwrap_or(0)
+}
+
 impl Cluster {
     /// Root = `CARGO_TARGET_TMPDIR/e2e/<name>`, wiped first. Hub on `127.0.0.1:0` (the bound port
     /// is reused on restart); wardens get the deterministic keys; returns once every warden has
@@ -132,9 +215,7 @@ impl Cluster {
     pub async fn start(name: &str, cfg: ClusterConfig) -> Cluster {
         init_tracing();
         assert!((1..=super::keys::MAX_WARDENS).contains(&cfg.n_wardens));
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join("e2e")
-            .join(name);
+        let root = root_of(name);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("root dir");
 
@@ -155,19 +236,55 @@ impl Cluster {
         hub_config.max_batch = cfg.max_batch;
         hub_config.max_queued_batches = cfg.max_queued_batches;
         hub_config.hooks = cfg.hub_hooks.clone();
+        hub_config.validator = cfg.hub_validator.clone();
+        hub_config.alter_offered_e = cfg.alter_offered_e;
+        hub_config.tally_verifier = cfg.hub_tally_verifier.clone();
+        hub_config.freeze_attack = cfg.freeze_attack;
+        hub_config.replay_logged = cfg.replay_logged;
+        hub_config.selection_prover =
+            Some(Arc::new(wardens_protocol::testing::WitnessSelectionProver));
+        hub_config.selection_verifier = Some(Arc::new(
+            wardens_protocol::testing::WitnessSelectionVerifier,
+        ));
+        hub_config.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
+        hub_config.dummy_prover = Some(Arc::new(wardens_hub::dummy::ZeroVoteDummies::new(
+            |_, package| super::proofs::test_proof(package),
+        )));
+        let seeds: SeedLog = Arc::default();
+        let complaint_verifier = cfg.complaints.then(|| decaps_verifier(&seeds));
+        hub_config.complaint_verifier = complaint_verifier.clone();
         let hub = wardens_hub::run(hub_config.clone())
             .await
             .expect("hub start");
         hub_config.listen = hub.addr;
         let hub_url = format!("http://{}", hub.addr);
 
-        let seeds: SeedLog = Arc::default();
         let mut wardens = Vec::new();
         for i in 1..=cfg.n_wardens {
             let dir = root.join(format!("warden-{i}"));
             write_identity(&dir, warden_sk(i));
             let mut config = WardenConfig::with_defaults(hub_url.clone(), dir, trusted.clone());
             config.timeouts = cfg.node.clone();
+            if !cfg.without_validator.contains(&i) {
+                config.validator = cfg.node_validator.clone();
+            }
+            config.tally_prover = match cfg.provers.iter().find(|(w, _)| *w == i) {
+                Some((_, p)) => Some(p.clone()),
+                None if cfg.without_prover.contains(&i) => None,
+                None => cfg.node_prover.clone(),
+            };
+            if cfg.complaints {
+                config.complaint_prover = Some(Arc::new(TagComplaintProver));
+                config.complaint_verifier = complaint_verifier.clone();
+            }
+            config.zero_prover = Some(Arc::new(wardens_protocol::testing::WitnessZeroProver));
+            config.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
+            config.selection_verifier = Some(Arc::new(
+                wardens_protocol::testing::WitnessSelectionVerifier,
+            ));
+            if let Some((_, p)) = cfg.complaint_provers.iter().find(|(w, _)| *w == i) {
+                config.complaint_prover = Some(p.clone());
+            }
             let hooks = cfg.node_hooks.get(i - 1).cloned().unwrap_or_default();
             config.hooks = with_capture(hooks, i, &seeds);
             let handle = wardens_node::run(config.clone())
@@ -189,6 +306,7 @@ impl Cluster {
             seeds,
             client,
             organizer,
+            complaint_verifier,
         };
         let all: Vec<usize> = (1..=cfg.n_wardens).collect();
         cluster.wait_connected(&all, CONNECT_TIMEOUT).await;
@@ -197,6 +315,20 @@ impl Cluster {
 
     pub fn hub_url(&self) -> String {
         format!("http://{}", self.hub_config.listen)
+    }
+
+    /// Counters of warden `i`.
+    pub fn warden_metrics(&self, i: usize) -> wardens_node::metrics::Snapshot {
+        self.wardens[i - 1]
+            .handle
+            .as_ref()
+            .expect("warden running")
+            .metrics()
+    }
+
+    /// The hub's sqlite file (tests open it next to the running hub to play a dishonest one).
+    pub fn hub_db_path(&self) -> PathBuf {
+        self.hub_config.db_path()
     }
 
     pub fn hub_addr(&self) -> std::net::SocketAddr {
@@ -226,6 +358,26 @@ impl Cluster {
 
     pub fn warden_key(&self, i: usize) -> &'static WardenSigningKey {
         warden_sk(i)
+    }
+
+    /// The hub's freeze request: its summary and each Ready, as a client fetches them.
+    pub async fn freeze_request(
+        &self,
+        id: &ElectionId,
+    ) -> Option<wardens_protocol::freeze::FreezeRequest> {
+        let summary = self.client.freeze(id).await.ok()?.summary?;
+        let mut readys = Vec::new();
+        for &i in &summary.ready_indices {
+            readys.push(self.client.ready(id, i).await.ok()?);
+        }
+        summary.with_readys(readys)
+    }
+
+    /// The test complaint verifier (`ClusterConfig::complaints`).
+    pub fn complaint_verifier(&self) -> Arc<dyn ComplaintVerifier> {
+        self.complaint_verifier
+            .clone()
+            .expect("cluster without the test complaint pair")
     }
 
     // ------------------------------------------------------------ hub lifecycle
@@ -459,14 +611,26 @@ impl Cluster {
             start: now,
             end: now + window_s,
             allow_theta_one: false,
+            verified: false,
             committee: Some(committee.iter().map(|i| warden_wid(*i)).collect()),
+            revotes: Default::default(),
         }
     }
 
     /// Creates the election through the SDK organizer with the given voters as census and waits
     /// for the verified key set.
     pub async fn create(&self, spec: ElectionSpec, census: &[u32]) -> Election {
-        let census: Vec<_> = census.iter().map(|n| voter_vid(*n)).collect();
+        // A verified election's census holds enrolment-secret ids (hidden revotes).
+        let census: Vec<_> = census
+            .iter()
+            .map(|n| {
+                if spec.verified {
+                    super::keys::enrolled_vid(*n)
+                } else {
+                    voter_vid(*n)
+                }
+            })
+            .collect();
         let org = self.organizer();
         let params = org
             .create_election(spec, census, &self.trusted)
@@ -515,15 +679,31 @@ impl Cluster {
     }
 
     /// Runs the SDK's independent verification (D7.7) with the local trusted set and checks the
-    /// verified tally.
+    /// verified tally; a verified election is checked with its tally proofs.
     pub async fn assert_verified(
         &self,
         e: &Election,
         expected: &[u64],
     ) -> wardens_sdk::VerifiedOutcome {
-        let out = wardens_sdk::verify_election(&self.client(), &e.id, &self.trusted)
+        let out = if e.params.verified() {
+            let complaints = self.complaint_verifier();
+            wardens_sdk::verify_verified_election(
+                &self.client(),
+                &e.id,
+                &self.trusted,
+                &wardens_sdk::Verifiers {
+                    tally: &super::proofs::WitnessTallyVerifier,
+                    complaints: complaints.as_ref(),
+                    selection: &wardens_protocol::testing::WitnessSelectionVerifier,
+                    zero: &wardens_protocol::testing::WitnessZeroVerifier,
+                    validator: None,
+                },
+            )
             .await
-            .expect("verify_election");
+        } else {
+            wardens_sdk::verify_election(&self.client(), &e.id, &self.trusted).await
+        }
+        .expect("verify_election");
         assert_eq!(out.tally, expected, "verified tally");
         out
     }

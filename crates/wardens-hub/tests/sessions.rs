@@ -12,8 +12,8 @@ use wardens_protocol::session::answer_challenge;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::PartialResult;
 use wardens_protocol::wire::{
-    CreateElectionResponse, Frame, HubToWarden, WardenToHub, WardensResponse, decode, encode,
-    routes,
+    CreateElectionResponse, ErrorCode, Frame, HubToWarden, WardenToHub, WardensResponse, decode,
+    encode, routes,
 };
 
 type Ws =
@@ -33,7 +33,7 @@ async fn raw_connect(addr: std::net::SocketAddr) -> (Ws, [u8; 32]) {
     match decode::<Frame<HubToWarden>>(&b).unwrap() {
         Frame {
             id: 0,
-            msg: HubToWarden::Challenge { challenge },
+            msg: HubToWarden::Challenge { challenge, .. },
         } => (ws, challenge),
         other => panic!("expected challenge, got {other:?}"),
     }
@@ -42,7 +42,11 @@ async fn raw_connect(addr: std::net::SocketAddr) -> (Ws, [u8; 32]) {
 async fn send_auth(ws: &mut Ws, slh_pk: Vec<u8>, sig: Vec<u8>) {
     let f = Frame {
         id: 0,
-        msg: WardenToHub::SessionAuth { slh_pk, sig },
+        msg: WardenToHub::SessionAuth {
+            slh_pk,
+            sig,
+            protocol: wardens_protocol::wire::PROTOCOL_VERSION,
+        },
     };
     ws.send(Message::Binary(encode(&f).unwrap().into()))
         .await
@@ -242,4 +246,117 @@ async fn kill_closes_every_warden_socket() {
             w.i
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_of_another_protocol_version_is_refused_with_a_clear_error() {
+    let dir = tmpdir("session_protocol");
+    let hub = start_hub(hub_config(&dir, 1)).await;
+    let (mut ws, challenge) = raw_connect(hub.addr).await;
+    let (slh_pk, sig) = sign_challenge(0, challenge);
+    let f = Frame {
+        id: 0,
+        msg: WardenToHub::SessionAuth {
+            slh_pk,
+            sig,
+            protocol: wardens_protocol::wire::PROTOCOL_VERSION + 1,
+        },
+    };
+    ws.send(Message::Binary(encode(&f).unwrap().into()))
+        .await
+        .unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Binary(b) = m else {
+        panic!("expected the refusal, got {m:?}")
+    };
+    match decode::<Frame<HubToWarden>>(&b).unwrap().msg {
+        HubToWarden::Error { code, detail } => {
+            assert_eq!(code, wardens_protocol::wire::ErrorCode::ProtocolVersion);
+            assert!(detail.contains("protocol"), "{detail}");
+        }
+        other => panic!("expected ProtocolVersion, got {other:?}"),
+    }
+    assert_closed_without_data(&mut ws).await;
+    hub.kill().await;
+}
+
+/// The first chunk of a message of `total` bytes, under initiated id `id`.
+fn first_chunk(id: u64, total: u64) -> Frame<WardenToHub> {
+    Frame {
+        id,
+        msg: WardenToHub::Chunk(wardens_protocol::wire::Chunk {
+            total,
+            digest: [0; 32],
+            offset: 0,
+            data: vec![0; 1024],
+        }),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chunked_transfers_are_bounded_hub_wide_and_in_time() {
+    let dir = tmpdir("session_transfers");
+    let mut cfg = hub_config(&dir, 4);
+    // A third of it, 16 MiB, per session.
+    cfg.transfer_budget = 48 << 20;
+    cfg.timeouts.transfer_idle = Duration::from_secs(3);
+    let hub = start_hub(cfg).await;
+    let big = fake_warden::FakeWarden::connect(hub.addr, 0).await;
+    let hog1 = fake_warden::FakeWarden::connect(hub.addr, 1).await;
+    let hog2 = fake_warden::FakeWarden::connect(hub.addr, 2).await;
+    let small = fake_warden::FakeWarden::connect(hub.addr, 3).await;
+    let id = fake_warden::INITIATED | 1;
+    let chunk = |offset: u64, len: usize, total: u64| Frame {
+        id,
+        msg: WardenToHub::Chunk(wardens_protocol::wire::Chunk {
+            total,
+            digest: [0; 32],
+            offset,
+            data: vec![0; len],
+        }),
+    };
+    // The budget counts bytes received, not the declared total: a 100 MiB declaration with
+    // 1 KiB sent holds 1 KiB and keeps its session.
+    big.send_raw(first_chunk(id, 100 << 20));
+    assert!(
+        !big.wait_closed(Duration::from_secs(1)).await,
+        "declared size counted"
+    );
+    // Two wardens try to fill the budget; each gets its share and `Busy` beyond it, and keeps
+    // its session.
+    let busy = hog1.reply_for(id).unwrap();
+    for hog in [&hog1, &hog2] {
+        for k in 0..3u64 {
+            hog.send_raw(chunk(k * (8 << 20), 8 << 20, 100 << 20));
+        }
+    }
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), busy).await,
+        Ok(Ok(HubToWarden::Error {
+            code: ErrorCode::Busy,
+            ..
+        }))
+    ));
+    assert!(
+        !hog1.wait_closed(Duration::from_millis(500)).await,
+        "Busy keeps the session"
+    );
+    // So a third warden's 9 MiB transfer completes at once (its wrong digest then closes it),
+    // instead of waiting behind them.
+    small.send_raw(chunk(0, 8 << 20, 9 << 20));
+    small.send_raw(chunk(8 << 20, 1 << 20, 9 << 20));
+    assert!(
+        small.wait_closed(Duration::from_millis(1500)).await,
+        "the 9 MiB transfer was not reassembled at once"
+    );
+    // The first warden's transfer has no next chunk within transfer_idle: closed with it.
+    assert!(
+        big.wait_closed(Duration::from_secs(5)).await,
+        "idle transfer"
+    );
+    hub.kill().await;
 }

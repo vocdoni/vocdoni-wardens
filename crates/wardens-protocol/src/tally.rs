@@ -11,6 +11,7 @@ use crate::encoding::Writer;
 use crate::error::TallyError;
 use crate::params::{ElectionParams, TrustedWardens};
 use crate::tags::{hash as ht, sig as st};
+use crate::tally_proof::proof_digest;
 use crate::{ElectionId, VoterId};
 
 /// `FinalManifest {election_id, batch_count, manifest_head = log_head}` (D7.1). Immutable.
@@ -53,7 +54,7 @@ pub struct ExclusionReport {
     pub sig: Vec<u8>,
 }
 
-fn verify_warden_sig(
+pub(crate) fn verify_warden_sig(
     params: &ElectionParams,
     trusted: &TrustedWardens,
     index: u8,
@@ -139,8 +140,47 @@ impl ExclusionSet {
         manifest_head: Digest,
         reports: &[ExclusionReport],
     ) -> ExclusionSet {
-        let x: BTreeSet<Digest> = reports.iter().flat_map(|r| r.bad.iter().copied()).collect();
-        let excluded: Vec<Digest> = x.into_iter().collect();
+        Self::from_reports_min(election_id, manifest_head, reports, 1)
+    }
+
+    /// `X` = digests named by at least `min_reports` distinct report indices; a repeated index
+    /// counts once.
+    pub fn from_reports_min(
+        election_id: ElectionId,
+        manifest_head: Digest,
+        reports: &[ExclusionReport],
+        min_reports: usize,
+    ) -> ExclusionSet {
+        let mut by: BTreeMap<Digest, BTreeSet<u8>> = BTreeMap::new();
+        for r in reports {
+            for d in &r.bad {
+                by.entry(*d).or_default().insert(r.index);
+            }
+        }
+        let excluded: Vec<Digest> = by
+            .into_iter()
+            .filter(|(_, who)| who.len() >= min_reports)
+            .map(|(d, _)| d)
+            .collect();
+        ExclusionSet {
+            exclusion_digest: exclusion_digest(&election_id, &manifest_head, &excluded),
+            election_id,
+            manifest_head,
+            excluded,
+        }
+    }
+
+    /// `X` = the given digests (verified mode: the union of the frozen Ready lists).
+    pub fn from_digests(
+        election_id: ElectionId,
+        manifest_head: Digest,
+        digests: impl IntoIterator<Item = Digest>,
+    ) -> ExclusionSet {
+        let excluded: Vec<Digest> = digests
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         ExclusionSet {
             exclusion_digest: exclusion_digest(&election_id, &manifest_head, &excluded),
             election_id,
@@ -247,6 +287,30 @@ pub fn partial_body(
     w.finish()
 }
 
+/// Body of tag `partial-proven` (verified elections): `election_id || i || manifest_head ||
+/// exclusion_digest || freeze_digest || proof_digest || sums[nf]`.
+pub fn proven_partial_body(
+    election_id: &ElectionId,
+    index: u8,
+    manifest_head: &Digest,
+    exclusion_digest: &Digest,
+    freeze_digest: &Digest,
+    proof_digest: &Digest,
+    sums: &[Fp],
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(161 + 8 * sums.len());
+    w.raw(election_id)
+        .u8(index)
+        .raw(manifest_head)
+        .raw(exclusion_digest)
+        .raw(freeze_digest)
+        .raw(proof_digest);
+    for s in sums {
+        w.fp(*s);
+    }
+    w.finish()
+}
+
 /// `PartialResult` (D7.5): `S_{i,f}` as canonical u64 values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialResult {
@@ -287,6 +351,71 @@ impl PartialResult {
         })
     }
 
+    /// Verified elections: the signature also covers the freeze digest and the tally proof's
+    /// digest, under its own tag, so a plain partial never passes for a proven one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_proven<R: CryptoRng + ?Sized>(
+        election_id: ElectionId,
+        index: u8,
+        manifest_head: Digest,
+        exclusion_digest: Digest,
+        freeze_digest: Digest,
+        proof: &[u8],
+        sums: &[Fp],
+        sk: &WardenSigningKey,
+        rng: &mut R,
+    ) -> Result<PartialResult, wardens_crypto::CryptoError> {
+        let body = Zeroizing::new(proven_partial_body(
+            &election_id,
+            index,
+            &manifest_head,
+            &exclusion_digest,
+            &freeze_digest,
+            &proof_digest(proof),
+            sums,
+        ));
+        let sig = sk.sign(st::PARTIAL_PROVEN, &body, rng)?;
+        Ok(PartialResult {
+            election_id,
+            index,
+            manifest_head,
+            exclusion_digest,
+            sums: sums.iter().map(|s| s.value()).collect(),
+            sig,
+        })
+    }
+
+    /// Signature check of a partial made with [`Self::create_proven`].
+    pub fn verify_proven(
+        &self,
+        params: &ElectionParams,
+        trusted: &TrustedWardens,
+        freeze_digest: &Digest,
+        proof: &[u8],
+    ) -> Result<(), TallyError> {
+        if self.election_id != params.election_id {
+            return Err(TallyError::MismatchedInputs);
+        }
+        let sums = self.field_sums(params)?;
+        let body = proven_partial_body(
+            &self.election_id,
+            self.index,
+            &self.manifest_head,
+            &self.exclusion_digest,
+            freeze_digest,
+            &proof_digest(proof),
+            &sums,
+        );
+        verify_warden_sig(
+            params,
+            trusted,
+            self.index,
+            st::PARTIAL_PROVEN,
+            &body,
+            &self.sig,
+        )
+    }
+
     /// Canonical field values; `num_fields` entries.
     pub fn field_sums(&self, params: &ElectionParams) -> Result<Vec<Fp>, TallyError> {
         if self.sums.len() != usize::from(params.num_fields) {
@@ -318,7 +447,7 @@ impl PartialResult {
     }
 }
 
-/// One committed package in log order.
+/// One committed package in log order; in a verified election `voter_id` holds its handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoggedPackage {
     pub batch_no: u32,
@@ -348,6 +477,20 @@ pub fn select_counted(log: &[LoggedPackage], excluded: &BTreeSet<Digest>) -> Vec
     counted
 }
 
+/// Digests of every logged package: a Ready may list any (hidden revotes: wardens cannot tell
+/// which entries are superseded, so they complain about every one they cannot open).
+pub fn listable_digests(log: &[LoggedPackage]) -> BTreeSet<Digest> {
+    log.iter().map(|p| p.digest).collect()
+}
+
+/// Digests of every voter's final package.
+pub fn final_digests(log: &[LoggedPackage]) -> BTreeSet<Digest> {
+    select_counted(log, &BTreeSet::new())
+        .into_iter()
+        .map(|p| p.digest)
+        .collect()
+}
+
 /// Adds one package's recovered shares into the running partial sums.
 pub fn accumulate(sums: &mut [Fp], shares: &[Fp]) {
     for (s, x) in sums.iter_mut().zip(shares) {
@@ -369,8 +512,9 @@ pub struct TallyOutcome {
     pub consistency: Consistency,
 }
 
-/// D7.6: interpolate at 0 from the theta lowest indices, then evaluate that polynomial at every
-/// other index and compare. `points` are `(index, sums[nf])`, any order, indices distinct.
+/// D7.6: interpolate at 0 from the `theta` lowest indices (`tally_points`: 2 theta - 1 in a
+/// verified election), then evaluate that polynomial at every other index and compare.
+/// `points` are `(index, sums[nf])`, any order, indices distinct.
 pub fn compute_tally(
     theta: u8,
     num_fields: u8,
@@ -438,7 +582,7 @@ pub fn tally_partials(
         .iter()
         .map(|p| Ok((p.index, p.field_sums(params)?)))
         .collect::<Result<Vec<_>, TallyError>>()?;
-    compute_tally(params.theta, params.num_fields, &points)
+    compute_tally(params.tally_points(), params.num_fields, &points)
 }
 
 /// `ElectionResult {election_id, tally[nf], consistency}` (D7.6).

@@ -9,11 +9,14 @@ use wardens_protocol::VoterId;
 use wardens_protocol::WardenId;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::params::{
-    ElectionParams, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, sign_close, sign_create,
+    ElectionParams, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION, RevoteParams,
+    TrustedWardens, census_root, compute_election_id, dummy_root, sign_close, sign_create,
+    sign_extend,
 };
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{CloseElection, CreateElection, ResultResponse};
+use wardens_protocol::wire::{
+    CloseElection, CreateElection, DummyMaterial, ExtendTallyDeadline, ResultResponse,
+};
 
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
@@ -30,8 +33,47 @@ pub struct ElectionSpec {
     pub start: u64,
     pub end: u64,
     pub allow_theta_one: bool,
+    /// Verified mode (`FLAG_VERIFIED`): every ballot needs a validity proof that the hub and
+    /// every warden check.
+    pub verified: bool,
     /// `None`: the connected trusted wardens in ascending `WardenId` order, first `nu`.
     pub committee: Option<Vec<WardenId>>,
+    /// Verified elections: epochs and dummy voters (hidden revotes); default outside them.
+    pub revotes: RevoteSpec,
+}
+
+/// Hidden-revote settings of a verified election (README "Hidden revotes"). The dummy ids are
+/// derived from `dummies`, sorted, and fixed in the signed params by `dummy_root`.
+#[derive(Clone, Debug, Default)]
+pub struct RevoteSpec {
+    pub epoch_secs: u32,
+    pub dummies_min: u32,
+    pub dummies_max: u32,
+    pub max_epoch_intake: u32,
+    pub min_selected: u32,
+    /// Each dummy voter's enrolment secret and CSP credential, handed to the hub.
+    pub dummies: Vec<DummyMaterial>,
+}
+
+impl RevoteSpec {
+    /// The signed params for these settings (zero when there are no dummies).
+    fn params(&self) -> Result<RevoteParams, SdkError> {
+        if self.dummies.is_empty() {
+            return Ok(RevoteParams::default());
+        }
+        let mut ids: Vec<_> = self.dummies.iter().map(DummyMaterial::voter_id).collect();
+        ids.sort_unstable();
+        Ok(RevoteParams {
+            dummy_root: dummy_root(&ids)?,
+            dummy_count: u32::try_from(ids.len())
+                .map_err(|_| SdkError::InvalidInput("too many dummies"))?,
+            epoch_secs: self.epoch_secs,
+            dummies_min: self.dummies_min,
+            dummies_max: self.dummies_max,
+            max_epoch_intake: self.max_epoch_intake,
+            min_selected: self.min_selected,
+        })
+    }
 }
 
 pub struct Organizer {
@@ -50,7 +92,8 @@ impl Organizer {
     }
 
     /// Fills the params completely (fresh nonce, election id, committee, sorted deduplicated
-    /// census), validates them against `trusted`, signs and POSTs. Returns the params.
+    /// census, dummy root), validates them against `trusted`, signs and POSTs. Enrolment is
+    /// closed by then: the census and the dummy list are fixed in the signed params (RH6).
     pub async fn create_election(
         &self,
         spec: ElectionSpec,
@@ -83,12 +126,13 @@ impl Organizer {
                 FLAG_ALLOW_THETA_ONE
             } else {
                 0
-            },
+            } | if spec.verified { FLAG_VERIFIED } else { 0 },
             organizer_pk,
             census_root: census_root(&census)?,
             census_size: u32::try_from(census.len())
                 .map_err(|_| SdkError::InvalidInput("census too large"))?,
             committee,
+            revotes: spec.revotes.params()?,
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -102,6 +146,7 @@ impl Organizer {
                 params: params.clone(),
                 census,
                 organizer_sig,
+                dummies: spec.revotes.dummies,
             })
             .await?;
         if resp.election_id != params.election_id {
@@ -182,6 +227,26 @@ impl Organizer {
             })
             .await?;
         Ok(resp.state)
+    }
+
+    /// Moves the tally deadline to `tally_deadline` (unix seconds): later than the current one,
+    /// sent before it passes, within the hub's `max_tally_deadline` of the close. Returns the
+    /// deadline the hub set.
+    pub async fn extend_tally_deadline(
+        &self,
+        id: &ElectionId,
+        tally_deadline: u64,
+    ) -> Result<u64, SdkError> {
+        let organizer_sig = sign_extend(id, tally_deadline, &self.sk, &mut os_rng())?;
+        let resp = self
+            .client
+            .extend(&ExtendTallyDeadline {
+                election_id: *id,
+                tally_deadline,
+                organizer_sig,
+            })
+            .await?;
+        Ok(resp.tally_deadline)
     }
 
     /// Polls `GET /result` until the election is terminal.

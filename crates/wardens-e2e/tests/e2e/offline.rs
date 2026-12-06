@@ -46,6 +46,15 @@ async fn ac_e04_offline_warden_catches_up_and_contributes() {
                 partial_grace: Duration::from_secs(10),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
+                transfer_deadline: Duration::from_secs(900),
+                quarantine_timeout: Duration::from_secs(120),
+                nack_grace: Duration::from_millis(300),
+                reconnect_grace: Duration::from_secs(2),
+                progress_stall: Duration::from_secs(60),
+                max_tally_deadline: Duration::from_secs(24 * 3600),
+                selection_deadline: Duration::from_secs(600),
             },
         ),
     )
@@ -59,7 +68,7 @@ async fn ac_e04_offline_warden_catches_up_and_contributes() {
     let ballots = build_ballots(&e.keys, &votes).await;
 
     let first = c.submit(&e, ballots[0..10].to_vec()).await;
-    let head0 = first.log_head.to_vec();
+    let head0 = first.batches[0].log_head.to_vec();
     wait_until("warden 3 commits batch 0", Duration::from_secs(30), || {
         let done = committed_in_db(&c, 3, &e) == (1, Some(head0.clone()));
         async move { done.then_some(()) }
@@ -69,12 +78,18 @@ async fn ac_e04_offline_warden_catches_up_and_contributes() {
     c.kill_warden(3).await;
     c.submit(&e, ballots[10..20].to_vec()).await;
     let last = c.submit(&e, ballots[20..30].to_vec()).await;
-    assert!(last.certificate.acks.iter().all(|a| a.index != 3));
+    assert!(
+        last.batches[0]
+            .certificate
+            .acks
+            .iter()
+            .all(|a| a.index != 3)
+    );
 
     c.restart_warden(3).await;
     c.wait_connected(&[3], CONNECT_TIMEOUT).await;
     // Catch-up over HTTP (D_b, certificate and head chain verified before storing).
-    let head = last.log_head.to_vec();
+    let head = last.batches[0].log_head.to_vec();
     wait_until("warden 3 catches up", Duration::from_secs(30), || {
         let done = committed_in_db(&c, 3, &e) == (3, Some(head.clone()));
         async move { done.then_some(()) }
@@ -119,6 +134,15 @@ async fn ac_e05_nu_minus_theta_offline_during_tally() {
                 partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
+                transfer_deadline: Duration::from_secs(900),
+                quarantine_timeout: Duration::from_secs(120),
+                nack_grace: Duration::from_millis(300),
+                reconnect_grace: Duration::from_secs(2),
+                progress_stall: Duration::from_secs(60),
+                max_tally_deadline: Duration::from_secs(24 * 3600),
+                selection_deadline: Duration::from_secs(600),
             },
         ),
     )
@@ -173,6 +197,15 @@ async fn ac_e06_insufficient_custody_log_unchanged() {
                 partial_grace: Duration::from_millis(300),
                 tick: Duration::from_millis(200),
                 auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
+                transfer_deadline: Duration::from_secs(900),
+                quarantine_timeout: Duration::from_secs(120),
+                nack_grace: Duration::from_millis(300),
+                reconnect_grace: Duration::from_secs(2),
+                progress_stall: Duration::from_secs(60),
+                max_tally_deadline: Duration::from_secs(24 * 3600),
+                selection_deadline: Duration::from_secs(600),
             },
         ),
     )
@@ -205,8 +238,11 @@ async fn ac_e06_insufficient_custody_log_unchanged() {
     c.restart_warden(3).await;
     c.wait_connected(&[2, 3], CONNECT_TIMEOUT).await;
     let r = c.submit(&e, ballots[5..].to_vec()).await;
-    assert_eq!(r.certificate.batch_no, 1);
-    assert_eq!(r.certificate.prev_head, info_before.log_head.unwrap());
+    assert_eq!(r.batches[0].certificate.batch_no, 1);
+    assert_eq!(
+        r.batches[0].certificate.prev_head,
+        info_before.log_head.unwrap()
+    );
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
     assert_eq!(r.state, ElectionState::Finished);

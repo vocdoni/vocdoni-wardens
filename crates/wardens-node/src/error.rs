@@ -48,6 +48,7 @@ impl NodeError {
             NodeError::Store(StoreError::Halted(_)) => ErrorCode::ConflictingTallyInput,
             NodeError::Store(StoreError::ManifestNotBound(_)) => ErrorCode::InvalidState,
             NodeError::Store(StoreError::CommittedBatch(_)) => ErrorCode::Conflict,
+            NodeError::Store(StoreError::Duplicate { .. }) => ErrorCode::BatchRejected,
             _ => ErrorCode::Internal,
         }
     }

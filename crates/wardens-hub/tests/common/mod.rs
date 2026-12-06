@@ -4,7 +4,7 @@
 pub mod fake_warden;
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rand::SeedableRng;
@@ -14,14 +14,15 @@ use serde::de::DeserializeOwned;
 use wardens_crypto::{UserSigningKey, WardenPublicKey, WardenSigningKey};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::{BallotEnvelope, build_package};
+use wardens_protocol::package::{BallotEnvelope, HandleOpening, build_package};
 use wardens_protocol::params::{
-    ElectionParams, TrustedWardens, census_root, compute_election_id, sign_close, sign_create,
-    voter_id, warden_id,
+    ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, RevoteParams, TrustedWardens, census_root,
+    compute_election_id, dummy_root, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    ApiError, CloseElection, CreateElection, ElectionInfo, SubmitBatch, decode, encode, routes,
+    ApiError, CloseElection, CreateElection, DummyMaterial, ElectionInfo, SubmitBatch, decode,
+    encode, routes,
 };
 use wardens_protocol::{ElectionId, VoterId, WardenId};
 
@@ -89,7 +90,21 @@ pub fn fast_timeouts() -> HubTimeouts {
         partial_grace: Duration::from_millis(500),
         tick: Duration::from_millis(100),
         auth_timeout: Duration::from_secs(30),
+        ready_deadline: Duration::from_secs(60),
+        transfer_idle: Duration::from_secs(60),
+        transfer_deadline: Duration::from_secs(900),
+        quarantine_timeout: Duration::from_secs(120),
+        nack_grace: Duration::from_millis(300),
+        reconnect_grace: Duration::from_secs(2),
+        progress_stall: Duration::from_secs(60),
+        max_tally_deadline: Duration::from_secs(24 * 3600),
+        selection_deadline: Duration::from_secs(600),
     }
+}
+
+/// The stand-in ballot proof of these tests' dummy ballots (`vec![1]`, as voters attach).
+pub fn dummy_prover() -> Arc<dyn wardens_hub::dummy::DummyProver> {
+    Arc::new(wardens_hub::dummy::ZeroVoteDummies::new(|_, _| vec![1]))
 }
 
 pub fn hub_config(dir: &std::path::Path, n_wardens: usize) -> HubConfig {
@@ -99,6 +114,12 @@ pub fn hub_config(dir: &std::path::Path, n_wardens: usize) -> HubConfig {
         registered(n_wardens),
     );
     c.timeouts = fast_timeouts();
+    c.dummy_prover = Some(dummy_prover());
+    c.selection_prover = Some(Arc::new(wardens_protocol::testing::WitnessSelectionProver));
+    c.selection_verifier = Some(Arc::new(
+        wardens_protocol::testing::WitnessSelectionVerifier,
+    ));
+    c.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
     c
 }
 
@@ -255,9 +276,28 @@ impl Http {
 pub struct Org {
     pub sk: UserSigningKey,
     pub voters: Vec<UserSigningKey>,
+    /// Verified elections: each voter's enrolment secret (voter `v` is `enrolled[v]`).
+    pub enrolled: Vec<[u8; 32]>,
+    pub dummies: Vec<DummyMaterial>,
     pub census: Vec<VoterId>,
     pub params: ElectionParams,
     pub rng: ChaCha20Rng,
+}
+
+/// The revote params of these tests' verified elections: one-second epochs with one dummy.
+pub fn test_revotes(dummies: &[DummyMaterial]) -> RevoteParams {
+    let mut ids: Vec<VoterId> = dummies.iter().map(DummyMaterial::voter_id).collect();
+    ids.sort_unstable();
+    RevoteParams {
+        dummy_root: dummy_root(&ids).unwrap(),
+        dummy_count: ids.len() as u32,
+        epoch_secs: 1,
+        dummies_min: 1,
+        dummies_max: 2,
+        // Within the entry budget of a 600 s window of 1 s epochs (H1).
+        max_epoch_intake: 64,
+        min_selected: 1,
+    }
 }
 
 pub struct ElectionSpec {
@@ -303,7 +343,7 @@ impl Org {
         let mut organizer_nonce = [0u8; 32];
         rand::Rng::fill_bytes(&mut r, &mut organizer_nonce);
         let params = ElectionParams {
-            version: 1,
+            version: PARAMS_VERSION,
             election_id: compute_election_id(&organizer_pk, &organizer_nonce),
             organizer_nonce,
             nu: spec.nu,
@@ -318,13 +358,58 @@ impl Org {
             census_root: census_root(&census).unwrap(),
             census_size: census.len() as u32,
             committee: spec.committee.iter().map(|&i| wid(i)).collect(),
+            revotes: RevoteParams::default(),
         };
         Org {
             sk,
             voters,
+            enrolled: Vec::new(),
+            dummies: Vec::new(),
             census,
             params,
             rng: r,
+        }
+    }
+
+    /// A verified election (hidden revotes): enrolled voters, two dummy voters, one-second
+    /// epochs with one dummy each.
+    pub fn verified(seed: u64, spec: &ElectionSpec) -> Org {
+        let mut org = Org::new(seed, spec);
+        org.enrolled = (0..spec.voters)
+            .map(|_| {
+                let mut sk = [0u8; 32];
+                rand::Rng::fill_bytes(&mut org.rng, &mut sk);
+                sk
+            })
+            .collect();
+        org.dummies = (0..2)
+            .map(|i| {
+                let mut sk = [0u8; 32];
+                rand::Rng::fill_bytes(&mut org.rng, &mut sk);
+                DummyMaterial {
+                    sk,
+                    credential: vec![i],
+                }
+            })
+            .collect();
+        org.census = org
+            .enrolled
+            .iter()
+            .map(wardens_crypto::voter_id_from_secret)
+            .collect();
+        org.census.sort_unstable();
+        org.params.flags |= FLAG_VERIFIED;
+        org.params.census_root = census_root(&org.census).unwrap();
+        org.params.census_size = org.census.len() as u32;
+        org.params.revotes = test_revotes(&org.dummies);
+        org
+    }
+
+    /// Voter `v`'s census id.
+    pub fn voter(&self, v: usize) -> VoterId {
+        match self.enrolled.get(v) {
+            Some(sk) => wardens_crypto::voter_id_from_secret(sk),
+            None => voter_id(self.voters[v].public_key().as_bytes()),
         }
     }
 
@@ -337,6 +422,7 @@ impl Org {
             organizer_sig: sign_create(&self.params, &self.sk, &mut self.rng).unwrap(),
             params: self.params.clone(),
             census: self.census.clone(),
+            dummies: self.dummies.clone(),
         }
     }
 
@@ -347,8 +433,15 @@ impl Org {
         }
     }
 
-    /// One ballot of voter `v` with `votes`.
+    /// One ballot of voter `v` with `votes`; in a verified election under a fresh handle, with
+    /// its opening and the stand-in proof `vec![1]`.
     pub fn ballot(&mut self, vks: &VerifiedKeySet, v: usize, votes: &[u64]) -> BallotEnvelope {
+        if self.params.verified() {
+            let opening = HandleOpening::random(self.voter(v), &mut self.rng);
+            let t = opening.handle(&self.params.election_id);
+            let pkg = build_package(vks, &t, votes, &mut self.rng).unwrap();
+            return BallotEnvelope::verified(pkg, opening, vec![1]);
+        }
         let sk = &self.voters[v];
         let vid = voter_id(sk.public_key().as_bytes());
         let pkg = build_package(vks, &vid, votes, &mut self.rng).unwrap();
@@ -413,7 +506,7 @@ impl Cluster {
             self.http.post_ok(routes::ELECTIONS, &body).await;
         let info = self
             .http
-            .wait_state(&org.eid(), Duration::from_secs(30), |s| {
+            .wait_state(&org.eid(), sc(Duration::from_secs(30)), |s| {
                 s == ElectionState::Ready
             })
             .await;
@@ -447,4 +540,40 @@ impl Cluster {
             h.kill().await;
         }
     }
+}
+
+/// How much slower than the machine these timing tests were tuned on this one is (at least 1):
+/// four SLH-DSA signatures at once, as one custody round signs, against their 2.85 s there.
+/// Debug builds on a small runner sign far slower; every test timing scales with this.
+pub fn slowdown() -> f64 {
+    static F: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                s.spawn(move || {
+                    wardens_protocol::batch::CustodyAck::create(
+                        [0; 32],
+                        0,
+                        [0; 32],
+                        [0; 32],
+                        1,
+                        1,
+                        &warden_sk(i),
+                        &mut wardens_crypto::os_rng(),
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let raw = t.elapsed().as_secs_f64();
+        let f = (raw / 2.85).max(1.0);
+        eprintln!("timing slowdown: {f:.2} (four signatures in {raw:.2} s)");
+        f
+    })
+}
+
+/// `d` scaled by [`slowdown`].
+pub fn sc(d: Duration) -> Duration {
+    d.mul_f64(slowdown())
 }
