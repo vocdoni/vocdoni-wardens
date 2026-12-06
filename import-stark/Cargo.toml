@@ -17,12 +17,12 @@ node = { path = "crates/node" }
 selection = { path = "crates/selection" }
 tally-poc = { path = "crates/tally-poc" }
 zero = { path = "crates/zero" }
-wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
-wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
-wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
-wardens-node = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
-wardens-sdk = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
-csp = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
+wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
+wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
+wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
+wardens-node = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
+wardens-sdk = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
+csp = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
 p3-air = "=0.8.0"
 p3-batch-stark = "=0.8.0"
 p3-blake3 = "=0.8.0"
@@ -60,16 +60,6 @@ js-sys = "0.3"
 # (the owner rule is no Poseidon anywhere, checked by the no_poseidon_in_lockfile test).
 [patch.crates-io]
 p3-goldilocks = { path = "vendor/p3-goldilocks" }
-
-# Temporary: the wardens hidden-revotes branch, from a local snapshot, until it is merged and the
-# git revs above can point at it.
-[patch."https://github.com/vocdoni/vocdoni-wardens"]
-wardens-protocol = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-42844cf/crates/wardens-protocol" }
-wardens-crypto = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-42844cf/crates/wardens-crypto" }
-wardens-hub = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-42844cf/crates/wardens-hub" }
-wardens-node = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-42844cf/crates/wardens-node" }
-wardens-sdk = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-42844cf/crates/wardens-sdk" }
-csp = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-42844cf/crates/csp" }
 
 [profile.release]
 opt-level = 3
