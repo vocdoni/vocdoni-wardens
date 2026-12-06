@@ -16,7 +16,7 @@ use p3_matrix::dense::RowMajorMatrix;
 use wardens_crypto::{Fp, P, SHAKE_KIND_STREAM, shake_header};
 use wardens_protocol::package::Package;
 use wardens_protocol::params::MAX_NU;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::blind::RING_MAIN;
 use crate::bus::{BALLOT_OUT_BUS, CRED_BUS, KECCAK_BUS, TAG_BALLOT, TAG_CRED, TAG_KECCAK};
@@ -63,9 +63,11 @@ const _: () = assert!(MAX_LANES as usize == MAX_SHAKE_LANES);
 // The last mask limb is a rate limb, so every field is squeeze output of block 0.
 const _: () = assert!(MASK_LIMB + 8 * MAX_SHAKE_LANES <= IN_LIMBS);
 
-/// Keccak permutation index of warden `i`'s stream (§Keccak permutation map).
-pub const fn tmss_perm(warden: u8) -> usize {
-    SPONGE_PERMS + (warden as usize).saturating_sub(1)
+/// Keccak permutation index of warden `i >= 1`'s stream (§Keccak permutation map).
+#[cfg(test)]
+pub(crate) const fn tmss_perm(warden: u8) -> usize {
+    assert!(warden >= 1, "wardens are numbered from 1");
+    SPONGE_PERMS + warden as usize - 1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -537,7 +539,8 @@ pub fn tmss_schedule(
     let mut sched = shake_schedule(&pkg.election_id, &pkg.voter_id, &pkg.nonce, &w.keys)
         .map_err(|_| TmssError::Shape)?;
     let vid = voter_id_perm(&w.sk_v);
-    let hdl = handle_perm(&air.eid, &commitment(&vid.output), &w.rho);
+    let voter_id = Zeroizing::new(commitment(&vid.output));
+    let hdl = handle_perm(&air.eid, &voter_id, &w.rho);
     sched.extend([vid, hdl]);
     check_schedule(air, &sched)?;
     Ok(sched)
@@ -1554,6 +1557,16 @@ mod tests {
         assert_bus_caught(&[TMSS_CRED], &c);
     }
 
+    /// The same with voter_id's last word.
+    #[test]
+    fn neg_tmss_cred_last_word_of_another_credential() {
+        let mut c = honest_case(3, 2, 1);
+        let mut vid = c.voter_id();
+        vid[31] ^= 0x80;
+        c.cred = cred_words(&vid, WEIGHT);
+        assert_bus_caught(&[TMSS_CRED], &c);
+    }
+
     /// A credential issued for the public handle, as package v3 sent it: the tuple carries the
     /// private voter_id, never `t`.
     fn credential_for_the_handle() -> Case {
@@ -1678,6 +1691,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn neg_hdl_blk_final_padding_bit_cleared() {
+        assert_caught_by(HDL_BLK, &handle_block(|b| b[RATE_SHAKE256 - 1] = 0));
+    }
+
+    /// A nonzero byte in the zero limbs `in[51..67]` after the padding byte: the first and the
+    /// last of them.
+    #[test]
+    fn neg_hdl_blk_nonzero_limb_after_padding() {
+        for at in [102, 133] {
+            assert_caught_by(HDL_BLK, &handle_block(|b| b[at] = 0x01));
+        }
+    }
+
+    /// A nonzero capacity input on the voter_id row (`ν`) or the handle row (`ν + 1`): T_tmss
+    /// receives the capacity as zero, so `keccak` does not balance. What follows the outputs
+    /// (handle, credential, package) is made consistent.
+    #[test]
+    fn neg_kec_recv_nonzero_capacity_on_the_handle_rows() {
+        for row in ["voter_id", "handle"] {
+            let mut c = honest_case(3, 2, 2);
+            let r = if row == "voter_id" {
+                c.air.vid_row()
+            } else {
+                c.air.hdl_row()
+            };
+            assert_eq!(r, 3 + usize::from(row == "handle"));
+            let mut input = c.sched[r].input;
+            input[RATE_LANES + 2] ^= 1;
+            c.set_input(r, input);
+            if row == "voter_id" {
+                c.follow_voter_id(&c.pkg.election_id.clone());
+            } else {
+                c.recompute_pv();
+            }
+            assert_bus_caught(&[KEC_RECV, KEC_SEND], &c);
+        }
+    }
+
     /// A 104-byte message (rho and 4 more bytes): the padding moves from byte 100 to 104.
     #[test]
     fn neg_hdl_blk_padding_after_rho_moved() {
@@ -1688,12 +1740,12 @@ mod tests {
         assert_caught_by(HDL_BLK, &c);
     }
 
-    /// The handle of another voter_id than the one `sk_v` gives (and the credential carries);
-    /// the package carries that handle.
-    fn handle_of_another_voter_id() -> Case {
+    /// The handle of another voter_id than the one `sk_v` gives (and the credential carries),
+    /// byte `at` flipped; the package carries that handle.
+    fn handle_of_another_voter_id(at: usize) -> Case {
         let mut c = honest_case(3, 2, 2);
         let mut vid = c.voter_id();
-        vid[0] ^= 1;
+        vid[at] ^= 1;
         let r = c.air.hdl_row();
         c.sched[r] = handle_perm(&c.pkg.election_id, &vid, &c.wit.rho);
         c.rebuild();
@@ -1703,12 +1755,26 @@ mod tests {
 
     #[test]
     fn neg_hdl_vid_handle_of_another_voter_id() {
-        assert_rejected(&handle_of_another_voter_id(), "OodEvaluationMismatch");
+        assert_rejected(&handle_of_another_voter_id(0), "OodEvaluationMismatch");
     }
 
     #[test]
     fn kill_hdl_vid_handle_of_another_voter_id_verifies() {
-        with_disabled(&[HDL_VID], || run(&handle_of_another_voter_id())).unwrap();
+        with_disabled(&[HDL_VID], || run(&handle_of_another_voter_id(0))).unwrap();
+    }
+
+    /// voter_id's last byte, the high half of its last limb.
+    #[test]
+    fn neg_hdl_vid_last_byte_of_another_voter_id() {
+        assert_caught_by(HDL_VID, &handle_of_another_voter_id(31));
+    }
+
+    /// The public handle's last byte only, the high half of `t`'s last limb; the trace is honest.
+    #[test]
+    fn neg_hdl_t_last_byte_of_the_handle() {
+        let mut c = honest_case(3, 2, 2);
+        c.pv[PV_HANDLE + 31] ^= 1;
+        assert_caught_by(HDL_T, &c);
     }
 
     /// The public handle is the voter's handle under another rho; the trace is honest.

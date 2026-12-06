@@ -371,9 +371,11 @@ mod l0_tests {
     use ballot::mode::BallotMode;
     use ballot::public::{PV_CTX, PV_E, PV_NONCE, PV_PKG_DIGEST};
     use ballot::testing::{Fixture, fixture};
+    use ballot::witness::VoterWitness;
     use csp::{Allowlist, CspSigningKey, Issuer, MemoryStore};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use wardens_protocol::package::{build_package_with_witness, parse_package};
 
     use super::*;
     use crate::blind::{unmasked_terminal, with_base_field_beta, with_ring_disabled};
@@ -532,8 +534,9 @@ mod l0_tests {
         assert_rejected(&pkg0, &w, WEIGHT, m, OOD);
     }
 
-    /// The package's handle under another rho, or the voter's handle in another election: the
-    /// trace's handle row is not the public one (`HDL-T`).
+    /// The package's handle under another rho, or the voter's handle in another election (in a
+    /// package built for it, so its ctx, `e` and `h` hold): the trace's handle row is not the
+    /// public one (`HDL-T`). The prover refuses both natively.
     #[test]
     fn l0_handle_of_another_rho_or_election_is_rejected() {
         let (pkg, mut w) = ballot(0, WEIGHT);
@@ -546,11 +549,29 @@ mod l0_tests {
         t_pkg.voter_id = handle(&eid, &vid, &w.handle.rho);
         let res = l0().prove(&cfg, &t_pkg, &w, &cred);
         assert!(matches!(res, Err(ProveError::Handle)), "{res:?}");
+        let m = || mldsa(l0().vk(), &pkg.election_id, &vid, WEIGHT, &cred.signature);
+        let p = fx().policy.packing();
+        let lanes = p.pack(&fx().policy.mode, &VOTES, WEIGHT).unwrap();
+        let t = handle(&eid, &vid, &w.handle.rho);
+        let mut rng = StdRng::seed_from_u64(9);
+        let (bytes, package) =
+            build_package_with_witness(&fx().keys, &t, &lanes, &mut rng).unwrap();
+        let other = parse_package(&fx().policy.wardens, &bytes).unwrap();
+        let other_w = VoterWitness {
+            package,
+            handle: fx().secret(0, w.handle.rho),
+        };
+        let res = l0().prove(&cfg, &other, &other_w, &cred);
+        assert!(matches!(res, Err(ProveError::Handle)), "{res:?}");
+        assert_rejected(&other, &other_w, WEIGHT, m(), OOD);
+        crate::groups::with_disabled(&[crate::tables::tmss::HDL_T], || {
+            let p = l0().prove_witness(&cfg, &other, &other_w, WEIGHT, Some(Box::new(m())));
+            l0().verify_statement(&other, &p.unwrap().proof).unwrap();
+        });
         w.handle.rho[0] ^= 1;
         let res = l0().prove(&cfg, &pkg, &w, &cred);
         assert!(matches!(res, Err(ProveError::Handle)), "{res:?}");
-        let m = mldsa(l0().vk(), &pkg.election_id, &vid, WEIGHT, &cred.signature);
-        assert_rejected(&pkg, &w, WEIGHT, m, OOD);
+        assert_rejected(&pkg, &w, WEIGHT, m(), OOD);
     }
 
     /// A credential the same CSP signed for another election: T_sponge's fixed eid is not the
