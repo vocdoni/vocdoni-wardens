@@ -68,7 +68,8 @@ flags with `native::masked_flags` and the coefficients with `native::flag_poly` 
 `wardens.rs` puts both behind the wardens `SelectionProver`/`SelectionVerifier` traits: it builds
 `SelectionPublic` from the statement (X as the indices of excluded entries, `min_selected` from the
 params on the verifier side and 0 on the prover side, since the hub refuses a low output itself) and
-passes each private `seq_k` as its rank among all of them, which keeps every voter's order.
+passes each private `seq_k` as its rank among all of them, which keeps every voter's order. It reads
+the hub's cancel flag before and after proving; a proof in progress is not interrupted.
 
 ## Chunks (RC2)
 
@@ -353,11 +354,11 @@ What the numbers say:
   repeated `seq` natively.
 - Wardens adapter (`wardens.rs`): proves and verifies through the wardens traits, with a voter whose
   last ballot by intake order is not its last in the log, a dummy, an exclusion and a `seq` above
-  `2^32` (the adapter passes each `seq` as its rank); each non-excluded flag interpolates to the
-  wardens rule's bit. A changed flag, `n_selected`, X, entry order, flag tag, tag count, rolls,
+  `2^32` (the adapter passes each `seq` as its rank); every flag interpolates to the wardens rule's
+  bit (RM1, the excluded entry's included). A changed flag, `n_selected`, X, entry order, flag tag, tag count, rolls,
   election, a `min_selected` above `n_selected` and a bit flip are refused; the prover refuses a
   missing opening, `seq` or key, a key off its tag, an opening off its handle, a voter's `seq` twice
-  and an id outside the rolls.
+  and an id outside the rolls, and returns `Cancelled` once the hub's cancel flag is set.
 
 ## Running it
 

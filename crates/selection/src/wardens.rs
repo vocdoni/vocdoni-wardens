@@ -2,6 +2,8 @@
 //! checker rebuilds the statement from its own log, X, the rolls and the signed flag tags; the
 //! hub's intake sequence numbers stay private.
 
+use std::sync::atomic::Ordering;
+
 use wardens_crypto::Fp;
 use wardens_protocol::selection::{
     self, SelectionError as WError, SelectionOutput, SelectionStatement, SelectionWitness,
@@ -59,13 +61,18 @@ fn ranks(seqs: &[u64]) -> Result<Vec<u32>, String> {
 
 impl selection::SelectionProver for WardensSelectionProver {
     /// Proves with `min_selected = 0`: the hub itself refuses an output below the params'
-    /// `min_selected` (`BelowMinSelected`), and every verifier checks it.
+    /// `min_selected` (`BelowMinSelected`), and every verifier checks it. `cancel` is read before
+    /// and after proving (the proof itself is not interruptible).
     fn prove(
         &self,
         st: &SelectionStatement<'_>,
         w: &SelectionWitness<'_>,
     ) -> Result<SelectionOutput, WError> {
         let fail = |e: String| WError::Prover(e);
+        let cancelled = || w.cancel.load(Ordering::Relaxed);
+        if cancelled() {
+            return Err(WError::Cancelled);
+        }
         let n = st.entries.len();
         if w.openings.len() != n || w.seqs.len() != n {
             return Err(fail("one opening and sequence number per entry".into()));
@@ -96,6 +103,9 @@ impl selection::SelectionProver for WardensSelectionProver {
         }
         p.flags = masked_flags(nu, p.theta(), &wit.flag_keys, &wit.coef_seed, &s.b);
         let proof = prove_selection(&p, &wit).map_err(|e| fail(e.to_string()))?;
+        if cancelled() {
+            return Err(WError::Cancelled);
+        }
         Ok(SelectionOutput {
             flags: p.flags,
             n_selected: u32::try_from(s.n_selected).map_err(|_| fail("n_selected".into()))?,
@@ -134,6 +144,8 @@ mod tests {
         SelectionEntry, SelectionProver as _, selected, verify_selection as check,
     };
 
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     const NU: u8 = 4;
@@ -171,6 +183,7 @@ mod tests {
         openings: Vec<HandleOpening>,
         seqs: Vec<u64>,
         keys: Vec<[u8; 32]>,
+        cancel: AtomicBool,
     }
 
     impl Case {
@@ -190,6 +203,7 @@ mod tests {
                 seqs: &self.seqs,
                 flag_keys: &self.keys,
                 seed: &[0x5E; 32],
+                cancel: &self.cancel,
             }
         }
     }
@@ -225,6 +239,7 @@ mod tests {
             openings,
             seqs: seqs.to_vec(),
             keys,
+            cancel: AtomicBool::new(false),
         }
     }
 
@@ -242,12 +257,13 @@ mod tests {
             .prove(&st, &w)
             .expect("honest selection");
         check(&WardensSelectionVerifier, &st, &out).expect("verifies");
-        // The wardens rule: B's last entry by intake order is entry 1; A's is entry 3.
+        // The wardens rule (RM1): B's last entry by intake order is entry 1, A's entry 3, C's
+        // entry 4, which is excluded, so it is selected but not counted.
         let want = selected(&st, &c.openings, &c.seqs).expect("rule");
-        assert_eq!(want, vec![false, true, false, true, false, false]);
+        assert_eq!(want, vec![false, true, false, true, true, false]);
         assert_eq!(out.n_selected, 2);
-        // Each non-excluded entry's flags share its bit: F_k(0) from theta unmasked flags.
-        for (k, e) in c.entries.iter().enumerate().filter(|(_, e)| !e.excluded) {
+        // Each entry's flags share its bit: F_k(0) from theta unmasked flags.
+        for (k, e) in c.entries.iter().enumerate() {
             let pts: Vec<(u8, Fp)> = (1..=THETA)
                 .map(|i| {
                     let f = out.flag(NU, k, i).unwrap()
@@ -375,5 +391,8 @@ mod tests {
             ..st
         };
         assert!(refused(pv.prove(&s, &w)), "an id outside the rolls");
+        c.cancel.store(true, Ordering::Relaxed);
+        let r = pv.prove(&st, &c.witness());
+        assert!(matches!(r, Err(WError::Cancelled)), "cancelled");
     }
 }
