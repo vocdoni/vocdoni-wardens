@@ -92,6 +92,65 @@ pub(crate) fn hedge(mix: &[u8; 32], domain: u8) -> Result<[u8; 32], ConfigError>
     ))
 }
 
+/// A statement's FRI query count and proof-of-work bits at every grinding site. The ballot proof
+/// uses `BALLOT`; a chunked statement raises its sites so the chunks compose (selection README
+/// §Soundness). Prover and verifier must use the same profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub queries: usize,
+    pub batch_pow: usize,
+    pub query_pow: usize,
+    pub commit_pow: usize,
+    /// Before the LogUp challenges.
+    pub lookup_pow: usize,
+    /// Before the DEEP out-of-domain point.
+    pub ood_pow: usize,
+}
+
+impl Profile {
+    pub const BALLOT: Self = Self {
+        queries: NUM_QUERIES,
+        batch_pow: BATCH_POW_BITS,
+        query_pow: QUERY_POW_BITS,
+        commit_pow: COMMIT_POW_BITS,
+        lookup_pow: 0,
+        ood_pow: 0,
+    };
+
+    pub const fn with_batch_pow(batch_pow: usize) -> Self {
+        Self {
+            batch_pow,
+            ..Self::BALLOT
+        }
+    }
+
+    /// `self`; panics, at compile time in a `const`, if a site has 32 bits or more (p3-challenger
+    /// asserts `bits < usize::BITS`, 32 on wasm32).
+    pub const fn checked(self) -> Self {
+        assert!(
+            self.batch_pow < 32
+                && self.query_pow < 32
+                && self.commit_pow < 32
+                && self.lookup_pow < 32
+                && self.ood_pow < 32
+        );
+        self
+    }
+
+    pub const fn fri<M>(&self, mmcs: M) -> FriParameters<M> {
+        FriParameters {
+            log_blowup: LOG_BLOWUP,
+            log_final_poly_len: 0,
+            max_log_arity: 1,
+            num_queries: self.queries,
+            batch_proof_of_work_bits: self.batch_pow,
+            commit_proof_of_work_bits: self.commit_pow,
+            query_proof_of_work_bits: self.query_pow,
+            mmcs,
+        }
+    }
+}
+
 pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
     fri_parameters_with(mmcs, BATCH_POW_BITS)
 }
@@ -99,23 +158,14 @@ pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
 /// The profile's FRI parameters with another batch PoW, for statements taller than the ballot's
 /// (the batch-combination term loses a bit per doubling of the trace).
 pub const fn fri_parameters_with<M>(mmcs: M, batch_pow_bits: usize) -> FriParameters<M> {
-    FriParameters {
-        log_blowup: LOG_BLOWUP,
-        log_final_poly_len: 0,
-        max_log_arity: 1,
-        num_queries: NUM_QUERIES,
-        batch_proof_of_work_bits: batch_pow_bits,
-        commit_proof_of_work_bits: COMMIT_POW_BITS,
-        query_proof_of_work_bits: QUERY_POW_BITS,
-        mmcs,
-    }
+    Profile::with_batch_pow(batch_pow_bits).fri(mmcs)
 }
 
 fn config_from_seeds(
     mmcs_seed: [u8; 32],
     pcs_seed: [u8; 32],
     codewords: usize,
-    batch_pow_bits: usize,
+    profile: &Profile,
 ) -> Config {
     let mmcs = Mmcs::new(
         FieldHash::new(Blake3),
@@ -123,7 +173,7 @@ fn config_from_seeds(
         0,
         StdRng::from_seed(mmcs_seed),
     );
-    let fri = fri_parameters_with(ChallengeMmcs::new(mmcs.clone()), batch_pow_bits);
+    let fri = profile.checked().fri(ChallengeMmcs::new(mmcs.clone()));
     let pcs = Pcs::new(
         Dft::default(),
         mmcs,
@@ -132,6 +182,8 @@ fn config_from_seeds(
         StdRng::from_seed(pcs_seed),
     );
     Config::new(pcs, Challenger::from_hasher(vec![], Blake3))
+        .with_lookup_proof_of_work_bits(profile.lookup_pow)
+        .with_ood_proof_of_work_bits(profile.ood_pow)
 }
 
 /// The only config `stark::prove` accepts: Merkle salts and random codewords come from OS
@@ -151,6 +203,11 @@ impl ProverConfig {
     /// `from_os` with batch PoW `B`; the verifier must use `PublicConfig::with_batch_pow::<B>`.
     pub fn from_os_with_batch_pow<const B: usize>() -> Result<Self, ConfigError> {
         const { assert!(B < 32) };
+        Self::from_os_with(&Profile::with_batch_pow(B))
+    }
+
+    /// `from_os` under `profile`; the verifier must use `PublicConfig::with(profile)`.
+    pub fn from_os_with(profile: &Profile) -> Result<Self, ConfigError> {
         let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
         for seed in seeds.iter_mut() {
             getrandom::fill(seed).map_err(ConfigError::Entropy)?;
@@ -159,7 +216,7 @@ impl ProverConfig {
             seeds[0],
             seeds[1],
             NUM_RANDOM_CODEWORDS,
-            B,
+            profile,
         )))
     }
 
@@ -167,6 +224,11 @@ impl ProverConfig {
     /// broken OS RNG alone cannot give two statements over a long-lived secret the same salts.
     pub fn hedged_with_batch_pow<const B: usize>(mix: &[u8; 32]) -> Result<Self, ConfigError> {
         const { assert!(B < 32) };
+        Self::hedged_with(&Profile::with_batch_pow(B), mix)
+    }
+
+    /// `hedged_with_batch_pow` under `profile`.
+    pub fn hedged_with(profile: &Profile, mix: &[u8; 32]) -> Result<Self, ConfigError> {
         let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
         for (i, seed) in (0u8..).zip(seeds.iter_mut()) {
             *seed = hedge(mix, i)?;
@@ -175,7 +237,7 @@ impl ProverConfig {
             seeds[0],
             seeds[1],
             NUM_RANDOM_CODEWORDS,
-            B,
+            profile,
         )))
     }
 
@@ -190,7 +252,7 @@ impl ProverConfig {
             s,
             t,
             NUM_RANDOM_CODEWORDS,
-            BATCH_POW_BITS,
+            &Profile::BALLOT,
         ))
     }
 
@@ -207,11 +269,16 @@ impl PublicConfig {
     /// The public config of a statement proved with `ProverConfig::from_os_with_batch_pow::<B>`.
     pub fn with_batch_pow<const B: usize>() -> Self {
         const { assert!(B < 32) };
+        Self::with(&Profile::with_batch_pow(B))
+    }
+
+    /// The public config of a statement proved under `profile`.
+    pub fn with(profile: &Profile) -> Self {
         Self(config_from_seeds(
             PUBLIC_SETUP_SEED,
             PUBLIC_SETUP_SEED,
             NUM_RANDOM_CODEWORDS,
-            B,
+            profile,
         ))
     }
 
@@ -230,7 +297,7 @@ impl Default for PublicConfig {
 /// degree is refused.
 #[cfg(test)]
 pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
-    ProverConfig(config_from_seeds([3; 32], [4; 32], n, BATCH_POW_BITS))
+    ProverConfig(config_from_seeds([3; 32], [4; 32], n, &Profile::BALLOT))
 }
 
 #[cfg(test)]
