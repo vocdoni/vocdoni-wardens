@@ -93,7 +93,45 @@ pub fn filler_votes(mode: &BallotMode, weight: u64, max_weight: u64) -> Option<V
 
 #[cfg(test)]
 mod tests {
+    use ballot::testing::fixture;
+    use wardens_protocol::package::parse_package;
+    use wardens_protocol::validator::BallotValidator;
+
     use super::*;
+
+    /// Refusals before any proving, then one honest dummy ballot that the hub's validator takes.
+    #[test]
+    fn dummy_ballots_are_real_ballots_of_the_dummy() {
+        let f = fixture(4, 2, mode(), 10, 3, 0xD0);
+        let validator = Arc::new(StarkValidator::new());
+        let prover = StarkDummyProver::new(validator.clone());
+        let material = |voter: usize, cred: usize| DummyMaterial {
+            sk: f.secrets[voter],
+            credential: f.credential(cred, 1).to_bytes(),
+        };
+        let r = prover.prove(&f.keys, &f.voter_id(0), &material(0, 0));
+        assert!(matches!(r, Err(e) if e.contains("not registered")));
+        validator.register(f.policy.clone()).unwrap();
+        let r = prover.prove(&f.keys, &f.voter_id(1), &material(0, 0));
+        assert!(matches!(r, Err(e) if e.contains("does not give")));
+        let r = prover.prove(&f.keys, &f.voter_id(0), &material(0, 1));
+        assert!(matches!(r, Err(e) if e.contains("another voter id")));
+        let bad = DummyMaterial {
+            sk: f.secrets[0],
+            credential: vec![1, 2, 3],
+        };
+        assert!(prover.prove(&f.keys, &f.voter_id(0), &bad).is_err());
+
+        let env = prover
+            .prove(&f.keys, &f.voter_id(2), &material(2, 2))
+            .unwrap();
+        let opening = env.opening.clone().unwrap();
+        assert_eq!(opening.voter_id, f.voter_id(2));
+        assert!(env.voter_pk.is_empty() && env.voter_sig.is_empty());
+        let pkg = parse_package(&f.policy.wardens, &env.package).unwrap();
+        assert_eq!(opening.handle(&f.policy.wardens.election_id), pkg.handle);
+        (validator.check(&f.policy.wardens, &pkg, env.validity_proof.as_deref())).unwrap();
+    }
 
     fn mode() -> BallotMode {
         BallotMode {
