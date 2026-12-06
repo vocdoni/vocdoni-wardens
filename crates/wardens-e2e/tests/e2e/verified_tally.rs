@@ -78,9 +78,9 @@ async fn verified_tally_and_voter_receipts() {
     let b0 = with_proofs(b0);
     let r0 = c.submit(&e, b0.clone()).await;
     assert_eq!(r0.quarantined, vec![pkg_digest(&b0[5].package)]);
-    assert_eq!(
-        r0.batches[0].certificate.k, 6,
-        "the honest packages and the epoch's dummy are logged at once"
+    assert!(
+        (6..=7).contains(&r0.batches[0].certificate.k),
+        "the honest packages and the epoch's one or two dummies are logged at once"
     );
     let status = wait_until("voter 5 rejected", sc(Duration::from_secs(30)), || async {
         match c
@@ -547,7 +547,9 @@ async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
     // the acks of wardens 2-4. It counts.
     let mut cfg = clocked(verified_cluster(4, Duration::from_secs(20)));
     cfg.hub.quarantine_timeout = sc(Duration::from_secs(3));
-    let lie = Arc::new(std::sync::Mutex::new(None));
+    // A target no offer holds until the real one is set: the clocked dummy epochs run from Ready
+    // on, and an unset target would spend the warden's one lie on a dummy.
+    let lie = Arc::new(std::sync::Mutex::new(Some([0xEE; 32])));
     cfg.node_hooks = vec![NodeHooks {
         nack_openable: true,
         lie_about: lie.clone(),
@@ -587,7 +589,9 @@ async fn verified_held_packages_are_readmitted_before_the_close() {
     // honest package is offered again and logged, so the lying NACK costs it only a delay.
     let mut cfg = clocked(verified_cluster(4, Duration::from_secs(20)));
     cfg.hub.quarantine_timeout = sc(Duration::from_secs(5));
-    let lie = Arc::new(std::sync::Mutex::new(None));
+    // A target no offer holds until the real one is set: the clocked dummy epochs run from Ready
+    // on, and an unset target would spend the warden's one lie on a dummy.
+    let lie = Arc::new(std::sync::Mutex::new(Some([0xEE; 32])));
     cfg.node_hooks = vec![NodeHooks {
         nack_openable: true,
         lie_about: lie.clone(),
@@ -1083,7 +1087,9 @@ async fn verified_retry_after_a_partial_quarantine_is_resolved_by_package_status
     // certificate with the held package left out, instead of surfacing DuplicatePackage.
     let mut cfg = verified_cluster(4, Duration::from_secs(20));
     cfg.hub.quarantine_timeout = sc(Duration::from_secs(600));
-    let lie = Arc::new(std::sync::Mutex::new(None));
+    // A target no offer holds until the real one is set: the clocked dummy epochs run from Ready
+    // on, and an unset target would spend the warden's one lie on a dummy.
+    let lie = Arc::new(std::sync::Mutex::new(Some([0xEE; 32])));
     cfg.node_hooks = vec![NodeHooks {
         nack_openable: true,
         lie_about: lie.clone(),
@@ -1110,7 +1116,9 @@ async fn verified_partial_duplicate_retry_sends_the_rest_once() {
     // the new package once more.
     let mut cfg = verified_cluster(4, Duration::from_secs(20));
     cfg.hub.quarantine_timeout = sc(Duration::from_secs(600));
-    let lie = Arc::new(std::sync::Mutex::new(None));
+    // A target no offer holds until the real one is set: the clocked dummy epochs run from Ready
+    // on, and an unset target would spend the warden's one lie on a dummy.
+    let lie = Arc::new(std::sync::Mutex::new(Some([0xEE; 32])));
     cfg.node_hooks = vec![NodeHooks {
         nack_openable: true,
         lie_about: lie.clone(),
