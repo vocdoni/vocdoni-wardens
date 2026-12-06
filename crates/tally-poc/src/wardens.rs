@@ -3,6 +3,7 @@
 //! flagged entries, the zero entries and the freeze digest from their own copies before `verify`.
 
 use wardens_crypto::{Digest, Fp, SharedKey};
+use wardens_protocol::params::MAX_SELECTION_ENTRIES;
 use wardens_protocol::tally_proof::{self, TallyProofError, TallyStatement};
 use zeroize::Zeroizing;
 
@@ -45,6 +46,10 @@ fn inputs(st: &TallyStatement<'_>, sums: &[Fp]) -> Result<Inputs, String> {
     let mut log = Vec::with_capacity(st.entries.len());
     let mut excluded = Vec::new();
     for f in st.entries {
+        // Bounds the placeholders below by the protocol's log cap.
+        if f.k >= MAX_SELECTION_ENTRIES {
+            return Err("entry position beyond the log cap".into());
+        }
         let k = usize::try_from(f.k).map_err(|_| "entry position overflows".to_string())?;
         if k < log.len() {
             return Err("entry positions are not strictly increasing".into());
@@ -403,6 +408,13 @@ mod tests {
             ..st
         };
         assert!(says(check(&s, &t.sums), "strictly increasing"), "positions");
+        let mut far = t.entries.clone();
+        far[3].k = MAX_SELECTION_ENTRIES;
+        let s = TallyStatement {
+            entries: &far,
+            ..st
+        };
+        assert!(says(check(&s, &t.sums), "log cap"), "position at the cap");
         let mut flipped = proof.clone();
         flipped[proof.len() / 2] ^= 1;
         let r = verify_tally_proof(&WardensTallyVerifier, &st, &t.sums, &flipped);

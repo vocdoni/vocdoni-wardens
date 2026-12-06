@@ -404,7 +404,8 @@ profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 80 tests, an
 - Wardens adapter: proves and verifies through the traits with excluded positions inside and past the
   last counted entry; another sum, warden, freeze digest, flag tag, dropped, moved or reflagged entry,
   dropped zero entry, a dealer twice, a zero `ctx` not its dealer's, a dealer above `ν`, election,
-  index 0 or above `ν`, `L > 6`, positions out of order and a bit flip are refused; the prover refuses a false sum, a wrong `Kf` and a missing key.
+  index 0 or above `ν`, `L > 6`, positions out of order or at the 2^16 log cap and a bit flip are
+  refused; the prover refuses a false sum, a wrong `Kf` and a missing key.
 - Security: every full chunk shape (dense, sparse, first, zero) for `L = 1..6` keeps
   `100 + log2(4096)` bits with its terms summed under `TALLY_V2_PROFILE` and not under v1's; a tally
   of `MAX_CHUNKS` chunks keeps 100 conjectured bits (about 55 proven at P16); the verifier refuses more chunks.
