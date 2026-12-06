@@ -119,8 +119,11 @@ Soundness notes:
   lift every term to 115 (air-composition stays at 116.2). Every full chunk shape (dense, sparse,
   first, a full zero chunk) for `L = 1..6` keeps at least 112.9 bits summed, above the
   `100 + log2(4096)` asked (`full_chunks_keep_100_bits`), and a tally of 4096 chunks at least 100.9
-  (`composed_bound_at_the_cap`). Relation v1 keeps `TALLY_PROFILE`. The grinding adds about 2^19
-  (P16) or 2^18 (P8) hashes per chunk to the prover, and at P16 three queries per chunk proof.
+  (`composed_bound_at_the_cap`). These are conjectured bits; the proven list-decoding bound is about
+  67 bits a chunk at P16 (66 at P8), so about 55 (54) for a tally of 4096 chunks
+  (`full_chunks_keep_100_bits` prints both). Relation v1 keeps `TALLY_PROFILE`. The grinding adds
+  about 2^19 (P16) or 2^18 (P8) hashes per chunk to the prover, and at P16 three queries per chunk
+  proof.
 
 **API** (`v2/chunk.rs`):
 
@@ -400,7 +403,7 @@ profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 80 tests):
   not its dealer's, dealer 0 and a dealer above `ν` refused by both sides; ZK (masked terminals, two proofs differ).
 - Security: every full chunk shape (dense, sparse, first, zero) for `L = 1..6` keeps
   `100 + log2(4096)` bits with its terms summed under `TALLY_V2_PROFILE` and not under v1's; a tally
-  of `MAX_CHUNKS` chunks keeps 100 bits; the verifier refuses more chunks.
+  of `MAX_CHUNKS` chunks keeps 100 conjectured bits (about 55 proven at P16); the verifier refuses more chunks.
 - Negative tests with their kill tests for every group: a wrong weight and the pad of another entry of
   the block (`TAL-FLAG`), a zero entry weighted 2 (`TAL-ZW`), an unweighted product and a changed `e`
   (`TAL-SUM`), pads of another key (`TAL-KF`), `kf` switched after the tag row (`TAL-KFC`), a `Kf` that

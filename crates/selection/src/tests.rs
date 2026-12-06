@@ -721,7 +721,7 @@ fn full_chunks_keep_100_bits() {
     } else {
         4
     });
-    let mut lowest = f64::INFINITY;
+    let (mut lowest, mut proven) = (f64::INFINITY, f64::INFINITY);
     for nu in 1..=16u8 {
         for theta in 1..=nu {
             for (what, st) in chunk_shapes(nu, theta) {
@@ -742,6 +742,7 @@ fn full_chunks_keep_100_bits() {
                     )
                 );
                 lowest = lowest.min(bits);
+                proven = proven.min(crate::security::bits(&st).proven);
                 if what == "middle" {
                     assert_eq!(st.heights[4], 1 << crate::plan::CHUNK_LOG_HEIGHT);
                     if theta == nu || theta == 1 {
@@ -752,10 +753,18 @@ fn full_chunks_keep_100_bits() {
             }
         }
     }
+    // The proven list-decoding bound of a whole proof, every chunk at the lowest.
+    let whole = circuit::security::union_bits([
+        circuit::security::times(crate::plan::MAX_CHUNKS, proven),
+        crate::security::global_logup_bits(MAX_ENTRIES, MAX_CENSUS),
+        crate::security::BINDING_BITS,
+    ]);
     eprintln!(
-        "{} chunk bits, every term summed: at least {lowest:.2} (need {need:.2}); {}",
+        "{} chunk bits, every term summed: at least {lowest:.2} (need {need:.2}); {}; \
+         proven at least {proven:.2} a chunk, {whole:.2} for {} chunks",
         circuit::config::PROFILE,
-        crate::security::bits(&chunk_shapes(16, 16).swap_remove(0).1)
+        crate::security::bits(&chunk_shapes(16, 16).swap_remove(0).1),
+        crate::plan::MAX_CHUNKS
     );
 }
 

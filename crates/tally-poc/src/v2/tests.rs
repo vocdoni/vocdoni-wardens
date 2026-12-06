@@ -809,7 +809,7 @@ fn terminals_are_masked() {
 #[test]
 fn full_chunks_keep_100_bits() {
     let need = 100.0 + (MAX_CHUNKS as f64).log2();
-    let mut lowest = f64::INFINITY;
+    let (mut lowest, mut proven) = (f64::INFINITY, f64::INFINITY);
     for lanes in 1..=MAX_LANES {
         for (what, st) in crate::security::v2_full_chunks(lanes) {
             assert_eq!(
@@ -823,11 +823,18 @@ fn full_chunks_keep_100_bits() {
             let v1 = crate::security::chunk_bits(&st.tables, &st.heights, &TALLY_PROFILE);
             assert!(v1 < need, "L {lanes} {what}: {v1:.2} under v1's profile");
             lowest = lowest.min(bits);
+            proven = proven.min(st.bits().proven);
         }
     }
     let st = crate::security::v2_full_chunks(2).swap_remove(0).1;
+    // The proven list-decoding bound of a whole tally, every chunk at the lowest.
+    let whole = circuit::security::union_bits([
+        circuit::security::times(MAX_CHUNKS, proven),
+        crate::security::BINDING_BITS,
+    ]);
     eprintln!(
-        "{} v2 chunks, every term summed: at least {lowest:.2} (need {need:.2}); {}",
+        "{} v2 chunks, every term summed: at least {lowest:.2} (need {need:.2}); {}; proven at \
+         least {proven:.2} a chunk, {whole:.2} for {MAX_CHUNKS} chunks",
         circuit::config::PROFILE,
         st.bits()
     );

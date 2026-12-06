@@ -228,7 +228,9 @@ to about 91, so every chunk runs under `SELECTION_PROFILE`, which lifts each ter
 Every chunk shape (middle, first, last, single and census-only, for every `1 ≤ θ ≤ ν ≤ 16`) then
 has at least 110.0 bits with its terms summed (`full_chunks_keep_100_bits`, above the 109 that
 `100 + log2(512)` asks), and a whole proof at the caps at least 101.0 bits for every `ν`
-(`composed_bound_at_the_caps`), the global LogUp at 104.2. The grinding adds about 2^18 (P16) or
+(`composed_bound_at_the_caps`), the global LogUp at 104.2. These are conjectured bits. The proven
+list-decoding bound is about 66 bits a chunk at P16 (63 at P8), so about 57 (54) for a whole proof
+of 512 chunks (`full_chunks_keep_100_bits` prints both). The grinding adds about 2^18 (P16) or
 2^15 (P8) hashes per chunk to the prover; at P16 the two extra queries should grow each chunk proof
 by under a tenth (not re-measured).
 
@@ -312,7 +314,7 @@ What the numbers say:
   capacities with `min_selected`.
 - Security: every chunk shape for every `1 ≤ θ ≤ ν ≤ 16` keeps `100 + log2(512)` bits with its
   terms summed under `SELECTION_PROFILE` and not under the ballot's parameters; a whole proof keeps
-  100 bits at the caps (census-only tails included); `T` binds the capacities.
+  100 conjectured bits at the caps (census-only tails included; about 57 proven at P16); `T` binds the capacities.
 - ZK: `terminals_are_masked`, `two_proofs_differ`.
 - Robustness: strict wire, size cap, an overflowing length prefix, overlong varints in the blob and
   in a chunk proof, truncations and 120 byte flips (never a panic), 14 structured edits of each
