@@ -11,8 +11,8 @@ use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::package::{Package, build_package_with_witness, parse_package};
 use wardens_protocol::params::{
-    ElectionParams, FLAG_ALLOW_THETA_ONE, TrustedWardens, census_root, compute_election_id,
-    warden_id,
+    ElectionParams, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, warden_id,
 };
 
 use crate::handle::{HandleSecret, handle, voter_id_from_secret};
@@ -92,7 +92,7 @@ fn build(
     let mut organizer_nonce = [0u8; 32];
     rand::Rng::fill_bytes(&mut rng, &mut organizer_nonce);
     let params = ElectionParams {
-        version: 1,
+        version: PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &organizer_nonce),
         organizer_nonce,
         nu,
