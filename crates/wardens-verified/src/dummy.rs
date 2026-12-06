@@ -4,7 +4,8 @@
 
 use std::sync::Arc;
 
-use ballot::mode::{BallotError, BallotMode, check_ballot};
+use ballot::mode::filler_ballot;
+use ballot::params::StarkElectionParams;
 use circuit::validator::StarkValidator;
 use circuit::voter::build_ballot;
 use csp::Credential;
@@ -38,57 +39,26 @@ impl DummyProver for StarkDummyProver {
         if material.voter_id() != *voter_id {
             return Err("dummy secret does not give its voter id".into());
         }
-        let cred = Credential::from_bytes(&material.credential).map_err(|e| e.to_string())?;
-        if cred.voter_id != *voter_id {
-            return Err("dummy credential is for another voter id".into());
-        }
-        let p = c.params();
-        let votes = filler_votes(&p.mode, cred.weight, p.max_weight)
-            .ok_or("no valid ballot for this mode and weight")?;
+        let (cred, votes) = check_dummy(c.params(), material)?;
         build_ballot(&c, keys, &material.sk, &votes, &cred, &mut os_rng())
             .map_err(|e| e.to_string())
     }
 }
 
-/// The least valid ballot this search finds: every field at `min_value` (ascending from it under
-/// `unique_values`), then the last fields raised just enough for `min_value_sum`.
-pub fn filler_votes(mode: &BallotMode, weight: u64, max_weight: u64) -> Option<Vec<u64>> {
-    let n = usize::from(mode.num_fields);
-    let mut v: Vec<u64> = (0..n as u64)
-        .map(|i| mode.min_value + if mode.unique_values { i } else { 0 })
-        .collect();
-    // Field j's ceiling keeps an ascending ballot distinct when the fields after it are maxed.
-    let cap = |j: usize| {
-        let after = if mode.unique_values {
-            (n - 1 - j) as u64
-        } else {
-            0
-        };
-        mode.max_value.checked_sub(after)
-    };
-    for j in (0..n).rev() {
-        match check_ballot(mode, &v, weight, max_weight) {
-            Err(BallotError::CostBelowMin) => {}
-            Ok(_) => return Some(v),
-            Err(_) => return None,
-        }
-        let hi = cap(j)?;
-        if v[j] > hi {
-            return None;
-        }
-        // Smallest value of field j that reaches min_value_sum, else its ceiling.
-        let (mut lo, mut top) = (v[j], hi);
-        while lo < top {
-            let mid = lo + (top - lo) / 2;
-            v[j] = mid;
-            match check_ballot(mode, &v, weight, max_weight) {
-                Err(BallotError::CostBelowMin) => lo = mid + 1,
-                _ => top = mid,
-            }
-        }
-        v[j] = lo;
+/// The organizer's check of a dummy before `CreateElection`, as the hub has no hook to refuse
+/// there: the credential parses, is for the dummy's voter id, and its weight admits a valid
+/// ballot (`ballot::mode::filler_ballot`). Returns the credential and that ballot.
+pub fn check_dummy(
+    policy: &StarkElectionParams,
+    material: &DummyMaterial,
+) -> Result<(Credential, Vec<u64>), String> {
+    let cred = Credential::from_bytes(&material.credential).map_err(|e| e.to_string())?;
+    if cred.voter_id != material.voter_id() {
+        return Err("dummy credential is for another voter id".into());
     }
-    check_ballot(mode, &v, weight, max_weight).ok().map(|_| v)
+    let votes = filler_ballot(&policy.mode, cred.weight, policy.max_weight)
+        .ok_or("no valid ballot for this mode and weight")?;
+    Ok((cred, votes))
 }
 
 #[cfg(test)]
@@ -96,6 +66,8 @@ mod tests {
     use ballot::testing::fixture;
     use wardens_protocol::package::parse_package;
     use wardens_protocol::validator::BallotValidator;
+
+    use ballot::mode::BallotMode;
 
     use super::*;
 
@@ -133,6 +105,28 @@ mod tests {
         (validator.check(&f.policy.wardens, &pkg, env.validity_proof.as_deref())).unwrap();
     }
 
+    /// Under `cost_from_weight` a dummy whose weight is below `min_value_sum` has no valid
+    /// ballot; the organizer's check refuses it before the election exists.
+    #[test]
+    fn check_dummy_refuses_a_weight_without_a_valid_ballot() {
+        let m = BallotMode {
+            cost_from_weight: true,
+            weighted: false,
+            max_value_sum: 0,
+            min_value_sum: 2,
+            ..mode()
+        };
+        let f = fixture(4, 2, m, 10, 2, 0xD1);
+        let material = |w: u64| DummyMaterial {
+            sk: f.secrets[0],
+            credential: f.credential(0, w).to_bytes(),
+        };
+        let r = check_dummy(&f.policy, &material(1));
+        assert!(matches!(r, Err(e) if e.contains("no valid ballot")));
+        let (cred, votes) = check_dummy(&f.policy, &material(2)).unwrap();
+        assert_eq!((cred.weight, votes), (2, vec![0, 0, 0, 2]));
+    }
+
     fn mode() -> BallotMode {
         BallotMode {
             num_fields: 4,
@@ -145,48 +139,5 @@ mod tests {
             cost_from_weight: false,
             weighted: true,
         }
-    }
-
-    #[test]
-    fn filler_votes_are_valid_and_least() {
-        assert_eq!(filler_votes(&mode(), 1, 10), Some(vec![0, 0, 0, 0]));
-        let m = BallotMode {
-            min_value_sum: 7,
-            ..mode()
-        };
-        assert_eq!(filler_votes(&m, 1, 10), Some(vec![0, 1, 3, 3]));
-        let m = BallotMode {
-            unique_values: true,
-            min_value: 1,
-            max_value: 5,
-            cost_exponent: 2,
-            max_value_sum: 100,
-            min_value_sum: 40,
-            ..mode()
-        };
-        let v = filler_votes(&m, 1, 10).expect("a ballot");
-        check_ballot(&m, &v, 1, 10).expect("valid");
-        assert_eq!(v, vec![1, 2, 4, 5]);
-        // Nothing fits: four distinct values in 0..=2, or a minimum above the limit.
-        let m = BallotMode {
-            unique_values: true,
-            max_value: 2,
-            ..mode()
-        };
-        assert_eq!(filler_votes(&m, 1, 10), None);
-        let m = BallotMode {
-            min_value_sum: 13,
-            ..mode()
-        };
-        assert_eq!(filler_votes(&m, 1, 10), None);
-        // The cost limit is the weight.
-        let m = BallotMode {
-            cost_from_weight: true,
-            weighted: false,
-            min_value_sum: 2,
-            ..mode()
-        };
-        assert_eq!(filler_votes(&m, 2, 10), Some(vec![0, 0, 0, 2]));
-        assert_eq!(filler_votes(&m, 1, 10), None);
     }
 }
