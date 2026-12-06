@@ -380,11 +380,11 @@ for an interactive one. Nothing in the statement is super-linear. The constant f
 
 ## Tests
 
-`cargo test --release -p tally-poc -- --test-threads=2` (126 tests, about 40 s; CI runs them under both
-profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 68 tests):
+`cargo test --release -p tally-poc -- --test-threads=2` (138 tests, about 45 s; CI runs them under both
+profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 80 tests):
 - Python KATs (`scripts/kat_v2.py`) for the pad blocks, the pads of single entries, `hf`, the v2 `T` and
-  one tally's flagged sum with an exclusion and two zero entries; the limb rules of all four row kinds;
-  the greedy chunking and the exclusion checks.
+  one tally's flagged sum with an exclusion and two zero entries, and the zero crate's `t_d` vectors;
+  the limb rules of all four row kinds; the greedy chunking and the exclusion checks.
 - Honest chunks (first, middle with two pad blocks, the zero chunk) for `L` in 1, 2, 6, and whole
   tallies through the public API, including a tally whose every entry is excluded; each fails for
   another sum, `hf`, freeze digest, eid or warden.
