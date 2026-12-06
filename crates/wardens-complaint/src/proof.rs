@@ -4,7 +4,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use circuit::blind::{RING_MAIN, RingValues, ring_hides};
+use circuit::blind::{RING_MAIN, RingValues, ring_hides_with};
 use circuit::config::{Config, ConfigError, LOG_BLOWUP, ProverConfig, PublicConfig};
 use circuit::stark::{self, StarkError};
 use circuit::tables::keccak::{KeccakTable, fill_keccak};
@@ -247,9 +247,14 @@ impl Statement {
             fill_ring(&self.tables, traces, &rho);
             let cfg = ProverConfig::hedged_with_batch_pow::<COMPLAINT_BATCH_POW_BITS>(mix)?;
             let proof = stark::prove(&cfg, pd, &self.tables, traces, &self.pvs)?;
-            // The transcript up to the LogUp challenges does not depend on FRI parameters, so
-            // `ring_hides` replays it correctly under the complaint profile.
-            if ring_hides(&self.tables, &self.pvs, &proof, &pd.common) {
+            // Replayed under the complaint profile, whose grinding the transcript follows.
+            if ring_hides_with(
+                &public_config(),
+                &self.tables,
+                &self.pvs,
+                &proof,
+                &pd.common,
+            ) {
                 return Ok(proof);
             }
         }
@@ -269,7 +274,7 @@ impl Statement {
             proof,
             &self.pvs,
         )?;
-        if !ring_hides(&self.tables, &self.pvs, proof, common) {
+        if !ring_hides_with(&public_config(), &self.tables, &self.pvs, proof, common) {
             return Err(ComplaintError::BaseFieldChallenge);
         }
         Ok(())

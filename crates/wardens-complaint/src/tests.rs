@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use ballot::keccak_ref::keccak_f1600;
-use circuit::blind::{BLIND_RING, unmasked_terminal};
+use circuit::blind::{BLIND_RING, unmasked_terminal_with};
 use circuit::config::LOG_BLOWUP;
 use circuit::stark::StarkError;
 use p3_air::symbolic::AirLayout;
@@ -471,7 +471,15 @@ fn terminals_are_masked() {
         (0..3)
             .map(|i| {
                 let published = proof.lookup_terminals[i].as_ref().map(|t| t.0);
-                let own = unmasked_terminal(&st.tables, i, &t, &st.pvs, &proof, &pd.common);
+                let own = unmasked_terminal_with(
+                    &public_config(),
+                    &st.tables,
+                    i,
+                    &t,
+                    &st.pvs,
+                    &proof,
+                    &pd.common,
+                );
                 assert!(own.is_some() && published.is_some(), "table {i}");
                 (published, own)
             })
