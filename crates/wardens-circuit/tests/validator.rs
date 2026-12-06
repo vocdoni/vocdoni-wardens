@@ -239,7 +239,7 @@ macro_rules! level_suite {
                     ("voter_id", e.f.voter_id(0)),
                 ] {
                     let mut pkg = b.pkg.clone();
-                    pkg.voter_id = t;
+                    pkg.handle = t;
                     e.assert_unbound(&pkg, &b.proof, what);
                 }
                 // Voter 1's own package carrying voter 0's proof.
@@ -443,20 +443,41 @@ macro_rules! level_suite {
                 let (e, _) = base();
                 let cred = e.f.credential(2, WEIGHT);
                 let mut rng = StdRng::seed_from_u64(12);
-                let (f, sk) = (&e.f, &e.f.secrets[2]);
+                let f = &e.f;
                 let ballot = |sk: &[u8; 32], rng: &mut StdRng| {
-                    build_ballot(&e.c, &f.keys, &f.voters[2], sk, &VOTES, &cred, rng)
+                    build_ballot(&e.c, &f.keys, sk, &VOTES, &cred, rng)
                 };
-                let env = ballot(sk, &mut rng).unwrap();
-                let pkg = parse_package(&e.f.policy.wardens, &env.package).unwrap();
-                assert_ne!(pkg.voter_id, e.f.voter_id(2));
+                let env = ballot(&f.secrets[2], &mut rng).unwrap();
+                let pkg = parse_package(&f.policy.wardens, &env.package).unwrap();
+                assert_ne!(pkg.handle, f.voter_id(2));
                 e.check(&pkg, env.validity_proof.as_deref()).unwrap();
-                // A fresh handle for every package of the voter.
-                let again = ballot(sk, &mut rng).unwrap();
-                let t = parse_package(&e.f.policy.wardens, &again.package).unwrap().voter_id;
-                assert_ne!(t, pkg.voter_id);
+                // Package v4 envelope: the handle opening, no voter key or signature.
+                assert!(env.voter_pk.is_empty() && env.voter_sig.is_empty());
+                let opening = env.opening.clone().unwrap();
+                assert_eq!(opening.voter_id, f.voter_id(2));
+                assert_eq!(opening.handle(&f.policy.wardens.election_id), pkg.handle);
+                // Ballot review M1: two envelopes of one voter share no field but the voter
+                // id inside the (never logged) opening.
+                let again = ballot(&f.secrets[2], &mut rng).unwrap();
+                let other = parse_package(&f.policy.wardens, &again.package).unwrap();
+                let o2 = again.opening.clone().unwrap();
+                assert_eq!(o2.voter_id, opening.voter_id);
+                assert_ne!(o2.rho, opening.rho);
+                assert_ne!(other.handle, pkg.handle);
+                assert_ne!(other.nonce, pkg.nonce);
+                assert_ne!(pkg_digest(&again.package), pkg_digest(&env.package));
+                assert_ne!(again.validity_proof, env.validity_proof);
+                for (a, b) in pkg.e.iter().zip(&other.e) {
+                    assert_ne!(a, b);
+                }
+                for (a, b) in pkg.cts.iter().zip(&other.cts) {
+                    assert_ne!(a.as_bytes(), b.as_bytes());
+                }
+                for (a, b) in pkg.h.iter().zip(&other.h) {
+                    assert_ne!(a, b);
+                }
                 // The enrolment secret of another voter.
-                let res = ballot(&e.f.secrets[3], &mut rng);
+                let res = ballot(&f.secrets[3], &mut rng);
                 assert!(matches!(res, Err(ProveError::Credential(_))), "{res:?}");
             }
 
