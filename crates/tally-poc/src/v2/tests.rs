@@ -172,8 +172,7 @@ impl Fixture {
 fn zero_entry(warden: u8, d: u8, nonce: [u8; 32], key: [u8; 32], shares: &[u64]) -> ZeroEntry {
     let ctx = wardens_crypto::ballot_ctx(&EID, &dealer_handle(&EID, d), &nonce);
     ZeroEntry {
-        dealer: d,
-        nonce,
+        dealer: Some((d, nonce)),
         ballot: make_ballot(warden, key, ctx, shares).public,
     }
 }
@@ -748,7 +747,9 @@ fn zero_dealers_are_checked() {
     twice.zeros[2] = zero_entry(WARDEN, 1, [9; 32], [9; 32], &[1, 2]);
     cases.push(("a dealer twice", twice));
     let mut nonce = theta(3);
-    nonce.zeros[1].nonce[0] ^= 1;
+    if let Some((_, n)) = nonce.zeros[1].dealer.as_mut() {
+        n[0] ^= 1;
+    }
     cases.push(("another nonce", nonce));
     let mut zero = theta(1);
     zero.zeros[0] = zero_entry(WARDEN, 0, [9; 32], [9; 32], &[1, 2]);
@@ -759,6 +760,51 @@ fn zero_dealers_are_checked() {
     let mut over = theta(1);
     over.zeros[0] = zero_entry(WARDEN, 17, [9; 32], [9; 32], &[1, 2]);
     cases.push(("dealer nu + 1", over));
+    for (what, f) in cases {
+        assert!(dealers(f.verify(&proof)), "{what}: verifier");
+        assert!(dealers(prover(&f)), "{what}: prover");
+    }
+}
+
+/// Zero entries without a dealer (the wardens adapter's): the proof does not bind the dealer, so
+/// the same proof verifies, and `θ − 1` entries, more than `ν` or one `ctx` twice are refused.
+#[test]
+fn caller_bound_zero_entries_are_checked() {
+    let mut fx = Fixture::new(49, WARDEN, 2, 5, &[1], 3).with_cap(8);
+    fx.theta = 3;
+    let proof = fx.prove();
+    for z in &mut fx.zeros {
+        z.dealer = None;
+    }
+    fx.verify(&proof).unwrap();
+    let prover = |f: &Fixture| {
+        TallyProver::new(f.params())
+            .prove(&f.public(), &f.secrets())
+            .map(drop)
+    };
+    prover(&fx).unwrap();
+    let dealers = |r: Result<(), TallyError>| {
+        matches!(r, Err(TallyError::RelationV2(RelationError::Dealers)))
+    };
+    let mut twice = fx.clone();
+    twice.zeros[2].ballot.ctx = twice.zeros[0].ballot.ctx;
+    let cases = [
+        (
+            "theta - 1 entries",
+            Fixture {
+                theta: 4,
+                ..fx.clone()
+            },
+        ),
+        (
+            "more than nu",
+            Fixture {
+                nu: 2,
+                ..fx.clone()
+            },
+        ),
+        ("a ctx twice", twice),
+    ];
     for (what, f) in cases {
         assert!(dealers(f.verify(&proof)), "{what}: verifier");
         assert!(dealers(prover(&f)), "{what}: prover");
