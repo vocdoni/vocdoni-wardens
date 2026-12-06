@@ -218,9 +218,24 @@ cannot tell from the public record whether you voted again later, so a ballot yo
 proof of your final vote. It holds if the hub does not help them, you keep your enrolment
 secret and login, and you get a private moment to vote again before the close. It is not
 coercion resistance or receipt-freeness. Design: `docs/specs/2026-12-06-hidden-revotes-design.md`.
-What counts is each voter's last logged ballot outside the exclusion set, by the hub's private
-intake order; the hub proves which entries those are without saying whose they are, and the
-wardens' sums count exactly them.
+What counts is each voter's last logged ballot by the hub's private intake order, unless it is in
+the exclusion set (then that voter counts nothing); the hub proves which entries those are
+without saying whose they are, and the wardens' sums count exactly them.
+
+The claim does not cover (RH5):
+
+- A vote encoding that marks the voter: a rare weight, an unusual value in a field, or the
+  signature lanes of a credential that only some voters have make a ballot recognisable in the
+  tally of a small election; keep fields and weights uniform.
+- A ballot cast in the last epoch: nothing follows it, so a coercer who sees it logged at the
+  end knows no later ballot replaced it. Revote early enough for at least one later epoch.
+- Handing over the enrolment secret or the CSP login: whoever holds `sk_v` can revote for you.
+- Network observers: the epochs hide who submitted among the submissions of one epoch, not that
+  your device talked to the hub; use a relay or mixnet if that matters.
+- The hub: it sees every opening and intake order and knows which ballot of yours counts. It is
+  trusted not to tell (and to order your ballots as received).
+- Theta colluding wardens: they can rebuild every flag `F_k(0) = b_k`, so they learn which
+  entries count (not whose they are without the hub), and of course the per-ballot shares.
 
 - **Identifiers.** A voter keeps a random 32-byte enrolment secret `sk_v` (`EnrolledVoter`),
   never sent anywhere. Its census id is `voter_id = SHAKE256(76 02 08 00 || sk_v)[0..32]`, which
@@ -256,15 +271,26 @@ wardens' sums count exactly them.
   holding its packages (`BatchCommittedResponse.batches`, each with its certificate, log head
   and slot digests), the held and the refused ones. What an observer learns about one epoch is
   its real submissions plus that noise, not whether a given voter submitted.
+- **Noise per epoch.** Each epoch adds a uniform number of dummies in `dummies_min..=dummies_max`
+  (`dummies_max > dummies_min` is required): an observer who knows an epoch had `n` or `n + 1`
+  real submissions tells them apart with advantage at most `1 / (dummies_max - dummies_min + 1)`
+  per epoch, and the queue's `Busy` threshold carries the same noise.
 - **Bounds.** The queue of submissions waiting for their epoch holds at most 16 epochs' intake
-  (`16 x max_epoch_intake` packages, R2), whoever sent them; past it a submission gets `Busy`
-  at once. That bound does not depend on traffic, so it says nothing about who submitted; put a
-  per-connection rate limit in front of the hub (a reverse proxy) so one client cannot fill it.
-  What remains visible is the queue being full, for everyone at once. The census and the dummy
-  list together hold at most 2^20 ids, and an election logs at most 2^16 entries (logged
-  ballots, dummies and held packages counted, R6): an epoch whose drawn dummies no longer fit
-  offers nothing new, and a submission that does not fit is refused (`DuplicatePackage`, the
-  one code of every history refusal).
+  plus `dummies_max` places, and the epoch's drawn dummies take their places in it (R2), so
+  `Busy` comes with the same noise as the batch sizes. The same envelope sent again while it
+  waits is refused at once (`DuplicatePackage`; it says nothing about anyone else). Put a
+  per-connection rate limit in front of the hub (a reverse proxy) so one client cannot fill the
+  queue. What remains visible is the queue being full, for everyone at once. The census and the
+  dummy list together hold at most 2^20 ids.
+- **Capacity (H1).** An election logs at most 2^16 entries (logged ballots, dummies and held
+  packages counted, R6), and the params must make that unreachable: `(ceil((end - start) /
+  epoch_secs) + 64) x (max_epoch_intake + dummies_max) <= 65,536`, the 64 epochs covering the
+  close (the queue flush and the re-admissions). A one-day election of 30 s epochs (2,880
+  epochs) therefore takes at most 22 entries per epoch, for example an intake of 14 with 2..8
+  dummies; a one-hour election of 60 s epochs takes 528. A flood can only fill each epoch's
+  intake; it can never end revoting. Should the cap still be reached, an epoch whose drawn
+  dummies no longer fit offers nothing at all, re-admissions included, and a submission that
+  does not fit is refused (`DuplicatePackage`, the one code of every history refusal).
 - **No per-voter state.** Nothing at admission depends on other packages of the same voter: no
   revote cap, no rejection cap, no per-voter quarantine rule. Checks that depend only on the
   request (format, opening, rolls, proof) are answered at once; every refusal that depends on
@@ -290,7 +316,7 @@ wardens' sums count exactly them.
   handle `t_d = SHAKE256(76 02 0C 00 || eid || d)[0..32]` that shares 0 in every lane with a
   polynomial of degree at most 2(theta - 1), with a zero proof, and signs it (`ZeroPackage`, tag
   `zero-package`). The hub checks the signature and the proof (`ZeroVerifier`) and keeps the
-  first one per dealer; the election is `Ready` only with all nu, and `GET /zero-packages`
+  first one per dealer; the election is `Ready` only with all nu, and `GET /zero-packages/{dealer}`
   serves them. A warden that cannot open one complains at the close as for a ballot, so it
   leaves the zero set with X; the freeze needs at least theta valid ones. A warden refuses a
   freeze, or a zero package list, holding a package in its name it did not deal.
@@ -298,16 +324,22 @@ wardens' sums count exactly them.
   logged entry `k` (log order): public inputs the entries' handles and whether each is in X, the
   sorted census and dummy lists and the flag tags; private inputs every opening with its
   `seq_k`, every `Kf_i` and a fresh seed. It proves `b_k = last_k(voter_id, seq_k) x (1 -
-  dummy_k) x [k not in X]` and publishes, per entry and warden, the masked flag `f~_{k,i} =
-  F_k(i) + pad_i(k)` with `F_k(0) = b_k`, `F_k` of degree below theta and `pad_i(k)` from `Kf_i`
-  (`SHAKE256(76 02 0A i || Kf_i || k/8)`, eight 128-bit chunks reduced mod p), with `n_selected =
-  sum b_k` and the proof (`GET /selection`, up to 256 MiB of proof). With `n_selected <
-  min_selected` it publishes nothing and the election fails (`BelowMinSelected`); no proof by
-  `selection_deadline` (30 min) fails it as `SelectionFailed`. Fewer than theta wardens learn
-  nothing about any `b_k`: their flags are masked by their own pads and a degree-(theta - 1)
-  polynomial.
+  dummy_k)` (RM1: X plays no part; the tally skips the entries in X) and publishes, per entry
+  and warden, the masked flag `f~_{k,i} = F_k(i) + pad_i(k)` with `F_k(0) = b_k`, `F_k` of
+  degree below theta and `pad_i(k)` from `Kf_i` (`SHAKE256(76 02 0A i || Kf_i || k/8)`, eight
+  128-bit chunks reduced mod p), with `n_selected` the sum of `b_k` over the entries outside X,
+  and the proof (`GET /selection`, up to 512 MiB of proof, served as stored). Before storing
+  anything the hub checks the output with its own `SelectionVerifier` over a statement rebuilt
+  from its tables; a prover error or a refused output is retried with backoff, and a prover
+  still running at `selection_deadline` (30 min) is cancelled (it should poll
+  `SelectionWitness::cancel`; its witness is then dropped and zeroized) as the election fails as
+  `SelectionFailed`. With `n_selected < min_selected` it publishes nothing and the election
+  fails (`BelowMinSelected`). A hub restart resumes the selection while time remains. Fewer
+  than theta wardens learn nothing about any `b_k`: their flags are masked by their own pads
+  and a degree-(theta - 1) polynomial.
 - **Secrets at rest (R4).** Openings with their `seq_k`, the dummies' secret material and the
-  flag keys are sealed (BLAKE3 keyed stream plus MAC, each bound to its row) under a
+  flag keys are sealed (XChaCha20-Poly1305 from RustCrypto `chacha20poly1305`, a random nonce
+  per row and the row as associated data) under a
   per-election key in `<data_dir>/secrets/<election_id>.key` (mode 0600, fsynced before
   anything is sealed under it). `hub.db` and its WAL never hold them in the clear.
 - **Deletion.** The transaction that makes an election `Finished` or `Failed` deletes the sealed
@@ -329,7 +361,7 @@ per-connection rate limit in front (R2); never serve, log or back up the opening
 intake sequence or the election keys (`<data_dir>/secrets`), and keep backups of `hub.db` away
 from the key files, since the sealed rows open with them; give voters a moment to vote again
 before the close. Costs at the close: the flags are `8 x entries x nu` bytes (8 MiB at 2^16
-entries and nu = 16), one zero package per warden, the selection proof (up to 256 MiB, from
+entries and nu = 16), one zero package per warden, the selection proof (up to 512 MiB, from
 the injected prover), and 2 theta - 1 proven sums instead of theta. Limits: 2^16 entries per
 election (logged ballots, dummies and held packages), 2^20 ids in the census and dummy list
 together, `16 x max_epoch_intake` submissions waiting.
@@ -498,9 +530,10 @@ acks the freeze but publishes nothing, not even an abstain. Its sum is `S_i = Σ
 outside X weighted by its unmasked flag, plus the valid zero packages, which hide the degree-2
 product from fewer than theta wardens. The prover gets the public inputs `TallyStatement { params,
 index, freeze_digest, entries, zero_entries, flag_tag }`, each entry `(k, ctx, e_i, h_i, f~_{k,i})`
-and each zero entry `(ctx, e_i, h_i)`, and as private inputs the keys `K` of both and `Kf_i`. It
-proves that each `h` starts the stream keyed by its `K`, that `Kf_i` gives `hf_i` and that the
-sums are the formula above. The warden sends a `ProvenPartial`: its sums signed under the tag
+and each zero entry `(d, nonce, ctx, e_i, h_i)`, and as private inputs the keys `K` of both and
+`Kf_i`. It proves that each `h` starts the stream keyed by its `K`, that `Kf_i` gives `hf_i`,
+that the zero entries come from theta..=nu distinct dealers with `ctx = ballot_ctx(eid,
+zero_handle(eid, d), nonce)`, and that the sums are the formula above. The warden sends a `ProvenPartial`: its sums signed under the tag
 `partial-proven`, over the freeze digest and the digest of the proof, together with the proof.
 The hub rebuilds every entry from its own log and stored selection and checks the proof before
 it counts the sum. The flags double the degree, so the tally interpolates from 2 theta − 1 sums
@@ -512,14 +545,18 @@ proof, and it is not a zero share.
 **Verification.** `verify_verified_election` (or `verify_verified_election_data` on fetched
 data) takes `Verifiers { tally, complaints, selection, zero, validator }`. On top of
 `verify_election` it downloads every logged package and recomputes each package digest and each
-`D_b`, checks the census and dummy lists against their roots, every zero package (one per
+`D_b`, checks the census and dummy lists against their roots and that no id is in both (as
+every warden does), every zero package (one per
 dealer, signed, its zero proof), the freeze request as a warden does (at least r valid Ready
 messages, X their union, the zero set, `n_selected >= min_selected`), the selection proof over
 the log it rebuilt, the quorum certificate over that freeze, and one valid complaint for every
 excluded package, which is what "excluded by a valid complaint" needs (the rule that every
-complaint of a Ready is valid stays a warden rule). `fetch_verified_election_data` fetches that
-one proof per excluded package, checks it and drops it, eight at a time in parallel, so no proof
-set is held. It rejects a log in which a package digest or `(handle, nonce)` repeats, allows one
+complaint of a Ready is valid stays a warden rule). `fetch_verified_election_data` authenticates
+the key set, the log and the manifest against the trusted list (and the 2^16 entry cap) before
+it follows them, fetches the zero packages one by one, and fetches that one proof per excluded
+package, checks it and drops it, eight at a time in parallel, so no proof set is held; the
+record of those checks (`CheckedComplaints`) only counts for the same election, manifest,
+exclusion set and verifier. It rejects a log in which a package digest or `(handle, nonce)` repeats, allows one
 partial or abstain per index, checks the proven signature and the tally proof v2 of every
 published partial against entries and flags it builds itself, interpolates from 2 theta − 1 sums
 and bounds each field by `max_value x n_selected`. `verify_election` refuses a verified election
@@ -540,7 +577,7 @@ with the verified tally), `Excluded` (a warden proved it unopenable with a valid
 `NotFound`. `Included` does not say whether the ballot counts: that depends on later ballots of
 the same voter, which is exactly what nobody else may see; the selection proof shows that each
 voter's last included ballot counts. The data comes from `GET /freeze`, `GET /selection`,
-`GET /zero-packages`, `GET /complaints/{index}/{digest}`, `GET /batches/{n}/packages` and
+`GET /zero-packages/{dealer}`, `GET /complaints/{index}/{digest}`, `GET /batches/{n}/packages` and
 `GET /tally-proofs/{index}` besides the usual routes (`fetch_verified_election_data`).
 
 What a verified election still trusts:
@@ -899,7 +936,20 @@ in one transaction that logs its start and end. It needs free disk of about twic
 (the file also ends about twice its size), so back up `warden.db` first. The migration cannot be
 undone: an older warden binary starts on a migrated database but fails every offer and open.
 
-This release adds the admission side of hidden revotes. Wire changes (session protocol version
+This release adds the close side of hidden revotes. Wire changes: the `ZeroDeal` push and its
+`ZeroPackage` answer, `GET /zero-packages/{dealer}` and `GET /selection`; `Freeze`,
+`FreezeRequest` and `FreezeSummary` carry the selection digest, flag-data digest, zero-set
+digest and `n_selected` (the counted-set digest is gone); proven partials sign the freeze digest
+(tally v2); `FailReason::SelectionFailed` and `BelowMinSelected`; hold markers are gone.
+Storage: `hub.db` version 9 (zero packages, selections, the full freeze, secrets sealed with
+XChaCha20-Poly1305; a pre-release version 7 file with plaintext secrets, or version 8 with
+secrets sealed in the earlier format, is refused, start it from a new file) and `warden.db`
+version 7 (`zero_packages`), both migrated at start-up. Hubs need a `SelectionProver`, a
+`SelectionVerifier` and a `ZeroVerifier`, wardens a `ZeroProver`, `ZeroVerifier` and
+`SelectionVerifier`; verified params must meet the capacity rule and `dummies_max >
+dummies_min`. A verified election of params version 1 is failed at load.
+
+The previous release added the admission side of hidden revotes. Wire changes (session protocol version
 3): package v4 (the handle in the identity field; v3 is refused), `BallotEnvelope.opening`,
 `ElectionParams.revotes` (params version 2), `CreateElection.dummies`, `CensusResponse.dummies`,
 `ElectionInfo.flag_keys`, the `FlagKey` push and its `FlagKeyAck`, and a submit response that
@@ -1019,7 +1069,8 @@ Test vectors for other-language verifiers and the future STARK are in
 ### Who is trusted for what
 
 Wardens are assumed honest. They may be offline, slow or restart. There are no contribution
-proofs and no zero-blinding ceremony; those are non-goals of this milestone. A
+proofs; that is a non-goal of this milestone (verified elections have their zero-blinding: the
+zero packages). A
 [verified tally](#verified-tally) removes the trust in the wardens' arithmetic and in their
 exclusions (an exclusion needs a complaint proof) and has every warden check the hub's counted
 set, but a quorum of r wardens is still needed for liveness.
