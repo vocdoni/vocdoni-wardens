@@ -23,7 +23,7 @@ use crate::native::{
     HDR, KIND_CHAIN, KIND_COMMIT, KIND_HANDLE, KIND_PAD, KIND_TAG, P, PADS_PER_BLOCK, permute,
     words,
 };
-use crate::plan::{BLOCK_LIMBS, ChunkPublic, blocks, data_len, has_tags};
+use crate::plan::{BLOCK_LIMBS, ChunkPublic, ENTRY_LIMBS, blocks, data_len, has_tags};
 
 pub const H_RECV: &str = "H-RECV";
 pub const H_CONST: &str = "H-CONST";
@@ -48,7 +48,7 @@ pub const H_FIN: &str = "H-FIN";
 pub const H_BND: &str = "H-BND";
 
 /// Chunk-local buses: pads `(256·k + i, pad)`, round-1 data `(position, limb)`, table totals
-/// `(tag, s_0, s_1)`, sorted boundary rows `(tag, w_0..w_7, ord)`, bytes `(v)`.
+/// `(tag, s_0, s_1)`, sorted boundary rows `(tag, w_0..w_7, seq)`, bytes `(v)`.
 pub const PAD_BUS: &str = "sel_pad";
 pub const DATA_BUS: &str = "sel_data";
 pub const TOT_BUS: &str = "sel_tot";
@@ -69,11 +69,11 @@ const LAST_LIMB: u16 = 0x8000;
 /// Handle block: `eid` limbs 2..18, voter id 18..34, `rho` 34..50.
 pub const VID: usize = 18;
 /// Boundary block: `T` 2..18, index 18..20, `acc` 20..28, `cnt` 28..32, first sorted row's voter
-/// id 32..48 and `ord` 48..50, salt 50..66.
+/// id 32..48 and `seq` 48..50, salt 50..66.
 pub const ACC: usize = 20;
 pub const CNT_LIMB: usize = 28;
 pub const BW: usize = 32;
-pub const BORD: usize = 48;
+pub const BSEQ: usize = 48;
 /// Commit block: previous digest (or salt) 2..18, data 18..66.
 pub const DATA: usize = 18;
 
@@ -82,7 +82,9 @@ pub const IN: usize = 0;
 pub const OUT: usize = IN + IN_LIMBS;
 pub const DUMMY: usize = OUT + OUT_LIMBS;
 pub const BIT: usize = DUMMY + 1;
-pub const IPERM: usize = BIT + 1;
+/// The entry's `seq` as two 16-bit limbs, committed in round 1.
+pub const SEQ: usize = BIT + 1;
+pub const IPERM: usize = SEQ + 2;
 pub const ICEN: usize = IPERM + 2;
 pub const SUM: usize = ICEN + 2;
 pub const CNT: usize = SUM + 2;
@@ -101,9 +103,8 @@ const OV: usize = OM + 1;
 const SAME: usize = OV + 8;
 const CHN: usize = SAME + 1;
 const ENT: usize = CHN + 1;
-const ORD: usize = ENT + 1;
 /// `1 − excluded_k` on entry rows.
-const CNTW: usize = ORD + 1;
+const CNTW: usize = ENT + 1;
 const K256: usize = CNTW + 1;
 const KBASE: usize = K256 + 1;
 const VALID: usize = KBASE + 1;
@@ -322,10 +323,9 @@ impl HashAir {
                 Row::Handle(v) => {
                     let k = (c.e0 + v) as u64;
                     row[ENT] = F::ONE;
-                    row[ORD] = F::from_u32(c.ords[v]);
                     row[CNTW] = F::from_bool(!c.excl[v]);
                     row[K256] = F::from_u64(256 * k);
-                    row[DPOS] = F::from_usize(v);
+                    row[DPOS] = F::from_usize(ENTRY_LIMBS * v);
                     for i in 0..c.nu {
                         row[FT + i] = F::from_u64(c.flags[v * c.nu + i]);
                     }
@@ -457,7 +457,13 @@ impl HashAir {
         }
         if groups::on(H_DATA) {
             let limb = e(local[DUMMY]) + e(local[BIT]) * k(2);
-            b.push_interaction(DATA_BUS, [p(DPOS), limb], Count::bounded(ent.clone(), 1));
+            for (t, limb) in [limb, e(local[SEQ]), e(local[SEQ + 1])]
+                .into_iter()
+                .enumerate()
+            {
+                let fields = [p(DPOS) + k(t as u64), limb];
+                b.push_interaction(DATA_BUS, fields, Count::bounded(ent.clone(), 1));
+            }
         }
         if groups::on(H_COMMIT) {
             for s in 0..BLOCK_LIMBS {
@@ -467,7 +473,8 @@ impl HashAir {
         }
         let vid: Vec<AB::Expr> = (0..8).map(|w| limbs(&local, IN + VID + 2 * w, 2)).collect();
         if groups::on(H_PERM) && groups::on(H_PERM_INV) {
-            let fields = perm_exprs::<AB>(&vid, p(ORD), e(local[DUMMY]), e(local[BIT]));
+            let seq = limbs(&local, SEQ, 2);
+            let fields = perm_exprs::<AB>(&vid, seq, e(local[DUMMY]), e(local[BIT]));
             let inv = [e(local[IPERM]), e(local[IPERM + 1])];
             logup::assert_inverse(b, ent.clone(), inv, &pv, &fields);
         }
@@ -530,7 +537,7 @@ impl HashAir {
             let fields = |tag: u64| -> Vec<AB::Expr> {
                 let mut f = vec![k(tag)];
                 f.extend((0..8).map(|w| limbs(&local, IN + BW + 2 * w, 2)));
-                f.push(limbs(&local, IN + BORD, 2));
+                f.push(limbs(&local, IN + BSEQ, 2));
                 f
             };
             b.push_interaction(BND_BUS, fields(BND_FIRST), Count::bounded(p(FL), 1));
@@ -541,13 +548,13 @@ impl HashAir {
 
 pub fn perm_exprs<AB: AirBuilder>(
     vid: &[AB::Expr],
-    ord: AB::Expr,
+    seq: AB::Expr,
     dummy: AB::Expr,
     bit: AB::Expr,
 ) -> Vec<AB::Expr> {
     let mut f = vec![AB::Expr::from_u64(logup::BUS_PERM)];
     f.extend(vid.iter().cloned());
-    f.extend([ord, dummy, bit]);
+    f.extend([seq, dummy, bit]);
     debug_assert_eq!(f.len(), PERM_FIELDS);
     f
 }
@@ -565,12 +572,12 @@ pub fn census_exprs<AB: AirBuilder>(vid: &[AB::Expr], dummy: AB::Expr) -> Vec<AB
 pub fn entry_contrib(
     ch: &Challenges,
     vid: &[u32; 8],
-    ord: u32,
+    seq: u32,
     dummy: bool,
     bit: bool,
 ) -> Option<(Challenge, Challenge, Challenge)> {
     let (d, b) = (Val::from_bool(dummy), Val::from_bool(bit));
-    let ip = ch.inverse(&perm_fields(vid, ord, d, b))?;
+    let ip = ch.inverse(&perm_fields(vid, seq, d, b))?;
     let ic = ch.inverse(&census_fields(vid, d))?;
     let mut x = Challenge::ZERO;
     if groups::on(H_PERM) {
@@ -588,6 +595,7 @@ pub struct HashValues {
     pub inputs: Vec<Option<[u64; 25]>>,
     pub dummy: Vec<bool>,
     pub bit: Vec<bool>,
+    pub seqs: Vec<u32>,
     /// Coefficients `1..θ` per entry.
     pub coefs: Vec<Vec<u64>>,
     pub tsort: Challenge,
@@ -599,6 +607,7 @@ impl Drop for HashValues {
         self.inputs.zeroize();
         self.dummy.zeroize();
         self.bit.zeroize();
+        self.seqs.zeroize();
         self.coefs.zeroize();
     }
 }
@@ -642,7 +651,10 @@ pub fn fill_hash(air: &HashAir, v: &HashValues, ring: usize) -> RowMajorMatrix<V
                 let hi = row[IN + VID + 2 * w + 1].as_canonical_u64();
                 (lo | hi << 16) as u32
             });
-            if let Some((x, ip, ic)) = entry_contrib(&c.ch, &vid, c.ords[vi], d, bit) {
+            let seq = v.seqs[vi];
+            row[SEQ] = Val::from_u32(seq & 0xFFFF);
+            row[SEQ + 1] = Val::from_u32(seq >> 16);
+            if let Some((x, ip, ic)) = entry_contrib(&c.ch, &vid, seq, d, bit) {
                 row[IPERM..IPERM + 2].copy_from_slice(&coords(ip));
                 row[ICEN..ICEN + 2].copy_from_slice(&coords(ic));
                 s += x;

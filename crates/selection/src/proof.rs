@@ -228,6 +228,8 @@ pub(crate) struct Assignment {
     pub eid: [u8; 32],
     pub vids: Vec<[u8; 32]>,
     pub rhos: Vec<[u8; 32]>,
+    /// The entry side's `seq`, committed with the entry's bits.
+    pub seqs: Vec<u32>,
     pub dummy: Vec<bool>,
     pub bit: Vec<bool>,
     /// `F_k`'s coefficients `1..θ` per entry.
@@ -269,6 +271,7 @@ impl Drop for Assignment {
     fn drop(&mut self) {
         self.vids.zeroize();
         self.rhos.zeroize();
+        self.seqs.zeroize();
         self.dummy.zeroize();
         self.bit.zeroize();
         self.coefs.zeroize();
@@ -279,7 +282,7 @@ impl Drop for Assignment {
         self.c_salts.zeroize();
         for r in &mut self.sorted {
             r.vid.zeroize();
-            r.ord.zeroize();
+            r.seq.zeroize();
             r.dummy.zeroize();
             r.bit.zeroize();
         }
@@ -315,7 +318,7 @@ impl Assignment {
             .iter()
             .map(|&k| SortRow {
                 vid: vids[k],
-                ord: p.ords[k],
+                seq: w.seqs[k],
                 dummy: s.dummy[k],
                 bit: s.b[k],
             })
@@ -323,6 +326,7 @@ impl Assignment {
         Self {
             eid: p.eid,
             rhos: w.openings.iter().map(|o| o.rho).collect(),
+            seqs: w.seqs.clone(),
             mult: multiplicities(&p.table(), &vids, &s.dummy),
             vids,
             dummy: s.dummy.clone(),
@@ -346,10 +350,14 @@ impl Assignment {
         }
     }
 
-    /// The round-1 data limbs of chunk `x`: entries, sorted rows, multiplicities.
-    fn data(&self, x: usize, r: &Range) -> Vec<u16> {
+    /// The round-1 data limbs of chunk `x`: entries (`dummy + 2b`, `seq`), sorted rows,
+    /// multiplicities.
+    pub(crate) fn data(&self, x: usize, r: &Range) -> Vec<u16> {
         let mut d: Vec<u16> = (r.e0..r.e1)
-            .map(|k| u16::from(self.dummy[k]) + 2 * u16::from(self.bit[k]))
+            .flat_map(|k| {
+                let bits = u16::from(self.dummy[k]) + 2 * u16::from(self.bit[k]);
+                [bits, self.seqs[k] as u16, (self.seqs[k] >> 16) as u16]
+            })
             .collect();
         for row in &self.sorted[r.e0..r.e1] {
             d.extend(row.limbs());
@@ -399,7 +407,7 @@ impl Assignment {
     }
 }
 
-/// `76 02 0E 00 || T || y || acc || cnt || first row's voter id || ord || salt`, 132 bytes.
+/// `76 02 0E 00 || T || y || acc || cnt || first row's voter id || seq || salt`, 132 bytes.
 fn chain_input(
     t: &[u8; 32],
     y: usize,
@@ -418,7 +426,7 @@ fn chain_input(
     m[56..64].copy_from_slice(&cnt.to_le_bytes());
     if let Some(f) = first {
         m[64..96].copy_from_slice(&f.vid);
-        m[96..100].copy_from_slice(&f.ord.to_le_bytes());
+        m[96..100].copy_from_slice(&f.seq.to_le_bytes());
     }
     m[100..132].copy_from_slice(salt);
     padded_state(&*m)
@@ -427,7 +435,13 @@ fn chain_input(
 /// The hedge of the prover's randomness: its secrets and the statement.
 fn hedge_mix(p: &SelectionPublic, w: &SelectionWitness) -> Zeroizing<[u8; 32]> {
     let digest = p.digest();
-    let mut parts: Vec<&[u8]> = vec![&digest, &w.coef_seed];
+    let seqs = Zeroizing::new(
+        w.seqs
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+    let mut parts: Vec<&[u8]> = vec![&digest, &w.coef_seed, &seqs];
     parts.extend(w.flag_keys.iter().map(|k| &k[..]));
     parts.extend(
         w.openings
@@ -570,7 +584,7 @@ impl<'a> Prover<'a> {
         let (acc_in, cnt_in) = (self.acc, self.cnt);
         self.acc += tsort + tcen;
         for k in r.e0..r.e1 {
-            let (v, _, _) = entry_contrib(&ch, &words(&a.vids[k]), p.ords[k], a.dummy[k], a.bit[k])
+            let (v, _, _) = entry_contrib(&ch, &words(&a.vids[k]), a.seqs[k], a.dummy[k], a.bit[k])
                 .ok_or(SelectionError::Denominator)?;
             self.acc += v;
             self.cnt += u64::from(a.bit[k] && !self.excl[k]);
@@ -638,6 +652,7 @@ impl<'a> Prover<'a> {
             inputs,
             dummy: a.dummy[r.e0..r.e1].to_vec(),
             bit: a.bit[r.e0..r.e1].to_vec(),
+            seqs: a.seqs[r.e0..r.e1].to_vec(),
             coefs: a.coefs[r.e0..r.e1].to_vec(),
             tsort,
             tcen,

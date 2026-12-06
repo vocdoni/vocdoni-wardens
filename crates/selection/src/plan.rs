@@ -14,12 +14,14 @@ pub const MAX_PERMS: usize = (1 << CHUNK_LOG_HEIGHT) / NUM_ROUNDS;
 pub const CENSUS_CAP: usize = 2048;
 /// Data limbs a commit block absorbs: 96 bytes.
 pub const BLOCK_LIMBS: usize = 48;
-/// Committed limbs of a sorted row: 16 of the voter id, 2 of `ord`, `dummy + 2b`.
+/// Committed limbs of an entry: `dummy + 2b`, then 2 of `seq`.
+pub const ENTRY_LIMBS: usize = 3;
+/// Committed limbs of a sorted row: 16 of the voter id, 2 of `seq`, `dummy + 2b`.
 pub const SORT_LIMBS: usize = 19;
 
-/// The round-1 data of a chunk: one limb per entry, 19 per sorted row, 2 per table row.
+/// The round-1 data of a chunk: 3 limbs per entry, 19 per sorted row, 2 per table row.
 pub const fn data_len(n: usize, nc: usize) -> usize {
-    (1 + SORT_LIMBS) * n + 2 * nc
+    (ENTRY_LIMBS + SORT_LIMBS) * n + 2 * nc
 }
 
 pub const fn blocks(n: usize, nc: usize) -> usize {
@@ -52,7 +54,7 @@ pub struct Caps {
 
 impl Caps {
     /// The protocol's capacities: the most entries (a multiple of 8) whose full chunk fits
-    /// `MAX_PERMS`; 168 at `ν = 16`, 288 at `ν = 5`.
+    /// `MAX_PERMS`; 160 at `ν = 16`, 280 at `ν = 5`.
     pub const fn protocol(nu: usize) -> Self {
         let mut c = PADS_PER_BLOCK;
         while perms(c + PADS_PER_BLOCK, CENSUS_CAP, nu, true, true) <= MAX_PERMS {
@@ -115,7 +117,6 @@ pub struct ChunkPublic {
     pub e0: usize,
     pub eid: [u8; 32],
     pub handles: Vec<[u8; 32]>,
-    pub ords: Vec<u32>,
     pub excl: Vec<bool>,
     /// `f~_{k,i}` of the chunk's entries at `v·ν + i − 1`.
     pub flags: Vec<u64>,
@@ -159,7 +160,6 @@ impl ChunkPublic {
             e0: r.e0,
             eid: p.eid,
             handles: p.handles[r.e0..r.e1].to_vec(),
-            ords: p.ords[r.e0..r.e1].to_vec(),
             excl: excl[r.e0..r.e1].to_vec(),
             flags: p.flags[r.e0 * nu..r.e1 * nu].to_vec(),
             tags: p.flag_tags.clone(),
@@ -211,7 +211,6 @@ impl ChunkPublic {
     pub fn well_formed(&self) -> bool {
         (self.n() == 0 || self.e0.is_multiple_of(PADS_PER_BLOCK))
             && self.flags.len() == self.n() * self.nu
-            && self.ords.len() == self.n()
             && self.excl.len() == self.n()
             && self.tags.len() == self.nu
             && self.c_in.is_some() == self.has_in()
@@ -232,8 +231,8 @@ mod tests {
             assert!(perms(c.entries, CENSUS_CAP, nu, true, true) <= MAX_PERMS);
             assert!(perms(c.entries + 8, CENSUS_CAP, nu, true, true) > MAX_PERMS);
         }
-        assert_eq!(Caps::protocol(16).entries, 168);
-        assert_eq!(Caps::protocol(5).entries, 288);
+        assert_eq!(Caps::protocol(16).entries, 160);
+        assert_eq!(Caps::protocol(5).entries, 280);
     }
 
     #[test]

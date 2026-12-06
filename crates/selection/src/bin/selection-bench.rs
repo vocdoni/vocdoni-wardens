@@ -108,6 +108,7 @@ fn log(
     rng.fill_bytes(&mut seed);
     let w = SelectionWitness {
         openings,
+        seqs: (0..n as u32).map(|k| 2 * k + 1).collect(),
         flag_keys: keys.clone(),
         coef_seed: seed,
     };
@@ -116,7 +117,6 @@ fn log(
         handles: (w.openings.iter())
             .map(|o| handle(&eid, &o.voter_id, &o.rho))
             .collect(),
-        ords: (0..n as u32).map(|k| 2 * k + 1).collect(),
         excluded: (0..n as u32).filter(|k| k % 100 == 50).collect(),
         census: cen,
         dummies: dum,
@@ -129,7 +129,7 @@ fn log(
         min_selected: 0,
     };
     let vids: Vec<[u8; 32]> = w.openings.iter().map(|o| o.voter_id).collect();
-    let s = select(&p, &vids).expect("an enrolled log");
+    let s = select(&p, &vids, &w.seqs).expect("an enrolled log");
     p.flags = masked_flags(p.nu(), p.theta(), &keys, &w.coef_seed, &s.b);
     (p, w)
 }

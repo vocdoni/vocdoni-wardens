@@ -6,7 +6,8 @@ flags share exactly the right selection bits: the last entry of each real voter 
 earlier entry and every dummy entry does not. It reveals the number of counted entries
 `n_selected` and nothing about which entries they are. It implements the "Selection proof" section
 of `docs/specs/2026-12-06-hidden-revotes-design.md` (wardens repo) with the rulings after its audit
-(RC2, RH1, RH2, RH3, RM1).
+(RC2, RH2, RH3, RM1); the admission-side review replaced RH1's public first-offer position with
+the hub's private intake number `seq_k`.
 
 The stack is `crates/circuit`'s, as for `tally-poc` and `complaint`: Plonky3 0.8.0 batch STARK with
 LogUp over Goldilocks (vendored, no Poseidon), hiding FRI with salted BLAKE3 Merkle trees, the stock
@@ -25,18 +26,22 @@ changed.
   the logged ballot entries) uses block `j = k div 8`, chunk `c = k mod 8`: `pad_i(k)` is bytes
   `[16c, 16c+16)` as a u128 LE reduced mod p. One permutation gives eight pads.
 
-**Public input** (`SelectionPublic`): `eid`; the handles `t_k` in log order; the first-offer
-positions `ord_k` (distinct, RH1); the exclusion list (ascending entry indices); the census and the
-dummy list (each strictly ascending, disjoint); `ν ≤ 16`, `θ ≤ ν`; the tags `hf_1..hf_ν`; the flags
-`f~_{k,i}` (canonical); `min_selected`. The verifier refuses anything else.
+**Public input** (`SelectionPublic`): `eid`; the handles `t_k` in log order; the exclusion list
+(ascending entry indices); the census and the dummy list (each strictly ascending, disjoint);
+`ν ≤ 16`, `θ ≤ ν`; the tags `hf_1..hf_ν`; the flags `f~_{k,i}` (canonical); `min_selected`. The
+verifier refuses anything else.
 
-**Witness** (`SelectionWitness`): every opening `(voter_id_k, rho_k)`, the flag keys `Kf_i`, and the
-seed the flag polynomials' coefficients come from (RM1).
+**Witness** (`SelectionWitness`): every opening `(voter_id_k, rho_k)`, every intake number `seq_k`
+(a u32, distinct among one voter's entries), the flag keys `Kf_i`, and the seed the flag
+polynomials' coefficients come from (RM1). The relative order of one voter's entries is the hub's
+private intake order, which the proof does not check against anything public: a hub that
+misorders a voter's entries can only make an earlier one count, which is no more power than
+dropping the later revote, which it can always do.
 
 **Relation.**
 1. `t_k = handle(eid, voter_id_k, rho_k)` for every entry.
 2. `voter_id_k` is in the census (`dummy_k = 0`) or the dummy list (`dummy_k = 1`).
-3. The entries sorted by `(voter_id, ord)` (the voter id as its eight LE u32 words, word 0 first:
+3. The entries sorted by `(voter_id, seq)` (the voter id as its eight LE u32 words, word 0 first:
    a canonical total order, compared limb by limb, never compressed) are strictly increasing.
 4. `last_k = 1` iff the next sorted entry has another voter id or there is none, over the whole
    log; `b_k = last_k·(1 − dummy_k)`. Exclusions do not enter `b_k` (RM1): an excluded last entry
@@ -69,7 +74,7 @@ sequence of chunk proofs with one global permutation and one global lookup acros
 rounds.
 
 **Ranges.** With capacities `c_e` (`Caps::protocol(ν)`: the most entries, a multiple of 8, whose
-full chunk fits `2^14` T_keccak rows; 288 at `ν = 5`, 168 at `ν = 16`) and `c_t = 2048` table rows,
+full chunk fits `2^14` T_keccak rows; 280 at `ν = 5`, 160 at `ν = 16`) and `c_t = 2048` table rows,
 `m = max(⌈N/c_e⌉, ⌈(|census| + |dummies|)/c_t⌉, 1)`. Chunk `x` holds log entries and sorted
 positions `[x·c_e, (x+1)·c_e) ∩ [0, N)` and table rows `[x·c_t, (x+1)·c_t)`. All of it is derived
 by the verifier.
@@ -77,8 +82,8 @@ by the verifier.
 **Round 1.** For each chunk the hub commits its private data, salted:
 `D_x` is the last digest of a chain of blocks `SHAKE256(76 02 0F 00 || prev || 96 data bytes)`,
 `prev` being a fresh 256-bit salt for the first block and the previous digest after. The data are
-16-bit limbs: `dummy + 2b` per entry, the 19 limbs of each sorted row (voter id, `ord`,
-`dummy + 2b`), and each table row's multiplicity `m` (two limbs).
+16-bit limbs: `dummy + 2b` and the two of `seq` per entry, the 19 limbs of each sorted row (voter
+id, `seq`, `dummy + 2b`), and each table row's multiplicity `m` (two limbs).
 
 **Challenges.** `T = H("selection-challenge", statement digest || version || c_e || c_t || m ||
 D_0 || … || D_{m−1})` (BLAKE3, `wardens_crypto::h`; the capacities and `m` as u32 LE), and
@@ -87,7 +92,7 @@ adds `count/(γ − Σ_i α^i f_i)`:
 
 | Global bus | Fields `f_0..` | Sent by | Received by |
 |---|---|---|---|
-| perm (1) | `1, w_0..w_7, ord, dummy, b` | each entry (count 1) | each sorted row (count 1) |
+| perm (1) | `1, w_0..w_7, seq, dummy, b` | each entry (count 1) | each sorted row (count 1) |
 | census (2) | `2, w_0..w_7, dummy` | each entry (count 1) | each table row (count `m`) |
 
 **Tags.** Chunk 0 and every chunk with entries open each `hf_i` (a chunk's pad blocks absorb the
@@ -97,10 +102,10 @@ key its tag row opened), so even an empty log proves the tags
 **Round 2.** The chunks are proven in order. Chunk `x` computes its partial sum in-circuit, with
 the inverses checked in `F_{p²}`, and the running sum `acc` and the running count `cnt` travel
 between chunks in salted boundary commitments
-`C_x = SHAKE256(76 02 0E 00 || T || x u32 || acc || cnt || w || ord || salt)[0..32]` (132 bytes;
-`acc` as two u64, `cnt` as u64, `(w, ord)` the first sorted row of chunk `x`). Chunk `x` opens `C_x`
+`C_x = SHAKE256(76 02 0E 00 || T || x u32 || acc || cnt || w || seq || salt)[0..32]` (132 bytes;
+`acc` as two u64, `cnt` as u64, `(w, seq)` the first sorted row of chunk `x`). Chunk `x` opens `C_x`
 (unless `x = 0`, which starts from 0) and `C_{x+1}` (unless last); the last chunk proves
-`acc = 0` and `cnt = n_selected`. The `(w, ord)` field lets chunk `x` compare its last sorted row
+`acc = 0` and `cnt = n_selected`. The `(w, seq)` field lets chunk `x` compare its last sorted row
 with chunk `x + 1`'s first.
 
 **Wire.** `SELECTION_PROOF_VERSION || postcard({ n_selected, [(D_x, C_{x+1} unless last, chunk
@@ -120,7 +125,7 @@ Five tables per chunk, in blind-ring order. Heights are powers of two, at least 
 
 | Table | Rows (full chunk, ν = 5 / 16) | Main / preprocessed columns (+ ring) | Job |
 |---|---|---|---|
-| T_hash | one per permutation (1024) | `180 + θ` / `220 + ν` | Boundary in, handles (with the entry logic), tags, pads, commit blocks, boundary out on the last row |
+| T_hash | one per permutation (1024) | `182 + θ` / `219 + ν` | Boundary in, handles (with the entry logic), tags, pads, commit blocks, boundary out on the last row |
 | T_sort | `n + 1` (512 / 256) | 37 / 7 | Sorted rows, then the next chunk's first row |
 | T_census | table rows (2048) | 6 / 12 | Census rows (flag 0), dummy rows (flag 1), multiplicities |
 | T_range | 256 | 1 / 1 | Bytes for T_sort's differences |
@@ -150,9 +155,9 @@ the inverse counted in its running sum.
 | `H-PADS` | pad row `(i, j)` sends `(256·(8j + c) + i, Σ_q out[8c+q]·(2^{16q} mod p))` on `sel_pad`, count `valid_c` |
 | `H-FLAG` | entry row receives `(256k + i, f~_{k,i} − b − Σ_{c≥1} a_c·i^c)` on `sel_pad`, `i = 1..ν` |
 | `H-BOOL` | `ent·dummy·(1 − dummy)`, `ent·b·(1 − b)` |
-| `H-DATA` | entry row sends `(v, dummy + 2b)` on `sel_data` |
+| `H-DATA` | entry row `v` sends `(3v, dummy + 2b)`, `(3v + 1, seq_lo)`, `(3v + 2, seq_hi)` on `sel_data` |
 | `H-COMMIT` | commit row `b` receives `(48b + s, in[18+s])` on `sel_data` for its data slots |
-| `H-PERM` | `ent·(ip·(γ − fp(1, w(in[18..34]), ord_k, dummy, b)) − 1) = 0` in `F_{p²}` |
+| `H-PERM` | `ent·(ip·(γ − fp(1, w(in[18..34]), word(seq), dummy, b)) − 1) = 0` in `F_{p²}` |
 | `H-CEN` | `ent·(ic·(γ − fp(2, w, dummy)) − 1) = 0` |
 | `H-SUM` | first row `s = cin·limbs(in, 20 + 4q, 4) + ent·(ip + ic)`; transition `next.s = s + ent'·(next.ip + next.ic)` |
 | `H-CNT` | first row `cnt = cin·limbs(in, 28, 4) + cntw·b`; transition `next.cnt = cnt + cntw'·next.b`, `cntw = 1 − excluded_k` |
@@ -160,16 +165,16 @@ the inverse counted in its running sum.
 | `H-COUT` | `cout·(limbs(in, 20 + 4q, 4) − s − t_sort − t_census)`, `cout·(limbs(in, 28, 4) − cnt)` |
 | `H-FIN` | `fin·(s + t_sort + t_census) = 0`, `fin·(cnt − n_selected)` |
 | `H-BND` | boundary-in sends `(1, w(in[32..48]), word(in, 48))` (count `fl`), boundary-out `(2, …)` (count `lk`) on `sel_bnd` |
-| `S-DATA` | active row `r` sends its 19 limbs at `n + 19r + t` |
+| `S-DATA` | active row `r` sends its 19 limbs at `3n + 19r + t` |
 | `S-BOOL` | `dummy·(1 − dummy)` |
-| `S-ORD` | `e_j` boolean, `pair·(Σ e_j − 1)`, `(1 − pair)·e_j`; transition `(Σ_{j>i} e_j)·(next.x_i − x_i)` and `Σ_j e_j·(next.x_j − x_j) − pair = Σ_t d_t·2^{8t}`, with `x_0..x_7` the words, `x_8 = ord` |
+| `S-ORD` | `e_j` boolean, `pair·(Σ e_j − 1)`, `(1 − pair)·e_j`; transition `(Σ_{j>i} e_j)·(next.x_i − x_i)` and `Σ_j e_j·(next.x_j − x_j) − pair = Σ_t d_t·2^{8t}`, with `x_0..x_7` the words, `x_8 = seq` |
 | `S-RANGE` | sends `d_0..d_3` on `sel_byte`, count `pair` |
 | `S-B` | `act·(b − (1 − e_8)·(1 − dummy))` |
-| `S-PERM` | `act·(ip·(γ − fp(1, w, ord, dummy, b)) − 1) = 0` |
+| `S-PERM` | `act·(ip·(γ − fp(1, w, seq, dummy, b)) − 1) = 0` |
 | `S-SUM` | first row `s = −act·ip`; transition `next.s = s − act'·next.ip` |
 | `S-TOT` | last row sends `(1, s)` |
-| `S-BND` | row 0 receives `(1, w, ord)` (count `fl`), row `n` receives `(2, w, ord)` (count `lk`) |
-| `C-DATA` | active row `r` sends `m`'s limbs at `20n + 2r + t` |
+| `S-BND` | row 0 receives `(1, w, seq)` (count `fl`), row `n` receives `(2, w, seq)` (count `lk`) |
+| `C-DATA` | active row `r` sends `m`'s limbs at `22n + 2r + t` |
 | `C-PAD` | `(1 − act)·m = 0` |
 | `C-CEN` | `act·(ip·(γ − fp(2, id, flag)) − 1) = 0` |
 | `C-SUM` | first row `s = −m·ip`; transition `next.s = s − next.m·next.ip` |
@@ -182,8 +187,9 @@ when the chunk's last sorted row has a successor. Constraint degree is at most 3
 
 Soundness notes:
 - Everything a global fingerprint reads is fixed before `α, γ`: an entry's voter id by its public
-  handle, `ord_k` and the table by the public input, an entry's `(dummy, b)`, every sorted tuple and
-  every multiplicity by `D_x`, which `T` hashes. `H-BOOL`, `S-BOOL` and `S-B` make each
+  handle, the table by the public input, an entry's `(dummy, b, seq)`, every sorted tuple and every
+  multiplicity by `D_x`, which `T` hashes. An entry's `seq` limbs are 16-bit because they equal
+  committed limbs (`H-DATA`), which T_keccak decomposes. `H-BOOL`, `S-BOOL` and `S-B` make each
   `dummy + 2b` limb decompose one way; without them a prover could pick the bits after `α, γ`.
 - The global LogUp over `F_{p²}`: at the caps (3·2^16 + 2^20 messages of width 12) its
   Schwartz-Zippel term is about 104 bits (§Soundness).
@@ -191,9 +197,9 @@ Soundness notes:
   could cancel any imbalance (`neg_and_kill_census_padding_row`). Likewise `H-COUT`
   (`neg_and_kill_boundary_sum_shifted`).
 - The order is strict: `next − cur − 1` is a sum of four range-checked bytes, so it is in
-  `[0, 2^32)`, and the words and `ord` are below `2^32 < p`. With `ord` distinct (checked by the
-  verifier) the sorted list is unique, so `last` is too, and the perm tuple names its entry without
-  `k`.
+  `[0, 2^32)`, and the words and `seq` are below `2^32 < p`. So `seq` is distinct among a voter's
+  entries, the sorted list is the entries' unique order, `last` is unique, and each perm tuple names
+  its entry without `k` (`neg_and_kill_equal_seq_for_one_voter`).
 - The boundary commitments are binding (SHAKE256) and absorb `T` and their index, so a chunk proof
   cannot be spliced from another statement or position (`neg_chunk_spliced_from_another_statement`,
   `neg_chunks_reordered_dropped_or_relabelled`). `acc` and `cnt` are opened as u64 limbs without a
@@ -221,7 +227,7 @@ to about 91, so every chunk runs under `SELECTION_PROFILE`, which lifts each ter
 
 Every chunk shape (middle, first, last, single and census-only, for every `1 ≤ θ ≤ ν ≤ 16`) then
 has at least 110.0 bits with its terms summed (`full_chunks_keep_100_bits`, above the 109 that
-`100 + log2(512)` asks), and a whole proof at the caps at least 101.1 bits for every `ν`
+`100 + log2(512)` asks), and a whole proof at the caps at least 101.0 bits for every `ν`
 (`composed_bound_at_the_caps`), the global LogUp at 104.2. The grinding adds about 2^18 (P16) or
 2^15 (P8) hashes per chunk to the prover; at P16 the two extra queries should grow each chunk proof
 by under a tenth (not re-measured).
@@ -237,9 +243,10 @@ by under a tenth (not re-measured).
   same statement and witness rests on the OS RNG: if it repeats, so do those two proofs, which then
   are identical (linkable as the same run, revealing nothing more).
 - What a proof shows besides the statement: the chunk count and per-chunk sizes (derived from `N`
-  and the lists), `D_x` and `C_x` (salted with 256 bits), and `n_selected`. Per-chunk sums and counts
-  stay inside the `C_x`; which voter ids land in which chunk's sorted slice is committed, not shown.
-  With a working OS RNG, two proofs of one statement differ in every chunk (`two_proofs_differ`).
+  and the lists), `D_x` and `C_x` (salted with 256 bits), and `n_selected`. Per-chunk sums and
+  counts stay inside the `C_x`, and the intake numbers inside `D_x`; which voter ids land in which
+  chunk's sorted slice is committed, not shown. With a working OS RNG, two proofs of one statement
+  differ in every chunk (`two_proofs_differ`).
 
 ## Measurements
 
@@ -282,7 +289,8 @@ What the numbers say:
   and about 23 s (P16) or 14 s (P8) on one thread for a full chunk. A full chunk fills its `2^14`
   T_keccak rows (681 of 682 permutations), so memory stays at one chunk's: 12.5 GB at P16, 6.5 GB at
   P8, whatever `N`.
-- `ν` sets the chunk count through the capacity: 288 entries a chunk at `ν = 5`, 168 at `ν = 16`.
+- `ν` sets the chunk count through the capacity: 288 entries a chunk at `ν = 5`, 168 at `ν = 16`
+  when measured; with `seq` committed per entry it is now 280 and 160.
 - Proof size: 0.87 MB a chunk at P16, 1.25 MB at P8. Verification: about 37 ms a chunk at 32
   threads, mostly the rebuild of the preprocessed commitment.
 - At the hard cap (`N = 2^16`), extrapolating at P16 and 32 threads: `ν = 5` takes 228 chunks, about
@@ -292,10 +300,10 @@ What the numbers say:
 
 ## Tests
 
-`cargo test --release -p selection -- --test-threads=2` (68 tests, about 75 s at P16):
+`cargo test --release -p selection -- --test-threads=2` (71 tests, about 80 s at P16):
 - Native reference: Python `hashlib.shake_256` vectors for handles, tags and pad blocks
   (`scripts/kat.py`), one permutation per format, the selection rule (revotes, a dummy, an excluded
-  last entry, `ord` deciding over `k`), the public checks.
+  last entry, `seq` deciding over `k`, a voter's repeated `seq` refused), the public checks.
 - Honest proofs: revotes, dummies and an exclusion over two chunks; an excluded last entry whose
   voter's earlier entry stays unselected; a single voter; a single entry; all dummies; the empty log
   (with and without lists), whose chunk 0 still opens the tags; census-only chunks (five chunks); a
@@ -316,12 +324,13 @@ What the numbers say:
   handles under another eid (`H-CONST`); wrong flag share and wrong degree (`H-FLAG`, `H-PADS`);
   dummy selected, two selected per voter, an excluded last entry resurrecting an earlier one
   (`S-B`); a dummy claimed real and a voter not enrolled (`H-CEN`, `C-CEN`); the latter cancelled by
-  a census padding row (`C-PAD`) or by a shifted boundary sum (`H-COUT`); an earlier entry put last,
-  an unsorted pair, two selected through a false difference (`S-RANGE`); a false "same voter"
-  (`S-ORD`); wrong `n_selected` and an excluded entry counted (`H-FIN`); a sorted tuple modified and
-  an entry bit that differs from its sorted row's (`H-PERM`, `S-PERM`); committed data that differ
-  from the data used (`H-DATA`, `H-COMMIT`, `S-DATA`, `C-DATA`); a broken commit chain (`H-CHAIN`);
-  a forged boundary row (`H-BND`, `S-BND`). A duplicated tuple is rejected.
+  a census padding row (`C-PAD`) or by a shifted boundary sum (`H-COUT`); an earlier-`seq` entry
+  put last, a voter's two entries with one `seq`, an unsorted pair, two selected through a false
+  difference (`S-RANGE`); a false "same voter" (`S-ORD`); wrong `n_selected` and an excluded entry
+  counted (`H-FIN`); a sorted tuple modified, an entry `seq` and an entry bit that differ from the
+  sorted row's (`H-PERM`, `S-PERM`); committed data that differ from the data used, a sorted bit or
+  an entry `seq` (`H-DATA`, `H-COMMIT`, `S-DATA`, `C-DATA`); a broken commit chain (`H-CHAIN`); a
+  forged boundary row (`H-BND`, `S-BND`). A duplicated tuple is rejected.
 - Negative tests that edit trace cells after the honest fill (`Assignment::edit`), each with a kill
   test: an entry's two inverses moved against each other (`H-PERM-INV`, `H-CEN-INV`), an unused
   table row's inverse (`C-CEN-INV`), two sorted inverses moved against each other (`S-PERM-INV`);
@@ -332,7 +341,8 @@ What the numbers say:
   `dummy = 2, b = 0` against its committed limb 2 (`H-BOOL`, with `H-COUT` off, since the
   permutation would catch it too). A capacity output limb no other constraint reads is caught by
   the keccak bus (`H-RECV`; T_keccak always sends, so no kill test).
-- The prover refuses a wrong opening, a wrong key, a wrong seed and an unenrolled voter natively.
+- The prover refuses a wrong opening, a wrong key, a wrong seed, an unenrolled voter and a voter's
+  repeated `seq` natively.
 
 ## Running it
 

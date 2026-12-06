@@ -170,14 +170,14 @@ pub enum RelationError {
     Shape,
     #[error("a flag is not a canonical field element")]
     Encoding,
-    #[error(
-        "ords repeat, exclusions not ascending in range, or census and dummy lists not sorted and disjoint"
-    )]
+    #[error("exclusions not ascending in range, or census and dummy lists not sorted and disjoint")]
     Lists,
     #[error("entry {0}: the opening does not hash to the handle")]
     Opening(usize),
     #[error("entry {0}: the voter id is in neither the census nor the dummy list")]
     NotEnrolled(usize),
+    #[error("entry {0}: another entry of its voter has the same intake sequence number")]
+    Seq(usize),
     #[error("warden {0}: the flag key does not match its tag")]
     Tag(usize),
     #[error("entry {0}: a published flag is not F_k(i) + pad_i(k)")]
@@ -192,8 +192,6 @@ pub struct SelectionPublic {
     pub eid: [u8; 32],
     /// `t_k` for `k = 0..N`, in log order.
     pub handles: Vec<[u8; 32]>,
-    /// `ord_k`, the first-offer position of entry `k` (spec ruling RH1); distinct.
-    pub ords: Vec<u32>,
     /// The exclusion set `X`, ascending entry indices.
     pub excluded: Vec<u32>,
     /// Real voter ids, strictly ascending.
@@ -244,7 +242,6 @@ impl SelectionPublic {
             && (1..=self.nu()).contains(&self.theta())
             && self.flag_tags.len() == self.nu()
             && n <= MAX_ENTRIES
-            && self.ords.len() == n
             && Some(self.flags.len()) == n.checked_mul(self.nu())
             && self.census.len() + self.dummies.len() <= MAX_CENSUS;
         if !shape {
@@ -253,11 +250,8 @@ impl SelectionPublic {
         if self.flags.iter().any(|&f| f >= P) {
             return Err(RelationError::Encoding);
         }
-        let mut ords = self.ords.clone();
-        ords.sort_unstable();
         let ascending = |v: &[[u8; 32]]| v.windows(2).all(|w| w[0] < w[1]);
-        let lists = ords.windows(2).all(|w| w[0] < w[1])
-            && self.excluded.windows(2).all(|w| w[0] < w[1])
+        let lists = self.excluded.windows(2).all(|w| w[0] < w[1])
             && self.excluded.last().is_none_or(|&k| (k as usize) < n)
             && ascending(&self.census)
             && ascending(&self.dummies)
@@ -276,11 +270,10 @@ impl SelectionPublic {
         );
         let shape = [self.nu, self.theta];
         let mut parts: Vec<&[u8]> = vec![&self.eid, &n, &shape, &nc, &nd, &nx];
-        let ords: Vec<u8> = self.ords.iter().flat_map(|o| o.to_le_bytes()).collect();
         let excl: Vec<u8> = self.excluded.iter().flat_map(|o| o.to_le_bytes()).collect();
         let flags: Vec<u8> = self.flags.iter().flat_map(|f| f.to_le_bytes()).collect();
         parts.extend(self.handles.iter().map(|h| &h[..]));
-        parts.extend([&ords[..], &excl[..]]);
+        parts.push(&excl);
         parts.extend(self.census.iter().chain(&self.dummies).map(|v| &v[..]));
         parts.extend(self.flag_tags.iter().map(|t| &t[..]));
         parts.push(&flags);
@@ -307,10 +300,13 @@ pub struct Opening {
     pub rho: [u8; 32],
 }
 
-/// The hub's secrets: every opening in log order, the flag keys `Kf_i` and the coefficient seed.
+/// The hub's secrets: every opening and intake sequence number in log order, the flag keys `Kf_i`
+/// and the coefficient seed.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SelectionWitness {
     pub openings: Vec<Opening>,
+    /// `seq_k`, the hub's private intake order of entry `k`; distinct among a voter's entries.
+    pub seqs: Vec<u32>,
     pub flag_keys: Vec<[u8; 32]>,
     pub coef_seed: [u8; 32],
 }
@@ -322,21 +318,26 @@ pub struct Selection {
     pub last: Vec<bool>,
     /// `b_k = last_k · (1 − dummy_k)`, over the whole log (spec ruling RM1).
     pub b: Vec<bool>,
-    /// Entry indices in sorted order, by `(voter_id words, ord)`.
+    /// Entry indices in sorted order, by `(voter_id words, seq)`.
     pub order: Vec<usize>,
     /// `Σ b_k` over the entries not excluded.
     pub n_selected: u64,
 }
 
-/// The sort key: the voter id's LE u32 words, word 0 first, then `ord`.
-pub fn sort_key(voter_id: &[u8; 32], ord: u32) -> ([u32; 8], u32) {
-    (words(voter_id), ord)
+/// The sort key: the voter id's LE u32 words, word 0 first, then `seq`.
+pub fn sort_key(voter_id: &[u8; 32], seq: u32) -> ([u32; 8], u32) {
+    (words(voter_id), seq)
 }
 
-/// The selection rule for voter ids `vids` (one per entry); `p.check()` first.
-pub fn select(p: &SelectionPublic, vids: &[[u8; 32]]) -> Result<Selection, RelationError> {
+/// The selection rule for voter ids `vids` and intake numbers `seqs` (one each per entry);
+/// `p.check()` first.
+pub fn select(
+    p: &SelectionPublic,
+    vids: &[[u8; 32]],
+    seqs: &[u32],
+) -> Result<Selection, RelationError> {
     let n = p.n();
-    if vids.len() != n {
+    if vids.len() != n || seqs.len() != n {
         return Err(RelationError::Shape);
     }
     let mut dummy = Vec::with_capacity(n);
@@ -348,7 +349,11 @@ pub fn select(p: &SelectionPublic, vids: &[[u8; 32]]) -> Result<Selection, Relat
         }
     }
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&k| sort_key(&vids[k], p.ords[k]));
+    order.sort_by_key(|&k| sort_key(&vids[k], seqs[k]));
+    let key = |k: usize| sort_key(&vids[k], seqs[k]);
+    if let Some(w) = order.windows(2).find(|w| key(w[0]) == key(w[1])) {
+        return Err(RelationError::Seq(w[1]));
+    }
     let mut last = vec![false; n];
     for (r, &k) in order.iter().enumerate() {
         last[k] = order.get(r + 1).is_none_or(|&q| vids[q] != vids[k]);
@@ -392,7 +397,8 @@ pub fn masked_flags(
     out
 }
 
-/// The full relation: openings, enrolment, tags and every flag; returns the selection.
+/// The full relation: openings, enrolment, distinct intake numbers per voter, tags and every
+/// flag; returns the selection.
 pub fn check_witness(
     p: &SelectionPublic,
     w: &SelectionWitness,
@@ -412,7 +418,7 @@ pub fn check_witness(
         }
     }
     let vids: Vec<[u8; 32]> = w.openings.iter().map(|o| o.voter_id).collect();
-    let s = select(p, &vids)?;
+    let s = select(p, &vids, &w.seqs)?;
     let flags = masked_flags(p.nu(), p.theta(), &w.flag_keys, &w.coef_seed, &s.b);
     let nu = p.nu();
     if let Some(i) = (0..flags.len()).find(|&i| flags[i] != p.flags[i]) {
@@ -492,7 +498,6 @@ mod tests {
         SelectionPublic {
             eid: [9; 32],
             handles: vec![[0; 32]; vids.len()],
-            ords: (0..vids.len() as u32).map(|k| 10 * k).collect(),
             excluded: vec![],
             census,
             dummies,
@@ -511,23 +516,29 @@ mod tests {
         let vids = [a, b, a, d, b, a];
         let mut p = public(&vids, vec![a, b], vec![d]);
         p.check().unwrap();
-        let s = select(&p, &vids).unwrap();
+        let mut seqs: Vec<u32> = (0..6).map(|k| 10 * k).collect();
+        let s = select(&p, &vids, &seqs).unwrap();
         assert_eq!(s.dummy, [false, false, false, true, false, false]);
         assert_eq!(s.last, [false, false, false, true, true, true]);
         assert_eq!(s.b, [false, false, false, false, true, true]);
         assert_eq!(s.n_selected, 2);
         p.excluded = vec![5];
-        let s = select(&p, &vids).unwrap();
+        let s = select(&p, &vids, &seqs).unwrap();
         assert_eq!(s.b, [false, false, false, false, true, true]);
         assert_eq!(s.n_selected, 1);
-        // ord, not k, decides which entry is last.
-        p.ords.swap(2, 5);
-        let s = select(&p, &vids).unwrap();
+        // seq, not k, decides which entry is last.
+        seqs.swap(2, 5);
+        let s = select(&p, &vids, &seqs).unwrap();
         assert_eq!(s.b, [false, false, true, false, true, false]);
         assert_eq!(
-            select(&p, &[a, b, a, [3; 32], b, a]).err(),
+            select(&p, &[a, b, a, [3; 32], b, a], &seqs).err(),
             Some(RelationError::NotEnrolled(3))
         );
+        // Two entries of voter b share a seq; another voter may reuse it.
+        seqs[4] = seqs[1];
+        assert_eq!(select(&p, &vids, &seqs).err(), Some(RelationError::Seq(4)));
+        seqs[4] = seqs[0];
+        select(&p, &vids, &seqs).unwrap();
     }
 
     #[test]
@@ -536,7 +547,7 @@ mod tests {
         let p = public(&[a, b], vec![a, b], vec![]);
         p.check().unwrap();
         type Edit = fn(&mut SelectionPublic);
-        let cases: [(Edit, RelationError); 10] = [
+        let cases: [(Edit, RelationError); 9] = [
             (|p| p.nu = 0, RelationError::Shape),
             (|p| p.theta = 4, RelationError::Shape),
             (
@@ -545,7 +556,6 @@ mod tests {
             ),
             (|p| p.flags.push(0), RelationError::Shape),
             (|p| p.flags[1] = P, RelationError::Encoding),
-            (|p| p.ords[1] = p.ords[0], RelationError::Lists),
             (|p| p.excluded = vec![2], RelationError::Lists),
             (|p| p.excluded = vec![1, 1], RelationError::Lists),
             (|p| p.census.swap(0, 1), RelationError::Lists),

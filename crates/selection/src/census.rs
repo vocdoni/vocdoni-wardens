@@ -15,7 +15,7 @@ use crate::groups;
 use crate::hash::{BYTE_BUS, DATA_BUS, TOT_BUS, TOT_CENSUS, census_exprs};
 use crate::logup::{self, Challenges, census_fields, coords};
 use crate::native::words;
-use crate::plan::{ChunkPublic, SORT_LIMBS};
+use crate::plan::{ChunkPublic, ENTRY_LIMBS, SORT_LIMBS};
 
 pub const C_DATA: &str = "C-DATA";
 pub const C_PAD: &str = "C-PAD";
@@ -55,7 +55,7 @@ impl CensusAir {
 
     /// Data position of row `r`'s `m`: after the entry and sorted limbs.
     fn cpos(&self, r: usize) -> usize {
-        (1 + SORT_LIMBS) * self.c.n() + 2 * r
+        (ENTRY_LIMBS + SORT_LIMBS) * self.c.n() + 2 * r
     }
 
     pub fn preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {

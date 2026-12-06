@@ -1,5 +1,5 @@
 //! The hub's public zero-knowledge selection proof (README.md): which logged entries count. Every
-//! handle opens to an enrolled voter id, the log is sorted by `(voter_id, ord)`, the last entry
+//! handle opens to an enrolled voter id, the log is sorted by `(voter_id, seq)`, the last entry
 //! of each real voter is selected, the published flags share each selection bit, and
 //! `n_selected` counts the selected entries not excluded.
 #![forbid(unsafe_code)]

@@ -20,7 +20,7 @@ use crate::groups::with_disabled;
 use crate::hash::*;
 use crate::logup::{Challenges, census_fields, coords, perm_fields};
 use crate::native::*;
-use crate::plan::{CENSUS_CAP, Caps, ranges};
+use crate::plan::{CENSUS_CAP, Caps, ENTRY_LIMBS, SORT_LIMBS, ranges};
 use crate::proof::*;
 use crate::sort::{S_B, S_BND, S_DATA, S_ORD, S_PERM, S_PERM_INV, S_RANGE, S_SUM, S_TOT};
 
@@ -53,6 +53,12 @@ fn fixture(
     let ids: Vec<[u8; 32]> = cen.iter().chain(&dum).copied().collect();
     let eid: [u8; 32] = rng.random();
     let (nu, theta) = (4u8, 2u8);
+    // Intake numbers: increasing in k, except entry 2, taken in early; distinct across the log,
+    // so a test finds an entry by its seq.
+    let mut seqs: Vec<u32> = (0..voters.len() as u32).map(|k| 5 * k + 3).collect();
+    if let Some(o) = seqs.get_mut(2) {
+        *o = 1;
+    }
     let w = SelectionWitness {
         openings: (voters.iter())
             .map(|&v| Opening {
@@ -60,20 +66,15 @@ fn fixture(
                 rho: rng.random(),
             })
             .collect(),
+        seqs,
         flag_keys: (0..nu).map(|_| rng.random()).collect(),
         coef_seed: rng.random(),
     };
-    // First-offer positions: increasing in k, except entry 2, re-admitted, keeps an early one.
-    let mut ords: Vec<u32> = (0..voters.len() as u32).map(|k| 5 * k + 3).collect();
-    if let Some(o) = ords.get_mut(2) {
-        *o = 1;
-    }
     let mut p = SelectionPublic {
         eid,
         handles: (w.openings.iter())
             .map(|o| handle(&eid, &o.voter_id, &o.rho))
             .collect(),
-        ords,
         excluded: excluded.to_vec(),
         census: cen,
         dummies: dum,
@@ -85,7 +86,7 @@ fn fixture(
         flags: vec![0; voters.len() * usize::from(nu)],
         min_selected: 0,
     };
-    let s = select(&p, &vids(&w)).unwrap();
+    let s = select(&p, &vids(&w), &w.seqs).unwrap();
     p.flags = masked_flags(p.nu(), p.theta(), &w.flag_keys, &w.coef_seed, &s.b);
     Fixture { p, w }
 }
@@ -108,7 +109,7 @@ fn salts(p: &SelectionPublic) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
 
 /// The honest assignment of `f`.
 fn honest(f: &Fixture) -> Assignment {
-    let s = select(&f.p, &vids(&f.w)).unwrap();
+    let s = select(&f.p, &vids(&f.w), &f.w.seqs).unwrap();
     Assignment::honest(&f.p, &f.w, &s, salts(&f.p))
 }
 
@@ -141,7 +142,7 @@ fn forged_order(
         .collect();
     let n = p.n();
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&k| sort_key(&vids[k], p.ords[k]));
+    order.sort_by_key(|&k| sort_key(&vids[k], w.seqs[k]));
     reorder(&mut order);
     let mut last = vec![false; n];
     for (r, &k) in order.iter().enumerate() {
@@ -218,7 +219,7 @@ fn assert_honest(f: &Fixture) -> u64 {
 fn honest_revotes_dummies_exclusions() {
     let f = revotes(1);
     let s = check_witness(&f.p, &f.w).unwrap();
-    // Voter 0 cast entries 0, 2, 7; entry 2 keeps ord 1, so entry 7 is its last.
+    // Voter 0 cast entries 0, 2, 7; entry 2 has seq 1, so entry 7 is its last.
     assert!(s.b[7] && !s.b[0] && !s.b[2]);
     assert!(!s.b[3] && !s.b[10], "dummies are never selected");
     assert_eq!(assert_honest(&f), s.n_selected);
@@ -269,7 +270,7 @@ fn straddling() -> Fixture {
     (0..200)
         .map(|seed| fixture(seed, &[0, 1, 2, 0, 3, 1, 4, 2, 0, 3, 5, 4], 6, 0, &[]))
         .find(|f| {
-            let s = select(&f.p, &vids(&f.w)).unwrap();
+            let s = select(&f.p, &vids(&f.w), &f.w.seqs).unwrap();
             let v = vids(&f.w);
             v[s.order[7]] == v[s.order[8]]
         })
@@ -302,7 +303,7 @@ fn prove_and_verify_selection_api() {
     ));
 }
 
-/// The prover refuses cheats natively before building traces.
+/// The prover refuses cheats natively before building traces, a voter's repeated `seq` too.
 #[test]
 fn prover_checks_the_relation() {
     let f = revotes(10);
@@ -322,6 +323,9 @@ fn prover_checks_the_relation() {
     let mut w = f.w.clone();
     w.coef_seed[0] ^= 1;
     refused(&w, &f.p, RelationError::Flag(0));
+    let mut w = f.w.clone();
+    w.seqs[7] = w.seqs[0];
+    refused(&w, &f.p, RelationError::Seq(7));
     let mut p = f.p.clone();
     let gone = p.census.remove(0);
     let k = vids(&f.w).iter().position(|v| *v == gone).unwrap();
@@ -602,11 +606,10 @@ fn neg_public_inputs_changed_after_proving() {
     let f = revotes(15);
     let proof = prove_with_caps(&f.p, &f.w, CAPS).unwrap();
     type Edit = fn(&mut SelectionPublic);
-    let edits: [Edit; 6] = [
+    let edits: [Edit; 5] = [
         |p| p.flags[9] = (p.flags[9] + 1) % P,
         |p| p.handles[10][0] ^= 1,
         |p| p.excluded = vec![],
-        |p| p.ords[11] += 1000,
         |p| p.flag_tags[0][0] ^= 1,
         |p| p.census.push([0xFF; 32]),
     ];
@@ -843,7 +846,7 @@ fn neg_and_kill_pad_block_shifted() {
             let mut a = honest(&f);
             a.pad_shift = 1;
             let mut p = f.p.clone();
-            let s = select(&p, &vids(&f.w)).unwrap();
+            let s = select(&p, &vids(&f.w), &f.w.seqs).unwrap();
             let nu = p.nu();
             for k in 0..p.n() {
                 let coef = flag_poly(&f.w.coef_seed, k as u64, p.theta(), s.b[k]);
@@ -1033,15 +1036,32 @@ fn neg_and_kill_excluded_last_resurrects() {
     );
 }
 
-/// The earlier of a voter's two adjacent sorted rows put last: `ord` decreases.
+/// The earlier-seq of a voter's two adjacent sorted rows put last: `seq` decreases.
 #[test]
-fn neg_and_kill_earlier_entry_selected() {
+fn neg_and_kill_earlier_seq_selected() {
     neg_and_kill(
         || {
             let f = revotes(33);
             let (vids, dummy) = ids_of(&f);
             let same = |a: usize, b: usize| vids[a] == vids[b] && !dummy[a];
             forged_order(&f, &vids, &dummy, |o| swap_adjacent(o, same), |_, _| {})
+        },
+        LOOKUP,
+        &[S_RANGE],
+    );
+}
+
+/// Two entries of one voter with the same `seq`: the sorted key repeats, so the hub could pick
+/// either as last.
+#[test]
+fn neg_and_kill_equal_seq_for_one_voter() {
+    neg_and_kill(
+        || {
+            let mut f = revotes(60);
+            let (vids, dummy) = ids_of(&f);
+            assert_eq!(vids[0], vids[7], "voter 0 cast entries 0 and 7");
+            f.w.seqs[7] = f.w.seqs[0];
+            forged(&f, &vids, &dummy, |_, _| {})
         },
         LOOKUP,
         &[S_RANGE],
@@ -1083,10 +1103,10 @@ fn neg_and_kill_same_voter_claimed() {
             let r = (0..a.sorted.len() - 1)
                 .find(|&r| {
                     let (x, y) = (&a.sorted[r], &a.sorted[r + 1]);
-                    r % 8 != 7 && x.bit && x.vid != y.vid && y.ord > x.ord
+                    r % 8 != 7 && x.bit && x.vid != y.vid && y.seq > x.seq
                 })
                 .expect("a selected row before a later-offered other voter");
-            let k = (0..p.n()).find(|&k| p.ords[k] == a.sorted[r].ord).unwrap();
+            let k = (0..p.n()).find(|&k| a.seqs[k] == a.sorted[r].seq).unwrap();
             let (p, mut a) = forged(&f, &vids, &dummy, |b, _| b[k] = false);
             a.pos[r] = Some(8);
             (p, a)
@@ -1110,7 +1130,7 @@ fn neg_and_kill_two_selected_by_a_false_difference() {
                 })
                 .expect("a revote");
             let k = (0..f.p.n())
-                .find(|&k| f.p.ords[k] == a.sorted[r].ord)
+                .find(|&k| f.w.seqs[k] == a.sorted[r].seq)
                 .unwrap();
             let (p, mut a) = forged(&f, &vids, &dummy, |b, _| b[k] = true);
             a.pos[r] = Some(0);
@@ -1153,7 +1173,7 @@ fn neg_and_kill_excluded_counted() {
 
 // --- the global permutation and the round-1 data ---
 
-/// A sorted row between two other voters claims another `ord`: the order still holds, the tuple
+/// A sorted row between two other voters claims another `seq`: the order still holds, the tuple
 /// is no entry's.
 #[test]
 fn neg_and_kill_sorted_tuple_modified() {
@@ -1167,7 +1187,23 @@ fn neg_and_kill_sorted_tuple_modified() {
                     s[r - 1].vid != s[r].vid && s[r + 1].vid != s[r].vid
                 })
                 .expect("a voter with one entry inside chunk 0");
-            a.sorted[r].ord += 1_000_000;
+            a.sorted[r].seq += 1_000_000;
+            (f.p, a)
+        },
+        OOD,
+        &[H_PERM, S_PERM],
+    );
+}
+
+/// An entry's committed `seq` differs from its sorted row's: the order and the data hold, the
+/// permutation tuples do not match.
+#[test]
+fn neg_and_kill_entry_seq_differs_from_the_sorted_row() {
+    neg_and_kill(
+        || {
+            let f = revotes(61);
+            let mut a = honest(&f);
+            a.seqs[4] += 1_000_000;
             (f.p, a)
         },
         OOD,
@@ -1183,9 +1219,9 @@ fn neg_and_kill_entry_bit_differs() {
             let f = revotes(40);
             let (vids, dummy) = ids_of(&f);
             let (p, mut a) = forged(&f, &vids, &dummy, |b, _| b[1] = true);
-            let honest = select(&f.p, &vids).unwrap();
+            let honest = select(&f.p, &vids, &f.w.seqs).unwrap();
             for row in &mut a.sorted {
-                row.bit = honest.b[(0..p.n()).find(|&k| p.ords[k] == row.ord).unwrap()];
+                row.bit = honest.b[(0..p.n()).find(|&k| f.w.seqs[k] == row.seq).unwrap()];
             }
             (p, a)
         },
@@ -1212,7 +1248,29 @@ fn neg_and_kill_commit_differs_from_data() {
             let mut a = honest(&f);
             let row = a.sorted[2];
             let limb = u16::from(row.dummy) + 2 * u16::from(!row.bit);
-            a.commit_tweak = Some((0, 8 + 19 * 2 + 18, limb));
+            let at = ENTRY_LIMBS * 8 + SORT_LIMBS * 2 + 18;
+            assert_eq!(a.data(0, &ranges(12, 7, CAPS)[0])[at], limb ^ 2);
+            a.commit_tweak = Some((0, at, limb));
+            (f.p, a)
+        },
+        LOOKUP,
+        &[H_DATA, H_COMMIT, S_DATA, C_DATA],
+    );
+}
+
+/// The committed high limb of entry 3's `seq` differs from the one its tuple uses.
+#[test]
+fn neg_and_kill_committed_seq_differs_from_the_entry() {
+    neg_and_kill(
+        || {
+            let f = revotes(62);
+            let mut a = honest(&f);
+            let at = ENTRY_LIMBS * 3 + 2;
+            assert_eq!(
+                a.data(0, &ranges(12, 7, CAPS)[0])[at],
+                (a.seqs[3] >> 16) as u16
+            );
+            a.commit_tweak = Some((0, at, 7));
             (f.p, a)
         },
         LOOKUP,
@@ -1246,7 +1304,7 @@ fn neg_and_kill_boundary_row_forged() {
             fake.vid[31] ^= 0x80;
             fake.vid[0..4].copy_from_slice(&[0xFF; 4]);
             let k = (0..f.p.n())
-                .find(|&k| f.p.ords[k] == a.sorted[7].ord)
+                .find(|&k| f.w.seqs[k] == a.sorted[7].seq)
                 .unwrap();
             let (p, mut a) = forged(&f, &vids, &dummy, |b, _| b[k] = !dummy[k]);
             a.fake_first = Some((1, fake));
@@ -1541,11 +1599,11 @@ fn neg_and_kill_bits_not_boolean() {
         let mut b = a.bit.clone();
         b[k] = false;
         p.flags = masked_flags(p.nu(), p.theta(), &f.w.flag_keys, &f.w.coef_seed, &b);
-        let (vid, ord) = (words(&a.vids[k]), p.ords[k]);
+        let (vid, seq) = (words(&a.vids[k]), a.seqs[k]);
         let a = with_edit(a, 0, move |st, t| {
             let (ch, r, h) = (&st.chunk.ch, entry_row(st, k), height(&t[0]));
             let two = Val::from_u64(2);
-            let ip = ch.inverse(&perm_fields(&vid, ord, two, Val::ZERO)).unwrap();
+            let ip = ch.inverse(&perm_fields(&vid, seq, two, Val::ZERO)).unwrap();
             let ic = ch.inverse(&census_fields(&vid, two)).unwrap();
             let (old_ip, old_ic) = (ext(&t[0], r, IPERM), ext(&t[0], r, ICEN));
             add_ext(&mut t[0], [r], IPERM, ip - old_ip);

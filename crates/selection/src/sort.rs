@@ -1,7 +1,7 @@
 //! T_sort (README §T_sort): the chunk's slice of the sorted list, strictly increasing in
-//! `(w_0..w_7, ord)`, each step proven by a one-hot first-difference position and a 32-bit
+//! `(w_0..w_7, seq)`, each step proven by a one-hot first-difference position and a 32-bit
 //! difference in range-checked bytes. Row `n` holds the next chunk's first row when there is one.
-//! `b = (1 − same)·(1 − dummy)`, `same` being the one-hot bit of position `ord`.
+//! `b = (1 − same)·(1 − dummy)`, `same` being the one-hot bit of position `seq`.
 
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use crate::hash::{
 };
 use crate::logup::{self, Challenges, coords, perm_fields};
 use crate::native::words;
-use crate::plan::{ChunkPublic, SORT_LIMBS};
+use crate::plan::{ChunkPublic, ENTRY_LIMBS, SORT_LIMBS};
 
 pub const S_DATA: &str = "S-DATA";
 pub const S_BOOL: &str = "S-BOOL";
@@ -32,13 +32,13 @@ pub const S_SUM: &str = "S-SUM";
 pub const S_TOT: &str = "S-TOT";
 pub const S_BND: &str = "S-BND";
 
-/// Compared positions: the eight voter-id words, then `ord`.
+/// Compared positions: the eight voter-id words, then `seq`.
 pub const POS: usize = 9;
 const SAME: usize = POS - 1;
 
 // Main columns.
 pub const WL: usize = 0;
-pub const ORDL: usize = 16;
+pub const SEQL: usize = 16;
 pub const DUMMY: usize = 18;
 pub const BIT: usize = 19;
 pub const E: usize = 20;
@@ -62,7 +62,7 @@ pub const SORT_PRE_WIDTH: usize = 7;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SortRow {
     pub vid: [u8; 32],
-    pub ord: u32,
+    pub seq: u32,
     pub dummy: bool,
     pub bit: bool,
 }
@@ -74,8 +74,8 @@ impl SortRow {
         for (j, x) in l.iter_mut().take(16).enumerate() {
             *x = le16(&self.vid, j);
         }
-        l[16] = self.ord as u16;
-        l[17] = (self.ord >> 16) as u16;
+        l[16] = self.seq as u16;
+        l[17] = (self.seq >> 16) as u16;
         l[18] = u16::from(self.dummy) + 2 * u16::from(self.bit);
         l
     }
@@ -83,7 +83,7 @@ impl SortRow {
     /// The compared values `x_0..x_8`.
     pub fn key(&self) -> [u32; POS] {
         let w = words(&self.vid);
-        core::array::from_fn(|j| if j < 8 { w[j] } else { self.ord })
+        core::array::from_fn(|j| if j < 8 { w[j] } else { self.seq })
     }
 }
 
@@ -119,7 +119,7 @@ impl SortAir {
             row[PAIR] = F::from_bool(self.pair(r));
             row[FL] = F::from_bool(r == 0 && n > 0 && self.c.has_in());
             row[LK] = F::from_bool(r == n && self.c.succ());
-            row[SPOS] = F::from_usize(n + SORT_LIMBS * r);
+            row[SPOS] = F::from_usize(ENTRY_LIMBS * n + SORT_LIMBS * r);
             row[LROW] = F::from_bool(r + 1 == h);
         }
         m
@@ -143,7 +143,7 @@ impl SortAir {
         let e = |v: AB::Var| -> AB::Expr { v.into() };
         let p = |j: usize| e(pre[j]);
         let x = |row: &[AB::Var], j: usize| -> AB::Expr {
-            let at = if j < 8 { WL + 2 * j } else { ORDL };
+            let at = if j < 8 { WL + 2 * j } else { SEQL };
             e(row[at]) + e(row[at + 1]) * k(1 << 16)
         };
         let act = p(ACT);
@@ -236,7 +236,7 @@ pub fn first_difference(a: &SortRow, b: &SortRow) -> usize {
 pub fn sort_contrib(ch: &Challenges, r: &SortRow) -> Option<Challenge> {
     let f = perm_fields(
         &words(&r.vid),
-        r.ord,
+        r.seq,
         Val::from_bool(r.dummy),
         Val::from_bool(r.bit),
     );
@@ -303,7 +303,7 @@ pub fn fill_sort(
             }
         }
         if let Some(ip) = sort_contrib(ch, &cur) {
-            let f = perm_fields(&words(&cur.vid), cur.ord, row[DUMMY], row[BIT]);
+            let f = perm_fields(&words(&cur.vid), cur.seq, row[DUMMY], row[BIT]);
             if let Some(inv) = ch.inverse(&f) {
                 row[IP..IP + 2].copy_from_slice(&coords(inv));
             }

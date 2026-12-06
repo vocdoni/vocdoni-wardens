@@ -127,7 +127,6 @@ pub(crate) fn placeholder(
         e0: 0,
         eid: [1; 32],
         handles: vec![[2; 32]; ne],
-        ords: (0..ne as u32).collect(),
         excl: vec![false; ne],
         flags: vec![0; ne * nu],
         tags: vec![[3; 32]; nu],
