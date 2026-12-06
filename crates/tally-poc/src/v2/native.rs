@@ -36,20 +36,20 @@ pub struct LogEntry {
     pub flag: u64,
 }
 
-/// A valid zero package as warden `i` tallies it: the warden's `(ctx, e, h)` and, when the caller
-/// has them, its dealer `d` and package nonce. The wardens traits pass `(ctx, e, h)` only, as their
-/// callers check each zero package's dealer handle and signature themselves.
+/// A valid zero package as warden `i` tallies it: its dealer `d`, the package nonce and the
+/// warden's `(ctx, e, h)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZeroEntry {
-    pub dealer: Option<(u8, [u8; 32])>,
+    pub dealer: u8,
+    pub nonce: [u8; 32],
     pub ballot: BallotPublic,
 }
 
 impl ZeroEntry {
     /// Whether `ctx` is dealer `d`'s, `ballot_ctx(eid, t_d, nonce)`, as the zero package's.
-    pub fn is_dealers(&self, eid: &[u8; 32], dealer: u8, nonce: &[u8; 32]) -> bool {
-        let t = dealer_handle(eid, dealer);
-        dealer != 0 && self.ballot.ctx == ballot_ctx(eid, &t, nonce)
+    pub fn is_dealers(&self, eid: &[u8; 32]) -> bool {
+        let t = dealer_handle(eid, self.dealer);
+        self.dealer != 0 && self.ballot.ctx == ballot_ctx(eid, &t, &self.nonce)
     }
 }
 
@@ -153,8 +153,7 @@ pub enum RelationError {
     #[error("the exclusion list is not strictly increasing positions of the log")]
     Excluded,
     #[error(
-        "zero entries not in theta..=nu, a ctx or dealer twice, a dealer outside 1..=nu, or a ctx \
-         not its dealer's"
+        "fewer than theta zero entries, a dealer twice or outside 1..=nu, or a ctx not its dealer's"
     )]
     Dealers,
     #[error("item {0}: h does not match the key")]
@@ -265,28 +264,21 @@ pub struct TallySecrets<'a> {
 }
 
 impl TallyPublic<'_> {
-    /// `theta..=nu` zero entries with distinct `ctx`, and any dealer given distinct, in `1..=nu`
-    /// and owning its `ctx` (spec RC1: one honest dealer among them makes the masks uniform).
+    /// At least `theta` zero entries, one per dealer of `1..=nu`, each with its dealer's `ctx`
+    /// (spec RC1: one honest dealer among them makes the masks uniform).
     pub fn check_dealers(
         &self,
         eid: &[u8; 32],
         nu: usize,
         theta: usize,
     ) -> Result<(), RelationError> {
-        let mut ctxs: Vec<&[u8; 32]> = self.zeros.iter().map(|z| &z.ballot.ctx).collect();
-        ctxs.sort_unstable();
-        let mut dealers: Vec<u8> = self
-            .zeros
-            .iter()
-            .filter_map(|z| Some(z.dealer?.0))
-            .collect();
+        let mut dealers: Vec<u8> = self.zeros.iter().map(|z| z.dealer).collect();
         dealers.sort_unstable();
         let ok = theta >= 1
-            && (theta..=nu).contains(&self.zeros.len())
-            && ctxs.windows(2).all(|w| w[0] < w[1])
+            && self.zeros.len() >= theta
             && dealers.windows(2).all(|w| w[0] < w[1])
             && dealers.iter().all(|&d| (1..=nu).contains(&usize::from(d)))
-            && (self.zeros.iter()).all(|z| z.dealer.is_none_or(|(d, n)| z.is_dealers(eid, d, &n)));
+            && self.zeros.iter().all(|z| z.is_dealers(eid));
         ok.then_some(()).ok_or(RelationError::Dealers)
     }
 
@@ -724,7 +716,8 @@ mod tests {
         let zeros: Vec<ZeroEntry> = (1u8..)
             .zip(TALLY_ZEROS.iter())
             .map(|(dealer, (_, ctx, h, e))| ZeroEntry {
-                dealer: Some((dealer, [0; 32])),
+                dealer,
+                nonce: [0; 32],
                 ballot: BallotPublic {
                     ctx: hex32(ctx),
                     e: e.to_vec(),

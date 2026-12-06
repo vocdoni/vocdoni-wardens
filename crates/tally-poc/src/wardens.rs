@@ -19,7 +19,7 @@ pub struct WardensTallyVerifier;
 
 /// Relation v2's public side of `st`: the log rebuilt from the flagged entries (positions `k`
 /// strictly increasing), every missing position excluded with a placeholder the relation never
-/// reads, and the zero entries without dealers (the caller checked each zero package).
+/// reads, and the zero entries with their dealers and nonces, which the relation checks.
 struct Inputs {
     params: TallyParams,
     log: Vec<LogEntry>,
@@ -67,8 +67,9 @@ fn inputs(st: &TallyStatement<'_>, sums: &[Fp]) -> Result<Inputs, String> {
     }
     let zeros = (st.zero_entries.iter())
         .map(|z| ZeroEntry {
-            dealer: None,
-            ballot: ballot(z),
+            dealer: z.dealer,
+            nonce: z.nonce,
+            ballot: ballot(&z.entry),
         })
         .collect();
     Ok(Inputs {
@@ -143,7 +144,7 @@ mod tests {
     use wardens_crypto::{flag_pad, flag_tag, warden_stream};
     use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED, PARAMS_VERSION};
     use wardens_protocol::tally_proof::{
-        FlaggedEntry, TallyEntry, TallyProver as _, verify_tally_proof,
+        FlaggedEntry, TallyEntry, TallyProver as _, ZeroEntry as WZero, verify_tally_proof,
     };
 
     use super::*;
@@ -177,7 +178,7 @@ mod tests {
     struct Tally {
         entries: Vec<FlaggedEntry>,
         keys: Vec<SharedKey>,
-        zero_entries: Vec<TallyEntry>,
+        zero_entries: Vec<WZero>,
         zero_keys: Vec<SharedKey>,
         sums: Vec<Fp>,
     }
@@ -221,7 +222,11 @@ mod tests {
             for (s, x) in sums.iter_mut().zip(&shares) {
                 *s += *x;
             }
-            zero_entries.push(entry(&key, ctx, &shares));
+            zero_entries.push(WZero {
+                dealer: d,
+                nonce: [d; 32],
+                entry: entry(&key, ctx, &shares),
+            });
             zero_keys.push(key);
         }
         Tally {
@@ -331,6 +336,27 @@ mod tests {
             bad(check(&s, &t.sums)),
             "zero entry dropped (theta - 1 dealers)"
         );
+        let mut z = t.zero_entries.clone();
+        z[1].dealer = 1;
+        let s = TallyStatement {
+            zero_entries: &z,
+            ..st
+        };
+        assert!(bad(check(&s, &t.sums)), "a dealer twice");
+        z = t.zero_entries.clone();
+        z[1].nonce[0] ^= 1;
+        let s = TallyStatement {
+            zero_entries: &z,
+            ..st
+        };
+        assert!(bad(check(&s, &t.sums)), "a ctx not its dealer's");
+        z = t.zero_entries.clone();
+        z[1].dealer = 5;
+        let s = TallyStatement {
+            zero_entries: &z,
+            ..st
+        };
+        assert!(bad(check(&s, &t.sums)), "a dealer above nu");
         let mut other_p = p.clone();
         other_p.election_id = [0xE3; 32];
         assert!(

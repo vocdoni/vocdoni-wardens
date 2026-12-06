@@ -55,9 +55,8 @@ pastes its vectors.
 
 **Inputs.** Both sides take `eid`, `L`, `i`, the freeze digest, `hf_i`, the whole ballot log (per entry
 `ctx`, `e`, `h`, `f~`), the exclusion set `X` (strictly increasing positions), the valid zero entries
-in the freeze's order (`ZeroEntry`: `ctx`, `e`, `h` and, when the caller has them, the dealer `d` and
-the package nonce), and `S_i`. The prover adds `Kf_i`, one `K` per counted entry (log order) and one per
-zero entry. Excluded entries are not read at all: they may not even open.
+in the freeze's order (`ZeroEntry`: the dealer `d`, the package nonce and `ctx`, `e`, `h`), and `S_i`.
+The prover adds `Kf_i`, one `K` per counted entry (log order) and one per zero entry. Excluded entries are not read at all: they may not even open.
 
 **Chunks.** The counted entries (the log minus `X`) are packed greedily: a chunk takes entries while its
 entries plus the pad blocks they open fit `CHUNK_BUDGET = 682 − 3 = 679` permutations. The three others
@@ -139,8 +138,8 @@ The blob is `TALLY_PROOF_VERSION || postcard([(C_{k+1} unless last, chunk proof)
 `v2::TALLY_PROOF_VERSION` `0x5D` (P8) or `0x5E` (P16), never v1's `0x53`/`0x54` or the retired
 `0x5B`/`0x5C`. The blob and every chunk proof must be their decoded values' own encoding (postcard
 accepts overlong varints; v1 too). The verifier checks `L`, the index, `X`, canonical counted `e`,
-`f~`, zero `e` and `S`, the zero entries (`θ..=ν` of them with distinct `ctx`; a dealer given must be
-in `1..=ν`, not repeat, and own its `ctx`: `ballot_ctx(eid, t_d, nonce)` with the zero crate's
+`f~`, zero `e` and `S`, the zero entries (at least `θ`, one per dealer `d` in `1..=ν`, each `ctx` its
+dealer's: `ballot_ctx(eid, t_d, nonce)` with the zero crate's
 `t_d = SHAKE256(76 02 0C 00 || eid || d)[0..32]`; RC1), then derives
 the counted list, the chunks, `m` (at most `MAX_CHUNKS`) and `T`, and refuses any other chunk count,
 a middle chunk without `C_{k+1}` or a last chunk with one, as v1 does.
@@ -386,8 +385,8 @@ for an interactive one. Nothing in the statement is super-linear. The constant f
 
 ## Tests
 
-`cargo test --release -p tally-poc -- --test-threads=2` (139 tests, about 45 s; CI runs them under both
-profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 81 tests, and the wardens adapter, 1):
+`cargo test --release -p tally-poc -- --test-threads=2` (138 tests, about 45 s; CI runs them under both
+profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 80 tests, and the wardens adapter, 1):
 - Python KATs (`scripts/kat_v2.py`) for the pad blocks, the pads of single entries, `hf`, the v2 `T` and
   one tally's flagged sum with an exclusion and two zero entries, and the zero crate's `t_d` vectors;
   the limb rules of all four row kinds; the greedy chunking and the exclusion checks.
@@ -399,13 +398,13 @@ profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 81 tests, an
   some wardens prove and verify.
 - Protocol: an excluded entry counted, a zero entry omitted, `f~`, `e` or a zero `e` changed after
   proving, chunk counts not derived, chunks spliced from another freeze digest or reordered; strict
-  and canonical wire, mutated proofs never panic, input checks; `θ − 1` zero entries, more than `ν`, a
-  `ctx` twice, a dealer twice, a `ctx` not its dealer's, dealer 0 and a dealer above `ν` refused by both
-  sides; ZK (masked terminals, two proofs differ).
+  and canonical wire, mutated proofs never panic, input checks; `θ − 1` zero entries, a dealer twice, a
+  `ctx` not its dealer's, dealer 0 and a dealer above `ν` refused by both sides; ZK (masked terminals,
+  two proofs differ).
 - Wardens adapter: proves and verifies through the traits with excluded positions inside and past the
   last counted entry; another sum, warden, freeze digest, flag tag, dropped, moved or reflagged entry,
-  dropped zero entry, election, index 0 or above `ν`, `L > 6`, positions out of order and a bit flip
-  are refused; the prover refuses a false sum, a wrong `Kf` and a missing key.
+  dropped zero entry, a dealer twice, a zero `ctx` not its dealer's, a dealer above `ν`, election,
+  index 0 or above `ν`, `L > 6`, positions out of order and a bit flip are refused; the prover refuses a false sum, a wrong `Kf` and a missing key.
 - Security: every full chunk shape (dense, sparse, first, zero) for `L = 1..6` keeps
   `100 + log2(4096)` bits with its terms summed under `TALLY_V2_PROFILE` and not under v1's; a tally
   of `MAX_CHUNKS` chunks keeps 100 conjectured bits (about 55 proven at P16); the verifier refuses more chunks.
@@ -479,10 +478,9 @@ capacity; `--max-gb` (default 20) refuses a size whose estimated LDE is larger.
   `circuit::config` (feature, profile module, proof version).
 - Relation v2 takes the freeze digest, `X`, the flags and the zero entries from the caller, as v1 takes
   `D`: the wardens hub and SDK build them from the frozen log and the verified selection and zero
-  proofs. The wardens trait passes the counted entries with their positions and the zero entries as
-  `(ctx, e, h)` only; the adapter rebuilds the log with the gaps as `X` and leaves each zero entry's
-  dealer binding to the caller, which checked every zero package's signature and dealer handle
-  (`ZeroPackage::check`) and whose freeze digest binds the zero set.
+  proofs. The wardens trait passes the counted entries with their positions and each zero entry with
+  its dealer and nonce; the adapter rebuilds the log with the gaps as `X`, and the relation checks the
+  dealers as above.
 - The counted-set digest `D` comes from the caller. This crate binds it into `T` but cannot check it
   against the entries, because its format is the wardens'. The wardens hub and SDK recompute it from
   their own log before they call the verifier.
