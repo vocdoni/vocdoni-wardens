@@ -8,6 +8,7 @@ use circuit::blind::{RingValues, ring_hides_with};
 use circuit::config::{Config, ConfigError, LOG_BLOWUP, Profile, ProverConfig, PublicConfig};
 use circuit::stark::{self, StarkError};
 use circuit::tables::keccak::{KeccakTable, fill_keccak};
+use circuit::wire::Exact;
 use p3_batch_stark::{BatchProof, CommonData, ProverData};
 use p3_field::PrimeCharacteristicRing;
 use p3_keccak_air::NUM_ROUNDS;
@@ -250,7 +251,8 @@ pub(crate) fn encode_blob_as(version: u8, chunks: &[BlobChunk]) -> Result<Vec<u8
     Ok(out)
 }
 
-/// Strict decoding of a blob of `m` chunks: size cap first, then the version, no trailing bytes.
+/// Strict decoding of a blob of `m` chunks: size cap first, then the version, no trailing bytes,
+/// and the body must be the blob's own encoding.
 pub(crate) fn decode_blob_as(
     version: u8,
     bytes: &[u8],
@@ -268,6 +270,10 @@ pub(crate) fn decode_blob_as(
             let (blob, rest) = postcard::take_from_bytes(body).map_err(TallyError::Postcard)?;
             if !rest.is_empty() {
                 return Err(TallyError::Wire("trailing bytes"));
+            }
+            let blob: Vec<BlobChunk> = blob;
+            if postcard::serialize_with_flavor(&blob, Exact::new(body)) != Ok(true) {
+                return Err(TallyError::Wire("non-canonical encoding"));
             }
             Ok(blob)
         }
@@ -432,7 +438,7 @@ pub fn encode_chunk(p: &BatchProof<Config>) -> Result<Vec<u8>, TallyError> {
     Ok(out)
 }
 
-/// Strict decoding of one chunk proof: size cap first, no trailing bytes.
+/// Strict decoding of one chunk proof: size cap first, no trailing bytes, its own encoding.
 pub fn decode_chunk(bytes: &[u8]) -> Result<BatchProof<Config>, TallyError> {
     if bytes.len() > MAX_CHUNK_PROOF_BYTES {
         return Err(TallyError::Wire("chunk proof over the size cap"));
@@ -440,6 +446,10 @@ pub fn decode_chunk(bytes: &[u8]) -> Result<BatchProof<Config>, TallyError> {
     let (proof, rest) = postcard::take_from_bytes(bytes).map_err(TallyError::Postcard)?;
     if !rest.is_empty() {
         return Err(TallyError::Wire("trailing bytes"));
+    }
+    let proof: BatchProof<Config> = proof;
+    if postcard::serialize_with_flavor(&proof, Exact::new(bytes)) != Ok(true) {
+        return Err(TallyError::Wire("non-canonical encoding"));
     }
     Ok(proof)
 }

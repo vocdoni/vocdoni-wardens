@@ -282,6 +282,37 @@ fn prover_checks_the_relation() {
     ));
 }
 
+/// `bytes` with the one-byte varint at `at` spelled in two bytes: postcard decodes it as before.
+fn overlong(bytes: &[u8], at: usize) -> Vec<u8> {
+    assert!(bytes[at] < 0x80, "a one-byte varint");
+    let mut out = bytes[..at].to_vec();
+    out.extend([bytes[at] | 0x80, 0x00]);
+    out.extend_from_slice(&bytes[at + 1..]);
+    out
+}
+
+/// One accepted byte string per proof: the last `degree_bits` (17 bytes before the end, ahead of
+/// the two PoW witnesses) spelled overlong decodes the same and is refused.
+#[test]
+fn wire_is_canonical() {
+    let c = small(13);
+    let proof = prove_zero(&c.params, c.dealer, &c.bytes, &c.wit).unwrap();
+    let at = proof.len() - 18;
+    let long = overlong(&proof, at);
+    let last = |b: &[u8]| {
+        postcard::from_bytes::<p3_batch_stark::BatchProof<circuit::config::Config>>(&b[1..])
+            .unwrap()
+            .degree_bits
+            .last()
+            .copied()
+    };
+    assert_eq!(last(&long), last(&proof));
+    assert!(matches!(
+        verify(&c, &long),
+        Err(ZeroError::Wire("non-canonical encoding"))
+    ));
+}
+
 #[test]
 fn wire_is_strict() {
     let c = small(12);

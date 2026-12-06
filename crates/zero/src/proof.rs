@@ -212,7 +212,8 @@ pub fn encode_proof(p: &BatchProof<Config>) -> Result<Vec<u8>, ZeroError> {
     Ok(out)
 }
 
-/// Strict decoding: size cap first, then the version, no trailing bytes.
+/// Strict decoding: size cap first, then the version, no trailing bytes, the proof's own
+/// encoding.
 pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, ZeroError> {
     if bytes.len() > MAX_ZERO_PROOF_BYTES {
         return Err(ZeroError::Wire("over the size cap"));
@@ -222,6 +223,11 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, ZeroError> {
             let (proof, rest) = postcard::take_from_bytes(body).map_err(ZeroError::Postcard)?;
             if !rest.is_empty() {
                 return Err(ZeroError::Wire("trailing bytes"));
+            }
+            let proof: BatchProof<Config> = proof;
+            if postcard::serialize_with_flavor(&proof, circuit::wire::Exact::new(body)) != Ok(true)
+            {
+                return Err(ZeroError::Wire("non-canonical encoding"));
             }
             Ok(proof)
         }

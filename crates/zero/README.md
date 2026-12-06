@@ -92,7 +92,8 @@ verify_zero(&params, d, &package, &proof)?;                // anyone; never pani
 
 The proof is `ZERO_PROOF_VERSION || postcard(BatchProof)`: `0x73` (P8) or `0x74` (P16), never a ballot
 (`0x04`, `0x14`), tally (`0x53`, `0x54`, `0x5B`, `0x5C`) or complaint (`0x63`, `0x64`) version. The size
-cap (2 MiB) applies before decoding; trailing bytes and other versions are refused.
+cap (2 MiB) applies before decoding; trailing bytes, other versions and bytes that are not the
+decoded proof's own encoding (postcard accepts overlong varints) are refused.
 
 ## Measurements
 
@@ -110,14 +111,15 @@ A dealer proves once per election, and a verifier checks `ν` zero proofs.
 
 ## Tests
 
-`cargo test --release -p zero -- --test-threads=2` (26 tests):
+`cargo test --release -p zero -- --test-threads=2` (27 tests):
 - Python KATs (`scripts/kat.py`, `hashlib.shake_256` only) for `t_d` and for one sharing's `e` and `h`
   under a given ctx; parameter and package parsing checks.
 - Honest proofs for `(ν, θ, L)` in `(1,1,1)`, `(4,2,1)`, `(5,2,2)`, `(7,3,2)`, `(16,6,6)`, `(16,8,2)`;
   the shares open like ballot shares and interpolate to 0 from any `2θ − 1` wardens.
 - Binding: a ciphertext, the nonce, `e` or `h` changed after proving, another dealer index, eid or `θ`;
   a degree-4 dealing proved under `θ = 3` is refused under `θ = 2`.
-- Robustness: strict wire, 200 byte flips and truncations never panic, size cap.
+- Robustness: strict wire, an overlong varint refused, 200 byte flips and truncations never panic,
+  size cap.
 - Security: every shape up to `ν = 16`, `L = 6`, `θ = 8` keeps 100 conjectured bits (102.68 at P16,
   100.33 at P8).
 - Negative tests with their kill tests: nonzero constant (`ZERO-CONST`), degree too high and a wrong

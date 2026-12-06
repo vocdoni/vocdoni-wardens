@@ -548,6 +548,48 @@ fn wire_is_strict() {
     assert_ne!(crate::chunk::TALLY_PROOF_VERSION, TALLY_PROOF_VERSION);
 }
 
+/// `bytes` with the one-byte varint at `at` spelled in two bytes: postcard decodes it as before.
+fn overlong(bytes: &[u8], at: usize) -> Vec<u8> {
+    assert!(bytes[at] < 0x80, "a one-byte varint");
+    let mut out = bytes[..at].to_vec();
+    out.extend([bytes[at] | 0x80, 0x00]);
+    out.extend_from_slice(&bytes[at + 1..]);
+    out
+}
+
+/// One accepted byte string per proof: an overlong varint in the blob (its chunk count) or inside
+/// a chunk proof (its last `degree_bits`, ahead of the two PoW witnesses) is refused.
+#[test]
+fn wire_is_canonical() {
+    let fx = base(5);
+    let proof = fx.prove();
+    let long = overlong(&proof, 1);
+    assert_eq!(
+        postcard::from_bytes::<Vec<crate::chunk::BlobChunk>>(&long[1..])
+            .unwrap()
+            .len(),
+        fx.m()
+    );
+    assert!(matches!(
+        fx.verify(&long),
+        Err(TallyError::Wire("non-canonical encoding"))
+    ));
+    let mut blob = fx.blob(&proof);
+    let inner = &blob[1].1;
+    let at = inner.len() - 18;
+    let last = crate::chunk::decode_chunk(inner)
+        .unwrap()
+        .degree_bits
+        .last()
+        .copied();
+    assert_eq!(Some(usize::from(inner[at])), last);
+    blob[1].1 = overlong(inner, at);
+    assert!(matches!(
+        fx.verify(&encode_blob(&blob).unwrap()),
+        Err(TallyError::Wire("non-canonical encoding"))
+    ));
+}
+
 /// Truncations and byte flips of a valid proof are refused, and never by a panic.
 #[test]
 fn mutated_proofs_never_panic() {

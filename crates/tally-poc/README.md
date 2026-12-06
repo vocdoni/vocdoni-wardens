@@ -130,7 +130,9 @@ TallyVerifier::new(TallyParams::new(eid, lanes, theta)).verify(&public, &proof)?
 ```
 
 The blob is `TALLY_PROOF_VERSION || postcard([(C_{k+1} unless last, chunk proof)])` with
-`v2::TALLY_PROOF_VERSION` `0x5B` (P8) or `0x5C` (P16), never v1's `0x53`/`0x54`. The verifier checks
+`v2::TALLY_PROOF_VERSION` `0x5B` (P8) or `0x5C` (P16), never v1's `0x53`/`0x54`. The blob and every
+chunk proof must be their decoded values' own encoding (postcard accepts overlong varints; v1 too).
+The verifier checks
 `L`, the index, `X`, canonical counted `e`, `f~`, zero `e` and `S`, the zero entries (at least `θ`,
 one per dealer, each `ctx` its dealer's: `ballot_ctx(eid, t_d, nonce)` with the zero crate's
 `t_d = SHAKE256(76 02 0C 00 || eid || d)[0..32]`; RC1), then derives
@@ -391,7 +393,7 @@ profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 68 tests):
   some wardens prove and verify.
 - Protocol: an excluded entry counted, a zero entry omitted, `f~`, `e` or a zero `e` changed after
   proving, chunk counts not derived, chunks spliced from another freeze digest or reordered; strict
-  wire, mutated proofs never panic, input checks; `θ − 1` zero entries, a dealer twice, a `ctx`
+  and canonical wire, mutated proofs never panic, input checks; `θ − 1` zero entries, a dealer twice, a `ctx`
   not its dealer's and dealer 0 refused by both sides; ZK (masked terminals, two proofs differ).
 - Security: every full chunk shape (dense, sparse, first, zero) for `L = 1..6` keeps
   `100 + log2(4096)` bits with its terms summed under `TALLY_V2_PROFILE` and not under v1's; a tally
