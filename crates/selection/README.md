@@ -109,11 +109,11 @@ between chunks in salted boundary commitments
 with chunk `x + 1`'s first.
 
 **Wire.** `SELECTION_PROOF_VERSION || postcard({ n_selected, [(D_x, C_{x+1} unless last, chunk
-proof)] })`, version `0x86` (P16) or `0x85` (P8) (`0x83`/`0x84` are retired). The verifier checks the public input, caps the
-blob at `m·(3 MiB + 96) + 32` bytes before decoding, requires the blob and every chunk proof to
-re-encode to exactly their bytes (postcard decodes overlong varints, so this makes one byte string
-per proof), refuses another chunk count or a boundary on the wrong chunk, derives `T`, and verifies
-every chunk against the public side it builds itself.
+proof)] })`, version `0x86` (P16) or `0x85` (P8); `0x83`/`0x84` are retired. The verifier checks
+the public input, caps the blob at `m·(3 MiB + 96) + 32` bytes before decoding, requires the blob
+and every chunk proof to re-encode to exactly their bytes (postcard decodes overlong varints, so
+this makes one byte string per proof), refuses another chunk count or a boundary on the wrong
+chunk, derives `T`, and verifies every chunk against the public side it builds itself.
 
 **Hard cap.** Until the cross-chunk design is audited (RC2), `N ≤ MAX_ENTRIES = 2^16` and
 `|census| + |dummies| ≤ 2^20`; the verifier refuses more. The wardens params and the hub must

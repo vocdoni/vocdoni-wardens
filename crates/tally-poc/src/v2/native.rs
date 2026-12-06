@@ -153,7 +153,7 @@ pub enum RelationError {
     #[error("the exclusion list is not strictly increasing positions of the log")]
     Excluded,
     #[error(
-        "fewer than theta zero entries, a dealer twice or outside 1..=nu, or a ctx that is not its dealer's"
+        "fewer than theta zero entries, a dealer twice or outside 1..=nu, or a ctx not its dealer's"
     )]
     Dealers,
     #[error("item {0}: h does not match the key")]
