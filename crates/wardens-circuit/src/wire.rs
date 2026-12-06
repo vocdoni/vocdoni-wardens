@@ -1,5 +1,5 @@
 //! Proof wire format and size caps: `PROOF_VERSION || postcard(BatchProof)`. Decoding checks the
-//! size cap first and rejects trailing or missing bytes.
+//! size cap first and rejects trailing or missing bytes and non-canonical encodings.
 
 use p3_batch_stark::BatchProof;
 
@@ -22,6 +22,8 @@ pub enum WireError {
     Postcard(postcard::Error),
     #[error("trailing bytes after the proof")]
     TrailingBytes,
+    #[error("proof bytes are not the proof's own encoding")]
+    NonCanonical,
 }
 
 /// Encodes `p` as `PROOF_VERSION || postcard(p)`.
@@ -47,6 +49,10 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
     let (proof, remainder) = postcard::take_from_bytes(body).map_err(WireError::Postcard)?;
     if !remainder.is_empty() {
         return Err(WireError::TrailingBytes);
+    }
+    let proof: BatchProof<Config> = proof;
+    if postcard::serialize_with_flavor(&proof, Exact::new(body)) != Ok(true) {
+        return Err(WireError::NonCanonical);
     }
     Ok(proof)
 }
@@ -210,6 +216,27 @@ mod tests {
             decode_proof(&bytes),
             Err(WireError::TrailingBytes)
         ));
+    }
+
+    /// The last `degree_bits` (17 bytes before the end, ahead of the two PoW witnesses) spelled
+    /// as a two-byte varint decodes to the same proof and is refused.
+    #[test]
+    fn overlong_varint_is_rejected() {
+        let f = fixture();
+        let at = f.bytes.len() - 18;
+        assert!(f.bytes[at] < 0x80, "a one-byte varint");
+        let mut long = f.bytes[..at].to_vec();
+        long.extend([f.bytes[at] | 0x80, 0x00]);
+        long.extend_from_slice(&f.bytes[at + 1..]);
+        let last = |b: &[u8]| {
+            postcard::from_bytes::<BatchProof<Config>>(&b[1..])
+                .unwrap()
+                .degree_bits
+                .last()
+                .copied()
+        };
+        assert_eq!(last(&long), last(&f.bytes));
+        assert!(matches!(decode_proof(&long), Err(WireError::NonCanonical)));
     }
 
     #[test]

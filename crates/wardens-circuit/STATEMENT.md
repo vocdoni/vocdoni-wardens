@@ -30,6 +30,8 @@ order: table `i` receives the blind pair of table `i−1 mod m`.
 
 Proof bytes: `PROOF_VERSION (0x04 for P8, 0x14 for P16) || postcard(BatchProof)`. The size cap applies before decoding;
 trailing or missing bytes and any other version are rejected, the package v2 statement's `0x03` and `0x13` included.
+Bytes that are not the decoded proof's own encoding (postcard accepts overlong varints) are rejected too
+(`WireError::NonCanonical`).
 
 Verification, in order: decode the proof; the statement and its setup are the election's, built
 once from the policy and the trusted CSP key (`tr` for T_sponge, `Â`, `T̂` for T_poly); public
