@@ -86,7 +86,8 @@ impl CheckedComplaints {
         set: &ExclusionSet,
         verifier: &dyn ComplaintVerifier,
     ) -> Digest {
-        // The verifier's address: the same object must check what it vouched for.
+        // The verifier's address: the same object must check what it vouched for. Zero-sized
+        // verifiers may share one, and wrapping it in between fails closed (L3).
         let addr = std::ptr::from_ref(verifier).cast::<()>() as usize as u64;
         wardens_crypto::h(
             "sdk-checked-complaints",

@@ -114,6 +114,23 @@ pub fn split_for_submission(
     out
 }
 
+/// Seconds past an epoch boundary a waiting package is given to be logged: that epoch's
+/// custody round.
+const SETTLE_GRACE: u64 = 30;
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The first epoch boundary after `now` (epochs end every `epoch_secs` from `start`).
+fn next_boundary(p: &ElectionParams, now: u64) -> u64 {
+    let e = u64::from(p.revotes.epoch_secs.max(1));
+    let n = now.saturating_sub(p.start) / e + 1;
+    p.start.saturating_add(n.saturating_mul(e))
+}
+
 /// Positions to drop from a retried batch, with its held and its already logged digests.
 type SettledPositions = (
     std::collections::BTreeSet<usize>,
@@ -206,6 +223,7 @@ impl Sequencer {
                 waited += d;
             }
             attempt += 1;
+            let sent = unix_secs();
             let (res, hint) = self.client.submit_batch_hinted(&req).await;
             let res = match res {
                 Ok(resp) => self.check(keys, &packages, &resp).map(|()| resp),
@@ -251,7 +269,7 @@ impl Sequencer {
                             _ => Err(SdkError::Api(e)),
                         }
                     } else if keys.params.verified() {
-                        self.settled_copy(keys, &packages, e).await
+                        self.settled_copy(keys, &packages, e, sent).await
                     } else {
                         Err(SdkError::Api(e))
                     }
@@ -377,26 +395,42 @@ impl Sequencer {
 
     /// Verified elections, by `GET /packages`: the verified certificates of the batches that
     /// logged the packages not held or rejected (those are listed as left out), the first
-    /// answer's refusal if none was logged, else `dup` unchanged.
+    /// answer's refusal if none was logged, else `dup` unchanged. An `Unknown` package may still
+    /// wait for its epoch (the hub refuses a repeat at once), so it is polled until
+    /// [`SETTLE_GRACE`] past the first boundary after `sent`; an epoch-end refusal stops sooner.
     async fn settled_copy(
         &self,
         keys: &VerifiedKeySet,
         packages: &[Vec<u8>],
         dup: ApiError,
+        sent: u64,
     ) -> Result<BatchCommittedResponse, SdkError> {
         use wardens_protocol::wire::PackageStatus;
         let id = keys.params.election_id;
         let digests = package_digests(packages);
-        let (mut out, mut batches) = (Vec::new(), std::collections::BTreeSet::new());
-        for d in &digests {
-            match self.client.package_status(&id, d).await? {
-                PackageStatus::Logged { batch_no, .. } => {
-                    batches.insert(batch_no);
+        let deadline = next_boundary(&keys.params, sent).saturating_add(SETTLE_GRACE);
+        let (out, batches) = loop {
+            let mut waiting = false;
+            let (mut out, mut batches) = (Vec::new(), std::collections::BTreeSet::new());
+            for d in &digests {
+                match self.client.package_status(&id, d).await? {
+                    PackageStatus::Logged { batch_no, .. } => {
+                        batches.insert(batch_no);
+                    }
+                    PackageStatus::Quarantined { .. } | PackageStatus::Rejected { .. } => {
+                        out.push(*d)
+                    }
+                    PackageStatus::Unknown => waiting = true,
                 }
-                PackageStatus::Quarantined { .. } | PackageStatus::Rejected { .. } => out.push(*d),
-                PackageStatus::Unknown => return Err(SdkError::Api(dup)),
             }
-        }
+            if !waiting {
+                break (out, batches);
+            }
+            if unix_secs() >= deadline {
+                return Err(SdkError::Api(dup));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
         if batches.is_empty() {
             let errors = (0..u32::try_from(out.len()).unwrap_or(u32::MAX))
                 .map(|p| (p, AdmissionError::Quarantined))
