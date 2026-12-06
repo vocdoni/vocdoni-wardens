@@ -17,7 +17,8 @@ following about that package, with everything secret kept private (the votes, th
 Shamir polynomials, the keys `K_i` and the credential signature).
 
 1. The voter has a CSP credential. The election's CSP signed, with ML-DSA-65, the raw tuple
-   `eid || voter_id || weight` (weight as a u64, little endian). There is no credential digest:
+   `eid || voter_id || weight` (weight as a u64, little endian), for the voter_id of the voter's
+   enrolment secret (item 5). There is no credential digest:
    the tuple goes straight into `μ`. The whole FIPS 204 verification runs in the STARK: `μ = SHAKE256(tr || 0 || 0 || M)`, the lattice
    relation `A·z − c·t1·2^13`, the norm bound `‖z‖∞ ≤ 524091`, Decompose and UseHint, at most 55
    hints, `c̃ = SHAKE256(μ || w1Encode(w1))`, and `c = SampleInBall(c̃)` with every rejected and
@@ -34,16 +35,25 @@ Shamir polynomials, the keys `K_i` and the credential signature).
    share `s_i = f(i)`. Warden `i` has one SHAKE256 stream (package v3), keyed with `K_i` and bound
    to the ballot through `ctx`: its first 32 bytes are the commitment `h_i` and the next 16-byte
    chunks the masks, so `e_i = s_i + mask_i`. `h_i` binds `K_i` only, not the shares. Each warden's
-   stream is one Keccak permutation in the STARK. `ctx` is `BLAKE3(eid || voter_id || nonce)`
-   under the wardens `ballot-ctx` tag; the verifier computes it from the package, and the proof
-   never contains it as a free value.
+   stream is one Keccak permutation in the STARK. `ctx` is `BLAKE3(eid || t || nonce)` under the
+   wardens `ballot-ctx` tag, with `t` the handle of item 5; the verifier computes it from the
+   package, and the proof never contains it as a free value.
+5. The voter_id is the voter's, and stays hidden (ballot proof v4, hidden revotes). The voter
+   generates and keeps a 32-byte enrolment secret `sk_v`; `voter_id =
+   SHAKE256(76 02 08 00 || sk_v)[0..32]` is what the CSP signs, so the CSP, which never sees
+   `sk_v`, cannot vote for an enrolled voter. The package carries, where it used to carry
+   voter_id, the handle `t = SHAKE256(76 02 07 00 || eid || voter_id || rho)[0..32]`, with `rho`
+   32 fresh random bytes per submission. The STARK derives voter_id from `sk_v`, uses that same
+   voter_id in the credential tuple and in `t`, and makes `t` public; `sk_v`, `rho` and voter_id
+   stay private, so two submissions of one voter do not link through the proof or `t`. Each is
+   one more Keccak permutation.
 
 Together these are the seven checks of the masked-shares paper: the vote range comes from the
 ballot mode, the degree bound and the shares from item 4, the masks and their origin from the
-public `e_i` and `h_i`, and freshness from `eid`, `voter_id` and `nonce`, which go into `ctx` and so into every hash.
+public `e_i` and `h_i`, and freshness from `eid`, `t` and `nonce`, which go into `ctx` and so into every hash.
 A voter who shifts the shares by `δ_i = g(i)` (the attack that moves the tally) fails item 4.
 
-The public inputs are the policy digest, `eid`, `voter_id`, `nonce`, `ctx`, the package digest
+The public inputs are the policy digest, `eid`, the handle `t`, `nonce`, `ctx`, the package digest
 (the wardens `pkg_digest` of the whole package, ciphertexts included), every `e_i` and every
 `h_i`. The verifier rebuilds them from the package and its own copy of the policy. It never reads
 them from the proof.
@@ -120,7 +130,8 @@ splits each lane tally back into 10-bit slots.
 ### Census and election setup order
 
 The census is a registration census. The order is: compute the election ID, issue the CSP
-credentials (which collects the voter IDs), fix the census from those IDs, register the policy
+credentials (each voter derives its voter ID from its enrolment secret and gives the CSP only the
+ID; issuance collects the IDs), fix the census from those IDs, register the policy
 with the hub's `StarkValidator` (and, in a verified election, with every warden's), then create
 the election. A credential issued after the census was fixed is still valid, but the hub refuses
 that voter as not in the census. With the production binaries, registering means installing the
@@ -313,10 +324,10 @@ exceeds what it proves before `ready_deadline` (default 30 min): about `complain
 left after it caught up) / 0.9 s at P16, so about 4 × 1800 / 0.9 ≈ 8,000 packages for a warden
 back at the close with 4 threads and 64,000 with 32 cores, and only while q of the other wardens
 can still ack them at admission (vocdoni-wardens README, "Sizing"). Each bad package needs its own
-census credential and a valid ballot proof, and names its `voter_id` publicly.
+census credential and a valid ballot proof, and its handle opens to a census voter_id at the hub.
 
 Five runs in `crates/e2e/tests/verified.rs` use the real ballot, complaint and tally proofs at
-ν = 5, θ = 3:
+ν = 5, θ = 3 (ignored until the wardens package v4 lands; see [Measured numbers](#measured-numbers)):
 
 - Rejected at admission. Voter 6 swaps the ciphertexts of wardens 1 and 2 for fresh ones, voter 7
   flips a bit in those of wardens 3 and 4, and voter 8 copies voter 0's ciphertexts of wardens 4
@@ -341,7 +352,7 @@ Five runs in `crates/e2e/tests/verified.rs` use the real ballot, complaint and t
 
 | Crate | What it holds |
 |---|---|
-| `crates/ballot` | No Plonky3. Ballot modes and their native check, policy and its digest, packing and the tally decoder, public-value layout, witness encoding, and the native references: `shake_ref` (the per-warden SHAKE256 stream permutation that gives `h_i` and the masks), `keccak_ref`, `mldsa_ref` (ML-DSA-65 verification that records the witness), `rq_ref` and `cspvk` (the constants derived from the CSP key). |
+| `crates/ballot` | No Plonky3. Ballot modes and their native check, policy and its digest, packing and the tally decoder, public-value layout, witness encoding, and the native references: `shake_ref` (the per-warden SHAKE256 stream permutation that gives `h_i` and the masks), `handle` (`voter_id_from_secret` and the handle `t`), `keccak_ref`, `mldsa_ref` (ML-DSA-65 verification that records the witness), `rq_ref` and `cspvk` (the constants derived from the CSP key). |
 | `crates/circuit` | The tables, the statement, the prover and verifier (`ElectionCircuit`), the proof wire format, the hub's `StarkValidator` and the voter's `build_ballot`. `STATEMENT.md` documents the AIR. |
 | `crates/wasm` | The wasm-bindgen entry `prove(policy, package, witness, credential)`, its timed variant, and the timing harness (`run.mjs`, examples `fixture`, `native`, `verify`). |
 | `crates/tally-poc` | The warden tally proof: one chunk proves that warden `i`'s shares of `n` counted ballots move a committed subtotal forward, chained into one proof per warden; `tally_poc::wardens` implements the wardens `TallyProver` and `TallyVerifier` with it. `README.md` has the statement and the numbers. |
@@ -365,8 +376,8 @@ buses with tagged tuples:
 | Table | Rows | Job |
 |---|---|---|
 | T_ballot | 128 | Ballot-mode rules, weight range, packing |
-| T_tmss | 128 | Shamir evaluation, the SHAKE256 stream block of each warden (`h_i` and masks), credential tuple |
-| T_keccak | 512 or 1024 | `10 + ν` Keccak-f permutations (upstream `KeccakAir`, unmodified) |
+| T_tmss | 128 | Shamir evaluation, the SHAKE256 stream block of each warden (`h_i` and masks), voter_id from `sk_v`, the handle `t`, credential tuple |
+| T_keccak | 512 or 1024 | `10 + ν + 2` Keccak-f permutations (upstream `KeccakAir`, unmodified) |
 | T_sponge | 256 | SHAKE256 absorb and squeeze for `μ`, `c̃` and the SampleInBall block (ten permutations) |
 | T_sib | 256 | SampleInBall, step by step, with FIPS 204 rejection |
 | T_poly | 256 | `A·z − c·t1·2^13` at the 256 roots of `X^256 + 1`, norm bounds, Decompose, UseHint, `w1` |
@@ -374,7 +385,7 @@ buses with tagged tuples:
 ```mermaid
 flowchart LR
   Ballot["T_ballot<br/>mode rules, packing"]
-  Tmss["T_tmss<br/>Shamir, stream blocks, credential tuple"]
+  Tmss["T_tmss<br/>Shamir, stream blocks, voter_id, handle, credential tuple"]
   Keccak["T_keccak<br/>Keccak-f"]
   Sponge["T_sponge<br/>SHAKE256"]
   Sib["T_sib<br/>SampleInBall"]
@@ -382,7 +393,7 @@ flowchart LR
 
   Ballot -- "ballot_out (weight, lanes)" --> Tmss
   Keccak -- "keccak (permutation in/out)" --> Tmss
-  Tmss -- "cred (voter_id, weight)" --> Sponge
+  Tmss -- "cred (private voter_id, weight)" --> Sponge
   Keccak -- "keccak (permutation in/out)" --> Sponge
   Poly -- "w1 (w1Encode limbs)" --> Sponge
   Sponge -- "sib_sign, sib_byte (squeeze block)" --> Sib
@@ -490,7 +501,11 @@ flat, and ν = 16 costs the same as ν = 12.
 The end-to-end test (`crates/e2e/tests/full.rs`) uses 5 wardens, threshold 3, 8 fields and 24
 voters: CSP issuance, a real hub and five warden nodes in one process, two revotes, and four
 forged envelopes (another voter's proof, no proof, a credential from a foreign CSP, a voter
-outside the census), all rejected at admission.
+outside the census), all rejected at admission. It and the verified runs, like the node smoke
+test, are ignored until the wardens package v4 lands: the pinned hub admits a package only if its
+identity field is `voter_id(voter_pk)` and in the census, and a ballot v4 package carries the
+handle there. `pinned_hub_refuses_ballot_v4_handles` checks that refusal, and that the hub's own
+validator accepts the proofs, on a real cluster.
 
 ## Running it
 

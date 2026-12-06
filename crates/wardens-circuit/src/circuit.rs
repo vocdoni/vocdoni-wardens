@@ -5,13 +5,15 @@
 use std::sync::Arc;
 
 use ballot::cspvk::CspVk;
+use ballot::handle::handle;
 use ballot::mldsa_ref::{MldsaError, MldsaWitness, credential_message, verify_with_witness};
 use ballot::params::StarkElectionParams;
 use ballot::public::{LayoutError, public_values};
+use ballot::witness::VoterWitness;
 use csp::Credential;
 use p3_batch_stark::{BatchProof, ProverData};
 use p3_field::PrimeCharacteristicRing;
-use wardens_protocol::package::{Package, PackageWitness};
+use wardens_protocol::package::Package;
 
 use crate::blind::{self, RingValues};
 use crate::config::{Config, ConfigError, ProverConfig, PublicConfig, Val};
@@ -36,6 +38,9 @@ pub enum ProveError {
     Exhausted,
     #[error("package is for another election or voter")]
     Package,
+    /// The enrolment secret and rho do not give the package's handle.
+    #[error("package handle is not the voter's")]
+    Handle,
     #[error(transparent)]
     Witness(#[from] WitnessError),
     #[error(transparent)]
@@ -173,7 +178,7 @@ impl ElectionCircuit {
         &self,
         cfg: &ProverConfig,
         pkg: &Package,
-        w: &PackageWitness,
+        w: &VoterWitness,
         cred: &Credential,
     ) -> Result<Vec<u8>, ProveError> {
         self.prove_timed(cfg, pkg, w, cred, &no_clock)
@@ -186,12 +191,12 @@ impl ElectionCircuit {
         &self,
         cfg: &ProverConfig,
         pkg: &Package,
-        w: &PackageWitness,
+        w: &VoterWitness,
         cred: &Credential,
         now: &dyn Fn() -> f64,
     ) -> Result<(Vec<u8>, ProvePhases), ProveError> {
         let mut clock = Clock::new(now);
-        let checked = self.check(pkg, cred)?;
+        let checked = self.check(pkg, w, cred)?;
         clock.phases.witness_ms += clock.lap();
         let Proved { proof, traces } = self.prove_checked(cfg, pkg, w, checked, &mut clock)?;
         drop(traces);
@@ -209,27 +214,38 @@ impl ElectionCircuit {
         &self,
         cfg: &ProverConfig,
         pkg: &Package,
-        w: &PackageWitness,
+        w: &VoterWitness,
         cred: &Credential,
     ) -> Result<Proved, ProveError> {
-        let checked = self.check(pkg, cred)?;
+        let checked = self.check(pkg, w, cred)?;
         self.prove_checked(cfg, pkg, w, checked, &mut Clock::new(&no_clock))
     }
 
-    /// The native checks: package of this election, credential of this voter within
-    /// `max_weight`, and the ML-DSA witness of its signature.
-    fn check(&self, pkg: &Package, cred: &Credential) -> Result<Checked, ProveError> {
+    /// The native checks: package of this election whose handle the enrolment secret and rho
+    /// give, credential of the secret's voter_id within `max_weight`, and the ML-DSA witness of
+    /// its signature.
+    fn check(
+        &self,
+        pkg: &Package,
+        w: &VoterWitness,
+        cred: &Credential,
+    ) -> Result<Checked, ProveError> {
         let p = &self.params;
-        if pkg.election_id != p.wardens.election_id {
+        let eid = &p.wardens.election_id;
+        if pkg.election_id != *eid {
             return Err(ProveError::Package);
         }
+        let vid = w.handle.voter_id();
+        if handle(eid, &vid, &w.handle.rho) != pkg.voter_id {
+            return Err(ProveError::Handle);
+        }
         let weight = cred
-            .verify(&p.csp_pk, &pkg.election_id, &pkg.voter_id)
+            .verify(&p.csp_pk, eid, &vid)
             .map_err(ProveError::Credential)?;
         if weight > p.max_weight {
             return Err(ProveError::Weight);
         }
-        let msg = credential_message(&pkg.election_id, &pkg.voter_id, weight);
+        let msg = credential_message(eid, &vid, weight);
         let mldsa = verify_with_witness(&self.vk, &msg, &cred.signature).map_err(|e| match e {
             MldsaError::Exhausted => ProveError::Exhausted,
             e => ProveError::Mldsa(e),
@@ -246,7 +262,7 @@ impl ElectionCircuit {
         &self,
         cfg: &ProverConfig,
         pkg: &Package,
-        w: &PackageWitness,
+        w: &VoterWitness,
         weight: u64,
         mldsa: Option<Box<MldsaWitness>>,
     ) -> Result<Proved, ProveError> {
@@ -261,7 +277,7 @@ impl ElectionCircuit {
         &self,
         cfg: &ProverConfig,
         pkg: &Package,
-        w: &PackageWitness,
+        w: &VoterWitness,
         checked: Checked,
         clock: &mut Clock,
     ) -> Result<Proved, ProveError> {
@@ -391,7 +407,7 @@ mod l0_tests {
         C.get_or_init(|| ElectionCircuit::new(fx().policy.clone()).unwrap())
     }
 
-    fn ballot(voter: usize, weight: u64) -> (Package, PackageWitness) {
+    fn ballot(voter: usize, weight: u64) -> (Package, VoterWitness) {
         let (_, pkg, w) = fx().ballot(voter, &VOTES, weight, &mut StdRng::seed_from_u64(8));
         (pkg, w)
     }
@@ -455,13 +471,7 @@ mod l0_tests {
 
     /// `m` proved for `pkg` with the native checks bypassed: the STARK rejects with `want`, and
     /// so does `verify` on the encoded proof.
-    fn assert_rejected(
-        pkg: &Package,
-        w: &PackageWitness,
-        weight: u64,
-        m: MldsaWitness,
-        want: &str,
-    ) {
+    fn assert_rejected(pkg: &Package, w: &VoterWitness, weight: u64, m: MldsaWitness, want: &str) {
         let cfg = ProverConfig::from_os().unwrap();
         let p = (l0().prove_witness(&cfg, pkg, w, weight, Some(Box::new(m)))).unwrap();
         match l0().verify_statement(pkg, &p.proof) {
@@ -479,7 +489,7 @@ mod l0_tests {
     fn neg_tmss_cred_other_weight_l0() {
         let (pkg, w) = ballot(0, WEIGHT + 1);
         let sig = fx().credential(0, WEIGHT).signature;
-        let (eid, vid) = (pkg.election_id, pkg.voter_id);
+        let (eid, vid) = (pkg.election_id, w.handle.voter_id());
         let m = || mldsa(l0().vk(), &eid, &vid, WEIGHT, &sig);
         assert_rejected(&pkg, &w, WEIGHT + 1, m(), LOOKUP);
         let m = responge(m(), &eid, &vid, WEIGHT + 1);
@@ -496,8 +506,51 @@ mod l0_tests {
         let eid = pkg.election_id;
         let m = || mldsa(l0().vk(), &eid, &other, WEIGHT, &sig);
         assert_rejected(&pkg, &w, WEIGHT, m(), LOOKUP);
-        let m = responge(m(), &eid, &pkg.voter_id, WEIGHT);
+        let m = responge(m(), &eid, &fx().voter_id(0), WEIGHT);
         assert_rejected(&pkg, &w, WEIGHT, m, LOOKUP);
+    }
+
+    /// Voter 1's enrolment secret with voter 0's credential: T_tmss derives and sends voter 1's
+    /// id (`cred`). With voter 1's own credential and voter 0's handle, only the handle is
+    /// wrong (`HDL-T`).
+    #[test]
+    fn l0_enrolment_secret_of_another_voter_is_rejected() {
+        let cfg = ProverConfig::from_os().unwrap();
+        let (pkg1, w1) = ballot(1, WEIGHT);
+        let eid = pkg1.election_id;
+        let cred = fx().credential(0, WEIGHT);
+        let res = l0().prove(&cfg, &pkg1, &w1, &cred);
+        assert!(matches!(res, Err(ProveError::Credential(_))), "{res:?}");
+        let m = mldsa(l0().vk(), &eid, &fx().voter_id(0), WEIGHT, &cred.signature);
+        assert_rejected(&pkg1, &w1, WEIGHT, m, LOOKUP);
+        let (pkg0, mut w) = ballot(0, WEIGHT);
+        w.handle.sk_v = fx().secrets[1];
+        let cred = fx().credential(1, WEIGHT);
+        let res = l0().prove(&cfg, &pkg0, &w, &cred);
+        assert!(matches!(res, Err(ProveError::Handle)), "{res:?}");
+        let m = mldsa(l0().vk(), &eid, &fx().voter_id(1), WEIGHT, &cred.signature);
+        assert_rejected(&pkg0, &w, WEIGHT, m, OOD);
+    }
+
+    /// The package's handle under another rho, or the voter's handle in another election: the
+    /// trace's handle row is not the public one (`HDL-T`).
+    #[test]
+    fn l0_handle_of_another_rho_or_election_is_rejected() {
+        let (pkg, mut w) = ballot(0, WEIGHT);
+        let cred = fx().credential(0, WEIGHT);
+        let vid = fx().voter_id(0);
+        let cfg = ProverConfig::from_os().unwrap();
+        let mut eid = pkg.election_id;
+        eid[31] ^= 1;
+        let mut t_pkg = pkg.clone();
+        t_pkg.voter_id = handle(&eid, &vid, &w.handle.rho);
+        let res = l0().prove(&cfg, &t_pkg, &w, &cred);
+        assert!(matches!(res, Err(ProveError::Handle)), "{res:?}");
+        w.handle.rho[0] ^= 1;
+        let res = l0().prove(&cfg, &pkg, &w, &cred);
+        assert!(matches!(res, Err(ProveError::Handle)), "{res:?}");
+        let m = mldsa(l0().vk(), &pkg.election_id, &vid, WEIGHT, &cred.signature);
+        assert_rejected(&pkg, &w, WEIGHT, m, OOD);
     }
 
     /// A credential the same CSP signed for another election: T_sponge's fixed eid is not the
@@ -508,10 +561,10 @@ mod l0_tests {
         let mut other = pkg.election_id;
         other[0] ^= 1;
         let allow = Allowlist::from_csv(other, &format!("other-election,{WEIGHT}\n")).unwrap();
+        let vid = fx().voter_id(0);
         let cred = (fx().csp)
-            .issue(&allow, &other, &"other-election".into(), &pkg.voter_id)
+            .issue(&allow, &other, &"other-election".into(), &vid)
             .unwrap();
-        let vid = pkg.voter_id;
         let m = || mldsa(l0().vk(), &other, &vid, WEIGHT, &cred.signature);
         assert_rejected(&pkg, &w, WEIGHT, m(), OOD);
         let m = responge(m(), &pkg.election_id, &vid, WEIGHT);
@@ -526,9 +579,10 @@ mod l0_tests {
         let eid = pkg.election_id;
         let csp = Issuer::new(CspSigningKey::from_seed(&[0x42; 32]), MemoryStore::new());
         let allow = Allowlist::from_csv(eid, &format!("x,{WEIGHT}\n")).unwrap();
-        let cred = csp.issue(&allow, &eid, &"x".into(), &pkg.voter_id).unwrap();
+        let vid = fx().voter_id(0);
+        let cred = csp.issue(&allow, &eid, &"x".into(), &vid).unwrap();
         let vk = CspVk::new(&csp.public_key()).unwrap();
-        let m = mldsa(&vk, &eid, &pkg.voter_id, WEIGHT, &cred.signature);
+        let m = mldsa(&vk, &eid, &vid, WEIGHT, &cred.signature);
         assert_rejected(&pkg, &w, WEIGHT, m, OOD);
     }
 
@@ -540,7 +594,7 @@ mod l0_tests {
         let (pkg, w) = ballot(0, WEIGHT);
         let c = l0();
         let (s, st) = (&c.cached, &c.cached.statement);
-        let checked = c.check(&pkg, &fx().credential(0, WEIGHT)).unwrap();
+        let checked = c.check(&pkg, &w, &fx().credential(0, WEIGHT)).unwrap();
         let mut bw = BallotWitness::new(&c.params, st, &pkg, &w, WEIGHT).unwrap();
         bw = bw.with_credential(checked.mldsa.unwrap());
         let traces = bw
