@@ -784,10 +784,9 @@ fn terminals_are_masked() {
     }
 }
 
-/// Every full chunk shape (603 consecutive entries and 76 pad blocks, the sparsest log chunk, the
-/// first chunk, a full zero chunk) for every lane count fills `2^14` T_keccak rows and keeps 100
-/// bits plus `log2(MAX_CHUNKS)`, all its terms summed; relation v1's profile does not. One entry
-/// more does not fit the budget.
+/// Every full chunk shape (dense, sparse, first, zero) for every lane count fills `2^14` T_keccak
+/// rows and keeps `100 + log2(MAX_CHUNKS)` bits with its terms summed, which v1's profile does
+/// not; one entry more does not fit the budget.
 #[test]
 fn full_chunks_keep_100_bits() {
     let need = 100.0 + (MAX_CHUNKS as f64).log2();

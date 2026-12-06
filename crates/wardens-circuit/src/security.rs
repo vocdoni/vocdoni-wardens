@@ -115,7 +115,7 @@ pub fn conjectured_terms(profile: &Profile, i: &Instance) -> Vec<(&'static str, 
         .collect()
 }
 
-/// `−log2(Σ_t 2^−bits_t)`: the union bound of error terms given in bits.
+/// The union bound of error terms given in bits: `−log2` of the sum of every `2^−bits_t`.
 pub fn union_bits(bits: impl IntoIterator<Item = f64>) -> f64 {
     let bits: Vec<f64> = bits.into_iter().collect();
     let lo = bits.iter().copied().fold(f64::INFINITY, f64::min);
