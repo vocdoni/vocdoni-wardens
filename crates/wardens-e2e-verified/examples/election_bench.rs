@@ -1,8 +1,9 @@
 //! End-to-end timing of one verified election with hidden revotes (root README, "Measured
 //! numbers"): a real hub and ν warden nodes in this process, every real proof system. The tally
-//! proofs run one at a time, so each warden's time is its own and memory stays at one proof's.
+//! proofs run one at a time, so each warden's time is its own and memory stays at one proof's. An
+//! epoch's submission stays under the 48 MiB verified batch cap (about 30 ballots).
 //!
-//! `VOTERS=200 REVOTE_PCT=20 NU=7 THETA=3 PER_EPOCH=50 E2E_PROVE_THREADS=8 \
+//! `VOTERS=200 REVOTE_PCT=20 NU=7 THETA=3 PER_EPOCH=25 E2E_PROVE_THREADS=8 \
 //!   cargo run --release -p e2e --example election_bench`
 
 #[path = "../tests/common/mod.rs"]
@@ -143,7 +144,7 @@ fn mode() -> BallotMode {
 async fn main() {
     let (voters, pct) = (env("VOTERS", 200), env("REVOTE_PCT", 20));
     let (nu, theta) = (env("NU", 7) as u8, env("THETA", 3) as u8);
-    let per_epoch = env("PER_EPOCH", 50).max(1);
+    let per_epoch = env("PER_EPOCH", 25).max(1);
     let (dummy_t, sel_t, zero_t, tally_t) = (
         Times::default(),
         Times::default(),
