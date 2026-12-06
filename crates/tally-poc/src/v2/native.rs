@@ -7,7 +7,7 @@ use core::ops::Range;
 use ballot::keccak_ref::shake256;
 use p3_field::{PrimeCharacteristicRing, PrimeField64};
 use wardens_crypto::ballot_ctx;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::Val;
 use crate::native::{
@@ -451,21 +451,27 @@ fn weighted_sum(
     kf: &[u8; 32],
     items: &[Item],
     keys: &[[u8; 32]],
-) -> Result<Vec<u64>, RelationError> {
+) -> Result<Zeroizing<Vec<u64>>, RelationError> {
     let mut sum = vec![0u64; lanes];
     for (v, (it, key)) in items.iter().zip(keys).enumerate() {
         let b = it.ballot();
         let (h, masks) = open(warden, key, &b.ctx, lanes);
+        let masks = Zeroizing::new(masks);
         if h != b.h {
+            sum.zeroize();
             return Err(RelationError::H(v));
         }
         let f = Val::from_u64(weight(warden, kf, it));
-        let s: Vec<u64> = (b.e.iter().zip(&masks))
-            .map(|(&e, &m)| (f * Val::from_u64(share(e, m))).as_canonical_u64())
-            .collect();
-        sum = add(&sum, &s);
+        let s: Zeroizing<Vec<u64>> = Zeroizing::new(
+            (b.e.iter().zip(masks.iter()))
+                .map(|(&e, &m)| (f * Val::from_u64(share(e, m))).as_canonical_u64())
+                .collect(),
+        );
+        let next = add(&sum, &s);
+        sum.zeroize();
+        sum = next;
     }
-    Ok(sum)
+    Ok(Zeroizing::new(sum))
 }
 
 /// The chunk relation: every `h_v` opens under `K_v`, `hf` under `Kf`; the start is 0 at `k = 0`
@@ -480,10 +486,10 @@ pub fn check_chunk(p: &ChunkPublic, w: &ChunkWitness) -> Result<(), RelationErro
     if flag_tag(p.warden, &w.kf) != p.hf {
         return Err(RelationError::Hf);
     }
-    let sum = add(
+    let sum = Zeroizing::new(add(
         &w.s_in,
         &weighted_sum(p.warden, l, &w.kf, &p.items, &w.keys)?,
-    );
+    ));
     match p.c_in {
         None if w.s_in.iter().any(|&x| x != 0) => return Err(RelationError::ZeroStart),
         Some(c) if commit(p.warden, &p.t, p.k, &w.s_in, &w.r_in) != c => {
@@ -491,7 +497,7 @@ pub fn check_chunk(p: &ChunkPublic, w: &ChunkWitness) -> Result<(), RelationErro
         }
         _ => {}
     }
-    if sum != w.s_out {
+    if *sum != w.s_out {
         return Err(RelationError::Sum);
     }
     match &p.end {
@@ -534,11 +540,12 @@ pub fn tally_sum(
 ) -> Result<Vec<u64>, RelationError> {
     let chunks = p.chunk_items(lanes, usize::MAX)?;
     let items: Vec<Item> = chunks.into_iter().flatten().collect();
-    let keys: Vec<[u8; 32]> = s.keys.iter().chain(s.zero_keys).copied().collect();
+    let keys: Zeroizing<Vec<[u8; 32]>> =
+        Zeroizing::new(s.keys.iter().chain(s.zero_keys).copied().collect());
     if keys.len() != items.len() {
         return Err(RelationError::Shape);
     }
-    weighted_sum(p.warden, lanes, s.kf, &items, &keys)
+    Ok(weighted_sum(p.warden, lanes, s.kf, &items, &keys)?.to_vec())
 }
 
 /// Every chunk's public side and witness under capacity `cap`; `salts[k − 1]` is `r_k` for each
@@ -602,6 +609,8 @@ pub fn plan(
             },
         ));
     }
+    s_in.zeroize();
+    r_in.zeroize();
     Ok(out)
 }
 

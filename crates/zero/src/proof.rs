@@ -84,7 +84,8 @@ impl Statement {
         sched: &[ballot::shake_ref::ShakePerm],
         coeffs: &[Vec<u64>],
     ) -> Vec<RowMajorMatrix<Val>> {
-        let inputs: Vec<[u64; 25]> = sched.iter().map(|s| s.input).collect();
+        let inputs: Zeroizing<Vec<[u64; 25]>> =
+            Zeroizing::new(sched.iter().map(|s| s.input).collect());
         vec![
             fill_zero(self.zero(), sched, coeffs, RING_MAIN),
             fill_keccak(&inputs, self.heights[1]),
