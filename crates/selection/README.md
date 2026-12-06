@@ -96,7 +96,7 @@ between chunks in salted boundary commitments
 with chunk `x + 1`'s first.
 
 **Wire.** `SELECTION_PROOF_VERSION || postcard({ n_selected, [(D_x, C_{x+1} unless last, chunk
-proof)] })`, version `0x74` (P16) or `0x73` (P8). The verifier checks the public input, caps the
+proof)] })`, version `0x84` (P16) or `0x83` (P8). The verifier checks the public input, caps the
 blob at `m·(3 MiB + 96) + 32` bytes before decoding, refuses another chunk count or a boundary on
 the wrong chunk, derives `T`, and verifies every chunk against the public side it builds itself.
 
@@ -293,8 +293,6 @@ crates/selection/scripts/bench.sh            # the grid, into target/bench/selec
 
 - The cross-chunk design is new and unaudited; hence the hard cap (RC2). The audit should look first
   at what is bound before `α, γ` and at the boundary commitments.
-- Kinds `0x0E` (boundary) and `0x0F` (round-1 commit) are selection-internal and not yet in the
-  spec's list of SHAKE kinds.
 - The voter id order is by LE u32 words, not byte order. Any canonical total order serves: equal ids
   end up adjacent, and the order is internal to the proof.
 - `ν` up to 16 and `θ ≤ ν`; the liveness rule `ν ≥ 3θ − 2` belongs to election creation, not here.

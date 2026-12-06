@@ -32,8 +32,9 @@ use crate::table::{SelTable, fill_ring};
 /// Batch PoW of the selection profile: the fewest bits that keep a full chunk at 100 conjectured
 /// bits (`security::tests`), as the tally's.
 pub const SELECTION_BATCH_POW_BITS: usize = if LOG_BLOWUP == 3 { 3 } else { 4 };
-/// `0x73` for P8, `0x74` for P16: never a ballot, tally (`0x5x`) or complaint (`0x6x`) version.
-pub const SELECTION_PROOF_VERSION: u8 = 0x70 | LOG_BLOWUP as u8;
+/// `0x83` for P8, `0x84` for P16: never a ballot, tally (`0x5x`), complaint (`0x6x`) or zero
+/// (`0x7x`) version.
+pub const SELECTION_PROOF_VERSION: u8 = 0x80 | LOG_BLOWUP as u8;
 /// A full chunk's proof is about 1 MB (README §Measurements).
 pub const MAX_CHUNK_PROOF_BYTES: usize = 3 << 20;
 /// Per-chunk framing in the blob: `D_x`, the optional `C_{x+1}` and length prefixes.

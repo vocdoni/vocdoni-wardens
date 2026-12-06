@@ -15,7 +15,7 @@ pub const HDR: [u8; 2] = [0x76, 0x02];
 pub const KIND_HANDLE: u8 = 0x07;
 pub const KIND_PAD: u8 = 0x0A;
 pub const KIND_TAG: u8 = 0x0B;
-/// Selection-internal kinds, not in the spec's list: boundary commitments between chunks and the
+/// Selection-internal kinds, reserved in the spec: boundary commitments between chunks and the
 /// round-1 data commitments (README §Chunks).
 pub const KIND_CHAIN: u8 = 0x0E;
 pub const KIND_COMMIT: u8 = 0x0F;
