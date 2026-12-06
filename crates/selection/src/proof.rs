@@ -55,7 +55,7 @@ pub const SELECTION_PROFILE: Profile = if LOG_BLOWUP == 3 {
 .checked();
 /// `0x85` for P8, `0x86` for P16: never a ballot, tally (`0x5x`), complaint (`0x6x`) or zero
 /// (`0x7x`) version, nor the retired `0x83`/`0x84` statement with public positions.
-pub const SELECTION_PROOF_VERSION: u8 = 0x82 | LOG_BLOWUP as u8;
+pub const SELECTION_PROOF_VERSION: u8 = 0x82 + LOG_BLOWUP as u8;
 /// A full chunk's proof is about 1 MB (README §Measurements).
 pub const MAX_CHUNK_PROOF_BYTES: usize = 3 << 20;
 /// Per-chunk framing in the blob: `D_x`, the optional `C_{x+1}` and length prefixes.
