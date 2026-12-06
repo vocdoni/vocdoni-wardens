@@ -13,7 +13,10 @@ publish = false
 ballot = { path = "crates/ballot" }
 circuit = { path = "crates/circuit" }
 complaint = { path = "crates/complaint" }
+node = { path = "crates/node" }
+selection = { path = "crates/selection" }
 tally-poc = { path = "crates/tally-poc" }
+zero = { path = "crates/zero" }
 wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
 wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
 wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }

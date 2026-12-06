@@ -566,8 +566,10 @@ dependencies = [
  "circuit",
  "complaint",
  "csp",
+ "node",
  "rand 0.10.4",
  "rusqlite",
+ "selection",
  "tally-poc",
  "tokio",
  "wardens-crypto",
@@ -575,6 +577,7 @@ dependencies = [
  "wardens-node",
  "wardens-protocol",
  "wardens-sdk",
+ "zero",
 ]
 
 [[package]]
@@ -1180,6 +1183,7 @@ dependencies = [
  "csp",
  "hex",
  "rand 0.10.4",
+ "selection",
  "tally-poc",
  "tokio",
  "tracing",
@@ -1189,6 +1193,7 @@ dependencies = [
  "wardens-node",
  "wardens-protocol",
  "wardens-sdk",
+ "zero",
  "zeroize",
 ]
 

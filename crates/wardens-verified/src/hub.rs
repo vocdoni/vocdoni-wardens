@@ -1,6 +1,6 @@
 //! `wardens-hub-verified`: the stock `wardens-hub` flags plus `--policy-dir` and the verified
-//! timers. Every election's ballots are checked by the `StarkValidator`, so an election without
-//! a registered policy admits no ballot.
+//! timers. Every election's ballots are checked, and its dummy ballots proved, with the circuit
+//! of its registered policy, so an election without one admits no ballot and holds its epochs.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,17 +11,21 @@ use anyhow::{Context, anyhow};
 use circuit::validator::StarkValidator;
 use clap::Parser;
 use complaint::wardens::WardensComplaintVerifier;
+use selection::wardens::WardensSelectionProver;
 use tally_poc::wardens::WardensTallyVerifier;
 use wardens_hub::{HubConfig, HubHandle, RegisteredWarden};
 use wardens_protocol::params::parse_warden_list;
+use zero::wardens::WardensZeroVerifier;
 
+use crate::dummy::StarkDummyProver;
 use crate::policy::PolicyDir;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "wardens-hub-verified",
     version,
-    about = "Wardens hub for verified elections (ballot STARK, tally and complaint proofs)"
+    about = "Wardens hub for verified elections (ballot STARK, dummies, selection, zero, tally and \
+             complaint proofs)"
 )]
 pub struct HubArgs {
     /// Listen address (port 0 picks a free port).
@@ -64,10 +68,6 @@ pub struct HubArgs {
     /// waited for, until it answers an offer within `nack_grace` (default 3).
     #[arg(long)]
     pub silent_batches: Option<u32>,
-    /// Packages of one voter rejected by valid complaints beyond which its packages are refused
-    /// (default 3).
-    #[arg(long)]
-    pub max_rejected_per_voter: Option<u32>,
     /// Custody ack timeout per batch (default 30).
     #[arg(long)]
     pub ack_timeout_secs: Option<u64>,
@@ -101,6 +101,9 @@ pub struct HubArgs {
     /// Progress keeps a proving warden waited for only if it advanced within this (default 60).
     #[arg(long)]
     pub progress_stall_secs: Option<u64>,
+    /// Latest selection proof after the freeze before the election fails (default 1800).
+    #[arg(long)]
+    pub selection_deadline_secs: Option<u64>,
 }
 
 fn secs(v: Option<u64>, target: &mut Duration) {
@@ -109,7 +112,8 @@ fn secs(v: Option<u64>, target: &mut Duration) {
     }
 }
 
-/// The hub config of `args` with `validator` and the real tally and complaint verifiers.
+/// The hub config of `args` with `validator`, the dummy prover over it, the selection prover and
+/// the zero, tally and complaint verifiers.
 pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Result<HubConfig> {
     let text = std::fs::read_to_string(&args.registry)
         .with_context(|| format!("reading registry {}", args.registry.display()))?;
@@ -151,9 +155,6 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     if let Some(n) = args.silent_batches {
         cfg.silent_batches = n;
     }
-    if let Some(n) = args.max_rejected_per_voter {
-        cfg.max_rejected_per_voter = n;
-    }
     let t = &mut cfg.timeouts;
     secs(args.ack_timeout_secs, &mut t.ack_timeout);
     secs(args.ceremony_timeout_secs, &mut t.ceremony_timeout);
@@ -166,9 +167,13 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     secs(args.nack_grace_secs, &mut t.nack_grace);
     secs(args.reconnect_grace_secs, &mut t.reconnect_grace);
     secs(args.progress_stall_secs, &mut t.progress_stall);
+    secs(args.selection_deadline_secs, &mut t.selection_deadline);
+    cfg.dummy_prover = Some(Arc::new(StarkDummyProver::new(validator.clone())));
     cfg.validator = Some(validator);
     cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
     cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
+    cfg.selection_prover = Some(Arc::new(WardensSelectionProver));
+    cfg.zero_verifier = Some(Arc::new(WardensZeroVerifier));
     Ok(cfg)
 }
 
