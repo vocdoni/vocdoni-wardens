@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS packages (
     batch_no    INTEGER NOT NULL,
     position    INTEGER NOT NULL,
     pkg_digest  BLOB NOT NULL,
-    voter_id    BLOB NOT NULL,
+    voter_id    BLOB NOT NULL,                    -- the package's identity field (handle in v4)
     status      TEXT CHECK (status IN ('ok', 'bad_transport')), -- NULL until opened
     nonce       BLOB,                             -- header nonce; NULL if the bytes are too short
     PRIMARY KEY (election_id, batch_no, position),
@@ -130,6 +130,14 @@ CREATE TABLE IF NOT EXISTS quarantine (
     bytes       BLOB NOT NULL,
     PRIMARY KEY (election_id, pkg_digest)
 ) STRICT;
+-- Verified elections: this warden's flag-key encapsulation and tag. Kf_i itself is never stored:
+-- it decapsulates from `ct` with the election seed, so it goes with the seed (and this row).
+CREATE TABLE IF NOT EXISTS flag_keys (
+    election_id BLOB PRIMARY KEY,
+    ct          BLOB NOT NULL,
+    tag         BLOB NOT NULL,
+    ack         BLOB NOT NULL                     -- postcard WardenToHub::FlagKeyAck, re-sent unchanged
+) STRICT;
 CREATE TRIGGER IF NOT EXISTS complaints_proof_once BEFORE UPDATE ON complaints
 WHEN OLD.proof IS NOT NULL AND NEW.proof IS NOT OLD.proof
 BEGIN SELECT RAISE(ABORT, 'a complaint proof is written once'); END;
@@ -174,8 +182,9 @@ pub enum StoreError {
 /// `bytes` and `status` in one `packages` row; [`open`] migrates it in place. Version 2 adds
 /// `freeze_ack`, which `NODE_SCHEMA` creates if missing; version 3 the `nonce` column; version 4
 /// the `complaints` queue, also created by `NODE_SCHEMA`; version 5 its `proof_digest` and
-/// `uploaded` columns and the `quarantine` table.
-pub const NODE_SCHEMA_VERSION: i64 = 5;
+/// `uploaded` columns and the `quarantine` table; version 6 the `flag_keys` table, created by
+/// `NODE_SCHEMA` too.
+pub const NODE_SCHEMA_VERSION: i64 = 6;
 
 /// `packages` columns of the version 0 layout, in table order.
 const V0_PACKAGE_COLUMNS: [&str; 7] = [
@@ -235,7 +244,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     let from = schema_version(&tx)?;
     match from {
         NODE_SCHEMA_VERSION => return Ok(()),
-        0..=4 => {}
+        0..=5 => {}
         v => {
             return Err(StoreError::Schema(format!(
                 "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION})"
@@ -1180,7 +1189,8 @@ pub fn unopened(
     Ok(out)
 }
 
-/// Every committed package in log order with its status (D7.4 input).
+/// Every committed package in log order with its status (D7.4 input); hold markers are slots,
+/// not packages, and are left out (close side: the selection replaces this list).
 pub fn logged_packages(
     conn: &Connection,
     eid: &ElectionId,
@@ -1188,7 +1198,10 @@ pub fn logged_packages(
     let mut stmt = conn.prepare(
         "SELECT p.batch_no, p.position, p.voter_id, p.pkg_digest, p.status
          FROM packages p JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+         JOIN package_blobs x ON x.election_id = p.election_id AND x.batch_no = p.batch_no
+              AND x.position = p.position
          WHERE p.election_id = ?1 AND b.committed = 1
+           AND NOT (length(x.bytes) = 33 AND substr(x.bytes, 1, 1) = X'F4')
          ORDER BY p.batch_no, p.position",
     )?;
     let rows = stmt.query_map(params![eid.as_slice()], |r| {
@@ -1268,8 +1281,8 @@ pub fn queue_complaints(
 }
 
 /// Up to `limit` pending complaints due at `now`: those of committed packages first, in log
-/// order (the Ready needs them), then those of quarantined ones. A complaint whose voter has a
-/// later committed package is marked `skipped` instead: only final packages are ever listed.
+/// order (the Ready needs them), then those of quarantined ones. Every logged package gets its
+/// complaint: a warden cannot tell which ones a later package supersedes.
 pub fn due_complaints(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1277,18 +1290,6 @@ pub fn due_complaints(
     limit: u32,
 ) -> Result<Vec<QueuedComplaint>, StoreError> {
     let tx = conn.transaction()?;
-    tx.execute(
-        "UPDATE complaints SET state = 'skipped'
-         WHERE election_id = ?1 AND state = 'pending' AND EXISTS (
-            SELECT 1 FROM packages p JOIN packages later
-              ON later.election_id = p.election_id AND later.voter_id = p.voter_id
-             AND (later.batch_no > p.batch_no
-                  OR (later.batch_no = p.batch_no AND later.position > p.position))
-            JOIN batches b ON b.election_id = later.election_id AND b.batch_no = later.batch_no
-            WHERE p.election_id = complaints.election_id AND p.batch_no = complaints.batch_no
-              AND p.position = complaints.position AND b.committed = 1)",
-        params![eid.as_slice()],
-    )?;
     let out = {
         let mut stmt = tx.prepare(
             "SELECT c.pkg_digest, c.batch_no, c.position, c.attempts FROM complaints c
@@ -1576,6 +1577,46 @@ pub fn stored_report(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u
 pub fn delete_pending(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
     conn.execute(
         "DELETE FROM batches WHERE election_id = ?1 AND committed = 0",
+        params![eid.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Stores this warden's flag-key encapsulation, tag and signed ack (first one kept).
+pub fn store_flag_key(
+    conn: &Connection,
+    eid: &ElectionId,
+    ct: &[u8],
+    tag: &Digest,
+    ack: &WardenToHub,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO flag_keys (election_id, ct, tag, ack) VALUES (?1, ?2, ?3, ?4)",
+        params![eid.as_slice(), ct, tag.as_slice(), encode(ack)?],
+    )?;
+    Ok(())
+}
+
+/// The stored flag-key `(ct, tag, ack)` of an election, if any.
+pub fn flag_key(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<(Vec<u8>, Digest, WardenToHub)>, StoreError> {
+    let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT ct, tag, ack FROM flag_keys WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(ct, tag, ack)| Ok((ct, to32(tag, "tag")?, decode(&ack)?)))
+        .transpose()
+}
+
+/// Drops the election's flag-key row when its seed is destroyed.
+pub fn delete_flag_key(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM flag_keys WHERE election_id = ?1",
         params![eid.as_slice()],
     )?;
     Ok(())

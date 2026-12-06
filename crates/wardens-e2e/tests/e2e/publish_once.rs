@@ -31,6 +31,7 @@ fn timeouts(report_timeout: Duration) -> HubTimeouts {
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
         max_tally_deadline: Duration::from_secs(24 * 3600),
+        selection_deadline: Duration::from_secs(600),
     }
 }
 
@@ -190,6 +191,7 @@ async fn ac_e13c_hub_killed_after_first_exclusion_push_serves_same_digest() {
         ClusterConfig {
             hub_hooks: HubHooks {
                 crash_at: Some(HubCrashPoint::AfterFirstExclusionPush),
+                ..Default::default()
             },
             ..ClusterConfig::new(3, timeouts(Duration::from_secs(2)))
         },

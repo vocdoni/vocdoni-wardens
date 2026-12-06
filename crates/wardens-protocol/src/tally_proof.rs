@@ -24,7 +24,7 @@ impl TallyEntry {
         let nf = usize::from(params.num_fields);
         let i = usize::from(index).checked_sub(1)?;
         Some(TallyEntry {
-            ctx: ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce),
+            ctx: ballot_ctx(&pkg.election_id, &pkg.handle, &pkg.nonce),
             e: pkg.e.get(i * nf..(i + 1) * nf)?.to_vec(),
             h: *pkg.h.get(i)?,
         })

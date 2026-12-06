@@ -368,7 +368,10 @@ impl Core {
             let mut results = Vec::with_capacity(rows.len());
             for p in rows {
                 let t = Instant::now();
-                let ok = open_one(&row.params, row.my_index, &dk, &p.bytes).is_some();
+                // A verified election's hold marker is a slot, not a package.
+                let marker = row.params.verified()
+                    && wardens_protocol::package::hold_marker_target(&p.bytes).is_some();
+                let ok = marker || open_one(&row.params, row.my_index, &dk, &p.bytes).is_some();
                 self.metrics.opened(t.elapsed());
                 let status = if ok { Status::Ok } else { Status::BadTransport };
                 results.push((p.batch_no, p.position, p.digest, status));
@@ -413,7 +416,8 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::BatchCommitted { election_id, .. }
         | HubToWarden::Finished { election_id }
         | HubToWarden::ElectionFailed { election_id, .. }
-        | HubToWarden::QuarantineResolved { election_id, .. } => Some(*election_id),
+        | HubToWarden::QuarantineResolved { election_id, .. }
+        | HubToWarden::FlagKey { election_id, .. } => Some(*election_id),
         HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
@@ -619,6 +623,15 @@ impl<A: HubApi> Node<A> {
                 organizer_sig,
             } => self
                 .on_key_ceremony(params, organizer_sig)
+                .await
+                .map(|o| (o, None)),
+            HubToWarden::FlagKey {
+                election_id,
+                index,
+                ct,
+                tag,
+            } => self
+                .on_flag_key(election_id, index, ct, tag)
                 .await
                 .map(|o| (o, None)),
             HubToWarden::CustodyOffer {

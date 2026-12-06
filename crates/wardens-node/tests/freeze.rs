@@ -179,20 +179,21 @@ async fn the_ready_lists_unopenable_final_packages_with_valid_complaints() {
 }
 
 #[tokio::test]
-async fn a_superseded_package_is_never_listed() {
+async fn a_superseded_package_is_still_listed() {
+    // r3 stress: skipping it would publish which packages a later one superseded.
     let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 32);
     let mut h = Harness::new("ready_superseded", e);
     h.node = open_verified_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
-    let first = vec![h.bad_ballot(0, &[1], 1), h.ballot(1, &[1])];
+    let bad = h.bad_ballot(0, &[1], 1);
+    let d = wardens_protocol::package::pkg_digest(&bad);
+    let first = vec![bad, h.ballot(1, &[1])];
     h.commit_by_catch_up(first).await;
     let again = vec![h.ballot(0, &[0])];
     h.commit_by_catch_up(again).await;
     let (own, complaints) = h.tally_start_ready().await;
-    assert!(
-        own.unopenable.is_empty() && complaints.is_empty(),
-        "{own:?}"
-    );
+    assert_eq!(own.digests().copied().collect::<Vec<_>>(), vec![d]);
+    assert_eq!(complaints.len(), 1, "{own:?}");
 }
 
 #[tokio::test]

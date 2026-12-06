@@ -23,6 +23,7 @@ async fn client_serving(key_set: Option<ElectionKeySet>, route_id: [u8; 32]) -> 
         key_set,
         batch_count: 0,
         log_head: None,
+        flag_keys: Vec::new(),
     };
     let mut routes_map = HashMap::new();
     routes_map.insert(

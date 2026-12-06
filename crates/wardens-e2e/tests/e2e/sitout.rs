@@ -43,6 +43,7 @@ async fn ac_e14_sit_out_abstains_result_correct() {
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
                 max_tally_deadline: Duration::from_secs(24 * 3600),
+                selection_deadline: Duration::from_secs(600),
             },
         ),
     )
@@ -127,6 +128,7 @@ async fn ac_e14_too_many_sit_outs_fail_without_tally() {
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
                 max_tally_deadline: Duration::from_secs(24 * 3600),
+                selection_deadline: Duration::from_secs(600),
             },
         ),
     )

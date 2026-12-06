@@ -1,8 +1,10 @@
-//! Admission-time NACKs at the hub, with scripted wardens (nu = 4, q = 3): a NACKed package
-//! never stays in an offer with others, a refused hold never times a batch out, more than
-//! nu - q NACKs end an offer at once, one NACK per warden and batch acts, a resent package is
-//! a duplicate, a failed re-admission is retried, the close waits for held packages, and a
-//! warden whose NACKs go unproven or exceed its cap is ignored.
+//! Admission-time NACKs at the hub, with scripted wardens (nu = 4, q = 3), in epochs (hidden
+//! revotes): a NACKed package is held and a hold marker takes its slot, a refused hold never
+//! times a batch out, more than nu - q NACKs end an offer at once, one NACK per warden and batch
+//! acts, nothing depends on other packages of the same voter, a failed re-admission is retried,
+//! the close waits for held packages, and a warden whose NACKs go unproven or exceed its cap is
+//! ignored.
+#![cfg(feature = "test-hooks")]
 mod common;
 
 use std::sync::Arc;
@@ -16,7 +18,7 @@ use wardens_protocol::complaint::{
     ComplaintError, ComplaintVerifier, Ready, ReadyEntry, complaint_digest,
 };
 use wardens_protocol::package::{BallotEnvelope, Package, pkg_digest};
-use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
@@ -77,11 +79,13 @@ struct Setup {
     vks: VerifiedKeySet,
 }
 
-/// The verifiers and timeouts of every test hub (also after a restart).
-fn base(cfg: &mut wardens_hub::HubConfig) {
+/// The verifiers and timeouts of every test hub (also after a restart). `per_submission`: each
+/// submission ends its epoch at once (test hook), so batches follow submissions one to one.
+fn base(cfg: &mut wardens_hub::HubConfig, per_submission: bool) {
     cfg.validator = Some(Arc::new(AnyProof));
     cfg.complaint_verifier = Some(Arc::new(Verifiers));
     cfg.tally_verifier = Some(Arc::new(Verifiers));
+    cfg.hooks.epoch_per_submission = per_submission;
     cfg.timeouts.ack_timeout = sc(Duration::from_secs(30));
     // Every warden answers, so the adaptive wait ends early; a slow NACK still counts.
     cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
@@ -93,23 +97,36 @@ fn base(cfg: &mut wardens_hub::HubConfig) {
 }
 
 impl Setup {
+    /// Each submission is its own epoch, and the clock's epochs are an hour long.
     async fn new(name: &str, tweak: impl FnOnce(&mut wardens_hub::HubConfig)) -> Setup {
+        Setup::with_epochs(name, 3600, true, tweak).await
+    }
+
+    /// One-second clock epochs: held packages are re-admitted without new submissions.
+    async fn clocked(name: &str, tweak: impl FnOnce(&mut wardens_hub::HubConfig)) -> Setup {
+        Setup::with_epochs(name, 1, false, tweak).await
+    }
+
+    async fn with_epochs(
+        name: &str,
+        epoch_secs: u32,
+        per_submission: bool,
+        tweak: impl FnOnce(&mut wardens_hub::HubConfig),
+    ) -> Setup {
         let c = Cluster::start(name, 4, |cfg| {
-            base(cfg);
+            base(cfg, per_submission);
             tweak(cfg);
         })
         .await;
-        let mut org = Org::new(11, &ElectionSpec::new(4, 2, 3, 1, 40));
-        org.params.flags |= FLAG_VERIFIED;
+        let mut org = Org::verified(11, &ElectionSpec::new(4, 2, 3, 1, 40));
+        org.params.revotes.epoch_secs = epoch_secs;
         let vks = c.ready(&mut org).await;
         Setup { c, org, vks }
     }
 
-    /// A ballot of voter `v` with a (dummy) validity proof.
+    /// A ballot of voter `v` under a fresh handle, with a (stand-in) validity proof.
     fn ballot(&mut self, v: usize) -> BallotEnvelope {
-        let mut e = self.org.ballot(&self.vks, v, &[1]);
-        e.validity_proof = Some(vec![1]);
-        e
+        self.org.ballot(&self.vks, v, &[1])
     }
 
     async fn submit(&self, envs: &[BallotEnvelope]) -> Result<BatchCommittedResponse, ApiError> {
@@ -176,6 +193,15 @@ fn logged(s: &PackageStatus) -> bool {
     matches!(s, PackageStatus::Logged { .. })
 }
 
+fn held(s: &PackageStatus) -> bool {
+    matches!(s, PackageStatus::Quarantined { .. })
+}
+
+/// The slot digest of `e`'s hold marker.
+fn marker(e: &BallotEnvelope) -> Digest {
+    pkg_digest(&wardens_protocol::package::hold_marker(&d(e)))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_package_two_wardens_nack_is_held_and_the_rest_commits_at_once() {
     let mut s = Setup::new("nack-held", |_| {}).await;
@@ -187,7 +213,13 @@ async fn a_package_two_wardens_nack_is_held_and_the_rest_commits_at_once() {
     assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     assert_eq!(r.quarantined, vec![d(&b[1])]);
     assert!(r.refused.is_empty());
-    assert_eq!(r.certificate.k, 2);
+    // Two packages, the held one's hold marker and the epoch's dummy ballot.
+    let [batch] = r.batches.as_slice() else {
+        panic!("{:?}", r.batches)
+    };
+    assert_eq!(batch.certificate.k, 4);
+    assert!(batch.digests.contains(&marker(&b[1])));
+    assert!(!batch.digests.contains(&d(&b[1])));
     assert!(matches!(
         s.status(&b[1]).await,
         PackageStatus::Quarantined { .. }
@@ -246,34 +278,34 @@ async fn one_nack_per_warden_and_batch_acts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resending_a_superseded_package_is_a_duplicate() {
-    let mut s = Setup::new("nack-resend", |_| {}).await;
+async fn a_voters_later_package_leaves_its_held_one_held() {
+    // B1: holds are per package. A revote neither drops the held package nor tells anyone.
+    let mut s = Setup::new("nack-per-package", |_| {}).await;
     let (p1, p2) = (s.ballot(0), s.ballot(0));
     s.nack(0, &[&p1, &p2]);
     s.nack(1, &[&p1, &p2]);
-    let held = vec![(0, AdmissionError::Quarantined)];
     assert_eq!(
         s.submit(std::slice::from_ref(&p1))
             .await
-            .unwrap_err()
-            .batch_errors,
-        held
+            .unwrap()
+            .quarantined,
+        vec![d(&p1)]
     );
     assert_eq!(
         s.submit(std::slice::from_ref(&p2))
             .await
-            .unwrap_err()
-            .batch_errors,
-        held
+            .unwrap()
+            .quarantined,
+        vec![d(&p2)]
     );
-    // p2 cancelled p1 (the committee is told), and p1 sent again costs no offer.
+    assert!(held(&s.status(&p1).await), "p2 did not drop p1");
     let resolved = s.c.wardens[2]
-        .wait_push(sc(Duration::from_secs(5)), |m| {
-            matches!(m, HubToWarden::QuarantineResolved { digests, .. } if digests == &[d(&p1)])
+        .wait_push(sc(Duration::from_secs(3)), |m| {
+            matches!(m, HubToWarden::QuarantineResolved { .. })
         })
         .await;
-    assert!(resolved.is_some(), "QuarantineResolved pushed");
-    assert_eq!(s.status(&p1).await, PackageStatus::Unknown);
+    assert!(resolved.is_none(), "nothing is resolved by a revote");
+    // A held package sent again is a duplicate and costs no offer.
     let e = s.submit(&[p1]).await.unwrap_err();
     assert_eq!(e.batch_errors, vec![(0, AdmissionError::DuplicatePackage)]);
     s.c.kill().await;
@@ -316,7 +348,7 @@ async fn a_valid_complaint_rejects_once_and_later_ones_are_not_stored() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_readmission_is_retried_and_not_lost() {
-    let mut s = Setup::new("readmit-retry", |cfg| {
+    let mut s = Setup::clocked("readmit-retry", |cfg| {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
         cfg.timeouts.ack_timeout = sc(Duration::from_secs(10));
     })
@@ -344,7 +376,7 @@ async fn a_failed_readmission_is_retried_and_not_lost() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_close_waits_until_no_package_is_held() {
-    let mut s = Setup::new("close-waits", |cfg| {
+    let mut s = Setup::clocked("close-waits", |cfg| {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
         cfg.timeouts.ack_timeout = sc(Duration::from_secs(10));
     })
@@ -379,17 +411,14 @@ async fn the_close_waits_until_no_package_is_held() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_warden_whose_nacks_go_unproven_is_ignored_for_good() {
-    let mut s = Setup::new("nack-strikes", |cfg| {
+    let mut s = Setup::clocked("nack-strikes", |cfg| {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
         cfg.max_unproven_nacks = 1;
     })
     .await;
     let b = [s.ballot(0), s.ballot(1), s.ballot(2)];
     s.nack(0, &[&b[0], &b[1], &b[2]]);
-    assert_eq!(
-        s.submit(&b[..1]).await.unwrap_err().batch_errors[0].1,
-        AdmissionError::Quarantined
-    );
+    assert_eq!(s.submit(&b[..1]).await.unwrap().quarantined, vec![d(&b[0])]);
     s.wait_status(&b[0], "re-admitted", logged).await;
     // One unproven NACK: warden 1's NACKs hold nothing from now on, even after a restart.
     let r = s
@@ -398,10 +427,8 @@ async fn a_warden_whose_nacks_go_unproven_is_ignored_for_good() {
         .expect("logged with the others' acks");
     assert!(r.quarantined.is_empty());
     s.c.restart(|cfg| {
-        cfg.validator = Some(Arc::new(AnyProof));
-        cfg.complaint_verifier = Some(Arc::new(Verifiers));
-        cfg.tally_verifier = Some(Arc::new(Verifiers));
-        cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
+        base(cfg, false);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
         cfg.max_unproven_nacks = 1;
     })
     .await;
@@ -418,7 +445,7 @@ async fn a_warden_at_its_hold_cap_holds_nothing_more() {
     let mut s = Setup::new("nack-cap", |cfg| cfg.max_held_per_warden = 1).await;
     let b = [s.ballot(0), s.ballot(1)];
     s.nack(0, &[&b[0], &b[1]]);
-    assert!(s.submit(&b[..1]).await.is_err(), "held");
+    assert_eq!(s.submit(&b[..1]).await.unwrap().quarantined, vec![d(&b[0])]);
     let r = s
         .submit(&b[1..])
         .await
@@ -428,23 +455,20 @@ async fn a_warden_at_its_hold_cap_holds_nothing_more() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_package_nacked_again_at_readmission_is_offered_alone() {
-    let mut s = Setup::new("readmit-isolate", |cfg| {
+async fn an_unloggable_readmitted_package_never_keeps_an_honest_one_out() {
+    let mut s = Setup::clocked("readmit-isolate", |cfg| {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
     })
     .await;
     let b = [s.ballot(0), s.ballot(1), s.ballot(2)];
     // Warden 1 lies about package 1; package 2 does not open for wardens 1 and 2, whose
-    // complaints never come. Re-admitted together, package 2 would keep package 1 out.
+    // complaints never come. Re-admitted in one batch, package 2 would keep package 1 out.
     s.nack(0, &[&b[1], &b[2]]);
     s.nack(1, &[&b[2]]);
     let r = s.submit(&b).await.expect("commits");
     assert_eq!(r.quarantined.len(), 2);
-    s.wait_status(&b[1], "re-admitted alone", logged).await;
-    assert!(matches!(
-        s.status(&b[2]).await,
-        PackageStatus::Quarantined { .. }
-    ));
+    s.wait_status(&b[1], "re-admitted", logged).await;
+    assert!(held(&s.status(&b[2]).await));
     s.c.kill().await;
 }
 
@@ -457,7 +481,11 @@ async fn the_hub_checks_an_uploaded_complaint_in_bounded_time() {
     let refs: Vec<&BallotEnvelope> = b.iter().collect();
     s.nack(0, &refs);
     s.nack(1, &refs);
-    assert!(s.submit(&b).await.is_err(), "all held");
+    assert_eq!(
+        s.submit(&b).await.unwrap().quarantined.len(),
+        32,
+        "all held"
+    );
     let eid = s.org.eid();
     let t = Instant::now();
     for e in &b {
@@ -480,7 +508,7 @@ async fn the_hub_checks_an_uploaded_complaint_in_bounded_time() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stays_ignored() {
-    let mut s = Setup::new("nack-reversal", |cfg| {
+    let mut s = Setup::clocked("nack-reversal", |cfg| {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
         cfg.max_unproven_nacks = 2;
     })
@@ -494,8 +522,8 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
     s.nack(0, &[&a1, &a2, &x, &y]);
     s.nack(1, &[&l1, &l2, &z]);
     for e in [&a1, &a2, &l1, &l2] {
-        let r = s.submit(std::slice::from_ref(e)).await.unwrap_err();
-        assert_eq!(r.batch_errors, vec![(0, AdmissionError::Quarantined)]);
+        let r = s.submit(std::slice::from_ref(e)).await.unwrap();
+        assert_eq!(r.quarantined, vec![d(e)]);
     }
     for e in [&a1, &a2, &l1, &l2] {
         s.wait_status(e, "re-admitted without a proof", logged)
@@ -521,12 +549,8 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
         let r = s.c.wardens[0].send_initiated(complaint(e)).await;
         assert_eq!(r, Some(HubToWarden::Ok));
     }
-    let r = s.submit(std::slice::from_ref(&y)).await.unwrap_err();
-    assert_eq!(
-        r.batch_errors,
-        vec![(0, AdmissionError::Quarantined)],
-        "held again"
-    );
+    let r = s.submit(std::slice::from_ref(&y)).await.unwrap();
+    assert_eq!(r.quarantined, vec![d(&y)], "held again");
     assert_eq!(
         s.c.wardens[0].send_initiated(complaint(&y)).await,
         Some(HubToWarden::Ok)
@@ -595,7 +619,7 @@ async fn an_early_close_survives_a_hub_restart() {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
         cfg.timeouts.ack_timeout = sc(Duration::from_secs(10));
     };
-    let mut s = Setup::new("close-restart", tweak).await;
+    let mut s = Setup::clocked("close-restart", tweak).await;
     let b = [s.ballot(0), s.ballot(1)];
     s.nack(0, &[&b[1]]);
     let held = d(&b[1]);
@@ -607,7 +631,7 @@ async fn an_early_close_survives_a_hub_restart() {
     let r: CloseResponse = s.c.http.post_ok(&routes::close(&eid), &s.org.close()).await;
     assert_eq!(r.state, ElectionState::Ready, "the close waits");
     s.c.restart(|cfg| {
-        base(cfg);
+        base(cfg, false);
         tweak(cfg);
     })
     .await;
@@ -627,7 +651,7 @@ async fn an_early_close_survives_a_hub_restart() {
 async fn unloggable_held_packages_do_not_delay_honest_batches() {
     // Sixteen held packages that warden 1 NACKs, and warden 4 down: none can reach q = 3 again.
     // Their re-admission offers end at once and take turns with honest batches.
-    let mut s = Setup::new("readmit-flood", |cfg| {
+    let mut s = Setup::clocked("readmit-flood", |cfg| {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
     })
     .await;
@@ -653,8 +677,8 @@ async fn unloggable_held_packages_do_not_delay_honest_batches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nacks_that_hold_nothing_take_a_package_out_once_q_is_out_of_reach() {
     // Wardens 1 and 2 are at their cap of one held package; both NACK the bad package of a
-    // batch, so it cannot reach q = 3 with it: it is parked (held, offered alone) and the
-    // honest package commits. Its alone offer ends at once and blocks nobody.
+    // batch, so it cannot reach q = 3 with it: it is parked (held, a hold marker in its slot)
+    // and the honest package commits.
     let mut s = Setup::new("nack-parked", |cfg| {
         cfg.max_held_per_warden = 1;
         // p0 stays unoffered, so both wardens stay at their cap.
@@ -670,8 +694,20 @@ async fn nacks_that_hold_nothing_take_a_package_out_once_q_is_out_of_reach() {
     );
     s.nack(0, &[&p0, &bad]);
     s.nack(1, &[&p1, &bad]);
-    assert!(s.submit(std::slice::from_ref(&p0)).await.is_err(), "held");
-    assert!(s.submit(std::slice::from_ref(&p1)).await.is_err(), "held");
+    assert_eq!(
+        s.submit(std::slice::from_ref(&p0))
+            .await
+            .unwrap()
+            .quarantined,
+        vec![d(&p0)]
+    );
+    assert_eq!(
+        s.submit(std::slice::from_ref(&p1))
+            .await
+            .unwrap()
+            .quarantined,
+        vec![d(&p1)]
+    );
     let t = Instant::now();
     let r = s
         .submit(&[h.clone(), bad.clone()])
@@ -693,7 +729,7 @@ async fn nacks_that_hold_nothing_take_a_package_out_once_q_is_out_of_reach() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
-    let mut s = Setup::new("readmit-complaint", |cfg| {
+    let mut s = Setup::clocked("readmit-complaint", |cfg| {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(6));
     })
     .await;
@@ -760,12 +796,14 @@ async fn a_silent_warden_stops_being_waited_for_until_it_answers_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_voter_with_rejected_packages_is_refused() {
-    let mut s = Setup::new("nack-voter-cap", |cfg| cfg.max_rejected_per_voter = 1).await;
+async fn a_voter_with_rejected_packages_still_votes() {
+    // B2: no per-voter rejection cap, so a coercer cannot lock a voter in.
+    let mut s = Setup::new("nack-no-voter-cap", |_| {}).await;
     let (p1, p2) = (s.ballot(0), s.ballot(0));
     s.nack(0, &[&p1]);
     s.nack(1, &[&p1]);
-    assert!(s.submit(std::slice::from_ref(&p1)).await.is_err(), "held");
+    let r = s.submit(std::slice::from_ref(&p1)).await.expect("held");
+    assert_eq!(r.quarantined, vec![d(&p1)]);
     let up = WardenToHub::Complaint {
         election_id: s.org.eid(),
         index: 1,
@@ -776,8 +814,13 @@ async fn a_voter_with_rejected_packages_is_refused() {
         s.c.wardens[0].send_initiated(up).await,
         Some(HubToWarden::Ok)
     );
-    let e = s.submit(std::slice::from_ref(&p2)).await.unwrap_err();
-    assert_eq!(e.batch_errors, vec![(0, AdmissionError::TooManyRejected)]);
+    s.wait_status(&p1, "rejected", |x| {
+        matches!(x, PackageStatus::Rejected { .. })
+    })
+    .await;
+    let r = s.submit(std::slice::from_ref(&p2)).await.expect("no cap");
+    assert!(r.quarantined.is_empty() && r.refused.is_empty());
+    assert!(logged(&s.status(&p2).await));
     s.c.kill().await;
 }
 
@@ -785,7 +828,7 @@ async fn a_voter_with_rejected_packages_is_refused() {
 async fn an_unloggable_package_backs_off_between_offers() {
     // Held, then unloggable (warden 1 NACKs it, warden 4 is down): offered again 3, 6, 12 s
     // apart, not at every step.
-    let mut s = Setup::new("readmit-backoff", |cfg| {
+    let mut s = Setup::clocked("readmit-backoff", |cfg| {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(3));
     })
     .await;
@@ -832,41 +875,6 @@ async fn a_warden_reconnecting_within_the_grace_still_acks_the_offer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn readmission_commits_do_not_flag_a_slow_warden_silent() {
-    // Warden 4 is slow but answers within nack_grace. Two re-admission commits in a row (no
-    // grace) go without it; it must still be waited for, so its later NACK holds.
-    let mut s = Setup::new("silent-readmit", |cfg| {
-        // Both packages are held before either is due, and due some seconds apart.
-        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(25));
-        cfg.timeouts.nack_grace = sc(Duration::from_secs(8));
-        cfg.silent_batches = 2;
-    })
-    .await;
-    // It never answers the re-admission offers, so no late answer clears anything.
-    let held: Vec<BallotEnvelope> = (0..2).map(|v| s.ballot(v)).collect();
-    let digests: Vec<Digest> = held.iter().map(d).collect();
-    s.c.wardens[3].set_behavior(|b| {
-        b.ack_delay = sc(Duration::from_secs(3));
-        b.silent_for = digests;
-    });
-    s.nack(0, &held.iter().collect::<Vec<_>>());
-    for (v, p) in held.iter().enumerate() {
-        let h = s.ballot(10 + v);
-        s.submit(&[p.clone(), h]).await.expect("commits");
-    }
-    s.nack(0, &[]);
-    for p in &held {
-        s.wait_status(p, "re-admitted without warden 4", logged)
-            .await;
-    }
-    let (bad, h) = (s.ballot(5), s.ballot(15));
-    s.nack(3, &[&bad]);
-    let r = s.submit(&[bad.clone(), h]).await.expect("commits");
-    assert_eq!(r.quarantined, vec![d(&bad)], "warden 4 was waited for");
-    s.c.kill().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_answer_within_the_grace_clears_the_silent_flag() {
     let mut s = Setup::new("silent-late", |cfg| {
         cfg.timeouts.nack_grace = sc(Duration::from_secs(8));
@@ -893,60 +901,11 @@ async fn a_late_answer_within_the_grace_clears_the_silent_flag() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn held_honest_packages_are_readmitted_while_alone_offers_are_queued() {
-    // Sixteen packages that wardens 1 and 3 NACK go to the alone queue (isolated in their first
-    // window), each alone offer slowed by their NACK delay; a package warden 2 lies about is held
-    // after them. The queues alternate: it is logged while most alone offers are still queued.
-    let mut s = Setup::new("readmit-alternate", |cfg| {
-        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(2));
-    })
-    .await;
-    let bad: Vec<BallotEnvelope> = (0..16).map(|v| s.ballot(v)).collect();
-    let honest = s.ballot(20);
-    s.nack(0, &bad.iter().collect::<Vec<_>>());
-    s.nack(2, &bad.iter().collect::<Vec<_>>());
-    s.nack(1, &[&honest]);
-    assert!(s.submit(&bad).await.is_err(), "all held");
-    for w in [0, 2] {
-        s.c.wardens[w].set_behavior(|b| b.ack_delay = sc(Duration::from_secs(1)));
-    }
-    tokio::time::sleep(sc(Duration::from_secs(5))).await;
-    assert!(
-        s.submit(std::slice::from_ref(&honest)).await.is_err(),
-        "held"
-    );
-    s.c.wardens[3].drain_pushes();
-    let mut alone = std::collections::BTreeSet::new();
-    let t = Instant::now();
-    loop {
-        for m in s.c.wardens[3].drain_pushes() {
-            if let HubToWarden::CustodyOffer { packages, .. } = m
-                && packages.len() == 1
-                && let Some(i) = bad.iter().position(|b| b.package == packages[0])
-            {
-                alone.insert(i);
-            }
-        }
-        if logged(&s.status(&honest).await) {
-            break;
-        }
-        assert!(t.elapsed() < sc(Duration::from_secs(60)), "never logged");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        alone.len() < 8,
-        "{} alone offers before the honest package",
-        alone.len()
-    );
-    s.c.kill().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_mute_member_does_not_hold_alone_offers_for_ack_timeout() {
-    // Warden 4 is connected but never answers; after two batches it is flagged silent. A held
-    // package warden 1 NACKs then cannot reach q = 3 at re-admission, and its offers must end
-    // at once instead of lasting ack_timeout (30 s) ahead of honest batches.
-    let mut s = Setup::new("readmit-mute", |cfg| {
+async fn a_mute_member_does_not_hold_an_epoch_for_ack_timeout() {
+    // Warden 4 is connected but never answers and is flagged silent. A held package warden 1
+    // NACKs then cannot reach q = 3 at re-admission: it is taken out at once, and the epoch's
+    // other packages commit instead of waiting ack_timeout (30 s).
+    let mut s = Setup::clocked("readmit-mute", |cfg| {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
         cfg.timeouts.nack_grace = sc(Duration::from_secs(1));
         cfg.silent_batches = 2;
@@ -969,48 +928,6 @@ async fn a_mute_member_does_not_hold_alone_offers_for_ack_timeout() {
         s.status(&bad).await,
         PackageStatus::Quarantined { .. }
     ));
-    s.c.kill().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recovered_warden_clears_its_flag_on_readmission_offers() {
-    // Warden 4 is flagged silent, then answers again; warden 1 holds P and NACKs it at
-    // re-admission, and no first offer follows. Warden 4's answer to an ended re-admission
-    // offer clears its flag, so P is logged within two backoff steps. Times scale with a round:
-    // the grace fits an alone offer's acks, and P is due after both first offers.
-    let u = round().await;
-    let grace = (u * 3).max(sc(Duration::from_secs(4)));
-    let qt = grace + u * 4;
-    let mut s = Setup::new("flag-recovered", |cfg| {
-        cfg.timeouts.quarantine_timeout = qt;
-        cfg.timeouts.nack_grace = grace;
-        cfg.silent_batches = 1;
-    })
-    .await;
-    let (p, h, x) = (s.ballot(0), s.ballot(1), s.ballot(2));
-    s.nack(0, &[&p]);
-    s.submit(&[p.clone(), h]).await.expect("commits");
-    s.c.wardens[3].set_behavior(|b| b.ack = false);
-    s.submit(std::slice::from_ref(&x)).await.expect("commits");
-    // Wardens 2-4 ack one round late, so warden 1's NACK ends each alone offer first: only a
-    // cleared flag lets the next one wait for their acks.
-    for w in 1..4 {
-        s.c.wardens[w].set_behavior(|b| {
-            b.ack = true;
-            b.ack_delay = u;
-        });
-    }
-    let t = Instant::now();
-    loop {
-        if logged(&s.status(&p).await) {
-            break;
-        }
-        assert!(
-            t.elapsed() < qt * 3 + grace * 2,
-            "P kept out by a stale flag"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
     s.c.kill().await;
 }
 
@@ -1111,27 +1028,5 @@ async fn an_answer_after_ack_timeout_but_within_the_grace_is_read() {
     s.c.wardens[3].set_behavior(|b| b.ack_delay = u * 4);
     let r = s.submit(&[bad.clone(), h]).await.expect("commits");
     assert_eq!(r.quarantined, vec![d(&bad)]);
-    s.c.kill().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_alone_readmission_offer_waits_at_most_nack_grace() {
-    // Warden 4 acks first offers but ignores re-admission offers of P (never flagged), and
-    // warden 1 NACKs P: its alone offer ends at nack_grace, not ack_timeout (30 s).
-    let mut s = Setup::new("alone-cap", |cfg| {
-        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(1));
-        cfg.timeouts.nack_grace = sc(Duration::from_secs(2));
-    })
-    .await;
-    let (p, h) = (s.ballot(0), s.ballot(1));
-    s.nack(0, &[&p]);
-    let held = d(&p);
-    s.c.wardens[3].set_behavior(|b| b.silent_for = vec![held]);
-    s.submit(&[p.clone(), h]).await.expect("commits");
-    tokio::time::sleep(sc(Duration::from_secs(3))).await;
-    let e = s.ballot(2);
-    let t = Instant::now();
-    s.submit(std::slice::from_ref(&e)).await.expect("commits");
-    assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     s.c.kill().await;
 }

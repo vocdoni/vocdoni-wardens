@@ -370,6 +370,7 @@ async fn ceremony(
                 .filter_map(|i| ids.get(*i).copied())
                 .collect(),
         ),
+        revotes: Default::default(),
     };
     let start = Instant::now();
     let params = match organizer.create_election(spec, census, trusted).await {
@@ -559,7 +560,7 @@ async fn submit_chunks(
                             rec.attempt_ms = t.elapsed().as_secs_f64() * 1e3;
                             rec.total_ms = first.elapsed().as_secs_f64() * 1e3;
                             rec.committed_at = secs_since(ctx.t_submit);
-                            rec.batch_no = Some(resp.certificate.batch_no);
+                            rec.batch_no = Some(resp.batches[0].certificate.batch_no);
                             rec.ok = true;
                             break;
                         }

@@ -9,10 +9,20 @@ use crate::error::{DecodeError, ParamsError};
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId, WardenId};
 
-pub const PARAMS_VERSION: u8 = 1;
+/// Version 2 appends [`RevoteParams`] to the canonical form. Version 1 still decodes (stored
+/// elections of older releases) but no longer validates.
+pub const PARAMS_VERSION: u8 = 2;
 pub const MAX_NU: u8 = 16;
 pub const MAX_FIELDS: u8 = 16;
 pub const MAX_CENSUS: u32 = 1_000_000;
+/// Largest dummy list of a verified election.
+pub const MAX_DUMMIES: u32 = 1_000_000;
+/// Longest epoch of a verified election, in seconds (one day).
+pub const MAX_EPOCH_SECS: u32 = 24 * 3600;
+/// Most dummy packages one epoch may add.
+pub const MAX_EPOCH_DUMMIES: u32 = 1024;
+/// Most submitted packages one epoch may take.
+pub const MAX_EPOCH_INTAKE: u32 = 65_536;
 /// Longest voting window `end - start`, in seconds (366 days). Bounds `end` so it always fits
 /// the stores' signed 64-bit columns and cannot defer the 24 h destruction fallback forever.
 pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
@@ -21,6 +31,23 @@ pub const FLAG_ALLOW_THETA_ONE: u8 = 0x01;
 /// exclusion needs a valid complaint proof (README "Verified mode").
 pub const FLAG_VERIFIED: u8 = 0x02;
 const KNOWN_FLAGS: u8 = FLAG_ALLOW_THETA_ONE | FLAG_VERIFIED;
+
+/// Hidden-revote params of a verified election (README "Hidden revotes"), all zero otherwise:
+/// each epoch of `epoch_secs` from `start` takes at most `max_epoch_intake` submitted packages
+/// and a uniformly random `dummies_min..=dummies_max` dummy packages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevoteParams {
+    /// `H("dummies", dummy_count || ids)` over the sorted dummy voter ids.
+    pub dummy_root: Digest,
+    pub dummy_count: u32,
+    pub epoch_secs: u32,
+    pub dummies_min: u32,
+    pub dummies_max: u32,
+    /// Submitted packages one epoch takes; a random excess is carried to the next epoch.
+    pub max_epoch_intake: u32,
+    /// Fewest selected entries a tally may be published for (enforced at the close).
+    pub min_selected: u32,
+}
 
 /// `ElectionParams` (D2). Signed by the organizer as `canonical(params)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +67,7 @@ pub struct ElectionParams {
     pub census_root: Digest,
     pub census_size: u32,
     pub committee: Vec<WardenId>,
+    pub revotes: RevoteParams,
 }
 
 /// `warden_id = H("warden-id", slh_pk)`.
@@ -74,6 +102,23 @@ pub fn census_root(ids: &[VoterId]) -> Result<Digest, ParamsError> {
         w.raw(id);
     }
     Ok(h(ht::CENSUS, &[&w.finish()]))
+}
+
+/// `dummy_root = H("dummies", m || id_1 || ... || id_m)`; ids sorted strictly ascending.
+pub fn dummy_root(ids: &[VoterId]) -> Result<Digest, ParamsError> {
+    let m = u32::try_from(ids.len()).map_err(|_| ParamsError::Dummies)?;
+    if m == 0 || m > MAX_DUMMIES {
+        return Err(ParamsError::Dummies);
+    }
+    if ids.windows(2).any(|w| matches!(w, [a, b] if a >= b)) {
+        return Err(ParamsError::DummyOrder);
+    }
+    let mut w = Writer::with_capacity(4 + ids.len() * 32);
+    w.u32(m);
+    for id in ids {
+        w.raw(id);
+    }
+    Ok(h(ht::DUMMIES, &[&w.finish()]))
 }
 
 /// The locally configured trusted warden set (D2 "Trust anchor"). Never loaded from the hub.
@@ -139,6 +184,17 @@ impl ElectionParams {
         for id in &self.committee {
             w.raw(id);
         }
+        // Version 1 params (stored by older releases) have no revote fields.
+        if self.version >= 2 {
+            let r = &self.revotes;
+            w.raw(&r.dummy_root)
+                .u32(r.dummy_count)
+                .u32(r.epoch_secs)
+                .u32(r.dummies_min)
+                .u32(r.dummies_max)
+                .u32(r.max_epoch_intake)
+                .u32(r.min_selected);
+        }
         w.finish()
     }
 
@@ -166,6 +222,19 @@ impl ElectionParams {
         for _ in 0..nu {
             committee.push(r.array()?);
         }
+        let revotes = if version >= 2 {
+            RevoteParams {
+                dummy_root: r.array()?,
+                dummy_count: r.u32()?,
+                epoch_secs: r.u32()?,
+                dummies_min: r.u32()?,
+                dummies_max: r.u32()?,
+                max_epoch_intake: r.u32()?,
+                min_selected: r.u32()?,
+            }
+        } else {
+            RevoteParams::default()
+        };
         r.finish()?;
         Ok(ElectionParams {
             version,
@@ -183,6 +252,7 @@ impl ElectionParams {
             census_root,
             census_size,
             committee,
+            revotes,
         })
     }
 
@@ -270,6 +340,7 @@ impl ElectionParams {
         if self.committee.len() != usize::from(self.nu) {
             return Err(ParamsError::CommitteeSize);
         }
+        self.validate_revotes()?;
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
         for id in &self.committee {
@@ -280,6 +351,51 @@ impl ElectionParams {
             if !keys.insert(*pk.as_bytes()) {
                 return Err(ParamsError::DuplicateKey);
             }
+        }
+        Ok(())
+    }
+
+    /// Verified elections need `nu >= 3 theta - 2` (2 theta - 1 sums at the tally with theta - 1
+    /// wardens withholding) and real epoch and dummy params; any other has them all zero.
+    fn validate_revotes(&self) -> Result<(), ParamsError> {
+        let r = &self.revotes;
+        if !self.verified() {
+            return if *r == RevoteParams::default() {
+                Ok(())
+            } else {
+                Err(ParamsError::Revotes)
+            };
+        }
+        if u32::from(self.nu) + 2 < 3 * u32::from(self.theta) {
+            return Err(ParamsError::LivenessMargin);
+        }
+        if r.dummy_count == 0 || r.dummy_count > MAX_DUMMIES {
+            return Err(ParamsError::Dummies);
+        }
+        if r.epoch_secs == 0 || r.epoch_secs > MAX_EPOCH_SECS {
+            return Err(ParamsError::Epoch);
+        }
+        // At least one dummy: every epoch emits a batch, so its existence says nothing.
+        if r.dummies_min == 0 || r.dummies_min > r.dummies_max || r.dummies_max > MAX_EPOCH_DUMMIES
+        {
+            return Err(ParamsError::Epoch);
+        }
+        if r.max_epoch_intake == 0 || r.max_epoch_intake > MAX_EPOCH_INTAKE {
+            return Err(ParamsError::Epoch);
+        }
+        if r.min_selected == 0 || r.min_selected > self.census_size {
+            return Err(ParamsError::MinSelected);
+        }
+        Ok(())
+    }
+
+    /// Checks a dummy list against `dummy_root` / `dummy_count` (verified elections).
+    pub fn check_dummies(&self, ids: &[VoterId]) -> Result<(), ParamsError> {
+        if u32::try_from(ids.len()).ok() != Some(self.revotes.dummy_count) {
+            return Err(ParamsError::DummyMismatch);
+        }
+        if dummy_root(ids)? != self.revotes.dummy_root {
+            return Err(ParamsError::DummyMismatch);
         }
         Ok(())
     }

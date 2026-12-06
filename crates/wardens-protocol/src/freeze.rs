@@ -16,7 +16,7 @@ use crate::package::Package;
 use crate::params::{ElectionParams, TrustedWardens};
 use crate::tags::{hash as ht, sig as st};
 use crate::tally::{
-    ExclusionSet, FinalManifest, LoggedPackage, final_digests, select_counted, verify_warden_sig,
+    ExclusionSet, FinalManifest, LoggedPackage, listable_digests, select_counted, verify_warden_sig,
 };
 
 /// `H("counted-set", election_id || count || pkgDigest_1 || ... )`, digests in log order.
@@ -199,7 +199,7 @@ impl FreezeRequest {
                 need,
             });
         }
-        let finals = final_digests(cx.log);
+        let finals = listable_digests(cx.log);
         let mut seen = BTreeSet::new();
         for r in &self.readys {
             if !seen.insert(r.index) {

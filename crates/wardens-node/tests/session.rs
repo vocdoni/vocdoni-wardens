@@ -411,6 +411,7 @@ fn info_fixture() -> ElectionInfo {
             key_set: None,
             batch_count: 3,
             log_head: Some([4; 32]),
+            flag_keys: Vec::new(),
         }
     });
     INFO.clone()

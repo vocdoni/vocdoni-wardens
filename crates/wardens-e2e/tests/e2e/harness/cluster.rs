@@ -241,6 +241,9 @@ impl Cluster {
         hub_config.tally_verifier = cfg.hub_tally_verifier.clone();
         hub_config.freeze_attack = cfg.freeze_attack;
         hub_config.replay_logged = cfg.replay_logged;
+        hub_config.dummy_prover = Some(Arc::new(wardens_hub::dummy::ZeroVoteDummies::new(
+            |_, package| super::proofs::test_proof(package),
+        )));
         let seeds: SeedLog = Arc::default();
         let complaint_verifier = cfg.complaints.then(|| decaps_verifier(&seeds));
         hub_config.complaint_verifier = complaint_verifier.clone();
@@ -610,13 +613,24 @@ impl Cluster {
             allow_theta_one: false,
             verified: false,
             committee: Some(committee.iter().map(|i| warden_wid(*i)).collect()),
+            revotes: Default::default(),
         }
     }
 
     /// Creates the election through the SDK organizer with the given voters as census and waits
     /// for the verified key set.
     pub async fn create(&self, spec: ElectionSpec, census: &[u32]) -> Election {
-        let census: Vec<_> = census.iter().map(|n| voter_vid(*n)).collect();
+        // A verified election's census holds enrolment-secret ids (hidden revotes).
+        let census: Vec<_> = census
+            .iter()
+            .map(|n| {
+                if spec.verified {
+                    super::keys::enrolled_vid(*n)
+                } else {
+                    voter_vid(*n)
+                }
+            })
+            .collect();
         let org = self.organizer();
         let params = org
             .create_election(spec, census, &self.trusted)

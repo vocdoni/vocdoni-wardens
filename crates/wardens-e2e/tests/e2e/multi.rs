@@ -31,6 +31,7 @@ async fn ac_e12_three_overlapping_elections_8_wardens() {
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
                 max_tally_deadline: Duration::from_secs(24 * 3600),
+                selection_deadline: Duration::from_secs(600),
             },
         ),
     )
@@ -80,7 +81,7 @@ async fn ac_e12_three_overlapping_elections_8_wardens() {
         let rs = futures_util::future::join_all(subs).await;
         assert!(
             rs.iter()
-                .all(|r| r.certificate.batch_no == u32::try_from(round).unwrap())
+                .all(|r| r.batches[0].certificate.batch_no == u32::try_from(round).unwrap())
         );
     }
     for e in &elections {

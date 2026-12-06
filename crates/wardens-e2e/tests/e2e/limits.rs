@@ -33,6 +33,7 @@ async fn ac_e20_oversized_body_and_batch_rejected_before_parsing() {
                     reconnect_grace: Duration::from_secs(2),
                     progress_stall: Duration::from_secs(60),
                     max_tally_deadline: Duration::from_secs(24 * 3600),
+                    selection_deadline: Duration::from_secs(600),
                 },
             )
         },

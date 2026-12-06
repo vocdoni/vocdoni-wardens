@@ -23,8 +23,8 @@ use wardens_protocol::package::{
     Package, PackageLayout, build_package, open_share, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
-    ElectionParams, FLAG_VERIFIED, TrustedWardens, census_root, compute_election_id, voter_id,
-    warden_id,
+    ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, RevoteParams, TrustedWardens, census_root,
+    compute_election_id, dummy_root, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
@@ -39,7 +39,7 @@ use wardens_sdk::{
     verify_verified_election_data,
 };
 
-const NU: u8 = 3;
+const NU: u8 = 4;
 
 /// The tally "proof" the test verifier accepts: a tag over index, counted set and sums.
 fn tally_proof(index: u8, csd: &Digest, sums: &[Fp]) -> Vec<u8> {
@@ -80,7 +80,7 @@ impl BallotValidator for TagValidator {
         p: &Package,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
-        (proof == Some(ballot_tag(&p.voter_id, &p.nonce, &p.e).as_slice()))
+        (proof == Some(ballot_tag(&p.handle, &p.nonce, &p.e).as_slice()))
             .then_some(())
             .ok_or(ValidityError::Invalid("tag".into()))
     }
@@ -122,7 +122,7 @@ fn build(variant: Variant) -> Fixture {
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let nonce = [0x24u8; 32];
     let params = ElectionParams {
-        version: 1,
+        version: PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &nonce),
         organizer_nonce: nonce,
         nu: NU,
@@ -139,6 +139,15 @@ fn build(variant: Variant) -> Fixture {
         committee: (0..usize::from(NU))
             .map(|i| warden_id(&warden_sk(i).public_key()))
             .collect(),
+        revotes: RevoteParams {
+            dummy_root: dummy_root(&[[0xD0; 32]]).unwrap(),
+            dummy_count: 1,
+            epoch_secs: 1,
+            dummies_min: 1,
+            dummies_max: 1,
+            max_epoch_intake: 1000,
+            min_selected: 1,
+        },
     };
     let wardens: Vec<_> = (0..usize::from(NU)).map(warden_sk).collect();
     let seeds: Vec<KemSeed> = (0..NU).map(|_| KemSeed::generate(&mut r)).collect();
@@ -219,7 +228,7 @@ fn build(variant: Variant) -> Fixture {
             logged.push(LoggedPackage {
                 batch_no: n as u32,
                 position: pos as u32,
-                voter_id: pkg.voter_id,
+                voter_id: pkg.handle,
                 digest: pkg_digest(p),
             });
             parsed.push(pkg);
@@ -321,7 +330,7 @@ fn build(variant: Variant) -> Fixture {
             pkgs.iter()
                 .map(|p| {
                     let pkg = parse_package(&params, p).unwrap();
-                    ballot_tag(&pkg.voter_id, &pkg.nonce, &pkg.e)
+                    ballot_tag(&pkg.handle, &pkg.nonce, &pkg.e)
                 })
                 .collect()
         })
@@ -502,8 +511,8 @@ fn every_published_partial_needs_its_valid_proof() {
 fn exactly_theta_proven_partials_give_an_unchecked_tally() {
     let f = fixture();
     let mut d = f.data.clone();
-    d.data.result.partials.pop();
-    d.evidence.proofs.pop();
+    d.data.result.partials.truncate(2);
+    d.evidence.proofs.truncate(2);
     d.data.result.result.as_mut().unwrap().consistency = Consistency::Unchecked;
     let out = check(&d).unwrap();
     assert_eq!(
@@ -604,7 +613,7 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
     assert_eq!(check(&fetched).unwrap().tally, vec![2]);
     // One Ready fewer than the quorum.
     let mut few = f.data.clone();
-    few.evidence.request.as_mut().unwrap().readys.pop();
+    few.evidence.request.as_mut().unwrap().readys.truncate(2);
     assert!(matches!(
         check(&few),
         Err(VerifyError::Tally(TallyError::TooFewReadys {

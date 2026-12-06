@@ -29,6 +29,7 @@ fn timeouts() -> HubTimeouts {
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
         max_tally_deadline: Duration::from_secs(24 * 3600),
+        selection_deadline: Duration::from_secs(600),
     }
 }
 
@@ -91,7 +92,7 @@ async fn ac_e10_certificate_offline_verification() {
     let ballots = build_ballots(&e.keys, &votes).await;
     let packages: Vec<Vec<u8>> = ballots[..10].iter().map(|b| b.package.clone()).collect();
     let resp = c.submit(&e, ballots[..10].to_vec()).await;
-    let cert = resp.certificate;
+    let cert = resp.batches[0].certificate.clone();
     let log = c.client().log(&e.id).await.unwrap().entries;
     let (p, t) = (&e.params, c.trusted());
     let custody = |r: Result<(), VerifyError>| match r {
@@ -142,7 +143,7 @@ async fn ac_e10_certificate_offline_verification() {
     // log does not hold.
     let other_packages: Vec<Vec<u8>> = ballots[10..].iter().map(|b| b.package.clone()).collect();
     let d_b = batch_digest(&e.id, &package_digests(&other_packages));
-    let (n, prev) = (1u32, resp.log_head);
+    let (n, prev) = (1u32, resp.batches[0].log_head);
     let acks = [1u8, 2]
         .iter()
         .map(|i| {

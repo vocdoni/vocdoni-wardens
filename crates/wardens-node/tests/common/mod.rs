@@ -19,8 +19,8 @@ use wardens_protocol::complaint::{ComplaintVerifier, Ready};
 use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
 use wardens_protocol::package::{Package, PackageLayout, build_package, open_share, parse_package};
 use wardens_protocol::params::{
-    ElectionParams, FLAG_VERIFIED, TrustedWardens, census_root, compute_election_id, sign_create,
-    voter_id, warden_id,
+    ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, RevoteParams, TrustedWardens, census_root,
+    compute_election_id, dummy_root, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage};
@@ -104,7 +104,12 @@ pub fn verified_election(
     n_voters: usize,
     seed: u64,
 ) -> Election {
-    election_flags(members, theta, q, nf, n_voters, seed, FLAG_VERIFIED)
+    // Verified elections need nu >= 3 theta - 2: add committee members up to that.
+    let mut members = members.to_vec();
+    while members.len() + 2 < 3 * usize::from(theta) {
+        members.push(members.iter().max().map_or(0, |m| m + 1));
+    }
+    election_flags(&members, theta, q, nf, n_voters, seed, FLAG_VERIFIED)
 }
 
 fn election_flags(
@@ -130,8 +135,21 @@ fn election_flags(
     let mut organizer_nonce = [0u8; 32];
     organizer_nonce[..8].copy_from_slice(&seed.to_le_bytes());
     let t = now();
+    let revotes = if flags & FLAG_VERIFIED != 0 {
+        RevoteParams {
+            dummy_root: dummy_root(&[[0xD0; 32]]).unwrap(),
+            dummy_count: 1,
+            epoch_secs: 1,
+            dummies_min: 1,
+            dummies_max: 1,
+            max_epoch_intake: 1000,
+            min_selected: 1,
+        }
+    } else {
+        RevoteParams::default()
+    };
     let params = ElectionParams {
-        version: 1,
+        version: PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &organizer_nonce),
         organizer_nonce,
         nu: members.len() as u8,
@@ -149,6 +167,7 @@ fn election_flags(
             .iter()
             .map(|&i| warden_id(&warden_sk(i).public_key()))
             .collect(),
+        revotes,
     };
     let organizer_sig = sign_create(&params, &organizer, &mut r).unwrap();
     let seeds = members
@@ -346,6 +365,7 @@ impl Harness {
                 key_set: None,
                 batch_count: 0,
                 log_head: None,
+                flag_keys: Vec::new(),
             })
         });
         let node = open_node(&dir, &hub, trusted_all());

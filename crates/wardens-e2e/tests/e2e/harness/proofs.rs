@@ -26,7 +26,7 @@ pub fn with_proofs(mut envs: Vec<BallotEnvelope>) -> Vec<BallotEnvelope> {
 fn canonical(p: &Package) -> Vec<u8> {
     let mut out = vec![PACKAGE_VERSION];
     out.extend_from_slice(&p.election_id);
-    out.extend_from_slice(&p.voter_id);
+    out.extend_from_slice(&p.handle);
     out.extend_from_slice(&p.nonce);
     for e in &p.e {
         out.extend_from_slice(&e.to_le_bytes());

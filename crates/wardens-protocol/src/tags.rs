@@ -7,6 +7,7 @@ pub mod hash {
     pub const WARDEN_ID: &str = "warden-id";
     pub const VOTER_ID: &str = "voter-id";
     pub const CENSUS: &str = "census";
+    pub const DUMMIES: &str = "dummies";
     pub const SEED_COMMIT: &str = "seed-commit";
     pub const BALLOT_CTX: &str = wardens_crypto::hash::BALLOT_CTX_TAG;
     pub const PKG_DIGEST: &str = "pkg-digest";
@@ -36,4 +37,5 @@ pub mod sig {
     pub const READY: &str = "ready";
     pub const NACK: &str = "custody-nack";
     pub const EXTEND: &str = "organizer-request/extend";
+    pub const FLAG_KEY: &str = "flag-key";
 }

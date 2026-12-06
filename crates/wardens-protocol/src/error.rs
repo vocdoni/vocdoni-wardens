@@ -64,6 +64,25 @@ pub enum ParamsError {
     CensusMismatch,
     #[error("organizer signature: {0}")]
     Signature(CryptoError),
+    #[error("revote params must be zero outside a verified election")]
+    Revotes,
+    #[error("a verified election needs nu >= 3 theta - 2")]
+    LivenessMargin,
+    #[error("dummy_count must be in 1..=1_000_000")]
+    Dummies,
+    #[error("dummy list is not sorted strictly ascending")]
+    DummyOrder,
+    #[error("dummy list does not match dummy_root / dummy_count")]
+    DummyMismatch,
+    #[error(
+        "epoch_secs must be in 1..=86400, 1 <= dummies_min <= dummies_max <= 1024 and \
+         max_epoch_intake in 1..=65536"
+    )]
+    Epoch,
+    #[error("min_selected must be in 1..=census_size")]
+    MinSelected,
+    #[error("a dummy voter id is in the census")]
+    DummyInCensus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -179,7 +198,7 @@ pub enum TallyError {
     IncompleteCertificate { got: usize, need: usize },
     #[error("{got} Ready messages, the freeze quorum is {need}")]
     TooFewReadys { got: usize, need: usize },
-    #[error("Ready of index {index} lists {digest:02x?}, which is not a final package of the log")]
+    #[error("Ready of index {index} lists {digest:02x?}, which is not a logged package")]
     NotFinal { index: u8, digest: [u8; 32] },
     #[error("complaint of index {index} against {digest:02x?}: {reason}")]
     BadComplaint {

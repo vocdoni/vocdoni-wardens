@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use wardens_crypto::{Fp, KemDecapsKey, KemSeed, WardenSigningKey, os_rng};
 use wardens_protocol::batch::{CustodyAck, CustodyNack};
-use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::ceremony::{FlagKeyAck, WardenElectionKey, open_flag_key};
 use wardens_protocol::package::{open_share, parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::session::answer_challenge;
@@ -65,6 +65,8 @@ pub struct Behavior {
     /// Answers nothing to an offer holding any of these packages.
     pub silent_for: Vec<Digest>,
     pub ack_tamper: AckTamper,
+    /// Answers the flag-key push (verified elections) with a signed ack.
+    pub flag_key: bool,
 }
 
 impl Default for Behavior {
@@ -81,6 +83,7 @@ impl Default for Behavior {
             nack_bogus: false,
             silent_for: Vec::new(),
             ack_tamper: AckTamper::None,
+            flag_key: true,
         }
     }
 }
@@ -494,6 +497,22 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             Some(WardenToHub::CustodyAck(ack))
         }
         HubToWarden::BatchCommitted { .. } => Some(WardenToHub::Ok),
+        HubToWarden::FlagKey {
+            election_id,
+            index,
+            ct,
+            tag,
+        } => {
+            let els = s.elections.lock().unwrap();
+            let e = els.get(&election_id)?;
+            if !b.flag_key || index != e.index {
+                return None;
+            }
+            open_flag_key(&e.params, index, &e.seed, &ct, &tag)?;
+            Some(WardenToHub::FlagKeyAck(
+                FlagKeyAck::create(&e.params, index, tag, &s.sk, &mut rng).unwrap(),
+            ))
+        }
         HubToWarden::TallyStart { manifest } => {
             if !b.report {
                 return None;
@@ -562,12 +581,15 @@ fn partial_sums(e: &Elec, excluded: &std::collections::BTreeSet<Digest>) -> Opti
     let mut by_digest = HashMap::new();
     for (bn, pkgs) in &e.committed {
         for (pos, bytes) in pkgs.iter().enumerate() {
+            if wardens_protocol::package::hold_marker_target(bytes).is_some() {
+                continue;
+            }
             let pkg = parse_package(&e.params, bytes).ok()?;
             let d = pkg_digest(bytes);
             log.push(LoggedPackage {
                 batch_no: *bn,
                 position: pos as u32,
-                voter_id: pkg.voter_id,
+                voter_id: pkg.handle,
                 digest: d,
             });
             by_digest.insert(d, pkg);

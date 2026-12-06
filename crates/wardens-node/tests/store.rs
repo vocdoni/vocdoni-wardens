@@ -624,7 +624,7 @@ fn version4_complaints_get_their_proof_digests() {
     }
     let conn = open(&path).unwrap();
     assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
-    assert_eq!(NODE_SCHEMA_VERSION, 5);
+    assert_eq!(NODE_SCHEMA_VERSION, 6);
     assert_eq!(
         complaint_proof_digest(&conn, &[1; 32], &[2; 32]).unwrap(),
         Some(wardens_protocol::complaint::complaint_digest(&[1, 2]))
@@ -634,6 +634,32 @@ fn version4_complaints_get_their_proof_digests() {
         vec![[2u8; 32]]
     );
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM quarantine"), 0);
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM flag_keys"), 0);
+}
+
+#[test]
+fn version5_gets_the_flag_key_table() {
+    let dir = tmpdir("schema_v5_to_v6");
+    let path = dir.join("warden.db");
+    drop(open(&path).unwrap());
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch("DROP TABLE flag_keys;").unwrap();
+        c.pragma_update(None, "user_version", 5).unwrap();
+    }
+    let conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), 6);
+    let eid = [3u8; 32];
+    let ack = wardens_protocol::wire::WardenToHub::Ok;
+    store_flag_key(&conn, &eid, b"ct", &[9; 32], &ack).unwrap();
+    store_flag_key(&conn, &eid, b"other", &[8; 32], &ack).unwrap();
+    assert_eq!(
+        flag_key(&conn, &eid).unwrap(),
+        Some((b"ct".to_vec(), [9; 32], ack)),
+        "the first one is kept"
+    );
+    delete_flag_key(&conn, &eid).unwrap();
+    assert_eq!(flag_key(&conn, &eid).unwrap(), None);
 }
 
 #[test]

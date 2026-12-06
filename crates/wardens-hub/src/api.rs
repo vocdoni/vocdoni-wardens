@@ -180,16 +180,18 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
             "verified election, but this hub has no complaint verifier",
         ));
     }
-    // README "Trust model": the freeze quorum leaves nu - r wardens that may be silent, which
-    // covers theta - 1 silent (Byzantine) wardens only from nu = 3(theta - 1) + 1 on.
-    let (nu, theta) = (u32::from(req.params.nu), u32::from(req.params.theta));
-    if req.params.verified() && nu < 3 * theta.saturating_sub(1) + 1 {
-        tracing::warn!(
-            nu,
-            theta,
-            quorum = req.params.freeze_quorum(),
-            "verified election with nu < 3(theta - 1) + 1: theta - 1 silent wardens can stall the tally"
-        );
+    if req.params.verified() && app.config.dummy_prover.is_none() {
+        return Err(err(
+            ErrorCode::InvalidParams,
+            "verified election, but this hub has no dummy prover",
+        ));
+    }
+    // `validate` enforced nu >= 3 theta - 2 for a verified election; others have no dummies.
+    if !req.params.verified() && !req.dummies.is_empty() {
+        return Err(err(
+            ErrorCode::InvalidParams,
+            "dummy voters outside a verified election",
+        ));
     }
     let (req, sig_ok) = blocking(move || {
         let r = req.params.verify_create_sig(&req.organizer_sig);
@@ -207,7 +209,7 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         return Err(err(ErrorCode::ElectionExists, "election already exists"));
     }
     let (req, census_ok) = blocking(move || {
-        let r = req.params.check_census(&req.census);
+        let r = check_rolls(&req);
         (req, r)
     })
     .await?;
@@ -230,10 +232,11 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         params,
         census,
         organizer_sig,
+        dummies,
     } = req;
     let (p, s, now) = (params.clone(), organizer_sig.clone(), now_ms());
     app.db
-        .write(move |c| store::insert_election(c, &p, &s, &census, now))
+        .write(move |c| store::insert_election(c, &p, &s, &census, &dummies, now))
         .await?;
     tracing::info!(election = %wire::hex32(&eid), nu = params.nu, "election created: KeyCeremony");
     spawn_worker(app.clone(), eid);
@@ -249,6 +252,23 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         election_id: eid,
         state: ElectionState::KeyCeremony,
     })
+}
+
+/// RH6: the census matches its root, and in a verified election the dummy ids derived from the
+/// secret material, sorted, match `dummy_root` and none is in the census.
+fn check_rolls(req: &CreateElection) -> Result<(), wardens_protocol::error::ParamsError> {
+    req.params.check_census(&req.census)?;
+    if !req.params.verified() {
+        return Ok(());
+    }
+    let mut ids: Vec<_> = req.dummies.iter().map(|d| d.voter_id()).collect();
+    ids.sort_unstable();
+    req.params.check_dummies(&ids)?;
+    let census: std::collections::HashSet<_> = req.census.iter().collect();
+    if ids.iter().any(|d| census.contains(d)) {
+        return Err(wardens_protocol::error::ParamsError::DummyInCensus);
+    }
+    Ok(())
 }
 
 async fn submit_batch(
@@ -453,6 +473,7 @@ async fn get_election(State(app): State<AppState>, Path(id): Path<String>) -> Ap
                 key_set,
                 batch_count,
                 log_head,
+                flag_keys: store::flag_acks(c, &eid)?,
             }))
         })
         .await?
@@ -462,17 +483,20 @@ async fn get_election(State(app): State<AppState>, Path(id): Path<String>) -> Ap
 
 async fn get_census(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
-    let census = app
+    let (census, dummies) = app
         .db
         .read(move |c| {
             if store::election_state(c, &eid)?.is_none() {
                 return Ok(None);
             }
-            Ok(Some(store::census_list(c, &eid)?))
+            Ok(Some((
+                store::census_list(c, &eid)?,
+                store::dummy_list(c, &eid)?,
+            )))
         })
         .await?
         .ok_or_else(not_found)?;
-    ok(&CensusResponse { census })
+    ok(&CensusResponse { census, dummies })
 }
 
 async fn get_log(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {

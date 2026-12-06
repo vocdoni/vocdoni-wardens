@@ -137,7 +137,7 @@ async fn a_prover_error_is_retried_with_backoff_and_blocks_no_other_package() {
 }
 
 #[tokio::test]
-async fn proofs_survive_a_restart_and_superseded_packages_are_skipped() {
+async fn proofs_survive_a_restart_and_every_logged_package_is_proved() {
     let mut h = ready_harness("complaint_restart").await;
     let (a, b, c) = (
         h.bad_ballot(0, &[1], 1),
@@ -154,28 +154,29 @@ async fn proofs_survive_a_restart_and_superseded_packages_are_skipped() {
     wait("A proved", || row(&h, &da).0 == "proved").await;
     let proof_a = h.node_proof(&da).unwrap();
 
-    // Restart without a prover; voter 2 votes again, so C is no longer final.
+    // Restart without a prover; voter 2 votes again. C is still proved: a warden cannot tell
+    // which logged packages a later one supersedes (hidden revotes).
     h.node = node_with(&h, None);
     let again = h.ballot(2, &[0]);
     h.commit_by_catch_up(vec![again]).await;
 
-    // Restart with a prover: only B is still to prove, A's proof is reused, C is skipped.
+    // Restart with a prover: B and C are still to prove, A's proof is reused.
     let second = Counting::new(|_| false);
     let calls = second.calls.clone();
     h.node = node_with(&h, Some(Arc::new(second)));
     let (ready, _) = h.tally_start_ready().await;
     let mut listed: Vec<Digest> = ready.digests().copied().collect();
     listed.sort();
-    let mut want = vec![da, db];
+    let mut want = vec![da, db, dc];
     want.sort();
     assert_eq!(listed, want);
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "only B was proved again");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "B and C were proved");
     assert_eq!(
         h.node_proof(&da).unwrap(),
         proof_a,
         "A's proof is the stored one"
     );
-    assert_eq!(row(&h, &dc).0, "skipped");
+    assert_eq!(row(&h, &dc).0, "proved");
 }
 
 #[tokio::test]

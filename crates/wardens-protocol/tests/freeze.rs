@@ -70,7 +70,7 @@ struct World {
 
 /// nu = 4, theta = 2 (quorum 3). Voter 0 honest (A); voter 1's package fails at warden 1 (B);
 /// voter 2's at warden 2 (C); voter 3 first sends one failing at warden 3 (E1), then an honest
-/// one (E2), so E1 is superseded and never needs a complaint.
+/// one (E2), so E1 is superseded (a warden may still list it: it cannot know).
 fn world(seed: u64) -> World {
     let mut f = fixture(4, 2, 2, 1, 4, seed);
     let mut params = f.params.clone();
@@ -98,7 +98,7 @@ fn world(seed: u64) -> World {
         log.push(LoggedPackage {
             batch_no: 0,
             position: pos as u32,
-            voter_id: pkg.voter_id,
+            voter_id: pkg.handle,
             digest: pkg_digest(b),
         });
         packages.insert(pkg_digest(b), pkg);
@@ -264,14 +264,25 @@ fn a_false_complaint_makes_the_request_invalid() {
         }
         other => panic!("expected BadComplaint, got {other:?}"),
     }
-    // Warden 3 cannot list the superseded E1 either.
+    // Warden 3 lists the superseded E1 too (it cannot know): that is a valid exclusion.
     let (stale, p) = w.ready(3, &[3]);
     proofs.extend(p.into_iter().map(|(d, b)| ((3, d), b)));
     let mut readys = req.readys.clone();
     readys[2] = stale;
     let stale = w.request(readys);
+    assert!(w.check(&stale, &proofs).is_ok());
+    // A package that is not in the log is never listed.
+    let ghost = ReadyEntry {
+        digest: [0xEE; 32],
+        proof_digest: complaint_digest(&[1]),
+    };
+    let sk = &w.f.wardens[2];
+    let r = Ready::create(&manifest(&w), 3, vec![ghost], sk, &mut w.f.rng).unwrap();
+    let mut readys = req.readys.clone();
+    readys[2] = r;
+    let ghost = w.request(readys);
     assert!(matches!(
-        w.check(&stale, &proofs),
+        w.check(&ghost, &proofs),
         Err(TallyError::NotFinal { index: 3, .. })
     ));
 }

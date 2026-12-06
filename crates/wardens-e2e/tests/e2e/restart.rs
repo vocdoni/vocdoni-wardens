@@ -37,6 +37,7 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
                 max_tally_deadline: Duration::from_secs(24 * 3600),
+                selection_deadline: Duration::from_secs(600),
             },
         ),
     )
@@ -61,15 +62,18 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
     let info = c.client().election(&e.id).await.unwrap();
     assert_eq!(
         (info.state, info.batch_count, info.log_head),
-        (ElectionState::Ready, 1, Some(b0.log_head))
+        (ElectionState::Ready, 1, Some(b0.batches[0].log_head))
     );
     c.kill_warden(2).await;
     c.restart_warden(2).await;
     c.wait_connected(&all, CONNECT_TIMEOUT).await;
     let b1 = c.submit(&e, batch(1)).await;
     assert_eq!(
-        (b1.certificate.batch_no, b1.certificate.prev_head),
-        (1, b0.log_head)
+        (
+            b1.batches[0].certificate.batch_no,
+            b1.batches[0].certificate.prev_head
+        ),
+        (1, b0.batches[0].log_head)
     );
 
     // Hub crash with a batch in flight: the offer reached the wardens, the hub died before
@@ -77,6 +81,7 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
     c.kill_hub().await;
     c.restart_hub_with(HubHooks {
         crash_at: Some(HubCrashPoint::AfterCustodyOffer),
+        ..Default::default()
     })
     .await;
     c.wait_connected(&all, CONNECT_TIMEOUT).await;
@@ -121,8 +126,11 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
     assert_eq!(c.client().log(&e.id).await.unwrap().entries.len(), 2);
     let b2 = c.submit(&e, batch(2)).await;
     assert_eq!(
-        (b2.certificate.batch_no, b2.certificate.prev_head),
-        (2, b1.log_head)
+        (
+            b2.batches[0].certificate.batch_no,
+            b2.batches[0].certificate.prev_head
+        ),
+        (2, b1.batches[0].log_head)
     );
 
     // Warden crash with a batch in flight: warden 1 stores the packages and dies before acking,
@@ -156,10 +164,13 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
     c.wait_connected(&all, CONNECT_TIMEOUT).await;
     let b3 = c.submit(&e, batch(3)).await;
     assert_eq!(
-        (b3.certificate.batch_no, b3.certificate.prev_head),
-        (3, b2.log_head)
+        (
+            b3.batches[0].certificate.batch_no,
+            b3.batches[0].certificate.prev_head
+        ),
+        (3, b2.batches[0].log_head)
     );
-    assert_eq!(b3.certificate.acks.len(), 3);
+    assert_eq!(b3.batches[0].certificate.acks.len(), 3);
 
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
@@ -167,7 +178,10 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
     let expected = expected_tally(1, &votes, &[]);
     assert_eq!(r.result.unwrap().tally, expected);
     let m = c.client().manifest(&e.id).await.unwrap().unwrap();
-    assert_eq!((m.batch_count, m.manifest_head), (4, b3.log_head));
+    assert_eq!(
+        (m.batch_count, m.manifest_head),
+        (4, b3.batches[0].log_head)
+    );
     c.assert_verified(&e, &expected).await;
     c.shutdown().await;
 }
@@ -199,6 +213,7 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
         ClusterConfig {
             hub_hooks: HubHooks {
                 crash_at: Some(HubCrashPoint::AfterTallyStart),
+                ..Default::default()
             },
             ..ClusterConfig::new(
                 3,
@@ -218,6 +233,7 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
                     reconnect_grace: Duration::from_secs(2),
                     progress_stall: Duration::from_secs(60),
                     max_tally_deadline: Duration::from_secs(24 * 3600),
+                    selection_deadline: Duration::from_secs(600),
                 },
             )
         },
@@ -252,13 +268,14 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
             },
         )
         .await;
-        assert_eq!(m, last.log_head.to_vec());
+        assert_eq!(m, last.batches[0].log_head.to_vec());
         manifest_head = Some(m);
     }
 
     // Kill 2: in Tallying, after the ExclusionSet was pushed to every connected member.
     c.restart_hub_with(HubHooks {
         crash_at: Some(HubCrashPoint::AfterExclusionSetPush),
+        ..Default::default()
     })
     .await;
     assert!(matches!(

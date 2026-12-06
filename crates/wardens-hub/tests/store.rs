@@ -137,14 +137,15 @@ fn inflight(
         batch: Arc::new(AdmittedBatch {
             packages: rows.iter().map(|(d, _, _)| d.to_vec()).collect(),
             digests: rows.iter().map(|(d, _, _)| *d).collect(),
-            voter_ids: rows.iter().map(|(_, v, _)| *v).collect(),
+            handles: rows.iter().map(|(_, v, _)| *v).collect(),
             nonces: rows.iter().map(|(_, _, n)| *n).collect(),
             proofs: vec![],
+            openings: rows.iter().map(|_| None).collect(),
         }),
         acks: Default::default(),
         nacked: Default::default(),
         spent: Default::default(),
-        readmission: false,
+        readmitted: Default::default(),
         parked: Default::default(),
         deadline: tokio::time::Instant::now(),
     }
@@ -473,7 +474,7 @@ fn hub_schema_v4_migrates_to_the_ready_tables_keeping_its_rows() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let kept: Vec<u8> = conn
         .query_row("SELECT counted_set_digest FROM freezes", [], |r| r.get(0))
         .unwrap();
@@ -531,7 +532,7 @@ fn hub_schema_v5_as_first_released_migrates_to_v6() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
     // The Ready was stored with every proof: complete. The proof keeps its bytes and gets its
     // digest; the new tables exist.
     let complete: i64 = conn
@@ -563,6 +564,82 @@ fn hub_schema_v5_as_first_released_migrates_to_v6() {
 }
 
 #[test]
+fn hub_schema_v6_migrates_to_the_hidden_revote_tables() {
+    use wardens_protocol::package::HandleOpening;
+    use wardens_protocol::wire::DummyMaterial;
+    let dir = tmpdir("schema_v6_to_v7");
+    let path = dir.join("hub.db");
+    let eid = [6u8; 32];
+    {
+        // A version 6 file: today's layout without the version 7 tables, with the voter index.
+        let c = hub_store::open(&path).unwrap();
+        ready_election(&c, eid, [4; 32]);
+        c.execute_batch(
+            "DROP TABLE dummies; DROP TABLE openings; DROP TABLE flag_keys;
+             CREATE INDEX quarantine_by_voter ON quarantine(election_id, voter_id);",
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", 6).unwrap();
+    }
+    let conn = hub_store::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+    assert_eq!(
+        hub_store::election_state(&conn, &eid).unwrap(),
+        Some(ElectionState::Ready)
+    );
+    let index: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'quarantine_by_voter'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(index, 0, "no per-voter index on the quarantine");
+    // The new tables work, and secrets are deleted with the election.
+    let o = HandleOpening {
+        voter_id: [1; 32],
+        rho: [2; 32],
+    };
+    hub_store::store_opening(&conn, &eid, &[3; 32], &o).unwrap();
+    assert_eq!(hub_store::opening(&conn, &eid, &[3; 32]).unwrap(), Some(o));
+    hub_store::store_flag_key(&conn, &eid, 1, b"ct", &[5; 32], &[6; 32]).unwrap();
+    conn.execute(
+        "INSERT INTO dummies (election_id, voter_id, sk, credential) VALUES (?1, ?2, ?3, x'01')",
+        params![eid.as_slice(), [7u8; 32].as_slice(), [8u8; 32].as_slice()],
+    )
+    .unwrap();
+    assert_eq!(hub_store::secret_rows(&conn, &eid).unwrap(), 3);
+    assert_eq!(
+        hub_store::dummy_secrets(&conn, &eid).unwrap(),
+        vec![(
+            [7; 32],
+            DummyMaterial {
+                sk: [8; 32],
+                credential: vec![1]
+            }
+        )]
+    );
+    let mut conn = conn;
+    hub_store::fail(
+        &mut conn,
+        &eid,
+        wardens_protocol::state::FailReason::TallyTimeout,
+    )
+    .unwrap();
+    assert_eq!(hub_store::secret_rows(&conn, &eid).unwrap(), 0);
+    // The public parts stay: the dummy ids and the flag-key tags.
+    assert_eq!(hub_store::dummy_list(&conn, &eid).unwrap(), vec![[7; 32]]);
+    assert_eq!(
+        hub_store::flag_offer(&conn, &eid, 1).unwrap(),
+        Some((b"ct".to_vec(), [5; 32]))
+    );
+    assert!(hub_store::dummy_secrets(&conn, &eid).unwrap().is_empty());
+}
+
+#[test]
 fn pre_release_hub_layouts_are_refused_with_a_clear_error() {
     let dir = tmpdir("schema_pre_release");
     let five = dir.join("five.db");
@@ -591,7 +668,7 @@ fn pre_release_hub_layouts_are_refused_with_a_clear_error() {
 }
 
 #[test]
-fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
+fn quarantine_holds_every_package_on_its_own_within_its_bounds() {
     use hub_store::{Hold, QuarantineIn};
     use wardens_protocol::wire::PackageStatus;
     let dir = tmpdir("quarantine");
@@ -600,16 +677,17 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     ready_election(&conn, eid, [4; 32]);
     let q = |d: u8, v: u8| QuarantineIn {
         digest: [d; 32],
-        voter_id: [v; 32],
+        handle: [v; 32],
         nonce: [d; 32],
         package: b"pkg",
         proof: b"proof",
+        opening: None,
     };
     // max 3 held, at most 2 per warden not yet offered.
     let hold = |c: &mut rusqlite::Connection, d: u8, v: u8, i: u8| {
         hub_store::hold(c, &eid, &q(d, v), i, 1, 3, 2).unwrap()
     };
-    let held = Hold::Held { cancelled: None };
+    let held = Hold::Held;
     assert_eq!(hold(&mut conn, 1, 1, 2), held);
     assert_eq!(
         hold(&mut conn, 1, 1, 3),
@@ -622,27 +700,30 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
             nacked_by: vec![2, 3]
         }
     );
-    // Voter 1's newer package cancels its held one, whose bytes go; resending it is a duplicate.
-    assert_eq!(
-        hold(&mut conn, 2, 1, 3),
-        Hold::Held {
-            cancelled: Some([1; 32])
-        }
-    );
-    assert_eq!(
+    // A second package of the same identity is held on its own: nothing is per voter (B1).
+    assert_eq!(hold(&mut conn, 2, 1, 3), held);
+    assert!(matches!(
         hub_store::package_status(&conn, &eid, &[1; 32]).unwrap(),
-        PackageStatus::Unknown
-    );
-    assert!(hub_store::in_quarantine(&conn, &eid, &[1; 32]).unwrap());
+        PackageStatus::Quarantined { .. }
+    ));
     assert_eq!(
         hub_store::held_package(&conn, &eid, &[1; 32]).unwrap(),
-        None
+        Some(b"pkg".to_vec())
     );
-    // Warden 3 holds 2 (packages 2 and 3): its next NACK holds nothing.
-    assert_eq!(hold(&mut conn, 3, 3, 3), held);
-    assert_eq!(hold(&mut conn, 4, 4, 3), Hold::WardenCap);
+    assert!(hub_store::in_quarantine(&conn, &eid, &[1; 32]).unwrap());
+    // Warden 3 holds 2 (packages 1 and 2): its next NACK holds nothing.
+    assert_eq!(hold(&mut conn, 3, 3, 3), Hold::WardenCap);
+    assert_eq!(hold(&mut conn, 3, 3, 2), held);
+    assert_eq!(hold(&mut conn, 4, 4, 4), Hold::Full, "3 held");
+    // Package 1 leaves through a complaint, so packages 3 and 4 fit.
+    hub_store::insert_complaint(&conn, &eid, 2, &[1; 32], b"c1").unwrap();
+    assert!(hub_store::reject_held(&conn, &eid, &[1; 32], 2).unwrap());
+    assert_eq!(
+        hub_store::package_status(&conn, &eid, &[2; 32]).unwrap(),
+        PackageStatus::Quarantined { nacked_by: vec![3] },
+        "rejecting one package of an identity leaves its others held"
+    );
     assert_eq!(hold(&mut conn, 4, 4, 2), held);
-    assert_eq!(hold(&mut conn, 5, 5, 4), Hold::Full, "3 held");
     // Offered for re-admission, a package no longer counts against its NACKers' cap.
     hub_store::mark_offered(&conn, &eid, &[[2; 32]]).unwrap();
     assert_eq!(
@@ -673,15 +754,17 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         "a rejected package is not held again"
     );
     // Logging package 2 re-admits it in the commit transaction (a strike for warden 3, its
-    // only NACKer) and drops voter 3's held package 3, superseded by package 8.
+    // only NACKer); package 3 of the identity that package 8 has stays held.
     let b0 = inflight(
         0,
         [4; 32],
         &[([2; 32], [1; 32], [2; 32]), ([8; 32], [3; 32], [8; 32])],
     );
-    let dropped =
-        hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1).unwrap();
-    assert_eq!(dropped, vec![[3; 32]]);
+    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1).unwrap();
+    assert!(matches!(
+        hub_store::package_status(&conn, &eid, &[3; 32]).unwrap(),
+        PackageStatus::Quarantined { .. }
+    ));
     let flags = hub_store::warden_flags(&conn, &eid).unwrap();
     assert_eq!(flags.get(&3), Some(&(1, false)));
     assert_eq!(flags.get(&2), None);
@@ -707,10 +790,9 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         )
         .unwrap();
     assert_eq!((state.as_str(), bytes.len()), ("readmitted", 0));
-    assert!(
-        hub_store::held_since(&conn, &eid, i64::MAX)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        hub_store::held_since(&conn, &eid, i64::MAX).unwrap(),
+        vec![[3; 32]]
     );
     // Flags never go back; a ban is stored.
     hub_store::ban(&conn, &eid, 3).unwrap();

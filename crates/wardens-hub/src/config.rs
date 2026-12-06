@@ -69,6 +69,9 @@ pub struct HubTimeouts {
     pub progress_stall: Duration,
     /// The latest tally deadline an organizer extension may set, from the close.
     pub max_tally_deadline: Duration,
+    /// Verified elections: from the freeze, the latest the hub's selection proof may be ready
+    /// (RM8). The close side that proves the selection reads it; admission does not.
+    pub selection_deadline: Duration,
 }
 
 impl Default for HubTimeouts {
@@ -89,6 +92,7 @@ impl Default for HubTimeouts {
             reconnect_grace: Duration::from_secs(30),
             progress_stall: Duration::from_secs(60),
             max_tally_deadline: Duration::from_secs(24 * 3600),
+            selection_deadline: Duration::from_secs(1800),
         }
     }
 }
@@ -126,9 +130,6 @@ pub struct HubConfig {
     /// Verified elections: first offers in a row a connected warden may leave unanswered before
     /// it is no longer waited for, until it answers an offer within `nack_grace` (default 3).
     pub silent_batches: u32,
-    /// Verified elections: packages of one voter rejected by valid complaints (default 3)
-    /// beyond which its packages are refused (`TooManyRejected`).
-    pub max_rejected_per_voter: u32,
     /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
     pub validator: Option<Arc<dyn BallotValidator>>,
     /// Checks the tally proof of every partial of a verified election; without one, verified
@@ -137,6 +138,9 @@ pub struct HubConfig {
     /// Checks the complaint proofs of every Ready of a verified election; without one, verified
     /// elections are refused.
     pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
+    /// Proves the dummy ballots of verified elections; without one, verified elections are
+    /// refused.
+    pub dummy_prover: Option<Arc<dyn crate::dummy::DummyProver>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::HubHooks,
     /// Test hook: startup pause after the listener is bound and before persisted elections
@@ -174,7 +178,6 @@ impl fmt::Debug for HubConfig {
             .field("max_held_per_warden", &self.max_held_per_warden)
             .field("max_unproven_nacks", &self.max_unproven_nacks)
             .field("silent_batches", &self.silent_batches)
-            .field("max_rejected_per_voter", &self.max_rejected_per_voter)
             .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
             .field(
                 "tally_verifier",
@@ -186,6 +189,10 @@ impl fmt::Debug for HubConfig {
                     .complaint_verifier
                     .as_ref()
                     .map(|_| "<complaint verifier>"),
+            )
+            .field(
+                "dummy_prover",
+                &self.dummy_prover.as_ref().map(|_| "<dummy prover>"),
             );
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
@@ -217,10 +224,10 @@ impl HubConfig {
             max_held_per_warden: 1_000,
             max_unproven_nacks: 8,
             silent_batches: 3,
-            max_rejected_per_voter: 3,
             validator: None,
             tally_verifier: None,
             complaint_verifier: None,
+            dummy_prover: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::HubHooks::default(),
             #[cfg(feature = "test-hooks")]

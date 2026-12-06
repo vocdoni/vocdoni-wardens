@@ -54,9 +54,16 @@ pub async fn build_ballots(keys: &VerifiedKeySet, votes: &[Vote]) -> Vec<BallotE
             chunk
                 .iter()
                 .map(|(n, v)| {
-                    Voter::new(voter_sk(*n))
-                        .build_ballot(&keys, v)
-                        .expect("build ballot")
+                    if keys.params.verified() {
+                        wardens_sdk::EnrolledVoter::new(super::keys::enrolled_sk(*n))
+                            .build_ballot(&keys, v)
+                            .expect("build ballot")
+                            .0
+                    } else {
+                        Voter::new(voter_sk(*n))
+                            .build_ballot(&keys, v)
+                            .expect("build ballot")
+                    }
                 })
                 .collect::<Vec<_>>()
         }));
@@ -77,9 +84,15 @@ pub async fn build_corrupt_ballot(
 ) -> BallotEnvelope {
     let keys = keys.clone();
     tokio::task::spawn_blocking(move || {
-        Voter::new(voter_sk(voter))
-            .build_ballot_corrupt_ct(&keys, &votes, &indices)
-            .expect("build corrupt ballot")
+        if keys.params.verified() {
+            wardens_sdk::EnrolledVoter::new(super::keys::enrolled_sk(voter))
+                .build_ballot_corrupt_ct(&keys, &votes, &indices)
+                .expect("build corrupt ballot")
+        } else {
+            Voter::new(voter_sk(voter))
+                .build_ballot_corrupt_ct(&keys, &votes, &indices)
+                .expect("build corrupt ballot")
+        }
     })
     .await
     .expect("ballot task")

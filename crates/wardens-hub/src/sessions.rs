@@ -151,7 +151,8 @@ fn push_election(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::BatchCommitted { election_id, .. }
         | HubToWarden::Finished { election_id }
         | HubToWarden::ElectionFailed { election_id, .. }
-        | HubToWarden::QuarantineResolved { election_id, .. } => Some(*election_id),
+        | HubToWarden::QuarantineResolved { election_id, .. }
+        | HubToWarden::FlagKey { election_id, .. } => Some(*election_id),
         HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
@@ -654,6 +655,7 @@ fn on_frame(
         | WardenToHub::CustodyNack(_) => return,
         WardenToHub::SessionAuth { .. }
         | WardenToHub::ElectionKey(_)
+        | WardenToHub::FlagKeyAck(_)
         | WardenToHub::CustodyAck(_) => {
             pending.spawn(async move {
                 (
@@ -848,6 +850,12 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
         }
         WardenToHub::CustodyAck(ack) => {
             route(&ack.election_id.clone(), ElectionCmd::Ack { from, ack });
+        }
+        WardenToHub::FlagKeyAck(ack) => {
+            route(
+                &ack.election_id.clone(),
+                ElectionCmd::FlagKeyAck { from, ack },
+            );
         }
         WardenToHub::ExclusionReport(report) => {
             let (reply, _) = oneshot::channel();

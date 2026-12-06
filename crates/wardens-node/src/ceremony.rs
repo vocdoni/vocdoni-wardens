@@ -1,7 +1,9 @@
 //! D5.3 key ceremony: validate against the local `TrustedWardens`, durably write `rho_i`
 //! (file and directory fsynced) **before** the key is returned, sign `WardenElectionKey`.
+use wardens_crypto::Digest;
 use wardens_crypto::{KemSeed, os_rng};
-use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::ElectionId;
+use wardens_protocol::ceremony::{FlagKeyAck, WardenElectionKey, open_flag_key};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::wire::{ErrorCode, WardenToHub, decode, encode, hex32};
 
@@ -90,5 +92,56 @@ impl<A: HubApi> Node<A> {
         })
         .await?;
         Ok(Outcome::Reply(WardenToHub::ElectionKey(key)))
+    }
+
+    /// Verified elections: the hub's flag-key encapsulation for this warden. The tag must open
+    /// from this election's seed (constant time); the ack is signed once and re-sent unchanged.
+    /// `Kf_i` is not stored: it decapsulates again from the seed, and goes with it.
+    pub(crate) async fn on_flag_key(
+        &self,
+        eid: ElectionId,
+        index: u8,
+        ct: Vec<u8>,
+        tag: Digest,
+    ) -> Result<Outcome, NodeError> {
+        let core = self.core.clone();
+        let ack = blocking(move || {
+            let row = core
+                .with_db(|c| store::election(c, &eid))?
+                .ok_or_else(|| NodeError::refused(ErrorCode::NotFound, "unknown election"))?;
+            if !row.params.verified() || index != row.my_index {
+                return Err(NodeError::refused(
+                    ErrorCode::BadRequest,
+                    "flag key outside a verified election or for another index",
+                ));
+            }
+            if let Some((ct0, tag0, ack)) = core.with_db(|c| store::flag_key(c, &eid))? {
+                if (ct0, tag0) != (ct, tag) {
+                    return Err(NodeError::refused(
+                        ErrorCode::Conflict,
+                        "a different flag key is stored for this election",
+                    ));
+                }
+                return Ok(ack);
+            }
+            let seed = core.load_seed(&row)?.ok_or_else(|| {
+                NodeError::refused(ErrorCode::InvalidState, "election seed destroyed")
+            })?;
+            if open_flag_key(&row.params, index, &seed, &ct, &tag).is_none() {
+                return Err(NodeError::refused(
+                    ErrorCode::BadRequest,
+                    "flag-key tag does not match the decapsulated key",
+                ));
+            }
+            drop(seed);
+            let ack = FlagKeyAck::create(&row.params, index, tag, &core.sk, &mut os_rng())
+                .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))?;
+            let msg = WardenToHub::FlagKeyAck(ack);
+            core.with_db(|c| store::store_flag_key(c, &eid, &ct, &tag, &msg))?;
+            tracing::info!(election = %hex32(&eid), index, "flag key accepted");
+            Ok(msg)
+        })
+        .await?;
+        Ok(Outcome::Reply(ack))
     }
 }

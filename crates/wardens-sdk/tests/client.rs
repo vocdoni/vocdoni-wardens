@@ -31,8 +31,11 @@ fn committed(batch: usize) -> BatchCommittedResponse {
     let e = election();
     let entry = &e.data.log[batch];
     BatchCommittedResponse {
-        certificate: entry.cert.clone(),
-        log_head: entry.log_head,
+        batches: vec![wardens_protocol::wire::CommittedBatch {
+            certificate: entry.cert.clone(),
+            log_head: entry.log_head,
+            digests: wardens_protocol::batch::package_digests(&e.batch_packages[batch]),
+        }],
         quarantined: Vec::new(),
         refused: Vec::new(),
         already_logged: Vec::new(),
@@ -140,7 +143,7 @@ async fn sequencer_rejects_forged_and_foreign_certificates() {
 
     // Right certificate but a log head the hub made up.
     let mut resp = committed(0);
-    resp.log_head[0] ^= 1;
+    resp.batches[0].log_head[0] ^= 1;
     let mut m = HashMap::new();
     m.insert(
         format!("POST {}", routes::batches(&id)),
@@ -501,7 +504,10 @@ async fn a_partial_duplicate_retry_checks_each_duplicate_and_sends_the_rest() {
     };
     // Logged where the verified log says: dropped, reported, the rest committed.
     let r = retry(logged.clone(), vec![ok.clone()], 1).await.unwrap();
-    assert_eq!(r.certificate, committed(1).certificate);
+    assert_eq!(
+        r.batches[0].certificate,
+        committed(1).batches[0].certificate
+    );
     assert_eq!(r.already_logged, vec![x]);
     // A Logged claim the log does not back is not believed.
     let wrong = PackageStatus::Logged {

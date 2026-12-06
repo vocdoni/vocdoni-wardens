@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
-use wardens_protocol::ceremony::WardenElectionKey;
+use wardens_protocol::ceremony::{FlagKeyAck, WardenElectionKey};
 use wardens_protocol::complaint::{Ready, complaint_digest};
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
+use wardens_protocol::package::HandleOpening;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -18,7 +19,7 @@ use wardens_protocol::tally::{
     PartialResult, select_counted,
 };
 use wardens_protocol::tally_proof::{TallyEntry, tally_entry};
-use wardens_protocol::wire::{AdmissionError, decode, encode};
+use wardens_protocol::wire::{AdmissionError, DummyMaterial, decode, encode};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
 use crate::admission::CensusSet;
@@ -348,6 +349,37 @@ fn migrate_v5_to_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError>
     Ok(())
 }
 
+/// Version 6 to 7 (hidden revotes): dummy voters, private handle openings and flag keys, whose
+/// secret columns are cleared when the election ends. Quarantine rows are per package; their
+/// `voter_id` column holds the package's identity field (the handle).
+pub const MIGRATE_V6_TO_V7: &str = r#"
+CREATE TABLE IF NOT EXISTS dummies (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    voter_id    BLOB NOT NULL,                    -- public (dummy_root)
+    sk          BLOB,                             -- secret enrolment key; NULL once deleted
+    credential  BLOB,                             -- CSP credential; NULL once deleted
+    PRIMARY KEY (election_id, voter_id)
+) STRICT, WITHOUT ROWID;
+-- Never served by any route and never logged.
+CREATE TABLE IF NOT EXISTS openings (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    pkg_digest  BLOB NOT NULL,
+    voter_id    BLOB NOT NULL,
+    rho         BLOB NOT NULL,
+    PRIMARY KEY (election_id, pkg_digest)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS flag_keys (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    ct          BLOB NOT NULL,                    -- ML-KEM encapsulation to the warden
+    tag         BLOB NOT NULL,                    -- hf_i
+    kf          BLOB,                             -- Kf_i; NULL once deleted
+    ack         BLOB,                             -- postcard FlagKeyAck once the warden acked
+    PRIMARY KEY (election_id, idx)
+) STRICT;
+DROP INDEX IF EXISTS quarantine_by_voter;
+"#;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HubStoreError {
     #[error("sqlite: {0}")]
@@ -370,8 +402,9 @@ pub enum HubStoreError {
 /// identical to version 1; version 2 adds `log_proofs` ([`MIGRATE_V1_TO_V2`]), version 3 the
 /// verified-tally tables ([`MIGRATE_V2_TO_V3`]), version 4 their write-once triggers and
 /// version 5 the Ready messages and complaints ([`MIGRATE_V4_TO_V5`]), version 6 Ready
-/// completeness, per-proof complaints, the quarantine and the tally deadline column.
-pub const HUB_SCHEMA_VERSION: i64 = 6;
+/// completeness, per-proof complaints, the quarantine and the tally deadline column, version 7
+/// the hidden-revote tables ([`MIGRATE_V6_TO_V7`]).
+pub const HUB_SCHEMA_VERSION: i64 = 7;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to
 /// [`HUB_SCHEMA_VERSION`] in one IMMEDIATE transaction. A newer version is refused.
@@ -379,8 +412,8 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    // The hub stores only public data, so freed pages need not be zeroed.
-    conn.pragma_update(None, "secure_delete", "OFF")?;
+    // Openings, dummy secrets and flag keys are deleted when an election ends: zero their pages.
+    conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
     if version(&conn)? != HUB_SCHEMA_VERSION {
@@ -393,7 +426,7 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
                         .into(),
                 ));
             }
-            v @ 0..=5 => {
+            v @ 0..=6 => {
                 if v == 0 {
                     tx.execute_batch(HUB_SCHEMA)?;
                 }
@@ -409,7 +442,10 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
                 if v <= 4 {
                     tx.execute_batch(MIGRATE_V4_TO_V5)?;
                 }
-                migrate_v5_to_v6(&tx)?;
+                if v <= 5 {
+                    migrate_v5_to_v6(&tx)?;
+                }
+                tx.execute_batch(MIGRATE_V6_TO_V7)?;
                 tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
                 tx.commit()?;
                 tracing::info!("hub.db at schema version {HUB_SCHEMA_VERSION} (from {v})");
@@ -761,12 +797,12 @@ pub fn complaint(
         .optional()?)
 }
 
-/// What happened when a warden's NACK asked to hold a package.
+/// What happened when a warden's NACK asked to hold a package. Holds are per package: nothing
+/// depends on other packages of the same voter (hidden revotes spec, "Admission").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hold {
-    /// Held now (or already held; the warden's bit is added). `cancelled`: the voter's older
-    /// held package, dropped (only the latest of a voter stays held).
-    Held { cancelled: Option<Digest> },
+    /// Held now (or already held; the warden's bit is added).
+    Held,
     /// The quarantine holds `max` packages: refused to the submitter.
     Full,
     /// This warden's NACKs already hold `per_warden` packages not yet offered for re-admission:
@@ -774,13 +810,56 @@ pub enum Hold {
     WardenCap,
 }
 
-/// One package to hold.
+/// One package to hold, with its handle opening (stored in the same transaction).
 pub struct QuarantineIn<'a> {
     pub digest: Digest,
-    pub voter_id: VoterId,
+    pub handle: Digest,
     pub nonce: [u8; 32],
     pub package: &'a [u8],
     pub proof: &'a [u8],
+    pub opening: Option<&'a HandleOpening>,
+}
+
+/// Stores a package's handle opening (first one kept); never served.
+pub fn store_opening(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+    opening: &HandleOpening,
+) -> Result<(), HubStoreError> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO openings (election_id, pkg_digest, voter_id, rho) VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![
+        eid.as_slice(),
+        digest.as_slice(),
+        opening.voter_id.as_slice(),
+        opening.rho.as_slice()
+    ])?;
+    Ok(())
+}
+
+/// The stored opening of a package, if any (the close side's selection proof reads these).
+pub fn opening(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<HandleOpening>, HubStoreError> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT voter_id, rho FROM openings WHERE election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), digest.as_slice()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    row.map(|(v, r)| {
+        Ok(HandleOpening {
+            voter_id: d32(v)?,
+            rho: d32(r)?,
+        })
+    })
+    .transpose()
 }
 
 /// The quarantine bit of committee index `index`.
@@ -817,7 +896,7 @@ pub fn hold(
                 "UPDATE quarantine SET nacked_by = nacked_by | ?3 WHERE election_id = ?1 AND pkg_digest = ?2",
                 params![eid.as_slice(), q.digest.as_slice(), bit],
             )?;
-            Hold::Held { cancelled: None }
+            Hold::Held
         }
         // Not reachable through admission (a quarantined digest is a duplicate).
         Some(_) => Hold::Full,
@@ -837,14 +916,6 @@ pub fn hold(
             Hold::Full
         }
         None => {
-            let cancelled: Option<Vec<u8>> = tx
-                .query_row(
-                    "UPDATE quarantine SET state = 'dropped', package = X'', proof = X''
-                     WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held' RETURNING pkg_digest",
-                    params![eid.as_slice(), q.voter_id.as_slice()],
-                    |r| r.get(0),
-                )
-                .optional()?;
             tx.execute(
                 "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, package, proof,
                      nacked_by, state, held_at)
@@ -852,7 +923,7 @@ pub fn hold(
                 params![
                     eid.as_slice(),
                     q.digest.as_slice(),
-                    q.voter_id.as_slice(),
+                    q.handle.as_slice(),
                     q.nonce.as_slice(),
                     q.package,
                     q.proof,
@@ -860,9 +931,10 @@ pub fn hold(
                     now
                 ],
             )?;
-            Hold::Held {
-                cancelled: cancelled.map(d32).transpose()?,
+            if let Some(o) = q.opening {
+                store_opening(&tx, eid, &q.digest, o)?;
             }
+            Hold::Held
         }
     };
     tx.commit()?;
@@ -870,30 +942,22 @@ pub fn hold(
 }
 
 /// Holds a package taken out of an offer that could not reach q because NACKs that hold
-/// nothing listed it (`bits`: their wardens): due for re-admission at once, alone, and outside
-/// every cap, so a liar's NACK never refuses it. Returns the voter's older held package, dropped.
+/// nothing listed it (`bits`: their wardens): due for re-admission at the next epoch and outside
+/// every cap, so a liar's NACK never refuses it.
 pub fn park(
     conn: &mut Connection,
     eid: &ElectionId,
     q: &QuarantineIn<'_>,
     bits: i64,
     due: i64,
-) -> Result<Option<Digest>, HubStoreError> {
+) -> Result<(), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let exists = tx
         .prepare_cached("SELECT 1 FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2")?
         .exists(params![eid.as_slice(), q.digest.as_slice()])?;
     if exists {
-        return Ok(None);
+        return Ok(());
     }
-    let cancelled: Option<Vec<u8>> = tx
-        .query_row(
-            "UPDATE quarantine SET state = 'dropped', package = X'', proof = X''
-             WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held' RETURNING pkg_digest",
-            params![eid.as_slice(), q.voter_id.as_slice()],
-            |r| r.get(0),
-        )
-        .optional()?;
     tx.execute(
         "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, package, proof,
              nacked_by, state, held_at, offered)
@@ -901,7 +965,7 @@ pub fn park(
         params![
             eid.as_slice(),
             q.digest.as_slice(),
-            q.voter_id.as_slice(),
+            q.handle.as_slice(),
             q.nonce.as_slice(),
             q.package,
             q.proof,
@@ -909,28 +973,18 @@ pub fn park(
             due
         ],
     )?;
+    if let Some(o) = q.opening {
+        store_opening(&tx, eid, &q.digest, o)?;
+    }
     tx.commit()?;
-    cancelled.map(d32).transpose()
+    Ok(())
 }
 
-/// Packages of `voter` rejected by a valid complaint in this election.
-pub fn rejected_count(
-    conn: &Connection,
-    eid: &ElectionId,
-    voter: &VoterId,
-) -> Result<u32, HubStoreError> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT COUNT(*) FROM quarantine WHERE election_id = ?1 AND voter_id = ?2 AND state = 'rejected'",
-        )?
-        .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
-}
-
-/// A held package's bytes, voter, nonce and ballot proof, for re-admission.
+/// A held package's bytes, handle, nonce and ballot proof, for re-admission.
 #[derive(Clone)]
 pub struct Held {
     pub digest: Digest,
-    pub voter_id: VoterId,
+    pub handle: Digest,
     pub nonce: [u8; 32],
     pub package: Vec<u8>,
     pub proof: Vec<u8>,
@@ -991,7 +1045,7 @@ pub fn load_held(
         bytes = bytes.saturating_add(size);
         out.push(Held {
             digest: *d,
-            voter_id: d32(v)?,
+            handle: d32(v)?,
             nonce: d32(n)?,
             package,
             proof,
@@ -1090,14 +1144,13 @@ pub fn ban(conn: &Connection, eid: &ElectionId, index: u8) -> Result<(), HubStor
 }
 
 /// In the commit transaction of a batch: its held packages become re-admitted, each giving
-/// a strike to every warden that NACKed it (q others opened it, and no valid complaint came),
-/// and its voters' other held packages are dropped. Returns the dropped digests.
+/// a strike to every warden that NACKed it (q others opened it, and no valid complaint came).
+/// Other held packages are never touched.
 fn settle_quarantine(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
     digests: &[Digest],
-    voters: &[VoterId],
-) -> Result<Vec<Digest>, HubStoreError> {
+) -> Result<(), HubStoreError> {
     let mut readmit = tx.prepare_cached(
         "UPDATE quarantine SET state = 'readmitted', package = X'', proof = X''
          WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held' RETURNING nacked_by",
@@ -1114,20 +1167,7 @@ fn settle_quarantine(
             strike.execute(params![eid.as_slice(), i])?;
         }
     }
-    let mut drop = tx.prepare_cached(
-        "UPDATE quarantine SET state = 'dropped', package = X'', proof = X''
-         WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held' RETURNING pkg_digest",
-    )?;
-    let mut dropped = Vec::new();
-    for v in voters {
-        let rows = drop.query_map(params![eid.as_slice(), v.as_slice()], |r| {
-            r.get::<_, Vec<u8>>(0)
-        })?;
-        for r in rows {
-            dropped.push(d32(r?)?);
-        }
-    }
-    Ok(dropped)
+    Ok(())
 }
 
 /// A valid complaint of warden `index` rejects a held package for good.
@@ -1197,7 +1237,7 @@ pub fn package_status(
 }
 
 /// True if `digest` was ever quarantined: submitting it again is a duplicate, so resending a
-/// held, rejected or superseded package costs no offer.
+/// held or rejected package costs no offer.
 pub fn in_quarantine(
     conn: &Connection,
     eid: &ElectionId,
@@ -1326,13 +1366,14 @@ pub fn sync_wardens(
     Ok(())
 }
 
-/// Stores a new election in `KeyCeremony` with its census, in one transaction.
-/// An existing `election_id` is [`HubStoreError::Exists`].
+/// Stores a new election in `KeyCeremony` with its census and dummy voters, in one
+/// transaction. An existing `election_id` is [`HubStoreError::Exists`].
 pub fn insert_election(
     conn: &mut Connection,
     params: &ElectionParams,
     organizer_sig: &[u8],
     census: &[VoterId],
+    dummies: &[DummyMaterial],
     now: i64,
 ) -> Result<(), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1357,9 +1398,112 @@ pub fn insert_election(
         for id in census {
             stmt.execute(params![params.election_id.as_slice(), id.as_slice()])?;
         }
+        let mut stmt = tx.prepare(
+            "INSERT INTO dummies (election_id, voter_id, sk, credential) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for d in dummies {
+            stmt.execute(params![
+                params.election_id.as_slice(),
+                d.voter_id().as_slice(),
+                d.sk.as_slice(),
+                d.credential
+            ])?;
+        }
     }
     tx.commit()?;
     Ok(())
+}
+
+/// The dummy voter ids, sorted ascending (public).
+pub fn dummy_list(conn: &Connection, eid: &ElectionId) -> Result<Vec<VoterId>, HubStoreError> {
+    let mut stmt =
+        conn.prepare("SELECT voter_id FROM dummies WHERE election_id = ?1 ORDER BY voter_id")?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|r| d32(r?)).collect()
+}
+
+/// The dummy voters' secret material, for the dummy prover; empty once deleted.
+pub fn dummy_secrets(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<(VoterId, DummyMaterial)>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT voter_id, sk, credential FROM dummies
+         WHERE election_id = ?1 AND sk IS NOT NULL AND credential IS NOT NULL ORDER BY voter_id",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (v, sk, credential) = r?;
+        out.push((
+            d32(v)?,
+            DummyMaterial {
+                sk: d32(sk)?,
+                credential,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+/// Stores warden `index`'s flag key `Kf_i`, its encapsulation and tag (first one kept).
+pub fn store_flag_key(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    ct: &[u8],
+    tag: &Digest,
+    kf: &Digest,
+) -> Result<(), HubStoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO flag_keys (election_id, idx, ct, tag, kf) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![eid.as_slice(), index, ct, tag.as_slice(), kf.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Warden `index`'s flag-key encapsulation and tag, if drawn.
+pub fn flag_offer(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+) -> Result<Option<(Vec<u8>, Digest)>, HubStoreError> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT ct, tag FROM flag_keys WHERE election_id = ?1 AND idx = ?2",
+            params![eid.as_slice(), index],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(ct, t)| Ok((ct, d32(t)?))).transpose()
+}
+
+/// Stores a verified flag-key ack whose tag is the drawn one; false if it is not.
+pub fn store_flag_ack(conn: &Connection, ack: &FlagKeyAck) -> Result<bool, HubStoreError> {
+    Ok(conn.execute(
+        "UPDATE flag_keys SET ack = ?4 WHERE election_id = ?1 AND idx = ?2 AND tag = ?3 AND ack IS NULL",
+        params![ack.election_id.as_slice(), ack.index, ack.tag.as_slice(), encode(ack)?],
+    )? == 1
+        || conn
+            .prepare_cached(
+                "SELECT 1 FROM flag_keys WHERE election_id = ?1 AND idx = ?2 AND tag = ?3 AND ack IS NOT NULL",
+            )?
+            .exists(params![ack.election_id.as_slice(), ack.index, ack.tag.as_slice()])?)
+}
+
+/// Every stored flag-key ack, by index.
+pub fn flag_acks(conn: &Connection, eid: &ElectionId) -> Result<Vec<FlagKeyAck>, HubStoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT ack FROM flag_keys WHERE election_id = ?1 AND ack IS NOT NULL ORDER BY idx",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|r| Ok(decode(&r?)?)).collect()
 }
 
 pub fn load_election(
@@ -1465,7 +1609,7 @@ pub fn census_list(conn: &Connection, eid: &ElectionId) -> Result<Vec<VoterId>, 
 }
 
 pub fn load_census(conn: &Connection, eid: &ElectionId) -> Result<CensusSet, HubStoreError> {
-    Ok(CensusSet::new(census_list(conn, eid)?))
+    Ok(CensusSet::new(census_list(conn, eid)?).with_dummies(dummy_list(conn, eid)?))
 }
 
 /// Stores a verified key (first one per index kept). Returns whether it was new.
@@ -1533,8 +1677,33 @@ pub fn fail(
         "UPDATE elections SET state = ?2 WHERE election_id = ?1",
         params![eid.as_slice(), failed.as_db_str()],
     )?;
+    delete_secrets(&tx, eid)?;
     tx.commit()?;
     Ok(failed)
+}
+
+/// Deletes the election's handle openings, dummy secrets and flag keys (B16), in the
+/// transaction that makes it terminal.
+fn delete_secrets(tx: &Connection, eid: &ElectionId) -> Result<(), HubStoreError> {
+    let e = params![eid.as_slice()];
+    tx.execute("DELETE FROM openings WHERE election_id = ?1", e)?;
+    tx.execute(
+        "UPDATE dummies SET sk = NULL, credential = NULL WHERE election_id = ?1",
+        e,
+    )?;
+    tx.execute("UPDATE flag_keys SET kf = NULL WHERE election_id = ?1", e)?;
+    Ok(())
+}
+
+/// Openings, dummy secrets and flag keys still stored for the election (zero once it ended).
+pub fn secret_rows(conn: &Connection, eid: &ElectionId) -> Result<i64, HubStoreError> {
+    Ok(conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM openings WHERE election_id = ?1)
+              + (SELECT COUNT(*) FROM dummies WHERE election_id = ?1 AND (sk IS NOT NULL OR credential IS NOT NULL))
+              + (SELECT COUNT(*) FROM flag_keys WHERE election_id = ?1 AND kf IS NOT NULL)",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?)
 }
 
 /// `(committed batch count, current log head)`; the head is genesis for an empty log.
@@ -1590,8 +1759,8 @@ pub fn digest_or_nonce_in_log(
 
 /// Appends the batch in flight to the log, in one IMMEDIATE transaction that first checks
 /// `state = 'ready'`, that no manifest exists and that `batch_no` is the next index; otherwise
-/// `InvalidState` and nothing is inserted (D7.0: no entry after the manifest).
-/// Returns the held packages its voters superseded (dropped).
+/// `InvalidState` and nothing is inserted (D7.0: no entry after the manifest). Each new
+/// package's handle opening is stored in the same transaction (RM8).
 pub fn commit_batch(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1599,7 +1768,7 @@ pub fn commit_batch(
     cert: &CustodyCertificate,
     log_head: &Digest,
     now: i64,
-) -> Result<Vec<Digest>, HubStoreError> {
+) -> Result<(), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let state = state_of(&tx, eid)?;
     if state != ElectionState::Ready || stored_manifest(&tx, eid)?.is_some() {
@@ -1637,7 +1806,7 @@ pub fn commit_batch(
             .packages
             .iter()
             .zip(&b.digests)
-            .zip(b.voter_ids.iter().zip(&b.nonces));
+            .zip(b.handles.iter().zip(&b.nonces));
         for (pos, ((bytes, d), (vid, nonce))) in rows.enumerate() {
             let pos = u32::try_from(pos).map_err(|_| HubStoreError::Corrupt("position"))?;
             stmt.execute(params![
@@ -1657,10 +1826,15 @@ pub fn commit_batch(
             let pos = u32::try_from(pos).map_err(|_| HubStoreError::Corrupt("position"))?;
             stmt.execute(params![eid.as_slice(), inflight.batch_no, pos, proof])?;
         }
+        for (d, o) in b.digests.iter().zip(&b.openings) {
+            if let Some(o) = o {
+                store_opening(&tx, eid, d, o)?;
+            }
+        }
     }
-    let dropped = settle_quarantine(&tx, eid, &inflight.batch.digests, &inflight.batch.voter_ids)?;
+    settle_quarantine(&tx, eid, &inflight.batch.digests)?;
     tx.commit()?;
-    Ok(dropped)
+    Ok(())
 }
 
 fn entry_from_row(
@@ -1937,6 +2111,7 @@ pub fn finish(
         "UPDATE elections SET state = ?2 WHERE election_id = ?1",
         params![eid.as_slice(), ElectionState::Finished.as_db_str()],
     )?;
+    delete_secrets(&tx, eid)?;
     tx.commit()?;
     Ok(())
 }
@@ -1962,9 +2137,11 @@ pub fn logged_packages(
     conn: &Connection,
     eid: &ElectionId,
 ) -> Result<Vec<LoggedPackage>, HubStoreError> {
+    // Hold markers (33 bytes) are slots, not packages. Close side: replaced by the selection.
     let mut stmt = conn.prepare(
         "SELECT batch_no, position, voter_id, pkg_digest FROM log_packages
-         WHERE election_id = ?1 ORDER BY batch_no, position",
+         WHERE election_id = ?1 AND NOT (length(bytes) = 33 AND substr(bytes, 1, 1) = X'F4')
+         ORDER BY batch_no, position",
     )?;
     let rows = stmt.query_map(params![eid.as_slice()], |r| {
         Ok((

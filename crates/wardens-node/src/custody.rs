@@ -8,6 +8,7 @@ use wardens_crypto::KemDecapsKey;
 use wardens_protocol::batch::{
     CustodyAck, CustodyNack, batch_digest, log_head_next, package_digests,
 };
+use wardens_protocol::package::hold_marker_target;
 use wardens_protocol::validator::{MAX_PROOF_THREADS, check_verified_batch};
 use wardens_protocol::wire::{ErrorCode, MAX_BATCH_PACKAGES, WardenToHub, hex32};
 use wardens_protocol::{ElectionId, VoterId};
@@ -17,9 +18,9 @@ use crate::hub_api::HubApi;
 use crate::store::{self, ElectionRow, PackageRow};
 use crate::{After, Core, Handled, Node, Outcome, blocking, open_one};
 
-/// `voter_id` from the CanonicalPackage header (bytes 33..65). A package too short to hold one
-/// is stored with a zero id; it cannot parse, so it is `bad_transport` at every warden.
-pub(crate) fn voter_id_of(bytes: &[u8]) -> VoterId {
+/// The identity field (handle) from the CanonicalPackage header (bytes 33..65). A package too
+/// short to hold one (or a hold marker) is stored with a zero id.
+pub(crate) fn handle_of(bytes: &[u8]) -> VoterId {
     bytes
         .get(33..65)
         .and_then(|s| <[u8; 32]>::try_from(s).ok())
@@ -39,7 +40,7 @@ pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageR
         .zip(&digests)
         .map(|(bytes, d)| PackageRow {
             digest: *d,
-            voter_id: voter_id_of(&bytes),
+            voter_id: handle_of(&bytes),
             nonce: nonce_of(&bytes),
             bytes,
         })
@@ -79,16 +80,28 @@ fn nack_unopenable(
     let (params, index) = (&row.params, row.my_index);
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     #[allow(unused_mut)]
+    // A hold marker is a slot, not a package: nothing to open.
     let mut opens = wardens_protocol::parallel::map(rows, threads, |r| {
-        open_one(params, index, &dk, &r.bytes).is_some()
+        hold_marker_target(&r.bytes).is_some() || open_one(params, index, &dk, &r.bytes).is_some()
     });
-    // The lying warden lies once, about the first package of its first offer.
+    // The lying warden lies once, about its target or the first package of its first offer.
     #[cfg(feature = "test-hooks")]
-    if core.hooks.nack_openable
-        && !core.lied.swap(true, std::sync::atomic::Ordering::SeqCst)
-        && let Some(first) = opens.first_mut()
-    {
-        *first = false;
+    if core.hooks.nack_openable {
+        let target = *core
+            .hooks
+            .lie_about
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let pos = match target {
+            Some(d) => rows.iter().position(|r| r.digest == d),
+            None => Some(0),
+        };
+        if let Some(i) = pos
+            && !core.lied.swap(true, std::sync::atomic::Ordering::SeqCst)
+            && let Some(o) = opens.get_mut(i)
+        {
+            *o = false;
+        }
     }
     let bad: Vec<(Digest, Vec<u8>)> = rows
         .iter()

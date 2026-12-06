@@ -20,7 +20,7 @@ use wardens_protocol::package::{open_share_keyed, parse_package};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
-    accumulate, final_digests, select_counted,
+    accumulate, listable_digests, select_counted,
 };
 use wardens_protocol::tally_proof::{TallyEntry, TallyProver};
 use wardens_protocol::wire::{
@@ -222,9 +222,9 @@ fn tally_and_publish(
     Ok(bytes)
 }
 
-/// Verified close (spec C2): the warden's Ready over every final package of the manifest log it
-/// cannot open, from the complaints proved in the background. While some are still missing it
-/// returns a `Progress` instead and keeps the prover going. Superseded packages are never listed.
+/// Verified close (spec C2): the warden's Ready over every package of the manifest log it cannot
+/// open, from the complaints proved in the background. While some are still missing it returns
+/// a `Progress` instead and keeps the prover going.
 fn ready_or_progress(
     core: &Arc<Core>,
     row: &ElectionRow,
@@ -233,7 +233,7 @@ fn ready_or_progress(
     let (eid, index) = (row.election_id, row.my_index);
     let log = core.with_db(|c| store::logged_packages(c, &eid))?;
     let packages: Vec<LoggedPackage> = log.iter().map(|(p, _)| *p).collect();
-    let finals = final_digests(&packages);
+    let finals = listable_digests(&packages);
     #[allow(unused_mut)]
     let mut unopenable: BTreeMap<Digest, LoggedPackage> = log
         .iter()

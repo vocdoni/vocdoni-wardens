@@ -13,7 +13,7 @@ use wardens_protocol::freeze::{
     Freeze, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::pkg_digest;
-use wardens_protocol::package::{Package, parse_package};
+use wardens_protocol::package::{Package, hold_marker_target, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -153,6 +153,8 @@ pub fn verify_ballot_counted(
         return Err(ReceiptError::NoTally(outcome.state));
     }
     let view = view.ok_or(VerifyError::TallyVerifierRequired)?;
+    // Close side (hidden revotes): handles are unique per submission, so "superseded" below
+    // never fires; `verify_ballot_included` with the selection proof replaces this check.
     let mine = view
         .log
         .iter()
@@ -356,8 +358,8 @@ fn check_tally_evidence(
     let mut log = Vec::new();
     let mut parsed: HashMap<(u32, u32), Package> = HashMap::new();
     let mut by_digest: HashMap<Digest, (u32, u32)> = HashMap::new();
-    // D6.2: a package digest or `(voter_id, nonce)` appears once in the whole log; a replayed
-    // earlier package would otherwise become its voter's last.
+    // D6.2: a package digest or `(handle, nonce)` appears once in the whole log; a replayed
+    // earlier package would otherwise become its voter's last. Hold markers are slots only.
     let (mut digests_seen, mut nonces_seen) = (BTreeSet::new(), BTreeSet::new());
     for (entry, packages) in data.log.iter().zip(&ev.batches) {
         let digests = package_digests(packages);
@@ -370,15 +372,21 @@ fn check_tally_evidence(
             let position =
                 u32::try_from(pos).map_err(|_| VerifyError::BatchDataMismatch(entry.batch_no))?;
             let batch_no = entry.batch_no;
+            if hold_marker_target(bytes).is_some() {
+                if !digests_seen.insert(digest) {
+                    return Err(VerifyError::RepeatedPackage { batch_no, position });
+                }
+                continue;
+            }
             let pkg = parse_package(params, bytes)
                 .map_err(|_| VerifyError::MalformedPackage { batch_no, position })?;
-            if !digests_seen.insert(digest) || !nonces_seen.insert((pkg.voter_id, pkg.nonce)) {
+            if !digests_seen.insert(digest) || !nonces_seen.insert((pkg.handle, pkg.nonce)) {
                 return Err(VerifyError::RepeatedPackage { batch_no, position });
             }
             log.push(LoggedPackage {
                 batch_no,
                 position,
-                voter_id: pkg.voter_id,
+                voter_id: pkg.handle,
                 digest,
             });
             by_digest.insert(digest, (batch_no, position));

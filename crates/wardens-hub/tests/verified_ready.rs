@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use wardens_crypto::{Ciphertext, Digest, Fp, os_rng};
 use wardens_protocol::complaint::{ComplaintError, ComplaintVerifier, Ready, ReadyProgress};
-use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
@@ -77,8 +77,7 @@ async fn the_hub_waits_for_progress_up_to_ready_deadline_and_keeps_late_readys()
     for w in &c.wardens {
         w.set_behavior(|b| b.report = false);
     }
-    let mut org = Org::new(5, &ElectionSpec::new(4, 2, 2, 1, 2));
-    org.params.flags |= FLAG_VERIFIED;
+    let mut org = Org::verified(5, &ElectionSpec::new(4, 2, 2, 1, 2));
     c.ready(&mut org).await;
     let eid = org.eid();
     let _: wardens_protocol::wire::CloseResponse =
@@ -169,8 +168,7 @@ async fn closed(
     for w in &c.wardens {
         w.set_behavior(|b| b.report = false);
     }
-    let mut org = Org::new(6, &ElectionSpec::new(4, 2, 2, 1, 2));
-    org.params.flags |= FLAG_VERIFIED;
+    let mut org = Org::verified(6, &ElectionSpec::new(4, 2, 2, 1, 2));
     c.ready(&mut org).await;
     let eid = org.eid();
     let _: wardens_protocol::wire::CloseResponse =

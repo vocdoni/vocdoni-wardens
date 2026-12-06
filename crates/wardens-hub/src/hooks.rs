@@ -18,6 +18,9 @@ pub enum HubCrashPoint {
 #[derive(Clone, Default, Debug)]
 pub struct HubHooks {
     pub crash_at: Option<HubCrashPoint>,
+    /// Verified elections end the epoch as soon as a submission is queued, so a test can
+    /// sequence batches; the clock still ends epochs too.
+    pub epoch_per_submission: bool,
 }
 
 /// A dishonest hub's freeze in a verified election (test-only).

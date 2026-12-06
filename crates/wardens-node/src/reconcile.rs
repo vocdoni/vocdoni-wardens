@@ -54,7 +54,10 @@ impl Core {
         crate::locked(&self.checked_complaints).retain(|(e, ..)| e != eid);
         let removed = self.secrets.destroy(eid)?;
         if known {
-            self.with_db(|c| store::mark_destroyed(c, eid))?;
+            self.with_db(|c| {
+                store::delete_flag_key(c, eid)?;
+                store::mark_destroyed(c, eid)
+            })?;
         }
         if removed {
             tracing::info!(election = %hex32(eid), "election seed destroyed");

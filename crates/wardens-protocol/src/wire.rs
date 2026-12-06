@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{CustodyAck, CustodyCertificate, CustodyNack, LogEntryInfo};
-use crate::ceremony::{ElectionKeySet, WardenElectionKey};
+use crate::ceremony::{ElectionKeySet, FlagKeyAck, WardenElectionKey};
 use crate::complaint::{Ready, ReadyProgress};
 use crate::error::DecodeError;
 use crate::freeze::{FreezeAck, FreezeCertificate, FreezeRequest};
@@ -20,7 +20,7 @@ use crate::{Digest, ElectionId, VoterId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (README
@@ -275,17 +275,20 @@ impl ErrorCode {
 /// Why one envelope of a batch was rejected at admission (D6.2, AC-E11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionError {
-    /// Wrong length, version or a non-canonical field element.
+    /// Wrong length, version or a non-canonical field element; in a verified election also an
+    /// envelope without a handle opening or with a voter key or signature.
     Malformed,
     WrongElection,
-    /// `package.voter_id != H("voter-id", voter_pk)`.
+    /// `package.handle != H("voter-id", voter_pk)`; verified: the opening does not give it.
     VoterIdMismatch,
+    /// The voter id is not in the census (verified: nor in the dummy list).
     NotInCensus,
     BadVoterSignature,
     InvalidProof,
-    /// `pkgDigest` repeats within the batch or the committed log.
+    /// `pkgDigest` repeats within the batch or the committed log. A verified election answers
+    /// every repeat, of a digest or of `(handle, nonce)`, with this one code at the epoch end.
     DuplicatePackage,
-    /// `(voter_id, nonce)` repeats within the batch or the committed log.
+    /// `(handle, nonce)` repeats within the batch or the committed log (other elections).
     ReusedNonce,
     /// Verified elections: a warden could not open the package; it is held in quarantine until
     /// a complaint rejects it or `quarantine_timeout` re-admits it (`GET /packages/{digest}`).
@@ -293,9 +296,6 @@ pub enum AdmissionError {
     /// Verified elections: a warden could not open the package and the quarantine had no room
     /// for it; it is neither logged nor held and may be submitted again later.
     QuarantineFull,
-    /// Verified elections: this voter already has `max_rejected_per_voter` packages rejected by
-    /// a valid complaint (no honest package ever is); its packages are refused.
-    TooManyRejected,
 }
 
 /// Body of every non-2xx HTTP response.
@@ -387,11 +387,19 @@ pub enum HubToWarden {
         certificate: FreezeCertificate,
     },
     Chunk(Chunk),
-    /// Verified elections: these quarantined packages left quarantine without being logged
-    /// (rejected or superseded); their complaints are no longer needed.
+    /// Verified elections: these quarantined packages were rejected by a valid complaint; the
+    /// other wardens' complaints against them are no longer needed.
     QuarantineResolved {
         election_id: ElectionId,
         digests: Vec<Digest>,
+    },
+    /// Verified elections, key ceremony: warden `index`'s flag-key encapsulation `ct` (to its
+    /// election key) and the tag `hf_i` it must open to; answered with `FlagKeyAck`.
+    FlagKey {
+        election_id: ElectionId,
+        index: u8,
+        ct: Vec<u8>,
+        tag: Digest,
     },
 }
 
@@ -437,16 +445,43 @@ pub enum WardenToHub {
     Progress(ReadyProgress),
     /// Verified elections, instead of `CustodyAck`: packages of the offer that do not open.
     CustodyNack(CustodyNack),
+    /// Verified elections: the flag-key tag opened (answer to `FlagKey`).
+    FlagKeyAck(FlagKeyAck),
 }
 
 // ---------------------------------------------------------------- HTTP
 
-/// `POST /v1/elections`.
+/// `POST /v1/elections`. `dummies` (verified elections only) carries the secret material of
+/// every dummy voter, whose ids the hub derives and checks against `dummy_root`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateElection {
     pub params: ElectionParams,
     pub census: Vec<VoterId>,
     pub organizer_sig: Vec<u8>,
+    pub dummies: Vec<DummyMaterial>,
+}
+
+/// A dummy voter's enrolment secret `sk_v` and CSP credential: the hub proves dummy ballots
+/// with them, keeps them privately, and deletes them once the election is over.
+#[derive(
+    Clone, PartialEq, Eq, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop,
+)]
+pub struct DummyMaterial {
+    pub sk: [u8; 32],
+    pub credential: Vec<u8>,
+}
+
+impl core::fmt::Debug for DummyMaterial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DummyMaterial(<redacted>)")
+    }
+}
+
+impl DummyMaterial {
+    /// `voter_id = SHAKE256(76 02 08 00 || sk)[0..32]`.
+    pub fn voter_id(&self) -> VoterId {
+        crate::crypto::voter_id_from_secret(&self.sk)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,12 +499,16 @@ pub struct ElectionInfo {
     pub key_set: Option<ElectionKeySet>,
     pub batch_count: u32,
     pub log_head: Option<Digest>,
+    /// Verified elections: each warden's signed flag-key tag, index order, once all are in.
+    pub flag_keys: Vec<FlagKeyAck>,
 }
 
 /// `GET /v1/elections/{id}/census`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CensusResponse {
     pub census: Vec<VoterId>,
+    /// Verified elections: the sorted dummy voter ids (`dummy_root`); empty otherwise.
+    pub dummies: Vec<VoterId>,
 }
 
 /// `POST /v1/elections/{id}/batches`. Field order is load-bearing for [`peek_envelope_count`].
@@ -479,16 +518,26 @@ pub struct SubmitBatch {
     pub envelopes: Vec<BallotEnvelope>,
 }
 
-/// 200 response of `POST /batches`: the batch is in the log.
+/// One committed batch holding submitted packages: its certificate, its log head and the
+/// digest of each slot in order (`D_b` recomputes from them).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchCommittedResponse {
+pub struct CommittedBatch {
     pub certificate: CustodyCertificate,
     pub log_head: Digest,
+    pub digests: Vec<Digest>,
+}
+
+/// 200 response of `POST /batches`: the submitted packages are in the log. Outside verified
+/// elections `batches` is the one batch of exactly the submitted packages; a verified election
+/// answers at the end of the epoch with every batch of that epoch holding one of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchCommittedResponse {
+    pub batches: Vec<CommittedBatch>,
     /// Verified elections: submitted packages a warden could not open, held in quarantine and
-    /// not in this batch (the certificate covers the others, in submission order).
+    /// in no batch (their first-offer slot holds a hold marker instead).
     pub quarantined: Vec<Digest>,
     /// Verified elections: submitted packages a warden could not open that the quarantine had
-    /// no room for; not in this batch and not held.
+    /// no room for; in no batch and not held.
     pub refused: Vec<Digest>,
     /// Submitted packages found logged by an earlier batch, verified against the log. Only the
     /// SDK fills it, on a retry; the hub sends it empty.

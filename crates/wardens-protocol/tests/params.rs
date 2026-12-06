@@ -53,7 +53,8 @@ fn params_bounds_are_enforced() {
         m(&mut p);
         assert_eq!(p.validate(t, Some(1_500)), Err(e));
     };
-    check(&|p| p.version = 2, ParamsError::Version);
+    check(&|p| p.version = 1, ParamsError::Version);
+    check(&|p| p.revotes.epoch_secs = 1, ParamsError::Revotes);
     check(&|p| p.nu = 17, ParamsError::Nu);
     check(&|p| p.theta = 4, ParamsError::Theta);
     check(&|p| p.theta = 1, ParamsError::ThetaOneNotAllowed);
@@ -136,13 +137,20 @@ fn canonical_params_round_trip_and_strict_decode() {
     let c = f.params.canonical();
     assert_eq!(
         c.len(),
-        1 + 32 + 32 + 4 + 8 * 3 + 1 + 4 + 1952 + 32 + 4 + 32 * 3
+        1 + 32 + 32 + 4 + 8 * 3 + 1 + 4 + 1952 + 32 + 4 + 32 * 3 + 32 + 4 * 6
     );
     assert_eq!(ElectionParams::decode_canonical(&c).unwrap(), f.params);
     assert!(ElectionParams::decode_canonical(&c[..c.len() - 1]).is_err());
     let mut long = c.clone();
     long.push(0);
     assert!(ElectionParams::decode_canonical(&long).is_err());
+    // A version 1 encoding (an older release's stored election) decodes without revote fields.
+    let mut v1 = f.params.clone();
+    v1.version = 1;
+    let old = v1.canonical();
+    assert_eq!(old.len(), c.len() - 32 - 4 * 6);
+    assert_eq!(ElectionParams::decode_canonical(&old).unwrap(), v1);
+    assert_eq!(v1.validate(&f.trusted, None), Err(ParamsError::Version));
     // organizer_pk length prefix set to u32::MAX: rejected before reading the payload.
     let mut huge = c.clone();
     let off = 1 + 32 + 32 + 4 + 24 + 1;
@@ -182,16 +190,115 @@ fn warden_list_parses_and_rejects_bad_lines() {
     assert!(t.contains(&warden_id(&pk)));
 }
 
+fn revotes() -> RevoteParams {
+    RevoteParams {
+        dummy_root: dummy_root(&[[0xD0; 32], [0xD1; 32]]).unwrap(),
+        dummy_count: 2,
+        epoch_secs: 10,
+        dummies_min: 1,
+        dummies_max: 4,
+        max_epoch_intake: 100,
+        min_selected: 1,
+    }
+}
+
 #[test]
 fn verified_flag_is_known_and_signed() {
-    let f = fixture(5, 3, 4, 1, 2, 4);
+    let f = fixture(7, 3, 4, 1, 2, 4);
     assert!(!f.params.verified());
     let mut v = f.params.clone();
     v.flags |= wardens_protocol::params::FLAG_VERIFIED;
+    v.revotes = revotes();
     v.validate(&f.trusted, None).unwrap();
     assert!(v.verified());
-    // The flag is part of the signed params, so it changes the params digest.
+    // The flag and the revote params are signed, so they change the params digest.
     assert_ne!(v.digest(), f.params.digest());
+    let mut w = v.clone();
+    w.revotes.dummies_max += 1;
+    assert_ne!(w.digest(), v.digest());
+    assert_eq!(ElectionParams::decode_canonical(&v.canonical()).unwrap(), v);
+}
+
+#[test]
+fn verified_params_need_the_liveness_margin_and_revote_params() {
+    let f = fixture(7, 3, 4, 1, 2, 4);
+    let mut v = f.params.clone();
+    v.flags |= wardens_protocol::params::FLAG_VERIFIED;
+    v.revotes = revotes();
+    v.validate(&f.trusted, None).unwrap();
+    let check = |m: &dyn Fn(&mut ElectionParams), e: ParamsError| {
+        let mut p = v.clone();
+        m(&mut p);
+        assert_eq!(p.validate(&f.trusted, None), Err(e));
+    };
+    // nu >= 3 theta - 2: nu = 7 takes theta = 3, not theta = 4 (B12: 5/3 is refused too).
+    check(&|p| p.theta = 4, ParamsError::LivenessMargin);
+    check(
+        &|p| p.revotes = RevoteParams::default(),
+        ParamsError::Dummies,
+    );
+    check(&|p| p.revotes.dummy_count = 0, ParamsError::Dummies);
+    check(
+        &|p| p.revotes.dummy_count = MAX_DUMMIES + 1,
+        ParamsError::Dummies,
+    );
+    check(&|p| p.revotes.epoch_secs = 0, ParamsError::Epoch);
+    check(
+        &|p| p.revotes.epoch_secs = MAX_EPOCH_SECS + 1,
+        ParamsError::Epoch,
+    );
+    check(&|p| p.revotes.dummies_min = 0, ParamsError::Epoch);
+    check(&|p| p.revotes.dummies_min = 5, ParamsError::Epoch);
+    check(
+        &|p| {
+            p.revotes.dummies_min = MAX_EPOCH_DUMMIES + 1;
+            p.revotes.dummies_max = MAX_EPOCH_DUMMIES + 1;
+        },
+        ParamsError::Epoch,
+    );
+    check(&|p| p.revotes.max_epoch_intake = 0, ParamsError::Epoch);
+    check(
+        &|p| p.revotes.max_epoch_intake = MAX_EPOCH_INTAKE + 1,
+        ParamsError::Epoch,
+    );
+    check(&|p| p.revotes.min_selected = 0, ParamsError::MinSelected);
+    check(&|p| p.revotes.min_selected = 3, ParamsError::MinSelected);
+    // The margin holds exactly at nu = 3 theta - 2.
+    let g = fixture(4, 2, 3, 1, 2, 4);
+    let mut p = g.params.clone();
+    p.flags |= wardens_protocol::params::FLAG_VERIFIED;
+    p.revotes = revotes();
+    p.validate(&g.trusted, None).unwrap();
+    p.nu = 3;
+    p.quorum_q = 2;
+    p.committee.pop();
+    assert_eq!(
+        p.validate(&g.trusted, None),
+        Err(ParamsError::LivenessMargin)
+    );
+}
+
+#[test]
+fn dummy_list_is_sorted_unique_and_matches_its_root() {
+    let a = [1u8; 32];
+    let b = [2u8; 32];
+    assert!(dummy_root(&[a, b]).is_ok());
+    assert_ne!(dummy_root(&[a, b]).unwrap(), census_root(&[a, b]).unwrap());
+    assert_eq!(dummy_root(&[b, a]), Err(ParamsError::DummyOrder));
+    assert_eq!(dummy_root(&[a, a]), Err(ParamsError::DummyOrder));
+    assert_eq!(dummy_root(&[]), Err(ParamsError::Dummies));
+    let f = fixture(3, 2, 2, 1, 2, 5);
+    let mut p = f.params.clone();
+    p.revotes = revotes();
+    p.check_dummies(&[[0xD0; 32], [0xD1; 32]]).unwrap();
+    assert_eq!(
+        p.check_dummies(&[[0xD0; 32]]),
+        Err(ParamsError::DummyMismatch)
+    );
+    assert_eq!(
+        p.check_dummies(&[[0xD0; 32], [0xD2; 32]]),
+        Err(ParamsError::DummyMismatch)
+    );
 }
 
 #[test]

@@ -2100,6 +2100,7 @@ name = "wardens-crypto"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "hex",
  "ml-dsa",
  "ml-kem",
  "proptest",
@@ -2206,6 +2207,7 @@ dependencies = [
  "tracing",
  "wardens-crypto",
  "wardens-protocol",
+ "zeroize",
 ]
 
 [[package]]

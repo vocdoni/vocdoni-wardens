@@ -66,7 +66,7 @@ pub trait ComplaintVerifier: Send + Sync {
 /// `(ct_i, ctx, h_i)` of warden `index` in a parsed package; `None` outside the committee.
 pub fn complaint_inputs(index: u8, pkg: &Package) -> Option<(&Ciphertext, Digest, &Digest)> {
     let i = usize::from(index).checked_sub(1)?;
-    let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
+    let ctx = ballot_ctx(&pkg.election_id, &pkg.handle, &pkg.nonce);
     Some((pkg.cts.get(i)?, ctx, pkg.h.get(i)?))
 }
 
@@ -198,7 +198,7 @@ impl Ready {
     }
 
     /// Bound to `manifest`, a sorted list of distinct packages that are all in `finals` (the
-    /// final package of each voter in the manifest log), and signed by committee `index`.
+    /// packages a Ready may list: every logged one), and signed by committee `index`.
     pub fn verify(
         &self,
         params: &ElectionParams,

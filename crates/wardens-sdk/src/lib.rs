@@ -24,7 +24,7 @@ pub mod voter;
 
 pub use client::HubClient;
 pub use error::{NotCounted, ReceiptError, SdkError, VerifyError};
-pub use organizer::{ElectionSpec, Organizer};
+pub use organizer::{ElectionSpec, Organizer, RevoteSpec};
 pub use sequencer::{RetryPolicy, Sequencer, split_for_submission};
 pub use trusted::load_trusted_wardens;
 pub use verifier::{
@@ -33,4 +33,6 @@ pub use verifier::{
     verify_certificate_offline, verify_election, verify_election_data, verify_rejection,
     verify_verified_election, verify_verified_election_data,
 };
-pub use voter::{Voter, VoterPolicy, fetch_verified_key_set, fetch_verified_key_set_with_policy};
+pub use voter::{
+    EnrolledVoter, Voter, VoterPolicy, fetch_verified_key_set, fetch_verified_key_set_with_policy,
+};

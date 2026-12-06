@@ -25,8 +25,9 @@ pub mod sig;
 pub use error::CryptoError;
 pub use field::{FP_BYTES, Fp, P};
 pub use hash::{
-    BALLOT_CTX_TAG, DOMAIN_PREFIX, Digest, SHAKE_KIND_STREAM, ballot_ctx, h, h_secret,
-    shake_header, shake_keyed, warden_stream,
+    BALLOT_CTX_TAG, DOMAIN_PREFIX, Digest, SHAKE_KIND_FLAG_KEY, SHAKE_KIND_FLAG_TAG,
+    SHAKE_KIND_HANDLE, SHAKE_KIND_STREAM, SHAKE_KIND_VOTER_ID, ballot_ctx, flag_key, flag_tag, h,
+    h_secret, handle, shake_header, shake_keyed, voter_id_from_secret, warden_stream,
 };
 pub use kem::{CT_LEN, Ciphertext, EK_LEN, EncapsKey, KemDecapsKey, KemSeed, SEED_LEN, SharedKey};
 pub use rng::{os_rng, random_bytes};

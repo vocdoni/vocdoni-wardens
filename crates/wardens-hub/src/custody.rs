@@ -22,8 +22,8 @@ pub struct InFlight {
     pub nacked: std::collections::BTreeSet<u8>,
     /// Indices whose NACK already acted on this batch (one each, across its offers).
     pub spent: std::collections::BTreeSet<u8>,
-    /// A re-admission batch of held packages.
-    pub readmission: bool,
+    /// Held packages of this offer offered again: a NACK of one holds nothing.
+    pub readmitted: std::collections::BTreeSet<Digest>,
     /// Packages of this offer listed by NACKs that hold nothing, with their wardens' bits:
     /// taken out (and parked) only if the offer can no longer reach q.
     pub parked: BTreeMap<wardens_protocol::Digest, i64>,

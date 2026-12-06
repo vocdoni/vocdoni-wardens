@@ -32,4 +32,7 @@ pub struct NodeHooks {
     pub skip_custody_open: bool,
     /// A lying warden: NACKs the first package of its first verified offer, which opens.
     pub nack_openable: bool,
+    /// With `nack_openable`: lie once about this package instead, whenever it is offered (hub
+    /// epochs shuffle the offer order).
+    pub lie_about: Arc<std::sync::Mutex<Option<wardens_protocol::Digest>>>,
 }

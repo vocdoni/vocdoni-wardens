@@ -70,3 +70,35 @@ fn the_lowest_failing_position_is_reported() {
         );
     }
 }
+
+#[test]
+fn hold_markers_pass_without_a_proof_and_only_for_packages_outside_the_batch() {
+    use wardens_protocol::package::{hold_marker, pkg_digest};
+    let (params, mut packages) = batch(3);
+    let held = packages.pop().unwrap();
+    let mut proofs = vec![vec![1u8]; 2];
+    packages.insert(1, hold_marker(&pkg_digest(&held)));
+    proofs.insert(1, Vec::new());
+    check_verified_batch_on(&params, Some(&Slow), &packages, &proofs, 2).unwrap();
+    // A marker with a proof, a repeated marker, or one for a package of the batch is refused.
+    let mut with_proof = proofs.clone();
+    with_proof[1] = vec![1];
+    assert!(check_verified_batch_on(&params, Some(&Slow), &packages, &with_proof, 2).is_err());
+    let mut twice = packages.clone();
+    twice.push(packages[1].clone());
+    let mut twice_proofs = proofs.clone();
+    twice_proofs.push(Vec::new());
+    assert!(check_verified_batch_on(&params, Some(&Slow), &twice, &twice_proofs, 2).is_err());
+    let mut own = packages.clone();
+    own[1] = hold_marker(&pkg_digest(&packages[0]));
+    assert!(check_verified_batch_on(&params, Some(&Slow), &own, &proofs, 2).is_err());
+    // Positions in errors count the marker slots.
+    let mut bad = proofs.clone();
+    bad[2] = vec![0xFF];
+    assert_eq!(
+        check_verified_batch_on(&params, Some(&Slow), &packages, &bad, 2),
+        Err(ValidityError::Invalid(
+            "package 2: invalid validity proof: bad".into()
+        ))
+    );
+}

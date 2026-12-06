@@ -447,13 +447,35 @@ impl PartialResult {
     }
 }
 
-/// One committed package in log order.
+/// One committed package in log order. In a verified election `voter_id` holds the package's
+/// handle, which is unique per submission, so the selection below counts every logged package:
+/// hidden revotes replace it with the hub's selection proof (close side, not built yet).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoggedPackage {
     pub batch_no: u32,
     pub position: u32,
     pub voter_id: VoterId,
     pub digest: Digest,
+}
+
+/// RH1: the first-offer position `ord_k` of each logged package, from the log slots in order
+/// `(batch_no, position, bytes)`. A package re-admitted after a hold keeps the position of its
+/// hold marker; any other keeps its own. Markers are not packages and get no entry.
+pub fn first_offer_positions<'a>(
+    slots: impl IntoIterator<Item = (u32, u32, &'a [u8])>,
+) -> BTreeMap<Digest, (u32, u32)> {
+    let mut marked: BTreeMap<Digest, (u32, u32)> = BTreeMap::new();
+    let mut out = BTreeMap::new();
+    for (batch_no, position, bytes) in slots {
+        if let Some(target) = crate::package::hold_marker_target(bytes) {
+            marked.entry(target).or_insert((batch_no, position));
+            continue;
+        }
+        let d = crate::package::pkg_digest(bytes);
+        let ord = marked.remove(&d).unwrap_or((batch_no, position));
+        out.entry(d).or_insert(ord);
+    }
+    out
 }
 
 /// D7.4 (mirrors v3 §9.2): each voter's final package is its last in log order
@@ -477,7 +499,13 @@ pub fn select_counted(log: &[LoggedPackage], excluded: &BTreeSet<Digest>) -> Vec
     counted
 }
 
-/// Digests of every voter's final package (the packages a Ready may list).
+/// Digests of every logged package: a Ready may list any (hidden revotes: wardens cannot tell
+/// which entries are superseded, so they complain about every one they cannot open).
+pub fn listable_digests(log: &[LoggedPackage]) -> BTreeSet<Digest> {
+    log.iter().map(|p| p.digest).collect()
+}
+
+/// Digests of every voter's final package.
 pub fn final_digests(log: &[LoggedPackage]) -> BTreeSet<Digest> {
     select_counted(log, &BTreeSet::new())
         .into_iter()
