@@ -48,6 +48,8 @@ pub enum TallyError {
     #[error(transparent)]
     Relation(#[from] RelationError),
     #[error(transparent)]
+    RelationV2(#[from] crate::v2::native::RelationError),
+    #[error(transparent)]
     Stark(#[from] StarkError),
     #[error(transparent)]
     Config(#[from] ConfigError),
@@ -236,13 +238,26 @@ pub(crate) type BlobChunk = (Option<[u8; 32]>, Vec<u8>);
 
 /// `TALLY_PROOF_VERSION || postcard([BlobChunk])`.
 pub(crate) fn encode_blob(chunks: &[BlobChunk]) -> Result<Vec<u8>, TallyError> {
-    let mut out = vec![TALLY_PROOF_VERSION];
+    encode_blob_as(TALLY_PROOF_VERSION, chunks)
+}
+
+pub(crate) fn decode_blob(bytes: &[u8], m: usize) -> Result<Vec<BlobChunk>, TallyError> {
+    decode_blob_as(TALLY_PROOF_VERSION, bytes, m)
+}
+
+/// `version || postcard([BlobChunk])`.
+pub(crate) fn encode_blob_as(version: u8, chunks: &[BlobChunk]) -> Result<Vec<u8>, TallyError> {
+    let mut out = vec![version];
     out.extend_from_slice(&postcard::to_allocvec(chunks).map_err(TallyError::Postcard)?);
     Ok(out)
 }
 
 /// Strict decoding of a blob of `m` chunks: size cap first, then the version, no trailing bytes.
-pub(crate) fn decode_blob(bytes: &[u8], m: usize) -> Result<Vec<BlobChunk>, TallyError> {
+pub(crate) fn decode_blob_as(
+    version: u8,
+    bytes: &[u8],
+    m: usize,
+) -> Result<Vec<BlobChunk>, TallyError> {
     let cap = m
         .checked_mul(MAX_CHUNK_PROOF_BYTES + CHUNK_FRAMING)
         .and_then(|x| x.checked_add(16))
@@ -251,7 +266,7 @@ pub(crate) fn decode_blob(bytes: &[u8], m: usize) -> Result<Vec<BlobChunk>, Tall
         return Err(TallyError::Wire("over the size cap"));
     }
     match bytes.split_first() {
-        Some((&TALLY_PROOF_VERSION, body)) => {
+        Some((&v, body)) if v == version => {
             let (blob, rest) = postcard::take_from_bytes(body).map_err(TallyError::Postcard)?;
             if !rest.is_empty() {
                 return Err(TallyError::Wire("trailing bytes"));
@@ -290,7 +305,7 @@ impl Statement {
     pub fn tally(&self) -> &TallyAir {
         match &self.tables[0] {
             TallyTable::Tally(a) => a,
-            TallyTable::Keccak(_) => unreachable!("instance 0 is T_tally"),
+            _ => unreachable!("instance 0 is T_tally"),
         }
     }
 
@@ -305,7 +320,7 @@ impl Statement {
 
     /// Preprocessed commitment of this chunk, public config only.
     pub fn setup(&self) -> Result<ProverData<Config>, TallyError> {
-        Ok(stark::setup(&public_config(), &self.tables, &self.heights)?)
+        setup_tables(&self.tables, &self.heights)
     }
 
     /// Proves `traces` with fresh ring pairs and salts; no native check, the STARK alone
@@ -315,20 +330,7 @@ impl Statement {
         pd: &ProverData<Config>,
         traces: &mut [RowMajorMatrix<Val>],
     ) -> Result<BatchProof<Config>, TallyError> {
-        for _ in 0..PROVE_ATTEMPTS {
-            fill_ring(
-                &self.tables,
-                traces,
-                &RingValues::from_os(self.tables.len())?,
-            );
-            let proof = stark::prove(&prover_config()?, pd, &self.tables, traces, &self.pvs)?;
-            // The transcript up to the LogUp challenges does not depend on FRI parameters, so
-            // `ring_hides` replays it correctly under the tally profile.
-            if ring_hides(&self.tables, &self.pvs, &proof, &pd.common) {
-                return Ok(proof);
-            }
-        }
-        Err(TallyError::BaseFieldChallenge)
+        prove_tables(&self.tables, &self.pvs, pd, traces)
     }
 
     pub fn verify(
@@ -336,19 +338,48 @@ impl Statement {
         common: &CommonData<Config>,
         proof: &BatchProof<Config>,
     ) -> Result<(), TallyError> {
-        stark::verify(
-            &public_config(),
-            common,
-            &self.tables,
-            &self.heights,
-            proof,
-            &self.pvs,
-        )?;
-        if !ring_hides(&self.tables, &self.pvs, proof, common) {
-            return Err(TallyError::BaseFieldChallenge);
-        }
-        Ok(())
+        verify_tables(&self.tables, &self.heights, &self.pvs, common, proof)
     }
+}
+
+/// Preprocessed commitment of a chunk's tables (relation v1 or v2), public config only.
+pub(crate) fn setup_tables(
+    tables: &[TallyTable],
+    heights: &[usize],
+) -> Result<ProverData<Config>, TallyError> {
+    Ok(stark::setup(&public_config(), tables, heights)?)
+}
+
+pub(crate) fn prove_tables(
+    tables: &[TallyTable],
+    pvs: &[Vec<Val>],
+    pd: &ProverData<Config>,
+    traces: &mut [RowMajorMatrix<Val>],
+) -> Result<BatchProof<Config>, TallyError> {
+    for _ in 0..PROVE_ATTEMPTS {
+        fill_ring(tables, traces, &RingValues::from_os(tables.len())?);
+        let proof = stark::prove(&prover_config()?, pd, tables, traces, pvs)?;
+        // The transcript up to the LogUp challenges does not depend on FRI parameters, so
+        // `ring_hides` replays it correctly under the tally profile.
+        if ring_hides(tables, pvs, &proof, &pd.common) {
+            return Ok(proof);
+        }
+    }
+    Err(TallyError::BaseFieldChallenge)
+}
+
+pub(crate) fn verify_tables(
+    tables: &[TallyTable],
+    heights: &[usize],
+    pvs: &[Vec<Val>],
+    common: &CommonData<Config>,
+    proof: &BatchProof<Config>,
+) -> Result<(), TallyError> {
+    stark::verify(&public_config(), common, tables, heights, proof, pvs)?;
+    if !ring_hides(tables, pvs, proof, common) {
+        return Err(TallyError::BaseFieldChallenge);
+    }
+    Ok(())
 }
 
 /// One chunk's proof after checking its relation natively; inputs and traces are wiped after.
