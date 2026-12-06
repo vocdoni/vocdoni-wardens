@@ -20,20 +20,23 @@ use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tally_poc::wardens::WardensTallyProver;
-use wardens_crypto::{Ciphertext, Digest, Fp, KemSeed, SharedKey, ballot_ctx};
+use wardens_crypto::{Ciphertext, Digest, EncapsKey, Fp, KemSeed, SharedKey, ballot_ctx};
 use wardens_hub::HubTimeouts;
 use wardens_hub::hooks::FreezeAttack;
 use wardens_protocol::complaint::{ComplaintError, ComplaintProver, ComplaintVerifier};
-use wardens_protocol::package::{PackageLayout, parse_package, pkg_digest};
+use wardens_protocol::package::{HEADER_LEN, PackageLayout, parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
+use wardens_protocol::selection::{SelectionError, SelectionStatement, SelectionVerifier};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally_proof::{TallyProofError, TallyProver, TallyStatement};
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, PackageStatus, SubmitBatch};
+use wardens_protocol::zero::{ZeroError, ZeroProver};
 use wardens_sdk::{
     BallotInclusion, SdkError, VerifiedElectionData, fetch_verified_election_data,
     verify_ballot_included, verify_rejection, verify_verified_election,
 };
+use zero::wardens::WardensZeroProver;
 
 const NU: u8 = 4;
 const THETA: u8 = 2;
@@ -391,6 +394,98 @@ async fn tampered_selection_gets_no_freeze_ack() {
     assert!(r.partials.is_empty() && r.abstains.is_empty());
     let freeze = c.client.freeze(&e.id()).await.expect("freeze");
     assert!(freeze.certificate.is_none(), "no warden acked");
+    c.shutdown().await;
+}
+
+/// A selection verifier that accepts anything.
+struct AcceptAll;
+
+impl SelectionVerifier for AcceptAll {
+    fn verify(
+        &self,
+        _: &SelectionStatement<'_>,
+        _: &[Fp],
+        _: u32,
+        _: &[u8],
+    ) -> Result<(), SelectionError> {
+        Ok(())
+    }
+}
+
+/// The control of (e): the same tampered flag past wardens whose selection verifier accepts
+/// anything gets acked and tallied, and the sums no longer agree (`Inconsistent`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tampered_selection_past_a_blind_verifier_breaks_the_tally() {
+    let s = Setup {
+        freeze_attack: Some(FreezeAttack::TamperSelection),
+        warden_selection_verifier: Some(Arc::new(AcceptAll)),
+        ..setup(HubTimeouts {
+            tally_deadline: Duration::from_secs(60),
+            ..patient()
+        })
+    };
+    let c = Cluster::start_with("verified-blind-selection", NU, s).await;
+    let e = election(&c, 0xF0_21, 3, Revotes::default()).await;
+    c.submit(&e, envelopes(&e, &first_votes(3), 1300)).await;
+    c.close(&e).await;
+    let r = c.wait_terminal(&e, Duration::from_secs(300)).await;
+    assert_eq!(r.state, ElectionState::Failed(FailReason::Inconsistent));
+    let freeze = c.client.freeze(&e.id()).await.expect("freeze");
+    assert!(freeze.certificate.is_some(), "the blind wardens acked");
+    c.shutdown().await;
+}
+
+/// Deals a real zero package and proof, then changes one bit of `e`: the proof no longer holds.
+struct TamperedZero;
+
+impl ZeroProver for TamperedZero {
+    fn deal(
+        &self,
+        params: &ElectionParams,
+        dealer: u8,
+        eks: &[EncapsKey],
+    ) -> Result<(Vec<u8>, Vec<u8>), ZeroError> {
+        let (mut pkg, proof) = WardensZeroProver.deal(params, dealer, eks)?;
+        pkg[HEADER_LEN] ^= 1;
+        Ok((pkg, proof))
+    }
+}
+
+/// Warden 2 deals a zero package whose zero proof fails (RC1): the hub's `WardensZeroVerifier`
+/// refuses it, the election never gets `Ready` and fails at the ceremony timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bad_zero_package_keeps_the_election_from_ready() {
+    let s = Setup {
+        zero_provers: vec![(2, Arc::new(TamperedZero))],
+        ..setup(HubTimeouts {
+            ceremony_timeout: Duration::from_secs(20),
+            ..patient()
+        })
+    };
+    let c = Cluster::start_with("verified-bad-zero", NU, s).await;
+    let mut rng = StdRng::seed_from_u64(0xF0_22);
+    let e = c
+        .post_election(
+            &mut rng,
+            THETA,
+            mode(),
+            MAX_WEIGHT,
+            Level::L0,
+            &WEIGHTS[..2],
+            Revotes::default(),
+        )
+        .await;
+    let eid = e.policy.wardens.election_id;
+    let r = c.wait_terminal_of(&eid, Duration::from_secs(120)).await;
+    assert_eq!(r.state, ElectionState::Failed(FailReason::CeremonyTimeout));
+    assert!(
+        c.client
+            .election(&eid)
+            .await
+            .expect("info")
+            .key_set
+            .is_none()
+    );
     c.shutdown().await;
 }
 
@@ -779,7 +874,7 @@ fn kind(s: &PackageStatus) -> &'static str {
 /// Voter 0 casts `p` while watched; in a later epoch it votes again (`revote`) or voter 1 votes
 /// instead. Clocked epochs of `EPOCH` seconds, one or two seeded dummies each, real ballot and
 /// dummy proofs.
-async fn coerced_run(name: &str, revote: bool) -> Seen {
+async fn coerced_run(name: &str, revote: bool) -> (Seen, Vec<usize>) {
     const EPOCH: u64 = 8;
     let s = Setup {
         clocked_epochs: true,
@@ -820,9 +915,12 @@ async fn coerced_run(name: &str, revote: bool) -> Seen {
         statuses.push(kind(&st.expect("status")));
     }
     let lengths = envs.iter().map(|env| env.package.len()).collect();
+    let proofs = (envs.iter())
+        .map(|env| env.validity_proof.as_ref().map_or(0, Vec::len))
+        .collect();
     let resent = c.reject(&e, vec![envs[0].clone()]).await;
     c.shutdown().await;
-    Seen {
+    let seen = Seen {
         answer: answers[0],
         at_boundary,
         statuses,
@@ -830,7 +928,8 @@ async fn coerced_run(name: &str, revote: bool) -> Seen {
         sizes,
         lengths,
         resent,
-    }
+    };
+    (seen, proofs)
 }
 
 /// (g) Acceptance test (ruling RH7) with real proofs: a revote by the watched voter and a vote by
@@ -838,8 +937,12 @@ async fn coerced_run(name: &str, revote: bool) -> Seen {
 /// kilobytes with the hiding randomness alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hidden_revote_leaves_nothing_a_coercer_can_see() {
-    let with = coerced_run("verified-accept-revote", true).await;
-    let without = coerced_run("verified-accept-no-revote", false).await;
+    let (with, p1) = coerced_run("verified-accept-revote", true).await;
+    let (without, p2) = coerced_run("verified-accept-no-revote", false).await;
+    // Proof sizes are not equal across runs, but fall in one narrow band whatever the vote.
+    let all: Vec<usize> = p1.iter().chain(&p2).copied().collect();
+    let (lo, hi) = (all.iter().min().unwrap(), all.iter().max().unwrap());
+    assert!(hi - lo <= 32 * 1024, "proof sizes {all:?}");
     assert_eq!(with.answer, (1, 0, 0), "{with:?}");
     assert_eq!(with.at_boundary, vec![true, true], "{with:?}");
     assert_eq!(with.statuses, vec!["logged", "logged"], "{with:?}");

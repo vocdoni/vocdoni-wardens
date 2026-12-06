@@ -44,7 +44,7 @@ use wardens_protocol::params::{
     ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, RevoteParams, TrustedWardens, census_root,
     compute_election_id, dummy_root, sign_close, sign_create, warden_id,
 };
-use wardens_protocol::selection::SelectionProver;
+use wardens_protocol::selection::{SelectionProver, SelectionVerifier};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::validator::BallotValidator;
@@ -147,6 +147,10 @@ pub struct Setup {
     pub dummy_prover: Option<Arc<dyn DummyProver>>,
     pub selection_prover: Option<Arc<dyn SelectionProver>>,
     pub zero_prover: Option<Arc<dyn ZeroProver>>,
+    /// Zero provers that replace the real one, by committee index.
+    pub zero_provers: Vec<(u8, Arc<dyn ZeroProver>)>,
+    /// A selection verifier that replaces the wardens' real one (the hub keeps its own).
+    pub warden_selection_verifier: Option<Arc<dyn SelectionVerifier>>,
 }
 
 pub struct Cluster {
@@ -206,6 +210,16 @@ pub struct Election {
     /// The sorted dummy voter ids.
     pub dummies: Vec<VoterId>,
     /// The election's CSP, kept to issue credentials after the census is fixed.
+    pub csp: Issuer<MemoryStore>,
+    organizer: UserSigningKey,
+}
+
+/// An election whose `CreateElection` went out; [`Election`] without the key set.
+pub struct Posted {
+    pub policy: StarkElectionParams,
+    pub circuit: Arc<ElectionCircuit>,
+    pub voters: Vec<Voter>,
+    pub dummies: Vec<VoterId>,
     pub csp: Issuer<MemoryStore>,
     organizer: UserSigningKey,
 }
@@ -324,12 +338,16 @@ impl Cluster {
                 None => Arc::new(WardensComplaintProver),
             });
             cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
-            cfg.zero_prover = Some(match &setup.zero_prover {
-                Some(p) => p.clone(),
-                None => Arc::new(WardensZeroProver),
+            let zero = setup.zero_provers.iter().find(|(i, _)| *i == index);
+            cfg.zero_prover = Some(match (zero, &setup.zero_prover) {
+                (Some((_, p)), _) | (None, Some(p)) => p.clone(),
+                (None, None) => Arc::new(WardensZeroProver),
             });
             cfg.zero_verifier = Some(Arc::new(WardensZeroVerifier));
-            cfg.selection_verifier = Some(Arc::new(WardensSelectionVerifier));
+            cfg.selection_verifier = Some(match &setup.warden_selection_verifier {
+                Some(v) => v.clone(),
+                None => Arc::new(WardensSelectionVerifier),
+            });
             // One proof at a time per warden bounds memory on CI runners; a short progress
             // period keeps a warden still proving at the close inside `report_timeout`.
             cfg.complaint_threads = 1;
@@ -419,6 +437,42 @@ impl Cluster {
         weights: &[u64],
         revotes: Revotes,
     ) -> Election {
+        let c = (self.post_election(rng, theta, mode, max_weight, level, weights, revotes)).await;
+        let (client, eid) = (&self.client, c.policy.wardens.election_id);
+        // The hub serves the key set once the ceremony (zero packages included) is done.
+        let key_set = wait_until("key set", CONNECT_TIMEOUT, || async move {
+            client.election(&eid).await.ok()?.key_set
+        })
+        .await;
+        let keys = key_set.verify(&self.trusted, None).expect("key set");
+        assert_eq!(keys.params, c.policy.wardens);
+        wait_until("election ready", CONNECT_TIMEOUT, || async move {
+            (client.election(&eid).await.ok()?.state == ElectionState::Ready).then_some(())
+        })
+        .await;
+        Election {
+            policy: c.policy,
+            keys,
+            circuit: c.circuit,
+            voters: c.voters,
+            dummies: c.dummies,
+            csp: c.csp,
+            organizer: c.organizer,
+        }
+    }
+
+    /// [`Cluster::create_election`] up to the `CreateElection` request, waiting for nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_election(
+        &self,
+        rng: &mut StdRng,
+        theta: u8,
+        mode: BallotMode,
+        max_weight: u64,
+        level: Level,
+        weights: &[u64],
+        revotes: Revotes,
+    ) -> Posted {
         let organizer = UserSigningKey::generate(rng);
         let organizer_pk = organizer.public_key().as_bytes().to_vec();
         let mut organizer_nonce = [0u8; 32];
@@ -521,6 +575,10 @@ impl Cluster {
             v.register(policy.clone()).expect("register at a warden");
         }
         let circuit = self.validator.get(&eid).expect("registered");
+        // The organizer checks every dummy before the election exists (the hub cannot refuse later).
+        for m in &materials {
+            node::dummy::check_dummy(&policy, m).expect("dummy material");
+        }
 
         let organizer_sig = sign_create(&params, &organizer, &mut os_rng()).expect("sign");
         (self.client)
@@ -532,20 +590,8 @@ impl Cluster {
             })
             .await
             .expect("create election");
-        let client = &self.client;
-        let key_set = wait_until("key set", CONNECT_TIMEOUT, || async move {
-            client.election(&eid).await.ok()?.key_set
-        })
-        .await;
-        let keys = key_set.verify(&self.trusted, None).expect("key set");
-        assert_eq!(keys.params, params);
-        wait_until("election ready", CONNECT_TIMEOUT, || async move {
-            (client.election(&eid).await.ok()?.state == ElectionState::Ready).then_some(())
-        })
-        .await;
-        Election {
+        Posted {
             policy,
-            keys,
             circuit,
             voters,
             dummies,
@@ -602,7 +648,11 @@ impl Cluster {
     }
 
     pub async fn wait_terminal(&self, e: &Election, timeout: Duration) -> ResultResponse {
-        let (client, eid) = (&self.client, e.id());
+        self.wait_terminal_of(&e.id(), timeout).await
+    }
+
+    pub async fn wait_terminal_of(&self, eid: &ElectionId, timeout: Duration) -> ResultResponse {
+        let (client, eid) = (&self.client, *eid);
         wait_until("terminal state", timeout, || async move {
             let r = client.result(&eid).await.ok()?;
             r.state.is_terminal().then_some(r)
