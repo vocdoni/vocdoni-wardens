@@ -13,10 +13,9 @@ use zeroize::Zeroizing;
 use crate::circuit::{ElectionCircuit, ProveError};
 use crate::config::ProverConfig;
 
-/// Packs `votes`, builds the package under a fresh handle of the enrolment secret `sk_v` (the
-/// SDK keystore's `EnrolledVoter::secret`), proves and self-verifies it (one invalid envelope
-/// costs its batch an offer round, spec F9). The envelope carries the opening `(voter_id, rho)`
-/// for the hub and no voter key or signature; nothing here keeps `rho` (ruling RM7).
+/// Builds, proves and self-verifies (spec F9) a package under a fresh handle of `sk_v` (the SDK
+/// keystore's `EnrolledVoter::secret`). The envelope carries the opening `(voter_id, rho)` for the
+/// hub and no voter key or signature; nothing here keeps `rho` (ruling RM7).
 pub fn build_ballot<R: CryptoRng + ?Sized>(
     c: &ElectionCircuit,
     keys: &VerifiedKeySet,

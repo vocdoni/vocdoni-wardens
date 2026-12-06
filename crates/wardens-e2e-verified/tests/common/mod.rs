@@ -404,11 +404,9 @@ impl Cluster {
         .await;
     }
 
-    /// Creates a verified election in the F5 order (eid, CSP credentials with voter `i` at
-    /// `weights[i]` and each dummy voter at weight 1, sorted census and dummy list, params and
-    /// policy, validator registration, `CreateElection` with the dummies' secret material) and
-    /// waits for the verified key set and `Ready` (flag keys and zero packages in). Odd voters
-    /// prove their address by email code, even ones are issued from the allowlist directly.
+    /// Creates a verified election in the F5 order (voter `i` at `weights[i]`, dummies at weight 1,
+    /// their secrets in `CreateElection.dummies`) and waits for `Ready`, zero packages in. Odd
+    /// voters prove their address by email code, even ones come from the allowlist directly.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_election(
         &self,

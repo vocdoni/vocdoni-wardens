@@ -118,11 +118,9 @@ fn forgeries(
     ]
 }
 
-/// ν = 4, θ = 2, 8 weighted voters at L0 (half by email code): every ballot proved in parallel,
-/// three revotes of two voters in later epochs, one dummy ballot per epoch, four forged
-/// envelopes refused at admission. Only each voter's last ballot counts and no dummy does; the
-/// SDK verifies the election with every real verifier and a ballot audit, and every receipt,
-/// earlier ballots included, is `Included`.
+/// ν = 4, θ = 2, 8 weighted voters, three revotes in later epochs, a dummy per epoch, four forged
+/// envelopes refused. Only last ballots count, no dummy does, the SDK verifies with every real
+/// verifier and a ballot audit, and every receipt, earlier ballots included, is `Included`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn honest_election_with_hidden_revotes() {
     let t0 = Instant::now();

@@ -812,10 +812,9 @@ async fn coerced_run(name: &str, revote: bool) -> Seen {
     }
 }
 
-/// (g) Acceptance test (ruling RH7) with real proofs: a run in which the watched voter later
-/// votes again and one in which another voter votes instead look the same to a coercer, in
-/// answers, statuses, timing at the epoch boundary, batch sizes, package sizes, and the error to
-/// `p` sent again. Proof sizes vary by a few kilobytes with the hiding randomness alone.
+/// (g) Acceptance test (ruling RH7) with real proofs: a revote by the watched voter and a vote by
+/// someone else look the same to a coercer. Proof sizes are not compared: they vary by a few
+/// kilobytes with the hiding randomness alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hidden_revote_leaves_nothing_a_coercer_can_see() {
     let with = coerced_run("verified-accept-revote", true).await;
