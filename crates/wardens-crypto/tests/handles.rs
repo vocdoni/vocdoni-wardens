@@ -1,6 +1,8 @@
 //! Known answers for the hidden-revote identifiers (spec "Identifiers and formats"). Every
 //! expected value comes from Python `hashlib.shake_256`, not from this code.
-use wardens_crypto::{SharedKey, flag_key, flag_tag, handle, voter_id_from_secret};
+use wardens_crypto::{
+    SharedKey, flag_key, flag_pad, flag_tag, handle, voter_id_from_secret, zero_handle,
+};
 
 fn seq(start: u8) -> [u8; 32] {
     core::array::from_fn(|i| start + i as u8)
@@ -65,5 +67,32 @@ fn flag_key_known_answers() {
     assert_eq!(
         hex::encode(*flag_key(5, &ss, &seq(32))),
         "15db58cc3d5bc44dc17b1290425d9808745e3a1fbdad79ea5ada6d6ee988707b"
+    );
+}
+
+#[test]
+fn flag_pad_known_answers() {
+    let kf = [0x77; 32];
+    for (i, k, want) in [
+        (1u8, 0u64, 0x962cbb24df82dc57u64),
+        (1, 7, 0xf96038cb7ac75068),
+        (1, 8, 0x9bf2d568dea7818b),
+        (3, 12345, 0x9a712397a44585cf),
+        (16, 65535, 0xbde7e3dc8215dfbd),
+    ] {
+        assert_eq!(flag_pad(i, &kf, k).value(), want, "i {i} k {k}");
+    }
+    assert_eq!(flag_pad(2, &seq(0), 9).value(), 0x601a510ecd998376);
+}
+
+#[test]
+fn zero_handle_known_answers() {
+    assert_eq!(
+        hex::encode(zero_handle(&[0x11; 32], 3)),
+        "adaf53ee2c26ec843e1bee5c02f4c691dbc317664d759a574133d366ce3ce97c"
+    );
+    assert_eq!(
+        hex::encode(zero_handle(&seq(0), 1)),
+        "33f34ccd9f6a784928ef9eae0033d60be6a504c719ce1fd10833cc5af178a465"
     );
 }

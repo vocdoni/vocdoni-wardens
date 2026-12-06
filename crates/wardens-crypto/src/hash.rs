@@ -20,6 +20,10 @@ pub const SHAKE_KIND_VOTER_ID: u8 = 0x08;
 pub const SHAKE_KIND_FLAG_TAG: u8 = 0x0B;
 /// SHAKE header kind of [`flag_key`].
 pub const SHAKE_KIND_FLAG_KEY: u8 = 0x0D;
+/// SHAKE header kind of [`flag_pad`].
+pub const SHAKE_KIND_FLAG_PAD: u8 = 0x0A;
+/// SHAKE header kind of [`zero_handle`].
+pub const SHAKE_KIND_ZERO_HANDLE: u8 = 0x0C;
 
 /// SHAKE256 rate: the stream is read one block of this size at a time.
 const SHAKE_BLOCK: usize = 136;
@@ -94,6 +98,28 @@ pub fn flag_key(index: u8, shared: &SharedKey, election_id: &[u8; 32]) -> Zeroiz
         index,
         &[shared.as_bytes(), election_id],
     ))
+}
+
+/// RH3: `pad_i(k)`, chunk `k mod 8` (16 bytes, u128 LE mod p) of `SHAKE256(76 02 0A i || Kf_i ||
+/// (k div 8) as u64 LE)[0..128]`; `k` counts logged ballot entries from 0.
+pub fn flag_pad(index: u8, flag_key: &[u8; 32], k: u64) -> Fp {
+    let mut xof = Shake256::default();
+    xof.update(&[0x76, 0x02, SHAKE_KIND_FLAG_PAD, index]);
+    xof.update(flag_key);
+    xof.update(&(k / 8).to_le_bytes());
+    let mut block = Zeroizing::new([0u8; 128]);
+    xof.finalize_xof().read(block.as_mut());
+    let (chunks, _) = block.as_chunks::<16>();
+    let c = chunks
+        .get(usize::try_from(k % 8).unwrap_or(0))
+        .copied()
+        .unwrap_or([0; 16]);
+    Fp::from_u128_reduced(u128::from_le_bytes(c))
+}
+
+/// RM4: `t_d = SHAKE256(76 02 0C 00 || eid || d)[0..32]`, the handle of dealer `d`'s zero package.
+pub fn zero_handle(election_id: &[u8; 32], dealer: u8) -> Digest {
+    shake32(SHAKE_KIND_ZERO_HANDLE, 0, &[election_id, &[dealer]])
 }
 
 /// `hf_i = SHAKE256(76 02 0B i || Kf_i)[0..32]`: the public tag of warden `index`'s flag key.
