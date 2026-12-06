@@ -300,14 +300,15 @@ What the numbers say:
 
 ## Tests
 
-`cargo test --release -p selection -- --test-threads=2` (71 tests, about 80 s at P16):
+`cargo test --release -p selection -- --test-threads=2` (73 tests, about 80 s at P16):
 - Native reference: Python `hashlib.shake_256` vectors for handles, tags and pad blocks
   (`scripts/kat.py`), one permutation per format, the selection rule (revotes, a dummy, an excluded
   last entry, `seq` deciding over `k`, a voter's repeated `seq` refused), the public checks.
 - Honest proofs: revotes, dummies and an exclusion over two chunks; an excluded last entry whose
   voter's earlier entry stays unselected; a single voter; a single entry; all dummies; the empty log
   (with and without lists), whose chunk 0 still opens the tags; census-only chunks (five chunks); a
-  voter whose entries straddle a chunk boundary in sorted order; the public API at the protocol
+  voter whose entries straddle a chunk boundary in sorted order, also with seqs `0xFFFF`, `0x1_0000`
+  and `u32::MAX` across the 16-bit limb boundary; the public API at the protocol
   capacities with `min_selected`.
 - Security: every chunk shape for every `1 ≤ θ ≤ ν ≤ 16` keeps `100 + log2(512)` bits with its
   terms summed under `SELECTION_PROFILE` and not under the ballot's parameters; a whole proof keeps
@@ -328,8 +329,9 @@ What the numbers say:
   put last, a voter's two entries with one `seq`, an unsorted pair, two selected through a false
   difference (`S-RANGE`); a false "same voter" (`S-ORD`); wrong `n_selected` and an excluded entry
   counted (`H-FIN`); a sorted tuple modified, an entry `seq` and an entry bit that differ from the
-  sorted row's (`H-PERM`, `S-PERM`); committed data that differ from the data used, a sorted bit or
-  an entry `seq` (`H-DATA`, `H-COMMIT`, `S-DATA`, `C-DATA`); a broken commit chain (`H-CHAIN`); a
+  sorted row's (`H-PERM`, `S-PERM`); committed data that differ from the data used, a sorted bit,
+  an entry `seq` or a sorted `seq` split into limbs that are not 16-bit (`H-DATA`, `H-COMMIT`,
+  `S-DATA`, `C-DATA`); a broken commit chain (`H-CHAIN`); a
   forged boundary row (`H-BND`, `S-BND`). A duplicated tuple is rejected.
 - Negative tests that edit trace cells after the honest fill (`Assignment::edit`), each with a kill
   test: an entry's two inverses moved against each other (`H-PERM-INV`, `H-CEN-INV`), an unused

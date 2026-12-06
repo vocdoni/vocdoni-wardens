@@ -282,6 +282,33 @@ fn honest_voter_across_chunks() {
     assert_honest(&straddling());
 }
 
+/// A voter's three entries at sorted positions 7, 8, 9 with seqs `0xFFFF`, `0x1_0000` and
+/// `u32::MAX`: the chunk boundary and the lookahead compare across the 16-bit limb boundary.
+fn straddling_limbs() -> Fixture {
+    let mut f = (0..2000)
+        .map(|seed| fixture(seed, &[0, 1, 2, 0, 3, 1, 4, 2, 0, 3, 5, 4], 6, 0, &[]))
+        .find(|f| {
+            let s = select(&f.p, &vids(&f.w), &f.w.seqs).unwrap();
+            let v = vids(&f.w);
+            v[s.order[7]] == v[s.order[8]] && v[s.order[8]] == v[s.order[9]]
+        })
+        .expect("a seed with one voter at positions 7, 8 and 9");
+    let s = select(&f.p, &vids(&f.w), &f.w.seqs).unwrap();
+    let o = &s.order;
+    for (k, seq) in [(o[7], 0xFFFF), (o[8], 0x1_0000), (o[9], u32::MAX)] {
+        f.w.seqs[k] = seq;
+    }
+    // Voter 0 has three entries, so position 9 is its last and the order and `b` are unchanged.
+    let t = select(&f.p, &vids(&f.w), &f.w.seqs).unwrap();
+    assert_eq!((t.order, t.b), (s.order, s.b));
+    f
+}
+
+#[test]
+fn honest_voter_across_chunks_at_limb_boundaries() {
+    assert_honest(&straddling_limbs());
+}
+
 /// The public API at the protocol capacities: one chunk.
 #[test]
 fn prove_and_verify_selection_api() {
@@ -1256,6 +1283,33 @@ fn neg_and_kill_commit_differs_from_data() {
         LOOKUP,
         &[H_DATA, H_COMMIT, S_DATA, C_DATA],
     );
+}
+
+/// A sorted row's `seq` limbs rewritten to the same word, `(0x1_0000, 0)` for `0x1_0000` and
+/// `(0x1FFFF, −1)` for `0xFFFF`: order and permutation hold, the committed limbs do not match.
+#[test]
+fn neg_and_kill_sorted_seq_limbs_not_16_bit() {
+    use crate::sort::SEQL;
+    let cases: [(usize, usize, u64, Val, Val); 2] = [
+        (1, 0, 0x1_0000, Val::from_u32(0x1_0000), Val::ZERO),
+        (0, 7, 0xFFFF, Val::from_u32(0x1FFFF), Val::NEG_ONE),
+    ];
+    for (x, row, seq, lo, hi) in cases {
+        neg_and_kill(
+            || {
+                let f = straddling_limbs();
+                let a = honest(&f);
+                assert_eq!(u64::from(a.sorted[8 * x + row].seq), seq);
+                let a = with_edit(a, x, move |_, t| {
+                    *cell(&mut t[1], row, SEQL) = lo;
+                    *cell(&mut t[1], row, SEQL + 1) = hi;
+                });
+                (f.p, a)
+            },
+            LOOKUP,
+            &[H_DATA, H_COMMIT, S_DATA, C_DATA],
+        );
+    }
 }
 
 /// The committed high limb of entry 3's `seq` differs from the one its tuple uses.
