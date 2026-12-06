@@ -207,21 +207,16 @@ async fn the_flag_key_ceremony_publishes_every_wardens_signed_tag() {
     let tags: std::collections::BTreeSet<_> = info.flag_keys.iter().map(|a| a.tag).collect();
     assert_eq!(tags.len(), 4);
     // The hub keeps each Kf_i (and the dummies' secrets) privately until the end, sealed (R4).
-    let kf: (i64, i64) = hub_db(&c)
-        .query_row(
-            "SELECT COUNT(kf_sealed), COUNT(kf) FROM flag_keys",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+    let kf: i64 = hub_db(&c)
+        .query_row("SELECT COUNT(kf_sealed) FROM flag_keys", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(kf, (4, 0));
+    assert_eq!(kf, 4);
     // RC1: Ready needs every warden's zero package, each checked and served.
-    let zero: wardens_protocol::wire::ZeroPackagesResponse =
-        c.http.get_ok(&routes::zero_packages(&o.eid())).await;
-    assert_eq!(
-        zero.packages.iter().map(|z| z.dealer).collect::<Vec<_>>(),
-        vec![1, 2, 3, 4]
-    );
+    for d in 1..=4u8 {
+        let zero: wardens_protocol::wire::ZeroPackageResponse =
+            c.http.get_ok(&routes::zero_package(&o.eid(), d)).await;
+        assert_eq!(zero.package.dealer, d);
+    }
     c.kill().await;
 }
 
@@ -487,9 +482,9 @@ impl wardens_hub::dummy::DummyProver for Flaky {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_epoch_waits_for_every_drawn_dummy() {
-    // R3: two dummies per epoch. The prover fails three times (the second draw half-fails),
+    // R3: two or three dummies per epoch. The prover fails three times (a draw half-fails),
     // then two of its ballots fail admission; the epoch holds, the submission waits, and it is
-    // offered only with both dummies.
+    // offered only with every drawn dummy.
     let flaky = Arc::new(Flaky {
         calls: Default::default(),
         fail: 3,
@@ -500,7 +495,7 @@ async fn an_epoch_waits_for_every_drawn_dummy() {
     let mut o = org(34, |r| {
         r.epoch_secs = 2;
         r.dummies_min = 2;
-        r.dummies_max = 2;
+        r.dummies_max = 3;
     });
     let vks = c.ready(&mut o).await;
     let e = o.ballot(&vks, 0, &[1]);
@@ -508,11 +503,14 @@ async fn an_epoch_waits_for_every_drawn_dummy() {
     let [b] = r.batches.as_slice() else {
         panic!("{:?}", r.batches)
     };
-    assert_eq!(b.digests.len(), 3, "the package and both dummies");
+    assert!(
+        (3..=4).contains(&b.digests.len()),
+        "the package and every dummy"
+    );
     assert!(flaky.calls.load(std::sync::atomic::Ordering::SeqCst) >= 7);
     // Nothing was logged while the dummies were short.
     let log = slots(&c, &o).await;
-    assert!(log.iter().all(|b| b.len() == 2 || b.len() == 3), "{log:?}");
+    assert!(log.iter().all(|b| (2..=4).contains(&b.len())), "{log:?}");
     c.kill().await;
 }
 
@@ -574,8 +572,8 @@ async fn without_a_dummy_prover_or_its_secrets_epochs_hold() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_entry_budget_counts_dummies_and_stops_at_the_cap() {
-    // R6 at the bound: a cap of 4 entries, one dummy per epoch. Two epochs fill it exactly; in
-    // the third neither the dummy nor the submission fits, and nothing is offered.
+    // R6 at the bound: a cap of 4 entries, one or two dummies per epoch. Once the drawn dummies
+    // and a submission no longer fit, the submission is refused and nothing more is logged.
     let c = cluster("hr-budget", |cfg| {
         cfg.hooks.epoch_per_submission = true;
         cfg.hooks.entry_cap = Some(4);
@@ -583,15 +581,63 @@ async fn the_entry_budget_counts_dummies_and_stops_at_the_cap() {
     .await;
     let mut o = org(36, |r| r.epoch_secs = 3600);
     let vks = c.ready(&mut o).await;
-    for v in 0..2 {
+    let first = o.ballot(&vks, 0, &[1]);
+    submit(&c, &o, std::slice::from_ref(&first)).await.unwrap();
+    let mut refused = None;
+    for v in 1..4 {
         let e = o.ballot(&vks, v, &[1]);
-        submit(&c, &o, std::slice::from_ref(&e)).await.unwrap();
+        if let Err(r) = submit(&c, &o, std::slice::from_ref(&e)).await {
+            refused = Some(r);
+            break;
+        }
     }
-    let e = o.ballot(&vks, 2, &[1]);
-    let r = submit(&c, &o, std::slice::from_ref(&e)).await.unwrap_err();
+    let r = refused.expect("the cap refuses a submission");
     assert_eq!(r.batch_errors, vec![(0, AdmissionError::DuplicatePackage)]);
+    let logged = |log: &[Vec<Vec<u8>>]| log.iter().map(Vec::len).sum::<usize>();
     let log = slots(&c, &o).await;
-    assert_eq!(log.iter().map(Vec::len).sum::<usize>(), 4, "{log:?}");
+    assert!(logged(&log) <= 4, "{log:?}");
+    let e = o.ballot(&vks, 5, &[1]);
+    assert!(submit(&c, &o, std::slice::from_ref(&e)).await.is_err());
+    assert_eq!(
+        logged(&slots(&c, &o).await),
+        logged(&log),
+        "nothing offered at the cap"
+    );
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_the_cap_an_epoch_offers_nothing_not_even_readmissions() {
+    // RA3 at the cap (unreachable under the params rule, so forced by a hook): a held package
+    // due again is not offered without the epoch's dummies; it stays held.
+    let c = cluster("hr-cap-readmit", |cfg| {
+        cfg.hooks.entry_cap = Some(3);
+        cfg.hooks.epoch_seed = Some(9);
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(4));
+    })
+    .await;
+    let mut o = org(37, |r| r.epoch_secs = 2);
+    let vks = c.ready(&mut o).await;
+    let p = o.ballot(&vks, 0, &[1]);
+    for w in [&c.wardens[0], &c.wardens[1]] {
+        w.set_behavior(|b| b.nack = vec![pkg_digest(&p.package)]);
+    }
+    let r = submit(&c, &o, std::slice::from_ref(&p)).await.unwrap();
+    assert_eq!(r.quarantined, vec![pkg_digest(&p.package)]);
+    for w in [&c.wardens[0], &c.wardens[1]] {
+        w.set_behavior(|b| b.nack.clear());
+    }
+    // Held p counts; dummies fill the rest within two epochs, then p is due.
+    tokio::time::sleep(sc(Duration::from_secs(12))).await;
+    assert!(
+        matches!(status(&c, &o, &p).await, PackageStatus::Quarantined { .. }),
+        "re-admitted without dummies"
+    );
+    let logged: usize = slots(&c, &o).await.iter().map(Vec::len).sum();
+    assert!(
+        logged <= 2,
+        "{logged} logged next to one held package under a cap of 3"
+    );
     c.kill().await;
 }
 
@@ -728,6 +774,8 @@ fn kind(s: &PackageStatus) -> &'static str {
 async fn coerced_run(name: &str, revote: bool) -> Seen {
     let mut c = cluster(name, |cfg| {
         cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(6));
+        // Same traffic, same draws: the batch sizes compare position by position.
+        cfg.hooks.epoch_seed = Some(40);
     })
     .await;
     let mut o = org(40, |r| r.epoch_secs = 2);
@@ -828,15 +876,19 @@ struct Traffic {
 /// Fixed traffic from voter 0 (`same_voter`) or from distinct voters, epochs of 2 s, an intake
 /// of 2 and seeded epoch draws: an overflow (four single packages in one epoch, the coerced
 /// `p` held by two NACKs among them), fresh packages while `p` is re-admitted, then a burst of
-/// 33 submissions before one boundary against the pending bound of 16 x 2 packages.
+/// 34 submissions in one epoch against the queue's 16 x 2 + 2 places.
 async fn traffic_run(name: &str, same_voter: bool) -> Traffic {
+    // Epochs of E (4 s, longer on a slow machine) and a quarantine of 2 E: a package held while
+    // its offer runs (under E) is due again inside the same epoch, whatever the run's timing.
+    let e_secs = 4 * sc(Duration::from_secs(1)).as_millis().div_ceil(1000) as u64;
+    let epoch = e_secs * 1000;
     let c = cluster(name, |cfg| {
         cfg.hooks.epoch_seed = Some(77);
-        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(5));
+        cfg.timeouts.quarantine_timeout = Duration::from_secs(2 * e_secs);
     })
     .await;
     let mut o = Org::verified(42, &ElectionSpec::new(4, 2, 3, 1, 40));
-    o.params.revotes.epoch_secs = 2;
+    o.params.revotes.epoch_secs = e_secs as u32;
     o.params.revotes.max_epoch_intake = 2;
     o.params.revotes.dummies_max = 2;
     let vks = c.ready(&mut o).await;
@@ -853,8 +905,27 @@ async fn traffic_run(name: &str, same_voter: bool) -> Traffic {
     let at = |t: u64| async move {
         tokio::time::sleep(Duration::from_millis(t.saturating_sub(now_ms()))).await;
     };
+    // Each epoch logs one batch. A worker busy past a boundary cuts that epoch late, so every
+    // group is sent only once the epoch it follows is in the log, never by the clock alone.
+    let eid = o.eid();
+    let log_len = || async {
+        let l: LogResponse = c.http.get_ok(&routes::log(&eid)).await;
+        l.entries.len()
+    };
+    at(b0 - epoch / 2).await;
+    let l0 = log_len().await;
+    let after_epoch = |j: usize| async move {
+        let t = Instant::now();
+        while log_len().await < l0 + j + 1 {
+            assert!(
+                t.elapsed() < sc(Duration::from_secs(60)),
+                "epoch {j} never logged"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
     // Epoch 0: p, then three more single packages: twice the intake, two wait an epoch.
-    at(b0 + 200).await;
+    after_epoch(0).await;
     let p = o.ballot(&vks, 0, &[1]);
     for w in [&c.wardens[0], &c.wardens[1]] {
         w.set_behavior(|b| b.nack = vec![pkg_digest(&p.package)]);
@@ -867,15 +938,19 @@ async fn traffic_run(name: &str, same_voter: bool) -> Traffic {
         tasks.push(post(&o, &e));
         sent.push(e);
     }
-    // Mid-epoch, away from any offer: p was held if it was offered by now.
-    at(b0 + 5_000).await;
+    // p is held once offered (in epoch 1 or 2, as the seeded fill decides); then the NACKs stop.
+    let t = Instant::now();
+    while !matches!(status(&c, &o, &p).await, PackageStatus::Quarantined { .. }) {
+        assert!(t.elapsed() < sc(Duration::from_secs(30)), "p never held");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     for w in [&c.wardens[0], &c.wardens[1]] {
         w.set_behavior(|b| b.nack.clear());
     }
-    let mut statuses = vec![kind(&status(&c, &o, &p).await)];
-    // Fresh packages in the epochs where p is due again (held at 2 or 4 s, due 5 s later).
-    for t in [b0 + 6_200, b0 + 8_200, b0 + 10_200] {
-        at(t).await;
+    let mut statuses = vec!["held"];
+    // Fresh packages in the epochs around p's re-admission (at epoch 4 or 5).
+    for j in [3, 4, 5] {
+        after_epoch(j).await;
         let e = o.ballot(&vks, voter(sent.len()), &[1]);
         tasks.push(post(&o, &e));
         sent.push(e);
@@ -883,7 +958,7 @@ async fn traffic_run(name: &str, same_voter: bool) -> Traffic {
     let mut answers = Vec::new();
     for t in tasks {
         let (code, when) = t.await.unwrap();
-        answers.push((code, when.saturating_sub(b0) / 2_000));
+        answers.push((code, when.saturating_sub(b0) / epoch));
     }
     let t = Instant::now();
     while !matches!(status(&c, &o, &p).await, PackageStatus::Logged { .. }) {
@@ -912,11 +987,12 @@ async fn traffic_run(name: &str, same_voter: bool) -> Traffic {
         .zip(logged)
         .map(|((code, epochs), at)| (code, at.map(|(b, p)| (b - first, p)), epochs))
         .collect();
-    // Saturation: 33 submissions in one epoch against a bound of 32 packages.
+    // Saturation: 34 submissions in one epoch against 34 places, one or two of them the drawn
+    // dummies'.
     let b = boundary_at(&o, now_ms() + 1);
-    at(b + 200).await;
+    at(b + epoch / 10).await;
     let mut burst = Vec::new();
-    for i in 0..33 {
+    for i in 0..34 {
         // Spaced so arrival order is send order.
         let e = o.ballot(&vks, voter(8 + i % 30), &[1]);
         burst.push(post(&o, &e));
@@ -944,8 +1020,15 @@ async fn same_voter_and_other_voter_traffic_look_the_same() {
     // voters voting, in positions, answer latencies, statuses, batch sizes and refusals.
     let same = traffic_run("hr-traffic-same", true).await;
     let other = traffic_run("hr-traffic-other", false).await;
-    assert_eq!(same.statuses.last(), Some(&"logged"), "{same:?}");
-    assert_eq!(same.refused_at_once, vec![(32, 503)], "{same:?}");
+    assert_eq!(same.statuses, vec!["held", "logged"], "{same:?}");
+    assert!(
+        !same.refused_at_once.is_empty()
+            && same
+                .refused_at_once
+                .iter()
+                .all(|(i, c)| *i >= 32 && *c == 503),
+        "{same:?}"
+    );
     assert_eq!(same, other);
 }
 
@@ -1007,5 +1090,88 @@ async fn a_readmitted_package_keeps_its_private_intake_sequence() {
             .1
     };
     assert!(seq(&d1) < seq(&d2), "intake order kept");
+    c.kill().await;
+}
+
+/// How many of 40 single-package submissions, sent one by one in an epoch that never ends, the
+/// queue takes before `Busy` (intake 2: bound 16 x 2 + dummies_max 2), after `hidden` others.
+async fn queue_takes(name: &str, seed: u64, hidden: usize) -> usize {
+    let c = cluster(name, |cfg| cfg.hooks.epoch_seed = Some(seed)).await;
+    let mut o = Org::verified(43, &ElectionSpec::new(4, 2, 3, 1, 60));
+    o.params.revotes.epoch_secs = 3600;
+    o.params.revotes.max_epoch_intake = 2;
+    let vks = c.ready(&mut o).await;
+    let post = |o: &Org, e: &BallotEnvelope| {
+        let (http, body) = (c.http.clone(), encode(&o.batch(vec![e.clone()])).unwrap());
+        let path = routes::batches(&o.eid());
+        tokio::spawn(async move { http.post(&path, body).await.0 })
+    };
+    let mut waiting = Vec::new();
+    for v in 0..hidden {
+        let e = o.ballot(&vks, 50 + v, &[1]);
+        waiting.push(post(&o, &e));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut burst = Vec::new();
+    for v in 0..40 {
+        let e = o.ballot(&vks, v, &[1]);
+        burst.push(post(&o, &e));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let mut taken = 0;
+    for t in burst {
+        if t.is_finished() {
+            assert_eq!(t.await.unwrap(), 503, "refused as Busy");
+        } else {
+            taken += 1;
+        }
+    }
+    c.kill().await;
+    taken
+}
+
+/// The first seed whose first dummy draw is `d` (the worker's first draw, at Ready).
+fn seed_drawing(d: u32) -> u64 {
+    (1u64..)
+        .find(|s| {
+            let mut draw = wardens_hub::epoch::SeededDraw::new(*s);
+            wardens_hub::epoch::draw_count(1, 2, &mut draw) == d
+        })
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_occupancy_carries_the_dummy_noise() {
+    // Astra H1: occupancy counts the epoch's drawn dummies, so one hidden submission looks like
+    // one more drawn dummy: the queue takes as many either way.
+    let without = queue_takes("hr-busy-without", seed_drawing(2), 0).await;
+    let with = queue_takes("hr-busy-with", seed_drawing(1), 1).await;
+    assert_eq!(without, 32, "34 places, two of them the drawn dummies");
+    assert_eq!(with, without);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_envelope_twice_in_the_queue_is_refused_at_once() {
+    let c = cluster("hr-dedupe", |_| {}).await;
+    let mut o = org(44, |r| r.epoch_secs = 3600);
+    let vks = c.ready(&mut o).await;
+    let e = o.ballot(&vks, 0, &[1]);
+    let body = encode(&o.batch(vec![e.clone()])).unwrap();
+    let (http, path) = (c.http.clone(), routes::batches(&o.eid()));
+    let first = tokio::spawn(async move { http.post(&path, body).await.0 });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        submit(&c, &o, std::slice::from_ref(&e)),
+    )
+    .await
+    .expect("answered at once, not at the epoch's end")
+    .unwrap_err();
+    assert_eq!(r.batch_errors, vec![(0, AdmissionError::DuplicatePackage)]);
+    assert!(
+        !first.is_finished(),
+        "the first copy still waits for its epoch"
+    );
     c.kill().await;
 }

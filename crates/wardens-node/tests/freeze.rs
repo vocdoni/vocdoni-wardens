@@ -118,7 +118,7 @@ fn request(h: &Harness, readys: Vec<Ready>) -> FreezeRequest {
     // The hub serves a selection from the start; `push` switches to the one a message names.
     h.hub.with(|s| {
         s.selection.get_or_insert_with(|| out.clone());
-        s.selections.insert(req.flag_digest, out);
+        s.selections.insert((req.flag_digest, req.n_selected), out);
     });
     req
 }
@@ -138,8 +138,11 @@ fn certificate(h: &Harness, f: &Freeze, indices: &[u8]) -> FreezeCertificate {
 /// Pushes `msg`; the fake hub then serves the selection a freeze message names.
 async fn push(h: &Harness, msg: HubToWarden) -> Option<WardenToHub> {
     let named = match &msg {
-        HubToWarden::FreezeRequest { request } => Some(request.flag_digest),
-        HubToWarden::FreezeCertificate { certificate } => Some(certificate.freeze.flag_digest),
+        HubToWarden::FreezeRequest { request } => Some((request.flag_digest, request.n_selected)),
+        HubToWarden::FreezeCertificate { certificate } => Some((
+            certificate.freeze.flag_digest,
+            certificate.freeze.n_selected,
+        )),
         _ => None,
     };
     if let Some(d) = named {
@@ -402,13 +405,16 @@ async fn a_tampered_selection_gets_no_ack() {
     let (h, own) = closed("freeze_tampered_selection", 3, 3, &[]).await;
     let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
     // The hub changes one flag and names the changed flags: the digests match, the proof not.
-    let mut out = h.hub.with(|s| s.selections[&req.flag_digest].clone());
+    let mut out = h
+        .hub
+        .with(|s| s.selections[&(req.flag_digest, req.n_selected)].clone());
     out.flags[0] = (wardens_crypto::Fp::from_canonical(out.flags[0]).unwrap()
         + wardens_crypto::Fp::ONE)
         .value();
     let mut bad = req.clone();
     bad.flag_digest = flag_data_digest(&h.e.eid(), h.e.params.nu, &out.flags);
-    h.hub.with(|s| s.selections.insert(bad.flag_digest, out));
+    h.hub
+        .with(|s| s.selections.insert((bad.flag_digest, bad.n_selected), out));
     let (code, detail) = refused(push(&h, freeze_msg(&bad)).await);
     assert_eq!(code, ErrorCode::BadRequest);
     assert!(detail.contains("selection"), "{detail}");
@@ -439,4 +445,118 @@ async fn a_zero_package_in_its_name_it_did_not_deal_is_refused() {
     assert_eq!(code, ErrorCode::BadRequest);
     assert!(detail.contains("zero packages"), "{detail}");
     assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
+}
+
+/// Accepts every selection proof: the checks before it must stand on their own.
+struct AcceptAll;
+
+impl wardens_protocol::selection::SelectionVerifier for AcceptAll {
+    fn verify(
+        &self,
+        _: &wardens_protocol::selection::SelectionStatement<'_>,
+        _: &[wardens_crypto::Fp],
+        _: u32,
+        _: &[u8],
+    ) -> Result<(), wardens_protocol::selection::SelectionError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn overlapping_census_and_dummy_lists_get_no_ack() {
+    // RH6 (M2): both lists match their roots, a census member is also a dummy, and the
+    // injected selection verifier accepts anything: the warden still refuses.
+    let e = verified_election_overlapping(&[0, 1, 2, 3], 3, 34);
+    let mut h = Harness::new("freeze_overlap", e);
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e).with_revotes(
+        Some(std::sync::Arc::new(
+            wardens_protocol::testing::WitnessZeroProver,
+        )),
+        Some(std::sync::Arc::new(
+            wardens_protocol::testing::WitnessZeroVerifier,
+        )),
+        Some(std::sync::Arc::new(AcceptAll)),
+    );
+    h.ready().await;
+    let b = vec![h.ballot(1, &[1]), h.ballot(2, &[1])];
+    h.commit_by_catch_up(b).await;
+    let (own, complaints) = h.tally_start_ready().await;
+    store(&h, &own, &complaints);
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let (code, detail) = refused(push(&h, freeze_msg(&req)).await);
+    assert_eq!(code, ErrorCode::BadRequest, "{detail}");
+    assert!(
+        detail.contains("dummy voter id is in the census"),
+        "{detail}"
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+}
+
+#[tokio::test]
+async fn fewer_than_theta_valid_zero_packages_get_no_ack() {
+    // L10: dealers 2-4 deal packages warden 2 cannot open (its ciphertext spoiled, re-signed);
+    // warden 2 proves it and lists them, so one valid zero package is left for theta = 2.
+    let (mut h, _) = closed("freeze_few_zero", 4, 2, &[]).await;
+    for z in h.zero.iter_mut().filter(|z| z.dealer > 1) {
+        let pkg = corrupt_ct(&h.e.params, z.package.clone(), 2);
+        let proof = z.proof.clone();
+        *z = wardens_protocol::zero::ZeroPackage::create(
+            &h.e.params,
+            z.dealer,
+            pkg,
+            proof,
+            &h.e.sk(z.dealer),
+            &mut rng(u64::from(z.dealer)),
+        )
+        .unwrap();
+    }
+    // A fresh node database sees the spoiled copies; its own (dealer 1) stays the one it dealt.
+    let zero = h.zero.clone();
+    h.hub.with(|s| s.zero_packages = zero.clone());
+    h.db()
+        .execute("DELETE FROM zero_packages WHERE mine = 0", [])
+        .unwrap();
+    let own = decode_ready(&h);
+    let ek = h.hub.with(|s| {
+        s.info.as_ref().unwrap().key_set.clone().unwrap().keys[1]
+            .ek
+            .clone()
+    });
+    let mut entries = Vec::new();
+    let mut proofs = Vec::new();
+    for z in zero.iter().filter(|z| z.dealer > 1) {
+        let pkg = parse_package(&h.e.params, &z.package).unwrap();
+        let (ct, ctx, hi) = complaint_inputs(2, &pkg).unwrap();
+        let proof = complaint_tag(2, &ek, ct, &ctx, hi);
+        entries.push(ReadyEntry {
+            digest: z.digest(),
+            proof_digest: complaint_digest(&proof),
+        });
+        proofs.push((z.digest(), proof));
+    }
+    entries.sort_by_key(|e| e.digest);
+    let r2 = Ready::create(&h.manifest(), 2, entries, &h.e.sk(2), &mut rng(2)).unwrap();
+    h.hub.with(|s| {
+        for (d, p) in &proofs {
+            s.complaints.insert((2, *d), p.clone());
+        }
+    });
+    let req = request(&h, vec![own, r2, sim_ready(&h, 3, &[])]);
+    assert_eq!(req.zero_set.len(), 1);
+    let (code, detail) = refused(push(&h, freeze_msg(&req)).await);
+    assert_eq!(code, ErrorCode::BadRequest, "{detail}");
+    assert!(detail.contains("zero packages"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+}
+
+/// This node's stored Ready.
+fn decode_ready(h: &Harness) -> Ready {
+    let bytes: Vec<u8> = h
+        .db()
+        .query_row("SELECT message FROM exclusion_report", [], |r| r.get(0))
+        .unwrap();
+    match wardens_protocol::wire::decode(&bytes).unwrap() {
+        WardenToHub::Ready(r) => r,
+        other => panic!("{other:?}"),
+    }
 }

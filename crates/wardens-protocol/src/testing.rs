@@ -4,8 +4,8 @@
 //! nothing and are never used outside tests.
 use serde::{Deserialize, Serialize};
 use wardens_crypto::{
-    Digest, EncapsKey, Fp, SharedKey, eval_poly, flag_pad, flag_tag, h_secret, interpolate_at,
-    os_rng, warden_stream, zero_handle,
+    Digest, EncapsKey, Fp, SharedKey, ballot_ctx, eval_poly, flag_pad, flag_tag, h_secret,
+    interpolate_at, os_rng, warden_stream, zero_handle,
 };
 
 use crate::ceremony::VerifiedKeySet;
@@ -13,7 +13,7 @@ use crate::package::{HandleOpening, build_zero_package, parse_package};
 use crate::params::ElectionParams;
 use crate::selection::{
     SelectionError, SelectionOutput, SelectionProver, SelectionStatement, SelectionVerifier,
-    SelectionWitness, selected,
+    SelectionWitness, count_selected, selected,
 };
 use crate::tally_proof::{TallyProofError, TallyProver, TallyStatement, TallyVerifier};
 use crate::wire::{decode, encode};
@@ -69,7 +69,7 @@ fn flags_for(
             flags.push(f.value());
         }
     }
-    (flags, b.iter().filter(|x| **x).count() as u32)
+    (flags, count_selected(st.entries, b))
 }
 
 /// A dishonest hub's output: flags for the selection `b` instead of the rule's, with the honest
@@ -276,13 +276,30 @@ impl TallyVerifier for WitnessTallyVerifier {
         if !rest.is_empty() || keys.len() != st.entries.len() + st.zero_entries.len() {
             return bad("one key per entry");
         }
+        // theta..=nu distinct dealers, each zero entry under its dealer's handle and nonce.
+        let (p, eid) = (st.params, &st.params.election_id);
+        let dealers: std::collections::BTreeSet<u8> =
+            st.zero_entries.iter().map(|z| z.dealer).collect();
+        if dealers.len() != st.zero_entries.len()
+            || dealers.len() < usize::from(p.theta)
+            || dealers.iter().any(|d| *d == 0 || *d > p.nu)
+        {
+            return bad("zero entries need theta..=nu distinct dealers");
+        }
+        if st
+            .zero_entries
+            .iter()
+            .any(|z| z.entry.ctx != ballot_ctx(eid, &zero_handle(eid, z.dealer), &z.nonce))
+        {
+            return bad("a zero entry is not under its dealer's handle");
+        }
         let nf = usize::from(st.params.num_fields);
         let mut total = vec![Fp::ZERO; nf];
         let all = st
             .entries
             .iter()
             .map(|e| (&e.entry, Some((e.k, e.flag))))
-            .chain(st.zero_entries.iter().map(|e| (e, None)));
+            .chain(st.zero_entries.iter().map(|z| (&z.entry, None)));
         for ((entry, flag), k) in all.zip(keys) {
             let (h, mask) = warden_stream(&SharedKey::from_bytes(*k), &entry.ctx, st.index, nf);
             if h != entry.h {

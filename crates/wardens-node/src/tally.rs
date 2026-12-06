@@ -24,7 +24,9 @@ use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
     accumulate, listable_digests, select_counted,
 };
-use wardens_protocol::tally_proof::{FlaggedEntry, TallyEntry, TallyProver, TallyStatement};
+use wardens_protocol::tally_proof::{
+    FlaggedEntry, TallyEntry, TallyProver, TallyStatement, ZeroEntry,
+};
 use wardens_protocol::wire::{
     ErrorCode, FreezeSummary, MAX_TALLY_PROOF_BYTES, WardenToHub, decode, encode, hex32,
 };
@@ -193,7 +195,7 @@ struct VerifiedInputs {
 struct VerifiedWitness {
     entries: Vec<FlaggedEntry>,
     keys: Vec<SharedKey>,
-    zero_entries: Vec<TallyEntry>,
+    zero_entries: Vec<ZeroEntry>,
     zero_keys: Vec<SharedKey>,
     flag_key: Zeroizing<Digest>,
     flag_tag: Digest,
@@ -233,7 +235,12 @@ fn verified_sums(
     let open = |bytes: Option<Vec<u8>>| {
         let pkg = parse_package(params, &bytes?).ok()?;
         let (shares, key) = open_share_keyed(params, index, &dk, &pkg).ok()?;
-        Some((TallyEntry::from_package(params, index, &pkg)?, shares, key))
+        Some((
+            TallyEntry::from_package(params, index, &pkg)?,
+            pkg.nonce,
+            shares,
+            key,
+        ))
     };
     for (k, (p, status)) in log.iter().enumerate() {
         if inputs.excluded.contains(&p.digest) {
@@ -243,7 +250,7 @@ fn verified_sums(
             return Ok(None);
         }
         let bytes = core.with_db(|c| store::package_bytes(c, &eid, p.batch_no, p.position))?;
-        let Some((entry, shares, key)) = open(bytes) else {
+        let Some((entry, _, shares, key)) = open(bytes) else {
             return Ok(None);
         };
         let flag = inputs
@@ -258,13 +265,17 @@ fn verified_sums(
         w.entries.push(FlaggedEntry { k, entry, flag });
         w.keys.push(key);
     }
-    for (_, d) in &inputs.zero_set {
+    for (dealer, d) in &inputs.zero_set {
         let bytes = core.with_db(|c| store::zero_package_bytes(c, &eid, d))?;
-        let Some((entry, shares, key)) = open(bytes) else {
+        let Some((entry, nonce, shares, key)) = open(bytes) else {
             return Ok(None);
         };
         accumulate(&mut sums, &shares);
-        w.zero_entries.push(entry);
+        w.zero_entries.push(ZeroEntry {
+            dealer: *dealer,
+            nonce,
+            entry,
+        });
         w.zero_keys.push(key);
     }
     Ok(Some((sums, w)))
@@ -632,7 +643,10 @@ impl<A: HubApi> Node<A> {
         let nu = usize::from(row.params.nu);
         let have = self.core.db(move |c| store::zero_rows(c, &eid)).await?;
         if have.len() < nu || have.iter().any(|(_, _, s)| s.is_none()) {
-            let fetched = self.api.zero_packages(&eid).await?;
+            let mut fetched = Vec::with_capacity(nu);
+            for dealer in 1..=row.params.nu {
+                fetched.push(self.api.zero_package(&eid, dealer).await?);
+            }
             let eks = self.verified_eks(row).await?;
             let (core, row) = (self.core.clone(), row.clone());
             blocking(move || store_zero_packages(&core, &row, &fetched, &eks)).await?;
@@ -651,13 +665,16 @@ impl<A: HubApi> Node<A> {
         let info = self.api.election(&eid).await?;
         let (core, params) = (self.core.clone(), row.params.clone());
         blocking(move || {
-            let bad = |e: String| NodeError::Verify(e);
+            let bad = |e: String| {
+                NodeError::refused(ErrorCode::BadRequest, format!("freeze request: {e}"))
+            };
+            // Roots and disjointness (RH6): an id in both lists would make the statement ambiguous.
             params
-                .check_census(&rolls.census)
-                .map_err(|e| bad(format!("census: {e}")))?;
-            params
-                .check_dummies(&rolls.dummies)
-                .map_err(|e| bad(format!("dummies: {e}")))?;
+                .check_rolls(&rolls.census, &rolls.dummies)
+                .map_err(|e| bad(format!("census and dummy lists: {e}")))?;
+            if info.flag_keys.len() > usize::from(params.nu) {
+                return Err(bad("more flag-key acks than wardens".into()));
+            }
             let mut tags = vec![None; usize::from(params.nu)];
             for a in &info.flag_keys {
                 a.verify(&params, &core.trusted)

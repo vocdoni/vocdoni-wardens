@@ -35,7 +35,9 @@ use wardens_protocol::tally::{
     Abstain, Consistency, ElectionResult, ExclusionSet, FinalManifest, PartialResult,
     tally_partials,
 };
-use wardens_protocol::tally_proof::{FlaggedEntry, TallyEntry, TallyProver, TallyStatement};
+use wardens_protocol::tally_proof::{
+    FlaggedEntry, TallyEntry, TallyProver, TallyStatement, ZeroEntry,
+};
 use wardens_protocol::testing::{
     WitnessSelectionProver, WitnessSelectionVerifier, WitnessTallyProver, WitnessTallyVerifier,
     WitnessZeroProver, WitnessZeroVerifier,
@@ -89,6 +91,8 @@ enum Variant {
     Honest,
     /// Batch 1 also holds voter 1's batch-0 package again.
     Replay,
+    /// The (correctly rooted) dummy list holds voter 3's census id.
+    Overlap,
 }
 
 /// nu = 4, theta = 2 (quorum 3), verified. Batch 0: voters 0, 1, 2; voter 2's package fails at
@@ -104,6 +108,11 @@ fn build(variant: Variant) -> Fixture {
         .map(|v| voter_id(v.public_key().as_bytes()))
         .collect();
     census.sort_unstable();
+    let dummy = if variant == Variant::Overlap {
+        voter_id(voters[3].public_key().as_bytes())
+    } else {
+        DUMMY
+    };
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let nonce = [0x24u8; 32];
     let params = ElectionParams {
@@ -125,12 +134,12 @@ fn build(variant: Variant) -> Fixture {
             .map(|i| warden_id(&warden_sk(i).public_key()))
             .collect(),
         revotes: RevoteParams {
-            dummy_root: dummy_root(&[DUMMY]).unwrap(),
+            dummy_root: dummy_root(&[dummy]).unwrap(),
             dummy_count: 1,
-            epoch_secs: 1,
+            epoch_secs: 1000,
             dummies_min: 1,
-            dummies_max: 1,
-            max_epoch_intake: 1000,
+            dummies_max: 2,
+            max_epoch_intake: 500,
             min_selected: 1,
         },
     };
@@ -170,7 +179,7 @@ fn build(variant: Variant) -> Fixture {
     let mut b1 = vec![
         ballot(&mut r, vid(0), 0, &[]),
         ballot(&mut r, vid(3), 1, &[]),
-        ballot(&mut r, DUMMY, 1, &[]),
+        ballot(&mut r, dummy, 1, &[]),
     ];
     if variant == Variant::Replay {
         b1.push(b0[1].clone());
@@ -286,7 +295,7 @@ fn build(variant: Variant) -> Fixture {
         .collect();
     let openings: Vec<HandleOpening> = intake.iter().map(|(_, o)| o.clone()).collect();
     let seqs: Vec<u64> = (0..openings.len() as u64).collect();
-    let dummies = vec![DUMMY];
+    let dummies = vec![dummy];
     let st = SelectionStatement {
         params: &params,
         entries: &entries,
@@ -302,10 +311,13 @@ fn build(variant: Variant) -> Fixture {
                 seqs: &seqs,
                 flag_keys: &kfs,
                 seed: &[3; 32],
+                cancel: &std::sync::atomic::AtomicBool::new(false),
             },
         )
         .unwrap();
-    assert_eq!(selection.n_selected, 3);
+    if variant != Variant::Overlap {
+        assert_eq!(selection.n_selected, 3);
+    }
     let request = FreezeRequest {
         manifest: manifest.clone(),
         set: set.clone(),
@@ -351,7 +363,7 @@ fn build(variant: Variant) -> Fixture {
             let pkg = parse_package(&params, &z.package).unwrap();
             let (shares, key) = open_share_keyed(&params, i, &dks[k], &pkg).unwrap();
             sums[0] += shares[0];
-            zero_entries.push(TallyEntry::from_package(&params, i, &pkg).unwrap());
+            zero_entries.push(ZeroEntry::from_package(&params, i, z.dealer, &pkg).unwrap());
             zero_keys.push(key);
         }
         let statement = TallyStatement {
@@ -666,19 +678,8 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
         check(&missing),
         Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
     ));
-    // A complaint checked while fetching stands in for the proof.
-    let mut fetched = missing.clone();
-    let req = fetched.evidence.request.clone().unwrap();
-    let (i, e) = req
-        .readys
-        .iter()
-        .find_map(|r| r.unopenable.first().map(|e| (r.index, *e)))
-        .unwrap();
-    fetched
-        .evidence
-        .checked_complaints
-        .insert((i, e.digest, e.proof_digest));
-    assert_eq!(check(&fetched).unwrap().tally, vec![2]);
+    // Only the fetch makes a non-empty set of checked complaints, bound to its verifier.
+    assert!(missing.evidence.checked_complaints.is_empty());
     // One Ready fewer than the quorum.
     let mut few = f.data.clone();
     few.evidence.request.as_mut().unwrap().readys.truncate(2);
@@ -778,5 +779,37 @@ fn a_receipt_is_included_excluded_or_not_found() {
             &verifiers(f, None)
         ),
         Err(VerifyError::ParamsMismatch.into())
+    );
+}
+
+/// Accepts every selection proof: the checks before it must stand on their own.
+struct AcceptAll;
+
+impl wardens_protocol::selection::SelectionVerifier for AcceptAll {
+    fn verify(
+        &self,
+        _: &SelectionStatement<'_>,
+        _: &[Fp],
+        _: u32,
+        _: &[u8],
+    ) -> Result<(), wardens_protocol::selection::SelectionError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn overlapping_census_and_dummy_lists_are_refused() {
+    // RH6 (M2): both lists match their roots, voter 3 is also a dummy, and the injected
+    // selection verifier accepts anything: the verification still fails.
+    let f = build(Variant::Overlap);
+    let vs = Verifiers {
+        selection: &AcceptAll,
+        ..verifiers(&f, None)
+    };
+    assert_eq!(
+        verify_verified_election_data(&f.data, &f.trusted, &vs),
+        Err(VerifyError::Params(
+            wardens_protocol::error::ParamsError::DummyInCensus
+        ))
     );
 }

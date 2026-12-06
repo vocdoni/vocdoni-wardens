@@ -27,6 +27,9 @@ pub const MAX_EPOCH_INTAKE: u32 = 65_536;
 /// of a verified election (the hub refuses more) and census plus dummy rows (params refuse more).
 pub const MAX_SELECTION_ENTRIES: u32 = 1 << 16;
 pub const MAX_SELECTION_ROWS: u32 = 1 << 20;
+/// Epochs the entry budget reserves past `end`: the close flushes the waiting queue (at most 16
+/// epochs' intake) and keeps epochs, with their dummies, while held packages are re-admitted.
+pub const CLOSE_MARGIN_EPOCHS: u64 = 64;
 /// Longest voting window `end - start`, in seconds (366 days). Bounds `end` so it always fits
 /// the stores' signed 64-bit columns and cannot defer the 24 h destruction fallback forever.
 pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
@@ -392,16 +395,56 @@ impl ElectionParams {
         if r.epoch_secs == 0 || r.epoch_secs > MAX_EPOCH_SECS {
             return Err(ParamsError::Epoch);
         }
-        // At least one dummy: every epoch emits a batch, so its existence says nothing.
-        if r.dummies_min == 0 || r.dummies_min > r.dummies_max || r.dummies_max > MAX_EPOCH_DUMMIES
+        // At least one dummy: every epoch emits a batch, so its existence says nothing. A fixed
+        // count would make each batch's real count public.
+        if r.dummies_min == 0 || r.dummies_min >= r.dummies_max || r.dummies_max > MAX_EPOCH_DUMMIES
         {
             return Err(ParamsError::Epoch);
         }
         if r.max_epoch_intake == 0 || r.max_epoch_intake > MAX_EPOCH_INTAKE {
             return Err(ParamsError::Epoch);
         }
+        if self.entry_capacity_needed() > u64::from(MAX_SELECTION_ENTRIES) {
+            return Err(ParamsError::EntryCapacity);
+        }
         if r.min_selected == 0 || r.min_selected > self.census_size {
             return Err(ParamsError::MinSelected);
+        }
+        Ok(())
+    }
+
+    /// Entries the election can log at most: every epoch of the voting window and
+    /// [`CLOSE_MARGIN_EPOCHS`] after it, each taking its full intake and its most dummies. Keeping
+    /// it within `MAX_SELECTION_ENTRIES` means the entry cap can never end revoting (H1).
+    pub fn entry_capacity_needed(&self) -> u64 {
+        let r = &self.revotes;
+        let len = u64::from(r.epoch_secs.max(1));
+        let epochs = self.end.saturating_sub(self.start).div_ceil(len) + CLOSE_MARGIN_EPOCHS;
+        epochs.saturating_mul(u64::from(r.max_epoch_intake) + u64::from(r.dummies_max))
+    }
+
+    /// Both lists against their roots and no id in both (RH6): one walk over the sorted lists.
+    pub fn check_rolls(&self, census: &[VoterId], dummies: &[VoterId]) -> Result<(), ParamsError> {
+        self.check_census(census)?;
+        if !self.verified() {
+            return if dummies.is_empty() {
+                Ok(())
+            } else {
+                Err(ParamsError::DummyMismatch)
+            };
+        }
+        self.check_dummies(dummies)?;
+        let (mut c, mut d) = (census.iter().peekable(), dummies.iter().peekable());
+        while let (Some(a), Some(b)) = (c.peek(), d.peek()) {
+            match a.cmp(b) {
+                core::cmp::Ordering::Less => {
+                    c.next();
+                }
+                core::cmp::Ordering::Greater => {
+                    d.next();
+                }
+                core::cmp::Ordering::Equal => return Err(ParamsError::DummyInCensus),
+            }
         }
         Ok(())
     }

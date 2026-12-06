@@ -134,16 +134,15 @@ impl EnrolledVoter {
         &self.sk
     }
 
-    /// Keystore: writes `sk_v` to a new file `path` (mode 0600, fsynced); an existing file is
-    /// never overwritten, so a second enrolment cannot clobber the first.
+    /// Keystore: writes `sk_v` to a new file `path` (mode 0600 on unix, fsynced); an existing file
+    /// is never overwritten, so a second enrolment cannot clobber the first.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(path)?;
         f.write_all(self.sk.as_ref())?;
         f.sync_all()
     }

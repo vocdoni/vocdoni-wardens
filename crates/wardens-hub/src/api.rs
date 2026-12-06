@@ -42,7 +42,7 @@ pub fn router(app: AppState) -> Router {
         .route(routes::EXCLUSIONS, get(get_exclusions))
         .route(routes::RESULT, get(get_result))
         .route(routes::FREEZE, get(get_freeze))
-        .route(routes::ZERO_PACKAGES, get(get_zero_packages))
+        .route(routes::ZERO_PACKAGE, get(get_zero_package))
         .route(routes::SELECTION, get(get_selection))
         .route(routes::TALLY_PROOF, get(get_tally_proof))
         .route(routes::COMPLAINT, get(get_complaint))
@@ -183,11 +183,13 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         ));
     }
     if req.params.verified()
-        && (app.config.selection_prover.is_none() || app.config.zero_verifier.is_none())
+        && (app.config.selection_prover.is_none()
+            || app.config.selection_verifier.is_none()
+            || app.config.zero_verifier.is_none())
     {
         return Err(err(
             ErrorCode::InvalidParams,
-            "verified election, but this hub has no selection prover or zero verifier",
+            "verified election, but this hub has no selection prover and verifier or no zero verifier",
         ));
     }
     if req.params.verified() && app.config.dummy_prover.is_none() {
@@ -285,18 +287,9 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
 /// RH6: the census matches its root, and in a verified election the dummy ids derived from the
 /// secret material, sorted, match `dummy_root` and none is in the census.
 fn check_rolls(req: &CreateElection) -> Result<(), wardens_protocol::error::ParamsError> {
-    req.params.check_census(&req.census)?;
-    if !req.params.verified() {
-        return Ok(());
-    }
     let mut ids: Vec<_> = req.dummies.iter().map(|d| d.voter_id()).collect();
     ids.sort_unstable();
-    req.params.check_dummies(&ids)?;
-    let census: std::collections::HashSet<_> = req.census.iter().collect();
-    if ids.iter().any(|d| census.contains(d)) {
-        return Err(wardens_protocol::error::ParamsError::DummyInCensus);
-    }
-    Ok(())
+    req.params.check_rolls(&req.census, &ids)
 }
 
 async fn submit_batch(
@@ -656,32 +649,39 @@ async fn get_freeze(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
     ok(&resp)
 }
 
-async fn get_zero_packages(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let eid = parse_id(&id)?;
-    let resp = app
+/// One dealer's zero package (served one at a time: nu of them can exceed one body's limit).
+async fn get_zero_package(
+    State(app): State<AppState>,
+    Path((id, dealer)): Path<(String, String)>,
+) -> ApiResult {
+    let (eid, dealer) = (parse_id(&id)?, parse_index(&dealer)?);
+    let package = app
         .db
-        .read(move |c| {
-            if store::election_state(c, &eid)?.is_none() {
-                return Ok(None);
-            }
-            Ok(Some(wire::ZeroPackagesResponse {
-                packages: store::zero_packages(c, &eid)?,
-            }))
-        })
+        .read(move |c| store::zero_package(c, &eid, dealer))
         .await?
         .ok_or_else(not_found)?;
-    ok(&resp)
+    ok(&wire::ZeroPackageResponse { package })
 }
 
-/// 404 until the selection is stored with its freeze.
+/// 404 until the selection is stored with its freeze. The stored bytes are the encoded
+/// `SelectionResponse` (one field) and are served as they are, the latest from memory.
 async fn get_selection(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
-    let output = app
-        .db
-        .read(move |c| store::stored_selection(c, &eid))
-        .await?
-        .ok_or_else(not_found)?;
-    ok(&wire::SelectionResponse { output })
+    let cached = app.selection_cache(&eid);
+    let body = match cached {
+        Some(b) => b,
+        None => {
+            let b = app
+                .db
+                .read(move |c| store::selection_bytes(c, &eid))
+                .await?
+                .ok_or_else(not_found)?;
+            let b = Bytes::from(b);
+            app.cache_selection(eid, b.clone());
+            b
+        }
+    };
+    Ok(([(header::CONTENT_TYPE, wire::CONTENT_TYPE)], body).into_response())
 }
 
 async fn get_tally_proof(

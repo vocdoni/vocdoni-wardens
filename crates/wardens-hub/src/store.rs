@@ -18,7 +18,7 @@ use wardens_protocol::tally::{
     Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
     PartialResult,
 };
-use wardens_protocol::tally_proof::{FlaggedEntry, TallyEntry, tally_entry};
+use wardens_protocol::tally_proof::{FlaggedEntry, ZeroEntry, tally_entry};
 use wardens_protocol::wire::{AdmissionError, decode, encode};
 use wardens_protocol::zero::{ZeroPackage, zero_set_digest};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
@@ -433,6 +433,33 @@ fn migrate_v7_to_v8(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError>
     Ok(())
 }
 
+/// Version 8 to 9: secrets are sealed with XChaCha20-Poly1305 instead of the pre-release BLAKE3
+/// construction, and the never-written plaintext columns go. A file holding sealed rows of the
+/// old format is refused rather than read with the wrong cipher.
+pub const MIGRATE_V8_TO_V9: &str = r#"
+ALTER TABLE dummies DROP COLUMN sk;
+ALTER TABLE dummies DROP COLUMN credential;
+ALTER TABLE flag_keys DROP COLUMN kf;
+"#;
+
+fn migrate_v8_to_v9(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError> {
+    let sealed: i64 = tx.query_row(
+        "SELECT (SELECT COUNT(*) FROM openings) + (SELECT COUNT(*) FROM dummies WHERE sealed IS NOT NULL)
+              + (SELECT COUNT(*) FROM flag_keys WHERE kf_sealed IS NOT NULL)",
+        [],
+        |r| r.get(0),
+    )?;
+    if sealed > 0 {
+        return Err(HubStoreError::Schema(
+            "version 8 holds secrets sealed in a pre-release format and has no migration; start \
+             from a new hub.db"
+                .into(),
+        ));
+    }
+    tx.execute_batch(MIGRATE_V8_TO_V9)?;
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum HubStoreError {
     #[error("sqlite: {0}")]
@@ -457,8 +484,8 @@ pub enum HubStoreError {
 /// version 5 the Ready messages and complaints ([`MIGRATE_V4_TO_V5`]), version 6 Ready
 /// completeness, per-proof complaints, the quarantine and the tally deadline column, version 7
 /// the hidden-revote tables ([`MIGRATE_V6_TO_V7`]), version 8 zero packages, selections and
-/// the freeze statement ([`MIGRATE_V7_TO_V8`]).
-pub const HUB_SCHEMA_VERSION: i64 = 8;
+/// the freeze statement ([`MIGRATE_V7_TO_V8`]), version 9 the AEAD sealing ([`MIGRATE_V8_TO_V9`]).
+pub const HUB_SCHEMA_VERSION: i64 = 9;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to
 /// [`HUB_SCHEMA_VERSION`] in one IMMEDIATE transaction. A newer version is refused.
@@ -480,7 +507,7 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
                         .into(),
                 ));
             }
-            v @ 0..=7 => {
+            v @ 0..=8 => {
                 if v == 0 {
                     tx.execute_batch(HUB_SCHEMA)?;
                 }
@@ -502,7 +529,10 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
                 if v <= 6 {
                     tx.execute_batch(MIGRATE_V6_TO_V7)?;
                 }
-                migrate_v7_to_v8(&tx)?;
+                if v <= 7 {
+                    migrate_v7_to_v8(&tx)?;
+                }
+                migrate_v8_to_v9(&tx)?;
                 tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
                 tx.commit()?;
                 tracing::info!("hub.db at schema version {HUB_SCHEMA_VERSION} (from {v})");
@@ -1739,12 +1769,9 @@ pub fn checkpoint_truncate(conn: &Connection) -> Result<bool, HubStoreError> {
 fn delete_secrets(tx: &Connection, eid: &ElectionId) -> Result<(), HubStoreError> {
     let e = params![eid.as_slice()];
     tx.execute("DELETE FROM openings WHERE election_id = ?1", e)?;
+    tx.execute("UPDATE dummies SET sealed = NULL WHERE election_id = ?1", e)?;
     tx.execute(
-        "UPDATE dummies SET sk = NULL, credential = NULL, sealed = NULL WHERE election_id = ?1",
-        e,
-    )?;
-    tx.execute(
-        "UPDATE flag_keys SET kf = NULL, kf_sealed = NULL WHERE election_id = ?1",
+        "UPDATE flag_keys SET kf_sealed = NULL WHERE election_id = ?1",
         e,
     )?;
     Ok(())
@@ -2396,6 +2423,36 @@ pub fn selection_inputs(
     )))
 }
 
+/// The stored selection's encoded bytes (also the encoding of its `SelectionResponse`).
+pub fn selection_bytes(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Option<Vec<u8>>, HubStoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT output FROM selections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// One dealer's stored zero package.
+pub fn zero_package(
+    conn: &Connection,
+    eid: &ElectionId,
+    dealer: u8,
+) -> Result<Option<ZeroPackage>, HubStoreError> {
+    let z: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT zero FROM zero_packages WHERE election_id = ?1 AND dealer = ?2",
+            params![eid.as_slice(), dealer],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(z.map(|b| decode(&b)).transpose()?)
+}
+
 /// The published selection, once stored.
 pub fn stored_selection(
     conn: &Connection,
@@ -2557,7 +2614,7 @@ pub fn freeze_certificate(
 /// Warden `index`'s tally statement v2, rebuilt from the hub's own tables: the freeze, the
 /// flagged entries (every non-excluded logged ballot, log order), the valid zero packages'
 /// entries (dealer order) and its flag-key tag.
-pub type TallyInputs = (Freeze, Vec<FlaggedEntry>, Vec<TallyEntry>, Digest);
+pub type TallyInputs = (Freeze, Vec<FlaggedEntry>, Vec<ZeroEntry>, Digest);
 
 pub fn tally_inputs(
     conn: &Connection,
@@ -2583,9 +2640,11 @@ pub fn tally_inputs(
         });
     }
     let mut zero = Vec::new();
-    for (_, d) in zero_set(conn, eid, &set)? {
+    for (dealer, d) in zero_set(conn, eid, &set)? {
         let bytes = zero_package_bytes(conn, eid, &d)?.ok_or_else(corrupt)?;
-        zero.push(tally_entry(params, index, &bytes).map_err(|_| corrupt())?);
+        let pkg =
+            wardens_protocol::package::parse_package(params, &bytes).map_err(|_| corrupt())?;
+        zero.push(ZeroEntry::from_package(params, index, dealer, &pkg).ok_or_else(corrupt)?);
     }
     let tag = flag_offer(conn, eid, index)?.ok_or_else(corrupt)?.1;
     Ok((freeze, entries, zero, tag))

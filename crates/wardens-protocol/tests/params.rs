@@ -248,6 +248,11 @@ fn verified_params_need_the_liveness_margin_and_revote_params() {
         ParamsError::Epoch,
     );
     check(&|p| p.revotes.dummies_min = 0, ParamsError::Epoch);
+    // M3: a fixed dummy count would make every batch's real count public.
+    check(
+        &|p| p.revotes.dummies_min = p.revotes.dummies_max,
+        ParamsError::Epoch,
+    );
     check(&|p| p.revotes.dummies_min = 5, ParamsError::Epoch);
     check(
         &|p| {
@@ -339,4 +344,55 @@ fn freeze_quorum_is_minimal_with_an_honest_overlap() {
             assert!(2 * (r - 1) <= nu + f, "nu {nu} theta {theta}");
         }
     }
+}
+
+#[test]
+fn the_entry_cap_cannot_end_revoting() {
+    // H1: (window epochs + the close margin) x (intake + most dummies) within 2^16 entries.
+    let f = fixture(7, 3, 4, 1, 2, 4);
+    let mut v = f.params.clone();
+    v.flags |= wardens_protocol::params::FLAG_VERIFIED;
+    v.revotes = revotes();
+    // 1,000 s of 10 s epochs: 100 + 64 epochs, 2^16 / 164 = 399 entries per epoch.
+    v.revotes.max_epoch_intake = 399 - v.revotes.dummies_max;
+    assert_eq!(v.entry_capacity_needed(), 164 * 399);
+    v.validate(&f.trusted, None).unwrap();
+    v.revotes.max_epoch_intake += 1;
+    assert_eq!(
+        v.validate(&f.trusted, None),
+        Err(ParamsError::EntryCapacity)
+    );
+    // Longer epochs make room again; a longer window takes it.
+    v.revotes.epoch_secs = 20;
+    v.validate(&f.trusted, None).unwrap();
+    v.end += 20_000;
+    assert_eq!(
+        v.validate(&f.trusted, None),
+        Err(ParamsError::EntryCapacity)
+    );
+}
+
+#[test]
+fn the_census_and_dummy_lists_must_be_disjoint() {
+    // RH6: each list against its root, then no id in both, whatever the roots say.
+    let f = fixture(7, 3, 4, 1, 3, 4);
+    let mut v = f.params.clone();
+    v.flags |= wardens_protocol::params::FLAG_VERIFIED;
+    v.revotes = revotes();
+    let dummies = vec![[0xD0; 32], [0xD1; 32]];
+    v.check_rolls(&f.census, &dummies).unwrap();
+    let mut both = vec![f.census[1], [0xD1; 32]];
+    both.sort_unstable();
+    v.revotes.dummy_root = dummy_root(&both).unwrap();
+    v.check_census(&f.census).unwrap();
+    v.check_dummies(&both).unwrap();
+    assert_eq!(
+        v.check_rolls(&f.census, &both),
+        Err(ParamsError::DummyInCensus)
+    );
+    assert_eq!(
+        v.check_rolls(&f.census, &dummies),
+        Err(ParamsError::DummyMismatch),
+        "the other list against the root"
+    );
 }

@@ -56,6 +56,31 @@ pub enum TallyProofError {
     Prover(String),
 }
 
+/// A valid zero package as warden `i` sees it: its dealer `d`, its nonce and its entry. The
+/// proof shows `ctx = ballot_ctx(eid, zero_handle(eid, d), nonce)` and theta..=nu distinct dealers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeroEntry {
+    pub dealer: u8,
+    pub nonce: [u8; 32],
+    pub entry: TallyEntry,
+}
+
+impl ZeroEntry {
+    /// Warden `index`'s zero entry of dealer `dealer`'s parsed package.
+    pub fn from_package(
+        params: &ElectionParams,
+        index: u8,
+        dealer: u8,
+        pkg: &Package,
+    ) -> Option<ZeroEntry> {
+        Some(ZeroEntry {
+            dealer,
+            nonce: pkg.nonce,
+            entry: TallyEntry::from_package(params, index, pkg)?,
+        })
+    }
+}
+
 /// A non-excluded logged ballot entry `k` with warden `i`'s masked flag `f~_{k,i}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlaggedEntry {
@@ -66,13 +91,13 @@ pub struct FlaggedEntry {
 
 /// The public inputs of warden `index`'s tally proof v2 (RM3), rebuilt by every checker:
 /// context `T` = the freeze digest, the flagged entries in log order, the valid zero packages'
-/// entries in dealer order and the flag-key tag `hf_i`.
+/// entries (with dealer and nonce) in dealer order and the flag-key tag `hf_i`.
 pub struct TallyStatement<'a> {
     pub params: &'a ElectionParams,
     pub index: u8,
     pub freeze_digest: &'a Digest,
     pub entries: &'a [FlaggedEntry],
-    pub zero_entries: &'a [TallyEntry],
+    pub zero_entries: &'a [ZeroEntry],
     pub flag_tag: &'a Digest,
 }
 

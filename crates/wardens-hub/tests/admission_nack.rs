@@ -205,11 +205,15 @@ async fn a_package_two_wardens_nack_is_held_and_the_rest_commits_at_once() {
     assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     assert_eq!(r.quarantined, vec![d(&b[1])]);
     assert!(r.refused.is_empty());
-    // Two packages and the epoch's dummy ballot; the held one leaves no trace in the batch.
+    // Two packages and the epoch's dummy ballots; the held one leaves no trace in the batch.
     let [batch] = r.batches.as_slice() else {
         panic!("{:?}", r.batches)
     };
-    assert_eq!(batch.certificate.k, 3);
+    assert!(
+        (3..=4).contains(&batch.certificate.k),
+        "{}",
+        batch.certificate.k
+    );
     assert!(!batch.digests.contains(&d(&b[1])));
     assert!(matches!(
         s.status(&b[1]).await,
@@ -598,10 +602,22 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
             st == ElectionState::Tallying
         })
         .await;
-    let f: FreezeResponse = s.c.http.get_ok(&routes::freeze(&eid)).await;
+    // The freeze is stored once the selection over X is proved.
+    let t = Instant::now();
+    let summary = loop {
+        let f: FreezeResponse = s.c.http.get_ok(&routes::freeze(&eid)).await;
+        if let Some(summary) = f.summary {
+            break summary;
+        }
+        assert!(
+            t.elapsed() < sc(Duration::from_secs(30)),
+            "no freeze stored"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     let mut want = vec![d(&a1), d(&a2), d(&x)];
     want.sort_unstable();
-    assert_eq!(f.summary.unwrap().set.excluded, want);
+    assert_eq!(summary.set.excluded, want);
     s.c.kill().await;
 }
 

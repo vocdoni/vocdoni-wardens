@@ -134,10 +134,15 @@ async fn verified_tally_and_voter_receipts() {
         other => panic!("expected TallyVerifierRequired, got {other:?}"),
     }
 
-    let data =
-        fetch_verified_election_data(&c.client(), &e.id, true, c.complaint_verifier().as_ref())
-            .await
-            .unwrap();
+    let data = fetch_verified_election_data(
+        &c.client(),
+        &e.id,
+        &c.trusted(),
+        true,
+        c.complaint_verifier().as_ref(),
+    )
+    .await
+    .unwrap();
     let trusted = c.trusted();
     let cv = c.complaint_verifier();
     let check = |d: &wardens_sdk::VerifiedElectionData, receipt: &[u8]| {
@@ -479,9 +484,10 @@ async fn verified_bad_packages_are_rejected_at_admission() {
     let mut ballots = honest.clone();
     ballots.extend(bad.clone());
     let r = c.submit(&e, ballots).await;
-    // The honest packages and the epoch's dummy, logged at once; the bad ones leave no trace.
+    // The honest packages and the epoch's one or two dummies, logged at once; the bad ones leave
+    // no trace.
     let slots = &r.batches[0].digests;
-    assert_eq!(slots.len(), 7);
+    assert!((7..=8).contains(&slots.len()), "{}", slots.len());
     assert!(
         honest
             .iter()
@@ -651,10 +657,15 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
     let req = c.freeze_request(&e.id).await.unwrap();
     assert_eq!(req.set.excluded, vec![d]);
     c.assert_verified(&e, &[4]).await;
-    let data =
-        fetch_verified_election_data(&c.client(), &e.id, false, c.complaint_verifier().as_ref())
-            .await
-            .unwrap();
+    let data = fetch_verified_election_data(
+        &c.client(),
+        &e.id,
+        &c.trusted(),
+        false,
+        c.complaint_verifier().as_ref(),
+    )
+    .await
+    .unwrap();
     let cv = c.complaint_verifier();
     assert_eq!(
         verify_ballot_included(&c.trusted(), &e.params, &d, &data, &vs(cv.as_ref())),
@@ -807,13 +818,16 @@ async fn verified_six_hundred_complaints_still_finish() {
     for chunk in ballots.chunks(305) {
         // A batch of only bad packages is refused whole: every one is held in quarantine.
         match c.try_submit(&e, chunk.to_vec()).await {
-            // The packages not held, plus the epoch's dummy.
-            Ok(r) => assert_eq!(
-                r.batches.iter().map(|b| b.certificate.k).sum::<u32>(),
-                (chunk.len() - r.quarantined.len()) as u32 + 1,
-                "{} held",
-                r.quarantined.len()
-            ),
+            // The packages not held, plus the epoch's one or two dummies.
+            Ok(r) => {
+                let logged = r.batches.iter().map(|b| b.certificate.k).sum::<u32>();
+                let sent = (chunk.len() - r.quarantined.len()) as u32;
+                assert!(
+                    (1..=2).contains(&(logged - sent)),
+                    "{logged} logged, {} held",
+                    r.quarantined.len()
+                );
+            }
             Err(SdkError::Api(a)) => assert!(
                 a.batch_errors
                     .iter()
@@ -996,11 +1010,13 @@ async fn verified_replayed_package_is_refused_by_the_wardens() {
         Err(SdkError::Api(a)) => assert_eq!(a.code, ErrorCode::InsufficientCustody, "{a:?}"),
         other => panic!("expected InsufficientCustody, got {other:?}"),
     }
+    // The three ballots and batch 0's dummies.
+    let k0 = i64::from(c.client().log(&e.id).await.unwrap().entries[0].k);
+    assert!((4..=5).contains(&k0), "{k0}");
     for i in 1..=4 {
-        // The three ballots and batch 0's dummy.
         assert_eq!(
             warden_rows(&c, i, "packages"),
-            4,
+            k0,
             "warden {i} stored the replay"
         );
         assert!(c.warden_metrics(i).batches_refused >= 1);
@@ -1112,7 +1128,10 @@ async fn verified_partial_duplicate_retry_sends_the_rest_once() {
         .try_submit(&e, vec![ballots[0].clone(), ballots[2].clone()])
         .await
         .expect("the rest is sent once more");
-    assert_eq!(r.batches[0].certificate.k, 2, "the new package and a dummy");
+    assert!(
+        (2..=3).contains(&r.batches[0].certificate.k),
+        "the new package and the epoch's dummies"
+    );
     assert_eq!(r.quarantined, vec![d0]);
     c.shutdown().await;
 }
@@ -1133,7 +1152,10 @@ async fn verified_retry_of_a_logged_and_a_new_package_verifies_the_logged_one() 
         .try_submit(&e, ballots)
         .await
         .expect("the new one is sent");
-    assert_eq!(r.batches[0].certificate.k, 2, "the new package and a dummy");
+    assert!(
+        (2..=3).contains(&r.batches[0].certificate.k),
+        "the new package and the epoch's dummies"
+    );
     assert_eq!(r.already_logged, vec![d0]);
     c.shutdown().await;
 }

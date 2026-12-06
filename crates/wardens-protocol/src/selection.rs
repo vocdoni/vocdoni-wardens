@@ -1,10 +1,11 @@
 //! The hub's selection (hidden revotes spec, "Selection proof"; R1, RH3, RM1, RH2): over every
 //! logged ballot entry `k` (0-based, log order, zero packages left out) the hub proves which
-//! entries count, `b_k = last_k * (1 - dummy_k) * [k not excluded]`, `last_k` taken over the
-//! whole log by `(voter_id, seq_k)` with `seq_k` the hub's private intake sequence number, and
-//! publishes per entry and warden the masked flag `f~_{k,i} = F_k(i) + pad_i(k)` with
-//! `F_k(0) = b_k`, and `n_selected = sum b_k`. This repository ships no proof system; a proof
-//! system implements both traits.
+//! entries count, `b_k = last_k * (1 - dummy_k)` (RM1: independent of X), `last_k` taken over
+//! the whole log by `(voter_id, seq_k)` with `seq_k` the hub's private intake sequence number,
+//! and publishes per entry and warden the masked flag `f~_{k,i} = F_k(i) + pad_i(k)` with
+//! `F_k(0) = b_k`, and `n_selected = sum of b_k over the entries outside X`. The tally skips
+//! the entries in X, so an excluded last ballot leaves its voter uncounted. This repository
+//! ships no proof system; a proof system implements both traits.
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -17,8 +18,14 @@ use crate::params::ElectionParams;
 use crate::tags::hash as ht;
 use crate::{ElectionId, VoterId};
 
-/// Largest selection proof the hub serves and a verifier reads.
-pub const MAX_SELECTION_PROOF_BYTES: usize = 256 * 1024 * 1024;
+/// Largest selection proof the hub serves and a verifier reads: above the about 340 MB
+/// extrapolated for 2^16 entries at nu = 16 (not measured; the proof system is injected).
+pub const MAX_SELECTION_PROOF_BYTES: usize = 512 * 1024 * 1024;
+
+/// Largest `GET /selection` body: the proof cap plus one flag per entry and warden at the caps.
+pub const MAX_SELECTION_RESPONSE_BYTES: usize = MAX_SELECTION_PROOF_BYTES
+    + crate::params::MAX_SELECTION_ENTRIES as usize * crate::params::MAX_NU as usize * 10
+    + 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SelectionError {
@@ -28,6 +35,8 @@ pub enum SelectionError {
     Invalid(String),
     #[error("selection prover failed: {0}")]
     Prover(String),
+    #[error("selection proving cancelled")]
+    Cancelled,
 }
 
 /// One logged ballot entry as the selection sees it; its index in the list is `k`.
@@ -57,6 +66,9 @@ pub struct SelectionWitness<'a> {
     pub seqs: &'a [u64],
     pub flag_keys: &'a [Digest],
     pub seed: &'a [u8; 32],
+    /// Set when the election ends or the deadline passes: a prover should poll it and return
+    /// [`SelectionError::Cancelled`], so the hub can drop and zeroize the witness.
+    pub cancel: &'a std::sync::atomic::AtomicBool,
 }
 
 /// What the hub publishes: `flags[k * nu + (i - 1)] = f~_{k,i}`, `n_selected` and the proof.
@@ -99,8 +111,8 @@ pub trait SelectionVerifier: Send + Sync {
     ) -> Result<(), SelectionError>;
 }
 
-/// The checks every party makes before the injected verifier: one flag per entry and warden,
-/// all canonical, the proof under its cap, then `verifier`.
+/// The checks every party makes before the injected verifier: the proof under its cap, at most
+/// 2^16 entries, one canonical flag per entry and warden, then `verifier`.
 pub fn verify_selection(
     verifier: &dyn SelectionVerifier,
     statement: &SelectionStatement<'_>,
@@ -108,6 +120,11 @@ pub fn verify_selection(
 ) -> Result<(), SelectionError> {
     if output.proof.len() > MAX_SELECTION_PROOF_BYTES {
         return Err(SelectionError::TooLarge);
+    }
+    if statement.entries.len() > crate::params::MAX_SELECTION_ENTRIES as usize {
+        return Err(SelectionError::Invalid(
+            "more entries than the 2^16 cap".into(),
+        ));
     }
     let want = statement
         .entries
@@ -126,8 +143,9 @@ pub fn verify_selection(
     verifier.verify(statement, &flags, output.n_selected, &output.proof)
 }
 
-/// The rule the proof shows, from the openings and sequence numbers: `b_k` per entry. `None` if
-/// an opening does not give its handle, names an id in neither list, or a sequence repeats.
+/// The rule the proof shows, from the openings and sequence numbers: `b_k` per entry (X plays
+/// no part). `None` if an opening does not give its handle, names an id in neither list, or a
+/// sequence repeats.
 pub fn selected(
     statement: &SelectionStatement<'_>,
     openings: &[HandleOpening],
@@ -156,14 +174,22 @@ pub fn selected(
     }
     let lasts: HashSet<usize> = last.values().map(|(_, k)| *k).collect();
     Some(
-        statement
-            .entries
+        openings
             .iter()
-            .zip(openings)
             .enumerate()
-            .map(|(k, (e, o))| lasts.contains(&k) && !dummies.contains(&o.voter_id) && !e.excluded)
+            .map(|(k, o)| lasts.contains(&k) && !dummies.contains(&o.voter_id))
             .collect(),
     )
+}
+
+/// `n_selected`: the selected entries outside X.
+pub fn count_selected(entries: &[SelectionEntry], b: &[bool]) -> u32 {
+    let n = entries
+        .iter()
+        .zip(b)
+        .filter(|(e, b)| **b && !e.excluded)
+        .count();
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// `H("selection-proof", proof)`.

@@ -116,6 +116,9 @@ pub fn hub_config(dir: &std::path::Path, n_wardens: usize) -> HubConfig {
     c.timeouts = fast_timeouts();
     c.dummy_prover = Some(dummy_prover());
     c.selection_prover = Some(Arc::new(wardens_protocol::testing::WitnessSelectionProver));
+    c.selection_verifier = Some(Arc::new(
+        wardens_protocol::testing::WitnessSelectionVerifier,
+    ));
     c.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
     c
 }
@@ -290,8 +293,9 @@ pub fn test_revotes(dummies: &[DummyMaterial]) -> RevoteParams {
         dummy_count: ids.len() as u32,
         epoch_secs: 1,
         dummies_min: 1,
-        dummies_max: 1,
-        max_epoch_intake: 1000,
+        dummies_max: 2,
+        // Within the entry budget of a 600 s window of 1 s epochs (H1).
+        max_epoch_intake: 64,
         min_selected: 1,
     }
 }

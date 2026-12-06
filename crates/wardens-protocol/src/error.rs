@@ -75,7 +75,7 @@ pub enum ParamsError {
     #[error("dummy list does not match dummy_root / dummy_count")]
     DummyMismatch,
     #[error(
-        "epoch_secs must be in 1..=86400, 1 <= dummies_min <= dummies_max <= 1024 and \
+        "epoch_secs must be in 1..=86400, 1 <= dummies_min < dummies_max <= 1024 and \
          max_epoch_intake in 1..=65536"
     )]
     Epoch,
@@ -85,6 +85,10 @@ pub enum ParamsError {
     SelectionCap,
     #[error("a dummy voter id is in the census")]
     DummyInCensus,
+    #[error(
+        "epochs x (max_epoch_intake + dummies_max) over the window and the close margin exceed the 2^16 entry cap"
+    )]
+    EntryCapacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

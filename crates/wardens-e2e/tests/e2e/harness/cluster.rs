@@ -243,6 +243,9 @@ impl Cluster {
         hub_config.replay_logged = cfg.replay_logged;
         hub_config.selection_prover =
             Some(Arc::new(wardens_protocol::testing::WitnessSelectionProver));
+        hub_config.selection_verifier = Some(Arc::new(
+            wardens_protocol::testing::WitnessSelectionVerifier,
+        ));
         hub_config.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
         hub_config.dummy_prover = Some(Arc::new(wardens_hub::dummy::ZeroVoteDummies::new(
             |_, package| super::proofs::test_proof(package),

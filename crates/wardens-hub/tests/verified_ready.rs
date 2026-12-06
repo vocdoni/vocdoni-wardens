@@ -12,9 +12,13 @@ use common::*;
 use wardens_crypto::{Ciphertext, Digest, Fp, os_rng};
 use wardens_protocol::complaint::{ComplaintError, ComplaintVerifier, Ready, ReadyProgress};
 use wardens_protocol::params::ElectionParams;
-use wardens_protocol::state::ElectionState;
+use wardens_protocol::selection::{
+    SelectionError, SelectionOutput, SelectionProver, SelectionStatement, SelectionWitness,
+};
+use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::tally_proof::{TallyProofError, TallyVerifier};
+use wardens_protocol::testing::WitnessSelectionProver;
 use wardens_protocol::wire::{
     ErrorCode, FreezeResponse, HubToWarden, ManifestResponse, ReadyResponse, WardenToHub, routes,
 };
@@ -356,5 +360,163 @@ async fn the_organizer_extends_the_tally_deadline_before_it_passes() {
         s,
         ElectionState::Failed(wardens_protocol::state::FailReason::TallyTimeout)
     );
+    c.kill().await;
+}
+
+/// Every warden's empty Ready: the hub freezes X at once and starts the selection.
+async fn readys_of_all(c: &Cluster, m: &FinalManifest) {
+    for w in 0..4 {
+        let index = u8::try_from(w + 1).unwrap();
+        let r = Ready::create(m, index, vec![], c.wardens[w].sk(), &mut os_rng()).unwrap();
+        ok(c.wardens[w].send_initiated(WardenToHub::Ready(r)).await);
+    }
+}
+
+/// Fails, then returns a short flag list, then a non-canonical flag, then proves honestly.
+struct Scripted(std::sync::atomic::AtomicUsize);
+
+impl SelectionProver for Scripted {
+    fn prove(
+        &self,
+        st: &SelectionStatement<'_>,
+        w: &SelectionWitness<'_>,
+    ) -> Result<SelectionOutput, SelectionError> {
+        let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut out = WitnessSelectionProver.prove(st, w)?;
+        match n {
+            0 => return Err(SelectionError::Prover("out of memory".into())),
+            1 => {
+                out.flags.pop();
+            }
+            2 => out.flags[0] = u64::MAX,
+            _ => {}
+        }
+        Ok(out)
+    }
+}
+
+/// Waits for its cancel flag, then gives up and records that it let go of the witness.
+struct Stalled(Arc<std::sync::atomic::AtomicBool>);
+
+impl SelectionProver for Stalled {
+    fn prove(
+        &self,
+        _: &SelectionStatement<'_>,
+        w: &SelectionWitness<'_>,
+    ) -> Result<SelectionOutput, SelectionError> {
+        // Gives up after a minute anyway, so a failing test still ends.
+        let start = Instant::now();
+        while !w.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            if start.elapsed() > Duration::from_secs(60) {
+                return Err(SelectionError::Prover("never cancelled".into()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Err(SelectionError::Cancelled)
+    }
+}
+
+async fn wait_for_freeze(c: &Cluster, eid: &wardens_protocol::ElectionId, limit: Duration) {
+    let t = Instant::now();
+    loop {
+        let f: FreezeResponse = c.http.get_ok(&routes::freeze(eid)).await;
+        if f.summary.is_some() {
+            return;
+        }
+        assert!(t.elapsed() < limit, "no freeze stored");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_or_malformed_selection_is_retried_until_it_verifies() {
+    // M5 and Astra M: a prover error, a wrong flag count and a non-canonical flag are each
+    // refused by the hub's own check and retried with backoff; nothing is stored before the
+    // honest output, which is stored once.
+    let prover = Arc::new(Scripted(Default::default()));
+    let p = prover.clone();
+    let (c, org, m) = closed("verified-selection-retry", move |cfg| {
+        cfg.selection_prover = Some(p);
+    })
+    .await;
+    let eid = org.eid();
+    readys_of_all(&c, &m).await;
+    wait_for_freeze(&c, &eid, Duration::from_secs(30)).await;
+    assert_eq!(prover.0.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(c.http.info(&eid).await.state, ElectionState::Tallying);
+    let r: wardens_protocol::wire::SelectionResponse =
+        c.http.get_ok(&routes::selection(&eid)).await;
+    assert_eq!(r.output.n_selected, 1);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_prover_is_cancelled_at_the_deadline_and_lets_go_of_its_witness() {
+    // M5: the deadline holds while the prover still runs; the terminal cleanup cancels it, so
+    // the witness is dropped (zeroized) and the election key destroyed.
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let p = Arc::new(Stalled(released.clone()));
+    let (c, org, m) = closed("verified-selection-stall", move |cfg| {
+        cfg.selection_prover = Some(p);
+        cfg.timeouts.selection_deadline = Duration::from_secs(3);
+    })
+    .await;
+    let eid = org.eid();
+    readys_of_all(&c, &m).await;
+    c.http
+        .wait_state(&eid, sc(Duration::from_secs(20)), |s| s.is_terminal())
+        .await;
+    assert_eq!(
+        c.http.info(&eid).await.state,
+        ElectionState::Failed(FailReason::SelectionFailed)
+    );
+    let t = Instant::now();
+    while !released.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "the prover kept its witness"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let key = wardens_hub::secrets::KeyStore::open(&c.dir)
+        .unwrap()
+        .path(&eid);
+    assert!(!key.exists());
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_restart_resumes_the_selection_while_time_remains() {
+    // A hub whose prover always fails is restarted with a working one before the deadline.
+    struct Broken;
+    impl SelectionProver for Broken {
+        fn prove(
+            &self,
+            _: &SelectionStatement<'_>,
+            _: &SelectionWitness<'_>,
+        ) -> Result<SelectionOutput, SelectionError> {
+            Err(SelectionError::Prover("down".into()))
+        }
+    }
+    let (mut c, org, m) = closed("verified-selection-restart", |cfg| {
+        cfg.selection_prover = Some(Arc::new(Broken));
+    })
+    .await;
+    let eid = org.eid();
+    readys_of_all(&c, &m).await;
+    c.http
+        .wait_state(&eid, sc(Duration::from_secs(20)), |s| {
+            s == ElectionState::Tallying
+        })
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    c.restart(|cfg| {
+        cfg.validator = Some(Arc::new(AnyProof));
+        cfg.tally_verifier = Some(Arc::new(RefuseAll));
+        cfg.complaint_verifier = Some(Arc::new(RefuseAll));
+    })
+    .await;
+    wait_for_freeze(&c, &eid, Duration::from_secs(30)).await;
     c.kill().await;
 }

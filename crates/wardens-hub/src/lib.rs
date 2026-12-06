@@ -131,6 +131,8 @@ pub struct AppInner {
     /// R4: per-election keys of the sealed secrets.
     pub keys: secrets::KeyStore,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
+    /// The last selection served (immutable once stored; up to the response cap, so one only).
+    selection: Mutex<Option<(ElectionId, axum::body::Bytes)>>,
     contexts: Mutex<HashMap<ElectionId, Arc<ElectionCtx>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(feature = "test-hooks")]
@@ -169,6 +171,17 @@ impl AppState {
     pub(crate) fn remove_worker(&self, eid: &ElectionId) {
         locked(&self.workers).remove(eid);
         locked(&self.contexts).remove(eid);
+    }
+
+    pub(crate) fn selection_cache(&self, eid: &ElectionId) -> Option<axum::body::Bytes> {
+        locked(&self.selection)
+            .as_ref()
+            .filter(|(e, _)| e == eid)
+            .map(|(_, b)| b.clone())
+    }
+
+    pub(crate) fn cache_selection(&self, eid: ElectionId, bytes: axum::body::Bytes) {
+        *locked(&self.selection) = Some((eid, bytes));
     }
 
     pub(crate) fn track(&self, task: JoinHandle<()>) {
@@ -278,6 +291,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         validator,
         dead,
         workers: Mutex::new(HashMap::new()),
+        selection: Mutex::new(None),
         contexts: Mutex::new(HashMap::new()),
         tasks: Mutex::new(Vec::new()),
         #[cfg(feature = "test-hooks")]

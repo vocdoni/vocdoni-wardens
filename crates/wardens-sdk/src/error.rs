@@ -72,6 +72,8 @@ pub enum VerifyError {
     ZeroPackages(String),
     #[error("flag-key acks are missing or conflict")]
     FlagKeys,
+    #[error("the log holds {0} packages, over the 2^16 entry cap")]
+    TooManyEntries(u64),
     #[error("freeze certificate does not match the manifest, exclusion set or selection")]
     FreezeMismatch,
     #[error("batch {0}: packages do not match K or D_b of the log")]

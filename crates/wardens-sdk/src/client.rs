@@ -143,14 +143,18 @@ impl HubClient {
         Ok(decode(&self.get(&routes::census(id)).await?)?)
     }
 
-    /// Verified elections: every dealer's zero package.
-    pub async fn zero_packages(
+    /// Verified elections: one dealer's zero package.
+    pub async fn zero_package(
         &self,
         id: &ElectionId,
-    ) -> Result<Vec<wardens_protocol::zero::ZeroPackage>, SdkError> {
-        let r: wardens_protocol::wire::ZeroPackagesResponse =
-            decode(&self.get(&routes::zero_packages(id)).await?)?;
-        Ok(r.packages)
+        dealer: u8,
+    ) -> Result<wardens_protocol::zero::ZeroPackage, SdkError> {
+        let r: wardens_protocol::wire::ZeroPackageResponse =
+            decode(&self.get(&routes::zero_package(id, dealer)).await?)?;
+        if (r.package.election_id, r.package.dealer) != (*id, dealer) {
+            return Err(SdkError::InvalidInput("hub served another zero package"));
+        }
+        Ok(r.package)
     }
 
     /// Verified elections: the published selection, `None` before the hub stored it.
@@ -158,8 +162,7 @@ impl HubClient {
         &self,
         id: &ElectionId,
     ) -> Result<Option<wardens_protocol::selection::SelectionOutput>, SdkError> {
-        // The proof cap plus 2^16 entries x 16 wardens of flags.
-        let max = wardens_protocol::selection::MAX_SELECTION_PROOF_BYTES + (1 << 24);
+        let max = wardens_protocol::selection::MAX_SELECTION_RESPONSE_BYTES;
         match self.get_limited(&routes::selection(id), max).await {
             Ok(b) => Ok(Some(
                 decode::<wardens_protocol::wire::SelectionResponse>(&b)?.output,

@@ -144,6 +144,9 @@ pub struct HubConfig {
     /// Proves the selection of verified elections at the close (RC2); without one, verified
     /// elections are refused.
     pub selection_prover: Option<Arc<dyn wardens_protocol::selection::SelectionProver>>,
+    /// Checks the prover's output before anything is stored (the hub never publishes a
+    /// selection it did not verify); without one, verified elections are refused.
+    pub selection_verifier: Option<Arc<dyn wardens_protocol::selection::SelectionVerifier>>,
     /// Checks every zero package of a verified election's key ceremony (RC1); without one,
     /// verified elections are refused.
     pub zero_verifier: Option<Arc<dyn wardens_protocol::zero::ZeroVerifier>>,
@@ -205,6 +208,13 @@ impl fmt::Debug for HubConfig {
                 &self.selection_prover.as_ref().map(|_| "<selection prover>"),
             )
             .field(
+                "selection_verifier",
+                &self
+                    .selection_verifier
+                    .as_ref()
+                    .map(|_| "<selection verifier>"),
+            )
+            .field(
                 "zero_verifier",
                 &self.zero_verifier.as_ref().map(|_| "<zero verifier>"),
             );
@@ -243,6 +253,7 @@ impl HubConfig {
             complaint_verifier: None,
             dummy_prover: None,
             selection_prover: None,
+            selection_verifier: None,
             zero_verifier: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::HubHooks::default(),

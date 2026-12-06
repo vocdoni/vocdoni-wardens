@@ -80,16 +80,22 @@ pub async fn verified_election_epochs(
     spec.verified = true;
     spec.revotes = revote_spec();
     spec.revotes.epoch_secs = epoch_secs;
+    // The most intake the 2^16 entry budget allows for this window (H1).
+    let epochs =
+        600u64.div_ceil(u64::from(epoch_secs)) + wardens_protocol::params::CLOSE_MARGIN_EPOCHS;
+    let room = u64::from(wardens_protocol::params::MAX_SELECTION_ENTRIES) / epochs;
+    spec.revotes.max_epoch_intake = (room - u64::from(spec.revotes.dummies_max)).min(1000) as u32;
     let voters: Vec<u32> = (0..20).collect();
     c.create(spec, &voters).await
 }
 
-/// One-second epochs with one dummy ballot each, two dummy voters (hidden revotes).
+/// Hour-long epochs (the hook ends them per submission) with one or two dummy ballots each, two
+/// dummy voters (hidden revotes).
 pub fn revote_spec() -> wardens_sdk::RevoteSpec {
     wardens_sdk::RevoteSpec {
-        epoch_secs: 1,
+        epoch_secs: 3600,
         dummies_min: 1,
-        dummies_max: 1,
+        dummies_max: 2,
         max_epoch_intake: 1000,
         min_selected: 1,
         dummies: (0..2).map(dummy_material).collect(),
@@ -319,8 +325,12 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
     wait_until(
         "warden 3 caught up",
         sc(Duration::from_secs(30)),
-        // The four ballots and the epoch's dummy.
-        || async { (stored_packages(&c, 3) == 5).then_some(()) },
+        // Every logged package: the four ballots and the epoch's dummies.
+        || async {
+            let log = c.client().log(&e.id).await.ok()?;
+            let logged: u32 = log.entries.iter().map(|x| x.k).sum();
+            (stored_packages(&c, 3) == i64::from(logged)).then_some(())
+        },
     )
     .await;
     c.shutdown().await;

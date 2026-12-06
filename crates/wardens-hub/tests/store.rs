@@ -475,7 +475,7 @@ fn hub_schema_v4_migrates_to_the_ready_tables_keeping_its_rows() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let kept: Vec<u8> = conn
         .query_row("SELECT counted_set_digest FROM freezes", [], |r| r.get(0))
         .unwrap();
@@ -586,7 +586,7 @@ fn hub_schema_v6_migrates_to_the_hidden_revote_tables() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     assert_eq!(
         hub_store::election_state(&conn, &eid).unwrap(),
         Some(ElectionState::Ready)
@@ -646,7 +646,9 @@ fn hub_schema_v7_with_plaintext_secrets_is_refused() {
             "DROP TABLE openings; DROP TABLE zero_packages; DROP TABLE selections;
              CREATE TABLE openings (election_id BLOB, pkg_digest BLOB, voter_id BLOB, rho BLOB);
              ALTER TABLE dummies DROP COLUMN sealed; ALTER TABLE flag_keys DROP COLUMN kf_sealed;
-             ALTER TABLE freezes DROP COLUMN freeze;",
+             ALTER TABLE freezes DROP COLUMN freeze;
+             ALTER TABLE dummies ADD COLUMN sk BLOB; ALTER TABLE dummies ADD COLUMN credential BLOB;
+             ALTER TABLE flag_keys ADD COLUMN kf BLOB;",
         )
         .unwrap();
         c.execute(
@@ -975,4 +977,40 @@ fn handle_and_nonce_stay_reserved_across_the_quarantine() {
         hub_store::package_status(&conn, &eid, &[7; 32]).unwrap(),
         wardens_protocol::wire::PackageStatus::Quarantined { .. }
     ));
+}
+
+#[test]
+fn hub_schema_v8_with_secrets_sealed_in_the_old_format_is_refused() {
+    let dir = tmpdir("schema_v8_old_seal");
+    let path = dir.join("hub.db");
+    let eid = [8u8; 32];
+    {
+        // A pre-release version 8 file: plaintext columns still there, one sealed opening.
+        let c = hub_store::open(&path).unwrap();
+        ready_election(&c, eid, [4; 32]);
+        c.execute_batch(
+            "ALTER TABLE dummies ADD COLUMN sk BLOB; ALTER TABLE dummies ADD COLUMN credential BLOB;
+             ALTER TABLE flag_keys ADD COLUMN kf BLOB;",
+        )
+        .unwrap();
+        hub_store::store_opening(&c, &eid, &[3; 32], b"blake3-sealed").unwrap();
+        c.pragma_update(None, "user_version", 8).unwrap();
+    }
+    match hub_store::open(&path) {
+        Err(hub_store::HubStoreError::Schema(why)) => assert!(why.contains("pre-release"), "{why}"),
+        other => panic!("expected a schema refusal, got {:?}", other.map(|_| ())),
+    }
+    // Without sealed rows the same file migrates.
+    let dir = tmpdir("schema_v8_empty");
+    let path = dir.join("hub.db");
+    {
+        let c = hub_store::open(&path).unwrap();
+        c.execute_batch(
+            "ALTER TABLE dummies ADD COLUMN sk BLOB; ALTER TABLE dummies ADD COLUMN credential BLOB;
+             ALTER TABLE flag_keys ADD COLUMN kf BLOB;",
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", 8).unwrap();
+    }
+    hub_store::open(&path).unwrap();
 }

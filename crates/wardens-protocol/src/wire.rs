@@ -78,7 +78,7 @@ pub mod routes {
     pub const READY: &str = "/v1/elections/{id}/readys/{index}";
     pub const READY_STATUS: &str = "/v1/elections/{id}/readys/{index}/status";
     pub const PACKAGE: &str = "/v1/elections/{id}/packages/{digest}";
-    pub const ZERO_PACKAGES: &str = "/v1/elections/{id}/zero-packages";
+    pub const ZERO_PACKAGE: &str = "/v1/elections/{id}/zero-packages/{dealer}";
     pub const SELECTION: &str = "/v1/elections/{id}/selection";
     pub const EXTEND: &str = "/v1/elections/{id}/extend";
     pub const WARDENS: &str = "/v1/wardens";
@@ -129,8 +129,8 @@ pub mod routes {
     pub fn ready_status(id: &ElectionId, index: u8) -> String {
         format!("{}/readys/{index}/status", election(id))
     }
-    pub fn zero_packages(id: &ElectionId) -> String {
-        format!("{}/zero-packages", election(id))
+    pub fn zero_package(id: &ElectionId, dealer: u8) -> String {
+        format!("{}/zero-packages/{dealer}", election(id))
     }
     pub fn selection(id: &ElectionId) -> String {
         format!("{}/selection", election(id))
@@ -549,7 +549,7 @@ pub struct CommittedBatch {
 pub struct BatchCommittedResponse {
     pub batches: Vec<CommittedBatch>,
     /// Verified elections: submitted packages a warden could not open, held in quarantine and
-    /// in no batch (their first-offer slot holds a hold marker instead).
+    /// in no batch.
     pub quarantined: Vec<Digest>,
     /// Verified elections: submitted packages a warden could not open that the quarantine had
     /// no room for; in no batch and not held.
@@ -736,10 +736,10 @@ pub struct ComplaintResponse {
     pub proof: Vec<u8>,
 }
 
-/// `GET /v1/elections/{id}/zero-packages`: every dealer's signed zero package, by dealer.
+/// `GET /v1/elections/{id}/zero-packages/{dealer}`: that dealer's signed zero package.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ZeroPackagesResponse {
-    pub packages: Vec<crate::zero::ZeroPackage>,
+pub struct ZeroPackageResponse {
+    pub package: crate::zero::ZeroPackage,
 }
 
 /// `GET /v1/elections/{id}/selection`: the hub's published selection, once the exclusion set

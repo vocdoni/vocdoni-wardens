@@ -85,6 +85,8 @@ pub struct Election {
     pub members: Vec<usize>,
     /// Seeds of the simulated wardens, by committee position (`None` for the node).
     pub seeds: Vec<Option<KemSeed>>,
+    /// Verified elections: the sorted dummy voter ids `dummy_root` covers.
+    pub dummies: Vec<VoterId>,
 }
 
 pub fn election(
@@ -95,7 +97,7 @@ pub fn election(
     n_voters: usize,
     seed: u64,
 ) -> Election {
-    election_flags(members, theta, q, nf, n_voters, seed, 0)
+    election_flags(members, theta, q, nf, n_voters, seed, 0, false)
 }
 
 /// [`election`] with `FLAG_VERIFIED`.
@@ -112,9 +114,15 @@ pub fn verified_election(
     while members.len() + 2 < 3 * usize::from(theta) {
         members.push(members.iter().max().map_or(0, |m| m + 1));
     }
-    election_flags(&members, theta, q, nf, n_voters, seed, FLAG_VERIFIED)
+    election_flags(&members, theta, q, nf, n_voters, seed, FLAG_VERIFIED, false)
 }
 
+/// [`verified_election`] whose dummy list (correctly rooted) holds a census member.
+pub fn verified_election_overlapping(members: &[usize], n_voters: usize, seed: u64) -> Election {
+    election_flags(members, 2, 2, 1, n_voters, seed, FLAG_VERIFIED, true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn election_flags(
     members: &[usize],
     theta: u8,
@@ -123,6 +131,7 @@ fn election_flags(
     n_voters: usize,
     seed: u64,
     flags: u8,
+    overlap: bool,
 ) -> Election {
     let mut r = rng(seed);
     let organizer = UserSigningKey::generate(&mut r);
@@ -138,14 +147,19 @@ fn election_flags(
     let mut organizer_nonce = [0u8; 32];
     organizer_nonce[..8].copy_from_slice(&seed.to_le_bytes());
     let t = now();
+    let dummies = if overlap {
+        vec![census[0]]
+    } else {
+        vec![[0xD0; 32]]
+    };
     let revotes = if flags & FLAG_VERIFIED != 0 {
         RevoteParams {
-            dummy_root: dummy_root(&[[0xD0; 32]]).unwrap(),
+            dummy_root: dummy_root(&dummies).unwrap(),
             dummy_count: 1,
-            epoch_secs: 1,
+            epoch_secs: 3600,
             dummies_min: 1,
-            dummies_max: 1,
-            max_epoch_intake: 1000,
+            dummies_max: 2,
+            max_epoch_intake: 500,
             min_selected: 1,
         }
     } else {
@@ -183,6 +197,7 @@ fn election_flags(
         voters,
         members: members.to_vec(),
         seeds,
+        dummies,
     }
 }
 
@@ -482,7 +497,7 @@ impl Harness {
             s.zero_packages = zero.clone();
             s.rolls = Some(wardens_protocol::wire::CensusResponse {
                 census,
-                dummies: vec![[0xD0; 32]],
+                dummies: self.e.dummies.clone(),
             });
         });
         self.kfs = kfs;
@@ -527,6 +542,7 @@ impl Harness {
             seqs: &seqs,
             flag_keys: &self.kfs,
             seed: &[5; 32],
+            cancel: &std::sync::atomic::AtomicBool::new(false),
         };
         wardens_protocol::testing::WitnessSelectionProver
             .prove(&st, &w)

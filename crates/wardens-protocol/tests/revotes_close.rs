@@ -1,6 +1,7 @@
 //! Hidden revotes, close side, end to end over the protocol types: the selection rule, the
 //! zero packages, tally v2 and the interpolation from 2 theta - 1 sums, with the test proof
 //! pairs of `wardens_protocol::testing`.
+#![cfg(feature = "test-complaints")]
 mod common;
 
 use common::*;
@@ -9,10 +10,10 @@ use wardens_protocol::package::{HandleOpening, build_package, open_share_keyed, 
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::selection::{
     SelectionEntry, SelectionOutput, SelectionProver, SelectionStatement, SelectionWitness,
-    selected, verify_selection,
+    count_selected, selected, verify_selection,
 };
 use wardens_protocol::tally_proof::{
-    FlaggedEntry, TallyEntry, TallyProver, TallyStatement, verify_tally_proof,
+    FlaggedEntry, TallyEntry, TallyProver, TallyStatement, ZeroEntry, verify_tally_proof,
 };
 use wardens_protocol::testing::{
     WitnessSelectionProver, WitnessSelectionVerifier, WitnessTallyProver, WitnessTallyVerifier,
@@ -34,8 +35,9 @@ struct Close {
 
 /// nu = 4, theta = 2, two fields. Log order (with intake seqs): A votes [1,0] (seq 25), C [1,0]
 /// (30), B [0,1] (40), A's [0,1] (20: taken in first, logged later), the dummy [1,1] (50), B
-/// again [1,0] (60, excluded). Counted: A's [1,0] (last by intake), C; B's excluded last entry
-/// leaves B uncounted; the dummy never counts. Tally [2,0], n_selected = 2.
+/// again [1,0] (60, excluded). Selected (RM1, X plays no part): A's [1,0] (last by intake), C
+/// and B's last; the tally and n_selected skip X, so B counts nothing; the dummy never counts.
+/// Tally [2,0], n_selected = 2.
 fn close(seed: u64) -> Close {
     let mut f = fixture(4, 2, 2, 2, 3, seed);
     let mut params = f.params.clone();
@@ -94,6 +96,7 @@ impl Close {
             seqs: &self.seqs,
             flag_keys: &self.kfs,
             seed: &[9; 32],
+            cancel: &std::sync::atomic::AtomicBool::new(false),
         };
         WitnessSelectionProver.prove(&self.statement(), &w).unwrap()
     }
@@ -104,12 +107,13 @@ fn selection_counts_each_voters_last_entry_by_intake_order() {
     let c = close(1);
     let st = c.statement();
     let b = selected(&st, &c.openings, &c.seqs).unwrap();
-    assert_eq!(b, [true, true, false, false, false, false]);
+    assert_eq!(b, [true, true, false, false, false, true]);
+    assert_eq!(count_selected(&c.entries, &b), 2);
     // Log order instead of intake order would count A's other package.
     let by_log: Vec<u64> = (0..6).collect();
     assert_eq!(
         selected(&st, &c.openings, &by_log).unwrap(),
-        [false, true, false, true, false, false]
+        [false, true, false, true, false, true]
     );
     // A repeated sequence number, an opening of another handle, or an id outside both lists.
     let mut seqs = c.seqs.clone();
@@ -141,7 +145,7 @@ fn a_tampered_selection_does_not_verify() {
     let mut short = out.clone();
     short.flags.pop();
     assert!(verify_selection(&WitnessSelectionVerifier, &st, &short).is_err());
-    // The same proof over another X: B's excluded entry made counted.
+    // The same proof over another X: B's excluded entry made counted changes n_selected.
     let mut entries = c.entries.clone();
     entries[5].excluded = false;
     let other = SelectionStatement {
@@ -183,7 +187,7 @@ fn zero_packages_share_zero_and_a_changed_one_is_refused() {
 type WardenInputs = (
     Vec<FlaggedEntry>,
     Vec<SharedKey>,
-    Vec<TallyEntry>,
+    Vec<ZeroEntry>,
     Vec<SharedKey>,
     Vec<Fp>,
 );
@@ -212,13 +216,13 @@ fn warden_sum(c: &Close, out: &SelectionOutput, zeros: &[Vec<u8>], index: u8) ->
         keys.push(key);
     }
     let (mut zero_entries, mut zero_keys) = (Vec::new(), Vec::new());
-    for bytes in zeros {
+    for (dealer, bytes) in (1u8..).zip(zeros) {
         let pkg = parse_package(&c.params, bytes).unwrap();
         let (shares, key) = open_share_keyed(&c.params, index, &dk, &pkg).unwrap();
         for (s, x) in sums.iter_mut().zip(shares.iter()) {
             *s += *x;
         }
-        zero_entries.push(TallyEntry::from_package(&c.params, index, &pkg).unwrap());
+        zero_entries.push(ZeroEntry::from_package(&c.params, index, dealer, &pkg).unwrap());
         zero_keys.push(key);
     }
     (entries, keys, zero_entries, zero_keys, sums)
@@ -256,6 +260,26 @@ fn tally_v2_reconstructs_from_2_theta_minus_1_sums() {
         let mut wrong = sums.clone();
         wrong[0] += Fp::ONE;
         assert!(verify_tally_proof(&WitnessTallyVerifier, &st, &wrong, &proof).is_err());
+        // Zero entries under another dealer's handle, twice one dealer, or fewer than theta.
+        let mut moved = zero_entries.clone();
+        moved[0].dealer = 4;
+        moved[3].dealer = 1;
+        let mut twice = zero_entries.clone();
+        twice[1].dealer = 1;
+        for (zero, why) in [
+            (&moved[..], "handle"),
+            (&twice[..], "twice"),
+            (&zero_entries[..1], "few"),
+        ] {
+            let st = TallyStatement {
+                zero_entries: zero,
+                ..st
+            };
+            assert!(
+                verify_tally_proof(&WitnessTallyVerifier, &st, &sums, &proof).is_err(),
+                "{why}"
+            );
+        }
         let other_fd = [0xF1; 32];
         let other = TallyStatement {
             freeze_digest: &other_fd,
