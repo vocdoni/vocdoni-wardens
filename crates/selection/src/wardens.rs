@@ -8,7 +8,7 @@ use wardens_crypto::Fp;
 use wardens_protocol::selection::{
     self, SelectionError as WError, SelectionOutput, SelectionStatement, SelectionWitness,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::native::{Opening, SelectionPublic, SelectionWitness as Witness, masked_flags, select};
 use crate::proof::{prove_selection, verify_selection};
@@ -44,7 +44,7 @@ fn public(
 }
 
 /// Each `seq_k` replaced by its rank among all of them: the relation takes 32-bit numbers and
-/// only their order within a voter matters. Equal numbers keep equal ranks, so a repeat fails.
+/// only their order within a voter matters. Equal numbers keep equal ranks.
 fn ranks(seqs: &[u64]) -> Result<Vec<u32>, String> {
     let mut order: Vec<usize> = (0..seqs.len()).collect();
     order.sort_unstable_by_key(|&k| seqs[k]);
@@ -60,9 +60,8 @@ fn ranks(seqs: &[u64]) -> Result<Vec<u32>, String> {
 }
 
 impl selection::SelectionProver for WardensSelectionProver {
-    /// Proves with `min_selected = 0`: the hub itself refuses an output below the params'
-    /// `min_selected` (`BelowMinSelected`), and every verifier checks it. `cancel` is read before
-    /// and after proving (the proof itself is not interruptible).
+    /// `min_selected` is left to the callers (hub, freeze, SDK); `cancel` is read before and after
+    /// proving, which is not interruptible.
     fn prove(
         &self,
         st: &SelectionStatement<'_>,
@@ -76,6 +75,12 @@ impl selection::SelectionProver for WardensSelectionProver {
         let n = st.entries.len();
         if w.openings.len() != n || w.seqs.len() != n {
             return Err(fail("one opening and sequence number per entry".into()));
+        }
+        // The wardens rule refuses any repeated intake number, the relation only a voter's own.
+        let mut sorted = Zeroizing::new(w.seqs.to_vec());
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|p| p[0] == p[1]) {
+            return Err(fail("an intake sequence number repeats".into()));
         }
         let nu = usize::from(st.params.nu);
         let zero_flags = vec![
@@ -97,18 +102,30 @@ impl selection::SelectionProver for WardensSelectionProver {
             coef_seed: *w.seed,
         };
         let vids = Zeroizing::new(wit.openings.iter().map(|o| o.voter_id).collect::<Vec<_>>());
-        let s = select(&p, &vids, &wit.seqs).map_err(|e| fail(e.to_string()))?;
+        if cancelled() {
+            return Err(WError::Cancelled);
+        }
+        let mut s = select(&p, &vids, &wit.seqs).map_err(|e| fail(e.to_string()))?;
         if wit.flag_keys.len() != nu {
             return Err(fail("one flag key per warden".into()));
         }
         p.flags = masked_flags(nu, p.theta(), &wit.flag_keys, &wit.coef_seed, &s.b);
+        let n_selected = s.n_selected;
+        // Which entries are selected, and the sorted order, are the hub's secrets too.
+        s.b.zeroize();
+        s.last.zeroize();
+        s.dummy.zeroize();
+        s.order.zeroize();
+        if cancelled() {
+            return Err(WError::Cancelled);
+        }
         let proof = prove_selection(&p, &wit).map_err(|e| fail(e.to_string()))?;
         if cancelled() {
             return Err(WError::Cancelled);
         }
         Ok(SelectionOutput {
             flags: p.flags,
-            n_selected: u32::try_from(s.n_selected).map_err(|_| fail("n_selected".into()))?,
+            n_selected: u32::try_from(n_selected).map_err(|_| fail("n_selected".into()))?,
             proof,
         })
     }
@@ -123,8 +140,7 @@ impl selection::SelectionVerifier for WardensSelectionVerifier {
         proof: &[u8],
     ) -> Result<(), WError> {
         let flags = flags.iter().map(|f| f.value()).collect();
-        let min = u64::from(st.params.revotes.min_selected);
-        let p = public(st, flags, min).map_err(WError::Invalid)?;
+        let p = public(st, flags, 0).map_err(WError::Invalid)?;
         let n = verify_selection(&p, proof).map_err(|e| WError::Invalid(e.to_string()))?;
         if n != u64::from(n_selected) {
             return Err(WError::Invalid(
@@ -330,15 +346,14 @@ mod tests {
             ..st
         };
         assert!(bad(check(&WardensSelectionVerifier, &s, &out)), "rolls");
+        // min_selected is the callers' check (hub, freeze, SDK), so the hub reports
+        // BelowMinSelected rather than a refused proof.
         let high = params(3);
         let s = SelectionStatement {
             params: &high,
             ..st
         };
-        assert!(
-            bad(check(&WardensSelectionVerifier, &s, &out)),
-            "min_selected"
-        );
+        check(&WardensSelectionVerifier, &s, &out).expect("min_selected is not the proof's");
         let mut other = c.params.clone();
         other.election_id[0] ^= 1;
         let s = SelectionStatement {
@@ -379,6 +394,13 @@ mod tests {
             ..w
         };
         assert!(refused(pv.prove(&st, &w2)), "an opening off its handle");
+        let mut seqs = c.seqs.clone();
+        seqs[2] = seqs[1];
+        let w2 = SelectionWitness { seqs: &seqs, ..w };
+        assert!(
+            refused(pv.prove(&st, &w2)),
+            "a sequence number of two voters"
+        );
         let mut seqs = c.seqs.clone();
         seqs[3] = seqs[0];
         let w2 = SelectionWitness { seqs: &seqs, ..w };
