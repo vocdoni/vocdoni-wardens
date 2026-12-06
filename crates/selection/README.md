@@ -233,11 +233,13 @@ by under a tenth (not re-measured).
   `β` is refused (`ring_hides`).
 - Hedged randomness, as `complaint`: the PCS seeds, ring pairs and every salt are BLAKE3 of fresh OS
   bytes and a mix of the hub's secrets (keys, seed, openings) and the statement, so a broken OS RNG
-  alone does not repeat them.
+  alone does not repeat them across statements or witnesses. Freshness between two proofs of the
+  same statement and witness rests on the OS RNG: if it repeats, so do those two proofs, which then
+  are identical (linkable as the same run, revealing nothing more).
 - What a proof shows besides the statement: the chunk count and per-chunk sizes (derived from `N`
   and the lists), `D_x` and `C_x` (salted with 256 bits), and `n_selected`. Per-chunk sums and counts
   stay inside the `C_x`; which voter ids land in which chunk's sorted slice is committed, not shown.
-  Two proofs of one statement differ in every chunk (`two_proofs_differ`).
+  With a working OS RNG, two proofs of one statement differ in every chunk (`two_proofs_differ`).
 
 ## Measurements
 
@@ -290,7 +292,7 @@ What the numbers say:
 
 ## Tests
 
-`cargo test --release -p selection -- --test-threads=2` (51 tests, about 50 s at P16):
+`cargo test --release -p selection -- --test-threads=2` (68 tests, about 75 s at P16):
 - Native reference: Python `hashlib.shake_256` vectors for handles, tags and pad blocks
   (`scripts/kat.py`), one permutation per format, the selection rule (revotes, a dummy, an excluded
   last entry, `ord` deciding over `k`), the public checks.
