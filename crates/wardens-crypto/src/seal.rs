@@ -1,41 +1,16 @@
 //! At-rest sealing of hub secrets (openings, dummy secrets, flag keys) under a per-election key:
-//! encrypt-then-MAC with BLAKE3, a keyed XOF as the keystream and a keyed hash as the tag, both
-//! keys derived from the election key. A local storage format, not a protocol object.
+//! XChaCha20-Poly1305 (RustCrypto `chacha20poly1305`) with a random 192-bit nonce per seal and
+//! the row the secret belongs to as associated data. A local storage format, not a protocol
+//! object.
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand_core::CryptoRng;
-use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
 
 pub const SEAL_NONCE_LEN: usize = 24;
-pub const SEAL_TAG_LEN: usize = 32;
-
-fn keys(key: &[u8; 32]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
-    (
-        Zeroizing::new(blake3::derive_key("vocdoni-wardens v1 at-rest-stream", key)),
-        Zeroizing::new(blake3::derive_key("vocdoni-wardens v1 at-rest-mac", key)),
-    )
-}
-
-fn xor_stream(enc: &[u8; 32], nonce: &[u8], data: &mut [u8]) {
-    let mut reader = blake3::Hasher::new_keyed(enc).update(nonce).finalize_xof();
-    let mut block = Zeroizing::new([0u8; 64]);
-    for chunk in data.chunks_mut(64) {
-        reader.fill(block.as_mut());
-        for (d, k) in chunk.iter_mut().zip(block.iter()) {
-            *d ^= k;
-        }
-    }
-}
-
-fn tag(mac: &[u8; 32], aad: &[u8], nonce: &[u8], ct: &[u8]) -> [u8; SEAL_TAG_LEN] {
-    let mut h = blake3::Hasher::new_keyed(mac);
-    h.update(&(aad.len() as u64).to_le_bytes())
-        .update(aad)
-        .update(nonce)
-        .update(ct);
-    *h.finalize().as_bytes()
-}
+pub const SEAL_TAG_LEN: usize = 16;
 
 /// `nonce || ciphertext || tag`; `aad` (the row it belongs to) is authenticated, not stored.
 pub fn seal<R: CryptoRng + ?Sized>(
@@ -44,38 +19,42 @@ pub fn seal<R: CryptoRng + ?Sized>(
     plaintext: &[u8],
     rng: &mut R,
 ) -> Vec<u8> {
-    let (enc, mac) = keys(key);
     let mut nonce = [0u8; SEAL_NONCE_LEN];
     rng.fill_bytes(&mut nonce);
-    let mut ct = plaintext.to_vec();
-    xor_stream(&enc, &nonce, &mut ct);
-    let t = tag(&mac, aad, &nonce, &ct);
-    let mut out = Vec::with_capacity(SEAL_NONCE_LEN + ct.len() + SEAL_TAG_LEN);
+    let cipher = XChaCha20Poly1305::new(&(*key).into());
+    // Encryption fails only past the cipher's length limit (256 GiB), far above any row.
+    let ct = cipher
+        .encrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(SEAL_NONCE_LEN + ct.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
-    out.extend_from_slice(&t);
     out
 }
 
-/// Inverse of [`seal`]; a wrong key, `aad` or any changed byte is refused (constant-time tag).
+/// Inverse of [`seal`]; a wrong key, `aad` or any changed byte is refused.
 pub fn unseal(
     key: &[u8; 32],
     aad: &[u8],
     sealed: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let n = sealed
-        .len()
-        .checked_sub(SEAL_NONCE_LEN + SEAL_TAG_LEN)
+    let (nonce, ct) = sealed
+        .split_first_chunk::<SEAL_NONCE_LEN>()
         .ok_or(CryptoError::Sealed)?;
-    let (nonce, rest) = sealed.split_at(SEAL_NONCE_LEN);
-    let (ct, t) = rest.split_at(n);
-    let (enc, mac) = keys(key);
-    if !bool::from(tag(&mac, aad, nonce, ct).ct_eq(t)) {
+    if ct.len() < SEAL_TAG_LEN {
         return Err(CryptoError::Sealed);
     }
-    let mut pt = Zeroizing::new(ct.to_vec());
-    xor_stream(&enc, nonce, &mut pt);
-    Ok(pt)
+    let cipher = XChaCha20Poly1305::new(&(*key).into());
+    cipher
+        .decrypt(&XNonce::from(*nonce), Payload { msg: ct, aad })
+        .map(Zeroizing::new)
+        .map_err(|_| CryptoError::Sealed)
 }
 
 #[cfg(test)]
@@ -102,6 +81,8 @@ mod tests {
             assert!(unseal(&key, b"row 1", &t).is_err(), "byte {i}");
         }
         assert!(unseal(&key, b"row 1", &s[..10]).is_err());
-        assert_ne!(seal(&key, b"row 1", &msg, &mut rng), s, "fresh nonce");
+        assert!(unseal(&key, b"row 1", &s[..SEAL_NONCE_LEN + 15]).is_err());
+        let t = seal(&key, b"row 1", &msg, &mut rng);
+        assert_ne!(t[..SEAL_NONCE_LEN], s[..SEAL_NONCE_LEN], "fresh nonce");
     }
 }
