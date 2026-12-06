@@ -7,7 +7,7 @@ pub mod chunk;
 pub mod native;
 
 pub use chunk::{TALLY_PROOF_VERSION, TallyParams, TallyProver, TallyVerifier};
-pub use native::{LogEntry, TallyPublic, TallySecrets};
+pub use native::{LogEntry, TallyPublic, TallySecrets, ZeroEntry};
 
 #[cfg(test)]
 mod tests;

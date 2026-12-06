@@ -53,7 +53,7 @@ pastes its vectors.
 
 **Inputs.** Both sides take `eid`, `L`, `i`, the freeze digest, `hf_i`, the whole ballot log (per entry
 `ctx`, `e`, `h`, `f~`), the exclusion set `X` (strictly increasing positions), the valid zero entries
-(`ctx`, `e`, `h`) in the freeze's order, and `S_i`. The prover adds `Kf_i`, one `K` per counted entry
+in the freeze's order (`ZeroEntry`: the dealer `d`, the package nonce and `ctx`, `e`, `h`), and `S_i`. The prover adds `Kf_i`, one `K` per counted entry
 (log order) and one per zero entry. Excluded entries are not read at all: they may not even open.
 
 **Chunks.** The counted entries (the log minus `X`) are packed greedily: a chunk takes entries while its
@@ -61,7 +61,7 @@ entries plus the pad blocks they open fit `CHUNK_BUDGET = 682 − 3 = 679` permu
 are `C_k`, the tag and `C_{k+1}`, so a chunk fills T_keccak's `2^14` rows as in v1. A chunk holds at
 most 603 entries (`FULL_CHUNK_ENTRIES`): consecutive positions from a block boundary give 603 entries
 and 76 blocks, from inside a block 602 and 77; one entry per block gives 339. All zero entries form
-one last chunk (RM3; at least one, at most the budget). `m` = log chunks + 1,
+one last chunk (RM3; at most the budget). `m` = log chunks + 1,
 derived by the verifier, at most `MAX_CHUNKS = 4096` (any log of `2^20` entries), and
 `T = SHAKE256("vocdoni-wardens tally-context v2" || eid || i || freeze digest || m u32 LE)[0..32]`.
 Boundary commitments `C_k` are v1's (kind 5) under this `T`.
@@ -125,13 +125,15 @@ Soundness notes:
 use tally_poc::v2::{TallyParams, TallyProver, TallyPublic, TallySecrets, TallyVerifier};
 let public = TallyPublic { warden, freeze, hf, log: &log, excluded: &x, zeros: &zeros, sum: &s };
 let secrets = TallySecrets { kf: &kf, keys: &counted_keys, zero_keys: &zero_keys };
-let proof = TallyProver::new(TallyParams::new(eid, lanes)).prove(&public, &secrets)?;
-TallyVerifier::new(TallyParams::new(eid, lanes)).verify(&public, &proof)?; // never panics
+let proof = TallyProver::new(TallyParams::new(eid, lanes, theta)).prove(&public, &secrets)?;
+TallyVerifier::new(TallyParams::new(eid, lanes, theta)).verify(&public, &proof)?; // never panics
 ```
 
 The blob is `TALLY_PROOF_VERSION || postcard([(C_{k+1} unless last, chunk proof)])` with
 `v2::TALLY_PROOF_VERSION` `0x5B` (P8) or `0x5C` (P16), never v1's `0x53`/`0x54`. The verifier checks
-`L`, the index, `X`, canonical counted `e`, `f~`, zero `e` and `S`, the zero entries, then derives
+`L`, the index, `X`, canonical counted `e`, `f~`, zero `e` and `S`, the zero entries (at least `θ`,
+one per dealer, each `ctx` its dealer's: `ballot_ctx(eid, t_d, nonce)` with the zero crate's
+`t_d = SHAKE256(76 02 0C 00 || eid || d)[0..32]`; RC1), then derives
 the counted list, the chunks, `m` (at most `MAX_CHUNKS`) and `T`, and refuses any other chunk count,
 a middle chunk without `C_{k+1}` or a last chunk with one, as v1 does.
 
@@ -389,7 +391,8 @@ profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 68 tests):
   some wardens prove and verify.
 - Protocol: an excluded entry counted, a zero entry omitted, `f~`, `e` or a zero `e` changed after
   proving, chunk counts not derived, chunks spliced from another freeze digest or reordered; strict
-  wire, mutated proofs never panic, input checks; ZK (masked terminals, two proofs differ).
+  wire, mutated proofs never panic, input checks; `θ − 1` zero entries, a dealer twice, a `ctx`
+  not its dealer's and dealer 0 refused by both sides; ZK (masked terminals, two proofs differ).
 - Security: every full chunk shape (dense, sparse, first, zero) for `L = 1..6` keeps
   `100 + log2(4096)` bits with its terms summed under `TALLY_V2_PROFILE` and not under v1's; a tally
   of `MAX_CHUNKS` chunks keeps 100 bits; the verifier refuses more chunks.

@@ -6,6 +6,7 @@ use core::ops::Range;
 
 use ballot::keccak_ref::shake256;
 use p3_field::{PrimeCharacteristicRing, PrimeField64};
+use wardens_crypto::ballot_ctx;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::Val;
@@ -14,9 +15,11 @@ use crate::native::{
     padded_state, share, stream_input, tally_input,
 };
 
-/// Header kinds of the flag pads (`76 02 0A i`) and of the flag-key tag (`76 02 0B i`).
+/// Header kinds of the flag pads (`76 02 0A i`), the flag-key tag (`76 02 0B i`) and the zero
+/// crate's dealer handle (`76 02 0C 00`).
 pub const KIND_PAD: u8 = 0x0A;
 pub const KIND_FLAG_TAG: u8 = 0x0B;
+pub const KIND_DEALER: u8 = 0x0C;
 /// Pads per pad block: 16-byte chunks of the first 128 squeeze bytes.
 pub const PADS_PER_BLOCK: u32 = 8;
 /// `76 02 0A i || Kf || j as u64 LE`.
@@ -31,6 +34,34 @@ pub struct LogEntry {
     pub ballot: BallotPublic,
     /// The masked flag `f~_{k,i} = F_k(i) + pad_i(k)`, canonical.
     pub flag: u64,
+}
+
+/// A valid zero package as warden `i` tallies it: its dealer `d`, the package nonce and the
+/// warden's `(ctx, e, h)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeroEntry {
+    pub dealer: u8,
+    pub nonce: [u8; 32],
+    pub ballot: BallotPublic,
+}
+
+impl ZeroEntry {
+    /// Whether `ctx` is dealer `d`'s, `ballot_ctx(eid, t_d, nonce)`, as the zero package's.
+    pub fn is_dealers(&self, eid: &[u8; 32]) -> bool {
+        let t = dealer_handle(eid, self.dealer);
+        self.dealer != 0 && self.ballot.ctx == ballot_ctx(eid, &t, &self.nonce)
+    }
+}
+
+/// `t_d = SHAKE256(76 02 0C 00 || eid || d)[0..32]`, the zero crate's dealer handle.
+pub fn dealer_handle(eid: &[u8; 32], dealer: u8) -> [u8; 32] {
+    let mut m = [0u8; 37];
+    m[..4].copy_from_slice(&header(KIND_DEALER, 0));
+    m[4..36].copy_from_slice(eid);
+    m[36] = dealer;
+    let mut t = [0u8; 32];
+    shake256(&m, &mut t);
+    t
 }
 
 /// One row item of a chunk.
@@ -121,6 +152,10 @@ pub enum RelationError {
     Encoding,
     #[error("the exclusion list is not strictly increasing positions of the log")]
     Excluded,
+    #[error(
+        "fewer than theta zero entries, a dealer twice or 0, or a ctx that is not its dealer's"
+    )]
+    Dealers,
     #[error("item {0}: h does not match the key")]
     H(usize),
     #[error("Kf does not match the flag-key tag hf")]
@@ -216,7 +251,7 @@ pub struct TallyPublic<'a> {
     /// The exclusion set `X`, strictly increasing positions.
     pub excluded: &'a [u32],
     /// The valid zero entries in the freeze's order.
-    pub zeros: &'a [BallotPublic],
+    pub zeros: &'a [ZeroEntry],
     pub sum: &'a [u64],
 }
 
@@ -229,6 +264,18 @@ pub struct TallySecrets<'a> {
 }
 
 impl TallyPublic<'_> {
+    /// At least `theta` zero entries, one per dealer, each with its dealer's `ctx` (spec RC1: one
+    /// honest dealer among them makes the masks uniform).
+    pub fn check_dealers(&self, eid: &[u8; 32], theta: usize) -> Result<(), RelationError> {
+        let mut dealers: Vec<u8> = self.zeros.iter().map(|z| z.dealer).collect();
+        dealers.sort_unstable();
+        let ok = theta >= 1
+            && self.zeros.len() >= theta
+            && dealers.windows(2).all(|w| w[0] < w[1])
+            && self.zeros.iter().all(|z| z.is_dealers(eid));
+        ok.then_some(()).ok_or(RelationError::Dealers)
+    }
+
     /// The counted entries `(k, entry)` in log order: the log minus `X`.
     pub fn counted(&self) -> Result<Vec<(u32, &LogEntry)>, RelationError> {
         if u32::try_from(self.log.len()).is_err() {
@@ -264,7 +311,7 @@ impl TallyPublic<'_> {
         let flags_ok = counted
             .iter()
             .all(|(_, e)| e.flag < P && canonical(&e.ballot.e, lanes));
-        if !flags_ok || !self.zeros.iter().all(|z| canonical(&z.e, lanes)) {
+        if !flags_ok || !self.zeros.iter().all(|z| canonical(&z.ballot.e, lanes)) {
             return Err(RelationError::Encoding);
         }
         let positions: Vec<u32> = counted.iter().map(|&(k, _)| k).collect();
@@ -280,7 +327,12 @@ impl TallyPublic<'_> {
                     .collect()
             })
             .collect();
-        chunks.push(self.zeros.iter().cloned().map(Item::Zero).collect());
+        chunks.push(
+            self.zeros
+                .iter()
+                .map(|z| Item::Zero(z.ballot.clone()))
+                .collect(),
+        );
         Ok(chunks)
     }
 }
@@ -605,6 +657,11 @@ mod tests {
              "502dfeaed6ecfec7285c5152068cd1c09a3a5f50cc95751972e3abfef4d6edca", [9306834496888011120, 17487931000093378927]),
         ];
         pub(super) const TALLY_SUM: [u64; 2] = [54983, 47033];
+        pub(super) const DEALER_HANDLES: [(&str, u8, &str); 3] = [
+            ("26999eae7379ae1899259847f603d2cbcf130f065aa9eb9ba95f9d70b869b3da", 1, "11f60da9a813f727d5296be287a4bed768d25c2e2d75fa3acde322b2ba4af902"),
+            ("47f04560c7c2e04e83cd6bcc51149b3fd3d37baf576ba02b025271d2fddf2473", 7, "2e748b6d3d70c2e57ff46041801da66913f3c001e600cc7c1173c5458de3a2a1"),
+            ("cdf22777ab80cb9f8552f91a108882bef297da29ec8ecf6862e7d7b2ae3d099d", 16, "3acc454a76d21a10af4bd7705cd45713e3538bea1493750da509267f97600a7c"),
+        ];
     }
 
     #[test]
@@ -621,6 +678,10 @@ mod tests {
                 }
             }
         }
+        // crates/zero/scripts/kat.py, the zero crate's handle vectors.
+        for (eid, d, t) in DEALER_HANDLES {
+            assert_eq!(dealer_handle(&hex32(eid), d), hex32(t), "dealer {d}");
+        }
         let (eid, i, freeze, m, t) = CONTEXT;
         assert_eq!(context_t(&hex32(eid), i, &hex32(freeze), m), hex32(t));
 
@@ -636,11 +697,17 @@ mod tests {
                 flag: *flag,
             })
             .collect();
-        let zeros: Vec<BallotPublic> = (TALLY_ZEROS.iter())
-            .map(|(_, ctx, h, e)| BallotPublic {
-                ctx: hex32(ctx),
-                e: e.to_vec(),
-                h: hex32(h),
+        // `tally_sum` does not check the dealers (`TallyParams` does), so any dealer serves here.
+        let zeros: Vec<ZeroEntry> = (1u8..)
+            .zip(TALLY_ZEROS.iter())
+            .map(|(dealer, (_, ctx, h, e))| ZeroEntry {
+                dealer,
+                nonce: [0; 32],
+                ballot: BallotPublic {
+                    ctx: hex32(ctx),
+                    e: e.to_vec(),
+                    h: hex32(h),
+                },
             })
             .collect();
         let keys: Vec<[u8; 32]> = (TALLY_LOG.iter().enumerate())

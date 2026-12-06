@@ -35,8 +35,9 @@ struct Fixture {
     log: Vec<LogEntry>,
     all_keys: Vec<[u8; 32]>,
     excluded: Vec<u32>,
-    zeros: Vec<BallotPublic>,
+    zeros: Vec<ZeroEntry>,
     zero_keys: Vec<[u8; 32]>,
+    theta: usize,
     kf: [u8; 32],
     hf: [u8; 32],
     keys: Vec<[u8; 32]>,
@@ -67,10 +68,10 @@ impl Fixture {
         }
         let mut zeros = Vec::new();
         let mut zero_keys = Vec::new();
-        for _ in 0..z {
-            let (key, ctx): ([u8; 32], [u8; 32]) = (rng.random(), rng.random());
+        for d in 1..=z as u8 {
+            let (key, nonce): ([u8; 32], [u8; 32]) = (rng.random(), rng.random());
             let shares: Vec<u64> = (0..lanes).map(|_| rng.next_u64() % P).collect();
-            zeros.push(make_ballot(warden, key, ctx, &shares).public);
+            zeros.push(zero_entry(warden, d, nonce, key, &shares));
             zero_keys.push(key);
         }
         let mut fx = Self {
@@ -82,6 +83,7 @@ impl Fixture {
             excluded: excluded.to_vec(),
             zeros,
             zero_keys,
+            theta: 1,
             kf,
             hf: flag_tag(warden, &kf),
             keys: vec![],
@@ -127,7 +129,7 @@ impl Fixture {
     }
 
     fn params(&self) -> TallyParams {
-        TallyParams::with_capacity(EID, self.lanes, self.cap)
+        TallyParams::with_capacity(EID, self.lanes, self.theta, self.cap)
     }
 
     fn m(&self) -> usize {
@@ -158,6 +160,17 @@ impl Fixture {
 
     fn blob(&self, proof: &[u8]) -> Vec<crate::chunk::BlobChunk> {
         crate::chunk::decode_blob_as(TALLY_PROOF_VERSION, proof, self.m()).unwrap()
+    }
+}
+
+/// Dealer `d`'s zero entry as warden `warden` tallies it: `ctx` is the dealer's, `shares` its
+/// warden's shares under `key`.
+fn zero_entry(warden: u8, d: u8, nonce: [u8; 32], key: [u8; 32], shares: &[u64]) -> ZeroEntry {
+    let ctx = wardens_crypto::ballot_ctx(&EID, &dealer_handle(&EID, d), &nonce);
+    ZeroEntry {
+        dealer: d,
+        nonce,
+        ballot: make_ballot(warden, key, ctx, shares).public,
     }
 }
 
@@ -376,8 +389,9 @@ fn honest_tallies_verify_their_sum_only() {
             ..fx.public()
         };
         assert!(stark_err(v.verify(&freeze, &proof)), "freeze digest");
-        let eid = TallyVerifier::new(TallyParams::with_capacity([2; 32], fx.lanes, fx.cap));
-        assert!(stark_err(eid.verify(&fx.public(), &proof)), "eid");
+        // Another eid: the zero entries' ctx are no longer their dealers'.
+        let eid = TallyVerifier::new(TallyParams::with_capacity([2; 32], fx.lanes, 1, fx.cap));
+        assert!(eid.verify(&fx.public(), &proof).is_err(), "eid");
         let warden = TallyPublic {
             warden: fx.warden + 1,
             ..fx.public()
@@ -437,7 +451,7 @@ fn sums_reconstruct_the_selected_tally() {
             .map(|_| (0..lanes).map(|_| rand_poly(&mut rng, 0, 2 * d)).collect())
             .collect();
         let ctxs: Vec<[u8; 32]> = (0..n).map(|_| rng.random()).collect();
-        let zctxs: Vec<[u8; 32]> = (0..theta).map(|_| rng.random()).collect();
+        let nonces: Vec<[u8; 32]> = (0..theta).map(|_| rng.random()).collect();
 
         let mut fixtures = Vec::new();
         for i in 1..=nu {
@@ -456,10 +470,10 @@ fn sums_reconstruct_the_selected_tally() {
             }
             let mut zeros = Vec::new();
             let mut zero_keys = Vec::new();
-            for (zp, ctx) in zero_polys.iter().zip(&zctxs) {
+            for (d, (zp, nonce)) in (1u8..).zip(zero_polys.iter().zip(&nonces)) {
                 let key: [u8; 32] = rng.random();
                 let z: Vec<u64> = zp.iter().map(|c| poly(c, i)).collect();
-                zeros.push(make_ballot(i, key, *ctx, &z).public);
+                zeros.push(zero_entry(i, d, *nonce, key, &z));
                 zero_keys.push(key);
             }
             let mut fx = Fixture {
@@ -471,6 +485,7 @@ fn sums_reconstruct_the_selected_tally() {
                 excluded: excluded.to_vec(),
                 zeros,
                 zero_keys,
+                theta: usize::from(theta),
                 kf,
                 hf: flag_tag(i, &kf),
                 keys: vec![],
@@ -575,7 +590,7 @@ fn inputs_are_checked() {
     );
     rel(
         v.verify(&TallyPublic { zeros: &[], ..p }, &proof),
-        RelationError::Shape,
+        RelationError::Dealers,
     );
     for x in [&[5u32, 3][..], &[5, 5], &[12]] {
         rel(
@@ -601,17 +616,19 @@ fn inputs_are_checked() {
     log[5].ballot.e[0] = P;
     v.verify(&TallyPublic { log: &log, ..p }, &proof).unwrap();
     let mut zeros = fx.zeros.clone();
-    zeros[1].e[1] = P;
+    zeros[1].ballot.e[1] = P;
     rel(
         v.verify(&TallyPublic { zeros: &zeros, ..p }, &proof),
         RelationError::Encoding,
     );
-    let many = vec![fx.zeros[0].clone(); CAP + 1];
+    let many: Vec<ZeroEntry> = (1..=CAP as u8 + 1)
+        .map(|d| zero_entry(WARDEN, d, [d; 32], [d; 32], &[1, 2]))
+        .collect();
     rel(
         v.verify(&TallyPublic { zeros: &many, ..p }, &proof),
         RelationError::Shape,
     );
-    let lanes7 = TallyVerifier::new(TallyParams::with_capacity(EID, 7, CAP));
+    let lanes7 = TallyVerifier::new(TallyParams::with_capacity(EID, 7, 1, CAP));
     rel(lanes7.verify(&p, &proof), RelationError::Shape);
     // The prover refuses a wrong Kf, a missing key or a false sum before any STARK work.
     let pv = TallyProver::new(fx.params());
@@ -650,6 +667,41 @@ fn inputs_are_checked() {
         r,
         Err(TallyError::RelationV2(RelationError::Reveal))
     ));
+}
+
+/// A tally needs `θ` zero entries of distinct dealers, each with its dealer's `ctx`: `θ − 1`, a
+/// dealer twice, another nonce or dealer 0 are refused by the prover and the verifier.
+#[test]
+fn zero_dealers_are_checked() {
+    let fx = Fixture::new(48, WARDEN, 2, 5, &[1], 3).with_cap(8);
+    let theta = |t: usize| Fixture {
+        theta: t,
+        ..fx.clone()
+    };
+    let proof = theta(3).prove();
+    theta(3).verify(&proof).unwrap();
+    let dealers = |r: Result<(), TallyError>| {
+        matches!(r, Err(TallyError::RelationV2(RelationError::Dealers)))
+    };
+    let prover = |f: &Fixture| {
+        TallyProver::new(f.params())
+            .prove(&f.public(), &f.secrets())
+            .map(drop)
+    };
+    let mut cases = vec![("theta - 1 dealers", theta(4))];
+    let mut twice = theta(3);
+    twice.zeros[2] = zero_entry(WARDEN, 1, [9; 32], [9; 32], &[1, 2]);
+    cases.push(("a dealer twice", twice));
+    let mut nonce = theta(3);
+    nonce.zeros[1].nonce[0] ^= 1;
+    cases.push(("another nonce", nonce));
+    let mut zero = theta(1);
+    zero.zeros[0] = zero_entry(WARDEN, 0, [9; 32], [9; 32], &[1, 2]);
+    cases.push(("dealer 0", zero));
+    for (what, f) in cases {
+        assert!(dealers(f.verify(&proof)), "{what}: verifier");
+        assert!(dealers(prover(&f)), "{what}: prover");
+    }
 }
 
 #[test]
@@ -775,12 +827,9 @@ fn chunk_count_is_capped() {
         e: vec![0, 0],
         h: [2; 32],
     };
-    let entry = LogEntry {
-        ballot: b.clone(),
-        flag: 0,
-    };
-    let zeros = [b];
-    let v = TallyVerifier::new(TallyParams::with_capacity(EID, 2, 2));
+    let entry = LogEntry { ballot: b, flag: 0 };
+    let zeros = [zero_entry(WARDEN, 1, [1; 32], [1; 32], &[0, 0])];
+    let v = TallyVerifier::new(TallyParams::with_capacity(EID, 2, 1, 2));
     // At budget 2 each log chunk holds one entry and its pad block.
     for (n, refused) in [(MAX_CHUNKS - 1, false), (MAX_CHUNKS, true)] {
         let log = vec![entry.clone(); n];
@@ -847,7 +896,7 @@ fn neg_public_entry_changed_after_proving() {
     let mut e = fx.clone();
     e.log[8].ballot.e[1] = (e.log[8].ballot.e[1] + 1) % P;
     let mut z = fx.clone();
-    z.zeros[0].e[0] = (z.zeros[0].e[0] + 1) % P;
+    z.zeros[0].ballot.e[0] = (z.zeros[0].ballot.e[0] + 1) % P;
     for (what, v) in [("flag", flag), ("e", e), ("zero e", z)] {
         assert!(stark_err(v.verify(&proof)), "{what}");
     }
