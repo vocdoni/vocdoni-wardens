@@ -269,13 +269,19 @@ impl Drop for Assignment {
     fn drop(&mut self) {
         self.vids.zeroize();
         self.rhos.zeroize();
+        self.dummy.zeroize();
+        self.bit.zeroize();
         self.coefs.zeroize();
+        self.mult.zeroize();
         self.tag_keys.zeroize();
         self.pad_keys.zeroize();
         self.d_salts.zeroize();
         self.c_salts.zeroize();
         for r in &mut self.sorted {
             r.vid.zeroize();
+            r.ord.zeroize();
+            r.dummy.zeroize();
+            r.bit.zeroize();
         }
     }
 }
@@ -473,7 +479,38 @@ pub(crate) struct Prover<'a> {
 }
 
 /// One chunk's statement, its full-width traces (ring columns zero) and `C_{x+1}`.
-pub(crate) type BuiltChunk = (Statement, Vec<RowMajorMatrix<Val>>, Option<[u8; 32]>);
+pub(crate) type BuiltChunk = (Statement, Traces, Option<[u8; 32]>);
+
+/// A chunk's traces, zero-filled when dropped, on error paths too.
+pub(crate) struct Traces(pub Vec<RowMajorMatrix<Val>>);
+
+impl core::ops::Deref for Traces {
+    type Target = Vec<RowMajorMatrix<Val>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Traces {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Traces {
+    fn drop(&mut self) {
+        for t in &mut self.0 {
+            t.values.fill(Val::ZERO);
+        }
+    }
+}
+
+impl Drop for Prover<'_> {
+    fn drop(&mut self) {
+        self.commits.zeroize();
+        self.cnt.zeroize();
+    }
+}
 
 impl<'a> Prover<'a> {
     /// Round 1: every chunk's commit blocks, `D_x`, and the challenges from all of them.
@@ -548,7 +585,7 @@ impl<'a> Prover<'a> {
         {
             self.cnt += d;
         }
-        let c_out_input = (!last).then(|| {
+        let mut c_out_input = (!last).then(|| {
             let first = a.first_row(x + 1, &rs[x + 1]);
             chain_input(&t, x + 1, self.acc, self.cnt, first, &a.c_salts[x])
         });
@@ -583,10 +620,14 @@ impl<'a> Prover<'a> {
                         let h = Zeroizing::new(handle_input(&a.eid, &a.vids[k], &a.rhos[k]));
                         padded_state(&h[..])
                     }
-                    Row::Tag(i) => padded_state(&tag_input(i, &a.tag_keys[usize::from(i) - 1])),
+                    Row::Tag(i) => {
+                        let m = Zeroizing::new(tag_input(i, &a.tag_keys[usize::from(i) - 1]));
+                        padded_state(&m[..])
+                    }
                     Row::Pad(i, j) => {
                         let key = &a.pad_keys[usize::from(i) - 1];
-                        padded_state(&pad_input(i, key, j + a.pad_shift))
+                        let m = Zeroizing::new(pad_input(i, key, j + a.pad_shift));
+                        padded_state(&m[..])
                     }
                     Row::Commit(b) => self.commits[x][b],
                     Row::ChainOut => c_out_input.expect("not last"),
@@ -604,14 +645,16 @@ impl<'a> Prover<'a> {
         let (sort, _, bytes) = fill_sort(st.sort(), rows, look, &a.pos[r.e0..r.e1], RING_MAIN);
         let (census, _) = fill_census(st.census(), &a.mult[r.c0..r.c1], fix, RING_MAIN);
         let mut perm_inputs: Vec<[u64; 25]> = hv.inputs.iter().flatten().copied().collect();
-        let mut traces = vec![
+        let mut traces = Traces(vec![
             fill_hash(hash, &hv, RING_MAIN),
             sort,
             census,
             fill_range(&bytes, RING_MAIN),
             fill_keccak(&perm_inputs, st.heights[4]),
-        ];
+        ]);
         perm_inputs.zeroize();
+        c_out_input.zeroize();
+        drop(hv);
         if let Some(edit) = &a.edit {
             edit(x, &st, &mut traces);
         }
@@ -638,9 +681,7 @@ pub(crate) fn prove_assignment(
             &[mix, &(x as u64).to_le_bytes(), &d],
         ));
         let proof = st.prove(&pd, &mut traces, &chunk_mix);
-        for tr in &mut traces {
-            tr.values.fill(Val::ZERO);
-        }
+        drop(traces);
         chunks.push(BlobChunk {
             d,
             c_out,

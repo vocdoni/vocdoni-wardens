@@ -12,6 +12,7 @@ use p3_air::{AirBuilder, WindowAccess};
 use p3_field::{BasedVectorSpace, Field, PrimeCharacteristicRing, PrimeField64};
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
+use zeroize::Zeroize;
 
 use crate::Val;
 use crate::groups;
@@ -591,6 +592,15 @@ pub struct HashValues {
     pub coefs: Vec<Vec<u64>>,
     pub tsort: Challenge,
     pub tcen: Challenge,
+}
+
+impl Drop for HashValues {
+    fn drop(&mut self) {
+        self.inputs.zeroize();
+        self.dummy.zeroize();
+        self.bit.zeroize();
+        self.coefs.zeroize();
+    }
 }
 
 /// Full-width T_hash trace (`ring` zero columns after its own). The running sums follow the
