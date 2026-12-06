@@ -198,13 +198,18 @@ flowchart LR
   and returns `BallotEnvelope::verified(package, (voter_id, rho), proof)`. Nothing keeps `rho`
   (ruling RM7). Two envelopes of one voter share no field outside the opening, which only the hub
   sees; the voter id is in no package or proof byte (tested).
+- **Dummies.** The organizer hands the hub each dummy's `sk_v` and CSP credential in
+  `CreateElection.dummies` (checked first with `node::dummy::check_dummy`). After the key ceremony,
+  before `Ready`, the hub proves one ballot of every dummy identity with
+  `node::dummy::StarkDummyProver`; an identity without an admissible ballot fails the election
+  (`DummiesUnprovable`), so no epoch can be held later by a dummy that cannot vote.
 - **Admission.** The hub checks the proof and that the opening gives `t` and names a census or
   dummy id, keeps the opening sealed and never serves it. Every `epoch_secs` it ends an epoch: a
-  uniformly random number of dummy ballots in `dummies_min..=dummies_max`, each a real ballot STARK
-  proved by `node::dummy::StarkDummyProver` from a dummy's `sk_v` and CSP credential (handed to the
-  hub by the organizer in `CreateElection.dummies`, checked first with `node::dummy::check_dummy`), then the epoch's submissions and re-admitted
-  packages in a random order, answered together at the boundary. Nothing at admission depends on a
-  voter's other packages.
+  uniformly random number of dummy ballots in `dummies_min..=dummies_max`, each a real ballot STARK,
+  then the epoch's submissions and re-admitted packages in a random order, answered together at the
+  boundary. A full epoch logs a fixed total, `max_epoch_intake + dummies_max` ballots and dummies
+  (the submissions fill what the drawn dummies leave), so a flooder sees no dummy count. Nothing at
+  admission depends on a voter's other packages.
 - **Zero packages.** At the key ceremony each warden deals, through `zero::wardens::WardensZeroProver`,
   a package v4 under its dealer handle that shares 0 in every lane with a polynomial of degree at
   most 2(θ − 1), with a zero proof, and signs it on the wardens side. The hub, every warden and the
@@ -266,10 +271,10 @@ The voter pays one ballot proof per ballot (1.0 to 1.6 s native, 2.2 to 3.6 s in
 - `n_selected` is public: it counts the voters whose last ballot counts. A coercer who knows how
   many distinct voters took part can tell from it whether some revote happened, not whose.
 - Dummy ballots. The hub proves each dummy's least valid ballot (`ballot::mode::filler_ballot`, a
-  bounded complete search); a policy whose mode has none is refused at registration, and the
-  organizer checks each dummy's credential and weight with `node::dummy::check_dummy` before
-  `CreateElection` (the hub has no hook to refuse a dummy there; one that fails would hold every
-  epoch that draws it).
+  bounded complete search). A policy whose mode has none is refused at registration; a dummy whose
+  credential or weight admits none fails the election before `Ready` (`DummiesUnprovable`), and
+  the organizer can check each one beforehand with `node::dummy::check_dummy`. The policy must be
+  installed at the hub before `CreateElection`.
 - Data rules for a hub run as a service. Keep no per-member participation views or logs; the
   organizer sees `n_selected` and the tally only. Never serve, log or back up the openings, the
   intake numbers or `<data_dir>/secrets`, and keep backups of `hub.db` away from the key files; the
@@ -372,14 +377,13 @@ verified election with 4 s epochs, one or two dummies each, a revote and a bad c
 | `crates/e2e` | The end-to-end tests ([Tests](#tests)) and the election benchmark (`examples/election_bench.rs`). |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 
-The vocdoni-wardens crates come in as git dependencies of
-[vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens). For now a temporary
-`[patch."https://github.com/vocdoni/vocdoni-wardens"]` block in the root `Cargo.toml` points all
-six at a local snapshot of its `feat/hidden-revotes` branch (`42844cf`: package v4 handles and
-openings, epochs and dummies with `dummies_max > dummies_min` and the entry capacity rule, flag
-keys, zero packages with their dealers, the selection the hub verifies itself, the freeze with the
-selection and zero set, tally v2 traits, `verify_ballot_included`, the keystore), until that branch
-is merged and the git revs can point at it; a checkout elsewhere needs the block's paths changed.
+The vocdoni-wardens crates come in as git dependencies pinned to
+[vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens) commit `4ff70ed` on `main` (hidden
+revotes: package v4 handles and openings, epochs with a fixed full-epoch total and dummies proven
+before `Ready`, flag keys, zero packages with their dealers, the selection the hub verifies
+itself, the freeze with the selection and zero set, tally v2 traits, `verify_ballot_included`, the
+keystore). To work on both repos at once, point the six entries in the root `Cargo.toml` at a
+local checkout with `path = "../vocdoni-wardens/crates/…"`.
 
 The proof has six tables. Each one does one job and passes values to the others over LogUp
 buses with tagged tuples:
@@ -513,9 +517,10 @@ seven warden nodes in one process, every real proof system, P16, one thread per 
 `parallel` feature), 8 fields (2 lanes), 200 weighted voters, 40 revotes (20 %), ν = 7, θ = 3, 25
 ballots per epoch and 1 to 3 dummy ballots per epoch, in a `MemoryMax=22G` scope on the machine
 above (shared, load about 5). The tally proofs run one at a time, so each warden's figure is its
-own; in a deployment the wardens prove in parallel on their own machines. Measured against the
-wardens snapshot `b4c2216`, not re-run on `42844cf` (which leaves the timed proofs unchanged and
-adds the hub's own check of the selection proof). 261 entries were logged
+own; in a deployment the wardens prove in parallel on their own machines. Measured against an
+earlier wardens snapshot (`b4c2216`) with 64 dummy identities, not re-run at `4ff70ed`, which
+leaves the timed proofs unchanged and adds the hub's own check of the selection proof and one
+dummy proof per dummy identity before `Ready` (about 1 s each). 261 entries were logged
 (240 ballots, 21 dummies) in 11 epochs (10 submissions and the close).
 
 | Step | Count | Mean | Max | Notes |
@@ -541,8 +546,7 @@ linear in the chunks up to the 2^16-entry cap (`crates/selection/README.md`); a 
 ## Running it
 
 You need Rust 1.99.1 (from `rust-toolchain.toml`, with the `wasm32-unknown-unknown` target),
-and Node 22 for the WASM harness. The wardens crates come from the local snapshot the root
-`Cargo.toml` patch block names (see [Architecture](#architecture)).
+and Node 22 for the WASM harness. The wardens crates are fetched from GitHub at the pinned rev.
 
 ```sh
 cargo test --release --workspace -- --test-threads=2   # every test; release is required for proving tests
@@ -579,8 +583,8 @@ The epochs, the dummies and `min_selected` are election params (`RevoteParams`),
 organizer with the rest, not binary flags: the organizer sets them in
 `wardens_sdk::RevoteSpec` (or `ElectionParams::revotes`) and hands each dummy's `sk_v` and CSP
 credential to the hub in `CreateElection.dummies`; the hub proves dummy ballots with the
-election's registered policy, so an election whose policy is not installed holds its epochs
-(nothing offered) until it is.
+election's registered policy, so an election whose policy is not installed at the hub when the
+key ceremony ends fails before `Ready` (`DummiesUnprovable`).
 
 Build them on their own, so no test-only feature of the wardens crates is unified in, with the
 same FRI profile as the voters' prover and every verifier:
@@ -696,5 +700,4 @@ must fit in `epoch_secs`.
   the tally. A warden that lowers its progress slowly can keep the freeze waiting until
   `ready_deadline`.
 - Hidden revotes. The selection cap (2^16 entries) stands until the cross-chunk selection protocol
-  is audited; the acceptance test runs on one machine and does not model network observers; the
-  wardens snapshot is a local path until its branch is merged.
+  is audited; the acceptance test runs on one machine and does not model network observers.
