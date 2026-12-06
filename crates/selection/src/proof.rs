@@ -254,8 +254,16 @@ pub(crate) struct Assignment {
     pub fake_first: Option<(usize, SortRow)>,
     /// `(boundary y, δ)`: `C_y` carries the running sum plus `δ`.
     pub acc_shift: Option<(usize, Challenge)>,
+    /// `(boundary y, δ)`: `C_y` carries the running count plus `δ`.
+    pub cnt_shift: Option<(usize, u64)>,
+    /// Edits chunk `x`'s full-width traces after the honest fill.
+    pub edit: Option<TraceEdit>,
     pub n_selected: u64,
 }
+
+/// A test's edit of chunk `x`'s traces, in instance order.
+pub(crate) type TraceEdit =
+    Arc<dyn Fn(usize, &Statement, &mut [RowMajorMatrix<Val>]) + Send + Sync>;
 
 impl Drop for Assignment {
     fn drop(&mut self) {
@@ -326,6 +334,8 @@ impl Assignment {
             census_fix: None,
             fake_first: None,
             acc_shift: None,
+            cnt_shift: None,
+            edit: None,
             n_selected: s.n_selected,
         }
     }
@@ -533,6 +543,11 @@ impl<'a> Prover<'a> {
         {
             self.acc += d;
         }
+        if let Some((y, d)) = a.cnt_shift
+            && y == x + 1
+        {
+            self.cnt += d;
+        }
         let c_out_input = (!last).then(|| {
             let first = a.first_row(x + 1, &rs[x + 1]);
             chain_input(&t, x + 1, self.acc, self.cnt, first, &a.c_salts[x])
@@ -589,7 +604,7 @@ impl<'a> Prover<'a> {
         let (sort, _, bytes) = fill_sort(st.sort(), rows, look, &a.pos[r.e0..r.e1], RING_MAIN);
         let (census, _) = fill_census(st.census(), &a.mult[r.c0..r.c1], fix, RING_MAIN);
         let mut perm_inputs: Vec<[u64; 25]> = hv.inputs.iter().flatten().copied().collect();
-        let traces = vec![
+        let mut traces = vec![
             fill_hash(hash, &hv, RING_MAIN),
             sort,
             census,
@@ -597,6 +612,9 @@ impl<'a> Prover<'a> {
             fill_keccak(&perm_inputs, st.heights[4]),
         ];
         perm_inputs.zeroize();
+        if let Some(edit) = &a.edit {
+            edit(x, &st, &mut traces);
+        }
         Ok((st, traces, c_out))
     }
 }

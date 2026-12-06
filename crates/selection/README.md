@@ -127,7 +127,9 @@ next row.
 
 `word(x, at) = x[at] + 2^16·x[at+1]`; `limbs(x, at, n) = Σ_t x[at+t]·2^{16t}`. All T_hash input and
 output limbs are 16-bit because T_keccak decomposes them into bits and the bus forces equality;
-committed data limbs inherit that through `sel_data`. Every group has a kill switch (`groups.rs`).
+committed data limbs inherit that through `sel_data`. Every group has a kill switch (`groups.rs`);
+`H-PERM-INV`, `H-CEN-INV`, `S-PERM-INV` and `C-CEN-INV` turn off an inverse check alone, leaving
+the inverse counted in its running sum.
 
 | ID | Constraint |
 |---|---|
@@ -306,6 +308,16 @@ What the numbers say:
   an entry bit that differs from its sorted row's (`H-PERM`, `S-PERM`); committed data that differ
   from the data used (`H-DATA`, `H-COMMIT`, `S-DATA`, `C-DATA`); a broken commit chain (`H-CHAIN`);
   a forged boundary row (`H-BND`, `S-BND`). A duplicated tuple is rejected.
+- Negative tests that edit trace cells after the honest fill (`Assignment::edit`), each with a kill
+  test: an entry's two inverses moved against each other (`H-PERM-INV`, `H-CEN-INV`), an unused
+  table row's inverse (`C-CEN-INV`), two sorted inverses moved against each other (`S-PERM-INV`);
+  the unenrolled id's message cancelled by a jump in T_hash's, T_sort's or T_census's sum (`H-SUM`,
+  `S-SUM`, `C-SUM`), by a T_sort total T_sort does not send (`H-TOT`, `S-TOT`, `C-TOT`) or by a
+  chunk that does not open `C_1`'s sum (`H-SUM`); `C_1` carrying the count plus one (`H-COUT`), a
+  chunk not opening `C_1`'s count and a count skipping an entry (`H-CNT`); an entry with
+  `dummy = 2, b = 0` against its committed limb 2 (`H-BOOL`, with `H-COUT` off, since the
+  permutation would catch it too). A capacity output limb no other constraint reads is caught by
+  the keccak bus (`H-RECV`; T_keccak always sends, so no kill test).
 - The prover refuses a wrong opening, a wrong key, a wrong seed and an unenrolled voter natively.
 
 ## Running it

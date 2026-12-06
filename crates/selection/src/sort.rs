@@ -26,6 +26,8 @@ pub const S_ORD: &str = "S-ORD";
 pub const S_RANGE: &str = "S-RANGE";
 pub const S_B: &str = "S-B";
 pub const S_PERM: &str = "S-PERM";
+/// `S-PERM`'s inverse check alone; off, the inverses still count in `s`.
+pub const S_PERM_INV: &str = "S-PERM-INV";
 pub const S_SUM: &str = "S-SUM";
 pub const S_TOT: &str = "S-TOT";
 pub const S_BND: &str = "S-BND";
@@ -192,7 +194,7 @@ impl SortAir {
             b.when(act.clone()).assert_eq(e(local[BIT]), keep);
         }
         let words: Vec<AB::Expr> = (0..8).map(|j| x(&local, j)).collect();
-        if groups::on(S_PERM) {
+        if groups::on(S_PERM) && groups::on(S_PERM_INV) {
             let fields = perm_exprs::<AB>(&words, x(&local, 8), e(local[DUMMY]), e(local[BIT]));
             let inv = [e(local[IP]), e(local[IP + 1])];
             logup::assert_inverse(b, act.clone(), inv, &pv, &fields);

@@ -36,6 +36,9 @@ pub const H_DATA: &str = "H-DATA";
 pub const H_COMMIT: &str = "H-COMMIT";
 pub const H_PERM: &str = "H-PERM";
 pub const H_CEN: &str = "H-CEN";
+/// The inverse checks of `H-PERM` and `H-CEN` alone; off, the inverses still count in `s`.
+pub const H_PERM_INV: &str = "H-PERM-INV";
+pub const H_CEN_INV: &str = "H-CEN-INV";
 pub const H_SUM: &str = "H-SUM";
 pub const H_CNT: &str = "H-CNT";
 pub const H_TOT: &str = "H-TOT";
@@ -462,12 +465,12 @@ impl HashAir {
             }
         }
         let vid: Vec<AB::Expr> = (0..8).map(|w| limbs(&local, IN + VID + 2 * w, 2)).collect();
-        if groups::on(H_PERM) {
+        if groups::on(H_PERM) && groups::on(H_PERM_INV) {
             let fields = perm_exprs::<AB>(&vid, p(ORD), e(local[DUMMY]), e(local[BIT]));
             let inv = [e(local[IPERM]), e(local[IPERM + 1])];
             logup::assert_inverse(b, ent.clone(), inv, &pv, &fields);
         }
-        if groups::on(H_CEN) {
+        if groups::on(H_CEN) && groups::on(H_CEN_INV) {
             let fields = census_exprs::<AB>(&vid, e(local[DUMMY]));
             let inv = [e(local[ICEN]), e(local[ICEN + 1])];
             logup::assert_inverse(b, ent.clone(), inv, &pv, &fields);

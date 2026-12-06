@@ -20,6 +20,8 @@ use crate::plan::{ChunkPublic, SORT_LIMBS};
 pub const C_DATA: &str = "C-DATA";
 pub const C_PAD: &str = "C-PAD";
 pub const C_CEN: &str = "C-CEN";
+/// `C-CEN`'s inverse check alone; off, the inverses still count in `s`.
+pub const C_CEN_INV: &str = "C-CEN-INV";
 pub const C_SUM: &str = "C-SUM";
 pub const C_TOT: &str = "C-TOT";
 pub const R_LOOK: &str = "R-LOOK";
@@ -27,8 +29,8 @@ pub const R_LOOK: &str = "R-LOOK";
 // Main columns: `m` as two 16-bit limbs, the inverse, the running sum.
 const ML: usize = 0;
 const MH: usize = 1;
-const IP: usize = 2;
-const SUM: usize = 4;
+pub const IP: usize = 2;
+pub const SUM: usize = 4;
 pub const CENSUS_WIDTH: usize = 6;
 
 // Preprocessed columns.
@@ -103,7 +105,7 @@ impl CensusAir {
         if groups::on(C_PAD) {
             b.when(AB::Expr::ONE - p(ACT)).assert_zero(m(&local));
         }
-        if groups::on(C_CEN) {
+        if groups::on(C_CEN) && groups::on(C_CEN_INV) {
             let ids: Vec<AB::Expr> = (0..8).map(|j| p(W + j)).collect();
             let fields = census_exprs::<AB>(&ids, p(FLAG));
             let inv = [e(local[IP]), e(local[IP + 1])];

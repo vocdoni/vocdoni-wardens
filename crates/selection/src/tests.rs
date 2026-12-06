@@ -4,22 +4,25 @@
 //! prover and panic first.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use circuit::blind::{BLIND_RING, unmasked_terminal_with};
+use circuit::config::Challenge;
 use circuit::stark::StarkError;
-use p3_field::PrimeCharacteristicRing;
+use p3_field::{BasedVectorSpace, PrimeCharacteristicRing};
+use p3_matrix::dense::RowMajorMatrix;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 use crate::Val;
-use crate::census::{C_CEN, C_DATA, C_PAD};
+use crate::census::{C_CEN, C_CEN_INV, C_DATA, C_PAD, C_SUM, C_TOT};
 use crate::groups::with_disabled;
 use crate::hash::*;
-use crate::logup::{Challenges, census_fields};
+use crate::logup::{Challenges, census_fields, coords, perm_fields};
 use crate::native::*;
 use crate::plan::{CENSUS_CAP, Caps, ranges};
 use crate::proof::*;
-use crate::sort::{S_B, S_BND, S_DATA, S_ORD, S_PERM, S_RANGE};
+use crate::sort::{S_B, S_BND, S_DATA, S_ORD, S_PERM, S_PERM_INV, S_RANGE, S_SUM, S_TOT};
 
 /// Small chunks, so multi-chunk statements prove in about a second.
 const CAPS: Caps = Caps {
@@ -1131,4 +1134,320 @@ fn neg_and_kill_boundary_row_forged() {
         LOOKUP,
         &[H_BND, S_BND],
     );
+}
+
+// --- inverses, running sums, counts and boundaries: one trace cell edited after the fill ---
+
+/// `a` with `f` editing chunk `at`'s traces (T_hash, T_sort, T_census, T_range, T_keccak).
+fn with_edit(
+    mut a: Assignment,
+    at: usize,
+    f: impl Fn(&Statement, &mut [RowMajorMatrix<Val>]) + Send + Sync + 'static,
+) -> Assignment {
+    a.edit = Some(Arc::new(move |x, st, t| {
+        if x == at {
+            f(st, t)
+        }
+    }));
+    a
+}
+
+fn cell(t: &mut RowMajorMatrix<Val>, r: usize, c: usize) -> &mut Val {
+    let w = t.width;
+    &mut t.values[r * w + c]
+}
+
+fn height(t: &RowMajorMatrix<Val>) -> usize {
+    t.values.len() / t.width
+}
+
+/// The extension element at columns `c, c + 1` of row `r`.
+fn ext(t: &RowMajorMatrix<Val>, r: usize, c: usize) -> Challenge {
+    Challenge::from_basis_coefficients_fn(|q| t.values[r * t.width + c + q])
+}
+
+/// Adds `v` to the extension element at columns `c, c + 1` of every row in `rows`.
+fn add_ext(
+    t: &mut RowMajorMatrix<Val>,
+    rows: impl IntoIterator<Item = usize>,
+    c: usize,
+    v: Challenge,
+) {
+    let [v0, v1] = coords(v);
+    for r in rows {
+        *cell(t, r, c) += v0;
+        *cell(t, r, c + 1) += v1;
+    }
+}
+
+/// T_hash row of the chunk's entry `v`.
+fn entry_row(st: &Statement, v: usize) -> usize {
+    (st.hash().rows().iter())
+        .position(|r| *r == Some(Row::Handle(v)))
+        .expect("an entry row")
+}
+
+/// `revotes(seed)` with entry 5 by an unenrolled id, and the inverse `v` of its census message,
+/// which no table row receives: the sums close only if something cancels `+v`.
+fn unenrolled(seed: u64) -> (SelectionPublic, Assignment, Challenge) {
+    let f = revotes(seed);
+    let (mut vids, dummy) = ids_of(&f);
+    vids[5] = [0xAB; 32];
+    let (p, a) = forged(&f, &vids, &dummy, |_, _| {});
+    let ch = Challenges::derive(&Prover::new(&p, CAPS, &a).t);
+    let v = ch
+        .inverse(&census_fields(&words(&vids[5]), Val::ZERO))
+        .unwrap();
+    (p, a, v)
+}
+
+/// Entry 1's perm inverse raised by one and its census inverse lowered by one: the row adds the
+/// same to `s`, so only the inverse checks see it.
+#[test]
+fn neg_and_kill_entry_inverse_forged() {
+    neg_and_kill(
+        || {
+            let f = revotes(46);
+            let a = with_edit(honest(&f), 0, |st, t| {
+                let r = entry_row(st, 1);
+                add_ext(&mut t[0], [r], IPERM, Challenge::ONE);
+                add_ext(&mut t[0], [r], ICEN, -Challenge::ONE);
+            });
+            (f.p, a)
+        },
+        OOD,
+        &[H_PERM_INV, H_CEN_INV],
+    );
+}
+
+/// An unused dummy's T_census inverse forged: with `m = 0` the sum holds, only `C-CEN` reads it.
+#[test]
+fn neg_and_kill_table_inverse_forged() {
+    neg_and_kill(
+        || {
+            let f = fixture(47, &[0, 1, 0, 5, 2, 1, 3, 0, 4, 2, 6, 1], 5, 3, &[4]);
+            let a = honest(&f);
+            let r = a.mult.iter().position(|&m| m == 0).expect("an unused row");
+            let a = with_edit(a, 0, move |_, t| {
+                add_ext(&mut t[2], [r], crate::census::IP, Challenge::ONE)
+            });
+            (f.p, a)
+        },
+        OOD,
+        &[C_CEN_INV],
+    );
+}
+
+/// T_sort's inverse raised by one on row 1 and lowered by one on row 4, the sum between
+/// following: the total holds.
+#[test]
+fn neg_and_kill_sorted_inverse_forged() {
+    neg_and_kill(
+        || {
+            let f = revotes(48);
+            let a = with_edit(honest(&f), 0, |_, t| {
+                add_ext(&mut t[1], [1], crate::sort::IP, Challenge::ONE);
+                add_ext(&mut t[1], [4], crate::sort::IP, -Challenge::ONE);
+                add_ext(&mut t[1], 1..4, crate::sort::SUM, -Challenge::ONE);
+            });
+            (f.p, a)
+        },
+        OOD,
+        &[S_PERM_INV],
+    );
+}
+
+/// The unenrolled id's message cancelled by a jump of `−v` in the last chunk's T_hash sum.
+#[test]
+fn neg_and_kill_hash_sum_jump() {
+    neg_and_kill(
+        || {
+            let (p, a, v) = unenrolled(49);
+            let a = with_edit(a, 1, move |_, t| {
+                let h = height(&t[0]);
+                add_ext(&mut t[0], 2..h, SUM, -v);
+            });
+            (p, a)
+        },
+        OOD,
+        &[H_SUM],
+    );
+}
+
+/// The same with the jump in T_sort's sum, its total received as such.
+#[test]
+fn neg_and_kill_sort_sum_jump() {
+    neg_and_kill(
+        || {
+            let (p, a, v) = unenrolled(50);
+            let a = with_edit(a, 1, move |_, t| {
+                let (h, hs) = (height(&t[0]), height(&t[1]));
+                add_ext(&mut t[1], 1..hs, crate::sort::SUM, -v);
+                add_ext(&mut t[0], [h - 1], TSORT, -v);
+            });
+            (p, a)
+        },
+        OOD,
+        &[S_SUM],
+    );
+}
+
+/// The same with the jump in T_census's sum (no table rows in this chunk).
+#[test]
+fn neg_and_kill_census_sum_jump() {
+    neg_and_kill(
+        || {
+            let (p, a, v) = unenrolled(51);
+            let a = with_edit(a, 1, move |_, t| {
+                let (h, hc) = (height(&t[0]), height(&t[2]));
+                add_ext(&mut t[2], 1..hc, crate::census::SUM, -v);
+                add_ext(&mut t[0], [h - 1], TCEN, -v);
+            });
+            (p, a)
+        },
+        OOD,
+        &[C_SUM],
+    );
+}
+
+/// T_hash receives a T_sort total other than the one T_sort sends.
+#[test]
+fn neg_and_kill_total_mismatch() {
+    neg_and_kill(
+        || {
+            let (p, a, v) = unenrolled(52);
+            let a = with_edit(a, 1, move |_, t| {
+                let h = height(&t[0]);
+                add_ext(&mut t[0], [h - 1], TSORT, -v);
+            });
+            (p, a)
+        },
+        LOOKUP,
+        &[H_TOT, S_TOT, C_TOT],
+    );
+}
+
+/// `C_1` carries the running count plus one, and `n_selected` follows.
+#[test]
+fn neg_and_kill_boundary_count_shifted() {
+    neg_and_kill(
+        || {
+            let f = revotes(53);
+            let mut a = honest(&f);
+            a.cnt_shift = Some((1, 1));
+            a.n_selected += 1;
+            (f.p, a)
+        },
+        OOD,
+        &[H_COUT],
+    );
+}
+
+/// Chunk 1 starts its sum from `C_1`'s minus `v` instead of opening it.
+#[test]
+fn neg_and_kill_boundary_sum_not_opened() {
+    neg_and_kill(
+        || {
+            let (p, a, v) = unenrolled(54);
+            let a = with_edit(a, 1, move |_, t| {
+                let h = height(&t[0]);
+                add_ext(&mut t[0], 0..h, SUM, -v);
+            });
+            (p, a)
+        },
+        OOD,
+        &[H_SUM],
+    );
+}
+
+/// Chunk 1 starts its count from `C_1`'s plus one, and `n_selected` follows.
+#[test]
+fn neg_and_kill_boundary_count_not_opened() {
+    neg_and_kill(
+        || {
+            let f = revotes(55);
+            let mut a = honest(&f);
+            a.n_selected += 1;
+            let a = with_edit(a, 1, |_, t| {
+                for r in 0..height(&t[0]) {
+                    *cell(&mut t[0], r, CNT) += Val::ONE;
+                }
+            });
+            (f.p, a)
+        },
+        OOD,
+        &[H_CNT],
+    );
+}
+
+/// The count skips a selected entry of chunk 1, and `n_selected` follows.
+#[test]
+fn neg_and_kill_count_skips_an_entry() {
+    neg_and_kill(
+        || {
+            let f = revotes(56);
+            let mut a = honest(&f);
+            let excl = f.p.excluded_bits();
+            let k = (8..12)
+                .find(|&k| a.bit[k] && !excl[k])
+                .expect("a counted entry");
+            a.n_selected -= 1;
+            let a = with_edit(a, 1, move |st, t| {
+                for r in entry_row(st, k - 8)..height(&t[0]) {
+                    *cell(&mut t[0], r, CNT) -= Val::ONE;
+                }
+            });
+            (f.p, a)
+        },
+        OOD,
+        &[H_CNT],
+    );
+}
+
+/// A selected entry of chunk 0 (committed limb 2) carries `dummy = 2, b = 0` in T_hash: it counts
+/// 0 and its flags share 0. Its fractions then differ from the sorted row's, which `H-COUT` would
+/// catch at chunk 0's end; with `H-COUT` off, only `H-BOOL` rejects the decomposition.
+#[test]
+fn neg_and_kill_bits_not_boolean() {
+    let make = || {
+        let f = revotes(57);
+        let a = honest(&f);
+        let excl = f.p.excluded_bits();
+        let k = (0..8)
+            .find(|&k| a.bit[k] && !excl[k])
+            .expect("a counted entry");
+        let mut p = f.p.clone();
+        let mut b = a.bit.clone();
+        b[k] = false;
+        p.flags = masked_flags(p.nu(), p.theta(), &f.w.flag_keys, &f.w.coef_seed, &b);
+        let (vid, ord) = (words(&a.vids[k]), p.ords[k]);
+        let a = with_edit(a, 0, move |st, t| {
+            let (ch, r, h) = (&st.chunk.ch, entry_row(st, k), height(&t[0]));
+            let two = Val::from_u64(2);
+            let ip = ch.inverse(&perm_fields(&vid, ord, two, Val::ZERO)).unwrap();
+            let ic = ch.inverse(&census_fields(&vid, two)).unwrap();
+            let (old_ip, old_ic) = (ext(&t[0], r, IPERM), ext(&t[0], r, ICEN));
+            add_ext(&mut t[0], [r], IPERM, ip - old_ip);
+            add_ext(&mut t[0], [r], ICEN, ic - old_ic);
+            add_ext(&mut t[0], r..h, SUM, ip + ic - old_ip - old_ic);
+            *cell(&mut t[0], r, DUMMY) = two;
+            *cell(&mut t[0], r, BIT) = Val::ZERO;
+            for rr in r..h {
+                *cell(&mut t[0], rr, CNT) -= Val::ONE;
+            }
+        });
+        (p, a)
+    };
+    with_disabled(&[H_COUT], || neg_and_kill(make, OOD, &[H_BOOL]));
+}
+
+/// A capacity output limb of a handle row raised by one: only the keccak bus reads it. T_keccak
+/// always sends, so no kill test can show the cheat verifying.
+#[test]
+fn neg_hash_not_received() {
+    let f = revotes(58);
+    let a = with_edit(honest(&f), 0, |st, t| {
+        *cell(&mut t[0], entry_row(st, 2), OUT + 4 * 20) += Val::ONE;
+    });
+    assert_rejected(|| run(&f.p, &a, &f.p), LOOKUP);
 }
