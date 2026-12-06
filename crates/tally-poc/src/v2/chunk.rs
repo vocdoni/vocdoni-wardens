@@ -31,8 +31,9 @@ pub const CHUNK_PERMS: usize = (1 << CHUNK_LOG_HEIGHT) / NUM_ROUNDS;
 pub const CHUNK_BUDGET: usize = CHUNK_PERMS - 3;
 /// Entries of a full chunk of consecutive positions: 603 entries and 76 pad blocks.
 pub const FULL_CHUNK_ENTRIES: usize = 603;
-/// `0x5B` for P8, `0x5C` for P16: never a v1 tally (`0x53`, `0x54`), ballot or complaint version.
-pub const TALLY_PROOF_VERSION: u8 = 0x58 | LOG_BLOWUP as u8;
+/// `0x5D` for P8, `0x5E` for P16: never a v1 tally (`0x53`, `0x54`), ballot or complaint version,
+/// nor the retired `0x5B`/`0x5C` profile.
+pub const TALLY_PROOF_VERSION: u8 = 0x5A | LOG_BLOWUP as u8;
 /// The most chunks a tally may have: any log of `2^20` entries, whatever its exclusions (at
 /// least 339 entries a chunk), plus the zero chunk. The verifier refuses more.
 pub const MAX_CHUNKS: usize = 1 << 12;

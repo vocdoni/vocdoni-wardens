@@ -323,8 +323,12 @@ fn wire_is_strict() {
         0x54,
         0x5B,
         0x5C,
+        0x5D,
+        0x5E,
         0x63,
         0x64,
+        0x85,
+        0x86,
     ] {
         let mut other = proof.clone();
         other[0] = v;

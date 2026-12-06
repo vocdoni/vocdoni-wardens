@@ -528,10 +528,17 @@ fn sums_reconstruct_the_selected_tally() {
 fn wire_is_strict() {
     let fx = base(3);
     let proof = fx.prove();
+    let want = if cfg!(feature = "fri-p8") { 0x5D } else { 0x5E };
+    assert_eq!(proof[0], want);
     let mut other = proof.clone();
+    // v1, the retired v2 profile, a ballot and a selection proof.
     for v in [
         crate::chunk::TALLY_PROOF_VERSION,
+        0x5B,
+        0x5C,
         circuit::wire::PROOF_VERSION,
+        0x85,
+        0x86,
     ] {
         other[0] = v;
         assert!(matches!(fx.verify(&other), Err(TallyError::Wire(_))));

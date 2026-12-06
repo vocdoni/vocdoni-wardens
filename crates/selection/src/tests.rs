@@ -338,10 +338,10 @@ fn prover_checks_the_relation() {
 fn wire_is_strict() {
     let f = revotes(11);
     let proof = prove_with_caps(&f.p, &f.w, CAPS).unwrap();
-    let want = if cfg!(feature = "fri-p8") { 0x83 } else { 0x84 };
+    let want = if cfg!(feature = "fri-p8") { 0x85 } else { 0x86 };
     assert_eq!(proof[0], want);
-    // Another profile, the zero proof's and the tally's version bytes.
-    for v in [want ^ 0x07, want - 0x10, 0x54] {
+    // Another profile, the retired statement's, the zero proof's and the tallies' version bytes.
+    for v in [want ^ 0x03, 0x83, 0x84, 0x73, 0x74, 0x54, 0x5D, 0x5E] {
         let mut other = proof.clone();
         other[0] = v;
         assert!(matches!(

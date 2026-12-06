@@ -403,7 +403,17 @@ fn wire_is_strict() {
     let (p, proof) = proved();
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
-    for version in [circuit::wire::PROOF_VERSION, 0x54, 0x53] {
+    for version in [
+        circuit::wire::PROOF_VERSION,
+        0x54,
+        0x53,
+        0x5D,
+        0x5E,
+        0x73,
+        0x74,
+        0x85,
+        0x86,
+    ] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(

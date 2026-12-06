@@ -130,7 +130,8 @@ TallyVerifier::new(TallyParams::new(eid, lanes, theta)).verify(&public, &proof)?
 ```
 
 The blob is `TALLY_PROOF_VERSION || postcard([(C_{k+1} unless last, chunk proof)])` with
-`v2::TALLY_PROOF_VERSION` `0x5B` (P8) or `0x5C` (P16), never v1's `0x53`/`0x54`. The blob and every
+`v2::TALLY_PROOF_VERSION` `0x5D` (P8) or `0x5E` (P16), never v1's `0x53`/`0x54` or the retired
+`0x5B`/`0x5C`. The blob and every
 chunk proof must be their decoded values' own encoding (postcard accepts overlong varints; v1 too).
 The verifier checks
 `L`, the index, `X`, canonical counted `e`, `f~`, zero `e` and `S`, the zero entries (at least `θ`,

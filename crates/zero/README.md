@@ -91,7 +91,8 @@ verify_zero(&params, d, &package, &proof)?;                // anyone; never pani
 ```
 
 The proof is `ZERO_PROOF_VERSION || postcard(BatchProof)`: `0x73` (P8) or `0x74` (P16), never a ballot
-(`0x04`, `0x14`), tally (`0x53`, `0x54`, `0x5B`, `0x5C`) or complaint (`0x63`, `0x64`) version. The size
+(`0x04`, `0x14`), tally (`0x53`, `0x54`, `0x5D`, `0x5E`), complaint (`0x63`, `0x64`) or selection
+(`0x85`, `0x86`) version. The size
 cap (2 MiB) applies before decoding; trailing bytes, other versions and bytes that are not the
 decoded proof's own encoding (postcard accepts overlong varints) are refused.
 

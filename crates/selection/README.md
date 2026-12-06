@@ -109,7 +109,7 @@ between chunks in salted boundary commitments
 with chunk `x + 1`'s first.
 
 **Wire.** `SELECTION_PROOF_VERSION || postcard({ n_selected, [(D_x, C_{x+1} unless last, chunk
-proof)] })`, version `0x84` (P16) or `0x83` (P8). The verifier checks the public input, caps the
+proof)] })`, version `0x86` (P16) or `0x85` (P8) (`0x83`/`0x84` are retired). The verifier checks the public input, caps the
 blob at `m·(3 MiB + 96) + 32` bytes before decoding, requires the blob and every chunk proof to
 re-encode to exactly their bytes (postcard decodes overlong varints, so this makes one byte string
 per proof), refuses another chunk count or a boundary on the wrong chunk, derives `T`, and verifies
