@@ -52,6 +52,39 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
     Ok(proof)
 }
 
+/// A postcard flavor that compares what it is fed with `expected` and finalizes to whether the two
+/// match exactly. postcard decodes overlong varints, so `serialize_with_flavor(&decoded,
+/// Exact::new(bytes)) == Ok(true)` is what makes one value have one accepted byte string.
+pub struct Exact<'a>(&'a [u8]);
+
+impl<'a> Exact<'a> {
+    pub fn new(expected: &'a [u8]) -> Self {
+        Self(expected)
+    }
+}
+
+impl postcard::ser_flavors::Flavor for Exact<'_> {
+    type Output = bool;
+
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+        match self.0.strip_prefix(data) {
+            Some(rest) => {
+                self.0 = rest;
+                Ok(())
+            }
+            None => Err(postcard::Error::SerializeBufferFull),
+        }
+    }
+
+    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+        self.try_extend(&[data])
+    }
+
+    fn finalize(self) -> postcard::Result<bool> {
+        Ok(self.0.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -64,6 +97,21 @@ mod tests {
     use crate::config::{ProverConfig, PublicConfig};
     use crate::stark::{prove, setup, verify};
     use crate::toy::{Batch, Table, push_cube_pair};
+
+    #[test]
+    fn exact_flavor_matches_one_encoding() {
+        let enc = |v: &(u64, Vec<u8>), b: &[u8]| postcard::serialize_with_flavor(v, Exact::new(b));
+        let v = (3u64, vec![7u8, 8]);
+        let bytes = postcard::to_allocvec(&v).unwrap();
+        assert_eq!(bytes, [3, 2, 7, 8]);
+        assert_eq!(enc(&v, &bytes), Ok(true));
+        // The overlong varint postcard still decodes to the same value.
+        let long = [0x83, 0x00, 2, 7, 8];
+        assert_eq!(postcard::from_bytes::<(u64, Vec<u8>)>(&long).unwrap(), v);
+        assert_ne!(enc(&v, &long), Ok(true));
+        assert_ne!(enc(&v, &bytes[..3]), Ok(true));
+        assert_eq!(enc(&v, &[3, 2, 7, 8, 0]), Ok(false));
+    }
 
     struct Fixture {
         airs: Vec<Table>,
