@@ -305,10 +305,7 @@ mod tests {
         assert_eq!(pv[PV_EID], u64::from(pkg.election_id[0]));
         // The identity field is the handle of voter 1's secret and the witness's rho.
         let t = witness.handle.handle(&pkg.election_id);
-        assert_eq!(
-            (t, witness.handle.voter_id()),
-            (pkg.handle, f.voter_id(1))
-        );
+        assert_eq!((t, witness.handle.voter_id()), (pkg.handle, f.voter_id(1)));
         assert_eq!(pv[PV_HANDLE + 31], u64::from(t[31]));
         assert_eq!(pv[PV_NONCE], u64::from(pkg.nonce[0]));
         assert_eq!(pv[PV_E + 3], pkg.e[3].value());
