@@ -112,11 +112,14 @@ impl TallyParams {
     }
 }
 
-/// Warden `i`'s prover: one proof blob for its whole counted set.
+/// Warden `i`'s prover: one proof blob for its whole counted set. Relation v1 is test-only: no
+/// chunk cap and the ballot's profile, so no composed bound holds for a whole tally (README).
+#[deprecated(note = "relation v1 is test-only; use tally_poc::v2")]
 pub struct TallyProver {
     params: TallyParams,
 }
 
+#[allow(deprecated)]
 impl TallyProver {
     pub fn new(params: TallyParams) -> Self {
         Self { params }
@@ -168,11 +171,13 @@ impl TallyProver {
     }
 }
 
-/// Anyone's verifier of warden proofs.
+/// Anyone's verifier of warden proofs. Test-only, as `TallyProver`.
+#[deprecated(note = "relation v1 is test-only; use tally_poc::v2")]
 pub struct TallyVerifier {
     params: TallyParams,
 }
 
+#[allow(deprecated)]
 impl TallyVerifier {
     pub fn new(params: TallyParams) -> Self {
         Self { params }

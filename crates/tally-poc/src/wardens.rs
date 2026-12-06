@@ -1,6 +1,9 @@
 //! The wardens tally-proof traits (`wardens_protocol::tally_proof`) over this crate's proof.
 //! `eid` and the lane count `L = num_fields` come from the signed params; the hub and the SDK
 //! rebuild the entries and the counted-set digest from their own log before calling `verify`.
+// Relation v1 until the integration task moves this adapter to v2 and drops this allow; v1
+// must not back verified elections after that.
+#![allow(deprecated)]
 
 use wardens_crypto::{Digest, Fp, SharedKey};
 use wardens_protocol::params::ElectionParams;

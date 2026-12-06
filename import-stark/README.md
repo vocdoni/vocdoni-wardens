@@ -167,7 +167,8 @@ policy is registered with that flag, so it is part of the circuit's params diges
   over the counted set: each voter's last package, minus the packages those Ready messages list.
   A warden publishes its partial sum only with the tally proof of
   `crates/tally-poc`, which shows, with the keys `K_v` private, that the sum is
-  `Σ_v (e_v − mask_v)` over exactly those packages. `tally_poc::wardens` plugs that proof into
+  `Σ_v (e_v − mask_v)` over exactly those packages. `tally_poc::wardens` plugs that proof
+  (relation v1, deprecated and test-only until the adapter moves to `tally_poc::v2`) into
   the wardens `TallyProver` and `TallyVerifier` traits (`eid` and `L = num_fields` from the
   params). The hub drops a partial whose proof fails, and the tally comes from the others.
 - The voter runs `wardens_sdk::verify_ballot_counted` with its receipt (the package digest), the
@@ -355,7 +356,7 @@ Five runs in `crates/e2e/tests/verified.rs` use the real ballot, complaint and t
 | `crates/ballot` | No Plonky3. Ballot modes and their native check, policy and its digest, packing and the tally decoder, public-value layout, witness encoding, and the native references: `shake_ref` (the per-warden SHAKE256 stream permutation that gives `h_i` and the masks), `handle` (`voter_id_from_secret` and the handle `t`), `keccak_ref`, `mldsa_ref` (ML-DSA-65 verification that records the witness), `rq_ref` and `cspvk` (the constants derived from the CSP key). |
 | `crates/circuit` | The tables, the statement, the prover and verifier (`ElectionCircuit`), the proof wire format, the hub's `StarkValidator` and the voter's `build_ballot`. `STATEMENT.md` documents the AIR. |
 | `crates/wasm` | The wasm-bindgen entry `prove(policy, package, witness, credential)`, its timed variant, and the timing harness (`run.mjs`, examples `fixture`, `native`, `verify`). |
-| `crates/tally-poc` | The warden tally proof: one chunk proves that warden `i`'s shares of `n` counted ballots move a committed subtotal forward, chained into one proof per warden; `tally_poc::wardens` implements the wardens `TallyProver` and `TallyVerifier` with it. `README.md` has the statement and the numbers. |
+| `crates/tally-poc` | The warden tally proof: one chunk proves that warden `i`'s shares of `n` counted ballots move a committed subtotal forward, chained into one proof per warden; `tally_poc::wardens` implements the wardens `TallyProver` and `TallyVerifier` with it (relation v1, deprecated and test-only until the adapter moves to `tally_poc::v2`). `README.md` has the statement and the numbers. |
 | `crates/complaint` | Proven complaints: a zero-knowledge proof that warden `i`'s ML-KEM-768 decapsulation of a package's ciphertext does not reproduce its `h_i`, revealing nothing else, with the native ML-KEM reference and its ml-kem 0.3.4 differentials. `complaint::wardens` implements the wardens `ComplaintProver` and `ComplaintVerifier` with it. `README.md` has the relation, the constraints and the numbers. |
 | `crates/node` | The production binaries `wardens-hub-verified` and `warden-verified`: the stock wardens daemons with the `StarkValidator`, the tally proof and the complaint proof always injected, and election policies loaded from a directory ([Running a verified deployment](#running-a-verified-deployment)). |
 | `crates/e2e` | The end-to-end tests: CSP issuance, a real hub and five warden nodes in one process, the tally (`full.rs`) and the verified tally with proven complaints and voter receipts (`verified.rs`). |

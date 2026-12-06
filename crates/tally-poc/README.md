@@ -19,8 +19,11 @@ cap), configs with another batch PoW, `circuit::security` (feature `security`) a
 `blind::unmasked_terminal` for tests (feature `test-utils`).
 
 The crate holds two relations. **Relation v1** (the sections from [Statement](#statement) on) sums the
-shares of a counted set; the wardens adapter (`wardens.rs`) and the node and e2e crates use it through
-the current wardens `TallyProver`/`TallyVerifier` traits. **Relation v2** (`tally_poc::v2`, next section)
+shares of a counted set. It is deprecated and test-only (`#[deprecated]` on its `TallyProver` and
+`TallyVerifier`): it has no chunk cap and keeps the ballot's FRI parameters, so no composed bound holds
+for a whole tally. The wardens adapter (`wardens.rs`), and through it the node and e2e crates, use it
+behind the current wardens `TallyProver`/`TallyVerifier` traits only until the integration moves the
+adapter to v2; verified elections must not rely on v1 after that. **Relation v2** (`tally_poc::v2`, next section)
 is the hidden-revotes tally: flagged shares of every non-excluded log entry plus the zero packages. It
 has its own API and version byte and is not yet behind the wardens traits, which will change for it.
 
