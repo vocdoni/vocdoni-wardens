@@ -1,23 +1,25 @@
-//! Voter side: package, proof and signed envelope of one ballot.
+//! Voter side: package, proof and handle opening of one ballot (package v4, hidden revotes).
 
+use ballot::handle::HandleSecret;
+use ballot::witness::VoterWitness;
 use csp::Credential;
 use rand::CryptoRng;
-use wardens_crypto::UserSigningKey;
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::{BallotEnvelope, build_package_with_witness, parse_package};
-use wardens_protocol::params::voter_id;
+use wardens_protocol::package::{
+    BallotEnvelope, HandleOpening, build_package_with_witness, parse_package,
+};
 use zeroize::Zeroizing;
 
 use crate::circuit::{ElectionCircuit, ProveError};
 use crate::config::ProverConfig;
 
-/// Packs `votes` with the credential's weight, builds the package, proves it and signs the
-/// envelope. The proof is verified before returning: one invalid envelope rejects its whole
-/// batch at the hub (spec F9).
+/// Builds, proves and self-verifies (spec F9) a package under a fresh handle of `sk_v` (the SDK
+/// keystore's `EnrolledVoter::secret`). The envelope carries the opening `(voter_id, rho)` for the
+/// hub and no voter key or signature; nothing here keeps `rho` (ruling RM7).
 pub fn build_ballot<R: CryptoRng + ?Sized>(
     c: &ElectionCircuit,
     keys: &VerifiedKeySet,
-    voter: &UserSigningKey,
+    sk_v: &[u8; 32],
     votes: &[u64],
     cred: &Credential,
     rng: &mut R,
@@ -26,19 +28,27 @@ pub fn build_ballot<R: CryptoRng + ?Sized>(
     if keys.params != p.wardens {
         return Err(ProveError::Package);
     }
-    let vid = voter_id(voter.public_key().as_bytes());
+    let mut handle = HandleSecret {
+        sk_v: *sk_v,
+        rho: [0; 32],
+    };
+    rng.fill_bytes(&mut handle.rho);
+    let t = handle.handle(&p.wardens.election_id);
     let lanes = Zeroizing::new(
         (p.packing())
             .pack(&p.mode, votes, cred.weight)
             .map_err(|e| ProveError::Build(e.to_string()))?,
     );
-    let (bytes, witness) = build_package_with_witness(keys, &vid, &lanes, rng)
+    let (bytes, package) = build_package_with_witness(keys, &t, &lanes, rng)
         .map_err(|e| ProveError::Build(e.to_string()))?;
     let pkg = parse_package(&p.wardens, &bytes).map_err(|e| ProveError::Build(e.to_string()))?;
+    let opening = HandleOpening {
+        voter_id: handle.voter_id(),
+        rho: handle.rho,
+    };
+    let witness = VoterWitness { package, handle };
     let proof = c.prove(&ProverConfig::from_os()?, &pkg, &witness, cred)?;
+    drop(witness);
     c.verify(&pkg, &proof).map_err(|_| ProveError::SelfCheck)?;
-    let mut env =
-        BallotEnvelope::sign(bytes, voter, rng).map_err(|e| ProveError::Build(e.to_string()))?;
-    env.validity_proof = Some(proof);
-    Ok(env)
+    Ok(BallotEnvelope::verified(bytes, opening, proof))
 }

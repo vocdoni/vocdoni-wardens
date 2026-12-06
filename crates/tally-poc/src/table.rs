@@ -1,6 +1,6 @@
-//! The two tables of a chunk proof, in ring order: T_tally then T_keccak (the ballot circuit's
-//! wrapper of the upstream `KeccakAir`). Both carry the blind ring columns after their own,
-//! as `circuit::tables::Table` does.
+//! The two tables of a chunk proof, in ring order: T_tally (relation v1 or v2) then T_keccak (the
+//! ballot circuit's wrapper of the upstream `KeccakAir`). Both carry the blind ring columns after
+//! their own, as `circuit::tables::Table` does.
 
 use circuit::blind::{self, RING_MAIN, RING_PRE, RingValues};
 use circuit::tables::keccak::{KECCAK_PRE_WIDTH, KECCAK_WIDTH, KeccakTable};
@@ -11,10 +11,12 @@ use p3_matrix::dense::RowMajorMatrix;
 
 use crate::Val;
 use crate::air::TallyAir;
+use crate::v2::air::TallyAir as TallyV2Air;
 
 #[derive(Clone, Debug)]
 pub enum TallyTable {
     Tally(TallyAir),
+    TallyV2(TallyV2Air),
     Keccak(KeccakTable),
 }
 
@@ -22,6 +24,7 @@ impl TallyTable {
     pub fn inner_width(&self) -> usize {
         match self {
             Self::Tally(a) => a.layout().width,
+            Self::TallyV2(a) => a.layout().width,
             Self::Keccak(_) => KECCAK_WIDTH,
         }
     }
@@ -29,6 +32,7 @@ impl TallyTable {
     pub fn inner_preprocessed_width(&self) -> usize {
         match self {
             Self::Tally(a) => a.pre_layout().width,
+            Self::TallyV2(a) => a.pre_layout().width,
             Self::Keccak(_) => KECCAK_PRE_WIDTH,
         }
     }
@@ -36,6 +40,7 @@ impl TallyTable {
     pub fn height(&self) -> usize {
         match self {
             Self::Tally(a) => a.height(),
+            Self::TallyV2(a) => a.height(),
             Self::Keccak(t) => t.height(),
         }
     }
@@ -43,6 +48,7 @@ impl TallyTable {
     fn inner_preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {
         match self {
             Self::Tally(a) => a.preprocessed(),
+            Self::TallyV2(a) => a.preprocessed(),
             Self::Keccak(t) => t.preprocessed(),
         }
     }
@@ -55,14 +61,14 @@ impl<F: Field> BaseAir<F> for TallyTable {
 
     fn main_next_row_columns(&self) -> Vec<usize> {
         match self {
-            Self::Tally(_) => (0..self.inner_width()).collect(),
+            Self::Tally(_) | Self::TallyV2(_) => (0..self.inner_width()).collect(),
             Self::Keccak(_) => KeccakTable::main_next_row_columns(),
         }
     }
 
     fn max_constraint_degree(&self) -> Option<usize> {
         match self {
-            Self::Tally(_) => None,
+            Self::Tally(_) | Self::TallyV2(_) => None,
             Self::Keccak(_) => KeccakTable::max_constraint_degree(),
         }
     }
@@ -70,6 +76,7 @@ impl<F: Field> BaseAir<F> for TallyTable {
     fn num_public_values(&self) -> usize {
         match self {
             Self::Tally(a) => a.num_public_values(),
+            Self::TallyV2(a) => a.num_public_values(),
             Self::Keccak(_) => 0,
         }
     }
@@ -97,6 +104,7 @@ where
     fn eval(&self, builder: &mut AB) {
         match self {
             Self::Tally(a) => a.eval(builder),
+            Self::TallyV2(a) => a.eval(builder),
             Self::Keccak(t) => t.eval(builder),
         }
         // Gated here too, so the tests can show what the ring hides.

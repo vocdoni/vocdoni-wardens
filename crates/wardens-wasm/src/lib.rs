@@ -1,6 +1,7 @@
 //! Browser ballot prover (audit F13): `prove(policy, package, witness, credential)` returns the
-//! proof bytes `ElectionCircuit::verify` accepts. The package is built natively; building it in
-//! WASM is a follow-up. `scripts/wasm-bench.sh` times it in Node and natively.
+//! proof bytes `ElectionCircuit::verify` accepts; `witness` is `ballot::witness` (the package
+//! witness, `sk_v` and `rho`). The package is built natively; building it in WASM is a follow-up.
+//! `scripts/wasm-bench.sh` times it in Node and natively.
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;

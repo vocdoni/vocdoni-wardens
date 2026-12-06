@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use ballot::keccak_ref::keccak_f1600;
-use circuit::blind::{BLIND_RING, unmasked_terminal};
+use circuit::blind::{BLIND_RING, unmasked_terminal_with};
 use circuit::config::LOG_BLOWUP;
 use circuit::stark::StarkError;
 use p3_air::symbolic::AirLayout;
@@ -368,12 +368,52 @@ fn proved() -> &'static (Public, Vec<u8>) {
     })
 }
 
+/// `bytes` with the one-byte varint at `at` spelled in two bytes: postcard decodes it as before.
+fn overlong(bytes: &[u8], at: usize) -> Vec<u8> {
+    assert!(bytes[at] < 0x80, "a one-byte varint");
+    let mut out = bytes[..at].to_vec();
+    out.extend([bytes[at] | 0x80, 0x00]);
+    out.extend_from_slice(&bytes[at + 1..]);
+    out
+}
+
+/// One accepted byte string per proof: the last `degree_bits` (17 bytes before the end, ahead of
+/// the two PoW witnesses) spelled overlong decodes the same and is refused.
+#[test]
+fn wire_is_canonical() {
+    let (p, proof) = proved();
+    let at = proof.len() - 18;
+    let long = overlong(proof, at);
+    let last = |b: &[u8]| {
+        postcard::from_bytes::<p3_batch_stark::BatchProof<circuit::config::Config>>(&b[1..])
+            .unwrap()
+            .degree_bits
+            .last()
+            .copied()
+    };
+    assert_eq!(last(&long), last(proof));
+    assert!(matches!(
+        verify_public(p, &long),
+        Err(ComplaintError::Wire("non-canonical encoding"))
+    ));
+}
+
 #[test]
 fn wire_is_strict() {
     let (p, proof) = proved();
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
-    for version in [circuit::wire::PROOF_VERSION, 0x54, 0x53] {
+    for version in [
+        circuit::wire::PROOF_VERSION,
+        0x54,
+        0x53,
+        0x5D,
+        0x5E,
+        0x73,
+        0x74,
+        0x85,
+        0x86,
+    ] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(
@@ -441,7 +481,15 @@ fn terminals_are_masked() {
         (0..3)
             .map(|i| {
                 let published = proof.lookup_terminals[i].as_ref().map(|t| t.0);
-                let own = unmasked_terminal(&st.tables, i, &t, &st.pvs, &proof, &pd.common);
+                let own = unmasked_terminal_with(
+                    &public_config(),
+                    &st.tables,
+                    i,
+                    &t,
+                    &st.pvs,
+                    &proof,
+                    &pd.common,
+                );
                 assert!(own.is_some() && published.is_some(), "table {i}");
                 (published, own)
             })

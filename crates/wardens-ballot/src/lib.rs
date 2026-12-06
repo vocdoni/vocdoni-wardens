@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cspvk;
+pub mod handle;
 pub mod keccak_ref;
 pub mod mldsa_ref;
 pub mod mode;

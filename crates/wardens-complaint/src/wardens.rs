@@ -87,6 +87,7 @@ mod tests {
             census_root: [0; 32],
             census_size: 4,
             committee: vec![],
+            revotes: Default::default(),
         }
     }
 

@@ -2,6 +2,7 @@
 
 use ballot::mode::BallotMode;
 use ballot::testing::fixture;
+use circuit::statement::CircuitError;
 use circuit::validator::StarkValidator;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -54,6 +55,21 @@ fn package_bytes_inverts_parse_on_unusual_packages() {
     }
 }
 
+/// A mode with no valid ballot (four distinct values in 0..=2) is refused at registration, so a
+/// hub never runs epochs whose dummy ballots cannot be proved.
+#[test]
+fn a_mode_without_a_valid_ballot_is_not_registered() {
+    let m = BallotMode {
+        unique_values: true,
+        max_value: 2,
+        max_value_sum: 100,
+        ..mode(4, false, false)
+    };
+    let f = fixture(3, 2, m, 100, 4, 8);
+    let res = StarkValidator::new().register(f.policy.clone());
+    assert!(matches!(res, Err(CircuitError::NoValidBallot)), "{res:?}");
+}
+
 #[test]
 fn unregistered_election_is_rejected() {
     let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
@@ -83,8 +99,10 @@ macro_rules! level_suite {
             use circuit::wire::{MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
             use circuit::witness::WitnessError;
             use rand::{Rng, RngExt};
+            use ballot::handle::handle;
+            use ballot::witness::{VoterWitness, decode_witness, encode_witness};
             use wardens_protocol::package::{
-                HEADER_LEN, Package, PackageLayout, PackageWitness, parse_package, pkg_digest,
+                HEADER_LEN, Package, PackageLayout, parse_package, pkg_digest,
             };
             use wardens_protocol::params::ElectionParams;
 
@@ -111,7 +129,7 @@ macro_rules! level_suite {
             struct Ballot {
                 bytes: Vec<u8>,
                 pkg: Package,
-                witness: PackageWitness,
+                witness: VoterWitness,
                 proof: Vec<u8>,
             }
 
@@ -132,7 +150,7 @@ macro_rules! level_suite {
                 fn prove(
                     &self,
                     pkg: &Package,
-                    w: &PackageWitness,
+                    w: &VoterWitness,
                     voter: usize,
                     weight: u64,
                 ) -> Result<Vec<u8>, ProveError> {
@@ -223,13 +241,23 @@ macro_rules! level_suite {
                 e.assert_invalid(&b.pkg, None, "missing proof");
             }
 
+            /// The proof with another handle: voter 0's under another rho, voter 1's, and the
+            /// bare voter_id (the v3 identity field).
             #[test]
             fn ac4_proof_of_another_voter() {
                 let (e, b) = base();
-                let other = e.f.voter_id(1);
-                let mut pkg = b.pkg.clone();
-                pkg.voter_id = other;
-                e.assert_invalid(&pkg, Some(&b.proof), "voter_id");
+                let eid = b.pkg.election_id;
+                let mut rho = b.witness.handle.rho;
+                rho[0] ^= 1;
+                for (what, t) in [
+                    ("another rho", handle(&eid, &e.f.voter_id(0), &rho)),
+                    ("voter 1", handle(&eid, &e.f.voter_id(1), &b.witness.handle.rho)),
+                    ("voter_id", e.f.voter_id(0)),
+                ] {
+                    let mut pkg = b.pkg.clone();
+                    pkg.handle = t;
+                    e.assert_unbound(&pkg, &b.proof, what);
+                }
                 // Voter 1's own package carrying voter 0's proof.
                 let (_, pkg1, _) =
                     e.f.ballot(1, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(10));
@@ -362,7 +390,7 @@ macro_rules! level_suite {
                 let mut big = b.proof.clone();
                 big.resize(MAX_PROOF_BYTES + 1, 0);
                 e.assert_invalid(&b.pkg, Some(&big), "oversize");
-                // `PROOF_VERSION - 1` is the package v2 statement's version.
+                // `PROOF_VERSION - 1` is the package v3 statement's version (public voter_id).
                 let old = PROOF_VERSION - 1;
                 for v in [0, 1, old, PROOF_VERSION + 1, PROOF_VERSION ^ 0x10, 0xff] {
                     let mut bad = b.proof.clone();
@@ -431,13 +459,49 @@ macro_rules! level_suite {
                 let (e, _) = base();
                 let cred = e.f.credential(2, WEIGHT);
                 let mut rng = StdRng::seed_from_u64(12);
-                let env =
-                    build_ballot(&e.c, &e.f.keys, &e.f.voters[2], &VOTES, &cred, &mut rng).unwrap();
-                let pkg = parse_package(&e.f.policy.wardens, &env.package).unwrap();
-                assert_eq!(pkg.voter_id, e.f.voter_id(2));
+                let f = &e.f;
+                let ballot = |sk: &[u8; 32], rng: &mut StdRng| {
+                    build_ballot(&e.c, &f.keys, sk, &VOTES, &cred, rng)
+                };
+                let env = ballot(&f.secrets[2], &mut rng).unwrap();
+                let pkg = parse_package(&f.policy.wardens, &env.package).unwrap();
+                assert_ne!(pkg.handle, f.voter_id(2));
                 e.check(&pkg, env.validity_proof.as_deref()).unwrap();
-                // A credential of another voter.
-                let res = build_ballot(&e.c, &e.f.keys, &e.f.voters[3], &VOTES, &cred, &mut rng);
+                // Package v4 envelope: the handle opening, no voter key or signature.
+                assert!(env.voter_pk.is_empty() && env.voter_sig.is_empty());
+                let opening = env.opening.clone().unwrap();
+                assert_eq!(opening.voter_id, f.voter_id(2));
+                assert_eq!(opening.handle(&f.policy.wardens.election_id), pkg.handle);
+                // Ballot review M1: two envelopes of one voter share no field but the voter
+                // id inside the (never logged) opening.
+                let again = ballot(&f.secrets[2], &mut rng).unwrap();
+                let other = parse_package(&f.policy.wardens, &again.package).unwrap();
+                let o2 = again.opening.clone().unwrap();
+                assert_eq!(o2.voter_id, opening.voter_id);
+                assert_ne!(o2.rho, opening.rho);
+                assert_ne!(other.handle, pkg.handle);
+                assert_ne!(other.nonce, pkg.nonce);
+                assert_ne!(pkg_digest(&again.package), pkg_digest(&env.package));
+                assert_ne!(again.validity_proof, env.validity_proof);
+                for (a, b) in pkg.e.iter().zip(&other.e) {
+                    assert_ne!(a, b);
+                }
+                for (a, b) in pkg.cts.iter().zip(&other.cts) {
+                    assert_ne!(a.as_bytes(), b.as_bytes());
+                }
+                for (a, b) in pkg.h.iter().zip(&other.h) {
+                    assert_ne!(a, b);
+                }
+                // The voter id appears in no package or proof byte, only in the opening.
+                let vid = f.voter_id(2);
+                for env in [&env, &again] {
+                    let proof = env.validity_proof.as_deref().unwrap();
+                    for bytes in [&env.package[..], proof] {
+                        assert!(!bytes.windows(32).any(|w| w == vid));
+                    }
+                }
+                // The enrolment secret of another voter.
+                let res = ballot(&f.secrets[3], &mut rng);
                 assert!(matches!(res, Err(ProveError::Credential(_))), "{res:?}");
             }
 
@@ -455,10 +519,21 @@ macro_rules! level_suite {
                     matches!(res, Err(ProveError::Witness(WitnessError::Unpack(_)))),
                     "{res:?}"
                 );
-                // The witness of another package.
-                let (_, other, _) =
+                // The enrolment secret of voter 1, or another rho: not the package's handle.
+                let mut w = decode_witness(&encode_witness(&b.witness)).unwrap();
+                w.handle = e.f.secret(1, b.witness.handle.rho);
+                let res = e.prove(&b.pkg, &w, 1, WEIGHT);
+                assert!(matches!(res, Err(ProveError::Handle)), "{res:?}");
+                w.handle = e.f.secret(0, [0; 32]);
+                let res = e.prove(&b.pkg, &w, 0, WEIGHT);
+                assert!(matches!(res, Err(ProveError::Handle)), "{res:?}");
+                // The witness of another package of the voter (its handle opens).
+                let (_, other, ow) =
                     e.f.ballot(0, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(11));
+                w.handle = ow.handle.clone();
                 let res = e.prove(&other, &b.witness, 0, WEIGHT);
+                assert!(matches!(res, Err(ProveError::Handle)), "{res:?}");
+                let res = e.prove(&other, &w, 0, WEIGHT);
                 assert!(
                     matches!(res, Err(ProveError::Witness(WitnessError::Nonce))),
                     "{res:?}"
@@ -496,11 +571,12 @@ mod l0_credentials {
 
     use super::*;
 
-    /// AC3: honest proofs at both T_keccak heights, up to the largest committee (θ = ⌈ν/2⌉, n = 8).
+    /// AC3: honest proofs at both T_keccak heights (512 rows up to ν = 9, 1024 from ν = 10), up
+    /// to the largest committee (θ = ⌈ν/2⌉, n = 8).
     #[test]
     fn l0_honest_proofs_across_committee_sizes() {
         let votes = [3, 0, 15, 7, 1, 2, 9, 4];
-        for nu in [3u8, 5, 8, 16] {
+        for nu in [3u8, 5, 9, 10, 16] {
             let theta = nu.div_ceil(2);
             let f = fixture(
                 nu,

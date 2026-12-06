@@ -1,8 +1,9 @@
 //! The wardens hub and warden daemons for verified elections (README "Running a verified
-//! deployment"): the stock binaries' flags, with the ballot STARK validator, the tally-poc
-//! prover and verifier and the complaint prover and verifier always injected.
+//! deployment"): the stock binaries' flags, with the ballot STARK validator and dummy prover, the
+//! selection, zero, tally and complaint provers and verifiers always injected.
 #![forbid(unsafe_code)]
 
+pub mod dummy;
 pub mod hub;
 pub mod policy;
 pub mod warden;

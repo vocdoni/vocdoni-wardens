@@ -18,6 +18,148 @@ leave the ballot proof unchanged: a few items made `pub`, `KeccakTable::with_per
 cap), configs with another batch PoW, `circuit::security` (feature `security`) and
 `blind::unmasked_terminal` for tests (feature `test-utils`).
 
+The crate holds two relations. **Relation v1** (the sections from [Statement](#statement) on) sums the
+shares of a counted set. It is deprecated and test-only (`#[deprecated]` on its `TallyProver` and
+`TallyVerifier`): it has no chunk cap and keeps the ballot's FRI parameters, so no composed bound holds
+for a whole tally, and nothing outside its tests uses it. **Relation v2** (`tally_poc::v2`, next
+section) is the hidden-revotes tally: flagged shares of every non-excluded log entry plus the zero
+packages. The wardens adapter (`wardens.rs`) puts it behind the wardens `TallyProver`/`TallyVerifier`
+traits v2, and through it the node and e2e crates use it.
+
+## Relation v2 (hidden revotes)
+
+Spec: `vocdoni-wardens/docs/specs/2026-12-06-hidden-revotes-design.md`, sections "Tally", "Zero
+sharing", "Selection proof" item 5, and the rulings RH3, RM1, RM3. Per warden `i` and lane `l`:
+
+`S_i[l] = Σ_{k ∉ X} f_{k,i}·s_{k,i}[l] + Σ_{d ∈ Z} z_{d,i}[l]`, with `f_{k,i} = f~_{k,i} − pad_i(k)`.
+
+`s_{k,i} = e − mask(K_{k,i})` exactly as in v1 (the proof opens `h = X[0..32]` under the private `K`);
+`z_{d,i}` is opened from zero entry `d` the same way. `f~_{k,i}` is public per entry (the selection
+proof publishes it), `Kf_i` is a private opaque 32-byte key bound to the public tag `hf_i`. `F_k` and
+the ballot shares have degree `< θ`, the zero sharings degree `≤ 2(θ − 1)`, so `S_i` is a share of
+degree `2(θ − 1)` of the selected tally and any `2θ − 1` sums reconstruct it
+(`sums_reconstruct_the_selected_tally`). The running sums stay field elements, so the chunk chain is
+unchanged.
+
+**Pad and tag, exact** (the selection crate must produce `f~` with exactly this mapping):
+
+- `k` is the 0-based position of the entry among the logged ballot entries. Zero packages are not in
+  this index space. Flags do not depend on exclusions: every logged entry has an `f~`.
+- `j = k div 8`, `c = k mod 8`.
+- `P_{i,j} = SHAKE256(76 02 0A i || Kf_i || j as u64 LE)[0..128]`: 44 input bytes, one permutation.
+- `pad_i(k) = u128_le(P_{i,j}[16c .. 16c + 16]) mod p`, and `f~_{k,i} = F_k(i) + pad_i(k) mod p`.
+- `hf_i = SHAKE256(76 02 0B i || Kf_i)[0..32]`: 36 input bytes, one permutation.
+
+`scripts/kat_v2.py` is the Python reference (`pad`, `flag_tag`); `v2::native::tests::python_kats`
+pastes its vectors.
+
+**Inputs.** Both sides take `eid`, `L`, `i`, the freeze digest, `hf_i`, the whole ballot log (per entry
+`ctx`, `e`, `h`, `f~`), the exclusion set `X` (strictly increasing positions), the valid zero entries
+in the freeze's order (`ZeroEntry`: the dealer `d`, the package nonce and `ctx`, `e`, `h`), and `S_i`.
+The prover adds `Kf_i`, one `K` per counted entry (log order) and one per zero entry. Excluded entries are not read at all: they may not even open.
+
+**Chunks.** The counted entries (the log minus `X`) are packed greedily: a chunk takes entries while its
+entries plus the pad blocks they open fit `CHUNK_BUDGET = 682 − 3 = 679` permutations. The three others
+are `C_k`, the tag and `C_{k+1}`, so a chunk fills T_keccak's `2^14` rows as in v1. A chunk holds at
+most 603 entries (`FULL_CHUNK_ENTRIES`): consecutive positions from a block boundary give 603 entries
+and 76 blocks, from inside a block 602 and 77; one entry per block gives 339. All zero entries form
+one last chunk (RM3; at most the budget). `m` = log chunks + 1,
+derived by the verifier, at most `MAX_CHUNKS = 4096` (any log of `2^20` entries), and
+`T = SHAKE256("vocdoni-wardens tally-context v2" || eid || i || freeze digest || m u32 LE)[0..32]`.
+Boundary commitments `C_k` are v1's (kind 5) under this `T`.
+
+**Rows of chunk `k`**: row 0 opens `C_k` (or is the zero start at `k = 0`); row 1 is the tag; then per
+item, a pad row for its block if the previous item of the chunk was in another block, and the item's
+stream row; the last row opens `C_{k+1}` or meets `S`. The tag and pad rows add one permutation per
+chunk and one per started block of 8 positions per chunk; each item costs one stream permutation and
+one more multiplication per lane.
+
+Public values: `i`, the words of `T`, `k`, the words of `hf_i`, the words of `C_k` unless `k = 0`,
+then the words of `C_{k+1}` or the `L` lanes of `S`.
+
+**Constraints v2** (`v2/air.rs`). Main columns add `f` (an item's weight), `pads[8]` (carried) and
+`kf[16]` (carried limbs of `Kf`); preprocessed columns are the row selectors `lrow` (log item), `zrow`
+(zero item), `cin`, `cout`, `fin`, `prow` (pad), `trow` (tag), `pkeep` (1 unless the next row is a pad
+row), `tag0`, `flag` (`f~`), `blk` (`j`), `csel[8]` (one-hot `k mod 8`), `ctx`, `h`, `e`. With
+`brow = lrow + zrow` and `hash = brow + cin + cout + prow + trow`, the v1 groups `TAL-RECV`, `TAL-IDX`,
+`TAL-CTX`, `TAL-H`, `TAL-T`, `TAL-K`, `TAL-ZERO`, `TAL-OPEN`, `TAL-CANON`, `TAL-CIN`, `TAL-COUT`,
+`TAL-REVEAL` keep their meaning. `TAL-BLK` has one rule per limb for each of the four hash-row kinds
+(stream `04`, boundary `05`, pad `0A`, tag `0B`; `limb_rules_match_the_native_blocks`). New or changed:
+
+| ID | Constraint |
+|---|---|
+| `TAL-KF` | `(prow + trow)·(in[2+t] − kf_t)`, `t < 16` |
+| `TAL-KFC` | transition `next.kf_t = kf_t` |
+| `TAL-HF` | `trow·(limbs(out, 2w, 2) − pv_hf_w)`, `w < 8` |
+| `TAL-BIDX` | `prow·(limbs(in, 18, 2) − blk)`; `in[20] = in[21] = 0` by `TAL-BLK` |
+| `TAL-PAD` | `prow·(pads_c − Σ_{t<8} out[8c+t]·(2^{16t} mod p))`, `c < 8` |
+| `TAL-PKEEP` | transition `pkeep·(next.pads_c − pads_c)` |
+| `TAL-FLAG` | `lrow·(f − flag + Σ_c csel_c·pads_c)` |
+| `TAL-ZW` | `zrow·(f − 1)` |
+| `TAL-SUM` | transition `next.acc_l = acc_l + brow·f·(e_l − mask_l)` |
+
+Soundness notes:
+- The pad an item reads is its own: `TAL-PKEEP` carries `pads` down from the last pad row, the
+  verifier's layout puts `Pad(j)` before the chunk's first item of block `j` and no other pad row
+  before its last, and `csel` picks chunk `k mod 8`. `TAL-PAD` makes `pads` the eight output chunks of
+  a permutation whose input `TAL-BLK`, `TAL-IDX`, `TAL-KF` and `TAL-BIDX` fix to `76 02 0A i || kf || j`.
+- `kf` is one value on every row (`TAL-KFC`) and the tag row's key, whose output is the public `hf_i`
+  (`TAL-HF`). Another `Kf` needs a 256-bit collision of truncated SHAKE256.
+- `f` is `f~ − pad` on log items and 1 on zero items; `TAL-SUM` adds `f·(e − mask)`. The highest
+  constraint degree stays 3 (`TAL-FLAG`, `TAL-SUM`, `TAL-CANON`).
+- Excluded entries are skipped by derivation: a proof that counts one has other items, rows and
+  preprocessed data, and fails (`neg_excluded_entry_included`).
+- A whole tally: `m` chunk proofs chained by binding SHAKE256 commitments, so a cheat needs one
+  chunk to accept a false statement and the tally's error is at most the sum of every chunk's terms
+  plus 2^-128 for the binding (`security::composed_security_bits`). Under v1's profile a full v2
+  chunk has about 100.0 (P16) or 99.7 (P8) bits with its terms summed, so 88 at `MAX_CHUNKS`. v2
+  chunks therefore run under `TALLY_V2_PROFILE`: batch PoW 19 / 18, 25 queries and query PoW 17 at
+  P16 (34 queries and PoW 15 at P8), commit PoW 6 / 5, lookup PoW 12 and out-of-domain PoW 6, which
+  lift every term to 115 (air-composition stays at 116.2). Every full chunk shape (dense, sparse,
+  first, a full zero chunk) for `L = 1..6` keeps at least 112.9 bits summed, above the
+  `100 + log2(4096)` asked (`full_chunks_keep_100_bits`), and a tally of 4096 chunks at least 100.9
+  (`composed_bound_at_the_cap`). These are conjectured bits; the proven list-decoding bound is about
+  67 bits a chunk at P16 (66 at P8), so about 55 (54) for a tally of 4096 chunks
+  (`full_chunks_keep_100_bits` prints both). Relation v1 keeps `TALLY_PROFILE`. The grinding adds
+  about 2^19 (P16) or 2^18 (P8) hashes per chunk to the prover, and at P16 three queries per chunk
+  proof.
+
+**API** (`v2/chunk.rs`):
+
+```rust
+use tally_poc::v2::{TallyParams, TallyProver, TallyPublic, TallySecrets, TallyVerifier};
+let public = TallyPublic { warden, freeze, hf, log: &log, excluded: &x, zeros: &zeros, sum: &s };
+let secrets = TallySecrets { kf: &kf, keys: &counted_keys, zero_keys: &zero_keys };
+let proof = TallyProver::new(TallyParams::new(eid, lanes, nu, theta)).prove(&public, &secrets)?;
+TallyVerifier::new(TallyParams::new(eid, lanes, nu, theta)).verify(&public, &proof)?; // never panics
+```
+
+The blob is `TALLY_PROOF_VERSION || postcard([(C_{k+1} unless last, chunk proof)])` with
+`v2::TALLY_PROOF_VERSION` `0x5D` (P8) or `0x5E` (P16), never v1's `0x53`/`0x54` or the retired
+`0x5B`/`0x5C`. The blob and every chunk proof must be their decoded values' own encoding (postcard
+accepts overlong varints; v1 too). The verifier checks `L`, the index, `X`, canonical counted `e`,
+`f~`, zero `e` and `S`, the zero entries (at least `θ`, one per dealer `d` in `1..=ν`, each `ctx` its
+dealer's: `ballot_ctx(eid, t_d, nonce)` with the zero crate's
+`t_d = SHAKE256(76 02 0C 00 || eid || d)[0..32]`; RC1), then derives
+the counted list, the chunks, `m` (at most `MAX_CHUNKS`) and `T`, and refuses any other chunk count,
+a middle chunk without `C_{k+1}` or a last chunk with one, as v1 does.
+
+**Cost, v2 against v1** (P16, one thread, `L = 2`, a middle chunk with both ends committed, each run
+in a `MemoryMax=22G` scope on the machine of [Measurements](#measurements), shared at a load of about
+6; `tally-bench --relation v1|v2`):
+
+| Relation | Entries | Prove wall | Prove CPU | CPU per entry | Verify (of it setup) | Proof | Peak RSS | Conj. bits |
+|---|---|---|---|---|---|---|---|---|
+| v1 | 680 | 22.28 s | 22.27 s | 32.8 ms | 83 ms (78 ms) | 0.76 MB | 11.9 GB | 100.39 |
+| v2 | 603 | 23.01 s | 23.00 s | 38.1 ms | 83 ms (78 ms) | 0.76 MB | 11.9 GB | 100.38 |
+
+A chunk costs the same in both: T_keccak's `2^14` rows dominate, and T_tally v2 (203 columns against
+178) stays under 1 % of the trace. v2 fits 603 entries instead of 680, because the 76 pad blocks and
+the tag take 77 permutations, so an entry costs 680/603 = 1.13 times as much (1.16 measured, within
+the noise of a shared machine). A million consecutive counted entries per warden take 1,660 log
+chunks plus the zero chunk: about 10.6 CPU-hours and 1.26 GB of proof at P16, against 9.1 hours and
+1.11 GB for v1. These figures predate `TALLY_V2_PROFILE` and were not re-run under it.
+
 ## Statement
 
 Package format v3 has one SHAKE256 stream per warden and ballot:
@@ -58,8 +200,8 @@ TallyProver::new(TallyParams::new(eid, lanes)).prove(i, &digest, &entries, &keys
 TallyVerifier::new(TallyParams::new(eid, lanes)).verify(i, &digest, &entries, &sum, &proof) -> Result<()>
 ```
 
-`wardens.rs` implements the wardens `TallyProver` and `TallyVerifier` traits with this API, taking
-`eid` and `L = num_fields` from the election params (root README, "Verified tally (PoC)").
+This is the v1 API; `wardens.rs` wraps v2's (`TallyParams::new(eid, lanes, nu, theta)`, `eid`, `L`,
+`ν` and `θ` from the election params) behind the wardens traits.
 
 The proof is one opaque blob, `TALLY_PROOF_VERSION || postcard([(C_{k+1} unless last, chunk proof)])`.
 The verifier checks the inputs (index, `L`, non-empty set, canonical `e` and `S`), derives `m`, `T` and
@@ -243,8 +385,41 @@ for an interactive one. Nothing in the statement is super-linear. The constant f
 
 ## Tests
 
-`cargo test --release -p tally-poc -- --test-threads=2` (58 tests, about 20 s; CI runs them under both
-profiles):
+`cargo test --release -p tally-poc -- --test-threads=2` (138 tests, about 45 s; CI runs them under both
+profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 80 tests, and the wardens adapter, 1):
+- Python KATs (`scripts/kat_v2.py`) for the pad blocks, the pads of single entries, `hf`, the v2 `T` and
+  one tally's flagged sum with an exclusion and two zero entries, and the zero crate's `t_d` vectors;
+  the limb rules of all four row kinds; the greedy chunking and the exclusion checks.
+- Honest chunks (first, middle with two pad blocks, the zero chunk) for `L` in 1, 2, 6, and whole
+  tallies through the public API, including a tally whose every entry is excluded; each fails for
+  another sum, `hf`, freeze digest, eid or warden.
+- Reconstruction at θ = 2 and 3 with ν = 3θ − 2: flags 0/1 and ballots shared at degree `< θ`, θ zero
+  packages at degree `2(θ − 1)`; any `2θ − 1` sums interpolate to the selected tally, `2θ − 2` do not;
+  some wardens prove and verify.
+- Protocol: an excluded entry counted, a zero entry omitted, `f~`, `e` or a zero `e` changed after
+  proving, chunk counts not derived, chunks spliced from another freeze digest or reordered; strict
+  and canonical wire, mutated proofs never panic, input checks; `θ − 1` zero entries, a dealer twice, a
+  `ctx` not its dealer's, dealer 0 and a dealer above `ν` refused by both sides; ZK (masked terminals,
+  two proofs differ).
+- Wardens adapter: proves and verifies through the traits with excluded positions inside and past the
+  last counted entry; another sum, warden, freeze digest, flag tag, dropped, moved or reflagged entry,
+  dropped zero entry, a dealer twice, a zero `ctx` not its dealer's, a dealer above `ν`, election,
+  index 0 or above `ν`, `L > 6`, positions out of order or at the 2^16 log cap and a bit flip are
+  refused; the prover refuses a false sum, a wrong `Kf` and a missing key.
+- Security: every full chunk shape (dense, sparse, first, zero) for `L = 1..6` keeps
+  `100 + log2(4096)` bits with its terms summed under `TALLY_V2_PROFILE` and not under v1's; a tally
+  of `MAX_CHUNKS` chunks keeps 100 conjectured bits (about 55 proven at P16); the verifier refuses more chunks.
+- Negative tests with their kill tests for every group: a wrong weight and the pad of another entry of
+  the block (`TAL-FLAG`), a zero entry weighted 2 (`TAL-ZW`), an unweighted product and a changed `e`
+  (`TAL-SUM`), pads of another key (`TAL-KF`), `kf` switched after the tag row (`TAL-KFC`), a `Kf` that
+  does not match `hf` (`TAL-HF`), the pad of another block (`TAL-BIDX`), a forged pad on the pad row
+  (`TAL-PAD`) and after it (`TAL-PKEEP`), a pad row whose block index has a nonzero high word, a pad
+  or tag message one byte longer (`TAL-BLK`), a pad row under the tag's kind (`TAL-IDX`), and the v1
+  cheats ported to v2 (`TAL-H`, `TAL-CTX`, `TAL-IDX`,
+  `TAL-BLK`, `TAL-T`, `TAL-K`, `TAL-ZERO`, `TAL-CIN`, `TAL-OPEN`, `TAL-CANON` twice, `TAL-COUT`,
+  `TAL-REVEAL`; `TAL-RECV` by the bus, without a kill test).
+
+Relation v1 (57 tests):
 - Native reference against Python `hashlib.shake_256` vectors (`scripts/kat.py`, pasted as KATs) for
   L = 1, 2, 6: `h`, masks, `T`, `C_k` and the full chunk relation. The one-permutation schedule the AIR
   proves gives the sponge's bytes. Every tamper of the relation is refused natively.
@@ -276,6 +451,7 @@ profiles):
 ```sh
 cargo run --release -p tally-poc --features parallel --bin tally-bench -- --threads 32       # full chunk
 cargo run --release -p tally-poc --features parallel,fri-p8 --bin tally-bench -- --n 256 --threads 1
+cargo run --release -p tally-poc --bin tally-bench -- --relation v2 --threads 1    # full v2 chunk
 crates/tally-poc/scripts/bench.sh            # the grid, into target/bench/results.txt
 python3 -I crates/tally-poc/scripts/extrapolate.py target/bench/results.txt 32
 ```
@@ -301,6 +477,11 @@ capacity; `--max-gb` (default 20) refuses a size whose estimated LDE is larger.
   need about 24 GB.
 - A low-blowup server profile (`log_blowup = 1`) was not added: it is not a one-line change in
   `circuit::config` (feature, profile module, proof version).
+- Relation v2 takes the freeze digest, `X`, the flags and the zero entries from the caller, as v1 takes
+  `D`: the wardens hub and SDK build them from the frozen log and the verified selection and zero
+  proofs. The wardens trait passes the counted entries with their positions and each zero entry with
+  its dealer and nonce; the adapter rebuilds the log with the gaps as `X`, and the relation checks the
+  dealers as above.
 - The counted-set digest `D` comes from the caller. This crate binds it into `T` but cannot check it
   against the entries, because its format is the wardens'. The wardens hub and SDK recompute it from
   their own log before they call the verifier.

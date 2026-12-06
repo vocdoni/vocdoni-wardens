@@ -29,6 +29,8 @@ pub enum CircuitError {
     Stark(#[from] StarkError),
     #[error("another policy is registered for this election")]
     Conflict,
+    #[error("the ballot mode admits no valid ballot even at max_weight (no dummy ballot either)")]
+    NoValidBallot,
     #[error("csp key: {0}")]
     Mldsa(#[from] MldsaError),
 }
@@ -45,7 +47,8 @@ impl Statement {
     /// Nothing of the credential is public: T_sib derives `c` from the sponge's squeeze.
     pub fn new(p: &StarkElectionParams, vk: &Arc<CspVk>) -> Result<Statement, CircuitError> {
         p.validate()?;
-        let tmss = TmssAir::new(p.wardens.nu, p.wardens.theta, p.packing().lanes)?;
+        let w = &p.wardens;
+        let tmss = TmssAir::new(w.nu, w.theta, p.packing().lanes, w.election_id)?;
         let keccak = KeccakTable::new(SPONGE_PERMS + tmss.perms())?;
         let tables = vec![
             Table::Ballot(BallotAir::new(p)?),
@@ -71,10 +74,10 @@ mod tests {
 
     use super::*;
 
-    /// One permutation per warden: T_keccak holds `10 + ν`, 512 rows up to ν = 11 and 1024 from
-    /// ν = 12.
+    /// One permutation per warden, voter_id and the handle: T_keccak holds `10 + ν + 2`, 512 rows
+    /// up to ν = 9 and 1024 from ν = 10.
     #[test]
-    fn keccak_height_steps_between_nu_11_and_12() {
+    fn keccak_height_steps_between_nu_9_and_10() {
         let mode = BallotMode {
             num_fields: 4,
             min_value: 0,
@@ -89,9 +92,9 @@ mod tests {
         for (nu, height) in [
             (1u8, 512),
             (5, 512),
-            (6, 512),
-            (11, 512),
-            (12, 1024),
+            (9, 512),
+            (10, 1024),
+            (11, 1024),
             (16, 1024),
         ] {
             let f = fixture(nu, nu.div_ceil(2), mode, 1 << 20, 4, 1);
@@ -103,7 +106,7 @@ mod tests {
             });
             assert_eq!(
                 keccak,
-                Some((SPONGE_PERMS + usize::from(nu), height)),
+                Some((SPONGE_PERMS + usize::from(nu) + 2, height)),
                 "nu {nu}"
             );
         }
