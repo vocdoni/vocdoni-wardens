@@ -27,15 +27,21 @@ pub const fn blocks(n: usize, nc: usize) -> usize {
     if b == 0 { 1 } else { b }
 }
 
-/// Keccak-f permutations of a chunk: handles, tags and pads (with entries), commit blocks and
-/// the boundary commitments.
+/// Keccak-f permutations of a chunk: handles, tags and pads, commit blocks and the boundary
+/// commitments.
 pub const fn perms(n: usize, nc: usize, nu: usize, has_in: bool, has_out: bool) -> usize {
-    let flags = if n == 0 {
-        0
-    } else {
+    let flags = if has_tags(n, has_in) {
         nu * (1 + n.div_ceil(PADS_PER_BLOCK))
+    } else {
+        0
     };
     n + flags + blocks(n, nc) + has_in as usize + has_out as usize
+}
+
+/// Whether a chunk opens the flag-key tags: with entries, and chunk 0 always, so an empty log
+/// opens them too.
+pub const fn has_tags(n: usize, has_in: bool) -> bool {
+    n > 0 || !has_in
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -557,7 +557,7 @@ fn terminals_are_masked() {
 // --- security ---
 
 /// The chunk shapes the plan derives at the protocol capacities: middle, first, last and single
-/// full chunks, and a census-only tail.
+/// full chunks, a census-only tail and chunk 0 of an empty log (tags, no entries).
 fn chunk_shapes(nu: u8, theta: u8) -> Vec<(&'static str, Statement)> {
     let ne = Caps::protocol(usize::from(nu)).entries;
     let shapes = [
@@ -566,6 +566,7 @@ fn chunk_shapes(nu: u8, theta: u8) -> Vec<(&'static str, Statement)> {
         ("last", ne, true, false),
         ("single", ne, false, false),
         ("census-only", 0, true, true),
+        ("empty-first", 0, false, true),
     ];
     (shapes.into_iter())
         .map(|(what, n, i, o)| {
@@ -710,6 +711,22 @@ fn neg_and_kill_pad_from_another_key() {
         },
         OOD,
         &[H_KEY],
+    );
+}
+
+/// An empty log whose prover holds keys unrelated to the published tags: chunk 0 still opens
+/// every tag.
+#[test]
+fn neg_and_kill_empty_log_unrelated_keys() {
+    neg_and_kill(
+        || {
+            let f = fixture(59, &[], 3, 2, &[]);
+            let mut a = honest(&f);
+            a.tag_keys = vec![[0x77; 32]; f.p.nu()];
+            (f.p, a)
+        },
+        OOD,
+        &[H_OUT],
     );
 }
 

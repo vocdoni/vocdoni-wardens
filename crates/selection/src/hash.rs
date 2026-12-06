@@ -22,7 +22,7 @@ use crate::native::{
     HDR, KIND_CHAIN, KIND_COMMIT, KIND_HANDLE, KIND_PAD, KIND_TAG, P, PADS_PER_BLOCK, permute,
     words,
 };
-use crate::plan::{BLOCK_LIMBS, ChunkPublic, blocks, data_len};
+use crate::plan::{BLOCK_LIMBS, ChunkPublic, blocks, data_len, has_tags};
 
 pub const H_RECV: &str = "H-RECV";
 pub const H_CONST: &str = "H-CONST";
@@ -162,7 +162,7 @@ impl HashAir {
             rows.push(Some(Row::ChainIn));
         }
         rows.extend((0..c.n()).map(|v| Some(Row::Handle(v))));
-        if c.n() > 0 {
+        if has_tags(c.n(), c.has_in()) {
             let j0 = (c.e0 / PADS_PER_BLOCK) as u64;
             for i in 1..=c.nu as u8 {
                 rows.push(Some(Row::Tag(i)));

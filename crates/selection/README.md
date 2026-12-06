@@ -87,6 +87,10 @@ adds `count/(γ − Σ_i α^i f_i)`:
 | perm (1) | `1, w_0..w_7, ord, dummy, b` | each entry (count 1) | each sorted row (count 1) |
 | census (2) | `2, w_0..w_7, dummy` | each entry (count 1) | each table row (count `m`) |
 
+**Tags.** Chunk 0 and every chunk with entries open each `hf_i` (a chunk's pad blocks absorb the
+key its tag row opened), so even an empty log proves the tags
+(`neg_and_kill_empty_log_unrelated_keys`).
+
 **Round 2.** The chunks are proven in order. Chunk `x` computes its partial sum in-circuit, with
 the inverses checked in `F_{p²}`, and the running sum `acc` and the running count `cnt` travel
 between chunks in salted boundary commitments
@@ -287,7 +291,7 @@ What the numbers say:
   last entry, `ord` deciding over `k`), the public checks.
 - Honest proofs: revotes, dummies and an exclusion over two chunks; an excluded last entry whose
   voter's earlier entry stays unselected; a single voter; a single entry; all dummies; the empty log
-  (with and without lists); census-only chunks (five chunks); a voter whose entries straddle a
+  (with and without lists), whose chunk 0 still opens the tags; census-only chunks (five chunks); a voter whose entries straddle a
   chunk boundary in sorted order; the public API at the protocol capacities with `min_selected`.
 - Security: every chunk shape for every `1 ≤ θ ≤ ν ≤ 16` keeps `100 + log2(512)` bits with its
   terms summed under `SELECTION_PROFILE` and not under the ballot's parameters; a whole proof keeps
