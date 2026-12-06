@@ -58,6 +58,16 @@ js-sys = "0.3"
 [patch.crates-io]
 p3-goldilocks = { path = "vendor/p3-goldilocks" }
 
+# Temporary: the wardens hidden-revotes branch, from a local snapshot, until it is merged and the
+# git revs above can point at it.
+[patch."https://github.com/vocdoni/vocdoni-wardens"]
+wardens-protocol = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-b4c2216/crates/wardens-protocol" }
+wardens-crypto = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-b4c2216/crates/wardens-crypto" }
+wardens-hub = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-b4c2216/crates/wardens-hub" }
+wardens-node = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-b4c2216/crates/wardens-node" }
+wardens-sdk = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-b4c2216/crates/wardens-sdk" }
+csp = { path = "/home/p4u/.cache/vocdoni-wardens/wt/hr-b4c2216/crates/csp" }
+
 [profile.release]
 opt-level = 3
 lto = "fat"
