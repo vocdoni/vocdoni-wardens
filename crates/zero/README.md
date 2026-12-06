@@ -90,6 +90,9 @@ let proof = prove_zero(&params, d, &package, &witness)?;  // native check, prove
 verify_zero(&params, d, &package, &proof)?;                // anyone; never panics
 ```
 
+`wardens.rs` puts these behind the wardens `ZeroProver`/`ZeroVerifier` traits (`ZeroParams` from the
+election params, `L = num_fields`); the dealer signs the package on the wardens side.
+
 The proof is `ZERO_PROOF_VERSION || postcard(BatchProof)`: `0x73` (P8) or `0x74` (P16), never a ballot
 (`0x04`, `0x14`), tally (`0x53`, `0x54`, `0x5D`, `0x5E`), complaint (`0x63`, `0x64`) or selection
 (`0x85`, `0x86`) version. The size
@@ -112,7 +115,7 @@ A dealer proves once per election, and a verifier checks `ν` zero proofs.
 
 ## Tests
 
-`cargo test --release -p zero -- --test-threads=2` (27 tests):
+`cargo test --release -p zero -- --test-threads=2` (28 tests):
 - Python KATs (`scripts/kat.py`, `hashlib.shake_256` only) for `t_d` and for one sharing's `e` and `h`
   under a given ctx; parameter and package parsing checks.
 - Honest proofs for `(ν, θ, L)` in `(1,1,1)`, `(4,2,1)`, `(5,2,2)`, `(7,3,2)`, `(16,6,6)`, `(16,8,2)`;
@@ -128,6 +131,10 @@ A dealer proves once per election, and a verifier checks `ν` zero proofs.
   (`ZERO-BLK`); a forged output limb is refused by the bus (`ZERO-RECV`, no kill test: its sender lives
   in the circuit crate). The prover refuses a wrong key, a wrong coefficient or a witness of the wrong
   shape natively.
+- Wardens adapter (`wardens.rs`): deals and verifies through the wardens traits (a package v4 under
+  the dealer's zero handle); another dealer, dealer 0 or above `ν`, a changed `e`, another election or
+  `θ`, another package and a bit flip are refused; the dealer refuses index 0, above `ν` and `ν − 1`
+  keys.
 
 ## Running it
 

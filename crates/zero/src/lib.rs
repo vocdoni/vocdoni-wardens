@@ -9,6 +9,7 @@ pub mod native;
 pub mod proof;
 pub mod security;
 pub mod table;
+pub mod wardens;
 
 pub use circuit::config::Val;
 pub use native::{ZeroParams, ZeroWitness, deal_zero, dealer_handle};
