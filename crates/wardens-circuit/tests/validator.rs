@@ -2,6 +2,7 @@
 
 use ballot::mode::BallotMode;
 use ballot::testing::fixture;
+use circuit::statement::CircuitError;
 use circuit::validator::StarkValidator;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -52,6 +53,21 @@ fn package_bytes_inverts_parse_on_unusual_packages() {
         assert!(pkg.e.iter().all(|e| e.value() == P - 1));
         assert_eq!(package_bytes(&pkg), b);
     }
+}
+
+/// A mode with no valid ballot (four distinct values in 0..=2) is refused at registration, so a
+/// hub never runs epochs whose dummy ballots cannot be proved.
+#[test]
+fn a_mode_without_a_valid_ballot_is_not_registered() {
+    let m = BallotMode {
+        unique_values: true,
+        max_value: 2,
+        max_value_sum: 100,
+        ..mode(4, false, false)
+    };
+    let f = fixture(3, 2, m, 100, 4, 8);
+    let res = StarkValidator::new().register(f.policy.clone());
+    assert!(matches!(res, Err(CircuitError::NoValidBallot)), "{res:?}");
 }
 
 #[test]
@@ -475,6 +491,14 @@ macro_rules! level_suite {
                 }
                 for (a, b) in pkg.h.iter().zip(&other.h) {
                     assert_ne!(a, b);
+                }
+                // The voter id appears in no package or proof byte, only in the opening.
+                let vid = f.voter_id(2);
+                for env in [&env, &again] {
+                    let proof = env.validity_proof.as_deref().unwrap();
+                    for bytes in [&env.package[..], proof] {
+                        assert!(!bytes.windows(32).any(|w| w == vid));
+                    }
                 }
                 // The enrolment secret of another voter.
                 let res = ballot(&f.secrets[3], &mut rng);
