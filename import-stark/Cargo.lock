@@ -2699,6 +2699,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero"
+version = "0.1.0"
+dependencies = [
+ "ballot",
+ "circuit",
+ "p3-air",
+ "p3-batch-stark",
+ "p3-field",
+ "p3-lookup",
+ "p3-matrix",
+ "p3-maybe-rayon",
+ "postcard",
+ "rand 0.10.4",
+ "rand_core 0.10.1",
+ "rayon",
+ "thiserror",
+ "wardens-crypto",
+ "wardens-protocol",
+ "zeroize",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -4,6 +4,7 @@
 use circuit::config::fri_parameters_with;
 
 use crate::chunk::{Statement, TALLY_BATCH_POW_BITS};
+use crate::table::TallyTable;
 
 /// Conjectured and proven list-decoding bits and their binding terms.
 #[derive(Clone, Copy, Debug)]
@@ -30,8 +31,13 @@ pub fn bits(st: &Statement) -> Bits {
 
 /// `bits` with another batch PoW.
 pub fn bits_with(st: &Statement, batch_pow_bits: usize) -> Bits {
+    bits_of(&st.tables, &st.heights, batch_pow_bits)
+}
+
+/// The bits of any chunk's tables, relation v1 or v2.
+pub fn bits_of(tables: &[TallyTable], heights: &[usize], batch_pow_bits: usize) -> Bits {
     let fri = fri_parameters_with((), batch_pow_bits);
-    let i = circuit::security::instance(&st.tables, &st.heights);
+    let i = circuit::security::instance(tables, heights);
     let (conjectured, proven, conjectured_binding, proven_binding, _) =
         circuit::security::bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
     Bits {
