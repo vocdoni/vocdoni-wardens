@@ -37,12 +37,9 @@ use wardens_protocol::params::{
     compute_election_id, dummy_root, sign_close, sign_create, warden_id,
 };
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{
-    AdmissionError, CloseElection, CreateElection, DummyMaterial, ErrorCode, PackageStatus,
-    SubmitBatch,
-};
+use wardens_protocol::wire::{CloseElection, CreateElection, DummyMaterial, PackageStatus};
 use wardens_sdk::{
-    BallotInclusion, EnrolledVoter, HubClient, RetryPolicy, SdkError, Sequencer, Verifiers,
+    BallotInclusion, EnrolledVoter, HubClient, RetryPolicy, Sequencer, Verifiers,
     fetch_verified_election_data, verify_ballot_included, verify_rejection,
     verify_verified_election,
 };
@@ -290,60 +287,8 @@ async fn binaries_run_a_verified_election() {
     };
     let policy = StarkElectionParams::new(params.clone(), csp.public_key(), mode(), 3, Level::L0)
         .expect("policy");
-    let organizer_sig = sign_create(&params, &organizer, &mut os_rng()).expect("sign");
-    let create = CreateElection {
-        params: params.clone(),
-        census,
-        organizer_sig,
-        dummies,
-    };
-    client.create_election(&create).await.expect("create");
-    let key_set = wait_until("key set", Duration::from_secs(30), || async move {
-        c.election(&eid).await.ok()?.key_set
-    })
-    .await;
-    let keys = key_set.verify(&trusted, None).expect("key set");
-    wait_until("election ready", Duration::from_secs(30), || async move {
-        (c.election(&eid).await.ok()?.state == ElectionState::Ready).then_some(())
-    })
-    .await;
-
-    let circuit = ElectionCircuit::new(policy.clone()).expect("circuit");
-    // Voter 1 votes again in a later epoch; only its last ballot counts.
-    let votes = [
-        vec![1, 0, 2, 3],
-        vec![3, 3, 0, 1],
-        vec![3, 3, 3, 3],
-        vec![0, 1, 1, 0],
-    ];
-    let mut envelopes: Vec<BallotEnvelope> = [(0, 0), (1, 1)]
-        .iter()
-        .map(|&(i, v)| {
-            let (voter, cred) = &voters[i];
-            build_ballot(&circuit, &keys, voter.secret(), &votes[v], cred, &mut rng)
-                .expect("ballot")
-        })
-        .collect();
-    envelopes.push(bad_ballot(&circuit, &keys, &voters[2], &votes[2], &mut rng));
-    let (voter, cred) = &voters[1];
-    let revote =
-        build_ballot(&circuit, &keys, voter.secret(), &votes[3], cred, &mut rng).expect("revote");
-
-    // No policy installed yet: the hub refuses every ballot of the election.
-    let req = SubmitBatch {
-        election_id: eid,
-        envelopes: envelopes[..1].to_vec(),
-    };
-    match client.submit_batch(&req).await {
-        Err(SdkError::Api(a)) => {
-            assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}");
-            assert_eq!(a.batch_errors, vec![(0, AdmissionError::InvalidProof)]);
-        }
-        other => panic!("expected BatchRejected, got {other:?}"),
-    }
-
     // `warden-verified policy sign` with the organizer's key file, then install the signed file
-    // everywhere; the watchers register it within a rescan.
+    // everywhere before CreateElection: the hub proves every dummy identity before Ready.
     let (key_file, unsigned) = (work.join("organizer.key"), work.join("policy.bin"));
     std::fs::write(&key_file, hex::encode(organizer_seed)).expect("key file");
     std::fs::write(&unsigned, policy.encode()).expect("policy bytes");
@@ -395,6 +340,45 @@ async fn binaries_run_a_verified_election() {
         || async move { vs.iter().all(|v| v.get(&eid).is_some()).then_some(()) },
     )
     .await;
+
+    let organizer_sig = sign_create(&params, &organizer, &mut os_rng()).expect("sign");
+    let create = CreateElection {
+        params: params.clone(),
+        census,
+        organizer_sig,
+        dummies,
+    };
+    client.create_election(&create).await.expect("create");
+    let key_set = wait_until("key set", Duration::from_secs(30), || async move {
+        c.election(&eid).await.ok()?.key_set
+    })
+    .await;
+    let keys = key_set.verify(&trusted, None).expect("key set");
+    wait_until("election ready", Duration::from_secs(30), || async move {
+        (c.election(&eid).await.ok()?.state == ElectionState::Ready).then_some(())
+    })
+    .await;
+
+    let circuit = ElectionCircuit::new(policy.clone()).expect("circuit");
+    // Voter 1 votes again in a later epoch; only its last ballot counts.
+    let votes = [
+        vec![1, 0, 2, 3],
+        vec![3, 3, 0, 1],
+        vec![3, 3, 3, 3],
+        vec![0, 1, 1, 0],
+    ];
+    let mut envelopes: Vec<BallotEnvelope> = [(0, 0), (1, 1)]
+        .iter()
+        .map(|&(i, v)| {
+            let (voter, cred) = &voters[i];
+            build_ballot(&circuit, &keys, voter.secret(), &votes[v], cred, &mut rng)
+                .expect("ballot")
+        })
+        .collect();
+    envelopes.push(bad_ballot(&circuit, &keys, &voters[2], &votes[2], &mut rng));
+    let (voter, cred) = &voters[1];
+    let revote =
+        build_ballot(&circuit, &keys, voter.secret(), &votes[3], cred, &mut rng).expect("revote");
 
     let retry = RetryPolicy {
         attempts: 1,

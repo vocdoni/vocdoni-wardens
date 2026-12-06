@@ -151,6 +151,9 @@ pub struct Setup {
     pub zero_provers: Vec<(u8, Arc<dyn ZeroProver>)>,
     /// A selection verifier that replaces the wardens' real one (the hub keeps its own).
     pub warden_selection_verifier: Option<Arc<dyn SelectionVerifier>>,
+    /// More validators that every election's policy is registered with before it is created
+    /// (a replacement dummy prover's).
+    pub validators: Vec<Arc<StarkValidator>>,
 }
 
 pub struct Cluster {
@@ -319,7 +322,7 @@ impl Cluster {
         committee.sort_unstable();
         let mut wardens = Vec::new();
         let mut configs = Vec::new();
-        let mut warden_validators = Vec::new();
+        let mut warden_validators = setup.validators.clone();
         for (dir, pk) in dirs.into_iter().zip(&keys) {
             let pos = committee.iter().position(|w| *w == warden_id(pk));
             let index = u8::try_from(pos.expect("in committee") + 1).expect("index");

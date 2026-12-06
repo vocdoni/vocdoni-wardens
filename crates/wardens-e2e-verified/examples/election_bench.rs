@@ -166,6 +166,7 @@ async fn main() {
         ))),
         selection_prover: Some(Arc::new(TimedSelection(sel_t.clone()))),
         zero_prover: Some(Arc::new(TimedZero(zero_t.clone()))),
+        validators: vec![dummy_validator.clone()],
         timeouts: Some(HubTimeouts {
             ack_timeout: Duration::from_secs(300),
             nack_grace: Duration::from_secs(60),
@@ -183,7 +184,7 @@ async fn main() {
     let mut rng = StdRng::seed_from_u64(0xBE_7C);
     let weights: Vec<u64> = (0..voters).map(|_| rng.random_range(1..=10)).collect();
     let revotes = Revotes {
-        dummies: 64,
+        dummies: 16,
         dummies_min: 1,
         dummies_max: 3,
         max_epoch_intake: 1024,
@@ -192,9 +193,6 @@ async fn main() {
     let t = Instant::now();
     let e = (c.create_election(&mut rng, theta, mode(), 10, Level::L0, &weights, revotes)).await;
     let ceremony = t.elapsed();
-    dummy_validator
-        .register(e.policy.clone())
-        .expect("register");
 
     let mut ballots: Vec<(usize, Vec<u64>)> = (0..voters)
         .map(|i| (i, (0..8).map(|f| ((i + f) % 4) as u64).collect::<Vec<_>>()))
@@ -278,7 +276,7 @@ async fn main() {
     println!(
         "\n{voters} voters, {n_revotes} revotes, nu = {nu}, theta = {theta}, {} lanes, \
          {logged} logged entries ({} dummies), cluster start {started:?}, ceremony with zero \
-         packages {ceremony:?}\n",
+         packages and dummy checks {ceremony:?}\n",
         e.policy.wardens.num_fields,
         logged - envs.len()
     );
