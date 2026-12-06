@@ -1,0 +1,1095 @@
+//! Honest proofs, the protocol API, ZK, and a negative test per cheat; each `kill_*` test turns
+//! off the groups that reject a cheat and shows the cheat then verifies. Cheats are built as an
+//! `Assignment` without the native checks. Run in release: debug builds check constraints in the
+//! prover and panic first.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use circuit::blind::{BLIND_RING, unmasked_terminal};
+use circuit::stark::StarkError;
+use p3_field::PrimeCharacteristicRing;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+
+use crate::Val;
+use crate::census::{C_CEN, C_DATA, C_PAD};
+use crate::groups::with_disabled;
+use crate::hash::*;
+use crate::logup::{Challenges, census_fields};
+use crate::native::*;
+use crate::plan::{CENSUS_CAP, Caps, ChunkPublic, Range, ranges};
+use crate::proof::*;
+use crate::sort::{S_B, S_BND, S_DATA, S_ORD, S_PERM, S_RANGE};
+
+/// Small chunks, so multi-chunk statements prove in about a second.
+const CAPS: Caps = Caps {
+    entries: 8,
+    census: 8,
+};
+const MIX: [u8; 32] = [0x5A; 32];
+
+#[derive(Clone)]
+struct Fixture {
+    p: SelectionPublic,
+    w: SelectionWitness,
+}
+
+/// Entries cast by `voters[k]`: index `< census` is a real voter, otherwise dummy `v − census`.
+fn fixture(
+    seed: u64,
+    voters: &[usize],
+    census: usize,
+    dummies: usize,
+    excluded: &[u32],
+) -> Fixture {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let ids: Vec<[u8; 32]> = (0..census + dummies).map(|_| rng.random()).collect();
+    let (mut cen, mut dum) = (ids[..census].to_vec(), ids[census..].to_vec());
+    cen.sort_unstable();
+    dum.sort_unstable();
+    let ids: Vec<[u8; 32]> = cen.iter().chain(&dum).copied().collect();
+    let eid: [u8; 32] = rng.random();
+    let (nu, theta) = (4u8, 2u8);
+    let w = SelectionWitness {
+        openings: (voters.iter())
+            .map(|&v| Opening {
+                voter_id: ids[v],
+                rho: rng.random(),
+            })
+            .collect(),
+        flag_keys: (0..nu).map(|_| rng.random()).collect(),
+        coef_seed: rng.random(),
+    };
+    // First-offer positions: increasing in k, except entry 2, re-admitted, keeps an early one.
+    let mut ords: Vec<u32> = (0..voters.len() as u32).map(|k| 5 * k + 3).collect();
+    if let Some(o) = ords.get_mut(2) {
+        *o = 1;
+    }
+    let mut p = SelectionPublic {
+        eid,
+        handles: (w.openings.iter())
+            .map(|o| handle(&eid, &o.voter_id, &o.rho))
+            .collect(),
+        ords,
+        excluded: excluded.to_vec(),
+        census: cen,
+        dummies: dum,
+        nu,
+        theta,
+        flag_tags: (1..=nu)
+            .map(|i| flag_tag(i, &w.flag_keys[usize::from(i) - 1]))
+            .collect(),
+        flags: vec![0; voters.len() * usize::from(nu)],
+        min_selected: 0,
+    };
+    let s = select(&p, &vids(&w)).unwrap();
+    p.flags = masked_flags(p.nu(), p.theta(), &w.flag_keys, &w.coef_seed, &s.b);
+    Fixture { p, w }
+}
+
+fn vids(w: &SelectionWitness) -> Vec<[u8; 32]> {
+    w.openings.iter().map(|o| o.voter_id).collect()
+}
+
+/// Twelve entries over two chunks: revotes, a dummy, a re-admission and an exclusion.
+fn revotes(seed: u64) -> Fixture {
+    fixture(seed, &[0, 1, 0, 5, 2, 1, 3, 0, 4, 2, 6, 1], 5, 2, &[4])
+}
+
+fn salts(p: &SelectionPublic) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
+    let m = ranges(p.n(), p.census.len() + p.dummies.len(), CAPS).len();
+    let d = (0..m).map(|x| [0x10 + x as u8; 32]).collect();
+    let c = (1..m).map(|y| [0x80 + y as u8; 32]).collect();
+    (d, c)
+}
+
+/// The honest assignment of `f`.
+fn honest(f: &Fixture) -> Assignment {
+    let s = select(&f.p, &vids(&f.w)).unwrap();
+    Assignment::honest(&f.p, &f.w, &s, salts(&f.p))
+}
+
+/// A log as a cheating hub builds it: handles from `vids`, the sort and `b` from `dummy`
+/// whatever the lists say, then `edit` on `b`; flags and `n_selected` follow `b`.
+fn forged(
+    f: &Fixture,
+    vids: &[[u8; 32]],
+    dummy: &[bool],
+    edit: impl FnOnce(&mut Vec<bool>, &[usize]),
+) -> (SelectionPublic, Assignment) {
+    forged_order(f, vids, dummy, |_| {}, edit)
+}
+
+/// `forged` with `reorder` applied to the sorted order before `last` is taken from adjacency.
+fn forged_order(
+    f: &Fixture,
+    vids: &[[u8; 32]],
+    dummy: &[bool],
+    reorder: impl FnOnce(&mut Vec<usize>),
+    edit: impl FnOnce(&mut Vec<bool>, &[usize]),
+) -> (SelectionPublic, Assignment) {
+    let mut p = f.p.clone();
+    let mut w = f.w.clone();
+    for (o, v) in w.openings.iter_mut().zip(vids) {
+        o.voter_id = *v;
+    }
+    p.handles = (w.openings.iter())
+        .map(|o| handle(&p.eid, &o.voter_id, &o.rho))
+        .collect();
+    let n = p.n();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&k| sort_key(&vids[k], p.ords[k]));
+    reorder(&mut order);
+    let mut last = vec![false; n];
+    for (r, &k) in order.iter().enumerate() {
+        last[k] = order.get(r + 1).is_none_or(|&q| vids[q] != vids[k]);
+    }
+    let mut b: Vec<bool> = (0..n).map(|k| last[k] && !dummy[k]).collect();
+    edit(&mut b, &order);
+    p.flags = masked_flags(p.nu(), p.theta(), &w.flag_keys, &w.coef_seed, &b);
+    let excl = p.excluded_bits();
+    let s = Selection {
+        dummy: dummy.to_vec(),
+        last,
+        n_selected: (0..n).filter(|&k| b[k] && !excl[k]).count() as u64,
+        b,
+        order,
+    };
+    let a = Assignment::honest(&p, &w, &s, salts(&p));
+    (p, a)
+}
+
+/// `f`'s own voter ids and dummy flags.
+fn ids_of(f: &Fixture) -> (Vec<[u8; 32]>, Vec<bool>) {
+    let v = vids(&f.w);
+    let d = v.iter().map(|x| f.p.dummies.contains(x)).collect();
+    (v, d)
+}
+
+/// Proves `a` against `p` without native checks; verifies against `q`.
+fn run(p: &SelectionPublic, a: &Assignment, q: &SelectionPublic) -> Result<u64, SelectionError> {
+    let blob = prove_assignment(p, CAPS, a, &MIX)?;
+    verify_with_caps(q, CAPS, &blob)
+}
+
+/// Release: the verifier rejects with `want` in its error. Debug: the prover may panic first.
+fn assert_rejected(f: impl FnOnce() -> Result<u64, SelectionError>, want: &str) {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Err(_) if cfg!(debug_assertions) => {}
+        Err(_) => panic!("prover panicked in a release build"),
+        Ok(Err(SelectionError::Stark(StarkError::Verify(e)))) => {
+            assert!(e.contains(want), "rejected for {e}")
+        }
+        Ok(other) => panic!("cheat not rejected: {other:?}"),
+    }
+}
+
+/// The cheat `make` is rejected for `want`, and verifies with `groups` off.
+fn neg_and_kill(
+    make: impl Fn() -> (SelectionPublic, Assignment),
+    want: &str,
+    groups: &[&'static str],
+) {
+    let (p, a) = make();
+    assert_rejected(|| run(&p, &a, &p), want);
+    with_disabled(groups, || {
+        let (p, a) = make();
+        run(&p, &a, &p).unwrap_or_else(|e| panic!("{groups:?} off: {e}"))
+    });
+}
+
+const OOD: &str = "OodEvaluationMismatch";
+const LOOKUP: &str = "Lookup";
+
+// --- honest proofs ---
+
+fn assert_honest(f: &Fixture) -> u64 {
+    let s = check_witness(&f.p, &f.w).unwrap();
+    let proof = prove_with_caps(&f.p, &f.w, CAPS).unwrap();
+    let n = verify_with_caps(&f.p, CAPS, &proof).unwrap();
+    assert_eq!(n, s.n_selected);
+    n
+}
+
+#[test]
+fn honest_revotes_dummies_exclusions() {
+    let f = revotes(1);
+    let s = check_witness(&f.p, &f.w).unwrap();
+    // Voter 0 cast entries 0, 2, 7; entry 2 keeps ord 1, so entry 7 is its last.
+    assert!(s.b[7] && !s.b[0] && !s.b[2]);
+    assert!(!s.b[3] && !s.b[10], "dummies are never selected");
+    assert_eq!(assert_honest(&f), s.n_selected);
+}
+
+/// The excluded last entry is not counted and does not resurrect the voter's earlier one.
+#[test]
+fn honest_excluded_last_entry() {
+    let f = fixture(2, &[0, 1, 0, 2, 1, 2, 0, 1, 3], 4, 0, &[6]);
+    let s = check_witness(&f.p, &f.w).unwrap();
+    assert!(s.b[6] && !s.b[0] && !s.b[2]);
+    assert_eq!(s.n_selected, 3);
+    assert_eq!(assert_honest(&f), 3);
+}
+
+#[test]
+fn honest_single_voter_and_single_entry() {
+    assert_eq!(
+        assert_honest(&fixture(3, &[0, 0, 0, 0, 0, 0, 0, 0, 0], 1, 0, &[])),
+        1
+    );
+    assert_eq!(assert_honest(&fixture(4, &[0], 3, 1, &[])), 1);
+}
+
+#[test]
+fn honest_all_dummies() {
+    assert_eq!(assert_honest(&fixture(5, &[2, 3, 2, 4, 3], 2, 3, &[])), 0);
+}
+
+#[test]
+fn honest_empty_log() {
+    assert_eq!(assert_honest(&fixture(6, &[], 3, 2, &[])), 0);
+    assert_eq!(assert_honest(&fixture(7, &[], 0, 0, &[])), 0);
+}
+
+/// A census larger than the entries adds census-only chunks; many voters over three chunks.
+#[test]
+fn honest_census_only_chunks() {
+    let voters: Vec<usize> = (0..20).map(|k| (7 * k) % 13).collect();
+    let f = fixture(8, &voters, 30, 3, &[1, 19]);
+    let m = ranges(f.p.n(), 33, CAPS).len();
+    assert_eq!(m, 5);
+    assert_honest(&f);
+}
+
+/// A voter's entries straddle a chunk boundary in sorted order: the lookahead row decides.
+fn straddling() -> Fixture {
+    (0..200)
+        .map(|seed| fixture(seed, &[0, 1, 2, 0, 3, 1, 4, 2, 0, 3, 5, 4], 6, 0, &[]))
+        .find(|f| {
+            let s = select(&f.p, &vids(&f.w)).unwrap();
+            let v = vids(&f.w);
+            v[s.order[7]] == v[s.order[8]]
+        })
+        .expect("a seed with a voter across positions 7 and 8")
+}
+
+#[test]
+fn honest_voter_across_chunks() {
+    assert_honest(&straddling());
+}
+
+/// The public API at the protocol capacities: one chunk.
+#[test]
+fn prove_and_verify_selection_api() {
+    let f = revotes(9);
+    let proof = prove_selection(&f.p, &f.w).unwrap();
+    assert_eq!(proof[0], SELECTION_PROOF_VERSION);
+    let s = check_witness(&f.p, &f.w).unwrap();
+    assert_eq!(verify_selection(&f.p, &proof).unwrap(), s.n_selected);
+    // RH2: a min_selected above n_selected is refused by both sides.
+    let mut q = f.p.clone();
+    q.min_selected = s.n_selected + 1;
+    assert!(matches!(
+        verify_selection(&q, &proof),
+        Err(SelectionError::MinSelected)
+    ));
+    assert!(matches!(
+        prove_selection(&q, &f.w),
+        Err(SelectionError::Relation(RelationError::MinSelected))
+    ));
+}
+
+/// The prover refuses cheats natively before building traces.
+#[test]
+fn prover_checks_the_relation() {
+    let f = revotes(10);
+    let refused =
+        |w: &SelectionWitness, p: &SelectionPublic, want: RelationError| match prove_with_caps(
+            p, w, CAPS,
+        ) {
+            Err(SelectionError::Relation(e)) => assert_eq!(e, want),
+            other => panic!("not refused: {:?}", other.map(|_| ())),
+        };
+    let mut w = f.w.clone();
+    w.openings[3].rho[0] ^= 1;
+    refused(&w, &f.p, RelationError::Opening(3));
+    let mut w = f.w.clone();
+    w.flag_keys[1][0] ^= 1;
+    refused(&w, &f.p, RelationError::Tag(2));
+    let mut w = f.w.clone();
+    w.coef_seed[0] ^= 1;
+    refused(&w, &f.p, RelationError::Flag(0));
+    let mut p = f.p.clone();
+    let gone = p.census.remove(0);
+    let k = vids(&f.w).iter().position(|v| *v == gone).unwrap();
+    refused(&f.w, &p, RelationError::NotEnrolled(k));
+}
+
+// --- protocol, wire and ZK ---
+
+#[test]
+fn wire_is_strict() {
+    let f = revotes(11);
+    let proof = prove_with_caps(&f.p, &f.w, CAPS).unwrap();
+    let want = if cfg!(feature = "fri-p8") { 0x83 } else { 0x84 };
+    assert_eq!(proof[0], want);
+    // Another profile, the zero proof's and the tally's version bytes.
+    for v in [want ^ 0x07, want - 0x10, 0x54] {
+        let mut other = proof.clone();
+        other[0] = v;
+        assert!(matches!(
+            verify(&f.p, &other),
+            Err(SelectionError::Wire("unsupported version"))
+        ));
+    }
+    let mut trailing = proof.clone();
+    trailing.push(0);
+    assert!(matches!(
+        verify(&f.p, &trailing),
+        Err(SelectionError::Wire(_))
+    ));
+    let big = vec![SELECTION_PROOF_VERSION; 2 * (MAX_CHUNK_PROOF_BYTES + 96) + 33];
+    assert!(matches!(
+        verify(&f.p, &big),
+        Err(SelectionError::Wire("over the size cap"))
+    ));
+    assert!(matches!(
+        verify(&f.p, &[]),
+        Err(SelectionError::Wire("empty"))
+    ));
+    let mut huge = vec![SELECTION_PROOF_VERSION];
+    huge.extend_from_slice(&[0xFF; 12]);
+    assert!(verify(&f.p, &huge).is_err());
+}
+
+fn verify(p: &SelectionPublic, proof: &[u8]) -> Result<u64, SelectionError> {
+    verify_with_caps(p, CAPS, proof)
+}
+
+/// Truncations and byte flips of a valid proof are refused, and never by a panic.
+#[test]
+fn mutated_proofs_never_panic() {
+    let f = revotes(12);
+    let proof = prove_with_caps(&f.p, &f.w, CAPS).unwrap();
+    let refused = |bytes: &[u8], what: &str| {
+        let r = catch_unwind(AssertUnwindSafe(|| verify(&f.p, bytes)));
+        match r {
+            Ok(Ok(_)) => panic!("{what}: accepted"),
+            Err(_) => panic!("{what}: panicked"),
+            Ok(Err(_)) => {}
+        }
+    };
+    let n = proof.len();
+    for cut in [0, 1, 2, 40, n / 2, n - 8, n - 1] {
+        refused(&proof[..cut], &format!("cut at {cut}"));
+    }
+    let mut rng = StdRng::seed_from_u64(0x5eed);
+    for i in 0..120 {
+        let mut bytes = proof.clone();
+        let pos = rng.random_range(0..n);
+        bytes[pos] ^= rng.random_range(1..=255u8);
+        refused(&bytes, &format!("flip {i} at {pos}"));
+    }
+}
+
+fn blob(f: &Fixture) -> Blob {
+    let proof = prove_with_caps(&f.p, &f.w, CAPS).unwrap();
+    decode_blob(&proof, 2).unwrap()
+}
+
+#[test]
+fn neg_chunks_reordered_dropped_or_relabelled() {
+    let f = revotes(13);
+    let b = blob(&f);
+    let enc = |b: &Blob| encode_blob(b).unwrap();
+    let mut swapped = b.clone();
+    swapped.chunks.swap(0, 1);
+    assert!(verify(&f.p, &enc(&swapped)).is_err());
+    let mut proofs = b.clone();
+    proofs.chunks[0].proof = b.chunks[1].proof.clone();
+    proofs.chunks[1].proof = b.chunks[0].proof.clone();
+    assert!(matches!(
+        verify(&f.p, &enc(&proofs)),
+        Err(SelectionError::Stark(_))
+    ));
+    let mut fewer = b.clone();
+    fewer.chunks.pop();
+    assert!(matches!(
+        verify(&f.p, &enc(&fewer)),
+        Err(SelectionError::Chain(_))
+    ));
+    let mut extra = b.clone();
+    extra.chunks.push(b.chunks[1].clone());
+    assert!(matches!(
+        verify(&f.p, &enc(&extra)),
+        Err(SelectionError::Chain(_))
+    ));
+    let mut no_out = b.clone();
+    no_out.chunks[0].c_out = None;
+    assert!(matches!(
+        verify(&f.p, &enc(&no_out)),
+        Err(SelectionError::Chain(_))
+    ));
+    // Another C_1 or D_0: the chain or the challenges change, and a chunk fails.
+    let mut c = b.clone();
+    c.chunks[0].c_out = Some([7; 32]);
+    assert!(matches!(
+        verify(&f.p, &enc(&c)),
+        Err(SelectionError::Stark(_))
+    ));
+    let mut d = b.clone();
+    d.chunks[0].d[0] ^= 1;
+    assert!(matches!(
+        verify(&f.p, &enc(&d)),
+        Err(SelectionError::Stark(_))
+    ));
+    let mut n = b.clone();
+    n.n_selected += 1;
+    assert!(matches!(
+        verify(&f.p, &enc(&n)),
+        Err(SelectionError::Stark(_))
+    ));
+    n.n_selected = 13;
+    assert!(matches!(
+        verify(&f.p, &enc(&n)),
+        Err(SelectionError::Wire(_))
+    ));
+}
+
+/// Chunk 1 of the same log proved under another eid spliced in.
+#[test]
+fn neg_chunk_spliced_from_another_statement() {
+    let f = revotes(14);
+    let mut g = f.clone();
+    g.p.eid = [0xE2; 32];
+    g.p.handles = (g.w.openings.iter())
+        .map(|o| handle(&g.p.eid, &o.voter_id, &o.rho))
+        .collect();
+    let theirs = blob(&g);
+    let mut ours = blob(&f);
+    ours.chunks[1] = theirs.chunks[1].clone();
+    assert!(verify(&f.p, &encode_blob(&ours).unwrap()).is_err());
+}
+
+/// Public inputs changed after proving: a flag, a handle, an exclusion, the census.
+#[test]
+fn neg_public_inputs_changed_after_proving() {
+    let f = revotes(15);
+    let proof = prove_with_caps(&f.p, &f.w, CAPS).unwrap();
+    type Edit = fn(&mut SelectionPublic);
+    let edits: [Edit; 6] = [
+        |p| p.flags[9] = (p.flags[9] + 1) % P,
+        |p| p.handles[10][0] ^= 1,
+        |p| p.excluded = vec![],
+        |p| p.ords[11] += 1000,
+        |p| p.flag_tags[0][0] ^= 1,
+        |p| p.census.push([0xFF; 32]),
+    ];
+    for (i, edit) in edits.into_iter().enumerate() {
+        let mut q = f.p.clone();
+        edit(&mut q);
+        assert!(verify(&q, &proof).is_err(), "edit {i} accepted");
+    }
+}
+
+#[test]
+fn two_proofs_differ() {
+    let f = revotes(16);
+    let (a, b) = (blob(&f), blob(&f));
+    for (x, y) in a.chunks.iter().zip(&b.chunks) {
+        assert_ne!(x.d, y.d, "round-1 salts");
+        assert!(x.c_out.is_none() || x.c_out != y.c_out, "boundary salts");
+        assert_ne!(x.proof, y.proof);
+    }
+}
+
+/// Each table's published LogUp terminal differs from the one its own tuples give, which an
+/// observer could recompute from a guessed witness; with the ring off they are equal.
+#[test]
+fn terminals_are_masked() {
+    let f = revotes(17);
+    let proved = || {
+        let a = honest(&f);
+        let mut pr = Prover::new(&f.p, CAPS, &a);
+        let (st, mut traces, _) = pr.chunk(0).unwrap();
+        let pd = st.setup().unwrap();
+        let proof = st.prove(&pd, &mut traces, &MIX).unwrap();
+        (0..st.tables.len())
+            .map(|i| {
+                let published = proof.lookup_terminals[i].as_ref().map(|t| t.0);
+                let own = unmasked_terminal(&st.tables, i, &traces, &st.pvs, &proof, &pd.common);
+                assert!(own.is_some() && published.is_some(), "table {i}");
+                (published, own)
+            })
+            .collect::<Vec<_>>()
+    };
+    for (i, (published, own)) in proved().into_iter().enumerate() {
+        assert_ne!(published, own, "table {i} is not masked");
+    }
+    for (i, (published, own)) in with_disabled(&[BLIND_RING], proved).into_iter().enumerate() {
+        assert_eq!(published, own, "table {i} without the ring");
+    }
+}
+
+// --- security ---
+
+/// A full chunk at the protocol capacities: `n` entries, a full table slice, both boundaries.
+fn full_chunk(nu: u8, theta: u8) -> Statement {
+    let caps = Caps::protocol(usize::from(nu));
+    let n = caps.entries;
+    let p = SelectionPublic {
+        eid: [1; 32],
+        handles: vec![[2; 32]; 3 * n],
+        ords: (0..3 * n as u32).collect(),
+        excluded: vec![],
+        census: (0..3 * CENSUS_CAP as u32)
+            .map(|i| {
+                let mut v = [0u8; 32];
+                v[28..].copy_from_slice(&i.to_be_bytes());
+                v
+            })
+            .collect(),
+        dummies: vec![],
+        nu,
+        theta,
+        flag_tags: vec![[3; 32]; usize::from(nu)],
+        flags: vec![0; 3 * n * usize::from(nu)],
+        min_selected: 0,
+    };
+    let table = p.table();
+    let r = Range {
+        e0: n,
+        e1: 2 * n,
+        c0: CENSUS_CAP,
+        c1: 2 * CENSUS_CAP,
+    };
+    let cp = ChunkPublic::new(
+        &p,
+        &r,
+        1,
+        3,
+        &table,
+        &p.excluded_bits(),
+        [4; 32],
+        [5; 32],
+        Some([6; 32]),
+        Some([7; 32]),
+        None,
+    );
+    Statement::new(cp).unwrap()
+}
+
+/// A full chunk fills at most `2^14` T_keccak rows, keeps 100 conjectured bits under the
+/// selection profile for every warden count, and loses them with one batch PoW bit fewer.
+#[test]
+fn full_chunks_keep_100_bits() {
+    let mut fewer_fails = false;
+    for (nu, theta) in [(1, 1), (4, 2), (5, 3), (7, 3), (16, 6), (16, 16)] {
+        let st = full_chunk(nu, theta);
+        assert_eq!(st.heights[4], 1 << crate::plan::CHUNK_LOG_HEIGHT, "nu {nu}");
+        assert!(
+            st.heights
+                .iter()
+                .all(|&h| h <= 1 << crate::plan::CHUNK_LOG_HEIGHT)
+        );
+        let b = crate::security::bits(&st);
+        let fewer = crate::security::bits_with(&st, SELECTION_BATCH_POW_BITS - 1);
+        eprintln!(
+            "{} nu={nu} theta={theta} heights {:?}, batch PoW {SELECTION_BATCH_POW_BITS}: {b}; \
+             one bit fewer: {:.2}",
+            circuit::config::PROFILE,
+            st.heights,
+            fewer.conjectured
+        );
+        assert!(b.conjectured >= 100.0, "nu {nu}: {b}");
+        fewer_fails |= fewer.conjectured < 100.0;
+    }
+    assert!(fewer_fails, "one batch PoW bit fewer also passes");
+}
+
+/// The global LogUp's Schwartz-Zippel term at the hard caps, over `F_{p^2}`.
+#[test]
+fn global_logup_term_at_the_caps() {
+    // Messages: two sends per entry, a receive per sorted row and per table row.
+    let msgs = (3 * MAX_ENTRIES + MAX_CENSUS) as f64;
+    let fields = crate::logup::PERM_FIELDS as f64;
+    let bits = 128.0 - (msgs * fields).log2();
+    eprintln!("global LogUp: {bits:.1} bits");
+    assert!(bits >= 100.0);
+}
+
+// --- H-OUT: handles open, tags bind the keys ---
+
+#[test]
+fn neg_and_kill_wrong_opening() {
+    neg_and_kill(
+        || {
+            let f = revotes(20);
+            let mut a = honest(&f);
+            a.rhos[3][5] ^= 1;
+            (f.p, a)
+        },
+        OOD,
+        &[H_OUT],
+    );
+}
+
+/// Warden 2's tag row and pads both use another key; its flags follow that key.
+#[test]
+fn neg_and_kill_tag_from_another_key() {
+    neg_and_kill(
+        || {
+            let f = revotes(21);
+            let mut g = f.clone();
+            g.w.flag_keys[1] = [0x77; 32];
+            let (vids, dummy) = ids_of(&f);
+            let (mut p, a) = forged(&g, &vids, &dummy, |_, _| {});
+            p.flag_tags = f.p.flag_tags.clone();
+            (p, a)
+        },
+        OOD,
+        &[H_OUT],
+    );
+}
+
+/// Warden 2's pad rows use another key than its tag row.
+#[test]
+fn neg_and_kill_pad_from_another_key() {
+    neg_and_kill(
+        || {
+            let f = revotes(22);
+            let mut g = f.clone();
+            g.w.flag_keys[1] = [0x77; 32];
+            let (vids, dummy) = ids_of(&f);
+            let (mut p, mut a) = forged(&g, &vids, &dummy, |_, _| {});
+            p.flag_tags = f.p.flag_tags.clone();
+            a.tag_keys = f.w.flag_keys.clone();
+            (p, a)
+        },
+        OOD,
+        &[H_KEY],
+    );
+}
+
+/// Pad rows absorb block `j + 1` for block `j`; the flags follow.
+#[test]
+fn neg_and_kill_pad_block_shifted() {
+    neg_and_kill(
+        || {
+            let f = revotes(23);
+            let mut a = honest(&f);
+            a.pad_shift = 1;
+            let mut p = f.p.clone();
+            let s = select(&p, &vids(&f.w)).unwrap();
+            let nu = p.nu();
+            for k in 0..p.n() {
+                let coef = flag_poly(&f.w.coef_seed, k as u64, p.theta(), s.b[k]);
+                for i in 1..=nu {
+                    let pad = pad(i as u8, &f.w.flag_keys[i - 1], k as u64 + 8);
+                    let v = eval_poly(&coef, i as u64) + Val::from_u64(pad);
+                    p.flags[k * nu + i - 1] = p3_field::PrimeField64::as_canonical_u64(&v);
+                }
+            }
+            (p, a)
+        },
+        OOD,
+        &[H_CONST],
+    );
+}
+
+/// Handles hashed under another eid, logged as such.
+#[test]
+fn neg_and_kill_handle_under_another_eid() {
+    neg_and_kill(
+        || {
+            let f = revotes(24);
+            let mut a = honest(&f);
+            a.eid = [0x99; 32];
+            let mut p = f.p.clone();
+            p.handles = (f.w.openings.iter())
+                .map(|o| handle(&a.eid, &o.voter_id, &o.rho))
+                .collect();
+            (p, a)
+        },
+        OOD,
+        &[H_CONST],
+    );
+}
+
+// --- flags: wrong share, wrong degree ---
+
+#[test]
+fn neg_and_kill_wrong_flag_share() {
+    neg_and_kill(
+        || {
+            let f = revotes(25);
+            let mut a = honest(&f);
+            a.coefs[6][0] = (a.coefs[6][0] + 1) % P;
+            (f.p, a)
+        },
+        LOOKUP,
+        &[H_FLAG, H_PADS],
+    );
+}
+
+/// Entry 5's published flags lie on a polynomial of degree θ with the right constant.
+#[test]
+fn neg_and_kill_wrong_degree() {
+    neg_and_kill(
+        || {
+            let f = revotes(26);
+            let a = honest(&f);
+            let mut p = f.p.clone();
+            let nu = p.nu();
+            for i in 1..=nu as u64 {
+                let x = Val::from_u64(i * i * 12345);
+                let at = 5 * nu + i as usize - 1;
+                p.flags[at] =
+                    p3_field::PrimeField64::as_canonical_u64(&(Val::from_u64(p.flags[at]) + x));
+            }
+            (p, a)
+        },
+        LOOKUP,
+        &[H_FLAG, H_PADS],
+    );
+}
+
+// --- the selection rule ---
+
+/// A dummy's last entry selected: flags and `n_selected` follow.
+#[test]
+fn neg_and_kill_dummy_selected() {
+    neg_and_kill(
+        || {
+            let f = revotes(27);
+            let (vids, dummy) = ids_of(&f);
+            forged(&f, &vids, &dummy, |b, _| b[3] = true)
+        },
+        OOD,
+        &[S_B],
+    );
+}
+
+/// A dummy's entry claimed real: its lookup `(id, 0)` is in no table row.
+#[test]
+fn neg_and_kill_dummy_claimed_real() {
+    neg_and_kill(
+        || {
+            let f = revotes(28);
+            let (vids, mut dummy) = ids_of(&f);
+            dummy[3] = false;
+            forged(&f, &vids, &dummy, |_, _| {})
+        },
+        OOD,
+        &[H_CEN, C_CEN],
+    );
+}
+
+/// An entry by an id in neither list.
+#[test]
+fn neg_and_kill_voter_not_enrolled() {
+    neg_and_kill(
+        || {
+            let f = revotes(29);
+            let (mut vids, dummy) = ids_of(&f);
+            vids[5] = [0xAB; 32];
+            forged(&f, &vids, &dummy, |_, _| {})
+        },
+        OOD,
+        &[H_CEN, C_CEN],
+    );
+}
+
+/// The unenrolled id's census message cancelled by `m = 1` on a T_census padding row.
+#[test]
+fn neg_and_kill_census_padding_row() {
+    neg_and_kill(
+        || {
+            let f = revotes(30);
+            let (mut vids, dummy) = ids_of(&f);
+            vids[5] = [0xAB; 32];
+            let (p, mut a) = forged(&f, &vids, &dummy, |_, _| {});
+            let ch = Challenges::derive(&Prover::new(&p, CAPS, &a).t);
+            let v = ch
+                .inverse(&census_fields(&words(&vids[5]), Val::ZERO))
+                .unwrap();
+            a.census_fix = Some((0, v));
+            (p, a)
+        },
+        OOD,
+        &[C_PAD],
+    );
+}
+
+/// The unenrolled id's census message cancelled by shifting the sum `C_1` carries.
+#[test]
+fn neg_and_kill_boundary_sum_shifted() {
+    neg_and_kill(
+        || {
+            let f = revotes(45);
+            let (mut vids, dummy) = ids_of(&f);
+            vids[5] = [0xAB; 32];
+            let (p, mut a) = forged(&f, &vids, &dummy, |_, _| {});
+            let ch = Challenges::derive(&Prover::new(&p, CAPS, &a).t);
+            let v = ch
+                .inverse(&census_fields(&words(&vids[5]), Val::ZERO))
+                .unwrap();
+            a.acc_shift = Some((1, -v));
+            (p, a)
+        },
+        OOD,
+        &[H_COUT],
+    );
+}
+
+/// Two entries of one voter both selected.
+#[test]
+fn neg_and_kill_two_selected_per_voter() {
+    neg_and_kill(
+        || {
+            let f = revotes(31);
+            let (vids, dummy) = ids_of(&f);
+            forged(&f, &vids, &dummy, |b, _| b[2] = true)
+        },
+        OOD,
+        &[S_B],
+    );
+}
+
+/// The excluded last entry's voter has its earlier entry selected too.
+#[test]
+fn neg_and_kill_excluded_last_resurrects() {
+    neg_and_kill(
+        || {
+            let f = fixture(32, &[0, 1, 0, 2, 1, 2, 0, 1, 3], 4, 0, &[6]);
+            let (vids, dummy) = ids_of(&f);
+            forged(&f, &vids, &dummy, |b, _| b[2] = true)
+        },
+        OOD,
+        &[S_B],
+    );
+}
+
+/// The earlier of a voter's two adjacent sorted rows put last: `ord` decreases.
+#[test]
+fn neg_and_kill_earlier_entry_selected() {
+    neg_and_kill(
+        || {
+            let f = revotes(33);
+            let (vids, dummy) = ids_of(&f);
+            let same = |a: usize, b: usize| vids[a] == vids[b] && !dummy[a];
+            forged_order(&f, &vids, &dummy, |o| swap_adjacent(o, same), |_, _| {})
+        },
+        LOOKUP,
+        &[S_RANGE],
+    );
+}
+
+/// Two adjacent sorted rows of different voters swapped.
+#[test]
+fn neg_and_kill_unsorted() {
+    neg_and_kill(
+        || {
+            let f = revotes(34);
+            let (vids, dummy) = ids_of(&f);
+            let other = |a: usize, b: usize| vids[a] != vids[b];
+            forged_order(&f, &vids, &dummy, |o| swap_adjacent(o, other), |_, _| {})
+        },
+        LOOKUP,
+        &[S_RANGE],
+    );
+}
+
+/// Swaps the first adjacent pair of one chunk whose entries match `pick`.
+fn swap_adjacent(order: &mut [usize], pick: impl Fn(usize, usize) -> bool) {
+    let r = (0..order.len() - 1)
+        .find(|&r| r % CAPS.entries != CAPS.entries - 1 && pick(order[r], order[r + 1]))
+        .expect("a pair");
+    order.swap(r, r + 1);
+}
+
+/// A selected row claims the next row is the same voter (`same = 1` across two voters), which
+/// unselects it.
+#[test]
+fn neg_and_kill_same_voter_claimed() {
+    neg_and_kill(
+        || {
+            let f = revotes(35);
+            let (vids, dummy) = ids_of(&f);
+            let (p, a) = forged(&f, &vids, &dummy, |_, _| {});
+            let r = (0..a.sorted.len() - 1)
+                .find(|&r| {
+                    let (x, y) = (&a.sorted[r], &a.sorted[r + 1]);
+                    r % 8 != 7 && x.bit && x.vid != y.vid && y.ord > x.ord
+                })
+                .expect("a selected row before a later-offered other voter");
+            let k = (0..p.n()).find(|&k| p.ords[k] == a.sorted[r].ord).unwrap();
+            let (p, mut a) = forged(&f, &vids, &dummy, |b, _| b[k] = false);
+            a.pos[r] = Some(8);
+            (p, a)
+        },
+        OOD,
+        &[S_ORD],
+    );
+}
+
+/// The same cheat with `same` claimed by an ordering position whose difference is negative.
+#[test]
+fn neg_and_kill_two_selected_by_a_false_difference() {
+    neg_and_kill(
+        || {
+            let f = revotes(36);
+            let (vids, dummy) = ids_of(&f);
+            let (_, a) = forged(&f, &vids, &dummy, |_, _| {});
+            let r = (0..a.sorted.len() - 1)
+                .find(|&r| {
+                    r % 8 != 7 && a.sorted[r].vid == a.sorted[r + 1].vid && !a.sorted[r].dummy
+                })
+                .expect("a revote");
+            let k = (0..f.p.n())
+                .find(|&k| f.p.ords[k] == a.sorted[r].ord)
+                .unwrap();
+            let (p, mut a) = forged(&f, &vids, &dummy, |b, _| b[k] = true);
+            a.pos[r] = Some(0);
+            (p, a)
+        },
+        LOOKUP,
+        &[S_RANGE],
+    );
+}
+
+#[test]
+fn neg_and_kill_wrong_n_selected() {
+    neg_and_kill(
+        || {
+            let f = revotes(37);
+            let mut a = honest(&f);
+            a.n_selected += 1;
+            (f.p, a)
+        },
+        OOD,
+        &[H_FIN],
+    );
+}
+
+/// An excluded selected entry counted in `n_selected`.
+#[test]
+fn neg_and_kill_excluded_counted() {
+    neg_and_kill(
+        || {
+            let f = fixture(38, &[0, 1, 0, 2, 1, 2, 0, 1, 3], 4, 0, &[6]);
+            let mut a = honest(&f);
+            assert!(a.bit[6]);
+            a.n_selected += 1;
+            (f.p, a)
+        },
+        OOD,
+        &[H_FIN],
+    );
+}
+
+// --- the global permutation and the round-1 data ---
+
+/// A sorted row between two other voters claims another `ord`: the order still holds, the tuple
+/// is no entry's.
+#[test]
+fn neg_and_kill_sorted_tuple_modified() {
+    neg_and_kill(
+        || {
+            let f = revotes(39);
+            let mut a = honest(&f);
+            let r = (1..7)
+                .find(|&r| {
+                    let s = &a.sorted;
+                    s[r - 1].vid != s[r].vid && s[r + 1].vid != s[r].vid
+                })
+                .expect("a voter with one entry inside chunk 0");
+            a.sorted[r].ord += 1_000_000;
+            (f.p, a)
+        },
+        OOD,
+        &[H_PERM, S_PERM],
+    );
+}
+
+/// The entry side's `b` differs from the sorted row's.
+#[test]
+fn neg_and_kill_entry_bit_differs() {
+    neg_and_kill(
+        || {
+            let f = revotes(40);
+            let (vids, dummy) = ids_of(&f);
+            let (p, mut a) = forged(&f, &vids, &dummy, |b, _| b[1] = true);
+            let honest = select(&f.p, &vids).unwrap();
+            for row in &mut a.sorted {
+                row.bit = honest.b[(0..p.n()).find(|&k| p.ords[k] == row.ord).unwrap()];
+            }
+            (p, a)
+        },
+        OOD,
+        &[H_PERM, S_PERM],
+    );
+}
+
+/// A sorted row duplicated in place of another: rejected, by the order or the permutation.
+#[test]
+fn neg_duplicated_tuple() {
+    let f = revotes(41);
+    let mut a = honest(&f);
+    a.sorted[4] = a.sorted[3];
+    assert_rejected(|| run(&f.p, &a, &f.p), "");
+}
+
+/// The committed `b` limb of a sorted row differs from the one T_sort uses.
+#[test]
+fn neg_and_kill_commit_differs_from_data() {
+    neg_and_kill(
+        || {
+            let f = revotes(42);
+            let mut a = honest(&f);
+            let row = a.sorted[2];
+            let limb = u16::from(row.dummy) + 2 * u16::from(!row.bit);
+            a.commit_tweak = Some((0, 8 + 19 * 2 + 18, limb));
+            (f.p, a)
+        },
+        LOOKUP,
+        &[H_DATA, H_COMMIT, S_DATA, C_DATA],
+    );
+}
+
+#[test]
+fn neg_and_kill_commit_chain_broken() {
+    neg_and_kill(
+        || {
+            let f = revotes(43);
+            let mut a = honest(&f);
+            a.break_chain = Some(0);
+            (f.p, a)
+        },
+        OOD,
+        &[H_CHAIN],
+    );
+}
+
+/// `C_1` carries another first row for chunk 1, so chunk 0's last row compares against it.
+#[test]
+fn neg_and_kill_boundary_row_forged() {
+    neg_and_kill(
+        || {
+            let f = straddling();
+            let (vids, dummy) = ids_of(&f);
+            let (_, a) = forged(&f, &vids, &dummy, |_, _| {});
+            let mut fake = a.sorted[8];
+            fake.vid[31] ^= 0x80;
+            fake.vid[0..4].copy_from_slice(&[0xFF; 4]);
+            let k = (0..f.p.n())
+                .find(|&k| f.p.ords[k] == a.sorted[7].ord)
+                .unwrap();
+            let (p, mut a) = forged(&f, &vids, &dummy, |b, _| b[k] = !dummy[k]);
+            a.fake_first = Some((1, fake));
+            (p, a)
+        },
+        LOOKUP,
+        &[H_BND, S_BND],
+    );
+}
