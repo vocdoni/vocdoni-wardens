@@ -536,7 +536,7 @@ pub fn tmss_schedule(
     w: &TmssWitness,
 ) -> Result<Vec<ShakePerm>, TmssError> {
     w.check(air)?;
-    let mut sched = shake_schedule(&pkg.election_id, &pkg.voter_id, &pkg.nonce, &w.keys)
+    let mut sched = shake_schedule(&pkg.election_id, &pkg.handle, &pkg.nonce, &w.keys)
         .map_err(|_| TmssError::Shape)?;
     let vid = voter_id_perm(&w.sk_v);
     let voter_id = Zeroizing::new(commitment(&vid.output));
@@ -757,7 +757,7 @@ pub(crate) mod testkit {
         /// kept, for splicing rows into `sched`.
         pub fn schedule_of(&self, nonce: &[u8; 32], keys: &[[u8; 32]]) -> Vec<ShakePerm> {
             let mut s =
-                shake_schedule(&self.pkg.election_id, &self.pkg.voter_id, nonce, keys).unwrap();
+                shake_schedule(&self.pkg.election_id, &self.pkg.handle, nonce, keys).unwrap();
             s.extend_from_slice(&self.sched[self.air.vid_row()..]);
             s
         }
@@ -1320,7 +1320,7 @@ mod tests {
         let mut nonce = c.pkg.nonce;
         nonce[0] ^= 0x80;
         let sched = c.schedule_of(&nonce, &c.wit.keys);
-        let ctx = ballot_ctx(&c.pkg.election_id, &c.pkg.voter_id, &nonce);
+        let ctx = ballot_ctx(&c.pkg.election_id, &c.pkg.handle, &nonce);
         assert_eq!(
             state_limb(&sched[0].input, 18),
             u64::from(ctx[0]) | u64::from(ctx[1]) << 8
@@ -1571,7 +1571,7 @@ mod tests {
     /// private voter_id, never `t`.
     fn credential_for_the_handle() -> Case {
         let mut c = honest_case(3, 2, 2);
-        c.cred = cred_words(&c.pkg.voter_id, WEIGHT);
+        c.cred = cred_words(&c.pkg.handle, WEIGHT);
         c
     }
 

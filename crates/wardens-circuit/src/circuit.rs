@@ -236,7 +236,7 @@ impl ElectionCircuit {
             return Err(ProveError::Package);
         }
         let vid = w.handle.voter_id();
-        if handle(eid, &vid, &w.handle.rho) != pkg.voter_id {
+        if handle(eid, &vid, &w.handle.rho) != pkg.handle {
             return Err(ProveError::Handle);
         }
         let weight = cred
@@ -546,7 +546,7 @@ mod l0_tests {
         let mut eid = pkg.election_id;
         eid[31] ^= 1;
         let mut t_pkg = pkg.clone();
-        t_pkg.voter_id = handle(&eid, &vid, &w.handle.rho);
+        t_pkg.handle = handle(&eid, &vid, &w.handle.rho);
         let res = l0().prove(&cfg, &t_pkg, &w, &cred);
         assert!(matches!(res, Err(ProveError::Handle)), "{res:?}");
         let m = || mldsa(l0().vk(), &pkg.election_id, &vid, WEIGHT, &cred.signature);

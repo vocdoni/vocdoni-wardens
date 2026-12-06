@@ -107,6 +107,7 @@ fn build(
         census_root: census_root(&census).expect("census"),
         census_size,
         committee: wardens.iter().map(|w| warden_id(&w.public_key())).collect(),
+        revotes: Default::default(),
     };
     let seeds: Vec<KemSeed> = (0..nu).map(|_| KemSeed::generate(&mut rng)).collect();
     let keys = seeds
@@ -294,7 +295,7 @@ mod tests {
         assert_eq!(pv.len(), num_public_values(5, 2));
         assert_eq!(pv.len(), 8 + 96 + 8 + 8 + 10 + 40);
         assert_eq!(pv_h(5, 2), 130);
-        let ctx = wardens_crypto::ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
+        let ctx = wardens_crypto::ballot_ctx(&pkg.election_id, &pkg.handle, &pkg.nonce);
         assert_eq!(pv[PV_CTX..PV_CTX + 8], words_le(&ctx));
         assert_eq!(PV_CTX + 8, PV_PKG_DIGEST);
         // The digest the hub computes over the builder's bytes.
@@ -306,7 +307,7 @@ mod tests {
         let t = witness.handle.handle(&pkg.election_id);
         assert_eq!(
             (t, witness.handle.voter_id()),
-            (pkg.voter_id, f.voter_id(1))
+            (pkg.handle, f.voter_id(1))
         );
         assert_eq!(pv[PV_HANDLE + 31], u64::from(t[31]));
         assert_eq!(pv[PV_NONCE], u64::from(pkg.nonce[0]));

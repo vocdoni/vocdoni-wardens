@@ -276,6 +276,7 @@ mod tests {
             census_root: [9; 32],
             census_size: 1000,
             committee: (1..=5).map(|i| [i; 32]).collect(),
+            revotes: Default::default(),
         }
     }
 

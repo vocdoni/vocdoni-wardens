@@ -66,7 +66,7 @@ pub fn package_bytes(pkg: &Package) -> Vec<u8> {
     let mut w = Writer::with_capacity(len);
     w.u8(PACKAGE_VERSION)
         .raw(&pkg.election_id)
-        .raw(&pkg.voter_id)
+        .raw(&pkg.handle)
         .raw(&pkg.nonce);
     for &e in &pkg.e {
         w.fp(e);
@@ -100,12 +100,12 @@ pub fn public_values(p: &StarkElectionParams, pkg: &Package) -> Result<Vec<u64>,
     }
     let mut pv = Vec::with_capacity(num_public_values(nu, lanes));
     pv.extend(words_le(&p.digest()));
-    for bytes in [&pkg.election_id, &pkg.voter_id, &pkg.nonce] {
+    for bytes in [&pkg.election_id, &pkg.handle, &pkg.nonce] {
         pv.extend(bytes.iter().map(|&b| u64::from(b)));
     }
     pv.extend(words_le(&ballot_ctx(
         &pkg.election_id,
-        &pkg.voter_id,
+        &pkg.handle,
         &pkg.nonce,
     )));
     pv.extend(words_le(&pkg_digest(&package_bytes(pkg))));

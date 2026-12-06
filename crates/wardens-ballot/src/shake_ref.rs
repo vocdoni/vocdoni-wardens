@@ -191,6 +191,7 @@ mod tests {
             census_root: [0; 32],
             census_size: 1,
             committee: vec![],
+            revotes: Default::default(),
         };
         let keys = VerifiedKeySet {
             params,
