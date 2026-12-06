@@ -197,12 +197,12 @@ flowchart LR
   builds package v4 under `t = SHAKE256(76 02 07 00 || eid || voter_id || rho)[0..32]`, proves it
   and returns `BallotEnvelope::verified(package, (voter_id, rho), proof)`. Nothing keeps `rho`
   (ruling RM7). Two envelopes of one voter share no field outside the opening, which only the hub
-  sees (tested).
+  sees; the voter id is in no package or proof byte (tested).
 - **Admission.** The hub checks the proof and that the opening gives `t` and names a census or
   dummy id, keeps the opening sealed and never serves it. Every `epoch_secs` it ends an epoch: a
   uniformly random number of dummy ballots in `dummies_min..=dummies_max`, each a real ballot STARK
   proved by `node::dummy::StarkDummyProver` from a dummy's `sk_v` and CSP credential (handed to the
-  hub by the organizer in `CreateElection.dummies`), then the epoch's submissions and re-admitted
+  hub by the organizer in `CreateElection.dummies`, checked first with `node::dummy::check_dummy`), then the epoch's submissions and re-admitted
   packages in a random order, answered together at the boundary. Nothing at admission depends on a
   voter's other packages.
 - **Zero packages.** At the key ceremony each warden deals, through `zero::wardens::WardensZeroProver`,
@@ -263,6 +263,13 @@ The voter pays one ballot proof per ballot (1.0 to 1.6 s native, 2.2 to 3.6 s in
 - Intake order (RA1). Which of a voter's ballots is last is the hub's word.
 - Non-impersonation rests on `sk_v`. A voter who hands over `sk_v` and its login hands over its
   vote; the CSP, which never sees `sk_v`, cannot ballot in the voter's name.
+- `n_selected` is public: it counts the voters whose last ballot counts. A coercer who knows how
+  many distinct voters took part can tell from it whether some revote happened, not whose.
+- Dummy ballots. The hub proves each dummy's least valid ballot (`ballot::mode::filler_ballot`, a
+  bounded complete search); a policy whose mode has none is refused at registration, and the
+  organizer checks each dummy's credential and weight with `node::dummy::check_dummy` before
+  `CreateElection` (the hub has no hook to refuse a dummy there; one that fails would hold every
+  epoch that draws it).
 - Data rules for a hub run as a service. Keep no per-member participation views or logs; the
   organizer sees `n_selected` and the tally only. Never serve, log or back up the openings, the
   intake numbers or `<data_dir>/secrets`, and keep backups of `hub.db` away from the key files; the
@@ -336,14 +343,16 @@ minutes on two test threads):
   complaint and the voter's earlier ballot is not counted either (`n_selected` drops by one,
   `Excluded` and `Included`); three bad ciphertexts rejected at admission by real complaint proofs;
   `min_selected` above the turnout fails the election `BelowMinSelected` with no selection
-  published; a hub that changes one published flag gets no freeze ack (`TallyTimeout`; with an
-  accept-all selection verifier the same run ends `Inconsistent`); one warden down at the close
+  published; a hub that changes one published flag gets no freeze ack (`TallyTimeout`), while
+  wardens with an accept-all selection verifier ack it and the run ends `Inconsistent`; a warden
+  whose zero package fails its zero proof keeps the election from `Ready` (`CeremonyTimeout`); one warden down at the close
   still finishes on 2θ − 1 = 3 proven sums; at ν = 7, θ = 3 a warden that signs its sum plus one and
   one that replays another's proof are rejected and five sums tally; a hub that alters `e` or
   replays a logged package gets no custody; a lying NACK is re-admitted; a forged complaint is
   refused; and the acceptance test (ruling RH7) with real ballot and dummy proofs, clocked 8 s
   epochs and seeded epoch draws: a run where the watched voter votes again and one where another voter votes instead show
-  a coercer the same answers, statuses, boundary timing, batch sizes, package sizes and errors.
+  a coercer the same answers, statuses, boundary timing, batch sizes, package sizes and errors,
+  and proof sizes within one 32 KiB band.
 
 `crates/node/tests/smoke.rs` starts the hub and four wardens from their command lines and runs a
 verified election with 4 s epochs, one or two dummies each, a revote and a bad ciphertext.
