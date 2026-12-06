@@ -323,8 +323,8 @@ valid ballot proof.
 ### Tests
 
 `crates/e2e` runs real elections in one process (a hub and ν warden nodes, every real proof
-system, ν = 4, θ = 2, eight weighted voters at most, a dummy ballot per epoch; about 2.5 minutes on
-two test threads):
+system, ν = 4, θ = 2, eight weighted voters at most, one or two dummy ballots per epoch; about 2.5
+minutes on two test threads):
 
 - `full.rs`: CSP issuance (half by email code), three revotes of two voters in later epochs, four
   forged envelopes refused at admission (another voter's proof, no proof, a foreign CSP key, a voter
@@ -341,12 +341,12 @@ two test threads):
   still finishes on 2θ − 1 = 3 proven sums; at ν = 7, θ = 3 a warden that signs its sum plus one and
   one that replays another's proof are rejected and five sums tally; a hub that alters `e` or
   replays a logged package gets no custody; a lying NACK is re-admitted; a forged complaint is
-  refused; and the acceptance test (ruling RH7) with real ballot and dummy proofs and clocked 8 s
-  epochs: a run where the watched voter votes again and one where another voter votes instead show
+  refused; and the acceptance test (ruling RH7) with real ballot and dummy proofs, clocked 8 s
+  epochs and seeded epoch draws: a run where the watched voter votes again and one where another voter votes instead show
   a coercer the same answers, statuses, boundary timing, batch sizes, package sizes and errors.
 
 `crates/node/tests/smoke.rs` starts the hub and four wardens from their command lines and runs a
-verified election with 4 s epochs, dummies, a revote and a bad ciphertext.
+verified election with 4 s epochs, one or two dummies each, a revote and a bad ciphertext.
 
 ## Architecture
 
@@ -366,11 +366,11 @@ verified election with 4 s epochs, dummies, a revote and a bad ciphertext.
 The vocdoni-wardens crates come in as git dependencies of
 [vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens). For now a temporary
 `[patch."https://github.com/vocdoni/vocdoni-wardens"]` block in the root `Cargo.toml` points all
-six at a local snapshot of its `feat/hidden-revotes` branch (`b4c2216`: package v4 handles and
-openings, epochs and dummies, flag keys, zero packages, the selection, the freeze with the
-selection and zero set, tally v2 traits, `verify_ballot_included`, the keystore), until that
-branch is merged and the git revs can point at it; a checkout elsewhere needs the block's paths
-changed.
+six at a local snapshot of its `feat/hidden-revotes` branch (`42844cf`: package v4 handles and
+openings, epochs and dummies with `dummies_max > dummies_min` and the entry capacity rule, flag
+keys, zero packages with their dealers, the selection the hub verifies itself, the freeze with the
+selection and zero set, tally v2 traits, `verify_ballot_included`, the keystore), until that branch
+is merged and the git revs can point at it; a checkout elsewhere needs the block's paths changed.
 
 The proof has six tables. Each one does one job and passes values to the others over LogUp
 buses with tagged tuples:
@@ -504,7 +504,9 @@ seven warden nodes in one process, every real proof system, P16, one thread per 
 `parallel` feature), 8 fields (2 lanes), 200 weighted voters, 40 revotes (20 %), ν = 7, θ = 3, 25
 ballots per epoch and 1 to 3 dummy ballots per epoch, in a `MemoryMax=22G` scope on the machine
 above (shared, load about 5). The tally proofs run one at a time, so each warden's figure is its
-own; in a deployment the wardens prove in parallel on their own machines. 261 entries were logged
+own; in a deployment the wardens prove in parallel on their own machines. Measured against the
+wardens snapshot `b4c2216`, not re-run on `42844cf` (which leaves the timed proofs unchanged and
+adds the hub's own check of the selection proof). 261 entries were logged
 (240 ballots, 21 dummies) in 11 epochs (10 submissions and the close).
 
 | Step | Count | Mean | Max | Notes |
@@ -561,7 +563,7 @@ hand"), with the proof systems of this repository always injected:
 
 | Binary | Injected | Extra flags |
 |---|---|---|
-| `wardens-hub-verified` | `StarkValidator` for every election, `StarkDummyProver` over it, `WardensSelectionProver`, `WardensZeroVerifier`, `WardensTallyVerifier`, `WardensComplaintVerifier` | `--policy-dir`, `--policy-rescan-secs`, `--max-quarantine`, `--max-held-per-warden`, `--max-unproven-nacks`, `--silent-batches` and the verified timers: `--ready-deadline-secs`, `--max-tally-deadline-secs`, `--quarantine-timeout-secs`, `--nack-grace-secs`, `--reconnect-grace-secs`, `--progress-stall-secs`, `--selection-deadline-secs` |
+| `wardens-hub-verified` | `StarkValidator` for every election, `StarkDummyProver` over it, `WardensSelectionProver`, `WardensSelectionVerifier` (the hub checks its own selection output), `WardensZeroVerifier`, `WardensTallyVerifier`, `WardensComplaintVerifier` | `--policy-dir`, `--policy-rescan-secs`, `--max-quarantine`, `--max-held-per-warden`, `--max-unproven-nacks`, `--silent-batches` and the verified timers: `--ready-deadline-secs`, `--max-tally-deadline-secs`, `--quarantine-timeout-secs`, `--nack-grace-secs`, `--reconnect-grace-secs`, `--progress-stall-secs`, `--selection-deadline-secs` |
 | `warden-verified` | its own `StarkValidator`, `WardensZeroProver`, `WardensTallyProver`, `WardensComplaintProver`, `WardensSelectionVerifier`, `WardensZeroVerifier`, `WardensComplaintVerifier` | `run`: `--policy-dir`, `--policy-rescan-secs`, `--complaint-threads`, `--progress-interval-secs`; `policy --file F` checks a signed policy file and prints what it commits to (with the revote params: dummies, epoch length, dummies per epoch, intake, `min_selected`) and its signer; `policy sign --key K --input P --out-dir D` signs one (organizer side) |
 
 The epochs, the dummies and `min_selected` are election params (`RevoteParams`), signed by the
