@@ -736,7 +736,8 @@ pub(crate) fn encode_blob(b: &Blob) -> Result<Vec<u8>, SelectionError> {
     Ok(out)
 }
 
-/// Strict decoding of a blob of `m` chunks: size cap first, then the version, no trailing bytes.
+/// Strict decoding of a blob of `m` chunks: size cap first, then the version, no trailing bytes,
+/// and the body must be the blob's own encoding.
 pub(crate) fn decode_blob(bytes: &[u8], m: usize) -> Result<Blob, SelectionError> {
     let cap = m
         .checked_mul(MAX_CHUNK_PROOF_BYTES + CHUNK_FRAMING)
@@ -751,6 +752,7 @@ pub(crate) fn decode_blob(bytes: &[u8], m: usize) -> Result<Blob, SelectionError
             if !rest.is_empty() {
                 return Err(SelectionError::Wire("trailing bytes"));
             }
+            canonical(&blob, body)?;
             Ok(blob)
         }
         Some(_) => Err(SelectionError::Wire("unsupported version")),
@@ -766,7 +768,7 @@ pub fn encode_chunk(p: &BatchProof<Config>) -> Result<Vec<u8>, SelectionError> {
     Ok(out)
 }
 
-/// Strict decoding of one chunk proof: size cap first, no trailing bytes.
+/// Strict decoding of one chunk proof: size cap first, no trailing bytes, its own encoding.
 pub fn decode_chunk(bytes: &[u8]) -> Result<BatchProof<Config>, SelectionError> {
     if bytes.len() > MAX_CHUNK_PROOF_BYTES {
         return Err(SelectionError::Wire("chunk proof over the size cap"));
@@ -775,5 +777,14 @@ pub fn decode_chunk(bytes: &[u8]) -> Result<BatchProof<Config>, SelectionError> 
     if !rest.is_empty() {
         return Err(SelectionError::Wire("trailing bytes"));
     }
+    canonical(&proof, bytes)?;
     Ok(proof)
+}
+
+/// `bytes` re-encode from `value` exactly, so each value has one accepted byte string.
+fn canonical<T: Serialize>(value: &T, bytes: &[u8]) -> Result<(), SelectionError> {
+    match postcard::serialize_with_flavor(value, circuit::wire::Exact::new(bytes)) {
+        Ok(true) => Ok(()),
+        _ => Err(SelectionError::Wire("non-canonical encoding")),
+    }
 }

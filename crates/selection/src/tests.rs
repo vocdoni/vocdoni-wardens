@@ -413,9 +413,113 @@ fn mutated_proofs_never_panic() {
     }
 }
 
+/// `bytes` with the one-byte varint at `at` spelled in two bytes: postcard decodes it as before.
+fn overlong(bytes: &[u8], at: usize) -> Vec<u8> {
+    assert!(bytes[at] < 0x80, "a one-byte varint");
+    let mut out = bytes[..at].to_vec();
+    out.extend([bytes[at] | 0x80, 0x00]);
+    out.extend_from_slice(&bytes[at + 1..]);
+    out
+}
+
+/// One accepted byte string per proof: an overlong varint in the blob (`n_selected`) or inside a
+/// chunk proof (its last `degree_bits`) decodes to the same value and is refused.
+#[test]
+fn wire_is_canonical() {
+    let f = revotes(19);
+    let proof = prove_with_caps(&f.p, &f.w, CAPS).unwrap();
+    verify(&f.p, &proof).unwrap();
+    let b = decode_blob(&proof, 2).unwrap();
+    let long = overlong(&proof, 1);
+    assert_eq!(
+        postcard::from_bytes::<Blob>(&long[1..]).unwrap().n_selected,
+        b.n_selected
+    );
+    assert!(matches!(
+        verify(&f.p, &long),
+        Err(SelectionError::Wire("non-canonical encoding"))
+    ));
+    // `degree_bits` ends 17 bytes before the end: the lookup PoW witness (tag and 8 bytes) and
+    // the out-of-domain one (8 bytes) follow.
+    let inner = &b.chunks[1].proof;
+    let at = inner.len() - 18;
+    let last = decode_chunk(inner).unwrap().degree_bits.last().copied();
+    assert_eq!(Some(usize::from(inner[at])), last);
+    let mut c = b.clone();
+    c.chunks[1].proof = overlong(inner, at);
+    assert_eq!(
+        postcard::from_bytes::<p3_batch_stark::BatchProof<circuit::config::Config>>(
+            &c.chunks[1].proof
+        )
+        .unwrap()
+        .degree_bits
+        .last()
+        .copied(),
+        last
+    );
+    assert!(matches!(
+        verify(&f.p, &encode_blob(&c).unwrap()),
+        Err(SelectionError::Wire("non-canonical encoding"))
+    ));
+}
+
 fn blob(f: &Fixture) -> Blob {
     let proof = prove_with_caps(&f.p, &f.w, CAPS).unwrap();
     decode_blob(&proof, 2).unwrap()
+}
+
+/// Structured edits of a decoded chunk proof, re-encoded canonically and given to
+/// `verify_with_caps` itself (no `catch_unwind`): each is refused, none panics.
+#[test]
+fn mutated_batch_proofs_are_refused() {
+    use p3_batch_stark::BatchProof;
+    use p3_lookup::LookupTerminal;
+
+    type Edit = fn(&mut BatchProof<circuit::config::Config>);
+    let f = revotes(20);
+    let b = blob(&f);
+    let edits: [(&str, Edit); 14] = [
+        ("degree bits + 1", |p| p.degree_bits[0] += 1),
+        ("degree bits 0", |p| p.degree_bits[1] = 0),
+        ("degree bits 63", |p| p.degree_bits[2] = 63),
+        ("degree bits dropped", |p| p.degree_bits.truncate(4)),
+        ("degree bits added", |p| p.degree_bits.push(7)),
+        ("terminal dropped", |p| p.lookup_terminals[0] = None),
+        ("terminals swapped", |p| p.lookup_terminals.swap(0, 1)),
+        ("terminal added", |p| {
+            p.lookup_terminals
+                .push(Some(LookupTerminal(Challenge::ONE)))
+        }),
+        ("lookup witness dropped", |p| p.lookup_pow_witness = None),
+        ("lookup witness + 1", |p| {
+            p.lookup_pow_witness = p.lookup_pow_witness.map(|w| w + Val::ONE)
+        }),
+        ("ood witness + 1", |p| p.ood_pow_witness += Val::ONE),
+        ("instance dropped", |p| {
+            drop(p.opened_values.instances.pop())
+        }),
+        ("trace opening dropped", |p| {
+            let v = &mut p.opened_values.instances[1].base_opened_values.trace_local;
+            v.truncate(v.len() - 1);
+        }),
+        ("permutation commitment dropped", |p| {
+            p.commitments.permutation = None
+        }),
+    ];
+    for x in 0..2 {
+        for (what, edit) in edits {
+            let mut proof = decode_chunk(&b.chunks[x].proof).unwrap();
+            edit(&mut proof);
+            let mut c = b.clone();
+            c.chunks[x].proof = postcard::to_allocvec(&proof).unwrap();
+            let bytes = encode_blob(&c).unwrap();
+            match catch_unwind(AssertUnwindSafe(|| verify(&f.p, &bytes))) {
+                Ok(Err(_)) => {}
+                Ok(Ok(_)) => panic!("chunk {x}, {what}: accepted"),
+                Err(_) => panic!("chunk {x}, {what}: panicked"),
+            }
+        }
+    }
 }
 
 #[test]

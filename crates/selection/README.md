@@ -54,7 +54,10 @@ verify_selection(&public, &proof) -> Result<u64 /* n_selected */, SelectionError
 ```
 
 `prove_selection` checks the whole relation natively first (`native::check_witness`), and verifies
-the blob before returning it. `verify_selection` never panics (`catch_unwind`). The hub makes the
+the blob before returning it. `verify_selection` turns a panic into `SelectionError::Panic`
+(`catch_unwind`), which needs `panic = "unwind"`: under `panic = "abort"`, wasm32's default, a panic
+aborts instead. The tests find none (`mutated_proofs_never_panic`, and
+`mutated_batch_proofs_are_refused`, which calls the verifier without the guard). The hub makes the
 flags with `native::masked_flags` and the coefficients with `native::flag_poly` (coefficient
 `c ≥ 1` of `F_k` is a BLAKE3 PRF of the seed, `k` and `c`; hub-internal, no verifier sees it).
 
@@ -102,8 +105,10 @@ with chunk `x + 1`'s first.
 
 **Wire.** `SELECTION_PROOF_VERSION || postcard({ n_selected, [(D_x, C_{x+1} unless last, chunk
 proof)] })`, version `0x84` (P16) or `0x83` (P8). The verifier checks the public input, caps the
-blob at `m·(3 MiB + 96) + 32` bytes before decoding, refuses another chunk count or a boundary on
-the wrong chunk, derives `T`, and verifies every chunk against the public side it builds itself.
+blob at `m·(3 MiB + 96) + 32` bytes before decoding, requires the blob and every chunk proof to
+re-encode to exactly their bytes (postcard decodes overlong varints, so this makes one byte string
+per proof), refuses another chunk count or a boundary on the wrong chunk, derives `T`, and verifies
+every chunk against the public side it builds itself.
 
 **Hard cap.** Until the cross-chunk design is audited (RC2), `N ≤ MAX_ENTRIES = 2^16` and
 `|census| + |dummies| ≤ 2^20`; the verifier refuses more. The wardens params and the hub must
@@ -291,15 +296,18 @@ What the numbers say:
   last entry, `ord` deciding over `k`), the public checks.
 - Honest proofs: revotes, dummies and an exclusion over two chunks; an excluded last entry whose
   voter's earlier entry stays unselected; a single voter; a single entry; all dummies; the empty log
-  (with and without lists), whose chunk 0 still opens the tags; census-only chunks (five chunks); a voter whose entries straddle a
-  chunk boundary in sorted order; the public API at the protocol capacities with `min_selected`.
+  (with and without lists), whose chunk 0 still opens the tags; census-only chunks (five chunks); a
+  voter whose entries straddle a chunk boundary in sorted order; the public API at the protocol
+  capacities with `min_selected`.
 - Security: every chunk shape for every `1 ≤ θ ≤ ν ≤ 16` keeps `100 + log2(512)` bits with its
   terms summed under `SELECTION_PROFILE` and not under the ballot's parameters; a whole proof keeps
   100 bits at the caps (census-only tails included); `T` binds the capacities.
 - ZK: `terminals_are_masked`, `two_proofs_differ`.
-- Robustness: strict wire, size cap, an overflowing length prefix, truncations and 120 byte flips
-  (never a panic), chunks swapped, dropped, added, relabelled or spliced from another statement,
-  another `C_1`, `D_0` or `n_selected`, public inputs changed after proving.
+- Robustness: strict wire, size cap, an overflowing length prefix, overlong varints in the blob and
+  in a chunk proof, truncations and 120 byte flips (never a panic), 14 structured edits of each
+  decoded chunk proof given to the unguarded verifier, chunks swapped, dropped, added, relabelled
+  or spliced from another statement, another `C_1`, `D_0` or `n_selected`, public inputs changed
+  after proving.
 - Negative tests built from an `Assignment` without the honest witness path, each rejected, and each
   with a kill test (the cheat verifies with the named groups off): wrong opening (`H-OUT`); tag
   from another key (`H-OUT`); pads from another key (`H-KEY`); pad block shifted (`H-CONST`);
