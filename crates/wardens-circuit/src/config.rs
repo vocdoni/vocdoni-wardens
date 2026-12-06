@@ -255,14 +255,14 @@ mod tests {
     use crate::wire::{decode_proof, encode_proof};
 
     /// F2's (ν, θ, n, max_weight, L): the bound depends only on the largest height and on log2
-    /// of the summed widths, and these reach both Keccak heights (ν = 11, 12), the widest T_tmss
+    /// of the summed widths, and these reach both Keccak heights (ν = 9, 10), the widest T_tmss
     /// (L = 6) and the widest T_ballot (n = 8).
     const SHAPES: [(u8, u8, u8, u64, u8); 8] = [
         (1, 1, 1, 1 << 30, 1),
         (5, 3, 2, 1 << 30, 2),
         (5, 5, 6, 1 << 30, 6),
-        (11, 11, 6, 1 << 30, 6),
-        (12, 12, 6, 1 << 30, 6),
+        (9, 9, 6, 1 << 30, 6),
+        (10, 10, 6, 1 << 30, 6),
         (16, 16, 1, 1 << 30, 1),
         (16, 16, 6, 1 << 30, 6),
         (16, 16, 8, 1 << 20, 4),

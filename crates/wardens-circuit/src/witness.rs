@@ -7,6 +7,7 @@ use ballot::mode::{BallotError, check_ballot};
 use ballot::packing::PackError;
 use ballot::params::StarkElectionParams;
 use ballot::shake_ref::{ShakePerm, commitment, mask_lane};
+use ballot::witness::VoterWitness;
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
 use wardens_crypto::{Fp, eval_poly};
@@ -21,7 +22,7 @@ use crate::tables::keccak::keccak_trace;
 use crate::tables::poly::poly_trace;
 use crate::tables::sib::{SibError, sib_trace};
 use crate::tables::sponge::{SPONGE_PERMS, SpongeError, sponge_trace};
-use crate::tables::tmss::{TmssError, TmssWitness, tmss_perm, tmss_schedule, tmss_trace};
+use crate::tables::tmss::{TmssError, TmssWitness, check_schedule, tmss_schedule, tmss_trace};
 use crate::tables::{Table, fill_ring};
 
 /// Why a witness cannot be proved. Carries no witness value.
@@ -54,23 +55,24 @@ pub struct BallotWitness {
     votes: Zeroizing<Vec<u64>>,
     weight: u64,
     tmss: TmssWitness,
-    /// The permutations T_tmss proves, in row order.
+    /// The permutations T_tmss proves, in row order: the streams, voter_id, the handle.
     sched: Vec<ShakePerm>,
     /// The credential's ML-DSA witness, for T_poly, T_keccak, T_sponge and T_sib.
     mldsa: Option<Box<MldsaWitness>>,
 }
 
 impl BallotWitness {
-    /// Checks `w` against the policy and `pkg`: shape, nonce, votes unpacked from the Shamir
+    /// Checks `vw` against the policy and `pkg`: shape, nonce, votes unpacked from the Shamir
     /// constants `coeffs[l][0]` under the mode, and every `e` and `h` recomputed from the
-    /// permutations T_tmss proves.
+    /// permutations T_tmss proves. The handle is checked with the credential, by the caller.
     pub fn new(
         p: &StarkElectionParams,
         st: &Statement,
         pkg: &Package,
-        w: &PackageWitness,
+        vw: &VoterWitness,
         weight: u64,
     ) -> Result<BallotWitness, WitnessError> {
+        let w = &vw.package;
         let (nu, theta) = (p.wardens.nu, usize::from(p.wardens.theta));
         let lanes = usize::from(p.packing().lanes);
         if w.coeffs.len() != lanes
@@ -94,10 +96,11 @@ impl BallotWitness {
                 .map_err(WitnessError::Unpack)?,
         );
         check_ballot(&p.mode, &votes, weight, p.max_weight).map_err(WitnessError::Ballot)?;
-        let tmss = TmssWitness::from_package(w, weight);
+        let tmss = TmssWitness::from_package(vw, weight);
         let air = st.tmss().ok_or(WitnessError::UnsupportedTable)?;
         let sched = tmss_schedule(air, pkg, &tmss).map_err(WitnessError::Table)?;
-        if !opens(&sched, w, pkg, lanes) {
+        let streams = sched.get(..usize::from(nu)).ok_or(WitnessError::Shape)?;
+        if !opens(streams, w, pkg, lanes) {
             return Err(WitnessError::Package);
         }
         Ok(BallotWitness {
@@ -121,12 +124,10 @@ impl BallotWitness {
         let mldsa = self.mldsa.as_deref();
         let sponge = (mldsa.and_then(|m| m.keccak_inputs.get(..SPONGE_PERMS)))
             .ok_or(WitnessError::Credential)?;
-        // Permutation-index order: the ML-DSA sponge, then T_tmss's rows (`tmss_perm`).
-        let in_order =
-            (sched.iter().enumerate()).all(|(r, s)| tmss_perm(s.warden) == SPONGE_PERMS + r);
-        if !in_order {
-            return Err(WitnessError::Table(TmssError::Schedule));
-        }
+        // Permutation-index order: the ML-DSA sponge, then T_tmss's rows, row `r` at index
+        // `SPONGE_PERMS + r`.
+        let air = st.tmss().ok_or(WitnessError::UnsupportedTable)?;
+        check_schedule(air, sched).map_err(WitnessError::Table)?;
         let mut keccak: Zeroizing<Vec<[u64; 25]>> =
             Zeroizing::new(Vec::with_capacity(SPONGE_PERMS + sched.len()));
         keccak.extend_from_slice(sponge);

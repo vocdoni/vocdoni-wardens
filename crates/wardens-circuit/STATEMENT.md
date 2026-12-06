@@ -26,17 +26,19 @@ order: table `i` receives the blind pair of table `i−1 mod m`.
 
 | Instances in order | Public beyond §Public values |
 |---|---|
-| Ballot, Tmss, Keccak (`10 + ν` perms), Sponge (perms 0..9), Sib, Poly | — |
+| Ballot, Tmss, Keccak (`10 + ν + 2` perms), Sponge (perms 0..9), Sib, Poly | — |
 
-Proof bytes: `PROOF_VERSION (0x04 for P8, 0x14 for P16) || postcard(BatchProof)`. The size cap applies before decoding;
-trailing or missing bytes and any other version are rejected, the package v2 statement's `0x03` and `0x13` included.
+Proof bytes: `PROOF_VERSION (0x05 for P8, 0x15 for P16) || postcard(BatchProof)`. The size cap applies before decoding;
+trailing or missing bytes and any other version are rejected, the package v3 statement's `0x04` and `0x14` (public
+voter_id) and the package v2 statement's `0x03` and `0x13` included.
 
 Verification, in order: decode the proof; the statement and its setup are the election's, built
 once from the policy and the trusted CSP key (`tr` for T_sponge, `Â`, `T̂` for T_poly); public
 values from the package and the policy, `ctx` and the package digest computed there (§Public
 values); `stark::verify`; then the LogUp `β` check of §BLIND. Nothing of the credential is public
 or checked natively: the full chain `(eid, voter_id, weight)` → `μ` → `c̃'` → `c` → `w1` is in the
-STARK (§R-CRED, §SPONGE, §SIB, §R-MLDSA).
+STARK (§R-CRED, §SPONGE, §SIB, §R-MLDSA), and so is voter_id itself, derived from the voter's
+enrolment secret and hidden behind the public handle `t` (§R-HANDLE).
 The prover maps a credential whose SampleInBall exhausts one squeeze block to
 `ProveError::Exhausted`.
 
@@ -50,15 +52,16 @@ ciphertext count. A word is the LE u32 of 4 bytes; total `120 + νL + 8ν`.
 |---|---|---|
 | 0 | 8 | params_digest words of the policy |
 | 8 | 32 | eid bytes |
-| 40 | 32 | voter_id bytes (`TMSS-CRED`) |
+| 40 (`PV_HANDLE`) | 32 | handle bytes `t`, the package's identity field (`HDL-T`) |
 | 72 | 32 | nonce bytes |
-| 104 (`PV_CTX`) | 8 | words of `ctx = ballot_ctx(eid, voter_id, nonce)` (`TMSS-BLK`) |
+| 104 (`PV_CTX`) | 8 | words of `ctx = ballot_ctx(eid, t, nonce)` (`TMSS-BLK`) |
 | 112 (`PV_PKG_DIGEST`) | 8 | words of `pkg_digest(package_bytes(pkg))` (transcript only) |
 | 120 (`PV_E`) | `νL` | `e_{i,l}`, warden-major (`MASK-E`) |
 | `120 + νL` | `8ν` | words of `h_i` (`COM-H`) |
 
-No constraint reads the eid or nonce bytes: eid is a T_sponge constant from the policy (§R-CRED)
-and the nonce enters through `ctx`, which only the verifier computes. A proof whose nonce bytes
+No constraint reads the eid or nonce bytes: eid is a T_sponge and T_tmss constant from the policy
+(§R-CRED, §R-HANDLE) and the nonce enters through `ctx`, which only the verifier computes.
+voter_id is not a public value; it enters them only through `t`. A proof whose nonce bytes
 and package digest are another package's but whose `ctx` is its own satisfies every constraint
 and is rejected for that package (`ctx_is_recomputed_from_the_package_nonce`). All public values
 enter the transcript.
@@ -136,37 +139,40 @@ The receiver (T_tmss) takes `lane_l` as the Shamir constant `a_{l,0}` and `weigh
 ## §R-SHA
 
 Table T_tmss (`tables/tmss.rs`), height 128: row `i−1` holds the stream permutation of warden
-`i = 1..ν` (`ballot::shake_ref::shake_schedule`, wardens package v3); rows `≥ ν` are unused. Each
+`i = 1..ν` (`ballot::shake_ref::shake_schedule`, wardens package v3), row ν the voter_id
+permutation and row `ν+1` the handle permutation (§R-HANDLE); rows `≥ ν+2` are unused. Each used
 row is one Keccak-f permutation of a fresh state that absorbs one padded SHAKE256 rate block (136
-bytes): `H(i) || K_i || ctx`, `0x1F` in byte 68, zeros and `0x80` in byte 135, with
-`H(i) = 76 02 04 i` (format 0x02, stream kind 0x04) and `ctx = ballot_ctx(eid, voter_id, nonce)`
-(wardens BLAKE3 `h`, 32 bytes; computed by the verifier, never proved). Its output is the first
-squeeze block of `X_i = SHAKE256(H(i) || K_i || ctx)`, which gives both `h_i` (§R-COM) and the
-masks (§R-MASK). Row 0 also receives `ballot_out` and sends `cred` (§R-CRED).
+bytes). A stream row absorbs `H(i) || K_i || ctx`, `0x1F` in byte 68, zeros and `0x80` in byte
+135, with `H(i) = 76 02 04 i` (format 0x02, stream kind 0x04) and `ctx = ballot_ctx(eid, t, nonce)`
+(wardens BLAKE3 `h`, 32 bytes, `t` the public handle; computed by the verifier, never proved). Its
+output is the first squeeze block of `X_i = SHAKE256(H(i) || K_i || ctx)`, which gives both `h_i`
+(§R-COM) and the masks (§R-MASK). Row 0 also receives `ballot_out`; row ν sends `cred` (§R-CRED).
 
 Main columns: `in[68]` (16-bit limbs of the input's rate lanes 0..16, limb `j` = bytes `2j, 2j+1`
 LE), `out[100]` (limbs of all 25 output lanes), `weight`, `a[L][θ]`; no bit columns: the limbs are
 16-bit because `KEC-AIR` decomposes T_keccak's input and output into bits and the bus forces
-equality. Preprocessed: `hash_row` (rows `< ν`), `wsel[ν]` (the row of warden `i`), `hdr1`
-(`0x04 + 256·i`), `tag0` (`TAG_KECCAK + 64·p`, `p = 10 + (i−1)`), `ipow[θ]` (`i^k`), `ballot_row`
-(row 0). No constraint reads a preprocessed next row (F1).
+equality. Preprocessed: `hash_row` (rows `< ν+2`), `stream_row` (rows `< ν`), `vid_row` (row ν),
+`hdl_row` (row `ν+1`), `wsel[ν]` (the row of warden `i`), `hdr1` (`0x04 + 256·i`), `tag0`
+(`TAG_KECCAK + 64·p` with `p = 10 + r` on used row `r`: `p = 10 + (i−1)` for warden `i`, `10 + ν`
+for voter_id, `11 + ν` for the handle), `ipow[θ]` (`i^k`), `ballot_row` (row 0); every selector is
+0 on the rows it does not name. No constraint reads a preprocessed next row (F1).
 
-Limb map (one rule per limb, unit-tested against `shake_ref::rate_block`): `in[0] = 0x0276`,
-`in[1] = hdr1`, `in[2..18] = K_i`, `in[18..34] = ctx` (word `w = in[18+2w] + 2^16·in[19+2w]`),
-`in[34] = 0x001F`, `in[35..67] = 0`, `in[67] = 0x8000`.
+Limb map of a stream row (one rule per limb, unit-tested against `shake_ref::rate_block`):
+`in[0] = 0x0276`, `in[1] = hdr1`, `in[2..18] = K_i`, `in[18..34] = ctx` (word
+`w = in[18+2w] + 2^16·in[19+2w]`), `in[34] = 0x001F`, `in[35..67] = 0`, `in[67] = 0x8000`.
 
 | ID | Constraint |
 |---|---|
 | `TMSS-CARRY` | transition: `next.a = a`, `next.weight = weight` |
 | `TMSS-BALLOT` | receive `(TAG_BALLOT, weight, a[0][0]..a[L−1][0])` on `ballot_out` with count `−ballot_row` |
 | `KEC-RECV` | for `ℓ < 17` receive `(tag0 + 2ℓ, in[4ℓ..4ℓ+4])`; for `17 ≤ ℓ < 25` receive `(tag0 + 2ℓ, 0, 0, 0, 0)`; for `ℓ < 25` receive `(tag0 + 2ℓ + 1, out[4ℓ..4ℓ+4])`; all on `keccak` with count `−hash_row` |
-| `TMSS-BLK` | `hash_row·(in[0] − 0x0276)`, `hash_row·(in[1] − hdr1)`, `hash_row·(in[18+2w] + 2^16·in[19+2w] − pv[104+w])` (`w < 8`), `hash_row·(in[j] − c_j)` for the other constant limbs of the map |
+| `TMSS-BLK` | `stream_row·(in[0] − 0x0276)`, `stream_row·(in[1] − hdr1)`, `stream_row·(in[18+2w] + 2^16·in[19+2w] − pv[104+w])` (`w < 8`), `stream_row·(in[j] − c_j)` for the other constant limbs of the map |
 
 Soundness.
 - `KEC-RECV` against `KEC-SEND` (unique tags, `tag0` preprocessed): the row's `in` and `out` are
   the input and output of T_keccak's permutation `p`, its capacity input is zero, and every one of
   the 50 tuples T_keccak sends for `p ≥ 10` is consumed. A row cannot take another warden's
-  permutation or a T_sponge slot.
+  permutation, the voter_id or handle permutation, or a T_sponge slot.
 - With `TMSS-BLK` every rate limb is the padded block of `H(i) || K_i || ctx`, `i` and the padding
   fixed by the verifier and ctx by the public values. `K_i` itself is a witness, bound only through
   `e` and `h_i`; both come from the one permutation of the row, so they are of the same `K_i`
@@ -176,9 +182,10 @@ Soundness.
   a Shamir sharing of the lanes by construction. No column holds a share; it exists only as
   `Σ_k a[l][k]·i^k` inside `MASK-E`, so shares shifted by `δ_i = g(i)` while `a` stays fail it.
 - Domain separation (audit F8, as in the wardens README): every wardens SHAKE input is 68 bytes,
-  the ML-DSA ones 172 (`μ`), 832 (`c̃'`) and 48 (SampleInBall, §SPONGE), so no length is shared.
-  Within wardens, `i` separates the inputs, and format 0x02 with kind 0x04 separates them from
-  package v2's `76 01 02 i` (mask) and `76 01 03 i` (commitment).
+  the voter_id one 36 and the handle one 100 (§R-HANDLE), the ML-DSA ones 172 (`μ`), 832 (`c̃'`)
+  and 48 (SampleInBall, §SPONGE), so no length is shared. Within wardens, `i` separates the
+  inputs, and format 0x02 with kind 0x04 separates them from package v2's `76 01 02 i` (mask) and
+  `76 01 03 i` (commitment) and from kinds 0x07 (handle) and 0x08 (voter_id).
 
 ## §R-MASK
 
@@ -189,12 +196,12 @@ squeeze block, which the row's permutation outputs: the policy refuses `L > 6`
 
 | ID | Constraint |
 |---|---|
-| `MASK-E` | `hash_row·(Σ_i wsel_i·pv_e(i,l) − Σ_k a[l][k]·ipow_k − Σ_{q<8} out[16+8l+q]·c_q) = 0`, `l < L`, `c_q = 2^{16q} mod p` |
+| `MASK-E` | `stream_row·(Σ_i wsel_i·pv_e(i,l) − Σ_k a[l][k]·ipow_k − Σ_{q<8} out[16+8l+q]·c_q) = 0`, `l < L`, `c_q = 2^{16q} mod p` |
 
 `Σ_k a[l][k]·ipow_k = f_l(i)` is the share (§R-SHA). The eight 16-bit limbs summed with weights
 `2^{16q}` reduced mod `p` give exactly `from_u128_reduced` of the u128, and `pv_e` is canonical
 from the verifier, so `e_{i,l} = s_{i,l} + mask_{i,l}` in `F_p`, which the warden's `open_share`
-inverts. The constraint has degree 3 (`hash_row·a·ipow`). No share is ever encoded as bytes, so
+inverts. The constraint has degree 3 (`stream_row·a·ipow`). No share is ever encoded as bytes, so
 no canonicity check is needed.
 
 ## §R-COM
@@ -203,7 +210,7 @@ no canonicity check is needed.
 
 | ID | Constraint |
 |---|---|
-| `COM-H` | `hash_row·(out[2w] + 2^16·out[2w+1] − Σ_i wsel_i·pv_h(i,w)) = 0`, `w < 8` |
+| `COM-H` | `stream_row·(out[2w] + 2^16·out[2w+1] − Σ_i wsel_i·pv_h(i,w)) = 0`, `w < 8` |
 
 `out[2w] + 2^16·out[2w+1]` is output lanes 0..3 as LE u32 words. `h_i` binds `K_i` (and `i`,
 ctx) only, not the shares. A warden that decapsulates `K' ≠ K_i` accepts only on a 256-bit
@@ -217,24 +224,78 @@ encapsulates `K_i`; the warden's recomputation of `h_i` does.
 
 The CSP credential is an ML-DSA-65 signature over the raw tuple `eid || voter_id || weight (u64
 LE)`; T_sponge absorbs it into `μ` (§SPONGE). `eid` is a T_sponge constant from the policy, which
-`public_values` requires to equal the package's. Row 0 of T_tmss sends the other two fields:
+`public_values` requires to equal the package's. Row ν of T_tmss, the voter_id row (§R-HANDLE),
+sends the other two fields:
 
 | ID | Constraint |
 |---|---|
-| `TMSS-CRED` | send `(TAG_CRED + w, Σ_{t<4} pv[40 + 4w + t]·256^t)` for `w < 8` and `(TAG_CRED + 8, weight)` on `cred` with count `ballot_row` |
+| `TMSS-CRED` | send `(TAG_CRED + w, out[2w] + 2^16·out[2w+1])` for `w < 8` and `(TAG_CRED + 8, weight)` on `cred` with count `vid_row` |
 
-`pv[40..72]` are the package's voter_id bytes, set by the verifier. `weight` on row 0 is the value
-`TMSS-BALLOT` receives from T_ballot, which range-checks it to `[1, max_weight]`, below `2^32`.
-T_sponge receives each word as `blk_{2s} + 2^16·blk_{2s+1}` of Boolean bits (`SPG-CRED`) and fixes
-the weight's high word to 0, so `μ` absorbs exactly the voter's id and the u64 LE bytes of the
-ballot's weight.
+`out[0..16]` of row ν are the limbs of the private voter_id, the output of the voter_id
+permutation, so the credential, the derivation from `sk_v` and the handle use one voter_id; the
+public handle is never a credential field (`neg_tmss_cred_credential_for_the_handle`). `weight` on
+row ν is, by `TMSS-CARRY`, the value `TMSS-BALLOT` receives on row 0 from T_ballot, which
+range-checks it to `[1, max_weight]`, below `2^32`. T_sponge receives each word as
+`blk_{2s} + 2^16·blk_{2s+1}` of Boolean bits (`SPG-CRED`) and fixes the weight's high word to 0, so
+`μ` absorbs exactly the voter's id and the u64 LE bytes of the ballot's weight.
+
+## §R-HANDLE
+
+The voter's identity is hidden (spec "Hidden revotes", ballot proof v4). The enrolment secret
+`sk_v` is 32 random bytes the voter generates and keeps; the CSP signs the credential for
+`voter_id = SHAKE256(76 02 08 00 || sk_v)[0..32]` and never learns `sk_v`. Each package carries,
+in its 32-byte identity field, the handle `t = SHAKE256(76 02 07 00 || eid || voter_id || rho)[0..32]`
+with `rho` 32 fresh random bytes per submission (`ballot::handle`). `sk_v` and `rho` are private
+and free; the statement proves knowledge of an `sk_v` whose voter_id holds the credential and
+gives `t` with some `rho`. Rows ν and `ν+1` of T_tmss each hold one permutation of one padded
+rate block, from the zero state, received on `keccak` like the stream rows (`KEC-RECV`).
+
+Byte and limb map of row ν (36-byte message; limb `j` = bytes `2j, 2j+1` LE): bytes `0..4` =
+`76 02 08 00` (`in[0] = 0x0276`, `in[1] = 0x0008`); bytes `4..36` = `sk_v` (`in[2..18]`, free);
+byte 36 = `0x1F` (`in[18] = 0x001F`); `in[19..67] = 0`; `in[67] = 0x8000`. Output: voter_id =
+bytes `0..32` of the squeeze, `out[0..16]`.
+
+Byte and limb map of row `ν+1` (100-byte message): bytes `0..4` = `76 02 07 00` (`in[0] = 0x0276`,
+`in[1] = 0x0007`); bytes `4..36` = eid (`in[2+q] = eid[2q] + 256·eid[2q+1]`, AIR constants from the
+policy); bytes `36..68` = voter_id (`in[18..34]`); bytes `68..100` = `rho` (`in[34..50]`, free); byte
+100 = `0x1F` (`in[50] = 0x001F`); `in[51..67] = 0`; `in[67] = 0x8000`. Output: `t = out[0..16]`.
+
+| ID | Constraint |
+|---|---|
+| `VID-BLK` | `vid_row·(in[j] − c_j)` for every constant limb `j` of row ν's map |
+| `HDL-BLK` | `hdl_row·(in[j] − c_j)` for every constant limb `j` of row `ν+1`'s map, eid limbs included |
+| `HDL-VID` | transition: `vid_row·(next.in[18+q] − out[q]) = 0`, `q < 16` |
+| `HDL-T` | `hdl_row·(out[q] − pv[40+2q] − 256·pv[41+2q]) = 0`, `q < 16` |
+
+Soundness.
+- `KEC-RECV` with `VID-BLK`: row ν's input is the padded block of `76 02 08 00 || s` for the 32
+  bytes `s` of `in[2..18]` (16-bit limbs: T_keccak decomposes them into bits), from a zero
+  capacity, so `out[0..16]` is `SHAKE256(76 02 08 00 || s)[0..32]`, the first squeeze block's
+  lanes 0..3. `TMSS-CRED` sends these limbs, so the credential is for the voter_id of `s`.
+- `HDL-VID`: `vid_row` is 1 on row ν only and `ν+1 < 128`, so the transition binds row `ν+1`'s
+  `in[18..34]` to row ν's `out[0..16]`, limb by limb (16-bit on both sides).
+- `KEC-RECV` with `HDL-BLK` and `HDL-VID`: row `ν+1`'s output is
+  `SHAKE256(76 02 07 00 || eid || voter_id || r)[0..32]` for the policy's eid, the voter_id of `s`
+  and the 32 bytes `r` of `in[34..50]`. `HDL-T` equates its limbs with the public handle bytes
+  (`pv` bytes are below 256 and limbs below `2^16`, so the equation is exact), so `t` is that
+  handle. A handle of another election, voter_id or `rho` gives another output
+  (`neg_hdl_blk_eid_of_another_election`, `neg_hdl_vid_handle_of_another_voter_id`,
+  `neg_hdl_t_handle_of_another_rho`).
+- The CSP, which knows voter_id but not `sk_v`, cannot prove a ballot for an enrolled voter
+  without a SHAKE256 preimage. The proof is zero-knowledge (§BLIND), so a verifier learns `t`
+  but not voter_id; with `rho` fresh, the proofs and handles of two submissions of one voter do
+  not link them without the opening `(voter_id, rho)`, which the hub checks against the census
+  outside the STARK.
+- Domain separation: lengths 36 and 100 occur nowhere else in the statement (§R-SHA), and the
+  kinds 0x08 and 0x07 with a zero fourth byte separate both inputs from the wardens streams.
 
 ## §KECCAK
 
 Table T_keccak (`tables/keccak.rs`), height `max(128, next_pow2(24·P))` for its `P` permutations
-(`1 ≤ P ≤ 26 = 10 + 16`; 256 for P = 9, 10; 512 for 11..21; 1024 for 22..26). The statement has
-`P = 10 + ν`: permutations 0..9 are T_sponge's, `10 + (i−1)` warden `i`'s stream (§R-SHA). That
-is 512 rows for `ν ≤ 11` (21 slots) and 1024 for `ν` 12..16 (26 of 42 slots used at `ν = 16`).
+(`1 ≤ P ≤ 28 = 10 + 16 + 2`; 256 for P = 9, 10; 512 for 11..21; 1024 for 22..28). The statement
+has `P = 10 + ν + 2`: permutations 0..9 are T_sponge's, `10 + (i−1)` warden `i`'s stream (§R-SHA),
+`10 + ν` voter_id and `11 + ν` the handle (§R-HANDLE). That is 512 rows for `ν ≤ 9` (21 slots)
+and 1024 for `ν` 10..16 (28 of 42 slots used at `ν = 16`).
 Every height is at least 128, above the hiding budget `2·(queries + 2·openings)`. The table is the upstream
 `p3-keccak-air` 0.8.0 `KeccakAir` under `SubAirBuilder` on its own columns, unmodified (24 rows per
 permutation, round flags fixed from row 0, every state bit Boolean, `preimage` carried through the
@@ -310,9 +371,9 @@ Soundness.
   `(p, ℓ)` are the input and output of T_keccak's permutation `p`, so `out = Keccak-f(in)`.
 - Fresh rows: `in = blk`, so the capacity starts at zero. Chain rows: `in = out_prev ⊕ blk` limb by
   limb, with `ob`, `bb` Boolean (the XOR is exact on bits), and capacity blocks fixed to 0.
-- `SPG-CRED` receives the 9 words T_tmss sends (`TMSS-CRED`: the public voter_id and the ballot's
-  weight); a word is `< 2^32` on both sides, and `eid` is fixed, so the μ input carries the
-  credential tuple of this election, voter and ballot weight byte for byte.
+- `SPG-CRED` receives the 9 words T_tmss sends (`TMSS-CRED`: the private voter_id of `sk_v` and
+  the ballot's weight); a word is `< 2^32` on both sides, and `eid` is fixed, so the μ input
+  carries the credential tuple of this election, voter and ballot weight byte for byte.
   `SPG-W1` receives the 384 limbs T_poly sends (`POLY-W1`, the w1Encode byte order, tags unique),
   so the absorbed message is `μ || w1Encode(w1)` byte for byte.
 - With T_poly this is ML-DSA-65 verification of the credential message for the ballot's weight: a
@@ -495,7 +556,7 @@ Boolean-constrained. This section has no group ID.
 |---|---|---|---|
 | `blind` | 2 | `(rho0, rho1)` | every table `+b_send` → next table `−b_recv` |
 | `ballot_out` | 2+L | `(TAG_BALLOT=1, weight, lane_0..lane_{L−1})` | Ballot `+active` → Tmss `−ballot_row` |
-| `cred` | 2 | `(0x100+w, word_w)`, `w < 8` voter_id words, `w = 8` weight | Tmss `+ballot_row` ×9 → Sponge `−dsel_s` |
+| `cred` | 2 | `(0x100+w, word_w)`, `w < 8` voter_id words, `w = 8` weight | Tmss `+vid_row` ×9 → Sponge `−dsel_s` |
 | `keccak` | 5 | `(0x1000+64p+2ℓ+io, limb0..3)` | Keccak `+kexp` ×50 → Sponge `−used` (`p < 10`), Tmss `−hash_row` (`p ≥ 10`) |
 | `w1` | 2 | `(0x200+64i+g, limb16)` | Poly `+lend` → Sponge `−wsel` |
 | `sib_sign` | 5 | `(0x400, limb0..3)` | Sponge `+sign_send` → Sib `−first` |

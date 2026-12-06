@@ -17,8 +17,9 @@ const SHAKE_PAD: u8 = 0x1F;
 /// Output lane of mask field 0: lanes 0..3 hold `h_i`.
 const MASK_LANE0: usize = 4;
 
-/// The permutation of warden `warden` (1-based index `i`). The states hold `K_i`, so Debug
-/// shows only the index and drop zeroizes.
+/// The permutation of warden `warden` (1-based index `i`; 0 for the voter_id and handle
+/// permutations of `handle`). The states hold secrets, so Debug shows only the index and drop
+/// zeroizes.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct ShakePerm {
     #[zeroize(skip)]

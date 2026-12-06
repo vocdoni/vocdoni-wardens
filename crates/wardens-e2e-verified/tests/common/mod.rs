@@ -9,9 +9,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ballot::handle::{HandleSecret, voter_id_from_secret};
 use ballot::mode::BallotMode;
 use ballot::packing::wardens_shape;
 use ballot::params::{Level, StarkElectionParams};
+use ballot::witness::VoterWitness;
 use circuit::circuit::ElectionCircuit;
 use circuit::config::ProverConfig;
 use circuit::validator::StarkValidator;
@@ -33,7 +35,7 @@ use wardens_protocol::complaint::ComplaintProver;
 use wardens_protocol::package::{BallotEnvelope, build_package_with_witness, parse_package};
 use wardens_protocol::params::{
     ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, sign_close, sign_create, voter_id, warden_id,
+    compute_election_id, sign_close, sign_create, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally_proof::TallyProver;
@@ -135,10 +137,19 @@ pub struct Cluster {
     pub committee: Vec<WardenId>,
 }
 
-/// One voter: signing key and CSP credential (allowlist identifier `email(i)`).
+/// One voter: envelope signing key, enrolment secret and the CSP credential of its voter_id
+/// (allowlist identifier `email(i)`).
 pub struct Voter {
     pub sk: UserSigningKey,
+    pub sk_v: [u8; 32],
     pub cred: Credential,
+}
+
+/// A fresh enrolment secret and its voter_id.
+pub fn enrol(rng: &mut StdRng) -> ([u8; 32], [u8; 32]) {
+    let mut sk_v = [0u8; 32];
+    rng.fill_bytes(&mut sk_v);
+    (sk_v, voter_id_from_secret(&sk_v))
 }
 
 pub struct Election {
@@ -348,7 +359,7 @@ impl Cluster {
         let voters: Vec<Voter> = (0..weights.len())
             .map(|i| {
                 let sk = UserSigningKey::generate(rng);
-                let vid = voter_id(sk.public_key().as_bytes());
+                let (sk_v, vid) = enrol(rng);
                 let cred = if i % 2 == 1 {
                     otp.send_code(&email(i)).expect("send code");
                     let (to, code) = outbox.sent().pop().expect("code sent");
@@ -359,7 +370,7 @@ impl Cluster {
                 }
                 .expect("credential");
                 assert_eq!(cred.weight, weights[i]);
-                Voter { sk, cred }
+                Voter { sk, sk_v, cred }
             })
             .collect();
 
@@ -521,8 +532,10 @@ pub fn build_ballots(
         let v = &e.voters[*i];
         let mut rng = StdRng::seed_from_u64(seed);
         let t = Instant::now();
-        let env = build_ballot(&e.circuit, &e.keys, &v.sk, votes, &v.cred, &mut rng)
-            .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
+        let env = build_ballot(
+            &e.circuit, &e.keys, &v.sk, &v.sk_v, votes, &v.cred, &mut rng,
+        )
+        .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
         (env, t.elapsed())
     })
 }
@@ -543,9 +556,15 @@ pub fn build_edited_ballots(
         let (v, p) = (&e.voters[*i], &e.policy);
         let mut rng = StdRng::seed_from_u64(seed);
         let lanes = (p.packing().pack(&p.mode, votes, v.cred.weight)).expect("pack");
-        let vid = voter_id(v.sk.public_key().as_bytes());
-        let (mut bytes, witness) =
-            build_package_with_witness(&e.keys, &vid, &lanes, &mut rng).expect("package");
+        let mut handle = HandleSecret {
+            sk_v: v.sk_v,
+            rho: [0; 32],
+        };
+        rng.fill_bytes(&mut handle.rho);
+        let t = handle.handle(&e.id());
+        let (mut bytes, package) =
+            build_package_with_witness(&e.keys, &t, &lanes, &mut rng).expect("package");
+        let witness = VoterWitness { package, handle };
         edit(&mut bytes, &mut rng);
         let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
         let cfg = ProverConfig::from_os().expect("prover config");
