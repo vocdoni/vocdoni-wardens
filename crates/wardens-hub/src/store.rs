@@ -2367,6 +2367,7 @@ pub fn zero_package_bytes(
 /// The selection's public inputs and the hub's sealed private ones, from its own tables after
 /// the exclusion set is frozen: entries, `(pkgDigest, sealed opening record)` (entry order),
 /// census, dummies, flag tags and sealed flag keys (index order). `None` while one is missing.
+/// Without `secrets` the sealed lists are left empty (the statement alone, L8).
 pub type SelectionInputs = (
     Vec<SelectionEntry>,
     Vec<(Digest, Vec<u8>)>,
@@ -2379,6 +2380,7 @@ pub type SelectionInputs = (
 pub fn selection_inputs(
     conn: &Connection,
     params: &ElectionParams,
+    secrets: bool,
 ) -> Result<Option<SelectionInputs>, HubStoreError> {
     let eid = &params.election_id;
     let Some(set) = stored_exclusion_set(conn, eid)? else {
@@ -2389,8 +2391,9 @@ pub fn selection_inputs(
     let Some(entries) = selection_entries(params, packages, &set.as_set()) else {
         return Ok(None);
     };
-    let mut openings = Vec::with_capacity(entries.len());
-    for (_, _, b) in &slots {
+    let mut openings = Vec::new();
+    let private = if secrets { slots.as_slice() } else { &[] };
+    for (_, _, b) in private {
         let d = wardens_protocol::package::pkg_digest(b);
         match opening(conn, eid, &d)? {
             Some(o) => openings.push((d, o)),
@@ -2411,7 +2414,9 @@ pub fn selection_inputs(
             return Ok(None);
         };
         tags.push(d32(tag)?);
-        keys.push(kf);
+        if secrets {
+            keys.push(kf);
+        }
     }
     Ok(Some((
         entries,

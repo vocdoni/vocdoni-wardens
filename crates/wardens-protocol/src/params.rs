@@ -423,6 +423,17 @@ impl ElectionParams {
         epochs.saturating_mul(u64::from(r.max_epoch_intake) + u64::from(r.dummies_max))
     }
 
+    /// [`Self::entry_capacity_needed`] for a hub whose close keeps epochs for up to
+    /// `close_wait_secs` (its `tally_deadline`): epochs past the margin log only their dummies,
+    /// as the queue is flushed within it.
+    pub fn entry_capacity_with_close(&self, close_wait_secs: u64) -> u64 {
+        let r = &self.revotes;
+        let close = close_wait_secs.div_ceil(u64::from(r.epoch_secs.max(1))) + 1;
+        let extra = close.saturating_sub(CLOSE_MARGIN_EPOCHS);
+        self.entry_capacity_needed()
+            .saturating_add(extra.saturating_mul(u64::from(r.dummies_max)))
+    }
+
     /// Both lists against their roots and no id in both (RH6): one walk over the sorted lists.
     pub fn check_rolls(&self, census: &[VoterId], dummies: &[VoterId]) -> Result<(), ParamsError> {
         self.check_census(census)?;

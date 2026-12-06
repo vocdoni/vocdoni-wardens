@@ -520,3 +520,49 @@ async fn a_hub_restart_resumes_the_selection_while_time_remains() {
     wait_for_freeze(&c, &eid, Duration::from_secs(30)).await;
     c.kill().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selection_without_its_tallying_stamp_fails_closed() {
+    // L5: the selection deadline counts from entering Tallying; a hub that lost that stamp
+    // fails the election instead of giving the selection an open-ended deadline.
+    struct Broken;
+    impl SelectionProver for Broken {
+        fn prove(
+            &self,
+            _: &SelectionStatement<'_>,
+            _: &SelectionWitness<'_>,
+        ) -> Result<SelectionOutput, SelectionError> {
+            Err(SelectionError::Prover("down".into()))
+        }
+    }
+    let (mut c, org, m) = closed("verified-selection-no-stamp", |cfg| {
+        cfg.selection_prover = Some(Arc::new(Broken));
+    })
+    .await;
+    let eid = org.eid();
+    readys_of_all(&c, &m).await;
+    c.http
+        .wait_state(&eid, sc(Duration::from_secs(20)), |s| {
+            s == ElectionState::Tallying
+        })
+        .await;
+    let db = c.dir.join("hub.db");
+    c.restart(|cfg| {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE elections SET tallying_at = NULL", [])
+            .unwrap();
+        cfg.validator = Some(Arc::new(AnyProof));
+        cfg.tally_verifier = Some(Arc::new(RefuseAll));
+        cfg.complaint_verifier = Some(Arc::new(RefuseAll));
+    })
+    .await;
+    c.http
+        .wait_state(&eid, sc(Duration::from_secs(20)), |s| s.is_terminal())
+        .await;
+    assert_eq!(
+        c.http.info(&eid).await.state,
+        ElectionState::Failed(FailReason::SelectionFailed)
+    );
+    c.kill().await;
+}

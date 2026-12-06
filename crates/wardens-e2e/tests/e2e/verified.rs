@@ -80,10 +80,17 @@ pub async fn verified_election_epochs(
     spec.verified = true;
     spec.revotes = revote_spec();
     spec.revotes.epoch_secs = epoch_secs;
-    // The most intake the 2^16 entry budget allows for this window (H1).
-    let epochs =
-        600u64.div_ceil(u64::from(epoch_secs)) + wardens_protocol::params::CLOSE_MARGIN_EPOCHS;
-    let room = u64::from(wardens_protocol::params::MAX_SELECTION_ENTRIES) / epochs;
+    // The most intake the 2^16 entry budget allows for this window and the hub's close wait
+    // (H1, L7: close epochs past the margin add their dummies).
+    let margin = wardens_protocol::params::CLOSE_MARGIN_EPOCHS;
+    let epochs = 600u64.div_ceil(u64::from(epoch_secs)) + margin;
+    let close = timeouts(Duration::ZERO)
+        .tally_deadline
+        .as_secs()
+        .div_ceil(u64::from(epoch_secs))
+        + 1;
+    let extra = close.saturating_sub(margin) * u64::from(spec.revotes.dummies_max);
+    let room = (u64::from(wardens_protocol::params::MAX_SELECTION_ENTRIES) - extra) / epochs;
     spec.revotes.max_epoch_intake = (room - u64::from(spec.revotes.dummies_max)).min(1000) as u32;
     let voters: Vec<u32> = (0..20).collect();
     c.create(spec, &voters).await

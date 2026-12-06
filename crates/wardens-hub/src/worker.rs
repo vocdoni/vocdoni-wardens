@@ -739,7 +739,9 @@ impl Worker {
                 let (ct, ss) = ek.encaps(&mut wardens_crypto::os_rng());
                 let kf = zeroize::Zeroizing::new(wardens_crypto::flag_key(index, &ss, &eid));
                 let tag = wardens_crypto::flag_tag(index, &kf);
-                let sealed = crate::secrets::seal_flag_key(secret, &eid, index, &kf);
+                let Some(sealed) = crate::secrets::seal_flag_key(secret, &eid, index, &kf) else {
+                    return Ok(werr(ErrorCode::Internal, "flag key not sealed"));
+                };
                 Some((ct.as_bytes().to_vec(), tag, sealed))
             }
             (true, None) => return Ok(werr(ErrorCode::Internal, "no election key")),
@@ -1251,7 +1253,7 @@ impl Worker {
 
     /// Gives every admitted package of `batch` its intake sequence number and seals its opening
     /// record under the election key (R1, R4); the plaintext opening is dropped. False without
-    /// a key.
+    /// a key or when an opening does not seal.
     fn seal_batch(&mut self, batch: &mut AdmittedBatch) -> bool {
         let Some(key) = self.secret.clone() else {
             return false;
@@ -1266,8 +1268,11 @@ impl Worker {
                 continue;
             };
             let seq = self.next_seq();
+            let Some(sealed) = crate::secrets::seal_opening(&key, &self.eid, &d, &o, seq) else {
+                return false;
+            };
             if let Some(s) = batch.sealed.get_mut(i) {
-                *s = Some(crate::secrets::seal_opening(&key, &self.eid, &d, &o, seq));
+                *s = Some(sealed);
             }
         }
         true
@@ -1401,8 +1406,8 @@ impl Worker {
             return;
         }
         if !self.seal_batch(&mut batch) {
-            tracing::error!(election = %self.eid_hex(), "no election key: submission refused");
-            let _ = reply.send(Err(api_error(ErrorCode::Internal, "no election key")));
+            tracing::error!(election = %self.eid_hex(), "openings not sealed (no election key?): submission refused");
+            let _ = reply.send(Err(api_error(ErrorCode::Internal, "openings not sealed")));
             return;
         }
         self.epoch.pending_packages += batch.len();
@@ -1453,7 +1458,11 @@ impl Worker {
         let (keep, mut rejected) = self.drop_duplicates(pending).await?;
         let sizes: Vec<usize> = keep.iter().map(|p| p.batch.len()).collect();
         let intake = self.params.revotes.max_epoch_intake as usize;
-        let take = epoch::take_for_epoch(&sizes, intake, self.draw.as_mut());
+        // A full epoch has a fixed total, real plus drawn, so a flooder learns only
+        // `others + drawn` from its own share (N1).
+        let fill =
+            (intake + self.params.revotes.dummies_max as usize).saturating_sub(dummies.len());
+        let take = epoch::take_for_epoch(&sizes, fill, self.draw.as_mut());
         let mut now_subs = Vec::new();
         for (p, t) in keep.into_iter().zip(take) {
             if t {
@@ -2873,7 +2882,7 @@ impl Worker {
         let inputs = match self
             .app
             .db
-            .read(move |c| store::selection_inputs(c, &p))
+            .read(move |c| store::selection_inputs(c, &p, true))
             .await
         {
             Ok(Some(i)) => i,
@@ -2943,8 +2952,10 @@ impl Worker {
 
     /// When the selection must be ready by: `selection_deadline` after the freeze of X.
     fn selection_deadline_at(&self) -> i64 {
-        let since = self.tallying_at.unwrap_or_else(now_ms);
-        since.saturating_add(ms(self.app.config.timeouts.selection_deadline))
+        // Without the Tallying stamp there is nothing to count from: already passed (L5).
+        self.tallying_at.map_or(i64::MIN, |t| {
+            t.saturating_add(ms(self.app.config.timeouts.selection_deadline))
+        })
     }
 
     /// The selection prover's output (M5, Astra M): a stale or late one is dropped; an error, or
@@ -3014,7 +3025,7 @@ impl Worker {
         let inputs = match self
             .app
             .db
-            .read(move |c| store::selection_inputs(c, &p))
+            .read(move |c| store::selection_inputs(c, &p, false))
             .await
         {
             Ok(Some(i)) => i,

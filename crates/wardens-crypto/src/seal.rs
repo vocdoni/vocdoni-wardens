@@ -18,11 +18,10 @@ pub fn seal<R: CryptoRng + ?Sized>(
     aad: &[u8],
     plaintext: &[u8],
     rng: &mut R,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, CryptoError> {
     let mut nonce = [0u8; SEAL_NONCE_LEN];
     rng.fill_bytes(&mut nonce);
     let cipher = XChaCha20Poly1305::new(&(*key).into());
-    // Encryption fails only past the cipher's length limit (256 GiB), far above any row.
     let ct = cipher
         .encrypt(
             &XNonce::from(nonce),
@@ -31,11 +30,11 @@ pub fn seal<R: CryptoRng + ?Sized>(
                 aad,
             },
         )
-        .unwrap_or_default();
+        .map_err(|_| CryptoError::Sealed)?;
     let mut out = Vec::with_capacity(SEAL_NONCE_LEN + ct.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
-    out
+    Ok(out)
 }
 
 /// Inverse of [`seal`]; a wrong key, `aad` or any changed byte is refused.
@@ -66,7 +65,7 @@ mod tests {
         let mut rng = crate::os_rng();
         let key = [7u8; 32];
         let msg = vec![0xAB; 150];
-        let s = seal(&key, b"row 1", &msg, &mut rng);
+        let s = seal(&key, b"row 1", &msg, &mut rng).unwrap();
         assert_eq!(s.len(), 150 + SEAL_NONCE_LEN + SEAL_TAG_LEN);
         assert_eq!(&unseal(&key, b"row 1", &s).unwrap()[..], &msg[..]);
         assert!(
@@ -82,7 +81,7 @@ mod tests {
         }
         assert!(unseal(&key, b"row 1", &s[..10]).is_err());
         assert!(unseal(&key, b"row 1", &s[..SEAL_NONCE_LEN + 15]).is_err());
-        let t = seal(&key, b"row 1", &msg, &mut rng);
+        let t = seal(&key, b"row 1", &msg, &mut rng).unwrap();
         assert_ne!(t[..SEAL_NONCE_LEN], s[..SEAL_NONCE_LEN], "fresh nonce");
     }
 }

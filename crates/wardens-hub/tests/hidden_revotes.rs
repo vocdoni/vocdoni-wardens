@@ -191,6 +191,20 @@ async fn creation_needs_the_margin_disjoint_rolls_and_a_dummy_prover() {
         ErrorCode::InvalidParams
     );
     c.kill().await;
+
+    // L7: a hub whose close waits a day refuses a budget that covers only the margin.
+    let c = cluster("hr-create-long-close", |cfg| {
+        cfg.timeouts.tally_deadline = Duration::from_secs(24 * 3600)
+    })
+    .await;
+    let mut o = org(8, |_| {});
+    assert!(o.params.entry_capacity_needed() <= 1 << 16);
+    let body = o.create();
+    assert_eq!(
+        c.http.post_err(routes::ELECTIONS, &body).await.1.code,
+        ErrorCode::InvalidParams
+    );
+    c.kill().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -704,7 +718,7 @@ async fn sealed_secrets_never_reach_the_disk_in_the_clear_and_go_at_the_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_epoch_takes_at_most_its_intake_and_carries_the_rest() {
+async fn a_full_epoch_logs_intake_plus_dummies_max_and_carries_the_rest() {
     let c = cluster("hr-intake", |_| {}).await;
     let mut o = org(33, |r| {
         r.epoch_secs = 3;
@@ -713,9 +727,9 @@ async fn an_epoch_takes_at_most_its_intake_and_carries_the_rest() {
     let vks = c.ready(&mut o).await;
     let next = boundary_at(&o, now_ms() + 1);
     tokio::time::sleep(Duration::from_millis(next.saturating_sub(now_ms()) + 200)).await;
-    let ballots: Vec<_> = (0..3).map(|v| o.ballot(&vks, v, &[1])).collect();
+    let ballots: Vec<_> = (0..5).map(|v| o.ballot(&vks, v, &[1])).collect();
     // One submission larger than the intake is refused whole.
-    let too_big = submit(&c, &o, &ballots).await.unwrap_err();
+    let too_big = submit(&c, &o, &ballots[..3]).await.unwrap_err();
     assert_eq!(too_big.code, ErrorCode::BatchTooLarge);
     let path = routes::batches(&o.eid());
     let mut tasks = Vec::new();
@@ -737,19 +751,20 @@ async fn an_epoch_takes_at_most_its_intake_and_carries_the_rest() {
         times.push(at);
     }
     times.sort_unstable();
-    // Two at one boundary, the carried one an epoch later.
-    assert!(times[1] - times[0] < 1000, "{times:?}");
-    assert!(times[2] - times[1] >= 2000, "{times:?}");
-    let batches: std::collections::BTreeSet<u32> = {
-        let mut s = std::collections::BTreeSet::new();
-        for e in &ballots {
-            if let PackageStatus::Logged { batch_no, .. } = status(&c, &o, e).await {
-                s.insert(batch_no);
-            }
+    // N1: five waiting against 2 + 2 places: the epoch takes 2 + 2 - drawn (1 or 2) of them
+    // and logs exactly 4 entries; the rest is carried.
+    let first = times.iter().filter(|t| **t - times[0] < 1000).count();
+    assert!((2..=3).contains(&first), "{times:?}");
+    assert!(times[first] - times[0] >= 2000, "{times:?}");
+    let mut batches = std::collections::BTreeSet::new();
+    for e in &ballots {
+        if let PackageStatus::Logged { batch_no, .. } = status(&c, &o, e).await {
+            batches.insert(batch_no);
         }
-        s
-    };
-    assert_eq!(batches.len(), 2);
+    }
+    assert!(batches.len() >= 2, "{batches:?}");
+    let full = *batches.first().unwrap() as usize;
+    assert_eq!(slots(&c, &o).await[full].len(), 4);
     c.kill().await;
 }
 
@@ -1154,6 +1169,73 @@ async fn queue_occupancy_carries_the_dummy_noise() {
     let with = queue_takes("hr-busy-with", seed_drawing(1), 1).await;
     assert_eq!(without, 32, "34 places, two of them the drawn dummies");
     assert_eq!(with, without);
+}
+
+/// A flooder's view of one full epoch (N1): how many of its four single packages, sent right
+/// after a boundary, the epoch takes and how many entries it logs, with or without one hidden
+/// submission sent first (intake 2, dummies 1..2); and whether the hidden one was taken.
+async fn flooder_view(name: &str, seed: u64, hidden: bool) -> ((usize, usize), bool) {
+    let e_secs = 4 * sc(Duration::from_secs(1)).as_millis().div_ceil(1000) as u64;
+    let c = cluster(name, |cfg| cfg.hooks.epoch_seed = Some(seed)).await;
+    let mut o = Org::verified(44, &ElectionSpec::new(4, 2, 3, 1, 60));
+    o.params.revotes.epoch_secs = e_secs as u32;
+    o.params.revotes.max_epoch_intake = 2;
+    let vks = c.ready(&mut o).await;
+    let eid = o.eid();
+    let log_len = || async {
+        let l: LogResponse = c.http.get_ok(&routes::log(&eid)).await;
+        l.entries.len()
+    };
+    let grows_past = |l: usize| async move {
+        let t = Instant::now();
+        while log_len().await <= l {
+            assert!(t.elapsed() < sc(Duration::from_secs(60)), "no epoch logged");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let post = |o: &Org, e: &BallotEnvelope| {
+        let (http, body) = (c.http.clone(), encode(&o.batch(vec![e.clone()])).unwrap());
+        let path = routes::batches(&o.eid());
+        tokio::spawn(async move { http.post(&path, body).await.0 })
+    };
+    let h = o.ballot(&vks, 50, &[1]);
+    let mine: Vec<_> = (0..4).map(|v| o.ballot(&vks, v, &[1])).collect();
+    grows_past(log_len().await).await;
+    let l = log_len().await;
+    let hidden = hidden.then(|| post(&o, &h));
+    let mut own = Vec::new();
+    for e in &mine {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        own.push(post(&o, e));
+    }
+    grows_past(l).await;
+    tokio::time::sleep(Duration::from_millis(e_secs * 250)).await;
+    let mut taken = 0;
+    for t in own {
+        if t.is_finished() {
+            assert_eq!(t.await.unwrap(), 200);
+            taken += 1;
+        }
+    }
+    let total = slots(&c, &o).await[l].len();
+    let hidden_taken = hidden.is_some_and(|t| t.is_finished());
+    c.kill().await;
+    ((taken, total), hidden_taken)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flooder_sees_the_same_full_epoch_with_or_without_a_hidden_ballot() {
+    // N1: a full epoch logs 2 + 2 entries whatever was drawn, so a hidden ballot taken looks
+    // like one more drawn dummy: the flooder's share and the total are the same.
+    let without = flooder_view("hr-flood-without", seed_drawing(2), false).await;
+    // Seed: one dummy drawn, and the epoch's fill takes the hidden submission.
+    let with = flooder_view("hr-flood-with", seed_drawing(1), true).await;
+    assert_eq!(without, ((2, 4), false));
+    assert!(
+        with.1,
+        "the seed's fill takes the hidden submission: {with:?}"
+    );
+    assert_eq!(with.0, without.0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

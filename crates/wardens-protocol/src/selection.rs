@@ -66,7 +66,7 @@ pub struct SelectionWitness<'a> {
     pub seqs: &'a [u64],
     pub flag_keys: &'a [Digest],
     pub seed: &'a [u8; 32],
-    /// Set when the election ends or the deadline passes: a prover should poll it and return
+    /// Set when the election ends or the deadline passes: a prover must poll it and return
     /// [`SelectionError::Cancelled`], so the hub can drop and zeroize the witness.
     pub cancel: &'a std::sync::atomic::AtomicBool,
 }
@@ -93,6 +93,8 @@ impl SelectionOutput {
     }
 }
 
+/// A prover must poll [`SelectionWitness::cancel`] and return soon after it is set: until it
+/// returns, the hub cannot drop the witness or the election key's clone (L6).
 pub trait SelectionProver: Send + Sync {
     fn prove(
         &self,

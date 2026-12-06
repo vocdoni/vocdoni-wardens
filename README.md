@@ -236,6 +236,9 @@ The claim does not cover (RH5):
   trusted not to tell (and to order your ballots as received).
 - Theta colluding wardens: they can rebuild every flag `F_k(0) = b_k`, so they learn which
   entries count (not whose they are without the hub), and of course the per-ballot shares.
+- A `SelectionProver` that ignores `SelectionWitness::cancel`: it keeps the witness (openings,
+  `seq_k`, flag keys) and its copy of the election key in memory until it returns, even after
+  the key file is destroyed.
 
 - **Identifiers.** A voter keeps a random 32-byte enrolment secret `sk_v` (`EnrolledVoter`),
   never sent anywhere. Its census id is `voter_id = SHAKE256(76 02 08 00 || sk_v)[0..32]`, which
@@ -263,10 +266,13 @@ The claim does not cover (RH5):
   dummy voter, proved by the injected `DummyProver` and admitted like any ballot. Until all of
   them are admitted the epoch is held: nothing is offered, the submissions wait, and the
   missing ones are proved again (R3; a hub without a prover or whose sealed dummy secrets do
-  not open offers nothing). Then it takes the epoch's submissions, at most `max_epoch_intake`
-  packages (a uniformly random set fills the room, whoever sent what; the rest waits for the
-  next epoch), the held packages due again and the dummies, puts them all in a uniformly random
-  order, cuts that into batches by count and bytes, and offers them one after another. Every
+  not open offers nothing). Then it takes the epoch's submissions: all of them if they fit in
+  `max_epoch_intake + dummies_max` minus the drawn dummies, else a uniformly random set that
+  fills that room, whoever sent what (the rest waits for the next epoch), so a full epoch always
+  holds `max_epoch_intake + dummies_max` ballots and dummies (a multi-package submission can
+  leave it a little short). With the held packages due again and the dummies, it puts them
+  all in a uniformly random order, cuts that into batches by count and bytes, and offers them
+  one after another. Every
   submission of the epoch is answered when the last batch is done, in one shape: the batches
   holding its packages (`BatchCommittedResponse.batches`, each with its certificate, log head
   and slot digests), the held and the refused ones. What an observer learns about one epoch is
@@ -274,23 +280,29 @@ The claim does not cover (RH5):
 - **Noise per epoch.** Each epoch adds a uniform number of dummies in `dummies_min..=dummies_max`
   (`dummies_max > dummies_min` is required): an observer who knows an epoch had `n` or `n + 1`
   real submissions tells them apart with advantage at most `1 / (dummies_max - dummies_min + 1)`
-  per epoch, and the queue's `Busy` threshold carries the same noise.
+  per epoch, and the queue's `Busy` threshold carries the same noise. This holds for a full
+  epoch too: a census member who keeps the intake filled sees how many of its own packages were
+  taken, which is the room minus other ballots minus the drawn dummies, the same noise.
 - **Bounds.** The queue of submissions waiting for their epoch holds at most 16 epochs' intake
   plus `dummies_max` places, and the epoch's drawn dummies take their places in it (R2), so
   `Busy` comes with the same noise as the batch sizes. The same envelope sent again while it
-  waits is refused at once (`DuplicatePackage`; it says nothing about anyone else). Put a
-  per-connection rate limit in front of the hub (a reverse proxy) so one client cannot fill the
-  queue. What remains visible is the queue being full, for everyone at once. The census and the
+  waits is refused at once (`DuplicatePackage`; it says nothing about anyone else); the SDK's
+  `Sequencer` then polls `GET /packages` until 30 s past the first epoch boundary after it sent
+  the batch. The check is by package digest, so it relies on a ballot proof binding the package
+  bytes (a ballot statement property). Put a per-connection rate limit in front of the hub (a
+  reverse proxy) so one client cannot fill the queue. What remains visible is the queue being full, for everyone at once. The census and the
   dummy list together hold at most 2^20 ids.
 - **Capacity (H1).** An election logs at most 2^16 entries (logged ballots, dummies and held
   packages counted, R6), and the params must make that unreachable: `(ceil((end - start) /
   epoch_secs) + 64) x (max_epoch_intake + dummies_max) <= 65,536`, the 64 epochs covering the
   close (the queue flush and the re-admissions). A one-day election of 30 s epochs (2,880
   epochs) therefore takes at most 22 entries per epoch, for example an intake of 14 with 2..8
-  dummies; a one-hour election of 60 s epochs takes 528. A flood can only fill each epoch's
-  intake; it can never end revoting. Should the cap still be reached, an epoch whose drawn
-  dummies no longer fit offers nothing at all, re-admissions included, and a submission that
-  does not fit is refused (`DuplicatePackage`, the one code of every history refusal).
+  dummies; a one-hour election of 60 s epochs takes 528. A hub whose close can wait longer
+  than 64 epochs (`tally_deadline` over `epoch_secs`) also counts `dummies_max` for each epoch
+  past them and refuses at creation params that do not fit (L7); the one-day example still fits
+  a 1 h `tally_deadline`. A flood can only fill each epoch's intake; it can never end revoting.
+  Should the cap still be reached, an epoch whose drawn dummies no longer fit offers nothing at
+  all, re-admissions included, and a submission that does not fit is refused (`DuplicatePackage`, the one code of every history refusal).
 - **No per-voter state.** Nothing at admission depends on other packages of the same voter: no
   revote cap, no rejection cap, no per-voter quarantine rule. Checks that depend only on the
   request (format, opening, rolls, proof) are answered at once; every refusal that depends on
@@ -331,9 +343,9 @@ The claim does not cover (RH5):
   and the proof (`GET /selection`, up to 512 MiB of proof, served as stored). Before storing
   anything the hub checks the output with its own `SelectionVerifier` over a statement rebuilt
   from its tables; a prover error or a refused output is retried with backoff, and a prover
-  still running at `selection_deadline` (30 min) is cancelled (it should poll
+  still running at `selection_deadline` (30 min) is cancelled (it must poll
   `SelectionWitness::cancel`; its witness is then dropped and zeroized) as the election fails as
-  `SelectionFailed`. With `n_selected < min_selected` it publishes nothing and the election
+  `SelectionFailed`; so is a selection whose `Tallying` time the hub lost. With `n_selected < min_selected` it publishes nothing and the election
   fails (`BelowMinSelected`). A hub restart resumes the selection while time remains. Fewer
   than theta wardens learn nothing about any `b_k`: their flags are masked by their own pads
   and a degree-(theta - 1) polynomial.

@@ -198,6 +198,18 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
             "verified election, but this hub has no dummy prover",
         ));
     }
+    // L7: the entry budget also covers this hub's close wait, epochs keep running through it.
+    if req.params.verified()
+        && req
+            .params
+            .entry_capacity_with_close(app.config.timeouts.tally_deadline.as_secs())
+            > u64::from(wardens_protocol::params::MAX_SELECTION_ENTRIES)
+    {
+        return Err(err(
+            ErrorCode::InvalidParams,
+            "the entry budget does not cover this hub's close wait (tally_deadline)",
+        ));
+    }
     // `validate` enforced nu >= 3 theta - 2 for a verified election; others have no dummies.
     if !req.params.verified() && !req.dummies.is_empty() {
         return Err(err(

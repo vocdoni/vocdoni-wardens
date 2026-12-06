@@ -373,6 +373,21 @@ fn the_entry_cap_cannot_end_revoting() {
 }
 
 #[test]
+fn a_hubs_long_close_wait_adds_its_dummies_to_the_budget() {
+    // L7: close epochs past the margin log only their dummies.
+    let f = fixture(7, 3, 4, 1, 2, 4);
+    let mut v = f.params.clone();
+    v.flags |= wardens_protocol::params::FLAG_VERIFIED;
+    v.revotes = revotes();
+    v.revotes.epoch_secs = 10;
+    let (base, d) = (v.entry_capacity_needed(), u64::from(v.revotes.dummies_max));
+    assert_eq!(v.entry_capacity_with_close(0), base);
+    assert_eq!(v.entry_capacity_with_close(630), base);
+    assert_eq!(v.entry_capacity_with_close(631), base + d);
+    assert_eq!(v.entry_capacity_with_close(3600), base + (361 - 64) * d);
+}
+
+#[test]
 fn the_census_and_dummy_lists_must_be_disjoint() {
     // RH6: each list against its root, then no id in both, whatever the roots say.
     let f = fixture(7, 3, 4, 1, 3, 4);

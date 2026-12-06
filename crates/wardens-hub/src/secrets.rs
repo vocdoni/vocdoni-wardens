@@ -106,7 +106,7 @@ pub fn seal_opening(
     digest: &Digest,
     o: &HandleOpening,
     seq: u64,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let pt = Zeroizing::new([&o.voter_id[..], &o.rho[..], &seq.to_le_bytes()].concat());
     seal(
         key,
@@ -114,6 +114,7 @@ pub fn seal_opening(
         &pt,
         &mut wardens_crypto::os_rng(),
     )
+    .ok()
 }
 
 pub fn unseal_opening(
@@ -138,12 +139,13 @@ pub fn unseal_opening(
 pub fn seal_dummy(key: &ElectionKey, eid: &ElectionId, m: &DummyMaterial) -> Option<Vec<u8>> {
     let pt = Zeroizing::new(encode(m).ok()?);
     let id = m.voter_id();
-    Some(seal(
+    seal(
         key,
         &aad(b"dummy", eid, &id),
         &pt,
         &mut wardens_crypto::os_rng(),
-    ))
+    )
+    .ok()
 }
 
 pub fn unseal_dummy(
@@ -157,13 +159,19 @@ pub fn unseal_dummy(
     (m.voter_id() == *voter_id).then_some(m)
 }
 
-pub fn seal_flag_key(key: &ElectionKey, eid: &ElectionId, index: u8, kf: &Digest) -> Vec<u8> {
+pub fn seal_flag_key(
+    key: &ElectionKey,
+    eid: &ElectionId,
+    index: u8,
+    kf: &Digest,
+) -> Option<Vec<u8>> {
     seal(
         key,
         &aad(b"flag-key", eid, &[index]),
         kf,
         &mut wardens_crypto::os_rng(),
     )
+    .ok()
 }
 
 pub fn unseal_flag_key(
@@ -187,14 +195,14 @@ mod tests {
             voter_id: [1; 32],
             rho: [2; 32],
         };
-        let s = seal_opening(&key, &eid, &[5; 32], &o, 77);
+        let s = seal_opening(&key, &eid, &[5; 32], &o, 77).unwrap();
         assert_eq!(
             unseal_opening(&key, &eid, &[5; 32], &s),
             Some((o.clone(), 77))
         );
         assert_eq!(unseal_opening(&key, &eid, &[6; 32], &s), None);
         assert_eq!(unseal_opening(&key, &[8; 32], &[5; 32], &s), None);
-        let s = seal_flag_key(&key, &eid, 2, &[4; 32]);
+        let s = seal_flag_key(&key, &eid, 2, &[4; 32]).unwrap();
         assert_eq!(
             unseal_flag_key(&key, &eid, 2, &s).as_deref(),
             Some(&[4u8; 32])
