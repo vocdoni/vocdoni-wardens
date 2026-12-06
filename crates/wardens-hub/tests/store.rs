@@ -141,6 +141,7 @@ fn inflight(
             nonces: rows.iter().map(|(_, _, n)| *n).collect(),
             proofs: vec![],
             openings: rows.iter().map(|_| None).collect(),
+            sealed: rows.iter().map(|_| None).collect(),
         }),
         acks: Default::default(),
         nacked: Default::default(),
@@ -474,7 +475,7 @@ fn hub_schema_v4_migrates_to_the_ready_tables_keeping_its_rows() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let kept: Vec<u8> = conn
         .query_row("SELECT counted_set_digest FROM freezes", [], |r| r.get(0))
         .unwrap();
@@ -565,17 +566,17 @@ fn hub_schema_v5_as_first_released_migrates_to_v6() {
 
 #[test]
 fn hub_schema_v6_migrates_to_the_hidden_revote_tables() {
-    use wardens_protocol::package::HandleOpening;
-    use wardens_protocol::wire::DummyMaterial;
     let dir = tmpdir("schema_v6_to_v7");
     let path = dir.join("hub.db");
     let eid = [6u8; 32];
     {
-        // A version 6 file: today's layout without the version 7 tables, with the voter index.
+        // A version 6 file: today's layout without the version 7 and 8 tables, with the voter
+        // index.
         let c = hub_store::open(&path).unwrap();
         ready_election(&c, eid, [4; 32]);
         c.execute_batch(
             "DROP TABLE dummies; DROP TABLE openings; DROP TABLE flag_keys;
+             DROP TABLE zero_packages; DROP TABLE selections; ALTER TABLE freezes DROP COLUMN freeze;
              CREATE INDEX quarantine_by_voter ON quarantine(election_id, voter_id);",
         )
         .unwrap();
@@ -585,7 +586,7 @@ fn hub_schema_v6_migrates_to_the_hidden_revote_tables() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     assert_eq!(
         hub_store::election_state(&conn, &eid).unwrap(),
         Some(ElectionState::Ready)
@@ -598,29 +599,22 @@ fn hub_schema_v6_migrates_to_the_hidden_revote_tables() {
         )
         .unwrap();
     assert_eq!(index, 0, "no per-voter index on the quarantine");
-    // The new tables work, and secrets are deleted with the election.
-    let o = HandleOpening {
-        voter_id: [1; 32],
-        rho: [2; 32],
-    };
-    hub_store::store_opening(&conn, &eid, &[3; 32], &o).unwrap();
-    assert_eq!(hub_store::opening(&conn, &eid, &[3; 32]).unwrap(), Some(o));
-    hub_store::store_flag_key(&conn, &eid, 1, b"ct", &[5; 32], &[6; 32]).unwrap();
+    // The new tables hold sealed bytes only, and secrets are deleted with the election.
+    hub_store::store_opening(&conn, &eid, &[3; 32], b"sealed-opening").unwrap();
+    assert_eq!(
+        hub_store::opening(&conn, &eid, &[3; 32]).unwrap(),
+        Some(b"sealed-opening".to_vec())
+    );
+    hub_store::store_flag_key(&conn, &eid, 1, b"ct", &[5; 32], b"sealed-kf").unwrap();
     conn.execute(
-        "INSERT INTO dummies (election_id, voter_id, sk, credential) VALUES (?1, ?2, ?3, x'01')",
-        params![eid.as_slice(), [7u8; 32].as_slice(), [8u8; 32].as_slice()],
+        "INSERT INTO dummies (election_id, voter_id, sealed) VALUES (?1, ?2, x'5EA1')",
+        params![eid.as_slice(), [7u8; 32].as_slice()],
     )
     .unwrap();
     assert_eq!(hub_store::secret_rows(&conn, &eid).unwrap(), 3);
     assert_eq!(
         hub_store::dummy_secrets(&conn, &eid).unwrap(),
-        vec![(
-            [7; 32],
-            DummyMaterial {
-                sk: [8; 32],
-                credential: vec![1]
-            }
-        )]
+        vec![([7; 32], vec![0x5E, 0xA1])]
     );
     let mut conn = conn;
     hub_store::fail(
@@ -637,6 +631,35 @@ fn hub_schema_v6_migrates_to_the_hidden_revote_tables() {
         Some((b"ct".to_vec(), [5; 32]))
     );
     assert!(hub_store::dummy_secrets(&conn, &eid).unwrap().is_empty());
+}
+
+#[test]
+fn hub_schema_v7_with_plaintext_secrets_is_refused() {
+    let dir = tmpdir("schema_v7_plain");
+    let path = dir.join("hub.db");
+    let eid = [7u8; 32];
+    {
+        // A pre-release version 7 file: plaintext opening columns, one row in them.
+        let c = hub_store::open(&path).unwrap();
+        ready_election(&c, eid, [4; 32]);
+        c.execute_batch(
+            "DROP TABLE openings; DROP TABLE zero_packages; DROP TABLE selections;
+             CREATE TABLE openings (election_id BLOB, pkg_digest BLOB, voter_id BLOB, rho BLOB);
+             ALTER TABLE dummies DROP COLUMN sealed; ALTER TABLE flag_keys DROP COLUMN kf_sealed;
+             ALTER TABLE freezes DROP COLUMN freeze;",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO openings VALUES (?1, x'03', x'01', x'02')",
+            params![eid.as_slice()],
+        )
+        .unwrap();
+        c.pragma_update(None, "user_version", 7).unwrap();
+    }
+    match hub_store::open(&path) {
+        Err(hub_store::HubStoreError::Schema(why)) => assert!(why.contains("plaintext"), "{why}"),
+        other => panic!("expected a schema refusal, got {:?}", other.map(|_| ())),
+    }
 }
 
 #[test]
@@ -916,4 +939,40 @@ fn readys_complete_with_their_complaints_and_freeze_to_their_union() {
             .is_err()
     );
     assert!(conn.execute("DELETE FROM complaints", []).is_err());
+}
+
+#[test]
+fn handle_and_nonce_stay_reserved_across_the_quarantine() {
+    // R5: a held or rejected package reserves its (handle, nonce) like a logged one, and a held
+    // package whose digest or (handle, nonce) got logged meanwhile is dropped on its own.
+    use hub_store::QuarantineIn;
+    let dir = tmpdir("reserved");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [5u8; 32];
+    let genesis = [1u8; 32];
+    ready_election(&conn, eid, genesis);
+    let q = |d: u8, h: u8, n: u8| QuarantineIn {
+        digest: [d; 32],
+        handle: [h; 32],
+        nonce: [n; 32],
+        package: b"pkg",
+        proof: b"proof",
+        opening: None,
+    };
+    hub_store::hold(&mut conn, &eid, &q(1, 2, 3), 1, 1, 10, 10).unwrap();
+    assert!(hub_store::nonce_reserved(&conn, &eid, &[2; 32], &[3; 32]).unwrap());
+    assert!(!hub_store::nonce_reserved(&conn, &eid, &[2; 32], &[4; 32]).unwrap());
+    // A conflict recovered from before the rule: the held package's (handle, nonce) is logged
+    // under another digest. Only that package is dropped.
+    hub_store::hold(&mut conn, &eid, &q(7, 8, 9), 1, 1, 10, 10).unwrap();
+    let b = inflight(0, genesis, &[([6; 32], [2; 32], [3; 32])]);
+    hub_store::commit_batch(&mut conn, &eid, &b, &cert(&b, eid), &[50; 32], 2).unwrap();
+    assert_eq!(
+        hub_store::drop_conflicting_held(&conn, &eid).unwrap(),
+        vec![[1; 32]]
+    );
+    assert!(matches!(
+        hub_store::package_status(&conn, &eid, &[7; 32]).unwrap(),
+        wardens_protocol::wire::PackageStatus::Quarantined { .. }
+    ));
 }

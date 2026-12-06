@@ -41,11 +41,13 @@ use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
 use wardens_protocol::complaint::{ComplaintProver, ComplaintVerifier, complaint_inputs};
 use wardens_protocol::package::{open_share, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, warden_id};
+use wardens_protocol::selection::SelectionVerifier;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode, hex32};
+use wardens_protocol::zero::{ZeroProver, ZeroVerifier};
 use wardens_protocol::{Digest, ElectionId, WardenId};
 
 pub use config::{NodeTimeouts, WardenConfig};
@@ -77,6 +79,11 @@ pub(crate) struct Core {
     pub(crate) complaint_prover: Option<Arc<dyn ComplaintProver>>,
     pub(crate) complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
     pub(crate) complaint_threads: usize,
+    /// Verified elections: deals this warden's zero package, checks everyone's, and checks the
+    /// hub's selection proof before any freeze ack (hidden revotes, RC1 and RC2).
+    pub(crate) zero_prover: Option<Arc<dyn ZeroProver>>,
+    pub(crate) zero_verifier: Option<Arc<dyn ZeroVerifier>>,
+    pub(crate) selection_verifier: Option<Arc<dyn SelectionVerifier>>,
     /// Elections with a prover task running; the flag asks it for one more pass.
     provers: Mutex<HashMap<ElectionId, bool>>,
     /// Bumped after each prover pass, so the session re-sends progress or the Ready.
@@ -304,7 +311,10 @@ impl Core {
             let bytes = self
                 .with_db(|c| match q.at {
                     Some((n, pos)) => store::package_bytes(c, eid, n, pos),
-                    None => store::quarantined_bytes(c, eid, &q.digest),
+                    None => match store::quarantined_bytes(c, eid, &q.digest)? {
+                        Some(b) => Ok(Some(b)),
+                        None => store::zero_package_bytes(c, eid, &q.digest),
+                    },
                 })
                 .map_err(|e| e.to_string())?
                 .ok_or("package bytes missing")?;
@@ -368,10 +378,7 @@ impl Core {
             let mut results = Vec::with_capacity(rows.len());
             for p in rows {
                 let t = Instant::now();
-                // A verified election's hold marker is a slot, not a package.
-                let marker = row.params.verified()
-                    && wardens_protocol::package::hold_marker_target(&p.bytes).is_some();
-                let ok = marker || open_one(&row.params, row.my_index, &dk, &p.bytes).is_some();
+                let ok = open_one(&row.params, row.my_index, &dk, &p.bytes).is_some();
                 self.metrics.opened(t.elapsed());
                 let status = if ok { Status::Ok } else { Status::BadTransport };
                 results.push((p.batch_no, p.position, p.digest, status));
@@ -392,7 +399,8 @@ impl Core {
     }
 }
 
-/// Result of one handler.
+/// Result of one handler; short-lived, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Outcome {
     Reply(WardenToHub),
     /// Send nothing (ignored ceremony hook, crash point).
@@ -419,6 +427,7 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::QuarantineResolved { election_id, .. }
         | HubToWarden::FlagKey { election_id, .. } => Some(*election_id),
         HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
+        HubToWarden::ZeroDeal { key_set } => Some(key_set.params.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
         HubToWarden::FreezeCertificate { certificate } => Some(certificate.freeze.election_id),
@@ -458,6 +467,9 @@ impl<A: HubApi> Node<A> {
                 complaint_prover: None,
                 complaint_verifier: None,
                 complaint_threads: 1,
+                zero_prover: None,
+                zero_verifier: None,
+                selection_verifier: None,
                 provers: Mutex::default(),
                 prover_events: watch::Sender::new(0),
                 proving_at_close: Mutex::default(),
@@ -526,6 +538,25 @@ impl<A: HubApi> Node<A> {
         self
     }
 
+    /// Installs the zero prover and verifier and the selection verifier of verified elections;
+    /// call before the node is shared.
+    pub fn with_revotes(
+        mut self,
+        zero_prover: Option<Arc<dyn ZeroProver>>,
+        zero_verifier: Option<Arc<dyn ZeroVerifier>>,
+        selection_verifier: Option<Arc<dyn SelectionVerifier>>,
+    ) -> Node<A> {
+        match Arc::get_mut(&mut self.core) {
+            Some(core) => {
+                core.zero_prover = zero_prover;
+                core.zero_verifier = zero_verifier;
+                core.selection_verifier = selection_verifier;
+            }
+            None => tracing::error!("with_revotes called on a shared node; not installed"),
+        }
+        self
+    }
+
     /// Complaints proved at once; call before the node is shared.
     pub fn with_complaint_threads(mut self, threads: usize) -> Node<A> {
         match Arc::get_mut(&mut self.core) {
@@ -565,6 +596,12 @@ impl<A: HubApi> Node<A> {
             }
             if core.tally_prover.is_none() {
                 tracing::error!(election = %hex32(&eid), "verified election, but no tally prover: no sum or abstain will be published");
+            }
+            if core.zero_prover.is_none()
+                || core.zero_verifier.is_none()
+                || core.selection_verifier.is_none()
+            {
+                tracing::error!(election = %hex32(&eid), "verified election, but no zero prover, zero verifier or selection verifier: no zero package dealt or freeze acked");
             }
             if core.complaint_prover.is_none() || core.complaint_verifier.is_none() {
                 tracing::error!(election = %hex32(&eid), "verified election, but no complaint prover or verifier: no complaint will be proved or checked");
@@ -634,6 +671,9 @@ impl<A: HubApi> Node<A> {
                 .on_flag_key(election_id, index, ct, tag)
                 .await
                 .map(|o| (o, None)),
+            HubToWarden::ZeroDeal { key_set } => {
+                self.on_zero_deal(key_set).await.map(|o| (o, None))
+            }
             HubToWarden::CustodyOffer {
                 election_id,
                 batch_no,

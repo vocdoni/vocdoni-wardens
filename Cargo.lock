@@ -2156,6 +2156,7 @@ dependencies = [
  "tracing-subscriber",
  "wardens-crypto",
  "wardens-protocol",
+ "zeroize",
 ]
 
 [[package]]

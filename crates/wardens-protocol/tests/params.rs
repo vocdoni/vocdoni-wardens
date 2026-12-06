@@ -261,6 +261,18 @@ fn verified_params_need_the_liveness_margin_and_revote_params() {
         &|p| p.revotes.max_epoch_intake = MAX_EPOCH_INTAKE + 1,
         ParamsError::Epoch,
     );
+    // R6: census and dummies together within the selection's 2^20 rows.
+    let mut at = v.clone();
+    at.census_size = MAX_CENSUS;
+    at.revotes.dummy_count = MAX_SELECTION_ROWS - MAX_CENSUS;
+    at.validate(&f.trusted, None).unwrap();
+    check(
+        &|p| {
+            p.census_size = MAX_CENSUS;
+            p.revotes.dummy_count = MAX_SELECTION_ROWS - MAX_CENSUS + 1;
+        },
+        ParamsError::SelectionCap,
+    );
     check(&|p| p.revotes.min_selected = 0, ParamsError::MinSelected);
     check(&|p| p.revotes.min_selected = 3, ParamsError::MinSelected);
     // The margin holds exactly at nu = 3 theta - 2.

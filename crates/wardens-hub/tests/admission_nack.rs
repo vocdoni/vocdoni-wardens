@@ -1,5 +1,5 @@
 //! Admission-time NACKs at the hub, with scripted wardens (nu = 4, q = 3), in epochs (hidden
-//! revotes): a NACKed package is held and a hold marker takes its slot, a refused hold never
+//! revotes): a NACKed package is held and leaves its batch, a refused hold never
 //! times a batch out, more than nu - q NACKs end an offer at once, one NACK per warden and batch
 //! acts, nothing depends on other packages of the same voter, a failed re-admission is retried,
 //! the close waits for held packages, and a warden whose NACKs go unproven or exceed its cap is
@@ -20,7 +20,7 @@ use wardens_protocol::complaint::{
 use wardens_protocol::package::{BallotEnvelope, Package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
+use wardens_protocol::tally_proof::{TallyProofError, TallyVerifier};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BatchCommittedResponse, CloseResponse, ErrorCode, FreezeResponse,
@@ -62,10 +62,7 @@ impl ComplaintVerifier for Verifiers {
 impl TallyVerifier for Verifiers {
     fn verify(
         &self,
-        _: &ElectionParams,
-        _: u8,
-        _: &Digest,
-        _: &[TallyEntry],
+        _: &wardens_protocol::tally_proof::TallyStatement<'_>,
         _: &[Fp],
         _: &[u8],
     ) -> Result<(), TallyProofError> {
@@ -197,11 +194,6 @@ fn held(s: &PackageStatus) -> bool {
     matches!(s, PackageStatus::Quarantined { .. })
 }
 
-/// The slot digest of `e`'s hold marker.
-fn marker(e: &BallotEnvelope) -> Digest {
-    pkg_digest(&wardens_protocol::package::hold_marker(&d(e)))
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_package_two_wardens_nack_is_held_and_the_rest_commits_at_once() {
     let mut s = Setup::new("nack-held", |_| {}).await;
@@ -213,12 +205,11 @@ async fn a_package_two_wardens_nack_is_held_and_the_rest_commits_at_once() {
     assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
     assert_eq!(r.quarantined, vec![d(&b[1])]);
     assert!(r.refused.is_empty());
-    // Two packages, the held one's hold marker and the epoch's dummy ballot.
+    // Two packages and the epoch's dummy ballot; the held one leaves no trace in the batch.
     let [batch] = r.batches.as_slice() else {
         panic!("{:?}", r.batches)
     };
-    assert_eq!(batch.certificate.k, 4);
-    assert!(batch.digests.contains(&marker(&b[1])));
+    assert_eq!(batch.certificate.k, 3);
     assert!(!batch.digests.contains(&d(&b[1])));
     assert!(matches!(
         s.status(&b[1]).await,
@@ -268,12 +259,13 @@ async fn one_nack_per_warden_and_batch_acts() {
     s.nack(0, &[&b[1], &b[2]]);
     s.c.wardens[0].set_behavior(|b| b.nack_one_at_a_time = true);
     let r = s.submit(&b).await.expect("commits");
-    assert_eq!(
-        r.quarantined,
-        vec![d(&b[1])],
-        "the second NACK holds nothing"
-    );
-    assert!(logged(&s.status(&b[2]).await));
+    // The epoch's random order decides which of the two the first NACK lists.
+    let [held] = r.quarantined.as_slice() else {
+        panic!("the second NACK holds nothing: {:?}", r.quarantined)
+    };
+    let other = if *held == d(&b[1]) { &b[2] } else { &b[1] };
+    assert!([d(&b[1]), d(&b[2])].contains(held));
+    assert!(logged(&s.status(other).await));
     s.c.kill().await;
 }
 
@@ -677,7 +669,7 @@ async fn unloggable_held_packages_do_not_delay_honest_batches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nacks_that_hold_nothing_take_a_package_out_once_q_is_out_of_reach() {
     // Wardens 1 and 2 are at their cap of one held package; both NACK the bad package of a
-    // batch, so it cannot reach q = 3 with it: it is parked (held, a hold marker in its slot)
+    // batch, so it cannot reach q = 3 with it: it is parked (held, out of the batch)
     // and the honest package commits.
     let mut s = Setup::new("nack-parked", |cfg| {
         cfg.max_held_per_warden = 1;

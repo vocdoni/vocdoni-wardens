@@ -223,29 +223,3 @@ fn exclusion_threshold_counts_distinct_reporters() {
         ExclusionSet::from_reports_min([1; 32], [2; 32], &reports, 1)
     );
 }
-
-#[test]
-fn first_offer_positions_follow_hold_markers() {
-    use wardens_protocol::package::{hold_marker, pkg_digest};
-    let (a, b, c) = (vec![0xA0u8; 100], vec![0xB0u8; 100], vec![0xC0u8; 100]);
-    let (da, db, dc) = (pkg_digest(&a), pkg_digest(&b), pkg_digest(&c));
-    let ghost = hold_marker(&[0xEE; 32]);
-    let marker_b = hold_marker(&db);
-    // Batch 0 holds a, a marker for b, and a marker for a package never logged; batch 1 logs c
-    // then b (re-admitted): b keeps its first-offer slot (0, 1).
-    let slots: Vec<(u32, u32, &[u8])> = vec![
-        (0, 0, &a),
-        (0, 1, &marker_b),
-        (0, 2, &ghost),
-        (1, 0, &c),
-        (1, 1, &b),
-    ];
-    let ord = first_offer_positions(slots);
-    assert_eq!(ord.len(), 3);
-    assert_eq!(ord[&da], (0, 0));
-    assert_eq!(ord[&db], (0, 1));
-    assert_eq!(ord[&dc], (1, 0));
-    // A marker after the package does not move it.
-    let late: Vec<(u32, u32, &[u8])> = vec![(0, 0, &b), (1, 0, &marker_b)];
-    assert_eq!(first_offer_positions(late)[&db], (0, 0));
-}

@@ -134,6 +134,32 @@ impl EnrolledVoter {
         &self.sk
     }
 
+    /// Keystore: writes `sk_v` to a new file `path` (mode 0600, fsynced); an existing file is
+    /// never overwritten, so a second enrolment cannot clobber the first.
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(self.sk.as_ref())?;
+        f.sync_all()
+    }
+
+    /// Keystore: reads the 32-byte `sk_v` written by [`Self::save`]; any other length is refused.
+    pub fn load(path: &std::path::Path) -> std::io::Result<EnrolledVoter> {
+        let bytes = Zeroizing::new(std::fs::read(path)?);
+        let sk: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a 32-byte enrolment secret",
+            )
+        })?;
+        Ok(EnrolledVoter::new(sk))
+    }
+
     /// RH6: the census and dummy lists match the params' roots, this voter is in the census and
     /// is not a dummy.
     pub fn check_rolls(

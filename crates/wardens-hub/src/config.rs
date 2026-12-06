@@ -141,6 +141,12 @@ pub struct HubConfig {
     /// Proves the dummy ballots of verified elections; without one, verified elections are
     /// refused.
     pub dummy_prover: Option<Arc<dyn crate::dummy::DummyProver>>,
+    /// Proves the selection of verified elections at the close (RC2); without one, verified
+    /// elections are refused.
+    pub selection_prover: Option<Arc<dyn wardens_protocol::selection::SelectionProver>>,
+    /// Checks every zero package of a verified election's key ceremony (RC1); without one,
+    /// verified elections are refused.
+    pub zero_verifier: Option<Arc<dyn wardens_protocol::zero::ZeroVerifier>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::HubHooks,
     /// Test hook: startup pause after the listener is bound and before persisted elections
@@ -193,6 +199,14 @@ impl fmt::Debug for HubConfig {
             .field(
                 "dummy_prover",
                 &self.dummy_prover.as_ref().map(|_| "<dummy prover>"),
+            )
+            .field(
+                "selection_prover",
+                &self.selection_prover.as_ref().map(|_| "<selection prover>"),
+            )
+            .field(
+                "zero_verifier",
+                &self.zero_verifier.as_ref().map(|_| "<zero verifier>"),
             );
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
@@ -228,6 +242,8 @@ impl HubConfig {
             tally_verifier: None,
             complaint_verifier: None,
             dummy_prover: None,
+            selection_prover: None,
+            zero_verifier: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::HubHooks::default(),
             #[cfg(feature = "test-hooks")]

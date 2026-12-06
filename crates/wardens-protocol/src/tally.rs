@@ -288,13 +288,13 @@ pub fn partial_body(
 }
 
 /// Body of tag `partial-proven` (verified elections): `election_id || i || manifest_head ||
-/// exclusion_digest || counted_set_digest || proof_digest || sums[nf]`.
+/// exclusion_digest || freeze_digest || proof_digest || sums[nf]`.
 pub fn proven_partial_body(
     election_id: &ElectionId,
     index: u8,
     manifest_head: &Digest,
     exclusion_digest: &Digest,
-    counted_set_digest: &Digest,
+    freeze_digest: &Digest,
     proof_digest: &Digest,
     sums: &[Fp],
 ) -> Vec<u8> {
@@ -303,7 +303,7 @@ pub fn proven_partial_body(
         .u8(index)
         .raw(manifest_head)
         .raw(exclusion_digest)
-        .raw(counted_set_digest)
+        .raw(freeze_digest)
         .raw(proof_digest);
     for s in sums {
         w.fp(*s);
@@ -351,7 +351,7 @@ impl PartialResult {
         })
     }
 
-    /// Verified elections: the signature also covers the counted set and the tally proof's
+    /// Verified elections: the signature also covers the freeze digest and the tally proof's
     /// digest, under its own tag, so a plain partial never passes for a proven one.
     #[allow(clippy::too_many_arguments)]
     pub fn create_proven<R: CryptoRng + ?Sized>(
@@ -359,7 +359,7 @@ impl PartialResult {
         index: u8,
         manifest_head: Digest,
         exclusion_digest: Digest,
-        counted_set_digest: Digest,
+        freeze_digest: Digest,
         proof: &[u8],
         sums: &[Fp],
         sk: &WardenSigningKey,
@@ -370,7 +370,7 @@ impl PartialResult {
             index,
             &manifest_head,
             &exclusion_digest,
-            &counted_set_digest,
+            &freeze_digest,
             &proof_digest(proof),
             sums,
         ));
@@ -390,7 +390,7 @@ impl PartialResult {
         &self,
         params: &ElectionParams,
         trusted: &TrustedWardens,
-        counted_set_digest: &Digest,
+        freeze_digest: &Digest,
         proof: &[u8],
     ) -> Result<(), TallyError> {
         if self.election_id != params.election_id {
@@ -402,7 +402,7 @@ impl PartialResult {
             self.index,
             &self.manifest_head,
             &self.exclusion_digest,
-            counted_set_digest,
+            freeze_digest,
             &proof_digest(proof),
             &sums,
         );
@@ -447,35 +447,13 @@ impl PartialResult {
     }
 }
 
-/// One committed package in log order. In a verified election `voter_id` holds the package's
-/// handle, which is unique per submission, so the selection below counts every logged package:
-/// hidden revotes replace it with the hub's selection proof (close side, not built yet).
+/// One committed package in log order; in a verified election `voter_id` holds its handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoggedPackage {
     pub batch_no: u32,
     pub position: u32,
     pub voter_id: VoterId,
     pub digest: Digest,
-}
-
-/// RH1: the first-offer position `ord_k` of each logged package, from the log slots in order
-/// `(batch_no, position, bytes)`. A package re-admitted after a hold keeps the position of its
-/// hold marker; any other keeps its own. Markers are not packages and get no entry.
-pub fn first_offer_positions<'a>(
-    slots: impl IntoIterator<Item = (u32, u32, &'a [u8])>,
-) -> BTreeMap<Digest, (u32, u32)> {
-    let mut marked: BTreeMap<Digest, (u32, u32)> = BTreeMap::new();
-    let mut out = BTreeMap::new();
-    for (batch_no, position, bytes) in slots {
-        if let Some(target) = crate::package::hold_marker_target(bytes) {
-            marked.entry(target).or_insert((batch_no, position));
-            continue;
-        }
-        let d = crate::package::pkg_digest(bytes);
-        let ord = marked.remove(&d).unwrap_or((batch_no, position));
-        out.entry(d).or_insert(ord);
-    }
-    out
 }
 
 /// D7.4 (mirrors v3 §9.2): each voter's final package is its last in log order
@@ -534,8 +512,9 @@ pub struct TallyOutcome {
     pub consistency: Consistency,
 }
 
-/// D7.6: interpolate at 0 from the theta lowest indices, then evaluate that polynomial at every
-/// other index and compare. `points` are `(index, sums[nf])`, any order, indices distinct.
+/// D7.6: interpolate at 0 from the `theta` lowest indices (`tally_points`: 2 theta - 1 in a
+/// verified election), then evaluate that polynomial at every other index and compare.
+/// `points` are `(index, sums[nf])`, any order, indices distinct.
 pub fn compute_tally(
     theta: u8,
     num_fields: u8,
@@ -603,7 +582,7 @@ pub fn tally_partials(
         .iter()
         .map(|p| Ok((p.index, p.field_sums(params)?)))
         .collect::<Result<Vec<_>, TallyError>>()?;
-    compute_tally(params.theta, params.num_fields, &points)
+    compute_tally(params.tally_points(), params.num_fields, &points)
 }
 
 /// `ElectionResult {election_id, tally[nf], consistency}` (D7.6).

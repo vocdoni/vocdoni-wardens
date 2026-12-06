@@ -135,8 +135,40 @@ impl HubClient {
     }
 
     pub async fn census(&self, id: &ElectionId) -> Result<Vec<VoterId>, SdkError> {
-        let r: CensusResponse = decode(&self.get(&routes::census(id)).await?)?;
-        Ok(r.census)
+        Ok(self.rolls(id).await?.census)
+    }
+
+    /// The census and (verified elections) the dummy voter ids.
+    pub async fn rolls(&self, id: &ElectionId) -> Result<CensusResponse, SdkError> {
+        Ok(decode(&self.get(&routes::census(id)).await?)?)
+    }
+
+    /// Verified elections: every dealer's zero package.
+    pub async fn zero_packages(
+        &self,
+        id: &ElectionId,
+    ) -> Result<Vec<wardens_protocol::zero::ZeroPackage>, SdkError> {
+        let r: wardens_protocol::wire::ZeroPackagesResponse =
+            decode(&self.get(&routes::zero_packages(id)).await?)?;
+        Ok(r.packages)
+    }
+
+    /// Verified elections: the published selection, `None` before the hub stored it.
+    pub async fn selection(
+        &self,
+        id: &ElectionId,
+    ) -> Result<Option<wardens_protocol::selection::SelectionOutput>, SdkError> {
+        // The proof cap plus 2^16 entries x 16 wardens of flags.
+        let max = wardens_protocol::selection::MAX_SELECTION_PROOF_BYTES + (1 << 24);
+        match self.get_limited(&routes::selection(id), max).await {
+            Ok(b) => Ok(Some(
+                decode::<wardens_protocol::wire::SelectionResponse>(&b)?.output,
+            )),
+            Err(SdkError::Api(e)) if e.code == wardens_protocol::wire::ErrorCode::NotFound => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn submit_batch(

@@ -236,3 +236,23 @@ fn corrupt_ct_hook_breaks_only_that_warden() {
         Err(SdkError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn the_enrolment_secret_round_trips_through_the_keystore() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("wardens-sdk-keystore-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sk_v");
+    let v = wardens_sdk::EnrolledVoter::generate();
+    v.save(&path).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let back = wardens_sdk::EnrolledVoter::load(&path).unwrap();
+    assert_eq!(back.voter_id(), v.voter_id());
+    // Never overwritten; a truncated file is refused.
+    assert!(wardens_sdk::EnrolledVoter::generate().save(&path).is_err());
+    std::fs::write(dir.join("short"), [1u8; 31]).unwrap();
+    assert!(wardens_sdk::EnrolledVoter::load(&dir.join("short")).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -66,7 +66,13 @@ pub enum VerifyError {
     MissingFreezeCertificate,
     #[error("no freeze request published")]
     MissingFreezeRequest,
-    #[error("freeze certificate does not match the manifest, exclusion set or counted set")]
+    #[error("no selection published")]
+    MissingSelection,
+    #[error("zero packages: {0}")]
+    ZeroPackages(String),
+    #[error("flag-key acks are missing or conflict")]
+    FlagKeys,
+    #[error("freeze certificate does not match the manifest, exclusion set or selection")]
     FreezeMismatch,
     #[error("batch {0}: packages do not match K or D_b of the log")]
     BatchDataMismatch(u32),

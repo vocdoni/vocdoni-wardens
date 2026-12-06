@@ -42,6 +42,8 @@ pub fn router(app: AppState) -> Router {
         .route(routes::EXCLUSIONS, get(get_exclusions))
         .route(routes::RESULT, get(get_result))
         .route(routes::FREEZE, get(get_freeze))
+        .route(routes::ZERO_PACKAGES, get(get_zero_packages))
+        .route(routes::SELECTION, get(get_selection))
         .route(routes::TALLY_PROOF, get(get_tally_proof))
         .route(routes::COMPLAINT, get(get_complaint))
         .route(routes::READY, get(get_ready))
@@ -180,6 +182,14 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
             "verified election, but this hub has no complaint verifier",
         ));
     }
+    if req.params.verified()
+        && (app.config.selection_prover.is_none() || app.config.zero_verifier.is_none())
+    {
+        return Err(err(
+            ErrorCode::InvalidParams,
+            "verified election, but this hub has no selection prover or zero verifier",
+        ));
+    }
     if req.params.verified() && app.config.dummy_prover.is_none() {
         return Err(err(
             ErrorCode::InvalidParams,
@@ -234,9 +244,27 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         organizer_sig,
         dummies,
     } = req;
+    // R4: dummy secrets are sealed under the election key before they touch the database.
+    let sealed = if params.verified() {
+        let key = app.keys.get_or_create(&eid).map_err(|e| {
+            tracing::error!(error = %e, "election key not created");
+            err(ErrorCode::Internal, "election key not created")
+        })?;
+        dummies
+            .iter()
+            .map(|d| {
+                let s = crate::secrets::seal_dummy(&key, &eid, d)
+                    .ok_or_else(|| err(ErrorCode::Internal, "dummy secret not sealed"))?;
+                Ok((d.voter_id(), s))
+            })
+            .collect::<Result<Vec<_>, ApiErr>>()?
+    } else {
+        Vec::new()
+    };
+    drop(dummies);
     let (p, s, now) = (params.clone(), organizer_sig.clone(), now_ms());
     app.db
-        .write(move |c| store::insert_election(c, &p, &s, &census, &dummies, now))
+        .write(move |c| store::insert_election(c, &p, &s, &census, &sealed, now))
         .await?;
     tracing::info!(election = %wire::hex32(&eid), nu = params.nu, "election created: KeyCeremony");
     spawn_worker(app.clone(), eid);
@@ -604,7 +632,7 @@ async fn get_result(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
 async fn get_freeze(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
     #[cfg(feature = "test-hooks")]
-    let withhold = app.config.freeze_attack.is_some();
+    let withhold = app.config.freeze_attack == Some(crate::hooks::FreezeAttack::Split);
     let resp = app
         .db
         .read(move |c| {
@@ -626,6 +654,34 @@ async fn get_freeze(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
         .await?
         .ok_or_else(not_found)?;
     ok(&resp)
+}
+
+async fn get_zero_packages(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let resp = app
+        .db
+        .read(move |c| {
+            if store::election_state(c, &eid)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(wire::ZeroPackagesResponse {
+                packages: store::zero_packages(c, &eid)?,
+            }))
+        })
+        .await?
+        .ok_or_else(not_found)?;
+    ok(&resp)
+}
+
+/// 404 until the selection is stored with its freeze.
+async fn get_selection(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let output = app
+        .db
+        .read(move |c| store::stored_selection(c, &eid))
+        .await?
+        .ok_or_else(not_found)?;
+    ok(&wire::SelectionResponse { output })
 }
 
 async fn get_tally_proof(

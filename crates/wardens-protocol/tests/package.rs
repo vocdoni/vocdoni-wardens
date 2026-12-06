@@ -122,8 +122,8 @@ fn parse_rejects_malformed_packages() {
     ));
     assert_eq!(bytes[0], 4);
     // Version 3 binds ctx to the voter id instead of the handle: it is refused, never opened
-    // as v4; so are the older and unknown versions, and a hold marker's first byte.
-    for version in [1u8, 2, 3, 5, HOLD_MARKER_VERSION] {
+    // as v4; so are the older and unknown versions.
+    for version in [1u8, 2, 3, 5, 0xF4] {
         let mut v = bytes.clone();
         v[0] = version;
         assert_eq!(
@@ -382,24 +382,6 @@ fn verified_batch_check_fails_closed() {
     let twice = vec![pkgs[0].clone(), pkgs[0].clone()];
     let twice_proofs = vec![proofs[0].clone(), proofs[0].clone()];
     assert!(check(&twice, &twice_proofs, Some(v)).is_err());
-}
-
-#[test]
-fn hold_markers_round_trip_and_never_parse_as_packages() {
-    let mut f = fixture(3, 2, 2, 2, 1, 14);
-    let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(&f.verified, &vid, &[1, 0], &mut f.rng).unwrap();
-    let d = pkg_digest(&bytes);
-    let m = hold_marker(&d);
-    assert_eq!(m.len(), HOLD_MARKER_LEN);
-    assert_eq!(hold_marker_target(&m), Some(d));
-    assert_eq!(hold_marker_target(&bytes), None);
-    assert_eq!(hold_marker_target(&m[..32]), None);
-    assert_eq!(hold_marker_target(&[m.as_slice(), &[0]].concat()), None);
-    let mut other = m.clone();
-    other[0] = PACKAGE_VERSION;
-    assert_eq!(hold_marker_target(&other), None);
-    assert!(parse_package(&f.params, &m).is_err());
 }
 
 #[test]

@@ -24,29 +24,6 @@ pub const PACKAGE_VERSION: u8 = 4;
 /// `version (1) || election_id (32) || handle (32) || nonce (32)`.
 pub const HEADER_LEN: usize = 97;
 
-/// First byte of a hold marker (verified elections): `0xF4 || pkgDigest`, the slot a held
-/// package had in its first-offer batch, so a later re-admission keeps that position (RH1).
-pub const HOLD_MARKER_VERSION: u8 = 0xF4;
-pub const HOLD_MARKER_LEN: usize = 33;
-
-/// The hold marker of the package with digest `digest`.
-pub fn hold_marker(digest: &Digest) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HOLD_MARKER_LEN);
-    out.push(HOLD_MARKER_VERSION);
-    out.extend_from_slice(digest);
-    out
-}
-
-/// The held package's digest if `bytes` is a hold marker. Never a package: packages are longer.
-pub fn hold_marker_target(bytes: &[u8]) -> Option<Digest> {
-    match bytes.split_first() {
-        Some((&HOLD_MARKER_VERSION, rest)) if bytes.len() == HOLD_MARKER_LEN => {
-            rest.try_into().ok()
-        }
-        _ => None,
-    }
-}
-
 /// Byte layout of a package for given (nu, nf); all lengths derive from the params.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackageLayout {
@@ -191,14 +168,43 @@ pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
     votes: &[u64],
     rng: &mut R,
 ) -> Result<(Vec<u8>, PackageWitness), PackageError> {
+    if votes.iter().any(|&v| v > keys.params.max_value) {
+        return Err(PackageError::VoteOutOfRange);
+    }
+    build_shared(keys, handle, votes, keys.params.theta, rng)
+}
+
+/// RM4: dealer `d`'s zero package, 0 in every lane on polynomials of degree 2(theta - 1), under
+/// the handle `zero_handle(eid, d)`, with its witness (for the zero proof).
+pub fn build_zero_package<R: CryptoRng + ?Sized>(
+    keys: &VerifiedKeySet,
+    dealer: u8,
+    rng: &mut R,
+) -> Result<(Vec<u8>, PackageWitness), PackageError> {
+    let t = wardens_crypto::zero_handle(&keys.params.election_id, dealer);
+    let zeros = vec![0u64; usize::from(keys.params.num_fields)];
+    let coeffs = keys
+        .params
+        .theta
+        .checked_mul(2)
+        .and_then(|c| c.checked_sub(1))
+        .ok_or(PackageError::VoteCount)?;
+    build_shared(keys, &t, &zeros, coeffs, rng)
+}
+
+/// Shares each value on a polynomial with `coeffs` coefficients, masks and encapsulates.
+fn build_shared<R: CryptoRng + ?Sized>(
+    keys: &VerifiedKeySet,
+    handle: &Digest,
+    votes: &[u64],
+    coeffs_per_lane: u8,
+    rng: &mut R,
+) -> Result<(Vec<u8>, PackageWitness), PackageError> {
     let params = &keys.params;
     let layout = PackageLayout::new(params);
     let (nu, nf) = (layout.nu, layout.nf);
     if votes.len() != nf {
         return Err(PackageError::VoteCount);
-    }
-    if votes.iter().any(|&v| v > params.max_value) {
-        return Err(PackageError::VoteOutOfRange);
     }
     if keys.eks.len() != nu {
         return Err(PackageError::KeyCount);
@@ -211,7 +217,7 @@ pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
     let mut coeffs: Vec<Zeroizing<Vec<Fp>>> = Vec::with_capacity(nf);
     for &v in votes {
         let b = Fp::from_canonical(v).ok_or(PackageError::VoteOutOfRange)?;
-        let (c, sh) = share_with_coeffs(b, params.theta, params.nu, rng)?;
+        let (c, sh) = share_with_coeffs(b, coeffs_per_lane, params.nu, rng)?;
         coeffs.push(c);
         shares.push(sh);
     }

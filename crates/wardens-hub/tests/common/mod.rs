@@ -115,6 +115,8 @@ pub fn hub_config(dir: &std::path::Path, n_wardens: usize) -> HubConfig {
     );
     c.timeouts = fast_timeouts();
     c.dummy_prover = Some(dummy_prover());
+    c.selection_prover = Some(Arc::new(wardens_protocol::testing::WitnessSelectionProver));
+    c.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
     c
 }
 

@@ -790,6 +790,9 @@ mod hooks {
             head,
             committed,
             rng,
+            openings,
+            kfs,
+            zero,
         } = h;
         drop(node);
         let node = open_node(&dir, &hub, trusted_all()).with_hooks(hooks);
@@ -803,6 +806,9 @@ mod hooks {
             head,
             committed,
             rng,
+            openings,
+            kfs,
+            zero,
         }
     }
 

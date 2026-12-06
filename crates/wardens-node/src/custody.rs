@@ -8,7 +8,6 @@ use wardens_crypto::KemDecapsKey;
 use wardens_protocol::batch::{
     CustodyAck, CustodyNack, batch_digest, log_head_next, package_digests,
 };
-use wardens_protocol::package::hold_marker_target;
 use wardens_protocol::validator::{MAX_PROOF_THREADS, check_verified_batch};
 use wardens_protocol::wire::{ErrorCode, MAX_BATCH_PACKAGES, WardenToHub, hex32};
 use wardens_protocol::{ElectionId, VoterId};
@@ -19,7 +18,7 @@ use crate::store::{self, ElectionRow, PackageRow};
 use crate::{After, Core, Handled, Node, Outcome, blocking, open_one};
 
 /// The identity field (handle) from the CanonicalPackage header (bytes 33..65). A package too
-/// short to hold one (or a hold marker) is stored with a zero id.
+/// short to hold one is stored with a zero id.
 pub(crate) fn handle_of(bytes: &[u8]) -> VoterId {
     bytes
         .get(33..65)
@@ -80,9 +79,8 @@ fn nack_unopenable(
     let (params, index) = (&row.params, row.my_index);
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     #[allow(unused_mut)]
-    // A hold marker is a slot, not a package: nothing to open.
     let mut opens = wardens_protocol::parallel::map(rows, threads, |r| {
-        hold_marker_target(&r.bytes).is_some() || open_one(params, index, &dk, &r.bytes).is_some()
+        open_one(params, index, &dk, &r.bytes).is_some()
     });
     // The lying warden lies once, about its target or the first package of its first offer.
     #[cfg(feature = "test-hooks")]

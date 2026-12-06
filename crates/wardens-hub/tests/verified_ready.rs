@@ -14,8 +14,7 @@ use wardens_protocol::complaint::{ComplaintError, ComplaintVerifier, Ready, Read
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::FinalManifest;
-use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
-use wardens_protocol::validator::NoProofValidator;
+use wardens_protocol::tally_proof::{TallyProofError, TallyVerifier};
 use wardens_protocol::wire::{
     ErrorCode, FreezeResponse, HubToWarden, ManifestResponse, ReadyResponse, WardenToHub, routes,
 };
@@ -41,15 +40,35 @@ impl ComplaintVerifier for RefuseAll {
 impl TallyVerifier for RefuseAll {
     fn verify(
         &self,
-        _: &ElectionParams,
-        _: u8,
-        _: &Digest,
-        _: &[TallyEntry],
+        _: &wardens_protocol::tally_proof::TallyStatement<'_>,
         _: &[Fp],
         _: &[u8],
     ) -> Result<(), TallyProofError> {
         Err(TallyProofError::Invalid("test".into()))
     }
+}
+
+/// Accepts every ballot proof (these tests are about the close).
+struct AnyProof;
+
+impl wardens_protocol::validator::BallotValidator for AnyProof {
+    fn check(
+        &self,
+        _: &ElectionParams,
+        _: &wardens_protocol::package::Package,
+        _: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Ok(())
+    }
+}
+
+/// Creates the election and logs one ballot, so the selection reaches `min_selected` and the
+/// election stays `Tallying` after the freeze.
+async fn one_ballot(c: &Cluster, org: &mut Org) {
+    let vks = c.ready(org).await;
+    let e = org.ballot(&vks, 0, &[1]);
+    let body = wardens_protocol::wire::encode(&org.batch(vec![e])).unwrap();
+    assert_eq!(c.http.post(&routes::batches(&org.eid()), body).await.0, 200);
 }
 
 fn ok(r: Option<HubToWarden>) {
@@ -69,7 +88,7 @@ async fn the_hub_waits_for_progress_up_to_ready_deadline_and_keeps_late_readys()
     let c = Cluster::start("verified-ready", 4, |cfg| {
         cfg.timeouts.report_timeout = Duration::from_secs(2);
         cfg.timeouts.ready_deadline = Duration::from_secs(6);
-        cfg.validator = Some(Arc::new(NoProofValidator));
+        cfg.validator = Some(Arc::new(AnyProof));
         cfg.tally_verifier = Some(Arc::new(RefuseAll));
         cfg.complaint_verifier = Some(Arc::new(RefuseAll));
     })
@@ -78,7 +97,7 @@ async fn the_hub_waits_for_progress_up_to_ready_deadline_and_keeps_late_readys()
         w.set_behavior(|b| b.report = false);
     }
     let mut org = Org::verified(5, &ElectionSpec::new(4, 2, 2, 1, 2));
-    c.ready(&mut org).await;
+    one_ballot(&c, &mut org).await;
     let eid = org.eid();
     let _: wardens_protocol::wire::CloseResponse =
         c.http.post_ok(&routes::close(&eid), &org.close()).await;
@@ -159,7 +178,7 @@ async fn closed(
     tweak: impl FnOnce(&mut wardens_hub::HubConfig),
 ) -> (Cluster, Org, FinalManifest) {
     let c = Cluster::start(name, 4, |cfg| {
-        cfg.validator = Some(Arc::new(NoProofValidator));
+        cfg.validator = Some(Arc::new(AnyProof));
         cfg.tally_verifier = Some(Arc::new(RefuseAll));
         cfg.complaint_verifier = Some(Arc::new(RefuseAll));
         tweak(cfg);
@@ -169,7 +188,7 @@ async fn closed(
         w.set_behavior(|b| b.report = false);
     }
     let mut org = Org::verified(6, &ElectionSpec::new(4, 2, 2, 1, 2));
-    c.ready(&mut org).await;
+    one_ballot(&c, &mut org).await;
     let eid = org.eid();
     let _: wardens_protocol::wire::CloseResponse =
         c.http.post_ok(&routes::close(&eid), &org.close()).await;

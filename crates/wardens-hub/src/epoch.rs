@@ -1,10 +1,9 @@
 //! Pure parts of the clocked epochs of verified elections (README "Hidden revotes"): when an
-//! epoch ends, which submissions it takes, in what order and in which batches.
-use std::collections::{BTreeMap, HashSet};
+//! epoch ends, which submissions it takes, in what order and in which batches. None of it looks
+//! at who submitted (R1).
 use std::ops::Range;
 
 use rand::{Rng, RngExt};
-use wardens_protocol::VoterId;
 use wardens_protocol::wire::{BATCH_FRAMING_BYTES, batch_item_bytes};
 
 /// The first epoch boundary after `now` (unix ms): epochs of `epoch_ms` from `start_ms`, the
@@ -24,84 +23,84 @@ pub fn next_boundary(start_ms: i64, end_ms: i64, epoch_ms: i64, now: i64) -> i64
     }
 }
 
-/// A uniform draw in `min..=max`, from private randomness.
-pub fn draw_count<R: Rng + ?Sized>(min: u32, max: u32, rng: &mut R) -> u32 {
-    if min >= max {
-        min
-    } else {
-        rng.random_range(min..=max)
+/// Private randomness for an epoch: a uniform index below `n` (`n >= 1`).
+pub trait Draw {
+    fn below(&mut self, n: usize) -> usize;
+}
+
+impl<R: Rng + ?Sized> Draw for R {
+    fn below(&mut self, n: usize) -> usize {
+        self.random_range(0..n.max(1))
     }
 }
 
-/// A uniformly random order of the items, except that two items of the same voter keep their
-/// input (arrival) order. Returns item indices in the new order.
-pub fn arrange<R: Rng + ?Sized>(voters: &[VoterId], rng: &mut R) -> Vec<usize> {
-    let mut slots: Vec<usize> = (0..voters.len()).collect();
-    for i in (1..slots.len()).rev() {
-        let j = rng.random_range(0..=i);
-        slots.swap(i, j);
+/// Test-hook randomness from a seed, so two runs can be compared position by position; slightly
+/// biased modulo draws are fine for tests.
+#[cfg(feature = "test-hooks")]
+pub struct SeededDraw {
+    seed: u64,
+    counter: u64,
+}
+
+#[cfg(feature = "test-hooks")]
+impl SeededDraw {
+    pub fn new(seed: u64) -> SeededDraw {
+        SeededDraw { seed, counter: 0 }
     }
-    // slots[item] is the item's random position; each voter's items take that voter's
-    // positions in arrival order.
-    let mut by_voter: BTreeMap<&VoterId, Vec<usize>> = BTreeMap::new();
-    for (item, v) in voters.iter().enumerate() {
-        by_voter.entry(v).or_default().push(item);
+}
+
+#[cfg(feature = "test-hooks")]
+impl Draw for SeededDraw {
+    fn below(&mut self, n: usize) -> usize {
+        self.counter += 1;
+        let d = wardens_crypto::h(
+            "test-epoch-draw",
+            &[&self.seed.to_le_bytes(), &self.counter.to_le_bytes()],
+        );
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&d[..8]);
+        (u64::from_le_bytes(b) % (n.max(1) as u64)) as usize
     }
-    let mut order = vec![0usize; voters.len()];
-    for items in by_voter.values() {
-        let mut pos: Vec<usize> = items
-            .iter()
-            .filter_map(|i| slots.get(*i).copied())
-            .collect();
-        pos.sort_unstable();
-        for (item, p) in items.iter().zip(pos) {
-            if let Some(o) = order.get_mut(p) {
-                *o = *item;
-            }
-        }
+}
+
+/// A uniform draw in `min..=max`, from private randomness.
+pub fn draw_count(min: u32, max: u32, draw: &mut dyn Draw) -> u32 {
+    if min >= max {
+        min
+    } else {
+        min + draw.below((max - min) as usize + 1) as u32
+    }
+}
+
+/// A uniformly random order of `n` items, whoever they belong to (R1: no identity-dependent
+/// rule). Returns item indices in the new order.
+pub fn arrange(n: usize, draw: &mut dyn Draw) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        order.swap(i, draw.below(i + 1));
     }
     order
 }
 
-/// RH4: which submissions (arrival order; each its voters) an epoch with room for `intake`
-/// packages takes. A random set fills the room; a submission is carried to the next epoch when
-/// it was not drawn or when an earlier one of the same voter is carried, so a voter's packages
-/// never overtake each other. Returns one flag per submission (true: taken now).
-pub fn take_for_epoch<R: Rng + ?Sized>(
-    subs: &[Vec<VoterId>],
-    intake: usize,
-    rng: &mut R,
-) -> Vec<bool> {
-    let total: usize = subs.iter().map(Vec::len).sum();
-    let mut drawn = vec![total <= intake; subs.len()];
-    if total > intake {
-        let mut idx: Vec<usize> = (0..subs.len()).collect();
-        for i in (1..idx.len()).rev() {
-            let j = rng.random_range(0..=i);
-            idx.swap(i, j);
-        }
-        let mut room = intake;
-        for i in idx {
-            let n = subs.get(i).map_or(0, Vec::len);
-            if n <= room {
-                room -= n;
-                if let Some(d) = drawn.get_mut(i) {
-                    *d = true;
-                }
+/// RH4: which submissions (arrival order; each its package count) an epoch with room for
+/// `intake` packages takes: all if they fit, else a uniformly random set that fills the room,
+/// whoever submitted them; the rest waits for the next epoch. One flag per submission.
+pub fn take_for_epoch(sizes: &[usize], intake: usize, draw: &mut dyn Draw) -> Vec<bool> {
+    if sizes.iter().sum::<usize>() <= intake {
+        return vec![true; sizes.len()];
+    }
+    let mut take = vec![false; sizes.len()];
+    let mut room = intake;
+    for i in arrange(sizes.len(), draw) {
+        let n = sizes.get(i).copied().unwrap_or(usize::MAX);
+        if n <= room {
+            room -= n;
+            if let Some(t) = take.get_mut(i) {
+                *t = true;
             }
         }
     }
-    let mut blocked: HashSet<VoterId> = HashSet::new();
-    subs.iter()
-        .zip(drawn)
-        .map(|(voters, d)| {
-            let take = d && !voters.iter().any(|v| blocked.contains(v));
-            if !take {
-                blocked.extend(voters.iter().copied());
-            }
-            take
-        })
-        .collect()
+    take
 }
 
 /// Splits items of `(package, proof)` byte sizes, in order, into batches of at most
@@ -141,57 +140,48 @@ mod tests {
     }
 
     #[test]
-    fn arrange_keeps_each_voters_order_and_mixes_the_rest() {
-        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
-        let voters = vec![a, b, a, c, b, a, c, c];
-        let mut firsts = std::collections::HashSet::new();
-        for seed in 0..200 {
-            let order = arrange(&voters, &mut ChaCha20Rng::seed_from_u64(seed));
+    fn arrange_is_a_uniform_permutation() {
+        let mut firsts = [0usize; 4];
+        let mut rng = ChaCha20Rng::seed_from_u64(1);
+        for _ in 0..4000 {
+            let order = arrange(4, &mut rng);
             let mut sorted = order.clone();
             sorted.sort_unstable();
-            assert_eq!(sorted, (0..voters.len()).collect::<Vec<_>>());
-            for v in [a, b, c] {
-                let mine: Vec<usize> = order.iter().copied().filter(|i| voters[*i] == v).collect();
-                assert!(
-                    mine.windows(2).all(|w| w[0] < w[1]),
-                    "seed {seed}: {order:?}"
-                );
-            }
-            firsts.insert(order[0]);
+            assert_eq!(sorted, vec![0, 1, 2, 3]);
+            firsts[order[0]] += 1;
         }
-        // Every voter's first item leads some order.
-        assert_eq!(firsts, [0usize, 1, 3].into_iter().collect());
+        // Each item leads about a quarter of the orders.
+        assert!(firsts.iter().all(|n| (800..1200).contains(n)), "{firsts:?}");
     }
 
     #[test]
-    fn take_for_epoch_fills_the_room_and_never_lets_a_voter_overtake_itself() {
-        let (a, b, c, d) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
-        let subs = vec![vec![a], vec![b, c], vec![a, d], vec![c], vec![d]];
+    fn take_for_epoch_fills_the_room_with_a_random_set() {
+        let sizes = vec![1, 2, 1, 1, 1];
         assert_eq!(
-            take_for_epoch(&subs, 10, &mut ChaCha20Rng::seed_from_u64(1)),
+            take_for_epoch(&sizes, 10, &mut ChaCha20Rng::seed_from_u64(1)),
             vec![true; 5]
         );
-        let mut seen = std::collections::HashSet::new();
-        for seed in 0..300 {
-            let take = take_for_epoch(&subs, 3, &mut ChaCha20Rng::seed_from_u64(seed));
-            let n: usize = subs
-                .iter()
-                .zip(&take)
-                .filter(|x| *x.1)
-                .map(|x| x.0.len())
-                .sum();
-            assert!(n <= 3, "seed {seed}");
-            // A carried submission carries every later one sharing a voter with it.
-            for i in 0..subs.len() {
-                for j in i + 1..subs.len() {
-                    if !take[i] && subs[j].iter().any(|v| subs[i].contains(v)) {
-                        assert!(!take[j], "seed {seed}: {take:?}");
-                    }
-                }
+        let mut taken = [0usize; 5];
+        for seed in 0..1000 {
+            let take = take_for_epoch(&sizes, 3, &mut ChaCha20Rng::seed_from_u64(seed));
+            let n: usize = sizes.iter().zip(&take).filter(|x| *x.1).map(|x| x.0).sum();
+            assert!((2..=3).contains(&n), "seed {seed}: {take:?}");
+            for (t, k) in taken.iter_mut().zip(&take) {
+                *t += usize::from(*k);
             }
-            seen.insert(take);
         }
-        assert!(seen.len() > 3, "the carried set is random");
+        // Every single-package submission is as likely to wait as any other.
+        let singles = [taken[0], taken[2], taken[3], taken[4]];
+        let (lo, hi) = (singles.iter().min().unwrap(), singles.iter().max().unwrap());
+        assert!(hi - lo < 120, "{taken:?}");
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn seeded_draws_repeat() {
+        let a = arrange(9, &mut SeededDraw::new(5));
+        assert_eq!(a, arrange(9, &mut SeededDraw::new(5)));
+        assert_ne!(a, arrange(9, &mut SeededDraw::new(6)));
     }
 
     #[test]

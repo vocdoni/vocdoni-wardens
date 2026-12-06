@@ -15,7 +15,12 @@ pub mod hash {
     pub const KEY_SET_DIGEST: &str = "key-set-digest";
     pub const MANIFEST: &str = "manifest";
     pub const EXCLUSION: &str = "exclusion";
-    pub const COUNTED_SET: &str = "counted-set";
+    pub const SELECTION_PROOF: &str = "selection-proof";
+    pub const FLAG_DATA: &str = "flag-data";
+    pub const ZERO_SET: &str = "zero-set";
+    pub const ZERO_PROOF: &str = "zero-proof";
+    pub const ZERO_PACKAGE: &str = "zero-package";
+    pub const FREEZE: &str = "freeze";
     pub const TALLY_PROOF: &str = "tally-proof";
     pub const COMPLAINT_PROOF: &str = "complaint-proof";
     pub const TRANSFER: &str = "transfer";
@@ -38,4 +43,5 @@ pub mod sig {
     pub const NACK: &str = "custody-nack";
     pub const EXTEND: &str = "organizer-request/extend";
     pub const FLAG_KEY: &str = "flag-key";
+    pub const ZERO_PACKAGE: &str = "zero-package";
 }

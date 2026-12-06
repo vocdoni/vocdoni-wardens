@@ -6,11 +6,13 @@ use wardens_node::NodeError;
 use wardens_node::hub_api::HubApi;
 use wardens_protocol::batch::LogEntryInfo;
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
+use wardens_protocol::selection::SelectionOutput;
 use wardens_protocol::tally::{ExclusionSet, FinalManifest};
 use wardens_protocol::wire::{
-    BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, FreezeSummary,
-    LogResponse, ReadyResponse, ReadyStatus,
+    BatchResponse, CensusResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse,
+    FreezeSummary, LogResponse, ReadyResponse, ReadyStatus,
 };
+use wardens_protocol::zero::ZeroPackage;
 use wardens_protocol::{Digest, ElectionId};
 
 #[derive(Default)]
@@ -28,6 +30,11 @@ pub struct State {
     pub certificate: Option<FreezeCertificate>,
     /// Complaint proofs by `(index, package digest)`.
     pub complaints: BTreeMap<(u8, Digest), Vec<u8>>,
+    pub rolls: Option<CensusResponse>,
+    pub zero_packages: Vec<ZeroPackage>,
+    /// The selection served now, and every one a test made, by flag-data digest.
+    pub selection: Option<SelectionOutput>,
+    pub selections: BTreeMap<Digest, SelectionOutput>,
 }
 
 #[derive(Clone, Default)]
@@ -156,6 +163,29 @@ impl HubApi for FakeHub {
             .ok_or_else(|| NodeError::Hub {
                 code: ErrorCode::NotFound,
                 detail: "no stored complaint".into(),
+            })
+    }
+
+    async fn census(&self, id: &ElectionId) -> Result<CensusResponse, NodeError> {
+        self.check(id)?;
+        self.with(|s| s.rolls.clone())
+            .ok_or_else(|| NodeError::Hub {
+                code: ErrorCode::NotFound,
+                detail: "no census".into(),
+            })
+    }
+
+    async fn zero_packages(&self, id: &ElectionId) -> Result<Vec<ZeroPackage>, NodeError> {
+        self.check(id)?;
+        Ok(self.with(|s| s.zero_packages.clone()))
+    }
+
+    async fn selection(&self, id: &ElectionId) -> Result<SelectionOutput, NodeError> {
+        self.check(id)?;
+        self.with(|s| s.selection.clone())
+            .ok_or_else(|| NodeError::Hub {
+                code: ErrorCode::NotFound,
+                detail: "no selection".into(),
             })
     }
 }

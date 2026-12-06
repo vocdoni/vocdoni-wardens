@@ -65,7 +65,16 @@ fn node_with(h: &Harness, prover: Option<Arc<dyn ComplaintProver>>) -> Node<Fake
     Node::open(&h.dir, warden_sk(0), h.hub.clone(), trusted_all(), t)
         .unwrap()
         .with_validator(Some(Arc::new(AnyProof)))
-        .with_tally_prover(Some(Arc::new(TestProver)))
+        .with_tally_prover(Some(Arc::new(
+            wardens_protocol::testing::WitnessTallyProver,
+        )))
+        .with_revotes(
+            Some(Arc::new(wardens_protocol::testing::WitnessZeroProver)),
+            Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier)),
+            Some(Arc::new(
+                wardens_protocol::testing::WitnessSelectionVerifier,
+            )),
+        )
         .with_complaints(prover, Some(complaint_verifier(&h.dir, &h.e)))
         .with_complaint_threads(2)
 }
@@ -189,6 +198,7 @@ async fn the_close_reports_progress_until_the_ready_can_be_signed() {
     let bad = h.bad_ballot(0, &[1], 1);
     let ok = h.ballot(1, &[1]);
     h.commit_by_catch_up(vec![bad, ok]).await;
+    h.close_side().await;
     let m = h.manifest();
     h.hub.with(|s| {
         s.manifest = Some(m.clone());

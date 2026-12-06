@@ -56,17 +56,36 @@ pub enum TallyProofError {
     Prover(String),
 }
 
-/// Warden side. Proves, with `keys` private, that for every entry `v`:
-/// `X_v = SHAKE256(76 02 04 i || K_v || ctx_v)`, `h_v = X_v[0..32]`, and
-/// `sums = Σ_v (e_v - mask(X_v))`. `keys[v]` is the decapsulated key of `entries[v]`.
+/// A non-excluded logged ballot entry `k` with warden `i`'s masked flag `f~_{k,i}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlaggedEntry {
+    pub k: u32,
+    pub entry: TallyEntry,
+    pub flag: Fp,
+}
+
+/// The public inputs of warden `index`'s tally proof v2 (RM3), rebuilt by every checker:
+/// context `T` = the freeze digest, the flagged entries in log order, the valid zero packages'
+/// entries in dealer order and the flag-key tag `hf_i`.
+pub struct TallyStatement<'a> {
+    pub params: &'a ElectionParams,
+    pub index: u8,
+    pub freeze_digest: &'a Digest,
+    pub entries: &'a [FlaggedEntry],
+    pub zero_entries: &'a [TallyEntry],
+    pub flag_tag: &'a Digest,
+}
+
+/// Warden side, v2. Proves with the keys private that `h` and `e - mask(K)` hold for every
+/// entry and zero entry, that `Kf_i` gives `hf_i`, and that
+/// `sums = Σ (f~_k - pad_i(k)) (e_k - mask_k) + Σ (z_d - mask_d)`.
 pub trait TallyProver: Send + Sync {
     fn prove(
         &self,
-        params: &ElectionParams,
-        index: u8,
-        counted_set_digest: &Digest,
-        entries: &[TallyEntry],
+        statement: &TallyStatement<'_>,
         keys: &[SharedKey],
+        zero_keys: &[SharedKey],
+        flag_key: &Digest,
         sums: &[Fp],
     ) -> Result<Vec<u8>, TallyProofError>;
 }
@@ -75,10 +94,7 @@ pub trait TallyProver: Send + Sync {
 pub trait TallyVerifier: Send + Sync {
     fn verify(
         &self,
-        params: &ElectionParams,
-        index: u8,
-        counted_set_digest: &Digest,
-        entries: &[TallyEntry],
+        statement: &TallyStatement<'_>,
         sums: &[Fp],
         proof: &[u8],
     ) -> Result<(), TallyProofError>;
@@ -87,15 +103,12 @@ pub trait TallyVerifier: Send + Sync {
 /// The size cap, then `verifier`: the one entry point the hub and the SDK use.
 pub fn verify_tally_proof(
     verifier: &dyn TallyVerifier,
-    params: &ElectionParams,
-    index: u8,
-    counted_set_digest: &Digest,
-    entries: &[TallyEntry],
+    statement: &TallyStatement<'_>,
     sums: &[Fp],
     proof: &[u8],
 ) -> Result<(), TallyProofError> {
     if proof.len() > MAX_TALLY_PROOF_BYTES {
         return Err(TallyProofError::TooLarge);
     }
-    verifier.verify(params, index, counted_set_digest, entries, sums, proof)
+    verifier.verify(statement, sums, proof)
 }

@@ -11,11 +11,11 @@ use wardens_protocol::complaint::{
 };
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
-    ComplaintSet, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
+    ComplaintSet, Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest,
 };
 use wardens_protocol::package::{Package, PackageLayout, build_package, parse_package, pkg_digest};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
-use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage, select_counted};
+use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage};
 
 const HEAD: Digest = [7; 32];
 
@@ -66,6 +66,8 @@ struct World {
     packages: BTreeMap<Digest, Package>,
     eks: Vec<Vec<u8>>,
     verifier: Decaps,
+    /// Each dealer's zero package digest (stand-ins: only digests are checked here).
+    zero: Vec<(u8, Digest)>,
 }
 
 /// nu = 4, theta = 2 (quorum 3). Voter 0 honest (A); voter 1's package fails at warden 1 (B);
@@ -110,6 +112,7 @@ fn world(seed: u64) -> World {
         params,
         log,
         packages,
+        zero: (1..=4u8).map(|d| (d, [0xD0 + d; 32])).collect(),
     }
 }
 
@@ -146,19 +149,27 @@ impl World {
         (r, proofs)
     }
 
-    /// A request over `readys` with `X` their union and the counted set that follows.
+    /// A request over `readys` with `X` their union and the zero set that follows.
     fn request(&self, readys: Vec<Ready>) -> FreezeRequest {
         let set = ExclusionSet::from_digests(
             self.params.election_id,
             HEAD,
             readys.iter().flat_map(|r| r.digests().copied()),
         );
-        let counted = select_counted(&self.log, &set.as_set());
+        let x = set.as_set();
         FreezeRequest {
             manifest: manifest(self),
+            zero_set: self
+                .zero
+                .iter()
+                .filter(|(_, d)| !x.contains(d))
+                .copied()
+                .collect(),
             set,
             readys,
-            counted_set_digest: counted_set_digest(&self.params.election_id, &counted),
+            selection_digest: [0x51; 32],
+            flag_digest: [0x52; 32],
+            n_selected: 3,
         }
     }
 
@@ -171,6 +182,7 @@ impl World {
             params: &self.params,
             trusted: &self.f.trusted,
             log: &self.log,
+            zero: &self.zero,
         };
         let cs = ComplaintSet {
             eks: &self.eks,
@@ -202,12 +214,7 @@ fn honest_request_excludes_the_proven_packages() {
     x.sort();
     assert_eq!(req.set.excluded, x);
     assert_eq!(w.check(&req, &proofs).unwrap(), req.freeze());
-    // Counted: voter 0's package and voter 3's last; the superseded E1 needed no complaint.
-    let counted = [w.log[0], w.log[4]];
-    assert_eq!(
-        req.counted_set_digest,
-        counted_set_digest(&w.params.election_id, &counted)
-    );
+    assert_eq!(req.zero_set, w.zero);
 }
 
 #[test]
@@ -241,8 +248,6 @@ fn x_must_be_the_union_of_the_lists() {
     // Drop C from X: voter 2 would count without anyone being able to open its share at 2.
     let keep = w.digest(1);
     req.set = ExclusionSet::from_digests(w.params.election_id, HEAD, [keep]);
-    let counted = select_counted(&w.log, &req.set.as_set());
-    req.counted_set_digest = counted_set_digest(&w.params.election_id, &counted);
     assert_eq!(w.check(&req, &proofs), Err(TallyError::ExclusionMismatch));
 }
 
@@ -326,6 +331,7 @@ fn every_complaint_must_be_the_signed_valid_proof() {
         params: &w.params,
         trusted: &w.f.trusted,
         log: &w.log,
+        zero: &w.zero,
     };
     let cs = ComplaintSet {
         eks: &w.eks,
@@ -342,18 +348,57 @@ fn every_complaint_must_be_the_signed_valid_proof() {
 }
 
 #[test]
-fn a_resurrected_package_changes_the_counted_set_digest() {
+fn zero_set_is_every_dealt_package_outside_x() {
     let mut w = world(6);
-    let (mut req, proofs) = honest(&mut w);
-    // Voter 3's last package counts, never its earlier E1.
-    let resurrected = [w.log[0], w.log[3]];
-    req.counted_set_digest = counted_set_digest(&w.params.election_id, &resurrected);
-    assert_eq!(w.check(&req, &proofs), Err(TallyError::CountedSetMismatch));
-    let mut other_head = req;
-    other_head.manifest.manifest_head = [8; 32];
+    let (req, proofs) = honest(&mut w);
+    // The hub leaves out a valid zero package, or adds one dealt by nobody.
+    let mut short = req.clone();
+    short.zero_set.pop();
+    assert_eq!(w.check(&short, &proofs), Err(TallyError::ZeroSetMismatch));
+    let mut extra = req.clone();
+    extra.zero_set.push((4, [0xEE; 32]));
+    assert_eq!(w.check(&extra, &proofs), Err(TallyError::ZeroSetMismatch));
+    // A warden lists a zero package it cannot open: it leaves the zero set with X.
+    let (bad, p) = (w.zero[3].1, w.ready(3, &[]).1);
+    assert!(p.is_empty());
+    let entry = ReadyEntry {
+        digest: bad,
+        proof_digest: complaint_digest(&[1]),
+    };
+    let r = Ready::create(&manifest(&w), 3, vec![entry], &w.f.wardens[2], &mut w.f.rng).unwrap();
+    let mut readys = req.readys.clone();
+    readys[2] = r;
+    let req3 = w.request(readys);
+    assert!(req3.set.excluded.contains(&bad));
+    assert_eq!(req3.zero_set.len(), 3);
+    let cx = FreezeContext {
+        params: &w.params,
+        trusted: &w.f.trusted,
+        log: &w.log,
+        zero: &w.zero,
+    };
+    assert_eq!(req3.check_lists(&cx), Ok(req3.freeze()));
+    // Fewer than theta valid zero packages: no freeze.
+    let few: Vec<(u8, Digest)> = w.zero[3..].to_vec();
+    let cx = FreezeContext { zero: &few, ..cx };
+    let mut req1 = req3.clone();
+    req1.zero_set = Vec::new();
     assert_eq!(
-        w.check(&other_head, &proofs),
-        Err(TallyError::MismatchedInputs)
+        req1.check_lists(&cx),
+        Err(TallyError::TooFewZeroPackages { got: 0, need: 2 })
+    );
+}
+
+#[test]
+fn n_selected_below_min_selected_gets_no_freeze() {
+    let mut w = world(9);
+    let (mut req, proofs) = honest(&mut w);
+    w.params.revotes.min_selected = 3;
+    assert!(w.check(&req, &proofs).is_ok());
+    req.n_selected = 2;
+    assert_eq!(
+        w.check(&req, &proofs),
+        Err(TallyError::BelowMinSelected { got: 2, min: 3 })
     );
 }
 
@@ -406,39 +451,59 @@ fn certificate_needs_a_quorum_over_one_freeze() {
 }
 
 #[test]
-fn counted_set_digest_binds_order_and_content() {
-    let pkg = |position: u32, voter: u8, digest: u8| LoggedPackage {
-        batch_no: 0,
-        position,
-        voter_id: [voter; 32],
-        digest: [digest; 32],
+fn freeze_digest_binds_every_field() {
+    let f = Freeze {
+        election_id: [1; 32],
+        batch_count: 2,
+        manifest_head: [3; 32],
+        exclusion_digest: [4; 32],
+        selection_digest: [5; 32],
+        flag_digest: [6; 32],
+        zero_set_digest: [7; 32],
+        n_selected: 8,
     };
-    let eid = [3u8; 32];
-    let a = [pkg(0, 1, 1), pkg(1, 2, 2)];
-    let b = [pkg(1, 2, 2), pkg(0, 1, 1)];
-    assert_ne!(counted_set_digest(&eid, &a), counted_set_digest(&eid, &b));
-    assert_ne!(
-        counted_set_digest(&eid, &a),
-        counted_set_digest(&eid, &a[..1])
-    );
-    assert_ne!(
-        counted_set_digest(&eid, &a),
-        counted_set_digest(&[4; 32], &a)
-    );
-    // Its own tag: the same bytes under another tag give another digest.
-    let bytes = [eid.as_slice(), &0u32.to_le_bytes()].concat();
-    assert_eq!(
-        counted_set_digest(&eid, &[]),
-        wardens_crypto::h("counted-set", &[&bytes])
-    );
-    assert_ne!(
-        counted_set_digest(&eid, &[]),
-        wardens_crypto::h("exclusion", &[&bytes])
-    );
+    let d = f.digest();
+    let changed = [
+        Freeze {
+            election_id: [9; 32],
+            ..f.clone()
+        },
+        Freeze {
+            batch_count: 9,
+            ..f.clone()
+        },
+        Freeze {
+            manifest_head: [9; 32],
+            ..f.clone()
+        },
+        Freeze {
+            exclusion_digest: [9; 32],
+            ..f.clone()
+        },
+        Freeze {
+            selection_digest: [9; 32],
+            ..f.clone()
+        },
+        Freeze {
+            flag_digest: [9; 32],
+            ..f.clone()
+        },
+        Freeze {
+            zero_set_digest: [9; 32],
+            ..f.clone()
+        },
+        Freeze {
+            n_selected: 9,
+            ..f.clone()
+        },
+    ];
+    for g in changed {
+        assert_ne!(g.digest(), d, "{g:?}");
+    }
 }
 
 #[test]
-fn proven_partial_binds_counted_set_and_proof() {
+fn proven_partial_binds_freeze_digest_and_proof() {
     use wardens_protocol::tally::PartialResult;
     let mut w = world(8);
     let params = w.params.clone();

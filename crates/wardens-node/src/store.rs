@@ -10,6 +10,7 @@ use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage};
 use wardens_protocol::wire::{WardenToHub, decode, encode};
+use wardens_protocol::zero::ZeroPackage;
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 pub const NODE_SCHEMA: &str = r#"
@@ -138,6 +139,22 @@ CREATE TABLE IF NOT EXISTS flag_keys (
     tag         BLOB NOT NULL,
     ack         BLOB NOT NULL                     -- postcard WardenToHub::FlagKeyAck, re-sent unchanged
 ) STRICT;
+-- Verified elections: the committee's zero packages (RC1), one per dealer. `mine = 1` is the one
+-- this warden dealt (its reply re-sent unchanged); the others are the hub's copies, fetched at
+-- the close. `status` is whether it opens here; a complaint row of one has batch_no = -2.
+CREATE TABLE IF NOT EXISTS zero_packages (
+    election_id BLOB NOT NULL,
+    dealer      INTEGER NOT NULL CHECK (dealer BETWEEN 1 AND 16),
+    pkg_digest  BLOB NOT NULL,
+    zero        BLOB NOT NULL,                    -- postcard ZeroPackage
+    mine        INTEGER NOT NULL DEFAULT 0 CHECK (mine IN (0, 1)),
+    message     BLOB,                             -- mine: postcard WardenToHub::ZeroPackage
+    status      TEXT CHECK (status IN ('ok', 'bad_transport')),
+    PRIMARY KEY (election_id, dealer)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS zero_packages_immutable BEFORE UPDATE OF pkg_digest, zero, mine, message
+ON zero_packages
+BEGIN SELECT RAISE(ABORT, 'a zero package is written once'); END;
 CREATE TRIGGER IF NOT EXISTS complaints_proof_once BEFORE UPDATE ON complaints
 WHEN OLD.proof IS NOT NULL AND NEW.proof IS NOT OLD.proof
 BEGIN SELECT RAISE(ABORT, 'a complaint proof is written once'); END;
@@ -183,8 +200,8 @@ pub enum StoreError {
 /// `freeze_ack`, which `NODE_SCHEMA` creates if missing; version 3 the `nonce` column; version 4
 /// the `complaints` queue, also created by `NODE_SCHEMA`; version 5 its `proof_digest` and
 /// `uploaded` columns and the `quarantine` table; version 6 the `flag_keys` table, created by
-/// `NODE_SCHEMA` too.
-pub const NODE_SCHEMA_VERSION: i64 = 6;
+/// `NODE_SCHEMA` too; version 7 the `zero_packages` table, likewise.
+pub const NODE_SCHEMA_VERSION: i64 = 7;
 
 /// `packages` columns of the version 0 layout, in table order.
 const V0_PACKAGE_COLUMNS: [&str; 7] = [
@@ -244,7 +261,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     let from = schema_version(&tx)?;
     match from {
         NODE_SCHEMA_VERSION => return Ok(()),
-        0..=5 => {}
+        0..=6 => {}
         v => {
             return Err(StoreError::Schema(format!(
                 "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION})"
@@ -1189,8 +1206,8 @@ pub fn unopened(
     Ok(out)
 }
 
-/// Every committed package in log order with its status (D7.4 input); hold markers are slots,
-/// not packages, and are left out (close side: the selection replaces this list).
+/// Every committed package in log order with its status (D7.4 input; in a verified election
+/// the selection entries, `k` being the position in this list).
 pub fn logged_packages(
     conn: &Connection,
     eid: &ElectionId,
@@ -1201,7 +1218,6 @@ pub fn logged_packages(
          JOIN package_blobs x ON x.election_id = p.election_id AND x.batch_no = p.batch_no
               AND x.position = p.position
          WHERE p.election_id = ?1 AND b.committed = 1
-           AND NOT (length(x.bytes) = 33 AND substr(x.bytes, 1, 1) = X'F4')
          ORDER BY p.batch_no, p.position",
     )?;
     let rows = stmt.query_map(params![eid.as_slice()], |r| {
@@ -1488,6 +1504,118 @@ pub fn quarantine_packages(
             "INSERT OR IGNORE INTO complaints (election_id, pkg_digest, batch_no, position, state)
              VALUES (?1, ?2, -1, -1, 'pending')",
             params![eid.as_slice(), d.as_slice()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Stores the zero package this warden dealt and its reply once; returns the stored reply.
+pub fn store_dealt_zero(
+    conn: &Connection,
+    z: &ZeroPackage,
+    message: &[u8],
+) -> Result<Vec<u8>, StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO zero_packages (election_id, dealer, pkg_digest, zero, mine, message)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+        params![
+            z.election_id.as_slice(),
+            z.dealer,
+            z.digest().as_slice(),
+            encode(z)?,
+            message
+        ],
+    )?;
+    dealt_zero(conn, &z.election_id)?.ok_or(StoreError::Corrupt("dealt zero package"))
+}
+
+/// The reply carrying the zero package this warden dealt, once dealt.
+pub fn dealt_zero(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u8>>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT message FROM zero_packages WHERE election_id = ?1 AND mine = 1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Stores the hub's copy of a dealer's zero package unless one is stored; returns the stored
+/// digest of that dealer (a different one means the hub changed it).
+pub fn insert_zero(conn: &Connection, z: &ZeroPackage) -> Result<Digest, StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO zero_packages (election_id, dealer, pkg_digest, zero) VALUES (?1, ?2, ?3, ?4)",
+        params![z.election_id.as_slice(), z.dealer, z.digest().as_slice(), encode(z)?],
+    )?;
+    let d: Vec<u8> = conn.query_row(
+        "SELECT pkg_digest FROM zero_packages WHERE election_id = ?1 AND dealer = ?2",
+        params![z.election_id.as_slice(), z.dealer],
+        |r| r.get(0),
+    )?;
+    to32(d, "pkg_digest")
+}
+
+/// `(dealer, pkgDigest, status)` of every stored zero package, by dealer.
+pub fn zero_rows(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<(u8, Digest, Option<Status>)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT dealer, pkg_digest, status FROM zero_packages WHERE election_id = ?1 ORDER BY dealer",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((
+            r.get::<_, u8>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (d, p, s) = row?;
+        out.push((d, to32(p, "pkg_digest")?, Status::parse(s)?));
+    }
+    Ok(out)
+}
+
+/// A stored zero package's bytes by digest.
+pub fn zero_package_bytes(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let z: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT zero FROM zero_packages WHERE election_id = ?1 AND pkg_digest = ?2",
+            params![eid.as_slice(), digest.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(z.map(|b| decode::<ZeroPackage>(&b))
+        .transpose()?
+        .map(|z| z.package))
+}
+
+/// Records whether a zero package opens here; one that does not gets a complaint queued
+/// (batch_no = -2, position = dealer).
+pub fn set_zero_status(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    dealer: u8,
+    digest: &Digest,
+    status: Status,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE zero_packages SET status = ?3 WHERE election_id = ?1 AND dealer = ?2",
+        params![eid.as_slice(), dealer, status.as_str()],
+    )?;
+    if status == Status::BadTransport {
+        tx.execute(
+            "INSERT OR IGNORE INTO complaints (election_id, pkg_digest, batch_no, position, state)
+             VALUES (?1, ?2, -2, ?3, 'pending')",
+            params![eid.as_slice(), digest.as_slice(), dealer],
         )?;
     }
     tx.commit()?;

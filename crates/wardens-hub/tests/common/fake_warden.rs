@@ -67,6 +67,8 @@ pub struct Behavior {
     pub ack_tamper: AckTamper,
     /// Answers the flag-key push (verified elections) with a signed ack.
     pub flag_key: bool,
+    /// Answers the zero-deal push (verified elections) with its signed zero package.
+    pub zero: bool,
 }
 
 impl Default for Behavior {
@@ -84,6 +86,7 @@ impl Default for Behavior {
             silent_for: Vec::new(),
             ack_tamper: AckTamper::None,
             flag_key: true,
+            zero: true,
         }
     }
 }
@@ -513,6 +516,21 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
                 FlagKeyAck::create(&e.params, index, tag, &s.sk, &mut rng).unwrap(),
             ))
         }
+        HubToWarden::ZeroDeal { key_set } => {
+            use wardens_protocol::zero::{ZeroPackage, ZeroProver};
+            let els = s.elections.lock().unwrap();
+            let e = els.get(&key_set.params.election_id)?;
+            if !b.zero {
+                return None;
+            }
+            let vks = key_set.verify(&super::trusted(8), None).ok()?;
+            let (pkg, proof) = wardens_protocol::testing::WitnessZeroProver
+                .deal(&e.params, e.index, &vks.eks)
+                .ok()?;
+            Some(WardenToHub::ZeroPackage(
+                ZeroPackage::create(&e.params, e.index, pkg, proof, &s.sk, &mut rng).unwrap(),
+            ))
+        }
         HubToWarden::TallyStart { manifest } => {
             if !b.report {
                 return None;
@@ -581,9 +599,6 @@ fn partial_sums(e: &Elec, excluded: &std::collections::BTreeSet<Digest>) -> Opti
     let mut by_digest = HashMap::new();
     for (bn, pkgs) in &e.committed {
         for (pos, bytes) in pkgs.iter().enumerate() {
-            if wardens_protocol::package::hold_marker_target(bytes).is_some() {
-                continue;
-            }
             let pkg = parse_package(&e.params, bytes).ok()?;
             let d = pkg_digest(bytes);
             log.push(LoggedPackage {

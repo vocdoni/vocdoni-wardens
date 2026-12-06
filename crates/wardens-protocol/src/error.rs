@@ -81,6 +81,8 @@ pub enum ParamsError {
     Epoch,
     #[error("min_selected must be in 1..=census_size")]
     MinSelected,
+    #[error("census_size + dummy_count must be at most 2^20 (selection cap)")]
+    SelectionCap,
     #[error("a dummy voter id is in the census")]
     DummyInCensus,
 }
@@ -190,8 +192,18 @@ pub enum TallyError {
     TooFewReports { got: usize, theta: u8 },
     #[error("exclusion set does not follow from the reports")]
     ExclusionMismatch,
-    #[error("counted set digest does not recompute from the log and the exclusion set")]
-    CountedSetMismatch,
+    #[error("the selection is not the one the freeze names")]
+    SelectionMismatch,
+    #[error("selection: {0}")]
+    Selection(String),
+    #[error("the zero set is not every dealt zero package outside the exclusion set")]
+    ZeroSetMismatch,
+    #[error("{got} valid zero packages, at least theta = {need} are needed")]
+    TooFewZeroPackages { got: usize, need: usize },
+    #[error("n_selected {got} is below min_selected {min}")]
+    BelowMinSelected { got: u32, min: u32 },
+    #[error("zero package of dealer {dealer}: {reason}")]
+    BadZeroPackage { dealer: u8, reason: String },
     #[error("freeze ack is over another freeze")]
     FreezeMismatch,
     #[error("freeze certificate holds {got} acks, it needs {need} to nu")]

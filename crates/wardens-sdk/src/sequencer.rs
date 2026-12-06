@@ -4,7 +4,6 @@ use std::time::Duration;
 use wardens_protocol::batch::{batch_digest, log_head_next, package_digests, verify_cert_in_log};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::BallotEnvelope;
-use wardens_protocol::package::{hold_marker, pkg_digest};
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BATCH_FRAMING_BYTES, BatchCommittedResponse, CommittedBatch,
@@ -280,7 +279,7 @@ impl Sequencer {
 
     /// Every batch's certificate verifies over its slot digests and gives its log head. Outside
     /// verified elections the one batch is exactly the packages sent; in a verified election
-    /// each package sent is in a batch, or held (its hold marker in a batch) or refused.
+    /// each package sent is in a batch, or listed as held or refused.
     fn check(
         &self,
         keys: &VerifiedKeySet,
@@ -320,8 +319,7 @@ impl Sequencer {
         }
         let slots: std::collections::HashSet<_> =
             resp.batches.iter().flat_map(|b| &b.digests).collect();
-        let marked = |d: &wardens_protocol::Digest| slots.contains(&pkg_digest(&hold_marker(d)));
-        if !logged.iter().all(|d| slots.contains(d)) || !resp.quarantined.iter().all(marked) {
+        if !logged.iter().all(|d| slots.contains(d)) {
             return Err(SdkError::InvalidInput(
                 "a package sent is neither in a batch nor held",
             ));
@@ -411,15 +409,6 @@ impl Sequencer {
         };
         let log = self.client.log(&id).await?.entries;
         let mut committed = Vec::new();
-        // Held packages show their hold markers' batches too, as in the epoch's own answer.
-        let markers: Vec<_> = out.iter().map(|d| pkg_digest(&hold_marker(d))).collect();
-        for d in &markers {
-            if let PackageStatus::Logged { batch_no, .. } =
-                self.client.package_status(&id, d).await?
-            {
-                batches.insert(batch_no);
-            }
-        }
         for n in batches {
             let Some(entry) = log.get(n as usize) else {
                 return Err(SdkError::Api(dup));

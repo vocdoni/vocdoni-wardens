@@ -725,6 +725,11 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         config.complaint_prover.clone(),
         config.complaint_verifier.clone(),
     )
+    .with_revotes(
+        config.zero_prover.clone(),
+        config.zero_verifier.clone(),
+        config.selection_verifier.clone(),
+    )
     .with_complaint_threads(config.complaint_threads);
     #[cfg(feature = "test-hooks")]
     let node = node.with_hooks(config.hooks.clone());

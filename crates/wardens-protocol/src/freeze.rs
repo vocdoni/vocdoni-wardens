@@ -1,7 +1,8 @@
 //! Verified-mode freeze (README "Verified tally"): the exclusion set is the union of the lists
-//! of a quorum of `Ready` messages, each listed package with a valid complaint. Every warden
-//! checks that and recomputes the counted set before it signs one `FreezeAck`, and releases its
-//! sum only under a `FreezeCertificate` holding a quorum of acks over the same freeze.
+//! of a quorum of `Ready` messages, each listed package with a valid complaint; the freeze also
+//! binds the hub's selection (its proof, the flags, `n_selected`) and the valid zero packages.
+//! Every warden checks all of it before it signs one `FreezeAck`, and releases its sum only
+//! under a `FreezeCertificate` holding a quorum of acks over the same freeze.
 use std::collections::{BTreeMap, BTreeSet};
 
 use rand_core::CryptoRng;
@@ -14,41 +15,57 @@ use crate::encoding::Writer;
 use crate::error::TallyError;
 use crate::package::Package;
 use crate::params::{ElectionParams, TrustedWardens};
+use crate::selection::{
+    SelectionOutput, SelectionStatement, SelectionVerifier, flag_data_digest, selection_digest,
+    verify_selection,
+};
 use crate::tags::{hash as ht, sig as st};
 use crate::tally::{
-    ExclusionSet, FinalManifest, LoggedPackage, listable_digests, select_counted, verify_warden_sig,
+    ExclusionSet, FinalManifest, LoggedPackage, listable_digests, verify_warden_sig,
 };
+use crate::zero::zero_set_digest;
 
-/// `H("counted-set", election_id || count || pkgDigest_1 || ... )`, digests in log order.
-pub fn counted_set_digest(election_id: &ElectionId, counted: &[LoggedPackage]) -> Digest {
-    let mut w = Writer::with_capacity(36 + 32 * counted.len());
-    w.raw(election_id).len_prefix(counted.len());
-    for p in counted {
-        w.raw(&p.digest);
-    }
-    h(ht::COUNTED_SET, &[&w.finish()])
-}
-
-/// What a warden acks: the final log, the exclusion set and the counted set they give.
+/// What a warden acks: the final log, the exclusion set, the selection (proof digest, flag data
+/// digest, `n_selected`) and the set of valid zero packages.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Freeze {
     pub election_id: ElectionId,
     pub batch_count: u32,
     pub manifest_head: Digest,
     pub exclusion_digest: Digest,
-    pub counted_set_digest: Digest,
+    pub selection_digest: Digest,
+    pub flag_digest: Digest,
+    pub zero_set_digest: Digest,
+    pub n_selected: u32,
 }
 
-/// Body of tag `freeze-ack`:
-/// `election_id || i || batch_count || manifest_head || exclusion_digest || counted_set_digest`.
+impl Freeze {
+    /// `batch_count || manifest_head || exclusion_digest || selection_digest || flag_digest ||
+    /// zero_set_digest || n_selected`.
+    fn statement(&self, w: &mut Writer) {
+        w.u32(self.batch_count)
+            .raw(&self.manifest_head)
+            .raw(&self.exclusion_digest)
+            .raw(&self.selection_digest)
+            .raw(&self.flag_digest)
+            .raw(&self.zero_set_digest)
+            .u32(self.n_selected);
+    }
+
+    /// `H("freeze", election_id || statement)`: the context `T` every tally proof v2 binds.
+    pub fn digest(&self) -> Digest {
+        let mut w = Writer::with_capacity(200);
+        w.raw(&self.election_id);
+        self.statement(&mut w);
+        h(ht::FREEZE, &[&w.finish()])
+    }
+}
+
+/// Body of tag `freeze-ack`: `election_id || i || statement` (see [`Freeze::digest`]).
 pub fn freeze_ack_body(f: &Freeze, index: u8) -> Vec<u8> {
-    let mut w = Writer::with_capacity(133);
-    w.raw(&f.election_id)
-        .u8(index)
-        .u32(f.batch_count)
-        .raw(&f.manifest_head)
-        .raw(&f.exclusion_digest)
-        .raw(&f.counted_set_digest);
+    let mut w = Writer::with_capacity(201);
+    w.raw(&f.election_id).u8(index);
+    f.statement(&mut w);
     w.finish()
 }
 
@@ -132,7 +149,8 @@ impl FreezeCertificate {
     }
 }
 
-/// Hub -> warden: the frozen inputs with the Ready messages that justify `X`.
+/// Hub -> warden: the frozen inputs with the Ready messages that justify `X`. The selection's
+/// flags and proof are served on their own (`GET /selection`) and checked against the digests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreezeRequest {
     pub manifest: FinalManifest,
@@ -140,14 +158,20 @@ pub struct FreezeRequest {
     /// At least `freeze_quorum` valid Ready messages of distinct wardens; `X` is the union of
     /// their lists.
     pub readys: Vec<Ready>,
-    pub counted_set_digest: Digest,
+    pub selection_digest: Digest,
+    pub flag_digest: Digest,
+    pub n_selected: u32,
+    /// The valid zero packages `(dealer, pkgDigest)`, by dealer: every dealt one not in `X`.
+    pub zero_set: Vec<(u8, Digest)>,
 }
 
-/// What a freeze request's lists are checked against: the checker's own log.
+/// What a freeze request's lists are checked against: the checker's own log and its copies of
+/// the dealers' signed zero packages `(dealer, pkgDigest)`, one per dealer.
 pub struct FreezeContext<'a> {
     pub params: &'a ElectionParams,
     pub trusted: &'a TrustedWardens,
     pub log: &'a [LoggedPackage],
+    pub zero: &'a [(u8, Digest)],
 }
 
 /// The complaints of a freeze request held in memory (tests, small elections). Wardens and the
@@ -169,7 +193,10 @@ impl FreezeRequest {
             batch_count: self.manifest.batch_count,
             manifest_head: self.manifest.manifest_head,
             exclusion_digest: self.set.exclusion_digest,
-            counted_set_digest: self.counted_set_digest,
+            selection_digest: self.selection_digest,
+            flag_digest: self.flag_digest,
+            zero_set_digest: zero_set_digest(&self.manifest.election_id, &self.zero_set),
+            n_selected: self.n_selected,
         }
     }
 
@@ -180,9 +207,9 @@ impl FreezeRequest {
             .flat_map(|r| r.digests().map(move |d| (r.index, *d)))
     }
 
-    /// Everything but the complaint proofs, against the checker's own log: a quorum of distinct
-    /// signed Ready messages listing final packages only, `X` their union, and the counted set
-    /// from the log and `X`. The caller then checks every complaint ([`check_entry`]).
+    /// All but complaints and selection, against the checker's own log and zero packages: a Ready
+    /// quorum listing logged or zero packages, `X` their union, the zero set (at least theta) and
+    /// `n_selected >= min_selected`. Then [`check_entry`] and [`Self::check_selection`].
     pub fn check_lists(&self, cx: &FreezeContext<'_>) -> Result<Freeze, TallyError> {
         let (params, m, set) = (cx.params, &self.manifest, &self.set);
         if m.election_id != params.election_id
@@ -199,7 +226,8 @@ impl FreezeRequest {
                 need,
             });
         }
-        let finals = listable_digests(cx.log);
+        let mut finals = listable_digests(cx.log);
+        finals.extend(cx.zero.iter().map(|(_, d)| *d));
         let mut seen = BTreeSet::new();
         for r in &self.readys {
             if !seen.insert(r.index) {
@@ -215,11 +243,49 @@ impl FreezeRequest {
         if union != *set {
             return Err(TallyError::ExclusionMismatch);
         }
-        let counted = select_counted(cx.log, &set.as_set());
-        if counted_set_digest(&params.election_id, &counted) != self.counted_set_digest {
-            return Err(TallyError::CountedSetMismatch);
+        let x = set.as_set();
+        let valid: Vec<(u8, Digest)> = cx
+            .zero
+            .iter()
+            .filter(|(_, d)| !x.contains(d))
+            .copied()
+            .collect();
+        if valid != self.zero_set {
+            return Err(TallyError::ZeroSetMismatch);
+        }
+        if valid.len() < usize::from(params.theta) {
+            return Err(TallyError::TooFewZeroPackages {
+                got: valid.len(),
+                need: usize::from(params.theta),
+            });
+        }
+        if self.n_selected < params.revotes.min_selected {
+            return Err(TallyError::BelowMinSelected {
+                got: self.n_selected,
+                min: params.revotes.min_selected,
+            });
         }
         Ok(self.freeze())
+    }
+
+    /// The published selection is the one this request names (proof and flag digests,
+    /// `n_selected`) and its proof verifies over `statement`, which the checker built from its
+    /// own log and this request's `X`.
+    pub fn check_selection(
+        &self,
+        statement: &SelectionStatement<'_>,
+        output: &SelectionOutput,
+        verifier: &dyn SelectionVerifier,
+    ) -> Result<(), TallyError> {
+        let eid = &self.manifest.election_id;
+        if selection_digest(&output.proof) != self.selection_digest
+            || flag_data_digest(eid, statement.params.nu, &output.flags) != self.flag_digest
+            || output.n_selected != self.n_selected
+        {
+            return Err(TallyError::SelectionMismatch);
+        }
+        verify_selection(verifier, statement, output)
+            .map_err(|e| TallyError::Selection(e.to_string()))
     }
 
     /// [`Self::check_lists`], then every complaint from `cs`, in parallel; the error reported

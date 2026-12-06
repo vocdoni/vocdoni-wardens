@@ -23,6 +23,10 @@ pub const MAX_EPOCH_SECS: u32 = 24 * 3600;
 pub const MAX_EPOCH_DUMMIES: u32 = 1024;
 /// Most submitted packages one epoch may take.
 pub const MAX_EPOCH_INTAKE: u32 = 65_536;
+/// RC2 cap until the selection proof's cross-chunk protocol is audited: logged ballot entries
+/// of a verified election (the hub refuses more) and census plus dummy rows (params refuse more).
+pub const MAX_SELECTION_ENTRIES: u32 = 1 << 16;
+pub const MAX_SELECTION_ROWS: u32 = 1 << 20;
 /// Longest voting window `end - start`, in seconds (366 days). Bounds `end` so it always fits
 /// the stores' signed 64-bit columns and cannot defer the 24 h destruction fallback forever.
 pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
@@ -276,6 +280,16 @@ impl ElectionParams {
         (usize::from(self.nu) + usize::from(self.theta).saturating_sub(1)) / 2 + 1
     }
 
+    /// Partial sums the tally interpolates from: theta, or 2 theta - 1 in a verified election
+    /// (flags multiply the ballot polynomials: degree 2(theta - 1)).
+    pub fn tally_points(&self) -> u8 {
+        if self.verified() {
+            self.theta.saturating_mul(2).saturating_sub(1)
+        } else {
+            self.theta
+        }
+    }
+
     /// 1-based committee index of `id`.
     pub fn index_of(&self, id: &WardenId) -> Option<u8> {
         let pos = self.committee.iter().position(|c| c == id)?;
@@ -371,6 +385,9 @@ impl ElectionParams {
         }
         if r.dummy_count == 0 || r.dummy_count > MAX_DUMMIES {
             return Err(ParamsError::Dummies);
+        }
+        if self.census_size.saturating_add(r.dummy_count) > MAX_SELECTION_ROWS {
+            return Err(ParamsError::SelectionCap);
         }
         if r.epoch_secs == 0 || r.epoch_secs > MAX_EPOCH_SECS {
             return Err(ParamsError::Epoch);

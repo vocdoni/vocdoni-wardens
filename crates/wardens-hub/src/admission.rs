@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wardens_crypto::{USER_PK_LEN, UserPublicKey};
 use wardens_protocol::error::PackageError;
-use wardens_protocol::package::{
-    BallotEnvelope, HandleOpening, hold_marker, hold_marker_target, parse_package, pkg_digest,
-};
+use wardens_protocol::package::{BallotEnvelope, HandleOpening, parse_package, pkg_digest};
 use wardens_protocol::params::{ElectionParams, voter_id};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::validator::BallotValidator;
@@ -59,14 +57,17 @@ impl CensusSet {
 pub struct AdmittedBatch {
     pub packages: Vec<Vec<u8>>,
     pub digests: Vec<Digest>,
-    /// The package's identity field (the handle in verified elections); a hold marker's target.
+    /// The package's identity field (the handle in verified elections).
     pub handles: Vec<Digest>,
     pub nonces: Vec<[u8; 32]>,
     /// Verified elections: each package's validity proof, forwarded to the wardens and stored
-    /// with the batch (empty for a hold marker). Empty otherwise.
+    /// with the batch. Empty otherwise.
     pub proofs: Vec<Vec<u8>>,
-    /// Verified elections: each new package's handle opening, stored privately with it.
+    /// Verified elections: each new package's handle opening, as admitted.
     pub openings: Vec<Option<HandleOpening>>,
+    /// Verified elections: each new package's opening record (opening and intake sequence)
+    /// sealed by the worker, stored privately with it; the plaintext opening is then dropped.
+    pub sealed: Vec<Option<Vec<u8>>>,
 }
 
 impl AdmittedBatch {
@@ -78,6 +79,7 @@ impl AdmittedBatch {
             nonces: Vec::new(),
             proofs: Vec::new(),
             openings: Vec::new(),
+            sealed: Vec::new(),
         }
     }
 
@@ -99,6 +101,7 @@ impl AdmittedBatch {
             self.proofs.push(p);
         }
         self.openings.push(slot.opening);
+        self.sealed.push(slot.sealed);
     }
 
     /// The slots, in order.
@@ -109,20 +112,23 @@ impl AdmittedBatch {
             .into_iter()
             .zip(self.digests)
             .zip(self.handles.into_iter().zip(self.nonces))
-            .zip(self.openings)
-            .map(|(((package, digest), (handle, nonce)), opening)| Slot {
-                package,
-                digest,
-                handle,
-                nonce,
-                proof: if with_proofs { proofs.next() } else { None },
-                opening,
-            })
+            .zip(self.openings.into_iter().zip(self.sealed))
+            .map(
+                |(((package, digest), (handle, nonce)), (opening, sealed))| Slot {
+                    package,
+                    digest,
+                    handle,
+                    nonce,
+                    proof: if with_proofs { proofs.next() } else { None },
+                    opening,
+                    sealed,
+                },
+            )
             .collect()
     }
 }
 
-/// One slot of a batch: a package with its proof and opening, or a hold marker.
+/// One package of a batch with its proof and opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub package: Vec<u8>,
@@ -131,25 +137,7 @@ pub struct Slot {
     pub nonce: [u8; 32],
     pub proof: Option<Vec<u8>>,
     pub opening: Option<HandleOpening>,
-}
-
-impl Slot {
-    /// The hold marker standing for the held package `held` in its first-offer slot (RH1).
-    pub fn marker(held: &Digest) -> Slot {
-        let package = hold_marker(held);
-        Slot {
-            digest: pkg_digest(&package),
-            package,
-            handle: *held,
-            nonce: [0; 32],
-            proof: Some(Vec::new()),
-            opening: None,
-        }
-    }
-
-    pub fn is_marker(&self) -> bool {
-        hold_marker_target(&self.package).is_some()
-    }
+    pub sealed: Option<Vec<u8>>,
 }
 
 /// D6.2 per-envelope checks, each failing envelope reported once with its first error: parse,
@@ -203,6 +191,7 @@ pub fn admit_owned(
                             .verified()
                             .then(|| validity_proof.unwrap_or_default()),
                         opening: if params.verified() { opening } else { None },
+                        sealed: None,
                     });
                 }
             }

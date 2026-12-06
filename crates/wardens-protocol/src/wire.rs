@@ -78,6 +78,8 @@ pub mod routes {
     pub const READY: &str = "/v1/elections/{id}/readys/{index}";
     pub const READY_STATUS: &str = "/v1/elections/{id}/readys/{index}/status";
     pub const PACKAGE: &str = "/v1/elections/{id}/packages/{digest}";
+    pub const ZERO_PACKAGES: &str = "/v1/elections/{id}/zero-packages";
+    pub const SELECTION: &str = "/v1/elections/{id}/selection";
     pub const EXTEND: &str = "/v1/elections/{id}/extend";
     pub const WARDENS: &str = "/v1/wardens";
     pub const SESSION: &str = "/v1/wardens/session";
@@ -126,6 +128,12 @@ pub mod routes {
     }
     pub fn ready_status(id: &ElectionId, index: u8) -> String {
         format!("{}/readys/{index}/status", election(id))
+    }
+    pub fn zero_packages(id: &ElectionId) -> String {
+        format!("{}/zero-packages", election(id))
+    }
+    pub fn selection(id: &ElectionId) -> String {
+        format!("{}/selection", election(id))
     }
     pub fn package(id: &ElectionId, digest: &[u8; 32]) -> String {
         format!("{}/packages/{}", election(id), hex32(digest))
@@ -393,6 +401,11 @@ pub enum HubToWarden {
         election_id: ElectionId,
         digests: Vec<Digest>,
     },
+    /// Verified elections, key ceremony: the full key set, to deal this warden's zero package
+    /// to (RC1); answered with `ZeroPackage`.
+    ZeroDeal {
+        key_set: ElectionKeySet,
+    },
     /// Verified elections, key ceremony: warden `index`'s flag-key encapsulation `ct` (to its
     /// election key) and the tag `hf_i` it must open to; answered with `FlagKeyAck`.
     FlagKey {
@@ -447,6 +460,8 @@ pub enum WardenToHub {
     CustodyNack(CustodyNack),
     /// Verified elections: the flag-key tag opened (answer to `FlagKey`).
     FlagKeyAck(FlagKeyAck),
+    /// Verified elections: this warden's signed zero package (answer to `ZeroDeal`).
+    ZeroPackage(crate::zero::ZeroPackage),
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -651,7 +666,10 @@ pub struct FreezeSummary {
     pub manifest: FinalManifest,
     pub set: ExclusionSet,
     pub ready_indices: Vec<u8>,
-    pub counted_set_digest: Digest,
+    pub selection_digest: Digest,
+    pub flag_digest: Digest,
+    pub n_selected: u32,
+    pub zero_set: Vec<(u8, Digest)>,
 }
 
 impl FreezeSummary {
@@ -660,7 +678,10 @@ impl FreezeSummary {
             manifest: r.manifest.clone(),
             set: r.set.clone(),
             ready_indices: r.readys.iter().map(|x| x.index).collect(),
-            counted_set_digest: r.counted_set_digest,
+            selection_digest: r.selection_digest,
+            flag_digest: r.flag_digest,
+            n_selected: r.n_selected,
+            zero_set: r.zero_set.clone(),
         }
     }
 
@@ -675,7 +696,10 @@ impl FreezeSummary {
             manifest: self.manifest,
             set: self.set,
             readys,
-            counted_set_digest: self.counted_set_digest,
+            selection_digest: self.selection_digest,
+            flag_digest: self.flag_digest,
+            n_selected: self.n_selected,
+            zero_set: self.zero_set,
         })
     }
 }
@@ -710,6 +734,19 @@ pub struct ComplaintResponse {
     pub index: u8,
     pub digest: Digest,
     pub proof: Vec<u8>,
+}
+
+/// `GET /v1/elections/{id}/zero-packages`: every dealer's signed zero package, by dealer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZeroPackagesResponse {
+    pub packages: Vec<crate::zero::ZeroPackage>,
+}
+
+/// `GET /v1/elections/{id}/selection`: the hub's published selection, once the exclusion set
+/// is frozen (404 before).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionResponse {
+    pub output: crate::selection::SelectionOutput,
 }
 
 /// `GET /v1/wardens` (informational only; never a trust anchor).
