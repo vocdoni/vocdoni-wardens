@@ -4,7 +4,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use circuit::blind::{BLIND_RING, unmasked_terminal};
+use circuit::blind::{BLIND_RING, unmasked_terminal_with};
 use circuit::stark::StarkError;
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_matrix::dense::RowMajorMatrix;
@@ -15,9 +15,9 @@ use super::air::*;
 use super::chunk::*;
 use super::native::*;
 use crate::Val;
-use crate::chunk::{MAX_CHUNK_PROOF_BYTES, TallyError, encode_chunk};
+use crate::chunk::{MAX_CHUNK_PROOF_BYTES, TALLY_PROFILE, TallyError, encode_chunk};
 use crate::groups::with_disabled;
-use crate::native::{BallotPublic, ChunkEnd, P, add, commit, make_ballot, open, share};
+use crate::native::{BallotPublic, ChunkEnd, MAX_LANES, P, add, commit, make_ballot, open, share};
 
 const WARDEN: u8 = 4;
 const EID: [u8; 32] = [0xE1; 32];
@@ -674,7 +674,9 @@ fn terminals_are_masked() {
         (0..2)
             .map(|i| {
                 let published = proof.lookup_terminals[i].as_ref().map(|t| t.0);
-                let own = unmasked_terminal(&st.tables, i, &traces, &st.pvs, &proof, &pd.common);
+                let (tables, cfg) = (&st.tables, public_config());
+                let own =
+                    unmasked_terminal_with(&cfg, tables, i, &traces, &st.pvs, &proof, &pd.common);
                 assert!(own.is_some() && published.is_some(), "table {i}");
                 (published, own)
             })
@@ -688,24 +690,48 @@ fn terminals_are_masked() {
     }
 }
 
-/// A full chunk (603 consecutive entries, 76 pad blocks) and the sparsest one (every entry in
-/// its own block) fill `2^14` T_keccak rows and keep 100 conjectured bits; one entry more does
-/// not fit the budget.
+/// Every full chunk shape (603 consecutive entries and 76 pad blocks, the sparsest log chunk, the
+/// first chunk, a full zero chunk) for every lane count fills `2^14` T_keccak rows and keeps 100
+/// bits plus `log2(MAX_CHUNKS)`, all its terms summed; relation v1's profile does not. One entry
+/// more does not fit the budget.
 #[test]
-fn full_chunk_keeps_100_bits() {
+fn full_chunks_keep_100_bits() {
+    let need = 100.0 + (MAX_CHUNKS as f64).log2();
+    let mut lowest = f64::INFINITY;
+    for lanes in 1..=MAX_LANES {
+        for (what, st) in crate::security::v2_full_chunks(lanes) {
+            assert_eq!(
+                st.heights,
+                [1024, 1 << crate::chunk::CHUNK_LOG_HEIGHT],
+                "L {lanes} {what}"
+            );
+            let bits = st.chunk_bits();
+            assert!(bits >= need, "L {lanes} {what}: {bits:.2}");
+            assert!(st.bits().conjectured >= 100.0);
+            let v1 = crate::security::chunk_bits(&st.tables, &st.heights, &TALLY_PROFILE);
+            assert!(v1 < need, "L {lanes} {what}: {v1:.2} under v1's profile");
+            lowest = lowest.min(bits);
+        }
+    }
+    let st = crate::security::v2_full_chunks(2).swap_remove(0).1;
+    eprintln!(
+        "{} v2 chunks, every term summed: at least {lowest:.2} (need {need:.2}); {}",
+        circuit::config::PROFILE,
+        st.bits()
+    );
     let b = BallotPublic {
         ctx: [1; 32],
         e: vec![5, 6],
         h: [2; 32],
     };
-    let chunk = |positions: Vec<u32>| ChunkPublic {
+    let over = ChunkPublic {
         warden: 1,
         lanes: 2,
         t: [3; 32],
         hf: [4; 32],
         k: 1,
         chunks: 3,
-        items: (positions.into_iter())
+        items: (0..=FULL_CHUNK_ENTRIES as u32)
             .map(|pos| Item::Log {
                 pos,
                 ballot: b.clone(),
@@ -715,25 +741,62 @@ fn full_chunk_keeps_100_bits() {
         c_in: Some([5; 32]),
         end: ChunkEnd::Commit([6; 32]),
     };
-    let dense: Vec<u32> = (0..FULL_CHUNK_ENTRIES as u32).collect();
-    let sparse: Vec<u32> = (0..(CHUNK_BUDGET / 2) as u32).map(|k| 8 * k).collect();
-    for (what, pos) in [("dense", dense.clone()), ("sparse", sparse)] {
-        let st = Statement::new(&chunk(pos), CHUNK_BUDGET).unwrap();
-        assert_eq!(
-            st.heights,
-            [1024, 1 << crate::chunk::CHUNK_LOG_HEIGHT],
-            "{what}"
-        );
-        let bits = st.bits();
-        eprintln!("{} v2 {what} chunk: {bits}", circuit::config::PROFILE);
-        assert!(bits.conjectured >= 100.0, "{what}: {bits}");
-    }
-    let mut over = dense;
-    over.push(FULL_CHUNK_ENTRIES as u32);
     assert!(matches!(
-        Statement::new(&chunk(over), CHUNK_BUDGET),
+        Statement::new(&over, CHUNK_BUDGET),
         Err(TallyError::RelationV2(RelationError::Shape))
     ));
+}
+
+/// A tally of `MAX_CHUNKS` chunks keeps 100 bits for every lane count; a million consecutive
+/// entries take 1,660 log chunks (at most 603 entries each) and the zero chunk.
+#[test]
+fn composed_bound_at_the_cap() {
+    let million: Vec<u32> = (0..1_000_000).collect();
+    let r = log_ranges(&million, CHUNK_BUDGET);
+    assert_eq!(r.len(), 1660);
+    assert!(r.iter().all(|x| x.len() <= FULL_CHUNK_ENTRIES));
+    let mut lowest = f64::INFINITY;
+    for lanes in 1..=MAX_LANES {
+        let b = crate::security::composed_security_bits(lanes, MAX_CHUNKS);
+        assert!(b >= 100.0, "L {lanes}: {b:.2}");
+        lowest = lowest.min(b);
+    }
+    eprintln!(
+        "{} v2 tally of {MAX_CHUNKS} chunks: at least {lowest:.2} bits",
+        circuit::config::PROFILE
+    );
+}
+
+/// The verifier derives `MAX_CHUNKS` chunks at most and refuses a tally needing more.
+#[test]
+fn chunk_count_is_capped() {
+    let b = BallotPublic {
+        ctx: [1; 32],
+        e: vec![0, 0],
+        h: [2; 32],
+    };
+    let entry = LogEntry {
+        ballot: b.clone(),
+        flag: 0,
+    };
+    let zeros = [b];
+    let v = TallyVerifier::new(TallyParams::with_capacity(EID, 2, 2));
+    // At budget 2 each log chunk holds one entry and its pad block.
+    for (n, refused) in [(MAX_CHUNKS - 1, false), (MAX_CHUNKS, true)] {
+        let log = vec![entry.clone(); n];
+        let p = TallyPublic {
+            warden: WARDEN,
+            freeze: FREEZE,
+            hf: [0; 32],
+            log: &log,
+            excluded: &[],
+            zeros: &zeros,
+            sum: &[0, 0],
+        };
+        let r = v.verify(&p, &[]);
+        let shape = matches!(r, Err(TallyError::RelationV2(RelationError::Shape)));
+        assert_eq!(shape, refused, "{n} entries: {r:?}");
+    }
 }
 
 // --- the protocol: derived chunking, exclusions, zero entries, flags ---

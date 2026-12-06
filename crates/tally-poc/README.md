@@ -58,10 +58,12 @@ pastes its vectors.
 
 **Chunks.** The counted entries (the log minus `X`) are packed greedily: a chunk takes entries while its
 entries plus the pad blocks they open fit `CHUNK_BUDGET = 682 − 3 = 679` permutations. The three others
-are `C_k`, the tag and `C_{k+1}`, so a chunk fills T_keccak's `2^14` rows as in v1. Consecutive
-positions give 603 entries and 76 blocks per chunk (`FULL_CHUNK_ENTRIES`). All zero entries form one
-last chunk (RM3; at least one, at most the budget). `m` = log chunks + 1, derived by the verifier,
-and `T = SHAKE256("vocdoni-wardens tally-context v2" || eid || i || freeze digest || m u32 LE)[0..32]`.
+are `C_k`, the tag and `C_{k+1}`, so a chunk fills T_keccak's `2^14` rows as in v1. A chunk holds at
+most 603 entries (`FULL_CHUNK_ENTRIES`): consecutive positions from a block boundary give 603 entries
+and 76 blocks, from inside a block 602 and 77; one entry per block gives 339. All zero entries form
+one last chunk (RM3; at least one, at most the budget). `m` = log chunks + 1,
+derived by the verifier, at most `MAX_CHUNKS = 4096` (any log of `2^20` entries), and
+`T = SHAKE256("vocdoni-wardens tally-context v2" || eid || i || freeze digest || m u32 LE)[0..32]`.
 Boundary commitments `C_k` are v1's (kind 5) under this `T`.
 
 **Rows of chunk `k`**: row 0 opens `C_k` (or is the zero start at `k = 0`); row 1 is the tag; then per
@@ -105,8 +107,17 @@ Soundness notes:
   constraint degree stays 3 (`TAL-FLAG`, `TAL-SUM`, `TAL-CANON`).
 - Excluded entries are skipped by derivation: a proof that counts one has other items, rows and
   preprocessed data, and fails (`neg_excluded_entry_included`).
-- Under the tally profile a full chunk (dense: 603 entries; sparse: 339 entries in 339 blocks) keeps
-  100.38 (P16) and 100.33 (P8) conjectured bits (`full_chunk_keeps_100_bits`).
+- A whole tally: `m` chunk proofs chained by binding SHAKE256 commitments, so a cheat needs one
+  chunk to accept a false statement and the tally's error is at most the sum of every chunk's terms
+  plus 2^-128 for the binding (`security::composed_security_bits`). Under v1's profile a full v2
+  chunk has about 100.0 (P16) or 99.7 (P8) bits with its terms summed, so 88 at `MAX_CHUNKS`. v2
+  chunks therefore run under `TALLY_V2_PROFILE`: batch PoW 19 / 18, 25 queries and query PoW 17 at
+  P16 (34 queries and PoW 15 at P8), commit PoW 6 / 5, lookup PoW 12 and out-of-domain PoW 6, which
+  lift every term to 115 (air-composition stays at 116.2). Every full chunk shape (dense, sparse,
+  first, a full zero chunk) for `L = 1..6` keeps at least 112.9 bits summed, above the
+  `100 + log2(4096)` asked (`full_chunks_keep_100_bits`), and a tally of 4096 chunks at least 100.9
+  (`composed_bound_at_the_cap`). Relation v1 keeps `TALLY_PROFILE`. The grinding adds about 2^19
+  (P16) or 2^18 (P8) hashes per chunk to the prover, and at P16 three queries per chunk proof.
 
 **API** (`v2/chunk.rs`):
 
@@ -120,9 +131,9 @@ TallyVerifier::new(TallyParams::new(eid, lanes)).verify(&public, &proof)?; // ne
 
 The blob is `TALLY_PROOF_VERSION || postcard([(C_{k+1} unless last, chunk proof)])` with
 `v2::TALLY_PROOF_VERSION` `0x5B` (P8) or `0x5C` (P16), never v1's `0x53`/`0x54`. The verifier checks
-`L`, the index, `X`, canonical counted `e`, `f~`, zero `e` and `S`, at least one zero entry, then
-derives the counted list, the chunks, `m` and `T`, and refuses any other chunk count, a middle chunk
-without `C_{k+1}` or a last chunk with one, as v1 does.
+`L`, the index, `X`, canonical counted `e`, `f~`, zero `e` and `S`, the zero entries, then derives
+the counted list, the chunks, `m` (at most `MAX_CHUNKS`) and `T`, and refuses any other chunk count,
+a middle chunk without `C_{k+1}` or a last chunk with one, as v1 does.
 
 **Cost, v2 against v1** (P16, one thread, `L = 2`, a middle chunk with both ends committed, each run
 in a `MemoryMax=22G` scope on the machine of [Measurements](#measurements), shared at a load of about
@@ -136,8 +147,9 @@ in a `MemoryMax=22G` scope on the machine of [Measurements](#measurements), shar
 A chunk costs the same in both: T_keccak's `2^14` rows dominate, and T_tally v2 (203 columns against
 178) stays under 1 % of the trace. v2 fits 603 entries instead of 680, because the 76 pad blocks and
 the tag take 77 permutations, so an entry costs 680/603 = 1.13 times as much (1.16 measured, within
-the noise of a shared machine). A million counted entries per warden take 1,659 log chunks plus the
-zero chunk: about 10.6 CPU-hours and 1.26 GB of proof at P16, against 9.1 hours and 1.11 GB for v1.
+the noise of a shared machine). A million consecutive counted entries per warden take 1,660 log
+chunks plus the zero chunk: about 10.6 CPU-hours and 1.26 GB of proof at P16, against 9.1 hours and
+1.11 GB for v1. These figures predate `TALLY_V2_PROFILE` and were not re-run under it.
 
 ## Statement
 
@@ -377,8 +389,10 @@ profiles). Relation v2 (`v2/tests.rs`, `v2/native.rs`, `v2/air.rs`, 68 tests):
   some wardens prove and verify.
 - Protocol: an excluded entry counted, a zero entry omitted, `f~`, `e` or a zero `e` changed after
   proving, chunk counts not derived, chunks spliced from another freeze digest or reordered; strict
-  wire, mutated proofs never panic, input checks; ZK (masked terminals, two proofs differ); the full
-  chunk keeps 100 bits.
+  wire, mutated proofs never panic, input checks; ZK (masked terminals, two proofs differ).
+- Security: every full chunk shape (dense, sparse, first, zero) for `L = 1..6` keeps
+  `100 + log2(4096)` bits with its terms summed under `TALLY_V2_PROFILE` and not under v1's; a tally
+  of `MAX_CHUNKS` chunks keeps 100 bits; the verifier refuses more chunks.
 - Negative tests with their kill tests for every group: a wrong weight and the pad of another entry of
   the block (`TAL-FLAG`), a zero entry weighted 2 (`TAL-ZW`), an unweighted product and a changed `e`
   (`TAL-SUM`), pads of another key (`TAL-KF`), `kf` switched after the tag row (`TAL-KFC`), a `Kf` that

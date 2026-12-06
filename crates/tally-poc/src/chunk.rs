@@ -4,8 +4,8 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use circuit::blind::{RingValues, ring_hides};
-use circuit::config::{Config, ConfigError, LOG_BLOWUP, ProverConfig, PublicConfig};
+use circuit::blind::{RingValues, ring_hides_with};
+use circuit::config::{Config, ConfigError, LOG_BLOWUP, Profile, ProverConfig, PublicConfig};
 use circuit::stark::{self, StarkError};
 use circuit::tables::keccak::{KeccakTable, fill_keccak};
 use p3_batch_stark::{BatchProof, CommonData, ProverData};
@@ -34,6 +34,8 @@ pub const CHUNK_CAPACITY: usize = capacity(CHUNK_LOG_HEIGHT);
 /// Batch PoW of the tally profile, the fewest bits that keep a full chunk at 100 conjectured bits
 /// (`security::tests`); the ballot circuit keeps its own `BATCH_POW_BITS`.
 pub const TALLY_BATCH_POW_BITS: usize = if LOG_BLOWUP == 3 { 3 } else { 4 };
+/// Relation v1's profile: the ballot's with `TALLY_BATCH_POW_BITS`.
+pub const TALLY_PROFILE: Profile = Profile::with_batch_pow(TALLY_BATCH_POW_BITS).checked();
 /// `0x53` for P8, `0x54` for P16: never a ballot proof's version byte.
 pub const TALLY_PROOF_VERSION: u8 = 0x50 | LOG_BLOWUP as u8;
 /// A full chunk's proof is about 0.8 MB at P16 and 1.1 MB at P8 (README §Measurements).
@@ -66,11 +68,7 @@ pub enum TallyError {
 }
 
 pub fn public_config() -> PublicConfig {
-    PublicConfig::with_batch_pow::<TALLY_BATCH_POW_BITS>()
-}
-
-fn prover_config() -> Result<ProverConfig, ConfigError> {
-    ProverConfig::from_os_with_batch_pow::<TALLY_BATCH_POW_BITS>()
+    PublicConfig::with(&TALLY_PROFILE)
 }
 
 /// The election side of a tally: `eid` and the lane count `L`.
@@ -320,7 +318,7 @@ impl Statement {
 
     /// Preprocessed commitment of this chunk, public config only.
     pub fn setup(&self) -> Result<ProverData<Config>, TallyError> {
-        setup_tables(&self.tables, &self.heights)
+        setup_tables(&TALLY_PROFILE, &self.tables, &self.heights)
     }
 
     /// Proves `traces` with fresh ring pairs and salts; no native check, the STARK alone
@@ -330,7 +328,7 @@ impl Statement {
         pd: &ProverData<Config>,
         traces: &mut [RowMajorMatrix<Val>],
     ) -> Result<BatchProof<Config>, TallyError> {
-        prove_tables(&self.tables, &self.pvs, pd, traces)
+        prove_tables(&TALLY_PROFILE, &self.tables, &self.pvs, pd, traces)
     }
 
     pub fn verify(
@@ -338,30 +336,44 @@ impl Statement {
         common: &CommonData<Config>,
         proof: &BatchProof<Config>,
     ) -> Result<(), TallyError> {
-        verify_tables(&self.tables, &self.heights, &self.pvs, common, proof)
+        verify_tables(
+            &TALLY_PROFILE,
+            &self.tables,
+            &self.heights,
+            &self.pvs,
+            common,
+            proof,
+        )
     }
 }
 
 /// Preprocessed commitment of a chunk's tables (relation v1 or v2), public config only.
 pub(crate) fn setup_tables(
+    profile: &Profile,
     tables: &[TallyTable],
     heights: &[usize],
 ) -> Result<ProverData<Config>, TallyError> {
-    Ok(stark::setup(&public_config(), tables, heights)?)
+    Ok(stark::setup(&PublicConfig::with(profile), tables, heights)?)
 }
 
 pub(crate) fn prove_tables(
+    profile: &Profile,
     tables: &[TallyTable],
     pvs: &[Vec<Val>],
     pd: &ProverData<Config>,
     traces: &mut [RowMajorMatrix<Val>],
 ) -> Result<BatchProof<Config>, TallyError> {
+    let public = PublicConfig::with(profile);
     for _ in 0..PROVE_ATTEMPTS {
         fill_ring(tables, traces, &RingValues::from_os(tables.len())?);
-        let proof = stark::prove(&prover_config()?, pd, tables, traces, pvs)?;
-        // The transcript up to the LogUp challenges does not depend on FRI parameters, so
-        // `ring_hides` replays it correctly under the tally profile.
-        if ring_hides(tables, pvs, &proof, &pd.common) {
+        let proof = stark::prove(
+            &ProverConfig::from_os_with(profile)?,
+            pd,
+            tables,
+            traces,
+            pvs,
+        )?;
+        if ring_hides_with(&public, tables, pvs, &proof, &pd.common) {
             return Ok(proof);
         }
     }
@@ -369,14 +381,16 @@ pub(crate) fn prove_tables(
 }
 
 pub(crate) fn verify_tables(
+    profile: &Profile,
     tables: &[TallyTable],
     heights: &[usize],
     pvs: &[Vec<Val>],
     common: &CommonData<Config>,
     proof: &BatchProof<Config>,
 ) -> Result<(), TallyError> {
-    stark::verify(&public_config(), common, tables, heights, proof, pvs)?;
-    if !ring_hides(tables, pvs, proof, common) {
+    let public = PublicConfig::with(profile);
+    stark::verify(&public, common, tables, heights, proof, pvs)?;
+    if !ring_hides_with(&public, tables, pvs, proof, common) {
         return Err(TallyError::BaseFieldChallenge);
     }
     Ok(())

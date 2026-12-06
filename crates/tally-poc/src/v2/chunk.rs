@@ -4,7 +4,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use circuit::config::{Config, ConfigError, LOG_BLOWUP};
+use circuit::config::{Config, ConfigError, LOG_BLOWUP, Profile, PublicConfig};
 use circuit::tables::keccak::{KeccakTable, fill_keccak};
 use p3_batch_stark::{BatchProof, CommonData, ProverData};
 use p3_field::PrimeCharacteristicRing;
@@ -33,6 +33,38 @@ pub const CHUNK_BUDGET: usize = CHUNK_PERMS - 3;
 pub const FULL_CHUNK_ENTRIES: usize = 603;
 /// `0x5B` for P8, `0x5C` for P16: never a v1 tally (`0x53`, `0x54`), ballot or complaint version.
 pub const TALLY_PROOF_VERSION: u8 = 0x58 | LOG_BLOWUP as u8;
+/// The most chunks a tally may have: any log of `2^20` entries, whatever its exclusions (at
+/// least 339 entries a chunk), plus the zero chunk. The verifier refuses more.
+pub const MAX_CHUNKS: usize = 1 << 12;
+/// The v2 profile: every site raised so a tally of up to `MAX_CHUNKS` chunks keeps 100 bits
+/// (README §Soundness, `security::composed_security_bits`).
+pub const TALLY_V2_PROFILE: Profile = if LOG_BLOWUP == 3 {
+    Profile {
+        queries: 34,
+        batch_pow: 18,
+        query_pow: 15,
+        commit_pow: 5,
+        lookup_pow: 12,
+        ood_pow: 6,
+    }
+} else {
+    Profile {
+        queries: 25,
+        batch_pow: 19,
+        query_pow: 17,
+        commit_pow: 6,
+        lookup_pow: 12,
+        ood_pow: 6,
+    }
+}
+.checked();
+
+const _: () = assert!((1usize << 20).div_ceil(CHUNK_BUDGET / 2) < MAX_CHUNKS);
+
+/// The v2 public config.
+pub fn public_config() -> PublicConfig {
+    PublicConfig::with(&TALLY_V2_PROFILE)
+}
 
 const _: () = assert!(FULL_CHUNK_ENTRIES + FULL_CHUNK_ENTRIES.div_ceil(8) == CHUNK_BUDGET);
 
@@ -73,7 +105,9 @@ impl TallyParams {
             return Err(RelationError::Encoding.into());
         }
         let items = p.chunk_items(self.lanes, self.cap)?;
-        u32::try_from(items.len()).map_err(|_| RelationError::Shape)?;
+        if items.len() > MAX_CHUNKS {
+            return Err(RelationError::Shape.into());
+        }
         Ok(items)
     }
 }
@@ -224,7 +258,7 @@ impl Statement {
     }
 
     pub fn setup(&self) -> Result<ProverData<Config>, TallyError> {
-        setup_tables(&self.tables, &self.heights)
+        setup_tables(&TALLY_V2_PROFILE, &self.tables, &self.heights)
     }
 
     pub fn prove(
@@ -232,7 +266,7 @@ impl Statement {
         pd: &ProverData<Config>,
         traces: &mut [RowMajorMatrix<Val>],
     ) -> Result<BatchProof<Config>, TallyError> {
-        prove_tables(&self.tables, &self.pvs, pd, traces)
+        prove_tables(&TALLY_V2_PROFILE, &self.tables, &self.pvs, pd, traces)
     }
 
     pub fn verify(
@@ -240,16 +274,18 @@ impl Statement {
         common: &CommonData<Config>,
         proof: &BatchProof<Config>,
     ) -> Result<(), TallyError> {
-        verify_tables(&self.tables, &self.heights, &self.pvs, common, proof)
+        let (t, h) = (&self.tables, &self.heights);
+        verify_tables(&TALLY_V2_PROFILE, t, h, &self.pvs, common, proof)
     }
 
-    /// Conjectured and proven bits under the tally profile.
+    /// Conjectured and proven bits under the v2 profile.
     pub fn bits(&self) -> crate::security::Bits {
-        crate::security::bits_of(
-            &self.tables,
-            &self.heights,
-            crate::chunk::TALLY_BATCH_POW_BITS,
-        )
+        crate::security::profile_bits(&self.tables, &self.heights, &TALLY_V2_PROFILE)
+    }
+
+    /// The chunk's error in bits under the v2 profile, all its terms summed.
+    pub fn chunk_bits(&self) -> f64 {
+        crate::security::chunk_bits(&self.tables, &self.heights, &TALLY_V2_PROFILE)
     }
 }
 

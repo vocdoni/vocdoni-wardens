@@ -11,7 +11,7 @@ use p3_matrix::dense::RowMajorMatrix;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tally_poc::chunk::{
-    CHUNK_CAPACITY, Statement, TALLY_BATCH_POW_BITS, TallyError, decode_chunk, encode_chunk,
+    CHUNK_CAPACITY, Statement, TALLY_PROFILE, TallyError, decode_chunk, encode_chunk,
 };
 use tally_poc::native::{
     BallotPublic, ChunkEnd, ChunkPublic, ChunkWitness, add, check_chunk, chunk_inputs, commit,
@@ -304,8 +304,13 @@ fn measure(a: &Args, c: Chunk) -> Result<(), Box<dyn std::error::Error>> {
         .map(|(h, w)| (h * w * 8 * 2) << LOG_BLOWUP)
         .sum::<usize>() as f64
         / 1e9;
+    let profile = if a.v2 {
+        tally_poc::v2::chunk::TALLY_V2_PROFILE
+    } else {
+        TALLY_PROFILE
+    };
     println!(
-        "relation {relation}, profile {PROFILE} (tally batch PoW {TALLY_BATCH_POW_BITS}), n {}, L {}, \
+        "relation {relation}, profile {PROFILE} ({profile:?}), n {}, L {}, \
          threads {threads}, parallel {}",
         a.n,
         a.lanes,
