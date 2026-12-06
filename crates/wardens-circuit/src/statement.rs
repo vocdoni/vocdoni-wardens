@@ -29,6 +29,8 @@ pub enum CircuitError {
     Stark(#[from] StarkError),
     #[error("another policy is registered for this election")]
     Conflict,
+    #[error("the ballot mode admits no valid ballot even at max_weight (no dummy ballot either)")]
+    NoValidBallot,
     #[error("csp key: {0}")]
     Mldsa(#[from] MldsaError),
 }
