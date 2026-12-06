@@ -573,7 +573,7 @@ async fn without_a_dummy_prover_or_its_secrets_epochs_hold() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_entry_budget_counts_dummies_and_stops_at_the_cap() {
     // R6 at the bound: a cap of 4 entries, one or two dummies per epoch. Once the drawn dummies
-    // and a submission no longer fit, the submission is refused and nothing more is logged.
+    // and a submission no longer fit, submissions are refused and the log never passes the cap.
     let c = cluster("hr-budget", |cfg| {
         cfg.hooks.epoch_per_submission = true;
         cfg.hooks.entry_cap = Some(4);
@@ -593,16 +593,21 @@ async fn the_entry_budget_counts_dummies_and_stops_at_the_cap() {
     }
     let r = refused.expect("the cap refuses a submission");
     assert_eq!(r.batch_errors, vec![(0, AdmissionError::DuplicatePackage)]);
+    // Every later submission is refused; an epoch whose drawn dummies still fit offers them,
+    // and once the cap is full nothing more is logged.
     let logged = |log: &[Vec<Vec<u8>>]| log.iter().map(Vec::len).sum::<usize>();
-    let log = slots(&c, &o).await;
-    assert!(logged(&log) <= 4, "{log:?}");
-    let e = o.ballot(&vks, 5, &[1]);
-    assert!(submit(&c, &o, std::slice::from_ref(&e)).await.is_err());
-    assert_eq!(
-        logged(&slots(&c, &o).await),
-        logged(&log),
-        "nothing offered at the cap"
-    );
+    let mut before = logged(&slots(&c, &o).await);
+    assert!(before <= 4, "{before}");
+    for v in 5..9 {
+        let e = o.ballot(&vks, v, &[1]);
+        assert!(submit(&c, &o, std::slice::from_ref(&e)).await.is_err());
+        let now = logged(&slots(&c, &o).await);
+        assert!(now <= 4, "{now} over the cap");
+        if before == 4 {
+            assert_eq!(now, 4, "nothing offered at the full cap");
+        }
+        before = now;
+    }
     c.kill().await;
 }
 
