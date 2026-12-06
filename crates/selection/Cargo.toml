@@ -23,6 +23,7 @@ rayon = { version = "1.12", optional = true }
 serde.workspace = true
 thiserror.workspace = true
 wardens-crypto.workspace = true
+wardens-protocol.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

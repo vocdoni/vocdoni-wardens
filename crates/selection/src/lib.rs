@@ -14,6 +14,7 @@ pub mod proof;
 pub mod security;
 pub mod sort;
 pub mod table;
+pub mod wardens;
 
 pub use circuit::config::Val;
 pub use proof::{SelectionError, prove_selection, verify_selection};

@@ -1863,6 +1863,7 @@ dependencies = [
  "serde",
  "thiserror",
  "wardens-crypto",
+ "wardens-protocol",
  "zeroize",
 ]
 

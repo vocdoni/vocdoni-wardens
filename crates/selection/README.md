@@ -65,6 +65,10 @@ aborts instead. The tests find none (`mutated_proofs_never_panic`, and
 `mutated_batch_proofs_are_refused`, which calls the verifier without the guard). The hub makes the
 flags with `native::masked_flags` and the coefficients with `native::flag_poly` (coefficient
 `c ≥ 1` of `F_k` is a BLAKE3 PRF of the seed, `k` and `c`; hub-internal, no verifier sees it).
+`wardens.rs` puts both behind the wardens `SelectionProver`/`SelectionVerifier` traits: it builds
+`SelectionPublic` from the statement (X as the indices of excluded entries, `min_selected` from the
+params on the verifier side and 0 on the prover side, since the hub refuses a low output itself) and
+passes each private `seq_k` as its rank among all of them, which keeps every voter's order.
 
 ## Chunks (RC2)
 
@@ -302,7 +306,7 @@ What the numbers say:
 
 ## Tests
 
-`cargo test --release -p selection -- --test-threads=2` (73 tests, about 80 s at P16):
+`cargo test --release -p selection -- --test-threads=2` (75 tests, about 80 s at P16):
 - Native reference: Python `hashlib.shake_256` vectors for handles, tags and pad blocks
   (`scripts/kat.py`), one permutation per format, the selection rule (revotes, a dummy, an excluded
   last entry, `seq` deciding over `k`, a voter's repeated `seq` refused), the public checks.
@@ -347,6 +351,13 @@ What the numbers say:
   the keccak bus (`H-RECV`; T_keccak always sends, so no kill test).
 - The prover refuses a wrong opening, a wrong key, a wrong seed, an unenrolled voter and a voter's
   repeated `seq` natively.
+- Wardens adapter (`wardens.rs`): proves and verifies through the wardens traits, with a voter whose
+  last ballot by intake order is not its last in the log, a dummy, an exclusion and a `seq` above
+  `2^32` (the adapter passes each `seq` as its rank); each non-excluded flag interpolates to the
+  wardens rule's bit. A changed flag, `n_selected`, X, entry order, flag tag, tag count, rolls,
+  election, a `min_selected` above `n_selected` and a bit flip are refused; the prover refuses a
+  missing opening, `seq` or key, a key off its tag, an opening off its handle, a voter's `seq` twice
+  and an id outside the rolls.
 
 ## Running it
 
