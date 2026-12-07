@@ -1,6 +1,6 @@
 //! Public values layout of the T_tmss instance (spec F6, plan §Public values).
 //!
-//! One field element each: params_digest as 8 words; eid, handle, nonce as 32 bytes each;
+//! One field element each: params_digest as 8 words; eid, voter_id, nonce as 32 bytes each;
 //! ctx as 8 words; the package digest as 8 words; `e_{i,l}` warden-major (`Package.e` order);
 //! `h_i` as 8 words per warden. A word is the little-endian u32 of 4 consecutive bytes.
 use wardens_crypto::{CT_LEN, ballot_ctx};
@@ -13,11 +13,11 @@ use crate::params::StarkElectionParams;
 pub const PV_PARAMS_DIGEST: usize = 0;
 /// Offset of the eid bytes.
 pub const PV_EID: usize = 8;
-/// Offset of the handle bytes `t`, the package's identity field (`handle::handle`).
-pub const PV_HANDLE: usize = 40;
+/// Offset of the voter_id bytes.
+pub const PV_VOTER_ID: usize = 40;
 /// Offset of the nonce bytes.
 pub const PV_NONCE: usize = 72;
-/// Offset of the ballot context words, `ballot_ctx(eid, t, nonce)` (F10, F14).
+/// Offset of the ballot context words, `ballot_ctx(eid, voter_id, nonce)` (F10, F14).
 pub const PV_CTX: usize = 104;
 /// Offset of the words of `pkg_digest(package_bytes(pkg))`, the digest the hub computes. No
 /// constraint reads them: only the transcript binds them, and with them the ciphertexts.
@@ -66,7 +66,7 @@ pub fn package_bytes(pkg: &Package) -> Vec<u8> {
     let mut w = Writer::with_capacity(len);
     w.u8(PACKAGE_VERSION)
         .raw(&pkg.election_id)
-        .raw(&pkg.handle)
+        .raw(&pkg.voter_id)
         .raw(&pkg.nonce);
     for &e in &pkg.e {
         w.fp(e);
@@ -81,8 +81,7 @@ pub fn package_bytes(pkg: &Package) -> Vec<u8> {
 }
 
 /// Builds the public values from the parsed package and the verifier's own policy, never from
-/// a proof; ctx is computed here, never taken from a caller. The package's 32-byte identity
-/// field is the handle `t`.
+/// a proof; ctx is computed here, never taken from a caller.
 pub fn public_values(p: &StarkElectionParams, pkg: &Package) -> Result<Vec<u64>, LayoutError> {
     let nu = usize::from(p.wardens.nu);
     let lanes = usize::from(p.packing().lanes);
@@ -100,12 +99,12 @@ pub fn public_values(p: &StarkElectionParams, pkg: &Package) -> Result<Vec<u64>,
     }
     let mut pv = Vec::with_capacity(num_public_values(nu, lanes));
     pv.extend(words_le(&p.digest()));
-    for bytes in [&pkg.election_id, &pkg.handle, &pkg.nonce] {
+    for bytes in [&pkg.election_id, &pkg.voter_id, &pkg.nonce] {
         pv.extend(bytes.iter().map(|&b| u64::from(b)));
     }
     pv.extend(words_le(&ballot_ctx(
         &pkg.election_id,
-        &pkg.handle,
+        &pkg.voter_id,
         &pkg.nonce,
     )));
     pv.extend(words_le(&pkg_digest(&package_bytes(pkg))));

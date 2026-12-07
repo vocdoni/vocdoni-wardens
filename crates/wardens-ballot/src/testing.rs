@@ -9,25 +9,22 @@ use rand::rngs::StdRng;
 use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
-use wardens_protocol::package::{Package, build_package_with_witness, parse_package};
+use wardens_protocol::package::{
+    Package, PackageWitness, build_package_with_witness, parse_package,
+};
 use wardens_protocol::params::{
-    ElectionParams, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, warden_id,
+    ElectionParams, FLAG_ALLOW_THETA_ONE, TrustedWardens, census_root, compute_election_id,
+    voter_id, warden_id,
 };
 
-use crate::handle::{HandleSecret, handle, voter_id_from_secret};
 use crate::mode::BallotMode;
 use crate::packing::wardens_shape;
 use crate::params::{Level, StarkElectionParams};
-use crate::witness::VoterWitness;
 
 pub struct Fixture {
     pub policy: StarkElectionParams,
     pub keys: VerifiedKeySet,
-    /// Envelope signing keys.
     pub voters: Vec<UserSigningKey>,
-    /// Enrolment secrets `sk_v`; the census holds their voter_ids.
-    pub secrets: Vec<[u8; 32]>,
     pub csp: Issuer<MemoryStore>,
     pub trusted: TrustedWardens,
     /// `rho_i` of warden i+1, for [`Fixture::decaps_key`].
@@ -71,14 +68,10 @@ fn build(
     let voters: Vec<UserSigningKey> = (0..n_voters)
         .map(|_| UserSigningKey::generate(&mut rng))
         .collect();
-    let secrets: Vec<[u8; 32]> = (0..n_voters)
-        .map(|_| {
-            let mut sk = [0u8; 32];
-            rand::Rng::fill_bytes(&mut rng, &mut sk);
-            sk
-        })
+    let mut census: Vec<VoterId> = voters
+        .iter()
+        .map(|v| voter_id(v.public_key().as_bytes()))
         .collect();
-    let mut census: Vec<VoterId> = secrets.iter().map(voter_id_from_secret).collect();
     census.sort_unstable();
     let census_size = u32::try_from(n_voters).expect("census size");
     let (num_fields, max_value) =
@@ -92,7 +85,7 @@ fn build(
     let mut organizer_nonce = [0u8; 32];
     rand::Rng::fill_bytes(&mut rng, &mut organizer_nonce);
     let params = ElectionParams {
-        version: PARAMS_VERSION,
+        version: 1,
         election_id: compute_election_id(&organizer_pk, &organizer_nonce),
         organizer_nonce,
         nu,
@@ -107,7 +100,6 @@ fn build(
         census_root: census_root(&census).expect("census"),
         census_size,
         committee: wardens.iter().map(|w| warden_id(&w.public_key())).collect(),
-        revotes: Default::default(),
     };
     let seeds: Vec<KemSeed> = (0..nu).map(|_| KemSeed::generate(&mut rng)).collect();
     let keys = seeds
@@ -133,7 +125,6 @@ fn build(
         policy,
         keys,
         voters,
-        secrets,
         csp,
         trusted,
         seeds,
@@ -142,17 +133,8 @@ fn build(
 }
 
 impl Fixture {
-    /// `voter_id` of the voter's enrolment secret.
     pub fn voter_id(&self, voter: usize) -> VoterId {
-        voter_id_from_secret(&self.secrets[voter])
-    }
-
-    /// The voter's enrolment secret with `rho`.
-    pub fn secret(&self, voter: usize, rho: [u8; 32]) -> HandleSecret {
-        HandleSecret {
-            sk_v: self.secrets[voter],
-            rho,
-        }
+        voter_id(self.voters[voter].public_key().as_bytes())
     }
 
     /// `dk` of warden `index` (1-based).
@@ -175,28 +157,24 @@ impl Fixture {
     }
 
     /// Packs `votes` (no ballot-rule check, so negative tests can build bad ballots) and builds
-    /// the package of a fresh handle with its witness.
+    /// the package with its witness.
     pub fn ballot(
         &self,
         voter: usize,
         votes: &[u64],
         weight: u64,
         rng: &mut StdRng,
-    ) -> (Vec<u8>, Package, VoterWitness) {
+    ) -> (Vec<u8>, Package, PackageWitness) {
         let lanes = self
             .policy
             .packing()
             .pack(&self.policy.mode, votes, weight)
             .expect("pack");
-        let mut rho = [0u8; 32];
-        rand::Rng::fill_bytes(rng, &mut rho);
-        let eid = self.policy.wardens.election_id;
-        let t = handle(&eid, &self.voter_id(voter), &rho);
-        let (bytes, package) =
-            build_package_with_witness(&self.keys, &t, &lanes, rng).expect("package");
+        let (bytes, witness) =
+            build_package_with_witness(&self.keys, &self.voter_id(voter), &lanes, rng)
+                .expect("package");
         let pkg = parse_package(&self.policy.wardens, &bytes).expect("parse");
-        let handle = self.secret(voter, rho);
-        (bytes, pkg, VoterWitness { package, handle })
+        (bytes, pkg, witness)
     }
 }
 
@@ -208,8 +186,8 @@ mod tests {
     use super::*;
     use crate::mode::check_ballot;
     use crate::public::{
-        PV_CTX, PV_E, PV_EID, PV_HANDLE, PV_NONCE, PV_PKG_DIGEST, num_public_values, package_bytes,
-        public_values, pv_h, words_le,
+        PV_CTX, PV_E, PV_EID, PV_NONCE, PV_PKG_DIGEST, PV_VOTER_ID, num_public_values,
+        package_bytes, public_values, pv_h, words_le,
     };
     use crate::witness::{decode_witness, encode_witness};
 
@@ -261,7 +239,7 @@ mod tests {
                 .map(|i| (i, shares[usize::from(i) - 1][l]))
                 .collect();
             assert_eq!(reconstruct(&points).unwrap().value(), *lane);
-            assert_eq!(witness.package.coeffs[l][0].value(), *lane);
+            assert_eq!(witness.coeffs[l][0].value(), *lane);
         }
         let back = f
             .policy
@@ -270,9 +248,8 @@ mod tests {
             .unwrap();
         assert_eq!(back, votes);
         let round = decode_witness(&encode_witness(&witness)).unwrap();
-        assert_eq!(round.package.nonce, witness.package.nonce);
-        assert_eq!(round.package.keys.len(), 5);
-        assert_eq!(round.handle.rho, witness.handle.rho);
+        assert_eq!(round.nonce, witness.nonce);
+        assert_eq!(round.keys.len(), 5);
     }
 
     #[test]
@@ -290,12 +267,12 @@ mod tests {
     fn public_values_layout() {
         let f = fx();
         let mut rng = StdRng::seed_from_u64(10);
-        let (bytes, pkg, witness) = f.ballot(1, &[1, 2, 3, 4], 2, &mut rng);
+        let (bytes, pkg, _) = f.ballot(1, &[1, 2, 3, 4], 2, &mut rng);
         let pv = public_values(&f.policy, &pkg).unwrap();
         assert_eq!(pv.len(), num_public_values(5, 2));
         assert_eq!(pv.len(), 8 + 96 + 8 + 8 + 10 + 40);
         assert_eq!(pv_h(5, 2), 130);
-        let ctx = wardens_crypto::ballot_ctx(&pkg.election_id, &pkg.handle, &pkg.nonce);
+        let ctx = wardens_crypto::ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
         assert_eq!(pv[PV_CTX..PV_CTX + 8], words_le(&ctx));
         assert_eq!(PV_CTX + 8, PV_PKG_DIGEST);
         // The digest the hub computes over the builder's bytes.
@@ -303,10 +280,7 @@ mod tests {
         assert_eq!(PV_PKG_DIGEST + 8, PV_E);
         assert_eq!(pv[..8], words_le(&f.policy.digest()));
         assert_eq!(pv[PV_EID], u64::from(pkg.election_id[0]));
-        // The identity field is the handle of voter 1's secret and the witness's rho.
-        let t = witness.handle.handle(&pkg.election_id);
-        assert_eq!((t, witness.handle.voter_id()), (pkg.handle, f.voter_id(1)));
-        assert_eq!(pv[PV_HANDLE + 31], u64::from(t[31]));
+        assert_eq!(pv[PV_VOTER_ID + 31], u64::from(pkg.voter_id[31]));
         assert_eq!(pv[PV_NONCE], u64::from(pkg.nonce[0]));
         assert_eq!(pv[PV_E + 3], pkg.e[3].value());
         assert_eq!(pv[pv_h(5, 2) + 8 * 4..pv_h(5, 2) + 40], words_le(&pkg.h[4]));

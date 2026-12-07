@@ -1,6 +1,6 @@
 //! `warden-verified`: the stock `warden` subcommands with `--policy-dir`, a `StarkValidator`, the
-//! zero prover and the selection, zero, tally and complaint provers and verifiers always injected,
-//! plus `policy` to check a policy file and `policy sign` for the organizer.
+//! tally-poc prover and the complaint prover and verifier always injected, plus `policy` to check
+//! a policy file and `policy sign` for the organizer.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,11 +11,9 @@ use ballot::params::StarkElectionParams;
 use circuit::validator::StarkValidator;
 use clap::{Args, Parser, Subcommand};
 use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
-use selection::wardens::WardensSelectionVerifier;
 use tally_poc::wardens::WardensTallyProver;
 use wardens_node::{WardenConfig, WardenHandle};
 use wardens_protocol::params::{TrustedWardens, parse_warden_list};
-use zero::wardens::{WardensZeroProver, WardensZeroVerifier};
 
 use crate::policy::{PolicyDir, read_organizer_key, read_policy, write_policy};
 
@@ -23,8 +21,7 @@ use crate::policy::{PolicyDir, read_organizer_key, read_policy, write_policy};
 #[command(
     name = "warden-verified",
     version,
-    about = "Warden node for verified elections (ballot STARK, selection, zero, tally and \
-             complaint proofs)"
+    about = "Warden node for verified elections (ballot STARK, tally and complaint proofs)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -96,8 +93,8 @@ pub struct RunArgs {
     pub progress_interval_secs: Option<u64>,
 }
 
-/// The warden config of `args` with `validator`, the zero, tally and complaint provers and the
-/// selection, zero and complaint verifiers.
+/// The warden config of `args` with `validator`, the tally prover and the complaint prover and
+/// verifier.
 pub fn warden_config(
     args: &RunArgs,
     validator: Arc<StarkValidator>,
@@ -125,9 +122,6 @@ pub fn warden_config(
     cfg.tally_prover = Some(Arc::new(WardensTallyProver));
     cfg.complaint_prover = Some(Arc::new(WardensComplaintProver));
     cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
-    cfg.zero_prover = Some(Arc::new(WardensZeroProver));
-    cfg.zero_verifier = Some(Arc::new(WardensZeroVerifier));
-    cfg.selection_verifier = Some(Arc::new(WardensSelectionVerifier));
     Ok(cfg)
 }
 
@@ -180,13 +174,12 @@ pub fn sign_policy_file(key: &Path, input: &Path, out_dir: &Path) -> anyhow::Res
 /// The `policy` report of a signed policy file that passed every loader check.
 pub fn describe_policy(file: &Path) -> anyhow::Result<String> {
     let p = read_policy(file).with_context(|| format!("policy {}", file.display()))?;
-    let (w, r) = (&p.wardens, &p.wardens.revotes);
+    let w = &p.wardens;
     Ok(format!(
         "election       {}\npolicy digest  {}\nsigned by      organizer key blake3 {} (valid)\n\
          verified       {}\nnu / theta / q {} / {} / {}\ncensus size    {}\n\
          start / end    {} / {}\nlanes          {}\ncsp key blake3 {}\nmode           {:?}\n\
-         max weight     {}\ndummies        {} (root {})\nepoch          {} s, {}..={} \
-         dummies, intake {}\nmin selected   {}\n",
+         max weight     {}\n",
         hex::encode(w.election_id),
         hex::encode(p.digest()),
         blake3::hash(&w.organizer_pk).to_hex(),
@@ -201,12 +194,5 @@ pub fn describe_policy(file: &Path) -> anyhow::Result<String> {
         blake3::hash(p.csp_pk.as_bytes()).to_hex(),
         p.mode,
         p.max_weight,
-        r.dummy_count,
-        hex::encode(r.dummy_root),
-        r.epoch_secs,
-        r.dummies_min,
-        r.dummies_max,
-        r.max_epoch_intake,
-        r.min_selected,
     ))
 }

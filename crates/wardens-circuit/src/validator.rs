@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, RwLock};
 
-use ballot::mode::filler_ballot;
 use ballot::packing::Packing;
 use ballot::params::StarkElectionParams;
 use wardens_protocol::ElectionId;
@@ -28,15 +27,11 @@ impl StarkValidator {
     }
 
     /// Validates `policy` and builds its circuit and setup once. Registering the same policy
-    /// again is a no-op; another policy for a registered election is refused, and so is a mode
-    /// without a valid ballot, whose epochs could never get their dummy ballots.
+    /// again is a no-op; another policy for a registered election is refused.
     pub fn register(&self, policy: StarkElectionParams) -> Result<(), CircuitError> {
         let eid = policy.wardens.election_id;
         if let Some(c) = self.get(&eid) {
             return same(&c, &policy);
-        }
-        if filler_ballot(&policy.mode, policy.max_weight, policy.max_weight).is_none() {
-            return Err(CircuitError::NoValidBallot);
         }
         let circuit = Arc::new(ElectionCircuit::new(policy)?);
         let mut map = self.elections.write().unwrap_or_else(|p| p.into_inner());

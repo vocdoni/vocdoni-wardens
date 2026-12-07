@@ -10,7 +10,7 @@ use p3_security::logup::{self, LogUpAir};
 use p3_security::stark::{conjectured_security_report, proven_security_report};
 use p3_security::{GrindingSites, InstanceShape, StarkAirParams};
 
-use crate::config::{Challenge, LOG_BLOWUP, NUM_RANDOM_CODEWORDS, Profile, Val};
+use crate::config::{Challenge, LOG_BLOWUP, NUM_RANDOM_CODEWORDS, Val};
 
 /// The statement's side of the bound.
 pub struct Instance {
@@ -86,73 +86,4 @@ pub fn bounds(
         ldr.map_or("none", |r| r.binding().label),
         logup.map_or(f64::INFINITY, |t| t.bits.bits()),
     )
-}
-
-/// The grinding sites `p3-security` credits for `profile`; the FRI regime carries the rest.
-pub fn sites(profile: &Profile) -> GrindingSites {
-    GrindingSites {
-        batch_combination: profile.batch_pow,
-        lookup_challenge: profile.lookup_pow,
-        out_of_domain: profile.ood_pow,
-    }
-}
-
-/// `bounds` under `profile`.
-pub fn bounds_with(profile: &Profile, i: &Instance) -> (f64, f64, &'static str, &'static str, f64) {
-    bounds(&profile.fri(()).security_regime(), &sites(profile), i)
-}
-
-/// Every conjectured term under `profile`, `(label, bits)`, the LogUp term and the collision cap
-/// included.
-pub fn conjectured_terms(profile: &Profile, i: &Instance) -> Vec<(&'static str, f64)> {
-    let grinding = sites(profile);
-    let logup = logup::security_term(&i.logup, &i.shape, &grinding);
-    let regime = profile.fri(()).security_regime();
-    let conj = conjectured_security_report(&regime, &i.air, &i.shape, logup.as_slice(), &grinding);
-    conj.terms()
-        .iter()
-        .map(|t| (t.label, t.bits.bits()))
-        .collect()
-}
-
-/// The union bound of error terms given in bits: `−log2` of the sum of every `2^−bits_t`.
-pub fn union_bits(bits: impl IntoIterator<Item = f64>) -> f64 {
-    let bits: Vec<f64> = bits.into_iter().collect();
-    let lo = bits.iter().copied().fold(f64::INFINITY, f64::min);
-    if lo.is_infinite() {
-        return f64::INFINITY;
-    }
-    // Scaled by the smallest term, so no 2^-b underflows.
-    lo - bits.iter().map(|b| (lo - b).exp2()).sum::<f64>().log2()
-}
-
-/// `union_bits` of `n` copies of an error of `bits`.
-pub fn times(n: usize, bits: f64) -> f64 {
-    if n == 0 {
-        f64::INFINITY
-    } else {
-        bits - (n as f64).log2()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{BATCH_POW_BITS, fri_parameters};
-
-    #[test]
-    fn union_of_terms() {
-        assert!((union_bits([100.0, 100.0]) - 99.0).abs() < 1e-9);
-        assert!((union_bits([100.0, 200.0]) - 100.0).abs() < 1e-9);
-        assert_eq!(union_bits([]), f64::INFINITY);
-        assert!((times(512, 110.0) - 101.0).abs() < 1e-9);
-        assert_eq!(times(0, 1.0), f64::INFINITY);
-        let p = Profile::BALLOT;
-        assert_eq!(
-            format!("{:?}", p.fri(())),
-            format!("{:?}", fri_parameters(()))
-        );
-        assert_eq!(sites(&p), fri_parameters(()).grinding_sites());
-        assert_eq!(p.batch_pow, BATCH_POW_BITS);
-    }
 }

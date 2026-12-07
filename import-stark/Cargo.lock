@@ -3,16 +3,6 @@
 version = 4
 
 [[package]]
-name = "aead"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
-dependencies = [
- "crypto-common 0.2.2",
- "inout",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -292,34 +282,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cipher",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
- "zeroize",
-]
-
-[[package]]
-name = "chacha20poly1305"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
-dependencies = [
- "aead",
- "chacha20",
- "cipher",
- "poly1305",
- "zeroize",
-]
-
-[[package]]
-name = "cipher"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
-dependencies = [
- "block-buffer 0.12.1",
- "crypto-common 0.2.2",
- "inout",
 ]
 
 [[package]]
@@ -527,7 +491,7 @@ dependencies = [
 [[package]]
 name = "csp"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=4ff70ed8852097faf66cd8047e56b99f99f9178f#4ff70ed8852097faf66cd8047e56b99f99f9178f"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "argon2",
  "rand_core 0.10.1",
@@ -603,10 +567,8 @@ dependencies = [
  "circuit",
  "complaint",
  "csp",
- "node",
  "rand 0.10.4",
  "rusqlite",
- "selection",
  "tally-poc",
  "tokio",
  "wardens-crypto",
@@ -614,7 +576,6 @@ dependencies = [
  "wardens-node",
  "wardens-protocol",
  "wardens-sdk",
- "zero",
 ]
 
 [[package]]
@@ -1018,15 +979,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inout"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
-dependencies = [
- "hybrid-array",
-]
-
-[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1229,7 +1181,6 @@ dependencies = [
  "csp",
  "hex",
  "rand 0.10.4",
- "selection",
  "tally-poc",
  "tokio",
  "tracing",
@@ -1239,7 +1190,6 @@ dependencies = [
  "wardens-node",
  "wardens-protocol",
  "wardens-sdk",
- "zero",
  "zeroize",
 ]
 
@@ -1672,16 +1622,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "poly1305"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
-dependencies = [
- "cpufeatures 0.3.1",
- "universal-hash",
-]
-
-[[package]]
 name = "postcard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1903,30 +1843,6 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
-
-[[package]]
-name = "selection"
-version = "0.1.0"
-dependencies = [
- "ballot",
- "circuit",
- "getrandom 0.4.3",
- "p3-air",
- "p3-batch-stark",
- "p3-field",
- "p3-keccak-air",
- "p3-lookup",
- "p3-matrix",
- "p3-maybe-rayon",
- "postcard",
- "rand 0.10.4",
- "rayon",
- "serde",
- "thiserror",
- "wardens-crypto",
- "wardens-protocol",
- "zeroize",
-]
 
 [[package]]
 name = "serde"
@@ -2477,16 +2393,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
-name = "universal-hash"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
-dependencies = [
- "crypto-common 0.2.2",
- "ctutils",
-]
-
-[[package]]
 name = "url"
 version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2549,10 +2455,9 @@ dependencies = [
 [[package]]
 name = "wardens-crypto"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=4ff70ed8852097faf66cd8047e56b99f99f9178f#4ff70ed8852097faf66cd8047e56b99f99f9178f"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "blake3",
- "chacha20poly1305",
  "ml-dsa",
  "ml-kem",
  "rand 0.10.4",
@@ -2567,7 +2472,7 @@ dependencies = [
 [[package]]
 name = "wardens-hub"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=4ff70ed8852097faf66cd8047e56b99f99f9178f#4ff70ed8852097faf66cd8047e56b99f99f9178f"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "anyhow",
  "axum",
@@ -2583,13 +2488,12 @@ dependencies = [
  "tracing-subscriber",
  "wardens-crypto",
  "wardens-protocol",
- "zeroize",
 ]
 
 [[package]]
 name = "wardens-node"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=4ff70ed8852097faf66cd8047e56b99f99f9178f#4ff70ed8852097faf66cd8047e56b99f99f9178f"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "anyhow",
  "clap",
@@ -2610,7 +2514,7 @@ dependencies = [
 [[package]]
 name = "wardens-protocol"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=4ff70ed8852097faf66cd8047e56b99f99f9178f#4ff70ed8852097faf66cd8047e56b99f99f9178f"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "postcard",
  "rand_core 0.10.1",
@@ -2624,7 +2528,7 @@ dependencies = [
 [[package]]
 name = "wardens-sdk"
 version = "0.1.0"
-source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=4ff70ed8852097faf66cd8047e56b99f99f9178f#4ff70ed8852097faf66cd8047e56b99f99f9178f"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=2b644373fcccbb812cbc7de3875f335af44a42f9#2b644373fcccbb812cbc7de3875f335af44a42f9"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -2633,7 +2537,6 @@ dependencies = [
  "tracing",
  "wardens-crypto",
  "wardens-protocol",
- "zeroize",
 ]
 
 [[package]]
@@ -2793,28 +2696,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
-]
-
-[[package]]
-name = "zero"
-version = "0.1.0"
-dependencies = [
- "ballot",
- "circuit",
- "p3-air",
- "p3-batch-stark",
- "p3-field",
- "p3-lookup",
- "p3-matrix",
- "p3-maybe-rayon",
- "postcard",
- "rand 0.10.4",
- "rand_core 0.10.1",
- "rayon",
- "thiserror",
- "wardens-crypto",
- "wardens-protocol",
- "zeroize",
 ]
 
 [[package]]

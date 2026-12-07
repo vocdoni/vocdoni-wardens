@@ -1,14 +1,13 @@
 //! Proof wire format and size caps: `PROOF_VERSION || postcard(BatchProof)`. Decoding checks the
-//! size cap first and rejects trailing or missing bytes and non-canonical encodings.
+//! size cap first and rejects trailing or missing bytes.
 
 use p3_batch_stark::BatchProof;
 
 use crate::config::Config;
 
-/// `0x05` for the P8 profile, `0x15` for P16 (ballot proof v4, the hidden handle). A proof of
-/// the other profile or of another statement (package v3: `0x04`, `0x14`; v2: `0x03`, `0x13`)
-/// gets `WireError::Version`, not a verify failure.
-pub const PROOF_VERSION: u8 = if cfg!(feature = "fri-p8") { 0x05 } else { 0x15 };
+/// `0x04` for the P8 profile, `0x14` for P16. A proof of the other profile or of another
+/// statement (package v2: `0x03`, `0x13`) gets `WireError::Version`, not a verify failure.
+pub const PROOF_VERSION: u8 = if cfg!(feature = "fri-p8") { 0x04 } else { 0x14 };
 pub const MAX_PROOF_BYTES: usize = 8 << 20;
 
 #[derive(Debug, thiserror::Error)]
@@ -23,8 +22,6 @@ pub enum WireError {
     Postcard(postcard::Error),
     #[error("trailing bytes after the proof")]
     TrailingBytes,
-    #[error("proof bytes are not the proof's own encoding")]
-    NonCanonical,
 }
 
 /// Encodes `p` as `PROOF_VERSION || postcard(p)`.
@@ -51,44 +48,7 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
     if !remainder.is_empty() {
         return Err(WireError::TrailingBytes);
     }
-    let proof: BatchProof<Config> = proof;
-    if postcard::serialize_with_flavor(&proof, Exact::new(body)) != Ok(true) {
-        return Err(WireError::NonCanonical);
-    }
     Ok(proof)
-}
-
-/// A postcard flavor that compares what it is fed with `expected` and finalizes to whether the two
-/// match exactly. postcard decodes overlong varints, so `serialize_with_flavor(&decoded,
-/// Exact::new(bytes)) == Ok(true)` is what makes one value have one accepted byte string.
-pub struct Exact<'a>(&'a [u8]);
-
-impl<'a> Exact<'a> {
-    pub fn new(expected: &'a [u8]) -> Self {
-        Self(expected)
-    }
-}
-
-impl postcard::ser_flavors::Flavor for Exact<'_> {
-    type Output = bool;
-
-    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
-        match self.0.strip_prefix(data) {
-            Some(rest) => {
-                self.0 = rest;
-                Ok(())
-            }
-            None => Err(postcard::Error::SerializeBufferFull),
-        }
-    }
-
-    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
-        self.try_extend(&[data])
-    }
-
-    fn finalize(self) -> postcard::Result<bool> {
-        Ok(self.0.is_empty())
-    }
 }
 
 #[cfg(test)]
@@ -103,21 +63,6 @@ mod tests {
     use crate::config::{ProverConfig, PublicConfig};
     use crate::stark::{prove, setup, verify};
     use crate::toy::{Batch, Table, push_cube_pair};
-
-    #[test]
-    fn exact_flavor_matches_one_encoding() {
-        let enc = |v: &(u64, Vec<u8>), b: &[u8]| postcard::serialize_with_flavor(v, Exact::new(b));
-        let v = (3u64, vec![7u8, 8]);
-        let bytes = postcard::to_allocvec(&v).unwrap();
-        assert_eq!(bytes, [3, 2, 7, 8]);
-        assert_eq!(enc(&v, &bytes), Ok(true));
-        // The overlong varint postcard still decodes to the same value.
-        let long = [0x83, 0x00, 2, 7, 8];
-        assert_eq!(postcard::from_bytes::<(u64, Vec<u8>)>(&long).unwrap(), v);
-        assert_ne!(enc(&v, &long), Ok(true));
-        assert_ne!(enc(&v, &bytes[..3]), Ok(true));
-        assert_eq!(enc(&v, &[3, 2, 7, 8, 0]), Ok(false));
-    }
 
     struct Fixture {
         airs: Vec<Table>,
@@ -219,34 +164,12 @@ mod tests {
         ));
     }
 
-    /// The last `degree_bits` (17 bytes before the end, ahead of the two PoW witnesses) spelled
-    /// as a two-byte varint decodes to the same proof and is refused.
-    #[test]
-    fn overlong_varint_is_rejected() {
-        let f = fixture();
-        let at = f.bytes.len() - 18;
-        assert!(f.bytes[at] < 0x80, "a one-byte varint");
-        let mut long = f.bytes[..at].to_vec();
-        long.extend([f.bytes[at] | 0x80, 0x00]);
-        long.extend_from_slice(&f.bytes[at + 1..]);
-        let last = |b: &[u8]| {
-            postcard::from_bytes::<BatchProof<Config>>(&b[1..])
-                .unwrap()
-                .degree_bits
-                .last()
-                .copied()
-        };
-        assert_eq!(last(&long), last(&f.bytes));
-        assert!(matches!(decode_proof(&long), Err(WireError::NonCanonical)));
-    }
-
     #[test]
     fn wrong_version_is_rejected() {
         let f = fixture();
-        let other = if cfg!(feature = "fri-p8") { 0x15 } else { 0x05 };
-        // 0x02, 0x12: another public-value layout; 0x03, 0x13: the package v2 statement;
-        // 0x04, 0x14: the package v3 statement (public voter_id).
-        for v in [0, 1, 0x02, 0x12, 0x03, 0x13, 0x04, 0x14, other, 0xff] {
+        let other = if cfg!(feature = "fri-p8") { 0x14 } else { 0x04 };
+        // 0x02, 0x12: another public-value layout; 0x03, 0x13: the package v2 statement.
+        for v in [0, 1, 0x02, 0x12, 0x03, 0x13, other, 0xff] {
             let mut bytes = f.bytes.clone();
             bytes[0] = v;
             assert!(matches!(decode_proof(&bytes), Err(WireError::Version(x)) if x == v));

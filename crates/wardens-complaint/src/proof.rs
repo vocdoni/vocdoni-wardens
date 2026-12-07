@@ -4,7 +4,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use circuit::blind::{RING_MAIN, RingValues, ring_hides_with};
+use circuit::blind::{RING_MAIN, RingValues, ring_hides};
 use circuit::config::{Config, ConfigError, LOG_BLOWUP, ProverConfig, PublicConfig};
 use circuit::stark::{self, StarkError};
 use circuit::tables::keccak::{KeccakTable, fill_keccak};
@@ -247,14 +247,9 @@ impl Statement {
             fill_ring(&self.tables, traces, &rho);
             let cfg = ProverConfig::hedged_with_batch_pow::<COMPLAINT_BATCH_POW_BITS>(mix)?;
             let proof = stark::prove(&cfg, pd, &self.tables, traces, &self.pvs)?;
-            // Replayed under the complaint profile, whose grinding the transcript follows.
-            if ring_hides_with(
-                &public_config(),
-                &self.tables,
-                &self.pvs,
-                &proof,
-                &pd.common,
-            ) {
+            // The transcript up to the LogUp challenges does not depend on FRI parameters, so
+            // `ring_hides` replays it correctly under the complaint profile.
+            if ring_hides(&self.tables, &self.pvs, &proof, &pd.common) {
                 return Ok(proof);
             }
         }
@@ -274,7 +269,7 @@ impl Statement {
             proof,
             &self.pvs,
         )?;
-        if !ring_hides_with(&public_config(), &self.tables, &self.pvs, proof, common) {
+        if !ring_hides(&self.tables, &self.pvs, proof, common) {
             return Err(ComplaintError::BaseFieldChallenge);
         }
         Ok(())
@@ -371,8 +366,7 @@ pub fn encode_proof(p: &BatchProof<Config>) -> Result<Vec<u8>, ComplaintError> {
     Ok(out)
 }
 
-/// Strict decoding: size cap first, then the version, no trailing bytes, the proof's own
-/// encoding.
+/// Strict decoding: size cap first, then the version, no trailing bytes.
 pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, ComplaintError> {
     if bytes.len() > MAX_COMPLAINT_PROOF_BYTES {
         return Err(ComplaintError::Wire("over the size cap"));
@@ -383,11 +377,6 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, ComplaintError> 
                 postcard::take_from_bytes(body).map_err(ComplaintError::Postcard)?;
             if !rest.is_empty() {
                 return Err(ComplaintError::Wire("trailing bytes"));
-            }
-            let proof: BatchProof<Config> = proof;
-            if postcard::serialize_with_flavor(&proof, circuit::wire::Exact::new(body)) != Ok(true)
-            {
-                return Err(ComplaintError::Wire("non-canonical encoding"));
             }
             Ok(proof)
         }

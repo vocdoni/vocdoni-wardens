@@ -150,12 +150,12 @@ pub fn with_ring_disabled<R>(f: impl FnOnce() -> R) -> R {
 /// The LogUp challenges of every instance, `[prefix(bus), beta]` per lookup, replayed from the
 /// public data of an accepted proof exactly as `verify_batch` draws them.
 pub(crate) fn lookup_challenges<A: BaseAir<Val>>(
-    public: &PublicConfig,
     airs: &[A],
     pvs: &[Vec<Val>],
     proof: &BatchProof<Config>,
     common: &CommonData<Config>,
 ) -> Option<Vec<Vec<Challenge>>> {
+    let public = PublicConfig::new();
     let cfg = public.inner();
     let preprocessed_widths = (0..airs.len())
         .map(|k| {
@@ -197,18 +197,7 @@ pub fn ring_hides<A: BaseAir<Val>>(
     proof: &BatchProof<Config>,
     common: &CommonData<Config>,
 ) -> bool {
-    ring_hides_with(&PublicConfig::new(), airs, pvs, proof, common)
-}
-
-/// `ring_hides` for a proof under `cfg`'s profile, whose lookup grinding the replay follows.
-pub fn ring_hides_with<A: BaseAir<Val>>(
-    cfg: &PublicConfig,
-    airs: &[A],
-    pvs: &[Vec<Val>],
-    proof: &BatchProof<Config>,
-    common: &CommonData<Config>,
-) -> bool {
-    let challenges = lookup_challenges(cfg, airs, pvs, proof, common);
+    let challenges = lookup_challenges(airs, pvs, proof, common);
     let beta = challenges
         .as_ref()
         .and_then(|c| c.iter().find_map(|i| i.get(1)));
@@ -259,26 +248,9 @@ pub fn unmasked_terminal<A>(
 where
     A: BaseAir<Val>,
 {
-    unmasked_terminal_with(&PublicConfig::new(), airs, i, traces, pvs, proof, common)
-}
-
-/// `unmasked_terminal` for a proof under `cfg`'s profile.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn unmasked_terminal_with<A>(
-    cfg: &PublicConfig,
-    airs: &[A],
-    i: usize,
-    traces: &[RowMajorMatrix<Val>],
-    pvs: &[Vec<Val>],
-    proof: &BatchProof<Config>,
-    common: &CommonData<Config>,
-) -> Option<Challenge>
-where
-    A: BaseAir<Val>,
-{
     use p3_lookup::{Kind, LookupProtocol};
 
-    let challenges = lookup_challenges(cfg, airs, pvs, proof, common)?;
+    let challenges = lookup_challenges(airs, pvs, proof, common)?;
     let blind = Kind::Global(BLIND_BUS.into());
     let mut lookups = Vec::new();
     let mut pairs = Vec::new();
@@ -307,8 +279,7 @@ mod tests {
 
     use super::*;
     use crate::config::{
-        Challenge, Challenger, Config, Pcs, Profile, ProverConfig, PublicConfig,
-        config_with_codewords,
+        Challenge, Challenger, Config, Pcs, ProverConfig, PublicConfig, config_with_codewords,
     };
     use crate::stark::{StarkError, prove, setup, verify};
     use crate::toy::{Batch, Producer, Sink, Table, hash_batch};
@@ -347,30 +318,6 @@ mod tests {
 
     fn terminals(p: &BatchProof<Config>) -> Vec<Option<Challenge>> {
         p.lookup_terminals.iter().map(|t| t.map(|t| t.0)).collect()
-    }
-
-    /// A profile with lookup and OOD grinding proves, replays its ring and verifies under its own
-    /// public config; the ballot's refuses the proof, so the grinds are enforced.
-    #[test]
-    fn profile_grinds_are_enforced() {
-        let profile = Profile {
-            lookup_pow: 6,
-            ood_pow: 5,
-            ..Profile::BALLOT
-        }
-        .checked();
-        let (own, ballot) = (PublicConfig::with(&profile), PublicConfig::new());
-        let batch = ringed(&RingValues::from_os(hash_batch().airs.len()).unwrap());
-        let heights = batch.heights();
-        let pvs = vec![vec![]; batch.airs.len()];
-        let pd = setup(&own, &batch.airs, &heights).unwrap();
-        let cfg = ProverConfig::from_os_with(&profile).unwrap();
-        let proof = prove(&cfg, &pd, &batch.airs, &batch.traces, &pvs).unwrap();
-        let check = |c: &PublicConfig| verify(c, &pd.common, &batch.airs, &heights, &proof, &pvs);
-        check(&own).unwrap();
-        assert!(ring_hides_with(&own, &batch.airs, &pvs, &proof, &pd.common));
-        assert!(matches!(check(&ballot), Err(StarkError::Verify(_))));
-        assert!(!ring_hides(&batch.airs, &pvs, &proof, &pd.common));
     }
 
     #[test]

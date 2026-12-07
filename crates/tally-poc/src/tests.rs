@@ -1,7 +1,6 @@
 //! Honest proofs, the protocol API, ZK, and a negative test per cheat; each `kill_*` test turns
 //! off the group that rejects a cheat and shows the cheat then verifies. Run in release: debug
 //! builds check constraints in the prover and panic first.
-#![allow(deprecated)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

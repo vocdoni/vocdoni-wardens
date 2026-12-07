@@ -1,13 +1,9 @@
-//! Soundness bits of a chunk under relation v1's profile (`TALLY_PROFILE`) or v2's
-//! (`TALLY_V2_PROFILE`), from the ballot circuit's shared `circuit::security`, and the bound of a
-//! whole v2 tally.
+//! Soundness bits of a chunk under the tally profile (the build's FRI profile with
+//! `TALLY_BATCH_POW_BITS`), from the ballot circuit's shared `circuit::security`.
 
-use circuit::config::Profile;
-use circuit::security::{conjectured_terms, times, union_bits};
+use circuit::config::fri_parameters_with;
 
 use crate::chunk::{Statement, TALLY_BATCH_POW_BITS};
-use crate::native::ChunkEnd;
-use crate::table::TallyTable;
 
 /// Conjectured and proven list-decoding bits and their binding terms.
 #[derive(Clone, Copy, Debug)]
@@ -34,98 +30,16 @@ pub fn bits(st: &Statement) -> Bits {
 
 /// `bits` with another batch PoW.
 pub fn bits_with(st: &Statement, batch_pow_bits: usize) -> Bits {
-    bits_of(&st.tables, &st.heights, batch_pow_bits)
-}
-
-/// The bits of any chunk's tables, relation v1 or v2, with batch PoW `batch_pow_bits`.
-pub fn bits_of(tables: &[TallyTable], heights: &[usize], batch_pow_bits: usize) -> Bits {
-    profile_bits(tables, heights, &Profile::with_batch_pow(batch_pow_bits))
-}
-
-/// The bits of any chunk's tables under `profile`.
-pub fn profile_bits(tables: &[TallyTable], heights: &[usize], profile: &Profile) -> Bits {
-    let i = circuit::security::instance(tables, heights);
+    let fri = fri_parameters_with((), batch_pow_bits);
+    let i = circuit::security::instance(&st.tables, &st.heights);
     let (conjectured, proven, conjectured_binding, proven_binding, _) =
-        circuit::security::bounds_with(profile, &i);
+        circuit::security::bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
     Bits {
         conjectured,
         proven,
         conjectured_binding,
         proven_binding,
     }
-}
-
-/// A chunk's error in bits under `profile`: the union of its conjectured terms.
-pub fn chunk_bits(tables: &[TallyTable], heights: &[usize], profile: &Profile) -> f64 {
-    let i = circuit::security::instance(tables, heights);
-    union_bits(conjectured_terms(profile, &i).into_iter().map(|t| t.1))
-}
-
-/// Collision resistance of the SHAKE256 boundary commitments `C_k` and of the context `T`.
-pub const BINDING_BITS: f64 = 128.0;
-
-/// The bits of a v2 tally of `chunks` chunks with `lanes` lanes (README §Soundness): every chunk
-/// charged as the weakest full chunk shape, all terms summed, plus `BINDING_BITS`.
-pub fn composed_security_bits(lanes: usize, chunks: usize) -> f64 {
-    let weakest = v2_full_chunks(lanes)
-        .iter()
-        .map(|(_, st)| st.chunk_bits())
-        .fold(f64::INFINITY, f64::min);
-    union_bits([times(chunks, weakest), BINDING_BITS])
-}
-
-/// The full v2 chunk shapes: a middle chunk of consecutive entries, the sparsest one (an entry a
-/// block), the first chunk, and a zero chunk filling the budget.
-pub fn v2_full_chunks(lanes: usize) -> Vec<(&'static str, crate::v2::chunk::Statement)> {
-    use crate::native::BallotPublic;
-    use crate::v2::chunk::{CHUNK_BUDGET, FULL_CHUNK_ENTRIES, Statement};
-    use crate::v2::native::{ChunkPublic, Item};
-
-    let b = BallotPublic {
-        ctx: [1; 32],
-        e: vec![5; lanes],
-        h: [2; 32],
-    };
-    let log = |positions: Vec<u32>| -> Vec<Item> {
-        (positions.into_iter())
-            .map(|pos| Item::Log {
-                pos,
-                ballot: b.clone(),
-                flag: 7,
-            })
-            .collect()
-    };
-    let chunk = |k: u32, items: Vec<Item>, end: ChunkEnd| ChunkPublic {
-        warden: 1,
-        lanes,
-        t: [3; 32],
-        hf: [4; 32],
-        k,
-        chunks: 3,
-        items,
-        c_in: (k > 0).then_some([5; 32]),
-        end,
-    };
-    let dense: Vec<u32> = (0..FULL_CHUNK_ENTRIES as u32).collect();
-    let sparse: Vec<u32> = (0..(CHUNK_BUDGET / 2) as u32).map(|k| 8 * k).collect();
-    let zeros = vec![Item::Zero(b.clone()); CHUNK_BUDGET];
-    let shapes = [
-        (
-            "dense",
-            chunk(1, log(dense.clone()), ChunkEnd::Commit([6; 32])),
-        ),
-        ("sparse", chunk(1, log(sparse), ChunkEnd::Commit([6; 32]))),
-        ("first", chunk(0, log(dense), ChunkEnd::Commit([6; 32]))),
-        ("zero", chunk(2, zeros, ChunkEnd::Reveal(vec![0; lanes]))),
-    ];
-    (shapes.into_iter())
-        .map(|(what, c)| {
-            (
-                what,
-                Statement::new(&c, CHUNK_BUDGET).expect("a full chunk"),
-            )
-        })
-        .collect()
 }
 
 #[cfg(test)]
