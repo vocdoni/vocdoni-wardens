@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 default = []
 # Test-only hooks (crash points, seed capture, tampering). Never enabled in default builds.
-test-hooks = ["wardens-protocol/test-complaints"]
+test-hooks = []
 
 [dependencies]
 wardens-protocol.workspace = true
@@ -22,7 +22,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-zeroize.workspace = true
 rand.workspace = true
 anyhow.workspace = true
 clap.workspace = true

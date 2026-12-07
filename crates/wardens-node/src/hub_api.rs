@@ -4,14 +4,12 @@ use std::time::Duration;
 
 use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
-use wardens_protocol::selection::{MAX_SELECTION_RESPONSE_BYTES, SelectionOutput};
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
-    ApiError, BatchResponse, CensusResponse, ComplaintResponse, ElectionInfo, ErrorCode,
-    ExclusionsResponse, FreezeResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse,
-    ReadyResponse, ReadyStatus, SelectionResponse, ZeroPackageResponse, decode, routes,
+    ApiError, BatchResponse, ComplaintResponse, ElectionInfo, ErrorCode, ExclusionsResponse,
+    FreezeResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse, ReadyResponse, ReadyStatus,
+    decode, routes,
 };
-use wardens_protocol::zero::ZeroPackage;
 
 use crate::error::NodeError;
 
@@ -60,22 +58,6 @@ pub trait HubApi: Send + Sync {
         index: u8,
         digest: &Digest,
     ) -> impl Future<Output = Result<Vec<u8>, NodeError>> + Send;
-    /// The census and (verified elections) the dummy voter ids.
-    fn census(
-        &self,
-        id: &ElectionId,
-    ) -> impl Future<Output = Result<CensusResponse, NodeError>> + Send;
-    /// Verified elections: one dealer's zero package.
-    fn zero_package(
-        &self,
-        id: &ElectionId,
-        dealer: u8,
-    ) -> impl Future<Output = Result<ZeroPackage, NodeError>> + Send;
-    /// Verified elections: the published selection, once the hub stored it.
-    fn selection(
-        &self,
-        id: &ElectionId,
-    ) -> impl Future<Output = Result<SelectionOutput, NodeError>> + Send;
 }
 
 /// Largest accepted `GET /log` response. The log carries every custody certificate (about
@@ -200,24 +182,5 @@ impl HubApi for HttpHubApi {
             return Err(NodeError::Verify("hub served another complaint".into()));
         }
         Ok(r.proof)
-    }
-
-    async fn census(&self, id: &ElectionId) -> Result<CensusResponse, NodeError> {
-        Ok(decode(&self.get(&routes::census(id)).await?)?)
-    }
-
-    async fn zero_package(&self, id: &ElectionId, dealer: u8) -> Result<ZeroPackage, NodeError> {
-        let r: ZeroPackageResponse = decode(&self.get(&routes::zero_package(id, dealer)).await?)?;
-        if (r.package.election_id, r.package.dealer) != (*id, dealer) {
-            return Err(NodeError::Verify("hub served another zero package".into()));
-        }
-        Ok(r.package)
-    }
-
-    async fn selection(&self, id: &ElectionId) -> Result<SelectionOutput, NodeError> {
-        let body = self
-            .get_limited(&routes::selection(id), MAX_SELECTION_RESPONSE_BYTES)
-            .await?;
-        Ok(decode::<SelectionResponse>(&body)?.output)
     }
 }

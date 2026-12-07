@@ -28,22 +28,13 @@ pub fn timeouts(ack: Duration) -> HubTimeouts {
         reconnect_grace: sc(Duration::from_secs(2)),
         progress_stall: sc(Duration::from_secs(60)),
         max_tally_deadline: sc(Duration::from_secs(24 * 3600)),
-        selection_deadline: Duration::from_secs(600),
     }
 }
 
 /// Hub and wardens all check the test ballot proofs; wardens prove their sums and the hub
 /// checks those proofs.
-/// At least four wardens: a verified election needs nu >= 3 theta - 2 (theta = 2: nu >= 4).
-/// Each submission ends its epoch at once and the clock's epochs are an hour long, so batches
-/// follow submissions one to one, each with one dummy ballot ([`clocked`] undoes that).
 pub fn verified_cluster(n: usize, ack: Duration) -> ClusterConfig {
-    let n = n.max(4);
     ClusterConfig {
-        hub_hooks: wardens_hub::hooks::HubHooks {
-            epoch_per_submission: true,
-            ..Default::default()
-        },
         hub_validator: digest_validator(),
         node_validator: digest_validator(),
         hub_tally_verifier: witness_verifier(),
@@ -53,60 +44,11 @@ pub fn verified_cluster(n: usize, ack: Duration) -> ClusterConfig {
     }
 }
 
-/// `committee` grows by the next wardens up to nu = 3 theta - 2 when it is smaller.
 pub async fn verified_election(c: &Cluster, committee: &[usize], theta: u8, q: u8) -> Election {
-    verified_election_epochs(c, committee, theta, q, 3600).await
-}
-
-/// One-second epochs on the clock, without the one-epoch-per-submission hook: held packages
-/// are re-admitted without new submissions.
-pub fn clocked(mut cfg: ClusterConfig) -> ClusterConfig {
-    cfg.hub_hooks.epoch_per_submission = false;
-    cfg
-}
-
-pub async fn verified_election_epochs(
-    c: &Cluster,
-    committee: &[usize],
-    theta: u8,
-    q: u8,
-    epoch_secs: u32,
-) -> Election {
-    let mut committee = committee.to_vec();
-    while committee.len() + 2 < 3 * usize::from(theta) {
-        committee.push((1..).find(|i| !committee.contains(i)).unwrap_or(1));
-    }
-    let mut spec = c.spec(&committee, theta, q, 1, 1, 600);
+    let mut spec = c.spec(committee, theta, q, 1, 1, 600);
     spec.verified = true;
-    spec.revotes = revote_spec();
-    spec.revotes.epoch_secs = epoch_secs;
-    // The most intake the 2^16 entry budget allows for this window and the hub's close wait
-    // (H1, L7: close epochs past the margin add their dummies).
-    let margin = wardens_protocol::params::CLOSE_MARGIN_EPOCHS;
-    let epochs = 600u64.div_ceil(u64::from(epoch_secs)) + margin;
-    let close = timeouts(Duration::ZERO)
-        .tally_deadline
-        .as_secs()
-        .div_ceil(u64::from(epoch_secs))
-        + 1;
-    let extra = close.saturating_sub(margin) * u64::from(spec.revotes.dummies_max);
-    let room = (u64::from(wardens_protocol::params::MAX_SELECTION_ENTRIES) - extra) / epochs;
-    spec.revotes.max_epoch_intake = (room - u64::from(spec.revotes.dummies_max)).min(1000) as u32;
     let voters: Vec<u32> = (0..20).collect();
     c.create(spec, &voters).await
-}
-
-/// Hour-long epochs (the hook ends them per submission) with one or two dummy ballots each, two
-/// dummy voters (hidden revotes).
-pub fn revote_spec() -> wardens_sdk::RevoteSpec {
-    wardens_sdk::RevoteSpec {
-        epoch_secs: 3600,
-        dummies_min: 1,
-        dummies_max: 2,
-        max_epoch_intake: 1000,
-        min_selected: 1,
-        dummies: (0..2).map(dummy_material).collect(),
-    }
 }
 
 fn insufficient_custody(r: Result<impl std::fmt::Debug, SdkError>) {
@@ -177,26 +119,14 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
         .await
         .expect("submit verified batches");
     assert_eq!(certs.len(), 1, "12 small ballots fit one verified batch");
-    // Every warden checked every proof and acked.
-    let batch = &certs[0].batches[0];
-    assert_eq!(batch.certificate.acks.len(), 4);
-    let served = c
-        .client()
-        .batch(&e.id, batch.certificate.batch_no)
-        .await
-        .unwrap();
-    for b in &ballots {
-        let at = served
-            .packages
-            .iter()
-            .position(|p| *p == b.package)
-            .unwrap();
-        assert_eq!(
-            served.proofs[at],
-            b.validity_proof.clone().unwrap(),
-            "the hub serves each package's proof"
-        );
-    }
+    // q = nu: every warden checked every proof and acked.
+    assert_eq!(certs[0].certificate.acks.len(), 3);
+    let served = c.client().batch(&e.id, 0).await.unwrap();
+    let want: Vec<Vec<u8>> = ballots
+        .iter()
+        .map(|b| b.validity_proof.clone().unwrap())
+        .collect();
+    assert_eq!(served.proofs, want, "the hub serves each package's proof");
 
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
@@ -242,7 +172,7 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
     // Without the bad envelope the same ballots commit, as batch 0: the log did not move.
     ballots.remove(2);
     let r = submit_retrying(&c, &e, ballots).await.unwrap();
-    assert_eq!(r.batches[0].certificate.batch_no, 0);
+    assert_eq!(r.certificate.batch_no, 0);
     c.shutdown().await;
 }
 
@@ -282,7 +212,7 @@ async fn verified_altered_e_is_refused_by_the_wardens() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_catch_up_refuses_a_tampered_proof() {
     let mut c = Cluster::start("v-catch-up", verified_cluster(3, Duration::from_secs(20))).await;
-    let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
+    let e = verified_election(&c, &[1, 2, 3], 2, 2).await;
     c.kill_warden(3).await;
     c.wait_until_disconnected(&[3]).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
@@ -332,12 +262,7 @@ async fn verified_catch_up_refuses_a_tampered_proof() {
     wait_until(
         "warden 3 caught up",
         sc(Duration::from_secs(30)),
-        // Every logged package: the four ballots and the epoch's dummies.
-        || async {
-            let log = c.client().log(&e.id).await.ok()?;
-            let logged: u32 = log.entries.iter().map(|x| x.k).sum();
-            (stored_packages(&c, 3) == i64::from(logged)).then_some(())
-        },
+        || async { (stored_packages(&c, 3) == 4).then_some(()) },
     )
     .await;
     c.shutdown().await;
@@ -356,7 +281,7 @@ async fn verified_one_valid_complaint_excludes() {
         })
         .collect();
     let c = Cluster::start("v-complaint", cfg).await;
-    let e = verified_election(&c, &[1, 2, 3, 4, 5], 2, 4).await;
+    let e = verified_election(&c, &[1, 2, 3, 4, 5], 3, 4).await;
     let honest: Vec<Vote> = (0..10).map(|n| (n, vec![1])).collect();
     let mut ballots = build_ballots(&e.keys, &honest).await;
     let two = build_corrupt_ballot(&e.keys, 10, vec![1], vec![1, 2]).await;
@@ -394,9 +319,9 @@ async fn verified_warden_without_validator_refuses() {
         },
     )
     .await;
-    let e = verified_election(&c, &[1, 2, 3, 4], 2, 4).await;
+    let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
     let ballots = with_proofs(build_ballots(&e.keys, &[(0, vec![1])]).await);
-    // q = nu = 4 and warden 3 cannot check proofs: no quorum.
+    // q = nu = 3 and warden 3 cannot check proofs: no quorum.
     insufficient_custody(c.try_submit(&e, ballots).await);
     assert_eq!(stored_packages(&c, 3), 0);
     // An election without the flag needs no warden validator: warden 3 acks it. (The proof is
@@ -404,7 +329,7 @@ async fn verified_warden_without_validator_refuses() {
     let plain = c.create(c.spec(&[1, 2, 3], 2, 3, 1, 1, 600), &[0]).await;
     let ballots = with_proofs(build_ballots(&plain.keys, &[(0, vec![1])]).await);
     let r = submit_retrying(&c, &plain, ballots).await.unwrap();
-    assert_eq!(r.batches[0].certificate.acks.len(), 3);
+    assert_eq!(r.certificate.acks.len(), 3);
     c.shutdown().await;
 }
 
@@ -412,13 +337,12 @@ async fn verified_warden_without_validator_refuses() {
 async fn verified_election_needs_a_hub_validator() {
     let c = Cluster::start(
         "v-hub-no-validator",
-        ClusterConfig::new(4, timeouts(Duration::from_secs(20))),
+        ClusterConfig::new(3, timeouts(Duration::from_secs(20))),
     )
     .await;
-    let mut spec = c.spec(&[1, 2, 3, 4], 2, 2, 1, 1, 600);
+    let mut spec = c.spec(&[1, 2, 3], 2, 2, 1, 1, 600);
     spec.verified = true;
-    spec.revotes = revote_spec();
-    let census = vec![enrolled_vid(0)];
+    let census = vec![voter_vid(0)];
     match c
         .organizer()
         .create_election(spec, census, &c.trusted())

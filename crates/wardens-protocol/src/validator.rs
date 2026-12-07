@@ -46,9 +46,10 @@ impl BallotValidator for NoProofValidator {
 /// Most threads [`check_verified_batch`] verifies ballot proofs on (fewer on a smaller machine).
 pub const MAX_PROOF_THREADS: usize = 8;
 
-/// Warden check of a verified batch before it is acked or stored: a validator, one proof per
-/// package, packages that parse with a unique `(handle, nonce)` and valid proofs (checked in
-/// parallel, the error of the lowest failing position reported).
+/// Warden check of a verified election's batch before it is acked or stored: a validator is
+/// injected, there is one proof per package, every package parses for this election with a
+/// `(voter_id, nonce)` unique in the batch, and every proof verifies. The proofs are checked in
+/// parallel; the error reported is the one of the lowest failing position.
 pub fn check_verified_batch(
     params: &ElectionParams,
     validator: Option<&dyn BallotValidator>,
@@ -83,16 +84,16 @@ pub fn check_verified_batch_on(
     let mut parsed = Vec::with_capacity(packages.len());
     for (pos, (bytes, proof)) in packages.iter().zip(proofs).enumerate() {
         let pkg = parse_package(params, bytes).map_err(|e| bad(pos, &e))?;
-        if !seen.insert((pkg.handle, pkg.nonce)) {
-            return Err(bad(pos, &"(handle, nonce) repeats in the batch"));
+        if !seen.insert((pkg.voter_id, pkg.nonce)) {
+            return Err(bad(pos, &"(voter_id, nonce) repeats in the batch"));
         }
         if proof.len() > MAX_PROOF_BYTES {
             return Err(bad(pos, &"proof over MAX_PROOF_BYTES"));
         }
-        parsed.push((pos, pkg, proof.as_slice()));
+        parsed.push((pkg, proof.as_slice()));
     }
-    first_failure(&parsed, threads, |(_, pkg, proof)| {
+    first_failure(&parsed, threads, |(pkg, proof)| {
         validator.check(params, pkg, Some(proof))
     })
-    .map_err(|(i, e)| bad(parsed.get(i).map_or(i, |p| p.0), &e))
+    .map_err(|(pos, e)| bad(pos, &e))
 }

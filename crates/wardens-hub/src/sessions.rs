@@ -151,10 +151,8 @@ fn push_election(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::BatchCommitted { election_id, .. }
         | HubToWarden::Finished { election_id }
         | HubToWarden::ElectionFailed { election_id, .. }
-        | HubToWarden::QuarantineResolved { election_id, .. }
-        | HubToWarden::FlagKey { election_id, .. } => Some(*election_id),
+        | HubToWarden::QuarantineResolved { election_id, .. } => Some(*election_id),
         HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
-        HubToWarden::ZeroDeal { key_set } => Some(key_set.params.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
         HubToWarden::FreezeCertificate { certificate } => Some(certificate.freeze.election_id),
@@ -656,8 +654,6 @@ fn on_frame(
         | WardenToHub::CustodyNack(_) => return,
         WardenToHub::SessionAuth { .. }
         | WardenToHub::ElectionKey(_)
-        | WardenToHub::FlagKeyAck(_)
-        | WardenToHub::ZeroPackage(_)
         | WardenToHub::CustodyAck(_) => {
             pending.spawn(async move {
                 (
@@ -745,10 +741,7 @@ async fn check_complaint(
                 .map(|k| k.ek);
             let bytes = match crate::store::package_by_digest(c, &eid, &digest)? {
                 Some(b) => Some(b),
-                None => match crate::store::held_package(c, &eid, &digest)? {
-                    Some(b) => Some(b),
-                    None => crate::store::zero_package_bytes(c, &eid, &digest)?,
-                },
+                None => crate::store::held_package(c, &eid, &digest)?,
             };
             let gone = bytes.is_none() && crate::store::in_quarantine(c, &eid, &digest)?;
             Ok(Some((ek, bytes, gone)))
@@ -855,18 +848,6 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
         }
         WardenToHub::CustodyAck(ack) => {
             route(&ack.election_id.clone(), ElectionCmd::Ack { from, ack });
-        }
-        WardenToHub::ZeroPackage(zero) => {
-            route(
-                &zero.election_id.clone(),
-                ElectionCmd::ZeroPackage { from, zero },
-            );
-        }
-        WardenToHub::FlagKeyAck(ack) => {
-            route(
-                &ack.election_id.clone(),
-                ElectionCmd::FlagKeyAck { from, ack },
-            );
         }
         WardenToHub::ExclusionReport(report) => {
             let (reply, _) = oneshot::channel();

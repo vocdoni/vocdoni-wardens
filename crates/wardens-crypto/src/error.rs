@@ -21,8 +21,6 @@ pub enum CryptoError {
     BadSignature,
     #[error("signing failed")]
     SigningFailed,
-    #[error("sealed data does not open under this key")]
-    Sealed,
     #[error("threshold must satisfy 1 <= theta <= nu")]
     InvalidThreshold,
     #[error("interpolation needs at least one point")]

@@ -65,16 +65,7 @@ fn node_with(h: &Harness, prover: Option<Arc<dyn ComplaintProver>>) -> Node<Fake
     Node::open(&h.dir, warden_sk(0), h.hub.clone(), trusted_all(), t)
         .unwrap()
         .with_validator(Some(Arc::new(AnyProof)))
-        .with_tally_prover(Some(Arc::new(
-            wardens_protocol::testing::WitnessTallyProver,
-        )))
-        .with_revotes(
-            Some(Arc::new(wardens_protocol::testing::WitnessZeroProver)),
-            Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier)),
-            Some(Arc::new(
-                wardens_protocol::testing::WitnessSelectionVerifier,
-            )),
-        )
+        .with_tally_prover(Some(Arc::new(TestProver)))
         .with_complaints(prover, Some(complaint_verifier(&h.dir, &h.e)))
         .with_complaint_threads(2)
 }
@@ -146,7 +137,7 @@ async fn a_prover_error_is_retried_with_backoff_and_blocks_no_other_package() {
 }
 
 #[tokio::test]
-async fn proofs_survive_a_restart_and_every_logged_package_is_proved() {
+async fn proofs_survive_a_restart_and_superseded_packages_are_skipped() {
     let mut h = ready_harness("complaint_restart").await;
     let (a, b, c) = (
         h.bad_ballot(0, &[1], 1),
@@ -163,29 +154,28 @@ async fn proofs_survive_a_restart_and_every_logged_package_is_proved() {
     wait("A proved", || row(&h, &da).0 == "proved").await;
     let proof_a = h.node_proof(&da).unwrap();
 
-    // Restart without a prover; voter 2 votes again. C is still proved: a warden cannot tell
-    // which logged packages a later one supersedes (hidden revotes).
+    // Restart without a prover; voter 2 votes again, so C is no longer final.
     h.node = node_with(&h, None);
     let again = h.ballot(2, &[0]);
     h.commit_by_catch_up(vec![again]).await;
 
-    // Restart with a prover: B and C are still to prove, A's proof is reused.
+    // Restart with a prover: only B is still to prove, A's proof is reused, C is skipped.
     let second = Counting::new(|_| false);
     let calls = second.calls.clone();
     h.node = node_with(&h, Some(Arc::new(second)));
     let (ready, _) = h.tally_start_ready().await;
     let mut listed: Vec<Digest> = ready.digests().copied().collect();
     listed.sort();
-    let mut want = vec![da, db, dc];
+    let mut want = vec![da, db];
     want.sort();
     assert_eq!(listed, want);
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "B and C were proved");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "only B was proved again");
     assert_eq!(
         h.node_proof(&da).unwrap(),
         proof_a,
         "A's proof is the stored one"
     );
-    assert_eq!(row(&h, &dc).0, "proved");
+    assert_eq!(row(&h, &dc).0, "skipped");
 }
 
 #[tokio::test]
@@ -198,7 +188,6 @@ async fn the_close_reports_progress_until_the_ready_can_be_signed() {
     let bad = h.bad_ballot(0, &[1], 1);
     let ok = h.ballot(1, &[1]);
     h.commit_by_catch_up(vec![bad, ok]).await;
-    h.close_side().await;
     let m = h.manifest();
     h.hub.with(|s| {
         s.manifest = Some(m.clone());

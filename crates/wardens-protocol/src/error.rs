@@ -64,31 +64,6 @@ pub enum ParamsError {
     CensusMismatch,
     #[error("organizer signature: {0}")]
     Signature(CryptoError),
-    #[error("revote params must be zero outside a verified election")]
-    Revotes,
-    #[error("a verified election needs nu >= 3 theta - 2")]
-    LivenessMargin,
-    #[error("dummy_count must be in 1..=1_000_000")]
-    Dummies,
-    #[error("dummy list is not sorted strictly ascending")]
-    DummyOrder,
-    #[error("dummy list does not match dummy_root / dummy_count")]
-    DummyMismatch,
-    #[error(
-        "epoch_secs must be in 1..=86400, 1 <= dummies_min < dummies_max <= 1024 and \
-         max_epoch_intake in 1..=65536"
-    )]
-    Epoch,
-    #[error("min_selected must be in 1..=census_size")]
-    MinSelected,
-    #[error("census_size + dummy_count must be at most 2^20 (selection cap)")]
-    SelectionCap,
-    #[error("a dummy voter id is in the census")]
-    DummyInCensus,
-    #[error(
-        "epochs x (max_epoch_intake + dummies_max) over the window and the close margin exceed the 2^16 entry cap"
-    )]
-    EntryCapacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -196,25 +171,15 @@ pub enum TallyError {
     TooFewReports { got: usize, theta: u8 },
     #[error("exclusion set does not follow from the reports")]
     ExclusionMismatch,
-    #[error("the selection is not the one the freeze names")]
-    SelectionMismatch,
-    #[error("selection: {0}")]
-    Selection(String),
-    #[error("the zero set is not every dealt zero package outside the exclusion set")]
-    ZeroSetMismatch,
-    #[error("{got} valid zero packages, at least theta = {need} are needed")]
-    TooFewZeroPackages { got: usize, need: usize },
-    #[error("n_selected {got} is below min_selected {min}")]
-    BelowMinSelected { got: u32, min: u32 },
-    #[error("zero package of dealer {dealer}: {reason}")]
-    BadZeroPackage { dealer: u8, reason: String },
+    #[error("counted set digest does not recompute from the log and the exclusion set")]
+    CountedSetMismatch,
     #[error("freeze ack is over another freeze")]
     FreezeMismatch,
     #[error("freeze certificate holds {got} acks, it needs {need} to nu")]
     IncompleteCertificate { got: usize, need: usize },
     #[error("{got} Ready messages, the freeze quorum is {need}")]
     TooFewReadys { got: usize, need: usize },
-    #[error("Ready of index {index} lists {digest:02x?}, which is not a logged package")]
+    #[error("Ready of index {index} lists {digest:02x?}, which is not a final package of the log")]
     NotFinal { index: u8, digest: [u8; 32] },
     #[error("complaint of index {index} against {digest:02x?}: {reason}")]
     BadComplaint {

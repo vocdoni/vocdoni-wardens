@@ -31,11 +31,8 @@ fn committed(batch: usize) -> BatchCommittedResponse {
     let e = election();
     let entry = &e.data.log[batch];
     BatchCommittedResponse {
-        batches: vec![wardens_protocol::wire::CommittedBatch {
-            certificate: entry.cert.clone(),
-            log_head: entry.log_head,
-            digests: wardens_protocol::batch::package_digests(&e.batch_packages[batch]),
-        }],
+        certificate: entry.cert.clone(),
+        log_head: entry.log_head,
         quarantined: Vec::new(),
         refused: Vec::new(),
         already_logged: Vec::new(),
@@ -143,7 +140,7 @@ async fn sequencer_rejects_forged_and_foreign_certificates() {
 
     // Right certificate but a log head the hub made up.
     let mut resp = committed(0);
-    resp.batches[0].log_head[0] ^= 1;
+    resp.log_head[0] ^= 1;
     let mut m = HashMap::new();
     m.insert(
         format!("POST {}", routes::batches(&id)),
@@ -504,10 +501,7 @@ async fn a_partial_duplicate_retry_checks_each_duplicate_and_sends_the_rest() {
     };
     // Logged where the verified log says: dropped, reported, the rest committed.
     let r = retry(logged.clone(), vec![ok.clone()], 1).await.unwrap();
-    assert_eq!(
-        r.batches[0].certificate,
-        committed(1).batches[0].certificate
-    );
+    assert_eq!(r.certificate, committed(1).certificate);
     assert_eq!(r.already_logged, vec![x]);
     // A Logged claim the log does not back is not believed.
     let wrong = PackageStatus::Logged {
@@ -545,80 +539,5 @@ async fn a_partial_duplicate_retry_checks_each_duplicate_and_sends_the_rest() {
     assert!(
         matches!(&err, SdkError::Api(a) if a.batch_errors == vec![(2, AdmissionError::NotInCensus)]),
         "{err:?}"
-    );
-}
-
-/// A verified hub that refuses every package of batch 0 as a repeat at once and answers
-/// `Unknown` for them until `logged_at`, then `Logged` where the fixture's log has them.
-fn waiting_hub(logged_at: Option<std::time::Instant>) -> Handler {
-    let e = election();
-    let id = e.params.election_id;
-    let pkgs = e.batch_packages[0].clone();
-    let dups: Vec<_> = (0..pkgs.len() as u32)
-        .map(|i| (i, AdmissionError::DuplicatePackage))
-        .collect();
-    let log = encode(&LogResponse {
-        entries: e.data.log.clone(),
-    })
-    .unwrap();
-    let batch0 = encode(&wardens_protocol::wire::BatchPackagesResponse {
-        entry: e.data.log[0].clone(),
-        packages: pkgs.clone(),
-    })
-    .unwrap();
-    Arc::new(move |m, p, _| {
-        if m == "POST" && p == routes::batches(&id) {
-            return api_err(ErrorCode::BatchRejected, dups.clone());
-        }
-        for (i, pkg) in pkgs.iter().enumerate() {
-            if p == routes::package(&id, &wardens_protocol::package::pkg_digest(pkg)) {
-                let s = match logged_at {
-                    Some(t) if std::time::Instant::now() >= t => PackageStatus::Logged {
-                        batch_no: 0,
-                        position: i as u32,
-                    },
-                    _ => PackageStatus::Unknown,
-                };
-                return (200, encode(&s).unwrap());
-            }
-        }
-        if p == routes::log(&id) {
-            return (200, log.clone());
-        }
-        if p == routes::batch_packages(&id, 0) {
-            return (200, batch0.clone());
-        }
-        (404, b"not found".to_vec())
-    })
-}
-
-#[tokio::test]
-async fn a_retry_of_packages_still_waiting_settles_when_their_epoch_logs_them() {
-    // N2: an all-duplicate answer for packages still `Unknown` means they wait for their
-    // epoch; the sequencer polls past the next boundary instead of failing at once.
-    let e = election();
-    let mut keys = verified_keys();
-    keys.params.revotes.epoch_secs = 2;
-    let at = std::time::Instant::now() + Duration::from_millis(1500);
-    let c = HubClient::new(&serve(waiting_hub(Some(at))).await, Duration::from_secs(5)).unwrap();
-    let resp = Sequencer::new(c, e.trusted.clone())
-        .submit_batch(&keys, envelopes(e, 0), policy(1))
-        .await
-        .unwrap();
-    assert_eq!(resp, committed(0));
-    // Never logged: the duplicate error stands once the grace past the boundary is spent.
-    let start = std::time::Instant::now();
-    let c = HubClient::new(&serve(waiting_hub(None)).await, Duration::from_secs(5)).unwrap();
-    let err = Sequencer::new(c, e.trusted.clone())
-        .submit_batch(&keys, envelopes(e, 0), policy(1))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, SdkError::Api(a) if a.code == ErrorCode::BatchRejected),
-        "{err:?}"
-    );
-    assert!(
-        start.elapsed() >= Duration::from_secs(30),
-        "polled past the boundary"
     );
 }

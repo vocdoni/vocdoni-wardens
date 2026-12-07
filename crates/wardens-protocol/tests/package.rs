@@ -26,7 +26,7 @@ fn build_parse_open_all_wardens_ok() {
     let bytes = build_package(&f.verified, &vid, &[3, 7], &mut f.rng).unwrap();
     assert_eq!(bytes.len(), PackageLayout::new(&f.params).len());
     let pkg = parse_package(&f.params, &bytes).unwrap();
-    assert_eq!(pkg.handle, vid);
+    assert_eq!(pkg.voter_id, vid);
     let mut pts0 = vec![];
     let mut pts1 = vec![];
     for i in 1..=3u8 {
@@ -120,10 +120,9 @@ fn parse_rejects_malformed_packages() {
         parse_package(&f.params, &long),
         Err(PackageError::Length { .. })
     ));
-    assert_eq!(bytes[0], 4);
-    // Version 3 binds ctx to the voter id instead of the handle: it is refused, never opened
-    // as v4; so are the older and unknown versions.
-    for version in [1u8, 2, 3, 5, 0xF4] {
+    assert_eq!(bytes[0], 3);
+    // Version 2 derives masks and h_i differently: it is refused, never opened as v3.
+    for version in [1u8, 2, 4] {
         let mut v = bytes.clone();
         v[0] = version;
         assert_eq!(
@@ -382,25 +381,4 @@ fn verified_batch_check_fails_closed() {
     let twice = vec![pkgs[0].clone(), pkgs[0].clone()];
     let twice_proofs = vec![proofs[0].clone(), proofs[0].clone()];
     assert!(check(&twice, &twice_proofs, Some(v)).is_err());
-}
-
-#[test]
-fn ctx_binds_the_handle() {
-    let mut f = fixture(3, 2, 2, 2, 1, 15);
-    let opening = HandleOpening::random([7; 32], &mut f.rng);
-    let t = opening.handle(&f.params.election_id);
-    assert_eq!(
-        t,
-        wardens_crypto::handle(&f.params.election_id, &[7; 32], &opening.rho)
-    );
-    let bytes = build_package(&f.verified, &t, &[1, 0], &mut f.rng).unwrap();
-    let pkg = parse_package(&f.params, &bytes).unwrap();
-    assert_eq!(pkg.handle, t);
-    let dk = KemDecapsKey::from_seed(&f.seeds[0]);
-    open_share(&f.params, 1, &dk, &pkg).unwrap();
-    // The same bytes with another handle open to nothing: ctx changed.
-    let mut moved = pkg.clone();
-    moved.handle[0] ^= 1;
-    assert!(open_share(&f.params, 1, &dk, &moved).is_err());
-    assert_eq!(format!("{opening:?}"), "HandleOpening(<redacted>)");
 }

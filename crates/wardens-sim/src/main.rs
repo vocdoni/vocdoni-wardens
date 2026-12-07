@@ -230,7 +230,6 @@ async fn drive(
         allow_theta_one: false,
         verified: false,
         committee: None,
-        revotes: Default::default(),
     };
     let params = organizer.create_election(spec, census, &trusted).await?;
     let id = params.election_id;

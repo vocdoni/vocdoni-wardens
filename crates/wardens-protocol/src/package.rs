@@ -1,15 +1,14 @@
-//! CanonicalPackage v4: build (voter), parse (hub, warden), open (warden) (D4). The identity
-//! field is the handle `t` (hidden revotes spec); outside verified elections it holds the voter id.
+//! CanonicalPackage v3: build (voter), parse (hub, warden), open (warden) (D4).
 use core::ops::Range;
 
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use wardens_crypto::{
-    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, SharedKey, UserSigningKey, ballot_ctx, h, handle,
+    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, SharedKey, UserSigningKey, ballot_ctx, h,
     share_with_coeffs, warden_stream,
 };
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::ceremony::VerifiedKeySet;
 use crate::encoding::{Reader, Writer};
@@ -18,10 +17,10 @@ use crate::params::ElectionParams;
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId};
 
-/// The v3 layout with the voter id replaced by the handle; `ctx = ballot_ctx(eid, handle,
-/// nonce)`. Parse refuses any other version.
-pub const PACKAGE_VERSION: u8 = 4;
-/// `version (1) || election_id (32) || handle (32) || nonce (32)`.
+/// One SHAKE256 stream per warden gives its masks and `h_i` ([`warden_stream`] over
+/// [`ballot_ctx`]); parse refuses any other version.
+pub const PACKAGE_VERSION: u8 = 3;
+/// `version (1) || election_id (32) || voter_id (32) || nonce (32)`.
 pub const HEADER_LEN: usize = 97;
 
 /// Byte layout of a package for given (nu, nf); all lengths derive from the params.
@@ -79,8 +78,7 @@ impl PackageLayout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
     pub election_id: ElectionId,
-    /// The handle `t` in verified elections; the voter id (`H("voter-id", pk)`) otherwise.
-    pub handle: Digest,
+    pub voter_id: VoterId,
     pub nonce: [u8; 32],
     pub e: Vec<Fp>,
     pub cts: Vec<Ciphertext>,
@@ -110,7 +108,7 @@ pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, P
     if election_id != params.election_id {
         return Err(PackageError::WrongElection);
     }
-    let handle = r.array()?;
+    let voter_id = r.array()?;
     let nonce = r.array()?;
     let mut e = Vec::with_capacity(layout.nu * layout.nf);
     for _ in 0..layout.nu * layout.nf {
@@ -127,7 +125,7 @@ pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, P
     r.finish()?;
     Ok(Package {
         election_id,
-        handle,
+        voter_id,
         nonce,
         e,
         cts,
@@ -150,54 +148,21 @@ impl core::fmt::Debug for PackageWitness {
     }
 }
 
-/// Voter side (D4 steps 1-4). `handle` is [`HandleOpening::handle`] in a verified election and
-/// the voter id otherwise. `votes[f] <= max_value` is enforced client-side only.
+/// Voter side (D4 steps 1-4). `votes[f] <= max_value` is enforced client-side only.
 pub fn build_package<R: CryptoRng + ?Sized>(
     keys: &VerifiedKeySet,
-    handle: &Digest,
+    voter_id: &VoterId,
     votes: &[u64],
     rng: &mut R,
 ) -> Result<Vec<u8>, PackageError> {
-    build_package_with_witness(keys, handle, votes, rng).map(|(bytes, _)| bytes)
+    build_package_with_witness(keys, voter_id, votes, rng).map(|(bytes, _)| bytes)
 }
 
 /// [`build_package`] that also returns the witness, for a voter that attaches a validity proof.
 pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
     keys: &VerifiedKeySet,
-    handle: &Digest,
+    voter_id: &VoterId,
     votes: &[u64],
-    rng: &mut R,
-) -> Result<(Vec<u8>, PackageWitness), PackageError> {
-    if votes.iter().any(|&v| v > keys.params.max_value) {
-        return Err(PackageError::VoteOutOfRange);
-    }
-    build_shared(keys, handle, votes, keys.params.theta, rng)
-}
-
-/// RM4: dealer `d`'s zero package, 0 in every lane on polynomials of degree 2(theta - 1), under
-/// the handle `zero_handle(eid, d)`, with its witness (for the zero proof).
-pub fn build_zero_package<R: CryptoRng + ?Sized>(
-    keys: &VerifiedKeySet,
-    dealer: u8,
-    rng: &mut R,
-) -> Result<(Vec<u8>, PackageWitness), PackageError> {
-    let t = wardens_crypto::zero_handle(&keys.params.election_id, dealer);
-    let zeros = vec![0u64; usize::from(keys.params.num_fields)];
-    let coeffs = keys
-        .params
-        .theta
-        .checked_mul(2)
-        .and_then(|c| c.checked_sub(1))
-        .ok_or(PackageError::VoteCount)?;
-    build_shared(keys, &t, &zeros, coeffs, rng)
-}
-
-/// Shares each value on a polynomial with `coeffs` coefficients, masks and encapsulates.
-fn build_shared<R: CryptoRng + ?Sized>(
-    keys: &VerifiedKeySet,
-    handle: &Digest,
-    votes: &[u64],
-    coeffs_per_lane: u8,
     rng: &mut R,
 ) -> Result<(Vec<u8>, PackageWitness), PackageError> {
     let params = &keys.params;
@@ -206,18 +171,21 @@ fn build_shared<R: CryptoRng + ?Sized>(
     if votes.len() != nf {
         return Err(PackageError::VoteCount);
     }
+    if votes.iter().any(|&v| v > params.max_value) {
+        return Err(PackageError::VoteOutOfRange);
+    }
     if keys.eks.len() != nu {
         return Err(PackageError::KeyCount);
     }
     let mut nonce = [0u8; 32];
     rng.fill_bytes(&mut nonce);
-    let ctx = ballot_ctx(&params.election_id, handle, &nonce);
+    let ctx = ballot_ctx(&params.election_id, voter_id, &nonce);
     // shares[f][i] = P_f(i+1)
     let mut shares: Vec<Zeroizing<Vec<Fp>>> = Vec::with_capacity(nf);
     let mut coeffs: Vec<Zeroizing<Vec<Fp>>> = Vec::with_capacity(nf);
     for &v in votes {
         let b = Fp::from_canonical(v).ok_or(PackageError::VoteOutOfRange)?;
-        let (c, sh) = share_with_coeffs(b, coeffs_per_lane, params.nu, rng)?;
+        let (c, sh) = share_with_coeffs(b, params.theta, params.nu, rng)?;
         coeffs.push(c);
         shares.push(sh);
     }
@@ -243,7 +211,7 @@ fn build_shared<R: CryptoRng + ?Sized>(
     let mut w = Writer::with_capacity(layout.len());
     w.u8(PACKAGE_VERSION)
         .raw(&params.election_id)
-        .raw(handle)
+        .raw(voter_id)
         .raw(&nonce)
         .raw(&e.finish())
         .raw(&cts.finish())
@@ -280,7 +248,7 @@ pub fn open_share_keyed(
     let expected = pkg.h.get(i).ok_or(OpenError::Index)?;
     let e = pkg.e.get(i * nf..(i + 1) * nf).ok_or(OpenError::Index)?;
     let k = dk.decaps(ct);
-    let ctx = ballot_ctx(&pkg.election_id, &pkg.handle, &pkg.nonce);
+    let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
     let (got, mask) = warden_stream(&k, &ctx, index, nf);
     if !bool::from(got.ct_eq(expected)) {
         return Err(OpenError::BadTransport);
@@ -289,62 +257,16 @@ pub fn open_share_keyed(
     Ok((shares, k))
 }
 
-/// The opening `(voter_id, rho)` of a package's handle. The hub checks it at admission and keeps
-/// it privately; it is never logged, served or sent to a warden. Debug output is redacted.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-pub struct HandleOpening {
-    pub voter_id: VoterId,
-    pub rho: [u8; 32],
-}
-
-impl core::fmt::Debug for HandleOpening {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("HandleOpening(<redacted>)")
-    }
-}
-
-impl HandleOpening {
-    /// A fresh opening for `voter_id`: `rho` is 32 random bytes, never reused.
-    pub fn random<R: CryptoRng + ?Sized>(voter_id: VoterId, rng: &mut R) -> HandleOpening {
-        let mut rho = [0u8; 32];
-        rng.fill_bytes(&mut rho);
-        HandleOpening { voter_id, rho }
-    }
-
-    /// `t = handle(eid, voter_id, rho)`.
-    pub fn handle(&self, election_id: &ElectionId) -> Digest {
-        handle(election_id, &self.voter_id, &self.rho)
-    }
-}
-
-/// Submission envelope (D4.5): voter -> sequencer -> hub, never sent to wardens. A verified
-/// election's envelope carries the handle opening and no voter key or signature (the ballot
-/// proof shows the credential); any other election's carries a signature and no opening.
+/// Submission envelope (D4.5): voter -> sequencer -> hub, never sent to wardens.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BallotEnvelope {
     pub package: Vec<u8>,
     pub voter_pk: Vec<u8>,
     pub voter_sig: Vec<u8>,
     pub validity_proof: Option<Vec<u8>>,
-    pub opening: Option<HandleOpening>,
 }
 
 impl BallotEnvelope {
-    /// A verified election's envelope: the package, its handle opening and its ballot proof.
-    pub fn verified(
-        package: Vec<u8>,
-        opening: HandleOpening,
-        validity_proof: Vec<u8>,
-    ) -> BallotEnvelope {
-        BallotEnvelope {
-            package,
-            voter_pk: Vec::new(),
-            voter_sig: Vec::new(),
-            validity_proof: Some(validity_proof),
-            opening: Some(opening),
-        }
-    }
-
     /// Signs `pkgDigest` with tag `ballot`.
     pub fn sign<R: CryptoRng + ?Sized>(
         package: Vec<u8>,
@@ -357,7 +279,6 @@ impl BallotEnvelope {
             voter_pk: sk.public_key().as_bytes().to_vec(),
             voter_sig,
             validity_proof: None,
-            opening: None,
         })
     }
 }

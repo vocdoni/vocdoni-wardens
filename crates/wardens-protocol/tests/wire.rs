@@ -68,7 +68,6 @@ fn peek_envelope_count_reads_without_decoding_envelopes() {
             voter_pk: vec![],
             voter_sig: vec![],
             validity_proof: None,
-            opening: None,
         };
         let body = encode(&SubmitBatch {
             election_id: [3; 32],

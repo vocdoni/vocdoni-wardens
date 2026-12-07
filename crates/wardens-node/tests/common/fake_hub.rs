@@ -6,13 +6,11 @@ use wardens_node::NodeError;
 use wardens_node::hub_api::HubApi;
 use wardens_protocol::batch::LogEntryInfo;
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
-use wardens_protocol::selection::SelectionOutput;
 use wardens_protocol::tally::{ExclusionSet, FinalManifest};
 use wardens_protocol::wire::{
-    BatchResponse, CensusResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse,
-    FreezeSummary, LogResponse, ReadyResponse, ReadyStatus,
+    BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, FreezeSummary,
+    LogResponse, ReadyResponse, ReadyStatus,
 };
-use wardens_protocol::zero::ZeroPackage;
 use wardens_protocol::{Digest, ElectionId};
 
 #[derive(Default)]
@@ -30,11 +28,6 @@ pub struct State {
     pub certificate: Option<FreezeCertificate>,
     /// Complaint proofs by `(index, package digest)`.
     pub complaints: BTreeMap<(u8, Digest), Vec<u8>>,
-    pub rolls: Option<CensusResponse>,
-    pub zero_packages: Vec<ZeroPackage>,
-    /// The selection served now, and every one a test made, by flag-data digest and count.
-    pub selection: Option<SelectionOutput>,
-    pub selections: BTreeMap<(Digest, u32), SelectionOutput>,
 }
 
 #[derive(Clone, Default)]
@@ -163,33 +156,6 @@ impl HubApi for FakeHub {
             .ok_or_else(|| NodeError::Hub {
                 code: ErrorCode::NotFound,
                 detail: "no stored complaint".into(),
-            })
-    }
-
-    async fn census(&self, id: &ElectionId) -> Result<CensusResponse, NodeError> {
-        self.check(id)?;
-        self.with(|s| s.rolls.clone())
-            .ok_or_else(|| NodeError::Hub {
-                code: ErrorCode::NotFound,
-                detail: "no census".into(),
-            })
-    }
-
-    async fn zero_package(&self, id: &ElectionId, dealer: u8) -> Result<ZeroPackage, NodeError> {
-        self.check(id)?;
-        self.with(|s| s.zero_packages.iter().find(|z| z.dealer == dealer).cloned())
-            .ok_or_else(|| NodeError::Hub {
-                code: ErrorCode::NotFound,
-                detail: "no zero package".into(),
-            })
-    }
-
-    async fn selection(&self, id: &ElectionId) -> Result<SelectionOutput, NodeError> {
-        self.check(id)?;
-        self.with(|s| s.selection.clone())
-            .ok_or_else(|| NodeError::Hub {
-                code: ErrorCode::NotFound,
-                detail: "no selection".into(),
             })
     }
 }

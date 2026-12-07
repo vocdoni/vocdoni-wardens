@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wardens_crypto::{USER_PK_LEN, UserPublicKey};
 use wardens_protocol::error::PackageError;
-use wardens_protocol::package::{BallotEnvelope, HandleOpening, parse_package, pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, parse_package, pkg_digest};
 use wardens_protocol::params::{ElectionParams, voter_id};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::validator::BallotValidator;
@@ -15,134 +15,47 @@ use wardens_protocol::{Digest, VoterId};
 const MAX_ADMIT_THREADS: usize = 8;
 const MIN_CHUNK: usize = 8;
 
-/// The election's census and (verified elections) dummy list as lookup sets.
+/// The election's census as a lookup set.
 #[derive(Clone, Debug, Default)]
-pub struct CensusSet {
-    census: HashSet<VoterId>,
-    dummies: HashSet<VoterId>,
-}
+pub struct CensusSet(HashSet<VoterId>);
 
 impl CensusSet {
     pub fn new(ids: impl IntoIterator<Item = VoterId>) -> Self {
-        CensusSet {
-            census: ids.into_iter().collect(),
-            dummies: HashSet::new(),
-        }
-    }
-
-    pub fn with_dummies(mut self, ids: impl IntoIterator<Item = VoterId>) -> Self {
-        self.dummies = ids.into_iter().collect();
-        self
+        CensusSet(ids.into_iter().collect())
     }
 
     pub fn contains(&self, id: &VoterId) -> bool {
-        self.census.contains(id)
-    }
-
-    pub fn is_dummy(&self, id: &VoterId) -> bool {
-        self.dummies.contains(id)
+        self.0.contains(id)
     }
 
     pub fn len(&self) -> usize {
-        self.census.len()
+        self.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.census.is_empty()
+        self.0.is_empty()
     }
 }
 
-/// An admitted batch, in submission order. Every vector has one entry per slot.
+/// An admitted batch, in submission order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedBatch {
     pub packages: Vec<Vec<u8>>,
     pub digests: Vec<Digest>,
-    /// The package's identity field (the handle in verified elections).
-    pub handles: Vec<Digest>,
+    pub voter_ids: Vec<VoterId>,
     pub nonces: Vec<[u8; 32]>,
     /// Verified elections: each package's validity proof, forwarded to the wardens and stored
     /// with the batch. Empty otherwise.
     pub proofs: Vec<Vec<u8>>,
-    /// Verified elections: each new package's handle opening, as admitted.
-    pub openings: Vec<Option<HandleOpening>>,
-    /// Verified elections: each new package's opening record (opening and intake sequence)
-    /// sealed by the worker, stored privately with it; the plaintext opening is then dropped.
-    pub sealed: Vec<Option<Vec<u8>>>,
 }
 
-impl AdmittedBatch {
-    pub fn empty() -> AdmittedBatch {
-        AdmittedBatch {
-            packages: Vec::new(),
-            digests: Vec::new(),
-            handles: Vec::new(),
-            nonces: Vec::new(),
-            proofs: Vec::new(),
-            openings: Vec::new(),
-            sealed: Vec::new(),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.packages.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.packages.is_empty()
-    }
-
-    /// Appends one slot (verified elections carry a proof per slot).
-    pub fn push(&mut self, slot: Slot) {
-        self.packages.push(slot.package);
-        self.digests.push(slot.digest);
-        self.handles.push(slot.handle);
-        self.nonces.push(slot.nonce);
-        if let Some(p) = slot.proof {
-            self.proofs.push(p);
-        }
-        self.openings.push(slot.opening);
-        self.sealed.push(slot.sealed);
-    }
-
-    /// The slots, in order.
-    pub fn into_slots(self) -> Vec<Slot> {
-        let mut proofs = self.proofs.into_iter();
-        let with_proofs = proofs.len() == self.packages.len();
-        self.packages
-            .into_iter()
-            .zip(self.digests)
-            .zip(self.handles.into_iter().zip(self.nonces))
-            .zip(self.openings.into_iter().zip(self.sealed))
-            .map(
-                |(((package, digest), (handle, nonce)), (opening, sealed))| Slot {
-                    package,
-                    digest,
-                    handle,
-                    nonce,
-                    proof: if with_proofs { proofs.next() } else { None },
-                    opening,
-                    sealed,
-                },
-            )
-            .collect()
-    }
-}
-
-/// One package of a batch with its proof and opening.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Slot {
-    pub package: Vec<u8>,
-    pub digest: Digest,
-    pub handle: Digest,
-    pub nonce: [u8; 32],
-    pub proof: Option<Vec<u8>>,
-    pub opening: Option<HandleOpening>,
-    pub sealed: Option<Vec<u8>>,
-}
-
-/// D6.2 per-envelope checks, each failing envelope reported once with its first error: parse,
-/// the voter key and signature (other elections) or the handle opening and rolls (verified), the
-/// proof, then in-batch repeats. Request and params only, never history; run in `spawn_blocking`.
+/// D6.2 per-envelope checks in this order: parse (Length/Version/Decode -> Malformed,
+/// WrongElection -> WrongElection), voter_id == H(voter_pk) (else VoterIdMismatch; a voter_pk of
+/// the wrong length is BadVoterSignature), census -> NotInCensus, voter_sig -> BadVoterSignature,
+/// validator -> InvalidProof, in-batch duplicate pkgDigest -> DuplicatePackage, in-batch
+/// duplicate (voter_id, nonce) -> ReusedNonce. In a verified election a missing proof or one over
+/// `MAX_PROOF_BYTES` is InvalidProof. CPU-bound: callers run it in `spawn_blocking`.
+/// Every envelope is checked; each failing one is reported once, with its first error.
 pub fn admit(
     params: &ElectionParams,
     census: &CensusSet,
@@ -163,36 +76,32 @@ pub fn admit_owned(
 ) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
     let checked = check_all(params, census, validator, &envelopes);
     let mut errors = Vec::new();
-    let mut batch = AdmittedBatch::empty();
+    let mut batch = AdmittedBatch {
+        packages: Vec::with_capacity(envelopes.len()),
+        digests: Vec::with_capacity(envelopes.len()),
+        voter_ids: Vec::with_capacity(envelopes.len()),
+        nonces: Vec::with_capacity(envelopes.len()),
+        proofs: Vec::new(),
+    };
     let mut seen_digests = HashSet::new();
     let mut seen_nonces = HashSet::new();
     for (pos, (env, res)) in envelopes.into_iter().zip(checked).enumerate() {
         let pos = u32::try_from(pos).unwrap_or(u32::MAX);
         match res {
             Err(e) => errors.push((pos, e)),
-            Ok((digest, handle, nonce)) => {
+            Ok((digest, vid, nonce)) => {
                 if !seen_digests.insert(digest) {
                     errors.push((pos, AdmissionError::DuplicatePackage));
-                } else if !seen_nonces.insert((handle, nonce)) {
+                } else if !seen_nonces.insert((vid, nonce)) {
                     errors.push((pos, AdmissionError::ReusedNonce));
                 } else {
-                    let BallotEnvelope {
-                        package,
-                        validity_proof,
-                        opening,
-                        ..
-                    } = env;
-                    batch.push(Slot {
-                        package,
-                        digest,
-                        handle,
-                        nonce,
-                        proof: params
-                            .verified()
-                            .then(|| validity_proof.unwrap_or_default()),
-                        opening: if params.verified() { opening } else { None },
-                        sealed: None,
-                    });
+                    if params.verified() {
+                        batch.proofs.push(env.validity_proof.unwrap_or_default());
+                    }
+                    batch.packages.push(env.package);
+                    batch.digests.push(digest);
+                    batch.voter_ids.push(vid);
+                    batch.nonces.push(nonce);
                 }
             }
         }
@@ -290,39 +199,20 @@ fn check_one(
         PackageError::WrongElection => AdmissionError::WrongElection,
         _ => AdmissionError::Malformed,
     })?;
-    let digest = pkg_digest(&env.package);
-    if params.verified() {
-        // The ballot proof shows the credential; a voter key would link the voter's packages.
-        let (Some(opening), true) = (
-            &env.opening,
-            env.voter_pk.is_empty() && env.voter_sig.is_empty(),
-        ) else {
-            return Err(AdmissionError::Malformed);
-        };
-        if opening.handle(&params.election_id) != package.handle {
-            return Err(AdmissionError::VoterIdMismatch);
-        }
-        if !census.contains(&opening.voter_id) && !census.is_dummy(&opening.voter_id) {
-            return Err(AdmissionError::NotInCensus);
-        }
-    } else {
-        if env.opening.is_some() {
-            return Err(AdmissionError::Malformed);
-        }
-        if env.voter_pk.len() != USER_PK_LEN {
-            return Err(AdmissionError::BadVoterSignature);
-        }
-        if voter_id(&env.voter_pk) != package.handle {
-            return Err(AdmissionError::VoterIdMismatch);
-        }
-        if !census.contains(&package.handle) {
-            return Err(AdmissionError::NotInCensus);
-        }
-        let pk = UserPublicKey::from_bytes(&env.voter_pk)
-            .map_err(|_| AdmissionError::BadVoterSignature)?;
-        pk.verify(st::BALLOT, &digest, &env.voter_sig)
-            .map_err(|_| AdmissionError::BadVoterSignature)?;
+    if env.voter_pk.len() != USER_PK_LEN {
+        return Err(AdmissionError::BadVoterSignature);
     }
+    if voter_id(&env.voter_pk) != package.voter_id {
+        return Err(AdmissionError::VoterIdMismatch);
+    }
+    if !census.contains(&package.voter_id) {
+        return Err(AdmissionError::NotInCensus);
+    }
+    let digest = pkg_digest(&env.package);
+    let pk =
+        UserPublicKey::from_bytes(&env.voter_pk).map_err(|_| AdmissionError::BadVoterSignature)?;
+    pk.verify(st::BALLOT, &digest, &env.voter_sig)
+        .map_err(|_| AdmissionError::BadVoterSignature)?;
     if params.verified()
         && env
             .validity_proof
@@ -334,7 +224,7 @@ fn check_one(
     validator
         .check(params, &package, env.validity_proof.as_deref())
         .map_err(|_| AdmissionError::InvalidProof)?;
-    Ok((digest, package.handle, package.nonce))
+    Ok((digest, package.voter_id, package.nonce))
 }
 
 #[cfg(test)]

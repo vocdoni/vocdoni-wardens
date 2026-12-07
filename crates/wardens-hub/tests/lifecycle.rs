@@ -68,7 +68,7 @@ async fn batch_commits_with_quorum_and_certificate_verifies() {
         .post_ok(&routes::batches(&org.eid()), &batch_of(org.eid(), envs))
         .await;
     let trusted = trusted(3);
-    let cert = &r.batches[0].certificate;
+    let cert = &r.certificate;
     assert_eq!((cert.batch_no, cert.k, cert.prev_head), (0, 3, vks.genesis));
     assert_eq!(
         cert.acks.iter().map(|a| a.index).collect::<Vec<_>>(),
@@ -82,7 +82,7 @@ async fn batch_commits_with_quorum_and_certificate_verifies() {
     let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
     assert_eq!(
         verify_log(&org.params, &trusted, &vks.genesis, &log.entries).unwrap(),
-        r.batches[0].log_head
+        r.log_head
     );
     verify_cert_in_log(cert, &log.entries).unwrap();
     for w in &mut c.wardens {
@@ -98,7 +98,7 @@ async fn batch_commits_with_quorum_and_certificate_verifies() {
                 election_id: org.eid(),
                 batch_no: 0,
                 d_b: cert.d_b,
-                log_head: r.batches[0].log_head,
+                log_head: r.log_head,
             }
         );
     }
@@ -109,17 +109,11 @@ async fn batch_commits_with_quorum_and_certificate_verifies() {
         .post_ok(&routes::batches(&org.eid()), &batch_of(org.eid(), vec![e]))
         .await;
     assert_eq!(
-        (
-            r2.batches[0].certificate.batch_no,
-            r2.batches[0].certificate.prev_head
-        ),
-        (1, r.batches[0].log_head)
+        (r2.certificate.batch_no, r2.certificate.prev_head),
+        (1, r.log_head)
     );
     let info = c.http.info(&org.eid()).await;
-    assert_eq!(
-        (info.batch_count, info.log_head),
-        (2, Some(r2.batches[0].log_head))
-    );
+    assert_eq!((info.batch_count, info.log_head), (2, Some(r2.log_head)));
     c.kill().await;
 }
 
@@ -145,13 +139,7 @@ async fn insufficient_custody_leaves_log_unchanged() {
     // The rejected batch consumed no index and left no package in the log.
     c.wardens[2].set_behavior(|b| b.ack = true);
     let r: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
-    assert_eq!(
-        (
-            r.batches[0].certificate.batch_no,
-            r.batches[0].certificate.acks.len()
-        ),
-        (0, 3)
-    );
+    assert_eq!((r.certificate.batch_no, r.certificate.acks.len()), (0, 3));
     c.kill().await;
 }
 
@@ -253,7 +241,6 @@ async fn exclusion_freeze_ignores_late_reports_after_restart() {
         cfg.timeouts.report_timeout = Duration::from_secs(1);
         cfg.hooks = HubHooks {
             crash_at: Some(HubCrashPoint::AfterFirstExclusionPush),
-            ..Default::default()
         };
     })
     .await;
@@ -340,7 +327,6 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
     let mut c = Cluster::start("life_restart", 3, |cfg| {
         cfg.hooks = HubHooks {
             crash_at: Some(HubCrashPoint::AfterTallyStart),
-            ..Default::default()
         };
     })
     .await;
@@ -373,7 +359,6 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
     c.restart(|cfg| {
         cfg.hooks = HubHooks {
             crash_at: Some(HubCrashPoint::AfterExclusionSetPush),
-            ..Default::default()
         };
     })
     .await;
@@ -716,7 +701,7 @@ async fn end_time_during_in_flight_batch_closes_after_commit() {
     let (s, b) = t1.await.unwrap();
     assert_eq!(s, 200, "{:?}", decode::<ApiError>(&b));
     let r: BatchCommittedResponse = decode(&b).unwrap();
-    assert_eq!(r.batches[0].certificate.batch_no, 0);
+    assert_eq!(r.certificate.batch_no, 0);
     let (s, b) = t2.await.unwrap();
     assert_eq!(
         (s, decode::<ApiError>(&b).unwrap().code),
@@ -730,7 +715,7 @@ async fn end_time_during_in_flight_batch_closes_after_commit() {
     let m: ManifestResponse = c.http.get_ok(&routes::manifest(&org.eid())).await;
     assert_eq!(
         (m.manifest.batch_count, m.manifest.manifest_head),
-        (1, r.batches[0].log_head)
+        (1, r.log_head)
     );
     c.kill().await;
 }

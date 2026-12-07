@@ -8,8 +8,8 @@ use wardens_crypto::{KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::params::{
-    ElectionParams, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, RevoteParams, TrustedWardens,
-    census_root, compute_election_id, voter_id, warden_id,
+    ElectionParams, FLAG_ALLOW_THETA_ONE, TrustedWardens, census_root, compute_election_id,
+    voter_id, warden_id,
 };
 
 pub fn rng(seed: u64) -> ChaCha20Rng {
@@ -59,7 +59,7 @@ pub fn base_params(
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let organizer_nonce = [0x42u8; 32];
     ElectionParams {
-        version: PARAMS_VERSION,
+        version: 1,
         election_id: compute_election_id(&organizer_pk, &organizer_nonce),
         organizer_nonce,
         nu,
@@ -76,7 +76,6 @@ pub fn base_params(
         committee: (0..usize::from(nu))
             .map(|i| warden_id(&warden_sk(i).public_key()))
             .collect(),
-        revotes: RevoteParams::default(),
     }
 }
 

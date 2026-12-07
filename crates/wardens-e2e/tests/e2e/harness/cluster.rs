@@ -241,15 +241,6 @@ impl Cluster {
         hub_config.tally_verifier = cfg.hub_tally_verifier.clone();
         hub_config.freeze_attack = cfg.freeze_attack;
         hub_config.replay_logged = cfg.replay_logged;
-        hub_config.selection_prover =
-            Some(Arc::new(wardens_protocol::testing::WitnessSelectionProver));
-        hub_config.selection_verifier = Some(Arc::new(
-            wardens_protocol::testing::WitnessSelectionVerifier,
-        ));
-        hub_config.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
-        hub_config.dummy_prover = Some(Arc::new(wardens_hub::dummy::ZeroVoteDummies::new(
-            |_, package| super::proofs::test_proof(package),
-        )));
         let seeds: SeedLog = Arc::default();
         let complaint_verifier = cfg.complaints.then(|| decaps_verifier(&seeds));
         hub_config.complaint_verifier = complaint_verifier.clone();
@@ -277,11 +268,6 @@ impl Cluster {
                 config.complaint_prover = Some(Arc::new(TagComplaintProver));
                 config.complaint_verifier = complaint_verifier.clone();
             }
-            config.zero_prover = Some(Arc::new(wardens_protocol::testing::WitnessZeroProver));
-            config.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
-            config.selection_verifier = Some(Arc::new(
-                wardens_protocol::testing::WitnessSelectionVerifier,
-            ));
             if let Some((_, p)) = cfg.complaint_provers.iter().find(|(w, _)| *w == i) {
                 config.complaint_prover = Some(p.clone());
             }
@@ -371,6 +357,17 @@ impl Cluster {
             readys.push(self.client.ready(id, i).await.ok()?);
         }
         summary.with_readys(readys)
+    }
+
+    /// The freeze request as the hub stored it, read from its database (for tests whose hub
+    /// does not serve it).
+    pub fn stored_freeze_request(
+        &self,
+        id: &ElectionId,
+    ) -> Option<wardens_protocol::freeze::FreezeRequest> {
+        let conn = rusqlite::Connection::open(self.hub_db_path()).ok()?;
+        conn.busy_timeout(Duration::from_secs(10)).ok()?;
+        wardens_hub::store::freeze_request(&conn, id).ok()?
     }
 
     /// The test complaint verifier (`ClusterConfig::complaints`).
@@ -613,24 +610,13 @@ impl Cluster {
             allow_theta_one: false,
             verified: false,
             committee: Some(committee.iter().map(|i| warden_wid(*i)).collect()),
-            revotes: Default::default(),
         }
     }
 
     /// Creates the election through the SDK organizer with the given voters as census and waits
     /// for the verified key set.
     pub async fn create(&self, spec: ElectionSpec, census: &[u32]) -> Election {
-        // A verified election's census holds enrolment-secret ids (hidden revotes).
-        let census: Vec<_> = census
-            .iter()
-            .map(|n| {
-                if spec.verified {
-                    super::keys::enrolled_vid(*n)
-                } else {
-                    voter_vid(*n)
-                }
-            })
-            .collect();
+        let census: Vec<_> = census.iter().map(|n| voter_vid(*n)).collect();
         let org = self.organizer();
         let params = org
             .create_election(spec, census, &self.trusted)
@@ -686,18 +672,13 @@ impl Cluster {
         expected: &[u64],
     ) -> wardens_sdk::VerifiedOutcome {
         let out = if e.params.verified() {
-            let complaints = self.complaint_verifier();
             wardens_sdk::verify_verified_election(
                 &self.client(),
                 &e.id,
                 &self.trusted,
-                &wardens_sdk::Verifiers {
-                    tally: &super::proofs::WitnessTallyVerifier,
-                    complaints: complaints.as_ref(),
-                    selection: &wardens_protocol::testing::WitnessSelectionVerifier,
-                    zero: &wardens_protocol::testing::WitnessZeroVerifier,
-                    validator: None,
-                },
+                &super::proofs::WitnessTallyVerifier,
+                self.complaint_verifier().as_ref(),
+                None,
             )
             .await
         } else {

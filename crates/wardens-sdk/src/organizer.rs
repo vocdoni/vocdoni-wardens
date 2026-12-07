@@ -9,14 +9,11 @@ use wardens_protocol::VoterId;
 use wardens_protocol::WardenId;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::params::{
-    ElectionParams, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION, RevoteParams,
-    TrustedWardens, census_root, compute_election_id, dummy_root, sign_close, sign_create,
-    sign_extend,
+    ElectionParams, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
+    census_root, compute_election_id, sign_close, sign_create, sign_extend,
 };
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{
-    CloseElection, CreateElection, DummyMaterial, ExtendTallyDeadline, ResultResponse,
-};
+use wardens_protocol::wire::{CloseElection, CreateElection, ExtendTallyDeadline, ResultResponse};
 
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
@@ -38,42 +35,6 @@ pub struct ElectionSpec {
     pub verified: bool,
     /// `None`: the connected trusted wardens in ascending `WardenId` order, first `nu`.
     pub committee: Option<Vec<WardenId>>,
-    /// Verified elections: epochs and dummy voters (hidden revotes); default outside them.
-    pub revotes: RevoteSpec,
-}
-
-/// Hidden-revote settings of a verified election (README "Hidden revotes"). The dummy ids are
-/// derived from `dummies`, sorted, and fixed in the signed params by `dummy_root`.
-#[derive(Clone, Debug, Default)]
-pub struct RevoteSpec {
-    pub epoch_secs: u32,
-    pub dummies_min: u32,
-    pub dummies_max: u32,
-    pub max_epoch_intake: u32,
-    pub min_selected: u32,
-    /// Each dummy voter's enrolment secret and CSP credential, handed to the hub.
-    pub dummies: Vec<DummyMaterial>,
-}
-
-impl RevoteSpec {
-    /// The signed params for these settings (zero when there are no dummies).
-    fn params(&self) -> Result<RevoteParams, SdkError> {
-        if self.dummies.is_empty() {
-            return Ok(RevoteParams::default());
-        }
-        let mut ids: Vec<_> = self.dummies.iter().map(DummyMaterial::voter_id).collect();
-        ids.sort_unstable();
-        Ok(RevoteParams {
-            dummy_root: dummy_root(&ids)?,
-            dummy_count: u32::try_from(ids.len())
-                .map_err(|_| SdkError::InvalidInput("too many dummies"))?,
-            epoch_secs: self.epoch_secs,
-            dummies_min: self.dummies_min,
-            dummies_max: self.dummies_max,
-            max_epoch_intake: self.max_epoch_intake,
-            min_selected: self.min_selected,
-        })
-    }
 }
 
 pub struct Organizer {
@@ -92,8 +53,7 @@ impl Organizer {
     }
 
     /// Fills the params completely (fresh nonce, election id, committee, sorted deduplicated
-    /// census, dummy root), validates them against `trusted`, signs and POSTs. Enrolment is
-    /// closed by then: the census and the dummy list are fixed in the signed params (RH6).
+    /// census), validates them against `trusted`, signs and POSTs. Returns the params.
     pub async fn create_election(
         &self,
         spec: ElectionSpec,
@@ -132,7 +92,6 @@ impl Organizer {
             census_size: u32::try_from(census.len())
                 .map_err(|_| SdkError::InvalidInput("census too large"))?,
             committee,
-            revotes: spec.revotes.params()?,
         };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -146,7 +105,6 @@ impl Organizer {
                 params: params.clone(),
                 census,
                 organizer_sig,
-                dummies: spec.revotes.dummies,
             })
             .await?;
         if resp.election_id != params.election_id {
