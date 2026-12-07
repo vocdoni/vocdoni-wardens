@@ -396,12 +396,8 @@ pub enum HubStoreError {
     Schema(String),
 }
 
-/// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout, which is
-/// identical to version 1; version 2 adds `log_proofs` ([`MIGRATE_V1_TO_V2`]), version 3 the
-/// verified-tally tables ([`MIGRATE_V2_TO_V3`]), version 4 their write-once triggers and
-/// version 5 the Ready messages and complaints ([`MIGRATE_V4_TO_V5`]), version 6 Ready
-/// completeness, per-proof complaints, the quarantine and the tally deadline column, version 7
-/// census weights and the voter keys and signatures ([`MIGRATE_V6_TO_V7`]).
+/// Schema version kept in `PRAGMA user_version`; each `MIGRATE_*` step says what it adds.
+/// Version 0, the unversioned layout, equals version 1.
 pub const HUB_SCHEMA_VERSION: i64 = 7;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to

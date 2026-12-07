@@ -106,11 +106,9 @@ pub fn check_envelope(
     Ok(eligible)
 }
 
-/// Warden check of a batch before it is acked or stored: [`check_eligibility`] of every
-/// envelope, and [`check_proof`] in a verified election, in parallel; then no `pkgDigest` or
-/// `(voter_id, nonce)` twice. The error reported is the one of the lowest failing position.
-/// An unverified election's proofs are not checked: a hub's injected validator may demand
-/// one there, and a warden must not refuse what an honest hub admits.
+/// Warden check of a batch: every envelope eligible, no repeat, and in a verified election
+/// every proof valid; the lowest failing position is reported. Unverified proofs are skipped,
+/// so a warden never refuses what a hub with a stricter injected validator admitted.
 pub fn check_batch(
     params: &ElectionParams,
     census: &Census,

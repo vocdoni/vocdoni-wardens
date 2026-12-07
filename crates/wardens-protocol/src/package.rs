@@ -257,7 +257,7 @@ pub fn open_share_keyed(
     Ok((shares, k))
 }
 
-/// Submission envelope (D4.5): voter -> sequencer -> hub, never sent to wardens.
+/// Submission envelope (D4.5): voter -> sequencer -> hub -> wardens, logged as admitted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BallotEnvelope {
     pub package: Vec<u8>,

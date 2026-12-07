@@ -1,7 +1,6 @@
-//! Stand-in ballot and tally proofs for verified elections. A ballot proof is a tagged hash of
-//! the package digest and the voter's weight, so it binds every byte of the package (and so
-//! `e`) and the census weight like the real ballot STARK; a tally proof reveals its witness
-//! (see `WitnessTallyProver`).
+//! Stand-in proofs for verified elections. A ballot proof hashes the package digest and the
+//! census weight, so it binds both like the real ballot STARK; a tally proof reveals its
+//! witness (see `WitnessTallyProver`).
 use std::sync::Arc;
 
 use wardens_crypto::{Digest, Fp, SharedKey, warden_stream};
