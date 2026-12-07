@@ -3,7 +3,7 @@
 //! computes. Four ring identities (the key `t = A·s + e`, the
 //! decryption `v' − sᵀ·u'`, and the re-encryption `u = Aᵀ·r + e1`, `v = tᵀ·r + e2 + μ`) hold over
 //! `Z[X]/(X^256 + 1)` with range-checked quotients, checked by 2048 accumulators that evaluate
-//! them at the 256 roots of `X^256 + 1` (as T_poly, circuit STATEMENT.md §R-MLDSA).
+//! them at the 256 roots of `X^256 + 1` (`ballot::rq_ref`).
 
 use std::sync::Arc;
 

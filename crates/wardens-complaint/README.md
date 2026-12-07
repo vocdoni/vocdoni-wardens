@@ -4,9 +4,8 @@ Warden `i` cannot open a package when its ML-KEM-768 decapsulation of `ct_i` doe
 package's `h_i`. Verified mode then needs to exclude the package on one warden's word, which is only safe
 if that word is a proof. This crate proves it: a zero-knowledge STARK that the FIPS 203 decapsulation by
 warden `i`'s key does not reproduce `h_i`, revealing nothing else (no `m'`, no key, no shares), and the
-native code around it. Design: `vocdoni-wardens/docs/specs/2026-12-05-proven-complaints-design.md`; the
-relation is the one after the Fable audit (M4 option: no `J`, no `z`, no ceremony change), with KeyGen
-proved from `d` (audit L1).
+native code around it. The relation uses no `J`, no `z` and no ceremony change, and proves KeyGen from
+`d`.
 
 One complaint per proof. A complaint proves in 0.92 s on one thread (0.20 s on 32) and verifies in 26 ms at
 P16, with a 1.25 MB proof and 101.47 conjectured bits ([Measurements](#measurements)).
@@ -68,9 +67,9 @@ T_hash needs no bit columns: its limbs are 16-bit because T_keccak decomposes th
 forces equality. T_hash follows T_tmss and the tally PoC: one row per permutation, the 50 lane tuples
 received from T_keccak under the tag `0x1000 + 64·p + 2ℓ + io`, and one rule per input limb and row kind.
 
-T_cpoly follows T_poly (circuit STATEMENT.md §R-MLDSA): each ring identity `P ≡ 0 mod (X^256 + 1)` over
-the integers is checked at the 256 roots `w_k = ψ^(2k+1)` of `X^256 + 1` in Goldilocks by Horner
-accumulators `D` (first row 0, `D' = w_k·D + E`, last row `w_k·D + E + C(w_k) = 0`). The public polynomials
+T_cpoly: each ring identity `P ≡ 0 mod (X^256 + 1)` over the integers is checked at the 256 roots
+`w_k = ψ^(2k+1)` of `X^256 + 1` in Goldilocks by Horner accumulators `D` (first row 0,
+`D' = w_k·D + E`, last row `w_k·D + E + C(w_k) = 0`). The public polynomials
 are AIR constants evaluated at the roots: `A_ij(w_k)`, `t_i(w_k)`, `u'_j(w_k)`, `v'(w_k)`. Four identities
 (key ×3, decryption, `u` ×3, `v`) give 2048 accumulators.
 
@@ -172,9 +171,9 @@ Every constraint has degree ≤ 3.
   to their true values, and `CP-NOTBOTH` states "not both".
 - Binding to the key. For hash-derived `A`, a second small `(s', e')` with `t = A·s' + e'` needs a nonzero
   `(Δs, Δe) ∈ [−4, 4]^1536` with `A·Δs = Δe`: about 2^4869 candidates against 2^8985 images, so none exists
-  except with negligible probability over `ρ` (audit, statistical, ExpandA as a random oracle). So `m'`
+  except with negligible probability over `ρ` (statistical, ExpandA as a random oracle). So `m'`
   is the decryption under the warden's real `s`, which is KeyGen's: the decryption failure bound of an
-  honest key, 2^-164.8, holds for every warden (audit L1, closed).
+  honest key, 2^-164.8, holds for every warden.
 - Hashes. Each T_hash row is bound to T_keccak's permutation `p` by unique tags and fixed capacity zero;
   its rate limbs are constants, AIR constants (`H(ek)`, `i`, ctx, `h`), bus values from a unique sender,
   or `d`, which is free and pinned by `ρ`.
@@ -186,12 +185,12 @@ Every constraint has degree ≤ 3.
 - Bits. 101.47 conjectured at P16 (binding: batch combination) and 100.33 at P8 (query phase), with one
   bit of batch PoW on both: without it P16 has 100.47, so the bit is margin; at P8 the batch term does not
   bind and the bit changes nothing. Proven list-decoding bits are 59.97 (P16) and 50.95 (P8). Soundness
-  relies on the conjectured figure, as the ballot proof does (audit L5): a forged complaint would censor
+  relies on the conjectured figure, as the ballot proof does: a forged complaint would censor
   one ballot.
 
 ## Zero knowledge
 
-The witness is the warden's election-long key, proven on attacker-chosen statements (audit H2), so each
+The witness is the warden's election-long key, proven on attacker-chosen statements, so each
 proof must be zero knowledge on its own:
 
 - Hiding PCS. `HidingFriPcs` randomizes every committed matrix (traces, LogUp aux and quotient chunks) by
@@ -230,7 +229,7 @@ proof must be zero knowledge on its own:
 ## Wire format
 
 `COMPLAINT_PROOF_VERSION (0x63 for P8, 0x64 for P16) || postcard(BatchProof)`, never a ballot (`0x04`,
-`0x14`) or tally (`0x53`, `0x54`, `0x5D`, `0x5E`) version. The 4 MiB cap applies before decoding; any other version,
+`0x14`) or tally (`0x53`, `0x54`) version. The 4 MiB cap applies before decoding; any other version,
 trailing or missing bytes, and bytes that are not the decoded proof's own encoding (postcard accepts
 overlong varints; `wire_is_canonical`) are refused; `verify_complaint` catches panics and returns `Panic`. That catch
 does not help under `panic = "abort"` (and on wasm32, where unwinding is off by default), so robustness
@@ -266,7 +265,7 @@ constraints in the prover, which panics first.
   (ties of Decompress included); NTT round trip and FIPS zetas; KeyGen from `d` re-encodes ml-kem's `ek`,
   natively and from the circuit's KeyGen rows and CBD slots (`keygen_rows_match_ml_kem`);
   native encrypt, decrypt and `G` against ml-kem's deterministic encapsulation; native Decaps against
-  ml-kem's on the audit L3 ciphertexts (valid, a bit flipped in `c1` and in `c2`, all zero, all `0xFF`,
+  ml-kem's on the differential ciphertexts (valid, a bit flipped in `c1` and in `c2`, all zero, all `0xFF`,
   Decompress ties 512 and 8, valid for another key, random); in the circuit, the trace's `eqC` and the
   G row's `K'` against ml-kem's Decaps on the same ciphertexts; T_hash's rows against the sha3, shake and
   wardens crates. No ACVP or Wycheproof vectors: ml-kem 0.3.4's `tests/wycheproof.rs` reads them from
@@ -291,5 +290,5 @@ constraints in the prover, which panics first.
   permutations, `CP-KEY`) and add per complaint a T_cpoly part linked to `s` by a bus and nine
   permutations. Not done.
 - The wardens integration (Ready messages, freeze rule, gossip) is out of scope; `ek` and the package
-  are inputs the caller must take from the signed key set and the log (audit M4). The caller binds `ek`
+  are inputs the caller must take from the signed key set and the log. The caller binds `ek`
   to warden `i` through that key set and checks `1 ≤ i ≤ ν`; the crate only refuses `i = 0`.

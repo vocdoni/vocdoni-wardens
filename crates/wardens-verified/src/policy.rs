@@ -247,9 +247,7 @@ impl PolicyDir {
 #[cfg(test)]
 mod tests {
     use ballot::mode::BallotMode;
-    use ballot::params::Level;
     use ballot::testing::{Fixture, fixture};
-    use csp::CspSigningKey;
 
     use super::*;
 
@@ -271,11 +269,13 @@ mod tests {
         fixture(3, 2, mode(), 1, 2, seed)
     }
 
-    /// `p` with another CSP key: same election, another policy.
-    fn other_csp(p: &StarkElectionParams) -> StarkElectionParams {
-        let csp = CspSigningKey::from_seed(&[7; 32]).public_key();
-        StarkElectionParams::new(p.wardens.clone(), csp, p.mode, p.max_weight, Level::L0)
-            .expect("policy")
+    /// `p` with another `min_value_sum`: same election and packing, another policy.
+    fn other_mode(p: &StarkElectionParams) -> StarkElectionParams {
+        let mode = BallotMode {
+            min_value_sum: p.mode.min_value_sum + 1,
+            ..p.mode
+        };
+        StarkElectionParams::new(p.wardens.clone(), mode, p.max_weight).expect("policy")
     }
 
     fn dir(name: &str) -> (PathBuf, Arc<StarkValidator>, PolicyDir) {
@@ -332,13 +332,13 @@ mod tests {
         assert!(refused(&pd).contains("organizer signature"));
         assert!(v.get(&eid).is_none());
 
-        // Tampered body: the CSP key swapped under the organizer's signature of the original.
+        // Tampered body: the mode changed under the organizer's signature of the original.
         let (d, v, pd) = dir("policy-tampered");
         let sig = f
             .organizer
             .sign(POLICY_SIG_TAG, &body, &mut os_rng())
             .expect("sign");
-        let forged = envelope(&other_csp(p).encode(), &sig).expect("env");
+        let forged = envelope(&other_mode(p).encode(), &sig).expect("env");
         std::fs::write(d.join(&name), forged).expect("w");
         assert!(refused(&pd).contains("organizer signature"));
         assert!(v.get(&eid).is_none());
@@ -348,8 +348,7 @@ mod tests {
         let (d, v, pd) = dir("policy-mismatch");
         let mut w = g.policy.wardens.clone();
         w.election_id = eid;
-        let q = StarkElectionParams::new(w, g.policy.csp_pk.clone(), p.mode, 1, Level::L0)
-            .expect("policy");
+        let q = StarkElectionParams::new(w, p.mode, 1).expect("policy");
         let body = q.encode();
         let sig = g
             .organizer
@@ -375,7 +374,7 @@ mod tests {
         let f = election(14);
         write_policy(&d, &f.policy, &f.organizer).expect("write");
         assert_eq!(pd.scan().expect("scan").registered.len(), 1);
-        write_policy(&d, &other_csp(&f.policy), &f.organizer).expect("overwrite");
+        write_policy(&d, &other_mode(&f.policy), &f.organizer).expect("overwrite");
         refused(&pd);
         let registered = v.get(&f.policy.wardens.election_id).expect("registered");
         assert_eq!(registered.params(), &f.policy);

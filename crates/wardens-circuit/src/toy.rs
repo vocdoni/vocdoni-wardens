@@ -1,4 +1,4 @@
-//! S0 spike tables. `Table` is the enum dispatch every batch uses (`prove_batch` takes one AIR
+//! Toy tables. `Table` is the enum dispatch every batch uses (`prove_batch` takes one AIR
 //! type); later tables become new variants. Upstream hash AIRs are embedded unmodified, with
 //! wrapper columns after theirs and one bus send each. Every table joins the blind ring
 //! (`crate::blind`): its ring columns follow its own main and preprocessed columns.
@@ -369,7 +369,7 @@ mod tests {
 
     const CHILD_DIR_ENV: &str = "STARK_TOY_CHILD_DIR";
 
-    /// AC10(a) on the toy batch: the parent re-runs this test binary, whose child rebuilds the
+    /// On the toy batch, the parent re-runs this test binary, whose child rebuilds the
     /// setup and verifies; nothing is shared in memory with the prover.
     #[test]
     fn cross_process_verify() {

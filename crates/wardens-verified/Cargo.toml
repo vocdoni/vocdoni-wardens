@@ -8,30 +8,16 @@ publish.workspace = true
 
 [features]
 # FRI profile P8 instead of P16; every hub, warden, voter and verifier must be built alike.
-fri-p8 = [
-    "circuit/fri-p8",
-    "tally-poc/fri-p8",
-    "complaint/fri-p8",
-    "selection/fri-p8",
-    "zero/fri-p8",
-]
+fri-p8 = ["circuit/fri-p8", "tally-poc/fri-p8", "complaint/fri-p8"]
 # Multithreaded tally and complaint proving; recommended for deployments (README "Running a
 # verified deployment"). Not default, so workspace tests stay single-threaded.
-parallel = [
-    "tally-poc/parallel",
-    "complaint/parallel",
-    "selection/parallel",
-    "zero/parallel",
-]
+parallel = ["tally-poc/parallel", "complaint/parallel"]
 
 [dependencies]
 ballot.workspace = true
 circuit.workspace = true
 complaint.workspace = true
-csp.workspace = true
-selection.workspace = true
 tally-poc.workspace = true
-zero.workspace = true
 wardens-hub.workspace = true
 wardens-node.workspace = true
 wardens-protocol.workspace = true

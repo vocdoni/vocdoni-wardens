@@ -1,5 +1,6 @@
 //! Ballot mode rules and validation.
 use serde::{Deserialize, Serialize};
+use wardens_protocol::params::MAX_CENSUS_WEIGHT;
 
 use crate::params::PolicyError;
 
@@ -12,7 +13,7 @@ pub const VALUE_BITS: u32 = 20;
 /// Every cost, sum and comparison operand of a valid mode is below `2^INT_BITS`.
 pub const INT_BITS: u32 = 62;
 
-/// Ballot rules of an election, after davinci's ballot mode without `group_size` (spec F12).
+/// Ballot rules of an election, after davinci's ballot mode without `group_size`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BallotMode {
     pub num_fields: u8,
@@ -48,7 +49,7 @@ pub enum BallotError {
 }
 
 impl BallotMode {
-    /// The mode part of the policy checks (spec "Integer safety", F12); every product in u128.
+    /// The mode part of the policy checks; every product in u128.
     pub fn validate(&self, max_weight: u64) -> Result<(), PolicyError> {
         if self.num_fields == 0 || self.num_fields > MAX_NUM_FIELDS {
             return Err(PolicyError::NumFields);
@@ -77,7 +78,7 @@ impl BallotMode {
         if self.weighted && self.cost_from_weight {
             return Err(PolicyError::WeightedCostFromWeight);
         }
-        if max_weight == 0 || max_weight > csp::MAX_WEIGHT {
+        if max_weight == 0 || max_weight > MAX_CENSUS_WEIGHT {
             return Err(PolicyError::MaxWeight);
         }
         Ok(())
@@ -134,248 +135,9 @@ pub fn check_ballot(
     Ok(cost)
 }
 
-/// Nodes [`filler_ballot`] visits before it gives up; far above what any mode of up to eight
-/// fields needs, so `None` means no valid ballot in practice, and callers refuse the mode.
-pub const FILLER_BUDGET: usize = 1 << 20;
-
-/// The least valid ballot (lexicographically, values ascending) for `weight`, by a depth-first
-/// search over sorted ballots with exact bounds on the remaining cost; a ballot's cost and validity
-/// do not depend on the field order. `None` if there is none or the search exceeds its budget.
-pub fn filler_ballot(mode: &BallotMode, weight: u64, max_weight: u64) -> Option<Vec<u64>> {
-    if weight == 0 || weight > max_weight {
-        return None;
-    }
-    let limit = u128::from(if mode.cost_from_weight {
-        weight
-    } else {
-        mode.max_value_sum
-    });
-    let mut s = Filler {
-        mode,
-        e: u32::from(mode.cost_exponent),
-        lo: u128::from(mode.min_value_sum),
-        limit,
-        nodes: 0,
-        out: Vec::with_capacity(usize::from(mode.num_fields)),
-    };
-    s.dfs(mode.min_value, 0)?;
-    let v = s.out;
-    check_ballot(mode, &v, weight, max_weight).ok().map(|_| v)
-}
-
-struct Filler<'a> {
-    mode: &'a BallotMode,
-    e: u32,
-    lo: u128,
-    limit: u128,
-    nodes: usize,
-    out: Vec<u64>,
-}
-
-impl Filler<'_> {
-    fn pow(&self, v: u64) -> u128 {
-        u128::from(v).pow(self.e)
-    }
-
-    /// Least and greatest cost of `r` more fields, each at least `lb` (ascending, strictly under
-    /// `unique_values`); `None` if they cannot fit under `max_value`.
-    fn bounds(&self, lb: u64, r: u64) -> Option<(u128, u128)> {
-        let max = self.mode.max_value;
-        if r == 0 {
-            return Some((0, 0));
-        }
-        if self.mode.unique_values {
-            if lb.checked_add(r - 1)? > max {
-                return None;
-            }
-            let lo = (0..r).map(|t| self.pow(lb + t)).sum();
-            let hi = (0..r).map(|t| self.pow(max - t)).sum();
-            Some((lo, hi))
-        } else {
-            (lb <= max).then(|| (u128::from(r) * self.pow(lb), u128::from(r) * self.pow(max)))
-        }
-    }
-
-    /// Smallest `v` in `lb..=max_value` with `v^e >= target`.
-    fn root_at_least(&self, lb: u64, target: u128) -> Option<u64> {
-        let (mut a, mut b) = (lb, self.mode.max_value);
-        if self.pow(b) < target {
-            return None;
-        }
-        while a < b {
-            let m = a + (b - a) / 2;
-            if self.pow(m) >= target {
-                b = m
-            } else {
-                a = m + 1
-            }
-        }
-        Some(a)
-    }
-
-    /// Fills `out` from its current length with values from `lb` up; `Some` once it is full.
-    fn dfs(&mut self, lb: u64, cost: u128) -> Option<()> {
-        self.nodes += 1;
-        if self.nodes > FILLER_BUDGET {
-            return None;
-        }
-        let n = u64::from(self.mode.num_fields);
-        let r = n - self.out.len() as u64;
-        if r == 0 {
-            return (self.lo..=self.limit).contains(&cost).then_some(());
-        }
-        if lb > self.mode.max_value {
-            return None;
-        }
-        let step = u64::from(self.mode.unique_values);
-        // After this field, `r - 1` more from `v + step` up: their greatest cost does not depend
-        // on `v`, so the smallest useful `v` follows from `min_value_sum`.
-        let (_, hi_after) = self.bounds(lb + step, r - 1)?;
-        let need = self.lo.saturating_sub(cost + hi_after);
-        let mut v = self.root_at_least(lb, need)?;
-        loop {
-            let (lo_after, _) = self.bounds(v + step, r - 1)?;
-            if cost + self.pow(v) + lo_after > self.limit {
-                return None;
-            }
-            self.out.push(v);
-            if self.dfs(v + step, cost + self.pow(v)).is_some() {
-                return Some(());
-            }
-            self.out.pop();
-            if self.nodes > FILLER_BUDGET || v >= self.mode.max_value {
-                return None;
-            }
-            v += 1;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn filler_mode() -> BallotMode {
-        BallotMode {
-            num_fields: 4,
-            min_value: 0,
-            max_value: 3,
-            unique_values: false,
-            cost_exponent: 1,
-            max_value_sum: 12,
-            min_value_sum: 0,
-            cost_from_weight: false,
-            weighted: true,
-        }
-    }
-
-    #[test]
-    fn filler_ballot_finds_the_least_valid_ballot_or_none() {
-        let m = filler_mode();
-        assert_eq!(filler_ballot(&m, 1, 10), Some(vec![0, 0, 0, 0]));
-        let m7 = BallotMode {
-            min_value_sum: 7,
-            ..m
-        };
-        assert_eq!(filler_ballot(&m7, 1, 10), Some(vec![0, 1, 3, 3]));
-        // Squares summing to exactly 30 out of 0..=5: a greedy search misses [0, 1, 2, 5].
-        let sq = BallotMode {
-            max_value: 5,
-            cost_exponent: 2,
-            min_value_sum: 30,
-            max_value_sum: 30,
-            ..m
-        };
-        assert_eq!(filler_ballot(&sq, 1, 10), Some(vec![0, 1, 2, 5]));
-        let uniq = BallotMode {
-            unique_values: true,
-            ..sq
-        };
-        assert_eq!(filler_ballot(&uniq, 1, 10), Some(vec![0, 1, 2, 5]));
-        // 31 = 25 + 4 + 1 + 1 needs a repeat; 3 has no four distinct squares.
-        let thirty_one = BallotMode {
-            min_value_sum: 31,
-            max_value_sum: 31,
-            ..sq
-        };
-        check_ballot(
-            &thirty_one,
-            &filler_ballot(&thirty_one, 1, 10).unwrap(),
-            1,
-            10,
-        )
-        .unwrap();
-        let three = BallotMode {
-            min_value_sum: 3,
-            max_value_sum: 3,
-            ..uniq
-        };
-        assert_eq!(filler_ballot(&three, 1, 10), None);
-        // Four distinct values in 0..=2, and a minimum above the limit.
-        let narrow = BallotMode {
-            unique_values: true,
-            max_value: 2,
-            ..m
-        };
-        assert_eq!(filler_ballot(&narrow, 1, 10), None);
-        assert_eq!(
-            filler_ballot(
-                &BallotMode {
-                    min_value_sum: 13,
-                    ..m
-                },
-                1,
-                10
-            ),
-            None
-        );
-        // The cost limit is the weight: a low weight has no valid ballot.
-        let w = BallotMode {
-            cost_from_weight: true,
-            weighted: false,
-            min_value_sum: 2,
-            ..m
-        };
-        assert_eq!(filler_ballot(&w, 2, 10), Some(vec![0, 0, 0, 2]));
-        assert_eq!(filler_ballot(&w, 1, 10), None);
-        assert_eq!(filler_ballot(&w, 11, 10), None, "weight above max_weight");
-        // Every result is valid, across many small modes.
-        for e in 1..=3u8 {
-            for lo in 0..20u64 {
-                for unique in [false, true] {
-                    let m = BallotMode {
-                        cost_exponent: e,
-                        min_value_sum: lo,
-                        max_value_sum: lo + (lo % 3),
-                        unique_values: unique,
-                        max_value: 4,
-                        ..m
-                    };
-                    if let Some(v) = filler_ballot(&m, 1, 10) {
-                        check_ballot(&m, &v, 1, 10).unwrap();
-                    } else {
-                        assert!(!any_valid(&m), "{m:?}");
-                    }
-                }
-            }
-        }
-    }
-
-    /// Exhaustive check over every ballot of a small mode.
-    fn any_valid(m: &BallotMode) -> bool {
-        let n = usize::from(m.num_fields);
-        let k = m.max_value - m.min_value + 1;
-        (0..k.pow(n as u32)).any(|mut c| {
-            let v: Vec<u64> = (0..n)
-                .map(|_| {
-                    let x = m.min_value + c % k;
-                    c /= k;
-                    x
-                })
-                .collect();
-            check_ballot(m, &v, 1, 10).is_ok()
-        })
-    }
 
     fn mode(
         n: u8,

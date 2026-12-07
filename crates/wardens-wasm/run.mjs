@@ -17,14 +17,14 @@ const t0 = now();
 const { prove_timed, memory_bytes } = createRequire(import.meta.url)(pkgPath);
 const loadMs = now() - t0;
 const read = (name) => readFileSync(join(dir, name));
-const [policy, pkg, witness, credential] =
-  ['policy.bin', 'package.bin', 'witness.bin', 'credential.bin'].map(read);
+const [policy, pkg, witness] = ['policy.bin', 'package.bin', 'witness.bin'].map(read);
+const weight = BigInt(read('weight.txt').toString().trim());
 
 const walls = [];
 let last;
 for (let run = 1; run <= runs; run++) {
   const start = now();
-  const out = prove_timed(policy, pkg, witness, credential, now);
+  const out = prove_timed(policy, pkg, witness, weight, now);
   const wall = now() - start;
   walls.push(wall);
   last = out.proof;

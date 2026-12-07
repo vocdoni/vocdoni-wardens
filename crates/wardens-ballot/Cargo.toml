@@ -12,18 +12,14 @@ testing = ["dep:rand"]
 [dependencies]
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
-csp.workspace = true
 blake3.workspace = true
 serde.workspace = true
 postcard.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true
-rand_core.workspace = true
 rand = { workspace = true, optional = true }
 
 [dev-dependencies]
-ml-dsa.workspace = true
 shake.workspace = true
-serde_json.workspace = true
 hex.workspace = true
 rand.workspace = true

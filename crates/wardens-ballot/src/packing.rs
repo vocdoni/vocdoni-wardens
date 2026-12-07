@@ -1,4 +1,4 @@
-//! Packing of votes into field elements (spec §Packing, F6, F12).
+//! Packing of votes into field elements.
 //!
 //! Field j goes to lane `j / k`, slot `j % k`, as `t_j · 2^(B·slot)` with
 //! `t_j = weighted ? weight · v_j : v_j`. `B` is the bit length of the largest slot tally, so
@@ -180,7 +180,7 @@ impl Packing {
     }
 
     /// Splits each lane tally into its `k` slots of `B` bits: the per-field tally sums. A set bit
-    /// above `k·B` or a non-zero slot beyond field `n−1` is an error, never truncated (F12).
+    /// above `k·B` or a non-zero slot beyond field `n−1` is an error, never truncated.
     pub fn decode_tally(
         &self,
         num_fields: u8,
@@ -250,6 +250,7 @@ pub fn wardens_shape(
 mod tests {
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
+    use wardens_protocol::params::MAX_CENSUS_WEIGHT;
 
     use super::*;
 
@@ -293,19 +294,19 @@ mod tests {
 
     #[test]
     fn oversized_tally_is_rejected_without_overflow() {
-        // F6: T_max ≈ 2^72 must not wrap into an accepted packing.
+        // T_max ≈ 2^72 must not wrap into an accepted packing.
         let m = mode(1, (1 << 20) - 1, true);
         assert_eq!(
-            Packing::derive(&m, csp::MAX_WEIGHT, 1_000_000),
+            Packing::derive(&m, MAX_CENSUS_WEIGHT, 1_000_000),
             Err(PolicyError::Packing)
         );
         assert_eq!(
-            wardens_shape(&m, csp::MAX_WEIGHT, 1_000_000),
+            wardens_shape(&m, MAX_CENSUS_WEIGHT, 1_000_000),
             Err(PolicyError::Packing)
         );
         // 2049 voters push T_max past 2^63.
         assert_eq!(
-            Packing::derive(&m, csp::MAX_WEIGHT, 2049),
+            Packing::derive(&m, MAX_CENSUS_WEIGHT, 2049),
             Err(PolicyError::Packing)
         );
         assert_eq!(
@@ -324,14 +325,14 @@ mod tests {
         let max = (1 << 20) - 1;
         let m = mode(3, max, true);
         let census = 2048u32;
-        let p = Packing::derive(&m, csp::MAX_WEIGHT, census).unwrap();
+        let p = Packing::derive(&m, MAX_CENSUS_WEIGHT, census).unwrap();
         assert_eq!((p.bits, p.slots, p.lanes), (63, 1, 3));
-        let lanes = p.pack(&m, &[max; 3], csp::MAX_WEIGHT).unwrap();
+        let lanes = p.pack(&m, &[max; 3], MAX_CENSUS_WEIGHT).unwrap();
         let mut acc = vec![0u64; 3];
         add_lanes(&mut acc, &lanes, u64::from(census));
-        let s_max = max * csp::MAX_WEIGHT;
+        let s_max = max * MAX_CENSUS_WEIGHT;
         assert_eq!(p.decode_tally(3, &acc).unwrap(), vec![s_max * 2048; 3]);
-        assert_eq!(p.lane_max(Packing::slot_max(&m, csp::MAX_WEIGHT)), s_max);
+        assert_eq!(p.lane_max(Packing::slot_max(&m, MAX_CENSUS_WEIGHT)), s_max);
     }
 
     #[test]
@@ -342,7 +343,7 @@ mod tests {
             let weighted = rng.random_bool(0.5);
             let max = rng.random_range(1..(1u64 << 20));
             let max_weight = if weighted {
-                rng.random_range(1..=csp::MAX_WEIGHT)
+                rng.random_range(1..=MAX_CENSUS_WEIGHT)
             } else {
                 1
             };

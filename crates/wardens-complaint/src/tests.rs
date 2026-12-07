@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use ballot::keccak_ref::keccak_f1600;
-use circuit::blind::{BLIND_RING, unmasked_terminal_with};
+use circuit::blind::{BLIND_RING, unmasked_terminal};
 use circuit::config::LOG_BLOWUP;
 use circuit::stark::StarkError;
 use p3_air::symbolic::AirLayout;
@@ -22,7 +22,7 @@ use crate::Val;
 use crate::cpoly::*;
 use crate::groups::with_disabled;
 use crate::hash::*;
-use crate::native::tests::{encaps, keypair, l3_ciphertexts};
+use crate::native::tests::{differential_ciphertexts, encaps, keypair};
 use crate::native::*;
 use crate::proof::*;
 
@@ -299,14 +299,14 @@ fn copied_ciphertext_is_a_valid_complaint_revealing_nothing() {
     }
 }
 
-/// Audit L3 ciphertexts: the trace's `eqC` and the G row's `K'` against ml-kem's Decaps.
+/// The differential ciphertexts: the trace's `eqC` and the G row's `K'` against ml-kem's Decaps.
 #[test]
 fn decaps_differential_in_the_circuit() {
     let (seed, pk) = keypair(22);
     let (_, other) = keypair(23);
     let sk = SecretKey::from_seed(&seed, &pk).unwrap();
     let dk = KemDecapsKey::from_seed(&seed);
-    for (what, ct) in l3_ciphertexts(&pk, &other) {
+    for (what, ct) in differential_ciphertexts(&pk, &other) {
         let p = Public::new(&pk.ek, &ct, INDEX, &CTX, &[0x5A; 32]).unwrap();
         let (cv, hv) = Witness::new(&p, sk.clone()).values(&p);
         let t = traces(&p, &cv, &hv);
@@ -330,7 +330,7 @@ fn decaps_differential_in_the_circuit() {
 fn tie_and_all_ff_ciphertexts_are_valid_complaints() {
     let (seed, pk) = keypair(22);
     let (_, other) = keypair(23);
-    for (what, ct) in l3_ciphertexts(&pk, &other) {
+    for (what, ct) in differential_ciphertexts(&pk, &other) {
         if what != "decompress ties" && what != "all 0xFF" {
             continue;
         }
@@ -403,17 +403,7 @@ fn wire_is_strict() {
     let (p, proof) = proved();
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
-    for version in [
-        circuit::wire::PROOF_VERSION,
-        0x54,
-        0x53,
-        0x5D,
-        0x5E,
-        0x73,
-        0x74,
-        0x85,
-        0x86,
-    ] {
+    for version in [circuit::wire::PROOF_VERSION, 0x54, 0x53] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(
@@ -481,15 +471,7 @@ fn terminals_are_masked() {
         (0..3)
             .map(|i| {
                 let published = proof.lookup_terminals[i].as_ref().map(|t| t.0);
-                let own = unmasked_terminal_with(
-                    &public_config(),
-                    &st.tables,
-                    i,
-                    &t,
-                    &st.pvs,
-                    &proof,
-                    &pd.common,
-                );
+                let own = unmasked_terminal(&st.tables, i, &t, &st.pvs, &proof, &pd.common);
                 assert!(own.is_some() && published.is_some(), "table {i}");
                 (published, own)
             })

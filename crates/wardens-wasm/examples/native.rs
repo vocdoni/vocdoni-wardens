@@ -11,12 +11,16 @@ fn main() {
     let dir = PathBuf::from(args.next().unwrap_or("target/wasm-fixture".into()));
     let runs: usize = args.next().map_or(3, |r| r.parse().expect("runs"));
     let read = |name: &str| std::fs::read(dir.join(name)).expect(name);
-    let inputs = ["policy.bin", "package.bin", "witness.bin", "credential.bin"].map(read);
+    let inputs = ["policy.bin", "package.bin", "witness.bin"].map(read);
+    let weight: u64 = (String::from_utf8(read("weight.txt")).expect("weight.txt"))
+        .trim()
+        .parse()
+        .expect("weight");
     let start = Instant::now();
     let now = || start.elapsed().as_secs_f64() * 1e3;
     for run in 1..=runs {
         let t0 = now();
-        let (proof, t) = prove_timed(&inputs[0], &inputs[1], &inputs[2], &inputs[3], &now)
+        let (proof, t) = prove_timed(&inputs[0], &inputs[1], &inputs[2], weight, &now)
             .unwrap_or_else(|e| panic!("prove: {e}"));
         let wall = now() - t0;
         let kind = if run == 1 { "cold" } else { "warm" };

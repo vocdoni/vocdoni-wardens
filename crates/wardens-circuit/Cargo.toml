@@ -10,7 +10,6 @@ publish.workspace = true
 ballot.workspace = true
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
-csp.workspace = true
 zeroize.workspace = true
 p3-air.workspace = true
 p3-batch-stark.workspace = true
@@ -35,7 +34,7 @@ thiserror.workspace = true
 p3-security = { workspace = true, optional = true }
 
 [features]
-# FRI profile P16 instead of the default P8; prover and verifier must be built alike.
+# FRI profile P8 instead of the default P16; prover and verifier must be built alike.
 fri-p8 = []
 # `security`: the soundness-bit computation for other statements (the tally PoC).
 security = ["dep:p3-security"]

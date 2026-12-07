@@ -1,9 +1,7 @@
-//! Native Keccak-f[1600] and a SHAKE sponge that records every permutation input state, the
-//! witness the Keccak and sponge tables are built from (lane index `x + 5y`, bytes LE in a lane).
+//! Native Keccak-f[1600] (lane index `x + 5y`, bytes LE in a lane), the permutation T_keccak
+//! proves, and SHAKE256 over it.
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// SHAKE128 rate in bytes.
-pub const RATE_SHAKE128: usize = 168;
 /// SHAKE256 rate in bytes.
 pub const RATE_SHAKE256: usize = 136;
 /// SHAKE domain-separation and first padding bit (FIPS 202 `1111` then pad10*1).
@@ -73,34 +71,21 @@ pub fn keccak_f1600(s: &mut [u64; 25]) {
     }
 }
 
-/// A SHAKE128/SHAKE256 sponge at the permutation level. Every call of the permutation pushes
-/// its input state to `perm_inputs`, in order.
+/// A SHAKE256 sponge at the permutation level.
 #[derive(Zeroize, ZeroizeOnDrop)]
-pub struct Sponge {
+struct Sponge {
     state: [u64; 25],
-    rate: usize,
     pos: usize,
     squeezing: bool,
-    perm_inputs: Vec<[u64; 25]>,
 }
 
 impl Sponge {
-    fn new(rate: usize) -> Sponge {
+    fn new() -> Sponge {
         Sponge {
             state: [0; 25],
-            rate,
             pos: 0,
             squeezing: false,
-            perm_inputs: Vec::new(),
         }
-    }
-
-    pub fn shake128() -> Sponge {
-        Sponge::new(RATE_SHAKE128)
-    }
-
-    pub fn shake256() -> Sponge {
-        Sponge::new(RATE_SHAKE256)
     }
 
     fn xor_byte(&mut self, i: usize, b: u8) {
@@ -115,55 +100,45 @@ impl Sponge {
             .map_or(0, |lane| (lane >> (8 * (i % 8))) as u8)
     }
 
-    fn permute(&mut self) {
-        self.perm_inputs.push(self.state);
-        keccak_f1600(&mut self.state);
-    }
-
     /// Absorbs `data`. Absorbing after the first squeeze is ignored (SHAKE has no duplex mode
     /// here), which callers never do.
-    pub fn absorb(&mut self, data: &[u8]) {
+    fn absorb(&mut self, data: &[u8]) {
         if self.squeezing {
             return;
         }
         for &b in data {
             self.xor_byte(self.pos, b);
             self.pos += 1;
-            if self.pos == self.rate {
-                self.permute();
+            if self.pos == RATE_SHAKE256 {
+                keccak_f1600(&mut self.state);
                 self.pos = 0;
             }
         }
     }
 
     /// Squeezes `out.len()` bytes; the first call pads and permutes.
-    pub fn squeeze(&mut self, out: &mut [u8]) {
+    fn squeeze(&mut self, out: &mut [u8]) {
         if !self.squeezing {
             self.xor_byte(self.pos, SHAKE_PAD);
-            self.xor_byte(self.rate - 1, 0x80);
-            self.permute();
+            self.xor_byte(RATE_SHAKE256 - 1, 0x80);
+            keccak_f1600(&mut self.state);
             self.pos = 0;
             self.squeezing = true;
         }
         for o in out.iter_mut() {
-            if self.pos == self.rate {
-                self.permute();
+            if self.pos == RATE_SHAKE256 {
+                keccak_f1600(&mut self.state);
                 self.pos = 0;
             }
             *o = self.byte(self.pos);
             self.pos += 1;
         }
     }
-
-    /// Input states of every permutation called so far.
-    pub fn perm_inputs(&self) -> &[[u64; 25]] {
-        &self.perm_inputs
-    }
 }
 
 /// SHAKE256 of `data`, filling `out`.
 pub fn shake256(data: &[u8], out: &mut [u8]) {
-    let mut s = Sponge::shake256();
+    let mut s = Sponge::new();
     s.absorb(data);
     s.squeeze(out);
 }
@@ -171,7 +146,7 @@ pub fn shake256(data: &[u8], out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
+    use shake::{ExtendableOutput, Shake256, Update, XofReader};
 
     fn data(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i * 31 + 7) as u8).collect()
@@ -203,13 +178,13 @@ mod tests {
     }
 
     #[test]
-    fn shake128_and_split_calls_equal_shake_crate() {
+    fn split_calls_equal_shake_crate() {
         let msg = data(400);
         let mut want = vec![0u8; 840];
-        let mut h = Shake128::default();
+        let mut h = Shake256::default();
         h.update(&msg);
         h.finalize_xof().read(&mut want);
-        let mut s = Sponge::shake128();
+        let mut s = Sponge::new();
         s.absorb(&msg[..33]);
         s.absorb(&msg[33..]);
         let mut got = vec![0u8; 840];
@@ -217,32 +192,5 @@ mod tests {
         s.squeeze(a);
         s.squeeze(b);
         assert_eq!(got, want);
-    }
-
-    #[test]
-    fn perm_inputs_chain_through_the_permutation() {
-        // 832 bytes = 6 full blocks + 16: seven permutations, each input = previous output ^ block.
-        let msg = data(832);
-        let mut s = Sponge::shake256();
-        s.absorb(&msg);
-        let mut out = [0u8; 48];
-        s.squeeze(&mut out);
-        let inputs = s.perm_inputs().to_vec();
-        assert_eq!(inputs.len(), 7);
-        let mut padded = msg.clone();
-        padded.resize(7 * RATE_SHAKE256, 0);
-        padded[832] ^= SHAKE_PAD;
-        padded[7 * RATE_SHAKE256 - 1] ^= 0x80;
-        let mut st = [0u64; 25];
-        for (p, input) in inputs.iter().enumerate() {
-            for (l, lane) in st.iter_mut().enumerate().take(RATE_SHAKE256 / 8) {
-                let o = p * RATE_SHAKE256 + 8 * l;
-                *lane ^= u64::from_le_bytes(padded[o..o + 8].try_into().unwrap());
-            }
-            assert_eq!(&st, input, "perm {p}");
-            keccak_f1600(&mut st);
-        }
-        let first: Vec<u8> = st.iter().flat_map(|l| l.to_le_bytes()).take(48).collect();
-        assert_eq!(first, out);
     }
 }

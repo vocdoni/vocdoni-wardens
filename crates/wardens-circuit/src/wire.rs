@@ -5,10 +5,9 @@ use p3_batch_stark::BatchProof;
 
 use crate::config::Config;
 
-/// `0x05` for the P8 profile, `0x15` for P16 (ballot proof v4, the hidden handle). A proof of
-/// the other profile or of another statement (package v3: `0x04`, `0x14`; v2: `0x03`, `0x13`)
-/// gets `WireError::Version`, not a verify failure.
-pub const PROOF_VERSION: u8 = if cfg!(feature = "fri-p8") { 0x05 } else { 0x15 };
+/// `0x06` for the P8 profile, `0x16` for P16. A proof of the other profile or of an earlier
+/// statement (`0x01` to `0x05`, `0x12` to `0x15`) gets `WireError::Version`, not a verify failure.
+pub const PROOF_VERSION: u8 = if cfg!(feature = "fri-p8") { 0x06 } else { 0x16 };
 pub const MAX_PROOF_BYTES: usize = 8 << 20;
 
 #[derive(Debug, thiserror::Error)]
@@ -243,10 +242,10 @@ mod tests {
     #[test]
     fn wrong_version_is_rejected() {
         let f = fixture();
-        let other = if cfg!(feature = "fri-p8") { 0x15 } else { 0x05 };
-        // 0x02, 0x12: another public-value layout; 0x03, 0x13: the package v2 statement;
-        // 0x04, 0x14: the package v3 statement (public voter_id).
-        for v in [0, 1, 0x02, 0x12, 0x03, 0x13, 0x04, 0x14, other, 0xff] {
+        let other = if cfg!(feature = "fri-p8") { 0x16 } else { 0x06 };
+        // Every byte an earlier ballot statement used, the other profile and two never used.
+        let earlier = [0x01, 0x02, 0x03, 0x04, 0x05, 0x12, 0x13, 0x14, 0x15];
+        for v in earlier.into_iter().chain([other, 0, 0xff]) {
             let mut bytes = f.bytes.clone();
             bytes[0] = v;
             assert!(matches!(decode_proof(&bytes), Err(WireError::Version(x)) if x == v));

@@ -30,13 +30,8 @@ pub type Config = StarkConfig<Pcs, Challenge, Challenger>;
 pub use profile::*;
 
 /// FRI profile P16 (default) or P8 (feature `fri-p8`). A build has one, so neither a proof nor
-/// a policy can pick the verifier's parameters; prover and verifier builds must agree.
-///
-/// P16 is the default because it has more security margin: about 101-102 conjectured and 60
-/// proven bits against P8's 100.3 and 51, with a third smaller proof (1.5 MB vs 2.2 MB). Its cost
-/// is about twice the proving time and memory (~1 GB of WASM memory from 6 wardens up). Build
-/// with `--features fri-p8` where browser speed or memory matters more (low-end phones): P8 still
-/// meets the 100-bit conjectured target.
+/// a policy can pick the verifier's parameters; prover and verifier builds must agree. P16 has
+/// more proven bits and a smaller proof; P8 proves faster in less memory (README "FRI profiles").
 #[cfg(feature = "fri-p8")]
 mod profile {
     pub const PROFILE: &str = "P8";
@@ -92,65 +87,6 @@ pub(crate) fn hedge(mix: &[u8; 32], domain: u8) -> Result<[u8; 32], ConfigError>
     ))
 }
 
-/// A statement's FRI query count and proof-of-work bits at every grinding site. The ballot proof
-/// uses `BALLOT`; a chunked statement raises its sites so the chunks compose (selection README
-/// §Soundness). Prover and verifier must use the same profile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Profile {
-    pub queries: usize,
-    pub batch_pow: usize,
-    pub query_pow: usize,
-    pub commit_pow: usize,
-    /// Before the LogUp challenges.
-    pub lookup_pow: usize,
-    /// Before the DEEP out-of-domain point.
-    pub ood_pow: usize,
-}
-
-impl Profile {
-    pub const BALLOT: Self = Self {
-        queries: NUM_QUERIES,
-        batch_pow: BATCH_POW_BITS,
-        query_pow: QUERY_POW_BITS,
-        commit_pow: COMMIT_POW_BITS,
-        lookup_pow: 0,
-        ood_pow: 0,
-    };
-
-    pub const fn with_batch_pow(batch_pow: usize) -> Self {
-        Self {
-            batch_pow,
-            ..Self::BALLOT
-        }
-    }
-
-    /// `self`; panics, at compile time in a `const`, if a site has 32 bits or more (p3-challenger
-    /// asserts `bits < usize::BITS`, 32 on wasm32).
-    pub const fn checked(self) -> Self {
-        assert!(
-            self.batch_pow < 32
-                && self.query_pow < 32
-                && self.commit_pow < 32
-                && self.lookup_pow < 32
-                && self.ood_pow < 32
-        );
-        self
-    }
-
-    pub const fn fri<M>(&self, mmcs: M) -> FriParameters<M> {
-        FriParameters {
-            log_blowup: LOG_BLOWUP,
-            log_final_poly_len: 0,
-            max_log_arity: 1,
-            num_queries: self.queries,
-            batch_proof_of_work_bits: self.batch_pow,
-            commit_proof_of_work_bits: self.commit_pow,
-            query_proof_of_work_bits: self.query_pow,
-            mmcs,
-        }
-    }
-}
-
 pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
     fri_parameters_with(mmcs, BATCH_POW_BITS)
 }
@@ -158,14 +94,23 @@ pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
 /// The profile's FRI parameters with another batch PoW, for statements taller than the ballot's
 /// (the batch-combination term loses a bit per doubling of the trace).
 pub const fn fri_parameters_with<M>(mmcs: M, batch_pow_bits: usize) -> FriParameters<M> {
-    Profile::with_batch_pow(batch_pow_bits).fri(mmcs)
+    FriParameters {
+        log_blowup: LOG_BLOWUP,
+        log_final_poly_len: 0,
+        max_log_arity: 1,
+        num_queries: NUM_QUERIES,
+        batch_proof_of_work_bits: batch_pow_bits,
+        commit_proof_of_work_bits: COMMIT_POW_BITS,
+        query_proof_of_work_bits: QUERY_POW_BITS,
+        mmcs,
+    }
 }
 
 fn config_from_seeds(
     mmcs_seed: [u8; 32],
     pcs_seed: [u8; 32],
     codewords: usize,
-    profile: &Profile,
+    batch_pow_bits: usize,
 ) -> Config {
     let mmcs = Mmcs::new(
         FieldHash::new(Blake3),
@@ -173,7 +118,7 @@ fn config_from_seeds(
         0,
         StdRng::from_seed(mmcs_seed),
     );
-    let fri = profile.checked().fri(ChallengeMmcs::new(mmcs.clone()));
+    let fri = fri_parameters_with(ChallengeMmcs::new(mmcs.clone()), batch_pow_bits);
     let pcs = Pcs::new(
         Dft::default(),
         mmcs,
@@ -182,8 +127,6 @@ fn config_from_seeds(
         StdRng::from_seed(pcs_seed),
     );
     Config::new(pcs, Challenger::from_hasher(vec![], Blake3))
-        .with_lookup_proof_of_work_bits(profile.lookup_pow)
-        .with_ood_proof_of_work_bits(profile.ood_pow)
 }
 
 /// The only config `stark::prove` accepts: Merkle salts and random codewords come from OS
@@ -203,11 +146,6 @@ impl ProverConfig {
     /// `from_os` with batch PoW `B`; the verifier must use `PublicConfig::with_batch_pow::<B>`.
     pub fn from_os_with_batch_pow<const B: usize>() -> Result<Self, ConfigError> {
         const { assert!(B < 32) };
-        Self::from_os_with(&Profile::with_batch_pow(B))
-    }
-
-    /// `from_os` under `profile`; the verifier must use `PublicConfig::with(profile)`.
-    pub fn from_os_with(profile: &Profile) -> Result<Self, ConfigError> {
         let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
         for seed in seeds.iter_mut() {
             getrandom::fill(seed).map_err(ConfigError::Entropy)?;
@@ -216,7 +154,7 @@ impl ProverConfig {
             seeds[0],
             seeds[1],
             NUM_RANDOM_CODEWORDS,
-            profile,
+            B,
         )))
     }
 
@@ -224,11 +162,6 @@ impl ProverConfig {
     /// broken OS RNG alone cannot give two statements over a long-lived secret the same salts.
     pub fn hedged_with_batch_pow<const B: usize>(mix: &[u8; 32]) -> Result<Self, ConfigError> {
         const { assert!(B < 32) };
-        Self::hedged_with(&Profile::with_batch_pow(B), mix)
-    }
-
-    /// `hedged_with_batch_pow` under `profile`.
-    pub fn hedged_with(profile: &Profile, mix: &[u8; 32]) -> Result<Self, ConfigError> {
         let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
         for (i, seed) in (0u8..).zip(seeds.iter_mut()) {
             *seed = hedge(mix, i)?;
@@ -237,7 +170,7 @@ impl ProverConfig {
             seeds[0],
             seeds[1],
             NUM_RANDOM_CODEWORDS,
-            profile,
+            B,
         )))
     }
 
@@ -252,7 +185,7 @@ impl ProverConfig {
             s,
             t,
             NUM_RANDOM_CODEWORDS,
-            &Profile::BALLOT,
+            BATCH_POW_BITS,
         ))
     }
 
@@ -269,16 +202,11 @@ impl PublicConfig {
     /// The public config of a statement proved with `ProverConfig::from_os_with_batch_pow::<B>`.
     pub fn with_batch_pow<const B: usize>() -> Self {
         const { assert!(B < 32) };
-        Self::with(&Profile::with_batch_pow(B))
-    }
-
-    /// The public config of a statement proved under `profile`.
-    pub fn with(profile: &Profile) -> Self {
         Self(config_from_seeds(
             PUBLIC_SETUP_SEED,
             PUBLIC_SETUP_SEED,
             NUM_RANDOM_CODEWORDS,
-            profile,
+            B,
         ))
     }
 
@@ -297,14 +225,11 @@ impl Default for PublicConfig {
 /// degree is refused.
 #[cfg(test)]
 pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
-    ProverConfig(config_from_seeds([3; 32], [4; 32], n, &Profile::BALLOT))
+    ProverConfig(config_from_seeds([3; 32], [4; 32], n, BATCH_POW_BITS))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use ballot::cspvk::CspVk;
     use ballot::mode::BallotMode;
     use ballot::testing::fixture;
     use p3_batch_stark::BatchProof;
@@ -321,15 +246,16 @@ mod tests {
     use crate::statement::Statement;
     use crate::wire::{decode_proof, encode_proof};
 
-    /// F2's (ν, θ, n, max_weight, L): the bound depends only on the largest height and on log2
-    /// of the summed widths, and these reach both Keccak heights (ν = 9, 10), the widest T_tmss
-    /// (L = 6) and the widest T_ballot (n = 8).
-    const SHAPES: [(u8, u8, u8, u64, u8); 8] = [
+    /// Shapes (ν, θ, n, max_weight, L): the bound depends only on the largest height and on log2
+    /// of the summed widths, and these reach every Keccak height (ν = 5, 6, 10, 11), the widest
+    /// T_tmss (L = 6) and the widest T_ballot (n = 8).
+    const SHAPES: [(u8, u8, u8, u64, u8); 9] = [
         (1, 1, 1, 1 << 30, 1),
         (5, 3, 2, 1 << 30, 2),
         (5, 5, 6, 1 << 30, 6),
-        (9, 9, 6, 1 << 30, 6),
+        (6, 6, 6, 1 << 30, 6),
         (10, 10, 6, 1 << 30, 6),
+        (11, 11, 6, 1 << 30, 6),
         (16, 16, 1, 1 << 30, 1),
         (16, 16, 6, 1 << 30, 6),
         (16, 16, 8, 1 << 20, 4),
@@ -354,9 +280,8 @@ mod tests {
     fn instance(nu: u8, theta: u8, n: u8, max_weight: u64, lanes: u8) -> Instance {
         let f = fixture(nu, theta, mode(n), max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
-        let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
-        let st = Statement::new(&f.policy, &vk).unwrap();
-        assert_eq!(st.tables.len(), 6, "the L0 batch has six tables");
+        let st = Statement::new(&f.policy).unwrap();
+        assert_eq!(st.tables.len(), 3, "the batch has three tables");
         crate::security::instance(&st.tables, &st.heights)
     }
 
@@ -364,7 +289,7 @@ mod tests {
         conj >= 100.0 && ldr >= MIN_PROVEN_LDR_BITS
     }
 
-    /// F2: conjectured >= 100 bits and the profile's proven list-decoding floor on the real L0
+    /// Conjectured >= 100 bits and the profile's proven list-decoding floor on the real
     /// tables, LogUp fingerprint term included; one query fewer fails at some shape.
     #[test]
     fn security_bound_holds_on_supported_shapes() {
@@ -468,8 +393,8 @@ mod tests {
         let (_, pkg, w) = f.ballot(0, &[3, 0, 2, 1], 3, &mut StdRng::seed_from_u64(8));
         let c = ElectionCircuit::new(f.policy.clone()).unwrap();
         let cfg = ProverConfig::from_os().unwrap();
-        let bytes = c.prove(&cfg, &pkg, &w, &f.credential(0, 3)).unwrap();
-        c.verify(&pkg, &bytes).unwrap();
+        let bytes = c.prove(&cfg, &pkg, &w, 3).unwrap();
+        c.verify(&pkg, 3, &bytes).unwrap();
         let shift = Val::from_u64(1 << 32);
         let tampers: [fn(&mut BatchProof<Config>, Val); 2] = [
             |p, d| p.opening_proof.1.query_pow_witness += d,
@@ -478,7 +403,7 @@ mod tests {
         for tamper in tampers {
             let mut p = decode_proof(&bytes).unwrap();
             tamper(&mut p, shift);
-            match c.verify(&pkg, &encode_proof(&p).unwrap()) {
+            match c.verify(&pkg, 3, &encode_proof(&p).unwrap()) {
                 Err(VerifyError::Stark(StarkError::Verify(e))) => {
                     assert!(e.contains("PowWitness"), "{e}")
                 }

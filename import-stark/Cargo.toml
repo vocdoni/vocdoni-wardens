@@ -13,16 +13,12 @@ publish = false
 ballot = { path = "crates/ballot" }
 circuit = { path = "crates/circuit" }
 complaint = { path = "crates/complaint" }
-node = { path = "crates/node" }
-selection = { path = "crates/selection" }
 tally-poc = { path = "crates/tally-poc" }
-zero = { path = "crates/zero" }
-wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
-wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
-wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
-wardens-node = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
-wardens-sdk = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
-csp = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "4ff70ed8852097faf66cd8047e56b99f99f9178f" }
+wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "f30f59fe6c671e4a04afcf05e51baa26e9e27219" }
+wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "f30f59fe6c671e4a04afcf05e51baa26e9e27219" }
+wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "f30f59fe6c671e4a04afcf05e51baa26e9e27219" }
+wardens-node = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "f30f59fe6c671e4a04afcf05e51baa26e9e27219" }
+wardens-sdk = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "f30f59fe6c671e4a04afcf05e51baa26e9e27219" }
 p3-air = "=0.8.0"
 p3-batch-stark = "=0.8.0"
 p3-blake3 = "=0.8.0"
@@ -47,12 +43,9 @@ thiserror = "2"
 blake3 = "1.8"
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 zeroize = { version = "1.8", features = ["derive"] }
-rand_core = "0.10"
 tokio = { version = "1.54", features = ["full"] }
 hex = "0.4"
-serde_json = "1"
 shake = "0.1"
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 
@@ -60,6 +53,7 @@ js-sys = "0.3"
 # (the owner rule is no Poseidon anywhere, checked by the no_poseidon_in_lockfile test).
 [patch.crates-io]
 p3-goldilocks = { path = "vendor/p3-goldilocks" }
+
 
 [profile.release]
 opt-level = 3

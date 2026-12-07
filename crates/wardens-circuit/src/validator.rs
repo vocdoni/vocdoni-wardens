@@ -1,4 +1,4 @@
-//! `StarkValidator`: the hub's `BallotValidator` (spec F4). One instance serves every election
+//! `StarkValidator`: the hub's `BallotValidator`. One instance serves every election
 //! of the hub; the operator registers each election's policy before the election is created
 //! and again after a restart. An unregistered election fails closed.
 
@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, RwLock};
 
-use ballot::mode::filler_ballot;
 use ballot::packing::Packing;
 use ballot::params::StarkElectionParams;
 use wardens_protocol::ElectionId;
@@ -28,15 +27,11 @@ impl StarkValidator {
     }
 
     /// Validates `policy` and builds its circuit and setup once. Registering the same policy
-    /// again is a no-op; another policy for a registered election is refused, and so is a mode
-    /// without a valid ballot, whose epochs could never get their dummy ballots.
+    /// again is a no-op; another policy for a registered election is refused.
     pub fn register(&self, policy: StarkElectionParams) -> Result<(), CircuitError> {
         let eid = policy.wardens.election_id;
         if let Some(c) = self.get(&eid) {
             return same(&c, &policy);
-        }
-        if filler_ballot(&policy.mode, policy.max_weight, policy.max_weight).is_none() {
-            return Err(CircuitError::NoValidBallot);
         }
         let circuit = Arc::new(ElectionCircuit::new(policy)?);
         let mut map = self.elections.write().unwrap_or_else(|p| p.into_inner());
@@ -67,11 +62,13 @@ fn invalid(why: &str) -> ValidityError {
 }
 
 impl BallotValidator for StarkValidator {
-    /// Never panics and never logs proof or package bytes.
+    /// Never panics and never logs proof or package bytes. `weight` is the voter's census
+    /// weight; one outside `[1, max_weight]` is refused before any proof is read.
     fn check(
         &self,
         params: &ElectionParams,
         package: &Package,
+        weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
         let c = self
@@ -86,8 +83,11 @@ impl BallotValidator for StarkValidator {
         if params.num_fields != packing.lanes || params.max_value != lane_max {
             return Err(invalid("election params do not match the policy packing"));
         }
+        if weight == 0 || weight > policy.max_weight {
+            return Err(invalid("census weight outside [1, max_weight]"));
+        }
         let proof = proof.ok_or_else(|| invalid("missing validity proof"))?;
-        match catch_unwind(AssertUnwindSafe(|| c.verify(package, proof))) {
+        match catch_unwind(AssertUnwindSafe(|| c.verify(package, weight, proof))) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(ValidityError::Invalid(e.to_string())),
             Err(_) => Err(invalid("verifier panicked")),

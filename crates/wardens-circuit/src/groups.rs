@@ -1,4 +1,4 @@
-//! Constraint-group IDs and kill switch (F14). Every group's constraints are wrapped in
+//! Constraint-group IDs and kill switch. Every group's constraints are wrapped in
 //! `if groups::on("ID")`; only unit tests can turn a group off, to show its negative tests fail
 //! for the group's reason. Setup, prove and verify of one test run on the test's thread.
 

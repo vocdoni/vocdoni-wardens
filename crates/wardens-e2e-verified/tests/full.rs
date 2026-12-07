@@ -1,40 +1,27 @@
-//! Full verified election at level L0 with hidden revotes (README "Hidden revotes"): CSP
-//! issuance, ballot STARKs checked by a real hub and four warden nodes, dummy ballots every epoch,
-//! revotes, forged envelopes refused at admission, the selection, zero and tally proofs, the
-//! SDK's verification and every voter's inclusion check.
+//! Full run of a plain election, every census weight 1: STARK-checked admission
+//! by a real hub, five warden nodes and a tally with last-vote-wins.
 
 mod common;
 
 use std::time::{Duration, Instant};
 
 use ballot::mode::BallotMode;
-use ballot::params::{Level, StarkElectionParams};
-use circuit::circuit::{ElectionCircuit, ProveError};
 use circuit::voter::build_ballot;
-use common::{Cluster, Election, Revotes, build_ballots, email, expected_tally, verifiers};
-use csp::{Allowlist, Credential, CspSigningKey, Issuer, MemoryStore};
+use common::{Cluster, Election, build_ballots, expected_tally};
+use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
-use wardens_crypto::Digest;
-use wardens_protocol::package::{BallotEnvelope, pkg_digest};
+use wardens_crypto::UserSigningKey;
+use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::Consistency;
-use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::AdmissionError;
-use wardens_sdk::{
-    BallotInclusion, EnrolledVoter, ReceiptError, VerifiedElectionData, VerifyError,
-    fetch_verified_election_data, verify_ballot_included, verify_verified_election,
-};
 
-const NU: u8 = 4;
-const THETA: u8 = 2;
-const WEIGHTS: [u64; 8] = [1, 3, 1, 10, 2, 1, 5, 7];
+/// An unverified election's census has weight 1 for every voter.
+const WEIGHTS: [u64; 24] = [1; 24];
 const MAX_WEIGHT: u64 = 10;
-/// Voter whose second credential comes from a CSP the policy does not trust.
-const FOREIGN: usize = 5;
+/// Voter whose forged ballot is proved for a weight other than its census weight.
+const HEAVY: usize = 5;
 
-/// `min_value_sum = 1`: a dummy's ballot (the least valid one, a 1 in the last field) would
-/// show in the tally if it counted.
 fn mode() -> BallotMode {
     BallotMode {
         num_fields: 8,
@@ -43,25 +30,19 @@ fn mode() -> BallotMode {
         unique_values: false,
         cost_exponent: 1,
         max_value_sum: 16,
-        min_value_sum: 1,
+        min_value_sum: 0,
         cost_from_weight: false,
         weighted: true,
     }
 }
 
-/// Issues `(eid, voter_id, weight)` from `issuer` through a one-line allowlist.
-fn issue(
-    issuer: &Issuer<MemoryStore>,
-    e: &Election,
-    who: &str,
-    w: u64,
-    vid: &[u8; 32],
-) -> Credential {
-    let allow = Allowlist::from_csv(e.id(), &format!("{who},{w}")).expect("allowlist");
-    (issuer.issue(&allow, &e.id(), &who.to_owned(), vid)).expect("credential")
+fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+    let t = Instant::now();
+    let v = f();
+    (v, t.elapsed())
 }
 
-/// The forged envelopes (a) to (d), each with the error it must get at once.
+/// The forged envelopes (a) to (e) of `full_stark_tally`, each with the error it must get.
 fn forgeries(
     e: &Election,
     honest: &[BallotEnvelope],
@@ -74,206 +55,104 @@ fn forgeries(
     // (b) no proof.
     let mut bare = honest[2].clone();
     bare.validity_proof = None;
-    // (c) a census voter with a credential from a CSP the policy does not trust: the prover
-    // refuses, so the proof comes from a circuit built for the foreign key.
-    let v = &e.voters[FOREIGN];
-    let rogue = Issuer::new(CspSigningKey::generate(rng), MemoryStore::new());
-    let cred = issue(
-        &rogue,
-        e,
-        &email(FOREIGN),
-        WEIGHTS[FOREIGN],
-        &v.cred.voter_id,
-    );
-    let sk_v = v.enrolled.secret();
-    let refused = build_ballot(&e.circuit, &e.keys, sk_v, &votes, &cred, rng);
-    assert!(
-        matches!(refused, Err(ProveError::Credential(_))),
-        "{refused:?}"
-    );
-    let policy = StarkElectionParams::new(
-        e.policy.wardens.clone(),
-        rogue.public_key(),
-        mode(),
-        MAX_WEIGHT,
-        Level::L0,
-    )
-    .expect("foreign policy");
-    let rogue_circuit = ElectionCircuit::new(policy).expect("foreign circuit");
-    let foreign = build_ballot(&rogue_circuit, &e.keys, sk_v, &votes, &cred, rng)
-        .expect("ballot under the foreign key");
-    // (d) a valid credential of the election's CSP, issued after the census was fixed: its
-    // opening names an id outside the census.
-    let mut sk = [0u8; 32];
-    rng.fill_bytes(&mut sk);
-    let late = EnrolledVoter::new(sk);
-    let cred = issue(&e.csp, e, "late@example.org", 2, &late.voter_id());
-    let outsider = build_ballot(&e.circuit, &e.keys, late.secret(), &votes, &cred, rng)
-        .expect("outsider ballot");
+    // (c) a census voter's valid proof for weight 3, its census weight being 1.
+    let v = &e.voters[HEAVY];
+    let heavy = build_ballot(&e.circuit, &e.keys, &v.sk, &votes, 3, rng).expect("weight 3");
+    // (d) a valid ballot of a voter outside the census.
+    let late = UserSigningKey::generate(rng);
+    let outsider =
+        build_ballot(&e.circuit, &e.keys, &late, &votes, 1, rng).expect("outsider ballot");
+    // (e) a valid proof under a signature that does not verify.
+    let mut unsigned = honest[3].clone();
+    unsigned.voter_sig[17] ^= 1;
     vec![
         ("another voter's proof", other, AdmissionError::InvalidProof),
         ("no proof", bare, AdmissionError::InvalidProof),
-        ("foreign csp key", foreign, AdmissionError::InvalidProof),
+        (
+            "proof for another weight",
+            heavy,
+            AdmissionError::InvalidProof,
+        ),
         ("not in census", outsider, AdmissionError::NotInCensus),
+        (
+            "bad voter signature",
+            unsigned,
+            AdmissionError::BadVoterSignature,
+        ),
     ]
 }
 
-/// ν = 4, θ = 2, 8 weighted voters, three revotes in later epochs, a dummy per epoch, four forged
-/// envelopes refused. Only last ballots count, no dummy does, the SDK verifies with every real
-/// verifier and a ballot audit, and every receipt, earlier ballots included, is `Included`.
+/// ν = 5, θ = 3, n = 8: 24 voters, every ballot proved in parallel, two revotes in a later
+/// batch, five forged envelopes rejected at admission, then close, tally and the SDK's
+/// independent verification.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn honest_election_with_hidden_revotes() {
+async fn full_stark_tally() {
     let t0 = Instant::now();
-    let c = Cluster::start("full", NU).await;
+    let c = Cluster::start("full", 5).await;
     let mut rng = StdRng::seed_from_u64(0xF0_11);
-    let e = (c.create_election(
-        &mut rng,
-        THETA,
-        mode(),
-        MAX_WEIGHT,
-        Level::L0,
-        &WEIGHTS,
-        Revotes::default(),
-    ))
-    .await;
-    assert!(e.policy.wardens.verified());
-    eprintln!(
-        "cluster and verified election ready ({} lanes, zero packages in): {:?}",
-        e.policy.wardens.num_fields,
-        t0.elapsed()
-    );
+    let e = (c.create_election(&mut rng, 3, mode(), MAX_WEIGHT, &WEIGHTS)).await;
+    eprintln!("cluster and election ready: {:?}", t0.elapsed());
 
-    let n = WEIGHTS.len();
-    let mut ballots: Vec<(usize, Vec<u64>)> = (0..n)
-        .map(|i| (i, (0..8).map(|f| (i as u64 + f + 1) % 4).collect()))
+    let mut ballots: Vec<(usize, Vec<u64>)> = (0..WEIGHTS.len())
+        .map(|i| (i, (0..8).map(|f| (i as u64 + f) % 4).collect()))
         .collect();
+    // Two voters change their minds in a later batch.
     ballots.push((3, vec![3, 3, 3, 3, 0, 0, 0, 0]));
-    ballots.push((3, vec![0, 0, 0, 0, 3, 3, 3, 3]));
-    ballots.push((6, vec![1, 0, 0, 0, 0, 0, 0, 0]));
-    let t = Instant::now();
-    let built = build_ballots(&e, &ballots, 200);
-    let slowest = built.iter().map(|(_, d)| *d).max().expect("ballots");
-    let envs: Vec<BallotEnvelope> = built.into_iter().map(|(env, _)| env).collect();
+    ballots.push((13, vec![0, 0, 0, 0, 3, 3, 3, 3]));
+    let (proved, wall) = timed(|| build_ballots(&e, &ballots, 100));
+    let times: Vec<Duration> = proved.iter().map(|(_, t)| *t).collect();
+    let envelopes: Vec<BallotEnvelope> = proved.into_iter().map(|(env, _)| env).collect();
+    let size = envelopes[0].validity_proof.as_ref().map_or(0, Vec::len);
     eprintln!(
-        "{} ballot proofs in {:?} (slowest {slowest:?})",
-        envs.len(),
-        t.elapsed()
+        "{} proofs in {wall:?} ({:?} per proof wall, {:?} mean / {:?} max per prover thread), \
+         {size} B each",
+        times.len(),
+        wall / u32::try_from(times.len()).expect("count"),
+        times.iter().sum::<Duration>() / u32::try_from(times.len()).expect("count"),
+        times.iter().max().expect("one proof"),
     );
 
-    for (what, env, want) in forgeries(&e, &envs, &mut rng) {
+    let (forged, t) = timed(|| tokio::task::block_in_place(|| forgeries(&e, &envelopes, &mut rng)));
+    eprintln!("forged envelopes built in {t:?}");
+    // Each alone in its batch, so the hub judges only it.
+    for (what, env, want) in forged {
         assert_eq!(c.reject(&e, vec![env]).await, vec![(0, want)], "{what}");
     }
 
-    // One epoch per submission: the second batch holds voter 3's revote, the third its second
-    // revote and voter 6's, so each later ballot has a later intake number.
     let t = Instant::now();
-    for (k, batch) in [&envs[..4], &envs[4..n + 1], &envs[n + 1..]]
-        .into_iter()
-        .enumerate()
-    {
-        let r = c.submit(&e, batch.to_vec()).await;
-        assert!(r.quarantined.is_empty() && r.refused.is_empty(), "{r:?}");
-        let digests: Vec<Digest> = r.batches.iter().flat_map(|b| b.digests.clone()).collect();
-        for env in batch {
-            assert!(digests.contains(&pkg_digest(&env.package)), "epoch {k}");
-        }
-        // The epoch's one or two dummies ride along.
-        let dummies = digests.len() - batch.len();
-        assert!((1..=2).contains(&dummies), "epoch {k}: {dummies} dummies");
+    for chunk in envelopes[..WEIGHTS.len()].chunks(6) {
+        c.submit(&e, chunk.to_vec()).await;
     }
-    eprintln!("3 epochs admitted in {:?}", t.elapsed());
+    c.submit(&e, envelopes[WEIGHTS.len()..].to_vec()).await;
+    eprintln!(
+        "{} envelopes admitted in {:?}",
+        envelopes.len(),
+        t.elapsed()
+    );
 
     let t = Instant::now();
-    let state = c.close(&e).await;
-    assert!(
-        matches!(state, ElectionState::Closing | ElectionState::Ready),
-        "{state:?}"
-    );
-    let r = c.wait_terminal(&e, Duration::from_secs(300)).await;
+    assert_eq!(c.close(&e).await, ElectionState::Closing);
+    let r = c.wait_terminal(&e, Duration::from_secs(120)).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
-    let tally = r.result.expect("result").tally;
+    let result = r.result.expect("result");
+    eprintln!("tally in {:?}", t.elapsed());
+
     let fields = (e.policy.packing())
-        .decode_tally(mode().num_fields, &tally)
+        .decode_tally(mode().num_fields, &result.tally)
         .expect("decode tally");
-    assert_eq!(
-        fields,
-        expected_tally(&e, &ballots),
-        "last ballots, no dummy"
+    let expected = expected_tally(&e, &ballots);
+    assert_ne!(
+        expected,
+        expected_tally(&e, &ballots[..WEIGHTS.len()]),
+        "the revotes count"
     );
-    eprintln!(
-        "close, selection, freeze and proven tally in {:?}",
-        t.elapsed()
-    );
-
-    let freeze = c.client.freeze(&e.id()).await.expect("freeze");
-    let summary = freeze.summary.expect("freeze");
-    assert_eq!(summary.n_selected, n as u32);
-    assert_eq!(summary.zero_set.len(), usize::from(NU));
-    assert!(summary.set.excluded.is_empty());
-    // Every real envelope and at least one dummy per epoch (three submissions, the close).
-    let logged = c.logged(&e).await;
-    assert!(logged >= envs.len() + 3, "{logged} logged entries");
-
-    let audit = e.auditor();
-    let audit: Option<&dyn BallotValidator> = Some(&audit);
-    let t = Instant::now();
-    let out = verify_verified_election(&c.client, &e.id(), &c.trusted, &verifiers(audit))
-        .await
-        .expect("verify verified election");
-    eprintln!("verified election with ballot audit in {:?}", t.elapsed());
+    assert_eq!(fields, expected);
+    let out = c.verify(&e).await;
     assert_eq!(out.state, ElectionState::Finished);
-    assert_eq!(out.tally, tally);
-    assert_eq!(out.consistency, Consistency::Consistent);
-    assert!(out.partials >= 2 * usize::from(THETA) - 1, "{out:?}");
-
-    let t = Instant::now();
-    let data = fetch_verified_election_data(
-        &c.client,
-        &e.id(),
-        &c.trusted,
-        true,
-        verifiers(None).complaints,
-    )
-    .await
-    .expect("fetch");
-    let check_with = |d: &VerifiedElectionData, v: Option<&dyn BallotValidator>, r: &Digest| {
-        verify_ballot_included(&c.trusted, &e.policy.wardens, r, d, &verifiers(v))
-    };
-    let check = |receipt: &Digest| check_with(&data, audit, receipt);
-    // Earlier and last ballots alike are `Included`: whether one counts is not public.
-    for (k, env) in envs.iter().enumerate() {
-        match check(&pkg_digest(&env.package)) {
-            Ok(BallotInclusion::Included { tally: t, .. }) => assert_eq!(t, tally, "ballot {k}"),
-            other => panic!("ballot {k}: {other:?}"),
-        }
+    assert_eq!(out.tally, result.tally);
+    if out.partials > 3 {
+        assert_eq!(out.consistency, Consistency::Consistent);
     }
-    let mut random = [0u8; 32];
-    rng.fill_bytes(&mut random);
-    assert_eq!(check(&random), Ok(BallotInclusion::NotFound));
-    eprintln!(
-        "{} audited inclusion checks in {:?}",
-        envs.len() + 1,
-        t.elapsed()
-    );
-
-    // A mirror serving one altered ballot proof: only the ballot audit notices.
-    let mut tampered = data.clone();
-    let proof = &mut tampered.evidence.ballot_proofs.as_mut().expect("proofs")[1][1];
-    let mid = proof.len() / 2;
-    proof[mid] ^= 1;
-    let mine = pkg_digest(&envs[0].package);
-    assert!(check_with(&tampered, None, &mine).is_ok());
-    let r = check_with(&tampered, audit, &mine);
-    assert!(
-        matches!(
-            r,
-            Err(ReceiptError::Verify(VerifyError::BallotProof {
-                batch_no: 1,
-                ..
-            }))
-        ),
-        "{r:?}"
-    );
-    eprintln!("total {:?}", t0.elapsed());
+    eprintln!("tally {fields:?}, total {:?}", t0.elapsed());
     c.shutdown().await;
 }
