@@ -175,8 +175,9 @@ sequenceDiagram
 5. **Cleanup and verification.** When a warden learns that the election has finished or failed,
    it destroys its seed, so the shares can never be opened again. Anyone can then re-check the
    key set, the log chain, the certificates, the exclusion set and the tally with
-   `wardens_sdk::verify_election` and a local trusted warden list. That check does not download
-   the packages. `verify_certificate_offline` checks the bytes of one batch against its
+   `wardens_sdk::verify_election` and a local trusted warden list. That check downloads every
+   batch without proofs (`GET /batches/{n}/packages`) and checks each package's census entry
+   and voter signature. `verify_certificate_offline` checks the bytes of one batch against its
    certificate. A verified election changes steps 3 to 5; see [Verified tally](#verified-tally).
 
 ### Census and eligibility
@@ -193,7 +194,7 @@ nothing can bind a weight, so every weight there must be 1.
 A ballot is eligible when its package names a census voter, the envelope carries that voter's
 key, and the voter signed the package digest with it. The hub checks this at admission, every
 warden checks it again before it acks a batch or stores one during catch-up, and
-`verify_verified_election` checks it for every logged package
+`verify_election` and `verify_verified_election` check it for every logged package
 (`wardens_protocol::admission`). So the hub can neither add a ballot nor alter one, and
 eligibility does not rest on trusting it. A voter gets its weight from the organizer or from the
 census list; in a verified election the ballot proof is checked against the census weight, so a
@@ -229,7 +230,7 @@ described above.
   honest package has no valid complaint, so no warden, and no group of wardens, can reject or
   exclude it; a voter who sends bad ciphertexts only gets its own ballot rejected.
 - Batches are capped by bytes, not by count; see [Limits](#limits). `Sequencer::submit_batches`
-  splits a verified batch to fit.
+  splits a batch to fit.
 
 ### Verified tally
 
@@ -980,6 +981,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 - A submission takes its queue slot or waiter seat before its signatures are checked, so
   unauthenticated requests with a plausible header can hold them and push honest submitters of
   one election to `Busy`. Put a per-client rate limit in front of the batch route.
+- Every batch, in every election, takes at most 48 MiB of envelopes with framing
+  (`MAX_VERIFIED_BATCH_BYTES`), so its catch-up response stays under 64 MiB;
+  `Sequencer::submit_batches` splits a larger submission.
 - Census of at most 10^6 voters, each weight at least 1 (exactly 1 without the verified flag),
   request bodies of at most 64 MiB, and `max_value * census_size < p`. A warden stores the census
   of each election it serves (about 40 MB at 10^6 voters).
