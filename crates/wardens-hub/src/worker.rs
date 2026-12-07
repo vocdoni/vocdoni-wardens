@@ -945,12 +945,7 @@ impl Worker {
                 .app
                 .db
                 .read(move |c| {
-                    store::load_held(
-                        c,
-                        &eid,
-                        &w2,
-                        wardens_protocol::wire::MAX_VERIFIED_BATCH_BYTES,
-                    )
+                    store::load_held(c, &eid, &w2, wardens_protocol::wire::MAX_BATCH_BYTES)
                 })
                 .await
             {

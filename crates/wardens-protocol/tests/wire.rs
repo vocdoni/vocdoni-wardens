@@ -142,8 +142,8 @@ fn election_state_db_strings_round_trip() {
     assert_eq!(ElectionState::from_db_str("nope"), None);
 }
 
-/// A full batch of real-size envelopes, filled with proofs up to `MAX_VERIFIED_BATCH_BYTES` as
-/// `verified_batch_bytes` counts it: the encoded offer and catch-up response, voter keys and
+/// A full batch of real-size envelopes, filled with proofs up to `MAX_BATCH_BYTES` as
+/// `batch_bytes` counts it: the encoded offer and catch-up response, voter keys and
 /// signatures included, stay within the count and the transport limits.
 #[test]
 fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
@@ -158,13 +158,13 @@ fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
         voter_sig: vec![3; USER_SIG_LEN],
         validity_proof: Some(Vec::new()),
     };
-    let room = MAX_VERIFIED_BATCH_BYTES - verified_batch_bytes(&vec![keyed.clone(); k]);
+    let room = MAX_BATCH_BYTES - batch_bytes(&vec![keyed.clone(); k]);
     let mut envelopes = vec![keyed; k];
     for e in &mut envelopes {
         e.validity_proof = Some(vec![4; room / k]);
     }
-    let counted = verified_batch_bytes(&envelopes);
-    assert!(counted <= MAX_VERIFIED_BATCH_BYTES);
+    let counted = batch_bytes(&envelopes);
+    assert!(counted <= MAX_BATCH_BYTES);
     let offer = encode(&Frame {
         id: u64::MAX,
         msg: HubToWarden::CustodyOffer {
@@ -210,7 +210,7 @@ fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
 }
 
 /// The largest unverified batch of the largest packages (ν = 16, 16 fields, no proofs) under
-/// `MAX_VERIFIED_BATCH_BYTES`: its submission and its catch-up response, with a certificate of
+/// `MAX_BATCH_BYTES`: its submission and its catch-up response, with a certificate of
 /// 16 acks, fit the 64 MiB body limit, and one envelope more is over the cap.
 #[test]
 fn the_largest_unverified_batch_and_its_response_fit_the_body_limit() {
@@ -222,10 +222,10 @@ fn the_largest_unverified_batch_and_its_response_fit_the_body_limit() {
         voter_sig: vec![3; USER_SIG_LEN],
         validity_proof: None,
     };
-    let k = (MAX_VERIFIED_BATCH_BYTES - BATCH_FRAMING_BYTES) / envelope_bytes(&env);
+    let k = (MAX_BATCH_BYTES - BATCH_FRAMING_BYTES) / envelope_bytes(&env);
     let envelopes = vec![env.clone(); k];
-    assert!(verified_batch_bytes(&envelopes) <= MAX_VERIFIED_BATCH_BYTES);
-    assert!(verified_batch_bytes(&vec![env; k + 1]) > MAX_VERIFIED_BATCH_BYTES);
+    assert!(batch_bytes(&envelopes) <= MAX_BATCH_BYTES);
+    assert!(batch_bytes(&vec![env; k + 1]) > MAX_BATCH_BYTES);
     let submission = encode(&SubmitBatch {
         election_id: [1; 32],
         envelopes: envelopes.clone(),

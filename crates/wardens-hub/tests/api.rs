@@ -1006,7 +1006,7 @@ async fn injected_validator_decides_admission() {
 #[tokio::test]
 async fn an_unverified_batch_over_the_byte_cap_is_refused_before_admission() {
     use wardens_protocol::package::BallotEnvelope;
-    use wardens_protocol::wire::MAX_VERIFIED_BATCH_BYTES;
+    use wardens_protocol::wire::MAX_BATCH_BYTES;
     let c = Cluster::start("api_unverified_cap", 3, |_| {}).await;
     let mut org = Org::new(49, &ElectionSpec::new(3, 2, 2, 2, 3));
     let vks = c.ready(&mut org).await;
@@ -1016,7 +1016,7 @@ async fn an_unverified_batch_over_the_byte_cap_is_refused_before_admission() {
         voter_sig: vec![],
         validity_proof: None,
     };
-    let n = MAX_VERIFIED_BATCH_BYTES / big.package.len() + 1;
+    let n = MAX_BATCH_BYTES / big.package.len() + 1;
     let (s, e) = c
         .http
         .post_err(&routes::batches(&org.eid()), &org.batch(vec![big; n]))

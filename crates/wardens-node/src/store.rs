@@ -180,8 +180,8 @@ pub enum StoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`. [`open`] migrates any earlier version in place;
-/// tables added since version 1 are created by `NODE_SCHEMA`. An election stored before
-/// version 6 has no census, so its batches are refused.
+/// tables added since version 1 are created by `NODE_SCHEMA`. An election migrated from a
+/// schema below 6 has no census, so its batches are refused.
 pub const NODE_SCHEMA_VERSION: i64 = 6;
 
 /// `packages` columns of the version 0 layout, in table order.

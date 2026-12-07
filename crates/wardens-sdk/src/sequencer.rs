@@ -4,10 +4,10 @@ use std::time::Duration;
 use wardens_protocol::batch::{batch_digest, log_head_next, package_digests, verify_cert_in_log};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::BallotEnvelope;
-use wardens_protocol::params::{ElectionParams, TrustedWardens};
+use wardens_protocol::params::TrustedWardens;
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BATCH_FRAMING_BYTES, BatchCommittedResponse, ErrorCode,
-    MAX_VERIFIED_BATCH_BYTES, SubmitBatch, envelope_bytes, verified_batch_bytes,
+    MAX_BATCH_BYTES, SubmitBatch, batch_bytes, envelope_bytes,
 };
 
 use crate::client::HubClient;
@@ -72,17 +72,14 @@ fn jitter() -> u64 {
 }
 
 /// Splits `envelopes`, in order, into batches the hub accepts: each stays within
-/// `MAX_VERIFIED_BATCH_BYTES` (an envelope too large on its own goes alone).
-pub fn split_for_submission(
-    _params: &ElectionParams,
-    envelopes: Vec<BallotEnvelope>,
-) -> Vec<Vec<BallotEnvelope>> {
+/// `MAX_BATCH_BYTES` (an envelope too large on its own goes alone).
+pub fn split_for_submission(envelopes: Vec<BallotEnvelope>) -> Vec<Vec<BallotEnvelope>> {
     let mut out: Vec<Vec<BallotEnvelope>> = Vec::new();
     let mut cur: Vec<BallotEnvelope> = Vec::new();
     let mut size = BATCH_FRAMING_BYTES;
     for e in envelopes {
         let item = envelope_bytes(&e);
-        if !cur.is_empty() && size.saturating_add(item) > MAX_VERIFIED_BATCH_BYTES {
+        if !cur.is_empty() && size.saturating_add(item) > MAX_BATCH_BYTES {
             out.push(std::mem::take(&mut cur));
             size = BATCH_FRAMING_BYTES;
         }
@@ -133,7 +130,7 @@ impl Sequencer {
         retry: RetryPolicy,
     ) -> Result<Vec<BatchCommittedResponse>, SdkError> {
         let mut out = Vec::new();
-        for batch in split_for_submission(&keys.params, envelopes) {
+        for batch in split_for_submission(envelopes) {
             out.push(self.submit_batch(keys, batch, retry).await?);
         }
         Ok(out)
@@ -149,9 +146,9 @@ impl Sequencer {
         mut on_retry: impl FnMut(&SdkError, Duration),
     ) -> Result<BatchCommittedResponse, SdkError> {
         let election_id = keys.params.election_id;
-        if verified_batch_bytes(&envelopes) > MAX_VERIFIED_BATCH_BYTES {
+        if batch_bytes(&envelopes) > MAX_BATCH_BYTES {
             return Err(SdkError::InvalidInput(
-                "batch over MAX_VERIFIED_BATCH_BYTES; use submit_batches",
+                "batch over MAX_BATCH_BYTES; use submit_batches",
             ));
         }
         let mut packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
@@ -411,27 +408,6 @@ impl Sequencer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wardens_protocol::params::FLAG_VERIFIED;
-
-    fn params(flags: u8) -> ElectionParams {
-        ElectionParams {
-            version: 1,
-            election_id: [1; 32],
-            organizer_nonce: [2; 32],
-            nu: 5,
-            theta: 3,
-            quorum_q: 4,
-            num_fields: 16,
-            max_value: 10,
-            start: 0,
-            end: 1,
-            flags,
-            organizer_pk: vec![],
-            census_root: [3; 32],
-            census_size: 1,
-            committee: vec![],
-        }
-    }
 
     fn envelope(tag: u8, proof: usize) -> BallotEnvelope {
         BallotEnvelope {
@@ -445,26 +421,24 @@ mod tests {
     #[test]
     fn verified_batches_are_split_by_bytes_in_order() {
         let envs: Vec<_> = (0..70).map(|i| envelope(i, 1_500_000)).collect();
-        let batches = split_for_submission(&params(FLAG_VERIFIED), envs.clone());
+        let batches = split_for_submission(envs.clone());
         assert!(batches.len() > 1);
         for b in &batches {
-            assert!(verified_batch_bytes(b) <= MAX_VERIFIED_BATCH_BYTES);
+            assert!(batch_bytes(b) <= MAX_BATCH_BYTES);
         }
         assert_eq!(batches.concat(), envs);
         // Each batch is full: the next envelope would not have fit.
         for w in batches.windows(2) {
             let with_next = w[0].iter().chain(&w[1][..1]);
-            assert!(verified_batch_bytes(with_next) > MAX_VERIFIED_BATCH_BYTES);
+            assert!(batch_bytes(with_next) > MAX_BATCH_BYTES);
         }
-        // Without the flag the same split: every batch is served back with its keys.
-        assert_eq!(split_for_submission(&params(0), envs.clone()), batches);
         // A proof too large for any batch goes alone.
         let huge = vec![
             envelope(1, 10),
-            envelope(2, MAX_VERIFIED_BATCH_BYTES),
+            envelope(2, MAX_BATCH_BYTES),
             envelope(3, 10),
         ];
-        assert_eq!(split_for_submission(&params(FLAG_VERIFIED), huge).len(), 3);
+        assert_eq!(split_for_submission(huge).len(), 3);
     }
 
     const MS: Duration = Duration::from_millis(1);

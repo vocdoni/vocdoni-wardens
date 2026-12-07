@@ -94,7 +94,7 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
         other => panic!("expected BatchRejected, got {other:?}"),
     }
 
-    // Over MAX_VERIFIED_BATCH_BYTES with its proofs (7 x 7 MiB): refused before admission.
+    // Over MAX_BATCH_BYTES with its proofs (7 x 7 MiB): refused before admission.
     let mut big = build_ballots(&e.keys, &votes[..7]).await;
     for b in &mut big {
         b.validity_proof = Some(vec![0; 7 << 20]);
@@ -108,10 +108,7 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
         other => panic!("expected BatchTooLarge, got {other:?}"),
     }
     // The SDK splits the same envelopes instead of sending them as one batch.
-    assert_eq!(
-        wardens_sdk::split_for_submission(&e.params, req.envelopes).len(),
-        2
-    );
+    assert_eq!(wardens_sdk::split_for_submission(req.envelopes).len(), 2);
 
     let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
     let certs = c

@@ -37,9 +37,9 @@ pub const DEFAULT_MAX_BATCH: u32 = 512;
 pub const MAX_BATCH_PACKAGES: u32 = 4096;
 /// Largest validity proof a verified election admits (the STARK wire's `MAX_PROOF_BYTES`).
 pub const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
-/// Cap on [`verified_batch_bytes`] of one batch, in every election, so its catch-up
+/// Cap on [`batch_bytes`] of one batch, in every election, so its catch-up
 /// `BatchResponse` (plus a certificate of at most 16 acks) stays below the 64 MiB body limit.
-pub const MAX_VERIFIED_BATCH_BYTES: usize = 48 * 1024 * 1024;
+pub const MAX_BATCH_BYTES: usize = 48 * 1024 * 1024;
 /// Largest tally proof. A proven partial (proof, sums, signature) stays under
 /// [`MAX_TRANSFER_BYTES`]; clients read `GET /tally-proofs/{index}` up to this size.
 pub const MAX_TALLY_PROOF_BYTES: usize = 512 * 1024 * 1024;
@@ -186,7 +186,7 @@ pub fn envelope_bytes(e: &BallotEnvelope) -> usize {
 }
 
 /// Upper bound of the encoded size of a custody offer of these envelopes.
-pub fn verified_batch_bytes<'a>(envelopes: impl IntoIterator<Item = &'a BallotEnvelope>) -> usize {
+pub fn batch_bytes<'a>(envelopes: impl IntoIterator<Item = &'a BallotEnvelope>) -> usize {
     envelopes.into_iter().fold(BATCH_FRAMING_BYTES, |acc, e| {
         acc.saturating_add(envelope_bytes(e))
     })

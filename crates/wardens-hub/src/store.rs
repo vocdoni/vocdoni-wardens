@@ -348,9 +348,9 @@ fn migrate_v5_to_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError>
     Ok(())
 }
 
-/// Version 6 to 7: census weights (an older census is unweighted: weight 1), and the voter key
-/// and signature of every logged and held package, which wardens and auditors check. Rows
-/// logged or held before have none: wardens and auditors refuse them.
+/// Version 6 to 7: census weights (default 1), and the voter key and signature of every logged
+/// and held package, which wardens and auditors check. Migrated rows have no key or signature,
+/// so wardens and auditors refuse them.
 pub const MIGRATE_V6_TO_V7: &str = r#"
 ALTER TABLE census ADD COLUMN weight INTEGER NOT NULL DEFAULT 1 CHECK (weight >= 1);
 CREATE TABLE IF NOT EXISTS log_voters (
@@ -1000,7 +1000,7 @@ pub fn any_held(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreErr
 }
 
 /// The held packages among `digests`, in that order, up to an offer of `max_bytes` as
-/// `verified_batch_bytes` counts it (at least one package).
+/// `batch_bytes` counts it (at least one package).
 pub fn load_held(
     conn: &Connection,
     eid: &ElectionId,
@@ -1798,7 +1798,7 @@ pub fn batch(
 }
 
 /// One log entry with its envelopes in position order, without ballot proofs. A package
-/// logged before keys were stored has an empty key and signature.
+/// migrated from a schema below 7 has an empty key and signature.
 pub fn batch_packages(
     conn: &Connection,
     eid: &ElectionId,

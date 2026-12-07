@@ -91,12 +91,9 @@ impl AdmittedBatch {
     }
 }
 
-/// D6.2 per-envelope checks ([`check_envelope`], shared with the wardens and the SDK), then
-/// in-batch duplicate pkgDigest -> DuplicatePackage and duplicate (voter_id, nonce) ->
-/// ReusedNonce. CPU-bound: callers run it in `spawn_blocking`. Every envelope is checked; each
-/// failing one is reported once, with its first error. The per-envelope checks run on up to
-/// [`MAX_ADMIT_THREADS`] threads under a global cap; duplicate detection stays sequential so
-/// the outcome is independent of the thread count.
+/// [`check_envelope`] on every envelope, then in-batch duplicates (DuplicatePackage,
+/// ReusedNonce), sequentially so the outcome does not depend on the thread count. Each
+/// failing envelope is reported once. CPU-bound: callers run it in `spawn_blocking`.
 pub fn admit_owned(
     params: &ElectionParams,
     census: &Census,

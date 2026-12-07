@@ -9,7 +9,6 @@ use crate::error::{DecodeError, ParamsError};
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId, WardenId};
 
-/// Version 2: census entries carry a weight, and `census_root` covers it.
 pub const PARAMS_VERSION: u8 = 2;
 pub const MAX_NU: u8 = 16;
 pub const MAX_FIELDS: u8 = 16;

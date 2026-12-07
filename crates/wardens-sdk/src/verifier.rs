@@ -85,15 +85,9 @@ pub struct VerifiedOutcome {
     pub state: ElectionState,
 }
 
-/// D7.7, pure:
-/// 1. key set (D5.5) -> genesis; 2. census against `census_root`; 3. log chain from genesis to
-///    `manifest_head` and `batch_count`, every batch's packages against its `K` and `D_b`, each
-///    eligible and logged once; 4. at least θ distinct valid frozen reports, and `X` =
-///    their union; 5. every partial and abstain verifies over `(manifest_head,
-///    exclusion_digest)`; 6. the tally recomputed from the partials equals the published result
-///    and no field exceeds `max_value` times the counted-set bound (or, for
-///    `Failed(Inconsistent)`, the partials really are inconsistent and no result exists).
-///    A verified election is refused here: see [`verify_verified_election_data`].
+/// D7.7, pure: key set, census, log chain with every batch's packages (each eligible and
+/// logged once), exclusion set, partials and the recomputed tally with its bound. A verified
+/// election is refused here: see [`verify_verified_election_data`].
 pub fn verify_election_data(
     data: &ElectionData,
     trusted: &TrustedWardens,

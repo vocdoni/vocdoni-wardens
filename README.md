@@ -184,10 +184,10 @@ sequenceDiagram
 
 Who may vote, and with what weight, is the organizer's census: a list of `(voter_id, weight)`
 entries, where `voter_id = H("voter-id", voter_pk)` is the hash of the voter's ML-DSA-65 key and
-the weight is at least 1. The organizer builds it with the `csp` crate (see
-[Credentials (CSP)](#credentials-csp)), which checks that a person may vote and binds their voter
-key and weight. The signed params carry `census_root`, a hash over the sorted entries and their
-weights, so the census cannot change after creation. Weights are public: anyone can fetch the
+the weight is in `1..=2^32-1` (`MAX_CENSUS_WEIGHT`). The organizer builds it with the `csp` crate
+(see [Credentials (CSP)](#credentials-csp)), which checks that a person may vote and binds their
+voter key and weight. The signed params carry `census_root`, a hash over the sorted entries and
+their weights, so the census cannot change after creation. Weights are public: anyone can fetch the
 census (`GET /census`) and check it against the root. In an election without the verified flag
 nothing can bind a weight, so every weight there must be 1.
 
@@ -792,16 +792,6 @@ in one transaction that logs its start and end. It needs free disk of about twic
 (the file also ends about twice its size), so back up `warden.db` first. The migration cannot be
 undone: an older warden binary starts on a migrated database but fails every offer and open.
 
-Versions: params version 2 (weighted census), session protocol version 3 (exchanged in
-`Challenge` and `SessionAuth`; a mismatch is refused at connect with `ProtocolVersion`), hub
-schema 7 and warden schema 6. At startup the hub and each warden migrate their database to these
-schemas in one transaction; a `hub.db` from a pre-release build (version 5 with Ready
-completeness, or version 6 without `elections.close_requested_at`) is refused with a message
-saying so; start it from a new file. Upgrade the hub and every warden together, and only between
-elections: the wardens of an election created before hold no census and ack no more batches,
-and a package logged or held without its voter key and signature is refused by every warden and
-verifier.
-
 Never upgrade a warden while an election it serves is live. Packages are stored as received, and a
 release with a new package version cannot open the old ones: after the upgrade the warden reports
 every stored package of the old version as `bad_transport`, which excludes those ballots.
@@ -889,7 +879,7 @@ Test vectors for other-language verifiers are in `crates/csp/tests/vectors/crede
 ### Who is trusted for what
 
 Wardens are assumed honest. They may be offline, slow or restart. There are no contribution
-proofs and no zero-blinding ceremony; those are non-goals of this milestone. A
+proofs and no zero-blinding ceremony; those are non-goals. A
 [verified tally](#verified-tally) removes the trust in the wardens' arithmetic and in their
 exclusions (an exclusion needs a complaint proof) and has every warden check the hub's counted
 set, but a quorum of r wardens is still needed for liveness.
@@ -973,8 +963,8 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   1-3 s `Retry-After`, before any signature is checked. The SDK backs off exponentially with
   jitter. `RetryPolicy::default()` sleeps at most 60 s in total between its up to 16 attempts,
   but each attempt can itself wait `--batch-queue-wait-ms` and then for custody, so one call can
-  last well over 60 s. `RetryPolicy::backoff` is the base of that exponential wait, no longer a
-  fixed wait between attempts, so a policy of many short attempts now ends on the 60 s budget.
+  last well over 60 s. `RetryPolicy::backoff` is the base of that exponential wait, not a
+  fixed wait between attempts, so a policy of many short attempts ends on the 60 s budget.
   The SDK also retries a 502, 503 or 504 whose body is not a hub error, as from a proxy. A
   waiting submission holds its body, so waiting bodies take at most 16 × 64 MiB per election;
   bodies still being uploaded are not bounded by this.
@@ -982,20 +972,21 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   unauthenticated requests with a plausible header can hold them and push honest submitters of
   one election to `Busy`. Put a per-client rate limit in front of the batch route.
 - Every batch, in every election, takes at most 48 MiB of envelopes with framing
-  (`MAX_VERIFIED_BATCH_BYTES`), so its catch-up response stays under 64 MiB;
+  (`MAX_BATCH_BYTES`), so its catch-up response stays under 64 MiB;
   `Sequencer::submit_batches` splits a larger submission.
-- Census of at most 10^6 voters, each weight at least 1 (exactly 1 without the verified flag),
-  request bodies of at most 64 MiB, and `max_value * census_size < p`. A warden stores the census
-  of each election it serves (about 40 MB at 10^6 voters).
+- Census of at most 10^6 voters, each weight in `1..=2^32-1` (`MAX_CENSUS_WEIGHT`; exactly 1
+  without the verified flag), request bodies of at most 64 MiB, and `max_value * census_size < p`.
+  A warden stores the census of each election it serves (about 40 MB at 10^6 voters).
 - Catch-up fetches the whole batch log in one response: about 32 KB per batch at q = 4 and 128 KB
   at q = 16. A warden accepts at most 1 GiB, which is about 33,500 batches at q = 4 and 8,400 at
   q = 16. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.
   Paginated catch-up is future work.
 - Verified elections: a ballot proof takes at most 8 MiB, and a batch's envelopes (packages,
-  voter keys, signatures and proofs) at most 48 MiB with framing (`MAX_VERIFIED_BATCH_BYTES`); the hub refuses a larger batch with
-  `BatchTooLarge` before admission. So each catch-up batch response, certificate included, stays
-  under the warden's 64 MiB response limit; a custody offer over 8 MiB travels in chunks (below).
-  Catch-up fetches one batch per request; only the log itself is fetched whole (above).
+  voter keys, signatures and proofs) at most 48 MiB with framing (`MAX_BATCH_BYTES`); the hub
+  refuses a larger batch with `BatchTooLarge` before admission. So each catch-up batch response,
+  certificate included, stays under the warden's 64 MiB response limit; a custody offer over
+  8 MiB travels in chunks (below). Catch-up fetches one batch per request; only the log itself is
+  fetched whole (above).
 - A tally proof can take minutes. The warden runs the prover on a blocking thread, so its
   session and its other elections keep going; the hub drops no warden for being slow, and the
   only bound on a sum is `tally_deadline`.

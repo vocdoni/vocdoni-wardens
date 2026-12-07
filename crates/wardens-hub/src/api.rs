@@ -17,10 +17,9 @@ use wardens_protocol::wire::{
     self, ApiError, BUSY_RETRY_AFTER_SECS, BatchPackagesResponse, BatchResponse, CensusResponse,
     CloseElection, CloseResponse, ComplaintResponse, CreateElection, CreateElectionResponse,
     ElectionInfo, ErrorCode, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline,
-    FreezeResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, MAX_VERIFIED_BATCH_BYTES,
-    ManifestResponse, RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch,
-    TallyProofResponse, WardenInfo, WardensResponse, parse_hex32, peek_envelope_count, routes,
-    verified_batch_bytes,
+    FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES, ManifestResponse,
+    RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch, TallyProofResponse,
+    WardenInfo, WardensResponse, batch_bytes, parse_hex32, peek_envelope_count, routes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
@@ -291,11 +290,11 @@ async fn submit_batch(
     };
     // Every batch is served back with keys, signatures and a certificate: cap it by bytes so
     // that response stays under the clients' body limit, in both modes.
-    let bytes = verified_batch_bytes(&req.envelopes);
-    if bytes > MAX_VERIFIED_BATCH_BYTES {
+    let bytes = batch_bytes(&req.envelopes);
+    if bytes > MAX_BATCH_BYTES {
         return Err(err(
             ErrorCode::BatchTooLarge,
-            format!("{bytes} bytes, a batch takes at most {MAX_VERIFIED_BATCH_BYTES}"),
+            format!("{bytes} bytes, a batch takes at most {MAX_BATCH_BYTES}"),
         ));
     }
     let validator = app.validator.clone();
