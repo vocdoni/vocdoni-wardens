@@ -280,395 +280,50 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
 }
 
 #[test]
-fn hub_schema_is_versioned_and_newer_versions_are_refused() {
+fn hub_schema_is_versioned_and_any_other_version_is_refused() {
     let dir = tmpdir("schema_version");
-    let path = dir.join("hub.db");
     let version = |c: &rusqlite::Connection| {
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap()
     };
-    // An unversioned database gets stamped with its rows kept.
-    {
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
-        old.execute(
-            "INSERT INTO elections (election_id, params, organizer_sig, state, created_at) VALUES (?1, x'00', x'00', 'ready', 0)",
-            params![[1u8; 32].as_slice()],
-        )
-        .unwrap();
-        assert_eq!(version(&old), 0);
-    }
+    let path = dir.join("hub.db");
     let conn = hub_store::open(&path).unwrap();
     assert_eq!(version(&conn), hub_store::HUB_SCHEMA_VERSION);
+    ready_election(&conn, [1u8; 32], [0; 32]);
+    drop(conn);
+    // Reopening keeps the rows.
+    let conn = hub_store::open(&path).unwrap();
     assert_eq!(
         hub_store::election_state(&conn, &[1u8; 32]).unwrap(),
         Some(ElectionState::Ready)
     );
-    conn.pragma_update(None, "user_version", hub_store::HUB_SCHEMA_VERSION + 1)
-        .unwrap();
     drop(conn);
-    assert!(matches!(
-        hub_store::open(&path),
-        Err(HubStoreError::Schema(_))
-    ));
-}
-
-#[test]
-fn hub_schema_v1_migrates_with_proof_storage() {
-    let dir = tmpdir("schema_v1_to_v2");
-    let path = dir.join("hub.db");
-    let (eid, genesis) = ([7u8; 32], [1u8; 32]);
-    let b0 = inflight(0, genesis, &[([10; 32], [20; 32], [30; 32])]);
-    // A version 1 database: one committed batch and no `log_proofs` table.
-    {
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
-        old.pragma_update(None, "user_version", 1).unwrap();
-        ready_election(&old, eid, genesis);
-        old.execute(
-            "INSERT INTO log_entries (election_id, batch_no, prev_head, d_b, k, cert, log_head, committed_at)
-             VALUES (?1, 0, ?2, ?3, 1, ?4, ?5, 0)",
-            params![
-                eid.as_slice(),
-                genesis.as_slice(),
-                b0.d_b.as_slice(),
-                wardens_protocol::wire::encode(&cert(&b0, eid)).unwrap(),
-                [50u8; 32].as_slice()
-            ],
-        )
-        .unwrap();
-        old.execute(
-            "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, bytes)
-             VALUES (?1, 0, 0, ?2, ?3, ?4, ?2)",
-            params![
-                eid.as_slice(),
-                [10u8; 32].as_slice(),
-                [20u8; 32].as_slice(),
-                [30u8; 32].as_slice()
-            ],
-        )
-        .unwrap();
-    }
-    let mut conn = hub_store::open(&path).unwrap();
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
-    // The old batch is served unchanged, without proofs, keys or signatures.
-    let (entry, envs) = hub_store::batch(&conn, &eid, 0).unwrap().unwrap();
-    assert_eq!((entry.batch_no, envs.len()), (0, 1));
-    assert_eq!(envs[0].package, vec![10u8; 32]);
-    assert!(envs[0].voter_pk.is_empty() && envs[0].voter_sig.is_empty());
-    assert_eq!(envs[0].validity_proof, None);
-    // A verified batch keeps one proof per package, in position order.
-    let mut b1 = inflight(
-        1,
-        [50; 32],
-        &[
-            ([11; 32], [21; 32], [31; 32]),
-            ([12; 32], [22; 32], [32; 32]),
-        ],
-    );
-    let b = Arc::get_mut(&mut b1.batch).unwrap();
-    b.envelopes[0].validity_proof = Some(vec![1; 5]);
-    b.envelopes[1].validity_proof = Some(vec![2; 9]);
-    let want = b.envelopes.clone();
-    hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 1).unwrap();
-    let (_, envs) = hub_store::batch(&conn, &eid, 1).unwrap().unwrap();
-    assert_eq!(
-        envs, want,
-        "keys, signatures and proofs are served as committed"
-    );
-    // The light route serves the same envelopes without their proofs.
-    let (_, light) = hub_store::batch_packages(&conn, &eid, 1).unwrap().unwrap();
-    let no_proofs: Vec<_> = want
-        .into_iter()
-        .map(|e| BallotEnvelope {
-            validity_proof: None,
-            ..e
-        })
-        .collect();
-    assert_eq!(light, no_proofs);
-    assert!(
-        conn.execute("UPDATE log_voters SET voter_sig = x'00'", [])
-            .is_err()
-    );
-    drop(conn);
-    // Reopening is a no-op.
-    let conn = hub_store::open(&path).unwrap();
-    assert_eq!(hub_store::log_entries(&conn, &eid).unwrap().len(), 2);
-}
-
-#[test]
-fn hub_schema_v2_migrates_with_write_once_freeze_storage() {
-    let dir = tmpdir("schema_v2_to_v3");
-    let path = dir.join("hub.db");
-    let (eid, genesis) = ([8u8; 32], [1u8; 32]);
-    {
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
-        old.pragma_update(None, "user_version", 2).unwrap();
-        ready_election(&old, eid, genesis);
-    }
-    let conn = hub_store::open(&path).unwrap();
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
-    assert_eq!(hub_store::freeze_certificate(&conn, &eid).unwrap(), None);
-    assert!(hub_store::freeze_acks(&conn, &eid).unwrap().is_empty());
-    assert!(!hub_store::is_rejected(&conn, &eid, 1).unwrap());
-    // A stored freeze is written once.
-    conn.execute(
-        "INSERT INTO freezes (election_id, counted_set_digest) VALUES (?1, ?2)",
-        params![eid.as_slice(), [3u8; 32].as_slice()],
-    )
-    .unwrap();
-    assert!(
-        conn.execute(
-            "UPDATE freezes SET counted_set_digest = ?2 WHERE election_id = ?1",
-            params![eid.as_slice(), [4u8; 32].as_slice()],
-        )
-        .is_err()
-    );
-    // So are freeze acks and rejected partials (version 4 triggers).
-    conn.execute(
-        "INSERT INTO freeze_acks (election_id, idx, ack) VALUES (?1, 1, x'01')",
-        params![eid.as_slice()],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO rejected_partials (election_id, idx, partial, reason, received_at)
-         VALUES (?1, 1, x'01', 'r', 0)",
-        params![eid.as_slice()],
-    )
-    .unwrap();
-    for sql in [
-        "UPDATE freeze_acks SET ack = x'02'",
-        "DELETE FROM freeze_acks",
-        "UPDATE rejected_partials SET reason = 'x'",
-        "DELETE FROM rejected_partials",
+    for (name, v) in [
+        ("older", hub_store::HUB_SCHEMA_VERSION - 1),
+        ("newer", hub_store::HUB_SCHEMA_VERSION + 1),
     ] {
-        assert!(conn.execute(sql, []).is_err(), "{sql}");
-    }
-}
-
-#[test]
-fn hub_schema_v3_gets_the_write_once_triggers() {
-    let dir = tmpdir("schema_v3_to_v4");
-    let path = dir.join("hub.db");
-    {
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V2_TO_V3).unwrap();
-        old.pragma_update(None, "user_version", 3).unwrap();
-    }
-    let conn = hub_store::open(&path).unwrap();
-    let triggers: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger' AND (name LIKE 'log_proofs_%'
-             OR name LIKE 'freeze_acks_%' OR name LIKE 'partial_proofs_%' OR name LIKE 'rejected_partials_%')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(triggers, 8);
-}
-
-#[test]
-fn hub_schema_v4_migrates_to_the_ready_tables_keeping_its_rows() {
-    let dir = tmpdir("schema_v4_to_v5");
-    let path = dir.join("hub.db");
-    let eid = [6u8; 32];
-    {
-        // A real version 4 file: every earlier step, then a verified election past its freeze.
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V2_TO_V3).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V3_TO_V4).unwrap();
-        old.pragma_update(None, "user_version", 4).unwrap();
-        old.execute(
-            "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis) VALUES (?1, x'00', x'00', 'tallying', 0, ?2)",
-            params![eid.as_slice(), [4u8; 32].as_slice()],
-        )
-        .unwrap();
-        old.execute(
-            "INSERT INTO freezes (election_id, counted_set_digest) VALUES (?1, ?2)",
-            params![eid.as_slice(), [7u8; 32].as_slice()],
-        )
-        .unwrap();
-    }
-    let conn = hub_store::open(&path).unwrap();
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
-    assert_eq!(version, 7);
-    let kept: Vec<u8> = conn
-        .query_row("SELECT counted_set_digest FROM freezes", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(kept, vec![7u8; 32]);
-    assert_eq!(
-        hub_store::complete_readys(&conn, &eid).unwrap(),
-        Vec::<u8>::new()
-    );
-    let triggers: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger'
-             AND (name LIKE 'readys_%' OR name LIKE 'complaints_%')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(triggers, 5);
-    // Opening again is a no-op.
-    drop(conn);
-    hub_store::open(&path).unwrap();
-}
-
-#[test]
-fn hub_schema_v5_as_first_released_migrates_to_v6() {
-    use wardens_protocol::complaint::complaint_digest;
-    let dir = tmpdir("schema_v5_to_v6");
-    let path = dir.join("hub.db");
-    let eid = [5u8; 32];
-    {
-        // A version 5 file as 2c111e1 wrote it: a Ready stored with its checked proof.
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V2_TO_V3).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V3_TO_V4).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V4_TO_V5).unwrap();
-        old.pragma_update(None, "user_version", 5).unwrap();
-        old.execute(
-            "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis) VALUES (?1, x'00', x'00', 'closing', 0, ?2)",
-            params![eid.as_slice(), [4u8; 32].as_slice()],
-        )
-        .unwrap();
-        old.execute(
-            "INSERT INTO readys (election_id, idx, ready, frozen, received_at) VALUES (?1, 2, x'01', 0, 1)",
-            params![eid.as_slice()],
-        )
-        .unwrap();
-        old.execute(
-            "INSERT INTO complaints (election_id, idx, pkg_digest, proof) VALUES (?1, 2, ?2, x'0a0b')",
-            params![eid.as_slice(), [9u8; 32].as_slice()],
-        )
-        .unwrap();
-    }
-    let conn = hub_store::open(&path).unwrap();
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, 7);
-    // The Ready was stored with every proof: complete. The proof keeps its bytes and gets its
-    // digest; the new tables exist.
-    let complete: i64 = conn
-        .query_row("SELECT complete FROM readys WHERE idx = 2", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(complete, 1);
-    let (proof, pd): (Vec<u8>, Vec<u8>) = conn
-        .query_row("SELECT proof, proof_digest FROM complaints", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .unwrap();
-    assert_eq!(proof, vec![0x0a, 0x0b]);
-    assert_eq!(pd, complaint_digest(&proof).to_vec());
-    assert_eq!(
-        hub_store::complaint(&conn, &eid, 2, &[9; 32]).unwrap(),
-        Some(proof)
-    );
-    let held: i64 = conn
-        .query_row("SELECT COUNT(*) FROM quarantine", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(held, 0);
-    assert!(conn.execute("DELETE FROM complaints", []).is_err());
-    let deadline: Option<i64> = conn
-        .query_row("SELECT tally_deadline_at FROM elections", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(deadline, None);
-}
-
-#[test]
-fn an_unweighted_census_migrates_with_weight_one() {
-    let dir = tmpdir("schema_v5_to_v7");
-    let path = dir.join("hub.db");
-    let eid = [5u8; 32];
-    {
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V2_TO_V3).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V3_TO_V4).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V4_TO_V5).unwrap();
-        old.pragma_update(None, "user_version", 5).unwrap();
-        ready_election(&old, eid, [4; 32]);
-        for v in [1u8, 2] {
-            old.execute(
-                "INSERT INTO census (election_id, voter_id) VALUES (?1, ?2)",
-                params![eid.as_slice(), [v; 32].as_slice()],
-            )
+        let p = dir.join(format!("{name}.db"));
+        drop(hub_store::open(&p).unwrap());
+        rusqlite::Connection::open(&p)
+            .unwrap()
+            .pragma_update(None, "user_version", v)
             .unwrap();
-        }
+        let e = hub_store::open(&p).expect_err("refused");
+        assert!(matches!(e, HubStoreError::Schema(_)), "{e}");
     }
-    let conn = hub_store::open(&path).unwrap();
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
+    // An unversioned database that is not empty is refused and left untouched.
+    let p = dir.join("unversioned.db");
+    rusqlite::Connection::open(&p)
+        .unwrap()
+        .execute_batch("CREATE TABLE elections (election_id BLOB)")
         .unwrap();
-    assert_eq!(version, 7);
-    let census = hub_store::census_list(&conn, &eid).unwrap();
-    assert_eq!(
-        census,
-        vec![
-            wardens_protocol::params::CensusEntry::unit([1; 32]),
-            wardens_protocol::params::CensusEntry::unit([2; 32])
-        ]
-    );
-    assert!(
-        conn.execute(
-            "INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, 0)",
-            params![eid.as_slice(), [3u8; 32].as_slice()],
-        )
-        .is_err(),
-        "a weight is at least 1"
-    );
-    drop(conn);
-    hub_store::open(&path).unwrap();
-}
-
-#[test]
-fn pre_release_hub_layouts_are_refused_with_a_clear_error() {
-    let dir = tmpdir("schema_pre_release");
-    let five = dir.join("five.db");
-    {
-        // Schema 5 as a pre-release build changed it in place (Ready completeness added).
-        let old = rusqlite::Connection::open(&five).unwrap();
-        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V2_TO_V3).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V3_TO_V4).unwrap();
-        old.execute_batch(hub_store::MIGRATE_V4_TO_V5).unwrap();
-        old.execute_batch("ALTER TABLE readys ADD COLUMN complete INTEGER NOT NULL DEFAULT 0")
-            .unwrap();
-        old.pragma_update(None, "user_version", 5).unwrap();
-    }
-    let e = hub_store::open(&five).expect_err("refused").to_string();
-    assert!(e.contains("pre-release") && e.contains("version 5"), "{e}");
-    let six = dir.join("six.db");
-    {
-        let c = hub_store::open(&six).unwrap();
-        c.execute_batch("ALTER TABLE elections DROP COLUMN close_requested_at;")
-            .unwrap();
-        c.pragma_update(None, "user_version", 6).unwrap();
-    }
-    let e = hub_store::open(&six).expect_err("refused").to_string();
-    assert!(e.contains("pre-release") && e.contains("version 6"), "{e}");
+    assert!(matches!(hub_store::open(&p), Err(HubStoreError::Schema(_))));
+    let c = rusqlite::Connection::open(&p).unwrap();
+    assert_eq!(version(&c), 0);
+    let tables: i64 = c
+        .query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tables, 1);
 }
 
 #[test]

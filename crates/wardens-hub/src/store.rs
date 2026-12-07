@@ -42,12 +42,16 @@ CREATE TABLE IF NOT EXISTS elections (
     tallying_at    INTEGER,                       -- entered Tallying
     theta_reached_at INTEGER,                     -- the theta-th valid partial arrived (partial_grace base)
     key_set_digest BLOB,                          -- set on Ready
-    genesis        BLOB                           -- log_head_genesis, set on Ready
+    genesis        BLOB,                          -- log_head_genesis, set on Ready
+    tally_deadline_at  INTEGER,                   -- unix ms; NULL: closing_at + config
+    -- An organizer close accepted while packages were held: the close waits, across restarts.
+    close_requested_at INTEGER
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS census (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
     voter_id    BLOB NOT NULL,
+    weight      INTEGER NOT NULL CHECK (weight >= 1),
     PRIMARY KEY (election_id, voter_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -123,21 +127,8 @@ CREATE TABLE IF NOT EXISTS results (
     bytes       BLOB NOT NULL                     -- postcard ElectionResult
 ) STRICT;
 
-CREATE TRIGGER IF NOT EXISTS manifests_immutable BEFORE UPDATE ON manifests
-BEGIN SELECT RAISE(ABORT, 'manifests are immutable'); END;
-CREATE TRIGGER IF NOT EXISTS manifests_no_delete BEFORE DELETE ON manifests
-BEGIN SELECT RAISE(ABORT, 'manifests are immutable'); END;
-CREATE TRIGGER IF NOT EXISTS exclusion_sets_immutable BEFORE UPDATE ON exclusion_sets
-BEGIN SELECT RAISE(ABORT, 'exclusion sets are immutable'); END;
-CREATE TRIGGER IF NOT EXISTS exclusion_sets_no_delete BEFORE DELETE ON exclusion_sets
-BEGIN SELECT RAISE(ABORT, 'exclusion sets are immutable'); END;
-CREATE TRIGGER IF NOT EXISTS results_immutable BEFORE UPDATE ON results
-BEGIN SELECT RAISE(ABORT, 'results are immutable'); END;
-"#;
-
-/// Version 1 to 2: the validity proofs of verified elections, one row per package. A table of
-/// their own keeps megabyte proofs out of the `log_packages` rows that admission scans.
-pub const MIGRATE_V1_TO_V2: &str = r#"
+-- Validity proofs of verified elections, one row per package, kept out of the `log_packages`
+-- rows that admission scans.
 CREATE TABLE IF NOT EXISTS log_proofs (
     election_id BLOB NOT NULL,
     batch_no    INTEGER NOT NULL,
@@ -147,29 +138,32 @@ CREATE TABLE IF NOT EXISTS log_proofs (
     FOREIGN KEY (election_id, batch_no, position)
         REFERENCES log_packages(election_id, batch_no, position)
 ) STRICT;
-"#;
 
-/// Version 2 to 3: the verified-mode freeze, its acks and certificate, the tally proofs of
-/// accepted partials and the partials refused for a missing or failing proof.
-pub const MIGRATE_V2_TO_V3: &str = r#"
+-- The voter key and signature of every logged package, which wardens and auditors check.
+CREATE TABLE IF NOT EXISTS log_voters (
+    election_id BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    voter_pk    BLOB NOT NULL,
+    voter_sig   BLOB NOT NULL,                    -- over pkgDigest, tag ballot
+    PRIMARY KEY (election_id, batch_no, position),
+    FOREIGN KEY (election_id, batch_no, position)
+        REFERENCES log_packages(election_id, batch_no, position)
+) STRICT;
+
+-- Verified elections: the freeze, its acks and certificate, the tally proofs of accepted
+-- partials and the partials refused for a missing or failing proof.
 CREATE TABLE IF NOT EXISTS freezes (
     election_id        BLOB PRIMARY KEY REFERENCES elections(election_id),
     counted_set_digest BLOB NOT NULL,
     certificate        BLOB                       -- postcard FreezeCertificate, once all nu acks are in
 ) STRICT;
-CREATE TRIGGER IF NOT EXISTS freezes_set_once BEFORE UPDATE ON freezes
-WHEN OLD.certificate IS NOT NULL OR NEW.counted_set_digest != OLD.counted_set_digest
-BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
-CREATE TRIGGER IF NOT EXISTS freezes_no_delete BEFORE DELETE ON freezes
-BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
-
 CREATE TABLE IF NOT EXISTS freeze_acks (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
     idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
     ack         BLOB NOT NULL,                    -- postcard FreezeAck over the stored freeze
     PRIMARY KEY (election_id, idx)
 ) STRICT;
-
 CREATE TABLE IF NOT EXISTS partial_proofs (
     election_id BLOB NOT NULL,
     idx         INTEGER NOT NULL,
@@ -177,7 +171,6 @@ CREATE TABLE IF NOT EXISTS partial_proofs (
     PRIMARY KEY (election_id, idx),
     FOREIGN KEY (election_id, idx) REFERENCES partials(election_id, idx)
 ) STRICT;
-
 CREATE TABLE IF NOT EXISTS rejected_partials (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
     idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
@@ -186,72 +179,19 @@ CREATE TABLE IF NOT EXISTS rejected_partials (
     received_at INTEGER NOT NULL,
     PRIMARY KEY (election_id, idx)
 ) STRICT;
-"#;
 
-/// Version 3 to 4: rows of these tables are written once (they are only ever inserted).
-pub const MIGRATE_V3_TO_V4: &str = r#"
-CREATE TRIGGER IF NOT EXISTS log_proofs_immutable BEFORE UPDATE ON log_proofs
-BEGIN SELECT RAISE(ABORT, 'log_proofs are written once'); END;
-CREATE TRIGGER IF NOT EXISTS log_proofs_no_delete BEFORE DELETE ON log_proofs
-BEGIN SELECT RAISE(ABORT, 'log_proofs are written once'); END;
-CREATE TRIGGER IF NOT EXISTS freeze_acks_immutable BEFORE UPDATE ON freeze_acks
-BEGIN SELECT RAISE(ABORT, 'freeze_acks are written once'); END;
-CREATE TRIGGER IF NOT EXISTS freeze_acks_no_delete BEFORE DELETE ON freeze_acks
-BEGIN SELECT RAISE(ABORT, 'freeze_acks are written once'); END;
-CREATE TRIGGER IF NOT EXISTS partial_proofs_immutable BEFORE UPDATE ON partial_proofs
-BEGIN SELECT RAISE(ABORT, 'partial_proofs are written once'); END;
-CREATE TRIGGER IF NOT EXISTS partial_proofs_no_delete BEFORE DELETE ON partial_proofs
-BEGIN SELECT RAISE(ABORT, 'partial_proofs are written once'); END;
-CREATE TRIGGER IF NOT EXISTS rejected_partials_immutable BEFORE UPDATE ON rejected_partials
-BEGIN SELECT RAISE(ABORT, 'rejected_partials are written once'); END;
-CREATE TRIGGER IF NOT EXISTS rejected_partials_no_delete BEFORE DELETE ON rejected_partials
-BEGIN SELECT RAISE(ABORT, 'rejected_partials are written once'); END;
-"#;
-
-/// Version 4 to 5: the Ready messages of verified elections and their complaint proofs, as
-/// first released (a Ready stored only with every proof); version 6 reworks both.
-pub const MIGRATE_V4_TO_V5: &str = r#"
+-- Verified elections: the Ready messages and their complaint proofs; a proof may arrive before
+-- its Ready, during voting.
 CREATE TABLE IF NOT EXISTS readys (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
     idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
     ready       BLOB NOT NULL,                    -- postcard Ready, checked with its complaints
     frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)), -- 1 = part of the freeze
     received_at INTEGER NOT NULL,
+    complete    INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1)),
     PRIMARY KEY (election_id, idx)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS complaints (
-    election_id BLOB NOT NULL,
-    idx         INTEGER NOT NULL,
-    pkg_digest  BLOB NOT NULL,
-    proof       BLOB NOT NULL,
-    PRIMARY KEY (election_id, idx, pkg_digest),
-    FOREIGN KEY (election_id, idx) REFERENCES readys(election_id, idx)
-) STRICT;
-CREATE TRIGGER IF NOT EXISTS readys_set_once BEFORE UPDATE ON readys
-WHEN NEW.ready IS NOT OLD.ready OR NEW.election_id IS NOT OLD.election_id
-    OR NEW.idx IS NOT OLD.idx OR NEW.frozen < OLD.frozen
-BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
-CREATE TRIGGER IF NOT EXISTS readys_no_delete BEFORE DELETE ON readys
-BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
-CREATE TRIGGER IF NOT EXISTS complaints_immutable BEFORE UPDATE ON complaints
-BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
-CREATE TRIGGER IF NOT EXISTS complaints_no_delete BEFORE DELETE ON complaints
-BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
-"#;
-
-/// Version 5 to 6, before the complaint rows are copied: Ready completeness, the per-proof
-/// complaint table (a proof may arrive before its Ready, during voting), the quarantine of
-/// packages a warden could not open at custody, and an organizer-extended tally deadline.
-const MIGRATE_V5_TO_V6_PRE: &str = r#"
-ALTER TABLE readys ADD COLUMN complete INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1));
--- Version 5 stored a Ready only together with every proof, already checked.
-UPDATE readys SET complete = 1;
-DROP TRIGGER readys_set_once;
-CREATE TRIGGER readys_set_once BEFORE UPDATE ON readys
-WHEN NEW.ready IS NOT OLD.ready OR NEW.election_id IS NOT OLD.election_id
-    OR NEW.idx IS NOT OLD.idx OR NEW.frozen < OLD.frozen OR NEW.complete < OLD.complete
-BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
-CREATE TABLE complaints_v6 (
     election_id  BLOB NOT NULL REFERENCES elections(election_id),
     idx          INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
     pkg_digest   BLOB NOT NULL,
@@ -259,6 +199,8 @@ CREATE TABLE complaints_v6 (
     proof        BLOB NOT NULL,                   -- checked against the package
     PRIMARY KEY (election_id, idx, pkg_digest)
 ) STRICT;
+
+-- Verified elections: packages a warden could not open at custody.
 CREATE TABLE IF NOT EXISTS quarantine (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
     pkg_digest  BLOB NOT NULL,
@@ -271,19 +213,13 @@ CREATE TABLE IF NOT EXISTS quarantine (
     rejected_by INTEGER,
     held_at     INTEGER NOT NULL,
     offered     INTEGER NOT NULL DEFAULT 0 CHECK (offered IN (0, 1)), -- in a re-admission offer
+    voter_pk    BLOB NOT NULL,
+    voter_sig   BLOB NOT NULL,
     PRIMARY KEY (election_id, pkg_digest)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS quarantine_by_voter ON quarantine(election_id, voter_id);
 CREATE INDEX IF NOT EXISTS quarantine_held ON quarantine(election_id, state, held_at);
-CREATE TRIGGER IF NOT EXISTS quarantine_no_delete BEFORE DELETE ON quarantine
-BEGIN SELECT RAISE(ABORT, 'quarantine rows are kept'); END;
--- Rows stay as tombstones (a resent digest is a duplicate); a dropped or re-admitted row's
--- bytes are cleared and a rejected row's ballot proof, a held row's never change.
-CREATE TRIGGER IF NOT EXISTS quarantine_final BEFORE UPDATE ON quarantine
-WHEN OLD.state != 'held' OR NEW.offered < OLD.offered
-    OR (NEW.state = 'held' AND (NEW.package IS NOT OLD.package OR NEW.proof IS NOT OLD.proof))
-    OR (NEW.state = 'rejected' AND NEW.package IS NOT OLD.package)
-BEGIN SELECT RAISE(ABORT, 'only a held package changes state'); END;
+
 -- Per warden of an election: strikes issued (a package it NACKed re-admitted and logged without
 -- its complaint) and reversed (its valid complaint came later), and whether a Ready or complaint
 -- of it failed its check. None ever goes back.
@@ -295,87 +231,72 @@ CREATE TABLE IF NOT EXISTS warden_flags (
     banned      INTEGER NOT NULL DEFAULT 0 CHECK (banned IN (0, 1)),
     PRIMARY KEY (election_id, idx)
 ) STRICT;
-CREATE TRIGGER IF NOT EXISTS warden_flags_monotonic BEFORE UPDATE ON warden_flags
-WHEN NEW.strikes < OLD.strikes OR NEW.reversed < OLD.reversed OR NEW.banned < OLD.banned
-BEGIN SELECT RAISE(ABORT, 'warden flags never go back'); END;
-ALTER TABLE elections ADD COLUMN tally_deadline_at INTEGER; -- unix ms; NULL: closing_at + config
--- An organizer close accepted while packages were held: the close waits, across restarts.
-ALTER TABLE elections ADD COLUMN close_requested_at INTEGER;
-CREATE TRIGGER IF NOT EXISTS tally_deadline_monotonic BEFORE UPDATE OF tally_deadline_at ON elections
-WHEN NEW.tally_deadline_at IS NOT OLD.tally_deadline_at AND (NEW.closing_at IS NULL
-    OR NEW.tally_deadline_at IS NULL OR NEW.tally_deadline_at <= OLD.tally_deadline_at)
-BEGIN SELECT RAISE(ABORT, 'the tally deadline is set after the close and only moves later'); END;
-"#;
 
-/// Version 5 to 6, after the copy: the new complaint table replaces the old one.
-const MIGRATE_V5_TO_V6_POST: &str = r#"
-DROP TABLE complaints;
-ALTER TABLE complaints_v6 RENAME TO complaints;
-CREATE TRIGGER complaints_immutable BEFORE UPDATE ON complaints
-BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
-CREATE TRIGGER complaints_no_delete BEFORE DELETE ON complaints
-BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
-CREATE TRIGGER complaints_closed_by_freeze BEFORE INSERT ON complaints
-WHEN EXISTS (SELECT 1 FROM readys WHERE election_id = NEW.election_id AND idx = NEW.idx AND frozen = 1)
-BEGIN SELECT RAISE(ABORT, 'the Ready of this warden is frozen'); END;
-"#;
-
-/// Version 5 to 6 (README upgrade note): the old complaint rows are copied with their proof
-/// digests, which SQL cannot compute.
-fn migrate_v5_to_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError> {
-    tx.execute_batch(MIGRATE_V5_TO_V6_PRE)?;
-    {
-        let mut read = tx.prepare("SELECT election_id, idx, pkg_digest, proof FROM complaints")?;
-        let mut write = tx.prepare(
-            "INSERT INTO complaints_v6 (election_id, idx, pkg_digest, proof_digest, proof)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        let rows = read.query_map([], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (eid, idx, digest, proof) = row?;
-            let pd = complaint_digest(&proof);
-            write.execute(params![eid, idx, digest, pd.as_slice(), proof])?;
-        }
-    }
-    tx.execute_batch(MIGRATE_V5_TO_V6_POST)?;
-    Ok(())
-}
-
-/// Version 6 to 7: census weights (default 1), and the voter key and signature of every logged
-/// and held package, which wardens and auditors check. Migrated rows have no key or signature,
-/// so wardens and auditors refuse them.
-pub const MIGRATE_V6_TO_V7: &str = r#"
-ALTER TABLE census ADD COLUMN weight INTEGER NOT NULL DEFAULT 1 CHECK (weight >= 1);
-CREATE TABLE IF NOT EXISTS log_voters (
-    election_id BLOB NOT NULL,
-    batch_no    INTEGER NOT NULL,
-    position    INTEGER NOT NULL,
-    voter_pk    BLOB NOT NULL,
-    voter_sig   BLOB NOT NULL,                    -- over pkgDigest, tag ballot
-    PRIMARY KEY (election_id, batch_no, position),
-    FOREIGN KEY (election_id, batch_no, position)
-        REFERENCES log_packages(election_id, batch_no, position)
-) STRICT;
+CREATE TRIGGER IF NOT EXISTS manifests_immutable BEFORE UPDATE ON manifests
+BEGIN SELECT RAISE(ABORT, 'manifests are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS manifests_no_delete BEFORE DELETE ON manifests
+BEGIN SELECT RAISE(ABORT, 'manifests are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS exclusion_sets_immutable BEFORE UPDATE ON exclusion_sets
+BEGIN SELECT RAISE(ABORT, 'exclusion sets are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS exclusion_sets_no_delete BEFORE DELETE ON exclusion_sets
+BEGIN SELECT RAISE(ABORT, 'exclusion sets are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS results_immutable BEFORE UPDATE ON results
+BEGIN SELECT RAISE(ABORT, 'results are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS freezes_set_once BEFORE UPDATE ON freezes
+WHEN OLD.certificate IS NOT NULL OR NEW.counted_set_digest != OLD.counted_set_digest
+BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
+CREATE TRIGGER IF NOT EXISTS freezes_no_delete BEFORE DELETE ON freezes
+BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
+CREATE TRIGGER IF NOT EXISTS log_proofs_immutable BEFORE UPDATE ON log_proofs
+BEGIN SELECT RAISE(ABORT, 'log_proofs are written once'); END;
+CREATE TRIGGER IF NOT EXISTS log_proofs_no_delete BEFORE DELETE ON log_proofs
+BEGIN SELECT RAISE(ABORT, 'log_proofs are written once'); END;
 CREATE TRIGGER IF NOT EXISTS log_voters_immutable BEFORE UPDATE ON log_voters
 BEGIN SELECT RAISE(ABORT, 'log_voters are written once'); END;
 CREATE TRIGGER IF NOT EXISTS log_voters_no_delete BEFORE DELETE ON log_voters
 BEGIN SELECT RAISE(ABORT, 'log_voters are written once'); END;
-ALTER TABLE quarantine ADD COLUMN voter_pk BLOB NOT NULL DEFAULT X'';
-ALTER TABLE quarantine ADD COLUMN voter_sig BLOB NOT NULL DEFAULT X'';
-DROP TRIGGER quarantine_final;
-CREATE TRIGGER quarantine_final BEFORE UPDATE ON quarantine
+CREATE TRIGGER IF NOT EXISTS freeze_acks_immutable BEFORE UPDATE ON freeze_acks
+BEGIN SELECT RAISE(ABORT, 'freeze_acks are written once'); END;
+CREATE TRIGGER IF NOT EXISTS freeze_acks_no_delete BEFORE DELETE ON freeze_acks
+BEGIN SELECT RAISE(ABORT, 'freeze_acks are written once'); END;
+CREATE TRIGGER IF NOT EXISTS partial_proofs_immutable BEFORE UPDATE ON partial_proofs
+BEGIN SELECT RAISE(ABORT, 'partial_proofs are written once'); END;
+CREATE TRIGGER IF NOT EXISTS partial_proofs_no_delete BEFORE DELETE ON partial_proofs
+BEGIN SELECT RAISE(ABORT, 'partial_proofs are written once'); END;
+CREATE TRIGGER IF NOT EXISTS rejected_partials_immutable BEFORE UPDATE ON rejected_partials
+BEGIN SELECT RAISE(ABORT, 'rejected_partials are written once'); END;
+CREATE TRIGGER IF NOT EXISTS rejected_partials_no_delete BEFORE DELETE ON rejected_partials
+BEGIN SELECT RAISE(ABORT, 'rejected_partials are written once'); END;
+CREATE TRIGGER IF NOT EXISTS readys_set_once BEFORE UPDATE ON readys
+WHEN NEW.ready IS NOT OLD.ready OR NEW.election_id IS NOT OLD.election_id
+    OR NEW.idx IS NOT OLD.idx OR NEW.frozen < OLD.frozen OR NEW.complete < OLD.complete
+BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
+CREATE TRIGGER IF NOT EXISTS readys_no_delete BEFORE DELETE ON readys
+BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
+CREATE TRIGGER IF NOT EXISTS complaints_immutable BEFORE UPDATE ON complaints
+BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
+CREATE TRIGGER IF NOT EXISTS complaints_no_delete BEFORE DELETE ON complaints
+BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
+CREATE TRIGGER IF NOT EXISTS complaints_closed_by_freeze BEFORE INSERT ON complaints
+WHEN EXISTS (SELECT 1 FROM readys WHERE election_id = NEW.election_id AND idx = NEW.idx AND frozen = 1)
+BEGIN SELECT RAISE(ABORT, 'the Ready of this warden is frozen'); END;
+CREATE TRIGGER IF NOT EXISTS quarantine_no_delete BEFORE DELETE ON quarantine
+BEGIN SELECT RAISE(ABORT, 'quarantine rows are kept'); END;
+-- Rows stay as tombstones (a resent digest is a duplicate); a dropped or re-admitted row's
+-- bytes are cleared and a rejected row's ballot proof, a held row's never change.
+CREATE TRIGGER IF NOT EXISTS quarantine_final BEFORE UPDATE ON quarantine
 WHEN OLD.state != 'held' OR NEW.offered < OLD.offered
     OR (NEW.state = 'held' AND (NEW.package IS NOT OLD.package OR NEW.proof IS NOT OLD.proof
         OR NEW.voter_pk IS NOT OLD.voter_pk OR NEW.voter_sig IS NOT OLD.voter_sig))
     OR (NEW.state = 'rejected' AND NEW.package IS NOT OLD.package)
 BEGIN SELECT RAISE(ABORT, 'only a held package changes state'); END;
+CREATE TRIGGER IF NOT EXISTS warden_flags_monotonic BEFORE UPDATE ON warden_flags
+WHEN NEW.strikes < OLD.strikes OR NEW.reversed < OLD.reversed OR NEW.banned < OLD.banned
+BEGIN SELECT RAISE(ABORT, 'warden flags never go back'); END;
+CREATE TRIGGER IF NOT EXISTS tally_deadline_monotonic BEFORE UPDATE OF tally_deadline_at ON elections
+WHEN NEW.tally_deadline_at IS NOT OLD.tally_deadline_at AND (NEW.closing_at IS NULL
+    OR NEW.tally_deadline_at IS NULL OR NEW.tally_deadline_at <= OLD.tally_deadline_at)
+BEGIN SELECT RAISE(ABORT, 'the tally deadline is set after the close and only moves later'); END;
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -396,12 +317,11 @@ pub enum HubStoreError {
     Schema(String),
 }
 
-/// Schema version kept in `PRAGMA user_version`; each `MIGRATE_*` step says what it adds.
-/// Version 0, the unversioned layout, equals version 1.
+/// Schema version kept in `PRAGMA user_version`.
 pub const HUB_SCHEMA_VERSION: i64 = 7;
 
-/// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to
-/// [`HUB_SCHEMA_VERSION`] in one IMMEDIATE transaction. A newer version is refused.
+/// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
+/// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -409,68 +329,24 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     // The hub stores only public data, so freed pages need not be zeroed.
     conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    let version = |c: &Connection| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
-    if version(&conn)? != HUB_SCHEMA_VERSION {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match version(&tx)? {
-            5 if has_column(&tx, "readys", "complete")? => {
-                return Err(HubStoreError::Schema(
-                    "version 5 with Ready completeness was written by a pre-release build and \
-                     has no migration; start from a new hub.db"
-                        .into(),
-                ));
-            }
-            6 if !has_column(&tx, "elections", "close_requested_at")? => {
-                return Err(pre_release_v6());
-            }
-            v @ 0..=6 => {
-                if v == 0 {
-                    tx.execute_batch(HUB_SCHEMA)?;
-                }
-                if v <= 1 {
-                    tx.execute_batch(MIGRATE_V1_TO_V2)?;
-                }
-                if v <= 2 {
-                    tx.execute_batch(MIGRATE_V2_TO_V3)?;
-                }
-                if v <= 3 {
-                    tx.execute_batch(MIGRATE_V3_TO_V4)?;
-                }
-                if v <= 4 {
-                    tx.execute_batch(MIGRATE_V4_TO_V5)?;
-                }
-                if v <= 5 {
-                    migrate_v5_to_v6(&tx)?;
-                }
-                tx.execute_batch(MIGRATE_V6_TO_V7)?;
-                tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
-                tx.commit()?;
-                tracing::info!("hub.db at schema version {HUB_SCHEMA_VERSION} (from {v})");
-            }
-            HUB_SCHEMA_VERSION => {}
-            v => {
-                return Err(HubStoreError::Schema(format!(
-                    "version {v} is not supported (this build reads version {HUB_SCHEMA_VERSION})"
-                )));
-            }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let empty = !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
+    match version {
+        HUB_SCHEMA_VERSION => {}
+        0 if empty => {
+            tx.execute_batch(HUB_SCHEMA)?;
+            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
+        }
+        v => {
+            return Err(HubStoreError::Schema(format!(
+                "version {v} is not supported (this build reads version {HUB_SCHEMA_VERSION}); \
+                 start from a new hub.db"
+            )));
         }
     }
+    tx.commit()?;
     Ok(conn)
-}
-
-fn pre_release_v6() -> HubStoreError {
-    HubStoreError::Schema(
-        "version 6 without elections.close_requested_at was written by a pre-release build \
-         and has no migration; start from a new hub.db"
-            .into(),
-    )
-}
-
-fn has_column(c: &Connection, table: &str, column: &str) -> Result<bool, HubStoreError> {
-    Ok(
-        c.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
-            .exists(params![table, column])?,
-    )
 }
 
 fn state_of(conn: &Connection, eid: &ElectionId) -> Result<ElectionState, HubStoreError> {
@@ -1797,8 +1673,9 @@ pub fn batch(
     Ok(Some((entry, envelopes)))
 }
 
-/// One log entry with its envelopes in position order, without ballot proofs. A package
-/// migrated from a schema below 7 has an empty key and signature.
+/// One log entry with its envelopes in position order, without ballot proofs. A package without
+/// its `log_voters` row (a damaged store) gets an empty key and signature, which every checker
+/// refuses.
 pub fn batch_packages(
     conn: &Connection,
     eid: &ElectionId,

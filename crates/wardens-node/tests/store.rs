@@ -226,81 +226,6 @@ fn pending_entries_are_replaced_and_committed_in_order() {
     );
 }
 
-/// The unversioned (version 0) warden schema, as shipped before `package_blobs`.
-const V0_SCHEMA: &str = r#"
-CREATE TABLE elections (
-    election_id       BLOB PRIMARY KEY CHECK (length(election_id) = 32),
-    params            BLOB NOT NULL,
-    organizer_sig     BLOB NOT NULL,
-    my_index          INTEGER NOT NULL CHECK (my_index BETWEEN 1 AND 16),
-    election_key      BLOB NOT NULL,
-    genesis           BLOB,
-    end_time          INTEGER NOT NULL,
-    hub_state         TEXT NOT NULL,
-    closing_seen      INTEGER NOT NULL DEFAULT 0,
-    halted            INTEGER NOT NULL DEFAULT 0,
-    secrets_destroyed INTEGER NOT NULL DEFAULT 0,
-    created_at        INTEGER NOT NULL
-) STRICT;
-CREATE TABLE batches (
-    election_id BLOB NOT NULL REFERENCES elections(election_id),
-    batch_no    INTEGER NOT NULL CHECK (batch_no >= 0),
-    d_b         BLOB NOT NULL,
-    prev_head   BLOB NOT NULL,
-    k           INTEGER NOT NULL CHECK (k >= 1),
-    committed   INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
-    log_head    BLOB,
-    PRIMARY KEY (election_id, batch_no)
-) STRICT;
-CREATE TABLE packages (
-    election_id BLOB NOT NULL,
-    batch_no    INTEGER NOT NULL,
-    position    INTEGER NOT NULL,
-    pkg_digest  BLOB NOT NULL,
-    voter_id    BLOB NOT NULL,
-    bytes       BLOB NOT NULL,
-    status      TEXT CHECK (status IN ('ok', 'bad_transport')),
-    PRIMARY KEY (election_id, batch_no, position),
-    FOREIGN KEY (election_id, batch_no) REFERENCES batches(election_id, batch_no) ON DELETE CASCADE
-) STRICT;
-CREATE INDEX packages_by_digest ON packages(election_id, pkg_digest);
-CREATE TABLE acks (
-    election_id BLOB NOT NULL,
-    batch_no    INTEGER NOT NULL,
-    d_b         BLOB NOT NULL,
-    ack         BLOB NOT NULL,
-    PRIMARY KEY (election_id, batch_no, d_b)
-) STRICT;
-CREATE TABLE tally_manifest (
-    election_id   BLOB PRIMARY KEY,
-    batch_count   INTEGER NOT NULL,
-    manifest_head BLOB NOT NULL
-) STRICT;
-CREATE TABLE tally_exclusion (
-    election_id      BLOB PRIMARY KEY,
-    manifest_head    BLOB NOT NULL,
-    exclusion_digest BLOB NOT NULL,
-    excluded         BLOB NOT NULL
-) STRICT;
-CREATE TABLE exclusion_report (
-    election_id BLOB PRIMARY KEY,
-    message     BLOB NOT NULL
-) STRICT;
-CREATE TABLE tally_output (
-    election_id BLOB PRIMARY KEY,
-    kind        TEXT NOT NULL CHECK (kind IN ('partial', 'abstain')),
-    message     BLOB NOT NULL
-) STRICT;
-CREATE TRIGGER tally_manifest_immutable BEFORE UPDATE ON tally_manifest
-BEGIN SELECT RAISE(ABORT, 'tally_manifest is immutable'); END;
-CREATE TRIGGER tally_exclusion_immutable BEFORE UPDATE ON tally_exclusion
-BEGIN SELECT RAISE(ABORT, 'tally_exclusion is immutable'); END;
-CREATE TRIGGER tally_output_immutable BEFORE UPDATE ON tally_output
-BEGIN SELECT RAISE(ABORT, 'tally_output is immutable'); END;
-CREATE TRIGGER tally_output_no_delete BEFORE DELETE ON tally_output
-BEGIN SELECT RAISE(ABORT, 'tally_output is append-only'); END;
-"#;
-
 fn count(conn: &rusqlite::Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }
@@ -310,133 +235,20 @@ fn user_version(conn: &rusqlite::Connection) -> i64 {
 }
 
 #[test]
-fn version0_database_is_migrated_in_place() {
-    let dir = tmpdir("migrate_v0");
-    let path = dir.join("warden.db");
-    let eid = [5u8; 32];
-    {
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.pragma_update(None, "journal_mode", "WAL").unwrap();
-        old.execute_batch(V0_SCHEMA).unwrap();
-        old.execute(
-            "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
-             VALUES (?1, x'00', x'00', 1, x'00', 0, 'closing', 0)",
-            params![eid.as_slice()],
-        )
-        .unwrap();
-        for (n, committed) in [(0u32, 1), (1, 0)] {
-            old.execute(
-                "INSERT INTO batches (election_id, batch_no, d_b, prev_head, k, committed, log_head)
-                 VALUES (?1, ?2, ?3, x'00', 3, ?4, ?5)",
-                params![
-                    eid.as_slice(),
-                    n,
-                    [n as u8 + 1; 32].as_slice(),
-                    committed,
-                    (committed == 1).then_some([7u8; 32].as_slice())
-                ],
-            )
-            .unwrap();
-            for pos in 0..3u32 {
-                let tag = (n * 3 + pos) as u8;
-                let status = match pos {
-                    0 => Some("ok"),
-                    1 => Some("bad_transport"),
-                    _ => None,
-                };
-                old.execute(
-                    "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, bytes, status)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        eid.as_slice(),
-                        n,
-                        pos,
-                        [tag; 32].as_slice(),
-                        [tag.wrapping_add(100); 32].as_slice(),
-                        vec![tag; 9000],
-                        status
-                    ],
-                )
-                .unwrap();
-            }
-        }
-        old.execute(
-            "INSERT INTO tally_output (election_id, kind, message) VALUES (?1, 'partial', x'0102')",
-            params![eid.as_slice()],
-        )
-        .unwrap();
-        assert_eq!(user_version(&old), 0);
-    }
-
-    let mut conn = open(&path).unwrap();
-    assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
-    let columns: Vec<String> = conn
-        .prepare("SELECT name FROM pragma_table_info('packages') ORDER BY cid")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert!(!columns.iter().any(|c| c == "bytes"), "{columns:?}");
-    assert_eq!(
-        count(&conn, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
-        0
-    );
-    assert_eq!(
-        conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
-            .unwrap(),
-        "ok"
-    );
-    // Every blob, status and row survived.
-    for n in 0..2u32 {
-        for pos in 0..3u32 {
-            let tag = (n * 3 + pos) as u8;
-            assert_eq!(
-                package_bytes(&conn, &eid, n, pos).unwrap(),
-                Some(vec![tag; 9000])
-            );
-        }
-    }
-    let logged = logged_packages(&conn, &eid).unwrap();
-    let statuses: Vec<_> = logged.iter().map(|(_, s)| *s).collect();
-    assert_eq!(
-        statuses,
-        vec![Some(Status::Ok), Some(Status::BadTransport), None]
-    );
-    assert_eq!(logged[2].0.voter_id, [102u8; 32]);
-    assert_eq!(bad_digests(&conn, &eid).unwrap(), vec![[1u8; 32]]);
-    let un = unopened(&conn, &eid, None, 10).unwrap();
-    assert_eq!(
-        un.iter()
-            .map(|u| (u.batch_no, u.position))
-            .collect::<Vec<_>>(),
-        vec![(0, 2), (1, 2)]
-    );
-    assert_eq!(un[1].bytes, vec![5u8; 9000]);
-    assert!(matches!(
-        publish_once(&mut conn, &eid, OutputKind::Partial, || panic!("published")),
-        Ok(b) if b == vec![1, 2]
-    ));
-    // The pending batch still cascades: replacing it drops its packages and blobs.
-    store_pending(&mut conn, &eid, 1, &[7; 32], &[9; 32], &[pkg(40)]).unwrap();
-    assert_eq!(count(&conn, "SELECT COUNT(*) FROM packages"), 4);
-    assert_eq!(count(&conn, "SELECT COUNT(*) FROM package_blobs"), 4);
-    drop(conn);
-    // Reopening a migrated database is a no-op.
-    let conn = open(&path).unwrap();
-    assert_eq!(count(&conn, "SELECT COUNT(*) FROM package_blobs"), 4);
-}
-
-#[test]
-fn newer_or_unknown_schemas_are_refused() {
+fn any_other_schema_version_is_refused() {
     let dir = tmpdir("refuse_schema");
-    let newer = dir.join("newer.db");
-    drop(open(&newer).unwrap());
-    rusqlite::Connection::open(&newer)
-        .unwrap()
-        .pragma_update(None, "user_version", NODE_SCHEMA_VERSION + 1)
-        .unwrap();
-    assert!(matches!(open(&newer), Err(StoreError::Schema(_))));
+    let current = dir.join("current.db");
+    assert_eq!(user_version(&open(&current).unwrap()), NODE_SCHEMA_VERSION);
+    assert_eq!(user_version(&open(&current).unwrap()), NODE_SCHEMA_VERSION);
+    for v in [NODE_SCHEMA_VERSION - 1, NODE_SCHEMA_VERSION + 1] {
+        let path = dir.join(format!("v{v}.db"));
+        drop(open(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", v)
+            .unwrap();
+        assert!(matches!(open(&path), Err(StoreError::Schema(_))), "{v}");
+    }
 
     let unknown = dir.join("unknown.db");
     rusqlite::Connection::open(&unknown)
@@ -553,90 +365,6 @@ fn bind_freeze_acks_once_and_its_rows_are_write_once() {
 }
 
 #[test]
-fn version1_and_2_databases_gain_freeze_acks_and_nonces() {
-    for from in [1i64, 2] {
-        let dir = tmpdir(&format!("migrate_v{from}"));
-        let path = dir.join("warden.db");
-        let eid = [9u8; 32];
-        {
-            let mut conn = node_with_election(&dir, eid);
-            let mut bytes = vec![0u8; 120];
-            bytes[65..97].copy_from_slice(&[7; 32]);
-            let row = PackageRow {
-                digest: [1; 32],
-                voter_id: [2; 32],
-                nonce: Some([7; 32]),
-                bytes,
-            };
-            store_pending(&mut conn, &eid, 0, &[0; 32], &[5; 32], &[row]).unwrap();
-            // Back to the older layout: no nonce column, and before version 2 no freeze_ack.
-            conn.execute_batch(
-                "DROP INDEX packages_by_nonce; ALTER TABLE packages DROP COLUMN nonce;",
-            )
-            .unwrap();
-            if from == 1 {
-                conn.execute_batch(
-                    "DROP TRIGGER freeze_ack_immutable; DROP TRIGGER freeze_ack_no_delete;
-                     DROP TABLE freeze_ack;",
-                )
-                .unwrap();
-            }
-            conn.pragma_update(None, "user_version", from).unwrap();
-        }
-        let conn = open(&path).unwrap();
-        assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
-        let nonce: Vec<u8> = conn
-            .query_row("SELECT nonce FROM packages", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(nonce, vec![7u8; 32], "filled from the stored bytes");
-        assert_eq!(acked_freeze(&conn, &eid).unwrap(), None);
-        assert_eq!(
-            count(
-                &conn,
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('packages_by_nonce', 'freeze_ack_immutable')"
-            ),
-            2
-        );
-    }
-}
-
-#[test]
-fn version4_complaints_get_their_proof_digests() {
-    let dir = tmpdir("schema_v4_to_v5");
-    let path = dir.join("warden.db");
-    drop(open(&path).unwrap());
-    {
-        // Back to the version 4 layout, with one proved complaint.
-        let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute_batch(
-            "ALTER TABLE complaints DROP COLUMN proof_digest;
-             ALTER TABLE complaints DROP COLUMN uploaded;
-             DROP TABLE quarantine;",
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO complaints (election_id, pkg_digest, batch_no, position, state, proof)
-             VALUES (?1, ?2, 0, 0, 'proved', x'0102')",
-            params![[1u8; 32].as_slice(), [2u8; 32].as_slice()],
-        )
-        .unwrap();
-        c.pragma_update(None, "user_version", 4).unwrap();
-    }
-    let conn = open(&path).unwrap();
-    assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
-    assert_eq!(NODE_SCHEMA_VERSION, 6);
-    assert_eq!(
-        complaint_proof_digest(&conn, &[1; 32], &[2; 32]).unwrap(),
-        Some(wardens_protocol::complaint::complaint_digest(&[1, 2]))
-    );
-    assert_eq!(
-        pending_uploads(&conn, &[1; 32], 10).unwrap(),
-        vec![[2u8; 32]]
-    );
-    assert_eq!(count(&conn, "SELECT COUNT(*) FROM quarantine"), 0);
-}
-
-#[test]
 fn complaints_of_logged_packages_come_first_and_resolved_ones_stop() {
     let dir = tmpdir("complaint_order");
     let eid = [4u8; 32];
@@ -682,20 +410,12 @@ fn complaints_of_logged_packages_come_first_and_resolved_ones_stop() {
 }
 
 #[test]
-fn the_census_is_stored_with_the_election_and_survives_a_version_5_migration() {
+fn the_census_is_stored_with_the_election() {
     use wardens_protocol::params::CensusEntry;
     let dir = tmpdir("census");
-    let path = dir.join("warden.db");
     let eid = [6u8; 32];
-    {
-        // A version 5 database knows no census: the table comes with the upgrade.
-        let conn = node_with_election(&dir, eid);
-        conn.execute_batch("DROP TABLE census").unwrap();
-        conn.pragma_update(None, "user_version", 5).unwrap();
-    }
-    let mut conn = open(&path).unwrap();
-    assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
-    assert!(!has_census(&conn, &eid).unwrap(), "stored before: none");
+    let mut conn = node_with_election(&dir, eid);
+    assert!(!has_census(&conn, &eid).unwrap(), "stored without one");
     let params = wardens_protocol::params::ElectionParams {
         version: wardens_protocol::params::PARAMS_VERSION,
         election_id: [7; 32],
