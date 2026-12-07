@@ -30,13 +30,8 @@ pub type Config = StarkConfig<Pcs, Challenge, Challenger>;
 pub use profile::*;
 
 /// FRI profile P16 (default) or P8 (feature `fri-p8`). A build has one, so neither a proof nor
-/// a policy can pick the verifier's parameters; prover and verifier builds must agree.
-///
-/// P16 is the default because it has more security margin: about 101-102 conjectured and 60
-/// proven bits against P8's 100.3 and 51, with a third smaller proof (1.5 MB vs 2.2 MB). Its cost
-/// is about twice the proving time and memory (~1 GB of WASM memory from 6 wardens up). Build
-/// with `--features fri-p8` where browser speed or memory matters more (low-end phones): P8 still
-/// meets the 100-bit conjectured target.
+/// a policy can pick the verifier's parameters; prover and verifier builds must agree. P16 has
+/// more proven bits and a smaller proof; P8 proves faster in less memory (README "FRI profiles").
 #[cfg(feature = "fri-p8")]
 mod profile {
     pub const PROFILE: &str = "P8";

@@ -14,7 +14,7 @@ The stack is `crates/circuit`'s: Plonky3 0.8.0 batch STARK with LogUp, Goldilock
 Poseidon), hiding FRI with BLAKE3 Merkle trees and challenger, the stock `p3-keccak-air` behind the
 ballot circuit's `KeccakTable` wrapper, its FRI profiles (P16 default, P8 with `--features fri-p8`),
 its blind ring and its security computation (`circuit::security`). The circuit changes are additive and
-leave the ballot proof unchanged: a few items made `pub`, `KeccakTable::with_perms` (no 26-permutation
+leave the ballot proof unchanged: a few items made `pub`, `KeccakTable::with_perms` (no 16-permutation
 cap), configs with another batch PoW, `circuit::security` (feature `security`) and
 `blind::unmasked_terminal` for tests (feature `test-utils`).
 
