@@ -53,8 +53,9 @@ fn params_bounds_are_enforced() {
         m(&mut p);
         assert_eq!(p.validate(t, Some(1_500)), Err(e));
     };
-    // The unweighted census encoding (version 1) and any later version are refused.
+    // Versions without public weights (1) or ballot rules (2), and any later one, are refused.
     check(&|p| p.version = 1, ParamsError::Version);
+    check(&|p| p.version = 2, ParamsError::Version);
     check(&|p| p.version = PARAMS_VERSION + 1, ParamsError::Version);
     check(&|p| p.nu = 17, ParamsError::Nu);
     check(&|p| p.theta = 4, ParamsError::Theta);
@@ -196,7 +197,7 @@ fn canonical_params_round_trip_and_strict_decode() {
     let c = f.params.canonical();
     assert_eq!(
         c.len(),
-        1 + 32 + 32 + 4 + 8 * 3 + 1 + 4 + 1952 + 32 + 4 + 32 * 3
+        1 + 32 + 32 + 4 + 8 * 3 + 1 + 4 + 1952 + 32 + 4 + 32 + 32 * 3
     );
     assert_eq!(ElectionParams::decode_canonical(&c).unwrap(), f.params);
     assert!(ElectionParams::decode_canonical(&c[..c.len() - 1]).is_err());
@@ -221,6 +222,12 @@ fn organizer_signatures_verify_and_reject() {
     let mut p = f.params.clone();
     p.max_value += 1;
     assert!(p.verify_create_sig(&sig).is_err());
+    // The ballot rules are signed and in the params digest.
+    let mut p = f.params.clone();
+    p.ballot_rules[0] ^= 1;
+    assert!(p.verify_create_sig(&sig).is_err());
+    assert_ne!(p.digest(), f.params.digest());
+    assert_eq!(ElectionParams::decode_canonical(&p.canonical()).unwrap(), p);
     let close = sign_close(&f.params.election_id, &f.organizer, &mut f.rng).unwrap();
     f.params.verify_close_sig(&close).unwrap();
     assert!(

@@ -177,6 +177,7 @@ fn election_weighted(
         organizer_pk,
         census_root: census_root(&census).unwrap(),
         census_size: census.len() as u32,
+        ballot_rules: [0x52; 32],
         committee: members
             .iter()
             .map(|&i| warden_id(&warden_sk(i).public_key()))

@@ -133,6 +133,7 @@ pub fn open_share_bench(nu: u8, theta: u8, nf: u8, max_value: u64, n: usize) -> 
         organizer_pk: Vec::new(),
         census_root: [0; 32],
         census_size: 1,
+        ballot_rules: [0x52; 32],
         committee: (0..nu).map(|i| [i; 32]).collect(),
     };
     let keys = VerifiedKeySet {

@@ -24,6 +24,7 @@ fn spec(verified: bool) -> ElectionSpec {
         end: now + 600,
         allow_theta_one: false,
         verified,
+        ballot_rules: [0x52; 32],
         committee: Some(
             (0..3)
                 .map(|i| warden_id(&warden_sk(i).public_key()))

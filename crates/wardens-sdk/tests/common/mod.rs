@@ -112,6 +112,7 @@ fn build_election() -> Election {
         organizer_pk,
         census_root: census_root(&census).unwrap(),
         census_size: census.len() as u32,
+        ballot_rules: [0x52; 32],
         committee: (0..usize::from(NU))
             .map(|i| warden_id(&warden_sk(i).public_key()))
             .collect(),

@@ -13,7 +13,8 @@ pub enum ValidityError {
 }
 
 pub trait BallotValidator: Send + Sync {
-    /// `weight` is the voter's census weight; a proof made for another weight must fail.
+    /// `weight` is the voter's census weight; a proof made for another weight must fail. A
+    /// validator refuses `params` whose `ballot_rules` are not the rules it checks.
     fn check(
         &self,
         params: &ElectionParams,

@@ -613,6 +613,7 @@ impl Cluster {
             end: now + window_s,
             allow_theta_one: false,
             verified: false,
+            ballot_rules: [0x52; 32],
             committee: Some(committee.iter().map(|i| warden_wid(*i)).collect()),
         }
     }

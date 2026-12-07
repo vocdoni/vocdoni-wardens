@@ -431,6 +431,7 @@ fn the_census_is_stored_with_the_election() {
         organizer_pk: vec![],
         census_root: [0; 32],
         census_size: 2,
+        ballot_rules: [0x52; 32],
         committee: vec![[0; 32]],
     };
     let entries = vec![

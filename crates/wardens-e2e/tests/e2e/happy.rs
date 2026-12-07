@@ -43,6 +43,7 @@ async fn ac_e01_happy_path_nu3_theta2_50_voters() {
         end: now + 600,
         allow_theta_one: false,
         verified: false,
+        ballot_rules: [0x52; 32],
         committee: None,
     };
     let voters: Vec<u32> = (0..50).collect();
