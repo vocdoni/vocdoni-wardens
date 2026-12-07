@@ -411,3 +411,39 @@ fn rejects_tally_above_max_value_times_counted_bound() {
         })
     );
 }
+
+/// An unverified election is checked ballot by ballot too: every logged package against its
+/// batch, with its voter's key and signature, logged once.
+#[test]
+fn every_logged_ballot_of_an_unverified_election_is_checked() {
+    use wardens_protocol::wire::AdmissionError;
+    let mut unsigned = data();
+    unsigned.batches[0][1].voter_sig.clear();
+    assert_eq!(
+        verify(&unsigned),
+        Err(VerifyError::Ineligible {
+            batch_no: 0,
+            position: 1,
+            error: AdmissionError::BadVoterSignature
+        })
+    );
+    let mut rekeyed = data();
+    rekeyed.batches[0][0].voter_pk = rekeyed.batches[0][1].voter_pk.clone();
+    assert_eq!(
+        verify(&rekeyed),
+        Err(VerifyError::Ineligible {
+            batch_no: 0,
+            position: 0,
+            error: AdmissionError::VoterIdMismatch
+        })
+    );
+    let mut short = data();
+    short.batches[0].pop();
+    assert_eq!(verify(&short), Err(VerifyError::BatchDataMismatch(0)));
+    let mut missing = data();
+    missing.batches.pop();
+    assert!(matches!(
+        verify(&missing),
+        Err(VerifyError::BatchCountMismatch { .. })
+    ));
+}

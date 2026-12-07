@@ -283,10 +283,20 @@ fn build_election() -> Election {
         partials,
         abstains: Vec::<Abstain>::new(),
     };
+    let mut sr = rng(99);
+    let batches = batch_packages
+        .iter()
+        .map(|pkgs| {
+            pkgs.iter()
+                .map(|p| signed_by_its_voter(&voters, p, &mut sr))
+                .collect()
+        })
+        .collect();
     let data = ElectionData {
         key_set: key_set.clone(),
         census,
         log,
+        batches,
         manifest,
         exclusions: ExclusionsResponse {
             frozen_reports: reports,
@@ -311,12 +321,20 @@ fn build_election() -> Election {
 }
 
 pub fn envelopes(e: &Election, batch: usize) -> Vec<BallotEnvelope> {
-    // Signed by arbitrary keys: tests of the SDK do not check voter signatures.
-    let mut r = rng(99);
-    e.batch_packages[batch]
+    e.data.batches[batch].clone()
+}
+
+/// `package` signed by the voter its header names.
+fn signed_by_its_voter(
+    voters: &[UserSigningKey],
+    package: &[u8],
+    r: &mut rand::rngs::ChaCha20Rng,
+) -> BallotEnvelope {
+    let v = voters
         .iter()
-        .map(|p| BallotEnvelope::sign(p.clone(), &e.voters[0], &mut r).unwrap())
-        .collect()
+        .find(|v| voter_id(v.public_key().as_bytes()).as_slice() == &package[33..65])
+        .expect("a census voter");
+    BallotEnvelope::sign(package.to_vec(), v, r).unwrap()
 }
 
 pub fn distinct(xs: &[[u8; 32]]) -> bool {

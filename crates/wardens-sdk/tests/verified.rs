@@ -362,6 +362,7 @@ fn build(variant: Variant) -> Fixture {
         key_set,
         census,
         log,
+        batches,
         manifest,
         exclusions: ExclusionsResponse {
             frozen_reports: Vec::new(),
@@ -389,7 +390,6 @@ fn build(variant: Variant) -> Fixture {
                 complaints,
                 checked_complaints: Default::default(),
                 certificate: Some(FreezeCertificate { freeze, acks }),
-                batches,
                 proofs,
             },
         },
@@ -462,24 +462,24 @@ fn the_ballot_audit_needs_every_valid_proof() {
         )
     };
     let mut missing = f.data.clone();
-    for e in missing.evidence.batches.iter_mut().flatten() {
+    for e in missing.data.batches.iter_mut().flatten() {
         e.validity_proof = None;
     }
     assert_eq!(audit(&missing), Err(VerifyError::MissingBallotProofs));
     // The plain check needs no proof.
     assert_eq!(check(&missing).unwrap().tally, vec![2]);
     let mut short = f.data.clone();
-    short.evidence.batches[1][1].validity_proof = None;
+    short.data.batches[1][1].validity_proof = None;
     assert_eq!(audit(&short), Err(VerifyError::MissingBallotProofs));
     let mut bad = f.data.clone();
-    bad.evidence.batches[0][2].validity_proof = Some(vec![0; 32]);
+    bad.data.batches[0][2].validity_proof = Some(vec![0; 32]);
     assert!(matches!(
         audit(&bad),
         Err(VerifyError::BallotProof { batch_no: 0, .. })
     ));
     // Voter 3 (batch 1, position 1) weighs HEAVY: a proof made for weight 1 fails.
     let mut light = f.data.clone();
-    let env = &mut light.evidence.batches[1][1];
+    let env = &mut light.data.batches[1][1];
     let pkg = parse_package(&f.params, &env.package).unwrap();
     env.validity_proof = Some(ballot_tag(&pkg.voter_id, &pkg.nonce, &pkg.e, 1));
     assert!(matches!(
@@ -494,8 +494,8 @@ fn the_ballot_audit_needs_every_valid_proof() {
 fn every_logged_ballot_needs_its_voter_signature_and_census_entry() {
     let f = fixture();
     let mut resigned = f.data.clone();
-    let other = resigned.evidence.batches[1][0].voter_sig.clone();
-    resigned.evidence.batches[0][0].voter_sig = other;
+    let other = resigned.data.batches[1][0].voter_sig.clone();
+    resigned.data.batches[0][0].voter_sig = other;
     assert_eq!(
         check(&resigned),
         Err(VerifyError::Ineligible {
@@ -505,7 +505,7 @@ fn every_logged_ballot_needs_its_voter_signature_and_census_entry() {
         })
     );
     let mut unsigned = f.data.clone();
-    unsigned.evidence.batches[1][1].voter_sig.clear();
+    unsigned.data.batches[1][1].voter_sig.clear();
     assert_eq!(
         check(&unsigned),
         Err(VerifyError::Ineligible {
@@ -515,8 +515,8 @@ fn every_logged_ballot_needs_its_voter_signature_and_census_entry() {
         })
     );
     let mut rekeyed = f.data.clone();
-    let key = rekeyed.evidence.batches[0][1].voter_pk.clone();
-    rekeyed.evidence.batches[0][0].voter_pk = key;
+    let key = rekeyed.data.batches[0][1].voter_pk.clone();
+    rekeyed.data.batches[0][0].voter_pk = key;
     assert_eq!(
         check(&rekeyed),
         Err(VerifyError::Ineligible {
@@ -633,7 +633,7 @@ fn one_record_per_index() {
 fn certificate_and_packages_must_match_the_log() {
     let f = fixture();
     let mut swapped = f.data.clone();
-    swapped.evidence.batches[0].swap(0, 1);
+    swapped.data.batches[0].swap(0, 1);
     assert_eq!(check(&swapped), Err(VerifyError::BatchDataMismatch(0)));
     let mut none = f.data.clone();
     none.evidence.certificate = None;
