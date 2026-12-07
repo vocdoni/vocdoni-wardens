@@ -191,7 +191,7 @@ fn build(variant: Variant) -> Fixture {
     if variant == Variant::Outsider {
         b1.push(ballot(&mut r, 4, 1, &[]));
     }
-    let batches = vec![b0, b1];
+    let batches = [b0, b1];
 
     let mut log = Vec::new();
     let mut head = vks.genesis;
