@@ -100,12 +100,6 @@ pub struct WardenConfig {
     pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
     /// Complaints proved at once (default: [`default_complaint_threads`]); an explicit value wins.
     pub complaint_threads: usize,
-    /// Verified elections: deals this warden's zero package; `None` deals none (no Ready).
-    pub zero_prover: Option<Arc<dyn wardens_protocol::zero::ZeroProver>>,
-    /// Verified elections: checks every zero package; `None` sends no Ready and acks no freeze.
-    pub zero_verifier: Option<Arc<dyn wardens_protocol::zero::ZeroVerifier>>,
-    /// Verified elections: checks the hub's selection proof; `None` acks no freeze.
-    pub selection_verifier: Option<Arc<dyn wardens_protocol::selection::SelectionVerifier>>,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::NodeHooks,
 }
@@ -122,9 +116,6 @@ impl WardenConfig {
             complaint_prover: None,
             complaint_verifier: None,
             complaint_threads: default_complaint_threads(),
-            zero_prover: None,
-            zero_verifier: None,
-            selection_verifier: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::NodeHooks::default(),
         }

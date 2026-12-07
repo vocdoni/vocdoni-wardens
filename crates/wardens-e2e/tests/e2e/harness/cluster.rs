@@ -15,7 +15,7 @@ use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::ComplaintVerifier;
 use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver};
 use wardens_protocol::package::BallotEnvelope;
-use wardens_protocol::params::{ElectionParams, TrustedWardens};
+use wardens_protocol::params::{CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally_proof::{TallyProver, TallyVerifier};
 use wardens_protocol::validator::BallotValidator;
@@ -61,6 +61,8 @@ pub struct ClusterConfig {
     pub freeze_attack: Option<wardens_hub::hooks::FreezeAttack>,
     /// The hub appends batch 0's first package to every later offer (a replaying hub).
     pub replay_logged: bool,
+    /// The hub skips admission and offers every submitted envelope unchecked.
+    pub skip_admission: bool,
     /// The test complaint pair on the hub and every warden: the verifier decapsulates with the
     /// seeds the cluster captures.
     pub complaints: bool,
@@ -102,6 +104,7 @@ impl ClusterConfig {
             provers: Vec::new(),
             freeze_attack: None,
             replay_logged: false,
+            skip_admission: false,
             complaints: false,
             complaint_provers: Vec::new(),
         }
@@ -241,15 +244,7 @@ impl Cluster {
         hub_config.tally_verifier = cfg.hub_tally_verifier.clone();
         hub_config.freeze_attack = cfg.freeze_attack;
         hub_config.replay_logged = cfg.replay_logged;
-        hub_config.selection_prover =
-            Some(Arc::new(wardens_protocol::testing::WitnessSelectionProver));
-        hub_config.selection_verifier = Some(Arc::new(
-            wardens_protocol::testing::WitnessSelectionVerifier,
-        ));
-        hub_config.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
-        hub_config.dummy_prover = Some(Arc::new(wardens_hub::dummy::ZeroVoteDummies::new(
-            |_, package| super::proofs::test_proof(package),
-        )));
+        hub_config.skip_admission = cfg.skip_admission;
         let seeds: SeedLog = Arc::default();
         let complaint_verifier = cfg.complaints.then(|| decaps_verifier(&seeds));
         hub_config.complaint_verifier = complaint_verifier.clone();
@@ -277,11 +272,6 @@ impl Cluster {
                 config.complaint_prover = Some(Arc::new(TagComplaintProver));
                 config.complaint_verifier = complaint_verifier.clone();
             }
-            config.zero_prover = Some(Arc::new(wardens_protocol::testing::WitnessZeroProver));
-            config.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
-            config.selection_verifier = Some(Arc::new(
-                wardens_protocol::testing::WitnessSelectionVerifier,
-            ));
             if let Some((_, p)) = cfg.complaint_provers.iter().find(|(w, _)| *w == i) {
                 config.complaint_prover = Some(p.clone());
             }
@@ -371,6 +361,17 @@ impl Cluster {
             readys.push(self.client.ready(id, i).await.ok()?);
         }
         summary.with_readys(readys)
+    }
+
+    /// The freeze request as the hub stored it, read from its database (for tests whose hub
+    /// does not serve it).
+    pub fn stored_freeze_request(
+        &self,
+        id: &ElectionId,
+    ) -> Option<wardens_protocol::freeze::FreezeRequest> {
+        let conn = rusqlite::Connection::open(self.hub_db_path()).ok()?;
+        conn.busy_timeout(Duration::from_secs(10)).ok()?;
+        wardens_hub::store::freeze_request(&conn, id).ok()?
     }
 
     /// The test complaint verifier (`ClusterConfig::complaints`).
@@ -613,22 +614,23 @@ impl Cluster {
             allow_theta_one: false,
             verified: false,
             committee: Some(committee.iter().map(|i| warden_wid(*i)).collect()),
-            revotes: Default::default(),
         }
     }
 
     /// Creates the election through the SDK organizer with the given voters as census and waits
     /// for the verified key set.
     pub async fn create(&self, spec: ElectionSpec, census: &[u32]) -> Election {
-        // A verified election's census holds enrolment-secret ids (hidden revotes).
+        let census: Vec<_> = census.iter().map(|n| (*n, 1)).collect();
+        self.create_weighted(spec, &census).await
+    }
+
+    /// [`Cluster::create`] with a `(voter, weight)` census.
+    pub async fn create_weighted(&self, spec: ElectionSpec, census: &[(u32, u64)]) -> Election {
         let census: Vec<_> = census
             .iter()
-            .map(|n| {
-                if spec.verified {
-                    super::keys::enrolled_vid(*n)
-                } else {
-                    voter_vid(*n)
-                }
+            .map(|(n, weight)| CensusEntry {
+                voter_id: voter_vid(*n),
+                weight: *weight,
             })
             .collect();
         let org = self.organizer();
@@ -686,18 +688,13 @@ impl Cluster {
         expected: &[u64],
     ) -> wardens_sdk::VerifiedOutcome {
         let out = if e.params.verified() {
-            let complaints = self.complaint_verifier();
             wardens_sdk::verify_verified_election(
                 &self.client(),
                 &e.id,
                 &self.trusted,
-                &wardens_sdk::Verifiers {
-                    tally: &super::proofs::WitnessTallyVerifier,
-                    complaints: complaints.as_ref(),
-                    selection: &wardens_protocol::testing::WitnessSelectionVerifier,
-                    zero: &wardens_protocol::testing::WitnessZeroVerifier,
-                    validator: None,
-                },
+                &super::proofs::WitnessTallyVerifier,
+                self.complaint_verifier().as_ref(),
+                None,
             )
             .await
         } else {

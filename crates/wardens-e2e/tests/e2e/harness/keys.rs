@@ -52,23 +52,6 @@ pub fn voter_vid(n: u32) -> VoterId {
     voter_id(voter_sk(n).public_key().as_bytes())
 }
 
-/// Voter `n`'s enrolment secret in verified elections (hidden revotes).
-pub fn enrolled_sk(n: u32) -> [u8; 32] {
-    h("e2e-enrolled", &[&n.to_le_bytes()])
-}
-
-pub fn enrolled_vid(n: u32) -> VoterId {
-    wardens_crypto::voter_id_from_secret(&enrolled_sk(n))
-}
-
-/// Dummy voter `n`'s secret material (verified elections).
-pub fn dummy_material(n: u32) -> wardens_protocol::wire::DummyMaterial {
-    wardens_protocol::wire::DummyMaterial {
-        sk: h("e2e-dummy", &[&n.to_le_bytes()]),
-        credential: vec![0xC0, n as u8],
-    }
-}
-
 pub fn organizer_sk() -> UserSigningKey {
     UserSigningKey::from_seed(&seed("e2e-organizer", 0))
 }

@@ -26,7 +26,7 @@ fn build_parse_open_all_wardens_ok() {
     let bytes = build_package(&f.verified, &vid, &[3, 7], &mut f.rng).unwrap();
     assert_eq!(bytes.len(), PackageLayout::new(&f.params).len());
     let pkg = parse_package(&f.params, &bytes).unwrap();
-    assert_eq!(pkg.handle, vid);
+    assert_eq!(pkg.voter_id, vid);
     let mut pts0 = vec![];
     let mut pts1 = vec![];
     for i in 1..=3u8 {
@@ -120,10 +120,9 @@ fn parse_rejects_malformed_packages() {
         parse_package(&f.params, &long),
         Err(PackageError::Length { .. })
     ));
-    assert_eq!(bytes[0], 4);
-    // Version 3 binds ctx to the voter id instead of the handle: it is refused, never opened
-    // as v4; so are the older and unknown versions.
-    for version in [1u8, 2, 3, 5, 0xF4] {
+    assert_eq!(bytes[0], 3);
+    // Version 2 derives masks and h_i differently: it is refused, never opened as v3.
+    for version in [1u8, 2, 4] {
         let mut v = bytes.clone();
         v[0] = version;
         assert_eq!(
@@ -348,6 +347,7 @@ impl wardens_protocol::validator::BallotValidator for FirstEByte {
         &self,
         _params: &wardens_protocol::params::ElectionParams,
         package: &wardens_protocol::package::Package,
+        _weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), wardens_protocol::validator::ValidityError> {
         let want = [package.e[0].to_le_bytes()[0]; 4];
@@ -359,48 +359,53 @@ impl wardens_protocol::validator::BallotValidator for FirstEByte {
 
 #[test]
 fn verified_batch_check_fails_closed() {
-    use wardens_protocol::validator::check_verified_batch;
+    use wardens_protocol::admission::{BatchCheckError, check_batch};
+    use wardens_protocol::params::{Census, FLAG_VERIFIED};
     let mut f = fixture(3, 2, 2, 1, 2, 77);
+    let mut params = f.params.clone();
+    params.flags |= FLAG_VERIFIED;
+    let census = Census::new(unit_census(&f.census));
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let pkgs: Vec<Vec<u8>> = (0..2)
-        .map(|_| build_package(&f.verified, &vid, &[1], &mut f.rng).unwrap())
+    let envs: Vec<BallotEnvelope> = (0..2)
+        .map(|_| {
+            let p = build_package(&f.verified, &vid, &[1], &mut f.rng).unwrap();
+            let proof = vec![p[HEADER_LEN]; 4];
+            let mut e = BallotEnvelope::sign(p, &f.voters[0], &mut f.rng).unwrap();
+            e.validity_proof = Some(proof);
+            e
+        })
         .collect();
-    let proof = |p: &[u8]| vec![p[HEADER_LEN]; 4];
-    let proofs: Vec<Vec<u8>> = pkgs.iter().map(|p| proof(p)).collect();
     let v: &dyn wardens_protocol::validator::BallotValidator = &FirstEByte;
-    let check = |pk: &[Vec<u8>], pr: &[Vec<u8>], v| check_verified_batch(&f.params, v, pk, pr);
-    check(&pkgs, &proofs, Some(v)).unwrap();
+    let check = |e: &[BallotEnvelope], v| check_batch(&params, &census, v, e);
+    check(&envs, Some(v)).unwrap();
     // No validator, a missing proof, a wrong proof, an altered e, a repeated package.
-    assert!(check(&pkgs, &proofs, None).is_err());
-    assert!(check(&pkgs, &proofs[..1], Some(v)).is_err());
-    let mut wrong = proofs.clone();
-    wrong[1][0] ^= 1;
-    assert!(check(&pkgs, &wrong, Some(v)).is_err());
-    let mut altered = pkgs.clone();
-    altered[0][HEADER_LEN] ^= 1;
-    assert!(check(&altered, &proofs, Some(v)).is_err());
-    let twice = vec![pkgs[0].clone(), pkgs[0].clone()];
-    let twice_proofs = vec![proofs[0].clone(), proofs[0].clone()];
-    assert!(check(&twice, &twice_proofs, Some(v)).is_err());
-}
-
-#[test]
-fn ctx_binds_the_handle() {
-    let mut f = fixture(3, 2, 2, 2, 1, 15);
-    let opening = HandleOpening::random([7; 32], &mut f.rng);
-    let t = opening.handle(&f.params.election_id);
+    assert!(check(&envs, None).is_err());
+    let mut missing = envs.clone();
+    missing[1].validity_proof = None;
+    assert!(check(&missing, Some(v)).is_err());
+    let mut wrong = envs.clone();
+    wrong[1].validity_proof.as_mut().unwrap()[0] ^= 1;
+    assert!(check(&wrong, Some(v)).is_err());
+    // An altered `e`, re-signed by its voter, keeps the original proof: the proof fails.
+    let mut altered = envs.clone();
+    altered[0].package[HEADER_LEN] ^= 1;
+    let resigned = BallotEnvelope::sign(altered[0].package.clone(), &f.voters[0], &mut f.rng)
+        .unwrap()
+        .voter_sig;
+    let unsigned = altered.clone();
+    altered[0].voter_sig = resigned;
+    assert!(matches!(
+        check(&altered, Some(v)),
+        Err(BatchCheckError::Proof { position: 0, .. })
+    ));
+    // Altered and not re-signed: the signature fails first.
     assert_eq!(
-        t,
-        wardens_crypto::handle(&f.params.election_id, &[7; 32], &opening.rho)
+        check(&unsigned, Some(v)),
+        Err(BatchCheckError::Refused {
+            position: 0,
+            error: wardens_protocol::wire::AdmissionError::BadVoterSignature
+        })
     );
-    let bytes = build_package(&f.verified, &t, &[1, 0], &mut f.rng).unwrap();
-    let pkg = parse_package(&f.params, &bytes).unwrap();
-    assert_eq!(pkg.handle, t);
-    let dk = KemDecapsKey::from_seed(&f.seeds[0]);
-    open_share(&f.params, 1, &dk, &pkg).unwrap();
-    // The same bytes with another handle open to nothing: ctx changed.
-    let mut moved = pkg.clone();
-    moved.handle[0] ^= 1;
-    assert!(open_share(&f.params, 1, &dk, &moved).is_err());
-    assert_eq!(format!("{opening:?}"), "HandleOpening(<redacted>)");
+    let twice = vec![envs[0].clone(), envs[0].clone()];
+    assert!(check(&twice, Some(v)).is_err());
 }

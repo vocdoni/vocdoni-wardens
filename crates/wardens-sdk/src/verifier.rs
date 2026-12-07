@@ -3,40 +3,40 @@
 //! against the caller's `TrustedWardens`; the hub or a mirror is just a data source.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use wardens_protocol::admission::{Eligible, check_eligibility, check_proof};
 use wardens_protocol::batch::{
-    CustodyCertificate, LogEntryInfo, batch_digest, package_digests, verify_cert_in_log, verify_log,
+    CustodyCertificate, LogEntryInfo, batch_digest, verify_cert_in_log, verify_log,
 };
-use wardens_protocol::ceremony::{ElectionKeySet, FlagKeyAck};
+use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry, check_entry};
 use wardens_protocol::error::TallyError;
-use wardens_protocol::freeze::{FreezeCertificate, FreezeContext, FreezeRequest};
-use wardens_protocol::package::pkg_digest;
-use wardens_protocol::package::{Package, parse_package};
-use wardens_protocol::params::{ElectionParams, TrustedWardens};
-use wardens_protocol::selection::{
-    SelectionEntry, SelectionOutput, SelectionStatement, SelectionVerifier,
+use wardens_protocol::freeze::{
+    Freeze, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
+use wardens_protocol::package::{BallotEnvelope, Package, parse_package, pkg_digest};
+use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    Consistency, ExclusionSet, FinalManifest, LoggedPackage, tally_partials,
+    Consistency, ExclusionSet, FinalManifest, LoggedPackage, TallyOutcome, select_counted,
+    tally_partials,
 };
-use wardens_protocol::tally_proof::{
-    FlaggedEntry, TallyEntry, TallyVerifier, ZeroEntry, verify_tally_proof,
-};
-use wardens_protocol::validator::{BallotValidator, check_verified_batch};
-use wardens_protocol::wire::{ExclusionsResponse, ResultResponse};
-use wardens_protocol::zero::{ZeroPackage, ZeroVerifier};
+use wardens_protocol::tally_proof::{TallyEntry, TallyVerifier, verify_tally_proof};
+use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
+use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 use crate::client::HubClient;
-use crate::error::{ReceiptError, SdkError, VerifyError};
+use crate::error::{NotCounted, ReceiptError, SdkError, VerifyError};
 
 /// Everything D7.7 needs, as served by the hub.
 #[derive(Clone, Debug)]
 pub struct ElectionData {
     pub key_set: ElectionKeySet,
-    pub census: Vec<VoterId>,
+    pub census: Vec<CensusEntry>,
     pub log: Vec<LogEntryInfo>,
+    /// The envelopes of every logged batch, in log order: voter keys and signatures always,
+    /// ballot proofs when fetched for an audit.
+    pub batches: Vec<Vec<BallotEnvelope>>,
     pub manifest: FinalManifest,
     pub exclusions: ExclusionsResponse,
     pub result: ResultResponse,
@@ -52,72 +52,10 @@ pub struct TallyEvidence {
     pub complaints: BTreeMap<(u8, Digest), Vec<u8>>,
     /// Complaints [`fetch_verified_election_data`] fetched, checked and dropped, one per
     /// excluded package: `(index, package digest, proof digest)`.
-    pub checked_complaints: CheckedComplaints,
+    pub checked_complaints: BTreeSet<(u8, Digest, Digest)>,
     pub certificate: Option<FreezeCertificate>,
-    /// The packages of every logged batch, in log order.
-    pub batches: Vec<Vec<Vec<u8>>>,
     /// The tally proof of each published partial, by index.
     pub proofs: Vec<(u8, Vec<u8>)>,
-    /// The ballot proofs of every logged batch, as `batches`, when fetched for an audit.
-    pub ballot_proofs: Option<Vec<Vec<Vec<u8>>>>,
-    /// The sorted dummy voter ids (`dummy_root`).
-    pub dummies: Vec<VoterId>,
-    /// Every warden's signed flag-key tag.
-    pub flag_keys: Vec<FlagKeyAck>,
-    /// Every dealer's zero package.
-    pub zero_packages: Vec<ZeroPackage>,
-    /// The hub's published selection.
-    pub selection: Option<SelectionOutput>,
-}
-
-/// Complaints [`fetch_verified_election_data`] checked and dropped, by `(index, package digest,
-/// proof digest)`. Only that function makes a non-empty one, bound to the election, the
-/// manifest, the exclusion set and the verifier it used; anywhere else it counts for nothing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CheckedComplaints {
-    binding: Option<Digest>,
-    set: BTreeSet<(u8, Digest, Digest)>,
-}
-
-impl CheckedComplaints {
-    fn binding(
-        params: &ElectionParams,
-        manifest: &FinalManifest,
-        set: &ExclusionSet,
-        verifier: &dyn ComplaintVerifier,
-    ) -> Digest {
-        // The verifier's address: the same object must check what it vouched for. Zero-sized
-        // verifiers may share one, and wrapping it in between fails closed (L3).
-        let addr = std::ptr::from_ref(verifier).cast::<()>() as usize as u64;
-        wardens_crypto::h(
-            "sdk-checked-complaints",
-            &[
-                &params.digest(),
-                &manifest.manifest_head,
-                &set.exclusion_digest,
-                &addr.to_le_bytes(),
-            ],
-        )
-    }
-
-    pub fn len(&self) -> usize {
-        self.set.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.set.is_empty()
-    }
-}
-
-/// The proof systems a verified election is checked with; `validator` also re-checks every
-/// ballot proof instead of trusting the wardens that checked them.
-#[derive(Clone, Copy)]
-pub struct Verifiers<'a> {
-    pub tally: &'a dyn TallyVerifier,
-    pub complaints: &'a dyn ComplaintVerifier,
-    pub selection: &'a dyn SelectionVerifier,
-    pub zero: &'a dyn ZeroVerifier,
-    pub validator: Option<&'a dyn BallotValidator>,
 }
 
 #[derive(Clone, Debug)]
@@ -126,22 +64,14 @@ pub struct VerifiedElectionData {
     pub evidence: TallyEvidence,
 }
 
-/// Where a receipt's package stands in a verified tally (hidden revotes: whether it counts
-/// depends on later packages of the same voter, which only the selection proof sees).
+/// A receipt whose package the verified tally counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BallotInclusion {
-    /// Logged and outside `X`: an entry of the selection, so it counts unless the same voter
-    /// sent a later one.
-    Included {
-        batch_no: u32,
-        position: u32,
-        tally: Vec<u64>,
-        consistency: Consistency,
-    },
-    /// Logged, and in `X`: a warden proved it unopenable with a valid complaint.
-    Excluded,
-    /// Not in the verified log.
-    NotFound,
+pub struct CountedReceipt {
+    pub batch_no: u32,
+    pub position: u32,
+    pub voter_id: VoterId,
+    pub tally: Vec<u64>,
+    pub consistency: Consistency,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,14 +85,9 @@ pub struct VerifiedOutcome {
     pub state: ElectionState,
 }
 
-/// D7.7, pure:
-/// 1. key set (D5.5) -> genesis; 2. census against `census_root`; 3. log chain from genesis to
-///    `manifest_head` and `batch_count`; 4. at least θ distinct valid frozen reports, and `X` =
-///    their union; 5. every partial and abstain verifies over `(manifest_head,
-///    exclusion_digest)`; 6. the tally recomputed from the partials equals the published result
-///    and no field exceeds `max_value` times the counted-set bound (or, for
-///    `Failed(Inconsistent)`, the partials really are inconsistent and no result exists).
-///    A verified election is refused here: see [`verify_verified_election_data`].
+/// D7.7, pure: key set, census, log chain with every batch's packages (each eligible and
+/// logged once), exclusion set, partials and the recomputed tally with its bound. A verified
+/// election is refused here: see [`verify_verified_election_data`].
 pub fn verify_election_data(
     data: &ElectionData,
     trusted: &TrustedWardens,
@@ -170,31 +95,38 @@ pub fn verify_election_data(
     verify_inner(data, trusted, None).map(|(o, _)| o)
 }
 
-/// [`verify_election_data`] of a verified election, every check of README "Verification": log
-/// against `D_b`, zero packages, freeze request and complaints, selection proof, certificate,
-/// and each partial's tally proof v2 over entries and flags it rebuilds.
+/// [`verify_election_data`] of a verified election, which also checks the freeze, every
+/// complaint and every tally proof against entries rebuilt from the log. With a `validator`,
+/// every ballot proof is checked too, so ballot validity does not rest on the wardens.
 pub fn verify_verified_election_data(
     d: &VerifiedElectionData,
     trusted: &TrustedWardens,
-    verifiers: &Verifiers<'_>,
+    verifier: &dyn TallyVerifier,
+    complaints: &dyn ComplaintVerifier,
+    validator: Option<&dyn BallotValidator>,
 ) -> Result<VerifiedOutcome, VerifyError> {
     let check = TallyCheck {
         evidence: &d.evidence,
-        verifiers,
+        verifier,
+        complaints,
+        validator,
     };
     verify_inner(&d.data, trusted, Some(check)).map(|(o, _)| o)
 }
 
-/// "My ballot is in the tally input": [`verify_verified_election_data`] with the params pinned
-/// to `expected`, then where `receipt` stands. No handle opening is needed; the selection proof
-/// shows that each voter's last logged entry outside `X` (by the hub's intake order) counts.
-pub fn verify_ballot_included(
+/// "My ballot was counted": [`verify_verified_election_data`] with the params pinned to
+/// `expected`, then `receipt` must be logged, the last package of its voter and not excluded.
+/// The positive answer rests on the freeze certificate, not on custody certificates;
+/// `NotCounted(Excluded)` means a warden proved the package unopenable with a valid complaint.
+pub fn verify_ballot_counted(
     trusted: &TrustedWardens,
     expected: &ElectionParams,
     receipt: &Digest,
     d: &VerifiedElectionData,
-    verifiers: &Verifiers<'_>,
-) -> Result<BallotInclusion, ReceiptError> {
+    verifier: &dyn TallyVerifier,
+    complaints: &dyn ComplaintVerifier,
+    validator: Option<&dyn BallotValidator>,
+) -> Result<CountedReceipt, ReceiptError> {
     if d.data.key_set.params != *expected {
         return Err(VerifyError::ParamsMismatch.into());
     }
@@ -203,22 +135,33 @@ pub fn verify_ballot_included(
     }
     let check = TallyCheck {
         evidence: &d.evidence,
-        verifiers,
+        verifier,
+        complaints,
+        validator,
     };
     let (outcome, view) = verify_inner(&d.data, trusted, Some(check))?;
     if outcome.state != ElectionState::Finished {
         return Err(ReceiptError::NoTally(outcome.state));
     }
     let view = view.ok_or(VerifyError::TallyVerifierRequired)?;
-    let Some(mine) = view.log.iter().find(|p| p.digest == *receipt) else {
-        return Ok(BallotInclusion::NotFound);
-    };
-    if view.excluded.contains(receipt) {
-        return Ok(BallotInclusion::Excluded);
+    let mine = view
+        .log
+        .iter()
+        .rev()
+        .find(|p| p.digest == *receipt)
+        .ok_or(ReceiptError::NotFound)?;
+    if view.log.iter().any(|p| {
+        p.voter_id == mine.voter_id && (p.batch_no, p.position) > (mine.batch_no, mine.position)
+    }) {
+        return Err(ReceiptError::NotCounted(NotCounted::Superseded));
     }
-    Ok(BallotInclusion::Included {
+    if view.excluded.contains(receipt) {
+        return Err(ReceiptError::NotCounted(NotCounted::Excluded));
+    }
+    Ok(CountedReceipt {
         batch_no: mine.batch_no,
         position: mine.position,
+        voter_id: mine.voter_id,
         tally: outcome.tally,
         consistency: outcome.consistency,
     })
@@ -227,14 +170,16 @@ pub fn verify_ballot_included(
 /// What a verified election is checked with.
 struct TallyCheck<'a> {
     evidence: &'a TallyEvidence,
-    verifiers: &'a Verifiers<'a>,
+    verifier: &'a dyn TallyVerifier,
+    complaints: &'a dyn ComplaintVerifier,
+    validator: Option<&'a dyn BallotValidator>,
 }
 
 /// The verified log a verified election's check leaves for the receipt check.
 struct CountedView {
     log: Vec<LoggedPackage>,
     excluded: BTreeSet<Digest>,
-    n_selected: u32,
+    counted_empty: bool,
 }
 
 fn verify_inner(
@@ -263,6 +208,11 @@ fn verify_inner(
             expected: data.manifest.batch_count,
         });
     }
+    let validator = tally
+        .as_ref()
+        .and_then(|t| t.validator)
+        .filter(|_| params.verified());
+    let logged = check_logged(params, data, validator)?;
     let manifest_head = data.manifest.manifest_head;
     let set = data
         .exclusions
@@ -301,9 +251,9 @@ fn verify_inner(
 
     let res = &data.result;
     let view = match tally {
-        Some(check) if params.verified() => {
-            Some(check_tally_evidence(params, trusted, data, set, &check)?)
-        }
+        Some(check) if params.verified() => Some(check_tally_evidence(
+            params, trusted, data, set, &check, logged,
+        )?),
         Some(_) => return Err(VerifyError::NotVerifiedElection),
         None if params.verified() => return Err(VerifyError::TallyVerifierRequired),
         None => None,
@@ -334,20 +284,21 @@ fn verify_inner(
     match res.state {
         ElectionState::Finished => {
             let published = res.result.as_ref().ok_or(VerifyError::MissingResult)?;
-            let computed = tally_partials(params, &res.partials)?;
+            // A certified empty counted set needs no partial: its tally is zero.
+            let computed = match &view {
+                Some(v) if v.counted_empty && res.partials.is_empty() => TallyOutcome {
+                    tally: vec![0; usize::from(params.num_fields)],
+                    consistency: Consistency::Consistent,
+                },
+                _ => tally_partials(params, &res.partials)?,
+            };
             if published.election_id != *eid
                 || published.tally != computed.tally
                 || published.consistency != computed.consistency
             {
                 return Err(VerifyError::ResultMismatch);
             }
-            let logged: u64 = data.log.iter().map(|e| u64::from(e.k)).sum();
-            // Verified: exactly n_selected ballots count (RH2).
-            let counted = match &view {
-                Some(v) => u64::from(v.n_selected),
-                None => logged.min(u64::from(params.census_size)),
-            };
-            check_tally_bound(params, counted, &computed.tally)?;
+            check_tally_bound(params, &data.log, &computed.tally)?;
             Ok((outcome(computed.tally, computed.consistency), view))
         }
         ElectionState::Failed(FailReason::Inconsistent) => {
@@ -366,6 +317,108 @@ fn verify_inner(
     }
 }
 
+/// The logged packages, checked against the log and the census.
+struct Logged {
+    log: Vec<LoggedPackage>,
+    parsed: HashMap<(u32, u32), Package>,
+    by_digest: HashMap<Digest, (u32, u32)>,
+}
+
+/// Every logged batch against its `K` and `D_b`, every package eligible and logged once, and
+/// with a `validator` every ballot proof; `data`'s log is already verified.
+fn check_logged(
+    params: &ElectionParams,
+    data: &ElectionData,
+    validator: Option<&dyn BallotValidator>,
+) -> Result<Logged, VerifyError> {
+    let eid = params.election_id;
+    if data.batches.len() != data.log.len() {
+        return Err(VerifyError::BatchCountMismatch {
+            got: data.batches.len(),
+            expected: data.manifest.batch_count,
+        });
+    }
+    if validator.is_some()
+        && data
+            .batches
+            .iter()
+            .flatten()
+            .any(|e| e.validity_proof.is_none())
+    {
+        return Err(VerifyError::MissingBallotProofs);
+    }
+    // `verify_inner` checked the census against `census_root`.
+    let census = Census::new(data.census.iter().copied());
+    let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
+    let mut log = Vec::new();
+    let mut parsed: HashMap<(u32, u32), Package> = HashMap::new();
+    let mut by_digest: HashMap<Digest, (u32, u32)> = HashMap::new();
+    // D6.2: a package digest or `(voter_id, nonce)` appears once in the whole log; a replayed
+    // earlier package would otherwise become its voter's last.
+    let (mut digests_seen, mut nonces_seen) = (BTreeSet::new(), BTreeSet::new());
+    for (entry, envelopes) in data.log.iter().zip(&data.batches) {
+        let batch_no = entry.batch_no;
+        let digests: Vec<Digest> = envelopes.iter().map(|e| pkg_digest(&e.package)).collect();
+        if u32::try_from(envelopes.len()).ok() != Some(entry.k)
+            || batch_digest(&eid, &digests) != entry.d_b
+        {
+            return Err(VerifyError::BatchDataMismatch(batch_no));
+        }
+        // The hub's and the wardens' admission check, on every logged package.
+        let checked = wardens_protocol::parallel::map(envelopes, threads, |env| {
+            let e = check_eligibility(params, &census, env).map_err(Fail::Ineligible)?;
+            if let Some(v) = validator {
+                check_proof(params, v, &e, env.validity_proof.as_deref()).map_err(Fail::Proof)?;
+            }
+            Ok(e)
+        });
+        for (pos, r) in checked.into_iter().enumerate() {
+            let position =
+                u32::try_from(pos).map_err(|_| VerifyError::BatchDataMismatch(batch_no))?;
+            let Eligible {
+                package: pkg,
+                digest,
+                ..
+            } = r.map_err(|e| match e {
+                Fail::Ineligible(AdmissionError::Malformed | AdmissionError::WrongElection) => {
+                    VerifyError::MalformedPackage { batch_no, position }
+                }
+                Fail::Ineligible(error) => VerifyError::Ineligible {
+                    batch_no,
+                    position,
+                    error,
+                },
+                Fail::Proof(e) => VerifyError::BallotProof {
+                    batch_no,
+                    reason: format!("package {position}: {e}"),
+                },
+            })?;
+            if !digests_seen.insert(digest) || !nonces_seen.insert((pkg.voter_id, pkg.nonce)) {
+                return Err(VerifyError::RepeatedPackage { batch_no, position });
+            }
+            log.push(LoggedPackage {
+                batch_no,
+                position,
+                voter_id: pkg.voter_id,
+                digest,
+            });
+            by_digest.insert(digest, (batch_no, position));
+            parsed.insert((batch_no, position), pkg);
+        }
+    }
+    Ok(Logged {
+        log,
+        parsed,
+        by_digest,
+    })
+}
+
+/// Why a logged envelope fails the check.
+enum Fail {
+    Ineligible(AdmissionError),
+    Proof(ValidityError),
+}
+
 /// The verified-election part of [`verify_verified_election_data`]; `data`'s log, manifest and
 /// exclusion set are already verified.
 fn check_tally_evidence(
@@ -374,64 +427,15 @@ fn check_tally_evidence(
     data: &ElectionData,
     set: &ExclusionSet,
     check: &TallyCheck<'_>,
+    logged: Logged,
 ) -> Result<CountedView, VerifyError> {
-    let (ev, vs) = (check.evidence, check.verifiers);
+    let (ev, verifier) = (check.evidence, check.verifier);
     let eid = params.election_id;
-    if ev.batches.len() != data.log.len() {
-        return Err(VerifyError::BatchCountMismatch {
-            got: ev.batches.len(),
-            expected: data.manifest.batch_count,
-        });
-    }
-    if let Some(validator) = vs.validator {
-        let proofs = ev
-            .ballot_proofs
-            .as_ref()
-            .filter(|p| p.len() == ev.batches.len())
-            .ok_or(VerifyError::MissingBallotProofs)?;
-        for ((entry, packages), proofs) in data.log.iter().zip(&ev.batches).zip(proofs) {
-            check_verified_batch(params, Some(validator), packages, proofs).map_err(|e| {
-                VerifyError::BallotProof {
-                    batch_no: entry.batch_no,
-                    reason: e.to_string(),
-                }
-            })?;
-        }
-    }
-    let mut log = Vec::new();
-    let mut parsed: HashMap<(u32, u32), Package> = HashMap::new();
-    let mut by_digest: HashMap<Digest, (u32, u32)> = HashMap::new();
-    // D6.2: a package digest or `(handle, nonce)` appears once in the whole log; a replayed
-    // earlier package would otherwise become its voter's last.
-    let (mut digests_seen, mut nonces_seen) = (BTreeSet::new(), BTreeSet::new());
-    for (entry, packages) in data.log.iter().zip(&ev.batches) {
-        let digests = package_digests(packages);
-        if u32::try_from(packages.len()).ok() != Some(entry.k)
-            || batch_digest(&eid, &digests) != entry.d_b
-        {
-            return Err(VerifyError::BatchDataMismatch(entry.batch_no));
-        }
-        for (pos, (bytes, digest)) in packages.iter().zip(digests).enumerate() {
-            let position =
-                u32::try_from(pos).map_err(|_| VerifyError::BatchDataMismatch(entry.batch_no))?;
-            let batch_no = entry.batch_no;
-            let pkg = parse_package(params, bytes)
-                .map_err(|_| VerifyError::MalformedPackage { batch_no, position })?;
-            if !digests_seen.insert(digest) || !nonces_seen.insert((pkg.handle, pkg.nonce)) {
-                return Err(VerifyError::RepeatedPackage { batch_no, position });
-            }
-            log.push(LoggedPackage {
-                batch_no,
-                position,
-                voter_id: pkg.handle,
-                digest,
-            });
-            by_digest.insert(digest, (batch_no, position));
-            parsed.insert((batch_no, position), pkg);
-        }
-    }
-    let zero = check_zero_packages(params, trusted, data, ev, vs.zero)?;
-    let zero_digests: Vec<(u8, Digest)> = zero.iter().map(|(d, p, _)| (*d, *p)).collect();
+    let Logged {
+        log,
+        parsed,
+        by_digest,
+    } = logged;
     let req = ev
         .request
         .as_ref()
@@ -443,46 +447,27 @@ fn check_tally_evidence(
         params,
         trusted,
         log: &log,
-        zero: &zero_digests,
     };
     let requested = req.check_lists(&cx)?;
-    let zero_parsed: HashMap<Digest, Package> =
-        zero.into_iter().map(|(_, d, (_, pkg))| (d, pkg)).collect();
-    // Every listable package by digest: the logged ones and the zero packages.
-    let listable: HashMap<Digest, &Package> = by_digest
-        .iter()
-        .filter_map(|(d, at)| parsed.get(at).map(|p| (*d, p)))
-        .chain(zero_parsed.iter().map(|(d, p)| (*d, p)))
-        .collect();
-    check_exclusions(params, data, req, ev, vs.complaints, &listable)?;
-    let excluded = set.as_set();
-    let output = ev.selection.as_ref().ok_or(VerifyError::MissingSelection)?;
-    let tags = flag_tags(params, trusted, &ev.flag_keys)?;
-    params.check_rolls(&data.census, &ev.dummies)?;
-    let entries: Vec<SelectionEntry> = log
-        .iter()
-        .map(|p| SelectionEntry {
-            handle: p.voter_id,
-            excluded: excluded.contains(&p.digest),
-        })
-        .collect();
-    let st = SelectionStatement {
-        params,
-        entries: &entries,
-        census: &data.census,
-        dummies: &ev.dummies,
-        flag_tags: &tags,
-    };
-    req.check_selection(&st, output, vs.selection)?;
+    check_exclusions(params, data, req, ev, check.complaints, &by_digest, &parsed)?;
     let cert = ev
         .certificate
         .as_ref()
         .ok_or(VerifyError::MissingFreezeCertificate)?;
     cert.verify(params, trusted)?;
-    if cert.freeze != requested {
+    let excluded = set.as_set();
+    let counted = select_counted(&log, &excluded);
+    let csd = counted_set_digest(&eid, &counted);
+    let want = Freeze {
+        election_id: eid,
+        batch_count: data.manifest.batch_count,
+        manifest_head: data.manifest.manifest_head,
+        exclusion_digest: set.exclusion_digest,
+        counted_set_digest: csd,
+    };
+    if cert.freeze != want || requested != want {
         return Err(VerifyError::FreezeMismatch);
     }
-    let fd = requested.digest();
     let res = &data.result;
     let mut seen = BTreeSet::new();
     for i in res
@@ -503,47 +488,18 @@ fn check_tally_evidence(
             .find(|(j, _)| *j == i)
             .map(|(_, b)| b.as_slice())
             .ok_or(VerifyError::MissingTallyProof(i))?;
-        p.verify_proven(params, trusted, &fd, proof)?;
-        let bad = || VerifyError::Tally(TallyError::BadIndex(i));
-        let mut flagged = Vec::new();
-        for (k, l) in log.iter().enumerate() {
-            if excluded.contains(&l.digest) {
-                continue;
-            }
-            let entry = parsed
-                .get(&(l.batch_no, l.position))
-                .and_then(|pkg| TallyEntry::from_package(params, i, pkg))
-                .ok_or_else(bad)?;
-            flagged.push(FlaggedEntry {
-                k: u32::try_from(k).map_err(|_| bad())?,
-                entry,
-                flag: output.flag(params.nu, k, i).ok_or_else(bad)?,
-            });
-        }
-        let zero_entries = req
-            .zero_set
+        p.verify_proven(params, trusted, &csd, proof)?;
+        let entries = counted
             .iter()
-            .map(|(dealer, d)| {
-                zero_parsed
-                    .get(d)
-                    .and_then(|pkg| ZeroEntry::from_package(params, i, *dealer, pkg))
-                    .ok_or_else(bad)
+            .map(|c| {
+                parsed
+                    .get(&(c.batch_no, c.position))
+                    .and_then(|pkg| TallyEntry::from_package(params, i, pkg))
+                    .ok_or(VerifyError::Tally(TallyError::BadIndex(i)))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let flag_tag = usize::from(i)
-            .checked_sub(1)
-            .and_then(|k| tags.get(k))
-            .ok_or_else(bad)?;
-        let statement = wardens_protocol::tally_proof::TallyStatement {
-            params,
-            index: i,
-            freeze_digest: &fd,
-            entries: &flagged,
-            zero_entries: &zero_entries,
-            flag_tag,
-        };
         let sums = p.field_sums(params)?;
-        verify_tally_proof(vs.tally, &statement, &sums, proof).map_err(|e| {
+        verify_tally_proof(verifier, params, i, &csd, &entries, &sums, proof).map_err(|e| {
             VerifyError::TallyProof {
                 index: i,
                 reason: e.to_string(),
@@ -553,67 +509,11 @@ fn check_tally_evidence(
     Ok(CountedView {
         log,
         excluded,
-        n_selected: requested.n_selected,
+        counted_empty: counted.is_empty(),
     })
 }
 
-/// Every dealer's zero package: exactly one per committee index, signed by it under its zero
-/// handle, with a zero proof the verifier accepts. Returns `(dealer, digest, (dealer, parsed))`.
-#[allow(clippy::type_complexity)]
-fn check_zero_packages(
-    params: &ElectionParams,
-    trusted: &TrustedWardens,
-    data: &ElectionData,
-    ev: &TallyEvidence,
-    verifier: &dyn ZeroVerifier,
-) -> Result<Vec<(u8, Digest, (u8, Package))>, VerifyError> {
-    let eks: Vec<Vec<u8>> = data.key_set.keys.iter().map(|k| k.ek.clone()).collect();
-    let mut out: Vec<(u8, Digest, (u8, Package))> = Vec::with_capacity(ev.zero_packages.len());
-    for z in &ev.zero_packages {
-        if out.iter().any(|(d, _, _)| *d == z.dealer) {
-            return Err(VerifyError::ZeroPackages("two for one dealer".into()));
-        }
-        let pkg = z.check(params, trusted)?;
-        verifier
-            .verify(params, z.dealer, &eks, &z.package, &z.proof)
-            .map_err(|e| VerifyError::ZeroPackages(e.to_string()))?;
-        out.push((z.dealer, z.digest(), (z.dealer, pkg)));
-    }
-    if out.len() != usize::from(params.nu) {
-        return Err(VerifyError::ZeroPackages("one is missing".into()));
-    }
-    out.sort_by_key(|(d, _, _)| *d);
-    Ok(out)
-}
-
-/// Every warden's flag-key tag from its signed ack, in index order.
-fn flag_tags(
-    params: &ElectionParams,
-    trusted: &TrustedWardens,
-    acks: &[FlagKeyAck],
-) -> Result<Vec<Digest>, VerifyError> {
-    if acks.len() > usize::from(params.nu) {
-        return Err(VerifyError::FlagKeys);
-    }
-    let mut tags = vec![None; usize::from(params.nu)];
-    for a in acks {
-        a.verify(params, trusted)
-            .map_err(|_| VerifyError::FlagKeys)?;
-        let slot = usize::from(a.index)
-            .checked_sub(1)
-            .and_then(|i| tags.get_mut(i))
-            .ok_or(TallyError::BadIndex(a.index))?;
-        if slot.is_some_and(|t| t != a.tag) {
-            return Err(VerifyError::FlagKeys);
-        }
-        *slot = Some(a.tag);
-    }
-    tags.into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or(VerifyError::FlagKeys)
-}
-
-/// Every excluded package needs one valid complaint/// Every excluded package needs one valid complaint, enough for "excluded by a valid complaint"
+/// Every excluded package needs one valid complaint, enough for "excluded by a valid complaint"
 /// (the rule that every complaint of a Ready is valid is the wardens' rule): one checked while
 /// fetching (`checked_complaints`) or one held in `complaints`, checked here in parallel.
 fn check_exclusions(
@@ -622,13 +522,10 @@ fn check_exclusions(
     req: &FreezeRequest,
     ev: &TallyEvidence,
     verifier: &dyn ComplaintVerifier,
-    listable: &HashMap<Digest, &Package>,
+    by_digest: &HashMap<Digest, (u32, u32)>,
+    parsed: &HashMap<(u32, u32), Package>,
 ) -> Result<(), VerifyError> {
-    let package = |d: &Digest| listable.get(d).copied();
-    let bound = CheckedComplaints::binding(params, &data.manifest, &req.set, verifier);
-    let fetched = &ev.checked_complaints;
-    let checked =
-        |k: &(u8, Digest, Digest)| fetched.binding == Some(bound) && fetched.set.contains(k);
+    let package = |d: &Digest| by_digest.get(d).and_then(|at| parsed.get(at));
     let mut to_check = Vec::new();
     for d in &req.set.excluded {
         let listings: Vec<(u8, &ReadyEntry)> = req
@@ -636,10 +533,10 @@ fn check_exclusions(
             .iter()
             .filter_map(|r| r.entry(d).map(|e| (r.index, e)))
             .collect();
-        if listings
-            .iter()
-            .any(|(i, e)| checked(&(*i, e.digest, e.proof_digest)))
-        {
+        if listings.iter().any(|(i, e)| {
+            ev.checked_complaints
+                .contains(&(*i, e.digest, e.proof_digest))
+        }) {
             continue;
         }
         let held: Vec<(u8, ReadyEntry, &Vec<u8>)> = listings
@@ -677,13 +574,15 @@ fn check_exclusions(
 
 /// No ballot proof bounds a voter's values, so a modified client can push a field tally past
 /// what honest ballots allow. Each counted ballot adds at most `max_value` per field, and the
-/// counted set holds at most one package per census member and at most every logged package
-/// (verified: exactly `n_selected`), so `tally[f] <= max_value * counted`.
+/// counted set holds at most one package per census member and at most every logged package,
+/// so `tally[f] <= max_value * min(census_size, Σ K)`. The exact `|C|` would need every batch.
 fn check_tally_bound(
     params: &ElectionParams,
-    counted: u64,
+    log: &[LogEntryInfo],
     tally: &[u64],
 ) -> Result<(), VerifyError> {
+    let logged: u64 = log.iter().map(|e| u64::from(e.k)).sum();
+    let counted = logged.min(u64::from(params.census_size));
     let bound = u128::from(params.max_value) * u128::from(counted);
     for (field, &value) in tally.iter().enumerate() {
         if u128::from(value) > bound {
@@ -707,59 +606,37 @@ pub async fn verify_election(
     Ok(verify_election_data(&data, trusted)?)
 }
 
-/// Fetches everything, every logged package, zero package, complaint, the selection and every
-/// tally proof included (and the ballot proofs when a validator is given), and runs
-/// [`verify_verified_election_data`].
+/// Fetches everything, every logged package, complaint and tally proof included (and the
+/// ballot proofs when `validator` is given), and runs [`verify_verified_election_data`].
 pub async fn verify_verified_election(
     client: &HubClient,
     id: &ElectionId,
     trusted: &TrustedWardens,
-    verifiers: &Verifiers<'_>,
+    verifier: &dyn TallyVerifier,
+    complaints: &dyn ComplaintVerifier,
+    validator: Option<&dyn BallotValidator>,
 ) -> Result<VerifiedOutcome, SdkError> {
-    let d = fetch_verified_election_data(
-        client,
-        id,
-        trusted,
-        verifiers.validator.is_some(),
-        verifiers.complaints,
-    )
-    .await?;
-    Ok(verify_verified_election_data(&d, trusted, verifiers)?)
+    let d = fetch_verified_election_data(client, id, validator.is_some(), complaints).await?;
+    Ok(verify_verified_election_data(
+        &d, trusted, verifier, complaints, validator,
+    )?)
 }
 
-/// What [`verify_verified_election_data`] and [`verify_ballot_included`] check, from the hub
+/// What [`verify_verified_election_data`] and [`verify_ballot_counted`] check, from the hub
 /// or any mirror serving its API; `ballot_proofs` also fetches every package's ballot proof.
-/// The key set, log and manifest are authenticated against `trusted` before anything they name
-/// is fetched, within the protocol's caps. For each excluded package one complaint proof is
-/// fetched, checked with `complaints` and dropped, so no proof set is held in memory.
+/// For each excluded package one complaint proof is fetched, checked with `complaints` and
+/// dropped, a window at a time in parallel, so no proof set is held in memory; the rest is
+/// checked by the verification, and nothing here is trusted before it.
 pub async fn fetch_verified_election_data(
     client: &HubClient,
     id: &ElectionId,
-    trusted: &TrustedWardens,
     ballot_proofs: bool,
     complaints: &dyn ComplaintVerifier,
 ) -> Result<VerifiedElectionData, SdkError> {
-    let data = fetch_election_data(client, id).await?;
-    authenticate(&data, trusted)?;
-    let nu = usize::from(data.key_set.params.nu);
-    let mut batches = Vec::with_capacity(data.log.len());
-    let mut all_proofs = Vec::new();
-    for e in &data.log {
-        if ballot_proofs {
-            let b = client.batch(id, e.batch_no).await?;
-            batches.push(b.packages);
-            all_proofs.push(b.proofs);
-        } else {
-            batches.push(client.batch_packages(id, e.batch_no).await?.packages);
-        }
-    }
+    let data = fetch_data(client, id, ballot_proofs).await?;
     let freeze = client.freeze(id).await?;
     let request = match freeze.summary {
         Some(summary) => {
-            let distinct: BTreeSet<_> = summary.ready_indices.iter().collect();
-            if summary.ready_indices.len() > nu || distinct.len() != summary.ready_indices.len() {
-                return Err(SdkError::InvalidInput("more Ready indices than wardens"));
-            }
             let mut readys = Vec::with_capacity(summary.ready_indices.len());
             for &i in &summary.ready_indices {
                 readys.push(client.ready(id, i).await?);
@@ -770,42 +647,12 @@ pub async fn fetch_verified_election_data(
         }
         None => None,
     };
-    let mut zero_packages = Vec::with_capacity(nu);
-    for dealer in 1..=data.key_set.params.nu {
-        zero_packages.push(client.zero_package(id, dealer).await?);
-    }
     let checked_complaints = match &request {
-        Some(req) => CheckedComplaints {
-            binding: Some(CheckedComplaints::binding(
-                &data.key_set.params,
-                &data.manifest,
-                &req.set,
-                complaints,
-            )),
-            set: check_fetched_complaints(
-                client,
-                id,
-                &data,
-                &batches,
-                &zero_packages,
-                req,
-                complaints,
-            )
-            .await?,
-        },
-        None => CheckedComplaints::default(),
+        Some(req) => {
+            check_fetched_complaints(client, id, &data, &data.batches, req, complaints).await?
+        }
+        None => BTreeSet::new(),
     };
-    let rolls = client.rolls(id).await?;
-    if rolls.census != data.census {
-        return Err(SdkError::InvalidInput("hub served two census lists"));
-    }
-    let flag_keys = client.election(id).await?.flag_keys;
-    if flag_keys.len() > nu || data.result.partials.len() > nu {
-        return Err(SdkError::InvalidInput(
-            "more flag-key acks or partials than wardens",
-        ));
-    }
-    let selection = client.selection(id).await?;
     let mut proofs = Vec::new();
     for p in &data.result.partials {
         if let Some(proof) = client.tally_proof(id, p.index).await? {
@@ -819,42 +666,9 @@ pub async fn fetch_verified_election_data(
             complaints: BTreeMap::new(),
             checked_complaints,
             certificate: freeze.certificate,
-            batches,
             proofs,
-            ballot_proofs: ballot_proofs.then_some(all_proofs),
-            dummies: rolls.dummies,
-            flag_keys,
-            zero_packages,
-            selection,
         },
     })
-}
-
-/// The key set against `trusted`, the log chain to the manifest head and its batch count, and
-/// at most 2^16 logged packages: what the fetch may follow.
-fn authenticate(data: &ElectionData, trusted: &TrustedWardens) -> Result<(), VerifyError> {
-    let vks = data
-        .key_set
-        .verify(trusted, None)
-        .map_err(VerifyError::KeySet)?;
-    if data.manifest.election_id != vks.params.election_id {
-        return Err(VerifyError::WrongElection);
-    }
-    let head = verify_log(&vks.params, trusted, &vks.genesis, &data.log)?;
-    if head != data.manifest.manifest_head {
-        return Err(VerifyError::HeadMismatch { computed: head });
-    }
-    if u32::try_from(data.log.len()).ok() != Some(data.manifest.batch_count) {
-        return Err(VerifyError::BatchCountMismatch {
-            got: data.log.len(),
-            expected: data.manifest.batch_count,
-        });
-    }
-    let logged: u64 = data.log.iter().map(|e| u64::from(e.k)).sum();
-    if logged > u64::from(wardens_protocol::params::MAX_SELECTION_ENTRIES) {
-        return Err(VerifyError::TooManyEntries(logged));
-    }
-    Ok(())
 }
 
 /// Complaint proofs checked at once by [`fetch_verified_election_data`].
@@ -867,19 +681,14 @@ async fn check_fetched_complaints(
     client: &HubClient,
     id: &ElectionId,
     data: &ElectionData,
-    batches: &[Vec<Vec<u8>>],
-    zero: &[ZeroPackage],
+    batches: &[Vec<BallotEnvelope>],
     req: &FreezeRequest,
     verifier: &dyn ComplaintVerifier,
 ) -> Result<BTreeSet<(u8, Digest, Digest)>, SdkError> {
     let params = &data.key_set.params;
     let mut bytes_of: HashMap<Digest, &[u8]> = HashMap::new();
-    for b in batches
-        .iter()
-        .flatten()
-        .chain(zero.iter().map(|z| &z.package))
-    {
-        bytes_of.insert(pkg_digest(b), b);
+    for e in batches.iter().flatten() {
+        bytes_of.insert(pkg_digest(&e.package), &e.package);
     }
     // Candidates per excluded package, in Ready order.
     let mut pending: Vec<(Digest, Vec<(u8, ReadyEntry)>)> = req
@@ -992,6 +801,15 @@ pub async fn fetch_election_data(
     client: &HubClient,
     id: &ElectionId,
 ) -> Result<ElectionData, SdkError> {
+    fetch_data(client, id, false).await
+}
+
+/// [`fetch_election_data`], every batch with its ballot proofs when `ballot_proofs`.
+async fn fetch_data(
+    client: &HubClient,
+    id: &ElectionId,
+    ballot_proofs: bool,
+) -> Result<ElectionData, SdkError> {
     let info = client.election(id).await?;
     let key_set = info.key_set.ok_or(SdkError::KeySetNotReady)?;
     if key_set.params.election_id != *id {
@@ -1001,10 +819,20 @@ pub async fn fetch_election_data(
         .manifest(id)
         .await?
         .ok_or(SdkError::InvalidInput("election has no manifest yet"))?;
+    let log = client.log(id).await?.entries;
+    let mut batches = Vec::with_capacity(log.len());
+    for e in &log {
+        batches.push(if ballot_proofs {
+            client.batch(id, e.batch_no).await?.envelopes
+        } else {
+            client.batch_packages(id, e.batch_no).await?.envelopes
+        });
+    }
     let data = ElectionData {
         key_set,
         census: client.census(id).await?,
-        log: client.log(id).await?.entries,
+        log,
+        batches,
         manifest,
         exclusions: client.exclusions(id).await?,
         result: client.result(id).await?,

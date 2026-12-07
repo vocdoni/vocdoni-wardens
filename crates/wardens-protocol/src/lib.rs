@@ -10,6 +10,7 @@
     )
 )]
 
+pub mod admission;
 pub mod batch;
 pub mod ceremony;
 pub mod complaint;
@@ -21,18 +22,14 @@ pub mod freeze;
 pub mod package;
 pub mod parallel;
 pub mod params;
-pub mod selection;
 pub mod session;
 pub mod state;
 pub mod tags;
 pub mod tally;
 pub mod tally_proof;
-#[cfg(feature = "test-complaints")]
-pub mod testing;
 pub mod transfer;
 pub mod validator;
 pub mod wire;
-pub mod zero;
 
 pub use wardens_crypto as crypto;
 pub use wardens_crypto::Digest;

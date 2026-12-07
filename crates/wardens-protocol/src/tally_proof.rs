@@ -24,7 +24,7 @@ impl TallyEntry {
         let nf = usize::from(params.num_fields);
         let i = usize::from(index).checked_sub(1)?;
         Some(TallyEntry {
-            ctx: ballot_ctx(&pkg.election_id, &pkg.handle, &pkg.nonce),
+            ctx: ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce),
             e: pkg.e.get(i * nf..(i + 1) * nf)?.to_vec(),
             h: *pkg.h.get(i)?,
         })
@@ -56,61 +56,17 @@ pub enum TallyProofError {
     Prover(String),
 }
 
-/// A valid zero package as warden `i` sees it: its dealer `d`, its nonce and its entry. The
-/// proof shows `ctx = ballot_ctx(eid, zero_handle(eid, d), nonce)` and theta..=nu distinct dealers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ZeroEntry {
-    pub dealer: u8,
-    pub nonce: [u8; 32],
-    pub entry: TallyEntry,
-}
-
-impl ZeroEntry {
-    /// Warden `index`'s zero entry of dealer `dealer`'s parsed package.
-    pub fn from_package(
-        params: &ElectionParams,
-        index: u8,
-        dealer: u8,
-        pkg: &Package,
-    ) -> Option<ZeroEntry> {
-        Some(ZeroEntry {
-            dealer,
-            nonce: pkg.nonce,
-            entry: TallyEntry::from_package(params, index, pkg)?,
-        })
-    }
-}
-
-/// A non-excluded logged ballot entry `k` with warden `i`'s masked flag `f~_{k,i}`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FlaggedEntry {
-    pub k: u32,
-    pub entry: TallyEntry,
-    pub flag: Fp,
-}
-
-/// The public inputs of warden `index`'s tally proof v2 (RM3), rebuilt by every checker:
-/// context `T` = the freeze digest, the flagged entries in log order, the valid zero packages'
-/// entries (with dealer and nonce) in dealer order and the flag-key tag `hf_i`.
-pub struct TallyStatement<'a> {
-    pub params: &'a ElectionParams,
-    pub index: u8,
-    pub freeze_digest: &'a Digest,
-    pub entries: &'a [FlaggedEntry],
-    pub zero_entries: &'a [ZeroEntry],
-    pub flag_tag: &'a Digest,
-}
-
-/// Warden side, v2. Proves with the keys private that `h` and `e - mask(K)` hold for every
-/// entry and zero entry, that `Kf_i` gives `hf_i`, and that
-/// `sums = Σ (f~_k - pad_i(k)) (e_k - mask_k) + Σ (z_d - mask_d)`.
+/// Warden side. Proves, with `keys` private, that for every entry `v`:
+/// `X_v = SHAKE256(76 02 04 i || K_v || ctx_v)`, `h_v = X_v[0..32]`, and
+/// `sums = Σ_v (e_v - mask(X_v))`. `keys[v]` is the decapsulated key of `entries[v]`.
 pub trait TallyProver: Send + Sync {
     fn prove(
         &self,
-        statement: &TallyStatement<'_>,
+        params: &ElectionParams,
+        index: u8,
+        counted_set_digest: &Digest,
+        entries: &[TallyEntry],
         keys: &[SharedKey],
-        zero_keys: &[SharedKey],
-        flag_key: &Digest,
         sums: &[Fp],
     ) -> Result<Vec<u8>, TallyProofError>;
 }
@@ -119,7 +75,10 @@ pub trait TallyProver: Send + Sync {
 pub trait TallyVerifier: Send + Sync {
     fn verify(
         &self,
-        statement: &TallyStatement<'_>,
+        params: &ElectionParams,
+        index: u8,
+        counted_set_digest: &Digest,
+        entries: &[TallyEntry],
         sums: &[Fp],
         proof: &[u8],
     ) -> Result<(), TallyProofError>;
@@ -128,12 +87,15 @@ pub trait TallyVerifier: Send + Sync {
 /// The size cap, then `verifier`: the one entry point the hub and the SDK use.
 pub fn verify_tally_proof(
     verifier: &dyn TallyVerifier,
-    statement: &TallyStatement<'_>,
+    params: &ElectionParams,
+    index: u8,
+    counted_set_digest: &Digest,
+    entries: &[TallyEntry],
     sums: &[Fp],
     proof: &[u8],
 ) -> Result<(), TallyProofError> {
     if proof.len() > MAX_TALLY_PROOF_BYTES {
         return Err(TallyProofError::TooLarge);
     }
-    verifier.verify(statement, sums, proof)
+    verifier.verify(params, index, counted_set_digest, entries, sums, proof)
 }

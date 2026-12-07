@@ -4,10 +4,10 @@ use std::time::Duration;
 use wardens_protocol::batch::{batch_digest, log_head_next, package_digests, verify_cert_in_log};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::BallotEnvelope;
-use wardens_protocol::params::{ElectionParams, TrustedWardens};
+use wardens_protocol::params::TrustedWardens;
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, BATCH_FRAMING_BYTES, BatchCommittedResponse, CommittedBatch,
-    ErrorCode, MAX_VERIFIED_BATCH_BYTES, SubmitBatch, batch_item_bytes, verified_batch_bytes,
+    AdmissionError, ApiError, BATCH_FRAMING_BYTES, BatchCommittedResponse, ErrorCode,
+    MAX_BATCH_BYTES, SubmitBatch, batch_bytes, envelope_bytes,
 };
 
 use crate::client::HubClient;
@@ -71,37 +71,15 @@ fn jitter() -> u64 {
         .finish()
 }
 
-/// Bytes one envelope adds to a verified batch, counting its voter key and signature too, so a
-/// batch under the cap also keeps its request body far below `MAX_BODY_BYTES`.
-fn envelope_bytes(e: &BallotEnvelope) -> (usize, usize) {
-    let proof = e.validity_proof.as_ref().map_or(0, Vec::len);
-    let rest = proof
-        .saturating_add(e.voter_pk.len())
-        .saturating_add(e.voter_sig.len())
-        .saturating_add(20);
-    (e.package.len(), rest)
-}
-
-/// Splits `envelopes`, in order, into batches a verified election accepts: each stays within
-/// `MAX_VERIFIED_BATCH_BYTES` (an envelope too large on its own goes alone) and the epoch intake.
-/// Other elections get one batch.
-pub fn split_for_submission(
-    params: &ElectionParams,
-    envelopes: Vec<BallotEnvelope>,
-) -> Vec<Vec<BallotEnvelope>> {
-    if !params.verified() {
-        return vec![envelopes];
-    }
+/// Splits `envelopes`, in order, into batches the hub accepts: each stays within
+/// `MAX_BATCH_BYTES` (an envelope too large on its own goes alone).
+pub fn split_for_submission(envelopes: Vec<BallotEnvelope>) -> Vec<Vec<BallotEnvelope>> {
     let mut out: Vec<Vec<BallotEnvelope>> = Vec::new();
     let mut cur: Vec<BallotEnvelope> = Vec::new();
     let mut size = BATCH_FRAMING_BYTES;
-    let intake = (params.revotes.max_epoch_intake as usize).max(1);
     for e in envelopes {
-        let (pkg, rest) = envelope_bytes(&e);
-        let item = batch_item_bytes(pkg, rest);
-        if !cur.is_empty()
-            && (size.saturating_add(item) > MAX_VERIFIED_BATCH_BYTES || cur.len() >= intake)
-        {
+        let item = envelope_bytes(&e);
+        if !cur.is_empty() && size.saturating_add(item) > MAX_BATCH_BYTES {
             out.push(std::mem::take(&mut cur));
             size = BATCH_FRAMING_BYTES;
         }
@@ -112,23 +90,6 @@ pub fn split_for_submission(
         out.push(cur);
     }
     out
-}
-
-/// Seconds past an epoch boundary a waiting package is given to be logged: that epoch's
-/// custody round.
-const SETTLE_GRACE: u64 = 30;
-
-fn unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// The first epoch boundary after `now` (epochs end every `epoch_secs` from `start`).
-fn next_boundary(p: &ElectionParams, now: u64) -> u64 {
-    let e = u64::from(p.revotes.epoch_secs.max(1));
-    let n = now.saturating_sub(p.start) / e + 1;
-    p.start.saturating_add(n.saturating_mul(e))
 }
 
 /// Positions to drop from a retried batch, with its held and its already logged digests.
@@ -148,9 +109,8 @@ impl Sequencer {
         Sequencer { client, trusted }
     }
 
-    /// Submits the batch, then verifies the certificates against the packages it sent with the
-    /// local `trusted` set before returning them. A verified election answers at the end of its
-    /// epoch, so the client timeout must exceed `epoch_secs` plus the custody round.
+    /// Submits the batch, then verifies the certificate against the packages it sent with the
+    /// local `trusted` set before returning it.
     pub async fn submit_batch(
         &self,
         keys: &VerifiedKeySet,
@@ -170,7 +130,7 @@ impl Sequencer {
         retry: RetryPolicy,
     ) -> Result<Vec<BatchCommittedResponse>, SdkError> {
         let mut out = Vec::new();
-        for batch in split_for_submission(&keys.params, envelopes) {
+        for batch in split_for_submission(envelopes) {
             out.push(self.submit_batch(keys, batch, retry).await?);
         }
         Ok(out)
@@ -186,11 +146,9 @@ impl Sequencer {
         mut on_retry: impl FnMut(&SdkError, Duration),
     ) -> Result<BatchCommittedResponse, SdkError> {
         let election_id = keys.params.election_id;
-        if keys.params.verified()
-            && verified_batch_bytes(envelopes.iter().map(envelope_bytes)) > MAX_VERIFIED_BATCH_BYTES
-        {
+        if batch_bytes(&envelopes) > MAX_BATCH_BYTES {
             return Err(SdkError::InvalidInput(
-                "verified batch over MAX_VERIFIED_BATCH_BYTES; use submit_batches",
+                "batch over MAX_BATCH_BYTES; use submit_batches",
             ));
         }
         let mut packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
@@ -223,7 +181,6 @@ impl Sequencer {
                 waited += d;
             }
             attempt += 1;
-            let sent = unix_secs();
             let (res, hint) = self.client.submit_batch_hinted(&req).await;
             let res = match res {
                 Ok(resp) => self.check(keys, &packages, &resp).map(|()| resp),
@@ -236,9 +193,7 @@ impl Sequencer {
                 {
                     // A resubmission after a hub crash that had already committed the batch, or
                     // (verified) after a timeout that followed a commit leaving packages out.
-                    if !keys.params.verified()
-                        && let Some(resp) = self.committed_copy(keys, &packages).await?
-                    {
+                    if let Some(resp) = self.committed_copy(keys, &packages).await? {
                         Ok(resp)
                     } else if keys.params.verified() && e.batch_errors.len() < packages.len() {
                         match self.settle_positions(keys, &req, &e).await? {
@@ -269,7 +224,7 @@ impl Sequencer {
                             _ => Err(SdkError::Api(e)),
                         }
                     } else if keys.params.verified() {
-                        self.settled_copy(keys, &packages, e, sent).await
+                        self.settled_copy(keys, &packages, e).await
                     } else {
                         Err(SdkError::Api(e))
                     }
@@ -295,15 +250,14 @@ impl Sequencer {
         ))
     }
 
-    /// Every batch's certificate verifies over its slot digests and gives its log head. Outside
-    /// verified elections the one batch is exactly the packages sent; in a verified election
-    /// each package sent is in a batch, or listed as held or refused.
     fn check(
         &self,
         keys: &VerifiedKeySet,
         packages: &[Vec<u8>],
         resp: &BatchCommittedResponse,
     ) -> Result<(), SdkError> {
+        let c = &resp.certificate;
+        // Quarantined or refused packages (verified elections) are left out, order kept.
         let digests = package_digests(packages);
         let out = || resp.quarantined.iter().chain(&resp.refused);
         if out().any(|q| !digests.contains(q)) {
@@ -311,36 +265,16 @@ impl Sequencer {
                 "hub left out a package it was not sent",
             ));
         }
-        if resp.batches.is_empty() {
-            return Err(SdkError::InvalidInput("hub answered without a batch"));
-        }
-        for b in &resp.batches {
-            let c = &b.certificate;
-            c.verify_with_digests(&keys.params, &self.trusted, &b.digests)
-                .map_err(VerifyError::Custody)?;
-            if log_head_next(&c.prev_head, c.batch_no, &c.d_b) != b.log_head {
-                return Err(VerifyError::CertHead.into());
-            }
-        }
-        let logged: Vec<_> = digests.iter().filter(|d| !out().any(|q| q == *d)).collect();
-        if !keys.params.verified() {
-            let [b] = resp.batches.as_slice() else {
-                return Err(SdkError::InvalidInput("hub answered with several batches"));
-            };
-            if b.digests.iter().collect::<Vec<_>>() != logged {
-                return Err(VerifyError::Custody(
-                    wardens_protocol::error::CustodyError::DigestMismatch,
-                )
-                .into());
-            }
-            return Ok(());
-        }
-        let slots: std::collections::HashSet<_> =
-            resp.batches.iter().flat_map(|b| &b.digests).collect();
-        if !logged.iter().all(|d| slots.contains(d)) {
-            return Err(SdkError::InvalidInput(
-                "a package sent is neither in a batch nor held",
-            ));
+        let logged: Vec<Vec<u8>> = packages
+            .iter()
+            .zip(&digests)
+            .filter(|(_, d)| !out().any(|q| q == *d))
+            .map(|(p, _)| p.clone())
+            .collect();
+        c.verify_with_packages(&keys.params, &self.trusted, &logged)
+            .map_err(VerifyError::Custody)?;
+        if log_head_next(&c.prev_head, c.batch_no, &c.d_b) != resp.log_head {
+            return Err(VerifyError::CertHead.into());
         }
         Ok(())
     }
@@ -373,11 +307,13 @@ impl Sequencer {
                         return Ok(None);
                     };
                     let batch = self.client.batch(&id, batch_no).await?;
-                    let at = batch.packages.get(position as usize);
+                    let packages: Vec<Vec<u8>> =
+                        batch.envelopes.into_iter().map(|e| e.package).collect();
+                    let at = packages.get(position as usize);
                     if verify_cert_in_log(&entry.cert, entries).is_err()
                         || entry
                             .cert
-                            .verify_with_packages(&keys.params, &self.trusted, &batch.packages)
+                            .verify_with_packages(&keys.params, &self.trusted, &packages)
                             .is_err()
                         || at.map(|p| wardens_protocol::package::pkg_digest(p)) != Some(d)
                     {
@@ -393,45 +329,29 @@ impl Sequencer {
         Ok(Some((drop, out, logged)))
     }
 
-    /// Verified elections, by `GET /packages`: the verified certificates of the batches that
+    /// Verified elections, by `GET /packages`: the verified certificate of the one batch that
     /// logged the packages not held or rejected (those are listed as left out), the first
-    /// answer's refusal if none was logged, else `dup` unchanged. An `Unknown` package may still
-    /// wait for its epoch (the hub refuses a repeat at once), so it is polled until
-    /// [`SETTLE_GRACE`] past the first boundary after `sent`; an epoch-end refusal stops sooner.
+    /// answer's refusal if none was logged, else `dup` unchanged.
     async fn settled_copy(
         &self,
         keys: &VerifiedKeySet,
         packages: &[Vec<u8>],
         dup: ApiError,
-        sent: u64,
     ) -> Result<BatchCommittedResponse, SdkError> {
         use wardens_protocol::wire::PackageStatus;
         let id = keys.params.election_id;
         let digests = package_digests(packages);
-        let deadline = next_boundary(&keys.params, sent).saturating_add(SETTLE_GRACE);
-        let (out, batches) = loop {
-            let mut waiting = false;
-            let (mut out, mut batches) = (Vec::new(), std::collections::BTreeSet::new());
-            for d in &digests {
-                match self.client.package_status(&id, d).await? {
-                    PackageStatus::Logged { batch_no, .. } => {
-                        batches.insert(batch_no);
-                    }
-                    PackageStatus::Quarantined { .. } | PackageStatus::Rejected { .. } => {
-                        out.push(*d)
-                    }
-                    PackageStatus::Unknown => waiting = true,
+        let (mut out, mut batches) = (Vec::new(), std::collections::BTreeSet::new());
+        for d in &digests {
+            match self.client.package_status(&id, d).await? {
+                PackageStatus::Logged { batch_no, .. } => {
+                    batches.insert(batch_no);
                 }
+                PackageStatus::Quarantined { .. } | PackageStatus::Rejected { .. } => out.push(*d),
+                PackageStatus::Unknown => return Err(SdkError::Api(dup)),
             }
-            if !waiting {
-                break (out, batches);
-            }
-            if unix_secs() >= deadline {
-                return Err(SdkError::Api(dup));
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        };
-        if batches.is_empty() {
+        }
+        let Some(&n) = batches.iter().next() else {
             let errors = (0..u32::try_from(out.len()).unwrap_or(u32::MAX))
                 .map(|p| (p, AdmissionError::Quarantined))
                 .collect();
@@ -441,22 +361,17 @@ impl Sequencer {
                 batch_errors: errors,
             }));
         };
-        let log = self.client.log(&id).await?.entries;
-        let mut committed = Vec::new();
-        for n in batches {
-            let Some(entry) = log.get(n as usize) else {
-                return Err(SdkError::Api(dup));
-            };
-            verify_cert_in_log(&entry.cert, &log).map_err(VerifyError::Custody)?;
-            let batch = self.client.batch_packages(&id, n).await?;
-            committed.push(CommittedBatch {
-                certificate: entry.cert.clone(),
-                log_head: entry.log_head,
-                digests: package_digests(&batch.packages),
-            });
+        if batches.len() > 1 {
+            return Err(SdkError::Api(dup));
         }
+        let log = self.client.log(&id).await?.entries;
+        let Some(entry) = log.get(n as usize) else {
+            return Err(SdkError::Api(dup));
+        };
+        verify_cert_in_log(&entry.cert, &log).map_err(VerifyError::Custody)?;
         let resp = BatchCommittedResponse {
-            batches: committed,
+            certificate: entry.cert.clone(),
+            log_head: entry.log_head,
             quarantined: out,
             refused: Vec::new(),
             already_logged: Vec::new(),
@@ -479,11 +394,8 @@ impl Sequencer {
         };
         verify_cert_in_log(&entry.cert, &log).map_err(VerifyError::Custody)?;
         let resp = BatchCommittedResponse {
-            batches: vec![CommittedBatch {
-                certificate: entry.cert.clone(),
-                log_head: entry.log_head,
-                digests: package_digests(packages),
-            }],
+            certificate: entry.cert.clone(),
+            log_head: entry.log_head,
             quarantined: Vec::new(),
             refused: Vec::new(),
             already_logged: Vec::new(),
@@ -496,31 +408,6 @@ impl Sequencer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wardens_protocol::params::FLAG_VERIFIED;
-
-    fn params(flags: u8) -> ElectionParams {
-        ElectionParams {
-            version: 1,
-            election_id: [1; 32],
-            organizer_nonce: [2; 32],
-            nu: 5,
-            theta: 3,
-            quorum_q: 4,
-            num_fields: 16,
-            max_value: 10,
-            start: 0,
-            end: 1,
-            flags,
-            organizer_pk: vec![],
-            census_root: [3; 32],
-            census_size: 1,
-            committee: vec![],
-            revotes: wardens_protocol::params::RevoteParams {
-                max_epoch_intake: 1000,
-                ..Default::default()
-            },
-        }
-    }
 
     fn envelope(tag: u8, proof: usize) -> BallotEnvelope {
         BallotEnvelope {
@@ -528,42 +415,30 @@ mod tests {
             voter_pk: vec![0; 1_952],
             voter_sig: vec![0; 3_309],
             validity_proof: Some(vec![0; proof]),
-            opening: None,
         }
     }
 
     #[test]
     fn verified_batches_are_split_by_bytes_in_order() {
         let envs: Vec<_> = (0..70).map(|i| envelope(i, 1_500_000)).collect();
-        let batches = split_for_submission(&params(FLAG_VERIFIED), envs.clone());
+        let batches = split_for_submission(envs.clone());
         assert!(batches.len() > 1);
         for b in &batches {
-            assert!(verified_batch_bytes(b.iter().map(envelope_bytes)) <= MAX_VERIFIED_BATCH_BYTES);
+            assert!(batch_bytes(b) <= MAX_BATCH_BYTES);
         }
         assert_eq!(batches.concat(), envs);
         // Each batch is full: the next envelope would not have fit.
         for w in batches.windows(2) {
-            let with_next = w[0].iter().chain(&w[1][..1]).map(envelope_bytes);
-            assert!(verified_batch_bytes(with_next) > MAX_VERIFIED_BATCH_BYTES);
+            let with_next = w[0].iter().chain(&w[1][..1]);
+            assert!(batch_bytes(with_next) > MAX_BATCH_BYTES);
         }
-        // Without the flag nothing is split; a proof too large for any batch goes alone.
-        assert_eq!(split_for_submission(&params(0), envs.clone()).len(), 1);
+        // A proof too large for any batch goes alone.
         let huge = vec![
             envelope(1, 10),
-            envelope(2, MAX_VERIFIED_BATCH_BYTES),
+            envelope(2, MAX_BATCH_BYTES),
             envelope(3, 10),
         ];
-        assert_eq!(split_for_submission(&params(FLAG_VERIFIED), huge).len(), 3);
-        // A verified batch also stays within the epoch intake.
-        let mut p = params(FLAG_VERIFIED);
-        p.revotes.max_epoch_intake = 4;
-        let small: Vec<_> = (0..10).map(|i| envelope(i, 10)).collect();
-        let parts = split_for_submission(&p, small.clone());
-        assert_eq!(
-            parts.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![4, 4, 2]
-        );
-        assert_eq!(parts.concat(), small);
+        assert_eq!(split_for_submission(huge).len(), 3);
     }
 
     const MS: Duration = Duration::from_millis(1);

@@ -1,12 +1,8 @@
-//! Pluggable ballot validity (D6.2). Milestone 1 ships only `NoProofValidator`.
-use std::collections::BTreeSet;
-
+//! Pluggable ballot validity (D6.2). The protocol ships only `NoProofValidator`.
 use thiserror::Error;
 
-use crate::package::{Package, parse_package};
-use crate::parallel::first_failure;
+use crate::package::Package;
 use crate::params::ElectionParams;
-use crate::wire::MAX_PROOF_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ValidityError {
@@ -17,15 +13,18 @@ pub enum ValidityError {
 }
 
 pub trait BallotValidator: Send + Sync {
+    /// `weight` is the voter's census weight; a proof made for another weight must fail.
     fn check(
         &self,
         params: &ElectionParams,
         package: &Package,
+        weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError>;
 }
 
-/// Accepts every well-formed package that carries no proof (honest-voter milestone).
+/// Accepts every well-formed package that carries no proof: the hub's default. It ignores the
+/// weight, which is 1 for every voter of an unverified election.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoProofValidator;
 
@@ -34,6 +33,7 @@ impl BallotValidator for NoProofValidator {
         &self,
         _params: &ElectionParams,
         _package: &Package,
+        _weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
         match proof {
@@ -43,56 +43,5 @@ impl BallotValidator for NoProofValidator {
     }
 }
 
-/// Most threads [`check_verified_batch`] verifies ballot proofs on (fewer on a smaller machine).
+/// Most threads a batch check verifies ballot proofs on (fewer on a smaller machine).
 pub const MAX_PROOF_THREADS: usize = 8;
-
-/// Warden check of a verified batch before it is acked or stored: a validator, one proof per
-/// package, packages that parse with a unique `(handle, nonce)` and valid proofs (checked in
-/// parallel, the error of the lowest failing position reported).
-pub fn check_verified_batch(
-    params: &ElectionParams,
-    validator: Option<&dyn BallotValidator>,
-    packages: &[Vec<u8>],
-    proofs: &[Vec<u8>],
-) -> Result<(), ValidityError> {
-    let threads = crate::parallel::threads(MAX_PROOF_THREADS);
-    check_verified_batch_on(params, validator, packages, proofs, threads)
-}
-
-/// [`check_verified_batch`] on at most `threads` threads (the caller's included).
-pub fn check_verified_batch_on(
-    params: &ElectionParams,
-    validator: Option<&dyn BallotValidator>,
-    packages: &[Vec<u8>],
-    proofs: &[Vec<u8>],
-    threads: usize,
-) -> Result<(), ValidityError> {
-    let bad = |pos: usize, why: &dyn core::fmt::Display| {
-        ValidityError::Invalid(format!("package {pos}: {why}"))
-    };
-    let validator =
-        validator.ok_or_else(|| ValidityError::Invalid("no ballot validator configured".into()))?;
-    if proofs.len() != packages.len() {
-        return Err(ValidityError::Invalid(format!(
-            "{} proofs for {} packages",
-            proofs.len(),
-            packages.len()
-        )));
-    }
-    let mut seen = BTreeSet::new();
-    let mut parsed = Vec::with_capacity(packages.len());
-    for (pos, (bytes, proof)) in packages.iter().zip(proofs).enumerate() {
-        let pkg = parse_package(params, bytes).map_err(|e| bad(pos, &e))?;
-        if !seen.insert((pkg.handle, pkg.nonce)) {
-            return Err(bad(pos, &"(handle, nonce) repeats in the batch"));
-        }
-        if proof.len() > MAX_PROOF_BYTES {
-            return Err(bad(pos, &"proof over MAX_PROOF_BYTES"));
-        }
-        parsed.push((pos, pkg, proof.as_slice()));
-    }
-    first_failure(&parsed, threads, |(_, pkg, proof)| {
-        validator.check(params, pkg, Some(proof))
-    })
-    .map_err(|(i, e)| bad(parsed.get(i).map_or(i, |p| p.0), &e))
-}

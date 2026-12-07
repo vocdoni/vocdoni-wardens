@@ -525,10 +525,7 @@ fn bind_freeze_acks_once_and_its_rows_are_write_once() {
         batch_count: 2,
         manifest_head: [1; 32],
         exclusion_digest: [2; 32],
-        selection_digest: [3; 32],
-        flag_digest: [4; 32],
-        zero_set_digest: [5; 32],
-        n_selected: 6,
+        counted_set_digest: [3; 32],
     };
     let (b, first) = bind_freeze(&mut conn, &f, || Ok(WardenToHub::Ok)).unwrap();
     assert_eq!(b, Binding::Fresh);
@@ -542,7 +539,7 @@ fn bind_freeze_acks_once_and_its_rows_are_write_once() {
         assert!(conn.execute(sql, []).is_err(), "{sql}");
     }
     let other = Freeze {
-        flag_digest: [9; 32],
+        counted_set_digest: [4; 32],
         ..f.clone()
     };
     let (b, _) = bind_freeze(&mut conn, &other, || panic!("signed a conflict")).unwrap();
@@ -627,7 +624,7 @@ fn version4_complaints_get_their_proof_digests() {
     }
     let conn = open(&path).unwrap();
     assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
-    assert_eq!(NODE_SCHEMA_VERSION, 7);
+    assert_eq!(NODE_SCHEMA_VERSION, 6);
     assert_eq!(
         complaint_proof_digest(&conn, &[1; 32], &[2; 32]).unwrap(),
         Some(wardens_protocol::complaint::complaint_digest(&[1, 2]))
@@ -637,32 +634,6 @@ fn version4_complaints_get_their_proof_digests() {
         vec![[2u8; 32]]
     );
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM quarantine"), 0);
-    assert_eq!(count(&conn, "SELECT COUNT(*) FROM flag_keys"), 0);
-}
-
-#[test]
-fn version5_gets_the_flag_key_table() {
-    let dir = tmpdir("schema_v5_to_v6");
-    let path = dir.join("warden.db");
-    drop(open(&path).unwrap());
-    {
-        let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute_batch("DROP TABLE flag_keys;").unwrap();
-        c.pragma_update(None, "user_version", 5).unwrap();
-    }
-    let conn = open(&path).unwrap();
-    assert_eq!(user_version(&conn), 7);
-    let eid = [3u8; 32];
-    let ack = wardens_protocol::wire::WardenToHub::Ok;
-    store_flag_key(&conn, &eid, b"ct", &[9; 32], &ack).unwrap();
-    store_flag_key(&conn, &eid, b"other", &[8; 32], &ack).unwrap();
-    assert_eq!(
-        flag_key(&conn, &eid).unwrap(),
-        Some((b"ct".to_vec(), [9; 32], ack)),
-        "the first one is kept"
-    );
-    delete_flag_key(&conn, &eid).unwrap();
-    assert_eq!(flag_key(&conn, &eid).unwrap(), None);
 }
 
 #[test]
@@ -711,16 +682,56 @@ fn complaints_of_logged_packages_come_first_and_resolved_ones_stop() {
 }
 
 #[test]
-fn version6_gets_the_zero_package_table() {
-    let dir = tmpdir("schema_v6_to_v7");
+fn the_census_is_stored_with_the_election_and_survives_a_version_5_migration() {
+    use wardens_protocol::params::CensusEntry;
+    let dir = tmpdir("census");
     let path = dir.join("warden.db");
-    drop(open(&path).unwrap());
+    let eid = [6u8; 32];
     {
-        let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute_batch("DROP TABLE zero_packages;").unwrap();
-        c.pragma_update(None, "user_version", 6).unwrap();
+        // A version 5 database knows no census: the table comes with the upgrade.
+        let conn = node_with_election(&dir, eid);
+        conn.execute_batch("DROP TABLE census").unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
     }
-    let conn = open(&path).unwrap();
-    assert_eq!(user_version(&conn), 7);
-    assert!(zero_rows(&conn, &[3; 32]).unwrap().is_empty());
+    let mut conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
+    assert!(!has_census(&conn, &eid).unwrap(), "stored before: none");
+    let params = wardens_protocol::params::ElectionParams {
+        version: wardens_protocol::params::PARAMS_VERSION,
+        election_id: [7; 32],
+        organizer_nonce: [0; 32],
+        nu: 1,
+        theta: 1,
+        quorum_q: 1,
+        num_fields: 1,
+        max_value: 1,
+        start: 0,
+        end: 1,
+        flags: 0,
+        organizer_pk: vec![],
+        census_root: [0; 32],
+        census_size: 2,
+        committee: vec![[0; 32]],
+    };
+    let entries = vec![
+        CensusEntry::unit([1; 32]),
+        CensusEntry {
+            voter_id: [2; 32],
+            weight: 3,
+        },
+    ];
+    insert_election(&mut conn, &params, b"sig", 1, b"key", &entries, 0).unwrap();
+    assert!(has_census(&conn, &[7; 32]).unwrap());
+    assert_eq!(census_weight(&conn, &[7; 32], &[1; 32]).unwrap(), Some(1));
+    assert_eq!(census_weight(&conn, &[7; 32], &[2; 32]).unwrap(), Some(3));
+    assert_eq!(census_weight(&conn, &[7; 32], &[3; 32]).unwrap(), None);
+    assert_eq!(census_weight(&conn, &[6; 32], &[1; 32]).unwrap(), None);
+    assert!(
+        conn.execute(
+            "INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, 0)",
+            params![[7u8; 32].as_slice(), [3u8; 32].as_slice()],
+        )
+        .is_err(),
+        "a weight is at least 1"
+    );
 }

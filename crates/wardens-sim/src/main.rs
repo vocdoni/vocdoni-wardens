@@ -13,6 +13,7 @@ mod workload;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+use wardens_protocol::params::CensusEntry;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -212,7 +213,10 @@ async fn drive(
         .iter()
         .map(|s| Voter::new(UserSigningKey::from_seed(s)))
         .collect();
-    let census: Vec<_> = voters.iter().map(Voter::voter_id).collect();
+    let census: Vec<_> = voters
+        .iter()
+        .map(|v| CensusEntry::unit(v.voter_id()))
+        .collect();
 
     let organizer = Organizer::new(
         UserSigningKey::generate(&mut wardens_crypto::os_rng()),
@@ -230,7 +234,6 @@ async fn drive(
         allow_theta_one: false,
         verified: false,
         committee: None,
-        revotes: Default::default(),
     };
     let params = organizer.create_election(spec, census, &trusted).await?;
     let id = params.election_id;

@@ -9,6 +9,7 @@ mod admission;
 mod close;
 mod copy_attack;
 mod custody;
+mod eligibility;
 mod happy;
 mod inconsistent;
 mod limits;

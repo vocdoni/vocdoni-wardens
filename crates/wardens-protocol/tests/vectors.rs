@@ -40,7 +40,7 @@ fn generate() -> String {
     ];
     let mut census: Vec<_> = voters
         .iter()
-        .map(|v| voter_id(v.public_key().as_bytes()))
+        .map(|v| CensusEntry::unit(voter_id(v.public_key().as_bytes())))
         .collect();
     census.sort_unstable();
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
@@ -61,7 +61,6 @@ fn generate() -> String {
         census_root: census_root(&census).unwrap(),
         census_size: 2,
         committee: wardens.iter().map(|w| warden_id(&w.public_key())).collect(),
-        revotes: RevoteParams::default(),
     };
     params.validate(&trusted, None).unwrap();
     let eid = params.election_id;
@@ -109,7 +108,6 @@ fn generate() -> String {
     )
     .unwrap();
     let create_sig = sign_create(&params, &organizer, &mut rng).unwrap();
-    let flag_ack = FlagKeyAck::create(&params, 1, [0x6F; 32], &wardens[0], &mut rng).unwrap();
     let close_sig = sign_close(&eid, &organizer, &mut rng).unwrap();
 
     let mut o = Out(vec![
@@ -169,12 +167,6 @@ fn generate() -> String {
         &partial.sig,
     );
 
-    o.sig(
-        "flag-key",
-        &flag_key_body(&eid, &vks.params_digest, 1, &flag_ack.tag),
-        &flag_ack.sig,
-    );
-
     // Every generated signature verifies.
     params.verify_create_sig(&create_sig).unwrap();
     params.verify_close_sig(&close_sig).unwrap();
@@ -189,7 +181,6 @@ fn generate() -> String {
     report.verify(&params, &trusted).unwrap();
     abstain.verify(&params, &trusted).unwrap();
     partial.verify(&params, &trusted).unwrap();
-    flag_ack.verify(&params, &trusted).unwrap();
     o.0.push(String::new());
     o.0.join("\n")
 }

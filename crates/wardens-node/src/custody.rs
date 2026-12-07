@@ -5,10 +5,12 @@ use std::sync::Arc;
 use wardens_crypto::{Digest, os_rng};
 
 use wardens_crypto::KemDecapsKey;
+use wardens_protocol::admission::check_batch;
 use wardens_protocol::batch::{
     CustodyAck, CustodyNack, batch_digest, log_head_next, package_digests,
 };
-use wardens_protocol::validator::{MAX_PROOF_THREADS, check_verified_batch};
+use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{ErrorCode, MAX_BATCH_PACKAGES, WardenToHub, hex32};
 use wardens_protocol::{ElectionId, VoterId};
 
@@ -17,9 +19,9 @@ use crate::hub_api::HubApi;
 use crate::store::{self, ElectionRow, PackageRow};
 use crate::{After, Core, Handled, Node, Outcome, blocking, open_one};
 
-/// The identity field (handle) from the CanonicalPackage header (bytes 33..65). A package too
-/// short to hold one is stored with a zero id.
-pub(crate) fn handle_of(bytes: &[u8]) -> VoterId {
+/// `voter_id` from the CanonicalPackage header (bytes 33..65). A package too short to hold one
+/// is stored with a zero id; it cannot parse, so it is `bad_transport` at every warden.
+pub(crate) fn voter_id_of(bytes: &[u8]) -> VoterId {
     bytes
         .get(33..65)
         .and_then(|s| <[u8; 32]>::try_from(s).ok())
@@ -39,7 +41,7 @@ pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageR
         .zip(&digests)
         .map(|(bytes, d)| PackageRow {
             digest: *d,
-            voter_id: handle_of(&bytes),
+            voter_id: voter_id_of(&bytes),
             nonce: nonce_of(&bytes),
             bytes,
         })
@@ -82,24 +84,13 @@ fn nack_unopenable(
     let mut opens = wardens_protocol::parallel::map(rows, threads, |r| {
         open_one(params, index, &dk, &r.bytes).is_some()
     });
-    // The lying warden lies once, about its target or the first package of its first offer.
+    // The lying warden lies once, about the first package of its first offer.
     #[cfg(feature = "test-hooks")]
-    if core.hooks.nack_openable {
-        let target = *core
-            .hooks
-            .lie_about
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let pos = match target {
-            Some(d) => rows.iter().position(|r| r.digest == d),
-            None => Some(0),
-        };
-        if let Some(i) = pos
-            && !core.lied.swap(true, std::sync::atomic::Ordering::SeqCst)
-            && let Some(o) = opens.get_mut(i)
-        {
-            *o = false;
-        }
+    if core.hooks.nack_openable
+        && !core.lied.swap(true, std::sync::atomic::Ordering::SeqCst)
+        && let Some(first) = opens.first_mut()
+    {
+        *first = false;
     }
     let bad: Vec<(Digest, Vec<u8>)> = rows
         .iter()
@@ -139,8 +130,7 @@ impl<A: HubApi> Node<A> {
         n: u32,
         prev_head: Digest,
         d_b: Digest,
-        packages: Vec<Vec<u8>>,
-        proofs: Vec<Vec<u8>>,
+        envelopes: Vec<BallotEnvelope>,
     ) -> Handled {
         let row = self
             .core
@@ -153,7 +143,7 @@ impl<A: HubApi> Node<A> {
                 "offers are refused once the election is closing",
             ));
         }
-        let k = u32::try_from(packages.len())
+        let k = u32::try_from(envelopes.len())
             .ok()
             .filter(|k| *k >= 1)
             .ok_or_else(|| refused(ErrorCode::BadRequest, "empty batch"))?;
@@ -218,19 +208,18 @@ impl<A: HubApi> Node<A> {
                 )),
             };
         }
-        // D6.5.5.3: recompute every pkgDigest and D_b from the bytes; in a verified election
-        // also check every ballot proof, so an altered or unproven package is never acked.
+        // D6.5.5.3: check every envelope as the hub's admission does (census, voter signature
+        // and, in a verified election, the ballot proof), so the hub is not trusted for any of
+        // it; then recompute every pkgDigest and D_b from the bytes.
         let core = self.core.clone();
         let params = row.params.clone();
         let rows = blocking(move || {
-            if params.verified() {
-                check_verified_batch(&params, core.validator.as_deref(), &packages, &proofs)
-                    .map_err(|e| {
-                        core.metrics.batch_refused();
-                        refused(ErrorCode::BatchRejected, &e.to_string())
-                    })?;
-            }
-            let (digests, rows) = package_rows(packages);
+            let census = core.batch_census(&eid, &envelopes)?;
+            check_batch(&params, &census, core.validator.as_deref(), &envelopes).map_err(|e| {
+                core.metrics.batch_refused();
+                refused(ErrorCode::BatchRejected, &e.to_string())
+            })?;
+            let (digests, rows) = package_rows(envelopes.into_iter().map(|e| e.package).collect());
             if batch_digest(&eid, &digests) != d_b {
                 return Err(refused(
                     ErrorCode::BadRequest,

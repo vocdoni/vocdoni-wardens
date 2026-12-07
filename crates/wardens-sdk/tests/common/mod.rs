@@ -16,7 +16,8 @@ use wardens_protocol::package::{
     BallotEnvelope, PackageLayout, build_package, open_share, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
-    ElectionParams, TrustedWardens, census_root, compute_election_id, voter_id, warden_id,
+    CensusEntry, ElectionParams, PARAMS_VERSION, TrustedWardens, census_root, compute_election_id,
+    voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
@@ -89,15 +90,15 @@ fn build_election() -> Election {
     let mut r = rng(7);
     let organizer = UserSigningKey::generate(&mut r);
     let voters: Vec<UserSigningKey> = (0..4).map(voter_sk).collect();
-    let mut census: Vec<[u8; 32]> = voters
+    let mut census: Vec<CensusEntry> = voters
         .iter()
-        .map(|v| voter_id(v.public_key().as_bytes()))
+        .map(|v| CensusEntry::unit(voter_id(v.public_key().as_bytes())))
         .collect();
     census.sort_unstable();
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let nonce = [0x42u8; 32];
     let params = ElectionParams {
-        version: wardens_protocol::params::PARAMS_VERSION,
+        version: PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &nonce),
         organizer_nonce: nonce,
         nu: NU,
@@ -114,7 +115,6 @@ fn build_election() -> Election {
         committee: (0..usize::from(NU))
             .map(|i| warden_id(&warden_sk(i).public_key()))
             .collect(),
-        revotes: Default::default(),
     };
     let wardens: Vec<WardenSigningKey> = (0..usize::from(NU)).map(warden_sk).collect();
     let seeds: Vec<KemSeed> = (0..NU).map(|_| KemSeed::generate(&mut r)).collect();
@@ -240,7 +240,7 @@ fn build_election() -> Election {
             logged.push(LoggedPackage {
                 batch_no: b as u32,
                 position: pos as u32,
-                voter_id: pkg.handle,
+                voter_id: pkg.voter_id,
                 digest: pkg_digest(p),
             });
         }
@@ -283,10 +283,20 @@ fn build_election() -> Election {
         partials,
         abstains: Vec::<Abstain>::new(),
     };
+    let mut sr = rng(99);
+    let batches = batch_packages
+        .iter()
+        .map(|pkgs| {
+            pkgs.iter()
+                .map(|p| signed_by_its_voter(&voters, p, &mut sr))
+                .collect()
+        })
+        .collect();
     let data = ElectionData {
         key_set: key_set.clone(),
         census,
         log,
+        batches,
         manifest,
         exclusions: ExclusionsResponse {
             frozen_reports: reports,
@@ -311,12 +321,20 @@ fn build_election() -> Election {
 }
 
 pub fn envelopes(e: &Election, batch: usize) -> Vec<BallotEnvelope> {
-    // Signed by arbitrary keys: tests of the SDK do not check voter signatures.
-    let mut r = rng(99);
-    e.batch_packages[batch]
+    e.data.batches[batch].clone()
+}
+
+/// `package` signed by the voter its header names.
+fn signed_by_its_voter(
+    voters: &[UserSigningKey],
+    package: &[u8],
+    r: &mut rand::rngs::ChaCha20Rng,
+) -> BallotEnvelope {
+    let v = voters
         .iter()
-        .map(|p| BallotEnvelope::sign(p.clone(), &e.voters[0], &mut r).unwrap())
-        .collect()
+        .find(|v| voter_id(v.public_key().as_bytes()).as_slice() == &package[33..65])
+        .expect("a census voter");
+    BallotEnvelope::sign(package.to_vec(), v, r).unwrap()
 }
 
 pub fn distinct(xs: &[[u8; 32]]) -> bool {

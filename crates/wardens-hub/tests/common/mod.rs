@@ -4,7 +4,7 @@
 pub mod fake_warden;
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use rand::SeedableRng;
@@ -14,15 +14,14 @@ use serde::de::DeserializeOwned;
 use wardens_crypto::{UserSigningKey, WardenPublicKey, WardenSigningKey};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::{BallotEnvelope, HandleOpening, build_package};
+use wardens_protocol::package::{BallotEnvelope, build_package};
 use wardens_protocol::params::{
-    ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, RevoteParams, TrustedWardens, census_root,
-    compute_election_id, dummy_root, sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, PARAMS_VERSION, TrustedWardens, census_root, compute_election_id,
+    sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
-    ApiError, CloseElection, CreateElection, DummyMaterial, ElectionInfo, SubmitBatch, decode,
-    encode, routes,
+    ApiError, CloseElection, CreateElection, ElectionInfo, SubmitBatch, decode, encode, routes,
 };
 use wardens_protocol::{ElectionId, VoterId, WardenId};
 
@@ -98,13 +97,7 @@ pub fn fast_timeouts() -> HubTimeouts {
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
         max_tally_deadline: Duration::from_secs(24 * 3600),
-        selection_deadline: Duration::from_secs(600),
     }
-}
-
-/// The stand-in ballot proof of these tests' dummy ballots (`vec![1]`, as voters attach).
-pub fn dummy_prover() -> Arc<dyn wardens_hub::dummy::DummyProver> {
-    Arc::new(wardens_hub::dummy::ZeroVoteDummies::new(|_, _| vec![1]))
 }
 
 pub fn hub_config(dir: &std::path::Path, n_wardens: usize) -> HubConfig {
@@ -114,12 +107,6 @@ pub fn hub_config(dir: &std::path::Path, n_wardens: usize) -> HubConfig {
         registered(n_wardens),
     );
     c.timeouts = fast_timeouts();
-    c.dummy_prover = Some(dummy_prover());
-    c.selection_prover = Some(Arc::new(wardens_protocol::testing::WitnessSelectionProver));
-    c.selection_verifier = Some(Arc::new(
-        wardens_protocol::testing::WitnessSelectionVerifier,
-    ));
-    c.zero_verifier = Some(Arc::new(wardens_protocol::testing::WitnessZeroVerifier));
     c
 }
 
@@ -273,31 +260,17 @@ impl Http {
 
 // ---------------------------------------------------------------- organizer and voters
 
+/// Weight-1 entries of sorted ids.
+pub fn unit_census(ids: &[VoterId]) -> Vec<CensusEntry> {
+    ids.iter().map(|id| CensusEntry::unit(*id)).collect()
+}
+
 pub struct Org {
     pub sk: UserSigningKey,
     pub voters: Vec<UserSigningKey>,
-    /// Verified elections: each voter's enrolment secret (voter `v` is `enrolled[v]`).
-    pub enrolled: Vec<[u8; 32]>,
-    pub dummies: Vec<DummyMaterial>,
     pub census: Vec<VoterId>,
     pub params: ElectionParams,
     pub rng: ChaCha20Rng,
-}
-
-/// The revote params of these tests' verified elections: one-second epochs with one dummy.
-pub fn test_revotes(dummies: &[DummyMaterial]) -> RevoteParams {
-    let mut ids: Vec<VoterId> = dummies.iter().map(DummyMaterial::voter_id).collect();
-    ids.sort_unstable();
-    RevoteParams {
-        dummy_root: dummy_root(&ids).unwrap(),
-        dummy_count: ids.len() as u32,
-        epoch_secs: 1,
-        dummies_min: 1,
-        dummies_max: 2,
-        // Within the entry budget of a 600 s window of 1 s epochs (H1).
-        max_epoch_intake: 64,
-        min_selected: 1,
-    }
 }
 
 pub struct ElectionSpec {
@@ -355,61 +328,16 @@ impl Org {
             end: spec.end,
             flags: 0,
             organizer_pk,
-            census_root: census_root(&census).unwrap(),
+            census_root: census_root(&unit_census(&census)).unwrap(),
             census_size: census.len() as u32,
             committee: spec.committee.iter().map(|&i| wid(i)).collect(),
-            revotes: RevoteParams::default(),
         };
         Org {
             sk,
             voters,
-            enrolled: Vec::new(),
-            dummies: Vec::new(),
             census,
             params,
             rng: r,
-        }
-    }
-
-    /// A verified election (hidden revotes): enrolled voters, two dummy voters, one-second
-    /// epochs with one dummy each.
-    pub fn verified(seed: u64, spec: &ElectionSpec) -> Org {
-        let mut org = Org::new(seed, spec);
-        org.enrolled = (0..spec.voters)
-            .map(|_| {
-                let mut sk = [0u8; 32];
-                rand::Rng::fill_bytes(&mut org.rng, &mut sk);
-                sk
-            })
-            .collect();
-        org.dummies = (0..2)
-            .map(|i| {
-                let mut sk = [0u8; 32];
-                rand::Rng::fill_bytes(&mut org.rng, &mut sk);
-                DummyMaterial {
-                    sk,
-                    credential: vec![i],
-                }
-            })
-            .collect();
-        org.census = org
-            .enrolled
-            .iter()
-            .map(wardens_crypto::voter_id_from_secret)
-            .collect();
-        org.census.sort_unstable();
-        org.params.flags |= FLAG_VERIFIED;
-        org.params.census_root = census_root(&org.census).unwrap();
-        org.params.census_size = org.census.len() as u32;
-        org.params.revotes = test_revotes(&org.dummies);
-        org
-    }
-
-    /// Voter `v`'s census id.
-    pub fn voter(&self, v: usize) -> VoterId {
-        match self.enrolled.get(v) {
-            Some(sk) => wardens_crypto::voter_id_from_secret(sk),
-            None => voter_id(self.voters[v].public_key().as_bytes()),
         }
     }
 
@@ -421,8 +349,7 @@ impl Org {
         CreateElection {
             organizer_sig: sign_create(&self.params, &self.sk, &mut self.rng).unwrap(),
             params: self.params.clone(),
-            census: self.census.clone(),
-            dummies: self.dummies.clone(),
+            census: unit_census(&self.census),
         }
     }
 
@@ -433,15 +360,8 @@ impl Org {
         }
     }
 
-    /// One ballot of voter `v` with `votes`; in a verified election under a fresh handle, with
-    /// its opening and the stand-in proof `vec![1]`.
+    /// One ballot of voter `v` with `votes`.
     pub fn ballot(&mut self, vks: &VerifiedKeySet, v: usize, votes: &[u64]) -> BallotEnvelope {
-        if self.params.verified() {
-            let opening = HandleOpening::random(self.voter(v), &mut self.rng);
-            let t = opening.handle(&self.params.election_id);
-            let pkg = build_package(vks, &t, votes, &mut self.rng).unwrap();
-            return BallotEnvelope::verified(pkg, opening, vec![1]);
-        }
         let sk = &self.voters[v];
         let vid = voter_id(sk.public_key().as_bytes());
         let pkg = build_package(vks, &vid, votes, &mut self.rng).unwrap();

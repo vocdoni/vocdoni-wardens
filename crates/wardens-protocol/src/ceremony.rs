@@ -2,10 +2,8 @@
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use wardens_crypto::{
-    Ciphertext, Digest, EK_LEN, EncapsKey, KemDecapsKey, KemSeed, WardenSigningKey, flag_key,
-    flag_tag, h, h_secret,
+    Digest, EK_LEN, EncapsKey, KemDecapsKey, KemSeed, WardenSigningKey, h, h_secret,
 };
-use zeroize::Zeroizing;
 
 use crate::ElectionId;
 use crate::batch::log_head_genesis;
@@ -163,82 +161,5 @@ impl ElectionKeySet {
             key_set_digest: ksd,
             eks,
         })
-    }
-}
-
-/// Body of tag `flag-key`: `election_id || params_digest || i || hf_i`.
-pub fn flag_key_body(
-    election_id: &ElectionId,
-    params_digest: &Digest,
-    index: u8,
-    tag: &Digest,
-) -> Vec<u8> {
-    let mut w = Writer::with_capacity(32 + 32 + 1 + 32);
-    w.raw(election_id).raw(params_digest).u8(index).raw(tag);
-    w.finish()
-}
-
-/// Warden side of the flag-key ceremony: `Kf_i` from decapsulating `ct` with this election's
-/// key, if its tag is `tag` (constant time). Hub side: [`wardens_crypto::flag_key`] of the
-/// encapsulation's shared secret.
-pub fn open_flag_key(
-    params: &ElectionParams,
-    index: u8,
-    seed: &KemSeed,
-    ct: &[u8],
-    tag: &Digest,
-) -> Option<Zeroizing<Digest>> {
-    let ct = Ciphertext::from_slice(ct).ok()?;
-    let ss = KemDecapsKey::from_seed(seed).decaps(&ct);
-    let kf = flag_key(index, &ss, &params.election_id);
-    bool::from(flag_tag(index, &kf).ct_eq(tag)).then_some(kf)
-}
-
-/// A warden's signed acceptance of its flag-key tag `hf_i` (hidden revotes spec, "Selection
-/// proof"): it decapsulated `Kf_i` and the tag matched. Published in the election info.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlagKeyAck {
-    pub election_id: ElectionId,
-    pub index: u8,
-    pub tag: Digest,
-    pub sig: Vec<u8>,
-}
-
-impl FlagKeyAck {
-    pub fn create<R: rand_core::CryptoRng + ?Sized>(
-        params: &ElectionParams,
-        index: u8,
-        tag: Digest,
-        sk: &WardenSigningKey,
-        rng: &mut R,
-    ) -> Result<FlagKeyAck, CeremonyError> {
-        let body = flag_key_body(&params.election_id, &params.digest(), index, &tag);
-        let sig = sk
-            .sign(st::FLAG_KEY, &body, rng)
-            .map_err(CeremonyError::Signature)?;
-        Ok(FlagKeyAck {
-            election_id: params.election_id,
-            index,
-            tag,
-            sig,
-        })
-    }
-
-    /// Signer is `committee[index-1]` in `trusted`, over this election's params.
-    pub fn verify(
-        &self,
-        params: &ElectionParams,
-        trusted: &TrustedWardens,
-    ) -> Result<(), CeremonyError> {
-        if self.election_id != params.election_id {
-            return Err(CeremonyError::WrongElection(self.election_id));
-        }
-        let member = params
-            .member(self.index)
-            .ok_or(CeremonyError::BadIndex(self.index))?;
-        let pk = trusted.get(member).ok_or(CeremonyError::UntrustedSigner)?;
-        let body = flag_key_body(&self.election_id, &params.digest(), self.index, &self.tag);
-        pk.verify(st::FLAG_KEY, &body, &self.sig)
-            .map_err(CeremonyError::Signature)
     }
 }

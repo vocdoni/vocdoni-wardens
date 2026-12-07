@@ -134,7 +134,6 @@ pub fn open_share_bench(nu: u8, theta: u8, nf: u8, max_value: u64, n: usize) -> 
         census_root: [0; 32],
         census_size: 1,
         committee: (0..nu).map(|i| [i; 32]).collect(),
-        revotes: Default::default(),
     };
     let keys = VerifiedKeySet {
         params: params.clone(),

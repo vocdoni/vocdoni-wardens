@@ -5,6 +5,7 @@ use std::time::Duration;
 use wardens_hub::HubTimeouts;
 use wardens_node::hooks::NodeHooks;
 use wardens_protocol::ElectionId;
+use wardens_protocol::params::CensusEntry;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_sdk::ElectionSpec;
 
@@ -78,7 +79,6 @@ async fn ac_e09_secrets_destroyed_after_finished() {
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
                 max_tally_deadline: Duration::from_secs(24 * 3600),
-                selection_deadline: Duration::from_secs(600),
             },
         ),
     )
@@ -140,14 +140,13 @@ async fn ac_e15_ceremony_timeout_destroys_seeds() {
                     reconnect_grace: Duration::from_secs(2),
                     progress_stall: Duration::from_secs(60),
                     max_tally_deadline: Duration::from_secs(24 * 3600),
-                    selection_deadline: Duration::from_secs(600),
                 },
             )
         },
     )
     .await;
     let spec: ElectionSpec = c.spec(&[1, 2, 3], 2, 2, 1, 1, 600);
-    let census = [voter_vid(0)];
+    let census = [CensusEntry::unit(voter_vid(0))];
     let params = c
         .organizer()
         .create_election(spec, census.to_vec(), &c.trusted())
@@ -195,7 +194,6 @@ async fn ac_e16_tally_timeout_destroys_secrets() {
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
                 max_tally_deadline: Duration::from_secs(24 * 3600),
-                selection_deadline: Duration::from_secs(600),
             },
         ),
     )

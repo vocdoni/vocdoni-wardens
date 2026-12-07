@@ -3,16 +3,29 @@
 mod common;
 
 use common::*;
-use wardens_hub::admission::{CensusSet, admit, admit_owned};
-use wardens_protocol::validator::NoProofValidator;
+use wardens_hub::admission::{AdmittedBatch, admit_owned};
+use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::params::Census;
+use wardens_protocol::params::ElectionParams;
+use wardens_protocol::validator::{BallotValidator, NoProofValidator};
 use wardens_protocol::wire::AdmissionError;
+
+/// [`admit_owned`] on a copy, so one batch can be checked several ways.
+fn admit(
+    params: &ElectionParams,
+    census: &Census,
+    validator: &dyn BallotValidator,
+    envelopes: &[BallotEnvelope],
+) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
+    admit_owned(params, census, validator, envelopes.to_vec())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mixed_batch_keeps_order_and_duplicates() {
     let c = Cluster::start("admission_mixed", 3, |_| {}).await;
     let mut org = Org::new(40, &ElectionSpec::new(3, 2, 2, 2, 60));
     let vks = c.ready(&mut org).await;
-    let census = CensusSet::new(org.census.iter().copied());
+    let census = Census::new(unit_census(&org.census));
 
     let mut envs: Vec<_> = (0..60).map(|v| org.ballot(&vks, v, &[1, 2])).collect();
     let mut expected = Vec::new();
@@ -49,7 +62,6 @@ async fn mixed_batch_keeps_order_and_duplicates() {
         .map(|(_, e)| e.clone())
         .collect();
     let admitted = run(&good).unwrap();
-    let packages: Vec<_> = good.iter().map(|e| e.package.clone()).collect();
-    assert_eq!(admitted.packages, packages);
+    assert_eq!(admitted.envelopes, good);
     c.kill().await;
 }

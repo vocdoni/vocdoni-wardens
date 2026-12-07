@@ -17,10 +17,9 @@ use wardens_protocol::wire::{
     self, ApiError, BUSY_RETRY_AFTER_SECS, BatchPackagesResponse, BatchResponse, CensusResponse,
     CloseElection, CloseResponse, ComplaintResponse, CreateElection, CreateElectionResponse,
     ElectionInfo, ErrorCode, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline,
-    FreezeResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, MAX_VERIFIED_BATCH_BYTES,
-    ManifestResponse, RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch,
-    TallyProofResponse, WardenInfo, WardensResponse, parse_hex32, peek_envelope_count, routes,
-    verified_batch_bytes,
+    FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES, ManifestResponse,
+    RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch, TallyProofResponse,
+    WardenInfo, WardensResponse, batch_bytes, parse_hex32, peek_envelope_count, routes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
@@ -42,8 +41,6 @@ pub fn router(app: AppState) -> Router {
         .route(routes::EXCLUSIONS, get(get_exclusions))
         .route(routes::RESULT, get(get_result))
         .route(routes::FREEZE, get(get_freeze))
-        .route(routes::ZERO_PACKAGE, get(get_zero_package))
-        .route(routes::SELECTION, get(get_selection))
         .route(routes::TALLY_PROOF, get(get_tally_proof))
         .route(routes::COMPLAINT, get(get_complaint))
         .route(routes::READY, get(get_ready))
@@ -182,40 +179,16 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
             "verified election, but this hub has no complaint verifier",
         ));
     }
-    if req.params.verified()
-        && (app.config.selection_prover.is_none()
-            || app.config.selection_verifier.is_none()
-            || app.config.zero_verifier.is_none())
-    {
-        return Err(err(
-            ErrorCode::InvalidParams,
-            "verified election, but this hub has no selection prover and verifier or no zero verifier",
-        ));
-    }
-    if req.params.verified() && app.config.dummy_prover.is_none() {
-        return Err(err(
-            ErrorCode::InvalidParams,
-            "verified election, but this hub has no dummy prover",
-        ));
-    }
-    // L7: the entry budget also covers this hub's close wait, epochs keep running through it.
-    if req.params.verified()
-        && req
-            .params
-            .entry_capacity_with_close(app.config.timeouts.tally_deadline.as_secs())
-            > u64::from(wardens_protocol::params::MAX_SELECTION_ENTRIES)
-    {
-        return Err(err(
-            ErrorCode::InvalidParams,
-            "the entry budget does not cover this hub's close wait (tally_deadline)",
-        ));
-    }
-    // `validate` enforced nu >= 3 theta - 2 for a verified election; others have no dummies.
-    if !req.params.verified() && !req.dummies.is_empty() {
-        return Err(err(
-            ErrorCode::InvalidParams,
-            "dummy voters outside a verified election",
-        ));
+    // README "Trust model": the freeze quorum leaves nu - r wardens that may be silent, which
+    // covers theta - 1 silent (Byzantine) wardens only from nu = 3(theta - 1) + 1 on.
+    let (nu, theta) = (u32::from(req.params.nu), u32::from(req.params.theta));
+    if req.params.verified() && nu < 3 * theta.saturating_sub(1) + 1 {
+        tracing::warn!(
+            nu,
+            theta,
+            quorum = req.params.freeze_quorum(),
+            "verified election with nu < 3(theta - 1) + 1: theta - 1 silent wardens can stall the tally"
+        );
     }
     let (req, sig_ok) = blocking(move || {
         let r = req.params.verify_create_sig(&req.organizer_sig);
@@ -233,7 +206,7 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         return Err(err(ErrorCode::ElectionExists, "election already exists"));
     }
     let (req, census_ok) = blocking(move || {
-        let r = check_rolls(&req);
+        let r = req.params.check_census(&req.census);
         (req, r)
     })
     .await?;
@@ -256,29 +229,10 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         params,
         census,
         organizer_sig,
-        dummies,
     } = req;
-    // R4: dummy secrets are sealed under the election key before they touch the database.
-    let sealed = if params.verified() {
-        let key = app.keys.get_or_create(&eid).map_err(|e| {
-            tracing::error!(error = %e, "election key not created");
-            err(ErrorCode::Internal, "election key not created")
-        })?;
-        dummies
-            .iter()
-            .map(|d| {
-                let s = crate::secrets::seal_dummy(&key, &eid, d)
-                    .ok_or_else(|| err(ErrorCode::Internal, "dummy secret not sealed"))?;
-                Ok((d.voter_id(), s))
-            })
-            .collect::<Result<Vec<_>, ApiErr>>()?
-    } else {
-        Vec::new()
-    };
-    drop(dummies);
     let (p, s, now) = (params.clone(), organizer_sig.clone(), now_ms());
     app.db
-        .write(move |c| store::insert_election(c, &p, &s, &census, &sealed, now))
+        .write(move |c| store::insert_election(c, &p, &s, &census, now))
         .await?;
     tracing::info!(election = %wire::hex32(&eid), nu = params.nu, "election created: KeyCeremony");
     spawn_worker(app.clone(), eid);
@@ -294,14 +248,6 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         election_id: eid,
         state: ElectionState::KeyCeremony,
     })
-}
-
-/// RH6: the census matches its root, and in a verified election the dummy ids derived from the
-/// secret material, sorted, match `dummy_root` and none is in the census.
-fn check_rolls(req: &CreateElection) -> Result<(), wardens_protocol::error::ParamsError> {
-    let mut ids: Vec<_> = req.dummies.iter().map(|d| d.voter_id()).collect();
-    ids.sort_unstable();
-    req.params.check_rolls(&req.census, &ids)
 }
 
 async fn submit_batch(
@@ -342,22 +288,23 @@ async fn submit_batch(
     let Some(ctx) = app.ctx(&eid).await? else {
         return Err(not_open_or_missing(&app, eid).await);
     };
-    if ctx.params.verified() {
-        let bytes = verified_batch_bytes(req.envelopes.iter().map(|e| {
-            let proof = e.validity_proof.as_ref().map_or(0, Vec::len);
-            (e.package.len(), proof)
-        }));
-        if bytes > MAX_VERIFIED_BATCH_BYTES {
-            return Err(err(
-                ErrorCode::BatchTooLarge,
-                format!(
-                    "{bytes} bytes with proofs, a verified batch takes at most {MAX_VERIFIED_BATCH_BYTES}"
-                ),
-            ));
-        }
+    // Every batch is served back with keys, signatures and a certificate: cap it by bytes so
+    // that response stays under the clients' body limit, in both modes.
+    let bytes = batch_bytes(&req.envelopes);
+    if bytes > MAX_BATCH_BYTES {
+        return Err(err(
+            ErrorCode::BatchTooLarge,
+            format!("{bytes} bytes, a batch takes at most {MAX_BATCH_BYTES}"),
+        ));
     }
     let validator = app.validator.clone();
+    #[cfg(feature = "test-hooks")]
+    let skip = app.config.skip_admission;
     let admitted = blocking(move || {
+        #[cfg(feature = "test-hooks")]
+        if skip {
+            return Ok(crate::admission::AdmittedBatch::unchecked(req.envelopes));
+        }
         crate::admission::admit_owned(&ctx.params, &ctx.census, validator.as_ref(), req.envelopes)
     })
     .await?
@@ -506,7 +453,6 @@ async fn get_election(State(app): State<AppState>, Path(id): Path<String>) -> Ap
                 key_set,
                 batch_count,
                 log_head,
-                flag_keys: store::flag_acks(c, &eid)?,
             }))
         })
         .await?
@@ -516,20 +462,17 @@ async fn get_election(State(app): State<AppState>, Path(id): Path<String>) -> Ap
 
 async fn get_census(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
-    let (census, dummies) = app
+    let census = app
         .db
         .read(move |c| {
             if store::election_state(c, &eid)?.is_none() {
                 return Ok(None);
             }
-            Ok(Some((
-                store::census_list(c, &eid)?,
-                store::dummy_list(c, &eid)?,
-            )))
+            Ok(Some(store::census_list(c, &eid)?))
         })
         .await?
         .ok_or_else(not_found)?;
-    ok(&CensusResponse { census, dummies })
+    ok(&CensusResponse { census })
 }
 
 async fn get_log(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
@@ -555,16 +498,12 @@ async fn get_batch(
     let n: u32 = n
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
-    let (entry, packages, proofs) = app
+    let (entry, envelopes) = app
         .db
         .read(move |c| store::batch(c, &eid, n))
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok(&BatchResponse {
-        entry,
-        packages,
-        proofs,
-    })
+    ok(&BatchResponse { entry, envelopes })
 }
 
 async fn get_batch_packages(
@@ -575,12 +514,12 @@ async fn get_batch_packages(
     let n: u32 = n
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
-    let (entry, packages) = app
+    let (entry, envelopes) = app
         .db
         .read(move |c| store::batch_packages(c, &eid, n))
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok(&BatchPackagesResponse { entry, packages })
+    ok(&BatchPackagesResponse { entry, envelopes })
 }
 
 async fn get_manifest(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
@@ -637,7 +576,7 @@ async fn get_result(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
 async fn get_freeze(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
     #[cfg(feature = "test-hooks")]
-    let withhold = app.config.freeze_attack == Some(crate::hooks::FreezeAttack::Split);
+    let withhold = app.config.freeze_attack.is_some();
     let resp = app
         .db
         .read(move |c| {
@@ -659,41 +598,6 @@ async fn get_freeze(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
         .await?
         .ok_or_else(not_found)?;
     ok(&resp)
-}
-
-/// One dealer's zero package (served one at a time: nu of them can exceed one body's limit).
-async fn get_zero_package(
-    State(app): State<AppState>,
-    Path((id, dealer)): Path<(String, String)>,
-) -> ApiResult {
-    let (eid, dealer) = (parse_id(&id)?, parse_index(&dealer)?);
-    let package = app
-        .db
-        .read(move |c| store::zero_package(c, &eid, dealer))
-        .await?
-        .ok_or_else(not_found)?;
-    ok(&wire::ZeroPackageResponse { package })
-}
-
-/// 404 until the selection is stored with its freeze. The stored bytes are the encoded
-/// `SelectionResponse` (one field) and are served as they are, the latest from memory.
-async fn get_selection(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let eid = parse_id(&id)?;
-    let cached = app.selection_cache(&eid);
-    let body = match cached {
-        Some(b) => b,
-        None => {
-            let b = app
-                .db
-                .read(move |c| store::selection_bytes(c, &eid))
-                .await?
-                .ok_or_else(not_found)?;
-            let b = Bytes::from(b);
-            app.cache_selection(eid, b.clone());
-            b
-        }
-    };
-    Ok(([(header::CONTENT_TYPE, wire::CONTENT_TYPE)], body).into_response())
 }
 
 async fn get_tally_proof(

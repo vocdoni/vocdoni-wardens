@@ -4,8 +4,8 @@ use std::time::Duration;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
-use wardens_protocol::VoterId;
 use wardens_protocol::complaint::Ready;
+use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
@@ -134,44 +134,10 @@ impl HubClient {
         Ok(decode(&self.get(&routes::election(id)).await?)?)
     }
 
-    pub async fn census(&self, id: &ElectionId) -> Result<Vec<VoterId>, SdkError> {
-        Ok(self.rolls(id).await?.census)
-    }
-
-    /// The census and (verified elections) the dummy voter ids.
-    pub async fn rolls(&self, id: &ElectionId) -> Result<CensusResponse, SdkError> {
-        Ok(decode(&self.get(&routes::census(id)).await?)?)
-    }
-
-    /// Verified elections: one dealer's zero package.
-    pub async fn zero_package(
-        &self,
-        id: &ElectionId,
-        dealer: u8,
-    ) -> Result<wardens_protocol::zero::ZeroPackage, SdkError> {
-        let r: wardens_protocol::wire::ZeroPackageResponse =
-            decode(&self.get(&routes::zero_package(id, dealer)).await?)?;
-        if (r.package.election_id, r.package.dealer) != (*id, dealer) {
-            return Err(SdkError::InvalidInput("hub served another zero package"));
-        }
-        Ok(r.package)
-    }
-
-    /// Verified elections: the published selection, `None` before the hub stored it.
-    pub async fn selection(
-        &self,
-        id: &ElectionId,
-    ) -> Result<Option<wardens_protocol::selection::SelectionOutput>, SdkError> {
-        let max = wardens_protocol::selection::MAX_SELECTION_RESPONSE_BYTES;
-        match self.get_limited(&routes::selection(id), max).await {
-            Ok(b) => Ok(Some(
-                decode::<wardens_protocol::wire::SelectionResponse>(&b)?.output,
-            )),
-            Err(SdkError::Api(e)) if e.code == wardens_protocol::wire::ErrorCode::NotFound => {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
+    /// The census as served; check it against the params' `census_root` before use.
+    pub async fn census(&self, id: &ElectionId) -> Result<Vec<CensusEntry>, SdkError> {
+        let r: CensusResponse = decode(&self.get(&routes::census(id)).await?)?;
+        Ok(r.census)
     }
 
     pub async fn submit_batch(

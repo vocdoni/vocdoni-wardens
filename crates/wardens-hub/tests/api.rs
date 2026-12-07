@@ -80,7 +80,7 @@ async fn create_election_validates_and_pushes_ceremony() {
     let (s, e) = c.http.post_err(routes::ELECTIONS, &org.create()).await;
     assert_eq!((s, e.code), (409, ErrorCode::ElectionExists));
     let census: CensusResponse = c.http.get_ok(&routes::census(&org.eid())).await;
-    assert_eq!(census.census, org.census);
+    assert_eq!(census.census, unit_census(&org.census));
     // Unknown election and a missing manifest are 404 NotFound.
     let (s, b) = c.http.get(&routes::election(&[0xEE; 32])).await;
     assert_eq!(
@@ -123,7 +123,12 @@ async fn create_rejects_bad_signature_census_mismatch_and_unconnected_committee(
     let (s, e) = c.http.post_err(routes::ELECTIONS, &body).await;
     assert_eq!((s, e.code), (400, ErrorCode::CensusMismatch));
     let mut body = org.create();
-    body.census[0] = [0u8; 32];
+    body.census[0].voter_id = [0u8; 32];
+    let (_, e) = c.http.post_err(routes::ELECTIONS, &body).await;
+    assert_eq!(e.code, ErrorCode::CensusMismatch);
+    // Same ids, one weight changed; and a weight other than 1 in an unverified election.
+    let mut body = org.create();
+    body.census[1].weight = 2;
     let (_, e) = c.http.post_err(routes::ELECTIONS, &body).await;
     assert_eq!(e.code, ErrorCode::CensusMismatch);
 
@@ -231,7 +236,7 @@ async fn admission_errors_are_specific() {
         .http
         .post_ok(&routes::batches(&org.eid()), &org.batch(vec![e0.clone()]))
         .await;
-    assert_eq!(r.batches[0].certificate.batch_no, 0);
+    assert_eq!(r.certificate.batch_no, 0);
     let (_, e) = c
         .http
         .post_err(&routes::batches(&org.eid()), &org.batch(vec![e0]))
@@ -402,6 +407,7 @@ impl wardens_protocol::validator::BallotValidator for CountingValidator {
         &self,
         _params: &wardens_protocol::params::ElectionParams,
         _package: &wardens_protocol::package::Package,
+        _weight: u64,
         _proof: Option<&[u8]>,
     ) -> Result<(), wardens_protocol::validator::ValidityError> {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -543,7 +549,8 @@ async fn full_queue_serves_waiters_in_arrival_order() {
         let (s, _, b) = t.await.unwrap();
         assert_eq!(s, 200, "{:?}", decode::<ApiError>(&b).map(|e| e.detail));
         order.push(
-            decode::<BatchCommittedResponse>(&b).unwrap().batches[0]
+            decode::<BatchCommittedResponse>(&b)
+                .unwrap()
                 .certificate
                 .batch_no,
         );
@@ -758,6 +765,7 @@ impl wardens_protocol::validator::BallotValidator for SlowValidator {
         &self,
         _params: &wardens_protocol::params::ElectionParams,
         _package: &wardens_protocol::package::Package,
+        _weight: u64,
         _proof: Option<&[u8]>,
     ) -> Result<(), wardens_protocol::validator::ValidityError> {
         self.checks.fetch_add(1, Ordering::SeqCst);
@@ -951,6 +959,7 @@ impl wardens_protocol::validator::BallotValidator for RejectProofless {
         &self,
         _params: &wardens_protocol::params::ElectionParams,
         _package: &wardens_protocol::package::Package,
+        _weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), wardens_protocol::validator::ValidityError> {
         match proof {
@@ -988,6 +997,37 @@ async fn injected_validator_decides_admission() {
         .http
         .post_ok(&routes::batches(&org.eid()), &org.batch(vec![b]))
         .await;
-    assert_eq!(r.batches[0].certificate.batch_no, 0);
+    assert_eq!(r.certificate.batch_no, 0);
+    c.kill().await;
+}
+
+/// Every batch is capped by bytes, in an unverified election too: its response carries each
+/// voter key and signature and must stay under the clients' body limit.
+#[tokio::test]
+async fn an_unverified_batch_over_the_byte_cap_is_refused_before_admission() {
+    use wardens_protocol::package::BallotEnvelope;
+    use wardens_protocol::wire::MAX_BATCH_BYTES;
+    let c = Cluster::start("api_unverified_cap", 3, |_| {}).await;
+    let mut org = Org::new(49, &ElectionSpec::new(3, 2, 2, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let big = BallotEnvelope {
+        package: vec![7; 7 * 1024 * 1024],
+        voter_pk: vec![],
+        voter_sig: vec![],
+        validity_proof: None,
+    };
+    let n = MAX_BATCH_BYTES / big.package.len() + 1;
+    let (s, e) = c
+        .http
+        .post_err(&routes::batches(&org.eid()), &org.batch(vec![big; n]))
+        .await;
+    assert_eq!((s, e.code), (413, ErrorCode::BatchTooLarge), "{}", e.detail);
+    // A batch under the cap is admitted as before.
+    let b = org.ballot(&vks, 0, &[1, 2]);
+    let r: BatchCommittedResponse = c
+        .http
+        .post_ok(&routes::batches(&org.eid()), &org.batch(vec![b]))
+        .await;
+    assert_eq!(r.certificate.batch_no, 0);
     c.kill().await;
 }

@@ -1,63 +1,40 @@
 //! One task per non-terminal election; every transition of that election goes through it
 //! (D7.0). Every transition is one DB transaction and pushes happen only after the commit.
-//! Verified elections admit in clocked epochs (README "Hidden revotes").
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, CustodyNack, batch_digest, log_head_next,
 };
-use wardens_protocol::ceremony::{
-    ElectionKeySet, FlagKeyAck, VerifiedKeySet, WardenElectionKey, key_set_digest,
-};
+use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
 use wardens_protocol::complaint::{Ready, ReadyProgress};
-use wardens_protocol::freeze::{FreezeAck, FreezeCertificate};
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
 use wardens_protocol::params::ElectionParams;
-use wardens_protocol::selection::{SelectionOutput, SelectionStatement, SelectionWitness};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    Abstain, ExclusionReport, FinalManifest, PartialResult, listable_digests,
+    Abstain, Consistency, ElectionResult, ExclusionReport, FinalManifest, PartialResult,
+    final_digests,
 };
-use wardens_protocol::tally_proof::TallyStatement;
 use wardens_protocol::tally_proof::verify_tally_proof;
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, BatchCommittedResponse, CommittedBatch, ErrorCode, HubToWarden,
-    MAX_VERIFIED_BATCH_BYTES, hex32,
+    AdmissionError, ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, hex32,
 };
-use wardens_protocol::zero::ZeroPackage;
 use wardens_protocol::{Digest, ElectionId, WardenId};
 
-use crate::admission::{AdmittedBatch, Slot};
+use crate::admission::AdmittedBatch;
 use crate::custody::{AckOutcome, InFlight};
 use crate::error::{HubError, api_error, batch_rejected};
 use crate::sessions::EncodedPush;
 use crate::store::{self, HubStoreError};
-use crate::{AppState, epoch, now_ms, now_secs};
+use crate::{AppState, now_ms, now_secs};
 
 pub enum ElectionCmd {
     WardenKey {
         from: WardenId,
         key: WardenElectionKey,
         reply: oneshot::Sender<HubToWarden>,
-    },
-    /// Verified elections: a warden's signed flag-key tag (answer to `FlagKey`).
-    FlagKeyAck {
-        from: WardenId,
-        ack: FlagKeyAck,
-    },
-    /// Verified elections: a dealer's zero package (answer to `ZeroDeal`).
-    ZeroPackage {
-        from: WardenId,
-        zero: ZeroPackage,
-    },
-    /// Verified elections: the selection prover finished (`generation`: which attempt).
-    SelectionDone {
-        generation: u64,
-        result: Result<Proved, String>,
     },
     SubmitBatch {
         batch: AdmittedBatch,
@@ -135,12 +112,6 @@ pub enum ElectionCmd {
 /// answers `Busy` to a warden, drops a tick, and makes a close wait (backpressure).
 pub const WORKER_QUEUE: usize = 1024;
 
-/// A selection prover's output and, under a test hook, what a dishonest hub publishes instead.
-pub struct Proved {
-    output: SelectionOutput,
-    publish: Option<SelectionOutput>,
-}
-
 /// The two inboxes of a worker. The batch queue is bounded (`max_queued_batches`: the API reserves
 /// a slot before admission, see `api::reserve_slot`); every other command uses the second
 /// channel, so a full batch queue never blocks acks, ticks or close.
@@ -205,66 +176,13 @@ enum Fate {
     Held,
     /// The quarantine had no room: refused to the submitter.
     Refused,
-    /// A re-admitted package that keeps the offer from q: stays held, tried again later.
+    /// Re-admission: offered again alone, so it cannot keep the others from a quorum.
     Isolated,
     /// Listed only by NACKs that hold nothing while the offer could not reach q: held, due at
-    /// the next epoch.
+    /// once and offered alone.
     Parked,
     /// Rejected by a complaint while in the offer: never logged.
     Rejected,
-}
-
-/// How one offer ended, and the packages taken out of it on the way.
-struct Offered {
-    end: OfferEnd,
-    removed: Vec<(Digest, Fate)>,
-}
-
-enum OfferEnd {
-    Committed(CommittedBatch),
-    /// Every slot was taken out: nothing to commit.
-    Empty,
-    Failed(ApiError),
-}
-
-/// A submission refused at the end of its epoch, with its errors.
-type Rejected = (Pending, Vec<(u32, AdmissionError)>);
-
-/// A package digest with its `(handle, nonce)`.
-type DigestAndNonce = (Digest, (Digest, [u8; 32]));
-
-/// A verified submission waiting for the end of its epoch.
-struct Pending {
-    batch: AdmittedBatch,
-    reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
-}
-
-/// Who an epoch item belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Owner {
-    Submission(usize),
-    Dummy,
-    Readmit,
-}
-
-/// Verified elections: the epoch in progress.
-#[derive(Default)]
-struct Epoch {
-    /// Submissions of this epoch in arrival order, carried-over ones first.
-    pending: Vec<Pending>,
-    pending_packages: usize,
-    /// Package digests of `pending` (R2: a repeated envelope is refused at intake).
-    pending_digests: HashSet<Digest>,
-    /// The next boundary (unix ms).
-    end_ms: i64,
-    /// When the last epoch ran (unix ms).
-    last_run_ms: i64,
-    /// R3: the dummy ballots this epoch needs (drawn once), those admitted, those being proved.
-    dummy_count: Option<u32>,
-    dummies_ready: Vec<Slot>,
-    dummies: Option<JoinHandle<Vec<Result<BallotEnvelope, String>>>>,
-    /// The close flushed the epoch in progress.
-    flushed: bool,
 }
 
 fn werr(code: ErrorCode, detail: impl Into<String>) -> HubToWarden {
@@ -274,70 +192,16 @@ fn werr(code: ErrorCode, detail: impl Into<String>) -> HubToWarden {
     }
 }
 
+fn isolated(removed: &[(Digest, Fate)]) -> Vec<Digest> {
+    removed
+        .iter()
+        .filter(|r| r.1 == Fate::Isolated)
+        .map(|r| r.0)
+        .collect()
+}
+
 fn ms(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
-}
-
-/// The batch without the packages of `out`; the others keep their order.
-fn apply_removals(batch: AdmittedBatch, out: &[(Digest, Fate)]) -> AdmittedBatch {
-    let gone: HashSet<Digest> = out.iter().map(|o| o.0).collect();
-    let mut next = AdmittedBatch::empty();
-    for slot in batch.into_slots() {
-        if !gone.contains(&slot.digest) {
-            next.push(slot);
-        }
-    }
-    next
-}
-
-/// A submission's answer at the end of its epoch: an error of a batch that failed, else every
-/// committed batch one of its packages was offered in, with the held and the refused.
-fn epoch_answer(
-    digests: &[Digest],
-    fates: &HashMap<Digest, Result<(usize, Option<Fate>), ApiError>>,
-    committed: &[Option<CommittedBatch>],
-) -> Result<BatchCommittedResponse, ApiError> {
-    let (mut windows, mut quarantined, mut refused) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let mut out_at = Vec::new();
-    for (pos, d) in digests.iter().enumerate() {
-        match fates.get(d) {
-            Some(Err(e)) => return Err(e.clone()),
-            None => return Err(api_error(ErrorCode::Internal, "package lost in its epoch")),
-            Some(Ok((w, fate))) => match fate {
-                None => {
-                    windows.insert(*w);
-                }
-                Some(Fate::Held | Fate::Parked) => {
-                    windows.insert(*w);
-                    quarantined.push(*d);
-                    out_at.push((
-                        u32::try_from(pos).unwrap_or(u32::MAX),
-                        AdmissionError::Quarantined,
-                    ));
-                }
-                Some(_) => {
-                    refused.push(*d);
-                    out_at.push((
-                        u32::try_from(pos).unwrap_or(u32::MAX),
-                        AdmissionError::QuarantineFull,
-                    ));
-                }
-            },
-        }
-    }
-    let batches: Vec<CommittedBatch> = windows
-        .into_iter()
-        .filter_map(|w| committed.get(w).cloned().flatten())
-        .collect();
-    if batches.is_empty() {
-        return Err(batch_rejected(out_at));
-    }
-    Ok(BatchCommittedResponse {
-        batches,
-        quarantined,
-        refused,
-        already_logged: Vec::new(),
-    })
 }
 
 struct Worker {
@@ -369,43 +233,29 @@ struct Worker {
     progress: BTreeMap<u8, (u32, i64)>,
     /// Organizer-extended tally deadline (unix ms).
     tally_deadline_at: Option<i64>,
+    /// A quarantine timeout may have passed: re-admit from the run loop.
+    readmit_due: bool,
     /// Per index: unreversed strikes (README "Admission-time complaints"; persisted).
     strikes: BTreeMap<u8, u32>,
-    /// Re-admission per held package: failed epochs and the next try (unix ms).
-    backoff: HashMap<Digest, (u32, i64)>,
+    /// Re-admission per held package: failed offers, next try (unix ms), offered alone only.
+    backoff: std::collections::HashMap<Digest, (u32, i64, bool)>,
+    /// Held packages due for re-admission, offered in windows; and those offered alone.
+    readmit_queue: std::collections::VecDeque<Digest>,
+    solo_queue: std::collections::VecDeque<Digest>,
+    /// The last step offered held packages: the next one serves a queued batch first.
+    readmit_turn: bool,
     /// Per index: committed batches in a row it did not answer before commit.
     silent: BTreeMap<u8, u32>,
     /// A complaint just rejected this held package (it may be in the offer).
     just_rejected: Option<Digest>,
-    /// Offers of the last `nack_grace` (batch number, `D_b`, when it reached q): a signed answer
-    /// to one within `nack_grace` of that clears its warden's silent count, so a recovered warden
-    /// is waited for again.
+    /// Offers of the last `nack_grace` (batch number, `D_b`, when a first offer reached q or a
+    /// re-admission offer ended): a signed answer to one within `nack_grace` of that clears its
+    /// warden's silent count, so a recovered warden is waited for again.
     recent: std::collections::VecDeque<(u32, Digest, Instant)>,
+    /// The next re-admission step serves the alone queue first (the two alternate).
+    solo_turn: bool,
     /// When an organizer close was accepted (unix ms), if one was.
     close_requested_at: Option<i64>,
-    /// Verified elections: the epoch in progress and the verified key set dummies are built on.
-    epoch: Epoch,
-    keys: Option<Arc<VerifiedKeySet>>,
-    /// Verified elections: when the exclusion set was frozen (unix ms), and whether the
-    /// selection prover is running.
-    tallying_at: Option<i64>,
-    selecting: bool,
-    /// The selection attempt in flight, its cancel flag, failures so far and the next try (ms).
-    selection_gen: u64,
-    selection_cancel: Arc<std::sync::atomic::AtomicBool>,
-    selection_failures: u32,
-    selection_retry_at: i64,
-    /// R4: the key openings, dummy secrets and flag keys are sealed under (verified only).
-    secret: Option<crate::secrets::ElectionKey>,
-    /// Every dummy identity proved an admissible ballot (checked once, before `Ready`).
-    dummies_checked: bool,
-    /// R1: the last intake sequence number given out.
-    last_seq: u64,
-    /// Submissions taken into an epoch queue by this worker (seeds the test-hook draws).
-    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
-    intake_count: u64,
-    /// Private randomness of the epochs (seeded under a test hook).
-    draw: Box<dyn epoch::Draw + Send + Sync>,
 }
 
 /// What every Ready and complaint of a verified election is checked against.
@@ -439,15 +289,6 @@ impl Worker {
         if e.state.is_terminal() {
             return Ok(None);
         }
-        // A verified election of params version 1 has no revote params: it cannot run its epochs
-        // or its selection (L5; upgrades happen between elections).
-        if e.params.verified() && e.params.version < 2 {
-            tracing::error!(election = %hex32(&eid), "verified election of params version 1: failed at load");
-            app.db
-                .write(move |c| store::fail(c, &eid, FailReason::SelectionFailed))
-                .await?;
-            return Ok(None);
-        }
         if e.params.verified() && app.config.validator.is_none() {
             tracing::error!(election = %hex32(&eid), "verified election, but this hub has no ballot validator: every ballot will be refused");
         }
@@ -457,10 +298,7 @@ impl Worker {
         if e.params.verified() && app.config.complaint_verifier.is_none() {
             tracing::error!(election = %hex32(&eid), "verified election, but this hub has no complaint verifier: no Ready with a complaint will be accepted");
         }
-        if e.params.verified() && app.config.dummy_prover.is_none() {
-            tracing::error!(election = %hex32(&eid), "verified election, but this hub has no dummy prover: epochs carry no dummy ballots");
-        }
-        let mut w = Worker {
+        Ok(Some(Worker {
             params_digest: e.params.digest(),
             params: Arc::new(e.params),
             organizer_sig: e.organizer_sig,
@@ -482,67 +320,22 @@ impl Worker {
             started_at: now_ms(),
             progress: BTreeMap::new(),
             tally_deadline_at: e.tally_deadline_at,
+            readmit_due: true,
             strikes: flags.iter().map(|(i, f)| (*i, f.0)).collect(),
             backoff: Default::default(),
+            readmit_queue: Default::default(),
+            solo_queue: Default::default(),
+            readmit_turn: false,
             silent: BTreeMap::new(),
             just_rejected: None,
             recent: Default::default(),
+            solo_turn: false,
             close_requested_at,
-            epoch: Epoch::default(),
-            keys: None,
-            tallying_at: e.tallying_at,
-            selecting: false,
-            selection_gen: 0,
-            selection_cancel: Arc::default(),
-            selection_failures: 0,
-            selection_retry_at: 0,
-            secret: None,
-            dummies_checked: false,
-            last_seq: 0,
-            intake_count: 0,
-            draw: Box::new(wardens_crypto::os_rng()),
-        };
-        #[cfg(feature = "test-hooks")]
-        if let Some(seed) = w.app.config.hooks.epoch_seed {
-            w.draw = Box::new(epoch::SeededDraw::new(seed));
-        }
-        if w.params.verified() {
-            match w.app.keys.load(&eid) {
-                Ok(k) => w.secret = k,
-                Err(e) => {
-                    tracing::error!(election = %hex32(&eid), error = %e, "election key unreadable")
-                }
-            }
-            match &w.secret {
-                None => {
-                    tracing::error!(election = %hex32(&eid), "no election key: sealed secrets cannot be read")
-                }
-                Some(key) => {
-                    // R1: the intake sequence resumes past every stored one.
-                    let rows = w
-                        .app
-                        .db
-                        .read(move |c| store::sealed_openings(c, &eid))
-                        .await?;
-                    w.last_seq = rows
-                        .iter()
-                        .filter_map(|(d, s)| crate::secrets::unseal_opening(key, &eid, d, s))
-                        .map(|(_, seq)| seq)
-                        .max()
-                        .unwrap_or(0);
-                }
-            }
-        }
-        if w.state == ElectionState::Ready {
-            w.became_ready().await;
-        }
-        Ok(Some(w))
+        }))
     }
 
     async fn run(&mut self) {
         while !self.state.is_terminal() {
-            let epochs = self.epochs_running();
-            let wake = self.epoch_wake();
             let step = tokio::select! {
                 biased;
                 _ = self.app.dead.wait() => Err(Stop),
@@ -550,7 +343,6 @@ impl Worker {
                     Some(c) => self.handle(c).await,
                     None => Err(Stop),
                 },
-                _ = tokio::time::sleep_until(wake), if epochs => self.run_epoch().await.map(drop),
                 cmd = self.batches.recv() => match cmd {
                     Some(ElectionCmd::SubmitBatch { batch, reply }) => self.submit(batch, reply).await,
                     Some(other) => self.handle(other).await,
@@ -565,13 +357,9 @@ impl Worker {
             }
         }
         // Terminal: answer whatever is still queued for this election.
-        let closed = || Err(api_error(ErrorCode::NotOpen, "election is terminal"));
-        for p in self.epoch.pending.drain(..) {
-            let _ = p.reply.send(closed());
-        }
         while let Ok(cmd) = self.batches.try_recv() {
             if let ElectionCmd::SubmitBatch { reply, .. } = cmd {
-                let _ = reply.send(closed());
+                let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is terminal")));
             }
         }
     }
@@ -618,11 +406,6 @@ impl Worker {
             ElectionCmd::WardenKey { from, key, reply } => {
                 let r = self.on_key(from, key).await?;
                 let _ = reply.send(r);
-            }
-            ElectionCmd::FlagKeyAck { from, ack } => self.on_flag_ack(from, ack).await?,
-            ElectionCmd::ZeroPackage { from, zero } => self.on_zero_package(from, zero).await?,
-            ElectionCmd::SelectionDone { generation, result } => {
-                self.on_selection_done(generation, result).await?
             }
             ElectionCmd::SubmitBatch { reply, .. } => {
                 let _ = reply.send(Err(api_error(
@@ -726,147 +509,30 @@ impl Worker {
         let (params, digest, app) = (self.params.clone(), self.params_digest, self.app.clone());
         let checked = tokio::task::spawn_blocking(move || {
             key.verify(&params, &digest, &app.registry.trusted)
-                .map(|ek| (key, ek))
+                .map(|_| key)
         })
         .await;
-        let (key, ek) = match checked {
+        let key = match checked {
             Ok(Ok(k)) => k,
             Ok(Err(e)) => return Ok(werr(ErrorCode::InvalidParams, e.to_string())),
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
-        let (eid, index) = (self.eid, key.index);
-        // Verified elections: the hub draws Kf_i once, from an encapsulation to this key (RM2).
-        let flag = match (self.params.verified(), &self.secret) {
-            (false, _) => None,
-            (true, Some(secret)) => {
-                let (ct, ss) = ek.encaps(&mut wardens_crypto::os_rng());
-                let kf = zeroize::Zeroizing::new(wardens_crypto::flag_key(index, &ss, &eid));
-                let tag = wardens_crypto::flag_tag(index, &kf);
-                let Some(sealed) = crate::secrets::seal_flag_key(secret, &eid, index, &kf) else {
-                    return Ok(werr(ErrorCode::Internal, "flag key not sealed"));
-                };
-                Some((ct.as_bytes().to_vec(), tag, sealed))
-            }
-            (true, None) => return Ok(werr(ErrorCode::Internal, "no election key")),
-        };
+        let (eid, nu, digest) = (self.eid, usize::from(self.params.nu), self.params_digest);
         let r = self
             .app
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
                 store::store_key(&tx, &eid, &key)?;
-                if let Some((ct, tag, kf)) = &flag {
-                    store::store_flag_key(&tx, &eid, index, ct, tag, kf)?;
-                }
-                let offer = store::flag_offer(&tx, &eid, index)?;
-                tx.commit()?;
-                Ok(offer)
-            })
-            .await;
-        match r {
-            Ok(offer) => {
-                if let Some((ct, tag)) = offer.filter(|_| self.params.verified()) {
-                    self.app.sessions.push(
-                        &from,
-                        HubToWarden::FlagKey {
-                            election_id: eid,
-                            index,
-                            ct,
-                            tag,
-                        },
-                    );
-                }
-                self.push_zero_deals(None).await?;
-                self.try_ready().await?;
-                Ok(HubToWarden::Ok)
-            }
-            Err(e) => {
-                self.db_failed("store key", &e)?;
-                Ok(werr(ErrorCode::Internal, e.to_string()))
-            }
-        }
-    }
-
-    /// A warden's flag-key ack: signed by that member over a tag the hub drew for it.
-    async fn on_flag_ack(&mut self, from: WardenId, ack: FlagKeyAck) -> Step {
-        if self.state != ElectionState::KeyCeremony
-            || !self.params.verified()
-            || self.params.member(ack.index) != Some(&from)
-        {
-            return Ok(());
-        }
-        let (params, app) = (self.params.clone(), self.app.clone());
-        let checked = tokio::task::spawn_blocking(move || {
-            ack.verify(&params, &app.registry.trusted).map(|()| ack)
-        })
-        .await;
-        let Ok(Ok(ack)) = checked else {
-            tracing::warn!(election = %self.eid_hex(), "invalid flag-key ack ignored");
-            return Ok(());
-        };
-        match self
-            .app
-            .db
-            .write(move |c| store::store_flag_ack(c, &ack))
-            .await
-        {
-            Ok(true) => self.try_ready().await,
-            Ok(false) => {
-                tracing::warn!(election = %self.eid_hex(), "flag-key ack over another tag ignored");
-                Ok(())
-            }
-            Err(e) => self.db_failed("store flag-key ack", &e),
-        }
-    }
-
-    /// `KeyCeremony -> Ready` once all nu keys are in and, in a verified election, all nu
-    /// flag-key acks and all nu zero packages (RC1).
-    async fn try_ready(&mut self) -> Step {
-        let (eid, nu, digest) = (self.eid, usize::from(self.params.nu), self.params_digest);
-        let verified = self.params.verified();
-        if verified && !self.dummies_checked {
-            let all_in = self
-                .app
-                .db
-                .read(move |c| {
-                    let acks = store::flag_acks(c, &eid)?
-                        .len()
-                        .min(store::zero_digests(c, &eid)?.len());
-                    Ok(store::keys(c, &eid)?.len() == nu && acks == nu)
-                })
-                .await;
-            match all_in {
-                Ok(true) => {}
-                Ok(false) => return Ok(()),
-                Err(e) => return self.db_failed("load key ceremony", &e),
-            }
-            if let Err(e) = self.check_dummies().await {
-                tracing::error!(election = %self.eid_hex(), error = %e, "a dummy identity gives no admissible ballot");
-                return self.fail(FailReason::DummiesUnprovable).await;
-            }
-            self.dummies_checked = true;
-        }
-        let r = self
-            .app
-            .db
-            .write(move |c| {
-                let tx = c.transaction()?;
                 let keys = store::keys(&tx, &eid)?;
-                let acks = if verified {
-                    store::flag_acks(&tx, &eid)?
-                        .len()
-                        .min(store::zero_digests(&tx, &eid)?.len())
-                } else {
-                    nu
-                };
-                let ready = keys.len() == nu
-                    && acks == nu
-                    && store::election_state(&tx, &eid)? == Some(ElectionState::KeyCeremony);
-                if ready {
+                let ready = if keys.len() == nu {
                     let ksd = key_set_digest(&digest, &keys);
                     let genesis = wardens_protocol::batch::log_head_genesis(&eid, &digest, &ksd);
                     store::set_ready(&tx, &eid, &ksd, &genesis)?;
-                }
+                    true
+                } else {
+                    false
+                };
                 tx.commit()?;
                 Ok(ready)
             })
@@ -875,69 +541,14 @@ impl Worker {
             Ok(true) => {
                 tracing::info!(election = %self.eid_hex(), "key ceremony complete: Ready");
                 self.state = ElectionState::Ready;
-                self.became_ready().await;
-                Ok(())
+                Ok(HubToWarden::Ok)
             }
-            Ok(false) => Ok(()),
-            Err(e) => self.db_failed("store key", &e),
-        }
-    }
-
-    /// Proves one ballot per dummy identity and runs it through admission, so a dummy that cannot
-    /// vote fails the election before `Ready` instead of holding an epoch later.
-    async fn check_dummies(&self) -> Result<(), String> {
-        let (Some(prover), Some(key)) = (self.app.config.dummy_prover.clone(), self.secret.clone())
-        else {
-            return Err("no dummy prover or election key".into());
-        };
-        let (eid, params) = (self.eid, (*self.params).clone());
-        let (keys, secrets) = self
-            .app
-            .db
-            .read(move |c| Ok((store::keys(c, &eid)?, store::dummy_secrets(c, &eid)?)))
-            .await
-            .map_err(|e| e.to_string())?;
-        let vks = ElectionKeySet { params, keys }
-            .verify(&self.app.registry.trusted, None)
-            .map_err(|e| e.to_string())?;
-        let census = match self.app.ctx(&eid).await {
-            Ok(Some(c)) => c.census.clone(),
-            Ok(None) => return Err("no election context".into()),
-            Err(e) => return Err(e.to_string()),
-        };
-        let validator = self.app.validator.clone();
-        tokio::task::spawn_blocking(move || {
-            for (id, sealed) in &secrets {
-                let material = crate::secrets::unseal_dummy(&key, &eid, id, sealed)
-                    .ok_or("dummy secret does not open")?;
-                let env = prover.prove(&vks, id, &material)?;
-                crate::admission::admit_owned(&vks.params, &census, validator.as_ref(), vec![env])
-                    .map_err(|e| format!("dummy ballot failed admission: {e:?}"))?;
+            Ok(false) => Ok(HubToWarden::Ok),
+            Err(e) => {
+                self.db_failed("store key", &e)?;
+                Ok(werr(ErrorCode::Internal, e.to_string()))
             }
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-
-    /// Verified elections entering (or resuming) `Ready`: the key set dummies are built on,
-    /// the first epoch boundary and its dummy ballots.
-    async fn became_ready(&mut self) {
-        if !self.params.verified() {
-            return;
         }
-        let (eid, params) = (self.eid, (*self.params).clone());
-        let keys = self.app.db.read(move |c| store::keys(c, &eid)).await;
-        let trusted = self.app.registry.trusted.clone();
-        match keys.map(|keys| ElectionKeySet { params, keys }.verify(&trusted, None)) {
-            Ok(Ok(vks)) => self.keys = Some(Arc::new(vks)),
-            Ok(Err(e)) => {
-                tracing::error!(election = %self.eid_hex(), error = %e, "stored key set does not verify")
-            }
-            Err(e) => tracing::error!(election = %self.eid_hex(), error = %e, "load key set"),
-        }
-        self.epoch.end_ms = self.boundary_after(now_ms());
-        self.start_dummies();
     }
 
     // ------------------------------------------------------------ batches
@@ -958,136 +569,126 @@ impl Worker {
             let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is not open")));
             return Ok(());
         }
-        if self.params.verified() {
-            self.enqueue(batch, reply);
-            return Ok(());
-        }
+        self.readmit_turn = false;
+        self.submit_inner(batch, reply, false).await.map(drop)
+    }
+
+    /// Offers `batch` until it commits, times out, or is emptied by NACKs; NACKed packages are
+    /// taken out (README "Admission-time complaints"). Returns the packages of a re-admission
+    /// batch NACKed again, which stay held and are offered alone.
+    async fn submit_inner(
+        &mut self,
+        mut batch: AdmittedBatch,
+        reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
+        readmission: bool,
+    ) -> Result<Vec<Digest>, Stop> {
         let eid = self.eid;
         let digests = batch.digests.clone();
-        let nonces: Vec<_> = batch
-            .handles
+        let voter_nonces: Vec<_> = batch
+            .voter_ids
             .iter()
             .copied()
             .zip(batch.nonces.iter().copied())
             .collect();
+        let verified = self.params.verified() && !readmission;
+        let (voters, max_rejected) = (
+            batch.voter_ids.clone(),
+            self.app.config.max_rejected_per_voter,
+        );
         let pre = self
             .app
             .db
-            .read(move |c| store::digest_or_nonce_in_log(c, &eid, &digests, &nonces))
+            .read(move |c| {
+                let mut dups = store::digest_or_nonce_in_log(c, &eid, &digests, &voter_nonces)?;
+                // A package ever quarantined is not submitted again (re-admission is the hub's).
+                if verified {
+                    for (pos, d) in digests.iter().enumerate() {
+                        let p = u32::try_from(pos).unwrap_or(u32::MAX);
+                        if dups.iter().any(|(q, _)| *q == p) {
+                            continue;
+                        }
+                        if store::in_quarantine(c, &eid, d)? {
+                            dups.push((p, AdmissionError::DuplicatePackage));
+                        } else if let Some(v) = voters.get(pos)
+                            && store::rejected_count(c, &eid, v)? >= max_rejected
+                        {
+                            dups.push((p, AdmissionError::TooManyRejected));
+                        }
+                    }
+                }
+                let head = store::log_len_and_head(c, &eid)?;
+                Ok((dups, head))
+            })
             .await;
-        match pre {
-            Ok(dups) if !dups.is_empty() => {
+        let (n, prev_head) = match pre {
+            Ok((dups, _)) if !dups.is_empty() => {
                 let _ = reply.send(Err(batch_rejected(dups)));
-                return Ok(());
+                return Ok(Vec::new());
             }
-            Ok(_) => {}
+            Ok((_, head)) => head,
             Err(e) => {
                 self.db_failed("batch pre-check", &e)?;
                 let _ = reply.send(Err(ApiError::from(&e)));
-                return Ok(());
-            }
-        }
-        let offered = self.offer(batch, BTreeSet::new()).await?;
-        let _ = reply.send(match offered.end {
-            OfferEnd::Committed(b) => Ok(BatchCommittedResponse {
-                batches: vec![b],
-                quarantined: Vec::new(),
-                refused: Vec::new(),
-                already_logged: Vec::new(),
-            }),
-            OfferEnd::Failed(e) => Err(e),
-            OfferEnd::Empty => Err(api_error(ErrorCode::Internal, "batch emptied")),
-        });
-        Ok(())
-    }
-
-    /// Offers `batch` until it commits, times out, or is emptied. A NACKed first-offer package
-    /// is held and leaves the batch; a NACKed package of `readmitted` stays in
-    /// unless the offer cannot reach q (README "Admission-time complaints").
-    async fn offer(
-        &mut self,
-        mut batch: AdmittedBatch,
-        readmitted: BTreeSet<Digest>,
-    ) -> Result<Offered, Stop> {
-        let eid = self.eid;
-        let (n, prev_head) = match self
-            .app
-            .db
-            .read(move |c| store::log_len_and_head(c, &eid))
-            .await
-        {
-            Ok(h) => h,
-            Err(e) => {
-                self.db_failed("load log head", &e)?;
-                return Ok(Offered {
-                    end: OfferEnd::Failed(ApiError::from(&e)),
-                    removed: Vec::new(),
-                });
+                return Ok(Vec::new());
             }
         };
         #[cfg(feature = "test-hooks")]
         if self.app.config.replay_logged && n > 0 {
             let r = self.app.db.read(move |c| store::batch(c, &eid, 0)).await;
-            if let Ok(Some((_, packages, proofs))) = r
-                && let Some(p) = packages.into_iter().next()
+            if let Ok(Some((_, envelopes))) = r
+                && let Some(env) = envelopes.into_iter().next()
             {
-                let header = |r: std::ops::Range<usize>| {
-                    p.get(r)
-                        .and_then(|s| <[u8; 32]>::try_from(s).ok())
-                        .unwrap_or([0; 32])
-                };
-                batch.push(Slot {
-                    digest: wardens_protocol::package::pkg_digest(&p),
-                    handle: header(33..65),
-                    nonce: header(65..97),
-                    proof: proofs.into_iter().next(),
-                    opening: None,
-                    sealed: None,
-                    package: p,
-                });
+                batch.push_unchecked(env);
             }
         }
         #[cfg(feature = "test-hooks")]
         if self.app.config.alter_offered_e
-            && let (Some(p), Some(d)) = (batch.packages.first_mut(), batch.digests.first_mut())
-            && let Some(b) = p.get_mut(wardens_protocol::package::HEADER_LEN)
+            && let (Some(e), Some(d)) = (batch.envelopes.first_mut(), batch.digests.first_mut())
+            && let Some(b) = e.package.get_mut(wardens_protocol::package::HEADER_LEN)
         {
             *b ^= 1;
-            *d = wardens_protocol::package::pkg_digest(p);
+            *d = wardens_protocol::package::pkg_digest(&e.package);
         }
+        let submitted = batch.digests.clone();
         let mut removed: Vec<(Digest, Fate)> = Vec::new();
         let mut spent = std::collections::BTreeSet::new();
         loop {
             let Ok(k) = u32::try_from(batch.len()) else {
-                return Ok(Offered {
-                    end: OfferEnd::Failed(api_error(ErrorCode::BatchTooLarge, "too many packages")),
-                    removed,
-                });
+                let _ = reply.send(Err(api_error(
+                    ErrorCode::BatchTooLarge,
+                    "too many packages",
+                )));
+                return Ok(Vec::new());
             };
             if k == 0 {
-                return Ok(Offered {
-                    end: OfferEnd::Empty,
-                    removed,
-                });
+                let errors = removed
+                    .iter()
+                    .filter_map(|(d, f)| {
+                        let pos = u32::try_from(submitted.iter().position(|x| x == d)?).ok()?;
+                        let e = match f {
+                            Fate::Refused => AdmissionError::QuarantineFull,
+                            _ => AdmissionError::Quarantined,
+                        };
+                        Some((pos, e))
+                    })
+                    .collect();
+                let _ = reply.send(Err(batch_rejected(errors)));
+                return Ok(isolated(&removed));
             }
             let d_b = batch_digest(&self.eid, &batch.digests);
-            // The offer owns the packages and proofs while it is encoded; they move back.
+            // The offer owns the envelopes while it is encoded; they move back.
             let offer = HubToWarden::CustodyOffer {
                 election_id: self.eid,
                 batch_no: n,
                 prev_head,
                 d_b,
-                packages: std::mem::take(&mut batch.packages),
-                proofs: std::mem::take(&mut batch.proofs),
+                envelopes: std::mem::take(&mut batch.envelopes),
             };
             self.push_committee(&offer);
-            if let HubToWarden::CustodyOffer {
-                packages, proofs, ..
-            } = offer
-            {
-                batch.packages = packages;
-                batch.proofs = proofs;
+            if let HubToWarden::CustodyOffer { envelopes, .. } = offer {
+                batch.envelopes = envelopes;
             }
+            let t = self.app.config.timeouts;
             self.inflight = Some(InFlight {
                 batch_no: n,
                 prev_head,
@@ -1097,108 +698,120 @@ impl Worker {
                 acks: BTreeMap::new(),
                 nacked: Default::default(),
                 spent: std::mem::take(&mut spent),
-                readmitted: readmitted.clone(),
+                readmission,
                 parked: BTreeMap::new(),
-                deadline: Instant::now() + self.app.config.timeouts.ack_timeout,
+                // An alone re-admission offer waits at most nack_grace (README).
+                deadline: Instant::now()
+                    + if readmission && k == 1 {
+                        t.ack_timeout.min(t.nack_grace)
+                    } else {
+                        t.ack_timeout
+                    },
             });
             crash_point!(self, AfterCustodyOffer);
 
             let end = self.await_quorum().await?;
+            if readmission {
+                self.note_offer(n, d_b, Instant::now());
+            }
             match end {
                 BatchEnd::Quorum => {
-                    let Some(inf) = self.inflight.take() else {
-                        return Ok(Offered {
-                            end: OfferEnd::Failed(api_error(ErrorCode::Internal, "batch lost")),
-                            removed,
-                        });
-                    };
-                    let end = match self.commit(inf).await? {
-                        Ok(b) => OfferEnd::Committed(b),
-                        Err(e) => OfferEnd::Failed(e),
-                    };
-                    return Ok(Offered { end, removed });
+                    if let Some(inf) = self.inflight.take() {
+                        let pick = |f: Fate| removed.iter().filter(move |r| r.1 == f).map(|r| r.0);
+                        let held = pick(Fate::Held).chain(pick(Fate::Parked)).collect();
+                        let refused = pick(Fate::Refused).collect();
+                        self.commit(inf, reply, held, refused).await?;
+                    } else {
+                        let _ = reply.send(Err(api_error(ErrorCode::Internal, "batch lost")));
+                    }
+                    return Ok(isolated(&removed));
                 }
                 BatchEnd::Removed(out) => {
                     let Some(inf) = self.inflight.take() else {
-                        return Ok(Offered {
-                            end: OfferEnd::Failed(api_error(ErrorCode::Internal, "batch lost")),
-                            removed,
-                        });
+                        let _ = reply.send(Err(api_error(ErrorCode::Internal, "batch lost")));
+                        return Ok(isolated(&removed));
                     };
                     spent = inf.spent;
-                    let b = Arc::try_unwrap(inf.batch).unwrap_or_else(|a| (*a).clone());
+                    let mut b = Arc::try_unwrap(inf.batch).unwrap_or_else(|a| (*a).clone());
                     self.park(&b, &inf.parked, &out).await?;
-                    tracing::info!(election = %self.eid_hex(), batch_no = n, removed = out.len(), "NACKed packages taken out; offering the rest");
-                    batch = apply_removals(b, &out);
+                    let gone: Vec<Digest> = out.iter().map(|r| r.0).collect();
+                    b.retain(|d| !gone.contains(d));
+                    tracing::info!(election = %self.eid_hex(), batch_no = n, removed = gone.len(), "NACKed packages taken out; offering the rest");
                     removed.extend(out);
+                    batch = b;
                 }
                 end @ (BatchEnd::Timeout | BatchEnd::NoQuorum) => {
                     self.inflight = None;
                     tracing::warn!(election = %self.eid_hex(), batch_no = n, no_quorum = matches!(end, BatchEnd::NoQuorum), "insufficient custody");
-                    return Ok(Offered {
-                        end: OfferEnd::Failed(api_error(
-                            ErrorCode::InsufficientCustody,
-                            "fewer than quorum_q custody acks before ack_timeout",
-                        )),
-                        removed,
-                    });
+                    let _ = reply.send(Err(api_error(
+                        ErrorCode::InsufficientCustody,
+                        "fewer than quorum_q custody acks before ack_timeout",
+                    )));
+                    return Ok(isolated(&removed));
                 }
                 BatchEnd::Failed => {
                     self.inflight = None;
-                    return Ok(Offered {
-                        end: OfferEnd::Failed(api_error(
-                            ErrorCode::Internal,
-                            "ack processing failed",
-                        )),
-                        removed,
-                    });
+                    let _ =
+                        reply.send(Err(api_error(ErrorCode::Internal, "ack processing failed")));
+                    return Ok(isolated(&removed));
                 }
             }
         }
     }
 
-    /// Holds the parked packages of `out` (README "Admission-time complaints"), due at the
-    /// next epoch, with their openings.
+    /// Holds the parked packages of `out` (README "Admission-time complaints"), due at once and
+    /// offered alone.
     async fn park(
         &mut self,
         batch: &AdmittedBatch,
         parked: &BTreeMap<Digest, i64>,
         out: &[(Digest, Fate)],
     ) -> Step {
-        let rows: Vec<(Slot, i64)> = batch
-            .clone()
-            .into_slots()
-            .into_iter()
-            .filter(|s| out.contains(&(s.digest, Fate::Parked)))
-            .map(|s| {
-                let bits = parked.get(&s.digest).copied().unwrap_or(0);
-                (s, bits)
+        let rows: Vec<(store::Held, i64)> = out
+            .iter()
+            .filter(|r| r.1 == Fate::Parked)
+            .filter_map(|(d, _)| {
+                let pos = batch.digests.iter().position(|x| x == d)?;
+                let held = store::Held {
+                    digest: *d,
+                    voter_id: *batch.voter_ids.get(pos)?,
+                    nonce: *batch.nonces.get(pos)?,
+                    envelope: batch.envelopes.get(pos)?.clone(),
+                };
+                Some((held, parked.get(d).copied().unwrap_or(0)))
             })
             .collect();
         if rows.is_empty() {
             return Ok(());
         }
         let (eid, due) = (self.eid, now_ms().saturating_sub(self.quarantine_ms()));
+        let digests: Vec<Digest> = rows.iter().map(|r| r.0.digest).collect();
         let r = self
             .app
             .db
             .write(move |c| {
-                for (s, bits) in &rows {
+                let mut cancelled = Vec::new();
+                for (h, bits) in &rows {
                     let q = store::QuarantineIn {
-                        digest: s.digest,
-                        handle: s.handle,
-                        nonce: s.nonce,
-                        package: &s.package,
-                        proof: s.proof.as_deref().unwrap_or_default(),
-                        opening: s.sealed.as_deref(),
+                        digest: h.digest,
+                        voter_id: h.voter_id,
+                        nonce: h.nonce,
+                        envelope: &h.envelope,
                     };
-                    store::park(c, &eid, &q, *bits, due)?;
+                    cancelled.extend(store::park(c, &eid, &q, *bits, due)?);
                 }
-                Ok(())
+                Ok(cancelled)
             })
             .await;
         match r {
-            Ok(()) => Ok(()),
+            Ok(cancelled) => {
+                self.push_resolved(cancelled);
+                for d in digests {
+                    self.backoff.insert(d, (0, 0, true));
+                    self.solo_queue.push_back(d);
+                }
+                Ok(())
+            }
             Err(e) => self.db_failed("park packages", &e),
         }
     }
@@ -1207,64 +820,38 @@ impl Worker {
         ms(self.app.config.timeouts.quarantine_timeout)
     }
 
-    /// After every command of the run loop, once no batch is in flight: run a pending close.
-    /// A verified election first flushes the epoch in progress, then waits (running epochs)
-    /// until no package is held.
+    /// After every command of the run loop, once no batch is in flight: on a tick, queue the
+    /// held packages due for re-admission; offer one window or one package of that queue,
+    /// time-shared with queued batches; run a pending close once no package is held.
     async fn after_step(&mut self) -> Step {
         if self.state != ElectionState::Ready || self.inflight.is_some() {
             return Ok(());
         }
-        #[cfg(feature = "test-hooks")]
-        if self.app.config.hooks.epoch_per_submission
-            && !self.close_pending
-            && !self.epoch.pending.is_empty()
-        {
-            self.run_epoch().await?;
+        if self.params.verified() {
+            if self.readmit_due {
+                self.readmit_due = false;
+                self.queue_due().await?;
+            }
+            let queued = !self.readmit_queue.is_empty() || !self.solo_queue.is_empty();
+            if queued && (self.batches.is_empty() || !self.readmit_turn) {
+                self.readmit_turn = true;
+                self.readmit_step().await?;
+            }
         }
-        if !self.close_pending {
+        if !self.close_pending || self.state != ElectionState::Ready {
             return Ok(());
         }
         if self.params.verified() {
-            let end_ms = i64::try_from(self.params.end.saturating_mul(1000)).unwrap_or(i64::MAX);
-            let from = self.close_requested_at.map_or(end_ms, |r| r.min(end_ms));
-            let bound = from.saturating_add(ms(self.app.config.timeouts.tally_deadline));
-            // The submissions accepted before the close, in as many epochs as the intake needs.
-            if !self.epoch.flushed {
-                let mut held_epoch = false;
-                if self.epoch.pending.is_empty()
-                    && now_ms() < self.epoch.last_run_ms.saturating_add(1000)
-                {
-                    // An epoch just ended at this instant: nothing new to flush.
-                } else {
-                    held_epoch = !self.run_epoch().await?;
-                }
-                while !held_epoch && !self.epoch.pending.is_empty() && !self.app.dead.is_dead() {
-                    held_epoch = !self.run_epoch().await?;
-                }
-                if held_epoch && now_ms() < bound {
-                    // R3: held for its dummies; retried at the next step or tick.
-                    return Ok(());
-                }
-                if held_epoch {
-                    tracing::error!(election = %self.eid_hex(), "closing with an epoch held for its dummies: its submissions are refused");
-                    for p in self.epoch.pending.drain(..) {
-                        let _ = p.reply.send(Err(api_error(
-                            ErrorCode::NotOpen,
-                            "epoch held at the close",
-                        )));
-                    }
-                    self.epoch.pending_packages = 0;
-                    self.epoch.pending_digests.clear();
-                }
-                self.epoch.flushed = true;
-            }
             let eid = self.eid;
             let held = match self.app.db.read(move |c| store::any_held(c, &eid)).await {
                 Ok(h) => h,
                 Err(e) => return self.db_failed("count held packages", &e),
             };
+            let end_ms = i64::try_from(self.params.end.saturating_mul(1000)).unwrap_or(i64::MAX);
+            let from = self.close_requested_at.map_or(end_ms, |r| r.min(end_ms));
+            let bound = from.saturating_add(ms(self.app.config.timeouts.tally_deadline));
             if held && now_ms() < bound {
-                // Answered now; the close runs once nothing is held, epochs re-admitting.
+                // Answered now; the close runs from a later tick.
                 for w in self.close_waiters.drain(..) {
                     let _ = w.send(Ok(self.state));
                 }
@@ -1282,657 +869,193 @@ impl Worker {
         Ok(())
     }
 
-    // ------------------------------------------------------------ epochs
-
-    /// Epochs run in a verified election from `Ready` on, also while a close waits for held
-    /// packages.
-    fn epochs_running(&self) -> bool {
-        self.params.verified() && self.state == ElectionState::Ready && self.inflight.is_none()
-    }
-
-    fn boundary_after(&self, now: i64) -> i64 {
-        let ms_of = |s: u64| i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX);
-        epoch::next_boundary(
-            ms_of(self.params.start),
-            ms_of(self.params.end),
-            i64::from(self.params.revotes.epoch_secs).saturating_mul(1000),
-            now,
-        )
-    }
-
-    fn epoch_wake(&self) -> Instant {
-        let left = self.epoch.end_ms.saturating_sub(now_ms()).max(0);
-        Instant::now() + std::time::Duration::from_millis(u64::try_from(left).unwrap_or(0))
-    }
-
-    /// R1: the next private intake sequence number; monotonic across restarts (wall-clock
-    /// microseconds or one more than the last).
-    fn next_seq(&mut self) -> u64 {
-        let now = u64::try_from(now_ms()).unwrap_or(0).saturating_mul(1000);
-        self.last_seq = self.last_seq.saturating_add(1).max(now);
-        self.last_seq
-    }
-
-    /// Gives every admitted package of `batch` its intake sequence number and seals its opening
-    /// record under the election key (R1, R4); the plaintext opening is dropped. False without
-    /// a key or when an opening does not seal.
-    fn seal_batch(&mut self, batch: &mut AdmittedBatch) -> bool {
-        let Some(key) = self.secret.clone() else {
-            return false;
-        };
-        let n = batch.len();
-        batch.sealed.resize(n, None);
-        for i in 0..n {
-            let (Some(Some(o)), Some(d)) = (
-                batch.openings.get_mut(i).map(Option::take),
-                batch.digests.get(i).copied(),
-            ) else {
-                continue;
-            };
-            let seq = self.next_seq();
-            let Some(sealed) = crate::secrets::seal_opening(&key, &self.eid, &d, &o, seq) else {
-                return false;
-            };
-            if let Some(s) = batch.sealed.get_mut(i) {
-                *s = Some(sealed);
-            }
-        }
-        true
-    }
-
-    /// R3: proves the dummy ballots the epoch in progress still lacks (its drawn count minus
-    /// those admitted), each for a uniformly drawn dummy voter, on a blocking thread.
-    fn start_dummies(&mut self) {
-        let r = self.params.revotes;
-        if self.epoch.dummy_count.is_none() {
-            self.epoch.dummy_count = Some(epoch::draw_count(
-                r.dummies_min,
-                r.dummies_max,
-                self.draw.as_mut(),
-            ));
-        }
-        let want = self.epoch.dummy_count.unwrap_or(0) as usize;
-        let missing = want.saturating_sub(self.epoch.dummies_ready.len());
-        if missing == 0 || self.epoch.dummies.is_some() {
-            return;
-        }
-        let (Some(prover), Some(keys), Some(key)) = (
-            self.app.config.dummy_prover.clone(),
-            self.keys.clone(),
-            self.secret.clone(),
-        ) else {
-            tracing::error!(election = %self.eid_hex(), "no dummy prover, key set or election key: epochs are held");
-            return;
-        };
-        let picks: Vec<usize> = (0..missing)
-            .map(|_| self.draw.below(r.dummy_count as usize))
-            .collect();
-        let (eid, db) = (self.eid, self.app.db.clone());
-        let task = tokio::spawn(async move {
-            let Ok(secrets) = db.read(move |c| store::dummy_secrets(c, &eid)).await else {
-                return vec![Err("dummy secrets not readable".to_string())];
-            };
-            tokio::task::spawn_blocking(move || {
-                picks
-                    .iter()
-                    .map(|i| {
-                        let (id, sealed) = secrets.get(*i).ok_or("dummy voter missing")?;
-                        let material = crate::secrets::unseal_dummy(&key, &eid, id, sealed)
-                            .ok_or("dummy secret does not open")?;
-                        prover.prove(&keys, id, &material)
-                    })
-                    .collect::<Vec<Result<BallotEnvelope, String>>>()
-            })
-            .await
-            .unwrap_or_default()
-        });
-        self.epoch.dummies = Some(task);
-    }
-
-    /// Admits proved dummy ballots like any ballot and seals them; failures are logged and
-    /// proved again (R3).
-    async fn admit_dummies(
-        &mut self,
-        proved: Vec<Result<BallotEnvelope, String>>,
-    ) -> Result<Vec<Slot>, Stop> {
-        let (params, census) = match self.app.ctx(&self.eid).await {
-            Ok(Some(c)) => (c.params.clone(), c.census.clone()),
-            Ok(None) => return Err(Stop),
-            Err(e) => {
-                self.db_failed("load election context", &e)?;
-                return Ok(Vec::new());
-            }
-        };
-        let validator = self.app.validator.clone();
-        let eid = self.eid_hex();
-        let admitted = tokio::task::spawn_blocking(move || {
-            let mut out = AdmittedBatch::empty();
-            for env in proved {
-                let env = match env {
-                    Ok(env) => env,
-                    Err(e) => {
-                        tracing::error!(election = %eid, error = %e, "dummy ballot not proved");
-                        continue;
-                    }
-                };
-                match crate::admission::admit_owned(&params, &census, validator.as_ref(), vec![env]) {
-                    Ok(b) => b.into_slots().into_iter().for_each(|s| out.push(s)),
-                    Err(e) => tracing::error!(election = %eid, errors = ?e, "dummy ballot failed admission"),
-                }
-            }
-            out
-        })
-        .await
-        .unwrap_or_else(|_| AdmittedBatch::empty());
-        let mut admitted = admitted;
-        if !self.seal_batch(&mut admitted) {
-            return Ok(Vec::new());
-        }
-        Ok(admitted.into_slots())
-    }
-
-    /// A verified submission joins the epoch in progress; it is answered when the epoch ends.
-    /// The queue bound is traffic-independent (R2): 16 epochs' intake.
-    fn enqueue(
-        &mut self,
-        mut batch: AdmittedBatch,
-        reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
-    ) {
-        let intake = self.params.revotes.max_epoch_intake as usize;
-        if batch.len() > intake {
-            let _ = reply.send(Err(api_error(
-                ErrorCode::BatchTooLarge,
-                format!("an epoch takes at most {intake} packages"),
-            )));
-            return;
-        }
-        // Same envelope sent again while it waits: refused at once (it says nothing about
-        // anyone else's packages), so repeats cannot fill the queue.
-        let mut seen = HashSet::new();
-        let repeats: Vec<(u32, AdmissionError)> = (0u32..)
-            .zip(&batch.digests)
-            .filter(|(_, d)| self.epoch.pending_digests.contains(*d) || !seen.insert(**d))
-            .map(|(pos, _)| (pos, AdmissionError::DuplicatePackage))
-            .collect();
-        if !repeats.is_empty() {
-            let _ = reply.send(Err(batch_rejected(repeats)));
-            return;
-        }
-        // R2: occupancy counts this epoch's drawn dummies too, so `Busy` carries the same noise
-        // as the batch sizes; the bound reserves room for the most dummies.
-        let r = self.params.revotes;
-        let drawn = self.epoch.dummy_count.unwrap_or(r.dummies_max) as usize;
-        let bound = intake.saturating_mul(16) + r.dummies_max as usize;
-        if self.epoch.pending_packages + drawn + batch.len() > bound {
-            let _ = reply.send(Err(api_error(ErrorCode::Busy, "epoch intake is full")));
-            return;
-        }
-        if !self.seal_batch(&mut batch) {
-            tracing::error!(election = %self.eid_hex(), "openings not sealed (no election key?): submission refused");
-            let _ = reply.send(Err(api_error(ErrorCode::Internal, "openings not sealed")));
-            return;
-        }
-        self.epoch.pending_packages += batch.len();
-        self.epoch
-            .pending_digests
-            .extend(batch.digests.iter().copied());
-        self.intake_count += 1;
-        self.epoch.pending.push(Pending { batch, reply });
-    }
-
-    /// The end of an epoch (README "Hidden revotes"): held until all its drawn dummies are in
-    /// (R3), then its intake, due re-admissions and dummies in a uniformly random order, offered
-    /// in byte-capped batches and answered at once. Returns whether it ran.
-    async fn run_epoch(&mut self) -> Result<bool, Stop> {
-        #[cfg(feature = "test-hooks")]
-        if let Some(seed) = self.app.config.hooks.epoch_seed {
-            // Seeded by the submissions taken in so far, so two runs with the same traffic line
-            // up whatever their idle epochs.
-            self.draw = Box::new(epoch::SeededDraw::new(seed.wrapping_add(self.intake_count)));
-        }
-        let now = now_ms();
-        self.epoch.last_run_ms = now;
-        self.epoch.end_ms = self.boundary_after(now);
-        if let Some(t) = self.epoch.dummies.take() {
-            let proved = t.await.unwrap_or_default();
-            let slots = self.admit_dummies(proved).await?;
-            self.epoch.dummies_ready.extend(slots);
-        }
-        if self.epoch.dummy_count.is_none() {
-            self.start_dummies();
-        }
-        let want = self.epoch.dummy_count.unwrap_or(0) as usize;
-        if self.epoch.dummies_ready.len() < want {
-            // No counts: they would give the epoch's dummy count away (M1).
-            tracing::error!(election = %self.eid_hex(), "epoch held: dummy ballots missing; submissions wait");
-            self.start_dummies();
-            return Ok(false);
-        }
-        let dummies = std::mem::take(&mut self.epoch.dummies_ready);
-        self.epoch.dummy_count = None;
-        if self.state == ElectionState::Ready {
-            self.start_dummies();
-        }
-        let pending = std::mem::take(&mut self.epoch.pending);
-        self.epoch.pending_packages = 0;
-
-        // History-dependent checks, answered with one code at the end of the epoch.
-        let (keep, mut rejected) = self.drop_duplicates(pending).await?;
-        let sizes: Vec<usize> = keep.iter().map(|p| p.batch.len()).collect();
-        let intake = self.params.revotes.max_epoch_intake as usize;
-        // A full epoch has a fixed total, real plus drawn, so a flooder learns only
-        // `others + drawn` from its own share (N1).
-        let fill =
-            (intake + self.params.revotes.dummies_max as usize).saturating_sub(dummies.len());
-        let take = epoch::take_for_epoch(&sizes, fill, self.draw.as_mut());
-        let mut now_subs = Vec::new();
-        for (p, t) in keep.into_iter().zip(take) {
-            if t {
-                now_subs.push(p);
-            } else {
-                self.epoch.pending_packages += p.batch.len();
-                self.epoch.pending.push(p);
-            }
-        }
-        self.epoch.pending_digests = self
-            .epoch
-            .pending
-            .iter()
-            .flat_map(|p| p.batch.digests.iter().copied())
-            .collect();
-        // R6: the election's entries, held ones included, stay within the selection cap. The
-        // drawn dummies come first; when they do not fit, the epoch offers nothing at all, not
-        // even re-admissions (RA3; the params rule keeps this unreachable).
-        let eid = self.eid;
-        let used = match self
-            .app
-            .db
-            .read(move |c| store::selection_budget_used(c, &eid))
-            .await
-        {
-            Ok(u) => u as usize,
-            Err(e) => {
-                self.db_failed("count entries", &e)?;
-                usize::MAX
-            }
-        };
-        #[allow(unused_mut)]
-        let mut cap = wardens_protocol::params::MAX_SELECTION_ENTRIES as usize;
-        #[cfg(feature = "test-hooks")]
-        if let Some(c) = self.app.config.hooks.entry_cap {
-            cap = c;
-        }
-        let room = cap.saturating_sub(used);
-        let mut dummies = dummies;
-        let fits = room >= dummies.len();
-        let admit = match room.checked_sub(dummies.len()) {
-            Some(left) => {
-                let sizes: Vec<usize> = now_subs.iter().map(|p| p.batch.len()).collect();
-                epoch::take_for_epoch(&sizes, left, self.draw.as_mut())
-            }
-            None => {
-                dummies.clear();
-                vec![false; now_subs.len()]
-            }
-        };
-        let mut subs = Vec::new();
-        for (p, a) in now_subs.into_iter().zip(admit) {
-            if a {
-                subs.push(p);
-            } else {
-                let errors = (0..u32::try_from(p.batch.len()).unwrap_or(u32::MAX))
-                    .map(|pos| (pos, AdmissionError::DuplicatePackage))
-                    .collect();
-                tracing::warn!(election = %self.eid_hex(), "selection cap reached: submission refused");
-                rejected.push((p, errors));
-            }
-        }
-        let readmits = if fits {
-            self.due_readmissions(intake).await?
-        } else {
-            Vec::new()
-        };
-
-        let mut items: Vec<(Slot, Owner)> = Vec::new();
-        for (i, p) in subs.iter().enumerate() {
-            for s in p.batch.clone().into_slots() {
-                items.push((s, Owner::Submission(i)));
-            }
-        }
-        items.extend(readmits.into_iter().map(|s| (s, Owner::Readmit)));
-        items.extend(dummies.into_iter().map(|s| (s, Owner::Dummy)));
-        let order = epoch::arrange(items.len(), self.draw.as_mut());
-        let mut slots: Vec<Option<(Slot, Owner)>> = items.into_iter().map(Some).collect();
-        let items: Vec<(Slot, Owner)> = order
-            .into_iter()
-            .filter_map(|i| slots.get_mut(i).and_then(Option::take))
-            .collect();
-        let sizes: Vec<(usize, usize)> = items
-            .iter()
-            .map(|(s, _)| (s.package.len(), s.proof.as_ref().map_or(0, Vec::len)))
-            .collect();
-        let windows = epoch::windows(
-            &sizes,
-            self.app.config.max_batch as usize,
-            MAX_VERIFIED_BATCH_BYTES,
-        );
-        // Only the batch count: real and dummy counts would undo the noise (M1).
-        tracing::info!(election = %self.eid_hex(), batches = windows.len(), "epoch ends");
-
-        // Offer each batch; stop at the first failure (the rest fails with it).
-        let mut fates: HashMap<Digest, Result<(usize, Option<Fate>), ApiError>> = HashMap::new();
-        let mut committed: Vec<Option<CommittedBatch>> = Vec::new();
-        let mut items = items.into_iter();
-        let mut failed: Option<ApiError> = None;
-        for w in &windows {
-            let part: Vec<(Slot, Owner)> = items.by_ref().take(w.len()).collect();
-            let digests: Vec<Digest> = part.iter().map(|(s, _)| s.digest).collect();
-            if let Some(e) = &failed {
-                for d in digests {
-                    fates.insert(d, Err(e.clone()));
-                }
-                committed.push(None);
-                continue;
-            }
-            let readmitted: BTreeSet<Digest> = part
-                .iter()
-                .filter(|(_, o)| *o == Owner::Readmit)
-                .map(|(s, _)| s.digest)
-                .collect();
-            let mut batch = AdmittedBatch::empty();
-            for (s, _) in part {
-                batch.push(s);
-            }
-            let offered = self.offer(batch, readmitted).await?;
-            let fate: HashMap<Digest, Fate> = offered.removed.iter().copied().collect();
-            let wi = committed.len();
-            match offered.end {
-                OfferEnd::Failed(e) => {
-                    for d in digests {
-                        fates.insert(d, Err(e.clone()));
-                    }
-                    committed.push(None);
-                    failed = Some(e);
-                }
-                end => {
-                    for d in digests {
-                        fates.insert(d, Ok((wi, fate.get(&d).copied())));
-                    }
-                    committed.push(match end {
-                        OfferEnd::Committed(b) => Some(b),
-                        _ => None,
-                    });
-                }
-            }
-        }
-        self.settle_readmissions(&fates);
-
-        // Every answer of this epoch goes out now, in one shape whatever the history.
-        for (p, errors) in rejected {
-            let _ = p.reply.send(Err(batch_rejected(errors)));
-        }
-        for p in subs {
-            let _ = p
-                .reply
-                .send(epoch_answer(&p.batch.digests, &fates, &committed));
-        }
-        Ok(true)
-    }
-
-    /// Splits the epoch's submissions into those to admit and those with a package digest or
-    /// `(handle, nonce)` already logged, held, rejected or earlier in this epoch (R5): refused
-    /// whole, every such position `DuplicatePackage` (one code for every history refusal).
-    async fn drop_duplicates(
-        &self,
-        pending: Vec<Pending>,
-    ) -> Result<(Vec<Pending>, Vec<Rejected>), Stop> {
-        let eid = self.eid;
-        let rows: Vec<Vec<DigestAndNonce>> = pending
-            .iter()
-            .map(|p| {
-                p.batch
-                    .digests
-                    .iter()
-                    .copied()
-                    .zip(
-                        p.batch
-                            .handles
-                            .iter()
-                            .copied()
-                            .zip(p.batch.nonces.iter().copied()),
-                    )
-                    .collect()
-            })
-            .collect();
-        let found = self
-            .app
-            .db
-            .read(move |c| {
-                let mut out = Vec::with_capacity(rows.len());
-                for sub in &rows {
-                    let (d, n): (Vec<_>, Vec<_>) = sub.iter().copied().unzip();
-                    let mut dups: BTreeSet<u32> = store::digest_or_nonce_in_log(c, &eid, &d, &n)?
-                        .into_iter()
-                        .map(|(p, _)| p)
-                        .collect();
-                    for (pos, (digest, (h, nonce))) in sub.iter().enumerate() {
-                        if store::in_quarantine(c, &eid, digest)?
-                            || store::nonce_reserved(c, &eid, h, nonce)?
-                        {
-                            dups.insert(u32::try_from(pos).unwrap_or(u32::MAX));
-                        }
-                    }
-                    out.push(dups);
-                }
-                Ok(out)
-            })
-            .await;
-        let found = match found {
-            Ok(f) => f,
-            Err(e) => {
-                self.db_failed("epoch duplicate check", &e)?;
-                vec![BTreeSet::new(); pending.len()]
-            }
-        };
-        let (mut seen_d, mut seen_n) = (HashSet::new(), HashSet::new());
-        let (mut keep, mut rejected) = (Vec::new(), Vec::new());
-        for (p, mut dups) in pending.into_iter().zip(found) {
-            for (pos, (d, hn)) in p
-                .batch
-                .digests
-                .iter()
-                .zip(p.batch.handles.iter().zip(&p.batch.nonces))
-                .enumerate()
-            {
-                if seen_d.contains(d) || seen_n.contains(&(*hn.0, *hn.1)) {
-                    dups.insert(u32::try_from(pos).unwrap_or(u32::MAX));
-                }
-            }
-            if dups.is_empty() {
-                for (d, hn) in p
-                    .batch
-                    .digests
-                    .iter()
-                    .zip(p.batch.handles.iter().zip(&p.batch.nonces))
-                {
-                    seen_d.insert(*d);
-                    seen_n.insert((*hn.0, *hn.1));
-                }
-                keep.push(p);
-            } else {
-                let errors = dups
-                    .into_iter()
-                    .map(|pos| (pos, AdmissionError::DuplicatePackage))
-                    .collect();
-                rejected.push((p, errors));
-            }
-        }
-        Ok((keep, rejected))
-    }
-
-    /// Held packages due again (held for `quarantine_timeout`, backoff passed), oldest first,
-    /// at most `limit`. Held packages a logged package conflicts with are dropped first (R5).
-    async fn due_readmissions(&mut self, limit: usize) -> Result<Vec<Slot>, Stop> {
+    /// Queues the packages held for `quarantine_timeout` whose backoff has passed and that are
+    /// not queued yet.
+    async fn queue_due(&mut self) -> Step {
         let (eid, now, timeout) = (self.eid, now_ms(), self.quarantine_ms());
         let held = match self
             .app
             .db
-            .write(move |c| {
-                let dropped = store::drop_conflicting_held(c, &eid)?;
-                Ok((
-                    dropped,
-                    store::held_since(c, &eid, now.saturating_sub(timeout))?,
-                ))
-            })
+            .read(move |c| store::held_since(c, &eid, now.saturating_sub(timeout)))
             .await
         {
-            Ok((dropped, h)) => {
-                if !dropped.is_empty() {
-                    tracing::warn!(election = %self.eid_hex(), count = dropped.len(), "held packages dropped: a logged package took their digest or (handle, nonce)");
-                }
-                h
-            }
-            Err(e) => {
-                self.db_failed("load held packages", &e)?;
-                return Ok(Vec::new());
-            }
+            Ok(h) => h,
+            Err(e) => return self.db_failed("load held packages", &e),
         };
-        let live: HashSet<Digest> = held.iter().copied().collect();
+        let live: std::collections::HashSet<Digest> = held.iter().copied().collect();
         self.backoff.retain(|d, _| live.contains(d));
-        let due: Vec<Digest> = held
-            .into_iter()
-            .filter(|d| self.backoff.get(d).is_none_or(|(_, next)| *next <= now))
-            .take(limit)
+        let queued: std::collections::HashSet<Digest> = self
+            .readmit_queue
+            .iter()
+            .chain(&self.solo_queue)
+            .copied()
             .collect();
-        if due.is_empty() {
-            return Ok(Vec::new());
-        }
-        let r = self
-            .app
-            .db
-            .write(move |c| {
-                store::mark_offered(c, &eid, &due)?;
-                store::load_held(c, &eid, &due, usize::MAX)
-            })
-            .await;
-        match r {
-            Ok(rows) => Ok(rows
-                .into_iter()
-                .map(|h| Slot {
-                    package: h.package,
-                    digest: h.digest,
-                    handle: h.handle,
-                    nonce: h.nonce,
-                    proof: Some(h.proof),
-                    opening: None,
-                    sealed: None,
-                })
-                .collect()),
-            Err(e) => {
-                self.db_failed("load held packages", &e)?;
-                Ok(Vec::new())
+        for d in held.into_iter().filter(|d| !queued.contains(d)) {
+            match self.backoff.get(&d) {
+                Some((_, next, _)) if *next > now => {}
+                Some((_, _, true)) => self.solo_queue.push_back(d),
+                _ => self.readmit_queue.push_back(d),
             }
         }
+        Ok(())
     }
 
-    /// Re-admitted packages not logged back off, doubling from `quarantine_timeout` up to 16
-    /// times it; logged ones leave the backoff.
-    fn settle_readmissions(
-        &mut self,
-        fates: &HashMap<Digest, Result<(usize, Option<Fate>), ApiError>>,
-    ) {
-        let (now, base) = (now_ms(), self.quarantine_ms());
-        for (d, f) in fates {
-            let logged = matches!(f, Ok((_, None)));
-            let isolated = matches!(f, Ok((_, Some(Fate::Isolated))) | Err(_));
-            if logged {
-                self.backoff.remove(d);
-            } else if isolated {
-                let e = self.backoff.entry(*d).or_insert((0, 0));
-                e.0 = e.0.saturating_add(1);
-                e.1 = now.saturating_add(base.saturating_mul(1 << (e.0 - 1).min(4)));
+    /// One re-admission offer, from the alone queue and the window queue in turn, so neither
+    /// starves the other. Packages not logged back off (README).
+    async fn readmit_step(&mut self) -> Step {
+        self.solo_turn = !self.solo_turn;
+        if self.solo_turn {
+            if !self.readmit_alone().await? {
+                self.readmit_window().await?;
+            }
+        } else if !self.readmit_window().await? {
+            self.readmit_alone().await?;
+        }
+        Ok(())
+    }
+
+    /// Offers the next held package of the alone queue; false if none was left.
+    async fn readmit_alone(&mut self) -> Result<bool, Stop> {
+        let eid = self.eid;
+        while let Some(d) = self.solo_queue.pop_front() {
+            let one = match self
+                .app
+                .db
+                .read(move |c| store::load_held(c, &eid, &[d], usize::MAX))
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => return self.db_failed("load held package", &e).map(|()| false),
+            };
+            if !one.is_empty() {
+                self.offer_held(one, true).await?;
+                return Ok(true);
             }
         }
+        Ok(false)
+    }
+
+    /// Offers the next window of the queue, cut by count and bytes; false if none was left.
+    async fn readmit_window(&mut self) -> Result<bool, Stop> {
+        let (eid, max) = (self.eid, (self.app.config.max_batch as usize).max(1));
+        while !self.readmit_queue.is_empty() {
+            let window: Vec<Digest> = self.readmit_queue.iter().take(max).copied().collect();
+            let w2 = window.clone();
+            let held = match self
+                .app
+                .db
+                .read(move |c| {
+                    store::load_held(c, &eid, &w2, wardens_protocol::wire::MAX_BATCH_BYTES)
+                })
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => return self.db_failed("load held packages", &e).map(|()| false),
+            };
+            // Everything up to the last loaded digest leaves the queue (gone ones included).
+            let upto = held
+                .last()
+                .and_then(|l| window.iter().position(|d| *d == l.digest))
+                .map_or(window.len(), |p| p + 1);
+            self.readmit_queue.drain(..upto);
+            if !held.is_empty() {
+                tracing::info!(election = %self.eid_hex(), count = held.len(), "re-admitting quarantined packages without a valid complaint");
+                self.offer_held(held, false).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// One re-admission offer of held packages, marked offered first. Packages not logged
+    /// back off, doubling from `quarantine_timeout` up to 16 times it; the isolated ones are
+    /// offered alone from then on.
+    async fn offer_held(&mut self, held: Vec<store::Held>, alone: bool) -> Step {
+        let eid = self.eid;
+        let digests: Vec<Digest> = held.iter().map(|h| h.digest).collect();
+        let d2 = digests.clone();
+        if let Err(e) = self
+            .app
+            .db
+            .write(move |c| store::mark_offered(c, &eid, &d2))
+            .await
+        {
+            return self.db_failed("mark offered", &e);
+        }
+        let mut batch = AdmittedBatch::with_capacity(held.len());
+        for h in held {
+            batch.push(h.envelope, h.digest, h.voter_id, h.nonce);
+        }
+        let (tx, rx) = oneshot::channel();
+        let isolated = self.submit_inner(batch, tx, true).await?;
+        let logged = matches!(rx.await, Ok(Ok(_)));
+        let (now, base) = (now_ms(), self.quarantine_ms());
+        for d in &digests {
+            if isolated.contains(d) {
+                self.backoff.insert(*d, (0, 0, true));
+                self.solo_queue.push_back(*d);
+            } else if logged {
+                self.backoff.remove(d);
+            } else {
+                let e = self.backoff.entry(*d).or_insert((0, 0, alone));
+                e.0 = e.0.saturating_add(1);
+                e.1 = now.saturating_add(base.saturating_mul(1 << (e.0 - 1).min(4)));
+                e.2 |= alone;
+            }
+        }
+        if !logged {
+            tracing::warn!(election = %self.eid_hex(), count = digests.len() - isolated.len(), "re-admission offer not logged; packages stay held and back off");
+        }
+        Ok(())
     }
 
     /// True while the offer in flight can still reach q acks: members that acked, plus those
     /// that have not NACKed it and are connected or away for less than `reconnect_grace` (a
     /// reconnect gets the offer again). Ticks re-check it, so an offer ends soon after the grace.
     fn quorum_possible(&self, inf: &InFlight) -> bool {
-        self.possible_acks(inf, &BTreeSet::new()) >= usize::from(self.params.quorum_q)
-    }
-
-    /// Members that could still ack once `out` is taken out: acked ones, and reachable ones that
-    /// NACKed nothing or only packages of `out`. While a NACK keeps a re-admitted package in, a
-    /// member flagged silent is not counted, so the offer does not wait `ack_timeout` for it.
-    fn possible_acks(&self, inf: &InFlight, out: &BTreeSet<Digest>) -> usize {
         let grace = self.app.config.timeouts.reconnect_grace;
         let silent_max = self.app.config.silent_batches;
-        let readmit_nacked = inf.parked.keys().any(|d| inf.readmitted.contains(d));
-        self.params
+        // A re-admission offer does not wait for a member flagged silent.
+        let mute = |i: u8| inf.readmission && self.silent.get(&i).is_some_and(|n| *n >= silent_max);
+        let possible = self
+            .params
             .committee
             .iter()
             .enumerate()
             .filter(|(pos, m)| {
                 let i = u8::try_from(pos + 1).unwrap_or(0);
-                if inf.acks.contains_key(&i) {
-                    return true;
-                }
-                let mute = readmit_nacked && self.silent.get(&i).is_some_and(|n| *n >= silent_max);
-                if mute || !self.app.sessions.connected_within(m, grace) {
-                    return false;
-                }
-                let mine: Vec<&Digest> = inf
-                    .parked
-                    .iter()
-                    .filter(|(d, bits)| {
-                        **bits & store::bit(i) != 0 && inf.batch.digests.contains(d)
-                    })
-                    .map(|(d, _)| d)
-                    .collect();
-                !inf.nacked.contains(&i)
-                    || (!mine.is_empty() && mine.iter().all(|d| out.contains(*d)))
+                inf.acks.contains_key(&i)
+                    || (!inf.nacked.contains(&i)
+                        && !mute(i)
+                        && self.app.sessions.connected_within(m, grace))
             })
-            .count()
+            .count();
+        possible >= usize::from(self.params.quorum_q)
     }
 
-    /// An offer that cannot reach q: the parked packages come out, most NACKed first, until q
-    /// is in reach again (re-admitted ones stay held, first-offer ones are parked), so one
-    /// unloggable package never keeps honest ones out; with none to take out it ends.
+    /// An offer that cannot reach q: its parked packages come out (alone in a re-admission
+    /// window), or it ends.
     fn no_quorum(&self) -> BatchEnd {
-        let Some(inf) = self.inflight.as_ref() else {
-            return BatchEnd::NoQuorum;
-        };
-        let mut parked: Vec<(Digest, u32)> = inf
-            .parked
-            .iter()
-            .filter(|(d, _)| inf.batch.digests.contains(d))
-            .map(|(d, bits)| (*d, bits.count_ones()))
-            .collect();
-        parked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let q = usize::from(self.params.quorum_q);
-        let mut out = BTreeSet::new();
-        for (d, _) in parked {
-            out.insert(d);
-            if self.possible_acks(inf, &out) >= q {
-                break;
+        let parked: Vec<(Digest, Fate)> = self.inflight.as_ref().map_or(Vec::new(), |inf| {
+            let fate = if inf.readmission {
+                Fate::Isolated
+            } else {
+                Fate::Parked
+            };
+            if inf.readmission && inf.batch.digests.len() < 2 {
+                return Vec::new();
             }
+            inf.parked
+                .keys()
+                .filter(|d| inf.batch.digests.contains(d))
+                .map(|d| (*d, fate))
+                .collect()
+        });
+        if parked.is_empty() {
+            BatchEnd::NoQuorum
+        } else {
+            BatchEnd::Removed(parked)
         }
-        if out.is_empty() {
-            return BatchEnd::NoQuorum;
-        }
-        BatchEnd::Removed(
-            out.into_iter()
-                .map(|d| {
-                    let fate = if inf.readmitted.contains(&d) {
-                        Fate::Isolated
-                    } else {
-                        Fate::Parked
-                    };
-                    (d, fate)
-                })
-                .collect(),
-        )
     }
 
     /// Remembers an offer for late answers, dropping those older than `nack_grace`.
@@ -1998,12 +1121,15 @@ impl Worker {
 
     /// Ack loop of the batch in flight; acks and NACKs are verified off the executor, `Close`
     /// and a closing tick set `close_pending`. It ends once q acks cannot come, and after the
-    /// quorum waits `nack_grace` for members that still answer (README).
+    /// quorum of a first offer waits `nack_grace` for members that still answer (README).
     async fn await_quorum(&mut self) -> Result<BatchEnd, Stop> {
         let mut quorum_at: Option<Instant> = None;
         self.just_rejected = None;
         let silent_max = self.app.config.silent_batches;
-        let grace = self.app.config.timeouts.nack_grace;
+        let grace = match self.inflight.as_ref() {
+            Some(inf) if inf.readmission => std::time::Duration::ZERO,
+            _ => self.app.config.timeouts.nack_grace,
+        };
         loop {
             let Some(deadline) = self.inflight.as_ref().map(|i| i.deadline) else {
                 return Ok(BatchEnd::Failed);
@@ -2020,7 +1146,13 @@ impl Worker {
                     })
                 });
                 if all || Instant::now() >= q + grace {
-                    if let Some((n, d)) = self.inflight.as_ref().map(|i| (i.batch_no, i.d_b)) {
+                    // A re-admission offer has no grace: its commit says nothing of silence.
+                    if let Some((n, d)) = self
+                        .inflight
+                        .as_ref()
+                        .filter(|i| !i.readmission)
+                        .map(|i| (i.batch_no, i.d_b))
+                    {
                         self.note_offer(n, d, q);
                         self.count_silence();
                     }
@@ -2084,6 +1216,7 @@ impl Worker {
                         if self.state == ElectionState::Ready && now_secs() >= self.params.end {
                             self.close_pending = true;
                         }
+                        self.readmit_due = true;
                         if quorum_at.is_none() && self.inflight.as_ref().is_some_and(|i| !self.quorum_possible(i)) {
                             return Ok(self.no_quorum());
                         }
@@ -2103,8 +1236,8 @@ impl Worker {
     }
 
     /// A NACK of the batch in flight; a valid one of the current offer means its warden will not
-    /// ack it. One NACK per warden and batch holds packages, none of a warden whose NACKs are
-    /// ignored; a NACKed re-admitted package is only parked. Returns the packages taken out.
+    /// ack it. One NACK per warden and batch acts, none of a warden whose NACKs are ignored.
+    /// Returns the packages taken out, or `None`.
     async fn on_nack(
         &mut self,
         from: WardenId,
@@ -2138,27 +1271,30 @@ impl Worker {
         if current {
             inf.nacked.insert(index);
         }
+        if ignored || !inf.spent.insert(index) {
+            // Holds nothing; taken out only if the offer can no longer reach q.
+            for d in nack.bad.iter().filter(|d| inf.batch.digests.contains(d)) {
+                *inf.parked.entry(*d).or_insert(0) |= store::bit(index);
+            }
+            return Ok(None);
+        }
         let batch = inf.batch.clone();
         let listed: Vec<usize> = nack
             .bad
             .iter()
             .filter_map(|d| batch.digests.iter().position(|x| x == d))
             .collect();
-        let holds = !ignored && inf.spent.insert(index);
-        let mut first = Vec::new();
-        for p in listed {
-            let Some(d) = batch.digests.get(p) else {
-                continue;
-            };
-            if holds && !inf.readmitted.contains(d) {
-                first.push(p);
-            } else {
-                // Holds nothing; taken out only if the offer can no longer reach q.
-                *inf.parked.entry(*d).or_insert(0) |= store::bit(index);
+        if inf.readmission {
+            // Already held: taken out to be offered alone, unless it is alone already.
+            if batch.digests.len() < 2 || listed.is_empty() {
+                return Ok(None);
             }
-        }
-        if first.is_empty() {
-            return Ok(None);
+            return Ok(Some(
+                listed
+                    .iter()
+                    .map(|p| (batch.digests[*p], Fate::Isolated))
+                    .collect(),
+            ));
         }
         let (eid, now) = (self.eid, now_ms());
         let (max, per_warden) = (
@@ -2169,36 +1305,37 @@ impl Worker {
             .app
             .db
             .write(move |c| {
-                let (mut out, mut capped) = (Vec::new(), Vec::new());
-                for pos in first {
-                    let (Some(d), Some(package), Some(proof), Some(handle), Some(nonce)) = (
+                let (mut out, mut cancelled, mut capped) = (Vec::new(), Vec::new(), Vec::new());
+                for pos in listed {
+                    let (Some(d), Some(envelope), Some(voter_id), Some(nonce)) = (
                         batch.digests.get(pos),
-                        batch.packages.get(pos),
-                        batch.proofs.get(pos),
-                        batch.handles.get(pos),
+                        batch.envelopes.get(pos),
+                        batch.voter_ids.get(pos),
                         batch.nonces.get(pos),
                     ) else {
                         continue;
                     };
                     let q = store::QuarantineIn {
                         digest: *d,
-                        handle: *handle,
+                        voter_id: *voter_id,
                         nonce: *nonce,
-                        package,
-                        proof,
-                        opening: batch.sealed.get(pos).and_then(Option::as_deref),
+                        envelope,
                     };
                     match store::hold(c, &eid, &q, index, now, max, per_warden)? {
-                        store::Hold::Held => out.push((*d, Fate::Held)),
+                        store::Hold::Held { cancelled: c } => {
+                            out.push((*d, Fate::Held));
+                            cancelled.extend(c);
+                        }
                         store::Hold::Full => out.push((*d, Fate::Refused)),
                         store::Hold::WardenCap => capped.push(*d),
                     }
                 }
-                Ok((out, capped))
+                Ok((out, cancelled, capped))
             })
             .await;
         match r {
-            Ok((out, capped)) => {
+            Ok((out, cancelled, capped)) => {
+                self.push_resolved(cancelled);
                 if let Some(inf) = self.inflight.as_mut() {
                     for d in capped {
                         *inf.parked.entry(d).or_insert(0) |= store::bit(index);
@@ -2220,7 +1357,7 @@ impl Worker {
             || self.strikes.get(&index).copied().unwrap_or(0) >= self.app.config.max_unproven_nacks
     }
 
-    /// Tells the committee that these held packages were rejected by a valid complaint.
+    /// Tells the committee that these packages left quarantine without being logged.
     fn push_resolved(&self, digests: Vec<Digest>) {
         if !digests.is_empty() {
             self.push_committee(&HubToWarden::QuarantineResolved {
@@ -2230,8 +1367,13 @@ impl Worker {
         }
     }
 
-    /// Appends the batch in flight to the log; returns it as committed.
-    async fn commit(&mut self, inf: InFlight) -> Result<Result<CommittedBatch, ApiError>, Stop> {
+    async fn commit(
+        &mut self,
+        inf: InFlight,
+        reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
+        quarantined: Vec<Digest>,
+        refused: Vec<Digest>,
+    ) -> Step {
         let cert = CustodyCertificate {
             election_id: self.eid,
             batch_no: inf.batch_no,
@@ -2243,40 +1385,43 @@ impl Worker {
         let log_head = log_head_next(&inf.prev_head, inf.batch_no, &inf.d_b);
         let (eid, now) = (self.eid, now_ms());
         let (batch_no, d_b) = (inf.batch_no, inf.d_b);
-        let digests = inf.batch.digests.clone();
         let c2 = cert.clone();
         let r = self
             .app
             .db
             .write(move |c| {
-                store::commit_batch(c, &eid, &inf, &c2, &log_head, now)?;
-                store::warden_flags(c, &eid)
+                let dropped = store::commit_batch(c, &eid, &inf, &c2, &log_head, now)?;
+                Ok((dropped, store::warden_flags(c, &eid)?))
             })
             .await;
         match r {
-            Ok(flags) => {
+            Ok((dropped, flags)) => {
                 self.strikes = flags.into_iter().map(|(i, f)| (i, f.0)).collect();
                 tracing::info!(election = %self.eid_hex(), batch_no, k = cert.k, "batch committed");
+                let _ = reply.send(Ok(BatchCommittedResponse {
+                    certificate: cert,
+                    log_head,
+                    quarantined,
+                    refused,
+                    already_logged: Vec::new(),
+                }));
                 self.push_committee(&HubToWarden::BatchCommitted {
                     election_id: self.eid,
                     batch_no,
                     d_b,
                     log_head,
                 });
-                Ok(Ok(CommittedBatch {
-                    certificate: cert,
-                    log_head,
-                    digests,
-                }))
+                self.push_resolved(dropped);
             }
             Err(HubError::Store(HubStoreError::InvalidState(_))) => {
-                Ok(Err(api_error(ErrorCode::NotOpen, "election is not open")))
+                let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is not open")));
             }
             Err(e) => {
                 self.db_failed("commit batch", &e)?;
-                Ok(Err(ApiError::from(&e)))
+                let _ = reply.send(Err(ApiError::from(&e)));
             }
         }
+        Ok(())
     }
 
     // ------------------------------------------------------------ close and freeze
@@ -2465,8 +1610,7 @@ impl Worker {
                 let Some(manifest) = store::stored_manifest(c, &eid)? else {
                     return Ok(None);
                 };
-                let mut finals = listable_digests(&store::logged_packages(c, &eid)?);
-                finals.extend(store::zero_digests(c, &eid)?.into_iter().map(|(_, d)| d));
+                let finals = final_digests(&store::logged_packages(c, &eid)?);
                 Ok(Some(CloseCtx { manifest, finals }))
             })
             .await;
@@ -2577,10 +1721,8 @@ impl Worker {
                 if store::stored_ready(c, &eid, index)?.is_some_and(|(_, _, f)| f) {
                     return Ok(Err(werr(ErrorCode::InvalidState, "Ready already frozen")));
                 }
-                // One complaint per rejected package; none for one that left quarantine. A
-                // zero package's complaint takes it out of the zero set at the freeze.
-                let logged = store::package_by_digest(c, &eid, &digest)?.is_some()
-                    || store::zero_package_bytes(c, &eid, &digest)?.is_some();
+                // One complaint per rejected package; none for one that left quarantine.
+                let logged = store::package_by_digest(c, &eid, &digest)?.is_some();
                 if !logged && store::held_package(c, &eid, &digest)?.is_none() {
                     return Ok(Err(werr(
                         ErrorCode::InvalidState,
@@ -2770,6 +1912,7 @@ impl Worker {
             .write(move |c| {
                 if verified {
                     store::freeze_readys(c, &eid, now)?;
+                    store::ensure_freeze(c, &eid)?;
                 } else {
                     store::freeze_exclusion_set(c, &eid, now)?;
                 }
@@ -2781,10 +1924,12 @@ impl Worker {
             Err(e) => return self.db_failed("freeze", &e),
         };
         self.state = ElectionState::Tallying;
-        self.tallying_at = Some(now);
         tracing::info!(election = %self.eid_hex(), excluded = set.excluded.len(), "Tallying");
         if verified {
-            return self.start_selection().await;
+            for m in self.params.committee.clone() {
+                self.push_freeze_request(&m).await?;
+            }
+            return Ok(());
         }
         let mut pushed = 0usize;
         let push = EncodedPush::new(&HubToWarden::ExclusionSet { set });
@@ -2800,350 +1945,6 @@ impl Worker {
         }
         crash_point!(self, AfterExclusionSetPush);
         Ok(())
-    }
-
-    // ------------------------------------------------------------ zero packages (RC1)
-
-    /// Verified elections with all nu keys in: every dealer still missing its zero package (or
-    /// only `to`) is asked to deal one.
-    async fn push_zero_deals(&self, to: Option<&WardenId>) -> Step {
-        if !self.params.verified() || self.state != ElectionState::KeyCeremony {
-            return Ok(());
-        }
-        let eid = self.eid;
-        let r = self
-            .app
-            .db
-            .read(move |c| Ok((store::keys(c, &eid)?, store::zero_digests(c, &eid)?)))
-            .await;
-        let (keys, zeros) = match r {
-            Ok(v) => v,
-            Err(e) => return self.db_failed("load keys", &e),
-        };
-        if keys.len() != usize::from(self.params.nu) {
-            return Ok(());
-        }
-        let msg = HubToWarden::ZeroDeal {
-            key_set: ElectionKeySet {
-                params: (*self.params).clone(),
-                keys,
-            },
-        };
-        for (i, m) in (1..=self.params.nu).zip(&self.params.committee) {
-            if !zeros.iter().any(|(d, _)| *d == i) && to.is_none_or(|t| t == m) {
-                self.app.sessions.push(m, msg.clone());
-            }
-        }
-        Ok(())
-    }
-
-    /// A dealer's zero package: signed by that member, under its zero handle, with a zero proof
-    /// the injected verifier accepts over the stored keys. The first valid one is kept.
-    async fn on_zero_package(&mut self, from: WardenId, zero: ZeroPackage) -> Step {
-        if self.state != ElectionState::KeyCeremony
-            || !self.params.verified()
-            || self.params.member(zero.dealer) != Some(&from)
-        {
-            return Ok(());
-        }
-        let Some(verifier) = self.app.config.zero_verifier.clone() else {
-            tracing::error!(election = %self.eid_hex(), "no zero verifier: zero package ignored");
-            return Ok(());
-        };
-        let (eid, dealer) = (self.eid, zero.dealer);
-        // A dealer's stored package ends its turn before any (costly) check (L3).
-        let loaded = self
-            .app
-            .db
-            .read(move |c| {
-                let dealt = store::zero_digests(c, &eid)?
-                    .iter()
-                    .any(|(d, _)| *d == dealer);
-                Ok((dealt, store::keys(c, &eid)?))
-            })
-            .await;
-        let keys = match loaded {
-            Ok((false, k)) => k,
-            Ok((true, _)) => return Ok(()),
-            Err(e) => return self.db_failed("load keys", &e),
-        };
-        if keys.len() != usize::from(self.params.nu) {
-            return Ok(());
-        }
-        let (params, app) = (self.params.clone(), self.app.clone());
-        let checked = tokio::task::spawn_blocking(move || {
-            zero.check(&params, &app.registry.trusted)
-                .map_err(|e| e.to_string())?;
-            let eks: Vec<Vec<u8>> = keys.into_iter().map(|k| k.ek).collect();
-            verifier
-                .verify(&params, zero.dealer, &eks, &zero.package, &zero.proof)
-                .map_err(|e| e.to_string())?;
-            Ok::<_, String>(zero)
-        })
-        .await;
-        let zero = match checked {
-            Ok(Ok(z)) => z,
-            Ok(Err(why)) => {
-                tracing::warn!(election = %self.eid_hex(), %why, "invalid zero package ignored");
-                return Ok(());
-            }
-            Err(e) => {
-                tracing::error!(election = %self.eid_hex(), error = %e, "zero package check failed");
-                return Ok(());
-            }
-        };
-        match self
-            .app
-            .db
-            .write(move |c| store::insert_zero_package(c, &zero))
-            .await
-        {
-            Ok(_) => self.try_ready().await,
-            Err(e) => self.db_failed("store zero package", &e),
-        }
-    }
-
-    // ------------------------------------------------------------ selection (RC2)
-
-    /// Verified `Tallying` without a stored freeze: runs the selection prover off the worker over
-    /// the frozen `X` (not before a failed attempt's backoff); the output comes back as
-    /// `SelectionDone`. With a freeze stored, pushes it.
-    async fn start_selection(&mut self) -> Step {
-        if self.selecting
-            || self.state != ElectionState::Tallying
-            || now_ms() < self.selection_retry_at
-        {
-            return Ok(());
-        }
-        let eid = self.eid;
-        match self
-            .app
-            .db
-            .read(move |c| store::stored_freeze(c, &eid))
-            .await
-        {
-            Ok(Some(_)) => {
-                for m in self.params.committee.clone() {
-                    self.push_freeze_request(&m).await?;
-                }
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(e) => return self.db_failed("load freeze", &e),
-        }
-        let (Some(prover), Some(key), Some(cmds)) = (
-            self.app.config.selection_prover.clone(),
-            self.secret.clone(),
-            self.app.worker(&eid).map(|h| h.cmds),
-        ) else {
-            tracing::error!(election = %self.eid_hex(), "no selection prover or election key: no freeze before selection_deadline");
-            return Ok(());
-        };
-        let params = self.params.clone();
-        let p = params.clone();
-        let inputs = match self
-            .app
-            .db
-            .read(move |c| store::selection_inputs(c, &p, true))
-            .await
-        {
-            Ok(Some(i)) => i,
-            Ok(None) => {
-                tracing::error!(election = %self.eid_hex(), "selection inputs incomplete");
-                return Ok(());
-            }
-            Err(e) => return self.db_failed("load selection inputs", &e),
-        };
-        self.selecting = true;
-        self.selection_gen += 1;
-        let generation = self.selection_gen;
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.selection_cancel = cancel.clone();
-        #[cfg(feature = "test-hooks")]
-        let attack = self.app.config.freeze_attack;
-        let task = tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                let (entries, sealed, census, dummies, tags, kfs) = inputs;
-                // Zeroized when this task ends, also when a cancelled prover returns.
-                let mut openings = Vec::with_capacity(sealed.len());
-                let mut seqs = zeroize::Zeroizing::new(Vec::with_capacity(sealed.len()));
-                for (d, s) in &sealed {
-                    let (o, seq) = crate::secrets::unseal_opening(&key, &eid, d, s)
-                        .ok_or("an opening record does not unseal")?;
-                    openings.push(o);
-                    seqs.push(seq);
-                }
-                let mut flag_keys = zeroize::Zeroizing::new(Vec::with_capacity(kfs.len()));
-                for (i, s) in (1..=params.nu).zip(&kfs) {
-                    let kf = crate::secrets::unseal_flag_key(&key, &eid, i, s)
-                        .ok_or("a flag key does not unseal")?;
-                    flag_keys.push(*kf);
-                }
-                let seed = zeroize::Zeroizing::new(wardens_crypto::random_bytes::<32>());
-                let st = SelectionStatement {
-                    params: &params,
-                    entries: &entries,
-                    census: &census,
-                    dummies: &dummies,
-                    flag_tags: &tags,
-                };
-                let w = SelectionWitness {
-                    openings: &openings,
-                    seqs: &seqs,
-                    flag_keys: &flag_keys,
-                    seed: &seed,
-                    cancel: &cancel,
-                };
-                let output = prover.prove(&st, &w).map_err(|e| e.to_string())?;
-                #[cfg(feature = "test-hooks")]
-                let publish =
-                    attack.map(|a| crate::hooks::attack_selection(a, &st, &w, output.clone()));
-                #[cfg(not(feature = "test-hooks"))]
-                let publish = None;
-                Ok::<_, String>(Proved { output, publish })
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-            let _ = cmds
-                .send(ElectionCmd::SelectionDone { generation, result })
-                .await;
-        });
-        self.app.track(task);
-        Ok(())
-    }
-
-    /// When the selection must be ready by: `selection_deadline` after the freeze of X.
-    fn selection_deadline_at(&self) -> i64 {
-        // Without the Tallying stamp there is nothing to count from: already passed (L5).
-        self.tallying_at.map_or(i64::MIN, |t| {
-            t.saturating_add(ms(self.app.config.timeouts.selection_deadline))
-        })
-    }
-
-    /// The selection prover's output (M5, Astra M): a stale or late one is dropped; an error, or
-    /// an output the hub's own `SelectionVerifier` refuses over a statement rebuilt from its
-    /// tables, is retried with backoff until `selection_deadline`. Below `min_selected` the
-    /// election fails; else the selection and its freeze are stored once and pushed.
-    async fn on_selection_done(&mut self, generation: u64, result: Result<Proved, String>) -> Step {
-        if generation != self.selection_gen {
-            return Ok(());
-        }
-        self.selecting = false;
-        if self.state != ElectionState::Tallying || now_ms() >= self.selection_deadline_at() {
-            return Ok(());
-        }
-        let checked = match result {
-            Ok(p) => self
-                .check_selection(p.output)
-                .await?
-                .map(|o| (o, p.publish)),
-            Err(why) => Err(why),
-        };
-        let (output, publish) = match checked {
-            Ok(v) => v,
-            Err(why) => {
-                self.selection_failures = self.selection_failures.saturating_add(1);
-                let backoff = 500i64 << self.selection_failures.min(7);
-                self.selection_retry_at = now_ms().saturating_add(backoff);
-                tracing::error!(election = %self.eid_hex(), %why, retry_in_ms = backoff, "selection failed; retrying");
-                return Ok(());
-            }
-        };
-        if output.n_selected < self.params.revotes.min_selected {
-            tracing::warn!(election = %self.eid_hex(), "below min_selected");
-            return self.fail(FailReason::BelowMinSelected).await;
-        }
-        let output = publish.unwrap_or(output);
-        let (eid, nu) = (self.eid, self.params.nu);
-        let r = self
-            .app
-            .db
-            .write(move |c| store::ensure_freeze(c, &eid, nu, &output))
-            .await;
-        match r {
-            Ok(_) => {
-                tracing::info!(election = %self.eid_hex(), "selection proved, freeze stored");
-                for m in self.params.committee.clone() {
-                    self.push_freeze_request(&m).await?;
-                }
-                Ok(())
-            }
-            Err(e) => self.db_failed("store selection", &e),
-        }
-    }
-
-    /// The hub's own check of a selection before it stores anything: the statement rebuilt from
-    /// its tables (rolls against their roots and disjoint), then `verify_selection` (size, count,
-    /// canonical flags, the injected verifier). `Ok(Err)` is a refused output.
-    async fn check_selection(
-        &mut self,
-        output: SelectionOutput,
-    ) -> Result<Result<SelectionOutput, String>, Stop> {
-        let Some(verifier) = self.app.config.selection_verifier.clone() else {
-            return Ok(Err("this hub has no selection verifier".into()));
-        };
-        let params = self.params.clone();
-        let p = params.clone();
-        let inputs = match self
-            .app
-            .db
-            .read(move |c| store::selection_inputs(c, &p, false))
-            .await
-        {
-            Ok(Some(i)) => i,
-            Ok(None) => return Ok(Err("selection inputs incomplete".into())),
-            Err(e) => {
-                self.db_failed("load selection inputs", &e)?;
-                return Ok(Err(e.to_string()));
-            }
-        };
-        let r = tokio::task::spawn_blocking(move || {
-            let (entries, _, census, dummies, tags, _) = inputs;
-            params
-                .check_rolls(&census, &dummies)
-                .map_err(|e| e.to_string())?;
-            let st = SelectionStatement {
-                params: &params,
-                entries: &entries,
-                census: &census,
-                dummies: &dummies,
-                flag_tags: &tags,
-            };
-            wardens_protocol::selection::verify_selection(verifier.as_ref(), &st, &output)
-                .map_err(|e| e.to_string())?;
-            Ok(output)
-        })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-        Ok(r)
-    }
-
-    /// R4, after the terminal transaction deleted the sealed rows: truncates the WAL (retried
-    /// while a reader holds it), then destroys the election key.
-    async fn destroy_secrets(&self) {
-        // A prover still running drops (and zeroizes) its witness once it sees this.
-        self.selection_cancel
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut truncated = false;
-        for _ in 0..10 {
-            match self.app.db.read(store::checkpoint_truncate).await {
-                Ok(true) => {
-                    truncated = true;
-                    break;
-                }
-                Ok(false) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-                Err(e) => {
-                    tracing::warn!(error = %e, "wal checkpoint failed");
-                    break;
-                }
-            }
-        }
-        if !truncated {
-            tracing::warn!(election = %self.eid_hex(), "wal not truncated after the terminal cleanup");
-        }
-        if let Err(e) = self.app.keys.destroy(&self.eid) {
-            tracing::error!(election = %self.eid_hex(), error = %e, "election key not destroyed");
-        }
     }
 
     // ------------------------------------------------------------ partials
@@ -3279,7 +2080,11 @@ impl Worker {
         let req = match self
             .app
             .db
-            .read(move |c| store::freeze_request(c, &eid))
+            .write(move |c| {
+                // Idempotent: also stores the freeze after a crash right after the set's freeze.
+                store::ensure_freeze(c, &eid)?;
+                store::freeze_request(c, &eid)
+            })
             .await
         {
             Ok(Some(r)) => r,
@@ -3289,8 +2094,17 @@ impl Worker {
         #[cfg(feature = "test-hooks")]
         let req = match self.app.config.freeze_attack {
             Some(attack) => {
+                let log = match self
+                    .app
+                    .db
+                    .read(move |c| store::logged_packages(c, &eid))
+                    .await
+                {
+                    Ok(l) => l,
+                    Err(e) => return self.db_failed("load log", &e),
+                };
                 let index = self.params.index_of(member).unwrap_or(0);
-                crate::hooks::attack_freeze(attack, &self.params, index, req)
+                crate::hooks::attack_freeze(attack, &self.params, index, req, &log)
             }
             None => req,
         };
@@ -3352,6 +2166,7 @@ impl Worker {
             .app
             .db
             .write(move |c| {
+                store::ensure_freeze(c, &eid)?;
                 let tx = c.transaction()?;
                 let Some(freeze) = store::stored_freeze(&tx, &eid)? else {
                     return Ok(Err("no freeze stored"));
@@ -3456,10 +2271,10 @@ impl Worker {
                 "(manifest_head, exclusion_digest) differ from the stored set",
             ));
         }
-        let fd = cert.freeze.digest();
+        let csd = cert.freeze.counted_set_digest;
         let (params, app) = (self.params.clone(), self.app.clone());
         let r = tokio::task::spawn_blocking(move || {
-            let r = p.verify_proven(&params, &app.registry.trusted, &fd, &proof);
+            let r = p.verify_proven(&params, &app.registry.trusted, &csd, &proof);
             (p, proof, r)
         })
         .await;
@@ -3469,18 +2284,18 @@ impl Worker {
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
         let params = self.params.clone();
-        let inputs = match self
+        let entries = match self
             .app
             .db
-            .read(move |c| store::tally_inputs(c, &params, index))
+            .read(move |c| store::counted_entries(c, &params, index))
             .await
         {
-            Ok(inputs) if inputs.0 == cert.freeze => inputs,
+            Ok((digest, entries)) if digest == csd => entries,
             Ok(_) => {
-                tracing::error!(election = %self.eid_hex(), "stored freeze differs from the certificate");
+                tracing::error!(election = %self.eid_hex(), "counted set differs from the certificate");
                 return Ok(werr(
                     ErrorCode::Internal,
-                    "stored freeze differs from the certificate",
+                    "counted set differs from the certificate",
                 ));
             }
             Err(e) => {
@@ -3494,17 +2309,16 @@ impl Worker {
                 .field_sums(&params)
                 .map_err(|e| e.to_string())
                 .and_then(|sums| {
-                    let (freeze, entries, zero_entries, flag_tag) = &inputs;
-                    let st = TallyStatement {
-                        params: &params,
+                    verify_tally_proof(
+                        verifier.as_ref(),
+                        &params,
                         index,
-                        freeze_digest: &freeze.digest(),
-                        entries,
-                        zero_entries,
-                        flag_tag,
-                    };
-                    verify_tally_proof(verifier.as_ref(), &st, &sums, &proof)
-                        .map_err(|e| e.to_string())
+                        &csd,
+                        &entries,
+                        &sums,
+                        &proof,
+                    )
+                    .map_err(|e| e.to_string())
                 });
             (p, proof, r)
         })
@@ -3514,7 +2328,7 @@ impl Worker {
             Ok((p, _, Err(why))) => return self.reject_partial(p, why).await,
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
-        let (now, theta) = (now_ms(), usize::from(self.params.tally_points()));
+        let (now, theta) = (now_ms(), usize::from(self.params.theta));
         let res = self
             .app
             .db
@@ -3578,30 +2392,13 @@ impl Worker {
                 Err(e) => self.db_failed("report count", &e)?,
             }
         }
+        if self.state == ElectionState::Ready {
+            self.readmit_due = true;
+        }
         if matches!(self.state, ElectionState::Closing | ElectionState::Tallying)
             && now >= self.tally_deadline(closing_at)
         {
             return self.fail(FailReason::TallyTimeout).await;
-        }
-        // The deadline holds whether or not a prover is still running; a restart resumes the
-        // selection while time remains.
-        if self.state == ElectionState::Tallying && self.params.verified() {
-            let eid = self.eid;
-            match self
-                .app
-                .db
-                .read(move |c| store::stored_freeze(c, &eid))
-                .await
-            {
-                Ok(Some(_)) => {}
-                Ok(None) if now >= self.selection_deadline_at() => {
-                    self.selection_cancel
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    return self.fail(FailReason::SelectionFailed).await;
-                }
-                Ok(None) => self.start_selection().await?,
-                Err(e) => self.db_failed("load freeze", &e)?,
-            }
         }
         if self.state == ElectionState::Tallying {
             self.maybe_finish(now).await?;
@@ -3611,11 +2408,28 @@ impl Worker {
 
     async fn maybe_finish(&mut self, now: i64) -> Step {
         let eid = self.eid;
+        if self.params.verified() {
+            match self
+                .app
+                .db
+                .read(move |c| {
+                    let cert = store::freeze_certificate(c, &eid)?;
+                    Ok(cert.is_some_and(|c| {
+                        c.freeze.counted_set_digest == counted_set_digest(&eid, &[])
+                    }))
+                })
+                .await
+            {
+                Ok(true) => return self.finish_empty().await,
+                Ok(false) => {}
+                Err(e) => return self.db_failed("load freeze certificate", &e),
+            }
+        }
         let partials = match self.app.db.read(move |c| store::partials(c, &eid)).await {
             Ok(p) => p,
             Err(e) => return self.db_failed("load partials", &e),
         };
-        if partials.len() < usize::from(self.params.tally_points()) {
+        if partials.len() < usize::from(self.params.theta) {
             return Ok(());
         }
         let reached = match self.theta_reached_at {
@@ -3650,7 +2464,6 @@ impl Worker {
                     Ok(()) => {
                         tracing::info!(election = %self.eid_hex(), partials = partials.len(), "Finished");
                         self.state = ElectionState::Finished;
-                        self.destroy_secrets().await;
                         self.push_committee(&HubToWarden::Finished {
                             election_id: self.eid,
                         });
@@ -3660,6 +2473,33 @@ impl Worker {
                 }
             }
             Err(reason) => self.fail(reason).await,
+        }
+    }
+
+    /// A verified election whose certified counted set is empty: a zero tally, no partial and
+    /// no tally proof needed.
+    async fn finish_empty(&mut self) -> Step {
+        let eid = self.eid;
+        let result = ElectionResult {
+            election_id: eid,
+            tally: vec![0; usize::from(self.params.num_fields)],
+            consistency: Consistency::Consistent,
+        };
+        match self
+            .app
+            .db
+            .write(move |c| store::finish(c, &eid, &result))
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(election = %self.eid_hex(), "Finished: empty counted set");
+                self.state = ElectionState::Finished;
+                self.push_committee(&HubToWarden::Finished {
+                    election_id: self.eid,
+                });
+                Ok(())
+            }
+            Err(e) => self.db_failed("finish", &e),
         }
     }
 
@@ -3674,7 +2514,6 @@ impl Worker {
             Ok(state) => {
                 tracing::warn!(election = %self.eid_hex(), ?state, "election failed");
                 self.state = state;
-                self.destroy_secrets().await;
                 if let ElectionState::Failed(reason) = state {
                     self.push_committee(&HubToWarden::ElectionFailed {
                         election_id: self.eid,
@@ -3697,17 +2536,8 @@ impl Worker {
         let eid = self.eid;
         match self.state {
             ElectionState::KeyCeremony => {
-                let r = self
-                    .app
-                    .db
-                    .read(move |c| {
-                        let has_key = store::keys(c, &eid)?.iter().any(|k| k.index == index);
-                        let acked = store::flag_acks(c, &eid)?.iter().any(|a| a.index == index);
-                        Ok((has_key, acked, store::flag_offer(c, &eid, index)?))
-                    })
-                    .await;
-                match r {
-                    Ok((false, _, _)) => {
+                match self.app.db.read(move |c| store::keys(c, &eid)).await {
+                    Ok(keys) if !keys.iter().any(|k| k.index == index) => {
                         self.app.sessions.push(
                             &id,
                             HubToWarden::KeyCeremonyRequest {
@@ -3715,20 +2545,6 @@ impl Worker {
                                 organizer_sig: self.organizer_sig.clone(),
                             },
                         );
-                    }
-                    Ok((true, acked, offer)) if self.params.verified() => {
-                        if let (false, Some((ct, tag))) = (acked, offer) {
-                            self.app.sessions.push(
-                                &id,
-                                HubToWarden::FlagKey {
-                                    election_id: eid,
-                                    index,
-                                    ct,
-                                    tag,
-                                },
-                            );
-                        }
-                        self.push_zero_deals(Some(&id)).await?;
                     }
                     Ok(_) => {}
                     Err(e) => self.db_failed("load keys", &e)?,
@@ -3745,8 +2561,7 @@ impl Worker {
                             batch_no: inf.batch_no,
                             prev_head: inf.prev_head,
                             d_b: inf.d_b,
-                            packages: inf.batch.packages.clone(),
-                            proofs: inf.batch.proofs.clone(),
+                            envelopes: inf.batch.envelopes.clone(),
                         },
                     );
                 }

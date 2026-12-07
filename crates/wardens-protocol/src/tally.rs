@@ -288,13 +288,13 @@ pub fn partial_body(
 }
 
 /// Body of tag `partial-proven` (verified elections): `election_id || i || manifest_head ||
-/// exclusion_digest || freeze_digest || proof_digest || sums[nf]`.
+/// exclusion_digest || counted_set_digest || proof_digest || sums[nf]`.
 pub fn proven_partial_body(
     election_id: &ElectionId,
     index: u8,
     manifest_head: &Digest,
     exclusion_digest: &Digest,
-    freeze_digest: &Digest,
+    counted_set_digest: &Digest,
     proof_digest: &Digest,
     sums: &[Fp],
 ) -> Vec<u8> {
@@ -303,7 +303,7 @@ pub fn proven_partial_body(
         .u8(index)
         .raw(manifest_head)
         .raw(exclusion_digest)
-        .raw(freeze_digest)
+        .raw(counted_set_digest)
         .raw(proof_digest);
     for s in sums {
         w.fp(*s);
@@ -351,7 +351,7 @@ impl PartialResult {
         })
     }
 
-    /// Verified elections: the signature also covers the freeze digest and the tally proof's
+    /// Verified elections: the signature also covers the counted set and the tally proof's
     /// digest, under its own tag, so a plain partial never passes for a proven one.
     #[allow(clippy::too_many_arguments)]
     pub fn create_proven<R: CryptoRng + ?Sized>(
@@ -359,7 +359,7 @@ impl PartialResult {
         index: u8,
         manifest_head: Digest,
         exclusion_digest: Digest,
-        freeze_digest: Digest,
+        counted_set_digest: Digest,
         proof: &[u8],
         sums: &[Fp],
         sk: &WardenSigningKey,
@@ -370,7 +370,7 @@ impl PartialResult {
             index,
             &manifest_head,
             &exclusion_digest,
-            &freeze_digest,
+            &counted_set_digest,
             &proof_digest(proof),
             sums,
         ));
@@ -390,7 +390,7 @@ impl PartialResult {
         &self,
         params: &ElectionParams,
         trusted: &TrustedWardens,
-        freeze_digest: &Digest,
+        counted_set_digest: &Digest,
         proof: &[u8],
     ) -> Result<(), TallyError> {
         if self.election_id != params.election_id {
@@ -402,7 +402,7 @@ impl PartialResult {
             self.index,
             &self.manifest_head,
             &self.exclusion_digest,
-            freeze_digest,
+            counted_set_digest,
             &proof_digest(proof),
             &sums,
         );
@@ -447,7 +447,7 @@ impl PartialResult {
     }
 }
 
-/// One committed package in log order; in a verified election `voter_id` holds its handle.
+/// One committed package in log order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoggedPackage {
     pub batch_no: u32,
@@ -477,13 +477,7 @@ pub fn select_counted(log: &[LoggedPackage], excluded: &BTreeSet<Digest>) -> Vec
     counted
 }
 
-/// Digests of every logged package: a Ready may list any (hidden revotes: wardens cannot tell
-/// which entries are superseded, so they complain about every one they cannot open).
-pub fn listable_digests(log: &[LoggedPackage]) -> BTreeSet<Digest> {
-    log.iter().map(|p| p.digest).collect()
-}
-
-/// Digests of every voter's final package.
+/// Digests of every voter's final package (the packages a Ready may list).
 pub fn final_digests(log: &[LoggedPackage]) -> BTreeSet<Digest> {
     select_counted(log, &BTreeSet::new())
         .into_iter()
@@ -512,9 +506,8 @@ pub struct TallyOutcome {
     pub consistency: Consistency,
 }
 
-/// D7.6: interpolate at 0 from the `theta` lowest indices (`tally_points`: 2 theta - 1 in a
-/// verified election), then evaluate that polynomial at every other index and compare.
-/// `points` are `(index, sums[nf])`, any order, indices distinct.
+/// D7.6: interpolate at 0 from the theta lowest indices, then evaluate that polynomial at every
+/// other index and compare. `points` are `(index, sums[nf])`, any order, indices distinct.
 pub fn compute_tally(
     theta: u8,
     num_fields: u8,
@@ -582,7 +575,7 @@ pub fn tally_partials(
         .iter()
         .map(|p| Ok((p.index, p.field_sums(params)?)))
         .collect::<Result<Vec<_>, TallyError>>()?;
-    compute_tally(params.tally_points(), params.num_fields, &points)
+    compute_tally(params.theta, params.num_fields, &points)
 }
 
 /// `ElectionResult {election_id, tally[nf], consistency}` (D7.6).
