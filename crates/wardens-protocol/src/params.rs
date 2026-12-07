@@ -126,14 +126,6 @@ impl Census {
     pub fn weight(&self, id: &VoterId) -> Option<u64> {
         self.0.get(id).copied()
     }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 /// The locally configured trusted warden set (D2 "Trust anchor"). Never loaded from the hub.

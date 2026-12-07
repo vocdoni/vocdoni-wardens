@@ -33,12 +33,8 @@ impl AdmittedBatch {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.envelopes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.envelopes.is_empty()
     }
 
     /// Keeps the envelopes for which `keep(digest)` holds, in order.
@@ -98,19 +94,9 @@ impl AdmittedBatch {
 /// D6.2 per-envelope checks ([`check_envelope`], shared with the wardens and the SDK), then
 /// in-batch duplicate pkgDigest -> DuplicatePackage and duplicate (voter_id, nonce) ->
 /// ReusedNonce. CPU-bound: callers run it in `spawn_blocking`. Every envelope is checked; each
-/// failing one is reported once, with its first error.
-pub fn admit(
-    params: &ElectionParams,
-    census: &Census,
-    validator: &dyn BallotValidator,
-    envelopes: &[BallotEnvelope],
-) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
-    admit_owned(params, census, validator, envelopes.to_vec())
-}
-
-/// Same as [`admit`], moving each envelope into the result instead of copying it. The pure
-/// per-envelope checks run on up to [`MAX_ADMIT_THREADS`] threads under a global cap; duplicate
-/// detection stays sequential so the outcome is independent of the thread count.
+/// failing one is reported once, with its first error. The per-envelope checks run on up to
+/// [`MAX_ADMIT_THREADS`] threads under a global cap; duplicate detection stays sequential so
+/// the outcome is independent of the thread count.
 pub fn admit_owned(
     params: &ElectionParams,
     census: &Census,

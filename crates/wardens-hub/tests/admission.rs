@@ -3,10 +3,22 @@
 mod common;
 
 use common::*;
-use wardens_hub::admission::{admit, admit_owned};
+use wardens_hub::admission::{AdmittedBatch, admit_owned};
+use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::Census;
-use wardens_protocol::validator::NoProofValidator;
+use wardens_protocol::params::ElectionParams;
+use wardens_protocol::validator::{BallotValidator, NoProofValidator};
 use wardens_protocol::wire::AdmissionError;
+
+/// [`admit_owned`] on a copy, so one batch can be checked several ways.
+fn admit(
+    params: &ElectionParams,
+    census: &Census,
+    validator: &dyn BallotValidator,
+    envelopes: &[BallotEnvelope],
+) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
+    admit_owned(params, census, validator, envelopes.to_vec())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mixed_batch_keeps_order_and_duplicates() {
