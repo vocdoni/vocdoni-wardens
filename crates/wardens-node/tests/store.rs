@@ -695,10 +695,7 @@ fn the_census_is_stored_with_the_election_and_survives_a_version_5_migration() {
     }
     let mut conn = open(&path).unwrap();
     assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
-    assert!(
-        census(&conn, &eid).unwrap().is_empty(),
-        "stored before: none"
-    );
+    assert!(!has_census(&conn, &eid).unwrap(), "stored before: none");
     let params = wardens_protocol::params::ElectionParams {
         version: wardens_protocol::params::PARAMS_VERSION,
         election_id: [7; 32],
@@ -724,7 +721,11 @@ fn the_census_is_stored_with_the_election_and_survives_a_version_5_migration() {
         },
     ];
     insert_election(&mut conn, &params, b"sig", 1, b"key", &entries, 0).unwrap();
-    assert_eq!(census(&conn, &[7; 32]).unwrap(), entries);
+    assert!(has_census(&conn, &[7; 32]).unwrap());
+    assert_eq!(census_weight(&conn, &[7; 32], &[1; 32]).unwrap(), Some(1));
+    assert_eq!(census_weight(&conn, &[7; 32], &[2; 32]).unwrap(), Some(3));
+    assert_eq!(census_weight(&conn, &[7; 32], &[3; 32]).unwrap(), None);
+    assert_eq!(census_weight(&conn, &[6; 32], &[1; 32]).unwrap(), None);
     assert!(
         conn.execute(
             "INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, 0)",

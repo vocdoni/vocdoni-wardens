@@ -158,3 +158,44 @@ async fn an_election_without_a_stored_census_is_refused() {
     assert_eq!(code, ErrorCode::InvalidState);
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
 }
+
+/// Accepts a proof iff it is the weight it is checked for, as LE bytes.
+struct WeightProof;
+
+impl wardens_protocol::validator::BallotValidator for WeightProof {
+    fn check(
+        &self,
+        _: &wardens_protocol::params::ElectionParams,
+        _: &wardens_protocol::package::Package,
+        weight: u64,
+        proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        (proof == Some(&weight.to_le_bytes()[..]))
+            .then_some(())
+            .ok_or(wardens_protocol::validator::ValidityError::Invalid(
+                "weight".into(),
+            ))
+    }
+}
+
+/// The weight a warden checks a proof with is the one it stored at the ceremony.
+#[tokio::test]
+async fn a_warden_checks_each_proof_with_the_stored_census_weight() {
+    let e = weighted_election(&[0, 1, 2], 3, 86, &[(1, 3)]);
+    let mut h = Harness::new("elig_weight", e);
+    h.node = open_node(&h.dir, &h.hub, trusted_all())
+        .with_validator(Some(std::sync::Arc::new(WeightProof)));
+    h.ready().await;
+    let proven = |env: &BallotEnvelope, w: u64| BallotEnvelope {
+        validity_proof: Some(w.to_le_bytes().to_vec()),
+        ..env.clone()
+    };
+    let (light, heavy) = (signed(&mut h, 0, 1), signed(&mut h, 1, 1));
+    let offer = h.offer_envelopes(0, h.head, vec![proven(&light, 1), proven(&heavy, 1)]);
+    let (code, detail) = refusal(h.node.handle_push(offer).await);
+    assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
+    assert!(detail.contains("package 1"), "{detail}");
+    let offer = h.offer_envelopes(0, h.head, vec![proven(&light, 1), proven(&heavy, 3)]);
+    let r = h.node.handle_push(offer).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+}

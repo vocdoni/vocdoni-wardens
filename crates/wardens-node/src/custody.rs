@@ -214,7 +214,7 @@ impl<A: HubApi> Node<A> {
         let core = self.core.clone();
         let params = row.params.clone();
         let rows = blocking(move || {
-            let census = core.census(&eid)?;
+            let census = core.batch_census(&eid, &envelopes)?;
             check_batch(&params, &census, core.validator.as_deref(), &envelopes).map_err(|e| {
                 core.metrics.batch_refused();
                 refused(ErrorCode::BatchRejected, &e.to_string())

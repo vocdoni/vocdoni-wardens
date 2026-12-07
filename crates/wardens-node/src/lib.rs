@@ -39,14 +39,14 @@ use tokio::sync::watch;
 use wardens_crypto::{KemDecapsKey, KemSeed, WardenSigningKey};
 use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
 use wardens_protocol::complaint::{ComplaintProver, ComplaintVerifier, complaint_inputs};
-use wardens_protocol::package::{open_share, parse_package};
-use wardens_protocol::params::{Census, ElectionParams, TrustedWardens, warden_id};
+use wardens_protocol::package::{BallotEnvelope, open_share, parse_package};
+use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWardens, warden_id};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode, hex32};
-use wardens_protocol::{Digest, ElectionId, WardenId};
+use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
 pub use config::{NodeTimeouts, WardenConfig};
 pub use error::NodeError;
@@ -71,8 +71,6 @@ pub(crate) struct Core {
     pub(crate) trusted: TrustedWardens,
     /// Checks the ballot proofs of verified elections; without one such batches get no ack.
     pub(crate) validator: Option<Arc<dyn BallotValidator>>,
-    /// Censuses stored at the key ceremony, loaded on first use.
-    censuses: Mutex<HashMap<ElectionId, Arc<Census>>>,
     /// Proves the partial sums of verified elections; without one such elections get nothing.
     pub(crate) tally_prover: Option<Arc<dyn TallyProver>>,
     /// Proves this warden's complaints and checks everyone's, in verified elections.
@@ -167,21 +165,39 @@ impl Core {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The census stored for `eid` at its key ceremony; an election without one is refused.
-    pub(crate) fn census(&self, eid: &ElectionId) -> Result<Arc<Census>, NodeError> {
-        if let Some(c) = locked(&self.censuses).get(eid) {
-            return Ok(c.clone());
-        }
-        let entries = self.with_db(|c| store::census(c, eid))?;
-        if entries.is_empty() {
-            return Err(NodeError::refused(
+    /// The stored census entries of the voters `envelopes` name, read by index so no whole
+    /// census is held; an election without a stored census is refused.
+    pub(crate) fn batch_census(
+        &self,
+        eid: &ElectionId,
+        envelopes: &[BallotEnvelope],
+    ) -> Result<Census, NodeError> {
+        let ids: HashSet<VoterId> = envelopes
+            .iter()
+            .map(|e| custody::voter_id_of(&e.package))
+            .collect();
+        let entries = self.with_db(|c| {
+            if !store::has_census(c, eid)? {
+                return Ok(None);
+            }
+            let mut out = Vec::with_capacity(ids.len());
+            for id in &ids {
+                if let Some(weight) = store::census_weight(c, eid, id)? {
+                    out.push(CensusEntry {
+                        voter_id: *id,
+                        weight,
+                    });
+                }
+            }
+            Ok(Some(out))
+        })?;
+        let entries = entries.ok_or_else(|| {
+            NodeError::refused(
                 ErrorCode::InvalidState,
                 "no census stored for this election",
-            ));
-        }
-        let census = Arc::new(Census::new(entries));
-        locked(&self.censuses).insert(*eid, census.clone());
-        Ok(census)
+            )
+        })?;
+        Ok(Census::new(entries))
     }
 
     pub(crate) fn is_dead(&self) -> bool {
@@ -469,7 +485,6 @@ impl<A: HubApi> Node<A> {
                 secrets,
                 trusted,
                 validator: None,
-                censuses: Mutex::default(),
                 tally_prover: None,
                 complaint_prover: None,
                 complaint_verifier: None,

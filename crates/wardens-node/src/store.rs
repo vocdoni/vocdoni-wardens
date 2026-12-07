@@ -179,12 +179,9 @@ pub enum StoreError {
     Duplicate { position: u32, what: &'static str },
 }
 
-/// Schema version kept in `PRAGMA user_version`. Version 0 is the unversioned layout with
-/// `bytes` and `status` in one `packages` row; [`open`] migrates it in place. Version 2 adds
-/// `freeze_ack`, which `NODE_SCHEMA` creates if missing; version 3 the `nonce` column; version 4
-/// the `complaints` queue, also created by `NODE_SCHEMA`; version 5 its `proof_digest` and
-/// `uploaded` columns and the `quarantine` table; version 6 the `census` table (`NODE_SCHEMA`).
-/// An election stored before version 6 has no census: its batches are refused.
+/// Schema version kept in `PRAGMA user_version`. [`open`] migrates any earlier version in place;
+/// tables added since version 1 are created by `NODE_SCHEMA`. An election stored before
+/// version 6 has no census, so its batches are refused.
 pub const NODE_SCHEMA_VERSION: i64 = 6;
 
 /// `packages` columns of the version 0 layout, in table order.
@@ -699,22 +696,25 @@ pub fn insert_election(
     Ok(())
 }
 
-/// The stored census of an election, empty if none was stored.
-pub fn census(conn: &Connection, eid: &ElectionId) -> Result<Vec<CensusEntry>, StoreError> {
-    let mut stmt = conn
-        .prepare("SELECT voter_id, weight FROM census WHERE election_id = ?1 ORDER BY voter_id")?;
-    let rows = stmt.query_map(params![eid.as_slice()], |r| {
-        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        let (id, weight) = r?;
-        out.push(CensusEntry {
-            voter_id: id.try_into().map_err(|_| StoreError::Corrupt("voter_id"))?,
-            weight: u64::try_from(weight).map_err(|_| StoreError::Corrupt("weight"))?,
-        });
-    }
-    Ok(out)
+/// True once a census is stored for the election.
+pub fn has_census(conn: &Connection, eid: &ElectionId) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM census WHERE election_id = ?1 LIMIT 1")?
+        .exists(params![eid.as_slice()])?)
+}
+
+/// The stored census weight of `voter`, `None` outside the census.
+pub fn census_weight(
+    conn: &Connection,
+    eid: &ElectionId,
+    voter: &VoterId,
+) -> Result<Option<u64>, StoreError> {
+    let w: Option<i64> = conn
+        .prepare_cached("SELECT weight FROM census WHERE election_id = ?1 AND voter_id = ?2")?
+        .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))
+        .optional()?;
+    w.map(|w| u64::try_from(w).map_err(|_| StoreError::Corrupt("weight")))
+        .transpose()
 }
 
 pub fn has_election(conn: &Connection, eid: &ElectionId) -> Result<bool, StoreError> {

@@ -120,6 +120,30 @@ fn election_flags(
     seed: u64,
     flags: u8,
 ) -> Election {
+    election_weighted(members, theta, q, nf, n_voters, seed, flags, &[])
+}
+
+/// [`verified_election`] where voter `v` weighs `w` for each `(v, w)` of `weights`.
+pub fn weighted_election(
+    members: &[usize],
+    n_voters: usize,
+    seed: u64,
+    weights: &[(usize, u64)],
+) -> Election {
+    election_weighted(members, 2, 2, 1, n_voters, seed, FLAG_VERIFIED, weights)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn election_weighted(
+    members: &[usize],
+    theta: u8,
+    q: u8,
+    nf: u8,
+    n_voters: usize,
+    seed: u64,
+    flags: u8,
+    weights: &[(usize, u64)],
+) -> Election {
     let mut r = rng(seed);
     let organizer = UserSigningKey::generate(&mut r);
     let voters: Vec<UserSigningKey> = (0..n_voters)
@@ -127,7 +151,11 @@ fn election_flags(
         .collect();
     let mut census: Vec<CensusEntry> = voters
         .iter()
-        .map(|v| CensusEntry::unit(voter_id(v.public_key().as_bytes())))
+        .enumerate()
+        .map(|(i, v)| CensusEntry {
+            voter_id: voter_id(v.public_key().as_bytes()),
+            weight: weights.iter().find(|(j, _)| *j == i).map_or(1, |(_, w)| *w),
+        })
         .collect();
     census.sort_unstable();
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
