@@ -2393,6 +2393,7 @@ dependencies = [
 [[package]]
 name = "wardens-crypto"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=f30f59fe6c671e4a04afcf05e51baa26e9e27219#f30f59fe6c671e4a04afcf05e51baa26e9e27219"
 dependencies = [
  "blake3",
  "ml-dsa",
@@ -2409,6 +2410,7 @@ dependencies = [
 [[package]]
 name = "wardens-hub"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=f30f59fe6c671e4a04afcf05e51baa26e9e27219#f30f59fe6c671e4a04afcf05e51baa26e9e27219"
 dependencies = [
  "anyhow",
  "axum",
@@ -2429,6 +2431,7 @@ dependencies = [
 [[package]]
 name = "wardens-node"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=f30f59fe6c671e4a04afcf05e51baa26e9e27219#f30f59fe6c671e4a04afcf05e51baa26e9e27219"
 dependencies = [
  "anyhow",
  "clap",
@@ -2449,6 +2452,7 @@ dependencies = [
 [[package]]
 name = "wardens-protocol"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=f30f59fe6c671e4a04afcf05e51baa26e9e27219#f30f59fe6c671e4a04afcf05e51baa26e9e27219"
 dependencies = [
  "postcard",
  "rand_core 0.10.1",
@@ -2462,6 +2466,7 @@ dependencies = [
 [[package]]
 name = "wardens-sdk"
 version = "0.1.0"
+source = "git+https://github.com/vocdoni/vocdoni-wardens?rev=f30f59fe6c671e4a04afcf05e51baa26e9e27219#f30f59fe6c671e4a04afcf05e51baa26e9e27219"
 dependencies = [
  "futures-util",
  "reqwest",

@@ -364,7 +364,7 @@ Five runs in `crates/e2e/tests/verified.rs` use the real ballot, complaint and t
 
 The vocdoni-wardens crates come in as git dependencies of
 [vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens) pinned by `rev` in the root
-`Cargo.toml`, branch `feat/public-revotes`: package version 3, where one SHAKE256 stream per
+`Cargo.toml` (`main`): package version 3, where one SHAKE256 stream per
 warden gives its masks and `h_i`; params version 2, whose census carries the weights; protocol
 version 3, where batches carry the voters' keys and signatures and every warden checks
 eligibility; verified mode, the freeze certificate, the tally and complaint proof hooks, the Ready
