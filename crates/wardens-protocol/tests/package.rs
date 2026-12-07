@@ -359,7 +359,7 @@ impl wardens_protocol::validator::BallotValidator for FirstEByte {
 
 #[test]
 fn verified_batch_check_fails_closed() {
-    use wardens_protocol::admission::check_batch;
+    use wardens_protocol::admission::{BatchCheckError, check_batch};
     use wardens_protocol::params::{Census, FLAG_VERIFIED};
     let mut f = fixture(3, 2, 2, 1, 2, 77);
     let mut params = f.params.clone();
@@ -386,9 +386,26 @@ fn verified_batch_check_fails_closed() {
     let mut wrong = envs.clone();
     wrong[1].validity_proof.as_mut().unwrap()[0] ^= 1;
     assert!(check(&wrong, Some(v)).is_err());
+    // An altered `e`, re-signed by its voter, keeps the original proof: the proof fails.
     let mut altered = envs.clone();
     altered[0].package[HEADER_LEN] ^= 1;
-    assert!(check(&altered, Some(v)).is_err());
+    let resigned = BallotEnvelope::sign(altered[0].package.clone(), &f.voters[0], &mut f.rng)
+        .unwrap()
+        .voter_sig;
+    let unsigned = altered.clone();
+    altered[0].voter_sig = resigned;
+    assert!(matches!(
+        check(&altered, Some(v)),
+        Err(BatchCheckError::Proof { position: 0, .. })
+    ));
+    // Altered and not re-signed: the signature fails first.
+    assert_eq!(
+        check(&unsigned, Some(v)),
+        Err(BatchCheckError::Refused {
+            position: 0,
+            error: wardens_protocol::wire::AdmissionError::BadVoterSignature
+        })
+    );
     let twice = vec![envs[0].clone(), envs[0].clone()];
     assert!(check(&twice, Some(v)).is_err());
 }
