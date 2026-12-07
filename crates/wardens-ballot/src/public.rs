@@ -2,7 +2,8 @@
 //!
 //! One field element each: params_digest as 8 words; eid, voter_id, nonce as 32 bytes each;
 //! ctx as 8 words; the package digest as 8 words; `e_{i,l}` warden-major (`Package.e` order);
-//! `h_i` as 8 words per warden. A word is the little-endian u32 of 4 consecutive bytes.
+//! `h_i` as 8 words per warden; the voter's census weight. A word is the little-endian u32 of 4
+//! consecutive bytes.
 use wardens_crypto::{CT_LEN, ballot_ctx};
 use wardens_protocol::encoding::Writer;
 use wardens_protocol::package::{HEADER_LEN, PACKAGE_VERSION, Package, pkg_digest};
@@ -36,6 +37,8 @@ pub enum LayoutError {
     HCount,
     #[error("package has the wrong number of ciphertexts")]
     CtCount,
+    #[error("weight outside [1, max_weight]")]
+    Weight,
 }
 
 /// Offset of the `h_1` words.
@@ -43,9 +46,14 @@ pub fn pv_h(nu: usize, lanes: usize) -> usize {
     PV_E.saturating_add(nu.saturating_mul(lanes))
 }
 
-/// `120 + ν·L + 8ν`.
-pub fn num_public_values(nu: usize, lanes: usize) -> usize {
+/// Offset of the census weight, `120 + ν·L + 8ν` (`TMSS-W`).
+pub fn pv_weight(nu: usize, lanes: usize) -> usize {
     pv_h(nu, lanes).saturating_add(nu.saturating_mul(8))
+}
+
+/// `121 + ν·L + 8ν`.
+pub fn num_public_values(nu: usize, lanes: usize) -> usize {
+    pv_weight(nu, lanes).saturating_add(1)
 }
 
 /// The 8 little-endian u32 words of 32 bytes.
@@ -80,9 +88,14 @@ pub fn package_bytes(pkg: &Package) -> Vec<u8> {
     w.finish()
 }
 
-/// Builds the public values from the parsed package and the verifier's own policy, never from
-/// a proof; ctx is computed here, never taken from a caller.
-pub fn public_values(p: &StarkElectionParams, pkg: &Package) -> Result<Vec<u64>, LayoutError> {
+/// Builds the public values from the parsed package, the voter's census weight and the
+/// verifier's own policy, never from a proof; ctx is computed here, never taken from a caller.
+/// The weight's range is checked here because no constraint checks it.
+pub fn public_values(
+    p: &StarkElectionParams,
+    pkg: &Package,
+    weight: u64,
+) -> Result<Vec<u64>, LayoutError> {
     let nu = usize::from(p.wardens.nu);
     let lanes = usize::from(p.packing().lanes);
     if pkg.election_id != p.wardens.election_id {
@@ -96,6 +109,9 @@ pub fn public_values(p: &StarkElectionParams, pkg: &Package) -> Result<Vec<u64>,
     }
     if pkg.cts.len() != nu {
         return Err(LayoutError::CtCount);
+    }
+    if weight == 0 || weight > p.max_weight {
+        return Err(LayoutError::Weight);
     }
     let mut pv = Vec::with_capacity(num_public_values(nu, lanes));
     pv.extend(words_le(&p.digest()));
@@ -112,6 +128,7 @@ pub fn public_values(p: &StarkElectionParams, pkg: &Package) -> Result<Vec<u64>,
     for h in &pkg.h {
         pv.extend(words_le(h));
     }
+    pv.push(weight);
     Ok(pv)
 }
 
@@ -124,7 +141,8 @@ mod tests {
         assert_eq!(PV_CTX + 8, PV_PKG_DIGEST);
         assert_eq!(PV_PKG_DIGEST + 8, PV_E);
         assert_eq!(pv_h(5, 2), 130);
-        assert_eq!(num_public_values(5, 2), 170);
+        assert_eq!(pv_weight(5, 2), 170);
+        assert_eq!(num_public_values(5, 2), 171);
     }
 
     #[test]

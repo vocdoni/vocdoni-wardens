@@ -4,11 +4,6 @@
 
 pub mod ballot;
 pub mod keccak;
-pub mod poly;
-#[cfg(test)]
-pub mod pubdata;
-pub mod sib;
-pub mod sponge;
 pub mod tmss;
 
 use p3_air::{Air, BaseAir};
@@ -24,27 +19,9 @@ pub enum Table {
     Ballot(ballot::BallotAir),
     Tmss(tmss::TmssAir),
     Keccak(keccak::KeccakTable),
-    Sponge(sponge::SpongeAir),
-    Sib(sib::SibAir),
-    Poly(poly::PolyAir),
-    /// Test stand-in for the `c_coef` sender, playing the verifier.
-    #[cfg(test)]
-    PubC(pubdata::PubCAir),
-    /// Test stand-in for the `w1` receiver, playing the verifier.
-    #[cfg(test)]
-    PubW1(pubdata::PubW1Air),
     /// Test stand-in for the `ballot_out` receiver, playing the verifier (F11).
     #[cfg(test)]
     BallotSink(ballot::BallotSink),
-    /// Test stand-in for the `cred` receiver (T_sponge), playing the verifier.
-    #[cfg(test)]
-    CredSink(tmss::CredSink),
-    /// Test stand-in for the `cred` and `w1` senders of T_sponge, playing the verifier.
-    #[cfg(test)]
-    SpongeFeed(sponge::Feed),
-    /// Test stand-in for T_sib's neighbours (sign lane, bytes, `c` receiver), playing the verifier.
-    #[cfg(test)]
-    SibFeed(sib::Feed),
 }
 
 impl Table {
@@ -54,13 +31,8 @@ impl Table {
             Self::Ballot(a) => a.layout().width,
             Self::Tmss(a) => a.layout().width,
             Self::Keccak(_) => keccak::KECCAK_WIDTH,
-            Self::Sponge(_) => sponge::SPONGE_WIDTH,
-            Self::Sib(_) => sib::SIB_WIDTH,
-            Self::Poly(_) => poly::POLY_WIDTH,
             #[cfg(test)]
-            Self::PubC(_) | Self::PubW1(_) => 0,
-            #[cfg(test)]
-            Self::BallotSink(_) | Self::CredSink(_) | Self::SpongeFeed(_) | Self::SibFeed(_) => 0,
+            Self::BallotSink(_) => 0,
         }
     }
 
@@ -70,21 +42,8 @@ impl Table {
             Self::Ballot(_) => ballot::BALLOT_PRE_WIDTH,
             Self::Tmss(a) => a.pre_layout().width,
             Self::Keccak(_) => keccak::KECCAK_PRE_WIDTH,
-            Self::Sponge(_) => sponge::SPONGE_PRE_WIDTH,
-            Self::Sib(_) => sib::SIB_PRE_WIDTH,
-            Self::Poly(_) => poly::POLY_PRE_WIDTH,
-            #[cfg(test)]
-            Self::PubC(_) => pubdata::PUBC_PRE_WIDTH,
-            #[cfg(test)]
-            Self::PubW1(_) => pubdata::PUBW1_PRE_WIDTH,
             #[cfg(test)]
             Self::BallotSink(s) => s.preprocessed_width(),
-            #[cfg(test)]
-            Self::CredSink(_) => tmss::CredSink::PRE_WIDTH,
-            #[cfg(test)]
-            Self::SpongeFeed(_) => sponge::Feed::PRE_WIDTH,
-            #[cfg(test)]
-            Self::SibFeed(_) => sib::Feed::PRE_WIDTH,
         }
     }
 
@@ -94,21 +53,8 @@ impl Table {
             Self::Ballot(_) => ballot::BALLOT_HEIGHT,
             Self::Tmss(_) => tmss::TMSS_HEIGHT,
             Self::Keccak(t) => t.height(),
-            Self::Sponge(_) => sponge::SPONGE_HEIGHT,
-            Self::Sib(_) => sib::SIB_HEIGHT,
-            Self::Poly(_) => poly::POLY_HEIGHT,
-            #[cfg(test)]
-            Self::PubC(_) => pubdata::PUBC_HEIGHT,
-            #[cfg(test)]
-            Self::PubW1(_) => pubdata::PUBW1_HEIGHT,
             #[cfg(test)]
             Self::BallotSink(_) => ballot::BALLOT_HEIGHT,
-            #[cfg(test)]
-            Self::CredSink(_) => tmss::TMSS_HEIGHT,
-            #[cfg(test)]
-            Self::SpongeFeed(_) => sponge::Feed::HEIGHT,
-            #[cfg(test)]
-            Self::SibFeed(_) => sib::Feed::HEIGHT,
         }
     }
 
@@ -117,21 +63,8 @@ impl Table {
             Self::Ballot(_) => Some(ballot::ballot_preprocessed()),
             Self::Tmss(a) => Some(a.preprocessed()),
             Self::Keccak(t) => Some(t.preprocessed()),
-            Self::Sponge(t) => Some(t.preprocessed()),
-            Self::Sib(t) => Some(t.preprocessed()),
-            Self::Poly(_) => Some(poly::poly_preprocessed()),
-            #[cfg(test)]
-            Self::PubC(t) => Some(t.preprocessed()),
-            #[cfg(test)]
-            Self::PubW1(t) => Some(t.preprocessed()),
             #[cfg(test)]
             Self::BallotSink(s) => Some(s.preprocessed()),
-            #[cfg(test)]
-            Self::CredSink(s) => Some(s.preprocessed()),
-            #[cfg(test)]
-            Self::SpongeFeed(s) => Some(s.preprocessed()),
-            #[cfg(test)]
-            Self::SibFeed(s) => Some(s.preprocessed()),
         }
     }
 }
@@ -141,13 +74,11 @@ impl<F: Field> BaseAir<F> for Table {
         self.inner_width() + RING_MAIN
     }
 
-    /// F1: the own columns for tables with transition constraints (Tmss, Sponge, Sib, Poly),
+    /// F1: the own columns for T_tmss, the one table with transition constraints of its own,
     /// `KeccakAir`'s list for Keccak, `[]` otherwise.
     fn main_next_row_columns(&self) -> Vec<usize> {
         match self {
-            Self::Tmss(_) | Self::Sponge(_) | Self::Sib(_) | Self::Poly(_) => {
-                (0..self.inner_width()).collect()
-            }
+            Self::Tmss(_) => (0..self.inner_width()).collect(),
             Self::Keccak(_) => keccak::KeccakTable::main_next_row_columns(),
             _ => vec![],
         }
@@ -194,21 +125,8 @@ where
             Self::Ballot(a) => a.eval(builder),
             Self::Tmss(a) => a.eval(builder),
             Self::Keccak(t) => t.eval(builder),
-            Self::Sponge(t) => t.eval(builder),
-            Self::Sib(t) => t.eval(builder),
-            Self::Poly(a) => a.eval(builder),
-            #[cfg(test)]
-            Self::PubC(t) => t.eval(builder),
-            #[cfg(test)]
-            Self::PubW1(t) => t.eval(builder),
             #[cfg(test)]
             Self::BallotSink(s) => s.eval(builder),
-            #[cfg(test)]
-            Self::CredSink(s) => s.eval(builder),
-            #[cfg(test)]
-            Self::SpongeFeed(s) => s.eval(builder),
-            #[cfg(test)]
-            Self::SibFeed(s) => s.eval(builder),
         }
         blind::eval_ring(builder, self.inner_width(), self.inner_preprocessed_width());
     }

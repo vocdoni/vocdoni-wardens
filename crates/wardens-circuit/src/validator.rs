@@ -62,11 +62,13 @@ fn invalid(why: &str) -> ValidityError {
 }
 
 impl BallotValidator for StarkValidator {
-    /// Never panics and never logs proof or package bytes.
+    /// Never panics and never logs proof or package bytes. `weight` is the voter's census
+    /// weight; one outside `[1, max_weight]` is refused before any proof is read.
     fn check(
         &self,
         params: &ElectionParams,
         package: &Package,
+        weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
         let c = self
@@ -81,8 +83,11 @@ impl BallotValidator for StarkValidator {
         if params.num_fields != packing.lanes || params.max_value != lane_max {
             return Err(invalid("election params do not match the policy packing"));
         }
+        if weight == 0 || weight > policy.max_weight {
+            return Err(invalid("census weight outside [1, max_weight]"));
+        }
         let proof = proof.ok_or_else(|| invalid("missing validity proof"))?;
-        match catch_unwind(AssertUnwindSafe(|| c.verify(package, proof))) {
+        match catch_unwind(AssertUnwindSafe(|| c.verify(package, weight, proof))) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(ValidityError::Invalid(e.to_string())),
             Err(_) => Err(invalid("verifier panicked")),

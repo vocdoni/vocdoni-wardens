@@ -1,20 +1,12 @@
 //! The statement of one election: its table set in ring order (= instance order) and heights,
-//! derived from the policy alone (plan §Levels). The verifier rebuilds it; nothing here comes
-//! from a proof.
+//! derived from the policy alone. The verifier rebuilds it; nothing here comes from a proof.
 
-use std::sync::Arc;
-
-use ballot::cspvk::CspVk;
-use ballot::mldsa_ref::MldsaError;
-use ballot::params::{Level, PolicyError, StarkElectionParams};
+use ballot::params::{PolicyError, StarkElectionParams};
 
 use crate::stark::StarkError;
 use crate::tables::Table;
 use crate::tables::ballot::BallotAir;
-use crate::tables::keccak::KeccakTable;
-use crate::tables::poly::PolyAir;
-use crate::tables::sib::SibAir;
-use crate::tables::sponge::{SPONGE_PERMS, SpongeAir, SpongeError};
+use crate::tables::keccak::{KeccakError, KeccakTable};
 use crate::tables::tmss::{TmssAir, TmssError};
 
 #[derive(Debug, thiserror::Error)]
@@ -24,43 +16,32 @@ pub enum CircuitError {
     #[error("table shape: {0}")]
     Table(#[from] TmssError),
     #[error("table shape: {0}")]
-    Sponge(#[from] SpongeError),
+    Keccak(#[from] KeccakError),
     #[error(transparent)]
     Stark(#[from] StarkError),
     #[error("another policy is registered for this election")]
     Conflict,
-    #[error("csp key: {0}")]
-    Mldsa(#[from] MldsaError),
 }
 
 /// Tables in instance order and their heights.
 #[derive(Clone, Debug)]
 pub struct Statement {
-    pub level: Level,
     pub tables: Vec<Table>,
     pub heights: Vec<usize>,
 }
 
 impl Statement {
-    /// Nothing of the credential is public: T_sib derives `c` from the sponge's squeeze.
-    pub fn new(p: &StarkElectionParams, vk: &Arc<CspVk>) -> Result<Statement, CircuitError> {
+    pub fn new(p: &StarkElectionParams) -> Result<Statement, CircuitError> {
         p.validate()?;
         let tmss = TmssAir::new(p.wardens.nu, p.wardens.theta, p.packing().lanes)?;
-        let keccak = KeccakTable::new(SPONGE_PERMS + tmss.perms())?;
+        let keccak = KeccakTable::new(tmss.perms())?;
         let tables = vec![
             Table::Ballot(BallotAir::new(p)?),
             Table::Tmss(tmss),
             Table::Keccak(keccak),
-            Table::Sponge(SpongeAir::new(&vk.tr, &p.wardens.election_id)),
-            Table::Sib(SibAir),
-            Table::Poly(PolyAir::new(vk.clone())),
         ];
         let heights = tables.iter().map(Table::height).collect();
-        Ok(Statement {
-            level: p.level,
-            tables,
-            heights,
-        })
+        Ok(Statement { tables, heights })
     }
 }
 
@@ -71,10 +52,10 @@ mod tests {
 
     use super::*;
 
-    /// One permutation per warden: T_keccak holds `10 + ν`, 512 rows up to ν = 11 and 1024 from
-    /// ν = 12.
+    /// One permutation per warden: T_keccak holds `ν`, 128 rows up to ν = 5, 256 up to ν = 10
+    /// and 512 from ν = 11.
     #[test]
-    fn keccak_height_steps_between_nu_11_and_12() {
+    fn keccak_height_steps_with_nu() {
         let mode = BallotMode {
             num_fields: 4,
             min_value: 0,
@@ -87,25 +68,21 @@ mod tests {
             weighted: true,
         };
         for (nu, height) in [
-            (1u8, 512),
-            (5, 512),
-            (6, 512),
+            (1u8, 128),
+            (5, 128),
+            (6, 256),
+            (10, 256),
             (11, 512),
-            (12, 1024),
-            (16, 1024),
+            (16, 512),
         ] {
             let f = fixture(nu, nu.div_ceil(2), mode, 1 << 20, 4, 1);
-            let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
-            let st = Statement::new(&f.policy, &vk).unwrap();
+            let st = Statement::new(&f.policy).unwrap();
+            assert_eq!(st.tables.len(), 3);
             let keccak = (st.tables.iter().zip(&st.heights)).find_map(|(t, &h)| match t {
                 Table::Keccak(k) => Some((k.perms(), h)),
                 _ => None,
             });
-            assert_eq!(
-                keccak,
-                Some((SPONGE_PERMS + usize::from(nu), height)),
-                "nu {nu}"
-            );
+            assert_eq!(keccak, Some((usize::from(nu), height)), "nu {nu}");
         }
     }
 }

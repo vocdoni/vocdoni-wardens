@@ -1,10 +1,9 @@
-//! T_tmss (STATEMENT.md §R-SHA, §R-MASK, §R-COM, §R-CRED): row `i − 1` holds warden `i`'s stream
+//! T_tmss (STATEMENT.md §R-SHA, §R-MASK, §R-COM, §R-W): row `i − 1` holds warden `i`'s stream
 //! permutation, received from T_keccak under a verifier-fixed tag; its output gives `h_i` and the
-//! masks. Row 0 takes the lanes and weight from T_ballot and sends voter_id and the weight to
-//! T_sponge (`cred`).
+//! masks. Row 0 takes the lanes and weight from T_ballot and ties the weight to the public one.
 
 use ballot::keccak_ref::RATE_SHAKE256;
-use ballot::public::{PV_CTX, PV_E, PV_VOTER_ID, num_public_values, pv_h};
+use ballot::public::{PV_CTX, PV_E, num_public_values, pv_h, pv_weight};
 use ballot::shake_ref::{MAX_SHAKE_LANES, RATE_LANES, ShakePerm, shake_schedule};
 use p3_air::{AirBuilder, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing};
@@ -16,10 +15,9 @@ use wardens_protocol::params::MAX_NU;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::blind::RING_MAIN;
-use crate::bus::{BALLOT_OUT_BUS, CRED_BUS, KECCAK_BUS, TAG_BALLOT, TAG_CRED, TAG_KECCAK};
+use crate::bus::{BALLOT_OUT_BUS, KECCAK_BUS, TAG_BALLOT, TAG_KECCAK};
 use crate::config::{MIN_TABLE_HEIGHT, Val};
 use crate::groups;
-use crate::tables::sponge::SPONGE_PERMS;
 
 pub const TMSS_CARRY: &str = "TMSS-CARRY";
 pub const TMSS_BALLOT: &str = "TMSS-BALLOT";
@@ -27,7 +25,7 @@ pub const KEC_RECV: &str = "KEC-RECV";
 pub const TMSS_BLK: &str = "TMSS-BLK";
 pub const MASK_E: &str = "MASK-E";
 pub const COM_H: &str = "COM-H";
-pub const TMSS_CRED: &str = "TMSS-CRED";
+pub const TMSS_W: &str = "TMSS-W";
 
 pub const TMSS_HEIGHT: usize = MIN_TABLE_HEIGHT;
 /// Mask fields of one squeeze block; more need a squeeze row (not built).
@@ -50,9 +48,9 @@ const _: () = assert!(MAX_LANES as usize == MAX_SHAKE_LANES);
 // The last mask limb is a rate limb, so every field is squeeze output of block 0.
 const _: () = assert!(MASK_LIMB + 8 * MAX_SHAKE_LANES <= IN_LIMBS);
 
-/// Keccak permutation index of warden `i`'s stream (§Keccak permutation map).
+/// Keccak permutation index of warden `i`'s stream (§KECCAK).
 pub const fn tmss_perm(warden: u8) -> usize {
-    SPONGE_PERMS + (warden as usize).saturating_sub(1)
+    (warden as usize).saturating_sub(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -166,12 +164,12 @@ impl TmssAir {
         self.lanes
     }
 
-    /// Keccak permutations T_tmss receives: `ν`, from index `SPONGE_PERMS` on.
+    /// Keccak permutations T_tmss receives: `ν`, from index 0 on.
     pub fn perms(&self) -> usize {
         usize::from(self.nu)
     }
 
-    /// `120 + ν·L + 8ν`.
+    /// `121 + ν·L + 8ν`.
     pub fn num_public_values(&self) -> usize {
         num_public_values(usize::from(self.nu), usize::from(self.lanes))
     }
@@ -340,18 +338,11 @@ impl TmssAir {
                 g.assert_eq(limbs(&local, l.out + 2 * w, 2), public);
             }
         }
-        // Row 0 only: the public voter_id words and the weight T_ballot range-checked.
-        if groups::on(TMSS_CRED) {
-            let send = || Count::bounded(pre[p.ballot_row].into(), 1);
-            for w in 0..8 {
-                let word: AB::Expr = (0..4)
-                    .map(|t| pv[PV_VOTER_ID + 4 * w + t].into() * k(1 << (8 * t)))
-                    .sum();
-                let tag = k(u64::from(TAG_CRED) + w as u64);
-                b.push_interaction(CRED_BUS, [tag, word], send());
-            }
-            let tag = k(u64::from(TAG_CRED) + 8);
-            b.push_interaction(CRED_BUS, [tag, weight], send());
+        // Row 0: the weight T_ballot packed with is the census weight the verifier supplies,
+        // which it range-checks natively (no constraint bounds the weight).
+        if groups::on(TMSS_W) {
+            let public: AB::Expr = pv[pv_weight(nu, lanes)].into();
+            b.when(pre[p.ballot_row]).assert_eq(weight, public);
         }
     }
 }
@@ -459,40 +450,8 @@ pub(crate) fn fill(air: &TmssAir, sched: &[ShakePerm], w: &TmssWitness) -> RowMa
     trace
 }
 
-/// Test-only `cred` receiver: preprocessed `sel` (row 0) and the 9 words T_sponge absorbs, i.e.
-/// the test plays T_sponge. Gated by `TMSS-CRED` too, so the kill switch removes both ends.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub struct CredSink {
-    pub words: [u32; 9],
-}
-
-#[cfg(test)]
-impl CredSink {
-    pub const PRE_WIDTH: usize = 10;
-
-    pub fn preprocessed<F: Field>(&self) -> RowMajorMatrix<F> {
-        let mut values = F::zero_vec(TMSS_HEIGHT * Self::PRE_WIDTH);
-        values[0] = F::ONE;
-        for (cell, &w) in values[1..Self::PRE_WIDTH].iter_mut().zip(&self.words) {
-            *cell = F::from_u32(w);
-        }
-        RowMajorMatrix::new(values, Self::PRE_WIDTH)
-    }
-
-    pub fn eval<AB: InteractionBuilder>(&self, b: &mut AB) {
-        let pre: Vec<AB::Var> = b.preprocessed().current_slice().to_vec();
-        if groups::on(TMSS_CRED) {
-            for w in 0..9u32 {
-                let fields = [AB::Expr::from_u32(TAG_CRED + w), pre[1 + w as usize].into()];
-                b.push_interaction(CRED_BUS, fields, -Count::bounded(pre[0].into(), 1));
-            }
-        }
-    }
-}
-
-/// Batch harness of the T_tmss tests: Ballot + Tmss + Keccak (exporting only the T_tmss
-/// permutations) + CredSink, with a real package from the `ballot::testing` fixture.
+/// Batch harness of the T_tmss tests: Ballot + Tmss + Keccak, the statement's three tables, with
+/// a real package from the `ballot::testing` fixture.
 #[cfg(test)]
 pub(crate) mod testkit {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -513,7 +472,6 @@ pub(crate) mod testkit {
     use crate::stark::{StarkError, prove, setup, verify};
     use crate::tables::ballot::{BallotAir, ballot_trace};
     use crate::tables::keccak::{KeccakTable, fill_keccak};
-    use crate::tables::sponge::cred_words;
     use crate::tables::{Table, fill_ring};
 
     pub(crate) struct Case {
@@ -529,8 +487,6 @@ pub(crate) mod testkit {
         pub tmss: RowMajorMatrix<Val>,
         pub keccak: RowMajorMatrix<Val>,
         pub pv: Vec<u64>,
-        /// What T_sponge absorbs from `cred`.
-        pub cred: [u32; 9],
     }
 
     /// `(n, weighted, max_weight)` giving `lanes` lanes at census 4 (B = 6, 26, 36, 36).
@@ -568,8 +524,7 @@ pub(crate) mod testkit {
         let wit = TmssWitness::from_package(&witness, WEIGHT);
         let air = TmssAir::new(nu, theta, lanes).unwrap();
         let sched = tmss_schedule(&air, &pkg, &wit).unwrap();
-        let perms = SPONGE_PERMS + air.perms();
-        let kec = KeccakTable::exporting(perms, SPONGE_PERMS..perms).unwrap();
+        let kec = KeccakTable::new(air.perms()).unwrap();
         let ballot = BallotAir::new(&f.policy).unwrap();
         let mut c = Case {
             ballot_trace: ballot_trace(&ballot, votes, WEIGHT).unwrap(),
@@ -581,8 +536,7 @@ pub(crate) mod testkit {
             shares: vec![],
             wit,
             sched,
-            pv: public_values(&f.policy, &pkg).unwrap(),
-            cred: cred_words(&pkg.voter_id, WEIGHT),
+            pv: public_values(&f.policy, &pkg, WEIGHT).unwrap(),
             pkg,
         };
         c.shares = c.shares_of(&c.wit.coeffs.clone());
@@ -600,14 +554,12 @@ pub(crate) mod testkit {
         }
 
         pub fn row_of(&self, warden: u8) -> usize {
-            tmss_perm(warden) - SPONGE_PERMS
+            tmss_perm(warden)
         }
 
-        /// T_keccak's inputs: zero states for the ML-DSA slots (not exported), then T_tmss's.
+        /// T_keccak's inputs: T_tmss's rows in order.
         pub fn keccak_inputs(&self) -> Vec<[u64; 25]> {
-            let mut inputs = vec![[0u64; 25]; SPONGE_PERMS];
-            inputs.extend(self.sched.iter().map(|s| s.input));
-            inputs
+            self.sched.iter().map(|s| s.input).collect()
         }
 
         /// The schedule of other inputs (same shape), for splicing rows into `sched`.
@@ -714,13 +666,11 @@ pub(crate) mod testkit {
                 Table::Ballot(self.ballot.clone()),
                 Table::Tmss(self.air.clone()),
                 Table::Keccak(self.kec.clone()),
-                Table::CredSink(CredSink { words: self.cred }),
             ];
             let traces = vec![
                 self.ballot_trace.clone(),
                 self.tmss.clone(),
                 self.keccak.clone(),
-                RowMajorMatrix::new(Val::zero_vec(TMSS_HEIGHT * RING_MAIN), RING_MAIN),
             ];
             let mut pvs = vec![vec![]; airs.len()];
             pvs[1] = self.pv.iter().map(|&x| Val::from_u64(x)).collect();
@@ -814,7 +764,6 @@ mod tests {
     use crate::tables::Table;
     use crate::tables::ballot::BUS_BALLOT;
     use crate::tables::keccak::{KEC_SEND, fill_keccak};
-    use crate::tables::sponge::cred_words;
 
     // --- honest statements and shape ---
 
@@ -850,8 +799,8 @@ mod tests {
                 .map(|c| c.degree_multiple())
                 .max();
             assert_eq!(max, Some(3), "nu {nu} theta {theta} lanes {lanes}");
-            // 50 Keccak lanes, ballot_out, 9 cred words and the ring pair.
-            assert_eq!(sym.global_interactions().len(), 62);
+            // 50 Keccak lanes, ballot_out and the ring pair.
+            assert_eq!(sym.global_interactions().len(), 53);
         }
     }
 
@@ -929,7 +878,7 @@ mod tests {
                     assert_eq!(cell(r, p.ipow + k), want);
                 }
                 let tag = cell(r, p.tag0);
-                assert_eq!(tag, u64::from(TAG_KECCAK) + 64 * (10 + r as u64));
+                assert_eq!(tag, u64::from(TAG_KECCAK) + 64 * r as u64);
                 assert_eq!(tag, u64::from(TAG_KECCAK) + 64 * tmss_perm(i) as u64);
                 assert!(tags.insert(tag));
             }
@@ -1220,10 +1169,17 @@ mod tests {
         assert_bus_caught(&[KEC_RECV, KEC_SEND], &c);
     }
 
-    /// Warden 3's stream proved in an ML-DSA sponge slot, which the harness does not export.
+    /// Warden 3's stream proved in a padding slot of T_keccak, which exports nothing, and an
+    /// all-zero permutation in its own slot.
     #[test]
-    fn neg_kec_recv_stream_from_sponge_slot() {
-        let c = keccak_slots_swapped(SPONGE_PERMS - 1, tmss_perm(3));
+    fn neg_kec_recv_stream_from_padding_slot() {
+        let mut c = honest_case(3, 2, 2);
+        let mut inputs = c.keccak_inputs();
+        let pad = c.kec.height() / 24 - 1;
+        assert!(pad > tmss_perm(3));
+        inputs.resize(pad + 1, [0; 25]);
+        inputs.swap(tmss_perm(3), pad);
+        c.keccak = fill_keccak(&inputs, c.kec.height());
         assert_bus_caught(&[KEC_RECV, KEC_SEND], &c);
     }
 
@@ -1350,32 +1306,26 @@ mod tests {
         assert_caught_by(MASK_E, &c);
     }
 
-    // --- R-CRED ---
+    // --- R-W ---
 
-    /// T_sponge absorbs the voter_id of another credential; T_tmss sends the package's.
-    #[test]
-    fn neg_tmss_cred_voter_id_of_another_credential() {
-        let mut c = honest_case(3, 2, 1);
-        let mut vid = c.pkg.voter_id;
-        vid[9] ^= 1;
-        c.cred = cred_words(&vid, WEIGHT);
-        assert_bus_caught(&[TMSS_CRED], &c);
-    }
-
-    /// T_sponge absorbs another weight than the one T_ballot range-checks and sends.
-    fn cred_weight_differs() -> Case {
-        let mut c = honest_case(3, 2, 1);
-        c.cred = cred_words(&c.pkg.voter_id, WEIGHT + 1);
+    /// The verifier's census weight is not the weight T_ballot packed with and sent.
+    fn public_weight_differs(weight: u64) -> Case {
+        let mut c = honest_case(3, 2, 2);
+        c.pv[pv_weight(3, 2)] = weight;
         c
     }
 
     #[test]
-    fn neg_tmss_cred_weight_differs() {
-        assert_rejected(&cred_weight_differs(), "Lookup");
+    fn neg_tmss_w_public_weight_differs() {
+        for w in [WEIGHT - 1, WEIGHT + 1] {
+            assert_rejected(&public_weight_differs(w), "OodEvaluationMismatch");
+        }
     }
 
     #[test]
-    fn kill_tmss_cred_weight_differs_verifies() {
-        with_disabled(&[TMSS_CRED], || run(&cred_weight_differs())).unwrap();
+    fn kill_tmss_w_public_weight_differs_verifies() {
+        for w in [WEIGHT - 1, WEIGHT + 1] {
+            with_disabled(&[TMSS_W], || run(&public_weight_differs(w))).unwrap();
+        }
     }
 }

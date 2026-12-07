@@ -32,7 +32,7 @@ fn quotient_chunks_fit_the_fri_rate() {
         let (_, pkg, w) = f.ballot(1, &votes, 7, &mut StdRng::seed_from_u64(5));
         let c = ElectionCircuit::new(f.policy.clone()).unwrap();
         let cfg = ProverConfig::from_os().unwrap();
-        let bytes = c.prove(&cfg, &pkg, &w, &f.credential(1, 7)).unwrap();
+        let bytes = c.prove(&cfg, &pkg, &w, 7).unwrap();
         let proof = decode_proof(&bytes).unwrap();
         for (i, inst) in proof.opened_values.instances.iter().enumerate() {
             let chunks = inst.base_opened_values.quotient_chunks.len();

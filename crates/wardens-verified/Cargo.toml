@@ -33,6 +33,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 ballot = { workspace = true, features = ["testing"] }
-csp.workspace = true
 wardens-sdk.workspace = true
 rand.workspace = true

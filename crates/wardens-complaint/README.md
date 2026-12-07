@@ -68,9 +68,9 @@ T_hash needs no bit columns: its limbs are 16-bit because T_keccak decomposes th
 forces equality. T_hash follows T_tmss and the tally PoC: one row per permutation, the 50 lane tuples
 received from T_keccak under the tag `0x1000 + 64·p + 2ℓ + io`, and one rule per input limb and row kind.
 
-T_cpoly follows T_poly (circuit STATEMENT.md §R-MLDSA): each ring identity `P ≡ 0 mod (X^256 + 1)` over
-the integers is checked at the 256 roots `w_k = ψ^(2k+1)` of `X^256 + 1` in Goldilocks by Horner
-accumulators `D` (first row 0, `D' = w_k·D + E`, last row `w_k·D + E + C(w_k) = 0`). The public polynomials
+T_cpoly: each ring identity `P ≡ 0 mod (X^256 + 1)` over the integers is checked at the 256 roots
+`w_k = ψ^(2k+1)` of `X^256 + 1` in Goldilocks by Horner accumulators `D` (first row 0,
+`D' = w_k·D + E`, last row `w_k·D + E + C(w_k) = 0`). The public polynomials
 are AIR constants evaluated at the roots: `A_ij(w_k)`, `t_i(w_k)`, `u'_j(w_k)`, `v'(w_k)`. Four identities
 (key ×3, decryption, `u` ×3, `v`) give 2048 accumulators.
 

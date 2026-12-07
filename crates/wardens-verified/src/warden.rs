@@ -178,8 +178,7 @@ pub fn describe_policy(file: &Path) -> anyhow::Result<String> {
     Ok(format!(
         "election       {}\npolicy digest  {}\nsigned by      organizer key blake3 {} (valid)\n\
          verified       {}\nnu / theta / q {} / {} / {}\ncensus size    {}\n\
-         start / end    {} / {}\nlanes          {}\ncsp key blake3 {}\nmode           {:?}\n\
-         max weight     {}\n",
+         start / end    {} / {}\nlanes          {}\nmode           {:?}\nmax weight     {}\n",
         hex::encode(w.election_id),
         hex::encode(p.digest()),
         blake3::hash(&w.organizer_pk).to_hex(),
@@ -191,7 +190,6 @@ pub fn describe_policy(file: &Path) -> anyhow::Result<String> {
         w.start,
         w.end,
         w.num_fields,
-        blake3::hash(p.csp_pk.as_bytes()).to_hex(),
         p.mode,
         p.max_weight,
     ))

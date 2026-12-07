@@ -10,7 +10,6 @@ publish.workspace = true
 ballot.workspace = true
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
-csp.workspace = true
 zeroize.workspace = true
 p3-air.workspace = true
 p3-batch-stark.workspace = true

@@ -1,5 +1,6 @@
 //! Writes the inputs of one ballot proof: `fixture [dir] [nu] [theta] [n]`, defaults
-//! `target/wasm-fixture 5 3 8`. Files: policy.bin, package.bin, witness.bin, credential.bin.
+//! `target/wasm-fixture 5 3 8`. Files: policy.bin, package.bin, witness.bin and weight.txt (the
+//! census weight in decimal).
 
 use std::path::PathBuf;
 
@@ -42,13 +43,12 @@ fn main() {
     write("policy.bin", &f.policy.encode());
     write("package.bin", &package);
     write("witness.bin", &encode_witness(&witness));
-    write("credential.bin", &f.credential(VOTER, WEIGHT).to_bytes());
+    write("weight.txt", WEIGHT.to_string().as_bytes());
     let _ = std::fs::remove_file(dir.join("proof.bin"));
     let p = &f.policy;
     println!(
-        "fixture {}: level L{} nu={nu} theta={theta} n={n} L={}",
+        "fixture {}: nu={nu} theta={theta} n={n} L={} weight={WEIGHT}",
         dir.display(),
-        p.level.as_u8(),
         p.packing().lanes
     );
 }

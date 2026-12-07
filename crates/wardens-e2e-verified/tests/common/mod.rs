@@ -1,5 +1,5 @@
 //! Shared e2e harness: a real hub with a `StarkValidator` and ν warden nodes in this process,
-//! and the election setup in the order of spec F5 (eid, CSP issuance, census, policy).
+//! and the election setup in the order of spec F5 (eid, weighted census, policy).
 // Each test binary uses its own subset of the harness.
 #![allow(dead_code)]
 
@@ -11,16 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ballot::mode::BallotMode;
 use ballot::packing::wardens_shape;
-use ballot::params::{Level, StarkElectionParams};
+use ballot::params::StarkElectionParams;
 use circuit::circuit::ElectionCircuit;
 use circuit::config::ProverConfig;
 use circuit::validator::StarkValidator;
 use circuit::voter::build_ballot;
 use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
-use csp::{
-    Allowlist, CapturingSender, Credential, CspSigningKey, EmailOtp, Issuer, MemoryStore,
-    OtpConfig, SystemClock,
-};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tally_poc::wardens::{WardensTallyProver, WardensTallyVerifier};
@@ -32,7 +28,7 @@ use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::ComplaintProver;
 use wardens_protocol::package::{BallotEnvelope, build_package_with_witness, parse_package};
 use wardens_protocol::params::{
-    ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
+    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
     compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
@@ -41,7 +37,7 @@ use wardens_protocol::wire::{
     AdmissionError, BatchCommittedResponse, CloseElection, CreateElection, ErrorCode,
     ResultResponse, SubmitBatch,
 };
-use wardens_protocol::{ElectionId, WardenId};
+use wardens_protocol::{ElectionId, VoterId, WardenId};
 use wardens_sdk::{HubClient, RetryPolicy, SdkError, Sequencer, VerifiedOutcome, verify_election};
 
 const POLL: Duration = Duration::from_millis(100);
@@ -135,10 +131,10 @@ pub struct Cluster {
     pub committee: Vec<WardenId>,
 }
 
-/// One voter: signing key and CSP credential (allowlist identifier `email(i)`).
+/// One voter: signing key and census weight.
 pub struct Voter {
     pub sk: UserSigningKey,
-    pub cred: Credential,
+    pub weight: u64,
 }
 
 pub struct Election {
@@ -146,19 +142,20 @@ pub struct Election {
     pub keys: VerifiedKeySet,
     pub circuit: Arc<ElectionCircuit>,
     pub voters: Vec<Voter>,
-    /// The election's CSP, kept to issue credentials after the census is fixed.
-    pub csp: Issuer<MemoryStore>,
     organizer: UserSigningKey,
-}
-
-/// Allowlist identifier of voter `i`.
-pub fn email(i: usize) -> String {
-    format!("voter-{i}@example.org")
 }
 
 impl Election {
     pub fn id(&self) -> ElectionId {
         self.policy.wardens.election_id
+    }
+
+    /// The census weight of voter `id`, as a warden or auditor looks it up.
+    pub fn weight_of(&self, id: &VoterId) -> u64 {
+        (self.voters.iter())
+            .find(|v| voter_id(v.sk.public_key().as_bytes()) == *id)
+            .map(|v| v.weight)
+            .expect("census voter")
     }
 }
 
@@ -307,17 +304,15 @@ impl Cluster {
         .await;
     }
 
-    /// Creates an election in the F5 order (eid, CSP credentials with voter `i` at `weights[i]`,
-    /// sorted census, params and policy, validator registration, `CreateElection`) and waits for
-    /// the verified key set and the `Ready` state. Odd voters prove their address by email code,
-    /// even ones are issued from the allowlist directly.
+    /// Creates an election in the F5 order (eid, census with voter `i` at `weights[i]`, sorted
+    /// by voter id, params and policy, the policy's census check, validator registration,
+    /// `CreateElection`) and waits for the verified key set and the `Ready` state.
     pub async fn create_election(
         &self,
         rng: &mut StdRng,
         theta: u8,
         mode: BallotMode,
         max_weight: u64,
-        level: Level,
         weights: &[u64],
     ) -> Election {
         let organizer = UserSigningKey::generate(rng);
@@ -326,44 +321,18 @@ impl Cluster {
         rng.fill_bytes(&mut organizer_nonce);
         let eid = compute_election_id(&organizer_pk, &organizer_nonce);
 
-        let mut csp_seed = [0u8; 32];
-        rng.fill_bytes(&mut csp_seed);
-        let csp = Issuer::new(CspSigningKey::from_seed(&csp_seed), MemoryStore::new());
-        let csv: String = (weights.iter().enumerate())
-            .map(|(i, w)| format!("{},{w}\n", email(i)))
-            .collect();
-        let allow = Arc::new(Allowlist::from_csv(eid, &csv).expect("allowlist"));
-        let outbox = CapturingSender::new();
-        let otp = {
-            let allow = allow.clone();
-            let eligible = move |addr: &str| allow.weight_of(addr);
-            EmailOtp::new(
-                eid,
-                eligible,
-                outbox.clone(),
-                OtpConfig::default(),
-                SystemClock,
-            )
-        };
-        let voters: Vec<Voter> = (0..weights.len())
-            .map(|i| {
-                let sk = UserSigningKey::generate(rng);
-                let vid = voter_id(sk.public_key().as_bytes());
-                let cred = if i % 2 == 1 {
-                    otp.send_code(&email(i)).expect("send code");
-                    let (to, code) = outbox.sent().pop().expect("code sent");
-                    assert_eq!(to, email(i));
-                    csp.issue(&otp, &eid, &(email(i), code), &vid)
-                } else {
-                    csp.issue(&*allow, &eid, &email(i), &vid)
-                }
-                .expect("credential");
-                assert_eq!(cred.weight, weights[i]);
-                Voter { sk, cred }
+        let voters: Vec<Voter> = (weights.iter())
+            .map(|&weight| Voter {
+                sk: UserSigningKey::generate(rng),
+                weight,
             })
             .collect();
-
-        let mut census: Vec<_> = voters.iter().map(|v| v.cred.voter_id).collect();
+        let mut census: Vec<CensusEntry> = (voters.iter())
+            .map(|v| CensusEntry {
+                voter_id: voter_id(v.sk.public_key().as_bytes()),
+                weight: v.weight,
+            })
+            .collect();
         census.sort_unstable();
         let census_size = u32::try_from(census.len()).expect("census size");
         let (num_fields, max_value) =
@@ -386,9 +355,10 @@ impl Cluster {
             census_size,
             committee: self.committee.clone(),
         };
-        let policy =
-            StarkElectionParams::new(params.clone(), csp.public_key(), mode, max_weight, level)
-                .expect("policy");
+        let policy = StarkElectionParams::new(params.clone(), mode, max_weight).expect("policy");
+        policy
+            .check_census(&census)
+            .expect("census within the policy");
         self.validator.register(policy.clone()).expect("register");
         for v in &self.warden_validators {
             v.register(policy.clone()).expect("register at a warden");
@@ -420,7 +390,6 @@ impl Cluster {
             keys,
             circuit,
             voters,
-            csp,
             organizer,
         }
     }
@@ -521,7 +490,7 @@ pub fn build_ballots(
         let v = &e.voters[*i];
         let mut rng = StdRng::seed_from_u64(seed);
         let t = Instant::now();
-        let env = build_ballot(&e.circuit, &e.keys, &v.sk, votes, &v.cred, &mut rng)
+        let env = build_ballot(&e.circuit, &e.keys, &v.sk, votes, v.weight, &mut rng)
             .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
         (env, t.elapsed())
     })
@@ -542,16 +511,16 @@ pub fn build_edited_ballots(
     on_cores(&jobs, |&((i, votes, edit), seed)| {
         let (v, p) = (&e.voters[*i], &e.policy);
         let mut rng = StdRng::seed_from_u64(seed);
-        let lanes = (p.packing().pack(&p.mode, votes, v.cred.weight)).expect("pack");
+        let lanes = (p.packing().pack(&p.mode, votes, v.weight)).expect("pack");
         let vid = voter_id(v.sk.public_key().as_bytes());
         let (mut bytes, witness) =
             build_package_with_witness(&e.keys, &vid, &lanes, &mut rng).expect("package");
         edit(&mut bytes, &mut rng);
         let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
         let cfg = ProverConfig::from_os().expect("prover config");
-        let proof = (e.circuit.prove(&cfg, &pkg, &witness, &v.cred)).expect("ballot proof");
+        let proof = (e.circuit.prove(&cfg, &pkg, &witness, v.weight)).expect("ballot proof");
         e.circuit
-            .verify(&pkg, &proof)
+            .verify(&pkg, v.weight, &proof)
             .expect("valid for the edited package");
         let mut env = BallotEnvelope::sign(bytes, &v.sk, &mut rng).expect("sign");
         env.validity_proof = Some(proof);
@@ -559,14 +528,14 @@ pub fn build_edited_ballots(
     })
 }
 
-/// Per-field tally of the last ballot of each voter, each value times the credential weight
-/// when the mode is weighted.
+/// Per-field tally of the last ballot of each voter, each value times the census weight when
+/// the mode is weighted.
 pub fn expected_tally(e: &Election, ballots: &[(usize, Vec<u64>)]) -> Vec<u64> {
     let last: HashMap<usize, &Vec<u64>> = ballots.iter().map(|(i, v)| (*i, v)).collect();
     let mut tally = vec![0u64; usize::from(e.policy.mode.num_fields)];
     for (i, votes) in last {
         let w = if e.policy.mode.weighted {
-            e.voters[i].cred.weight
+            e.voters[i].weight
         } else {
             1
         };

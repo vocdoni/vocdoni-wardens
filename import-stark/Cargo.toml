@@ -19,7 +19,6 @@ wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b
 wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
 wardens-node = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
 wardens-sdk = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
-csp = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "2b644373fcccbb812cbc7de3875f335af44a42f9" }
 p3-air = "=0.8.0"
 p3-batch-stark = "=0.8.0"
 p3-blake3 = "=0.8.0"
@@ -44,12 +43,9 @@ thiserror = "2"
 blake3 = "1.8"
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 zeroize = { version = "1.8", features = ["derive"] }
-rand_core = "0.10"
 tokio = { version = "1.54", features = ["full"] }
 hex = "0.4"
-serde_json = "1"
 shake = "0.1"
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 
@@ -57,6 +53,13 @@ js-sys = "0.3"
 # (the owner rule is no Poseidon anywhere, checked by the no_poseidon_in_lockfile test).
 [patch.crates-io]
 p3-goldilocks = { path = "vendor/p3-goldilocks" }
+
+[patch."https://github.com/vocdoni/vocdoni-wardens"]
+wardens-protocol = { path = "../vocdoni-wardens/crates/wardens-protocol" }
+wardens-crypto = { path = "../vocdoni-wardens/crates/wardens-crypto" }
+wardens-hub = { path = "../vocdoni-wardens/crates/wardens-hub" }
+wardens-node = { path = "../vocdoni-wardens/crates/wardens-node" }
+wardens-sdk = { path = "../vocdoni-wardens/crates/wardens-sdk" }
 
 [profile.release]
 opt-level = 3

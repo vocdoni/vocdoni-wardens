@@ -8,14 +8,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ballot::mode::BallotMode;
 use ballot::packing::wardens_shape;
-use ballot::params::{Level, StarkElectionParams};
+use ballot::params::StarkElectionParams;
 use circuit::circuit::ElectionCircuit;
 use circuit::config::ProverConfig;
 use circuit::validator::StarkValidator;
 use circuit::voter::build_ballot;
 use clap::Parser;
 use complaint::wardens::WardensComplaintVerifier;
-use csp::{Allowlist, Credential, CspSigningKey, Issuer, MemoryStore};
 use node::hub::HubArgs;
 use node::policy::policy_file_name;
 use node::warden::{Cli, Cmd, PolicyArgs, PolicyCmd, describe_policy, sign_policy_file};
@@ -28,7 +27,7 @@ use wardens_protocol::package::{
     BallotEnvelope, PackageLayout, build_package_with_witness, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
-    ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
+    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
     compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
@@ -82,12 +81,12 @@ fn bad_ballot(
     circuit: &ElectionCircuit,
     keys: &wardens_protocol::ceremony::VerifiedKeySet,
     sk: &UserSigningKey,
-    cred: &Credential,
+    weight: u64,
     votes: &[u64],
     rng: &mut StdRng,
 ) -> BallotEnvelope {
     let p = circuit.params();
-    let lanes = p.packing().pack(&p.mode, votes, cred.weight).expect("pack");
+    let lanes = p.packing().pack(&p.mode, votes, weight).expect("pack");
     let vid = voter_id(sk.public_key().as_bytes());
     let (mut bytes, witness) =
         build_package_with_witness(keys, &vid, &lanes, rng).expect("package");
@@ -96,7 +95,7 @@ fn bad_ballot(
     bytes[r].copy_from_slice(ct.as_bytes());
     let pkg = parse_package(&p.wardens, &bytes).expect("parses");
     let cfg = ProverConfig::from_os().expect("prover config");
-    let proof = circuit.prove(&cfg, &pkg, &witness, cred).expect("proof");
+    let proof = circuit.prove(&cfg, &pkg, &witness, weight).expect("proof");
     let mut env = BallotEnvelope::sign(bytes, sk, rng).expect("sign");
     env.validity_proof = Some(proof);
     env
@@ -191,7 +190,7 @@ async fn binaries_run_a_verified_election() {
     )
     .await;
 
-    // Organizer: eid, CSP credentials from an allowlist, census, params and policy.
+    // Organizer: eid, weighted census, params and policy.
     let mut rng = StdRng::seed_from_u64(0x5E_01);
     let mut organizer_seed = [0u8; 32];
     rng.fill_bytes(&mut organizer_seed);
@@ -200,23 +199,15 @@ async fn binaries_run_a_verified_election() {
     let mut organizer_nonce = [0u8; 32];
     rng.fill_bytes(&mut organizer_nonce);
     let eid = compute_election_id(&organizer_pk, &organizer_nonce);
-    let mut csp_seed = [0u8; 32];
-    rng.fill_bytes(&mut csp_seed);
-    let csp = Issuer::new(CspSigningKey::from_seed(&csp_seed), MemoryStore::new());
-    let csv: String = (WEIGHTS.iter().enumerate())
-        .map(|(i, w)| format!("v{i}@example.org,{w}\n"))
+    let voters: Vec<(UserSigningKey, u64)> = (WEIGHTS.iter())
+        .map(|&w| (UserSigningKey::generate(&mut rng), w))
         .collect();
-    let allow = Allowlist::from_csv(eid, &csv).expect("allowlist");
-    let voters: Vec<(UserSigningKey, Credential)> = (0..WEIGHTS.len())
-        .map(|i| {
-            let sk = UserSigningKey::generate(&mut rng);
-            let vid = voter_id(sk.public_key().as_bytes());
-            let cred =
-                (csp.issue(&allow, &eid, &format!("v{i}@example.org"), &vid)).expect("credential");
-            (sk, cred)
+    let mut census: Vec<CensusEntry> = (voters.iter())
+        .map(|(sk, weight)| CensusEntry {
+            voter_id: voter_id(sk.public_key().as_bytes()),
+            weight: *weight,
         })
         .collect();
-    let mut census: Vec<_> = voters.iter().map(|(_, c)| c.voter_id).collect();
     census.sort_unstable();
     let census_size = u32::try_from(census.len()).expect("census size");
     let (num_fields, max_value) = wardens_shape(&mode(), 3, census_size).expect("shape");
@@ -241,8 +232,10 @@ async fn binaries_run_a_verified_election() {
         census_size,
         committee: committee.clone(),
     };
-    let policy = StarkElectionParams::new(params.clone(), csp.public_key(), mode(), 3, Level::L0)
-        .expect("policy");
+    let policy = StarkElectionParams::new(params.clone(), mode(), 3).expect("policy");
+    policy
+        .check_census(&census)
+        .expect("census within the policy");
     let organizer_sig = sign_create(&params, &organizer, &mut os_rng()).expect("sign");
     let create = CreateElection {
         params: params.clone(),
@@ -264,12 +257,14 @@ async fn binaries_run_a_verified_election() {
     let votes = [vec![1, 0, 2, 3], vec![3, 3, 0, 1], vec![3, 3, 3, 3]];
     let mut envelopes: Vec<BallotEnvelope> = (0..2)
         .map(|i| {
-            let (sk, cred) = &voters[i];
-            build_ballot(&circuit, &keys, sk, &votes[i], cred, &mut rng).expect("ballot")
+            let (sk, weight) = &voters[i];
+            build_ballot(&circuit, &keys, sk, &votes[i], *weight, &mut rng).expect("ballot")
         })
         .collect();
-    let (sk, cred) = &voters[2];
-    envelopes.push(bad_ballot(&circuit, &keys, sk, cred, &votes[2], &mut rng));
+    let (sk, weight) = &voters[2];
+    envelopes.push(bad_ballot(
+        &circuit, &keys, sk, *weight, &votes[2], &mut rng,
+    ));
 
     // No policy installed yet: the hub refuses every ballot of the election.
     let req = SubmitBatch {

@@ -1,9 +1,8 @@
-//! Test fixtures for the ballot statement: an offline election with a real key ceremony, a CSP
-//! and voters, like the wardens-protocol tests' `fixture()`. Test code only; it panics freely.
+//! Test fixtures for the ballot statement: an offline election with a real key ceremony and
+//! voters, like the wardens-protocol tests' `fixture()`. Test code only; it panics freely.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use csp::{Allowlist, Credential, CspSigningKey, Issuer, MemoryStore};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
@@ -13,19 +12,20 @@ use wardens_protocol::package::{
     Package, PackageWitness, build_package_with_witness, parse_package,
 };
 use wardens_protocol::params::{
-    ElectionParams, FLAG_ALLOW_THETA_ONE, TrustedWardens, census_root, compute_election_id,
-    voter_id, warden_id,
+    CensusEntry, ElectionParams, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, voter_id, warden_id,
 };
 
 use crate::mode::BallotMode;
 use crate::packing::wardens_shape;
-use crate::params::{Level, StarkElectionParams};
+use crate::params::StarkElectionParams;
 
+/// The circuit tests pass each ballot's weight to the prover and verifier themselves, so the
+/// census is unit weights and is not consulted.
 pub struct Fixture {
     pub policy: StarkElectionParams,
     pub keys: VerifiedKeySet,
     pub voters: Vec<UserSigningKey>,
-    pub csp: Issuer<MemoryStore>,
     pub trusted: TrustedWardens,
     /// `rho_i` of warden i+1, for [`Fixture::decaps_key`].
     pub seeds: Vec<KemSeed>,
@@ -68,9 +68,9 @@ fn build(
     let voters: Vec<UserSigningKey> = (0..n_voters)
         .map(|_| UserSigningKey::generate(&mut rng))
         .collect();
-    let mut census: Vec<VoterId> = voters
+    let mut census: Vec<CensusEntry> = voters
         .iter()
-        .map(|v| voter_id(v.public_key().as_bytes()))
+        .map(|v| CensusEntry::unit(voter_id(v.public_key().as_bytes())))
         .collect();
     census.sort_unstable();
     let census_size = u32::try_from(n_voters).expect("census size");
@@ -85,7 +85,7 @@ fn build(
     let mut organizer_nonce = [0u8; 32];
     rand::Rng::fill_bytes(&mut rng, &mut organizer_nonce);
     let params = ElectionParams {
-        version: 1,
+        version: PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &organizer_nonce),
         organizer_nonce,
         nu,
@@ -116,16 +116,11 @@ fn build(
     }
     .verify(&trusted, None)
     .expect("key set");
-    let mut csp_seed = [0u8; 32];
-    rand::Rng::fill_bytes(&mut rng, &mut csp_seed);
-    let csp = Issuer::new(CspSigningKey::from_seed(&csp_seed), MemoryStore::new());
-    let policy = StarkElectionParams::new(params, csp.public_key(), mode, max_weight, Level::L0)
-        .expect("fixture policy");
+    let policy = StarkElectionParams::new(params, mode, max_weight).expect("fixture policy");
     Fixture {
         policy,
         keys,
         voters,
-        csp,
         trusted,
         seeds,
         organizer,
@@ -140,20 +135,6 @@ impl Fixture {
     /// `dk` of warden `index` (1-based).
     pub fn decaps_key(&self, index: u8) -> KemDecapsKey {
         KemDecapsKey::from_seed(&self.seeds[usize::from(index) - 1])
-    }
-
-    /// `Issuer::issue` through a one-line Allowlist `"voter-<i>-w<weight>,<weight>"`: the
-    /// identity includes the weight, so each (voter, weight) pair is its own binding (F7).
-    pub fn credential(&self, voter: usize, weight: u64) -> Credential {
-        let eid = self.policy.wardens.election_id;
-        let identity = format!("voter-{voter}-w{weight}");
-        let allow = Allowlist::from_csv(eid, &format!("{identity},{weight}\n")).expect("allowlist");
-        let c = self
-            .csp
-            .issue(&allow, &eid, &identity, &self.voter_id(voter))
-            .expect("credential");
-        assert_eq!(c.weight, weight, "credential weight");
-        c
     }
 
     /// Packs `votes` (no ballot-rule check, so negative tests can build bad ballots) and builds
@@ -186,8 +167,8 @@ mod tests {
     use super::*;
     use crate::mode::check_ballot;
     use crate::public::{
-        PV_CTX, PV_E, PV_EID, PV_NONCE, PV_PKG_DIGEST, PV_VOTER_ID, num_public_values,
-        package_bytes, public_values, pv_h, words_le,
+        LayoutError, PV_CTX, PV_E, PV_EID, PV_NONCE, PV_PKG_DIGEST, PV_VOTER_ID, num_public_values,
+        package_bytes, public_values, pv_h, pv_weight, words_le,
     };
     use crate::witness::{decode_witness, encode_witness};
 
@@ -253,24 +234,13 @@ mod tests {
     }
 
     #[test]
-    fn credential_carries_the_requested_weight() {
-        let f = fx();
-        let eid = f.policy.wardens.election_id;
-        let pk = f.policy.csp_pk.clone();
-        for w in [1, 7, 1] {
-            let c = f.credential(0, w);
-            assert_eq!(c.verify(&pk, &eid, &f.voter_id(0)), Ok(w));
-        }
-    }
-
-    #[test]
     fn public_values_layout() {
         let f = fx();
         let mut rng = StdRng::seed_from_u64(10);
         let (bytes, pkg, _) = f.ballot(1, &[1, 2, 3, 4], 2, &mut rng);
-        let pv = public_values(&f.policy, &pkg).unwrap();
+        let pv = public_values(&f.policy, &pkg, 2).unwrap();
         assert_eq!(pv.len(), num_public_values(5, 2));
-        assert_eq!(pv.len(), 8 + 96 + 8 + 8 + 10 + 40);
+        assert_eq!(pv.len(), 8 + 96 + 8 + 8 + 10 + 40 + 1);
         assert_eq!(pv_h(5, 2), 130);
         let ctx = wardens_crypto::ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
         assert_eq!(pv[PV_CTX..PV_CTX + 8], words_le(&ctx));
@@ -284,19 +254,33 @@ mod tests {
         assert_eq!(pv[PV_NONCE], u64::from(pkg.nonce[0]));
         assert_eq!(pv[PV_E + 3], pkg.e[3].value());
         assert_eq!(pv[pv_h(5, 2) + 8 * 4..pv_h(5, 2) + 40], words_le(&pkg.h[4]));
-        use crate::public::LayoutError as E;
+        assert_eq!(pv[pv_weight(5, 2)..], [2]);
+        let max = f.policy.max_weight;
+        assert_eq!(
+            public_values(&f.policy, &pkg, max).unwrap().last(),
+            Some(&max)
+        );
+        use LayoutError as E;
+        // Audit F1: 0, max_weight + 1 and p + 1 are refused natively.
+        for w in [0, max + 1, wardens_crypto::P + 1] {
+            assert_eq!(
+                public_values(&f.policy, &pkg, w),
+                Err(E::Weight),
+                "weight {w}"
+            );
+        }
         let mut other = pkg.clone();
         other.election_id[0] ^= 1;
-        assert_eq!(public_values(&f.policy, &other), Err(E::WrongElection));
+        assert_eq!(public_values(&f.policy, &other, 2), Err(E::WrongElection));
         let mut short = pkg.clone();
         short.e.pop();
-        assert_eq!(public_values(&f.policy, &short), Err(E::ECount));
+        assert_eq!(public_values(&f.policy, &short, 2), Err(E::ECount));
         let mut few = pkg.clone();
         few.h.pop();
-        assert_eq!(public_values(&f.policy, &few), Err(E::HCount));
+        assert_eq!(public_values(&f.policy, &few, 2), Err(E::HCount));
         let mut few = pkg;
         few.cts.pop();
-        assert_eq!(public_values(&f.policy, &few), Err(E::CtCount));
+        assert_eq!(public_values(&f.policy, &few, 2), Err(E::CtCount));
     }
 
     /// `package_bytes` mirrors the wardens wire format: both round trips hold on builder output.

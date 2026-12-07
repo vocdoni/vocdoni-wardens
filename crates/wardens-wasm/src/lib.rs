@@ -1,6 +1,7 @@
-//! Browser ballot prover (audit F13): `prove(policy, package, witness, credential)` returns the
-//! proof bytes `ElectionCircuit::verify` accepts. The package is built natively; building it in
-//! WASM is a follow-up. `scripts/wasm-bench.sh` times it in Node and natively.
+//! Browser ballot prover (audit F13): `prove(policy, package, witness, weight)` returns the proof
+//! bytes `ElectionCircuit::verify` accepts for the voter's census `weight`, which the voter gets
+//! from the organizer or the census list. The package is built natively; building it in WASM is
+//! a follow-up. `scripts/wasm-bench.sh` times it in Node and natively.
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
@@ -10,7 +11,6 @@ use ballot::params::StarkElectionParams;
 use ballot::witness::decode_witness;
 use circuit::circuit::ElectionCircuit;
 use circuit::config::ProverConfig;
-use csp::Credential;
 use wardens_protocol::package::parse_package;
 
 /// Milliseconds per phase of one proof, and the shape it was proved at.
@@ -22,13 +22,13 @@ pub struct Timings {
     pub lanes: u8,
     /// Whether the per-election state came from the cache (a warm call).
     pub cached: bool,
-    /// Decoding the four inputs.
+    /// Decoding the policy, package and witness.
     pub decode_ms: f64,
-    /// Per-election state: CSP verifier constants and the statement setup.
+    /// Per-election state: the statement setup.
     pub election_ms: f64,
     /// Per-ballot setup; zero, the setup is per election.
     pub setup_ms: f64,
-    /// Native checks: credential, ML-DSA witness, package opening and TMSS schedule.
+    /// Native checks: weight range, package opening and TMSS schedule.
     pub witness_ms: f64,
     /// Trace generation of every table, ring included.
     pub trace_ms: f64,
@@ -93,20 +93,19 @@ pub fn prove_timed(
     policy: &[u8],
     package: &[u8],
     witness: &[u8],
-    credential: &[u8],
+    weight: u64,
     now: &dyn Fn() -> f64,
 ) -> Result<(Vec<u8>, Timings), String> {
     let t0 = now();
     let params = StarkElectionParams::decode(policy).map_err(|e| format!("policy: {e}"))?;
     let pkg = parse_package(&params.wardens, package).map_err(|e| format!("package: {e}"))?;
     let w = decode_witness(witness).map_err(|e| format!("witness: {e}"))?;
-    let cred = Credential::from_bytes(credential).map_err(|e| format!("credential: {e}"))?;
     let cfg = ProverConfig::from_os().map_err(|e| e.to_string())?;
     let t1 = now();
     let (e, cached) = election(params)?;
     let t2 = now();
     let c = &e.circuit;
-    let (bytes, ph) = (c.prove_timed(&cfg, &pkg, &w, &cred, now)).map_err(|e| e.to_string())?;
+    let (bytes, ph) = (c.prove_timed(&cfg, &pkg, &w, weight, now)).map_err(|e| e.to_string())?;
     drop(w);
 
     let p = c.params();
@@ -134,25 +133,25 @@ pub fn prove_bytes(
     policy: &[u8],
     package: &[u8],
     witness: &[u8],
-    credential: &[u8],
+    weight: u64,
 ) -> Result<Vec<u8>, String> {
-    prove_timed(policy, package, witness, credential, &|| 0.0).map(|(bytes, _)| bytes)
+    prove_timed(policy, package, witness, weight, &|| 0.0).map(|(bytes, _)| bytes)
 }
 
 #[cfg(target_arch = "wasm32")]
 mod web {
     use wasm_bindgen::prelude::*;
 
-    /// Proves the package (policy, package, witness and credential bytes) with OS entropy from
-    /// `crypto.getRandomValues`.
+    /// Proves the package (policy, package and witness bytes) for the census `weight` (a
+    /// BigInt) with OS entropy from `crypto.getRandomValues`.
     #[wasm_bindgen]
     pub fn prove(
         policy: &[u8],
         package: &[u8],
         witness: &[u8],
-        credential: &[u8],
+        weight: u64,
     ) -> Result<Vec<u8>, JsError> {
-        super::prove_bytes(policy, package, witness, credential).map_err(|e| JsError::new(&e))
+        super::prove_bytes(policy, package, witness, weight).map_err(|e| JsError::new(&e))
     }
 
     /// Bytes of WASM linear memory; it only grows, so the value after a call is the peak so far.
@@ -174,7 +173,7 @@ mod web {
         policy: &[u8],
         package: &[u8],
         witness: &[u8],
-        credential: &[u8],
+        weight: u64,
         now: &js_sys::Function,
     ) -> Result<TimedProof, JsError> {
         let clock = || {
@@ -182,7 +181,7 @@ mod web {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(f64::NAN)
         };
-        let (proof, t) = super::prove_timed(policy, package, witness, credential, &clock)
+        let (proof, t) = super::prove_timed(policy, package, witness, weight, &clock)
             .map_err(|e| JsError::new(&e))?;
         let timings = t.json(proof.len());
         Ok(TimedProof { proof, timings })

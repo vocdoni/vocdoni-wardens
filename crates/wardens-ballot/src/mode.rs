@@ -1,5 +1,6 @@
 //! Ballot mode rules and validation.
 use serde::{Deserialize, Serialize};
+use wardens_protocol::params::MAX_CENSUS_WEIGHT;
 
 use crate::params::PolicyError;
 
@@ -77,7 +78,7 @@ impl BallotMode {
         if self.weighted && self.cost_from_weight {
             return Err(PolicyError::WeightedCostFromWeight);
         }
-        if max_weight == 0 || max_weight > csp::MAX_WEIGHT {
+        if max_weight == 0 || max_weight > MAX_CENSUS_WEIGHT {
             return Err(PolicyError::MaxWeight);
         }
         Ok(())

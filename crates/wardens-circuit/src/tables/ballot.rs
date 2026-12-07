@@ -24,7 +24,6 @@ pub const BAL_POW: &str = "BAL-POW";
 pub const BAL_COST: &str = "BAL-COST";
 pub const BAL_MIN: &str = "BAL-MIN";
 pub const BAL_MAX: &str = "BAL-MAX";
-pub const BAL_W: &str = "BAL-W";
 pub const PACK_T: &str = "PACK-T";
 pub const PACK_LANE: &str = "PACK-LANE";
 pub const BUS_BALLOT: &str = "BUS-BALLOT";
@@ -34,8 +33,6 @@ pub const BALLOT_HEIGHT: usize = MIN_TABLE_HEIGHT;
 pub const BALLOT_PRE_WIDTH: usize = 1;
 const VBITS: usize = VALUE_BITS as usize;
 const IBITS: usize = INT_BITS as usize;
-/// `weight − 1` and `max_weight − weight` fit 32 bits since `max_weight ≤ csp::MAX_WEIGHT`.
-pub const WEIGHT_BITS: usize = 32;
 
 /// Column ranges of the table's own main columns; empty ranges for absent groups.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,8 +47,6 @@ pub struct BallotLayout {
     pub clo: Range<usize>,
     pub chi: Range<usize>,
     pub weight: usize,
-    pub wlo: Range<usize>,
-    pub whi: Range<usize>,
     pub t: Range<usize>,
     pub lane: Range<usize>,
     pub width: usize,
@@ -70,8 +65,6 @@ pub struct BallotCols<'a, T> {
     pub clo: &'a [T],
     pub chi: &'a [T],
     pub weight: &'a T,
-    pub wlo: &'a [T],
-    pub whi: &'a [T],
     pub t: &'a [T],
     pub lane: &'a [T],
 }
@@ -100,8 +93,6 @@ impl BallotLayout {
         let clo = take(IBITS);
         let chi = take(IBITS);
         let weight = take(1).start;
-        let wlo = take(WEIGHT_BITS);
-        let whi = take(WEIGHT_BITS);
         let t = take(if mode.weighted { n } else { 0 });
         let lane = take(lanes);
         Self {
@@ -115,8 +106,6 @@ impl BallotLayout {
             clo,
             chi,
             weight,
-            wlo,
-            whi,
             t,
             lane,
             width: at,
@@ -136,8 +125,6 @@ impl BallotLayout {
             clo: row.get(self.clo.clone())?,
             chi: row.get(self.chi.clone())?,
             weight: row.get(self.weight)?,
-            wlo: row.get(self.wlo.clone())?,
-            whi: row.get(self.whi.clone())?,
             t: row.get(self.t.clone())?,
             lane: row.get(self.lane.clone())?,
         })
@@ -145,7 +132,8 @@ impl BallotLayout {
 }
 
 /// The ballot table of one election. Built only from a validated policy, so every value, cost
-/// and comparison operand the constraints see is an integer below `2^62`.
+/// and comparison operand the constraints see is an integer below `2^62`, given the weight in
+/// `[1, max_weight]` that `TMSS-W` ties to the verifier's range-checked public weight.
 #[derive(Clone, Debug)]
 pub struct BallotAir {
     mode: BallotMode,
@@ -230,8 +218,6 @@ impl BallotAir {
                 .chain(c.vhi.iter().flatten())
                 .chain(c.clo)
                 .chain(c.chi)
-                .chain(c.wlo)
-                .chain(c.whi)
             {
                 g.assert_bool(x);
             }
@@ -282,11 +268,6 @@ impl BallotAir {
                 k(m.max_value_sum)
             };
             b.when(active).assert_eq(limit - cost, bits(c.chi));
-        }
-        if groups::on(BAL_W) {
-            let mut g = b.when(active);
-            g.assert_eq(weight.clone() - AB::Expr::ONE, bits(c.wlo));
-            g.assert_eq(k(self.max_weight) - weight.clone(), bits(c.whi));
         }
         if m.weighted && groups::on(PACK_T) {
             let mut g = b.when(active);
@@ -390,11 +371,6 @@ fn derive(air: &BallotAir, row: &mut [Val], from: Stage) {
         for (i, (a, b)) in l.inv.clone().zip(pairs) {
             row[i] = (v(row, a) - v(row, b)).try_inverse().unwrap_or(Val::ZERO);
         }
-        write_bits(&mut row[l.wlo.clone()], canon(weight).wrapping_sub(1));
-        write_bits(
-            &mut row[l.whi.clone()],
-            air.max_weight.wrapping_sub(canon(weight)),
-        );
     }
     if from <= Stage::Pow {
         for (j, i) in l.p2.clone().enumerate() {
@@ -478,6 +454,7 @@ mod tests {
     use p3_batch_stark::{BatchProof, ProverData};
     use p3_lookup::InteractionSymbolicBuilder;
     use p3_matrix::Matrix;
+    use wardens_protocol::params::MAX_CENSUS_WEIGHT;
 
     use super::*;
     use crate::blind::{RingValues, unmasked_terminal, with_ring_disabled};
@@ -629,7 +606,11 @@ mod tests {
         honest(&a, &[3, 0, 1, 2, 3, 3, 0, 1], 999);
         let mut m = mode(1, 3, (0, (1 << 20) - 1), (0, (1 << 62) - 1));
         m.weighted = true;
-        honest(&air(m, csp::MAX_WEIGHT), &[(1 << 20) - 1], csp::MAX_WEIGHT);
+        honest(
+            &air(m, MAX_CENSUS_WEIGHT),
+            &[(1 << 20) - 1],
+            MAX_CENSUS_WEIGHT,
+        );
     }
 
     #[test]
@@ -685,11 +666,11 @@ mod tests {
     #[test]
     fn neg_bal_bits_two() {
         let a = air(mode(2, 1, (0, 5), (0, 10)), 7);
-        let mut trace = fill_trace(&a, &[1, 2], 3);
-        // weight − 1 = 2 written as 2·2^0 instead of 1·2^1.
-        let wlo = a.layout().wlo.start;
-        row(&a, &mut trace)[wlo] = Val::TWO;
-        row(&a, &mut trace)[wlo + 1] = Val::ZERO;
+        let mut trace = fill_trace(&a, &[1, 1], 3);
+        // cost − min_sum = 2 written as 2·2^0 instead of 1·2^1.
+        let clo = a.layout().clo.start;
+        row(&a, &mut trace)[clo] = Val::TWO;
+        row(&a, &mut trace)[clo + 1] = Val::ZERO;
         assert_caught_by(BAL_BITS, &a, trace);
     }
 
@@ -762,18 +743,6 @@ mod tests {
         m.cost_from_weight = true;
         let a = air(m, 20);
         assert_caught_by(BAL_MAX, &a, fill_trace(&a, &[5, 6], 10));
-    }
-
-    #[test]
-    fn neg_bal_w_zero_weight() {
-        let a = air(mode(2, 1, (0, 9), (0, 10)), 5);
-        assert_caught_by(BAL_W, &a, fill_trace(&a, &[1, 2], 0));
-    }
-
-    #[test]
-    fn neg_bal_w_above_max_weight() {
-        let a = air(mode(2, 1, (0, 9), (0, 10)), 5);
-        assert_caught_by(BAL_W, &a, fill_trace(&a, &[1, 2], 6));
     }
 
     /// The cheat verifies once `group` is off: `group` alone rejects it (audit F14).

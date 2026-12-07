@@ -1,6 +1,6 @@
 [package]
 name = "e2e"
-description = "End-to-end tests: CSP issuance, ballot proofs, hub admission, warden tally and the verified tally"
+description = "End-to-end tests: weighted census, ballot proofs, hub and warden admission, warden tally and the verified tally"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,6 @@ wardens-node = { workspace = true, features = ["test-hooks"] }
 wardens-sdk.workspace = true
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
-csp.workspace = true
 tokio.workspace = true
 rand.workspace = true
 rusqlite = "0.43"

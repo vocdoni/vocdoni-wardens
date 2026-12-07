@@ -19,10 +19,14 @@ fn main() -> ExitCode {
     let policy = StarkElectionParams::decode(&read("policy.bin")).expect("policy");
     let pkg = parse_package(&policy.wardens, &read("package.bin")).expect("package");
     let proof = read("proof.bin");
+    let weight: u64 = (String::from_utf8(read("weight.txt")).expect("weight.txt"))
+        .trim()
+        .parse()
+        .expect("weight");
     let t0 = Instant::now();
     let circuit = ElectionCircuit::new(policy).expect("circuit");
     let t1 = Instant::now();
-    let res = circuit.verify(&pkg, &proof);
+    let res = circuit.verify(&pkg, weight, &proof);
     let t2 = Instant::now();
     let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1e3;
     println!(

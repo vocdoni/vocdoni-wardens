@@ -235,9 +235,6 @@ pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use ballot::cspvk::CspVk;
     use ballot::mode::BallotMode;
     use ballot::testing::fixture;
     use p3_batch_stark::BatchProof;
@@ -255,14 +252,15 @@ mod tests {
     use crate::wire::{decode_proof, encode_proof};
 
     /// F2's (ν, θ, n, max_weight, L): the bound depends only on the largest height and on log2
-    /// of the summed widths, and these reach both Keccak heights (ν = 11, 12), the widest T_tmss
-    /// (L = 6) and the widest T_ballot (n = 8).
-    const SHAPES: [(u8, u8, u8, u64, u8); 8] = [
+    /// of the summed widths, and these reach every Keccak height (ν = 5, 6, 10, 11), the widest
+    /// T_tmss (L = 6) and the widest T_ballot (n = 8).
+    const SHAPES: [(u8, u8, u8, u64, u8); 9] = [
         (1, 1, 1, 1 << 30, 1),
         (5, 3, 2, 1 << 30, 2),
         (5, 5, 6, 1 << 30, 6),
+        (6, 6, 6, 1 << 30, 6),
+        (10, 10, 6, 1 << 30, 6),
         (11, 11, 6, 1 << 30, 6),
-        (12, 12, 6, 1 << 30, 6),
         (16, 16, 1, 1 << 30, 1),
         (16, 16, 6, 1 << 30, 6),
         (16, 16, 8, 1 << 20, 4),
@@ -287,9 +285,8 @@ mod tests {
     fn instance(nu: u8, theta: u8, n: u8, max_weight: u64, lanes: u8) -> Instance {
         let f = fixture(nu, theta, mode(n), max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
-        let vk = Arc::new(CspVk::new(&f.policy.csp_pk).unwrap());
-        let st = Statement::new(&f.policy, &vk).unwrap();
-        assert_eq!(st.tables.len(), 6, "the L0 batch has six tables");
+        let st = Statement::new(&f.policy).unwrap();
+        assert_eq!(st.tables.len(), 3, "the batch has three tables");
         crate::security::instance(&st.tables, &st.heights)
     }
 
@@ -297,7 +294,7 @@ mod tests {
         conj >= 100.0 && ldr >= MIN_PROVEN_LDR_BITS
     }
 
-    /// F2: conjectured >= 100 bits and the profile's proven list-decoding floor on the real L0
+    /// F2: conjectured >= 100 bits and the profile's proven list-decoding floor on the real
     /// tables, LogUp fingerprint term included; one query fewer fails at some shape.
     #[test]
     fn security_bound_holds_on_supported_shapes() {
@@ -401,8 +398,8 @@ mod tests {
         let (_, pkg, w) = f.ballot(0, &[3, 0, 2, 1], 3, &mut StdRng::seed_from_u64(8));
         let c = ElectionCircuit::new(f.policy.clone()).unwrap();
         let cfg = ProverConfig::from_os().unwrap();
-        let bytes = c.prove(&cfg, &pkg, &w, &f.credential(0, 3)).unwrap();
-        c.verify(&pkg, &bytes).unwrap();
+        let bytes = c.prove(&cfg, &pkg, &w, 3).unwrap();
+        c.verify(&pkg, 3, &bytes).unwrap();
         let shift = Val::from_u64(1 << 32);
         let tampers: [fn(&mut BatchProof<Config>, Val); 2] = [
             |p, d| p.opening_proof.1.query_pow_witness += d,
@@ -411,7 +408,7 @@ mod tests {
         for tamper in tampers {
             let mut p = decode_proof(&bytes).unwrap();
             tamper(&mut p, shift);
-            match c.verify(&pkg, &encode_proof(&p).unwrap()) {
+            match c.verify(&pkg, 3, &encode_proof(&p).unwrap()) {
                 Err(VerifyError::Stark(StarkError::Verify(e))) => {
                     assert!(e.contains("PowWitness"), "{e}")
                 }

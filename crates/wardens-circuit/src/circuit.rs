@@ -2,13 +2,8 @@
 //! setup are the same for every ballot and are built once, with the public config, from the
 //! policy alone.
 
-use std::sync::Arc;
-
-use ballot::cspvk::CspVk;
-use ballot::mldsa_ref::{MldsaError, MldsaWitness, credential_message, verify_with_witness};
 use ballot::params::StarkElectionParams;
 use ballot::public::{LayoutError, public_values};
-use csp::Credential;
 use p3_batch_stark::{BatchProof, ProverData};
 use p3_field::PrimeCharacteristicRing;
 use wardens_protocol::package::{Package, PackageWitness};
@@ -24,17 +19,9 @@ use crate::witness::{BallotWitness, Traces, WitnessError};
 /// Why no proof was produced. Carries no witness data.
 #[derive(Debug, thiserror::Error)]
 pub enum ProveError {
-    #[error("credential: {0}")]
-    Credential(csp::VerifyError),
-    #[error("credential weight above the policy's max_weight")]
+    #[error("weight outside [1, max_weight]")]
     Weight,
-    #[error("credential signature: {0}")]
-    Mldsa(MldsaError),
-    /// SampleInBall needs a second squeeze block (honest probability about 2^-140); the
-    /// statement fixes one block, so this credential cannot be proved.
-    #[error("credential challenge needs more than one sampleinball squeeze block")]
-    Exhausted,
-    #[error("package is for another election or voter")]
+    #[error("package is for another election")]
     Package,
     #[error(transparent)]
     Witness(#[from] WitnessError),
@@ -90,7 +77,7 @@ pub(crate) struct Setup {
 /// Milliseconds of each phase of one [`ElectionCircuit::prove_timed`] call.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProvePhases {
-    /// Native checks and witness: credential, ML-DSA witness, package opening, TMSS schedule.
+    /// Native checks and witness: weight range, package opening, TMSS schedule.
     pub witness_ms: f64,
     /// Statement and setup; zero, they are built once per election.
     pub setup_ms: f64,
@@ -129,54 +116,41 @@ fn no_clock() -> f64 {
     0.0
 }
 
-/// What the native credential checks hand to the prover.
-struct Checked {
-    weight: u64,
-    mldsa: Option<Box<MldsaWitness>>,
-}
-
 pub struct ElectionCircuit {
     params: StarkElectionParams,
-    vk: Arc<CspVk>,
     cached: Setup,
 }
 
 impl ElectionCircuit {
-    /// Validates the policy, derives the CSP verifier constants and builds the statement and
-    /// its setup.
+    /// Validates the policy and builds the statement and its setup.
     pub fn new(params: StarkElectionParams) -> Result<ElectionCircuit, CircuitError> {
         params.validate()?;
-        let vk = Arc::new(CspVk::new(&params.csp_pk)?);
-        let cached = Self::setup(&params, &vk)?;
-        Ok(ElectionCircuit { params, vk, cached })
+        let cached = Self::setup(&params)?;
+        Ok(ElectionCircuit { params, cached })
     }
 
     pub fn params(&self) -> &StarkElectionParams {
         &self.params
     }
 
-    /// The CSP verification key of the credential tables.
-    pub fn vk(&self) -> &Arc<CspVk> {
-        &self.vk
-    }
-
     /// Statement and setup from the policy alone, public config only.
-    fn setup(params: &StarkElectionParams, vk: &Arc<CspVk>) -> Result<Setup, CircuitError> {
-        let statement = Statement::new(params, vk)?;
+    fn setup(params: &StarkElectionParams) -> Result<Setup, CircuitError> {
+        let statement = Statement::new(params)?;
         let pd = stark::setup(&PublicConfig::new(), &statement.tables, &statement.heights)?;
         Ok(Setup { statement, pd })
     }
 
-    /// Proves `pkg` from its witness and the voter's credential: checks everything natively
-    /// first, fills the blind ring from OS entropy, proves with `cfg` and encodes the proof.
+    /// Proves `pkg` from its witness for the voter's census `weight`: checks everything
+    /// natively first, fills the blind ring from OS entropy, proves with `cfg` and encodes the
+    /// proof.
     pub fn prove(
         &self,
         cfg: &ProverConfig,
         pkg: &Package,
         w: &PackageWitness,
-        cred: &Credential,
+        weight: u64,
     ) -> Result<Vec<u8>, ProveError> {
-        self.prove_timed(cfg, pkg, w, cred, &no_clock)
+        self.prove_timed(cfg, pkg, w, weight, &no_clock)
             .map(|(proof, _)| proof)
     }
 
@@ -187,13 +161,13 @@ impl ElectionCircuit {
         cfg: &ProverConfig,
         pkg: &Package,
         w: &PackageWitness,
-        cred: &Credential,
+        weight: u64,
         now: &dyn Fn() -> f64,
     ) -> Result<(Vec<u8>, ProvePhases), ProveError> {
         let mut clock = Clock::new(now);
-        let checked = self.check(pkg, cred)?;
+        self.check(pkg, weight)?;
         clock.phases.witness_ms += clock.lap();
-        let Proved { proof, traces } = self.prove_checked(cfg, pkg, w, checked, &mut clock)?;
+        let Proved { proof, traces } = self.prove_checked(cfg, pkg, w, weight, &mut clock)?;
         drop(traces);
         let bytes = self.encode(&proof)?;
         clock.phases.prove_ms += clock.lap();
@@ -210,51 +184,25 @@ impl ElectionCircuit {
         cfg: &ProverConfig,
         pkg: &Package,
         w: &PackageWitness,
-        cred: &Credential,
+        weight: u64,
     ) -> Result<Proved, ProveError> {
-        let checked = self.check(pkg, cred)?;
-        self.prove_checked(cfg, pkg, w, checked, &mut Clock::new(&no_clock))
+        self.check(pkg, weight)?;
+        self.prove_checked(cfg, pkg, w, weight, &mut Clock::new(&no_clock))
     }
 
-    /// The native checks: package of this election, credential of this voter within
-    /// `max_weight`, and the ML-DSA witness of its signature.
-    fn check(&self, pkg: &Package, cred: &Credential) -> Result<Checked, ProveError> {
+    /// The native checks: package of this election and weight in `[1, max_weight]`.
+    fn check(&self, pkg: &Package, weight: u64) -> Result<(), ProveError> {
         let p = &self.params;
         if pkg.election_id != p.wardens.election_id {
             return Err(ProveError::Package);
         }
-        let weight = cred
-            .verify(&p.csp_pk, &pkg.election_id, &pkg.voter_id)
-            .map_err(ProveError::Credential)?;
-        if weight > p.max_weight {
+        if weight == 0 || weight > p.max_weight {
             return Err(ProveError::Weight);
         }
-        let msg = credential_message(&pkg.election_id, &pkg.voter_id, weight);
-        let mldsa = verify_with_witness(&self.vk, &msg, &cred.signature).map_err(|e| match e {
-            MldsaError::Exhausted => ProveError::Exhausted,
-            e => ProveError::Mldsa(e),
-        })?;
-        Ok(Checked {
-            weight,
-            mldsa: Some(Box::new(mldsa)),
-        })
+        Ok(())
     }
 
-    /// Proves witnesses without the native checks, to show that the STARK alone rejects.
-    #[cfg(test)]
-    pub(crate) fn prove_witness(
-        &self,
-        cfg: &ProverConfig,
-        pkg: &Package,
-        w: &PackageWitness,
-        weight: u64,
-        mldsa: Option<Box<MldsaWitness>>,
-    ) -> Result<Proved, ProveError> {
-        let checked = Checked { weight, mldsa };
-        self.prove_checked(cfg, pkg, w, checked, &mut Clock::new(&no_clock))
-    }
-
-    /// Witness, traces and the STARK proof of `checked`. A proof
+    /// Witness, traces and the STARK proof of `pkg` at `weight`. A proof
     /// whose LogUp `beta` is in the base field is discarded and proved again with fresh salts
     /// and ring values (STATEMENT.md §BLIND).
     fn prove_checked(
@@ -262,19 +210,15 @@ impl ElectionCircuit {
         cfg: &ProverConfig,
         pkg: &Package,
         w: &PackageWitness,
-        checked: Checked,
+        weight: u64,
         clock: &mut Clock,
     ) -> Result<Proved, ProveError> {
-        let Checked { weight, mldsa } = checked;
         let s = &self.cached;
         let st = &s.statement;
         clock.phases.setup_ms += clock.lap();
-        let mut bw = BallotWitness::new(&self.params, st, pkg, w, weight)?;
-        if let Some(m) = mldsa {
-            bw = bw.with_credential(m);
-        }
+        let bw = BallotWitness::new(&self.params, st, pkg, w, weight)?;
         clock.phases.witness_ms += clock.lap();
-        let pvs = self.instance_pvs(st, pkg)?;
+        let pvs = self.instance_pvs(st, pkg, weight)?;
         let mut traces = bw.traces(st, &RingValues::from_os(st.tables.len())?)?;
         drop(bw);
         clock.phases.trace_ms += clock.lap();
@@ -300,10 +244,15 @@ impl ElectionCircuit {
         Err(ProveError::BaseFieldChallenge)
     }
 
-    /// Public values of every instance: only T_tmss has any, built from the package and the
-    /// policy (F6).
-    fn instance_pvs(&self, st: &Statement, pkg: &Package) -> Result<Vec<Vec<Val>>, LayoutError> {
-        let pv = public_values(&self.params, pkg)?;
+    /// Public values of every instance: only T_tmss has any, built from the package, the
+    /// census weight and the policy (F6).
+    fn instance_pvs(
+        &self,
+        st: &Statement,
+        pkg: &Package,
+        weight: u64,
+    ) -> Result<Vec<Vec<Val>>, LayoutError> {
+        let pv = public_values(&self.params, pkg, weight)?;
         Ok((st.tables.iter())
             .map(|t| match t {
                 Table::Tmss(_) => pv.iter().map(|&x| Val::from_u64(x)).collect(),
@@ -312,32 +261,40 @@ impl ElectionCircuit {
             .collect())
     }
 
-    /// Verifies untrusted proof bytes for `pkg`: public values from the package and the policy,
-    /// never from the proof; size cap and strict decoding before verification.
-    pub fn verify(&self, pkg: &Package, proof: &[u8]) -> Result<(), VerifyError> {
+    /// Verifies untrusted proof bytes for `pkg` and the voter's census `weight`: public values
+    /// from the package, the weight and the policy, never from the proof; a weight outside
+    /// `[1, max_weight]`, the size cap and strict decoding are checked before verification.
+    pub fn verify(&self, pkg: &Package, weight: u64, proof: &[u8]) -> Result<(), VerifyError> {
+        let pvs = self.instance_pvs(&self.cached.statement, pkg, weight)?;
         let proof = decode_proof(proof)?;
-        self.verify_statement(pkg, &proof)
+        self.verify_pvs(&pvs, &proof)
     }
 
     /// The STARK part of `verify`. A proof whose LogUp `beta` is in the base field is refused,
     /// as the prover never emits one.
+    #[cfg(test)]
     pub(crate) fn verify_statement(
         &self,
         pkg: &Package,
+        weight: u64,
         proof: &BatchProof<Config>,
     ) -> Result<(), VerifyError> {
+        let pvs = self.instance_pvs(&self.cached.statement, pkg, weight)?;
+        self.verify_pvs(&pvs, proof)
+    }
+
+    fn verify_pvs(&self, pvs: &[Vec<Val>], proof: &BatchProof<Config>) -> Result<(), VerifyError> {
         let s = &self.cached;
         let st = &s.statement;
-        let pvs = self.instance_pvs(st, pkg)?;
         stark::verify(
             &PublicConfig::new(),
             &s.pd.common,
             &st.tables,
             &st.heights,
             proof,
-            &pvs,
+            pvs,
         )?;
-        if !blind::ring_hides(&st.tables, &pvs, proof, &s.pd.common) {
+        if !blind::ring_hides(&st.tables, pvs, proof, &s.pd.common) {
             return Err(VerifyError::BaseFieldChallenge);
         }
         Ok(())
@@ -347,22 +304,19 @@ impl ElectionCircuit {
 /// The prover's paths with the native checks bypassed, and AC9 on every table of the batch
 /// (F13: unit tests, they need the secret traces).
 #[cfg(test)]
-mod l0_tests {
+mod prover_tests {
     use std::sync::{Arc, OnceLock};
 
-    use ballot::keccak_ref::keccak_f1600;
-    use ballot::mldsa_ref::{SIB_BLOCK, SibTrace, sample_in_ball_block};
     use ballot::mode::BallotMode;
     use ballot::public::{PV_CTX, PV_E, PV_NONCE, PV_PKG_DIGEST};
     use ballot::testing::{Fixture, fixture};
-    use csp::{Allowlist, CspSigningKey, Issuer, MemoryStore};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
     use super::*;
     use crate::blind::{unmasked_terminal, with_base_field_beta, with_ring_disabled};
-    use crate::tables::pubdata::w1_limbs;
-    use crate::tables::sponge::{PERM_SIB, absorb, cred_words};
+    use crate::groups::with_disabled;
+    use crate::tables::tmss::TMSS_W;
 
     const VOTES: [u64; 4] = [3, 0, 2, 1];
     const WEIGHT: u64 = 3;
@@ -386,7 +340,7 @@ mod l0_tests {
         F.get_or_init(|| fixture(3, 2, mode(), 10, 4, 23))
     }
 
-    fn l0() -> &'static ElectionCircuit {
+    fn circuit() -> &'static ElectionCircuit {
         static C: OnceLock<ElectionCircuit> = OnceLock::new();
         C.get_or_init(|| ElectionCircuit::new(fx().policy.clone()).unwrap())
     }
@@ -401,135 +355,80 @@ mod l0_tests {
     }
 
     #[test]
-    fn l0_honest_proof_verifies() {
+    fn honest_proof_verifies() {
         let (pkg, w) = ballot(1, WEIGHT);
         let cfg = ProverConfig::from_os().unwrap();
-        let bytes = l0()
-            .prove(&cfg, &pkg, &w, &fx().credential(1, WEIGHT))
-            .unwrap();
-        l0().verify(&pkg, &bytes).unwrap();
-        let st = &l0().cached.statement;
-        assert_eq!(st.tables.len(), 6);
+        let bytes = circuit().prove(&cfg, &pkg, &w, WEIGHT).unwrap();
+        circuit().verify(&pkg, WEIGHT, &bytes).unwrap();
+        let st = &circuit().cached.statement;
+        assert_eq!(st.tables.len(), 3);
+        assert!(matches!(st.tables[0], Table::Ballot(_)));
+        assert!(matches!(st.tables[1], Table::Tmss(_)));
         assert!(matches!(st.tables[2], Table::Keccak(_)));
-        assert!(matches!(st.tables[4], Table::Sib(_)));
     }
 
-    const LOOKUP: &str = "Lookup";
+    /// Audit F1: the prover refuses a weight outside `[1, max_weight]` and one its package was
+    /// not packed with; the verifier refuses one outside the range before decoding.
+    #[test]
+    fn weight_outside_the_range_is_refused_natively() {
+        let (pkg, w) = ballot(1, WEIGHT);
+        let cfg = ProverConfig::from_os().unwrap();
+        let max = fx().policy.max_weight;
+        for bad in [0, max + 1, wardens_crypto::P + 1] {
+            let res = circuit().prove(&cfg, &pkg, &w, bad);
+            assert!(matches!(res, Err(ProveError::Weight)), "{bad}: {res:?}");
+            let res = circuit().verify(&pkg, bad, &[]);
+            assert!(
+                matches!(res, Err(VerifyError::Layout(LayoutError::Weight))),
+                "{bad}: {res:?}"
+            );
+        }
+        let res = circuit().prove(&cfg, &pkg, &w, WEIGHT + 1);
+        assert!(matches!(res, Err(ProveError::Witness(_))), "{res:?}");
+    }
+
     const OOD: &str = "OodEvaluationMismatch";
 
-    fn mldsa(
-        vk: &CspVk,
-        eid: &[u8; 32],
-        voter_id: &[u8; 32],
-        weight: u64,
-        sig: &[u8],
-    ) -> MldsaWitness {
-        verify_with_witness(vk, &credential_message(eid, voter_id, weight), sig).unwrap()
-    }
-
-    /// `m` with T_sponge's permutations recomputed on μ of `eid`, `voter_id` and `weight`, and
-    /// the SampleInBall squeeze that follows: only T_poly's `c` is still the signature's.
-    fn responge(
-        mut m: MldsaWitness,
-        eid: &[u8; 32],
-        voter_id: &[u8; 32],
-        weight: u64,
-    ) -> MldsaWitness {
-        let w1 = w1_limbs(&m.w1);
-        let words = cred_words(voter_id, weight);
-        m.keccak_inputs = absorb(&l0().vk().tr, eid, &words, &w1[..], |_, _| {});
-        let mut out = m.keccak_inputs[PERM_SIB];
-        keccak_f1600(&mut out);
-        let mut squeeze = [0u8; SIB_BLOCK];
-        for (dst, src) in squeeze
-            .iter_mut()
-            .zip(out.iter().flat_map(|l| l.to_le_bytes()))
-        {
-            *dst = src;
-        }
-        let (c, accepts) = sample_in_ball_block(&squeeze).unwrap();
-        assert_ne!(c, m.c);
-        m.sib = SibTrace { squeeze, accepts };
-        m
-    }
-
-    /// `m` proved for `pkg` with the native checks bypassed: the STARK rejects with `want`, and
-    /// so does `verify` on the encoded proof.
-    fn assert_rejected(
-        pkg: &Package,
-        w: &PackageWitness,
-        weight: u64,
-        m: MldsaWitness,
-        want: &str,
-    ) {
+    /// Traces of a package packed with `WEIGHT + 1`, proved under the public weight `WEIGHT`
+    /// with the native checks bypassed.
+    fn proof_with_public_weight_below_the_trace(c: &ElectionCircuit) -> (Package, Proved) {
+        let (pkg, w) = ballot(0, WEIGHT + 1);
+        let st = &c.cached.statement;
+        let bw = BallotWitness::new(&c.params, st, &pkg, &w, WEIGHT + 1).unwrap();
+        let traces = bw
+            .traces(st, &RingValues::from_os(st.tables.len()).unwrap())
+            .unwrap();
+        let pvs = c.instance_pvs(st, &pkg, WEIGHT).unwrap();
         let cfg = ProverConfig::from_os().unwrap();
-        let p = (l0().prove_witness(&cfg, pkg, w, weight, Some(Box::new(m)))).unwrap();
-        match l0().verify_statement(pkg, &p.proof) {
-            Err(VerifyError::Stark(StarkError::Verify(e))) => assert!(e.contains(want), "{e}"),
+        let proof = stark::prove(&cfg, &c.cached.pd, &st.tables, &traces.0, &pvs).unwrap();
+        (pkg, Proved { proof, traces })
+    }
+
+    /// Audit test 6: a trace whose weight differs from the public weight is rejected by `TMSS-W`.
+    #[test]
+    fn neg_tmss_w_trace_weight_differs_from_public() {
+        let c = circuit();
+        let (pkg, p) = proof_with_public_weight_below_the_trace(c);
+        match c.verify_statement(&pkg, WEIGHT, &p.proof) {
+            Err(VerifyError::Stark(StarkError::Verify(e))) => assert!(e.contains(OOD), "{e}"),
             other => panic!("not rejected: {other:?}"),
         }
-        let bytes = l0().encode(&p.proof).unwrap();
-        assert!(l0().verify(pkg, &bytes).is_err());
+        assert!(
+            c.verify(&pkg, WEIGHT, &c.encode(&p.proof).unwrap())
+                .is_err()
+        );
     }
 
-    /// F9: a credential of weight `w` proved as `w + 1`. With its own sponge, T_sponge absorbs `w`
-    /// while T_tmss sends `w + 1` (`cred`); with a sponge honest on μ of `w + 1`, T_sib's `c` is
-    /// not the one T_poly verifies (`c_coef`).
+    /// With `TMSS-W` off the same proof verifies for the public weight: no other constraint
+    /// ties the weight T_ballot packs with to the census weight.
     #[test]
-    fn neg_tmss_cred_other_weight_l0() {
-        let (pkg, w) = ballot(0, WEIGHT + 1);
-        let sig = fx().credential(0, WEIGHT).signature;
-        let (eid, vid) = (pkg.election_id, pkg.voter_id);
-        let m = || mldsa(l0().vk(), &eid, &vid, WEIGHT, &sig);
-        assert_rejected(&pkg, &w, WEIGHT + 1, m(), LOOKUP);
-        let m = responge(m(), &eid, &vid, WEIGHT + 1);
-        assert_rejected(&pkg, &w, WEIGHT + 1, m, LOOKUP);
-    }
-
-    /// Voter 1's credential for voter 0's package: T_sponge absorbs voter 1's id while T_tmss
-    /// sends voter 0's (`cred`); with a sponge on voter 0's μ, `c` is not the signature's.
-    #[test]
-    fn neg_tmss_cred_voter_id_other_credential_l0() {
-        let (pkg, w) = ballot(0, WEIGHT);
-        let other = fx().voter_id(1);
-        let sig = fx().credential(1, WEIGHT).signature;
-        let eid = pkg.election_id;
-        let m = || mldsa(l0().vk(), &eid, &other, WEIGHT, &sig);
-        assert_rejected(&pkg, &w, WEIGHT, m(), LOOKUP);
-        let m = responge(m(), &eid, &pkg.voter_id, WEIGHT);
-        assert_rejected(&pkg, &w, WEIGHT, m, LOOKUP);
-    }
-
-    /// A credential the same CSP signed for another election: T_sponge's fixed eid is not the
-    /// one absorbed (SPG-FIX); with a sponge on this election's μ, `c` is not the signature's.
-    #[test]
-    fn neg_spg_fix_eid_other_election_l0() {
-        let (pkg, w) = ballot(0, WEIGHT);
-        let mut other = pkg.election_id;
-        other[0] ^= 1;
-        let allow = Allowlist::from_csv(other, &format!("other-election,{WEIGHT}\n")).unwrap();
-        let cred = (fx().csp)
-            .issue(&allow, &other, &"other-election".into(), &pkg.voter_id)
-            .unwrap();
-        let vid = pkg.voter_id;
-        let m = || mldsa(l0().vk(), &other, &vid, WEIGHT, &cred.signature);
-        assert_rejected(&pkg, &w, WEIGHT, m(), OOD);
-        let m = responge(m(), &pkg.election_id, &vid, WEIGHT);
-        assert_rejected(&pkg, &w, WEIGHT, m, LOOKUP);
-    }
-
-    /// A signature under another CSP key, with the witness of that key's `CspVk`: its `tr` is
-    /// not the fixed one (SPG-FIX), and T_poly holds the election key's Â and T̂.
-    #[test]
-    fn neg_spg_fix_other_csp_key_l0() {
-        let (pkg, w) = ballot(0, WEIGHT);
-        let eid = pkg.election_id;
-        let csp = Issuer::new(CspSigningKey::from_seed(&[0x42; 32]), MemoryStore::new());
-        let allow = Allowlist::from_csv(eid, &format!("x,{WEIGHT}\n")).unwrap();
-        let cred = csp.issue(&allow, &eid, &"x".into(), &pkg.voter_id).unwrap();
-        let vk = CspVk::new(&csp.public_key()).unwrap();
-        let m = mldsa(&vk, &eid, &pkg.voter_id, WEIGHT, &cred.signature);
-        assert_rejected(&pkg, &w, WEIGHT, m, OOD);
+    fn kill_tmss_w_trace_weight_differs_from_public_verifies() {
+        with_disabled(&[TMSS_W], || {
+            let c = ElectionCircuit::new(fx().policy.clone()).unwrap();
+            let (pkg, p) = proof_with_public_weight_below_the_trace(&c);
+            c.verify(&pkg, WEIGHT, &c.encode(&p.proof).unwrap())
+                .unwrap();
+        });
     }
 
     /// The verifier computes ctx from the package (F10, F14): a proof whose nonce and package
@@ -538,18 +437,16 @@ mod l0_tests {
     #[test]
     fn ctx_is_recomputed_from_the_package_nonce() {
         let (pkg, w) = ballot(0, WEIGHT);
-        let c = l0();
+        let c = circuit();
         let (s, st) = (&c.cached, &c.cached.statement);
-        let checked = c.check(&pkg, &fx().credential(0, WEIGHT)).unwrap();
-        let mut bw = BallotWitness::new(&c.params, st, &pkg, &w, WEIGHT).unwrap();
-        bw = bw.with_credential(checked.mldsa.unwrap());
+        let bw = BallotWitness::new(&c.params, st, &pkg, &w, WEIGHT).unwrap();
         let traces = bw
             .traces(st, &RingValues::from_os(st.tables.len()).unwrap())
             .unwrap();
         let mut other = pkg.clone();
         other.nonce[31] ^= 1;
-        let own = c.instance_pvs(st, &other).unwrap();
-        let mut pvs = c.instance_pvs(st, &pkg).unwrap();
+        let own = c.instance_pvs(st, &other, WEIGHT).unwrap();
+        let mut pvs = c.instance_pvs(st, &pkg, WEIGHT).unwrap();
         let tmss = st
             .tables
             .iter()
@@ -575,12 +472,15 @@ mod l0_tests {
             .filter(|&i| own[tmss][i] != pvs[tmss][i])
             .collect();
         assert!(!differ.is_empty() && differ.iter().all(|i| (PV_CTX..PV_CTX + 8).contains(i)));
-        let res = c.verify_statement(&other, &proof);
+        let res = c.verify_statement(&other, WEIGHT, &proof);
         assert!(
             matches!(res, Err(VerifyError::Stark(StarkError::Verify(_)))),
             "{res:?}"
         );
-        assert!(c.verify(&other, &c.encode(&proof).unwrap()).is_err());
+        assert!(
+            c.verify(&other, WEIGHT, &c.encode(&proof).unwrap())
+                .is_err()
+        );
     }
 
     /// A base-field LogUp `beta` (forced: a real one has probability about 2^-64) is never emitted:
@@ -588,14 +488,13 @@ mod l0_tests {
     #[test]
     fn base_field_beta_is_reproved_and_refused() {
         let (pkg, w) = ballot(0, WEIGHT);
-        let cred = fx().credential(0, WEIGHT);
         let cfg = ProverConfig::from_os().unwrap();
-        let prove = || l0().prove(&cfg, &pkg, &w, &cred);
+        let prove = || circuit().prove(&cfg, &pkg, &w, WEIGHT);
         let (bytes, left) = with_base_field_beta(PROVE_ATTEMPTS - 1, prove);
         assert_eq!(left, 0, "the prover did not check every attempt");
         let bytes = bytes.unwrap();
-        l0().verify(&pkg, &bytes).unwrap();
-        let (res, left) = with_base_field_beta(1, || l0().verify(&pkg, &bytes));
+        circuit().verify(&pkg, WEIGHT, &bytes).unwrap();
+        let (res, left) = with_base_field_beta(1, || circuit().verify(&pkg, WEIGHT, &bytes));
         assert!(
             matches!(res, Err(VerifyError::BaseFieldChallenge)),
             "{res:?}"
@@ -608,36 +507,34 @@ mod l0_tests {
         );
     }
 
-    /// AC9(a) at L0: two proofs of one witness differ in bytes and in every table's terminal.
+    /// AC9(a): two proofs of one witness differ in bytes and in every table's terminal.
     #[test]
-    fn ac9a_l0_every_terminal_differs_between_proofs() {
+    fn ac9a_every_terminal_differs_between_proofs() {
         let (pkg, w) = ballot(2, WEIGHT);
-        let cred = fx().credential(2, WEIGHT);
         let cfg = ProverConfig::from_os().unwrap();
-        let [a, b] = [0, 1].map(|_| l0().prove_parts(&cfg, &pkg, &w, &cred).unwrap());
+        let [a, b] = [0, 1].map(|_| circuit().prove_parts(&cfg, &pkg, &w, WEIGHT).unwrap());
         let (ta, tb) = (terminals(&a.proof), terminals(&b.proof));
-        assert_eq!(ta.len(), 6);
+        assert_eq!(ta.len(), 3);
         for (i, (x, y)) in ta.iter().zip(&tb).enumerate() {
             assert!(x.is_some() && y.is_some(), "table {i} is outside the ring");
             assert_ne!(x, y, "table {i}");
         }
-        let bytes = |p: &Proved| l0().encode(&p.proof).unwrap();
+        let bytes = |p: &Proved| circuit().encode(&p.proof).unwrap();
         assert_ne!(bytes(&a), bytes(&b));
     }
 
-    /// AC9(b) at L0: with the ring on, no table publishes the terminal an observer recomputes
+    /// AC9(b): with the ring on, no table publishes the terminal an observer recomputes
     /// from the witness and the public challenges; with the ring off, every table does.
     #[test]
-    fn ac9b_l0_ring_masks_every_terminal() {
+    fn ac9b_ring_masks_every_terminal() {
         let (pkg, w) = ballot(3, WEIGHT);
-        let cred = fx().credential(3, WEIGHT);
         let check = |c: &ElectionCircuit, masked: bool| {
             let cfg = ProverConfig::from_os().unwrap();
-            let Proved { proof, traces, .. } = c.prove_parts(&cfg, &pkg, &w, &cred).unwrap();
+            let Proved { proof, traces, .. } = c.prove_parts(&cfg, &pkg, &w, WEIGHT).unwrap();
             let s = &c.cached;
-            let pvs = c.instance_pvs(&s.statement, &pkg).unwrap();
+            let pvs = c.instance_pvs(&s.statement, &pkg, WEIGHT).unwrap();
             let tables = &s.statement.tables;
-            assert_eq!(tables.len(), 6);
+            assert_eq!(tables.len(), 3);
             for i in 0..tables.len() {
                 let unmasked = unmasked_terminal(tables, i, &traces.0, &pvs, &proof, &s.pd.common);
                 assert!(unmasked.is_some(), "table {i} has no data bus");
@@ -648,9 +545,9 @@ mod l0_tests {
                     assert_eq!(unmasked, published, "table {i}");
                 }
             }
-            c.verify_statement(&pkg, &proof).unwrap();
+            c.verify_statement(&pkg, WEIGHT, &proof).unwrap();
         };
-        check(l0(), true);
+        check(circuit(), true);
         with_ring_disabled(|| {
             let c = ElectionCircuit::new(fx().policy.clone()).unwrap();
             check(&c, false);

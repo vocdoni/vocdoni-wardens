@@ -10,8 +10,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ballot::mode::BallotMode;
-use ballot::params::Level;
+use circuit::circuit::ProveError;
 use circuit::validator::StarkValidator;
+use circuit::voter::build_ballot;
 use common::{
     Cluster, Edit, Election, Setup, build_ballots, build_edited_ballots, expected_tally, timeouts,
     wait_until,
@@ -102,7 +103,7 @@ fn auditor(e: &Election) -> StarkValidator {
     v
 }
 
-/// ν = 5, θ = 3, 12 weighted voters at L0 in verified mode: three batches (the third holds two
+/// ν = 5, θ = 3, 12 weighted voters in verified mode: three batches (the third holds two
 /// revotes), unanimous freeze, five proven partial sums, the SDK's verified tally, every voter's
 /// receipt, each check auditing every ballot proof with the SDK.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -110,7 +111,7 @@ async fn verified_tally_and_voter_receipts() {
     let t0 = Instant::now();
     let c = Cluster::start_with("verified", NU, verified(patient())).await;
     let mut rng = StdRng::seed_from_u64(0xF0_12);
-    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, Level::L0, &WEIGHTS)).await;
+    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS)).await;
     assert!(e.policy.wardens.verified());
     eprintln!(
         "cluster and verified election ready ({} lanes): {:?}",
@@ -174,8 +175,9 @@ async fn verified_tally_and_voter_receipts() {
         .await
         .expect("fetch");
     assert_eq!(data.evidence.proofs.len(), usize::from(NU));
-    let proofs = data.evidence.ballot_proofs.as_ref().expect("ballot proofs");
-    assert_eq!(proofs.iter().map(Vec::len).sum::<usize>(), envelopes.len());
+    let logged = data.data.batches.iter().flatten();
+    let proved = logged.filter(|env| env.validity_proof.is_some()).count();
+    assert_eq!(proved, envelopes.len());
     let check_with = |d: &VerifiedElectionData, v: Option<&dyn BallotValidator>, r: &Digest| {
         verify_ballot_counted(
             &c.trusted,
@@ -208,7 +210,7 @@ async fn verified_tally_and_voter_receipts() {
 
     // A mirror serving one altered ballot proof: only the ballot audit notices.
     let mut tampered = data.clone();
-    let proof = &mut tampered.evidence.ballot_proofs.as_mut().expect("proofs")[1][2];
+    let proof = (tampered.data.batches[1][2].validity_proof.as_mut()).expect("proof");
     let mid = proof.len() / 2;
     proof[mid] ^= 1;
     let mine = last[0].expect("voted");
@@ -225,6 +227,57 @@ async fn verified_tally_and_voter_receipts() {
         check_with(&tampered, audit, &mine)
     );
     eprintln!("total {:?}", t0.elapsed());
+    c.shutdown().await;
+}
+
+/// Audit test 10: with `cost_from_weight` the cost limit is the census weight the hub and the
+/// wardens supply. Weights 1 and 3 each spend their whole weight and are counted; a weight-1
+/// voter's ballot of cost 3, validly proved for weight 3, is refused at admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_cost_from_weight_is_the_census_weight() {
+    let c = Cluster::start_with("verified-cost-weight", NU, verified(patient())).await;
+    let mut rng = StdRng::seed_from_u64(0xF0_1F);
+    let cost_mode = BallotMode {
+        max_value_sum: 0,
+        cost_from_weight: true,
+        weighted: false,
+        ..mode()
+    };
+    let e = (c.create_election(&mut rng, THETA, cost_mode, 3, &[1, 3, 3, 1])).await;
+    let ballots = vec![
+        (0, vec![1, 0, 0, 0, 0, 0, 0, 0]),
+        (1, vec![1, 1, 1, 0, 0, 0, 0, 0]),
+        (2, vec![0, 0, 3, 0, 0, 0, 0, 0]),
+        (3, vec![0, 0, 0, 0, 0, 0, 0, 1]),
+    ];
+    let envelopes: Vec<BallotEnvelope> = build_ballots(&e, &ballots, 700)
+        .into_iter()
+        .map(|(env, _)| env)
+        .collect();
+    let (v, over) = (&e.voters[3], [1, 1, 1, 0, 0, 0, 0, 0]);
+    let refused = build_ballot(&e.circuit, &e.keys, &v.sk, &over, v.weight, &mut rng);
+    assert!(refused.is_err(), "cost 3 at weight 1: {refused:?}");
+    let refused = build_ballot(&e.circuit, &e.keys, &v.sk, &over, 4, &mut rng);
+    assert!(matches!(refused, Err(ProveError::Weight)), "{refused:?}");
+    let forged =
+        build_ballot(&e.circuit, &e.keys, &v.sk, &over, 3, &mut rng).expect("proof at weight 3");
+    assert_eq!(
+        c.reject(&e, vec![forged]).await,
+        vec![(0, AdmissionError::InvalidProof)]
+    );
+    c.submit(&e, envelopes).await;
+    let tally = close_and_tally(&c, &e, &ballots).await;
+    let out = verify_verified_election(
+        &c.client,
+        &e.id(),
+        &c.trusted,
+        &WardensTallyVerifier,
+        &WardensComplaintVerifier,
+        Some(&auditor(&e)),
+    )
+    .await
+    .expect("verify verified election");
+    assert_eq!(out.tally, tally);
     c.shutdown().await;
 }
 
@@ -308,15 +361,7 @@ async fn verified_lying_wardens_are_rejected() {
     };
     let c = Cluster::start_with("verified-lying", NU, setup).await;
     let mut rng = StdRng::seed_from_u64(0xF0_13);
-    let e = (c.create_election(
-        &mut rng,
-        THETA,
-        mode(),
-        MAX_WEIGHT,
-        Level::L0,
-        &WEIGHTS[..6],
-    ))
-    .await;
+    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..6])).await;
     let ballots = first_votes(6);
     let envelopes = build_ballots(&e, &ballots, 300);
     c.submit(&e, envelopes.into_iter().map(|(env, _)| env).collect())
@@ -366,7 +411,7 @@ async fn verified_lying_wardens_are_rejected() {
 }
 
 /// A hub that alters one bit of `e` in its custody offer (package bytes changed, original
-/// proof) gets no ack: each warden's `StarkValidator` refuses the batch.
+/// signature and proof) gets no ack: each warden refuses the batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_altered_e_gets_no_custody() {
     let setup = Setup {
@@ -378,15 +423,7 @@ async fn verified_altered_e_gets_no_custody() {
     };
     let c = Cluster::start_with("verified-altered-e", NU, setup).await;
     let mut rng = StdRng::seed_from_u64(0xF0_14);
-    let e = (c.create_election(
-        &mut rng,
-        THETA,
-        mode(),
-        MAX_WEIGHT,
-        Level::L0,
-        &WEIGHTS[..2],
-    ))
-    .await;
+    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..2])).await;
     let envelopes = build_ballots(&e, &first_votes(2), 400);
     let req = SubmitBatch {
         election_id: e.id(),
@@ -413,15 +450,7 @@ async fn verified_replayed_package_is_refused() {
     };
     let c = Cluster::start_with("verified-replay", NU, setup).await;
     let mut rng = StdRng::seed_from_u64(0xF0_15);
-    let e = (c.create_election(
-        &mut rng,
-        THETA,
-        mode(),
-        MAX_WEIGHT,
-        Level::L0,
-        &WEIGHTS[..3],
-    ))
-    .await;
+    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..3])).await;
     let mut ballots = first_votes(3);
     ballots.push((0, vec![3, 3, 3, 3, 0, 0, 0, 0]));
     let envelopes: Vec<BallotEnvelope> = build_ballots(&e, &ballots, 500)
@@ -433,7 +462,9 @@ async fn verified_replayed_package_is_refused() {
     let audit = auditor(&e);
     for env in [&envelopes[0], &envelopes[3]] {
         let pkg = parse_package(&e.policy.wardens, &env.package).expect("package");
-        (audit.check(&e.policy.wardens, &pkg, env.validity_proof.as_deref())).expect("valid proof");
+        let w = e.weight_of(&pkg.voter_id);
+        (audit.check(&e.policy.wardens, &pkg, w, env.validity_proof.as_deref()))
+            .expect("valid proof");
     }
     let req = SubmitBatch {
         election_id: e.id(),
@@ -522,15 +553,7 @@ async fn verified_bad_ciphertexts_are_rejected_at_admission_by_proven_complaints
     let t0 = Instant::now();
     let c = Cluster::start_with("verified-complaints", NU, verified(patient())).await;
     let mut rng = StdRng::seed_from_u64(0xF0_1A);
-    let e = (c.create_election(
-        &mut rng,
-        THETA,
-        mode(),
-        MAX_WEIGHT,
-        Level::L0,
-        &WEIGHTS[..9],
-    ))
-    .await;
+    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..9])).await;
     let honest_votes = first_votes(6);
     let honest: Vec<BallotEnvelope> = build_ballots(&e, &honest_votes, 600)
         .into_iter()
@@ -548,7 +571,9 @@ async fn verified_bad_ciphertexts_are_rejected_at_admission_by_proven_complaints
     let audit = auditor(&e);
     for env in &bad {
         let pkg = parse_package(&e.policy.wardens, &env.package).expect("package");
-        (audit.check(&e.policy.wardens, &pkg, env.validity_proof.as_deref())).expect("valid proof");
+        let w = e.weight_of(&pkg.voter_id);
+        (audit.check(&e.policy.wardens, &pkg, w, env.validity_proof.as_deref()))
+            .expect("valid proof");
     }
     eprintln!("9 ballot proofs in {:?}", t0.elapsed());
     let targets: [&[u8]; 3] = [&[1, 2], &[3, 4], &[4, 5]];
@@ -658,15 +683,7 @@ async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
     };
     let c = Cluster::start_with("verified-lying-nack", NU, setup).await;
     let mut rng = StdRng::seed_from_u64(0xF0_1D);
-    let e = (c.create_election(
-        &mut rng,
-        THETA,
-        mode(),
-        MAX_WEIGHT,
-        Level::L0,
-        &WEIGHTS[..4],
-    ))
-    .await;
+    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..4])).await;
     let ballots = first_votes(4);
     let envelopes: Vec<BallotEnvelope> = build_ballots(&e, &ballots, 900)
         .into_iter()
@@ -729,15 +746,7 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
     const OFFLINE: u8 = 5;
     let mut c = Cluster::start_with("verified-residual", NU, verified(patient())).await;
     let mut rng = StdRng::seed_from_u64(0xF0_1E);
-    let e = (c.create_election(
-        &mut rng,
-        THETA,
-        mode(),
-        MAX_WEIGHT,
-        Level::L0,
-        &WEIGHTS[..6],
-    ))
-    .await;
+    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..6])).await;
     let honest_votes = first_votes(4);
     let honest: Vec<BallotEnvelope> = build_ballots(&e, &honest_votes, 1000)
         .into_iter()
@@ -889,15 +898,7 @@ async fn verified_forged_complaint_is_refused() {
     };
     let c = Cluster::start_with("verified-forged-complaint", NU, setup).await;
     let mut rng = StdRng::seed_from_u64(0xF0_1B);
-    let e = (c.create_election(
-        &mut rng,
-        THETA,
-        mode(),
-        MAX_WEIGHT,
-        Level::L0,
-        &WEIGHTS[..4],
-    ))
-    .await;
+    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..4])).await;
     let ballots = first_votes(4);
     let envelopes: Vec<BallotEnvelope> = build_ballots(&e, &ballots, 700)
         .into_iter()
@@ -965,15 +966,7 @@ async fn verified_one_warden_down_at_close_finishes_on_the_quorum() {
     }));
     let mut c = Cluster::start_with("verified-down", NU, setup).await;
     let mut rng = StdRng::seed_from_u64(0xF0_1C);
-    let e = (c.create_election(
-        &mut rng,
-        THETA,
-        mode(),
-        MAX_WEIGHT,
-        Level::L0,
-        &WEIGHTS[..4],
-    ))
-    .await;
+    let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..4])).await;
     let ballots = first_votes(4);
     let envelopes: Vec<BallotEnvelope> = build_ballots(&e, &ballots, 800)
         .into_iter()
