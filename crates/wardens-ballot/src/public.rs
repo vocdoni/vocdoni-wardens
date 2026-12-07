@@ -1,4 +1,4 @@
-//! Public values layout of the T_tmss instance (spec F6, plan §Public values).
+//! Public values layout of the T_tmss instance (circuit STATEMENT.md §Public values).
 //!
 //! One field element each: params_digest as 8 words; eid, voter_id, nonce as 32 bytes each;
 //! ctx as 8 words; the package digest as 8 words; `e_{i,l}` warden-major (`Package.e` order);
@@ -18,7 +18,7 @@ pub const PV_EID: usize = 8;
 pub const PV_VOTER_ID: usize = 40;
 /// Offset of the nonce bytes.
 pub const PV_NONCE: usize = 72;
-/// Offset of the ballot context words, `ballot_ctx(eid, voter_id, nonce)` (F10, F14).
+/// Offset of the ballot context words, `ballot_ctx(eid, voter_id, nonce)`.
 pub const PV_CTX: usize = 104;
 /// Offset of the words of `pkg_digest(package_bytes(pkg))`, the digest the hub computes. No
 /// constraint reads them: only the transcript binds them, and with them the ciphertexts.

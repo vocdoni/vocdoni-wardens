@@ -1,4 +1,4 @@
-//! Browser ballot prover (audit F13): `prove(policy, package, witness, weight)` returns the proof
+//! Browser ballot prover: `prove(policy, package, witness, weight)` returns the proof
 //! bytes `ElectionCircuit::verify` accepts for the voter's census `weight`, which the voter gets
 //! from the organizer or the census list. The package is built natively; building it in WASM is
 //! a follow-up. `scripts/wasm-bench.sh` times it in Node and natively.

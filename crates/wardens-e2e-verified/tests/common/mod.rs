@@ -1,5 +1,5 @@
 //! Shared e2e harness: a real hub with a `StarkValidator` and ν warden nodes in this process,
-//! and the election setup in the order of spec F5 (eid, weighted census, policy).
+//! and the election setup in order (eid, weighted census, policy).
 // Each test binary uses its own subset of the harness.
 #![allow(dead_code)]
 
@@ -304,7 +304,7 @@ impl Cluster {
         .await;
     }
 
-    /// Creates an election in the F5 order (eid, census with voter `i` at `weights[i]`, sorted
+    /// Creates an election in order (eid, census with voter `i` at `weights[i]`, sorted
     /// by voter id, params and policy, the policy's census check, validator registration,
     /// `CreateElection`) and waits for the verified key set and the `Ready` state.
     pub async fn create_election(

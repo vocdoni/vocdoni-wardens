@@ -1,4 +1,4 @@
-//! Packing of votes into field elements (spec §Packing, F6, F12).
+//! Packing of votes into field elements.
 //!
 //! Field j goes to lane `j / k`, slot `j % k`, as `t_j · 2^(B·slot)` with
 //! `t_j = weighted ? weight · v_j : v_j`. `B` is the bit length of the largest slot tally, so
@@ -180,7 +180,7 @@ impl Packing {
     }
 
     /// Splits each lane tally into its `k` slots of `B` bits: the per-field tally sums. A set bit
-    /// above `k·B` or a non-zero slot beyond field `n−1` is an error, never truncated (F12).
+    /// above `k·B` or a non-zero slot beyond field `n−1` is an error, never truncated.
     pub fn decode_tally(
         &self,
         num_fields: u8,
@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn oversized_tally_is_rejected_without_overflow() {
-        // F6: T_max ≈ 2^72 must not wrap into an accepted packing.
+        // T_max ≈ 2^72 must not wrap into an accepted packing.
         let m = mode(1, (1 << 20) - 1, true);
         assert_eq!(
             Packing::derive(&m, MAX_CENSUS_WEIGHT, 1_000_000),

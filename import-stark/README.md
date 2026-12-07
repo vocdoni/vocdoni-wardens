@@ -308,12 +308,11 @@ packages; each package it NACKed that is logged without its valid complaint is a
 a voter with `max_rejected_per_voter` (3) rejected packages has the next ones refused
 (`TooManyRejected`).
 
-Two voters sending bad ciphertexts to disjoint sets of ν − θ wardens cannot fail the election
-(wardens gate audit H1): one valid complaint rejects a package, and every warden that cannot open
-it can prove one, so every warden can open every logged package unless it missed that package's
-admission. A lying warden gains nothing:
-its complaint over an honest package does not verify, and the hub refuses it for the rest of the
-election.
+Two voters sending bad ciphertexts to disjoint sets of ν − θ wardens cannot fail the election:
+one valid complaint rejects a package, and every warden that cannot open it can prove one, so every
+warden can open every logged package unless it missed that package's admission. A lying warden
+gains nothing: its complaint over an honest package does not verify, and the hub refuses it for the
+rest of the election.
 
 The residual is what reaches the close: every bad final package logged without its targeted
 warden's proof. That is a package logged while the warden was offline at its admission (it proves

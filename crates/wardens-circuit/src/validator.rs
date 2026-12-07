@@ -1,4 +1,4 @@
-//! `StarkValidator`: the hub's `BallotValidator` (spec F4). One instance serves every election
+//! `StarkValidator`: the hub's `BallotValidator`. One instance serves every election
 //! of the hub; the operator registers each election's policy before the election is created
 //! and again after a restart. An unregistered election fails closed.
 

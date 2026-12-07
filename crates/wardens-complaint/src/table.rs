@@ -59,7 +59,7 @@ impl<F: Field> BaseAir<F> for CplTable {
         self.inner_width() + RING_MAIN
     }
 
-    /// All own columns of the tables with transitions (F1); `KeccakAir`'s list for T_keccak.
+    /// All own columns of the tables with transitions; `KeccakAir`'s list for T_keccak.
     fn main_next_row_columns(&self) -> Vec<usize> {
         match self {
             Self::Cpoly(_) => (0..CPOLY_WIDTH).collect(),

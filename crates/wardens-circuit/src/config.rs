@@ -246,7 +246,7 @@ mod tests {
     use crate::statement::Statement;
     use crate::wire::{decode_proof, encode_proof};
 
-    /// F2's (ν, θ, n, max_weight, L): the bound depends only on the largest height and on log2
+    /// Shapes (ν, θ, n, max_weight, L): the bound depends only on the largest height and on log2
     /// of the summed widths, and these reach every Keccak height (ν = 5, 6, 10, 11), the widest
     /// T_tmss (L = 6) and the widest T_ballot (n = 8).
     const SHAPES: [(u8, u8, u8, u64, u8); 9] = [
@@ -289,7 +289,7 @@ mod tests {
         conj >= 100.0 && ldr >= MIN_PROVEN_LDR_BITS
     }
 
-    /// F2: conjectured >= 100 bits and the profile's proven list-decoding floor on the real
+    /// Conjectured >= 100 bits and the profile's proven list-decoding floor on the real
     /// tables, LogUp fingerprint term included; one query fewer fails at some shape.
     #[test]
     fn security_bound_holds_on_supported_shapes() {

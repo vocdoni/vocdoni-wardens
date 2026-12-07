@@ -230,7 +230,7 @@ async fn verified_tally_and_voter_receipts() {
     c.shutdown().await;
 }
 
-/// Audit test 10: with `cost_from_weight` the cost limit is the census weight the hub and the
+/// With `cost_from_weight` the cost limit is the census weight the hub and the
 /// wardens supply. Weights 1 and 3 each spend their whole weight and are counted; a weight-1
 /// voter's ballot of cost 3, validly proved for weight 3, is refused at admission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -545,7 +545,7 @@ async fn wait_status<T>(
     .await
 }
 
-/// Gate audit H1 at admission: voters 6-8 send fresh, flipped and copied (from voter 0) `ct_i` to
+/// At admission, voters 6-8 send fresh, flipped and copied (from voter 0) `ct_i` to
 /// wardens {1, 2}, {3, 4} and {4, 5}. The six honest ballots of the batch are logged at once, each
 /// bad one is rejected by a real complaint proof during voting, and voter 0 is counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

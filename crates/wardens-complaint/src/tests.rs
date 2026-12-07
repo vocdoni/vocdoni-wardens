@@ -22,7 +22,7 @@ use crate::Val;
 use crate::cpoly::*;
 use crate::groups::with_disabled;
 use crate::hash::*;
-use crate::native::tests::{encaps, keypair, l3_ciphertexts};
+use crate::native::tests::{differential_ciphertexts, encaps, keypair};
 use crate::native::*;
 use crate::proof::*;
 
@@ -299,14 +299,14 @@ fn copied_ciphertext_is_a_valid_complaint_revealing_nothing() {
     }
 }
 
-/// Audit L3 ciphertexts: the trace's `eqC` and the G row's `K'` against ml-kem's Decaps.
+/// The differential ciphertexts: the trace's `eqC` and the G row's `K'` against ml-kem's Decaps.
 #[test]
 fn decaps_differential_in_the_circuit() {
     let (seed, pk) = keypair(22);
     let (_, other) = keypair(23);
     let sk = SecretKey::from_seed(&seed, &pk).unwrap();
     let dk = KemDecapsKey::from_seed(&seed);
-    for (what, ct) in l3_ciphertexts(&pk, &other) {
+    for (what, ct) in differential_ciphertexts(&pk, &other) {
         let p = Public::new(&pk.ek, &ct, INDEX, &CTX, &[0x5A; 32]).unwrap();
         let (cv, hv) = Witness::new(&p, sk.clone()).values(&p);
         let t = traces(&p, &cv, &hv);
@@ -330,7 +330,7 @@ fn decaps_differential_in_the_circuit() {
 fn tie_and_all_ff_ciphertexts_are_valid_complaints() {
     let (seed, pk) = keypair(22);
     let (_, other) = keypair(23);
-    for (what, ct) in l3_ciphertexts(&pk, &other) {
+    for (what, ct) in differential_ciphertexts(&pk, &other) {
         if what != "decompress ties" && what != "all 0xFF" {
             continue;
         }

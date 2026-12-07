@@ -1,4 +1,4 @@
-//! The vendored p3-goldilocks equals upstream 0.8.0 except for the recorded Poseidon removals (F3).
+//! The vendored p3-goldilocks equals upstream 0.8.0 except for the recorded Poseidon removals.
 
 #[test]
 fn vendored_goldilocks_matches_upstream() {

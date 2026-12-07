@@ -1,4 +1,4 @@
-//! Policy parameters and digests (spec §"Election parameters and binding", F8).
+//! Policy parameters and digests.
 use serde::{Deserialize, Serialize};
 use wardens_protocol::params::{CensusEntry, ElectionParams, MAX_NU};
 
@@ -100,7 +100,7 @@ impl StarkElectionParams {
         self.packing
     }
 
-    /// Mode bounds, packing (recomputed and compared), ν/θ and the wardens shape (plan T4).
+    /// Mode bounds, packing (recomputed and compared), ν/θ and the wardens shape.
     pub fn validate(&self) -> Result<(), PolicyError> {
         let packing = Packing::derive(&self.mode, self.max_weight, self.wardens.census_size)?;
         if packing != self.packing {
@@ -136,7 +136,7 @@ impl StarkElectionParams {
         Ok(())
     }
 
-    /// `params_digest = blake3::derive_key(PARAMS_DIGEST_CONTEXT, enc)` (F8).
+    /// `params_digest = blake3::derive_key(PARAMS_DIGEST_CONTEXT, enc)`.
     pub fn digest(&self) -> [u8; 32] {
         blake3::derive_key(PARAMS_DIGEST_CONTEXT, &self.digest_input())
     }
@@ -449,7 +449,7 @@ mod tests {
         StarkElectionParams::new(w, m, 100).unwrap()
     }
 
-    /// Audit F1: a census weight above `max_weight` is refused before the election exists, as
+    /// A census weight above `max_weight` is refused before the election exists, as
     /// is a census the params do not commit to and a weight above 1 in an unverified election.
     #[test]
     fn check_census_refuses_weights_above_max_weight() {

@@ -745,7 +745,7 @@ mod tests {
         assert_caught_by(BAL_MAX, &a, fill_trace(&a, &[5, 6], 10));
     }
 
-    /// The cheat verifies once `group` is off: `group` alone rejects it (audit F14).
+    /// The cheat verifies once `group` is off: `group` alone rejects it.
     fn assert_killed_by(group: &'static str, air: &BallotAir, trace: RowMajorMatrix<Val>) {
         let tuple = sent_tuple(air, &trace);
         with_disabled(&[group], || run(air, trace, tuple)).unwrap();
@@ -829,7 +829,7 @@ mod tests {
         with_disabled(&[BUS_BALLOT], || run(&a, trace, tuple)).unwrap();
     }
 
-    /// AC9(b) on T_ballot: its published terminal hides the `ballot_out` sum with the ring on,
+    /// On T_ballot, its published terminal hides the `ballot_out` sum with the ring on,
     /// and equals the recomputation from public challenges with the ring off.
     #[test]
     fn ac9b_ballot_terminal_masked() {

@@ -1,4 +1,4 @@
-//! Native SHAKE256 schedule of the per-warden streams (package v3, spec §Byte formats): one
+//! Native SHAKE256 schedule of the per-warden streams (package v3): one
 //! Keccak-f permutation per warden, in T_tmss row order. Each input is a fresh state holding one
 //! padded rate block; lanes 17..24 (the capacity) are zero.
 use wardens_crypto::{Fp, ballot_ctx, shake_header};
@@ -77,7 +77,7 @@ pub fn rate_block(index: u8, key: &[u8; 32], ctx: &[u8; 32]) -> Zeroizing<[u8; R
 }
 
 /// The stream permutation of wardens 1..=ν (`keys[i-1]`), in T_tmss row order; ctx is computed
-/// here from the package's public fields (F10).
+/// here from the package's public fields.
 pub fn shake_schedule(
     eid: &[u8; 32],
     voter_id: &[u8; 32],
@@ -201,7 +201,7 @@ mod tests {
         (keys, dks)
     }
 
-    /// AC3: the schedule reproduces wardens' `warden_stream`, the built package and
+    /// The schedule reproduces wardens' `warden_stream`, the built package and
     /// `open_share`, byte for byte.
     #[test]
     fn schedule_reproduces_built_packages() {
@@ -243,8 +243,8 @@ mod tests {
         }
     }
 
-    /// Values from Python `hashlib.shake_256`, not from this code: wardens 1 and 3 are the audit's
-    /// (§4.11) and wardens `tests/shake_kat.rs`'s, warden 16 comes from the same script.
+    /// Values from Python `hashlib.shake_256`, not from this code: wardens 1 and 3 are those of
+    /// wardens `tests/shake_kat.rs`, warden 16 comes from the same script.
     #[test]
     fn known_answer_vectors() {
         let (eid, vid, nonce, key) = ([0x11; 32], [0x22; 32], [0x33; 32], [0x44u8; 32]);

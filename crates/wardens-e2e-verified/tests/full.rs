@@ -1,4 +1,4 @@
-//! Full run (spec G6, AC6) of a plain election, every census weight 1: STARK-checked admission
+//! Full run of a plain election, every census weight 1: STARK-checked admission
 //! by a real hub, five warden nodes and a tally with last-vote-wins.
 
 mod common;

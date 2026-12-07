@@ -13,7 +13,7 @@ pub const VALUE_BITS: u32 = 20;
 /// Every cost, sum and comparison operand of a valid mode is below `2^INT_BITS`.
 pub const INT_BITS: u32 = 62;
 
-/// Ballot rules of an election, after davinci's ballot mode without `group_size` (spec F12).
+/// Ballot rules of an election, after davinci's ballot mode without `group_size`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BallotMode {
     pub num_fields: u8,
@@ -49,7 +49,7 @@ pub enum BallotError {
 }
 
 impl BallotMode {
-    /// The mode part of the policy checks (spec "Integer safety", F12); every product in u128.
+    /// The mode part of the policy checks; every product in u128.
     pub fn validate(&self, max_weight: u64) -> Result<(), PolicyError> {
         if self.num_fields == 0 || self.num_fields > MAX_NUM_FIELDS {
             return Err(PolicyError::NumFields);

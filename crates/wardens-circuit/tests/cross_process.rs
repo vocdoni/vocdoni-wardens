@@ -1,4 +1,4 @@
-//! AC10(a) on the real statement: a ballot proof verifies in another process that rebuilt the
+//! On the real statement, a ballot proof verifies in another process that rebuilt the
 //! circuit and its setup from the policy bytes alone, so nothing is shared in memory with the
 //! prover. The parent re-runs this test binary to verify.
 

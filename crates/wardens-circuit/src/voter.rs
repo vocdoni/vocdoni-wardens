@@ -12,7 +12,7 @@ use crate::config::ProverConfig;
 
 /// Packs `votes` with the voter's census `weight` (from the organizer or the census list),
 /// builds the package, proves it and signs the envelope. The proof is verified before
-/// returning: one invalid envelope rejects its whole batch at the hub (spec F9).
+/// returning: one invalid envelope rejects its whole batch at the hub.
 pub fn build_ballot<R: CryptoRng + ?Sized>(
     c: &ElectionCircuit,
     keys: &VerifiedKeySet,

@@ -48,7 +48,7 @@ with `r_k` a fresh secret 256-bit salt from OS randomness. That is `72 + 8L ≤ 
   `mask_v` reduced soundly. `S_k = 0` at `k = 0`, or `C_k` opens to `S_k` (canonical u64 lanes) under
   `T` and `k`. `C_{k+1}` opens to `S_{k+1}` under `T` and `k + 1`, or `S_{k+1} = S`.
 
-The relation reads the authenticated `e` (public, the GPT Astra audit's point). A wrong `K` cannot
+The relation reads the authenticated `e` (public). A wrong `K` cannot
 satisfy `h_v`, so the share `s_v = e_v − mask_v` is the one the voter's ballot STARK bound.
 
 **API** (`chunk.rs`), shaped for the wardens integration:
@@ -307,7 +307,6 @@ capacity; `--max-gb` (default 20) refuses a size whose estimated LDE is larger.
 - The stream header is `wardens_crypto::shake_header`, and a test checks `native::open` against
   `wardens_crypto::warden_stream` and the ballot circuit's `shake_ref`. Kind 5 (boundary commitments)
   is tally-only: `native::tally_header` builds it locally from the same `76 02` prefix.
-- Only L ≤ 6 (one squeeze block). L = 7, 8 would need a second squeeze row per ballot, as in the v3
-  design's S3 step.
+- Only L ≤ 6 (one squeeze block). L = 7, 8 would need a second squeeze row per ballot.
 - Not done: proof aggregation or recursion (a recursive or folding layer would make the total proof and
   verify time constant in `N`), a WASM build, a constant-time review of the native code.

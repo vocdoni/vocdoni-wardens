@@ -1,11 +1,11 @@
-//! AC3 and audit F14: every constraint group of STATEMENT.md is wired to a kill switch, has a
+//! Every constraint group of STATEMENT.md is wired to a kill switch, has a
 //! negative test `neg_<id_snake>_…` and a test that turns its switch off; the mandatory groups
 //! (R-SHA, R-PACK, R-MASK, R-COM and R-W) also have a `kill_<id_snake>_…` test.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Sections whose every group needs a `kill_` test (audit F14).
+/// Sections whose every group needs a `kill_` test.
 const KILL_SECTIONS: [&str; 5] = ["R-SHA", "R-PACK", "R-MASK", "R-COM", "R-W"];
 
 /// Test helpers that run their body with group switches off; `with_ring_disabled` takes none.

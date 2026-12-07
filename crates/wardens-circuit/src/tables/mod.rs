@@ -19,7 +19,7 @@ pub enum Table {
     Ballot(ballot::BallotAir),
     Tmss(tmss::TmssAir),
     Keccak(keccak::KeccakTable),
-    /// Test stand-in for the `ballot_out` receiver, playing the verifier (F11).
+    /// Test stand-in for the `ballot_out` receiver, playing the verifier.
     #[cfg(test)]
     BallotSink(ballot::BallotSink),
 }
@@ -74,7 +74,7 @@ impl<F: Field> BaseAir<F> for Table {
         self.inner_width() + RING_MAIN
     }
 
-    /// F1: the own columns for T_tmss, the one table with transition constraints of its own,
+    /// The own columns for T_tmss, the one table with transition constraints of its own,
     /// `KeccakAir`'s list for Keccak, `[]` otherwise.
     fn main_next_row_columns(&self) -> Vec<usize> {
         match self {
@@ -91,7 +91,7 @@ impl<F: Field> BaseAir<F> for Table {
         }
     }
 
-    /// Only T_tmss has public values (F6).
+    /// Only T_tmss has public values.
     fn num_public_values(&self) -> usize {
         match self {
             Self::Tmss(a) => a.num_public_values(),
@@ -110,7 +110,7 @@ impl<F: Field> BaseAir<F> for Table {
         self.inner_preprocessed_width() + RING_PRE
     }
 
-    /// F1: no table reads a preprocessed next row; transition selectors are stored shifted.
+    /// No table reads a preprocessed next row; transition selectors are stored shifted.
     fn preprocessed_next_row_columns(&self) -> Vec<usize> {
         vec![]
     }

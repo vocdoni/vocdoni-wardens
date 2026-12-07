@@ -1,4 +1,4 @@
-//! Blind lookup ring joining every table (F1). batch-stark publishes each table's LogUp terminal
+//! Blind lookup ring joining every table. batch-stark publishes each table's LogUp terminal
 //! unmasked, so every table also sends a fresh random pair `(rho0, rho1)` on the `blind` bus on
 //! row 0 and receives the previous table's pair (ring order = instance order) on row 1. Each
 //! terminal is then uniform among vectors summing to zero, which is all a proof reveals.

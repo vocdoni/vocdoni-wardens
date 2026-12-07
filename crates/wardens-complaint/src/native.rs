@@ -568,9 +568,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The ciphertexts of audit L3 (Decaps differential): native Decaps, with `z = seed[32..64]`,
+    /// The Decaps differential ciphertexts: native Decaps, with `z = seed[32..64]`,
     /// equals ml-kem's on each, valid or not.
-    pub(crate) fn l3_ciphertexts(
+    pub(crate) fn differential_ciphertexts(
         pk: &PublicKey,
         other: &PublicKey,
     ) -> Vec<(&'static str, Vec<u8>)> {
@@ -610,7 +610,7 @@ pub(crate) mod tests {
         let sk = SecretKey::from_seed(&seed, &pk).unwrap();
         let dk = ml_dk(&seed);
         assert_eq!(dk.encapsulation_key().to_bytes().as_slice(), &pk.ek[..]);
-        for (what, ct) in l3_ciphertexts(&pk, &other) {
+        for (what, ct) in differential_ciphertexts(&pk, &other) {
             let want = dk.decapsulate(&ct.as_slice().try_into().unwrap());
             let c = Ciphertext::from_bytes(&ct).unwrap();
             assert_eq!(&decaps(&pk, &sk, &c)[..], want.as_slice(), "{what}");

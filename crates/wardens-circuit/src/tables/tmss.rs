@@ -958,7 +958,7 @@ mod tests {
         }
     }
 
-    /// Audit F14: with `MASK-E` off the delta attack verifies, so `MASK-E` is what stops it.
+    /// With `MASK-E` off the delta attack verifies, so `MASK-E` is what stops it.
     #[test]
     fn kill_mask_e_delta_attack_verifies() {
         for g0 in [0u64, 1] {

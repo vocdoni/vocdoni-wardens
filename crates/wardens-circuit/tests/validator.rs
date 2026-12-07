@@ -1,4 +1,4 @@
-//! `StarkValidator` and the ballot prover (AC2, AC4, AC10b).
+//! `StarkValidator` and the ballot prover.
 
 use ballot::mode::BallotMode;
 use ballot::testing::fixture;
@@ -65,7 +65,7 @@ fn unregistered_election_is_rejected() {
     }
 }
 
-/// AC2, AC4 and AC10b on the statement.
+/// Honest, refused and repeated ballot proofs on the real statement.
 mod ballot_proof {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, OnceLock};
@@ -394,7 +394,7 @@ mod ballot_proof {
         }
     }
 
-    /// F12: 1 000 single-byte mutations at seeded positions and values; each is rejected
+    /// 1 000 single-byte mutations at seeded positions and values; each is rejected
     /// and none panics (checked without the validator's own `catch_unwind`).
     #[test]
     fn ac4_single_byte_mutations() {
@@ -412,7 +412,7 @@ mod ballot_proof {
         }
     }
 
-    /// AC10b and R-T9a-1: two production proofs of one witness differ, in bytes and in the
+    /// Two production proofs of one witness differ, in bytes and in the
     /// LogUp terminal of every table (the prover fills the ring from OS entropy).
     #[test]
     fn two_proofs_of_one_witness_differ_in_every_terminal() {
@@ -435,7 +435,7 @@ mod ballot_proof {
         }
     }
 
-    /// Audit test 6: a proof made for weight `w` fails against every census weight `w' != w`,
+    /// A proof made for weight `w` fails against every census weight `w' != w`,
     /// in the STARK for `w'` within `[1, max_weight]` and natively outside it.
     #[test]
     fn ac4_proof_for_another_weight() {
@@ -511,7 +511,7 @@ mod shapes {
 
     use super::*;
 
-    /// AC3: honest proofs at every T_keccak height (128, 256 and 512 rows), up to the largest
+    /// Honest proofs at every T_keccak height (128, 256 and 512 rows), up to the largest
     /// committee (θ = ⌈ν/2⌉, n = 8).
     #[test]
     fn honest_proofs_across_committee_sizes() {

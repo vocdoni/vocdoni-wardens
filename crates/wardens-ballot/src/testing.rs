@@ -261,7 +261,7 @@ mod tests {
             Some(&max)
         );
         use LayoutError as E;
-        // Audit F1: 0, max_weight + 1 and p + 1 are refused natively.
+        // 0, max_weight + 1 and p + 1 are refused natively.
         for w in [0, max + 1, wardens_crypto::P + 1] {
             assert_eq!(
                 public_values(&f.policy, &pkg, w),

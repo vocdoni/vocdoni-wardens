@@ -245,7 +245,7 @@ impl ElectionCircuit {
     }
 
     /// Public values of every instance: only T_tmss has any, built from the package, the
-    /// census weight and the policy (F6).
+    /// census weight and the policy.
     fn instance_pvs(
         &self,
         st: &Statement,
@@ -301,8 +301,8 @@ impl ElectionCircuit {
     }
 }
 
-/// The prover's paths with the native checks bypassed, and AC9 on every table of the batch
-/// (F13: unit tests, they need the secret traces).
+/// The prover's paths with the native checks bypassed, and terminal hiding on every table of
+/// the batch: unit tests, as they need the secret traces.
 #[cfg(test)]
 mod prover_tests {
     use std::sync::{Arc, OnceLock};
@@ -367,7 +367,7 @@ mod prover_tests {
         assert!(matches!(st.tables[2], Table::Keccak(_)));
     }
 
-    /// Audit F1: the prover refuses a weight outside `[1, max_weight]` and one its package was
+    /// The prover refuses a weight outside `[1, max_weight]` and one its package was
     /// not packed with; the verifier refuses one outside the range before decoding.
     #[test]
     fn weight_outside_the_range_is_refused_natively() {
@@ -404,7 +404,7 @@ mod prover_tests {
         (pkg, Proved { proof, traces })
     }
 
-    /// Audit test 6: a trace whose weight differs from the public weight is rejected by `TMSS-W`.
+    /// A trace whose weight differs from the public weight is rejected by `TMSS-W`.
     #[test]
     fn neg_tmss_w_trace_weight_differs_from_public() {
         let c = circuit();
@@ -431,7 +431,7 @@ mod prover_tests {
         });
     }
 
-    /// The verifier computes ctx from the package (F10, F14): a proof whose nonce and package
+    /// The verifier computes ctx from the package: a proof whose nonce and package
     /// digest are another package's but whose ctx is its own satisfies every constraint, as none
     /// reads the nonce or the digest, and is still rejected for that package.
     #[test]
@@ -507,7 +507,7 @@ mod prover_tests {
         );
     }
 
-    /// AC9(a): two proofs of one witness differ in bytes and in every table's terminal.
+    /// Two proofs of one witness differ in bytes and in every table's terminal.
     #[test]
     fn ac9a_every_terminal_differs_between_proofs() {
         let (pkg, w) = ballot(2, WEIGHT);
@@ -523,7 +523,7 @@ mod prover_tests {
         assert_ne!(bytes(&a), bytes(&b));
     }
 
-    /// AC9(b): with the ring on, no table publishes the terminal an observer recomputes
+    /// With the ring on, no table publishes the terminal an observer recomputes
     /// from the witness and the public challenges; with the ring off, every table does.
     #[test]
     fn ac9b_ring_masks_every_terminal() {
