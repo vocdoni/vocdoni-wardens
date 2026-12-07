@@ -787,11 +787,6 @@ and `--partial-grace-secs`. The batch queue has `--max-batch`, `--max-queued-bat
 `--batch-queue-wait-ms` and `--max-batch-waiters` (see "Limits"). Elections are created through
 `wardens-sdk`; there is no CLI for that besides the simulator.
 
-Upgrading a warden from a release without a schema version migrates `warden.db` once at startup,
-in one transaction that logs its start and end. It needs free disk of about twice the database
-(the file also ends about twice its size), so back up `warden.db` first. The migration cannot be
-undone: an older warden binary starts on a migrated database but fails every offer and open.
-
 Never upgrade a warden while an election it serves is live. Packages are stored as received, and a
 release with a new package version cannot open the old ones: after the upgrade the warden reports
 every stored package of the old version as `bad_transport`, which excludes those ballots.
