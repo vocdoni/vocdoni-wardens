@@ -25,8 +25,10 @@ use wardens_protocol::{ElectionId, WardenId};
 type Ws = WebSocketStream<TcpStream>;
 const WAIT: Duration = Duration::from_secs(15);
 
+/// WebSocket upgrades go to [`FakeWsHub::accept`]; any other request is the census GET of the
+/// key ceremony, answered with [`census_route`].
 struct FakeWsHub {
-    listener: TcpListener,
+    sessions: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<TcpStream>>,
     registry: TrustedWardens,
 }
 
@@ -34,9 +36,31 @@ impl FakeWsHub {
     async fn bind() -> (FakeWsHub, String) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2048];
+                    let n = loop {
+                        let n = tcp.peek(&mut head).await.unwrap_or(0);
+                        if n == 0 || head[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break n;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    };
+                    let text = String::from_utf8_lossy(&head[..n]).to_lowercase();
+                    if text.contains("upgrade: websocket") {
+                        let _ = tx.send(tcp);
+                    } else {
+                        answer_http(tcp, census_route).await;
+                    }
+                });
+            }
+        });
         (
             FakeWsHub {
-                listener,
+                sessions: tokio::sync::Mutex::new(rx),
                 registry: trusted_all(),
             },
             url,
@@ -45,7 +69,7 @@ impl FakeWsHub {
 
     /// Accepts the next warden connection and runs the hub side of the handshake.
     async fn accept(&self) -> (Ws, WardenId) {
-        let (tcp, _) = timeout(WAIT, self.listener.accept())
+        let tcp = timeout(WAIT, self.sessions.lock().await.recv())
             .await
             .expect("warden connected")
             .unwrap();
@@ -233,9 +257,11 @@ async fn kill_closes_every_warden_socket() {
     assert!(closed(&mut ws).await, "kill closes the session socket");
     // No reconnect after kill.
     assert!(
-        timeout(Duration::from_millis(800), hub.listener.accept())
-            .await
-            .is_err()
+        timeout(Duration::from_millis(800), async {
+            hub.sessions.lock().await.recv().await
+        })
+        .await
+        .is_err()
     );
     // The store is closed for this handle: a new run on the same dir starts cleanly.
     let (hub2, url2) = FakeWsHub::bind().await;
@@ -250,11 +276,9 @@ async fn kill_closes_every_warden_socket() {
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn inject_push_runs_through_the_election_queue() {
-    // No hub at all: the session loop keeps retrying while pushes are injected.
-    let url = {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("http://{}", l.local_addr().unwrap())
-    };
+    // No session (the hub refuses the WebSocket upgrade): the session loop keeps retrying
+    // while pushes are injected; the ceremony fetches the census over HTTP.
+    let url = http_server(census_route).await;
     let handle = run(config("session_inject", url)).await.unwrap();
     let e = election(&[0, 1, 2], 2, 2, 1, 2, 42);
     let r = handle.inject_push(e.ceremony_request()).await;
@@ -284,10 +308,7 @@ async fn wait_queues(handle: &WardenHandle, n: usize) {
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn terminal_election_releases_its_queue_and_a_later_push_is_still_handled() {
-    let url = {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("http://{}", l.local_addr().unwrap())
-    };
+    let url = http_server(census_route).await;
     let handle = run(config("session_release", url)).await.unwrap();
     let e = election(&[0, 1, 2], 2, 2, 1, 2, 44);
     let r = handle.inject_push(e.ceremony_request()).await;
@@ -376,28 +397,53 @@ async fn http_server(route: fn(&str) -> (u16, Vec<u8>)) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        while let Ok((mut tcp, _)) = listener.accept().await {
-            let mut req = Vec::new();
-            let mut buf = [0u8; 1024];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = tcp.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                req.extend_from_slice(&buf[..n]);
-            }
-            let text = String::from_utf8_lossy(&req);
-            let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let (status, body) = route(&path);
-            let head = format!(
-                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\ncontent-type: application/octet-stream\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = tcp.write_all(head.as_bytes()).await;
-            let _ = tcp.write_all(&body).await;
+        while let Ok((tcp, _)) = listener.accept().await {
+            answer_http(tcp, route).await;
         }
     });
     url
+}
+
+/// Reads one request head, answers `route(path)` and closes the connection.
+async fn answer_http(mut tcp: TcpStream, route: fn(&str) -> (u16, Vec<u8>)) {
+    let mut req = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tcp.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        req.extend_from_slice(&buf[..n]);
+    }
+    let text = String::from_utf8_lossy(&req);
+    let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let (status, body) = route(&path);
+    let head = format!(
+        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\ncontent-type: application/octet-stream\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = tcp.write_all(head.as_bytes()).await;
+    let _ = tcp.write_all(&body).await;
+}
+
+/// Seeds of the elections whose ceremony these tests run; their censuses depend only on it.
+const CEREMONY_SEEDS: [u64; 4] = [40, 41, 42, 44];
+
+/// `GET /census` of the elections of [`CEREMONY_SEEDS`]; anything else is 404.
+fn census_route(path: &str) -> (u16, Vec<u8>) {
+    for seed in CEREMONY_SEEDS {
+        let e = election(&[0, 1, 2], 2, 2, 1, 2, seed);
+        if path == wardens_protocol::wire::routes::census(&e.eid()) {
+            let body = wardens_protocol::wire::CensusResponse { census: e.census };
+            return (200, encode(&body).unwrap());
+        }
+    }
+    let e = ApiError {
+        code: ErrorCode::NotFound,
+        detail: "unknown election".into(),
+        batch_errors: vec![],
+    };
+    (404, encode(&e).unwrap())
 }
 
 /// Built once: `election` reads the wall clock, so two builds can differ across a second.

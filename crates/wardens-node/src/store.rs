@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyAck, LogEntryInfo};
 use wardens_protocol::complaint::complaint_digest;
 use wardens_protocol::freeze::Freeze;
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::params::{CensusEntry, ElectionParams};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage};
 use wardens_protocol::wire::{WardenToHub, decode, encode};
@@ -27,6 +27,15 @@ CREATE TABLE IF NOT EXISTS elections (
     secrets_destroyed INTEGER NOT NULL DEFAULT 0,
     created_at        INTEGER NOT NULL
 ) STRICT;
+
+-- The census, checked against the signed params before the key ceremony was answered: every
+-- offered or caught-up ballot is checked against it, never against what the hub serves later.
+CREATE TABLE IF NOT EXISTS census (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    voter_id    BLOB NOT NULL,
+    weight      INTEGER NOT NULL CHECK (weight >= 1),
+    PRIMARY KEY (election_id, voter_id)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS batches (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
@@ -174,8 +183,9 @@ pub enum StoreError {
 /// `bytes` and `status` in one `packages` row; [`open`] migrates it in place. Version 2 adds
 /// `freeze_ack`, which `NODE_SCHEMA` creates if missing; version 3 the `nonce` column; version 4
 /// the `complaints` queue, also created by `NODE_SCHEMA`; version 5 its `proof_digest` and
-/// `uploaded` columns and the `quarantine` table.
-pub const NODE_SCHEMA_VERSION: i64 = 5;
+/// `uploaded` columns and the `quarantine` table; version 6 the `census` table (`NODE_SCHEMA`).
+/// An election stored before version 6 has no census: its batches are refused.
+pub const NODE_SCHEMA_VERSION: i64 = 6;
 
 /// `packages` columns of the version 0 layout, in table order.
 const V0_PACKAGE_COLUMNS: [&str; 7] = [
@@ -235,7 +245,7 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     let from = schema_version(&tx)?;
     match from {
         NODE_SCHEMA_VERSION => return Ok(()),
-        0..=4 => {}
+        0..=5 => {}
         v => {
             return Err(StoreError::Schema(format!(
                 "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION})"
@@ -646,17 +656,20 @@ fn to32(v: Vec<u8>, what: &'static str) -> Result<Digest, StoreError> {
     v.try_into().map_err(|_| StoreError::Corrupt(what))
 }
 
+/// Stores a new election with its checked census, in one transaction.
 pub fn insert_election(
-    conn: &Connection,
+    conn: &mut Connection,
     params: &ElectionParams,
     organizer_sig: &[u8],
     index: u8,
     key_bytes: &[u8],
+    census: &[CensusEntry],
     now: u64,
 ) -> Result<(), StoreError> {
     let end = i64::try_from(params.end).map_err(|_| StoreError::Corrupt("end"))?;
     let now = i64::try_from(now).map_err(|_| StoreError::Corrupt("now"))?;
-    conn.execute(
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
@@ -670,7 +683,38 @@ pub fn insert_election(
             now
         ],
     )?;
+    {
+        let mut stmt =
+            tx.prepare("INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, ?3)")?;
+        for e in census {
+            let weight = i64::try_from(e.weight).map_err(|_| StoreError::Corrupt("weight"))?;
+            stmt.execute(params![
+                params.election_id.as_slice(),
+                e.voter_id.as_slice(),
+                weight
+            ])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
+}
+
+/// The stored census of an election, empty if none was stored.
+pub fn census(conn: &Connection, eid: &ElectionId) -> Result<Vec<CensusEntry>, StoreError> {
+    let mut stmt = conn
+        .prepare("SELECT voter_id, weight FROM census WHERE election_id = ?1 ORDER BY voter_id")?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (id, weight) = r?;
+        out.push(CensusEntry {
+            voter_id: id.try_into().map_err(|_| StoreError::Corrupt("voter_id"))?,
+            weight: u64::try_from(weight).map_err(|_| StoreError::Corrupt("weight"))?,
+        });
+    }
+    Ok(out)
 }
 
 pub fn has_election(conn: &Connection, eid: &ElectionId) -> Result<bool, StoreError> {

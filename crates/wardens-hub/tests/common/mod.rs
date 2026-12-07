@@ -16,8 +16,8 @@ use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::{BallotEnvelope, build_package};
 use wardens_protocol::params::{
-    ElectionParams, TrustedWardens, census_root, compute_election_id, sign_close, sign_create,
-    voter_id, warden_id,
+    CensusEntry, ElectionParams, PARAMS_VERSION, TrustedWardens, census_root, compute_election_id,
+    sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
@@ -260,6 +260,11 @@ impl Http {
 
 // ---------------------------------------------------------------- organizer and voters
 
+/// Weight-1 entries of sorted ids.
+pub fn unit_census(ids: &[VoterId]) -> Vec<CensusEntry> {
+    ids.iter().map(|id| CensusEntry::unit(*id)).collect()
+}
+
 pub struct Org {
     pub sk: UserSigningKey,
     pub voters: Vec<UserSigningKey>,
@@ -311,7 +316,7 @@ impl Org {
         let mut organizer_nonce = [0u8; 32];
         rand::Rng::fill_bytes(&mut r, &mut organizer_nonce);
         let params = ElectionParams {
-            version: 1,
+            version: PARAMS_VERSION,
             election_id: compute_election_id(&organizer_pk, &organizer_nonce),
             organizer_nonce,
             nu: spec.nu,
@@ -323,7 +328,7 @@ impl Org {
             end: spec.end,
             flags: 0,
             organizer_pk,
-            census_root: census_root(&census).unwrap(),
+            census_root: census_root(&unit_census(&census)).unwrap(),
             census_size: census.len() as u32,
             committee: spec.committee.iter().map(|&i| wid(i)).collect(),
         };
@@ -344,7 +349,7 @@ impl Org {
         CreateElection {
             organizer_sig: sign_create(&self.params, &self.sk, &mut self.rng).unwrap(),
             params: self.params.clone(),
-            census: self.census.clone(),
+            census: unit_census(&self.census),
         }
     }
 

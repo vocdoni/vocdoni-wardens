@@ -347,6 +347,7 @@ impl wardens_protocol::validator::BallotValidator for FirstEByte {
         &self,
         _params: &wardens_protocol::params::ElectionParams,
         package: &wardens_protocol::package::Package,
+        _weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), wardens_protocol::validator::ValidityError> {
         let want = [package.e[0].to_le_bytes()[0]; 4];
@@ -358,27 +359,36 @@ impl wardens_protocol::validator::BallotValidator for FirstEByte {
 
 #[test]
 fn verified_batch_check_fails_closed() {
-    use wardens_protocol::validator::check_verified_batch;
+    use wardens_protocol::admission::check_batch;
+    use wardens_protocol::params::{Census, FLAG_VERIFIED};
     let mut f = fixture(3, 2, 2, 1, 2, 77);
+    let mut params = f.params.clone();
+    params.flags |= FLAG_VERIFIED;
+    let census = Census::new(unit_census(&f.census));
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let pkgs: Vec<Vec<u8>> = (0..2)
-        .map(|_| build_package(&f.verified, &vid, &[1], &mut f.rng).unwrap())
+    let envs: Vec<BallotEnvelope> = (0..2)
+        .map(|_| {
+            let p = build_package(&f.verified, &vid, &[1], &mut f.rng).unwrap();
+            let proof = vec![p[HEADER_LEN]; 4];
+            let mut e = BallotEnvelope::sign(p, &f.voters[0], &mut f.rng).unwrap();
+            e.validity_proof = Some(proof);
+            e
+        })
         .collect();
-    let proof = |p: &[u8]| vec![p[HEADER_LEN]; 4];
-    let proofs: Vec<Vec<u8>> = pkgs.iter().map(|p| proof(p)).collect();
     let v: &dyn wardens_protocol::validator::BallotValidator = &FirstEByte;
-    let check = |pk: &[Vec<u8>], pr: &[Vec<u8>], v| check_verified_batch(&f.params, v, pk, pr);
-    check(&pkgs, &proofs, Some(v)).unwrap();
+    let check = |e: &[BallotEnvelope], v| check_batch(&params, &census, v, e);
+    check(&envs, Some(v)).unwrap();
     // No validator, a missing proof, a wrong proof, an altered e, a repeated package.
-    assert!(check(&pkgs, &proofs, None).is_err());
-    assert!(check(&pkgs, &proofs[..1], Some(v)).is_err());
-    let mut wrong = proofs.clone();
-    wrong[1][0] ^= 1;
-    assert!(check(&pkgs, &wrong, Some(v)).is_err());
-    let mut altered = pkgs.clone();
-    altered[0][HEADER_LEN] ^= 1;
-    assert!(check(&altered, &proofs, Some(v)).is_err());
-    let twice = vec![pkgs[0].clone(), pkgs[0].clone()];
-    let twice_proofs = vec![proofs[0].clone(), proofs[0].clone()];
-    assert!(check(&twice, &twice_proofs, Some(v)).is_err());
+    assert!(check(&envs, None).is_err());
+    let mut missing = envs.clone();
+    missing[1].validity_proof = None;
+    assert!(check(&missing, Some(v)).is_err());
+    let mut wrong = envs.clone();
+    wrong[1].validity_proof.as_mut().unwrap()[0] ^= 1;
+    assert!(check(&wrong, Some(v)).is_err());
+    let mut altered = envs.clone();
+    altered[0].package[HEADER_LEN] ^= 1;
+    assert!(check(&altered, Some(v)).is_err());
+    let twice = vec![envs[0].clone(), envs[0].clone()];
+    assert!(check(&twice, Some(v)).is_err());
 }

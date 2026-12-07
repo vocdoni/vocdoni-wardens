@@ -7,6 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 use wardens_crypto::os_rng;
 use wardens_hub::HubTimeouts;
 use wardens_node::hooks::NodeHooks;
+use wardens_protocol::params::CensusEntry;
 use wardens_protocol::session::answer_challenge;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{Frame, HubToWarden, WardenToHub, decode, encode, routes};
@@ -106,7 +107,7 @@ async fn ac_e17_bad_sessions_get_no_election_data() {
         .organizer()
         .create_election(
             c.spec(&[1, 2, 3], 2, 2, 1, 1, 600),
-            vec![voter_vid(0)],
+            vec![CensusEntry::unit(voter_vid(0))],
             &c.trusted(),
         )
         .await

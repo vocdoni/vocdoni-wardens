@@ -624,7 +624,7 @@ fn version4_complaints_get_their_proof_digests() {
     }
     let conn = open(&path).unwrap();
     assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
-    assert_eq!(NODE_SCHEMA_VERSION, 5);
+    assert_eq!(NODE_SCHEMA_VERSION, 6);
     assert_eq!(
         complaint_proof_digest(&conn, &[1; 32], &[2; 32]).unwrap(),
         Some(wardens_protocol::complaint::complaint_digest(&[1, 2]))
@@ -679,4 +679,58 @@ fn complaints_of_logged_packages_come_first_and_resolved_ones_stop() {
     // Accepted or not needed: either way not uploaded again.
     mark_uploaded(&conn, &eid, &[9; 32], true).unwrap();
     assert!(pending_uploads(&conn, &eid, 10).unwrap().is_empty());
+}
+
+#[test]
+fn the_census_is_stored_with_the_election_and_survives_a_version_5_migration() {
+    use wardens_protocol::params::CensusEntry;
+    let dir = tmpdir("census");
+    let path = dir.join("warden.db");
+    let eid = [6u8; 32];
+    {
+        // A version 5 database knows no census: the table comes with the upgrade.
+        let conn = node_with_election(&dir, eid);
+        conn.execute_batch("DROP TABLE census").unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
+    }
+    let mut conn = open(&path).unwrap();
+    assert_eq!(user_version(&conn), NODE_SCHEMA_VERSION);
+    assert!(
+        census(&conn, &eid).unwrap().is_empty(),
+        "stored before: none"
+    );
+    let params = wardens_protocol::params::ElectionParams {
+        version: wardens_protocol::params::PARAMS_VERSION,
+        election_id: [7; 32],
+        organizer_nonce: [0; 32],
+        nu: 1,
+        theta: 1,
+        quorum_q: 1,
+        num_fields: 1,
+        max_value: 1,
+        start: 0,
+        end: 1,
+        flags: 0,
+        organizer_pk: vec![],
+        census_root: [0; 32],
+        census_size: 2,
+        committee: vec![[0; 32]],
+    };
+    let entries = vec![
+        CensusEntry::unit([1; 32]),
+        CensusEntry {
+            voter_id: [2; 32],
+            weight: 3,
+        },
+    ];
+    insert_election(&mut conn, &params, b"sig", 1, b"key", &entries, 0).unwrap();
+    assert_eq!(census(&conn, &[7; 32]).unwrap(), entries);
+    assert!(
+        conn.execute(
+            "INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, 0)",
+            params![[7u8; 32].as_slice(), [3u8; 32].as_slice()],
+        )
+        .is_err(),
+        "a weight is at least 1"
+    );
 }

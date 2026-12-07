@@ -40,13 +40,13 @@ fn generate() -> String {
     ];
     let mut census: Vec<_> = voters
         .iter()
-        .map(|v| voter_id(v.public_key().as_bytes()))
+        .map(|v| CensusEntry::unit(voter_id(v.public_key().as_bytes())))
         .collect();
     census.sort_unstable();
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let organizer_nonce = [0x42; 32];
     let params = ElectionParams {
-        version: 1,
+        version: PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &organizer_nonce),
         organizer_nonce,
         nu: 3,

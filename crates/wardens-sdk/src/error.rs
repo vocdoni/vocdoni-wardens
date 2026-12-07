@@ -84,6 +84,13 @@ pub enum VerifyError {
     MissingBallotProofs,
     #[error("batch {batch_no}: {reason}")]
     BallotProof { batch_no: u32, reason: String },
+    /// A logged package whose voter is not in the census or did not sign it.
+    #[error("batch {batch_no} position {position}: {error:?}")]
+    Ineligible {
+        batch_no: u32,
+        position: u32,
+        error: wardens_protocol::wire::AdmissionError,
+    },
 }
 
 /// Why a logged receipt package is not counted.

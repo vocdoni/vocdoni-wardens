@@ -290,10 +290,7 @@ async fn submit_batch(
         return Err(not_open_or_missing(&app, eid).await);
     };
     if ctx.params.verified() {
-        let bytes = verified_batch_bytes(req.envelopes.iter().map(|e| {
-            let proof = e.validity_proof.as_ref().map_or(0, Vec::len);
-            (e.package.len(), proof)
-        }));
+        let bytes = verified_batch_bytes(&req.envelopes);
         if bytes > MAX_VERIFIED_BATCH_BYTES {
             return Err(err(
                 ErrorCode::BatchTooLarge,
@@ -304,7 +301,13 @@ async fn submit_batch(
         }
     }
     let validator = app.validator.clone();
+    #[cfg(feature = "test-hooks")]
+    let skip = app.config.skip_admission;
     let admitted = blocking(move || {
+        #[cfg(feature = "test-hooks")]
+        if skip {
+            return Ok(crate::admission::AdmittedBatch::unchecked(req.envelopes));
+        }
         crate::admission::admit_owned(&ctx.params, &ctx.census, validator.as_ref(), req.envelopes)
     })
     .await?
@@ -498,16 +501,12 @@ async fn get_batch(
     let n: u32 = n
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
-    let (entry, packages, proofs) = app
+    let (entry, envelopes) = app
         .db
         .read(move |c| store::batch(c, &eid, n))
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok(&BatchResponse {
-        entry,
-        packages,
-        proofs,
-    })
+    ok(&BatchResponse { entry, envelopes })
 }
 
 async fn get_batch_packages(
@@ -518,12 +517,12 @@ async fn get_batch_packages(
     let n: u32 = n
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
-    let (entry, packages) = app
+    let (entry, envelopes) = app
         .db
         .read(move |c| store::batch_packages(c, &eid, n))
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok(&BatchPackagesResponse { entry, packages })
+    ok(&BatchPackagesResponse { entry, envelopes })
 }
 
 async fn get_manifest(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {

@@ -4,8 +4,8 @@ use std::time::Duration;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
-use wardens_protocol::VoterId;
 use wardens_protocol::complaint::Ready;
+use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
@@ -134,7 +134,8 @@ impl HubClient {
         Ok(decode(&self.get(&routes::election(id)).await?)?)
     }
 
-    pub async fn census(&self, id: &ElectionId) -> Result<Vec<VoterId>, SdkError> {
+    /// The census as served; check it against the params' `census_root` before use.
+    pub async fn census(&self, id: &ElectionId) -> Result<Vec<CensusEntry>, SdkError> {
         let r: CensusResponse = decode(&self.get(&routes::census(id)).await?)?;
         Ok(r.census)
     }

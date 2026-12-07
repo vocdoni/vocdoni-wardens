@@ -7,7 +7,40 @@ use wardens_protocol::wire::{ErrorCode, WardenToHub, decode, encode, hex32};
 
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
-use crate::{Node, Outcome, blocking, now_secs, store};
+use crate::{Core, Node, Outcome, blocking, now_secs, store};
+
+/// D5.3 checks of a ceremony request; returns this warden's committee index.
+fn check_request(core: &Core, params: &ElectionParams, sig: &[u8]) -> Result<u8, NodeError> {
+    params
+        .validate(&core.trusted, Some(now_secs()))
+        .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;
+    params
+        .verify_create_sig(sig)
+        .map_err(|e| NodeError::refused(ErrorCode::BadSignature, e.to_string()))?;
+    params.index_of(&core.warden_id).ok_or_else(|| {
+        NodeError::refused(
+            ErrorCode::InvalidParams,
+            "this warden is not in the committee",
+        )
+    })
+}
+
+/// A repeated request returns the stored key, never a new one (D5.3).
+fn stored_key(
+    core: &Core,
+    params: &ElectionParams,
+) -> Result<Option<WardenElectionKey>, NodeError> {
+    let Some(row) = core.with_db(|c| store::election(c, &params.election_id))? else {
+        return Ok(None);
+    };
+    if row.params != *params {
+        return Err(NodeError::refused(
+            ErrorCode::Conflict,
+            "a different ceremony is stored for this election id",
+        ));
+    }
+    Ok(Some(decode::<WardenElectionKey>(&row.election_key)?))
+}
 
 impl<A: HubApi> Node<A> {
     pub(crate) async fn on_key_ceremony(
@@ -20,30 +53,27 @@ impl<A: HubApi> Node<A> {
             return Ok(Outcome::Silent);
         }
         let core = self.core.clone();
+        let (p, sig) = (params.clone(), organizer_sig.clone());
+        let (index, stored) = blocking(move || {
+            let index = check_request(&core, &p, &sig)?;
+            Ok((index, stored_key(&core, &p)?))
+        })
+        .await?;
+        if let Some(key) = stored {
+            return Ok(Outcome::Reply(WardenToHub::ElectionKey(key)));
+        }
+        // Every ballot of the election is checked against this census: it is fetched and
+        // checked against the signed `census_root` before any key exists.
+        let census = self.api.census(&params.election_id).await?;
+        let core = self.core.clone();
         let key = blocking(move || {
             let now = now_secs();
             params
-                .validate(&core.trusted, Some(now))
-                .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;
-            params
-                .verify_create_sig(&organizer_sig)
-                .map_err(|e| NodeError::refused(ErrorCode::BadSignature, e.to_string()))?;
-            let index = params.index_of(&core.warden_id).ok_or_else(|| {
-                NodeError::refused(
-                    ErrorCode::InvalidParams,
-                    "this warden is not in the committee",
-                )
-            })?;
+                .check_census(&census)
+                .map_err(|e| NodeError::refused(ErrorCode::CensusMismatch, e.to_string()))?;
             let eid = params.election_id;
-            // A repeated request returns the stored key, never a new one (D5.3).
-            if let Some(row) = core.with_db(|c| store::election(c, &eid))? {
-                if row.params != params {
-                    return Err(NodeError::refused(
-                        ErrorCode::Conflict,
-                        "a different ceremony is stored for this election id",
-                    ));
-                }
-                return Ok(decode::<WardenElectionKey>(&row.election_key)?);
+            if let Some(key) = stored_key(&core, &params)? {
+                return Ok(key);
             }
             if core.is_dead() {
                 return Err(NodeError::Stopped);
@@ -67,7 +97,7 @@ impl<A: HubApi> Node<A> {
             drop(seed);
             let key_bytes = encode(&key)?;
             let inserted = core.with_db(|c| {
-                store::insert_election(c, &params, &organizer_sig, index, &key_bytes, now)
+                store::insert_election(c, &params, &organizer_sig, index, &key_bytes, &census, now)
             });
             match inserted {
                 Ok(()) => {}

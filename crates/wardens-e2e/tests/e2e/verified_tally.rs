@@ -55,7 +55,7 @@ async fn logged(c: &Cluster, e: &Election) -> Vec<(LoggedPackage, Vec<u8>)> {
             .batch_packages(&e.id, entry.batch_no)
             .await
             .unwrap();
-        for (pos, p) in b.packages.into_iter().enumerate() {
+        for (pos, p) in b.envelopes.into_iter().map(|e| e.package).enumerate() {
             let lp = LoggedPackage {
                 batch_no: entry.batch_no,
                 position: pos as u32,
@@ -192,7 +192,7 @@ async fn verified_tally_and_voter_receipts() {
 
     // A mirror serving one altered package byte is caught before any receipt answer.
     let mut tampered = data.clone();
-    tampered.evidence.batches[0][2][HEADER_LEN] ^= 1;
+    tampered.evidence.batches[0][2].package[HEADER_LEN] ^= 1;
     assert_eq!(
         check(&tampered, &b0[1].package),
         Err(ReceiptError::Verify(VerifyError::BatchDataMismatch(0)))
@@ -248,14 +248,25 @@ async fn verified_tally_and_voter_receipts() {
     );
     assert_eq!(audited.unwrap().tally, expected);
     let mut bad_proof = data.clone();
-    bad_proof.evidence.ballot_proofs.as_mut().unwrap()[0][1] = vec![0; 32];
+    bad_proof.evidence.batches[0][1].validity_proof = Some(vec![0; 32]);
     assert!(matches!(
         audit(&bad_proof),
         Err(VerifyError::BallotProof { batch_no: 0, .. })
     ));
     let mut no_proofs = data.clone();
-    no_proofs.evidence.ballot_proofs = None;
+    no_proofs.evidence.batches[0][1].validity_proof = None;
     assert_eq!(audit(&no_proofs), Err(VerifyError::MissingBallotProofs));
+    // Every logged ballot's voter signature is checked, with or without a validator.
+    let mut forged = data.clone();
+    forged.evidence.batches[0][1].voter_sig = data.evidence.batches[0][2].voter_sig.clone();
+    assert!(matches!(
+        check(&forged, &b0[1].package),
+        Err(ReceiptError::Verify(VerifyError::Ineligible {
+            batch_no: 0,
+            position: 1,
+            ..
+        }))
+    ));
     c.shutdown().await;
 }
 

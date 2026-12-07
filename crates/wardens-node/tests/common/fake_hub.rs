@@ -6,6 +6,8 @@ use wardens_node::NodeError;
 use wardens_node::hub_api::HubApi;
 use wardens_protocol::batch::LogEntryInfo;
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
+use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::{ExclusionSet, FinalManifest};
 use wardens_protocol::wire::{
     BatchResponse, ElectionInfo, ErrorCode, ExclusionsResponse, FreezeResponse, FreezeSummary,
@@ -16,8 +18,10 @@ use wardens_protocol::{Digest, ElectionId};
 #[derive(Default)]
 pub struct State {
     pub info: Option<ElectionInfo>,
+    /// The census served for each election, which may be a different one than `info`'s.
+    pub censuses: BTreeMap<ElectionId, Vec<CensusEntry>>,
     pub log: Vec<LogEntryInfo>,
-    pub batches: Vec<Vec<Vec<u8>>>,
+    pub batches: Vec<Vec<BallotEnvelope>>,
     pub manifest: Option<FinalManifest>,
     pub set: Option<ExclusionSet>,
     pub unreachable: bool,
@@ -64,6 +68,18 @@ impl HubApi for FakeHub {
         })
     }
 
+    async fn census(&self, id: &ElectionId) -> Result<Vec<CensusEntry>, NodeError> {
+        self.with(|s| {
+            if s.unreachable {
+                return Err(NodeError::Http("connection refused (fake)".into()));
+            }
+            s.censuses.get(id).cloned().ok_or(NodeError::Hub {
+                code: ErrorCode::NotFound,
+                detail: "unknown election".into(),
+            })
+        })
+    }
+
     async fn log(&self, id: &ElectionId) -> Result<LogResponse, NodeError> {
         self.check(id)?;
         self.with(|s| {
@@ -80,14 +96,9 @@ impl HubApi for FakeHub {
             s.batch_calls.push(n);
             let i = n as usize;
             match (s.log.get(i), s.batches.get(i)) {
-                (Some(e), Some(p)) => Ok(BatchResponse {
+                (Some(e), Some(envs)) => Ok(BatchResponse {
                     entry: e.clone(),
-                    packages: p.clone(),
-                    proofs: if s.info.as_ref().is_some_and(|i| i.params.verified()) {
-                        vec![vec![1]; p.len()]
-                    } else {
-                        vec![]
-                    },
+                    envelopes: envs.clone(),
                 }),
                 _ => Err(NodeError::Hub {
                     code: ErrorCode::NotFound,

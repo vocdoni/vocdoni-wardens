@@ -36,7 +36,6 @@ use wardens_protocol::validator::{BallotValidator, NoProofValidator};
 pub use config::{HubConfig, HubTimeouts, RegisteredWarden};
 pub use error::HubError;
 
-use crate::admission::CensusSet;
 use crate::registry::Registry;
 use crate::sessions::Sessions;
 use crate::store::Db;
@@ -110,7 +109,7 @@ impl Dead {
 /// Params and census of a non-terminal election, cached for admission.
 pub struct ElectionCtx {
     pub params: Arc<ElectionParams>,
-    pub census: Arc<CensusSet>,
+    pub census: Arc<wardens_protocol::params::Census>,
 }
 
 pub struct AppInner {

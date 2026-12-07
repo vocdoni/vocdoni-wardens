@@ -156,6 +156,10 @@ pub struct HubConfig {
     /// every later custody offer, replaying a voter's earlier ballot. Kept out of `HubHooks`.
     #[cfg(feature = "test-hooks")]
     pub replay_logged: bool,
+    /// Test hook: a dishonest hub that skips admission and offers every submitted envelope
+    /// unchecked. Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub skip_admission: bool,
 }
 
 impl fmt::Debug for HubConfig {
@@ -192,7 +196,8 @@ impl fmt::Debug for HubConfig {
             .field("recovery_delay", &self.recovery_delay)
             .field("alter_offered_e", &self.alter_offered_e)
             .field("freeze_attack", &self.freeze_attack)
-            .field("replay_logged", &self.replay_logged);
+            .field("replay_logged", &self.replay_logged)
+            .field("skip_admission", &self.skip_admission);
         d.finish()
     }
 }
@@ -231,6 +236,8 @@ impl HubConfig {
             freeze_attack: None,
             #[cfg(feature = "test-hooks")]
             replay_logged: false,
+            #[cfg(feature = "test-hooks")]
+            skip_admission: false,
         }
     }
 

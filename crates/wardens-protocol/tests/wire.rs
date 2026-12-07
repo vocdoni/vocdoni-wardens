@@ -23,8 +23,12 @@ fn ws_frames_round_trip() {
             batch_no: 4,
             prev_head: [2; 32],
             d_b: [3; 32],
-            packages: vec![vec![9; 10]],
-            proofs: vec![vec![8; 3]],
+            envelopes: vec![BallotEnvelope {
+                package: vec![9; 10],
+                voter_pk: vec![7; 5],
+                voter_sig: vec![6; 4],
+                validity_proof: Some(vec![8; 3]),
+            }],
         },
         HubToWarden::TallyStart {
             manifest: FinalManifest {
@@ -136,4 +140,71 @@ fn election_state_db_strings_round_trip() {
         assert_eq!(ElectionState::from_db_str(s.as_db_str()), Some(s));
     }
     assert_eq!(ElectionState::from_db_str("nope"), None);
+}
+
+/// A full batch of real-size envelopes, filled with proofs up to `MAX_VERIFIED_BATCH_BYTES` as
+/// `verified_batch_bytes` counts it: the encoded offer and catch-up response, voter keys and
+/// signatures included, stay within the count and the transport limits.
+#[test]
+fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
+    use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, WARDEN_SIG_LEN};
+    use wardens_protocol::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
+    let k = DEFAULT_MAX_BATCH as usize;
+    // nu = 16, num_fields = 16: the largest package.
+    let package = vec![1u8; 97 + 16 * (1120 + 32 + 8 * 16)];
+    let keyed = BallotEnvelope {
+        package,
+        voter_pk: vec![2; USER_PK_LEN],
+        voter_sig: vec![3; USER_SIG_LEN],
+        validity_proof: Some(Vec::new()),
+    };
+    let room = MAX_VERIFIED_BATCH_BYTES - verified_batch_bytes(&vec![keyed.clone(); k]);
+    let mut envelopes = vec![keyed; k];
+    for e in &mut envelopes {
+        e.validity_proof = Some(vec![4; room / k]);
+    }
+    let counted = verified_batch_bytes(&envelopes);
+    assert!(counted <= MAX_VERIFIED_BATCH_BYTES);
+    let offer = encode(&Frame {
+        id: u64::MAX,
+        msg: HubToWarden::CustodyOffer {
+            election_id: [1; 32],
+            batch_no: u32::MAX,
+            prev_head: [2; 32],
+            d_b: [3; 32],
+            envelopes: envelopes.clone(),
+        },
+    })
+    .unwrap();
+    assert!(offer.len() <= counted, "{} > {counted}", offer.len());
+    let ack = CustodyAck {
+        election_id: [1; 32],
+        batch_no: u32::MAX,
+        prev_head: [2; 32],
+        d_b: [3; 32],
+        k: k as u32,
+        index: 16,
+        sig: vec![5; WARDEN_SIG_LEN],
+    };
+    let cert = CustodyCertificate {
+        election_id: [1; 32],
+        batch_no: u32::MAX,
+        prev_head: [2; 32],
+        d_b: [3; 32],
+        k: k as u32,
+        acks: vec![ack; 16],
+    };
+    let response = encode(&BatchResponse {
+        entry: LogEntryInfo {
+            batch_no: u32::MAX,
+            prev_head: [2; 32],
+            d_b: [3; 32],
+            k: k as u32,
+            cert,
+            log_head: [4; 32],
+        },
+        envelopes,
+    })
+    .unwrap();
+    assert!(response.len() < MAX_BODY_BYTES);
 }

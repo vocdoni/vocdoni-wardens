@@ -2,87 +2,124 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use wardens_crypto::{USER_PK_LEN, UserPublicKey};
-use wardens_protocol::error::PackageError;
-use wardens_protocol::package::{BallotEnvelope, parse_package, pkg_digest};
-use wardens_protocol::params::{ElectionParams, voter_id};
-use wardens_protocol::tags::sig as st;
+use wardens_protocol::admission::check_envelope;
+use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::params::{Census, ElectionParams};
 use wardens_protocol::validator::BallotValidator;
-use wardens_protocol::wire::{AdmissionError, MAX_PROOF_BYTES};
+use wardens_protocol::wire::AdmissionError;
 use wardens_protocol::{Digest, VoterId};
 
 /// Upper bound on admission worker threads, and the smallest envelope count worth a thread.
 const MAX_ADMIT_THREADS: usize = 8;
 const MIN_CHUNK: usize = 8;
 
-/// The election's census as a lookup set.
-#[derive(Clone, Debug, Default)]
-pub struct CensusSet(HashSet<VoterId>);
-
-impl CensusSet {
-    pub fn new(ids: impl IntoIterator<Item = VoterId>) -> Self {
-        CensusSet(ids.into_iter().collect())
-    }
-
-    pub fn contains(&self, id: &VoterId) -> bool {
-        self.0.contains(id)
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-/// An admitted batch, in submission order.
+/// An admitted batch, in submission order. Each envelope keeps its voter key and signature,
+/// which every warden checks again; `digests`, `voter_ids` and `nonces` follow its order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedBatch {
-    pub packages: Vec<Vec<u8>>,
+    pub envelopes: Vec<BallotEnvelope>,
     pub digests: Vec<Digest>,
     pub voter_ids: Vec<VoterId>,
     pub nonces: Vec<[u8; 32]>,
-    /// Verified elections: each package's validity proof, forwarded to the wardens and stored
-    /// with the batch. Empty otherwise.
-    pub proofs: Vec<Vec<u8>>,
 }
 
-/// D6.2 per-envelope checks in this order: parse (Length/Version/Decode -> Malformed,
-/// WrongElection -> WrongElection), voter_id == H(voter_pk) (else VoterIdMismatch; a voter_pk of
-/// the wrong length is BadVoterSignature), census -> NotInCensus, voter_sig -> BadVoterSignature,
-/// validator -> InvalidProof, in-batch duplicate pkgDigest -> DuplicatePackage, in-batch
-/// duplicate (voter_id, nonce) -> ReusedNonce. In a verified election a missing proof or one over
-/// `MAX_PROOF_BYTES` is InvalidProof. CPU-bound: callers run it in `spawn_blocking`.
-/// Every envelope is checked; each failing one is reported once, with its first error.
+impl AdmittedBatch {
+    pub fn with_capacity(n: usize) -> AdmittedBatch {
+        AdmittedBatch {
+            envelopes: Vec::with_capacity(n),
+            digests: Vec::with_capacity(n),
+            voter_ids: Vec::with_capacity(n),
+            nonces: Vec::with_capacity(n),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.envelopes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.envelopes.is_empty()
+    }
+
+    /// Keeps the envelopes for which `keep(digest)` holds, in order.
+    pub fn retain(&mut self, keep: impl Fn(&Digest) -> bool) {
+        let n = self.len();
+        let old = std::mem::replace(self, AdmittedBatch::with_capacity(n));
+        let rows = old
+            .envelopes
+            .into_iter()
+            .zip(old.digests)
+            .zip(old.voter_ids.into_iter().zip(old.nonces));
+        for ((env, d), (vid, nonce)) in rows {
+            if keep(&d) {
+                self.push(env, d, vid, nonce);
+            }
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        env: BallotEnvelope,
+        digest: Digest,
+        voter_id: VoterId,
+        nonce: [u8; 32],
+    ) {
+        self.envelopes.push(env);
+        self.digests.push(digest);
+        self.voter_ids.push(voter_id);
+        self.nonces.push(nonce);
+    }
+
+    /// Test hook of a dishonest hub that skips admission: nothing is checked.
+    #[cfg(feature = "test-hooks")]
+    pub fn unchecked(envelopes: Vec<BallotEnvelope>) -> AdmittedBatch {
+        let mut b = AdmittedBatch::with_capacity(envelopes.len());
+        for env in envelopes {
+            b.push_unchecked(env);
+        }
+        b
+    }
+
+    /// Test hook: appends `env` with its digest, voter id and nonce read from its bytes.
+    #[cfg(feature = "test-hooks")]
+    pub fn push_unchecked(&mut self, env: BallotEnvelope) {
+        let field = |at: usize| {
+            env.package
+                .get(at..at + 32)
+                .and_then(|s| s.try_into().ok())
+                .unwrap_or([0; 32])
+        };
+        let (vid, nonce) = (field(33), field(65));
+        let digest = wardens_protocol::package::pkg_digest(&env.package);
+        self.push(env, digest, vid, nonce);
+    }
+}
+
+/// D6.2 per-envelope checks ([`check_envelope`], shared with the wardens and the SDK), then
+/// in-batch duplicate pkgDigest -> DuplicatePackage and duplicate (voter_id, nonce) ->
+/// ReusedNonce. CPU-bound: callers run it in `spawn_blocking`. Every envelope is checked; each
+/// failing one is reported once, with its first error.
 pub fn admit(
     params: &ElectionParams,
-    census: &CensusSet,
+    census: &Census,
     validator: &dyn BallotValidator,
     envelopes: &[BallotEnvelope],
 ) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
     admit_owned(params, census, validator, envelopes.to_vec())
 }
 
-/// Same as [`admit`], moving each package into the result instead of copying it. The pure
+/// Same as [`admit`], moving each envelope into the result instead of copying it. The pure
 /// per-envelope checks run on up to [`MAX_ADMIT_THREADS`] threads under a global cap; duplicate
 /// detection stays sequential so the outcome is independent of the thread count.
 pub fn admit_owned(
     params: &ElectionParams,
-    census: &CensusSet,
+    census: &Census,
     validator: &dyn BallotValidator,
     envelopes: Vec<BallotEnvelope>,
 ) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
     let checked = check_all(params, census, validator, &envelopes);
     let mut errors = Vec::new();
-    let mut batch = AdmittedBatch {
-        packages: Vec::with_capacity(envelopes.len()),
-        digests: Vec::with_capacity(envelopes.len()),
-        voter_ids: Vec::with_capacity(envelopes.len()),
-        nonces: Vec::with_capacity(envelopes.len()),
-        proofs: Vec::new(),
-    };
+    let mut batch = AdmittedBatch::with_capacity(envelopes.len());
     let mut seen_digests = HashSet::new();
     let mut seen_nonces = HashSet::new();
     for (pos, (env, res)) in envelopes.into_iter().zip(checked).enumerate() {
@@ -95,13 +132,7 @@ pub fn admit_owned(
                 } else if !seen_nonces.insert((vid, nonce)) {
                     errors.push((pos, AdmissionError::ReusedNonce));
                 } else {
-                    if params.verified() {
-                        batch.proofs.push(env.validity_proof.unwrap_or_default());
-                    }
-                    batch.packages.push(env.package);
-                    batch.digests.push(digest);
-                    batch.voter_ids.push(vid);
-                    batch.nonces.push(nonce);
+                    batch.push(env, digest, vid, nonce);
                 }
             }
         }
@@ -150,7 +181,7 @@ impl Drop for ThreadLease<'_> {
 /// be spawned is checked on the caller's thread.
 fn check_all(
     params: &ElectionParams,
-    census: &CensusSet,
+    census: &Census,
     validator: &dyn BallotValidator,
     envelopes: &[BallotEnvelope],
 ) -> Vec<Checked> {
@@ -191,40 +222,12 @@ fn check_all(
 
 fn check_one(
     params: &ElectionParams,
-    census: &CensusSet,
+    census: &Census,
     validator: &dyn BallotValidator,
     env: &BallotEnvelope,
 ) -> Checked {
-    let package = parse_package(params, &env.package).map_err(|e| match e {
-        PackageError::WrongElection => AdmissionError::WrongElection,
-        _ => AdmissionError::Malformed,
-    })?;
-    if env.voter_pk.len() != USER_PK_LEN {
-        return Err(AdmissionError::BadVoterSignature);
-    }
-    if voter_id(&env.voter_pk) != package.voter_id {
-        return Err(AdmissionError::VoterIdMismatch);
-    }
-    if !census.contains(&package.voter_id) {
-        return Err(AdmissionError::NotInCensus);
-    }
-    let digest = pkg_digest(&env.package);
-    let pk =
-        UserPublicKey::from_bytes(&env.voter_pk).map_err(|_| AdmissionError::BadVoterSignature)?;
-    pk.verify(st::BALLOT, &digest, &env.voter_sig)
-        .map_err(|_| AdmissionError::BadVoterSignature)?;
-    if params.verified()
-        && env
-            .validity_proof
-            .as_ref()
-            .is_none_or(|p| p.len() > MAX_PROOF_BYTES)
-    {
-        return Err(AdmissionError::InvalidProof);
-    }
-    validator
-        .check(params, &package, env.validity_proof.as_deref())
-        .map_err(|_| AdmissionError::InvalidProof)?;
-    Ok((digest, package.voter_id, package.nonce))
+    let e = check_envelope(params, census, validator, env)?;
+    Ok((e.digest, e.package.voter_id, e.package.nonce))
 }
 
 #[cfg(test)]

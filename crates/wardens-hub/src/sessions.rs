@@ -960,8 +960,20 @@ mod tests {
                 batch_no: 9,
                 prev_head: [2; 32],
                 d_b: [4; 32],
-                packages: vec![vec![5; 300], vec![6; 70_000]],
-                proofs: vec![vec![7; 40]],
+                envelopes: vec![
+                    wardens_protocol::package::BallotEnvelope {
+                        package: vec![5; 300],
+                        voter_pk: vec![8; 20],
+                        voter_sig: vec![9; 30],
+                        validity_proof: Some(vec![7; 40]),
+                    },
+                    wardens_protocol::package::BallotEnvelope {
+                        package: vec![6; 70_000],
+                        voter_pk: vec![],
+                        voter_sig: vec![],
+                        validity_proof: None,
+                    },
+                ],
             },
         ];
         for msg in msgs {

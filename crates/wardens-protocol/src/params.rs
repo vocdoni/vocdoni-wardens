@@ -1,5 +1,5 @@
 //! Election parameters, identities, the trusted warden set and the census (D2, D3, D5.1-2).
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use wardens_crypto::{Digest, P, USER_PK_LEN, UserPublicKey, UserSigningKey, WardenPublicKey, h};
@@ -9,10 +9,14 @@ use crate::error::{DecodeError, ParamsError};
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId, WardenId};
 
-pub const PARAMS_VERSION: u8 = 1;
+/// Version 2: census entries carry a weight, and `census_root` covers it.
+pub const PARAMS_VERSION: u8 = 2;
 pub const MAX_NU: u8 = 16;
 pub const MAX_FIELDS: u8 = 16;
 pub const MAX_CENSUS: u32 = 1_000_000;
+/// Largest census weight, as the CSP issues them; keeps every weight within the stores' signed
+/// 64-bit columns.
+pub const MAX_CENSUS_WEIGHT: u64 = u32::MAX as u64;
 /// Longest voting window `end - start`, in seconds (366 days). Bounds `end` so it always fits
 /// the stores' signed 64-bit columns and cannot defer the 24 h destruction fallback forever.
 pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
@@ -59,21 +63,77 @@ pub fn compute_election_id(organizer_pk: &[u8], organizer_nonce: &[u8; 32]) -> E
     h(ht::ELECTION_ID, &[&w.finish()])
 }
 
-/// `census_root = H("census", census_size || id_1 || ... || id_n)`; ids sorted strictly ascending.
-pub fn census_root(ids: &[VoterId]) -> Result<Digest, ParamsError> {
-    let n = u32::try_from(ids.len()).map_err(|_| ParamsError::CensusSize)?;
+/// One census entry (D2): a voter and its public weight, in `1..=MAX_CENSUS_WEIGHT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CensusEntry {
+    pub voter_id: VoterId,
+    pub weight: u64,
+}
+
+impl CensusEntry {
+    /// An entry of weight 1, as every entry of an unverified election.
+    pub fn unit(voter_id: VoterId) -> CensusEntry {
+        CensusEntry {
+            voter_id,
+            weight: 1,
+        }
+    }
+}
+
+/// `census_root = H("census", census_size || id_1 || w_1 || ... || id_n || w_n)`, weights u64
+/// LE; ids sorted strictly ascending, every weight in `1..=MAX_CENSUS_WEIGHT`.
+pub fn census_root(entries: &[CensusEntry]) -> Result<Digest, ParamsError> {
+    let n = u32::try_from(entries.len()).map_err(|_| ParamsError::CensusSize)?;
     if n == 0 || n > MAX_CENSUS {
         return Err(ParamsError::CensusSize);
     }
-    if ids.windows(2).any(|w| matches!(w, [a, b] if a >= b)) {
+    if entries
+        .windows(2)
+        .any(|w| matches!(w, [a, b] if a.voter_id >= b.voter_id))
+    {
         return Err(ParamsError::CensusOrder);
     }
-    let mut w = Writer::with_capacity(4 + ids.len() * 32);
+    if entries
+        .iter()
+        .any(|e| e.weight == 0 || e.weight > MAX_CENSUS_WEIGHT)
+    {
+        return Err(ParamsError::CensusWeight);
+    }
+    let mut w = Writer::with_capacity(4 + entries.len() * 40);
     w.u32(n);
-    for id in ids {
-        w.raw(id);
+    for e in entries {
+        w.raw(&e.voter_id).u64(e.weight);
     }
     Ok(h(ht::CENSUS, &[&w.finish()]))
+}
+
+/// A census as a lookup from voter id to weight. Build it only from a list that passed
+/// [`ElectionParams::check_census`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Census(HashMap<VoterId, u64>);
+
+impl Census {
+    pub fn new(entries: impl IntoIterator<Item = CensusEntry>) -> Census {
+        Census(
+            entries
+                .into_iter()
+                .map(|e| (e.voter_id, e.weight))
+                .collect(),
+        )
+    }
+
+    /// The voter's weight, `None` outside the census.
+    pub fn weight(&self, id: &VoterId) -> Option<u64> {
+        self.0.get(id).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// The locally configured trusted warden set (D2 "Trust anchor"). Never loaded from the hub.
@@ -310,12 +370,16 @@ impl ElectionParams {
         .map_err(ParamsError::Signature)
     }
 
-    /// Checks a census list against `census_root` / `census_size` (D2, D5.2).
-    pub fn check_census(&self, ids: &[VoterId]) -> Result<(), ParamsError> {
-        if u32::try_from(ids.len()).ok() != Some(self.census_size) {
+    /// Checks a census list against `census_root` / `census_size` (D2, D5.2). An unverified
+    /// election has no proof that could bind a weight, so every weight there must be 1.
+    pub fn check_census(&self, entries: &[CensusEntry]) -> Result<(), ParamsError> {
+        if u32::try_from(entries.len()).ok() != Some(self.census_size) {
             return Err(ParamsError::CensusMismatch);
         }
-        if census_root(ids)? != self.census_root {
+        if !self.verified() && entries.iter().any(|e| e.weight != 1) {
+            return Err(ParamsError::CensusWeight);
+        }
+        if census_root(entries)? != self.census_root {
             return Err(ParamsError::CensusMismatch);
         }
         Ok(())

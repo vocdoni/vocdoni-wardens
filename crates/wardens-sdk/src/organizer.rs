@@ -5,12 +5,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wardens_crypto::{UserSigningKey, os_rng, random_bytes};
 use wardens_protocol::ElectionId;
-use wardens_protocol::VoterId;
 use wardens_protocol::WardenId;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::params::{
-    ElectionParams, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
-    census_root, compute_election_id, sign_close, sign_create, sign_extend,
+    CensusEntry, ElectionParams, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
+    TrustedWardens, census_root, compute_election_id, sign_close, sign_create, sign_extend,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{CloseElection, CreateElection, ExtendTallyDeadline, ResultResponse};
@@ -52,17 +51,27 @@ impl Organizer {
         }
     }
 
-    /// Fills the params completely (fresh nonce, election id, committee, sorted deduplicated
-    /// census), validates them against `trusted`, signs and POSTs. Returns the params.
+    /// Fills the params completely (fresh nonce, election id, committee, census sorted by id
+    /// without repeats), validates them against `trusted`, signs and POSTs. Returns the params.
+    /// An unverified election needs every weight 1; a verified one, weights within its ballot
+    /// policy's `max_weight`, or those voters cannot vote.
     pub async fn create_election(
         &self,
         spec: ElectionSpec,
-        census: Vec<VoterId>,
+        census: Vec<CensusEntry>,
         trusted: &TrustedWardens,
     ) -> Result<ElectionParams, SdkError> {
         let mut census = census;
         census.sort_unstable();
         census.dedup();
+        if census
+            .windows(2)
+            .any(|w| matches!(w, [a, b] if a.voter_id == b.voter_id))
+        {
+            return Err(SdkError::InvalidInput(
+                "census lists a voter with two weights",
+            ));
+        }
         let committee = match spec.committee {
             Some(c) => c,
             None => self.default_committee(spec.nu, trusted).await?,
@@ -98,6 +107,7 @@ impl Organizer {
             .map_err(|_| SdkError::InvalidInput("system clock before the unix epoch"))?
             .as_secs();
         params.validate(trusted, Some(now))?;
+        params.check_census(&census)?;
         let organizer_sig = sign_create(&params, &self.sk, &mut rng)?;
         let resp = self
             .client

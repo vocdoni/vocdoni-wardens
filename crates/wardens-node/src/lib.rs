@@ -40,7 +40,7 @@ use wardens_crypto::{KemDecapsKey, KemSeed, WardenSigningKey};
 use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
 use wardens_protocol::complaint::{ComplaintProver, ComplaintVerifier, complaint_inputs};
 use wardens_protocol::package::{open_share, parse_package};
-use wardens_protocol::params::{ElectionParams, TrustedWardens, warden_id};
+use wardens_protocol::params::{Census, ElectionParams, TrustedWardens, warden_id};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::validator::BallotValidator;
@@ -71,6 +71,8 @@ pub(crate) struct Core {
     pub(crate) trusted: TrustedWardens,
     /// Checks the ballot proofs of verified elections; without one such batches get no ack.
     pub(crate) validator: Option<Arc<dyn BallotValidator>>,
+    /// Censuses stored at the key ceremony, loaded on first use.
+    censuses: Mutex<HashMap<ElectionId, Arc<Census>>>,
     /// Proves the partial sums of verified elections; without one such elections get nothing.
     pub(crate) tally_prover: Option<Arc<dyn TallyProver>>,
     /// Proves this warden's complaints and checks everyone's, in verified elections.
@@ -163,6 +165,23 @@ impl Core {
         // A panic inside a closure unwinds through rusqlite's transaction guard, which rolls
         // back, so the connection itself is still usable.
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The census stored for `eid` at its key ceremony; an election without one is refused.
+    pub(crate) fn census(&self, eid: &ElectionId) -> Result<Arc<Census>, NodeError> {
+        if let Some(c) = locked(&self.censuses).get(eid) {
+            return Ok(c.clone());
+        }
+        let entries = self.with_db(|c| store::census(c, eid))?;
+        if entries.is_empty() {
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "no census stored for this election",
+            ));
+        }
+        let census = Arc::new(Census::new(entries));
+        locked(&self.censuses).insert(*eid, census.clone());
+        Ok(census)
     }
 
     pub(crate) fn is_dead(&self) -> bool {
@@ -450,6 +469,7 @@ impl<A: HubApi> Node<A> {
                 secrets,
                 trusted,
                 validator: None,
+                censuses: Mutex::default(),
                 tally_prover: None,
                 complaint_prover: None,
                 complaint_verifier: None,
@@ -626,10 +646,9 @@ impl<A: HubApi> Node<A> {
                 batch_no,
                 prev_head,
                 d_b,
-                packages,
-                proofs,
+                envelopes,
             } => {
-                self.on_custody_offer(election_id, batch_no, prev_head, d_b, packages, proofs)
+                self.on_custody_offer(election_id, batch_no, prev_head, d_b, envelopes)
                     .await
             }
             HubToWarden::BatchCommitted {

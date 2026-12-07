@@ -3,8 +3,9 @@
 //! against the caller's `TrustedWardens`; the hub or a mirror is just a data source.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use wardens_protocol::admission::{Eligible, check_eligibility, check_proof};
 use wardens_protocol::batch::{
-    CustodyCertificate, LogEntryInfo, batch_digest, package_digests, verify_cert_in_log, verify_log,
+    CustodyCertificate, LogEntryInfo, batch_digest, verify_cert_in_log, verify_log,
 };
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry, check_entry};
@@ -12,17 +13,16 @@ use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
     Freeze, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::package::pkg_digest;
-use wardens_protocol::package::{Package, parse_package};
-use wardens_protocol::params::{ElectionParams, TrustedWardens};
+use wardens_protocol::package::{BallotEnvelope, Package, parse_package, pkg_digest};
+use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     Consistency, ExclusionSet, FinalManifest, LoggedPackage, TallyOutcome, select_counted,
     tally_partials,
 };
 use wardens_protocol::tally_proof::{TallyEntry, TallyVerifier, verify_tally_proof};
-use wardens_protocol::validator::{BallotValidator, check_verified_batch};
-use wardens_protocol::wire::{ExclusionsResponse, ResultResponse};
+use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
+use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 use crate::client::HubClient;
@@ -32,7 +32,7 @@ use crate::error::{NotCounted, ReceiptError, SdkError, VerifyError};
 #[derive(Clone, Debug)]
 pub struct ElectionData {
     pub key_set: ElectionKeySet,
-    pub census: Vec<VoterId>,
+    pub census: Vec<CensusEntry>,
     pub log: Vec<LogEntryInfo>,
     pub manifest: FinalManifest,
     pub exclusions: ExclusionsResponse,
@@ -51,12 +51,11 @@ pub struct TallyEvidence {
     /// excluded package: `(index, package digest, proof digest)`.
     pub checked_complaints: BTreeSet<(u8, Digest, Digest)>,
     pub certificate: Option<FreezeCertificate>,
-    /// The packages of every logged batch, in log order.
-    pub batches: Vec<Vec<Vec<u8>>>,
+    /// The envelopes of every logged batch, in log order: voter keys and signatures always,
+    /// ballot proofs when fetched for an audit.
+    pub batches: Vec<Vec<BallotEnvelope>>,
     /// The tally proof of each published partial, by index.
     pub proofs: Vec<(u8, Vec<u8>)>,
-    /// The ballot proofs of every logged batch, as `batches`, when fetched for an audit.
-    pub ballot_proofs: Option<Vec<Vec<Vec<u8>>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -101,12 +100,13 @@ pub fn verify_election_data(
     verify_inner(data, trusted, None).map(|(o, _)| o)
 }
 
-/// [`verify_election_data`] of a verified election: every logged package against `D_b`, the
-/// freeze request (a quorum of valid Ready messages, every complaint checked with `complaints`,
-/// `X` their union), the quorum certificate over the counted set recomputed, one record per
-/// index, and every partial's proven signature and tally proof over entries rebuilt from the
-/// packages. With a `validator`, every logged package's ballot proof too, instead of trusting
-/// the wardens that checked them.
+/// [`verify_election_data`] of a verified election: every logged package against `D_b` and
+/// eligible (its voter in the census and its signature valid), the freeze request (a quorum of
+/// valid Ready messages, every complaint checked with `complaints`, `X` their union), the
+/// quorum certificate over the counted set recomputed, one record per index, and every
+/// partial's proven signature and tally proof over entries rebuilt from the packages. With a
+/// `validator`, every logged package's ballot proof too, with its census weight, instead of
+/// trusting the wardens that checked them.
 pub fn verify_verified_election_data(
     d: &VerifiedElectionData,
     trusted: &TrustedWardens,
@@ -321,6 +321,12 @@ fn verify_inner(
     }
 }
 
+/// Why a logged envelope fails the check.
+enum Fail {
+    Ineligible(AdmissionError),
+    Proof(ValidityError),
+}
+
 /// The verified-election part of [`verify_verified_election_data`]; `data`'s log, manifest and
 /// exclusion set are already verified.
 fn check_tally_evidence(
@@ -338,40 +344,61 @@ fn check_tally_evidence(
             expected: data.manifest.batch_count,
         });
     }
-    if let Some(validator) = check.validator {
-        let proofs = ev
-            .ballot_proofs
-            .as_ref()
-            .filter(|p| p.len() == ev.batches.len())
-            .ok_or(VerifyError::MissingBallotProofs)?;
-        for ((entry, packages), proofs) in data.log.iter().zip(&ev.batches).zip(proofs) {
-            check_verified_batch(params, Some(validator), packages, proofs).map_err(|e| {
-                VerifyError::BallotProof {
-                    batch_no: entry.batch_no,
-                    reason: e.to_string(),
-                }
-            })?;
-        }
+    if check.validator.is_some()
+        && ev
+            .batches
+            .iter()
+            .flatten()
+            .any(|e| e.validity_proof.is_none())
+    {
+        return Err(VerifyError::MissingBallotProofs);
     }
+    // `verify_inner` checked the census against `census_root`.
+    let census = Census::new(data.census.iter().copied());
+    let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     let mut log = Vec::new();
     let mut parsed: HashMap<(u32, u32), Package> = HashMap::new();
     let mut by_digest: HashMap<Digest, (u32, u32)> = HashMap::new();
     // D6.2: a package digest or `(voter_id, nonce)` appears once in the whole log; a replayed
     // earlier package would otherwise become its voter's last.
     let (mut digests_seen, mut nonces_seen) = (BTreeSet::new(), BTreeSet::new());
-    for (entry, packages) in data.log.iter().zip(&ev.batches) {
-        let digests = package_digests(packages);
-        if u32::try_from(packages.len()).ok() != Some(entry.k)
+    for (entry, envelopes) in data.log.iter().zip(&ev.batches) {
+        let batch_no = entry.batch_no;
+        let digests: Vec<Digest> = envelopes.iter().map(|e| pkg_digest(&e.package)).collect();
+        if u32::try_from(envelopes.len()).ok() != Some(entry.k)
             || batch_digest(&eid, &digests) != entry.d_b
         {
-            return Err(VerifyError::BatchDataMismatch(entry.batch_no));
+            return Err(VerifyError::BatchDataMismatch(batch_no));
         }
-        for (pos, (bytes, digest)) in packages.iter().zip(digests).enumerate() {
+        // The hub's and the wardens' admission check, on every logged package.
+        let checked = wardens_protocol::parallel::map(envelopes, threads, |env| {
+            let e = check_eligibility(params, &census, env).map_err(Fail::Ineligible)?;
+            if let Some(v) = check.validator {
+                check_proof(params, v, &e, env.validity_proof.as_deref()).map_err(Fail::Proof)?;
+            }
+            Ok(e)
+        });
+        for (pos, r) in checked.into_iter().enumerate() {
             let position =
-                u32::try_from(pos).map_err(|_| VerifyError::BatchDataMismatch(entry.batch_no))?;
-            let batch_no = entry.batch_no;
-            let pkg = parse_package(params, bytes)
-                .map_err(|_| VerifyError::MalformedPackage { batch_no, position })?;
+                u32::try_from(pos).map_err(|_| VerifyError::BatchDataMismatch(batch_no))?;
+            let Eligible {
+                package: pkg,
+                digest,
+                ..
+            } = r.map_err(|e| match e {
+                Fail::Ineligible(AdmissionError::Malformed | AdmissionError::WrongElection) => {
+                    VerifyError::MalformedPackage { batch_no, position }
+                }
+                Fail::Ineligible(error) => VerifyError::Ineligible {
+                    batch_no,
+                    position,
+                    error,
+                },
+                Fail::Proof(e) => VerifyError::BallotProof {
+                    batch_no,
+                    reason: format!("package {position}: {e}"),
+                },
+            })?;
             if !digests_seen.insert(digest) || !nonces_seen.insert((pkg.voter_id, pkg.nonce)) {
                 return Err(VerifyError::RepeatedPackage { batch_no, position });
             }
@@ -584,15 +611,12 @@ pub async fn fetch_verified_election_data(
 ) -> Result<VerifiedElectionData, SdkError> {
     let data = fetch_election_data(client, id).await?;
     let mut batches = Vec::with_capacity(data.log.len());
-    let mut all_proofs = Vec::new();
     for e in &data.log {
-        if ballot_proofs {
-            let b = client.batch(id, e.batch_no).await?;
-            batches.push(b.packages);
-            all_proofs.push(b.proofs);
+        batches.push(if ballot_proofs {
+            client.batch(id, e.batch_no).await?.envelopes
         } else {
-            batches.push(client.batch_packages(id, e.batch_no).await?.packages);
-        }
+            client.batch_packages(id, e.batch_no).await?.envelopes
+        });
     }
     let freeze = client.freeze(id).await?;
     let request = match freeze.summary {
@@ -626,7 +650,6 @@ pub async fn fetch_verified_election_data(
             certificate: freeze.certificate,
             batches,
             proofs,
-            ballot_proofs: ballot_proofs.then_some(all_proofs),
         },
     })
 }
@@ -641,14 +664,14 @@ async fn check_fetched_complaints(
     client: &HubClient,
     id: &ElectionId,
     data: &ElectionData,
-    batches: &[Vec<Vec<u8>>],
+    batches: &[Vec<BallotEnvelope>],
     req: &FreezeRequest,
     verifier: &dyn ComplaintVerifier,
 ) -> Result<BTreeSet<(u8, Digest, Digest)>, SdkError> {
     let params = &data.key_set.params;
     let mut bytes_of: HashMap<Digest, &[u8]> = HashMap::new();
-    for b in batches.iter().flatten() {
-        bytes_of.insert(pkg_digest(b), b);
+    for e in batches.iter().flatten() {
+        bytes_of.insert(pkg_digest(&e.package), &e.package);
     }
     // Candidates per excluded package, in Ready order.
     let mut pending: Vec<(Digest, Vec<(u8, ReadyEntry)>)> = req

@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
+use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
-    ApiError, BatchResponse, ComplaintResponse, ElectionInfo, ErrorCode, ExclusionsResponse,
-    FreezeResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse, ReadyResponse, ReadyStatus,
-    decode, routes,
+    ApiError, BatchResponse, CensusResponse, ComplaintResponse, ElectionInfo, ErrorCode,
+    ExclusionsResponse, FreezeResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse,
+    ReadyResponse, ReadyStatus, decode, routes,
 };
 
 use crate::error::NodeError;
@@ -18,6 +19,11 @@ pub trait HubApi: Send + Sync {
         &self,
         id: &ElectionId,
     ) -> impl Future<Output = Result<ElectionInfo, NodeError>> + Send;
+    /// The census as the hub serves it: the caller checks it against the signed params.
+    fn census(
+        &self,
+        id: &ElectionId,
+    ) -> impl Future<Output = Result<Vec<CensusEntry>, NodeError>> + Send;
     fn log(&self, id: &ElectionId) -> impl Future<Output = Result<LogResponse, NodeError>> + Send;
     fn batch(
         &self,
@@ -128,6 +134,10 @@ impl HttpHubApi {
 impl HubApi for HttpHubApi {
     async fn election(&self, id: &ElectionId) -> Result<ElectionInfo, NodeError> {
         Ok(decode(&self.get(&routes::election(id)).await?)?)
+    }
+
+    async fn census(&self, id: &ElectionId) -> Result<Vec<CensusEntry>, NodeError> {
+        Ok(decode::<CensusResponse>(&self.get(&routes::census(id)).await?)?.census)
     }
 
     async fn log(&self, id: &ElectionId) -> Result<LogResponse, NodeError> {

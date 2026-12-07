@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
 use wardens_protocol::package::pkg_digest;
+use wardens_protocol::params::CensusEntry;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
 use wardens_sdk::{RetryPolicy, SdkError};
@@ -122,11 +123,10 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
     // q = nu: every warden checked every proof and acked.
     assert_eq!(certs[0].certificate.acks.len(), 3);
     let served = c.client().batch(&e.id, 0).await.unwrap();
-    let want: Vec<Vec<u8>> = ballots
-        .iter()
-        .map(|b| b.validity_proof.clone().unwrap())
-        .collect();
-    assert_eq!(served.proofs, want, "the hub serves each package's proof");
+    assert_eq!(
+        served.envelopes, ballots,
+        "the hub serves each envelope: package, voter key, signature and proof"
+    );
 
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
@@ -197,15 +197,12 @@ async fn verified_altered_e_is_refused_by_the_wardens() {
             "warden {i} stored an altered package"
         );
     }
-    // Without the flag the wardens check no proof and ack the altered batch, as before; only
-    // the sequencer's own D_b check notices it.
+    // Without the flag the wardens check no proof, but the altered package no longer matches
+    // its voter's signature: refused all the same.
     let plain = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1]).await;
     let ballots = with_proofs(build_ballots(&plain.keys, &[(0, vec![1])]).await);
-    assert!(matches!(
-        submit_retrying(&c, &plain, ballots).await,
-        Err(SdkError::Verify(_))
-    ));
-    assert_eq!(c.client().log(&plain.id).await.unwrap().entries.len(), 1);
+    insufficient_custody(c.try_submit(&plain, ballots).await);
+    assert!(c.client().log(&plain.id).await.unwrap().entries.is_empty());
     c.shutdown().await;
 }
 
@@ -342,7 +339,7 @@ async fn verified_election_needs_a_hub_validator() {
     .await;
     let mut spec = c.spec(&[1, 2, 3], 2, 2, 1, 1, 600);
     spec.verified = true;
-    let census = vec![voter_vid(0)];
+    let census = vec![CensusEntry::unit(voter_vid(0))];
     match c
         .organizer()
         .create_election(spec, census, &c.trusted())

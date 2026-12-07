@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use wardens_protocol::params::CensusEntry;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
@@ -372,6 +373,7 @@ async fn ceremony(
         ),
     };
     let start = Instant::now();
+    let census = census.into_iter().map(CensusEntry::unit).collect();
     let params = match organizer.create_election(spec, census, trusted).await {
         Ok(p) => p,
         Err(e) => {

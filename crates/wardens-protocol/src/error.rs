@@ -60,6 +60,8 @@ pub enum ParamsError {
     UntrustedWarden,
     #[error("census is not sorted strictly ascending")]
     CensusOrder,
+    #[error("census weight is 0, over MAX_CENSUS_WEIGHT, or not 1 in an unverified election")]
+    CensusWeight,
     #[error("census does not match census_root / census_size")]
     CensusMismatch,
     #[error("organizer signature: {0}")]

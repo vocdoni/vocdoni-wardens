@@ -11,17 +11,17 @@ use wardens_protocol::complaint::{Ready, complaint_digest};
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::params::{Census, CensusEntry, ElectionParams};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
     PartialResult, select_counted,
 };
 use wardens_protocol::tally_proof::{TallyEntry, tally_entry};
-use wardens_protocol::wire::{AdmissionError, decode, encode};
+use wardens_protocol::wire::{AdmissionError, BATCH_FRAMING_BYTES, decode, encode, envelope_bytes};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
-use crate::admission::CensusSet;
 use crate::custody::InFlight;
 use crate::error::HubError;
 
@@ -348,6 +348,36 @@ fn migrate_v5_to_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError>
     Ok(())
 }
 
+/// Version 6 to 7: census weights (an older census is unweighted: weight 1), and the voter key
+/// and signature of every logged and held package, which wardens and auditors check. Rows
+/// logged or held before have none: wardens and auditors refuse them.
+pub const MIGRATE_V6_TO_V7: &str = r#"
+ALTER TABLE census ADD COLUMN weight INTEGER NOT NULL DEFAULT 1 CHECK (weight >= 1);
+CREATE TABLE IF NOT EXISTS log_voters (
+    election_id BLOB NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    position    INTEGER NOT NULL,
+    voter_pk    BLOB NOT NULL,
+    voter_sig   BLOB NOT NULL,                    -- over pkgDigest, tag ballot
+    PRIMARY KEY (election_id, batch_no, position),
+    FOREIGN KEY (election_id, batch_no, position)
+        REFERENCES log_packages(election_id, batch_no, position)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS log_voters_immutable BEFORE UPDATE ON log_voters
+BEGIN SELECT RAISE(ABORT, 'log_voters are written once'); END;
+CREATE TRIGGER IF NOT EXISTS log_voters_no_delete BEFORE DELETE ON log_voters
+BEGIN SELECT RAISE(ABORT, 'log_voters are written once'); END;
+ALTER TABLE quarantine ADD COLUMN voter_pk BLOB NOT NULL DEFAULT X'';
+ALTER TABLE quarantine ADD COLUMN voter_sig BLOB NOT NULL DEFAULT X'';
+DROP TRIGGER quarantine_final;
+CREATE TRIGGER quarantine_final BEFORE UPDATE ON quarantine
+WHEN OLD.state != 'held' OR NEW.offered < OLD.offered
+    OR (NEW.state = 'held' AND (NEW.package IS NOT OLD.package OR NEW.proof IS NOT OLD.proof
+        OR NEW.voter_pk IS NOT OLD.voter_pk OR NEW.voter_sig IS NOT OLD.voter_sig))
+    OR (NEW.state = 'rejected' AND NEW.package IS NOT OLD.package)
+BEGIN SELECT RAISE(ABORT, 'only a held package changes state'); END;
+"#;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HubStoreError {
     #[error("sqlite: {0}")]
@@ -370,8 +400,9 @@ pub enum HubStoreError {
 /// identical to version 1; version 2 adds `log_proofs` ([`MIGRATE_V1_TO_V2`]), version 3 the
 /// verified-tally tables ([`MIGRATE_V2_TO_V3`]), version 4 their write-once triggers and
 /// version 5 the Ready messages and complaints ([`MIGRATE_V4_TO_V5`]), version 6 Ready
-/// completeness, per-proof complaints, the quarantine and the tally deadline column.
-pub const HUB_SCHEMA_VERSION: i64 = 6;
+/// completeness, per-proof complaints, the quarantine and the tally deadline column, version 7
+/// census weights and the voter keys and signatures ([`MIGRATE_V6_TO_V7`]).
+pub const HUB_SCHEMA_VERSION: i64 = 7;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`, then brings the schema to
 /// [`HUB_SCHEMA_VERSION`] in one IMMEDIATE transaction. A newer version is refused.
@@ -393,7 +424,10 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
                         .into(),
                 ));
             }
-            v @ 0..=5 => {
+            6 if !has_column(&tx, "elections", "close_requested_at")? => {
+                return Err(pre_release_v6());
+            }
+            v @ 0..=6 => {
                 if v == 0 {
                     tx.execute_batch(HUB_SCHEMA)?;
                 }
@@ -409,7 +443,10 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
                 if v <= 4 {
                     tx.execute_batch(MIGRATE_V4_TO_V5)?;
                 }
-                migrate_v5_to_v6(&tx)?;
+                if v <= 5 {
+                    migrate_v5_to_v6(&tx)?;
+                }
+                tx.execute_batch(MIGRATE_V6_TO_V7)?;
                 tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
                 tx.commit()?;
                 tracing::info!("hub.db at schema version {HUB_SCHEMA_VERSION} (from {v})");
@@ -422,14 +459,15 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
             }
         }
     }
-    if !has_column(&conn, "elections", "close_requested_at")? {
-        return Err(HubStoreError::Schema(
-            "version 6 without elections.close_requested_at was written by a pre-release build \
-             and has no migration; start from a new hub.db"
-                .into(),
-        ));
-    }
     Ok(conn)
+}
+
+fn pre_release_v6() -> HubStoreError {
+    HubStoreError::Schema(
+        "version 6 without elections.close_requested_at was written by a pre-release build \
+         and has no migration; start from a new hub.db"
+            .into(),
+    )
 }
 
 fn has_column(c: &Connection, table: &str, column: &str) -> Result<bool, HubStoreError> {
@@ -774,13 +812,18 @@ pub enum Hold {
     WardenCap,
 }
 
-/// One package to hold.
+/// One package to hold, with what a warden needs to check it again at re-admission.
 pub struct QuarantineIn<'a> {
     pub digest: Digest,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
-    pub package: &'a [u8],
-    pub proof: &'a [u8],
+    pub envelope: &'a BallotEnvelope,
+}
+
+impl QuarantineIn<'_> {
+    fn proof(&self) -> &[u8] {
+        self.envelope.validity_proof.as_deref().unwrap_or_default()
+    }
 }
 
 /// The quarantine bit of committee index `index`.
@@ -839,7 +882,7 @@ pub fn hold(
         None => {
             let cancelled: Option<Vec<u8>> = tx
                 .query_row(
-                    "UPDATE quarantine SET state = 'dropped', package = X'', proof = X''
+                    "UPDATE quarantine SET state = 'dropped', package = X'', proof = X'', voter_pk = X'', voter_sig = X''
                      WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held' RETURNING pkg_digest",
                     params![eid.as_slice(), q.voter_id.as_slice()],
                     |r| r.get(0),
@@ -847,15 +890,17 @@ pub fn hold(
                 .optional()?;
             tx.execute(
                 "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, package, proof,
-                     nacked_by, state, held_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'held', ?8)",
+                     voter_pk, voter_sig, nacked_by, state, held_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'held', ?10)",
                 params![
                     eid.as_slice(),
                     q.digest.as_slice(),
                     q.voter_id.as_slice(),
                     q.nonce.as_slice(),
-                    q.package,
-                    q.proof,
+                    q.envelope.package,
+                    q.proof(),
+                    q.envelope.voter_pk,
+                    q.envelope.voter_sig,
                     bit,
                     now
                 ],
@@ -888,7 +933,7 @@ pub fn park(
     }
     let cancelled: Option<Vec<u8>> = tx
         .query_row(
-            "UPDATE quarantine SET state = 'dropped', package = X'', proof = X''
+            "UPDATE quarantine SET state = 'dropped', package = X'', proof = X'', voter_pk = X'', voter_sig = X''
              WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held' RETURNING pkg_digest",
             params![eid.as_slice(), q.voter_id.as_slice()],
             |r| r.get(0),
@@ -896,15 +941,17 @@ pub fn park(
         .optional()?;
     tx.execute(
         "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, package, proof,
-             nacked_by, state, held_at, offered)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'held', ?8, 1)",
+             voter_pk, voter_sig, nacked_by, state, held_at, offered)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'held', ?10, 1)",
         params![
             eid.as_slice(),
             q.digest.as_slice(),
             q.voter_id.as_slice(),
             q.nonce.as_slice(),
-            q.package,
-            q.proof,
+            q.envelope.package,
+            q.proof(),
+            q.envelope.voter_pk,
+            q.envelope.voter_sig,
             bits,
             due
         ],
@@ -926,14 +973,13 @@ pub fn rejected_count(
         .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
 }
 
-/// A held package's bytes, voter, nonce and ballot proof, for re-admission.
+/// A held package's voter, nonce and envelope (ballot proof included), for re-admission.
 #[derive(Clone)]
 pub struct Held {
     pub digest: Digest,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
-    pub package: Vec<u8>,
-    pub proof: Vec<u8>,
+    pub envelope: BallotEnvelope,
 }
 
 /// Digests of the packages held since `before` (unix ms) or earlier, oldest first.
@@ -957,8 +1003,8 @@ pub fn any_held(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreErr
         .exists(params![eid.as_slice()])?)
 }
 
-/// The held packages among `digests`, in that order, up to `max_bytes` of packages and proofs
-/// (at least one).
+/// The held packages among `digests`, in that order, up to an offer of `max_bytes` as
+/// `verified_batch_bytes` counts it (at least one package).
 pub fn load_held(
     conn: &Connection,
     eid: &ElectionId,
@@ -966,25 +1012,29 @@ pub fn load_held(
     max_bytes: usize,
 ) -> Result<Vec<Held>, HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT voter_id, nonce, package, proof FROM quarantine
+        "SELECT voter_id, nonce, package, proof, voter_pk, voter_sig FROM quarantine
          WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held'",
     )?;
-    let (mut out, mut bytes) = (Vec::new(), 0usize);
+    let (mut out, mut bytes) = (Vec::new(), BATCH_FRAMING_BYTES);
     for d in digests {
         let row = stmt
             .query_row(params![eid.as_slice(), d.as_slice()], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
+                    BallotEnvelope {
+                        package: r.get(2)?,
+                        validity_proof: Some(r.get(3)?),
+                        voter_pk: r.get(4)?,
+                        voter_sig: r.get(5)?,
+                    },
                 ))
             })
             .optional()?;
-        let Some((v, n, package, proof)) = row else {
+        let Some((v, n, envelope)) = row else {
             continue;
         };
-        let size = package.len().saturating_add(proof.len());
+        let size = envelope_bytes(&envelope);
         if !out.is_empty() && bytes.saturating_add(size) > max_bytes {
             break;
         }
@@ -993,8 +1043,7 @@ pub fn load_held(
             digest: *d,
             voter_id: d32(v)?,
             nonce: d32(n)?,
-            package,
-            proof,
+            envelope,
         });
     }
     Ok(out)
@@ -1099,7 +1148,7 @@ fn settle_quarantine(
     voters: &[VoterId],
 ) -> Result<Vec<Digest>, HubStoreError> {
     let mut readmit = tx.prepare_cached(
-        "UPDATE quarantine SET state = 'readmitted', package = X'', proof = X''
+        "UPDATE quarantine SET state = 'readmitted', package = X'', proof = X'', voter_pk = X'', voter_sig = X''
          WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'held' RETURNING nacked_by",
     )?;
     let mut strike = tx.prepare_cached(
@@ -1115,7 +1164,7 @@ fn settle_quarantine(
         }
     }
     let mut drop = tx.prepare_cached(
-        "UPDATE quarantine SET state = 'dropped', package = X'', proof = X''
+        "UPDATE quarantine SET state = 'dropped', package = X'', proof = X'', voter_pk = X'', voter_sig = X''
          WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held' RETURNING pkg_digest",
     )?;
     let mut dropped = Vec::new();
@@ -1332,7 +1381,7 @@ pub fn insert_election(
     conn: &mut Connection,
     params: &ElectionParams,
     organizer_sig: &[u8],
-    census: &[VoterId],
+    census: &[CensusEntry],
     now: i64,
 ) -> Result<(), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1353,9 +1402,15 @@ pub fn insert_election(
         }
     }
     {
-        let mut stmt = tx.prepare("INSERT INTO census (election_id, voter_id) VALUES (?1, ?2)")?;
-        for id in census {
-            stmt.execute(params![params.election_id.as_slice(), id.as_slice()])?;
+        let mut stmt =
+            tx.prepare("INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, ?3)")?;
+        for e in census {
+            let weight = i64::try_from(e.weight).map_err(|_| HubStoreError::Corrupt("weight"))?;
+            stmt.execute(params![
+                params.election_id.as_slice(),
+                e.voter_id.as_slice(),
+                weight
+            ])?;
         }
     }
     tx.commit()?;
@@ -1452,20 +1507,26 @@ pub fn non_terminal_elections(conn: &Connection) -> Result<Vec<ElectionId>, HubS
     Ok(out)
 }
 
-/// The census, sorted ascending.
-pub fn census_list(conn: &Connection, eid: &ElectionId) -> Result<Vec<VoterId>, HubStoreError> {
-    let mut stmt =
-        conn.prepare("SELECT voter_id FROM census WHERE election_id = ?1 ORDER BY voter_id")?;
-    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+/// The census with its weights, sorted ascending by voter id.
+pub fn census_list(conn: &Connection, eid: &ElectionId) -> Result<Vec<CensusEntry>, HubStoreError> {
+    let mut stmt = conn
+        .prepare("SELECT voter_id, weight FROM census WHERE election_id = ?1 ORDER BY voter_id")?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+    })?;
     let mut out = Vec::new();
     for r in rows {
-        out.push(d32(r?)?);
+        let (id, weight) = r?;
+        out.push(CensusEntry {
+            voter_id: d32(id)?,
+            weight: u64::try_from(weight).map_err(|_| HubStoreError::Corrupt("weight"))?,
+        });
     }
     Ok(out)
 }
 
-pub fn load_census(conn: &Connection, eid: &ElectionId) -> Result<CensusSet, HubStoreError> {
-    Ok(CensusSet::new(census_list(conn, eid)?))
+pub fn load_census(conn: &Connection, eid: &ElectionId) -> Result<Census, HubStoreError> {
+    Ok(Census::new(census_list(conn, eid)?))
 }
 
 /// Stores a verified key (first one per index kept). Returns whether it was new.
@@ -1629,33 +1690,38 @@ pub fn commit_batch(
     )?;
     {
         let b = &inflight.batch;
-        let mut stmt = tx.prepare(
+        let mut package = tx.prepare(
             "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, bytes)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
+        let mut voter = tx.prepare(
+            "INSERT INTO log_voters (election_id, batch_no, position, voter_pk, voter_sig)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut proof = tx.prepare(
+            "INSERT INTO log_proofs (election_id, batch_no, position, proof) VALUES (?1, ?2, ?3, ?4)",
+        )?;
         let rows = b
-            .packages
+            .envelopes
             .iter()
             .zip(&b.digests)
             .zip(b.voter_ids.iter().zip(&b.nonces));
-        for (pos, ((bytes, d), (vid, nonce))) in rows.enumerate() {
+        for (pos, ((env, d), (vid, nonce))) in rows.enumerate() {
             let pos = u32::try_from(pos).map_err(|_| HubStoreError::Corrupt("position"))?;
-            stmt.execute(params![
-                eid.as_slice(),
-                inflight.batch_no,
+            let (eid, n) = (eid.as_slice(), inflight.batch_no);
+            package.execute(params![
+                eid,
+                n,
                 pos,
                 d.as_slice(),
                 vid.as_slice(),
                 nonce.as_slice(),
-                bytes
+                env.package
             ])?;
-        }
-        let mut stmt = tx.prepare(
-            "INSERT INTO log_proofs (election_id, batch_no, position, proof) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for (pos, proof) in b.proofs.iter().enumerate() {
-            let pos = u32::try_from(pos).map_err(|_| HubStoreError::Corrupt("position"))?;
-            stmt.execute(params![eid.as_slice(), inflight.batch_no, pos, proof])?;
+            voter.execute(params![eid, n, pos, env.voter_pk, env.voter_sig])?;
+            if let Some(p) = &env.validity_proof {
+                proof.execute(params![eid, n, pos, p])?;
+            }
         }
     }
     let dropped = settle_quarantine(&tx, eid, &inflight.batch.digests, &inflight.batch.voter_ids)?;
@@ -1707,41 +1773,41 @@ pub fn log_entries(
     Ok(out)
 }
 
-/// A log entry, its packages in position order and their proofs (empty unless verified).
-pub type StoredBatch = (LogEntryInfo, Vec<Vec<u8>>, Vec<Vec<u8>>);
+/// A log entry and its envelopes in position order.
+pub type StoredBatch = (LogEntryInfo, Vec<BallotEnvelope>);
 
-/// One log entry with its packages and proofs in position order.
+/// One log entry with its envelopes in position order, ballot proofs included.
 pub fn batch(
     conn: &Connection,
     eid: &ElectionId,
     n: u32,
 ) -> Result<Option<StoredBatch>, HubStoreError> {
-    let Some((entry, packages)) = batch_packages(conn, eid, n)? else {
+    let Some((entry, mut envelopes)) = batch_packages(conn, eid, n)? else {
         return Ok(None);
     };
     let mut stmt = conn.prepare(
-        "SELECT proof FROM log_proofs WHERE election_id = ?1 AND batch_no = ?2 ORDER BY position",
+        "SELECT position, proof FROM log_proofs WHERE election_id = ?1 AND batch_no = ?2",
     )?;
-    let rows = stmt.query_map(params![eid.as_slice(), n], |r| r.get::<_, Vec<u8>>(0))?;
-    let mut proofs = Vec::new();
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
     for r in rows {
-        proofs.push(r?);
+        let (pos, proof) = r?;
+        envelopes
+            .get_mut(pos as usize)
+            .ok_or(HubStoreError::Corrupt("log_proofs"))?
+            .validity_proof = Some(proof);
     }
-    if !proofs.is_empty() && proofs.len() != packages.len() {
-        return Err(HubStoreError::Corrupt("log_proofs"));
-    }
-    Ok(Some((entry, packages, proofs)))
+    Ok(Some((entry, envelopes)))
 }
 
-/// A log entry and its packages in position order.
-pub type StoredPackages = (LogEntryInfo, Vec<Vec<u8>>);
-
-/// One log entry with its packages in position order (no proofs).
+/// One log entry with its envelopes in position order, without ballot proofs. A package
+/// logged before keys were stored has an empty key and signature.
 pub fn batch_packages(
     conn: &Connection,
     eid: &ElectionId,
     n: u32,
-) -> Result<Option<StoredPackages>, HubStoreError> {
+) -> Result<Option<StoredBatch>, HubStoreError> {
     let row = conn
         .query_row(
             "SELECT batch_no, prev_head, d_b, k, cert, log_head FROM log_entries WHERE election_id = ?1 AND batch_no = ?2",
@@ -1763,14 +1829,23 @@ pub fn batch_packages(
     };
     let entry = entry_from_row(n, p, d, k, c, h)?;
     let mut stmt = conn.prepare(
-        "SELECT bytes FROM log_packages WHERE election_id = ?1 AND batch_no = ?2 ORDER BY position",
+        "SELECT p.bytes, v.voter_pk, v.voter_sig FROM log_packages p
+         LEFT JOIN log_voters v USING (election_id, batch_no, position)
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
     )?;
-    let rows = stmt.query_map(params![eid.as_slice(), n], |r| r.get::<_, Vec<u8>>(0))?;
-    let mut packages = Vec::new();
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
+        Ok(BallotEnvelope {
+            package: r.get(0)?,
+            voter_pk: r.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
+            voter_sig: r.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
+            validity_proof: None,
+        })
+    })?;
+    let mut envelopes = Vec::new();
     for r in rows {
-        packages.push(r?);
+        envelopes.push(r?);
     }
-    Ok(Some((entry, packages)))
+    Ok(Some((entry, envelopes)))
 }
 
 /// Every stored report with its `frozen` flag, `ORDER BY idx`.

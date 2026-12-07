@@ -280,6 +280,7 @@ async fn catch_up_rejects_bad_certificate_and_broken_chain() {
     // (d) Batch bytes that do not match D_b.
     let mut tampered = batch0.clone();
     tampered[0][200] ^= 1;
+    let tampered = h.e.envelopes(&tampered);
     h.hub.with(|s| {
         s.log[0] = entry.clone();
         s.batches[0] = tampered;
@@ -291,7 +292,8 @@ async fn catch_up_rejects_bad_certificate_and_broken_chain() {
     assert!(nothing_stored(&h));
 
     // (e) A key set that does not hold this warden's key.
-    h.hub.with(|s| s.batches[0] = batch0.clone());
+    let honest = h.e.envelopes(&batch0);
+    h.hub.with(|s| s.batches[0] = honest);
     let mut bad_ks = h.e.key_set(h.node_key.as_ref().unwrap());
     let mut r = rng(55);
     bad_ks.keys[0] = wardens_protocol::ceremony::WardenElectionKey::create(
@@ -596,6 +598,8 @@ async fn destroy_on_terminal_and_startup_retry() {
 
     // ElectionFailed push (ceremony timeout) for a second election on the same node.
     let e2 = election(&[0, 1, 2], 2, 2, 1, 2, 17);
+    h.hub
+        .with(|s| s.censuses.insert(e2.eid(), e2.census.clone()));
     assert!(matches!(
         h.node.handle_push(e2.ceremony_request()).await,
         Some(WardenToHub::ElectionKey(_))
@@ -664,6 +668,8 @@ async fn orphan_seed_without_election_row_is_destroyed_at_startup() {
     let kept = h.e.eid();
     // A seed written by a ceremony that crashed before inserting its row.
     let e2 = election(&[0, 1, 2], 2, 2, 1, 2, 22);
+    h.hub
+        .with(|s| s.censuses.insert(e2.eid(), e2.census.clone()));
     let orphan = KemSeed::generate(&mut rng(5));
     wardens_node::secrets::SecretStore::open(&h.dir)
         .unwrap()
@@ -1017,7 +1023,7 @@ async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
     use wardens_protocol::wire::MAX_BATCH_PACKAGES;
     let mut h = Harness::new("custody_max_k", election(&[0, 1, 2], 2, 2, 1, 2, 64));
     h.ready().await;
-    // Distinct junk packages: cheap, and `bad_transport` once opened.
+    // Over the bound, junk is refused before any package is looked at.
     let junk = |n: u32| (0..n).map(|i| i.to_le_bytes().to_vec()).collect::<Vec<_>>();
     let r = h
         .node
@@ -1026,10 +1032,11 @@ async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
     assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
-    let r = h
-        .node
-        .handle_push(h.offer(0, h.head, &junk(MAX_BATCH_PACKAGES)))
-        .await;
+    // At the bound, signed ballots of the two census voters, each with its own nonce.
+    let full: Vec<Vec<u8>> = (0..MAX_BATCH_PACKAGES as usize)
+        .map(|i| h.ballot(i % 2, &[1]))
+        .collect();
+    let r = h.node.handle_push(h.offer(0, h.head, &full)).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
     h.node.idle().await;
     assert_eq!(

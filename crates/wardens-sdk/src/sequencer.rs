@@ -7,7 +7,7 @@ use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{ElectionParams, TrustedWardens};
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BATCH_FRAMING_BYTES, BatchCommittedResponse, ErrorCode,
-    MAX_VERIFIED_BATCH_BYTES, SubmitBatch, batch_item_bytes, verified_batch_bytes,
+    MAX_VERIFIED_BATCH_BYTES, SubmitBatch, envelope_bytes, verified_batch_bytes,
 };
 
 use crate::client::HubClient;
@@ -71,17 +71,6 @@ fn jitter() -> u64 {
         .finish()
 }
 
-/// Bytes one envelope adds to a verified batch, counting its voter key and signature too, so a
-/// batch under the cap also keeps its request body far below `MAX_BODY_BYTES`.
-fn envelope_bytes(e: &BallotEnvelope) -> (usize, usize) {
-    let proof = e.validity_proof.as_ref().map_or(0, Vec::len);
-    let rest = proof
-        .saturating_add(e.voter_pk.len())
-        .saturating_add(e.voter_sig.len())
-        .saturating_add(20);
-    (e.package.len(), rest)
-}
-
 /// Splits `envelopes`, in order, into batches a verified election accepts: each stays within
 /// `MAX_VERIFIED_BATCH_BYTES` (an envelope too large on its own goes alone). Other elections get
 /// one batch.
@@ -96,8 +85,7 @@ pub fn split_for_submission(
     let mut cur: Vec<BallotEnvelope> = Vec::new();
     let mut size = BATCH_FRAMING_BYTES;
     for e in envelopes {
-        let (pkg, rest) = envelope_bytes(&e);
-        let item = batch_item_bytes(pkg, rest);
+        let item = envelope_bytes(&e);
         if !cur.is_empty() && size.saturating_add(item) > MAX_VERIFIED_BATCH_BYTES {
             out.push(std::mem::take(&mut cur));
             size = BATCH_FRAMING_BYTES;
@@ -165,9 +153,7 @@ impl Sequencer {
         mut on_retry: impl FnMut(&SdkError, Duration),
     ) -> Result<BatchCommittedResponse, SdkError> {
         let election_id = keys.params.election_id;
-        if keys.params.verified()
-            && verified_batch_bytes(envelopes.iter().map(envelope_bytes)) > MAX_VERIFIED_BATCH_BYTES
-        {
+        if keys.params.verified() && verified_batch_bytes(&envelopes) > MAX_VERIFIED_BATCH_BYTES {
             return Err(SdkError::InvalidInput(
                 "verified batch over MAX_VERIFIED_BATCH_BYTES; use submit_batches",
             ));
@@ -328,11 +314,13 @@ impl Sequencer {
                         return Ok(None);
                     };
                     let batch = self.client.batch(&id, batch_no).await?;
-                    let at = batch.packages.get(position as usize);
+                    let packages: Vec<Vec<u8>> =
+                        batch.envelopes.into_iter().map(|e| e.package).collect();
+                    let at = packages.get(position as usize);
                     if verify_cert_in_log(&entry.cert, entries).is_err()
                         || entry
                             .cert
-                            .verify_with_packages(&keys.params, &self.trusted, &batch.packages)
+                            .verify_with_packages(&keys.params, &self.trusted, &packages)
                             .is_err()
                         || at.map(|p| wardens_protocol::package::pkg_digest(p)) != Some(d)
                     {
@@ -464,12 +452,12 @@ mod tests {
         let batches = split_for_submission(&params(FLAG_VERIFIED), envs.clone());
         assert!(batches.len() > 1);
         for b in &batches {
-            assert!(verified_batch_bytes(b.iter().map(envelope_bytes)) <= MAX_VERIFIED_BATCH_BYTES);
+            assert!(verified_batch_bytes(b) <= MAX_VERIFIED_BATCH_BYTES);
         }
         assert_eq!(batches.concat(), envs);
         // Each batch is full: the next envelope would not have fit.
         for w in batches.windows(2) {
-            let with_next = w[0].iter().chain(&w[1][..1]).map(envelope_bytes);
+            let with_next = w[0].iter().chain(&w[1][..1]);
             assert!(verified_batch_bytes(with_next) > MAX_VERIFIED_BATCH_BYTES);
         }
         // Without the flag nothing is split; a proof too large for any batch goes alone.

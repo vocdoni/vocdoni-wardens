@@ -20,11 +20,11 @@ use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::{
-    Package, PackageLayout, build_package, open_share, parse_package, pkg_digest,
+    BallotEnvelope, Package, PackageLayout, build_package, open_share, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
-    ElectionParams, FLAG_VERIFIED, TrustedWardens, census_root, compute_election_id, voter_id,
-    warden_id,
+    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
@@ -33,7 +33,7 @@ use wardens_protocol::tally::{
 };
 use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
-use wardens_protocol::wire::{ExclusionsResponse, ResultResponse};
+use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
 use wardens_sdk::{
     ElectionData, TallyEvidence, VerifiedElectionData, VerifyError, verify_election_data,
     verify_verified_election_data,
@@ -65,10 +65,14 @@ impl TallyVerifier for TagVerifier {
     }
 }
 
-/// The ballot "proof" the test validator accepts: a tag over the voter, nonce and `e`.
-fn ballot_tag(voter: &[u8; 32], nonce: &[u8; 32], e: &[Fp]) -> Vec<u8> {
+/// The ballot "proof" the test validator accepts: a tag over the voter, nonce, `e` and weight.
+fn ballot_tag(voter: &[u8; 32], nonce: &[u8; 32], e: &[Fp], weight: u64) -> Vec<u8> {
     let e: Vec<u8> = e.iter().flat_map(|x| x.to_le_bytes()).collect();
-    h("sdk-test-ballot", &[voter, nonce, &e]).to_vec()
+    h(
+        "sdk-test-ballot",
+        &[voter, nonce, &e, &weight.to_le_bytes()],
+    )
+    .to_vec()
 }
 
 struct TagValidator;
@@ -78,9 +82,10 @@ impl BallotValidator for TagValidator {
         &self,
         _: &ElectionParams,
         p: &Package,
+        weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
-        (proof == Some(ballot_tag(&p.voter_id, &p.nonce, &p.e).as_slice()))
+        (proof == Some(ballot_tag(&p.voter_id, &p.nonce, &p.e, weight).as_slice()))
             .then_some(())
             .ok_or(ValidityError::Invalid("tag".into()))
     }
@@ -103,7 +108,12 @@ enum Variant {
     Replay,
     /// Every final package fails at warden 1, which proves it: nothing is counted.
     Empty,
+    /// Batch 1 also holds a signed package of a voter outside the census.
+    Outsider,
 }
+
+/// Voter 3's census weight (the others weigh 1).
+const HEAVY: u64 = 2;
 
 /// nu = 3, theta = 2 (quorum 3), verified. Batch 0: voters 0, 1, 2; voter 2's package fails at
 /// wardens 2 and 3, which prove it (excluded). Batch 1: voter 0 re-votes, voter 3 votes. Tally
@@ -113,16 +123,21 @@ fn build(variant: Variant) -> Fixture {
     let empty = variant == Variant::Empty;
     let mut r = rng(11);
     let organizer = UserSigningKey::generate(&mut r);
-    let voters: Vec<UserSigningKey> = (0..4).map(voter_sk).collect();
-    let mut census: Vec<[u8; 32]> = voters
+    // Voter 4 is not in the census.
+    let voters: Vec<UserSigningKey> = (0..5).map(voter_sk).collect();
+    let mut census: Vec<CensusEntry> = voters[..4]
         .iter()
-        .map(|v| voter_id(v.public_key().as_bytes()))
+        .enumerate()
+        .map(|(i, v)| CensusEntry {
+            voter_id: voter_id(v.public_key().as_bytes()),
+            weight: if i == 3 { HEAVY } else { 1 },
+        })
         .collect();
     census.sort_unstable();
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let nonce = [0x24u8; 32];
     let params = ElectionParams {
-        version: 1,
+        version: PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &nonce),
         organizer_nonce: nonce,
         nu: NU,
@@ -172,6 +187,9 @@ fn build(variant: Variant) -> Fixture {
     let mut b1 = vec![ballot(&mut r, 0, 0, fin), ballot(&mut r, 3, 1, fin)];
     if replay {
         b1.push(b0[1].clone());
+    }
+    if variant == Variant::Outsider {
+        b1.push(ballot(&mut r, 4, 1, &[]));
     }
     let batches = vec![b0, b1];
 
@@ -315,13 +333,27 @@ fn build(variant: Variant) -> Fixture {
         readys,
         counted_set_digest: csd,
     };
-    let ballot_proofs = batches
+    // As the hub serves them: signed by their voters, with each proof for the census weight.
+    let weight = |v: &[u8; 32]| {
+        census
+            .iter()
+            .find(|c| c.voter_id == *v)
+            .map_or(1, |c| c.weight)
+    };
+    let batches: Vec<Vec<BallotEnvelope>> = batches
         .iter()
         .map(|pkgs| {
             pkgs.iter()
                 .map(|p| {
                     let pkg = parse_package(&params, p).unwrap();
-                    ballot_tag(&pkg.voter_id, &pkg.nonce, &pkg.e)
+                    let v = voters
+                        .iter()
+                        .find(|v| voter_id(v.public_key().as_bytes()) == pkg.voter_id)
+                        .unwrap();
+                    let mut env = BallotEnvelope::sign(p.clone(), v, &mut r).unwrap();
+                    let w = weight(&pkg.voter_id);
+                    env.validity_proof = Some(ballot_tag(&pkg.voter_id, &pkg.nonce, &pkg.e, w));
+                    env
                 })
                 .collect()
         })
@@ -359,7 +391,6 @@ fn build(variant: Variant) -> Fixture {
                 certificate: Some(FreezeCertificate { freeze, acks }),
                 batches,
                 proofs,
-                ballot_proofs: Some(ballot_proofs),
             },
         },
         sums: all_sums,
@@ -431,20 +462,84 @@ fn the_ballot_audit_needs_every_valid_proof() {
         )
     };
     let mut missing = f.data.clone();
-    missing.evidence.ballot_proofs = None;
+    for e in missing.evidence.batches.iter_mut().flatten() {
+        e.validity_proof = None;
+    }
     assert_eq!(audit(&missing), Err(VerifyError::MissingBallotProofs));
+    // The plain check needs no proof.
+    assert_eq!(check(&missing).unwrap().tally, vec![2]);
     let mut short = f.data.clone();
-    short.evidence.ballot_proofs.as_mut().unwrap()[1].pop();
-    assert!(matches!(
-        audit(&short),
-        Err(VerifyError::BallotProof { batch_no: 1, .. })
-    ));
+    short.evidence.batches[1][1].validity_proof = None;
+    assert_eq!(audit(&short), Err(VerifyError::MissingBallotProofs));
     let mut bad = f.data.clone();
-    bad.evidence.ballot_proofs.as_mut().unwrap()[0][2] = vec![0; 32];
+    bad.evidence.batches[0][2].validity_proof = Some(vec![0; 32]);
     assert!(matches!(
         audit(&bad),
         Err(VerifyError::BallotProof { batch_no: 0, .. })
     ));
+    // Voter 3 (batch 1, position 1) weighs HEAVY: a proof made for weight 1 fails.
+    let mut light = f.data.clone();
+    let env = &mut light.evidence.batches[1][1];
+    let pkg = parse_package(&f.params, &env.package).unwrap();
+    env.validity_proof = Some(ballot_tag(&pkg.voter_id, &pkg.nonce, &pkg.e, 1));
+    assert!(matches!(
+        audit(&light),
+        Err(VerifyError::BallotProof { batch_no: 1, .. })
+    ));
+}
+
+/// Eligibility is checked for every logged package without any validator: a replaced
+/// signature, a key that is not the voter's, and a voter outside the census each fail.
+#[test]
+fn every_logged_ballot_needs_its_voter_signature_and_census_entry() {
+    let f = fixture();
+    let mut resigned = f.data.clone();
+    let other = resigned.evidence.batches[1][0].voter_sig.clone();
+    resigned.evidence.batches[0][0].voter_sig = other;
+    assert_eq!(
+        check(&resigned),
+        Err(VerifyError::Ineligible {
+            batch_no: 0,
+            position: 0,
+            error: AdmissionError::BadVoterSignature
+        })
+    );
+    let mut unsigned = f.data.clone();
+    unsigned.evidence.batches[1][1].voter_sig.clear();
+    assert_eq!(
+        check(&unsigned),
+        Err(VerifyError::Ineligible {
+            batch_no: 1,
+            position: 1,
+            error: AdmissionError::BadVoterSignature
+        })
+    );
+    let mut rekeyed = f.data.clone();
+    let key = rekeyed.evidence.batches[0][1].voter_pk.clone();
+    rekeyed.evidence.batches[0][0].voter_pk = key;
+    assert_eq!(
+        check(&rekeyed),
+        Err(VerifyError::Ineligible {
+            batch_no: 0,
+            position: 0,
+            error: AdmissionError::VoterIdMismatch
+        })
+    );
+    let outsider = build(Variant::Outsider);
+    assert_eq!(
+        verify_verified_election_data(
+            &outsider.data,
+            &outsider.trusted,
+            &TagVerifier,
+            &outsider.complaints,
+            None
+        ),
+        Err(VerifyError::Ineligible {
+            batch_no: 1,
+            position: 2,
+            error: AdmissionError::NotInCensus
+        })
+    );
 }
 
 #[test]

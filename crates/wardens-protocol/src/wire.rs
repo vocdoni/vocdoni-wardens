@@ -11,16 +11,16 @@ use crate::complaint::{Ready, ReadyProgress};
 use crate::error::DecodeError;
 use crate::freeze::{FreezeAck, FreezeCertificate, FreezeRequest};
 use crate::package::BallotEnvelope;
-use crate::params::ElectionParams;
+use crate::params::{CensusEntry, ElectionParams};
 use crate::state::{ElectionState, FailReason};
 use crate::tally::{
     Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, PartialResult,
 };
-use crate::{Digest, ElectionId, VoterId, WardenId};
+use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (README
@@ -172,21 +172,25 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
     }
 }
 
-/// Bytes of a custody offer besides its packages and proofs (ids, digests, lengths), rounded up.
+/// Bytes of a custody offer besides its envelopes (ids, digests, counts), rounded up.
 pub const BATCH_FRAMING_BYTES: usize = 1024;
 
-/// Upper bound of one package and its proof in an encoded offer: two varint lengths included.
-pub fn batch_item_bytes(package_len: usize, proof_len: usize) -> usize {
-    package_len.saturating_add(proof_len).saturating_add(20)
+/// Upper bound of one envelope in an encoded offer: its package, voter key, signature and
+/// proof, with four varint lengths and the proof's option tag.
+pub fn envelope_bytes(e: &BallotEnvelope) -> usize {
+    e.package
+        .len()
+        .saturating_add(e.voter_pk.len())
+        .saturating_add(e.voter_sig.len())
+        .saturating_add(e.validity_proof.as_ref().map_or(0, Vec::len))
+        .saturating_add(41)
 }
 
-/// Upper bound of the encoded size of a custody offer with these `(package, proof)` lengths.
-pub fn verified_batch_bytes(items: impl IntoIterator<Item = (usize, usize)>) -> usize {
-    items
-        .into_iter()
-        .fold(BATCH_FRAMING_BYTES, |acc, (pkg, proof)| {
-            acc.saturating_add(batch_item_bytes(pkg, proof))
-        })
+/// Upper bound of the encoded size of a custody offer of these envelopes.
+pub fn verified_batch_bytes<'a>(envelopes: impl IntoIterator<Item = &'a BallotEnvelope>) -> usize {
+    envelopes.into_iter().fold(BATCH_FRAMING_BYTES, |acc, e| {
+        acc.saturating_add(envelope_bytes(e))
+    })
 }
 
 /// Reads the envelope count of an encoded [`SubmitBatch`] without decoding any envelope
@@ -349,9 +353,8 @@ pub enum HubToWarden {
         batch_no: u32,
         prev_head: Digest,
         d_b: Digest,
-        packages: Vec<Vec<u8>>,
-        /// Verified elections: the validity proof of each package, same order. Empty otherwise.
-        proofs: Vec<Vec<u8>>,
+        /// As admitted, voter key and signature included, so a warden checks each one itself.
+        envelopes: Vec<BallotEnvelope>,
     },
     BatchCommitted {
         election_id: ElectionId,
@@ -445,7 +448,7 @@ pub enum WardenToHub {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateElection {
     pub params: ElectionParams,
-    pub census: Vec<VoterId>,
+    pub census: Vec<CensusEntry>,
     pub organizer_sig: Vec<u8>,
 }
 
@@ -469,7 +472,7 @@ pub struct ElectionInfo {
 /// `GET /v1/elections/{id}/census`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CensusResponse {
-    pub census: Vec<VoterId>,
+    pub census: Vec<CensusEntry>,
 }
 
 /// `POST /v1/elections/{id}/batches`. Field order is load-bearing for [`peek_envelope_count`].
@@ -551,16 +554,16 @@ pub struct LogResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchResponse {
     pub entry: LogEntryInfo,
-    pub packages: Vec<Vec<u8>>,
-    /// As in `CustodyOffer`: one proof per package in verified elections, else empty.
-    pub proofs: Vec<Vec<u8>>,
+    /// As in `CustodyOffer`, in position order.
+    pub envelopes: Vec<BallotEnvelope>,
 }
 
-/// `GET /v1/elections/{id}/batches/{n}/packages`: as `BatchResponse`, without the proofs.
+/// `GET /v1/elections/{id}/batches/{n}/packages`: as `BatchResponse`, every `validity_proof`
+/// `None`, so eligibility is checkable without the proofs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchPackagesResponse {
     pub entry: LogEntryInfo,
-    pub packages: Vec<Vec<u8>>,
+    pub envelopes: Vec<BallotEnvelope>,
 }
 
 /// `GET /v1/elections/{id}/manifest` (404 `NotFound` before close).

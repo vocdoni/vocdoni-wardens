@@ -17,10 +17,12 @@ use wardens_protocol::batch::{
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::complaint::{ComplaintVerifier, Ready};
 use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
-use wardens_protocol::package::{Package, PackageLayout, build_package, open_share, parse_package};
+use wardens_protocol::package::{
+    BallotEnvelope, Package, PackageLayout, build_package, open_share, parse_package,
+};
 use wardens_protocol::params::{
-    ElectionParams, FLAG_VERIFIED, TrustedWardens, census_root, compute_election_id, sign_create,
-    voter_id, warden_id,
+    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage};
@@ -79,6 +81,8 @@ pub struct Election {
     pub params: ElectionParams,
     pub organizer_sig: Vec<u8>,
     pub voters: Vec<UserSigningKey>,
+    /// Weight 1 each, sorted by voter id.
+    pub census: Vec<CensusEntry>,
     pub members: Vec<usize>,
     /// Seeds of the simulated wardens, by committee position (`None` for the node).
     pub seeds: Vec<Option<KemSeed>>,
@@ -121,9 +125,9 @@ fn election_flags(
     let voters: Vec<UserSigningKey> = (0..n_voters)
         .map(|_| UserSigningKey::generate(&mut r))
         .collect();
-    let mut census: Vec<VoterId> = voters
+    let mut census: Vec<CensusEntry> = voters
         .iter()
-        .map(|v| voter_id(v.public_key().as_bytes()))
+        .map(|v| CensusEntry::unit(voter_id(v.public_key().as_bytes())))
         .collect();
     census.sort_unstable();
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
@@ -131,7 +135,7 @@ fn election_flags(
     organizer_nonce[..8].copy_from_slice(&seed.to_le_bytes());
     let t = now();
     let params = ElectionParams {
-        version: 1,
+        version: PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &organizer_nonce),
         organizer_nonce,
         nu: members.len() as u8,
@@ -159,6 +163,7 @@ fn election_flags(
         params,
         organizer_sig,
         voters,
+        census,
         members: members.to_vec(),
         seeds,
     }
@@ -178,6 +183,33 @@ impl Election {
 
     pub fn voter_id(&self, v: usize) -> VoterId {
         voter_id(self.voters[v].public_key().as_bytes())
+    }
+
+    /// `pkg` as its voter's hub would forward it: signed by the voter its header names (no
+    /// key or signature if none does), with the test proof in a verified election.
+    pub fn envelope(&self, pkg: &[u8]) -> BallotEnvelope {
+        let named = pkg.get(33..65);
+        let mut env = match self
+            .voters
+            .iter()
+            .find(|v| named == Some(voter_id(v.public_key().as_bytes()).as_slice()))
+        {
+            Some(v) => BallotEnvelope::sign(pkg.to_vec(), v, &mut rng(pkg.len() as u64)).unwrap(),
+            None => BallotEnvelope {
+                package: pkg.to_vec(),
+                voter_pk: vec![],
+                voter_sig: vec![],
+                validity_proof: None,
+            },
+        };
+        if self.params.verified() {
+            env.validity_proof = Some(vec![1]);
+        }
+        env
+    }
+
+    pub fn envelopes(&self, packages: &[Vec<u8>]) -> Vec<BallotEnvelope> {
+        packages.iter().map(|p| self.envelope(p)).collect()
     }
 
     pub fn seed(&self, index: u8) -> &KemSeed {
@@ -270,6 +302,7 @@ impl BallotValidator for AnyProof {
         &self,
         _: &ElectionParams,
         _: &Package,
+        _: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
         proof
@@ -339,6 +372,7 @@ impl Harness {
         let dir = tmpdir(name);
         let hub = FakeHub::default();
         hub.with(|s| {
+            s.censuses.insert(e.eid(), e.census.clone());
             s.info = Some(ElectionInfo {
                 params: e.params.clone(),
                 organizer_sig: e.organizer_sig.clone(),
@@ -401,18 +435,22 @@ impl Harness {
     }
 
     pub fn offer(&self, n: u32, prev: Digest, packages: &[Vec<u8>]) -> HubToWarden {
-        let proofs = if self.e.params.verified() {
-            vec![vec![1]; packages.len()]
-        } else {
-            vec![]
-        };
+        self.offer_envelopes(n, prev, self.e.envelopes(packages))
+    }
+
+    pub fn offer_envelopes(
+        &self,
+        n: u32,
+        prev: Digest,
+        envelopes: Vec<BallotEnvelope>,
+    ) -> HubToWarden {
+        let packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
         HubToWarden::CustodyOffer {
             election_id: self.e.eid(),
             batch_no: n,
             prev_head: prev,
-            d_b: batch_digest(&self.e.eid(), &package_digests(packages)),
-            packages: packages.to_vec(),
-            proofs,
+            d_b: batch_digest(&self.e.eid(), &package_digests(&packages)),
+            envelopes,
         }
     }
 
@@ -447,7 +485,7 @@ impl Harness {
         };
         self.hub.with(|s| {
             s.log.push(entry.clone());
-            s.batches.push(packages.clone());
+            s.batches.push(self.e.envelopes(&packages));
             s.info.as_mut().unwrap().log_head = Some(log_head);
         });
         self.head = log_head;

@@ -77,7 +77,8 @@ async fn batch_commits_with_quorum_and_certificate_verifies() {
     cert.verify_with_packages(&org.params, &trusted, &packages)
         .unwrap();
     let b: BatchResponse = c.http.get_ok(&routes::batch(&org.eid(), 0)).await;
-    assert_eq!(b.packages, packages);
+    let served: Vec<_> = b.envelopes.iter().map(|e| e.package.clone()).collect();
+    assert_eq!(served, packages);
     assert_eq!(b.entry.cert, *cert);
     let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
     assert_eq!(

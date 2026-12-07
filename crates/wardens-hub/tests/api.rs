@@ -80,7 +80,7 @@ async fn create_election_validates_and_pushes_ceremony() {
     let (s, e) = c.http.post_err(routes::ELECTIONS, &org.create()).await;
     assert_eq!((s, e.code), (409, ErrorCode::ElectionExists));
     let census: CensusResponse = c.http.get_ok(&routes::census(&org.eid())).await;
-    assert_eq!(census.census, org.census);
+    assert_eq!(census.census, unit_census(&org.census));
     // Unknown election and a missing manifest are 404 NotFound.
     let (s, b) = c.http.get(&routes::election(&[0xEE; 32])).await;
     assert_eq!(
@@ -123,7 +123,12 @@ async fn create_rejects_bad_signature_census_mismatch_and_unconnected_committee(
     let (s, e) = c.http.post_err(routes::ELECTIONS, &body).await;
     assert_eq!((s, e.code), (400, ErrorCode::CensusMismatch));
     let mut body = org.create();
-    body.census[0] = [0u8; 32];
+    body.census[0].voter_id = [0u8; 32];
+    let (_, e) = c.http.post_err(routes::ELECTIONS, &body).await;
+    assert_eq!(e.code, ErrorCode::CensusMismatch);
+    // Same ids, one weight changed; and a weight other than 1 in an unverified election.
+    let mut body = org.create();
+    body.census[1].weight = 2;
     let (_, e) = c.http.post_err(routes::ELECTIONS, &body).await;
     assert_eq!(e.code, ErrorCode::CensusMismatch);
 
@@ -402,6 +407,7 @@ impl wardens_protocol::validator::BallotValidator for CountingValidator {
         &self,
         _params: &wardens_protocol::params::ElectionParams,
         _package: &wardens_protocol::package::Package,
+        _weight: u64,
         _proof: Option<&[u8]>,
     ) -> Result<(), wardens_protocol::validator::ValidityError> {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -759,6 +765,7 @@ impl wardens_protocol::validator::BallotValidator for SlowValidator {
         &self,
         _params: &wardens_protocol::params::ElectionParams,
         _package: &wardens_protocol::package::Package,
+        _weight: u64,
         _proof: Option<&[u8]>,
     ) -> Result<(), wardens_protocol::validator::ValidityError> {
         self.checks.fetch_add(1, Ordering::SeqCst);
@@ -952,6 +959,7 @@ impl wardens_protocol::validator::BallotValidator for RejectProofless {
         &self,
         _params: &wardens_protocol::params::ElectionParams,
         _package: &wardens_protocol::package::Package,
+        _weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), wardens_protocol::validator::ValidityError> {
         match proof {

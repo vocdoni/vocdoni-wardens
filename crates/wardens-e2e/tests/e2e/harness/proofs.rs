@@ -1,6 +1,7 @@
 //! Stand-in ballot and tally proofs for verified elections. A ballot proof is a tagged hash of
-//! the package digest, so it binds every byte of the package (and so `e`) like the real ballot
-//! STARK; a tally proof reveals its witness (see `WitnessTallyProver`).
+//! the package digest and the voter's weight, so it binds every byte of the package (and so
+//! `e`) and the census weight like the real ballot STARK; a tally proof reveals its witness
+//! (see `WitnessTallyProver`).
 use std::sync::Arc;
 
 use wardens_crypto::{Digest, Fp, SharedKey, warden_stream};
@@ -9,9 +10,18 @@ use wardens_protocol::params::ElectionParams;
 use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyProver, TallyVerifier};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
-/// The proof the test validator accepts for these package bytes.
+/// The proof the test validator accepts for these package bytes of a voter of weight 1.
 pub fn test_proof(package: &[u8]) -> Vec<u8> {
-    wardens_crypto::h("e2e-test-proof", &[&pkg_digest(package)]).to_vec()
+    test_proof_for(package, 1)
+}
+
+/// The proof the test validator accepts for these package bytes and census weight.
+pub fn test_proof_for(package: &[u8], weight: u64) -> Vec<u8> {
+    wardens_crypto::h(
+        "e2e-test-proof",
+        &[&pkg_digest(package), &weight.to_le_bytes()],
+    )
+    .to_vec()
 }
 
 /// Attaches the valid test proof to every envelope.
@@ -40,7 +50,7 @@ fn canonical(p: &Package) -> Vec<u8> {
     out
 }
 
-/// Accepts a proof iff it equals [`test_proof`] of the package.
+/// Accepts a proof iff it equals [`test_proof_for`] of the package and weight.
 pub struct DigestProofValidator;
 
 impl BallotValidator for DigestProofValidator {
@@ -48,10 +58,11 @@ impl BallotValidator for DigestProofValidator {
         &self,
         _params: &ElectionParams,
         package: &Package,
+        weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
         match proof {
-            Some(p) if p == test_proof(&canonical(package)).as_slice() => Ok(()),
+            Some(p) if p == test_proof_for(&canonical(package), weight).as_slice() => Ok(()),
             Some(_) => Err(ValidityError::Invalid(
                 "proof is not for this package".into(),
             )),
@@ -60,7 +71,8 @@ impl BallotValidator for DigestProofValidator {
     }
 }
 
-/// Accepts a proof that starts with [`test_proof`] of the package: lets a test pad proofs.
+/// Accepts a proof that starts with [`test_proof_for`] of the package and weight: lets a test
+/// pad proofs.
 pub struct PrefixProofValidator;
 
 impl BallotValidator for PrefixProofValidator {
@@ -68,10 +80,11 @@ impl BallotValidator for PrefixProofValidator {
         &self,
         _params: &ElectionParams,
         package: &Package,
+        weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
         match proof {
-            Some(p) if p.starts_with(&test_proof(&canonical(package))) => Ok(()),
+            Some(p) if p.starts_with(&test_proof_for(&canonical(package), weight)) => Ok(()),
             _ => Err(ValidityError::Invalid(
                 "proof is not for this package".into(),
             )),
@@ -87,6 +100,7 @@ impl BallotValidator for AcceptAllValidator {
         &self,
         _params: &ElectionParams,
         _package: &Package,
+        _weight: u64,
         _proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
         Ok(())

@@ -437,8 +437,7 @@ fn retry_hub(status: PackageStatus, then: Vec<(u16, Vec<u8>)>) -> Handler {
     .unwrap();
     let batch0 = encode(&BatchResponse {
         entry: e.data.log[0].clone(),
-        packages: e.batch_packages[0].clone(),
-        proofs: vec![],
+        envelopes: envelopes(e, 0),
     })
     .unwrap();
     let status = encode(&status).unwrap();

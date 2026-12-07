@@ -192,23 +192,6 @@ fn werr(code: ErrorCode, detail: impl Into<String>) -> HubToWarden {
     }
 }
 
-/// `batch` without the packages of `digests`, positions kept in order.
-fn remove_digests(batch: &mut AdmittedBatch, digests: &[Digest]) {
-    let keep: Vec<bool> = batch.digests.iter().map(|d| !digests.contains(d)).collect();
-    let filter = |v: &mut Vec<_>| {
-        let mut it = keep.iter();
-        v.retain(|_| *it.next().unwrap_or(&true));
-    };
-    filter(&mut batch.packages);
-    filter(&mut batch.proofs);
-    let mut it = keep.iter();
-    batch.digests.retain(|_| *it.next().unwrap_or(&true));
-    let mut it = keep.iter();
-    batch.voter_ids.retain(|_| *it.next().unwrap_or(&true));
-    let mut it = keep.iter();
-    batch.nonces.retain(|_| *it.next().unwrap_or(&true));
-}
-
 fn isolated(removed: &[(Digest, Fate)]) -> Vec<Digest> {
     removed
         .iter()
@@ -652,41 +635,25 @@ impl Worker {
         #[cfg(feature = "test-hooks")]
         if self.app.config.replay_logged && n > 0 {
             let r = self.app.db.read(move |c| store::batch(c, &eid, 0)).await;
-            if let Ok(Some((_, packages, proofs))) = r
-                && let Some(p) = packages.into_iter().next()
+            if let Ok(Some((_, envelopes))) = r
+                && let Some(env) = envelopes.into_iter().next()
             {
-                batch
-                    .digests
-                    .push(wardens_protocol::package::pkg_digest(&p));
-                batch.voter_ids.push(
-                    p.get(33..65)
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or([0; 32]),
-                );
-                batch.nonces.push(
-                    p.get(65..97)
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or([0; 32]),
-                );
-                batch.packages.push(p);
-                if let Some(proof) = proofs.into_iter().next() {
-                    batch.proofs.push(proof);
-                }
+                batch.push_unchecked(env);
             }
         }
         #[cfg(feature = "test-hooks")]
         if self.app.config.alter_offered_e
-            && let (Some(p), Some(d)) = (batch.packages.first_mut(), batch.digests.first_mut())
-            && let Some(b) = p.get_mut(wardens_protocol::package::HEADER_LEN)
+            && let (Some(e), Some(d)) = (batch.envelopes.first_mut(), batch.digests.first_mut())
+            && let Some(b) = e.package.get_mut(wardens_protocol::package::HEADER_LEN)
         {
             *b ^= 1;
-            *d = wardens_protocol::package::pkg_digest(p);
+            *d = wardens_protocol::package::pkg_digest(&e.package);
         }
         let submitted = batch.digests.clone();
         let mut removed: Vec<(Digest, Fate)> = Vec::new();
         let mut spent = std::collections::BTreeSet::new();
         loop {
-            let Ok(k) = u32::try_from(batch.packages.len()) else {
+            let Ok(k) = u32::try_from(batch.len()) else {
                 let _ = reply.send(Err(api_error(
                     ErrorCode::BatchTooLarge,
                     "too many packages",
@@ -709,22 +676,17 @@ impl Worker {
                 return Ok(isolated(&removed));
             }
             let d_b = batch_digest(&self.eid, &batch.digests);
-            // The offer owns the packages and proofs while it is encoded; they move back.
+            // The offer owns the envelopes while it is encoded; they move back.
             let offer = HubToWarden::CustodyOffer {
                 election_id: self.eid,
                 batch_no: n,
                 prev_head,
                 d_b,
-                packages: std::mem::take(&mut batch.packages),
-                proofs: std::mem::take(&mut batch.proofs),
+                envelopes: std::mem::take(&mut batch.envelopes),
             };
             self.push_committee(&offer);
-            if let HubToWarden::CustodyOffer {
-                packages, proofs, ..
-            } = offer
-            {
-                batch.packages = packages;
-                batch.proofs = proofs;
+            if let HubToWarden::CustodyOffer { envelopes, .. } = offer {
+                batch.envelopes = envelopes;
             }
             let t = self.app.config.timeouts;
             self.inflight = Some(InFlight {
@@ -773,7 +735,7 @@ impl Worker {
                     let mut b = Arc::try_unwrap(inf.batch).unwrap_or_else(|a| (*a).clone());
                     self.park(&b, &inf.parked, &out).await?;
                     let gone: Vec<Digest> = out.iter().map(|r| r.0).collect();
-                    remove_digests(&mut b, &gone);
+                    b.retain(|d| !gone.contains(d));
                     tracing::info!(election = %self.eid_hex(), batch_no = n, removed = gone.len(), "NACKed packages taken out; offering the rest");
                     removed.extend(out);
                     batch = b;
@@ -814,8 +776,7 @@ impl Worker {
                     digest: *d,
                     voter_id: *batch.voter_ids.get(pos)?,
                     nonce: *batch.nonces.get(pos)?,
-                    package: batch.packages.get(pos)?.clone(),
-                    proof: batch.proofs.get(pos)?.clone(),
+                    envelope: batch.envelopes.get(pos)?.clone(),
                 };
                 Some((held, parked.get(d).copied().unwrap_or(0)))
             })
@@ -835,8 +796,7 @@ impl Worker {
                         digest: h.digest,
                         voter_id: h.voter_id,
                         nonce: h.nonce,
-                        package: &h.package,
-                        proof: &h.proof,
+                        envelope: &h.envelope,
                     };
                     cancelled.extend(store::park(c, &eid, &q, *bits, due)?);
                 }
@@ -1027,13 +987,10 @@ impl Worker {
         {
             return self.db_failed("mark offered", &e);
         }
-        let batch = AdmittedBatch {
-            digests: digests.clone(),
-            voter_ids: held.iter().map(|h| h.voter_id).collect(),
-            nonces: held.iter().map(|h| h.nonce).collect(),
-            proofs: held.iter().map(|h| h.proof.clone()).collect(),
-            packages: held.into_iter().map(|h| h.package).collect(),
-        };
+        let mut batch = AdmittedBatch::with_capacity(held.len());
+        for h in held {
+            batch.push(h.envelope, h.digest, h.voter_id, h.nonce);
+        }
         let (tx, rx) = oneshot::channel();
         let isolated = self.submit_inner(batch, tx, true).await?;
         let logged = matches!(rx.await, Ok(Ok(_)));
@@ -1355,10 +1312,9 @@ impl Worker {
             .write(move |c| {
                 let (mut out, mut cancelled, mut capped) = (Vec::new(), Vec::new(), Vec::new());
                 for pos in listed {
-                    let (Some(d), Some(package), Some(proof), Some(voter_id), Some(nonce)) = (
+                    let (Some(d), Some(envelope), Some(voter_id), Some(nonce)) = (
                         batch.digests.get(pos),
-                        batch.packages.get(pos),
-                        batch.proofs.get(pos),
+                        batch.envelopes.get(pos),
                         batch.voter_ids.get(pos),
                         batch.nonces.get(pos),
                     ) else {
@@ -1368,8 +1324,7 @@ impl Worker {
                         digest: *d,
                         voter_id: *voter_id,
                         nonce: *nonce,
-                        package,
-                        proof,
+                        envelope,
                     };
                     match store::hold(c, &eid, &q, index, now, max, per_warden)? {
                         store::Hold::Held { cancelled: c } => {
@@ -2611,8 +2566,7 @@ impl Worker {
                             batch_no: inf.batch_no,
                             prev_head: inf.prev_head,
                             d_b: inf.d_b,
-                            packages: inf.batch.packages.clone(),
-                            proofs: inf.batch.proofs.clone(),
+                            envelopes: inf.batch.envelopes.clone(),
                         },
                     );
                 }

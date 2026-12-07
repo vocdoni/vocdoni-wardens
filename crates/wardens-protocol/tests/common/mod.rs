@@ -8,8 +8,8 @@ use wardens_crypto::{KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::params::{
-    ElectionParams, FLAG_ALLOW_THETA_ONE, TrustedWardens, census_root, compute_election_id,
-    voter_id, warden_id,
+    CensusEntry, ElectionParams, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, voter_id, warden_id,
 };
 
 pub fn rng(seed: u64) -> ChaCha20Rng {
@@ -33,6 +33,11 @@ pub fn warden_sk(i: usize) -> WardenSigningKey {
 
 pub fn trusted_all() -> TrustedWardens {
     TrustedWardens::from_public_keys((0..16).map(|i| warden_sk(i).public_key())).unwrap()
+}
+
+/// Weight-1 entries of sorted ids.
+pub fn unit_census(ids: &[VoterId]) -> Vec<CensusEntry> {
+    ids.iter().map(|id| CensusEntry::unit(*id)).collect()
 }
 
 pub struct Fixture {
@@ -59,7 +64,7 @@ pub fn base_params(
     let organizer_pk = organizer.public_key().as_bytes().to_vec();
     let organizer_nonce = [0x42u8; 32];
     ElectionParams {
-        version: 1,
+        version: PARAMS_VERSION,
         election_id: compute_election_id(&organizer_pk, &organizer_nonce),
         organizer_nonce,
         nu,
@@ -71,7 +76,7 @@ pub fn base_params(
         end: 2_000,
         flags: if theta == 1 { FLAG_ALLOW_THETA_ONE } else { 0 },
         organizer_pk,
-        census_root: census_root(census).unwrap(),
+        census_root: census_root(&unit_census(census)).unwrap(),
         census_size: census.len() as u32,
         committee: (0..usize::from(nu))
             .map(|i| warden_id(&warden_sk(i).public_key()))

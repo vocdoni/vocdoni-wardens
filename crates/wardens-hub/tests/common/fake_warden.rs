@@ -374,11 +374,12 @@ fn observe(s: &Shared, msg: &HubToWarden) {
             election_id,
             batch_no,
             d_b,
-            packages,
+            envelopes,
             ..
         } => {
             if let Some(e) = els.get_mut(election_id) {
-                e.pending.insert(*batch_no, (*d_b, packages.clone()));
+                let packages = envelopes.iter().map(|e| e.package.clone()).collect();
+                e.pending.insert(*batch_no, (*d_b, packages));
             }
         }
         HubToWarden::BatchCommitted {
@@ -432,9 +433,10 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             batch_no,
             prev_head,
             d_b,
-            packages,
+            envelopes,
             ..
         } => {
+            let packages: Vec<Vec<u8>> = envelopes.into_iter().map(|e| e.package).collect();
             let (index, k) = {
                 let els = s.elections.lock().unwrap();
                 (els.get(&election_id)?.index, packages.len() as u32)

@@ -8,6 +8,7 @@ use wardens_hub::custody::InFlight;
 use wardens_hub::store as hub_store;
 use wardens_hub::store::HubStoreError;
 use wardens_protocol::batch::CustodyCertificate;
+use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::ExclusionReport;
 use wardens_protocol::wire::AdmissionError;
@@ -124,6 +125,16 @@ fn manifest_insert_is_rejected_by_trigger_on_update() {
     );
 }
 
+/// A stand-in envelope: the package is the digest, key and signature derive from the voter.
+fn envelope(d: &[u8; 32], v: &[u8; 32], proof: Option<Vec<u8>>) -> BallotEnvelope {
+    BallotEnvelope {
+        package: d.to_vec(),
+        voter_pk: [v.as_slice(), b"pk"].concat(),
+        voter_sig: [v.as_slice(), b"sig"].concat(),
+        validity_proof: proof,
+    }
+}
+
 fn inflight(
     batch_no: u32,
     prev_head: [u8; 32],
@@ -135,11 +146,10 @@ fn inflight(
         d_b: [batch_no as u8 + 100; 32],
         k: rows.len() as u32,
         batch: Arc::new(AdmittedBatch {
-            packages: rows.iter().map(|(d, _, _)| d.to_vec()).collect(),
+            envelopes: rows.iter().map(|(d, v, _)| envelope(d, v, None)).collect(),
             digests: rows.iter().map(|(d, _, _)| *d).collect(),
             voter_ids: rows.iter().map(|(_, v, _)| *v).collect(),
             nonces: rows.iter().map(|(_, _, n)| *n).collect(),
-            proofs: vec![],
         }),
         acks: Default::default(),
         nacked: Default::default(),
@@ -344,9 +354,12 @@ fn hub_schema_v1_migrates_with_proof_storage() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
-    // The old batch is served unchanged, without proofs.
-    let (entry, packages, proofs) = hub_store::batch(&conn, &eid, 0).unwrap().unwrap();
-    assert_eq!((entry.batch_no, packages.len(), proofs.len()), (0, 1, 0));
+    // The old batch is served unchanged, without proofs, keys or signatures.
+    let (entry, envs) = hub_store::batch(&conn, &eid, 0).unwrap().unwrap();
+    assert_eq!((entry.batch_no, envs.len()), (0, 1));
+    assert_eq!(envs[0].package, vec![10u8; 32]);
+    assert!(envs[0].voter_pk.is_empty() && envs[0].voter_sig.is_empty());
+    assert_eq!(envs[0].validity_proof, None);
     // A verified batch keeps one proof per package, in position order.
     let mut b1 = inflight(
         1,
@@ -356,10 +369,30 @@ fn hub_schema_v1_migrates_with_proof_storage() {
             ([12; 32], [22; 32], [32; 32]),
         ],
     );
-    Arc::get_mut(&mut b1.batch).unwrap().proofs = vec![vec![1; 5], vec![2; 9]];
+    let b = Arc::get_mut(&mut b1.batch).unwrap();
+    b.envelopes[0].validity_proof = Some(vec![1; 5]);
+    b.envelopes[1].validity_proof = Some(vec![2; 9]);
+    let want = b.envelopes.clone();
     hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 1).unwrap();
-    let (_, _, proofs) = hub_store::batch(&conn, &eid, 1).unwrap().unwrap();
-    assert_eq!(proofs, vec![vec![1; 5], vec![2; 9]]);
+    let (_, envs) = hub_store::batch(&conn, &eid, 1).unwrap().unwrap();
+    assert_eq!(
+        envs, want,
+        "keys, signatures and proofs are served as committed"
+    );
+    // The light route serves the same envelopes without their proofs.
+    let (_, light) = hub_store::batch_packages(&conn, &eid, 1).unwrap().unwrap();
+    let no_proofs: Vec<_> = want
+        .into_iter()
+        .map(|e| BallotEnvelope {
+            validity_proof: None,
+            ..e
+        })
+        .collect();
+    assert_eq!(light, no_proofs);
+    assert!(
+        conn.execute("UPDATE log_voters SET voter_sig = x'00'", [])
+            .is_err()
+    );
     drop(conn);
     // Reopening is a no-op.
     let conn = hub_store::open(&path).unwrap();
@@ -473,7 +506,7 @@ fn hub_schema_v4_migrates_to_the_ready_tables_keeping_its_rows() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, hub_store::HUB_SCHEMA_VERSION);
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     let kept: Vec<u8> = conn
         .query_row("SELECT counted_set_digest FROM freezes", [], |r| r.get(0))
         .unwrap();
@@ -531,7 +564,7 @@ fn hub_schema_v5_as_first_released_migrates_to_v6() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     // The Ready was stored with every proof: complete. The proof keeps its bytes and gets its
     // digest; the new tables exist.
     let complete: i64 = conn
@@ -563,6 +596,53 @@ fn hub_schema_v5_as_first_released_migrates_to_v6() {
 }
 
 #[test]
+fn an_unweighted_census_migrates_with_weight_one() {
+    let dir = tmpdir("schema_v5_to_v7");
+    let path = dir.join("hub.db");
+    let eid = [5u8; 32];
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(hub_store::HUB_SCHEMA).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V1_TO_V2).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V2_TO_V3).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V3_TO_V4).unwrap();
+        old.execute_batch(hub_store::MIGRATE_V4_TO_V5).unwrap();
+        old.pragma_update(None, "user_version", 5).unwrap();
+        ready_election(&old, eid, [4; 32]);
+        for v in [1u8, 2] {
+            old.execute(
+                "INSERT INTO census (election_id, voter_id) VALUES (?1, ?2)",
+                params![eid.as_slice(), [v; 32].as_slice()],
+            )
+            .unwrap();
+        }
+    }
+    let conn = hub_store::open(&path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+    let census = hub_store::census_list(&conn, &eid).unwrap();
+    assert_eq!(
+        census,
+        vec![
+            wardens_protocol::params::CensusEntry::unit([1; 32]),
+            wardens_protocol::params::CensusEntry::unit([2; 32])
+        ]
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, 0)",
+            params![eid.as_slice(), [3u8; 32].as_slice()],
+        )
+        .is_err(),
+        "a weight is at least 1"
+    );
+    drop(conn);
+    hub_store::open(&path).unwrap();
+}
+
+#[test]
 fn pre_release_hub_layouts_are_refused_with_a_clear_error() {
     let dir = tmpdir("schema_pre_release");
     let five = dir.join("five.db");
@@ -585,6 +665,7 @@ fn pre_release_hub_layouts_are_refused_with_a_clear_error() {
         let c = hub_store::open(&six).unwrap();
         c.execute_batch("ALTER TABLE elections DROP COLUMN close_requested_at;")
             .unwrap();
+        c.pragma_update(None, "user_version", 6).unwrap();
     }
     let e = hub_store::open(&six).expect_err("refused").to_string();
     assert!(e.contains("pre-release") && e.contains("version 6"), "{e}");
@@ -598,16 +679,17 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
     let eid = [7u8; 32];
     ready_election(&conn, eid, [4; 32]);
-    let q = |d: u8, v: u8| QuarantineIn {
-        digest: [d; 32],
-        voter_id: [v; 32],
-        nonce: [d; 32],
-        package: b"pkg",
-        proof: b"proof",
-    };
+    let env = |d: u8, v: u8| envelope(&[d; 32], &[v; 32], Some(b"proof".to_vec()));
     // max 3 held, at most 2 per warden not yet offered.
     let hold = |c: &mut rusqlite::Connection, d: u8, v: u8, i: u8| {
-        hub_store::hold(c, &eid, &q(d, v), i, 1, 3, 2).unwrap()
+        let e = env(d, v);
+        let q = QuarantineIn {
+            digest: [d; 32],
+            voter_id: [v; 32],
+            nonce: [d; 32],
+            envelope: &e,
+        };
+        hub_store::hold(c, &eid, &q, i, 1, 3, 2).unwrap()
     };
     let held = Hold::Held { cancelled: None };
     assert_eq!(hold(&mut conn, 1, 1, 2), held);
@@ -656,6 +738,8 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         "cut by bytes, at least one, unknown skipped"
     );
     assert_eq!(loaded[0].digest, [2; 32]);
+    // Kept with its key and signature, so the wardens can check it again at re-admission.
+    assert_eq!(loaded[0].envelope, env(2, 1));
     // A complaint rejects a held package for good.
     hub_store::insert_complaint(&conn, &eid, 2, &[4; 32], b"c").unwrap();
     assert!(hub_store::reject_held(&conn, &eid, &[4; 32], 2).unwrap());
@@ -733,13 +817,16 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         .is_err()
     );
     assert_eq!(hold(&mut conn, 6, 6, 4), held);
-    assert!(
-        conn.execute(
-            "UPDATE quarantine SET package = X'00' WHERE state = 'held'",
-            []
-        )
-        .is_err()
-    );
+    for col in ["package", "voter_pk", "voter_sig"] {
+        assert!(
+            conn.execute(
+                &format!("UPDATE quarantine SET {col} = X'00' WHERE state = 'held'"),
+                []
+            )
+            .is_err(),
+            "{col}"
+        );
+    }
 }
 
 #[test]

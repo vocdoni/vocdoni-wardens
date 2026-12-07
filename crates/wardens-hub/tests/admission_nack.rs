@@ -33,6 +33,7 @@ impl BallotValidator for AnyProof {
         &self,
         _: &ElectionParams,
         _: &Package,
+        _: u64,
         _: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
         Ok(())
@@ -705,10 +706,11 @@ async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
         s.c.wardens[w].set_behavior(|b| b.ack_delay = sc(Duration::from_secs(6)));
     }
     s.c.wardens[0].drain_pushes();
-    let bytes = b[1].package.clone();
+    // Re-offered as submitted: key and signature kept, so each warden checks it again.
+    let held = b[1].clone();
     let offered = s.c.wardens[0]
         .wait_push(sc(Duration::from_secs(20)), |m| {
-            matches!(m, HubToWarden::CustodyOffer { packages, .. } if packages.contains(&bytes))
+            matches!(m, HubToWarden::CustodyOffer { envelopes, .. } if envelopes.contains(&held))
         })
         .await;
     assert!(offered.is_some(), "re-admission offer");
@@ -799,7 +801,7 @@ async fn an_unloggable_package_backs_off_between_offers() {
     let offers = s.c.wardens[1]
         .drain_pushes()
         .iter()
-        .filter(|m| matches!(m, HubToWarden::CustodyOffer { packages, .. } if packages.contains(&bad.package)))
+        .filter(|m| matches!(m, HubToWarden::CustodyOffer { envelopes, .. } if envelopes.iter().any(|e| e.package == bad.package)))
         .count();
     assert!(offers <= 3, "{offers} offers in 12 s");
     s.c.kill().await;
@@ -920,9 +922,9 @@ async fn held_honest_packages_are_readmitted_while_alone_offers_are_queued() {
     let t = Instant::now();
     loop {
         for m in s.c.wardens[3].drain_pushes() {
-            if let HubToWarden::CustodyOffer { packages, .. } = m
-                && packages.len() == 1
-                && let Some(i) = bad.iter().position(|b| b.package == packages[0])
+            if let HubToWarden::CustodyOffer { envelopes, .. } = m
+                && envelopes.len() == 1
+                && let Some(i) = bad.iter().position(|b| b.package == envelopes[0].package)
             {
                 alone.insert(i);
             }

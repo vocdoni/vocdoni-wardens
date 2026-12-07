@@ -53,7 +53,9 @@ fn params_bounds_are_enforced() {
         m(&mut p);
         assert_eq!(p.validate(t, Some(1_500)), Err(e));
     };
-    check(&|p| p.version = 2, ParamsError::Version);
+    // The unweighted census encoding (version 1) and any later version are refused.
+    check(&|p| p.version = 1, ParamsError::Version);
+    check(&|p| p.version = PARAMS_VERSION + 1, ParamsError::Version);
     check(&|p| p.nu = 17, ParamsError::Nu);
     check(&|p| p.theta = 4, ParamsError::Theta);
     check(&|p| p.theta = 1, ParamsError::ThetaOneNotAllowed);
@@ -116,17 +118,75 @@ fn election_end_is_bounded_by_duration_and_i64() {
 
 #[test]
 fn census_root_requires_sorted_unique() {
-    let a = [1u8; 32];
-    let b = [2u8; 32];
+    let a = CensusEntry::unit([1u8; 32]);
+    let b = CensusEntry::unit([2u8; 32]);
     assert!(census_root(&[a, b]).is_ok());
     assert_eq!(census_root(&[b, a]), Err(ParamsError::CensusOrder));
     assert_eq!(census_root(&[a, a]), Err(ParamsError::CensusOrder));
+    // A repeated id is refused whatever its weights.
+    let heavier = CensusEntry { weight: 3, ..a };
+    assert_eq!(census_root(&[a, heavier]), Err(ParamsError::CensusOrder));
     assert_eq!(census_root(&[]), Err(ParamsError::CensusSize));
     let f = fixture(3, 2, 2, 1, 3, 5);
-    f.params.check_census(&f.census).unwrap();
+    let census = unit_census(&f.census);
+    f.params.check_census(&census).unwrap();
     assert_eq!(
-        f.params.check_census(&f.census[..2]),
+        f.params.check_census(&census[..2]),
         Err(ParamsError::CensusMismatch)
+    );
+}
+
+#[test]
+fn census_weights_are_bound_by_the_root() {
+    let a = CensusEntry::unit([1u8; 32]);
+    let b = CensusEntry {
+        voter_id: [2u8; 32],
+        weight: 3,
+    };
+    assert_eq!(
+        census_root(&[a, CensusEntry { weight: 0, ..b }]),
+        Err(ParamsError::CensusWeight)
+    );
+    let top = CensusEntry {
+        weight: MAX_CENSUS_WEIGHT,
+        ..b
+    };
+    assert!(census_root(&[a, top]).is_ok());
+    assert_eq!(
+        census_root(&[
+            a,
+            CensusEntry {
+                weight: MAX_CENSUS_WEIGHT + 1,
+                ..b
+            }
+        ]),
+        Err(ParamsError::CensusWeight)
+    );
+    let f = fixture(3, 2, 2, 1, 3, 5);
+    let mut verified = f.params.clone();
+    verified.flags |= FLAG_VERIFIED;
+    let mut census = unit_census(&f.census);
+    census[1].weight = 3;
+    verified.census_root = census_root(&census).unwrap();
+    verified.check_census(&census).unwrap();
+    // Same ids, one weight changed: another root.
+    let mut changed = census.clone();
+    changed[1].weight = 2;
+    assert_eq!(
+        verified.check_census(&changed),
+        Err(ParamsError::CensusMismatch)
+    );
+    changed[1].weight = 0;
+    assert_eq!(
+        verified.check_census(&changed),
+        Err(ParamsError::CensusWeight)
+    );
+    // An unverified election cannot bind a weight: anything but 1 is refused.
+    let mut unverified = verified.clone();
+    unverified.flags &= !FLAG_VERIFIED;
+    assert_eq!(
+        unverified.check_census(&census),
+        Err(ParamsError::CensusWeight)
     );
 }
 
