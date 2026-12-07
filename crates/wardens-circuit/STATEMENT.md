@@ -121,7 +121,7 @@ Integer safety. The policy (`StarkElectionParams::validate`) guarantees `max < 2
 - `BAL-MIN`/`BAL-MAX`: both operands are integers below `2^62`. A negative difference is
   `p − d ≥ p − 2^62 > 2^62 − 1`, outside the 62-bit range, so the comparison is exact.
 - The upper bound is always enforced (`max_sum ≥ 1` when not `cost_from_weight`); a zero never
-  disables it. davinci-stark's modular cost and comparison are not reproduced.
+  disables it.
 
 ## §R-PACK
 
@@ -153,7 +153,7 @@ LE), `out[100]` (limbs of all 25 output lanes), `weight`, `a[L][θ]`; no bit col
 16-bit because `KEC-AIR` decomposes T_keccak's input and output into bits and the bus forces
 equality. Preprocessed: `hash_row` (rows `< ν`), `wsel[ν]` (the row of warden `i`), `hdr1`
 (`0x04 + 256·i`), `tag0` (`TAG_KECCAK + 64·p`, `p = i−1`), `ipow[θ]` (`i^k`), `ballot_row`
-(row 0). No constraint reads a preprocessed next row (F1).
+(row 0). No constraint reads a preprocessed next row.
 
 Limb map (one rule per limb, unit-tested against `shake_ref::rate_block`): `in[0] = 0x0276`,
 `in[1] = hdr1`, `in[2..18] = K_i`, `in[18..34] = ctx` (word `w = in[18+2w] + 2^16·in[19+2w]`),
@@ -179,9 +179,8 @@ Soundness.
   `MASK-E` (§R-MASK) masks `s_{i,l} = f_l(i)` with `deg f_l < θ` for every warden: the shares are
   a Shamir sharing of the lanes by construction. No column holds a share; it exists only as
   `Σ_k a[l][k]·i^k` inside `MASK-E`, so shares shifted by `δ_i = g(i)` while `a` stays fail it.
-- Domain separation (audit F8, as in the wardens README): every wardens SHAKE input is 68 bytes;
-  `i` separates the inputs, and format 0x02 with kind 0x04 separates them from package v2's
-  `76 01 02 i` (mask) and `76 01 03 i` (commitment).
+- Domain separation (as in the wardens README): every wardens SHAKE input is 68 bytes and starts
+  with `76 02 04 i` (format 0x02, kind 0x04), so `i` separates the inputs.
 
 ## §R-MASK
 
@@ -252,8 +251,8 @@ column is not used (always 0). Preprocessed: `kperm = ⌊r/24⌋`, `kexp` (1 on 
 | `KEC-SEND` | for each lane `ℓ = x + 5y`: send `(TAG_KECCAK + 64·kperm + 2ℓ, preimage[y][x][0..4])` and `(TAG_KECCAK + 64·kperm + 2ℓ + 1, a'''[y][x][0..4])` on `keccak` with count `kexp` |
 
 The 50 sends of one row and the ring pair are 52 interactions; batch-stark packs same-bus
-interactions into shared fraction columns within the quotient budget, which leaves 17 fraction
-columns plus the accumulator (18 extension columns). `a'''` on the final round row is the permutation output; limbs are 16-bit
+interactions into shared fraction columns within the quotient budget, which leaves 18 fraction
+columns (17 for `keccak`, one for the ring) plus the accumulator (19 extension columns). `a'''` on the final round row is the permutation output; limbs are 16-bit
 (range-checked by the AIR's bit decompositions). The tag holds the permutation index, so the
 prover cannot reorder permutations.
 

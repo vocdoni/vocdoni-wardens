@@ -189,8 +189,8 @@ mod tests {
             .map(|c| c.degree_multiple())
             .max();
         assert_eq!(max, Some(3));
-        // 50 sends and the ring pair: 52 fraction columns and one accumulator, i.e. 53
-        // extension columns (106 base columns) of LogUp aux trace.
+        // 50 sends and the ring pair; packed into 18 fraction columns and the accumulator
+        // (STATEMENT.md §KECCAK).
         assert_eq!(sym.global_interactions().len(), 52);
     }
 
