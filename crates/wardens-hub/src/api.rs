@@ -289,16 +289,14 @@ async fn submit_batch(
     let Some(ctx) = app.ctx(&eid).await? else {
         return Err(not_open_or_missing(&app, eid).await);
     };
-    if ctx.params.verified() {
-        let bytes = verified_batch_bytes(&req.envelopes);
-        if bytes > MAX_VERIFIED_BATCH_BYTES {
-            return Err(err(
-                ErrorCode::BatchTooLarge,
-                format!(
-                    "{bytes} bytes with proofs, a verified batch takes at most {MAX_VERIFIED_BATCH_BYTES}"
-                ),
-            ));
-        }
+    // Every batch is served back with keys, signatures and a certificate: cap it by bytes so
+    // that response stays under the clients' body limit, in both modes.
+    let bytes = verified_batch_bytes(&req.envelopes);
+    if bytes > MAX_VERIFIED_BATCH_BYTES {
+        return Err(err(
+            ErrorCode::BatchTooLarge,
+            format!("{bytes} bytes, a batch takes at most {MAX_VERIFIED_BATCH_BYTES}"),
+        ));
     }
     let validator = app.validator.clone();
     #[cfg(feature = "test-hooks")]

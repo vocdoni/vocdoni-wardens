@@ -71,16 +71,12 @@ fn jitter() -> u64 {
         .finish()
 }
 
-/// Splits `envelopes`, in order, into batches a verified election accepts: each stays within
-/// `MAX_VERIFIED_BATCH_BYTES` (an envelope too large on its own goes alone). Other elections get
-/// one batch.
+/// Splits `envelopes`, in order, into batches the hub accepts: each stays within
+/// `MAX_VERIFIED_BATCH_BYTES` (an envelope too large on its own goes alone).
 pub fn split_for_submission(
-    params: &ElectionParams,
+    _params: &ElectionParams,
     envelopes: Vec<BallotEnvelope>,
 ) -> Vec<Vec<BallotEnvelope>> {
-    if !params.verified() {
-        return vec![envelopes];
-    }
     let mut out: Vec<Vec<BallotEnvelope>> = Vec::new();
     let mut cur: Vec<BallotEnvelope> = Vec::new();
     let mut size = BATCH_FRAMING_BYTES;
@@ -153,9 +149,9 @@ impl Sequencer {
         mut on_retry: impl FnMut(&SdkError, Duration),
     ) -> Result<BatchCommittedResponse, SdkError> {
         let election_id = keys.params.election_id;
-        if keys.params.verified() && verified_batch_bytes(&envelopes) > MAX_VERIFIED_BATCH_BYTES {
+        if verified_batch_bytes(&envelopes) > MAX_VERIFIED_BATCH_BYTES {
             return Err(SdkError::InvalidInput(
-                "verified batch over MAX_VERIFIED_BATCH_BYTES; use submit_batches",
+                "batch over MAX_VERIFIED_BATCH_BYTES; use submit_batches",
             ));
         }
         let mut packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
@@ -460,8 +456,9 @@ mod tests {
             let with_next = w[0].iter().chain(&w[1][..1]);
             assert!(verified_batch_bytes(with_next) > MAX_VERIFIED_BATCH_BYTES);
         }
-        // Without the flag nothing is split; a proof too large for any batch goes alone.
-        assert_eq!(split_for_submission(&params(0), envs.clone()).len(), 1);
+        // Without the flag the same split: every batch is served back with its keys.
+        assert_eq!(split_for_submission(&params(0), envs.clone()), batches);
+        // A proof too large for any batch goes alone.
         let huge = vec![
             envelope(1, 10),
             envelope(2, MAX_VERIFIED_BATCH_BYTES),

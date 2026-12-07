@@ -37,9 +37,8 @@ pub const DEFAULT_MAX_BATCH: u32 = 512;
 pub const MAX_BATCH_PACKAGES: u32 = 4096;
 /// Largest validity proof a verified election admits (the STARK wire's `MAX_PROOF_BYTES`).
 pub const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
-/// Cap on [`verified_batch_bytes`] of one verified batch. Its custody offer and its catch-up
-/// `BatchResponse` (plus a certificate of at most 16 acks) stay far below the 64 MiB body and
-/// 65 MiB WebSocket limits.
+/// Cap on [`verified_batch_bytes`] of one batch, in every election, so its catch-up
+/// `BatchResponse` (plus a certificate of at most 16 acks) stays below the 64 MiB body limit.
 pub const MAX_VERIFIED_BATCH_BYTES: usize = 48 * 1024 * 1024;
 /// Largest tally proof. A proven partial (proof, sums, signature) stays under
 /// [`MAX_TRANSFER_BYTES`]; clients read `GET /tally-proofs/{index}` up to this size.

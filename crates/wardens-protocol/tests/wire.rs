@@ -208,3 +208,57 @@ fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
     .unwrap();
     assert!(response.len() < MAX_BODY_BYTES);
 }
+
+/// The largest unverified batch of the largest packages (ν = 16, 16 fields, no proofs) under
+/// `MAX_VERIFIED_BATCH_BYTES`: its submission and its catch-up response, with a certificate of
+/// 16 acks, fit the 64 MiB body limit, and one envelope more is over the cap.
+#[test]
+fn the_largest_unverified_batch_and_its_response_fit_the_body_limit() {
+    use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, WARDEN_SIG_LEN};
+    use wardens_protocol::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
+    let env = BallotEnvelope {
+        package: vec![1u8; 97 + 16 * (1120 + 32 + 8 * 16)],
+        voter_pk: vec![2; USER_PK_LEN],
+        voter_sig: vec![3; USER_SIG_LEN],
+        validity_proof: None,
+    };
+    let k = (MAX_VERIFIED_BATCH_BYTES - BATCH_FRAMING_BYTES) / envelope_bytes(&env);
+    let envelopes = vec![env.clone(); k];
+    assert!(verified_batch_bytes(&envelopes) <= MAX_VERIFIED_BATCH_BYTES);
+    assert!(verified_batch_bytes(&vec![env; k + 1]) > MAX_VERIFIED_BATCH_BYTES);
+    let submission = encode(&SubmitBatch {
+        election_id: [1; 32],
+        envelopes: envelopes.clone(),
+    })
+    .unwrap();
+    assert!(submission.len() <= MAX_BODY_BYTES);
+    let ack = CustodyAck {
+        election_id: [1; 32],
+        batch_no: u32::MAX,
+        prev_head: [2; 32],
+        d_b: [3; 32],
+        k: k as u32,
+        index: 16,
+        sig: vec![5; WARDEN_SIG_LEN],
+    };
+    let response = encode(&BatchResponse {
+        entry: LogEntryInfo {
+            batch_no: u32::MAX,
+            prev_head: [2; 32],
+            d_b: [3; 32],
+            k: k as u32,
+            cert: CustodyCertificate {
+                election_id: [1; 32],
+                batch_no: u32::MAX,
+                prev_head: [2; 32],
+                d_b: [3; 32],
+                k: k as u32,
+                acks: vec![ack; 16],
+            },
+            log_head: [4; 32],
+        },
+        envelopes,
+    })
+    .unwrap();
+    assert!(response.len() < MAX_BODY_BYTES, "{}", response.len());
+}

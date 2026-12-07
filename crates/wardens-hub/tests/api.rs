@@ -1000,3 +1000,34 @@ async fn injected_validator_decides_admission() {
     assert_eq!(r.certificate.batch_no, 0);
     c.kill().await;
 }
+
+/// Every batch is capped by bytes, in an unverified election too: its response carries each
+/// voter key and signature and must stay under the clients' body limit.
+#[tokio::test]
+async fn an_unverified_batch_over_the_byte_cap_is_refused_before_admission() {
+    use wardens_protocol::package::BallotEnvelope;
+    use wardens_protocol::wire::MAX_VERIFIED_BATCH_BYTES;
+    let c = Cluster::start("api_unverified_cap", 3, |_| {}).await;
+    let mut org = Org::new(49, &ElectionSpec::new(3, 2, 2, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let big = BallotEnvelope {
+        package: vec![7; 7 * 1024 * 1024],
+        voter_pk: vec![],
+        voter_sig: vec![],
+        validity_proof: None,
+    };
+    let n = MAX_VERIFIED_BATCH_BYTES / big.package.len() + 1;
+    let (s, e) = c
+        .http
+        .post_err(&routes::batches(&org.eid()), &org.batch(vec![big; n]))
+        .await;
+    assert_eq!((s, e.code), (413, ErrorCode::BatchTooLarge), "{}", e.detail);
+    // A batch under the cap is admitted as before.
+    let b = org.ballot(&vks, 0, &[1, 2]);
+    let r: BatchCommittedResponse = c
+        .http
+        .post_ok(&routes::batches(&org.eid()), &org.batch(vec![b]))
+        .await;
+    assert_eq!(r.certificate.batch_no, 0);
+    c.kill().await;
+}
