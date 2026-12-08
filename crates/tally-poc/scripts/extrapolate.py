@@ -28,8 +28,8 @@ for prof in sorted({k[0] for k in runs}):
     print(f"\n{prof}, L = 2")
     print("| N | c | chunks | CPU | wall, 32 threads | proof | verify | conj. bits |")
     print("|---|---|---|---|---|---|---|---|")
-    # 173,400 is the policy's tally capacity (ballot::params::MAX_TALLY_CENSUS).
-    for N in (10_000, 100_000, 173_400):
+    # 364,480 is the policy's tally capacity (ballot::params::MAX_TALLY_CENSUS).
+    for N in (10_000, 100_000, 364_480):
         for c in sizes:
             one, par = runs.get((prof, 2, c, 1)), runs.get((prof, 2, c, 32))
             if not one or not par:

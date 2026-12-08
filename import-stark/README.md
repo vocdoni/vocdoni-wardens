@@ -88,7 +88,7 @@ ballot mode and `max_weight`. The organizer-signed params carry its rules as `ba
 - `max_value_sum ≥ 1` unless the cost limit is the weight. A zero never turns the limit off.
 - `weighted` and `cost_from_weight` cannot both be set.
 - `1 ≤ max_weight ≤ 2^32 − 1`. Up to 16 wardens, threshold `θ ≤ ν`.
-- Census up to 173,400 (`MAX_TALLY_CENSUS`), what the tally proof can always carry
+- Census up to 364,480 (`MAX_TALLY_CENSUS`), what the tally proof can always carry
   ([Tally capacity](#tally-capacity)); the wardens protocol alone allows 1,000,000.
 - At most 6 lanes (`L`, below): the masks of one warden are the six 16-byte fields of one
   SHAKE256 squeeze block. With one slot per lane (`B ≥ 32`), 7 or 8 fields give 7 or 8 lanes and
@@ -254,16 +254,18 @@ verify column once per chunk and warden.
 #### Tally capacity
 
 A warden's tally proof travels as one message, which the wardens protocol caps at 512 MiB
-(`MAX_TALLY_PROOF_BYTES`). Its chunk proofs are at most 2 MiB each (`MAX_CHUNK_PROOF_BYTES`, the
-verifier's cap, which the prover also enforces) plus at most 64 bytes of framing, and the proof
-adds at most 16 bytes around them, so 255 chunks always fit and 256 may not. A warden counts at
-most one package per census voter, so a census of at most 255 × 680 = 173,400 voters
+(`MAX_TALLY_PROOF_BYTES`). Its chunk proofs are at most 1,000,000 bytes each
+(`MAX_CHUNK_PROOF_BYTES`, enforced by prover and verifier) plus at most 64 bytes of framing, and
+the proof adds at most 16 bytes around them, so 536 chunks always fit and 537 may not. A warden
+counts at most one package per census voter, so a census of at most 536 × 680 = 364,480 voters
 (`ballot::params::MAX_TALLY_CENSUS`) always gives a tally proof under the cap. `validate` refuses
 a larger census (`PolicyError::TallyCapacity`) when the organizer builds the policy and when a
-binary loads it, before any ballot. At the cap a warden proves 255 chunks: about 1.5 CPU-hours
-(17 min on 32 threads) and, at the measured 0.76 MB per chunk, 0.19 GB of proof. The bound is
-conservative: measured chunk proofs would fit about 700 chunks (480,000 ballots), and a million
-ballots (1,471 chunks, about 1.12 GB) would not fit at all.
+binary loads it, before any ballot. The chunk cap is the largest honest chunk proof measured,
+761,933 bytes (L = 6, a full chunk, first, middle, last and single shapes, three runs each),
+plus about 25 %, rounded up; `worst_chunk_proof_fits_the_cap` fails if a worst-shape proof
+leaves less than 25 % of it. At the cap a warden proves 536 chunks: about 3.2 CPU-hours (36 min
+on 32 threads) and, at the measured 0.76 MB per chunk, 0.41 GB of proof. A million ballots
+(1,471 chunks, about 1.12 GB) would not fit.
 
 The test is `crates/e2e/tests/verified.rs`: ν = 5, θ = 3, 12 weighted voters in three batches
 with two revotes, every warden with its own `StarkValidator` and the real tally and complaint
@@ -532,6 +534,7 @@ and Node 22 for the WASM harness. The wardens crates are fetched from GitHub at 
 ```sh
 cargo test --release --workspace        # every test; release is required for proving tests
 cargo test --release -p e2e -- --nocapture   # the end-to-end run, with its timings
+cargo test --release -p tally-poc -- --ignored --test-threads=1   # worst-shape chunk size, 12 GB
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/wasm-bench.sh ballot 3          # WASM and native timing, 3 runs

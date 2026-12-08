@@ -25,10 +25,10 @@ pub const PROOF_SUITE: [u8; 3] = [0x16, 0x54, 0x64];
 /// Ballots per tally chunk, the largest encoding of one chunk in the tally proof (proof cap plus
 /// framing) and the bytes around the chunks; tally-poc asserts each against its own.
 pub const TALLY_CHUNK_BALLOTS: u32 = 680;
-pub const TALLY_CHUNK_MAX_BYTES: usize = (2 << 20) + 64;
+pub const TALLY_CHUNK_MAX_BYTES: usize = 1_000_000 + 64;
 pub const TALLY_BLOB_HEADER: usize = 16;
 /// Largest census whose tally proof fits `MAX_TALLY_PROOF_BYTES` with every chunk proof at its cap
-/// (255 chunks, 173,400 ballots): a warden counts at most one package per census voter.
+/// (536 chunks, 364,480 ballots): a warden counts at most one package per census voter.
 pub const MAX_TALLY_CENSUS: u32 = ((MAX_TALLY_PROOF_BYTES - TALLY_BLOB_HEADER)
     / TALLY_CHUNK_MAX_BYTES) as u32
     * TALLY_CHUNK_BALLOTS;
@@ -499,13 +499,13 @@ mod tests {
         }
     }
 
-    /// 255 chunks of 680 at the 2 MiB chunk cap plus framing fill 512 MiB; one more ballot needs
-    /// a 256th chunk, which does not fit.
+    /// 536 chunks of 680 at the 1 MB chunk cap plus framing fill 512 MiB; one more ballot needs
+    /// a 537th chunk, which does not fit.
     #[test]
     fn census_up_to_the_tally_capacity_only() {
-        assert_eq!(MAX_TALLY_CENSUS, 173_400);
+        assert_eq!(MAX_TALLY_CENSUS, 364_480);
         let fits = |chunks: usize| chunks * TALLY_CHUNK_MAX_BYTES + TALLY_BLOB_HEADER;
-        assert!(fits(255) <= MAX_TALLY_PROOF_BYTES && fits(256) > MAX_TALLY_PROOF_BYTES);
+        assert!(fits(536) <= MAX_TALLY_PROOF_BYTES && fits(537) > MAX_TALLY_PROOF_BYTES);
         let m = mode();
         for (n, want) in [
             (MAX_TALLY_CENSUS, Ok(())),

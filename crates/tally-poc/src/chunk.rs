@@ -39,8 +39,9 @@ pub const TALLY_BATCH_POW_BITS: usize = 4;
 pub const TALLY_PROOF_VERSION: u8 = 0x54;
 // The ballot rules digest names this version.
 const _: () = assert!(TALLY_PROOF_VERSION == ballot::params::PROOF_SUITE[1]);
-/// A full chunk's proof is about 0.8 MB (README §Measurements).
-pub const MAX_CHUNK_PROOF_BYTES: usize = 2 << 20;
+/// Prover and verifier cap: honest chunk proofs measured at most 761,933 bytes (L = 6, every
+/// shape), so this keeps 25 % headroom over 800,000 (`worst_chunk_proof_fits_the_cap`).
+pub const MAX_CHUNK_PROOF_BYTES: usize = 1_000_000;
 /// Per-chunk framing in the blob: the optional `C_{k+1}` and two length prefixes.
 const CHUNK_FRAMING: usize = 64;
 /// Blob bytes around its chunks: the version byte and the chunk count.

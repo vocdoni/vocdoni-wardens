@@ -943,11 +943,35 @@ fn max_tally_census_fits_the_protocol_cap() {
     use ballot::params::MAX_TALLY_CENSUS;
     use wardens_protocol::wire::MAX_TALLY_PROOF_BYTES;
     let m = (MAX_TALLY_CENSUS as usize).div_ceil(CHUNK_CAPACITY);
-    assert_eq!(m, 255);
+    assert_eq!(m, 536);
     assert!(max_blob_bytes(m).unwrap() <= MAX_TALLY_PROOF_BYTES);
     assert!(max_blob_bytes(m + 1).unwrap() > MAX_TALLY_PROOF_BYTES);
     assert_eq!(
         max_blob_bytes(2),
         Some(2 * (MAX_CHUNK_PROOF_BYTES + 64) + 16)
+    );
+}
+
+/// An honest worst-shape chunk (L = 6, 680 entries, both ends committed, warden 16) keeps 25 %
+/// headroom under `MAX_CHUNK_PROOF_BYTES`, so proof growth fails here before it fails a tally.
+#[test]
+#[ignore = "a full chunk: about 12 GB and 25 s on one thread; CI runs it alone"]
+fn worst_chunk_proof_fits_the_cap() {
+    let (warden, lanes, n) = (16, 6, CHUNK_CAPACITY);
+    let mut rng = StdRng::seed_from_u64(0x680);
+    let ballots = random_ballots(&mut rng, warden, lanes, 3 * n);
+    let entries: Vec<BallotPublic> = ballots.iter().map(|b| b.public.clone()).collect();
+    let keys: Vec<[u8; 32]> = ballots.iter().map(|b| b.key).collect();
+    let digest = set_digest(lanes, &entries);
+    let salts = [[1; 32], [2; 32]];
+    let chunks = plan(&EID, warden, lanes, &digest, &entries, &keys, n, &salts).unwrap();
+    let (p, w) = &chunks[1];
+    assert!(p.c_in.is_some() && matches!(p.end, ChunkEnd::Commit(_)));
+    let proof = prove_chunk(p, w, CHUNK_CAPACITY).unwrap();
+    verify_chunk(p, &proof, CHUNK_CAPACITY).unwrap();
+    assert!(
+        proof.len() * 5 / 4 <= MAX_CHUNK_PROOF_BYTES,
+        "{} bytes leave less than 25 % headroom",
+        proof.len()
     );
 }

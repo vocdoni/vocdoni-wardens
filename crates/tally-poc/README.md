@@ -7,7 +7,7 @@ any running subtotal? And how does that scale with the number of ballots?
 Short answer: yes, it is realistic. The cost is linear in the ballots, about one Keccak-f permutation
 (24 trace rows) per ballot. The protocol proves fixed chunks of 680 ballots; a chunk proves in 21 s on
 one thread (4 s on 32) and verifies in under 0.1 s, with at least 100 conjectured bits. The protocol
-caps the whole proof at 512 MiB, which bounds an election at 173,400 ballots; see
+caps the whole proof at 512 MiB, which bounds an election at 364,480 ballots; see
 [Extrapolation](#extrapolation).
 Everything below is measured on this branch.
 
@@ -67,8 +67,9 @@ The verifier checks the inputs (index, `L`, non-empty set, canonical `e` and `S`
 the ranges, and refuses a blob with any other chunk count, a middle chunk without `C_{k+1}`, or a last
 chunk with one. It takes each `C_k` from the previous chunk, builds each chunk's public side and tables
 from its own data, and verifies every chunk proof. It never panics (`catch_unwind`, as the hub's
-`StarkValidator`). The blob is capped at `m` times 2 MiB plus framing before decoding, and each chunk
-proof at 2 MiB, against at most 1.1 MB for a full chunk.
+`StarkValidator`). The blob is capped at `m` times 1 MB plus framing before decoding, and each chunk
+proof at 1,000,000 bytes (prover and verifier), against at most 761,933 bytes measured for a full
+chunk.
 
 ## Design
 
@@ -214,25 +215,27 @@ bounds.
 |---|---|---|---|---|---|---|
 | P16 | 10k | 15 | 0.09 h | 1.0 min | 0.01 GB | 1 s |
 | P16 | 100k | 148 | 0.88 h | 9.9 min | 0.11 GB | 11 s |
-| P16 | 173.4k | 255 | 1.52 h | 17.1 min | 0.19 GB | 20 s |
+| P16 | 364.5k | 536 | 3.19 h | 36.0 min | 0.41 GB | 41 s |
 
 Every warden proves its own sum, so wardens work in parallel on their own machines; a verifier
 checking all `ν` wardens pays `ν` times the verify column.
 
-173,400 is the most an election may count: the wardens protocol carries a warden's proof as one
-message of at most 512 MiB, and 255 chunks at the 2 MiB chunk-proof cap fill it, so the ballot
+364,480 is the most an election may count: the wardens protocol carries a warden's proof as one
+message of at most 512 MiB, and 536 chunks at the 1 MB chunk-proof cap fill it, so the ballot
 policy refuses a larger census (root README, "Tally capacity"). A million ballots would be 1,471
 chunks and about 1.12 GB of proof, over the cap; lifting it needs the chunk proofs sent as
 separate messages.
 
 Verdict: realistic within that cap. Up to about 100k ballots, one 32-thread machine proves a warden's
-tally in minutes, and at the cap in about 17 minutes. Nothing in the statement is super-linear. The
+tally in minutes, and at the cap in about 36 minutes. Nothing in the statement is super-linear. The
 constant factor is the upstream `KeccakAir` (2633 columns, 24 rows a permutation); see below for how
 to cut it.
 
 ## Tests
 
-`cargo test --release -p tally-poc -- --test-threads=2` (58 tests, about 20 s):
+`cargo test --release -p tally-poc -- --test-threads=2` (59 tests, about 20 s; the ignored
+`worst_chunk_proof_fits_the_cap` proves a full L = 6 chunk in about 12 GB, run alone with
+`-- --ignored --test-threads=1`, as CI does):
 - Native reference against Python `hashlib.shake_256` vectors (`scripts/kat.py`, pasted as KATs) for
   L = 1, 2, 6: `h`, masks, `T`, `C_k` and the full chunk relation. The one-permutation schedule the AIR
   proves gives the sponge's bytes. Every tamper of the relation is refused natively.
@@ -264,6 +267,7 @@ to cut it.
 ```sh
 cargo run --release -p tally-poc --features parallel --bin tally-bench -- --threads 32       # full chunk
 cargo run --release -p tally-poc --features parallel --bin tally-bench -- --n 256 --threads 1
+cargo run --release -p tally-poc --features parallel --bin tally-bench -- --lanes 6 --shape last   # first|middle|last|single
 crates/tally-poc/scripts/bench.sh            # the grid, into target/bench/results.txt
 python3 -I crates/tally-poc/scripts/extrapolate.py target/bench/results.txt 32
 ```
