@@ -102,6 +102,7 @@ mod tests {
             organizer_pk: vec![],
             census_root: [0; 32],
             census_size: 4,
+            ballot_rules: [0; 32],
             committee: vec![],
         }
     }

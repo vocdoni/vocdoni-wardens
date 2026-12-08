@@ -7,8 +7,6 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# FRI profile P8 instead of P16; every hub, warden, voter and verifier must be built alike.
-fri-p8 = ["circuit/fri-p8", "tally-poc/fri-p8", "complaint/fri-p8"]
 # Multithreaded tally and complaint proving; recommended for deployments (README "Running a
 # verified deployment"). Not default, so workspace tests stay single-threaded.
 parallel = ["tally-poc/parallel", "complaint/parallel"]
@@ -21,9 +19,7 @@ tally-poc.workspace = true
 wardens-hub.workspace = true
 wardens-node.workspace = true
 wardens-protocol.workspace = true
-wardens-crypto.workspace = true
 tokio.workspace = true
-zeroize.workspace = true
 hex.workspace = true
 blake3.workspace = true
 anyhow = "1"
@@ -32,6 +28,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+wardens-crypto.workspace = true
 ballot = { workspace = true, features = ["testing"] }
 wardens-sdk.workspace = true
 rand.workspace = true

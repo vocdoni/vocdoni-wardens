@@ -33,8 +33,6 @@ ml-kem = { version = "=0.3.4", features = ["zeroize", "hazmat"] }
 rand.workspace = true
 
 [features]
-# FRI profile P8 instead of P16, forwarded to the circuit crate.
-fri-p8 = ["circuit/fri-p8"]
 # Multithreaded Plonky3. Not default: the kill switches are thread-local.
 parallel = ["p3-maybe-rayon/parallel", "dep:rayon"]
 

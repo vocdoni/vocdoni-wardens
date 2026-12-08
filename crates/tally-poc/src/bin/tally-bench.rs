@@ -1,6 +1,7 @@
-//! `tally-bench [--n <ballots, default the capacity>] [--lanes <L>] [--threads <t>] [--max-gb <GB>]`:
-//! proves and verifies one middle chunk (both ends committed) of random honest ballots and prints
-//! its costs. More than one thread needs `--features parallel`; P8 needs `fri-p8`.
+//! `tally-bench [--n <ballots, default the capacity>] [--lanes <L>] [--threads <t>] [--max-gb <GB>]
+//! [--shape first|middle|last|single]`: proves and verifies one chunk (default a middle one, both
+//! ends committed) of random honest ballots and prints its costs. More than one thread needs
+//! `--features parallel`.
 
 use std::time::Instant;
 
@@ -11,8 +12,8 @@ use tally_poc::chunk::{
     CHUNK_CAPACITY, Statement, TALLY_BATCH_POW_BITS, decode_chunk, encode_chunk,
 };
 use tally_poc::native::{
-    BallotPublic, ChunkEnd, ChunkPublic, ChunkWitness, add, check_chunk, chunk_inputs, commit,
-    context_t, random_ballots, set_digest, share,
+    BallotPublic, ChunkPublic, ChunkWitness, check_chunk, chunk_inputs, plan, random_ballots,
+    set_digest,
 };
 use tally_poc::table::TallyTable;
 
@@ -23,6 +24,7 @@ struct Args {
     lanes: usize,
     threads: Option<usize>,
     max_gb: f64,
+    shape: String,
 }
 
 fn args() -> Result<Args, String> {
@@ -31,6 +33,7 @@ fn args() -> Result<Args, String> {
         lanes: 2,
         threads: None,
         max_gb: 20.0,
+        shape: "middle".into(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -41,6 +44,7 @@ fn args() -> Result<Args, String> {
             "--lanes" => a.lanes = v.parse().map_err(|_| bad())?,
             "--threads" => a.threads = Some(v.parse().map_err(|_| bad())?),
             "--max-gb" => a.max_gb = v.parse().map_err(|_| bad())?,
+            "--shape" => a.shape = v,
             _ => return Err(format!("unknown flag {flag}")),
         }
     }
@@ -74,44 +78,35 @@ fn cpu_s() -> f64 {
     (f.get(11).unwrap_or(&0) + f.get(12).unwrap_or(&0)) as f64 / 100.0
 }
 
-/// Chunk 1 of 3 over `n` random ballots: `C_1` in, `C_2` out.
-fn middle_chunk(rng: &mut StdRng, n: usize, lanes: usize) -> (ChunkPublic, ChunkWitness) {
-    let ballots = random_ballots(rng, WARDEN, lanes, n);
+/// One chunk of `n` random ballots: chunk 0, 1 or 2 of three (`first`, `middle`, `last`) or the
+/// only one (`single`).
+fn chunk(
+    rng: &mut StdRng,
+    n: usize,
+    lanes: usize,
+    shape: &str,
+) -> Result<(ChunkPublic, ChunkWitness), String> {
+    let (chunks, k) = match shape {
+        "first" => (3, 0),
+        "middle" => (3, 1),
+        "last" => (3, 2),
+        "single" => (1, 0),
+        _ => return Err(format!("unknown --shape {shape}")),
+    };
+    let ballots = random_ballots(rng, WARDEN, lanes, n * chunks);
     let mut salt = || {
         let mut r = [0u8; 32];
         rng.fill_bytes(&mut r);
         r
     };
-    let (eid, r_in, r_out) = (salt(), salt(), salt());
+    let eid = salt();
+    let salts: Vec<[u8; 32]> = (1..chunks).map(|_| salt()).collect();
     let entries: Vec<BallotPublic> = ballots.iter().map(|b| b.public.clone()).collect();
-    let t = context_t(&eid, WARDEN, &set_digest(lanes, &entries), 3);
-    let s_in: Vec<u64> = (0..lanes as u64).map(|l| 1000 + l).collect();
-    let mut s_out = s_in.clone();
-    for b in &ballots {
-        let (_, masks) = tally_poc::native::open(WARDEN, &b.key, &b.public.ctx, lanes);
-        let s: Vec<u64> = (b.public.e.iter().zip(&masks))
-            .map(|(&e, &m)| share(e, m))
-            .collect();
-        s_out = add(&s_out, &s);
-    }
-    let p = ChunkPublic {
-        warden: WARDEN,
-        lanes,
-        t,
-        k: 1,
-        chunks: 3,
-        ballots: entries,
-        c_in: Some(commit(WARDEN, &t, 1, &s_in, &r_in)),
-        end: ChunkEnd::Commit(commit(WARDEN, &t, 2, &s_out, &r_out)),
-    };
-    let w = ChunkWitness {
-        keys: ballots.iter().map(|b| b.key).collect(),
-        s_in,
-        r_in,
-        s_out,
-        r_out,
-    };
-    (p, w)
+    let keys: Vec<[u8; 32]> = ballots.iter().map(|b| b.key).collect();
+    let digest = set_digest(lanes, &entries);
+    let mut all = plan(&eid, WARDEN, lanes, &digest, &entries, &keys, n, &salts)
+        .map_err(|e| e.to_string())?;
+    Ok(all.swap_remove(k))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -131,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let threads = p3_maybe_rayon::prelude::current_num_threads();
     let mut rng = StdRng::seed_from_u64(a.n as u64 ^ (a.lanes as u64) << 32);
-    let (p, w) = middle_chunk(&mut rng, a.n, a.lanes);
+    let (p, w) = chunk(&mut rng, a.n, a.lanes, &a.shape)?;
 
     let st = Statement::new(&p, CHUNK_CAPACITY)?;
     let widths: Vec<usize> = (st.tables.iter())
@@ -144,8 +139,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         / 1e9;
     let bits = tally_poc::security::bits(&st);
     println!(
-        "profile {PROFILE} (tally batch PoW {TALLY_BATCH_POW_BITS}), n {}, L {}, threads {threads}, \
-         parallel {}",
+        "profile {PROFILE} (tally batch PoW {TALLY_BATCH_POW_BITS}), {} chunk, n {}, L {}, \
+         threads {threads}, parallel {}",
+        a.shape,
         a.n,
         a.lanes,
         cfg!(feature = "parallel")

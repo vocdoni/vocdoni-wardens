@@ -6,17 +6,18 @@ any running subtotal? And how does that scale with the number of ballots?
 
 Short answer: yes, it is realistic. The cost is linear in the ballots, about one Keccak-f permutation
 (24 trace rows) per ballot. The protocol proves fixed chunks of 680 ballots; a chunk proves in 21 s on
-one thread (4 s on 32) and verifies in under 0.1 s, with at least 100 conjectured bits. A million ballots
-per warden cost about 9 CPU-hours and 1.1 GB of proof at P16; see [Extrapolation](#extrapolation).
+one thread (4 s on 32) and verifies in under 0.1 s, with at least 100 conjectured bits. The protocol
+caps the whole proof at 512 MiB, which bounds an election at 364,480 ballots; see
+[Extrapolation](#extrapolation).
 Everything below is measured on this branch.
 
 The stack is `crates/circuit`'s: Plonky3 0.8.0 batch STARK with LogUp, Goldilocks (vendored, no
 Poseidon), hiding FRI with BLAKE3 Merkle trees and challenger, the stock `p3-keccak-air` behind the
-ballot circuit's `KeccakTable` wrapper, its FRI profiles (P16 default, P8 with `--features fri-p8`),
-its blind ring and its security computation (`circuit::security`). The circuit changes are additive and
-leave the ballot proof unchanged: a few items made `pub`, `KeccakTable::with_perms` (no 16-permutation
-cap), configs with another batch PoW, `circuit::security` (feature `security`) and
-`blind::unmasked_terminal` for tests (feature `test-utils`).
+ballot circuit's `KeccakTable` wrapper, its FRI profile (P16), its blind ring and its security
+computation (`circuit::security`). The circuit changes are additive and leave the ballot proof
+unchanged: a few items made `pub`, `KeccakTable::with_perms` (no 16-permutation cap), configs with
+another batch PoW, `circuit::security` (feature `security`) and `blind::unmasked_terminal` for tests
+(feature `test-utils`).
 
 ## Statement
 
@@ -66,8 +67,9 @@ The verifier checks the inputs (index, `L`, non-empty set, canonical `e` and `S`
 the ranges, and refuses a blob with any other chunk count, a middle chunk without `C_{k+1}`, or a last
 chunk with one. It takes each `C_k` from the previous chunk, builds each chunk's public side and tables
 from its own data, and verifies every chunk proof. It never panics (`catch_unwind`, as the hub's
-`StarkValidator`). The blob is capped at `m` times 2 MiB plus framing before decoding, and each chunk
-proof at 2 MiB, against at most 1.1 MB for a full chunk.
+`StarkValidator`). The blob is capped at `m` times 1 MB plus framing before decoding, and each chunk
+proof at 1,000,000 bytes (prover and verifier), against at most 761,933 bytes measured for a full
+chunk.
 
 ## Design
 
@@ -84,8 +86,8 @@ Two tables, in blind-ring order:
 **Capacity and profile.** `c = ⌊2^14/24⌋ − 2 = 680`, so a middle chunk's `c + 2` permutations fill
 T_keccak's `2^14` rows (16368 of 16384). `2^14` is the largest height whose LDE stays under 20 GB at P16.
 Above the ballot proof's heights the batch-combination term of the soundness bound loses one bit per
-doubling of the trace, and queries cannot lift it. The tally profile is therefore the build's FRI profile
-with `TALLY_BATCH_POW_BITS` (4 at P16, 3 at P8) instead of the ballot's `BATCH_POW_BITS` (2, 0). That is
+doubling of the trace, and queries cannot lift it. The tally profile is therefore the P16 FRI profile
+with `TALLY_BATCH_POW_BITS = 4` instead of the ballot's `BATCH_POW_BITS = 2`. That is
 the fewest bits that keep a full chunk at 100 conjectured bits; `security::tests` asserts this and that
 one bit fewer fails. Grinding `2^4` hashes costs nothing measurable.
 
@@ -164,14 +166,10 @@ Full chunks (`n = c = 680`) under the tally profile, which is what the protocol 
 |---|---|---|---|---|---|---|---|---|---|---|
 | P16 | 680 | 2 | 32 | 4.03 s | 102.1 s | 28 ms (22 ms) | 0.75 MB | 12.0 GB | 1024 / 16384 | 100.39 / 59.98 |
 | P16 | 680 | 2 | 1 | 21.45 s | 21.4 s | 77 ms (72 ms) | 0.76 MB | 11.9 GB | 1024 / 16384 | 100.39 / 59.98 |
-| P8 | 680 | 2 | 32 | 2.43 s | 57.6 s | 20 ms (13 ms) | 1.09 MB | 6.2 GB | 1024 / 16384 | 100.33 / 50.98 |
-| P8 | 680 | 2 | 1 | 12.82 s | 12.8 s | 49 ms (42 ms) | 1.09 MB | 6.1 GB | 1024 / 16384 | 100.33 / 50.98 |
 
 Scaling runs, measured before the capacity and the tally profile existed, with the ballot profile's
-batch PoW (2 at P16, 0 at P8; the difference is `2^4` hashes, not measurable). Under the tally profile
-every one of these shapes up to 680 has at least 100.39 (P16) or 100.33 (P8) conjectured bits
-(`security_bits_of_measured_chunks`). P8 at n = 1024 is over capacity and is kept only as a scaling
-point.
+batch PoW (2 bits against 4; the difference is a few hashes, not measurable). Under the tally profile every one of
+these shapes up to 680 has at least 100.39 conjectured bits (`security_bits_of_measured_chunks`).
 
 | Profile | n | L | Threads | Prove wall | Prove CPU | Verify (of it setup) | Proof | Peak RSS | Rows T_tally / T_keccak |
 |---|---|---|---|---|---|---|---|---|---|
@@ -183,16 +181,6 @@ point.
 | P16 | 256 | 2 | 1 | 11.19 s | 11.2 s | 48 ms (42 ms) | 0.74 MB | 6.0 GB | 512 / 8192 |
 | P16 | 512 | 2 | 32 | 4.19 s | 95.3 s | 25 ms (19 ms) | 0.76 MB | 12.0 GB | 1024 / 16384 |
 | P16 | 512 | 2 | 1 | 22.89 s | 22.9 s | 91 ms (85 ms) | 0.76 MB | 11.9 GB | 1024 / 16384 |
-| P8 | 64 | 2 | 32 | 0.34 s | 5.2 s | 17 ms (9 ms) | 1.03 MB | 0.8 GB | 128 / 2048 |
-| P8 | 64 | 2 | 1 | 1.58 s | 1.6 s | 18 ms (12 ms) | 1.03 MB | 0.8 GB | 128 / 2048 |
-| P8 | 128 | 2 | 32 | 0.61 s | 10.0 s | 18 ms (11 ms) | 1.06 MB | 1.6 GB | 256 / 4096 |
-| P8 | 128 | 2 | 1 | 3.27 s | 3.3 s | 22 ms (15 ms) | 1.04 MB | 1.5 GB | 256 / 4096 |
-| P8 | 256 | 2 | 32 | 1.20 s | 23.8 s | 18 ms (11 ms) | 1.07 MB | 3.1 GB | 512 / 8192 |
-| P8 | 256 | 2 | 1 | 6.49 s | 6.5 s | 30 ms (24 ms) | 1.07 MB | 3.1 GB | 512 / 8192 |
-| P8 | 512 | 2 | 32 | 2.61 s | 55.4 s | 24 ms (16 ms) | 1.08 MB | 6.2 GB | 1024 / 16384 |
-| P8 | 512 | 2 | 1 | 14.53 s | 14.5 s | 53 ms (45 ms) | 1.08 MB | 6.1 GB | 1024 / 16384 |
-| P8 | 1024 | 2 | 32 | 6.11 s | 119.9 s | 30 ms (23 ms) | 1.10 MB | 12.3 GB | 2048 / 32768 |
-| P8 | 1024 | 2 | 1 | 26.90 s | 26.9 s | 88 ms (81 ms) | 1.10 MB | 12.3 GB | 2048 / 32768 |
 | P16 | 512 | 6 | 32 | 4.04 s | 90.7 s | 24 ms (18 ms) | 0.76 MB | 12.0 GB | 1024 / 16384 |
 | P16 | 512 | 6 | 1 | 22.91 s | 22.9 s | 82 ms (77 ms) | 0.76 MB | 11.9 GB | 1024 / 16384 |
 
@@ -201,25 +189,25 @@ P16 at n = 1024 (22.2 GB).
 
 What the numbers say:
 - Linear in the trace. Cost follows T_keccak's power-of-two height, not `n` itself: a full chunk uses 99.9
-  % of its 2^14 rows, n = 512 only 75 %. Per ballot, one-thread CPU is 31.5 ms at P16 and 18.8 ms at P8
-  for a full chunk, against 41 to 46 ms and 25 to 28 ms for the partly empty shapes. Memory is about 17.5
-  MB (P16) and 9 MB (P8) per ballot of a full chunk, all of it T_keccak's LDE. `L` does not matter: L = 6
+  % of its 2^14 rows, n = 512 only 75 %. Per ballot, one-thread CPU is 31.5 ms for a full chunk,
+  against 41 to 46 ms for the partly empty shapes. Memory is about 17.5 MB per ballot of a full chunk,
+  all of it T_keccak's LDE. `L` does not matter: L = 6
   costs the same as L = 2, because T_tally is under 1 % of the trace.
-- Proof size barely grows with `n` (0.72 to 0.76 MB at P16, 1.03 to 1.10 MB at P8). Each FRI query opens
+- Proof size barely grows with `n` (0.72 to 0.76 MB). Each FRI query opens
   one full T_keccak row, so the size follows width × queries, plus log-height Merkle paths.
 - Verification is about 6 ms of STARK checking plus the rebuild of the preprocessed commitment, which
-  grows with the chunk (72 of 77 ms at P16, full chunk, one thread).
-- 32 threads give 4.4 to 6.4 times the one-thread speed (5.3 for a full P16 chunk). The CPU column shows
+  grows with the chunk (72 of 77 ms, full chunk, one thread).
+- 32 threads give 4.4 to 6.4 times the one-thread speed (5.3 for a full chunk). The CPU column shows
   the rest goes to scheduling overhead (rayon spinning) and memory bandwidth, so one-thread CPU is the
   honest measure of work.
-- Soundness. A full chunk has 100.39 (P16) or 100.33 (P8) conjectured bits under the tally profile;
-  proven bits are about 60 and 51, as for the ballot proof.
+- Soundness. A full chunk has 100.39 conjectured bits under the tally profile; proven bits are about
+  60, as for the ballot proof.
 
 ## Extrapolation
 
 For `N` counted ballots per warden: `m = ⌈N/680⌉` chunks. CPU = `m` × one-thread CPU. Wall on one
 32-thread machine = chunks one after another at 32 threads each. That beats running one-thread chunks
-side by side, since only two full P16 chunks (five at P8) fit 32 GB. Proof = `m` × size. Verify = `m` ×
+side by side, since only two full chunks fit 32 GB. Proof = `m` × size. Verify = `m` ×
 one-thread verify (`scripts/extrapolate.py`, L = 2). A last, partial chunk costs less, so these are upper
 bounds.
 
@@ -227,24 +215,27 @@ bounds.
 |---|---|---|---|---|---|---|
 | P16 | 10k | 15 | 0.09 h | 1.0 min | 0.01 GB | 1 s |
 | P16 | 100k | 148 | 0.88 h | 9.9 min | 0.11 GB | 11 s |
-| P16 | 1M | 1,471 | 8.8 h | 1.65 h | 1.12 GB | 1.9 min |
-| P8 | 10k | 15 | 0.05 h | 0.6 min | 0.02 GB | 1 s |
-| P8 | 100k | 148 | 0.53 h | 6.0 min | 0.16 GB | 7 s |
-| P8 | 1M | 1,471 | 5.2 h | 1.0 h | 1.60 GB | 1.2 min |
+| P16 | 364.5k | 536 | 3.19 h | 36.0 min | 0.41 GB | 41 s |
 
 Every warden proves its own sum, so wardens work in parallel on their own machines; a verifier
-checking all `ν` wardens pays `ν` times the verify column. P8 costs about 40 % less CPU and makes proofs
-about 40 % larger.
+checking all `ν` wardens pays `ν` times the verify column.
 
-Verdict: realistic. Up to about 100k ballots, one 32-thread machine proves a warden's tally in minutes.
-At a million it takes 1 to 1.7 hours and 1.1 to 1.6 GB of proof, acceptable for a one-off tally but not
-for an interactive one. Nothing in the statement is super-linear. The constant factor is the upstream
-`KeccakAir` (2633 columns, 24 rows a permutation); see below for how to cut it.
+364,480 is the most an election may count: the wardens protocol carries a warden's proof as one
+message of at most 512 MiB, and 536 chunks at the 1 MB chunk-proof cap fill it, so the ballot
+policy refuses a larger census (root README, "Tally capacity"). A million ballots would be 1,471
+chunks and about 1.12 GB of proof, over the cap; lifting it needs the chunk proofs sent as
+separate messages.
+
+Verdict: realistic within that cap. Up to about 100k ballots, one 32-thread machine proves a warden's
+tally in minutes, and at the cap in about 36 minutes. Nothing in the statement is super-linear. The
+constant factor is the upstream `KeccakAir` (2633 columns, 24 rows a permutation); see below for how
+to cut it.
 
 ## Tests
 
-`cargo test --release -p tally-poc -- --test-threads=2` (58 tests, about 20 s; CI runs them under both
-profiles):
+`cargo test --release -p tally-poc -- --test-threads=2` (59 tests, about 20 s; the ignored
+`worst_chunk_proof_fits_the_cap` proves a full L = 6 chunk in about 12 GB; CI runs it alone with
+`-- --ignored --test-threads=1 worst_chunk_proof_fits_the_cap`):
 - Native reference against Python `hashlib.shake_256` vectors (`scripts/kat.py`, pasted as KATs) for
   L = 1, 2, 6: `h`, masks, `T`, `C_k` and the full chunk relation. The one-permutation schedule the AIR
   proves gives the sponge's bytes. Every tamper of the relation is refused natively.
@@ -275,7 +266,8 @@ profiles):
 
 ```sh
 cargo run --release -p tally-poc --features parallel --bin tally-bench -- --threads 32       # full chunk
-cargo run --release -p tally-poc --features parallel,fri-p8 --bin tally-bench -- --n 256 --threads 1
+cargo run --release -p tally-poc --features parallel --bin tally-bench -- --n 256 --threads 1
+cargo run --release -p tally-poc --features parallel --bin tally-bench -- --lanes 6 --shape last   # first|middle|last|single
 crates/tally-poc/scripts/bench.sh            # the grid, into target/bench/results.txt
 python3 -I crates/tally-poc/scripts/extrapolate.py target/bench/results.txt 32
 ```
@@ -300,7 +292,7 @@ capacity; `--max-gb` (default 20) refuses a size whose estimated LDE is larger.
 - Memory caps the capacity: a full chunk needs 12 GB at P16. The next height (2^15, capacity 1363) would
   need about 24 GB.
 - A low-blowup server profile (`log_blowup = 1`) was not added: it is not a one-line change in
-  `circuit::config` (feature, profile module, proof version).
+  `circuit::config` (its constants, the proof versions and the ballot rules' `PROOF_SUITE`).
 - The counted-set digest `D` comes from the caller. This crate binds it into `T` but cannot check it
   against the entries, because its format is the wardens'. The wardens hub and SDK recompute it from
   their own log before they call the verifier.

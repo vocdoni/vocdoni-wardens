@@ -1,13 +1,12 @@
 //! `warden-verified`: the stock `warden` subcommands with `--policy-dir`, a `StarkValidator`, the
 //! tally-poc prover and the complaint prover and verifier always injected, plus `policy` to check
-//! a policy file and `policy sign` for the organizer.
+//! a policy file.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use ballot::params::StarkElectionParams;
 use circuit::validator::StarkValidator;
 use clap::{Args, Parser, Subcommand};
 use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
@@ -15,7 +14,7 @@ use tally_poc::wardens::WardensTallyProver;
 use wardens_node::{WardenConfig, WardenHandle};
 use wardens_protocol::params::{TrustedWardens, parse_warden_list};
 
-use crate::policy::{PolicyDir, read_organizer_key, read_policy, write_policy};
+use crate::policy::{PolicyDir, read_policy};
 
 #[derive(Parser)]
 #[command(
@@ -37,32 +36,10 @@ pub enum Cmd {
     },
     /// Runs the warden against a hub.
     Run(RunArgs),
-    /// Checks a signed policy file and prints what it commits to and its signer; `sign` makes one.
-    Policy(PolicyArgs),
-}
-
-#[derive(Args, Debug, Clone)]
-#[command(args_conflicts_with_subcommands = true)]
-pub struct PolicyArgs {
-    /// Signed policy file to check and print.
-    #[arg(long)]
-    pub file: Option<PathBuf>,
-    #[command(subcommand)]
-    pub cmd: Option<PolicyCmd>,
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum PolicyCmd {
-    /// Organizer side: signs an encoded policy and writes `<out-dir>/<election id hex>.policy`.
-    Sign {
-        /// Organizer key file: the 32-byte ML-DSA-65 seed as 64 hex digits.
+    /// Checks a policy file and prints what it commits to, its ballot rules digest included.
+    Policy {
         #[arg(long)]
-        key: PathBuf,
-        /// The policy as `StarkElectionParams::encode()` bytes.
-        #[arg(long)]
-        input: PathBuf,
-        #[arg(long)]
-        out_dir: PathBuf,
+        file: PathBuf,
     },
 }
 
@@ -75,7 +52,7 @@ pub struct RunArgs {
     /// Trusted warden list (`<slh_pk hex> <name>` per line); local config, never the hub.
     #[arg(long)]
     pub trusted: PathBuf,
-    /// Directory of organizer-signed `<election id hex>.policy` files, rescanned periodically.
+    /// Directory of `<election id hex>.policy` files, rescanned periodically.
     #[arg(long)]
     pub policy_dir: PathBuf,
     /// Policy directory rescan period in seconds.
@@ -85,9 +62,14 @@ pub struct RunArgs {
     pub reconcile_secs: Option<u64>,
     #[arg(long)]
     pub http_timeout_secs: Option<u64>,
-    /// Complaints proved at once (default: one per core while each gets 0.6 GiB free).
+    /// Slots of the proving budget shared by complaint and tally proofs (default: one per core
+    /// while each gets 0.6 GiB free); a tally proof takes `TALLY_PROOF_WEIGHT` of them.
     #[arg(long)]
-    pub complaint_threads: Option<usize>,
+    pub proving_slots: Option<usize>,
+    /// Seed kept this long after `end` without a close this warden accepted; at least the hub's
+    /// `--max-tally-deadline-secs` (default 86400).
+    #[arg(long)]
+    pub max_tally_deadline_secs: Option<u64>,
     /// How often a warden still proving at the close reports progress (default 10).
     #[arg(long)]
     pub progress_interval_secs: Option<u64>,
@@ -114,9 +96,12 @@ pub fn warden_config(
     if let Some(s) = args.progress_interval_secs {
         cfg.timeouts.progress_interval = Duration::from_secs(s);
     }
-    if let Some(n) = args.complaint_threads {
-        anyhow::ensure!(n > 0, "--complaint-threads must be > 0");
-        cfg.complaint_threads = n;
+    if let Some(s) = args.max_tally_deadline_secs {
+        cfg.timeouts.max_tally_deadline = Duration::from_secs(s);
+    }
+    if let Some(n) = args.proving_slots {
+        anyhow::ensure!(n > 0, "--proving-slots must be > 0");
+        cfg.proving_slots = n;
     }
     cfg.validator = Some(validator);
     cfg.tally_prover = Some(Arc::new(WardensTallyProver));
@@ -162,24 +147,17 @@ pub async fn start(args: &RunArgs) -> anyhow::Result<VerifiedWarden> {
     })
 }
 
-/// `policy sign`: signs the encoded policy at `input` with the organizer key at `key` into
-/// `out_dir`, refusing a key that is not the policy's organizer key.
-pub fn sign_policy_file(key: &Path, input: &Path, out_dir: &Path) -> anyhow::Result<PathBuf> {
-    let organizer = read_organizer_key(key)?;
-    let bytes = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
-    let policy = StarkElectionParams::decode(&bytes).map_err(|e| anyhow::anyhow!("policy: {e}"))?;
-    write_policy(out_dir, &policy, &organizer)
-}
-
-/// The `policy` report of a signed policy file that passed every loader check.
+/// The `policy` report of a policy file that passed every loader check. Its `ballot_rules` line
+/// must equal the one in the election's organizer-signed params.
 pub fn describe_policy(file: &Path) -> anyhow::Result<String> {
     let p = read_policy(file).with_context(|| format!("policy {}", file.display()))?;
     let w = &p.wardens;
     Ok(format!(
-        "election       {}\npolicy digest  {}\nsigned by      organizer key blake3 {} (valid)\n\
+        "election       {}\nballot rules   {}\npolicy digest  {}\norganizer key  blake3 {}\n\
          verified       {}\nnu / theta / q {} / {} / {}\ncensus size    {}\n\
          start / end    {} / {}\nlanes          {}\nmode           {:?}\nmax weight     {}\n",
         hex::encode(w.election_id),
+        hex::encode(w.ballot_rules),
         hex::encode(p.digest()),
         blake3::hash(&w.organizer_pk).to_hex(),
         w.verified(),

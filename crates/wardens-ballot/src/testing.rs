@@ -18,7 +18,7 @@ use wardens_protocol::params::{
 
 use crate::mode::BallotMode;
 use crate::packing::wardens_shape;
-use crate::params::StarkElectionParams;
+use crate::params::{StarkElectionParams, ballot_rules};
 
 /// The circuit tests pass each ballot's weight to the prover and verifier themselves, so the
 /// census is unit weights and is not consulted.
@@ -99,6 +99,7 @@ fn build(
         organizer_pk,
         census_root: census_root(&census).expect("census"),
         census_size,
+        ballot_rules: ballot_rules(&mode, max_weight, census_size).expect("fixture policy"),
         committee: wardens.iter().map(|w| warden_id(&w.public_key())).collect(),
     };
     let seeds: Vec<KemSeed> = (0..nu).map(|_| KemSeed::generate(&mut rng)).collect();

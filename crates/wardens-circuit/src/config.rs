@@ -27,36 +27,18 @@ pub type Challenger = SerializingChallenger64<Val, HashChallenger<u8, Blake3, 32
 pub type Pcs = HidingFriPcs<Val, Dft, Mmcs, ChallengeMmcs, StdRng>;
 pub type Config = StarkConfig<Pcs, Challenge, Challenger>;
 
-pub use profile::*;
-
-/// FRI profile P16 (default) or P8 (feature `fri-p8`). A build has one, so neither a proof nor
-/// a policy can pick the verifier's parameters; prover and verifier builds must agree. P16 has
-/// more proven bits and a smaller proof; P8 proves faster in less memory (README "FRI profiles").
-#[cfg(feature = "fri-p8")]
-mod profile {
-    pub const PROFILE: &str = "P8";
-    pub const LOG_BLOWUP: usize = 3;
-    pub const NUM_QUERIES: usize = 34;
-    pub const QUERY_POW_BITS: usize = 0;
-    pub const BATCH_POW_BITS: usize = 0;
-    pub const COMMIT_POW_BITS: usize = 0;
-    #[cfg(test)]
-    pub const MIN_PROVEN_LDR_BITS: f64 = 50.0;
-}
-
-#[cfg(not(feature = "fri-p8"))]
-mod profile {
-    pub const PROFILE: &str = "P16";
-    pub const LOG_BLOWUP: usize = 4;
-    /// The smallest count passing `security_bound_holds_on_supported_shapes`.
-    pub const NUM_QUERIES: usize = 22;
-    pub const QUERY_POW_BITS: usize = 16;
-    /// Lifts the batched-openings term, which binds at blowup 4 and no query can raise.
-    pub const BATCH_POW_BITS: usize = 2;
-    pub const COMMIT_POW_BITS: usize = 0;
-    #[cfg(test)]
-    pub const MIN_PROVEN_LDR_BITS: f64 = 59.0;
-}
+/// The one FRI profile, P16 (README "FRI profile"). Neither a proof nor a policy can pick the
+/// verifier's parameters.
+pub const PROFILE: &str = "P16";
+pub const LOG_BLOWUP: usize = 4;
+/// The smallest count passing `security_bound_holds_on_supported_shapes`.
+pub const NUM_QUERIES: usize = 22;
+pub const QUERY_POW_BITS: usize = 16;
+/// Lifts the batched-openings term, which binds at blowup 4 and no query can raise.
+pub const BATCH_POW_BITS: usize = 2;
+pub const COMMIT_POW_BITS: usize = 0;
+#[cfg(test)]
+const MIN_PROVEN_LDR_BITS: f64 = 59.0;
 
 // p3-challenger asserts `bits < usize::BITS`, which is 32 in the browser (wasm32).
 const _: () = assert!(QUERY_POW_BITS < 32 && BATCH_POW_BITS < 32 && COMMIT_POW_BITS < 32);
@@ -343,12 +325,10 @@ mod tests {
             fri.log_final_poly_len,
             fri.max_log_arity,
         );
-        let want = if cfg!(feature = "fri-p8") {
-            ("P8", (3, 34, 0, 0, 0, 0, 1), 50.0)
-        } else {
+        assert_eq!(
+            (PROFILE, got, MIN_PROVEN_LDR_BITS),
             ("P16", (4, 22, 16, 2, 0, 0, 1), 59.0)
-        };
-        assert_eq!((PROFILE, got, MIN_PROVEN_LDR_BITS), want);
+        );
         assert_eq!(
             fri.grinding_sites().batch_combination,
             BATCH_POW_BITS,

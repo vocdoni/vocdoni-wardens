@@ -29,8 +29,6 @@ zeroize.workspace = true
 circuit = { workspace = true, features = ["security", "test-utils"] }
 
 [features]
-# FRI profile P8 instead of P16, forwarded to the circuit crate.
-fri-p8 = ["circuit/fri-p8"]
 # Multithreaded Plonky3. Not default: feature unification would make every workspace test
 # parallel, and the kill switches are thread-local.
 parallel = ["p3-maybe-rayon/parallel", "dep:rayon"]

@@ -1,6 +1,6 @@
 //! `complaint-bench [--threads <t>] [--kind wrong-h|garbage] [--runs <n>]`: proves and verifies
 //! one complaint of a fixed warden key and prints its costs. More than one thread needs
-//! `--features parallel`; P8 needs `fri-p8`.
+//! `--features parallel`.
 
 use std::time::Instant;
 

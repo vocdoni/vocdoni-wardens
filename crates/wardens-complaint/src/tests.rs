@@ -403,7 +403,8 @@ fn wire_is_strict() {
     let (p, proof) = proved();
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
-    for version in [circuit::wire::PROOF_VERSION, 0x54, 0x53] {
+    // The ballot and tally versions, and the reserved complaint byte.
+    for version in [circuit::wire::PROOF_VERSION, 0x54, 0x53, 0x63] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(
@@ -486,7 +487,7 @@ fn terminals_are_masked() {
 }
 
 /// 100 conjectured bits under the complaint profile without the batch PoW, and the one bit of
-/// PoW kept as margin: at P16 it lifts the binding batch-combination term past 101.
+/// PoW kept as margin: it lifts the binding batch-combination term past 101.
 #[test]
 fn complaint_keeps_100_bits() {
     let st = Statement::new(&proved().0).unwrap();
@@ -500,8 +501,7 @@ fn complaint_keeps_100_bits() {
     );
     assert!(none.conjectured >= 100.0, "{none}");
     assert!(b.conjectured >= none.conjectured, "{b}");
-    let margin = if LOG_BLOWUP == 4 { 101.0 } else { 100.0 };
-    assert!(b.conjectured >= margin, "{b}");
+    assert!(b.conjectured >= 101.0, "{b}");
 }
 
 #[test]

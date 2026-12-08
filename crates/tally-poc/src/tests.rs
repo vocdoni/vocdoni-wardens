@@ -250,9 +250,12 @@ fn wire_is_strict() {
     let t = Tally::new(3, EID, 2, 3);
     let proof = t.prove();
     assert_eq!(proof[0], TALLY_PROOF_VERSION);
-    let mut other = proof.clone();
-    other[0] = circuit::wire::PROOF_VERSION;
-    assert!(matches!(t.verify(&other), Err(TallyError::Wire(_))));
+    // The ballot version and the reserved tally byte.
+    for version in [circuit::wire::PROOF_VERSION, 0x53] {
+        let mut other = proof.clone();
+        other[0] = version;
+        assert!(matches!(t.verify(&other), Err(TallyError::Wire(_))));
+    }
     let mut trailing = proof.clone();
     trailing.push(0);
     assert!(matches!(t.verify(&trailing), Err(TallyError::Wire(_))));
@@ -931,4 +934,44 @@ fn prover_checks_the_relation() {
     keys[2][5] ^= 1;
     let r = TallyProver::new(t.params.clone()).prove(WARDEN, &DIGEST, &t.entries, &keys, &t.sum);
     assert!(matches!(r, Err(TallyError::Relation(_))));
+}
+
+/// The policy's census cap keeps the largest tally proof the decoder accepts, every chunk proof
+/// at its cap, within the protocol's `MAX_TALLY_PROOF_BYTES`; one chunk more would not fit.
+#[test]
+fn max_tally_census_fits_the_protocol_cap() {
+    use ballot::params::MAX_TALLY_CENSUS;
+    use wardens_protocol::wire::MAX_TALLY_PROOF_BYTES;
+    let m = (MAX_TALLY_CENSUS as usize).div_ceil(CHUNK_CAPACITY);
+    assert_eq!(m, 536);
+    assert!(max_blob_bytes(m).unwrap() <= MAX_TALLY_PROOF_BYTES);
+    assert!(max_blob_bytes(m + 1).unwrap() > MAX_TALLY_PROOF_BYTES);
+    assert_eq!(
+        max_blob_bytes(2),
+        Some(2 * (MAX_CHUNK_PROOF_BYTES + 64) + 16)
+    );
+}
+
+/// An honest worst-shape chunk (L = 6, 680 entries, both ends committed, warden 16) keeps 25 %
+/// headroom under `MAX_CHUNK_PROOF_BYTES`, so proof growth fails here before it fails a tally.
+#[test]
+#[ignore = "a full chunk: about 12 GB and 25 s on one thread; CI runs it alone"]
+fn worst_chunk_proof_fits_the_cap() {
+    let (warden, lanes, n) = (16, 6, CHUNK_CAPACITY);
+    let mut rng = StdRng::seed_from_u64(0x680);
+    let ballots = random_ballots(&mut rng, warden, lanes, 3 * n);
+    let entries: Vec<BallotPublic> = ballots.iter().map(|b| b.public.clone()).collect();
+    let keys: Vec<[u8; 32]> = ballots.iter().map(|b| b.key).collect();
+    let digest = set_digest(lanes, &entries);
+    let salts = [[1; 32], [2; 32]];
+    let chunks = plan(&EID, warden, lanes, &digest, &entries, &keys, n, &salts).unwrap();
+    let (p, w) = &chunks[1];
+    assert!(p.c_in.is_some() && matches!(p.end, ChunkEnd::Commit(_)));
+    let proof = prove_chunk(p, w, CHUNK_CAPACITY).unwrap();
+    verify_chunk(p, &proof, CHUNK_CAPACITY).unwrap();
+    assert!(
+        proof.len() * 5 / 4 <= MAX_CHUNK_PROOF_BYTES,
+        "{} bytes leave less than 25 % headroom",
+        proof.len()
+    );
 }

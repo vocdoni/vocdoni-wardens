@@ -5,7 +5,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use circuit::blind::{RingValues, ring_hides};
-use circuit::config::{Config, ConfigError, LOG_BLOWUP, ProverConfig, PublicConfig};
+use circuit::config::{Config, ConfigError, ProverConfig, PublicConfig};
 use circuit::stark::{self, StarkError};
 use circuit::tables::keccak::{KeccakTable, fill_keccak};
 use circuit::wire::Exact;
@@ -34,13 +34,25 @@ pub const CHUNK_LOG_HEIGHT: u32 = 14;
 pub const CHUNK_CAPACITY: usize = capacity(CHUNK_LOG_HEIGHT);
 /// Batch PoW of the tally profile, the fewest bits that keep a full chunk at 100 conjectured bits
 /// (`security::tests`); the ballot circuit keeps its own `BATCH_POW_BITS`.
-pub const TALLY_BATCH_POW_BITS: usize = if LOG_BLOWUP == 3 { 3 } else { 4 };
-/// `0x53` for P8, `0x54` for P16: never a ballot proof's version byte.
-pub const TALLY_PROOF_VERSION: u8 = 0x50 | LOG_BLOWUP as u8;
-/// A full chunk's proof is about 0.8 MB at P16 and 1.1 MB at P8 (README §Measurements).
-pub const MAX_CHUNK_PROOF_BYTES: usize = 2 << 20;
+pub const TALLY_BATCH_POW_BITS: usize = 4;
+/// The tally chunk under P16; never a ballot proof's version byte. `0x53` is reserved, never
+/// reused.
+pub const TALLY_PROOF_VERSION: u8 = 0x54;
+// The ballot rules digest names this version.
+const _: () = assert!(TALLY_PROOF_VERSION == ballot::params::PROOF_SUITE[1]);
+/// Prover and verifier cap, 25 % above the largest honest chunk proof (root README, "Tally
+/// capacity"); `worst_chunk_proof_fits_the_cap` keeps that headroom.
+pub const MAX_CHUNK_PROOF_BYTES: usize = 1_000_000;
 /// Per-chunk framing in the blob: the optional `C_{k+1}` and two length prefixes.
 const CHUNK_FRAMING: usize = 64;
+/// Blob bytes around its chunks: the version byte and the chunk count.
+const BLOB_HEADER: usize = 16;
+// The policy's tally capacity (`ballot::params::MAX_TALLY_CENSUS`) is derived from these.
+const _: () = assert!(
+    ballot::params::TALLY_CHUNK_BALLOTS as usize == CHUNK_CAPACITY
+        && ballot::params::TALLY_CHUNK_MAX_BYTES == MAX_CHUNK_PROOF_BYTES + CHUNK_FRAMING
+        && ballot::params::TALLY_BLOB_HEADER == BLOB_HEADER
+);
 /// Proofs drawn before giving up on a base-field LogUp `beta` (circuit STATEMENT.md §BLIND).
 const PROVE_ATTEMPTS: usize = 3;
 
@@ -242,12 +254,15 @@ pub(crate) fn encode_blob(chunks: &[BlobChunk]) -> Result<Vec<u8>, TallyError> {
     Ok(out)
 }
 
+/// The largest blob of `m` chunks: what the decoder accepts and an honest prover stays within.
+pub fn max_blob_bytes(m: usize) -> Option<usize> {
+    m.checked_mul(MAX_CHUNK_PROOF_BYTES + CHUNK_FRAMING)?
+        .checked_add(BLOB_HEADER)
+}
+
 /// Strict decoding of a blob of `m` chunks: size cap first, then the version, no trailing bytes.
 pub(crate) fn decode_blob(bytes: &[u8], m: usize) -> Result<Vec<BlobChunk>, TallyError> {
-    let cap = m
-        .checked_mul(MAX_CHUNK_PROOF_BYTES + CHUNK_FRAMING)
-        .and_then(|x| x.checked_add(16))
-        .ok_or(TallyError::Wire("over the size cap"))?;
+    let cap = max_blob_bytes(m).ok_or(TallyError::Wire("over the size cap"))?;
     if bytes.len() > cap {
         return Err(TallyError::Wire("over the size cap"));
     }

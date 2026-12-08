@@ -1,6 +1,7 @@
 //! Policy parameters and digests.
 use serde::{Deserialize, Serialize};
 use wardens_protocol::params::{CensusEntry, ElectionParams, MAX_NU};
+use wardens_protocol::wire::MAX_TALLY_PROOF_BYTES;
 
 use crate::mode::BallotMode;
 use crate::packing::Packing;
@@ -14,6 +15,23 @@ pub const PARAMS_ENCODING_VERSION: u8 = 0x03;
 pub const POLICY_VERSION: u8 = 0x02;
 /// Upper bound on policy bytes, checked before decoding.
 pub const MAX_POLICY_LEN: usize = 8192;
+/// derive-key context of `ballot_rules`.
+pub const RULES_CONTEXT: &str = "vocdoni-wardens-stark v1 ballot rules";
+/// First byte of the `ballot_rules` input.
+pub const RULES_ENCODING_VERSION: u8 = 0x01;
+/// Version bytes of the ballot, tally and complaint proofs, each asserted equal in its crate: they
+/// fix the statements and the FRI profile, so the rules name the verifiers an election needs.
+pub const PROOF_SUITE: [u8; 3] = [0x16, 0x54, 0x64];
+/// Ballots per tally chunk, the largest encoding of one chunk in the tally proof (proof cap plus
+/// framing) and the bytes around the chunks; tally-poc asserts each against its own.
+pub const TALLY_CHUNK_BALLOTS: u32 = 680;
+pub const TALLY_CHUNK_MAX_BYTES: usize = 1_000_000 + 64;
+pub const TALLY_BLOB_HEADER: usize = 16;
+/// Largest census whose tally proof fits `MAX_TALLY_PROOF_BYTES` with every chunk proof at its cap
+/// (536 chunks, 364,480 ballots): a warden counts at most one package per census voter.
+pub const MAX_TALLY_CENSUS: u32 = ((MAX_TALLY_PROOF_BYTES - TALLY_BLOB_HEADER)
+    / TALLY_CHUNK_MAX_BYTES) as u32
+    * TALLY_CHUNK_BALLOTS;
 
 /// Why a policy is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -38,6 +56,8 @@ pub enum PolicyError {
     MaxWeight,
     #[error("census_size must be 1..=MAX_CENSUS")]
     CensusSize,
+    #[error("census_size above MAX_TALLY_CENSUS: the tally proof could exceed its 512 MiB cap")]
+    TallyCapacity,
     #[error("the tally bound needs more than 63 bits per slot")]
     Packing,
     #[error("the packing needs more than 6 lanes, the package v3 limit of the STARK")]
@@ -56,6 +76,8 @@ pub enum PolicyError {
     Census,
     #[error("a census weight is above max_weight")]
     CensusWeight,
+    #[error("the params' ballot_rules is not the digest of this policy's rules")]
+    BallotRules,
     #[error("malformed policy bytes")]
     Decode,
 }
@@ -100,11 +122,15 @@ impl StarkElectionParams {
         self.packing
     }
 
-    /// Mode bounds, packing (recomputed and compared), ν/θ and the wardens shape.
+    /// Mode bounds, packing (recomputed and compared), the tally capacity, ν/θ, the wardens shape
+    /// and that the params' `ballot_rules` is [`StarkElectionParams::rules_digest`].
     pub fn validate(&self) -> Result<(), PolicyError> {
         let packing = Packing::derive(&self.mode, self.max_weight, self.wardens.census_size)?;
         if packing != self.packing {
             return Err(PolicyError::PackingMismatch);
+        }
+        if self.wardens.census_size > MAX_TALLY_CENSUS {
+            return Err(PolicyError::TallyCapacity);
         }
         if self.wardens.nu == 0 || self.wardens.nu > MAX_NU {
             return Err(PolicyError::Nu);
@@ -123,7 +149,15 @@ impl StarkElectionParams {
         if self.wardens.max_value != lane_max {
             return Err(PolicyError::WardensMaxValue);
         }
+        if self.wardens.ballot_rules != self.rules_digest() {
+            return Err(PolicyError::BallotRules);
+        }
         Ok(())
+    }
+
+    /// [`ballot_rules`] of this policy: what the organizer-signed params must carry.
+    pub fn rules_digest(&self) -> [u8; 32] {
+        rules_digest(&self.mode, self.max_weight, self.packing)
     }
 
     /// The organizer's check of the census it signs: it matches the params (wardens
@@ -141,11 +175,10 @@ impl StarkElectionParams {
         blake3::derive_key(PARAMS_DIGEST_CONTEXT, &self.digest_input())
     }
 
-    /// `enc = 0x03 || u32 LE len || wardens.canonical() || n || min_value, max_value,
-    /// max_value_sum, min_value_sum, max_weight (u64 LE) || e || flags || B || k || L`.
+    /// `enc = 0x03 || u32 LE len || wardens.canonical() || rules`, with `rules` as in
+    /// [`push_rules`].
     fn digest_input(&self) -> Vec<u8> {
         let wardens = self.wardens.canonical();
-        let m = &self.mode;
         let mut enc = Vec::with_capacity(1 + 4 + wardens.len() + 1 + 40 + 5);
         enc.push(PARAMS_ENCODING_VERSION);
         enc.extend_from_slice(
@@ -154,23 +187,7 @@ impl StarkElectionParams {
                 .to_le_bytes(),
         );
         enc.extend_from_slice(&wardens);
-        enc.push(m.num_fields);
-        for v in [
-            m.min_value,
-            m.max_value,
-            m.max_value_sum,
-            m.min_value_sum,
-            self.max_weight,
-        ] {
-            enc.extend_from_slice(&v.to_le_bytes());
-        }
-        enc.push(m.cost_exponent);
-        enc.push(
-            u8::from(m.unique_values)
-                | (u8::from(m.cost_from_weight) << 1)
-                | (u8::from(m.weighted) << 2),
-        );
-        enc.extend_from_slice(&[self.packing.bits, self.packing.slots, self.packing.lanes]);
+        push_rules(&mut enc, &self.mode, self.max_weight, self.packing);
         enc
     }
 
@@ -204,6 +221,48 @@ impl StarkElectionParams {
         }
         Ok(p)
     }
+}
+
+/// Appends `n || min_value, max_value, max_value_sum, min_value_sum, max_weight (u64 LE) || e ||
+/// flags || B || k || L`.
+fn push_rules(enc: &mut Vec<u8>, m: &BallotMode, max_weight: u64, packing: Packing) {
+    enc.push(m.num_fields);
+    for v in [
+        m.min_value,
+        m.max_value,
+        m.max_value_sum,
+        m.min_value_sum,
+        max_weight,
+    ] {
+        enc.extend_from_slice(&v.to_le_bytes());
+    }
+    enc.push(m.cost_exponent);
+    enc.push(
+        u8::from(m.unique_values)
+            | (u8::from(m.cost_from_weight) << 1)
+            | (u8::from(m.weighted) << 2),
+    );
+    enc.extend_from_slice(&[packing.bits, packing.slots, packing.lanes]);
+}
+
+/// `blake3::derive_key(RULES_CONTEXT, 0x01 || PROOF_SUITE || rules)`, rules as in [`push_rules`].
+fn rules_digest(mode: &BallotMode, max_weight: u64, packing: Packing) -> [u8; 32] {
+    let mut enc = Vec::with_capacity(1 + PROOF_SUITE.len() + 1 + 40 + 5);
+    enc.push(RULES_ENCODING_VERSION);
+    enc.extend_from_slice(&PROOF_SUITE);
+    push_rules(&mut enc, mode, max_weight, packing);
+    blake3::derive_key(RULES_CONTEXT, &enc)
+}
+
+/// The `ballot_rules` the organizer signs in `ElectionParams` for this mode, weight bound and
+/// census size. It leaves the params out, which carry it.
+pub fn ballot_rules(
+    mode: &BallotMode,
+    max_weight: u64,
+    census_size: u32,
+) -> Result<[u8; 32], PolicyError> {
+    let packing = Packing::derive(mode, max_weight, census_size)?;
+    Ok(rules_digest(mode, max_weight, packing))
 }
 
 #[cfg(test)]
@@ -252,6 +311,7 @@ mod tests {
             organizer_pk,
             census_root: [9; 32],
             census_size: 1000,
+            ballot_rules: ballot_rules(mode, max_weight, 1000).unwrap(),
             committee: (1..=5).map(|i| [i; 32]).collect(),
         }
     }
@@ -368,6 +428,11 @@ mod tests {
                 PolicyError::PackingMismatch,
             ),
             (
+                "census above the tally capacity",
+                |p| p.wardens.census_size = MAX_TALLY_CENSUS + 1,
+                PolicyError::TallyCapacity,
+            ),
+            (
                 "wardens num_fields",
                 |p| p.wardens.num_fields = 3,
                 PolicyError::WardensNumFields,
@@ -376,6 +441,17 @@ mod tests {
                 "wardens max_value",
                 |p| p.wardens.max_value += 1,
                 PolicyError::WardensMaxValue,
+            ),
+            (
+                "ballot_rules",
+                |p| p.wardens.ballot_rules[31] ^= 1,
+                PolicyError::BallotRules,
+            ),
+            (
+                // Same packing and wardens shape, another cost floor: the rules differ.
+                "min_value_sum",
+                |p| p.mode.min_value_sum += 1,
+                PolicyError::BallotRules,
             ),
         ];
         assert_eq!(policy().validate(), Ok(()));
@@ -423,6 +499,30 @@ mod tests {
         }
     }
 
+    /// 536 chunks of 680 at the 1 MB chunk cap plus framing fill 512 MiB; one more ballot needs
+    /// a 537th chunk, which does not fit.
+    #[test]
+    fn census_up_to_the_tally_capacity_only() {
+        assert_eq!(MAX_TALLY_CENSUS, 364_480);
+        let fits = |chunks: usize| chunks * TALLY_CHUNK_MAX_BYTES + TALLY_BLOB_HEADER;
+        assert!(fits(536) <= MAX_TALLY_PROOF_BYTES && fits(537) > MAX_TALLY_PROOF_BYTES);
+        let m = mode();
+        for (n, want) in [
+            (MAX_TALLY_CENSUS, Ok(())),
+            (MAX_TALLY_CENSUS + 1, Err(PolicyError::TallyCapacity)),
+        ] {
+            let (num_fields, max_value) = wardens_shape(&m, 100, n).unwrap();
+            let w = ElectionParams {
+                census_size: n,
+                num_fields,
+                max_value,
+                ballot_rules: ballot_rules(&m, 100, n).unwrap(),
+                ..wardens(&m, 100)
+            };
+            assert_eq!(StarkElectionParams::new(w, m, 100).map(|_| ()), want, "{n}");
+        }
+    }
+
     fn census(weight_of_2: u64) -> Vec<CensusEntry> {
         let weight = |i: u8| if i == 2 { weight_of_2 } else { 1 };
         (1..=3u8)
@@ -444,6 +544,7 @@ mod tests {
             census_size: n,
             num_fields,
             max_value,
+            ballot_rules: ballot_rules(&m, 100, n).unwrap(),
             ..wardens(&m, 100)
         };
         StarkElectionParams::new(w, m, 100).unwrap()
@@ -471,7 +572,7 @@ mod tests {
     }
 
     /// Pinned once; a change means every deployed prover and verifier disagree.
-    const GOLDEN_DIGEST: &str = "41681c91bdf4ff434aef42897a88c72e36ca50bf86a72c23bfcad6166fa2b5df";
+    const GOLDEN_DIGEST: &str = "3391e8546ff0db48af7ef6b107d11e238db997ac5a59b49e0bf806f4b3c83c2f";
 
     #[test]
     fn params_digest_golden_vector() {
@@ -504,6 +605,7 @@ mod tests {
             |p| p.packing.bits += 1,
             |p| p.packing.slots += 1,
             |p| p.packing.lanes += 1,
+            |p| p.wardens.ballot_rules[0] ^= 1,
         ];
         let base = policy().digest();
         for (i, edit) in edits.iter().enumerate() {
@@ -511,6 +613,49 @@ mod tests {
             edit(&mut p);
             assert_ne!(p.digest(), base, "edit {i}");
         }
+    }
+
+    /// Pinned once, like [`GOLDEN_DIGEST`]: a change refuses every election signed before it.
+    const GOLDEN_RULES: &str = "3dc3aec03c120039687ede0bdbf5a792e65d71b0bcb563d5ca398eb91d5b8644";
+
+    #[test]
+    fn ballot_rules_golden_vector() {
+        let p = policy();
+        assert_eq!(hex::encode(p.rules_digest()), GOLDEN_RULES);
+        assert_eq!(p.wardens.ballot_rules, p.rules_digest());
+        let m = mode();
+        assert_eq!(ballot_rules(&m, 100, 1000), Ok(p.rules_digest()));
+        assert_eq!(ballot_rules(&m, 0, 1000), Err(PolicyError::MaxWeight));
+    }
+
+    /// Every rule, the weight bound and the packing (through the census size) change the digest;
+    /// the params, which carry it, are not in it.
+    #[test]
+    fn ballot_rules_change_with_every_rule() {
+        type Edit = fn(&mut BallotMode, &mut u64, &mut u32);
+        let edits: &[Edit] = &[
+            |m, _, _| m.num_fields -= 1,
+            |m, _, _| m.min_value += 1,
+            |m, _, _| m.max_value -= 1,
+            |m, _, _| m.max_value_sum -= 1,
+            |m, _, _| m.min_value_sum += 1,
+            |_, w, _| *w -= 1,
+            |m, _, _| m.cost_exponent -= 1,
+            |m, _, _| m.unique_values ^= true,
+            |m, _, _| (m.weighted, m.cost_from_weight) = (false, true),
+            |m, _, _| m.weighted ^= true,
+            |_, _, n| *n = 1_000_000,
+        ];
+        let base = ballot_rules(&mode(), 100, 1000).unwrap();
+        for (i, edit) in edits.iter().enumerate() {
+            let (mut m, mut w, mut n) = (mode(), 100, 1000);
+            edit(&mut m, &mut w, &mut n);
+            assert_ne!(ballot_rules(&m, w, n).unwrap(), base, "edit {i}");
+        }
+        let mut p = policy();
+        p.wardens.start += 1;
+        p.wardens.committee[0][0] ^= 1;
+        assert_eq!(p.rules_digest(), base);
     }
 
     #[test]

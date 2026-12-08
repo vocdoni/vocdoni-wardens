@@ -61,9 +61,31 @@ fn invalid(why: &str) -> ValidityError {
     ValidityError::Invalid(why.into())
 }
 
+/// `params` are the registered policy's: its `ballot_rules`, its wardens params and its packing.
+fn matches_policy(
+    policy: &StarkElectionParams,
+    params: &ElectionParams,
+) -> Result<(), ValidityError> {
+    if params.ballot_rules != policy.rules_digest() {
+        return Err(invalid(
+            "election ballot_rules are not the registered policy's rules",
+        ));
+    }
+    if *params != policy.wardens {
+        return Err(invalid("election params differ from the registered policy"));
+    }
+    let packing = policy.packing();
+    let lane_max = packing.lane_max(Packing::slot_max(&policy.mode, policy.max_weight));
+    if params.num_fields != packing.lanes || params.max_value != lane_max {
+        return Err(invalid("election params do not match the policy packing"));
+    }
+    Ok(())
+}
+
 impl BallotValidator for StarkValidator {
-    /// Never panics and never logs proof or package bytes. `weight` is the voter's census
-    /// weight; one outside `[1, max_weight]` is refused before any proof is read.
+    /// Never panics and never logs proof or package bytes. Refuses params whose `ballot_rules`
+    /// are not the registered policy's; a census `weight` outside `[1, max_weight]` is refused
+    /// before any proof is read.
     fn check(
         &self,
         params: &ElectionParams,
@@ -75,14 +97,7 @@ impl BallotValidator for StarkValidator {
             .get(&params.election_id)
             .ok_or_else(|| invalid("election not registered"))?;
         let policy = c.params();
-        if *params != policy.wardens {
-            return Err(invalid("election params differ from the registered policy"));
-        }
-        let packing = policy.packing();
-        let lane_max = packing.lane_max(Packing::slot_max(&policy.mode, policy.max_weight));
-        if params.num_fields != packing.lanes || params.max_value != lane_max {
-            return Err(invalid("election params do not match the policy packing"));
-        }
+        matches_policy(policy, params)?;
         if weight == 0 || weight > policy.max_weight {
             return Err(invalid("census weight outside [1, max_weight]"));
         }
@@ -92,5 +107,17 @@ impl BallotValidator for StarkValidator {
             Ok(Err(e)) => Err(ValidityError::Invalid(e.to_string())),
             Err(_) => Err(invalid("verifier panicked")),
         }
+    }
+
+    /// Only a verified election whose policy is registered and whose params are that policy's,
+    /// so the hub creates and a warden keys no election it would refuse ballots of.
+    fn serves(&self, params: &ElectionParams) -> Result<(), ValidityError> {
+        let c = self
+            .get(&params.election_id)
+            .ok_or_else(|| invalid("election not registered"))?;
+        if !params.verified() {
+            return Err(invalid("election not verified"));
+        }
+        matches_policy(c.params(), params)
     }
 }
