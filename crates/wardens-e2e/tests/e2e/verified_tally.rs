@@ -16,7 +16,7 @@ use wardens_protocol::tally::{Consistency, LoggedPackage};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode};
 use wardens_sdk::{
     NotCounted, ReceiptError, SdkError, VerifyError, fetch_verified_election_data,
-    verify_ballot_counted,
+    verify_ballot_counted, verify_ballot_counted_online,
 };
 
 use crate::harness::*;
@@ -165,6 +165,19 @@ async fn verified_tally_and_voter_receipts() {
     };
     let counted = check(&data, &b0[1].package).expect("voter 1 is counted");
     assert_eq!((counted.batch_no, counted.position), (0, 1));
+    let online = verify_ballot_counted_online(
+        &c.client(),
+        &e.id,
+        &trusted,
+        &e.params,
+        &pkg_digest(&b0[1].package),
+        &WitnessTallyVerifier,
+        cv.as_ref(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(online, Ok(counted.clone()));
     assert_eq!(counted.tally, expected);
     assert_eq!(check(&data, &b1[0].package).unwrap().voter_id, voter_vid(0));
     assert_eq!(
@@ -785,6 +798,37 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
             TallyError::BadComplaint { .. }
         )))
     ));
+    // The streaming receipt check gives the same answers.
+    for (checker, excluded) in [
+        (c.complaint_verifier(), true),
+        (
+            Arc::new(RefuseComplaints) as Arc<dyn wardens_protocol::complaint::ComplaintVerifier>,
+            false,
+        ),
+    ] {
+        let r = verify_ballot_counted_online(
+            &c.client(),
+            &e.id,
+            &c.trusted(),
+            &e.params,
+            &d,
+            &WitnessTallyVerifier,
+            checker.as_ref(),
+            None,
+        )
+        .await
+        .unwrap();
+        if excluded {
+            assert_eq!(r, Err(ReceiptError::NotCounted(NotCounted::Excluded)));
+        } else {
+            assert!(matches!(
+                r,
+                Err(ReceiptError::Verify(VerifyError::Tally(
+                    TallyError::BadComplaint { .. }
+                )))
+            ));
+        }
+    }
     assert_eq!(
         verify_ballot_counted(
             &c.trusted(),

@@ -454,8 +454,9 @@ verified tally, or `NotFound`, `NotCounted(Superseded)` or `NotCounted(Excluded)
 `NotCounted(Excluded)` means a warden proved the package unopenable with a valid complaint. A
 custody certificate alone shows only that a batch was stored; the positive answer rests on the
 freeze certificate. The data it needs comes from `GET /freeze`, `GET /complaints/{index}/{digest}`,
-`GET /batches/{n}/packages` and `GET /tally-proofs/{index}` besides the usual routes
-(`fetch_verified_election_data`).
+`GET /batches/{n}/packages` and `GET /tally-proofs/{index}` besides the usual routes.
+`verify_ballot_counted_online` fetches it and checks each complaint proof as it arrives, holding
+none; `fetch_verified_election_data` keeps every listed proof, for offline archives.
 
 What a verified election still trusts:
 

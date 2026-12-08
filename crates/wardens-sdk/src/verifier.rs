@@ -125,12 +125,6 @@ pub fn verify_ballot_counted(
     complaints: &dyn ComplaintVerifier,
     validator: Option<&dyn BallotValidator>,
 ) -> Result<CountedReceipt, ReceiptError> {
-    if d.data.key_set.params != *expected {
-        return Err(VerifyError::ParamsMismatch.into());
-    }
-    if !expected.verified() {
-        return Err(VerifyError::NotVerifiedElection.into());
-    }
     let check = TallyCheck {
         evidence: &d.evidence,
         verifier,
@@ -138,7 +132,53 @@ pub fn verify_ballot_counted(
         validator,
         approved: &BTreeSet::new(),
     };
-    let (outcome, view) = verify_inner(&d.data, trusted, Some(check))?;
+    counted_receipt(trusted, expected, receipt, &d.data, check)
+}
+
+/// [`verify_ballot_counted`] against the hub or a mirror. Each excluded package's complaint proof
+/// is checked with `complaints` as it arrives and dropped, so no proof set is held. The outer
+/// error is a failed fetch, the inner result the answer.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_ballot_counted_online(
+    client: &HubClient,
+    id: &ElectionId,
+    trusted: &TrustedWardens,
+    expected: &ElectionParams,
+    receipt: &Digest,
+    verifier: &dyn TallyVerifier,
+    complaints: &dyn ComplaintVerifier,
+    validator: Option<&dyn BallotValidator>,
+) -> Result<Result<CountedReceipt, ReceiptError>, SdkError> {
+    let d = fetch_without_complaints(client, id, validator.is_some()).await?;
+    let approved = match &d.evidence.request {
+        Some(req) => check_fetched_complaints(client, id, &d.data, req, complaints).await?,
+        None => BTreeSet::new(),
+    };
+    let check = TallyCheck {
+        evidence: &d.evidence,
+        verifier,
+        complaints,
+        validator,
+        approved: &approved,
+    };
+    Ok(counted_receipt(trusted, expected, receipt, &d.data, check))
+}
+
+/// The receipt check of [`verify_ballot_counted`] once its checker is set up.
+fn counted_receipt(
+    trusted: &TrustedWardens,
+    expected: &ElectionParams,
+    receipt: &Digest,
+    data: &ElectionData,
+    check: TallyCheck<'_>,
+) -> Result<CountedReceipt, ReceiptError> {
+    if data.key_set.params != *expected {
+        return Err(VerifyError::ParamsMismatch.into());
+    }
+    if !expected.verified() {
+        return Err(VerifyError::NotVerifiedElection.into());
+    }
+    let (outcome, view) = verify_inner(data, trusted, Some(check))?;
     if outcome.state != ElectionState::Finished {
         return Err(ReceiptError::NoTally(outcome.state));
     }
@@ -608,10 +648,9 @@ pub async fn verify_election(
     Ok(verify_election_data(&data, trusted)?)
 }
 
-/// Fetches everything, every logged package and tally proof included (and the ballot proofs
-/// when `validator` is given), and runs [`verify_verified_election_data`]. Each excluded
-/// package's complaint proof is checked with `complaints` as it arrives and dropped, a window at
-/// a time, so no proof set is held in memory.
+/// Fetches everything (ballot proofs too with a `validator`) and runs
+/// [`verify_verified_election_data`]; each excluded package's complaint proof is checked with
+/// `complaints` as it arrives and dropped, so no proof set is held in memory.
 pub async fn verify_verified_election(
     client: &HubClient,
     id: &ElectionId,
@@ -635,10 +674,9 @@ pub async fn verify_verified_election(
     Ok(verify_inner(&d.data, trusted, Some(check)).map(|(o, _)| o)?)
 }
 
-/// What [`verify_verified_election_data`] and [`verify_ballot_counted`] check, from the hub
-/// or any mirror serving its API; `ballot_proofs` also fetches every package's ballot proof.
-/// Every complaint proof listed for an excluded package is held in `evidence.complaints`;
-/// nothing here is trusted before the verification.
+/// Offline data for [`verify_verified_election_data`] and [`verify_ballot_counted`], holding one
+/// complaint proof per listing of each excluded package (the `_online` checks stream them).
+/// `ballot_proofs` also fetches every ballot proof; nothing here is trusted before verification.
 pub async fn fetch_verified_election_data(
     client: &HubClient,
     id: &ElectionId,
