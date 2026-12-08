@@ -267,6 +267,15 @@ leaves less than 25 % of it. At the cap a warden proves 536 chunks: about 3.2 CP
 on 32 threads) and, at the measured 0.76 MB per chunk, 0.41 GB of proof. A million ballots
 (1,471 chunks, about 1.12 GB) would not fit.
 
+Size `tally_deadline` (hub, from the close) for the slowest warden: at least `ready_deadline`
+plus ⌈census / 680⌉ chunks × its chunk time, plus a margin of about 50 %. The chunk time is
+the measured wall time at the warden's thread count, 21.45 s on one thread and 4.03 s on 32;
+one-thread CPU time × chunks / threads is only a lower bound, since 32 threads give a 5.3 times
+speed-up, not 32. At the census cap (536 chunks) that is 30 min + 36 min × 1.5 ≈ 1.4 h with 32
+threads and 30 min + 3.2 h × 1.5 ≈ 5.3 h with one, both above the default 1 h, which covers
+about 200,000 voters at 32 threads and 37,000 at one. The organizer can extend the deadline up
+to `max_tally_deadline` (24 h); nothing checks the setting against the wardens' hardware.
+
 The test is `crates/e2e/tests/verified.rs`: ν = 5, θ = 3, 12 weighted voters in three batches
 with two revotes, every warden with its own `StarkValidator` and the real tally and complaint
 provers. Five forged envelopes are refused at admission first: another voter's proof, no proof,
@@ -534,7 +543,7 @@ and Node 22 for the WASM harness. The wardens crates are fetched from GitHub at 
 ```sh
 cargo test --release --workspace        # every test; release is required for proving tests
 cargo test --release -p e2e -- --nocapture   # the end-to-end run, with its timings
-cargo test --release -p tally-poc -- --ignored --test-threads=1   # worst-shape chunk size, 12 GB
+cargo test --release --workspace -- --ignored --test-threads=1 worst_chunk_proof_fits_the_cap   # 12 GB
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/wasm-bench.sh ballot 3          # WASM and native timing, 3 runs
@@ -585,9 +594,11 @@ refused, oversized or unreadable file is logged once per content (per error for 
 one) and checked again when it changes. Fail-closed: the hub admits no ballot of an election
 without a registered policy (`InvalidProof`), a warden acks no verified batch without one, and a
 registered policy is never replaced. Both binaries refuse the policy of an election without
-`FLAG_VERIFIED` or above the [tally capacity](#tally-capacity), so the hub admits none of its
-ballots. Since the hub's validator covers every election, this hub serves verified ballot-STARK
-elections only. `warden-verified policy --file F` prints the election id, the
+`FLAG_VERIFIED` or above the [tally capacity](#tally-capacity). The hub creates, and a warden
+keys, only an election its `StarkValidator` serves (`BallotValidator::serves`): its policy is
+registered, it is verified, and its signed params are the policy's, `ballot_rules` included.
+Anything else gets `InvalidParams` at `CreateElection` or at the key ceremony, before any key
+exists, so these binaries serve verified ballot-STARK elections only. `warden-verified policy --file F` prints the election id, the
 ballot rules digest (to compare with the signed params), the policy digest, the organizer key
 digest, the committee shape, the mode and the weight bound.
 
@@ -645,10 +656,8 @@ residual bound under [Proven complaints](#proven-complaints).
   the signed params fix its rules through `ballot_rules`, so a wrong file only makes that binary
   refuse the election's ballots. There is no CLI to build one (the organizer uses the Rust API). A
   registered policy cannot be replaced without restarting the binary with the file removed.
-- Production binaries. `wardens-hub-verified` serves verified ballot-STARK elections only. A
-  `warden-verified` refuses an unverified election's policy, but the stock warden has no hook to
-  refuse joining its key ceremony, so behind a stock hub it would serve one. The binaries
-  mirror the stock flags rather than share their code (the stock CLI is private to its binary),
+- Production binaries. Both serve verified ballot-STARK elections with a registered policy
+  only, from creation and the key ceremony on. The binaries mirror the stock flags rather than share their code (the stock CLI is private to its binary),
   so a new stock flag has to be added here too. Built together with the e2e tests, the wardens
   crates carry their `test-hooks` code (inert by default); release builds use `-p node`.
 - Residual complaints. A residual larger than the same ν − r + 1 wardens can prove before

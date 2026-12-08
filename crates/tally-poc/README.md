@@ -234,8 +234,8 @@ to cut it.
 ## Tests
 
 `cargo test --release -p tally-poc -- --test-threads=2` (59 tests, about 20 s; the ignored
-`worst_chunk_proof_fits_the_cap` proves a full L = 6 chunk in about 12 GB, run alone with
-`-- --ignored --test-threads=1`, as CI does):
+`worst_chunk_proof_fits_the_cap` proves a full L = 6 chunk in about 12 GB; CI runs it alone with
+`-- --ignored --test-threads=1 worst_chunk_proof_fits_the_cap`):
 - Native reference against Python `hashlib.shake_256` vectors (`scripts/kat.py`, pasted as KATs) for
   L = 1, 2, 6: `h`, masks, `T`, `C_k` and the full chunk relation. The one-permutation schedule the AIR
   proves gives the sponge's bytes. Every tamper of the relation is refused natively.

@@ -32,8 +32,8 @@ use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, PackageStatus, SubmitBatch};
 use wardens_sdk::{
     NotCounted, ReceiptError, SdkError, VerifiedElectionData, VerifyError,
-    fetch_verified_election_data, verify_ballot_counted, verify_rejection,
-    verify_verified_election,
+    fetch_verified_election_data, verify_ballot_counted, verify_ballot_counted_online,
+    verify_rejection, verify_verified_election,
 };
 
 const NU: u8 = 5;
@@ -792,18 +792,18 @@ async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
     cv.verify(p, LIAR, &ek, &ct, &ctx, &other, &proof)
         .expect("valid for the flipped h");
     assert!(cv.verify(p, LIAR, &ek, &ct, &ctx, &h, &proof).is_err());
-    let data = fetch_verified_election_data(&c.client, &e.id(), false)
-        .await
-        .expect("fetch");
-    let counted = verify_ballot_counted(
+    let counted = verify_ballot_counted_online(
+        &c.client,
+        &e.id(),
         &c.trusted,
         &e.policy.wardens,
         &d0,
-        &data,
         &WardensTallyVerifier,
         &cv,
         None,
     )
+    .await
+    .expect("fetch")
     .expect("voter 0 is counted");
     assert_eq!(counted.tally, tally);
     c.shutdown().await;
@@ -912,6 +912,26 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
         let counted = check(&data, &env.package).expect("counted");
         assert_eq!(counted.tally, tally, "voter {i}");
     }
+    // The voter's online check, which streams the complaint proofs, agrees.
+    for (env, counted) in [(&bad[0], false), (&honest[0], true)] {
+        let r = verify_ballot_counted_online(
+            &c.client,
+            &e.id(),
+            &c.trusted,
+            &e.policy.wardens,
+            &pkg_digest(&env.package),
+            &WardensTallyVerifier,
+            &cv,
+            None,
+        )
+        .await
+        .expect("fetch");
+        match (r, counted) {
+            (Ok(r), true) => assert_eq!(r.tally, tally),
+            (Err(e), false) => assert_eq!(e, ReceiptError::NotCounted(NotCounted::Excluded)),
+            (r, _) => panic!("{r:?}"),
+        }
+    }
 
     // The fetched data holds the hub's proofs; one moved to the other excluded package fails.
     let mut held = data.clone();
@@ -1014,19 +1034,19 @@ async fn verified_forged_complaint_is_refused() {
         "the lying Ready is not in the freeze"
     );
 
-    let data = fetch_verified_election_data(&c.client, &e.id(), false)
-        .await
-        .expect("fetch");
     let receipt = pkg_digest(&victim.package);
-    let counted = verify_ballot_counted(
+    let counted = verify_ballot_counted_online(
+        &c.client,
+        &e.id(),
         &c.trusted,
         p,
         &receipt,
-        &data,
         &WardensTallyVerifier,
         &cv,
         None,
     )
+    .await
+    .expect("fetch")
     .expect("voter 0 is counted");
     assert_eq!(counted.tally, tally);
     c.shutdown().await;

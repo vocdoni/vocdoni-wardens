@@ -1,10 +1,12 @@
 //! `StarkValidator` and the ballot prover.
 
 use ballot::mode::BallotMode;
+use ballot::params::StarkElectionParams;
 use ballot::testing::fixture;
 use circuit::validator::StarkValidator;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
 fn mode(num_fields: u8, weighted: bool, cost_from_weight: bool) -> BallotMode {
@@ -63,6 +65,34 @@ fn unregistered_election_is_rejected() {
         let res = v.check(&f.policy.wardens, &pkg, 1, proof);
         assert!(matches!(res, Err(ValidityError::Invalid(_))), "{res:?}");
     }
+}
+
+/// `serves` admits only a registered, verified election with the policy's params, so the hub
+/// creates and a warden keys nothing else.
+#[test]
+fn serves_only_registered_verified_elections_with_the_policys_params() {
+    let f = fixture(3, 2, mode(2, false, false), 100, 4, 8);
+    let refused = |v: &StarkValidator, p: &ElectionParams, why: &str| match v.serves(p) {
+        Err(ValidityError::Invalid(e)) => assert!(e.contains(why), "{e}"),
+        other => panic!("{why}: {other:?}"),
+    };
+    let mut w = f.policy.wardens.clone();
+    w.flags |= FLAG_VERIFIED;
+    let verified = StarkElectionParams::new(w, f.policy.mode, f.policy.max_weight).unwrap();
+    let v = StarkValidator::new();
+    refused(&v, &verified.wardens, "not registered");
+    v.register(verified.clone()).unwrap();
+    assert_eq!(v.serves(&verified.wardens), Ok(()));
+    let mut other = verified.wardens.clone();
+    other.ballot_rules[0] ^= 1;
+    refused(&v, &other, "ballot_rules");
+    let mut other = verified.wardens.clone();
+    other.end += 1;
+    refused(&v, &other, "differ");
+    // The unverified policy registers (the library allows it) but is not served.
+    let u = StarkValidator::new();
+    u.register(f.policy.clone()).unwrap();
+    refused(&u, &f.policy.wardens, "not verified");
 }
 
 /// Honest, refused and repeated ballot proofs on the real statement.
