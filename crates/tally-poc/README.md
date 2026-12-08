@@ -6,8 +6,9 @@ any running subtotal? And how does that scale with the number of ballots?
 
 Short answer: yes, it is realistic. The cost is linear in the ballots, about one Keccak-f permutation
 (24 trace rows) per ballot. The protocol proves fixed chunks of 680 ballots; a chunk proves in 21 s on
-one thread (4 s on 32) and verifies in under 0.1 s, with at least 100 conjectured bits. A million ballots
-per warden cost about 9 CPU-hours and 1.1 GB of proof at P16; see [Extrapolation](#extrapolation).
+one thread (4 s on 32) and verifies in under 0.1 s, with at least 100 conjectured bits. The protocol
+caps the whole proof at 512 MiB, which bounds an election at 173,400 ballots; see
+[Extrapolation](#extrapolation).
 Everything below is measured on this branch.
 
 The stack is `crates/circuit`'s: Plonky3 0.8.0 batch STARK with LogUp, Goldilocks (vendored, no
@@ -213,15 +214,21 @@ bounds.
 |---|---|---|---|---|---|---|
 | P16 | 10k | 15 | 0.09 h | 1.0 min | 0.01 GB | 1 s |
 | P16 | 100k | 148 | 0.88 h | 9.9 min | 0.11 GB | 11 s |
-| P16 | 1M | 1,471 | 8.8 h | 1.65 h | 1.12 GB | 1.9 min |
+| P16 | 173.4k | 255 | 1.52 h | 17.1 min | 0.19 GB | 20 s |
 
 Every warden proves its own sum, so wardens work in parallel on their own machines; a verifier
 checking all `ν` wardens pays `ν` times the verify column.
 
-Verdict: realistic. Up to about 100k ballots, one 32-thread machine proves a warden's tally in minutes.
-At a million it takes 1.7 hours and 1.1 GB of proof, acceptable for a one-off tally but not
-for an interactive one. Nothing in the statement is super-linear. The constant factor is the upstream
-`KeccakAir` (2633 columns, 24 rows a permutation); see below for how to cut it.
+173,400 is the most an election may count: the wardens protocol carries a warden's proof as one
+message of at most 512 MiB, and 255 chunks at the 2 MiB chunk-proof cap fill it, so the ballot
+policy refuses a larger census (root README, "Tally capacity"). A million ballots would be 1,471
+chunks and about 1.12 GB of proof, over the cap; lifting it needs the chunk proofs sent as
+separate messages.
+
+Verdict: realistic within that cap. Up to about 100k ballots, one 32-thread machine proves a warden's
+tally in minutes, and at the cap in about 17 minutes. Nothing in the statement is super-linear. The
+constant factor is the upstream `KeccakAir` (2633 columns, 24 rows a permutation); see below for how
+to cut it.
 
 ## Tests
 

@@ -1,6 +1,7 @@
 //! Policy parameters and digests.
 use serde::{Deserialize, Serialize};
 use wardens_protocol::params::{CensusEntry, ElectionParams, MAX_NU};
+use wardens_protocol::wire::MAX_TALLY_PROOF_BYTES;
 
 use crate::mode::BallotMode;
 use crate::packing::Packing;
@@ -21,6 +22,16 @@ pub const RULES_ENCODING_VERSION: u8 = 0x01;
 /// Version bytes of the ballot, tally and complaint proofs, each asserted equal in its crate: they
 /// fix the statements and the FRI profile, so the rules name the verifiers an election needs.
 pub const PROOF_SUITE: [u8; 3] = [0x16, 0x54, 0x64];
+/// Ballots per tally chunk, the largest encoding of one chunk in the tally proof (proof cap plus
+/// framing) and the bytes around the chunks; tally-poc asserts each against its own.
+pub const TALLY_CHUNK_BALLOTS: u32 = 680;
+pub const TALLY_CHUNK_MAX_BYTES: usize = (2 << 20) + 64;
+pub const TALLY_BLOB_HEADER: usize = 16;
+/// Largest census whose tally proof fits `MAX_TALLY_PROOF_BYTES` with every chunk proof at its cap
+/// (255 chunks, 173,400 ballots): a warden counts at most one package per census voter.
+pub const MAX_TALLY_CENSUS: u32 = ((MAX_TALLY_PROOF_BYTES - TALLY_BLOB_HEADER)
+    / TALLY_CHUNK_MAX_BYTES) as u32
+    * TALLY_CHUNK_BALLOTS;
 
 /// Why a policy is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -45,6 +56,8 @@ pub enum PolicyError {
     MaxWeight,
     #[error("census_size must be 1..=MAX_CENSUS")]
     CensusSize,
+    #[error("census_size above MAX_TALLY_CENSUS: the tally proof could exceed its 512 MiB cap")]
+    TallyCapacity,
     #[error("the tally bound needs more than 63 bits per slot")]
     Packing,
     #[error("the packing needs more than 6 lanes, the package v3 limit of the STARK")]
@@ -109,12 +122,15 @@ impl StarkElectionParams {
         self.packing
     }
 
-    /// Mode bounds, packing (recomputed and compared), ν/θ, the wardens shape and that the
-    /// params' `ballot_rules` is [`StarkElectionParams::rules_digest`].
+    /// Mode bounds, packing (recomputed and compared), the tally capacity, ν/θ, the wardens shape
+    /// and that the params' `ballot_rules` is [`StarkElectionParams::rules_digest`].
     pub fn validate(&self) -> Result<(), PolicyError> {
         let packing = Packing::derive(&self.mode, self.max_weight, self.wardens.census_size)?;
         if packing != self.packing {
             return Err(PolicyError::PackingMismatch);
+        }
+        if self.wardens.census_size > MAX_TALLY_CENSUS {
+            return Err(PolicyError::TallyCapacity);
         }
         if self.wardens.nu == 0 || self.wardens.nu > MAX_NU {
             return Err(PolicyError::Nu);
@@ -412,6 +428,11 @@ mod tests {
                 PolicyError::PackingMismatch,
             ),
             (
+                "census above the tally capacity",
+                |p| p.wardens.census_size = MAX_TALLY_CENSUS + 1,
+                PolicyError::TallyCapacity,
+            ),
+            (
                 "wardens num_fields",
                 |p| p.wardens.num_fields = 3,
                 PolicyError::WardensNumFields,
@@ -475,6 +496,30 @@ mod tests {
             let max_weight = 1 << 22;
             let p = StarkElectionParams::new(wardens(&m, max_weight), m, max_weight);
             assert_eq!(p.map(|p| p.packing().lanes), want, "n = {n}");
+        }
+    }
+
+    /// 255 chunks of 680 at the 2 MiB chunk cap plus framing fill 512 MiB; one more ballot needs
+    /// a 256th chunk, which does not fit.
+    #[test]
+    fn census_up_to_the_tally_capacity_only() {
+        assert_eq!(MAX_TALLY_CENSUS, 173_400);
+        let fits = |chunks: usize| chunks * TALLY_CHUNK_MAX_BYTES + TALLY_BLOB_HEADER;
+        assert!(fits(255) <= MAX_TALLY_PROOF_BYTES && fits(256) > MAX_TALLY_PROOF_BYTES);
+        let m = mode();
+        for (n, want) in [
+            (MAX_TALLY_CENSUS, Ok(())),
+            (MAX_TALLY_CENSUS + 1, Err(PolicyError::TallyCapacity)),
+        ] {
+            let (num_fields, max_value) = wardens_shape(&m, 100, n).unwrap();
+            let w = ElectionParams {
+                census_size: n,
+                num_fields,
+                max_value,
+                ballot_rules: ballot_rules(&m, 100, n).unwrap(),
+                ..wardens(&m, 100)
+            };
+            assert_eq!(StarkElectionParams::new(w, m, 100).map(|_| ()), want, "{n}");
         }
     }
 

@@ -43,6 +43,14 @@ const _: () = assert!(TALLY_PROOF_VERSION == ballot::params::PROOF_SUITE[1]);
 pub const MAX_CHUNK_PROOF_BYTES: usize = 2 << 20;
 /// Per-chunk framing in the blob: the optional `C_{k+1}` and two length prefixes.
 const CHUNK_FRAMING: usize = 64;
+/// Blob bytes around its chunks: the version byte and the chunk count.
+const BLOB_HEADER: usize = 16;
+// The policy's tally capacity (`ballot::params::MAX_TALLY_CENSUS`) is derived from these.
+const _: () = assert!(
+    ballot::params::TALLY_CHUNK_BALLOTS as usize == CHUNK_CAPACITY
+        && ballot::params::TALLY_CHUNK_MAX_BYTES == MAX_CHUNK_PROOF_BYTES + CHUNK_FRAMING
+        && ballot::params::TALLY_BLOB_HEADER == BLOB_HEADER
+);
 /// Proofs drawn before giving up on a base-field LogUp `beta` (circuit STATEMENT.md §BLIND).
 const PROVE_ATTEMPTS: usize = 3;
 
@@ -244,12 +252,15 @@ pub(crate) fn encode_blob(chunks: &[BlobChunk]) -> Result<Vec<u8>, TallyError> {
     Ok(out)
 }
 
+/// The largest blob of `m` chunks: what the decoder accepts and an honest prover stays within.
+pub fn max_blob_bytes(m: usize) -> Option<usize> {
+    m.checked_mul(MAX_CHUNK_PROOF_BYTES + CHUNK_FRAMING)?
+        .checked_add(BLOB_HEADER)
+}
+
 /// Strict decoding of a blob of `m` chunks: size cap first, then the version, no trailing bytes.
 pub(crate) fn decode_blob(bytes: &[u8], m: usize) -> Result<Vec<BlobChunk>, TallyError> {
-    let cap = m
-        .checked_mul(MAX_CHUNK_PROOF_BYTES + CHUNK_FRAMING)
-        .and_then(|x| x.checked_add(16))
-        .ok_or(TallyError::Wire("over the size cap"))?;
+    let cap = max_blob_bytes(m).ok_or(TallyError::Wire("over the size cap"))?;
     if bytes.len() > cap {
         return Err(TallyError::Wire("over the size cap"));
     }

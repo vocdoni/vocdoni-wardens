@@ -1,8 +1,8 @@
 //! Election policies from a directory: one `<election id hex>.policy` file per election, holding
 //! `StarkElectionParams::encode()`. A file is unsigned: its params' `ballot_rules` must be the
 //! digest of its rules, and the `StarkValidator` refuses any election whose organizer-signed
-//! params differ. A file that fails any check registers nothing, so that election refuses every
-//! ballot.
+//! params differ. A file that fails any check, an unverified election's included, registers
+//! nothing, so that election refuses every ballot.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -35,9 +35,9 @@ pub fn write_policy(dir: &Path, policy: &StarkElectionParams) -> anyhow::Result<
     Ok(path)
 }
 
-/// Checks policy bytes: they decode strictly, which includes `ballot_rules` being the digest of
-/// the rules, and the election id derives from `organizer_pk` and `organizer_nonce`. Equality
-/// with the election's signed params is checked by `StarkValidator` on every ballot.
+/// Checks policy bytes: strict decoding (`ballot_rules` the rules' digest, the census within the
+/// tally capacity), a verified election, an id derived from `organizer_pk` and `organizer_nonce`.
+/// `StarkValidator` compares the policy with the election's signed params on every ballot.
 pub fn open_policy(bytes: &[u8]) -> anyhow::Result<StarkElectionParams> {
     ensure!(
         bytes.len() <= MAX_POLICY_LEN,
@@ -46,6 +46,10 @@ pub fn open_policy(bytes: &[u8]) -> anyhow::Result<StarkElectionParams> {
     );
     let policy = StarkElectionParams::decode(bytes).map_err(|e| anyhow!("policy: {e}"))?;
     let w = &policy.wardens;
+    ensure!(
+        w.verified(),
+        "the election is not verified (FLAG_VERIFIED unset): these binaries serve verified elections only"
+    );
     ensure!(
         compute_election_id(&w.organizer_pk, &w.organizer_nonce) == w.election_id,
         "election id does not derive from the organizer key and nonce"
@@ -181,6 +185,7 @@ mod tests {
     use ballot::mode::BallotMode;
     use ballot::params::ballot_rules;
     use ballot::testing::{Fixture, fixture};
+    use wardens_protocol::params::FLAG_VERIFIED;
 
     use super::*;
 
@@ -200,6 +205,13 @@ mod tests {
 
     fn election(seed: u64) -> Arc<Fixture> {
         fixture(3, 2, mode(), 1, 2, seed)
+    }
+
+    /// The fixture's policy with `FLAG_VERIFIED`, which these binaries require.
+    fn verified(f: &Fixture) -> StarkElectionParams {
+        let mut w = f.policy.wardens.clone();
+        w.flags |= FLAG_VERIFIED;
+        StarkElectionParams::new(w, f.policy.mode, f.policy.max_weight).expect("policy")
     }
 
     /// `p` with another `min_value_sum` and the params' rules to match: same election id and
@@ -234,14 +246,14 @@ mod tests {
     #[test]
     fn registers_a_policy_once_and_ignores_other_files() {
         let (d, v, pd) = dir("policy-once");
-        let f = election(11);
-        let eid = f.policy.wardens.election_id;
-        let path = write_policy(&d, &f.policy).expect("write");
+        let p = verified(&election(11));
+        let eid = p.wardens.election_id;
+        let path = write_policy(&d, &p).expect("write");
         std::fs::write(d.join("notes.txt"), b"not a policy").expect("write");
         let r = pd.scan().expect("scan");
         assert_eq!((r.registered, r.failed.len()), (vec![eid], 0));
         assert!(v.get(&eid).is_some());
-        assert_eq!(read_policy(&path).expect("read"), f.policy);
+        assert_eq!(read_policy(&path).expect("read"), p);
         let r = pd.scan().expect("rescan");
         assert!(r.registered.is_empty() && r.failed.is_empty(), "{r:?}");
     }
@@ -249,9 +261,15 @@ mod tests {
     #[test]
     fn refuses_rules_other_than_the_params_and_a_foreign_election_id() {
         let (f, g) = (election(12), election(13));
-        let p = &f.policy;
+        let p = &verified(&f);
         let eid = p.wardens.election_id;
         let name = policy_file_name(&eid);
+
+        // A valid policy of an unverified election.
+        let (d, v, pd) = dir("policy-unverified");
+        std::fs::write(d.join(&name), f.policy.encode()).expect("w");
+        assert!(refused(&pd).contains("not verified"));
+        assert!(v.get(&eid).is_none());
 
         // Another mode under the same params: their ballot_rules no longer match.
         let (d, v, pd) = dir("policy-rules");
@@ -263,7 +281,7 @@ mod tests {
 
         // g's params under f's election id, which does not derive from g's organizer key.
         let (d, v, pd) = dir("policy-foreign-id");
-        let mut w = g.policy.wardens.clone();
+        let mut w = verified(&g).wardens;
         w.election_id = eid;
         let q = StarkElectionParams::new(w, g.policy.mode, g.policy.max_weight).expect("policy");
         std::fs::write(d.join(&name), q.encode()).expect("w");
@@ -283,13 +301,13 @@ mod tests {
     #[test]
     fn keeps_the_first_of_two_policies_for_one_election() {
         let (d, v, pd) = dir("policy-conflict");
-        let f = election(14);
-        write_policy(&d, &f.policy).expect("write");
+        let p = verified(&election(14));
+        write_policy(&d, &p).expect("write");
         assert_eq!(pd.scan().expect("scan").registered.len(), 1);
-        write_policy(&d, &other_mode(&f.policy)).expect("overwrite");
+        write_policy(&d, &other_mode(&p)).expect("overwrite");
         refused(&pd);
-        let registered = v.get(&f.policy.wardens.election_id).expect("registered");
-        assert_eq!(registered.params(), &f.policy);
+        let registered = v.get(&p.wardens.election_id).expect("registered");
+        assert_eq!(registered.params(), &p);
     }
 
     #[test]

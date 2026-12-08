@@ -87,7 +87,9 @@ ballot mode and `max_weight`. The organizer-signed params carry its rules as `ba
   and comparison in the proof is then an exact integer, with no wrap-around modulo `p`.
 - `max_value_sum ≥ 1` unless the cost limit is the weight. A zero never turns the limit off.
 - `weighted` and `cost_from_weight` cannot both be set.
-- `1 ≤ max_weight ≤ 2^32 − 1`. Up to 16 wardens, threshold `θ ≤ ν`, census up to 1,000,000.
+- `1 ≤ max_weight ≤ 2^32 − 1`. Up to 16 wardens, threshold `θ ≤ ν`.
+- Census up to 173,400 (`MAX_TALLY_CENSUS`), what the tally proof can always carry
+  ([Tally capacity](#tally-capacity)); the wardens protocol alone allows 1,000,000.
 - At most 6 lanes (`L`, below): the masks of one warden are the six 16-byte fields of one
   SHAKE256 squeeze block. With one slot per lane (`B ≥ 32`), 7 or 8 fields give 7 or 8 lanes and
   the policy is refused (`PolicyError::Lanes`).
@@ -245,9 +247,22 @@ Tally proof cost (`crates/tally-poc/README.md`, one 680-ballot chunk, the protoc
 |---|---|---|---|---|
 | P16 | 21.45 s / 4.03 s | 77 ms | 0.76 MB | 11.9 GB |
 
-Cost is linear in the counted ballots: a million per warden is 1,471 chunks, about 8.8 CPU-hours
-and 1.12 GB of proof, and each warden proves its own sum.
-A verifier pays the verify column once per chunk and warden.
+Cost is linear in the counted ballots, and each warden proves its own sum. A verifier pays the
+verify column once per chunk and warden.
+
+#### Tally capacity
+
+A warden's tally proof travels as one message, which the wardens protocol caps at 512 MiB
+(`MAX_TALLY_PROOF_BYTES`). Its chunk proofs are at most 2 MiB each (`MAX_CHUNK_PROOF_BYTES`, the
+verifier's cap, which the prover also enforces) plus at most 64 bytes of framing, and the proof
+adds at most 16 bytes around them, so 255 chunks always fit and 256 may not. A warden counts at
+most one package per census voter, so a census of at most 255 × 680 = 173,400 voters
+(`ballot::params::MAX_TALLY_CENSUS`) always gives a tally proof under the cap. `validate` refuses
+a larger census (`PolicyError::TallyCapacity`) when the organizer builds the policy and when a
+binary loads it, before any ballot. At the cap a warden proves 255 chunks: about 1.5 CPU-hours
+(17 min on 32 threads) and, at the measured 0.76 MB per chunk, 0.19 GB of proof. The bound is
+conservative: measured chunk proofs would fit about 700 chunks (480,000 ballots), and a million
+ballots (1,471 chunks, about 1.12 GB) would not fit at all.
 
 The test is `crates/e2e/tests/verified.rs`: ν = 5, θ = 3, 12 weighted voters in three batches
 with two revotes, every warden with its own `StarkValidator` and the real tally and complaint
@@ -548,8 +563,10 @@ refuses a ballot whose election params, `ballot_rules` first, differ from the po
 refused, oversized or unreadable file is logged once per content (per error for an unreadable
 one) and checked again when it changes. Fail-closed: the hub admits no ballot of an election
 without a registered policy (`InvalidProof`), a warden acks no verified batch without one, and a
-registered policy is never replaced. Since the hub's validator covers every election, this hub
-serves ballot-STARK elections only. `warden-verified policy --file F` prints the election id, the
+registered policy is never replaced. Both binaries refuse the policy of an election without
+`FLAG_VERIFIED` or above the [tally capacity](#tally-capacity), so the hub admits none of its
+ballots. Since the hub's validator covers every election, this hub serves verified ballot-STARK
+elections only. `warden-verified policy --file F` prints the election id, the
 ballot rules digest (to compare with the signed params), the policy digest, the organizer key
 digest, the committee shape, the mode and the weight bound.
 
@@ -602,7 +619,9 @@ at admission. Size a warden for the tally proof (about 12 GB per concurrent 680-
   the signed params fix its rules through `ballot_rules`, so a wrong file only makes that binary
   refuse the election's ballots. There is no CLI to build one (the organizer uses the Rust API). A
   registered policy cannot be replaced without restarting the binary with the file removed.
-- Production binaries. `wardens-hub-verified` serves ballot-STARK elections only. The binaries
+- Production binaries. `wardens-hub-verified` serves verified ballot-STARK elections only. A
+  `warden-verified` refuses an unverified election's policy, but the stock warden has no hook to
+  refuse joining its key ceremony, so behind a stock hub it would serve one. The binaries
   mirror the stock flags rather than share their code (the stock CLI is private to its binary),
   so a new stock flag has to be added here too. Built together with the e2e tests, the wardens
   crates carry their `test-hooks` code (inert by default); release builds use `-p node`.

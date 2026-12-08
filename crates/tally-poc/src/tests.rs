@@ -935,3 +935,19 @@ fn prover_checks_the_relation() {
     let r = TallyProver::new(t.params.clone()).prove(WARDEN, &DIGEST, &t.entries, &keys, &t.sum);
     assert!(matches!(r, Err(TallyError::Relation(_))));
 }
+
+/// The policy's census cap keeps the largest tally proof the decoder accepts, every chunk proof
+/// at its cap, within the protocol's `MAX_TALLY_PROOF_BYTES`; one chunk more would not fit.
+#[test]
+fn max_tally_census_fits_the_protocol_cap() {
+    use ballot::params::MAX_TALLY_CENSUS;
+    use wardens_protocol::wire::MAX_TALLY_PROOF_BYTES;
+    let m = (MAX_TALLY_CENSUS as usize).div_ceil(CHUNK_CAPACITY);
+    assert_eq!(m, 255);
+    assert!(max_blob_bytes(m).unwrap() <= MAX_TALLY_PROOF_BYTES);
+    assert!(max_blob_bytes(m + 1).unwrap() > MAX_TALLY_PROOF_BYTES);
+    assert_eq!(
+        max_blob_bytes(2),
+        Some(2 * (MAX_CHUNK_PROOF_BYTES + 64) + 16)
+    );
+}
