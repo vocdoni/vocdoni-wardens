@@ -35,8 +35,8 @@ use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
 use wardens_sdk::{
-    ElectionData, TallyEvidence, VerifiedElectionData, VerifyError, verify_election_data,
-    verify_verified_election_data,
+    CheckedComplaints, ElectionData, TallyEvidence, VerifiedElectionData, VerifyError,
+    verify_election_data, verify_verified_election_data,
 };
 
 const NU: u8 = 3;
@@ -685,19 +685,14 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
         check(&missing),
         Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
     ));
-    // A complaint checked while fetching stands in for the proof.
-    let mut fetched = missing.clone();
-    let req = fetched.evidence.request.clone().unwrap();
-    let (i, e) = req
-        .readys
-        .iter()
-        .find_map(|r| r.unopenable.first().map(|e| (r.index, *e)))
-        .unwrap();
-    fetched
-        .evidence
-        .checked_complaints
-        .insert((i, e.digest, e.proof_digest));
-    assert_eq!(check(&fetched).unwrap().tally, vec![2]);
+    // Only the verified fetch marks a complaint checked: the only checked set a data supplier
+    // can build is empty, so evidence without the proofs stays refused.
+    let mut marked = missing.clone();
+    marked.evidence.checked_complaints = CheckedComplaints::default();
+    assert!(matches!(
+        check(&marked),
+        Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
+    ));
     // One Ready fewer than the quorum.
     let mut few = f.data.clone();
     few.evidence.request.as_mut().unwrap().readys.pop();

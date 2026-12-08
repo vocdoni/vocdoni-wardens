@@ -752,6 +752,9 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
         fetch_verified_election_data(&c.client(), &e.id, false, c.complaint_verifier().as_ref())
             .await
             .unwrap();
+    // The fetch checked and dropped the one complaint; its mark stands in for the proof.
+    assert_eq!(data.evidence.checked_complaints.len(), 1);
+    assert!(data.evidence.complaints.is_empty());
     assert_eq!(
         verify_ballot_counted(
             &c.trusted(),

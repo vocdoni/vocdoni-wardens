@@ -7,7 +7,7 @@ use wardens_protocol::admission::{Eligible, check_eligibility, check_proof};
 use wardens_protocol::batch::{
     CustodyCertificate, LogEntryInfo, batch_digest, verify_cert_in_log, verify_log,
 };
-use wardens_protocol::ceremony::ElectionKeySet;
+use wardens_protocol::ceremony::{ElectionKeySet, key_set_digest};
 use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry, check_entry};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
@@ -50,12 +50,48 @@ pub struct TallyEvidence {
     /// Complaint proofs held in memory by `(index, package digest)`: one per excluded package
     /// is enough. Offline data carries them here.
     pub complaints: BTreeMap<(u8, Digest), Vec<u8>>,
-    /// Complaints [`fetch_verified_election_data`] fetched, checked and dropped, one per
-    /// excluded package: `(index, package digest, proof digest)`.
-    pub checked_complaints: BTreeSet<(u8, Digest, Digest)>,
+    /// Complaints [`fetch_verified_election_data`] fetched, checked and dropped; empty for
+    /// evidence built elsewhere.
+    pub checked_complaints: CheckedComplaints,
     pub certificate: Option<FreezeCertificate>,
     /// The tally proof of each published partial, by index.
     pub proofs: Vec<(u8, Vec<u8>)>,
+}
+
+/// Complaints checked by [`fetch_verified_election_data`], which alone fills it: a data supplier
+/// cannot vouch for a complaint. Each entry is bound to the complaint statement it checked: the
+/// key set, the warden index, the package and the proof digest.
+///
+/// ```compile_fail
+/// let mut c = wardens_sdk::CheckedComplaints::default();
+/// c.0.insert(([0u8; 32], 1u8, [0u8; 32], [0u8; 32]));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckedComplaints(BTreeSet<(Digest, u8, Digest, Digest)>);
+
+impl CheckedComplaints {
+    fn insert(&mut self, key_set: Digest, index: u8, e: &ReadyEntry) {
+        self.0.insert((key_set, index, e.digest, e.proof_digest));
+    }
+
+    fn contains(&self, key_set: &Digest, index: u8, e: &ReadyEntry) -> bool {
+        self.0
+            .contains(&(*key_set, index, e.digest, e.proof_digest))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// `key_set_digest` of the election's served key set, which a complaint check depends on.
+fn served_key_set_digest(data: &ElectionData) -> Digest {
+    let ks = &data.key_set;
+    key_set_digest(&ks.params.digest(), &ks.keys)
 }
 
 #[derive(Clone, Debug)]
@@ -515,7 +551,8 @@ fn check_tally_evidence(
 
 /// Every excluded package needs one valid complaint, enough for "excluded by a valid complaint"
 /// (the rule that every complaint of a Ready is valid is the wardens' rule): one checked while
-/// fetching (`checked_complaints`) or one held in `complaints`, checked here in parallel.
+/// fetching (`checked_complaints`, for this key set) or one held in `complaints`, checked here
+/// in parallel.
 fn check_exclusions(
     params: &ElectionParams,
     data: &ElectionData,
@@ -526,6 +563,7 @@ fn check_exclusions(
     parsed: &HashMap<(u32, u32), Package>,
 ) -> Result<(), VerifyError> {
     let package = |d: &Digest| by_digest.get(d).and_then(|at| parsed.get(at));
+    let ksd = served_key_set_digest(data);
     let mut to_check = Vec::new();
     for d in &req.set.excluded {
         let listings: Vec<(u8, &ReadyEntry)> = req
@@ -533,10 +571,10 @@ fn check_exclusions(
             .iter()
             .filter_map(|r| r.entry(d).map(|e| (r.index, e)))
             .collect();
-        if listings.iter().any(|(i, e)| {
-            ev.checked_complaints
-                .contains(&(*i, e.digest, e.proof_digest))
-        }) {
+        if listings
+            .iter()
+            .any(|(i, e)| ev.checked_complaints.contains(&ksd, *i, e))
+        {
             continue;
         }
         let held: Vec<(u8, ReadyEntry, &Vec<u8>)> = listings
@@ -651,7 +689,7 @@ pub async fn fetch_verified_election_data(
         Some(req) => {
             check_fetched_complaints(client, id, &data, &data.batches, req, complaints).await?
         }
-        None => BTreeSet::new(),
+        None => CheckedComplaints::default(),
     };
     let mut proofs = Vec::new();
     for p in &data.result.partials {
@@ -684,8 +722,9 @@ async fn check_fetched_complaints(
     batches: &[Vec<BallotEnvelope>],
     req: &FreezeRequest,
     verifier: &dyn ComplaintVerifier,
-) -> Result<BTreeSet<(u8, Digest, Digest)>, SdkError> {
+) -> Result<CheckedComplaints, SdkError> {
     let params = &data.key_set.params;
+    let ksd = served_key_set_digest(data);
     let mut bytes_of: HashMap<Digest, &[u8]> = HashMap::new();
     for e in batches.iter().flatten() {
         bytes_of.insert(pkg_digest(&e.package), &e.package);
@@ -704,7 +743,7 @@ async fn check_fetched_complaints(
             (*d, c)
         })
         .collect();
-    let mut checked = BTreeSet::new();
+    let mut checked = CheckedComplaints::default();
     let bytes_of = &bytes_of;
     while !pending.is_empty() {
         let take = pending.len().min(COMPLAINT_WINDOW);
@@ -749,7 +788,7 @@ async fn check_fetched_complaints(
         for ((d, mut c), ok) in window.into_iter().zip(results) {
             if ok {
                 if let Some((i, e)) = c.first() {
-                    checked.insert((*i, e.digest, e.proof_digest));
+                    checked.insert(ksd, *i, e);
                 }
             } else if c.len() > 1 {
                 c.remove(0);
@@ -856,4 +895,32 @@ pub fn verify_certificate_offline(
     cert.verify_with_packages(params, trusted, packages)?;
     verify_cert_in_log(cert, log)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_checked_complaint_vouches_only_for_its_own_statement() {
+        let e = ReadyEntry {
+            digest: [1; 32],
+            proof_digest: [2; 32],
+        };
+        let mut c = CheckedComplaints::default();
+        c.insert([9; 32], 3, &e);
+        assert!(c.contains(&[9; 32], 3, &e));
+        assert!(!c.contains(&[8; 32], 3, &e), "another key set");
+        assert!(!c.contains(&[9; 32], 4, &e), "another warden");
+        let package = ReadyEntry {
+            digest: [7; 32],
+            ..e
+        };
+        assert!(!c.contains(&[9; 32], 3, &package), "another package");
+        let proof = ReadyEntry {
+            proof_digest: [7; 32],
+            ..e
+        };
+        assert!(!c.contains(&[9; 32], 3, &proof), "another proof");
+    }
 }
