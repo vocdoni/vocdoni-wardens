@@ -161,6 +161,9 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     req.params
         .validate(&app.registry.trusted, Some(now_secs()))
         .map_err(|e| err(ErrorCode::InvalidParams, e.to_string()))?;
+    app.validator
+        .serves(&req.params)
+        .map_err(|e| err(ErrorCode::InvalidParams, e.to_string()))?;
     if req.params.verified() && app.config.validator.is_none() {
         return Err(err(
             ErrorCode::InvalidParams,

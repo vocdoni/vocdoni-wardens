@@ -22,6 +22,12 @@ pub trait BallotValidator: Send + Sync {
         weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError>;
+
+    /// Whether this validator serves an election with `params`. The hub refuses to create, and a
+    /// warden to key, an election it does not serve, before any ballot or key exists.
+    fn serves(&self, _params: &ElectionParams) -> Result<(), ValidityError> {
+        Ok(())
+    }
 }
 
 /// Accepts every well-formed package that carries no proof: the hub's default. It ignores the

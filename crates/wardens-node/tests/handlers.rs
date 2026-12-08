@@ -1312,3 +1312,38 @@ async fn live_reconcile_defers_catch_up_for_queued_offers_and_small_lag() {
         2 * SMALL_LAG as i64 + 4
     );
 }
+
+/// A validator that serves no election.
+struct ServesNothing;
+
+impl wardens_protocol::validator::BallotValidator for ServesNothing {
+    fn check(
+        &self,
+        _: &ElectionParams,
+        _: &wardens_protocol::package::Package,
+        _: u64,
+        _: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Ok(())
+    }
+
+    fn serves(&self, _: &ElectionParams) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Err(wardens_protocol::validator::ValidityError::Invalid(
+            "not an election this warden serves".into(),
+        ))
+    }
+}
+
+/// A warden whose validator does not serve the election refuses its ceremony before it
+/// writes a seed or stores anything.
+#[tokio::test]
+async fn a_ceremony_the_validator_does_not_serve_is_refused() {
+    let mut h = Harness::new("not_served", election(&[0, 1, 2], 2, 2, 1, 2, 29));
+    let node = open_node(&h.dir, &h.hub, trusted_all())
+        .with_validator(Some(std::sync::Arc::new(ServesNothing)));
+    drop(std::mem::replace(&mut h.node, node));
+    let r = h.node.handle_push(h.e.ceremony_request()).await;
+    assert_eq!(err_code(r), ErrorCode::InvalidParams);
+    assert!(read_node_seed(&h.dir, &h.e.eid()).is_none());
+    assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
+}

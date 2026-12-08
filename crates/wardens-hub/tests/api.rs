@@ -1039,3 +1039,40 @@ async fn an_unverified_batch_over_the_byte_cap_is_refused_before_admission() {
     assert_eq!(r.certificate.batch_no, 0);
     c.kill().await;
 }
+
+/// A validator that serves no election.
+struct ServesNothing;
+
+impl wardens_protocol::validator::BallotValidator for ServesNothing {
+    fn check(
+        &self,
+        _: &wardens_protocol::params::ElectionParams,
+        _: &wardens_protocol::package::Package,
+        _: u64,
+        _: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Ok(())
+    }
+
+    fn serves(
+        &self,
+        _: &wardens_protocol::params::ElectionParams,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Err(wardens_protocol::validator::ValidityError::Invalid(
+            "not an election this hub serves".into(),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_election_the_validator_does_not_serve_is_not_created() {
+    let c = Cluster::start("api_not_served", 3, |cfg| {
+        cfg.validator = Some(Arc::new(ServesNothing));
+    })
+    .await;
+    let mut org = Org::new(30, &ElectionSpec::new(3, 2, 2, 2, 3));
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &org.create()).await;
+    assert_eq!((s, e.code), (400, ErrorCode::InvalidParams));
+    let (s, _) = c.http.get(&routes::election(&org.eid())).await;
+    assert_eq!(s, 404, "nothing stored");
+}
