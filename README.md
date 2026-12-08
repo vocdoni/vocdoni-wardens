@@ -425,8 +425,11 @@ every logged package and recomputes each package digest, each `D_b` and the coun
 digest. It checks the freeze request as a warden does (at least r valid Ready messages, X their
 union) and the quorum certificate over that freeze, and one valid complaint for every excluded
 package, which is what "excluded by a valid complaint" needs (the rule that every complaint of a
-Ready is valid stays a warden rule). `fetch_verified_election_data` fetches that one proof per
-excluded package, checks it and drops it, eight at a time in parallel, so no proof set is held. It rejects a log in which a
+Ready is valid stays a warden rule). `verify_verified_election` fetches that one proof per
+excluded package, checks it with its own `ComplaintVerifier` and drops it, eight at a time in
+parallel, so no proof set is held. `fetch_verified_election_data` instead returns every listed
+proof with the data, and the verification checks them; fetched data carries no "already
+checked" mark. The verification rejects a log in which a
 package digest or `(voter_id, nonce)` repeats, allows one partial or abstain per index, checks
 the proven signature and the tally proof of every published partial against entries it builds
 itself, and accepts a zero tally without partials only for an empty certified counted set.

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use wardens_hub::hooks::FreezeAttack;
 use wardens_node::hooks::NodeHooks;
+use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, counted_set_digest};
 use wardens_protocol::package::{HEADER_LEN, pkg_digest};
 use wardens_protocol::params::FLAG_ALLOW_THETA_ONE;
@@ -146,10 +147,9 @@ async fn verified_tally_and_voter_receipts() {
         other => panic!("expected TallyVerifierRequired, got {other:?}"),
     }
 
-    let data =
-        fetch_verified_election_data(&c.client(), &e.id, true, c.complaint_verifier().as_ref())
-            .await
-            .unwrap();
+    let data = fetch_verified_election_data(&c.client(), &e.id, true)
+        .await
+        .unwrap();
     let trusted = c.trusted();
     let cv = c.complaint_verifier();
     let check = |d: &wardens_sdk::VerifiedElectionData, receipt: &[u8]| {
@@ -751,13 +751,40 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
     let req = c.freeze_request(&e.id).await.unwrap();
     assert_eq!(req.set.excluded, vec![d]);
     c.assert_verified(&e, &[4]).await;
-    let data =
-        fetch_verified_election_data(&c.client(), &e.id, false, c.complaint_verifier().as_ref())
-            .await
-            .unwrap();
-    // The fetch checked and dropped the one complaint; its mark stands in for the proof.
-    assert_eq!(data.evidence.checked_complaints.len(), 1);
-    assert!(data.evidence.complaints.is_empty());
+    let data = fetch_verified_election_data(&c.client(), &e.id, false)
+        .await
+        .unwrap();
+    // The fetch holds the complaint proof and vouches for nothing: with a checker that refuses
+    // every complaint the exclusion is unproven, on fetched data and on fetch-and-verify alike.
+    assert!(!data.evidence.complaints.is_empty());
+    assert!(matches!(
+        verify_ballot_counted(
+            &c.trusted(),
+            &e.params,
+            &d,
+            &data,
+            &WitnessTallyVerifier,
+            &RefuseComplaints,
+            None,
+        ),
+        Err(ReceiptError::Verify(VerifyError::Tally(
+            TallyError::BadComplaint { .. }
+        )))
+    ));
+    assert!(matches!(
+        wardens_sdk::verify_verified_election(
+            &c.client(),
+            &e.id,
+            &c.trusted(),
+            &WitnessTallyVerifier,
+            &RefuseComplaints,
+            None,
+        )
+        .await,
+        Err(SdkError::Verify(VerifyError::Tally(
+            TallyError::BadComplaint { .. }
+        )))
+    ));
     assert_eq!(
         verify_ballot_counted(
             &c.trusted(),
@@ -1330,4 +1357,24 @@ async fn verified_elections_share_one_proving_budget() {
     );
     assert_eq!(jobs, 3 * 2 + 3, "six complaints and three tally proofs");
     assert_eq!(peak, BUDGET_SLOTS);
+}
+
+/// A complaint checker that refuses every proof.
+struct RefuseComplaints;
+
+impl wardens_protocol::complaint::ComplaintVerifier for RefuseComplaints {
+    fn verify(
+        &self,
+        _: &wardens_protocol::params::ElectionParams,
+        _: u8,
+        _: &[u8],
+        _: &wardens_crypto::Ciphertext,
+        _: &wardens_protocol::Digest,
+        _: &wardens_protocol::Digest,
+        _: &[u8],
+    ) -> Result<(), wardens_protocol::complaint::ComplaintError> {
+        Err(wardens_protocol::complaint::ComplaintError::Prover(
+            "refused".into(),
+        ))
+    }
 }

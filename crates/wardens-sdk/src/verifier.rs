@@ -7,7 +7,7 @@ use wardens_protocol::admission::{Eligible, check_eligibility, check_proof};
 use wardens_protocol::batch::{
     CustodyCertificate, LogEntryInfo, batch_digest, verify_cert_in_log, verify_log,
 };
-use wardens_protocol::ceremony::{ElectionKeySet, key_set_digest};
+use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry, check_entry};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
@@ -47,51 +47,12 @@ pub struct ElectionData {
 pub struct TallyEvidence {
     /// The freeze request: the Ready messages whose lists make the exclusion set.
     pub request: Option<FreezeRequest>,
-    /// Complaint proofs held in memory by `(index, package digest)`: one per excluded package
-    /// is enough. Offline data carries them here.
+    /// Complaint proofs held in memory by `(index, package digest)`: one valid one per
+    /// excluded package is enough.
     pub complaints: BTreeMap<(u8, Digest), Vec<u8>>,
-    /// Complaints [`fetch_verified_election_data`] fetched, checked and dropped; empty for
-    /// evidence built elsewhere.
-    pub checked_complaints: CheckedComplaints,
     pub certificate: Option<FreezeCertificate>,
     /// The tally proof of each published partial, by index.
     pub proofs: Vec<(u8, Vec<u8>)>,
-}
-
-/// Complaints checked by [`fetch_verified_election_data`], which alone fills it: a data supplier
-/// cannot vouch for a complaint. Each entry is bound to the complaint statement it checked: the
-/// key set, the warden index, the package and the proof digest.
-///
-/// ```compile_fail
-/// let mut c = wardens_sdk::CheckedComplaints::default();
-/// c.0.insert(([0u8; 32], 1u8, [0u8; 32], [0u8; 32]));
-/// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CheckedComplaints(BTreeSet<(Digest, u8, Digest, Digest)>);
-
-impl CheckedComplaints {
-    fn insert(&mut self, key_set: Digest, index: u8, e: &ReadyEntry) {
-        self.0.insert((key_set, index, e.digest, e.proof_digest));
-    }
-
-    fn contains(&self, key_set: &Digest, index: u8, e: &ReadyEntry) -> bool {
-        self.0
-            .contains(&(*key_set, index, e.digest, e.proof_digest))
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-/// `key_set_digest` of the election's served key set, which a complaint check depends on.
-fn served_key_set_digest(data: &ElectionData) -> Digest {
-    let ks = &data.key_set;
-    key_set_digest(&ks.params.digest(), &ks.keys)
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +107,7 @@ pub fn verify_verified_election_data(
         verifier,
         complaints,
         validator,
+        approved: &BTreeSet::new(),
     };
     verify_inner(&d.data, trusted, Some(check)).map(|(o, _)| o)
 }
@@ -174,6 +136,7 @@ pub fn verify_ballot_counted(
         verifier,
         complaints,
         validator,
+        approved: &BTreeSet::new(),
     };
     let (outcome, view) = verify_inner(&d.data, trusted, Some(check))?;
     if outcome.state != ElectionState::Finished {
@@ -209,6 +172,9 @@ struct TallyCheck<'a> {
     verifier: &'a dyn TallyVerifier,
     complaints: &'a dyn ComplaintVerifier,
     validator: Option<&'a dyn BallotValidator>,
+    /// Complaints `(index, package digest, proof digest)` that `complaints` already accepted
+    /// while fetching; only [`verify_verified_election`] fills it.
+    approved: &'a BTreeSet<(u8, Digest, Digest)>,
 }
 
 /// The verified log a verified election's check leaves for the receipt check.
@@ -485,7 +451,7 @@ fn check_tally_evidence(
         log: &log,
     };
     let requested = req.check_lists(&cx)?;
-    check_exclusions(params, data, req, ev, check.complaints, &by_digest, &parsed)?;
+    check_exclusions(params, data, req, check, &by_digest, &parsed)?;
     let cert = ev
         .certificate
         .as_ref()
@@ -550,20 +516,18 @@ fn check_tally_evidence(
 }
 
 /// Every excluded package needs one valid complaint, enough for "excluded by a valid complaint"
-/// (the rule that every complaint of a Ready is valid is the wardens' rule): one checked while
-/// fetching (`checked_complaints`, for this key set) or one held in `complaints`, checked here
-/// in parallel.
+/// (the rule that every complaint of a Ready is valid is the wardens' rule): one the same
+/// checker accepted while fetching, or one held in `complaints`, checked here in parallel.
 fn check_exclusions(
     params: &ElectionParams,
     data: &ElectionData,
     req: &FreezeRequest,
-    ev: &TallyEvidence,
-    verifier: &dyn ComplaintVerifier,
+    check: &TallyCheck<'_>,
     by_digest: &HashMap<Digest, (u32, u32)>,
     parsed: &HashMap<(u32, u32), Package>,
 ) -> Result<(), VerifyError> {
+    let (ev, verifier) = (check.evidence, check.complaints);
     let package = |d: &Digest| by_digest.get(d).and_then(|at| parsed.get(at));
-    let ksd = served_key_set_digest(data);
     let mut to_check = Vec::new();
     for d in &req.set.excluded {
         let listings: Vec<(u8, &ReadyEntry)> = req
@@ -573,7 +537,7 @@ fn check_exclusions(
             .collect();
         if listings
             .iter()
-            .any(|(i, e)| ev.checked_complaints.contains(&ksd, *i, e))
+            .any(|(i, e)| check.approved.contains(&(*i, e.digest, e.proof_digest)))
         {
             continue;
         }
@@ -644,8 +608,10 @@ pub async fn verify_election(
     Ok(verify_election_data(&data, trusted)?)
 }
 
-/// Fetches everything, every logged package, complaint and tally proof included (and the
-/// ballot proofs when `validator` is given), and runs [`verify_verified_election_data`].
+/// Fetches everything, every logged package and tally proof included (and the ballot proofs
+/// when `validator` is given), and runs [`verify_verified_election_data`]. Each excluded
+/// package's complaint proof is checked with `complaints` as it arrives and dropped, a window at
+/// a time, so no proof set is held in memory.
 pub async fn verify_verified_election(
     client: &HubClient,
     id: &ElectionId,
@@ -654,22 +620,49 @@ pub async fn verify_verified_election(
     complaints: &dyn ComplaintVerifier,
     validator: Option<&dyn BallotValidator>,
 ) -> Result<VerifiedOutcome, SdkError> {
-    let d = fetch_verified_election_data(client, id, validator.is_some(), complaints).await?;
-    Ok(verify_verified_election_data(
-        &d, trusted, verifier, complaints, validator,
-    )?)
+    let d = fetch_without_complaints(client, id, validator.is_some()).await?;
+    let approved = match &d.evidence.request {
+        Some(req) => check_fetched_complaints(client, id, &d.data, req, complaints).await?,
+        None => BTreeSet::new(),
+    };
+    let check = TallyCheck {
+        evidence: &d.evidence,
+        verifier,
+        complaints,
+        validator,
+        approved: &approved,
+    };
+    Ok(verify_inner(&d.data, trusted, Some(check)).map(|(o, _)| o)?)
 }
 
 /// What [`verify_verified_election_data`] and [`verify_ballot_counted`] check, from the hub
 /// or any mirror serving its API; `ballot_proofs` also fetches every package's ballot proof.
-/// For each excluded package one complaint proof is fetched, checked with `complaints` and
-/// dropped, a window at a time in parallel, so no proof set is held in memory; the rest is
-/// checked by the verification, and nothing here is trusted before it.
+/// Every complaint proof listed for an excluded package is held in `evidence.complaints`;
+/// nothing here is trusted before the verification.
 pub async fn fetch_verified_election_data(
     client: &HubClient,
     id: &ElectionId,
     ballot_proofs: bool,
-    complaints: &dyn ComplaintVerifier,
+) -> Result<VerifiedElectionData, SdkError> {
+    let mut d = fetch_without_complaints(client, id, ballot_proofs).await?;
+    if let Some(req) = &d.evidence.request {
+        for digest in &req.set.excluded {
+            for r in req.readys.iter().filter(|r| r.entry(digest).is_some()) {
+                // A listing the hub cannot serve is skipped; another may prove the exclusion.
+                if let Ok(proof) = client.complaint(id, r.index, digest).await {
+                    d.evidence.complaints.insert((r.index, *digest), proof);
+                }
+            }
+        }
+    }
+    Ok(d)
+}
+
+/// [`fetch_verified_election_data`] without any complaint proof.
+async fn fetch_without_complaints(
+    client: &HubClient,
+    id: &ElectionId,
+    ballot_proofs: bool,
 ) -> Result<VerifiedElectionData, SdkError> {
     let data = fetch_data(client, id, ballot_proofs).await?;
     let freeze = client.freeze(id).await?;
@@ -685,12 +678,6 @@ pub async fn fetch_verified_election_data(
         }
         None => None,
     };
-    let checked_complaints = match &request {
-        Some(req) => {
-            check_fetched_complaints(client, id, &data, &data.batches, req, complaints).await?
-        }
-        None => CheckedComplaints::default(),
-    };
     let mut proofs = Vec::new();
     for p in &data.result.partials {
         if let Some(proof) = client.tally_proof(id, p.index).await? {
@@ -702,31 +689,28 @@ pub async fn fetch_verified_election_data(
         evidence: TallyEvidence {
             request,
             complaints: BTreeMap::new(),
-            checked_complaints,
             certificate: freeze.certificate,
             proofs,
         },
     })
 }
 
-/// Complaint proofs checked at once by [`fetch_verified_election_data`].
+/// Complaint proofs checked at once by [`verify_verified_election`].
 const COMPLAINT_WINDOW: usize = 8;
 
 /// One valid complaint per excluded package: fetched (trying the next listing Ready if one
-/// fails), checked against the served package bytes and the key set, dropped. The
-/// verification re-derives everything else; this only stands in for holding the proofs.
+/// fails), checked against the served package bytes and the key set, dropped. The result is
+/// trusted only by the verification that uses the same checker in the same call.
 async fn check_fetched_complaints(
     client: &HubClient,
     id: &ElectionId,
     data: &ElectionData,
-    batches: &[Vec<BallotEnvelope>],
     req: &FreezeRequest,
     verifier: &dyn ComplaintVerifier,
-) -> Result<CheckedComplaints, SdkError> {
+) -> Result<BTreeSet<(u8, Digest, Digest)>, SdkError> {
     let params = &data.key_set.params;
-    let ksd = served_key_set_digest(data);
     let mut bytes_of: HashMap<Digest, &[u8]> = HashMap::new();
-    for e in batches.iter().flatten() {
+    for e in data.batches.iter().flatten() {
         bytes_of.insert(pkg_digest(&e.package), &e.package);
     }
     // Candidates per excluded package, in Ready order.
@@ -743,7 +727,7 @@ async fn check_fetched_complaints(
             (*d, c)
         })
         .collect();
-    let mut checked = CheckedComplaints::default();
+    let mut checked = BTreeSet::new();
     let bytes_of = &bytes_of;
     while !pending.is_empty() {
         let take = pending.len().min(COMPLAINT_WINDOW);
@@ -788,7 +772,7 @@ async fn check_fetched_complaints(
         for ((d, mut c), ok) in window.into_iter().zip(results) {
             if ok {
                 if let Some((i, e)) = c.first() {
-                    checked.insert(ksd, *i, e);
+                    checked.insert((*i, e.digest, e.proof_digest));
                 }
             } else if c.len() > 1 {
                 c.remove(0);
@@ -895,32 +879,4 @@ pub fn verify_certificate_offline(
     cert.verify_with_packages(params, trusted, packages)?;
     verify_cert_in_log(cert, log)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_checked_complaint_vouches_only_for_its_own_statement() {
-        let e = ReadyEntry {
-            digest: [1; 32],
-            proof_digest: [2; 32],
-        };
-        let mut c = CheckedComplaints::default();
-        c.insert([9; 32], 3, &e);
-        assert!(c.contains(&[9; 32], 3, &e));
-        assert!(!c.contains(&[8; 32], 3, &e), "another key set");
-        assert!(!c.contains(&[9; 32], 4, &e), "another warden");
-        let package = ReadyEntry {
-            digest: [7; 32],
-            ..e
-        };
-        assert!(!c.contains(&[9; 32], 3, &package), "another package");
-        let proof = ReadyEntry {
-            proof_digest: [7; 32],
-            ..e
-        };
-        assert!(!c.contains(&[9; 32], 3, &proof), "another proof");
-    }
 }

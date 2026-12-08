@@ -35,8 +35,8 @@ use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
 use wardens_sdk::{
-    CheckedComplaints, ElectionData, TallyEvidence, VerifiedElectionData, VerifyError,
-    verify_election_data, verify_verified_election_data,
+    ElectionData, TallyEvidence, VerifiedElectionData, VerifyError, verify_election_data,
+    verify_verified_election_data,
 };
 
 const NU: u8 = 3;
@@ -389,7 +389,6 @@ fn build(variant: Variant) -> Fixture {
             evidence: TallyEvidence {
                 request: Some(request),
                 complaints,
-                checked_complaints: Default::default(),
                 certificate: Some(FreezeCertificate { freeze, acks }),
                 proofs,
             },
@@ -683,14 +682,6 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
     missing.evidence.complaints.clear();
     assert!(matches!(
         check(&missing),
-        Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
-    ));
-    // Only the verified fetch marks a complaint checked: the only checked set a data supplier
-    // can build is empty, so evidence without the proofs stays refused.
-    let mut marked = missing.clone();
-    marked.evidence.checked_complaints = CheckedComplaints::default();
-    assert!(matches!(
-        check(&marked),
         Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
     ));
     // One Ready fewer than the quorum.

@@ -28,8 +28,8 @@ pub use organizer::{ElectionSpec, Organizer};
 pub use sequencer::{RetryPolicy, Sequencer, split_for_submission};
 pub use trusted::load_trusted_wardens;
 pub use verifier::{
-    CheckedComplaints, CountedReceipt, ElectionData, TallyEvidence, VerifiedElectionData,
-    VerifiedOutcome, fetch_election_data, fetch_verified_election_data, verify_ballot_counted,
+    CountedReceipt, ElectionData, TallyEvidence, VerifiedElectionData, VerifiedOutcome,
+    fetch_election_data, fetch_verified_election_data, verify_ballot_counted,
     verify_certificate_offline, verify_election, verify_election_data, verify_rejection,
     verify_verified_election, verify_verified_election_data,
 };
