@@ -28,6 +28,7 @@ use wardens_protocol::wire::{
 };
 use zeroize::Zeroizing;
 
+use crate::budget::TALLY_PROOF_WEIGHT;
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
 use crate::store::{self, Binding, ElectionRow, OutputKind, Status, StoreError};
@@ -177,9 +178,11 @@ fn tally_and_publish(
             }
             match (proving, witness) {
                 (Some((prover, csd)), Some(w)) => {
+                    let slots = core.budget.acquire(TALLY_PROOF_WEIGHT);
                     let proof = prover
                         .prove(&row.params, index, &csd, &w.entries, &w.keys, &sums)
                         .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))?;
+                    drop(slots);
                     drop(w);
                     if proof.len() > MAX_TALLY_PROOF_BYTES {
                         return Err(NodeError::refused(

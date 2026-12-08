@@ -67,7 +67,7 @@ fn node_with(h: &Harness, prover: Option<Arc<dyn ComplaintProver>>) -> Node<Fake
         .with_validator(Some(Arc::new(AnyProof)))
         .with_tally_prover(Some(Arc::new(TestProver)))
         .with_complaints(prover, Some(complaint_verifier(&h.dir, &h.e)))
-        .with_complaint_threads(2)
+        .with_proving_slots(2)
 }
 
 /// `h_1` of a package: what the prover sees for it as warden 1.

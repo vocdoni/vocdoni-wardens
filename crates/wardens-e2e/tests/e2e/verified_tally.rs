@@ -2,7 +2,7 @@
 //! freeze certificate, proven partial sums checked by the hub and by
 //! `verify_verified_election`, the voter's receipt check, and chunked transfer of large proofs.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use wardens_hub::hooks::FreezeAttack;
@@ -1229,4 +1229,105 @@ async fn verified_retry_of_a_logged_and_a_new_package_verifies_the_logged_one() 
     assert_eq!(r.certificate.k, 1);
     assert_eq!(r.already_logged, vec![d0]);
     c.shutdown().await;
+}
+
+/// Proving slots in use at one warden, over all its elections, weighted as its budget weighs
+/// them.
+#[derive(Clone, Default)]
+struct Meter {
+    now: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    jobs: Arc<AtomicUsize>,
+}
+
+impl Meter {
+    fn run<T>(&self, weight: usize, f: impl FnOnce() -> T) -> T {
+        let now = self.now.fetch_add(weight, Ordering::SeqCst) + weight;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(sc(Duration::from_millis(300)));
+        let out = f();
+        self.now.fetch_sub(weight, Ordering::SeqCst);
+        self.jobs.fetch_add(1, Ordering::SeqCst);
+        out
+    }
+}
+
+const BUDGET_SLOTS: usize = 2;
+
+struct MeteredComplaints(Meter);
+
+impl wardens_protocol::complaint::ComplaintProver for MeteredComplaints {
+    fn prove(
+        &self,
+        params: &wardens_protocol::params::ElectionParams,
+        index: u8,
+        seed: &wardens_crypto::KemSeed,
+        ek: &[u8],
+        ct: &wardens_crypto::Ciphertext,
+        ctx: &wardens_protocol::Digest,
+        h: &wardens_protocol::Digest,
+    ) -> Result<Vec<u8>, wardens_protocol::complaint::ComplaintError> {
+        self.0.run(1, || {
+            wardens_protocol::complaint_testing::TagComplaintProver
+                .prove(params, index, seed, ek, ct, ctx, h)
+        })
+    }
+}
+
+struct MeteredTally(Meter);
+
+impl wardens_protocol::tally_proof::TallyProver for MeteredTally {
+    fn prove(
+        &self,
+        params: &wardens_protocol::params::ElectionParams,
+        index: u8,
+        counted_set_digest: &wardens_protocol::Digest,
+        entries: &[wardens_protocol::tally_proof::TallyEntry],
+        keys: &[wardens_crypto::SharedKey],
+        sums: &[wardens_crypto::Fp],
+    ) -> Result<Vec<u8>, wardens_protocol::tally_proof::TallyProofError> {
+        let weight = wardens_node::budget::TALLY_PROOF_WEIGHT.min(BUDGET_SLOTS);
+        self.0.run(weight, || {
+            WitnessTallyProver.prove(params, index, counted_set_digest, entries, keys, sums)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_elections_share_one_proving_budget() {
+    // Warden 1 proves complaints and tallies for three elections at once on a budget of two
+    // slots: across elections it never takes more, and every election finishes. Theta = 3, so
+    // each election needs warden 1's tally proof.
+    let meter = Meter::default();
+    let mut cfg = verified_cluster(3, Duration::from_secs(20));
+    cfg.proving_slots = Some(BUDGET_SLOTS);
+    cfg.complaint_provers = vec![(1, Arc::new(MeteredComplaints(meter.clone())))];
+    cfg.provers = vec![(1, Arc::new(MeteredTally(meter.clone())))];
+    let c = Cluster::start("vt-budget", cfg).await;
+    let mut elections = Vec::new();
+    for _ in 0..3 {
+        elections.push(verified_election(&c, &[1, 2, 3], 3, 3).await);
+    }
+    // Per election: two good packages and two that warden 1 cannot open, so it NACKs and
+    // proves them during voting.
+    futures_util::future::join_all(elections.iter().map(|e| async {
+        let mut ballots = build_ballots(&e.keys, &[(0, vec![1]), (1, vec![1])]).await;
+        for v in [2, 3] {
+            ballots.push(build_corrupt_ballot(&e.keys, v, vec![1], vec![1]).await);
+        }
+        c.submit(e, with_proofs(ballots)).await
+    }))
+    .await;
+    futures_util::future::join_all(elections.iter().map(|e| c.close(e))).await;
+    for e in &elections {
+        let r = c.wait_terminal(&e.id, sc(Duration::from_secs(90))).await;
+        assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+        assert_eq!(r.result.as_ref().unwrap().tally, vec![2]);
+    }
+    let (jobs, peak) = (
+        meter.jobs.load(Ordering::SeqCst),
+        meter.peak.load(Ordering::SeqCst),
+    );
+    assert_eq!(jobs, 3 * 2 + 3, "six complaints and three tally proofs");
+    assert_eq!(peak, BUDGET_SLOTS);
 }

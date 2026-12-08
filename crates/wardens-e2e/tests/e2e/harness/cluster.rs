@@ -68,6 +68,8 @@ pub struct ClusterConfig {
     pub complaints: bool,
     /// Per-warden complaint prover overrides (a slow warden).
     pub complaint_provers: Vec<(usize, Arc<dyn wardens_protocol::complaint::ComplaintProver>)>,
+    /// Every warden's proving budget (`None`: the machine's default).
+    pub proving_slots: Option<usize>,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -107,6 +109,7 @@ impl ClusterConfig {
             skip_admission: false,
             complaints: false,
             complaint_provers: Vec::new(),
+            proving_slots: None,
         }
     }
 }
@@ -274,6 +277,9 @@ impl Cluster {
             }
             if let Some((_, p)) = cfg.complaint_provers.iter().find(|(w, _)| *w == i) {
                 config.complaint_prover = Some(p.clone());
+            }
+            if let Some(n) = cfg.proving_slots {
+                config.proving_slots = n;
             }
             let hooks = cfg.node_hooks.get(i - 1).cloned().unwrap_or_default();
             config.hooks = with_capture(hooks, i, &seeds);
