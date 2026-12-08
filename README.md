@@ -338,9 +338,9 @@ caller's positions. Otherwise it returns `DuplicatePackage`.
 its digest in its database, so proofs survive a restart. Its complaint and tally proofs, of every
 election it serves, share one proving budget of `proving_slots` slots (default: one per core
 while each gets 0.6 GiB of `MemAvailable`, at most 4 where that cannot be read; see "Sizing"
-under [Limits](#limits)). A complaint proof takes one slot and a tally proof 20, or all of them
-on a smaller machine, granted in arrival order, so no election starves another.
-A committed package that does not
+under [Limits](#limits)). A complaint proof takes one slot and a tally proof 20, at most all but
+one, granted in arrival order: complaint proofs of other elections keep one slot while a tally
+proof runs. A committed package that does not
 open (only possible for a warden that missed its admission and caught up later) is proved the
 same way. The prover gets the params, the warden index, the warden's `KemSeed`, its signed
 encapsulation key `ek` from the key set, and the package's `ct_i`, `ctx` and `h_i`, and proves in
@@ -1039,8 +1039,8 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   8 MiB travels in chunks (below). Catch-up fetches one batch per request; only the log itself is
   fetched whole (above).
 - A tally proof can take minutes. The warden runs the prover on a blocking thread within its
-  proving budget, so its session and its other elections keep going; the hub drops no warden for
-  being slow, and the only bound on a sum is `tally_deadline`.
+  proving budget, so its session keeps going and complaint proofs of other elections keep one
+  slot; the hub drops no warden for being slow, and the only bound on a sum is `tally_deadline`.
 - Large messages travel in chunks of 8 MiB (`CHUNK_BYTES`) under one frame id, one open transfer
   per session, and the receiver checks a digest of the whole message on reassembly. One chunked
   message is at most 768 MiB (`MAX_TRANSFER_BYTES`), and a warden's at most 513 MiB (a proven

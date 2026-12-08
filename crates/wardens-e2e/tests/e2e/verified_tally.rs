@@ -1357,7 +1357,7 @@ impl wardens_protocol::tally_proof::TallyProver for MeteredTally {
         keys: &[wardens_crypto::SharedKey],
         sums: &[wardens_crypto::Fp],
     ) -> Result<Vec<u8>, wardens_protocol::tally_proof::TallyProofError> {
-        let weight = wardens_node::budget::TALLY_PROOF_WEIGHT.min(BUDGET_SLOTS);
+        let weight = wardens_node::budget::ProvingBudget::new(BUDGET_SLOTS).tally_weight();
         self.0.run(weight, || {
             WitnessTallyProver.prove(params, index, counted_set_digest, entries, keys, sums)
         })

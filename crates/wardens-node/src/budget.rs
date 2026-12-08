@@ -5,8 +5,8 @@ use std::sync::{Condvar, Mutex};
 
 use crate::locked;
 
-/// Slots a tally proof takes: about 12 GB and every core, where a complaint proof needs one core
-/// and 0.6 GiB. Capped at the budget, so on a smaller machine a tally proof runs alone.
+/// Slots a tally proof asks for: about 12 GB and every core, where a complaint proof needs one
+/// core and 0.6 GiB. It takes at most all slots but one, so complaint proofs keep moving.
 pub const TALLY_PROOF_WEIGHT: usize = 20;
 
 pub struct ProvingBudget {
@@ -46,13 +46,27 @@ impl ProvingBudget {
         self.slots
     }
 
+    /// Slots a tally proof takes: [`TALLY_PROOF_WEIGHT`], at most all but one, at least one.
+    pub fn tally_weight(&self) -> usize {
+        TALLY_PROOF_WEIGHT.min(self.slots.saturating_sub(1)).max(1)
+    }
+
     /// Blocks until `weight` slots (at most all of them) are free and every earlier caller has
     /// its slots.
     pub fn acquire(&self, weight: usize) -> Permit<'_> {
-        let weight = weight.clamp(1, self.slots);
+        self.wait_turn(self.take_ticket(), weight)
+    }
+
+    fn take_ticket(&self) -> u64 {
         let mut s = locked(&self.state);
         let ticket = s.next;
         s.next = s.next.wrapping_add(1);
+        ticket
+    }
+
+    fn wait_turn(&self, ticket: u64, weight: usize) -> Permit<'_> {
+        let weight = weight.clamp(1, self.slots);
+        let mut s = locked(&self.state);
         while s.serving != ticket || s.free < weight {
             s = self.turn.wait(s).unwrap_or_else(|e| e.into_inner());
         }
@@ -120,19 +134,32 @@ mod tests {
             }
         }
         std::thread::sleep(Duration::from_millis(20));
+        // The ticket comes first: a job counted after it held an earlier one.
+        let ticket = budget.take_ticket();
         let before = done.load(Ordering::SeqCst);
-        let during = job(TALLY_PROOF_WEIGHT)();
+        let permit = budget.wait_turn(ticket, TALLY_PROOF_WEIGHT);
+        let during = done.load(Ordering::SeqCst);
+        drop(permit);
         tallied.store(true, Ordering::SeqCst);
         for t in workers {
             t.join().unwrap();
         }
         assert!(
-            during - before <= 4 * 3 + 3,
+            during - before <= 4 * 3,
             "only the jobs queued before it overtake the tally: {}",
             during - before
         );
-        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        assert!(peak.load(Ordering::SeqCst) <= 3);
         assert_eq!(locked(&budget.state).free, 3);
+    }
+
+    #[test]
+    fn a_tally_proof_leaves_a_slot_for_complaints() {
+        let weight = |slots| ProvingBudget::new(slots).tally_weight();
+        assert_eq!(
+            [weight(1), weight(2), weight(3), weight(21), weight(32)],
+            [1, 1, 2, 20, 20]
+        );
     }
 
     #[test]
