@@ -67,7 +67,9 @@ pub struct HubTimeouts {
     /// Verified close: progress keeps a warden waited for only if `remaining` went down within
     /// this.
     pub progress_stall: Duration,
-    /// The latest tally deadline an organizer extension may set, from the close.
+    /// The latest tally deadline an organizer extension may set, from the close or `end`,
+    /// whichever is first. Keep it at most the wardens' `max_tally_deadline`, after which they
+    /// destroy their seeds without being told.
     pub max_tally_deadline: Duration,
 }
 

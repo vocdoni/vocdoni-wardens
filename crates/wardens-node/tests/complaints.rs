@@ -193,11 +193,7 @@ async fn the_close_reports_progress_until_the_ready_can_be_signed() {
         s.manifest = Some(m.clone());
         s.info.as_mut().unwrap().state = wardens_protocol::state::ElectionState::Closing;
     });
-    match h
-        .node
-        .handle_push(HubToWarden::TallyStart { manifest: m })
-        .await
-    {
+    match h.node.handle_push(h.close_push(m)).await {
         Some(WardenToHub::Progress(p)) => {
             assert_eq!((p.index, p.remaining), (1, 1));
             assert_eq!(p.manifest_head, h.head);

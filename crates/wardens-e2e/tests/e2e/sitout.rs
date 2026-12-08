@@ -170,9 +170,18 @@ async fn ac_e14_too_many_sit_outs_fail_without_tally() {
         ex.late_reports
     );
 
-    // Restarted, wardens 2 and 3 see the terminal state and destroy their seeds.
+    // Restarted, wardens 2 and 3 see the terminal state but accepted no close: they keep their
+    // seeds until end + max_tally_deadline, then destroy them.
     c.restart_warden(2).await;
     c.restart_warden(3).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for i in [2, 3] {
+        assert!(
+            c.seed_path(i, &e.id).exists(),
+            "warden {i} accepted no close"
+        );
+        c.past_retention(i, &e.id);
+    }
     for i in 1..=3 {
         let seed = c.seed_path(i, &e.id);
         wait_until("seed destroyed", Duration::from_secs(60), || {

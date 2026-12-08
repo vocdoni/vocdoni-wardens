@@ -391,13 +391,17 @@ async fn close_election(
     let Some(stored) = app.db.read(move |c| store::load_election(c, &eid)).await? else {
         return Err(err(ErrorCode::NotFound, "election not found"));
     };
-    let params = stored.params;
-    blocking(move || params.verify_close_sig(&req.organizer_sig))
+    let (params, sig) = (stored.params, req.organizer_sig.clone());
+    blocking(move || params.verify_close_sig(&sig))
         .await?
         .map_err(|e| err(ErrorCode::BadSignature, e.to_string()))?;
     if let Some(h) = app.worker(&eid) {
         let (tx, rx) = oneshot::channel();
-        if h.cmds.send(ElectionCmd::Close { reply: tx }).await.is_ok()
+        let close = ElectionCmd::Close {
+            sig: req.organizer_sig,
+            reply: tx,
+        };
+        if h.cmds.send(close).await.is_ok()
             && let Ok(r) = rx.await
         {
             return match r {
@@ -453,6 +457,7 @@ async fn get_election(State(app): State<AppState>, Path(id): Path<String>) -> Ap
                 key_set,
                 batch_count,
                 log_head,
+                close_sig: store::close_request(c, &eid)?.map(|(_, sig)| sig),
             }))
         })
         .await?

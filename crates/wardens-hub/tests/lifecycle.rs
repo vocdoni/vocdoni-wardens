@@ -216,10 +216,18 @@ async fn scheduler_closes_at_end_and_rejects_later_batches() {
             })
             .await
             .expect("no TallyStart at end");
-        let HubToWarden::TallyStart { manifest } = m else {
+        let HubToWarden::TallyStart {
+            manifest,
+            close_sig,
+        } = m
+        else {
             unreachable!()
         };
         assert_eq!(manifest.batch_count, 1);
+        assert_eq!(
+            close_sig, None,
+            "a close at end carries no organizer signature"
+        );
     }
     assert!(now_s() >= org.params.end);
     let (s, e) = c.http.post_err(&routes::batches(&org.eid()), &late).await;
@@ -401,9 +409,14 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
         assert_eq!(encode(es).unwrap(), sets[0]);
     }
     let m: ManifestResponse = c.http.get_ok(&routes::manifest(&org.eid())).await;
+    let close_sig = c.http.info(&org.eid()).await.close_sig;
+    org.params
+        .verify_close_sig(close_sig.as_deref().unwrap())
+        .unwrap();
     assert_eq!(
         encode(&HubToWarden::TallyStart {
-            manifest: m.manifest
+            manifest: m.manifest,
+            close_sig,
         })
         .unwrap(),
         first

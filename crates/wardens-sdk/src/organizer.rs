@@ -200,8 +200,8 @@ impl Organizer {
     }
 
     /// Moves the tally deadline to `tally_deadline` (unix seconds): later than the current one,
-    /// sent before it passes, within the hub's `max_tally_deadline` of the close. Returns the
-    /// deadline the hub set.
+    /// sent before it passes, within the hub's `max_tally_deadline` of the close or `end`,
+    /// whichever is first. Returns the deadline the hub set.
     pub async fn extend_tally_deadline(
         &self,
         id: &ElectionId,

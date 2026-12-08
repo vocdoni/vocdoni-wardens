@@ -20,7 +20,7 @@ use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (README
@@ -363,6 +363,9 @@ pub enum HubToWarden {
     },
     TallyStart {
         manifest: FinalManifest,
+        /// The organizer's signed close request, when the organizer closed; a warden accepts
+        /// a close without it only from `params.end` on.
+        close_sig: Option<Vec<u8>>,
     },
     ExclusionSet {
         set: ExclusionSet,
@@ -466,6 +469,8 @@ pub struct ElectionInfo {
     pub key_set: Option<ElectionKeySet>,
     pub batch_count: u32,
     pub log_head: Option<Digest>,
+    /// As in `TallyStart`, for a warden that missed it.
+    pub close_sig: Option<Vec<u8>>,
 }
 
 /// `GET /v1/elections/{id}/census`.

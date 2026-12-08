@@ -76,7 +76,7 @@ pub fn node_timeouts() -> NodeTimeouts {
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(500),
         reconcile_interval: Duration::from_secs(1),
-        unreachable_destroy_after: Duration::from_secs(24 * 3600),
+        max_tally_deadline: Duration::from_secs(24 * 3600),
         http_timeout: super::util::sc(Duration::from_secs(20)),
         progress_interval: Duration::from_millis(500),
         complaint_retry: Duration::from_millis(200),
@@ -493,6 +493,20 @@ impl Cluster {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .expect("open warden db")
+    }
+
+    /// Moves warden `i`'s election past `end + max_tally_deadline`, after which a terminal state
+    /// destroys its seed without a close the warden accepted.
+    pub fn past_retention(&self, i: usize, id: &ElectionId) {
+        let db = rusqlite::Connection::open(self.warden_data_dir(i).join(wardens_node::DB_FILE))
+            .expect("open warden db");
+        db.busy_timeout(Duration::from_secs(10))
+            .expect("busy timeout");
+        db.execute(
+            "UPDATE elections SET end_time = 0 WHERE election_id = ?1",
+            [id.as_slice()],
+        )
+        .expect("move end_time");
     }
 
     /// `ρ_i` as captured by the `on_seed_written` hook.

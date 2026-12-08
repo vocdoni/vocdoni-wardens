@@ -44,8 +44,10 @@ CREATE TABLE IF NOT EXISTS elections (
     key_set_digest BLOB,                          -- set on Ready
     genesis        BLOB,                          -- log_head_genesis, set on Ready
     tally_deadline_at  INTEGER,                   -- unix ms; NULL: closing_at + config
-    -- An organizer close accepted while packages were held: the close waits, across restarts.
-    close_requested_at INTEGER
+    -- An accepted organizer close: it may wait for held packages, across restarts, and its
+    -- signature goes with every TallyStart, so wardens accept the close before `end`.
+    close_requested_at INTEGER,
+    close_sig          BLOB
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS census (
@@ -318,7 +320,7 @@ pub enum HubStoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`.
-pub const HUB_SCHEMA_VERSION: i64 = 7;
+pub const HUB_SCHEMA_VERSION: i64 = 8;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
 /// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
@@ -979,25 +981,32 @@ pub fn reverse_strike(
 }
 
 /// Records an organizer close accepted while the close waits (kept across restarts).
-pub fn request_close(conn: &Connection, eid: &ElectionId, now: i64) -> Result<(), HubStoreError> {
+pub fn request_close(
+    conn: &Connection,
+    eid: &ElectionId,
+    now: i64,
+    sig: &[u8],
+) -> Result<(), HubStoreError> {
     conn.execute(
-        "UPDATE elections SET close_requested_at = coalesce(close_requested_at, ?2)
+        "UPDATE elections SET close_requested_at = coalesce(close_requested_at, ?2),
+             close_sig = coalesce(close_sig, ?3)
          WHERE election_id = ?1",
-        params![eid.as_slice(), now],
+        params![eid.as_slice(), now, sig],
     )?;
     Ok(())
 }
 
-/// When an organizer close was accepted for the election (unix ms), if one was.
-pub fn close_requested_at(
+/// The accepted organizer close of the election, if any: when (unix ms) and its signature.
+pub fn close_request(
     conn: &Connection,
     eid: &ElectionId,
-) -> Result<Option<i64>, HubStoreError> {
-    Ok(conn.query_row(
-        "SELECT close_requested_at FROM elections WHERE election_id = ?1",
+) -> Result<Option<(i64, Vec<u8>)>, HubStoreError> {
+    let (at, sig): (Option<i64>, Option<Vec<u8>>) = conn.query_row(
+        "SELECT close_requested_at, close_sig FROM elections WHERE election_id = ?1",
         params![eid.as_slice()],
-        |r| r.get(0),
-    )?)
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(at.zip(sig))
 }
 
 /// A Ready or complaint of warden `index` failed its check: it is refused from now on.

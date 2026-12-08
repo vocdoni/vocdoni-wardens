@@ -449,7 +449,7 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::Finished { election_id }
         | HubToWarden::ElectionFailed { election_id, .. }
         | HubToWarden::QuarantineResolved { election_id, .. } => Some(*election_id),
-        HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
+        HubToWarden::TallyStart { manifest, .. } => Some(manifest.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
         HubToWarden::FreezeCertificate { certificate } => Some(certificate.freeze.election_id),
@@ -675,9 +675,13 @@ impl<A: HubApi> Node<A> {
                 .on_batch_committed(election_id, batch_no, d_b, log_head)
                 .await
                 .map(|o| (o, None)),
-            HubToWarden::TallyStart { manifest } => {
-                self.on_tally_start(&manifest).await.map(|o| (o, None))
-            }
+            HubToWarden::TallyStart {
+                manifest,
+                close_sig,
+            } => self
+                .on_tally_start(&manifest, close_sig.as_deref())
+                .await
+                .map(|o| (o, None)),
             HubToWarden::ExclusionSet { set } => {
                 self.on_exclusion_set(&set).await.map(|o| (o, None))
             }

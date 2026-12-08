@@ -900,10 +900,18 @@ async fn close_before_start_is_invalid_state_and_idempotent_after() {
             })
             .await
             .unwrap();
-        let HubToWarden::TallyStart { manifest } = m else {
+        let HubToWarden::TallyStart {
+            manifest,
+            close_sig,
+        } = m
+        else {
             unreachable!()
         };
         assert_eq!(manifest.batch_count, 1);
+        // The organizer's close request goes to the wardens, which check it themselves.
+        org.params
+            .verify_close_sig(close_sig.as_deref().unwrap())
+            .unwrap();
     }
     // Idempotent in Closing or later: returns the current state.
     let r: CloseResponse = c.http.post_ok(&close, &org.close()).await;
