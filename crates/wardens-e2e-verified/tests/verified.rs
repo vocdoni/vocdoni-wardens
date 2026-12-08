@@ -21,7 +21,7 @@ use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tally_poc::wardens::{WardensTallyProver, WardensTallyVerifier};
-use wardens_crypto::{Ciphertext, Digest, Fp, KemSeed, SharedKey, ballot_ctx};
+use wardens_crypto::{Ciphertext, Digest, Fp, KemSeed, SharedKey, UserSigningKey, ballot_ctx};
 use wardens_protocol::complaint::{ComplaintError, ComplaintProver, ComplaintVerifier};
 use wardens_protocol::package::{BallotEnvelope, PackageLayout, parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
@@ -57,7 +57,6 @@ fn mode() -> BallotMode {
 
 fn verified(timeouts: Option<wardens_hub::HubTimeouts>) -> Setup {
     Setup {
-        verified: true,
         timeouts,
         ..Setup::default()
     }
@@ -104,9 +103,38 @@ fn auditor(e: &Election) -> StarkValidator {
     v
 }
 
-/// ν = 5, θ = 3, 12 weighted voters in verified mode: three batches (the third holds two
-/// revotes), unanimous freeze, five proven partial sums, the SDK's verified tally, every voter's
-/// receipt, each check auditing every ballot proof with the SDK.
+/// The forged envelopes of `verified_tally_and_voter_receipts`, each with the error it must get.
+fn forgeries(
+    e: &Election,
+    honest: &[BallotEnvelope],
+    rng: &mut StdRng,
+) -> Vec<(&'static str, BallotEnvelope, AdmissionError)> {
+    let votes = [1, 1, 1, 1, 0, 0, 0, 0];
+    let mut other = honest[1].clone();
+    other.validity_proof = honest[0].validity_proof.clone();
+    let mut bare = honest[2].clone();
+    bare.validity_proof = None;
+    // Voter 5's census weight is 1.
+    let v = &e.voters[5];
+    let heavy = build_ballot(&e.circuit, &e.keys, &v.sk, &votes, 3, rng).expect("weight 3");
+    let late = UserSigningKey::generate(rng);
+    let outsider =
+        build_ballot(&e.circuit, &e.keys, &late, &votes, 1, rng).expect("outsider ballot");
+    let mut unsigned = honest[3].clone();
+    unsigned.voter_sig[17] ^= 1;
+    use AdmissionError::{BadVoterSignature, InvalidProof, NotInCensus};
+    vec![
+        ("another voter's proof", other, InvalidProof),
+        ("no proof", bare, InvalidProof),
+        ("proof for another weight", heavy, InvalidProof),
+        ("not in census", outsider, NotInCensus),
+        ("bad voter signature", unsigned, BadVoterSignature),
+    ]
+}
+
+/// ν = 5, θ = 3, 12 weighted voters in verified mode: five forged envelopes refused at admission,
+/// three batches (the third holds two revotes), unanimous freeze, the proven partial sums, the
+/// SDK's verified tally, every voter's receipt, each check auditing every ballot proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_tally_and_voter_receipts() {
     let t0 = Instant::now();
@@ -130,12 +158,11 @@ async fn verified_tally_and_voter_receipts() {
         .collect();
     eprintln!("{} ballot proofs in {:?}", envelopes.len(), t.elapsed());
 
-    let mut bare = envelopes[0].clone();
-    bare.validity_proof = None;
-    assert_eq!(
-        c.reject(&e, vec![bare]).await,
-        vec![(0, AdmissionError::InvalidProof)]
-    );
+    let forged = tokio::task::block_in_place(|| forgeries(&e, &envelopes, &mut rng));
+    // Each alone in its batch, so the hub judges only it.
+    for (what, env, want) in forged {
+        assert_eq!(c.reject(&e, vec![env]).await, vec![(0, want)], "{what}");
+    }
 
     let t = Instant::now();
     let n = WEIGHTS.len();

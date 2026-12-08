@@ -1,7 +1,6 @@
-//! Shared e2e harness: a real hub with a `StarkValidator` and ν warden nodes in this process,
-//! and the election setup in order (eid, weighted census, policy).
-// Each test binary uses its own subset of the harness.
-#![allow(dead_code)]
+//! Shared e2e harness: a real hub and ν warden nodes in this process, all with the ballot,
+//! tally and complaint proofs, and the verified election setup in order (eid, weighted census,
+//! policy).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -38,7 +37,7 @@ use wardens_protocol::wire::{
     ResultResponse, SubmitBatch,
 };
 use wardens_protocol::{ElectionId, VoterId, WardenId};
-use wardens_sdk::{HubClient, RetryPolicy, SdkError, Sequencer, VerifiedOutcome, verify_election};
+use wardens_sdk::{HubClient, RetryPolicy, SdkError, Sequencer};
 
 const POLL: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -90,12 +89,9 @@ where
     }
 }
 
-/// What a cluster changes from the plain one of `full.rs` (`Setup::default()`).
+/// What a cluster changes from the honest one (`Setup::default()`).
 #[derive(Default)]
 pub struct Setup {
-    /// Verified mode: elections carry `FLAG_VERIFIED`, the hub checks tally proofs with the real
-    /// verifier, and every warden has its own `StarkValidator` and the real tally prover.
-    pub verified: bool,
     /// Tally provers that replace the real one, by committee index.
     pub provers: Vec<(u8, Arc<dyn TallyProver>)>,
     /// Complaint provers that replace the real one, by committee index.
@@ -123,7 +119,6 @@ pub struct Cluster {
     pub validator: Arc<StarkValidator>,
     /// One per warden; each registers the election policy itself.
     warden_validators: Vec<Arc<StarkValidator>>,
-    verified: bool,
     pub hub_db: PathBuf,
     pub trusted: TrustedWardens,
     pub client: HubClient,
@@ -160,13 +155,9 @@ impl Election {
 }
 
 impl Cluster {
-    /// Starts the hub (with a `StarkValidator`) and `nu` warden nodes under a fresh
-    /// `CARGO_TARGET_TMPDIR/<name>` and waits until every warden is connected.
-    pub async fn start(name: &str, nu: u8) -> Cluster {
-        Self::start_with(name, nu, Setup::default()).await
-    }
-
-    /// [`Cluster::start`] with the changes of `setup`.
+    /// Starts the hub and `nu` warden nodes, each with its own `StarkValidator` and the real
+    /// tally and complaint proofs, under a fresh `CARGO_TARGET_TMPDIR/<name>`, with the changes
+    /// of `setup`, and waits until every warden is connected.
     pub async fn start_with(name: &str, nu: u8, setup: Setup) -> Cluster {
         let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         // A hub db left by an earlier run would resume elections nobody registered.
@@ -195,10 +186,8 @@ impl Cluster {
         let mut cfg = HubConfig::with_defaults(listen, work.join("hub"), registry);
         cfg.timeouts = setup.timeouts.unwrap_or_else(timeouts);
         cfg.validator = Some(validator.clone());
-        if setup.verified {
-            cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
-            cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
-        }
+        cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
+        cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
         cfg.alter_offered_e = setup.alter_offered_e;
         cfg.replay_logged = setup.replay_logged;
         let hub_db = cfg.db_path();
@@ -213,26 +202,24 @@ impl Cluster {
             let pos = committee.iter().position(|w| *w == warden_id(pk));
             let index = u8::try_from(pos.expect("in committee") + 1).expect("index");
             let mut cfg = WardenConfig::with_defaults(url.clone(), dir, trusted.clone());
-            if setup.verified {
-                let v = Arc::new(StarkValidator::new());
-                cfg.validator = Some(v.clone());
-                warden_validators.push(v);
-                let prover = setup.provers.iter().find(|(i, _)| *i == index);
-                cfg.tally_prover = Some(match prover {
-                    Some((_, p)) => p.clone(),
-                    None => Arc::new(WardensTallyProver),
-                });
-                let prover = setup.complaint_provers.iter().find(|(i, _)| *i == index);
-                cfg.complaint_prover = Some(match prover {
-                    Some((_, p)) => p.clone(),
-                    None => Arc::new(WardensComplaintProver),
-                });
-                cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
-                // One proof at a time per warden bounds memory on CI runners; a short progress
-                // period keeps a warden still proving at the close inside `report_timeout`.
-                cfg.proving_slots = 1;
-                cfg.timeouts.progress_interval = Duration::from_secs(1);
-            }
+            let v = Arc::new(StarkValidator::new());
+            cfg.validator = Some(v.clone());
+            warden_validators.push(v);
+            let prover = setup.provers.iter().find(|(i, _)| *i == index);
+            cfg.tally_prover = Some(match prover {
+                Some((_, p)) => p.clone(),
+                None => Arc::new(WardensTallyProver),
+            });
+            let prover = setup.complaint_provers.iter().find(|(i, _)| *i == index);
+            cfg.complaint_prover = Some(match prover {
+                Some((_, p)) => p.clone(),
+                None => Arc::new(WardensComplaintProver),
+            });
+            cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
+            // One proof at a time per warden bounds memory on CI runners; a short progress
+            // period keeps a warden still proving at the close inside `report_timeout`.
+            cfg.proving_slots = 1;
+            cfg.timeouts.progress_interval = Duration::from_secs(1);
             cfg.hooks = NodeHooks {
                 tamper_partial: setup.tamper_partial.contains(&index),
                 list_openable: setup.list_openable.contains(&index),
@@ -249,7 +236,6 @@ impl Cluster {
             configs,
             validator,
             warden_validators,
-            verified: setup.verified,
             hub_db,
             trusted,
             client,
@@ -349,7 +335,7 @@ impl Cluster {
             max_value,
             start,
             end: start + 600,
-            flags: if self.verified { FLAG_VERIFIED } else { 0 },
+            flags: FLAG_VERIFIED,
             organizer_pk,
             census_root: census_root(&census).expect("census root"),
             census_size,
@@ -449,13 +435,6 @@ impl Cluster {
             r.state.is_terminal().then_some(r)
         })
         .await
-    }
-
-    /// The SDK's independent verification of the whole election against the trusted set.
-    pub async fn verify(&self, e: &Election) -> VerifiedOutcome {
-        verify_election(&self.client, &e.id(), &self.trusted)
-            .await
-            .expect("verify election")
     }
 }
 

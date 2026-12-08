@@ -1,6 +1,6 @@
 [package]
 name = "e2e"
-description = "End-to-end tests: weighted census, ballot proofs, hub and warden admission, warden tally and the verified tally"
+description = "End-to-end tests of verified elections: weighted census, ballot proofs, hub and warden admission, proven complaints and the proven tally"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -109,11 +109,11 @@ when weighted and `v_j` otherwise. Every lane tally stays below `2^63 < p`, so t
 never wraps. The wardens' `num_fields` is `L` and their `max_value` is the largest per-ballot lane
 value. The validator checks both against the policy.
 
-Worked example (the e2e election): 8 fields, values 0 to 3, weighted, `max_weight = 10`, 24 voters.
-`S_max = 3 · 10 = 30`, `T_max = 24 · 30 = 720`, so `B = 10`, `k = 6`, `L = 2`. A voter of weight 7
+Worked example (the e2e election): 8 fields, values 0 to 3, weighted, `max_weight = 10`, 12 voters.
+`S_max = 3 · 10 = 30`, `T_max = 12 · 30 = 360`, so `B = 9`, `k = 7`, `L = 2`. A voter of weight 7
 voting `[1, 2, 0, 3, 1, 0, 2, 3]` has `t = [7, 14, 0, 21, 7, 0, 14, 21]`, so
-`lane_0 = 7 + 14·2^10 + 0·2^20 + 21·2^30 + 7·2^40 + 0·2^50` and `lane_1 = 14 + 21·2^10`. The decoder
-splits each lane tally back into 10-bit slots.
+`lane_0 = 7 + 14·2^9 + 0·2^18 + 21·2^27 + 7·2^36 + 0·2^45 + 14·2^54` and `lane_1 = 21`. The
+decoder splits each lane tally back into 9-bit slots.
 
 ### Ballot rules
 
@@ -156,14 +156,9 @@ not in the census. With the production binaries, registering means installing th
 
 ### Trust model: who verifies proofs
 
-The hub runs `circuit::validator::StarkValidator` as its `BallotValidator`, with the census weight
-of the package's voter. It admits a package only with a valid proof for that weight. Every warden
-checks every package's eligibility (key, census entry, signature) in both modes, so a hub cannot
-add a ballot for a census voter or change a signed package. In a plain election the wardens do
-not verify proofs and trust the hub for ballot validity: a malicious hub could skip the proof
-check and admit a voter's signed ballot with shifted shares, which would move the tally. A
-verified election removes that trust: every warden checks every proof too, and the tally is
-proven (see [Verified tally (PoC)](#verified-tally-poc)). The voter SDK
+Every election here is verified: the hub and every warden run `circuit::validator::StarkValidator`
+with the census weight of the package's voter, and admit or ack a package only with a valid proof
+for that weight (see [Verified tally (PoC)](#verified-tally-poc)). The voter SDK
 (`circuit::voter::build_ballot`) verifies its own proof before it returns the envelope, because
 one bad envelope makes the hub reject its whole batch.
 
@@ -257,7 +252,9 @@ A verifier pays the verify column once per chunk and warden.
 
 The test is `crates/e2e/tests/verified.rs`: ν = 5, θ = 3, 12 weighted voters in three batches
 with two revotes, every warden with its own `StarkValidator` and the real tally and complaint
-provers. It checks a freeze with all five Ready messages and four acks, five proven sums,
+provers. Five forged envelopes are refused at admission first: another voter's proof, no proof,
+a valid proof for a weight other than the census weight, a voter outside the census and a bad
+voter signature. It then checks a freeze with all five Ready messages and four acks, five proven sums,
 `verify_verified_election`, `Counted` for every voter's last
 receipt, `NotCounted(Superseded)` for the two overwritten ones and `NotFound` for a random digest,
 each with the SDK's ballot audit, which a mirror's altered ballot proof fails. Three more runs show
@@ -381,7 +378,7 @@ Five runs in `crates/e2e/tests/verified.rs` use the real ballot, complaint and t
 | `crates/tally-poc` | The warden tally proof: one chunk proves that warden `i`'s shares of `n` counted ballots move a committed subtotal forward, chained into one proof per warden; `tally_poc::wardens` implements the wardens `TallyProver` and `TallyVerifier` with it. `README.md` has the statement and the numbers. |
 | `crates/complaint` | Proven complaints: a zero-knowledge proof that warden `i`'s ML-KEM-768 decapsulation of a package's ciphertext does not reproduce its `h_i`, revealing nothing else, with the native ML-KEM reference and its ml-kem 0.3.4 differentials. `complaint::wardens` implements the wardens `ComplaintProver` and `ComplaintVerifier` with it. `README.md` has the relation, the constraints and the numbers. |
 | `crates/node` | The production binaries `wardens-hub-verified` and `warden-verified`: the stock wardens daemons with the `StarkValidator`, the tally proof and the complaint proof always injected, and election policies loaded from a directory ([Running a verified deployment](#running-a-verified-deployment)). |
-| `crates/e2e` | The end-to-end tests: a weighted census, a real hub and five warden nodes in one process, the tally (`full.rs`) and the verified tally with proven complaints and voter receipts (`verified.rs`). |
+| `crates/e2e` | The end-to-end tests (`verified.rs`): a weighted census, a real hub and five warden nodes in one process, forged envelopes, the verified tally with proven complaints and voter receipts. |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 
 The vocdoni-wardens crates come in as git dependencies of
@@ -514,12 +511,6 @@ The steps are the Keccak table: it holds `ν` permutations of 24 rows, so it is 
 ν = 5, 256 rows from ν = 6 to 10 and 512 rows from ν = 11 to 16. Within each band the cost is
 flat, and ν = 16 costs the same as ν = 11.
 
-The end-to-end test (`crates/e2e/tests/full.rs`) uses 5 wardens, threshold 3, 8 fields and 24
-voters of weight 1 (a plain election): a real hub and five warden nodes in one process, two
-revotes, and five forged envelopes (another voter's proof, no proof, a proof for another weight,
-a voter outside the census, a bad voter signature), all rejected at admission. Its 26 ballot
-proofs take 0.55 s on 32 cores, and the whole run 3.0 s.
-
 ## Running it
 
 You need Rust 1.99.1 (from `rust-toolchain.toml`, with the `wasm32-unknown-unknown` target),
@@ -627,9 +618,6 @@ P16, 6 GB at P8) and for `proving_slots` × 0.6 GB of complaint proofs, and set
   later cannot vote.
 - Public weights. The census lists every voter's weight and each proof carries its voter's, so
   weights are not private.
-- Every-warden verification. Every warden checks every package's eligibility, but only verified
-  elections have the wardens check proofs (see [Verified tally (PoC)](#verified-tally-poc)); in
-  a plain election only the hub does.
 - Browser page. The WASM prover runs and is timed in Node (V8). There is no browser page or
   web worker wrapper yet, and the package itself is still built natively; building it in WASM is
   a follow-up.
