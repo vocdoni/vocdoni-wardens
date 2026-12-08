@@ -2453,26 +2453,30 @@ impl Worker {
         if partials.len() < usize::from(self.params.theta) {
             return Ok(());
         }
-        let reached = match self.theta_reached_at {
-            Some(t) => t,
-            None => {
-                // Recovered after a restart: the theta-th partial is in, the stamp is not.
-                match self
-                    .app
-                    .db
-                    .write(move |c| store::set_theta_reached(c, &eid, now))
-                    .await
-                {
-                    Ok(t) => {
-                        self.theta_reached_at = t;
-                        t.unwrap_or(now)
+        // Each partial of a verified election is proven over the certified counted set, so an
+        // extra one to cross-check adds nothing: it finishes on the theta-th.
+        if !self.params.verified() {
+            let reached = match self.theta_reached_at {
+                Some(t) => t,
+                None => {
+                    // Recovered after a restart: the theta-th partial is in, the stamp is not.
+                    match self
+                        .app
+                        .db
+                        .write(move |c| store::set_theta_reached(c, &eid, now))
+                        .await
+                    {
+                        Ok(t) => {
+                            self.theta_reached_at = t;
+                            t.unwrap_or(now)
+                        }
+                        Err(e) => return self.db_failed("theta stamp", &e),
                     }
-                    Err(e) => return self.db_failed("theta stamp", &e),
                 }
+            };
+            if now < reached.saturating_add(ms(self.app.config.timeouts.partial_grace)) {
+                return Ok(());
             }
-        };
-        if now < reached.saturating_add(ms(self.app.config.timeouts.partial_grace)) {
-            return Ok(());
         }
         match crate::tally::compute_result(&self.params, &partials) {
             Ok(result) => {

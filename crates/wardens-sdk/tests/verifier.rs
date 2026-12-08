@@ -129,7 +129,7 @@ fn rejects_result_mismatch() {
     d.result.result.as_mut().unwrap().tally[0] += 1;
     assert_eq!(verify(&d), Err(VerifyError::ResultMismatch));
     let mut d = data();
-    d.result.result.as_mut().unwrap().consistency = Consistency::Unchecked;
+    d.result.result.as_mut().unwrap().consistency = Consistency::NoCrossCheck;
     assert_eq!(verify(&d), Err(VerifyError::ResultMismatch));
     let mut d = data();
     d.result.result = None;

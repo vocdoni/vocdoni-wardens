@@ -93,7 +93,7 @@ async fn ac_e14_sit_out_abstains_result_correct() {
     // Every ballot counts, including the one warden 3 could not open.
     let expected = expected_tally(2, &votes, &[]);
     assert_eq!(result.tally, expected);
-    assert_eq!(result.consistency, Consistency::Unchecked);
+    assert_eq!(result.consistency, Consistency::NoCrossCheck);
     let out = c.assert_verified(&e, &expected).await;
     assert_eq!(out.excluded, 0);
     // Warden 3 published exactly one output: the abstain.

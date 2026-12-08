@@ -569,7 +569,7 @@ async fn tally_consistent_unchecked_and_inconsistent() {
     let res = r.result.unwrap();
     assert_eq!(
         (res.tally, res.consistency),
-        (vec![6, 4], Consistency::Unchecked)
+        (vec![6, 4], Consistency::NoCrossCheck)
     );
 
     // No tally is published; every partial stays attached.

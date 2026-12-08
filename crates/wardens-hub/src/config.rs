@@ -43,7 +43,8 @@ pub struct HubTimeouts {
     pub ready_deadline: Duration,
     /// `Closing`/`Tallying` -> `Failed{TallyTimeout}`, measured from entering `Closing`.
     pub tally_deadline: Duration,
-    /// Wait after the theta-th valid partial before computing the result.
+    /// Unverified elections: wait after the theta-th valid partial before computing the result,
+    /// so later partials cross-check it. A verified election finishes on the theta-th.
     pub partial_grace: Duration,
     /// Scheduler period.
     pub tick: Duration,

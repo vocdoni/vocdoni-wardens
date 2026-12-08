@@ -70,11 +70,10 @@ async fn logged(c: &Cluster, e: &Election) -> Vec<(LoggedPackage, Vec<u8>)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_tally_and_voter_receipts() {
-    // All three proven sums must land before the result, which is then `Consistent`. The hub
-    // waits a grace period after theta sums and nothing observable orders the third, so this
-    // test keeps a long grace.
+    // The hub finishes on the theta-th proven sum: a grace far beyond the wait below is never
+    // waited out.
     let mut cfg = verified_cluster(3, Duration::from_secs(20));
-    cfg.hub.partial_grace = sc(Duration::from_secs(5));
+    cfg.hub.partial_grace = Duration::from_secs(3600);
     let c = Cluster::start("vt-happy", cfg).await;
     let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
     // Batch 0: voters 0-4 vote 1; voter 5's package fails at wardens 1 and 2, which NACK it
@@ -127,9 +126,13 @@ async fn verified_tally_and_voter_receipts() {
         expected,
         "voters 1-4 count; 0 votes 0, 5 is out"
     );
-    assert_eq!(r.partials.len(), 3);
     let out = c.assert_verified(&e, &expected).await;
-    assert_eq!(out.consistency, Consistency::Consistent);
+    let consistency = match r.partials.len() {
+        2 => Consistency::NoCrossCheck,
+        3 => Consistency::Consistent,
+        n => panic!("{n} partials"),
+    };
+    assert_eq!(out.consistency, consistency);
 
     let f = c.client().freeze(&e.id).await.unwrap();
     let cert = f.certificate.expect("freeze certificate");

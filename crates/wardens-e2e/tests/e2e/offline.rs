@@ -161,7 +161,7 @@ async fn ac_e05_nu_minus_theta_offline_during_tally() {
     idx.sort_unstable();
     assert_eq!(idx, vec![1, 3, 4]);
     let result = r.result.unwrap();
-    assert_eq!(result.consistency, Consistency::Unchecked);
+    assert_eq!(result.consistency, Consistency::NoCrossCheck);
     let expected = expected_tally(2, &votes, &[]);
     assert_eq!(result.tally, expected);
     let ex = c.client().exclusions(&e.id).await.unwrap();

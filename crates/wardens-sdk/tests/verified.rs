@@ -600,11 +600,11 @@ fn exactly_theta_proven_partials_give_an_unchecked_tally() {
     let mut d = f.data.clone();
     d.data.result.partials.pop();
     d.evidence.proofs.pop();
-    d.data.result.result.as_mut().unwrap().consistency = Consistency::Unchecked;
+    d.data.result.result.as_mut().unwrap().consistency = Consistency::NoCrossCheck;
     let out = check(&d).unwrap();
     assert_eq!(
         (out.tally, out.consistency),
-        (vec![2], Consistency::Unchecked)
+        (vec![2], Consistency::NoCrossCheck)
     );
 }
 

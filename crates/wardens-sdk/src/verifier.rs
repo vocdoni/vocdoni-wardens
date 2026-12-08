@@ -343,7 +343,7 @@ fn verify_inner(
             }
             match tally_partials(params, &res.partials) {
                 Err(TallyError::Inconsistent) => {
-                    Ok((outcome(Vec::new(), Consistency::Unchecked), view))
+                    Ok((outcome(Vec::new(), Consistency::NoCrossCheck), view))
                 }
                 Err(e) => Err(e.into()),
                 Ok(_) => Err(VerifyError::FailureNotProven),
