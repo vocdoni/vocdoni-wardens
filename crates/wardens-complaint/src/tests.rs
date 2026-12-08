@@ -403,7 +403,7 @@ fn wire_is_strict() {
     let (p, proof) = proved();
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
-    // The ballot and tally versions, and the dropped P8 complaint's.
+    // The ballot and tally versions, and the reserved complaint byte.
     for version in [circuit::wire::PROOF_VERSION, 0x54, 0x53, 0x63] {
         let mut other = proof.clone();
         other[0] = version;

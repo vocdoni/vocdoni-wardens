@@ -27,7 +27,8 @@ use crate::table::{CplTable, fill_ring};
 /// Batch PoW of the complaint profile: one bit above the fewest that keep 100 conjectured bits,
 /// as margin on the batch-combination term that binds at P16 (`complaint_keeps_100_bits`).
 pub const COMPLAINT_BATCH_POW_BITS: usize = 1;
-/// The P16 complaint (`0x63` was P8): never a ballot (`0x0x`, `0x1x`) or tally (`0x5x`) version.
+/// The complaint under P16: never a ballot (`0x0x`, `0x1x`) or tally (`0x5x`) version. `0x63` is
+/// reserved, never reused.
 pub const COMPLAINT_PROOF_VERSION: u8 = 0x64;
 // The ballot rules digest names this version.
 const _: () = assert!(COMPLAINT_PROOF_VERSION == ballot::params::PROOF_SUITE[2]);

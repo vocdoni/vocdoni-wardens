@@ -5,8 +5,8 @@ use p3_batch_stark::BatchProof;
 
 use crate::config::Config;
 
-/// The P16 profile's ballot statement. A proof of an earlier statement or of the dropped P8
-/// profile (`0x01` to `0x06`, `0x12` to `0x15`) gets `WireError::Version`, not a verify failure.
+/// The ballot statement under the P16 profile. The reserved bytes `0x01` to `0x06` and `0x12` to
+/// `0x15` are never reused; a proof with any other version gets `WireError::Version`.
 pub const PROOF_VERSION: u8 = 0x16;
 pub const MAX_PROOF_BYTES: usize = 8 << 20;
 // The ballot rules digest names this version.
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn wrong_version_is_rejected() {
         let f = fixture();
-        // Every byte an earlier ballot statement or the P8 profile used, and two never used.
+        // The reserved version bytes and two never used.
         let earlier = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x12, 0x13, 0x14, 0x15];
         for v in earlier.into_iter().chain([0, 0xff]) {
             let mut bytes = f.bytes.clone();

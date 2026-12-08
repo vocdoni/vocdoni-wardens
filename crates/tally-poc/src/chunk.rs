@@ -35,12 +35,13 @@ pub const CHUNK_CAPACITY: usize = capacity(CHUNK_LOG_HEIGHT);
 /// Batch PoW of the tally profile, the fewest bits that keep a full chunk at 100 conjectured bits
 /// (`security::tests`); the ballot circuit keeps its own `BATCH_POW_BITS`.
 pub const TALLY_BATCH_POW_BITS: usize = 4;
-/// The P16 tally chunk (`0x53` was P8): never a ballot proof's version byte.
+/// The tally chunk under P16; never a ballot proof's version byte. `0x53` is reserved, never
+/// reused.
 pub const TALLY_PROOF_VERSION: u8 = 0x54;
 // The ballot rules digest names this version.
 const _: () = assert!(TALLY_PROOF_VERSION == ballot::params::PROOF_SUITE[1]);
-/// Prover and verifier cap: honest chunk proofs measured at most 761,933 bytes (L = 6, every
-/// shape), so this keeps 25 % headroom over 800,000 (`worst_chunk_proof_fits_the_cap`).
+/// Prover and verifier cap, 25 % above the largest honest chunk proof (root README, "Tally
+/// capacity"); `worst_chunk_proof_fits_the_cap` keeps that headroom.
 pub const MAX_CHUNK_PROOF_BYTES: usize = 1_000_000;
 /// Per-chunk framing in the blob: the optional `C_{k+1}` and two length prefixes.
 const CHUNK_FRAMING: usize = 64;

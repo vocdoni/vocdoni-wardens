@@ -228,8 +228,8 @@ proof must be zero knowledge on its own:
 ## Wire format
 
 `COMPLAINT_PROOF_VERSION (0x64) || postcard(BatchProof)`, never a ballot (`0x16`) or tally (`0x54`)
-version. The 4 MiB cap applies before decoding; any other version (`0x63`, the dropped P8 profile's,
-included), trailing or missing bytes, and bytes that are not the decoded proof's own encoding
+version. The 4 MiB cap applies before decoding; any other version (the reserved `0x63` included,
+never reused), trailing or missing bytes, and bytes that are not the decoded proof's own encoding
 (postcard accepts overlong varints; `wire_is_canonical`) are refused; `verify_complaint` catches
 panics and returns `Panic`. That catch does not help under `panic = "abort"` (and on wasm32, where unwinding is off by default), so robustness
 rests on the strict decoder and verifier: `mutated_proofs_never_panic` and `mixed_mutations_never_panic`
