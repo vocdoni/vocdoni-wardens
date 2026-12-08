@@ -34,7 +34,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   test:
-    name: tests (release, default fri profile p16)
+    name: tests (release)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -45,20 +45,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Proving tests are CPU and memory heavy on 4-vCPU runners: two test threads at a time.
       - run: cargo test --release --workspace --locked -- --test-threads=2
-
-  p8:
-    name: circuit, tally-poc and complaint tests (fri-p8 profile)
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release -p circuit --features fri-p8 --locked -- --test-threads=2
-      - run: cargo test --release -p tally-poc --features fri-p8 --locked -- --test-threads=2
-      - run: cargo test --release -p complaint --features fri-p8 --locked -- --test-threads=2
 
   wasm:
     name: wasm32 build

@@ -244,10 +244,9 @@ Tally proof cost (`crates/tally-poc/README.md`, one 680-ballot chunk, the protoc
 | Profile | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS |
 |---|---|---|---|---|
 | P16 | 21.45 s / 4.03 s | 77 ms | 0.76 MB | 11.9 GB |
-| P8 | 12.82 s / 2.43 s | 49 ms | 1.09 MB | 6.1 GB |
 
 Cost is linear in the counted ballots: a million per warden is 1,471 chunks, about 8.8 CPU-hours
-and 1.12 GB of proof at P16 (5.2 hours and 1.60 GB at P8), and each warden proves its own sum.
+and 1.12 GB of proof, and each warden proves its own sum.
 A verifier pays the verify column once per chunk and warden.
 
 The test is `crates/e2e/tests/verified.rs`: ν = 5, θ = 3, 12 weighted voters in three batches
@@ -298,7 +297,6 @@ Complaint proof cost (`crates/complaint/README.md`, one complaint per proof):
 | Profile | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS | Conjectured bits |
 |---|---|---|---|---|---|
 | P16 | 0.90 s / 0.20 s | 25 ms | 1.25 MB | 0.57 GB | 101.47 |
-| P8 | 0.57 s / 0.15 s | 25 ms | 1.81 MB | 0.32 GB | 100.33 |
 
 Complaints are resolved at admission (vocdoni-wardens README, "Admission-time complaints").
 Before it acks a verified batch each warden opens every package; if one does not open it acks
@@ -421,14 +419,13 @@ the proof, so the setup is built once per election and cached.
 
 - Proof system. Plonky3 0.8.0 (`=0.8.0`): `p3-batch-stark` with `p3-lookup` LogUp, Goldilocks
   with its quadratic extension, AIR constraint degree at most 3 (the packed LogUp fraction
-  constraints reach 4, within the quotient chunks of `log_blowup = 3`). The FRI parameters are
-  chosen when the binary is built, not by a proof or a policy, so prover and verifier builds must
-  use the same profile (see "FRI profiles").
+  constraints reach 4, within the quotient chunks of `log_blowup = 4`). The FRI parameters are
+  fixed in the code (see "FRI profile"), not chosen by a proof or a policy.
 - Zero knowledge. Hiding FRI PCS (two random codewords) and a hiding Merkle MMCS over BLAKE3
   with salted leaves. The Fiat-Shamir challenger is BLAKE3 as well. Proving salts and blinding
   come from OS entropy (`getrandom`, `crypto.getRandomValues` in the browser). Proving fails if
-  entropy is missing; a fixed seed exists only in tests. Every table is at least 128 rows, which
-  the hiding budget at 34 queries needs.
+  entropy is missing; a fixed seed exists only in tests. Every table is at least 128 rows, more
+  than the hiding budget at 22 queries needs (52).
 - Blind ring over the lookup terminals. A LogUp proof publishes each table's running sum, and
   that sum could leak the private values sent on a bus. Every table therefore sends a fresh random
   pair to the next table in a ring and receives one from the previous table. Each published sum
@@ -441,23 +438,12 @@ the proof, so the setup is built once per election and cached.
   conjecture for Reed-Solomon codes and is what deployed STARKs quote; the proven figure rests
   only on list-decoding theorems and is much lower. Plonky3's security module computes both on the
   real batch (all three tables, LogUp fingerprint included), and a unit test fails below 100
-  conjectured bits and below the profile's proven floor, at nine shapes up to 16 wardens, 6
-  lanes and 8 fields. Results:
-
-  | Profile | Conjectured bits | Proven bits |
-  |---|---|---|
-  | P16 (default) | 102.7 | about 60 (59.88 to 59.97) |
-  | P8 (`fri-p8`) | 100.3 | about 51 (50.81 to 50.95) |
-
-- FRI profiles. P16 is the default: blow-up 16 (`log_blowup = 4`), 22 queries, a 16-bit proof
-  of work on the queries (the prover grinds about 2^16 hashes) and a 2-bit proof of work on the
-  batch combination. It is the default for its security margin: slightly higher conjectured
-  security and a proven bound about 9 bits higher than P8, plus a proof about 30% smaller (about
-  0.8 MB instead of 1.15 MB). It costs about 1.7 times the prove time and two to three times the
-  WASM memory (733 MiB from 11 wardens up). P8 (cargo feature `fri-p8`: blow-up 8, 34 queries, no
-  proof of work) still meets the 100-bit conjectured target and suits low-end phones where
-  browser speed or memory matters more. Prover and verifier must be built with the same profile;
-  a proof from the other one is rejected by its version byte. Neither reaches 128 bits.
+  conjectured bits and below 59 proven bits, at nine shapes up to 16 wardens, 6 lanes and 8
+  fields: 102.7 conjectured and about 60 proven (59.88 to 59.97).
+- FRI profile. One profile, P16: blow-up 16 (`log_blowup = 4`), 22 queries, a 16-bit proof of
+  work on the queries (the prover grinds about 2^16 hashes) and a 2-bit proof of work on the
+  batch combination. The tally and complaint proofs use it with their own batch proof of work.
+  Its WASM memory reaches 733 MiB from 11 wardens up. It does not reach 128 bits.
 - Binding. The policy digest is a public value, so a proof is bound to one election's
   parameters, and those params carry the signed `ballot_rules`. The weight is a public value from the census: a constraint ties it to the weight
   the ballot is packed and limited with, and the verifier refuses one outside `[1, max_weight]`,
@@ -490,12 +476,6 @@ shape below is inside both.
 
 | Profile | ν / θ | Native prove cold / warm | WASM prove cold / warm | WASM memory | Verify (hub) | Proof |
 |---|---|---|---|---|---|---|
-| P8 | 5 / 3 | 0.11 s / 0.10 s | 0.26 s / 0.21 s | 69 MiB | 6.5 ms | 1.13 MB |
-| P8 | 6 / 4 | 0.20 s / 0.19 s | 0.45 s / 0.39 s | 203 MiB | 6.6 ms | 1.14 MB |
-| P8 | 8 / 5 | 0.20 s / 0.19 s | 0.45 s / 0.39 s | 203 MiB | 6.6 ms | 1.14 MB |
-| P8 | 11 / 6 | 0.37 s / 0.36 s | 0.84 s / 0.74 s | 222 MiB | 6.9 ms | 1.17 MB |
-| P8 | 12 / 7 | 0.37 s / 0.36 s | 0.84 s / 0.74 s | 222 MiB | 6.7 ms | 1.16 MB |
-| P8 | 16 / 9 | 0.37 s / 0.36 s | 0.84 s / 0.75 s | 222 MiB | 6.7 ms | 1.16 MB |
 | P16 | 5 / 3 | 0.18 s / 0.17 s | 0.41 s / 0.35 s | 203 MiB | 5.6 ms | 0.78 MB |
 | P16 | 6 / 4 | 0.33 s / 0.31 s | 0.72 s / 0.62 s | 382 MiB | 5.7 ms | 0.79 MB |
 | P16 | 8 / 5 | 0.32 s / 0.31 s | 0.73 s / 0.63 s | 217 MiB | 5.6 ms | 0.79 MB |
@@ -504,7 +484,7 @@ shape below is inside both.
 | P16 | 16 / 9 | 0.62 s / 0.61 s | 1.36 s / 1.22 s | 733 MiB | 5.7 ms | 0.81 MB |
 
 Memory is in MiB, proof sizes in MB (10^6 bytes). Verification also builds the per-election
-state once: 6 to 7 ms (P8) or 6 to 8 ms (P16). Proof sizes vary by a few kilobytes between runs
+state once: 6 to 8 ms. Proof sizes vary by a few kilobytes between runs
 because of the hiding randomness; the WASM memory varies by up to about 170 MiB within a band.
 
 The steps are the Keccak table: it holds `ν` permutations of 24 rows, so it is 128 rows up to
@@ -522,15 +502,14 @@ cargo test --release -p e2e -- --nocapture   # the end-to-end run, with its timi
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/wasm-bench.sh ballot 3          # WASM and native timing, 3 runs
-# full form: [FRI_PROFILE=p8] [WASM_BENCH_REPORT_ONLY=1] scripts/wasm-bench.sh ballot [runs] [nu] [theta] [n]
-cargo test --release --workspace --features circuit/fri-p8    # the P8 profile
+# full form: [WASM_BENCH_REPORT_ONLY=1] scripts/wasm-bench.sh ballot [runs] [nu] [theta] [n]
 ```
 
 Debug builds prove slowly and their constraint checks panic instead of returning an error, so run
 the tests in release. `scripts/wasm-bench.sh` needs the `wasm-bindgen` CLI at the version in
 `Cargo.lock` (it prints the install command if it is missing). It fails if the cold WASM call
 takes more than 15 s or the proof exceeds 8 MiB (`WASM_BENCH_REPORT_ONLY=1` reports instead), and
-it prints the WASM memory. `FRI_PROFILE=p8` builds everything with the `fri-p8` feature (P16 is the default).
+it prints the WASM memory.
 
 ## Running a verified deployment
 
@@ -543,11 +522,10 @@ hand"), with the proof systems of this repository always injected:
 | `wardens-hub-verified` | `StarkValidator` for every election, `WardensTallyVerifier`, `WardensComplaintVerifier` | `--policy-dir`, `--policy-rescan-secs`, `--max-quarantine`, `--max-held-per-warden`, `--max-unproven-nacks`, `--silent-batches`, `--max-rejected-per-voter` and the verified timers: `--ready-deadline-secs`, `--max-tally-deadline-secs`, `--quarantine-timeout-secs`, `--nack-grace-secs`, `--reconnect-grace-secs`, `--progress-stall-secs` |
 | `warden-verified` | its own `StarkValidator`, `WardensTallyProver`, `WardensComplaintProver`, `WardensComplaintVerifier` | `run`: `--policy-dir`, `--policy-rescan-secs`, `--proving-slots`, `--max-tally-deadline-secs`, `--progress-interval-secs`; `policy --file F` checks a policy file and prints what it commits to, its ballot rules digest included |
 
-Build them on their own, so no test-only feature of the wardens crates is unified in, with the
-same FRI profile as the voters' prover and every verifier:
+Build them on their own, so no test-only feature of the wardens crates is unified in:
 
 ```sh
-cargo build --release --locked -p node --features parallel   # add fri-p8 for the P8 profile
+cargo build --release --locked -p node --features parallel
 ```
 
 The ballot policy, which carries the ballot mode, the weight bound and the election params,
@@ -599,13 +577,12 @@ done
 Elections are then created, voted and verified through `wardens-sdk` as in
 `crates/node/tests/smoke.rs`, which starts the hub and three wardens from these entry points
 (parsed from command lines) and runs one verified election with a bad-ciphertext voter rejected
-at admission. Size a warden for the tally proof (about 12 GB per concurrent 680-ballot chunk at
-P16, 6 GB at P8) and for `proving_slots` × 0.6 GB of complaint proofs, and set
+at admission. Size a warden for the tally proof (about 12 GB per concurrent 680-ballot chunk) and for `proving_slots` × 0.6 GB of complaint proofs, and set
 `ready_deadline` from the residual bound under [Proven complaints](#proven-complaints).
 
 ## Known limits and follow-ups
 
-- Proof size. A proof is 0.8 to 1.2 MB, depending on the profile. Each FRI query opens a full row
+- Proof size. A proof is about 0.8 MB. Each FRI query opens a full row
   of every table, so size follows total width and query count. The hub stores and checks every
   proof, so this costs bandwidth and disk, not correctness.
 - Keccak slots. T_keccak holds one permutation per warden: 128 rows (5 slots) up to ν = 5, 256

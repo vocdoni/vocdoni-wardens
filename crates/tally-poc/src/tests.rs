@@ -250,9 +250,12 @@ fn wire_is_strict() {
     let t = Tally::new(3, EID, 2, 3);
     let proof = t.prove();
     assert_eq!(proof[0], TALLY_PROOF_VERSION);
-    let mut other = proof.clone();
-    other[0] = circuit::wire::PROOF_VERSION;
-    assert!(matches!(t.verify(&other), Err(TallyError::Wire(_))));
+    // The ballot version and the dropped P8 tally's.
+    for version in [circuit::wire::PROOF_VERSION, 0x53] {
+        let mut other = proof.clone();
+        other[0] = version;
+        assert!(matches!(t.verify(&other), Err(TallyError::Wire(_))));
+    }
     let mut trailing = proof.clone();
     trailing.push(0);
     assert!(matches!(t.verify(&trailing), Err(TallyError::Wire(_))));

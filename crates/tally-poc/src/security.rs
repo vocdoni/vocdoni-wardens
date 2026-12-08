@@ -1,4 +1,4 @@
-//! Soundness bits of a chunk under the tally profile (the build's FRI profile with
+//! Soundness bits of a chunk under the tally profile (the P16 FRI profile with
 //! `TALLY_BATCH_POW_BITS`), from the ballot circuit's shared `circuit::security`.
 
 use circuit::config::fri_parameters_with;

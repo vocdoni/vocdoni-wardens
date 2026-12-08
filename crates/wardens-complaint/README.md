@@ -11,8 +11,8 @@ One complaint per proof. A complaint proves in 0.92 s on one thread (0.20 s on 3
 P16, with a 1.25 MB proof and 101.47 conjectured bits ([Measurements](#measurements)).
 
 The stack is `crates/circuit`'s: Plonky3 0.8.0 batch STARK with LogUp over Goldilocks, hiding FRI with
-salted BLAKE3 Merkle trees, the stock `p3-keccak-air` behind `KeccakTable`, the FRI profiles (P16
-default, P8 with `--features fri-p8`), the blind ring and `circuit::security`. The circuit change is
+salted BLAKE3 Merkle trees, the stock `p3-keccak-air` behind `KeccakTable`, the P16 FRI profile, the
+blind ring and `circuit::security`. The circuit change is
 additive and leaves the ballot proof unchanged: `ProverConfig::hedged_with_batch_pow` and
 `RingValues::hedged` (prover randomness hedged with a secret, [Zero knowledge](#zero-knowledge)).
 
@@ -182,9 +182,8 @@ Every constraint has degree ≤ 3.
   are preprocessed, in the commitment the verifier recomputes; `A`, `t`, `u'`, `v'`, `ρ`, `H(ek)`, `i`, ctx
   and `h` are AIR constants the verifier derives from the public inputs, covered by the digest. A proof for
   one statement does not verify for another (`wrong_h_is_a_valid_complaint`).
-- Bits. 101.47 conjectured at P16 (binding: batch combination) and 100.33 at P8 (query phase), with one
-  bit of batch PoW on both: without it P16 has 100.47, so the bit is margin; at P8 the batch term does not
-  bind and the bit changes nothing. Proven list-decoding bits are 59.97 (P16) and 50.95 (P8). Soundness
+- Bits. 101.47 conjectured (binding: batch combination), with one bit of batch PoW: without it the
+  proof has 100.47, so the bit is margin. Proven list-decoding bits are 59.97. Soundness
   relies on the conjectured figure, as the ballot proof does: a forged complaint would censor
   one ballot.
 
@@ -196,9 +195,9 @@ proof must be zero knowledge on its own:
 - Hiding PCS. `HidingFriPcs` randomizes every committed matrix (traces, LogUp aux and quotient chunks) by
   extending its domain to twice the trace height with fresh random rows, and adds
   `NUM_RANDOM_CODEWORDS = 2` random codewords to the FRI batch. A proof opens each committed polynomial
-  at `ζ`, `g·ζ` (trace) and at the `NUM_QUERIES` FRI query points of the extended domain (22 at P16, 34 at
-  P8), all outside the trace domain. Each randomized polynomial has at least `height` random
-  coefficients, and every table is at least `2·(queries + 2·openings)` rows tall (76 at P8; 128, 256
+  at `ζ`, `g·ζ` (trace) and at the `NUM_QUERIES` FRI query points of the extended domain (22), all
+  outside the trace domain. Each randomized polynomial has at least `height` random
+  coefficients, and every table is at least `2·(queries + 2·openings)` rows tall (52; 128, 256
   and 512 here), the budget circuit `config.rs` sets as `MIN_TABLE_HEIGHT` for the ballot proof, so the
   opened values are statistically independent of the witness. Quotient chunks are randomized as in
   eprint 2024/1037 §4.2.
@@ -228,11 +227,11 @@ proof must be zero knowledge on its own:
 
 ## Wire format
 
-`COMPLAINT_PROOF_VERSION (0x63 for P8, 0x64 for P16) || postcard(BatchProof)`, never a ballot (`0x04`,
-`0x14`) or tally (`0x53`, `0x54`) version. The 4 MiB cap applies before decoding; any other version,
-trailing or missing bytes, and bytes that are not the decoded proof's own encoding (postcard accepts
-overlong varints; `wire_is_canonical`) are refused; `verify_complaint` catches panics and returns `Panic`. That catch
-does not help under `panic = "abort"` (and on wasm32, where unwinding is off by default), so robustness
+`COMPLAINT_PROOF_VERSION (0x64) || postcard(BatchProof)`, never a ballot (`0x16`) or tally (`0x54`)
+version. The 4 MiB cap applies before decoding; any other version (`0x63`, the dropped P8 profile's,
+included), trailing or missing bytes, and bytes that are not the decoded proof's own encoding
+(postcard accepts overlong varints; `wire_is_canonical`) are refused; `verify_complaint` catches
+panics and returns `Panic`. That catch does not help under `panic = "abort"` (and on wasm32, where unwinding is off by default), so robustness
 rests on the strict decoder and verifier: `mutated_proofs_never_panic` and `mixed_mutations_never_panic`
 feed truncations, flips, overwrites, insertions, deletions and spliced ranges of a valid proof.
 `prove_complaint` verifies its own proof before returning it (`prove_checked_refuses_a_bad_witness`).
@@ -249,15 +248,13 @@ ciphertext cost the same.
 |---|---|---|---|---|---|---|
 | P16 | 1 | 0.900 s | 0.025 s | 1 249 182 B | 0.57 GB | 101.47 |
 | P16 | 32 | 0.199 s | 0.023 s | 1 252 991 B | 0.60 GB | 101.47 |
-| P8 | 1 | 0.573 s | 0.025 s | 1 812 751 B | 0.32 GB | 100.33 |
-| P8 | 32 | 0.145 s | 0.024 s | 1 819 407 B | 0.34 GB | 100.33 |
 
 Proving KeyGen (seven permutations, T_keccak from 256 to 512 rows, six more CBD slots) cost about
 0.33 s of the 0.92 s at P16 on one thread, and 15 KB of proof.
 
 ## Tests
 
-`cargo test --release -p complaint` (and `--features fri-p8`). Release only: debug builds check the
+`cargo test --release -p complaint`. Release only: debug builds check the
 constraints in the prover, which panics first.
 
 - ml-kem differentials (ml-kem 0.3.4 is a dev-dependency only, so library users do not get its

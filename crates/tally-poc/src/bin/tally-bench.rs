@@ -1,6 +1,6 @@
 //! `tally-bench [--n <ballots, default the capacity>] [--lanes <L>] [--threads <t>] [--max-gb <GB>]`:
 //! proves and verifies one middle chunk (both ends committed) of random honest ballots and prints
-//! its costs. More than one thread needs `--features parallel`; P8 needs `fri-p8`.
+//! its costs. More than one thread needs `--features parallel`.
 
 use std::time::Instant;
 

@@ -27,9 +27,9 @@ Instance order is ring order: table `i` receives the blind pair of table `i−1 
 |---|---|
 | Ballot, Tmss, Keccak (`ν` perms) | T_tmss only (§Public values) |
 
-Proof bytes: `PROOF_VERSION (0x06 for P8, 0x16 for P16) || postcard(BatchProof)`. The size cap
+Proof bytes: `PROOF_VERSION (0x16, the P16 profile) || postcard(BatchProof)`. The size cap
 applies before decoding; trailing or missing bytes and any other version are rejected, the bytes
-of earlier statements of this repository (`0x01` to `0x05`, `0x12` to `0x15`) included. Bytes that
+of earlier statements and of the dropped P8 profile (`0x01` to `0x06`, `0x12` to `0x15`) included. Bytes that
 are not the decoded proof's own encoding (postcard accepts overlong varints) are rejected too
 (`WireError::NonCanonical`).
 

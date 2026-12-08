@@ -34,8 +34,6 @@ thiserror.workspace = true
 p3-security = { workspace = true, optional = true }
 
 [features]
-# FRI profile P8 instead of the default P16; prover and verifier must be built alike.
-fri-p8 = []
 # `security`: the soundness-bit computation for other statements (the tally PoC).
 security = ["dep:p3-security"]
 # Exposes `blind::unmasked_terminal` to other crates' tests.

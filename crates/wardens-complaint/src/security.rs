@@ -1,4 +1,4 @@
-//! Soundness bits of a complaint under the complaint profile (the build's FRI profile with
+//! Soundness bits of a complaint under the complaint profile (the P16 FRI profile with
 //! `COMPLAINT_BATCH_POW_BITS`), from the ballot circuit's shared `circuit::security`.
 
 use circuit::config::fri_parameters_with;
