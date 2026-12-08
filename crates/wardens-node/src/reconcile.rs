@@ -1,4 +1,4 @@
-//! D7.0 reconciliation and D8 destruction (terminal push or poll after an accepted close, hard
+//! D7.0 reconciliation and D8 destruction (terminal push or poll after an authorized close, hard
 //! expiry at end + max_tally_deadline, start-up).
 use wardens_protocol::ElectionId;
 use wardens_protocol::state::ElectionState;
@@ -6,6 +6,7 @@ use wardens_protocol::wire::{ErrorCode, WardenToHub, hex32};
 
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
+use crate::tally::CLOSE_SKEW;
 use crate::{Core, Node, Outcome, blocking, now_secs, store};
 
 /// Batches a live, already synced warden may lag before reconciliation catches up.
@@ -63,21 +64,21 @@ impl Core {
         Ok(())
     }
 
-    /// A terminal state from the hub destroys the seed only after a close this warden accepted,
-    /// or past `end + max_tally_deadline`: before that the hub alone cannot erase it. Returns
-    /// whether it was destroyed.
+    /// A terminal state from the hub destroys the seed only after an authorized close: one this
+    /// warden accepted, or one it could accept now (`close_sig` verifies, or `end - CLOSE_SKEW`
+    /// has passed). Before that the hub alone cannot erase it. Returns whether it was destroyed.
     pub(crate) fn destroy_if_closed(
         &self,
         eid: &ElectionId,
         state: ElectionState,
+        close_sig: Option<&[u8]>,
     ) -> Result<bool, NodeError> {
         let row = self.with_db(|c| store::election(c, eid))?;
         if let Some(row) = row {
-            let limit = row
-                .end_time
-                .saturating_add(self.timeouts.max_tally_deadline.as_secs());
             let closed = self.with_db(|c| store::bound_manifest(c, eid))?.is_some();
-            if !closed && now_secs() <= limit {
+            let authorized = now_secs().saturating_add(CLOSE_SKEW) >= row.end_time
+                || close_sig.is_some_and(|s| row.params.verify_close_sig(s).is_ok());
+            if !closed && !authorized {
                 return Ok(false);
             }
         }
@@ -95,10 +96,10 @@ impl<A: HubApi> Node<A> {
         state: ElectionState,
     ) -> Result<Outcome, NodeError> {
         let core = self.core.clone();
-        if !blocking(move || core.destroy_if_closed(&eid, state)).await? {
+        if !blocking(move || core.destroy_if_closed(&eid, state, None)).await? {
             return Err(NodeError::refused(
                 ErrorCode::InvalidState,
-                "no close accepted here; the seed is kept until end + max_tally_deadline",
+                "no authorized close before end; the seed is kept",
             ));
         }
         Ok(Outcome::Reply(WardenToHub::Ok))
@@ -197,9 +198,9 @@ impl<A: HubApi> Node<A> {
         }
         let info = self.api.election(&eid).await?;
         if info.state.is_terminal() {
-            let (core, state) = (self.core.clone(), info.state);
-            if !blocking(move || core.destroy_if_closed(&eid, state)).await? {
-                tracing::debug!(election = %hex32(&eid), "hub reports a terminal state, but no close was accepted here; seed kept");
+            let (core, state, sig) = (self.core.clone(), info.state, info.close_sig);
+            if !blocking(move || core.destroy_if_closed(&eid, state, sig.as_deref())).await? {
+                tracing::debug!(election = %hex32(&eid), "hub reports a terminal state without an authorized close; seed kept");
             }
             return Ok(Vec::new());
         }

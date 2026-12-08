@@ -768,6 +768,46 @@ async fn early_close_needs_the_organizer_and_a_refused_manifest_binds_nothing() 
     assert!(report.bad.is_empty());
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_manifest"), 1);
 
+    // A warden that missed the close destroys its seed on a terminal state once the close is
+    // provable: the organizer's signature served with the election, or end reached.
+    let mut h = Harness::new("missed_close", election(&[0, 1, 2], 2, 2, 1, 2, 30));
+    h.ready().await;
+    let mut forged = h.e.close_sig.clone();
+    forged[0] ^= 1;
+    for sig in [None, Some(forged)] {
+        h.hub.with(|s| {
+            let info = s.info.as_mut().unwrap();
+            info.state = ElectionState::Finished;
+            info.close_sig = sig;
+        });
+        assert!(h.node.reconcile_all().await.is_empty());
+        assert!(seed_path(&h.dir, &h.e.eid()).exists(), "no provable close");
+    }
+    let sig = h.e.close_sig.clone();
+    h.hub
+        .with(|s| s.info.as_mut().unwrap().close_sig = Some(sig));
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert!(!seed_path(&h.dir, &h.e.eid()).exists());
+    assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
+
+    let mut h = Harness::new("missed_close_end", election(&[0, 1, 2], 2, 2, 1, 2, 31));
+    h.ready().await;
+    let skew = wardens_node::tally::CLOSE_SKEW as i64;
+    h.db()
+        .execute(
+            "UPDATE elections SET end_time = ?1",
+            [now() as i64 + skew - 30],
+        )
+        .unwrap();
+    let r = h
+        .node
+        .handle_push(HubToWarden::Finished {
+            election_id: h.e.eid(),
+        })
+        .await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+    assert!(!seed_path(&h.dir, &h.e.eid()).exists());
+
     // From end - CLOSE_SKEW on, the hub's close needs no signature.
     let mut h = Harness::new("close_at_end", election(&[0, 1, 2], 2, 2, 1, 2, 26));
     h.ready().await;

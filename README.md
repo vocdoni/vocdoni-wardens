@@ -172,10 +172,11 @@ sequenceDiagram
    polynomial and marks the result `Consistent`. With exactly θ there is no other point to compare
    against, and the result is marked `NoCrossCheck`. If the sums disagree, no tally is published.
 
-5. **Cleanup and verification.** When a warden learns that the election has finished or failed,
-   and it accepted the close itself, it destroys its seed, so the shares can never be opened
-   again. A warden that accepted no close keeps its seed until `end + max_tally_deadline` (24 h),
-   so the hub alone can never erase it. Anyone can then re-check the
+5. **Cleanup and verification.** When a warden learns that the election has finished or failed
+   after an authorized close (one it accepted, the organizer's close signature, or `end`
+   reached), it destroys its seed, so the shares can never be opened again; the hub alone can
+   never erase it. At `end + max_tally_deadline` (24 h) it destroys it anyway. Anyone can then
+   re-check the
    key set, the log chain, the certificates, the exclusion set and the tally with
    `wardens_sdk::verify_election` and a local trusted warden list. That check downloads every
    batch without proofs (`GET /batches/{n}/packages`) and checks each package's census entry
@@ -536,9 +537,8 @@ stateDiagram-v2
 retallied; the organizer has to create a new one. Before `tally_deadline` passes, the organizer
 can move it later with a signed `POST /extend` (`Organizer::extend_tally_deadline`): each new
 deadline must be later than the current one and at most `max_tally_deadline` (24 h) after the
-close or the end, whichever is first, since wardens that accepted no close keep their seeds only
-that long after the end (their own `max_tally_deadline`, which must be at least the hub's). The
-timers are hub flags:
+close or the end, whichever is first, since wardens keep their seeds at most that long after the
+end (their own `max_tally_deadline`, which must be at least the hub's). The timers are hub flags:
 
 | Timer | Default | What it bounds |
 |---|---|---|
@@ -564,7 +564,7 @@ A warden can be down, slow or restarting at any time. The table shows what each 
 | Voting | q custody acks per batch within `ack_timeout` | ν − q | The batch is rejected with `InsufficientCustody` and the log is unchanged. The election stays `Ready`, and the SDK sequencer retries |
 | Close | Exclusion reports (verified: Ready messages). The hub freezes the exclusion set when all ν are in. After `report_timeout` it freezes as soon as θ are in (verified: r, once every missing warden is down, refused or silent, at the latest at `ready_deadline`; then r freeze acks) | ν − θ (verified: ν − r) | The hub keeps waiting. With too few at `tally_deadline`: `Failed(TallyTimeout)`, no tally |
 | Tally | θ partial sums | ν − θ, counting abstains | `Failed(TallyTimeout)` at `tally_deadline`, no tally. Fewer than θ published sums reveal nothing about the votes |
-| After the tally | Nothing | Any | The result stands. A warden that accepted the close destroys its seed when it learns the result; one that missed the close keeps it until `end + max_tally_deadline` |
+| After the tally | Nothing | Any | The result stands. A warden destroys its seed when it learns the result after an authorized close, which a warden that missed the close checks from the organizer's signature or `end`; at the latest at `end + max_tally_deadline` |
 
 What a warden does when it comes back:
 
@@ -602,7 +602,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | Swap in its own wardens or KEM keys | Voters and wardens verify the key set against their local list. A warden also checks that the set holds its own key |
 | Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match. A certificate binds a batch to its position, but before that position is committed an honest warden also acks a replacement batch offered for it. So the hub alone can collect valid certificates for two different batches at the same uncommitted position and show either one to outsiders |
 | Close an election before its end, or poison a warden's manifest binding | A warden accepts a close only with the organizer's signed close request or from `end − 60 s` on, and binds a manifest only once its own log reaches it |
-| Make a warden destroy its seed while the election can still be tallied | A terminal state destroys a seed only after a close the warden accepted, or past `end + max_tally_deadline` |
+| Make a warden destroy its seed while the election can still be tallied | A terminal state destroys a seed only after an authorized close (accepted here, signed by the organizer, or from `end − 60 s`), or past `end + max_tally_deadline` |
 | Get a second partial sum from a warden | A warden binds to the first manifest and exclusion set it accepts. A different one gets `ConflictingTallyInput`, and the warden publishes nothing more for that election |
 | Publish a tally that the partial sums do not give, or an exclusion set that the signed reports do not give, without `verify_election` failing | The verifier recomputes both from the signed messages |
 | Add a ballot for a voter outside the census, or for a census voter who did not sign it, or alter a signed one | Every warden checks each package's census entry and its voter's ML-DSA signature over `pkgDigest` before it acks a batch, and before it stores one during catch-up; every verifier checks them for every logged package |
@@ -931,7 +931,7 @@ The hub is a single honest process. It is trusted for liveness, for the order of
 and for delivering one manifest and one exclusion set. It is not trusted for eligibility: every
 warden and every verifier checks each ballot's census entry and voter signature. Nor can it close
 an election before its end without the organizer's signature, or make a warden destroy its seed
-before a close that warden accepted.
+before an authorized close.
 [What the hub can and cannot do](#what-the-hub-can-and-cannot-do) spells this out.
 
 Voters may misbehave in two ways only: by sending a bad KEM ciphertext, which gets the package
@@ -987,9 +987,9 @@ publishing it. With θ = 1 a single warden sees every vote, so that setting need
 
 The only election secret a warden writes to disk is the per-election seed, in
 `<data_dir>/secrets/<election_id>.seed` (mode 0600). Shares and KEM keys are never written. The
-seed is overwritten, fsynced and unlinked when the election has finished or failed after a close
-the warden accepted, and in any case `max_tally_deadline` (24 h) after its `end`. The warden database holds only public data, so it
-does not use `secure_delete`.
+seed is overwritten, fsynced and unlinked when the election has finished or failed after an
+authorized close, and in any case `max_tally_deadline` (24 h) after its `end`. The warden
+database holds only public data, so it does not use `secure_delete`.
 
 This is logical erasure on an ordinary filesystem. SSD remapping, filesystem snapshots and backups
 are out of scope, so **exclude `secrets/` from backups**.

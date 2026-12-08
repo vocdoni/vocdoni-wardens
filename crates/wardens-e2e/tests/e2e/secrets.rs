@@ -222,20 +222,12 @@ async fn ac_e16_tally_timeout_destroys_secrets() {
     assert!(r.result.is_none() && r.partials.is_empty());
     assert!(c.client().exclusions(&e.id).await.unwrap().set.is_none());
     // Warden 1 accepted the close, so the ElectionFailed push destroys its seed. Wardens 2 and
-    // 3 missed the close: after their restart they poll the failure, but keep the seed until
-    // end + max_tally_deadline.
+    // 3 missed it: after their restart they poll the failure with the organizer's close
+    // signature, which proves the close.
     assert_destroyed(&c, 1, &e.id, &rhos[0]).await;
     for i in [2, 3] {
         assert!(c.seed_path(i, &e.id).exists(), "warden {i} was offline");
         c.restart_warden(i).await;
-    }
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    for i in [2, 3] {
-        assert!(
-            c.seed_path(i, &e.id).exists(),
-            "warden {i} accepted no close"
-        );
-        c.past_retention(i, &e.id);
     }
     for i in [2, 3] {
         assert_destroyed(&c, i, &e.id, &rhos[i - 1]).await;
