@@ -1,5 +1,5 @@
-//! D7.0 reconciliation and D8 destruction (terminal push or poll after an accepted close, 24 h
-//! fallback, start-up).
+//! D7.0 reconciliation and D8 destruction (terminal push or poll after an accepted close, hard
+//! expiry at end + max_tally_deadline, start-up).
 use wardens_protocol::ElectionId;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{ErrorCode, WardenToHub, hex32};
@@ -184,22 +184,18 @@ impl<A: HubApi> Node<A> {
             blocking(move || core.destroy_election(&eid, None)).await?;
             return Ok(Vec::new());
         }
-        let info = match self.api.election(&eid).await {
-            Ok(info) => info,
-            Err(e) => {
-                let limit = row
-                    .end_time
-                    .saturating_add(self.core.timeouts.max_tally_deadline.as_secs());
-                if now_secs() > limit {
-                    tracing::warn!(election = %hex32(&eid), error = %e,
-                        "hub unreachable past end + max_tally_deadline; destroying seed");
-                    let core = self.core.clone();
-                    blocking(move || core.destroy_election(&eid, None)).await?;
-                    return Ok(Vec::new());
-                }
-                return Err(e);
-            }
-        };
+        // D8 hard expiry: past end + max_tally_deadline the seed goes, whatever the hub says or
+        // whether it answers at all.
+        let limit = row
+            .end_time
+            .saturating_add(self.core.timeouts.max_tally_deadline.as_secs());
+        if now_secs() > limit {
+            tracing::warn!(election = %hex32(&eid), "past end + max_tally_deadline; destroying seed");
+            let core = self.core.clone();
+            blocking(move || core.destroy_election(&eid, None)).await?;
+            return Ok(Vec::new());
+        }
+        let info = self.api.election(&eid).await?;
         if info.state.is_terminal() {
             let (core, state) = (self.core.clone(), info.state);
             if !blocking(move || core.destroy_if_closed(&eid, state)).await? {

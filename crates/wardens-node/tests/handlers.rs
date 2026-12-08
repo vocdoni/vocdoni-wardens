@@ -681,6 +681,18 @@ async fn destroy_on_terminal_and_startup_retry() {
     assert!(!seed_path(&h.dir, &eid).exists());
     assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
 
+    // Hard expiry: past end + window the seed goes even while the hub answers non-terminal.
+    let mut h = Harness::new("destroy_expired", election(&[0, 1, 2], 2, 2, 1, 2, 28));
+    h.ready().await;
+    h.hub
+        .with(|s| s.info.as_mut().unwrap().state = ElectionState::Ready);
+    h.db()
+        .execute("UPDATE elections SET end_time = ?1", [now() as i64 - 5])
+        .unwrap();
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert!(!seed_path(&h.dir, &h.e.eid()).exists());
+    assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
+
     // A polled terminal state destroys too (reconciliation, D7.0), under the same rule.
     let mut h = Harness::new("destroy_polled", election(&[0, 1, 2], 2, 2, 1, 2, 20));
     h.ready().await;

@@ -577,8 +577,8 @@ What a warden does when it comes back:
   but never changes the exclusion set. If that warden cannot open a counted package, it abstains.
 - It never signs a second partial sum. The signed message is written to the database before it is
   sent, and after a crash the warden sends the stored bytes again.
-- If the hub stays unreachable, the warden destroys its seed `max_tally_deadline` (24 h) after the
-  election's end time. An election that has not been tallied by then can no longer be tallied.
+- `max_tally_deadline` (24 h) after the election's end time the warden destroys its seed, whatever
+  the hub says or whether it answers. An election not tallied by then can no longer be tallied.
 
 ### What the hub can and cannot do
 
@@ -987,8 +987,7 @@ publishing it. With θ = 1 a single warden sees every vote, so that setting need
 The only election secret a warden writes to disk is the per-election seed, in
 `<data_dir>/secrets/<election_id>.seed` (mode 0600). Shares and KEM keys are never written. The
 seed is overwritten, fsynced and unlinked when the election has finished or failed after a close
-the warden accepted, or `max_tally_deadline` (24 h) after its `end` once the hub reports it
-terminal or stays unreachable. The warden database holds only public data, so it
+the warden accepted, and in any case `max_tally_deadline` (24 h) after its `end`. The warden database holds only public data, so it
 does not use `secure_delete`.
 
 This is logical erasure on an ordinary filesystem. SSD remapping, filesystem snapshots and backups

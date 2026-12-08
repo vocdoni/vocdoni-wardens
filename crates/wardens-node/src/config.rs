@@ -21,9 +21,8 @@ pub struct NodeTimeouts {
     pub backoff_max: Duration,
     /// D7.0 reconciliation poll (30 s); runs with or without a session.
     pub reconcile_interval: Duration,
-    /// D8, counted from `params.end`: past it a warden destroys the seed when the hub stays
-    /// unreachable or reports a terminal state, even without a close accepted here (24 h). Keep
-    /// it at least the hub's `max_tally_deadline`.
+    /// D8, counted from `params.end`: past it a warden destroys the seed whatever the hub says
+    /// (24 h). Keep it at least the hub's `max_tally_deadline`.
     pub max_tally_deadline: Duration,
     /// HTTP request timeout and WebSocket handshake timeout (30 s).
     pub http_timeout: Duration,
