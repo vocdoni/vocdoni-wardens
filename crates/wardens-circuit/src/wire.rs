@@ -9,6 +9,9 @@ use crate::config::Config;
 /// statement (`0x01` to `0x05`, `0x12` to `0x15`) gets `WireError::Version`, not a verify failure.
 pub const PROOF_VERSION: u8 = if cfg!(feature = "fri-p8") { 0x06 } else { 0x16 };
 pub const MAX_PROOF_BYTES: usize = 8 << 20;
+// The ballot rules digest names this version; P8 builds are not covered by it.
+#[cfg(not(feature = "fri-p8"))]
+const _: () = assert!(PROOF_VERSION == ballot::params::PROOF_SUITE[0]);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ballot::mode::BallotMode;
 use ballot::packing::wardens_shape;
-use ballot::params::StarkElectionParams;
+use ballot::params::{StarkElectionParams, ballot_rules};
 use circuit::circuit::ElectionCircuit;
 use circuit::config::ProverConfig;
 use circuit::validator::StarkValidator;
@@ -16,8 +16,8 @@ use circuit::voter::build_ballot;
 use clap::Parser;
 use complaint::wardens::WardensComplaintVerifier;
 use node::hub::HubArgs;
-use node::policy::policy_file_name;
-use node::warden::{Cli, Cmd, PolicyArgs, PolicyCmd, describe_policy, sign_policy_file};
+use node::policy::{policy_file_name, write_policy};
+use node::warden::{Cli, Cmd, describe_policy};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tally_poc::wardens::WardensTallyVerifier;
@@ -162,7 +162,7 @@ async fn binaries_run_a_verified_election() {
             &s(&work.join(format!("w{i}-policies"))),
             "--policy-rescan-secs",
             "1",
-            "--complaint-threads",
+            "--proving-slots",
             "1",
             "--progress-interval-secs",
             "1",
@@ -230,6 +230,7 @@ async fn binaries_run_a_verified_election() {
         organizer_pk,
         census_root: census_root(&census).expect("census root"),
         census_size,
+        ballot_rules: ballot_rules(&mode(), 3, census_size).expect("rules"),
         committee: committee.clone(),
     };
     let policy = StarkElectionParams::new(params.clone(), mode(), 3).expect("policy");
@@ -279,48 +280,25 @@ async fn binaries_run_a_verified_election() {
         other => panic!("expected BatchRejected, got {other:?}"),
     }
 
-    // `warden-verified policy sign` with the organizer's key file, then install the signed file
-    // everywhere; the watchers register it within a rescan.
-    let (key_file, unsigned) = (work.join("organizer.key"), work.join("policy.bin"));
-    std::fs::write(&key_file, hex::encode(organizer_seed)).expect("key file");
-    std::fs::write(&unsigned, policy.encode()).expect("policy bytes");
-    let signed_dir = work.join("signed");
-    let cli = Cli::try_parse_from([
-        "warden-verified",
-        "policy",
-        "sign",
-        "--key",
-        &s(&key_file),
-        "--input",
-        &s(&unsigned),
-        "--out-dir",
-        &s(&signed_dir),
-    ])
-    .expect("sign args");
-    let Cmd::Policy(PolicyArgs {
-        cmd:
-            Some(PolicyCmd::Sign {
-                key,
-                input,
-                out_dir,
-            }),
-        ..
-    }) = cli.cmd
-    else {
-        panic!("policy sign subcommand")
+    // The organizer publishes the policy file; `warden-verified policy --file` shows the ballot
+    // rules the signed params carry. Installed everywhere, the watchers register it.
+    let published = write_policy(&work.join("published"), &policy).expect("write");
+    assert_eq!(published.file_name(), Some(policy_file_name(&eid).as_ref()));
+    let cli = Cli::try_parse_from(["warden-verified", "policy", "--file", &s(&published)])
+        .expect("policy args");
+    let Cmd::Policy { file } = cli.cmd else {
+        panic!("policy subcommand")
     };
-    let signed = sign_policy_file(&key, &input, &out_dir).expect("sign");
-    assert_eq!(signed, signed_dir.join(policy_file_name(&eid)));
+    let report = describe_policy(&file).expect("describe");
     assert!(
-        describe_policy(&signed)
-            .expect("describe")
-            .contains("(valid)")
+        report.contains(&hex::encode(params.ballot_rules)),
+        "{report}"
     );
     let dirs = std::iter::once(hub_policies.clone())
         .chain((1..=NU).map(|i| work.join(format!("w{i}-policies"))));
     for d in dirs {
         std::fs::create_dir_all(&d).expect("policy dir");
-        std::fs::copy(&signed, d.join(policy_file_name(&eid))).expect("install");
+        std::fs::copy(&published, d.join(policy_file_name(&eid))).expect("install");
     }
     let validators: Vec<Arc<StarkValidator>> = std::iter::once(hub.validator.clone())
         .chain(wardens.iter().map(|w| w.validator.clone()))

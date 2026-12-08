@@ -37,6 +37,9 @@ pub const CHUNK_CAPACITY: usize = capacity(CHUNK_LOG_HEIGHT);
 pub const TALLY_BATCH_POW_BITS: usize = if LOG_BLOWUP == 3 { 3 } else { 4 };
 /// `0x53` for P8, `0x54` for P16: never a ballot proof's version byte.
 pub const TALLY_PROOF_VERSION: u8 = 0x50 | LOG_BLOWUP as u8;
+// The ballot rules digest names this version; P8 builds are not covered by it.
+#[cfg(not(feature = "fri-p8"))]
+const _: () = assert!(TALLY_PROOF_VERSION == ballot::params::PROOF_SUITE[1]);
 /// A full chunk's proof is about 0.8 MB at P16 and 1.1 MB at P8 (README §Measurements).
 pub const MAX_CHUNK_PROOF_BYTES: usize = 2 << 20;
 /// Per-chunk framing in the blob: the optional `C_{k+1}` and two length prefixes.

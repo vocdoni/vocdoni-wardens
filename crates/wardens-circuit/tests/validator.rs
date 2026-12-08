@@ -346,6 +346,14 @@ mod ballot_proof {
                 "{what}: {res:?}"
             );
         }
+        // Signed rules other than the registered policy's are refused by name.
+        let mut params = e.f.policy.wardens.clone();
+        params.ballot_rules[0] ^= 1;
+        let res = e.v.check(&params, &b.pkg, WEIGHT, Some(&b.proof));
+        assert!(
+            matches!(&res, Err(ValidityError::Invalid(why)) if why.contains("ballot_rules")),
+            "{res:?}"
+        );
     }
 
     #[test]

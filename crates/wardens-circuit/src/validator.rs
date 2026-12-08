@@ -62,8 +62,9 @@ fn invalid(why: &str) -> ValidityError {
 }
 
 impl BallotValidator for StarkValidator {
-    /// Never panics and never logs proof or package bytes. `weight` is the voter's census
-    /// weight; one outside `[1, max_weight]` is refused before any proof is read.
+    /// Never panics and never logs proof or package bytes. Refuses params whose `ballot_rules`
+    /// are not the registered policy's; a census `weight` outside `[1, max_weight]` is refused
+    /// before any proof is read.
     fn check(
         &self,
         params: &ElectionParams,
@@ -75,6 +76,11 @@ impl BallotValidator for StarkValidator {
             .get(&params.election_id)
             .ok_or_else(|| invalid("election not registered"))?;
         let policy = c.params();
+        if params.ballot_rules != policy.rules_digest() {
+            return Err(invalid(
+                "election ballot_rules are not the registered policy's rules",
+            ));
+        }
         if *params != policy.wardens {
             return Err(invalid("election params differ from the registered policy"));
         }

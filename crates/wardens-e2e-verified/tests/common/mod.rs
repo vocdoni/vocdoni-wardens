@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ballot::mode::BallotMode;
 use ballot::packing::wardens_shape;
-use ballot::params::StarkElectionParams;
+use ballot::params::{StarkElectionParams, ballot_rules};
 use circuit::circuit::ElectionCircuit;
 use circuit::config::ProverConfig;
 use circuit::validator::StarkValidator;
@@ -230,7 +230,7 @@ impl Cluster {
                 cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
                 // One proof at a time per warden bounds memory on CI runners; a short progress
                 // period keeps a warden still proving at the close inside `report_timeout`.
-                cfg.complaint_threads = 1;
+                cfg.proving_slots = 1;
                 cfg.timeouts.progress_interval = Duration::from_secs(1);
             }
             cfg.hooks = NodeHooks {
@@ -353,6 +353,7 @@ impl Cluster {
             organizer_pk,
             census_root: census_root(&census).expect("census root"),
             census_size,
+            ballot_rules: ballot_rules(&mode, max_weight, census_size).expect("ballot rules"),
             committee: self.committee.clone(),
         };
         let policy = StarkElectionParams::new(params.clone(), mode, max_weight).expect("policy");

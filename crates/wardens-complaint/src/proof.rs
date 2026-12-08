@@ -29,6 +29,9 @@ use crate::table::{CplTable, fill_ring};
 pub const COMPLAINT_BATCH_POW_BITS: usize = 1;
 /// `0x63` for P8, `0x64` for P16: never a ballot (`0x04`, `0x14`) or tally (`0x5x`) version.
 pub const COMPLAINT_PROOF_VERSION: u8 = 0x60 | LOG_BLOWUP as u8;
+// The ballot rules digest names this version; P8 builds are not covered by it.
+#[cfg(not(feature = "fri-p8"))]
+const _: () = assert!(COMPLAINT_PROOF_VERSION == ballot::params::PROOF_SUITE[2]);
 /// A complaint proof is about 1.25 MB at P16 and 1.8 MB at P8 (README §Measurements).
 pub const MAX_COMPLAINT_PROOF_BYTES: usize = 4 << 20;
 /// Proofs drawn before giving up on a base-field LogUp `beta` (circuit STATEMENT.md §BLIND).

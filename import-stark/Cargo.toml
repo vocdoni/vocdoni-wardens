@@ -54,6 +54,13 @@ js-sys = "0.3"
 [patch.crates-io]
 p3-goldilocks = { path = "vendor/p3-goldilocks" }
 
+# Temporary: build against the local wardens checkout until the rev pin is bumped.
+[patch."https://github.com/vocdoni/vocdoni-wardens"]
+wardens-protocol = { path = "../vocdoni-wardens/crates/wardens-protocol" }
+wardens-crypto = { path = "../vocdoni-wardens/crates/wardens-crypto" }
+wardens-hub = { path = "../vocdoni-wardens/crates/wardens-hub" }
+wardens-node = { path = "../vocdoni-wardens/crates/wardens-node" }
+wardens-sdk = { path = "../vocdoni-wardens/crates/wardens-sdk" }
 
 [profile.release]
 opt-level = 3
