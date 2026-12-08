@@ -13,6 +13,7 @@
     )
 )]
 
+pub mod budget;
 pub mod catchup;
 pub mod ceremony;
 pub mod config;
@@ -52,6 +53,7 @@ pub use config::{NodeTimeouts, WardenConfig};
 pub use error::NodeError;
 pub use session::{WardenHandle, run};
 
+use crate::budget::ProvingBudget;
 use crate::hub_api::HubApi;
 use crate::metrics::{Metrics, Snapshot};
 use crate::secrets::{SecretError, SecretStore};
@@ -76,7 +78,8 @@ pub(crate) struct Core {
     /// Proves this warden's complaints and checks everyone's, in verified elections.
     pub(crate) complaint_prover: Option<Arc<dyn ComplaintProver>>,
     pub(crate) complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
-    pub(crate) complaint_threads: usize,
+    /// Shared by the complaint and tally proofs of every election.
+    pub(crate) budget: ProvingBudget,
     /// Elections with a prover task running; the flag asks it for one more pass.
     provers: Mutex<HashMap<ElectionId, bool>>,
     /// Bumped after each prover pass, so the session re-sends progress or the Ready.
@@ -275,8 +278,8 @@ impl Core {
     }
 
     /// Starts the background prover of `eid` (or asks the running one for another pass). It
-    /// proves due complaints on up to `complaint_threads` threads, persists each proof, and
-    /// retries a failed one with backoff without holding up the others.
+    /// proves due complaints within the proving budget, persists each proof, and retries a
+    /// failed one with backoff without holding up the others.
     pub(crate) fn kick_prover(self: &Arc<Self>, eid: ElectionId) {
         if self.complaint_prover.is_none() || self.is_dead() {
             return;
@@ -324,7 +327,7 @@ impl Core {
         if !row.params.verified() || row.secrets_destroyed {
             return Ok(0);
         }
-        let threads = self.complaint_threads.max(1);
+        let threads = self.budget.slots();
         let limit = u32::try_from(threads * 2).unwrap_or(u32::MAX);
         let due = self.with_db(|c| store::due_complaints(c, eid, now_ms(), limit))?;
         if due.is_empty() {
@@ -348,6 +351,7 @@ impl Core {
                 complaint_inputs(index, &pkg).ok_or("index outside the committee")?;
             // A panicking prover is one failed attempt of this package, retried with backoff.
             let proved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _slot = self.budget.acquire(1);
                 prover.prove(params, index, &seed, &ek, ct, &ctx, h)
             }))
             .map_err(|_| "complaint prover panicked".to_string())?;
@@ -449,7 +453,7 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::Finished { election_id }
         | HubToWarden::ElectionFailed { election_id, .. }
         | HubToWarden::QuarantineResolved { election_id, .. } => Some(*election_id),
-        HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
+        HubToWarden::TallyStart { manifest, .. } => Some(manifest.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
         HubToWarden::FreezeCertificate { certificate } => Some(certificate.freeze.election_id),
@@ -488,7 +492,7 @@ impl<A: HubApi> Node<A> {
                 tally_prover: None,
                 complaint_prover: None,
                 complaint_verifier: None,
-                complaint_threads: 1,
+                budget: ProvingBudget::new(1),
                 provers: Mutex::default(),
                 prover_events: watch::Sender::new(0),
                 proving_at_close: Mutex::default(),
@@ -557,11 +561,12 @@ impl<A: HubApi> Node<A> {
         self
     }
 
-    /// Complaints proved at once; call before the node is shared.
-    pub fn with_complaint_threads(mut self, threads: usize) -> Node<A> {
+    /// Slots of the proving budget (see [`config::proving_slots_for`]); call before the node is
+    /// shared.
+    pub fn with_proving_slots(mut self, slots: usize) -> Node<A> {
         match Arc::get_mut(&mut self.core) {
-            Some(core) => core.complaint_threads = threads.max(1),
-            None => tracing::error!("with_complaint_threads called on a shared node; not set"),
+            Some(core) => core.budget = ProvingBudget::new(slots),
+            None => tracing::error!("with_proving_slots called on a shared node; not set"),
         }
         self
     }
@@ -675,9 +680,13 @@ impl<A: HubApi> Node<A> {
                 .on_batch_committed(election_id, batch_no, d_b, log_head)
                 .await
                 .map(|o| (o, None)),
-            HubToWarden::TallyStart { manifest } => {
-                self.on_tally_start(&manifest).await.map(|o| (o, None))
-            }
+            HubToWarden::TallyStart {
+                manifest,
+                close_sig,
+            } => self
+                .on_tally_start(&manifest, close_sig.as_deref())
+                .await
+                .map(|o| (o, None)),
             HubToWarden::ExclusionSet { set } => {
                 self.on_exclusion_set(&set).await.map(|o| (o, None))
             }

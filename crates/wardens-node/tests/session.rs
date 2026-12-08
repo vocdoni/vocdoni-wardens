@@ -141,7 +141,7 @@ fn config(name: &str, hub_url: String) -> WardenConfig {
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(200),
         reconcile_interval: Duration::from_secs(3600),
-        unreachable_destroy_after: Duration::from_secs(3600),
+        max_tally_deadline: Duration::from_secs(3600),
         http_timeout: Duration::from_secs(5),
         ..NodeTimeouts::default()
     };
@@ -283,14 +283,37 @@ async fn inject_push_runs_through_the_election_queue() {
     let e = election(&[0, 1, 2], 2, 2, 1, 2, 42);
     let r = handle.inject_push(e.ceremony_request()).await;
     assert!(matches!(r, Some(WardenToHub::ElectionKey(_))), "{r:?}");
-    let r = handle
-        .inject_push(HubToWarden::Finished {
-            election_id: e.eid(),
-        })
-        .await;
+    let finished = HubToWarden::Finished {
+        election_id: e.eid(),
+    };
+    // No close accepted and the retention not over: the seed is kept.
+    let r = handle.inject_push(finished.clone()).await;
+    assert!(
+        matches!(
+            r,
+            Some(WardenToHub::Error {
+                code: ErrorCode::InvalidState,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    assert!(read_node_seed(&handle.data_dir, &e.eid()).is_some());
+    past_retention(&handle.data_dir);
+    let r = handle.inject_push(finished).await;
     assert_eq!(r, Some(WardenToHub::Ok));
     assert!(read_node_seed(&handle.data_dir, &e.eid()).is_none());
     handle.kill().await;
+}
+
+/// Moves every election of the warden past `end + max_tally_deadline`, so a terminal push
+/// destroys its seed without a close accepted first.
+#[cfg(feature = "test-hooks")]
+fn past_retention(dir: &std::path::Path) {
+    rusqlite::Connection::open(dir.join(wardens_node::DB_FILE))
+        .unwrap()
+        .execute("UPDATE elections SET end_time = 0", [])
+        .unwrap();
 }
 
 /// Polls until the warden holds `n` election queues.
@@ -317,6 +340,7 @@ async fn terminal_election_releases_its_queue_and_a_later_push_is_still_handled(
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(handle.election_queues(), 1);
     // Finished destroys the secrets; the worker then releases itself and its queue.
+    past_retention(&handle.data_dir);
     let r = handle
         .inject_push(HubToWarden::Finished {
             election_id: e.eid(),
@@ -327,6 +351,7 @@ async fn terminal_election_releases_its_queue_and_a_later_push_is_still_handled(
     // A later push for the same election starts a fresh worker and is answered.
     let r = handle.inject_push(e.ceremony_request()).await;
     assert!(r.is_some(), "a push after the release is handled");
+    past_retention(&handle.data_dir);
     let r = handle
         .inject_push(HubToWarden::Finished {
             election_id: e.eid(),
@@ -457,6 +482,7 @@ fn info_fixture() -> ElectionInfo {
             key_set: None,
             batch_count: 3,
             log_head: Some([4; 32]),
+            close_sig: Some(e.close_sig.clone()),
         }
     });
     INFO.clone()

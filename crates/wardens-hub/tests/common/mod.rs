@@ -330,6 +330,7 @@ impl Org {
             organizer_pk,
             census_root: census_root(&unit_census(&census)).unwrap(),
             census_size: census.len() as u32,
+            ballot_rules: [0x52; 32],
             committee: spec.committee.iter().map(|&i| wid(i)).collect(),
         };
         Org {

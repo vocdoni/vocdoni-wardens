@@ -496,7 +496,7 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             Some(WardenToHub::CustodyAck(ack))
         }
         HubToWarden::BatchCommitted { .. } => Some(WardenToHub::Ok),
-        HubToWarden::TallyStart { manifest } => {
+        HubToWarden::TallyStart { manifest, .. } => {
             if !b.report {
                 return None;
             }

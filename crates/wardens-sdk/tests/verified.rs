@@ -151,6 +151,7 @@ fn build(variant: Variant) -> Fixture {
         organizer_pk,
         census_root: census_root(&census).unwrap(),
         census_size: census.len() as u32,
+        ballot_rules: [0x52; 32],
         committee: (0..usize::from(NU))
             .map(|i| warden_id(&warden_sk(i).public_key()))
             .collect(),
@@ -388,7 +389,6 @@ fn build(variant: Variant) -> Fixture {
             evidence: TallyEvidence {
                 request: Some(request),
                 complaints,
-                checked_complaints: Default::default(),
                 certificate: Some(FreezeCertificate { freeze, acks }),
                 proofs,
             },
@@ -599,11 +599,11 @@ fn exactly_theta_proven_partials_give_an_unchecked_tally() {
     let mut d = f.data.clone();
     d.data.result.partials.pop();
     d.evidence.proofs.pop();
-    d.data.result.result.as_mut().unwrap().consistency = Consistency::Unchecked;
+    d.data.result.result.as_mut().unwrap().consistency = Consistency::NoCrossCheck;
     let out = check(&d).unwrap();
     assert_eq!(
         (out.tally, out.consistency),
-        (vec![2], Consistency::Unchecked)
+        (vec![2], Consistency::NoCrossCheck)
     );
 }
 
@@ -684,19 +684,6 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
         check(&missing),
         Err(VerifyError::Tally(TallyError::BadComplaint { .. }))
     ));
-    // A complaint checked while fetching stands in for the proof.
-    let mut fetched = missing.clone();
-    let req = fetched.evidence.request.clone().unwrap();
-    let (i, e) = req
-        .readys
-        .iter()
-        .find_map(|r| r.unopenable.first().map(|e| (r.index, *e)))
-        .unwrap();
-    fetched
-        .evidence
-        .checked_complaints
-        .insert((i, e.digest, e.proof_digest));
-    assert_eq!(check(&fetched).unwrap().tally, vec![2]);
     // One Ready fewer than the quorum.
     let mut few = f.data.clone();
     few.evidence.request.as_mut().unwrap().readys.pop();

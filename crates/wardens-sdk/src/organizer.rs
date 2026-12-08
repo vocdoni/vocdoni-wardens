@@ -32,6 +32,8 @@ pub struct ElectionSpec {
     /// Verified mode (`FLAG_VERIFIED`): every ballot needs a validity proof that the hub and
     /// every warden check.
     pub verified: bool,
+    /// `ElectionParams::ballot_rules`: the digest of the rules the ballot validator enforces.
+    pub ballot_rules: wardens_protocol::Digest,
     /// `None`: the connected trusted wardens in ascending `WardenId` order, first `nu`.
     pub committee: Option<Vec<WardenId>>,
 }
@@ -99,6 +101,7 @@ impl Organizer {
             census_root: census_root(&census)?,
             census_size: u32::try_from(census.len())
                 .map_err(|_| SdkError::InvalidInput("census too large"))?,
+            ballot_rules: spec.ballot_rules,
             committee,
         };
         let now = SystemTime::now()
@@ -197,8 +200,8 @@ impl Organizer {
     }
 
     /// Moves the tally deadline to `tally_deadline` (unix seconds): later than the current one,
-    /// sent before it passes, within the hub's `max_tally_deadline` of the close. Returns the
-    /// deadline the hub set.
+    /// sent before it passes, within the hub's `max_tally_deadline` of the close or `end`,
+    /// whichever is first. Returns the deadline the hub set.
     pub async fn extend_tally_deadline(
         &self,
         id: &ElectionId,

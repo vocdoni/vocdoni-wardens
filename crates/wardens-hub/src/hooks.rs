@@ -13,6 +13,8 @@ pub enum HubCrashPoint {
     AfterFirstExclusionPush,
     /// AC-E19: after `ExclusionSet` was pushed to every connected member (`Tallying`).
     AfterExclusionSetPush,
+    /// Verified elections: the theta-th proven partial is stored, the result not yet.
+    AfterThetaProvenPartial,
 }
 
 #[derive(Clone, Default, Debug)]

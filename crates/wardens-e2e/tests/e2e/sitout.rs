@@ -93,7 +93,7 @@ async fn ac_e14_sit_out_abstains_result_correct() {
     // Every ballot counts, including the one warden 3 could not open.
     let expected = expected_tally(2, &votes, &[]);
     assert_eq!(result.tally, expected);
-    assert_eq!(result.consistency, Consistency::Unchecked);
+    assert_eq!(result.consistency, Consistency::NoCrossCheck);
     let out = c.assert_verified(&e, &expected).await;
     assert_eq!(out.excluded, 0);
     // Warden 3 published exactly one output: the abstain.
@@ -170,7 +170,8 @@ async fn ac_e14_too_many_sit_outs_fail_without_tally() {
         ex.late_reports
     );
 
-    // Restarted, wardens 2 and 3 see the terminal state and destroy their seeds.
+    // Restarted, wardens 2 and 3 see the terminal state with the organizer's close signature
+    // and destroy their seeds.
     c.restart_warden(2).await;
     c.restart_warden(3).await;
     for i in 1..=3 {

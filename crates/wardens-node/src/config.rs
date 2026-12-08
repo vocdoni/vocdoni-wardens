@@ -21,8 +21,9 @@ pub struct NodeTimeouts {
     pub backoff_max: Duration,
     /// D7.0 reconciliation poll (30 s); runs with or without a session.
     pub reconcile_interval: Duration,
-    /// D8: destroy the seed this long after `params.end` when the hub is unreachable (24 h).
-    pub unreachable_destroy_after: Duration,
+    /// D8, counted from `params.end`: past it a warden destroys the seed whatever the hub says
+    /// (24 h). Keep it at least the hub's `max_tally_deadline`.
+    pub max_tally_deadline: Duration,
     /// HTTP request timeout and WebSocket handshake timeout (30 s).
     pub http_timeout: Duration,
     /// Verified elections: how often a warden still proving at the close tells the hub (10 s).
@@ -38,7 +39,7 @@ impl Default for NodeTimeouts {
             backoff_min: Duration::from_millis(100),
             backoff_max: Duration::from_secs(5),
             reconcile_interval: Duration::from_secs(30),
-            unreachable_destroy_after: Duration::from_secs(24 * 3600),
+            max_tally_deadline: Duration::from_secs(24 * 3600),
             http_timeout: Duration::from_secs(30),
             progress_interval: Duration::from_secs(10),
             complaint_retry: Duration::from_secs(5),
@@ -49,9 +50,10 @@ impl Default for NodeTimeouts {
 /// Memory one complaint proof needs in flight, with margin (0.57 GB measured at P16).
 pub const COMPLAINT_PROOF_MEMORY: u64 = 644_245_094; // 0.6 GiB
 
-/// Complaint threads for `cores` cores and `mem_available` bytes free: one per core while each
-/// gets [`COMPLAINT_PROOF_MEMORY`]; with the memory unknown, at most 4. Always at least 1.
-pub fn complaint_threads_for(cores: usize, mem_available: Option<u64>) -> usize {
+/// Slots of the proving budget for `cores` cores and `mem_available` bytes free: one per core
+/// while each gets [`COMPLAINT_PROOF_MEMORY`]; with the memory unknown, at most 4. Always at
+/// least 1. A complaint proof takes one slot, a tally proof `budget::TALLY_PROOF_WEIGHT`.
+pub fn proving_slots_for(cores: usize, mem_available: Option<u64>) -> usize {
     let by_memory = match mem_available {
         Some(bytes) => usize::try_from(bytes / COMPLAINT_PROOF_MEMORY).unwrap_or(usize::MAX),
         None => 4,
@@ -59,10 +61,10 @@ pub fn complaint_threads_for(cores: usize, mem_available: Option<u64>) -> usize 
     cores.min(by_memory).max(1)
 }
 
-/// [`complaint_threads_for`] of this machine: its parallelism and `MemAvailable` (Linux).
-pub fn default_complaint_threads() -> usize {
+/// [`proving_slots_for`] of this machine: its parallelism and `MemAvailable` (Linux).
+pub fn default_proving_slots() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    complaint_threads_for(cores, mem_available())
+    proving_slots_for(cores, mem_available())
 }
 
 /// `MemAvailable` of `/proc/meminfo` in bytes; `None` where it cannot be read.
@@ -98,8 +100,9 @@ pub struct WardenConfig {
     pub complaint_prover: Option<Arc<dyn ComplaintProver>>,
     /// Complaint checker for verified elections; `None` acks no freeze holding a complaint.
     pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
-    /// Complaints proved at once (default: [`default_complaint_threads`]); an explicit value wins.
-    pub complaint_threads: usize,
+    /// Slots of the one proving budget of all elections (default: [`default_proving_slots`]); an
+    /// explicit value wins.
+    pub proving_slots: usize,
     #[cfg(feature = "test-hooks")]
     pub hooks: crate::hooks::NodeHooks,
 }
@@ -115,7 +118,7 @@ impl WardenConfig {
             tally_prover: None,
             complaint_prover: None,
             complaint_verifier: None,
-            complaint_threads: default_complaint_threads(),
+            proving_slots: default_proving_slots(),
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::NodeHooks::default(),
         }
@@ -144,22 +147,22 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
-    fn complaint_threads_are_capped_by_cores_and_memory() {
+    fn proving_slots_are_capped_by_cores_and_memory() {
         // One thread per 0.6 GiB, never more than the cores, never fewer than one.
-        assert_eq!(complaint_threads_for(32, Some(64 * GIB)), 32);
-        assert_eq!(complaint_threads_for(32, Some(8 * GIB)), 13);
-        assert_eq!(complaint_threads_for(8, Some(GIB)), 1);
-        assert_eq!(complaint_threads_for(8, Some(0)), 1);
-        assert_eq!(complaint_threads_for(2, Some(64 * GIB)), 2);
+        assert_eq!(proving_slots_for(32, Some(64 * GIB)), 32);
+        assert_eq!(proving_slots_for(32, Some(8 * GIB)), 13);
+        assert_eq!(proving_slots_for(8, Some(GIB)), 1);
+        assert_eq!(proving_slots_for(8, Some(0)), 1);
+        assert_eq!(proving_slots_for(2, Some(64 * GIB)), 2);
         assert_eq!(
-            complaint_threads_for(16, Some(5 * COMPLAINT_PROOF_MEMORY - 1)),
+            proving_slots_for(16, Some(5 * COMPLAINT_PROOF_MEMORY - 1)),
             4
         );
         // Memory unknown: at most 4.
-        assert_eq!(complaint_threads_for(32, None), 4);
-        assert_eq!(complaint_threads_for(2, None), 2);
-        assert_eq!(complaint_threads_for(0, None), 1);
-        assert!(default_complaint_threads() >= 1);
+        assert_eq!(proving_slots_for(32, None), 4);
+        assert_eq!(proving_slots_for(2, None), 2);
+        assert_eq!(proving_slots_for(0, None), 1);
+        assert!(default_proving_slots() >= 1);
     }
 
     #[test]

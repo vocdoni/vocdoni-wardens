@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS elections (
     genesis           BLOB,                       -- log_head_genesis from the verified key set (NULL until Ready)
     end_time          INTEGER NOT NULL,
     hub_state         TEXT NOT NULL,              -- last observed ElectionState::as_db_str()
-    closing_seen      INTEGER NOT NULL DEFAULT 0, -- 1 once Closing or later was seen: refuse offers
+    closing_seen      INTEGER NOT NULL DEFAULT 0, -- 1 once a close was accepted here: refuse offers
     halted            INTEGER NOT NULL DEFAULT 0, -- 1 after ConflictingTallyInput: publish nothing more
     secrets_destroyed INTEGER NOT NULL DEFAULT 0,
     created_at        INTEGER NOT NULL
@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS packages (
 CREATE INDEX IF NOT EXISTS packages_by_digest ON packages(election_id, pkg_digest);
 CREATE INDEX IF NOT EXISTS packages_unopened ON packages(election_id, batch_no, position)
     WHERE status IS NULL;
+CREATE INDEX IF NOT EXISTS packages_by_nonce ON packages(election_id, voter_id, nonce);
 
 CREATE TABLE IF NOT EXISTS package_blobs (
     election_id BLOB NOT NULL,
@@ -128,6 +129,8 @@ CREATE TABLE IF NOT EXISTS complaints (
     attempts    INTEGER NOT NULL DEFAULT 0,       -- failed prover runs
     next_try_at INTEGER NOT NULL DEFAULT 0,       -- unix ms; retry backoff after a failure
     last_error  TEXT,
+    proof_digest BLOB,                            -- H("complaint-proof", proof), set with it
+    uploaded    INTEGER NOT NULL DEFAULT 0,       -- 1: the hub holds it, 2: no longer needed
     PRIMARY KEY (election_id, pkg_digest)
 ) STRICT;
 
@@ -179,44 +182,11 @@ pub enum StoreError {
     Duplicate { position: u32, what: &'static str },
 }
 
-/// Schema version kept in `PRAGMA user_version`. [`open`] migrates any earlier version in place;
-/// tables added since version 1 are created by `NODE_SCHEMA`. An election migrated from a
-/// schema below 6 has no census, so its batches are refused.
-pub const NODE_SCHEMA_VERSION: i64 = 6;
+/// Schema version kept in `PRAGMA user_version`; any other is refused.
+pub const NODE_SCHEMA_VERSION: i64 = 7;
 
-/// `packages` columns of the version 0 layout, in table order.
-const V0_PACKAGE_COLUMNS: [&str; 7] = [
-    "election_id",
-    "batch_no",
-    "position",
-    "pkg_digest",
-    "voter_id",
-    "bytes",
-    "status",
-];
-
-/// Version 0 to 1, run after `NODE_SCHEMA` has created `package_blobs`.
-const MIGRATE_V0_TO_V1: &str = r#"
-INSERT INTO package_blobs (election_id, batch_no, position, bytes)
-    SELECT election_id, batch_no, position, bytes FROM packages;
-ALTER TABLE packages DROP COLUMN bytes;
-"#;
-
-/// Version 2 to 3, for a `packages` table without `nonce`: the column, filled from the blobs.
-const ADD_NONCE: &str = r#"
-ALTER TABLE packages ADD COLUMN nonce BLOB;
-UPDATE packages SET nonce = (
-    SELECT substr(b.bytes, 66, 32) FROM package_blobs b
-    WHERE b.election_id = packages.election_id AND b.batch_no = packages.batch_no
-      AND b.position = packages.position AND length(b.bytes) >= 97);
-"#;
-
-/// Created after `nonce` exists (a version 0 to 2 table gets it from [`ADD_NONCE`]).
-const NONCE_INDEX: &str =
-    "CREATE INDEX IF NOT EXISTS packages_by_nonce ON packages(election_id, voter_id, nonce);";
-
-/// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`, then
-/// brings the schema to [`NODE_SCHEMA_VERSION`]. A newer or unknown layout is refused.
+/// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
+/// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration).
 pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -224,98 +194,24 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
     // Every table holds public data (D8), so zeroing freed pages would only add writes.
     conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    migrate(&mut conn)?;
-    Ok(conn)
-}
-
-fn schema_version(conn: &Connection) -> Result<i64, StoreError> {
-    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
-}
-
-/// Creates or upgrades the schema in one IMMEDIATE transaction, so a crash leaves either the
-/// old layout or the new one.
-fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
-    if schema_version(conn)? == NODE_SCHEMA_VERSION {
-        return Ok(());
-    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let from = schema_version(&tx)?;
-    match from {
-        NODE_SCHEMA_VERSION => return Ok(()),
-        0..=5 => {}
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let empty = !tx.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
+    match version {
+        NODE_SCHEMA_VERSION => {}
+        0 if empty => {
+            tx.execute_batch(NODE_SCHEMA)?;
+            tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
+        }
         v => {
             return Err(StoreError::Schema(format!(
-                "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION})"
+                "version {v} is not supported (this build reads version {NODE_SCHEMA_VERSION}); \
+                 start from a new data directory"
             )));
         }
     }
-    let columns = package_columns(&tx)?;
-    // Version 0 only; no `packages` table: a new database, or one created only in part.
-    let from_v0 = from == 0 && !columns.is_empty();
-    if from_v0 && columns != V0_PACKAGE_COLUMNS {
-        return Err(StoreError::Schema(format!(
-            "unversioned database with unknown packages columns {columns:?}"
-        )));
-    }
-    tx.execute_batch(NODE_SCHEMA)?;
-    let mut migrated = None;
-    if from_v0 {
-        let rows: i64 = tx.query_row("SELECT COUNT(*) FROM packages", [], |r| r.get(0))?;
-        tracing::info!(
-            packages = rows,
-            "migrating warden.db to schema version {NODE_SCHEMA_VERSION}; needs free disk of \
-             about twice the database and cannot be undone"
-        );
-        tx.execute_batch(MIGRATE_V0_TO_V1)?;
-        migrated = Some(rows);
-    }
-    if !package_columns(&tx)?.iter().any(|c| c == "nonce") {
-        tx.execute_batch(ADD_NONCE)?;
-    }
-    tx.execute_batch(NONCE_INDEX)?;
-    let cols: Vec<String> = tx
-        .prepare("SELECT name FROM pragma_table_info('complaints') ORDER BY cid")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    if !cols.iter().any(|c| c == "proof_digest") {
-        add_complaint_columns(&tx)?;
-    }
-    tx.pragma_update(None, "user_version", NODE_SCHEMA_VERSION)?;
     tx.commit()?;
-    if from > 0 || migrated.is_some() {
-        tracing::info!(
-            packages = migrated,
-            "warden.db migrated to schema version {NODE_SCHEMA_VERSION} (from {from})"
-        );
-    }
-    Ok(())
-}
-
-/// Version 4 to 5: the proof digest of every stored complaint (computed here; SQL cannot) and
-/// the upload flag (re-uploading is harmless: the hub keeps the first copy).
-fn add_complaint_columns(tx: &Connection) -> Result<(), StoreError> {
-    tx.execute_batch(
-        "ALTER TABLE complaints ADD COLUMN proof_digest BLOB;
-         ALTER TABLE complaints ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0;",
-    )?;
-    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = tx
-        .prepare("SELECT election_id, pkg_digest, proof FROM complaints WHERE proof IS NOT NULL")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    let mut stmt = tx.prepare(
-        "UPDATE complaints SET proof_digest = ?3 WHERE election_id = ?1 AND pkg_digest = ?2",
-    )?;
-    for (eid, d, proof) in rows {
-        stmt.execute(params![eid, d, complaint_digest(&proof).as_slice()])?;
-    }
-    Ok(())
-}
-
-fn package_columns(conn: &Connection) -> Result<Vec<String>, StoreError> {
-    Ok(conn
-        .prepare("SELECT name FROM pragma_table_info('packages') ORDER BY cid")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?)
+    Ok(conn)
 }
 
 /// Outcome of binding a tally input (D7.8 rule 2).

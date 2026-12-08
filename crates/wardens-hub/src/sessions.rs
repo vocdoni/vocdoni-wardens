@@ -152,7 +152,7 @@ fn push_election(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::Finished { election_id }
         | HubToWarden::ElectionFailed { election_id, .. }
         | HubToWarden::QuarantineResolved { election_id, .. } => Some(*election_id),
-        HubToWarden::TallyStart { manifest } => Some(manifest.election_id),
+        HubToWarden::TallyStart { manifest, .. } => Some(manifest.election_id),
         HubToWarden::ExclusionSet { set } => Some(set.election_id),
         HubToWarden::FreezeRequest { request } => Some(request.manifest.election_id),
         HubToWarden::FreezeCertificate { certificate } => Some(certificate.freeze.election_id),

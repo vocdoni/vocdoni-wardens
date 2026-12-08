@@ -54,7 +54,9 @@ pub enum ElectionCmd {
         deadline_ms: i64,
         reply: oneshot::Sender<Result<i64, ApiError>>,
     },
+    /// The organizer's close request; `sig` is already checked.
     Close {
+        sig: Vec<u8>,
         reply: oneshot::Sender<Result<ElectionState, ApiError>>,
     },
     Report {
@@ -254,8 +256,8 @@ struct Worker {
     recent: std::collections::VecDeque<(u32, Digest, Instant)>,
     /// The next re-admission step serves the alone queue first (the two alternate).
     solo_turn: bool,
-    /// When an organizer close was accepted (unix ms), if one was.
-    close_requested_at: Option<i64>,
+    /// The accepted organizer close, if any: when (unix ms) and its signature.
+    close_request: Option<(i64, Vec<u8>)>,
 }
 
 /// What every Ready and complaint of a verified election is checked against.
@@ -277,7 +279,7 @@ impl Worker {
                 let e = store::load_election(c, &eid)?;
                 Ok(e.map(|e| {
                     let more = store::warden_flags(c, &eid)
-                        .and_then(|f| Ok((f, store::close_requested_at(c, &eid)?)));
+                        .and_then(|f| Ok((f, store::close_request(c, &eid)?)));
                     (e, more)
                 }))
             })
@@ -285,7 +287,7 @@ impl Worker {
         else {
             return Ok(None);
         };
-        let (flags, close_requested_at) = flags?;
+        let (flags, close_request) = flags?;
         if e.state.is_terminal() {
             return Ok(None);
         }
@@ -309,7 +311,7 @@ impl Worker {
             app,
             eid,
             inflight: None,
-            close_pending: close_requested_at.is_some() && e.state == ElectionState::Ready,
+            close_pending: close_request.is_some() && e.state == ElectionState::Ready,
             close_waiters: Vec::new(),
             batches,
             cmds,
@@ -330,7 +332,7 @@ impl Worker {
             just_rejected: None,
             recent: Default::default(),
             solo_turn: false,
-            close_requested_at,
+            close_request,
         }))
     }
 
@@ -420,7 +422,7 @@ impl Worker {
                 let r = self.on_extend(deadline_ms).await?;
                 let _ = reply.send(r);
             }
-            ElectionCmd::Close { reply } => self.on_close(reply).await?,
+            ElectionCmd::Close { sig, reply } => self.on_close(sig, reply).await?,
             ElectionCmd::Report {
                 from,
                 report,
@@ -848,7 +850,10 @@ impl Worker {
                 Err(e) => return self.db_failed("count held packages", &e),
             };
             let end_ms = i64::try_from(self.params.end.saturating_mul(1000)).unwrap_or(i64::MAX);
-            let from = self.close_requested_at.map_or(end_ms, |r| r.min(end_ms));
+            let from = self
+                .close_request
+                .as_ref()
+                .map_or(end_ms, |(r, _)| (*r).min(end_ms));
             let bound = from.saturating_add(ms(self.app.config.timeouts.tally_deadline));
             if held && now_ms() < bound {
                 // Answered now; the close runs from a later tick.
@@ -1205,11 +1210,11 @@ impl Worker {
                             return Ok(self.no_quorum());
                         }
                     }
-                    Some(ElectionCmd::Close { reply }) => {
+                    Some(ElectionCmd::Close { sig, reply }) => {
                         if self.state == ElectionState::Ready && now_secs() >= self.params.start {
-                            self.accept_close(reply).await?;
+                            self.accept_close(sig, reply).await?;
                         } else {
-                            self.on_close(reply).await?;
+                            self.on_close(sig, reply).await?;
                         }
                     }
                     Some(ElectionCmd::Tick) => {
@@ -1426,11 +1431,15 @@ impl Worker {
 
     // ------------------------------------------------------------ close and freeze
 
-    async fn on_close(&mut self, reply: oneshot::Sender<Result<ElectionState, ApiError>>) -> Step {
+    async fn on_close(
+        &mut self,
+        sig: Vec<u8>,
+        reply: oneshot::Sender<Result<ElectionState, ApiError>>,
+    ) -> Step {
         match self.state {
             // Run by `after_step`, once nothing is in flight.
             ElectionState::Ready if now_secs() >= self.params.start => {
-                self.accept_close(reply).await?;
+                self.accept_close(sig, reply).await?;
             }
             ElectionState::Ready | ElectionState::KeyCeremony => {
                 let _ = reply.send(Err(api_error(
@@ -1449,21 +1458,27 @@ impl Worker {
     /// resumes it; run by `after_step`.
     async fn accept_close(
         &mut self,
+        sig: Vec<u8>,
         reply: oneshot::Sender<Result<ElectionState, ApiError>>,
     ) -> Step {
-        let (eid, now) = (self.eid, now_ms());
+        let (eid, now, s) = (self.eid, now_ms(), sig.clone());
         if let Err(e) = self
             .app
             .db
-            .write(move |c| store::request_close(c, &eid, now))
+            .write(move |c| store::request_close(c, &eid, now, &s))
             .await
         {
             self.db_failed("store close request", &e)?;
         }
-        self.close_requested_at.get_or_insert(now);
+        self.close_request.get_or_insert((now, sig));
         self.close_pending = true;
         self.close_waiters.push(reply);
         Ok(())
+    }
+
+    /// The organizer's close signature that `TallyStart` carries, if the organizer closed.
+    fn close_sig(&self) -> Option<Vec<u8>> {
+        self.close_request.as_ref().map(|(_, sig)| sig.clone())
     }
 
     /// `Ready -> Closing`: reject queued batches, store the manifest, push `TallyStart` from the
@@ -1490,7 +1505,10 @@ impl Worker {
                 let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is closing")));
             }
         }
-        self.push_committee(&HubToWarden::TallyStart { manifest });
+        self.push_committee(&HubToWarden::TallyStart {
+            manifest,
+            close_sig: self.close_sig(),
+        });
         crash_point!(self, AfterTallyStart);
         Ok(())
     }
@@ -1766,7 +1784,7 @@ impl Worker {
 
     /// An organizer-signed later tally deadline (signature checked by the API): after the
     /// close, before the current deadline, later than it, at most `max_tally_deadline` after the
-    /// close.
+    /// close or `end`, whichever is first. Wardens keep the seed that long without being told.
     async fn on_extend(&mut self, deadline_ms: i64) -> Result<Result<i64, ApiError>, Stop> {
         let Some(closing_at) = self.closing_at else {
             return Ok(Err(api_error(
@@ -1782,11 +1800,14 @@ impl Worker {
         }
         let t = self.app.config.timeouts;
         let current = self.tally_deadline(closing_at);
-        let cap = closing_at.saturating_add(ms(t.max_tally_deadline));
+        let end_ms = i64::try_from(self.params.end.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let cap = closing_at
+            .min(end_ms)
+            .saturating_add(ms(t.max_tally_deadline));
         if now_ms() >= current || deadline_ms <= current || deadline_ms > cap {
             return Ok(Err(api_error(
                 ErrorCode::BadRequest,
-                "the new deadline must be later than the current one, set before it, within max_tally_deadline of the close",
+                "the new deadline must be later than the current one, set before it, within max_tally_deadline of the close or end",
             )));
         }
         let eid = self.eid;
@@ -2345,7 +2366,10 @@ impl Worker {
             Ok(reached) => {
                 if reached.is_some() {
                     self.theta_reached_at = reached;
+                    crash_point!(self, AfterThetaProvenPartial);
                 }
+                // Finished now, not at the next tick, which may come after the deadline.
+                self.maybe_finish(now).await?;
                 Ok(HubToWarden::Ok)
             }
             Err(HubError::Store(HubStoreError::InvalidState(s))) => {
@@ -2395,8 +2419,13 @@ impl Worker {
         if self.state == ElectionState::Ready {
             self.readmit_due = true;
         }
+        // A quorum of partials stored before the deadline (its stamp is written with the theta-th)
+        // still finishes after it, as after a restart.
+        let deadline = self.tally_deadline(closing_at);
+        let quorum_in_time = self.theta_reached_at.is_some_and(|t| t < deadline);
         if matches!(self.state, ElectionState::Closing | ElectionState::Tallying)
-            && now >= self.tally_deadline(closing_at)
+            && now >= deadline
+            && !quorum_in_time
         {
             return self.fail(FailReason::TallyTimeout).await;
         }
@@ -2432,26 +2461,30 @@ impl Worker {
         if partials.len() < usize::from(self.params.theta) {
             return Ok(());
         }
-        let reached = match self.theta_reached_at {
-            Some(t) => t,
-            None => {
-                // Recovered after a restart: the theta-th partial is in, the stamp is not.
-                match self
-                    .app
-                    .db
-                    .write(move |c| store::set_theta_reached(c, &eid, now))
-                    .await
-                {
-                    Ok(t) => {
-                        self.theta_reached_at = t;
-                        t.unwrap_or(now)
+        // Each partial of a verified election is proven over the certified counted set, so an
+        // extra one to cross-check adds nothing: it finishes on the theta-th.
+        if !self.params.verified() {
+            let reached = match self.theta_reached_at {
+                Some(t) => t,
+                None => {
+                    // Recovered after a restart: the theta-th partial is in, the stamp is not.
+                    match self
+                        .app
+                        .db
+                        .write(move |c| store::set_theta_reached(c, &eid, now))
+                        .await
+                    {
+                        Ok(t) => {
+                            self.theta_reached_at = t;
+                            t.unwrap_or(now)
+                        }
+                        Err(e) => return self.db_failed("theta stamp", &e),
                     }
-                    Err(e) => return self.db_failed("theta stamp", &e),
                 }
+            };
+            if now < reached.saturating_add(ms(self.app.config.timeouts.partial_grace)) {
+                return Ok(());
             }
-        };
-        if now < reached.saturating_add(ms(self.app.config.timeouts.partial_grace)) {
-            return Ok(());
         }
         match crate::tally::compute_result(&self.params, &partials) {
             Ok(result) => {
@@ -2580,9 +2613,14 @@ impl Worker {
                 match r {
                     Ok((m, s)) => {
                         if let Some(manifest) = m {
-                            self.app
-                                .sessions
-                                .push(&id, HubToWarden::TallyStart { manifest });
+                            let close_sig = self.close_sig();
+                            self.app.sessions.push(
+                                &id,
+                                HubToWarden::TallyStart {
+                                    manifest,
+                                    close_sig,
+                                },
+                            );
                         }
                         if self.state == ElectionState::Tallying && self.params.verified() {
                             self.resend_freeze(&id, index).await?;

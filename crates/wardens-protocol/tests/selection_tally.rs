@@ -81,7 +81,7 @@ fn tally_from_exactly_theta_partials_is_unchecked() {
     let p = partials(3, 5, &[7, 0, 123]);
     let out = compute_tally(3, 3, &[p[4].clone(), p[1].clone(), p[2].clone()]).unwrap();
     assert_eq!(out.tally, vec![7, 0, 123]);
-    assert_eq!(out.consistency, Consistency::Unchecked);
+    assert_eq!(out.consistency, Consistency::NoCrossCheck);
 }
 
 #[test]

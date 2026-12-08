@@ -1,5 +1,6 @@
 //! D8 secret destruction: AC-E9 (after Finished), AC-E15 (ceremony timeout), AC-E16 (tally
-//! timeout).
+//! timeout). A terminal state destroys a seed after a close the warden accepted, or past
+//! `end + max_tally_deadline`.
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
@@ -111,7 +112,7 @@ async fn ac_e09_secrets_destroyed_after_finished() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ac_e15_ceremony_timeout_destroys_seeds() {
+async fn ac_e15_ceremony_timeout_destroys_seeds_after_the_retention() {
     let mut hooks = vec![
         NodeHooks::default(),
         NodeHooks::default(),
@@ -163,6 +164,12 @@ async fn ac_e15_ceremony_timeout_destroys_seeds() {
         "warden 3 ignored the ceremony"
     );
     assert!(!c.seed_path(3, &eid).exists());
+    // The hub's word alone does not erase a seed before end + max_tally_deadline.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for i in [1, 2] {
+        assert!(c.seed_path(i, &eid).exists(), "warden {i} keeps its seed");
+        c.past_retention(i, &eid);
+    }
     for i in [1, 2] {
         let rho = c
             .captured_seed(i, &eid)
@@ -214,7 +221,9 @@ async fn ac_e16_tally_timeout_destroys_secrets() {
     assert_eq!(r.state, ElectionState::Failed(FailReason::TallyTimeout));
     assert!(r.result.is_none() && r.partials.is_empty());
     assert!(c.client().exclusions(&e.id).await.unwrap().set.is_none());
-    // Warden 1 got the ElectionFailed push; 2 and 3 learn it by polling after their restart.
+    // Warden 1 accepted the close, so the ElectionFailed push destroys its seed. Wardens 2 and
+    // 3 missed it: after their restart they poll the failure with the organizer's close
+    // signature, which proves the close.
     assert_destroyed(&c, 1, &e.id, &rhos[0]).await;
     for i in [2, 3] {
         assert!(c.seed_path(i, &e.id).exists(), "warden {i} was offline");

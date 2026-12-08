@@ -21,6 +21,7 @@ fn minimal_params(nu: u8, nf: u8) -> ElectionParams {
         organizer_pk: vec![],
         census_root: [0; 32],
         census_size: 1,
+        ballot_rules: [0x52; 32],
         committee: vec![[0; 32]; usize::from(nu)],
     }
 }

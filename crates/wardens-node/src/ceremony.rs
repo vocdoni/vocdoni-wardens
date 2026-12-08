@@ -14,6 +14,10 @@ fn check_request(core: &Core, params: &ElectionParams, sig: &[u8]) -> Result<u8,
     params
         .validate(&core.trusted, Some(now_secs()))
         .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;
+    if let Some(v) = &core.validator {
+        v.serves(params)
+            .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;
+    }
     params
         .verify_create_sig(sig)
         .map_err(|e| NodeError::refused(ErrorCode::BadSignature, e.to_string()))?;

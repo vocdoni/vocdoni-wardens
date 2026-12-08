@@ -9,7 +9,7 @@ use crate::error::{DecodeError, ParamsError};
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId, WardenId};
 
-pub const PARAMS_VERSION: u8 = 2;
+pub const PARAMS_VERSION: u8 = 3;
 pub const MAX_NU: u8 = 16;
 pub const MAX_FIELDS: u8 = 16;
 pub const MAX_CENSUS: u32 = 1_000_000;
@@ -42,6 +42,9 @@ pub struct ElectionParams {
     pub organizer_pk: Vec<u8>,
     pub census_root: Digest,
     pub census_size: u32,
+    /// Digest of the ballot rules a validator enforces, opaque here: the organizer signs one set
+    /// of rules per election, and a [`crate::validator::BallotValidator`] refuses any other.
+    pub ballot_rules: Digest,
     pub committee: Vec<WardenId>,
 }
 
@@ -172,7 +175,7 @@ impl ElectionParams {
     /// `canonical(params)` (D3 table).
     pub fn canonical(&self) -> Vec<u8> {
         let mut w =
-            Writer::with_capacity(160 + self.organizer_pk.len() + 32 * self.committee.len());
+            Writer::with_capacity(192 + self.organizer_pk.len() + 32 * self.committee.len());
         w.u8(self.version)
             .raw(&self.election_id)
             .raw(&self.organizer_nonce)
@@ -186,7 +189,8 @@ impl ElectionParams {
             .u8(self.flags)
             .var_bytes(&self.organizer_pk)
             .raw(&self.census_root)
-            .u32(self.census_size);
+            .u32(self.census_size)
+            .raw(&self.ballot_rules);
         for id in &self.committee {
             w.raw(id);
         }
@@ -213,6 +217,7 @@ impl ElectionParams {
         let organizer_pk = r.var_bytes(USER_PK_LEN)?.to_vec();
         let census_root = r.array()?;
         let census_size = r.u32()?;
+        let ballot_rules = r.array()?;
         let mut committee = Vec::with_capacity(usize::from(nu));
         for _ in 0..nu {
             committee.push(r.array()?);
@@ -233,6 +238,7 @@ impl ElectionParams {
             organizer_pk,
             census_root,
             census_size,
+            ballot_rules,
             committee,
         })
     }

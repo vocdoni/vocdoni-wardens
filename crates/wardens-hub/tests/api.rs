@@ -900,10 +900,18 @@ async fn close_before_start_is_invalid_state_and_idempotent_after() {
             })
             .await
             .unwrap();
-        let HubToWarden::TallyStart { manifest } = m else {
+        let HubToWarden::TallyStart {
+            manifest,
+            close_sig,
+        } = m
+        else {
             unreachable!()
         };
         assert_eq!(manifest.batch_count, 1);
+        // The organizer's close request goes to the wardens, which check it themselves.
+        org.params
+            .verify_close_sig(close_sig.as_deref().unwrap())
+            .unwrap();
     }
     // Idempotent in Closing or later: returns the current state.
     let r: CloseResponse = c.http.post_ok(&close, &org.close()).await;
@@ -1030,4 +1038,41 @@ async fn an_unverified_batch_over_the_byte_cap_is_refused_before_admission() {
         .await;
     assert_eq!(r.certificate.batch_no, 0);
     c.kill().await;
+}
+
+/// A validator that serves no election.
+struct ServesNothing;
+
+impl wardens_protocol::validator::BallotValidator for ServesNothing {
+    fn check(
+        &self,
+        _: &wardens_protocol::params::ElectionParams,
+        _: &wardens_protocol::package::Package,
+        _: u64,
+        _: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Ok(())
+    }
+
+    fn serves(
+        &self,
+        _: &wardens_protocol::params::ElectionParams,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Err(wardens_protocol::validator::ValidityError::Invalid(
+            "not an election this hub serves".into(),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_election_the_validator_does_not_serve_is_not_created() {
+    let c = Cluster::start("api_not_served", 3, |cfg| {
+        cfg.validator = Some(Arc::new(ServesNothing));
+    })
+    .await;
+    let mut org = Org::new(30, &ElectionSpec::new(3, 2, 2, 2, 3));
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &org.create()).await;
+    assert_eq!((s, e.code), (400, ErrorCode::InvalidParams));
+    let (s, _) = c.http.get(&routes::election(&org.eid())).await;
+    assert_eq!(s, 404, "nothing stored");
 }

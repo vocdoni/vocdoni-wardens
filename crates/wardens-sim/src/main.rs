@@ -233,6 +233,7 @@ async fn drive(
         end: now + 24 * 3600,
         allow_theta_one: false,
         verified: false,
+        ballot_rules: [0x52; 32],
         committee: None,
     };
     let params = organizer.create_election(spec, census, &trusted).await?;

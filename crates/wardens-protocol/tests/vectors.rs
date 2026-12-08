@@ -60,6 +60,7 @@ fn generate() -> String {
         organizer_pk,
         census_root: census_root(&census).unwrap(),
         census_size: 2,
+        ballot_rules: [0x52; 32],
         committee: wardens.iter().map(|w| warden_id(&w.public_key())).collect(),
     };
     params.validate(&trusted, None).unwrap();

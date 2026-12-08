@@ -22,7 +22,7 @@ use wardens_protocol::package::{
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, sign_create, voter_id, warden_id,
+    compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage};
@@ -80,6 +80,8 @@ pub fn trusted_all() -> TrustedWardens {
 pub struct Election {
     pub params: ElectionParams,
     pub organizer_sig: Vec<u8>,
+    /// The organizer's close request, as `TallyStart` carries it.
+    pub close_sig: Vec<u8>,
     pub voters: Vec<UserSigningKey>,
     /// Weight 1 each, sorted by voter id.
     pub census: Vec<CensusEntry>,
@@ -177,12 +179,14 @@ fn election_weighted(
         organizer_pk,
         census_root: census_root(&census).unwrap(),
         census_size: census.len() as u32,
+        ballot_rules: [0x52; 32],
         committee: members
             .iter()
             .map(|&i| warden_id(&warden_sk(i).public_key()))
             .collect(),
     };
     let organizer_sig = sign_create(&params, &organizer, &mut r).unwrap();
+    let close_sig = sign_close(&params.election_id, &organizer, &mut r).unwrap();
     let seeds = members
         .iter()
         .map(|&i| (i != 0).then(|| KemSeed::generate(&mut r)))
@@ -190,6 +194,7 @@ fn election_weighted(
     Election {
         params,
         organizer_sig,
+        close_sig,
         voters,
         census,
         members: members.to_vec(),
@@ -388,7 +393,7 @@ pub fn open_verified_node(dir: &Path, hub: &FakeHub, e: &Election) -> Node<FakeH
 
 pub fn test_timeouts() -> NodeTimeouts {
     NodeTimeouts {
-        unreachable_destroy_after: Duration::from_secs(1),
+        max_tally_deadline: Duration::from_secs(1),
         ..NodeTimeouts::default()
     }
 }
@@ -408,6 +413,7 @@ impl Harness {
                 key_set: None,
                 batch_count: 0,
                 log_head: None,
+                close_sig: None,
             })
         });
         let node = open_node(&dir, &hub, trusted_all());
@@ -570,18 +576,26 @@ impl Harness {
         }
     }
 
-    /// Closes on the hub side and sends TallyStart; returns the node's report.
+    /// The `TallyStart` of an organizer close of `m`, as the hub sends it.
+    pub fn close_push(&self, m: FinalManifest) -> HubToWarden {
+        HubToWarden::TallyStart {
+            manifest: m,
+            close_sig: Some(self.e.close_sig.clone()),
+        }
+    }
+
+    /// Closes on the hub side (an organizer close) and sends TallyStart; returns the node's
+    /// report.
     pub async fn tally_start(&mut self) -> ExclusionReport {
         let m = self.manifest();
+        let sig = self.e.close_sig.clone();
         self.hub.with(|s| {
             s.manifest = Some(m.clone());
-            s.info.as_mut().unwrap().state = ElectionState::Closing;
+            let info = s.info.as_mut().unwrap();
+            info.state = ElectionState::Closing;
+            info.close_sig = Some(sig);
         });
-        match self
-            .node
-            .handle_push(HubToWarden::TallyStart { manifest: m })
-            .await
-        {
+        match self.node.handle_push(self.close_push(m)).await {
             Some(WardenToHub::ExclusionReport(r)) => r,
             other => panic!("expected ExclusionReport, got {other:?}"),
         }
@@ -592,15 +606,16 @@ impl Harness {
     /// and its complaint proofs, from the node's database, in list order.
     pub async fn tally_start_ready(&mut self) -> (Ready, Vec<Vec<u8>>) {
         let m = self.manifest();
+        let sig = self.e.close_sig.clone();
         self.hub.with(|s| {
             s.manifest = Some(m.clone());
-            s.info.as_mut().unwrap().state = ElectionState::Closing;
+            let info = s.info.as_mut().unwrap();
+            info.state = ElectionState::Closing;
+            info.close_sig = Some(sig);
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
-            let push = HubToWarden::TallyStart {
-                manifest: m.clone(),
-            };
+            let push = self.close_push(m.clone());
             match self.node.handle_push(push).await {
                 Some(WardenToHub::Ready(ready)) => {
                     let proofs = ready

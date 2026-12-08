@@ -1,10 +1,12 @@
-//! D7.0 reconciliation and D8 destruction (terminal push or poll, 24 h fallback, start-up).
+//! D7.0 reconciliation and D8 destruction (terminal push or poll after an authorized close, hard
+//! expiry at end + max_tally_deadline, start-up).
 use wardens_protocol::ElectionId;
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{WardenToHub, hex32};
+use wardens_protocol::wire::{ErrorCode, WardenToHub, hex32};
 
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
+use crate::tally::CLOSE_SKEW;
 use crate::{Core, Node, Outcome, blocking, now_secs, store};
 
 /// Batches a live, already synced warden may lag before reconciliation catches up.
@@ -61,17 +63,45 @@ impl Core {
         }
         Ok(())
     }
+
+    /// A terminal state from the hub destroys the seed only after an authorized close: one this
+    /// warden accepted, or one it could accept now (`close_sig` verifies, or `end - CLOSE_SKEW`
+    /// has passed). Before that the hub alone cannot erase it. Returns whether it was destroyed.
+    pub(crate) fn destroy_if_closed(
+        &self,
+        eid: &ElectionId,
+        state: ElectionState,
+        close_sig: Option<&[u8]>,
+    ) -> Result<bool, NodeError> {
+        let row = self.with_db(|c| store::election(c, eid))?;
+        if let Some(row) = row {
+            let closed = self.with_db(|c| store::bound_manifest(c, eid))?.is_some();
+            let authorized = now_secs().saturating_add(CLOSE_SKEW) >= row.end_time
+                || close_sig.is_some_and(|s| row.params.verify_close_sig(s).is_ok());
+            if !closed && !authorized {
+                return Ok(false);
+            }
+        }
+        self.destroy_election(eid, Some(state))?;
+        Ok(true)
+    }
 }
 
 impl<A: HubApi> Node<A> {
-    /// `Finished` / `ElectionFailed`: destroy the election's secrets, answer `Ok`.
+    /// `Finished` / `ElectionFailed`: destroy the election's secrets if
+    /// [`Core::destroy_if_closed`] allows it, answer `Ok`; otherwise refuse and keep them.
     pub(crate) async fn on_terminal(
         &self,
         eid: ElectionId,
         state: ElectionState,
     ) -> Result<Outcome, NodeError> {
         let core = self.core.clone();
-        blocking(move || core.destroy_election(&eid, Some(state))).await?;
+        if !blocking(move || core.destroy_if_closed(&eid, state, None)).await? {
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "no authorized close before end; the seed is kept",
+            ));
+        }
         Ok(Outcome::Reply(WardenToHub::Ok))
     }
 
@@ -155,24 +185,23 @@ impl<A: HubApi> Node<A> {
             blocking(move || core.destroy_election(&eid, None)).await?;
             return Ok(Vec::new());
         }
-        let info = match self.api.election(&eid).await {
-            Ok(info) => info,
-            Err(e) => {
-                let limit = row
-                    .end_time
-                    .saturating_add(self.core.timeouts.unreachable_destroy_after.as_secs());
-                if now_secs() > limit {
-                    tracing::warn!(election = %hex32(&eid), error = %e,
-                        "hub unreachable past end + unreachable_destroy_after; destroying seed");
-                    let core = self.core.clone();
-                    blocking(move || core.destroy_election(&eid, None)).await?;
-                    return Ok(Vec::new());
-                }
-                return Err(e);
-            }
-        };
+        // D8 hard expiry: past end + max_tally_deadline the seed goes, whatever the hub says or
+        // whether it answers at all.
+        let limit = row
+            .end_time
+            .saturating_add(self.core.timeouts.max_tally_deadline.as_secs());
+        if now_secs() > limit {
+            tracing::warn!(election = %hex32(&eid), "past end + max_tally_deadline; destroying seed");
+            let core = self.core.clone();
+            blocking(move || core.destroy_election(&eid, None)).await?;
+            return Ok(Vec::new());
+        }
+        let info = self.api.election(&eid).await?;
         if info.state.is_terminal() {
-            self.on_terminal(eid, info.state).await?;
+            let (core, state, sig) = (self.core.clone(), info.state, info.close_sig);
+            if !blocking(move || core.destroy_if_closed(&eid, state, sig.as_deref())).await? {
+                tracing::debug!(election = %hex32(&eid), "hub reports a terminal state without an authorized close; seed kept");
+            }
             return Ok(Vec::new());
         }
         // Preflight F13: a halted election sends nothing, including stored outputs. It still
@@ -185,13 +214,7 @@ impl<A: HubApi> Node<A> {
                 "hub serves different params for this election".into(),
             ));
         }
-        if matches!(info.state, ElectionState::Closing | ElectionState::Tallying)
-            && !row.closing_seen
-        {
-            self.core
-                .db(move |c| store::set_closing_seen(c, &eid))
-                .await?;
-        }
+        // Closing or Tallying from the hub latches nothing: only a close accepted here does.
         let reply = |o: Outcome| match o {
             Outcome::Reply(m) => vec![m],
             Outcome::Silent => Vec::new(),
@@ -227,13 +250,15 @@ impl<A: HubApi> Node<A> {
                 Ok(Vec::new())
             }
             ElectionState::Closing => match self.api.manifest(&eid).await? {
-                Some(m) => Ok(reply(self.on_tally_start(&m).await?)),
+                Some(m) => Ok(reply(
+                    self.on_tally_start(&m, info.close_sig.as_deref()).await?,
+                )),
                 None => Ok(Vec::new()),
             },
             ElectionState::Tallying => {
                 let mut out = Vec::new();
                 if let Some(m) = self.api.manifest(&eid).await? {
-                    let o = self.on_tally_start(&m).await?;
+                    let o = self.on_tally_start(&m, info.close_sig.as_deref()).await?;
                     // A late Ready or progress still goes to the hub; a report is not needed.
                     if row.params.verified() {
                         out.extend(reply(o));

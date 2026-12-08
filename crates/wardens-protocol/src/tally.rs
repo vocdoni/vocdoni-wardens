@@ -496,8 +496,9 @@ pub fn accumulate(sums: &mut [Fp], shares: &[Fp]) {
 pub enum Consistency {
     /// More than theta partials, all on one polynomial.
     Consistent,
-    /// Exactly theta partials: nothing to cross-check.
-    Unchecked,
+    /// Exactly theta partials: no further point to cross-check them against (each is proven
+    /// in a verified election).
+    NoCrossCheck,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,7 +554,7 @@ pub fn compute_tally(
     Ok(TallyOutcome {
         tally: tally.iter().map(|v| v.value()).collect(),
         consistency: if rest.is_empty() {
-            Consistency::Unchecked
+            Consistency::NoCrossCheck
         } else {
             Consistency::Consistent
         },

@@ -68,6 +68,8 @@ pub struct ClusterConfig {
     pub complaints: bool,
     /// Per-warden complaint prover overrides (a slow warden).
     pub complaint_provers: Vec<(usize, Arc<dyn wardens_protocol::complaint::ComplaintProver>)>,
+    /// Every warden's proving budget (`None`: the machine's default).
+    pub proving_slots: Option<usize>,
 }
 
 /// Node timeouts used by every test: fast reconnects and a 1 s reconciliation poll.
@@ -76,7 +78,7 @@ pub fn node_timeouts() -> NodeTimeouts {
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(500),
         reconcile_interval: Duration::from_secs(1),
-        unreachable_destroy_after: Duration::from_secs(24 * 3600),
+        max_tally_deadline: Duration::from_secs(24 * 3600),
         http_timeout: super::util::sc(Duration::from_secs(20)),
         progress_interval: Duration::from_millis(500),
         complaint_retry: Duration::from_millis(200),
@@ -107,6 +109,7 @@ impl ClusterConfig {
             skip_admission: false,
             complaints: false,
             complaint_provers: Vec::new(),
+            proving_slots: None,
         }
     }
 }
@@ -274,6 +277,9 @@ impl Cluster {
             }
             if let Some((_, p)) = cfg.complaint_provers.iter().find(|(w, _)| *w == i) {
                 config.complaint_prover = Some(p.clone());
+            }
+            if let Some(n) = cfg.proving_slots {
+                config.proving_slots = n;
             }
             let hooks = cfg.node_hooks.get(i - 1).cloned().unwrap_or_default();
             config.hooks = with_capture(hooks, i, &seeds);
@@ -495,6 +501,20 @@ impl Cluster {
         .expect("open warden db")
     }
 
+    /// Moves warden `i`'s election past `end + max_tally_deadline`, after which a terminal state
+    /// destroys its seed without a close the warden accepted.
+    pub fn past_retention(&self, i: usize, id: &ElectionId) {
+        let db = rusqlite::Connection::open(self.warden_data_dir(i).join(wardens_node::DB_FILE))
+            .expect("open warden db");
+        db.busy_timeout(Duration::from_secs(10))
+            .expect("busy timeout");
+        db.execute(
+            "UPDATE elections SET end_time = 0 WHERE election_id = ?1",
+            [id.as_slice()],
+        )
+        .expect("move end_time");
+    }
+
     /// `ρ_i` as captured by the `on_seed_written` hook.
     pub fn captured_seed(&self, i: usize, id: &ElectionId) -> Option<[u8; 64]> {
         self.seeds
@@ -613,6 +633,7 @@ impl Cluster {
             end: now + window_s,
             allow_theta_one: false,
             verified: false,
+            ballot_rules: [0x52; 32],
             committee: Some(committee.iter().map(|i| warden_wid(*i)).collect()),
         }
     }

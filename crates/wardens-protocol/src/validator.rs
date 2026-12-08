@@ -13,7 +13,8 @@ pub enum ValidityError {
 }
 
 pub trait BallotValidator: Send + Sync {
-    /// `weight` is the voter's census weight; a proof made for another weight must fail.
+    /// `weight` is the voter's census weight; a proof made for another weight must fail. A
+    /// validator refuses `params` whose `ballot_rules` are not the rules it checks.
     fn check(
         &self,
         params: &ElectionParams,
@@ -21,6 +22,12 @@ pub trait BallotValidator: Send + Sync {
         weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError>;
+
+    /// Whether this validator serves an election with `params`. The hub refuses to create, and a
+    /// warden to key, an election it does not serve, before any ballot or key exists.
+    fn serves(&self, _params: &ElectionParams) -> Result<(), ValidityError> {
+        Ok(())
+    }
 }
 
 /// Accepts every well-formed package that carries no proof: the hub's default. It ignores the

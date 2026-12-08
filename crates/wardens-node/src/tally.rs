@@ -31,10 +31,14 @@ use zeroize::Zeroizing;
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
 use crate::store::{self, Binding, ElectionRow, OutputKind, Status, StoreError};
-use crate::{Core, Node, Outcome, blocking, locked};
+use crate::{Core, Node, Outcome, blocking, locked, now_secs};
 
 /// Complaint proofs fetched and checked at once while checking a freeze request.
 const COMPLAINT_CHECKS: usize = 4;
+
+/// Seconds a warden's clock may run behind the hub's: without the organizer's signature it
+/// accepts a close from `params.end - CLOSE_SKEW` on, so the hub can close at most this early.
+pub const CLOSE_SKEW: u64 = 60;
 
 fn conflicting(detail: &str) -> NodeError {
     NodeError::refused(ErrorCode::ConflictingTallyInput, detail)
@@ -173,9 +177,11 @@ fn tally_and_publish(
             }
             match (proving, witness) {
                 (Some((prover, csd)), Some(w)) => {
+                    let slots = core.budget.acquire(core.budget.tally_weight());
                     let proof = prover
                         .prove(&row.params, index, &csd, &w.entries, &w.keys, &sums)
                         .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))?;
+                    drop(slots);
                     drop(w);
                     if proof.len() > MAX_TALLY_PROOF_BYTES {
                         return Err(NodeError::refused(
@@ -330,38 +336,87 @@ impl<A: HubApi> Node<A> {
         blocking(move || core.open_unopened(&eid, None)).await
     }
 
-    pub(crate) async fn on_tally_start(&self, m: &FinalManifest) -> Result<Outcome, NodeError> {
+    /// Accepts the close of `m`'s election once (D7.8 rule 2): only with the organizer's close
+    /// signature or from `params.end - CLOSE_SKEW` on, and only for a manifest this warden's
+    /// log reaches, so a refused request binds nothing. A later different manifest halts.
+    async fn accept_close(
+        &self,
+        m: &FinalManifest,
+        close_sig: Option<&[u8]>,
+    ) -> Result<ElectionRow, NodeError> {
         let eid = m.election_id;
-        let manifest = m.clone();
-        let (row, binding) = self
+        let (row, bound) = self
             .core
             .db(move |c| {
                 let Some(row) = store::election(c, &eid)? else {
                     return Ok(None);
                 };
-                if row.halted {
-                    return Ok(Some((row, Binding::Conflict)));
-                }
-                // D7.8 rule 2: the first TallyStart binds the manifest.
-                let b = store::bind_manifest(c, &manifest)?;
-                if b != Binding::Conflict {
-                    store::set_closing_seen(c, &eid)?;
-                    if matches!(
-                        row.hub_state,
-                        ElectionState::KeyCeremony | ElectionState::Ready
-                    ) {
-                        store::set_hub_state(c, &eid, ElectionState::Closing)?;
-                    }
-                }
-                Ok(Some((row, b)))
+                Ok(Some((row, store::bound_manifest(c, &eid)?.is_some())))
             })
             .await?
             .ok_or_else(|| NodeError::refused(ErrorCode::NotFound, "unknown election"))?;
-        if binding == Binding::Conflict {
+        if row.halted {
             return Err(conflicting(
                 "manifest differs from the bound one; election halted",
             ));
         }
+        if !bound {
+            let (params, sig) = (row.params.clone(), close_sig.map(<[u8]>::to_vec));
+            let signed =
+                blocking(move || Ok(sig.is_some_and(|s| params.verify_close_sig(&s).is_ok())))
+                    .await?;
+            if !signed && now_secs().saturating_add(CLOSE_SKEW) < row.end_time {
+                return Err(NodeError::refused(
+                    ErrorCode::InvalidState,
+                    "close before end without the organizer's signature; nothing bound",
+                ));
+            }
+            self.ensure_at_manifest(eid, m.batch_count, m.manifest_head)
+                .await?;
+        }
+        let (manifest, hub_state) = (m.clone(), row.hub_state);
+        let binding = self
+            .core
+            .db(move |c| {
+                // Rechecked under the DB lock, so no commit lands between the check and the bind.
+                let at = store::election(c, &eid)?
+                    .and_then(|r| r.genesis)
+                    .map(|g| store::committed_count_and_head(c, &eid, &g))
+                    .transpose()?;
+                if store::bound_manifest(c, &eid)?.is_none()
+                    && at != Some((manifest.batch_count, manifest.manifest_head))
+                {
+                    return Ok(None);
+                }
+                let b = store::bind_manifest(c, &manifest)?;
+                if b != Binding::Conflict {
+                    store::set_closing_seen(c, &eid)?;
+                    if matches!(hub_state, ElectionState::KeyCeremony | ElectionState::Ready) {
+                        store::set_hub_state(c, &eid, ElectionState::Closing)?;
+                    }
+                }
+                Ok(Some(b))
+            })
+            .await?;
+        match binding {
+            None => Err(NodeError::refused(
+                ErrorCode::Conflict,
+                "local log does not match the final manifest; nothing bound",
+            )),
+            Some(Binding::Conflict) => Err(conflicting(
+                "manifest differs from the bound one; election halted",
+            )),
+            Some(_) => Ok(row),
+        }
+    }
+
+    pub(crate) async fn on_tally_start(
+        &self,
+        m: &FinalManifest,
+        close_sig: Option<&[u8]>,
+    ) -> Result<Outcome, NodeError> {
+        let eid = m.election_id;
+        let row = self.accept_close(m, close_sig).await?;
         if let Some(bytes) = self.core.db(move |c| store::stored_report(c, &eid)).await? {
             return Ok(Outcome::Reply(decode(&bytes)?));
         }
@@ -709,10 +764,11 @@ impl<A: HubApi> Node<A> {
         Ok((freeze, opens))
     }
 
-    /// `TallyStart` before a freeze check. A manifest conflict stops; a failed Ready (no
-    /// prover, a proving error) does not: this warden can still check, ack or abstain.
+    /// `TallyStart` before a freeze check. A refused close or a manifest conflict stops; a failed
+    /// Ready (no prover, a proving error) does not: this warden can still check, ack or abstain.
     async fn tally_start_for_freeze(&self, m: &FinalManifest) -> Result<(), NodeError> {
-        match self.on_tally_start(m).await {
+        self.accept_close(m, None).await?;
+        match self.on_tally_start(m, None).await {
             Ok(_) => Ok(()),
             Err(NodeError::Stopped) => Err(NodeError::Stopped),
             Err(e) if e.code() == ErrorCode::ConflictingTallyInput => Err(e),

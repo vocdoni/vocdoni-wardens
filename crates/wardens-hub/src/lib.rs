@@ -216,7 +216,7 @@ impl AppState {
     }
 }
 
-/// Binds `config.listen` (port 0 allowed), opens/migrates the DB, resumes every non-terminal
+/// Binds `config.listen` (port 0 allowed), opens the DB, resumes every non-terminal
 /// election (spawns its worker, re-runs the tick at once), then serves and starts the scheduler.
 pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     // Wardens refuse larger custody offers, so a larger limit would only produce failed batches.

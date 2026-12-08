@@ -30,7 +30,8 @@ pub use trusted::load_trusted_wardens;
 pub use verifier::{
     CountedReceipt, ElectionData, TallyEvidence, VerifiedElectionData, VerifiedOutcome,
     fetch_election_data, fetch_verified_election_data, verify_ballot_counted,
-    verify_certificate_offline, verify_election, verify_election_data, verify_rejection,
-    verify_verified_election, verify_verified_election_data,
+    verify_ballot_counted_online, verify_certificate_offline, verify_election,
+    verify_election_data, verify_rejection, verify_verified_election,
+    verify_verified_election_data,
 };
 pub use voter::{Voter, VoterPolicy, fetch_verified_key_set, fetch_verified_key_set_with_policy};
