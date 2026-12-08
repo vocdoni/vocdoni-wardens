@@ -250,6 +250,26 @@ fn any_other_schema_version_is_refused() {
         assert!(matches!(open(&path), Err(StoreError::Schema(_))), "{v}");
     }
 
+    // A version 6 database as that release wrote it: its params lack `ballot_rules`.
+    let v6 = dir.join("v6-row.db");
+    let p = params_fixture();
+    let c = p.canonical();
+    let tail = 32 * p.committee.len();
+    let mut old = [&c[..c.len() - tail - 32], &c[c.len() - tail..]].concat();
+    old[0] = 2;
+    assert!(wardens_protocol::params::ElectionParams::decode_canonical(&old).is_err());
+    {
+        let conn = open(&v6).unwrap();
+        conn.execute(
+            "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+             VALUES (?1, ?2, x'00', 1, x'00', 0, 'ready', 0)",
+            params![p.election_id.as_slice(), old],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
+    }
+    assert!(matches!(open(&v6), Err(StoreError::Schema(_))));
+
     let unknown = dir.join("unknown.db");
     rusqlite::Connection::open(&unknown)
         .unwrap()
@@ -416,24 +436,7 @@ fn the_census_is_stored_with_the_election() {
     let eid = [6u8; 32];
     let mut conn = node_with_election(&dir, eid);
     assert!(!has_census(&conn, &eid).unwrap(), "stored without one");
-    let params = wardens_protocol::params::ElectionParams {
-        version: wardens_protocol::params::PARAMS_VERSION,
-        election_id: [7; 32],
-        organizer_nonce: [0; 32],
-        nu: 1,
-        theta: 1,
-        quorum_q: 1,
-        num_fields: 1,
-        max_value: 1,
-        start: 0,
-        end: 1,
-        flags: 0,
-        organizer_pk: vec![],
-        census_root: [0; 32],
-        census_size: 2,
-        ballot_rules: [0x52; 32],
-        committee: vec![[0; 32]],
-    };
+    let params = params_fixture();
     let entries = vec![
         CensusEntry::unit([1; 32]),
         CensusEntry {
@@ -455,4 +458,25 @@ fn the_census_is_stored_with_the_election() {
         .is_err(),
         "a weight is at least 1"
     );
+}
+
+fn params_fixture() -> wardens_protocol::params::ElectionParams {
+    wardens_protocol::params::ElectionParams {
+        version: wardens_protocol::params::PARAMS_VERSION,
+        election_id: [7; 32],
+        organizer_nonce: [0; 32],
+        nu: 1,
+        theta: 1,
+        quorum_q: 1,
+        num_fields: 1,
+        max_value: 1,
+        start: 0,
+        end: 1,
+        flags: 0,
+        organizer_pk: vec![],
+        census_root: [0; 32],
+        census_size: 2,
+        ballot_rules: [0x52; 32],
+        committee: vec![[0; 32]],
+    }
 }
