@@ -2366,7 +2366,10 @@ impl Worker {
             Ok(reached) => {
                 if reached.is_some() {
                     self.theta_reached_at = reached;
+                    crash_point!(self, AfterThetaProvenPartial);
                 }
+                // Finished now, not at the next tick, which may come after the deadline.
+                self.maybe_finish(now).await?;
                 Ok(HubToWarden::Ok)
             }
             Err(HubError::Store(HubStoreError::InvalidState(s))) => {
@@ -2416,8 +2419,13 @@ impl Worker {
         if self.state == ElectionState::Ready {
             self.readmit_due = true;
         }
+        // A quorum of partials stored before the deadline (its stamp is written with the theta-th)
+        // still finishes after it, as after a restart.
+        let deadline = self.tally_deadline(closing_at);
+        let quorum_in_time = self.theta_reached_at.is_some_and(|t| t < deadline);
         if matches!(self.state, ElectionState::Closing | ElectionState::Tallying)
-            && now >= self.tally_deadline(closing_at)
+            && now >= deadline
+            && !quorum_in_time
         {
             return self.fail(FailReason::TallyTimeout).await;
         }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use wardens_hub::hooks::FreezeAttack;
+use wardens_hub::hooks::{FreezeAttack, HubCrashPoint, HubHooks};
 use wardens_node::hooks::NodeHooks;
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, counted_set_digest};
@@ -1377,4 +1377,69 @@ impl wardens_protocol::complaint::ComplaintVerifier for RefuseComplaints {
             "refused".into(),
         ))
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_quorum_stored_before_the_deadline_finishes_after_it() {
+    // The hub stores the theta-th proven partial before tally_deadline and crashes before it
+    // finishes; it is back only after the deadline, and that quorum, not the timeout, decides.
+    let mut cfg = verified_cluster(3, Duration::from_secs(20));
+    let deadline = sc(Duration::from_secs(6));
+    cfg.hub.tally_deadline = deadline;
+    cfg.hub_hooks = HubHooks {
+        crash_at: Some(HubCrashPoint::AfterThetaProvenPartial),
+    };
+    let mut c = Cluster::start("vt-deadline", cfg).await;
+    let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
+    let votes: Vec<Vote> = (0..3).map(|n| (n, vec![1])).collect();
+    c.submit(&e, with_proofs(build_ballots(&e.keys, &votes).await))
+        .await;
+    c.close(&e).await;
+    c.wait_hub_crashed(sc(Duration::from_secs(60))).await;
+    c.kill_hub().await;
+    let (closing_at, reached): (i64, i64) = hub_db(&c)
+        .query_row(
+            "SELECT closing_at, theta_reached_at FROM elections WHERE election_id = ?1",
+            [e.id.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let deadline_ms = closing_at + i64::try_from(deadline.as_millis()).unwrap();
+    assert!(
+        reached < deadline_ms,
+        "the quorum is stored before the deadline"
+    );
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let wait = deadline_ms + 500 - now_ms;
+    if wait > 0 {
+        tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+    }
+    c.restart_hub().await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_eq!(r.result.as_ref().unwrap().tally, vec![3]);
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_election_finishes_on_the_theta_th_proven_partial_without_a_tick() {
+    // With no tick in the test's lifetime, only the accepted partial itself can finish it.
+    let mut cfg = verified_cluster(3, Duration::from_secs(20));
+    cfg.hub.tick = Duration::from_secs(3600);
+    let c = Cluster::start("vt-no-tick", cfg).await;
+    let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
+    let votes: Vec<Vote> = (0..3).map(|n| (n, vec![1])).collect();
+    c.submit(&e, with_proofs(build_ballots(&e.keys, &votes).await))
+        .await;
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(30))).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_eq!(r.result.as_ref().unwrap().tally, vec![3]);
+    c.shutdown().await;
 }
