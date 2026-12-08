@@ -217,13 +217,7 @@ impl<A: HubApi> Node<A> {
                 "hub serves different params for this election".into(),
             ));
         }
-        if matches!(info.state, ElectionState::Closing | ElectionState::Tallying)
-            && !row.closing_seen
-        {
-            self.core
-                .db(move |c| store::set_closing_seen(c, &eid))
-                .await?;
-        }
+        // Closing or Tallying from the hub latches nothing: only a close accepted here does.
         let reply = |o: Outcome| match o {
             Outcome::Reply(m) => vec![m],
             Outcome::Silent => Vec::new(),

@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS elections (
     genesis           BLOB,                       -- log_head_genesis from the verified key set (NULL until Ready)
     end_time          INTEGER NOT NULL,
     hub_state         TEXT NOT NULL,              -- last observed ElectionState::as_db_str()
-    closing_seen      INTEGER NOT NULL DEFAULT 0, -- 1 once Closing or later was seen: refuse offers
+    closing_seen      INTEGER NOT NULL DEFAULT 0, -- 1 once a close was accepted here: refuse offers
     halted            INTEGER NOT NULL DEFAULT 0, -- 1 after ConflictingTallyInput: publish nothing more
     secrets_destroyed INTEGER NOT NULL DEFAULT 0,
     created_at        INTEGER NOT NULL

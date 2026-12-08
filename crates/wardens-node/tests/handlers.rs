@@ -337,6 +337,36 @@ async fn offers_rejected_after_closing_seen() {
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 1);
 }
 
+/// A hub that advertises an unsigned close before `end` cannot switch custody off: the warden
+/// latches nothing, and after the hub goes back to Ready and a restart it still acks.
+#[tokio::test]
+async fn an_unsigned_early_closing_poll_does_not_disable_custody() {
+    let mut h = Harness::new("early_closing_poll", election(&[0, 1, 2], 2, 2, 1, 3, 27));
+    h.ready().await;
+    let b0 = vec![h.ballot(0, &[1])];
+    h.commit(b0).await;
+    let m = h.manifest();
+    h.hub.with(|s| {
+        s.manifest = Some(m);
+        s.info.as_mut().unwrap().state = ElectionState::Closing;
+    });
+    assert!(h.node.reconcile_all().await.is_empty());
+    assert_eq!(h.count("SELECT closing_seen FROM elections"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_manifest"), 0);
+    h.hub.with(|s| {
+        s.manifest = None;
+        s.info.as_mut().unwrap().state = ElectionState::Ready;
+    });
+    let restarted = open_node(&h.dir, &h.hub, trusted_all());
+    drop(std::mem::replace(&mut h.node, restarted));
+    let b1 = vec![h.ballot(1, &[1])];
+    h.commit(b1).await;
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
+        2
+    );
+}
+
 #[tokio::test]
 async fn tally_start_reports_bad_transport_packages() {
     let mut h = Harness::new("tally_start_report", election(&[0, 1, 2], 2, 2, 1, 4, 10));
@@ -845,11 +875,11 @@ async fn reconcile_reports_and_publishes_from_polled_state() {
         h.count("SELECT COUNT(*) FROM batches WHERE committed = 1"),
         1
     );
-    // Closing polled before the manifest is served: offers are refused from now on.
+    // Closing polled before the manifest is served latches nothing.
     h.hub
         .with(|s| s.info.as_mut().unwrap().state = ElectionState::Closing);
     assert!(h.node.reconcile_all().await.is_empty());
-    assert_eq!(h.count("SELECT closing_seen FROM elections"), 1);
+    assert_eq!(h.count("SELECT closing_seen FROM elections"), 0);
     // Closing before end without the organizer's close request: refused, nothing bound.
     let m = h.manifest();
     h.hub.with(|s| {
