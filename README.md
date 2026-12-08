@@ -1050,12 +1050,11 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   `transfer_idle` (60 s, served in arrival order) drops its transfer with `Busy` and the session
   stays; the warden sends it again at its next reconciliation. A transfer whose next chunk does
   not arrive within `transfer_idle`, or that is not complete within `transfer_deadline` (15 min),
-  is dropped with its session. A tally proof takes at most 512 MiB (`MAX_TALLY_PROOF_BYTES`) and a complaint proof
-  at most 8 MiB (`MAX_COMPLAINT_PROOF_BYTES`). The counted set is bounded by the injected tally
-  prover's proof size under 512 MiB (the end-to-end tests' prover needs 32 bytes per counted
-  ballot): the ballot STARK's tally proof, about 0.76 MB per 680 counted ballots at P16, fits
-  about 480,000 (an estimate). Above that the wardens prove and then publish nothing, and the
-  election fails at `tally_deadline`.
+  is dropped with its session. A tally proof takes at most 512 MiB (`MAX_TALLY_PROOF_BYTES`)
+  and a complaint proof at most 8 MiB (`MAX_COMPLAINT_PROOF_BYTES`). The counted set is bounded
+  by the injected tally prover's proof size under 512 MiB (the end-to-end tests' prover needs 32
+  bytes per counted ballot): the ballot STARK caps each chunk proof at 1 MB and refuses a census
+  above 364,480 voters (536 chunks), so its tally proof always fits.
   No message holds more than one complaint proof, so the number of
   complaints is bounded by the census, not by a message size: a Ready takes 64 bytes per listed
   package, and wardens and verifiers fetch, check and drop proofs one at a time.
@@ -1073,7 +1072,7 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   dropped or re-admitted package keeps only its digest.
 - Sizing. The complaint prover of the ballot STARK (stark repository, `crates/complaint`) takes
   0.90 s per proof on one thread at P16 (0.20 s with 32 threads on one proof), with a 1.25 MB
-  proof and 0.57 GB of memory per proof in flight; at P8, 0.57 s and 1.82 MB. Checking one takes
+  proof and 0.57 GB of memory per proof in flight. Checking one takes
   about 25 ms with the STARK verifier, on a hub pool of up to 8 threads. The hub's own path
   (load, parse, store on the election worker) took 44 ms per 1 MiB complaint sent one at a time
   in a release build with an instant verifier

@@ -182,8 +182,7 @@ pub enum StoreError {
     Duplicate { position: u32, what: &'static str },
 }
 
-/// Schema version kept in `PRAGMA user_version`. Version 7: `elections.params` holds params of
-/// `PARAMS_VERSION` 3, so a version 6 database, whose params lack `ballot_rules`, is refused.
+/// Schema version kept in `PRAGMA user_version`; any other is refused.
 pub const NODE_SCHEMA_VERSION: i64 = 7;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new

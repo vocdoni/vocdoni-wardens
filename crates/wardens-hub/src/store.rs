@@ -319,8 +319,7 @@ pub enum HubStoreError {
     Schema(String),
 }
 
-/// Schema version kept in `PRAGMA user_version`. Version 8: params of `PARAMS_VERSION` 3 and
-/// the organizer's close signature; a version 7 database is refused.
+/// Schema version kept in `PRAGMA user_version`; any other is refused.
 pub const HUB_SCHEMA_VERSION: i64 = 8;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
