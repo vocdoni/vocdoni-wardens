@@ -588,11 +588,9 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
     i.air.num_quotient_chunks
 }
 
-/// The reference shapes ν/θ = 5/3 and 16/9, and the maximum ones: θ = ν = 16 with six lanes
-/// (widest T_prod) and with the widest T_ballot (n = 8, unique, cubic). Every term the bound
-/// reads grows with ν, θ, L and n, and the heights are largest from ν = 15, so these dominate
-/// the supported shapes (`config` enumerates the height transitions). The measured chunk count
-/// is the one the proofs commit.
+/// The reference shapes 5/3 and 16/9, and the maxima: θ = ν = 16 with six lanes (widest
+/// T_prod) and with n = 8, unique, cubic (widest T_ballot). Every term grows with ν, θ, L and n,
+/// so these dominate the supported shapes (`config` enumerates the height transitions).
 #[test]
 fn security_report_meets_thresholds() {
     for (nu, theta) in [(5u8, 3u8), (16, 9)] {

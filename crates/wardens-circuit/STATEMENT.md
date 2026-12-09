@@ -52,7 +52,7 @@ and every warden's `check_share` opens the proven commitment to the proven share
 
 Proof bytes: `PROOF_VERSION (0xB4, the P16 profile) || postcard(BatchProof)`. The size cap
 applies before decoding; trailing or missing bytes and any other version are rejected. The
-earlier ballot statements' bytes `0x01` to `0x06`, `0x12` to `0x16` and `0xA5` are never reused
+bytes `0x01` to `0x06`, `0x12` to `0x16` and `0xA5` are reserved and refused
 (`old_proof_versions_are_refused`). Bytes that are not the decoded proof's own encoding (postcard
 accepts overlong varints) are rejected too (`WireError::NonCanonical`).
 

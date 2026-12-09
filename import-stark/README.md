@@ -1,6 +1,6 @@
 # vocdoni-wardens-stark
 
-A zero-knowledge STARK for one ballot of vocdoni-wardens, the masked Shamir voting protocol. The
+A zero-knowledge STARK for one ballot of vocdoni-wardens, the lattice-committed Shamir voting protocol. The
 voter proves, in WASM or natively, that the ballot package is well formed for its census weight.
 The hub checks the proof before it admits the ballot, and every warden before it acks it. The
 proof reveals nothing about the vote beyond what the package and the public weight already show.
@@ -274,7 +274,7 @@ random digest, each with the SDK's ballot audit, which a mirror's altered ballot
 Further runs cover: ν = 16, θ = 9 with weights and revotes; all ten θ-subsets of the five
 aggregates decoding to the same tally; a warden that publishes a wrong `S` or a wrong `R`, refused
 by the hub, and an `R` above the bound, refused by the auditor; a swapped ciphertext; a proof or
-package from another election; a replayed package; a hub that alters `e` in a custody offer; and
+package from another election; a replayed package; a hub that alters a package in a custody offer; and
 a `cost_from_weight` election with census weights 1 and 3, where a weight-1 voter's ballot of
 cost 3, validly proved for weight 3, is refused (`InvalidProof`). The complaint runs are under
 [Proven complaints](#proven-complaints).
@@ -327,7 +327,7 @@ Complaint proof cost (`crates/complaint/README.md`, one complaint per proof):
 
 | Profile | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS | Conjectured / proven bits |
 |---|---|---|---|---|---|
-| P16 | 0.89 s / 0.20 s | 19 to 24 ms | 1.30 MB | 0.57 GB | 101.48 / 59.97 |
+| P16 | 0.889 s / 0.198 s | 19 to 24 ms | 1.30 MB | 0.57 GB | 101.48 / 59.97 |
 
 Complaints are resolved at admission (vocdoni-wardens README, "Admission-time complaints").
 Before it acks a verified batch each warden opens every package; if one does not open it acks
@@ -479,14 +479,14 @@ setup is built once per election and cached.
   Plonky3's security module computes both on the real batch (all four tables, LogUp fingerprint
   included, with the degree and quotient chunks measured on the setup's packed lookups), and a unit
   test fails below 100 conjectured bits and below 59 proven bits, at ten shapes up to 16 wardens,
-  6 lanes and 8 fields: 102.68 conjectured and about 60 proven (59.94 to 59.97). These are
+  6 lanes and 8 fields: 102.68 conjectured and just under 60 proven (59.94 to 59.97). These are
   individual-proof classical estimates.
 - FRI profile. One profile, P16: blow-up 16 (`log_blowup = 4`), 22 queries, a 16-bit proof of
   work on the queries (the prover grinds about 2^16 hashes) and a 2-bit proof of work on the
   batch combination. The complaint proof uses it with its own batch proof of work. It does not
   reach 128 bits.
 - Conjectured, not proven, 100 bits. The ballot and complaint proofs have 102.68 and 101.48
-  conjectured bits and about 60 proven (59.97 for the complaint). Soundness at 100 bits, and with
+  conjectured bits and just under 60 proven (59.97 for the complaint). Soundness at 100 bits, and with
   it every exclusion and the ballot validity behind the tally, rests on the conjecture.
 - Constant time. The STARK provers (ballot and complaint) are not claimed constant time: the
   ballot prover's range histogram is indexed by the coefficients of `r`, and trace generation
@@ -529,8 +529,8 @@ setup is built once per election and cached.
 AMD Ryzen 9 9950X3D (16 cores, 32 threads), rustc 1.99.1, release build, Node 22 (V8, simd128) for
 WASM. The proving and verifying rows run on one thread; the ballot rows come from
 `scripts/wasm-bench.sh ballot 3 <nu> <theta> 8` ("cold" is the first call in a fresh process and
-includes the per-election setup, "warm" the median of the following ones, `n` 8, `L` 2). The
-machine was shared with other work for part of the session, so treat a figure as good to about 10%.
+includes the per-election setup, "warm" the median of the following ones, `n` 8, `L` 2). Figures
+are good to about 10%.
 
 | ν / θ | Native prove cold / warm | WASM prove cold / warm | WASM memory | Proof | Native verify |
 |---|---|---|---|---|---|
@@ -560,14 +560,13 @@ Complaint proofs, `complaint-bench` (P16, median of 3, one proof each):
 
 | Kind | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS |
 |---|---|---|---|---|
-| seed claim | 0.889 s / 0.198 s | 19 ms | 1.30 MB | 0.57 GB |
-| malformed claim | 0.885 s / 0.194 s | 20 ms | 1.30 MB | 0.57 GB |
+| seed claim | 0.889 s / 0.198 s | 19 / 24 ms | 1.30 MB | 0.57 GB |
+| malformed claim | 0.885 s / 0.194 s | 20 / 23 ms | 1.30 MB | 0.57 GB |
 
 Verification time is unpatched. The batch-stark verifier infers each instance's quotient degree
 on every proof, which is most of the verification time of these statements. The upstream pull
-request text that caches it at setup is `crates/circuit/UPSTREAM-p3-batch-stark.md` (also
-`docs/upstream/p3-batch-stark-cached-quotient-degrees.md`); once it is merged and the dependency
-is bumped, verification should take about 2 to 3 ms. Proofs are byte-identical either way.
+request text that caches it at setup is `crates/circuit/UPSTREAM-p3-batch-stark.md`; once it is merged and the dependency
+is bumped, verification is expected to drop to about 2 to 3 ms (estimate, not measured on this tree). Proofs are byte-identical either way.
 
 ## Running it
 

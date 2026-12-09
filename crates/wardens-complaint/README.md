@@ -8,8 +8,8 @@ decapsulation by warden `i`'s key gives: a zero-knowledge STARK of either the se
 rejection (a malformed claim), revealing nothing else (no `m'`, no key), and the native code around it.
 The relation uses no `J`, no `z` and no ceremony change, and proves KeyGen from `d`.
 
-One complaint per proof. A complaint, seed or malformed, proves in 0.91 s on one thread (0.19 s on 32) and
-verifies in 25 ms at P16, with a 1.30 MB proof, 101.48 conjectured and 59.97 proven list-decoding bits
+One complaint per proof. A complaint, seed or malformed, proves in 0.889 s on one thread (0.198 s on 32) and
+verifies in 19 to 24 ms at P16, with a 1.30 MB proof, 101.48 conjectured and 59.97 proven list-decoding bits
 ([Measurements](#measurements)).
 
 The stack is `crates/circuit`'s: Plonky3 0.8.0 batch STARK with LogUp over Goldilocks, hiding FRI with
@@ -241,7 +241,7 @@ proof must be zero knowledge on its own:
 - Hygiene. Proving runs on the warden. Wiped: the crate's witness (`d`, `σ`, `m'`, `K'`, `r'`, PRF
   outputs), its trace values and the traces after proving, SHA3/SHAKE states (`zeroize` features), hash
   outputs and Decaps temporaries, and the hedge seeds. Not wiped: Plonky3's internal copies (LDEs,
-  commitments' prover data, the rows upstream `generate_trace_rows` takes, see circuit `fill_keccak`).
+  commitments' prover data, the rows upstream `generate_trace_rows` takes, see `keccak::fill_keccak`).
 
 ## Wire format
 
@@ -258,20 +258,20 @@ feed truncations, flips, overwrites, insertions, deletions and spliced ranges of
 ## Measurements
 
 `scripts/bench.sh` (each run in a `systemd-run` scope capped at 8 GB), `complaint-bench --kind
-seed|malformed`, medians of 5 runs, `--features parallel` with rayon at 1 or 32 threads, on this
+seed|malformed`, medians of 3 runs, `--features parallel` with rayon at 1 or 32 threads, on this
 32-thread machine. Prove is
 `prove_complaint` end to end (key derivation, witness, setup, traces, STARK, self-check); verify is
 `verify_complaint` (statement, setup, STARK).
 
 | Profile | Claim | Threads | Prove | Verify | Proof | Peak RSS | Conjectured bits |
 |---|---|---|---|---|---|---|---|
-| P16 | seed | 1 | 0.908 s | 0.025 s | 1 298 034 B | 0.58 GB | 101.48 |
-| P16 | malformed | 1 | 0.904 s | 0.026 s | 1 299 923 B | 0.57 GB | 101.48 |
-| P16 | seed | 32 | 0.195 s | 0.023 s | 1 295 986 B | 0.59 GB | 101.48 |
-| P16 | malformed | 32 | 0.194 s | 0.023 s | 1 299 346 B | 0.61 GB | 101.48 |
+| P16 | seed | 1 | 0.889 s | 0.019 s | 1.30 MB | 0.57 GB | 101.48 |
+| P16 | malformed | 1 | 0.885 s | 0.020 s | 1.30 MB | 0.57 GB | 101.48 |
+| P16 | seed | 32 | 0.198 s | 0.024 s | 1.30 MB | 0.57 GB | 101.48 |
+| P16 | malformed | 32 | 0.194 s | 0.023 s | 1.30 MB | 0.57 GB | 101.48 |
 
-Proving KeyGen (seven permutations, T_keccak from 256 to 512 rows, six more CBD slots) cost about
-0.33 s of the 0.92 s at P16 on one thread, and 15 KB of proof.
+The KeyGen part (seven permutations, six CBD slots) is about 0.33 s of the one-thread proving time
+and 15 KB of the proof.
 
 ## Tests
 
