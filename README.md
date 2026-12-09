@@ -734,10 +734,18 @@ What that means:
   (`reopen_sum` re-decapsulates; no per-package secret is stored). At 10^6 counted packages that is about
   20 CPU-minutes per pass, spread over the cores it has.
 - The hub and every verifier add up the commitments of the counted set once per election (a parse and
-  `CommitmentSums::add` per package), then run one `check_aggregate` per published partial.
-- An unpatched lattice ballot proof verifies in about 8 ms (8.3 ms at ν = 5, 13.6 ms at ν = 16 on
-  one thread; a proof is 372 to 423 KB). The upstream Plonky3 pull request for the quotient-degree
-  cache that would lower this is pending and is not applied here.
+  `CommitmentSum::add` per package): 18.7 to 18.9 ms for 1,000 packages. They then run one
+  `check_aggregate` per published partial, about 0.1 ms (`wardens-sim run` micro-benchmarks).
+- The custody check of `wardens-sim run` (`check_share` on a real package, mean of 1,000) takes 1.22
+  to 1.24 ms at ν = 5 and ν = 16 alike: a warden opens only its own slot.
+- An unpatched lattice ballot proof verifies in 7.1 ms at ν = 5 and 10.6 ms at ν = 16 on one thread; a
+  proof is 403 to 420 KB. A hub then admits about 141 ballots per second per core at ν = 5 (94 at
+  ν = 16); a warden, verifying and running the custody check, about 120 (85). The upstream Plonky3 pull
+  request for the quotient-degree cache that would lower this is pending and is not applied here.
+- Proving a ballot takes 173 ms natively and 307 ms in WASM at ν = 5, 575 ms and 969 ms at ν = 16 (one
+  thread, warm; the WASM prover stays under 170 MB). With 1000 verified ballots admitted, the time from
+  the close request to the result is 0.7 to 0.8 s at ν = 5, θ = 3 and 1.6 s at ν = 16, θ = 9
+  (`vocdoni-wardens-stark`, README "Measured numbers").
 - SLH-DSA signing is slow by design: a warden signs once per batch, whatever the batch size, and the hub
   handles the batches of one election one at a time, so the throughput of one election is roughly the
   batch size divided by the ack latency.
