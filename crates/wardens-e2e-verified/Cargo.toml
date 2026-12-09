@@ -18,4 +18,4 @@ wardens-protocol.workspace = true
 wardens-crypto.workspace = true
 tokio.workspace = true
 rand.workspace = true
-rusqlite = "0.43"
+rusqlite.workspace = true

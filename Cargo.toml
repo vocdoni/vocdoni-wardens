@@ -1,6 +1,19 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor"]
+# A plain `cargo build` or `cargo test` covers the fast crates only; the STARK proof crates
+# (wardens-ballot, -circuit, -complaint, -verified, -e2e-verified, -wasm) need `--workspace` or `-p`.
+default-members = [
+    "crates/csp",
+    "crates/wardens-crypto",
+    "crates/wardens-protocol",
+    "crates/wardens-node",
+    "crates/wardens-hub",
+    "crates/wardens-sdk",
+    "crates/wardens-e2e",
+    "crates/wardens-sim",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +28,9 @@ wardens-node = { path = "crates/wardens-node" }
 wardens-hub = { path = "crates/wardens-hub" }
 wardens-sdk = { path = "crates/wardens-sdk" }
 csp = { path = "crates/csp" }
+ballot = { path = "crates/wardens-ballot" }
+circuit = { path = "crates/wardens-circuit" }
+complaint = { path = "crates/wardens-complaint" }
 ml-kem = { version = "0.3.4", features = ["zeroize"] }
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
@@ -23,7 +39,8 @@ shake = { version = "0.1", features = ["zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
 subtle = "2.6"
 rand_core = "0.10"
-rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
+rand = { version = "0.10", default-features = false, features = ["sys_rng", "std_rng"] }
+getrandom = "0.4"
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 thiserror = "2"
@@ -31,7 +48,7 @@ tracing = "0.1"
 proptest = "1"
 hex = "0.4"
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash", "rand_core"] }
-# services (Tasks 3-7)
+# services
 tokio = { version = "1.54", features = ["full"] }
 axum = { version = "0.8.9", features = ["ws"] }
 reqwest = { version = "0.13", default-features = false }
@@ -42,6 +59,37 @@ serde_json = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# STARK proofs (Plonky3)
+p3-air = "=0.8.0"
+p3-batch-stark = "=0.8.0"
+p3-blake3 = "=0.8.0"
+p3-challenger = "=0.8.0"
+p3-commit = "=0.8.0"
+p3-dft = "=0.8.0"
+p3-field = "=0.8.0"
+p3-fri = "=0.8.0"
+p3-goldilocks = "=0.8.0"
+p3-keccak = "=0.8.0"
+p3-keccak-air = "=0.8.0"
+p3-lookup = "=0.8.0"
+p3-matrix = "=0.8.0"
+p3-merkle-tree = "=0.8.0"
+p3-security = "=0.8.0"
+p3-symmetric = "=0.8.0"
+p3-uni-stark = "=0.8.0"
+# browser prover
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+
+# p3-goldilocks 0.8.0 depends on p3-poseidon1/2 unconditionally; the vendored copy drops them
+# (the owner rule is no Poseidon anywhere, checked by the no_poseidon_in_lockfile test).
+[patch.crates-io]
+p3-goldilocks = { path = "vendor/p3-goldilocks" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
 
 [profile.dev.package."*"]
 opt-level = 3

@@ -21,10 +21,10 @@ wardens-protocol.workspace = true
 tokio.workspace = true
 hex.workspace = true
 blake3.workspace = true
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 wardens-crypto.workspace = true
