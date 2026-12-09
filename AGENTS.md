@@ -156,6 +156,15 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 - A change to the protocol, a format, a limit, a security assumption, the trust model or a
   measured cost includes the SPEC.md update in the same commit.
 
+## Licensing
+
+- The repository is under the Business Source License 1.1 (`LICENSE`, `BUSL-1.1`). Every crate's
+  manifest sets `license.workspace = true`; a new crate does the same.
+- Do not change the license terms, `LICENSE` or the license fields without the owner.
+- Vendored third-party code keeps its own license files: `vendor/p3-goldilocks` is MIT OR
+  Apache-2.0 with `LICENSE-MIT` and `LICENSE-APACHE`. `scripts/check-vendor.sh` pins the exact list
+  of vendored files, so adding or removing one there fails the check.
+
 ## Comments
 
 - One to three lines per block. Say why, or a constraint the code cannot show; do not restate the
