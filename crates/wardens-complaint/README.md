@@ -247,7 +247,7 @@ proof must be zero knowledge on its own:
 
 `COMPLAINT_PROOF_VERSION (0xC4) || postcard(BatchProof)`, never a ballot version (`0xB4`); the ballot
 rules digest names it (`ballot::params::PROOF_SUITE[1]`). The 4 MiB cap applies before decoding; any
-other version (the reserved `0x63` and `0x64` included, never reused), trailing or missing bytes, and
+other version, trailing or missing bytes, and
 bytes that are not the decoded proof's own encoding (postcard accepts overlong varints;
 `wire_is_canonical`) are refused; `verify_complaint` catches
 panics and returns `Panic`. That catch does not help under `panic = "abort"` (and on wasm32, where unwinding is off by default), so robustness
@@ -290,7 +290,7 @@ constraints in the prover, which panics first.
   `../thirdparty/wycheproof`, which the published crate does not ship, and none are on this machine.
 - Protocol: an honest ciphertext gives the seed `wardens_crypto::lattice_seed` derives from ml-kem's
   Decaps, a garbage one (and the tie and all-`0xFF` ones) a malformed claim; every other public input
-  (seed, ctx, index, ciphertext, key, claim) refuses the proof; the reserved version `0x64` is refused;
+  (seed, ctx, index, ciphertext, key, claim) refuses the proof; an old proof version is refused;
   wire strictness, mutated proofs never panic, two proofs differ, terminals masked, degree ≤ 3, quotient
   chunks within the FRI rate. Through the wardens traits and `wardens_protocol::complaint` with real
   proofs and packages: an honest ballot's seed claim verifies but opens, so it is neither published nor

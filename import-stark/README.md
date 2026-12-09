@@ -5,15 +5,19 @@ voter proves, in WASM or natively, that the ballot package is well formed for it
 The hub checks the proof before it admits the ballot, and every warden before it acks it. The
 proof reveals nothing about the vote beyond what the package and the public weight already show.
 
-The proof is a Plonky3 0.8.0 batch STARK over Goldilocks: three tables linked by LogUp buses,
-with hiding FRI and BLAKE3 Merkle trees. There is no Poseidon anywhere in the build.
+The proof is a Plonky3 0.8.0 batch STARK over Goldilocks: four tables linked by LogUp buses, with
+hiding FRI and BLAKE3 Merkle trees. There is no Poseidon anywhere in the build, and no Keccak or
+SHAKE in the ballot statement.
 
 ## What the proof shows
 
-A voter sends the hub a package: for every warden `i`, masked shares `e_i` and a commitment
-`h_i`, plus an ML-KEM ciphertext that carries the warden's key `K_i`. The proof shows the
-following about that package, with everything secret kept private (the votes, the Shamir
-polynomials and the keys `K_i`).
+A voter sends the hub a package: for every warden `i`, a lattice commitment `(t0_i, t1_i)` to the
+warden's share, plus an ML-KEM ciphertext that carries the warden's key `K_i`. Warden `i` derives
+the seed of its opening from `K_i` and the ballot's `ctx`, expands it to the short vector
+`r_i ∈ R^18` (`R = F_p[X]/(X^256 + 1)`, coefficients in `[−127, 127]`) and checks that
+`t0_i = A·r_i`; the share `s_i` is what `t1_i` then reveals. The proof shows the following about
+the package, with everything secret kept private (the votes, the Shamir polynomials and the
+vectors `r_i`).
 
 1. The ballot follows the election's rules (the DAVINCI ballot modes). There are `n` fields,
    each value in `[min_value, max_value]`, values unique if the mode asks for it, and a cost
@@ -23,24 +27,21 @@ polynomials and the keys `K_i`).
 2. The values are packed correctly. The `n` values, or `weight·v` when the election is
    weighted, go into a few field elements ("lanes"), `k` slots of `B` bits each (see
    [Packing](#packing)).
-3. The package is a correct masked Shamir sharing of those lanes. For each lane there is a
+3. The package is a correct Shamir sharing of those lanes, committed. For each lane there is a
    polynomial `f` of degree below the threshold `θ`, with `f(0)` the lane, and warden `i` gets the
-   share `s_i = f(i)`. Warden `i` has one SHAKE256 stream (package v3), keyed with `K_i` and bound
-   to the ballot through `ctx`: its first 32 bytes are the commitment `h_i` and the next 16-byte
-   chunks the masks, so `e_i = s_i + mask_i`. `h_i` binds `K_i` only, not the shares. Each warden's
-   stream is one Keccak permutation in the STARK. `ctx` is `BLAKE3(eid || voter_id || nonce)`
-   under the wardens `ballot-ctx` tag; the verifier computes it from the package, and the proof
-   never contains it as a free value.
+   share `s_i = f(i)`. For every warden there is an `r_i` with every coefficient in `[−127, 127]`
+   such that `t0_i = A·r_i` and `t1_i = s_i + π(b·r_i)`, where `A` and `b` are the election's
+   public matrix. So all the wardens' shares lie on one polynomial per lane, whatever the
+   commitments hide.
 
-Together these are the seven checks of the masked-shares paper: the vote range comes from the
-ballot mode, the degree bound and the shares from item 3, the masks and their origin from the
-public `e_i` and `h_i`, and freshness from `eid`, `voter_id` and `nonce`, which go into `ctx` and so into every hash.
-A voter who shifts the shares by `δ_i = g(i)` (the attack that moves the tally) fails item 3.
+The ballot's freshness and binding come from the package, not from a constraint: the package digest
+(the wardens `pkg_digest` of the whole package, ciphertexts included) goes into the public values,
+and the Fiat-Shamir transcript binds it.
 
-The public inputs are the policy digest, `eid`, `voter_id`, `nonce`, `ctx`, the package digest
-(the wardens `pkg_digest` of the whole package, ciphertexts included), every `e_i`, every `h_i`
-and the voter's census weight. The verifier rebuilds them from the package, the census and its own
-copy of the policy. It never reads them from the proof.
+The public inputs are the policy digest, the package digest, every `t0_i` (in NTT form, as the
+package carries it), every `t1_i` and the voter's census weight. The verifier rebuilds them from the
+package, the census and its own copy of the policy. It never reads them from the proof.
+`crates/circuit/STATEMENT.md` lists them with their layout.
 
 Who may vote, and with what weight, is not in the proof. The organizer's census lists
 `(voter_id, weight)` and is fixed by the signed params; `voter_id` is the hash of the voter's
@@ -50,29 +51,28 @@ the same three things (wardens `admission::check_eligibility`): the key hashes t
 `voter_id`, that id is in the census, and the signature verifies. Only then is the proof checked,
 with that entry's weight.
 
-### Why ML-KEM is not in the circuit
+### Why ML-KEM and the seed are not in the circuit
 
-The STARK does not prove that the ciphertext for warden
-`i` really carries `K_i`. It does not need to. When warden `i` decapsulates `K_i`, it recomputes
-the stream and accepts only if `h_i` matches, and the proof has already tied `h_i` and the mask to
-the same `K_i`, so `e_i − mask_i` is the share the proof shows. A bad ciphertext only stops that
-warden from opening the voter's own ballot. It cannot move another ballot or the tally. Leaving
-ML-KEM out keeps the proof much smaller.
-
-`h_i` does not hash the shares, so it does not protect `e_i`: an `e_i` changed after proving
-opens at the warden to a shifted share instead of being refused. `e_i` is bound by the
-proof's public values and the package digest, so the changed package fails verification against
-its proof, which the hub and every warden check before they admit or ack it. The hub keeps every
-ballot proof and serves it with the log, so a voter or auditor can check them again
-([Verified tally (PoC)](#verified-tally-poc)).
+The STARK does not prove that the ciphertext for warden `i` carries `K_i`, nor that `r_i` is the
+expansion of the seed derived from it. It does not need to. Warden `i` checks both natively
+(`check_share`): it decapsulates `K_i`, derives the seed, expands `r_i` and tests `A·r_i = t0_i`.
+A passing check and a valid proof give two short openings of `t0_i`; unless they are equal they
+solve MSIS (wardens README, "Security contract"), so the warden's opening is the proven one and
+the share it reads is the share the proof shows. A bad ciphertext or a wrong commitment only
+stops that warden from opening the voter's own ballot, and then a [proven complaint](#proven-complaints)
+excludes it. It cannot move another ballot or the tally. Leaving ML-KEM out keeps the proof small.
 
 The ciphertexts are still bound to the proof, through the package digest in the public inputs.
 No constraint reads that digest; the Fiat-Shamir transcript binds it. A relay that changes or swaps
 a ciphertext therefore gets the proof rejected and cannot have an honest ballot excluded at the
-tally, even without the voter's signature over the package.
+tally, even without the voter's signature over the package. The hub keeps every ballot proof and
+serves it with the log, so a voter or auditor can check them again
+([Aggregate openings](#aggregate-openings)).
 
 `crates/circuit/STATEMENT.md` is the exact statement: every table, column and constraint group
-with its ID, and why each group is sound.
+with its ID, and why each group is sound. The security contract of the whole scheme, with its
+assumptions, is in the [vocdoni-wardens README](https://github.com/vocdoni/vocdoni-wardens#security-contract);
+this README does not repeat it.
 
 ## Parameters and limits
 
@@ -88,11 +88,12 @@ ballot mode and `max_weight`. The organizer-signed params carry its rules as `ba
 - `max_value_sum ≥ 1` unless the cost limit is the weight. A zero never turns the limit off.
 - `weighted` and `cost_from_weight` cannot both be set.
 - `1 ≤ max_weight ≤ 2^32 − 1`. Up to 16 wardens, threshold `θ ≤ ν`.
-- Census up to 364,480 (`MAX_TALLY_CENSUS`), what the tally proof can always carry
-  ([Tally capacity](#tally-capacity)); the wardens protocol alone allows 1,000,000.
-- At most 6 lanes (`L`, below): the masks of one warden are the six 16-byte fields of one
-  SHAKE256 squeeze block. With one slot per lane (`B ≥ 32`), 7 or 8 fields give 7 or 8 lanes and
-  the policy is refused (`PolicyError::Lanes`).
+- Census up to 1,000,000 (the wardens `MAX_CENSUS`). The proof has no census capacity of its own:
+  it covers one ballot, and the tally is checked by the aggregate opening, not by a proof.
+- At most 6 lanes (`L`, below), which bounds the width of T_prod. With one slot per lane
+  (`B ≥ 32`), 7 or 8 fields give 7 or 8 lanes and the policy is refused (`PolicyError::Lanes`).
+- The wardens params must be version 4 (the lattice profile). `validate` refuses any other
+  version (`PolicyError::ParamsVersion`).
 
 ### Packing
 
@@ -124,18 +125,21 @@ Here it is `ballot::params::ballot_rules(mode, max_weight, census_size)`:
 
 ```
 ballot_rules = BLAKE3 derive_key("vocdoni-wardens-stark v1 ballot rules",
-    0x01 || 0x16 0x54 0x64 || n || min_value, max_value, max_value_sum, min_value_sum,
-    max_weight (u64 LE) || e || flags || B || k || L)
+    0x02 || 0xB4 0xC4 || n || min_value, max_value, max_value_sum, min_value_sum,
+    max_weight (u64 LE) || e || flags || B || k || L || profile (40 bytes))
 ```
 
-`0x16 0x54 0x64` are the version bytes of the ballot, tally and complaint proofs (each crate
-asserts its own at compile time), so the digest also names the statements and the FRI profile
-the election needs. `flags` packs `unique_values`, `cost_from_weight` and `weighted` in bits 0
-to 2; `B`, `k` and `L` are the [packing](#packing). The params themselves are not in the digest,
-which they carry. The organizer signs it with the rest of the params in `CreateElection`, so an
-election has one set of rules: a policy whose rules hash to anything else fails `validate`
-(`PolicyError::BallotRules`), and `StarkValidator` refuses every ballot of params whose
-`ballot_rules` is not its registered policy's.
+`0x02` is the rules encoding version. `0xB4 0xC4` are the version bytes of the ballot and
+complaint proofs (`PROOF_SUITE`; each crate asserts its own at compile time), so the digest also
+names the statements and the FRI profile the election needs. `flags` packs `unique_values`,
+`cost_from_weight` and `weighted` in bits 0 to 2; `B`, `k` and `L` are the [packing](#packing).
+`profile` is `wardens_crypto::lattice::profile_bytes`: the profile id, `d`, `n`, `m`, the bound,
+`σ` and the digest of the sampler table, so a verifier only serves elections under the lattice
+profile it was built with. The params themselves are not in the digest, which they carry. The
+organizer signs it with the rest of the params in `CreateElection`, so an election has one set of
+rules: a policy whose rules hash to anything else fails `validate` (`PolicyError::BallotRules`),
+and `StarkValidator` refuses every ballot of params whose `ballot_rules` is not its registered
+policy's.
 
 ### Census and election setup order
 
@@ -160,33 +164,36 @@ not in the census. With the production binaries, registering means installing th
 
 Every election here is verified: the hub and every warden run `circuit::validator::StarkValidator`
 with the census weight of the package's voter, and admit or ack a package only with a valid proof
-for that weight (see [Verified tally (PoC)](#verified-tally-poc)). The voter SDK
+for that weight (see [Aggregate openings](#aggregate-openings)). The voter SDK
 (`circuit::voter::build_ballot`) verifies its own proof before it returns the envelope, because
 one bad envelope makes the hub reject its whole batch.
 
-## Verified tally (PoC)
+## Aggregate openings
 
 A voter can check that its ballot was counted without trusting the hub. The election's params
 carry `FLAG_VERIFIED` (vocdoni-wardens README, "Verified mode" and "Verified tally"), and the
 policy is registered with that flag, so it is part of the circuit's params digest. Then:
 
 - The hub and every warden run their own `StarkValidator`. A warden acks custody of a batch only
-  after every package in it passes the eligibility check and its ballot proof verifies, for the
-  voter's census weight, against the package it stores.
+  after every package in it passes the eligibility check, its ballot proof verifies, for the
+  voter's census weight, against the package it stores, and its own seed opens the package's
+  commitment `t0_i`.
 - A package a warden cannot open is resolved at admission: the warden NACKs it at custody, the
   hub holds it in quarantine and logs the rest of the batch at once, and the warden's complaint
   proof rejects it during voting ([Proven complaints](#proven-complaints)).
 - After the close each warden signs a Ready that lists the final packages it still cannot open
   (the residual, for example packages logged while it was offline), each with a complaint proof.
-  The hub
-  freezes on a quorum
-  r = ⌊(ν + θ − 1) / 2⌋ + 1 of Ready messages (ν = 5, θ = 3: 4), and r wardens sign the freeze
-  over the counted set: each voter's last package, minus the packages those Ready messages list.
-  A warden publishes its partial sum only with the tally proof of
-  `crates/tally-poc`, which shows, with the keys `K_v` private, that the sum is
-  `Σ_v (e_v − mask_v)` over exactly those packages. `tally_poc::wardens` plugs that proof into
-  the wardens `TallyProver` and `TallyVerifier` traits (`eid` and `L = num_fields` from the
-  params). The hub drops a partial whose proof fails, and the tally comes from the others.
+  The hub freezes on a quorum r = ⌊(ν + θ − 1) / 2⌋ + 1 of Ready messages (ν = 5, θ = 3: 4), and
+  r wardens sign the freeze over the counted set: each voter's last package, minus the packages
+  those Ready messages list.
+- A warden then publishes one signed partial: its aggregate opening `(S_i, R_i)` over the counted
+  set and the counted-set digest. `S_i` is the sum of its shares and `R_i` the sum of its `r`
+  vectors as integers (4,608 `i32` coefficients). The opening is checked, with no proof,
+  against the public commitments. The hub, and every verifier, adds up that warden's `t0` and
+  `t1` over the counted set it rebuilds from the log, `T0` and `T1`, and tests, in this order,
+  that every coefficient of `R_i` is at most `count · 127` in absolute value (on the integers,
+  with `count` the checker's own), that `A·R_i = T0` and that `S_i = T1 − π(b·R_i)`. The hub drops
+  a partial that fails, and the tally comes from the θ valid ones.
 - The voter runs `wardens_sdk::verify_ballot_counted` with its receipt (the package digest), the
   params it voted under and the trusted warden keys, on data from the hub or any mirror.
 
@@ -194,25 +201,25 @@ policy is registered with that flag, so it is part of the circuit's params diges
 flowchart LR
     V[Voter] -->|package + ballot STARK| H[Hub]
     H -->|custody offer + proofs| W[Wardens x ν]
-    W -->|STARK ok: custody acks or NACKs| H
+    W -->|STARK ok and seed opens: custody acks or NACKs| H
     W -->|complaint proofs, during voting| H
     H -->|freeze request| W
     W -->|Ready + residual complaints| H
     W -->|r freeze acks| H
-    W -->|partial sum + tally proof| H
+    W -->|partial: aggregate opening S_i, R_i| H
     H -->|log, freeze cert, packages, proofs| V
     V -->|verify_ballot_counted| R[Counted / NotCounted / NotFound]
 ```
 
 `Counted` establishes that the receipt's package is in the log under the freeze certificate of
 r wardens, that it is its voter's last package and not excluded, and that every published
-partial sum is proven over counted entries the voter rebuilt from the logged packages. So the
-published tally contains the ballot's shares exactly as its ballot STARK bound them, and every
-counted ballot passed the STARK at each warden that acked it. The SDK checks the eligibility of
-every logged package from the log (voter keys and signatures, about 5 KB per ballot) and the
-census, always. Given a `StarkValidator`, it also fetches every logged package's ballot proof and
-verifies it with the census weight, so ballot validity need not rest on the wardens
-(`fetch_verified_election_data(.., true)` and `Some(&validator)`).
+partial opens the commitment sum of the counted entries the voter rebuilt from the logged
+packages. So the published tally contains the ballot's shares exactly as its ballot STARK bound
+them, and every counted ballot passed the STARK at each warden that acked it. The SDK checks the
+eligibility of every logged package from the log (voter keys and signatures, about 5 KB per
+ballot) and the census, always. Given a `StarkValidator`, it also fetches every logged
+package's ballot proof and verifies it with the census weight, so ballot validity need not rest on
+the wardens (`fetch_verified_election_data(.., true)` and `Some(&validator)`).
 
 What stays trusted:
 
@@ -232,99 +239,93 @@ What stays trusted:
   [Security](#security)). The complaint proves that the warden's key is ML-KEM KeyGen of its
   seed `d`, so the decryption failure bound of an honestly generated key, 2^-164.8 per honest
   ciphertext, holds for every warden; nothing proves that the seed itself was drawn at random.
+- Assumptions of the aggregate check. An accepted wrong sum yields an MSIS solution, and the
+  ballot proofs are assumed to have joint knowledge extraction. The vocdoni-wardens README,
+  "Security contract", states these, the lattice parameters and the sampler budget; this repository
+  does not restate them.
 - Privacy. Fewer than θ wardens learn nothing about a vote; θ colluding wardens can open any
-  ballot. The tally and complaint proofs are zero knowledge and reveal no share, key or subtotal.
+  ballot. The ballot and complaint proofs are zero knowledge and reveal no share, key or `r`.
+  A published aggregate opening reveals one warden's sum of shares and of randomness over the
+  counted set, not any single ballot's.
 
 What it does not trust: wardens for exclusions. A package is rejected or excluded only with a
 valid complaint, which an honest package does not have, so no set of wardens can keep it out (a
 lying NACK delays it, and keeps it out only if re-admission is still behind when the close
-runs), and a voter who sends
-bad ciphertexts only gets its own ballot out. `NotCounted(Excluded)` and a `Rejected` status rest
-on a complaint proof the voter checks itself (`verify_ballot_counted`, `verify_rejection`).
+runs), and a voter who sends bad ciphertexts only gets its own ballot out. `NotCounted(Excluded)`
+and a `Rejected` status rest on a complaint proof the voter checks itself
+(`verify_ballot_counted`, `verify_rejection`).
 
-Tally proof cost (`crates/tally-poc/README.md`, one 680-ballot chunk, the protocol's unit):
+Constant time. The native lattice operations in `wardens-crypto` (field arithmetic, the NTT, the
+sampler scan, the seed derivation, the opening sums) are constant time on secret data; the
+STARK provers here are not claimed constant time. The ballot prover indexes a range table by the
+coefficients of `r`, and proving branches and allocates on witness data, so it must run where
+timing and cache observers cannot see it (STATEMENT.md "Zero knowledge"; wardens README,
+"Security contract").
 
-| Profile | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS |
-|---|---|---|---|---|
-| P16 | 21.45 s / 4.03 s | 77 ms | 0.76 MB | 11.9 GB |
+The test is `crates/e2e/tests/verified.rs`, on a real hub and five warden nodes in one process
+with the real ballot and complaint proofs. The main run has ν = 5, θ = 3 and 12 weighted voters
+in three batches with two revotes, every warden with its own `StarkValidator`. Six forged
+envelopes are refused at admission first: another voter's proof, no proof, a flipped proof bit, a
+valid proof for a weight other than the census weight, a voter outside the census and a bad voter
+signature. It then checks a freeze with all five Ready messages and four acks, the checked
+aggregates (the tally finishes on the θ-th), `verify_verified_election`, `Counted` for every
+voter's last receipt, `NotCounted(Superseded)` for the overwritten ones and `NotFound` for a
+random digest, each with the SDK's ballot audit, which a mirror's altered ballot proof fails.
+Further runs cover: ν = 16, θ = 9 with weights and revotes; all ten θ-subsets of the five
+aggregates decoding to the same tally; a warden that publishes a wrong `S` or a wrong `R`, refused
+by the hub, and an `R` above the bound, refused by the auditor; a swapped ciphertext; a proof or
+package from another election; a replayed package; a hub that alters `e` in a custody offer; and
+a `cost_from_weight` election with census weights 1 and 3, where a weight-1 voter's ballot of
+cost 3, validly proved for weight 3, is refused (`InvalidProof`). The complaint runs are under
+[Proven complaints](#proven-complaints).
 
-Cost is linear in the counted ballots, and each warden proves its own sum. A verifier pays the
-verify column once per chunk and warden.
-
-#### Tally capacity
-
-A warden's tally proof travels as one message, which the wardens protocol caps at 512 MiB
-(`MAX_TALLY_PROOF_BYTES`). Its chunk proofs are at most 1,000,000 bytes each
-(`MAX_CHUNK_PROOF_BYTES`, enforced by prover and verifier) plus at most 64 bytes of framing, and
-the proof adds at most 16 bytes around them, so 536 chunks always fit and 537 may not. A warden
-counts at most one package per census voter, so a census of at most 536 × 680 = 364,480 voters
-(`ballot::params::MAX_TALLY_CENSUS`) always gives a tally proof under the cap. `validate` refuses
-a larger census (`PolicyError::TallyCapacity`) when the organizer builds the policy and when a
-binary loads it, before any ballot. The chunk cap is the largest honest chunk proof measured,
-761,933 bytes (L = 6, a full chunk, first, middle, last and single shapes, three runs each),
-plus about 25 %, rounded up; `worst_chunk_proof_fits_the_cap` fails if a worst-shape proof
-leaves less than 25 % of it. At the cap a warden proves 536 chunks: about 3.2 CPU-hours (36 min
-on 32 threads) and, at the measured 0.76 MB per chunk, 0.41 GB of proof. A million ballots
-(1,471 chunks, about 1.12 GB) would not fit.
-
-Size `tally_deadline` (hub, from the close) for the slowest warden: at least `ready_deadline`
-plus ⌈census / 680⌉ chunks × its chunk time, plus a margin of about 50 %. The chunk time is
-the measured wall time at the warden's thread count, 21.45 s on one thread and 4.03 s on 32;
-one-thread CPU time × chunks / threads is only a lower bound, since 32 threads give a 5.3 times
-speed-up, not 32. At the census cap (536 chunks) that is 30 min + 36 min × 1.5 ≈ 1.4 h with 32
-threads and 30 min + 3.2 h × 1.5 ≈ 5.3 h with one, both above the default 1 h, which covers
-about 200,000 voters at 32 threads and 37,000 at one. The organizer can extend the deadline up
-to `max_tally_deadline` (24 h); nothing checks the setting against the wardens' hardware.
-
-The test is `crates/e2e/tests/verified.rs`: ν = 5, θ = 3, 12 weighted voters in three batches
-with two revotes, every warden with its own `StarkValidator` and the real tally and complaint
-provers. Five forged envelopes are refused at admission first: another voter's proof, no proof,
-a valid proof for a weight other than the census weight, a voter outside the census and a bad
-voter signature. It then checks a freeze with all five Ready messages and four acks, the proven
-sums (the tally finishes on the θ-th, with any that arrived with it), `verify_verified_election`,
-`Counted` for every voter's last receipt, `NotCounted(Superseded)` for the two overwritten ones
-and `NotFound` for a random digest, each with the SDK's ballot audit, which a mirror's altered
-ballot proof fails. Three more runs show
-a warden that signs its sum plus one with the proof of its true sum, and one that replays another
-warden's proof, rejected by the hub with the tally still verified; a hub that alters `e` in a
-custody offer; and a hub that replays a voter's earlier package, with its valid proof, next to the
-re-vote. The last two get no custody (`InsufficientCustody`). A `cost_from_weight` run with census
-weights 1 and 3 shows that each voter's cost limit is its census weight: a weight-1 voter's
-ballot of cost 3, validly proved for weight 3, is refused at admission (`InvalidProof`), and the
-others are counted. The complaint runs are under [Proven complaints](#proven-complaints); the ten
-take about 51 s together on two test threads (32 cores, 3.3 GB peak RSS).
-
-PoC limits: lanes are at most six, as for the ballot proof.
+Aggregate openings carry no capacity rule. A warden's partial costs one re-decapsulation of each
+counted package and the sums, with no proof, so the census size sets no cap on the tally beyond
+the wardens' `MAX_CENSUS`, and `tally_deadline` need not scale with the census as a proof would.
 
 ### Proven complaints
 
-The ballot STARK binds the ML-KEM ciphertexts but does not prove them
-([Why ML-KEM is not in the circuit](#why-ml-kem-is-not-in-the-circuit)), so a voter can send a
-valid ballot proof whose `ct_i` warden `i` cannot open. That warden proves a complaint with
-`crates/complaint`: a zero-knowledge STARK that FIPS 203
-decapsulation of `ct_i` under warden `i`'s key does not give a key whose stream under the ballot's
-ctx starts with `h_i`. Public: the warden's signed `ek`, `ct_i`, `i`, ctx and `h_i`, all rebuilt by
-the checker from the verified key set and the logged package. Private: KeyGen's seed `d`, from
-which the proof re-derives the key `ek` encodes, and every intermediate value. Either the
-re-encryption of the decrypted message differs from `ct_i` (then the warden's key is the
-implicit-rejection key `J(z || ct)`, which matches `h_i` only with the warden's secret `z`), or its
-key `K'` gives a stream that misses `h_i`. An honest package has no valid complaint (decryption
-failure 2^-164.8 for an honestly generated key); a copied ciphertext under another ctx has one,
-which shows only that the copier's `h_i` is wrong. `complaint::wardens` plugs the proof into the
-wardens `ComplaintProver` and `ComplaintVerifier` traits, refusing an index outside `1..=ν`.
+The ballot STARK binds the ML-KEM ciphertexts and the commitments but proves neither that `ct_i`
+carries `K_i` nor that the committed `t0_i` opens with the seed derived from it
+([Why ML-KEM and the seed are not in the circuit](#why-ml-kem-and-the-seed-are-not-in-the-circuit)),
+so a voter can send a valid ballot proof whose package warden `i` cannot open. That warden proves
+a complaint with `crates/complaint`: a zero-knowledge STARK of what FIPS 203 decapsulation of
+`ct_i` under its key gives, one of two claims. Public: the warden's signed `ek`, `ct_i`, `i` and
+ctx, all rebuilt by the checker from the verified key set and the logged package. Private:
+KeyGen's seed `d`, from which the proof re-derives the key `ek` encodes, and every intermediate
+value.
+
+- A seed claim. `ct_i` re-encrypts under the warden's key, and `s = SHAKE256(76 02 06 i ‖ K' ‖
+  ctx)[0..32]` for the decapsulated key `K'`. The seed is published with the proof. The checker
+  excludes the package only after a public mismatch check: it expands `r` from `s` and finds that
+  `A·r ≠ t0_i`. If `s` opens `t0_i` the claim excludes nothing, and the wardens wrapper refuses to
+  publish it.
+- A malformed claim. `ct_i` is not an encryption the warden's key re-encrypts, so decapsulation
+  gives the implicit-rejection key `J(z || ct)`. The claim excludes the package on its own, and
+  that fallback key is never computed, proved or published.
+
+An honest package has no valid complaint (decryption failure 2^-164.8 for an honestly generated
+key). What a seed claim reveals is the warden's randomness `r_i` for that one ballot and so its
+attempted share, which on a well-formed ballot is its actual share: that is why the wrapper never
+publishes the seed of an honest package, and why a seed claim about a package that opens excludes
+nothing. KEM shared keys are never published. A copied ciphertext under another ctx gives a seed
+other than the victim's, which does not open the copied commitment: the copy is excluded and the
+victim's seed stays private. `complaint::wardens` plugs the proof into the wardens
+`ComplaintProver` and `ComplaintVerifier` traits, refusing an index outside `1..=ν`. A complaint
+travels as one blob, `0x01 || seed || proof` or `0x02 || proof`.
 
 The witness is the warden's decapsulation key for the whole election, proved on statements a
 voter chooses, so each proof is zero knowledge on its own: hiding FRI with salted Merkle leaves,
 the blind ring over the LogUp terminals, only the statement digest as public value, prover
 randomness hedged with the seed and the statement (a broken OS RNG alone cannot repeat salts), and
 witness code with a fixed shape that does not branch on secrets (`crates/complaint/README.md`,
-"Zero knowledge").
+"Zero knowledge"). The prover is not claimed constant time as a whole.
 
 Complaint proof cost (`crates/complaint/README.md`, one complaint per proof):
 
-| Profile | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS | Conjectured bits |
+| Profile | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS | Conjectured / proven bits |
 |---|---|---|---|---|---|
-| P16 | 0.90 s / 0.20 s | 25 ms | 1.25 MB | 0.57 GB | 101.47 |
+| P16 | 0.91 s / 0.19 s | 25 ms | 1.30 MB | 0.58 GB | 101.48 / 59.97 |
 
 Complaints are resolved at admission (vocdoni-wardens README, "Admission-time complaints").
 Before it acks a verified batch each warden opens every package; if one does not open it acks
@@ -371,85 +372,85 @@ With r complete Ready messages the hub freezes at `ready_deadline` (default 30 m
 close) at the latest, leaving out the Ready of a warden still proving; with fewer it keeps
 waiting, until `tally_deadline` (default 1 h after the close). So the election fails only if, for
 each of ν − r + 1 targeted wardens, its residual exceeds what it proves before `tally_deadline`,
-less the time the freeze acks and the tally proofs need, and only while q of the other wardens can
+less the time the freeze acks need, and only while q of the other wardens can
 still ack those packages at admission (vocdoni-wardens README, "Sizing"). A warden proves about
-`proving_slots` / 0.9 complaints a second while no tally proof holds its budget: in 30 minutes
+`proving_slots` / 0.9 complaints a second: in 30 minutes
 about 4 × 1800 / 0.9 ≈ 8,000 packages with 4 slots and 64,000 with 32. Each bad package needs its
 own census entry, the voter's signature and a valid ballot proof, and names its `voter_id`
 publicly.
 
-Five runs in `crates/e2e/tests/verified.rs` use the real ballot, complaint and tally proofs at
-ν = 5, θ = 3:
+Runs in `crates/e2e/tests/verified.rs` use the real ballot and complaint proofs at ν = 5, θ = 3:
 
-- Rejected at admission. Voter 6 swaps the ciphertexts of wardens 1 and 2 for fresh ones, voter 7
-  flips a bit in those of wardens 3 and 4, and voter 8 copies voter 0's ciphertexts of wardens 4
-  and 5, each with a valid ballot proof built after the edit, in one batch with six honest
-  ballots. The six are logged at once and the three are quarantined; each is `Rejected` during
-  voting with a proof that `verify_rejection` accepts and that fails against voter 0's package,
-  and a resubmission is refused. The election finishes with the honest tally and nothing excluded,
-  `verify_verified_election` with the SDK ballot audit passes, and `verify_ballot_counted` answers
-  `Counted` for the six honest voters, voter 0 included, and `NotFound` for the three.
-- A lying NACK. Warden 1 NACKs voter 0's honest package and uploads a valid proof of the statement
-  with one bit of `h` flipped. The hub refuses it, offers the package again after a 3 s
-  `quarantine_timeout`, the others log it, and voter 0 is `Counted`.
-- The residual. Warden 5 is down while two packages only it cannot open are logged. Back, it
-  catches up and uploads both complaints during voting; the freeze excludes them
-  (`NotCounted(Excluded)`), the election finishes, and an offline check fails once a held
-  complaint is moved to the other package.
-- A forged Ready. Warden 2 lists voter 0's package at the close with a forged complaint; the hub
-  refuses its Ready, freezes from the other four, and voter 0 is counted.
+- Rejected at admission. Bad ciphertexts (swapped, flipped, copied from another voter) with a valid
+  ballot proof built after the edit are quarantined in a batch with honest ballots, each is `Rejected`
+  with a proof that `verify_rejection` accepts, and the election finishes with the honest tally and
+  nothing excluded. The claims are a seed claim, a malformed claim and a seed claim.
+- A bad `t0` with a valid proof. A package whose `t0_5` is committed with a foreign seed opens for
+  wardens 1 to 3; the offline warden 5 catches up and proves a seed claim, and the package is
+  excluded at the freeze.
+- A malformed ciphertext. A flipped `ct_5` gives a malformed claim and is excluded at the freeze.
+- A false complaint. A seed claim about a package that opens is a valid proof; the hub refuses it
+  and the ballot is counted. The same proof relabelled as malformed, or with a flipped seed or
+  another warden, fails.
+- A copied ciphertext. The copy is excluded and the victim's ballot is counted.
+- A lying NACK. The hub refuses the unproven NACK, offers the package again after the
+  `quarantine_timeout`, and the voter is `Counted`.
+- A forged Ready. A forged complaint gets the warden's Ready refused; the hub freezes from the
+  others.
 - One warden down at the close. The other four freeze, certify and tally.
 
 ## Architecture
 
 | Crate | What it holds |
 |---|---|
-| `crates/ballot` | No Plonky3. Ballot modes and their native check, policy, its digest and its census check, packing and the tally decoder, public-value layout, witness encoding, and the native references: `shake_ref` (the per-warden SHAKE256 stream permutation that gives `h_i` and the masks), `keccak_ref`, and `rq_ref` (evaluation at the roots of `X^256 + 1`, for the complaint's ring identities). |
+| `crates/ballot` | No Plonky3. Ballot modes and their native check, policy, its digest and its census check, packing and the tally decoder, public-value layout, witness encoding (the Shamir coefficients and one opening seed per warden), and the native `keccak_ref` and `rq_ref` references (the latter evaluates at the roots of `X^256 + 1`, for the complaint's ring identities). |
 | `crates/circuit` | The tables, the statement, the prover and verifier (`ElectionCircuit`), the proof wire format, the hub's and wardens' `StarkValidator` and the voter's `build_ballot`. `STATEMENT.md` documents the AIR. |
-| `crates/wasm` | The wasm-bindgen entry `prove(policy, package, witness, weight)`, its timed variant, and the timing harness (`run.mjs`, examples `fixture`, `native`, `verify`). |
-| `crates/tally-poc` | The warden tally proof: one chunk proves that warden `i`'s shares of `n` counted ballots move a committed subtotal forward, chained into one proof per warden; `tally_poc::wardens` implements the wardens `TallyProver` and `TallyVerifier` with it. `README.md` has the statement and the numbers. |
-| `crates/complaint` | Proven complaints: a zero-knowledge proof that warden `i`'s ML-KEM-768 decapsulation of a package's ciphertext does not reproduce its `h_i`, revealing nothing else, with the native ML-KEM reference and its ml-kem 0.3.4 differentials. `complaint::wardens` implements the wardens `ComplaintProver` and `ComplaintVerifier` with it. `README.md` has the relation, the constraints and the numbers. |
-| `crates/node` | The production binaries `wardens-hub-verified` and `warden-verified`: the stock wardens daemons with the `StarkValidator`, the tally proof and the complaint proof always injected, and election policies loaded from a directory ([Running a verified deployment](#running-a-verified-deployment)). |
-| `crates/e2e` | The end-to-end tests (`verified.rs`): a weighted census, a real hub and five warden nodes in one process, forged envelopes, the verified tally with proven complaints and voter receipts. |
+| `crates/wasm` | The wasm-bindgen entry `prove(policy, package, witness, weight)`, its timed variant, `lattice_kat()` and the harnesses (`run.mjs`, `kat.mjs`, examples `fixture`, `native`, `verify`). |
+| `crates/complaint` | Proven complaints: a zero-knowledge proof of a seed claim or a malformed claim about warden `i`'s ML-KEM-768 decapsulation of a package's ciphertext, revealing nothing else, with the native ML-KEM reference and its ml-kem 0.3.4 differentials and the Keccak table. `complaint::wardens` implements the wardens `ComplaintProver` and `ComplaintVerifier` with it. `README.md` has the relation, the constraints and the numbers. |
+| `crates/node` | The production binaries `wardens-hub-verified` and `warden-verified`: the stock wardens daemons with the `StarkValidator` and the complaint proof always injected, and election policies loaded from a directory ([Running a verified deployment](#running-a-verified-deployment)). |
+| `crates/e2e` | The end-to-end tests (`verified.rs`): a weighted census, a real hub and five warden nodes in one process, forged envelopes, aggregate openings, proven complaints and voter receipts. |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 
 The vocdoni-wardens crates come in as git dependencies of
 [vocdoni-wardens](https://github.com/vocdoni/vocdoni-wardens) pinned by `rev` in the root
-`Cargo.toml`: package version 3, where one SHAKE256 stream per warden gives its masks and `h_i`;
-params version 3, whose census carries the weights and which signs `ballot_rules`; protocol
-version 4, where batches carry the voters' keys and signatures, every warden checks eligibility
-and a warden accepts a close only with the organizer's signature or from `end`; verified mode,
-the freeze certificate, the tally and complaint proof hooks, the Ready quorum freeze, a tally
-that finishes on the θ-th proven sum, replay refusal, admission-time NACKs, quarantine,
-complaints, NACK strikes, fair re-admission with backoff, the close that waits for held packages
-and one proving budget per warden; hub schema 8, warden schema 7. To work on both repos at once,
-add a `[patch."https://github.com/vocdoni/vocdoni-wardens"]` section that points each wardens
-crate at a local checkout with `path = "../vocdoni-wardens/crates/…"`.
+`Cargo.toml`. This repository needs the lattice-commitment release: package version 5 (lattice
+commitments and ML-KEM seeds), params version 4 (whose census carries the weights and which signs
+`ballot_rules`), protocol version 5, hub schema 10 and warden schema 8; verified mode, the freeze
+certificate, aggregate openings checked by the hub and every verifier, the complaint proof hooks,
+the Ready quorum freeze, replay refusal, admission-time NACKs, quarantine, complaints, NACK strikes,
+fair re-admission with backoff, the close that waits for held packages and one proving budget per
+warden. To work on both repos at once, add a
+`[patch."https://github.com/vocdoni/vocdoni-wardens"]` section that points each wardens crate at a
+local checkout with `path = "../vocdoni-wardens/crates/…"`.
 
-The proof has three tables. Each one does one job and passes values to the others over LogUp
+The proof has four tables. Each one does one job and passes values to the others over LogUp
 buses with tagged tuples:
 
 | Table | Rows | Job |
 |---|---|---|
 | T_ballot | 128 | Ballot-mode rules, packing |
-| T_tmss | 128 | Shamir evaluation, the SHAKE256 stream block of each warden (`h_i` and masks), the public weight |
-| T_keccak | 128, 256 or 512 | `ν` Keccak-f permutations (upstream `KeccakAir`, unmodified) |
+| T_ntt | `max(128, next_pow2(18ν))` | The NTT of each warden's `r` in two stages, and the range of every coefficient of `r` |
+| T_prod | `max(128, next_pow2(16ν))` | `t0 = A·r` slot by slot, `t1 = s + π(b·r)`, the Shamir polynomial through all shares, the public weight |
+| T_range | 256 | The values `−127..127`, with multiplicities |
 
 ```mermaid
 flowchart LR
   Ballot["T_ballot<br/>mode rules, packing"]
-  Tmss["T_tmss<br/>Shamir, stream blocks, public weight"]
-  Keccak["T_keccak<br/>Keccak-f"]
+  Ntt["T_ntt<br/>NTT of r, range queries"]
+  Prod["T_prod<br/>t0, t1, Shamir, weight"]
+  Range["T_range<br/>-127..127"]
 
-  Ballot -- "ballot_out (weight, lanes)" --> Tmss
-  Keccak -- "keccak (permutation in/out)" --> Tmss
+  Ntt -- "xfer (NTT chunks of r)" --> Prod
+  Ballot -- "ballot_out (weight, lanes)" --> Prod
+  Ntt -- "range (every coefficient)" --> Range
 
-  Ballot -. blind .-> Tmss -. blind .-> Keccak -. blind .-> Ballot
+  Ballot -. blind .-> Ntt -. blind .-> Prod -. blind .-> Range -. blind .-> Ballot
 ```
 
 The dotted `blind` ring is explained under Security. Everything that depends on the policy is an
-AIR constant or a preprocessed column. Prover and verifier derive it from the policy, never from
-the proof, so the setup is built once per election and cached.
+AIR constant, a preprocessed column or a periodic column (the election's matrix `Â` and `b̂`).
+Prover and verifier derive it from the policy and the election id, never from the proof, so the
+setup is built once per election and cached.
 
 ## Security
 
@@ -473,17 +474,30 @@ the proof, so the setup is built once per election and cached.
 - Soundness. Two numbers matter. The conjectured figure assumes the proximity-gap conjecture
   for Reed-Solomon codes and is what deployed STARKs quote; the proven figure rests only on
   published list-decoding theorems and is much lower. Both count the proof-of-work grinding bits.
-  Plonky3's security module computes both on the real batch (all three tables, LogUp fingerprint
-  included), and a unit test fails below 100 conjectured bits and below 59 proven bits, at nine
-  shapes up to 16 wardens, 6 lanes and 8 fields: 102.7 conjectured and about 60 proven (59.88 to
-  59.97).
+  Plonky3's security module computes both on the real batch (all four tables, LogUp fingerprint
+  included, with the degree and quotient chunks measured on the setup's packed lookups), and a unit
+  test fails below 100 conjectured bits and below 59 proven bits, at ten shapes up to 16 wardens,
+  6 lanes and 8 fields: 102.68 conjectured and about 60 proven (59.94 to 59.97). These are
+  individual-proof classical estimates.
 - FRI profile. One profile, P16: blow-up 16 (`log_blowup = 4`), 22 queries, a 16-bit proof of
   work on the queries (the prover grinds about 2^16 hashes) and a 2-bit proof of work on the
-  batch combination. The tally and complaint proofs use it with their own batch proof of work.
-  Its WASM memory reaches 733 MiB from 11 wardens up. It does not reach 128 bits.
-- Conjectured, not proven, 100 bits. The ballot, tally and complaint proofs have 102.7, 100.39
-  and 101.47 conjectured bits and about 60 proven. Soundness at 100 bits, and with it the tally
-  and every exclusion, rests on the conjecture.
+  batch combination. The complaint proof uses it with its own batch proof of work. It does not
+  reach 128 bits.
+- Conjectured, not proven, 100 bits. The ballot and complaint proofs have 102.68 and 101.48
+  conjectured bits and about 60 proven (59.97 for the complaint). Soundness at 100 bits, and with
+  it every exclusion and the ballot validity behind the tally, rests on the conjecture.
+- Constant time. The STARK provers (ballot and complaint) are not claimed constant time: the
+  ballot prover's range histogram is indexed by the coefficients of `r`, and trace generation
+  branches and allocates on witness data. The native lattice operations of `wardens-crypto`
+  (field arithmetic, NTT, sampler, seed derivation, opening sums) are constant time on secret
+  data. Run the provers where timing and cache observers cannot see them.
+- Sampler and known answers. The commitment randomness `r` is a discrete Gaussian sample from an
+  integer table, with a statistical distance to the ideal truncated Gaussian below 2^-186.5 per
+  coefficient (budget and certificate: wardens README, "Security contract"). The known answers for
+  the NTT, the matrix, the sampler, the seed and the commitment are `wardens_crypto::lattice::kat`;
+  this repository runs them under wasm32 (`scripts/wasm-kat.sh`, which builds the wasm library,
+  wraps it with wasm-bindgen and runs `crates/wasm/kat.mjs`) and natively
+  (`known_answers_pass_natively`).
 - No quantified quantum security. The primitives are post-quantum (hash-based STARKs over BLAKE3,
   ML-KEM-768, ML-DSA-65, SLH-DSA, SHAKE256), but no bound here covers the system against a
   quantum adversary: the bit figures are classical, the STARKs have no quantum-random-oracle
@@ -510,30 +524,25 @@ the proof, so the setup is built once per election and cached.
 
 ## Measured numbers
 
-Measured on an AMD Ryzen 9 9950X3D desktop, one thread per proof, with 8 fields (2 lanes), from
-`scripts/wasm-bench.sh ballot 3 <ν> <θ> 8` (Node 22, V8, simd128). "Cold" is the first call in a
-fresh process and includes the per-election setup; "warm" is the mean of the next two calls.
-Native is the same prover built for the host. Memory is the WASM linear memory after the last
-call, which only grows, so it is the peak. Verification is measured natively only: the hub and
-the wardens verify, the browser does not. The 15 s cold-prove and 2 GB limits are the browser
-budget; every shape below is inside both.
+Single runs on a shared 32-thread machine, one thread, release build, from the circuit's validator
+tests (native) and `scripts/wasm-bench.sh ballot 3 5 3 8` (WASM: Node 22, V8, simd128; "cold" is the
+first call in a fresh process and includes the per-election setup). Native prove includes the
+commitment check of every warden. They are not a benchmark.
 
-| Profile | ν / θ | Native prove cold / warm | WASM prove cold / warm | WASM memory | Verify (hub) | Proof |
-|---|---|---|---|---|---|---|
-| P16 | 5 / 3 | 0.18 s / 0.17 s | 0.41 s / 0.35 s | 203 MiB | 5.6 ms | 0.78 MB |
-| P16 | 6 / 4 | 0.33 s / 0.31 s | 0.72 s / 0.62 s | 382 MiB | 5.7 ms | 0.79 MB |
-| P16 | 8 / 5 | 0.32 s / 0.31 s | 0.73 s / 0.63 s | 217 MiB | 5.6 ms | 0.79 MB |
-| P16 | 11 / 6 | 0.63 s / 0.61 s | 1.37 s / 1.21 s | 733 MiB | 5.7 ms | 0.80 MB |
-| P16 | 12 / 7 | 0.62 s / 0.60 s | 1.38 s / 1.21 s | 733 MiB | 5.7 ms | 0.80 MB |
-| P16 | 16 / 9 | 0.62 s / 0.61 s | 1.36 s / 1.22 s | 733 MiB | 5.7 ms | 0.81 MB |
+| ν / θ | Native prove | Native verify | Proof |
+|---|---|---|---|
+| 5 / 3 (n 4, L 2) | 176 ms | 8.3 ms | 372 KB |
+| 16 / 8 (n 8, L 4) | 549 ms | 13.6 ms | 423 KB |
 
-Memory is in MiB, proof sizes in MB (10^6 bytes). Verification also builds the per-election
-state once: 6 to 8 ms. Proof sizes vary by a few kilobytes between runs
-because of the hiding randomness; the WASM memory varies by up to about 170 MiB within a band.
+At ν = 5, θ = 3 the WASM prover takes 385 ms cold and 317 ms warm, with about 70 MB of linear
+memory. The 15 s cold-prove limit and the 1 GiB memory limit (`WASM_BENCH_MAX_MEM_BYTES`) are the
+browser budget; both pass by a wide margin.
 
-The steps are the Keccak table: it holds `ν` permutations of 24 rows, so it is 128 rows up to
-ν = 5, 256 rows from ν = 6 to 10 and 512 rows from ν = 11 to 16. Within each band the cost is
-flat, and ν = 16 costs the same as ν = 11.
+Verification time is unpatched. The batch-stark verifier infers each instance's quotient degree
+on every proof, which is most of the verification time of these statements. The upstream pull
+request text that caches it at setup is `crates/circuit/UPSTREAM-p3-batch-stark.md` (also
+`docs/upstream/p3-batch-stark-cached-quotient-degrees.md`); once it is merged and the dependency
+is bumped, verification should take about 2 to 3 ms. Proofs are byte-identical either way.
 
 ## Running it
 
@@ -543,7 +552,7 @@ and Node 22 for the WASM harness. The wardens crates are fetched from GitHub at 
 ```sh
 cargo test --release --workspace        # every test; release is required for proving tests
 cargo test --release -p e2e -- --nocapture   # the end-to-end run, with its timings
-cargo test --release --workspace -- --ignored --test-threads=1 worst_chunk_proof_fits_the_cap   # 12 GB
+scripts/wasm-kat.sh                     # lattice known answers under wasm32
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/wasm-bench.sh ballot 3          # WASM and native timing, 3 runs
@@ -564,8 +573,8 @@ hand"), with the proof systems of this repository always injected:
 
 | Binary | Injected | Extra flags |
 |---|---|---|
-| `wardens-hub-verified` | `StarkValidator` for every election, `WardensTallyVerifier`, `WardensComplaintVerifier` | `--policy-dir`, `--policy-rescan-secs`, `--max-quarantine`, `--max-held-per-warden`, `--max-unproven-nacks`, `--silent-batches`, `--max-rejected-per-voter` and the verified timers: `--ready-deadline-secs`, `--max-tally-deadline-secs`, `--quarantine-timeout-secs`, `--nack-grace-secs`, `--reconnect-grace-secs`, `--progress-stall-secs` |
-| `warden-verified` | its own `StarkValidator`, `WardensTallyProver`, `WardensComplaintProver`, `WardensComplaintVerifier` | `run`: `--policy-dir`, `--policy-rescan-secs`, `--proving-slots`, `--max-tally-deadline-secs`, `--progress-interval-secs`; `policy --file F` checks a policy file and prints what it commits to, its ballot rules digest included |
+| `wardens-hub-verified` | `StarkValidator` for every election, `WardensComplaintVerifier` | `--policy-dir`, `--policy-rescan-secs`, `--max-quarantine`, `--max-held-per-warden`, `--max-unproven-nacks`, `--silent-batches`, `--max-rejected-per-voter` and the verified timers: `--ready-deadline-secs`, `--max-tally-deadline-secs`, `--quarantine-timeout-secs`, `--nack-grace-secs`, `--reconnect-grace-secs`, `--progress-stall-secs` |
+| `warden-verified` | its own `StarkValidator`, `WardensComplaintProver`, `WardensComplaintVerifier` | `run`: `--policy-dir`, `--policy-rescan-secs`, `--proving-slots`, `--max-tally-deadline-secs`, `--progress-interval-secs`; `policy --file F` checks a policy file and prints what it commits to, its ballot rules digest included |
 
 Build them on their own, so no test-only feature of the wardens crates is unified in:
 
@@ -594,7 +603,7 @@ refused, oversized or unreadable file is logged once per content (per error for 
 one) and checked again when it changes. Fail-closed: the hub admits no ballot of an election
 without a registered policy (`InvalidProof`), a warden acks no verified batch without one, and a
 registered policy is never replaced. Both binaries refuse the policy of an election without
-`FLAG_VERIFIED` or above the [tally capacity](#tally-capacity). The hub creates, and a warden
+`FLAG_VERIFIED`. The hub creates, and a warden
 keys, only an election its `StarkValidator` serves (`BallotValidator::serves`): its policy is
 registered, it is verified, and its signed params are the policy's, `ballot_rules` included.
 Anything else gets `InvalidParams` at `CreateElection` or at the key ceremony, before any key
@@ -626,23 +635,20 @@ done
 Elections are then created, voted and verified through `wardens-sdk` as in
 `crates/node/tests/smoke.rs`, which starts the hub and three wardens from these entry points
 (parsed from command lines) and runs one verified election with a bad-ciphertext voter rejected
-at admission. A warden's complaint and tally proofs, of every election it serves, share one
-budget of `--proving-slots` (default: one per core while each gets 0.6 GiB free): a complaint
-proof takes one slot (about 0.6 GB) and a tally proof 20 (`TALLY_PROOF_WEIGHT`, a 680-ballot
-chunk needs about 12 GB), or all of them on a smaller machine. Set `tally_deadline` from the
+at admission. A warden's complaint proofs, of every election it serves, share one budget of
+`--proving-slots` (default: one per core while each gets 0.6 GiB free); a complaint proof takes one
+slot (about 0.6 GB). Set `tally_deadline` from the
 residual bound under [Proven complaints](#proven-complaints).
 
 ## Known limits and follow-ups
 
-- Proof size. A proof is about 0.8 MB. Each FRI query opens a full row
+- Proof size. A proof is about 0.4 MB. Each FRI query opens a full row
   of every table, so size follows total width and query count. The hub stores and checks every
   proof, so this costs bandwidth and disk, not correctness.
-- Keccak slots. T_keccak holds one permutation per warden: 128 rows (5 slots) up to ν = 5, 256
-  rows (10) up to ν = 10 and 512 rows (21) up to ν = 16. Those are where the cost steps up (see
-  Measured numbers).
-- Lanes. Package v3 gives each warden one squeeze block, six mask fields. Seven or eight lanes
-  would need a second block, which T_tmss does not prove (a squeeze row chained to the first),
-  so such policies are refused.
+- Table heights. T_ntt has 128 rows up to ν = 7, 256 up to 14 and 512 above; T_prod has 128 rows
+  up to ν = 8 and 256 above. Those are where the cost steps up (see Measured numbers).
+- Lanes. T_prod's width grows with the number of lanes, and the statement is built and measured
+  for at most six, so policies with seven or eight are refused.
 - Closed census. Voters and weights are fixed when the election is created; a voter enrolled
   later cannot vote.
 - Public weights. The census lists every voter's weight and each proof carries its voter's, so
