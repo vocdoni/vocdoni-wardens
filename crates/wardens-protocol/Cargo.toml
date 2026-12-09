@@ -1,6 +1,6 @@
 [package]
 name = "wardens-protocol"
-description = "IO-free protocol core of the masked Shamir wardens PoC: encodings, packages, custody, tally, wire types"
+description = "IO-free protocol core of the wardens PoC: encodings, packages, custody, tally, wire types"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

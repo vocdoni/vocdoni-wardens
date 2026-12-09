@@ -18,7 +18,6 @@ use wardens_protocol::tally::{
     Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
     PartialResult, select_counted,
 };
-use wardens_protocol::tally_proof::{TallyEntry, tally_entry};
 use wardens_protocol::wire::{AdmissionError, BATCH_FRAMING_BYTES, decode, encode, envelope_bytes};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 
@@ -153,8 +152,7 @@ CREATE TABLE IF NOT EXISTS log_voters (
         REFERENCES log_packages(election_id, batch_no, position)
 ) STRICT;
 
--- Verified elections: the freeze, its acks and certificate, the tally proofs of accepted
--- partials and the partials refused for a missing or failing proof.
+-- Verified elections: the freeze, its acks and certificate.
 CREATE TABLE IF NOT EXISTS freezes (
     election_id        BLOB PRIMARY KEY REFERENCES elections(election_id),
     counted_set_digest BLOB NOT NULL,
@@ -166,13 +164,7 @@ CREATE TABLE IF NOT EXISTS freeze_acks (
     ack         BLOB NOT NULL,                    -- postcard FreezeAck over the stored freeze
     PRIMARY KEY (election_id, idx)
 ) STRICT;
-CREATE TABLE IF NOT EXISTS partial_proofs (
-    election_id BLOB NOT NULL,
-    idx         INTEGER NOT NULL,
-    proof       BLOB NOT NULL,
-    PRIMARY KEY (election_id, idx),
-    FOREIGN KEY (election_id, idx) REFERENCES partials(election_id, idx)
-) STRICT;
+-- Partials whose aggregate does not open the hub's commitment sums; they count as absent.
 CREATE TABLE IF NOT EXISTS rejected_partials (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
     idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
@@ -261,10 +253,6 @@ CREATE TRIGGER IF NOT EXISTS freeze_acks_immutable BEFORE UPDATE ON freeze_acks
 BEGIN SELECT RAISE(ABORT, 'freeze_acks are written once'); END;
 CREATE TRIGGER IF NOT EXISTS freeze_acks_no_delete BEFORE DELETE ON freeze_acks
 BEGIN SELECT RAISE(ABORT, 'freeze_acks are written once'); END;
-CREATE TRIGGER IF NOT EXISTS partial_proofs_immutable BEFORE UPDATE ON partial_proofs
-BEGIN SELECT RAISE(ABORT, 'partial_proofs are written once'); END;
-CREATE TRIGGER IF NOT EXISTS partial_proofs_no_delete BEFORE DELETE ON partial_proofs
-BEGIN SELECT RAISE(ABORT, 'partial_proofs are written once'); END;
 CREATE TRIGGER IF NOT EXISTS rejected_partials_immutable BEFORE UPDATE ON rejected_partials
 BEGIN SELECT RAISE(ABORT, 'rejected_partials are written once'); END;
 CREATE TRIGGER IF NOT EXISTS rejected_partials_no_delete BEFORE DELETE ON rejected_partials
@@ -320,7 +308,7 @@ pub enum HubStoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 8;
+pub const HUB_SCHEMA_VERSION: i64 = 10;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
 /// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
@@ -1945,9 +1933,29 @@ pub fn logged_packages(
 }
 
 /// The counted set of the frozen exclusion set, from the hub's own log.
-fn counted(conn: &Connection, eid: &ElectionId) -> Result<Vec<LoggedPackage>, HubStoreError> {
+pub fn counted(conn: &Connection, eid: &ElectionId) -> Result<Vec<LoggedPackage>, HubStoreError> {
     let set = stored_exclusion_set(conn, eid)?.ok_or(HubStoreError::NotFound)?;
     Ok(select_counted(&logged_packages(conn, eid)?, &set.as_set()))
+}
+
+/// Hands the bytes of each logged package of `counted` to `f`, in order, one row at a time.
+pub fn counted_package_bytes(
+    conn: &Connection,
+    eid: &ElectionId,
+    counted: &[LoggedPackage],
+    mut f: impl FnMut(&[u8]) -> Result<(), HubStoreError>,
+) -> Result<(), HubStoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT bytes FROM log_packages WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
+    )?;
+    for p in counted {
+        let bytes: Vec<u8> = stmt
+            .query_row(params![eid.as_slice(), p.batch_no, p.position], |r| {
+                r.get(0)
+            })?;
+        f(&bytes)?;
+    }
+    Ok(())
 }
 
 /// Stores the counted-set digest of the frozen exclusion set once and returns it. Idempotent:
@@ -2089,73 +2097,14 @@ pub fn freeze_certificate(
     Ok(b.flatten().map(|b| decode(&b)).transpose()?)
 }
 
-/// The counted-set digest and warden `index`'s tally entries, rebuilt from the hub's own log:
-/// the public input of that warden's tally proof.
-pub fn counted_entries(
-    conn: &Connection,
-    params: &ElectionParams,
-    index: u8,
-) -> Result<(Digest, Vec<TallyEntry>), HubStoreError> {
-    let eid = &params.election_id;
-    let counted = counted(conn, eid)?;
-    let mut stmt = conn.prepare_cached(
-        "SELECT bytes FROM log_packages WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3",
-    )?;
-    let mut entries = Vec::with_capacity(counted.len());
-    for p in &counted {
-        let bytes: Vec<u8> = stmt
-            .query_row(params![eid.as_slice(), p.batch_no, p.position], |r| {
-                r.get(0)
-            })?;
-        entries.push(
-            tally_entry(params, index, &bytes)
-                .map_err(|_| HubStoreError::Corrupt("logged package"))?,
-        );
-    }
-    Ok((counted_set_digest(eid, &counted), entries))
-}
-
-/// Stores a proof-checked partial and its tally proof in one transaction.
-pub fn insert_proven_partial(
-    conn: &mut Connection,
-    p: &PartialResult,
-    proof: &[u8],
-    now: i64,
-) -> Result<bool, HubStoreError> {
-    let tx = conn.transaction()?;
-    let fresh = insert_partial(&tx, p, now)?;
-    if fresh {
-        tx.execute(
-            "INSERT INTO partial_proofs (election_id, idx, proof) VALUES (?1, ?2, ?3)",
-            params![p.election_id.as_slice(), p.index, proof],
-        )?;
-    }
-    tx.commit()?;
-    Ok(fresh)
-}
-
-pub fn partial_proof(
-    conn: &Connection,
-    eid: &ElectionId,
-    index: u8,
-) -> Result<Option<Vec<u8>>, HubStoreError> {
-    Ok(conn
-        .query_row(
-            "SELECT proof FROM partial_proofs WHERE election_id = ?1 AND idx = ?2",
-            params![eid.as_slice(), index],
-            |r| r.get(0),
-        )
-        .optional()?)
-}
-
 pub fn has_partial(conn: &Connection, eid: &ElectionId, index: u8) -> Result<bool, HubStoreError> {
     Ok(conn
         .prepare_cached("SELECT 1 FROM partials WHERE election_id = ?1 AND idx = ?2")?
         .exists(params![eid.as_slice(), index])?)
 }
 
-/// Records a partial refused for a missing or failing tally proof (first one per index kept);
-/// it counts as absent.
+/// Records a partial whose aggregate failed its check (first one per index kept); it counts as
+/// absent.
 pub fn insert_rejected(
     conn: &Connection,
     p: &PartialResult,

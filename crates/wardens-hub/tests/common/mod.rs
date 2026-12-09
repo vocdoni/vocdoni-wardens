@@ -11,10 +11,12 @@ use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use wardens_crypto::Fp;
+use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{UserSigningKey, WardenPublicKey, WardenSigningKey};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::{BallotEnvelope, build_package};
+use wardens_protocol::package::{BallotEnvelope, build_package, build_package_from_shares};
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, PARAMS_VERSION, TrustedWardens, census_root, compute_election_id,
     sign_close, sign_create, voter_id, warden_id,
@@ -271,6 +273,8 @@ pub struct Org {
     pub census: Vec<VoterId>,
     pub params: ElectionParams,
     pub rng: ChaCha20Rng,
+    /// The matrix of the election it was expanded for.
+    matrix: Option<(ElectionId, Matrix)>,
 }
 
 pub struct ElectionSpec {
@@ -339,7 +343,17 @@ impl Org {
             census,
             params,
             rng: r,
+            matrix: None,
         }
+    }
+
+    /// The election's matrix, expanded once (tests may change `params` after `new`).
+    pub fn matrix(&mut self) -> Matrix {
+        let eid = self.eid();
+        if self.matrix.as_ref().is_none_or(|(e, _)| *e != eid) {
+            self.matrix = Some((eid, Matrix::for_election(&eid).unwrap()));
+        }
+        self.matrix.as_ref().unwrap().1.clone()
     }
 
     pub fn eid(&self) -> ElectionId {
@@ -365,8 +379,34 @@ impl Org {
     pub fn ballot(&mut self, vks: &VerifiedKeySet, v: usize, votes: &[u64]) -> BallotEnvelope {
         let sk = &self.voters[v];
         let vid = voter_id(sk.public_key().as_bytes());
-        let pkg = build_package(vks, &vid, votes, &mut self.rng).unwrap();
-        BallotEnvelope::sign(pkg, sk, &mut self.rng).unwrap()
+        let matrix = self.matrix();
+        let pkg = build_package(vks, &matrix, &vid, votes, &mut self.rng).unwrap();
+        BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap()
+    }
+
+    /// A ballot of voter `v` whose shares are `shares[warden][field]`, on no common polynomial
+    /// if the caller so chooses (what a ballot proof rules out).
+    pub fn ballot_of_shares(
+        &mut self,
+        vks: &VerifiedKeySet,
+        v: usize,
+        shares: &[Vec<u64>],
+    ) -> BallotEnvelope {
+        let vid = voter_id(self.voters[v].public_key().as_bytes());
+        let matrix = self.matrix();
+        // `Zeroizing` by inference: the hub does not depend on `zeroize`.
+        let shares: Vec<_> = shares
+            .iter()
+            .map(|s| {
+                s.iter()
+                    .map(|&x| Fp::from_canonical(x).unwrap())
+                    .collect::<Vec<_>>()
+                    .into()
+            })
+            .collect();
+        let (pkg, _, _) =
+            build_package_from_shares(vks, &matrix, &vid, &shares, &mut self.rng).unwrap();
+        BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap()
     }
 
     pub fn batch(&self, envelopes: Vec<BallotEnvelope>) -> SubmitBatch {

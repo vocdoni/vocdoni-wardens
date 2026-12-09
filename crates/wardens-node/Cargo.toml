@@ -1,6 +1,6 @@
 [package]
 name = "wardens-node"
-description = "Warden node of the masked Shamir wardens PoC: key ceremonies, custody, catch-up, tally"
+description = "Warden node of the wardens PoC: key ceremonies, custody, catch-up, tally"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

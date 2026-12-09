@@ -9,18 +9,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use wardens_crypto::{Ciphertext, Digest, Fp, os_rng};
-use wardens_protocol::complaint::{ComplaintError, ComplaintVerifier, Ready, ReadyProgress};
+use wardens_crypto::{Ciphertext, Digest, os_rng};
+use wardens_protocol::complaint::{
+    ComplaintClaim, ComplaintError, ComplaintVerifier, Ready, ReadyProgress,
+};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::FinalManifest;
-use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
 use wardens_protocol::validator::NoProofValidator;
 use wardens_protocol::wire::{
     ErrorCode, FreezeResponse, HubToWarden, ManifestResponse, ReadyResponse, WardenToHub, routes,
 };
 
-/// The hub needs both verifiers to host a verified election; this test sends no proof.
+/// The hub needs a complaint verifier to host a verified election; this test sends no proof.
 struct RefuseAll;
 
 impl ComplaintVerifier for RefuseAll {
@@ -31,24 +32,10 @@ impl ComplaintVerifier for RefuseAll {
         _: &[u8],
         _: &Ciphertext,
         _: &Digest,
-        _: &Digest,
+        _: &ComplaintClaim,
         _: &[u8],
     ) -> Result<(), ComplaintError> {
         Err(ComplaintError::Invalid("test".into()))
-    }
-}
-
-impl TallyVerifier for RefuseAll {
-    fn verify(
-        &self,
-        _: &ElectionParams,
-        _: u8,
-        _: &Digest,
-        _: &[TallyEntry],
-        _: &[Fp],
-        _: &[u8],
-    ) -> Result<(), TallyProofError> {
-        Err(TallyProofError::Invalid("test".into()))
     }
 }
 
@@ -70,7 +57,6 @@ async fn the_hub_waits_for_progress_up_to_ready_deadline_and_keeps_late_readys()
         cfg.timeouts.report_timeout = Duration::from_secs(2);
         cfg.timeouts.ready_deadline = Duration::from_secs(6);
         cfg.validator = Some(Arc::new(NoProofValidator));
-        cfg.tally_verifier = Some(Arc::new(RefuseAll));
         cfg.complaint_verifier = Some(Arc::new(RefuseAll));
     })
     .await;
@@ -161,7 +147,6 @@ async fn closed(
 ) -> (Cluster, Org, FinalManifest) {
     let c = Cluster::start(name, 4, |cfg| {
         cfg.validator = Some(Arc::new(NoProofValidator));
-        cfg.tally_verifier = Some(Arc::new(RefuseAll));
         cfg.complaint_verifier = Some(Arc::new(RefuseAll));
         tweak(cfg);
     })

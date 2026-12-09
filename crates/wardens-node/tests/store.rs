@@ -282,6 +282,25 @@ fn any_other_schema_version_is_refused() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_schema"), 1);
 }
 
+/// A version 7 database is refused and left untouched.
+#[test]
+fn schema_7_is_refused() {
+    assert_eq!(NODE_SCHEMA_VERSION, 8);
+    let dir = tmpdir("refuse_schema_7");
+    let path = dir.join("v7.db");
+    drop(open(&path).unwrap());
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", 7)
+        .unwrap();
+    match open(&path) {
+        Err(StoreError::Schema(m)) => assert!(m.contains("version 7"), "{m}"),
+        Err(e) => panic!("expected a schema error, got {e}"),
+        Ok(_) => panic!("a version 7 database was opened"),
+    }
+    assert_eq!(user_version(&rusqlite::Connection::open(&path).unwrap()), 7);
+}
+
 #[test]
 fn status_updates_do_not_rewrite_package_bytes() {
     let dir = tmpdir("status_write_size");

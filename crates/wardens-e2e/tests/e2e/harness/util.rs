@@ -85,6 +85,24 @@ pub async fn build_corrupt_ballot(
     .expect("ballot task")
 }
 
+/// Builds one ballot whose shares of every warden in `indices` are shifted by one, so they lie
+/// on no single polynomial while every commitment still opens.
+pub async fn build_ballot_off_polynomial(
+    keys: &VerifiedKeySet,
+    voter: u32,
+    votes: Vec<u64>,
+    indices: Vec<u8>,
+) -> BallotEnvelope {
+    let keys = keys.clone();
+    tokio::task::spawn_blocking(move || {
+        Voter::new(voter_sk(voter))
+            .build_ballot_off_polynomial(&keys, &votes, &indices)
+            .expect("build off-polynomial ballot")
+    })
+    .await
+    .expect("ballot task")
+}
+
 /// Sum per field of each voter's last vote (log order), skipping voters in `skip`.
 pub fn expected_tally(nf: usize, votes: &[Vote], skip: &[u32]) -> Vec<u64> {
     let mut last = std::collections::BTreeMap::new();

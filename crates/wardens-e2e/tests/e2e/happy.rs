@@ -1,4 +1,4 @@
-//! AC-E1, AC-E2: happy paths.
+//! AC-E1, AC-E2: happy paths, and the unverified path at ν = 16 and at every θ-subset of ν = 5.
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
@@ -109,5 +109,88 @@ async fn ac_e02_nu5_theta3_q4_nf16_500_voters_20pct_revotes() {
     if out.partials > 3 {
         assert_eq!(out.consistency, Consistency::Consistent);
     }
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unverified_sixteen_fields_sixteen_wardens() {
+    // nu = 16, theta = 9, nf = 16: the largest package (about 183 KB) and aggregate.
+    let c = Cluster::start("e-sixteen", ClusterConfig::new(16, timeouts())).await;
+    let committee: Vec<usize> = (1..=16).collect();
+    let voters: Vec<u32> = (0..12).collect();
+    let e = c
+        .create(c.spec(&committee, 9, 12, 16, 10, 600), &voters)
+        .await;
+    let vote = |n: u32, round: u32| -> Vec<u64> {
+        (0..16u32)
+            .map(|f| u64::from((n * 5 + f * 3 + round * 7) % 11))
+            .collect()
+    };
+    let mut votes: Vec<Vote> = voters.iter().map(|n| (*n, vote(*n, 0))).collect();
+    votes.extend([2, 7].map(|n| (n, vote(n, 1))));
+    let ballots = build_ballots(&e.keys, &votes).await;
+    for chunk in ballots.chunks(7) {
+        c.submit(&e, chunk.to_vec()).await;
+    }
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, Duration::from_secs(120)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    let expected = expected_tally(16, &votes, &[]);
+    assert_eq!(r.result.as_ref().unwrap().tally, expected);
+    let out = c.assert_verified(&e, &expected).await;
+    assert!(out.partials >= 9);
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_theta_subset_gives_the_same_result() {
+    // nu = 5, theta = 3 with revotes: the hub waits for all five partials, and each of the ten
+    // 3-subsets interpolates to the tally.
+    let mut hub = timeouts();
+    hub.partial_grace = Duration::from_secs(10);
+    let c = Cluster::start("e-subsets", ClusterConfig::new(5, hub)).await;
+    let voters: Vec<u32> = (0..20).collect();
+    let e = c
+        .create(c.spec(&[1, 2, 3, 4, 5], 3, 4, 2, 9, 600), &voters)
+        .await;
+    let mut votes: Vec<Vote> = voters
+        .iter()
+        .map(|n| (*n, vec![u64::from(n % 10), u64::from((n * 3) % 10)]))
+        .collect();
+    votes.extend(
+        (0..20)
+            .step_by(4)
+            .map(|n| (n, vec![9, 9 - u64::from(n % 10)])),
+    );
+    let ballots = build_ballots(&e.keys, &votes).await;
+    for chunk in ballots.chunks(12) {
+        c.submit(&e, chunk.to_vec()).await;
+    }
+    c.close(&e).await;
+    let r = c
+        .wait_result(
+            "all five partials",
+            &e.id,
+            |r| r.partials.len() == 5,
+            Duration::from_secs(60),
+        )
+        .await;
+    let expected = expected_tally(2, &votes, &[]);
+    let mut subsets = 0;
+    for a in 0..5 {
+        for b in a + 1..5 {
+            for d in b + 1..5 {
+                let subset = [&r.partials[a], &r.partials[b], &r.partials[d]].map(Clone::clone);
+                let out = wardens_protocol::tally::tally_partials(&e.params, &subset).unwrap();
+                assert_eq!(out.tally, expected, "subset {a} {b} {d}");
+                subsets += 1;
+            }
+        }
+    }
+    assert_eq!(subsets, 10);
+    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_eq!(r.result.unwrap().tally, expected);
+    c.assert_verified(&e, &expected).await;
     c.shutdown().await;
 }

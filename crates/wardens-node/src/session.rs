@@ -720,7 +720,6 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         config.timeouts.clone(),
     )?
     .with_validator(config.validator.clone())
-    .with_tally_prover(config.tally_prover.clone())
     .with_complaints(
         config.complaint_prover.clone(),
         config.complaint_verifier.clone(),

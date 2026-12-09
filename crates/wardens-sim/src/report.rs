@@ -187,8 +187,10 @@ impl Report {
         let _ = writeln!(s, "| metric | value |\n|---|---|");
         let _ = writeln!(
             s,
-            "| package size | {} bytes (envelope with ML-DSA key and signature: {} bytes) |",
-            m.package_bytes, m.envelope_bytes
+            "| package size (v{}) | {} bytes (envelope with ML-DSA key and signature: {} bytes) |",
+            wardens_protocol::package::PACKAGE_VERSION,
+            m.package_bytes,
+            m.envelope_bytes
         );
         let _ = writeln!(
             s,
@@ -204,7 +206,14 @@ impl Report {
             }
         }
         if let Some(t) = &m.open_bench {
-            open_row(&mut s, "warden open time (micro-benchmark)", t);
+            open_row(&mut s, "warden custody check (micro-benchmark)", t);
+        }
+        if let Some(a) = &m.aggregate_bench {
+            let _ = writeln!(
+                s,
+                "| aggregation (micro-benchmark) | sums of {} packages {:.1} ms, one check_aggregate {:.1} ms |",
+                a.packages, a.sums_ms, a.check_ms
+            );
         }
         let _ = writeln!(
             s,
@@ -291,6 +300,11 @@ mod tests {
                 build_ms: vec![1.0, 2.0, 3.0],
                 open_nodes: Some(open.clone()),
                 open_bench: Some(open),
+                aggregate_bench: Some(crate::metrics::AggregateBench {
+                    packages: 1000,
+                    sums_ms: 12.5,
+                    check_ms: 3.5,
+                }),
                 ack_ms: vec![100.0, 200.0],
                 ballots: 110,
                 submit_secs: 11.0,
@@ -315,6 +329,8 @@ mod tests {
             "1 1 1",
             "2 2 2",
             "1234 bytes",
+            "package size (v5)",
+            "sums of 1000 packages 12.5 ms, one check_aggregate 3.5 ms",
             "p50 2.00 ms, p95 3.00 ms",
             "running wardens",
             "micro-benchmark",

@@ -1,4 +1,4 @@
-//! Deterministic identities: eight warden keys (generated once per test binary), voters and the
+//! Deterministic identities: sixteen warden keys (generated once per test binary), voters and the
 //! organizer from fixed seeds.
 use std::sync::OnceLock;
 
@@ -10,7 +10,7 @@ use wardens_protocol::params::{voter_id, warden_id};
 use wardens_protocol::{VoterId, WardenId};
 
 /// Largest registry any test uses.
-pub const MAX_WARDENS: usize = 8;
+pub const MAX_WARDENS: usize = 16;
 
 fn warden_keys() -> &'static [WardenSigningKey] {
     static KEYS: OnceLock<Vec<WardenSigningKey>> = OnceLock::new();
@@ -26,7 +26,7 @@ fn warden_keys() -> &'static [WardenSigningKey] {
 pub fn warden_sk(i: usize) -> &'static WardenSigningKey {
     assert!(
         (1..=MAX_WARDENS).contains(&i),
-        "warden index {i} out of 1..=8"
+        "warden index {i} out of 1..=16"
     );
     &warden_keys()[i - 1]
 }

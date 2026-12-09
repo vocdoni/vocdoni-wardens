@@ -210,21 +210,91 @@ fn ballot_is_signed_and_uses_fresh_randomness() {
     );
 }
 
+/// The shares warden `i` opens from `package`, under `params`' own matrix.
+fn opened(
+    params: &wardens_protocol::params::ElectionParams,
+    seeds: &[wardens_crypto::KemSeed],
+    package: &[u8],
+    i: u8,
+) -> Result<Vec<wardens_crypto::Fp>, wardens_protocol::error::OpenError> {
+    use wardens_crypto::KemDecapsKey;
+    use wardens_crypto::lattice::Matrix;
+    use wardens_protocol::package::{check_share, parse_package};
+    let matrix = Matrix::for_election(&params.election_id).unwrap();
+    let pkg = parse_package(params, package).unwrap();
+    let dk = KemDecapsKey::from_seed(&seeds[usize::from(i) - 1]);
+    check_share(params, &matrix, i, &dk, &pkg).map(|o| o.s.to_vec())
+}
+
+/// One voter alternating between two elections gets each election's matrix: every package
+/// opens for every warden of its own election.
+#[test]
+fn voter_uses_the_matrix_of_each_ballots_election() {
+    use wardens_protocol::params::compute_election_id;
+    let e = election();
+    let mut params = e.params.clone();
+    params.organizer_nonce = [0x43; 32];
+    params.election_id = compute_election_id(&params.organizer_pk, &params.organizer_nonce);
+    let mut r = rng(78);
+    let keys = (1..=NU)
+        .map(|i| {
+            let n = usize::from(i) - 1;
+            WardenElectionKey::create(&params, i, &e.seeds[n], &e.wardens[n], &mut r).unwrap()
+        })
+        .collect();
+    let other = ElectionKeySet { params, keys }
+        .verify(&e.trusted, None)
+        .unwrap();
+    let v = Voter::new(voter_sk(0));
+    for keys in [&e.verified, &other, &e.verified] {
+        let env = v.build_ballot(keys, &[1, 2]).unwrap();
+        for i in 1..=NU {
+            let s = opened(&keys.params, &e.seeds, &env.package, i).unwrap();
+            assert_eq!(s.len(), 2);
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn off_polynomial_hook_opens_but_leaves_the_polynomial() {
+    use wardens_crypto::{Fp, interpolate_at};
+    let e = election();
+    let v = Voter::new(voter_sk(0));
+    let env = v
+        .build_ballot_off_polynomial(&e.verified, &[1, 2], &[3])
+        .unwrap();
+    let shares: Vec<Vec<Fp>> = (1..=NU)
+        .map(|i| opened(&e.params, &e.seeds, &env.package, i).unwrap())
+        .collect();
+    // θ = 2: wardens 1 and 2 give the votes; warden 3 is off their line by one.
+    for (f, vote) in [1u64, 2].into_iter().enumerate() {
+        let line = [(1, shares[0][f]), (2, shares[1][f])];
+        assert_eq!(interpolate_at(&line, Fp::ZERO).unwrap().value(), vote);
+        let on_line = interpolate_at(&line, Fp::from_canonical(3).unwrap()).unwrap();
+        assert_eq!(shares[2][f], on_line + Fp::ONE);
+    }
+    assert!(matches!(
+        v.build_ballot_off_polynomial(&e.verified, &[1, 2], &[9]),
+        Err(SdkError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        v.build_ballot_off_polynomial(&e.verified, &[1, common::MAX_VALUE + 1], &[3]),
+        Err(SdkError::Package(_))
+    ));
+}
+
 #[cfg(feature = "test-hooks")]
 #[test]
 fn corrupt_ct_hook_breaks_only_that_warden() {
-    use wardens_crypto::KemDecapsKey;
     use wardens_protocol::error::OpenError;
-    use wardens_protocol::package::{open_share, parse_package};
     let e = election();
     let v = Voter::new(voter_sk(0));
     let env = v
         .build_ballot_corrupt_ct(&e.verified, &[1, 2], &[2, 3])
         .unwrap();
-    let pkg = parse_package(&e.params, &env.package).unwrap();
     for i in 1..=common::NU {
-        let dk = KemDecapsKey::from_seed(&e.seeds[usize::from(i) - 1]);
-        let r = open_share(&e.params, i, &dk, &pkg);
+        let r = opened(&e.params, &e.seeds, &env.package, i);
         if i == 1 {
             assert!(r.is_ok());
         } else {

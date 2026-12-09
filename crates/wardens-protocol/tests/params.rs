@@ -103,6 +103,17 @@ fn params_bounds_are_enforced() {
 }
 
 #[test]
+fn old_params_versions_are_refused() {
+    let f = fixture(3, 2, 2, 1, 1, 30);
+    assert_eq!(PARAMS_VERSION, 4);
+    for version in [1u8, 2, 3] {
+        let mut p = f.params.clone();
+        p.version = version;
+        assert_eq!(p.validate(&f.trusted, None), Err(ParamsError::Version));
+    }
+}
+
+#[test]
 fn election_end_is_bounded_by_duration_and_i64() {
     let f = fixture(3, 2, 2, 1, 2, 4);
     let mut p = f.params.clone();

@@ -32,14 +32,11 @@ pub fn timeouts(ack: Duration) -> HubTimeouts {
     }
 }
 
-/// Hub and wardens all check the test ballot proofs; wardens prove their sums and the hub
-/// checks those proofs.
+/// Hub and wardens all check the test ballot proofs and the test complaint pair.
 pub fn verified_cluster(n: usize, ack: Duration) -> ClusterConfig {
     ClusterConfig {
         hub_validator: digest_validator(),
         node_validator: digest_validator(),
-        hub_tally_verifier: witness_verifier(),
-        node_prover: witness_prover(),
         complaints: true,
         ..ClusterConfig::new(n, timeouts(ack))
     }

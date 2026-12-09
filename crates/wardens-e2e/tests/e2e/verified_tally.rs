@@ -1,9 +1,9 @@
 //! Verified tally (README "Verified tally"): proven complaints, the Ready quorum and the quorum
-//! freeze certificate, proven partial sums checked by the hub and by
-//! `verify_verified_election`, the voter's receipt check, and chunked transfer of large proofs.
+//! freeze certificate, aggregate openings checked by the hub and by `verify_verified_election`,
+//! the voter's receipt check, and chunked transfer of large ballot proofs.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use wardens_hub::hooks::{FreezeAttack, HubCrashPoint, HubHooks};
 use wardens_node::hooks::NodeHooks;
@@ -71,8 +71,8 @@ async fn logged(c: &Cluster, e: &Election) -> Vec<(LoggedPackage, Vec<u8>)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_tally_and_voter_receipts() {
-    // The hub finishes on the theta-th proven sum: a grace far beyond the wait below is never
-    // waited out.
+    // The hub finishes on the theta-th valid aggregate: a grace far beyond the wait below is
+    // never waited out.
     let mut cfg = verified_cluster(3, Duration::from_secs(20));
     cfg.hub.partial_grace = Duration::from_secs(3600);
     let c = Cluster::start("vt-happy", cfg).await;
@@ -143,8 +143,8 @@ async fn verified_tally_and_voter_receipts() {
         assert_eq!(warden_rows(&c, i, "freeze_ack"), 1);
     }
     match wardens_sdk::verify_election(&c.client(), &e.id, &c.trusted()).await {
-        Err(SdkError::Verify(VerifyError::TallyVerifierRequired)) => {}
-        other => panic!("expected TallyVerifierRequired, got {other:?}"),
+        Err(SdkError::Verify(VerifyError::MissingFreezeRequest)) => {}
+        other => panic!("expected MissingFreezeRequest, got {other:?}"),
     }
 
     let data = fetch_verified_election_data(&c.client(), &e.id, true)
@@ -158,7 +158,6 @@ async fn verified_tally_and_voter_receipts() {
             &e.params,
             &pkg_digest(receipt),
             d,
-            &WitnessTallyVerifier,
             cv.as_ref(),
             None,
         )
@@ -171,7 +170,6 @@ async fn verified_tally_and_voter_receipts() {
         &trusted,
         &e.params,
         &pkg_digest(&b0[1].package),
-        &WitnessTallyVerifier,
         cv.as_ref(),
         None,
     )
@@ -190,15 +188,7 @@ async fn verified_tally_and_voter_receipts() {
         "rejected at admission, never logged"
     );
     assert_eq!(
-        verify_ballot_counted(
-            &trusted,
-            &e.params,
-            &[0x55; 32],
-            &data,
-            &WitnessTallyVerifier,
-            cv.as_ref(),
-            None
-        ),
+        verify_ballot_counted(&trusted, &e.params, &[0x55; 32], &data, cv.as_ref(), None),
         Err(ReceiptError::NotFound)
     );
     // Nothing is left to exclude at the close: no Ready lists a package.
@@ -213,18 +203,19 @@ async fn verified_tally_and_voter_receipts() {
         check(&tampered, &b0[1].package),
         Err(ReceiptError::Verify(VerifyError::BatchDataMismatch(0)))
     );
-    // A certificate short of one ack, or a partial without its proof, proves nothing.
+    // A certificate short of one ack proves nothing.
     let mut short = data.clone();
     short.evidence.certificate.as_mut().unwrap().acks.pop();
     assert!(matches!(
         check(&short, &b0[1].package),
         Err(ReceiptError::Verify(VerifyError::Tally(_)))
     ));
-    let mut unproven = data.clone();
-    unproven.evidence.proofs.remove(0);
+    // A published aggregate altered after signing proves nothing.
+    let mut altered = data.clone();
+    altered.data.result.partials[0].randomness[0] ^= 1;
     assert!(matches!(
-        check(&unproven, &b0[1].package),
-        Err(ReceiptError::Verify(VerifyError::MissingTallyProof(_)))
+        check(&altered, &b0[1].package),
+        Err(ReceiptError::Verify(VerifyError::Tally(_)))
     ));
     // The params are pinned: the same data under other flags is refused.
     let mut other = e.params.clone();
@@ -235,7 +226,6 @@ async fn verified_tally_and_voter_receipts() {
             &other,
             &pkg_digest(&b0[1].package),
             &data,
-            &WitnessTallyVerifier,
             cv.as_ref(),
             None
         ),
@@ -246,7 +236,6 @@ async fn verified_tally_and_voter_receipts() {
         wardens_sdk::verify_verified_election_data(
             d,
             &trusted,
-            &WitnessTallyVerifier,
             cv.as_ref(),
             Some(&DigestProofValidator),
         )
@@ -258,7 +247,6 @@ async fn verified_tally_and_voter_receipts() {
         &e.params,
         &receipt,
         &data,
-        &WitnessTallyVerifier,
         cv.as_ref(),
         Some(&DigestProofValidator),
     );
@@ -288,29 +276,43 @@ async fn verified_tally_and_voter_receipts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_lying_wardens_are_rejected() {
-    // Warden 1 signs a wrong sum with a proof over it; warden 2's prover returns garbage. The
-    // honest wardens 3 and 4 prove only once the hub has recorded both rejections.
-    let hub = hub_db_path_of("vt-lying");
-    let gate = move || hub_count(&hub, "SELECT COUNT(*) FROM rejected_partials") >= 2;
-    let gated: Arc<GatedProver> = Arc::new(GatedProver::new(gate));
+    // nu = 5, theta = 3. Warden 1 shifts S[0] of its aggregate and warden 2 shifts R[0]; both
+    // sign. Warden 5 is down for the freeze (wardens 1-4 make the quorum of four) until the hub
+    // has recorded both rejections, so the third valid aggregate is the last to arrive.
     let cfg = ClusterConfig {
-        node_hooks: vec![NodeHooks {
-            tamper_partial: true,
-            ..NodeHooks::default()
-        }],
-        provers: vec![
-            (2, Arc::new(GarbageTallyProver)),
-            (3, gated.clone()),
-            (4, gated),
+        node_hooks: vec![
+            NodeHooks {
+                tamper_partial: true,
+                ..NodeHooks::default()
+            },
+            NodeHooks {
+                tamper_partial_r: true,
+                ..NodeHooks::default()
+            },
         ],
-        ..verified_cluster(4, Duration::from_secs(20))
+        ..verified_cluster(5, Duration::from_secs(20))
     };
-    let c = Cluster::start("vt-lying", cfg).await;
-    let e = verified_election(&c, &[1, 2, 3, 4], 2, 4).await;
+    let mut c = Cluster::start("vt-lying", cfg).await;
+    let e = verified_election(&c, &[1, 2, 3, 4, 5], 3, 4).await;
     let votes: Vec<Vote> = (0..6).map(|n| (n, vec![u64::from(n % 2)])).collect();
     c.submit(&e, with_proofs(build_ballots(&e.keys, &votes).await))
         .await;
+    c.kill_warden(5).await;
+    c.wait_until_disconnected(&[5]).await;
     c.close(&e).await;
+    let hub = c.hub_db_path();
+    wait_until(
+        "both lying partials rejected",
+        sc(Duration::from_secs(60)),
+        || async { (hub_count(&hub, "SELECT COUNT(*) FROM rejected_partials") == 2).then_some(()) },
+    )
+    .await;
+    assert_eq!(
+        c.client().election(&e.id).await.unwrap().state,
+        ElectionState::Tallying,
+        "no aggregate is valid yet"
+    );
+    c.restart_warden(5).await;
 
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
@@ -318,7 +320,7 @@ async fn verified_lying_wardens_are_rejected() {
     partials.sort_unstable();
     assert_eq!(
         partials,
-        vec![3, 4],
+        vec![3, 4, 5],
         "the tally comes from the honest wardens"
     );
     let expected = expected_tally(1, &votes, &[]);
@@ -336,37 +338,59 @@ async fn verified_lying_wardens_are_rejected() {
         vec![1, 2],
         "{rejected:?}"
     );
-    assert!(rejected[0].1.contains("sum does not match"), "{rejected:?}");
-    assert!(c.client().tally_proof(&e.id, 1).await.unwrap().is_none());
-    assert!(c.client().tally_proof(&e.id, 3).await.unwrap().is_some());
+    assert!(
+        rejected
+            .iter()
+            .all(|(_, why)| why.contains("does not open")),
+        "{rejected:?}"
+    );
     c.assert_verified(&e, &expected).await;
     c.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_warden_without_prover_publishes_nothing() {
-    // Only wardens 1 and 2 can sum, so the result waits for both: no grace is needed.
-    let cfg = ClusterConfig {
-        without_prover: vec![3],
-        ..verified_cluster(3, Duration::from_secs(20))
+async fn verified_sixteen_wardens_theta_nine_weighted_with_revotes() {
+    // nu = 16, theta = 9, quorum 12: ballot proofs bind each voter's census weight, three voters
+    // revote, and the verifier accepts the aggregates of every published partial.
+    let c = Cluster::start("vt-sixteen", verified_cluster(16, Duration::from_secs(60))).await;
+    let committee: Vec<usize> = (1..=16).collect();
+    let mut spec = c.spec(&committee, 9, 12, 4, 5, 600);
+    spec.verified = true;
+    let weight = |n: u32| u64::from(n % 3) + 1;
+    let census: Vec<(u32, u64)> = (0..10).map(|n| (n, weight(n))).collect();
+    let e = c.create_weighted(spec, &census).await;
+    let vote = |n: u32, round: u32| -> Vec<u64> {
+        (0..4u32)
+            .map(|f| u64::from((n + f * 2 + round * 3) % 6))
+            .collect()
     };
-    let c = Cluster::start("vt-no-prover", cfg).await;
-    let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
-    let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
-    c.submit(&e, with_proofs(build_ballots(&e.keys, &votes).await))
-        .await;
+    let mut votes: Vec<Vote> = (0..10).map(|n| (n, vote(n, 0))).collect();
+    votes.extend([1, 4, 8].map(|n| (n, vote(n, 1))));
+    let ballots = build_ballots(&e.keys, &votes).await;
+    let proven: Vec<_> = votes
+        .iter()
+        .zip(ballots)
+        .map(|((n, _), mut b)| {
+            b.validity_proof = Some(test_proof_for(&b.package, weight(*n)));
+            b
+        })
+        .collect();
+    for chunk in proven.chunks(5) {
+        c.submit(&e, chunk.to_vec()).await;
+    }
     c.close(&e).await;
-
-    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(180))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
-    let mut partials: Vec<u8> = r.partials.iter().map(|p| p.index).collect();
-    partials.sort_unstable();
-    assert_eq!(partials, vec![1, 2]);
-    assert!(r.abstains.is_empty(), "no abstain either: {r:?}");
-    // Warden 3 acked the freeze but published nothing.
-    assert_eq!(warden_rows(&c, 3, "freeze_ack"), 1);
-    assert_eq!(warden_rows(&c, 3, "tally_output"), 0);
-    c.assert_verified(&e, &[4]).await;
+    let expected = expected_tally(4, &votes, &[]);
+    assert_eq!(r.result.as_ref().unwrap().tally, expected);
+    assert_ne!(
+        expected,
+        expected_tally(4, &votes[..10], &[]),
+        "revotes count"
+    );
+    assert!(r.partials.len() >= 9, "{r:?}");
+    let out = c.assert_verified(&e, &expected).await;
+    assert!(out.partials >= 9);
     c.shutdown().await;
 }
 
@@ -771,15 +795,7 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
     // every complaint the exclusion is unproven, on fetched data and on fetch-and-verify alike.
     assert!(!data.evidence.complaints.is_empty());
     assert!(matches!(
-        verify_ballot_counted(
-            &c.trusted(),
-            &e.params,
-            &d,
-            &data,
-            &WitnessTallyVerifier,
-            &RefuseComplaints,
-            None,
-        ),
+        verify_ballot_counted(&c.trusted(), &e.params, &d, &data, &RefuseComplaints, None,),
         Err(ReceiptError::Verify(VerifyError::Tally(
             TallyError::BadComplaint { .. }
         )))
@@ -789,7 +805,6 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
             &c.client(),
             &e.id,
             &c.trusted(),
-            &WitnessTallyVerifier,
             &RefuseComplaints,
             None,
         )
@@ -812,7 +827,6 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
             &c.trusted(),
             &e.params,
             &d,
-            &WitnessTallyVerifier,
             checker.as_ref(),
             None,
         )
@@ -835,7 +849,6 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
             &e.params,
             &d,
             &data,
-            &WitnessTallyVerifier,
             c.complaint_verifier().as_ref(),
             None,
         ),
@@ -901,14 +914,10 @@ async fn verified_false_complaint_invalidates_only_its_ready() {
 async fn verified_one_warden_down_at_close_still_finishes() {
     // nu = 4, quorum 3: warden 4 is down at the close, and voter 5's package fails at warden 4
     // only. Wardens 1-3 make the freeze (voter 5 counts) and its certificate. Warden 4 comes
-    // back, cannot open voter 5's share, so it does not ack; it checks the certified freeze and
-    // abstains under it. The others prove only once that abstain is in.
-    let hub = hub_db_path_of("vt-down");
-    let gate = move || hub_count(&hub, "SELECT COUNT(*) FROM abstains WHERE idx = 4") >= 1;
-    let gated: Arc<GatedProver> = Arc::new(GatedProver::new(gate));
+    // back, cannot open voter 5's share, so it does not ack and sums nothing; the election
+    // finishes on the other wardens, possibly before its abstain arrives.
     let mut cfg = verified_cluster(4, Duration::from_secs(20));
     cfg.hub.report_timeout = sc(Duration::from_secs(3));
-    cfg.provers = vec![(1, gated.clone()), (2, gated.clone()), (3, gated)];
     let mut c = Cluster::start("vt-down", cfg).await;
     let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
     let votes: Vec<Vote> = (0..5).map(|n| (n, vec![1])).collect();
@@ -958,12 +967,9 @@ async fn verified_one_warden_down_at_close_still_finishes() {
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(120))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![6], "voter 5 counts");
-    assert_eq!(
-        r.abstains.iter().map(|a| a.index).collect::<Vec<_>>(),
-        vec![4]
-    );
+    assert!(r.partials.iter().all(|p| p.index != 4), "{r:?}");
+    assert!(r.abstains.iter().all(|a| a.index == 4), "{r:?}");
     assert_eq!(warden_rows(&c, 4, "freeze_ack"), 0, "warden 4 never acked");
-    assert_eq!(warden_rows(&c, 4, "tally_output"), 1);
     c.assert_verified(&e, &[6]).await;
     c.shutdown().await;
 }
@@ -1100,21 +1106,11 @@ async fn verified_empty_counted_set_finishes_with_zero() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_large_messages_travel_in_chunks() {
-    // Warden 1's tally proof is 100 MiB and the custody offer carries two 5 MiB ballot proofs:
-    // both exceed one WebSocket message and travel in chunks. Wardens 2 and 3 prove only once
-    // warden 1's partial is in, so it is part of the result.
-    let hub = hub_db_path_of("vt-chunks");
-    let gate = move || hub_count(&hub, "SELECT COUNT(*) FROM partials WHERE idx = 1") >= 1;
-    let gated: Arc<GatedProver> = Arc::new(GatedProver::new(gate));
+    // The custody offer carries two 5 MiB ballot proofs: together they exceed one WebSocket
+    // message and travel in chunks.
     let mut cfg = verified_cluster(3, Duration::from_secs(60));
     cfg.hub_validator = Some(Arc::new(PrefixProofValidator));
     cfg.node_validator = Some(Arc::new(PrefixProofValidator));
-    cfg.hub_tally_verifier = Some(Arc::new(PaddedTallyVerifier));
-    cfg.provers = vec![
-        (1, Arc::new(PaddedTallyProver(100 << 20))),
-        (2, gated.clone()),
-        (3, gated),
-    ];
     let c = Cluster::start("vt-chunks", cfg).await;
     let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
@@ -1133,20 +1129,7 @@ async fn verified_large_messages_travel_in_chunks() {
     let r = c.wait_terminal(&e.id, sc(Duration::from_secs(120))).await;
     assert_eq!(r.state, ElectionState::Finished, "{r:?}");
     assert_eq!(r.result.as_ref().unwrap().tally, vec![4]);
-    assert!(r.partials.iter().any(|p| p.index == 1), "{r:?}");
-    let proof = c.client().tally_proof(&e.id, 1).await.unwrap().unwrap();
-    assert_eq!(proof.len(), (100 << 20) + 16);
-    let out = wardens_sdk::verify_verified_election(
-        &c.client(),
-        &e.id,
-        &c.trusted(),
-        &PaddedTallyVerifier,
-        c.complaint_verifier().as_ref(),
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(out.tally, vec![4]);
+    c.assert_verified(&e, &[4]).await;
     c.shutdown().await;
 }
 
@@ -1176,57 +1159,6 @@ async fn verified_replayed_package_is_refused_by_the_wardens() {
         assert!(c.warden_metrics(i).batches_refused >= 1);
     }
     assert_eq!(c.client().log(&e.id).await.unwrap().entries.len(), 1);
-    c.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_slow_prover_keeps_sessions_serving() {
-    // Every prover holds for at least 5 s and until the test opens the gate. Meanwhile the same
-    // wardens ack a batch of another election and stay connected.
-    let open = Arc::new(AtomicBool::new(false));
-    let since = Arc::new(std::sync::OnceLock::<Instant>::new());
-    let (o, t) = (open.clone(), since.clone());
-    let gate = move || {
-        let started = *t.get_or_init(Instant::now);
-        o.load(Ordering::SeqCst) && started.elapsed() >= sc(Duration::from_secs(5))
-    };
-    let slow = Arc::new(GatedProver::new(gate));
-    let entered = slow.entered.clone();
-    let mut cfg = verified_cluster(3, Duration::from_secs(20));
-    cfg.node_prover = Some(slow);
-    let c = Cluster::start("vt-slow-prover", cfg).await;
-    let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
-    let other = c.create(c.spec(&[1, 2, 3], 2, 3, 1, 1, 600), &[0, 1]).await;
-    let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
-    c.submit(&e, with_proofs(build_ballots(&e.keys, &votes).await))
-        .await;
-    c.close(&e).await;
-
-    wait_until(
-        "three provers running",
-        sc(Duration::from_secs(60)),
-        || async { (entered.load(Ordering::SeqCst) >= 3).then_some(()) },
-    )
-    .await;
-    let r = c
-        .try_submit(
-            &other,
-            with_proofs(build_ballots(&other.keys, &[(0, vec![1])]).await),
-        )
-        .await
-        .expect("a batch of another election commits while every warden proves");
-    assert_eq!(r.certificate.acks.len(), 3);
-    assert_eq!(
-        c.client().election(&e.id).await.unwrap().state,
-        ElectionState::Tallying
-    );
-    c.wait_connected(&[1, 2, 3], sc(Duration::from_secs(5)))
-        .await;
-
-    open.store(true, Ordering::SeqCst);
-    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(120))).await;
-    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
-    c.assert_verified(&e, &[4]).await;
     c.shutdown().await;
 }
 
@@ -1336,48 +1268,29 @@ impl wardens_protocol::complaint::ComplaintProver for MeteredComplaints {
         ek: &[u8],
         ct: &wardens_crypto::Ciphertext,
         ctx: &wardens_protocol::Digest,
-        h: &wardens_protocol::Digest,
-    ) -> Result<Vec<u8>, wardens_protocol::complaint::ComplaintError> {
+    ) -> Result<
+        (wardens_protocol::complaint::ComplaintClaim, Vec<u8>),
+        wardens_protocol::complaint::ComplaintError,
+    > {
         self.0.run(1, || {
             wardens_protocol::complaint_testing::TagComplaintProver
-                .prove(params, index, seed, ek, ct, ctx, h)
-        })
-    }
-}
-
-struct MeteredTally(Meter);
-
-impl wardens_protocol::tally_proof::TallyProver for MeteredTally {
-    fn prove(
-        &self,
-        params: &wardens_protocol::params::ElectionParams,
-        index: u8,
-        counted_set_digest: &wardens_protocol::Digest,
-        entries: &[wardens_protocol::tally_proof::TallyEntry],
-        keys: &[wardens_crypto::SharedKey],
-        sums: &[wardens_crypto::Fp],
-    ) -> Result<Vec<u8>, wardens_protocol::tally_proof::TallyProofError> {
-        let weight = wardens_node::budget::ProvingBudget::new(BUDGET_SLOTS).tally_weight();
-        self.0.run(weight, || {
-            WitnessTallyProver.prove(params, index, counted_set_digest, entries, keys, sums)
+                .prove(params, index, seed, ek, ct, ctx)
         })
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_elections_share_one_proving_budget() {
-    // Warden 1 proves complaints and tallies for three elections at once on a budget of two
-    // slots: across elections it never takes more, and every election finishes. Theta = 3, so
-    // each election needs warden 1's tally proof.
+    // Warden 1 proves complaints for three elections at once on a budget of two slots: across
+    // elections it never takes more, and every election finishes.
     let meter = Meter::default();
     let mut cfg = verified_cluster(3, Duration::from_secs(20));
     cfg.proving_slots = Some(BUDGET_SLOTS);
     cfg.complaint_provers = vec![(1, Arc::new(MeteredComplaints(meter.clone())))];
-    cfg.provers = vec![(1, Arc::new(MeteredTally(meter.clone())))];
     let c = Cluster::start("vt-budget", cfg).await;
     let mut elections = Vec::new();
     for _ in 0..3 {
-        elections.push(verified_election(&c, &[1, 2, 3], 3, 3).await);
+        elections.push(verified_election(&c, &[1, 2, 3], 2, 3).await);
     }
     // Per election: two good packages and two that warden 1 cannot open, so it NACKs and
     // proves them during voting.
@@ -1399,7 +1312,7 @@ async fn verified_elections_share_one_proving_budget() {
         meter.jobs.load(Ordering::SeqCst),
         meter.peak.load(Ordering::SeqCst),
     );
-    assert_eq!(jobs, 3 * 2 + 3, "six complaints and three tally proofs");
+    assert_eq!(jobs, 3 * 2, "one complaint per unopenable package");
     assert_eq!(peak, BUDGET_SLOTS);
 }
 
@@ -1414,7 +1327,7 @@ impl wardens_protocol::complaint::ComplaintVerifier for RefuseComplaints {
         _: &[u8],
         _: &wardens_crypto::Ciphertext,
         _: &wardens_protocol::Digest,
-        _: &wardens_protocol::Digest,
+        _: &wardens_protocol::complaint::ComplaintClaim,
         _: &[u8],
     ) -> Result<(), wardens_protocol::complaint::ComplaintError> {
         Err(wardens_protocol::complaint::ComplaintError::Prover(
@@ -1425,13 +1338,13 @@ impl wardens_protocol::complaint::ComplaintVerifier for RefuseComplaints {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_quorum_stored_before_the_deadline_finishes_after_it() {
-    // The hub stores the theta-th proven partial before tally_deadline and crashes before it
+    // The hub stores the theta-th valid partial before tally_deadline and crashes before it
     // finishes; it is back only after the deadline, and that quorum, not the timeout, decides.
     let mut cfg = verified_cluster(3, Duration::from_secs(20));
     let deadline = sc(Duration::from_secs(6));
     cfg.hub.tally_deadline = deadline;
     cfg.hub_hooks = HubHooks {
-        crash_at: Some(HubCrashPoint::AfterThetaProvenPartial),
+        crash_at: Some(HubCrashPoint::AfterThetaValidPartial),
     };
     let mut c = Cluster::start("vt-deadline", cfg).await;
     let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
@@ -1472,8 +1385,8 @@ async fn verified_quorum_stored_before_the_deadline_finishes_after_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_election_finishes_on_the_theta_th_proven_partial_without_a_tick() {
-    // With no tick in the test's lifetime, only the accepted partial itself can finish it.
+async fn verified_election_finishes_on_the_theta_th_valid_aggregate_without_a_tick() {
+    // With no tick in the test's lifetime, only the accepted aggregate itself can finish it.
     let mut cfg = verified_cluster(3, Duration::from_secs(20));
     cfg.hub.tick = Duration::from_secs(3600);
     let c = Cluster::start("vt-no-tick", cfg).await;

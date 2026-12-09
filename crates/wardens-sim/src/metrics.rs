@@ -1,12 +1,15 @@
-//! Collected measurements, percentiles, DB sizes and the `open_share` micro-benchmark.
+//! Collected measurements, percentiles, DB sizes and the custody-check and aggregate micro-benchmarks.
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use rand::RngExt;
-use wardens_crypto::{KemDecapsKey, KemSeed, os_rng};
+use wardens_crypto::lattice::{
+    CommitmentSum, Matrix, Opening, OpeningSum, R_LEN, check_aggregate, commit,
+};
+use wardens_crypto::{Fp, KemDecapsKey, KemSeed, os_rng};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::{build_package, open_share, parse_package};
+use wardens_protocol::package::{build_package, check_share, parse_package};
 use wardens_protocol::params::{ElectionParams, PARAMS_VERSION};
 
 /// Nearest-rank percentile (`p` in 0..=100) of `samples`; 0.0 for an empty slice.
@@ -41,6 +44,14 @@ pub struct DbSize {
     pub secrets: u64,
 }
 
+/// Aggregation cost: the sums of `packages` commitments and openings, and one `check_aggregate`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggregateBench {
+    pub packages: u64,
+    pub sums_ms: f64,
+    pub check_ms: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Metrics {
     pub package_bytes: usize,
@@ -48,6 +59,7 @@ pub struct Metrics {
     pub build_ms: Vec<f64>,
     pub open_nodes: Option<OpenTime>,
     pub open_bench: Option<OpenTime>,
+    pub aggregate_bench: Option<AggregateBench>,
     pub ack_ms: Vec<f64>,
     pub ballots: usize,
     pub submit_secs: f64,
@@ -111,14 +123,8 @@ pub fn db_size(name: &str, dir: &Path) -> Result<DbSize> {
     Ok(s)
 }
 
-/// Local `open_share` micro-benchmark: builds `n` packages for a throw-away key set of the same
-/// shape and times `open_share` for warden index 1 on each. Not a measurement of a running warden.
-pub fn open_share_bench(nu: u8, theta: u8, nf: u8, max_value: u64, n: usize) -> Result<OpenTime> {
-    let mut rng = os_rng();
-    let dks: Vec<KemDecapsKey> = (0..nu)
-        .map(|_| KemDecapsKey::from_seed(&KemSeed::generate(&mut rng)))
-        .collect();
-    let params = ElectionParams {
+fn bench_params(nu: u8, theta: u8, nf: u8, max_value: u64) -> ElectionParams {
+    ElectionParams {
         version: PARAMS_VERSION,
         election_id: [1; 32],
         organizer_nonce: [2; 32],
@@ -135,7 +141,19 @@ pub fn open_share_bench(nu: u8, theta: u8, nf: u8, max_value: u64, n: usize) -> 
         census_size: 1,
         ballot_rules: [0x52; 32],
         committee: (0..nu).map(|i| [i; 32]).collect(),
-    };
+    }
+}
+
+/// Local `check_share` micro-benchmark: builds `n` packages for a throw-away key set of the same
+/// shape and times the custody check (decapsulation, seed, `A·r = t0`) of warden 1 on each. Not a
+/// measurement of a running warden.
+pub fn check_share_bench(nu: u8, theta: u8, nf: u8, max_value: u64, n: usize) -> Result<OpenTime> {
+    let mut rng = os_rng();
+    let dks: Vec<KemDecapsKey> = (0..nu)
+        .map(|_| KemDecapsKey::from_seed(&KemSeed::generate(&mut rng)))
+        .collect();
+    let params = bench_params(nu, theta, nf, max_value);
+    let matrix = Matrix::for_election(&params.election_id)?;
     let keys = VerifiedKeySet {
         params: params.clone(),
         params_digest: [0; 32],
@@ -147,20 +165,57 @@ pub fn open_share_bench(nu: u8, theta: u8, nf: u8, max_value: u64, n: usize) -> 
     let mut samples = Vec::with_capacity(n);
     for _ in 0..n {
         let votes: Vec<u64> = (0..nf).map(|_| rng.random_range(0..=max_value)).collect();
-        let bytes = build_package(&keys, &[3; 32], &votes, &mut rng)?;
+        let bytes = build_package(&keys, &matrix, &[3; 32], &votes, &mut rng)?;
         let pkg = parse_package(&params, &bytes)?;
         let t = Instant::now();
-        let opened = open_share(&params, 1, dk, &pkg)?;
+        let opened = check_share(&params, &matrix, 1, dk, &pkg)?;
         samples.push(t.elapsed().as_secs_f64() * 1e6);
         drop(opened);
     }
     let mean = samples.iter().sum::<f64>() / samples.len().max(1) as f64;
     Ok(OpenTime {
-        label: format!("local open_share micro-benchmark, {n} packages"),
+        label: format!("local check_share micro-benchmark, {n} packages"),
         packages: n as u64,
         mean_us: mean,
         p50_us: Some(percentile(&samples, 50.0)),
         p95_us: Some(percentile(&samples, 95.0)),
+    })
+}
+
+/// Local aggregation micro-benchmark: `n` random commitments with their openings, then the time
+/// to sum them and to run one `check_aggregate` on the result.
+pub fn aggregate_bench(nf: u8, n: usize) -> Result<AggregateBench> {
+    let mut rng = os_rng();
+    let matrix = Matrix::for_election(&[1; 32])?;
+    let lanes = usize::from(nf);
+    let mut commitments = Vec::with_capacity(n);
+    let mut openings = Vec::with_capacity(n);
+    for _ in 0..n {
+        let s: Vec<Fp> = (0..lanes).map(|_| Fp::random(&mut rng)).collect();
+        let r: Vec<i8> = (0..R_LEN).map(|_| rng.random_range(-127..=127)).collect();
+        commitments.push(commit(&matrix, &s, &r)?);
+        openings.push(Opening {
+            s: s.into(),
+            r: r.into(),
+        });
+    }
+    let t = Instant::now();
+    let mut csum = CommitmentSum::new(lanes);
+    let mut osum = OpeningSum::new(lanes);
+    for (c, o) in commitments.iter().zip(&openings) {
+        csum.add(c)?;
+        osum.add(o)?;
+    }
+    let sums_ms = t.elapsed().as_secs_f64() * 1e3;
+    let r = wardens_crypto::lattice::decode_r(&osum.encode_r()?)?;
+    let t = Instant::now();
+    check_aggregate(&matrix, osum.s(), &r, &csum, osum.count())
+        .map_err(|e| anyhow::anyhow!("aggregate check failed: {e}"))?;
+    let check_ms = t.elapsed().as_secs_f64() * 1e3;
+    Ok(AggregateBench {
+        packages: n as u64,
+        sums_ms,
+        check_ms,
     })
 }
 

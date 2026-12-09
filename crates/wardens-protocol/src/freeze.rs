@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
+use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{Digest, WardenSigningKey, h};
 
 use crate::ElectionId;
@@ -157,9 +158,11 @@ pub struct ComplaintSet<'a> {
     pub eks: &'a [Vec<u8>],
     /// Every listed package, parsed, by digest.
     pub packages: &'a BTreeMap<Digest, Package>,
-    /// The complaint proof of each listed `(index, package digest)`.
+    /// The complaint blob of each listed `(index, package digest)`.
     pub proofs: &'a BTreeMap<(u8, Digest), Vec<u8>>,
     pub verifier: Option<&'a dyn ComplaintVerifier>,
+    /// The election's matrix: a `Seed` claim that opens its commitment is refused.
+    pub matrix: &'a Matrix,
 }
 
 impl FreezeRequest {
@@ -254,7 +257,7 @@ impl FreezeRequest {
                 .proofs
                 .get(&(*index, e.digest))
                 .ok_or_else(|| missing("proof"))?;
-            check_entry(cx.params, *index, e, ek, pkg, proof, cs.verifier)
+            check_entry(cx.params, cs.matrix, *index, e, ek, pkg, proof, cs.verifier)
         })
         .map_err(|(_, e)| e)?;
         Ok(freeze)

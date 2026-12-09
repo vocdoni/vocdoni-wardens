@@ -2,7 +2,8 @@
 //! NACKed and the package proved from quarantine; a logged package that fails to open (caught
 //! up after an outage) is proved in the background; proofs persist across restarts, a prover
 //! error or panic is retried with backoff without holding up the others, superseded packages
-//! are skipped, and the close reports progress until the Ready can be signed.
+//! are skipped, and the close reports progress until the Ready can be signed. A complaint is a
+//! seed claim, and a package that opens under the warden's own seed is never complained about.
 mod common;
 
 use std::sync::Arc;
@@ -11,16 +12,19 @@ use std::time::{Duration, Instant};
 
 use common::fake_hub::FakeHub;
 use common::*;
-use wardens_crypto::{Ciphertext, Digest, KemSeed};
+use wardens_crypto::lattice::opens;
+use wardens_crypto::{Ciphertext, Digest, KemDecapsKey, KemSeed, lattice_seed};
 use wardens_node::Node;
-use wardens_protocol::complaint::{ComplaintError, ComplaintProver};
-use wardens_protocol::complaint_testing::complaint_tag;
-use wardens_protocol::package::parse_package;
+use wardens_protocol::complaint::{
+    ComplaintClaim, ComplaintError, ComplaintProver, complaint_inputs, decode_complaint,
+};
+use wardens_protocol::complaint_testing::{TagComplaintProver, complaint_tag};
+use wardens_protocol::package::{parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::wire::{HubToWarden, WardenToHub};
 
-/// The test tag prover, with a call counter, refusing the statements `fail` says, and holding
-/// every call while `gate` is closed.
+/// The test tag prover, with a call counter, refusing the ballots whose `ctx` `fail` names, and
+/// holding every call while `gate` is closed.
 struct Counting {
     calls: Arc<AtomicUsize>,
     fail: Box<dyn Fn(&Digest) -> bool + Send + Sync>,
@@ -40,22 +44,21 @@ impl Counting {
 impl ComplaintProver for Counting {
     fn prove(
         &self,
-        _: &ElectionParams,
+        params: &ElectionParams,
         index: u8,
-        _: &KemSeed,
+        seed: &KemSeed,
         ek: &[u8],
         ct: &Ciphertext,
         ctx: &Digest,
-        h: &Digest,
-    ) -> Result<Vec<u8>, ComplaintError> {
+    ) -> Result<(ComplaintClaim, Vec<u8>), ComplaintError> {
         while !self.gate.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if (self.fail)(h) {
+        if (self.fail)(ctx) {
             return Err(ComplaintError::Prover("flaky prover".into()));
         }
-        Ok(complaint_tag(index, ek, ct, ctx, h))
+        TagComplaintProver.prove(params, index, seed, ek, ct, ctx)
     }
 }
 
@@ -65,14 +68,15 @@ fn node_with(h: &Harness, prover: Option<Arc<dyn ComplaintProver>>) -> Node<Fake
     Node::open(&h.dir, warden_sk(0), h.hub.clone(), trusted_all(), t)
         .unwrap()
         .with_validator(Some(Arc::new(AnyProof)))
-        .with_tally_prover(Some(Arc::new(TestProver)))
         .with_complaints(prover, Some(complaint_verifier(&h.dir, &h.e)))
         .with_proving_slots(2)
 }
 
-/// `h_1` of a package: what the prover sees for it as warden 1.
-fn h1(h: &Harness, bytes: &[u8]) -> Digest {
-    parse_package(&h.e.params, bytes).unwrap().h[0]
+/// `ctx` of a package: what the prover sees for it.
+fn ctx_of(h: &Harness, bytes: &[u8]) -> Digest {
+    complaint_inputs(1, &parse_package(&h.e.params, bytes).unwrap())
+        .unwrap()
+        .1
 }
 
 /// `(state, attempts, last_error)` of a complaint; `"none"` before it is queued.
@@ -109,7 +113,7 @@ async fn a_prover_error_is_retried_with_backoff_and_blocks_no_other_package() {
         wardens_protocol::package::pkg_digest(&a),
         wardens_protocol::package::pkg_digest(&b),
     );
-    let target = h1(&h, &a);
+    let target = ctx_of(&h, &a);
     let left = Arc::new(AtomicUsize::new(2));
     let l = left.clone();
     let prover = Counting::new(move |hi| {
@@ -146,7 +150,7 @@ async fn proofs_survive_a_restart_and_superseded_packages_are_skipped() {
     );
     let digest = wardens_protocol::package::pkg_digest;
     let (da, db, dc) = (digest(&a), digest(&b), digest(&c));
-    let ha = h1(&h, &a);
+    let ha = ctx_of(&h, &a);
     // Before the restart only A can be proved.
     let first = Counting::new(move |hi| *hi != ha);
     h.node = node_with(&h, Some(Arc::new(first)));
@@ -266,18 +270,17 @@ struct PanicsOnce(AtomicBool);
 impl ComplaintProver for PanicsOnce {
     fn prove(
         &self,
-        _: &ElectionParams,
+        params: &ElectionParams,
         index: u8,
-        _: &KemSeed,
+        seed: &KemSeed,
         ek: &[u8],
         ct: &Ciphertext,
         ctx: &Digest,
-        h: &Digest,
-    ) -> Result<Vec<u8>, ComplaintError> {
+    ) -> Result<(ComplaintClaim, Vec<u8>), ComplaintError> {
         if !self.0.swap(true, Ordering::SeqCst) {
             panic!("prover bug");
         }
-        Ok(complaint_tag(index, ek, ct, ctx, h))
+        TagComplaintProver.prove(params, index, seed, ek, ct, ctx)
     }
 }
 
@@ -341,4 +344,62 @@ async fn a_quarantined_package_the_hub_resolves_is_not_proved() {
         h.count("SELECT COUNT(*) FROM complaints WHERE uploaded = 0 AND state = 'proved'"),
         0
     );
+}
+
+/// The stored complaint is the D7 blob of a seed claim: the node's own decapsulated seed, which
+/// does not open the package's `t0`, with the test proof of that claim.
+#[tokio::test]
+async fn complaint_blob_carries_the_seed_claim() {
+    let mut h = ready_harness("complaint_blob").await;
+    h.node = node_with(&h, Some(Arc::new(TagComplaintProver)));
+    let bad = h.bad_t0_ballot(0, &[1], 1);
+    let d = pkg_digest(&bad);
+    h.commit_by_catch_up(vec![bad.clone()]).await;
+    let (ready, blobs) = h.tally_start_ready().await;
+    assert_eq!(ready.digests().copied().collect::<Vec<_>>(), vec![d]);
+    let blob = &blobs[0];
+    let (claim, proof) = decode_complaint(blob).unwrap();
+    let pkg = parse_package(&h.e.params, &bad).unwrap();
+    let (ct, ctx, c) = complaint_inputs(1, &pkg).unwrap();
+    let seed = KemSeed::from_bytes(&read_node_seed(&h.dir, &h.e.eid()).unwrap());
+    let own = lattice_seed(&KemDecapsKey::from_seed(&seed).decaps(ct), &ctx, 1);
+    assert_eq!(claim, ComplaintClaim::Seed(*own));
+    assert!(!opens(&h.e.matrix, &own, &c.t0));
+    let ek = h.node_key.as_ref().unwrap().ek.clone();
+    assert_eq!(proof, complaint_tag(1, &ek, ct, &ctx, &claim).as_slice());
+    // The KEM seed is never in the blob, only the derived per-ballot seed of the claim.
+    assert!(!blob.windows(64).any(|w| w == seed.as_bytes()));
+}
+
+/// A package stored as `bad_transport` that opens under the node's own seed: the prover
+/// refuses the complaint (the seed opens), it is never retried, and the Ready does not list it.
+#[tokio::test]
+async fn complaint_prover_refuses_a_package_that_opens() {
+    let mut h = ready_harness("complaint_opens").await;
+    let prover = Counting::new(|_| false);
+    let calls = prover.calls.clone();
+    h.node = node_with(&h, Some(Arc::new(prover)));
+    let (fine, bad) = (h.ballot(0, &[1]), h.bad_ballot(1, &[1], 1));
+    let (df, db) = (pkg_digest(&fine), pkg_digest(&bad));
+    h.commit_by_catch_up(vec![fine, bad]).await;
+    h.node.idle().await;
+    wait("the real complaint proved", || row(&h, &db).0 == "proved").await;
+    // As if the node had wrongly found the honest package unopenable.
+    h.db()
+        .execute(
+            "UPDATE packages SET status = 'bad_transport' WHERE pkg_digest = ?1",
+            [df.as_slice()],
+        )
+        .unwrap();
+    let (ready, _) = h.tally_start_ready().await;
+    assert_eq!(ready.digests().copied().collect::<Vec<_>>(), vec![db]);
+    let (state, attempts, err) = row(&h, &df);
+    assert_eq!((state.as_str(), attempts), ("skipped", 0));
+    assert!(err.unwrap().contains("opens"));
+    assert!(h.node_proof(&df).is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Later passes and closes neither retry it nor list it.
+    let again = h.node.handle_push(h.close_push(h.manifest())).await;
+    assert_eq!(again, Some(WardenToHub::Ready(ready)));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

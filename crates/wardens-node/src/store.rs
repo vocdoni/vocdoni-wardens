@@ -1,5 +1,7 @@
 //! Warden sqlite store (D9): schema and the D7.8 publish-once primitives. No secrets are stored
-//! here (D8): the election seed is a file (`secrets.rs`), so `secure_delete` is off.
+//! here (D8): the election seed is a file (`secrets.rs`), so `secure_delete` is off. Package
+//! blobs are public, and no per-package secret (`K_i`, `seed_i`, `r_i`, a share) is ever stored:
+//! the tally decapsulates the counted packages again (R3).
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -124,7 +126,7 @@ CREATE TABLE IF NOT EXISTS complaints (
     pkg_digest  BLOB NOT NULL,
     batch_no    INTEGER NOT NULL,
     position    INTEGER NOT NULL,
-    state       TEXT NOT NULL CHECK (state IN ('pending', 'proved', 'skipped')),
+    state       TEXT NOT NULL CHECK (state IN ('pending', 'proved', 'skipped')), -- skipped: superseded, resolved or refused
     proof       BLOB,                             -- set once, when proved
     attempts    INTEGER NOT NULL DEFAULT 0,       -- failed prover runs
     next_try_at INTEGER NOT NULL DEFAULT 0,       -- unix ms; retry backoff after a failure
@@ -183,7 +185,7 @@ pub enum StoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 7;
+pub const NODE_SCHEMA_VERSION: i64 = 8;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
 /// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration).
@@ -1298,6 +1300,33 @@ pub fn record_failure(
         params![eid.as_slice(), digest.as_slice(), next_try_at, error],
     )?;
     Ok(())
+}
+
+/// The prover refused the complaint (its seed opens the package): it is skipped, never retried.
+pub fn refuse_complaint(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE complaints SET state = 'skipped', last_error = 'the seed opens the package'
+         WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'pending'",
+        params![eid.as_slice(), digest.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Whether the complaint against `digest` is skipped.
+pub fn complaint_skipped(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM complaints WHERE election_id = ?1 AND pkg_digest = ?2 AND state = 'skipped'",
+        )?
+        .exists(params![eid.as_slice(), digest.as_slice()])?)
 }
 
 /// The stored proof of the complaint against `digest`, if proved.

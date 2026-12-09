@@ -10,14 +10,15 @@ use wardens_protocol::batch::{
 };
 use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
 use wardens_protocol::complaint::{Ready, ReadyProgress};
+use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
+use wardens_protocol::package::parse_package;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    Abstain, Consistency, ElectionResult, ExclusionReport, FinalManifest, PartialResult,
-    final_digests,
+    Abstain, CommitmentSums, Consistency, ElectionResult, ExclusionReport, FinalManifest,
+    PartialResult, final_digests,
 };
-use wardens_protocol::tally_proof::verify_tally_proof;
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, hex32,
 };
@@ -79,12 +80,6 @@ pub enum ElectionCmd {
         ack: FreezeAck,
         reply: oneshot::Sender<HubToWarden>,
     },
-    ProvenPartial {
-        from: WardenId,
-        partial: PartialResult,
-        proof: Vec<u8>,
-        reply: oneshot::Sender<HubToWarden>,
-    },
     Ready {
         from: WardenId,
         ready: Ready,
@@ -109,6 +104,10 @@ pub enum ElectionCmd {
     },
     Tick,
 }
+
+/// Counted packages read per store call while the commitment sums are built, so the hub's other
+/// store calls interleave.
+const SUMS_CHUNK: usize = 64;
 
 /// Commands queued for one worker besides batches. Senders never wait (`try_send`): a full queue
 /// answers `Busy` to a warden, drops a tick, and makes a close wait (backpressure).
@@ -258,6 +257,10 @@ struct Worker {
     solo_turn: bool,
     /// The accepted organizer close, if any: when (unix ms) and its signature.
     close_request: Option<(i64, Vec<u8>)>,
+    /// The election's lattice matrix, expanded at the first partial.
+    matrix: Option<Arc<Matrix>>,
+    /// `Tallying`: the hub's counted-set digest and commitment sums, built at the first partial.
+    sums: Option<(Digest, Arc<CommitmentSums>)>,
 }
 
 /// What every Ready and complaint of a verified election is checked against.
@@ -293,9 +296,6 @@ impl Worker {
         }
         if e.params.verified() && app.config.validator.is_none() {
             tracing::error!(election = %hex32(&eid), "verified election, but this hub has no ballot validator: every ballot will be refused");
-        }
-        if e.params.verified() && app.config.tally_verifier.is_none() {
-            tracing::error!(election = %hex32(&eid), "verified election, but this hub has no tally verifier: no partial sum will be accepted");
         }
         if e.params.verified() && app.config.complaint_verifier.is_none() {
             tracing::error!(election = %hex32(&eid), "verified election, but this hub has no complaint verifier: no Ready with a complaint will be accepted");
@@ -333,6 +333,8 @@ impl Worker {
             recent: Default::default(),
             solo_turn: false,
             close_request,
+            matrix: None,
+            sums: None,
         }))
     }
 
@@ -449,15 +451,6 @@ impl Worker {
             }
             ElectionCmd::FreezeAck { from, ack, reply } => {
                 let r = self.on_freeze_ack(from, ack).await?;
-                let _ = reply.send(r);
-            }
-            ElectionCmd::ProvenPartial {
-                from,
-                partial,
-                proof,
-                reply,
-            } => {
-                let r = self.on_proven_partial(from, partial, proof).await?;
                 let _ = reply.send(r);
             }
             ElectionCmd::Ready { from, ready, reply } => {
@@ -1987,6 +1980,9 @@ impl Worker {
         None
     }
 
+    /// A partial, in both modes: signed over the stored set and the hub's own counted set (in a
+    /// verified election also the certificate's), and opening the hub's commitment sums. A
+    /// partial that fails the opening is recorded and counts as absent.
     async fn on_partial(&mut self, from: WardenId, p: PartialResult) -> Result<HubToWarden, Stop> {
         if let Some(e) = self.tally_msg_precheck(&from, p.index) {
             return Ok(e);
@@ -2001,21 +1997,83 @@ impl Worker {
             Ok(Err(e)) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
-        if self.params.verified() {
-            return self.reject_partial(p, "no tally proof".into()).await;
+        let (eid, index, verified) = (self.eid, p.index, self.params.verified());
+        let pre = self
+            .app
+            .db
+            .read(move |c| {
+                let cert = if verified {
+                    store::freeze_certificate(c, &eid)?
+                } else {
+                    None
+                };
+                Ok((
+                    store::stored_exclusion_set(c, &eid)?,
+                    cert,
+                    store::has_partial(c, &eid, index)?,
+                    store::is_rejected(c, &eid, index)?,
+                ))
+            })
+            .await;
+        let (set, cert) = match pre {
+            // A re-send of an accepted partial.
+            Ok((_, _, true, _)) => return Ok(HubToWarden::Ok),
+            Ok((_, _, _, true)) => {
+                return Ok(werr(ErrorCode::BadRequest, "partial rejected earlier"));
+            }
+            Ok((Some(set), cert, _, _)) => (set, cert),
+            Ok((None, ..)) => return Ok(werr(ErrorCode::InvalidState, "no exclusion set stored")),
+            Err(e) => {
+                self.db_failed("load tally inputs", &e)?;
+                return Ok(werr(ErrorCode::Internal, e.to_string()));
+            }
+        };
+        if set.manifest_head != p.manifest_head || set.exclusion_digest != p.exclusion_digest {
+            return Ok(werr(
+                ErrorCode::BadRequest,
+                "(manifest_head, exclusion_digest) differ from the stored set",
+            ));
         }
-        let (eid, now, theta) = (self.eid, now_ms(), usize::from(self.params.theta));
+        let certified = match (verified, cert) {
+            (true, Some(c)) => Some(c.freeze.counted_set_digest),
+            (true, None) => return Ok(werr(ErrorCode::InvalidState, "no freeze certificate yet")),
+            (false, _) => None,
+        };
+        let (digest, sums) = match self.commitment_sums().await {
+            Ok(s) => s,
+            Err(e) => {
+                self.db_failed("build commitment sums", &e)?;
+                return Ok(werr(ErrorCode::Internal, e.to_string()));
+            }
+        };
+        if certified.is_some_and(|c| c != digest) {
+            tracing::error!(election = %self.eid_hex(), "counted set differs from the certificate");
+            return Ok(werr(
+                ErrorCode::Internal,
+                "counted set differs from the certificate",
+            ));
+        }
+        let matrix = match self.matrix().await {
+            Ok(m) => m,
+            Err(e) => return Ok(werr(ErrorCode::Internal, format!("lattice matrix: {e}"))),
+        };
+        let params = self.params.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            let r = p.check_aggregate(&params, &matrix, &digest, &sums);
+            (p, r)
+        })
+        .await;
+        let p = match r {
+            Ok((p, Ok(()))) => p,
+            Ok((p, Err(e))) => return self.reject_partial(p, e.to_string()).await,
+            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
+        };
+        let (now, theta) = (now_ms(), usize::from(self.params.theta));
         let res = self
             .app
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
-                let set = store::stored_exclusion_set(&tx, &eid)?.ok_or(HubStoreError::NotFound)?;
-                if set.manifest_head != p.manifest_head
-                    || set.exclusion_digest != p.exclusion_digest
-                {
-                    return Ok(None);
-                }
                 store::insert_partial(&tx, &p, now)?;
                 let reached = if store::partials(&tx, &eid)?.len() >= theta {
                     store::set_theta_reached(&tx, &eid, now)?
@@ -2023,20 +2081,19 @@ impl Worker {
                     None
                 };
                 tx.commit()?;
-                Ok(Some(reached))
+                Ok(reached)
             })
             .await;
         match res {
-            Ok(Some(reached)) => {
+            Ok(reached) => {
                 if reached.is_some() {
                     self.theta_reached_at = reached;
+                    crash_point!(self, AfterThetaValidPartial);
                 }
+                // Finished now, not at the next tick, which may come after the deadline.
+                self.maybe_finish(now).await?;
                 Ok(HubToWarden::Ok)
             }
-            Ok(None) => Ok(werr(
-                ErrorCode::BadRequest,
-                "(manifest_head, exclusion_digest) differ from the stored set",
-            )),
             Err(HubError::Store(HubStoreError::InvalidState(s))) => {
                 Ok(werr(ErrorCode::InvalidState, format!("election is {s:?}")))
             }
@@ -2045,6 +2102,56 @@ impl Worker {
                 Ok(werr(ErrorCode::Internal, e.to_string()))
             }
         }
+    }
+
+    /// The election's matrix, expanded once on the blocking pool.
+    async fn matrix(&mut self) -> Result<Arc<Matrix>, String> {
+        if let Some(m) = &self.matrix {
+            return Ok(m.clone());
+        }
+        let eid = self.eid;
+        let m = tokio::task::spawn_blocking(move || Matrix::for_election(&eid))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let m = Arc::new(m);
+        self.matrix = Some(m.clone());
+        Ok(m)
+    }
+
+    /// The counted set of the hub's own log and the frozen `X`, its digest and its commitment
+    /// sums: built once per election, reading the counted packages a chunk at a time.
+    async fn commitment_sums(&mut self) -> Result<(Digest, Arc<CommitmentSums>), HubError> {
+        if let Some(s) = &self.sums {
+            return Ok(s.clone());
+        }
+        let eid = self.eid;
+        let counted = self.app.db.read(move |c| store::counted(c, &eid)).await?;
+        let digest = counted_set_digest(&eid, &counted);
+        let mut sums = CommitmentSums::new(&self.params);
+        for chunk in counted.chunks(SUMS_CHUNK) {
+            let (chunk, params, mut acc) = (chunk.to_vec(), self.params.clone(), sums);
+            sums = self
+                .app
+                .db
+                .read(move |c| {
+                    store::counted_package_bytes(c, &eid, &chunk, |bytes| {
+                        let pkg = parse_package(&params, bytes)
+                            .map_err(|_| HubStoreError::Corrupt("logged package"))?;
+                        acc.add(&pkg)
+                            .map_err(|_| HubStoreError::Corrupt("logged package"))
+                    })?;
+                    Ok(acc)
+                })
+                .await?;
+        }
+        #[cfg(feature = "test-hooks")]
+        self.app
+            .sums_built
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let built = (digest, Arc::new(sums));
+        self.sums = Some(built.clone());
+        Ok(built)
     }
 
     async fn on_abstain(&mut self, from: WardenId, a: Abstain) -> Result<HubToWarden, Stop> {
@@ -2222,7 +2329,7 @@ impl Worker {
         }
     }
 
-    /// Records a partial without a valid tally proof; it counts as absent.
+    /// Records a partial whose aggregate failed its check; it counts as absent.
     async fn reject_partial(&self, p: PartialResult, reason: String) -> Result<HubToWarden, Stop> {
         tracing::warn!(election = %self.eid_hex(), index = p.index, %reason, "partial rejected");
         let (now, why) = (now_ms(), reason.clone());
@@ -2238,148 +2345,6 @@ impl Worker {
             ErrorCode::BadRequest,
             format!("partial rejected: {reason}"),
         ))
-    }
-
-    /// A verified election's partial: signed over the certificate's counted set and the proof,
-    /// and the proof checked against entries the hub rebuilds from its own log.
-    async fn on_proven_partial(
-        &mut self,
-        from: WardenId,
-        p: PartialResult,
-        proof: Vec<u8>,
-    ) -> Result<HubToWarden, Stop> {
-        if let Some(e) = self.tally_msg_precheck(&from, p.index) {
-            return Ok(e);
-        }
-        if !self.params.verified() {
-            return Ok(werr(ErrorCode::BadRequest, "not a verified election"));
-        }
-        let Some(verifier) = self.app.config.tally_verifier.clone() else {
-            return Ok(werr(
-                ErrorCode::InvalidState,
-                "this hub has no tally verifier",
-            ));
-        };
-        let (eid, index) = (self.eid, p.index);
-        let pre = self
-            .app
-            .db
-            .read(move |c| {
-                Ok((
-                    store::freeze_certificate(c, &eid)?,
-                    store::stored_exclusion_set(c, &eid)?,
-                    store::has_partial(c, &eid, index)?,
-                    store::is_rejected(c, &eid, index)?,
-                ))
-            })
-            .await;
-        let (cert, set) = match pre {
-            // A re-send of an accepted partial, as for plain partials.
-            Ok((_, _, true, _)) => return Ok(HubToWarden::Ok),
-            Ok((_, _, _, true)) => {
-                return Ok(werr(ErrorCode::BadRequest, "partial rejected earlier"));
-            }
-            Ok((Some(cert), Some(set), _, _)) => (cert, set),
-            Ok(_) => return Ok(werr(ErrorCode::InvalidState, "no freeze certificate yet")),
-            Err(e) => {
-                self.db_failed("load freeze", &e)?;
-                return Ok(werr(ErrorCode::Internal, e.to_string()));
-            }
-        };
-        if set.manifest_head != p.manifest_head || set.exclusion_digest != p.exclusion_digest {
-            return Ok(werr(
-                ErrorCode::BadRequest,
-                "(manifest_head, exclusion_digest) differ from the stored set",
-            ));
-        }
-        let csd = cert.freeze.counted_set_digest;
-        let (params, app) = (self.params.clone(), self.app.clone());
-        let r = tokio::task::spawn_blocking(move || {
-            let r = p.verify_proven(&params, &app.registry.trusted, &csd, &proof);
-            (p, proof, r)
-        })
-        .await;
-        let (p, proof) = match r {
-            Ok((p, proof, Ok(()))) => (p, proof),
-            Ok((_, _, Err(e))) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
-            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
-        };
-        let params = self.params.clone();
-        let entries = match self
-            .app
-            .db
-            .read(move |c| store::counted_entries(c, &params, index))
-            .await
-        {
-            Ok((digest, entries)) if digest == csd => entries,
-            Ok(_) => {
-                tracing::error!(election = %self.eid_hex(), "counted set differs from the certificate");
-                return Ok(werr(
-                    ErrorCode::Internal,
-                    "counted set differs from the certificate",
-                ));
-            }
-            Err(e) => {
-                self.db_failed("rebuild tally entries", &e)?;
-                return Ok(werr(ErrorCode::Internal, e.to_string()));
-            }
-        };
-        let params = self.params.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            let r = p
-                .field_sums(&params)
-                .map_err(|e| e.to_string())
-                .and_then(|sums| {
-                    verify_tally_proof(
-                        verifier.as_ref(),
-                        &params,
-                        index,
-                        &csd,
-                        &entries,
-                        &sums,
-                        &proof,
-                    )
-                    .map_err(|e| e.to_string())
-                });
-            (p, proof, r)
-        })
-        .await;
-        let (p, proof) = match r {
-            Ok((p, proof, Ok(()))) => (p, proof),
-            Ok((p, _, Err(why))) => return self.reject_partial(p, why).await,
-            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
-        };
-        let (now, theta) = (now_ms(), usize::from(self.params.theta));
-        let res = self
-            .app
-            .db
-            .write(move |c| {
-                store::insert_proven_partial(c, &p, &proof, now)?;
-                if store::partials(c, &eid)?.len() >= theta {
-                    store::set_theta_reached(c, &eid, now)
-                } else {
-                    Ok(None)
-                }
-            })
-            .await;
-        match res {
-            Ok(reached) => {
-                if reached.is_some() {
-                    self.theta_reached_at = reached;
-                    crash_point!(self, AfterThetaProvenPartial);
-                }
-                // Finished now, not at the next tick, which may come after the deadline.
-                self.maybe_finish(now).await?;
-                Ok(HubToWarden::Ok)
-            }
-            Err(HubError::Store(HubStoreError::InvalidState(s))) => {
-                Ok(werr(ErrorCode::InvalidState, format!("election is {s:?}")))
-            }
-            Err(e) => {
-                self.db_failed("store partial", &e)?;
-                Ok(werr(ErrorCode::Internal, e.to_string()))
-            }
-        }
     }
 
     // ------------------------------------------------------------ scheduler
@@ -2461,8 +2426,8 @@ impl Worker {
         if partials.len() < usize::from(self.params.theta) {
             return Ok(());
         }
-        // Each partial of a verified election is proven over the certified counted set, so an
-        // extra one to cross-check adds nothing: it finishes on the theta-th.
+        // In a verified election the ballot proofs put every share on one polynomial and each
+        // partial opens its commitment sum, so an extra one to cross-check adds nothing.
         if !self.params.verified() {
             let reached = match self.theta_reached_at {
                 Some(t) => t,
@@ -2509,8 +2474,8 @@ impl Worker {
         }
     }
 
-    /// A verified election whose certified counted set is empty: a zero tally, no partial and
-    /// no tally proof needed.
+    /// A verified election whose certified counted set is empty: a zero tally, no partial
+    /// needed.
     async fn finish_empty(&mut self) -> Step {
         let eid = self.eid;
         let result = ElectionResult {

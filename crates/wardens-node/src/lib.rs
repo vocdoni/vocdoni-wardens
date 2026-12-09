@@ -1,4 +1,4 @@
-//! Warden node of the masked Shamir wardens PoC (spec D5.3, D6.5-D6.8, D7.2-D7.8, D8).
+//! Warden node of the wardens PoC (spec D5.3, D6.5-D6.8, D7.2-D7.8, D8).
 //!
 //! [`Node`] holds the handlers; they are independent of the socket so tests call
 //! [`Node::handle_push`] directly. [`run`] wraps a node in the WebSocket session loop.
@@ -37,13 +37,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use tokio::sync::watch;
+use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{KemDecapsKey, KemSeed, WardenSigningKey};
 use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
-use wardens_protocol::complaint::{ComplaintProver, ComplaintVerifier, complaint_inputs};
-use wardens_protocol::package::{BallotEnvelope, open_share, parse_package};
+use wardens_protocol::complaint::{
+    ComplaintError, ComplaintProver, ComplaintVerifier, prove_complaint,
+};
+use wardens_protocol::package::{BallotEnvelope, Package, check_share, parse_package};
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWardens, warden_id};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode, hex32};
@@ -73,13 +75,13 @@ pub(crate) struct Core {
     pub(crate) trusted: TrustedWardens,
     /// Checks the ballot proofs of verified elections; without one such batches get no ack.
     pub(crate) validator: Option<Arc<dyn BallotValidator>>,
-    /// Proves the partial sums of verified elections; without one such elections get nothing.
-    pub(crate) tally_prover: Option<Arc<dyn TallyProver>>,
     /// Proves this warden's complaints and checks everyone's, in verified elections.
     pub(crate) complaint_prover: Option<Arc<dyn ComplaintProver>>,
     pub(crate) complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
-    /// Shared by the complaint and tally proofs of every election.
+    /// Shared by the complaint proofs of every election.
     pub(crate) budget: ProvingBudget,
+    /// Each election's lattice matrix, expanded once (public data).
+    matrices: Mutex<HashMap<ElectionId, Arc<Matrix>>>,
     /// Elections with a prover task running; the flag asks it for one more pass.
     provers: Mutex<HashMap<ElectionId, bool>>,
     /// Bumped after each prover pass, so the session re-sends progress or the Ready.
@@ -128,16 +130,17 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|e| NodeError::Join(e.to_string()))?
 }
 
-/// Opens one package toward warden `index`: `None` is `bad_transport` (parse or open failure).
-/// The recovered shares are zeroized when the returned value is dropped.
-pub(crate) fn open_one(
+/// Whether one package opens toward warden `index`; `false` (parse or check failure) is
+/// `bad_transport`. The opening is dropped, and so zeroized, before this returns.
+pub(crate) fn check_one(
     params: &ElectionParams,
+    matrix: &Matrix,
     index: u8,
     dk: &KemDecapsKey,
     bytes: &[u8],
-) -> Option<zeroize::Zeroizing<Vec<wardens_crypto::Fp>>> {
-    let pkg = parse_package(params, bytes).ok()?;
-    open_share(params, index, dk, &pkg).ok()
+) -> bool {
+    parse_package(params, bytes)
+        .is_ok_and(|pkg| check_share(params, matrix, index, dk, &pkg).is_ok())
 }
 
 /// Removes an election's prover entry when its task ends, even by a panic.
@@ -205,6 +208,27 @@ impl Core {
 
     pub(crate) fn is_dead(&self) -> bool {
         *self.dead.borrow()
+    }
+
+    /// The election's lattice matrix, expanded on first use. Expansion is slow: call it on the
+    /// blocking pool.
+    pub(crate) fn matrix(&self, params: &ElectionParams) -> Result<Arc<Matrix>, NodeError> {
+        let eid = params.election_id;
+        if let Some(m) = locked(&self.matrices).get(&eid) {
+            return Ok(m.clone());
+        }
+        let m = Matrix::for_election(&eid).map_err(|e| {
+            NodeError::refused(ErrorCode::InvalidParams, format!("lattice matrix: {e}"))
+        })?;
+        Ok(locked(&self.matrices)
+            .entry(eid)
+            .or_insert_with(|| Arc::new(m))
+            .clone())
+    }
+
+    /// Drops the cached matrix of an election that needs no more checks.
+    pub(crate) fn forget_matrix(&self, eid: &ElectionId) {
+        locked(&self.matrices).remove(eid);
     }
 
     /// Runs `f` on the DB in the calling (blocking) thread. Refused once the node is dead.
@@ -338,33 +362,41 @@ impl Core {
         };
         let ek = decode::<WardenElectionKey>(&row.election_key)?.ek;
         let (params, index) = (&row.params, row.my_index);
-        let prove = |q: &store::QueuedComplaint| -> Result<Vec<u8>, String> {
+        let matrix = self.matrix(params)?;
+        let prove = |q: &store::QueuedComplaint| -> Result<Vec<u8>, Failed> {
             let bytes = self
                 .with_db(|c| match q.at {
                     Some((n, pos)) => store::package_bytes(c, eid, n, pos),
                     None => store::quarantined_bytes(c, eid, &q.digest),
                 })
-                .map_err(|e| e.to_string())?
-                .ok_or("package bytes missing")?;
-            let pkg = parse_package(params, &bytes).map_err(|e| e.to_string())?;
-            let (ct, ctx, h) =
-                complaint_inputs(index, &pkg).ok_or("index outside the committee")?;
+                .map_err(|e| Failed::Retry(e.to_string()))?
+                .ok_or_else(|| Failed::Retry("package bytes missing".into()))?;
+            let pkg = parse_package(params, &bytes).map_err(|e| Failed::Retry(e.to_string()))?;
             // A panicking prover is one failed attempt of this package, retried with backoff.
             let proved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _slot = self.budget.acquire(1);
-                prover.prove(params, index, &seed, &ek, ct, &ctx, h)
+                let _slot = self.budget.acquire();
+                self.complaint_blob(prover.as_ref(), params, &matrix, index, &seed, &ek, &pkg)
             }))
-            .map_err(|_| "complaint prover panicked".to_string())?;
-            let proof = proved.map_err(|e| e.to_string())?;
-            if proof.len() > MAX_COMPLAINT_PROOF_BYTES {
-                return Err("proof over MAX_COMPLAINT_PROOF_BYTES".into());
+            .map_err(|_| Failed::Retry("complaint prover panicked".into()))?;
+            let blob = proved.map_err(|e| match e {
+                ComplaintError::Opens => Failed::Opens,
+                e => Failed::Retry(e.to_string()),
+            })?;
+            if blob.len() > MAX_COMPLAINT_PROOF_BYTES {
+                return Err(Failed::Retry("proof over MAX_COMPLAINT_PROOF_BYTES".into()));
             }
-            Ok(proof)
+            Ok(blob)
         };
         let _ = wardens_protocol::parallel::first_failure(&due, threads, |q| {
             let r = match prove(q) {
                 Ok(proof) => self.with_db(|c| store::record_proof(c, eid, &q.digest, &proof)),
-                Err(why) => {
+                // Its status says it does not open, its own seed says it does: no complaint.
+                Err(Failed::Opens) => {
+                    tracing::error!(election = %hex32(eid), package = %hex32(&q.digest),
+                        "internal error: a package that did not open here opens under its seed; not listed");
+                    self.with_db(|c| store::refuse_complaint(c, eid, &q.digest))
+                }
+                Err(Failed::Retry(why)) => {
                     let base = self.timeouts.complaint_retry.as_millis();
                     let delay = base
                         .saturating_mul(1u128 << q.attempts.min(16))
@@ -383,6 +415,31 @@ impl Core {
         Ok(due.len())
     }
 
+    /// This warden's complaint blob against `pkg` ([`prove_complaint`]). A lying test warden
+    /// skips its refusal of a seed that opens.
+    #[allow(clippy::too_many_arguments)]
+    fn complaint_blob(
+        &self,
+        prover: &dyn ComplaintProver,
+        params: &ElectionParams,
+        matrix: &Matrix,
+        index: u8,
+        seed: &KemSeed,
+        ek: &[u8],
+        pkg: &Package,
+    ) -> Result<Vec<u8>, ComplaintError> {
+        #[cfg(feature = "test-hooks")]
+        if self.hooks.list_openable || self.hooks.nack_openable {
+            let (ct, ctx, _) = wardens_protocol::complaint::complaint_inputs(index, pkg)
+                .ok_or_else(|| ComplaintError::Invalid("index outside the committee".into()))?;
+            let (claim, proof) = prover.prove(params, index, seed, ek, ct, &ctx)?;
+            return Ok(wardens_protocol::complaint::encode_complaint(
+                &claim, &proof,
+            ));
+        }
+        prove_complaint(prover, params, matrix, index, seed, ek, pkg)
+    }
+
     /// Opens every unopened package of `batch` (or all) and persists only `ok | bad_transport`
     /// (D8: shares and `K_i` stay in zeroizing memory). Without a seed nothing can be opened.
     /// In a verified election each package that does not open is queued for a complaint.
@@ -399,6 +456,7 @@ impl Core {
         };
         let dk = KemDecapsKey::from_seed(&seed);
         drop(seed);
+        let matrix = self.matrix(&row.params)?;
         loop {
             let rows = self.with_db(|c| store::unopened(c, eid, batch, OPEN_CHUNK))?;
             if rows.is_empty() {
@@ -407,7 +465,7 @@ impl Core {
             let mut results = Vec::with_capacity(rows.len());
             for p in rows {
                 let t = Instant::now();
-                let ok = open_one(&row.params, row.my_index, &dk, &p.bytes).is_some();
+                let ok = check_one(&row.params, &matrix, row.my_index, &dk, &p.bytes);
                 self.metrics.opened(t.elapsed());
                 let status = if ok { Status::Ok } else { Status::BadTransport };
                 results.push((p.batch_no, p.position, p.digest, status));
@@ -428,7 +486,17 @@ impl Core {
     }
 }
 
-/// Result of one handler.
+/// Why a complaint was not proved.
+enum Failed {
+    /// The claimed seed opens the commitment: never retried.
+    Opens,
+    /// Any other failure, retried with backoff.
+    Retry(String),
+}
+
+/// Result of one handler. One lives per push and moves straight to the socket, so the size of
+/// `WardenToHub` is not worth a box.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Outcome {
     Reply(WardenToHub),
     /// Send nothing (ignored ceremony hook, crash point).
@@ -489,10 +557,10 @@ impl<A: HubApi> Node<A> {
                 secrets,
                 trusted,
                 validator: None,
-                tally_prover: None,
                 complaint_prover: None,
                 complaint_verifier: None,
                 budget: ProvingBudget::new(1),
+                matrices: Mutex::default(),
                 provers: Mutex::default(),
                 prover_events: watch::Sender::new(0),
                 proving_at_close: Mutex::default(),
@@ -531,15 +599,6 @@ impl<A: HubApi> Node<A> {
         match Arc::get_mut(&mut self.core) {
             Some(core) => core.validator = validator,
             None => tracing::error!("with_validator called on a shared node; not installed"),
-        }
-        self
-    }
-
-    /// Installs the tally prover of verified elections; call before the node is shared.
-    pub fn with_tally_prover(mut self, prover: Option<Arc<dyn TallyProver>>) -> Node<A> {
-        match Arc::get_mut(&mut self.core) {
-            Some(core) => core.tally_prover = prover,
-            None => tracing::error!("with_tally_prover called on a shared node; not installed"),
         }
         self
     }
@@ -586,7 +645,7 @@ impl<A: HubApi> Node<A> {
     }
 
     /// Logs an error for each open verified election this node cannot serve: without a
-    /// validator it acks no batch, without a tally prover it publishes nothing.
+    /// validator it acks no batch, without the complaint pair it proves or checks no complaint.
     pub fn log_unservable_verified(&self) -> Result<(), NodeError> {
         let core = &self.core;
         for eid in core.with_db(|c| store::non_terminal(c))? {
@@ -598,9 +657,6 @@ impl<A: HubApi> Node<A> {
             }
             if core.validator.is_none() {
                 tracing::error!(election = %hex32(&eid), "verified election, but no ballot validator: no batch will be acked");
-            }
-            if core.tally_prover.is_none() {
-                tracing::error!(election = %hex32(&eid), "verified election, but no tally prover: no sum or abstain will be published");
             }
             if core.complaint_prover.is_none() || core.complaint_verifier.is_none() {
                 tracing::error!(election = %hex32(&eid), "verified election, but no complaint prover or verifier: no complaint will be proved or checked");

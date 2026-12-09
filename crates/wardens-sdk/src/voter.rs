@@ -1,8 +1,12 @@
 //! Voter side (D4, D5.5): verify the key set locally, then build and sign a ballot.
+use std::sync::{Arc, Mutex, PoisonError};
+
+use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_protocol::ElectionId;
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::error::PackageError;
 use wardens_protocol::package::{BallotEnvelope, build_package};
 use wardens_protocol::params::{TrustedWardens, voter_id};
 
@@ -52,15 +56,35 @@ pub async fn fetch_verified_key_set_with_policy(
 
 pub struct Voter {
     sk: UserSigningKey,
+    /// The last election's matrix, expanded on a miss.
+    matrix: Mutex<Option<(ElectionId, Arc<Matrix>)>>,
 }
 
 impl Voter {
     pub fn new(sk: UserSigningKey) -> Self {
-        Voter { sk }
+        Voter {
+            sk,
+            matrix: Mutex::new(None),
+        }
     }
 
     pub fn voter_id(&self) -> VoterId {
         voter_id(self.sk.public_key().as_bytes())
+    }
+
+    /// The matrix of `keys`' election.
+    fn matrix(&self, keys: &VerifiedKeySet) -> Result<Arc<Matrix>, SdkError> {
+        let id = keys.params.election_id;
+        // The cache holds only a public matrix, so a panic elsewhere leaves it usable.
+        let mut cached = self.matrix.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((cid, m)) = cached.as_ref()
+            && *cid == id
+        {
+            return Ok(m.clone());
+        }
+        let m = Arc::new(Matrix::for_election(&id).map_err(PackageError::Commitment)?);
+        *cached = Some((id, m.clone()));
+        Ok(m)
     }
 
     /// Range-checks `votes` (count and `<= max_value`), builds the package with the OS CSPRNG
@@ -70,8 +94,9 @@ impl Voter {
         keys: &VerifiedKeySet,
         votes: &[u64],
     ) -> Result<BallotEnvelope, SdkError> {
+        let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
-        let package = build_package(keys, &self.voter_id(), votes, &mut rng)?;
+        let package = build_package(keys, &matrix, &self.voter_id(), votes, &mut rng)?;
         Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
     }
 
@@ -85,8 +110,9 @@ impl Voter {
         indices: &[u8],
     ) -> Result<BallotEnvelope, SdkError> {
         use wardens_protocol::package::PackageLayout;
+        let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
-        let mut package = build_package(keys, &self.voter_id(), votes, &mut rng)?;
+        let mut package = build_package(keys, &matrix, &self.voter_id(), votes, &mut rng)?;
         let layout = PackageLayout::new(&keys.params);
         for &i in indices {
             let range = layout
@@ -97,6 +123,53 @@ impl Voter {
                 .ok_or(SdkError::InvalidInput("package shorter than its layout"))?;
             *byte ^= 0x01;
         }
+        Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
+    }
+
+    /// Test hook: shares `votes` as usual, then adds one to every share of each warden in
+    /// `indices`, so with θ < ν they lie on no single polynomial; each commitment still opens.
+    #[cfg(feature = "test-hooks")]
+    pub fn build_ballot_off_polynomial(
+        &self,
+        keys: &VerifiedKeySet,
+        votes: &[u64],
+        indices: &[u8],
+    ) -> Result<BallotEnvelope, SdkError> {
+        use wardens_crypto::{Fp, share};
+        use wardens_protocol::package::build_package_from_shares;
+        let params = &keys.params;
+        if votes.len() != usize::from(params.num_fields) {
+            return Err(PackageError::VoteCount.into());
+        }
+        if votes.iter().any(|&v| v > params.max_value) {
+            return Err(PackageError::VoteOutOfRange.into());
+        }
+        let mut rng = os_rng();
+        // Sized up front: no reallocation leaves a copy of a share behind.
+        let mut rows: Vec<Vec<Fp>> = (0..params.nu)
+            .map(|_| Vec::with_capacity(votes.len()))
+            .collect();
+        for &v in votes {
+            let secret = Fp::from_canonical(v).ok_or(PackageError::VoteOutOfRange)?;
+            let shares = share(secret, params.theta, params.nu, &mut rng)?;
+            for (row, s) in rows.iter_mut().zip(shares.iter()) {
+                row.push(*s);
+            }
+        }
+        for &i in indices {
+            let row = usize::from(i)
+                .checked_sub(1)
+                .and_then(|k| rows.get_mut(k))
+                .ok_or(SdkError::InvalidInput("warden index out of range"))?;
+            for s in row.iter_mut() {
+                *s += Fp::ONE;
+            }
+        }
+        // Each row becomes the zeroizing buffer `build_package_from_shares` takes.
+        let rows: Vec<_> = rows.into_iter().map(Into::into).collect();
+        let matrix = self.matrix(keys)?;
+        let (package, _, _) =
+            build_package_from_shares(keys, &matrix, &self.voter_id(), &rows, &mut rng)?;
         Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
     }
 }

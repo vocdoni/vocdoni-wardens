@@ -3,9 +3,12 @@
 //! `end + max_tally_deadline`.
 use std::time::Duration;
 
+use wardens_crypto::lattice::expand_r;
+use wardens_crypto::{KemDecapsKey, KemSeed, ballot_ctx, lattice_seed};
 use wardens_hub::HubTimeouts;
 use wardens_node::hooks::NodeHooks;
 use wardens_protocol::ElectionId;
+use wardens_protocol::package::parse_package;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_sdk::ElectionSpec;
@@ -232,5 +235,63 @@ async fn ac_e16_tally_timeout_destroys_secrets() {
     for i in [2, 3] {
         assert_destroyed(&c, i, &e.id, &rhos[i - 1]).await;
     }
+    c.shutdown().await;
+}
+
+fn no_share_timeouts() -> HubTimeouts {
+    HubTimeouts {
+        ack_timeout: Duration::from_secs(20),
+        ceremony_timeout: Duration::from_secs(30),
+        report_timeout: Duration::from_secs(10),
+        tally_deadline: Duration::from_secs(120),
+        partial_grace: Duration::from_millis(300),
+        tick: Duration::from_millis(200),
+        auth_timeout: Duration::from_secs(60),
+        ready_deadline: Duration::from_secs(60),
+        transfer_idle: Duration::from_secs(60),
+        transfer_deadline: Duration::from_secs(900),
+        quarantine_timeout: Duration::from_secs(120),
+        nack_grace: Duration::from_millis(300),
+        reconnect_grace: Duration::from_secs(2),
+        progress_stall: Duration::from_secs(60),
+        max_tally_deadline: Duration::from_secs(24 * 3600),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_share_opens_after_seed_destruction() {
+    // Warden 1's per-package secrets (K_1, seed_1 and the start of r_1) are rebuilt from the
+    // captured rho_1 and each logged package. They are stored nowhere, so once rho_1 is
+    // destroyed no share of a logged package can be opened.
+    let c = Cluster::start("no-share", ClusterConfig::new(3, no_share_timeouts())).await;
+    let voters: Vec<u32> = (0..6).collect();
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let rho = c.captured_seed(1, &e.id).expect("seed captured");
+    let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
+    let ballots = build_ballots(&e.keys, &votes).await;
+    c.submit(&e, ballots.clone()).await;
+    let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(&rho));
+    let mut secrets: Vec<Vec<u8>> = Vec::new();
+    for b in &ballots {
+        let pkg = parse_package(&e.params, &b.package).unwrap();
+        let key = dk.decaps(&pkg.cts[0]);
+        let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
+        let seed = lattice_seed(&key, &ctx, 1);
+        let r: Vec<u8> = expand_r(&seed).iter().take(32).map(|x| *x as u8).collect();
+        secrets.extend([key.as_bytes().to_vec(), seed.to_vec(), r]);
+    }
+    let dir = c.warden_data_dir(1);
+    let absent = |when: &str| {
+        for (k, secret) in secrets.iter().enumerate() {
+            let hits = files_containing(&dir, secret);
+            assert!(hits.is_empty(), "{when}: secret {k} found in {hits:?}");
+        }
+    };
+    absent("after custody");
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_destroyed(&c, 1, &e.id, &rho).await;
+    absent("after destruction");
     c.shutdown().await;
 }

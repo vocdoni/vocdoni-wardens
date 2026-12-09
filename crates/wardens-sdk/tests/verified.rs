@@ -1,26 +1,30 @@
 //! Verified-election checks of the SDK, offline: the freeze request (Ready quorum, complaints,
 //! union), the quorum certificate, every package against `D_b`, one package per digest and
-//! `(voter_id, nonce)`, one record per index, proven partials and their tally proofs, the empty
+//! `(voter_id, nonce)`, one record per index, every partial's aggregate opening, the empty
 //! counted set, and the optional ballot-proof audit.
 mod common;
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use common::{rng, trusted_all, voter_sk, warden_sk};
-use wardens_crypto::{Digest, Fp, KemDecapsKey, KemSeed, UserSigningKey, h};
+use common::{
+    forge_partial, opening_sum, rng, shifted_randomness, shifted_sums, trusted_all, voter_sk,
+    warden_sk,
+};
+use wardens_crypto::lattice::Matrix;
+use wardens_crypto::{Fp, KemDecapsKey, KemSeed, UserSigningKey, h};
 use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, WardenElectionKey};
-use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest, complaint_inputs};
-use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, complaint_tag, lookup_in};
+use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest, prove_complaint};
+use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::{
-    BallotEnvelope, Package, PackageLayout, build_package, open_share, parse_package, pkg_digest,
+    BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
@@ -29,9 +33,8 @@ use wardens_protocol::params::{
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, Consistency, ElectionResult, ExclusionSet, FinalManifest, LoggedPackage,
-    PartialResult, accumulate, final_digests, select_counted, tally_partials,
+    PartialResult, final_digests, select_counted, tally_partials,
 };
-use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
 use wardens_sdk::{
@@ -41,36 +44,17 @@ use wardens_sdk::{
 
 const NU: u8 = 3;
 
-/// The tally "proof" the test verifier accepts: a tag over index, counted set and sums.
-fn tally_proof(index: u8, csd: &Digest, sums: &[Fp]) -> Vec<u8> {
-    let sums: Vec<u8> = sums.iter().flat_map(|s| s.to_le_bytes()).collect();
-    h("sdk-test-tally", &[&[index], csd, &sums]).to_vec()
-}
-
-struct TagVerifier;
-
-impl TallyVerifier for TagVerifier {
-    fn verify(
-        &self,
-        _: &ElectionParams,
-        index: u8,
-        csd: &Digest,
-        _: &[TallyEntry],
-        sums: &[Fp],
-        proof: &[u8],
-    ) -> Result<(), TallyProofError> {
-        (proof == tally_proof(index, csd, sums).as_slice())
-            .then_some(())
-            .ok_or(TallyProofError::Invalid("tag".into()))
-    }
-}
-
-/// The ballot "proof" the test validator accepts: a tag over the voter, nonce, `e` and weight.
-fn ballot_tag(voter: &[u8; 32], nonce: &[u8; 32], e: &[Fp], weight: u64) -> Vec<u8> {
-    let e: Vec<u8> = e.iter().flat_map(|x| x.to_le_bytes()).collect();
+/// The ballot "proof" the test validator accepts: a tag over the voter, nonce, every `t1` and
+/// the weight.
+fn ballot_tag(p: &Package, weight: u64) -> Vec<u8> {
+    let t1: Vec<u8> = p
+        .commitments
+        .iter()
+        .flat_map(|c| c.t1.iter().flat_map(|x| x.to_le_bytes()))
+        .collect();
     h(
         "sdk-test-ballot",
-        &[voter, nonce, &e, &weight.to_le_bytes()],
+        &[&p.voter_id, &p.nonce, &t1, &weight.to_le_bytes()],
     )
     .to_vec()
 }
@@ -85,7 +69,7 @@ impl BallotValidator for TagValidator {
         weight: u64,
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
-        (proof == Some(ballot_tag(&p.voter_id, &p.nonce, &p.e, weight).as_slice()))
+        (proof == Some(ballot_tag(p, weight).as_slice()))
             .then_some(())
             .ok_or(ValidityError::Invalid("tag".into()))
     }
@@ -95,9 +79,6 @@ struct Fixture {
     params: ElectionParams,
     trusted: TrustedWardens,
     data: VerifiedElectionData,
-    /// `(index, counted-set digest, sums)` of each warden, to re-sign partials.
-    sums: Vec<Vec<Fp>>,
-    csd: Digest,
     complaints: DecapsComplaintVerifier,
 }
 
@@ -170,10 +151,11 @@ fn build(variant: Variant) -> Fixture {
     };
     let trusted = trusted_all();
     let vks = key_set.verify(&trusted, None).unwrap();
+    let matrix = Matrix::for_election(&params.election_id).unwrap();
 
     let ballot = |r: &mut rand::rngs::ChaCha20Rng, v: usize, vote: u64, bad: &[u8]| {
         let vid = voter_id(voters[v].public_key().as_bytes());
-        let mut p = build_package(&vks, &vid, &[vote], r).unwrap();
+        let mut p = build_package(&vks, &matrix, &vid, &[vote], r).unwrap();
         for &i in bad {
             p[PackageLayout::new(&params).ct_range(i).unwrap().start] ^= 1;
         }
@@ -255,11 +237,20 @@ fn build(variant: Variant) -> Fixture {
                 .iter()
                 .zip(&parsed)
                 .filter(|(l, pkg)| {
-                    finals.contains(&l.digest) && open_share(&params, i, &dks[k], pkg).is_err()
+                    finals.contains(&l.digest)
+                        && check_share(&params, &matrix, i, &dks[k], pkg).is_err()
                 })
                 .map(|(l, pkg)| {
-                    let (ct, ctx, hi) = complaint_inputs(i, pkg).unwrap();
-                    let proof = complaint_tag(i, ek, ct, &ctx, hi);
+                    let proof = prove_complaint(
+                        &TagComplaintProver,
+                        &params,
+                        &matrix,
+                        i,
+                        &seeds[k],
+                        ek,
+                        pkg,
+                    )
+                    .unwrap();
                     let e = ReadyEntry {
                         digest: l.digest,
                         proof_digest: complaint_digest(&proof),
@@ -291,34 +282,28 @@ fn build(variant: Variant) -> Fixture {
             FreezeAck::create(freeze.clone(), i, &wardens[usize::from(i - 1)], &mut r).unwrap()
         })
         .collect();
+    let counted_pkgs: Vec<Package> = counted
+        .iter()
+        .map(|c| parsed[logged.iter().position(|l| l == c).unwrap()].clone())
+        .collect();
     let mut partials = Vec::new();
-    let mut proofs = Vec::new();
-    let mut all_sums = Vec::new();
     // An empty counted set needs no partial.
     for i in (1..=NU).filter(|_| !empty) {
         let k = usize::from(i - 1);
-        let mut sums = vec![Fp::ZERO];
-        for c in &counted {
-            let pkg = &parsed[logged.iter().position(|l| l == c).unwrap()];
-            accumulate(&mut sums, &open_share(&params, i, &dks[k], pkg).unwrap());
-        }
-        let proof = tally_proof(i, &csd, &sums);
+        let sum = opening_sum(&params, &matrix, &seeds[k], i, &counted_pkgs);
         partials.push(
-            PartialResult::create_proven(
+            PartialResult::create(
                 params.election_id,
                 i,
                 head,
                 set.exclusion_digest,
                 csd,
-                &proof,
-                &sums,
+                &sum,
                 &wardens[k],
                 &mut r,
             )
             .unwrap(),
         );
-        proofs.push((i, proof));
-        all_sums.push(sums);
     }
     let outcome = if empty {
         wardens_protocol::tally::TallyOutcome {
@@ -352,8 +337,7 @@ fn build(variant: Variant) -> Fixture {
                         .find(|v| voter_id(v.public_key().as_bytes()) == pkg.voter_id)
                         .unwrap();
                     let mut env = BallotEnvelope::sign(p.clone(), v, &mut r).unwrap();
-                    let w = weight(&pkg.voter_id);
-                    env.validity_proof = Some(ballot_tag(&pkg.voter_id, &pkg.nonce, &pkg.e, w));
+                    env.validity_proof = Some(ballot_tag(&pkg, weight(&pkg.voter_id)));
                     env
                 })
                 .collect()
@@ -390,11 +374,8 @@ fn build(variant: Variant) -> Fixture {
                 request: Some(request),
                 complaints,
                 certificate: Some(FreezeCertificate { freeze, acks }),
-                proofs,
             },
         },
-        sums: all_sums,
-        csd,
         complaints: DecapsComplaintVerifier::new(lookup_in(
             seeds.iter().map(|s| *s.as_bytes()).collect(),
         )),
@@ -408,24 +389,42 @@ fn fixture() -> &'static Fixture {
 
 fn check(d: &VerifiedElectionData) -> Result<wardens_sdk::VerifiedOutcome, VerifyError> {
     let f = fixture();
-    verify_verified_election_data(d, &f.trusted, &TagVerifier, &f.complaints, None)
+    verify_verified_election_data(d, &f.trusted, &f.complaints, None)
 }
 
-/// Warden `i`'s proven partial over `proof`, signed for the fixture's counted set.
-fn proven(f: &Fixture, i: u8, proof: &[u8]) -> PartialResult {
-    let set = f.data.data.exclusions.set.as_ref().unwrap();
-    PartialResult::create_proven(
-        f.params.election_id,
-        i,
-        set.manifest_head,
-        set.exclusion_digest,
-        f.csd,
-        proof,
-        &f.sums[usize::from(i - 1)],
-        &warden_sk(usize::from(i - 1)),
-        &mut rng(5),
+/// Keeps the first θ = 2 partials, forges the second (`forge` maps it to the lie, signed by its
+/// warden) and publishes the tally they give: with no partial to cross-check against, only its
+/// aggregate check can refuse it.
+fn theta_with_a_lie(
+    result: &mut ResultResponse,
+    params: &ElectionParams,
+    forge: impl Fn(&PartialResult) -> PartialResult,
+) -> u8 {
+    result.partials.truncate(2);
+    let lie = forge(&result.partials[1]);
+    result.partials[1] = lie;
+    let outcome = tally_partials(params, &result.partials).unwrap();
+    let published = result.result.as_mut().unwrap();
+    published.tally = outcome.tally;
+    published.consistency = Consistency::NoCrossCheck;
+    result.partials[1].index
+}
+
+/// Warden `p.index`'s partial with field 0 of `S` moved by one, validly signed.
+fn lie_in_s(p: &PartialResult) -> PartialResult {
+    let sk = warden_sk(usize::from(p.index - 1));
+    forge_partial(p, &shifted_sums(p, 0, Fp::ONE), &p.randomness, &sk)
+}
+
+/// Warden `p.index`'s partial with the first coefficient of `R` moved by one, validly signed.
+fn lie_in_r(p: &PartialResult) -> PartialResult {
+    let sk = warden_sk(usize::from(p.index - 1));
+    forge_partial(
+        p,
+        &shifted_sums(p, 0, Fp::ZERO),
+        &shifted_randomness(p, 1),
+        &sk,
     )
-    .unwrap()
 }
 
 #[test]
@@ -434,18 +433,13 @@ fn a_verified_election_verifies_and_can_be_audited() {
     let out = check(&f.data).unwrap();
     assert_eq!(out.tally, vec![2]);
     assert_eq!(out.consistency, Consistency::Consistent);
-    let audited = verify_verified_election_data(
-        &f.data,
-        &f.trusted,
-        &TagVerifier,
-        &f.complaints,
-        Some(&TagValidator),
-    );
+    let audited =
+        verify_verified_election_data(&f.data, &f.trusted, &f.complaints, Some(&TagValidator));
     assert_eq!(audited.unwrap().tally, vec![2]);
-    // Without its tally evidence, the plain check refuses it.
+    // Without its freeze evidence, the plain check refuses it.
     assert_eq!(
         verify_election_data(&f.data.data, &f.trusted),
-        Err(VerifyError::TallyVerifierRequired)
+        Err(VerifyError::MissingFreezeRequest)
     );
 }
 
@@ -453,13 +447,7 @@ fn a_verified_election_verifies_and_can_be_audited() {
 fn the_ballot_audit_needs_every_valid_proof() {
     let f = fixture();
     let audit = |d: &VerifiedElectionData| {
-        verify_verified_election_data(
-            d,
-            &f.trusted,
-            &TagVerifier,
-            &f.complaints,
-            Some(&TagValidator),
-        )
+        verify_verified_election_data(d, &f.trusted, &f.complaints, Some(&TagValidator))
     };
     let mut missing = f.data.clone();
     for e in missing.data.batches.iter_mut().flatten() {
@@ -481,7 +469,7 @@ fn the_ballot_audit_needs_every_valid_proof() {
     let mut light = f.data.clone();
     let env = &mut light.data.batches[1][1];
     let pkg = parse_package(&f.params, &env.package).unwrap();
-    env.validity_proof = Some(ballot_tag(&pkg.voter_id, &pkg.nonce, &pkg.e, 1));
+    env.validity_proof = Some(ballot_tag(&pkg, 1));
     assert!(matches!(
         audit(&light),
         Err(VerifyError::BallotProof { batch_no: 1, .. })
@@ -530,7 +518,6 @@ fn every_logged_ballot_needs_its_voter_signature_and_census_entry() {
         verify_verified_election_data(
             &outsider.data,
             &outsider.trusted,
-            &TagVerifier,
             &outsider.complaints,
             None
         ),
@@ -549,7 +536,6 @@ fn a_replayed_package_in_the_log_is_rejected() {
         verify_verified_election_data(
             &replayed.data,
             &replayed.trusted,
-            &TagVerifier,
             &replayed.complaints,
             None
         ),
@@ -561,50 +547,80 @@ fn a_replayed_package_in_the_log_is_rejected() {
 }
 
 #[test]
-fn every_published_partial_needs_its_valid_proof() {
+fn every_published_partial_needs_a_valid_aggregate() {
     let f = fixture();
-    let mut missing = f.data.clone();
-    missing.evidence.proofs.retain(|(i, _)| *i != 3);
-    assert_eq!(check(&missing), Err(VerifyError::MissingTallyProof(3)));
-    // Signed over the proof bytes, but the proof does not verify: the whole check fails.
-    let mut wrong = f.data.clone();
-    wrong.data.result.partials[1] = proven(f, 2, b"not a proof");
-    wrong.evidence.proofs[1] = (2, b"not a proof".to_vec());
+    let p = &f.data.data.result.partials[2];
+    let sk = warden_sk(2);
+    let mut other_set = p.clone();
+    other_set.counted_set_digest = [0xCD; 32];
+    let forged = [
+        lie_in_s(p),
+        lie_in_r(p),
+        // `R` past the norm bound `|C|·127`.
+        forge_partial(
+            p,
+            &shifted_sums(p, 0, Fp::ZERO),
+            &shifted_randomness(p, 1000),
+            &sk,
+        ),
+        // The warden's true aggregate, signed over another counted set.
+        forge_partial(
+            &other_set,
+            &shifted_sums(p, 0, Fp::ZERO),
+            &p.randomness,
+            &sk,
+        ),
+    ];
+    for lie in forged {
+        let mut d = f.data.clone();
+        d.data.result.partials[2] = lie;
+        assert!(matches!(
+            check(&d),
+            Err(VerifyError::BadAggregate { index: 3, .. })
+        ));
+    }
+    // A broken signature fails before any aggregate.
+    let mut unsigned = f.data.clone();
+    unsigned.data.result.partials[2].sig[7] ^= 1;
     assert!(matches!(
-        check(&wrong),
-        Err(VerifyError::TallyProof { index: 2, .. })
-    ));
-    // A plain partial does not pass for a proven one.
-    let mut plain = f.data.clone();
-    let p = &plain.data.result.partials[0];
-    plain.data.result.partials[0] = PartialResult::create(
-        p.election_id,
-        1,
-        p.manifest_head,
-        p.exclusion_digest,
-        &f.sums[0],
-        &warden_sk(0),
-        &mut rng(6),
-    )
-    .unwrap();
-    assert!(matches!(
-        check(&plain),
+        check(&unsigned),
         Err(VerifyError::Tally(TallyError::Signature(_)))
     ));
 }
 
 #[test]
-fn exactly_theta_proven_partials_give_an_unchecked_tally() {
+fn exactly_theta_valid_aggregates_give_the_tally() {
     let f = fixture();
     let mut d = f.data.clone();
     d.data.result.partials.pop();
-    d.evidence.proofs.pop();
     d.data.result.result.as_mut().unwrap().consistency = Consistency::NoCrossCheck;
     let out = check(&d).unwrap();
     assert_eq!(
         (out.tally, out.consistency),
         (vec![2], Consistency::NoCrossCheck)
     );
+}
+
+/// θ partials, one a validly signed lie whose tally is the published one: no cross-check exists,
+/// and the aggregate check refuses it, in a verified and in an unverified election.
+#[test]
+fn forged_aggregate_is_rejected_in_both_modes() {
+    let f = fixture();
+    let plain = common::election();
+    for lie in [lie_in_s, lie_in_r] {
+        let mut d = f.data.clone();
+        let i = theta_with_a_lie(&mut d.data.result, &f.params, lie);
+        assert!(matches!(
+            check(&d),
+            Err(VerifyError::BadAggregate { index, .. }) if index == i
+        ));
+        let mut d = plain.data.clone();
+        let i = theta_with_a_lie(&mut d.result, &plain.params, lie);
+        assert!(matches!(
+            verify_election_data(&d, &plain.trusted),
+            Err(VerifyError::BadAggregate { index, .. }) if index == i
+        ));
+    }
 }
 
 #[test]
@@ -711,7 +727,7 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
 fn an_empty_counted_set_gives_a_zero_tally_without_partials() {
     let f = build(Variant::Empty);
     let run = |d: &VerifiedElectionData| {
-        verify_verified_election_data(d, &f.trusted, &TagVerifier, &f.complaints, None)
+        verify_verified_election_data(d, &f.trusted, &f.complaints, None)
     };
     let out = run(&f.data).unwrap();
     assert_eq!((out.tally, out.partials, out.excluded), (vec![0], 0, 4));
@@ -721,7 +737,6 @@ fn an_empty_counted_set_gives_a_zero_tally_without_partials() {
     // Only an empty counted set does without partials.
     let mut honest = fixture().data.clone();
     honest.data.result.partials.clear();
-    honest.evidence.proofs.clear();
     honest.data.result.result.as_mut().unwrap().tally = vec![0];
     assert_eq!(
         check(&honest),

@@ -1,8 +1,8 @@
 //! IO-free cryptographic primitives for the wardens PoC (spec D2, D3, D4).
 //!
 //! Every choice of an external crate is isolated here: Goldilocks arithmetic, Shamir
-//! sharing, ML-KEM-768, Blake3 hashing, SHAKE256 masks and commitments, the lattice ring and
-//! matrix, SLH-DSA and ML-DSA signatures.
+//! sharing, ML-KEM-768, Blake3 hashing, the SHAKE256 opening seed, lattice commitments, SLH-DSA
+//! and ML-DSA signatures.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -26,8 +26,8 @@ pub mod sig;
 pub use error::CryptoError;
 pub use field::{FP_BYTES, Fp, P};
 pub use hash::{
-    BALLOT_CTX_TAG, DOMAIN_PREFIX, Digest, SHAKE_KIND_SEED, SHAKE_KIND_STREAM, ballot_ctx, h,
-    h_secret, lattice_seed, seed_header, shake_header, shake_keyed, warden_stream,
+    BALLOT_CTX_TAG, DOMAIN_PREFIX, Digest, SHAKE_KIND_SEED, ballot_ctx, h, h_secret, lattice_seed,
+    seed_header,
 };
 pub use kem::{CT_LEN, Ciphertext, EK_LEN, EncapsKey, KemDecapsKey, KemSeed, SEED_LEN, SharedKey};
 pub use rng::{os_rng, random_bytes};

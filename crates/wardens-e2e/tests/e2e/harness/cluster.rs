@@ -17,7 +17,6 @@ use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintP
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::tally_proof::{TallyProver, TallyVerifier};
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{
     BatchCommittedResponse, HubToWarden, ResultResponse, WardenToHub, hex32,
@@ -50,13 +49,6 @@ pub struct ClusterConfig {
     pub without_validator: Vec<usize>,
     /// The hub flips a bit of `e` in every custody offer (a dishonest hub).
     pub alter_offered_e: bool,
-    /// The hub's tally verifier (`None`: verified elections are refused).
-    pub hub_tally_verifier: Option<Arc<dyn TallyVerifier>>,
-    /// Every warden's tally prover, except the wardens in `without_prover` and `provers`.
-    pub node_prover: Option<Arc<dyn TallyProver>>,
-    pub without_prover: Vec<usize>,
-    /// Per-warden prover overrides (a lying warden).
-    pub provers: Vec<(usize, Arc<dyn TallyProver>)>,
     /// A dishonest hub's freeze request in verified elections.
     pub freeze_attack: Option<wardens_hub::hooks::FreezeAttack>,
     /// The hub appends batch 0's first package to every later offer (a replaying hub).
@@ -100,10 +92,6 @@ impl ClusterConfig {
             node_validator: None,
             without_validator: Vec::new(),
             alter_offered_e: false,
-            hub_tally_verifier: None,
-            node_prover: None,
-            without_prover: Vec::new(),
-            provers: Vec::new(),
             freeze_attack: None,
             replay_logged: false,
             skip_admission: false,
@@ -199,11 +187,6 @@ fn root_of(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The hub DB of the cluster `name`, known before it starts (for prover gates).
-pub fn hub_db_path_of(name: &str) -> PathBuf {
-    root_of(name).join("hub").join("hub.db")
-}
-
 /// `SELECT COUNT(*)` on a hub DB; 0 while it cannot be read.
 pub fn hub_count(path: &std::path::Path, sql: &str) -> i64 {
     rusqlite::Connection::open(path)
@@ -244,7 +227,6 @@ impl Cluster {
         hub_config.hooks = cfg.hub_hooks.clone();
         hub_config.validator = cfg.hub_validator.clone();
         hub_config.alter_offered_e = cfg.alter_offered_e;
-        hub_config.tally_verifier = cfg.hub_tally_verifier.clone();
         hub_config.freeze_attack = cfg.freeze_attack;
         hub_config.replay_logged = cfg.replay_logged;
         hub_config.skip_admission = cfg.skip_admission;
@@ -266,11 +248,6 @@ impl Cluster {
             if !cfg.without_validator.contains(&i) {
                 config.validator = cfg.node_validator.clone();
             }
-            config.tally_prover = match cfg.provers.iter().find(|(w, _)| *w == i) {
-                Some((_, p)) => Some(p.clone()),
-                None if cfg.without_prover.contains(&i) => None,
-                None => cfg.node_prover.clone(),
-            };
             if cfg.complaints {
                 config.complaint_prover = Some(Arc::new(TagComplaintProver));
                 config.complaint_verifier = complaint_verifier.clone();
@@ -702,7 +679,7 @@ impl Cluster {
     }
 
     /// Runs the SDK's independent verification (D7.7) with the local trusted set and checks the
-    /// verified tally; a verified election is checked with its tally proofs.
+    /// verified tally.
     pub async fn assert_verified(
         &self,
         e: &Election,
@@ -713,7 +690,6 @@ impl Cluster {
                 &self.client(),
                 &e.id,
                 &self.trusted,
-                &super::proofs::WitnessTallyVerifier,
                 self.complaint_verifier().as_ref(),
                 None,
             )

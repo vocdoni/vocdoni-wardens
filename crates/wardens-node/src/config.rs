@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use wardens_protocol::complaint::{ComplaintProver, ComplaintVerifier};
 use wardens_protocol::params::TrustedWardens;
-use wardens_protocol::tally_proof::TallyProver;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::routes;
 
@@ -52,7 +51,7 @@ pub const COMPLAINT_PROOF_MEMORY: u64 = 644_245_094; // 0.6 GiB
 
 /// Slots of the proving budget for `cores` cores and `mem_available` bytes free: one per core
 /// while each gets [`COMPLAINT_PROOF_MEMORY`]; with the memory unknown, at most 4. Always at
-/// least 1. A complaint proof takes one slot, a tally proof `budget::TALLY_PROOF_WEIGHT`.
+/// least 1. A complaint proof takes one slot.
 pub fn proving_slots_for(cores: usize, mem_available: Option<u64>) -> usize {
     let by_memory = match mem_available {
         Some(bytes) => usize::try_from(bytes / COMPLAINT_PROOF_MEMORY).unwrap_or(usize::MAX),
@@ -93,8 +92,6 @@ pub struct WardenConfig {
     pub timeouts: NodeTimeouts,
     /// Ballot proof checker for verified elections; `None` refuses every verified batch.
     pub validator: Option<Arc<dyn BallotValidator>>,
-    /// Tally prover for verified elections; `None` publishes no sum or abstain in them.
-    pub tally_prover: Option<Arc<dyn TallyProver>>,
     /// Complaint prover for verified elections; `None` sends no Ready while a final package
     /// does not open.
     pub complaint_prover: Option<Arc<dyn ComplaintProver>>,
@@ -115,7 +112,6 @@ impl WardenConfig {
             trusted,
             timeouts: NodeTimeouts::default(),
             validator: None,
-            tally_prover: None,
             complaint_prover: None,
             complaint_verifier: None,
             proving_slots: default_proving_slots(),

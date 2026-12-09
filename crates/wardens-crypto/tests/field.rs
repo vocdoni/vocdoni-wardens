@@ -57,9 +57,8 @@ proptest! {
     }
 
     #[test]
-    fn field_reduction_helpers(v in any::<u64>(), w in any::<u128>()) {
+    fn field_reduction_helpers(v in any::<u64>()) {
         prop_assert_eq!(Fp::from_u64_reduced(v).value(), v % P);
-        prop_assert_eq!(u128::from(Fp::from_u128_reduced(w).value()), w % u128::from(P));
     }
 }
 

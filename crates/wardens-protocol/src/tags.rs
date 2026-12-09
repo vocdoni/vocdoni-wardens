@@ -15,8 +15,9 @@ pub mod hash {
     pub const MANIFEST: &str = "manifest";
     pub const EXCLUSION: &str = "exclusion";
     pub const COUNTED_SET: &str = "counted-set";
-    pub const TALLY_PROOF: &str = "tally-proof";
     pub const COMPLAINT_PROOF: &str = "complaint-proof";
+    pub const AGGREGATE_RANDOMNESS: &str = "aggregate-randomness";
+    pub const LATTICE_CDT: &str = "lattice-cdt";
     pub const TRANSFER: &str = "transfer";
 }
 
@@ -30,9 +31,8 @@ pub mod sig {
     pub const ACK: &str = "ack";
     pub const EXCLUSION_REPORT: &str = "exclusion-report";
     pub const ABSTAIN: &str = "abstain";
-    pub const PARTIAL: &str = "partial";
+    pub const PARTIAL: &str = "partial-aggregate";
     pub const FREEZE_ACK: &str = "freeze-ack";
-    pub const PARTIAL_PROVEN: &str = "partial-proven";
     pub const READY: &str = "ready";
     pub const NACK: &str = "custody-nack";
     pub const EXTEND: &str = "organizer-request/extend";

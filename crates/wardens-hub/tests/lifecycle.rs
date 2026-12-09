@@ -1,14 +1,21 @@
 //! The D7.0 state machine end to end against fake wardens: custody quorum (AC-E6), ceremony
 //! timeout (AC-E15), scheduled close (AC-E3), exclusion freeze and restarts (AC-E13(c),
-//! AC-E19), tally outcomes, tally deadline (AC-E16), sit-outs (AC-E14), close during a batch.
+//! AC-E19), tally outcomes and the aggregate check in both modes, tally deadline (AC-E16),
+//! sit-outs (AC-E14), close during a batch.
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
+use wardens_crypto::{Ciphertext, Digest};
 use wardens_protocol::batch::{verify_cert_in_log, verify_log};
+use wardens_protocol::complaint::{ComplaintClaim, ComplaintError, ComplaintVerifier};
+use wardens_protocol::package::Package;
+use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::Consistency;
+use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchResponse, CloseResponse, CreateElectionResponse,
     ErrorCode, ExclusionsResponse, HubToWarden, LogResponse, ManifestResponse, ResultResponse,
@@ -488,24 +495,58 @@ async fn warden_connected_during_startup_gets_the_key_request() {
     c.kill().await;
 }
 
-/// One tally scenario: wardens 0..3 publish per `tallies`; returns the final result view.
+/// The rows of `rejected_partials` (index, reason), read beside the running hub.
+fn rejected(dir: &std::path::Path) -> Vec<(u8, String)> {
+    let c = rusqlite::Connection::open_with_flags(
+        dir.join("hub.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = c
+        .prepare("SELECT idx, reason FROM rejected_partials ORDER BY idx")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// What one unverified tally scenario left: the result view, the final state, the rejected
+/// partials and how many times the hub built the commitment sums.
+struct Outcome {
+    result: ResultResponse,
+    state: ElectionState,
+    rejected: Vec<(u8, String)>,
+    #[cfg(feature = "test-hooks")]
+    sums_built: u64,
+}
+
+/// One unverified tally scenario (nu 3, theta 2, partial grace 10 s): wardens 0..3 publish per
+/// `tallies`; voter 2's shares lie on no common polynomial if `off_polynomial`.
 async fn tally_scenario(
     name: &str,
     seed: u64,
     tallies: [Tally; 3],
-) -> (ResultResponse, ElectionState) {
+    off_polynomial: bool,
+) -> Outcome {
     let mut c = Cluster::start(name, 3, |cfg| {
         cfg.timeouts.partial_grace = Duration::from_secs(10);
     })
     .await;
     let mut org = Org::new(seed, &ElectionSpec::new(3, 2, 2, 2, 3));
     let vks = c.ready(&mut org).await;
+    let third = if off_polynomial {
+        // Indices 1 and 2 interpolate to (0, 0), index 3 is off that line.
+        org.ballot_of_shares(&vks, 2, &[vec![1, 1], vec![2, 2], vec![5, 5]])
+    } else {
+        org.ballot(&vks, 2, &[2, 2])
+    };
     let batch = batch_of(
         org.eid(),
         vec![
             org.ballot(&vks, 0, &[1, 2]),
             org.ballot(&vks, 1, &[3, 0]),
-            org.ballot(&vks, 2, &[2, 2]),
+            third,
         ],
     );
     let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
@@ -516,8 +557,10 @@ async fn tally_scenario(
         .http
         .post_ok(&routes::close(&org.eid()), &org.close())
         .await;
-    let n = tallies.iter().filter(|t| **t != Tally::Silent).count();
+    let n = tallies.iter().filter(|t| **t == Tally::Partial).count();
     wait_tally_inputs(&c, &org, n, 0).await;
+    // The theta-th valid partial is in: the result waits for the grace.
+    assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
     let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
     if let ElectionState::Failed(reason) = info.state {
         for w in &mut c.wardens {
@@ -535,48 +578,305 @@ async fn tally_scenario(
             );
         }
     }
-    let r = result(&c, &org).await;
+    let result = result(&c, &org).await;
+    #[cfg(feature = "test-hooks")]
+    let sums_built = c.hub.as_ref().unwrap().sums_built();
+    let rejected = rejected(&c.dir);
     c.kill().await;
-    (r, info.state)
+    Outcome {
+        result,
+        state: info.state,
+        rejected,
+        #[cfg(feature = "test-hooks")]
+        sums_built,
+    }
+}
+
+fn indices(r: &ResultResponse) -> Vec<u8> {
+    r.partials.iter().map(|p| p.index).collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn tally_consistent_unchecked_and_inconsistent() {
-    let (consistent, unchecked, inconsistent) = tokio::join!(
-        tally_scenario("life_tally_ok", 160, [Tally::Partial; 3]),
+async fn tally_consistent_and_unchecked() {
+    let (consistent, unchecked) = tokio::join!(
+        tally_scenario("life_tally_ok", 160, [Tally::Partial; 3], false),
         tally_scenario(
             "life_tally_unchecked",
             161,
-            [Tally::Partial, Tally::Partial, Tally::Silent]
-        ),
-        tally_scenario(
-            "life_tally_bad",
-            162,
-            [Tally::Partial, Tally::Partial, Tally::Tampered]
+            [Tally::Partial, Tally::Partial, Tally::Silent],
+            false
         ),
     );
-    let (r, s) = consistent;
-    assert_eq!(s, ElectionState::Finished);
-    let res = r.result.unwrap();
+    assert_eq!(consistent.state, ElectionState::Finished);
+    let res = consistent.result.result.unwrap();
     assert_eq!(
         (res.tally, res.consistency),
         (vec![6, 4], Consistency::Consistent)
     );
-    assert_eq!(r.partials.len(), 3);
+    assert_eq!(consistent.result.partials.len(), 3);
 
-    let (r, s) = unchecked;
-    assert_eq!(s, ElectionState::Finished);
-    let res = r.result.unwrap();
+    assert_eq!(unchecked.state, ElectionState::Finished);
+    let res = unchecked.result.result.unwrap();
     assert_eq!(
         (res.tally, res.consistency),
         (vec![6, 4], Consistency::NoCrossCheck)
     );
+}
 
-    // No tally is published; every partial stays attached.
-    let (r, s) = inconsistent;
-    assert_eq!(s, ElectionState::Failed(FailReason::Inconsistent));
-    assert!(r.result.is_none());
-    assert_eq!(r.partials.len(), 3);
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn unverified_invalid_aggregate_is_rejected() {
+    let o = tally_scenario(
+        "life_tally_tampered",
+        162,
+        [Tally::Partial, Tally::Partial, Tally::Tampered],
+        false,
+    )
+    .await;
+    // The tampered sum opens nothing: refused, recorded, and the other two give the result.
+    assert_eq!(o.state, ElectionState::Finished);
+    let res = o.result.result.as_ref().unwrap();
+    assert_eq!(
+        (res.tally.clone(), res.consistency),
+        (vec![6, 4], Consistency::NoCrossCheck)
+    );
+    assert_eq!(indices(&o.result), vec![1, 2]);
+    assert_eq!(o.rejected.len(), 1);
+    assert_eq!(o.rejected[0].0, 3);
+    assert!(
+        o.rejected[0].1.contains("aggregate of index 3"),
+        "{:?}",
+        o.rejected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn unverified_keeps_partial_grace_and_the_cross_check() {
+    // Every aggregate opens, but one voter's shares lie on no polynomial: the third partial,
+    // waited for during the grace, shows it.
+    let o = tally_scenario("life_tally_crosscheck", 163, [Tally::Partial; 3], true).await;
+    assert_eq!(o.state, ElectionState::Failed(FailReason::Inconsistent));
+    assert!(o.result.result.is_none());
+    assert_eq!(indices(&o.result), vec![1, 2, 3]);
+    assert!(o.rejected.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn partial_over_another_counted_set_is_refused() {
+    let o = tally_scenario(
+        "life_tally_other_set",
+        164,
+        [Tally::Partial, Tally::Partial, Tally::OtherSet],
+        false,
+    )
+    .await;
+    assert_eq!(o.state, ElectionState::Finished);
+    assert_eq!(indices(&o.result), vec![1, 2]);
+    assert_eq!(o.rejected.len(), 1);
+    assert_eq!(o.rejected[0].0, 3);
+    assert!(o.rejected[0].1.contains("counted set"), "{:?}", o.rejected);
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn commitment_sums_are_computed_once_per_election() {
+    let o = tally_scenario("life_tally_sums_once", 165, [Tally::Partial; 3], false).await;
+    assert_eq!(o.state, ElectionState::Finished);
+    assert_eq!(indices(&o.result), vec![1, 2, 3]);
+    assert_eq!(o.sums_built, 1, "three partials checked against one build");
+}
+
+/// Any validity proof passes; the fake wardens check none.
+struct AnyProof;
+
+impl BallotValidator for AnyProof {
+    fn check(
+        &self,
+        _: &ElectionParams,
+        _: &Package,
+        _: u64,
+        _: Option<&[u8]>,
+    ) -> Result<(), ValidityError> {
+        Ok(())
+    }
+}
+
+/// Needed to host a verified election; no complaint is sent.
+struct NoComplaint;
+
+impl ComplaintVerifier for NoComplaint {
+    fn verify(
+        &self,
+        _: &ElectionParams,
+        _: u8,
+        _: &[u8],
+        _: &Ciphertext,
+        _: &Digest,
+        _: &ComplaintClaim,
+        _: &[u8],
+    ) -> Result<(), ComplaintError> {
+        Err(ComplaintError::Invalid("test".into()))
+    }
+}
+
+/// A verified election (nu 4, theta 2, q 3, two fields) whose fake wardens send empty Ready
+/// messages, ack the freeze and publish per `tallies`; partial grace 60 s, which a verified
+/// election never waits for. Returns it in `Ready` with the key set.
+async fn verified(
+    name: &str,
+    seed: u64,
+    tallies: [Tally; 4],
+) -> (Cluster, Org, wardens_protocol::ceremony::VerifiedKeySet) {
+    let c = Cluster::start(name, 4, |cfg| {
+        cfg.validator = Some(Arc::new(AnyProof));
+        cfg.complaint_verifier = Some(Arc::new(NoComplaint));
+        cfg.timeouts.partial_grace = Duration::from_secs(60);
+    })
+    .await;
+    for (w, t) in c.wardens.iter().zip(tallies) {
+        w.set_behavior(|b| {
+            b.verified_tally = true;
+            b.tally = t;
+        });
+    }
+    let mut org = Org::new(seed, &ElectionSpec::new(4, 2, 3, 2, 3));
+    org.params.flags |= FLAG_VERIFIED;
+    let vks = c.ready(&mut org).await;
+    (c, org, vks)
+}
+
+/// Logs three ballots (tally `[6, 4]`) with a dummy validity proof and closes.
+async fn vote_and_close(
+    c: &Cluster,
+    org: &mut Org,
+    vks: &wardens_protocol::ceremony::VerifiedKeySet,
+) {
+    let mut envs = vec![
+        org.ballot(vks, 0, &[1, 2]),
+        org.ballot(vks, 1, &[3, 0]),
+        org.ballot(vks, 2, &[2, 2]),
+    ];
+    for e in &mut envs {
+        e.validity_proof = Some(vec![1]);
+    }
+    let _: BatchCommittedResponse = c
+        .http
+        .post_ok(&routes::batches(&org.eid()), &batch_of(org.eid(), envs))
+        .await;
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_finishes_on_the_theta_th_valid_aggregate() {
+    let (c, mut org, vks) = verified("life_verified_theta", 200, [Tally::Partial; 4]).await;
+    vote_and_close(&c, &mut org, &vks).await;
+    let started = std::time::Instant::now();
+    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+    assert_eq!(info.state, ElectionState::Finished);
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "waited for the grace"
+    );
+    let r = result(&c, &org).await;
+    let res = r.result.as_ref().unwrap();
+    assert_eq!(
+        (res.tally.clone(), res.consistency),
+        (vec![6, 4], Consistency::NoCrossCheck)
+    );
+    // Finished on the second valid aggregate: the later ones found the election terminal.
+    assert_eq!(r.partials.len(), 2);
+    #[cfg(feature = "test-hooks")]
+    assert_eq!(c.hub.as_ref().unwrap().sums_built(), 1);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_invalid_aggregate_is_rejected_and_recorded() {
+    let (mut c, mut org, vks) = verified(
+        "life_verified_tampered",
+        201,
+        [
+            Tally::Tampered,
+            Tally::Partial,
+            Tally::Silent,
+            Tally::Silent,
+        ],
+    )
+    .await;
+    vote_and_close(&c, &mut org, &vks).await;
+    let dir = c.dir.clone();
+    let recorded = wait_for(T, || {
+        let dir = dir.clone();
+        async move { Some(rejected(&dir)).filter(|r| !r.is_empty()) }
+    })
+    .await
+    .expect("tampered partial not recorded");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, 1);
+    assert!(
+        recorded[0].1.contains("aggregate of index 1"),
+        "{recorded:?}"
+    );
+    // One valid aggregate is below theta: still tallying until a third warden publishes.
+    wait_tally_inputs(&c, &org, 1, 0).await;
+    assert_eq!(c.http.info(&org.eid()).await.state, ElectionState::Tallying);
+    let addr = c.addr();
+    c.wardens[2].set_behavior(|b| b.tally = Tally::Partial);
+    c.wardens[2].reconnect(addr).await;
+    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+    assert_eq!(info.state, ElectionState::Finished);
+    let r = result(&c, &org).await;
+    assert_eq!(indices(&r), vec![2, 3]);
+    assert_eq!(r.result.unwrap().tally, vec![6, 4]);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn empty_counted_set_finishes_empty() {
+    // Verified: the certified counted set is empty, so no partial is needed.
+    let verified_empty = async {
+        let (c, mut org, _) = verified("life_verified_empty", 202, [Tally::Silent; 4]).await;
+        let _: CloseResponse = c
+            .http
+            .post_ok(&routes::close(&org.eid()), &org.close())
+            .await;
+        let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+        let r = result(&c, &org).await;
+        c.kill().await;
+        (info.state, r)
+    };
+    // Unverified: every warden opens the empty sum with a zero aggregate.
+    let unverified_empty = async {
+        let c = Cluster::start("life_unverified_empty", 3, |cfg| {
+            cfg.timeouts.partial_grace = Duration::from_secs(2);
+        })
+        .await;
+        let mut org = Org::new(203, &ElectionSpec::new(3, 2, 2, 2, 3));
+        c.ready(&mut org).await;
+        let _: CloseResponse = c
+            .http
+            .post_ok(&routes::close(&org.eid()), &org.close())
+            .await;
+        let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+        let r = result(&c, &org).await;
+        let rejected = rejected(&c.dir);
+        c.kill().await;
+        assert!(rejected.is_empty(), "{rejected:?}");
+        (info.state, r)
+    };
+    let ((vs, vr), (us, ur)) = tokio::join!(verified_empty, unverified_empty);
+    assert_eq!(vs, ElectionState::Finished);
+    assert!(vr.partials.is_empty());
+    let res = vr.result.unwrap();
+    assert_eq!(
+        (res.tally, res.consistency),
+        (vec![0, 0], Consistency::Consistent)
+    );
+    assert_eq!(us, ElectionState::Finished);
+    assert_eq!(ur.partials.len(), 3);
+    assert_eq!(ur.result.unwrap().tally, vec![0, 0]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

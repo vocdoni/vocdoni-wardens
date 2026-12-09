@@ -1,4 +1,4 @@
-//! Consumer SDK of the masked Shamir wardens PoC: organizer, voter, sequencer and verifier
+//! Consumer SDK of the wardens PoC: organizer, voter, sequencer and verifier
 //! clients (spec D5.1, D5.5, D6.1, D6.9, D7.7).
 //!
 //! Every check is made against a locally configured [`wardens_protocol::params::TrustedWardens`];

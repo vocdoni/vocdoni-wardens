@@ -22,7 +22,7 @@ fn status(c: &Cluster, i: usize, digest: &[u8; 32]) -> Option<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ac_e14_sit_out_abstains_result_correct() {
+async fn unverified_warden_that_cannot_open_abstains() {
     let mut c = Cluster::start(
         "e14a",
         ClusterConfig::new(

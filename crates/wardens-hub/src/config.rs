@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use wardens_crypto::WardenPublicKey;
 use wardens_protocol::complaint::ComplaintVerifier;
-use wardens_protocol::tally_proof::TallyVerifier;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{DEFAULT_MAX_BATCH, DEFAULT_MAX_QUEUED_BATCHES};
 
@@ -39,9 +38,10 @@ pub struct HubTimeouts {
     pub report_timeout: Duration,
     /// Verified elections: from the close, the latest freeze with a quorum of Ready messages
     /// while connected wardens still report proving progress (README "Sizing"). Keep it well
-    /// below `tally_deadline`, which must also cover the acks and the tally proofs.
+    /// below `tally_deadline`, which must also cover the acks and the partials.
     pub ready_deadline: Duration,
-    /// `Closing`/`Tallying` -> `Failed{TallyTimeout}`, measured from entering `Closing`.
+    /// `Closing`/`Tallying` -> `Failed{TallyTimeout}`, measured from entering `Closing`. It
+    /// covers the acks and the wardens' re-decapsulation of the counted set.
     pub tally_deadline: Duration,
     /// Unverified elections: wait after the theta-th valid partial before computing the result,
     /// so later partials cross-check it. A verified election finishes on the theta-th.
@@ -113,8 +113,8 @@ pub struct HubConfig {
     /// (default 16). Each waiter holds its request body.
     pub max_batch_waiters: usize,
     pub timeouts: HubTimeouts,
-    /// Bytes all sessions together may hold in open chunked transfers (default 1,539 MiB); one
-    /// session holds at most a third, and a transfer that does not fit is answered `Busy`.
+    /// Bytes all sessions together may hold in open chunked transfers (default about 186 MiB);
+    /// one session holds at most a third, and a transfer that does not fit is answered `Busy`.
     pub transfer_budget: usize,
     /// Verified elections: packages held in quarantine at once per election (default 10,000);
     /// beyond it a NACKed package is refused to its submitter (`QuarantineFull`).
@@ -134,9 +134,6 @@ pub struct HubConfig {
     pub max_rejected_per_voter: u32,
     /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
     pub validator: Option<Arc<dyn BallotValidator>>,
-    /// Checks the tally proof of every partial of a verified election; without one, verified
-    /// elections are refused.
-    pub tally_verifier: Option<Arc<dyn TallyVerifier>>,
     /// Checks the complaint proofs of every Ready of a verified election; without one, verified
     /// elections are refused.
     pub complaint_verifier: Option<Arc<dyn ComplaintVerifier>>,
@@ -184,10 +181,6 @@ impl fmt::Debug for HubConfig {
             .field("max_rejected_per_voter", &self.max_rejected_per_voter)
             .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
             .field(
-                "tally_verifier",
-                &self.tally_verifier.as_ref().map(|_| "<tally verifier>"),
-            )
-            .field(
                 "complaint_verifier",
                 &self
                     .complaint_verifier
@@ -227,7 +220,6 @@ impl HubConfig {
             silent_batches: 3,
             max_rejected_per_voter: 3,
             validator: None,
-            tally_verifier: None,
             complaint_verifier: None,
             #[cfg(feature = "test-hooks")]
             hooks: crate::hooks::HubHooks::default(),

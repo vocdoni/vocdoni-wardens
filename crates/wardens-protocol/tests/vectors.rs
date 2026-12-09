@@ -3,9 +3,13 @@
 //! `WARDENS_REGEN_VECTORS=1 cargo test -p wardens-protocol --test vectors`.
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
-use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey, signing_message};
+use wardens_crypto::lattice::{Matrix, OpeningSum};
+use wardens_crypto::{
+    KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey, ballot_ctx, h, signing_message,
+};
 use wardens_protocol::batch::*;
 use wardens_protocol::ceremony::*;
+use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::*;
 use wardens_protocol::params::*;
 use wardens_protocol::session::*;
@@ -84,7 +88,8 @@ fn generate() -> String {
     };
     let vks = key_set.verify(&trusted, None).unwrap();
     let vid = voter_id(voters[0].public_key().as_bytes());
-    let package = build_package(&vks, &vid, &[4, 9], &mut rng).unwrap();
+    let matrix = Matrix::for_election(&eid).unwrap();
+    let package = build_package(&vks, &matrix, &vid, &[4, 9], &mut rng).unwrap();
     let pd = pkg_digest(&package);
     let env = BallotEnvelope::sign(package.clone(), &voters[0], &mut rng).unwrap();
     let d_b = batch_digest(&eid, &[pd]);
@@ -97,13 +102,24 @@ fn generate() -> String {
     let abstain =
         Abstain::create(eid, 2, head0, set.exclusion_digest, &wardens[1], &mut rng).unwrap();
     let parsed = parse_package(&params, &package).unwrap();
-    let shares = open_share(&params, 1, &KemDecapsKey::from_seed(&seeds[0]), &parsed).unwrap();
+    let dk1 = KemDecapsKey::from_seed(&seeds[0]);
+    let opening = check_share(&params, &matrix, 1, &dk1, &parsed).unwrap();
+    let mut sum = OpeningSum::new(2);
+    sum.add(&opening).unwrap();
+    let logged = LoggedPackage {
+        batch_no: 0,
+        position: 0,
+        voter_id: vid,
+        digest: pd,
+    };
+    let counted = counted_set_digest(&eid, &[logged]);
     let partial = PartialResult::create(
         eid,
         1,
         head0,
         set.exclusion_digest,
-        &shares,
+        counted,
+        &sum,
         &wardens[0],
         &mut rng,
     )
@@ -112,7 +128,7 @@ fn generate() -> String {
     let close_sig = sign_close(&eid, &organizer, &mut rng).unwrap();
 
     let mut o = Out(vec![
-        "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2). name hex".into(),
+        "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2, package v5). name hex".into(),
     ]);
     // Hash table rows.
     o.put("canonical_params", &params.canonical());
@@ -122,7 +138,9 @@ fn generate() -> String {
     o.put("voter_id.0", &vid);
     o.put("census_root", &params.census_root);
     o.put("g.1", &keys[0].g);
-    o.put("h.1", &parsed.h[0]);
+    let mut c1 = Vec::new();
+    parsed.commitments[0].write(&mut c1);
+    o.put("commitment.1", &c1);
     o.put("package", &package);
     o.put("pkg_digest", &pd);
     o.put("batch_digest", &d_b);
@@ -130,12 +148,17 @@ fn generate() -> String {
     o.put("log_head_genesis", &vks.genesis);
     o.put("log_head_0", &head0);
     o.put("exclusion_digest", &set.exclusion_digest);
+    o.put("counted_set_digest", &counted);
     o.put(
         "partial_sums.1",
-        &shares
+        &sum.s()
             .iter()
             .flat_map(|s| s.to_le_bytes())
             .collect::<Vec<u8>>(),
+    );
+    o.put(
+        "partial_randomness_digest.1",
+        &h("aggregate-randomness", &[&partial.randomness]),
     );
     // Signature table rows (message bytes M, plus a digest of the hedged signature).
     o.sig("organizer-request/create", &params.canonical(), &create_sig);
@@ -163,8 +186,16 @@ fn generate() -> String {
         &abstain.sig,
     );
     o.sig(
-        "partial",
-        &partial_body(&eid, 1, &head0, &set.exclusion_digest, &shares),
+        "partial-aggregate",
+        &partial_body(
+            &eid,
+            1,
+            &head0,
+            &set.exclusion_digest,
+            &counted,
+            sum.s(),
+            &partial.randomness,
+        ),
         &partial.sig,
     );
 
@@ -223,6 +254,34 @@ fn d3_vector_decoders_reject_short_long_and_non_canonical() {
     assert!(parse_package(&params, &pkg[..pkg.len() - 1]).is_err());
     assert!(parse_package(&params, &[pkg.as_slice(), &[0]].concat()).is_err());
     let mut nc = pkg.clone();
-    nc[97..105].copy_from_slice(&u64::MAX.to_le_bytes());
+    let t0 = PackageLayout::new(&params).t0_range(1).unwrap().start;
+    nc[t0..t0 + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     assert!(parse_package(&params, &nc).is_err());
+}
+
+const EID: [u8; 32] = [0x11; 32];
+const VOTER_ID: [u8; 32] = [0x22; 32];
+const NONCE: [u8; 32] = [0x33; 32];
+const CTX: &str = "22570d8aba51b9577bae3e17a409ef441cdcaf9a00062e0a8df68b43e6f453b8";
+
+#[test]
+fn ballot_ctx_known_answer() {
+    let ctx = ballot_ctx(&EID, &VOTER_ID, &NONCE);
+    assert_eq!(hex::encode(ctx), CTX);
+    // Independent of `wardens_crypto::h`: BLAKE3 derive-key with the context spelled out.
+    let direct = blake3::derive_key(
+        "vocdoni-wardens v1 ballot-ctx",
+        &[EID, VOTER_ID, NONCE].concat(),
+    );
+    assert_eq!(ctx, direct);
+}
+
+#[test]
+fn ballot_ctx_depends_on_every_field() {
+    let base = ballot_ctx(&EID, &VOTER_ID, &NONCE);
+    let mut other = [0x11; 32];
+    other[31] ^= 1;
+    assert_ne!(ballot_ctx(&other, &VOTER_ID, &NONCE), base);
+    assert_ne!(ballot_ctx(&EID, &other, &NONCE), base);
+    assert_ne!(ballot_ctx(&EID, &VOTER_ID, &other), base);
 }

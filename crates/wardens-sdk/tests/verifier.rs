@@ -1,6 +1,7 @@
 //! D7.7 independent verification (offline) and AC-E10 unit level.
 mod common;
 use common::*;
+use wardens_crypto::Fp;
 use wardens_protocol::batch::CustodyAck;
 use wardens_protocol::error::{CeremonyError, CustodyError, ParamsError, TallyError};
 use wardens_protocol::state::{ElectionState, FailReason};
@@ -45,6 +46,7 @@ fn rejects_census_not_matching_root() {
 
 #[test]
 fn rejects_tampered_partial() {
+    let e = election();
     let mut d = data();
     d.result.partials[0].sums[0] ^= 1;
     assert!(matches!(
@@ -52,6 +54,48 @@ fn rejects_tampered_partial() {
         Err(VerifyError::Tally(
             TallyError::Signature(_) | TallyError::NonCanonical
         ))
+    ));
+    let mut d = data();
+    d.result.partials[0].randomness[0] ^= 1;
+    assert!(matches!(
+        verify(&d),
+        Err(VerifyError::Tally(TallyError::Signature(_)))
+    ));
+    // Validly signed by warden 2, but the aggregate does not open its commitment sum.
+    let p = &e.data.result.partials[1];
+    let sums = shifted_sums(p, 0, Fp::ONE);
+    let forged_s = forge_partial(p, &sums, &p.randomness, &e.wardens[1]);
+    let sums = shifted_sums(p, 0, Fp::ZERO);
+    let forged_r = forge_partial(p, &sums, &shifted_randomness(p, 1), &e.wardens[1]);
+    let too_long = forge_partial(p, &sums, &shifted_randomness(p, 10_000), &e.wardens[1]);
+    let mut other_set = p.clone();
+    other_set.counted_set_digest = [0xCD; 32];
+    let other_set = forge_partial(&other_set, &sums, &p.randomness, &e.wardens[1]);
+    for forged in [forged_s, forged_r, too_long, other_set] {
+        let mut d = data();
+        d.result.partials[1] = forged;
+        assert!(matches!(
+            verify(&d),
+            Err(VerifyError::BadAggregate { index: 2, .. })
+        ));
+    }
+    // Every warden shifting field 0 by one constant keeps the partials consistent: each
+    // aggregate still fails.
+    let mut d = data();
+    for (n, p) in d.result.partials.iter_mut().enumerate() {
+        *p = forge_partial(
+            p,
+            &shifted_sums(p, 0, Fp::ONE),
+            &p.randomness,
+            &e.wardens[n],
+        );
+    }
+    let computed = wardens_protocol::tally::tally_partials(&e.params, &d.result.partials).unwrap();
+    assert_eq!(computed.consistency, Consistency::Consistent);
+    d.result.result.as_mut().unwrap().tally = computed.tally;
+    assert!(matches!(
+        verify(&d),
+        Err(VerifyError::BadAggregate { index: 1, .. })
     ));
 }
 
@@ -104,18 +148,15 @@ fn rejects_partial_over_other_exclusion_digest() {
     let e = election();
     let mut d = data();
     let old = &d.result.partials[0];
-    let sums: Vec<_> = old
-        .sums
-        .iter()
-        .map(|&v| wardens_crypto::Fp::from_canonical(v).unwrap())
-        .collect();
-    // Properly signed by warden 1, but over a different exclusion digest.
+    let sum = opening_sum(&e.params, &e.matrix, &e.seeds[0], 1, &counted_packages(e));
+    // Properly signed by warden 1 over its true aggregate, but for a different exclusion digest.
     d.result.partials[0] = PartialResult::create(
         old.election_id,
         old.index,
         old.manifest_head,
         [0xAB; 32],
-        &sums,
+        old.counted_set_digest,
+        &sum,
         &e.wardens[0],
         &mut rng(1),
     )
@@ -170,41 +211,51 @@ fn rejects_batch_count_mismatch() {
 #[test]
 fn accepts_failed_inconsistent_without_result() {
     let e = election();
-    let mut d = data();
-    // Warden 3 signs a polynomial-breaking sum: a real signature over wrong data.
-    let old = d.result.partials[2].clone();
-    let mut sums: Vec<_> = old
-        .sums
-        .iter()
-        .map(|&v| wardens_crypto::Fp::from_canonical(v).unwrap())
-        .collect();
-    sums[0] += wardens_crypto::Fp::from(1u8);
-    d.result.partials[2] = PartialResult::create(
-        old.election_id,
-        3,
-        old.manifest_head,
-        old.exclusion_digest,
-        &sums,
-        &e.wardens[2],
-        &mut rng(2),
-    )
-    .unwrap();
-    d.result.state = ElectionState::Failed(FailReason::Inconsistent);
-    d.result.result = None;
-    let out = verify(&d).unwrap();
+    // Voter 3's shares lie on no polynomial: every aggregate opens, the cross-check fails.
+    let off = build_election(Last::OffPolynomial);
+    let d = off.data.clone();
+    assert_eq!(
+        d.result.state,
+        ElectionState::Failed(FailReason::Inconsistent)
+    );
+    let out = verify_election_data(&d, &off.trusted).unwrap();
     assert!(out.tally.is_empty());
     assert_eq!(out.state, ElectionState::Failed(FailReason::Inconsistent));
+    let verify = |d: &ElectionData| verify_election_data(d, &off.trusted);
+
+    // A warden cannot fake the failure: a polynomial-breaking sum fails its aggregate.
+    let mut lying = data();
+    let p = &lying.result.partials[2];
+    lying.result.partials[2] = forge_partial(
+        p,
+        &shifted_sums(p, 0, Fp::ONE),
+        &p.randomness,
+        &e.wardens[2],
+    );
+    lying.result.state = ElectionState::Failed(FailReason::Inconsistent);
+    lying.result.result = None;
+    assert!(matches!(
+        verify_election_data(&lying, &e.trusted),
+        Err(VerifyError::BadAggregate { index: 3, .. })
+    ));
 
     // A published result on a failed election is rejected.
     let mut with_result = d.clone();
-    with_result.result.result = data().result.result;
+    with_result.result.result = Some(wardens_protocol::tally::ElectionResult {
+        election_id: off.params.election_id,
+        tally: off.expected_tally.clone(),
+        consistency: Consistency::Consistent,
+    });
     assert_eq!(verify(&with_result), Err(VerifyError::UnexpectedResult));
 
     // The failure claim must be proven: consistent partials cannot be called inconsistent.
     let mut false_claim = data();
     false_claim.result.state = ElectionState::Failed(FailReason::Inconsistent);
     false_claim.result.result = None;
-    assert_eq!(verify(&false_claim), Err(VerifyError::FailureNotProven));
+    assert_eq!(
+        verify_election_data(&false_claim, &e.trusted),
+        Err(VerifyError::FailureNotProven)
+    );
 }
 
 #[test]
@@ -374,36 +425,16 @@ fn rejects_fewer_than_theta_frozen_reports() {
 #[test]
 fn rejects_tally_above_max_value_times_counted_bound() {
     let e = election();
-    let mut d = data();
-    // Every warden adds the same constant to field 0: the partials stay consistent (a degree-0
-    // shift) and are validly signed, but the tally moves past max_value * min(census, Σ K).
-    let shift = wardens_crypto::Fp::from_canonical(1000).unwrap();
-    for (n, p) in d.result.partials.iter_mut().enumerate() {
-        let mut sums: Vec<_> = p
-            .sums
-            .iter()
-            .map(|&v| wardens_crypto::Fp::from_canonical(v).unwrap())
-            .collect();
-        sums[0] += shift;
-        *p = PartialResult::create(
-            p.election_id,
-            p.index,
-            p.manifest_head,
-            p.exclusion_digest,
-            &sums,
-            &e.wardens[n],
-            &mut rng(40 + n as u64),
-        )
-        .unwrap();
-    }
-    let computed = wardens_protocol::tally::tally_partials(&e.params, &d.result.partials).unwrap();
-    assert_eq!(computed.consistency, Consistency::Consistent);
-    assert_eq!(computed.tally[0], e.expected_tally[0] + 1000);
-    let published = d.result.result.as_mut().unwrap();
-    published.tally = computed.tally.clone();
+    // A modified client shares 1009 in field 0, on one polynomial: every aggregate opens and the
+    // partials are consistent, but the tally moves past max_value * min(census, Σ K).
+    let over = build_election(Last::OverMax);
+    let d = &over.data;
+    let published = d.result.result.as_ref().unwrap();
+    assert_eq!(published.consistency, Consistency::Consistent);
+    assert_eq!(published.tally[0], e.expected_tally[0] + 1000);
     // census_size = 4, Σ K = 5, max_value = 10.
     assert_eq!(
-        verify(&d),
+        verify_election_data(d, &over.trusted),
         Err(VerifyError::TallyOutOfRange {
             field: 0,
             value: e.expected_tally[0] + 1000,

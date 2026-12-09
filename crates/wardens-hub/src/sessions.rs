@@ -24,8 +24,8 @@ use tokio::task::JoinSet;
 use wardens_protocol::session::verify_session;
 use wardens_protocol::transfer::{Reassembler, chunks, finish, needs_chunks, transfer_digest};
 use wardens_protocol::wire::{
-    ErrorCode, Frame, HubToWarden, MAX_TALLY_PROOF_BYTES, MAX_TRANSFER_BYTES, MAX_WS_MESSAGE_BYTES,
-    PROTOCOL_VERSION, WardenToHub, decode, encode, hex32,
+    ErrorCode, Frame, HubToWarden, MAX_TRANSFER_BYTES, MAX_WS_MESSAGE_BYTES, PROTOCOL_VERSION,
+    WardenToHub, decode, encode, hex32,
 };
 use wardens_protocol::{Digest, ElectionId, WardenId};
 
@@ -50,8 +50,9 @@ pub const SESSION_QUEUE: usize = 64;
 /// Warden-initiated frames of one session being handled at once; more get `Busy` at once, so
 /// a warden cannot queue unbounded work (each frame may hold a proof) on the hub.
 pub const MAX_PENDING_FRAMES: usize = 32;
-/// Largest message a warden sends in chunks: a proven partial with its tally proof.
-pub const MAX_WARDEN_TRANSFER: usize = MAX_TALLY_PROOF_BYTES + (1 << 20);
+/// Largest message a warden sends in chunks: a Ready listing one 64-byte entry per census voter.
+pub const MAX_WARDEN_TRANSFER: usize =
+    64 * wardens_protocol::params::MAX_CENSUS as usize + (1 << 20);
 
 /// A push encoded once and shared by every session it goes to. postcard encodes
 /// `Frame { id, msg }` as `varint(id) || msg`, so only the id prefix is per session.
@@ -604,18 +605,6 @@ fn on_frame(
                 Box::new(move |reply| ElectionCmd::FreezeAck { from, ack, reply }),
             )
         }
-        WardenToHub::ProvenPartial { partial, proof } => {
-            let from = *from;
-            (
-                partial.election_id,
-                Box::new(move |reply| ElectionCmd::ProvenPartial {
-                    from,
-                    partial,
-                    proof,
-                    reply,
-                }),
-            )
-        }
         WardenToHub::Ready(ready) => {
             let from = *from;
             (
@@ -709,6 +698,8 @@ async fn check_complaint(
     proof: Vec<u8>,
 ) -> HubToWarden {
     use wardens_protocol::complaint::{ReadyEntry, check_entry, complaint_digest};
+    use wardens_protocol::crypto::lattice::Matrix;
+    use wardens_protocol::package::parse_package;
     let Some(handle) = app.worker(&eid) else {
         return terminal_or_missing(&app, &eid).await;
     };
@@ -769,19 +760,31 @@ async fn check_complaint(
     let verifier = app.config.complaint_verifier.clone();
     let p2 = proof.clone();
     let checked = tokio::task::spawn_blocking(move || {
-        let pkg =
-            wardens_protocol::package::parse_package(&params, &bytes).map_err(|e| e.to_string())?;
+        // Expanded at election creation already: a failure here is the hub's, not the warden's.
+        let matrix = Matrix::for_election(&params.election_id).ok()?;
+        let pkg = parse_package(&params, &bytes).map_err(|e| e.to_string());
         let entry = ReadyEntry {
             digest,
             proof_digest: complaint_digest(&p2),
         };
-        check_entry(&params, index, &entry, &ek, &pkg, &p2, verifier.as_deref())
+        Some(pkg.and_then(|pkg| {
+            check_entry(
+                &params,
+                &matrix,
+                index,
+                &entry,
+                &ek,
+                &pkg,
+                &p2,
+                verifier.as_deref(),
+            )
             .map_err(|e| e.to_string())
+        }))
     })
     .await;
     drop(permit);
     // A failed check task (a panicking verifier) refuses nobody.
-    let Ok(valid) = checked else {
+    let Ok(Some(valid)) = checked else {
         return hub_err(ErrorCode::Internal, "complaint check failed");
     };
     let (tx, rx) = oneshot::channel();
@@ -887,18 +890,6 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
             route(
                 &ack.freeze.election_id.clone(),
                 ElectionCmd::FreezeAck { from, ack, reply },
-            );
-        }
-        WardenToHub::ProvenPartial { partial, proof } => {
-            let (reply, _) = oneshot::channel();
-            route(
-                &partial.election_id.clone(),
-                ElectionCmd::ProvenPartial {
-                    from,
-                    partial,
-                    proof,
-                    reply,
-                },
             );
         }
         WardenToHub::Ready(ready) => {

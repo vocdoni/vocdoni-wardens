@@ -1,6 +1,6 @@
 [package]
 name = "wardens-sim"
-description = "Voting simulator and feasibility runner of the masked Shamir wardens PoC"
+description = "Voting simulator and feasibility runner of the Shamir wardens PoC with lattice commitments"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

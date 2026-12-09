@@ -21,6 +21,8 @@ fn check_request(core: &Core, params: &ElectionParams, sig: &[u8]) -> Result<u8,
     params
         .verify_create_sig(sig)
         .map_err(|e| NodeError::refused(ErrorCode::BadSignature, e.to_string()))?;
+    // No key for an election whose packages could never be checked.
+    core.matrix(params)?;
     params.index_of(&core.warden_id).ok_or_else(|| {
         NodeError::refused(
             ErrorCode::InvalidParams,

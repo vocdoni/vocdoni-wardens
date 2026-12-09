@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
-use wardens_crypto::{Fp, KemDecapsKey, KemSeed, SharedKey, UserSigningKey, WardenSigningKey};
+use wardens_crypto::lattice::{Matrix, OpeningSum};
+use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_node::{Node, NodeTimeouts};
 use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
@@ -18,15 +19,16 @@ use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionK
 use wardens_protocol::complaint::{ComplaintVerifier, Ready};
 use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
 use wardens_protocol::package::{
-    BallotEnvelope, Package, PackageLayout, build_package, open_share, parse_package,
+    BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
     compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::tally::{ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage};
-use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyProver};
+use wardens_protocol::tally::{
+    CommitmentSums, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
+};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{ElectionInfo, HubToWarden, WardenToHub};
 use wardens_protocol::{Digest, ElectionId, VoterId};
@@ -88,6 +90,8 @@ pub struct Election {
     pub members: Vec<usize>,
     /// Seeds of the simulated wardens, by committee position (`None` for the node).
     pub seeds: Vec<Option<KemSeed>>,
+    /// The election's lattice matrix.
+    pub matrix: Arc<Matrix>,
 }
 
 pub fn election(
@@ -191,6 +195,7 @@ fn election_weighted(
         .iter()
         .map(|&i| (i != 0).then(|| KemSeed::generate(&mut r)))
         .collect();
+    let matrix = Arc::new(Matrix::for_election(&params.election_id).unwrap());
     Election {
         params,
         organizer_sig,
@@ -199,6 +204,7 @@ fn election_weighted(
         census,
         members: members.to_vec(),
         seeds,
+        matrix,
     }
 }
 
@@ -286,14 +292,23 @@ impl Election {
         .unwrap()
     }
 
-    /// Shares of simulated warden `index` summed over `packages`.
-    pub fn share_sum(&self, index: u8, packages: &[Vec<u8>]) -> Vec<Fp> {
-        let dk = KemDecapsKey::from_seed(self.seed(index));
-        let mut sums = vec![Fp::ZERO; usize::from(self.params.num_fields)];
+    /// The aggregate opening of `packages` toward warden `index` under the KEM seed `seed`.
+    pub fn opening_sum(&self, index: u8, seed: &KemSeed, packages: &[Vec<u8>]) -> OpeningSum {
+        let dk = KemDecapsKey::from_seed(seed);
+        let mut sum = OpeningSum::new(usize::from(self.params.num_fields));
         for p in packages {
             let pkg = parse_package(&self.params, p).unwrap();
-            let s = open_share(&self.params, index, &dk, &pkg).unwrap();
-            wardens_protocol::tally::accumulate(&mut sums, &s);
+            let o = check_share(&self.params, &self.matrix, index, &dk, &pkg).unwrap();
+            sum.add(&o).unwrap();
+        }
+        sum
+    }
+
+    /// The commitment sums of `packages`, as a checker computes them.
+    pub fn commitment_sums(&self, packages: &[Vec<u8>]) -> CommitmentSums {
+        let mut sums = CommitmentSums::new(&self.params);
+        for p in packages {
+            sums.add(&parse_package(&self.params, p).unwrap()).unwrap();
         }
         sums
     }
@@ -308,6 +323,14 @@ impl Election {
 pub fn corrupt_ct(params: &ElectionParams, mut pkg: Vec<u8>, index: u8) -> Vec<u8> {
     let r = PackageLayout::new(params).ct_range(index).unwrap();
     pkg[r.start + 5] ^= 0x01;
+    pkg
+}
+
+/// Flips the low bit of `t0[0]` toward warden `index`: the word stays canonical (unless it was
+/// `p - 1`), so the package parses but its commitment no longer opens there.
+pub fn corrupt_t0(params: &ElectionParams, mut pkg: Vec<u8>, index: u8) -> Vec<u8> {
+    let r = PackageLayout::new(params).t0_range(index).unwrap();
+    pkg[r.start] ^= 0x01;
     pkg
 }
 
@@ -344,31 +367,6 @@ impl BallotValidator for AnyProof {
     }
 }
 
-/// The proof [`TestProver`] returns: the counted-set digest and the sums.
-pub fn test_tally_proof(csd: &Digest, sums: &[Fp]) -> Vec<u8> {
-    let mut out = csd.to_vec();
-    for s in sums {
-        out.extend_from_slice(&s.to_le_bytes());
-    }
-    out
-}
-
-pub struct TestProver;
-
-impl TallyProver for TestProver {
-    fn prove(
-        &self,
-        _: &ElectionParams,
-        _: u8,
-        csd: &Digest,
-        _: &[TallyEntry],
-        _: &[SharedKey],
-        sums: &[Fp],
-    ) -> Result<Vec<u8>, TallyProofError> {
-        Ok(test_tally_proof(csd, sums))
-    }
-}
-
 /// The test complaint verifier over the simulated wardens' seeds and the node's own seed file.
 pub fn complaint_verifier(dir: &Path, e: &Election) -> Arc<dyn ComplaintVerifier> {
     let sims: Vec<[u8; 64]> = e.seeds.iter().flatten().map(|s| *s.as_bytes()).collect();
@@ -380,11 +378,10 @@ pub fn complaint_verifier(dir: &Path, e: &Election) -> Arc<dyn ComplaintVerifier
     })))
 }
 
-/// A node with the test validator, tally prover and complaint pair, for verified elections.
+/// A node with the test validator and complaint pair, for verified elections.
 pub fn open_verified_node(dir: &Path, hub: &FakeHub, e: &Election) -> Node<FakeHub> {
     open_node(dir, hub, trusted_all())
         .with_validator(Some(Arc::new(AnyProof)))
-        .with_tally_prover(Some(Arc::new(TestProver)))
         .with_complaints(
             Some(Arc::new(TagComplaintProver)),
             Some(complaint_verifier(dir, e)),
@@ -459,13 +456,20 @@ impl Harness {
 
     pub fn ballot(&mut self, voter: usize, votes: &[u64]) -> Vec<u8> {
         let vid = self.e.voter_id(voter);
-        build_package(self.vks.as_ref().unwrap(), &vid, votes, &mut self.rng).unwrap()
+        let (vks, matrix) = (self.vks.as_ref().unwrap(), &self.e.matrix);
+        build_package(vks, matrix, &vid, votes, &mut self.rng).unwrap()
     }
 
     /// A ballot whose ciphertext toward warden `index` is corrupted.
     pub fn bad_ballot(&mut self, voter: usize, votes: &[u64], index: u8) -> Vec<u8> {
         let b = self.ballot(voter, votes);
         corrupt_ct(&self.e.params, b, index)
+    }
+
+    /// A ballot whose commitment `t0` toward warden `index` is altered.
+    pub fn bad_t0_ballot(&mut self, voter: usize, votes: &[u64], index: u8) -> Vec<u8> {
+        let b = self.ballot(voter, votes);
+        corrupt_t0(&self.e.params, b, index)
     }
 
     pub fn offer(&self, n: u32, prev: Digest, packages: &[Vec<u8>]) -> HubToWarden {

@@ -54,6 +54,7 @@ impl Core {
         })?;
         crate::locked(&self.proving_at_close).remove(eid);
         crate::locked(&self.checked_complaints).retain(|(e, ..)| e != eid);
+        self.forget_matrix(eid);
         let removed = self.secrets.destroy(eid)?;
         if known {
             self.with_db(|c| store::mark_destroyed(c, eid))?;

@@ -69,11 +69,6 @@ impl Fp {
         Fp(sub_fix(t, br))
     }
 
-    /// Reduces any u128 modulo p (used by the mask stream, D3).
-    pub fn from_u128_reduced(v: u128) -> Fp {
-        Fp(reduce128(v))
-    }
-
     /// `x mod p` for a signed integer.
     pub const fn from_signed(x: i64) -> Fp {
         Fp((x as u64).wrapping_add(P & ((x >> 63) as u64)))
