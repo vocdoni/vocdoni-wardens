@@ -1,0 +1,181 @@
+# AGENTS.md
+
+Instructions for coding agents, and for people, working on this repository. [README.md](README.md)
+is the usage guide and [SPEC.md](SPEC.md) the specification.
+
+> **Keep SPEC.md in step with the code.** Any change to the protocol, a format or encoding, a
+> limit, a security assumption, the trust model or a measured cost updates SPEC.md in the same
+> commit. README.md stays a usage guide. Docs describe the current state only: no history, no
+> "used to", no change logs.
+
+## Project overview
+
+vocdoni-wardens is a Rust proof of concept of post-quantum threshold voting. Voters Shamir-share
+each ballot field among ν wardens and seal each share in a lattice commitment; a STARK proves the
+ballot well formed; the wardens publish aggregate openings that anyone checks against the public
+commitments; eligibility comes from a signed census or from CSP credentials. It is not hardened,
+runs without TLS and must not be used for a real election.
+
+## Layout
+
+| Path | What lives there |
+|---|---|
+| `crates/wardens-crypto` | Goldilocks field, Shamir, ML-KEM-768, SLH-DSA, ML-DSA, hashing (`hash.rs`), the lattice commitment (`lattice/`: sampler, CDT table, NTT, matrix, commit, known answers). No IO |
+| `crates/wardens-protocol` | The protocol core, no IO: params and eligibility (`params.rs`), packages and envelopes (`package.rs`), admission and eligibility checks (`admission.rs`), batches and custody (`batch.rs`), ceremony, tally and counted set (`tally.rs`), freeze (`freeze.rs`), complaints (`complaint.rs`), credentials (`credential.rs`), wire types and error codes (`wire.rs`), chunked transfer, hash and signing tags (`tags.rs`) |
+| `crates/wardens-hub` | The hub: HTTP API (`api.rs`), warden sessions, election worker (`worker.rs`), sqlite store, scheduler, config. Binary `wardens-hub` |
+| `crates/wardens-node` | The warden: session, custody (`custody.rs`), catch-up, ceremony, tally, proving budget, secrets, sqlite store. Binary `warden` |
+| `crates/wardens-sdk` | Organizer, voter, sequencer and verifier clients |
+| `crates/csp` | The credential service provider library (conditions, issuer, store) |
+| `crates/wardens-ballot` | Ballot modes, policy and `ballot_rules`, packing, witness encoding; no Plonky3 |
+| `crates/wardens-circuit` | The ballot STARK: tables, statement, prover, verifier, `StarkValidator`, voter prover. `STATEMENT.md` is its exact statement |
+| `crates/wardens-complaint` | The complaint proof and its `README.md` |
+| `crates/wardens-wasm` | The WASM ballot prover, `run.mjs` and `kat.mjs` harnesses, examples `fixture`, `native`, `verify` |
+| `crates/wardens-verified` | Binaries `wardens-hub-verified` and `warden-verified`, policy files |
+| `crates/wardens-sim` | Simulator and load tester. Binary `wardens-sim` |
+| `crates/wardens-e2e`, `crates/wardens-e2e-verified` | End-to-end tests on real hubs and wardens |
+| `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 minus its Poseidon files (`UPSTREAM.md`) |
+| `scripts/` | `wasm-kat.sh`, `wasm-bench.sh`, `fields-bench.sh`, `check-vendor.sh` |
+
+`docs/` (git-ignored) and `.delivery/` (excluded in `.git/info/exclude`) hold local notes and
+plans. Never commit them.
+
+## Setup
+
+- The toolchain is pinned in `rust-toolchain.toml`: Rust 1.99.1 with rustfmt, clippy and the
+  `wasm32-unknown-unknown` target.
+- `python3` on the path for the `wardens-crypto` tests; Node 22 and the `wasm-bindgen` CLI at the
+  `Cargo.lock` version for the WASM scripts:
+  `cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"`.
+
+## Build and test
+
+```sh
+cargo build                                     # default members only: the crates without STARKs
+cargo build --release --workspace --locked      # everything
+cargo test --release --workspace --locked       # every test (about 920 pass, 4 ignored)
+cargo test --release -p <crate> --locked        # one crate
+scripts/wasm-kat.sh                             # lattice known answers under wasm32 (Node)
+scripts/check-vendor.sh                         # vendored p3-goldilocks equals upstream minus Poseidon
+```
+
+Gotchas:
+
+- `default-members` in `Cargo.toml` lists the eight fast crates (`csp`, `wardens-crypto`,
+  `wardens-protocol`, `wardens-node`, `wardens-hub`, `wardens-sdk`, `wardens-e2e`, `wardens-sim`).
+  A plain `cargo build` or `cargo test` skips `wardens-ballot`, `-circuit`, `-complaint`,
+  `-verified`, `-e2e-verified` and `-wasm`. Use `--workspace` or `-p` for them.
+- Proving tests need `--release`: debug builds prove slowly, and Plonky3's debug constraint checks
+  panic instead of returning an error.
+- The e2e and SLH-DSA-heavy tests measure real time. Debug builds, or a loaded machine, can make
+  them time out; rerun in release or with fewer threads before you suspect the code.
+- CI thread settings: the unit and integration job and the `wardens-e2e` job run with
+  `-- --test-threads=1`, the STARK job with `-- --test-threads=2`. Match them when a timing test is
+  flaky:
+
+  ```sh
+  cargo test --release --all-features --locked -p csp -p wardens-crypto -p wardens-protocol \
+    -p wardens-node -p wardens-hub -p wardens-sdk -p wardens-sim -- --test-threads=1
+  cargo test --release -p wardens-e2e --locked -- --test-threads=1
+  cargo test --release --locked -p wardens-ballot -p wardens-circuit -p wardens-complaint \
+    -p wardens-verified -p wardens-e2e-verified -p wardens-wasm -- --test-threads=2
+  ```
+
+- `scripts/wasm-kat.sh` builds the wasm library, wraps it with `wasm-bindgen` and runs
+  `crates/wardens-wasm/kat.mjs`; it fails early if the CLI version differs from `Cargo.lock`.
+- Release binaries for deployment: `cargo build --release --locked -p wardens-verified --features
+  parallel`, built on its own so the e2e crates' `test-hooks` feature is not unified in.
+
+## Lint, exactly as CI runs it
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+```
+
+## Code style and invariants
+
+- **Post-quantum only.** No elliptic curves, no pairings and no Poseidon or Poseidon2, in the
+  protocol or in the proof stack. `crates/wardens-circuit/tests/lockfile.rs`
+  (`no_poseidon_in_lockfile`) fails if `poseidon` appears in `Cargo.lock`, and
+  `scripts/check-vendor.sh` checks the vendored `p3-goldilocks`. Check any new dependency's tree.
+- **Constant time on secrets.** In `wardens-crypto` the field arithmetic, the NTT, the sampler's
+  table scan, seed derivation, opening sums and every comparison of secret-derived values have no
+  secret-dependent branch, table index or early exit (`subtle`, `ct_eq`). Secrets are zeroized
+  (`zeroize`, `Zeroizing`, `h_secret`). The STARK provers are not constant time; do not claim it.
+- **Strict canonical decoders.** Decoders return a typed error (`DecodeError` in
+  `wardens-protocol`) and never panic: exact length, no trailing bytes, canonical field elements,
+  the current version byte only. Proofs above 8 MiB are refused before decoding. Keep the fuzz
+  tests (`decoders_fuzz.rs`) passing.
+- **Fresh version bytes on any format change.** The constants live in:
+  `wardens_protocol::wire::PROTOCOL_VERSION`, `wardens_protocol::params::PARAMS_VERSION`,
+  `wardens_protocol::package::{PACKAGE_VERSION, ENVELOPE_VERSION}`,
+  `wardens_crypto::lattice::PROFILE_ID`, `wardens_circuit::wire::PROOF_VERSION`,
+  `wardens_complaint::proof::COMPLAINT_PROOF_VERSION`,
+  `wardens_ballot::params::{PROOF_SUITE, RULES_ENCODING_VERSION, PARAMS_ENCODING_VERSION, POLICY_VERSION}`,
+  `wardens_ballot::witness::WITNESS_VERSION`, and the database schemas
+  `wardens_hub::store::HUB_SCHEMA_VERSION` and `wardens_node::store::NODE_SCHEMA_VERSION`. Update
+  the table in SPEC.md "Version constants" with them.
+- **Append-only error enums.** `ErrorCode` and `AdmissionError` (`wardens_protocol::wire`) travel
+  as postcard variant indices: append new variants at the end, never reorder or remove one.
+  `error_variant_indices_are_pinned` in `crates/wardens-protocol/tests/wire.rs` pins them.
+- **Domain strings do not change.** `DOMAIN_PREFIX = "vocdoni-wardens v1 "` and every tag in
+  `wardens_protocol::tags`; the lattice domains `DST_MATRIX_SEED`, `DST_MATRIX`, `DST_R` and
+  `DST_KAT` in `wardens_crypto::lattice`; the seed header `0x76 0x02 0x06 i`
+  (`wardens_crypto::hash::seed_header`); `"vocdoni-wardens-stark v1 params"`,
+  `"vocdoni-wardens-stark v1 ballot rules"` and `"vocdoni-wardens-stark v1 setup"` in the STARK
+  crates. A new hash or signature gets a new tag; an existing one is never reused or edited.
+- **No `unwrap` or panics on untrusted input.** Every crate has `#![forbid(unsafe_code)]`. `csp`,
+  `wardens-crypto`, `wardens-protocol`, `wardens-hub`, `wardens-node` and `wardens-sdk` also
+  `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)` outside
+  tests. The STARK crates do not carry that lint: never `unwrap` untrusted bytes there either, and
+  keep the validator panic-free (it also catches unwinds).
+- Follow the surrounding code: edition 2024, `thiserror` errors, small modules, no new
+  dependency without a reason.
+
+## Testing rules
+
+- Every new check gets a negative test (a cheat or malformed input that the check refuses) and a
+  kill test (the check turned off, showing the same input then passes, so the negative test fails
+  for the right reason). For the ballot STARK, `crates/wardens-circuit/tests/statement_coverage.rs`
+  enforces this for every constraint group of `STATEMENT.md`; the complaint crate does the same for
+  its README groups.
+- Never weaken, skip or delete a test to make a change pass. A failing test is a finding: fix the
+  code, or explain why the test is wrong and change it deliberately.
+- Run the tests of every crate you touch, in release for the STARK crates, plus fmt and both
+  clippy runs.
+
+## Commits and pull requests
+
+- Conventional commits, `type(scope): lowercase summary`, at most 72 characters, for example
+  `fix(hub): refuse a ready from a refused warden` or `docs(spec): ...`. Types in use: `feat`,
+  `fix`, `perf`, `refactor`, `test`, `docs`, `ci`, `build`, `chore`.
+- No AI attribution and no `Co-Authored-By` or other trailers.
+- Stage explicit paths (`git add -- <paths>`); never `git add -A` or `git add .`.
+- Never commit `docs/` or `.delivery/`.
+- A change to the protocol, a format, a limit, a security assumption, the trust model or a
+  measured cost includes the SPEC.md update in the same commit.
+
+## Comments
+
+- One to three lines per block. Say why, or a constraint the code cannot show; do not restate the
+  code, and do not narrate history ("used to", "now", "before this change").
+- To cite the specification, name the section: `(SPEC.md "Voter cap")`. Section names are stable;
+  numbers are not.
+- A comment must match the code: not more, not less.
+
+## Security considerations
+
+- Secrets: a warden's `identity.key` and its per-election seeds in `<data_dir>/secrets/` (mode
+  0600), voter and organizer signing keys, KEM shared keys, shares and the randomness `r`. Never
+  log them, write new ones to disk, commit them or put them in test fixtures outside test code.
+- Test-only hooks sit behind features that default builds never enable: `test-hooks` in
+  `wardens-hub`, `wardens-node` and `wardens-sdk` (crash points, seed capture, tampering, skipped
+  admission) and `test-complaints` in `wardens-protocol`. Keep every new hook behind them.
+- Release binaries carry no test hooks. CI builds `wardens-hub`, `warden`, `wardens-sim`,
+  `wardens-hub-verified` and `warden-verified` and fails if `strings` finds any of
+  `AfterCustodyOffer`, `AfterPackagesStored`, `tamper_partial`, `ignore_ceremony`, `capture_seed`
+  or `skip_admission`. Add a new hook's name to that check.
+- The trusted warden list is local configuration, never taken from the hub. Keep it that way in
+  any new client code.
+- The proof provers are not constant time: run them where no timing or cache observer sits.
