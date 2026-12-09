@@ -7,8 +7,10 @@ Estimator: https://github.com/malb/lattice-estimator at revision 67e4e7d.
 - `est-output.txt`: captured output of `est.sage`.
 - `est4.sage`: full LWE estimate for d = 256, 5 rows, rank 18, at sigma 4 and 2.
 - `est4-output.txt`: captured output of `est4.sage`.
-- `security-details.sage`: hint-model smoothing, Gaussian tail and float-CDT sampler precision checks.
+- `security-details.sage`: hint-model smoothing and Gaussian tail at σ = 8.
+- `security-details-output.txt`: captured output of `security-details.sage`.
 - `security-exact.sage`: full-exact LWE and SIS estimates for the production profile, sigma 4 and 2.
+- `security-exact-output.txt`: captured output of `security-exact.sage`.
 - `sweep.sage`: parameter sweep over d, sigma, rows and samples, filtered to 128-bit hiding and binding.
 - `sweep-output.txt`: captured output of that sweep (includes one overflow traceback).
 

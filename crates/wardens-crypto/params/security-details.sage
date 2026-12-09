@@ -11,7 +11,7 @@ for N in (10**6,10**7):
         print("ROUGH SIS",N,norm,{k:round(float(log(v["rop"],2)),6) for k,v in r.items()},flush=True)
 RR=RealField(1200)
 def bits(x): return float(-RR(x).log(2))
-sigma=RR(4)
+sigma=RR(8)
 s1=sigma*(2*RR.pi()).sqrt()
 s=s1/2
 u=s/(RR(2).sqrt())
@@ -24,22 +24,12 @@ for N in (10**6,10**7):
         eps=RR(2)**(-target)/(2*steps*36)
         needed=(4/RR.pi()**2*(512*(1+1/eps)).log()).sqrt()
         print("SIGMA_SUFFICIENT",N,target,float(needed),flush=True)
-w=[(-RR(x*x)/32).exp() for x in range(-400,401)]
+w=[(-RR(x*x)/128).exp() for x in range(-400,401)]
 z=sum(w)
 tail=sum(w[:273])+sum(w[528:])
 print("TAIL_OUTSIDE_127",float(tail/z),"bits",bits(tail/z),flush=True)
-weights=[math.exp(-float(x*x)/(2.0*4.0*4.0)) for x in range(-127,128)]
-total=sum(weights)
-scale=float(2**63)*(1.0-math.pow(2.0,-30.0))/total
-counts=[int(a*scale) for a in weights]
-T=sum(counts)
-ideal=[(-RR(x*x)/32).exp() for x in range(-127,128)]
-Z=sum(ideal)
-tv=sum(abs(RR(c)/T-a/Z) for c,a in zip(counts,ideal))/2
-nonzero=[x for x,c in zip(range(-127,128),counts) if c]
-print("FLOAT_CDT", "total",T,"support",(min(nonzero),max(nonzero)),"tv",float(tv),"tv_bits",bits(tv),"reject_prob",float(1-RR(T)/2**63),flush=True)
 for N in (10**6,10**7):
     draws=N*16*4608
-    print("COEFFICIENTS",N,draws,"trunc_error_bits",bits(draws*tail/z),"float_tv_union_bits",bits(draws*tv),flush=True)
+    print("COEFFICIENTS",N,draws,"trunc_error_bits",bits(draws*tail/z),flush=True)
 print("SINGLE_BIND_L2",float(254*sqrt(4608)),flush=True)
 print("EXTRACTION_BITS",[(N,102.68-float(log(N,2)),59.98-float(log(N,2))) for N in (10**6,10**7)],flush=True)
