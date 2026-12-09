@@ -1,15 +1,15 @@
 //! Close-to-result time of a verified election with 1000 ballots (README, "Measured numbers").
-//! Run with `cargo test --release -p e2e --test bench -- --ignored --nocapture`.
+//! Run with `cargo test --release -p wardens-e2e-verified --test bench -- --ignored --nocapture`.
 
 #[allow(dead_code)]
 mod common;
 
 use std::time::{Duration, Instant};
 
-use ballot::mode::BallotMode;
 use common::{Cluster, Setup, build_ballots, expected_tally};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use wardens_ballot::mode::BallotMode;
 use wardens_protocol::state::ElectionState;
 
 const VOTERS: usize = 1000;

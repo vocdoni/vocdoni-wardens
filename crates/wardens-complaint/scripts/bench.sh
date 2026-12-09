@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 out=${OUT:-target/bench/complaint.txt}
 mkdir -p target/bench
-cargo build --release -p complaint --features parallel --bin complaint-bench
+cargo build --release -p wardens-complaint --features parallel --bin complaint-bench
 run() {
   systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 "$@" 2>&1 | tee -a "$out"
   return "${PIPESTATUS[0]}"

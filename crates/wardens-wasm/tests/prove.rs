@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
-use ballot::mode::BallotMode;
-use ballot::testing::{Fixture, fixture};
-use ballot::witness::encode_witness;
 use ballot_stark_wasm::{lattice_kat, prove_bytes, prove_timed};
-use circuit::circuit::ElectionCircuit;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::testing::{Fixture, fixture};
+use wardens_ballot::witness::encode_witness;
+use wardens_circuit::circuit::ElectionCircuit;
 use wardens_protocol::package::parse_package;
 
 const VOTES: [u64; 4] = [3, 0, 2, 1];

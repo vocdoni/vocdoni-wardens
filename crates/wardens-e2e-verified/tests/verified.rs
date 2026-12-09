@@ -9,18 +9,18 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ballot::mode::BallotMode;
-use circuit::circuit::ProveError;
-use circuit::config::ProverConfig;
-use circuit::validator::StarkValidator;
-use circuit::voter::build_ballot;
 use common::{
     Cluster, Edit, Election, Setup, build_ballots, build_edited_ballots, expected_tally, timeouts,
     wait_until,
 };
-use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use wardens_ballot::mode::BallotMode;
+use wardens_circuit::circuit::ProveError;
+use wardens_circuit::config::ProverConfig;
+use wardens_circuit::validator::StarkValidator;
+use wardens_circuit::voter::build_ballot;
+use wardens_complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
 use wardens_crypto::lattice::{check, commit, expand_r, opens};
 use wardens_crypto::{Ciphertext, Digest, Fp, KemSeed, UserSigningKey, eval_poly, reconstruct};
 use wardens_hub::hooks::HubCrashPoint;

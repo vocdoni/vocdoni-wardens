@@ -2,13 +2,13 @@
 //! fractions included) outgrow `2^LOG_BLOWUP` quotient chunks would be proved and verified
 //! without any error, with no low-degree guarantee left (p3-batch-stark `common.rs`).
 
-use ballot::mode::BallotMode;
-use ballot::testing::fixture;
-use circuit::circuit::ElectionCircuit;
-use circuit::config::{LOG_BLOWUP, ProverConfig};
-use circuit::wire::decode_proof;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::testing::fixture;
+use wardens_circuit::circuit::ElectionCircuit;
+use wardens_circuit::config::{LOG_BLOWUP, ProverConfig};
+use wardens_circuit::wire::decode_proof;
 
 /// The widest T_prod and the tallest T_ntt (ν = θ = 16, n = 6, one slot per lane: L = 6) and the
 /// widest T_ballot (n = 8, two slots per lane: L = 4).

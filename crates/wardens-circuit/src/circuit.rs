@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
-use ballot::params::StarkElectionParams;
-use ballot::public::{LayoutError, public_values};
 use p3_batch_stark::{BatchProof, ProverData};
 use p3_field::PrimeCharacteristicRing;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::public::{LayoutError, public_values};
 use wardens_crypto::lattice::Matrix;
 use wardens_protocol::package::{Package, PackageWitness};
 
@@ -333,10 +333,10 @@ pub(crate) fn budgets(tables: &[Table]) -> Vec<usize> {
 mod prover_tests {
     use std::sync::{Arc, OnceLock};
 
-    use ballot::mode::BallotMode;
-    use ballot::testing::{Fixture, fixture};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use wardens_ballot::mode::BallotMode;
+    use wardens_ballot::testing::{Fixture, fixture};
 
     use super::*;
     use crate::blind::with_base_field_beta;

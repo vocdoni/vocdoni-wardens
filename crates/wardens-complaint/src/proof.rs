@@ -4,12 +4,12 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use circuit::blind::{RING_MAIN, RingValues, ring_hides};
-use circuit::config::{Config, ConfigError, ProverConfig, PublicConfig};
-use circuit::stark::{self, StarkError};
 use p3_batch_stark::{BatchProof, CommonData, ProverData};
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
+use wardens_circuit::blind::{RING_MAIN, RingValues, ring_hides};
+use wardens_circuit::config::{Config, ConfigError, ProverConfig, PublicConfig};
+use wardens_circuit::stark::{self, StarkError};
 use wardens_crypto::KemSeed;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -30,7 +30,7 @@ pub const COMPLAINT_BATCH_POW_BITS: usize = 1;
 /// are reserved, never reused.
 pub const COMPLAINT_PROOF_VERSION: u8 = 0xC4;
 // The ballot rules digest names this version.
-const _: () = assert!(COMPLAINT_PROOF_VERSION == ballot::params::PROOF_SUITE[1]);
+const _: () = assert!(COMPLAINT_PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[1]);
 /// A complaint proof is about 1.30 MB (README §Measurements).
 pub const MAX_COMPLAINT_PROOF_BYTES: usize = 4 << 20;
 /// Proofs drawn before giving up on a base-field LogUp `beta` (circuit STATEMENT.md §BLIND).
@@ -404,7 +404,8 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, ComplaintError> 
                 return Err(ComplaintError::Wire("trailing bytes"));
             }
             let proof: BatchProof<Config> = proof;
-            if postcard::serialize_with_flavor(&proof, circuit::wire::Exact::new(body)) != Ok(true)
+            if postcard::serialize_with_flavor(&proof, wardens_circuit::wire::Exact::new(body))
+                != Ok(true)
             {
                 return Err(ComplaintError::Wire("non-canonical encoding"));
             }

@@ -4,10 +4,10 @@
 
 use std::time::Instant;
 
-use circuit::config::PROFILE;
-use complaint::native::{PublicKey, encrypt, g, stream_seed};
-use complaint::proof::{COMPLAINT_BATCH_POW_BITS, Public, Statement};
-use complaint::{Claim, prove_complaint, verify_complaint};
+use wardens_circuit::config::PROFILE;
+use wardens_complaint::native::{PublicKey, encrypt, g, stream_seed};
+use wardens_complaint::proof::{COMPLAINT_BATCH_POW_BITS, Public, Statement};
+use wardens_complaint::{Claim, prove_complaint, verify_complaint};
 use wardens_crypto::{KemDecapsKey, KemSeed};
 
 struct Args {
@@ -90,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let p = Public::new(&ek, &ct, index, &ctx, &claim)?;
     let st = Statement::new(&p)?;
-    let bits = complaint::security::bits(&st)?;
+    let bits = wardens_complaint::security::bits(&st)?;
     println!(
         "profile {PROFILE} (complaint batch PoW {COMPLAINT_BATCH_POW_BITS}), kind {}, threads \
          {threads}, parallel {}, H(ek) {:02x?}",
@@ -99,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &pk.h_ek[..4],
     );
     for (t, h) in st.tables.iter().zip(&st.heights) {
-        let w = p3_air::BaseAir::<complaint::Val>::width(t);
+        let w = p3_air::BaseAir::<wardens_complaint::Val>::width(t);
         println!("  {}: {h} rows x {w} columns", name(t));
     }
     println!("  security: {bits}");
@@ -135,10 +135,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn name(t: &complaint::table::CplTable) -> &'static str {
+fn name(t: &wardens_complaint::table::CplTable) -> &'static str {
     match t {
-        complaint::table::CplTable::Cpoly(_) => "T_cpoly",
-        complaint::table::CplTable::Hash(_) => "T_hash",
-        complaint::table::CplTable::Keccak(_) => "T_keccak",
+        wardens_complaint::table::CplTable::Cpoly(_) => "T_cpoly",
+        wardens_complaint::table::CplTable::Hash(_) => "T_hash",
+        wardens_complaint::table::CplTable::Keccak(_) => "T_keccak",
     }
 }

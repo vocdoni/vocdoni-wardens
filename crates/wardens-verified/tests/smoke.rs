@@ -7,20 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ballot::mode::BallotMode;
-use ballot::packing::wardens_shape;
-use ballot::params::{StarkElectionParams, ballot_rules};
-use circuit::circuit::ElectionCircuit;
-use circuit::config::ProverConfig;
-use circuit::validator::StarkValidator;
-use circuit::voter::build_ballot;
 use clap::Parser;
-use complaint::wardens::WardensComplaintVerifier;
-use node::hub::HubArgs;
-use node::policy::{policy_file_name, write_policy};
-use node::warden::{Cli, Cmd, VerifiedWarden, describe_policy};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::packing::wardens_shape;
+use wardens_ballot::params::{StarkElectionParams, ballot_rules};
+use wardens_circuit::circuit::ElectionCircuit;
+use wardens_circuit::config::ProverConfig;
+use wardens_circuit::validator::StarkValidator;
+use wardens_circuit::voter::build_ballot;
+use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_hub::{HubConfig, RegisteredWarden};
 use wardens_node::identity;
@@ -38,6 +35,9 @@ use wardens_protocol::wire::{CloseElection, CreateElection, ErrorCode, PackageSt
 use wardens_sdk::{
     HubClient, RetryPolicy, SdkError, Sequencer, verify_rejection, verify_verified_election,
 };
+use wardens_verified::hub::HubArgs;
+use wardens_verified::policy::{policy_file_name, write_policy};
+use wardens_verified::warden::{Cli, Cmd, VerifiedWarden, describe_policy};
 
 const NU: u8 = 3;
 const THETA: u8 = 2;
@@ -147,7 +147,7 @@ async fn start_wardens(work: &Path, url: &str, trusted_file: &Path) -> Vec<Verif
         let Cmd::Run(run) = cli.cmd else {
             panic!("run subcommand")
         };
-        wardens.push(node::warden::start(&run).await.expect("warden"));
+        wardens.push(wardens_verified::warden::start(&run).await.expect("warden"));
     }
     wardens
 }
@@ -277,7 +277,7 @@ async fn binaries_run_a_verified_election() {
         "2",
     ])
     .expect("hub args");
-    let hub = node::hub::start(&args).await.expect("hub");
+    let hub = wardens_verified::hub::start(&args).await.expect("hub");
     let url = format!("http://{}", hub.addr());
     let wardens = start_wardens(&work, &url, &trusted_file).await;
     let client = HubClient::new(&url, Duration::from_secs(30)).expect("client");

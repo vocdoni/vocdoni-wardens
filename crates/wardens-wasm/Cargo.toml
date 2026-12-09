@@ -1,5 +1,5 @@
 [package]
-name = "wasm"
+name = "wardens-wasm"
 description = "wasm-bindgen entry points of the browser prover and the Node timing harness"
 version.workspace = true
 edition.workspace = true
@@ -11,8 +11,8 @@ name = "ballot_stark_wasm"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-circuit.workspace = true
-ballot.workspace = true
+wardens-circuit.workspace = true
+wardens-ballot.workspace = true
 wardens-protocol.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -21,5 +21,5 @@ js-sys.workspace = true
 p3-blake3 = { workspace = true, features = ["wasm32-simd"] }
 
 [dev-dependencies]
-ballot = { workspace = true, features = ["testing"] }
+wardens-ballot = { workspace = true, features = ["testing"] }
 rand.workspace = true

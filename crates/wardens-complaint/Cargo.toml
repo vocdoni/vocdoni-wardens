@@ -1,5 +1,5 @@
 [package]
-name = "complaint"
+name = "wardens-complaint"
 description = "Zero-knowledge proof of a warden's ML-KEM-768 decapsulation seed or implicit rejection (proven complaint)"
 version.workspace = true
 edition.workspace = true
@@ -7,8 +7,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-ballot.workspace = true
-circuit = { workspace = true, features = ["security"] }
+wardens-ballot.workspace = true
+wardens-circuit = { workspace = true, features = ["security"] }
 p3-air.workspace = true
 p3-batch-stark.workspace = true
 p3-field.workspace = true
@@ -28,7 +28,7 @@ wardens-protocol.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-circuit = { workspace = true, features = ["security", "test-utils"] }
+wardens-circuit = { workspace = true, features = ["security", "test-utils"] }
 # The independent implementation the tests cross-check against; `hazmat` for its deterministic
 # encapsulation. Not a library dependency.
 ml-kem = { version = "=0.3.4", features = ["zeroize", "hazmat"] }

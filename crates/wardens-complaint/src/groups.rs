@@ -1,4 +1,4 @@
-//! Constraint-group kill switches of the complaint tables, as `circuit::groups`: only unit tests
+//! Constraint-group kill switches of the complaint tables, as `wardens_circuit::groups`: only unit tests
 //! turn a group off, to show a negative test fails for that group's reason. Thread-local, so the
 //! tests that use them must run without the `parallel` feature.
 

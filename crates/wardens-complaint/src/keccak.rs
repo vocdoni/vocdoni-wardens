@@ -11,8 +11,8 @@ use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
 use p3_uni_stark::SubAirBuilder;
 
-use circuit::blind::RING_MAIN;
-use circuit::config::MIN_TABLE_HEIGHT;
+use wardens_circuit::blind::RING_MAIN;
+use wardens_circuit::config::MIN_TABLE_HEIGHT;
 
 use crate::Val;
 use crate::groups;
@@ -142,7 +142,7 @@ mod tests {
 
     use super::*;
     use crate::table::CplTable;
-    use circuit::config::Challenge;
+    use wardens_circuit::config::Challenge;
 
     #[test]
     fn shape_and_lookup_columns() {

@@ -5,14 +5,14 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use ballot::mode::BallotMode;
-use ballot::params::StarkElectionParams;
-use ballot::testing::fixture;
-use circuit::circuit::ElectionCircuit;
-use circuit::config::ProverConfig;
-use circuit::validator::StarkValidator;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::testing::fixture;
+use wardens_circuit::circuit::ElectionCircuit;
+use wardens_circuit::config::ProverConfig;
+use wardens_circuit::validator::StarkValidator;
 use wardens_protocol::package::parse_package;
 use wardens_protocol::validator::BallotValidator;
 

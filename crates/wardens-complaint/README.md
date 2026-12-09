@@ -12,8 +12,8 @@ One complaint per proof. A complaint, seed or malformed, proves in 0.889 s on on
 verifies in 19 to 24 ms at P16, with a 1.30 MB proof, 101.48 conjectured and 59.97 proven list-decoding bits
 ([Measurements](#measurements)).
 
-The stack is `crates/circuit`'s: Plonky3 0.8.0 batch STARK with LogUp over Goldilocks, hiding FRI with
-salted BLAKE3 Merkle trees, the P16 FRI profile, the blind ring and `circuit::security`, with the stock
+The stack is `crates/wardens-circuit`'s: Plonky3 0.8.0 batch STARK with LogUp over Goldilocks, hiding FRI with
+salted BLAKE3 Merkle trees, the P16 FRI profile, the blind ring and `wardens_circuit::security`, with the stock
 `p3-keccak-air` behind this crate's `KeccakTable` (`keccak.rs`). The prover randomness is hedged with a
 secret through `ProverConfig::hedged_with_batch_pow` and `RingValues::hedged`
 ([Zero knowledge](#zero-knowledge)).
@@ -53,12 +53,12 @@ The prover takes `d = seed[0..32]` (ml-kem's `(d, z)` split) and refuses a seed 
 re-encode `ek` byte for byte, so `s`, `e` are exactly ml-kem's.
 
 ```rust
-complaint::prove_complaint(&seed, &ek, &ct, i, &ctx) -> Result<(Claim, Vec<u8>), ComplaintError>
-complaint::verify_complaint(&ek, &ct, i, &ctx, &claim, &proof) -> Result<(), ComplaintError>
+wardens_complaint::prove_complaint(&seed, &ek, &ct, i, &ctx) -> Result<(Claim, Vec<u8>), ComplaintError>
+wardens_complaint::verify_complaint(&ek, &ct, i, &ctx, &claim, &proof) -> Result<(), ComplaintError>
 ```
 
 The prover's claim follows its own re-encryption check: a seed claim when `ct` re-encrypts, else a
-malformed one. `complaint::wardens` plugs these two into the wardens `ComplaintProver` and
+malformed one. `wardens_complaint::wardens` plugs these two into the wardens `ComplaintProver` and
 `ComplaintVerifier` traits, mapping `Claim` to `ComplaintClaim` both ways and refusing an index outside
 the committee (`1 ≤ i ≤ ν`); the wardens side passes `ek` from the verified key set, rebuilds `ct` and ctx
 from the logged package, and carries the claim in the complaint blob (`0x01 || seed || proof` or
@@ -246,7 +246,7 @@ proof must be zero knowledge on its own:
 ## Wire format
 
 `COMPLAINT_PROOF_VERSION (0xC4) || postcard(BatchProof)`, never a ballot version (`0xB4`); the ballot
-rules digest names it (`ballot::params::PROOF_SUITE[1]`). The 4 MiB cap applies before decoding; any
+rules digest names it (`wardens_ballot::params::PROOF_SUITE[1]`). The 4 MiB cap applies before decoding; any
 other version, trailing or missing bytes, and
 bytes that are not the decoded proof's own encoding (postcard accepts overlong varints;
 `wire_is_canonical`) are refused; `verify_complaint` catches
@@ -275,7 +275,7 @@ and 15 KB of the proof.
 
 ## Tests
 
-`cargo test --release -p complaint`. Release only: debug builds check the
+`cargo test --release -p wardens-complaint`. Release only: debug builds check the
 constraints in the prover, which panics first.
 
 - ml-kem differentials (ml-kem 0.3.4 is a dev-dependency only, so library users do not get its

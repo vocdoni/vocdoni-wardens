@@ -4,13 +4,13 @@
 
 use core::ops::Range;
 
-use ballot::mode::{BallotError, BallotMode, INT_BITS, VALUE_BITS, check_ballot};
-use ballot::packing::Packing;
-use ballot::params::{PolicyError, StarkElectionParams};
 use p3_air::{AirBuilder, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
+use wardens_ballot::mode::{BallotError, BallotMode, INT_BITS, VALUE_BITS, check_ballot};
+use wardens_ballot::packing::Packing;
+use wardens_ballot::params::{PolicyError, StarkElectionParams};
 
 use crate::blind::RING_MAIN;
 use crate::bus::{BALLOT_OUT_BUS, TAG_BALLOT};

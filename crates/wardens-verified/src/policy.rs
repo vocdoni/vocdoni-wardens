@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, ensure};
-use ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
-use circuit::validator::StarkValidator;
+use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
+use wardens_circuit::validator::StarkValidator;
 use wardens_protocol::ElectionId;
 use wardens_protocol::params::compute_election_id;
 
@@ -182,9 +182,9 @@ impl PolicyDir {
 
 #[cfg(test)]
 mod tests {
-    use ballot::mode::BallotMode;
-    use ballot::params::ballot_rules;
-    use ballot::testing::{Fixture, fixture};
+    use wardens_ballot::mode::BallotMode;
+    use wardens_ballot::params::ballot_rules;
+    use wardens_ballot::testing::{Fixture, fixture};
     use wardens_protocol::params::FLAG_VERIFIED;
 
     use super::*;

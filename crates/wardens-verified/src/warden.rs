@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use circuit::validator::StarkValidator;
 use clap::{Args, Parser, Subcommand};
-use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
+use wardens_circuit::validator::StarkValidator;
+use wardens_complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
 use wardens_node::{WardenConfig, WardenHandle};
 use wardens_protocol::params::{TrustedWardens, parse_warden_list};
 

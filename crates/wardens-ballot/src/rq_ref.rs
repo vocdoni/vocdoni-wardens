@@ -1,5 +1,5 @@
 //! Goldilocks evaluation of a polynomial of `Z[X]/(X^256 + 1)` at the 256 roots `ψ^(2k+1)` of
-//! `X^256 + 1`, the AIR constants of the complaint's ring identities (`complaint::cpoly`).
+//! `X^256 + 1`, the AIR constants of the complaint's ring identities (`wardens_complaint::cpoly`).
 use wardens_crypto::P;
 
 /// Coefficients of a polynomial of `Z[X]/(X^256 + 1)`.

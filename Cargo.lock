@@ -162,21 +162,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ballot"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "hex",
- "postcard",
- "rand 0.10.4",
- "serde",
- "thiserror",
- "wardens-crypto",
- "wardens-protocol",
- "zeroize",
-]
-
-[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -331,37 +316,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "circuit"
-version = "0.1.0"
-dependencies = [
- "ballot",
- "getrandom 0.4.3",
- "p3-air",
- "p3-batch-stark",
- "p3-blake3",
- "p3-challenger",
- "p3-commit",
- "p3-dft",
- "p3-field",
- "p3-fri",
- "p3-goldilocks",
- "p3-keccak",
- "p3-keccak-air",
- "p3-lookup",
- "p3-matrix",
- "p3-merkle-tree",
- "p3-security",
- "p3-symmetric",
- "p3-uni-stark",
- "postcard",
- "rand 0.10.4",
- "thiserror",
- "wardens-crypto",
- "wardens-protocol",
- "zeroize",
-]
-
-[[package]]
 name = "clap"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -421,33 +375,6 @@ name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
-
-[[package]]
-name = "complaint"
-version = "0.1.0"
-dependencies = [
- "ballot",
- "circuit",
- "ml-kem",
- "p3-air",
- "p3-batch-stark",
- "p3-field",
- "p3-keccak-air",
- "p3-lookup",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-uni-stark",
- "postcard",
- "rand 0.10.4",
- "rayon",
- "sha3 0.12.0",
- "shake",
- "subtle",
- "thiserror",
- "wardens-crypto",
- "wardens-protocol",
- "zeroize",
-]
 
 [[package]]
 name = "const-oid"
@@ -611,23 +538,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "e2e"
-version = "0.1.0"
-dependencies = [
- "ballot",
- "circuit",
- "complaint",
- "rand 0.10.4",
- "rusqlite",
- "tokio",
- "wardens-crypto",
- "wardens-hub",
- "wardens-node",
- "wardens-protocol",
- "wardens-sdk",
 ]
 
 [[package]]
@@ -1246,28 +1156,6 @@ dependencies = [
  "hybrid-array",
  "num-traits",
  "zeroize",
-]
-
-[[package]]
-name = "node"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ballot",
- "blake3",
- "circuit",
- "clap",
- "complaint",
- "hex",
- "rand 0.10.4",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "wardens-crypto",
- "wardens-hub",
- "wardens-node",
- "wardens-protocol",
- "wardens-sdk",
 ]
 
 [[package]]
@@ -2634,6 +2522,79 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardens-ballot"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "postcard",
+ "rand 0.10.4",
+ "serde",
+ "thiserror",
+ "wardens-crypto",
+ "wardens-protocol",
+ "zeroize",
+]
+
+[[package]]
+name = "wardens-circuit"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "p3-air",
+ "p3-batch-stark",
+ "p3-blake3",
+ "p3-challenger",
+ "p3-commit",
+ "p3-dft",
+ "p3-field",
+ "p3-fri",
+ "p3-goldilocks",
+ "p3-keccak",
+ "p3-keccak-air",
+ "p3-lookup",
+ "p3-matrix",
+ "p3-merkle-tree",
+ "p3-security",
+ "p3-symmetric",
+ "p3-uni-stark",
+ "postcard",
+ "rand 0.10.4",
+ "thiserror",
+ "wardens-ballot",
+ "wardens-crypto",
+ "wardens-protocol",
+ "zeroize",
+]
+
+[[package]]
+name = "wardens-complaint"
+version = "0.1.0"
+dependencies = [
+ "ml-kem",
+ "p3-air",
+ "p3-batch-stark",
+ "p3-field",
+ "p3-keccak-air",
+ "p3-lookup",
+ "p3-matrix",
+ "p3-maybe-rayon",
+ "p3-uni-stark",
+ "postcard",
+ "rand 0.10.4",
+ "rayon",
+ "sha3 0.12.0",
+ "shake",
+ "subtle",
+ "thiserror",
+ "wardens-ballot",
+ "wardens-circuit",
+ "wardens-crypto",
+ "wardens-protocol",
+ "zeroize",
+]
+
+[[package]]
 name = "wardens-crypto"
 version = "0.1.0"
 dependencies = [
@@ -2666,6 +2627,23 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "wardens-crypto",
+ "wardens-hub",
+ "wardens-node",
+ "wardens-protocol",
+ "wardens-sdk",
+]
+
+[[package]]
+name = "wardens-e2e-verified"
+version = "0.1.0"
+dependencies = [
+ "rand 0.10.4",
+ "rusqlite",
+ "tokio",
+ "wardens-ballot",
+ "wardens-circuit",
+ "wardens-complaint",
  "wardens-crypto",
  "wardens-hub",
  "wardens-node",
@@ -2767,6 +2745,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardens-verified"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "hex",
+ "rand 0.10.4",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wardens-ballot",
+ "wardens-circuit",
+ "wardens-complaint",
+ "wardens-crypto",
+ "wardens-hub",
+ "wardens-node",
+ "wardens-protocol",
+ "wardens-sdk",
+]
+
+[[package]]
+name = "wardens-wasm"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "p3-blake3",
+ "rand 0.10.4",
+ "wardens-ballot",
+ "wardens-circuit",
+ "wardens-protocol",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2779,19 +2792,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
-]
-
-[[package]]
-name = "wasm"
-version = "0.1.0"
-dependencies = [
- "ballot",
- "circuit",
- "js-sys",
- "p3-blake3",
- "rand 0.10.4",
- "wardens-protocol",
- "wasm-bindgen",
 ]
 
 [[package]]

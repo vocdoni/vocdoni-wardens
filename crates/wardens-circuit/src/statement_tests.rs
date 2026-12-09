@@ -7,16 +7,16 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ballot::mode::BallotMode;
-use ballot::params::StarkElectionParams;
-use ballot::public::LayoutError;
-use ballot::testing::{Fixture, fixture};
 use p3_batch_stark::BatchProof;
 use p3_field::{PrimeCharacteristicRing, PrimeField64, TwoAdicField};
 use p3_matrix::Matrix as _;
 use p3_matrix::dense::RowMajorMatrix;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::public::LayoutError;
+use wardens_ballot::testing::{Fixture, fixture};
 use wardens_crypto::lattice::{self as lat, BOUND, D, Matrix, R_LEN, RANK, ROWS};
 use wardens_crypto::{Fp, eval_poly};
 use wardens_protocol::package::{Package, PackageWitness, build_package_with_witness, check_share};
@@ -717,7 +717,10 @@ fn witness_values_are_private_columns() {
     for t in c.tables() {
         let pv = BaseAir::<Val>::num_public_values(t);
         match t {
-            Table::Prod(p) => assert_eq!(pv, ballot::public::num_public_values(c.nu(), p.lanes)),
+            Table::Prod(p) => assert_eq!(
+                pv,
+                wardens_ballot::public::num_public_values(c.nu(), p.lanes)
+            ),
             _ => assert_eq!(pv, 0),
         }
         if !matches!(t, Table::Prod(_)) {
@@ -1476,7 +1479,7 @@ fn kill_prod_carry_last_row_coefficient_differs_verifies() {
 /// word fails under the right one, since the transcript absorbs them before any challenge.
 #[test]
 fn proof_under_another_digest_word_is_rejected() {
-    use ballot::public::{PV_PARAMS_DIGEST, PV_PKG_DIGEST};
+    use wardens_ballot::public::{PV_PARAMS_DIGEST, PV_PKG_DIGEST};
     let c = case(3, 2);
     let (traces, pvs) = honest(&c);
     verify_only(&c, &prove_only(&c, &traces, &pvs), &pvs).unwrap();

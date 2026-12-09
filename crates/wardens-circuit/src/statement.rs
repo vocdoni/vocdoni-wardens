@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use ballot::params::{PolicyError, StarkElectionParams};
+use wardens_ballot::params::{PolicyError, StarkElectionParams};
 use wardens_crypto::lattice::{LatticeError, Matrix};
 
 use crate::stark::StarkError;
@@ -69,8 +69,8 @@ impl Statement {
 
 #[cfg(test)]
 mod tests {
-    use ballot::mode::BallotMode;
-    use ballot::testing::fixture;
+    use wardens_ballot::mode::BallotMode;
+    use wardens_ballot::testing::fixture;
 
     use super::*;
 

@@ -5,16 +5,16 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
-use ballot::keccak_ref::keccak_f1600;
-use circuit::blind::{BLIND_RING, unmasked_terminal};
-use circuit::config::{LOG_BLOWUP, NUM_QUERIES};
-use circuit::stark::StarkError;
 use p3_air::symbolic::AirLayout;
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_lookup::InteractionSymbolicBuilder;
 use p3_matrix::dense::RowMajorMatrix;
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
+use wardens_ballot::keccak_ref::keccak_f1600;
+use wardens_circuit::blind::{BLIND_RING, unmasked_terminal};
+use wardens_circuit::config::{LOG_BLOWUP, NUM_QUERIES};
+use wardens_circuit::stark::StarkError;
 use wardens_crypto::{KemDecapsKey, KemSeed};
 use zeroize::Zeroizing;
 
@@ -479,7 +479,7 @@ fn wire_is_canonical() {
     let at = proof.len() - 18;
     let long = overlong(proof, at);
     let last = |b: &[u8]| {
-        postcard::from_bytes::<p3_batch_stark::BatchProof<circuit::config::Config>>(&b[1..])
+        postcard::from_bytes::<p3_batch_stark::BatchProof<wardens_circuit::config::Config>>(&b[1..])
             .unwrap()
             .degree_bits
             .last()
@@ -498,7 +498,7 @@ fn wire_is_strict() {
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
     // The ballot versions and the reserved complaint bytes.
-    for version in [circuit::wire::PROOF_VERSION, 0x16, 0x63, 0x64] {
+    for version in [wardens_circuit::wire::PROOF_VERSION, 0x16, 0x63, 0x64] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(
@@ -605,7 +605,7 @@ fn complaint_keeps_100_bits() {
     let none = crate::security::bits_with(&st, &lookups, 0, NUM_QUERIES);
     eprintln!(
         "{} batch PoW {COMPLAINT_BATCH_POW_BITS}: {b}; without: {none}",
-        circuit::config::PROFILE
+        wardens_circuit::config::PROFILE
     );
     assert!(none.conjectured >= 100.0, "{none}");
     assert!(b.conjectured >= none.conjectured, "{b}");
@@ -624,7 +624,7 @@ fn security_report_meets_thresholds() {
         let b = bits(&st).unwrap();
         eprintln!(
             "{} complaint {what}: {b}; heights {:?}",
-            circuit::config::PROFILE,
+            wardens_circuit::config::PROFILE,
             st.heights
         );
         assert!(b.meets_thresholds(), "{what}: {b}");
@@ -649,7 +649,7 @@ fn constraint_degree_at_most_3() {
     let st = Statement::new(&proved().0).unwrap();
     // T_hash's highest are the CG-CLAIM and constant-limb selections, of degree 2.
     for (t, want) in st.tables[..2].iter().zip([3, 2]) {
-        let sym = InteractionSymbolicBuilder::<Val, circuit::config::Challenge>::from_air(
+        let sym = InteractionSymbolicBuilder::<Val, wardens_circuit::config::Challenge>::from_air(
             t,
             AirLayout::from_air::<Val>(t),
         );

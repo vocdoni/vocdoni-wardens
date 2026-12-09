@@ -1,11 +1,11 @@
 //! `StarkValidator` and the ballot prover.
 
-use ballot::mode::BallotMode;
-use ballot::params::StarkElectionParams;
-use ballot::testing::fixture;
-use circuit::validator::StarkValidator;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::testing::fixture;
+use wardens_circuit::validator::StarkValidator;
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
@@ -32,8 +32,8 @@ fn mode(num_fields: u8, weighted: bool, cost_from_weight: bool) -> BallotMode {
 /// `t0`.
 #[test]
 fn public_values_digest_the_bytes_of_unusual_packages() {
-    use ballot::public::{PV_PKG_DIGEST, PV_T0, public_values, words_le};
     use rand::Rng;
+    use wardens_ballot::public::{PV_PKG_DIGEST, PV_T0, public_values, words_le};
     use wardens_crypto::P;
     use wardens_protocol::package::{HEADER_LEN, PackageLayout, parse_package, pkg_digest};
 
@@ -107,16 +107,16 @@ mod ballot_proof {
     use std::sync::{Arc, OnceLock};
     use std::time::Instant;
 
-    use ballot::public::{PV_PKG_DIGEST, PV_T0, public_values, words_le};
-    use ballot::testing::Fixture;
-    use circuit::circuit::{ElectionCircuit, ProveError, VerifyError};
-    use circuit::config::ProverConfig;
-    use circuit::stark::StarkError;
-    use circuit::statement::CircuitError;
-    use circuit::voter::build_ballot;
-    use circuit::wire::{MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
-    use circuit::witness::WitnessError;
     use rand::{Rng, RngExt};
+    use wardens_ballot::public::{PV_PKG_DIGEST, PV_T0, public_values, words_le};
+    use wardens_ballot::testing::Fixture;
+    use wardens_circuit::circuit::{ElectionCircuit, ProveError, VerifyError};
+    use wardens_circuit::config::ProverConfig;
+    use wardens_circuit::stark::StarkError;
+    use wardens_circuit::statement::CircuitError;
+    use wardens_circuit::voter::build_ballot;
+    use wardens_circuit::wire::{MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
+    use wardens_circuit::witness::WitnessError;
     use wardens_crypto::Fp;
     use wardens_protocol::package::{
         HEADER_LEN, Package, PackageLayout, PackageWitness, parse_package, pkg_digest,
@@ -555,7 +555,7 @@ mod ballot_proof {
 mod shapes {
     use std::time::Instant;
 
-    use circuit::config::ProverConfig;
+    use wardens_circuit::config::ProverConfig;
 
     use super::*;
 

@@ -1,9 +1,9 @@
 //! Soundness bits of a complaint under the complaint profile (the P16 FRI profile with
-//! `COMPLAINT_BATCH_POW_BITS`), from the ballot circuit's shared `circuit::security`, with the
+//! `COMPLAINT_BATCH_POW_BITS`), from the ballot circuit's shared `wardens_circuit::security`, with the
 //! constraint degree and quotient chunks measured on the lookups the setup packed.
 
-use circuit::config::{NUM_QUERIES, fri_parameters_with};
 use p3_lookup::Lookups;
+use wardens_circuit::config::{NUM_QUERIES, fri_parameters_with};
 
 use crate::Val;
 use crate::proof::{COMPLAINT_BATCH_POW_BITS, ComplaintError, Statement};
@@ -73,9 +73,9 @@ pub fn bits_with(
 ) -> Bits {
     let mut fri = fri_parameters_with((), batch_pow_bits);
     fri.num_queries = num_queries;
-    let i = circuit::security::measured_instance(&st.tables, &st.heights, lookups);
+    let i = wardens_circuit::security::measured_instance(&st.tables, &st.heights, lookups);
     let (conjectured, proven, conjectured_binding, proven_binding, logup) =
-        circuit::security::bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
+        wardens_circuit::security::bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
     Bits {
         conjectured,
         proven,

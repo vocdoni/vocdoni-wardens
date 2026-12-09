@@ -2,11 +2,11 @@
 //! package and satisfies the policy before building any trace, so a failing trace is never
 //! proved; errors carry no witness data.
 
-use ballot::mode::{BallotError, check_ballot};
-use ballot::packing::PackError;
-use ballot::params::StarkElectionParams;
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
+use wardens_ballot::mode::{BallotError, check_ballot};
+use wardens_ballot::packing::PackError;
+use wardens_ballot::params::StarkElectionParams;
 use wardens_crypto::lattice::{D, Matrix, R_LEN, commit};
 use wardens_crypto::{Fp, eval_poly};
 use wardens_protocol::package::{Package, PackageWitness};

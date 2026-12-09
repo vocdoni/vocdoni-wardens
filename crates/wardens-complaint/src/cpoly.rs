@@ -3,15 +3,15 @@
 //! computes. Four ring identities (the key `t = A·s + e`, the
 //! decryption `v' − sᵀ·u'`, and the re-encryption `u = Aᵀ·r + e1`, `v = tᵀ·r + e2 + μ`) hold over
 //! `Z[X]/(X^256 + 1)` with range-checked quotients, checked by 2048 accumulators that evaluate
-//! them at the 256 roots of `X^256 + 1` (`ballot::rq_ref`).
+//! them at the 256 roots of `X^256 + 1` (`wardens_ballot::rq_ref`).
 
 use std::sync::Arc;
 
-use ballot::rq_ref::{eval_at_roots, roots};
 use p3_air::{AirBuilder, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
+use wardens_ballot::rq_ref::{eval_at_roots, roots};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::Val;

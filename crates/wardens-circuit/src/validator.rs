@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, RwLock};
 
-use ballot::packing::Packing;
-use ballot::params::StarkElectionParams;
+use wardens_ballot::packing::Packing;
+use wardens_ballot::params::StarkElectionParams;
 use wardens_protocol::ElectionId;
 use wardens_protocol::package::Package;
 use wardens_protocol::params::ElectionParams;

@@ -3,12 +3,12 @@
 #![forbid(unsafe_code)]
 use anyhow::Context;
 use clap::Parser;
-use node::warden::{Cli, Cmd, describe_policy, start};
 use wardens_node::identity;
+use wardens_verified::warden::{Cli, Cmd, describe_policy, start};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    node::init_tracing();
+    wardens_verified::init_tracing();
     match Cli::parse().cmd {
         Cmd::Keygen { data_dir } => {
             let sk = identity::load_or_create(&data_dir).context("identity key")?;
@@ -16,7 +16,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Run(args) => {
             let warden = start(&args).await?;
-            node::stop_signal().await;
+            wardens_verified::stop_signal().await;
             tracing::info!("shutting down");
             warden.shutdown().await;
         }

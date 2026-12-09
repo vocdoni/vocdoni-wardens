@@ -214,15 +214,15 @@ pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
 mod tests {
     use std::sync::Arc;
 
-    use ballot::mode::BallotMode;
-    use ballot::params::{PolicyError, StarkElectionParams};
-    use ballot::testing::fixture;
     use p3_batch_stark::BatchProof;
     use p3_challenger::{CanObserve, GrindingChallenger};
     use p3_field::{PrimeCharacteristicRing, PrimeField64};
     use p3_security::fri::FriRegime;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use wardens_ballot::mode::BallotMode;
+    use wardens_ballot::params::{PolicyError, StarkElectionParams};
+    use wardens_ballot::testing::fixture;
     use wardens_crypto::lattice::Matrix;
 
     use super::*;

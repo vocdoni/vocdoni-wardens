@@ -8,10 +8,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ballot::params::StarkElectionParams;
-use ballot::witness::decode_witness;
-use circuit::circuit::ElectionCircuit;
-use circuit::config::ProverConfig;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_ballot::witness::decode_witness;
+use wardens_circuit::circuit::ElectionCircuit;
+use wardens_circuit::config::ProverConfig;
 use wardens_protocol::package::parse_package;
 
 /// Milliseconds per phase of one proof, and the shape it was proved at.

@@ -11,7 +11,7 @@ use crate::config::Config;
 pub const PROOF_VERSION: u8 = 0xB4;
 pub const MAX_PROOF_BYTES: usize = 8 << 20;
 // The ballot rules digest names this version.
-const _: () = assert!(PROOF_VERSION == ballot::params::PROOF_SUITE[0]);
+const _: () = assert!(PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[0]);
 
 #[derive(Debug, thiserror::Error)]
 pub enum WireError {

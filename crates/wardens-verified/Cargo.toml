@@ -1,5 +1,5 @@
 [package]
-name = "node"
+name = "wardens-verified"
 description = "Production hub and warden binaries for verified elections: the stock wardens daemons with the ballot STARK validator and complaint proofs injected"
 version.workspace = true
 edition.workspace = true
@@ -9,12 +9,12 @@ publish.workspace = true
 [features]
 # Multithreaded complaint proving; recommended for deployments (README "Running a verified
 # deployment"). Not default, so workspace tests stay single-threaded.
-parallel = ["complaint/parallel"]
+parallel = ["wardens-complaint/parallel"]
 
 [dependencies]
-ballot.workspace = true
-circuit.workspace = true
-complaint.workspace = true
+wardens-ballot.workspace = true
+wardens-circuit.workspace = true
+wardens-complaint.workspace = true
 wardens-hub.workspace = true
 wardens-node.workspace = true
 wardens-protocol.workspace = true
@@ -28,6 +28,6 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 wardens-crypto.workspace = true
-ballot = { workspace = true, features = ["testing"] }
+wardens-ballot = { workspace = true, features = ["testing"] }
 wardens-sdk.workspace = true
 rand.workspace = true

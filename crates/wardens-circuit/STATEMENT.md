@@ -16,13 +16,13 @@
 - `i` is a warden index `1..ν`; rows and polynomials are numbered from 0, so warden `i`'s rows start
   at `(i−1)·18` in T_ntt and `(i−1)·16` in T_prod.
 - The statement has four tables (§Statement). `pv[k]` is public value `k` of the T_prod instance,
-  laid out as in §Public values (`ballot::public`); no other instance has any.
+  laid out as in §Public values (`wardens_ballot::public`); no other instance has any.
 - A transition constraint holds on every row but the last; no constraint reads a preprocessed next
   row.
 - On a bus, a send has count `+c` and a receive `−c`. A query count is a preprocessed 0/1 selector or
   the constant 1; T_range's provided count is a witness multiplicity (§Multiplicity bound). A bus
   balances when the sent and received tuples are equal as multisets.
-- Each row of an `ID` table is one constraint group with a kill switch (`circuit::groups`), which only
+- Each row of an `ID` table is one constraint group with a kill switch (`wardens_circuit::groups`), which only
   unit tests can turn off.
 
 ## §Statement
@@ -68,7 +68,7 @@ the census entry that gives the weight.
 
 ## §Public values
 
-`ballot::public::public_values` builds them from the parsed package (`wardens_protocol::package`
+`wardens_ballot::public::public_values` builds them from the parsed package (`wardens_protocol::package`
 v5), the voter's census weight and the verifier's policy, never from a proof; it refuses a package
 of another election or with the wrong ciphertext or commitment count or shape, and a weight
 outside `[1, max_weight]`. A word is the LE u32 of 4 bytes; total `17 + 1280ν + νL`.
@@ -85,7 +85,7 @@ outside `[1, max_weight]`. A word is the LE u32 of 4 bytes; total `17 + 1280ν +
 canonical: `parse_package` refuses a field element `≥ p`.
 
 The package digest is the wardens `pkg_digest` (BLAKE3 under the `pkg-digest` tag), the digest the
-hub computes, over the bytes `parse_package` read (it is strict, so `ballot::public` re-encodes
+hub computes, over the bytes `parse_package` read (it is strict, so `wardens_ballot::public` re-encodes
 them byte for byte; `package_digest_is_over_the_builder_bytes`). It covers what no other public
 value does: the header (election id, voter id, nonce) and the ML-KEM ciphertexts. So the proof
 binds the whole package without the voter's signature: a relay that changes or swaps a
@@ -143,7 +143,7 @@ Integer safety. The policy (`StarkElectionParams::validate`) guarantees `max < 2
 
 ## §R-PACK
 
-Packing `(B, k, L)` is derived from the policy (`ballot::packing::Packing::derive`): field `j` goes
+Packing `(B, k, L)` is derived from the policy (`wardens_ballot::packing::Packing::derive`): field `j` goes
 to lane `j / k`, slot `j % k`. `t_j = weight·v_j < 2^52` when `weighted`, else `t_j = v_j`. Each
 `t_j ≤ S_max < 2^B` and `k·B ≤ 63`, so a lane is the integer `Σ t_j·2^(B·slot) < 2^63 < p`.
 
@@ -154,7 +154,7 @@ to lane `j / k`, slot `j % k`. `t_j = weight·v_j < 2^52` when `weighted`, else 
 | `BUS-BALLOT` | send `(TAG_BALLOT, weight, lane_0..lane_{L−1})` on `ballot_out` with count `active` |
 
 The receiver (T_prod, `PROD-BALLOT`) takes `lane_l` as the Shamir constant `a[l][0]` and `weight`
-for §R-W. `L ≤ 6` (`ballot::packing::MAX_LANES`, `PolicyError::Lanes`).
+for §R-W. `L ≤ 6` (`wardens_ballot::packing::MAX_LANES`, `PolicyError::Lanes`).
 
 ## §R-NTT
 
@@ -276,7 +276,7 @@ The statement does not prove `r_i = ExpandR(seed_i)` nor that `seed_i` derives f
 each warden checks it natively (`check_share`: decapsulate, `lattice_seed`, `expand_r`,
 `A·r = t0`). A passing warden check and a valid proof give two short openings of `t0_i`; unless
 they are equal they solve MSIS, so the warden's opening is the proven one. A failing check is a
-proven complaint (the complaint crate).
+proven complaint (the wardens-complaint crate).
 
 ## §Padding rows
 
@@ -339,7 +339,7 @@ privacy guard, not a soundness one.
 
 ## §BUS
 
-Buses (`circuit::bus`); widths are uniform per bus and checked at setup. Every query count is a
+Buses (`wardens_circuit::bus`); widths are uniform per bus and checked at setup. Every query count is a
 preprocessed selector or a constant; T_range's provided count is the multiplicity column. This
 section has no group ID.
 

@@ -4,13 +4,13 @@
 //! `SHAKE256(76 02 06 i || K' || ctx)`. Each row receives its permutation from T_keccak under a
 //! tag the verifier fixes; private limbs travel on the `cpl` bus to and from T_cpoly.
 
-use ballot::keccak_ref::keccak_f1600;
-use circuit::config::MIN_TABLE_HEIGHT;
 use p3_air::WindowAccess;
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
 use subtle::{Choice, ConditionallySelectable};
+use wardens_ballot::keccak_ref::keccak_f1600;
+use wardens_circuit::config::MIN_TABLE_HEIGHT;
 use zeroize::Zeroizing;
 
 use crate::Val;

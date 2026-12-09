@@ -13,6 +13,6 @@ if [ "$have" != "$want" ]; then
   exit 1
 fi
 
-cargo build --release -p wasm --lib --target wasm32-unknown-unknown --locked
+cargo build --release -p wardens-wasm --lib --target wasm32-unknown-unknown --locked
 wasm-bindgen --target nodejs --out-dir target/wasm-pkg target/wasm32-unknown-unknown/release/ballot_stark_wasm.wasm
-node crates/wasm/kat.mjs "$root/target/wasm-pkg/ballot_stark_wasm.js"
+node crates/wardens-wasm/kat.mjs "$root/target/wasm-pkg/ballot_stark_wasm.js"

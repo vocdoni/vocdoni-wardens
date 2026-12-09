@@ -95,9 +95,9 @@ where
 ///
 /// Only an OS-seeded config is accepted:
 /// ```
-/// use circuit::config::{Config, ProverConfig, Val};
-/// use circuit::stark::{self, StarkError};
-/// use circuit::tables::Table;
+/// use wardens_circuit::config::{Config, ProverConfig, Val};
+/// use wardens_circuit::stark::{self, StarkError};
+/// use wardens_circuit::tables::Table;
 /// use p3_batch_stark::{BatchProof, ProverData};
 /// use p3_matrix::dense::RowMajorMatrix;
 ///
@@ -112,9 +112,9 @@ where
 /// ```
 /// The public config, whose salts anyone can recompute, does not type-check:
 /// ```compile_fail,E0308
-/// use circuit::config::{Config, PublicConfig, Val};
-/// use circuit::stark::{self, StarkError};
-/// use circuit::tables::Table;
+/// use wardens_circuit::config::{Config, PublicConfig, Val};
+/// use wardens_circuit::stark::{self, StarkError};
+/// use wardens_circuit::tables::Table;
 /// use p3_batch_stark::{BatchProof, ProverData};
 /// use p3_matrix::dense::RowMajorMatrix;
 ///

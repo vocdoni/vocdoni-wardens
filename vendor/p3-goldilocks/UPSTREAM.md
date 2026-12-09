@@ -5,7 +5,7 @@ the Poseidon removals below, so that `p3-poseidon1`/`p3-poseidon2` stay out of `
 
 - Upstream `.crate` sha256: `325a854e1232dd1ce270245d9c978b71897c286f072d2fa31740956a800e70c5`
 - Exact source difference: `upstream-src.diff` (`diff -ru upstream/src vendored/src`, paths normalised).
-- Checked by `scripts/check-vendor.sh`, run from `crates/circuit/tests/vendor.rs`.
+- Checked by `scripts/check-vendor.sh`, run from `crates/wardens-circuit/tests/vendor.rs`.
 
 ## Removed files
 `src/poseidon1.rs`, `src/poseidon2.rs`, `src/bin/`,

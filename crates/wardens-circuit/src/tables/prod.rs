@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use ballot::public::{PV_T0, num_public_values, pv_t1, pv_weight};
 use p3_air::{AirBuilder, WindowAccess};
 use p3_field::PrimeCharacteristicRing;
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
+use wardens_ballot::public::{PV_T0, num_public_values, pv_t1, pv_weight};
 use wardens_crypto::Fp;
 use wardens_crypto::lattice::{D, Matrix, RANK, ROWS};
 use zeroize::Zeroizing;

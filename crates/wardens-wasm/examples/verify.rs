@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use ballot::params::StarkElectionParams;
-use circuit::circuit::ElectionCircuit;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_circuit::circuit::ElectionCircuit;
 use wardens_protocol::package::parse_package;
 
 fn main() -> ExitCode {

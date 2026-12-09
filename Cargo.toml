@@ -28,9 +28,9 @@ wardens-node = { path = "crates/wardens-node" }
 wardens-hub = { path = "crates/wardens-hub" }
 wardens-sdk = { path = "crates/wardens-sdk" }
 csp = { path = "crates/csp" }
-ballot = { path = "crates/wardens-ballot" }
-circuit = { path = "crates/wardens-circuit" }
-complaint = { path = "crates/wardens-complaint" }
+wardens-ballot = { path = "crates/wardens-ballot" }
+wardens-circuit = { path = "crates/wardens-circuit" }
+wardens-complaint = { path = "crates/wardens-complaint" }
 ml-kem = { version = "0.3.4", features = ["zeroize"] }
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }

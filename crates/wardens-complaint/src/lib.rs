@@ -13,8 +13,8 @@ pub mod security;
 pub mod table;
 pub mod wardens;
 
-pub use circuit::config::Val;
 pub use proof::{Claim, ComplaintError, prove_complaint, verify_complaint};
+pub use wardens_circuit::config::Val;
 
 #[cfg(test)]
 mod tests;

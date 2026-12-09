@@ -4,11 +4,11 @@
 
 use std::path::PathBuf;
 
-use ballot::mode::BallotMode;
-use ballot::testing::fixture;
-use ballot::witness::encode_witness;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::testing::fixture;
+use wardens_ballot::witness::encode_witness;
 
 const VOTES: [u64; 8] = [3, 1, 0, 2, 3, 3, 0, 1];
 const WEIGHT: u64 = 7;
