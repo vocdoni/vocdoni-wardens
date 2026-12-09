@@ -89,11 +89,11 @@ fn case(verified: bool) -> Case {
 }
 
 fn refusal(c: &Case, env: &BallotEnvelope) -> AdmissionError {
-    let one = check_envelope(&c.params, &c.census, c.validator, env).unwrap_err();
+    let one = check_envelope(&c.params, Some(&c.census), c.validator, env).unwrap_err();
     // A warden's batch check refuses the same envelope for the same reason.
     let mut batch = c.envs.clone();
     batch[1] = env.clone();
-    match check_batch(&c.params, &c.census, Some(c.validator), &batch) {
+    match check_batch(&c.params, Some(&c.census), Some(c.validator), &batch) {
         Err(BatchCheckError::Refused { position: 1, error }) => assert_eq!(error, one),
         Err(BatchCheckError::Proof { position: 1, .. }) => {
             assert_eq!(one, AdmissionError::InvalidProof)
@@ -106,9 +106,9 @@ fn refusal(c: &Case, env: &BallotEnvelope) -> AdmissionError {
 fn each_refusal_alone(verified: bool) {
     let mut c = case(verified);
     for env in &c.envs {
-        check_envelope(&c.params, &c.census, c.validator, env).unwrap();
+        check_envelope(&c.params, Some(&c.census), c.validator, env).unwrap();
     }
-    check_batch(&c.params, &c.census, Some(c.validator), &c.envs).unwrap();
+    check_batch(&c.params, Some(&c.census), Some(c.validator), &c.envs).unwrap();
     let honest = c.envs[1].clone();
 
     // A voter outside the census, with its own valid signature.
@@ -160,11 +160,11 @@ fn the_validator_gets_the_census_weight() {
     let mut light = c.envs[1].clone();
     light.validity_proof = Some(1u64.to_le_bytes().to_vec());
     assert_eq!(refusal(&c, &light), AdmissionError::InvalidProof);
-    let eligible = check_envelope(&c.params, &c.census, &WeightProof, &c.envs[1]).unwrap();
+    let eligible = check_envelope(&c.params, Some(&c.census), &WeightProof, &c.envs[1]).unwrap();
     assert_eq!(eligible.weight, 3);
     // A warden without a validator refuses a verified batch, never skips the proofs.
     assert_eq!(
-        check_batch(&c.params, &c.census, None, &c.envs),
+        check_batch(&c.params, Some(&c.census), None, &c.envs),
         Err(BatchCheckError::NoValidator)
     );
 }
@@ -173,11 +173,11 @@ fn the_validator_gets_the_census_weight() {
 fn a_warden_checks_no_proof_in_an_unverified_batch() {
     let c = case(false);
     // `WeightProof` would refuse a missing proof: an unverified batch is checked without it.
-    check_batch(&c.params, &c.census, Some(&WeightProof), &c.envs).unwrap();
-    check_batch(&c.params, &c.census, None, &c.envs).unwrap();
+    check_batch(&c.params, Some(&c.census), Some(&WeightProof), &c.envs).unwrap();
+    check_batch(&c.params, Some(&c.census), None, &c.envs).unwrap();
     // A hub whose injected validator wants proofs there may forward one; it is not checked.
     let mut batch = c.envs.clone();
     batch[2].validity_proof = Some(vec![0xEE]);
-    check_batch(&c.params, &c.census, Some(&NoProofValidator), &batch).unwrap();
+    check_batch(&c.params, Some(&c.census), Some(&NoProofValidator), &batch).unwrap();
     assert_eq!(c.census.weight(&voter_id(&c.envs[0].voter_pk)), Some(1));
 }

@@ -459,9 +459,14 @@ impl Harness {
     }
 
     pub fn ballot(&mut self, voter: usize, votes: &[u64]) -> Vec<u8> {
+        self.weighted_ballot(voter, votes, 1)
+    }
+
+    /// A package binding `weight`, the voter's census or credential weight.
+    pub fn weighted_ballot(&mut self, voter: usize, votes: &[u64], weight: u64) -> Vec<u8> {
         let vid = self.e.voter_id(voter);
         let (vks, matrix) = (self.vks.as_ref().unwrap(), &self.e.matrix);
-        build_package(vks, matrix, &vid, 1, votes, &mut self.rng).unwrap()
+        build_package(vks, matrix, &vid, weight, votes, &mut self.rng).unwrap()
     }
 
     /// A ballot whose ciphertext toward warden `index` is corrupted.

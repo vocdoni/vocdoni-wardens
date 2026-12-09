@@ -43,19 +43,33 @@ where
 pub type Vote = (u32, Vec<u64>);
 
 /// Builds and signs the ballots with the SDK `Voter` (OS CSPRNG), in parallel on the blocking
-/// pool, preserving order.
+/// pool, preserving order; every voter weighs 1.
 pub async fn build_ballots(keys: &VerifiedKeySet, votes: &[Vote]) -> Vec<BallotEnvelope> {
+    build_weighted_ballots(keys, votes, &[]).await
+}
+
+/// [`build_ballots`] whose packages bind each voter's census weight from `weights` (1 for a
+/// voter not listed).
+pub async fn build_weighted_ballots(
+    keys: &VerifiedKeySet,
+    votes: &[Vote],
+    weights: &[(u32, u64)],
+) -> Vec<BallotEnvelope> {
     const CHUNK: usize = 25;
+    let weights: std::collections::HashMap<u32, u64> = weights.iter().copied().collect();
     let mut tasks = Vec::new();
     for chunk in votes.chunks(CHUNK) {
         let keys = keys.clone();
-        let chunk = chunk.to_vec();
+        let chunk: Vec<_> = chunk
+            .iter()
+            .map(|(n, v)| (*n, v.clone(), weights.get(n).copied().unwrap_or(1)))
+            .collect();
         tasks.push(tokio::task::spawn_blocking(move || {
             chunk
                 .iter()
-                .map(|(n, v)| {
+                .map(|(n, v, w)| {
                     Voter::new(voter_sk(*n))
-                        .build_ballot(&keys, v)
+                        .build_weighted_ballot(&keys, v, *w)
                         .expect("build ballot")
                 })
                 .collect::<Vec<_>>()

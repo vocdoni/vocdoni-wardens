@@ -306,7 +306,12 @@ async fn submit_batch(
         if skip {
             return Ok(crate::admission::AdmittedBatch::unchecked(req.envelopes));
         }
-        crate::admission::admit_owned(&ctx.params, &ctx.census, validator.as_ref(), req.envelopes)
+        crate::admission::admit_owned(
+            &ctx.params,
+            ctx.census.as_deref(),
+            validator.as_ref(),
+            req.envelopes,
+        )
     })
     .await?
     .map_err(|errors| ApiErr(batch_rejected(errors)))?;

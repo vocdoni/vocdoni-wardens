@@ -209,14 +209,20 @@ impl<A: HubApi> Node<A> {
                 )),
             };
         }
-        // D6.5.5.3: check every envelope as the hub's admission does (census, voter signature
-        // and, in a verified election, the ballot proof), so the hub is not trusted for any of
-        // it; then recompute every pkgDigest and D_b from the bytes.
+        // D6.5.5.3: check every envelope as the hub's admission does (census or credential,
+        // voter signature and, in a verified election, the ballot proof), so the hub is not
+        // trusted for any of it; then recompute every pkgDigest and D_b from the bytes.
         let core = self.core.clone();
         let params = row.params.clone();
         let rows = blocking(move || {
-            let census = core.batch_census(&eid, &envelopes)?;
-            check_batch(&params, &census, core.validator.as_deref(), &envelopes).map_err(|e| {
+            let census = core.batch_census(&params, &envelopes)?;
+            check_batch(
+                &params,
+                census.as_ref(),
+                core.validator.as_deref(),
+                &envelopes,
+            )
+            .map_err(|e| {
                 core.metrics.batch_refused();
                 refused(ErrorCode::BatchRejected, &e.to_string())
             })?;

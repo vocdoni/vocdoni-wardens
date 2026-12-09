@@ -162,12 +162,16 @@ fn forgeries(
         build_ballot(&e.circuit, &e.keys, &late, &votes, 1, rng).expect("outsider ballot");
     let mut unsigned = honest[3].clone();
     unsigned.voter_sig[17] ^= 1;
-    use AdmissionError::{BadVoterSignature, InvalidProof, NotInCensus};
+    use AdmissionError::{BadVoterSignature, InvalidProof, NotInCensus, WeightMismatch};
     vec![
         ("another voter's proof", other, InvalidProof),
         ("no proof", bare, InvalidProof),
         ("one proof bit flipped", flipped, InvalidProof),
-        ("proof for another weight", heavy, InvalidProof),
+        (
+            "package and proof for another weight",
+            heavy,
+            WeightMismatch,
+        ),
         ("not in census", outsider, NotInCensus),
         ("bad voter signature", unsigned, BadVoterSignature),
     ]
@@ -467,9 +471,10 @@ async fn verified_cost_from_weight_is_the_census_weight() {
     assert!(matches!(refused, Err(ProveError::Weight)), "{refused:?}");
     let forged =
         build_ballot(&e.circuit, &e.keys, &v.sk, &over, 3, &mut rng).expect("proof at weight 3");
+    // Its package binds weight 3; the census says 1.
     assert_eq!(
         c.reject(&e, vec![forged]).await,
-        vec![(0, AdmissionError::InvalidProof)]
+        vec![(0, AdmissionError::WeightMismatch)]
     );
     c.submit(&e, envelopes).await;
     let tally = close_and_tally(&c, &e, &ballots).await;

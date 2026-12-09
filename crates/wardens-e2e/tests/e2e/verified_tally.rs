@@ -366,7 +366,7 @@ async fn verified_sixteen_wardens_theta_nine_weighted_with_revotes() {
     };
     let mut votes: Vec<Vote> = (0..10).map(|n| (n, vote(n, 0))).collect();
     votes.extend([1, 4, 8].map(|n| (n, vote(n, 1))));
-    let ballots = build_ballots(&e.keys, &votes).await;
+    let ballots = build_weighted_ballots(&e.keys, &votes, &census).await;
     let proven: Vec<_> = votes
         .iter()
         .zip(ballots)

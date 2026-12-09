@@ -380,8 +380,11 @@ fn check_logged(
     {
         return Err(VerifyError::MissingBallotProofs);
     }
-    // `verify_inner` checked the census against `census_root`.
-    let census = Census::new(data.census.iter().copied());
+    // `verify_inner` checked the census against the params; a CSP election has none.
+    let census = params
+        .csp_key()
+        .is_none()
+        .then(|| Census::new(data.census.iter().copied()));
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     let mut log = Vec::new();
     let mut by_digest: HashMap<Digest, (u32, u32)> = HashMap::new();
@@ -398,7 +401,7 @@ fn check_logged(
         }
         // The hub's and the wardens' admission check, on every logged package.
         let checked = wardens_protocol::parallel::map(envelopes, threads, |env| {
-            let e = check_eligibility(params, &census, env).map_err(Fail::Ineligible)?;
+            let e = check_eligibility(params, census.as_ref(), env).map_err(Fail::Ineligible)?;
             if let Some(v) = validator {
                 check_proof(params, v, &e, env.validity_proof.as_deref()).map_err(Fail::Proof)?;
             }

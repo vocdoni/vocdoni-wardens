@@ -13,7 +13,7 @@ pub enum ValidityError {
 }
 
 pub trait BallotValidator: Send + Sync {
-    /// `weight` is the voter's census weight; a proof made for another weight must fail. A
+    /// `weight` is the voter's eligibility weight; a proof made for another weight must fail. A
     /// validator refuses `params` whose `ballot_rules` are not the rules it checks.
     fn check(
         &self,
@@ -27,6 +27,12 @@ pub trait BallotValidator: Send + Sync {
     /// warden to key, an election it does not serve, before any ballot or key exists.
     fn serves(&self, _params: &ElectionParams) -> Result<(), ValidityError> {
         Ok(())
+    }
+
+    /// The largest weight a ballot of `params` may carry, if this validator bounds it: a census
+    /// with a heavier voter is refused at creation and at the key ceremony.
+    fn max_weight(&self, _params: &ElectionParams) -> Option<u64> {
+        None
     }
 }
 

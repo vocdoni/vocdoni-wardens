@@ -321,3 +321,60 @@ fn envelope_encodes_its_version_first() {
         env
     );
 }
+
+/// Postcard encodes the variant index: every `AdmissionError` and `ErrorCode` keeps its index,
+/// and new variants are appended.
+#[test]
+fn error_variant_indices_are_pinned() {
+    use AdmissionError as A;
+    let admission = [
+        A::Malformed,
+        A::WrongElection,
+        A::VoterIdMismatch,
+        A::NotInCensus,
+        A::BadVoterSignature,
+        A::InvalidProof,
+        A::DuplicatePackage,
+        A::ReusedNonce,
+        A::Quarantined,
+        A::QuarantineFull,
+        A::TooManyRejected,
+        A::NoCredential,
+        A::BadCredential,
+        A::VoterCapReached,
+        A::WeightMismatch,
+    ];
+    for (i, e) in admission.iter().enumerate() {
+        assert_eq!(encode(e).unwrap(), [i as u8], "{e:?}");
+        assert_eq!(decode::<AdmissionError>(&[i as u8]).unwrap(), *e);
+    }
+    assert!(decode::<AdmissionError>(&[admission.len() as u8]).is_err());
+    use ErrorCode as C;
+    let codes = [
+        C::BadRequest,
+        C::BodyTooLarge,
+        C::BatchTooLarge,
+        C::EmptyBatch,
+        C::NotFound,
+        C::InvalidParams,
+        C::BadSignature,
+        C::ElectionExists,
+        C::CensusMismatch,
+        C::CommitteeNotConnected,
+        C::InvalidState,
+        C::NotOpen,
+        C::BatchRejected,
+        C::Busy,
+        C::InsufficientCustody,
+        C::Conflict,
+        C::ConflictingTallyInput,
+        C::Unauthorized,
+        C::Internal,
+        C::Unavailable,
+        C::ProtocolVersion,
+    ];
+    for (i, c) in codes.iter().enumerate() {
+        assert_eq!(encode(c).unwrap(), [i as u8], "{c:?}");
+    }
+    assert!(decode::<ErrorCode>(&[codes.len() as u8]).is_err());
+}

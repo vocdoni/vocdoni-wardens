@@ -467,7 +467,7 @@ fn verified_batch_check_fails_closed() {
         })
         .collect();
     let v: &dyn wardens_protocol::validator::BallotValidator = &FirstT1Byte;
-    let check = |e: &[BallotEnvelope], v| check_batch(&params, &census, v, e);
+    let check = |e: &[BallotEnvelope], v| check_batch(&params, Some(&census), v, e);
     check(&envs, Some(v)).unwrap();
     // No validator, a missing proof, a wrong proof, an altered t1, a repeated package.
     assert!(check(&envs, None).is_err());

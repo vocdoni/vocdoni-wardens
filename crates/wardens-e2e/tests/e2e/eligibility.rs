@@ -90,7 +90,7 @@ async fn census_weights_bind_the_ballot_proofs_and_weigh_in_the_tally() {
     let mut spec = c.spec(&[1, 2, 3], 2, 2, 1, 3, 600);
     spec.verified = true;
     let e = c.create_weighted(spec, &[(0, 1), (1, 3)]).await;
-    let ballots = build_ballots(&e.keys, &[(0, vec![1]), (1, vec![3])]).await;
+    let ballots = build_weighted_ballots(&e.keys, &[(0, vec![1]), (1, vec![3])], &[(1, 3)]).await;
     let proven = |env: &BallotEnvelope, weight| {
         let mut env = env.clone();
         env.validity_proof = Some(test_proof_for(&env.package, weight));
@@ -101,6 +101,14 @@ async fn census_weights_bind_the_ballot_proofs_and_weigh_in_the_tally() {
         Err(SdkError::Api(a)) => {
             assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}");
             assert_eq!(a.batch_errors, vec![(0, AdmissionError::InvalidProof)]);
+        }
+        other => panic!("expected BatchRejected, got {other:?}"),
+    }
+    // The package of the weight-3 voter at weight 1, proven for 1: refused before the proof.
+    let unweighted = build_ballots(&e.keys, &[(1, vec![3])]).await;
+    match c.try_submit(&e, vec![proven(&unweighted[0], 1)]).await {
+        Err(SdkError::Api(a)) => {
+            assert_eq!(a.batch_errors, vec![(0, AdmissionError::WeightMismatch)]);
         }
         other => panic!("expected BatchRejected, got {other:?}"),
     }
@@ -124,7 +132,7 @@ async fn census_weights_bind_the_ballot_proofs_and_weigh_in_the_tally() {
     let mut spec = c.spec(&[1, 2, 3], 2, 2, 1, 3, 600);
     spec.verified = true;
     let e = c.create_weighted(spec, &[(0, 1), (1, 3)]).await;
-    let ballots = build_ballots(&e.keys, &[(1, vec![3])]).await;
+    let ballots = build_weighted_ballots(&e.keys, &[(1, vec![3])], &[(1, 3)]).await;
     insufficient_custody(c.try_submit(&e, vec![proven(&ballots[0], 1)]).await);
     nothing_logged(&c, &e).await;
     c.shutdown().await;

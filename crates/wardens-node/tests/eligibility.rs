@@ -191,11 +191,19 @@ async fn a_warden_checks_each_proof_with_the_stored_census_weight() {
         validity_proof: Some(w.to_le_bytes().to_vec()),
         ..env.clone()
     };
-    let (light, heavy) = (signed(&mut h, 0, 1), signed(&mut h, 1, 1));
+    let light = signed(&mut h, 0, 1);
+    let p = h.weighted_ballot(1, &[1], 3);
+    let heavy = h.e.envelope(&p);
     let offer = h.offer_envelopes(0, h.head, vec![proven(&light, 1), proven(&heavy, 1)]);
     let (code, detail) = refusal(h.node.handle_push(offer).await);
     assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
     assert!(detail.contains("package 1"), "{detail}");
+    // A package binding weight 1 for the voter of weight 3 is refused before its proof.
+    let unweighted = signed(&mut h, 1, 1);
+    let offer = h.offer_envelopes(0, h.head, vec![proven(&light, 1), proven(&unweighted, 1)]);
+    let (code, detail) = refusal(h.node.handle_push(offer).await);
+    assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
+    assert!(detail.contains("WeightMismatch"), "{detail}");
     let offer = h.offer_envelopes(0, h.head, vec![proven(&light, 1), proven(&heavy, 3)]);
     let r = h.node.handle_push(offer).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");

@@ -125,13 +125,17 @@ impl<A: HubApi> Node<A> {
             let core = self.core.clone();
             let params = row.params.clone();
             let rows = blocking(move || {
-                let census = core.batch_census(&eid, &b.envelopes)?;
-                check_batch(&params, &census, core.validator.as_deref(), &b.envelopes).map_err(
-                    |e| {
-                        core.metrics.batch_refused();
-                        verify_err(format!("batch {n}: {e}"))
-                    },
-                )?;
+                let census = core.batch_census(&params, &b.envelopes)?;
+                check_batch(
+                    &params,
+                    census.as_ref(),
+                    core.validator.as_deref(),
+                    &b.envelopes,
+                )
+                .map_err(|e| {
+                    core.metrics.batch_refused();
+                    verify_err(format!("batch {n}: {e}"))
+                })?;
                 let packages: Vec<Vec<u8>> = b.envelopes.into_iter().map(|e| e.package).collect();
                 b.entry
                     .cert

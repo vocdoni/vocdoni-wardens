@@ -171,13 +171,18 @@ impl Core {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The stored census entries of the voters `envelopes` name, read by index so no whole
-    /// census is held; an election without a stored census is refused.
+    /// In census mode, the stored census entries of the voters `envelopes` name, read by index
+    /// so no whole census is held; a census election without a stored census is refused. A CSP
+    /// election has no census: `None`.
     pub(crate) fn batch_census(
         &self,
-        eid: &ElectionId,
+        params: &ElectionParams,
         envelopes: &[BallotEnvelope],
-    ) -> Result<Census, NodeError> {
+    ) -> Result<Option<Census>, NodeError> {
+        if params.csp_key().is_some() {
+            return Ok(None);
+        }
+        let eid = &params.election_id;
         let ids: HashSet<VoterId> = envelopes
             .iter()
             .map(|e| custody::voter_id_of(&e.package))
@@ -203,7 +208,7 @@ impl Core {
                 "no census stored for this election",
             )
         })?;
-        Ok(Census::new(entries))
+        Ok(Some(Census::new(entries)))
     }
 
     pub(crate) fn is_dead(&self) -> bool {

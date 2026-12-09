@@ -206,7 +206,8 @@ pub fn peek_envelope_count(body: &[u8]) -> Result<u64, DecodeError> {
 
 // ---------------------------------------------------------------- errors
 
-/// Error codes shared by HTTP responses and WebSocket `Error` frames.
+/// Error codes shared by HTTP responses and WebSocket `Error` frames. Postcard encodes the
+/// variant index: append new codes at the end, never reorder or remove one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorCode {
     BadRequest,
@@ -269,7 +270,8 @@ impl ErrorCode {
     }
 }
 
-/// Why one envelope of a batch was rejected at admission (D6.2, AC-E11).
+/// Why one envelope of a batch was rejected at admission (D6.2, AC-E11). Postcard encodes the
+/// variant index: append new errors at the end, never reorder or remove one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionError {
     /// Wrong length, version or a non-canonical field element.
@@ -293,6 +295,17 @@ pub enum AdmissionError {
     /// Verified elections: this voter already has `max_rejected_per_voter` packages rejected by
     /// a valid complaint (no honest package ever is); its packages are refused.
     TooManyRejected,
+    /// CSP mode: the envelope carries no credential signature.
+    NoCredential,
+    /// CSP mode: the credential signature has another length or does not verify under the
+    /// params' CSP key over `eid || voter_id || weight` of the package.
+    BadCredential,
+    /// The voter cap is reached: this voter id is new and `N` distinct voter ids are logged or
+    /// held already.
+    VoterCapReached,
+    /// The package weight is not the census or credential weight, or not 1 in an unverified
+    /// election.
+    WeightMismatch,
 }
 
 /// Body of every non-2xx HTTP response.
