@@ -102,6 +102,12 @@ pub fn prove_timed(
     let t0 = now();
     let params = StarkElectionParams::decode(policy).map_err(|e| format!("policy: {e}"))?;
     let pkg = parse_package(&params.wardens, package).map_err(|e| format!("package: {e}"))?;
+    if weight != pkg.weight {
+        return Err(format!(
+            "weight {weight} is not the package's weight {}",
+            pkg.weight
+        ));
+    }
     let cfg = ProverConfig::from_os().map_err(|e| e.to_string())?;
     let t1 = now();
     let w = decode_witness(witness).map_err(|e| format!("witness: {e}"))?;
@@ -156,7 +162,7 @@ mod web {
     use wasm_bindgen::prelude::*;
 
     /// Proves the package (policy, package and witness bytes) for the eligibility `weight` (a
-    /// BigInt) with OS entropy from `crypto.getRandomValues`.
+    /// BigInt), which must be the package's, with OS entropy from `crypto.getRandomValues`.
     #[wasm_bindgen]
     pub fn prove(
         policy: &[u8],
