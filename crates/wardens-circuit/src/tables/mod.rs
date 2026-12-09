@@ -3,22 +3,30 @@
 //! `RING_PRE` preprocessed columns (`crate::blind`). No table is outside the ring.
 
 pub mod ballot;
-pub mod keccak;
-pub mod tmss;
+pub mod ntt;
+pub mod prod;
+pub mod range;
+
+use std::borrow::Cow;
 
 use p3_air::{Air, BaseAir};
-use p3_field::Field;
 use p3_lookup::InteractionBuilder;
 use p3_matrix::dense::RowMajorMatrix;
 
 use crate::blind::{self, RING_MAIN, RING_PRE, RingValues};
-use crate::config::Val;
+use crate::config::{MIN_TABLE_HEIGHT, Val};
+
+/// Height of a table using `rows` rows: the next power of two, at least `MIN_TABLE_HEIGHT`.
+pub(crate) fn height(rows: usize) -> usize {
+    rows.next_power_of_two().max(MIN_TABLE_HEIGHT)
+}
 
 #[derive(Clone, Debug)]
 pub enum Table {
     Ballot(ballot::BallotAir),
-    Tmss(tmss::TmssAir),
-    Keccak(keccak::KeccakTable),
+    Ntt(ntt::NttAir),
+    Prod(prod::ProdAir),
+    Range(range::RangeAir),
     /// Test stand-in for the `ballot_out` receiver, playing the verifier.
     #[cfg(test)]
     BallotSink(ballot::BallotSink),
@@ -29,8 +37,9 @@ impl Table {
     pub fn inner_width(&self) -> usize {
         match self {
             Self::Ballot(a) => a.layout().width,
-            Self::Tmss(a) => a.layout().width,
-            Self::Keccak(_) => keccak::KECCAK_WIDTH,
+            Self::Ntt(a) => a.width(),
+            Self::Prod(a) => a.layout().width,
+            Self::Range(_) => range::RANGE_WIDTH,
             #[cfg(test)]
             Self::BallotSink(_) => 0,
         }
@@ -40,8 +49,9 @@ impl Table {
     pub fn inner_preprocessed_width(&self) -> usize {
         match self {
             Self::Ballot(_) => ballot::BALLOT_PRE_WIDTH,
-            Self::Tmss(a) => a.pre_layout().width,
-            Self::Keccak(_) => keccak::KECCAK_PRE_WIDTH,
+            Self::Ntt(_) => ntt::NTT_PRE_WIDTH,
+            Self::Prod(a) => a.pre_width(),
+            Self::Range(_) => range::RANGE_PRE_WIDTH,
             #[cfg(test)]
             Self::BallotSink(s) => s.preprocessed_width(),
         }
@@ -51,57 +61,53 @@ impl Table {
     pub fn height(&self) -> usize {
         match self {
             Self::Ballot(_) => ballot::BALLOT_HEIGHT,
-            Self::Tmss(_) => tmss::TMSS_HEIGHT,
-            Self::Keccak(t) => t.height(),
+            Self::Ntt(a) => a.height(),
+            Self::Prod(a) => a.height(),
+            Self::Range(a) => a.height(),
             #[cfg(test)]
             Self::BallotSink(_) => ballot::BALLOT_HEIGHT,
         }
     }
 
-    fn inner_preprocessed<F: Field>(&self) -> Option<RowMajorMatrix<F>> {
+    fn inner_preprocessed(&self) -> RowMajorMatrix<Val> {
         match self {
-            Self::Ballot(_) => Some(ballot::ballot_preprocessed()),
-            Self::Tmss(a) => Some(a.preprocessed()),
-            Self::Keccak(t) => Some(t.preprocessed()),
+            Self::Ballot(_) => ballot::ballot_preprocessed(),
+            Self::Ntt(a) => a.preprocessed(),
+            Self::Prod(a) => a.preprocessed(),
+            Self::Range(a) => a.preprocessed(),
             #[cfg(test)]
-            Self::BallotSink(s) => Some(s.preprocessed()),
+            Self::BallotSink(s) => s.preprocessed(),
         }
     }
 }
 
-impl<F: Field> BaseAir<F> for Table {
+impl BaseAir<Val> for Table {
     fn width(&self) -> usize {
         self.inner_width() + RING_MAIN
     }
 
-    /// The own columns for T_tmss, the one table with transition constraints of its own,
-    /// `KeccakAir`'s list for Keccak, `[]` otherwise.
+    /// T_prod's accumulator, coefficient and weight columns, the only next-row reads.
     fn main_next_row_columns(&self) -> Vec<usize> {
         match self {
-            Self::Tmss(_) => (0..self.inner_width()).collect(),
-            Self::Keccak(_) => keccak::KeccakTable::main_next_row_columns(),
+            Self::Prod(a) => {
+                let l = a.layout();
+                (l.acc1..l.width).collect()
+            }
             _ => vec![],
         }
     }
 
-    fn max_constraint_degree(&self) -> Option<usize> {
-        match self {
-            Self::Keccak(_) => keccak::KeccakTable::max_constraint_degree(),
-            _ => None,
-        }
-    }
-
-    /// Only T_tmss has public values.
+    /// Only T_prod has public values.
     fn num_public_values(&self) -> usize {
         match self {
-            Self::Tmss(a) => a.num_public_values(),
+            Self::Prod(a) => a.num_public_values(),
             _ => 0,
         }
     }
 
-    fn preprocessed_trace(&self) -> Option<RowMajorMatrix<F>> {
+    fn preprocessed_trace(&self) -> Option<RowMajorMatrix<Val>> {
         Some(blind::with_ring_preprocessed(
-            self.inner_preprocessed(),
+            Some(self.inner_preprocessed()),
             self.height(),
         ))
     }
@@ -110,21 +116,34 @@ impl<F: Field> BaseAir<F> for Table {
         self.inner_preprocessed_width() + RING_PRE
     }
 
-    /// No table reads a preprocessed next row; transition selectors are stored shifted.
+    /// No table reads a preprocessed next row.
     fn preprocessed_next_row_columns(&self) -> Vec<usize> {
         vec![]
     }
+
+    /// Only T_prod has periodic columns: public matrix data of period `C`.
+    fn num_periodic_columns(&self) -> usize {
+        match self {
+            Self::Prod(a) => a.num_periodic(),
+            _ => 0,
+        }
+    }
+
+    fn periodic_columns(&self) -> Cow<'_, [Vec<Val>]> {
+        match self {
+            Self::Prod(a) => Cow::Owned(a.periodic()),
+            _ => Cow::Borrowed(&[]),
+        }
+    }
 }
 
-impl<AB: InteractionBuilder> Air<AB> for Table
-where
-    AB::F: Field,
-{
+impl<AB: InteractionBuilder<F = Val>> Air<AB> for Table {
     fn eval(&self, builder: &mut AB) {
         match self {
             Self::Ballot(a) => a.eval(builder),
-            Self::Tmss(a) => a.eval(builder),
-            Self::Keccak(t) => t.eval(builder),
+            Self::Ntt(a) => a.eval(builder),
+            Self::Prod(a) => a.eval(builder),
+            Self::Range(a) => a.eval(builder),
             #[cfg(test)]
             Self::BallotSink(s) => s.eval(builder),
         }

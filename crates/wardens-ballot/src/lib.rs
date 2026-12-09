@@ -7,7 +7,6 @@ pub mod packing;
 pub mod params;
 pub mod public;
 pub mod rq_ref;
-pub mod shake_ref;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod witness;

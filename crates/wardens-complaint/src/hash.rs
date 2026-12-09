@@ -1,22 +1,22 @@
-//! T_hash (README §T_hash): one row per Keccak-f permutation of the statement, each a fresh
+//! T_hash (README §Design): one row per Keccak-f permutation of the statement, each a fresh
 //! single-block sponge. Row 0 is KeyGen's `G(d || 3)`, rows 1..=6 `PRF(σ, 0..5)`, row 7 is
-//! Decaps' `G(m' || H(ek))`, rows 8..=14 `PRF(r', 0..6)` and row 15 the wardens stream
-//! `SHAKE256(76 02 04 i || K' || ctx)`. Each row receives its permutation from T_keccak under a
+//! Decaps' `G(m' || H(ek))`, rows 8..=14 `PRF(r', 0..6)` and row 15 the lattice seed
+//! `SHAKE256(76 02 06 i || K' || ctx)`. Each row receives its permutation from T_keccak under a
 //! tag the verifier fixes; private limbs travel on the `cpl` bus to and from T_cpoly.
 
 use ballot::keccak_ref::keccak_f1600;
-use circuit::bus::{KECCAK_BUS, TAG_KECCAK};
 use circuit::config::MIN_TABLE_HEIGHT;
 use p3_air::WindowAccess;
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
-use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+use subtle::{Choice, ConditionallySelectable};
 use zeroize::Zeroizing;
 
 use crate::Val;
 use crate::groups;
-use crate::native::{KEY_PRFS, PRF_CALLS};
+use crate::keccak::{KECCAK_BUS, TAG_KECCAK};
+use crate::native::{KEY_PRFS, KIND_SEED, PRF_CALLS};
 
 pub const CG_RECV: &str = "CG-RECV";
 pub const CG_BLK: &str = "CG-BLK";
@@ -28,14 +28,10 @@ pub const CG_M: &str = "CG-M";
 pub const CG_K: &str = "CG-K";
 pub const CG_SEED: &str = "CG-SEED";
 pub const CG_PRF: &str = "CG-PRF";
-pub const CG_EQH: &str = "CG-EQH";
-pub const CG_HPICK: &str = "CG-HPICK";
-pub const CG_EQHSEND: &str = "CG-EQHSEND";
+pub const CG_CLAIM: &str = "CG-CLAIM";
 
 /// The statement's private limb bus, `(tag, value)`, between T_cpoly and T_hash.
 pub const CPL_BUS: &str = "cpl";
-/// `eqH`, T_hash → T_cpoly.
-pub const TAG_EQH: u32 = 1;
 /// Limb `j < 16` of `m'`, T_cpoly → Decaps' G.
 pub const TAG_M: u32 = 0x10;
 /// Limb `j < 16` of `r'`, Decaps' G → each Encrypt PRF row.
@@ -71,17 +67,13 @@ const LANES: usize = 25;
 const SEED_OUT: usize = 16;
 /// PRF output limbs: 128 bytes.
 pub const PRF_LIMBS: usize = 64;
-/// `76 02` as a LE limb, then `04 i`.
+/// `76 02` as a LE limb, then `06 i`.
 const HDR0: u16 = 0x0276;
-const KIND_STREAM: u64 = 0x04;
 
 // Main columns.
 pub(crate) const IN: usize = 0;
 pub(crate) const OUT: usize = IN + IN_LIMBS;
-pub(crate) const EQH: usize = OUT + OUT_LIMBS;
-pub(crate) const PICK: usize = EQH + 1;
-pub(crate) const PINV: usize = PICK + 16;
-pub const HASH_WIDTH: usize = PINV + 16;
+pub const HASH_WIDTH: usize = OUT + OUT_LIMBS;
 
 // Preprocessed columns.
 const USED: usize = 0;
@@ -114,7 +106,7 @@ pub(crate) enum Limb {
     PrfN,
     /// Limb `j` of `K'`, received from Decaps' G.
     Key(usize),
-    /// `0x04 | i << 8`.
+    /// `0x06 | i << 8`.
     Index,
     /// Limb `j` of ctx.
     Ctx(usize),
@@ -152,7 +144,7 @@ pub(crate) fn prf_rule(j: usize) -> Limb {
     }
 }
 
-/// The stream row absorbs `76 02 04 i || K' || ctx` (68 bytes), as `wardens_crypto::shake_keyed`.
+/// The stream row absorbs `76 02 06 i || K' || ctx` (68 bytes), as `wardens_crypto::lattice_seed`.
 pub(crate) fn stream_rule(j: usize) -> Limb {
     match j {
         0 => Limb::Const(HDR0),
@@ -190,14 +182,16 @@ pub(crate) fn first_set(flags: impl Iterator<Item = Choice>) -> (Choice, u32) {
     (found, idx)
 }
 
-/// The hash table of one complaint: `ρ`, `H(ek)`, the warden index, ctx and `h` are AIR constants.
+/// The hash table of one complaint: `ρ`, `H(ek)`, the warden index, ctx and a seed claim's seed
+/// are AIR constants.
 #[derive(Clone, Debug)]
 pub struct HashAir {
     pub rho: [u8; 32],
     pub h_ek: [u8; 32],
     pub index: u8,
     pub ctx: [u8; 32],
-    pub h: [u8; 32],
+    /// The claimed seed, `None` for a malformed claim.
+    pub seed: Option<[u8; 32]>,
 }
 
 impl HashAir {
@@ -300,7 +294,7 @@ impl HashAir {
             }
         }
         if groups::on(CG_CTX) {
-            let hdr = KIND_STREAM + 256 * u64::from(self.index);
+            let hdr = u64::from(KIND_SEED) + 256 * u64::from(self.index);
             b.assert_zero(srow.clone() * (inp(1) - k(hdr)));
             for j in 0..16 {
                 let c = k(le16(&self.ctx, j).into());
@@ -345,33 +339,13 @@ impl HashAir {
                 b.push_interaction(CPL_BUS, [t, out(g)], Count::bounded(prow.clone(), 1));
             }
         }
-        // eqH = [X[0..32] == h], both ways: eqH = 1 forces every limb equal (CG-EQH); eqH = 0 needs
-        // one picked limb, on the stream row, whose difference has an inverse (CG-HPICK).
-        let eqh: AB::Expr = local[EQH].into();
-        let d = |j: usize| out(j) - k(le16(&self.h, j).into());
-        if groups::on(CG_EQH) {
-            b.assert_bool(eqh.clone());
+        // A seed claim fixes `X[0..32]`; a malformed claim leaves the stream output private.
+        if let Some(seed) = &self.seed
+            && groups::on(CG_CLAIM)
+        {
             for j in 0..16 {
-                b.assert_zero(srow.clone() * eqh.clone() * d(j));
+                b.assert_zero(srow.clone() * (out(j) - k(le16(seed, j).into())));
             }
-        }
-        if groups::on(CG_HPICK) {
-            let mut picks = AB::Expr::ZERO;
-            for j in 0..16 {
-                let pick: AB::Expr = local[PICK + j].into();
-                b.assert_bool(pick.clone());
-                b.assert_zero((AB::Expr::ONE - srow.clone()) * pick.clone());
-                b.assert_zero(pick.clone() * (d(j) * local[PINV + j].into() - AB::Expr::ONE));
-                picks += pick;
-            }
-            b.assert_zero(srow.clone() * (picks + eqh.clone() - AB::Expr::ONE));
-        }
-        if groups::on(CG_EQHSEND) {
-            b.push_interaction(
-                CPL_BUS,
-                [AB::Expr::from_u32(TAG_EQH), eqh],
-                Count::bounded(srow, 1),
-            );
         }
     }
 }
@@ -396,7 +370,7 @@ fn limb_value(air: &HashAir, a: &Absorbed, rule: Limb, r: usize, n: usize) -> u6
         Limb::Seed(j) => le16(seed, j),
         Limb::PrfN => n as u16 | 0x1F00,
         Limb::Key(j) => le16(a.k, j),
-        Limb::Index => KIND_STREAM as u16 | u16::from(air.index) << 8,
+        Limb::Index => u16::from(KIND_SEED) | u16::from(air.index) << 8,
         Limb::Ctx(j) => le16(&air.ctx, j),
     })
 }
@@ -431,28 +405,10 @@ pub(crate) fn inv_or_zero(x: Val) -> Val {
 #[derive(Clone)]
 pub(crate) struct HashValues {
     pub inputs: Zeroizing<Vec<[u64; 25]>>,
-    pub eqh: bool,
-    /// The limb whose difference to `h` is inverted when `eqh = 0`.
-    pub pick: u32,
-}
-
-impl HashValues {
-    /// `eqh` and the first differing limb of the stream row's output, by a constant-time scan.
-    pub(crate) fn new(air: &HashAir, inputs: Zeroizing<Vec<[u64; 25]>>) -> Self {
-        let mut st = Zeroizing::new(inputs[ROW_STREAM]);
-        keccak_f1600(&mut st);
-        let differs = (0..16).map(|j| !state_limb(&st, j).ct_eq(&u64::from(le16(&air.h, j))));
-        let (found, pick) = first_set(differs);
-        Self {
-            inputs,
-            eqh: bool::from(!found),
-            pick,
-        }
-    }
 }
 
 /// Full-width T_hash trace (`ring` zero columns appended) from `v`, without checking it.
-pub(crate) fn fill_hash(air: &HashAir, v: &HashValues, ring: usize) -> RowMajorMatrix<Val> {
+pub(crate) fn fill_hash(v: &HashValues, ring: usize) -> RowMajorMatrix<Val> {
     let width = HASH_WIDTH + ring;
     let mut t = RowMajorMatrix::new(Val::zero_vec(HASH_HEIGHT * width), width);
     for (r, row) in t.values.chunks_exact_mut(width).enumerate() {
@@ -466,16 +422,6 @@ pub(crate) fn fill_hash(air: &HashAir, v: &HashValues, ring: usize) -> RowMajorM
         }
         for j in 0..OUT_LIMBS {
             row[OUT + j] = Val::from_u64(state_limb(&output, j));
-        }
-        if r == ROW_STREAM {
-            let eqh = Choice::from(u8::from(v.eqh));
-            row[EQH] = Val::from_u8(eqh.unwrap_u8());
-            for j in 0..16u32 {
-                let d = row[OUT + j as usize] - Val::from_u16(le16(&air.h, j as usize));
-                let pick = v.pick.ct_eq(&j) & !eqh;
-                row[PICK + j as usize] = Val::from_u8(pick.unwrap_u8());
-                row[PINV + j as usize] = inv_or_zero(d);
-            }
         }
     }
     t
@@ -492,7 +438,7 @@ mod tests {
             h_ek: [0x11; 32],
             index: 3,
             ctx: core::array::from_fn(|i| i as u8),
-            h: [0x22; 32],
+            seed: None,
         }
     }
 
@@ -503,7 +449,7 @@ mod tests {
     /// The limb rules rebuild exactly the blocks SHA3-512 and SHAKE256 absorb: each row's
     /// permutation output is what the sha3, shake and wardens crates compute.
     #[test]
-    fn rows_compute_keygen_g_prf_and_the_wardens_stream() {
+    fn rows_compute_keygen_g_prf_and_the_lattice_seed() {
         let a = air();
         let (d, m, k) = ([0x9Eu8; 32], [0x5Au8; 32], [0xC3u8; 32]);
         let (rho, sigma) = g_keygen(&d);
@@ -524,14 +470,15 @@ mod tests {
             let seed = if slot < PRF_CALLS { &r } else { &sigma };
             assert_eq!(lane_bytes(&out[row], 128), prf(seed, n as u8), "row {row}");
         }
-        let want = crate::native::stream_h(&k, &a.ctx, a.index);
-        assert_eq!(lane_bytes(&out[ROW_STREAM], 32), want);
-        let mut x = [0u8; 32];
-        shake256(
-            &[&wardens_crypto::shake_header(a.index), &k, &a.ctx],
-            &mut x,
+        let want = wardens_crypto::lattice_seed(
+            &wardens_crypto::SharedKey::from_bytes(k),
+            &a.ctx,
+            a.index,
         );
-        assert_eq!(x, want);
+        assert_eq!(lane_bytes(&out[ROW_STREAM], 32), *want);
+        let mut x = [0u8; 32];
+        shake256(&[&wardens_crypto::seed_header(a.index), &k, &a.ctx], &mut x);
+        assert_eq!(x, *want);
     }
 
     #[test]
@@ -541,29 +488,5 @@ mod tests {
         assert_eq!(un(c(&[0, 0, 1, 1, 0])), (true, 2));
         assert_eq!(un(c(&[1, 0, 1])), (true, 0));
         assert_eq!(un(c(&[0, 0, 0])), (false, 0));
-    }
-
-    #[test]
-    fn eqh_and_pick_follow_the_stream_output() {
-        let mut a = air();
-        let (d, m, k) = ([3u8; 32], [1u8; 32], [2u8; 32]);
-        let (_, sigma) = g_keygen(&d);
-        let (_, r) = g(&m, &a.h_ek);
-        let abs = Absorbed {
-            d: &d,
-            sigma: &sigma,
-            m: &m,
-            r: &r,
-            k: &k,
-        };
-        let v = HashValues::new(&a, perm_inputs(&a, &abs));
-        assert!(!v.eqh && v.pick == 0);
-        a.h = crate::native::stream_h(&k, &a.ctx, a.index);
-        a.h[5] ^= 1;
-        let v = HashValues::new(&a, perm_inputs(&a, &abs));
-        assert!(!v.eqh && v.pick == 2);
-        a.h[5] ^= 1;
-        let v = HashValues::new(&a, perm_inputs(&a, &abs));
-        assert!(v.eqh);
     }
 }

@@ -212,7 +212,10 @@ pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use ballot::mode::BallotMode;
+    use ballot::params::{PolicyError, StarkElectionParams};
     use ballot::testing::fixture;
     use p3_batch_stark::BatchProof;
     use p3_challenger::{CanObserve, GrindingChallenger};
@@ -220,24 +223,27 @@ mod tests {
     use p3_security::fri::FriRegime;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use wardens_crypto::lattice::Matrix;
 
     use super::*;
     use crate::circuit::{ElectionCircuit, VerifyError};
-    use crate::security::{Instance, bounds};
+    use crate::security::{Instance, bounds, measured_instance};
     use crate::stark::StarkError;
-    use crate::statement::Statement;
+    use crate::statement::{CircuitError, Statement};
     use crate::wire::{decode_proof, encode_proof};
 
-    /// Shapes (ν, θ, n, max_weight, L): the bound depends only on the largest height and on log2
-    /// of the summed widths, and these reach every Keccak height (ν = 5, 6, 10, 11), the widest
-    /// T_tmss (L = 6) and the widest T_ballot (n = 8).
-    const SHAPES: [(u8, u8, u8, u64, u8); 9] = [
+    /// Shapes (ν, θ, n, max_weight, L): the bound grows worse with the largest height, the summed
+    /// widths, the constraint and interaction counts and the quotient degree, all monotone in ν,
+    /// θ, L and n. These reach every T_ntt and T_prod height step (ν = 7, 8, 9, 14, 15), the
+    /// widest T_prod (θ = 16, L = 6) and the widest T_ballot (n = 8).
+    const SHAPES: [(u8, u8, u8, u64, u8); 10] = [
         (1, 1, 1, 1 << 30, 1),
         (5, 3, 2, 1 << 30, 2),
-        (5, 5, 6, 1 << 30, 6),
-        (6, 6, 6, 1 << 30, 6),
-        (10, 10, 6, 1 << 30, 6),
-        (11, 11, 6, 1 << 30, 6),
+        (7, 7, 6, 1 << 30, 6),
+        (8, 8, 6, 1 << 30, 6),
+        (9, 9, 6, 1 << 30, 6),
+        (14, 14, 6, 1 << 30, 6),
+        (15, 15, 6, 1 << 30, 6),
         (16, 16, 1, 1 << 30, 1),
         (16, 16, 6, 1 << 30, 6),
         (16, 16, 8, 1 << 20, 4),
@@ -259,12 +265,36 @@ mod tests {
         }
     }
 
+    /// The measured instance of the statement's setup: degree and quotient chunks from the AIRs
+    /// and the lookups the setup packed.
     fn instance(nu: u8, theta: u8, n: u8, max_weight: u64, lanes: u8) -> Instance {
         let f = fixture(nu, theta, mode(n), max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
-        let st = Statement::new(&f.policy).unwrap();
-        assert_eq!(st.tables.len(), 3, "the batch has three tables");
-        crate::security::instance(&st.tables, &st.heights)
+        let s = ElectionCircuit::setup(&f.policy, f.matrix.clone()).unwrap();
+        let st = &s.statement;
+        assert_eq!(st.tables.len(), 4, "the batch has four tables");
+        let i = measured_instance(&st.tables, &st.heights, &s.pd.common.lookups);
+        assert!(i.air.num_quotient_chunks <= 1 << LOG_BLOWUP);
+        i
+    }
+
+    /// Shapes beyond the supported ones are refused before any statement exists: ν = 17 and a
+    /// packing of seven lanes.
+    #[test]
+    fn unsupported_shapes_are_refused() {
+        let f = fixture(5, 3, mode(6), 1 << 30, 4, 1);
+        let matrix = Arc::new(Matrix::for_election(&f.policy.wardens.election_id).unwrap());
+        let mut p = f.policy.clone();
+        p.wardens.nu = 17;
+        let res = Statement::new(&p, matrix.clone());
+        assert!(
+            matches!(res, Err(CircuitError::Policy(PolicyError::Nu))),
+            "{res:?}"
+        );
+        let mut seven = mode(7);
+        seven.unique_values = false;
+        let res = StarkElectionParams::new(f.policy.wardens.clone(), seven, 1 << 30);
+        assert_eq!(res.err(), Some(PolicyError::Lanes));
     }
 
     fn passes(conj: f64, ldr: f64) -> bool {

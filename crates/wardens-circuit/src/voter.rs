@@ -34,7 +34,7 @@ pub fn build_ballot<R: CryptoRng + ?Sized>(
             .pack(&p.mode, votes, weight)
             .map_err(|e| ProveError::Build(e.to_string()))?,
     );
-    let (bytes, witness) = build_package_with_witness(keys, &vid, &lanes, rng)
+    let (bytes, witness) = build_package_with_witness(keys, c.matrix(), &vid, &lanes, rng)
         .map_err(|e| ProveError::Build(e.to_string()))?;
     let pkg = parse_package(&p.wardens, &bytes).map_err(|e| ProveError::Build(e.to_string()))?;
     let proof = c.prove(&ProverConfig::from_os()?, &pkg, &witness, weight)?;

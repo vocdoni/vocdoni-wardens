@@ -1,15 +1,18 @@
 //! Witness encoding of the ballot statement: the voter's [`PackageWitness`] as bytes for the
 //! WASM prover.
 //!
-//! `0x01 || nonce (32) || L u8 || per lane: θ u8 || θ coefficients (u64 LE, canonical) ||
-//! ν u8 || ν keys (32 bytes)`. Decoding is strict: exact length, one θ for every lane.
-use wardens_crypto::kem::SHARED_KEY_LEN;
-use wardens_crypto::{FP_BYTES, Fp, SharedKey};
+//! `0x03 || nonce (32) || L u8 || per lane: θ u8 || θ coefficients (u64 LE, canonical) ||
+//! ν u8 || ν seeds (32 bytes)`. Decoding is strict: exact length, one θ for every lane; each
+//! warden's `r` is expanded again from its seed.
+use wardens_crypto::lattice::expand_r;
+use wardens_crypto::{FP_BYTES, Fp};
 use wardens_protocol::package::PackageWitness;
 use wardens_protocol::params::{MAX_FIELDS, MAX_NU};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-pub const WITNESS_VERSION: u8 = 0x01;
+pub const WITNESS_VERSION: u8 = 0x03;
+/// Bytes of one opening seed.
+const SEED_LEN: usize = 32;
 
 /// Why witness bytes are refused. Carries no witness byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -18,7 +21,7 @@ pub enum WitnessError {
     Version,
     #[error("witness bytes are truncated or too long")]
     Length,
-    #[error("lane, coefficient or key count out of range")]
+    #[error("lane, coefficient or seed count out of range")]
     Shape,
     #[error("non-canonical field element")]
     NonCanonical,
@@ -31,7 +34,7 @@ fn count(n: usize) -> u8 {
 
 pub fn encode_witness(w: &PackageWitness) -> Zeroizing<Vec<u8>> {
     let coeffs: usize = w.coeffs.iter().map(|c| 1 + FP_BYTES * c.len()).sum();
-    let len = 1 + 32 + 1 + coeffs + 1 + SHARED_KEY_LEN * w.keys.len();
+    let len = 1 + 32 + 1 + coeffs + 1 + SEED_LEN * w.seeds.len();
     let mut out = Zeroizing::new(Vec::with_capacity(len));
     out.push(WITNESS_VERSION);
     out.extend_from_slice(&w.nonce);
@@ -42,9 +45,9 @@ pub fn encode_witness(w: &PackageWitness) -> Zeroizing<Vec<u8>> {
             out.extend_from_slice(&c.to_le_bytes());
         }
     }
-    out.push(count(w.keys.len()));
-    for k in &w.keys {
-        out.extend_from_slice(k.as_bytes());
+    out.push(count(w.seeds.len()));
+    for s in &w.seeds {
+        out.extend_from_slice(s.as_ref());
     }
     out
 }
@@ -92,22 +95,21 @@ pub fn decode_witness(b: &[u8]) -> Result<PackageWitness, WitnessError> {
     if nu == 0 || nu > MAX_NU {
         return Err(WitnessError::Shape);
     }
-    let mut keys = Vec::with_capacity(usize::from(nu));
+    let mut seeds = Vec::with_capacity(usize::from(nu));
     for _ in 0..nu {
-        let mut k: [u8; SHARED_KEY_LEN] = r
-            .take(SHARED_KEY_LEN)?
-            .try_into()
-            .map_err(|_| WitnessError::Length)?;
-        keys.push(SharedKey::from_bytes(k));
-        k.zeroize();
+        let mut seed = Zeroizing::new([0u8; SEED_LEN]);
+        seed.copy_from_slice(r.take(SEED_LEN)?);
+        seeds.push(seed);
     }
     if !r.0.is_empty() {
         return Err(WitnessError::Length);
     }
+    let r = seeds.iter().map(|s| expand_r(s)).collect();
     Ok(PackageWitness {
         nonce,
         coeffs,
-        keys,
+        seeds,
+        r,
     })
 }
 
@@ -116,6 +118,7 @@ mod tests {
     use super::*;
 
     fn witness() -> PackageWitness {
+        let seeds: Vec<_> = (0..5u8).map(|i| Zeroizing::new([i; 32])).collect();
         PackageWitness {
             nonce: [7; 32],
             coeffs: (0..2u64)
@@ -127,7 +130,8 @@ mod tests {
                     )
                 })
                 .collect(),
-            keys: (0..5u8).map(|i| SharedKey::from_bytes([i; 32])).collect(),
+            r: seeds.iter().map(|s| expand_r(s)).collect(),
+            seeds,
         }
     }
 
@@ -135,11 +139,10 @@ mod tests {
         a.nonce == b.nonce
             && a.coeffs.len() == b.coeffs.len()
             && a.coeffs.iter().zip(&b.coeffs).all(|(x, y)| **x == **y)
-            && a.keys.len() == b.keys.len()
-            && a.keys
-                .iter()
-                .zip(&b.keys)
-                .all(|(x, y)| x.as_bytes() == y.as_bytes())
+            && a.seeds.len() == b.seeds.len()
+            && a.seeds.iter().zip(&b.seeds).all(|(x, y)| **x == **y)
+            && a.r.len() == b.r.len()
+            && a.r.iter().zip(&b.r).all(|(x, y)| **x == **y)
     }
 
     #[test]
@@ -148,6 +151,16 @@ mod tests {
         let bytes = encode_witness(&w);
         assert_eq!(bytes.len(), 1 + 32 + 1 + 2 * (1 + 24) + 1 + 160);
         assert!(same(&decode_witness(&bytes).unwrap(), &w));
+    }
+
+    /// Decoding expands `r` from the seeds rather than trusting any `r` the encoder held.
+    #[test]
+    fn decode_expands_r_from_the_seeds() {
+        let mut w = witness();
+        w.r[1][0] = w.r[1][0].wrapping_add(1);
+        let back = decode_witness(&encode_witness(&w)).unwrap();
+        assert_eq!(*back.r[1], *expand_r(&w.seeds[1]));
+        assert_ne!(*back.r[1], *w.r[1]);
     }
 
     #[test]
@@ -160,9 +173,6 @@ mod tests {
         let mut long = bytes.clone();
         long.push(0);
         assert_eq!(err(&long), Some(WitnessError::Length));
-        let mut b = bytes.clone();
-        b[0] = 2;
-        assert_eq!(err(&b), Some(WitnessError::Version));
         let mut b = bytes.clone();
         b[33] = 0;
         assert_eq!(err(&b), Some(WitnessError::Shape));
@@ -178,6 +188,19 @@ mod tests {
         let nu_at = 34 + 2 * 25;
         b[nu_at] = 0;
         assert_eq!(err(&b), Some(WitnessError::Shape));
+    }
+
+    /// Witness bytes of the earlier versions (keys instead of seeds) are refused before any
+    /// other field is read.
+    #[test]
+    fn old_witness_versions_are_refused() {
+        let bytes = encode_witness(&witness()).to_vec();
+        assert_eq!(bytes[0], 0x03);
+        for v in [0x01, 0x02, 0x04] {
+            let mut b = bytes.clone();
+            b[0] = v;
+            assert_eq!(decode_witness(&b).err(), Some(WitnessError::Version), "{v}");
+        }
     }
 
     #[test]

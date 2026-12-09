@@ -1,21 +1,20 @@
 [package]
 name = "node"
-description = "Production hub and warden binaries for verified elections: the stock wardens daemons with the ballot STARK validator, tally proofs and complaint proofs injected"
+description = "Production hub and warden binaries for verified elections: the stock wardens daemons with the ballot STARK validator and complaint proofs injected"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# Multithreaded tally and complaint proving; recommended for deployments (README "Running a
-# verified deployment"). Not default, so workspace tests stay single-threaded.
-parallel = ["tally-poc/parallel", "complaint/parallel"]
+# Multithreaded complaint proving; recommended for deployments (README "Running a verified
+# deployment"). Not default, so workspace tests stay single-threaded.
+parallel = ["complaint/parallel"]
 
 [dependencies]
 ballot.workspace = true
 circuit.workspace = true
 complaint.workspace = true
-tally-poc.workspace = true
 wardens-hub.workspace = true
 wardens-node.workspace = true
 wardens-protocol.workspace = true

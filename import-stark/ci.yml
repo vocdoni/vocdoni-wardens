@@ -45,8 +45,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Proving tests are CPU and memory heavy on 4-vCPU runners: two test threads at a time.
       - run: cargo test --release --workspace --locked -- --test-threads=2
-      # A full worst-shape tally chunk (about 12 GB) alone, reusing the workspace build.
-      - run: cargo test --release --workspace --locked -- --ignored --test-threads=1 worst_chunk_proof_fits_the_cap
 
   wasm:
     name: wasm32 build

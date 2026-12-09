@@ -5,9 +5,10 @@ use p3_batch_stark::BatchProof;
 
 use crate::config::Config;
 
-/// The ballot statement under the P16 profile. The reserved bytes `0x01` to `0x06` and `0x12` to
-/// `0x15` are never reused; a proof with any other version gets `WireError::Version`.
-pub const PROOF_VERSION: u8 = 0x16;
+/// The lattice ballot statement under the P16 profile. The earlier ballot statements' bytes
+/// (`0x01` to `0x06`, `0x12` to `0x16`, `0xA5`) are never reused; a proof with any other version
+/// gets `WireError::Version`.
+pub const PROOF_VERSION: u8 = 0xB4;
 pub const MAX_PROOF_BYTES: usize = 8 << 20;
 // The ballot rules digest names this version.
 const _: () = assert!(PROOF_VERSION == ballot::params::PROOF_SUITE[0]);
@@ -245,7 +246,9 @@ mod tests {
     fn wrong_version_is_rejected() {
         let f = fixture();
         // The reserved version bytes and two never used.
-        let earlier = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x12, 0x13, 0x14, 0x15];
+        let earlier = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x12, 0x13, 0x14, 0x15, 0x16, 0xA5,
+        ];
         for v in earlier.into_iter().chain([0, 0xff]) {
             let mut bytes = f.bytes.clone();
             bytes[0] = v;

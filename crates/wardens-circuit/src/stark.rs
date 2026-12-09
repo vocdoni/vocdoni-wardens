@@ -9,13 +9,13 @@ use p3_batch_stark::folder::{
 use p3_batch_stark::{
     BatchProof, CommonData, ProverData, StarkInstance, prove_batch, verify_batch,
 };
-use p3_lookup::{InteractionSymbolicBuilder, check_bus_widths};
+use p3_lookup::{InteractionSymbolicBuilder, check_bus_widths, check_multiplicity_height_bound};
 use p3_matrix::Matrix;
 use p3_matrix::dense::RowMajorMatrix;
 use p3_uni_stark::StarkGenericConfig;
 
 use crate::config::{
-    Challenge, Config, ConfigError, MIN_TABLE_HEIGHT, ProverConfig, PublicConfig, Val,
+    Challenge, Config, ConfigError, LOG_BLOWUP, MIN_TABLE_HEIGHT, ProverConfig, PublicConfig, Val,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -55,8 +55,22 @@ pub fn setup<A>(
 where
     A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
 {
+    setup_with_budgets(cfg, airs, heights, &vec![0; airs.len()])
+}
+
+/// [`setup`] with a LogUp packing budget per table (0: the free budget, which keeps the
+/// quotient chunk count). Also checks the multiplicity height bound `Σ weight·height < p`.
+pub fn setup_with_budgets<A>(
+    cfg: &PublicConfig,
+    airs: &[A],
+    heights: &[usize],
+    budgets: &[usize],
+) -> Result<ProverData<Config>, StarkError>
+where
+    A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
+{
     let cfg = cfg.inner();
-    if airs.len() != heights.len() {
+    if airs.len() != heights.len() || airs.len() != budgets.len() {
         return Err(StarkError::Shape);
     }
     let bits = ext_degree_bits(cfg, heights).ok_or(StarkError::Shape)?;
@@ -66,10 +80,14 @@ where
             return Err(StarkError::Shape);
         }
     }
-    let pd = ProverData::from_airs_and_degrees(cfg, airs, &bits)
-        .map_err(|e| StarkError::Setup(format!("{e:?}")))?;
+    let pd = ProverData::from_airs_and_degrees_with_lookup_budgets(
+        cfg, airs, &bits, budgets, LOG_BLOWUP,
+    )
+    .map_err(|e| StarkError::Setup(format!("{e:?}")))?;
     // batch-stark leaves the uniform-width check of every bus to the caller.
     check_bus_widths(&pd.common.lookups).map_err(|e| StarkError::Setup(e.to_string()))?;
+    check_multiplicity_height_bound(&pd.common.lookups, heights)
+        .map_err(|e| StarkError::Setup(e.to_string()))?;
     Ok(pd)
 }
 

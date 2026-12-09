@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
@@ -30,6 +31,8 @@ pub struct Fixture {
     /// `rho_i` of warden i+1, for [`Fixture::decaps_key`].
     pub seeds: Vec<KemSeed>,
     pub organizer: UserSigningKey,
+    /// The election's lattice matrix, which every package commits with.
+    pub matrix: Arc<Matrix>,
 }
 
 type Key = (u8, u8, BallotMode, u64, usize, u64);
@@ -117,6 +120,7 @@ fn build(
     }
     .verify(&trusted, None)
     .expect("key set");
+    let matrix = Arc::new(Matrix::for_election(&params.election_id).expect("matrix"));
     let policy = StarkElectionParams::new(params, mode, max_weight).expect("fixture policy");
     Fixture {
         policy,
@@ -125,6 +129,7 @@ fn build(
         trusted,
         seeds,
         organizer,
+        matrix,
     }
 }
 
@@ -152,9 +157,14 @@ impl Fixture {
             .packing()
             .pack(&self.policy.mode, votes, weight)
             .expect("pack");
-        let (bytes, witness) =
-            build_package_with_witness(&self.keys, &self.voter_id(voter), &lanes, rng)
-                .expect("package");
+        let (bytes, witness) = build_package_with_witness(
+            &self.keys,
+            &self.matrix,
+            &self.voter_id(voter),
+            &lanes,
+            rng,
+        )
+        .expect("package");
         let pkg = parse_package(&self.policy.wardens, &bytes).expect("parse");
         (bytes, pkg, witness)
     }
@@ -163,13 +173,13 @@ impl Fixture {
 #[cfg(test)]
 mod tests {
     use wardens_crypto::reconstruct;
-    use wardens_protocol::package::{open_share, pkg_digest};
+    use wardens_protocol::package::{check_share, pkg_digest};
 
     use super::*;
     use crate::mode::check_ballot;
     use crate::public::{
-        LayoutError, PV_CTX, PV_E, PV_EID, PV_NONCE, PV_PKG_DIGEST, PV_VOTER_ID, num_public_values,
-        package_bytes, public_values, pv_h, pv_weight, words_le,
+        LayoutError, PV_PKG_DIGEST, PV_T0, num_public_values, public_values, pv_t1, pv_weight,
+        words_le,
     };
     use crate::witness::{decode_witness, encode_witness};
 
@@ -200,6 +210,10 @@ mod tests {
         assert_eq!(f.policy.validate(), Ok(()));
         // wardens_shape keeps the wardens tally bound max_value · census_size < p.
         assert_eq!(f.policy.wardens.validate(&f.trusted, None), Ok(()));
+        assert_eq!(
+            *f.matrix,
+            Matrix::for_election(&f.policy.wardens.election_id).unwrap()
+        );
     }
 
     #[test]
@@ -213,12 +227,17 @@ mod tests {
         );
         let (_, pkg, witness) = f.ballot(2, &votes, 5, &mut rng);
         let lanes = f.policy.packing().pack(&f.policy.mode, &votes, 5).unwrap();
-        let shares: Vec<_> = (1..=f.policy.wardens.nu)
-            .map(|i| open_share(&f.policy.wardens, i, &f.decaps_key(i), &pkg).expect("open"))
+        let openings: Vec<_> = (1..=f.policy.wardens.nu)
+            .map(|i| {
+                check_share(&f.policy.wardens, &f.matrix, i, &f.decaps_key(i), &pkg).expect("open")
+            })
             .collect();
+        for (o, r) in openings.iter().zip(&witness.r) {
+            assert_eq!(*o.r, **r);
+        }
         for (l, lane) in lanes.iter().enumerate() {
             let points: Vec<_> = (1..=3u8)
-                .map(|i| (i, shares[usize::from(i) - 1][l]))
+                .map(|i| (i, openings[usize::from(i) - 1].s[l]))
                 .collect();
             assert_eq!(reconstruct(&points).unwrap().value(), *lane);
             assert_eq!(witness.coeffs[l][0].value(), *lane);
@@ -231,7 +250,8 @@ mod tests {
         assert_eq!(back, votes);
         let round = decode_witness(&encode_witness(&witness)).unwrap();
         assert_eq!(round.nonce, witness.nonce);
-        assert_eq!(round.keys.len(), 5);
+        assert_eq!(round.seeds.len(), 5);
+        assert!(round.r.iter().zip(&witness.r).all(|(a, b)| **a == **b));
     }
 
     #[test]
@@ -241,20 +261,23 @@ mod tests {
         let (bytes, pkg, _) = f.ballot(1, &[1, 2, 3, 4], 2, &mut rng);
         let pv = public_values(&f.policy, &pkg, 2).unwrap();
         assert_eq!(pv.len(), num_public_values(5, 2));
-        assert_eq!(pv.len(), 8 + 96 + 8 + 8 + 10 + 40 + 1);
-        assert_eq!(pv_h(5, 2), 130);
-        let ctx = wardens_crypto::ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
-        assert_eq!(pv[PV_CTX..PV_CTX + 8], words_le(&ctx));
-        assert_eq!(PV_CTX + 8, PV_PKG_DIGEST);
-        // The digest the hub computes over the builder's bytes.
-        assert_eq!(pv[PV_PKG_DIGEST..PV_E], words_le(&pkg_digest(&bytes)));
-        assert_eq!(PV_PKG_DIGEST + 8, PV_E);
+        assert_eq!(pv.len(), 8 + 8 + 5 * 1280 + 10 + 1);
         assert_eq!(pv[..8], words_le(&f.policy.digest()));
-        assert_eq!(pv[PV_EID], u64::from(pkg.election_id[0]));
-        assert_eq!(pv[PV_VOTER_ID + 31], u64::from(pkg.voter_id[31]));
-        assert_eq!(pv[PV_NONCE], u64::from(pkg.nonce[0]));
-        assert_eq!(pv[PV_E + 3], pkg.e[3].value());
-        assert_eq!(pv[pv_h(5, 2) + 8 * 4..pv_h(5, 2) + 40], words_le(&pkg.h[4]));
+        // The digest the hub computes over the builder's bytes.
+        assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&bytes)));
+        // `t0` exactly as the package carries it: NTT form, warden, row, slot order.
+        for (i, c) in pkg.commitments.iter().enumerate() {
+            let at = PV_T0 + i * 1280;
+            assert!(
+                pv[at..at + 1280]
+                    .iter()
+                    .zip(&c.t0)
+                    .all(|(a, b)| *a == b.value())
+            );
+            for (l, t) in c.t1.iter().enumerate() {
+                assert_eq!(pv[pv_t1(5) + 2 * i + l], t.value());
+            }
+        }
         assert_eq!(pv[pv_weight(5, 2)..], [2]);
         let max = f.policy.max_weight;
         assert_eq!(
@@ -273,20 +296,24 @@ mod tests {
         let mut other = pkg.clone();
         other.election_id[0] ^= 1;
         assert_eq!(public_values(&f.policy, &other, 2), Err(E::WrongElection));
-        let mut short = pkg.clone();
-        short.e.pop();
-        assert_eq!(public_values(&f.policy, &short, 2), Err(E::ECount));
         let mut few = pkg.clone();
-        few.h.pop();
-        assert_eq!(public_values(&f.policy, &few, 2), Err(E::HCount));
+        few.commitments.pop();
+        assert_eq!(public_values(&f.policy, &few, 2), Err(E::Commitments));
+        let mut short = pkg.clone();
+        short.commitments[2].t1.pop();
+        assert_eq!(public_values(&f.policy, &short, 2), Err(E::Commitments));
+        let mut short = pkg.clone();
+        short.commitments[0].t0.pop();
+        assert_eq!(public_values(&f.policy, &short, 2), Err(E::Commitments));
         let mut few = pkg;
         few.cts.pop();
         assert_eq!(public_values(&f.policy, &few, 2), Err(E::CtCount));
     }
 
-    /// `package_bytes` mirrors the wardens wire format: both round trips hold on builder output.
+    /// The package digest in the public values is the digest of the exact bytes the builder
+    /// emitted, so the re-encoding inverts the strict parse.
     #[test]
-    fn package_bytes_round_trip_builder_packages() {
+    fn package_digest_is_over_the_builder_bytes() {
         let shapes = [
             (fx(), [1, 2, 3, 4]),
             (fixture(3, 2, mode(), 1 << 20, 4, 2), [15, 0, 0, 15]),
@@ -295,9 +322,8 @@ mod tests {
             for (voter, seed) in [(0, 20), (3, 21)] {
                 let mut rng = StdRng::seed_from_u64(seed);
                 let (bytes, pkg, _) = f.ballot(voter, &votes, 1, &mut rng);
-                let enc = package_bytes(&pkg);
-                assert_eq!(enc, bytes, "encode(parse(b)) == b");
-                assert_eq!(parse_package(&f.policy.wardens, &enc).unwrap(), pkg);
+                let pv = public_values(&f.policy, &pkg, 1).unwrap();
+                assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&bytes)));
             }
         }
     }

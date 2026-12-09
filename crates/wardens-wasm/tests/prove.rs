@@ -1,11 +1,12 @@
-//! `prove_bytes`: its proofs pass the hub's verifier, and bad inputs return `Err`.
+//! `prove_bytes`: its proofs pass the hub's verifier, bad inputs return `Err`, and the known
+//! answers `lattice_kat` runs under wasm32 pass natively.
 
 use std::sync::Arc;
 
 use ballot::mode::BallotMode;
 use ballot::testing::{Fixture, fixture};
 use ballot::witness::encode_witness;
-use ballot_stark_wasm::{prove_bytes, prove_timed};
+use ballot_stark_wasm::{lattice_kat, prove_bytes, prove_timed};
 use circuit::circuit::ElectionCircuit;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -84,10 +85,11 @@ fn bad_inputs_are_errors() {
         ("truncated policy", edit(0, &|b| b.truncate(b.len() - 1))),
         ("policy trailing byte", edit(0, &|b| b.push(0))),
         ("short package", edit(1, &|b| b.truncate(b.len() - 1))),
-        ("package nonce", edit(1, &|b| b[40] ^= 1)),
+        ("package nonce", edit(1, &|b| b[70] ^= 1)),
         ("witness version", edit(2, &|b| b[0] ^= 0xff)),
         ("witness truncated", edit(2, &|b| b.truncate(b.len() / 2))),
         ("witness coefficient", edit(2, &|b| b[40] ^= 1)),
+        ("witness seed", edit(2, &|b| *b.last_mut().unwrap() ^= 1)),
         ("weight 0", weight(0)),
         ("weight the lanes were not packed with", weight(WEIGHT + 1)),
         ("weight above max_weight", weight(f.policy.max_weight + 1)),
@@ -101,4 +103,9 @@ fn bad_inputs_are_errors() {
         assert!(prove(i).is_err(), "{name}");
     }
     prove(&good).unwrap();
+}
+
+#[test]
+fn known_answers_pass_natively() {
+    assert_eq!(lattice_kat(), "ok");
 }

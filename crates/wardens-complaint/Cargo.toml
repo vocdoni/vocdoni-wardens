@@ -1,6 +1,6 @@
 [package]
 name = "complaint"
-description = "Zero-knowledge proof that a warden cannot open an ML-KEM-768 package (proven complaint)"
+description = "Zero-knowledge proof of a warden's ML-KEM-768 decapsulation seed or implicit rejection (proven complaint)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,11 @@ circuit = { workspace = true, features = ["security"] }
 p3-air.workspace = true
 p3-batch-stark.workspace = true
 p3-field.workspace = true
+p3-keccak-air.workspace = true
 p3-lookup.workspace = true
 p3-matrix.workspace = true
 p3-maybe-rayon = "=0.8.0"
+p3-uni-stark.workspace = true
 postcard.workspace = true
 rayon = { version = "1.12", optional = true }
 sha3 = { version = "=0.12.0", default-features = false, features = ["zeroize"] }

@@ -1,25 +1,25 @@
-//! `complaint-bench [--threads <t>] [--kind wrong-h|garbage] [--runs <n>]`: proves and verifies
+//! `complaint-bench [--threads <t>] [--kind seed|malformed] [--runs <n>]`: proves and verifies
 //! one complaint of a fixed warden key and prints its costs. More than one thread needs
 //! `--features parallel`.
 
 use std::time::Instant;
 
 use circuit::config::PROFILE;
-use complaint::native::{PublicKey, encrypt, g, stream_h};
+use complaint::native::{PublicKey, encrypt, g, stream_seed};
 use complaint::proof::{COMPLAINT_BATCH_POW_BITS, Public, Statement};
-use complaint::{prove_complaint, verify_complaint};
+use complaint::{Claim, prove_complaint, verify_complaint};
 use wardens_crypto::{KemDecapsKey, KemSeed};
 
 struct Args {
     threads: Option<usize>,
-    garbage: bool,
+    malformed: bool,
     runs: usize,
 }
 
 fn args() -> Result<Args, String> {
     let mut a = Args {
         threads: None,
-        garbage: false,
+        malformed: false,
         runs: 3,
     };
     let mut it = std::env::args().skip(1);
@@ -29,9 +29,9 @@ fn args() -> Result<Args, String> {
         match flag.as_str() {
             "--threads" => a.threads = Some(v.parse().map_err(|_| bad())?),
             "--kind" => {
-                a.garbage = match v.as_str() {
-                    "wrong-h" => false,
-                    "garbage" => true,
+                a.malformed = match v.as_str() {
+                    "seed" => false,
+                    "malformed" => true,
                     _ => return Err(bad()),
                 }
             }
@@ -79,22 +79,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (k, r) = g(&m, &pk.h_ek);
     let mut ct = encrypt(&pk, &m, &r);
     let (index, ctx) = (3u8, [0xC7u8; 32]);
-    let mut h = stream_h(&k, &ctx, index);
-    if a.garbage {
+    let claim = if a.malformed {
         ct.iter_mut()
             .enumerate()
             .for_each(|(i, b)| *b = (i * 131 + 7) as u8);
+        Claim::Malformed
     } else {
-        h[0] ^= 1;
-    }
+        Claim::Seed(stream_seed(&k, &ctx, index))
+    };
 
-    let p = Public::new(&ek, &ct, index, &ctx, &h)?;
+    let p = Public::new(&ek, &ct, index, &ctx, &claim)?;
     let st = Statement::new(&p)?;
-    let bits = complaint::security::bits(&st);
+    let bits = complaint::security::bits(&st)?;
     println!(
         "profile {PROFILE} (complaint batch PoW {COMPLAINT_BATCH_POW_BITS}), kind {}, threads \
          {threads}, parallel {}, H(ek) {:02x?}",
-        if a.garbage { "garbage" } else { "wrong-h" },
+        if a.malformed { "malformed" } else { "seed" },
         cfg!(feature = "parallel"),
         &pk.h_ek[..4],
     );
@@ -107,10 +107,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut prove_s, mut verify_s, mut bytes) = (Vec::new(), Vec::new(), 0);
     for _ in 0..a.runs {
         let t0 = Instant::now();
-        let proof = prove_complaint(&seed, &ek, &ct, index, &ctx, &h)?;
+        let (proved, proof) = prove_complaint(&seed, &ek, &ct, index, &ctx)?;
         prove_s.push(t0.elapsed().as_secs_f64());
+        if proved != claim {
+            return Err("the prover's claim is not the expected one".into());
+        }
         let t1 = Instant::now();
-        verify_complaint(&ek, &ct, index, &ctx, &h, &proof)?;
+        verify_complaint(&ek, &ct, index, &ctx, &claim, &proof)?;
         verify_s.push(t1.elapsed().as_secs_f64());
         bytes = proof.len();
     }

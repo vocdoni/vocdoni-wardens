@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use ballot::keccak_ref::keccak_f1600;
 use circuit::blind::{BLIND_RING, unmasked_terminal};
-use circuit::config::LOG_BLOWUP;
+use circuit::config::{LOG_BLOWUP, NUM_QUERIES};
 use circuit::stark::StarkError;
 use p3_air::symbolic::AirLayout;
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
@@ -22,6 +22,7 @@ use crate::Val;
 use crate::cpoly::*;
 use crate::groups::with_disabled;
 use crate::hash::*;
+use crate::keccak::*;
 use crate::native::tests::{differential_ciphertexts, encaps, keypair};
 use crate::native::*;
 use crate::proof::*;
@@ -32,11 +33,9 @@ const MIX: [u8; 32] = [0x4D; 32];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// A valid ciphertext with the right `h`: no complaint exists.
+    /// A valid ciphertext: a seed claim.
     Honest,
-    /// A valid ciphertext with one bit of `h` flipped.
-    WrongH,
-    /// 1088 random bytes as the ciphertext.
+    /// 1088 random bytes as the ciphertext: a malformed claim.
     Garbage,
 }
 
@@ -55,13 +54,14 @@ fn fx_with(seed: u8, kind: Kind) -> Fx {
     let mut m = [0u8; 32];
     rng.fill_bytes(&mut m);
     let (mut ct, key) = encaps(&pk, &m);
-    let mut h = stream_h(&key, &CTX, INDEX);
-    match kind {
-        Kind::Honest => {}
-        Kind::WrongH => h[31] ^= 1,
-        Kind::Garbage => rng.fill_bytes(&mut ct),
-    }
-    let p = Public::new(&pk.ek, &ct, INDEX, &CTX, &h).unwrap();
+    let claim = match kind {
+        Kind::Honest => Claim::Seed(stream_seed(&key, &CTX, INDEX)),
+        Kind::Garbage => {
+            rng.fill_bytes(&mut ct);
+            Claim::Malformed
+        }
+    };
+    let p = Public::new(&pk.ek, &ct, INDEX, &CTX, &claim).unwrap();
     Fx {
         seed: seed_k,
         sk,
@@ -83,10 +83,34 @@ impl Fx {
         self.witness().values(&self.p)
     }
 
-    fn prove(&self) -> Result<Vec<u8>, ComplaintError> {
+    fn prove(&self) -> Result<(Claim, Vec<u8>), ComplaintError> {
         let p = &self.p;
-        prove_complaint(&self.seed, &p.pk.ek, &p.ct.bytes, p.index, &p.ctx, &p.h)
+        prove_complaint(&self.seed, &p.pk.ek, &p.ct.bytes, p.index, &p.ctx)
     }
+}
+
+/// `p` with `claim`.
+fn with_claim(p: &Public, claim: Claim) -> Public {
+    Public { claim, ..p.clone() }
+}
+
+/// `X[0..32]` of the stream row of `hv`.
+fn stream_out(hv: &HashValues) -> [u8; 32] {
+    let mut st = hv.inputs[ROW_STREAM];
+    keccak_f1600(&mut st);
+    let bytes: Vec<u8> = st.iter().flat_map(|l| l.to_le_bytes()).collect();
+    bytes[..32].try_into().unwrap()
+}
+
+/// The claim the values support: the seed their stream row outputs if `eqC`, else malformed. A
+/// cheat proves this claim, so only the group it targets can reject it.
+fn fit(p: &Public, cv: &CpolyValues, hv: &HashValues) -> Public {
+    let claim = if cv.eqc {
+        Claim::Seed(stream_out(hv))
+    } else {
+        Claim::Malformed
+    };
+    with_claim(p, claim)
 }
 
 fn traces(p: &Public, cv: &CpolyValues, hv: &HashValues) -> Vec<RowMajorMatrix<Val>> {
@@ -107,6 +131,11 @@ fn run_traces(
 
 fn run(p: &Public, cv: &CpolyValues, hv: &HashValues) -> Result<(), ComplaintError> {
     run_traces(p, traces(p, cv, hv), p)
+}
+
+/// `run` under the claim the values support.
+fn run_fit(p: &Public, cv: &CpolyValues, hv: &HashValues) -> Result<(), ComplaintError> {
+    run(&fit(p, cv, hv), cv, hv)
 }
 
 /// Release: the verifier rejects with `want` in its error. Debug: the prover may panic first.
@@ -146,8 +175,7 @@ fn qinv() -> Val {
     Val::from_i64(Q).inverse()
 }
 
-/// The Encrypt PRF rows' outputs become T_cpoly's noise; the re-encryption and `eqH` follow
-/// `inputs`.
+/// The Encrypt PRF rows' outputs become T_cpoly's noise; the re-encryption follows `inputs`.
 fn sync(p: &Public, cv: &mut CpolyValues, inputs: Vec<[u64; 25]>) -> HashValues {
     for n in 0..PRF_CALLS {
         let mut st = inputs[ROW_G + 1 + n];
@@ -157,9 +185,9 @@ fn sync(p: &Public, cv: &mut CpolyValues, inputs: Vec<[u64; 25]>) -> HashValues 
         cv.noise[n] = cbd2(&cv.prf[n]);
     }
     cv.enc_part(&p.pk, &p.ct);
-    let hv = HashValues::new(&p.hash_air(), Zeroizing::new(inputs));
-    cv.eqh = hv.eqh;
-    hv
+    HashValues {
+        inputs: Zeroizing::new(inputs),
+    }
 }
 
 /// The rows of warden `f` absorbing `m`, `r'`, `K'`.
@@ -211,92 +239,81 @@ fn set_limb(st: &mut [u64; 25], j: usize, v: u64) {
 
 // --- complaints through the public API ---
 
+/// An honest ciphertext: the claim is the seed of the voter's `K`, the one `wardens_crypto`
+/// derives from ml-kem's Decaps, and the proof verifies for that claim only.
 #[test]
-fn wrong_h_is_a_valid_complaint() {
-    let f = fx(Kind::WrongH);
-    let (cv, hv) = f.values();
-    assert!(cv.eqc && !hv.eqh && cv.in_range());
-    let proof = f.prove().unwrap();
+fn seed_claim_reveals_the_seed_of_the_decapsulated_key() {
+    let f = fx(Kind::Honest);
+    let (cv, _) = f.values();
+    assert!(cv.eqc && cv.in_range());
+    let (claim, proof) = f.prove().unwrap();
+    let wct = wardens_crypto::Ciphertext::from_slice(&f.p.ct.bytes).unwrap();
+    let key = KemDecapsKey::from_seed(&f.seed).decaps(&wct);
+    let want = wardens_crypto::lattice_seed(&key, &CTX, INDEX);
+    assert_eq!(key.as_bytes(), &f.key);
+    assert_eq!(claim, Claim::Seed(*want));
     let p = &f.p;
-    verify_complaint(&p.pk.ek, &p.ct.bytes, INDEX, &CTX, &p.h, &proof).unwrap();
-    // Every other public input is another statement, whose transcript the proof does not match.
+    let v = |c: &Claim| verify_complaint(&p.pk.ek, &p.ct.bytes, INDEX, &CTX, c, &proof);
+    v(&claim).unwrap();
+    let mut other = *want;
+    other[0] ^= 1;
+    assert!(v(&Claim::Seed(other)).is_err(), "another seed");
+    assert!(v(&Claim::Malformed).is_err(), "claimed malformed");
+}
+
+/// A garbage ciphertext: a malformed claim, which no seed claim (the fallback key's included)
+/// can reuse.
+#[test]
+fn garbage_ciphertext_is_a_malformed_claim() {
+    let f = fx(Kind::Garbage);
+    let (cv, _) = f.values();
+    assert!(!cv.eqc && cv.in_range());
+    let (claim, proof) = f.prove().unwrap();
+    assert_eq!(claim, Claim::Malformed);
+    let p = &f.p;
+    let v = |c: &Claim| verify_complaint(&p.pk.ek, &p.ct.bytes, INDEX, &CTX, c, &proof);
+    v(&claim).unwrap();
+    let wct = wardens_crypto::Ciphertext::from_slice(&p.ct.bytes).unwrap();
+    let fallback = KemDecapsKey::from_seed(&f.seed).decaps(&wct);
+    let fallback = wardens_crypto::lattice_seed(&fallback, &CTX, INDEX);
+    assert!(v(&Claim::Seed(*fallback)).is_err(), "the fallback seed");
+    assert!(v(&Claim::Seed([0; 32])).is_err(), "the zero seed");
+}
+
+/// Every other public input is another statement, whose transcript the proof does not match.
+#[test]
+fn statement_binds_seed_ctx_index_ct_key_and_claim() {
+    let (p, proof) = proved();
+    let Claim::Seed(seed) = p.claim else {
+        panic!("a seed claim")
+    };
     let (_, other_pk) = keypair(30);
-    let mut h2 = p.h;
-    h2[0] ^= 1;
+    let mut seed2 = seed;
+    seed2[31] ^= 1;
     let mut ct2 = p.ct.bytes.clone();
     ct2[100] ^= 1;
-    let v = |ek: &[u8], ct: &[u8], i: u8, ctx: &[u8; 32], h: &[u8; 32]| {
-        verify_complaint(ek, ct, i, ctx, h, &proof)
+    let v = |ek: &[u8], ct: &[u8], i: u8, ctx: &[u8; 32], c: &Claim| {
+        verify_complaint(ek, ct, i, ctx, c, proof)
     };
+    let (ek, ct, claim) = (&p.pk.ek, &p.ct.bytes, &p.claim);
+    v(ek, ct, INDEX, &CTX, claim).unwrap();
     for (what, r) in [
-        ("h", v(&p.pk.ek, &p.ct.bytes, INDEX, &CTX, &h2)),
-        ("ctx", v(&p.pk.ek, &p.ct.bytes, INDEX, &[1; 32], &p.h)),
-        ("index", v(&p.pk.ek, &p.ct.bytes, INDEX + 1, &CTX, &p.h)),
-        ("ciphertext", v(&p.pk.ek, &ct2, INDEX, &CTX, &p.h)),
-        ("key", v(&other_pk.ek, &p.ct.bytes, INDEX, &CTX, &p.h)),
+        ("seed", v(ek, ct, INDEX, &CTX, &Claim::Seed(seed2))),
+        ("ctx", v(ek, ct, INDEX, &[1; 32], claim)),
+        ("index", v(ek, ct, INDEX + 1, &CTX, claim)),
+        ("ciphertext", v(ek, &ct2, INDEX, &CTX, claim)),
+        ("key", v(&other_pk.ek, ct, INDEX, &CTX, claim)),
+        ("claim", v(ek, ct, INDEX, &CTX, &Claim::Malformed)),
     ] {
         assert!(matches!(r, Err(ComplaintError::Stark(_))), "{what}: {r:?}");
     }
     assert!(matches!(
-        v(&p.pk.ek, &p.ct.bytes, 0, &CTX, &p.h),
+        v(ek, ct, 0, &CTX, claim),
         Err(ComplaintError::Index)
     ));
-}
-
-#[test]
-fn garbage_ciphertext_is_a_valid_complaint() {
-    let f = fx(Kind::Garbage);
-    // The warden's real decapsulation (ml-kem, implicit rejection) does not reproduce h.
-    let wct = wardens_crypto::Ciphertext::from_slice(&f.p.ct.bytes).unwrap();
-    let key = KemDecapsKey::from_seed(&f.seed).decaps(&wct);
-    assert_ne!(stream_h(key.as_bytes(), &CTX, INDEX), f.p.h);
-    let (cv, hv) = f.values();
-    assert!(!cv.eqc && !hv.eqh);
-    let proof = f.prove().unwrap();
-    let p = &f.p;
-    verify_complaint(&p.pk.ek, &p.ct.bytes, INDEX, &CTX, &p.h, &proof).unwrap();
-}
-
-/// The prover refuses; a forced proof satisfies every constraint but `eqC·eqH = 0`.
-#[test]
-fn honest_package_has_no_complaint() {
-    let f = fx(Kind::Honest);
-    assert!(matches!(f.prove(), Err(ComplaintError::Opens)));
-    let (cv, hv) = f.values();
-    assert!(cv.eqc && hv.eqh);
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-}
-
-#[test]
-fn kill_cp_notboth_honest_package_verifies() {
-    let f = fx(Kind::Honest);
-    let (cv, hv) = f.values();
-    kill(&[CP_NOTBOTH], || run(&f.p, &cv, &hv));
-}
-
-/// A voter copies an honest ciphertext into its own package (another ctx) with the honest `h`:
-/// the complaint is valid and carries none of the secrets the copy decapsulates to.
-#[test]
-fn copied_ciphertext_is_a_valid_complaint_revealing_nothing() {
-    let honest = fx(Kind::Honest);
-    let (ek, ct, h) = (&honest.p.pk.ek, &honest.p.ct.bytes, honest.p.h);
-    let ctx2 = [0x99; 32];
-    let proof = prove_complaint(&honest.seed, ek, ct, INDEX, &ctx2, &h).unwrap();
-    verify_complaint(ek, ct, INDEX, &ctx2, &h, &proof).unwrap();
-    let p2 = Public::new(ek, ct, INDEX, &ctx2, &h).unwrap();
-    let st = Statement::new(&p2).unwrap();
-    assert_eq!(st.pvs[0].len(), CPOLY_PUBLIC_VALUES);
-    assert!(st.pvs[1].is_empty() && st.pvs[2].is_empty());
-    let w = Witness::new(&p2, honest.sk.clone());
-    assert_eq!(w.kp, honest.key, "the copy decapsulates to the honest K");
-    for (what, secret) in [
-        ("m'", w.m),
-        ("K'", w.kp),
-        ("r'", w.rp),
-        ("stream(K', ctx2)", stream_h(&w.kp, &ctx2, INDEX)),
-    ] {
-        assert!(!proof.windows(16).any(|x| x == &secret[..16]), "{what}");
-    }
+    let a = with_claim(p, Claim::Seed(seed2)).digest();
+    let b = with_claim(p, Claim::Malformed).digest();
+    assert!(a != p.digest() && b != p.digest() && a != b);
 }
 
 /// The differential ciphertexts: the trace's `eqC` and the G row's `K'` against ml-kem's Decaps.
@@ -307,7 +324,7 @@ fn decaps_differential_in_the_circuit() {
     let sk = SecretKey::from_seed(&seed, &pk).unwrap();
     let dk = KemDecapsKey::from_seed(&seed);
     for (what, ct) in differential_ciphertexts(&pk, &other) {
-        let p = Public::new(&pk.ek, &ct, INDEX, &CTX, &[0x5A; 32]).unwrap();
+        let p = Public::new(&pk.ek, &ct, INDEX, &CTX, &Claim::Malformed).unwrap();
         let (cv, hv) = Witness::new(&p, sk.clone()).values(&p);
         let t = traces(&p, &cv, &hv);
         let eqc = t[0].values[EQC] == Val::ONE;
@@ -327,43 +344,120 @@ fn decaps_differential_in_the_circuit() {
 }
 
 #[test]
-fn tie_and_all_ff_ciphertexts_are_valid_complaints() {
+fn tie_and_all_ff_ciphertexts_are_malformed_claims() {
     let (seed, pk) = keypair(22);
     let (_, other) = keypair(23);
     for (what, ct) in differential_ciphertexts(&pk, &other) {
         if what != "decompress ties" && what != "all 0xFF" {
             continue;
         }
-        let h = [0x5A; 32];
-        let proof = prove_complaint(&seed, &pk.ek, &ct, INDEX, &CTX, &h).unwrap();
-        verify_complaint(&pk.ek, &ct, INDEX, &CTX, &h, &proof).unwrap();
+        let (claim, proof) = prove_complaint(&seed, &pk.ek, &ct, INDEX, &CTX).unwrap();
+        assert_eq!(claim, Claim::Malformed, "{what}");
+        verify_complaint(&pk.ek, &ct, INDEX, &CTX, &claim, &proof).unwrap();
     }
 }
 
 #[test]
 fn prove_refuses_another_key_index_0_or_a_bad_ciphertext() {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let (other, _) = keypair(31);
     let p = &f.p;
-    let r = prove_complaint(&other, &p.pk.ek, &p.ct.bytes, INDEX, &CTX, &p.h);
+    let r = prove_complaint(&other, &p.pk.ek, &p.ct.bytes, INDEX, &CTX);
     assert!(matches!(
         r,
         Err(ComplaintError::Native(NativeError::KeyMismatch))
     ));
-    let r = prove_complaint(&f.seed, &p.pk.ek, &p.ct.bytes, 0, &CTX, &p.h);
+    let r = prove_complaint(&f.seed, &p.pk.ek, &p.ct.bytes, 0, &CTX);
     assert!(matches!(r, Err(ComplaintError::Index)));
-    let r = prove_complaint(&f.seed, &p.pk.ek, &p.ct.bytes[1..], INDEX, &CTX, &p.h);
+    let r = prove_complaint(&f.seed, &p.pk.ek, &p.ct.bytes[1..], INDEX, &CTX);
     assert!(matches!(r, Err(ComplaintError::Native(NativeError::Ct))));
+}
+
+// --- CP-CLAIM, CG-CLAIM: the claim against the flag and the stream ---
+
+/// A seed claim about a garbage ciphertext with the seed of its `K'`: the stream matches, `eqC`
+/// is 0, which only `CP-CLAIM` refuses.
+fn seed_claim_without_reencryption() -> (Public, Box<CpolyValues>, HashValues) {
+    let f = fx(Kind::Garbage);
+    let (cv, hv) = f.values();
+    assert!(!cv.eqc);
+    let p = with_claim(&f.p, Claim::Seed(stream_out(&hv)));
+    (p, cv, hv)
+}
+
+#[test]
+fn neg_cp_claim_seed_claim_without_reencryption() {
+    let (p, cv, hv) = seed_claim_without_reencryption();
+    assert_rejected(|| run(&p, &cv, &hv), OOD);
+}
+
+#[test]
+fn kill_cp_claim_seed_claim_without_reencryption_verifies() {
+    let (p, cv, hv) = seed_claim_without_reencryption();
+    kill(&[CP_CLAIM], || run(&p, &cv, &hv));
+}
+
+/// A malformed claim about an honest ciphertext (the censorship attempt): `eqC` is 1.
+fn malformed_but_reencrypts() -> (Public, Box<CpolyValues>, HashValues) {
+    let f = fx(Kind::Honest);
+    let (cv, hv) = f.values();
+    assert!(cv.eqc);
+    (with_claim(&f.p, Claim::Malformed), cv, hv)
+}
+
+#[test]
+fn neg_cp_claim_malformed_but_reencrypts() {
+    let (p, cv, hv) = malformed_but_reencrypts();
+    assert_rejected(|| run(&p, &cv, &hv), OOD);
+}
+
+#[test]
+fn kill_cp_claim_malformed_but_reencrypts_verifies() {
+    let (p, cv, hv) = malformed_but_reencrypts();
+    kill(&[CP_CLAIM], || run(&p, &cv, &hv));
+}
+
+/// A seed claim about an honest ciphertext with one bit of the seed flipped.
+fn wrong_seed() -> (Public, Box<CpolyValues>, HashValues) {
+    let f = fx(Kind::Honest);
+    let (cv, hv) = f.values();
+    let mut seed = stream_out(&hv);
+    seed[3] ^= 1;
+    (with_claim(&f.p, Claim::Seed(seed)), cv, hv)
+}
+
+#[test]
+fn neg_cg_claim_wrong_seed() {
+    let (p, cv, hv) = wrong_seed();
+    assert_rejected(|| run(&p, &cv, &hv), OOD);
+}
+
+#[test]
+fn kill_cg_claim_wrong_seed_verifies() {
+    let (p, cv, hv) = wrong_seed();
+    kill(&[CG_CLAIM], || run(&p, &cv, &hv));
 }
 
 // --- wire, zero knowledge, soundness bits ---
 
-/// One proved complaint, shared.
+/// One proved seed claim, shared.
 fn proved() -> &'static (Public, Vec<u8>) {
     static P: OnceLock<(Public, Vec<u8>)> = OnceLock::new();
     P.get_or_init(|| {
-        let f = fx(Kind::WrongH);
-        let proof = f.prove().unwrap();
+        let f = fx(Kind::Honest);
+        let (claim, proof) = f.prove().unwrap();
+        assert_eq!(claim, f.p.claim);
+        (f.p.clone(), proof)
+    })
+}
+
+/// One proved malformed claim, shared.
+fn proved_malformed() -> &'static (Public, Vec<u8>) {
+    static P: OnceLock<(Public, Vec<u8>)> = OnceLock::new();
+    P.get_or_init(|| {
+        let f = fx(Kind::Garbage);
+        let (claim, proof) = f.prove().unwrap();
+        assert_eq!(claim, f.p.claim);
         (f.p.clone(), proof)
     })
 }
@@ -403,8 +497,8 @@ fn wire_is_strict() {
     let (p, proof) = proved();
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
-    // The ballot and tally versions, and the reserved complaint byte.
-    for version in [circuit::wire::PROOF_VERSION, 0x54, 0x53, 0x63] {
+    // The ballot versions and the reserved complaint bytes.
+    for version in [circuit::wire::PROOF_VERSION, 0x16, 0x63, 0x64] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(
@@ -426,11 +520,24 @@ fn wire_is_strict() {
     ));
 }
 
+/// A valid proof relabelled with the reserved complaint version `0x64`.
+#[test]
+fn old_complaint_proof_version_is_refused() {
+    let (p, proof) = proved();
+    let mut old = proof.clone();
+    old[0] = 0x64;
+    assert!(matches!(
+        verify_complaint(&p.pk.ek, &p.ct.bytes, p.index, &p.ctx, &p.claim, &old),
+        Err(ComplaintError::Wire("unsupported version"))
+    ));
+}
+
 /// Truncations and byte flips of a valid proof are refused, and never by a panic.
 #[test]
 fn mutated_proofs_never_panic() {
     let (p, proof) = proved();
-    let v = |bytes: &[u8]| verify_complaint(&p.pk.ek, &p.ct.bytes, p.index, &p.ctx, &p.h, bytes);
+    let v =
+        |bytes: &[u8]| verify_complaint(&p.pk.ek, &p.ct.bytes, p.index, &p.ctx, &p.claim, bytes);
     let refused = |bytes: &[u8], what: &str| match v(bytes) {
         Ok(()) => panic!("{what}: accepted"),
         Err(ComplaintError::Panic) => panic!("{what}: panicked"),
@@ -451,8 +558,8 @@ fn mutated_proofs_never_panic() {
 
 #[test]
 fn two_proofs_of_one_complaint_differ() {
-    let f = fx(Kind::WrongH);
-    let (a, b) = (f.prove().unwrap(), f.prove().unwrap());
+    let f = fx(Kind::Honest);
+    let (a, b) = (f.prove().unwrap().1, f.prove().unwrap().1);
     assert_ne!(a, b);
     verify_public(&f.p, &a).unwrap();
     verify_public(&f.p, &b).unwrap();
@@ -462,7 +569,7 @@ fn two_proofs_of_one_complaint_differ() {
 /// observer could recompute from a guessed witness; with the ring off they are equal.
 #[test]
 fn terminals_are_masked() {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let (cv, hv) = f.values();
     let proved = || {
         let st = Statement::new(&f.p).unwrap();
@@ -493,8 +600,9 @@ fn complaint_keeps_100_bits() {
     let st = Statement::new(&proved().0).unwrap();
     assert_eq!(st.heights, [256, 128, 512]);
     assert_eq!(COMPLAINT_BATCH_POW_BITS, 1);
-    let b = crate::security::bits(&st);
-    let none = crate::security::bits_with(&st, 0);
+    let lookups = st.setup().unwrap().common.lookups;
+    let b = crate::security::bits_with(&st, &lookups, COMPLAINT_BATCH_POW_BITS, NUM_QUERIES);
+    let none = crate::security::bits_with(&st, &lookups, 0, NUM_QUERIES);
     eprintln!(
         "{} batch PoW {COMPLAINT_BATCH_POW_BITS}: {b}; without: {none}",
         circuit::config::PROFILE
@@ -504,10 +612,43 @@ fn complaint_keeps_100_bits() {
     assert!(b.conjectured >= 101.0, "{b}");
 }
 
+/// Both relations, Seed and Malformed (their only difference is the claim's constraints), from
+/// the real AIRs, the setup's packed lookups and the deployed grinding: finite conjectured bits
+/// `>= 100` and proven list-decoding bits `>= 59`, the measured quotient chunks are the ones a
+/// proof commits, and one FRI query fewer fails. Individual-proof classical estimates only.
+#[test]
+fn security_report_meets_thresholds() {
+    use crate::security::{MIN_CONJECTURED_BITS, MIN_PROVEN_BITS, bits, bits_with};
+    for (what, (p, proof)) in [("seed", proved()), ("malformed", proved_malformed())] {
+        let st = Statement::new(p).unwrap();
+        let b = bits(&st).unwrap();
+        eprintln!(
+            "{} complaint {what}: {b}; heights {:?}",
+            circuit::config::PROFILE,
+            st.heights
+        );
+        assert!(b.meets_thresholds(), "{what}: {b}");
+        assert!(b.conjectured >= MIN_CONJECTURED_BITS && b.conjectured.is_finite());
+        assert!(b.proven >= MIN_PROVEN_BITS && b.proven.is_finite());
+        assert!(b.quotient_chunks <= 1 << LOG_BLOWUP, "{what}: {b}");
+        let committed = (decode_proof(proof).unwrap().opened_values.instances.iter())
+            .map(|i| i.base_opened_values.quotient_chunks.len())
+            .max();
+        assert_eq!(committed, Some(b.quotient_chunks), "{what}");
+        let lookups = st.setup().unwrap().common.lookups;
+        let fewer = bits_with(&st, &lookups, COMPLAINT_BATCH_POW_BITS, NUM_QUERIES - 1);
+        assert!(
+            !fewer.meets_thresholds(),
+            "{what}, one query fewer: {fewer}"
+        );
+    }
+}
+
 #[test]
 fn constraint_degree_at_most_3() {
     let st = Statement::new(&proved().0).unwrap();
-    for t in &st.tables[..2] {
+    // T_hash's highest are the CG-CLAIM and constant-limb selections, of degree 2.
+    for (t, want) in st.tables[..2].iter().zip([3, 2]) {
         let sym = InteractionSymbolicBuilder::<Val, circuit::config::Challenge>::from_air(
             t,
             AirLayout::from_air::<Val>(t),
@@ -517,7 +658,7 @@ fn constraint_degree_at_most_3() {
             .iter()
             .map(|c| c.degree_multiple())
             .max();
-        assert_eq!(max, Some(3));
+        assert_eq!(max, Some(want));
     }
 }
 
@@ -539,7 +680,7 @@ fn quotient_chunks_fit_the_fri_rate() {
 #[test]
 fn keygen_rows_match_ml_kem() {
     use ml_kem::kem::KeyExport;
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let (cv, hv) = f.values();
     let t = traces(&f.p, &cv, &hv);
     let kg = &t[1].values[ROW_KG * t[1].width..];
@@ -559,22 +700,21 @@ fn keygen_rows_match_ml_kem() {
     assert_eq!(ek, dk.encapsulation_key().to_bytes().as_slice());
 }
 
-/// Warden `f`'s statement with `ek = ρ_f || NTT(A_f·s + e)` for `(s, e)` given, a fresh valid
-/// ciphertext to it and a wrong `h`.
+/// Warden `f`'s statement with `ek = ρ_f || NTT(A_f·s + e)` for `(s, e)` given and a fresh valid
+/// ciphertext to it.
 fn with_key(f: &Fx, s: &[Poly; K], e: &[Poly; K], sk: SecretKey) -> Fx {
     with_ek(f, ek_from(&f.p.pk.rho, &f.p.pk.a, s, e), sk)
 }
 
-/// Warden `f`'s seed and `sk` under `ek`, a fresh valid ciphertext to it and a wrong `h`.
+/// Warden `f`'s seed and `sk` under `ek` and a fresh valid ciphertext to it, with its seed claim.
 fn with_ek(f: &Fx, ek: Vec<u8>, sk: SecretKey) -> Fx {
     let pk = PublicKey::from_bytes(&ek).unwrap();
     let (ct, key) = encaps(&pk, &[3; 32]);
-    let mut h = stream_h(&key, &CTX, INDEX);
-    h[0] ^= 1;
+    let claim = Claim::Seed(stream_seed(&key, &CTX, INDEX));
     Fx {
         seed: KemSeed::from_bytes(f.seed.as_bytes()),
         sk,
-        p: Public::new(&ek, &ct, INDEX, &CTX, &h).unwrap(),
+        p: Public::new(&ek, &ct, INDEX, &CTX, &claim).unwrap(),
         key,
     }
 }
@@ -583,18 +723,18 @@ fn with_ek(f: &Fx, ek: Vec<u8>, sk: SecretKey) -> Fx {
 /// KeyGen's `ρ` (wrong `d`).
 #[test]
 fn neg_cg_rho_wrong_d() {
-    let (f, o) = (fx(Kind::WrongH), fx_with(24, Kind::WrongH));
+    let (f, o) = (fx(Kind::Honest), fx_with(24, Kind::Honest));
     let c = with_key(&f, &o.sk.s, &o.sk.e, o.sk.clone());
     let (cv, hv) = c.values();
     assert!(cv.in_range());
-    assert_rejected(|| run(&c.p, &cv, &hv), OOD);
-    kill(&[CG_RHO], || run(&c.p, &cv, &hv));
+    assert_rejected(|| run_fit(&c.p, &cv, &hv), OOD);
+    kill(&[CG_RHO], || run_fit(&c.p, &cv, &hv));
 }
 
 /// Warden 21's `d` under an `ek` with its `ρ` but warden 24's `t` (ek from another `d`): only
 /// the key identity fails.
 fn t_not_from_d() -> Fx {
-    let (f, o) = (fx(Kind::WrongH), fx_with(24, Kind::WrongH));
+    let (f, o) = (fx(Kind::Honest), fx_with(24, Kind::Honest));
     with_key(&f, &o.sk.s, &o.sk.e, f.sk.clone())
 }
 
@@ -602,8 +742,8 @@ fn t_not_from_d() -> Fx {
 fn neg_cp_key_t_not_from_d() {
     let c = t_not_from_d();
     let (cv, hv) = c.values();
-    assert_rejected(|| run(&c.p, &cv, &hv), OOD);
-    kill(&[CP_KEY], || run(&c.p, &cv, &hv));
+    assert_rejected(|| run_fit(&c.p, &cv, &hv), OOD);
+    kill(&[CP_KEY], || run_fit(&c.p, &cv, &hv));
 }
 
 /// The same `t` hidden by key quotients solved in `F_p`: the warden's `s` with a `t` it did
@@ -624,7 +764,7 @@ fn free_q1() -> (Public, Vec<RowMajorMatrix<Val>>) {
         }
     }
     derive(st.cpoly(), &mut t[0]);
-    (c.p, t)
+    (fit(&c.p, &cv, &hv), t)
 }
 
 #[test]
@@ -641,27 +781,27 @@ fn kill_cp_q1_free_quotient_hides_a_foreign_t_verifies() {
 
 #[test]
 fn neg_cp_key_quotient_off_by_one() {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let (mut cv, hv) = f.values();
     cv.q1[1][40] += 1;
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CP_KEY], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+    kill(&[CP_KEY], || run_fit(&f.p, &cv, &hv));
 }
 
 /// Another warden's `d` under this warden's `ek`: KeyGen's `ρ` and the key identity fail.
 #[test]
 fn neg_another_wardens_d() {
-    let f = fx(Kind::WrongH);
-    let other = fx_with(24, Kind::WrongH);
+    let f = fx(Kind::Honest);
+    let other = fx_with(24, Kind::Honest);
     let (cv, hv) = Witness::new(&f.p, other.sk.clone()).values(&f.p);
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CG_RHO, CP_KEY], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+    kill(&[CG_RHO, CP_KEY], || run_fit(&f.p, &cv, &hv));
 }
 
 /// A key outside CBD: `s_0` one larger at a coefficient whose KeyGen nibble `(0, 1, b2, b3)` is
 /// re-encoded `(2, 0, b2, b3)`, under the `ek` of that `s`. Only the bit check fails.
 fn key_cbd_bit_two() -> (Public, Vec<RowMajorMatrix<Val>>) {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let (cv0, _) = f.values();
     let slot = PRF_CALLS;
     let nib = |m: usize| (cv0.prf[slot][m / 2] >> (4 * (m % 2))) & 15;
@@ -681,7 +821,7 @@ fn key_cbd_bit_two() -> (Public, Vec<RowMajorMatrix<Val>>) {
     *cp_cell(&mut t[0], m, RB + 4 * slot) = Val::TWO;
     *cp_cell(&mut t[0], m, RB + 4 * slot + 1) = Val::ZERO;
     derive(st.cpoly(), &mut t[0]);
-    (c.p.clone(), t)
+    (fit(&c.p, &cv, &hv), t)
 }
 
 #[test]
@@ -701,7 +841,7 @@ fn kill_cp_cbd_key_outside_cbd_verifies() {
 /// `b = 2` at a coefficient whose bit and next bit are 0, `y` and `q2` moved by one: the
 /// decryption identity holds and the `m'` limb carries the next bit instead.
 fn bit_two() -> (Public, Box<CpolyValues>, HashValues) {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let w = f.witness();
     let (mut cv, _) = f.values();
     let m = (0..N)
@@ -719,13 +859,13 @@ fn bit_two() -> (Public, Box<CpolyValues>, HashValues) {
 #[test]
 fn neg_cp_bit_m_bit_two() {
     let (p, cv, hv) = bit_two();
-    assert_rejected(|| run(&p, &cv, &hv), OOD);
+    assert_rejected(|| run_fit(&p, &cv, &hv), OOD);
 }
 
 #[test]
 fn kill_cp_bit_m_bit_two_verifies() {
     let (p, cv, hv) = bit_two();
-    kill(&[CP_BIT], || run(&p, &cv, &hv));
+    kill(&[CP_BIT], || run_fit(&p, &cv, &hv));
 }
 
 /// A bit 1 re-claimed as 0 with `y` moved by `⌈q/2⌋`: `y + 832` still fits 11 bits but exceeds
@@ -748,13 +888,13 @@ fn rounded_down() -> (Public, Box<CpolyValues>, HashValues) {
 #[test]
 fn neg_cp_rnd_bit_rounded_down() {
     let (p, cv, hv) = rounded_down();
-    assert_rejected(|| run(&p, &cv, &hv), OOD);
+    assert_rejected(|| run_fit(&p, &cv, &hv), OOD);
 }
 
 #[test]
 fn kill_cp_rnd_bit_rounded_down_verifies() {
     let (p, cv, hv) = rounded_down();
-    kill(&[CP_RND], || run(&p, &cv, &hv));
+    kill(&[CP_RND], || run_fit(&p, &cv, &hv));
 }
 
 /// A bit 0 re-claimed as 1 with `y` moved by `−⌈q/2⌋` below −832, stored as free cells.
@@ -775,13 +915,14 @@ fn neg_cp_rnd_bit_rounded_up() {
     set_free(&mut t[0], m, YB, 11, y);
     set_free(&mut t[0], m, YS, 11, Val::from_i64(1663) - y);
     derive(st.cpoly(), &mut t[0]);
-    assert_rejected(|| run_traces(&f.p, t.clone(), &f.p), OOD);
-    kill(&[CP_RND], || run_traces(&f.p, t, &f.p));
+    let p = fit(&f.p, &cv, &hv);
+    assert_rejected(|| run_traces(&p, t.clone(), &p), OOD);
+    kill(&[CP_RND], || run_traces(&p, t, &p));
 }
 
 /// A flipped bit with `y` kept and `q2` solved in `F_p`.
 fn free_q2() -> (Public, Vec<RowMajorMatrix<Val>>) {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let w = f.witness();
     let (mut cv, _) = f.values();
     let m = 77;
@@ -795,7 +936,7 @@ fn free_q2() -> (Public, Vec<RowMajorMatrix<Val>>) {
     let q2 = Val::from_i64(wm - HALF_Q * cv.b[m] - cv.y[m]) * qinv() + Val::from_i64(Q_OFFSET);
     set_free(&mut t[0], m, Q2B, QBITS, q2);
     derive(st.cpoly(), &mut t[0]);
-    (f.p.clone(), t)
+    (fit(&f.p, &cv, &hv), t)
 }
 
 #[test]
@@ -812,17 +953,17 @@ fn kill_cp_q2_free_quotient_flips_a_bit_verifies() {
 
 #[test]
 fn neg_cp_dec_quotient_off_by_one() {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let (mut cv, hv) = f.values();
     cv.q2[200] += 1;
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CP_DEC], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+    kill(&[CP_DEC], || run_fit(&f.p, &cv, &hv));
 }
 
 /// A wrong `m'` bit with `y`, `q2` kept (both in range): only the decryption identity fails.
 #[test]
 fn neg_cp_dec_wrong_m_bit() {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let w = f.witness();
     let (mut cv, _) = f.values();
     let m = (0..N)
@@ -832,8 +973,8 @@ fn neg_cp_dec_wrong_m_bit() {
     let mut m2 = w.m;
     m2[m / 8] |= 1 << (m % 8);
     let hv = regen(&f, &mut cv, &m2);
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CP_DEC], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+    kill(&[CP_DEC], || run_fit(&f.p, &cv, &hv));
 }
 
 // --- CP-M, CP-CBD: the limbs T_cpoly exchanges with T_hash ---
@@ -841,7 +982,7 @@ fn neg_cp_dec_wrong_m_bit() {
 /// G absorbs `m'` with limb 3 plus one, and T_cpoly sends that limb although its bits differ.
 #[test]
 fn neg_cp_m_limb_not_the_bits() {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let w = f.witness();
     let (mut cv, _) = f.values();
     let limb = u16::from_le_bytes([w.m[6], w.m[7]]);
@@ -852,14 +993,15 @@ fn neg_cp_m_limb_not_the_bits() {
     let mut t = traces(&f.p, &cv, &hv);
     // Limb 3 ends on row m = 48, where its sum is sent.
     *cp_cell(&mut t[0], 48, MW) += Val::ONE;
-    assert_rejected(|| run_traces(&f.p, t.clone(), &f.p), OOD);
-    kill(&[CP_M], || run_traces(&f.p, t, &f.p));
+    let p = fit(&f.p, &cv, &hv);
+    assert_rejected(|| run_traces(&p, t.clone(), &p), OOD);
+    kill(&[CP_M], || run_traces(&p, t, &p));
 }
 
 /// A CBD nibble `(0, 1, b2, b3)` re-encoded as `(2, 0, b2, b3)`: the limb is unchanged, the
 /// noise coefficient grows by one.
 fn cbd_bit_two() -> (Public, Vec<RowMajorMatrix<Val>>) {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let (mut cv, hv) = f.values();
     let nib = |n: usize, m: usize| (cv.prf[n][m / 2] >> (4 * (m % 2))) & 15;
     let (n, m) = (0..PRF_CALLS * N)
@@ -873,7 +1015,7 @@ fn cbd_bit_two() -> (Public, Vec<RowMajorMatrix<Val>>) {
     *cp_cell(&mut t[0], m, RB + 4 * n) = Val::TWO;
     *cp_cell(&mut t[0], m, RB + 4 * n + 1) = Val::ZERO;
     derive(st.cpoly(), &mut t[0]);
-    (f.p.clone(), t)
+    (fit(&f.p, &cv, &hv), t)
 }
 
 #[test]
@@ -892,7 +1034,7 @@ fn kill_cp_cbd_bit_two_verifies() {
 /// output, is still what it sends.
 #[test]
 fn neg_cp_pw_limb_not_the_nibbles() {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let (mut cv, hv) = f.values();
     let st = Statement::new(&f.p).unwrap();
     let mut t = st.traces(&cv, &hv);
@@ -903,8 +1045,9 @@ fn neg_cp_pw_limb_not_the_nibbles() {
     let mut t = st.traces(&cv, &hv);
     // Limb 1 (coefficients 4..7) ends on row m = 4.
     *cp_cell(&mut t[0], 4, PW) = sent;
-    assert_rejected(|| run_traces(&f.p, t.clone(), &f.p), OOD);
-    kill(&[CP_PW], || run_traces(&f.p, t, &f.p));
+    let p = fit(&f.p, &cv, &hv);
+    assert_rejected(|| run_traces(&p, t.clone(), &p), OOD);
+    kill(&[CP_PW], || run_traces(&p, t, &p));
 }
 
 // --- CP-UR, CP-QU, CP-ENCU, CP-CU and their v twins: c' = Encrypt(ek, m', r') ---
@@ -919,7 +1062,7 @@ fn groups_of(x: usize) -> [&'static str; 4] {
 
 /// Polynomial `x` (`u_0` or `v`) stored as `val + q` with the quotient one smaller.
 fn non_canonical(x: usize) -> (Public, Box<CpolyValues>, HashValues) {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let (mut cv, hv) = f.values();
     let cb = cblk(x);
     let m = (0..N)
@@ -935,15 +1078,15 @@ fn non_canonical(x: usize) -> (Public, Box<CpolyValues>, HashValues) {
 fn neg_cp_ur_vr_value_plus_q() {
     for x in [0, K] {
         let (p, cv, hv) = non_canonical(x);
-        assert_rejected(|| run(&p, &cv, &hv), OOD);
-        kill(&[groups_of(x)[0]], || run(&p, &cv, &hv));
+        assert_rejected(|| run_fit(&p, &cv, &hv), OOD);
+        kill(&[groups_of(x)[0]], || run_fit(&p, &cv, &hv));
     }
 }
 
 /// Polynomial `x` moved by one at a coefficient with its quotient solved in `F_p`, compressed
 /// anew.
 fn free_quotient(x: usize) -> (Public, Vec<RowMajorMatrix<Val>>) {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let (mut cv, hv) = f.values();
     let m = (0..N).find(|&m| cv.val[x][m] < Q - 1).unwrap();
     let d = cblk(x).d;
@@ -956,7 +1099,7 @@ fn free_quotient(x: usize) -> (Public, Vec<RowMajorMatrix<Val>>) {
     let quot = Val::from_i64(cv.quot[x][m] + Q_OFFSET) - qinv();
     set_free(&mut t[0], m, cblk(x).quot, QBITS, quot);
     derive(st.cpoly(), &mut t[0]);
-    (f.p.clone(), t)
+    (fit(&f.p, &cv, &hv), t)
 }
 
 #[test]
@@ -971,11 +1114,11 @@ fn neg_cp_qu_qv_free_quotient() {
 #[test]
 fn neg_cp_encu_encv_quotient_off_by_one() {
     for x in [2, K] {
-        let f = fx(Kind::WrongH);
+        let f = fx(Kind::Honest);
         let (mut cv, hv) = f.values();
         cv.quot[x][9] += 1;
-        assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-        kill(&[groups_of(x)[2]], || run(&f.p, &cv, &hv));
+        assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+        kill(&[groups_of(x)[2]], || run_fit(&f.p, &cv, &hv));
     }
 }
 
@@ -983,7 +1126,7 @@ fn neg_cp_encu_encv_quotient_off_by_one() {
 #[test]
 fn neg_cp_cu_cv_wrong_rounding() {
     for x in [0, K] {
-        let f = fx(Kind::WrongH);
+        let f = fx(Kind::Honest);
         let (mut cv, hv) = f.values();
         let cb = cblk(x);
         let m = (0..N).find(|&m| cv.c[x][m] + 1 < 1 << cb.cbits).unwrap();
@@ -991,12 +1134,12 @@ fn neg_cp_cu_cv_wrong_rounding() {
         cv.rem[x][m] -= Q;
         cv.refresh_eq(&f.p.ct);
         assert!(!cv.eqc);
-        assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-        kill(&[groups_of(x)[3]], || run(&f.p, &cv, &hv));
+        assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+        kill(&[groups_of(x)[3]], || run_fit(&f.p, &cv, &hv));
     }
 }
 
-// --- CP-EQC, CP-EQH, CG-EQH: the two flags, both ways ---
+// --- CP-EQC, CP-PICK: the flag, both ways ---
 
 /// `eqC = 1` for a garbage ciphertext: some coefficient differs.
 #[test]
@@ -1004,8 +1147,8 @@ fn neg_cp_eqc_claims_equal() {
     let f = fx(Kind::Garbage);
     let (mut cv, hv) = f.values();
     cv.eqc = true;
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CP_EQC], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+    kill(&[CP_EQC], || run_fit(&f.p, &cv, &hv));
 }
 
 /// `eqC = 0` for an honest package (the censorship attempt): no coefficient differs, so the
@@ -1015,55 +1158,26 @@ fn neg_cp_eqc_claims_different() {
     let f = fx(Kind::Honest);
     let (mut cv, hv) = f.values();
     (cv.eqc, cv.pick) = (false, 0);
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CP_PICK], || run(&f.p, &cv, &hv));
-}
-
-/// An honest package whose T_cpoly reads `eqH = 0` while T_hash sends 1.
-#[test]
-fn neg_cp_eqh_flag_not_the_one_sent() {
-    let f = fx(Kind::Honest);
-    let (mut cv, hv) = f.values();
-    cv.eqh = false;
-    assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
-    kill(&[CP_EQH, CG_EQHSEND], || run(&f.p, &cv, &hv));
-}
-
-/// `eqH = 0` for an honest package (the censorship attempt): the picked limb has no inverse.
-#[test]
-fn neg_cg_eqh_claims_different() {
-    let f = fx(Kind::Honest);
-    let (mut cv, mut hv) = f.values();
-    (hv.eqh, hv.pick, cv.eqh) = (false, 0, false);
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CG_HPICK], || run(&f.p, &cv, &hv));
-}
-
-/// `eqH = 1` for a garbage ciphertext (`eqC = 0` keeps CP-NOTBOTH met): `X ≠ h`.
-#[test]
-fn neg_cg_eqh_claims_equal() {
-    let f = fx(Kind::Garbage);
-    let (mut cv, mut hv) = f.values();
-    (hv.eqh, cv.eqh) = (true, true);
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CG_EQH], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+    kill(&[CP_PICK], || run_fit(&f.p, &cv, &hv));
 }
 
 // --- T_hash: the permutations and what they absorb ---
 
-/// An honest package whose stream output limb 0 is forged so it differs from `h`: T_keccak's
-/// permutation output is another, so the bus rejects it.
+/// A seed claim whose limb 0 differs from the honest seed, with the stream output limb forged to
+/// match it: T_keccak's permutation output is another, so the bus rejects it.
 #[test]
 fn neg_cg_recv_stream_output_forged() {
     let f = fx(Kind::Honest);
-    let (mut cv, mut hv) = f.values();
-    (hv.eqh, hv.pick, cv.eqh) = (false, 0, false);
+    let (cv, hv) = f.values();
     let mut t = traces(&f.p, &cv, &hv);
     let w = t[1].width;
     let row = &mut t[1].values[ROW_STREAM * w..(ROW_STREAM + 1) * w];
-    row[OUT] += Val::ONE;
-    row[PINV] = inv_or_zero(row[OUT] - Val::from_u16(le16(&f.p.h, 0)));
-    assert_rejected(|| run_traces(&f.p, t, &f.p), "Lookup");
+    row[OUT] = Val::from_u64(row[OUT].as_canonical_u64() ^ 1);
+    let mut seed = stream_out(&hv);
+    seed[0] ^= 1;
+    let p = with_claim(&f.p, Claim::Seed(seed));
+    assert_rejected(|| run_traces(&p, t, &p), "Lookup");
 }
 
 /// G absorbs one more byte (`0x01` at byte 65) on an honest package: `K'`, `r'` change and the
@@ -1073,20 +1187,20 @@ fn g_padding() -> (Public, Box<CpolyValues>, HashValues) {
     let w = f.witness();
     let (mut cv, _) = f.values();
     let hv = regen_from_g(&f, &mut cv, &w.m, |st| st[8] ^= 0x0100);
-    assert!(!hv.eqh);
+    assert!(!cv.eqc);
     (f.p.clone(), cv, hv)
 }
 
 #[test]
 fn neg_cg_blk_g_padding() {
     let (p, cv, hv) = g_padding();
-    assert_rejected(|| run(&p, &cv, &hv), OOD);
+    assert_rejected(|| run_fit(&p, &cv, &hv), OOD);
 }
 
 #[test]
 fn kill_cg_blk_g_padding_verifies() {
     let (p, cv, hv) = g_padding();
-    kill(&[CG_BLK], || run(&p, &cv, &hv));
+    kill(&[CG_BLK], || run_fit(&p, &cv, &hv));
 }
 
 /// G absorbs another key's `H(ek)` on an honest package.
@@ -1101,9 +1215,9 @@ fn neg_cg_hek_other_key_hash() {
             set_limb(st, 16 + j, le16(&other, j).into());
         }
     });
-    assert!(!hv.eqh);
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CG_HEK], || run(&f.p, &cv, &hv));
+    assert!(!cv.eqc);
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+    kill(&[CG_HEK], || run_fit(&f.p, &cv, &hv));
 }
 
 /// The stream row absorbs another ctx, or another warden index, on an honest package.
@@ -1115,7 +1229,7 @@ fn neg_cg_ctx_other_ctx_or_index() {
     let edits: [(&str, Edit); 2] = [
         ("ctx", |st| set_limb(st, 18, 0x1234)),
         ("index", |st| {
-            set_limb(st, 1, 0x04 | u64::from(INDEX + 1) << 8)
+            set_limb(st, 1, u64::from(KIND_SEED) | u64::from(INDEX + 1) << 8)
         }),
     ];
     for (what, edit) in edits {
@@ -1123,9 +1237,9 @@ fn neg_cg_ctx_other_ctx_or_index() {
         let mut inputs = hv0.inputs.to_vec();
         edit(&mut inputs[ROW_STREAM]);
         let hv = sync(&f.p, &mut cv, inputs);
-        assert!(!hv.eqh, "{what}");
-        assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-        kill(&[CG_CTX], || run(&f.p, &cv, &hv));
+        assert_ne!(fit(&f.p, &cv, &hv).claim, f.p.claim, "{what}");
+        assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+        kill(&[CG_CTX], || run_fit(&f.p, &cv, &hv));
     }
 }
 
@@ -1138,8 +1252,8 @@ fn neg_cg_m_g_absorbs_another_message() {
     let mut m2 = w.m;
     m2[6] ^= 1;
     let hv = regen(&f, &mut cv, &m2);
-    assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
-    kill(&[CG_M, CP_MSEND], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), "Lookup");
+    kill(&[CG_M, CP_MSEND], || run_fit(&f.p, &cv, &hv));
 }
 
 /// The stream row absorbs a `K'` other than G's output, on an honest package.
@@ -1150,9 +1264,9 @@ fn neg_cg_k_stream_absorbs_another_key() {
     let mut inputs = hv0.inputs.to_vec();
     inputs[ROW_STREAM][0] ^= 1 << 32;
     let hv = sync(&f.p, &mut cv, inputs);
-    assert!(!hv.eqh);
-    assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
-    kill(&[CG_K], || run(&f.p, &cv, &hv));
+    assert_ne!(fit(&f.p, &cv, &hv).claim, f.p.claim);
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), "Lookup");
+    kill(&[CG_K], || run_fit(&f.p, &cv, &hv));
 }
 
 /// The PRF rows absorb an `r'` other than G's output, on an honest package.
@@ -1166,8 +1280,8 @@ fn neg_cg_r_prf_rows_absorb_another_seed() {
     }
     let hv = sync(&f.p, &mut cv, inputs);
     assert!(!cv.eqc);
-    assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
-    kill(&[CG_SEED], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), "Lookup");
+    kill(&[CG_SEED], || run_fit(&f.p, &cv, &hv));
 }
 
 /// T_cpoly's noise from PRF outputs of another seed than the PRF rows', on an honest package.
@@ -1181,26 +1295,87 @@ fn neg_cg_prf_noise_not_the_prf_outputs() {
     }
     cv.enc_part(&f.p.pk, &f.p.ct);
     assert!(!cv.eqc);
-    assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
-    kill(&[CG_PRF, CP_PRF], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), "Lookup");
+    kill(&[CG_PRF, CP_PRF], || run_fit(&f.p, &cv, &hv));
+}
+
+// --- T_keccak: the permutations T_hash receives ---
+
+/// One output bit of lane 24 (capacity, read by no other constraint) forged in T_keccak and in
+/// T_hash alike: the bus balances, so only the upstream permutation constraints see it.
+fn kec_forged_output() -> (Public, Vec<RowMajorMatrix<Val>>) {
+    let f = fx(Kind::Honest);
+    let (cv, hv) = f.values();
+    let mut t = traces(&f.p, &cv, &hv);
+    let (r, kw, hw) = (ROW_G, t[2].width, t[1].width);
+    let row = r * 24 + 23;
+    let cols: &mut p3_keccak_air::KeccakCols<Val> = core::borrow::BorrowMut::borrow_mut(
+        &mut t[2].values[row * kw..row * kw + p3_keccak_air::NUM_KECCAK_COLS],
+    );
+    let cell = &mut cols.a_prime_prime[4][4][0];
+    *cell = Val::from_u64(cell.as_canonical_u64() ^ 1);
+    let out = &mut t[1].values[r * hw + OUT + 4 * 24];
+    *out = Val::from_u64(out.as_canonical_u64() ^ 1);
+    (f.p.clone(), t)
+}
+
+#[test]
+fn neg_kec_air_forged_output() {
+    let (p, t) = kec_forged_output();
+    assert_rejected(|| run_traces(&p, t, &p), OOD);
+}
+
+#[test]
+fn kill_kec_air_forged_output_verifies() {
+    let (p, t) = kec_forged_output();
+    kill(&[KEC_AIR], || run_traces(&p, t, &p));
+}
+
+/// T_keccak proves KeyGen's G and a KeyGen PRF in swapped order: its tags come from the
+/// verifier's `kperm`, so T_hash's inputs and outputs no longer match.
+fn kec_perms_swapped() -> (Public, Vec<RowMajorMatrix<Val>>) {
+    let f = fx(Kind::Honest);
+    let (cv, hv) = f.values();
+    let mut t = traces(&f.p, &cv, &hv);
+    let mut swapped = hv.inputs.to_vec();
+    swapped.swap(ROW_KG, ROW_KG + 2);
+    t[2] = fill_keccak(&swapped, Statement::new(&f.p).unwrap().heights[2]);
+    (f.p.clone(), t)
+}
+
+#[test]
+fn neg_kec_send_perms_swapped() {
+    let (p, t) = kec_perms_swapped();
+    assert_rejected(|| run_traces(&p, t, &p), "Lookup");
+}
+
+#[test]
+fn kill_kec_send_perms_swapped_verifies() {
+    let (p, t) = kec_perms_swapped();
+    kill(&[KEC_SEND, CG_RECV], || run_traces(&p, t, &p));
 }
 
 // --- README coverage ---
 
 /// Every group in README §Constraints is a kill switch in the code and is turned off by some
-/// test's `kill(...)` (CG-RECV only has a negative test: T_keccak's sends stay on).
+/// test's `kill(...)`.
 #[test]
 fn kill_switches_cover_the_readme() {
     let readme = include_str!("../README.md");
     let ids: Vec<&str> = readme
         .lines()
-        .filter(|l| l.starts_with("| `C"))
+        .filter(|l| l.starts_with("| `C") || l.starts_with("| `K"))
         .filter_map(|l| l.split('`').nth(1))
         .collect();
-    let code = [include_str!("cpoly.rs"), include_str!("hash.rs")].concat();
+    let code = [
+        include_str!("cpoly.rs"),
+        include_str!("hash.rs"),
+        include_str!("keccak.rs"),
+    ]
+    .concat();
     let consts: Vec<&str> = code
         .lines()
-        .filter_map(|l| l.strip_prefix("pub const C"))
+        .filter_map(|l| l.strip_prefix("pub const "))
         .filter(|l| l.contains(": &str = \""))
         .filter_map(|l| l.split('"').nth(1))
         .filter(|id| id.contains('-'))
@@ -1234,10 +1409,6 @@ fn kill_switches_cover_the_readme() {
         if kills.contains("groups_of(") && of.contains(&name) {
             continue;
         }
-        if id == "CG-RECV" {
-            assert!(tests.contains("fn neg_cg_recv_"), "{id}");
-            continue;
-        }
         assert!(
             kills.split(',').any(|k| k.trim() == name),
             "{id} has no kill test"
@@ -1248,7 +1419,7 @@ fn kill_switches_cover_the_readme() {
 // --- constraints whose removal no other test caught ---
 
 /// The rows of `f` with KeyGen seed `sigma` and Decaps' G absorbing `cv`'s bits, edited by
-/// `edit`; T_cpoly's Encrypt slots and both flags follow.
+/// `edit`; T_cpoly's Encrypt slots and the flag follow.
 fn assemble(
     f: &Fx,
     cv: &mut CpolyValues,
@@ -1270,18 +1441,19 @@ fn assemble(
     sync(&f.p, cv, inputs)
 }
 
-/// An honest package whose row edit by `edit` changes what Decaps sees: rejected by `group` only.
+/// An honest package whose row edit by `edit` changes the claim: rejected by `group` only.
 fn assert_row_edit(group: &'static str, edit: impl Fn(&mut Vec<[u64; 25]>)) {
     let f = fx(Kind::Honest);
     let (mut cv, _) = f.values();
     let sigma = g_keygen(&f.sk.d).1;
     let hv = assemble(&f, &mut cv, &sigma, edit);
-    assert!(
-        !(cv.eqc && hv.eqh),
-        "the edit must make the complaint look valid"
+    assert_ne!(
+        fit(&f.p, &cv, &hv).claim,
+        f.p.claim,
+        "the edit must change the claim"
     );
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[group], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+    kill(&[group], || run_fit(&f.p, &cv, &hv));
 }
 
 /// KeyGen rows edited (`kg` on `G(d‖3)`, `prf` on `PRF(σ', n)`) under an `ek` made to match
@@ -1290,7 +1462,7 @@ fn keygen_edit(
     kg: impl Fn(&mut [u64; 25]),
     prf_edit: impl Fn(usize, &mut [u64; 25]),
 ) -> (Public, Box<CpolyValues>, HashValues) {
-    let f = fx(Kind::WrongH);
+    let f = fx(Kind::Honest);
     let mut inputs = inputs_for(&f, &[0; 32], &[0; 32], &[0; 32]);
     kg(&mut inputs[ROW_KG]);
     let bytes = |st: &[u64; 25]| -> Vec<u8> {
@@ -1342,20 +1514,30 @@ fn assert_keygen_edit(
     prf_edit: impl Fn(usize, &mut [u64; 25]),
 ) {
     let (p, cv, hv) = keygen_edit(kg, prf_edit);
-    assert_rejected(|| run(&p, &cv, &hv), OOD);
-    kill(&[group], || run(&p, &cv, &hv));
+    assert_rejected(|| run_fit(&p, &cv, &hv), OOD);
+    kill(&[group], || run_fit(&p, &cv, &hv));
 }
 
-/// `eqC = 0` on row 0 only and 1 on every other row, no pick, on an honest package: row 0
-/// satisfies CP-NOTBOTH and the last row the pick sum.
-#[test]
-fn neg_cp_eqk_flag_changes_between_rows() {
+/// A malformed claim about an honest package with `eqC = 0` on row 0 only and 1 on every other
+/// row, no pick: row 0 satisfies CP-CLAIM and the last row the pick sum.
+fn eqc_changes_between_rows() -> (Public, Vec<RowMajorMatrix<Val>>) {
     let f = fx(Kind::Honest);
     let (cv, hv) = f.values();
     let mut t = traces(&f.p, &cv, &hv);
     *cp_cell(&mut t[0], N - 1, EQC) = Val::ZERO;
-    assert_rejected(|| run_traces(&f.p, t.clone(), &f.p), OOD);
-    kill(&[CP_EQK], || run_traces(&f.p, t, &f.p));
+    (with_claim(&f.p, Claim::Malformed), t)
+}
+
+#[test]
+fn neg_cp_eqk_flag_changes_between_rows() {
+    let (p, t) = eqc_changes_between_rows();
+    assert_rejected(|| run_traces(&p, t, &p), OOD);
+}
+
+#[test]
+fn kill_cp_eqk_flag_changes_between_rows_verifies() {
+    let (p, t) = eqc_changes_between_rows();
+    kill(&[CP_EQK], || run_traces(&p, t, &p));
 }
 
 #[test]
@@ -1363,17 +1545,8 @@ fn neg_cp_pick_claims_different_without_a_pick() {
     let f = fx(Kind::Honest);
     let (mut cv, hv) = f.values();
     (cv.eqc, cv.pick) = (false, u32::MAX);
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CP_PICK], || run(&f.p, &cv, &hv));
-}
-
-#[test]
-fn neg_cg_hpick_claims_different_without_a_pick() {
-    let f = fx(Kind::Honest);
-    let (mut cv, mut hv) = f.values();
-    (hv.eqh, hv.pick, cv.eqh) = (false, 16, false);
-    assert_rejected(|| run(&f.p, &cv, &hv), OOD);
-    kill(&[CG_HPICK], || run(&f.p, &cv, &hv));
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), OOD);
+    kill(&[CP_PICK], || run_fit(&f.p, &cv, &hv));
 }
 
 /// An Encrypt PRF row (`e1_0`'s, `N = 3` → 4) and a KeyGen PRF row (`s_0`'s, `N = 0` → 1)
@@ -1421,8 +1594,8 @@ fn neg_cg_recv_capacity_nonzero() {
     let mut inputs = hv0.inputs.to_vec();
     inputs[ROW_STREAM][20] ^= 1;
     let hv = sync(&f.p, &mut cv, inputs);
-    assert!(!hv.eqh);
-    assert_rejected(|| run(&f.p, &cv, &hv), "Lookup");
+    assert_ne!(fit(&f.p, &cv, &hv).claim, f.p.claim);
+    assert_rejected(|| run_fit(&f.p, &cv, &hv), "Lookup");
 }
 
 /// `prove_complaint`'s last step: a proof that does not verify is not returned.
@@ -1430,9 +1603,8 @@ fn neg_cg_recv_capacity_nonzero() {
 fn prove_checked_refuses_a_bad_witness() {
     let f = fx(Kind::Honest);
     let (cv, hv) = f.values();
-    assert_rejected(|| prove_checked(&f.p, &cv, &hv, &MIX).map(|_| ()), OOD);
-    let f = fx(Kind::WrongH);
-    let (cv, hv) = f.values();
+    let mal = with_claim(&f.p, Claim::Malformed);
+    assert_rejected(|| prove_checked(&mal, &cv, &hv, &MIX).map(|_| ()), OOD);
     let bytes = prove_checked(&f.p, &cv, &hv, &MIX).unwrap();
     verify_public(&f.p, &bytes).unwrap();
 }
@@ -1467,7 +1639,7 @@ fn mixed_mutations_never_panic() {
         if b == *proof {
             continue;
         }
-        match verify_complaint(&p.pk.ek, &p.ct.bytes, p.index, &p.ctx, &p.h, &b) {
+        match verify_complaint(&p.pk.ek, &p.ct.bytes, p.index, &p.ctx, &p.claim, &b) {
             Ok(()) => panic!("mutation {i}: accepted"),
             Err(ComplaintError::Panic) => panic!("mutation {i}: panicked"),
             Err(_) => {}

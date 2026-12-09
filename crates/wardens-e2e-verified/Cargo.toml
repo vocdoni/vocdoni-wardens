@@ -1,6 +1,6 @@
 [package]
 name = "e2e"
-description = "End-to-end tests of verified elections: weighted census, ballot proofs, hub and warden admission, proven complaints and the proven tally"
+description = "End-to-end tests of verified elections: weighted census, ballot proofs, hub and warden admission, proven complaints and the checked aggregate openings"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,6 @@ publish.workspace = true
 circuit.workspace = true
 complaint.workspace = true
 ballot = { workspace = true, features = ["testing"] }
-tally-poc.workspace = true
 # Test hooks for the dishonest hub and warden of verified.rs.
 wardens-hub = { workspace = true, features = ["test-hooks"] }
 wardens-node = { workspace = true, features = ["test-hooks"] }

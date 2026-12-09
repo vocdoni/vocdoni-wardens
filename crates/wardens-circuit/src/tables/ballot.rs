@@ -133,7 +133,7 @@ impl BallotLayout {
 
 /// The ballot table of one election. Built only from a validated policy, so every value, cost
 /// and comparison operand the constraints see is an integer below `2^62`, given the weight in
-/// `[1, max_weight]` that `TMSS-W` ties to the verifier's range-checked public weight.
+/// `[1, max_weight]` that `PROD-W` ties to the verifier's range-checked public weight.
 #[derive(Clone, Debug)]
 pub struct BallotAir {
     mode: BallotMode,
@@ -413,8 +413,9 @@ fn derive(air: &BallotAir, row: &mut [Val], from: Stage) {
     }
 }
 
-/// Test-only `ballot_out` receiver: its preprocessed columns hold `active` and the tuple the
-/// verifier expects on row 0. Gated by `BUS-BALLOT` too, so the kill switch removes both ends.
+/// Test-only `ballot_out` receiver standing in for T_prod (`PROD-BALLOT`): its preprocessed
+/// columns hold `active` and the tuple the verifier expects on row 0. Gated by `BUS-BALLOT` too,
+/// so the kill switch removes both ends.
 #[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct BallotSink {

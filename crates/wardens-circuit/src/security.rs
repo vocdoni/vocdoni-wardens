@@ -1,10 +1,11 @@
 //! Soundness bits of a batch with `p3-security`, charged conservatively: one FRI opening batches
 //! all tables, their constraints are summed (LogUp adds three per interaction) and every
-//! interaction is charged at the largest height. Shared by the ballot proof and the tally PoC.
+//! interaction is charged at the largest height. Shared by the ballot and complaint proofs.
 
 use p3_air::symbolic::AirLayout;
 use p3_air::{Air, BaseAir};
-use p3_lookup::InteractionSymbolicBuilder;
+use p3_batch_stark::symbolic::get_max_constraint_degree;
+use p3_lookup::{InteractionSymbolicBuilder, LogUpGadget, Lookups};
 use p3_security::fri::FriRegime;
 use p3_security::logup::{self, LogUpAir};
 use p3_security::stark::{conjectured_security_report, proven_security_report};
@@ -67,6 +68,38 @@ where
             max_message_width: width,
         },
     }
+}
+
+/// Largest constraint degree, lookup constraints included, and largest committed quotient chunk
+/// count over the tables, measured with the lookups their setup packed (`CommonData::lookups`).
+pub fn quotient_shape<A>(airs: &[A], heights: &[usize], lookups: &[Lookups<Val>]) -> (usize, usize)
+where
+    A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
+{
+    // The hiding PCS pads the degree by one and doubles the chunks.
+    let zk = 1;
+    let gadget = LogUpGadget::new();
+    (airs.iter().zip(heights).zip(lookups))
+        .map(|((air, &h), lk)| {
+            let layout = AirLayout::from_air::<Val>(air);
+            let d = get_max_constraint_degree::<Val, Challenge, _, _>(air, layout, h, lk, &gadget)
+                .max(BaseAir::<Val>::max_constraint_degree(air).unwrap_or(0));
+            (d, ((d + zk).max(2) - 1).next_power_of_two() << zk)
+        })
+        .fold((0, 0), |(a, b), (d, c)| (a.max(d), b.max(c)))
+}
+
+/// [`instance`] with the degree and quotient chunks of [`quotient_shape`] instead of the assumed
+/// 4 and 8.
+pub fn measured_instance<A>(airs: &[A], heights: &[usize], lookups: &[Lookups<Val>]) -> Instance
+where
+    A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
+{
+    let mut i = instance(airs, heights);
+    let (degree, chunks) = quotient_shape(airs, heights, lookups);
+    i.air.max_constraint_degree = degree;
+    i.air.num_quotient_chunks = chunks;
+    i
 }
 
 /// Conjectured bits, proven list-decoding bits, both binding labels and the LogUp term's bits.

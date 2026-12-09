@@ -1,0 +1,1049 @@
+//! The lattice statement end to end: honest proofs and what they bind, the native refusals, one
+//! cheat per group of STATEMENT.md §R-NTT to §R-W (each `neg_` is rejected with the group on, its
+//! `kill_` verifies with the group off), the security report and the hiding suite on the
+//! four-table ring. Run in release: a debug prover may panic on a cheat before the verifier runs.
+
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use ballot::mode::BallotMode;
+use ballot::params::StarkElectionParams;
+use ballot::public::LayoutError;
+use ballot::testing::{Fixture, fixture};
+use p3_batch_stark::BatchProof;
+use p3_field::{PrimeCharacteristicRing, PrimeField64, TwoAdicField};
+use p3_matrix::Matrix as _;
+use p3_matrix::dense::RowMajorMatrix;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use wardens_crypto::lattice::{self as lat, BOUND, D, Matrix, R_LEN, RANK, ROWS};
+use wardens_crypto::{Fp, eval_poly};
+use wardens_protocol::package::{Package, PackageWitness, build_package_with_witness, check_share};
+use zeroize::Zeroizing;
+
+use crate::blind::{RING_MAIN, RING_PRE, RingValues, unmasked_terminal, with_ring_disabled};
+use crate::circuit::{ElectionCircuit, ProveError, Proved, VerifyError, budgets};
+use crate::config::{
+    Challenge, Config, LOG_BLOWUP, MIN_TABLE_HEIGHT, NUM_QUERIES, NUM_RANDOM_CODEWORDS,
+    ProverConfig, PublicConfig, Val, config_with_codewords, fri_parameters,
+};
+use crate::groups::with_disabled;
+use crate::ring::{CHUNK, CHUNKS, Ntt, STAGES, b_hat, b0_hat, inverse_rows, lift, stage_cuts, val};
+use crate::security::{bounds, measured_instance};
+use crate::stark::{self, StarkError};
+use crate::tables::ballot::{BUS_BALLOT, ballot_trace};
+use crate::tables::ntt::{NTT_RANGE, NTT_SEND, NTT_STAGE, NttAir, ntt_trace};
+use crate::tables::prod::{
+    PROD_ACC, PROD_BALLOT, PROD_CARRY, PROD_RECV, PROD_T0, PROD_T1, PROD_W, ProdAir, prod_trace,
+};
+use crate::tables::range::{RANGE_TABLE, RANGE_WIDTH, RangeAir};
+use crate::tables::{Table, fill_ring};
+use crate::wire::{PROOF_VERSION, WireError, decode_proof};
+use crate::witness::WitnessError;
+
+const VOTES: [u64; 8] = [3, 1, 0, 2, 3, 3, 0, 1];
+const WEIGHT: u64 = 7;
+const OOD: &str = "OodEvaluationMismatch";
+const LOOKUP: &str = "Lookup";
+
+/// The README benchmark mode: 8 quadratic weighted fields, 2 lanes at census 6.
+fn mode() -> BallotMode {
+    BallotMode {
+        num_fields: 8,
+        min_value: 0,
+        max_value: 3,
+        unique_values: false,
+        cost_exponent: 2,
+        max_value_sum: 72,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: true,
+    }
+}
+
+/// One circuit per election, built once per test binary.
+fn circuit_of(f: &Fixture) -> Arc<ElectionCircuit> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Arc<ElectionCircuit>>>> = OnceLock::new();
+    let mut cache = (CACHE.get_or_init(Default::default).lock()).unwrap_or_else(|p| p.into_inner());
+    cache
+        .entry(f.policy.wardens.election_id)
+        .or_insert_with(|| Arc::new(ElectionCircuit::new(f.policy.clone()).unwrap()))
+        .clone()
+}
+
+struct Case {
+    f: Arc<Fixture>,
+    circuit: Arc<ElectionCircuit>,
+    pkg: Package,
+    w: PackageWitness,
+}
+
+fn case(nu: u8, theta: u8) -> Case {
+    let f = fixture(nu, theta, mode(), 10, 6, 3);
+    let (_, pkg, w) = f.ballot(4, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(4));
+    Case {
+        circuit: circuit_of(&f),
+        f,
+        pkg,
+        w,
+    }
+}
+
+fn fp(v: Val) -> Fp {
+    Fp::from_canonical(v.as_canonical_u64()).unwrap()
+}
+
+/// T_range multiplicities of field values (tests only: cheats hold values `r` cannot).
+fn range_of(r: &[Val], zeros: usize) -> RowMajorMatrix<Val> {
+    let air = RangeAir;
+    let width = RANGE_WIDTH + RING_MAIN;
+    let mut t = RowMajorMatrix::new(Val::zero_vec(air.height() * width), width);
+    for v in r.iter().copied().chain((0..zeros).map(|_| Val::ZERO)) {
+        let row = (-BOUND..=BOUND).position(|x| lift(x as i8) == v);
+        if let Some(row) = row {
+            t.values[row * width] += Val::ONE;
+        }
+    }
+    t
+}
+
+impl Case {
+    fn tables(&self) -> &[Table] {
+        &self.circuit.cached.statement.tables
+    }
+
+    fn ntt(&self) -> &NttAir {
+        self.circuit.cached.statement.ntt().unwrap()
+    }
+
+    fn prod(&self) -> &ProdAir {
+        self.circuit.cached.statement.prod().unwrap()
+    }
+
+    fn nu(&self) -> usize {
+        usize::from(self.f.policy.wardens.nu)
+    }
+
+    fn lanes(&self) -> usize {
+        self.prod().lanes
+    }
+
+    /// The witness's `r`, lifted, every polynomial in order.
+    fn lifted(&self) -> Vec<Val> {
+        (self.w.r.iter())
+            .flat_map(|r| r.iter().map(|&x| lift(x)))
+            .collect()
+    }
+
+    /// Unchecked traces (zero ring columns): T_ntt of `r`, T_prod of `hats` (else what T_ntt
+    /// sends), the Shamir coefficients `coeffs` and `weight`, T_range of `r`.
+    fn traces(
+        &self,
+        r: &[Val],
+        hats: Option<&[Vec<Val>]>,
+        coeffs: &[Zeroizing<Vec<Fp>>],
+        weight: u64,
+    ) -> Vec<RowMajorMatrix<Val>> {
+        let Table::Ballot(ballot) = &self.tables()[0] else {
+            unreachable!()
+        };
+        let (ntt, honest) = ntt_trace(self.ntt(), r);
+        let prod = prod_trace(self.prod(), hats.unwrap_or(&honest), coeffs, weight);
+        let zeros = (self.ntt().height() - r.len() / D) * D;
+        vec![
+            ballot_trace(ballot, &VOTES, weight).unwrap(),
+            ntt,
+            prod,
+            range_of(r, zeros),
+        ]
+    }
+
+    fn pvs(&self, pkg: &Package, weight: u64) -> Vec<Vec<Val>> {
+        (self.circuit)
+            .instance_pvs(&self.circuit.cached.statement, pkg, weight)
+            .unwrap()
+    }
+
+    /// The package whose `t0` and `t1` are what T_prod computes from `hats`, with the shares of
+    /// `coeffs`.
+    fn package_of(&self, hats: &[Vec<Val>], coeffs: &[Zeroizing<Vec<Fp>>]) -> Package {
+        let (prod, m) = (self.prod(), self.prod().matrix());
+        let mut pkg = self.pkg.clone();
+        for (i, c) in pkg.commitments.iter_mut().enumerate() {
+            let hat = |j: usize, e: usize| hats[i * RANK + j][e];
+            for k in 0..ROWS {
+                for e in 0..D {
+                    let v: Val = (0..RANK).map(|j| b0_hat(m, k, j, e) * hat(j, e)).sum();
+                    c.t0[k * D + e] = fp(v);
+                }
+            }
+            for (l, t1) in c.t1.iter_mut().enumerate() {
+                let share = eval_poly(&coeffs[l], Fp::from(i as u8 + 1));
+                let ip: Val = (0..RANK)
+                    .flat_map(|j| (0..D).map(move |e| (j, e)))
+                    .map(|(j, e)| prod.wb(l, j, e) * hat(j, e))
+                    .sum();
+                *t1 = share + fp(ip);
+            }
+        }
+        pkg
+    }
+}
+
+/// Setup under the current switches, prove and verify, as a fresh verifier does.
+fn run(c: &Case, traces: &[RowMajorMatrix<Val>], pvs: &[Vec<Val>]) -> Result<(), StarkError> {
+    let st = &c.circuit.cached.statement;
+    let mut traces = traces.to_vec();
+    fill_ring(
+        &st.tables,
+        &mut traces,
+        &RingValues::from_os(st.tables.len())?,
+    );
+    let setup = || {
+        let b = budgets(&st.tables);
+        stark::setup_with_budgets(&PublicConfig::new(), &st.tables, &st.heights, &b)
+    };
+    let pd = setup()?;
+    let proof = stark::prove(&ProverConfig::from_os()?, &pd, &st.tables, &traces, pvs)?;
+    let vd = setup()?;
+    stark::verify(
+        &PublicConfig::new(),
+        &vd.common,
+        &st.tables,
+        &st.heights,
+        &proof,
+        pvs,
+    )
+}
+
+/// Release: the verifier rejects with `want` in its error. Debug: the prover may panic first.
+fn assert_rejected(c: &Case, (traces, pvs): &Cheat, want: &str) {
+    match catch_unwind(AssertUnwindSafe(|| run(c, traces, pvs))) {
+        Err(_) if cfg!(debug_assertions) => {}
+        Err(_) => panic!("prover panicked in a release build"),
+        Ok(Err(StarkError::Verify(e))) => assert!(e.contains(want), "rejected for {e}"),
+        Ok(other) => panic!("cheat not rejected: {other:?}"),
+    }
+}
+
+/// The cheat verifies with `groups` off: they are what rejects it.
+fn assert_killed_by(groups: &[&'static str], c: &Case, (traces, pvs): &Cheat) {
+    with_disabled(groups, || run(c, traces, pvs)).unwrap();
+}
+
+/// Traces and public values of one cheat.
+type Cheat = (Vec<RowMajorMatrix<Val>>, Vec<Vec<Val>>);
+
+fn honest(c: &Case) -> Cheat {
+    let traces = c.traces(&c.lifted(), None, &c.w.coeffs, WEIGHT);
+    (traces, c.pvs(&c.pkg, WEIGHT))
+}
+
+// --- honest proofs, binding and native refusals ---
+
+#[test]
+fn honest_proof_verifies_and_binds_the_package() {
+    for (nu, theta) in [(3, 2), (5, 3)] {
+        let c = case(nu, theta);
+        let cfg = ProverConfig::from_os().unwrap();
+        let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+        assert_eq!(bytes[0], PROOF_VERSION);
+        c.circuit.verify(&c.pkg, WEIGHT, &bytes).unwrap();
+        eprintln!("nu={nu} theta={theta}: proof {} bytes", bytes.len());
+        type Edit = fn(&mut Package);
+        let edits: [(&str, Edit); 5] = [
+            ("t0", |p| p.commitments[1].t0[300] += Fp::ONE),
+            ("t1", |p| p.commitments[0].t1[1] += Fp::ONE),
+            ("nonce", |p| p.nonce[0] ^= 1),
+            ("voter_id", |p| p.voter_id[31] ^= 1),
+            ("ciphertext", |p| p.cts.swap(0, 1)),
+        ];
+        for (what, edit) in edits {
+            let mut other = c.pkg.clone();
+            edit(&mut other);
+            let res = c.circuit.verify(&other, WEIGHT, &bytes);
+            assert!(matches!(res, Err(VerifyError::Stark(_))), "{what}: {res:?}");
+        }
+        for w in [WEIGHT - 1, WEIGHT + 1] {
+            assert!(c.circuit.verify(&c.pkg, w, &bytes).is_err(), "weight {w}");
+        }
+    }
+}
+
+/// The proof binds the whole package, ML-KEM ciphertexts included: two slots' ciphertexts
+/// swapped, or one ciphertext of another package, fail it.
+#[test]
+fn swapped_ciphertext_fails_the_proof() {
+    let c = case(3, 2);
+    let cfg = ProverConfig::from_os().unwrap();
+    let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+    c.circuit.verify(&c.pkg, WEIGHT, &bytes).unwrap();
+    let mut swapped = c.pkg.clone();
+    swapped.cts.swap(0, 1);
+    assert!(matches!(
+        c.circuit.verify(&swapped, WEIGHT, &bytes),
+        Err(VerifyError::Stark(_))
+    ));
+    let (_, other, _) =
+        c.f.ballot(2, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(99));
+    let mut foreign = c.pkg.clone();
+    foreign.cts[2] = other.cts[2].clone();
+    assert_ne!(foreign.cts[2], c.pkg.cts[2]);
+    assert!(matches!(
+        c.circuit.verify(&foreign, WEIGHT, &bytes),
+        Err(VerifyError::Stark(_))
+    ));
+}
+
+/// Every warden's own check (`check_share`: decapsulate, derive the seed, expand `r`) opens the
+/// commitment the proof checks, to the share on the proven polynomial and the witness's `r`.
+#[test]
+fn wardens_open_the_proven_commitment() {
+    let c = case(5, 3);
+    let cfg = ProverConfig::from_os().unwrap();
+    let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+    c.circuit.verify(&c.pkg, WEIGHT, &bytes).unwrap();
+    let params = &c.f.policy.wardens;
+    for i in 1..=params.nu {
+        let open = check_share(params, &c.f.matrix, i, &c.f.decaps_key(i), &c.pkg).unwrap();
+        for (l, f) in c.w.coeffs.iter().enumerate() {
+            assert_eq!(open.s[l], eval_poly(f, Fp::from(i)), "warden {i} lane {l}");
+        }
+        assert_eq!(*open.r, *c.w.r[usize::from(i) - 1], "warden {i}");
+    }
+}
+
+/// The prover refuses natively an `r` that does not open the package: one of another seed, or
+/// one coefficient moved.
+#[test]
+fn prover_refuses_a_witness_that_does_not_open() {
+    let c = case(3, 2);
+    let cfg = ProverConfig::from_os().unwrap();
+    let mut seeds = c.w.seeds.clone();
+    seeds[1][0] ^= 1;
+    let mut r = c.w.r.clone();
+    r[1] = lat::expand_r(&seeds[1]);
+    let other_seed = PackageWitness {
+        nonce: c.w.nonce,
+        coeffs: c.w.coeffs.clone(),
+        seeds,
+        r,
+    };
+    let mut r = c.w.r.clone();
+    r[2][7] = if r[2][7] < 0 {
+        r[2][7] + 1
+    } else {
+        r[2][7] - 1
+    };
+    let moved = PackageWitness {
+        nonce: c.w.nonce,
+        coeffs: c.w.coeffs.clone(),
+        seeds: c.w.seeds.clone(),
+        r,
+    };
+    for w in [other_seed, moved] {
+        let res = c.circuit.prove(&cfg, &c.pkg, &w, WEIGHT);
+        assert!(
+            matches!(res, Err(ProveError::Witness(WitnessError::Package))),
+            "{res:?}"
+        );
+    }
+}
+
+/// Another election has another matrix and params digest: its verifier refuses the package
+/// natively, the package relabelled to it in the STARK, and its prover refuses a package
+/// committed with this election's matrix.
+#[test]
+fn proof_for_another_election_is_refused() {
+    let a = case(3, 2);
+    let fb = fixture(3, 2, mode(), 10, 6, 4);
+    let b = circuit_of(&fb);
+    assert_ne!(*fb.matrix, *a.f.matrix);
+    let cfg = ProverConfig::from_os().unwrap();
+    let bytes = a.circuit.prove(&cfg, &a.pkg, &a.w, WEIGHT).unwrap();
+    let res = b.verify(&a.pkg, WEIGHT, &bytes);
+    assert!(
+        matches!(res, Err(VerifyError::Layout(LayoutError::WrongElection))),
+        "{res:?}"
+    );
+    let mut relabelled = a.pkg.clone();
+    relabelled.election_id = fb.policy.wardens.election_id;
+    let res = b.verify(&relabelled, WEIGHT, &bytes);
+    assert!(matches!(res, Err(VerifyError::Stark(_))), "{res:?}");
+    let lanes = (fb.policy.packing())
+        .pack(&fb.policy.mode, &VOTES, WEIGHT)
+        .unwrap();
+    let mut rng = StdRng::seed_from_u64(5);
+    let vid = fb.voter_id(1);
+    let (bytes, w) =
+        build_package_with_witness(&fb.keys, &a.f.matrix, &vid, &lanes, &mut rng).unwrap();
+    let pkg = wardens_protocol::package::parse_package(&fb.policy.wardens, &bytes).unwrap();
+    let res = b.prove(&cfg, &pkg, &w, WEIGHT);
+    assert!(
+        matches!(res, Err(ProveError::Witness(WitnessError::Package))),
+        "{res:?}"
+    );
+}
+
+/// Proof bytes of the earlier ballot statements are refused by their version byte.
+#[test]
+fn old_proof_versions_are_refused() {
+    let c = case(3, 2);
+    let cfg = ProverConfig::from_os().unwrap();
+    let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+    for v in [0x16, 0xA5] {
+        let mut old = bytes.clone();
+        old[0] = v;
+        assert!(matches!(decode_proof(&old), Err(WireError::Version(x)) if x == v));
+        let res = c.circuit.verify(&c.pkg, WEIGHT, &old);
+        assert!(
+            matches!(res, Err(VerifyError::Wire(WireError::Version(x))) if x == v),
+            "{v:#x}: {res:?}"
+        );
+    }
+}
+
+// --- the staged NTT and the lane functional ---
+
+/// The circuit's NTT is the wardens' (`lattice::ntt`, roots `ZETAS`), and its root is Plonky3's
+/// `two_adic_generator(9)`.
+#[test]
+fn ntt_is_wardens_crypto() {
+    let psi = Val::two_adic_generator(9);
+    assert_eq!(val(lat::PSI), psi);
+    for (k, z) in lat::ZETAS.iter().enumerate() {
+        let e = (k as u8).reverse_bits();
+        assert_eq!(val(*z), psi.exp_u64(u64::from(e)), "zeta {k}");
+    }
+    let mut rng = StdRng::seed_from_u64(1);
+    for stages in [1, STAGES, 3] {
+        let mut a: lat::Poly = [Fp::ZERO; D];
+        for x in a.iter_mut() {
+            *x = Fp::from_u64_reduced(rng.random());
+        }
+        let mut ours: Vec<Val> = a.iter().copied().map(val).collect();
+        Ntt::new(stages).forward(&mut ours);
+        lat::ntt(&mut a);
+        assert_eq!(ours, a.map(val), "stages {stages}");
+    }
+}
+
+/// The stage maps compose to the transform, and `forward_stages` gives each stage's output.
+#[test]
+fn stage_maps_compose_to_the_ntt() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let a: Vec<Val> = (0..D)
+        .map(|_| Val::from_u64(rng.random::<u64>() >> 1))
+        .collect();
+    for stages in [1, STAGES, 3, 8] {
+        let ntt = Ntt::new(stages);
+        let snaps = ntt.forward_stages(&a);
+        let mut full = a.clone();
+        ntt.forward(&mut full);
+        assert_eq!(snaps.last(), Some(&full));
+        let mut cur = a.clone();
+        for (map, snap) in ntt.stage_maps().iter().zip(&snaps) {
+            cur = (map.iter())
+                .map(|t| t.iter().map(|&(y, c)| cur[y as usize] * c).sum())
+                .collect();
+            assert_eq!(&cur, snap, "stages {stages}");
+        }
+    }
+    assert_eq!(stage_cuts(8, STAGES), [(0, 4), (4, 8)]);
+}
+
+/// The last stage stays inside aligned blocks of `2^last_layers = w` positions: each chunk
+/// T_ntt sends reads only the chunk's own first-stage outputs.
+#[test]
+fn last_stage_is_block_local() {
+    let ntt = Ntt::new(STAGES);
+    let block = 1 << ntt.last_layers();
+    assert_eq!(block, CHUNK);
+    let maps = ntt.stage_maps();
+    for (x, terms) in maps.last().unwrap().iter().enumerate() {
+        assert_eq!(terms.len(), block);
+        assert!(terms.iter().all(|&(y, _)| y as usize / block == x / block));
+    }
+}
+
+/// The NTT-domain functionals T_prod checks are the wardens' commitment: `Σ Â·r̂` is `t0` and
+/// `Σ_{j,e} Vinv[l][e]·b̂_j[e]·r̂_j[e]` is `t1_l − s_l`.
+#[test]
+fn lane_functional_matches_the_commitment() {
+    let f = fixture(3, 2, mode(), 10, 6, 3);
+    let (m, lanes) = (&*f.matrix, 6);
+    let r = lat::expand_r(&[9; 32]);
+    let c = lat::commit(m, &[Fp::ZERO; 6], &r).unwrap();
+    let ntt = Ntt::new(STAGES);
+    let hats: Vec<Vec<Val>> = (r.as_chunks::<D>().0.iter())
+        .map(|rj| {
+            let mut h: Vec<Val> = rj.iter().map(|&x| lift(x)).collect();
+            ntt.forward(&mut h);
+            h
+        })
+        .collect();
+    let vinv = inverse_rows(lanes);
+    let prod = ProdAir::new(3, 2, lanes, f.matrix.clone());
+    for (l, row) in vinv.iter().enumerate() {
+        let mut sum = Val::ZERO;
+        for (j, h) in hats.iter().enumerate() {
+            for e in 0..D {
+                let wb = row[e] * b_hat(m, j, e);
+                assert_eq!(wb, prod.wb(l, j, e));
+                sum += wb * h[e];
+            }
+        }
+        assert_eq!(sum, val(c.t1[l]), "lane {l}");
+    }
+    for k in 0..ROWS {
+        for (e, t0) in c.t0[k * D..][..D].iter().enumerate() {
+            let v: Val = (hats.iter().enumerate())
+                .map(|(j, h)| b0_hat(m, k, j, e) * h[e])
+                .sum();
+            assert_eq!(v, val(*t0), "row {k} slot {e}");
+        }
+    }
+}
+
+/// Padding rows hold no part of the statement: a T_ntt padding row with another in-range
+/// polynomial still verifies (it sends nothing to T_prod), while a T_prod padding row with a
+/// nonzero `r̂` value is rejected, as every product there must be zero.
+#[test]
+fn padding_rows_are_inert() {
+    let c = case(3, 2);
+    let (traces, pvs) = honest(&c);
+    let (used, ntt_w) = (c.ntt().used(), traces[1].width);
+    assert!(
+        traces[1].values[used * ntt_w..]
+            .iter()
+            .all(|v| *v == Val::ZERO)
+    );
+    // T_prod's padding rows carry the coefficients and the weight (`PROD-CARRY`), nothing else.
+    let (prod_w, prod_used, a) = (traces[2].width, c.prod().used(), c.prod().layout().a);
+    for row in traces[2].values.chunks_exact(prod_w).skip(prod_used) {
+        assert!(row[..a].iter().all(|v| *v == Val::ZERO));
+    }
+    run(&c, &traces, &pvs).unwrap();
+
+    let mut r = c.lifted();
+    r.extend((0..D).map(|x| lift(i8::try_from(x as i32 % 255 - 127).unwrap())));
+    let (ntt, _) = ntt_trace(c.ntt(), &r);
+    let mut padded = traces.clone();
+    padded[1] = ntt;
+    padded[3] = range_of(&r, (c.ntt().height() - used - 1) * D);
+    run(&c, &padded, &pvs).unwrap();
+
+    let mut bad = traces;
+    bad[2].values[prod_used * prod_w + 3] = Val::ONE;
+    assert_rejected(&c, &(bad, pvs), OOD);
+}
+
+/// The LogUp multiplicity bound `Σ weight·height < p` holds at the ν = 16 heights and fails
+/// with the heights scaled past `p`.
+#[test]
+fn multiplicity_height_bound_holds() {
+    let c = case(16, 9);
+    let (st, pd) = (&c.circuit.cached.statement, &c.circuit.cached.pd);
+    assert_eq!(st.heights, [128, 512, 256, 256]);
+    p3_lookup::check_multiplicity_height_bound(&pd.common.lookups, &st.heights).unwrap();
+    let scaled: Vec<usize> = st.heights.iter().map(|h| h << 50).collect();
+    assert!(p3_lookup::check_multiplicity_height_bound(&pd.common.lookups, &scaled).is_err());
+}
+
+// --- security report ---
+
+/// The bits of one policy's statement from its actual AIRs, heights, packed lookups, message
+/// widths and the deployed FRI and grinding parameters; asserts the floors and the rate.
+fn report(p: &StarkElectionParams, label: &str) -> usize {
+    let matrix = Arc::new(Matrix::for_election(&p.wardens.election_id).unwrap());
+    let s = ElectionCircuit::setup(p, matrix).unwrap();
+    let (tables, heights) = (&s.statement.tables, &s.statement.heights);
+    let fri = fri_parameters(());
+    let i = measured_instance(tables, heights, &s.pd.common.lookups);
+    let (conj, ldr, conj_by, ldr_by, logup) =
+        bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
+    eprintln!(
+        "{label}: heights {heights:?}; conj {conj:.2} (binding {conj_by}), proven ldr {ldr:.2} \
+         (binding {ldr_by}), logup {logup:.2}; degree {}, {} quotient chunks, {} constraints, \
+         {} interactions of width <= {}, {} batched; individual-proof classical soundness \
+         estimates, not joint extraction, election-wide or quantum bounds",
+        i.air.max_constraint_degree,
+        i.air.num_quotient_chunks,
+        i.air.num_constraints,
+        i.logup.num_interactions,
+        i.logup.max_message_width,
+        i.shape.num_batched_functions,
+    );
+    assert!(
+        conj.is_finite() && conj >= 100.0,
+        "{label}: conjectured {conj}"
+    );
+    assert!(ldr >= 59.0, "{label}: proven {ldr}");
+    assert!(
+        i.air.num_quotient_chunks <= 1 << LOG_BLOWUP,
+        "{label}: {} chunks",
+        i.air.num_quotient_chunks
+    );
+    i.air.num_quotient_chunks
+}
+
+/// The reference shapes ν/θ = 5/3 and 16/9, and the maximum ones: θ = ν = 16 with six lanes
+/// (widest T_prod) and with the widest T_ballot (n = 8, unique, cubic). Every term the bound
+/// reads grows with ν, θ, L and n, and the heights are largest from ν = 15, so these dominate
+/// the supported shapes (`config` enumerates the height transitions). The measured chunk count
+/// is the one the proofs commit.
+#[test]
+fn security_report_meets_thresholds() {
+    for (nu, theta) in [(5u8, 3u8), (16, 9)] {
+        let c = case(nu, theta);
+        let chunks = report(&c.f.policy, &format!("P16 nu={nu} theta={theta} L=2"));
+        let proof = c
+            .circuit
+            .prove(&ProverConfig::from_os().unwrap(), &c.pkg, &c.w, WEIGHT);
+        let proof = decode_proof(&proof.unwrap()).unwrap();
+        let committed = (proof.opened_values.instances.iter())
+            .map(|i| i.base_opened_values.quotient_chunks.len())
+            .max();
+        assert_eq!(committed, Some(chunks), "nu {nu}");
+    }
+    for (n, max_weight, lanes, unique) in [(6u8, 1u64 << 30, 6u8, false), (8, 1 << 20, 4, true)] {
+        let m = BallotMode {
+            num_fields: n,
+            min_value: 0,
+            max_value: 15,
+            unique_values: unique,
+            cost_exponent: 3,
+            max_value_sum: 1 << 30,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: true,
+        };
+        let f = fixture(16, 16, m, max_weight, 4, 1);
+        assert_eq!(f.policy.packing().lanes, lanes);
+        report(&f.policy, &format!("P16 nu=16 theta=16 n={n} L={lanes}"));
+    }
+}
+
+// --- hiding suite (STATEMENT.md §BLIND, §Zero knowledge) ---
+
+fn terminals(p: &BatchProof<Config>) -> Vec<Option<Challenge>> {
+    p.lookup_terminals.iter().map(|t| t.map(|t| t.0)).collect()
+}
+
+/// Ballot, Ntt, Prod, Range in ring order, each with the ring's columns, at least the hiding
+/// height, two random codewords; with the ring on no table publishes the terminal an observer
+/// recomputes from the witness, with it off every table does.
+#[test]
+fn ring_has_all_four_tables() {
+    let c = case(3, 2);
+    let tables = c.tables();
+    assert!(matches!(
+        tables,
+        [
+            Table::Ballot(_),
+            Table::Ntt(_),
+            Table::Prod(_),
+            Table::Range(_)
+        ]
+    ));
+    // Two opening points per table (`ζ`, `ζg`: lookups always open both).
+    let budget = 2 * (NUM_QUERIES + 2 * 2);
+    for (t, &h) in tables.iter().zip(&c.circuit.cached.statement.heights) {
+        assert!(h >= MIN_TABLE_HEIGHT && h >= budget, "{h}");
+        use p3_air::BaseAir;
+        assert_eq!(BaseAir::<Val>::width(t), t.inner_width() + RING_MAIN);
+        assert_eq!(
+            BaseAir::<Val>::preprocessed_width(t),
+            t.inner_preprocessed_width() + RING_PRE
+        );
+    }
+    assert_eq!(NUM_RANDOM_CODEWORDS, 2);
+    let check = |circuit: &ElectionCircuit, masked: bool| {
+        let cfg = ProverConfig::from_os().unwrap();
+        let Proved { proof, traces } = circuit.prove_parts(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+        let s = &circuit.cached;
+        let pvs = circuit.instance_pvs(&s.statement, &c.pkg, WEIGHT).unwrap();
+        let tables = &s.statement.tables;
+        for i in 0..tables.len() {
+            let unmasked = unmasked_terminal(tables, i, &traces.0, &pvs, &proof, &s.pd.common);
+            assert!(unmasked.is_some(), "table {i} has no data bus");
+            let published = terminals(&proof)[i];
+            if masked {
+                assert_ne!(unmasked, published, "table {i}");
+            } else {
+                assert_eq!(unmasked, published, "table {i}");
+            }
+        }
+        circuit.verify_pvs(&pvs, &proof).unwrap();
+    };
+    check(&c.circuit, true);
+    with_ring_disabled(|| check(&ElectionCircuit::new(c.f.policy.clone()).unwrap(), false));
+    // One random codeword (below the extension degree) is refused on the real statement.
+    let s = &c.circuit.cached;
+    let (mut traces, pvs) = honest(&c);
+    fill_ring(
+        &s.statement.tables,
+        &mut traces,
+        &RingValues::from_os(4).unwrap(),
+    );
+    let res = stark::prove(&config_with_codewords(1), &s.pd, tables, &traces, &pvs);
+    assert!(matches!(res, Err(StarkError::Prove(ref e)) if e.contains("RandomCodewords")));
+}
+
+/// Two proofs of one ballot differ in bytes and in every table's terminal.
+#[test]
+fn repeated_proofs_of_one_ballot_differ() {
+    let c = case(3, 2);
+    let cfg = ProverConfig::from_os().unwrap();
+    let [a, b] = [0, 1].map(|_| c.circuit.prove_parts(&cfg, &c.pkg, &c.w, WEIGHT).unwrap());
+    let (ta, tb) = (terminals(&a.proof), terminals(&b.proof));
+    assert_eq!(ta.len(), 4);
+    for (i, (x, y)) in ta.iter().zip(&tb).enumerate() {
+        assert!(x.is_some() && y.is_some(), "table {i} is outside the ring");
+        assert_ne!(x, y, "table {i}");
+    }
+    let bytes = |p: &Proved| c.circuit.encode(&p.proof).unwrap();
+    assert_ne!(bytes(&a), bytes(&b));
+}
+
+/// `r`, its NTT values and the range multiplicities are main (witness) columns only: the public
+/// values are T_prod's package values, and the preprocessed commitment and periodic columns
+/// come from the policy and the matrix, the same for any two ballots.
+#[test]
+fn witness_values_are_private_columns() {
+    use p3_air::BaseAir;
+    let c = case(3, 2);
+    let (_, pkg2, _) =
+        c.f.ballot(1, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(77));
+    for t in c.tables() {
+        let pv = BaseAir::<Val>::num_public_values(t);
+        match t {
+            Table::Prod(p) => assert_eq!(pv, ballot::public::num_public_values(c.nu(), p.lanes)),
+            _ => assert_eq!(pv, 0),
+        }
+        if !matches!(t, Table::Prod(_)) {
+            assert_eq!(BaseAir::<Val>::num_periodic_columns(t), 0);
+        }
+    }
+    let again = ElectionCircuit::new(c.f.policy.clone()).unwrap();
+    let commit = |e: &ElectionCircuit| {
+        let g = e.cached.pd.common.preprocessed.as_ref().unwrap();
+        postcard::to_allocvec(&g.commitment).unwrap()
+    };
+    assert_eq!(commit(&c.circuit), commit(&again));
+    let (p1, p2) = (c.pvs(&c.pkg, WEIGHT), c.pvs(&pkg2, WEIGHT));
+    let p1 = &p1[2];
+    assert_eq!(p1[..8], p2[2][..8], "params digest");
+    // Every public value past the params digest is a package value or the weight.
+    let words: Vec<u64> = (c.pkg.commitments.iter())
+        .flat_map(|cm| cm.t0.iter())
+        .chain(c.pkg.commitments.iter().flat_map(|cm| cm.t1.iter()))
+        .map(|x| x.value())
+        .chain([WEIGHT])
+        .collect();
+    assert!(p1[16..].iter().map(|v| v.as_canonical_u64()).eq(words));
+    let (traces, _) = honest(&c);
+    let r0: Vec<Val> = traces[1].values[..D].to_vec();
+    assert_eq!(r0, c.lifted()[..D]);
+    assert_eq!(
+        traces[3].values[BOUND as usize * traces[3].width],
+        Val::from_usize(
+            c.w.r
+                .iter()
+                .flat_map(|r| r.iter())
+                .filter(|&&x| x == 0)
+                .count()
+                + (c.ntt().height() - c.ntt().used()) * D
+        )
+    );
+}
+
+/// A zero LogUp denominator stops the prover (batch inversion panics) instead of producing a
+/// proof: the ring and the lookups fail closed.
+#[test]
+fn zero_lookup_denominator_fails_closed() {
+    let x = [Challenge::ONE, Challenge::ZERO, Challenge::TWO];
+    let res = catch_unwind(|| p3_field::batch_multiplicative_inverse(&x));
+    assert!(res.is_err());
+}
+
+// --- one cheat per group ---
+
+/// A first-stage column of T_ntt that is not the stage map of its row's `r`, sent on as the
+/// transform of that column and followed by T_prod, `t0` and `t1`.
+fn mid_column_differs(c: &Case) -> Cheat {
+    let r = c.lifted();
+    let (mut ntt, mut hats) = ntt_trace(c.ntt(), &r);
+    let (w, poly, x) = (ntt.width, 2 * RANK, 5);
+    ntt.values[poly * w + D + x] += Val::ONE;
+    let mid = ntt.values[poly * w + D..][..D].to_vec();
+    let last = c.ntt().maps().last().unwrap();
+    hats[poly] = (last.iter())
+        .map(|terms| terms.iter().map(|&(y, k)| mid[y as usize] * k).sum())
+        .collect();
+    let pkg = c.package_of(&hats, &c.w.coeffs);
+    let mut traces = c.traces(&r, Some(&hats), &c.w.coeffs, WEIGHT);
+    traces[1] = ntt;
+    (traces, c.pvs(&pkg, WEIGHT))
+}
+
+#[test]
+fn neg_ntt_stage_mid_column_differs() {
+    let c = case(3, 2);
+    assert_rejected(&c, &mid_column_differs(&c), OOD);
+}
+
+#[test]
+fn kill_ntt_stage_mid_column_differs_verifies() {
+    let c = case(3, 2);
+    assert_killed_by(&[NTT_STAGE], &c, &mid_column_differs(&c));
+}
+
+/// One coefficient of `r` at `value`, with the stages, the transform, `t0` and `t1` consistent
+/// with it; T_range counts the other coefficients.
+fn coefficient_at(c: &Case, value: Val) -> Cheat {
+    let mut r = c.lifted();
+    r[R_LEN + 9] = value;
+    let (_, hats) = ntt_trace(c.ntt(), &r);
+    let pkg = c.package_of(&hats, &c.w.coeffs);
+    (c.traces(&r, None, &c.w.coeffs, WEIGHT), c.pvs(&pkg, WEIGHT))
+}
+
+#[test]
+fn neg_ntt_range_coefficient_above_the_bound() {
+    let c = case(3, 2);
+    assert_rejected(&c, &coefficient_at(&c, Val::from_u64(128)), LOOKUP);
+}
+
+/// With `NTT-RANGE` off T_ntt queries nothing, so T_range with zero multiplicities balances.
+#[test]
+fn kill_ntt_range_coefficient_above_the_bound_verifies() {
+    let c = case(3, 2);
+    let (mut traces, pvs) = coefficient_at(&c, Val::from_u64(128));
+    traces[3].values.fill(Val::ZERO);
+    assert_killed_by(&[NTT_RANGE], &c, &(traces, pvs));
+}
+
+/// T_range provides exactly `[−127, 127]`, so `−128` has no entry. The range bus has fixed
+/// counts on both ends: its kill takes both.
+#[test]
+fn neg_range_table_entry_outside_the_bound() {
+    let c = case(3, 2);
+    assert_rejected(&c, &coefficient_at(&c, -Val::from_u64(128)), LOOKUP);
+}
+
+#[test]
+fn kill_range_table_entry_outside_the_bound_verifies() {
+    let c = case(3, 2);
+    let cheat = coefficient_at(&c, -Val::from_u64(128));
+    assert_killed_by(&[RANGE_TABLE, NTT_RANGE], &c, &cheat);
+}
+
+/// T_prod holds a transform value T_ntt did not send, with `t0`, `t1` consistent with T_prod.
+/// The `xfer` bus has fixed counts on both ends: its kills take both.
+fn transferred_value_differs(c: &Case) -> Cheat {
+    let r = c.lifted();
+    let (_, mut hats) = ntt_trace(c.ntt(), &r);
+    hats[RANK + 1][CHUNK + 2] += Val::ONE;
+    let pkg = c.package_of(&hats, &c.w.coeffs);
+    (
+        c.traces(&r, Some(&hats), &c.w.coeffs, WEIGHT),
+        c.pvs(&pkg, WEIGHT),
+    )
+}
+
+#[test]
+fn neg_ntt_send_transferred_value_differs() {
+    let c = case(3, 2);
+    assert_rejected(&c, &transferred_value_differs(&c), LOOKUP);
+}
+
+#[test]
+fn kill_ntt_send_transferred_value_differs_verifies() {
+    let c = case(3, 2);
+    assert_killed_by(&[NTT_SEND, PROD_RECV], &c, &transferred_value_differs(&c));
+}
+
+/// Warden 2's rows of chunk 3 hold warden 1's chunk 3 for every `j`.
+fn received_chunk_differs(c: &Case) -> Cheat {
+    let r = c.lifted();
+    let (_, mut hats) = ntt_trace(c.ntt(), &r);
+    for j in 0..RANK {
+        let from = hats[j][3 * CHUNK..][..CHUNK].to_vec();
+        hats[RANK + j][3 * CHUNK..][..CHUNK].copy_from_slice(&from);
+    }
+    let pkg = c.package_of(&hats, &c.w.coeffs);
+    (
+        c.traces(&r, Some(&hats), &c.w.coeffs, WEIGHT),
+        c.pvs(&pkg, WEIGHT),
+    )
+}
+
+#[test]
+fn neg_prod_recv_received_chunk_differs() {
+    let c = case(3, 2);
+    assert_rejected(&c, &received_chunk_differs(&c), LOOKUP);
+}
+
+#[test]
+fn kill_prod_recv_received_chunk_differs_verifies() {
+    let c = case(3, 2);
+    assert_killed_by(&[PROD_RECV, NTT_SEND], &c, &received_chunk_differs(&c));
+}
+
+/// A `t0` element that is not `Â·r̂` of the proven `r`.
+fn wrong_t0(c: &Case) -> Cheat {
+    let mut pkg = c.pkg.clone();
+    pkg.commitments[1].t0[300] += Fp::ONE;
+    (honest(c).0, c.pvs(&pkg, WEIGHT))
+}
+
+#[test]
+fn neg_prod_t0_wrong_t0() {
+    let c = case(3, 2);
+    assert_rejected(&c, &wrong_t0(&c), OOD);
+}
+
+#[test]
+fn kill_prod_t0_wrong_t0_verifies() {
+    let c = case(3, 2);
+    assert_killed_by(&[PROD_T0], &c, &wrong_t0(&c));
+}
+
+/// A `t1` element that is not the share plus `coeff_l(⟨b, r⟩)`.
+fn wrong_t1(c: &Case) -> Cheat {
+    let mut pkg = c.pkg.clone();
+    let last = pkg.commitments.len() - 1;
+    pkg.commitments[last].t1[1] += Fp::ONE;
+    (honest(c).0, c.pvs(&pkg, WEIGHT))
+}
+
+#[test]
+fn neg_prod_t1_wrong_t1() {
+    let c = case(3, 2);
+    assert_rejected(&c, &wrong_t1(&c), OOD);
+}
+
+#[test]
+fn kill_prod_t1_wrong_t1_verifies() {
+    let c = case(3, 2);
+    assert_killed_by(&[PROD_T1], &c, &wrong_t1(&c));
+}
+
+/// Warden 2's accumulator skips chunk 5's contribution `d_l`, and its `t1_l` is `d_l` short:
+/// `PROD-T1` holds on the skipped sum, only the accumulator's transition fails.
+fn accumulator_skips_a_chunk(c: &Case) -> Cheat {
+    let (mut traces, _) = honest(c);
+    let (prod, l) = (c.prod(), c.prod().layout());
+    let (w, base, skip) = (traces[2].width, CHUNKS, 5);
+    let mut pkg = c.pkg.clone();
+    for lane in 0..c.lanes() {
+        let row = &traces[2].values[(base + skip) * w..][..w];
+        let d: Val = (0..RANK)
+            .flat_map(|j| (0..CHUNK).map(move |t| (j, t)))
+            .map(|(j, t)| prod.wb(lane, j, skip * CHUNK + t) * row[l.r(j, t)])
+            .sum();
+        for r in base + skip + 1..base + CHUNKS {
+            traces[2].values[r * w + l.acc1 + lane] -= d;
+        }
+        pkg.commitments[1].t1[lane] -= fp(d);
+    }
+    (traces, c.pvs(&pkg, WEIGHT))
+}
+
+#[test]
+fn neg_prod_acc_accumulator_skips_a_chunk() {
+    let c = case(3, 2);
+    assert_rejected(&c, &accumulator_skips_a_chunk(&c), OOD);
+}
+
+#[test]
+fn kill_prod_acc_accumulator_skips_a_chunk_verifies() {
+    let c = case(3, 2);
+    assert_killed_by(&[PROD_ACC], &c, &accumulator_skips_a_chunk(&c));
+}
+
+/// Warden 1's share is on `f`, wardens 2.. on `f + δX`: no polynomial of degree `< θ` with the
+/// packed lane as constant gives all of them. Each warden's `t1` is consistent with its own rows.
+fn shares_not_on_one_polynomial(c: &Case) -> Cheat {
+    let delta = Val::from_u64(12345);
+    let mut pkg = c.pkg.clone();
+    for (i, cm) in pkg.commitments.iter_mut().enumerate().skip(1) {
+        cm.t1[0] += fp(delta * Val::from_u64(i as u64 + 1));
+    }
+    let (mut traces, _) = honest(c);
+    let (col, w) = (c.prod().layout().a(0, 1), traces[2].width);
+    for row in CHUNKS..traces[2].height() {
+        traces[2].values[row * w + col] += delta;
+    }
+    (traces, c.pvs(&pkg, WEIGHT))
+}
+
+#[test]
+fn neg_prod_carry_shares_not_on_one_polynomial() {
+    let c = case(3, 2);
+    assert_rejected(&c, &shares_not_on_one_polynomial(&c), OOD);
+}
+
+#[test]
+fn kill_prod_carry_shares_not_on_one_polynomial_verifies() {
+    let c = case(3, 2);
+    assert_killed_by(&[PROD_CARRY], &c, &shares_not_on_one_polynomial(&c));
+}
+
+/// T_prod's Shamir constant of lane 0 is T_ballot's lane plus one on every row, and every
+/// warden's `t1_0` follows it. The `ballot_out` bus has fixed counts on both ends: its kill
+/// takes both.
+fn lane_differs_from_t_ballot(c: &Case) -> Cheat {
+    let mut pkg = c.pkg.clone();
+    for cm in &mut pkg.commitments {
+        cm.t1[0] += Fp::ONE;
+    }
+    let (mut traces, _) = honest(c);
+    let (col, w) = (c.prod().layout().a(0, 0), traces[2].width);
+    for row in 0..traces[2].height() {
+        traces[2].values[row * w + col] += Val::ONE;
+    }
+    (traces, c.pvs(&pkg, WEIGHT))
+}
+
+#[test]
+fn neg_prod_ballot_lane_differs_from_t_ballot() {
+    let c = case(3, 2);
+    assert_rejected(&c, &lane_differs_from_t_ballot(&c), LOOKUP);
+}
+
+#[test]
+fn kill_prod_ballot_lane_differs_from_t_ballot_verifies() {
+    let c = case(3, 2);
+    assert_killed_by(
+        &[PROD_BALLOT, BUS_BALLOT],
+        &c,
+        &lane_differs_from_t_ballot(&c),
+    );
+}
+
+/// A ballot packed and proved with weight `WEIGHT + 1` under the public weight `WEIGHT`: no
+/// other constraint ties the weight T_ballot packs with to the census weight.
+fn trace_weight_differs_from_public(c: &Case) -> Cheat {
+    let (_, pkg, w) =
+        c.f.ballot(4, &VOTES, WEIGHT + 1, &mut StdRng::seed_from_u64(4));
+    let r: Vec<Val> = (w.r.iter())
+        .flat_map(|r| r.iter().map(|&x| lift(x)))
+        .collect();
+    let traces = c.traces(&r, None, &w.coeffs, WEIGHT + 1);
+    (traces, c.pvs(&pkg, WEIGHT))
+}
+
+#[test]
+fn neg_prod_w_trace_weight_differs_from_public() {
+    let c = case(3, 2);
+    assert_rejected(&c, &trace_weight_differs_from_public(&c), OOD);
+}
+
+#[test]
+fn kill_prod_w_trace_weight_differs_from_public_verifies() {
+    let c = case(3, 2);
+    assert_killed_by(&[PROD_W], &c, &trace_weight_differs_from_public(&c));
+}
