@@ -1569,17 +1569,14 @@ pub fn holds_slot(
             .exists(params![eid.as_slice(), voter.as_slice()])?)
 }
 
-/// The voter cap when a batch is about to be offered: in position order, a voter id holding a
-/// slot or met earlier in the batch passes; a new one passes while the slots in use plus the new
-/// ids so far stay below `cap`, else its position is `VoterCapReached`. Positions in `skip` are
-/// refused already and take no slot. A batch that fits even if every voter is new needs no
-/// lookup.
+/// The voter cap for a batch about to be offered: in position order, a voter id holding a slot
+/// or met earlier passes, a new one passes while slots in use stay below `cap`, else its position
+/// is `VoterCapReached`. A batch that fits even if every voter is new needs no lookup.
 pub fn cap_refusals(
     conn: &Connection,
     eid: &ElectionId,
     voters: &[VoterId],
     cap: u32,
-    skip: &[u32],
 ) -> Result<Vec<(u32, AdmissionError)>, HubStoreError> {
     let mut used = voter_slots(conn, eid)?;
     if used.saturating_add(voters.len() as u64) <= u64::from(cap) {
@@ -1589,7 +1586,7 @@ pub fn cap_refusals(
     let mut out = Vec::new();
     for (pos, v) in voters.iter().enumerate() {
         let pos = u32::try_from(pos).unwrap_or(u32::MAX);
-        if skip.contains(&pos) || seen.contains(v) || holds_slot(conn, eid, v)? {
+        if seen.contains(v) || holds_slot(conn, eid, v)? {
             continue;
         }
         if used < u64::from(cap) {
@@ -1602,11 +1599,9 @@ pub fn cap_refusals(
     Ok(out)
 }
 
-/// Appends the batch in flight to the log, in one IMMEDIATE transaction that first checks
-/// `state = 'ready'`, that no manifest exists and that `batch_no` is the next index; otherwise
-/// `InvalidState` and nothing is inserted (D7.0: no entry after the manifest). So is a batch
-/// that would take the logged voters over `cap`. Returns the held packages its voters superseded
-/// (dropped).
+/// Appends the batch in flight to the log in one IMMEDIATE transaction; `InvalidState` and no
+/// insert unless the state is `ready`, no manifest exists, `batch_no` is next and the logged
+/// voters stay within `cap` (D7.0). Returns the held packages its voters superseded.
 pub fn commit_batch(
     conn: &mut Connection,
     eid: &ElectionId,

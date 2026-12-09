@@ -614,8 +614,9 @@ impl Worker {
                 }
                 // The voter cap, here only: this worker offers one batch at a time, so the log
                 // and the held packages it counts cannot change under it.
-                let refused: Vec<u32> = dups.iter().map(|(p, _)| *p).collect();
-                dups.extend(store::cap_refusals(c, &eid, &voters, cap, &refused)?);
+                if dups.is_empty() {
+                    dups = store::cap_refusals(c, &eid, &voters, cap)?;
+                }
                 let head = store::log_len_and_head(c, &eid)?;
                 Ok((dups, head))
             })

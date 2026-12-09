@@ -325,7 +325,7 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
     );
     hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 3).unwrap();
     let refusals = |conn: &rusqlite::Connection, voters: &[[u8; 32]], cap| {
-        hub_store::cap_refusals(conn, &eid, voters, cap, &[]).unwrap()
+        hub_store::cap_refusals(conn, &eid, voters, cap).unwrap()
     };
     let over = vec![(1, AdmissionError::VoterCapReached)];
     // Two slots used: a batch that fits the cap even if all new passes, at the boundary too.
