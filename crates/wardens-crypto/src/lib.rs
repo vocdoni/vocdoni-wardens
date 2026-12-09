@@ -1,8 +1,8 @@
 //! IO-free cryptographic primitives for the masked Shamir wardens PoC (spec D2, D3, D4).
 //!
 //! Every choice of an external crate is isolated here: Goldilocks arithmetic, Shamir
-//! sharing, ML-KEM-768, Blake3 hashing, SHAKE256 masks and commitments, SLH-DSA and ML-DSA
-//! signatures.
+//! sharing, ML-KEM-768, Blake3 hashing, SHAKE256 masks and commitments, the lattice ring and
+//! matrix, SLH-DSA and ML-DSA signatures.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -18,6 +18,7 @@ pub mod error;
 pub mod field;
 pub mod hash;
 pub mod kem;
+pub mod lattice;
 pub mod rng;
 pub mod shamir;
 pub mod sig;
