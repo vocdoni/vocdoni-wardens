@@ -21,8 +21,9 @@ use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
-    AdmissionError, ApiError, BatchCommittedResponse, CloseResponse, ErrorCode, FreezeResponse,
-    HubToWarden, ManifestResponse, PackageStatus, WardenToHub, decode, encode, routes,
+    AdmissionError, ApiError, BatchCommittedResponse, BatchPackagesResponse, CloseResponse,
+    ErrorCode, FreezeResponse, HubToWarden, ManifestResponse, PackageStatus, WardenToHub, decode,
+    encode, routes,
 };
 
 /// Any validity proof passes; the fake wardens check none.
@@ -92,6 +93,23 @@ impl Setup {
         })
         .await;
         let mut org = Org::new(11, &ElectionSpec::new(4, 2, 3, 1, 40));
+        org.params.flags |= FLAG_VERIFIED;
+        let vks = c.ready(&mut org).await;
+        Setup { c, org, vks }
+    }
+
+    /// [`Setup::new`] in CSP mode with `max_voters`.
+    async fn new_csp(
+        name: &str,
+        max_voters: u32,
+        tweak: impl FnOnce(&mut wardens_hub::HubConfig),
+    ) -> Setup {
+        let c = Cluster::start(name, 4, |cfg| {
+            base(cfg);
+            tweak(cfg);
+        })
+        .await;
+        let mut org = Org::new_csp(11, &ElectionSpec::new(4, 2, 3, 1, 40), max_voters);
         org.params.flags |= FLAG_VERIFIED;
         let vks = c.ready(&mut org).await;
         Setup { c, org, vks }
@@ -1125,5 +1143,37 @@ async fn an_alone_readmission_offer_waits_at_most_nack_grace() {
     let t = Instant::now();
     s.submit(std::slice::from_ref(&e)).await.expect("commits");
     assert!(t.elapsed() < prompt(), "{:?}", t.elapsed());
+    s.c.kill().await;
+}
+
+/// CSP mode at `N = 2`: a held package keeps its voter's cap slot and its credential. While it
+/// is held a new voter is refused at the cap; re-admission then logs it with its credential,
+/// and the cap stays full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_package_keeps_its_slot_and_its_credential() {
+    let mut s = Setup::new_csp("held-slot", 2, |cfg| {
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(2));
+    })
+    .await;
+    let b = [s.ballot(0), s.ballot(1), s.ballot(2)];
+    s.nack(0, &[&b[1]]);
+    s.nack(1, &[&b[1]]);
+    let r = s.submit(&b[..2]).await.expect("the rest commits");
+    assert_eq!(r.quarantined, vec![d(&b[1])]);
+    s.nack(0, &[]);
+    s.nack(1, &[]);
+    let cap = vec![(0, AdmissionError::VoterCapReached)];
+    assert_eq!(s.submit(&b[2..]).await.unwrap_err().batch_errors, cap);
+    s.wait_status(&b[1], "re-admitted", logged).await;
+    let PackageStatus::Logged { batch_no, position } = s.status(&b[1]).await else {
+        unreachable!()
+    };
+    let served: BatchPackagesResponse =
+        s.c.http
+            .get_ok(&routes::batch_packages(&s.org.eid(), batch_no))
+            .await;
+    assert_eq!(served.envelopes[position as usize].csp_sig, b[1].csp_sig);
+    assert!(b[1].csp_sig.is_some());
+    assert_eq!(s.submit(&b[2..]).await.unwrap_err().batch_errors, cap);
     s.c.kill().await;
 }

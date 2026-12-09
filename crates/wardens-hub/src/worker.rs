@@ -586,9 +586,10 @@ impl Worker {
             .zip(batch.nonces.iter().copied())
             .collect();
         let verified = self.params.verified() && !readmission;
-        let (voters, max_rejected) = (
+        let (voters, max_rejected, cap) = (
             batch.voter_ids.clone(),
             self.app.config.max_rejected_per_voter,
+            self.params.voter_cap(),
         );
         let pre = self
             .app
@@ -611,6 +612,10 @@ impl Worker {
                         }
                     }
                 }
+                // The voter cap, here only: this worker offers one batch at a time, so the log
+                // and the held packages it counts cannot change under it.
+                let refused: Vec<u32> = dups.iter().map(|(p, _)| *p).collect();
+                dups.extend(store::cap_refusals(c, &eid, &voters, cap, &refused)?);
                 let head = store::log_len_and_head(c, &eid)?;
                 Ok((dups, head))
             })
