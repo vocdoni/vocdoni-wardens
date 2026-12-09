@@ -16,7 +16,7 @@ use rand::{RngExt, SeedableRng};
 use wardens_ballot::mode::BallotMode;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::public::LayoutError;
-use wardens_ballot::testing::{Fixture, fixture};
+use wardens_ballot::testing::{Fixture, fixture, fixture_with_census};
 use wardens_crypto::lattice::{self as lat, BOUND, D, Matrix, R_LEN, RANK, ROWS};
 use wardens_crypto::{Fp, eval_poly};
 use wardens_protocol::package::{Package, PackageWitness, build_package_with_witness, check_share};
@@ -404,17 +404,18 @@ fn old_proof_versions_are_refused() {
     }
 }
 
-/// At a field or lane maximum: the honest ballot proves and verifies (not under another
-/// weight), and `cheat`, packed and shared honestly, is refused natively and, proved anyway,
-/// rejected by `group` alone.
+/// At a field or lane maximum, with a census of `census` (which fixes the packing): the honest
+/// ballot proves and verifies (not under another weight), and `cheat`, packed and shared
+/// honestly, is refused natively and, proved anyway, rejected by `group` alone.
 fn limit_case(
     mode: BallotMode,
-    (max_weight, weight, lanes): (u64, u64, u8),
+    (max_weight, weight, lanes, census): (u64, u64, u8, u32),
     honest: &[u64],
     cheat: &[u64],
     group: &'static str,
 ) {
-    let f = fixture(5, 3, mode, max_weight, 4, u64::from(mode.num_fields));
+    let seed = u64::from(mode.num_fields);
+    let f = fixture_with_census(5, 3, mode, max_weight, 4, census, seed);
     assert_eq!(f.policy.packing().lanes, lanes);
     let circuit = circuit_of(&f);
     let cfg = ProverConfig::from_os().unwrap();
@@ -466,7 +467,7 @@ fn twenty_four_lanes_prove_and_a_duplicate_is_rejected() {
     let mut dup = honest.clone();
     dup[23] = dup[0];
     let weight = (1 << 30) - 3;
-    limit_case(mode, (1 << 30, weight, 24), &honest, &dup, BAL_UNIQ);
+    limit_case(mode, (1 << 30, weight, 24, 4), &honest, &dup, BAL_UNIQ);
 }
 
 /// `MAX_UNIQUE_FIELDS`: 32 unique weighted fields in 16 lanes (`B = 30` at census 4); a
@@ -487,14 +488,12 @@ fn thirty_two_unique_fields_prove_and_a_duplicate_is_rejected() {
     let honest: Vec<u64> = (0..32).map(|j| 255 - 7 * j).collect();
     let mut dup = honest.clone();
     dup[31] = dup[0];
-    limit_case(mode, (1 << 20, 1000, 16), &honest, &dup, BAL_UNIQ);
+    limit_case(mode, (1 << 20, 1000, 16, 4), &honest, &dup, BAL_UNIQ);
 }
 
-/// `MAX_NUM_FIELDS`: 64 approval fields in 4 lanes (`B = 3` at census 4); a value above
-/// `max_value` in the last field is rejected by `BAL-RANGE`.
-#[test]
-fn sixty_four_fields_prove_and_a_value_above_the_maximum_is_rejected() {
-    let mode = BallotMode {
+/// 64 approval fields, `MAX_NUM_FIELDS`.
+fn approval_64() -> BallotMode {
+    BallotMode {
         num_fields: 64,
         min_value: 0,
         max_value: 1,
@@ -504,11 +503,33 @@ fn sixty_four_fields_prove_and_a_value_above_the_maximum_is_rejected() {
         min_value_sum: 0,
         cost_from_weight: false,
         weighted: false,
-    };
+    }
+}
+
+/// `MAX_NUM_FIELDS` in 4 lanes (`B = 3` at census 4); a value above `max_value` in the last
+/// field is rejected by `BAL-RANGE`.
+#[test]
+fn sixty_four_fields_prove_and_a_value_above_the_maximum_is_rejected() {
     let honest: Vec<u64> = (0..64).map(|j| j % 2).collect();
     let mut above = honest.clone();
     above[63] = 2;
-    limit_case(mode, (1, 1, 4), &honest, &above, BAL_RANGE);
+    limit_case(approval_64(), (1, 1, 4, 4), &honest, &above, BAL_RANGE);
+}
+
+/// `MAX_NUM_FIELDS` at a census of 10^6: 22 lanes (`B = 20`, three fields a lane), the shape
+/// of README "Parameters and limits"; a value above `max_value` in the first field is rejected.
+#[test]
+fn sixty_four_fields_in_twenty_two_lanes_prove_and_a_value_above_the_maximum_is_rejected() {
+    let honest: Vec<u64> = (0..64).map(|j| (j + 1) % 2).collect();
+    let mut above = honest.clone();
+    above[0] = 2;
+    limit_case(
+        approval_64(),
+        (1, 1, 22, 1_000_000),
+        &honest,
+        &above,
+        BAL_RANGE,
+    );
 }
 
 // --- the staged NTT and the lane functional ---
