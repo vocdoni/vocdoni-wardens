@@ -12,7 +12,7 @@ availability layer: any voting protocol can use it as a building block. [SPEC.md
 specifies how it works.
 
 > **Status: proof of concept.** It is not hardened and has not been audited. It runs on localhost
-> without TLS and assumes honest wardens. Do not use it for a real election. The
+> without TLS, with a single hub and no rate limiting. Do not use it for a real election. The
 > [security contract](SPEC.md#151-security-contract) and the [limits](SPEC.md#155-limits) state
 > what is and is not claimed.
 
