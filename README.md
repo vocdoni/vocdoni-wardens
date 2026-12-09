@@ -1242,8 +1242,8 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
   published list-decoding theorems and is much lower. Both count the proof-of-work grinding bits.
   Plonky3's security module computes both on the real batch (all four tables, LogUp fingerprint
   included, with the degree and quotient chunks measured on the setup's packed lookups), and a unit
-  test fails below 100 conjectured bits and below 59 proven bits, at ten shapes up to 16 wardens,
-  6 lanes and 8 fields: 102.68 conjectured and just under 60 proven (59.94 to 59.97). These are
+  test fails below 100 conjectured bits and below 59 proven bits, at twenty shapes up to 16 wardens,
+  24 lanes and 64 fields: 102.68 conjectured and just under 60 proven (59.94 to 59.97). These are
   individual-proof classical estimates.
 - FRI profile. One profile, P16: blow-up 16 (`log_blowup = 4`), 22 queries, a 16-bit proof of
   work on the queries (the prover grinds about 2^16 hashes) and a 2-bit proof of work on the
@@ -1672,29 +1672,33 @@ are good to about 10%.
 The WASM figures are inside the browser budget, 15 s cold and 1 GiB (`WASM_BENCH_MAX_MEM_BYTES`), by
 a wide margin. Native prove includes the commitment check of every warden.
 
-Larger ballots (`scripts/fields-bench.sh`, the same machine, median of 3 warm runs, verify of 5).
-"Heavy" is a voter cap of 10^6, values 0 to 15, cost exponent 3, weighted with `max_weight =
-2^32 − 1`: one lane per field. "Approval" is 64 approval fields, unweighted, in 2 lanes; it is the
-64-field point.
+Larger ballots (`scripts/fields-bench.sh` on this code, the same machine, median of 3 warm runs,
+verify of 5). "Heavy" is a voter cap of 10^6, values 0 to 15, cost exponent 3, weighted with
+`max_weight = 2^32 − 1`: one lane per field. "Approval" is 64 approval fields, unweighted, voter cap
+10^6, in 22 lanes; it is the 64-field point. Packages are 57.1 to 57.7 KB at ν = 5 and 182 to 184 KB
+at ν = 16.
 
 | ν / θ | Ballot | L | Native prove | WASM prove (warm) | WASM memory | Proof | Native verify |
 |---|---|---|---|---|---|---|---|
-| 5 / 3 | heavy, 8 fields | 8 | 184 ms | 334 ms | 78.0 MB | 410 KB | 7.7 ms |
-| 5 / 3 | heavy, 16 fields | 16 | 201 ms | 370 ms | 101.4 MB | 490 KB | 9.2 ms |
-| 5 / 3 | heavy, 24 fields | 24 | 227 ms | 424 ms | 116.3 MB | 562 KB | 10.6 ms |
-| 5 / 3 | approval, 64 fields | 2 | 269 ms | 492 ms | 148.6 MB | 840 KB | 8.1 ms |
-| 16 / 9 | heavy, 8 fields | 8 | 569 ms | 996 ms | 171.8 MB | 435 KB | 11.3 ms |
-| 16 / 9 | heavy, 16 fields | 16 | 605 ms | 1,062 ms | 194.8 MB | 521 KB | 13.1 ms |
-| 16 / 9 | heavy, 24 fields | 24 | 648 ms | 1,101 ms | 227.5 MB | 601 KB | 15.0 ms |
-| 16 / 9 | approval, 64 fields | 2 | – | 1,153 ms | 245.9 MB | 856 KB | 12.0 ms |
+| 5 / 3 | heavy, 8 fields | 8 | 189 ms | 324 ms | 78.0 MB | 412 KB | 7.6 ms |
+| 5 / 3 | heavy, 16 fields | 16 | 215 ms | 376 ms | 95.2 MB | 483 KB | 9.2 ms |
+| 5 / 3 | heavy, 24 fields | 24 | 237 ms | 419 ms | 124.8 MB | 561 KB | 10.8 ms |
+| 5 / 3 | approval, 64 fields | 22 | 297 ms | 547 ms | 166.9 MB | 859 KB | 11.3 ms |
+| 16 / 9 | heavy, 8 fields | 8 | 556 ms | 994 ms | 171.8 MB | 434 KB | 11.4 ms |
+| 16 / 9 | heavy, 16 fields | 16 | 612 ms | 1,068 ms | 194.8 MB | 519 KB | 13.3 ms |
+| 16 / 9 | heavy, 24 fields | 24 | 624 ms | 1,112 ms | 227.5 MB | 606 KB | 15.0 ms |
+| 16 / 9 | approval, 64 fields | 22 | 682 ms | 1,218 ms | 276.6 MB | 901 KB | 16.1 ms |
 
-A field costs about 3.3 ms of WASM prove, 1.4 MB and 7.8 KB of proof; a lane about the same to prove
-and 0.14 to 0.20 ms to verify, and `8ν` bytes in every package. `unique_values` adds `n(n−1)/2`
-columns: at 32 fields, the cap, 496.
+A heavy field (one lane each) costs about 3 to 4 ms of native prove, 6 to 7 ms of WASM prove, 2.9 to
+3.5 MB, 9.3 to 10.8 KB of proof and 0.20 to 0.23 ms to verify, and `8ν` bytes in every package (the
+slope between the 8 and 24 field rows, divided by 16). `unique_values` adds `n(n−1)/2` columns: at 32
+fields, the cap, 496.
 
-Admitted ballots per second per core, from those times: the hub verifies the proof (141 per second at
-ν = 5, 94 at ν = 16); a warden verifies it and runs the custody check, 1.23 ms (120 per second at
-ν = 5, 85 at ν = 16). The custody check does not grow with ν, a warden opens only its own slot.
+Admitted ballots per second per core: the hub verifies the proof, 1 / verify time. For the two-field
+ballot above that is 141 per second at ν = 5 and 94 at ν = 16; for the heavy 8 to 24 field and 64
+field ballots, 132 to 88 at ν = 5 and 88 to 62 at ν = 16. A warden also runs the custody check, 1.23
+ms, which does not grow with ν (a warden opens only its own slot): 120 and 85 per second for the
+two-field ballot, 113 to 80 at ν = 5 and 79 to 58 at ν = 16 for the larger ones.
 
 End to end (`crates/wardens-e2e-verified/tests/bench.rs`, an ignored test: `cargo test --release -p wardens-e2e-verified --test bench --
 --ignored --nocapture`), a hub and ν warden nodes in one process on 32 threads, 1000 proved ballots
@@ -1811,6 +1815,14 @@ warden and every verifier checks each ballot's census entry or credential and vo
 an election before its end without the organizer's signature, or make a warden destroy its seed
 before an authorized close.
 [What the hub can and cannot do](#what-the-hub-can-and-cannot-do) spells this out.
+
+Eligibility is trusted differently in the two modes. With a census, the organizer signs the census
+and the weights before the vote; nobody can add a voter afterwards. With a CSP, the CSP key is
+trusted for eligibility and weights exactly as the census is, but it signs during the vote. A
+compromised CSP can issue credentials to keys it controls, at any weight up to `max_weight`, until
+the voter cap is full. It can sign two weights for one voter id; only the one in the voter-signed
+package counts, and the key holder picks it and can change it by revoting. A credential cannot be
+revoked and a lost one cannot be recovered.
 
 Voters may misbehave in two ways only: by sending a bad KEM ciphertext or a commitment that does not
 open under the seed it yields, which gets the package excluded (in a verified election once a warden
@@ -2087,7 +2099,7 @@ published in this repository.
 | Hub batch log + `log_head` | L1 `ProcessRegistry` state roots + `archiveAcc` |
 | Hub catch-up | warden peers / archives authenticated against `D_b` |
 | Revotes, last package wins, public `voter_id` | not in the paper (its board takes one ballot per voter); v3 §5.3 / §9.2 with hidden writes and θ-gated write logs |
-| `select_counted` + exclusion set from honest reports | v3 §9.2 / §10.1 with complaint proofs |
+| `counted_set` + exclusion set from honest reports | v3 §9.2 / §10.1 with complaint proofs |
 | Raw partial sums, no zero-blinding | v3 §10.3 zero-blinding, mandatory once `voter_id` is hidden |
 | Sit-out rule | v3 §9.2 "complains in time or sits out" |
 | `BallotValidator`, the ballot STARK of `wardens-circuit` | v3 §6 ballot STARK, or the light-validity / VOLE alternatives |
