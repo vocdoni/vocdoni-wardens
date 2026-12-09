@@ -88,20 +88,29 @@ impl Voter {
         Ok(m)
     }
 
-    /// [`Self::build_weighted_ballot`] at weight 1, the weight of every voter of an unverified
-    /// census election.
+    /// The ballot of a voter of an unverified census election, whose weight is 1.
     pub fn build_ballot(
         &self,
         keys: &VerifiedKeySet,
         votes: &[u64],
     ) -> Result<BallotEnvelope, SdkError> {
-        self.build_weighted_ballot(keys, votes, 1)
+        self.sign_ballot(keys, votes, 1)
     }
 
-    /// Range-checks `votes` (count and `<= max_value`), builds the package binding the voter's
-    /// census `weight` with the OS CSPRNG and signs the envelope. Any other weight than the
-    /// census one is refused at admission.
+    /// Test hook: a ballot at any `weight`, for admission's weight checks.
+    #[cfg(feature = "test-hooks")]
     pub fn build_weighted_ballot(
+        &self,
+        keys: &VerifiedKeySet,
+        votes: &[u64],
+        weight: u64,
+    ) -> Result<BallotEnvelope, SdkError> {
+        self.sign_ballot(keys, votes, weight)
+    }
+
+    /// Range-checks `votes` (count and `<= max_value`), builds the package binding `weight` with
+    /// the OS CSPRNG and signs the envelope.
+    fn sign_ballot(
         &self,
         keys: &VerifiedKeySet,
         votes: &[u64],
@@ -137,7 +146,7 @@ impl Voter {
                 "an unverified election takes credentials of weight 1 only",
             ));
         }
-        let mut env = self.build_weighted_ballot(keys, votes, weight)?;
+        let mut env = self.sign_ballot(keys, votes, weight)?;
         env.csp_sig = Some(credential.signature.clone());
         Ok(env)
     }
