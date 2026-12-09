@@ -121,7 +121,7 @@ fn each_csp_failure_is_refused_in_an_unverified_election() {
     let eid = c.params.election_id;
     let honest = c.honest(0, 1);
     let e = check_envelope(&c.params, None, c.validator, &honest).unwrap();
-    assert_eq!(e.weight, 1);
+    assert_eq!(e.package.weight, 1);
     // A census is ignored in CSP mode: the params name the key.
     check_envelope(&c.params, Some(&Census::default()), c.validator, &honest).unwrap();
 
@@ -193,7 +193,7 @@ fn the_validator_gets_the_credential_weight() {
     let mut c = csp(true);
     let heavy = c.honest(1, 5);
     let e = check_envelope(&c.params, None, c.validator, &heavy).unwrap();
-    assert_eq!((e.weight, e.package.weight), (5, 5));
+    assert_eq!(e.package.weight, 5);
     let mut light_proof = heavy.clone();
     light_proof.validity_proof = Some(1u64.to_le_bytes().to_vec());
     assert_eq!(

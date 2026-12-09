@@ -91,7 +91,7 @@ fn the_voter_builds_with_a_checked_credential() {
         .build_csp_ballot(&e.verified, &[1, 2], &credential(&e, 0, 1))
         .unwrap();
     let ok = check_eligibility(&e.params, None, &env).unwrap();
-    assert_eq!(ok.weight, 1);
+    assert_eq!(ok.package.weight, 1);
     assert!(matches!(
         voter.build_csp_ballot(&e.verified, &[1, 2], &credential(&e, 1, 1)),
         Err(SdkError::Credential(_))

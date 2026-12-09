@@ -161,7 +161,7 @@ fn the_validator_gets_the_census_weight() {
     light.validity_proof = Some(1u64.to_le_bytes().to_vec());
     assert_eq!(refusal(&c, &light), AdmissionError::InvalidProof);
     let eligible = check_envelope(&c.params, Some(&c.census), &WeightProof, &c.envs[1]).unwrap();
-    assert_eq!(eligible.weight, 3);
+    assert_eq!(eligible.package.weight, 3);
     // A warden without a validator refuses a verified batch, never skips the proofs.
     assert_eq!(
         check_batch(&c.params, Some(&c.census), None, &c.envs),

@@ -13,13 +13,12 @@ use crate::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
 use crate::wire::{AdmissionError, MAX_PROOF_BYTES};
 use crate::{Digest, VoterId};
 
-/// An envelope whose voter is eligible and signed its package.
+/// An envelope whose voter is eligible and signed its package; `package.weight` is the
+/// voter's census or credential weight.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Eligible {
     pub package: Package,
     pub digest: Digest,
-    /// The voter's census or credential weight, the one the package binds.
-    pub weight: u64,
 }
 
 /// Why a warden refuses an offered or caught-up batch.
@@ -101,15 +100,11 @@ pub fn check_eligibility(
             .verify(&package.election_id, &package.voter_id, weight, sig)
             .map_err(|_| AdmissionError::BadCredential)?;
     }
-    Ok(Eligible {
-        package,
-        digest,
-        weight,
-    })
+    Ok(Eligible { package, digest })
 }
 
-/// The validity proof of an eligible envelope, checked with its eligibility weight. A verified
-/// election needs a proof of at most `MAX_PROOF_BYTES`.
+/// The validity proof of an eligible envelope, checked with the weight its package binds. A
+/// verified election needs a proof of at most `MAX_PROOF_BYTES`.
 pub fn check_proof(
     params: &ElectionParams,
     validator: &dyn BallotValidator,
@@ -121,7 +116,7 @@ pub fn check_proof(
             "missing proof, or over MAX_PROOF_BYTES".into(),
         ));
     }
-    validator.check(params, &eligible.package, eligible.weight, proof)
+    validator.check(params, &eligible.package, eligible.package.weight, proof)
 }
 
 /// [`check_eligibility`], then [`check_proof`] (any failure there is InvalidProof).
