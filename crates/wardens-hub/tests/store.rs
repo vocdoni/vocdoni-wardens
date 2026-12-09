@@ -329,10 +329,11 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 }
 
 #[test]
-fn schema_8_and_9_are_refused() {
-    // Versions of earlier hub schemas: neither opens, and the file is left as it was.
-    let dir = tmpdir("schema_8_and_9");
-    for v in [8i64, 9] {
+fn schema_8_to_10_are_refused() {
+    // Versions of earlier hub schemas: none opens, and the file is left as it was.
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 11);
+    let dir = tmpdir("schema_8_to_10");
+    for v in [8i64, 9, 10] {
         let p = dir.join(format!("v{v}.db"));
         drop(hub_store::open(&p).unwrap());
         rusqlite::Connection::open(&p)

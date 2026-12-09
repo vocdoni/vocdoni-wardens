@@ -128,3 +128,44 @@ async fn the_ceremony_refuses_a_census_weight_above_max_weight() {
     assert!(detail.contains("max_weight"), "{detail}");
     assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
 }
+
+/// Verified mode: a log over the cap, written into the store past every custody check, gets no
+/// Ready from the warden, so it acks no freeze and publishes nothing.
+#[tokio::test]
+async fn a_log_over_the_voter_cap_gets_no_ready() {
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 3, 44);
+    let mut h = Harness::new("cap_no_ready", e);
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.ready().await;
+    let over: Vec<Vec<u8>> = (0..3).map(|v| h.ballot(v, &[1])).collect();
+    // Three census voters, so `N = 3`; a fourth voter id, an outsider's package, goes in the
+    // same batch straight into the store.
+    let outsider = wardens_crypto::UserSigningKey::from_seed(&[0x78; 32]);
+    let vid = wardens_protocol::params::voter_id(outsider.public_key().as_bytes());
+    let vks = h.vks.clone().unwrap();
+    let extra =
+        wardens_protocol::package::build_package(&vks, &h.e.matrix, &vid, 1, &[1], &mut h.rng)
+            .unwrap();
+    let mut all = over;
+    all.push(extra);
+    let entry = h.hub_commit(all.clone(), vec![], &[2, 3]);
+    let rows: Vec<_> = all
+        .into_iter()
+        .map(|bytes| wardens_node::store::PackageRow {
+            digest: wardens_protocol::package::pkg_digest(&bytes),
+            voter_id: bytes[33..65].try_into().unwrap(),
+            nonce: bytes[65..97].try_into().ok(),
+            bytes,
+        })
+        .collect();
+    wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &rows, u32::MAX).unwrap();
+    let m = h.manifest();
+    h.hub.with(|s| {
+        s.manifest = Some(m.clone());
+        s.info.as_mut().unwrap().state = wardens_protocol::state::ElectionState::Closing;
+    });
+    let (code, detail) = refusal(h.node.handle_push(h.close_push(m)).await);
+    assert!(detail.contains("voter cap"), "{code:?} {detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
+}
