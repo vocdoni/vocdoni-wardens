@@ -1,4 +1,4 @@
-//! T_keccak (STATEMENT.md §KECCAK): the upstream `KeccakAir`, unmodified, one permutation per 24
+//! T_keccak (README §Constraints): the upstream `KeccakAir`, unmodified, one permutation per 24
 //! rows. On the final round row of each used permutation (`kexp`) it sends the 25 input and 25
 //! output lanes on `keccak`, tagged with the permutation index `kperm` the verifier fixes.
 
@@ -10,28 +10,27 @@ use p3_keccak_air::{
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
 use p3_uni_stark::SubAirBuilder;
-use wardens_protocol::params::MAX_NU;
 
-use crate::blind::RING_MAIN;
-use crate::bus::{KECCAK_BUS, TAG_KECCAK};
-use crate::config::{MIN_TABLE_HEIGHT, Val};
+use circuit::blind::RING_MAIN;
+use circuit::config::MIN_TABLE_HEIGHT;
+
+use crate::Val;
 use crate::groups;
 
 pub const KEC_AIR: &str = "KEC-AIR";
 pub const KEC_SEND: &str = "KEC-SEND";
 
+/// `keccak`: `(TAG_KECCAK + 64·perm + 2·lane + io, limb_0..limb_3)` (io 0 in, 1 out).
+pub const KECCAK_BUS: &str = "keccak";
+pub const TAG_KECCAK: u32 = 0x1000;
 pub const KECCAK_WIDTH: usize = NUM_KECCAK_COLS;
 /// Own preprocessed columns: `kperm`, `kexp`.
 pub const KECCAK_PRE_WIDTH: usize = 2;
-/// One stream permutation per warden: `ν` at the largest warden count.
-pub const MAX_PERMS: usize = MAX_NU as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeccakError {
     #[error("permutation count out of range")]
     Perms,
-    #[error("permutation inputs do not match the statement")]
-    Inputs,
 }
 
 /// The permutation table of one statement; every permutation is exported.
@@ -41,17 +40,8 @@ pub struct KeccakTable {
 }
 
 impl KeccakTable {
-    /// `perms` in `1..=MAX_PERMS`.
+    /// Any positive permutation count.
     pub fn new(perms: usize) -> Result<Self, KeccakError> {
-        if perms == 0 || perms > MAX_PERMS {
-            return Err(KeccakError::Perms);
-        }
-        Ok(Self { perms })
-    }
-
-    /// Any positive permutation count: for statements outside the ballot circuit (the warden
-    /// tally proof), whose permutation count grows with its ballots.
-    pub fn with_perms(perms: usize) -> Result<Self, KeccakError> {
         if perms == 0 {
             return Err(KeccakError::Perms);
         }
@@ -126,20 +116,9 @@ impl KeccakTable {
     }
 }
 
-/// Full-width trace of `Table::Keccak` (zero ring columns) for exactly `t.perms()` inputs.
-pub fn keccak_trace(
-    t: &KeccakTable,
-    inputs: &[[u64; 25]],
-) -> Result<RowMajorMatrix<Val>, KeccakError> {
-    if inputs.len() != t.perms {
-        return Err(KeccakError::Inputs);
-    }
-    Ok(fill_keccak(inputs, t.height()))
-}
-
 /// Rows of `inputs`, then all-zero permutations up to `height` rows; no shape check.
-/// `padded` holds `K_i` and shares and is moved into upstream `generate_trace_rows`, which
-/// drops it unwiped; no upstream API borrows, so this copy is not zeroized.
+/// `padded` holds the witness's absorbed secrets and is moved into upstream `generate_trace_rows`,
+/// which drops it unwiped; no upstream API borrows, so this copy is not zeroized.
 pub fn fill_keccak(inputs: &[[u64; 25]], height: usize) -> RowMajorMatrix<Val> {
     let mut padded = inputs.to_vec();
     padded.resize((height / NUM_ROUNDS).max(inputs.len()), [0; 25]);
@@ -159,28 +138,16 @@ pub fn fill_keccak(inputs: &[[u64; 25]], height: usize) -> RowMajorMatrix<Val> {
 #[cfg(test)]
 mod tests {
     use p3_air::symbolic::AirLayout;
-    use p3_field::PrimeField64;
     use p3_lookup::InteractionSymbolicBuilder;
 
     use super::*;
-    use crate::config::Challenge;
-    use crate::tables::Table;
-    use crate::tables::tmss::KEC_RECV;
-    use crate::tables::tmss::testkit::{Case, assert_bus_caught, assert_caught_by, honest_case};
+    use crate::table::CplTable;
+    use circuit::config::Challenge;
 
     #[test]
     fn shape_and_lookup_columns() {
         assert_eq!(KeccakTable::new(0).err(), Some(KeccakError::Perms));
-        assert_eq!(
-            KeccakTable::new(MAX_PERMS + 1).err(),
-            Some(KeccakError::Perms)
-        );
-        let t = KeccakTable::new(5).unwrap();
-        assert_eq!(
-            keccak_trace(&t, &[[0; 25]; 4]).err(),
-            Some(KeccakError::Inputs)
-        );
-        let t = Table::Keccak(t);
+        let t = CplTable::Keccak(KeccakTable::new(5).unwrap());
         let sym = InteractionSymbolicBuilder::<Val, Challenge>::from_air(
             &t,
             AirLayout::from_air::<Val>(&t),
@@ -189,8 +156,7 @@ mod tests {
             .map(|c| c.degree_multiple())
             .max();
         assert_eq!(max, Some(3));
-        // 50 sends and the ring pair; packed into 18 fraction columns and the accumulator
-        // (STATEMENT.md §KECCAK).
+        // 50 sends and the ring pair.
         assert_eq!(sym.global_interactions().len(), 52);
     }
 
@@ -205,7 +171,7 @@ mod tests {
         assert_eq!(kexp, want);
     }
 
-    /// One permutation per warden: 128 rows up to ν = 5, 256 up to 10 and 512 up to 16.
+    /// 128 rows up to five permutations, then the next power of two of 24 per permutation.
     #[test]
     fn height_follows_permutation_count() {
         for (perms, height) in [
@@ -218,10 +184,7 @@ mod tests {
         ] {
             assert_eq!(KeccakTable::new(perms).unwrap().height(), height, "{perms}");
         }
-        assert_eq!(KeccakTable::new(0).err(), Some(KeccakError::Perms));
-        assert_eq!(KeccakTable::new(17).err(), Some(KeccakError::Perms));
-        assert_eq!(KeccakTable::with_perms(0).err(), Some(KeccakError::Perms));
-        let t = KeccakTable::with_perms(4098).unwrap();
+        let t = KeccakTable::new(4098).unwrap();
         assert_eq!((t.height(), t.perms()), (131_072, 4098));
         let kexp = t
             .preprocessed::<Val>()
@@ -230,35 +193,5 @@ mod tests {
             .filter(|r| r[1] == Val::ONE)
             .count();
         assert_eq!(kexp, 4098);
-    }
-
-    /// One output bit of lane 24 (capacity, read by no mask or commitment) forged in T_keccak
-    /// and in T_tmss alike: the bus balances, so only the upstream permutation constraints see it.
-    #[test]
-    fn neg_kec_air_forged_output() {
-        let mut c: Case = honest_case(3, 2, 2);
-        let r = c.row_of(2);
-        let w = c.keccak.width;
-        let row = r * NUM_ROUNDS + NUM_ROUNDS - 1;
-        let cols: &mut KeccakCols<Val> = core::borrow::BorrowMut::borrow_mut(
-            &mut c.keccak.values[row * w..row * w + NUM_KECCAK_COLS],
-        );
-        let cell = &mut cols.a_prime_prime[4][4][0];
-        *cell = Val::from_u64(cell.as_canonical_u64() ^ 1);
-        let col = c.air.layout().out + 4 * 24;
-        let x = c.get(r, col) ^ 1;
-        c.tmss_row(r)[col] = Val::from_u64(x);
-        assert_caught_by(KEC_AIR, &c);
-    }
-
-    /// T_keccak proves two permutations in swapped order: its tags come from the verifier's
-    /// `kperm`, so T_tmss's inputs and outputs no longer match.
-    #[test]
-    fn neg_kec_send_perms_swapped() {
-        let mut c: Case = honest_case(3, 2, 2);
-        let mut swapped = c.keccak_inputs();
-        swapped.swap(0, 2);
-        c.keccak = fill_keccak(&swapped, c.kec.height());
-        assert_bus_caught(&[KEC_SEND, KEC_RECV], &c);
     }
 }

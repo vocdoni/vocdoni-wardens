@@ -1,6 +1,7 @@
 //! Smoke test of the production entry points: a hub and three wardens started from their CLI
 //! arguments run one tiny verified election. One voter's ciphertext for warden 1 is bad, so the
-//! ballot validator, the complaint prover and verifier and the tally prover and verifier all run.
+//! ballot validator, the complaint prover and verifier all run, and the auditor checks every
+//! published aggregate opening.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +21,6 @@ use node::policy::{policy_file_name, write_policy};
 use node::warden::{Cli, Cmd, VerifiedWarden, describe_policy};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use tally_poc::wardens::WardensTallyVerifier;
 use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_hub::{HubConfig, RegisteredWarden};
 use wardens_node::identity;
@@ -90,7 +90,7 @@ fn bad_ballot(
     let lanes = p.packing().pack(&p.mode, votes, weight).expect("pack");
     let vid = voter_id(sk.public_key().as_bytes());
     let (mut bytes, witness) =
-        build_package_with_witness(keys, &vid, &lanes, rng).expect("package");
+        build_package_with_witness(keys, circuit.matrix(), &vid, &lanes, rng).expect("package");
     let (ct, _) = keys.eks[0].encaps(rng);
     let r = PackageLayout::new(&p.wardens).ct_range(1).expect("index");
     bytes[r].copy_from_slice(ct.as_bytes());
@@ -395,17 +395,15 @@ async fn binaries_run_a_verified_election() {
 
     let audit = StarkValidator::new();
     audit.register(policy.clone()).expect("register");
-    let out = verify_verified_election(
-        &client,
-        &eid,
-        &trusted,
-        &WardensTallyVerifier,
-        &cv,
-        Some(&audit),
-    )
-    .await
-    .expect("verified election");
+    let out = verify_verified_election(&client, &eid, &trusted, &cv, Some(&audit))
+        .await
+        .expect("verified election");
     assert_eq!((out.state, out.tally), (ElectionState::Finished, tally));
+    assert!(
+        out.partials >= usize::from(THETA),
+        "{} partials",
+        out.partials
+    );
 
     for w in wardens {
         w.shutdown().await;
@@ -431,7 +429,6 @@ async fn verified_wardens_refuse_to_key_what_they_do_not_serve() {
     let listen = "127.0.0.1:0".parse().expect("listen");
     let mut cfg = HubConfig::with_defaults(listen, work.join("hub"), registry);
     cfg.validator = Some(Arc::new(NoProofValidator));
-    cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
     cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
     cfg.timeouts.ceremony_timeout = Duration::from_secs(3);
     let hub = wardens_hub::run(cfg).await.expect("hub");

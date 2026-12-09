@@ -1,12 +1,12 @@
 //! Every constraint group of STATEMENT.md is wired to a kill switch, has a
 //! negative test `neg_<id_snake>_…` and a test that turns its switch off; the mandatory groups
-//! (R-SHA, R-PACK, R-MASK, R-COM and R-W) also have a `kill_<id_snake>_…` test.
+//! (R-PACK, R-NTT, R-RANGE, R-COM, R-SHARE and R-W) also have a `kill_<id_snake>_…` test.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Sections whose every group needs a `kill_` test.
-const KILL_SECTIONS: [&str; 5] = ["R-SHA", "R-PACK", "R-MASK", "R-COM", "R-W"];
+const KILL_SECTIONS: [&str; 6] = ["R-PACK", "R-NTT", "R-RANGE", "R-COM", "R-SHARE", "R-W"];
 
 /// Test helpers that run their body with group switches off; `with_ring_disabled` takes none.
 const KILL_CALLS: [&str; 5] = [
@@ -176,7 +176,7 @@ fn every_statement_group_has_negative_and_kill_tests() {
     let groups = statement_groups(&md);
     assert_eq!(
         groups.len(),
-        20,
+        22,
         "STATEMENT.md group count changed; update this test"
     );
 

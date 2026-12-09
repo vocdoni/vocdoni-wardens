@@ -20,8 +20,6 @@ p3-dft.workspace = true
 p3-field.workspace = true
 p3-fri.workspace = true
 p3-goldilocks.workspace = true
-p3-keccak.workspace = true
-p3-keccak-air.workspace = true
 p3-lookup.workspace = true
 p3-matrix.workspace = true
 p3-merkle-tree.workspace = true
@@ -34,7 +32,7 @@ thiserror.workspace = true
 p3-security = { workspace = true, optional = true }
 
 [features]
-# `security`: the soundness-bit computation for other statements (the tally PoC).
+# `security`: the soundness-bit computation for other statements (the complaint proof).
 security = ["dep:p3-security"]
 # Exposes `blind::unmasked_terminal` to other crates' tests.
 test-utils = []
@@ -45,3 +43,5 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 [dev-dependencies]
 ballot = { workspace = true, features = ["testing"] }
 p3-security.workspace = true
+p3-keccak.workspace = true
+p3-keccak-air.workspace = true

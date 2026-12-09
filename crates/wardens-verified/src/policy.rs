@@ -35,8 +35,8 @@ pub fn write_policy(dir: &Path, policy: &StarkElectionParams) -> anyhow::Result<
     Ok(path)
 }
 
-/// Checks policy bytes: strict decoding (`ballot_rules` the rules' digest, the census within the
-/// tally capacity), a verified election, an id derived from `organizer_pk` and `organizer_nonce`.
+/// Checks policy bytes: strict decoding (`ballot_rules` the rules' digest), a verified election,
+/// an id derived from `organizer_pk` and `organizer_nonce`.
 /// `StarkValidator` compares the policy with the election's signed params on every ballot.
 pub fn open_policy(bytes: &[u8]) -> anyhow::Result<StarkElectionParams> {
     ensure!(

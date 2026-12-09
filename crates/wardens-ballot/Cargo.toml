@@ -20,6 +20,5 @@ thiserror.workspace = true
 rand = { workspace = true, optional = true }
 
 [dev-dependencies]
-shake.workspace = true
 hex.workspace = true
 rand.workspace = true

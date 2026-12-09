@@ -6,10 +6,13 @@ pub mod bus;
 pub mod circuit;
 pub mod config;
 pub mod groups;
+pub mod ring;
 #[cfg(any(test, feature = "security"))]
 pub mod security;
 pub mod stark;
 pub mod statement;
+#[cfg(test)]
+mod statement_tests;
 pub mod tables;
 #[cfg(test)]
 pub(crate) mod toy;

@@ -11,7 +11,6 @@ use anyhow::{Context, anyhow};
 use circuit::validator::StarkValidator;
 use clap::Parser;
 use complaint::wardens::WardensComplaintVerifier;
-use tally_poc::wardens::WardensTallyVerifier;
 use wardens_hub::{HubConfig, HubHandle, RegisteredWarden};
 use wardens_protocol::params::parse_warden_list;
 
@@ -21,7 +20,7 @@ use crate::policy::PolicyDir;
 #[command(
     name = "wardens-hub-verified",
     version,
-    about = "Wardens hub for verified elections (ballot STARK, tally and complaint proofs)"
+    about = "Wardens hub for verified elections (ballot STARK and complaint proofs)"
 )]
 pub struct HubArgs {
     /// Listen address (port 0 picks a free port).
@@ -109,7 +108,7 @@ fn secs(v: Option<u64>, target: &mut Duration) {
     }
 }
 
-/// The hub config of `args` with `validator` and the real tally and complaint verifiers.
+/// The hub config of `args` with `validator` and the real complaint verifier.
 pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Result<HubConfig> {
     let text = std::fs::read_to_string(&args.registry)
         .with_context(|| format!("reading registry {}", args.registry.display()))?;
@@ -167,7 +166,6 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     secs(args.reconnect_grace_secs, &mut t.reconnect_grace);
     secs(args.progress_stall_secs, &mut t.progress_stall);
     cfg.validator = Some(validator);
-    cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
     cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
     Ok(cfg)
 }

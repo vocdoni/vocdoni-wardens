@@ -27,14 +27,15 @@ fn mode(num_fields: u8, weighted: bool, cost_from_weight: bool) -> BallotMode {
     }
 }
 
-/// `package_bytes` inverts `parse_package` on packages the builder never emits: random
-/// ciphertexts, voter id and nonce, every `e = p − 1` and all-zero commitments.
+/// The public values digest exactly the bytes `parse_package` read, also for packages the
+/// builder never emits: random ciphertexts, voter id and nonce, every `t1 = p − 1` and all-zero
+/// `t0`.
 #[test]
-fn package_bytes_inverts_parse_on_unusual_packages() {
-    use ballot::public::package_bytes;
+fn public_values_digest_the_bytes_of_unusual_packages() {
+    use ballot::public::{PV_PKG_DIGEST, PV_T0, public_values, words_le};
     use rand::Rng;
     use wardens_crypto::P;
-    use wardens_protocol::package::{HEADER_LEN, PackageLayout, parse_package};
+    use wardens_protocol::package::{HEADER_LEN, PackageLayout, parse_package, pkg_digest};
 
     let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
     let params = &f.policy.wardens;
@@ -45,14 +46,19 @@ fn package_bytes_inverts_parse_on_unusual_packages() {
         rng.fill_bytes(&mut b[33..HEADER_LEN]);
         for i in 1..=params.nu {
             rng.fill_bytes(&mut b[layout.ct_range(i).unwrap()]);
-            for at in layout.e_range(i).unwrap().step_by(8) {
+            for at in layout.t1_range(i).unwrap().step_by(8) {
                 b[at..at + 8].copy_from_slice(&(P - 1).to_le_bytes());
             }
-            b[layout.h_range(i).unwrap()].fill(0);
+            b[layout.t0_range(i).unwrap()].fill(0);
         }
         let pkg = parse_package(params, &b).unwrap();
-        assert!(pkg.e.iter().all(|e| e.value() == P - 1));
-        assert_eq!(package_bytes(&pkg), b);
+        assert!(
+            pkg.commitments
+                .iter()
+                .all(|c| c.t1.iter().all(|x| x.value() == P - 1))
+        );
+        let pv = public_values(&f.policy, &pkg, 1).unwrap();
+        assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&b)));
     }
 }
 
@@ -101,7 +107,7 @@ mod ballot_proof {
     use std::sync::{Arc, OnceLock};
     use std::time::Instant;
 
-    use ballot::public::{PV_E, PV_PKG_DIGEST, package_bytes, public_values, words_le};
+    use ballot::public::{PV_PKG_DIGEST, PV_T0, public_values, words_le};
     use ballot::testing::Fixture;
     use circuit::circuit::{ElectionCircuit, ProveError, VerifyError};
     use circuit::config::ProverConfig;
@@ -111,6 +117,7 @@ mod ballot_proof {
     use circuit::wire::{MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
     use circuit::witness::WitnessError;
     use rand::{Rng, RngExt};
+    use wardens_crypto::Fp;
     use wardens_protocol::package::{
         HEADER_LEN, Package, PackageLayout, PackageWitness, parse_package, pkg_digest,
     };
@@ -182,7 +189,8 @@ mod ballot_proof {
             let mut bytes = b.bytes.clone();
             edit(&mut bytes);
             let pkg = parse_package(&self.f.policy.wardens, &bytes).unwrap();
-            assert_eq!(package_bytes(&pkg), bytes);
+            let pv = public_values(&self.f.policy, &pkg, WEIGHT).unwrap();
+            assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&bytes)));
             pkg
         }
 
@@ -275,22 +283,23 @@ mod ballot_proof {
     }
 
     #[test]
-    fn ac4_proof_for_another_nonce_e_or_h() {
+    fn ac4_proof_for_another_nonce_t0_or_t1() {
         let (e, b) = base();
         let mut pkg = b.pkg.clone();
         pkg.nonce[31] ^= 1;
         e.assert_invalid(&pkg, Some(&b.proof), "nonce");
-        for at in [0, b.pkg.e.len() - 1] {
+        let last = b.pkg.commitments.len() - 1;
+        for (i, at) in [(0, 0), (last, b.pkg.commitments[last].t0.len() - 1)] {
             let mut pkg = b.pkg.clone();
-            pkg.e[at] += wardens_crypto::Fp::from_u64_reduced(1);
-            e.assert_invalid(&pkg, Some(&b.proof), &format!("e[{at}]"));
+            pkg.commitments[i].t0[at] += Fp::ONE;
+            e.assert_unbound(&pkg, &b.proof, &format!("t0_{i}[{at}]"));
         }
-        for at in [0, b.pkg.h.len() - 1] {
+        for (i, l) in [(0, 0), (last, 1)] {
             let mut pkg = b.pkg.clone();
-            pkg.h[at][0] ^= 1;
-            e.assert_invalid(&pkg, Some(&b.proof), &format!("h[{at}]"));
+            pkg.commitments[i].t1[l] += Fp::ONE;
+            e.assert_unbound(&pkg, &b.proof, &format!("t1_{i}[{l}]"));
         }
-        // Same voter, same votes, another package: a fresh nonce, e and h.
+        // Same voter, same votes, another package: a fresh nonce, t0 and t1.
         let (_, other, _) =
             e.f.ballot(0, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(11));
         e.assert_invalid(&other, Some(&b.proof), "another package of the voter");
@@ -308,8 +317,8 @@ mod ballot_proof {
             let at = layout.ct_range(i).unwrap().start + 17;
             let pkg = e.reparse(b, |x| x[at] ^= 1);
             assert_eq!(
-                (&pkg.e, &pkg.h, pkg.nonce),
-                (&b.pkg.e, &b.pkg.h, b.pkg.nonce)
+                (&pkg.commitments, pkg.nonce),
+                (&b.pkg.commitments, b.pkg.nonce)
             );
             assert_ne!(pkg.cts, b.pkg.cts);
             e.assert_unbound(&pkg, &b.proof, &format!("ct_{i} byte"));
@@ -324,7 +333,7 @@ mod ballot_proof {
             x[r2].copy_from_slice(&first);
         });
         assert_eq!((&pkg.cts[0], &pkg.cts[1]), (&b.pkg.cts[1], &b.pkg.cts[0]));
-        assert_eq!((&pkg.e, &pkg.h), (&b.pkg.e, &b.pkg.h));
+        assert_eq!(&pkg.commitments, &b.pkg.commitments);
         e.assert_unbound(&pkg, &b.proof, "ct_1 and ct_2 swapped");
     }
 
@@ -332,9 +341,8 @@ mod ballot_proof {
     #[test]
     fn public_values_carry_the_package_digest() {
         let (e, b) = base();
-        assert_eq!(package_bytes(&b.pkg), b.bytes);
         let pv = public_values(&e.f.policy, &b.pkg, WEIGHT).unwrap();
-        assert_eq!(pv[PV_PKG_DIGEST..PV_E], words_le(&pkg_digest(&b.bytes)));
+        assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&b.bytes)));
     }
 
     #[test]
@@ -409,7 +417,9 @@ mod ballot_proof {
         big.resize(MAX_PROOF_BYTES + 1, 0);
         e.assert_invalid(&b.pkg, Some(&big), "oversize");
         // Every byte an earlier ballot statement used, the other profile and unused ones.
-        let earlier = [0x01, 0x02, 0x03, 0x04, 0x05, 0x12, 0x13, 0x14, 0x15];
+        let earlier = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x12, 0x13, 0x14, 0x15, 0x16, 0xA5,
+        ];
         let others = [0, PROOF_VERSION + 1, PROOF_VERSION ^ 0x10, 0xff];
         for v in earlier.into_iter().chain(others) {
             let mut bad = b.proof.clone();
@@ -466,7 +476,7 @@ mod ballot_proof {
                 .collect::<Vec<_>>()
         };
         let (x, y) = (terminals(&b.proof), terminals(&again));
-        assert_eq!(x.len(), 3);
+        assert_eq!(x.len(), 4);
         for (i, (x, y)) in x.iter().zip(&y).enumerate() {
             assert!(x.is_some() && y.is_some(), "table {i} is outside the ring");
             assert_ne!(x, y, "table {i}");
@@ -524,7 +534,7 @@ mod ballot_proof {
             "{res:?}"
         );
         let mut pkg = b.pkg.clone();
-        pkg.h[2][5] ^= 1;
+        pkg.commitments[2].t0[5] += Fp::ONE;
         let res = e.prove(&pkg, &b.witness, WEIGHT);
         assert!(
             matches!(res, Err(ProveError::Witness(WitnessError::Package))),
@@ -549,7 +559,7 @@ mod shapes {
 
     use super::*;
 
-    /// Honest proofs at every T_keccak height (128, 256 and 512 rows), up to the largest
+    /// Honest proofs at every T_ntt height (128, 256 and 512 rows), up to the largest
     /// committee (θ = ⌈ν/2⌉, n = 8).
     #[test]
     fn honest_proofs_across_committee_sizes() {

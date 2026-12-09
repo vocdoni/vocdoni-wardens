@@ -10,11 +10,12 @@ use circuit::wire::decode_proof;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
-/// The widest T_tmss (n = 6, one slot per lane: L = 6) and the widest T_ballot (n = 8, two slots
-/// per lane: L = 4).
+/// The widest T_prod and the tallest T_ntt (ν = θ = 16, n = 6, one slot per lane: L = 6) and the
+/// widest T_ballot (n = 8, two slots per lane: L = 4).
 #[test]
 fn quotient_chunks_fit_the_fri_rate() {
-    for (n, max_weight, lanes) in [(6u8, 1 << 30, 6), (8, 1 << 20, 4)] {
+    for (nu, theta, n, max_weight, lanes) in [(16u8, 16u8, 6u8, 1 << 30, 6), (5, 3, 8, 1 << 20, 4)]
+    {
         let mode = BallotMode {
             num_fields: n,
             min_value: 0,
@@ -26,7 +27,7 @@ fn quotient_chunks_fit_the_fri_rate() {
             cost_from_weight: false,
             weighted: true,
         };
-        let f = fixture(5, 3, mode, max_weight, 4, 79);
+        let f = fixture(nu, theta, mode, max_weight, 4, 79);
         assert_eq!(f.policy.packing().lanes, lanes);
         let votes: Vec<u64> = (0..u64::from(n)).map(|j| 15 - j).collect();
         let (_, pkg, w) = f.ballot(1, &votes, 7, &mut StdRng::seed_from_u64(5));

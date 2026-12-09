@@ -1,37 +1,26 @@
 //! Policy parameters and digests.
 use serde::{Deserialize, Serialize};
-use wardens_protocol::params::{CensusEntry, ElectionParams, MAX_NU};
-use wardens_protocol::wire::MAX_TALLY_PROOF_BYTES;
+use wardens_crypto::lattice::profile_bytes;
+use wardens_protocol::params::{CensusEntry, ElectionParams, MAX_NU, PARAMS_VERSION};
 
 use crate::mode::BallotMode;
-use crate::packing::Packing;
-use crate::shake_ref::MAX_SHAKE_LANES;
+use crate::packing::{MAX_LANES, Packing};
 
 /// derive-key context of `params_digest`.
 pub const PARAMS_DIGEST_CONTEXT: &str = "vocdoni-wardens-stark v1 params";
 /// First byte of the `params_digest` input.
-pub const PARAMS_ENCODING_VERSION: u8 = 0x03;
+pub const PARAMS_ENCODING_VERSION: u8 = 0x04;
 /// First field of the policy bytes.
-pub const POLICY_VERSION: u8 = 0x02;
+pub const POLICY_VERSION: u8 = 0x03;
 /// Upper bound on policy bytes, checked before decoding.
 pub const MAX_POLICY_LEN: usize = 8192;
 /// derive-key context of `ballot_rules`.
 pub const RULES_CONTEXT: &str = "vocdoni-wardens-stark v1 ballot rules";
 /// First byte of the `ballot_rules` input.
-pub const RULES_ENCODING_VERSION: u8 = 0x01;
-/// Version bytes of the ballot, tally and complaint proofs, each asserted equal in its crate: they
-/// fix the statements and the FRI profile, so the rules name the verifiers an election needs.
-pub const PROOF_SUITE: [u8; 3] = [0x16, 0x54, 0x64];
-/// Ballots per tally chunk, the largest encoding of one chunk in the tally proof (proof cap plus
-/// framing) and the bytes around the chunks; tally-poc asserts each against its own.
-pub const TALLY_CHUNK_BALLOTS: u32 = 680;
-pub const TALLY_CHUNK_MAX_BYTES: usize = 1_000_000 + 64;
-pub const TALLY_BLOB_HEADER: usize = 16;
-/// Largest census whose tally proof fits `MAX_TALLY_PROOF_BYTES` with every chunk proof at its cap
-/// (536 chunks, 364,480 ballots): a warden counts at most one package per census voter.
-pub const MAX_TALLY_CENSUS: u32 = ((MAX_TALLY_PROOF_BYTES - TALLY_BLOB_HEADER)
-    / TALLY_CHUNK_MAX_BYTES) as u32
-    * TALLY_CHUNK_BALLOTS;
+pub const RULES_ENCODING_VERSION: u8 = 0x02;
+/// Version bytes of the ballot and complaint proofs, each asserted equal in its crate: they fix
+/// the statements and the FRI profile, so the rules name the verifiers an election needs.
+pub const PROOF_SUITE: [u8; 2] = [0xB4, 0xC4];
 
 /// Why a policy is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -56,12 +45,12 @@ pub enum PolicyError {
     MaxWeight,
     #[error("census_size must be 1..=MAX_CENSUS")]
     CensusSize,
-    #[error("census_size above MAX_TALLY_CENSUS: the tally proof could exceed its 512 MiB cap")]
-    TallyCapacity,
     #[error("the tally bound needs more than 63 bits per slot")]
     Packing,
-    #[error("the packing needs more than 6 lanes, the package v3 limit of the STARK")]
+    #[error("the packing needs more than 6 lanes")]
     Lanes,
+    #[error("wardens params of another version (another lattice profile)")]
+    ParamsVersion,
     #[error("nu must be 1..=16")]
     Nu,
     #[error("theta must be 1..=nu")]
@@ -122,15 +111,16 @@ impl StarkElectionParams {
         self.packing
     }
 
-    /// Mode bounds, packing (recomputed and compared), the tally capacity, ν/θ, the wardens shape
-    /// and that the params' `ballot_rules` is [`StarkElectionParams::rules_digest`].
+    /// Mode bounds, packing (recomputed and compared), the params version, ν/θ, the lane count,
+    /// the wardens shape and that the params' `ballot_rules` is
+    /// [`StarkElectionParams::rules_digest`].
     pub fn validate(&self) -> Result<(), PolicyError> {
         let packing = Packing::derive(&self.mode, self.max_weight, self.wardens.census_size)?;
         if packing != self.packing {
             return Err(PolicyError::PackingMismatch);
         }
-        if self.wardens.census_size > MAX_TALLY_CENSUS {
-            return Err(PolicyError::TallyCapacity);
+        if self.wardens.version != PARAMS_VERSION {
+            return Err(PolicyError::ParamsVersion);
         }
         if self.wardens.nu == 0 || self.wardens.nu > MAX_NU {
             return Err(PolicyError::Nu);
@@ -138,8 +128,7 @@ impl StarkElectionParams {
         if self.wardens.theta == 0 || self.wardens.theta > self.wardens.nu {
             return Err(PolicyError::Theta);
         }
-        // A seventh mask field starts the second squeeze block, which T_tmss does not prove.
-        if usize::from(packing.lanes) > MAX_SHAKE_LANES {
+        if packing.lanes > MAX_LANES {
             return Err(PolicyError::Lanes);
         }
         if self.wardens.num_fields != packing.lanes {
@@ -175,7 +164,7 @@ impl StarkElectionParams {
         blake3::derive_key(PARAMS_DIGEST_CONTEXT, &self.digest_input())
     }
 
-    /// `enc = 0x03 || u32 LE len || wardens.canonical() || rules`, with `rules` as in
+    /// `enc = 0x04 || u32 LE len || wardens.canonical() || rules`, with `rules` as in
     /// [`push_rules`].
     fn digest_input(&self) -> Vec<u8> {
         let wardens = self.wardens.canonical();
@@ -245,12 +234,15 @@ fn push_rules(enc: &mut Vec<u8>, m: &BallotMode, max_weight: u64, packing: Packi
     enc.extend_from_slice(&[packing.bits, packing.slots, packing.lanes]);
 }
 
-/// `blake3::derive_key(RULES_CONTEXT, 0x01 || PROOF_SUITE || rules)`, rules as in [`push_rules`].
+/// `blake3::derive_key(RULES_CONTEXT, 0x02 || PROOF_SUITE || rules || profile)`, rules as in
+/// [`push_rules`], profile the 40 bytes of the lattice parameters (`lattice::profile_bytes`).
 fn rules_digest(mode: &BallotMode, max_weight: u64, packing: Packing) -> [u8; 32] {
-    let mut enc = Vec::with_capacity(1 + PROOF_SUITE.len() + 1 + 40 + 5);
+    let profile = profile_bytes();
+    let mut enc = Vec::with_capacity(1 + PROOF_SUITE.len() + 1 + 40 + 5 + profile.len());
     enc.push(RULES_ENCODING_VERSION);
     enc.extend_from_slice(&PROOF_SUITE);
     push_rules(&mut enc, mode, max_weight, packing);
+    enc.extend_from_slice(&profile);
     blake3::derive_key(RULES_CONTEXT, &enc)
 }
 
@@ -269,7 +261,7 @@ pub fn ballot_rules(
 mod tests {
     use wardens_crypto::UserSigningKey;
     use wardens_protocol::params::{
-        FLAG_VERIFIED, MAX_CENSUS_WEIGHT, PARAMS_VERSION, census_root, compute_election_id,
+        FLAG_VERIFIED, MAX_CENSUS, MAX_CENSUS_WEIGHT, census_root, compute_election_id,
     };
 
     use super::*;
@@ -428,11 +420,6 @@ mod tests {
                 PolicyError::PackingMismatch,
             ),
             (
-                "census above the tally capacity",
-                |p| p.wardens.census_size = MAX_TALLY_CENSUS + 1,
-                PolicyError::TallyCapacity,
-            ),
-            (
                 "wardens num_fields",
                 |p| p.wardens.num_fields = 3,
                 PolicyError::WardensNumFields,
@@ -481,7 +468,8 @@ mod tests {
         }
     }
 
-    /// One lane per field (`B = 36`): six fields fit one squeeze block, seven and eight do not.
+    /// One lane per field (`B = 36`): six fields give six lanes, seven and eight give more than
+    /// `MAX_LANES`.
     #[test]
     fn lanes_above_six_are_refused() {
         for (n, want) in [
@@ -499,18 +487,11 @@ mod tests {
         }
     }
 
-    /// 536 chunks of 680 at the 1 MB chunk cap plus framing fill 512 MiB; one more ballot needs
-    /// a 537th chunk, which does not fit.
+    /// The whole census range is accepted: no tally proof bounds it.
     #[test]
-    fn census_up_to_the_tally_capacity_only() {
-        assert_eq!(MAX_TALLY_CENSUS, 364_480);
-        let fits = |chunks: usize| chunks * TALLY_CHUNK_MAX_BYTES + TALLY_BLOB_HEADER;
-        assert!(fits(536) <= MAX_TALLY_PROOF_BYTES && fits(537) > MAX_TALLY_PROOF_BYTES);
+    fn census_up_to_max_census() {
         let m = mode();
-        for (n, want) in [
-            (MAX_TALLY_CENSUS, Ok(())),
-            (MAX_TALLY_CENSUS + 1, Err(PolicyError::TallyCapacity)),
-        ] {
+        for n in [1, 364_481, MAX_CENSUS] {
             let (num_fields, max_value) = wardens_shape(&m, 100, n).unwrap();
             let w = ElectionParams {
                 census_size: n,
@@ -519,7 +500,11 @@ mod tests {
                 ballot_rules: ballot_rules(&m, 100, n).unwrap(),
                 ..wardens(&m, 100)
             };
-            assert_eq!(StarkElectionParams::new(w, m, 100).map(|_| ()), want, "{n}");
+            assert_eq!(
+                StarkElectionParams::new(w, m, 100).map(|_| ()),
+                Ok(()),
+                "{n}"
+            );
         }
     }
 
@@ -572,7 +557,7 @@ mod tests {
     }
 
     /// Pinned once; a change means every deployed prover and verifier disagree.
-    const GOLDEN_DIGEST: &str = "3391e8546ff0db48af7ef6b107d11e238db997ac5a59b49e0bf806f4b3c83c2f";
+    const GOLDEN_DIGEST: &str = "1ca0047839709f1ae6f0ea86a75f97a13159a3d5fb2d2844239d108c527c3ee8";
 
     #[test]
     fn params_digest_golden_vector() {
@@ -580,7 +565,7 @@ mod tests {
         let enc = p.digest_input();
         let canon = p.wardens.canonical();
         assert_eq!(enc.len(), 1 + 4 + canon.len() + 1 + 40 + 1 + 1 + 3);
-        assert_eq!(enc[0], 0x03);
+        assert_eq!(enc[0], 0x04);
         assert_eq!(enc[1..5], u32::try_from(canon.len()).unwrap().to_le_bytes());
         assert_eq!(enc[enc.len() - 5..], [2, 0b100, 21, 3, 2]);
         assert_eq!(hex::encode(p.digest()), GOLDEN_DIGEST);
@@ -616,7 +601,7 @@ mod tests {
     }
 
     /// Pinned once, like [`GOLDEN_DIGEST`]: a change refuses every election signed before it.
-    const GOLDEN_RULES: &str = "3dc3aec03c120039687ede0bdbf5a792e65d71b0bcb563d5ca398eb91d5b8644";
+    const GOLDEN_RULES: &str = "743d3db76b068f38c353820ea357476d342e8a7312f0d4ef2f9d53df6de236ef";
 
     #[test]
     fn ballot_rules_golden_vector() {
@@ -656,6 +641,66 @@ mod tests {
         p.wardens.start += 1;
         p.wardens.committee[0][0] ^= 1;
         assert_eq!(p.rules_digest(), base);
+    }
+
+    /// The rules name the proof suite and the lattice profile: another profile byte gives other
+    /// rules, so a policy is never served under another commitment profile.
+    #[test]
+    fn ballot_rules_cover_the_suite_and_the_lattice_profile() {
+        let (m, packing) = (mode(), policy().packing());
+        let mut enc = vec![RULES_ENCODING_VERSION];
+        enc.extend_from_slice(&PROOF_SUITE);
+        push_rules(&mut enc, &m, 100, packing);
+        let rules_len = enc.len();
+        enc.extend_from_slice(&profile_bytes());
+        assert_eq!(
+            blake3::derive_key(RULES_CONTEXT, &enc),
+            policy().rules_digest()
+        );
+        for at in [0, 1, 2, rules_len, rules_len + 39] {
+            let mut other = enc.clone();
+            other[at] ^= 1;
+            assert_ne!(
+                blake3::derive_key(RULES_CONTEXT, &other),
+                policy().rules_digest()
+            );
+        }
+        assert_eq!((PROOF_SUITE, RULES_ENCODING_VERSION), ([0xB4, 0xC4], 0x02));
+    }
+
+    /// Policy bytes of an earlier policy version, or carrying wardens params of an earlier
+    /// version, are refused; the digest inputs start with the current encoding versions.
+    #[test]
+    fn old_policy_and_params_encodings_are_refused() {
+        let p = policy();
+        let bytes = p.encode();
+        for v in [0x01, 0x02] {
+            let mut old = bytes.clone();
+            old[0] = v;
+            assert_eq!(
+                StarkElectionParams::decode(&old),
+                Err(PolicyError::Decode),
+                "{v}"
+            );
+        }
+        for v in [1, 2, 3] {
+            let mut w = p.wardens.clone();
+            w.version = v;
+            let wire = PolicyWire {
+                version: POLICY_VERSION,
+                wardens: w.canonical(),
+                mode: p.mode,
+                max_weight: p.max_weight,
+            };
+            let old = postcard::to_allocvec(&wire).unwrap();
+            assert_eq!(
+                StarkElectionParams::decode(&old),
+                Err(PolicyError::ParamsVersion),
+                "params version {v}"
+            );
+        }
+        assert_eq!(p.digest_input()[0], PARAMS_ENCODING_VERSION);
+        assert_eq!((PARAMS_ENCODING_VERSION, POLICY_VERSION), (0x04, 0x03));
     }
 
     #[test]

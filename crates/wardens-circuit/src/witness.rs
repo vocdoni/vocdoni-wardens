@@ -5,19 +5,21 @@
 use ballot::mode::{BallotError, check_ballot};
 use ballot::packing::PackError;
 use ballot::params::StarkElectionParams;
-use ballot::shake_ref::{ShakePerm, commitment, mask_lane};
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
+use wardens_crypto::lattice::{D, Matrix, R_LEN, commit};
 use wardens_crypto::{Fp, eval_poly};
 use wardens_protocol::package::{Package, PackageWitness};
 use zeroize::Zeroizing;
 
 use crate::blind::RingValues;
 use crate::config::Val;
+use crate::ring::lift;
 use crate::statement::Statement;
 use crate::tables::ballot::ballot_trace;
-use crate::tables::keccak::{KeccakError, keccak_trace};
-use crate::tables::tmss::{TmssError, TmssWitness, tmss_perm, tmss_schedule, tmss_trace};
+use crate::tables::ntt::ntt_trace;
+use crate::tables::prod::prod_trace;
+use crate::tables::range::range_trace;
 use crate::tables::{Table, fill_ring};
 
 /// Why a witness cannot be proved. Carries no witness value.
@@ -33,39 +35,35 @@ pub enum WitnessError {
     Ballot(BallotError),
     #[error("witness does not open the package")]
     Package,
-    #[error("table: {0}")]
-    Table(TmssError),
     #[error("statement has a table without a witness")]
     UnsupportedTable,
-    #[error("table: {0}")]
-    Keccak(KeccakError),
 }
 
 /// The secret inputs of one ballot proof, checked against its package.
-pub struct BallotWitness {
+pub struct BallotWitness<'a> {
     votes: Zeroizing<Vec<u64>>,
     weight: u64,
-    tmss: TmssWitness,
-    /// The permutations T_tmss proves, in row order.
-    sched: Vec<ShakePerm>,
+    w: &'a PackageWitness,
 }
 
-impl BallotWitness {
+impl<'a> BallotWitness<'a> {
     /// Checks `w` against the policy and `pkg`: shape, nonce, votes unpacked from the Shamir
-    /// constants `coeffs[l][0]` under the mode, and every `e` and `h` recomputed from the
-    /// permutations T_tmss proves.
+    /// constants `coeffs[l][0]` under the mode, and every warden's commitment recomputed from
+    /// its shares and `r_i` (`r` is the witness's; the wardens check it against `seed_i`).
     pub fn new(
         p: &StarkElectionParams,
-        st: &Statement,
+        matrix: &Matrix,
         pkg: &Package,
-        w: &PackageWitness,
+        w: &'a PackageWitness,
         weight: u64,
-    ) -> Result<BallotWitness, WitnessError> {
-        let (nu, theta) = (p.wardens.nu, usize::from(p.wardens.theta));
+    ) -> Result<BallotWitness<'a>, WitnessError> {
+        let (nu, theta) = (usize::from(p.wardens.nu), usize::from(p.wardens.theta));
         let lanes = usize::from(p.packing().lanes);
         if w.coeffs.len() != lanes
             || w.coeffs.iter().any(|c| c.len() != theta)
-            || w.keys.len() != usize::from(nu)
+            || w.r.len() != nu
+            || w.r.iter().any(|r| r.len() != R_LEN)
+            || pkg.commitments.len() != nu
         {
             return Err(WitnessError::Shape);
         }
@@ -84,38 +82,37 @@ impl BallotWitness {
                 .map_err(WitnessError::Unpack)?,
         );
         check_ballot(&p.mode, &votes, weight, p.max_weight).map_err(WitnessError::Ballot)?;
-        let tmss = TmssWitness::from_package(w, weight);
-        let air = st.tmss().ok_or(WitnessError::UnsupportedTable)?;
-        let sched = tmss_schedule(air, pkg, &tmss).map_err(WitnessError::Table)?;
-        if !opens(&sched, w, pkg, lanes) {
+        if !opens(matrix, w, pkg) {
             return Err(WitnessError::Package);
         }
-        Ok(BallotWitness {
-            votes,
-            weight,
-            tmss,
-            sched,
-        })
+        Ok(BallotWitness { votes, weight, w })
     }
 
     /// Full-width traces of every table of `st`, ring filled from `rho`.
     pub fn traces(&self, st: &Statement, rho: &RingValues) -> Result<Traces, WitnessError> {
-        let sched = &self.sched;
-        // Permutation-index order: T_keccak's permutation `p` is T_tmss's row `p` (`tmss_perm`).
-        let in_order = (sched.iter().enumerate()).all(|(r, s)| tmss_perm(s.warden) == r);
-        if !in_order {
-            return Err(WitnessError::Table(TmssError::Schedule));
-        }
-        let keccak: Zeroizing<Vec<[u64; 25]>> =
-            Zeroizing::new(sched.iter().map(|s| s.input).collect());
+        let ntt_air = st.ntt().ok_or(WitnessError::UnsupportedTable)?;
+        let lifted = Secret(vec![
+            self.w
+                .r
+                .iter()
+                .flat_map(|r| r.iter().map(|&x| lift(x)))
+                .collect(),
+        ]);
+        let (ntt, hats) = ntt_trace(ntt_air, &lifted.0[0]);
+        let (mut ntt, hats) = (Traces(vec![ntt]), Secret(hats));
         let mut traces = Traces(Vec::with_capacity(st.tables.len()));
         for table in &st.tables {
             let t = match table {
                 Table::Ballot(a) => {
                     ballot_trace(a, &self.votes, self.weight).map_err(WitnessError::Ballot)?
                 }
-                Table::Tmss(a) => tmss_trace(a, sched, &self.tmss).map_err(WitnessError::Table)?,
-                Table::Keccak(t) => keccak_trace(t, &keccak).map_err(WitnessError::Keccak)?,
+                Table::Ntt(_) => ntt.0.pop().ok_or(WitnessError::UnsupportedTable)?,
+                Table::Prod(a) => prod_trace(a, &hats.0, &self.w.coeffs, self.weight),
+                Table::Range(a) => {
+                    let r: Zeroizing<Vec<i8>> =
+                        Zeroizing::new(self.w.r.iter().flat_map(|r| r.iter().copied()).collect());
+                    range_trace(a, &r, (ntt_air.height() - ntt_air.used()) * D)
+                }
                 #[cfg(test)]
                 _ => return Err(WitnessError::UnsupportedTable),
             };
@@ -126,21 +123,28 @@ impl BallotWitness {
     }
 }
 
-/// Whether each warden's stream output gives `pkg.h` and, with the shares `f_l(i)` of the
-/// witness polynomials, `pkg.e`.
-fn opens(sched: &[ShakePerm], w: &PackageWitness, pkg: &Package, lanes: usize) -> bool {
+/// Whether `commit(matrix, s_i, r_i)` is the package's commitment of every warden `i`, with
+/// `s_{i,l} = f_l(i)` from the witness polynomials.
+fn opens(matrix: &Matrix, w: &PackageWitness, pkg: &Package) -> bool {
     let mut ok = true;
-    for s in sched {
-        let at = usize::from(s.warden).wrapping_sub(1);
-        ok &= pkg.h.get(at) == Some(&commitment(&s.output));
-        for lane in 0..lanes {
-            let share = w.coeffs.get(lane).map(|c| eval_poly(c, Fp::from(s.warden)));
-            let mask = mask_lane(&s.output, lane).map(Fp::from_u64_reduced);
-            let e = share.zip(mask).map(|(s, m)| s + m);
-            ok &= e.is_some() && e == pkg.e.get(at * lanes + lane).copied();
-        }
+    for ((i, r), c) in (1u8..).zip(&w.r).zip(&pkg.commitments) {
+        let s: Zeroizing<Vec<Fp>> =
+            Zeroizing::new(w.coeffs.iter().map(|f| eval_poly(f, Fp::from(i))).collect());
+        ok &= commit(matrix, &s, r).is_ok_and(|mine| mine == *c);
     }
     ok
+}
+
+/// Field images of `r` (lifted coefficients, transforms); zeroed on drop.
+struct Secret(Vec<Vec<Val>>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        for v in &mut self.0 {
+            v.fill(Val::ZERO);
+            core::hint::black_box(&*v);
+        }
+    }
 }
 
 /// Secret traces; zero-filled on drop, on every path out of the prover.
@@ -152,14 +156,5 @@ impl Drop for Traces {
             t.values.fill(Val::ZERO);
             core::hint::black_box(&t.values);
         }
-    }
-}
-
-impl Statement {
-    fn tmss(&self) -> Option<&crate::tables::tmss::TmssAir> {
-        self.tables.iter().find_map(|t| match t {
-            Table::Tmss(a) => Some(a),
-            _ => None,
-        })
     }
 }

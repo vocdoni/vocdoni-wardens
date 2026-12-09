@@ -1,9 +1,8 @@
-//! The three tables of a complaint proof, in ring order: T_cpoly, T_hash, T_keccak (the ballot
-//! circuit's wrapper of the upstream `KeccakAir`). Each carries the blind ring columns after its
-//! own, as `circuit::tables::Table` does.
+//! The three tables of a complaint proof, in ring order: T_cpoly, T_hash, T_keccak (the upstream
+//! `KeccakAir`). Each carries the blind ring columns after its own, as `circuit::tables::Table`
+//! does.
 
 use circuit::blind::{self, RING_MAIN, RING_PRE, RingValues};
-use circuit::tables::keccak::{KECCAK_PRE_WIDTH, KECCAK_WIDTH, KeccakTable};
 use p3_air::{Air, BaseAir};
 use p3_field::Field;
 use p3_lookup::InteractionBuilder;
@@ -12,6 +11,7 @@ use p3_matrix::dense::RowMajorMatrix;
 use crate::Val;
 use crate::cpoly::{CPOLY_HEIGHT, CPOLY_PRE_WIDTH, CPOLY_PUBLIC_VALUES, CPOLY_WIDTH, CpolyAir};
 use crate::hash::{HASH_HEIGHT, HASH_PRE_WIDTH, HASH_WIDTH, HashAir};
+use crate::keccak::{KECCAK_PRE_WIDTH, KECCAK_WIDTH, KeccakTable};
 
 #[derive(Clone, Debug)]
 pub enum CplTable {

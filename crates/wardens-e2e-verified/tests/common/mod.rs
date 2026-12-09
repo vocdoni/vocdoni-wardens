@@ -1,6 +1,5 @@
-//! Shared e2e harness: a real hub and ν warden nodes in this process, all with the ballot,
-//! tally and complaint proofs, and the verified election setup in order (eid, weighted census,
-//! policy).
+//! Shared e2e harness: a real hub and ν warden nodes in this process, all with the ballot and
+//! complaint proofs, and the verified election setup in order (eid, weighted census, policy).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -18,20 +17,22 @@ use circuit::voter::build_ballot;
 use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use tally_poc::wardens::{WardensTallyProver, WardensTallyVerifier};
-use wardens_crypto::{UserSigningKey, os_rng};
+use wardens_crypto::{UserSigningKey, WardenSigningKey, os_rng};
+use wardens_hub::hooks::{HubCrashPoint, HubHooks};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_node::hooks::NodeHooks;
 use wardens_node::{WardenConfig, WardenHandle, identity};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::ComplaintProver;
-use wardens_protocol::package::{BallotEnvelope, build_package_with_witness, parse_package};
+use wardens_protocol::package::{
+    BallotEnvelope, PackageWitness, build_package_with_witness, parse_package, pkg_digest,
+};
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
     compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::tally_proof::TallyProver;
+use wardens_protocol::tally::LoggedPackage;
 use wardens_protocol::wire::{
     AdmissionError, BatchCommittedResponse, CloseElection, CreateElection, ErrorCode,
     ResultResponse, SubmitBatch,
@@ -92,23 +93,27 @@ where
 /// What a cluster changes from the honest one (`Setup::default()`).
 #[derive(Default)]
 pub struct Setup {
-    /// Tally provers that replace the real one, by committee index.
-    pub provers: Vec<(u8, Arc<dyn TallyProver>)>,
     /// Complaint provers that replace the real one, by committee index.
     pub complaint_provers: Vec<(u8, Arc<dyn ComplaintProver>)>,
-    /// Committee indexes whose node adds 1 to field 0 of its sums before signing (test hook).
+    /// Committee indexes whose node adds 1 to `S[0]` of its aggregate opening before signing
+    /// (test hook).
     pub tamper_partial: Vec<u8>,
+    /// Committee indexes whose node adds 1 to `R[0]` of its aggregate opening before signing
+    /// (test hook).
+    pub tamper_partial_r: Vec<u8>,
     /// Committee indexes whose Ready also lists the first final package, which opens (test hook).
     pub list_openable: Vec<u8>,
     /// Committee indexes that NACK the first package of their first verified offer, which
     /// opens (test hook).
     pub nack_openable: Vec<u8>,
     /// The hub flips one bit of the first package's `e` in every custody offer (test hook).
-    pub alter_offered_e: bool,
+    pub alter_offered_ct: bool,
     /// The hub appends batch 0's first package and proof to every later offer (test hook).
     pub replay_logged: bool,
     /// Hub timeouts instead of [`timeouts`].
     pub timeouts: Option<HubTimeouts>,
+    /// Where the hub stops as if it crashed (test hook).
+    pub hub_crash_at: Option<HubCrashPoint>,
 }
 
 pub struct Cluster {
@@ -156,7 +161,7 @@ impl Election {
 
 impl Cluster {
     /// Starts the hub and `nu` warden nodes, each with its own `StarkValidator` and the real
-    /// tally and complaint proofs, under a fresh `CARGO_TARGET_TMPDIR/<name>`, with the changes
+    /// complaint proofs, under a fresh `CARGO_TARGET_TMPDIR/<name>`, with the changes
     /// of `setup`, and waits until every warden is connected.
     pub async fn start_with(name: &str, nu: u8, setup: Setup) -> Cluster {
         let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -186,10 +191,12 @@ impl Cluster {
         let mut cfg = HubConfig::with_defaults(listen, work.join("hub"), registry);
         cfg.timeouts = setup.timeouts.unwrap_or_else(timeouts);
         cfg.validator = Some(validator.clone());
-        cfg.tally_verifier = Some(Arc::new(WardensTallyVerifier));
         cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
-        cfg.alter_offered_e = setup.alter_offered_e;
+        cfg.alter_offered_ct = setup.alter_offered_ct;
         cfg.replay_logged = setup.replay_logged;
+        cfg.hooks = HubHooks {
+            crash_at: setup.hub_crash_at,
+        };
         let hub_db = cfg.db_path();
         let hub = wardens_hub::run(cfg).await.expect("hub");
         let url = format!("http://{}", hub.addr);
@@ -205,11 +212,6 @@ impl Cluster {
             let v = Arc::new(StarkValidator::new());
             cfg.validator = Some(v.clone());
             warden_validators.push(v);
-            let prover = setup.provers.iter().find(|(i, _)| *i == index);
-            cfg.tally_prover = Some(match prover {
-                Some((_, p)) => p.clone(),
-                None => Arc::new(WardensTallyProver),
-            });
             let prover = setup.complaint_provers.iter().find(|(i, _)| *i == index);
             cfg.complaint_prover = Some(match prover {
                 Some((_, p)) => p.clone(),
@@ -222,6 +224,7 @@ impl Cluster {
             cfg.timeouts.progress_interval = Duration::from_secs(1);
             cfg.hooks = NodeHooks {
                 tamper_partial: setup.tamper_partial.contains(&index),
+                tamper_partial_r: setup.tamper_partial_r.contains(&index),
                 list_openable: setup.list_openable.contains(&index),
                 nack_openable: setup.nack_openable.contains(&index),
                 ..NodeHooks::default()
@@ -274,12 +277,34 @@ impl Cluster {
         .await;
     }
 
+    /// Committee member `index`'s config.
+    fn config(&self, index: u8) -> &WardenConfig {
+        let id = self.committee[usize::from(index) - 1];
+        let (_, cfg) = (self.configs.iter().find(|(w, _)| *w == id)).expect("config");
+        cfg
+    }
+
+    /// Committee member `index`'s database, read only.
+    pub fn warden_db(&self, index: u8) -> rusqlite::Connection {
+        let path = self.config(index).data_dir.join(wardens_node::DB_FILE);
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let db = rusqlite::Connection::open_with_flags(path, flags).expect("warden db");
+        db.busy_timeout(Duration::from_secs(10))
+            .expect("busy timeout");
+        db
+    }
+
+    /// Committee member `index`'s signing key, as a dishonest warden would use it.
+    pub fn warden_key(&self, index: u8) -> WardenSigningKey {
+        identity::load_or_create(&self.config(index).data_dir).expect("warden key")
+    }
+
     /// Starts committee member `index` again from its data dir and waits until it is connected.
     pub async fn restart_warden(&mut self, index: u8) {
         let id = self.committee[usize::from(index) - 1];
-        let (_, cfg) = (self.configs.iter().find(|(w, _)| *w == id)).expect("config");
+        let cfg = self.config(index).clone();
         self.wardens
-            .push(wardens_node::run(cfg.clone()).await.expect("warden"));
+            .push(wardens_node::run(cfg).await.expect("warden"));
         let client = &self.client;
         wait_until("warden reconnected", CONNECT_TIMEOUT, || async move {
             let r = client.wardens().await.ok()?;
@@ -428,6 +453,26 @@ impl Cluster {
             .state
     }
 
+    /// Every logged package in log order, with its bytes.
+    pub async fn logged(&self, e: &Election) -> Vec<(LoggedPackage, Vec<u8>)> {
+        let mut out = Vec::new();
+        let log = self.client.log(&e.id()).await.expect("log");
+        for entry in log.entries {
+            let b = (self.client.batch_packages(&e.id(), entry.batch_no).await).expect("batch");
+            for (pos, env) in b.envelopes.into_iter().enumerate() {
+                let pkg = parse_package(&e.policy.wardens, &env.package).expect("package");
+                let lp = LoggedPackage {
+                    batch_no: entry.batch_no,
+                    position: u32::try_from(pos).expect("position"),
+                    voter_id: pkg.voter_id,
+                    digest: pkg_digest(&env.package),
+                };
+                out.push((lp, env.package));
+            }
+        }
+        out
+    }
+
     pub async fn wait_terminal(&self, e: &Election, timeout: Duration) -> ResultResponse {
         let (client, eid) = (&self.client, e.id());
         wait_until("terminal state", timeout, || async move {
@@ -476,12 +521,12 @@ pub fn build_ballots(
     })
 }
 
-/// Edits the package bytes of a ballot before it is proved.
-pub type Edit = Box<dyn Fn(&mut [u8], &mut StdRng) + Send + Sync>;
+/// Edits the package bytes of a ballot, and its witness, before it is proved.
+pub type Edit = Box<dyn Fn(&mut [u8], &mut PackageWitness, &mut StdRng) + Send + Sync>;
 
 /// [`build_ballots`] with each package edited between building and proving. The ballot STARK
-/// binds the package bytes but not that `ct_i` encapsulates `K_i`, so an edited ciphertext
-/// keeps a valid proof.
+/// binds the package bytes but not that `ct_i` encapsulates the key `seed_i` derives from, so
+/// an edited ciphertext or commitment keeps a valid proof.
 pub fn build_edited_ballots(
     e: &Election,
     ballots: &[(usize, Vec<u64>, Edit)],
@@ -493,9 +538,10 @@ pub fn build_edited_ballots(
         let mut rng = StdRng::seed_from_u64(seed);
         let lanes = (p.packing().pack(&p.mode, votes, v.weight)).expect("pack");
         let vid = voter_id(v.sk.public_key().as_bytes());
-        let (mut bytes, witness) =
-            build_package_with_witness(&e.keys, &vid, &lanes, &mut rng).expect("package");
-        edit(&mut bytes, &mut rng);
+        let matrix = e.circuit.matrix();
+        let (mut bytes, mut witness) =
+            build_package_with_witness(&e.keys, matrix, &vid, &lanes, &mut rng).expect("package");
+        edit(&mut bytes, &mut witness, &mut rng);
         let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
         let cfg = ProverConfig::from_os().expect("prover config");
         let proof = (e.circuit.prove(&cfg, &pkg, &witness, v.weight)).expect("ballot proof");

@@ -11,6 +11,8 @@ use crate::params::PolicyError;
 
 /// Largest `k·B`: a lane tally stays below `2^63 < p`.
 pub const LANE_BITS: u32 = 63;
+/// Most lanes of a verified ballot (spec R4); T_prod's width grows with `L`.
+pub const MAX_LANES: u8 = 6;
 
 /// Radix packing derived from the policy; never hand-set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

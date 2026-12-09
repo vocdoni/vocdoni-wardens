@@ -1,6 +1,5 @@
-//! `warden-verified`: the stock `warden` subcommands with `--policy-dir`, a `StarkValidator`, the
-//! tally-poc prover and the complaint prover and verifier always injected, plus `policy` to check
-//! a policy file.
+//! `warden-verified`: the stock `warden` subcommands with `--policy-dir`, a `StarkValidator`,
+//! the complaint prover and verifier always injected, plus `policy` to check a policy file.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +9,6 @@ use anyhow::Context;
 use circuit::validator::StarkValidator;
 use clap::{Args, Parser, Subcommand};
 use complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
-use tally_poc::wardens::WardensTallyProver;
 use wardens_node::{WardenConfig, WardenHandle};
 use wardens_protocol::params::{TrustedWardens, parse_warden_list};
 
@@ -20,7 +18,7 @@ use crate::policy::{PolicyDir, read_policy};
 #[command(
     name = "warden-verified",
     version,
-    about = "Warden node for verified elections (ballot STARK, tally and complaint proofs)"
+    about = "Warden node for verified elections (ballot STARK and complaint proofs)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -62,8 +60,7 @@ pub struct RunArgs {
     pub reconcile_secs: Option<u64>,
     #[arg(long)]
     pub http_timeout_secs: Option<u64>,
-    /// Slots of the proving budget shared by complaint and tally proofs (default: one per core
-    /// while each gets 0.6 GiB free); a tally proof takes `TALLY_PROOF_WEIGHT` of them.
+    /// Slots of the proving budget for complaint proofs (default: one per core while each gets 0.6 GiB free).
     #[arg(long)]
     pub proving_slots: Option<usize>,
     /// Seed kept this long after `end` without a close this warden accepted; at least the hub's
@@ -75,8 +72,7 @@ pub struct RunArgs {
     pub progress_interval_secs: Option<u64>,
 }
 
-/// The warden config of `args` with `validator`, the tally prover and the complaint prover and
-/// verifier.
+/// The warden config of `args` with `validator` and the complaint prover and verifier.
 pub fn warden_config(
     args: &RunArgs,
     validator: Arc<StarkValidator>,
@@ -104,7 +100,6 @@ pub fn warden_config(
         cfg.proving_slots = n;
     }
     cfg.validator = Some(validator);
-    cfg.tally_prover = Some(Arc::new(WardensTallyProver));
     cfg.complaint_prover = Some(Arc::new(WardensComplaintProver));
     cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
     Ok(cfg)

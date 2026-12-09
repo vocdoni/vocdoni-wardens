@@ -16,7 +16,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::Val;
 use crate::groups;
-use crate::hash::{CPL_BUS, PRF_LIMBS, TAG_EQH, TAG_M, TAG_PRF, first_set, inv_or_zero};
+use crate::hash::{CPL_BUS, PRF_LIMBS, TAG_M, TAG_PRF, first_set, inv_or_zero};
 use crate::native::{
     Ciphertext, DU, DV, HALF_Q, K, N, PRF_CALLS, PRF_LEN, Poly, PublicKey, Q, SLOTS, cbd2,
     compress, modq, mul_add,
@@ -45,8 +45,7 @@ pub const CP_CV: &str = "CP-CV";
 pub const CP_EQC: &str = "CP-EQC";
 pub const CP_EQK: &str = "CP-EQK";
 pub const CP_PICK: &str = "CP-PICK";
-pub const CP_EQH: &str = "CP-EQH";
-pub const CP_NOTBOTH: &str = "CP-NOTBOTH";
+pub const CP_CLAIM: &str = "CP-CLAIM";
 
 pub const CPOLY_HEIGHT: usize = N;
 /// Public values: the eight LE words of the statement digest (transcript only).
@@ -95,8 +94,7 @@ pub(crate) const PK: usize = VBLK + cblk_len(C4BITS);
 pub(crate) const PI: usize = PK + K + 1;
 pub(crate) const EQC: usize = PI + K + 1;
 const PKS: usize = EQC + 1;
-pub(crate) const EQH: usize = PKS + 1;
-const ACC: usize = EQH + 1;
+const ACC: usize = PKS + 1;
 pub const CPOLY_WIDTH: usize = ACC + IDS * N;
 
 const fn cblk_len(cbits: usize) -> usize {
@@ -146,8 +144,7 @@ const P_LIDX: usize = P_LEND + 1;
 const P_MSTART_NEXT: usize = P_LIDX + 1;
 const P_MEND: usize = P_MSTART_NEXT + 1;
 const P_MIDX: usize = P_MEND + 1;
-const P_FIRST: usize = P_MIDX + 1;
-pub const CPOLY_PRE_WIDTH: usize = P_FIRST + 1;
+pub const CPOLY_PRE_WIDTH: usize = P_MIDX + 1;
 
 /// The verifier's constants of one complaint: evaluations at the roots of `A`, `t`, `u'`, `v'`
 /// (all coefficients in `[0, q)`), and the ciphertext's compressed coefficients.
@@ -185,6 +182,8 @@ impl CpolyConsts {
 #[derive(Clone, Debug)]
 pub struct CpolyAir {
     c: Arc<CpolyConsts>,
+    /// A seed claim (`ct` re-encrypts) rather than a malformed one.
+    seed_claim: bool,
 }
 
 /// The row's values as field elements, read the same way by the AIR and by `derive_acc`.
@@ -230,9 +229,10 @@ where
 }
 
 impl CpolyAir {
-    pub fn new(pk: &PublicKey, ct: &Ciphertext) -> Self {
+    pub fn new(pk: &PublicKey, ct: &Ciphertext, seed_claim: bool) -> Self {
         Self {
             c: Arc::new(CpolyConsts::new(pk, ct)),
+            seed_claim,
         }
     }
 
@@ -313,7 +313,6 @@ impl CpolyAir {
                 row[P_MSTART_NEXT] = F::from_bool((r + 1) % 16 == 0);
                 row[P_MEND] = F::from_bool(r % 16 == 15);
                 row[P_MIDX] = F::from_usize(m / 16);
-                row[P_FIRST] = F::from_bool(r == 0);
                 row
             })
             .collect();
@@ -445,15 +444,13 @@ impl CpolyAir {
             b.when_first_row().assert_eq(pks.clone(), picks(&local));
             b.when_transition()
                 .assert_eq(col(&next, PKS), pks.clone() + picks(&next));
-            b.when_last_row().assert_eq(pks + eqc, AB::Expr::ONE);
+            b.when_last_row()
+                .assert_eq(pks + eqc.clone(), AB::Expr::ONE);
         }
-        if groups::on(CP_EQH) {
-            let fields = [AB::Expr::from_u32(TAG_EQH), col(&local, EQH)];
-            b.push_interaction(CPL_BUS, fields, -Count::bounded(x(P_FIRST), 1));
-        }
-        if groups::on(CP_NOTBOTH) {
-            b.when_first_row()
-                .assert_zero(col(&local, EQC) * col(&local, EQH));
+        // eqC is one flag for every row (CP-EQK), so row 0 states the claim.
+        if groups::on(CP_CLAIM) {
+            let want = AB::Expr::from_bool(self.seed_claim);
+            b.when_first_row().assert_eq(eqc, want);
         }
         let groups_on = [
             groups::on(CP_KEY),
@@ -509,7 +506,6 @@ pub(crate) struct CpolyValues {
     pub eqc: bool,
     /// `poly·N + m` of the coefficient whose difference is inverted when `eqc = 0`.
     pub pick: u32,
-    pub eqh: bool,
 }
 
 /// `q`-reduction `(x mod q, (x − x mod q)/q)`.
@@ -521,12 +517,7 @@ fn reduce(x: i64) -> (i64, i64) {
 impl CpolyValues {
     /// Every value from the PRF outputs and the public side; the same work whatever the
     /// ciphertext.
-    pub(crate) fn new(
-        pk: &PublicKey,
-        ct: &Ciphertext,
-        prf: &[[u8; PRF_LEN]; SLOTS],
-        eqh: bool,
-    ) -> Box<Self> {
+    pub(crate) fn new(pk: &PublicKey, ct: &Ciphertext, prf: &[[u8; PRF_LEN]; SLOTS]) -> Box<Self> {
         let mut v = Box::new(CpolyValues {
             prf: *prf,
             noise: core::array::from_fn(|n| cbd2(&prf[n])),
@@ -540,7 +531,6 @@ impl CpolyValues {
             rem: [[0; N]; K + 1],
             eqc: false,
             pick: 0,
-            eqh,
         });
         v.key_part(pk);
         v.dec_part(ct);
@@ -703,7 +693,6 @@ fn fill_row(air: &CpolyAir, row: &mut [Val], v: &CpolyValues, m: usize) {
         row[PI + xi] = inv_or_zero(d);
     }
     row[EQC] = Val::from_bool(v.eqc);
-    row[EQH] = Val::from_bool(v.eqh);
 }
 
 /// Running columns (`MW`, `PW`, `PKS`) and accumulators from the row cells, so they satisfy

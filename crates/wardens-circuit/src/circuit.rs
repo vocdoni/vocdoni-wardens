@@ -1,15 +1,19 @@
-//! `ElectionCircuit`: the prover and verifier of one election's ballots. The statement and its
-//! setup are the same for every ballot and are built once, with the public config, from the
-//! policy alone.
+//! `ElectionCircuit`: the prover and verifier of one election's ballots. The statement, the
+//! election's lattice matrix and the setup are the same for every ballot and are built once,
+//! with the public config, from the policy alone.
+
+use std::sync::Arc;
 
 use ballot::params::StarkElectionParams;
 use ballot::public::{LayoutError, public_values};
 use p3_batch_stark::{BatchProof, ProverData};
 use p3_field::PrimeCharacteristicRing;
+use wardens_crypto::lattice::Matrix;
 use wardens_protocol::package::{Package, PackageWitness};
 
 use crate::blind::{self, RingValues};
 use crate::config::{Config, ConfigError, ProverConfig, PublicConfig, Val};
+use crate::ring::PACK;
 use crate::stark::{self, StarkError};
 use crate::statement::{CircuitError, Statement};
 use crate::tables::{Table, fill_ring};
@@ -77,7 +81,7 @@ pub(crate) struct Setup {
 /// Milliseconds of each phase of one [`ElectionCircuit::prove_timed`] call.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProvePhases {
-    /// Native checks and witness: weight range, package opening, TMSS schedule.
+    /// Native checks and witness: weight range, ballot rules, the commitment of every warden.
     pub witness_ms: f64,
     /// Statement and setup; zero, they are built once per election.
     pub setup_ms: f64,
@@ -118,25 +122,46 @@ fn no_clock() -> f64 {
 
 pub struct ElectionCircuit {
     params: StarkElectionParams,
-    cached: Setup,
+    matrix: Arc<Matrix>,
+    pub(crate) cached: Setup,
 }
 
 impl ElectionCircuit {
-    /// Validates the policy and builds the statement and its setup.
+    /// Validates the policy, expands the election's matrix and builds the statement and its
+    /// setup.
     pub fn new(params: StarkElectionParams) -> Result<ElectionCircuit, CircuitError> {
         params.validate()?;
-        let cached = Self::setup(&params)?;
-        Ok(ElectionCircuit { params, cached })
+        let matrix = Arc::new(Matrix::for_election(&params.wardens.election_id)?);
+        let cached = Self::setup(&params, matrix.clone())?;
+        Ok(ElectionCircuit {
+            params,
+            matrix,
+            cached,
+        })
     }
 
     pub fn params(&self) -> &StarkElectionParams {
         &self.params
     }
 
-    /// Statement and setup from the policy alone, public config only.
-    fn setup(params: &StarkElectionParams) -> Result<Setup, CircuitError> {
-        let statement = Statement::new(params)?;
-        let pd = stark::setup(&PublicConfig::new(), &statement.tables, &statement.heights)?;
+    /// The election's lattice matrix (`Matrix::for_election`), which packages commit with.
+    pub fn matrix(&self) -> &Arc<Matrix> {
+        &self.matrix
+    }
+
+    /// Statement and setup from the policy and the matrix, public config only: LogUp packing
+    /// budget `PACK` on T_ntt, the bus widths and the multiplicity height bound.
+    pub(crate) fn setup(
+        params: &StarkElectionParams,
+        matrix: Arc<Matrix>,
+    ) -> Result<Setup, CircuitError> {
+        let statement = Statement::new(params, matrix)?;
+        let pd = stark::setup_with_budgets(
+            &PublicConfig::new(),
+            &statement.tables,
+            &statement.heights,
+            &budgets(&statement.tables),
+        )?;
         Ok(Setup { statement, pd })
     }
 
@@ -216,7 +241,7 @@ impl ElectionCircuit {
         let s = &self.cached;
         let st = &s.statement;
         clock.phases.setup_ms += clock.lap();
-        let bw = BallotWitness::new(&self.params, st, pkg, w, weight)?;
+        let bw = BallotWitness::new(&self.params, &self.matrix, pkg, w, weight)?;
         clock.phases.witness_ms += clock.lap();
         let pvs = self.instance_pvs(st, pkg, weight)?;
         let mut traces = bw.traces(st, &RingValues::from_os(st.tables.len())?)?;
@@ -244,9 +269,9 @@ impl ElectionCircuit {
         Err(ProveError::BaseFieldChallenge)
     }
 
-    /// Public values of every instance: only T_tmss has any, built from the package, the
+    /// Public values of every instance: only T_prod has any, built from the package, the
     /// census weight and the policy.
-    fn instance_pvs(
+    pub(crate) fn instance_pvs(
         &self,
         st: &Statement,
         pkg: &Package,
@@ -255,7 +280,7 @@ impl ElectionCircuit {
         let pv = public_values(&self.params, pkg, weight)?;
         Ok((st.tables.iter())
             .map(|t| match t {
-                Table::Tmss(_) => pv.iter().map(|&x| Val::from_u64(x)).collect(),
+                Table::Prod(_) => pv.iter().map(|&x| Val::from_u64(x)).collect(),
                 _ => vec![],
             })
             .collect())
@@ -272,18 +297,11 @@ impl ElectionCircuit {
 
     /// The STARK part of `verify`. A proof whose LogUp `beta` is in the base field is refused,
     /// as the prover never emits one.
-    #[cfg(test)]
-    pub(crate) fn verify_statement(
+    pub(crate) fn verify_pvs(
         &self,
-        pkg: &Package,
-        weight: u64,
+        pvs: &[Vec<Val>],
         proof: &BatchProof<Config>,
     ) -> Result<(), VerifyError> {
-        let pvs = self.instance_pvs(&self.cached.statement, pkg, weight)?;
-        self.verify_pvs(&pvs, proof)
-    }
-
-    fn verify_pvs(&self, pvs: &[Vec<Val>], proof: &BatchProof<Config>) -> Result<(), VerifyError> {
         let s = &self.cached;
         let st = &s.statement;
         stark::verify(
@@ -301,22 +319,27 @@ impl ElectionCircuit {
     }
 }
 
-/// The prover's paths with the native checks bypassed, and terminal hiding on every table of
-/// the batch: unit tests, as they need the secret traces.
+/// LogUp packing budget per table: `PACK` on T_ntt, so its 256 range lookups per row share fewer
+/// aux columns; the free budget elsewhere.
+pub(crate) fn budgets(tables: &[Table]) -> Vec<usize> {
+    (tables.iter())
+        .map(|t| if matches!(t, Table::Ntt(_)) { PACK } else { 0 })
+        .collect()
+}
+
+/// Native refusals and the base-field `beta` retry on the real statement; the cheats of every
+/// group and the hiding suite are in `statement_tests`.
 #[cfg(test)]
 mod prover_tests {
     use std::sync::{Arc, OnceLock};
 
     use ballot::mode::BallotMode;
-    use ballot::public::{PV_CTX, PV_E, PV_NONCE, PV_PKG_DIGEST};
     use ballot::testing::{Fixture, fixture};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
 
     use super::*;
-    use crate::blind::{unmasked_terminal, with_base_field_beta, with_ring_disabled};
-    use crate::groups::with_disabled;
-    use crate::tables::tmss::TMSS_W;
+    use crate::blind::with_base_field_beta;
 
     const VOTES: [u64; 4] = [3, 0, 2, 1];
     const WEIGHT: u64 = 3;
@@ -350,21 +373,13 @@ mod prover_tests {
         (pkg, w)
     }
 
-    fn terminals(p: &BatchProof<Config>) -> Vec<Option<crate::config::Challenge>> {
-        p.lookup_terminals.iter().map(|t| t.map(|t| t.0)).collect()
-    }
-
     #[test]
     fn honest_proof_verifies() {
         let (pkg, w) = ballot(1, WEIGHT);
         let cfg = ProverConfig::from_os().unwrap();
         let bytes = circuit().prove(&cfg, &pkg, &w, WEIGHT).unwrap();
         circuit().verify(&pkg, WEIGHT, &bytes).unwrap();
-        let st = &circuit().cached.statement;
-        assert_eq!(st.tables.len(), 3);
-        assert!(matches!(st.tables[0], Table::Ballot(_)));
-        assert!(matches!(st.tables[1], Table::Tmss(_)));
-        assert!(matches!(st.tables[2], Table::Keccak(_)));
+        assert_eq!(**circuit().matrix(), *fx().matrix);
     }
 
     /// The prover refuses a weight outside `[1, max_weight]` and one its package was
@@ -387,104 +402,9 @@ mod prover_tests {
         assert!(matches!(res, Err(ProveError::Witness(_))), "{res:?}");
     }
 
-    const OOD: &str = "OodEvaluationMismatch";
-
-    /// Traces of a package packed with `WEIGHT + 1`, proved under the public weight `WEIGHT`
-    /// with the native checks bypassed.
-    fn proof_with_public_weight_below_the_trace(c: &ElectionCircuit) -> (Package, Proved) {
-        let (pkg, w) = ballot(0, WEIGHT + 1);
-        let st = &c.cached.statement;
-        let bw = BallotWitness::new(&c.params, st, &pkg, &w, WEIGHT + 1).unwrap();
-        let traces = bw
-            .traces(st, &RingValues::from_os(st.tables.len()).unwrap())
-            .unwrap();
-        let pvs = c.instance_pvs(st, &pkg, WEIGHT).unwrap();
-        let cfg = ProverConfig::from_os().unwrap();
-        let proof = stark::prove(&cfg, &c.cached.pd, &st.tables, &traces.0, &pvs).unwrap();
-        (pkg, Proved { proof, traces })
-    }
-
-    /// A trace whose weight differs from the public weight is rejected by `TMSS-W`.
-    #[test]
-    fn neg_tmss_w_trace_weight_differs_from_public() {
-        let c = circuit();
-        let (pkg, p) = proof_with_public_weight_below_the_trace(c);
-        match c.verify_statement(&pkg, WEIGHT, &p.proof) {
-            Err(VerifyError::Stark(StarkError::Verify(e))) => assert!(e.contains(OOD), "{e}"),
-            other => panic!("not rejected: {other:?}"),
-        }
-        assert!(
-            c.verify(&pkg, WEIGHT, &c.encode(&p.proof).unwrap())
-                .is_err()
-        );
-    }
-
-    /// With `TMSS-W` off the same proof verifies for the public weight: no other constraint
-    /// ties the weight T_ballot packs with to the census weight.
-    #[test]
-    fn kill_tmss_w_trace_weight_differs_from_public_verifies() {
-        with_disabled(&[TMSS_W], || {
-            let c = ElectionCircuit::new(fx().policy.clone()).unwrap();
-            let (pkg, p) = proof_with_public_weight_below_the_trace(&c);
-            c.verify(&pkg, WEIGHT, &c.encode(&p.proof).unwrap())
-                .unwrap();
-        });
-    }
-
-    /// The verifier computes ctx from the package: a proof whose nonce and package
-    /// digest are another package's but whose ctx is its own satisfies every constraint, as none
-    /// reads the nonce or the digest, and is still rejected for that package.
-    #[test]
-    fn ctx_is_recomputed_from_the_package_nonce() {
-        let (pkg, w) = ballot(0, WEIGHT);
-        let c = circuit();
-        let (s, st) = (&c.cached, &c.cached.statement);
-        let bw = BallotWitness::new(&c.params, st, &pkg, &w, WEIGHT).unwrap();
-        let traces = bw
-            .traces(st, &RingValues::from_os(st.tables.len()).unwrap())
-            .unwrap();
-        let mut other = pkg.clone();
-        other.nonce[31] ^= 1;
-        let own = c.instance_pvs(st, &other, WEIGHT).unwrap();
-        let mut pvs = c.instance_pvs(st, &pkg, WEIGHT).unwrap();
-        let tmss = st
-            .tables
-            .iter()
-            .position(|t| matches!(t, Table::Tmss(_)))
-            .unwrap();
-        for i in (PV_NONCE..PV_CTX).chain(PV_PKG_DIGEST..PV_E) {
-            pvs[tmss][i] = own[tmss][i];
-        }
-        let cfg = ProverConfig::from_os().unwrap();
-        let proof = stark::prove(&cfg, &s.pd, &st.tables, &traces.0, &pvs).unwrap();
-        let verify = |pvs: &[Vec<Val>]| {
-            stark::verify(
-                &PublicConfig::new(),
-                &s.pd.common,
-                &st.tables,
-                &st.heights,
-                &proof,
-                pvs,
-            )
-        };
-        verify(&pvs).unwrap();
-        let differ: Vec<usize> = (0..own[tmss].len())
-            .filter(|&i| own[tmss][i] != pvs[tmss][i])
-            .collect();
-        assert!(!differ.is_empty() && differ.iter().all(|i| (PV_CTX..PV_CTX + 8).contains(i)));
-        let res = c.verify_statement(&other, WEIGHT, &proof);
-        assert!(
-            matches!(res, Err(VerifyError::Stark(StarkError::Verify(_)))),
-            "{res:?}"
-        );
-        assert!(
-            c.verify(&other, WEIGHT, &c.encode(&proof).unwrap())
-                .is_err()
-        );
-    }
-
     /// A base-field LogUp `beta` (forced: a real one has probability about 2^-64) is never emitted:
-    /// the prover proves again and gives up after `PROVE_ATTEMPTS`; the verifier refuses it.
+    /// the prover proves again with fresh salts and ring pairs and gives up after
+    /// `PROVE_ATTEMPTS`; the verifier refuses it.
     #[test]
     fn base_field_beta_is_reproved_and_refused() {
         let (pkg, w) = ballot(0, WEIGHT);
@@ -505,52 +425,5 @@ mod prover_tests {
             matches!(res, Err(ProveError::BaseFieldChallenge)),
             "{res:?}"
         );
-    }
-
-    /// Two proofs of one witness differ in bytes and in every table's terminal.
-    #[test]
-    fn ac9a_every_terminal_differs_between_proofs() {
-        let (pkg, w) = ballot(2, WEIGHT);
-        let cfg = ProverConfig::from_os().unwrap();
-        let [a, b] = [0, 1].map(|_| circuit().prove_parts(&cfg, &pkg, &w, WEIGHT).unwrap());
-        let (ta, tb) = (terminals(&a.proof), terminals(&b.proof));
-        assert_eq!(ta.len(), 3);
-        for (i, (x, y)) in ta.iter().zip(&tb).enumerate() {
-            assert!(x.is_some() && y.is_some(), "table {i} is outside the ring");
-            assert_ne!(x, y, "table {i}");
-        }
-        let bytes = |p: &Proved| circuit().encode(&p.proof).unwrap();
-        assert_ne!(bytes(&a), bytes(&b));
-    }
-
-    /// With the ring on, no table publishes the terminal an observer recomputes
-    /// from the witness and the public challenges; with the ring off, every table does.
-    #[test]
-    fn ac9b_ring_masks_every_terminal() {
-        let (pkg, w) = ballot(3, WEIGHT);
-        let check = |c: &ElectionCircuit, masked: bool| {
-            let cfg = ProverConfig::from_os().unwrap();
-            let Proved { proof, traces, .. } = c.prove_parts(&cfg, &pkg, &w, WEIGHT).unwrap();
-            let s = &c.cached;
-            let pvs = c.instance_pvs(&s.statement, &pkg, WEIGHT).unwrap();
-            let tables = &s.statement.tables;
-            assert_eq!(tables.len(), 3);
-            for i in 0..tables.len() {
-                let unmasked = unmasked_terminal(tables, i, &traces.0, &pvs, &proof, &s.pd.common);
-                assert!(unmasked.is_some(), "table {i} has no data bus");
-                let published = terminals(&proof)[i];
-                if masked {
-                    assert_ne!(unmasked, published, "table {i}");
-                } else {
-                    assert_eq!(unmasked, published, "table {i}");
-                }
-            }
-            c.verify_statement(&pkg, WEIGHT, &proof).unwrap();
-        };
-        check(circuit(), true);
-        with_ring_disabled(|| {
-            let c = ElectionCircuit::new(fx().policy.clone()).unwrap();
-            check(&c, false);
-        });
     }
 }

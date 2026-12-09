@@ -10,7 +10,7 @@ run() {
   return "${PIPESTATUS[0]}"
 }
 for t in 1 32; do
-  for kind in wrong-h garbage; do
+  for kind in seed malformed; do
     run target/release/complaint-bench --threads "$t" --kind "$kind" --runs 5
   done
 done

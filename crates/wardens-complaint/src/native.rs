@@ -1,18 +1,21 @@
 //! Native ML-KEM-768 (FIPS 203) for the complaint statement: the public key and ciphertext as the
 //! verifier reads them, the warden's `(s, e)` re-derived from its seed, K-PKE encrypt and decrypt
-//! and the wardens stream check. Products are schoolbook in the coefficient domain, so the
+//! and the lattice seed of a key. Products are schoolbook in the coefficient domain, so the
 //! cross-checks against ml-kem test an independent implementation.
 
 use sha3::{Digest, Sha3_256, Sha3_512};
 use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
 use subtle::{ConditionallySelectable, ConstantTimeEq};
-use wardens_crypto::{CT_LEN, EK_LEN, EncapsKey, KemSeed, SharedKey, warden_stream};
+use wardens_crypto::{CT_LEN, EK_LEN, EncapsKey, KemSeed};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const N: usize = 256;
 pub const K: usize = 3;
 pub const Q: i64 = 3329;
 pub const ETA: i64 = 2;
+/// SHAKE kind byte of the lattice seed.
+pub const KIND_SEED: u8 = 0x06;
+const _: () = assert!(KIND_SEED == wardens_crypto::SHAKE_KIND_SEED);
 pub const DU: u32 = 10;
 pub const DV: u32 = 4;
 /// `Decompress_1(1)`, the value a message bit 1 adds to `v`.
@@ -441,9 +444,12 @@ pub fn decaps(pk: &PublicKey, sk: &SecretKey, ct: &Ciphertext) -> [u8; 32] {
     core::array::from_fn(|i| u8::conditional_select(&kbar[i], &kp[i], same))
 }
 
-/// `X[0..32]` of the wardens stream `SHAKE256(76 02 04 i || key || ctx)`: what `h_i` must equal.
-pub fn stream_h(key: &[u8; 32], ctx: &[u8; 32], index: u8) -> [u8; 32] {
-    warden_stream(&SharedKey::from_bytes(*key), ctx, index, 0).0
+/// The seed `SHAKE256(76 02 06 i || key || ctx)[0..32]` of warden `i`'s lattice opening, computed
+/// here independently of `wardens_crypto::lattice_seed`.
+pub fn stream_seed(key: &[u8; 32], ctx: &[u8; 32], index: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    shake256(&[&[0x76, 0x02, KIND_SEED, index], key, ctx], &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -620,5 +626,19 @@ pub(crate) mod tests {
             assert_eq!(valid, what == "valid", "{what}");
             assert_eq!(&kp[..] == want.as_slice(), valid, "{what}: K' vs Decaps");
         }
+    }
+
+    #[test]
+    fn stream_seed_is_the_wardens_lattice_seed() {
+        let (key, ctx) = ([0xA5u8; 32], [0x3Cu8; 32]);
+        for index in [1u8, 2, 16, 255] {
+            let want = wardens_crypto::lattice_seed(
+                &wardens_crypto::SharedKey::from_bytes(key),
+                &ctx,
+                index,
+            );
+            assert_eq!(stream_seed(&key, &ctx, index), *want, "{index}");
+        }
+        assert_ne!(stream_seed(&key, &ctx, 1), stream_seed(&key, &ctx, 2));
     }
 }
