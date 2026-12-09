@@ -152,14 +152,32 @@ fn pending_entries_are_replaced_and_committed_in_order() {
         (0, genesis)
     );
     // Offer A for batch 0, then offer B for batch 0 replaces it (D6.5.4).
-    store_pending(&mut conn, &eid, 0, &genesis, &[1; 32], &[pkg(1)]).unwrap();
-    store_pending(&mut conn, &eid, 0, &genesis, &[2; 32], &[pkg(2), pkg(3)]).unwrap();
+    store_pending(&mut conn, &eid, 0, &genesis, &[1; 32], &[pkg(1)], u32::MAX).unwrap();
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &genesis,
+        &[2; 32],
+        &[pkg(2), pkg(3)],
+        u32::MAX,
+    )
+    .unwrap();
     assert_eq!(pending(&conn, &eid, 0).unwrap(), Some((genesis, [2; 32])));
     assert_eq!(unopened(&conn, &eid, Some(0), 100).unwrap().len(), 2);
     // Committing a different D_b marks nothing and drops the pending entry.
     assert!(!mark_committed(&mut conn, &eid, 0, &[9; 32], &[7; 32]).unwrap());
     assert_eq!(pending(&conn, &eid, 0).unwrap(), None);
-    store_pending(&mut conn, &eid, 0, &genesis, &[2; 32], &[pkg(2), pkg(3)]).unwrap();
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &genesis,
+        &[2; 32],
+        &[pkg(2), pkg(3)],
+        u32::MAX,
+    )
+    .unwrap();
     // A result keyed by a digest that is not at that position changes nothing.
     set_statuses(&mut conn, &eid, &[(0, 1, [2; 32], Status::Ok)]).unwrap();
     set_statuses(&mut conn, &eid, &[(0, 1, [3; 32], Status::BadTransport)]).unwrap();
@@ -174,7 +192,7 @@ fn pending_entries_are_replaced_and_committed_in_order() {
     );
     // A committed batch is never replaced by an offer.
     assert!(matches!(
-        store_pending(&mut conn, &eid, 0, &genesis, &[5; 32], &[pkg(5)]),
+        store_pending(&mut conn, &eid, 0, &genesis, &[5; 32], &[pkg(5)], u32::MAX),
         Err(StoreError::CommittedBatch(0))
     ));
     let logged = logged_packages(&conn, &eid).unwrap();
@@ -183,7 +201,7 @@ fn pending_entries_are_replaced_and_committed_in_order() {
     assert_eq!(logged[1].1, Some(Status::BadTransport));
     assert_eq!(bad_digests(&conn, &eid).unwrap(), vec![[3u8; 32]]);
     // Catch-up replaces a pending entry with a different D_b for the same batch_no (F13).
-    store_pending(&mut conn, &eid, 1, &[7; 32], &[6; 32], &[pkg(6)]).unwrap();
+    store_pending(&mut conn, &eid, 1, &[7; 32], &[6; 32], &[pkg(6)], u32::MAX).unwrap();
     let cert = wardens_protocol::batch::CustodyCertificate {
         election_id: eid,
         batch_no: 1,
@@ -200,7 +218,7 @@ fn pending_entries_are_replaced_and_committed_in_order() {
         cert,
         log_head: [11; 32],
     };
-    store_committed(&mut conn, &eid, &entry, &[pkg(8)]).unwrap();
+    store_committed(&mut conn, &eid, &entry, &[pkg(8)], u32::MAX).unwrap();
     assert_eq!(pending(&conn, &eid, 1).unwrap(), None);
     assert_eq!(
         committed_count_and_head(&conn, &eid, &genesis).unwrap(),
@@ -208,11 +226,11 @@ fn pending_entries_are_replaced_and_committed_in_order() {
     );
     assert_eq!(package_bytes(&conn, &eid, 1, 0).unwrap(), Some(vec![8; 8]));
     // Idempotent for the same entry, refused for a different one.
-    store_committed(&mut conn, &eid, &entry, &[pkg(8)]).unwrap();
+    store_committed(&mut conn, &eid, &entry, &[pkg(8)], u32::MAX).unwrap();
     let mut other = entry.clone();
     other.d_b = [12; 32];
     assert!(matches!(
-        store_committed(&mut conn, &eid, &other, &[pkg(8)]),
+        store_committed(&mut conn, &eid, &other, &[pkg(8)], u32::MAX),
         Err(StoreError::CommittedBatch(1))
     ));
     // Report: first stored wins.
@@ -282,23 +300,28 @@ fn any_other_schema_version_is_refused() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_schema"), 1);
 }
 
-/// A version 7 database is refused and left untouched.
+/// Version 7 and 8 databases are refused and left untouched.
 #[test]
-fn schema_7_is_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 8);
-    let dir = tmpdir("refuse_schema_7");
-    let path = dir.join("v7.db");
-    drop(open(&path).unwrap());
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .pragma_update(None, "user_version", 7)
-        .unwrap();
-    match open(&path) {
-        Err(StoreError::Schema(m)) => assert!(m.contains("version 7"), "{m}"),
-        Err(e) => panic!("expected a schema error, got {e}"),
-        Ok(_) => panic!("a version 7 database was opened"),
+fn schema_7_and_8_are_refused() {
+    assert_eq!(NODE_SCHEMA_VERSION, 9);
+    for old in [7i64, 8] {
+        let dir = tmpdir(&format!("refuse_schema_{old}"));
+        let path = dir.join("old.db");
+        drop(open(&path).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", old)
+            .unwrap();
+        match open(&path) {
+            Err(StoreError::Schema(m)) => assert!(m.contains(&format!("version {old}")), "{m}"),
+            Err(e) => panic!("expected a schema error, got {e}"),
+            Ok(_) => panic!("a version {old} database was opened"),
+        }
+        assert_eq!(
+            user_version(&rusqlite::Connection::open(&path).unwrap()),
+            old
+        );
     }
-    assert_eq!(user_version(&rusqlite::Connection::open(&path).unwrap()), 7);
 }
 
 #[test]
@@ -319,7 +342,7 @@ fn status_updates_do_not_rewrite_package_bytes() {
             ..pkg(t)
         })
         .collect();
-    store_pending(&mut conn, &eid, 0, &[0; 32], &[1; 32], &packages).unwrap();
+    store_pending(&mut conn, &eid, 0, &[0; 32], &[1; 32], &packages, u32::MAX).unwrap();
     // The unopened scan walks the partial index, never the blob table.
     let plan: Vec<String> = conn
         .prepare(
@@ -411,7 +434,7 @@ fn complaints_of_logged_packages_come_first_and_resolved_ones_stop() {
     let genesis = [0xAA; 32];
     // Two packages NACKed at custody (quarantined), then one logged package.
     quarantine_packages(&mut conn, &eid, &[([8; 32], vec![8]), ([9; 32], vec![9])]).unwrap();
-    store_pending(&mut conn, &eid, 0, &genesis, &[2; 32], &[pkg(2)]).unwrap();
+    store_pending(&mut conn, &eid, 0, &genesis, &[2; 32], &[pkg(2)], u32::MAX).unwrap();
     assert!(mark_committed(&mut conn, &eid, 0, &[2; 32], &[7; 32]).unwrap());
     queue_complaints(&mut conn, &eid, &[(0, 0, [2; 32])]).unwrap();
     let due: Vec<_> = due_complaints(&mut conn, &eid, 0, 10)

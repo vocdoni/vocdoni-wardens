@@ -250,7 +250,9 @@ impl<A: HubApi> Node<A> {
         } else {
             false
         };
-        // D6.5.5.4: durable store (one transaction, synchronous=FULL) before any ack.
+        // D6.5.5.4: durable store (one transaction, synchronous=FULL) before any ack; the voter
+        // cap is checked in that transaction.
+        let cap = row.params.voter_cap();
         self.core
             .db(move |c| {
                 if store::pending(c, &eid, n)? != Some((prev_head, d_b)) {
@@ -259,7 +261,7 @@ impl<A: HubApi> Node<A> {
                         .enumerate()
                         .map(|(pos, r)| (n, pos as u32, r.digest, store::Status::Ok))
                         .collect();
-                    store::store_pending(c, &eid, n, &prev_head, &d_b, &rows)?;
+                    store::store_pending(c, &eid, n, &prev_head, &d_b, &rows, cap)?;
                     // Already opened above: the background open has nothing left to do.
                     if opened {
                         store::set_statuses(c, &eid, &statuses)?;

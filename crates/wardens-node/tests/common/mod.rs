@@ -18,6 +18,7 @@ use wardens_protocol::batch::{
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::complaint::{ComplaintVerifier, Ready};
 use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
+use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::package::{
     BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package,
 };
@@ -26,6 +27,7 @@ use wardens_protocol::params::{
     census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tags;
 use wardens_protocol::tally::{
     CommitmentSums, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
 };
@@ -92,6 +94,8 @@ pub struct Election {
     pub seeds: Vec<Option<KemSeed>>,
     /// The election's lattice matrix.
     pub matrix: Arc<Matrix>,
+    /// CSP mode: the key that signs each envelope's credential (empty census).
+    pub csp: Option<UserSigningKey>,
 }
 
 pub fn election(
@@ -126,7 +130,29 @@ fn election_flags(
     seed: u64,
     flags: u8,
 ) -> Election {
-    election_weighted(members, theta, q, nf, n_voters, seed, flags, &[])
+    election_weighted(members, theta, q, nf, n_voters, seed, flags, &[], None)
+}
+
+/// [`election`] in CSP mode with `max_voters`: no census, and every envelope carries a
+/// credential of a fixed CSP key for its package's weight.
+pub fn csp_election(
+    members: &[usize],
+    n_voters: usize,
+    seed: u64,
+    flags: u8,
+    max_voters: u32,
+) -> Election {
+    election_weighted(
+        members,
+        2,
+        2,
+        1,
+        n_voters,
+        seed,
+        flags,
+        &[],
+        Some(max_voters),
+    )
 }
 
 /// [`verified_election`] where voter `v` weighs `w` for each `(v, w)` of `weights`.
@@ -136,7 +162,17 @@ pub fn weighted_election(
     seed: u64,
     weights: &[(usize, u64)],
 ) -> Election {
-    election_weighted(members, 2, 2, 1, n_voters, seed, FLAG_VERIFIED, weights)
+    election_weighted(
+        members,
+        2,
+        2,
+        1,
+        n_voters,
+        seed,
+        FLAG_VERIFIED,
+        weights,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -149,6 +185,7 @@ fn election_weighted(
     seed: u64,
     flags: u8,
     weights: &[(usize, u64)],
+    csp_max: Option<u32>,
 ) -> Election {
     let mut r = rng(seed);
     let organizer = UserSigningKey::generate(&mut r);
@@ -191,6 +228,16 @@ fn election_weighted(
             .map(|&i| warden_id(&warden_sk(i).public_key()))
             .collect(),
     };
+    let mut params = params;
+    let csp = csp_max.map(|max_voters| {
+        let csp = UserSigningKey::from_seed(&[0xC5; 32]);
+        params.eligibility = Eligibility::Csp {
+            csp_pk: CspPublicKey::from_user_key(&csp.public_key()),
+            max_voters,
+        };
+        census.clear();
+        csp
+    });
     let organizer_sig = sign_create(&params, &organizer, &mut r).unwrap();
     let close_sig = sign_close(&params.election_id, &organizer, &mut r).unwrap();
     let seeds = members
@@ -207,6 +254,7 @@ fn election_weighted(
         members: members.to_vec(),
         seeds,
         matrix,
+        csp,
     }
 }
 
@@ -247,6 +295,13 @@ impl Election {
         };
         if self.params.verified() {
             env.validity_proof = Some(vec![1]);
+        }
+        if let (Some(csp), Some(vid), Some(w)) = (&self.csp, named, pkg.get(97..105)) {
+            let vid: VoterId = vid.try_into().unwrap();
+            let weight = u64::from_le_bytes(w.try_into().unwrap());
+            let tuple = credential_tuple(&self.eid(), &vid, weight);
+            let sig = csp.sign(tags::sig::CSP_CREDENTIAL, &tuple, &mut rng(weight));
+            env.csp_sig = Some(sig.unwrap());
         }
         env
     }
@@ -406,7 +461,10 @@ impl Harness {
         let dir = tmpdir(name);
         let hub = FakeHub::default();
         hub.with(|s| {
-            s.censuses.insert(e.eid(), e.census.clone());
+            // A CSP election has no census: the hub serves none, so a fetch would fail.
+            if e.csp.is_none() {
+                s.censuses.insert(e.eid(), e.census.clone());
+            }
             s.info = Some(ElectionInfo {
                 params: e.params.clone(),
                 organizer_sig: e.organizer_sig.clone(),

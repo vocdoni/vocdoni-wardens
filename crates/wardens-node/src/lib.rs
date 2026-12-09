@@ -258,7 +258,10 @@ impl Core {
 
     /// Counts a batch the store refused for a repeated package.
     pub(crate) fn count_refusal(&self, e: &NodeError) {
-        if matches!(e, NodeError::Store(StoreError::Duplicate { .. })) {
+        if matches!(
+            e,
+            NodeError::Store(StoreError::Duplicate { .. } | StoreError::VoterCap { .. })
+        ) {
             self.metrics.batch_refused();
         }
     }

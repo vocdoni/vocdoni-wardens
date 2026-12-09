@@ -144,8 +144,9 @@ impl<A: HubApi> Node<A> {
                 Ok(package_rows(packages).1)
             })
             .await?;
+            let cap = row.params.voter_cap();
             self.core
-                .db(move |c| store::store_committed(c, &eid, &entry, &rows))
+                .db(move |c| store::store_committed(c, &eid, &entry, &rows, cap))
                 .await
                 .inspect_err(|e| self.core.count_refusal(e))?;
             self.core.spawn_open(eid, Some(n));

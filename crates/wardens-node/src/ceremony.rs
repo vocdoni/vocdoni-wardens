@@ -68,15 +68,30 @@ impl<A: HubApi> Node<A> {
         if let Some(key) = stored {
             return Ok(Outcome::Reply(WardenToHub::ElectionKey(key)));
         }
-        // Every ballot of the election is checked against this census: it is fetched and
-        // checked against the signed `census_root` before any key exists.
-        let census = self.api.census(&params.election_id).await?;
+        // In census mode every ballot is checked against this census: it is fetched and checked
+        // against the signed census root, and against the validator's weight bound, before any
+        // key exists. A CSP election has none: its ballots carry credentials.
+        let census = match params.csp_key() {
+            Some(_) => Vec::new(),
+            None => self.api.census(&params.election_id).await?,
+        };
         let core = self.core.clone();
         let key = blocking(move || {
             let now = now_secs();
-            params
-                .check_census(&census)
-                .map_err(|e| NodeError::refused(ErrorCode::CensusMismatch, e.to_string()))?;
+            if params.csp_key().is_none() {
+                params
+                    .check_census(&census)
+                    .map_err(|e| NodeError::refused(ErrorCode::CensusMismatch, e.to_string()))?;
+            }
+            let max_weight = core.validator.as_ref().and_then(|v| v.max_weight(&params));
+            if let Some(m) = max_weight
+                && census.iter().any(|e| e.weight > m)
+            {
+                return Err(NodeError::refused(
+                    ErrorCode::CensusMismatch,
+                    format!("a census weight is above max_weight {m}"),
+                ));
+            }
             let eid = params.election_id;
             if let Some(key) = stored_key(&core, &params)? {
                 return Ok(key);

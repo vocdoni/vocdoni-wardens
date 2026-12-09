@@ -1583,7 +1583,8 @@ async fn a_log_over_the_voter_cap_publishes_nothing() {
         nonce: pkg[65..97].try_into().ok(),
         bytes: pkg,
     };
-    wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &[row]).unwrap();
+    wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &[row], u32::MAX)
+        .unwrap();
     let report = h.tally_start().await;
     let set = h.freeze(&[report]);
     let reply = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;

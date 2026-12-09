@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS batches (
     k           INTEGER NOT NULL CHECK (k >= 1),
     committed   INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
     log_head    BLOB,                             -- set when committed
+    voters      INTEGER,                          -- set when committed: distinct voter ids of batches 0..=n
     PRIMARY KEY (election_id, batch_no)
 ) STRICT;
 
@@ -182,10 +183,12 @@ pub enum StoreError {
     Schema(String),
     #[error("package {position}: its {what} repeats in the batch or the stored log")]
     Duplicate { position: u32, what: &'static str },
+    #[error("package {position}: a new voter id over the voter cap {cap}")]
+    VoterCap { position: u32, cap: u32 },
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 8;
+pub const NODE_SCHEMA_VERSION: i64 = 9;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
 /// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration).
@@ -916,6 +919,92 @@ fn check_unique(
     Ok(())
 }
 
+/// Distinct voter ids of the committed batches below `n`: the count stored with batch `n - 1`,
+/// or counted when that batch is not committed here.
+fn voters_below(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<u64, StoreError> {
+    let Some(last) = n.checked_sub(1) else {
+        return Ok(0);
+    };
+    let stored: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT voters FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 1",
+            params![eid.as_slice(), last],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let count = match stored {
+        Some(Some(v)) => v,
+        _ => tx.query_row(
+            "SELECT COUNT(DISTINCT p.voter_id) FROM packages p
+             JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+             WHERE p.election_id = ?1 AND p.batch_no < ?2 AND b.committed = 1",
+            params![eid.as_slice(), n],
+            |r| r.get(0),
+        )?,
+    };
+    u64::try_from(count).map_err(|_| StoreError::Corrupt("voters"))
+}
+
+/// The voter cap on batch `n` (README "Voter cap"): the distinct voter ids of the committed
+/// batches `0..n` and of `packages` may not exceed `cap`. Pending batches, the one being replaced
+/// included, do not count, so every honest warden at one log head decides alike. Returns that
+/// count.
+fn check_cap(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    n: u32,
+    packages: &[PackageRow],
+    cap: u32,
+) -> Result<u64, StoreError> {
+    let mut committed = tx.prepare_cached(
+        "SELECT 1 FROM packages p
+         JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+         WHERE p.election_id = ?1 AND p.voter_id = ?2 AND p.batch_no < ?3 AND b.committed = 1
+         LIMIT 1",
+    )?;
+    let mut total = voters_below(tx, eid, n)?;
+    let mut seen = BTreeSet::new();
+    for (pos, p) in packages.iter().enumerate() {
+        if seen.contains(&p.voter_id)
+            || committed.exists(params![eid.as_slice(), p.voter_id.as_slice(), n])?
+        {
+            continue;
+        }
+        seen.insert(p.voter_id);
+        total += 1;
+        if total > u64::from(cap) {
+            let position = u32::try_from(pos).map_err(|_| StoreError::Corrupt("position"))?;
+            return Err(StoreError::VoterCap { position, cap });
+        }
+    }
+    Ok(total)
+}
+
+/// Stores the distinct voter ids of batches `0..=n` with committed batch `n`.
+fn set_voters(tx: &rusqlite::Transaction<'_>, eid: &ElectionId, n: u32) -> Result<(), StoreError> {
+    let new: i64 = tx.query_row(
+        "SELECT COUNT(DISTINCT p.voter_id) FROM packages p
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 AND NOT EXISTS (
+             SELECT 1 FROM packages q
+             JOIN batches b ON b.election_id = q.election_id AND b.batch_no = q.batch_no
+             WHERE q.election_id = ?1 AND q.voter_id = p.voter_id AND q.batch_no < ?2
+                 AND b.committed = 1)",
+        params![eid.as_slice(), n],
+        |r| r.get(0),
+    )?;
+    let below =
+        i64::try_from(voters_below(tx, eid, n)?).map_err(|_| StoreError::Corrupt("voters"))?;
+    tx.execute(
+        "UPDATE batches SET voters = ?3 WHERE election_id = ?1 AND batch_no = ?2 AND committed = 1",
+        params![eid.as_slice(), n, below + new],
+    )?;
+    Ok(())
+}
+
 fn committed_d_b(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
@@ -931,7 +1020,8 @@ fn committed_d_b(
 }
 
 /// D6.5.4: durably stores the packages as the pending entry for `(eid, n)` in one transaction
-/// (`synchronous=FULL`), replacing any pending entry with the same `batch_no`.
+/// (`synchronous=FULL`), replacing any pending entry with the same `batch_no`. The duplicate and
+/// voter-cap checks run in the same transaction.
 pub fn store_pending(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -939,12 +1029,14 @@ pub fn store_pending(
     prev_head: &Digest,
     d_b: &Digest,
     packages: &[PackageRow],
+    cap: u32,
 ) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if committed_d_b(&tx, eid, n)?.is_some() {
         return Err(StoreError::CommittedBatch(n));
     }
     check_unique(&tx, eid, n, packages)?;
+    check_cap(&tx, eid, n, packages, cap)?;
     tx.execute(
         "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0",
         params![eid.as_slice(), n],
@@ -1002,18 +1094,22 @@ pub fn mark_committed(
          WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3 AND committed = 0",
         params![eid.as_slice(), n, d_b.as_slice(), log_head.as_slice()],
     )?;
+    if marked == 1 {
+        set_voters(&tx, eid, n)?;
+    }
     tx.commit()?;
     Ok(marked == 1)
 }
 
 /// Catch-up (D6.8): stores a verified log entry as committed, replacing any pending entry with
 /// the same `batch_no` (preflight F13). A pending entry with the same `D_b` is kept with its
-/// statuses and marked committed.
+/// statuses and marked committed. A batch over the voter `cap` is refused.
 pub fn store_committed(
     conn: &mut Connection,
     eid: &ElectionId,
     entry: &LogEntryInfo,
     packages: &[PackageRow],
+    cap: u32,
 ) -> Result<(), StoreError> {
     let n = entry.batch_no;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1024,6 +1120,7 @@ pub fn store_committed(
         return Err(StoreError::CommittedBatch(n));
     }
     check_unique(&tx, eid, n, packages)?;
+    check_cap(&tx, eid, n, packages, cap)?;
     let kept = tx.execute(
         "UPDATE batches SET committed = 1, log_head = ?5
          WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3 AND prev_head = ?4 AND committed = 0",
@@ -1050,6 +1147,7 @@ pub fn store_committed(
             packages,
         )?;
     }
+    set_voters(&tx, eid, n)?;
     tx.commit()?;
     Ok(())
 }
