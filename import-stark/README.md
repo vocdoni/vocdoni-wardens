@@ -216,7 +216,7 @@ r wardens, that it is its voter's last package and not excluded, and that every 
 partial opens the commitment sum of the counted entries the voter rebuilt from the logged
 packages. So the published tally contains the ballot's shares exactly as its ballot STARK bound
 them, and every counted ballot passed the STARK at each warden that acked it. The SDK checks the
-eligibility of every logged package from the log (voter keys and signatures, about 5 KB per
+eligibility of every logged package from the log (voter keys and signatures, 5,261 bytes per
 ballot) and the census, always. Given a `StarkValidator`, it also fetches every logged
 package's ballot proof and verifies it with the census weight, so ballot validity need not rest on
 the wardens (`fetch_verified_election_data(.., true)` and `Some(&validator)`).
@@ -279,9 +279,11 @@ a `cost_from_weight` election with census weights 1 and 3, where a weight-1 vote
 cost 3, validly proved for weight 3, is refused (`InvalidProof`). The complaint runs are under
 [Proven complaints](#proven-complaints).
 
-Aggregate openings carry no capacity rule. A warden's partial costs one re-decapsulation of each
-counted package and the sums, with no proof, so the census size sets no cap on the tally beyond
-the wardens' `MAX_CENSUS`, and `tally_deadline` need not scale with the census as a proof would.
+Aggregate openings carry no capacity rule and no proof, so the census size sets no cap on the tally
+beyond the wardens' `MAX_CENSUS`. A warden's partial still costs one re-decapsulation and one
+re-derivation of `r` for every counted package, about 1.2 ms each (`check_share`), run on up to
+`MAX_PROOF_THREADS` = 8 threads. `tally_deadline` must therefore cover `N × 1.2 ms / threads` plus the
+close and freeze: about 150 s for `N` = 10^6 on 8 threads, 20 CPU-minutes in all.
 
 ### Proven complaints
 
@@ -325,7 +327,7 @@ Complaint proof cost (`crates/complaint/README.md`, one complaint per proof):
 
 | Profile | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS | Conjectured / proven bits |
 |---|---|---|---|---|---|
-| P16 | 0.91 s / 0.19 s | 25 ms | 1.30 MB | 0.58 GB | 101.48 / 59.97 |
+| P16 | 0.89 s / 0.20 s | 19 to 24 ms | 1.30 MB | 0.57 GB | 101.48 / 59.97 |
 
 Complaints are resolved at admission (vocdoni-wardens README, "Admission-time complaints").
 Before it acks a verified batch each warden opens every package; if one does not open it acks
@@ -524,19 +526,42 @@ setup is built once per election and cached.
 
 ## Measured numbers
 
-Single runs on a shared 32-thread machine, one thread, release build, from the circuit's validator
-tests (native) and `scripts/wasm-bench.sh ballot 3 5 3 8` (WASM: Node 22, V8, simd128; "cold" is the
-first call in a fresh process and includes the per-election setup). Native prove includes the
-commitment check of every warden. They are not a benchmark.
+AMD Ryzen 9 9950X3D (16 cores, 32 threads), rustc 1.99.1, release build, Node 22 (V8, simd128) for
+WASM. The proving and verifying rows run on one thread; the ballot rows come from
+`scripts/wasm-bench.sh ballot 3 <nu> <theta> 8` ("cold" is the first call in a fresh process and
+includes the per-election setup, "warm" the median of the following ones, `n` 8, `L` 2). The
+machine was shared with other work for part of the session, so treat a figure as good to about 10%.
 
-| ν / θ | Native prove | Native verify | Proof |
-|---|---|---|---|
-| 5 / 3 (n 4, L 2) | 176 ms | 8.3 ms | 372 KB |
-| 16 / 8 (n 8, L 4) | 549 ms | 13.6 ms | 423 KB |
+| ν / θ | Native prove cold / warm | WASM prove cold / warm | WASM memory | Proof | Native verify |
+|---|---|---|---|---|---|
+| 5 / 3 | 194 ms / 173 ms | 380 ms / 307 ms | 70.6 MB | 403 to 405 KB | 7.1 ms |
+| 16 / 9 | 581 ms / 575 ms | 1,083 ms / 969 ms | 166.7 MB | 417 to 420 KB | 10.6 ms |
 
-At ν = 5, θ = 3 the WASM prover takes 385 ms cold and 317 ms warm, with about 70 MB of linear
-memory. The 15 s cold-prove limit and the 1 GiB memory limit (`WASM_BENCH_MAX_MEM_BYTES`) are the
-browser budget; both pass by a wide margin.
+The WASM figures are inside the browser budget, 15 s cold and 1 GiB (`WASM_BENCH_MAX_MEM_BYTES`), by
+a wide margin. Native prove includes the commitment check of every warden.
+
+Admitted ballots per second per core, from those times: the hub verifies the proof (141 per second at
+ν = 5, 94 at ν = 16); a warden verifies it and runs the custody check, 1.23 ms (120 per second at
+ν = 5, 85 at ν = 16). The custody check does not grow with ν, a warden opens only its own slot.
+
+End to end (`crates/e2e/tests/bench.rs`, an ignored test: `cargo test --release -p e2e --test bench --
+--ignored --nocapture`), a hub and ν warden nodes in one process on 32 threads, 1000 proved ballots
+of weight 1 admitted in batches of 50, close request to `Finished` with the result decoded:
+
+| ν / θ | Close to result |
+|---|---|
+| 5 / 3 | 0.72 to 0.82 s |
+| 16 / 9 | 1.60 to 1.66 s |
+
+The hub's tick is 200 ms and the test polls every 100 ms, so the figures carry up to a few hundred
+milliseconds of timer granularity.
+
+Complaint proofs, `complaint-bench` (P16, median of 3, one proof each):
+
+| Kind | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS |
+|---|---|---|---|---|
+| seed claim | 0.889 s / 0.198 s | 19 ms | 1.30 MB | 0.57 GB |
+| malformed claim | 0.885 s / 0.194 s | 20 ms | 1.30 MB | 0.57 GB |
 
 Verification time is unpatched. The batch-stark verifier infers each instance's quotient degree
 on every proof, which is most of the verification time of these statements. The upstream pull
