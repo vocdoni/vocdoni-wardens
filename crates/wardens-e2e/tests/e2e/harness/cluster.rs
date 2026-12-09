@@ -648,6 +648,31 @@ impl Cluster {
         }
     }
 
+    /// Creates a CSP election (no census) through the SDK organizer and waits for the verified
+    /// key set.
+    pub async fn create_csp(
+        &self,
+        spec: ElectionSpec,
+        csp_pk: wardens_protocol::credential::CspPublicKey,
+        max_voters: u32,
+    ) -> Election {
+        let org = self.organizer();
+        let params = org
+            .create_csp_election(spec, csp_pk, max_voters, &self.trusted)
+            .await
+            .expect("create CSP election");
+        let keys = org
+            .wait_ready(&params.election_id, &self.trusted, CONNECT_TIMEOUT)
+            .await
+            .expect("key ceremony");
+        assert_eq!(keys.params, params);
+        Election {
+            id: params.election_id,
+            params,
+            keys,
+        }
+    }
+
     /// Submits one batch through the SDK sequencer (one try) and returns the verified response.
     pub async fn try_submit(
         &self,

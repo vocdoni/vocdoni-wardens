@@ -1482,3 +1482,44 @@ async fn verified_one_warden_down_at_close_finishes_on_the_quorum() {
     assert!(matches!(out.partials, 3 | 4), "{} partials", out.partials);
     c.shutdown().await;
 }
+
+/// CSP mode with real proofs (AC2): weighted voters vote with credentials of their weights and
+/// one revotes; the hub and every warden check each credential with its proof, the tally is the
+/// plain weighted one, and auditors with and without proofs agree, from data with no census. A
+/// logged credential swapped, after the freeze, for the same CSP's valid one of another weight
+/// is refused by both auditors (AC3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_csp_weighted_voters() {
+    let c = Cluster::start_with("verified-csp", NU, verified(None)).await;
+    let mut rng = StdRng::seed_from_u64(0xC5_01);
+    let e = (c.create_csp_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..4], 6)).await;
+    let mut ballots = first_votes(4);
+    ballots.push((1, vec![3, 3, 3, 3, 0, 0, 0, 0]));
+    let envelopes = envelopes(&e, &ballots, 2100);
+    assert!(envelopes.iter().all(|env| env.csp_sig.is_some()));
+    c.submit(&e, envelopes[..2].to_vec()).await;
+    c.submit(&e, envelopes[2..].to_vec()).await;
+    let tally = close_and_tally(&c, &e, &ballots).await;
+    let validator = auditor(&e);
+    for v in [Some(&validator as &dyn BallotValidator), None] {
+        let out = audit(&c, &e, v).await;
+        assert_eq!((out.state, &out.tally), (ElectionState::Finished, &tally));
+    }
+    let mut data = fetch_verified_election_data(&c.client, &e.id(), true)
+        .await
+        .expect("fetch");
+    assert!(data.data.census.is_empty());
+    data.data.batches[0][1].csp_sig = Some(e.credential(1, WEIGHTS[1] + 1));
+    for v in [Some(&validator as &dyn BallotValidator), None] {
+        let res = verify_verified_election_data(&data, &c.trusted, &WardensComplaintVerifier, v);
+        assert_eq!(
+            res.unwrap_err(),
+            VerifyError::Ineligible {
+                batch_no: 0,
+                position: 1,
+                error: AdmissionError::BadCredential
+            }
+        );
+    }
+    c.shutdown().await;
+}
