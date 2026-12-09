@@ -48,7 +48,7 @@ pub struct ClusterConfig {
     pub node_validator: Option<Arc<dyn BallotValidator>>,
     pub without_validator: Vec<usize>,
     /// The hub flips a bit of `e` in every custody offer (a dishonest hub).
-    pub alter_offered_e: bool,
+    pub alter_offered_ct: bool,
     /// A dishonest hub's freeze request in verified elections.
     pub freeze_attack: Option<wardens_hub::hooks::FreezeAttack>,
     /// The hub appends batch 0's first package to every later offer (a replaying hub).
@@ -91,7 +91,7 @@ impl ClusterConfig {
             hub_validator: None,
             node_validator: None,
             without_validator: Vec::new(),
-            alter_offered_e: false,
+            alter_offered_ct: false,
             freeze_attack: None,
             replay_logged: false,
             skip_admission: false,
@@ -226,7 +226,7 @@ impl Cluster {
         hub_config.max_queued_batches = cfg.max_queued_batches;
         hub_config.hooks = cfg.hub_hooks.clone();
         hub_config.validator = cfg.hub_validator.clone();
-        hub_config.alter_offered_e = cfg.alter_offered_e;
+        hub_config.alter_offered_ct = cfg.alter_offered_ct;
         hub_config.freeze_attack = cfg.freeze_attack;
         hub_config.replay_logged = cfg.replay_logged;
         hub_config.skip_admission = cfg.skip_admission;

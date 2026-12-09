@@ -637,7 +637,7 @@ impl Worker {
             }
         }
         #[cfg(feature = "test-hooks")]
-        if self.app.config.alter_offered_e
+        if self.app.config.alter_offered_ct
             && let (Some(e), Some(d)) = (batch.envelopes.first_mut(), batch.digests.first_mut())
             && let Some(b) = e.package.get_mut(wardens_protocol::package::HEADER_LEN)
         {

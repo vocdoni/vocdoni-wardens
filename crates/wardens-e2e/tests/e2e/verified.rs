@@ -171,11 +171,11 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_altered_e_is_refused_by_the_wardens() {
+async fn verified_altered_ct_is_refused_by_the_wardens() {
     let c = Cluster::start(
-        "v-altered-e",
+        "v-altered-ct",
         ClusterConfig {
-            alter_offered_e: true,
+            alter_offered_ct: true,
             ..verified_cluster(3, Duration::from_secs(5))
         },
     )

@@ -144,10 +144,10 @@ pub struct HubConfig {
     /// which callers build as a struct literal.
     #[cfg(feature = "test-hooks")]
     pub recovery_delay: Option<Duration>,
-    /// Test hook: a dishonest hub that flips one bit of the first package's `e` in every
+    /// Test hook: a dishonest hub that flips one bit of the first package's `ct_1` in every
     /// custody offer (after admission, with `D_b` recomputed). Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
-    pub alter_offered_e: bool,
+    pub alter_offered_ct: bool,
     /// Test hook: a dishonest hub's freeze request in verified elections. Kept out of
     /// `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
@@ -190,7 +190,7 @@ impl fmt::Debug for HubConfig {
         #[cfg(feature = "test-hooks")]
         d.field("hooks", &self.hooks)
             .field("recovery_delay", &self.recovery_delay)
-            .field("alter_offered_e", &self.alter_offered_e)
+            .field("alter_offered_ct", &self.alter_offered_ct)
             .field("freeze_attack", &self.freeze_attack)
             .field("replay_logged", &self.replay_logged)
             .field("skip_admission", &self.skip_admission);
@@ -226,7 +226,7 @@ impl HubConfig {
             #[cfg(feature = "test-hooks")]
             recovery_delay: None,
             #[cfg(feature = "test-hooks")]
-            alter_offered_e: false,
+            alter_offered_ct: false,
             #[cfg(feature = "test-hooks")]
             freeze_attack: None,
             #[cfg(feature = "test-hooks")]
