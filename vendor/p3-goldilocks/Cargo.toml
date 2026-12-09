@@ -1,0 +1,26 @@
+# p3-goldilocks 0.8.0 from crates.io with the Poseidon1/Poseidon2 modules and their
+# dependencies removed, so no Poseidon crate enters Cargo.lock. Everything else is unchanged.
+[package]
+edition = "2024"
+name = "p3-goldilocks"
+version = "0.8.0"
+description = "An implementation of the Goldilocks prime field F_p, where p = 2^64 - 2^32 + 1."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Plonky3/Plonky3"
+publish = false
+
+[lib]
+name = "p3_goldilocks"
+path = "src/lib.rs"
+
+[dependencies]
+num-bigint = { version = "0.5.1", default-features = false }
+p3-dft = "=0.8.0"
+p3-field = "=0.8.0"
+p3-mds = "=0.8.0"
+p3-symmetric = "=0.8.0"
+p3-util = "=0.8.0"
+rand = { version = "0.10.1", default-features = false }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+spin = "0.12.0"
+
