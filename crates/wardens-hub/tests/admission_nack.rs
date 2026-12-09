@@ -700,6 +700,40 @@ async fn nacks_that_hold_nothing_take_a_package_out_once_q_is_out_of_reach() {
     s.c.kill().await;
 }
 
+/// CSP mode: a parked package keeps its credential, and its re-admission logs and serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_package_is_readmitted_with_its_credential() {
+    let mut s = Setup::new_csp("parked-csp", 10, |cfg| {
+        cfg.max_held_per_warden = 1;
+        // A failed alone offer backs off this long; p0 and p1 stay held throughout.
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(2));
+    })
+    .await;
+    let (p0, p1, bad, h) = (s.ballot(0), s.ballot(4), s.ballot(1), s.ballot(2));
+    s.nack(0, &[&p0, &bad]);
+    s.nack(1, &[&p1, &bad]);
+    assert!(s.submit(std::slice::from_ref(&p0)).await.is_err(), "held");
+    assert!(s.submit(std::slice::from_ref(&p1)).await.is_err(), "held");
+    let r = s
+        .submit(&[h.clone(), bad.clone()])
+        .await
+        .expect("the honest one commits");
+    assert_eq!(r.quarantined, vec![d(&bad)]);
+    s.nack(0, &[&p0]);
+    s.nack(1, &[&p1]);
+    s.wait_status(&bad, "re-admitted", logged).await;
+    let PackageStatus::Logged { batch_no, position } = s.status(&bad).await else {
+        unreachable!()
+    };
+    let served: BatchPackagesResponse =
+        s.c.http
+            .get_ok(&routes::batch_packages(&s.org.eid(), batch_no))
+            .await;
+    assert!(bad.csp_sig.is_some());
+    assert_eq!(served.envelopes[position as usize].csp_sig, bad.csp_sig);
+    s.c.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
     let mut s = Setup::new("readmit-complaint", |cfg| {
