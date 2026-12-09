@@ -1,0 +1,45 @@
+usvp                 :: rop: ≈2^170.5, red: ≈2^170.5, δ: 1.003045, β: 584, d: 4351, tag: usvp
+dual_hybrid          :: rop: ≈2^141.3, red: ≈2^141.3, guess: ≈2^115.7, β: 484, p: 236, ζ: 0, t: 10, β': 484, N: ≈2^97.4, m: ≈2^11.5
+LWE-rough 256 5 17 16 {'usvp': 170.5, 'dual_hybrid': 141.3}
+usvp                 :: rop: ≈2^159.4, red: ≈2^159.4, δ: 1.003196, β: 546, d: 4350, tag: usvp
+dual_hybrid          :: rop: ≈2^134.3, red: ≈2^134.3, guess: ≈2^124.4, β: 460, p: 30, ζ: 0, t: 20, β': 460, N: ≈2^94.8, m: ≈2^11.5
+LWE-rough 256 5 17 8 {'usvp': 159.4, 'dual_hybrid': 134.3}
+usvp                 :: rop: ≈2^185.4, red: ≈2^185.4, δ: 1.003196, β: 546, d: 4350, tag: usvp
+bdd                  :: rop: ≈2^183.9, red: ≈2^183.7, svp: ≈2^180.8, β: 540, η: 571, d: 4352, tag: bdd
+dual                 :: rop: ≈2^188.7, mem: ≈2^124.7, m: 1536, β: 554, d: 4352, ↻: 1, tag: dual
+dual_hybrid          :: rop: ≈2^162.5, red: ≈2^162.5, guess: ≈2^134.6, β: 459, p: 42, ζ: 0, t: 20, β': 468, N: ≈2^96.9, m: ≈2^11.5
+LWE-full 256 5 17 8 {'usvp': 185.4, 'bdd': 183.9, 'bdd_hybrid': 183.9, 'bdd_mitm_hybrid': 394.6, 'dual': 188.7, 'dual_hybrid': 162.5}
+lattice  :: rop: ≈2^197.6, red: ≈2^196.5, sieve: ≈2^196.6, β: 586, η: 587, ζ: 0, d: 4352, prob: 1, ↻: 1, tag: infinity
+SIS oo 256 5 17 {'lattice': 197.6}
+lattice  :: rop: ≈2^180.6, red: ≈2^180.6, δ: 1.003270, β: 529, d: 4169, tag: euclidean
+SIS l2 256 5 17 {'lattice': 180.6}
+usvp                 :: rop: ≈2^174.3, red: ≈2^174.3, δ: 1.002997, β: 597, d: 5113, tag: usvp
+dual_hybrid          :: rop: ≈2^158.6, red: ≈2^158.6, guess: ≈2^147.4, β: 543, p: 60, ζ: 0, t: 20, β': 543, N: ≈2^111.5, m: ≈2^11.6
+LWE-rough 512 3 10 16 {'usvp': 174.3, 'dual_hybrid': 158.6}
+usvp                 :: rop: ≈2^164.4, red: ≈2^164.4, δ: 1.003126, β: 563, d: 5111, tag: usvp
+dual_hybrid          :: rop: ≈2^151.3, red: ≈2^151.3, guess: ≈2^125.0, β: 518, p: 30, ζ: 0, t: 20, β': 518, N: ≈2^107.3, m: ≈2^11.6
+LWE-rough 512 3 10 8 {'usvp': 164.4, 'dual_hybrid': 151.3}
+usvp                 :: rop: ≈2^190.4, red: ≈2^190.4, δ: 1.003126, β: 563, d: 5111, tag: usvp
+bdd                  :: rop: ≈2^189.0, red: ≈2^188.7, svp: ≈2^186.3, β: 557, η: 591, d: 5119, tag: bdd
+dual                 :: rop: ≈2^193.4, mem: ≈2^128.1, m: ≈2^11.0, β: 570, d: 5120, ↻: 1, tag: dual
+dual_hybrid          :: rop: ≈2^178.9, red: ≈2^178.9, guess: ≈2^167.6, β: 517, p: 26, ζ: 0, t: 30, β': 524, N: ≈2^107.0, m: ≈2^11.6
+LWE-full 512 3 10 8 {'usvp': 190.4, 'bdd': 189.0, 'bdd_hybrid': 189.0, 'bdd_mitm_hybrid': 410.9, 'dual': 193.4, 'dual_hybrid': 178.9}
+lattice  :: rop: ≈2^242.6, red: ≈2^241.4, sieve: ≈2^241.7, β: 746, η: 739, ζ: 0, d: 5120, prob: 1, ↻: 1, tag: infinity
+SIS oo 512 3 10 {'lattice': 242.6}
+lattice  :: rop: ≈2^221.6, red: ≈2^221.6, δ: 1.002740, β: 675, d: 4988, tag: euclidean
+SIS l2 512 3 10 {'lattice': 221.6}
+usvp                 :: rop: ≈2^243.5, red: ≈2^243.5, δ: 1.002342, β: 834, d: 7168, tag: usvp
+dual_hybrid          :: rop: ≈2^231.3, red: ≈2^231.3, guess: ≈2^227.1, β: 792, p: 94, ζ: 0, t: 30, β': 792, N: ≈2^163.7, m: ≈2^12.0
+LWE-rough 1024 2 7 16 {'usvp': 243.5, 'dual_hybrid': 231.3}
+usvp                 :: rop: ≈2^231.3, red: ≈2^231.3, δ: 1.002434, β: 792, d: 7160, tag: usvp
+dual_hybrid          :: rop: ≈2^221.0, red: ≈2^221.0, guess: ≈2^205.0, β: 757, p: 60, ζ: 0, t: 30, β': 757, N: ≈2^157.0, m: ≈2^12.0
+LWE-rough 1024 2 7 8 {'usvp': 231.3, 'dual_hybrid': 221.0}
+usvp                 :: rop: ≈2^254.8, red: ≈2^254.8, δ: 1.002434, β: 792, d: 7160, tag: usvp
+bdd                  :: rop: ≈2^253.5, red: ≈2^253.2, svp: ≈2^251.2, β: 786, η: 823, d: 7167, tag: bdd
+dual                 :: rop: ≈2^258.6, mem: ≈2^174.2, m: ≈2^11.6, β: 802, d: 7168, ↻: 1, tag: dual
+dual_hybrid          :: rop: ≈2^246.0, red: ≈2^246.0, guess: ≈2^231.6, β: 756, p: 33, ζ: 10, t: 30, β': 750, N: ≈2^153.9, m: ≈2^12.0
+LWE-full 1024 2 7 8 {'usvp': 254.8, 'bdd': 253.5, 'bdd_hybrid': 253.5, 'bdd_mitm_hybrid': 602.2, 'dual': 258.6, 'dual_hybrid': 246.0}
+lattice  :: rop: ≈2^336.8, red: ≈2^335.7, sieve: ≈2^335.8, β: 1081, η: 1057, ζ: 0, d: 7168, prob: 1, ↻: 1, tag: infinity
+SIS oo 1024 2 7 {'lattice': 336.8}
+lattice  :: rop: ≈2^306.2, red: ≈2^306.2, δ: 1.002081, β: 976, d: 6610, tag: euclidean
+SIS l2 1024 2 7 {'lattice': 306.2}

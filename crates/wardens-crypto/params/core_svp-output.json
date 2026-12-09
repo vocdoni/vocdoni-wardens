@@ -1,0 +1,312 @@
+{
+  "engine": "standalone-core-svp-gsa-diagnostic-v1; NOT lattice-estimator",
+  "python": "3.14.4",
+  "script_sha256": "f5df2ea5106e0f6eff986206e0fe3bf5912a6fb3a8d38ec075ae5565365e69f0",
+  "q": 18446744069414584321,
+  "N": 10000000,
+  "classical_slope": 0.292,
+  "quantum_slope": 0.265,
+  "formulas": {
+    "delta": "(beta/(2*pi*e) * (pi*beta)^(1/beta))^(1/(2*(beta-1)))",
+    "primal": "sigma*sqrt(beta) <= delta^(2*beta-D-1) * q^((D-n-1)/D), n+2<=D<=n+m+1, D>=beta",
+    "dual_diagnostic": "sigma*delta^(D-1)*q^(n/D)/q <= 0.1, n+1<=D<=n+m, D>=beta",
+    "sis": "delta^(D-1)*q^(h/D) <= 2*N*B*sqrt(M), h+1<=D<=M, D>=beta",
+    "tail": "Pr[|X|>=B+1] <= 2*exp(-(B+1)^2/(2*sigma^2)); union bound over 16*N*M coefficients",
+    "smoothing": "effective_stddev >= sqrt(ln(2*M*(1+1/epsilon)))/pi, epsilon=2^-192, rho_s convention"
+  },
+  "assumptions": [
+    "Full random stacked matrix; estimate the stronger view transmitting the full message polynomial",
+    "Optional projection transmits only L low coefficients of t1; hiding follows by discarding public information; binding still uses B0",
+    "Independent ideal Gaussian samples before truncation, replaced by a secure 256-bit seed expander",
+    "Hinted sigma/2 is a sensitivity scenario only; primary Hint-MLWE theorem was unavailable",
+    "GSA and coefficient-lattice heuristic; no module-specific, hybrid, or optimized dual attacks",
+    "Dense operation counts, not measured native or AIR cost"
+  ],
+  "profiles": [
+    {
+      "name": "small",
+      "d": 256,
+      "msis_rows": 5,
+      "randomness_rank": 17,
+      "randomness_coefficients": 4352,
+      "lwe_secret_dimension": 2816,
+      "lwe_samples": 1536,
+      "coefficient_distribution": "discrete Gaussian exp(-x^2/(2*16^2)), conditioned on |x|<=511",
+      "coefficient_bound": 511,
+      "individual_l2_bound": 33710.51159504999,
+      "aggregate_coefficient_bound": 5110000000,
+      "aggregate_l2_bound": 337105115950.49994,
+      "collision_l2_bound": 674210231900.9999,
+      "collision_coefficient_bound": 10220000000,
+      "isolated_primal": {
+        "block": 584,
+        "lattice_dimension": 4353,
+        "classical_bits": 170.528,
+        "quantum_bits": 154.76000000000002,
+        "selected_samples": 1536,
+        "sigma": 16.0
+      },
+      "isolated_dual_diagnostic": {
+        "block": 792,
+        "lattice_dimension": 4352,
+        "classical_bits": 231.26399999999998,
+        "quantum_bits": 209.88000000000002,
+        "sigma": 16.0,
+        "distinguishing_threshold": 0.1
+      },
+      "hinted_primal_sensitivity": {
+        "block": 546,
+        "lattice_dimension": 4353,
+        "classical_bits": 159.432,
+        "quantum_bits": 144.69,
+        "selected_samples": 1536,
+        "sigma": 8.0
+      },
+      "hinted_dual_sensitivity": {
+        "block": 727,
+        "lattice_dimension": 4352,
+        "classical_bits": 212.284,
+        "quantum_bits": 192.655,
+        "sigma": 8.0,
+        "distinguishing_threshold": 0.1
+      },
+      "aggregate_sis": {
+        "block": 529,
+        "lattice_dimension": 4171,
+        "classical_bits": 154.468,
+        "quantum_bits": 140.185,
+        "target_l2": 674210231900.9999,
+        "target_log2": 39.29440756577433
+      },
+      "hybrid": "NOT IMPLEMENTED; no full hiding security claim",
+      "commitment_bytes_full_message_polynomial": 12288,
+      "commitment_bytes_projected_t1_by_lanes": {
+        "1": 10248,
+        "2": 10256,
+        "3": 10264,
+        "4": 10272,
+        "5": 10280,
+        "6": 10288
+      },
+      "package_delta_bytes_projected_t1": 10208,
+      "per_warden_payload_bytes_projected_t1_L6": 11376,
+      "t0_bytes": 10240,
+      "t1_bytes": 2048,
+      "package_delta_bytes_by_lanes": {
+        "1": 12248,
+        "2": 12240,
+        "3": 12232,
+        "4": 12224,
+        "5": 12216,
+        "6": 12208
+      },
+      "per_warden_payload_bytes_including_kem": 13376,
+      "aggregate_randomness_bytes_field_encoding": 34816,
+      "aggregate_opening_bytes_L6": 34864,
+      "aggregate_randomness_bytes_bitpacked": 18496,
+      "aggregate_coefficient_encoding_bits": 34,
+      "matrix_bytes_stacked": 208896,
+      "B0_multiplications_naive": 5570560,
+      "B0_multiplications_ntt_cached_matrix": 49920,
+      "ntt_breakdown": {
+        "twiddles": 22528,
+        "pointwise": 21760,
+        "forward_twist": 4352,
+        "inverse_untwist_and_scale": 1280
+      },
+      "ntt_model": "dense radix-2 cyclic transforms plus twists; count unit twiddles; cached matrix NTT; inverse scale folded into untwist",
+      "gaussian_tail_union_log2_upper": -698.3189014296873,
+      "smoothing_requirement_stddev": 3.7951803088707528
+    },
+    {
+      "name": "balanced",
+      "d": 512,
+      "msis_rows": 3,
+      "randomness_rank": 10,
+      "randomness_coefficients": 5120,
+      "lwe_secret_dimension": 3072,
+      "lwe_samples": 2048,
+      "coefficient_distribution": "discrete Gaussian exp(-x^2/(2*16^2)), conditioned on |x|<=511",
+      "coefficient_bound": 511,
+      "individual_l2_bound": 36564.183568076565,
+      "aggregate_coefficient_bound": 5110000000,
+      "aggregate_l2_bound": 365641835680.7656,
+      "collision_l2_bound": 731283671361.5312,
+      "collision_coefficient_bound": 10220000000,
+      "isolated_primal": {
+        "block": 597,
+        "lattice_dimension": 5121,
+        "classical_bits": 174.32399999999998,
+        "quantum_bits": 158.205,
+        "selected_samples": 2048,
+        "sigma": 16.0
+      },
+      "isolated_dual_diagnostic": {
+        "block": 774,
+        "lattice_dimension": 5120,
+        "classical_bits": 226.00799999999998,
+        "quantum_bits": 205.11,
+        "sigma": 16.0,
+        "distinguishing_threshold": 0.1
+      },
+      "hinted_primal_sensitivity": {
+        "block": 563,
+        "lattice_dimension": 5121,
+        "classical_bits": 164.396,
+        "quantum_bits": 149.19500000000002,
+        "selected_samples": 2048,
+        "sigma": 8.0
+      },
+      "hinted_dual_sensitivity": {
+        "block": 720,
+        "lattice_dimension": 5120,
+        "classical_bits": 210.23999999999998,
+        "quantum_bits": 190.8,
+        "sigma": 8.0,
+        "distinguishing_threshold": 0.1
+      },
+      "aggregate_sis": {
+        "block": 675,
+        "lattice_dimension": 4990,
+        "classical_bits": 197.1,
+        "quantum_bits": 178.875,
+        "target_l2": 731283671361.5312,
+        "target_log2": 39.41164019259284
+      },
+      "hybrid": "NOT IMPLEMENTED; no full hiding security claim",
+      "commitment_bytes_full_message_polynomial": 16384,
+      "commitment_bytes_projected_t1_by_lanes": {
+        "1": 12296,
+        "2": 12304,
+        "3": 12312,
+        "4": 12320,
+        "5": 12328,
+        "6": 12336
+      },
+      "package_delta_bytes_projected_t1": 12256,
+      "per_warden_payload_bytes_projected_t1_L6": 13424,
+      "t0_bytes": 12288,
+      "t1_bytes": 4096,
+      "package_delta_bytes_by_lanes": {
+        "1": 16344,
+        "2": 16336,
+        "3": 16328,
+        "4": 16320,
+        "5": 16312,
+        "6": 16304
+      },
+      "per_warden_payload_bytes_including_kem": 17472,
+      "aggregate_randomness_bytes_field_encoding": 40960,
+      "aggregate_opening_bytes_L6": 41008,
+      "aggregate_randomness_bytes_bitpacked": 21760,
+      "aggregate_coefficient_encoding_bits": 34,
+      "matrix_bytes_stacked": 163840,
+      "B0_multiplications_naive": 7864320,
+      "B0_multiplications_ntt_cached_matrix": 51968,
+      "ntt_breakdown": {
+        "twiddles": 29952,
+        "pointwise": 15360,
+        "forward_twist": 5120,
+        "inverse_untwist_and_scale": 1536
+      },
+      "ntt_model": "dense radix-2 cyclic transforms plus twists; count unit twiddles; cached matrix NTT; inverse scale folded into untwist",
+      "gaussian_tail_union_log2_upper": -698.0844361760503,
+      "smoothing_requirement_stddev": 3.7973490999829473
+    },
+    {
+      "name": "conservative",
+      "d": 1024,
+      "msis_rows": 2,
+      "randomness_rank": 7,
+      "randomness_coefficients": 7168,
+      "lwe_secret_dimension": 4096,
+      "lwe_samples": 3072,
+      "coefficient_distribution": "discrete Gaussian exp(-x^2/(2*16^2)), conditioned on |x|<=511",
+      "coefficient_bound": 511,
+      "individual_l2_bound": 43263.32543852819,
+      "aggregate_coefficient_bound": 5110000000,
+      "aggregate_l2_bound": 432633254385.28186,
+      "collision_l2_bound": 865266508770.5637,
+      "collision_coefficient_bound": 10220000000,
+      "isolated_primal": {
+        "block": 834,
+        "lattice_dimension": 7169,
+        "classical_bits": 243.528,
+        "quantum_bits": 221.01000000000002,
+        "selected_samples": 3072,
+        "sigma": 16.0
+      },
+      "isolated_dual_diagnostic": {
+        "block": 1066,
+        "lattice_dimension": 7168,
+        "classical_bits": 311.272,
+        "quantum_bits": 282.49,
+        "sigma": 16.0,
+        "distinguishing_threshold": 0.1
+      },
+      "hinted_primal_sensitivity": {
+        "block": 792,
+        "lattice_dimension": 7169,
+        "classical_bits": 231.26399999999998,
+        "quantum_bits": 209.88000000000002,
+        "selected_samples": 3072,
+        "sigma": 8.0
+      },
+      "hinted_dual_sensitivity": {
+        "block": 1000,
+        "lattice_dimension": 7168,
+        "classical_bits": 292.0,
+        "quantum_bits": 265.0,
+        "sigma": 8.0,
+        "distinguishing_threshold": 0.1
+      },
+      "aggregate_sis": {
+        "block": 976,
+        "lattice_dimension": 6611,
+        "classical_bits": 284.99199999999996,
+        "quantum_bits": 258.64,
+        "target_l2": 865266508770.5637,
+        "target_log2": 39.65435360617796
+      },
+      "hybrid": "NOT IMPLEMENTED; no full hiding security claim",
+      "commitment_bytes_full_message_polynomial": 24576,
+      "commitment_bytes_projected_t1_by_lanes": {
+        "1": 16392,
+        "2": 16400,
+        "3": 16408,
+        "4": 16416,
+        "5": 16424,
+        "6": 16432
+      },
+      "package_delta_bytes_projected_t1": 16352,
+      "per_warden_payload_bytes_projected_t1_L6": 17520,
+      "t0_bytes": 16384,
+      "t1_bytes": 8192,
+      "package_delta_bytes_by_lanes": {
+        "1": 24536,
+        "2": 24528,
+        "3": 24520,
+        "4": 24512,
+        "5": 24504,
+        "6": 24496
+      },
+      "per_warden_payload_bytes_including_kem": 25664,
+      "aggregate_randomness_bytes_field_encoding": 57344,
+      "aggregate_opening_bytes_L6": 57392,
+      "aggregate_randomness_bytes_bitpacked": 30464,
+      "aggregate_coefficient_encoding_bits": 34,
+      "matrix_bytes_stacked": 172032,
+      "B0_multiplications_naive": 14680064,
+      "B0_multiplications_ntt_cached_matrix": 69632,
+      "ntt_breakdown": {
+        "twiddles": 46080,
+        "pointwise": 14336,
+        "forward_twist": 7168,
+        "inverse_untwist_and_scale": 2048
+      },
+      "ntt_model": "dense radix-2 cyclic transforms plus twists; count unit twiddles; cached matrix NTT; inverse scale folded into untwist",
+      "gaussian_tail_union_log2_upper": -697.5990093488801,
+      "smoothing_requirement_stddev": 3.8018353399928495
+    }
+  ]
+}
