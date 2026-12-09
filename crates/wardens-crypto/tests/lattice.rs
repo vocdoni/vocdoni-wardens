@@ -93,11 +93,6 @@ fn ntt_multiplies_negacyclically() {
 }
 
 #[test]
-fn matrix_matches_the_reference() {
-    assert_eq!(kat::check(), Ok(()));
-}
-
-#[test]
 fn kat_vectors_match_the_python_reference() {
     let dir = env!("CARGO_MANIFEST_DIR");
     let out = std::process::Command::new("python3")

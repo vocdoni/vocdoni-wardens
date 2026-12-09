@@ -77,7 +77,7 @@ a ballot context `ctx = H("ballot-ctx", eid || voter_id || nonce)`, a 32-byte Bl
 warden's seed is `seed_i = SHAKE256(0x76 0x02 0x06 i || K_i || ctx)[0..32]` (`i` is the warden
 index, the input is 68 bytes, and kind `0x06` is used for nothing else).
 
-The randomness is `r_i = ExpandR(seed_i)`: 18 polynomials of degree 256, so 4,608 integer
+The randomness is `r_i = ExpandR(seed_i)`: 18 polynomials of 256 coefficients each, so 4,608 integer
 coefficients in `[−127, 127]` (`|r| ≤ 127`). Each coefficient reads a 192-bit word from SHAKE256
 and compares it with all 254 thresholds of a committed integer table, the cumulative distribution of
 a discrete Gaussian with σ = 8 truncated to `[−127, 127]`. The table is generated offline with exact
@@ -383,8 +383,8 @@ prover gets the params, the warden index, the warden's `KemSeed`, its signed enc
 from the key set, and the package's `ct_i` and `ctx`. It returns a claim and a zero-knowledge proof,
 and the complaint on the wire is one blob: `0x01 || seed || proof` for a *seed claim* or `0x02 ||
 proof` for a *malformed claim*. A seed claim proves that `seed_i` is the seed derived from
-decapsulating `ct_i` under the key generated from `KemSeed`. A malformed claim proves that `ct_i` is
-not a ciphertext any key decapsulates. The `Ready` signs `H("complaint-proof", blob)`, and
+decapsulating `ct_i` under the key generated from `KemSeed`. A malformed claim proves that decapsulating
+`ct_i` under that key fails the re-encryption check, so the key it yields is the implicit-rejection one. The `Ready` signs `H("complaint-proof", blob)`, and
 `MAX_COMPLAINT_PROOF_BYTES` caps the blob. A prover error or panic on one package is logged and
 retried with a backoff from `complaint_retry` (5 s) doubling up to 5 minutes; the other packages go
 on. A complaint whose voter has a later committed package is skipped. Every proved complaint is
@@ -461,8 +461,8 @@ secret between the custody check and the tally, and it destroys its seed with th
 digest, signed under the tag `partial-aggregate`; the signed body covers `S_i`,
 `H("aggregate-randomness", R_i)` and the digest, and one body is published per election. The hub
 computes the commitment sums of its own counted set, once per election, and checks each partial in
-the order of the [aggregate check](#aggregate-check): the digest must be the certified one, then the
-signature, then the opening with the hub's own count. A partial that fails is recorded in
+this order: the signature, the stored manifest head and exclusion digest, its own counted-set digest
+against the certified one, then the opening with its own count ([aggregate check](#aggregate-check)). A partial that fails is recorded in
 `rejected_partials` with its reason and counts as absent. The hub finishes as soon as θ valid
 aggregates are in: an aggregate that opens the commitment sum needs no other to cross-check it, so
 the result is `NoCrossCheck` unless more arrived at once. Every θ valid aggregates give the same
@@ -545,7 +545,7 @@ What a verified election still trusts:
   128-bit claim (see [Security contract](#security-contract)). The complaint witness is the warden's
   KEM seed, proved on statements a voter chooses, so the prover must be zero-knowledge per proof
   with hedged randomness.
-- Seed choice and decryption failure. The ballot STARK's complaint proves the warden's key is ML-KEM
+- Seed choice and decryption failure. The complaint proof shows that the warden's key is ML-KEM
   KeyGen of its seed, so the decryption failure bound of an honest key, about 2^-164.8 per honest
   ciphertext, holds for every warden; nothing proves the seed itself was drawn at random. A
   decryption failure makes a malformed claim true, so it can exclude an honest ballot. That
@@ -729,7 +729,7 @@ load, release build):
 
 What that means:
 
-- A voter at ν = 16 spends about 17 ms of native time on its 16 openings.
+- A voter at ν = 16 spends about 19 ms of native time on its 16 openings.
 - A warden spends about 1.2 ms per counted package at the custody check and again at the tally
   (`reopen_sum` re-decapsulates; no per-package secret is stored). At 10^6 counted packages that is about
   20 CPU-minutes per pass, spread over the cores it has.
@@ -954,7 +954,8 @@ Every claim below is conditional. Where an assumption fails, the claim does not 
   2^-186.5 per coefficient (the generator certifies below 2^-185) and below 2^-147 per election, for
   10^7 voters, 16 wardens and 4,608 coefficients each (certified below 2^-145.57). Known-answer
   vectors for the NTT, the matrix, the sampler, the seed and the commitment are exposed as
-  `wardens_crypto::lattice::kat::check`, which the native and the wasm builds run.
+  `wardens_crypto::lattice::kat::check`, which this repository's tests run natively and the STARK
+  repository runs under wasm32.
 - **Constant time.** Native lattice operations on secret data are constant time: Goldilocks add, sub,
   neg, mul and reduction, the NTT and the pointwise products of `r`, the lift of `r` into the field,
   the table scan of the sampler, seed derivation, opening sums and every comparison of
@@ -1174,7 +1175,7 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   strikes and the close request are persisted.
 - Verified elections hold at most `max_quarantine` (10,000) packages in quarantine through NACKs
   at once per election, a voter's latest only, and at most `max_held_per_warden` (1,000) on one
-  warden's NACKs; parked packages are outside both caps, one per voter, about 0.8 MB each. A
+  warden's NACKs; parked packages are outside both caps, one per voter, about 0.5 MB each. A
   dropped or re-admitted package keeps only its digest.
 - Sizing. Write t_p for the time one complaint proof takes on one thread, s_p for its size, t_c for
   the time to check it, and k for `proving_slots`; the injected complaint prover determines all
@@ -1207,8 +1208,10 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   auditor also downloads one complaint proof per excluded package.
 - Wardens verify the ballot proofs of a batch on up to 8 threads (`MAX_PROOF_THREADS`, about 8 ms
   per proof); the reported failure is the lowest failing position.
-- `verify_verified_election` downloads every logged package (without ballot proofs) and computes the
-  commitment sums by parsing one package at a time.
+- `verify_election` and `verify_verified_election` download every logged package (without ballot
+  proofs) and hold them in memory while they verify: about 62 KB per logged package at ν = 5 and
+  189 KB at ν = 16 (62 GB and 189 GB at 10^6 packages). The commitment sums are computed once, one
+  package at a time.
 - A warden session queues at most 64 pushes. A warden that falls further behind is disconnected,
   then reconnects and catches up.
 - The hub checks the 16 KiB size limit of the `SessionAuth` frame only after it has received it,
@@ -1237,10 +1240,12 @@ top of them has to add what this proof of concept leaves out:
 
 ## Development
 
-The workspace needs Rust 1.99 or newer (`rust-version` in `Cargo.toml`).
+The workspace needs Rust 1.99 or newer (`rust-version` in `Cargo.toml`). The `wardens-crypto` tests
+also run two standard-library Python 3 scripts (`python3` on the path).
 
 ```sh
-cargo test --workspace --all-features
+cargo test --release --workspace --all-features --exclude wardens-e2e
+cargo test --release -p wardens-e2e
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --check
 ```

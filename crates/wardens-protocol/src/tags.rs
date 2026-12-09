@@ -17,7 +17,6 @@ pub mod hash {
     pub const COUNTED_SET: &str = "counted-set";
     pub const COMPLAINT_PROOF: &str = "complaint-proof";
     pub const AGGREGATE_RANDOMNESS: &str = "aggregate-randomness";
-    pub const LATTICE_CDT: &str = "lattice-cdt";
     pub const TRANSFER: &str = "transfer";
 }
 

@@ -55,7 +55,7 @@ pub fn h_secret(tag: &str, parts: &[&[u8]]) -> Digest {
     out
 }
 
-/// `h("ballot-ctx", eid || voter_id || nonce)`: binds a ballot's masks and commitments (not proved).
+/// `h("ballot-ctx", eid || voter_id || nonce)`: binds a ballot's opening seeds to its election, voter and nonce.
 pub fn ballot_ctx(election_id: &[u8; 32], voter_id: &[u8; 32], nonce: &[u8; 32]) -> Digest {
     h(BALLOT_CTX_TAG, &[election_id, voter_id, nonce])
 }

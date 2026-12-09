@@ -259,7 +259,7 @@ pub fn build_package_from_shares<R: CryptoRng + ?Sized>(
 /// Warden side (D4 "Opening"): decapsulate `ct_i` (total), derive `seed_i` and check that the
 /// commitment opens under it; the opening holds the shares and `r_i`. A commitment that does not
 /// open under the decapsulated seed is [`OpenError::BadTransport`]. `t1` is bound only through
-/// `r_i`, so an altered `t1` opens to a shifted share (README, hub table).
+/// `r_i`, so an altered `t1` opens to a shifted share.
 pub fn check_share(
     params: &ElectionParams,
     matrix: &Matrix,

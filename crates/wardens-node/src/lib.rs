@@ -210,8 +210,7 @@ impl Core {
         *self.dead.borrow()
     }
 
-    /// The election's lattice matrix, expanded on first use. Expansion is slow: call it on the
-    /// blocking pool.
+    /// The election's lattice matrix, expanded on first use (about 1 ms) and cached.
     pub(crate) fn matrix(&self, params: &ElectionParams) -> Result<Arc<Matrix>, NodeError> {
         let eid = params.election_id;
         if let Some(m) = locked(&self.matrices).get(&eid) {
