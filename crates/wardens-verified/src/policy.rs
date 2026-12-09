@@ -243,8 +243,8 @@ mod tests {
         r.failed[0].1.clone()
     }
 
-    /// A CSP-mode policy (README "CSP eligibility"): its packing follows `max_voters`, it fits
-    /// the policy size cap, it registers, its validator bounds weights, and the operator's
+    /// A CSP-mode policy (SPEC.md "Census and CSP modes"): its packing follows `max_voters`, it
+    /// fits the policy size cap, it registers, its validator bounds weights, and the operator's
     /// report names the mode, the cap and a hash of the CSP key.
     #[test]
     fn a_csp_policy_registers_and_describes_its_key() {

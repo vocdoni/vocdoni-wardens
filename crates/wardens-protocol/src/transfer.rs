@@ -1,4 +1,4 @@
-//! Chunked transfer of large WebSocket messages (README "Limits"). A message whose encoding
+//! Chunked transfer of large WebSocket messages (SPEC.md "Limits"). A message whose encoding
 //! exceeds `CHUNK_BYTES` is sent as ordered chunks under its own frame id; the receiver keeps one
 //! open transfer per session, bounded by `MAX_TRANSFER_BYTES`, and checks the digest at the end.
 use serde::de::DeserializeOwned;

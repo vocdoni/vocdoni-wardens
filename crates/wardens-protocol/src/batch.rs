@@ -82,7 +82,7 @@ pub fn nack_body(
 }
 
 /// Verified elections: warden `index` acks nothing of the offered batch because the listed
-/// packages do not open for it (README "Admission-time complaints"). No proof yet: the warden
+/// packages do not open for it (SPEC.md "Admission-time complaints"). No proof yet: the warden
 /// proves each complaint afterwards, and the hub holds the packages in quarantine meanwhile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodyNack {

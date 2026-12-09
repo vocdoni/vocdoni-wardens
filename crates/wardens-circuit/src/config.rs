@@ -27,8 +27,8 @@ pub type Challenger = SerializingChallenger64<Val, HashChallenger<u8, Blake3, 32
 pub type Pcs = HidingFriPcs<Val, Dft, Mmcs, ChallengeMmcs, StdRng>;
 pub type Config = StarkConfig<Pcs, Challenge, Challenger>;
 
-/// The one FRI profile, P16 (README "FRI profile"). Neither a proof nor a policy can pick the
-/// verifier's parameters.
+/// The one FRI profile, P16 (SPEC.md "STARK security", FRI profile). Neither a proof nor a
+/// policy can pick the verifier's parameters.
 pub const PROFILE: &str = "P16";
 pub const LOG_BLOWUP: usize = 4;
 /// The smallest count passing `security_bound_holds_on_supported_shapes`.

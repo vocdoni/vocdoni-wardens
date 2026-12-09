@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS elections (
     -- signature goes with every TallyStart, so wardens accept the close before `end`.
     close_requested_at INTEGER,
     close_sig          BLOB,
-    -- Distinct voter ids in the log, kept by commit_batch: the voter cap's count (README
+    -- Distinct voter ids in the log, kept by commit_batch: the voter cap's count (SPEC.md
     -- "Voter cap"). Committed ids never leave it.
     voter_count        INTEGER NOT NULL DEFAULT 0 CHECK (voter_count >= 0)
 ) STRICT;
@@ -1532,7 +1532,7 @@ pub fn digest_or_nonce_in_log(
 }
 
 /// Voter ids holding a slot of the voter cap: the log's, and those of held packages whose voter
-/// has nothing logged (README "Voter cap"). A slot of a held package is freed when it is
+/// has nothing logged (SPEC.md "Voter cap"). A slot of a held package is freed when it is
 /// rejected or dropped and its voter has no other logged or held package.
 pub fn voter_slots(conn: &Connection, eid: &ElectionId) -> Result<u64, HubStoreError> {
     let logged: i64 = conn.query_row(

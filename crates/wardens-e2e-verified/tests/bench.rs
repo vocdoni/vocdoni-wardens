@@ -1,4 +1,4 @@
-//! Close-to-result time of a verified election with 1000 ballots (README, "Measured numbers").
+//! Close-to-result time of a verified election with 1000 ballots (SPEC.md "Measured numbers").
 //! Run with `cargo test --release -p wardens-e2e-verified --test bench -- --ignored --nocapture`.
 
 #[allow(dead_code)]

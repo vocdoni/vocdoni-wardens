@@ -1,6 +1,6 @@
-//! CSP elections at the hub (README "CSP eligibility", "Voter cap"): creation without a census,
-//! credentials checked at admission, stored and served with each logged package, and the voter
-//! cap checked by the election worker when a batch is offered.
+//! CSP elections at the hub (SPEC.md "Census and CSP modes", "Voter cap"): creation without a
+//! census, credentials checked at admission, stored and served with each logged package, and the
+//! voter cap checked by the election worker when a batch is offered.
 mod common;
 
 use std::sync::Arc;

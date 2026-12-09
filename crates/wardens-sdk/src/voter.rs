@@ -124,7 +124,7 @@ impl Voter {
 
     /// An unverified CSP election's ballot: checks `credential` (weight 1) against the params'
     /// CSP key, election id and this voter's id, and puts its signature in the envelope. A
-    /// verified election is refused; README "Credentials (CSP)" gives its path.
+    /// verified election is refused; SPEC.md "CSP ballots" gives its path.
     pub fn build_csp_ballot(
         &self,
         keys: &VerifiedKeySet,

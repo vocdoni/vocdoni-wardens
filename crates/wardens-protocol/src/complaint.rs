@@ -1,4 +1,4 @@
-//! Proven complaints of verified elections (README "Verified tally"). A warden whose share of a
+//! Proven complaints of verified elections (SPEC.md "Verified tally"). A warden whose share of a
 //! final package does not open proves so in zero knowledge and lists the package in its signed
 //! `Ready`; a package is excluded only with such a proof. This crate ships no proof system;
 //! wardens-complaint implements both traits. Every public input is rebuilt by the checker from

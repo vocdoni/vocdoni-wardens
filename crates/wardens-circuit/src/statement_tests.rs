@@ -47,7 +47,8 @@ const WEIGHT: u64 = 7;
 const OOD: &str = "OodEvaluationMismatch";
 const LOOKUP: &str = "Lookup";
 
-/// The README benchmark mode: 8 quadratic weighted fields, 2 lanes at census 6.
+/// The benchmark mode of SPEC.md "Measured numbers": 8 quadratic weighted fields, 2 lanes at
+/// census 6.
 fn mode() -> BallotMode {
     BallotMode {
         num_fields: 8,
@@ -517,7 +518,7 @@ fn sixty_four_fields_prove_and_a_value_above_the_maximum_is_rejected() {
 }
 
 /// `MAX_NUM_FIELDS` at a census of 10^6: 22 lanes (`B = 20`, three fields a lane), the shape
-/// of README "Parameters and limits"; a value above `max_value` in the first field is rejected.
+/// of SPEC.md "Parameters and limits"; a value above `max_value` in the first field is rejected.
 #[test]
 fn sixty_four_fields_in_twenty_two_lanes_prove_and_a_value_above_the_maximum_is_rejected() {
     let honest: Vec<u64> = (0..64).map(|j| (j + 1) % 2).collect();

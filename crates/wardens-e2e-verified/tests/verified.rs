@@ -1,4 +1,4 @@
-//! Verified tally (README, the verified tally section): every ballot carries its STARK, the
+//! Verified tally (SPEC.md "Verified tally"): every ballot carries its STARK, the
 //! hub and each warden check it, a package is rejected at admission or excluded at the freeze
 //! only with a complaint proof, each warden publishes the aggregate opening of its commitment
 //! sum, and the hub and every auditor check it against the commitments of the counted set.

@@ -1,4 +1,4 @@
-//! CSP credentials (README "CSP eligibility"): the election's CSP key signs `eid || voter_id ||
+//! CSP credentials (SPEC.md "Credentials (CSP)"): the election's CSP key signs `eid || voter_id ||
 //! weight` with ML-DSA-65, tag `csp-credential`, an empty context and no prehash. A verifier
 //! trusts only the `csp_pk` of the validated signed params and rebuilds the tuple itself.
 use serde::de::{Error as _, SeqAccess, Visitor};

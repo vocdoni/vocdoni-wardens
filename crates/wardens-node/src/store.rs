@@ -946,7 +946,7 @@ fn voters_below(
     u64::try_from(count).map_err(|_| StoreError::Corrupt("voters"))
 }
 
-/// The voter cap on batch `n` (README "Voter cap"): distinct voter ids of the committed batches
+/// The voter cap on batch `n` (SPEC.md "Voter cap"): distinct voter ids of the committed batches
 /// `0..n` plus `packages` may not exceed `cap`; pending batches do not count. Returns that count,
 /// stored with the batch. Batch `n - 1` must be committed, else `NotNext`.
 fn check_cap(

@@ -34,11 +34,11 @@ pub struct HubTimeouts {
     /// `Closing` -> freeze with >= theta reports (verified: a freeze quorum of Ready messages).
     /// Every close with a committee member down waits this long, so it is kept short (default
     /// 30 s); it must still exceed the report time of the slowest healthy warden, which in a
-    /// verified election includes proving its complaints (README "Sizing").
+    /// verified election includes proving its complaints (SPEC.md "Limits", Sizing).
     pub report_timeout: Duration,
     /// Verified elections: from the close, the latest freeze with a quorum of Ready messages
-    /// while connected wardens still report proving progress (README "Sizing"). Keep it well
-    /// below `tally_deadline`, which must also cover the acks and the partials.
+    /// while connected wardens still report proving progress (SPEC.md "Limits", Sizing). Keep
+    /// it well below `tally_deadline`, which must also cover the acks and the partials.
     pub ready_deadline: Duration,
     /// `Closing`/`Tallying` -> `Failed{TallyTimeout}`, measured from entering `Closing`. It
     /// covers the acks and the wardens' re-decapsulation of the counted set.
@@ -56,7 +56,7 @@ pub struct HubTimeouts {
     /// A chunked message not complete within this from its first chunk is dropped too.
     pub transfer_deadline: Duration,
     /// Verified elections: a package held in quarantine without a valid complaint for this
-    /// long is offered again (README "Admission-time complaints").
+    /// long is offered again (SPEC.md "Admission-time complaints").
     pub quarantine_timeout: Duration,
     /// Verified elections: after a custody quorum, the batch commits once every connected member
     /// whose NACK still counts has answered, or after this (default 10 s): a slow honest NACK is

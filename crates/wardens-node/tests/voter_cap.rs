@@ -1,4 +1,4 @@
-//! The warden's side of CSP mode and the voter cap (README "Voter cap"): no census at the
+//! The warden's side of CSP mode and the voter cap (SPEC.md "Voter cap"): no census at the
 //! ceremony, credentials checked on every offer, and at most `N` distinct voter ids over the
 //! committed prefix plus the offered or caught-up batch.
 mod common;

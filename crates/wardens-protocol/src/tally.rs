@@ -482,7 +482,7 @@ pub struct LoggedPackage {
 
 /// D7.4 (mirrors v3 §9.2): `C = {final packages} \ X` in log order, a voter's final package being
 /// its last (`batch_no`, then position); an excluded final one restores no earlier one. Fails over
-/// more than `N` distinct voter ids, excluded and superseded included (README "Voter cap").
+/// more than `N` distinct voter ids, excluded and superseded included (SPEC.md "Voter cap").
 pub fn counted_set(
     params: &ElectionParams,
     log: &[LoggedPackage],

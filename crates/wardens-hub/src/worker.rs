@@ -236,7 +236,7 @@ struct Worker {
     tally_deadline_at: Option<i64>,
     /// A quarantine timeout may have passed: re-admit from the run loop.
     readmit_due: bool,
-    /// Per index: unreversed strikes (README "Admission-time complaints"; persisted).
+    /// Per index: unreversed strikes (SPEC.md "Admission-time complaints"; persisted).
     strikes: BTreeMap<u8, u32>,
     /// Re-admission per held package: failed offers, next try (unix ms), offered alone only.
     backoff: std::collections::HashMap<Digest, (u32, i64, bool)>,
@@ -569,7 +569,7 @@ impl Worker {
     }
 
     /// Offers `batch` until it commits, times out, or is emptied by NACKs; NACKed packages are
-    /// taken out (README "Admission-time complaints"). Returns the packages of a re-admission
+    /// taken out (SPEC.md "Admission-time complaints"). Returns the packages of a re-admission
     /// batch NACKed again, which stay held and are offered alone.
     async fn submit_inner(
         &mut self,
@@ -701,7 +701,8 @@ impl Worker {
                 spent: std::mem::take(&mut spent),
                 readmission,
                 parked: BTreeMap::new(),
-                // An alone re-admission offer waits at most nack_grace (README).
+                // An alone re-admission offer waits at most nack_grace
+                // (SPEC.md "Admission-time complaints").
                 deadline: Instant::now()
                     + if readmission && k == 1 {
                         t.ack_timeout.min(t.nack_grace)
@@ -760,7 +761,7 @@ impl Worker {
         }
     }
 
-    /// Holds the parked packages of `out` (README "Admission-time complaints"), due at once and
+    /// Holds the parked packages of `out` (SPEC.md "Admission-time complaints"), due at once and
     /// offered alone.
     async fn park(
         &mut self,
@@ -905,7 +906,7 @@ impl Worker {
     }
 
     /// One re-admission offer, from the alone queue and the window queue in turn, so neither
-    /// starves the other. Packages not logged back off (README).
+    /// starves the other. Packages not logged back off (SPEC.md "Admission-time complaints").
     async fn readmit_step(&mut self) -> Step {
         self.solo_turn = !self.solo_turn;
         if self.solo_turn {
@@ -1125,7 +1126,8 @@ impl Worker {
 
     /// Ack loop of the batch in flight; acks and NACKs are verified off the executor, `Close`
     /// and a closing tick set `close_pending`. It ends once q acks cannot come, and after the
-    /// quorum of a first offer waits `nack_grace` for members that still answer (README).
+    /// quorum of a first offer waits `nack_grace` for members that still answer
+    /// (SPEC.md "Admission-time complaints").
     async fn await_quorum(&mut self) -> Result<BatchEnd, Stop> {
         let mut quorum_at: Option<Instant> = None;
         self.just_rejected = None;
@@ -1748,7 +1750,8 @@ impl Worker {
                 }
                 let new = store::insert_complaint(c, &eid, index, &digest, &proof)?;
                 let rejected = store::reject_held(c, &eid, &digest, index)?;
-                // A late proof of a re-admitted package clears that strike (README).
+                // A late proof of a re-admitted package clears that strike
+                // (SPEC.md "Admission-time complaints").
                 if new {
                     store::reverse_strike(c, &eid, index, &digest)?;
                 }
@@ -1851,7 +1854,7 @@ impl Worker {
         if let Some(e) = self.precheck(&from, p.index, false, false) {
             return e;
         }
-        // Progress counts only while `remaining` goes down (README "Freeze certificate").
+        // Progress counts only while `remaining` goes down (SPEC.md "Freeze certificate").
         let now = now_ms();
         let down = self
             .progress
@@ -1864,7 +1867,7 @@ impl Worker {
         HubToWarden::Ok
     }
 
-    /// Verified freeze rule (README "Freeze certificate"): every member complete; or a quorum
+    /// Verified freeze rule (SPEC.md "Freeze certificate"): every member complete; or a quorum
     /// after `report_timeout` once the others are down, refused or silent for that long; or a
     /// quorum at `ready_deadline`. The freeze holds every complete Ready.
     async fn maybe_freeze_verified(&mut self) -> Step {

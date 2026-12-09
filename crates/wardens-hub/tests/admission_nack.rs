@@ -460,7 +460,7 @@ async fn a_package_nacked_again_at_readmission_is_offered_alone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_hub_checks_an_uploaded_complaint_in_bounded_time() {
     // The hub's own share of a complaint check (session, load, parse, store), with a verifier
-    // that accepts at once; a real one adds its verify time (README "Sizing").
+    // that accepts at once; a real one adds its verify time (SPEC.md "Limits", Sizing).
     let mut s = Setup::new("complaint-time", |_| {}).await;
     let b: Vec<BallotEnvelope> = (0..32).map(|v| s.ballot(v)).collect();
     let refs: Vec<&BallotEnvelope> = b.iter().collect();

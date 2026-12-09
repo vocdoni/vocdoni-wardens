@@ -244,7 +244,8 @@ fn non_canonical_t0_or_t1_is_refused_at_parse() {
 
 #[test]
 fn altered_t1_opens_to_a_share_shifted_by_the_delta() {
-    // t1 is bound only through r: the check does not detect a changed t1 (README, hub table).
+    // t1 is bound only through r: the check does not detect a changed t1
+    // (SPEC.md "What the hub can and cannot do").
     let mut f = fixture(3, 2, 2, 2, 1, 19);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
     let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[5, 8], &mut f.rng).unwrap();

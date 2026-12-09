@@ -1,4 +1,4 @@
-//! Verified tally (README "Verified tally"): proven complaints, the Ready quorum and the quorum
+//! Verified tally (SPEC.md "Verified tally"): proven complaints, the Ready quorum and the quorum
 //! freeze certificate, aggregate openings checked by the hub and by `verify_verified_election`,
 //! the voter's receipt check, and chunked transfer of large ballot proofs.
 use std::sync::Arc;

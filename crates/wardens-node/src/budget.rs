@@ -1,5 +1,5 @@
-//! The warden's one proving budget, shared by the complaint proofs of every election (README
-//! "Sizing"). Callers wait in arrival order, so no election starves another.
+//! The warden's one proving budget, shared by the complaint proofs of every election (SPEC.md
+//! "Limits", Sizing). Callers wait in arrival order, so no election starves another.
 use std::sync::{Condvar, Mutex};
 
 use crate::locked;

@@ -1,4 +1,4 @@
-//! Verified-mode freeze (README "Verified tally"): the exclusion set is the union of the lists
+//! Verified-mode freeze (SPEC.md "Verified tally"): the exclusion set is the union of the lists
 //! of a quorum of `Ready` messages, each listed package with a valid complaint. Every warden
 //! checks that and recomputes the counted set before it signs one `FreezeAck`, and releases its
 //! sum only under a `FreezeCertificate` holding a quorum of acks over the same freeze.
@@ -152,7 +152,7 @@ pub struct FreezeContext<'a> {
 }
 
 /// The complaints of a freeze request held in memory (tests, small elections). Wardens and the
-/// SDK fetch and check them one at a time instead (README "Limits").
+/// SDK fetch and check them one at a time instead (SPEC.md "Limits").
 pub struct ComplaintSet<'a> {
     /// `ek` of committee index `i` at position `i - 1`, from a verified key set.
     pub eks: &'a [Vec<u8>],

@@ -1,5 +1,5 @@
 //! Independent election verification (D7.7), the verified-election tally and voter checks
-//! (README "Verified tally") and offline certificate checking (D6.9). Everything is checked
+//! (SPEC.md "Verified tally") and offline certificate checking (D6.9). Everything is checked
 //! against the caller's `TrustedWardens`; the hub or a mirror is just a data source.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

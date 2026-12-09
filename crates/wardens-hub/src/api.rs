@@ -176,8 +176,9 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
             "verified election, but this hub has no complaint verifier",
         ));
     }
-    // README "Trust model": the freeze quorum leaves nu - r wardens that may be silent, which
-    // covers theta - 1 silent (Byzantine) wardens only from nu = 3(theta - 1) + 1 on.
+    // SPEC.md "What a verified election still trusts": the freeze quorum leaves nu - r wardens
+    // that may be silent, which covers theta - 1 silent (Byzantine) wardens only from
+    // nu = 3(theta - 1) + 1 on.
     let (nu, theta) = (u32::from(req.params.nu), u32::from(req.params.theta));
     if req.params.verified() && nu < 3 * theta.saturating_sub(1) + 1 {
         tracing::warn!(
@@ -706,7 +707,7 @@ async fn get_package(
     ok(&status)
 }
 
-/// An organizer-signed later tally deadline (README "Election states").
+/// An organizer-signed later tally deadline (SPEC.md "Election states").
 async fn extend_tally_deadline(
     State(app): State<AppState>,
     Path(id): Path<String>,

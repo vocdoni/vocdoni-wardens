@@ -30,7 +30,7 @@ pub const MAX_CENSUS_WEIGHT: u64 = u32::MAX as u64;
 pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
 pub const FLAG_ALLOW_THETA_ONE: u8 = 0x01;
 /// Verified mode: the hub and every warden refuse a package without a valid ballot proof, and an
-/// exclusion needs a valid complaint proof (README "Verified mode").
+/// exclusion needs a valid complaint proof (SPEC.md "Verified mode").
 pub const FLAG_VERIFIED: u8 = 0x02;
 const KNOWN_FLAGS: u8 = FLAG_ALLOW_THETA_ONE | FLAG_VERIFIED;
 
@@ -39,7 +39,7 @@ pub const ELIGIBILITY_CENSUS: u8 = 0x01;
 /// Canonical tag of [`Eligibility::Csp`].
 pub const ELIGIBILITY_CSP: u8 = 0x02;
 
-/// Who may vote (README "Eligibility"). Both modes bound the distinct voters to the voter cap.
+/// Who may vote (SPEC.md "Eligibility"). Both modes bound the distinct voters to the voter cap.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Eligibility {
     /// A closed census fixed at creation: `census_root` over `size` entries.

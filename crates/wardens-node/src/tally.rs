@@ -1,5 +1,5 @@
 //! D7.2 exclusion report, D7.5 sit-out rule and aggregate openings, D7.8 publish-once, and the
-//! verified-mode Ready with its complaints and freeze ack (README "Verified tally").
+//! verified-mode Ready with its complaints and freeze ack (SPEC.md "Verified tally").
 //!
 //! [`publish`] holds the crate's single call of `store::publish_once`: the signed output is
 //! committed before the caller gets the bytes, and the stored bytes are what is sent, unchanged,
@@ -156,7 +156,7 @@ fn tally_and_publish(
         .collect();
     let packages: Vec<LoggedPackage> = log.into_iter().map(|(p, _)| p).collect();
     let x: BTreeSet<Digest> = excluded.into_iter().collect();
-    // Over the voter cap this warden signs no partial and no abstain (README "Voter cap").
+    // Over the voter cap this warden signs no partial and no abstain (SPEC.md "Voter cap").
     let counted = counted_set(&row.params, &packages, &x)
         .map_err(|e| NodeError::Verify(format!("counted set: {e}")))?;
     let counted_set = counted_set_digest(&eid, &counted);

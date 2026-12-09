@@ -23,7 +23,7 @@ use crate::{Digest, ElectionId, WardenId};
 pub const PROTOCOL_VERSION: u16 = 6;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-/// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (README
+/// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (SPEC.md
 /// "Limits"), so no WebSocket message exceeds [`MAX_WS_MESSAGE_BYTES`].
 pub const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 /// Largest WebSocket message and frame either side accepts: one chunk with its framing.

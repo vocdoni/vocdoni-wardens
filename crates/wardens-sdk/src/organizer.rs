@@ -82,7 +82,7 @@ impl Organizer {
         self.create(spec, eligibility, census, trusted).await
     }
 
-    /// A CSP election (README "CSP eligibility"): no census; a voter is eligible with a
+    /// A CSP election (SPEC.md "Census and CSP modes"): no census; a voter is eligible with a
     /// credential of `csp_pk`, and at most `max_voters` distinct voters can vote. A verified
     /// election's `ballot_rules` must be derived with `max_voters` as its voter cap.
     pub async fn create_csp_election(

@@ -58,7 +58,7 @@ enum Opened {
     Nack(CustodyNack),
 }
 
-/// Verified custody (README "Admission-time complaints"): opens every offered package, in
+/// Verified custody (SPEC.md "Admission-time complaints"): opens every offered package, in
 /// parallel. If some do not open, keeps them to prove their complaints in the background and
 /// returns the signed NACK listing them.
 fn nack_unopenable(
