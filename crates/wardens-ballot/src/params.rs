@@ -413,6 +413,14 @@ mod tests {
                 PolicyError::Packing,
             ),
             (
+                "L = 25",
+                |p| {
+                    p.mode.num_fields = 25;
+                    p.max_weight = 1 << 22;
+                },
+                PolicyError::Lanes,
+            ),
+            (
                 "stored packing",
                 |p| p.packing.lanes = 3,
                 PolicyError::PackingMismatch,
