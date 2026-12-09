@@ -1490,9 +1490,8 @@ Node 22 for the WASM harness. The `wardens-crypto` tests also run two standard-l
 scripts (`python3` on the path).
 
 ```sh
-cargo test --release --all-features                         # default members: no STARK crates
+cargo test --release --all-features                         # fast crates (incl. wardens end to end), no STARK crates
 cargo test --release --workspace                            # every test; proving tests need release
-cargo test --release -p wardens-e2e                         # wardens end to end
 cargo test --release -p wardens-e2e-verified -- --nocapture # verified end to end, with its timings
 scripts/wasm-kat.sh                                         # lattice known answers under wasm32
 cargo fmt --all --check
