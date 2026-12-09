@@ -302,6 +302,9 @@ fn the_voter_cap_counts_the_committed_prefix_stored_at_insert() {
         })
     ));
     store_committed(&mut conn, &eid, &entry(1, 3), &[again, pkg(3)], 3).unwrap();
+    // A pending batch caught up as committed is kept, with the count of this transaction.
+    store_pending(&mut conn, &eid, 2, &[2; 32], &[9; 32], &[pkg(9)], 4).unwrap();
+    store_committed(&mut conn, &eid, &entry(2, 9), &[pkg(9)], 4).unwrap();
     let voters = "SELECT voters FROM batches ORDER BY batch_no";
     let stored: Vec<i64> = conn
         .prepare(voters)
@@ -310,7 +313,7 @@ fn the_voter_cap_counts_the_committed_prefix_stored_at_insert() {
         .unwrap()
         .map(|r| r.unwrap())
         .collect();
-    assert_eq!(stored, vec![2, 3]);
+    assert_eq!(stored, vec![2, 3, 4]);
 }
 
 fn count(conn: &rusqlite::Connection, sql: &str) -> i64 {
