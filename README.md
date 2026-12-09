@@ -7,9 +7,9 @@ warden publishes one sum of its shares; a threshold of sums gives the tally, eve
 against the public commitments, and anyone can re-check the result. Voters are eligible through a
 signed census or through credentials from a credential service provider (CSP).
 
-The wardens also store the ballots and sign for them, so the same committee is the election's
-data-availability layer. It is a standalone building block: any voting protocol can use it for
-threshold tallying and data availability. [SPEC.md](SPEC.md) specifies how it works.
+The wardens also store and sign for the ballots, so the committee is the election's data
+availability layer: any voting protocol can use it as a building block. [SPEC.md](SPEC.md)
+specifies how it works.
 
 > **Status: proof of concept.** It is not hardened and has not been audited. It runs on localhost
 > without TLS and assumes honest wardens. Do not use it for a real election. The
@@ -18,9 +18,8 @@ threshold tallying and data availability. [SPEC.md](SPEC.md) specifies how it wo
 
 ## Features
 
-- Only post-quantum primitives: ML-KEM-768, ML-DSA-65 (voters, organizer, CSP), SLH-DSA (wardens),
-  SHAKE256 and Blake3, lattice commitments over Goldilocks, and hash-based STARKs. No elliptic
-  curves and no Poseidon.
+- Post-quantum only: ML-KEM-768, ML-DSA-65, SLH-DSA, SHAKE256, Blake3, lattice commitments over
+  Goldilocks and hash-based STARKs. No elliptic curves and no Poseidon.
 - Threshold tallying: fewer than θ of ν wardens learn nothing, and no ballot is ever decrypted.
 - An aggregate check in every election: each published sum must open the public commitment sum.
 - Verified elections: a zero-knowledge ballot STARK (Plonky3, in WASM or natively) per ballot, and
@@ -34,8 +33,7 @@ threshold tallying and data availability. [SPEC.md](SPEC.md) specifies how it wo
 ### Prerequisites
 
 - Rust 1.99.1 with the `wasm32-unknown-unknown` target, pinned in `rust-toolchain.toml`.
-- Node 22, for the WASM harness, and the `wasm-bindgen` CLI at the version in `Cargo.lock`
-  (`scripts/wasm-kat.sh` prints the install command if it is missing).
+- Node 22 and the `wasm-bindgen` CLI at its `Cargo.lock` version, for the WASM scripts.
 - `python3` on the path: the `wardens-crypto` tests run two standard-library Python scripts.
 
 ### Build
@@ -60,9 +58,9 @@ target/release/wardens-sim run --nu 5 --theta 3 --q 4 --nf 16 --max-value 10 \
   --work-dir target/sim/smoke --out target/sim/smoke.md
 ```
 
-It prints `RESULT OK` and exits 0 only if the hub's tally equals the expected tally (each voter's
-last vote) and `verify_election` passes against the locally loaded trusted list. It also writes a
-markdown report to `--out`. `--work-dir` must be empty or absent.
+It prints `RESULT OK` and exits 0 only if the hub's tally equals the expected one (each voter's last
+vote) and `verify_election` passes against the local trusted list. It writes a markdown report to
+`--out`; `--work-dir` must be empty or absent.
 
 ## Running the simulator
 
@@ -76,9 +74,8 @@ warden open time (a `check_share` micro-benchmark on 1,000 packages, plus `Warde
 in in-process mode), one `check_aggregate`, the machine details and the database sizes. The quick
 start with `--voters 10000 --mode in-process` and a new `--work-dir` measures a larger election.
 
-The simulator runs census elections only. CSP mode runs in the end-to-end tests
-(`crates/wardens-e2e/tests/e2e/csp.rs` and `verified_csp_weighted_voters` in
-`crates/wardens-e2e-verified`).
+The simulator runs census elections only. CSP mode runs in `crates/wardens-e2e/tests/e2e/csp.rs`
+and `verified_csp_weighted_voters` in `crates/wardens-e2e-verified`.
 
 `wardens-sim stress` starts the hub and N wardens as processes and runs K elections in parallel,
 each with its own committee (ν of the N wardens), voters, revotes and concurrent submitters, through
@@ -150,10 +147,9 @@ done
 target/release/warden-verified policy --file <election id hex>.policy  # what the policy commits to
 ```
 
-`crates/wardens-verified/tests/smoke.rs` runs one verified election end to end on these entry
-points. [Verified binaries and policy files](SPEC.md#133-verified-binaries-and-policy-files) lists
-the extra flags and the policy rules; size `--proving-slots` and the deadlines from
-[The residual](SPEC.md#105-the-residual).
+`crates/wardens-verified/tests/smoke.rs` runs one verified election on these entry points.
+[Verified binaries](SPEC.md#133-verified-binaries-and-policy-files) lists the extra flags and policy
+rules; size `--proving-slots` and the deadlines from [The residual](SPEC.md#105-the-residual).
 
 ## CSP credentials and CSP elections
 
@@ -177,10 +173,9 @@ assert_eq!(weight, 7);
 ```
 
 The example trusts the identifier it is given; in a service it must come from your own
-authentication, never from the request body. `MemoryStore` is not durable. The organizer creates
-the election with `Organizer::create_csp_election(spec, csp_pk, max_voters, &trusted)`, and a voter
-of an unverified election builds its ballot with `Voter::build_csp_ballot`. A verified CSP ballot
-is proved at the credential's weight with `wardens_circuit::voter::build_ballot`.
+authentication, never from the request body. `MemoryStore` is not durable. The organizer calls
+`Organizer::create_csp_election(spec, csp_pk, max_voters, &trusted)`; an unverified ballot uses
+`Voter::build_csp_ballot`, a verified one `wardens_circuit::voter::build_ballot` at its weight.
 [Credentials (CSP)](SPEC.md#12-credentials-csp) gives the format, the rules and the caveats.
 
 ## Using the SDK
@@ -284,10 +279,9 @@ the WASM memory exceeds 1 GiB (`WASM_BENCH_REPORT_ONLY=1` reports instead); it p
 
 ## Documentation
 
-[SPEC.md](SPEC.md) specifies the protocol, formats, proofs and costs, and its
-[trust model and limits](SPEC.md#15-trust-model-and-limits).
-[STATEMENT.md](crates/wardens-circuit/STATEMENT.md) is the exact ballot STARK statement, and
-[AGENTS.md](AGENTS.md) holds the rules for changing the code.
+- [SPEC.md](SPEC.md): protocol, formats, proofs, costs, [trust and limits](SPEC.md#15-trust-model-and-limits).
+- [STATEMENT.md](crates/wardens-circuit/STATEMENT.md): the exact ballot STARK statement.
+- [AGENTS.md](AGENTS.md): the rules for changing the code.
 
 ## Contributing
 
@@ -297,4 +291,10 @@ updates [SPEC.md](SPEC.md) in the same commit. Run fmt, clippy and the tests you
 
 ## License
 
-No license has been chosen yet.
+Source-available under the Business Source License 1.1 ([LICENSE](LICENSE)); BUSL-1.1 is not an
+OSI open source license. You may copy, modify and redistribute the code and use it outside
+production: development, testing, research, audits, evaluation and demos. Production use, such as
+running real elections, needs a commercial license from Synergize S.L. (hello@synergize.dev) until
+the Change Date. Each version converts to AGPL-3.0-or-later on its Change Date, at most four years
+after publication (2030-12-09 for this version). `vendor/p3-goldilocks` keeps its own license,
+MIT OR Apache-2.0.
