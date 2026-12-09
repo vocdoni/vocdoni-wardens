@@ -20,7 +20,7 @@ use wardens_protocol::package::{
     Package, PackageLayout, build_package, check_share, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
-use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage, select_counted};
+use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage, counted_set};
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 
 const HEAD: Digest = [7; 32];
@@ -257,7 +257,7 @@ impl World {
             HEAD,
             readys.iter().flat_map(|r| r.digests().copied()),
         );
-        let counted = select_counted(&self.log, &set.as_set());
+        let counted = counted_set(&self.params, &self.log, &set.as_set()).unwrap();
         FreezeRequest {
             manifest: manifest(self),
             set,
@@ -346,7 +346,7 @@ fn x_must_be_the_union_of_the_lists() {
     // Drop C from X: voter 2 would count without anyone being able to open its share at 2.
     let keep = w.digest(1);
     req.set = ExclusionSet::from_digests(w.params.election_id, HEAD, [keep]);
-    let counted = select_counted(&w.log, &req.set.as_set());
+    let counted = counted_set(&w.params, &w.log, &req.set.as_set()).unwrap();
     req.counted_set_digest = counted_set_digest(&w.params.election_id, &counted);
     assert_eq!(w.check(&req, &proofs), Err(TallyError::ExclusionMismatch));
 }

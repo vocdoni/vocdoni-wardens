@@ -33,7 +33,7 @@ use wardens_protocol::params::{
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, Consistency, ElectionResult, ExclusionSet, FinalManifest, LoggedPackage,
-    PartialResult, final_digests, select_counted, tally_partials,
+    PartialResult, counted_set, final_digests, tally_partials,
 };
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
@@ -229,8 +229,14 @@ fn build(variant: Variant) -> Fixture {
             parsed.push(pkg);
         }
     }
-    // Each warden's Ready: the final packages it cannot open, each with a test complaint.
-    let finals = final_digests(&logged);
+    // Each warden's Ready: the final packages it cannot open, each with a test complaint. The
+    // outsider variant logs one voter id over the cap; the fixture counts it all the same.
+    let mut uncapped = params.clone();
+    uncapped.eligibility = Eligibility::Census {
+        root: [0; 32],
+        size: 100,
+    };
+    let finals = final_digests(&uncapped, &logged).unwrap();
     let mut complaints = BTreeMap::new();
     let readys: Vec<Ready> = (1..=NU)
         .map(|i| {
@@ -271,7 +277,7 @@ fn build(variant: Variant) -> Fixture {
         readys.iter().flat_map(|r| r.digests().copied()),
     );
     assert_eq!(set.excluded.len(), if empty { 4 } else { 1 });
-    let counted = select_counted(&logged, &set.as_set());
+    let counted = counted_set(&uncapped, &logged, &set.as_set()).unwrap();
     let csd = counted_set_digest(&params.election_id, &counted);
     let freeze = Freeze {
         election_id: params.election_id,

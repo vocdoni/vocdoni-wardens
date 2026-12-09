@@ -14,7 +14,7 @@ use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::parse_package;
-use wardens_protocol::tally::{ExclusionSet, LoggedPackage, select_counted};
+use wardens_protocol::tally::{ExclusionSet, LoggedPackage, counted_set};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
 /// A verified election (node = index 1 of `nu`, theta 2) with one committed batch: voters
@@ -104,7 +104,7 @@ fn request(h: &Harness, readys: Vec<Ready>) -> FreezeRequest {
         readys.iter().flat_map(|r| r.digests().copied()),
     );
     let log: Vec<LoggedPackage> = h.logged().into_iter().map(|(p, _)| p).collect();
-    let counted = select_counted(&log, &set.as_set());
+    let counted = counted_set(&h.e.params, &log, &set.as_set()).unwrap();
     FreezeRequest {
         manifest: h.manifest(),
         set,
@@ -239,8 +239,10 @@ async fn a_freeze_request_that_fails_its_check_binds_nothing() {
     let mut not_union = honest.clone();
     not_union.set = ExclusionSet::from_digests(h.e.eid(), h.head, []);
     let log: Vec<LoggedPackage> = h.logged().into_iter().map(|(p, _)| p).collect();
-    not_union.counted_set_digest =
-        counted_set_digest(&h.e.eid(), &select_counted(&log, &Default::default()));
+    not_union.counted_set_digest = counted_set_digest(
+        &h.e.eid(),
+        &counted_set(&h.e.params, &log, &Default::default()).unwrap(),
+    );
     let (code, detail) = refused(push(&h, freeze_msg(&not_union)).await);
     assert_eq!(code, ErrorCode::BadRequest);
     assert!(detail.contains("exclusion set"), "{detail}");

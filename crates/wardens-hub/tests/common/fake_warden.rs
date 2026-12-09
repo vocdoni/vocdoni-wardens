@@ -23,8 +23,7 @@ use wardens_protocol::package::{check_share, parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::session::answer_challenge;
 use wardens_protocol::tally::{
-    Abstain, ExclusionReport, ExclusionSet, LoggedPackage, PartialResult, partial_body,
-    select_counted,
+    Abstain, ExclusionReport, ExclusionSet, LoggedPackage, PartialResult, counted_set, partial_body,
 };
 use wardens_protocol::wire::{Frame, HubToWarden, WardenToHub, decode, encode};
 use wardens_protocol::{Digest, ElectionId, WardenId};
@@ -631,7 +630,7 @@ fn aggregate(
         }
     }
     let dk = KemDecapsKey::from_seed(&e.seed);
-    let mut counted = select_counted(&log, excluded);
+    let mut counted = counted_set(&e.params, &log, excluded).ok()?;
     if drop_first && !counted.is_empty() {
         counted.remove(0);
     }

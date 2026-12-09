@@ -3,9 +3,45 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::*;
-use wardens_crypto::{Fp, eval_poly};
+use wardens_crypto::{Fp, UserSigningKey, eval_poly};
 use wardens_protocol::error::TallyError;
+use wardens_protocol::params::{ElectionParams, Eligibility};
 use wardens_protocol::tally::*;
+
+/// Params of a census of `cap` voters (the root is not checked here).
+fn params(cap: u32) -> ElectionParams {
+    let mut p = base_params(&UserSigningKey::from_seed(&[1; 32]), 3, 2, 2, 1, &[[1; 32]]);
+    p.eligibility = Eligibility::Census {
+        root: [0; 32],
+        size: cap,
+    };
+    p
+}
+
+/// The counted set at a cap no test log reaches.
+fn select_counted(log: &[LoggedPackage], x: &BTreeSet<[u8; 32]>) -> Vec<LoggedPackage> {
+    counted_set(&params(100), log, x).unwrap()
+}
+
+/// The voter cap bounds the distinct voter ids of the whole log, superseded and excluded ones
+/// included: at the cap the counted set is returned, one id more fails, and excluding or
+/// superseding packages frees nothing.
+#[test]
+fn counted_set_fails_over_the_voter_cap() {
+    let log = vec![lp(0, 0, 1, 10), lp(0, 1, 2, 20), lp(1, 0, 1, 11)];
+    let none = BTreeSet::new();
+    assert_eq!(counted_set(&params(2), &log, &none).unwrap().len(), 2);
+    let over = [log.clone(), vec![lp(1, 1, 3, 30)]].concat();
+    let want = Err(TallyError::VoterCap { voters: 3, cap: 2 });
+    assert_eq!(counted_set(&params(2), &over, &none), want);
+    let x: BTreeSet<_> = [[30u8; 32]].into_iter().collect();
+    assert_eq!(counted_set(&params(2), &over, &x), want);
+    assert_eq!(
+        final_digests(&params(2), &over),
+        want.map(|_| BTreeSet::new())
+    );
+    assert_eq!(counted_set(&params(3), &over, &x).unwrap().len(), 2);
+}
 
 fn lp(batch_no: u32, position: u32, voter: u8, digest: u8) -> LoggedPackage {
     LoggedPackage {

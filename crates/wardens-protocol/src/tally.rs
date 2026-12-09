@@ -482,8 +482,15 @@ pub struct LoggedPackage {
 
 /// D7.4 (mirrors v3 §9.2): each voter's final package is its last in log order
 /// (`batch_no`, then position); a final package in `X` counts nothing and no earlier package is
-/// restored. Returns `C = {final packages} \ X` in log order.
-pub fn select_counted(log: &[LoggedPackage], excluded: &BTreeSet<Digest>) -> Vec<LoggedPackage> {
+/// restored. Returns `C = {final packages} \ X` in log order. Fails when the log holds more than
+/// the voter cap `N` distinct voter ids, excluded and superseded ones included, so `|C| <= N`
+/// holds for every bound that uses `N` (README "Voter cap"). The hub, the wardens, the freeze
+/// check and the SDK all count with it.
+pub fn counted_set(
+    params: &ElectionParams,
+    log: &[LoggedPackage],
+    excluded: &BTreeSet<Digest>,
+) -> Result<Vec<LoggedPackage>, TallyError> {
     let mut finals: BTreeMap<VoterId, LoggedPackage> = BTreeMap::new();
     for p in log {
         match finals.get(&p.voter_id) {
@@ -493,20 +500,31 @@ pub fn select_counted(log: &[LoggedPackage], excluded: &BTreeSet<Digest>) -> Vec
             }
         }
     }
+    let cap = params.voter_cap();
+    if finals.len() > usize::try_from(cap).unwrap_or(usize::MAX) {
+        return Err(TallyError::VoterCap {
+            voters: finals.len(),
+            cap,
+        });
+    }
     let mut counted: Vec<LoggedPackage> = finals
         .into_values()
         .filter(|p| !excluded.contains(&p.digest))
         .collect();
     counted.sort_by_key(|p| (p.batch_no, p.position));
-    counted
+    Ok(counted)
 }
 
-/// Digests of every voter's final package (the packages a Ready may list).
-pub fn final_digests(log: &[LoggedPackage]) -> BTreeSet<Digest> {
-    select_counted(log, &BTreeSet::new())
+/// Digests of every voter's final package (the packages a Ready may list); fails as
+/// [`counted_set`] over the voter cap.
+pub fn final_digests(
+    params: &ElectionParams,
+    log: &[LoggedPackage],
+) -> Result<BTreeSet<Digest>, TallyError> {
+    Ok(counted_set(params, log, &BTreeSet::new())?
         .into_iter()
         .map(|p| p.digest)
-        .collect()
+        .collect())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -38,7 +38,7 @@ use wardens_protocol::params::{ElectionParams, voter_id};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags::sig;
 use wardens_protocol::tally::{
-    CommitmentSums, Consistency, PartialResult, partial_body, select_counted, tally_partials,
+    CommitmentSums, Consistency, PartialResult, counted_set, partial_body, tally_partials,
 };
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, PackageStatus, SubmitBatch, WardenToHub};
@@ -366,7 +366,7 @@ async fn verified_every_theta_subset_gives_the_result() {
     let p = &e.policy.wardens;
     let logged = c.logged(&e).await;
     let log: Vec<_> = logged.iter().map(|(lp, _)| *lp).collect();
-    let counted = select_counted(&log, &BTreeSet::new());
+    let counted = counted_set(p, &log, &BTreeSet::new()).unwrap();
     assert_eq!(counted.len(), 8);
     let digest = counted_set_digest(&e.id(), &counted);
     let packages: Vec<_> = (counted.iter())

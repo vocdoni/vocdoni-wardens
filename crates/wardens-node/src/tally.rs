@@ -24,7 +24,7 @@ use wardens_protocol::package::{check_share, parse_package};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
-    final_digests, select_counted,
+    counted_set, final_digests,
 };
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{ErrorCode, FreezeSummary, WardenToHub, decode, encode, hex32};
@@ -156,7 +156,9 @@ fn tally_and_publish(
         .collect();
     let packages: Vec<LoggedPackage> = log.into_iter().map(|(p, _)| p).collect();
     let x: BTreeSet<Digest> = excluded.into_iter().collect();
-    let counted = select_counted(&packages, &x);
+    // Over the voter cap this warden signs no partial and no abstain (README "Voter cap").
+    let counted = counted_set(&row.params, &packages, &x)
+        .map_err(|e| NodeError::Verify(format!("counted set: {e}")))?;
     let counted_set = counted_set_digest(&eid, &counted);
     if acked_counted_set.is_some_and(|acked| acked != counted_set) {
         return Err(NodeError::Verify(
@@ -225,7 +227,9 @@ fn ready_or_progress(
     let (eid, index) = (row.election_id, row.my_index);
     let log = core.with_db(|c| store::logged_packages(c, &eid))?;
     let packages: Vec<LoggedPackage> = log.iter().map(|(p, _)| *p).collect();
-    let finals = final_digests(&packages);
+    // Over the voter cap this warden signs no Ready.
+    let finals = final_digests(&row.params, &packages)
+        .map_err(|e| NodeError::Verify(format!("counted set: {e}")))?;
     #[allow(unused_mut)]
     let mut unopenable: BTreeMap<Digest, LoggedPackage> = log
         .iter()
@@ -665,7 +669,8 @@ impl<A: HubApi> Node<A> {
                 .iter()
                 .map(|(p, s)| ((p.batch_no, p.position), *s))
                 .collect();
-            let opens = select_counted(&packages, &r.set.as_set())
+            let opens = counted_set(&params, &packages, &r.set.as_set())
+                .map_err(|e| NodeError::Verify(format!("counted set: {e}")))?
                 .iter()
                 .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
             Ok((freeze, opens, core.matrix(&params)?))

@@ -201,4 +201,6 @@ pub enum TallyError {
     },
     #[error("aggregate of index {index}: {reason}")]
     BadAggregate { index: u8, reason: String },
+    #[error("the log holds {voters} distinct voter ids, over the voter cap {cap}")]
+    VoterCap { voters: usize, cap: u32 },
 }

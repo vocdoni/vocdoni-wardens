@@ -27,7 +27,7 @@ use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::tally::{
     Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
-    PartialResult, partial_body, select_counted, tally_partials,
+    PartialResult, counted_set, partial_body, tally_partials,
 };
 use wardens_protocol::wire::{ExclusionsResponse, ResultResponse};
 use wardens_sdk::ElectionData;
@@ -377,7 +377,7 @@ pub fn build_election(last: Last) -> Election {
             });
         }
     }
-    let counted = select_counted(&logged, &set.as_set());
+    let counted = counted_set(&params, &logged, &set.as_set()).unwrap();
     let csd = counted_set_digest(&params.election_id, &counted);
     // Final packages: voter 0 [1, 2], voter 1 re-votes votes[3] = [7, 8], voter 2 is excluded,
     // voter 3 [9, 10] (field 0 is 1009 with `OverMax`).

@@ -19,7 +19,7 @@ use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWarde
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     CommitmentSums, Consistency, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
-    TallyOutcome, select_counted, tally_partials,
+    TallyOutcome, counted_set, tally_partials,
 };
 use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
@@ -282,7 +282,8 @@ fn verify_inner(
     }
 
     let matrix = election_matrix(params)?;
-    let counted = select_counted(&logged.log, &set.as_set());
+    // Over the voter cap the election is invalid: no bound on the result holds.
+    let counted = counted_set(params, &logged.log, &set.as_set())?;
     let res = &data.result;
     let view = match tally {
         Some(check) if params.verified() => Some(check_tally_evidence(

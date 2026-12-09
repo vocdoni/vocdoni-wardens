@@ -16,7 +16,7 @@ use wardens_protocol::params::{Census, CensusEntry, ElectionParams};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
-    PartialResult, select_counted,
+    PartialResult, counted_set,
 };
 use wardens_protocol::wire::{AdmissionError, BATCH_FRAMING_BYTES, decode, encode, envelope_bytes};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
@@ -305,6 +305,8 @@ pub enum HubStoreError {
     Corrupt(&'static str),
     #[error("unsupported hub database schema: {0}")]
     Schema(String),
+    #[error("tally: {0}")]
+    Tally(#[from] wardens_protocol::error::TallyError),
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
@@ -1906,7 +1908,7 @@ pub fn stored_result(
 
 // ------------------------------------------------------------------ verified tally
 
-/// Every committed package in log order (`select_counted` input).
+/// Every committed package in log order (`counted_set` input).
 pub fn logged_packages(
     conn: &Connection,
     eid: &ElectionId,
@@ -1936,10 +1938,18 @@ pub fn logged_packages(
     Ok(out)
 }
 
-/// The counted set of the frozen exclusion set, from the hub's own log.
-pub fn counted(conn: &Connection, eid: &ElectionId) -> Result<Vec<LoggedPackage>, HubStoreError> {
+/// The counted set of the frozen exclusion set, from the hub's own log; fails over the voter cap.
+pub fn counted(
+    conn: &Connection,
+    params: &ElectionParams,
+) -> Result<Vec<LoggedPackage>, HubStoreError> {
+    let eid = &params.election_id;
     let set = stored_exclusion_set(conn, eid)?.ok_or(HubStoreError::NotFound)?;
-    Ok(select_counted(&logged_packages(conn, eid)?, &set.as_set()))
+    Ok(counted_set(
+        params,
+        &logged_packages(conn, eid)?,
+        &set.as_set(),
+    )?)
 }
 
 /// Hands the bytes of each logged package of `counted` to `f`, in order, one row at a time.
@@ -1964,7 +1974,11 @@ pub fn counted_package_bytes(
 
 /// Stores the counted-set digest of the frozen exclusion set once and returns it. Idempotent:
 /// the log and `X` are immutable by then, so a recomputation after a crash gives the same value.
-pub fn ensure_freeze(conn: &mut Connection, eid: &ElectionId) -> Result<Digest, HubStoreError> {
+pub fn ensure_freeze(
+    conn: &mut Connection,
+    params: &ElectionParams,
+) -> Result<Digest, HubStoreError> {
+    let eid = &params.election_id;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let stored: Option<Vec<u8>> = tx
         .query_row(
@@ -1976,7 +1990,7 @@ pub fn ensure_freeze(conn: &mut Connection, eid: &ElectionId) -> Result<Digest, 
     if let Some(d) = stored {
         return d32(d);
     }
-    let digest = counted_set_digest(eid, &counted(&tx, eid)?);
+    let digest = counted_set_digest(eid, &counted(&tx, params)?);
     tx.execute(
         "INSERT INTO freezes (election_id, counted_set_digest) VALUES (?1, ?2)",
         params![eid.as_slice(), digest.as_slice()],

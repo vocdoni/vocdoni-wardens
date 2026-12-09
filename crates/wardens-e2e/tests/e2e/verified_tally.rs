@@ -528,7 +528,7 @@ async fn attacked_request(
         req.readys.iter().flat_map(|r| r.digests().copied()),
     );
     let log: Vec<LoggedPackage> = logged(c, e).await.into_iter().map(|(p, _)| p).collect();
-    let counted = wardens_protocol::tally::select_counted(&log, &req.set.as_set());
+    let counted = wardens_protocol::tally::counted_set(&e.params, &log, &req.set.as_set()).unwrap();
     req.counted_set_digest = counted_set_digest(&e.id, &counted);
     req
 }
