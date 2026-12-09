@@ -4,7 +4,7 @@ use proptest::prelude::*;
 use wardens_crypto::lattice::{R_BYTES, R_LEN};
 use wardens_protocol::complaint::{decode_complaint, encode_complaint};
 use wardens_protocol::error::DecodeError;
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::params::{ElectionParams, Eligibility};
 use wardens_protocol::tally::PartialResult;
 use wardens_protocol::wire::*;
 
@@ -22,8 +22,10 @@ fn minimal_params(nu: u8, nf: u8) -> ElectionParams {
         end: 1,
         flags: 1,
         organizer_pk: vec![],
-        census_root: [0; 32],
-        census_size: 1,
+        eligibility: Eligibility::Census {
+            root: [0; 32],
+            size: 1,
+        },
         ballot_rules: [0x52; 32],
         committee: vec![[0; 32]; usize::from(nu)],
     }

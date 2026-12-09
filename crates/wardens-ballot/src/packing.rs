@@ -2,7 +2,7 @@
 //!
 //! Field j goes to lane `j / k`, slot `j % k`, as `t_j · 2^(B·slot)` with
 //! `t_j = weighted ? weight · v_j : v_j`. `B` is the bit length of the largest slot tally, so
-//! summing up to `census_size` ballots never carries between slots and `k·B ≤ 63` keeps a lane
+//! summing up to `N` ballots (the voter cap) never carries between slots and `k·B ≤ 63` keeps a lane
 //! tally below `p`.
 use wardens_protocol::params::MAX_CENSUS;
 
@@ -68,20 +68,20 @@ enum SplitError {
 }
 
 impl Packing {
-    /// `B = bitlen(census_size · S_max)`, `k = floor(63 / B)`, `L = ceil(n / k)`; validates the
+    /// `B = bitlen(N · S_max)`, `k = floor(63 / B)`, `L = ceil(n / k)`, `N` the voter cap; validates the
     /// mode first. Products are u128, so an oversized `T_max` gives `B > 63`, `k = 0` and an error.
     pub fn derive(
         mode: &BallotMode,
         max_weight: u64,
-        census_size: u32,
+        voter_cap: u32,
     ) -> Result<Packing, PolicyError> {
         mode.validate(max_weight)?;
-        if census_size == 0 || census_size > MAX_CENSUS {
-            return Err(PolicyError::CensusSize);
+        if voter_cap == 0 || voter_cap > MAX_CENSUS {
+            return Err(PolicyError::VoterCap);
         }
         let weight = if mode.weighted { max_weight } else { 1 };
         let s_max = u128::from(mode.max_value) * u128::from(weight);
-        let t_max = u128::from(census_size) * s_max;
+        let t_max = u128::from(voter_cap) * s_max;
         let bits = u128::BITS - t_max.leading_zeros();
         let slots = LANE_BITS.checked_div(bits).unwrap_or(0);
         if slots == 0 {
@@ -240,9 +240,9 @@ impl Packing {
 pub fn wardens_shape(
     mode: &BallotMode,
     max_weight: u64,
-    census_size: u32,
+    voter_cap: u32,
 ) -> Result<(u8, u64), PolicyError> {
-    let packing = Packing::derive(mode, max_weight, census_size)?;
+    let packing = Packing::derive(mode, max_weight, voter_cap)?;
     Ok((
         packing.lanes,
         packing.lane_max(Packing::slot_max(mode, max_weight)),
@@ -314,12 +314,12 @@ mod tests {
         );
         assert_eq!(
             Packing::derive(&m, 1, 0),
-            Err(PolicyError::CensusSize),
+            Err(PolicyError::VoterCap),
             "census 0 would give B = 0"
         );
         assert_eq!(
             Packing::derive(&m, 1, MAX_CENSUS + 1),
-            Err(PolicyError::CensusSize)
+            Err(PolicyError::VoterCap)
         );
     }
 

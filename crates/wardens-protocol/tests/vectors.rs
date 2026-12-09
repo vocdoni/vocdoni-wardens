@@ -11,6 +11,7 @@ use wardens_protocol::batch::*;
 use wardens_protocol::ceremony::*;
 use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::*;
+use wardens_protocol::params::Eligibility;
 use wardens_protocol::params::*;
 use wardens_protocol::session::*;
 use wardens_protocol::tally::*;
@@ -62,8 +63,10 @@ fn generate() -> String {
         end: 2_000,
         flags: 0,
         organizer_pk,
-        census_root: census_root(&census).unwrap(),
-        census_size: 2,
+        eligibility: Eligibility::Census {
+            root: census_root(&census).unwrap(),
+            size: 2,
+        },
         ballot_rules: [0x52; 32],
         committee: wardens.iter().map(|w| warden_id(&w.public_key())).collect(),
     };
@@ -136,7 +139,7 @@ fn generate() -> String {
     o.put("params_digest", &vks.params_digest);
     o.put("warden_id.1", &params.committee[0]);
     o.put("voter_id.0", &vid);
-    o.put("census_root", &params.census_root);
+    o.put("census_root", &census_root(&census).unwrap());
     o.put("g.1", &keys[0].g);
     let mut c1 = Vec::new();
     parsed.commitments[0].write(&mut c1);

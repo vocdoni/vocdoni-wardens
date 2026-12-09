@@ -625,15 +625,16 @@ fn check_exclusions(
 
 /// No ballot proof bounds a voter's values, so a modified client can push a field tally past
 /// what honest ballots allow. Each counted ballot adds at most `max_value` per field, and the
-/// counted set holds at most one package per census member and at most every logged package,
-/// so `tally[f] <= max_value * min(census_size, Σ K)`. The exact `|C|` would need every batch.
+/// counted set holds at most one package per voter id, at most the voter cap `N` of them, and at
+/// most every logged package, so `tally[f] <= max_value * min(N, Σ K)`. The exact `|C|` would
+/// need every batch.
 fn check_tally_bound(
     params: &ElectionParams,
     log: &[LogEntryInfo],
     tally: &[u64],
 ) -> Result<(), VerifyError> {
     let logged: u64 = log.iter().map(|e| u64::from(e.k)).sum();
-    let counted = logged.min(u64::from(params.census_size));
+    let counted = logged.min(u64::from(params.voter_cap()));
     let bound = u128::from(params.max_value) * u128::from(counted);
     for (field, &value) in tally.iter().enumerate() {
         if u128::from(value) > bound {

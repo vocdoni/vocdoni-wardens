@@ -222,7 +222,7 @@ mod tests {
             ..p.mode
         };
         let mut w = p.wardens.clone();
-        w.ballot_rules = ballot_rules(&mode, p.max_weight, w.census_size).expect("rules");
+        w.ballot_rules = ballot_rules(&mode, p.max_weight, w.voter_cap()).expect("rules");
         StarkElectionParams::new(w, mode, p.max_weight).expect("policy")
     }
 

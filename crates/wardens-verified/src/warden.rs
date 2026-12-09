@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand};
 use wardens_circuit::validator::StarkValidator;
 use wardens_complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
 use wardens_node::{WardenConfig, WardenHandle};
-use wardens_protocol::params::{TrustedWardens, parse_warden_list};
+use wardens_protocol::params::{Eligibility, TrustedWardens, parse_warden_list};
 
 use crate::policy::{PolicyDir, read_policy};
 
@@ -147,9 +147,18 @@ pub async fn start(args: &RunArgs) -> anyhow::Result<VerifiedWarden> {
 pub fn describe_policy(file: &Path) -> anyhow::Result<String> {
     let p = read_policy(file).with_context(|| format!("policy {}", file.display()))?;
     let w = &p.wardens;
+    let eligibility = match &w.eligibility {
+        Eligibility::Census { .. } => "census".to_string(),
+        Eligibility::Csp { csp_pk, .. } => {
+            format!(
+                "csp, key blake3 {}",
+                blake3::hash(csp_pk.as_bytes()).to_hex()
+            )
+        }
+    };
     Ok(format!(
         "election       {}\nballot rules   {}\npolicy digest  {}\norganizer key  blake3 {}\n\
-         verified       {}\nnu / theta / q {} / {} / {}\ncensus size    {}\n\
+         verified       {}\nnu / theta / q {} / {} / {}\neligibility    {}\nvoter cap      {}\n\
          start / end    {} / {}\nlanes          {}\nmode           {:?}\nmax weight     {}\n",
         hex::encode(w.election_id),
         hex::encode(w.ballot_rules),
@@ -159,7 +168,8 @@ pub fn describe_policy(file: &Path) -> anyhow::Result<String> {
         w.nu,
         w.theta,
         w.quorum_q,
-        w.census_size,
+        eligibility,
+        w.voter_cap(),
         w.start,
         w.end,
         w.num_fields,

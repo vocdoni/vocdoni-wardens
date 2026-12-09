@@ -6,7 +6,7 @@ use wardens_ballot::mode::BallotMode;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::testing::fixture;
 use wardens_circuit::validator::StarkValidator;
-use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::params::{ElectionParams, Eligibility, FLAG_VERIFIED};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
 fn mode(num_fields: u8, weighted: bool, cost_from_weight: bool) -> BallotMode {
@@ -369,7 +369,11 @@ mod ballot_proof {
         let (e, b) = base();
         e.check(&b.pkg, WEIGHT, Some(&b.proof)).unwrap();
         let edits: [(&str, Edit); 5] = [
-            ("census_size", |p| p.census_size += 1),
+            ("voter cap", |p| {
+                if let Eligibility::Census { size, .. } = &mut p.eligibility {
+                    *size += 1;
+                }
+            }),
             ("num_fields", |p| p.num_fields += 1),
             ("max_value", |p| p.max_value -= 1),
             ("theta", |p| p.theta -= 1),

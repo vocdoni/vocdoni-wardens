@@ -13,8 +13,8 @@ use wardens_protocol::package::{
     Package, PackageWitness, build_package_with_witness, parse_package,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens,
+    census_root, compute_election_id, voter_id, warden_id,
 };
 
 use crate::mode::BallotMode;
@@ -132,8 +132,10 @@ fn build(
         end: 2_000,
         flags: if theta == 1 { FLAG_ALLOW_THETA_ONE } else { 0 },
         organizer_pk,
-        census_root: census_root(&census).expect("census"),
-        census_size,
+        eligibility: Eligibility::Census {
+            root: census_root(&census).expect("census"),
+            size: census_size,
+        },
         ballot_rules: ballot_rules(&mode, max_weight, census_size).expect("fixture policy"),
         committee: wardens.iter().map(|w| warden_id(&w.public_key())).collect(),
     };
@@ -240,7 +242,7 @@ mod tests {
         assert!(Arc::ptr_eq(&f, &fx()));
         assert_eq!(f.policy.packing().lanes, 2);
         assert_eq!(f.policy.validate(), Ok(()));
-        // wardens_shape keeps the wardens tally bound max_value · census_size < p.
+        // wardens_shape keeps the wardens tally bound max_value · N < p.
         assert_eq!(f.policy.wardens.validate(&f.trusted, None), Ok(()));
         assert_eq!(
             *f.matrix,

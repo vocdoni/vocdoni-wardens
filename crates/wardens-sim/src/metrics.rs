@@ -10,7 +10,7 @@ use wardens_crypto::lattice::{
 use wardens_crypto::{Fp, KemDecapsKey, KemSeed, os_rng};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::{build_package, check_share, parse_package};
-use wardens_protocol::params::{ElectionParams, PARAMS_VERSION};
+use wardens_protocol::params::{ElectionParams, Eligibility, PARAMS_VERSION};
 
 /// Nearest-rank percentile (`p` in 0..=100) of `samples`; 0.0 for an empty slice.
 pub fn percentile(samples: &[f64], p: f64) -> f64 {
@@ -137,8 +137,10 @@ fn bench_params(nu: u8, theta: u8, nf: u8, max_value: u64) -> ElectionParams {
         end: 1,
         flags: 0,
         organizer_pk: Vec::new(),
-        census_root: [0; 32],
-        census_size: 1,
+        eligibility: Eligibility::Census {
+            root: [0; 32],
+            size: 1,
+        },
         ballot_rules: [0x52; 32],
         committee: (0..nu).map(|i| [i; 32]).collect(),
     }

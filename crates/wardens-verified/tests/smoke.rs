@@ -26,8 +26,9 @@ use wardens_protocol::package::{
     BallotEnvelope, PackageLayout, build_package_with_witness, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, parse_warden_list, sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
+    census_root, compute_election_id, parse_warden_list, sign_close, sign_create, voter_id,
+    warden_id,
 };
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::validator::NoProofValidator;
@@ -210,8 +211,10 @@ fn election(rng: &mut StdRng, committee: &[WardenId], weights: &[u64], flags: u8
         end: start + 600,
         flags,
         organizer_pk,
-        census_root: census_root(&census).expect("census root"),
-        census_size,
+        eligibility: Eligibility::Census {
+            root: census_root(&census).expect("census root"),
+            size: census_size,
+        },
         ballot_rules: ballot_rules(&mode(), 3, census_size).expect("rules"),
         committee: committee.to_vec(),
     };

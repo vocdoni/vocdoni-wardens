@@ -27,8 +27,8 @@ use wardens_protocol::package::{
     BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
+    census_root, compute_election_id, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
@@ -130,8 +130,10 @@ fn build(variant: Variant) -> Fixture {
         end: 2_000,
         flags: FLAG_VERIFIED,
         organizer_pk,
-        census_root: census_root(&census).unwrap(),
-        census_size: census.len() as u32,
+        eligibility: Eligibility::Census {
+            root: census_root(&census).unwrap(),
+            size: census.len() as u32,
+        },
         ballot_rules: [0x52; 32],
         committee: (0..usize::from(NU))
             .map(|i| warden_id(&warden_sk(i).public_key()))

@@ -35,9 +35,11 @@ pub enum ParamsError {
     NumFields,
     #[error("max_value must be >= 1")]
     MaxValue,
-    #[error("census_size must be in 1..=1_000_000")]
+    #[error("census must hold 1..=1_000_000 entries")]
     CensusSize,
-    #[error("max_value * census_size must be < p")]
+    #[error("voter cap (census size or max_voters) must be in 1..=1_000_000")]
+    VoterCap,
+    #[error("max_value * voter cap must be < p")]
     TallyOverflow,
     #[error("unknown flag bits")]
     Flags,
@@ -63,8 +65,10 @@ pub enum ParamsError {
     CensusOrder,
     #[error("census weight is 0, over MAX_CENSUS_WEIGHT, or not 1 in an unverified election")]
     CensusWeight,
-    #[error("census does not match census_root / census_size")]
+    #[error("census does not match the params' census root and size, or a CSP election has one")]
     CensusMismatch,
+    #[error("CSP public key refused")]
+    CspKey,
     #[error("organizer signature: {0}")]
     Signature(CryptoError),
 }

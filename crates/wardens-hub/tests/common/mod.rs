@@ -18,8 +18,8 @@ use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::package::{BallotEnvelope, build_package, build_package_from_shares};
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, PARAMS_VERSION, TrustedWardens, census_root, compute_election_id,
-    sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
@@ -332,8 +332,10 @@ impl Org {
             end: spec.end,
             flags: 0,
             organizer_pk,
-            census_root: census_root(&unit_census(&census)).unwrap(),
-            census_size: census.len() as u32,
+            eligibility: Eligibility::Census {
+                root: census_root(&unit_census(&census)).unwrap(),
+                size: census.len() as u32,
+            },
             ballot_rules: [0x52; 32],
             committee: spec.committee.iter().map(|&i| wid(i)).collect(),
         };

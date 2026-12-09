@@ -8,7 +8,7 @@ use wardens_protocol::ElectionId;
 use wardens_protocol::WardenId;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
+    CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
     TrustedWardens, census_root, compute_election_id, sign_close, sign_create, sign_extend,
 };
 use wardens_protocol::state::ElectionState;
@@ -98,9 +98,11 @@ impl Organizer {
                 0
             } | if spec.verified { FLAG_VERIFIED } else { 0 },
             organizer_pk,
-            census_root: census_root(&census)?,
-            census_size: u32::try_from(census.len())
-                .map_err(|_| SdkError::InvalidInput("census too large"))?,
+            eligibility: Eligibility::Census {
+                root: census_root(&census)?,
+                size: u32::try_from(census.len())
+                    .map_err(|_| SdkError::InvalidInput("census too large"))?,
+            },
             ballot_rules: spec.ballot_rules,
             committee,
         };

@@ -480,6 +480,7 @@ fn the_census_is_stored_with_the_election() {
 }
 
 fn params_fixture() -> wardens_protocol::params::ElectionParams {
+    use wardens_protocol::params::Eligibility;
     wardens_protocol::params::ElectionParams {
         version: wardens_protocol::params::PARAMS_VERSION,
         election_id: [7; 32],
@@ -493,8 +494,10 @@ fn params_fixture() -> wardens_protocol::params::ElectionParams {
         end: 1,
         flags: 0,
         organizer_pk: vec![],
-        census_root: [0; 32],
-        census_size: 2,
+        eligibility: Eligibility::Census {
+            root: [0; 32],
+            size: 2,
+        },
         ballot_rules: [0x52; 32],
         committee: vec![[0; 32]],
     }

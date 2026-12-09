@@ -47,8 +47,8 @@ pub enum PolicyError {
     WeightedCostFromWeight,
     #[error("max_weight must be 1..=MAX_CENSUS_WEIGHT")]
     MaxWeight,
-    #[error("census_size must be 1..=MAX_CENSUS")]
-    CensusSize,
+    #[error("voter cap must be 1..=MAX_CENSUS")]
+    VoterCap,
     #[error("the tally bound needs more than 63 bits per slot")]
     Packing,
     #[error("the packing needs more than 24 lanes")]
@@ -65,7 +65,7 @@ pub enum PolicyError {
     WardensMaxValue,
     #[error("stored packing differs from the derived one")]
     PackingMismatch,
-    #[error("census does not match the params' census_root and census_size")]
+    #[error("census does not match the params' census root and size")]
     Census,
     #[error("a census weight is above max_weight")]
     CensusWeight,
@@ -100,7 +100,7 @@ impl StarkElectionParams {
         mode: BallotMode,
         max_weight: u64,
     ) -> Result<Self, PolicyError> {
-        let packing = Packing::derive(&mode, max_weight, wardens.census_size)?;
+        let packing = Packing::derive(&mode, max_weight, wardens.voter_cap())?;
         let p = StarkElectionParams {
             wardens,
             mode,
@@ -119,7 +119,7 @@ impl StarkElectionParams {
     /// the wardens shape and that the params' `ballot_rules` is
     /// [`StarkElectionParams::rules_digest`].
     pub fn validate(&self) -> Result<(), PolicyError> {
-        let packing = Packing::derive(&self.mode, self.max_weight, self.wardens.census_size)?;
+        let packing = Packing::derive(&self.mode, self.max_weight, self.wardens.voter_cap())?;
         if packing != self.packing {
             return Err(PolicyError::PackingMismatch);
         }
@@ -251,13 +251,13 @@ fn rules_digest(mode: &BallotMode, max_weight: u64, packing: Packing) -> [u8; 32
 }
 
 /// The `ballot_rules` the organizer signs in `ElectionParams` for this mode, weight bound and
-/// census size. It leaves the params out, which carry it.
+/// voter cap. It leaves the params out, which carry it.
 pub fn ballot_rules(
     mode: &BallotMode,
     max_weight: u64,
-    census_size: u32,
+    voter_cap: u32,
 ) -> Result<[u8; 32], PolicyError> {
-    let packing = Packing::derive(mode, max_weight, census_size)?;
+    let packing = Packing::derive(mode, max_weight, voter_cap)?;
     Ok(rules_digest(mode, max_weight, packing))
 }
 
@@ -265,7 +265,7 @@ pub fn ballot_rules(
 mod tests {
     use wardens_crypto::UserSigningKey;
     use wardens_protocol::params::{
-        FLAG_VERIFIED, MAX_CENSUS, MAX_CENSUS_WEIGHT, census_root, compute_election_id,
+        Eligibility, FLAG_VERIFIED, MAX_CENSUS, MAX_CENSUS_WEIGHT, census_root, compute_election_id,
     };
 
     use super::*;
@@ -305,8 +305,10 @@ mod tests {
             end: 2_000,
             flags: 0,
             organizer_pk,
-            census_root: [9; 32],
-            census_size: 1000,
+            eligibility: Eligibility::Census {
+                root: [9; 32],
+                size: 1000,
+            },
             ballot_rules: ballot_rules(mode, max_weight, 1000).unwrap(),
             committee: (1..=5).map(|i| [i; 32]).collect(),
         }
@@ -389,16 +391,24 @@ mod tests {
                 PolicyError::MaxWeight,
             ),
             (
-                "census 0",
-                |p| p.wardens.census_size = 0,
-                PolicyError::CensusSize,
+                "voter cap 0",
+                |p| {
+                    p.wardens.eligibility = Eligibility::Census {
+                        root: [0; 32],
+                        size: 0,
+                    }
+                },
+                PolicyError::VoterCap,
             ),
             (
                 "k = 0",
                 |p| {
                     p.mode.max_value = (1 << 20) - 1;
                     p.max_weight = MAX_CENSUS_WEIGHT;
-                    p.wardens.census_size = 1_000_000;
+                    p.wardens.eligibility = Eligibility::Census {
+                        root: [0; 32],
+                        size: 1_000_000,
+                    };
                 },
                 PolicyError::Packing,
             ),
@@ -438,7 +448,7 @@ mod tests {
             edit(&mut p);
             // A changed mode changes the derived packing; restore it so the rule under test fires.
             if want != PolicyError::PackingMismatch
-                && let Ok(pk) = Packing::derive(&p.mode, p.max_weight, p.wardens.census_size)
+                && let Ok(pk) = Packing::derive(&p.mode, p.max_weight, p.wardens.voter_cap())
             {
                 p.packing = pk;
             }
@@ -483,7 +493,10 @@ mod tests {
         for n in [1, 364_481, MAX_CENSUS] {
             let (num_fields, max_value) = wardens_shape(&m, 100, n).unwrap();
             let w = ElectionParams {
-                census_size: n,
+                eligibility: Eligibility::Census {
+                    root: [0; 32],
+                    size: n,
+                },
                 num_fields,
                 max_value,
                 ballot_rules: ballot_rules(&m, 100, n).unwrap(),
@@ -514,8 +527,10 @@ mod tests {
         let (num_fields, max_value) = wardens_shape(&m, 100, n).unwrap();
         let w = ElectionParams {
             flags,
-            census_root: census_root(census).unwrap(),
-            census_size: n,
+            eligibility: Eligibility::Census {
+                root: census_root(census).unwrap(),
+                size: n,
+            },
             num_fields,
             max_value,
             ballot_rules: ballot_rules(&m, 100, n).unwrap(),
@@ -546,7 +561,7 @@ mod tests {
     }
 
     /// Pinned once; a change means every deployed prover and verifier disagree.
-    const GOLDEN_DIGEST: &str = "1ca0047839709f1ae6f0ea86a75f97a13159a3d5fb2d2844239d108c527c3ee8";
+    const GOLDEN_DIGEST: &str = "d720ac3681ab85e5db70dfa851107e801fdc362ae14d265bcfbbcdbbda9e94fb";
 
     #[test]
     fn params_digest_golden_vector() {

@@ -1,17 +1,19 @@
-//! Election parameters, identities, the trusted warden set and the census (D2, D3, D5.1-2).
+//! Election parameters, identities, the trusted warden set, eligibility and the census (D2, D3,
+//! D5.1-2).
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use wardens_crypto::lattice::BOUND;
 use wardens_crypto::{Digest, P, USER_PK_LEN, UserPublicKey, UserSigningKey, WardenPublicKey, h};
 
+use crate::credential::CspPublicKey;
 use crate::encoding::{Reader, Writer};
 use crate::error::{DecodeError, ParamsError};
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId, WardenId};
 
-/// Version 4 implies lattice profile 0x01 (`wardens_crypto::lattice::PROFILE_ID`).
-pub const PARAMS_VERSION: u8 = 4;
+/// Version 5 implies lattice profile 0x01 (`wardens_crypto::lattice::PROFILE_ID`).
+pub const PARAMS_VERSION: u8 = 5;
 pub const MAX_NU: u8 = 16;
 pub const MAX_FIELDS: u8 = 64;
 // Each field (unverified) or lane (verified) is one `t1` coefficient.
@@ -32,6 +34,23 @@ pub const FLAG_ALLOW_THETA_ONE: u8 = 0x01;
 pub const FLAG_VERIFIED: u8 = 0x02;
 const KNOWN_FLAGS: u8 = FLAG_ALLOW_THETA_ONE | FLAG_VERIFIED;
 
+/// Canonical tag of [`Eligibility::Census`].
+pub const ELIGIBILITY_CENSUS: u8 = 0x01;
+/// Canonical tag of [`Eligibility::Csp`].
+pub const ELIGIBILITY_CSP: u8 = 0x02;
+
+/// Who may vote (README "Eligibility"). Both modes bound the distinct voters to the voter cap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Eligibility {
+    /// A closed census fixed at creation: `census_root` over `size` entries.
+    Census { root: Digest, size: u32 },
+    /// Open: a ballot carries a credential of `csp_pk`; at most `max_voters` distinct voters.
+    Csp {
+        csp_pk: CspPublicKey,
+        max_voters: u32,
+    },
+}
+
 /// `ElectionParams` (D2). Signed by the organizer as `canonical(params)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElectionParams {
@@ -47,8 +66,7 @@ pub struct ElectionParams {
     pub end: u64,
     pub flags: u8,
     pub organizer_pk: Vec<u8>,
-    pub census_root: Digest,
-    pub census_size: u32,
+    pub eligibility: Eligibility,
     /// Digest of the ballot rules a validator enforces, opaque here: the organizer signs one set
     /// of rules per election, and a [`crate::validator::BallotValidator`] refuses any other.
     pub ballot_rules: Digest,
@@ -181,8 +199,9 @@ impl TrustedWardens {
 impl ElectionParams {
     /// `canonical(params)` (D3 table).
     pub fn canonical(&self) -> Vec<u8> {
-        let mut w =
-            Writer::with_capacity(192 + self.organizer_pk.len() + 32 * self.committee.len());
+        let mut w = Writer::with_capacity(
+            192 + USER_PK_LEN + self.organizer_pk.len() + 32 * self.committee.len(),
+        );
         w.u8(self.version)
             .raw(&self.election_id)
             .raw(&self.organizer_nonce)
@@ -194,10 +213,18 @@ impl ElectionParams {
             .u64(self.start)
             .u64(self.end)
             .u8(self.flags)
-            .var_bytes(&self.organizer_pk)
-            .raw(&self.census_root)
-            .u32(self.census_size)
-            .raw(&self.ballot_rules);
+            .var_bytes(&self.organizer_pk);
+        match &self.eligibility {
+            Eligibility::Census { root, size } => {
+                w.u8(ELIGIBILITY_CENSUS).raw(root).u32(*size);
+            }
+            Eligibility::Csp { csp_pk, max_voters } => {
+                w.u8(ELIGIBILITY_CSP)
+                    .raw(csp_pk.as_bytes())
+                    .u32(*max_voters);
+            }
+        }
+        w.raw(&self.ballot_rules);
         for id in &self.committee {
             w.raw(id);
         }
@@ -222,8 +249,18 @@ impl ElectionParams {
         let end = r.u64()?;
         let flags = r.u8()?;
         let organizer_pk = r.var_bytes(USER_PK_LEN)?.to_vec();
-        let census_root = r.array()?;
-        let census_size = r.u32()?;
+        let eligibility = match r.u8()? {
+            ELIGIBILITY_CENSUS => Eligibility::Census {
+                root: r.array()?,
+                size: r.u32()?,
+            },
+            ELIGIBILITY_CSP => Eligibility::Csp {
+                csp_pk: CspPublicKey::from_bytes(r.take(USER_PK_LEN)?)
+                    .map_err(|_| DecodeError::InvalidValue("csp_pk"))?,
+                max_voters: r.u32()?,
+            },
+            _ => return Err(DecodeError::InvalidValue("eligibility tag")),
+        };
         let ballot_rules = r.array()?;
         let mut committee = Vec::with_capacity(usize::from(nu));
         for _ in 0..nu {
@@ -243,8 +280,7 @@ impl ElectionParams {
             end,
             flags,
             organizer_pk,
-            census_root,
-            census_size,
+            eligibility,
             ballot_rules,
             committee,
         })
@@ -261,6 +297,23 @@ impl ElectionParams {
 
     pub fn verified(&self) -> bool {
         self.flags & FLAG_VERIFIED != 0
+    }
+
+    /// The voter cap `N`: at most this many distinct voter ids enter the log (census size or
+    /// `max_voters`).
+    pub fn voter_cap(&self) -> u32 {
+        match &self.eligibility {
+            Eligibility::Census { size, .. } => *size,
+            Eligibility::Csp { max_voters, .. } => *max_voters,
+        }
+    }
+
+    /// The election's CSP key in CSP mode, `None` in census mode.
+    pub fn csp_key(&self) -> Option<&CspPublicKey> {
+        match &self.eligibility {
+            Eligibility::Census { .. } => None,
+            Eligibility::Csp { csp_pk, .. } => Some(csp_pk),
+        }
     }
 
     /// `r = floor((nu + theta - 1) / 2) + 1`: the Ready messages a verified freeze carries and the
@@ -307,10 +360,14 @@ impl ElectionParams {
         if self.max_value == 0 {
             return Err(ParamsError::MaxValue);
         }
-        if self.census_size == 0 || self.census_size > MAX_CENSUS {
-            return Err(ParamsError::CensusSize);
+        let cap = self.voter_cap();
+        if cap == 0 || cap > MAX_CENSUS {
+            return Err(ParamsError::VoterCap);
         }
-        let bound = u128::from(self.max_value) * u128::from(self.census_size);
+        if let Some(pk) = self.csp_key() {
+            UserPublicKey::from_bytes(pk.as_bytes()).map_err(|_| ParamsError::CspKey)?;
+        }
+        let bound = u128::from(self.max_value) * u128::from(cap);
         if bound >= u128::from(P) {
             return Err(ParamsError::TallyOverflow);
         }
@@ -374,16 +431,20 @@ impl ElectionParams {
         .map_err(ParamsError::Signature)
     }
 
-    /// Checks a census list against `census_root` / `census_size` (D2, D5.2). An unverified
-    /// election has no proof that could bind a weight, so every weight there must be 1.
+    /// Checks a census list against the census root and size (D2, D5.2); a CSP election has
+    /// no census. An unverified election has no proof that could bind a weight, so every weight
+    /// there must be 1.
     pub fn check_census(&self, entries: &[CensusEntry]) -> Result<(), ParamsError> {
-        if u32::try_from(entries.len()).ok() != Some(self.census_size) {
+        let Eligibility::Census { root, size } = &self.eligibility else {
+            return Err(ParamsError::CensusMismatch);
+        };
+        if u32::try_from(entries.len()).ok() != Some(*size) {
             return Err(ParamsError::CensusMismatch);
         }
         if !self.verified() && entries.iter().any(|e| e.weight != 1) {
             return Err(ParamsError::CensusWeight);
         }
-        if census_root(entries)? != self.census_root {
+        if census_root(entries)? != *root {
             return Err(ParamsError::CensusMismatch);
         }
         Ok(())

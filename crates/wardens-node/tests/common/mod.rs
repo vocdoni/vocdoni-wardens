@@ -22,8 +22,8 @@ use wardens_protocol::package::{
     BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
+    census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
@@ -181,8 +181,10 @@ fn election_weighted(
         end: t + 3600,
         flags,
         organizer_pk,
-        census_root: census_root(&census).unwrap(),
-        census_size: census.len() as u32,
+        eligibility: Eligibility::Census {
+            root: census_root(&census).unwrap(),
+            size: census.len() as u32,
+        },
         ballot_rules: [0x52; 32],
         committee: members
             .iter()

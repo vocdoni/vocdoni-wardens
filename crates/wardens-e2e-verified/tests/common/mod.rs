@@ -28,8 +28,8 @@ use wardens_protocol::package::{
     BallotEnvelope, PackageWitness, build_package_with_witness, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
+    census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::LoggedPackage;
@@ -362,8 +362,10 @@ impl Cluster {
             end: start + 600,
             flags: FLAG_VERIFIED,
             organizer_pk,
-            census_root: census_root(&census).expect("census root"),
-            census_size,
+            eligibility: Eligibility::Census {
+                root: census_root(&census).expect("census root"),
+                size: census_size,
+            },
             ballot_rules: ballot_rules(&mode, max_weight, census_size).expect("ballot rules"),
             committee: self.committee.clone(),
         };

@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::ceremony::VerifiedKeySet;
 use crate::encoding::{Reader, Writer};
 use crate::error::{DecodeError, OpenError, PackageError};
-use crate::params::{ElectionParams, PARAMS_VERSION};
+use crate::params::{ElectionParams, Eligibility, PARAMS_VERSION};
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId};
 
@@ -340,8 +340,10 @@ pub fn kat_check() -> Result<(), &'static str> {
         end: 1,
         flags: 0,
         organizer_pk: Vec::new(),
-        census_root: [0; 32],
-        census_size: 1,
+        eligibility: Eligibility::Census {
+            root: [0; 32],
+            size: 1,
+        },
         ballot_rules: [0; 32],
         committee: vec![[0; 32]; 3],
     };

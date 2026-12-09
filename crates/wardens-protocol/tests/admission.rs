@@ -6,7 +6,9 @@ use common::*;
 use wardens_crypto::UserSigningKey;
 use wardens_protocol::admission::{BatchCheckError, check_batch, check_envelope};
 use wardens_protocol::package::{BallotEnvelope, Package, build_package};
-use wardens_protocol::params::{Census, ElectionParams, FLAG_VERIFIED, census_root, voter_id};
+use wardens_protocol::params::{
+    Census, ElectionParams, Eligibility, FLAG_VERIFIED, census_root, voter_id,
+};
 use wardens_protocol::validator::{BallotValidator, NoProofValidator, ValidityError};
 use wardens_protocol::wire::AdmissionError;
 
@@ -49,7 +51,10 @@ fn case(verified: bool) -> Case {
         for e in entries.iter_mut().filter(|e| e.voter_id == heavy) {
             e.weight = 3;
         }
-        params.census_root = census_root(&entries).unwrap();
+        params.eligibility = Eligibility::Census {
+            root: census_root(&entries).unwrap(),
+            size: 3,
+        };
     }
     params.check_census(&entries).unwrap();
     let census = Census::new(entries.iter().copied());
