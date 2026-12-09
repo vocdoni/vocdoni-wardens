@@ -1572,7 +1572,8 @@ pub fn holds_slot(
 /// The voter cap when a batch is about to be offered: in position order, a voter id holding a
 /// slot or met earlier in the batch passes; a new one passes while the slots in use plus the new
 /// ids so far stay below `cap`, else its position is `VoterCapReached`. Positions in `skip` are
-/// refused already and take no slot.
+/// refused already and take no slot. A batch that fits even if every voter is new needs no
+/// lookup.
 pub fn cap_refusals(
     conn: &Connection,
     eid: &ElectionId,
@@ -1581,6 +1582,9 @@ pub fn cap_refusals(
     skip: &[u32],
 ) -> Result<Vec<(u32, AdmissionError)>, HubStoreError> {
     let mut used = voter_slots(conn, eid)?;
+    if used.saturating_add(voters.len() as u64) <= u64::from(cap) {
+        return Ok(Vec::new());
+    }
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for (pos, v) in voters.iter().enumerate() {
@@ -1600,8 +1604,9 @@ pub fn cap_refusals(
 
 /// Appends the batch in flight to the log, in one IMMEDIATE transaction that first checks
 /// `state = 'ready'`, that no manifest exists and that `batch_no` is the next index; otherwise
-/// `InvalidState` and nothing is inserted (D7.0: no entry after the manifest).
-/// Returns the held packages its voters superseded (dropped).
+/// `InvalidState` and nothing is inserted (D7.0: no entry after the manifest). So is a batch
+/// that would take the logged voters over `cap`. Returns the held packages its voters superseded
+/// (dropped).
 pub fn commit_batch(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1609,6 +1614,7 @@ pub fn commit_batch(
     cert: &CustodyCertificate,
     log_head: &Digest,
     now: i64,
+    cap: u32,
 ) -> Result<Vec<Digest>, HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let state = state_of(&tx, eid)?;
@@ -1687,10 +1693,14 @@ pub fn commit_batch(
                 proof.execute(params![eid, n, pos, p])?;
             }
         }
-        tx.execute(
-            "UPDATE elections SET voter_count = voter_count + ?2 WHERE election_id = ?1",
-            params![eid.as_slice(), new_voters],
+        let counted = tx.execute(
+            "UPDATE elections SET voter_count = voter_count + ?2
+             WHERE election_id = ?1 AND voter_count + ?2 <= ?3",
+            params![eid.as_slice(), new_voters, cap],
         )?;
+        if counted != 1 {
+            return Err(HubStoreError::InvalidState(state));
+        }
     }
     let dropped = settle_quarantine(&tx, eid, &inflight.batch.digests, &inflight.batch.voter_ids)?;
     tx.commit()?;

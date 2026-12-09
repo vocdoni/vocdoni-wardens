@@ -1386,14 +1386,14 @@ impl Worker {
             acks: inf.acks.values().cloned().collect(),
         };
         let log_head = log_head_next(&inf.prev_head, inf.batch_no, &inf.d_b);
-        let (eid, now) = (self.eid, now_ms());
+        let (eid, now, cap) = (self.eid, now_ms(), self.params.voter_cap());
         let (batch_no, d_b) = (inf.batch_no, inf.d_b);
         let c2 = cert.clone();
         let r = self
             .app
             .db
             .write(move |c| {
-                let dropped = store::commit_batch(c, &eid, &inf, &c2, &log_head, now)?;
+                let dropped = store::commit_batch(c, &eid, &inf, &c2, &log_head, now, cap)?;
                 Ok((dropped, store::warden_flags(c, &eid)?))
             })
             .await;
