@@ -13,7 +13,9 @@ use crate::{ElectionId, VoterId, WardenId};
 /// Version 4 implies lattice profile 0x01 (`wardens_crypto::lattice::PROFILE_ID`).
 pub const PARAMS_VERSION: u8 = 4;
 pub const MAX_NU: u8 = 16;
-pub const MAX_FIELDS: u8 = 16;
+pub const MAX_FIELDS: u8 = 64;
+// Each field (unverified) or lane (verified) is one `t1` coefficient.
+const _: () = assert!(MAX_FIELDS as usize == wardens_crypto::lattice::MAX_LANES);
 pub const MAX_CENSUS: u32 = 1_000_000;
 // Every aggregate's norm bound `count·127` stays below `(p − 1)/2` and fits its i32 encoding.
 const _: () = assert!((MAX_CENSUS as u64) * (BOUND as u64) < (P - 1) / 2);

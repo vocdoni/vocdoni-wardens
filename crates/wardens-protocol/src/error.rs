@@ -31,7 +31,7 @@ pub enum ParamsError {
     ThetaOneNotAllowed,
     #[error("quorum_q out of range theta..=nu")]
     Quorum,
-    #[error("num_fields out of range 1..=16")]
+    #[error("num_fields out of range 1..=64")]
     NumFields,
     #[error("max_value must be >= 1")]
     MaxValue,

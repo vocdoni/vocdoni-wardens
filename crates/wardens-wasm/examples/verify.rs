@@ -1,5 +1,5 @@
-//! Verifies `<dir>/proof.bin` natively as the hub does: `verify [dir]` (default
-//! `target/wasm-fixture`). Prints verify time and size; exits non-zero on failure.
+//! Verifies `<dir>/proof.bin` natively as the hub does: `verify [dir] [runs]` (defaults
+//! `target/wasm-fixture 1`). Prints verify time and size per run; exits non-zero on failure.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,11 +10,9 @@ use wardens_circuit::circuit::ElectionCircuit;
 use wardens_protocol::package::parse_package;
 
 fn main() -> ExitCode {
-    let dir = PathBuf::from(
-        std::env::args()
-            .nth(1)
-            .unwrap_or("target/wasm-fixture".into()),
-    );
+    let mut args = std::env::args().skip(1);
+    let dir = PathBuf::from(args.next().unwrap_or("target/wasm-fixture".into()));
+    let runs: usize = args.next().map_or(1, |r| r.parse().expect("runs"));
     let read = |name: &str| std::fs::read(dir.join(name)).expect(name);
     let policy = StarkElectionParams::decode(&read("policy.bin")).expect("policy");
     let pkg = parse_package(&policy.wardens, &read("package.bin")).expect("package");
@@ -26,15 +24,19 @@ fn main() -> ExitCode {
     let t0 = Instant::now();
     let circuit = ElectionCircuit::new(policy).expect("circuit");
     let t1 = Instant::now();
-    let res = circuit.verify(&pkg, weight, &proof);
-    let t2 = Instant::now();
     let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1e3;
-    println!(
-        "{{\"target\":\"native-verify\",\"election_ms\":{:.1},\"verify_ms\":{:.1},\"proof_bytes\":{}}}",
-        ms(t0, t1),
-        ms(t1, t2),
-        proof.len()
-    );
+    let mut res = Ok(());
+    for _ in 0..runs {
+        let t2 = Instant::now();
+        res = circuit.verify(&pkg, weight, &proof);
+        let t3 = Instant::now();
+        println!(
+            "{{\"target\":\"native-verify\",\"election_ms\":{:.1},\"verify_ms\":{:.2},\"proof_bytes\":{}}}",
+            ms(t0, t1),
+            ms(t2, t3),
+            proof.len()
+        );
+    }
     match res {
         Ok(()) => {
             println!("verify ok");

@@ -63,7 +63,7 @@ fn params_bounds_are_enforced() {
     check(&|p| p.quorum_q = 1, ParamsError::Quorum);
     check(&|p| p.quorum_q = 4, ParamsError::Quorum);
     check(&|p| p.num_fields = 0, ParamsError::NumFields);
-    check(&|p| p.num_fields = 17, ParamsError::NumFields);
+    check(&|p| p.num_fields = MAX_FIELDS + 1, ParamsError::NumFields);
     check(&|p| p.flags = 0x04, ParamsError::Flags);
     check(&|p| p.max_value = 0, ParamsError::MaxValue);
     check(&|p| p.census_size = 0, ParamsError::CensusSize);

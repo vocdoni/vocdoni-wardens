@@ -35,7 +35,7 @@ pub struct Fixture {
     pub matrix: Arc<Matrix>,
 }
 
-type Key = (u8, u8, BallotMode, u64, usize, u64);
+type Key = (u8, u8, BallotMode, u64, usize, u32, u64);
 
 /// One fixture per argument tuple, built once per test binary and shared.
 pub fn fixture(
@@ -46,15 +46,40 @@ pub fn fixture(
     n_voters: usize,
     seed: u64,
 ) -> Arc<Fixture> {
+    let census_size = u32::try_from(n_voters).expect("census size");
+    fixture_with_census(nu, theta, mode, max_weight, n_voters, census_size, seed)
+}
+
+/// [`fixture`] whose census is padded with random unit entries to `census_size`, which fixes the
+/// packing, without a key per entry.
+pub fn fixture_with_census(
+    nu: u8,
+    theta: u8,
+    mode: BallotMode,
+    max_weight: u64,
+    n_voters: usize,
+    census_size: u32,
+    seed: u64,
+) -> Arc<Fixture> {
     static CACHE: OnceLock<Mutex<HashMap<Key, Arc<Fixture>>>> = OnceLock::new();
-    let key = (nu, theta, mode, max_weight, n_voters, seed);
+    let key = (nu, theta, mode, max_weight, n_voters, census_size, seed);
     let mut cache = CACHE
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     cache
         .entry(key)
-        .or_insert_with(|| Arc::new(build(nu, theta, mode, max_weight, n_voters, seed)))
+        .or_insert_with(|| {
+            Arc::new(build(
+                nu,
+                theta,
+                mode,
+                max_weight,
+                n_voters,
+                census_size,
+                seed,
+            ))
+        })
         .clone()
 }
 
@@ -64,6 +89,7 @@ fn build(
     mode: BallotMode,
     max_weight: u64,
     n_voters: usize,
+    census_size: u32,
     seed: u64,
 ) -> Fixture {
     let mut rng = StdRng::seed_from_u64(seed);
@@ -75,8 +101,14 @@ fn build(
         .iter()
         .map(|v| CensusEntry::unit(voter_id(v.public_key().as_bytes())))
         .collect();
+    let pad = usize::try_from(census_size).expect("census size");
+    assert!(pad >= n_voters, "census smaller than the voters");
+    census.extend((n_voters..pad).map(|_| {
+        let mut id = [0u8; 32];
+        rand::Rng::fill_bytes(&mut rng, &mut id);
+        CensusEntry::unit(id)
+    }));
     census.sort_unstable();
-    let census_size = u32::try_from(n_voters).expect("census size");
     let (num_fields, max_value) =
         wardens_shape(&mode, max_weight, census_size).expect("fixture policy");
     let wardens: Vec<WardenSigningKey> = (0..nu)

@@ -5,7 +5,9 @@ use wardens_protocol::params::MAX_CENSUS_WEIGHT;
 use crate::params::PolicyError;
 
 /// Largest `num_fields` of a ballot.
-pub const MAX_NUM_FIELDS: u8 = 8;
+pub const MAX_NUM_FIELDS: u8 = 64;
+/// Largest `num_fields` with `unique_values`: the uniqueness check takes `n(n-1)/2` columns.
+pub const MAX_UNIQUE_FIELDS: u8 = 32;
 /// Largest `cost_exponent`.
 pub const MAX_COST_EXPONENT: u8 = 3;
 /// Bit width of a vote value: `max_value < 2^VALUE_BITS`.
@@ -62,6 +64,12 @@ impl BallotMode {
         }
         if self.min_value > self.max_value {
             return Err(PolicyError::MinValue);
+        }
+        if self.unique_values && self.num_fields > MAX_UNIQUE_FIELDS {
+            return Err(PolicyError::UniqueFields);
+        }
+        if self.unique_values && u64::from(self.num_fields) > self.max_value - self.min_value + 1 {
+            return Err(PolicyError::UniqueUnsatisfiable);
         }
         let bound = 1u128 << INT_BITS;
         let max_cost = u128::from(self.num_fields)
@@ -284,6 +292,34 @@ mod tests {
         // The inverted davinci row is also refused as a policy.
         let disabled = mode(3, false, false, 1, (0, 50), (0, 0));
         assert_eq!(disabled.validate(1), Err(PolicyError::MaxValueSum));
+    }
+
+    /// `unique_values` takes at most `MAX_UNIQUE_FIELDS` fields, and no more fields than allowed
+    /// values (no ballot could satisfy it).
+    #[test]
+    fn unique_values_limits() {
+        let mut m = mode(
+            MAX_UNIQUE_FIELDS,
+            true,
+            false,
+            1,
+            (0, 63),
+            (u64::from(u32::MAX), 0),
+        );
+        assert_eq!(m.validate(1), Ok(()));
+        m.num_fields = MAX_UNIQUE_FIELDS + 1;
+        assert_eq!(m.validate(1), Err(PolicyError::UniqueFields));
+        m.unique_values = false;
+        m.num_fields = MAX_NUM_FIELDS;
+        assert_eq!(m.validate(1), Ok(()));
+        m.num_fields = MAX_NUM_FIELDS + 1;
+        assert_eq!(m.validate(1), Err(PolicyError::NumFields));
+        let mut m = mode(4, true, false, 1, (5, 8), (100, 0));
+        assert_eq!(m.validate(1), Ok(()));
+        m.num_fields = 5;
+        assert_eq!(m.validate(1), Err(PolicyError::UniqueUnsatisfiable));
+        m.unique_values = false;
+        assert_eq!(m.validate(1), Ok(()));
     }
 
     #[test]

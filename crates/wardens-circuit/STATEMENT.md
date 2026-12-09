@@ -111,7 +111,8 @@ bits.
 Table T_ballot (`tables/ballot.rs`), height 128. Every constraint is multiplied by the
 preprocessed selector `active` (1 on row 0 only); the other rows are unconstrained and zero in an
 honest trace. Mode constants (`n`, `min`, `max`, `e`, `min_sum`, `max_sum`, `unique`,
-`cost_from_weight`, `weighted`) are AIR constants from the validated policy.
+`cost_from_weight`, `weighted`) are AIR constants from the validated policy: `n ≤ 64`, and
+`n ≤ 32` and `n ≤ max − min + 1` with `unique`.
 `bits(x[0..m]) = Σ_k x_k·2^k` with constants `2^k` (never `pack_bits_le`).
 
 Main columns: `v[n]`, `vlo[n][20]`, `vhi[n][20]`, `inv[n(n−1)/2]` (if `unique`), `p2[n]` (`e ≥ 2`),
@@ -154,7 +155,7 @@ to lane `j / k`, slot `j % k`. `t_j = weight·v_j < 2^52` when `weighted`, else 
 | `BUS-BALLOT` | send `(TAG_BALLOT, weight, lane_0..lane_{L−1})` on `ballot_out` with count `active` |
 
 The receiver (T_prod, `PROD-BALLOT`) takes `lane_l` as the Shamir constant `a[l][0]` and `weight`
-for §R-W. `L ≤ 6` (`wardens_ballot::packing::MAX_LANES`, `PolicyError::Lanes`).
+for §R-W. `L ≤ 24` (`wardens_ballot::packing::MAX_LANES`, `PolicyError::Lanes`).
 
 ## §R-NTT
 

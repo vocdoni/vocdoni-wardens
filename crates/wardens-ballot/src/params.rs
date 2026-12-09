@@ -25,7 +25,7 @@ pub const PROOF_SUITE: [u8; 2] = [0xB4, 0xC4];
 /// Why a policy is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
-    #[error("num_fields must be 1..=8")]
+    #[error("num_fields must be 1..=64")]
     NumFields,
     #[error("cost_exponent must be 1..=3")]
     CostExponent,
@@ -33,6 +33,10 @@ pub enum PolicyError {
     MaxValue,
     #[error("min_value above max_value")]
     MinValue,
+    #[error("unique_values needs num_fields <= 32")]
+    UniqueFields,
+    #[error("unique_values with more fields than allowed values")]
+    UniqueUnsatisfiable,
     #[error("num_fields · max_value^cost_exponent reaches 2^62")]
     CostBound,
     #[error("max_value_sum or min_value_sum reaches 2^62")]
@@ -47,7 +51,7 @@ pub enum PolicyError {
     CensusSize,
     #[error("the tally bound needs more than 63 bits per slot")]
     Packing,
-    #[error("the packing needs more than 6 lanes")]
+    #[error("the packing needs more than 24 lanes")]
     Lanes,
     #[error("wardens params of another version (another lattice profile)")]
     ParamsVersion,
@@ -318,7 +322,7 @@ mod tests {
         type Edit = fn(&mut StarkElectionParams);
         let cases: &[(&str, Edit, PolicyError)] = &[
             ("n = 0", |p| p.mode.num_fields = 0, PolicyError::NumFields),
-            ("n = 9", |p| p.mode.num_fields = 9, PolicyError::NumFields),
+            ("n = 65", |p| p.mode.num_fields = 65, PolicyError::NumFields),
             (
                 "e = 0",
                 |p| p.mode.cost_exponent = 0,
@@ -399,22 +403,6 @@ mod tests {
                 PolicyError::Packing,
             ),
             (
-                "L = 7",
-                |p| {
-                    p.mode.num_fields = 7;
-                    p.max_weight = 1 << 22;
-                },
-                PolicyError::Lanes,
-            ),
-            (
-                "L = 8",
-                |p| {
-                    p.mode.num_fields = 8;
-                    p.max_weight = 1 << 22;
-                },
-                PolicyError::Lanes,
-            ),
-            (
                 "stored packing",
                 |p| p.packing.lanes = 3,
                 PolicyError::PackingMismatch,
@@ -468,14 +456,15 @@ mod tests {
         }
     }
 
-    /// One lane per field (`B = 36`): six fields give six lanes, seven and eight give more than
+    /// One lane per field (`B = 36`): up to 24 fields give as many lanes, 25 give more than
     /// `MAX_LANES`.
     #[test]
-    fn lanes_above_six_are_refused() {
+    fn lanes_above_24_are_refused() {
         for (n, want) in [
             (6, Ok(6)),
-            (7, Err(PolicyError::Lanes)),
-            (8, Err(PolicyError::Lanes)),
+            (8, Ok(8)),
+            (24, Ok(24)),
+            (25, Err(PolicyError::Lanes)),
         ] {
             let m = BallotMode {
                 num_fields: n,
