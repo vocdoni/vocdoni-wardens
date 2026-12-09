@@ -33,8 +33,8 @@ Instance order is ring order: table `t` receives the blind pair of table `t−1 
 |---|---|
 | Ballot, Ntt, Prod, Range | T_prod only (§Public values) |
 
-For one ballot, with every warden's commitment `(t0_i, t1_i)` of the package, the census weight
-and the policy, the proof shows that the prover knows votes, Shamir coefficients `a[l][k]` and
+For one ballot, with every warden's commitment `(t0_i, t1_i)` of the package, the eligibility
+weight and the policy, the proof shows that the prover knows votes, Shamir coefficients `a[l][k]` and
 `r_i ∈ R^18` for every warden such that:
 
 - the votes satisfy the ballot mode and pack into the lanes at the public weight (§R-BAL, §R-PACK,
@@ -56,7 +56,7 @@ bytes `0x01` to `0x06`, `0x12` to `0x16` and `0xA5` are reserved and refused
 (`old_proof_versions_are_refused`). Bytes that are not the decoded proof's own encoding (postcard
 accepts overlong varints) are rejected too (`WireError::NonCanonical`).
 
-Verification, in order: refuse a census weight outside `[1, max_weight]`; public values from the
+Verification, in order: refuse an eligibility weight outside `[1, max_weight]`; public values from the
 package, the weight and the policy, the package digest computed there (§Public values); decode the
 proof; the statement, the election's matrix and the setup are the election's, built once from the
 policy; `stark::verify`; then the LogUp `β` check of §BLIND.
@@ -64,12 +64,12 @@ policy; `stark::verify`; then the LogUp `β` check of §BLIND.
 The statement names no voter: anyone who builds a package for a voter id can prove it. Voter
 authentication is the voter's ML-DSA signature over the package digest, which the hub, every warden
 and any auditor check outside the STARK (wardens `admission::check_eligibility`), together with
-the census entry that gives the weight.
+the census entry or CSP credential that gives the weight and that the package header must bind.
 
 ## §Public values
 
 `wardens_ballot::public::public_values` builds them from the parsed package (`wardens_protocol::package`
-v5), the voter's census weight and the verifier's policy, never from a proof; it refuses a package
+v6), the voter's eligibility weight and the verifier's policy, never from a proof; it refuses a package
 of another election or with the wrong ciphertext or commitment count or shape, and a weight
 outside `[1, max_weight]`. A word is the LE u32 of 4 bytes; total `17 + 1280ν + νL`.
 
@@ -79,7 +79,7 @@ outside `[1, max_weight]`. A word is the LE u32 of 4 bytes; total `17 + 1280ν +
 | 8 (`PV_PKG_DIGEST`) | 8 | words of `pkg_digest` of the package bytes (transcript only) |
 | 16 (`PV_T0`) | `1280ν` | `t̂0_i[k][e]` as in the package: warden, row `k < 5`, NTT slot `e < 256` (`PROD-T0`) |
 | `16 + 1280ν` (`pv_t1`) | `νL` | `t1_{i,l}`, warden-major (`PROD-T1`) |
-| `16 + 1280ν + νL` (`pv_weight`) | 1 | the voter's census weight (`PROD-W`) |
+| `16 + 1280ν + νL` (`pv_weight`) | 1 | the voter's eligibility weight (`PROD-W`) |
 
 `t0` is public in NTT form, as the package carries it, so the verifier runs no NTT. Every value is
 canonical: `parse_package` refuses a field element `≥ p`.
@@ -87,7 +87,7 @@ canonical: `parse_package` refuses a field element `≥ p`.
 The package digest is the wardens `pkg_digest` (BLAKE3 under the `pkg-digest` tag), the digest the
 hub computes, over the bytes `parse_package` read (it is strict, so `wardens_ballot::public` re-encodes
 them byte for byte; `package_digest_is_over_the_builder_bytes`). It covers what no other public
-value does: the header (election id, voter id, nonce) and the ML-KEM ciphertexts. So the proof
+value does: the header (election id, voter id, nonce, weight) and the ML-KEM ciphertexts. So the proof
 binds the whole package without the voter's signature: a relay that changes or swaps a
 ciphertext, the nonce or the voter id gets the proof rejected (`swapped_ciphertext_fails_the_proof`,
 `ac4_proof_for_another_ciphertext_or_nonce`).
@@ -247,8 +247,9 @@ constant term the lane T_ballot packed. No column holds a share. The constraint 
 ## §R-W
 
 The weight is public. The verifier takes it from the voter's census entry, which the
-organizer-signed `census_root` fixes, and refuses one outside `[1, max_weight]` before it builds
-the public values. Row 0 of T_prod holds the weight T_ballot sends on `ballot_out`
+organizer-signed census root fixes, or in CSP mode from the credential the params' CSP key signed;
+eligibility requires the package header to bind the same weight. It refuses one outside
+`[1, max_weight]` before it builds the public values. Row 0 of T_prod holds the weight T_ballot sends on `ballot_out`
 (`PROD-BALLOT`).
 
 | ID | Constraint |
@@ -256,7 +257,7 @@ the public values. Row 0 of T_prod holds the weight T_ballot sends on `ballot_ou
 | `PROD-W` | `ballot_row·(weight − pv[pv_weight]) = 0` |
 
 So the weight T_ballot uses for the cost limit (`BAL-MAX` with `cost_from_weight`) and the
-packing (`PACK-T`) is the census weight, an integer in `[1, max_weight] ⊂ [1, 2^32 − 1]`, and a
+packing (`PACK-T`) is the eligibility weight, an integer in `[1, max_weight] ⊂ [1, 2^32 − 1]`, and a
 proof made for another weight is rejected (`neg_prod_w_trace_weight_differs_from_public`,
 `ac4_proof_for_another_weight`). No AIR range check is needed because the verifier supplies the
 value; a weight above `max_weight` would let `t_j` overflow its slot and move other fields'

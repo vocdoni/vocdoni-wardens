@@ -270,7 +270,7 @@ impl ElectionCircuit {
     }
 
     /// Public values of every instance: only T_prod has any, built from the package, the
-    /// census weight and the policy.
+    /// eligibility weight and the policy.
     pub(crate) fn instance_pvs(
         &self,
         st: &Statement,

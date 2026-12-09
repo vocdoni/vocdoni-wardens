@@ -22,8 +22,8 @@ pub const MAX_CENSUS: u32 = 1_000_000;
 // Every aggregate's norm bound `count·127` stays below `(p − 1)/2` and fits its i32 encoding.
 const _: () = assert!((MAX_CENSUS as u64) * (BOUND as u64) < (P - 1) / 2);
 const _: () = assert!((MAX_CENSUS as u64) * (BOUND as u64) <= i32::MAX as u64);
-/// Largest census weight, as the CSP issues them; keeps every weight within the stores' signed
-/// 64-bit columns.
+/// Largest eligibility weight, of a census entry or a CSP credential; keeps every weight within
+/// the stores' signed 64-bit columns.
 pub const MAX_CENSUS_WEIGHT: u64 = u32::MAX as u64;
 /// Longest voting window `end - start`, in seconds (366 days). Bounds `end` so it always fits
 /// the stores' signed 64-bit columns and cannot defer the 24 h destruction fallback forever.

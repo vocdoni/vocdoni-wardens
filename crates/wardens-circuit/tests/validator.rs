@@ -504,7 +504,7 @@ mod ballot_proof {
         for w in [0, max + 1, wardens_crypto::P + 1, u64::MAX] {
             let res = e.check(&b.pkg, w, Some(&b.proof));
             assert!(
-                matches!(&res, Err(ValidityError::Invalid(m)) if m.contains("census weight")),
+                matches!(&res, Err(ValidityError::Invalid(m)) if m.contains("weight outside")),
                 "weight {w}: {res:?}"
             );
         }

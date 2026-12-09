@@ -1,6 +1,7 @@
 //! Browser ballot prover: `prove(policy, package, witness, weight)` returns the proof
-//! bytes `ElectionCircuit::verify` accepts for the voter's census `weight`, which the voter gets
-//! from the organizer or the census list. The package is built natively; building it in WASM is
+//! bytes `ElectionCircuit::verify` accepts for the voter's `weight`: its census weight (from the
+//! organizer or the census list) or, in CSP mode, its credential's, the one the package binds.
+//! The package is built natively; building it in WASM is
 //! a follow-up. `scripts/wasm-bench.sh` times it in Node and natively; `lattice_kat` runs the
 //! lattice and package known answers (`node kat.mjs`).
 #![forbid(unsafe_code)]
@@ -154,7 +155,7 @@ pub fn prove_bytes(
 mod web {
     use wasm_bindgen::prelude::*;
 
-    /// Proves the package (policy, package and witness bytes) for the census `weight` (a
+    /// Proves the package (policy, package and witness bytes) for the eligibility `weight` (a
     /// BigInt) with OS entropy from `crypto.getRandomValues`.
     #[wasm_bindgen]
     pub fn prove(

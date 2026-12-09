@@ -84,8 +84,8 @@ fn matches_policy(
 
 impl BallotValidator for StarkValidator {
     /// Never panics and never logs proof or package bytes. Refuses params whose `ballot_rules`
-    /// are not the registered policy's; a census `weight` outside `[1, max_weight]` is refused
-    /// before any proof is read.
+    /// are not the registered policy's; an eligibility `weight` outside `[1, max_weight]` is
+    /// refused before any proof is read.
     fn check(
         &self,
         params: &ElectionParams,
@@ -99,7 +99,7 @@ impl BallotValidator for StarkValidator {
         let policy = c.params();
         matches_policy(policy, params)?;
         if weight == 0 || weight > policy.max_weight {
-            return Err(invalid("census weight outside [1, max_weight]"));
+            return Err(invalid("weight outside [1, max_weight]"));
         }
         let proof = proof.ok_or_else(|| invalid("missing validity proof"))?;
         match catch_unwind(AssertUnwindSafe(|| c.verify(package, weight, proof))) {
@@ -119,5 +119,12 @@ impl BallotValidator for StarkValidator {
             return Err(invalid("election not verified"));
         }
         matches_policy(c.params(), params)
+    }
+
+    /// The registered policy's `max_weight`, if its params are the election's.
+    fn max_weight(&self, params: &ElectionParams) -> Option<u64> {
+        let c = self.get(&params.election_id)?;
+        matches_policy(c.params(), params).ok()?;
+        Some(c.params().max_weight)
     }
 }

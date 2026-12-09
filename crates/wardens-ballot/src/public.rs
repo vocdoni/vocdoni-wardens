@@ -2,7 +2,7 @@
 //!
 //! One field element each: params_digest as 8 words; the package digest as 8 words; every
 //! warden's `t0` in NTT form as in the package (warden, row, slot order); `t1_{i,l}`
-//! warden-major; the voter's census weight. A word is the little-endian u32 of 4 consecutive
+//! warden-major; the voter's eligibility weight. A word is the little-endian u32 of 4 consecutive
 //! bytes.
 use wardens_crypto::lattice::{Commitment, T0_LEN};
 use wardens_protocol::package::{Package, PackageLayout, pkg_digest};
@@ -35,7 +35,7 @@ pub fn pv_t1(nu: usize) -> usize {
     PV_T0.saturating_add(nu.saturating_mul(T0_LEN))
 }
 
-/// Offset of the census weight, `16 + 1280ν + νL` (`PROD-W`).
+/// Offset of the eligibility weight, `16 + 1280ν + νL` (`PROD-W`).
 pub fn pv_weight(nu: usize, lanes: usize) -> usize {
     pv_t1(nu).saturating_add(nu.saturating_mul(lanes))
 }
