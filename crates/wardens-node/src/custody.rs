@@ -213,7 +213,7 @@ impl<A: HubApi> Node<A> {
         // voter signature and, in a verified election, the ballot proof), so the hub is not
         // trusted for any of it; then recompute every pkgDigest and D_b from the bytes.
         let core = self.core.clone();
-        let params = row.params.clone();
+        let params = self.core.with_csp_key(row.params.clone());
         let rows = blocking(move || {
             let census = core.batch_census(&params, &envelopes)?;
             check_batch(

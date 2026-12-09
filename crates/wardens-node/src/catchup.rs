@@ -123,7 +123,7 @@ impl<A: HubApi> Node<A> {
                 )));
             }
             let core = self.core.clone();
-            let params = row.params.clone();
+            let params = self.core.with_csp_key(row.params.clone());
             let rows = blocking(move || {
                 let census = core.batch_census(&params, &b.envelopes)?;
                 check_batch(

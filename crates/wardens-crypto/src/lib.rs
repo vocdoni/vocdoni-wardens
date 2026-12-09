@@ -35,6 +35,6 @@ pub use shamir::{
     eval_poly, interpolate_at, lagrange_coefficients, reconstruct, share, share_with_coeffs,
 };
 pub use sig::{
-    USER_PK_LEN, USER_SIG_LEN, UserPublicKey, UserSigningKey, WARDEN_PK_LEN, WARDEN_SIG_LEN,
-    WARDEN_SK_LEN, WardenPublicKey, WardenSigningKey, signing_message,
+    USER_PK_LEN, USER_SIG_LEN, UserPublicKey, UserSigningKey, UserVerifyingKey, WARDEN_PK_LEN,
+    WARDEN_SIG_LEN, WARDEN_SK_LEN, WardenPublicKey, WardenSigningKey, signing_message,
 };

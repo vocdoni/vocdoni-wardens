@@ -3,8 +3,10 @@
 //! trusts only the `csp_pk` of the validated signed params and rebuilds the tuple itself.
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
-use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, UserPublicKey};
+
+use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, UserPublicKey, UserVerifyingKey};
 
 use crate::params::MAX_CENSUS_WEIGHT;
 use crate::tags::sig as st;
@@ -44,38 +46,41 @@ pub fn credential_tuple(
     out
 }
 
-/// An election's CSP verifying key, always [`USER_PK_LEN`] bytes.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct CspPublicKey(Box<[u8; USER_PK_LEN]>);
+/// An election's CSP verifying key, always [`USER_PK_LEN`] bytes. It is decoded on its first
+/// check and the clones share that decode, so an election's credentials share one.
+#[derive(Clone)]
+pub struct CspPublicKey {
+    bytes: Box<[u8; USER_PK_LEN]>,
+    decoded: Arc<OnceLock<UserVerifyingKey>>,
+}
 
 impl CspPublicKey {
+    fn new(bytes: Box<[u8; USER_PK_LEN]>) -> CspPublicKey {
+        CspPublicKey {
+            bytes,
+            decoded: Arc::default(),
+        }
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<CspPublicKey, CredentialError> {
         let key: [u8; USER_PK_LEN] = bytes.try_into().map_err(|_| CredentialError::Length {
             expected: USER_PK_LEN,
             got: bytes.len(),
         })?;
-        Ok(CspPublicKey(Box::new(key)))
+        Ok(CspPublicKey::new(Box::new(key)))
     }
 
-    /// An ML-DSA-65 key always has [`USER_PK_LEN`] bytes.
     pub fn from_user_key(pk: &UserPublicKey) -> CspPublicKey {
-        let mut key = Box::new([0u8; USER_PK_LEN]);
-        for (o, i) in key.iter_mut().zip(pk.as_bytes()) {
-            *o = *i;
-        }
-        CspPublicKey(key)
+        CspPublicKey::new(Box::new(*pk.as_array()))
     }
 
     pub fn as_bytes(&self) -> &[u8; USER_PK_LEN] {
-        &self.0
+        &self.bytes
     }
 
-    /// The ML-DSA-65 key; refused only for a length no `CspPublicKey` has.
-    pub fn user_key(&self) -> Result<UserPublicKey, CredentialError> {
-        UserPublicKey::from_bytes(self.0.as_slice()).map_err(|_| CredentialError::Length {
-            expected: USER_PK_LEN,
-            got: self.0.len(),
-        })
+    /// True if both share one decoded key, as clones of one key do.
+    pub fn shares_decode(&self, other: &CspPublicKey) -> bool {
+        Arc::ptr_eq(&self.decoded, &other.decoded)
     }
 
     /// Checks `signature` over the tuple rebuilt from the caller's own `eid`, `voter_id` and
@@ -91,22 +96,42 @@ impl CspPublicKey {
             return Err(CredentialError::InvalidWeight);
         }
         let tuple = credential_tuple(eid, voter_id, weight);
-        self.user_key()?
+        self.decoded
+            .get_or_init(|| UserVerifyingKey::decode(&self.bytes))
             .verify(st::CSP_CREDENTIAL, &tuple, signature)
             .map_err(|_| CredentialError::BadSignature)
     }
 }
 
+impl PartialEq for CspPublicKey {
+    fn eq(&self, other: &CspPublicKey) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for CspPublicKey {}
+
+impl core::hash::Hash for CspPublicKey {
+    fn hash<H: core::hash::Hasher>(&self, h: &mut H) {
+        self.bytes.hash(h);
+    }
+}
+
 impl core::fmt::Debug for CspPublicKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let head: String = self.0.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let head: String = self
+            .bytes
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect();
         write!(f, "CspPublicKey({head}..)")
     }
 }
 
 impl Serialize for CspPublicKey {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(self.0.as_slice())
+        s.serialize_bytes(self.bytes.as_slice())
     }
 }
 
@@ -133,7 +158,7 @@ impl<'de> Visitor<'de> for KeyVisitor {
         if seq.next_element::<u8>()?.is_some() {
             return Err(A::Error::invalid_length(USER_PK_LEN + 1, &self));
         }
-        Ok(CspPublicKey(key))
+        Ok(CspPublicKey::new(key))
     }
 }
 
@@ -236,6 +261,33 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// Clones share one decode, made by the first check; an equal key parsed again does not, and
+    /// the decoded key checks like the bytes.
+    #[test]
+    fn clones_share_the_decoded_key() {
+        let sk = key();
+        let pk = CspPublicKey::from_user_key(&sk.public_key());
+        let (copy, parsed) = (pk.clone(), CspPublicKey::from_bytes(pk.as_bytes()).unwrap());
+        assert!(copy.shares_decode(&pk) && !parsed.shares_decode(&pk));
+        assert_eq!(parsed, pk);
+        assert!(pk.decoded.get().is_none());
+        let (eid, vid) = ([1u8; 32], [2u8; 32]);
+        let sig = sk
+            .sign(
+                st::CSP_CREDENTIAL,
+                &credential_tuple(&eid, &vid, 1),
+                &mut ChaCha20Rng::seed_from_u64(2),
+            )
+            .unwrap();
+        assert_eq!(copy.verify(&eid, &vid, 1, &sig), Ok(()));
+        assert!(pk.decoded.get().is_some() && parsed.decoded.get().is_none());
+        assert_eq!(pk.verify(&eid, &vid, 1, &sig), Ok(()));
+        assert_eq!(
+            pk.verify(&eid, &vid, 2, &sig),
+            Err(CredentialError::BadSignature)
+        );
     }
 
     /// The signature covers the tuple the verifier rebuilds: another eid, voter id or weight, or

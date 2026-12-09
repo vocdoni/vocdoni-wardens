@@ -138,7 +138,7 @@ impl UserSigningKey {
 
     pub fn public_key(&self) -> UserPublicKey {
         let vk = self.0.expanded_key().verifying_key();
-        UserPublicKey(vk.encode().to_vec())
+        UserPublicKey(Box::new(vk.encode().into()))
     }
 
     pub fn sign<R: CryptoRng + ?Sized>(
@@ -164,17 +164,21 @@ impl core::fmt::Debug for UserSigningKey {
 
 /// An encoded ML-DSA-65 verifying key (1952 bytes).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct UserPublicKey(Vec<u8>);
+pub struct UserPublicKey(Box<[u8; USER_PK_LEN]>);
 
 impl UserPublicKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<UserPublicKey, CryptoError> {
-        if bytes.len() != USER_PK_LEN {
-            return Err(len_err("user public key", USER_PK_LEN, bytes.len()));
-        }
-        Ok(UserPublicKey(bytes.to_vec()))
+        let key = bytes
+            .try_into()
+            .map_err(|_| len_err("user public key", USER_PK_LEN, bytes.len()))?;
+        Ok(UserPublicKey(Box::new(key)))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    pub fn as_array(&self) -> &[u8; USER_PK_LEN] {
         &self.0
     }
 
@@ -182,16 +186,35 @@ impl UserPublicKey {
         if sig.len() != USER_SIG_LEN {
             return Err(CryptoError::InvalidSignatureEncoding);
         }
-        let enc = EncodedVerifyingKey::<MlDsa65>::try_from(self.0.as_slice())
-            .map_err(|_| CryptoError::InvalidPublicKey)?;
-        let vk = ml_dsa::VerifyingKey::<MlDsa65>::decode(&enc);
+        UserVerifyingKey::decode(&self.0).verify(tag, body, sig)
+    }
+}
+
+/// A decoded ML-DSA-65 verifying key. Decoding expands the public matrix, so a key that checks
+/// many signatures is decoded once.
+#[derive(Clone)]
+pub struct UserVerifyingKey(ml_dsa::VerifyingKey<MlDsa65>);
+
+impl UserVerifyingKey {
+    pub fn decode(pk: &[u8; USER_PK_LEN]) -> UserVerifyingKey {
+        let enc = EncodedVerifyingKey::<MlDsa65>::from(*pk);
+        UserVerifyingKey(ml_dsa::VerifyingKey::<MlDsa65>::decode(&enc))
+    }
+
+    pub fn verify(&self, tag: &str, body: &[u8], sig: &[u8]) -> Result<(), CryptoError> {
         let sig = ml_dsa::Signature::<MlDsa65>::try_from(sig)
             .map_err(|_| CryptoError::InvalidSignatureEncoding)?;
         let m = signing_message(tag, body);
-        if vk.verify_with_context(&m, &[], &sig) {
+        if self.0.verify_with_context(&m, &[], &sig) {
             Ok(())
         } else {
             Err(CryptoError::BadSignature)
         }
+    }
+}
+
+impl core::fmt::Debug for UserVerifyingKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("UserVerifyingKey(..)")
     }
 }

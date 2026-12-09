@@ -364,6 +364,7 @@ impl ElectionParams {
         if cap == 0 || cap > MAX_CENSUS {
             return Err(ParamsError::VoterCap);
         }
+        // Today only a length no CspPublicKey has fails here; this guards a stricter key parse.
         if let Some(pk) = self.csp_key() {
             UserPublicKey::from_bytes(pk.as_bytes()).map_err(|_| ParamsError::CspKey)?;
         }
