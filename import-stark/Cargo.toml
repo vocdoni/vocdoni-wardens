@@ -13,11 +13,11 @@ publish = false
 ballot = { path = "crates/ballot" }
 circuit = { path = "crates/circuit" }
 complaint = { path = "crates/complaint" }
-wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "02726e3c7968760cf11556e59bb9bfa89e809004" }
-wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "02726e3c7968760cf11556e59bb9bfa89e809004" }
-wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "02726e3c7968760cf11556e59bb9bfa89e809004" }
-wardens-node = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "02726e3c7968760cf11556e59bb9bfa89e809004" }
-wardens-sdk = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "02726e3c7968760cf11556e59bb9bfa89e809004" }
+wardens-protocol = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "c8d261a598a49e7f57aed7fcd7e330dd7069fa35" }
+wardens-crypto = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "c8d261a598a49e7f57aed7fcd7e330dd7069fa35" }
+wardens-hub = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "c8d261a598a49e7f57aed7fcd7e330dd7069fa35" }
+wardens-node = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "c8d261a598a49e7f57aed7fcd7e330dd7069fa35" }
+wardens-sdk = { git = "https://github.com/vocdoni/vocdoni-wardens", rev = "c8d261a598a49e7f57aed7fcd7e330dd7069fa35" }
 p3-air = "=0.8.0"
 p3-batch-stark = "=0.8.0"
 p3-blake3 = "=0.8.0"
@@ -54,12 +54,6 @@ js-sys = "0.3"
 p3-goldilocks = { path = "vendor/p3-goldilocks" }
 
 # Temporary: the wardens feat/lattice-tally checkout until the rev pin is bumped.
-[patch."https://github.com/vocdoni/vocdoni-wardens"]
-wardens-protocol = { path = "/home/p4u/vocdoni-wardens/crates/wardens-protocol" }
-wardens-crypto = { path = "/home/p4u/vocdoni-wardens/crates/wardens-crypto" }
-wardens-hub = { path = "/home/p4u/vocdoni-wardens/crates/wardens-hub" }
-wardens-node = { path = "/home/p4u/vocdoni-wardens/crates/wardens-node" }
-wardens-sdk = { path = "/home/p4u/vocdoni-wardens/crates/wardens-sdk" }
 
 [profile.release]
 opt-level = 3
