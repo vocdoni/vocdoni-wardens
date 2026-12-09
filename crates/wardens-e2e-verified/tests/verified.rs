@@ -570,12 +570,12 @@ async fn verified_lying_wardens_are_rejected() {
     c.shutdown().await;
 }
 
-/// A hub that alters one bit of `e` in its custody offer (package bytes changed, original
+/// A hub that flips one bit of a package in its custody offer (bytes changed, original
 /// signature and proof) gets no ack: each warden refuses the batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_altered_e_gets_no_custody() {
+async fn verified_altered_offer_gets_no_custody() {
     let setup = Setup {
-        alter_offered_e: true,
+        alter_offered_ct: true,
         ..verified(Some(wardens_hub::HubTimeouts {
             ack_timeout: Duration::from_secs(5),
             ..timeouts()

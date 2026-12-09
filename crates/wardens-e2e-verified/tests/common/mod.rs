@@ -107,7 +107,7 @@ pub struct Setup {
     /// opens (test hook).
     pub nack_openable: Vec<u8>,
     /// The hub flips one bit of the first package's `e` in every custody offer (test hook).
-    pub alter_offered_e: bool,
+    pub alter_offered_ct: bool,
     /// The hub appends batch 0's first package and proof to every later offer (test hook).
     pub replay_logged: bool,
     /// Hub timeouts instead of [`timeouts`].
@@ -192,7 +192,7 @@ impl Cluster {
         cfg.timeouts = setup.timeouts.unwrap_or_else(timeouts);
         cfg.validator = Some(validator.clone());
         cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
-        cfg.alter_offered_e = setup.alter_offered_e;
+        cfg.alter_offered_ct = setup.alter_offered_ct;
         cfg.replay_logged = setup.replay_logged;
         cfg.hooks = HubHooks {
             crash_at: setup.hub_crash_at,
