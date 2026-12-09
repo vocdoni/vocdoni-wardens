@@ -1483,11 +1483,9 @@ async fn verified_one_warden_down_at_close_finishes_on_the_quorum() {
     c.shutdown().await;
 }
 
-/// CSP mode with real proofs (AC2): weighted voters vote with credentials of their weights and
-/// one revotes; the hub and every warden check each credential with its proof, the tally is the
-/// plain weighted one, and auditors with and without proofs agree, from data with no census. A
-/// logged credential swapped, after the freeze, for the same CSP's valid one of another weight
-/// is refused by both auditors (AC3).
+/// CSP mode with real proofs (AC2, AC3): weighted voters with credentials, one revoting; the
+/// tally is the plain weighted one and both auditors agree without a census. A credential over
+/// `max_weight` is refused, and so is a logged one swapped for another weight, by both auditors.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_csp_weighted_voters() {
     let c = Cluster::start_with("verified-csp", NU, verified(None)).await;
@@ -1497,6 +1495,18 @@ async fn verified_csp_weighted_voters() {
     ballots.push((1, vec![3, 3, 3, 3, 0, 0, 0, 0]));
     let envelopes = envelopes(&e, &ballots, 2100);
     assert!(envelopes.iter().all(|env| env.csp_sig.is_some()));
+    // The prover refuses weight over max_weight, so the header is edited, signed and credentialed.
+    let over = MAX_WEIGHT + 1;
+    let mut rng = StdRng::seed_from_u64(0xC5_02);
+    let mut bytes = envelopes[0].package.clone();
+    bytes[97..105].copy_from_slice(&over.to_le_bytes());
+    let mut heavy = BallotEnvelope::sign(bytes, &e.voters[0].sk, &mut rng).expect("sign");
+    heavy.validity_proof = envelopes[0].validity_proof.clone();
+    heavy.csp_sig = Some(e.credential(0, over));
+    assert_eq!(
+        c.reject(&e, vec![heavy]).await,
+        vec![(0, AdmissionError::InvalidProof)]
+    );
     c.submit(&e, envelopes[..2].to_vec()).await;
     c.submit(&e, envelopes[2..].to_vec()).await;
     let tally = close_and_tally(&c, &e, &ballots).await;
