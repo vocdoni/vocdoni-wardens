@@ -6,6 +6,7 @@ use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_protocol::ElectionId;
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::credential::Credential;
 use wardens_protocol::error::PackageError;
 use wardens_protocol::package::{BallotEnvelope, build_package};
 use wardens_protocol::params::{TrustedWardens, voter_id};
@@ -110,6 +111,31 @@ impl Voter {
         let mut rng = os_rng();
         let package = build_package(keys, &matrix, &self.voter_id(), weight, votes, &mut rng)?;
         Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
+    }
+
+    /// A CSP-mode ballot: checks `credential` against the election's CSP key, election id and
+    /// this voter's id, builds the package binding the credential's weight and puts the
+    /// credential's signature in the envelope. A verified election's proof is the caller's, for
+    /// that same weight; an unverified election takes weight 1 only.
+    pub fn build_csp_ballot(
+        &self,
+        keys: &VerifiedKeySet,
+        votes: &[u64],
+        credential: &Credential,
+    ) -> Result<BallotEnvelope, SdkError> {
+        let params = &keys.params;
+        let csp_pk = params
+            .csp_key()
+            .ok_or(SdkError::InvalidInput("not a CSP election"))?;
+        let weight = credential.verify(csp_pk, &params.election_id, &self.voter_id())?;
+        if !params.verified() && weight != 1 {
+            return Err(SdkError::InvalidInput(
+                "an unverified election takes credentials of weight 1 only",
+            ));
+        }
+        let mut env = self.build_weighted_ballot(keys, votes, weight)?;
+        env.csp_sig = Some(credential.signature.clone());
+        Ok(env)
     }
 
     /// Test hook: flips one byte of `ct_i` for every warden in `indices` after building, then

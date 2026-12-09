@@ -13,6 +13,7 @@ use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
+use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::{
@@ -92,6 +93,8 @@ pub struct Election {
     pub data: ElectionData,
     /// The tally the counted ballots' values give (`Failed(Inconsistent)` publishes none).
     pub expected_tally: Vec<u64>,
+    /// CSP mode: the key that signed every logged envelope's credential (weight 1).
+    pub csp: Option<UserSigningKey>,
 }
 
 static ELECTION: OnceLock<Election> = OnceLock::new();
@@ -211,6 +214,12 @@ fn last_package(
 }
 
 pub fn build_election(last: Last) -> Election {
+    build_election_with(last, None)
+}
+
+/// [`build_election`], in CSP mode with `max_voters` when `csp_max` is set: no census, and each
+/// logged envelope carries a weight-1 credential. The four voters may be over the cap.
+pub fn build_election_with(last: Last, csp_max: Option<u32>) -> Election {
     let mut r = rng(7);
     let organizer = UserSigningKey::generate(&mut r);
     let voters: Vec<UserSigningKey> = (0..4).map(voter_sk).collect();
@@ -242,6 +251,22 @@ pub fn build_election(last: Last) -> Election {
         committee: (0..usize::from(NU))
             .map(|i| warden_id(&warden_sk(i).public_key()))
             .collect(),
+    };
+    let mut params = params;
+    let csp = csp_max.map(|max_voters| {
+        let csp = UserSigningKey::from_seed(&[0xC5; 32]);
+        params.eligibility = Eligibility::Csp {
+            csp_pk: CspPublicKey::from_user_key(&csp.public_key()),
+            max_voters,
+        };
+        census.clear();
+        csp
+    });
+    // The fixture counts the log whatever the cap; the verifier is what checks it.
+    let mut uncapped = params.clone();
+    uncapped.eligibility = Eligibility::Census {
+        root: [0; 32],
+        size: 100,
     };
     let wardens: Vec<WardenSigningKey> = (0..usize::from(NU)).map(warden_sk).collect();
     let seeds: Vec<KemSeed> = (0..NU).map(|_| KemSeed::generate(&mut r)).collect();
@@ -377,7 +402,7 @@ pub fn build_election(last: Last) -> Election {
             });
         }
     }
-    let counted = counted_set(&params, &logged, &set.as_set()).unwrap();
+    let counted = counted_set(&uncapped, &logged, &set.as_set()).unwrap();
     let csd = counted_set_digest(&params.election_id, &counted);
     // Final packages: voter 0 [1, 2], voter 1 re-votes votes[3] = [7, 8], voter 2 is excluded,
     // voter 3 [9, 10] (field 0 is 1009 with `OverMax`).
@@ -434,7 +459,15 @@ pub fn build_election(last: Last) -> Election {
         .iter()
         .map(|pkgs| {
             pkgs.iter()
-                .map(|p| signed_by_its_voter(&voters, p, &mut sr))
+                .map(|p| {
+                    let mut env = signed_by_its_voter(&voters, p, &mut sr);
+                    if let Some(csp) = &csp {
+                        let vid: [u8; 32] = p[33..65].try_into().unwrap();
+                        let tuple = credential_tuple(&params.election_id, &vid, 1);
+                        env.csp_sig = Some(csp.sign(st::CSP_CREDENTIAL, &tuple, &mut sr).unwrap());
+                    }
+                    env
+                })
                 .collect()
         })
         .collect();
@@ -466,6 +499,7 @@ pub fn build_election(last: Last) -> Election {
         csd,
         data,
         expected_tally,
+        csp,
     }
 }
 

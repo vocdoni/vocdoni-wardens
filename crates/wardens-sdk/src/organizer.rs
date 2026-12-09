@@ -7,6 +7,7 @@ use wardens_crypto::{UserSigningKey, os_rng, random_bytes};
 use wardens_protocol::ElectionId;
 use wardens_protocol::WardenId;
 use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::credential::CspPublicKey;
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
     TrustedWardens, census_root, compute_election_id, sign_close, sign_create, sign_extend,
@@ -73,6 +74,35 @@ impl Organizer {
                 "census lists a voter with two weights",
             ));
         }
+        let eligibility = Eligibility::Census {
+            root: census_root(&census)?,
+            size: u32::try_from(census.len())
+                .map_err(|_| SdkError::InvalidInput("census too large"))?,
+        };
+        self.create(spec, eligibility, census, trusted).await
+    }
+
+    /// A CSP election (README "CSP eligibility"): no census; a voter is eligible with a
+    /// credential of `csp_pk`, and at most `max_voters` distinct voters can vote. A verified
+    /// election's `ballot_rules` must be derived with `max_voters` as its voter cap.
+    pub async fn create_csp_election(
+        &self,
+        spec: ElectionSpec,
+        csp_pk: CspPublicKey,
+        max_voters: u32,
+        trusted: &TrustedWardens,
+    ) -> Result<ElectionParams, SdkError> {
+        let eligibility = Eligibility::Csp { csp_pk, max_voters };
+        self.create(spec, eligibility, Vec::new(), trusted).await
+    }
+
+    async fn create(
+        &self,
+        spec: ElectionSpec,
+        eligibility: Eligibility,
+        census: Vec<CensusEntry>,
+        trusted: &TrustedWardens,
+    ) -> Result<ElectionParams, SdkError> {
         let committee = match spec.committee {
             Some(c) => c,
             None => self.default_committee(spec.nu, trusted).await?,
@@ -98,11 +128,7 @@ impl Organizer {
                 0
             } | if spec.verified { FLAG_VERIFIED } else { 0 },
             organizer_pk,
-            eligibility: Eligibility::Census {
-                root: census_root(&census)?,
-                size: u32::try_from(census.len())
-                    .map_err(|_| SdkError::InvalidInput("census too large"))?,
-            },
+            eligibility,
             ballot_rules: spec.ballot_rules,
             committee,
         };
@@ -111,7 +137,9 @@ impl Organizer {
             .map_err(|_| SdkError::InvalidInput("system clock before the unix epoch"))?
             .as_secs();
         params.validate(trusted, Some(now))?;
-        params.check_census(&census)?;
+        if params.csp_key().is_none() {
+            params.check_census(&census)?;
+        }
         let organizer_sig = sign_create(&params, &self.sk, &mut rng)?;
         let resp = self
             .client

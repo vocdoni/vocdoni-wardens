@@ -1,6 +1,7 @@
 //! Typed SDK errors.
 use thiserror::Error;
 use wardens_crypto::CryptoError;
+use wardens_protocol::credential::CredentialError;
 use wardens_protocol::error::{
     CeremonyError, CustodyError, DecodeError, PackageError, ParamsError, TallyError,
 };
@@ -136,6 +137,8 @@ pub enum SdkError {
     TrustedFile(String),
     #[error("invalid input: {0}")]
     InvalidInput(&'static str),
+    #[error("credential: {0}")]
+    Credential(#[from] CredentialError),
     #[error("committee needs {needed} trusted connected wardens, hub reports {available}")]
     CommitteeUnavailable { needed: usize, available: usize },
     #[error("the election has no key set yet")]

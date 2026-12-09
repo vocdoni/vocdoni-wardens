@@ -32,6 +32,7 @@ use crate::error::{NotCounted, ReceiptError, SdkError, VerifyError};
 #[derive(Clone, Debug)]
 pub struct ElectionData {
     pub key_set: ElectionKeySet,
+    /// Empty in CSP mode, which has no census.
     pub census: Vec<CensusEntry>,
     pub log: Vec<LogEntryInfo>,
     /// The envelopes of every logged batch, in log order: voter keys and signatures always,
@@ -225,7 +226,10 @@ fn verify_inner(
         .map_err(VerifyError::KeySet)?;
     let params = &vks.params;
     let eid = &params.election_id;
-    params.check_census(&data.census)?;
+    // A CSP election has no census: any census data with it is refused.
+    if params.csp_key().is_none() || !data.census.is_empty() {
+        params.check_census(&data.census)?;
+    }
 
     if data.manifest.election_id != *eid {
         return Err(VerifyError::WrongElection);
@@ -898,9 +902,14 @@ async fn fetch_data(
             client.batch_packages(id, e.batch_no).await?.envelopes
         });
     }
+    // A CSP election has no census: its ballots carry their credentials.
+    let census = match key_set.params.csp_key() {
+        Some(_) => Vec::new(),
+        None => client.census(id).await?,
+    };
     let data = ElectionData {
         key_set,
-        census: client.census(id).await?,
+        census,
         log,
         batches,
         manifest,
