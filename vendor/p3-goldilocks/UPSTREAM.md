@@ -21,3 +21,4 @@ the Poseidon removals below, so that `p3-poseidon1`/`p3-poseidon2` stay out of `
 Rewritten: `publish = false`, no bins, examples or benches, and no `p3-poseidon1`/`p3-poseidon2`
 dependencies. The script checks that the `[dependencies]` names equal upstream's minus those two.
 `CHANGELOG.md` is byte-identical to upstream.
+The crate archive ships no license files; `LICENSE-MIT` and `LICENSE-APACHE` are copied from the Plonky3 repository (MIT OR Apache-2.0, as in `Cargo.toml`).

@@ -3,6 +3,7 @@ name = "wardens-node"
 description = "Warden node of the wardens PoC: key ceremonies, custody, catch-up, tally"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 

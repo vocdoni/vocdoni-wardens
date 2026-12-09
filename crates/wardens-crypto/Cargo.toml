@@ -3,6 +3,7 @@ name = "wardens-crypto"
 description = "IO-free cryptographic primitives for the wardens PoC"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 

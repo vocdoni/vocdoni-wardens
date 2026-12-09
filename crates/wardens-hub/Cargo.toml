@@ -3,6 +3,7 @@ name = "wardens-hub"
 description = "Wardens hub of the Shamir wardens PoC: registry, HTTP API, warden sessions, batch log, tally"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 

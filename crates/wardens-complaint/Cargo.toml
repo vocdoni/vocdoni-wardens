@@ -3,6 +3,7 @@ name = "wardens-complaint"
 description = "Zero-knowledge proof of a warden's ML-KEM-768 decapsulation seed or implicit rejection (proven complaint)"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 

@@ -3,6 +3,7 @@ name = "csp"
 description = "Post-quantum credential service provider library: ML-DSA-65 credentials and pluggable conditions"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 

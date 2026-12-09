@@ -3,12 +3,13 @@ name = "wardens-verified"
 description = "Production hub and warden binaries for verified elections: the stock wardens daemons with the ballot STARK validator and complaint proofs injected"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# Multithreaded complaint proving; recommended for deployments (README "Running a verified
-# deployment"). Not default, so workspace tests stay single-threaded.
+# Multithreaded complaint proving; recommended for deployments (README.md "Running a
+# verified deployment"). Not default, so workspace tests stay single-threaded.
 parallel = ["wardens-complaint/parallel"]
 
 [dependencies]

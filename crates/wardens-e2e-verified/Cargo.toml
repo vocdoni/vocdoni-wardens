@@ -3,6 +3,7 @@ name = "wardens-e2e-verified"
 description = "End-to-end tests of verified elections: weighted census, ballot proofs, hub and warden admission, proven complaints and the checked aggregate openings"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 

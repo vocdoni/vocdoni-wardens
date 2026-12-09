@@ -3,6 +3,7 @@ name = "wardens-circuit"
 description = "Plonky3 tables, trace generation, prover and verifier for the per-ballot STARK"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 

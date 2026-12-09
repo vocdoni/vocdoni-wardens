@@ -27,9 +27,10 @@ echo "$SHA  $CRATE" | sha256sum -c --quiet - || die "sha256 mismatch for $CRATE 
 mkdir "$WORK/upstream"
 tar -xzf "$CRATE" -C "$WORK/upstream" --strip-components=1
 
-# Vendored tree: only these files besides src/; the changelog is byte-identical.
+# Vendored tree: only these files besides src/ (the license texts come from the Plonky3 repo,
+# the crate ships none); the changelog is byte-identical.
 FILES="$(cd "$V" && find . -type f ! -path './src/*' | LC_ALL=C sort | tr '\n' ' ')"
-[ "$FILES" = "./CHANGELOG.md ./Cargo.toml ./UPSTREAM.md ./upstream-src.diff " ] \
+[ "$FILES" = "./CHANGELOG.md ./Cargo.toml ./LICENSE-APACHE ./LICENSE-MIT ./UPSTREAM.md ./upstream-src.diff " ] \
   || die "unexpected vendored files: $FILES"
 cmp "$WORK/upstream/CHANGELOG.md" "$V/CHANGELOG.md" || die "CHANGELOG.md differs from upstream"
 
