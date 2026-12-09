@@ -158,7 +158,6 @@ dependencies = [
  "postcard",
  "rand 0.10.4",
  "serde",
- "shake",
  "thiserror",
  "wardens-crypto",
  "wardens-protocol",
