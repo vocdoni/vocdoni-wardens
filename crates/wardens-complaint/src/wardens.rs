@@ -82,7 +82,7 @@ mod tests {
         ComplaintProver as _, ComplaintVerifier as _, decode_complaint, encode_complaint,
     };
     use wardens_protocol::package::Package;
-    use wardens_protocol::params::{FLAG_VERIFIED, PARAMS_VERSION};
+    use wardens_protocol::params::{Eligibility, FLAG_VERIFIED, PARAMS_VERSION};
 
     use super::*;
 
@@ -103,8 +103,10 @@ mod tests {
             end: 600,
             flags: FLAG_VERIFIED,
             organizer_pk: vec![],
-            census_root: [0; 32],
-            census_size: 4,
+            eligibility: Eligibility::Census {
+                root: [0; 32],
+                size: 4,
+            },
             ballot_rules: [0; 32],
             committee: vec![],
         }
@@ -138,6 +140,7 @@ mod tests {
             election_id: p.election_id,
             voter_id: [voter; 32],
             nonce: [0x0A; 32],
+            weight: 1,
             cts: vec![ct.clone(); usize::from(p.nu)],
             commitments: vec![c; usize::from(p.nu)],
         }

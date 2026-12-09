@@ -1,6 +1,7 @@
 //! D2 validation, census, canonical params, organizer signatures. AC-U8 (committee), AC-U4 decoders.
 mod common;
 use common::*;
+use wardens_protocol::credential::CspPublicKey;
 use wardens_protocol::error::ParamsError;
 use wardens_protocol::params::*;
 
@@ -53,9 +54,11 @@ fn params_bounds_are_enforced() {
         m(&mut p);
         assert_eq!(p.validate(t, Some(1_500)), Err(e));
     };
-    // Versions without public weights (1) or ballot rules (2), and any later one, are refused.
+    // Versions without public weights (1), ballot rules (2) or eligibility modes (4), and any
+    // later one, are refused.
     check(&|p| p.version = 1, ParamsError::Version);
     check(&|p| p.version = 2, ParamsError::Version);
+    check(&|p| p.version = 4, ParamsError::Version);
     check(&|p| p.version = PARAMS_VERSION + 1, ParamsError::Version);
     check(&|p| p.nu = 17, ParamsError::Nu);
     check(&|p| p.theta = 4, ParamsError::Theta);
@@ -63,10 +66,27 @@ fn params_bounds_are_enforced() {
     check(&|p| p.quorum_q = 1, ParamsError::Quorum);
     check(&|p| p.quorum_q = 4, ParamsError::Quorum);
     check(&|p| p.num_fields = 0, ParamsError::NumFields);
-    check(&|p| p.num_fields = 17, ParamsError::NumFields);
+    check(&|p| p.num_fields = MAX_FIELDS + 1, ParamsError::NumFields);
     check(&|p| p.flags = 0x04, ParamsError::Flags);
     check(&|p| p.max_value = 0, ParamsError::MaxValue);
-    check(&|p| p.census_size = 0, ParamsError::CensusSize);
+    check(
+        &|p| {
+            p.eligibility = Eligibility::Census {
+                root: [0; 32],
+                size: 0,
+            }
+        },
+        ParamsError::VoterCap,
+    );
+    check(
+        &|p| {
+            p.eligibility = Eligibility::Census {
+                root: [0; 32],
+                size: MAX_CENSUS + 1,
+            }
+        },
+        ParamsError::VoterCap,
+    );
     check(&|p| p.max_value = u64::MAX / 2, ParamsError::TallyOverflow);
     check(&|p| p.start = p.end, ParamsError::Window);
     check(
@@ -105,8 +125,8 @@ fn params_bounds_are_enforced() {
 #[test]
 fn old_params_versions_are_refused() {
     let f = fixture(3, 2, 2, 1, 1, 30);
-    assert_eq!(PARAMS_VERSION, 4);
-    for version in [1u8, 2, 3] {
+    assert_eq!(PARAMS_VERSION, 5);
+    for version in [1u8, 2, 3, 4] {
         let mut p = f.params.clone();
         p.version = version;
         assert_eq!(p.validate(&f.trusted, None), Err(ParamsError::Version));
@@ -179,7 +199,10 @@ fn census_weights_are_bound_by_the_root() {
     verified.flags |= FLAG_VERIFIED;
     let mut census = unit_census(&f.census);
     census[1].weight = 3;
-    verified.census_root = census_root(&census).unwrap();
+    verified.eligibility = Eligibility::Census {
+        root: census_root(&census).unwrap(),
+        size: 3,
+    };
     verified.check_census(&census).unwrap();
     // Same ids, one weight changed: another root.
     let mut changed = census.clone();
@@ -200,6 +223,33 @@ fn census_weights_are_bound_by_the_root() {
         unverified.check_census(&census),
         Err(ParamsError::CensusWeight)
     );
+    // At creation the weights are also bound by what the ballot proofs carry.
+    for (max, want) in [
+        (None, Ok(())),
+        (Some(3), Ok(())),
+        (Some(2), Err(ParamsError::AboveMaxWeight(2))),
+    ] {
+        assert_eq!(
+            verified.check_creation_census(&census, max),
+            want,
+            "{max:?}"
+        );
+    }
+    assert_eq!(
+        verified.check_creation_census(&changed, None),
+        Err(ParamsError::CensusWeight)
+    );
+    // A CSP election is created with no census.
+    let mut csp = verified.clone();
+    csp.eligibility = Eligibility::Csp {
+        csp_pk: csp_key(9),
+        max_voters: 3,
+    };
+    assert_eq!(csp.check_creation_census(&[], Some(1)), Ok(()));
+    assert_eq!(
+        csp.check_creation_census(&census[..1], None),
+        Err(ParamsError::CensusMismatch)
+    );
 }
 
 #[test]
@@ -208,7 +258,7 @@ fn canonical_params_round_trip_and_strict_decode() {
     let c = f.params.canonical();
     assert_eq!(
         c.len(),
-        1 + 32 + 32 + 4 + 8 * 3 + 1 + 4 + 1952 + 32 + 4 + 32 + 32 * 3
+        1 + 32 + 32 + 4 + 8 * 3 + 1 + 4 + 1952 + 1 + 32 + 4 + 32 + 32 * 3
     );
     assert_eq!(ElectionParams::decode_canonical(&c).unwrap(), f.params);
     assert!(ElectionParams::decode_canonical(&c[..c.len() - 1]).is_err());
@@ -223,6 +273,87 @@ fn canonical_params_round_trip_and_strict_decode() {
         ElectionParams::decode_canonical(&huge),
         Err(wardens_protocol::error::DecodeError::LengthTooLarge { .. })
     ));
+}
+
+fn csp_key(seed: u8) -> CspPublicKey {
+    CspPublicKey::from_user_key(
+        &wardens_crypto::UserSigningKey::from_seed(&[seed; 32]).public_key(),
+    )
+}
+
+/// CSP mode: `0x02 || csp_pk || max_voters` round-trips; the cap is `max_voters`, bounded like a
+/// census size and in the tally overflow check; a CSP election has no census.
+#[test]
+fn csp_params_validate_and_round_trip() {
+    let f = fixture(3, 2, 2, 1, 2, 8);
+    let mut p = f.params.clone();
+    p.eligibility = Eligibility::Csp {
+        csp_pk: csp_key(9),
+        max_voters: 1000,
+    };
+    p.validate(&f.trusted, Some(1_500)).unwrap();
+    assert_eq!(p.voter_cap(), 1000);
+    assert_eq!(p.csp_key(), Some(&csp_key(9)));
+    assert_eq!(f.params.csp_key(), None);
+    let c = p.canonical();
+    let off = 1 + 32 + 32 + 4 + 24 + 1 + 4 + 1952;
+    assert_eq!(c[off], ELIGIBILITY_CSP);
+    assert_eq!(&c[off + 1..off + 1 + 1952], csp_key(9).as_bytes());
+    assert_eq!(&c[off + 1953..off + 1957], &1000u32.to_le_bytes());
+    assert_eq!(ElectionParams::decode_canonical(&c).unwrap(), p);
+    assert_ne!(p.digest(), f.params.digest());
+    assert_eq!(p.check_census(&[]), Err(ParamsError::CensusMismatch));
+    let mut zero = p.clone();
+    zero.eligibility = Eligibility::Csp {
+        csp_pk: csp_key(9),
+        max_voters: 0,
+    };
+    assert_eq!(zero.validate(&f.trusted, None), Err(ParamsError::VoterCap));
+    let mut over = p.clone();
+    over.eligibility = Eligibility::Csp {
+        csp_pk: csp_key(9),
+        max_voters: MAX_CENSUS + 1,
+    };
+    assert_eq!(over.validate(&f.trusted, None), Err(ParamsError::VoterCap));
+    let mut wide = p.clone();
+    wide.max_value = wardens_crypto::P / 1000 + 1;
+    assert_eq!(
+        wide.validate(&f.trusted, None),
+        Err(ParamsError::TallyOverflow)
+    );
+}
+
+/// An unknown eligibility tag, a CSP key one byte short or long, and truncation are refused.
+#[test]
+fn eligibility_decoding_is_strict() {
+    let f = fixture(3, 2, 2, 1, 2, 9);
+    let mut p = f.params.clone();
+    p.eligibility = Eligibility::Csp {
+        csp_pk: csp_key(9),
+        max_voters: 7,
+    };
+    let c = p.canonical();
+    let off = 1 + 32 + 32 + 4 + 24 + 1 + 4 + 1952;
+    for tag in [0x00, 0x03, 0xff] {
+        let mut bad = c.clone();
+        bad[off] = tag;
+        assert_eq!(
+            ElectionParams::decode_canonical(&bad),
+            Err(wardens_protocol::error::DecodeError::InvalidValue(
+                "eligibility tag"
+            )),
+            "{tag}"
+        );
+    }
+    let mut short = c.clone();
+    short.remove(off + 1);
+    assert!(ElectionParams::decode_canonical(&short).is_err());
+    let mut long = c.clone();
+    long.insert(off + 1, 0);
+    assert!(ElectionParams::decode_canonical(&long).is_err());
+    let census = f.params.canonical();
+    assert_eq!(census[off], ELIGIBILITY_CENSUS);
+    assert!(ElectionParams::decode_canonical(&census[..off + 1 + 32]).is_err());
 }
 
 #[test]

@@ -123,15 +123,19 @@ impl<A: HubApi> Node<A> {
                 )));
             }
             let core = self.core.clone();
-            let params = row.params.clone();
+            let params = self.core.with_csp_key(row.params.clone());
             let rows = blocking(move || {
-                let census = core.batch_census(&eid, &b.envelopes)?;
-                check_batch(&params, &census, core.validator.as_deref(), &b.envelopes).map_err(
-                    |e| {
-                        core.metrics.batch_refused();
-                        verify_err(format!("batch {n}: {e}"))
-                    },
-                )?;
+                let census = core.batch_census(&params, &b.envelopes)?;
+                check_batch(
+                    &params,
+                    census.as_ref(),
+                    core.validator.as_deref(),
+                    &b.envelopes,
+                )
+                .map_err(|e| {
+                    core.metrics.batch_refused();
+                    verify_err(format!("batch {n}: {e}"))
+                })?;
                 let packages: Vec<Vec<u8>> = b.envelopes.into_iter().map(|e| e.package).collect();
                 b.entry
                     .cert
@@ -140,8 +144,9 @@ impl<A: HubApi> Node<A> {
                 Ok(package_rows(packages).1)
             })
             .await?;
+            let cap = row.params.voter_cap();
             self.core
-                .db(move |c| store::store_committed(c, &eid, &entry, &rows))
+                .db(move |c| store::store_committed(c, &eid, &entry, &rows, cap))
                 .await
                 .inspect_err(|e| self.core.count_refusal(e))?;
             self.core.spawn_open(eid, Some(n));

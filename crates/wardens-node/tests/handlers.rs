@@ -12,7 +12,7 @@ use wardens_protocol::package::{parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    ExclusionSet, PartialResult, compute_tally, exclusion_digest, select_counted,
+    ExclusionSet, PartialResult, compute_tally, counted_set, exclusion_digest,
 };
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, encode, hex32};
 
@@ -49,7 +49,8 @@ fn node_secrets_for(e: &Election, seed: &[u8; 64], pkg: &[u8]) -> (Vec<u8>, [u8;
 fn counted_bytes(h: &Harness, set: &ExclusionSet) -> Vec<Vec<u8>> {
     let logged = h.logged();
     let log: Vec<_> = logged.iter().map(|(p, _)| *p).collect();
-    select_counted(&log, &set.as_set())
+    counted_set(&h.e.params, &log, &set.as_set())
+        .unwrap()
         .iter()
         .map(|c| logged.iter().find(|(p, _)| p == c).unwrap().1.clone())
         .collect()
@@ -59,7 +60,10 @@ fn counted_bytes(h: &Harness, set: &ExclusionSet) -> Vec<Vec<u8>> {
 fn check_against(h: &Harness, p: &PartialResult, set: &ExclusionSet) -> Result<(), TallyError> {
     let logged = h.logged();
     let log: Vec<_> = logged.iter().map(|(p, _)| *p).collect();
-    let csd = counted_set_digest(&h.e.eid(), &select_counted(&log, &set.as_set()));
+    let csd = counted_set_digest(
+        &h.e.eid(),
+        &counted_set(&h.e.params, &log, &set.as_set()).unwrap(),
+    );
     let sums = h.e.commitment_sums(&counted_bytes(h, set));
     p.check_aggregate(&h.e.params, &h.e.matrix, &csd, &sums)
 }
@@ -1556,4 +1560,37 @@ async fn a_ceremony_the_validator_does_not_serve_is_refused() {
     assert_eq!(err_code(r), ErrorCode::InvalidParams);
     assert!(read_node_seed(&h.dir, &h.e.eid()).is_none());
     assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
+}
+
+/// A log over the voter cap, here written into the store past every custody check, has no
+/// counted set: the warden signs neither a partial nor an abstain for the election.
+#[tokio::test]
+async fn a_log_over_the_voter_cap_publishes_nothing() {
+    let mut h = Harness::new("over_cap", election(&[0, 1, 2], 2, 2, 1, 2, 39));
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[1])];
+    h.commit(batch).await;
+    let outsider = wardens_crypto::UserSigningKey::from_seed(&[0x77; 32]);
+    let vid = wardens_protocol::params::voter_id(outsider.public_key().as_bytes());
+    let vks = h.vks.clone().unwrap();
+    let pkg =
+        wardens_protocol::package::build_package(&vks, &h.e.matrix, &vid, 1, &[1], &mut h.rng)
+            .unwrap();
+    let entry = h.hub_commit(vec![pkg.clone()], vec![], &[2, 3]);
+    let row = wardens_node::store::PackageRow {
+        digest: pkg_digest(&pkg),
+        voter_id: vid,
+        nonce: pkg[65..97].try_into().ok(),
+        bytes: pkg,
+    };
+    wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &[row], u32::MAX)
+        .unwrap();
+    let report = h.tally_start().await;
+    let set = h.freeze(&[report]);
+    let reply = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    assert!(
+        matches!(&reply, Some(WardenToHub::Error { detail, .. }) if detail.contains("voter cap")),
+        "{reply:?}"
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 }

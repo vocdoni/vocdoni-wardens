@@ -26,8 +26,9 @@ use wardens_protocol::package::{
     BallotEnvelope, PackageLayout, build_package_with_witness, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, parse_warden_list, sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
+    census_root, compute_election_id, parse_warden_list, sign_close, sign_create, voter_id,
+    warden_id,
 };
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::validator::NoProofValidator;
@@ -90,7 +91,8 @@ fn bad_ballot(
     let lanes = p.packing().pack(&p.mode, votes, weight).expect("pack");
     let vid = voter_id(sk.public_key().as_bytes());
     let (mut bytes, witness) =
-        build_package_with_witness(keys, circuit.matrix(), &vid, &lanes, rng).expect("package");
+        build_package_with_witness(keys, circuit.matrix(), &vid, weight, &lanes, rng)
+            .expect("package");
     let (ct, _) = keys.eks[0].encaps(rng);
     let r = PackageLayout::new(&p.wardens).ct_range(1).expect("index");
     bytes[r].copy_from_slice(ct.as_bytes());
@@ -210,8 +212,10 @@ fn election(rng: &mut StdRng, committee: &[WardenId], weights: &[u64], flags: u8
         end: start + 600,
         flags,
         organizer_pk,
-        census_root: census_root(&census).expect("census root"),
-        census_size,
+        eligibility: Eligibility::Census {
+            root: census_root(&census).expect("census root"),
+            size: census_size,
+        },
         ballot_rules: ballot_rules(&mode(), 3, census_size).expect("rules"),
         committee: committee.to_vec(),
     };

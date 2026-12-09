@@ -16,12 +16,14 @@ use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{UserSigningKey, WardenPublicKey, WardenSigningKey};
 use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
 use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::package::{BallotEnvelope, build_package, build_package_from_shares};
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, PARAMS_VERSION, TrustedWardens, census_root, compute_election_id,
-    sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tags;
 use wardens_protocol::wire::{
     ApiError, CloseElection, CreateElection, ElectionInfo, SubmitBatch, decode, encode, routes,
 };
@@ -273,6 +275,8 @@ pub struct Org {
     pub census: Vec<VoterId>,
     pub params: ElectionParams,
     pub rng: ChaCha20Rng,
+    /// CSP mode: the CSP key that signs every voter's credential (weight 1).
+    pub csp: Option<UserSigningKey>,
     /// The matrix of the election it was expanded for.
     matrix: Option<(ElectionId, Matrix)>,
 }
@@ -332,8 +336,10 @@ impl Org {
             end: spec.end,
             flags: 0,
             organizer_pk,
-            census_root: census_root(&unit_census(&census)).unwrap(),
-            census_size: census.len() as u32,
+            eligibility: Eligibility::Census {
+                root: census_root(&unit_census(&census)).unwrap(),
+                size: census.len() as u32,
+            },
             ballot_rules: [0x52; 32],
             committee: spec.committee.iter().map(|&i| wid(i)).collect(),
         };
@@ -343,8 +349,31 @@ impl Org {
             census,
             params,
             rng: r,
+            csp: None,
             matrix: None,
         }
+    }
+
+    /// [`Org::new`] in CSP mode: no census, at most `max_voters` distinct voters, and every
+    /// ballot carries a weight-1 credential of a fixed CSP key.
+    pub fn new_csp(seed: u64, spec: &ElectionSpec, max_voters: u32) -> Org {
+        let mut org = Org::new(seed, spec);
+        let csp = UserSigningKey::from_seed(&[0xC5; 32]);
+        org.params.eligibility = Eligibility::Csp {
+            csp_pk: CspPublicKey::from_user_key(&csp.public_key()),
+            max_voters,
+        };
+        org.csp = Some(csp);
+        org
+    }
+
+    /// The CSP signature over `(eid, voter v, weight)`.
+    pub fn credential(&mut self, v: usize, weight: u64) -> Vec<u8> {
+        let vid = voter_id(self.voters[v].public_key().as_bytes());
+        let tuple = credential_tuple(&self.eid(), &vid, weight);
+        let csp = self.csp.as_ref().expect("CSP mode");
+        csp.sign(tags::sig::CSP_CREDENTIAL, &tuple, &mut self.rng)
+            .unwrap()
     }
 
     /// The election's matrix, expanded once (tests may change `params` after `new`).
@@ -364,7 +393,11 @@ impl Org {
         CreateElection {
             organizer_sig: sign_create(&self.params, &self.sk, &mut self.rng).unwrap(),
             params: self.params.clone(),
-            census: unit_census(&self.census),
+            census: if self.csp.is_some() {
+                Vec::new()
+            } else {
+                unit_census(&self.census)
+            },
         }
     }
 
@@ -375,13 +408,17 @@ impl Org {
         }
     }
 
-    /// One ballot of voter `v` with `votes`.
+    /// One ballot of voter `v` with `votes`, with its credential in CSP mode.
     pub fn ballot(&mut self, vks: &VerifiedKeySet, v: usize, votes: &[u64]) -> BallotEnvelope {
         let sk = &self.voters[v];
         let vid = voter_id(sk.public_key().as_bytes());
         let matrix = self.matrix();
-        let pkg = build_package(vks, &matrix, &vid, votes, &mut self.rng).unwrap();
-        BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap()
+        let pkg = build_package(vks, &matrix, &vid, 1, votes, &mut self.rng).unwrap();
+        let mut env = BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap();
+        if self.csp.is_some() {
+            env.csp_sig = Some(self.credential(v, 1));
+        }
+        env
     }
 
     /// A ballot of voter `v` whose shares are `shares[warden][field]`, on no common polynomial
@@ -405,7 +442,7 @@ impl Org {
             })
             .collect();
         let (pkg, _, _) =
-            build_package_from_shares(vks, &matrix, &vid, &shares, &mut self.rng).unwrap();
+            build_package_from_shares(vks, &matrix, &vid, 1, &shares, &mut self.rng).unwrap();
         BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap()
     }
 

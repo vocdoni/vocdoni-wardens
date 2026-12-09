@@ -16,7 +16,7 @@ use rand::{RngExt, SeedableRng};
 use wardens_ballot::mode::BallotMode;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::public::LayoutError;
-use wardens_ballot::testing::{Fixture, fixture};
+use wardens_ballot::testing::{Fixture, fixture, fixture_with_census};
 use wardens_crypto::lattice::{self as lat, BOUND, D, Matrix, R_LEN, RANK, ROWS};
 use wardens_crypto::{Fp, eval_poly};
 use wardens_protocol::package::{Package, PackageWitness, build_package_with_witness, check_share};
@@ -32,7 +32,7 @@ use crate::groups::with_disabled;
 use crate::ring::{CHUNK, CHUNKS, Ntt, STAGES, b_hat, b0_hat, inverse_rows, lift, stage_cuts, val};
 use crate::security::{bounds, measured_instance};
 use crate::stark::{self, StarkError};
-use crate::tables::ballot::{BUS_BALLOT, ballot_trace};
+use crate::tables::ballot::{BAL_RANGE, BAL_UNIQ, BUS_BALLOT, ballot_trace, fill_trace};
 use crate::tables::ntt::{NTT_RANGE, NTT_SEND, NTT_STAGE, NttAir, ntt_trace};
 use crate::tables::prod::{
     PROD_ACC, PROD_BALLOT, PROD_CARRY, PROD_RECV, PROD_T0, PROD_T1, PROD_W, ProdAir, prod_trace,
@@ -377,7 +377,7 @@ fn proof_for_another_election_is_refused() {
     let mut rng = StdRng::seed_from_u64(5);
     let vid = fb.voter_id(1);
     let (bytes, w) =
-        build_package_with_witness(&fb.keys, &a.f.matrix, &vid, &lanes, &mut rng).unwrap();
+        build_package_with_witness(&fb.keys, &a.f.matrix, &vid, WEIGHT, &lanes, &mut rng).unwrap();
     let pkg = wardens_protocol::package::parse_package(&fb.policy.wardens, &bytes).unwrap();
     let res = b.prove(&cfg, &pkg, &w, WEIGHT);
     assert!(
@@ -402,6 +402,134 @@ fn old_proof_versions_are_refused() {
             "{v:#x}: {res:?}"
         );
     }
+}
+
+/// At a field or lane maximum, with a census of `census` (which fixes the packing): the honest
+/// ballot proves and verifies (not under another weight), and `cheat`, packed and shared
+/// honestly, is refused natively and, proved anyway, rejected by `group` alone.
+fn limit_case(
+    mode: BallotMode,
+    (max_weight, weight, lanes, census): (u64, u64, u8, u32),
+    honest: &[u64],
+    cheat: &[u64],
+    group: &'static str,
+) {
+    let seed = u64::from(mode.num_fields);
+    let f = fixture_with_census(5, 3, mode, max_weight, 4, census, seed);
+    assert_eq!(f.policy.packing().lanes, lanes);
+    let circuit = circuit_of(&f);
+    let cfg = ProverConfig::from_os().unwrap();
+    let (_, pkg, w) = f.ballot(1, honest, weight, &mut StdRng::seed_from_u64(24));
+    let bytes = circuit.prove(&cfg, &pkg, &w, weight).unwrap();
+    circuit.verify(&pkg, weight, &bytes).unwrap();
+    assert!(circuit.verify(&pkg, weight + 1, &bytes).is_err());
+
+    let (_, pkg, w) = f.ballot(1, cheat, weight, &mut StdRng::seed_from_u64(25));
+    let res = circuit.prove(&cfg, &pkg, &w, weight);
+    assert!(
+        matches!(res, Err(ProveError::Witness(WitnessError::Ballot(_)))),
+        "{res:?}"
+    );
+    let c = Case { f, circuit, pkg, w };
+    let Table::Ballot(ballot) = &c.tables()[0] else {
+        unreachable!()
+    };
+    let r = c.lifted();
+    let (ntt, hats) = ntt_trace(c.ntt(), &r);
+    let zeros = (c.ntt().height() - r.len() / D) * D;
+    let traces = vec![
+        fill_trace(ballot, cheat, weight),
+        ntt,
+        prod_trace(c.prod(), &hats, &c.w.coeffs, weight),
+        range_of(&r, zeros),
+    ];
+    let cheat = (traces, c.pvs(&c.pkg, weight));
+    assert_rejected(&c, &cheat, OOD);
+    assert_killed_by(&[group], &c, &cheat);
+}
+
+/// `MAX_LANES`: 24 unique cubic weighted fields, one lane per field (`B = 40` at census 4); a
+/// duplicate value is rejected by `BAL-UNIQ`.
+#[test]
+fn twenty_four_lanes_prove_and_a_duplicate_is_rejected() {
+    let mode = BallotMode {
+        num_fields: 24,
+        min_value: 0,
+        max_value: 255,
+        unique_values: true,
+        cost_exponent: 3,
+        max_value_sum: 24 * 255u64.pow(3),
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: true,
+    };
+    let honest: Vec<u64> = (0..24).map(|j| 255 - 11 * j).collect();
+    let mut dup = honest.clone();
+    dup[23] = dup[0];
+    let weight = (1 << 30) - 3;
+    limit_case(mode, (1 << 30, weight, 24, 4), &honest, &dup, BAL_UNIQ);
+}
+
+/// `MAX_UNIQUE_FIELDS`: 32 unique weighted fields in 16 lanes (`B = 30` at census 4); a
+/// duplicate value is rejected by `BAL-UNIQ`.
+#[test]
+fn thirty_two_unique_fields_prove_and_a_duplicate_is_rejected() {
+    let mode = BallotMode {
+        num_fields: 32,
+        min_value: 0,
+        max_value: 255,
+        unique_values: true,
+        cost_exponent: 1,
+        max_value_sum: 32 * 255,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: true,
+    };
+    let honest: Vec<u64> = (0..32).map(|j| 255 - 7 * j).collect();
+    let mut dup = honest.clone();
+    dup[31] = dup[0];
+    limit_case(mode, (1 << 20, 1000, 16, 4), &honest, &dup, BAL_UNIQ);
+}
+
+/// 64 approval fields, `MAX_NUM_FIELDS`.
+fn approval_64() -> BallotMode {
+    BallotMode {
+        num_fields: 64,
+        min_value: 0,
+        max_value: 1,
+        unique_values: false,
+        cost_exponent: 1,
+        max_value_sum: 64,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: false,
+    }
+}
+
+/// `MAX_NUM_FIELDS` in 4 lanes (`B = 3` at census 4); a value above `max_value` in the last
+/// field is rejected by `BAL-RANGE`.
+#[test]
+fn sixty_four_fields_prove_and_a_value_above_the_maximum_is_rejected() {
+    let honest: Vec<u64> = (0..64).map(|j| j % 2).collect();
+    let mut above = honest.clone();
+    above[63] = 2;
+    limit_case(approval_64(), (1, 1, 4, 4), &honest, &above, BAL_RANGE);
+}
+
+/// `MAX_NUM_FIELDS` at a census of 10^6: 22 lanes (`B = 20`, three fields a lane), the shape
+/// of README "Parameters and limits"; a value above `max_value` in the first field is rejected.
+#[test]
+fn sixty_four_fields_in_twenty_two_lanes_prove_and_a_value_above_the_maximum_is_rejected() {
+    let honest: Vec<u64> = (0..64).map(|j| (j + 1) % 2).collect();
+    let mut above = honest.clone();
+    above[0] = 2;
+    limit_case(
+        approval_64(),
+        (1, 1, 22, 1_000_000),
+        &honest,
+        &above,
+        BAL_RANGE,
+    );
 }
 
 // --- the staged NTT and the lane functional ---

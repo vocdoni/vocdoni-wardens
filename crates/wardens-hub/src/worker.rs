@@ -586,9 +586,10 @@ impl Worker {
             .zip(batch.nonces.iter().copied())
             .collect();
         let verified = self.params.verified() && !readmission;
-        let (voters, max_rejected) = (
+        let (voters, max_rejected, cap) = (
             batch.voter_ids.clone(),
             self.app.config.max_rejected_per_voter,
+            self.params.voter_cap(),
         );
         let pre = self
             .app
@@ -610,6 +611,11 @@ impl Worker {
                             dups.push((p, AdmissionError::TooManyRejected));
                         }
                     }
+                }
+                // The voter cap, here only: this worker offers one batch at a time, so the log
+                // and the held packages it counts cannot change under it.
+                if dups.is_empty() {
+                    dups = store::cap_refusals(c, &eid, &voters, cap)?;
                 }
                 let head = store::log_len_and_head(c, &eid)?;
                 Ok((dups, head))
@@ -1381,14 +1387,14 @@ impl Worker {
             acks: inf.acks.values().cloned().collect(),
         };
         let log_head = log_head_next(&inf.prev_head, inf.batch_no, &inf.d_b);
-        let (eid, now) = (self.eid, now_ms());
+        let (eid, now, cap) = (self.eid, now_ms(), self.params.voter_cap());
         let (batch_no, d_b) = (inf.batch_no, inf.d_b);
         let c2 = cert.clone();
         let r = self
             .app
             .db
             .write(move |c| {
-                let dropped = store::commit_batch(c, &eid, &inf, &c2, &log_head, now)?;
+                let dropped = store::commit_batch(c, &eid, &inf, &c2, &log_head, now, cap)?;
                 Ok((dropped, store::warden_flags(c, &eid)?))
             })
             .await;
@@ -1613,7 +1619,7 @@ impl Worker {
         if let Some(c) = &self.close_ctx {
             return Ok(Some(c.clone()));
         }
-        let eid = self.eid;
+        let (eid, params) = (self.eid, self.params.clone());
         let r = self
             .app
             .db
@@ -1621,7 +1627,7 @@ impl Worker {
                 let Some(manifest) = store::stored_manifest(c, &eid)? else {
                     return Ok(None);
                 };
-                let finals = final_digests(&store::logged_packages(c, &eid)?);
+                let finals = final_digests(&params, &store::logged_packages(c, &eid)?)?;
                 Ok(Some(CloseCtx { manifest, finals }))
             })
             .await;
@@ -1918,7 +1924,7 @@ impl Worker {
     /// `Closing -> Tallying`: freeze `X`, push the stored `ExclusionSet`, or in a verified
     /// election store the counted-set digest and push the freeze request instead.
     async fn do_freeze(&mut self) -> Step {
-        let (eid, now) = (self.eid, now_ms());
+        let (eid, now, params) = (self.eid, now_ms(), self.params.clone());
         let verified = self.params.verified();
         let r = self
             .app
@@ -1926,7 +1932,7 @@ impl Worker {
             .write(move |c| {
                 if verified {
                     store::freeze_readys(c, &eid, now)?;
-                    store::ensure_freeze(c, &eid)?;
+                    store::ensure_freeze(c, &params)?;
                 } else {
                     store::freeze_exclusion_set(c, &eid, now)?;
                 }
@@ -2125,8 +2131,12 @@ impl Worker {
         if let Some(s) = &self.sums {
             return Ok(s.clone());
         }
-        let eid = self.eid;
-        let counted = self.app.db.read(move |c| store::counted(c, &eid)).await?;
+        let (eid, params) = (self.eid, self.params.clone());
+        let counted = self
+            .app
+            .db
+            .read(move |c| store::counted(c, &params))
+            .await?;
         let digest = counted_set_digest(&eid, &counted);
         let mut sums = CommitmentSums::new(&self.params);
         for chunk in counted.chunks(SUMS_CHUNK) {
@@ -2204,13 +2214,13 @@ impl Worker {
 
     /// Pushes the stored freeze request to `member` (in chunks if large).
     async fn push_freeze_request(&self, member: &WardenId) -> Step {
-        let eid = self.eid;
+        let (eid, params) = (self.eid, self.params.clone());
         let req = match self
             .app
             .db
             .write(move |c| {
                 // Idempotent: also stores the freeze after a crash right after the set's freeze.
-                store::ensure_freeze(c, &eid)?;
+                store::ensure_freeze(c, &params)?;
                 store::freeze_request(c, &eid)
             })
             .await
@@ -2289,12 +2299,12 @@ impl Worker {
             Ok(Err(e)) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
-        let (eid, quorum) = (self.eid, self.params.freeze_quorum());
+        let (eid, quorum, params) = (self.eid, self.params.freeze_quorum(), self.params.clone());
         let res = self
             .app
             .db
             .write(move |c| {
-                store::ensure_freeze(c, &eid)?;
+                store::ensure_freeze(c, &params)?;
                 let tx = c.transaction()?;
                 let Some(freeze) = store::stored_freeze(&tx, &eid)? else {
                     return Ok(Err("no freeze stored"));

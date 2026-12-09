@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 wardens-crypto.workspace = true
+wardens-protocol.workspace = true
 zeroize.workspace = true
 subtle.workspace = true
 rand_core.workspace = true
@@ -16,6 +17,5 @@ argon2.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
-wardens-protocol.workspace = true
 serde_json.workspace = true
 rand = { version = "0.10", default-features = false, features = ["chacha"] }

@@ -8,6 +8,7 @@ publish.workspace = true
 
 # Everything lives under tests/; all deps are dev-only so nothing test-hooked leaks into builds.
 [dev-dependencies]
+csp.workspace = true
 wardens-hub = { workspace = true, features = ["test-hooks"] }
 wardens-node = { workspace = true, features = ["test-hooks"] }
 wardens-sdk = { workspace = true, features = ["test-hooks"] }

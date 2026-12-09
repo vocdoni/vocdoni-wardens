@@ -6,7 +6,7 @@ use wardens_ballot::mode::BallotMode;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::testing::fixture;
 use wardens_circuit::validator::StarkValidator;
-use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::params::{ElectionParams, Eligibility, FLAG_VERIFIED};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
 fn mode(num_fields: u8, weighted: bool, cost_from_weight: bool) -> BallotMode {
@@ -43,7 +43,8 @@ fn public_values_digest_the_bytes_of_unusual_packages() {
     let mut rng = StdRng::seed_from_u64(0x5eed_0b01);
     for _ in 0..4 {
         let (mut b, _, _) = f.ballot(0, &[1, 2], 1, &mut rng);
-        rng.fill_bytes(&mut b[33..HEADER_LEN]);
+        // Voter id and nonce; the weight (bytes 97..105) must stay in range to parse.
+        rng.fill_bytes(&mut b[33..HEADER_LEN - 8]);
         for i in 1..=params.nu {
             rng.fill_bytes(&mut b[layout.ct_range(i).unwrap()]);
             for at in layout.t1_range(i).unwrap().step_by(8) {
@@ -323,9 +324,13 @@ mod ballot_proof {
             assert_ne!(pkg.cts, b.pkg.cts);
             e.assert_unbound(&pkg, &b.proof, &format!("ct_{i} byte"));
         }
-        let pkg = e.reparse(b, |x| x[HEADER_LEN - 1] ^= 1);
+        let pkg = e.reparse(b, |x| x[HEADER_LEN - 9] ^= 1);
         assert_ne!(pkg.nonce, b.pkg.nonce);
         e.assert_unbound(&pkg, &b.proof, "nonce byte");
+        // The header weight: the proof was made for the package bytes with the other weight.
+        let pkg = e.reparse(b, |x| x[HEADER_LEN - 8] ^= 1);
+        assert_ne!(pkg.weight, b.pkg.weight);
+        e.assert_unbound(&pkg, &b.proof, "weight byte");
         let (r1, r2) = (layout.ct_range(1).unwrap(), layout.ct_range(2).unwrap());
         let pkg = e.reparse(b, |x| {
             let first = x[r1.clone()].to_vec();
@@ -369,7 +374,11 @@ mod ballot_proof {
         let (e, b) = base();
         e.check(&b.pkg, WEIGHT, Some(&b.proof)).unwrap();
         let edits: [(&str, Edit); 5] = [
-            ("census_size", |p| p.census_size += 1),
+            ("voter cap", |p| {
+                if let Eligibility::Census { size, .. } = &mut p.eligibility {
+                    *size += 1;
+                }
+            }),
             ("num_fields", |p| p.num_fields += 1),
             ("max_value", |p| p.max_value -= 1),
             ("theta", |p| p.theta -= 1),
@@ -495,7 +504,7 @@ mod ballot_proof {
         for w in [0, max + 1, wardens_crypto::P + 1, u64::MAX] {
             let res = e.check(&b.pkg, w, Some(&b.proof));
             assert!(
-                matches!(&res, Err(ValidityError::Invalid(m)) if m.contains("census weight")),
+                matches!(&res, Err(ValidityError::Invalid(m)) if m.contains("weight outside")),
                 "weight {w}: {res:?}"
             );
         }

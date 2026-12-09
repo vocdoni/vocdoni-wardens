@@ -40,7 +40,7 @@ fn batch(n: usize) -> (ElectionParams, Census, Vec<BallotEnvelope>) {
         .iter()
         .map(|v| {
             let vid = voter_id(v.public_key().as_bytes());
-            let pkg = build_package(&f.verified, &f.matrix, &vid, &[1], &mut f.rng).unwrap();
+            let pkg = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
             let mut env = BallotEnvelope::sign(pkg, v, &mut f.rng).unwrap();
             env.validity_proof = Some(vec![1u8]);
             env
@@ -54,14 +54,14 @@ fn batch(n: usize) -> (ElectionParams, Census, Vec<BallotEnvelope>) {
 fn proofs_are_checked_in_parallel() {
     let (params, census, envs) = batch(16);
     let t = Instant::now();
-    check_batch_on(&params, &census, Some(&Slow), &envs, 1).unwrap();
+    check_batch_on(&params, Some(&census), Some(&Slow), &envs, 1).unwrap();
     let one = t.elapsed();
     let t = Instant::now();
-    check_batch_on(&params, &census, Some(&Slow), &envs, 8).unwrap();
+    check_batch_on(&params, Some(&census), Some(&Slow), &envs, 8).unwrap();
     let eight = t.elapsed();
     assert!(one >= Duration::from_millis(16 * 40), "{one:?}");
     assert!(eight * 3 < one, "8 threads {eight:?}, 1 thread {one:?}");
-    check_batch(&params, &census, Some(&Slow), &envs).unwrap();
+    check_batch(&params, Some(&census), Some(&Slow), &envs).unwrap();
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn the_lowest_failing_position_is_reported() {
         envs[i].validity_proof = Some(vec![0xFF]);
     }
     for threads in [1, 2, 3, 8, 16] {
-        let e = check_batch_on(&params, &census, Some(&Slow), &envs, threads);
+        let e = check_batch_on(&params, Some(&census), Some(&Slow), &envs, threads);
         assert_eq!(
             e,
             Err(BatchCheckError::Proof {

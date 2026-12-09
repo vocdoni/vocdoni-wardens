@@ -391,7 +391,7 @@ fn commitment_decoding_is_strict() {
     assert_eq!(Commitment::read(&bytes, 2), Err(LatticeError::Length));
     assert_eq!(Commitment::read(&[], 0), Err(LatticeError::Lanes));
     assert_eq!(
-        Commitment::read(&vec![0; Commitment::byte_len(17)], MAX_LANES + 1),
+        Commitment::read(&vec![0; Commitment::byte_len(MAX_LANES + 1)], MAX_LANES + 1),
         Err(LatticeError::Lanes)
     );
     for at in [0, T0_LEN - 1, T0_LEN, T0_LEN + 2] {

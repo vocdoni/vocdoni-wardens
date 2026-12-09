@@ -24,14 +24,16 @@ use wardens_node::hooks::NodeHooks;
 use wardens_node::{WardenConfig, WardenHandle, identity};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::ComplaintProver;
+use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::package::{
     BallotEnvelope, PackageWitness, build_package_with_witness, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
+    census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tags;
 use wardens_protocol::tally::LoggedPackage;
 use wardens_protocol::wire::{
     AdmissionError, BatchCommittedResponse, CloseElection, CreateElection, ErrorCode,
@@ -143,11 +145,22 @@ pub struct Election {
     pub circuit: Arc<ElectionCircuit>,
     pub voters: Vec<Voter>,
     organizer: UserSigningKey,
+    /// CSP mode: the key that signs each voter's credential at its weight (no census).
+    pub csp: Option<UserSigningKey>,
 }
 
 impl Election {
     pub fn id(&self) -> ElectionId {
         self.policy.wardens.election_id
+    }
+
+    /// The CSP's credential signature for voter `i` at `weight`.
+    pub fn credential(&self, i: usize, weight: u64) -> Vec<u8> {
+        let vid = voter_id(self.voters[i].sk.public_key().as_bytes());
+        let tuple = credential_tuple(&self.id(), &vid, weight);
+        let csp = self.csp.as_ref().expect("CSP mode");
+        csp.sign(tags::sig::CSP_CREDENTIAL, &tuple, &mut os_rng())
+            .expect("credential")
     }
 
     /// The census weight of voter `id`, as a warden or auditor looks it up.
@@ -326,6 +339,34 @@ impl Cluster {
         max_weight: u64,
         weights: &[u64],
     ) -> Election {
+        self.create(rng, theta, mode, max_weight, weights, None)
+            .await
+    }
+
+    /// [`Cluster::create_election`] in CSP mode with `max_voters`: no census, and each voter's
+    /// ballots carry a credential at its weight.
+    pub async fn create_csp_election(
+        &self,
+        rng: &mut StdRng,
+        theta: u8,
+        mode: BallotMode,
+        max_weight: u64,
+        weights: &[u64],
+        max_voters: u32,
+    ) -> Election {
+        self.create(rng, theta, mode, max_weight, weights, Some(max_voters))
+            .await
+    }
+
+    async fn create(
+        &self,
+        rng: &mut StdRng,
+        theta: u8,
+        mode: BallotMode,
+        max_weight: u64,
+        weights: &[u64],
+        csp_max: Option<u32>,
+    ) -> Election {
         let organizer = UserSigningKey::generate(rng);
         let organizer_pk = organizer.public_key().as_bytes().to_vec();
         let mut organizer_nonce = [0u8; 32];
@@ -345,9 +386,10 @@ impl Cluster {
             })
             .collect();
         census.sort_unstable();
+        let csp = csp_max.map(|_| UserSigningKey::generate(rng));
         let census_size = u32::try_from(census.len()).expect("census size");
-        let (num_fields, max_value) =
-            wardens_shape(&mode, max_weight, census_size).expect("wardens shape");
+        let cap = csp_max.unwrap_or(census_size);
+        let (num_fields, max_value) = wardens_shape(&mode, max_weight, cap).expect("wardens shape");
         let start = now_s();
         let params = ElectionParams {
             version: PARAMS_VERSION,
@@ -362,15 +404,27 @@ impl Cluster {
             end: start + 600,
             flags: FLAG_VERIFIED,
             organizer_pk,
-            census_root: census_root(&census).expect("census root"),
-            census_size,
-            ballot_rules: ballot_rules(&mode, max_weight, census_size).expect("ballot rules"),
+            eligibility: match (&csp, csp_max) {
+                (Some(k), Some(max_voters)) => Eligibility::Csp {
+                    csp_pk: CspPublicKey::from_user_key(&k.public_key()),
+                    max_voters,
+                },
+                _ => Eligibility::Census {
+                    root: census_root(&census).expect("census root"),
+                    size: census_size,
+                },
+            },
+            ballot_rules: ballot_rules(&mode, max_weight, cap).expect("ballot rules"),
             committee: self.committee.clone(),
         };
         let policy = StarkElectionParams::new(params.clone(), mode, max_weight).expect("policy");
-        policy
-            .check_census(&census)
-            .expect("census within the policy");
+        if csp.is_some() {
+            census.clear();
+        } else {
+            policy
+                .check_census(&census)
+                .expect("census within the policy");
+        }
         self.validator.register(policy.clone()).expect("register");
         for v in &self.warden_validators {
             v.register(policy.clone()).expect("register at a warden");
@@ -403,6 +457,7 @@ impl Cluster {
             circuit,
             voters,
             organizer,
+            csp,
         }
     }
 
@@ -515,8 +570,11 @@ pub fn build_ballots(
         let v = &e.voters[*i];
         let mut rng = StdRng::seed_from_u64(seed);
         let t = Instant::now();
-        let env = build_ballot(&e.circuit, &e.keys, &v.sk, votes, v.weight, &mut rng)
+        let mut env = build_ballot(&e.circuit, &e.keys, &v.sk, votes, v.weight, &mut rng)
             .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
+        if e.csp.is_some() {
+            env.csp_sig = Some(e.credential(*i, v.weight));
+        }
         (env, t.elapsed())
     })
 }
@@ -540,7 +598,8 @@ pub fn build_edited_ballots(
         let vid = voter_id(v.sk.public_key().as_bytes());
         let matrix = e.circuit.matrix();
         let (mut bytes, mut witness) =
-            build_package_with_witness(&e.keys, matrix, &vid, &lanes, &mut rng).expect("package");
+            build_package_with_witness(&e.keys, matrix, &vid, v.weight, &lanes, &mut rng)
+                .expect("package");
         edit(&mut bytes, &mut witness, &mut rng);
         let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
         let cfg = ProverConfig::from_os().expect("prover config");

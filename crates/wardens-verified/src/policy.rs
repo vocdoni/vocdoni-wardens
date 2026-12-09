@@ -222,7 +222,7 @@ mod tests {
             ..p.mode
         };
         let mut w = p.wardens.clone();
-        w.ballot_rules = ballot_rules(&mode, p.max_weight, w.census_size).expect("rules");
+        w.ballot_rules = ballot_rules(&mode, p.max_weight, w.voter_cap()).expect("rules");
         StarkElectionParams::new(w, mode, p.max_weight).expect("policy")
     }
 
@@ -241,6 +241,46 @@ mod tests {
         assert!(r.registered.is_empty(), "{r:?}");
         assert_eq!(r.failed.len(), 1, "{r:?}");
         r.failed[0].1.clone()
+    }
+
+    /// A CSP-mode policy (README "CSP eligibility"): its packing follows `max_voters`, it fits
+    /// the policy size cap, it registers, its validator bounds weights, and the operator's
+    /// report names the mode, the cap and a hash of the CSP key.
+    #[test]
+    fn a_csp_policy_registers_and_describes_its_key() {
+        use wardens_ballot::packing::wardens_shape;
+        use wardens_ballot::params::MAX_POLICY_LEN;
+        use wardens_crypto::UserSigningKey;
+        use wardens_protocol::credential::CspPublicKey;
+        use wardens_protocol::params::Eligibility;
+        use wardens_protocol::validator::BallotValidator;
+
+        let (d, v, pd) = dir("policy-csp");
+        let base = verified(&election(13));
+        let csp_pk = CspPublicKey::from_user_key(&UserSigningKey::from_seed(&[4; 32]).public_key());
+        let mut w = base.wardens.clone();
+        w.eligibility = Eligibility::Csp {
+            csp_pk: csp_pk.clone(),
+            max_voters: 1_000_000,
+        };
+        (w.num_fields, w.max_value) =
+            wardens_shape(&base.mode, base.max_weight, 1_000_000).expect("shape");
+        w.ballot_rules = ballot_rules(&base.mode, base.max_weight, 1_000_000).expect("rules");
+        let p = StarkElectionParams::new(w, base.mode, base.max_weight).expect("policy");
+        assert_ne!(p.packing(), base.packing());
+        assert!(p.encode().len() <= MAX_POLICY_LEN, "{}", p.encode().len());
+        let path = write_policy(&d, &p).expect("write");
+        let r = pd.scan().expect("scan");
+        assert_eq!(r.registered, vec![p.wardens.election_id]);
+        assert_eq!(v.max_weight(&p.wardens), Some(p.max_weight));
+        assert_eq!(v.max_weight(&base.wardens), None);
+        let report = crate::warden::describe_policy(&path).expect("describe");
+        let key = blake3::hash(csp_pk.as_bytes()).to_hex();
+        assert!(
+            report.contains(&format!("eligibility    csp, key blake3 {key}")),
+            "{report}"
+        );
+        assert!(report.contains("voter cap      1000000"), "{report}");
     }
 
     #[test]

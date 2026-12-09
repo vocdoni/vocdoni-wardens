@@ -317,7 +317,7 @@ pub fn ballot_trace(
 
 /// Trace of the given values without checking them: an invalid ballot gives a trace that fails
 /// its constraints.
-fn fill_trace(air: &BallotAir, votes: &[u64], weight: u64) -> RowMajorMatrix<Val> {
+pub(crate) fn fill_trace(air: &BallotAir, votes: &[u64], weight: u64) -> RowMajorMatrix<Val> {
     let l = air.layout();
     let width = l.width + RING_MAIN;
     let mut trace = RowMajorMatrix::new(Val::zero_vec(BALLOT_HEIGHT * width), width);
@@ -596,6 +596,12 @@ mod tests {
             &[0, 1, 2, 3, 799_996, 799_997, 799_998, 800_000],
             1,
         );
+        (m.num_fields, m.max_value) = (32, 500_000);
+        let votes: Vec<u64> = (0..32).map(|j| 500_000 - 3 * j).collect();
+        honest(&air(m, 1), &votes, 1);
+        let approval = mode(64, 1, (0, 1), (0, 64));
+        let votes: Vec<u64> = (0..64).map(|j| j % 2).collect();
+        honest(&air(approval, 1), &votes, 1);
         let mut m = mode(4, 1, (0, 10), (2, 0));
         m.cost_from_weight = true;
         honest(&air(m, 50), &[10, 10, 10, 10], 40);
@@ -744,6 +750,62 @@ mod tests {
         m.cost_from_weight = true;
         let a = air(m, 20);
         assert_caught_by(BAL_MAX, &a, fill_trace(&a, &[5, 6], 10));
+    }
+
+    /// At 24 fields: a cost one above `max_value_sum` and a value above `max_value` in the last
+    /// field are each rejected by their group alone.
+    #[test]
+    fn neg_twenty_four_fields_cost_and_range() {
+        let mut m = mode(24, 2, (0, 255), (0, 24 * 100));
+        m.weighted = true;
+        let a = air(m, 1 << 20);
+        let mut votes = [10u64; 24];
+        votes[0] = 11;
+        assert_eq!(
+            check_ballot(&a.mode, &votes, 3, 1 << 20),
+            Err(BallotError::CostAboveLimit)
+        );
+        assert_caught_by(BAL_MAX, &a, fill_trace(&a, &votes, 3));
+        m.max_value_sum = 24 * 256 * 256;
+        let a = air(m, 1 << 20);
+        let mut votes = [10u64; 24];
+        votes[23] = 256;
+        assert_eq!(
+            check_ballot(&a.mode, &votes, 3, 1 << 20),
+            Err(BallotError::VoteRange)
+        );
+        assert_caught_by(BAL_RANGE, &a, fill_trace(&a, &votes, 3));
+    }
+
+    /// At 64 fields: a cost one above `max_value_sum` and a value above `max_value` in the last
+    /// field; at 32 unique fields, a duplicate. Each is rejected by its group alone.
+    #[test]
+    fn neg_field_maxima_cost_range_and_duplicate() {
+        let a = air(mode(64, 1, (0, 1), (0, 32)), 1);
+        let mut votes = [0u64; 64];
+        votes[..33].fill(1);
+        assert_eq!(
+            check_ballot(&a.mode, &votes, 1, 1),
+            Err(BallotError::CostAboveLimit)
+        );
+        assert_caught_by(BAL_MAX, &a, fill_trace(&a, &votes, 1));
+        let mut votes = [0u64; 64];
+        votes[63] = 2;
+        assert_eq!(
+            check_ballot(&a.mode, &votes, 1, 1),
+            Err(BallotError::VoteRange)
+        );
+        assert_caught_by(BAL_RANGE, &a, fill_trace(&a, &votes, 1));
+        let mut m = mode(32, 1, (0, 63), (0, 32 * 63));
+        m.unique_values = true;
+        let a = air(m, 1);
+        let mut votes: Vec<u64> = (0..32).collect();
+        votes[31] = 0;
+        assert_eq!(
+            check_ballot(&a.mode, &votes, 1, 1),
+            Err(BallotError::Duplicate)
+        );
+        assert_caught_by(BAL_UNIQ, &a, fill_trace(&a, &votes, 1));
     }
 
     /// The cheat verifies once `group` is off: `group` alone rejects it.

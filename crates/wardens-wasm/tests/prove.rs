@@ -102,6 +102,11 @@ fn bad_inputs_are_errors() {
     for (name, i) in &cases {
         assert!(prove(i).is_err(), "{name}");
     }
+    // A weight other than the package's is refused before any proving.
+    for w in [0, WEIGHT - 1, WEIGHT + 1] {
+        let e = prove(&weight(w)).unwrap_err();
+        assert!(e.contains("is not the package's weight 3"), "{e}");
+    }
     prove(&good).unwrap();
 }
 

@@ -31,13 +31,15 @@ pub enum ParamsError {
     ThetaOneNotAllowed,
     #[error("quorum_q out of range theta..=nu")]
     Quorum,
-    #[error("num_fields out of range 1..=16")]
+    #[error("num_fields out of range 1..=64")]
     NumFields,
     #[error("max_value must be >= 1")]
     MaxValue,
-    #[error("census_size must be in 1..=1_000_000")]
+    #[error("census must hold 1..=1_000_000 entries")]
     CensusSize,
-    #[error("max_value * census_size must be < p")]
+    #[error("voter cap (census size or max_voters) must be in 1..=1_000_000")]
+    VoterCap,
+    #[error("max_value * voter cap must be < p")]
     TallyOverflow,
     #[error("unknown flag bits")]
     Flags,
@@ -63,8 +65,12 @@ pub enum ParamsError {
     CensusOrder,
     #[error("census weight is 0, over MAX_CENSUS_WEIGHT, or not 1 in an unverified election")]
     CensusWeight,
-    #[error("census does not match census_root / census_size")]
+    #[error("census does not match the params' census root and size, or a CSP election has one")]
     CensusMismatch,
+    #[error("CSP public key refused")]
+    CspKey,
+    #[error("a census weight is above max_weight {0}")]
+    AboveMaxWeight(u64),
     #[error("organizer signature: {0}")]
     Signature(CryptoError),
 }
@@ -103,6 +109,8 @@ pub enum PackageError {
     VoteCount,
     #[error("vote value above max_value")]
     VoteOutOfRange,
+    #[error("weight outside 1..=MAX_CENSUS_WEIGHT")]
+    Weight,
     #[error("key set must hold nu encapsulation keys")]
     KeyCount,
     #[error("crypto: {0}")]
@@ -195,4 +203,6 @@ pub enum TallyError {
     },
     #[error("aggregate of index {index}: {reason}")]
     BadAggregate { index: u8, reason: String },
+    #[error("the log holds {voters} distinct voter ids, over the voter cap {cap}")]
+    VoterCap { voters: usize, cap: u32 },
 }

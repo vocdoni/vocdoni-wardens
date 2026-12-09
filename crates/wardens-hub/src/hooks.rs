@@ -43,7 +43,7 @@ pub(crate) fn attack_freeze(
 ) -> wardens_protocol::freeze::FreezeRequest {
     use std::collections::BTreeMap;
     use wardens_protocol::freeze::counted_set_digest;
-    use wardens_protocol::tally::{ExclusionSet, select_counted};
+    use wardens_protocol::tally::{ExclusionSet, counted_set};
     let eid = params.election_id;
     match attack {
         FreezeAttack::Split => {
@@ -54,7 +54,7 @@ pub(crate) fn attack_freeze(
                 req.manifest.manifest_head,
                 req.readys.iter().flat_map(|r| r.digests().copied()),
             );
-            let counted = select_counted(log, &req.set.as_set());
+            let counted = counted_set(params, log, &req.set.as_set()).unwrap_or_default();
             req.counted_set_digest = counted_set_digest(&eid, &counted);
         }
         FreezeAttack::Resurrect => {

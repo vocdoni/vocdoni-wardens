@@ -9,8 +9,10 @@ use wardens_crypto::{
 };
 use wardens_protocol::batch::*;
 use wardens_protocol::ceremony::*;
+use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::*;
+use wardens_protocol::params::Eligibility;
 use wardens_protocol::params::*;
 use wardens_protocol::session::*;
 use wardens_protocol::tally::*;
@@ -62,8 +64,10 @@ fn generate() -> String {
         end: 2_000,
         flags: 0,
         organizer_pk,
-        census_root: census_root(&census).unwrap(),
-        census_size: 2,
+        eligibility: Eligibility::Census {
+            root: census_root(&census).unwrap(),
+            size: 2,
+        },
         ballot_rules: [0x52; 32],
         committee: wardens.iter().map(|w| warden_id(&w.public_key())).collect(),
     };
@@ -89,7 +93,7 @@ fn generate() -> String {
     let vks = key_set.verify(&trusted, None).unwrap();
     let vid = voter_id(voters[0].public_key().as_bytes());
     let matrix = Matrix::for_election(&eid).unwrap();
-    let package = build_package(&vks, &matrix, &vid, &[4, 9], &mut rng).unwrap();
+    let package = build_package(&vks, &matrix, &vid, 1, &[4, 9], &mut rng).unwrap();
     let pd = pkg_digest(&package);
     let env = BallotEnvelope::sign(package.clone(), &voters[0], &mut rng).unwrap();
     let d_b = batch_digest(&eid, &[pd]);
@@ -128,7 +132,7 @@ fn generate() -> String {
     let close_sig = sign_close(&eid, &organizer, &mut rng).unwrap();
 
     let mut o = Out(vec![
-        "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2, package v5). name hex".into(),
+        "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2, params v5, package v6). name hex".into(),
     ]);
     // Hash table rows.
     o.put("canonical_params", &params.canonical());
@@ -136,7 +140,7 @@ fn generate() -> String {
     o.put("params_digest", &vks.params_digest);
     o.put("warden_id.1", &params.committee[0]);
     o.put("voter_id.0", &vid);
-    o.put("census_root", &params.census_root);
+    o.put("census_root", &census_root(&census).unwrap());
     o.put("g.1", &keys[0].g);
     let mut c1 = Vec::new();
     parsed.commitments[0].write(&mut c1);
@@ -198,6 +202,16 @@ fn generate() -> String {
         ),
         &partial.sig,
     );
+    let csp = UserSigningKey::from_seed(&[4; 32]);
+    let tuple = credential_tuple(&eid, &vid, 1);
+    let csp_sig = csp
+        .sign(
+            wardens_protocol::tags::sig::CSP_CREDENTIAL,
+            &tuple,
+            &mut rng,
+        )
+        .unwrap();
+    o.sig("csp-credential", &tuple, &csp_sig);
 
     // Every generated signature verifies.
     params.verify_create_sig(&create_sig).unwrap();
@@ -213,6 +227,9 @@ fn generate() -> String {
     report.verify(&params, &trusted).unwrap();
     abstain.verify(&params, &trusted).unwrap();
     partial.verify(&params, &trusted).unwrap();
+    CspPublicKey::from_user_key(&csp.public_key())
+        .verify(&eid, &vid, 1, &csp_sig)
+        .unwrap();
     o.0.push(String::new());
     o.0.join("\n")
 }

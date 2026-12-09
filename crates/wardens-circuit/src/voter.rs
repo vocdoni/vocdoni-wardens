@@ -10,9 +10,9 @@ use zeroize::Zeroizing;
 use crate::circuit::{ElectionCircuit, ProveError};
 use crate::config::ProverConfig;
 
-/// Packs `votes` with the voter's census `weight` (from the organizer or the census list),
-/// builds the package, proves it and signs the envelope. The proof is verified before
-/// returning: one invalid envelope rejects its whole batch at the hub.
+/// Packs `votes` with the voter's `weight` (census, or its credential's in CSP mode), proves the
+/// package and signs the envelope; a CSP voter then sets `csp_sig`. The proof is verified before
+/// returning, as one invalid envelope rejects its whole batch at the hub.
 pub fn build_ballot<R: CryptoRng + ?Sized>(
     c: &ElectionCircuit,
     keys: &VerifiedKeySet,
@@ -34,7 +34,7 @@ pub fn build_ballot<R: CryptoRng + ?Sized>(
             .pack(&p.mode, votes, weight)
             .map_err(|e| ProveError::Build(e.to_string()))?,
     );
-    let (bytes, witness) = build_package_with_witness(keys, c.matrix(), &vid, &lanes, rng)
+    let (bytes, witness) = build_package_with_witness(keys, c.matrix(), &vid, weight, &lanes, rng)
         .map_err(|e| ProveError::Build(e.to_string()))?;
     let pkg = parse_package(&p.wardens, &bytes).map_err(|e| ProveError::Build(e.to_string()))?;
     let proof = c.prove(&ProverConfig::from_os()?, &pkg, &witness, weight)?;

@@ -19,7 +19,7 @@ use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWarde
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     CommitmentSums, Consistency, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
-    TallyOutcome, select_counted, tally_partials,
+    TallyOutcome, counted_set, tally_partials,
 };
 use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
@@ -32,6 +32,7 @@ use crate::error::{NotCounted, ReceiptError, SdkError, VerifyError};
 #[derive(Clone, Debug)]
 pub struct ElectionData {
     pub key_set: ElectionKeySet,
+    /// Empty in CSP mode, which has no census.
     pub census: Vec<CensusEntry>,
     pub log: Vec<LogEntryInfo>,
     /// The envelopes of every logged batch, in log order: voter keys and signatures always,
@@ -225,7 +226,10 @@ fn verify_inner(
         .map_err(VerifyError::KeySet)?;
     let params = &vks.params;
     let eid = &params.election_id;
-    params.check_census(&data.census)?;
+    // A CSP election has no census: any census data with it is refused.
+    if params.csp_key().is_none() || !data.census.is_empty() {
+        params.check_census(&data.census)?;
+    }
 
     if data.manifest.election_id != *eid {
         return Err(VerifyError::WrongElection);
@@ -282,7 +286,8 @@ fn verify_inner(
     }
 
     let matrix = election_matrix(params)?;
-    let counted = select_counted(&logged.log, &set.as_set());
+    // Over the voter cap the election is invalid: no bound on the result holds.
+    let counted = counted_set(params, &logged.log, &set.as_set())?;
     let res = &data.result;
     let view = match tally {
         Some(check) if params.verified() => Some(check_tally_evidence(
@@ -380,8 +385,11 @@ fn check_logged(
     {
         return Err(VerifyError::MissingBallotProofs);
     }
-    // `verify_inner` checked the census against `census_root`.
-    let census = Census::new(data.census.iter().copied());
+    // `verify_inner` checked the census against the params; a CSP election has none.
+    let census = params
+        .csp_key()
+        .is_none()
+        .then(|| Census::new(data.census.iter().copied()));
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     let mut log = Vec::new();
     let mut by_digest: HashMap<Digest, (u32, u32)> = HashMap::new();
@@ -398,7 +406,7 @@ fn check_logged(
         }
         // The hub's and the wardens' admission check, on every logged package.
         let checked = wardens_protocol::parallel::map(envelopes, threads, |env| {
-            let e = check_eligibility(params, &census, env).map_err(Fail::Ineligible)?;
+            let e = check_eligibility(params, census.as_ref(), env).map_err(Fail::Ineligible)?;
             if let Some(v) = validator {
                 check_proof(params, v, &e, env.validity_proof.as_deref()).map_err(Fail::Proof)?;
             }
@@ -625,15 +633,16 @@ fn check_exclusions(
 
 /// No ballot proof bounds a voter's values, so a modified client can push a field tally past
 /// what honest ballots allow. Each counted ballot adds at most `max_value` per field, and the
-/// counted set holds at most one package per census member and at most every logged package,
-/// so `tally[f] <= max_value * min(census_size, Σ K)`. The exact `|C|` would need every batch.
+/// counted set holds at most one package per voter id, at most the voter cap `N` of them, and at
+/// most every logged package, so `tally[f] <= max_value * min(N, Σ K)`. The exact `|C|` would
+/// need every batch.
 fn check_tally_bound(
     params: &ElectionParams,
     log: &[LogEntryInfo],
     tally: &[u64],
 ) -> Result<(), VerifyError> {
     let logged: u64 = log.iter().map(|e| u64::from(e.k)).sum();
-    let counted = logged.min(u64::from(params.census_size));
+    let counted = logged.min(u64::from(params.voter_cap()));
     let bound = u128::from(params.max_value) * u128::from(counted);
     for (field, &value) in tally.iter().enumerate() {
         if u128::from(value) > bound {
@@ -893,9 +902,14 @@ async fn fetch_data(
             client.batch_packages(id, e.batch_no).await?.envelopes
         });
     }
+    // A CSP election has no census: its ballots carry their credentials.
+    let census = match key_set.params.csp_key() {
+        Some(_) => Vec::new(),
+        None => client.census(id).await?,
+    };
     let data = ElectionData {
         key_set,
-        census: client.census(id).await?,
+        census,
         log,
         batches,
         manifest,

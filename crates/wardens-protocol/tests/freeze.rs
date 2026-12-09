@@ -20,7 +20,7 @@ use wardens_protocol::package::{
     Package, PackageLayout, build_package, check_share, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
-use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage, select_counted};
+use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage, counted_set};
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 
 const HEAD: Digest = [7; 32];
@@ -150,7 +150,7 @@ fn world(seed: u64) -> World {
         (3, None),
     ] {
         let vid = f.census[voter];
-        let mut p = build_package(&f.verified, &f.matrix, &vid, &[1], &mut f.rng).unwrap();
+        let mut p = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
         if let Some(i) = bad {
             p[layout.ct_range(i).unwrap().start + 3] ^= 1;
         }
@@ -257,7 +257,7 @@ impl World {
             HEAD,
             readys.iter().flat_map(|r| r.digests().copied()),
         );
-        let counted = select_counted(&self.log, &set.as_set());
+        let counted = counted_set(&self.params, &self.log, &set.as_set()).unwrap();
         FreezeRequest {
             manifest: manifest(self),
             set,
@@ -346,7 +346,7 @@ fn x_must_be_the_union_of_the_lists() {
     // Drop C from X: voter 2 would count without anyone being able to open its share at 2.
     let keep = w.digest(1);
     req.set = ExclusionSet::from_digests(w.params.election_id, HEAD, [keep]);
-    let counted = select_counted(&w.log, &req.set.as_set());
+    let counted = counted_set(&w.params, &w.log, &req.set.as_set()).unwrap();
     req.counted_set_digest = counted_set_digest(&w.params.election_id, &counted);
     assert_eq!(w.check(&req, &proofs), Err(TallyError::ExclusionMismatch));
 }
@@ -598,12 +598,26 @@ fn malformed_claim_is_produced_whatever_its_fallback_opens() {
 #[test]
 fn copied_ciphertext_complaint_is_upheld_and_does_not_open_the_victim() {
     let mut w = world(13);
-    let victim_bytes =
-        build_package(&w.f.verified, &w.matrix, &w.f.census[0], &[1], &mut w.f.rng).unwrap();
+    let victim_bytes = build_package(
+        &w.f.verified,
+        &w.matrix,
+        &w.f.census[0],
+        1,
+        &[1],
+        &mut w.f.rng,
+    )
+    .unwrap();
     let victim = parse_package(&w.params, &victim_bytes).unwrap();
     // Another voter's package carries the victim's ciphertext toward warden 1.
-    let mut copy =
-        build_package(&w.f.verified, &w.matrix, &w.f.census[1], &[1], &mut w.f.rng).unwrap();
+    let mut copy = build_package(
+        &w.f.verified,
+        &w.matrix,
+        &w.f.census[1],
+        1,
+        &[1],
+        &mut w.f.rng,
+    )
+    .unwrap();
     let r = PackageLayout::new(&w.params).ct_range(1).unwrap();
     copy[r.clone()].copy_from_slice(&victim_bytes[r]);
     let copy = parse_package(&w.params, &copy).unwrap();

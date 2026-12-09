@@ -38,7 +38,7 @@ use wardens_protocol::params::{ElectionParams, voter_id};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags::sig;
 use wardens_protocol::tally::{
-    CommitmentSums, Consistency, PartialResult, partial_body, select_counted, tally_partials,
+    CommitmentSums, Consistency, PartialResult, counted_set, partial_body, tally_partials,
 };
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, PackageStatus, SubmitBatch, WardenToHub};
@@ -162,12 +162,16 @@ fn forgeries(
         build_ballot(&e.circuit, &e.keys, &late, &votes, 1, rng).expect("outsider ballot");
     let mut unsigned = honest[3].clone();
     unsigned.voter_sig[17] ^= 1;
-    use AdmissionError::{BadVoterSignature, InvalidProof, NotInCensus};
+    use AdmissionError::{BadVoterSignature, InvalidProof, NotInCensus, WeightMismatch};
     vec![
         ("another voter's proof", other, InvalidProof),
         ("no proof", bare, InvalidProof),
         ("one proof bit flipped", flipped, InvalidProof),
-        ("proof for another weight", heavy, InvalidProof),
+        (
+            "package and proof for another weight",
+            heavy,
+            WeightMismatch,
+        ),
         ("not in census", outsider, NotInCensus),
         ("bad voter signature", unsigned, BadVoterSignature),
     ]
@@ -362,7 +366,7 @@ async fn verified_every_theta_subset_gives_the_result() {
     let p = &e.policy.wardens;
     let logged = c.logged(&e).await;
     let log: Vec<_> = logged.iter().map(|(lp, _)| *lp).collect();
-    let counted = select_counted(&log, &BTreeSet::new());
+    let counted = counted_set(p, &log, &BTreeSet::new()).unwrap();
     assert_eq!(counted.len(), 8);
     let digest = counted_set_digest(&e.id(), &counted);
     let packages: Vec<_> = (counted.iter())
@@ -467,9 +471,10 @@ async fn verified_cost_from_weight_is_the_census_weight() {
     assert!(matches!(refused, Err(ProveError::Weight)), "{refused:?}");
     let forged =
         build_ballot(&e.circuit, &e.keys, &v.sk, &over, 3, &mut rng).expect("proof at weight 3");
+    // Its package binds weight 3; the census says 1.
     assert_eq!(
         c.reject(&e, vec![forged]).await,
-        vec![(0, AdmissionError::InvalidProof)]
+        vec![(0, AdmissionError::WeightMismatch)]
     );
     c.submit(&e, envelopes).await;
     let tally = close_and_tally(&c, &e, &ballots).await;
@@ -984,7 +989,8 @@ async fn verified_bad_t0_gets_a_seed_claim_and_is_excluded() {
         .expect("pack");
     let vid = voter_id(v.sk.public_key().as_bytes());
     let (mut bytes, mut w) = tokio::task::block_in_place(|| {
-        build_package_with_witness(&e.keys, matrix, &vid, &lanes, &mut rng).expect("package")
+        build_package_with_witness(&e.keys, matrix, &vid, v.weight, &lanes, &mut rng)
+            .expect("package")
     });
     let honest_seed = *w.seeds[usize::from(OFFLINE) - 1];
     foreign_t0(&e, &[OFFLINE])(&mut bytes, &mut w, &mut rng);
@@ -1425,9 +1431,15 @@ async fn verified_proof_from_another_election_is_refused() {
         .expect("pack");
     let vid = voter_id(bv.sk.public_key().as_bytes());
     let refused = tokio::task::block_in_place(|| {
-        let (bytes, w) =
-            build_package_with_witness(&b.keys, a.circuit.matrix(), &vid, &lanes, &mut rng)
-                .expect("package");
+        let (bytes, w) = build_package_with_witness(
+            &b.keys,
+            a.circuit.matrix(),
+            &vid,
+            bv.weight,
+            &lanes,
+            &mut rng,
+        )
+        .expect("package");
         let pkg = parse_package(&p.wardens, &bytes).expect("package");
         let cfg = ProverConfig::from_os().expect("prover config");
         b.circuit.prove(&cfg, &pkg, &w, bv.weight)
@@ -1468,5 +1480,56 @@ async fn verified_one_warden_down_at_close_finishes_on_the_quorum() {
     let out = audit(&c, &e, Some(&validator)).await;
     assert_eq!((out.tally, out.excluded), (tally, 0));
     assert!(matches!(out.partials, 3 | 4), "{} partials", out.partials);
+    c.shutdown().await;
+}
+
+/// CSP mode with real proofs (AC2, AC3): weighted voters with credentials, one revoting; the
+/// tally is the plain weighted one and both auditors agree without a census. A credential over
+/// `max_weight` is refused, and so is a logged one swapped for another weight, by both auditors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_csp_weighted_voters() {
+    let c = Cluster::start_with("verified-csp", NU, verified(None)).await;
+    let mut rng = StdRng::seed_from_u64(0xC5_01);
+    let e = (c.create_csp_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..4], 6)).await;
+    let mut ballots = first_votes(4);
+    ballots.push((1, vec![3, 3, 3, 3, 0, 0, 0, 0]));
+    let envelopes = envelopes(&e, &ballots, 2100);
+    assert!(envelopes.iter().all(|env| env.csp_sig.is_some()));
+    // The prover refuses weight over max_weight, so the header is edited, signed and credentialed.
+    let over = MAX_WEIGHT + 1;
+    let mut rng = StdRng::seed_from_u64(0xC5_02);
+    let mut bytes = envelopes[0].package.clone();
+    bytes[97..105].copy_from_slice(&over.to_le_bytes());
+    let mut heavy = BallotEnvelope::sign(bytes, &e.voters[0].sk, &mut rng).expect("sign");
+    heavy.validity_proof = envelopes[0].validity_proof.clone();
+    heavy.csp_sig = Some(e.credential(0, over));
+    assert_eq!(
+        c.reject(&e, vec![heavy]).await,
+        vec![(0, AdmissionError::InvalidProof)]
+    );
+    c.submit(&e, envelopes[..2].to_vec()).await;
+    c.submit(&e, envelopes[2..].to_vec()).await;
+    let tally = close_and_tally(&c, &e, &ballots).await;
+    let validator = auditor(&e);
+    for v in [Some(&validator as &dyn BallotValidator), None] {
+        let out = audit(&c, &e, v).await;
+        assert_eq!((out.state, &out.tally), (ElectionState::Finished, &tally));
+    }
+    let mut data = fetch_verified_election_data(&c.client, &e.id(), true)
+        .await
+        .expect("fetch");
+    assert!(data.data.census.is_empty());
+    data.data.batches[0][1].csp_sig = Some(e.credential(1, WEIGHTS[1] + 1));
+    for v in [Some(&validator as &dyn BallotValidator), None] {
+        let res = verify_verified_election_data(&data, &c.trusted, &WardensComplaintVerifier, v);
+        assert_eq!(
+            res.unwrap_err(),
+            VerifyError::Ineligible {
+                batch_no: 0,
+                position: 1,
+                error: AdmissionError::BadCredential
+            }
+        );
+    }
     c.shutdown().await;
 }

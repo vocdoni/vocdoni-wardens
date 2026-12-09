@@ -171,7 +171,8 @@ async fn admission_errors_are_specific() {
 
     let e0 = org.ballot(&vks, 0, &[1, 2]);
     let e1 = {
-        let pkg = build_package(&vks, &org.matrix(), &outsider_id, &[1, 1], &mut rng(32)).unwrap();
+        let pkg =
+            build_package(&vks, &org.matrix(), &outsider_id, 1, &[1, 1], &mut rng(32)).unwrap();
         resign(pkg, &outsider)
     };
     let mut e2 = org.ballot(&vks, 1, &[0, 1]);
@@ -1019,10 +1020,12 @@ async fn an_unverified_batch_over_the_byte_cap_is_refused_before_admission() {
     let mut org = Org::new(49, &ElectionSpec::new(3, 2, 2, 2, 3));
     let vks = c.ready(&mut org).await;
     let big = BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
         package: vec![7; 7 * 1024 * 1024],
         voter_pk: vec![],
         voter_sig: vec![],
         validity_proof: None,
+        csp_sig: None,
     };
     let n = MAX_BATCH_BYTES / big.package.len() + 1;
     let (s, e) = c

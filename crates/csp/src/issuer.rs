@@ -1,11 +1,15 @@
-//! Credential issuance with an atomic one-per-identity store.
+//! Credential issuance with an atomic one-per-identity store and an optional per-election cap.
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use wardens_crypto::{h, os_rng};
+use wardens_protocol::credential::{Credential, CspPublicKey};
+use wardens_protocol::params::MAX_CENSUS_WEIGHT;
+use wardens_protocol::tags::hash as ht;
+use wardens_protocol::{ElectionId, VoterId};
 
-use crate::condition::{Condition, Denied, ElectionId, MAX_WEIGHT, VoterId};
-use crate::credential::{Credential, CspPublicKey, CspSigningKey, IDENTITY_TAG};
+use crate::condition::{Condition, Denied};
+use crate::credential::CspSigningKey;
 
 /// Smallest and largest accepted identity, in bytes.
 const IDENTITY_LEN: std::ops::RangeInclusive<usize> = 1..=320;
@@ -26,25 +30,36 @@ pub enum IssueError {
     InvalidWeight(u64),
     #[error("a credential was already issued to this identity for another voter")]
     AlreadyIssued,
+    #[error("the election already has as many bound identities as its cap")]
+    CapReached,
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("signing failed")]
     Signing,
 }
 
+/// What [`IssuanceStore::bind`] left in the store for an identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    /// The identity's `(voter_id, weight)`: the new pair, or the one already there.
+    Stored(VoterId, u64),
+    /// The identity is not bound and the election already has `cap` bindings.
+    CapReached,
+}
+
 /// Remembers which voter_id and weight each identity was bound to, per election.
 pub trait IssuanceStore: Send + Sync {
-    /// Atomically insert (eid, identity_key) -> (voter_id, weight) if absent and return what is
-    /// stored after the call (the new pair, or the pair that was already there). Must be
-    /// linearizable across all callers sharing the store; over a SQL DB: one transaction with a
-    /// unique key on (eid, identity_key).
+    /// Atomically: a bound identity returns its stored pair, even at the cap; else with
+    /// `cap = Some(n)` and `n` bound for `eid`, `CapReached`; else binds and returns the pair.
+    /// Must be linearizable across callers: over SQL, the insert and the count in one transaction.
     fn bind(
         &self,
         eid: &ElectionId,
         identity_key: &[u8; 32],
         voter_id: &VoterId,
         weight: u64,
-    ) -> Result<(VoterId, u64), StoreError>;
+        cap: Option<u32>,
+    ) -> Result<Bound, StoreError>;
 }
 
 type Bindings = HashMap<(ElectionId, [u8; 32]), (VoterId, u64)>;
@@ -53,7 +68,7 @@ type Bindings = HashMap<(ElectionId, [u8; 32]), (VoterId, u64)>;
 /// credential per identity. Tests and demos only.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
-    bindings: Mutex<Bindings>,
+    bindings: Mutex<(Bindings, HashMap<ElectionId, u32>)>,
 }
 
 impl MemoryStore {
@@ -69,11 +84,20 @@ impl IssuanceStore for MemoryStore {
         identity_key: &[u8; 32],
         voter_id: &VoterId,
         weight: u64,
-    ) -> Result<(VoterId, u64), StoreError> {
-        let mut map = self.bindings.lock().unwrap_or_else(|p| p.into_inner());
-        Ok(*map
-            .entry((*eid, *identity_key))
-            .or_insert((*voter_id, weight)))
+        cap: Option<u32>,
+    ) -> Result<Bound, StoreError> {
+        let mut guard = self.bindings.lock().unwrap_or_else(|p| p.into_inner());
+        let (map, counts) = &mut *guard;
+        if let Some((v, w)) = map.get(&(*eid, *identity_key)) {
+            return Ok(Bound::Stored(*v, *w));
+        }
+        let count = counts.entry(*eid).or_insert(0);
+        if cap.is_some_and(|c| *count >= c) {
+            return Ok(Bound::CapReached);
+        }
+        *count += 1;
+        map.insert((*eid, *identity_key), (*voter_id, weight));
+        Ok(Bound::Stored(*voter_id, weight))
     }
 }
 
@@ -93,30 +117,37 @@ impl<S: IssuanceStore> Issuer<S> {
     }
 
     /// Checks the condition, binds the identity to `voter_id` and signs. A retry for the same
-    /// voter_id returns a fresh credential with the stored weight; another voter_id is refused.
+    /// voter_id signs again with the stored weight (other signature bytes, as valid); another
+    /// voter_id is refused. `cap` (the election's `max_voters`) bounds the bound identities.
     pub fn issue<C: Condition>(
         &self,
         cond: &C,
         eid: &ElectionId,
         proof: &C::Proof,
         voter_id: &VoterId,
+        cap: Option<u32>,
     ) -> Result<Credential, IssueError> {
         let grant = cond.check(eid, proof)?;
         let identity = grant.identity.as_bytes();
         if !IDENTITY_LEN.contains(&identity.len()) {
             return Err(IssueError::InvalidIdentity);
         }
-        if !(1..=MAX_WEIGHT).contains(&grant.weight) {
+        if !(1..=MAX_CENSUS_WEIGHT).contains(&grant.weight) {
             return Err(IssueError::InvalidWeight(grant.weight));
         }
-        let identity_key = h(IDENTITY_TAG, &[identity]);
+        let identity_key = h(ht::CSP_IDENTITY, &[identity]);
         let (stored_voter, stored_weight) =
-            self.store
-                .bind(eid, &identity_key, voter_id, grant.weight)?;
+            match self
+                .store
+                .bind(eid, &identity_key, voter_id, grant.weight, cap)?
+            {
+                Bound::Stored(v, w) => (v, w),
+                Bound::CapReached => return Err(IssueError::CapReached),
+            };
         if stored_voter != *voter_id {
             return Err(IssueError::AlreadyIssued);
         }
-        if !(1..=MAX_WEIGHT).contains(&stored_weight) {
+        if !(1..=MAX_CENSUS_WEIGHT).contains(&stored_weight) {
             return Err(IssueError::Store(StoreError(
                 "stored weight out of range".into(),
             )));
@@ -159,7 +190,7 @@ mod tests {
         let list = Allowlist::from_csv(EID, "alice@example.org, 7\n").unwrap();
         let is = issuer();
         let c = is
-            .issue(&list, &EID, &"Alice@Example.org".to_string(), &V1)
+            .issue(&list, &EID, &"Alice@Example.org".to_string(), &V1, None)
             .unwrap();
         assert_eq!(c.verify(&is.public_key(), &EID, &V1), Ok(7));
     }
@@ -167,8 +198,12 @@ mod tests {
     #[test]
     fn retry_same_voter_uses_stored_weight() {
         let is = issuer();
-        let first = is.issue(&Fixed(b"a".to_vec(), 3), &EID, &(), &V1).unwrap();
-        let again = is.issue(&Fixed(b"a".to_vec(), 9), &EID, &(), &V1).unwrap();
+        let first = is
+            .issue(&Fixed(b"a".to_vec(), 3), &EID, &(), &V1, None)
+            .unwrap();
+        let again = is
+            .issue(&Fixed(b"a".to_vec(), 9), &EID, &(), &V1, None)
+            .unwrap();
         assert_eq!(first.verify(&is.public_key(), &EID, &V1), Ok(3));
         assert_eq!(again.verify(&is.public_key(), &EID, &V1), Ok(3));
     }
@@ -177,13 +212,13 @@ mod tests {
     fn other_voter_is_already_issued_across_conditions() {
         let list = Allowlist::from_csv(EID, "a\n").unwrap();
         let is = issuer();
-        is.issue(&list, &EID, &"a".to_string(), &V1).unwrap();
+        is.issue(&list, &EID, &"a".to_string(), &V1, None).unwrap();
         assert_eq!(
-            is.issue(&Fixed(b"a".to_vec(), 1), &EID, &(), &V2),
+            is.issue(&Fixed(b"a".to_vec(), 1), &EID, &(), &V2, None),
             Err(IssueError::AlreadyIssued)
         );
         assert_eq!(
-            is.issue(&list, &EID, &"a".to_string(), &V2),
+            is.issue(&list, &EID, &"a".to_string(), &V2, None),
             Err(IssueError::AlreadyIssued)
         );
     }
@@ -192,8 +227,12 @@ mod tests {
     fn same_identity_in_another_election_is_independent() {
         let is = issuer();
         let other = [0x33; 32];
-        is.issue(&Fixed(b"a".to_vec(), 1), &EID, &(), &V1).unwrap();
-        assert!(is.issue(&Fixed(b"a".to_vec(), 1), &other, &(), &V2).is_ok());
+        is.issue(&Fixed(b"a".to_vec(), 1), &EID, &(), &V1, None)
+            .unwrap();
+        assert!(
+            is.issue(&Fixed(b"a".to_vec(), 1), &other, &(), &V2, None)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -201,36 +240,45 @@ mod tests {
         let is = issuer();
         for len in [0usize, 321] {
             assert_eq!(
-                is.issue(&Fixed(vec![b'x'; len], 1), &EID, &(), &V1),
+                is.issue(&Fixed(vec![b'x'; len], 1), &EID, &(), &V1, None),
                 Err(IssueError::InvalidIdentity)
             );
         }
         for len in [1usize, 320] {
-            assert!(is.issue(&Fixed(vec![b'y'; len], 1), &EID, &(), &V1).is_ok());
+            assert!(
+                is.issue(&Fixed(vec![b'y'; len], 1), &EID, &(), &V1, None)
+                    .is_ok()
+            );
         }
     }
 
     #[test]
     fn weight_limits() {
         let is = issuer();
-        for w in [0, MAX_WEIGHT + 1] {
+        for w in [0, MAX_CENSUS_WEIGHT + 1] {
             assert_eq!(
-                is.issue(&Fixed(b"w".to_vec(), w), &EID, &(), &V1),
+                is.issue(&Fixed(b"w".to_vec(), w), &EID, &(), &V1, None),
                 Err(IssueError::InvalidWeight(w))
             );
         }
         // A rejected grant binds nothing: the identity is still free for another voter.
         let c = is
-            .issue(&Fixed(b"w".to_vec(), MAX_WEIGHT), &EID, &(), &V2)
+            .issue(
+                &Fixed(b"w".to_vec(), MAX_CENSUS_WEIGHT),
+                &EID,
+                &(),
+                &V2,
+                None,
+            )
             .unwrap();
-        assert_eq!(c.verify(&is.public_key(), &EID, &V2), Ok(MAX_WEIGHT));
+        assert_eq!(c.verify(&is.public_key(), &EID, &V2), Ok(MAX_CENSUS_WEIGHT));
     }
 
     #[test]
     fn denied_condition_is_reported() {
         let list = Allowlist::from_csv(EID, "a\n").unwrap();
         assert_eq!(
-            issuer().issue(&list, &EID, &"b".to_string(), &V1),
+            issuer().issue(&list, &EID, &"b".to_string(), &V1, None),
             Err(IssueError::Denied(Denied::NotEligible))
         );
     }
@@ -245,13 +293,14 @@ mod tests {
                 _: &[u8; 32],
                 _: &VoterId,
                 _: u64,
-            ) -> Result<(VoterId, u64), StoreError> {
+                _: Option<u32>,
+            ) -> Result<Bound, StoreError> {
                 Err(StoreError("down".into()))
             }
         }
         let is = Issuer::new(CspSigningKey::from_seed(&[5; 32]), Broken);
         assert_eq!(
-            is.issue(&Fixed(b"a".to_vec(), 1), &EID, &(), &V1),
+            is.issue(&Fixed(b"a".to_vec(), 1), &EID, &(), &V1, None),
             Err(IssueError::Store(StoreError("down".into())))
         );
     }
@@ -266,13 +315,14 @@ mod tests {
                 _: &[u8; 32],
                 v: &VoterId,
                 _: u64,
-            ) -> Result<(VoterId, u64), StoreError> {
-                Ok((*v, 0))
+                _: Option<u32>,
+            ) -> Result<Bound, StoreError> {
+                Ok(Bound::Stored(*v, 0))
             }
         }
         let is = Issuer::new(CspSigningKey::from_seed(&[5; 32]), Zero);
         assert_eq!(
-            is.issue(&Fixed(b"a".to_vec(), 1), &EID, &(), &V1),
+            is.issue(&Fixed(b"a".to_vec(), 1), &EID, &(), &V1, None),
             Err(IssueError::Store(StoreError(
                 "stored weight out of range".into()
             )))
@@ -287,7 +337,7 @@ mod tests {
             let handles: Vec<_> = (0u8..32)
                 .map(|i| {
                     let (is, cond) = (&is, &cond);
-                    s.spawn(move || is.issue(cond, &EID, &(), &[i; 32]))
+                    s.spawn(move || is.issue(cond, &EID, &(), &[i; 32], None))
                 })
                 .collect();
             handles.into_iter().map(|t| t.join().unwrap()).collect()
@@ -299,6 +349,76 @@ mod tests {
                 .filter(|r| matches!(r, Err(IssueError::AlreadyIssued)))
                 .count(),
             31
+        );
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+    use crate::condition::{Grant, Identity};
+
+    const EID: ElectionId = [0x11; 32];
+
+    /// Grants the identity named by the proof, weight 1.
+    struct Named;
+
+    impl Condition for Named {
+        type Proof = u8;
+        fn check(&self, _: &ElectionId, proof: &u8) -> Result<Grant, Denied> {
+            Ok(Grant {
+                identity: Identity::new(vec![b'i', *proof]),
+                weight: 1,
+            })
+        }
+    }
+
+    fn issuer() -> Issuer<MemoryStore> {
+        Issuer::new(CspSigningKey::from_seed(&[5; 32]), MemoryStore::new())
+    }
+
+    /// With a cap of 3 the fourth identity is refused, a retry of a bound identity still gets
+    /// its credential, and another election has its own count.
+    #[test]
+    fn cap_refuses_the_next_identity_and_keeps_retries() {
+        let is = issuer();
+        for i in 0..3u8 {
+            is.issue(&Named, &EID, &i, &[i; 32], Some(3)).unwrap();
+        }
+        assert_eq!(
+            is.issue(&Named, &EID, &3, &[3; 32], Some(3)),
+            Err(IssueError::CapReached)
+        );
+        let again = is.issue(&Named, &EID, &1, &[1; 32], Some(3)).unwrap();
+        assert_eq!(again.verify(&is.public_key(), &EID, &[1; 32]), Ok(1));
+        assert_eq!(
+            is.issue(&Named, &EID, &1, &[9; 32], Some(3)),
+            Err(IssueError::AlreadyIssued)
+        );
+        assert!(is.issue(&Named, &[0x12; 32], &3, &[3; 32], Some(3)).is_ok());
+        assert!(is.issue(&Named, &EID, &3, &[3; 32], None).is_ok());
+    }
+
+    /// 32 identities race for a cap of 5: exactly 5 bind.
+    #[test]
+    fn concurrent_issuance_at_the_cap_binds_exactly_the_cap() {
+        let is = issuer();
+        let results: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0u8..32)
+                .map(|i| {
+                    let is = &is;
+                    s.spawn(move || is.issue(&Named, &EID, &i, &[i; 32], Some(5)))
+                })
+                .collect();
+            handles.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 5);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Err(IssueError::CapReached)))
+                .count(),
+            27
         );
     }
 }

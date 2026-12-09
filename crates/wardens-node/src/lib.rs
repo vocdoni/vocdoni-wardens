@@ -43,8 +43,11 @@ use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
 use wardens_protocol::complaint::{
     ComplaintError, ComplaintProver, ComplaintVerifier, prove_complaint,
 };
+use wardens_protocol::credential::CspPublicKey;
 use wardens_protocol::package::{BallotEnvelope, Package, check_share, parse_package};
-use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWardens, warden_id};
+use wardens_protocol::params::{
+    Census, CensusEntry, ElectionParams, Eligibility, TrustedWardens, warden_id,
+};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
@@ -82,6 +85,8 @@ pub(crate) struct Core {
     pub(crate) budget: ProvingBudget,
     /// Each election's lattice matrix, expanded once (public data).
     matrices: Mutex<HashMap<ElectionId, Arc<Matrix>>>,
+    /// Each CSP election's key, decoded on its first credential (public data).
+    csp_keys: Mutex<HashMap<ElectionId, CspPublicKey>>,
     /// Elections with a prover task running; the flag asks it for one more pass.
     provers: Mutex<HashMap<ElectionId, bool>>,
     /// Bumped after each prover pass, so the session re-sends progress or the Ready.
@@ -164,6 +169,20 @@ impl Drop for BusyGuard {
     }
 }
 
+/// Swaps the CSP key of `params` for the cached one of its election; a key other than the
+/// cached one replaces it.
+fn share_csp_key(keys: &mut HashMap<ElectionId, CspPublicKey>, params: &mut ElectionParams) {
+    if let Eligibility::Csp { csp_pk, .. } = &mut params.eligibility {
+        let cached = keys
+            .entry(params.election_id)
+            .or_insert_with(|| csp_pk.clone());
+        if cached != csp_pk {
+            *cached = csp_pk.clone();
+        }
+        *csp_pk = cached.clone();
+    }
+}
+
 impl Core {
     fn lock(&self) -> MutexGuard<'_, Connection> {
         // A panic inside a closure unwinds through rusqlite's transaction guard, which rolls
@@ -171,13 +190,18 @@ impl Core {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The stored census entries of the voters `envelopes` name, read by index so no whole
-    /// census is held; an election without a stored census is refused.
+    /// In census mode, the stored census entries of the voters `envelopes` name, read by index
+    /// so no whole census is held; a census election without a stored census is refused. A CSP
+    /// election has no census: `None`.
     pub(crate) fn batch_census(
         &self,
-        eid: &ElectionId,
+        params: &ElectionParams,
         envelopes: &[BallotEnvelope],
-    ) -> Result<Census, NodeError> {
+    ) -> Result<Option<Census>, NodeError> {
+        if params.csp_key().is_some() {
+            return Ok(None);
+        }
+        let eid = &params.election_id;
         let ids: HashSet<VoterId> = envelopes
             .iter()
             .map(|e| custody::voter_id_of(&e.package))
@@ -203,7 +227,7 @@ impl Core {
                 "no census stored for this election",
             )
         })?;
-        Ok(Census::new(entries))
+        Ok(Some(Census::new(entries)))
     }
 
     pub(crate) fn is_dead(&self) -> bool {
@@ -225,9 +249,16 @@ impl Core {
             .clone())
     }
 
-    /// Drops the cached matrix of an election that needs no more checks.
-    pub(crate) fn forget_matrix(&self, eid: &ElectionId) {
+    /// `params` with the election's cached CSP key, so every batch shares one decoded key.
+    pub(crate) fn with_csp_key(&self, mut params: ElectionParams) -> ElectionParams {
+        share_csp_key(&mut locked(&self.csp_keys), &mut params);
+        params
+    }
+
+    /// Drops the cached matrix and CSP key of an election that needs no more checks.
+    pub(crate) fn forget_election(&self, eid: &ElectionId) {
         locked(&self.matrices).remove(eid);
+        locked(&self.csp_keys).remove(eid);
     }
 
     /// Runs `f` on the DB in the calling (blocking) thread. Refused once the node is dead.
@@ -253,7 +284,10 @@ impl Core {
 
     /// Counts a batch the store refused for a repeated package.
     pub(crate) fn count_refusal(&self, e: &NodeError) {
-        if matches!(e, NodeError::Store(StoreError::Duplicate { .. })) {
+        if matches!(
+            e,
+            NodeError::Store(StoreError::Duplicate { .. } | StoreError::VoterCap { .. })
+        ) {
             self.metrics.batch_refused();
         }
     }
@@ -560,6 +594,7 @@ impl<A: HubApi> Node<A> {
                 complaint_verifier: None,
                 budget: ProvingBudget::new(1),
                 matrices: Mutex::default(),
+                csp_keys: Mutex::default(),
                 provers: Mutex::default(),
                 prover_events: watch::Sender::new(0),
                 proving_at_close: Mutex::default(),
@@ -802,5 +837,57 @@ impl<A: HubApi> Node<A> {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wardens_crypto::UserSigningKey;
+
+    use super::*;
+
+    fn params(seed: u8) -> ElectionParams {
+        ElectionParams {
+            version: wardens_protocol::params::PARAMS_VERSION,
+            election_id: [7; 32],
+            organizer_nonce: [0; 32],
+            nu: 1,
+            theta: 1,
+            quorum_q: 1,
+            num_fields: 1,
+            max_value: 1,
+            start: 0,
+            end: 1,
+            flags: 0,
+            organizer_pk: vec![],
+            eligibility: Eligibility::Csp {
+                csp_pk: CspPublicKey::from_user_key(
+                    &UserSigningKey::from_seed(&[seed; 32]).public_key(),
+                ),
+                max_voters: 2,
+            },
+            ballot_rules: [0; 32],
+            committee: vec![[0; 32]],
+        }
+    }
+
+    fn key(p: &ElectionParams) -> &CspPublicKey {
+        p.csp_key().unwrap()
+    }
+
+    #[test]
+    fn batches_share_the_cached_csp_key_and_a_new_key_replaces_it() {
+        let mut keys = HashMap::new();
+        let (mut first, mut again) = (params(1), params(1));
+        share_csp_key(&mut keys, &mut first);
+        assert!(!key(&again).shares_decode(key(&first)));
+        share_csp_key(&mut keys, &mut again);
+        assert!(key(&again).shares_decode(key(&first)));
+        assert_eq!(again, params(1));
+        let mut other = params(2);
+        share_csp_key(&mut keys, &mut other);
+        assert_eq!(other, params(2));
+        assert!(!key(&other).shares_decode(key(&first)));
+        assert!(keys[&[7; 32]].shares_decode(key(&other)));
     }
 }

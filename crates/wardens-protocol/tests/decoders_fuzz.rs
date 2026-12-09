@@ -4,7 +4,8 @@ use proptest::prelude::*;
 use wardens_crypto::lattice::{R_BYTES, R_LEN};
 use wardens_protocol::complaint::{decode_complaint, encode_complaint};
 use wardens_protocol::error::DecodeError;
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::package::{HEADER_LEN, PACKAGE_VERSION, PackageLayout, parse_package};
+use wardens_protocol::params::{ElectionParams, Eligibility};
 use wardens_protocol::tally::PartialResult;
 use wardens_protocol::wire::*;
 
@@ -22,8 +23,10 @@ fn minimal_params(nu: u8, nf: u8) -> ElectionParams {
         end: 1,
         flags: 1,
         organizer_pk: vec![],
-        census_root: [0; 32],
-        census_size: 1,
+        eligibility: Eligibility::Census {
+            root: [0; 32],
+            size: 1,
+        },
         ballot_rules: [0x52; 32],
         committee: vec![[0; 32]; usize::from(nu)],
     }
@@ -54,18 +57,20 @@ proptest! {
 
     #[test]
     fn fuzz_package_parser(bytes in proptest::collection::vec(any::<u8>(), 0..2048), nu in 1u8..=3, nf in 1u8..=2) {
-        let _ = wardens_protocol::package::parse_package(&minimal_params(nu, nf), &bytes);
+        let _ = parse_package(&minimal_params(nu, nf), &bytes);
     }
 
     #[test]
-    fn fuzz_package_parser_exact_length(seed in any::<u8>(), flip in 0usize..PKG_3_2, word in any::<u64>()) {
-        // nu = 3, nf = 2; exercise the commitment and ciphertext paths, not just the length check.
-        let mut bytes = vec![seed; PKG_3_2];
-        bytes[0] = wardens_protocol::package::PACKAGE_VERSION;
-        bytes[1..33].copy_from_slice(&[0; 32]);
-        let at = flip.min(PKG_3_2 - 8);
+    fn fuzz_package_parser_exact_length(fill in any::<u8>(), flip in 0usize..pkg_3_2(), word in any::<u64>()) {
+        // nu = 3, nf = 2; from a package that parses, so the weight, ciphertext and commitment
+        // paths are reached, not just the length check.
+        let mut bytes = valid_3_2();
+        let at = flip.min(bytes.len() - 8);
         bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
-        let _ = wardens_protocol::package::parse_package(&minimal_params(3, 2), &bytes);
+        if fill % 2 == 1 {
+            bytes[HEADER_LEN..].iter_mut().step_by(usize::from(fill)).for_each(|b| *b = fill);
+        }
+        let _ = parse_package(&minimal_params(3, 2), &bytes);
     }
 
     #[test]
@@ -98,8 +103,24 @@ proptest! {
     }
 }
 
-/// `97 + 3·(1088 + 10_240 + 16)`.
-const PKG_3_2: usize = 34_129;
+fn pkg_3_2() -> usize {
+    PackageLayout { nu: 3, nf: 2 }.len()
+}
+
+/// A package of `minimal_params(3, 2)` that parses: election 0, weight 1, all-zero slots.
+fn valid_3_2() -> Vec<u8> {
+    let mut bytes = vec![0; pkg_3_2()];
+    bytes[0] = PACKAGE_VERSION;
+    bytes[HEADER_LEN - 8..HEADER_LEN].copy_from_slice(&1u64.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn the_fuzzed_package_parses_unmutated() {
+    assert_eq!(pkg_3_2(), 105 + 3 * (1088 + 10_240 + 16));
+    let pkg = parse_package(&minimal_params(3, 2), &valid_3_2()).unwrap();
+    assert_eq!((pkg.weight, pkg.cts.len()), (1, 3));
+}
 
 /// postcard varint of u32::MAX.
 const VARINT_U32_MAX: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];

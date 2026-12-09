@@ -20,7 +20,7 @@ use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (README
@@ -167,15 +167,16 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
 /// Bytes of a custody offer besides its envelopes (ids, digests, counts), rounded up.
 pub const BATCH_FRAMING_BYTES: usize = 1024;
 
-/// Upper bound of one envelope in an encoded offer: its package, voter key, signature and
-/// proof, with four varint lengths and the proof's option tag.
+/// Upper bound of one envelope in an encoded offer: its version byte, package, voter key,
+/// signature, proof and CSP signature, with five varint lengths and two option tags.
 pub fn envelope_bytes(e: &BallotEnvelope) -> usize {
     e.package
         .len()
         .saturating_add(e.voter_pk.len())
         .saturating_add(e.voter_sig.len())
         .saturating_add(e.validity_proof.as_ref().map_or(0, Vec::len))
-        .saturating_add(41)
+        .saturating_add(e.csp_sig.as_ref().map_or(0, Vec::len))
+        .saturating_add(53)
 }
 
 /// Upper bound of the encoded size of a custody offer of these envelopes.
@@ -205,7 +206,8 @@ pub fn peek_envelope_count(body: &[u8]) -> Result<u64, DecodeError> {
 
 // ---------------------------------------------------------------- errors
 
-/// Error codes shared by HTTP responses and WebSocket `Error` frames.
+/// Error codes shared by HTTP responses and WebSocket `Error` frames. Postcard encodes the
+/// variant index: append new codes at the end, never reorder or remove one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorCode {
     BadRequest,
@@ -268,7 +270,8 @@ impl ErrorCode {
     }
 }
 
-/// Why one envelope of a batch was rejected at admission (D6.2, AC-E11).
+/// Why one envelope of a batch was rejected at admission (D6.2, AC-E11). Postcard encodes the
+/// variant index: append new errors at the end, never reorder or remove one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionError {
     /// Wrong length, version or a non-canonical field element.
@@ -292,6 +295,17 @@ pub enum AdmissionError {
     /// Verified elections: this voter already has `max_rejected_per_voter` packages rejected by
     /// a valid complaint (no honest package ever is); its packages are refused.
     TooManyRejected,
+    /// CSP mode: the envelope carries no credential signature.
+    NoCredential,
+    /// CSP mode: the credential signature has another length or does not verify under the
+    /// params' CSP key over `eid || voter_id || weight` of the package.
+    BadCredential,
+    /// The voter cap is reached: this voter id is new and `N` distinct voter ids are logged or
+    /// held already.
+    VoterCapReached,
+    /// The package weight is not the census or credential weight, or not 1 in an unverified
+    /// election.
+    WeightMismatch,
 }
 
 /// Body of every non-2xx HTTP response.

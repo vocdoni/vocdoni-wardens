@@ -220,7 +220,7 @@ mod tests {
     use p3_security::fri::FriRegime;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
-    use wardens_ballot::mode::BallotMode;
+    use wardens_ballot::mode::{BallotMode, MAX_UNIQUE_FIELDS};
     use wardens_ballot::params::{PolicyError, StarkElectionParams};
     use wardens_ballot::testing::fixture;
     use wardens_crypto::lattice::Matrix;
@@ -235,8 +235,8 @@ mod tests {
     /// Shapes (ν, θ, n, max_weight, L): the bound grows worse with the largest height, the summed
     /// widths, the constraint and interaction counts and the quotient degree, all monotone in ν,
     /// θ, L and n. These reach every T_ntt and T_prod height step (ν = 7, 8, 9, 14, 15), the
-    /// widest T_prod (θ = 16, L = 6) and the widest T_ballot (n = 8).
-    const SHAPES: [(u8, u8, u8, u64, u8); 10] = [
+    /// widest T_prod (θ = 16, L = 24) and the widest T_ballots (n = 32 unique, n = 64).
+    const SHAPES: [(u8, u8, u8, u64, u8); 20] = [
         (1, 1, 1, 1 << 30, 1),
         (5, 3, 2, 1 << 30, 2),
         (7, 7, 6, 1 << 30, 6),
@@ -247,16 +247,26 @@ mod tests {
         (16, 16, 1, 1 << 30, 1),
         (16, 16, 6, 1 << 30, 6),
         (16, 16, 8, 1 << 20, 4),
+        (5, 3, 16, 1 << 30, 16),
+        (5, 3, 24, 1 << 30, 24),
+        (16, 16, 16, 1 << 30, 16),
+        (16, 16, 24, 1 << 30, 24),
+        (5, 3, 32, 1 << 20, 16),
+        (16, 16, 32, 1 << 20, 16),
+        (5, 3, 64, 1, 10),
+        (16, 16, 64, 1, 10),
+        (5, 3, 64, 1 << 10, 22),
+        (16, 16, 64, 1 << 10, 22),
     ];
 
-    /// At census 4, 36-bit slots (15 · 2^30) leave one slot per lane, so `L = n`; 26-bit slots
-    /// (15 · 2^20) leave two.
+    /// At census 4, 38-bit slots (63 · 2^30) leave one slot per lane, so `L = n`; 28-bit slots
+    /// (63 · 2^20) leave two. Up to 32 fields take `unique_values`, its largest shape.
     fn mode(num_fields: u8) -> BallotMode {
         BallotMode {
             num_fields,
             min_value: 0,
-            max_value: 15,
-            unique_values: true,
+            max_value: 63,
+            unique_values: num_fields <= MAX_UNIQUE_FIELDS,
             cost_exponent: 3,
             max_value_sum: 1 << 30,
             min_value_sum: 0,
@@ -278,8 +288,8 @@ mod tests {
         i
     }
 
-    /// Shapes beyond the supported ones are refused before any statement exists: ν = 17 and a
-    /// packing of seven lanes.
+    /// Shapes beyond the supported ones are refused before any statement exists: ν = 17, a
+    /// packing of 25 lanes and 33 unique fields.
     #[test]
     fn unsupported_shapes_are_refused() {
         let f = fixture(5, 3, mode(6), 1 << 30, 4, 1);
@@ -291,10 +301,14 @@ mod tests {
             matches!(res, Err(CircuitError::Policy(PolicyError::Nu))),
             "{res:?}"
         );
-        let mut seven = mode(7);
-        seven.unique_values = false;
-        let res = StarkElectionParams::new(f.policy.wardens.clone(), seven, 1 << 30);
+        let mut many = mode(25);
+        many.unique_values = false;
+        let res = StarkElectionParams::new(f.policy.wardens.clone(), many, 1 << 30);
         assert_eq!(res.err(), Some(PolicyError::Lanes));
+        let mut unique = mode(MAX_UNIQUE_FIELDS + 1);
+        unique.unique_values = true;
+        let res = StarkElectionParams::new(f.policy.wardens.clone(), unique, 1);
+        assert_eq!(res.err(), Some(PolicyError::UniqueFields));
     }
 
     fn passes(conj: f64, ldr: f64) -> bool {

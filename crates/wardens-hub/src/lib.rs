@@ -106,10 +106,10 @@ impl Dead {
     }
 }
 
-/// Params and census of a non-terminal election, cached for admission.
+/// Params and, in census mode, the census of a non-terminal election, cached for admission.
 pub struct ElectionCtx {
     pub params: Arc<ElectionParams>,
-    pub census: Arc<wardens_protocol::params::Census>,
+    pub census: Option<Arc<wardens_protocol::params::Census>>,
 }
 
 pub struct AppInner {
@@ -196,7 +196,11 @@ impl AppState {
                 let Some(e) = store::load_election(c, &id)? else {
                     return Ok(None);
                 };
-                Ok(Some((e.params, store::load_census(c, &id)?)))
+                let census = match e.params.csp_key() {
+                    Some(_) => None,
+                    None => Some(Arc::new(store::load_census(c, &id)?)),
+                };
+                Ok(Some((e.params, census)))
             })
             .await?;
         let Some((params, census)) = loaded else {
@@ -204,7 +208,7 @@ impl AppState {
         };
         let ctx = Arc::new(ElectionCtx {
             params: Arc::new(params),
-            census: Arc::new(census),
+            census,
         });
         if self.worker(eid).is_some() {
             locked(&self.contexts).insert(*eid, ctx.clone());

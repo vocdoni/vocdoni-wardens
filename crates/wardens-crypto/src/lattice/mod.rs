@@ -46,8 +46,9 @@ pub const T0_BYTES: usize = 8 * T0_LEN;
 pub const R_LEN: usize = RANK * D;
 /// Encoded bytes of an aggregate `R` (signed i32 coefficients).
 pub const R_BYTES: usize = 4 * R_LEN;
-/// Most message lanes `t1` carries (`MAX_FIELDS`).
-pub const MAX_LANES: usize = 16;
+/// Most message lanes `t1` carries (`MAX_FIELDS`). Each lane takes one of the ring's 256
+/// coefficients; hiding and binding do not depend on the count.
+pub const MAX_LANES: usize = 64;
 
 /// Domain of [`matrix_seed`].
 pub const DST_MATRIX_SEED: &[u8] = b"vocdoni-wardens v1 lattice-matrix-seed";

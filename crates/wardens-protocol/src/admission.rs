@@ -3,23 +3,22 @@
 use std::collections::HashSet;
 
 use thiserror::Error;
-use wardens_crypto::{USER_PK_LEN, UserPublicKey};
+use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, UserPublicKey};
 
 use crate::error::PackageError;
-use crate::package::{BallotEnvelope, Package, parse_package, pkg_digest};
-use crate::params::{Census, ElectionParams, voter_id};
+use crate::package::{BallotEnvelope, ENVELOPE_VERSION, Package, parse_package, pkg_digest};
+use crate::params::{Census, ElectionParams, Eligibility, voter_id};
 use crate::tags::sig as st;
 use crate::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
 use crate::wire::{AdmissionError, MAX_PROOF_BYTES};
 use crate::{Digest, VoterId};
 
-/// An envelope whose voter is in the census and signed its package.
+/// An envelope whose voter is eligible and signed its package; `package.weight` is the
+/// voter's census or credential weight.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Eligible {
     pub package: Package,
     pub digest: Digest,
-    /// The voter's census weight.
-    pub weight: u64,
 }
 
 /// Why a warden refuses an offered or caught-up batch.
@@ -44,14 +43,17 @@ enum Fail {
     Proof(ValidityError),
 }
 
-/// Parse for this election (Length/Version/Decode -> Malformed, WrongElection), voter_id ==
-/// H(voter_pk) (a key of the wrong length is BadVoterSignature), census -> NotInCensus, then
-/// the voter's signature over `pkgDigest` -> BadVoterSignature, cheaper than any proof.
+/// The one eligibility check (D6.2) of the hub, every warden and the SDK, cheaper than any
+/// proof; error mapping in [`AdmissionError`]. `census` is used in census mode only (`None`:
+/// nobody is in it); CSP mode takes the key from the params.
 pub fn check_eligibility(
     params: &ElectionParams,
-    census: &Census,
+    census: Option<&Census>,
     env: &BallotEnvelope,
 ) -> Result<Eligible, AdmissionError> {
+    if env.version != ENVELOPE_VERSION {
+        return Err(AdmissionError::Malformed);
+    }
     let package = parse_package(params, &env.package).map_err(|e| match e {
         PackageError::WrongElection => AdmissionError::WrongElection,
         _ => AdmissionError::Malformed,
@@ -62,23 +64,42 @@ pub fn check_eligibility(
     if voter_id(&env.voter_pk) != package.voter_id {
         return Err(AdmissionError::VoterIdMismatch);
     }
-    let weight = census
-        .weight(&package.voter_id)
-        .ok_or(AdmissionError::NotInCensus)?;
+    let (weight, csp) = match &params.eligibility {
+        Eligibility::Census { .. } => {
+            if env.csp_sig.is_some() {
+                return Err(AdmissionError::Malformed);
+            }
+            let weight = census
+                .and_then(|c| c.weight(&package.voter_id))
+                .ok_or(AdmissionError::NotInCensus)?;
+            (weight, None)
+        }
+        Eligibility::Csp { csp_pk, .. } => {
+            let sig = env.csp_sig.as_deref().ok_or(AdmissionError::NoCredential)?;
+            if sig.len() != USER_SIG_LEN {
+                return Err(AdmissionError::BadCredential);
+            }
+            (package.weight, Some((csp_pk, sig)))
+        }
+    };
+    if package.weight != weight || (!params.verified() && weight != 1) {
+        return Err(AdmissionError::WeightMismatch);
+    }
     let digest = pkg_digest(&env.package);
     let pk =
         UserPublicKey::from_bytes(&env.voter_pk).map_err(|_| AdmissionError::BadVoterSignature)?;
     pk.verify(st::BALLOT, &digest, &env.voter_sig)
         .map_err(|_| AdmissionError::BadVoterSignature)?;
-    Ok(Eligible {
-        package,
-        digest,
-        weight,
-    })
+    if let Some((csp_pk, sig)) = csp {
+        csp_pk
+            .verify(&package.election_id, &package.voter_id, weight, sig)
+            .map_err(|_| AdmissionError::BadCredential)?;
+    }
+    Ok(Eligible { package, digest })
 }
 
-/// The validity proof of an eligible envelope, checked with its census weight. A verified
-/// election needs a proof of at most `MAX_PROOF_BYTES`.
+/// The validity proof of an eligible envelope, checked with the weight its package binds. A
+/// verified election needs a proof of at most `MAX_PROOF_BYTES`.
 pub fn check_proof(
     params: &ElectionParams,
     validator: &dyn BallotValidator,
@@ -90,13 +111,13 @@ pub fn check_proof(
             "missing proof, or over MAX_PROOF_BYTES".into(),
         ));
     }
-    validator.check(params, &eligible.package, eligible.weight, proof)
+    validator.check(params, &eligible.package, eligible.package.weight, proof)
 }
 
 /// [`check_eligibility`], then [`check_proof`] (any failure there is InvalidProof).
 pub fn check_envelope(
     params: &ElectionParams,
-    census: &Census,
+    census: Option<&Census>,
     validator: &dyn BallotValidator,
     env: &BallotEnvelope,
 ) -> Result<Eligible, AdmissionError> {
@@ -111,7 +132,7 @@ pub fn check_envelope(
 /// so a warden never refuses what a hub with a stricter injected validator admitted.
 pub fn check_batch(
     params: &ElectionParams,
-    census: &Census,
+    census: Option<&Census>,
     validator: Option<&dyn BallotValidator>,
     envelopes: &[BallotEnvelope],
 ) -> Result<(), BatchCheckError> {
@@ -122,7 +143,7 @@ pub fn check_batch(
 /// [`check_batch`] on at most `threads` threads (the caller's included).
 pub fn check_batch_on(
     params: &ElectionParams,
-    census: &Census,
+    census: Option<&Census>,
     validator: Option<&dyn BallotValidator>,
     envelopes: &[BallotEnvelope],
     threads: usize,

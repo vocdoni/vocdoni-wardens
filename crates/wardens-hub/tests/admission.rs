@@ -17,7 +17,7 @@ fn admit(
     validator: &dyn BallotValidator,
     envelopes: &[BallotEnvelope],
 ) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
-    admit_owned(params, census, validator, envelopes.to_vec())
+    admit_owned(params, Some(census), validator, envelopes.to_vec())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -43,7 +43,7 @@ async fn mixed_batch_keeps_order_and_duplicates() {
     let errs = run(&envs).unwrap_err();
     assert_eq!(errs, expected);
     assert_eq!(
-        admit_owned(&org.params, &census, &NoProofValidator, envs.clone()).unwrap_err(),
+        admit_owned(&org.params, Some(&census), &NoProofValidator, envs.clone()).unwrap_err(),
         expected
     );
     // The same verdicts, one envelope at a time (sequential path).

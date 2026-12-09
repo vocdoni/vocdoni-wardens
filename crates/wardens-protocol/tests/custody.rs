@@ -21,7 +21,7 @@ fn make_batch(f: &mut Fixture, batch_no: u32, prev_head: [u8; 32], signers: &[u8
         .take(3)
         .map(|v| {
             let vid = voter_id(v.public_key().as_bytes());
-            build_package(&f.verified, &f.matrix, &vid, &[1], &mut f.rng).unwrap()
+            build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap()
         })
         .collect();
     let d_b = batch_digest(&f.params.election_id, &package_digests(&packages));

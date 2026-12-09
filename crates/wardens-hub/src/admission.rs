@@ -91,12 +91,12 @@ impl AdmittedBatch {
     }
 }
 
-/// [`check_envelope`] on every envelope, then in-batch duplicates (DuplicatePackage,
-/// ReusedNonce), sequentially so the outcome does not depend on the thread count. Each
-/// failing envelope is reported once. CPU-bound: callers run it in `spawn_blocking`.
+/// [`check_envelope`] on every envelope, then in-batch duplicates (DuplicatePackage, ReusedNonce)
+/// in order, so the outcome does not depend on the thread count. `census` is `None` in CSP mode;
+/// the voter cap is the worker's. CPU-bound: run it in `spawn_blocking`.
 pub fn admit_owned(
     params: &ElectionParams,
-    census: &Census,
+    census: Option<&Census>,
     validator: &dyn BallotValidator,
     envelopes: Vec<BallotEnvelope>,
 ) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
@@ -164,7 +164,7 @@ impl Drop for ThreadLease<'_> {
 /// be spawned is checked on the caller's thread.
 fn check_all(
     params: &ElectionParams,
-    census: &Census,
+    census: Option<&Census>,
     validator: &dyn BallotValidator,
     envelopes: &[BallotEnvelope],
 ) -> Vec<Checked> {
@@ -205,7 +205,7 @@ fn check_all(
 
 fn check_one(
     params: &ElectionParams,
-    census: &Census,
+    census: Option<&Census>,
     validator: &dyn BallotValidator,
     env: &BallotEnvelope,
 ) -> Checked {

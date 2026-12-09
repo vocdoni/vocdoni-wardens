@@ -206,8 +206,11 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     {
         return Err(err(ErrorCode::ElectionExists, "election already exists"));
     }
+    // A CSP election has no census; a census election's must match its params, and no weight
+    // may be above what its ballot proofs can carry.
+    let max_weight = app.validator.max_weight(&req.params);
     let (req, census_ok) = blocking(move || {
-        let r = req.params.check_census(&req.census);
+        let r = req.params.check_creation_census(&req.census, max_weight);
         (req, r)
     })
     .await?;
@@ -306,7 +309,12 @@ async fn submit_batch(
         if skip {
             return Ok(crate::admission::AdmittedBatch::unchecked(req.envelopes));
         }
-        crate::admission::admit_owned(&ctx.params, &ctx.census, validator.as_ref(), req.envelopes)
+        crate::admission::admit_owned(
+            &ctx.params,
+            ctx.census.as_deref(),
+            validator.as_ref(),
+            req.envelopes,
+        )
     })
     .await?
     .map_err(|errors| ApiErr(batch_rejected(errors)))?;
@@ -466,12 +474,16 @@ async fn get_election(State(app): State<AppState>, Path(id): Path<String>) -> Ap
     ok(&info)
 }
 
+/// `NotFound` for an unknown election and for a CSP election, which has no census.
 async fn get_census(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
     let census = app
         .db
         .read(move |c| {
-            if store::election_state(c, &eid)?.is_none() {
+            let Some(e) = store::load_election(c, &eid)? else {
+                return Ok(None);
+            };
+            if e.params.csp_key().is_some() {
                 return Ok(None);
             }
             Ok(Some(store::census_list(c, &eid)?))

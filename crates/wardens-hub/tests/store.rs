@@ -128,10 +128,12 @@ fn manifest_insert_is_rejected_by_trigger_on_update() {
 /// A stand-in envelope: the package is the digest, key and signature derive from the voter.
 fn envelope(d: &[u8; 32], v: &[u8; 32], proof: Option<Vec<u8>>) -> BallotEnvelope {
     BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
         package: d.to_vec(),
         voter_pk: [v.as_slice(), b"pk"].concat(),
         voter_sig: [v.as_slice(), b"sig"].concat(),
         validity_proof: proof,
+        csp_sig: None,
     }
 }
 
@@ -191,7 +193,16 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
             ([11; 32], [21; 32], [31; 32]),
         ],
     );
-    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1).unwrap();
+    hub_store::commit_batch(
+        &mut conn,
+        &eid,
+        &b0,
+        &cert(&b0, eid),
+        &[50; 32],
+        1,
+        u32::MAX,
+    )
+    .unwrap();
     assert_eq!(
         hub_store::log_len_and_head(&conn, &eid).unwrap(),
         (1, [50; 32])
@@ -214,7 +225,8 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
             &dup_digest,
             &cert(&dup_digest, eid),
             &[51; 32],
-            2
+            2,
+            u32::MAX
         )
         .is_err()
     );
@@ -226,7 +238,8 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
             &dup_nonce,
             &cert(&dup_nonce, eid),
             &[51; 32],
-            2
+            2,
+            u32::MAX
         )
         .is_err()
     );
@@ -264,7 +277,15 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
     // A batch at the wrong position is refused.
     let skip = inflight(2, [50; 32], &[([15; 32], [25; 32], [35; 32])]);
     assert!(matches!(
-        hub_store::commit_batch(&mut conn, &eid, &skip, &cert(&skip, eid), &[52; 32], 3),
+        hub_store::commit_batch(
+            &mut conn,
+            &eid,
+            &skip,
+            &cert(&skip, eid),
+            &[52; 32],
+            3,
+            u32::MAX
+        ),
         Err(HubStoreError::InvalidState(ElectionState::Ready))
     ));
 
@@ -273,10 +294,71 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
     assert_eq!((m.batch_count, m.manifest_head), (1, [50; 32]));
     let late = inflight(1, [50; 32], &[([16; 32], [26; 32], [36; 32])]);
     assert!(matches!(
-        hub_store::commit_batch(&mut conn, &eid, &late, &cert(&late, eid), &[53; 32], 5),
+        hub_store::commit_batch(
+            &mut conn,
+            &eid,
+            &late,
+            &cert(&late, eid),
+            &[53; 32],
+            5,
+            u32::MAX
+        ),
         Err(HubStoreError::InvalidState(ElectionState::Closing))
     ));
     assert_eq!(hub_store::log_entries(&conn, &eid).unwrap().len(), 1);
+}
+
+#[test]
+fn the_cap_check_and_the_commit_bound_the_logged_voters() {
+    let dir = tmpdir("voter_cap");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [7u8; 32];
+    let genesis = [1u8; 32];
+    ready_election(&conn, eid, genesis);
+    let b0 = inflight(
+        0,
+        genesis,
+        &[
+            ([10; 32], [20; 32], [30; 32]),
+            ([11; 32], [21; 32], [31; 32]),
+        ],
+    );
+    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 3).unwrap();
+    let refusals = |conn: &rusqlite::Connection, voters: &[[u8; 32]], cap| {
+        hub_store::cap_refusals(conn, &eid, voters, cap).unwrap()
+    };
+    let over = vec![(1, AdmissionError::VoterCapReached)];
+    // Two slots used: a batch that fits the cap even if all new passes, at the boundary too.
+    assert_eq!(refusals(&conn, &[[22; 32]], 3), vec![]);
+    assert_eq!(refusals(&conn, &[[22; 32], [23; 32]], 4), vec![]);
+    // One over the boundary: a logged voter still passes, a second new one does not.
+    assert_eq!(refusals(&conn, &[[20; 32], [22; 32]], 3), vec![]);
+    assert_eq!(refusals(&conn, &[[22; 32], [22; 32]], 3), vec![]);
+    assert_eq!(refusals(&conn, &[[22; 32], [23; 32]], 3), over);
+    // The commit itself refuses a batch over the cap and inserts nothing.
+    let b1 = inflight(
+        1,
+        [50; 32],
+        &[
+            ([12; 32], [22; 32], [32; 32]),
+            ([13; 32], [23; 32], [33; 32]),
+        ],
+    );
+    assert!(matches!(
+        hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 3),
+        Err(HubStoreError::InvalidState(ElectionState::Ready))
+    ));
+    assert_eq!(
+        hub_store::log_len_and_head(&conn, &eid).unwrap(),
+        (1, [50; 32])
+    );
+    let n_pkgs: u32 = conn
+        .query_row("SELECT COUNT(*) FROM log_packages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n_pkgs, 2);
+    assert_eq!(hub_store::voter_slots(&conn, &eid).unwrap(), 2);
+    hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 4).unwrap();
+    assert_eq!(hub_store::voter_slots(&conn, &eid).unwrap(), 4);
 }
 
 #[test]
@@ -327,10 +409,11 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 }
 
 #[test]
-fn schema_8_and_9_are_refused() {
-    // Versions of earlier hub schemas: neither opens, and the file is left as it was.
-    let dir = tmpdir("schema_8_and_9");
-    for v in [8i64, 9] {
+fn schema_8_to_10_are_refused() {
+    // Versions of earlier hub schemas: none opens, and the file is left as it was.
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 11);
+    let dir = tmpdir("schema_8_to_10");
+    for v in [8i64, 9, 10] {
         let p = dir.join(format!("v{v}.db"));
         drop(hub_store::open(&p).unwrap());
         rusqlite::Connection::open(&p)
@@ -439,8 +522,16 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         [4; 32],
         &[([2; 32], [1; 32], [2; 32]), ([8; 32], [3; 32], [8; 32])],
     );
-    let dropped =
-        hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1).unwrap();
+    let dropped = hub_store::commit_batch(
+        &mut conn,
+        &eid,
+        &b0,
+        &cert(&b0, eid),
+        &[50; 32],
+        1,
+        u32::MAX,
+    )
+    .unwrap();
     assert_eq!(dropped, vec![[3; 32]]);
     let flags = hub_store::warden_flags(&conn, &eid).unwrap();
     assert_eq!(flags.get(&3), Some(&(1, false)));

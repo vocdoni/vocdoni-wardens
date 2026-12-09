@@ -2,11 +2,10 @@
 //!
 //! One field element each: params_digest as 8 words; the package digest as 8 words; every
 //! warden's `t0` in NTT form as in the package (warden, row, slot order); `t1_{i,l}`
-//! warden-major; the voter's census weight. A word is the little-endian u32 of 4 consecutive
+//! warden-major; the voter's eligibility weight. A word is the little-endian u32 of 4 consecutive
 //! bytes.
 use wardens_crypto::lattice::{Commitment, T0_LEN};
-use wardens_protocol::encoding::Writer;
-use wardens_protocol::package::{PACKAGE_VERSION, Package, PackageLayout, pkg_digest};
+use wardens_protocol::package::{Package, PackageLayout, pkg_digest};
 
 use crate::params::StarkElectionParams;
 
@@ -36,7 +35,7 @@ pub fn pv_t1(nu: usize) -> usize {
     PV_T0.saturating_add(nu.saturating_mul(T0_LEN))
 }
 
-/// Offset of the census weight, `16 + 1280ν + νL` (`PROD-W`).
+/// Offset of the eligibility weight, `16 + 1280ν + νL` (`PROD-W`).
 pub fn pv_weight(nu: usize, lanes: usize) -> usize {
     pv_t1(nu).saturating_add(nu.saturating_mul(lanes))
 }
@@ -55,26 +54,10 @@ pub fn words_le(bytes: &[u8; 32]) -> [u64; 8] {
     out
 }
 
-/// The bytes `parse_package` read `pkg` from; that parse is strict, so this is its inverse.
-fn encode(pkg: &Package, layout: &PackageLayout) -> Vec<u8> {
-    let mut w = Writer::with_capacity(layout.len());
-    w.u8(PACKAGE_VERSION)
-        .raw(&pkg.election_id)
-        .raw(&pkg.voter_id)
-        .raw(&pkg.nonce);
-    let mut slot = Vec::with_capacity(layout.slot_len());
-    for (ct, c) in pkg.cts.iter().zip(&pkg.commitments) {
-        slot.clear();
-        slot.extend_from_slice(ct.as_bytes());
-        c.write(&mut slot);
-        w.raw(&slot);
-    }
-    w.finish()
-}
-
-/// Builds the public values from the parsed package, the voter's census weight and the
+/// Builds the public values from the parsed package, the voter's eligibility weight and the
 /// verifier's own policy, never from a proof. The weight's range is checked here because no
-/// constraint checks it.
+/// constraint checks it. The package digest covers the header weight; eligibility makes it
+/// equal to `weight`.
 pub fn public_values(
     p: &StarkElectionParams,
     pkg: &Package,
@@ -97,7 +80,7 @@ pub fn public_values(
     }
     let mut pv = Vec::with_capacity(num_public_values(nu, lanes));
     pv.extend(words_le(&p.digest()));
-    pv.extend(words_le(&pkg_digest(&encode(pkg, &layout))));
+    pv.extend(words_le(&pkg_digest(&pkg.to_bytes())));
     for c in &pkg.commitments {
         pv.extend(c.t0.iter().map(|x| x.value()));
     }

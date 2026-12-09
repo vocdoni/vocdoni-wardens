@@ -24,10 +24,12 @@ fn ws_frames_round_trip() {
             prev_head: [2; 32],
             d_b: [3; 32],
             envelopes: vec![BallotEnvelope {
+                version: wardens_protocol::package::ENVELOPE_VERSION,
                 package: vec![9; 10],
                 voter_pk: vec![7; 5],
                 voter_sig: vec![6; 4],
                 validity_proof: Some(vec![8; 3]),
+                csp_sig: None,
             }],
         },
         HubToWarden::TallyStart {
@@ -69,10 +71,12 @@ fn ws_frames_round_trip() {
 fn peek_envelope_count_reads_without_decoding_envelopes() {
     for k in [0usize, 1, 127, 128, 513, 70_000] {
         let env = BallotEnvelope {
+            version: wardens_protocol::package::ENVELOPE_VERSION,
             package: vec![],
             voter_pk: vec![],
             voter_sig: vec![],
             validity_proof: None,
+            csp_sig: None,
         };
         let body = encode(&SubmitBatch {
             election_id: [3; 32],
@@ -143,20 +147,21 @@ fn election_state_db_strings_round_trip() {
     assert_eq!(ElectionState::from_db_str("nope"), None);
 }
 
-/// `ν = 16`, 16 fields: 183,393 bytes.
+/// `ν = 16`, 64 fields: 189,545 bytes.
 fn largest_package() -> usize {
     use wardens_protocol::package::PackageLayout;
-    let n = PackageLayout { nu: 16, nf: 16 }.len();
-    assert_eq!(n, 183_393);
+    let n = PackageLayout { nu: 16, nf: 64 }.len();
+    assert_eq!(n, 189_545);
     n
 }
 
 #[test]
 fn old_protocol_versions_are_refused() {
     // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
-    // version 5 is the lattice tally, 1 to 4 were used before.
-    assert_eq!(PROTOCOL_VERSION, 5);
-    for old in 1..=4u16 {
+    // version 6 binds the weight in the package and versions the envelope; 1 to 5 were used
+    // before.
+    assert_eq!(PROTOCOL_VERSION, 6);
+    for old in 1..=5u16 {
         assert_ne!(old, PROTOCOL_VERSION);
     }
 }
@@ -168,13 +173,16 @@ fn old_protocol_versions_are_refused() {
 fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
     use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, WARDEN_SIG_LEN};
     use wardens_protocol::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
-    // nu = 16, num_fields = 16: the largest package. The byte cap binds before the count.
+    // nu = 16, num_fields = 64: the largest package, with a CSP signature. The byte cap binds
+    // before the count.
     let package = vec![1u8; largest_package()];
     let keyed = BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
         package,
         voter_pk: vec![2; USER_PK_LEN],
         voter_sig: vec![3; USER_SIG_LEN],
         validity_proof: Some(Vec::new()),
+        csp_sig: Some(vec![6; USER_SIG_LEN]),
     };
     let fit = (MAX_BATCH_BYTES - BATCH_FRAMING_BYTES) / envelope_bytes(&keyed);
     let k = fit.min(DEFAULT_MAX_BATCH as usize);
@@ -230,7 +238,8 @@ fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
     assert!(response.len() < MAX_BODY_BYTES);
 }
 
-/// The largest unverified batch of the largest packages (ν = 16, 16 fields, no proofs) under
+/// The largest unverified batch of the largest packages (ν = 16, 64 fields, no proofs, CSP
+/// signatures) under
 /// `MAX_BATCH_BYTES`: its submission and its catch-up response, with a certificate of
 /// 16 acks, fit the 64 MiB body limit, and one envelope more is over the cap.
 #[test]
@@ -238,10 +247,12 @@ fn the_largest_unverified_batch_and_its_response_fit_the_body_limit() {
     use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, WARDEN_SIG_LEN};
     use wardens_protocol::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
     let env = BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
         package: vec![1u8; largest_package()],
         voter_pk: vec![2; USER_PK_LEN],
         voter_sig: vec![3; USER_SIG_LEN],
         validity_proof: None,
+        csp_sig: Some(vec![6; USER_SIG_LEN]),
     };
     let k = (MAX_BATCH_BYTES - BATCH_FRAMING_BYTES) / envelope_bytes(&env);
     let envelopes = vec![env.clone(); k];
@@ -282,4 +293,88 @@ fn the_largest_unverified_batch_and_its_response_fit_the_body_limit() {
     })
     .unwrap();
     assert!(response.len() < MAX_BODY_BYTES, "{}", response.len());
+}
+
+/// The envelope's postcard encoding starts with its version byte, and a CSP signature adds its
+/// length to `envelope_bytes`.
+#[test]
+fn envelope_encodes_its_version_first() {
+    use wardens_crypto::USER_SIG_LEN;
+    use wardens_protocol::package::ENVELOPE_VERSION;
+    let mut env = BallotEnvelope {
+        version: ENVELOPE_VERSION,
+        package: vec![1; 10],
+        voter_pk: vec![2; 3],
+        voter_sig: vec![3; 4],
+        validity_proof: None,
+        csp_sig: None,
+    };
+    let bytes = encode(&env).unwrap();
+    assert_eq!(bytes[0], 1);
+    assert!(bytes.len() <= envelope_bytes(&env));
+    let without = envelope_bytes(&env);
+    env.csp_sig = Some(vec![4; USER_SIG_LEN]);
+    assert_eq!(envelope_bytes(&env), without + USER_SIG_LEN);
+    assert!(encode(&env).unwrap().len() <= envelope_bytes(&env));
+    assert_eq!(
+        decode::<BallotEnvelope>(&encode(&env).unwrap()).unwrap(),
+        env
+    );
+}
+
+/// Postcard encodes the variant index: every `AdmissionError` and `ErrorCode` keeps its index,
+/// and new variants are appended.
+#[test]
+fn error_variant_indices_are_pinned() {
+    use AdmissionError as A;
+    let admission = [
+        A::Malformed,
+        A::WrongElection,
+        A::VoterIdMismatch,
+        A::NotInCensus,
+        A::BadVoterSignature,
+        A::InvalidProof,
+        A::DuplicatePackage,
+        A::ReusedNonce,
+        A::Quarantined,
+        A::QuarantineFull,
+        A::TooManyRejected,
+        A::NoCredential,
+        A::BadCredential,
+        A::VoterCapReached,
+        A::WeightMismatch,
+    ];
+    for (i, e) in admission.iter().enumerate() {
+        assert_eq!(encode(e).unwrap(), [i as u8], "{e:?}");
+        assert_eq!(decode::<AdmissionError>(&[i as u8]).unwrap(), *e);
+    }
+    assert!(decode::<AdmissionError>(&[admission.len() as u8]).is_err());
+    use ErrorCode as C;
+    let codes = [
+        C::BadRequest,
+        C::BodyTooLarge,
+        C::BatchTooLarge,
+        C::EmptyBatch,
+        C::NotFound,
+        C::InvalidParams,
+        C::BadSignature,
+        C::ElectionExists,
+        C::CensusMismatch,
+        C::CommitteeNotConnected,
+        C::InvalidState,
+        C::NotOpen,
+        C::BatchRejected,
+        C::Busy,
+        C::InsufficientCustody,
+        C::Conflict,
+        C::ConflictingTallyInput,
+        C::Unauthorized,
+        C::Internal,
+        C::Unavailable,
+        C::ProtocolVersion,
+    ];
+    for (i, c) in codes.iter().enumerate() {
+        assert_eq!(encode(c).unwrap(), [i as u8], "{c:?}");
+    }
+    assert!(decode::<ErrorCode>(&[codes.len() as u8]).is_err());
 }

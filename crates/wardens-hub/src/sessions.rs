@@ -953,16 +953,20 @@ mod tests {
                 d_b: [4; 32],
                 envelopes: vec![
                     wardens_protocol::package::BallotEnvelope {
+                        version: wardens_protocol::package::ENVELOPE_VERSION,
                         package: vec![5; 300],
                         voter_pk: vec![8; 20],
                         voter_sig: vec![9; 30],
                         validity_proof: Some(vec![7; 40]),
+                        csp_sig: None,
                     },
                     wardens_protocol::package::BallotEnvelope {
+                        version: wardens_protocol::package::ENVELOPE_VERSION,
                         package: vec![6; 70_000],
                         voter_pk: vec![],
                         voter_sig: vec![],
                         validity_proof: None,
+                        csp_sig: None,
                     },
                 ],
             },

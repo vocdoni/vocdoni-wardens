@@ -6,6 +6,7 @@ use wardens_crypto::{UserSigningKey, os_rng};
 use wardens_protocol::ElectionId;
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::credential::Credential;
 use wardens_protocol::error::PackageError;
 use wardens_protocol::package::{BallotEnvelope, build_package};
 use wardens_protocol::params::{TrustedWardens, voter_id};
@@ -87,17 +88,67 @@ impl Voter {
         Ok(m)
     }
 
-    /// Range-checks `votes` (count and `<= max_value`), builds the package with the OS CSPRNG
-    /// and signs the envelope.
+    /// The ballot of a voter of an unverified census election, whose weight is 1.
     pub fn build_ballot(
         &self,
         keys: &VerifiedKeySet,
         votes: &[u64],
     ) -> Result<BallotEnvelope, SdkError> {
+        self.sign_ballot(keys, votes, 1)
+    }
+
+    /// Test hook: a ballot at any `weight`, for admission's weight checks.
+    #[cfg(feature = "test-hooks")]
+    pub fn build_weighted_ballot(
+        &self,
+        keys: &VerifiedKeySet,
+        votes: &[u64],
+        weight: u64,
+    ) -> Result<BallotEnvelope, SdkError> {
+        self.sign_ballot(keys, votes, weight)
+    }
+
+    /// Range-checks `votes` (count and `<= max_value`), builds the package binding `weight` with
+    /// the OS CSPRNG and signs the envelope.
+    fn sign_ballot(
+        &self,
+        keys: &VerifiedKeySet,
+        votes: &[u64],
+        weight: u64,
+    ) -> Result<BallotEnvelope, SdkError> {
         let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
-        let package = build_package(keys, &matrix, &self.voter_id(), votes, &mut rng)?;
+        let package = build_package(keys, &matrix, &self.voter_id(), weight, votes, &mut rng)?;
         Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
+    }
+
+    /// An unverified CSP election's ballot: checks `credential` (weight 1) against the params'
+    /// CSP key, election id and this voter's id, and puts its signature in the envelope. A
+    /// verified election is refused; README "Credentials (CSP)" gives its path.
+    pub fn build_csp_ballot(
+        &self,
+        keys: &VerifiedKeySet,
+        votes: &[u64],
+        credential: &Credential,
+    ) -> Result<BallotEnvelope, SdkError> {
+        let params = &keys.params;
+        let csp_pk = params
+            .csp_key()
+            .ok_or(SdkError::InvalidInput("not a CSP election"))?;
+        if params.verified() {
+            return Err(SdkError::InvalidInput(
+                "a verified election's ballot needs a proof: wardens_circuit::voter::build_ballot",
+            ));
+        }
+        let weight = credential.verify(csp_pk, &params.election_id, &self.voter_id())?;
+        if weight != 1 {
+            return Err(SdkError::InvalidInput(
+                "an unverified election takes credentials of weight 1 only",
+            ));
+        }
+        let mut env = self.sign_ballot(keys, votes, weight)?;
+        env.csp_sig = Some(credential.signature.clone());
+        Ok(env)
     }
 
     /// Test hook: flips one byte of `ct_i` for every warden in `indices` after building, then
@@ -112,7 +163,7 @@ impl Voter {
         use wardens_protocol::package::PackageLayout;
         let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
-        let mut package = build_package(keys, &matrix, &self.voter_id(), votes, &mut rng)?;
+        let mut package = build_package(keys, &matrix, &self.voter_id(), 1, votes, &mut rng)?;
         let layout = PackageLayout::new(&keys.params);
         for &i in indices {
             let range = layout
@@ -169,7 +220,7 @@ impl Voter {
         let rows: Vec<_> = rows.into_iter().map(Into::into).collect();
         let matrix = self.matrix(keys)?;
         let (package, _, _) =
-            build_package_from_shares(keys, &matrix, &self.voter_id(), &rows, &mut rng)?;
+            build_package_from_shares(keys, &matrix, &self.voter_id(), 1, &rows, &mut rng)?;
         Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
     }
 }

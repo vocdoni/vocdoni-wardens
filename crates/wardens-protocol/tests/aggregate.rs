@@ -13,7 +13,7 @@ use wardens_protocol::package::{
     Package, build_package, build_package_from_shares, check_share, parse_package, pkg_digest,
 };
 use wardens_protocol::tally::{
-    CommitmentSums, LoggedPackage, PartialResult, compute_tally, select_counted, tally_partials,
+    CommitmentSums, LoggedPackage, PartialResult, compute_tally, counted_set, tally_partials,
 };
 use wardens_protocol::wire::{decode, encode};
 use zeroize::Zeroizing;
@@ -27,7 +27,7 @@ fn submit(f: &mut Fixture, ballots: &[(usize, Vec<u64>)]) -> (Vec<LoggedPackage>
     let mut pkgs = Vec::new();
     for (pos, (voter, votes)) in ballots.iter().enumerate() {
         let vid = f.census[*voter];
-        let b = build_package(&f.verified, &f.matrix, &vid, votes, &mut f.rng).unwrap();
+        let b = build_package(&f.verified, &f.matrix, &vid, 1, votes, &mut f.rng).unwrap();
         log.push(LoggedPackage {
             batch_no: 0,
             position: pos as u32,
@@ -88,7 +88,7 @@ fn tallied(nu: u8, theta: u8, nf: u8, ballots: &[(usize, Vec<u64>)], seed: u64) 
     let voters = ballots.iter().map(|b| b.0).max().unwrap_or(0) + 1;
     let mut f = fixture(nu, theta, theta, nf, voters, seed);
     let (log, pkgs) = submit(&mut f, ballots);
-    let counted = select_counted(&log, &BTreeSet::new());
+    let counted = counted_set(&f.params, &log, &BTreeSet::new()).unwrap();
     let cp = counted_pkgs(&log, &pkgs, &counted);
     let digest = counted_set_digest(&f.params.election_id, &counted);
     let sums = commitment_sums(&f, &cp);
@@ -190,7 +190,7 @@ fn forged_aggregate_wrong_r_is_refused() {
 fn at_the_bound(seed: u64) -> (Fixture, Vec<Package>, Vec<OpeningSum>) {
     let mut f = fixture(3, 2, 2, 1, 1, seed);
     let vid = f.census[0];
-    let template = build_package(&f.verified, &f.matrix, &vid, &[1], &mut f.rng).unwrap();
+    let template = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
     let template = parse_package(&f.params, &template).unwrap();
     let mut sums: Vec<OpeningSum> = (0..3).map(|_| OpeningSum::new(1)).collect();
     let mut pkgs = Vec::new();
@@ -336,7 +336,7 @@ fn off_polynomial_shares_are_inconsistent() {
         .map(|v| Zeroizing::new(vec![Fp::from(*v)]))
         .collect();
     let (bytes, _, _) =
-        build_package_from_shares(&f.verified, &f.matrix, &vid, &shares, &mut f.rng).unwrap();
+        build_package_from_shares(&f.verified, &f.matrix, &vid, 1, &shares, &mut f.rng).unwrap();
     let pkg = parse_package(&f.params, &bytes).unwrap();
     let points: Vec<(u8, Vec<Fp>)> = (1..=3u8)
         .map(|i| (i, opening_sum(&f, i, &[&pkg]).s().to_vec()))
@@ -349,7 +349,7 @@ fn off_polynomial_shares_are_inconsistent() {
 fn revote_counts_only_the_final_package() {
     let mut f = fixture(3, 2, 2, 1, 2, 12);
     let (log, pkgs) = submit(&mut f, &[(0, vec![1]), (1, vec![2]), (0, vec![9])]);
-    let counted = select_counted(&log, &BTreeSet::new());
+    let counted = counted_set(&f.params, &log, &BTreeSet::new()).unwrap();
     assert_eq!(counted, [log[1], log[2]]);
     let cp = counted_pkgs(&log, &pkgs, &counted);
     let digest = counted_set_digest(&f.params.election_id, &counted);
@@ -372,7 +372,7 @@ fn excluded_package_is_in_no_sum() {
     let mut f = fixture(3, 2, 2, 1, 3, 13);
     let (log, pkgs) = submit(&mut f, &[(0, vec![1]), (1, vec![7]), (2, vec![3])]);
     let x: BTreeSet<Digest> = [log[1].digest].into();
-    let counted = select_counted(&log, &x);
+    let counted = counted_set(&f.params, &log, &x).unwrap();
     assert_eq!(counted, [log[0], log[2]]);
     let cp = counted_pkgs(&log, &pkgs, &counted);
     let digest = counted_set_digest(&f.params.election_id, &counted);

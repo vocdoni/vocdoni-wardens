@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use wardens_crypto::Digest;
-use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, Package, pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, Package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
@@ -29,19 +29,6 @@ pub fn with_proofs(mut envs: Vec<BallotEnvelope>) -> Vec<BallotEnvelope> {
     envs
 }
 
-/// The CanonicalPackage bytes of a parsed package (inverse of `parse_package`).
-fn canonical(p: &Package) -> Vec<u8> {
-    let mut out = vec![PACKAGE_VERSION];
-    out.extend_from_slice(&p.election_id);
-    out.extend_from_slice(&p.voter_id);
-    out.extend_from_slice(&p.nonce);
-    for (ct, c) in p.cts.iter().zip(&p.commitments) {
-        out.extend_from_slice(ct.as_bytes());
-        c.write(&mut out);
-    }
-    out
-}
-
 /// Accepts a proof iff it equals [`test_proof_for`] of the package and weight.
 pub struct DigestProofValidator;
 
@@ -54,7 +41,7 @@ impl BallotValidator for DigestProofValidator {
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
         match proof {
-            Some(p) if p == test_proof_for(&canonical(package), weight).as_slice() => Ok(()),
+            Some(p) if p == test_proof_for(&package.to_bytes(), weight).as_slice() => Ok(()),
             Some(_) => Err(ValidityError::Invalid(
                 "proof is not for this package".into(),
             )),
@@ -76,7 +63,7 @@ impl BallotValidator for PrefixProofValidator {
         proof: Option<&[u8]>,
     ) -> Result<(), ValidityError> {
         match proof {
-            Some(p) if p.starts_with(&test_proof_for(&canonical(package), weight)) => Ok(()),
+            Some(p) if p.starts_with(&test_proof_for(&package.to_bytes(), weight)) => Ok(()),
             _ => Err(ValidityError::Invalid(
                 "proof is not for this package".into(),
             )),
