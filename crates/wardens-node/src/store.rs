@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS batches (
     k           INTEGER NOT NULL CHECK (k >= 1),
     committed   INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
     log_head    BLOB,                             -- set when committed
-    voters      INTEGER,                          -- set when committed: distinct voter ids of batches 0..=n
+    voters      INTEGER NOT NULL CHECK (voters >= 0), -- distinct voter ids of batches 0..=n
     PRIMARY KEY (election_id, batch_no)
 ) STRICT;
 
@@ -185,6 +185,8 @@ pub enum StoreError {
     Duplicate { position: u32, what: &'static str },
     #[error("package {position}: a new voter id over the voter cap {cap}")]
     VoterCap { position: u32, cap: u32 },
+    #[error("batch {0} does not follow a committed batch")]
+    NotNext(u32),
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
@@ -829,6 +831,7 @@ pub fn pending(
         .transpose()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_batch(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
@@ -837,11 +840,13 @@ fn insert_batch(
     d_b: &Digest,
     log_head: Option<&Digest>,
     packages: &[PackageRow],
+    voters: u64,
 ) -> Result<(), StoreError> {
     let k = u32::try_from(packages.len()).map_err(|_| StoreError::Corrupt("K"))?;
+    let voters = i64::try_from(voters).map_err(|_| StoreError::Corrupt("voters"))?;
     tx.execute(
-        "INSERT INTO batches (election_id, batch_no, d_b, prev_head, k, committed, log_head)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO batches (election_id, batch_no, d_b, prev_head, k, committed, log_head, voters)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             eid.as_slice(),
             n,
@@ -849,7 +854,8 @@ fn insert_batch(
             prev_head.as_slice(),
             k,
             i64::from(log_head.is_some()),
-            log_head.map(|h| h.as_slice())
+            log_head.map(|h| h.as_slice()),
+            voters
         ],
     )?;
     let mut meta = tx.prepare_cached(
@@ -919,8 +925,8 @@ fn check_unique(
     Ok(())
 }
 
-/// Distinct voter ids of the committed batches below `n`: the count stored with batch `n - 1`,
-/// or counted when that batch is not committed here.
+/// Distinct voter ids of batches `0..n`, as stored with batch `n - 1`, which must be committed
+/// here: a batch is only stored after the one before it, so the cap never counts a pending one.
 fn voters_below(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
@@ -929,30 +935,21 @@ fn voters_below(
     let Some(last) = n.checked_sub(1) else {
         return Ok(0);
     };
-    let stored: Option<Option<i64>> = tx
+    let count: i64 = tx
         .query_row(
             "SELECT voters FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 1",
             params![eid.as_slice(), last],
             |r| r.get(0),
         )
-        .optional()?;
-    let count = match stored {
-        Some(Some(v)) => v,
-        _ => tx.query_row(
-            "SELECT COUNT(DISTINCT p.voter_id) FROM packages p
-             JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
-             WHERE p.election_id = ?1 AND p.batch_no < ?2 AND b.committed = 1",
-            params![eid.as_slice(), n],
-            |r| r.get(0),
-        )?,
-    };
+        .optional()?
+        .ok_or(StoreError::NotNext(n))?;
     u64::try_from(count).map_err(|_| StoreError::Corrupt("voters"))
 }
 
 /// The voter cap on batch `n` (README "Voter cap"): the distinct voter ids of the committed
 /// batches `0..n` and of `packages` may not exceed `cap`. Pending batches, the one being replaced
 /// included, do not count, so every honest warden at one log head decides alike. Returns that
-/// count.
+/// count, stored with the batch. Batch `n - 1` must be committed, else `NotNext`.
 fn check_cap(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
@@ -982,27 +979,6 @@ fn check_cap(
         }
     }
     Ok(total)
-}
-
-/// Stores the distinct voter ids of batches `0..=n` with committed batch `n`.
-fn set_voters(tx: &rusqlite::Transaction<'_>, eid: &ElectionId, n: u32) -> Result<(), StoreError> {
-    let new: i64 = tx.query_row(
-        "SELECT COUNT(DISTINCT p.voter_id) FROM packages p
-         WHERE p.election_id = ?1 AND p.batch_no = ?2 AND NOT EXISTS (
-             SELECT 1 FROM packages q
-             JOIN batches b ON b.election_id = q.election_id AND b.batch_no = q.batch_no
-             WHERE q.election_id = ?1 AND q.voter_id = p.voter_id AND q.batch_no < ?2
-                 AND b.committed = 1)",
-        params![eid.as_slice(), n],
-        |r| r.get(0),
-    )?;
-    let below =
-        i64::try_from(voters_below(tx, eid, n)?).map_err(|_| StoreError::Corrupt("voters"))?;
-    tx.execute(
-        "UPDATE batches SET voters = ?3 WHERE election_id = ?1 AND batch_no = ?2 AND committed = 1",
-        params![eid.as_slice(), n, below + new],
-    )?;
-    Ok(())
 }
 
 fn committed_d_b(
@@ -1036,12 +1012,12 @@ pub fn store_pending(
         return Err(StoreError::CommittedBatch(n));
     }
     check_unique(&tx, eid, n, packages)?;
-    check_cap(&tx, eid, n, packages, cap)?;
+    let voters = check_cap(&tx, eid, n, packages, cap)?;
     tx.execute(
         "DELETE FROM batches WHERE election_id = ?1 AND batch_no = ?2 AND committed = 0",
         params![eid.as_slice(), n],
     )?;
-    insert_batch(&tx, eid, n, prev_head, d_b, None, packages)?;
+    insert_batch(&tx, eid, n, prev_head, d_b, None, packages, voters)?;
     tx.commit()?;
     Ok(())
 }
@@ -1094,9 +1070,6 @@ pub fn mark_committed(
          WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3 AND committed = 0",
         params![eid.as_slice(), n, d_b.as_slice(), log_head.as_slice()],
     )?;
-    if marked == 1 {
-        set_voters(&tx, eid, n)?;
-    }
     tx.commit()?;
     Ok(marked == 1)
 }
@@ -1120,16 +1093,17 @@ pub fn store_committed(
         return Err(StoreError::CommittedBatch(n));
     }
     check_unique(&tx, eid, n, packages)?;
-    check_cap(&tx, eid, n, packages, cap)?;
+    let voters = check_cap(&tx, eid, n, packages, cap)?;
     let kept = tx.execute(
-        "UPDATE batches SET committed = 1, log_head = ?5
+        "UPDATE batches SET committed = 1, log_head = ?5, voters = ?6
          WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3 AND prev_head = ?4 AND committed = 0",
         params![
             eid.as_slice(),
             n,
             entry.d_b.as_slice(),
             entry.prev_head.as_slice(),
-            entry.log_head.as_slice()
+            entry.log_head.as_slice(),
+            i64::try_from(voters).map_err(|_| StoreError::Corrupt("voters"))?
         ],
     )?;
     if kept == 0 {
@@ -1145,9 +1119,9 @@ pub fn store_committed(
             &entry.d_b,
             Some(&entry.log_head),
             packages,
+            voters,
         )?;
     }
-    set_voters(&tx, eid, n)?;
     tx.commit()?;
     Ok(())
 }

@@ -244,6 +244,75 @@ fn pending_entries_are_replaced_and_committed_in_order() {
     );
 }
 
+#[test]
+fn the_voter_cap_counts_the_committed_prefix_stored_at_insert() {
+    let dir = tmpdir("cap_prefix");
+    let eid = [5u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    let genesis = [0xAA; 32];
+    let entry = |n: u32, d: u8| {
+        let cert = wardens_protocol::batch::CustodyCertificate {
+            election_id: eid,
+            batch_no: n,
+            prev_head: [n as u8; 32],
+            d_b: [d; 32],
+            k: 1,
+            acks: vec![],
+        };
+        wardens_protocol::batch::LogEntryInfo {
+            batch_no: n,
+            prev_head: [n as u8; 32],
+            d_b: [d; 32],
+            k: 1,
+            cert,
+            log_head: [d.wrapping_add(1); 32],
+        }
+    };
+    // Batch 1 is refused, offered or caught up, while batch 0 is only pending here.
+    store_pending(&mut conn, &eid, 0, &genesis, &[1; 32], &[pkg(1), pkg(2)], 3).unwrap();
+    assert!(matches!(
+        store_pending(&mut conn, &eid, 1, &[7; 32], &[3; 32], &[pkg(3)], 3),
+        Err(StoreError::NotNext(1))
+    ));
+    assert!(matches!(
+        store_committed(&mut conn, &eid, &entry(1, 3), &[pkg(3)], 3),
+        Err(StoreError::NotNext(1))
+    ));
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM batches"), 1);
+    // Once batch 0 is committed, its two voters count: a logged voter passes, the second new
+    // one is over the cap of 3.
+    assert!(mark_committed(&mut conn, &eid, 0, &[1; 32], &[7; 32]).unwrap());
+    let again = PackageRow {
+        voter_id: pkg(2).voter_id,
+        ..pkg(12)
+    };
+    let over = [again.clone(), pkg(3), pkg(4)];
+    assert!(matches!(
+        store_pending(&mut conn, &eid, 1, &[7; 32], &[3; 32], &over, 3),
+        Err(StoreError::VoterCap {
+            position: 2,
+            cap: 3
+        })
+    ));
+    assert!(matches!(
+        store_committed(&mut conn, &eid, &entry(1, 3), &over, 3),
+        Err(StoreError::VoterCap {
+            position: 2,
+            cap: 3
+        })
+    ));
+    store_committed(&mut conn, &eid, &entry(1, 3), &[again, pkg(3)], 3).unwrap();
+    let voters = "SELECT voters FROM batches ORDER BY batch_no";
+    let stored: Vec<i64> = conn
+        .prepare(voters)
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(stored, vec![2, 3]);
+}
+
 fn count(conn: &rusqlite::Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }

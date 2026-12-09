@@ -47,7 +47,9 @@ impl NodeError {
             NodeError::Verify(_) => ErrorCode::Conflict,
             NodeError::Store(StoreError::Halted(_)) => ErrorCode::ConflictingTallyInput,
             NodeError::Store(StoreError::ManifestNotBound(_)) => ErrorCode::InvalidState,
-            NodeError::Store(StoreError::CommittedBatch(_)) => ErrorCode::Conflict,
+            NodeError::Store(StoreError::CommittedBatch(_) | StoreError::NotNext(_)) => {
+                ErrorCode::Conflict
+            }
             NodeError::Store(StoreError::Duplicate { .. } | StoreError::VoterCap { .. }) => {
                 ErrorCode::BatchRejected
             }
