@@ -20,7 +20,7 @@ use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (README
@@ -167,15 +167,16 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
 /// Bytes of a custody offer besides its envelopes (ids, digests, counts), rounded up.
 pub const BATCH_FRAMING_BYTES: usize = 1024;
 
-/// Upper bound of one envelope in an encoded offer: its package, voter key, signature and
-/// proof, with four varint lengths and the proof's option tag.
+/// Upper bound of one envelope in an encoded offer: its version byte, package, voter key,
+/// signature, proof and CSP signature, with five varint lengths and two option tags.
 pub fn envelope_bytes(e: &BallotEnvelope) -> usize {
     e.package
         .len()
         .saturating_add(e.voter_pk.len())
         .saturating_add(e.voter_sig.len())
         .saturating_add(e.validity_proof.as_ref().map_or(0, Vec::len))
-        .saturating_add(41)
+        .saturating_add(e.csp_sig.as_ref().map_or(0, Vec::len))
+        .saturating_add(53)
 }
 
 /// Upper bound of the encoded size of a custody offer of these envelopes.

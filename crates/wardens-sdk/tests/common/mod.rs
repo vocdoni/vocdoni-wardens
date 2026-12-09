@@ -205,7 +205,7 @@ fn last_package(
         }
     }
     let rows: Vec<_> = rows.into_iter().map(Into::into).collect();
-    build_package_from_shares(verified, matrix, vid, &rows, r)
+    build_package_from_shares(verified, matrix, vid, 1, &rows, r)
         .unwrap()
         .0
 }
@@ -280,7 +280,7 @@ pub fn build_election(last: Last) -> Election {
             let mut p = if v == 3 && last != Last::Honest {
                 last_package(&verified, &matrix, &vid, &votes[vote], last, &mut r)
             } else {
-                build_package(&verified, &matrix, &vid, &votes[vote], &mut r).unwrap()
+                build_package(&verified, &matrix, &vid, 1, &votes[vote], &mut r).unwrap()
             };
             if corrupt {
                 flip_ct(&params, &mut p, 3);

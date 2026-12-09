@@ -542,7 +542,8 @@ pub fn build_edited_ballots(
         let vid = voter_id(v.sk.public_key().as_bytes());
         let matrix = e.circuit.matrix();
         let (mut bytes, mut witness) =
-            build_package_with_witness(&e.keys, matrix, &vid, &lanes, &mut rng).expect("package");
+            build_package_with_witness(&e.keys, matrix, &vid, v.weight, &lanes, &mut rng)
+                .expect("package");
         edit(&mut bytes, &mut witness, &mut rng);
         let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
         let cfg = ProverConfig::from_os().expect("prover config");

@@ -29,7 +29,7 @@ fn ineligible(h: &mut Harness) -> Vec<(&'static str, BallotEnvelope)> {
     let vid = wardens_protocol::params::voter_id(outsider.public_key().as_bytes());
     let (vks, matrix) = (h.vks.as_ref().unwrap(), &h.e.matrix);
     let pkg =
-        wardens_protocol::package::build_package(vks, matrix, &vid, &[1], &mut h.rng).unwrap();
+        wardens_protocol::package::build_package(vks, matrix, &vid, 1, &[1], &mut h.rng).unwrap();
     let mut env = BallotEnvelope::sign(pkg, &outsider, &mut rng(78)).unwrap();
     env.validity_proof = honest.validity_proof.clone();
     out.push(("NotInCensus", env));
@@ -187,6 +187,7 @@ async fn a_warden_checks_each_proof_with_the_stored_census_weight() {
         .with_validator(Some(std::sync::Arc::new(WeightProof)));
     h.ready().await;
     let proven = |env: &BallotEnvelope, w: u64| BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
         validity_proof: Some(w.to_le_bytes().to_vec()),
         ..env.clone()
     };

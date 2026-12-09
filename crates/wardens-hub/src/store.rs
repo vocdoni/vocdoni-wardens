@@ -885,10 +885,12 @@ pub fn load_held(
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
                     BallotEnvelope {
+                        version: wardens_protocol::package::ENVELOPE_VERSION,
                         package: r.get(2)?,
                         validity_proof: Some(r.get(3)?),
                         voter_pk: r.get(4)?,
                         voter_sig: r.get(5)?,
+                        csp_sig: None,
                     },
                 ))
             })
@@ -1705,10 +1707,12 @@ pub fn batch_packages(
     )?;
     let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
         Ok(BallotEnvelope {
+            version: wardens_protocol::package::ENVELOPE_VERSION,
             package: r.get(0)?,
             voter_pk: r.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
             voter_sig: r.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
             validity_proof: None,
+            csp_sig: None,
         })
     })?;
     let mut envelopes = Vec::new();

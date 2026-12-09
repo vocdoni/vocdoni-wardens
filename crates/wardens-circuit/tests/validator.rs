@@ -43,7 +43,8 @@ fn public_values_digest_the_bytes_of_unusual_packages() {
     let mut rng = StdRng::seed_from_u64(0x5eed_0b01);
     for _ in 0..4 {
         let (mut b, _, _) = f.ballot(0, &[1, 2], 1, &mut rng);
-        rng.fill_bytes(&mut b[33..HEADER_LEN]);
+        // Voter id and nonce; the weight (bytes 97..105) must stay in range to parse.
+        rng.fill_bytes(&mut b[33..HEADER_LEN - 8]);
         for i in 1..=params.nu {
             rng.fill_bytes(&mut b[layout.ct_range(i).unwrap()]);
             for at in layout.t1_range(i).unwrap().step_by(8) {
@@ -323,9 +324,13 @@ mod ballot_proof {
             assert_ne!(pkg.cts, b.pkg.cts);
             e.assert_unbound(&pkg, &b.proof, &format!("ct_{i} byte"));
         }
-        let pkg = e.reparse(b, |x| x[HEADER_LEN - 1] ^= 1);
+        let pkg = e.reparse(b, |x| x[HEADER_LEN - 9] ^= 1);
         assert_ne!(pkg.nonce, b.pkg.nonce);
         e.assert_unbound(&pkg, &b.proof, "nonce byte");
+        // The header weight: the proof was made for the package bytes with the other weight.
+        let pkg = e.reparse(b, |x| x[HEADER_LEN - 8] ^= 1);
+        assert_ne!(pkg.weight, b.pkg.weight);
+        e.assert_unbound(&pkg, &b.proof, "weight byte");
         let (r1, r2) = (layout.ct_range(1).unwrap(), layout.ct_range(2).unwrap());
         let pkg = e.reparse(b, |x| {
             let first = x[r1.clone()].to_vec();

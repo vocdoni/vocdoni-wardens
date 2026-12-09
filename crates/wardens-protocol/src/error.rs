@@ -107,6 +107,8 @@ pub enum PackageError {
     VoteCount,
     #[error("vote value above max_value")]
     VoteOutOfRange,
+    #[error("weight outside 1..=MAX_CENSUS_WEIGHT")]
+    Weight,
     #[error("key set must hold nu encapsulation keys")]
     KeyCount,
     #[error("crypto: {0}")]

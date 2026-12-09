@@ -27,7 +27,7 @@ fn submit(f: &mut Fixture, ballots: &[(usize, Vec<u64>)]) -> (Vec<LoggedPackage>
     let mut pkgs = Vec::new();
     for (pos, (voter, votes)) in ballots.iter().enumerate() {
         let vid = f.census[*voter];
-        let b = build_package(&f.verified, &f.matrix, &vid, votes, &mut f.rng).unwrap();
+        let b = build_package(&f.verified, &f.matrix, &vid, 1, votes, &mut f.rng).unwrap();
         log.push(LoggedPackage {
             batch_no: 0,
             position: pos as u32,
@@ -190,7 +190,7 @@ fn forged_aggregate_wrong_r_is_refused() {
 fn at_the_bound(seed: u64) -> (Fixture, Vec<Package>, Vec<OpeningSum>) {
     let mut f = fixture(3, 2, 2, 1, 1, seed);
     let vid = f.census[0];
-    let template = build_package(&f.verified, &f.matrix, &vid, &[1], &mut f.rng).unwrap();
+    let template = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
     let template = parse_package(&f.params, &template).unwrap();
     let mut sums: Vec<OpeningSum> = (0..3).map(|_| OpeningSum::new(1)).collect();
     let mut pkgs = Vec::new();
@@ -336,7 +336,7 @@ fn off_polynomial_shares_are_inconsistent() {
         .map(|v| Zeroizing::new(vec![Fp::from(*v)]))
         .collect();
     let (bytes, _, _) =
-        build_package_from_shares(&f.verified, &f.matrix, &vid, &shares, &mut f.rng).unwrap();
+        build_package_from_shares(&f.verified, &f.matrix, &vid, 1, &shares, &mut f.rng).unwrap();
     let pkg = parse_package(&f.params, &bytes).unwrap();
     let points: Vec<(u8, Vec<Fp>)> = (1..=3u8)
         .map(|i| (i, opening_sum(&f, i, &[&pkg]).s().to_vec()))

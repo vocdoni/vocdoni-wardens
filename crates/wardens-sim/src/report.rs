@@ -329,7 +329,7 @@ mod tests {
             "1 1 1",
             "2 2 2",
             "1234 bytes",
-            "package size (v5)",
+            "package size (v6)",
             "sums of 1000 packages 12.5 ms, one check_aggregate 3.5 ms",
             "p50 2.00 ms, p95 3.00 ms",
             "running wardens",

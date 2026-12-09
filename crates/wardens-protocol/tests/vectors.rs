@@ -9,6 +9,7 @@ use wardens_crypto::{
 };
 use wardens_protocol::batch::*;
 use wardens_protocol::ceremony::*;
+use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::*;
 use wardens_protocol::params::Eligibility;
@@ -92,7 +93,7 @@ fn generate() -> String {
     let vks = key_set.verify(&trusted, None).unwrap();
     let vid = voter_id(voters[0].public_key().as_bytes());
     let matrix = Matrix::for_election(&eid).unwrap();
-    let package = build_package(&vks, &matrix, &vid, &[4, 9], &mut rng).unwrap();
+    let package = build_package(&vks, &matrix, &vid, 1, &[4, 9], &mut rng).unwrap();
     let pd = pkg_digest(&package);
     let env = BallotEnvelope::sign(package.clone(), &voters[0], &mut rng).unwrap();
     let d_b = batch_digest(&eid, &[pd]);
@@ -131,7 +132,7 @@ fn generate() -> String {
     let close_sig = sign_close(&eid, &organizer, &mut rng).unwrap();
 
     let mut o = Out(vec![
-        "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2, package v5). name hex".into(),
+        "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2, params v5, package v6). name hex".into(),
     ]);
     // Hash table rows.
     o.put("canonical_params", &params.canonical());
@@ -201,6 +202,16 @@ fn generate() -> String {
         ),
         &partial.sig,
     );
+    let csp = UserSigningKey::from_seed(&[4; 32]);
+    let tuple = credential_tuple(&eid, &vid, 1);
+    let csp_sig = csp
+        .sign(
+            wardens_protocol::tags::sig::CSP_CREDENTIAL,
+            &tuple,
+            &mut rng,
+        )
+        .unwrap();
+    o.sig("csp-credential", &tuple, &csp_sig);
 
     // Every generated signature verifies.
     params.verify_create_sig(&create_sig).unwrap();
@@ -216,6 +227,9 @@ fn generate() -> String {
     report.verify(&params, &trusted).unwrap();
     abstain.verify(&params, &trusted).unwrap();
     partial.verify(&params, &trusted).unwrap();
+    CspPublicKey::from_user_key(&csp.public_key())
+        .verify(&eid, &vid, 1, &csp_sig)
+        .unwrap();
     o.0.push(String::new());
     o.0.join("\n")
 }

@@ -237,10 +237,12 @@ impl Election {
         {
             Some(v) => BallotEnvelope::sign(pkg.to_vec(), v, &mut rng(pkg.len() as u64)).unwrap(),
             None => BallotEnvelope {
+                version: wardens_protocol::package::ENVELOPE_VERSION,
                 package: pkg.to_vec(),
                 voter_pk: vec![],
                 voter_sig: vec![],
                 validity_proof: None,
+                csp_sig: None,
             },
         };
         if self.params.verified() {
@@ -459,7 +461,7 @@ impl Harness {
     pub fn ballot(&mut self, voter: usize, votes: &[u64]) -> Vec<u8> {
         let vid = self.e.voter_id(voter);
         let (vks, matrix) = (self.vks.as_ref().unwrap(), &self.e.matrix);
-        build_package(vks, matrix, &vid, votes, &mut self.rng).unwrap()
+        build_package(vks, matrix, &vid, 1, votes, &mut self.rng).unwrap()
     }
 
     /// A ballot whose ciphertext toward warden `index` is corrupted.

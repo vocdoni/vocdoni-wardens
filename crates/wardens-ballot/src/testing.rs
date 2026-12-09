@@ -195,6 +195,7 @@ impl Fixture {
             &self.keys,
             &self.matrix,
             &self.voter_id(voter),
+            weight,
             &lanes,
             rng,
         )

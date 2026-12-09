@@ -157,7 +157,8 @@ fn build(variant: Variant) -> Fixture {
 
     let ballot = |r: &mut rand::rngs::ChaCha20Rng, v: usize, vote: u64, bad: &[u8]| {
         let vid = voter_id(voters[v].public_key().as_bytes());
-        let mut p = build_package(&vks, &matrix, &vid, &[vote], r).unwrap();
+        let weight = if v == 3 { HEAVY } else { 1 };
+        let mut p = build_package(&vks, &matrix, &vid, weight, &[vote], r).unwrap();
         for &i in bad {
             p[PackageLayout::new(&params).ct_range(i).unwrap().start] ^= 1;
         }

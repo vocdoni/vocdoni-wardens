@@ -91,7 +91,8 @@ fn bad_ballot(
     let lanes = p.packing().pack(&p.mode, votes, weight).expect("pack");
     let vid = voter_id(sk.public_key().as_bytes());
     let (mut bytes, witness) =
-        build_package_with_witness(keys, circuit.matrix(), &vid, &lanes, rng).expect("package");
+        build_package_with_witness(keys, circuit.matrix(), &vid, weight, &lanes, rng)
+            .expect("package");
     let (ct, _) = keys.eks[0].encaps(rng);
     let r = PackageLayout::new(&p.wardens).ct_range(1).expect("index");
     bytes[r].copy_from_slice(ct.as_bytes());

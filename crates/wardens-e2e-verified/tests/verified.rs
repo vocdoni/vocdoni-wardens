@@ -984,7 +984,8 @@ async fn verified_bad_t0_gets_a_seed_claim_and_is_excluded() {
         .expect("pack");
     let vid = voter_id(v.sk.public_key().as_bytes());
     let (mut bytes, mut w) = tokio::task::block_in_place(|| {
-        build_package_with_witness(&e.keys, matrix, &vid, &lanes, &mut rng).expect("package")
+        build_package_with_witness(&e.keys, matrix, &vid, v.weight, &lanes, &mut rng)
+            .expect("package")
     });
     let honest_seed = *w.seeds[usize::from(OFFLINE) - 1];
     foreign_t0(&e, &[OFFLINE])(&mut bytes, &mut w, &mut rng);
@@ -1425,9 +1426,15 @@ async fn verified_proof_from_another_election_is_refused() {
         .expect("pack");
     let vid = voter_id(bv.sk.public_key().as_bytes());
     let refused = tokio::task::block_in_place(|| {
-        let (bytes, w) =
-            build_package_with_witness(&b.keys, a.circuit.matrix(), &vid, &lanes, &mut rng)
-                .expect("package");
+        let (bytes, w) = build_package_with_witness(
+            &b.keys,
+            a.circuit.matrix(),
+            &vid,
+            bv.weight,
+            &lanes,
+            &mut rng,
+        )
+        .expect("package");
         let pkg = parse_package(&p.wardens, &bytes).expect("package");
         let cfg = ProverConfig::from_os().expect("prover config");
         b.circuit.prove(&cfg, &pkg, &w, bv.weight)

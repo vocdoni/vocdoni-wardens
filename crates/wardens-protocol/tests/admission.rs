@@ -63,7 +63,9 @@ fn case(verified: bool) -> Case {
         .iter()
         .map(|v| {
             let vid = voter_id(v.public_key().as_bytes());
-            let pkg = build_package(&f.verified, &f.matrix, &vid, &[1], &mut f.rng).unwrap();
+            let weight = census.weight(&vid).unwrap();
+            let pkg =
+                build_package(&f.verified, &f.matrix, &vid, weight, &[1], &mut f.rng).unwrap();
             let mut env = BallotEnvelope::sign(pkg, v, &mut f.rng).unwrap();
             if verified {
                 env.validity_proof = Some(census.weight(&vid).unwrap().to_le_bytes().to_vec());
@@ -111,7 +113,7 @@ fn each_refusal_alone(verified: bool) {
 
     // A voter outside the census, with its own valid signature.
     let vid = voter_id(c.outsider.public_key().as_bytes());
-    let pkg = build_package(&c.f.verified, &c.f.matrix, &vid, &[1], &mut c.f.rng).unwrap();
+    let pkg = build_package(&c.f.verified, &c.f.matrix, &vid, 1, &[1], &mut c.f.rng).unwrap();
     let mut outsider = BallotEnvelope::sign(pkg, &c.outsider, &mut c.f.rng).unwrap();
     outsider.validity_proof = honest.validity_proof.clone();
     assert_eq!(refusal(&c, &outsider), AdmissionError::NotInCensus);
@@ -124,7 +126,7 @@ fn each_refusal_alone(verified: bool) {
     // A valid signature of this voter, over another package's digest.
     let mut other_sig = honest.clone();
     let vid = voter_id(c.f.voters[1].public_key().as_bytes());
-    let pkg = build_package(&c.f.verified, &c.f.matrix, &vid, &[1], &mut c.f.rng).unwrap();
+    let pkg = build_package(&c.f.verified, &c.f.matrix, &vid, 1, &[1], &mut c.f.rng).unwrap();
     other_sig.voter_sig = BallotEnvelope::sign(pkg, &c.f.voters[1], &mut c.f.rng)
         .unwrap()
         .voter_sig;

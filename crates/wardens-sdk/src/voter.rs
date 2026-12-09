@@ -87,16 +87,28 @@ impl Voter {
         Ok(m)
     }
 
-    /// Range-checks `votes` (count and `<= max_value`), builds the package with the OS CSPRNG
-    /// and signs the envelope.
+    /// [`Self::build_weighted_ballot`] at weight 1, the weight of every voter of an unverified
+    /// census election.
     pub fn build_ballot(
         &self,
         keys: &VerifiedKeySet,
         votes: &[u64],
     ) -> Result<BallotEnvelope, SdkError> {
+        self.build_weighted_ballot(keys, votes, 1)
+    }
+
+    /// Range-checks `votes` (count and `<= max_value`), builds the package binding the voter's
+    /// census `weight` with the OS CSPRNG and signs the envelope. Any other weight than the
+    /// census one is refused at admission.
+    pub fn build_weighted_ballot(
+        &self,
+        keys: &VerifiedKeySet,
+        votes: &[u64],
+        weight: u64,
+    ) -> Result<BallotEnvelope, SdkError> {
         let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
-        let package = build_package(keys, &matrix, &self.voter_id(), votes, &mut rng)?;
+        let package = build_package(keys, &matrix, &self.voter_id(), weight, votes, &mut rng)?;
         Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
     }
 
@@ -112,7 +124,7 @@ impl Voter {
         use wardens_protocol::package::PackageLayout;
         let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
-        let mut package = build_package(keys, &matrix, &self.voter_id(), votes, &mut rng)?;
+        let mut package = build_package(keys, &matrix, &self.voter_id(), 1, votes, &mut rng)?;
         let layout = PackageLayout::new(&keys.params);
         for &i in indices {
             let range = layout
@@ -169,7 +181,7 @@ impl Voter {
         let rows: Vec<_> = rows.into_iter().map(Into::into).collect();
         let matrix = self.matrix(keys)?;
         let (package, _, _) =
-            build_package_from_shares(keys, &matrix, &self.voter_id(), &rows, &mut rng)?;
+            build_package_from_shares(keys, &matrix, &self.voter_id(), 1, &rows, &mut rng)?;
         Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
     }
 }

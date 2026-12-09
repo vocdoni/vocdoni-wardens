@@ -128,10 +128,12 @@ fn manifest_insert_is_rejected_by_trigger_on_update() {
 /// A stand-in envelope: the package is the digest, key and signature derive from the voter.
 fn envelope(d: &[u8; 32], v: &[u8; 32], proof: Option<Vec<u8>>) -> BallotEnvelope {
     BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
         package: d.to_vec(),
         voter_pk: [v.as_slice(), b"pk"].concat(),
         voter_sig: [v.as_slice(), b"sig"].concat(),
         validity_proof: proof,
+        csp_sig: None,
     }
 }
 

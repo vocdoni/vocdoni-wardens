@@ -411,10 +411,12 @@ mod tests {
 
     fn envelope(tag: u8, proof: usize) -> BallotEnvelope {
         BallotEnvelope {
+            version: wardens_protocol::package::ENVELOPE_VERSION,
             package: vec![tag; 6_337],
             voter_pk: vec![0; 1_952],
             voter_sig: vec![0; 3_309],
             validity_proof: Some(vec![0; proof]),
+            csp_sig: None,
         }
     }
 

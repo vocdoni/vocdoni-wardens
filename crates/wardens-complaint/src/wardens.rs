@@ -140,6 +140,7 @@ mod tests {
             election_id: p.election_id,
             voter_id: [voter; 32],
             nonce: [0x0A; 32],
+            weight: 1,
             cts: vec![ct.clone(); usize::from(p.nu)],
             commitments: vec![c; usize::from(p.nu)],
         }

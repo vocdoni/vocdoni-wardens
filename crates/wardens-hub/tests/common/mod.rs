@@ -382,7 +382,7 @@ impl Org {
         let sk = &self.voters[v];
         let vid = voter_id(sk.public_key().as_bytes());
         let matrix = self.matrix();
-        let pkg = build_package(vks, &matrix, &vid, votes, &mut self.rng).unwrap();
+        let pkg = build_package(vks, &matrix, &vid, 1, votes, &mut self.rng).unwrap();
         BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap()
     }
 
@@ -407,7 +407,7 @@ impl Org {
             })
             .collect();
         let (pkg, _, _) =
-            build_package_from_shares(vks, &matrix, &vid, &shares, &mut self.rng).unwrap();
+            build_package_from_shares(vks, &matrix, &vid, 1, &shares, &mut self.rng).unwrap();
         BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap()
     }
 

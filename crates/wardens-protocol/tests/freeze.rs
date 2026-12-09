@@ -150,7 +150,7 @@ fn world(seed: u64) -> World {
         (3, None),
     ] {
         let vid = f.census[voter];
-        let mut p = build_package(&f.verified, &f.matrix, &vid, &[1], &mut f.rng).unwrap();
+        let mut p = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
         if let Some(i) = bad {
             p[layout.ct_range(i).unwrap().start + 3] ^= 1;
         }
@@ -598,12 +598,26 @@ fn malformed_claim_is_produced_whatever_its_fallback_opens() {
 #[test]
 fn copied_ciphertext_complaint_is_upheld_and_does_not_open_the_victim() {
     let mut w = world(13);
-    let victim_bytes =
-        build_package(&w.f.verified, &w.matrix, &w.f.census[0], &[1], &mut w.f.rng).unwrap();
+    let victim_bytes = build_package(
+        &w.f.verified,
+        &w.matrix,
+        &w.f.census[0],
+        1,
+        &[1],
+        &mut w.f.rng,
+    )
+    .unwrap();
     let victim = parse_package(&w.params, &victim_bytes).unwrap();
     // Another voter's package carries the victim's ciphertext toward warden 1.
-    let mut copy =
-        build_package(&w.f.verified, &w.matrix, &w.f.census[1], &[1], &mut w.f.rng).unwrap();
+    let mut copy = build_package(
+        &w.f.verified,
+        &w.matrix,
+        &w.f.census[1],
+        1,
+        &[1],
+        &mut w.f.rng,
+    )
+    .unwrap();
     let r = PackageLayout::new(&w.params).ct_range(1).unwrap();
     copy[r.clone()].copy_from_slice(&victim_bytes[r]);
     let copy = parse_package(&w.params, &copy).unwrap();

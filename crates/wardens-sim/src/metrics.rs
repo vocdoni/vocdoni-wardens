@@ -167,7 +167,7 @@ pub fn check_share_bench(nu: u8, theta: u8, nf: u8, max_value: u64, n: usize) ->
     let mut samples = Vec::with_capacity(n);
     for _ in 0..n {
         let votes: Vec<u64> = (0..nf).map(|_| rng.random_range(0..=max_value)).collect();
-        let bytes = build_package(&keys, &matrix, &[3; 32], &votes, &mut rng)?;
+        let bytes = build_package(&keys, &matrix, &[3; 32], 1, &votes, &mut rng)?;
         let pkg = parse_package(&params, &bytes)?;
         let t = Instant::now();
         let opened = check_share(&params, &matrix, 1, dk, &pkg)?;
