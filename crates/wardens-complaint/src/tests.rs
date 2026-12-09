@@ -1646,3 +1646,84 @@ fn mixed_mutations_never_panic() {
         }
     }
 }
+
+// --- adversarial cheats: the claim's mirror and edge cases ---
+
+/// Warden `f`'s ciphertext with `v`'s coefficient 0 (row 255) changed and the decryption kept:
+/// `eqC` is 0, and the only difference sits on the last row.
+fn ct_off_on_the_last_row(f: &Fx) -> Public {
+    let m = f.witness().m;
+    for bit in 0..4 {
+        let mut ct = f.p.ct.bytes.clone();
+        ct[C1_LEN] ^= 1 << bit;
+        let p = Public::new(&f.p.pk.ek, &ct, INDEX, &CTX, &Claim::Malformed).unwrap();
+        if Witness::new(&p, f.sk.clone()).m == m {
+            return p;
+        }
+    }
+    panic!("no change of the nibble keeps the decryption");
+}
+
+/// A seed claim on a ciphertext that does not re-encrypt, with `eqC = 1` on row 0 only (its
+/// coefficients match) and 0 below, where the pick is: CP-CLAIM, CP-EQC and CP-PICK hold.
+fn seed_claim_flag_on_row_0_only() -> (Public, Vec<RowMajorMatrix<Val>>) {
+    let f = fx(Kind::Honest);
+    let p = ct_off_on_the_last_row(&f);
+    let (cv, hv) = Witness::new(&p, f.sk.clone()).values(&p);
+    assert!(!cv.eqc && cv.in_range());
+    assert_eq!(cv.pick as usize, K * N);
+    let p = with_claim(&p, Claim::Seed(stream_out(&hv)));
+    let mut t = traces(&p, &cv, &hv);
+    *cp_cell(&mut t[0], N - 1, EQC) = Val::ONE;
+    (p, t)
+}
+
+#[test]
+fn neg_cp_eqk_seed_claim_flag_on_row_0_only() {
+    let (p, t) = seed_claim_flag_on_row_0_only();
+    assert_rejected(|| run_traces(&p, t, &p), OOD);
+}
+
+#[test]
+fn kill_cp_eqk_seed_claim_flag_on_row_0_only_verifies() {
+    let (p, t) = seed_claim_flag_on_row_0_only();
+    kill(&[CP_EQK], || run_traces(&p, t, &p));
+}
+
+/// A seed claim about an honest ciphertext with the top bit of seed byte `at` flipped.
+fn seed_byte_flipped(at: usize) -> (Public, Box<CpolyValues>, HashValues) {
+    let f = fx(Kind::Honest);
+    let (cv, hv) = f.values();
+    let mut seed = stream_out(&hv);
+    seed[at] ^= 0x80;
+    (with_claim(&f.p, Claim::Seed(seed)), cv, hv)
+}
+
+/// Bytes 0 and 31: the low byte of limb 0 and the high byte of limb 15.
+#[test]
+fn neg_cg_claim_seed_differs_in_the_first_or_last_byte() {
+    for at in [0, 31] {
+        let (p, cv, hv) = seed_byte_flipped(at);
+        assert_rejected(|| run(&p, &cv, &hv), OOD);
+        kill(&[CG_CLAIM], || run(&p, &cv, &hv));
+    }
+}
+
+/// Through the public verifier, a seed claim's proof refuses its seed with any one byte changed.
+#[test]
+fn seed_claim_refuses_every_one_byte_change() {
+    let (p, proof) = proved();
+    let Claim::Seed(seed) = p.claim else {
+        panic!("a seed claim")
+    };
+    for at in 0..32 {
+        let mut other = seed;
+        other[at] ^= 1 << (at % 8);
+        let claim = Claim::Seed(other);
+        let r = verify_complaint(&p.pk.ek, &p.ct.bytes, p.index, &p.ctx, &claim, proof);
+        assert!(
+            matches!(r, Err(ComplaintError::Stark(_))),
+            "byte {at}: {r:?}"
+        );
+    }
+}
