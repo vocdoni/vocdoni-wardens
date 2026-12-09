@@ -1,0 +1,3 @@
+LWE-full sigma 4 {'usvp': 200.3, 'bdd': 198.6, 'bdd_hybrid': 198.6, 'bdd_mitm_hybrid': 441.9, 'dual': 203.8, 'dual_hybrid': 171.9}
+LWE-full sigma 2 {'usvp': 189.7, 'bdd': 188.2, 'bdd_hybrid': 188.2, 'bdd_mitm_hybrid': 412.5, 'dual': 192.9, 'dual_hybrid': 165.6}
+

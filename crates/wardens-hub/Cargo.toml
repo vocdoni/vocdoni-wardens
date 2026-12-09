@@ -1,6 +1,6 @@
 [package]
 name = "wardens-hub"
-description = "Wardens hub of the masked Shamir wardens PoC: registry, HTTP API, warden sessions, batch log, tally"
+description = "Wardens hub of the Shamir wardens PoC: registry, HTTP API, warden sessions, batch log, tally"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,7 @@
 //! Typed protocol errors. Every decoder returns one of these and never panics.
 use thiserror::Error;
 use wardens_crypto::CryptoError;
+use wardens_crypto::lattice::LatticeError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DecodeError {
@@ -106,11 +107,14 @@ pub enum PackageError {
     KeyCount,
     #[error("crypto: {0}")]
     Crypto(#[from] CryptoError),
+    #[error("commitment: {0}")]
+    Commitment(LatticeError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum OpenError {
-    /// Bad KEM ciphertext or `h_i` toward this warden (D4 opening).
+    /// The commitment toward this warden does not open under the seed of its decapsulated key
+    /// (D4 opening).
     #[error("bad transport toward this warden")]
     BadTransport,
     #[error("warden index out of range")]
@@ -189,4 +193,6 @@ pub enum TallyError {
         digest: [u8; 32],
         reason: String,
     },
+    #[error("aggregate of index {index}: {reason}")]
+    BadAggregate { index: u8, reason: String },
 }

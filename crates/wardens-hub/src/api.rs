@@ -12,14 +12,15 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 use wardens_protocol::ElectionId;
 use wardens_protocol::ceremony::ElectionKeySet;
+use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
     self, ApiError, BUSY_RETRY_AFTER_SECS, BatchPackagesResponse, BatchResponse, CensusResponse,
     CloseElection, CloseResponse, ComplaintResponse, CreateElection, CreateElectionResponse,
     ElectionInfo, ErrorCode, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline,
     FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES, ManifestResponse,
-    RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch, TallyProofResponse,
-    WardenInfo, WardensResponse, batch_bytes, parse_hex32, peek_envelope_count, routes,
+    RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch, WardenInfo,
+    WardensResponse, batch_bytes, parse_hex32, peek_envelope_count, routes,
 };
 
 use crate::error::{HubError, api_error, batch_rejected};
@@ -41,7 +42,6 @@ pub fn router(app: AppState) -> Router {
         .route(routes::EXCLUSIONS, get(get_exclusions))
         .route(routes::RESULT, get(get_result))
         .route(routes::FREEZE, get(get_freeze))
-        .route(routes::TALLY_PROOF, get(get_tally_proof))
         .route(routes::COMPLAINT, get(get_complaint))
         .route(routes::READY, get(get_ready))
         .route(routes::READY_STATUS, get(get_ready_status))
@@ -170,12 +170,6 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
             "verified election, but this hub has no ballot validator",
         ));
     }
-    if req.params.verified() && app.config.tally_verifier.is_none() {
-        return Err(err(
-            ErrorCode::InvalidParams,
-            "verified election, but this hub has no tally verifier",
-        ));
-    }
     if req.params.verified() && app.config.complaint_verifier.is_none() {
         return Err(err(
             ErrorCode::InvalidParams,
@@ -199,7 +193,11 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     })
     .await?;
     sig_ok.map_err(|e| err(ErrorCode::BadSignature, e.to_string()))?;
+    // Every package check and aggregate check of the election needs its matrix.
     let eid = req.params.election_id;
+    blocking(move || Matrix::for_election(&eid))
+        .await?
+        .map_err(|e| err(ErrorCode::InvalidParams, format!("lattice matrix: {e}")))?;
     if app
         .db
         .read(move |c| store::election_state(c, &eid))
@@ -606,22 +604,6 @@ async fn get_freeze(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
         .await?
         .ok_or_else(not_found)?;
     ok(&resp)
-}
-
-async fn get_tally_proof(
-    State(app): State<AppState>,
-    Path((id, index)): Path<(String, String)>,
-) -> ApiResult {
-    let eid = parse_id(&id)?;
-    let index: u8 = index
-        .parse()
-        .map_err(|_| err(ErrorCode::BadRequest, "index must be a u8"))?;
-    let proof = app
-        .db
-        .read(move |c| store::partial_proof(c, &eid, index))
-        .await?
-        .ok_or_else(|| err(ErrorCode::NotFound, "no accepted partial with a proof"))?;
-    ok(&TallyProofResponse { index, proof })
 }
 
 async fn get_complaint(

@@ -10,15 +10,15 @@ use std::time::{Duration, Instant};
 
 use common::fake_warden::AckTamper;
 use common::*;
-use wardens_crypto::{Ciphertext, Digest, Fp};
+use wardens_crypto::{Ciphertext, Digest};
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::{
-    ComplaintError, ComplaintVerifier, Ready, ReadyEntry, complaint_digest,
+    ComplaintClaim, ComplaintError, ComplaintVerifier, Ready, ReadyEntry, complaint_digest,
+    encode_complaint,
 };
 use wardens_protocol::package::{BallotEnvelope, Package, pkg_digest};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::tally_proof::{TallyEntry, TallyProofError, TallyVerifier};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BatchCommittedResponse, CloseResponse, ErrorCode, FreezeResponse,
@@ -40,7 +40,7 @@ impl BallotValidator for AnyProof {
     }
 }
 
-/// Every complaint holds; no tally proof does (none is sent).
+/// Every complaint holds.
 struct Verifiers;
 
 impl ComplaintVerifier for Verifiers {
@@ -51,25 +51,17 @@ impl ComplaintVerifier for Verifiers {
         _: &[u8],
         _: &Ciphertext,
         _: &Digest,
-        _: &Digest,
+        _: &ComplaintClaim,
         _: &[u8],
     ) -> Result<(), ComplaintError> {
         Ok(())
     }
 }
 
-impl TallyVerifier for Verifiers {
-    fn verify(
-        &self,
-        _: &ElectionParams,
-        _: u8,
-        _: &Digest,
-        _: &[TallyEntry],
-        _: &[Fp],
-        _: &[u8],
-    ) -> Result<(), TallyProofError> {
-        Err(TallyProofError::Invalid("test".into()))
-    }
+/// A complaint blob claiming a malformed ciphertext with `proof`: it excludes on the
+/// (accepting) verifier alone.
+fn blob(proof: &[u8]) -> Vec<u8> {
+    encode_complaint(&ComplaintClaim::Malformed, proof)
 }
 
 struct Setup {
@@ -82,7 +74,6 @@ struct Setup {
 fn base(cfg: &mut wardens_hub::HubConfig) {
     cfg.validator = Some(Arc::new(AnyProof));
     cfg.complaint_verifier = Some(Arc::new(Verifiers));
-    cfg.tally_verifier = Some(Arc::new(Verifiers));
     cfg.timeouts.ack_timeout = sc(Duration::from_secs(30));
     // Every warden answers, so the adaptive wait ends early; a slow NACK still counts.
     cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
@@ -292,7 +283,7 @@ async fn a_valid_complaint_rejects_once_and_later_ones_are_not_stored() {
         election_id: eid,
         index,
         digest: d(&b[1]),
-        proof: vec![index],
+        proof: blob(&[index]),
     };
     assert_eq!(
         s.c.wardens[0].send_initiated(complaint(1)).await,
@@ -401,7 +392,6 @@ async fn a_warden_whose_nacks_go_unproven_is_ignored_for_good() {
     s.c.restart(|cfg| {
         cfg.validator = Some(Arc::new(AnyProof));
         cfg.complaint_verifier = Some(Arc::new(Verifiers));
-        cfg.tally_verifier = Some(Arc::new(Verifiers));
         cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
         cfg.max_unproven_nacks = 1;
     })
@@ -466,7 +456,7 @@ async fn the_hub_checks_an_uploaded_complaint_in_bounded_time() {
             election_id: eid,
             index: 1,
             digest: d(e),
-            proof: vec![0; 1 << 20],
+            proof: blob(&vec![0; 1 << 20]),
         };
         assert_eq!(
             s.c.wardens[0].send_initiated(up).await,
@@ -516,7 +506,7 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
         election_id: eid,
         index: 1,
         digest: d(e),
-        proof: d(e).to_vec(),
+        proof: blob(&d(e)),
     };
     for e in [&a1, &a2, &x] {
         let r = s.c.wardens[0].send_initiated(complaint(e)).await;
@@ -558,7 +548,7 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
                 .iter()
                 .map(|e| ReadyEntry {
                     digest: d(e),
-                    proof_digest: complaint_digest(&d(e)),
+                    proof_digest: complaint_digest(&blob(&d(e))),
                 })
                 .collect()
         } else {
@@ -718,7 +708,7 @@ async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
         election_id: s.org.eid(),
         index: 1,
         digest: d(&b[1]),
-        proof: vec![1],
+        proof: blob(&[1]),
     };
     assert_eq!(
         s.c.wardens[0].send_initiated(up).await,
@@ -772,7 +762,7 @@ async fn a_voter_with_rejected_packages_is_refused() {
         election_id: s.org.eid(),
         index: 1,
         digest: d(&p1),
-        proof: vec![1],
+        proof: blob(&[1]),
     };
     assert_eq!(
         s.c.wardens[0].send_initiated(up).await,

@@ -1,60 +1,124 @@
-//! Verified-mode freeze: the Ready quorum, complaints checked against the logged packages, `X`
-//! as the union of the lists, the quorum certificate and the proven partial signature.
+//! Verified-mode freeze: the Ready quorum, complaint blobs checked against the logged packages,
+//! `X` as the union of the lists, and the quorum certificate.
 mod common;
 
 use std::collections::BTreeMap;
 
 use common::*;
-use wardens_crypto::{Ciphertext, Digest, Fp, KemDecapsKey, h, warden_stream};
+use wardens_crypto::lattice::{Matrix, opens};
+use wardens_crypto::{Ciphertext, Digest, KemDecapsKey, KemSeed, h, lattice_seed};
 use wardens_protocol::complaint::{
-    ComplaintError, ComplaintVerifier, Ready, ReadyEntry, complaint_digest, complaint_inputs,
+    ComplaintClaim, ComplaintError, ComplaintProver, ComplaintVerifier, Ready, ReadyEntry,
+    complaint_digest, complaint_inputs, decode_complaint, encode_complaint, prove_complaint,
+    verify_complaint,
 };
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
     ComplaintSet, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::package::{Package, PackageLayout, build_package, parse_package, pkg_digest};
+use wardens_protocol::package::{
+    Package, PackageLayout, build_package, check_share, parse_package, pkg_digest,
+};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage, select_counted};
+use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 
 const HEAD: Digest = [7; 32];
 
-/// A sound test verifier: the proof is a tag over the statement, and the verifier decapsulates
-/// with the warden's seed and accepts only a package that does not open.
-struct Decaps(Vec<[u8; 64]>);
-
-fn tag(index: u8, ek: &[u8], ct: &Ciphertext, ctx: &Digest, hi: &Digest) -> Vec<u8> {
+fn tag(index: u8, ek: &[u8], ct: &Ciphertext, ctx: &Digest, claim: &ComplaintClaim) -> Vec<u8> {
+    let claim = encode_complaint(claim, &[]);
     h(
         "freeze-test-complaint",
-        &[&[index], ek, ct.as_bytes(), ctx, hi],
+        &[&[index], ek, ct.as_bytes(), ctx, &claim],
     )
     .to_vec()
 }
 
+/// Claims the seed of its own decapsulation, with a tag "proof".
+struct TagProver;
+
+impl ComplaintProver for TagProver {
+    fn prove(
+        &self,
+        _params: &ElectionParams,
+        index: u8,
+        seed: &KemSeed,
+        ek: &[u8],
+        ct: &Ciphertext,
+        ctx: &Digest,
+    ) -> Result<(ComplaintClaim, Vec<u8>), ComplaintError> {
+        let s = lattice_seed(&KemDecapsKey::from_seed(seed).decaps(ct), ctx, index);
+        let claim = ComplaintClaim::Seed(*s);
+        let proof = tag(index, ek, ct, ctx, &claim);
+        Ok((claim, proof))
+    }
+}
+
+/// Returns a fixed claim with a tag "proof".
+struct FixedProver(ComplaintClaim);
+
+impl ComplaintProver for FixedProver {
+    fn prove(
+        &self,
+        _params: &ElectionParams,
+        index: u8,
+        _seed: &KemSeed,
+        ek: &[u8],
+        ct: &Ciphertext,
+        ctx: &Digest,
+    ) -> Result<(ComplaintClaim, Vec<u8>), ComplaintError> {
+        Ok((self.0.clone(), tag(index, ek, ct, ctx, &self.0)))
+    }
+}
+
+/// A sound test verifier: the proof is a tag over the statement and claim, and the verifier
+/// decapsulates with the warden's seed and accepts only a `Seed` claim equal to its own.
+struct Decaps(Vec<[u8; 64]>);
+
 impl ComplaintVerifier for Decaps {
     fn verify(
         &self,
-        params: &ElectionParams,
+        _params: &ElectionParams,
         index: u8,
         ek: &[u8],
         ct: &Ciphertext,
         ctx: &Digest,
-        hi: &Digest,
+        claim: &ComplaintClaim,
         proof: &[u8],
     ) -> Result<(), ComplaintError> {
         let invalid = |w: &str| Err(ComplaintError::Invalid(w.into()));
-        if proof != tag(index, ek, ct, ctx, hi).as_slice() {
+        if proof != tag(index, ek, ct, ctx, claim).as_slice() {
             return invalid("not a proof of this statement");
         }
-        let seed = wardens_crypto::KemSeed::from_bytes(&self.0[usize::from(index - 1)]);
+        let ComplaintClaim::Seed(s) = claim else {
+            return invalid("seed claims only");
+        };
+        let seed = KemSeed::from_bytes(&self.0[usize::from(index - 1)]);
         let dk = KemDecapsKey::from_seed(&seed);
         if dk.encaps_key().to_bytes() != ek {
             return invalid("wrong key");
         }
-        let nf = usize::from(params.num_fields);
-        if warden_stream(&dk.decaps(ct), ctx, index, nf).0 == *hi {
-            return invalid("the package opens");
+        if *lattice_seed(&dk.decaps(ct), ctx, index) != *s {
+            return invalid("not the decapsulated seed");
         }
+        Ok(())
+    }
+}
+
+/// Accepts every proof: what a `Malformed` claim needs beyond its proof (nothing).
+struct AcceptAll;
+
+impl ComplaintVerifier for AcceptAll {
+    fn verify(
+        &self,
+        _: &ElectionParams,
+        _: u8,
+        _: &[u8],
+        _: &Ciphertext,
+        _: &Digest,
+        _: &ComplaintClaim,
+        _: &[u8],
+    ) -> Result<(), ComplaintError> {
         Ok(())
     }
 }
@@ -66,6 +130,7 @@ struct World {
     packages: BTreeMap<Digest, Package>,
     eks: Vec<Vec<u8>>,
     verifier: Decaps,
+    matrix: Matrix,
 }
 
 /// nu = 4, theta = 2 (quorum 3). Voter 0 honest (A); voter 1's package fails at warden 1 (B);
@@ -85,7 +150,7 @@ fn world(seed: u64) -> World {
         (3, None),
     ] {
         let vid = f.census[voter];
-        let mut p = build_package(&f.verified, &vid, &[1], &mut f.rng).unwrap();
+        let mut p = build_package(&f.verified, &f.matrix, &vid, &[1], &mut f.rng).unwrap();
         if let Some(i) = bad {
             p[layout.ct_range(i).unwrap().start + 3] ^= 1;
         }
@@ -106,6 +171,7 @@ fn world(seed: u64) -> World {
     World {
         eks: f.key_set.keys.iter().map(|k| k.ek.clone()).collect(),
         verifier: Decaps(f.seeds.iter().map(|s| *s.as_bytes()).collect()),
+        matrix: f.matrix.clone(),
         f,
         params,
         log,
@@ -126,15 +192,53 @@ impl World {
         self.log[pos].digest
     }
 
-    /// Warden `index`'s Ready listing the packages at `positions`, with tag proofs.
-    fn ready(&mut self, index: u8, positions: &[usize]) -> (Ready, Vec<(Digest, Vec<u8>)>) {
+    /// Warden `index`'s seed-claim blob against `pkg`, whether or not it opens.
+    fn blob(&self, index: u8, pkg: &Package) -> Vec<u8> {
+        let (ct, ctx, _) = complaint_inputs(index, pkg).unwrap();
+        let seed = &self.f.seeds[usize::from(index - 1)];
         let ek = &self.eks[usize::from(index - 1)];
+        let (claim, proof) = TagProver
+            .prove(&self.params, index, seed, ek, ct, &ctx)
+            .unwrap();
+        encode_complaint(&claim, &proof)
+    }
+
+    fn prove(
+        &self,
+        prover: &dyn ComplaintProver,
+        index: u8,
+        pkg: &Package,
+    ) -> Result<Vec<u8>, ComplaintError> {
+        let i = usize::from(index - 1);
+        prove_complaint(
+            prover,
+            &self.params,
+            &self.matrix,
+            index,
+            &self.f.seeds[i],
+            &self.eks[i],
+            pkg,
+        )
+    }
+
+    fn verify(
+        &self,
+        v: &dyn ComplaintVerifier,
+        index: u8,
+        pkg: &Package,
+        blob: &[u8],
+    ) -> Result<(), ComplaintError> {
+        let ek = &self.eks[usize::from(index - 1)];
+        verify_complaint(Some(v), &self.params, &self.matrix, index, ek, pkg, blob)
+    }
+
+    /// Warden `index`'s Ready listing the packages at `positions`, with tag-proof blobs.
+    fn ready(&mut self, index: u8, positions: &[usize]) -> (Ready, Vec<(Digest, Vec<u8>)>) {
         let mut proofs = Vec::new();
         let mut entries = Vec::new();
         for &pos in positions {
             let d = self.digest(pos);
-            let (ct, ctx, hi) = complaint_inputs(index, &self.packages[&d]).unwrap();
-            let proof = tag(index, ek, ct, &ctx, hi);
+            let proof = self.blob(index, &self.packages[&d]);
             entries.push(ReadyEntry {
                 digest: d,
                 proof_digest: complaint_digest(&proof),
@@ -177,6 +281,7 @@ impl World {
             packages: &self.packages,
             proofs,
             verifier: Some(&self.verifier),
+            matrix: &self.matrix,
         };
         req.check(&cx, &cs)
     }
@@ -321,6 +426,7 @@ fn every_complaint_must_be_the_signed_valid_proof() {
         packages: &w.packages,
         proofs: &proofs,
         verifier: None,
+        matrix: &w.matrix,
     };
     match req.check(&cx, &cs) {
         Err(TallyError::BadComplaint { reason, .. }) => {
@@ -427,49 +533,191 @@ fn counted_set_digest_binds_order_and_content() {
 }
 
 #[test]
-fn proven_partial_binds_counted_set_and_proof() {
-    use wardens_protocol::tally::PartialResult;
-    let mut w = world(8);
-    let params = w.params.clone();
-    let sums = [Fp::from(5u8)];
-    let p = PartialResult::create_proven(
-        params.election_id,
-        2,
-        HEAD,
-        [1; 32],
-        [2; 32],
-        b"proof",
-        &sums,
-        &w.f.wardens[1],
-        &mut w.f.rng,
-    )
-    .unwrap();
-    let trusted = &w.f.trusted;
-    p.verify_proven(&params, trusted, &[2; 32], b"proof")
+fn seed_claim_of_a_mismatched_package_is_valid() {
+    let w = world(9);
+    // Voter 1's ciphertext toward warden 1 is corrupted: its commitment does not open.
+    let pkg = &w.packages[&w.digest(1)];
+    let blob = w.prove(&TagProver, 1, pkg).unwrap();
+    let (claim, _) = decode_complaint(&blob).unwrap();
+    assert!(matches!(claim, ComplaintClaim::Seed(_)));
+    assert_eq!(w.verify(&w.verifier, 1, pkg, &blob), Ok(()));
+    // The other wardens open it, so none of them has a complaint.
+    for i in 2..=4 {
+        assert_eq!(w.prove(&TagProver, i, pkg), Err(ComplaintError::Opens));
+    }
+}
+
+#[test]
+fn seed_claim_that_opens_is_refused_by_prover_and_verifier() {
+    let w = world(10);
+    let honest = &w.packages[&w.digest(0)];
+    for i in 1..=4 {
+        assert_eq!(w.prove(&TagProver, i, honest), Err(ComplaintError::Opens));
+        // The same claim, encoded by hand: the public opening check refuses it, whatever the
+        // proof system says.
+        let blob = w.blob(i, honest);
+        assert_eq!(
+            w.verify(&w.verifier, i, honest, &blob),
+            Err(ComplaintError::Opens)
+        );
+        assert_eq!(
+            w.verify(&AcceptAll, i, honest, &blob),
+            Err(ComplaintError::Opens)
+        );
+    }
+}
+
+#[test]
+fn prover_refuses_a_seed_claim_that_is_not_its_own() {
+    let w = world(11);
+    let pkg = &w.packages[&w.digest(1)];
+    let forged = FixedProver(ComplaintClaim::Seed([9; 32]));
+    assert!(matches!(
+        w.prove(&forged, 1, pkg),
+        Err(ComplaintError::Prover(_))
+    ));
+}
+
+#[test]
+fn malformed_claim_is_produced_whatever_its_fallback_opens() {
+    let w = world(12);
+    // Even for a package whose decapsulated seed opens, a Malformed claim is the prover's to
+    // make (its proof decides); the blob carries no seed.
+    let honest = &w.packages[&w.digest(0)];
+    let blob = w
+        .prove(&FixedProver(ComplaintClaim::Malformed), 1, honest)
         .unwrap();
-    assert!(
-        p.verify_proven(&params, trusted, &[2; 32], b"other")
-            .is_err()
+    assert_eq!(blob[0], 0x02);
+    assert_eq!(blob.len(), 1 + 32);
+    assert_eq!(
+        decode_complaint(&blob).unwrap().0,
+        ComplaintClaim::Malformed
     );
-    assert!(
-        p.verify_proven(&params, trusted, &[3; 32], b"proof")
-            .is_err()
+}
+
+#[test]
+fn copied_ciphertext_complaint_is_upheld_and_does_not_open_the_victim() {
+    let mut w = world(13);
+    let victim_bytes =
+        build_package(&w.f.verified, &w.matrix, &w.f.census[0], &[1], &mut w.f.rng).unwrap();
+    let victim = parse_package(&w.params, &victim_bytes).unwrap();
+    // Another voter's package carries the victim's ciphertext toward warden 1.
+    let mut copy =
+        build_package(&w.f.verified, &w.matrix, &w.f.census[1], &[1], &mut w.f.rng).unwrap();
+    let r = PackageLayout::new(&w.params).ct_range(1).unwrap();
+    copy[r.clone()].copy_from_slice(&victim_bytes[r]);
+    let copy = parse_package(&w.params, &copy).unwrap();
+    let blob = w.prove(&TagProver, 1, &copy).unwrap();
+    assert_eq!(w.verify(&w.verifier, 1, &copy, &blob), Ok(()));
+    // The published seed is not the victim's: it opens neither the victim's commitment nor
+    // the copy's, and the victim still opens for warden 1.
+    let ComplaintClaim::Seed(s) = decode_complaint(&blob).unwrap().0 else {
+        panic!("seed claim expected")
+    };
+    let dk = KemDecapsKey::from_seed(&w.f.seeds[0]);
+    let (vct, vctx, vc) = complaint_inputs(1, &victim).unwrap();
+    assert_ne!(s, *lattice_seed(&dk.decaps(vct), &vctx, 1));
+    assert!(!opens(&w.matrix, &s, &vc.t0));
+    assert!(check_share(&w.params, &w.matrix, 1, &dk, &victim).is_ok());
+    assert_eq!(w.prove(&TagProver, 1, &victim), Err(ComplaintError::Opens));
+}
+
+#[test]
+fn malformed_claim_excludes_on_its_proof_alone() {
+    let w = world(14);
+    let honest = &w.packages[&w.digest(0)];
+    let malformed = encode_complaint(&ComplaintClaim::Malformed, b"any proof");
+    assert_eq!(w.verify(&AcceptAll, 2, honest, &malformed), Ok(()));
+    // The test pair proves no Malformed claim: it is its verifier that refuses it.
+    assert!(matches!(
+        w.verify(&w.verifier, 2, honest, &malformed),
+        Err(ComplaintError::Invalid(_))
+    ));
+}
+
+#[test]
+fn complaint_blob_decoding_is_strict() {
+    let seed = [3u8; 32];
+    let s = encode_complaint(&ComplaintClaim::Seed(seed), b"pr");
+    assert_eq!(s.len(), 1 + 32 + 2);
+    assert_eq!(
+        decode_complaint(&s),
+        Ok((ComplaintClaim::Seed(seed), &b"pr"[..]))
     );
-    // Separate tags: neither kind of partial passes for the other.
-    assert!(p.verify(&params, trusted).is_err());
-    let plain = PartialResult::create(
-        params.election_id,
-        2,
-        HEAD,
-        [1; 32],
-        &sums,
-        &w.f.wardens[1],
-        &mut w.f.rng,
-    )
-    .unwrap();
-    assert!(
-        plain
-            .verify_proven(&params, trusted, &[2; 32], b"proof")
-            .is_err()
+    let m = encode_complaint(&ComplaintClaim::Malformed, b"pr");
+    assert_eq!(m, [0x02, b'p', b'r']);
+    assert_eq!(
+        decode_complaint(&m),
+        Ok((ComplaintClaim::Malformed, &b"pr"[..]))
     );
+    for bad in [
+        &[][..],
+        &[0x00, 1, 2][..],
+        &[0x03, 1, 2][..],
+        &[0xFF][..],
+        &s[..32],
+        &s[..33],
+        &[0x02][..],
+    ] {
+        assert_eq!(decode_complaint(bad), Err(ComplaintError::Blob), "{bad:?}");
+    }
+    let w = world(15);
+    let pkg = &w.packages[&w.digest(1)];
+    let big = vec![0x02; MAX_COMPLAINT_PROOF_BYTES + 1];
+    assert_eq!(
+        w.verify(&AcceptAll, 1, pkg, &big),
+        Err(ComplaintError::TooLarge)
+    );
+    assert_eq!(
+        w.verify(&AcceptAll, 1, pkg, &[0x01; 20]),
+        Err(ComplaintError::Blob)
+    );
+}
+
+#[test]
+fn complaint_replayed_for_another_index_or_package_is_refused() {
+    let w = world(16);
+    // Voter 1's package fails at warden 1, voter 2's at warden 2.
+    let (b, c) = (&w.packages[&w.digest(1)], &w.packages[&w.digest(2)]);
+    let blob = w.prove(&TagProver, 1, b).unwrap();
+    assert_eq!(w.verify(&w.verifier, 1, b, &blob), Ok(()));
+    assert!(matches!(
+        w.verify(&w.verifier, 2, b, &blob),
+        Err(ComplaintError::Invalid(_))
+    ));
+    assert!(matches!(
+        w.verify(&w.verifier, 1, c, &blob),
+        Err(ComplaintError::Invalid(_))
+    ));
+    let ek = &w.eks[0];
+    assert!(matches!(
+        verify_complaint(Some(&w.verifier), &w.params, &w.matrix, 5, ek, b, &blob),
+        Err(ComplaintError::Invalid(_))
+    ));
+}
+
+#[cfg(feature = "test-complaints")]
+#[test]
+fn test_complaint_pair_upholds_only_a_mismatched_seed() {
+    use wardens_protocol::complaint_testing::{
+        DecapsComplaintVerifier, TagComplaintProver, lookup_in,
+    };
+    let w = world(17);
+    let v = DecapsComplaintVerifier::new(lookup_in(w.verifier.0.clone()));
+    let (mismatched, honest) = (&w.packages[&w.digest(1)], &w.packages[&w.digest(0)]);
+    let blob = w.prove(&TagComplaintProver, 1, mismatched).unwrap();
+    assert_eq!(w.verify(&v, 1, mismatched, &blob), Ok(()));
+    assert!(matches!(
+        w.verify(&v, 2, mismatched, &blob),
+        Err(ComplaintError::Invalid(_))
+    ));
+    assert_eq!(
+        w.prove(&TagComplaintProver, 1, honest),
+        Err(ComplaintError::Opens)
+    );
+    let malformed = encode_complaint(&ComplaintClaim::Malformed, &blob[33..]);
+    assert!(matches!(
+        w.verify(&v, 1, mismatched, &malformed),
+        Err(ComplaintError::Invalid(_))
+    ));
 }

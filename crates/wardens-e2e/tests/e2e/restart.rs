@@ -310,3 +310,83 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
     c.assert_verified(&e, &expected).await;
     c.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_republishes_the_same_partial() {
+    // A warden restarted after publishing keeps its committed aggregate: its stored output and
+    // the partial the hub holds stay byte-identical, and the election still finishes.
+    let mut c = Cluster::start(
+        "restart-partial",
+        ClusterConfig::new(
+            3,
+            HubTimeouts {
+                ack_timeout: Duration::from_secs(20),
+                ceremony_timeout: Duration::from_secs(30),
+                report_timeout: Duration::from_secs(10),
+                tally_deadline: Duration::from_secs(120),
+                // The hub waits for the third partial, so the restart happens in Tallying.
+                partial_grace: Duration::from_secs(15),
+                tick: Duration::from_millis(200),
+                auth_timeout: Duration::from_secs(60),
+                ready_deadline: Duration::from_secs(60),
+                transfer_idle: Duration::from_secs(60),
+                transfer_deadline: Duration::from_secs(900),
+                quarantine_timeout: Duration::from_secs(120),
+                nack_grace: Duration::from_millis(300),
+                reconnect_grace: Duration::from_secs(2),
+                progress_stall: Duration::from_secs(60),
+                max_tally_deadline: Duration::from_secs(24 * 3600),
+            },
+        ),
+    )
+    .await;
+    let voters: Vec<u32> = (0..10).collect();
+    let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
+    let votes: Vec<Vote> = voters
+        .iter()
+        .map(|n| (*n, vec![u64::from(n % 2)]))
+        .collect();
+    c.submit(&e, build_ballots(&e.keys, &votes).await).await;
+    c.close(&e).await;
+
+    let stored = |c: &Cluster| -> Vec<(String, Vec<u8>)> {
+        c.warden_db(2)
+            .prepare("SELECT kind, message FROM tally_output WHERE election_id = ?1")
+            .unwrap()
+            .query_map([e.id.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let before = wait_until("warden 2 publishes", CRASH_WAIT, || {
+        let o = stored(&c);
+        async move { (o.len() == 1).then_some(o) }
+    })
+    .await;
+    let held = c
+        .wait_result(
+            "the hub holds it",
+            &e.id,
+            |r| r.partials.iter().any(|p| p.index == 2),
+            CRASH_WAIT,
+        )
+        .await;
+    let p2 = held.partials.iter().find(|p| p.index == 2).unwrap().clone();
+    assert_eq!(held.state, ElectionState::Tallying);
+
+    c.kill_warden(2).await;
+    c.restart_warden(2).await;
+    c.wait_connected(&[1, 2, 3], CONNECT_TIMEOUT).await;
+    let r = c.wait_terminal(&e.id, CRASH_WAIT).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    assert_eq!(stored(&c), before, "the stored output changed");
+    assert_eq!(
+        r.partials.iter().find(|p| p.index == 2),
+        Some(&p2),
+        "the hub's partial changed"
+    );
+    let expected = expected_tally(1, &votes, &[]);
+    assert_eq!(r.result.unwrap().tally, expected);
+    c.assert_verified(&e, &expected).await;
+    c.shutdown().await;
+}

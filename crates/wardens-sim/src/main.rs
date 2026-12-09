@@ -26,12 +26,15 @@ use wardens_sdk::{
     verify_election,
 };
 
-use crate::metrics::{DbSize, Metrics, db_size, open_share_bench};
+use crate::metrics::{DbSize, Metrics, aggregate_bench, check_share_bench, db_size};
 use crate::report::{MachineInfo, Outcome, Report, RunParams, git_commit};
 use crate::workload::Plan;
 
 #[derive(Parser)]
-#[command(name = "wardens-sim", about = "Masked Shamir wardens voting simulator")]
+#[command(
+    name = "wardens-sim",
+    about = "Shamir wardens voting simulator (lattice commitments)"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -356,14 +359,15 @@ async fn run(args: RunArgs) -> Result<bool> {
     cluster.shutdown().await;
     let outcome = outcome?;
 
-    // Always benchmark open_share locally; in processes mode this is the only open time.
-    m.open_bench = Some(open_share_bench(
+    // Always benchmark check_share locally; in processes mode this is the only open time.
+    m.open_bench = Some(check_share_bench(
         args.nu,
         args.theta,
         args.nf,
         args.max_value,
         1000,
     )?);
+    m.aggregate_bench = Some(aggregate_bench(args.nf, 1000)?);
     machine.finish();
     let report = Report {
         date: report::today(),

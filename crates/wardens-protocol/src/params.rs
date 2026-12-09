@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
+use wardens_crypto::lattice::BOUND;
 use wardens_crypto::{Digest, P, USER_PK_LEN, UserPublicKey, UserSigningKey, WardenPublicKey, h};
 
 use crate::encoding::{Reader, Writer};
@@ -9,10 +10,14 @@ use crate::error::{DecodeError, ParamsError};
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId, WardenId};
 
-pub const PARAMS_VERSION: u8 = 3;
+/// Version 4 implies lattice profile 0x01 (`wardens_crypto::lattice::PROFILE_ID`).
+pub const PARAMS_VERSION: u8 = 4;
 pub const MAX_NU: u8 = 16;
 pub const MAX_FIELDS: u8 = 16;
 pub const MAX_CENSUS: u32 = 1_000_000;
+// Every aggregate's norm bound `count·127` stays below `(p − 1)/2` and fits its i32 encoding.
+const _: () = assert!((MAX_CENSUS as u64) * (BOUND as u64) < (P - 1) / 2);
+const _: () = assert!((MAX_CENSUS as u64) * (BOUND as u64) <= i32::MAX as u64);
 /// Largest census weight, as the CSP issues them; keeps every weight within the stores' signed
 /// 64-bit columns.
 pub const MAX_CENSUS_WEIGHT: u64 = u32::MAX as u64;

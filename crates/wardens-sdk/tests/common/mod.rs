@@ -7,22 +7,27 @@ use std::sync::OnceLock;
 
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
-use wardens_crypto::{Fp, KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
+use wardens_crypto::lattice::{Matrix, OpeningSum};
+use wardens_crypto::{Digest, Fp, KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey, share};
 use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
+use wardens_protocol::error::TallyError;
+use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::{
-    BallotEnvelope, PackageLayout, build_package, open_share, parse_package, pkg_digest,
+    BallotEnvelope, Package, PackageLayout, build_package, build_package_from_shares, check_share,
+    parse_package, pkg_digest,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, PARAMS_VERSION, TrustedWardens, census_root, compute_election_id,
     voter_id, warden_id,
 };
-use wardens_protocol::state::ElectionState;
+use wardens_protocol::state::{ElectionState, FailReason};
+use wardens_protocol::tags::sig as st;
 use wardens_protocol::tally::{
     Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
-    PartialResult, accumulate, select_counted, tally_partials,
+    PartialResult, partial_body, select_counted, tally_partials,
 };
 use wardens_protocol::wire::{ExclusionsResponse, ResultResponse};
 use wardens_sdk::ElectionData;
@@ -59,6 +64,17 @@ pub fn voter_sk(i: usize) -> UserSigningKey {
     UserSigningKey::from_seed(&[0x10 + i as u8; 32])
 }
 
+/// Voter 3's ballot (batch 1, position 1, votes `[9, 10]`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Last {
+    Honest,
+    /// Warden 3's shares are moved off the polynomial: three consistent-looking aggregates that
+    /// fail the cross-check.
+    OffPolynomial,
+    /// Field 0 is shared as `1009`, past `max_value`; every share is on one polynomial.
+    OverMax,
+}
+
 pub struct Election {
     pub organizer: UserSigningKey,
     pub voters: Vec<UserSigningKey>,
@@ -66,11 +82,15 @@ pub struct Election {
     pub seeds: Vec<KemSeed>,
     pub trusted: TrustedWardens,
     pub params: ElectionParams,
+    pub matrix: Matrix,
     pub key_set: ElectionKeySet,
     pub verified: VerifiedKeySet,
     /// Batch packages, one vec per batch.
     pub batch_packages: Vec<Vec<Vec<u8>>>,
+    pub counted: Vec<LoggedPackage>,
+    pub csd: Digest,
     pub data: ElectionData,
+    /// The tally the counted ballots' values give (`Failed(Inconsistent)` publishes none).
     pub expected_tally: Vec<u64>,
 }
 
@@ -78,7 +98,7 @@ static ELECTION: OnceLock<Election> = OnceLock::new();
 
 /// Built once per test binary (SLH-DSA signing is slow); tests clone and tamper.
 pub fn election() -> &'static Election {
-    ELECTION.get_or_init(build_election)
+    ELECTION.get_or_init(|| build_election(Last::Honest))
 }
 
 fn flip_ct(params: &ElectionParams, package: &mut [u8], index: u8) {
@@ -86,7 +106,111 @@ fn flip_ct(params: &ElectionParams, package: &mut [u8], index: u8) {
     package[range.start] ^= 1;
 }
 
-fn build_election() -> Election {
+/// Warden `index`'s opening sum over `pkgs`.
+pub fn opening_sum(
+    params: &ElectionParams,
+    matrix: &Matrix,
+    seed: &KemSeed,
+    index: u8,
+    pkgs: &[Package],
+) -> OpeningSum {
+    let dk = KemDecapsKey::from_seed(seed);
+    let mut sum = OpeningSum::new(usize::from(params.num_fields));
+    for p in pkgs {
+        sum.add(&check_share(params, matrix, index, &dk, p).unwrap())
+            .unwrap();
+    }
+    sum
+}
+
+/// The parsed packages of `e`'s counted set.
+pub fn counted_packages(e: &Election) -> Vec<Package> {
+    e.counted
+        .iter()
+        .map(|c| {
+            let bytes = &e.batch_packages[c.batch_no as usize][c.position as usize];
+            parse_package(&e.params, bytes).unwrap()
+        })
+        .collect()
+}
+
+/// `p` with `sums` and `randomness` in place of its own, validly signed by `sk`: what a lying
+/// warden publishes.
+pub fn forge_partial(
+    p: &PartialResult,
+    sums: &[Fp],
+    randomness: &[u8],
+    sk: &WardenSigningKey,
+) -> PartialResult {
+    let body = partial_body(
+        &p.election_id,
+        p.index,
+        &p.manifest_head,
+        &p.exclusion_digest,
+        &p.counted_set_digest,
+        sums,
+        randomness,
+    );
+    PartialResult {
+        sums: sums.iter().map(|s| s.value()).collect(),
+        randomness: randomness.to_vec(),
+        sig: sk.sign(st::PARTIAL, &body, &mut rng(3)).unwrap(),
+        ..p.clone()
+    }
+}
+
+/// `p`'s sums, `field` shifted by `delta`.
+pub fn shifted_sums(p: &PartialResult, field: usize, delta: Fp) -> Vec<Fp> {
+    let mut sums: Vec<Fp> = p
+        .sums
+        .iter()
+        .map(|&v| Fp::from_canonical(v).unwrap())
+        .collect();
+    sums[field] += delta;
+    sums
+}
+
+/// `p`'s encoded `R` with its first coefficient (an i32 LE) moved by `delta`.
+pub fn shifted_randomness(p: &PartialResult, delta: i32) -> Vec<u8> {
+    let mut r = p.randomness.clone();
+    let c = i32::from_le_bytes(r[..4].try_into().unwrap());
+    r[..4].copy_from_slice(&c.wrapping_add(delta).to_le_bytes());
+    r
+}
+
+/// Voter 3's package for `last`: shares of `votes` by warden, some moved by `last`.
+fn last_package(
+    verified: &VerifiedKeySet,
+    matrix: &Matrix,
+    vid: &[u8; 32],
+    votes: &[u64],
+    last: Last,
+    r: &mut ChaCha20Rng,
+) -> Vec<u8> {
+    let params = &verified.params;
+    let mut votes = votes.to_vec();
+    if last == Last::OverMax {
+        votes[0] += 1000;
+    }
+    let mut rows = vec![Vec::new(); usize::from(params.nu)];
+    for v in votes {
+        let shares = share(Fp::from_canonical(v).unwrap(), params.theta, params.nu, r).unwrap();
+        for (row, s) in rows.iter_mut().zip(shares.iter()) {
+            row.push(*s);
+        }
+    }
+    if last == Last::OffPolynomial {
+        for s in rows[usize::from(NU) - 1].iter_mut() {
+            *s += Fp::ONE;
+        }
+    }
+    let rows: Vec<_> = rows.into_iter().map(Into::into).collect();
+    build_package_from_shares(verified, matrix, vid, &rows, r)
+        .unwrap()
+        .0
+}
+
+pub fn build_election(last: Last) -> Election {
     let mut r = rng(7);
     let organizer = UserSigningKey::generate(&mut r);
     let voters: Vec<UserSigningKey> = (0..4).map(voter_sk).collect();
@@ -137,9 +261,10 @@ fn build_election() -> Election {
     };
     let trusted = trusted_all();
     let verified = key_set.verify(&trusted, None).unwrap();
+    let matrix = Matrix::for_election(&params.election_id).unwrap();
 
     // Batch 0: voters 0, 1, 2 (voter 2's ct toward warden 3 is corrupted -> excluded).
-    // Batch 1: voter 1 re-votes (its final package), voter 3 votes.
+    // Batch 1: voter 1 re-votes (its final package), voter 3 votes (shared as `last` says).
     let votes: [[u64; 2]; 5] = [[1, 2], [3, 4], [5, 6], [7, 8], [9, 10]];
     let plan: [Vec<(usize, usize, bool)>; 2] = [
         vec![(0, 0, false), (1, 1, false), (2, 2, true)],
@@ -150,7 +275,11 @@ fn build_election() -> Election {
         let mut pkgs = Vec::new();
         for &(v, vote, corrupt) in batch {
             let vid = voter_id(voters[v].public_key().as_bytes());
-            let mut p = build_package(&verified, &vid, &votes[vote], &mut r).unwrap();
+            let mut p = if v == 3 && last != Last::Honest {
+                last_package(&verified, &matrix, &vid, &votes[vote], last, &mut r)
+            } else {
+                build_package(&verified, &matrix, &vid, &votes[vote], &mut r).unwrap()
+            };
             if corrupt {
                 flip_ct(&params, &mut p, 3);
             }
@@ -214,7 +343,7 @@ fn build_election() -> Election {
         for pkgs in &batch_packages {
             for p in pkgs {
                 let pkg = parse_package(&params, p).unwrap();
-                if open_share(&params, i, &dks[usize::from(i) - 1], &pkg).is_err() {
+                if check_share(&params, &matrix, i, &dks[usize::from(i) - 1], &pkg).is_err() {
                     bad.push(pkg_digest(p));
                 }
             }
@@ -247,40 +376,54 @@ fn build_election() -> Election {
         }
     }
     let counted = select_counted(&logged, &set.as_set());
-    // Final packages: voter0 [1,2], voter1 [7,8]... see plan: voter1 re-votes votes[3] = [7,8];
-    // voter 2 excluded; voter 3 [9,10].
-    let expected_tally = vec![1 + 7 + 9, 2 + 8 + 10];
+    let csd = counted_set_digest(&params.election_id, &counted);
+    // Final packages: voter 0 [1, 2], voter 1 re-votes votes[3] = [7, 8], voter 2 is excluded,
+    // voter 3 [9, 10] (field 0 is 1009 with `OverMax`).
+    let over = if last == Last::OverMax { 1000 } else { 0 };
+    let expected_tally = vec![1 + 7 + 9 + over, 2 + 8 + 10];
+    let pkgs: Vec<Package> = counted
+        .iter()
+        .map(|lp| {
+            let bytes = &batch_packages[lp.batch_no as usize][lp.position as usize];
+            parse_package(&params, bytes).unwrap()
+        })
+        .collect();
     let mut partials = Vec::new();
     for i in 1..=NU {
-        let mut sums = vec![Fp::ZERO; usize::from(NF)];
-        for lp in &counted {
-            let bytes = batch_packages[lp.batch_no as usize][lp.position as usize].clone();
-            let pkg = parse_package(&params, &bytes).unwrap();
-            let shares = open_share(&params, i, &dks[usize::from(i) - 1], &pkg).unwrap();
-            accumulate(&mut sums, &shares);
-        }
+        let k = usize::from(i) - 1;
+        let sum = opening_sum(&params, &matrix, &seeds[k], i, &pkgs);
         partials.push(
             PartialResult::create(
                 params.election_id,
                 i,
                 head,
                 set.exclusion_digest,
-                &sums,
-                &wardens[usize::from(i) - 1],
+                csd,
+                &sum,
+                &wardens[k],
                 &mut r,
             )
             .unwrap(),
         );
     }
-    let outcome = tally_partials(&params, &partials).unwrap();
-    assert_eq!(outcome.tally, expected_tally);
+    let (state, result) = match tally_partials(&params, &partials) {
+        Ok(outcome) => {
+            assert_eq!(outcome.tally, expected_tally);
+            let result = ElectionResult {
+                election_id: params.election_id,
+                tally: outcome.tally,
+                consistency: outcome.consistency,
+            };
+            (ElectionState::Finished, Some(result))
+        }
+        Err(TallyError::Inconsistent) if last == Last::OffPolynomial => {
+            (ElectionState::Failed(FailReason::Inconsistent), None)
+        }
+        Err(e) => panic!("fixture tally: {e}"),
+    };
     let result = ResultResponse {
-        state: ElectionState::Finished,
-        result: Some(ElectionResult {
-            election_id: params.election_id,
-            tally: outcome.tally,
-            consistency: outcome.consistency,
-        }),
+        state,
+        result,
         partials,
         abstains: Vec::<Abstain>::new(),
     };
@@ -313,9 +456,12 @@ fn build_election() -> Election {
         seeds,
         trusted,
         params,
+        matrix,
         key_set,
         verified,
         batch_packages,
+        counted,
+        csd,
         data,
         expected_tally,
     }

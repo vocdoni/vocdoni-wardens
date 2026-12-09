@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
+use wardens_crypto::lattice::{CommitmentSum, Matrix, OpeningSum, R_BYTES, decode_r};
 use wardens_crypto::{Digest, Fp, WardenSigningKey, h, lagrange_coefficients};
 use zeroize::Zeroizing;
 
 use crate::encoding::Writer;
 use crate::error::TallyError;
+use crate::package::Package;
 use crate::params::{ElectionParams, TrustedWardens};
 use crate::tags::{hash as ht, sig as st};
-use crate::tally_proof::proof_digest;
 use crate::{ElectionId, VoterId};
 
 /// `FinalManifest {election_id, batch_count, manifest_head = log_head}` (D7.1). Immutable.
@@ -268,152 +269,86 @@ impl Abstain {
     }
 }
 
-/// Body of tag `partial`: `election_id || i || manifest_head || exclusion_digest || sums[nf]`.
+/// Body of tag `partial-aggregate`: `election_id || i || manifest_head || exclusion_digest ||
+/// counted_set_digest || S[nf] || H("aggregate-randomness", R)`, `R` the encoded aggregate `R_i`.
 pub fn partial_body(
     election_id: &ElectionId,
     index: u8,
     manifest_head: &Digest,
     exclusion_digest: &Digest,
-    sums: &[Fp],
-) -> Vec<u8> {
-    let mut w = Writer::with_capacity(97 + 8 * sums.len());
-    w.raw(election_id)
-        .u8(index)
-        .raw(manifest_head)
-        .raw(exclusion_digest);
-    for s in sums {
-        w.fp(*s);
-    }
-    w.finish()
-}
-
-/// Body of tag `partial-proven` (verified elections): `election_id || i || manifest_head ||
-/// exclusion_digest || counted_set_digest || proof_digest || sums[nf]`.
-pub fn proven_partial_body(
-    election_id: &ElectionId,
-    index: u8,
-    manifest_head: &Digest,
-    exclusion_digest: &Digest,
     counted_set_digest: &Digest,
-    proof_digest: &Digest,
     sums: &[Fp],
+    randomness: &[u8],
 ) -> Vec<u8> {
     let mut w = Writer::with_capacity(161 + 8 * sums.len());
     w.raw(election_id)
         .u8(index)
         .raw(manifest_head)
         .raw(exclusion_digest)
-        .raw(counted_set_digest)
-        .raw(proof_digest);
+        .raw(counted_set_digest);
     for s in sums {
         w.fp(*s);
     }
+    w.raw(&h(ht::AGGREGATE_RANDOMNESS, &[randomness]));
     w.finish()
 }
 
-/// `PartialResult` (D7.5): `S_{i,f}` as canonical u64 values.
+/// `PartialResult` (D7.5): warden `i`'s aggregate opening of the counted set, `S_{i,f}` as
+/// canonical u64 values and `R_i` as signed i32 LE coefficients. Anyone checks it against the
+/// commitment sums ([`Self::check_aggregate`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialResult {
     pub election_id: ElectionId,
     pub index: u8,
     pub manifest_head: Digest,
     pub exclusion_digest: Digest,
+    pub counted_set_digest: Digest,
     pub sums: Vec<u64>,
+    pub randomness: Vec<u8>,
     pub sig: Vec<u8>,
 }
 
 impl PartialResult {
+    /// Signs `sum`, the warden's openings of the counted set; refuses a sum whose `R` is out of
+    /// bound.
+    #[allow(clippy::too_many_arguments)]
     pub fn create<R: CryptoRng + ?Sized>(
         election_id: ElectionId,
         index: u8,
         manifest_head: Digest,
         exclusion_digest: Digest,
-        sums: &[Fp],
+        counted_set_digest: Digest,
+        sum: &OpeningSum,
         sk: &WardenSigningKey,
         rng: &mut R,
-    ) -> Result<PartialResult, wardens_crypto::CryptoError> {
+    ) -> Result<PartialResult, TallyError> {
+        let randomness = sum.encode_r().map_err(|e| TallyError::BadAggregate {
+            index,
+            reason: e.to_string(),
+        })?;
         // The body holds the sums, not public until published: wiped after signing.
         let body = Zeroizing::new(partial_body(
             &election_id,
             index,
             &manifest_head,
             &exclusion_digest,
-            sums,
-        ));
-        let sig = sk.sign(st::PARTIAL, &body, rng)?;
-        Ok(PartialResult {
-            election_id,
-            index,
-            manifest_head,
-            exclusion_digest,
-            sums: sums.iter().map(|s| s.value()).collect(),
-            sig,
-        })
-    }
-
-    /// Verified elections: the signature also covers the counted set and the tally proof's
-    /// digest, under its own tag, so a plain partial never passes for a proven one.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_proven<R: CryptoRng + ?Sized>(
-        election_id: ElectionId,
-        index: u8,
-        manifest_head: Digest,
-        exclusion_digest: Digest,
-        counted_set_digest: Digest,
-        proof: &[u8],
-        sums: &[Fp],
-        sk: &WardenSigningKey,
-        rng: &mut R,
-    ) -> Result<PartialResult, wardens_crypto::CryptoError> {
-        let body = Zeroizing::new(proven_partial_body(
-            &election_id,
-            index,
-            &manifest_head,
-            &exclusion_digest,
             &counted_set_digest,
-            &proof_digest(proof),
-            sums,
+            sum.s(),
+            &randomness,
         ));
-        let sig = sk.sign(st::PARTIAL_PROVEN, &body, rng)?;
+        let sig = sk
+            .sign(st::PARTIAL, &body, rng)
+            .map_err(TallyError::Crypto)?;
         Ok(PartialResult {
             election_id,
             index,
             manifest_head,
             exclusion_digest,
-            sums: sums.iter().map(|s| s.value()).collect(),
+            counted_set_digest,
+            sums: sum.s().iter().map(|s| s.value()).collect(),
+            randomness,
             sig,
         })
-    }
-
-    /// Signature check of a partial made with [`Self::create_proven`].
-    pub fn verify_proven(
-        &self,
-        params: &ElectionParams,
-        trusted: &TrustedWardens,
-        counted_set_digest: &Digest,
-        proof: &[u8],
-    ) -> Result<(), TallyError> {
-        if self.election_id != params.election_id {
-            return Err(TallyError::MismatchedInputs);
-        }
-        let sums = self.field_sums(params)?;
-        let body = proven_partial_body(
-            &self.election_id,
-            self.index,
-            &self.manifest_head,
-            &self.exclusion_digest,
-            counted_set_digest,
-            &proof_digest(proof),
-            &sums,
-        );
-        verify_warden_sig(
-            params,
-            trusted,
-            self.index,
-            st::PARTIAL_PROVEN,
-            &body,
-            &self.sig,
-        )
     }
 
     /// Canonical field values; `num_fields` entries.
@@ -427,6 +362,15 @@ impl PartialResult {
             .collect()
     }
 
+    /// `R_i`, strictly decoded.
+    pub fn randomness(&self) -> Result<Vec<i64>, TallyError> {
+        decode_r(&self.randomness).map_err(|e| TallyError::BadAggregate {
+            index: self.index,
+            reason: format!("randomness: {e}"),
+        })
+    }
+
+    /// The signature over every field, the sums' count and encoding, and `R`'s length.
     pub fn verify(
         &self,
         params: &ElectionParams,
@@ -436,14 +380,94 @@ impl PartialResult {
             return Err(TallyError::MismatchedInputs);
         }
         let sums = self.field_sums(params)?;
+        if self.randomness.len() != R_BYTES {
+            return Err(TallyError::BadAggregate {
+                index: self.index,
+                reason: "randomness: wrong length".into(),
+            });
+        }
         let body = partial_body(
             &self.election_id,
             self.index,
             &self.manifest_head,
             &self.exclusion_digest,
+            &self.counted_set_digest,
             &sums,
+            &self.randomness,
         );
         verify_warden_sig(params, trusted, self.index, st::PARTIAL, &body, &self.sig)
+    }
+
+    /// The aggregate opens warden `index`'s commitment sum over the checker's counted set:
+    /// `counted_set_digest` and `sums` are the checker's own, and so is the count the norm bound
+    /// of `R` uses. Call after [`Self::verify`].
+    pub fn check_aggregate(
+        &self,
+        params: &ElectionParams,
+        matrix: &Matrix,
+        counted_set_digest: &Digest,
+        sums: &CommitmentSums,
+    ) -> Result<(), TallyError> {
+        if self.counted_set_digest != *counted_set_digest {
+            return Err(TallyError::CountedSetMismatch);
+        }
+        let s = self.field_sums(params)?;
+        let r = self.randomness()?;
+        let sum = sums
+            .warden(self.index)
+            .ok_or(TallyError::BadIndex(self.index))?;
+        wardens_crypto::lattice::check_aggregate(matrix, &s, &r, sum, sums.count()).map_err(|e| {
+            TallyError::BadAggregate {
+                index: self.index,
+                reason: e.to_string(),
+            }
+        })
+    }
+}
+
+/// Per warden, the sum of the counted packages' commitments, and how many packages were added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitmentSums {
+    sums: Vec<CommitmentSum>,
+    count: u64,
+}
+
+impl CommitmentSums {
+    pub fn new(params: &ElectionParams) -> CommitmentSums {
+        CommitmentSums {
+            sums: (0..params.nu)
+                .map(|_| CommitmentSum::new(usize::from(params.num_fields)))
+                .collect(),
+            count: 0,
+        }
+    }
+
+    /// Adds one counted package (parsed for this election).
+    pub fn add(&mut self, pkg: &Package) -> Result<(), TallyError> {
+        if pkg.commitments.len() != self.sums.len()
+            || pkg
+                .commitments
+                .iter()
+                .zip(&self.sums)
+                .any(|(c, s)| c.t0.len() != s.t0.len() || c.t1.len() != s.t1.len())
+        {
+            return Err(TallyError::FieldCount);
+        }
+        for (s, c) in self.sums.iter_mut().zip(&pkg.commitments) {
+            s.add(c).map_err(|_| TallyError::FieldCount)?;
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Packages added: the count of the norm bound, never a warden's claim.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Warden `index`'s commitment sum.
+    pub fn warden(&self, index: u8) -> Option<&CommitmentSum> {
+        self.sums.get(usize::from(index).checked_sub(1)?)
     }
 }
 
@@ -485,19 +509,12 @@ pub fn final_digests(log: &[LoggedPackage]) -> BTreeSet<Digest> {
         .collect()
 }
 
-/// Adds one package's recovered shares into the running partial sums.
-pub fn accumulate(sums: &mut [Fp], shares: &[Fp]) {
-    for (s, x) in sums.iter_mut().zip(shares) {
-        *s += *x;
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Consistency {
     /// More than theta partials, all on one polynomial.
     Consistent,
-    /// Exactly theta partials: no further point to cross-check them against (each is proven
-    /// in a verified election).
+    /// Exactly theta partials: no further point to cross-check them against (each opens its
+    /// commitment sum in a verified election).
     NoCrossCheck,
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "wardens-sdk"
-description = "Consumer SDK of the masked Shamir wardens PoC: organizer, voter, sequencer and verifier clients"
+description = "Consumer SDK of the Shamir wardens PoC with lattice commitments: organizer, voter, sequencer and verifier clients"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

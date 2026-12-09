@@ -6,8 +6,10 @@ mod common;
 
 use common::*;
 use wardens_crypto::Digest;
-use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest, complaint_inputs};
-use wardens_protocol::complaint_testing::complaint_tag;
+use wardens_protocol::complaint::{
+    ComplaintProver, Ready, ReadyEntry, complaint_digest, complaint_inputs, encode_complaint,
+};
+use wardens_protocol::complaint_testing::TagComplaintProver;
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
@@ -62,8 +64,11 @@ fn sim_ready(h: &Harness, index: u8, positions: &[usize]) -> Ready {
     for &pos in positions {
         let (lp, bytes) = &logged[pos];
         let pkg = parse_package(&h.e.params, bytes).unwrap();
-        let (ct, ctx, hi) = complaint_inputs(index, &pkg).unwrap();
-        let proof = complaint_tag(index, &ek, ct, &ctx, hi);
+        let (ct, ctx, _) = complaint_inputs(index, &pkg).unwrap();
+        let (claim, tag) = TagComplaintProver
+            .prove(&h.e.params, index, h.e.seed(index), &ek, ct, &ctx)
+            .unwrap();
+        let proof = encode_complaint(&claim, &tag);
         entries.push(ReadyEntry {
             digest: lp.digest,
             proof_digest: complaint_digest(&proof),
@@ -161,6 +166,7 @@ async fn the_ready_lists_unopenable_final_packages_with_valid_complaints() {
         wardens_protocol::complaint::verify_complaint(
             Some(verifier.as_ref()),
             &h.e.params,
+            &h.e.matrix,
             1,
             &ek,
             &pkg,
@@ -311,14 +317,20 @@ async fn a_sum_needs_a_quorum_certificate_over_the_acked_freeze() {
     // A quorum of 3 of 4, the node among them.
     let valid = certificate(&h, &f, &[1, 3, 4]);
     let reply = push(&h, cert_msg(valid.clone())).await;
-    let Some(WardenToHub::ProvenPartial { partial, proof }) = reply.clone() else {
-        panic!("expected a ProvenPartial, got {reply:?}");
+    let Some(WardenToHub::PartialResult(partial)) = reply.clone() else {
+        panic!("expected a PartialResult, got {reply:?}");
     };
+    partial.verify(&h.e.params, &trusted_all()).unwrap();
+    assert_eq!(partial.counted_set_digest, f.counted_set_digest);
+    let counted: Vec<Vec<u8>> = h.logged().into_iter().map(|(_, b)| b).collect();
     partial
-        .verify_proven(&h.e.params, &trusted_all(), &f.counted_set_digest, &proof)
+        .check_aggregate(
+            &h.e.params,
+            &h.e.matrix,
+            &f.counted_set_digest,
+            &h.e.commitment_sums(&counted),
+        )
         .unwrap();
-    let sums = partial.field_sums(&h.e.params).unwrap();
-    assert_eq!(proof, test_tally_proof(&f.counted_set_digest, &sums));
     assert_eq!(push(&h, cert_msg(valid)).await, reply, "re-sent unchanged");
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
 }

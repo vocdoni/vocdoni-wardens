@@ -8,6 +8,7 @@ use common::*;
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 use wardens_crypto::os_rng;
+use wardens_hub::sessions::MAX_WARDEN_TRANSFER;
 use wardens_protocol::session::answer_challenge;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::PartialResult;
@@ -132,7 +133,9 @@ async fn session_oversized_first_frame_is_closed_without_data() {
             index: 1,
             manifest_head: [2u8; 32],
             exclusion_digest: [3u8; 32],
+            counted_set_digest: [4u8; 32],
             sums: vec![0u64; 1_000_000],
+            randomness: Vec::new(),
             sig: Vec::new(),
         }),
     };
@@ -252,14 +255,22 @@ async fn kill_closes_every_warden_socket() {
 async fn session_of_another_protocol_version_is_refused_with_a_clear_error() {
     let dir = tmpdir("session_protocol");
     let hub = start_hub(hub_config(&dir, 1)).await;
-    let (mut ws, challenge) = raw_connect(hub.addr).await;
+    // An older version and a newer one are both refused.
+    for protocol in [4, wardens_protocol::wire::PROTOCOL_VERSION + 1] {
+        refused_protocol(hub.addr, protocol).await;
+    }
+    hub.kill().await;
+}
+
+async fn refused_protocol(addr: std::net::SocketAddr, protocol: u16) {
+    let (mut ws, challenge) = raw_connect(addr).await;
     let (slh_pk, sig) = sign_challenge(0, challenge);
     let f = Frame {
         id: 0,
         msg: WardenToHub::SessionAuth {
             slh_pk,
             sig,
-            protocol: wardens_protocol::wire::PROTOCOL_VERSION + 1,
+            protocol,
         },
     };
     ws.send(Message::Binary(encode(&f).unwrap().into()))
@@ -281,7 +292,6 @@ async fn session_of_another_protocol_version_is_refused_with_a_clear_error() {
         other => panic!("expected ProtocolVersion, got {other:?}"),
     }
     assert_closed_without_data(&mut ws).await;
-    hub.kill().await;
 }
 
 /// The first chunk of a message of `total` bytes, under initiated id `id`.
@@ -305,7 +315,7 @@ async fn chunked_transfers_are_bounded_hub_wide_and_in_time() {
     cfg.transfer_budget = 48 << 20;
     cfg.timeouts.transfer_idle = Duration::from_secs(3);
     let hub = start_hub(cfg).await;
-    let big = fake_warden::FakeWarden::connect(hub.addr, 0).await;
+    let mut big = fake_warden::FakeWarden::connect(hub.addr, 0).await;
     let hog1 = fake_warden::FakeWarden::connect(hub.addr, 1).await;
     let hog2 = fake_warden::FakeWarden::connect(hub.addr, 2).await;
     let small = fake_warden::FakeWarden::connect(hub.addr, 3).await;
@@ -319,9 +329,10 @@ async fn chunked_transfers_are_bounded_hub_wide_and_in_time() {
             data: vec![0; len],
         }),
     };
-    // The budget counts bytes received, not the declared total: a 100 MiB declaration with
-    // 1 KiB sent holds 1 KiB and keeps its session.
-    big.send_raw(first_chunk(id, 100 << 20));
+    // The budget counts bytes received, not the declared total: a declaration of the largest
+    // warden message with 1 KiB sent holds 1 KiB and keeps its session.
+    let max = MAX_WARDEN_TRANSFER as u64;
+    big.send_raw(first_chunk(id, max));
     assert!(
         !big.wait_closed(Duration::from_secs(1)).await,
         "declared size counted"
@@ -331,7 +342,7 @@ async fn chunked_transfers_are_bounded_hub_wide_and_in_time() {
     let busy = hog1.reply_for(id).unwrap();
     for hog in [&hog1, &hog2] {
         for k in 0..3u64 {
-            hog.send_raw(chunk(k * (8 << 20), 8 << 20, 100 << 20));
+            hog.send_raw(chunk(k * (8 << 20), 8 << 20, max));
         }
     }
     assert!(matches!(
@@ -357,6 +368,13 @@ async fn chunked_transfers_are_bounded_hub_wide_and_in_time() {
     assert!(
         big.wait_closed(Duration::from_secs(5)).await,
         "idle transfer"
+    );
+    // A declaration one byte over the largest warden message closes the session at once.
+    big.reconnect(hub.addr).await;
+    big.send_raw(first_chunk(id, max + 1));
+    assert!(
+        big.wait_closed(Duration::from_secs(2)).await,
+        "over MAX_WARDEN_TRANSFER"
     );
     hub.kill().await;
 }

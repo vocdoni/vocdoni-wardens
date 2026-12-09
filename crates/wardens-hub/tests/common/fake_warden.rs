@@ -1,6 +1,7 @@
 //! A scripted warden: a tokio-tungstenite client speaking the wire protocol with a real
 //! `WardenSigningKey`. It answers the ceremony, stores offered packages, acks (or not),
-//! reports, and publishes a real partial (or a tampered one, an abstain, or nothing).
+//! reports, and publishes a real aggregate (or a tampered one, an abstain, or nothing). In a
+//! verified election with `verified_tally` it also sends an empty Ready and acks the freeze.
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,14 +13,18 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use wardens_crypto::lattice::{Matrix, OpeningSum};
 use wardens_crypto::{Fp, KemDecapsKey, KemSeed, WardenSigningKey, os_rng};
 use wardens_protocol::batch::{CustodyAck, CustodyNack};
 use wardens_protocol::ceremony::WardenElectionKey;
-use wardens_protocol::package::{open_share, parse_package, pkg_digest};
+use wardens_protocol::complaint::Ready;
+use wardens_protocol::freeze::{FreezeAck, counted_set_digest};
+use wardens_protocol::package::{check_share, parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::session::answer_challenge;
 use wardens_protocol::tally::{
-    Abstain, ExclusionReport, LoggedPackage, PartialResult, accumulate, select_counted,
+    Abstain, ExclusionReport, ExclusionSet, LoggedPackage, PartialResult, partial_body,
+    select_counted,
 };
 use wardens_protocol::wire::{Frame, HubToWarden, WardenToHub, decode, encode};
 use wardens_protocol::{Digest, ElectionId, WardenId};
@@ -29,8 +34,10 @@ pub const INITIATED: u64 = 1 << 63;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tally {
     Partial,
-    /// A validly signed partial with `sums[0] + 1`.
+    /// A validly signed partial with `sums[0] + 1`: it does not open the commitment sum.
     Tampered,
+    /// A validly signed, opening aggregate over the counted set without its first package.
+    OtherSet,
     Abstain,
     Silent,
 }
@@ -65,6 +72,9 @@ pub struct Behavior {
     /// Answers nothing to an offer holding any of these packages.
     pub silent_for: Vec<Digest>,
     pub ack_tamper: AckTamper,
+    /// Verified elections: answers `TallyStart` with an empty Ready, acks the freeze request
+    /// and publishes per `tally` on the certificate.
+    pub verified_tally: bool,
 }
 
 impl Default for Behavior {
@@ -81,6 +91,7 @@ impl Default for Behavior {
             nack_bogus: false,
             silent_for: Vec::new(),
             ack_tamper: AckTamper::None,
+            verified_tally: false,
         }
     }
 }
@@ -89,7 +100,10 @@ struct Elec {
     params: ElectionParams,
     index: u8,
     seed: KemSeed,
+    matrix: Matrix,
     key: WardenElectionKey,
+    /// The `X` of the acked freeze request.
+    frozen: Option<ExclusionSet>,
     pending: BTreeMap<u32, (Digest, Vec<Vec<u8>>)>,
     committed: BTreeMap<u32, Vec<Vec<u8>>>,
 }
@@ -415,13 +429,16 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             let index = params.index_of(&s.id)?;
             let seed = KemSeed::generate(&mut rng);
             let key = WardenElectionKey::create(&params, index, &seed, &s.sk, &mut rng).unwrap();
+            let matrix = Matrix::for_election(&params.election_id).unwrap();
             els.insert(
                 params.election_id,
                 Elec {
                     params,
                     index,
                     seed,
+                    matrix,
                     key: key.clone(),
+                    frozen: None,
                     pending: BTreeMap::new(),
                     committed: BTreeMap::new(),
                 },
@@ -497,15 +514,18 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
         }
         HubToWarden::BatchCommitted { .. } => Some(WardenToHub::Ok),
         HubToWarden::TallyStart { manifest, .. } => {
+            let (index, verified) = {
+                let els = s.elections.lock().unwrap();
+                let e = els.get(&manifest.election_id)?;
+                (e.index, e.params.verified())
+            };
+            if verified && b.verified_tally {
+                let r = Ready::create(&manifest, index, vec![], &s.sk, &mut rng).unwrap();
+                return Some(WardenToHub::Ready(r));
+            }
             if !b.report {
                 return None;
             }
-            let index = s
-                .elections
-                .lock()
-                .unwrap()
-                .get(&manifest.election_id)?
-                .index;
             let r = ExclusionReport::create(
                 manifest.election_id,
                 index,
@@ -519,47 +539,82 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
         }
         HubToWarden::ExclusionSet { set } => {
             let els = s.elections.lock().unwrap();
-            let e = els.get(&set.election_id)?;
-            match b.tally {
-                Tally::Silent => None,
-                Tally::Abstain => Some(WardenToHub::Abstain(
-                    Abstain::create(
-                        set.election_id,
-                        e.index,
-                        set.manifest_head,
-                        set.exclusion_digest,
-                        &s.sk,
-                        &mut rng,
-                    )
-                    .unwrap(),
-                )),
-                Tally::Partial | Tally::Tampered => {
-                    let mut sums = partial_sums(e, &set.as_set())?;
-                    if b.tally == Tally::Tampered {
-                        sums[0] += Fp::ONE;
-                    }
-                    Some(WardenToHub::PartialResult(
-                        PartialResult::create(
-                            set.election_id,
-                            e.index,
-                            set.manifest_head,
-                            set.exclusion_digest,
-                            &sums,
-                            &s.sk,
-                            &mut rng,
-                        )
-                        .unwrap(),
-                    ))
-                }
-            }
+            tally(s, els.get(&set.election_id)?, &set, b.tally)
+        }
+        HubToWarden::FreezeRequest { request } if b.verified_tally => {
+            let mut els = s.elections.lock().unwrap();
+            let e = els.get_mut(&request.set.election_id)?;
+            e.frozen = Some(request.set.clone());
+            let ack = FreezeAck::create(request.freeze(), e.index, &s.sk, &mut rng).unwrap();
+            Some(WardenToHub::FreezeAck(ack))
+        }
+        HubToWarden::FreezeCertificate { certificate } if b.verified_tally => {
+            let els = s.elections.lock().unwrap();
+            let e = els.get(&certificate.freeze.election_id)?;
+            tally(s, e, e.frozen.as_ref()?, b.tally)
         }
         HubToWarden::Finished { .. } | HubToWarden::ElectionFailed { .. } => Some(WardenToHub::Ok),
         _ => None,
     }
 }
 
-/// Real partial sums over `C = select_counted(log, X)` of the committed batches.
-fn partial_sums(e: &Elec, excluded: &std::collections::BTreeSet<Digest>) -> Option<Vec<Fp>> {
+/// The tally message of `t` over the frozen `set`.
+fn tally(s: &Shared, e: &Elec, set: &ExclusionSet, t: Tally) -> Option<WardenToHub> {
+    let mut rng = os_rng();
+    if t == Tally::Abstain {
+        let a = Abstain::create(
+            set.election_id,
+            e.index,
+            set.manifest_head,
+            set.exclusion_digest,
+            &s.sk,
+            &mut rng,
+        )
+        .unwrap();
+        return Some(WardenToHub::Abstain(a));
+    }
+    if t == Tally::Silent {
+        return None;
+    }
+    let (counted, sum) = aggregate(e, &set.as_set(), t == Tally::OtherSet)?;
+    let mut p = PartialResult::create(
+        set.election_id,
+        e.index,
+        set.manifest_head,
+        set.exclusion_digest,
+        counted,
+        &sum,
+        &s.sk,
+        &mut rng,
+    )
+    .unwrap();
+    if t == Tally::Tampered {
+        let mut sums: Vec<Fp> = p.field_sums(&e.params).unwrap();
+        sums[0] += Fp::ONE;
+        p.sums = sums.iter().map(|f| f.value()).collect();
+        let body = partial_body(
+            &p.election_id,
+            p.index,
+            &p.manifest_head,
+            &p.exclusion_digest,
+            &p.counted_set_digest,
+            &sums,
+            &p.randomness,
+        );
+        p.sig =
+            s.sk.sign(wardens_protocol::tags::sig::PARTIAL, &body, &mut rng)
+                .unwrap();
+    }
+    Some(WardenToHub::PartialResult(p))
+}
+
+/// The counted-set digest and the opening sum over `C = select_counted(log, X)` of the committed
+/// batches, or over `C` without its first package (`drop_first`).
+fn aggregate(
+    e: &Elec,
+    excluded: &std::collections::BTreeSet<Digest>,
+    drop_first: bool,
+) -> Option<(Digest, OpeningSum)> {
     let mut log = Vec::new();
     let mut by_digest = HashMap::new();
     for (bn, pkgs) in &e.committed {
@@ -576,11 +631,15 @@ fn partial_sums(e: &Elec, excluded: &std::collections::BTreeSet<Digest>) -> Opti
         }
     }
     let dk = KemDecapsKey::from_seed(&e.seed);
-    let mut sums = vec![Fp::ZERO; usize::from(e.params.num_fields)];
-    for p in select_counted(&log, excluded) {
-        let pkg = by_digest.get(&p.digest)?;
-        let shares = open_share(&e.params, e.index, &dk, pkg).ok()?;
-        accumulate(&mut sums, &shares);
+    let mut counted = select_counted(&log, excluded);
+    if drop_first && !counted.is_empty() {
+        counted.remove(0);
     }
-    Some(sums)
+    let mut sum = OpeningSum::new(usize::from(e.params.num_fields));
+    for p in &counted {
+        let pkg = by_digest.get(&p.digest)?;
+        let opening = check_share(&e.params, &e.matrix, e.index, &dk, pkg).ok()?;
+        sum.add(&opening).ok()?;
+    }
+    Some((counted_set_digest(&e.params.election_id, &counted), sum))
 }

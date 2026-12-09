@@ -11,9 +11,8 @@ use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
     CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CreateElection,
     CreateElectionResponse, ElectionInfo, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline,
-    FreezeResponse, LogResponse, MAX_BODY_BYTES, MAX_TALLY_PROOF_BYTES, ManifestResponse,
-    PackageStatus, ReadyResponse, ResultResponse, SubmitBatch, TallyProofResponse, WardensResponse,
-    decode, encode, routes,
+    FreezeResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse, PackageStatus, ReadyResponse,
+    ResultResponse, SubmitBatch, WardensResponse, decode, encode, routes,
 };
 
 use crate::error::SdkError;
@@ -249,31 +248,6 @@ impl HubClient {
             return Err(SdkError::InvalidInput("hub served another complaint"));
         }
         Ok(r.proof)
-    }
-
-    /// The tally proof of index `index`'s accepted partial; `None` without one (404).
-    pub async fn tally_proof(
-        &self,
-        id: &ElectionId,
-        index: u8,
-    ) -> Result<Option<Vec<u8>>, SdkError> {
-        let limit = MAX_TALLY_PROOF_BYTES + (1 << 20);
-        match self
-            .get_limited(&routes::tally_proof(id, index), limit)
-            .await
-        {
-            Ok(b) => {
-                let r: TallyProofResponse = decode(&b)?;
-                if r.index != index {
-                    return Err(SdkError::InvalidInput("tally proof for another index"));
-                }
-                Ok(Some(r.proof))
-            }
-            Err(SdkError::Api(e)) if e.code == wardens_protocol::wire::ErrorCode::NotFound => {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
     }
 
     /// `None` while the election is not closed (hub answers 404 `NotFound`).

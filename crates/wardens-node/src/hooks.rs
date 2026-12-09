@@ -18,18 +18,22 @@ pub type SeedHook = Arc<dyn Fn(ElectionId, [u8; 64]) + Send + Sync>;
 pub struct NodeHooks {
     /// Called with rho_i right after the seed file is durably written (AC-E9 byte search).
     pub on_seed_written: Option<SeedHook>,
-    /// Adds 1 to field 0 of the partial sums before signing (AC-E21).
+    /// Adds 1 to `S[0]` of the aggregate opening before signing (AC-E21).
     pub tamper_partial: bool,
+    /// Adds 1 to `R[0]` of the aggregate opening before signing.
+    pub tamper_partial_r: bool,
     pub crash_at: Option<NodeCrashPoint>,
     /// Ignores every KeyCeremonyRequest: no seed, no reply (AC-E15).
     pub ignore_ceremony: bool,
-    /// A lying warden: its Ready also lists the first final package, which opens.
+    /// A lying warden: its Ready also lists the first final package, which opens, and its
+    /// complaints skip the refusal of a seed that opens.
     pub list_openable: bool,
     /// A withholding warden: checks every freeze request but never acks one.
     pub withhold_freeze_ack: bool,
     /// Acks verified offers without opening the packages (as if it had been offline at their
     /// admission and caught up later).
     pub skip_custody_open: bool,
-    /// A lying warden: NACKs the first package of its first verified offer, which opens.
+    /// A lying warden: NACKs the first package of its first verified offer, which opens, and
+    /// its complaints skip the refusal of a seed that opens.
     pub nack_openable: bool,
 }

@@ -58,8 +58,6 @@ pub enum VerifyError {
     ResultMismatch,
     #[error("failed state claimed but the partials are consistent")]
     FailureNotProven,
-    #[error("a verified election needs a tally verifier and its tally evidence")]
-    TallyVerifierRequired,
     #[error("not a verified election")]
     NotVerifiedElection,
     #[error("no freeze certificate published")]
@@ -72,10 +70,9 @@ pub enum VerifyError {
     BatchDataMismatch(u32),
     #[error("batch {batch_no} position {position}: package does not parse")]
     MalformedPackage { batch_no: u32, position: u32 },
-    #[error("no tally proof for the partial of index {0}")]
-    MissingTallyProof(u8),
-    #[error("tally proof of index {index}: {reason}")]
-    TallyProof { index: u8, reason: String },
+    /// A published partial does not open its warden's commitment sum over the counted set.
+    #[error("aggregate of index {index}: {reason}")]
+    BadAggregate { index: u8, reason: String },
     #[error("index {0} published more than one partial or abstain")]
     DuplicateRecord(u8),
     #[error("batch {batch_no} position {position}: package digest or (voter_id, nonce) repeats")]

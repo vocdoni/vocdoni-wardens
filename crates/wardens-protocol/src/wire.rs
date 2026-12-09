@@ -20,7 +20,7 @@ use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (README
@@ -40,10 +40,7 @@ pub const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
 /// Cap on [`batch_bytes`] of one batch, in every election, so its catch-up
 /// `BatchResponse` (plus a certificate of at most 16 acks) stays below the 64 MiB body limit.
 pub const MAX_BATCH_BYTES: usize = 48 * 1024 * 1024;
-/// Largest tally proof. A proven partial (proof, sums, signature) stays under
-/// [`MAX_TRANSFER_BYTES`]; clients read `GET /tally-proofs/{index}` up to this size.
-pub const MAX_TALLY_PROOF_BYTES: usize = 512 * 1024 * 1024;
-/// Largest complaint proof (as the ballot proof cap).
+/// Largest complaint blob, claim and proof (as the ballot proof cap).
 pub const MAX_COMPLAINT_PROOF_BYTES: usize = 8 * 1024 * 1024;
 /// Batches queued per election, admission in progress included, before a submission waits.
 pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 16;
@@ -72,7 +69,6 @@ pub mod routes {
     pub const EXCLUSIONS: &str = "/v1/elections/{id}/exclusions";
     pub const RESULT: &str = "/v1/elections/{id}/result";
     pub const FREEZE: &str = "/v1/elections/{id}/freeze";
-    pub const TALLY_PROOF: &str = "/v1/elections/{id}/tally-proofs/{index}";
     pub const COMPLAINT: &str = "/v1/elections/{id}/complaints/{index}/{digest}";
     pub const READY: &str = "/v1/elections/{id}/readys/{index}";
     pub const READY_STATUS: &str = "/v1/elections/{id}/readys/{index}/status";
@@ -113,9 +109,6 @@ pub mod routes {
     }
     pub fn freeze(id: &ElectionId) -> String {
         format!("{}/freeze", election(id))
-    }
-    pub fn tally_proof(id: &ElectionId, index: u8) -> String {
-        format!("{}/tally-proofs/{index}", election(id))
     }
     pub fn complaint(id: &ElectionId, index: u8, digest: &[u8; 32]) -> String {
         format!("{}/complaints/{index}/{}", election(id), hex32(digest))
@@ -422,16 +415,12 @@ pub enum WardenToHub {
         detail: String,
     },
     FreezeAck(FreezeAck),
-    /// Verified elections: a partial signed with `create_proven` and its tally proof.
-    ProvenPartial {
-        partial: PartialResult,
-        proof: Vec<u8>,
-    },
     /// Verified elections, instead of `ExclusionReport`: the warden's signed list alone; each
     /// complaint proof travels as its own `Complaint`.
     Ready(Ready),
     Chunk(Chunk),
-    /// Verified elections: one complaint proof of warden `index` against package `digest`.
+    /// Verified elections: one complaint blob (claim and proof) of warden `index` against
+    /// package `digest`.
     Complaint {
         election_id: ElectionId,
         index: u8,
@@ -653,13 +642,6 @@ pub struct ReadyStatus {
     pub complete: bool,
     /// Listed packages whose complaint is not stored with the signed proof digest.
     pub missing: Vec<Digest>,
-}
-
-/// `GET /v1/elections/{id}/tally-proofs/{index}`: the proof of an accepted partial (404 without).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TallyProofResponse {
-    pub index: u8,
-    pub proof: Vec<u8>,
 }
 
 /// `GET /v1/elections/{id}/complaints/{index}/{digest}`: a complaint of a stored Ready.

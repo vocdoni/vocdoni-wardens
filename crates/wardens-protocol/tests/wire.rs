@@ -143,6 +143,24 @@ fn election_state_db_strings_round_trip() {
     assert_eq!(ElectionState::from_db_str("nope"), None);
 }
 
+/// `ν = 16`, 16 fields: 183,393 bytes.
+fn largest_package() -> usize {
+    use wardens_protocol::package::PackageLayout;
+    let n = PackageLayout { nu: 16, nf: 16 }.len();
+    assert_eq!(n, 183_393);
+    n
+}
+
+#[test]
+fn old_protocol_versions_are_refused() {
+    // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
+    // version 5 is the lattice tally, 1 to 4 were used before.
+    assert_eq!(PROTOCOL_VERSION, 5);
+    for old in 1..=4u16 {
+        assert_ne!(old, PROTOCOL_VERSION);
+    }
+}
+
 /// A full batch of real-size envelopes, filled with proofs up to `MAX_BATCH_BYTES` as
 /// `batch_bytes` counts it: the encoded offer and catch-up response, voter keys and
 /// signatures included, stay within the count and the transport limits.
@@ -150,15 +168,17 @@ fn election_state_db_strings_round_trip() {
 fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
     use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, WARDEN_SIG_LEN};
     use wardens_protocol::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
-    let k = DEFAULT_MAX_BATCH as usize;
-    // nu = 16, num_fields = 16: the largest package.
-    let package = vec![1u8; 97 + 16 * (1120 + 32 + 8 * 16)];
+    // nu = 16, num_fields = 16: the largest package. The byte cap binds before the count.
+    let package = vec![1u8; largest_package()];
     let keyed = BallotEnvelope {
         package,
         voter_pk: vec![2; USER_PK_LEN],
         voter_sig: vec![3; USER_SIG_LEN],
         validity_proof: Some(Vec::new()),
     };
+    let fit = (MAX_BATCH_BYTES - BATCH_FRAMING_BYTES) / envelope_bytes(&keyed);
+    let k = fit.min(DEFAULT_MAX_BATCH as usize);
+    assert!(k < DEFAULT_MAX_BATCH as usize, "{k}");
     let room = MAX_BATCH_BYTES - batch_bytes(&vec![keyed.clone(); k]);
     let mut envelopes = vec![keyed; k];
     for e in &mut envelopes {
@@ -218,7 +238,7 @@ fn the_largest_unverified_batch_and_its_response_fit_the_body_limit() {
     use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, WARDEN_SIG_LEN};
     use wardens_protocol::batch::{CustodyAck, CustodyCertificate, LogEntryInfo};
     let env = BallotEnvelope {
-        package: vec![1u8; 97 + 16 * (1120 + 32 + 8 * 16)],
+        package: vec![1u8; largest_package()],
         voter_pk: vec![2; USER_PK_LEN],
         voter_sig: vec![3; USER_SIG_LEN],
         validity_proof: None,

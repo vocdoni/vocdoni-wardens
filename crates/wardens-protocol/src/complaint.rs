@@ -1,14 +1,23 @@
-//! Proven complaints of verified elections (README "Verified tally"). A warden that cannot open
-//! its share of a final package proves so in zero knowledge and lists the package in its signed
+//! Proven complaints of verified elections (README "Verified tally"). A warden whose share of a
+//! final package does not open proves so in zero knowledge and lists the package in its signed
 //! `Ready`; a package is excluded only with such a proof. This repository ships no proof
 //! system; one implements both traits. Every public input is rebuilt by the checker from the
 //! logged package and the verified key set, never taken from the prover.
+//!
+//! A complaint is one blob (D7): `0x01 || seed || proof`, a proven decapsulation whose public
+//! seed does not open the commitment, or `0x02 || proof`, a proven malformed ciphertext, which
+//! excludes the package on its own (R14).
 use std::collections::BTreeSet;
 
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
-use wardens_crypto::{Ciphertext, Digest, KemSeed, WardenSigningKey, ballot_ctx, h};
+use wardens_crypto::lattice::{Commitment, Matrix, opens};
+use wardens_crypto::{
+    Ciphertext, Digest, KemDecapsKey, KemSeed, WardenSigningKey, ballot_ctx, h, lattice_seed,
+};
+use zeroize::Zeroize;
 
 use crate::ElectionId;
 use crate::encoding::Writer;
@@ -19,9 +28,14 @@ use crate::tags::{hash as ht, sig as st};
 use crate::tally::{FinalManifest, verify_warden_sig};
 use crate::wire::MAX_COMPLAINT_PROOF_BYTES;
 
+/// Blob tag of [`ComplaintClaim::Seed`].
+pub const CLAIM_SEED: u8 = 0x01;
+/// Blob tag of [`ComplaintClaim::Malformed`].
+pub const CLAIM_MALFORMED: u8 = 0x02;
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ComplaintError {
-    #[error("complaint proof over MAX_COMPLAINT_PROOF_BYTES")]
+    #[error("complaint blob over MAX_COMPLAINT_PROOF_BYTES")]
     TooLarge,
     #[error("no complaint verifier configured")]
     NoVerifier,
@@ -29,13 +43,55 @@ pub enum ComplaintError {
     Invalid(String),
     #[error("complaint prover failed: {0}")]
     Prover(String),
+    #[error("the claimed seed opens the commitment: no complaint")]
+    Opens,
+    #[error("malformed complaint blob")]
+    Blob,
 }
 
-/// Warden side. Proves, with the ML-KEM-768 decapsulation key of `seed` private, that warden
-/// `index`'s decapsulation of `ct` gives no `K` with `SHAKE256(76 02 04 i || K || ctx)[0..32]
-/// == h` (relation C1 of the proven-complaints design). `ek` is the warden's signed key.
+/// What a complaint proves about warden `i`'s slot. `Seed(s)`: FIPS 203 decapsulation of `ct_i`
+/// with the warden's key gives `K`, and `s = lattice_seed(K, ctx, i)`. `Malformed`: `ct_i` is
+/// not a valid encryption, whatever `K` its implicit rejection yields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComplaintClaim {
+    Seed([u8; 32]),
+    Malformed,
+}
+
+/// `0x01 || seed || proof` or `0x02 || proof`.
+pub fn encode_complaint(claim: &ComplaintClaim, proof: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(33 + proof.len());
+    match claim {
+        ComplaintClaim::Seed(s) => {
+            out.push(CLAIM_SEED);
+            out.extend_from_slice(s);
+        }
+        ComplaintClaim::Malformed => out.push(CLAIM_MALFORMED),
+    }
+    out.extend_from_slice(proof);
+    out
+}
+
+/// Strict decode of [`encode_complaint`]: a known tag, a whole seed, a non-empty proof.
+pub fn decode_complaint(blob: &[u8]) -> Result<(ComplaintClaim, &[u8]), ComplaintError> {
+    let (claim, proof) = match blob.split_first() {
+        Some((&CLAIM_SEED, rest)) => {
+            let (seed, proof) = rest.split_first_chunk::<32>().ok_or(ComplaintError::Blob)?;
+            (ComplaintClaim::Seed(*seed), proof)
+        }
+        Some((&CLAIM_MALFORMED, proof)) => (ComplaintClaim::Malformed, proof),
+        _ => return Err(ComplaintError::Blob),
+    };
+    if proof.is_empty() {
+        return Err(ComplaintError::Blob);
+    }
+    Ok((claim, proof))
+}
+
+/// Warden side. Proves, with the ML-KEM-768 decapsulation key of `seed` private, the claim it
+/// returns about warden `index`'s ciphertext `ct` (see [`ComplaintClaim`]). `ek` is the warden's
+/// signed key. Use it through [`prove_complaint`], which refuses to publish a false claim.
 pub trait ComplaintProver: Send + Sync {
-    #[allow(clippy::too_many_arguments)]
     fn prove(
         &self,
         params: &ElectionParams,
@@ -44,11 +100,10 @@ pub trait ComplaintProver: Send + Sync {
         ek: &[u8],
         ct: &Ciphertext,
         ctx: &Digest,
-        h: &Digest,
-    ) -> Result<Vec<u8>, ComplaintError>;
+    ) -> Result<(ComplaintClaim, Vec<u8>), ComplaintError>;
 }
 
-/// Hub, warden and verifier side of [`ComplaintProver`].
+/// Hub, warden and verifier side of [`ComplaintProver`]: the proof of `claim` alone.
 pub trait ComplaintVerifier: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn verify(
@@ -58,39 +113,85 @@ pub trait ComplaintVerifier: Send + Sync {
         ek: &[u8],
         ct: &Ciphertext,
         ctx: &Digest,
-        h: &Digest,
+        claim: &ComplaintClaim,
         proof: &[u8],
     ) -> Result<(), ComplaintError>;
 }
 
-/// `(ct_i, ctx, h_i)` of warden `index` in a parsed package; `None` outside the committee.
-pub fn complaint_inputs(index: u8, pkg: &Package) -> Option<(&Ciphertext, Digest, &Digest)> {
+/// `(ct_i, ctx, commitment_i)` of warden `index` in a parsed package; `None` outside the
+/// committee.
+pub fn complaint_inputs(index: u8, pkg: &Package) -> Option<(&Ciphertext, Digest, &Commitment)> {
     let i = usize::from(index).checked_sub(1)?;
     let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
-    Some((pkg.cts.get(i)?, ctx, pkg.h.get(i)?))
+    Some((pkg.cts.get(i)?, ctx, pkg.commitments.get(i)?))
 }
 
-/// `H("complaint-proof", proof)`: what a `Ready` signs for each complaint.
-pub fn complaint_digest(proof: &[u8]) -> Digest {
-    h(ht::COMPLAINT_PROOF, &[proof])
+/// `H("complaint-proof", blob)`: what a `Ready` signs for each complaint.
+pub fn complaint_digest(blob: &[u8]) -> Digest {
+    h(ht::COMPLAINT_PROOF, &[blob])
 }
 
-/// The size cap, then `verifier` (none: refused): the one entry point of hub, wardens and SDK.
+/// Warden `index`'s complaint blob against `pkg`. A `Seed` claim is published only when it is the
+/// warden's own decapsulated seed and does not open the commitment; a `Malformed` claim is
+/// published whatever its fallback key opens, and no key or seed of it is ever encoded.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_complaint(
+    prover: &dyn ComplaintProver,
+    params: &ElectionParams,
+    matrix: &Matrix,
+    index: u8,
+    seed: &KemSeed,
+    ek: &[u8],
+    pkg: &Package,
+) -> Result<Vec<u8>, ComplaintError> {
+    let (ct, ctx, c) = complaint_inputs(index, pkg)
+        .ok_or_else(|| ComplaintError::Invalid("index outside the committee".into()))?;
+    let (mut claim, proof) = prover.prove(params, index, seed, ek, ct, &ctx)?;
+    if let ComplaintClaim::Seed(s) = &mut claim {
+        let own = lattice_seed(&KemDecapsKey::from_seed(seed).decaps(ct), &ctx, index);
+        let refusal = if !bool::from(s.ct_eq(&*own)) {
+            Some(ComplaintError::Prover(
+                "seed claim is not the warden's decapsulation".into(),
+            ))
+        } else if opens(matrix, s, &c.t0) {
+            Some(ComplaintError::Opens)
+        } else {
+            None
+        };
+        if let Some(e) = refusal {
+            s.zeroize();
+            return Err(e);
+        }
+    }
+    Ok(encode_complaint(&claim, &proof))
+}
+
+/// The size cap, the blob, the proof (no verifier: refused), and for a `Seed` claim the public
+/// check that the seed does not open the commitment: the one entry point of hub, wardens and
+/// SDK. A `Malformed` claim excludes on its proof alone.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_complaint(
     verifier: Option<&dyn ComplaintVerifier>,
     params: &ElectionParams,
+    matrix: &Matrix,
     index: u8,
     ek: &[u8],
     pkg: &Package,
-    proof: &[u8],
+    blob: &[u8],
 ) -> Result<(), ComplaintError> {
-    if proof.len() > MAX_COMPLAINT_PROOF_BYTES {
+    if blob.len() > MAX_COMPLAINT_PROOF_BYTES {
         return Err(ComplaintError::TooLarge);
     }
+    let (claim, proof) = decode_complaint(blob)?;
     let verifier = verifier.ok_or(ComplaintError::NoVerifier)?;
-    let (ct, ctx, hi) = complaint_inputs(index, pkg)
+    let (ct, ctx, c) = complaint_inputs(index, pkg)
         .ok_or_else(|| ComplaintError::Invalid("index outside the committee".into()))?;
-    verifier.verify(params, index, ek, ct, &ctx, hi, proof)
+    if let ComplaintClaim::Seed(s) = &claim
+        && opens(matrix, s, &c.t0)
+    {
+        return Err(ComplaintError::Opens);
+    }
+    verifier.verify(params, index, ek, ct, &ctx, &claim, proof)
 }
 
 /// Warden `index` is still proving `remaining` complaints before it can sign its Ready. Sent on
@@ -103,15 +204,17 @@ pub struct ReadyProgress {
     pub remaining: u32,
 }
 
-/// One complaint: `proof` hashes to the digest signed in `entry` and verifies against `ek`
+/// One complaint: `blob` hashes to the digest signed in `entry` and verifies against `ek`
 /// (warden `index`'s key from a verified key set) and the logged package `pkg`.
+#[allow(clippy::too_many_arguments)]
 pub fn check_entry(
     params: &ElectionParams,
+    matrix: &Matrix,
     index: u8,
     entry: &ReadyEntry,
     ek: &[u8],
     pkg: &Package,
-    proof: &[u8],
+    blob: &[u8],
     verifier: Option<&dyn ComplaintVerifier>,
 ) -> Result<(), TallyError> {
     let bad = |reason: &dyn core::fmt::Display| TallyError::BadComplaint {
@@ -119,10 +222,10 @@ pub fn check_entry(
         digest: entry.digest,
         reason: reason.to_string(),
     };
-    if complaint_digest(proof) != entry.proof_digest {
+    if complaint_digest(blob) != entry.proof_digest {
         return Err(bad(&"proof is not the signed one"));
     }
-    verify_complaint(verifier, params, index, ek, pkg, proof).map_err(|e| bad(&e))
+    verify_complaint(verifier, params, matrix, index, ek, pkg, blob).map_err(|e| bad(&e))
 }
 
 /// One listed package of a [`Ready`] and the digest of its complaint proof.

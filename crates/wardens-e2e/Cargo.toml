@@ -1,6 +1,6 @@
 [package]
 name = "wardens-e2e"
-description = "End-to-end tests of the masked Shamir wardens PoC: real hub and wardens over localhost"
+description = "End-to-end tests of the Shamir wardens PoC with lattice commitments: real hub and wardens over localhost"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

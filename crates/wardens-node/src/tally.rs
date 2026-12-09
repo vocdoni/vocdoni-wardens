@@ -1,6 +1,5 @@
-//! D7.2 exclusion report, D7.5 sit-out rule and partial sums, D7.8 publish-once, and the
-//! verified-mode Ready with its complaints, freeze ack and proven partial (README "Verified
-//! tally").
+//! D7.2 exclusion report, D7.5 sit-out rule and aggregate openings, D7.8 publish-once, and the
+//! verified-mode Ready with its complaints and freeze ack (README "Verified tally").
 //!
 //! [`publish`] holds the crate's single call of `store::publish_once`: the signed output is
 //! committed before the caller gets the bytes, and the stored bytes are what is sent, unchanged,
@@ -10,22 +9,26 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures_util::StreamExt;
-use wardens_crypto::{Digest, Fp, KemDecapsKey, SharedKey, os_rng};
+#[cfg(feature = "test-hooks")]
+use wardens_crypto::Fp;
+#[cfg(feature = "test-hooks")]
+use wardens_crypto::lattice::Opening;
+use wardens_crypto::lattice::{Matrix, OpeningSum};
+use wardens_crypto::{Digest, KemDecapsKey, os_rng};
 use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry};
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::package::{open_share_keyed, parse_package};
+use wardens_protocol::package::{check_share, parse_package};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
-    accumulate, final_digests, select_counted,
+    final_digests, select_counted,
 };
-use wardens_protocol::tally_proof::{TallyEntry, TallyProver};
-use wardens_protocol::wire::{
-    ErrorCode, FreezeSummary, MAX_TALLY_PROOF_BYTES, WardenToHub, decode, encode, hex32,
-};
+use wardens_protocol::validator::MAX_PROOF_THREADS;
+use wardens_protocol::wire::{ErrorCode, FreezeSummary, WardenToHub, decode, encode, hex32};
+#[cfg(feature = "test-hooks")]
 use zeroize::Zeroizing;
 
 use crate::error::NodeError;
@@ -55,63 +58,84 @@ fn publish(
     core.with_db(|c| store::publish_once(c, eid, kind, sign))
 }
 
-/// Private and public inputs of a tally proof, one per counted package in order.
-#[derive(Default)]
-struct Witness {
-    entries: Vec<TallyEntry>,
-    keys: Vec<SharedKey>,
-}
+/// Counted packages read and opened per round at the tally: bounds the openings held at once.
+pub const REOPEN_CHUNK: usize = 256;
 
-/// Re-opens every counted package (D8: shares are recomputed, never stored) and sums the
-/// shares, filling `witness` if given. `None` if a package is missing or no longer opens: the
-/// caller then abstains. The sums stay in zeroizing memory until the caller drops them.
+/// Re-decapsulates every counted package (R3: no per-package secret is stored) and checks its
+/// opening, a chunk at a time on up to `MAX_PROOF_THREADS` threads, then adds the openings in log
+/// order. `None` if a package is missing or no longer opens: the caller then abstains. Openings
+/// and the sum zeroize when dropped, on every exit.
 fn reopen_sum(
     core: &Core,
     row: &ElectionRow,
+    matrix: &Matrix,
     counted: &[LoggedPackage],
-    mut witness: Option<&mut Witness>,
-) -> Result<Option<Zeroizing<Vec<Fp>>>, NodeError> {
+) -> Result<Option<OpeningSum>, NodeError> {
     let (eid, params, index) = (&row.election_id, &row.params, row.my_index);
     let seed = core
         .load_seed(row)?
         .ok_or_else(|| NodeError::refused(ErrorCode::InvalidState, "seed already destroyed"))?;
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
-    // Zeroized on every exit: a sum over a strict prefix of `C` must not linger (D7.8).
-    let mut sums = Zeroizing::new(vec![Fp::ZERO; usize::from(params.num_fields)]);
-    for p in counted {
-        let (n, pos) = (p.batch_no, p.position);
-        let Some(bytes) = core.with_db(|c| store::package_bytes(c, eid, n, pos))? else {
-            return Ok(None);
-        };
-        let Ok(pkg) = parse_package(params, &bytes) else {
-            return Ok(None);
-        };
-        let Ok((shares, key)) = open_share_keyed(params, index, &dk, &pkg) else {
-            return Ok(None);
-        };
-        accumulate(&mut sums, &shares);
-        if let Some(w) = witness.as_deref_mut() {
-            let Some(entry) = TallyEntry::from_package(params, index, &pkg) else {
+    let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
+    // A sum over a strict prefix of `C` must not linger (D7.8).
+    let mut sum = OpeningSum::new(usize::from(params.num_fields));
+    for chunk in counted.chunks(REOPEN_CHUNK) {
+        let bytes = core.with_db(|c| {
+            chunk
+                .iter()
+                .map(|p| store::package_bytes(c, eid, p.batch_no, p.position))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let openings = wardens_protocol::parallel::map(&bytes, threads, |b| {
+            let pkg = parse_package(params, b.as_deref()?).ok()?;
+            check_share(params, matrix, index, &dk, &pkg).ok()
+        });
+        for opening in &openings {
+            let Some(opening) = opening else {
                 return Ok(None);
             };
-            w.entries.push(entry);
-            w.keys.push(key);
+            sum.add(opening).map_err(|e| {
+                NodeError::refused(ErrorCode::Internal, format!("opening sum: {e}"))
+            })?;
         }
     }
-    Ok(Some(sums))
+    Ok(Some(sum))
 }
 
-/// The tally inputs of one publication; `proving` is set in verified elections.
+/// Test hook: adds an opening of `S[0] = 1` (`tamper_partial`) or `R[0] = 1`
+/// (`tamper_partial_r`) to the sum before it is signed.
+#[cfg(feature = "test-hooks")]
+fn tamper(core: &Core, sum: &mut OpeningSum, lanes: usize) -> Result<(), NodeError> {
+    let (s, r) = (core.hooks.tamper_partial, core.hooks.tamper_partial_r);
+    if !s && !r {
+        return Ok(());
+    }
+    let mut delta = Opening {
+        s: Zeroizing::new(vec![Fp::ZERO; lanes]),
+        r: Zeroizing::new(vec![0; wardens_crypto::lattice::R_LEN]),
+    };
+    if let (true, Some(x)) = (s, delta.s.first_mut()) {
+        *x = Fp::from(1u8);
+    }
+    if let (true, Some(x)) = (r, delta.r.first_mut()) {
+        *x = 1;
+    }
+    sum.add(&delta)
+        .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))
+}
+
+/// The tally inputs of one publication; in a verified election, the counted set of the acked
+/// freeze.
 struct TallyInputs {
     manifest_head: Digest,
     exclusion_digest: Digest,
     excluded: Vec<Digest>,
-    proving: Option<(Arc<dyn TallyProver>, Digest)>,
+    acked_counted_set: Option<Digest>,
 }
 
-/// D7.5 over the counted set, then D7.8 publish-once: a partial sum (proven in a verified
-/// election) if every counted package opens here, else an abstain. Runs on the blocking pool.
+/// D7.5 over the counted set, then D7.8 publish-once: the aggregate opening of the counted set
+/// if every counted package opens here, else an abstain. Runs on the blocking pool.
 fn tally_and_publish(
     core: &Core,
     row: &ElectionRow,
@@ -122,7 +146,7 @@ fn tally_and_publish(
         manifest_head,
         exclusion_digest,
         excluded,
-        proving,
+        acked_counted_set,
     } = inputs;
     let t = Instant::now();
     let log = core.with_db(|c| store::logged_packages(c, &eid))?;
@@ -133,9 +157,8 @@ fn tally_and_publish(
     let packages: Vec<LoggedPackage> = log.into_iter().map(|(p, _)| p).collect();
     let x: BTreeSet<Digest> = excluded.into_iter().collect();
     let counted = select_counted(&packages, &x);
-    if let Some((_, acked)) = &proving
-        && counted_set_digest(&eid, &counted) != *acked
-    {
+    let counted_set = counted_set_digest(&eid, &counted);
+    if acked_counted_set.is_some_and(|acked| acked != counted_set) {
         return Err(NodeError::Verify(
             "local counted set differs from the acked freeze".into(),
         ));
@@ -144,17 +167,17 @@ fn tally_and_publish(
     let all_ok = counted
         .iter()
         .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
-    let mut witness = proving.as_ref().map(|_| Witness::default());
-    let sums = if all_ok {
-        let sums = reopen_sum(core, row, &counted, witness.as_mut())?;
-        if sums.is_none() {
+    let sum = if all_ok {
+        let matrix = core.matrix(&row.params)?;
+        let sum = reopen_sum(core, row, &matrix, &counted)?;
+        if sum.is_none() {
             tracing::error!(election = %hex32(&eid), "a counted ok package no longer opens; abstaining");
         }
-        sums
+        sum
     } else {
         None
     };
-    let bytes = match sums {
+    let bytes = match sum {
         None => publish(core, &eid, OutputKind::Abstain, || {
             Abstain::create(
                 eid,
@@ -168,60 +191,23 @@ fn tally_and_publish(
             .map_err(|e| StoreError::Sign(e.to_string()))
         })?,
         #[allow(unused_mut)]
-        Some(mut sums) => {
+        Some(mut sum) => {
             #[cfg(feature = "test-hooks")]
-            if core.hooks.tamper_partial
-                && let Some(s0) = sums.first_mut()
-            {
-                *s0 += Fp::from(1u8);
-            }
-            match (proving, witness) {
-                (Some((prover, csd)), Some(w)) => {
-                    let slots = core.budget.acquire(core.budget.tally_weight());
-                    let proof = prover
-                        .prove(&row.params, index, &csd, &w.entries, &w.keys, &sums)
-                        .map_err(|e| NodeError::refused(ErrorCode::Internal, e.to_string()))?;
-                    drop(slots);
-                    drop(w);
-                    if proof.len() > MAX_TALLY_PROOF_BYTES {
-                        return Err(NodeError::refused(
-                            ErrorCode::Internal,
-                            "tally proof over MAX_TALLY_PROOF_BYTES; publishing nothing",
-                        ));
-                    }
-                    publish(core, &eid, OutputKind::Partial, || {
-                        PartialResult::create_proven(
-                            eid,
-                            index,
-                            manifest_head,
-                            exclusion_digest,
-                            csd,
-                            &proof,
-                            &sums,
-                            &core.sk,
-                            &mut os_rng(),
-                        )
-                        .map(|partial| WardenToHub::ProvenPartial {
-                            partial,
-                            proof: proof.clone(),
-                        })
-                        .map_err(|e| StoreError::Sign(e.to_string()))
-                    })?
-                }
-                _ => publish(core, &eid, OutputKind::Partial, || {
-                    PartialResult::create(
-                        eid,
-                        index,
-                        manifest_head,
-                        exclusion_digest,
-                        &sums,
-                        &core.sk,
-                        &mut os_rng(),
-                    )
-                    .map(WardenToHub::PartialResult)
-                    .map_err(|e| StoreError::Sign(e.to_string()))
-                })?,
-            }
+            tamper(core, &mut sum, usize::from(row.params.num_fields))?;
+            publish(core, &eid, OutputKind::Partial, || {
+                PartialResult::create(
+                    eid,
+                    index,
+                    manifest_head,
+                    exclusion_digest,
+                    counted_set,
+                    &sum,
+                    &core.sk,
+                    &mut os_rng(),
+                )
+                .map(WardenToHub::PartialResult)
+                .map_err(|e| StoreError::Sign(e.to_string()))
+            })?
         }
     };
     core.metrics.tallied(t.elapsed());
@@ -266,6 +252,8 @@ fn ready_or_progress(
                 digest: *d,
                 proof_digest,
             }),
+            // Refused by the prover (it opens): not listed, and this warden abstains.
+            None if core.with_db(|c| store::complaint_skipped(c, &eid, d))? => {}
             None => missing += 1,
         }
     }
@@ -507,7 +495,7 @@ impl<A: HubApi> Node<A> {
             manifest_head,
             exclusion_digest,
             excluded,
-            proving: None,
+            acked_counted_set: None,
         };
         let bytes = blocking(move || tally_and_publish(&core, &row, inputs)).await?;
         #[cfg(feature = "test-hooks")]
@@ -662,7 +650,7 @@ impl<A: HubApi> Node<A> {
         let eks = Arc::new(self.verified_eks(row).await?);
         let core = self.core.clone();
         let (r, params) = (req.clone(), row.params.clone());
-        let (freeze, opens) = blocking(move || {
+        let (freeze, opens, matrix) = blocking(move || {
             let log = core.with_db(|c| store::logged_packages(c, &eid))?;
             let packages: Vec<LoggedPackage> = log.iter().map(|(p, _)| *p).collect();
             let cx = FreezeContext {
@@ -680,7 +668,7 @@ impl<A: HubApi> Node<A> {
             let opens = select_counted(&packages, &r.set.as_set())
                 .iter()
                 .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
-            Ok((freeze, opens))
+            Ok((freeze, opens, core.matrix(&params)?))
         })
         .await?;
         // One valid complaint per excluded package is enough (the hub checked every one and
@@ -707,7 +695,7 @@ impl<A: HubApi> Node<A> {
             .collect();
         let mut checks = futures_util::stream::iter(todo)
             .map(|(d, listings)| {
-                let (eks, params) = (eks.clone(), row.params.clone());
+                let (eks, params, matrix) = (eks.clone(), row.params.clone(), matrix.clone());
                 async move {
                     let mut last = None;
                     for (i, e) in listings {
@@ -722,7 +710,12 @@ impl<A: HubApi> Node<A> {
                                 continue;
                             }
                         };
-                        let (core, eks, params) = (self.core.clone(), eks.clone(), params.clone());
+                        let (core, eks, params, matrix) = (
+                            self.core.clone(),
+                            eks.clone(),
+                            params.clone(),
+                            matrix.clone(),
+                        );
                         let r = blocking(move || {
                             let bytes = core
                                 .with_db(|c| {
@@ -736,7 +729,7 @@ impl<A: HubApi> Node<A> {
                                 .and_then(|k| eks.get(k))
                                 .ok_or_else(|| NodeError::Verify("index".into()))?;
                             let verifier = core.complaint_verifier.as_deref();
-                            check_entry(&params, i, &e, ek, &pkg, &proof, verifier)
+                            check_entry(&params, &matrix, i, &e, ek, &pkg, &proof, verifier)
                                 .map_err(|x| NodeError::Verify(x.to_string()))?;
                             locked(&core.checked_complaints).insert(key);
                             Ok(())
@@ -851,10 +844,9 @@ impl<A: HubApi> Node<A> {
         Ok(Outcome::Reply(decode(&bytes)?))
     }
 
-    /// Publishes the proven partial sum or abstain only under a quorum certificate over the
+    /// Publishes the aggregate opening or abstain only under a quorum certificate over the
     /// freeze this warden acked, or, without an ack, over the hub's freeze request once this
-    /// warden has checked it. Without a tally prover nothing is published; with an empty
-    /// counted set nothing is needed.
+    /// warden has checked it. With an empty counted set nothing is needed.
     pub(crate) async fn on_freeze_certificate(
         &self,
         cert: &FreezeCertificate,
@@ -913,13 +905,6 @@ impl<A: HubApi> Node<A> {
         if freeze.counted_set_digest == counted_set_digest(&eid, &[]) {
             return Ok(Outcome::Silent);
         }
-        let prover = self.core.tally_prover.clone().ok_or_else(|| {
-            tracing::error!(election = %hex32(&eid), "no tally prover configured; publishing nothing");
-            NodeError::refused(
-                ErrorCode::InvalidState,
-                "no tally prover configured; publishing nothing",
-            )
-        })?;
         self.ensure_at_manifest(eid, freeze.batch_count, freeze.manifest_head)
             .await?;
         self.open_all(eid).await?;
@@ -938,10 +923,10 @@ impl<A: HubApi> Node<A> {
             manifest_head,
             exclusion_digest,
             excluded,
-            proving: Some((prover, freeze.counted_set_digest)),
+            acked_counted_set: Some(freeze.counted_set_digest),
         };
         let bytes = blocking(move || tally_and_publish(&core, &row, inputs)).await?;
-        tracing::info!(election = %hex32(&eid), "proven tally output published");
+        tracing::info!(election = %hex32(&eid), "verified tally output published");
         Ok(Outcome::Reply(decode(&bytes)?))
     }
 }

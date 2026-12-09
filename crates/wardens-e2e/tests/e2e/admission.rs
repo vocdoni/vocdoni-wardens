@@ -10,9 +10,9 @@ use wardens_sdk::SdkError;
 
 use crate::harness::*;
 
-/// Offset of `voter_id` and of the first field element in a CanonicalPackage (D4).
+/// Offset of `voter_id` and of warden 1's `t0` (after `ct_1`) in a CanonicalPackage.
 const VOTER_ID_AT: usize = 1 + 32;
-const E_AT: usize = 1 + 32 + 32 + 32;
+const T0_AT: usize = 97 + 1088;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac_e11_admission_specific_errors() {
@@ -107,7 +107,7 @@ async fn ac_e11_admission_specific_errors() {
     // Reused (voter_id, nonce) with different bytes: against the log, and within one batch.
     let reuse = |k: usize| {
         let mut pkg = fresh(k).package;
-        pkg[E_AT] ^= 1;
+        pkg[T0_AT] ^= 1;
         resign(pkg, u32::try_from(k).unwrap())
     };
     assert_eq!(

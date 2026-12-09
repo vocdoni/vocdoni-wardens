@@ -26,7 +26,6 @@ pub mod session;
 pub mod state;
 pub mod tags;
 pub mod tally;
-pub mod tally_proof;
 pub mod transfer;
 pub mod validator;
 pub mod wire;

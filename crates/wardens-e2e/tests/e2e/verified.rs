@@ -32,14 +32,11 @@ pub fn timeouts(ack: Duration) -> HubTimeouts {
     }
 }
 
-/// Hub and wardens all check the test ballot proofs; wardens prove their sums and the hub
-/// checks those proofs.
+/// Hub and wardens all check the test ballot proofs and the test complaint pair.
 pub fn verified_cluster(n: usize, ack: Duration) -> ClusterConfig {
     ClusterConfig {
         hub_validator: digest_validator(),
         node_validator: digest_validator(),
-        hub_tally_verifier: witness_verifier(),
-        node_prover: witness_prover(),
         complaints: true,
         ..ClusterConfig::new(n, timeouts(ack))
     }
@@ -174,11 +171,11 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_altered_e_is_refused_by_the_wardens() {
+async fn verified_altered_ct_is_refused_by_the_wardens() {
     let c = Cluster::start(
-        "v-altered-e",
+        "v-altered-ct",
         ClusterConfig {
-            alter_offered_e: true,
+            alter_offered_ct: true,
             ..verified_cluster(3, Duration::from_secs(5))
         },
     )

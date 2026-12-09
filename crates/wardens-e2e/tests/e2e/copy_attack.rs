@@ -1,16 +1,18 @@
 //! AC-E22 copy attack: replaying another voter's package. Unchanged, admission refuses it
 //! (`VoterIdMismatch`); rewritten with the attacker's voter_id and re-signed, it opens at no
-//! warden (`h_i` and the masks bind voter_id), lands in X and counts nothing.
+//! warden (the seeds bind voter_id), lands in X and counts nothing.
 use std::time::Duration;
 
 use wardens_crypto::os_rng;
 use wardens_hub::HubTimeouts;
 use wardens_protocol::package::{BallotEnvelope, pkg_digest};
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::wire::PackageStatus;
 use wardens_protocol::wire::{AdmissionError, ErrorCode};
 use wardens_sdk::SdkError;
 
 use crate::harness::*;
+use crate::verified::{verified_cluster, verified_election};
 
 const VOTER_ID_AT: usize = 1 + 32;
 
@@ -90,5 +92,53 @@ async fn ac_e22_copy_attack() {
     assert_eq!(r.result.unwrap().tally, expected, "the copy added a vote");
     let out = c.assert_verified(&e, &expected).await;
     assert_eq!(out.excluded, 1);
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_attack_complaint_is_upheld_and_victim_counted() {
+    // Verified election: the attacker's rewritten copy carries a valid ballot proof for its own
+    // package, but its seeds bind the voter id, so every warden NACKs it and proves a complaint
+    // (a public seed mismatch). The hub rejects the package; the victim's vote counts once.
+    let c = Cluster::start("e22-verified", verified_cluster(3, Duration::from_secs(20))).await;
+    let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
+    let honest: Vec<Vote> = (0..9).map(|n| (n, vec![1])).collect();
+    let ballots = with_proofs(build_ballots(&e.keys, &honest).await);
+    let mut pkg = ballots[0].package.clone();
+    pkg[VOTER_ID_AT..VOTER_ID_AT + 32].copy_from_slice(&voter_vid(9));
+    let mut copy = BallotEnvelope::sign(pkg, &voter_sk(9), &mut os_rng()).unwrap();
+    copy.validity_proof = Some(test_proof(&copy.package));
+    let copy_package = copy.package.clone();
+    let digest = pkg_digest(&copy.package);
+    let mut batch = ballots.clone();
+    batch.push(copy);
+    let r = c.submit(&e, batch).await;
+    assert_eq!(r.quarantined, vec![digest]);
+
+    let status = wait_until("the copy rejected", sc(Duration::from_secs(60)), || async {
+        match c.client().package_status(&e.id, &digest).await.ok()? {
+            s @ PackageStatus::Rejected { .. } => Some(s),
+            _ => None,
+        }
+    })
+    .await;
+    let PackageStatus::Rejected { index, proof } = status else {
+        unreachable!()
+    };
+    wardens_sdk::verify_rejection(
+        &e.keys,
+        &copy_package,
+        index,
+        &proof,
+        c.complaint_verifier().as_ref(),
+    )
+    .expect("the rejection is checkable");
+    c.close(&e).await;
+    let r = c.wait_terminal(&e.id, sc(Duration::from_secs(60))).await;
+    assert_eq!(r.state, ElectionState::Finished, "{r:?}");
+    let expected = expected_tally(1, &honest, &[]);
+    assert_eq!(expected, vec![9]);
+    assert_eq!(r.result.unwrap().tally, expected, "victim counted once");
+    c.assert_verified(&e, &expected).await;
     c.shutdown().await;
 }

@@ -1,0 +1,158 @@
+/work/security-exact.sage.py:11: DeprecationWarning: Use sage.version.version instead.
+See https://github.com/sagemath/sage/issues/39015 for details.
+  print("SAGE", version(), flush=True)
+SAGE SageMath version 10.10, Release Date: 2026-09-28
+usvp                 :: rop: ≈2^200.3, red: ≈2^200.3, δ: 1.002989, β: 599, d: 4605, tag: usvp
+bdd                  :: rop: ≈2^198.6, red: ≈2^198.3, svp: ≈2^196.4, β: 592, η: 627, d: 4608, tag: bdd
+dual                 :: rop: ≈2^203.8, mem: ≈2^135.4, m: 1536, β: 608, d: 4608, ↻: 1, tag: dual
+dual_hybrid          :: rop: ≈2^171.9, red: ≈2^171.9, guess: ≈2^160.6, β: 492, p: 24, ζ: 10, t: 20, β': 500, N: ≈2^102.5, m: ≈2^11.6
+EXACT LWE 4 {'usvp': 200.255716, 'bdd': 198.643504, 'bdd_hybrid': 198.643504, 'bdd_mitm_hybrid': 441.942248, 'dual': 203.816917, 'dual_hybrid': 171.908788}
+DETAIL LWE 4 usvp          rop: ≈2^200.3
+         red: ≈2^200.3
+           δ: 1.002989
+           β:      599
+           d:     4605
+         tag:     usvp
+DETAIL LWE 4 bdd          rop: ≈2^198.6
+         red: ≈2^198.3
+         svp: ≈2^196.4
+           β:      592
+           η:      627
+           d:     4608
+         tag:      bdd
+DETAIL LWE 4 bdd_hybrid          rop: ≈2^198.6
+         red: ≈2^198.3
+         svp: ≈2^196.4
+           β:      592
+           η:      627
+           ζ:        0
+         |S|:        1
+           d:     4608
+        prob:      1.0
+           ↻:        1
+         tag:   hybrid
+DETAIL LWE 4 bdd_mitm_hybrid          rop: ≈2^441.9
+         red: ≈2^441.9
+         svp: ≈2^266.0
+           β:      599
+           η:        2
+           ζ:        0
+         |S|:        1
+           d:     4608
+        prob: ≈2^-239.5
+           ↻: ≈2^241.7
+         tag:   hybrid
+DETAIL LWE 4 dual          rop: ≈2^203.8
+         mem: ≈2^135.4
+           m:     1536
+           β:      608
+           d:     4608
+           ↻:        1
+         tag:     dual
+DETAIL LWE 4 dual_hybrid          rop: ≈2^171.9
+         red: ≈2^171.9
+       guess: ≈2^160.6
+           β:      492
+           p:       24
+           ζ:       10
+           t:       20
+          β':      500
+           N: ≈2^102.5
+           m: ≈2^11.6
+usvp                 :: rop: ≈2^189.7, red: ≈2^189.7, δ: 1.003135, β: 561, d: 4606, tag: usvp
+bdd                  :: rop: ≈2^188.2, red: ≈2^188.0, svp: ≈2^185.5, β: 555, η: 588, d: 4608, tag: bdd
+dual                 :: rop: ≈2^192.9, mem: ≈2^127.6, m: 1536, β: 569, d: 4608, ↻: 1, tag: dual
+dual_hybrid          :: rop: ≈2^165.6, red: ≈2^165.6, guess: ≈2^149.6, β: 469, p: 9, ζ: 10, t: 30, β': 479, N: ≈2^99.4, m: ≈2^11.6
+EXACT LWE 2 {'usvp': 189.674424, 'bdd': 188.238935, 'bdd_hybrid': 188.238935, 'bdd_mitm_hybrid': 412.488632, 'dual': 192.906604, 'dual_hybrid': 165.601888}
+DETAIL LWE 2 usvp          rop: ≈2^189.7
+         red: ≈2^189.7
+           δ: 1.003135
+           β:      561
+           d:     4606
+         tag:     usvp
+DETAIL LWE 2 bdd          rop: ≈2^188.2
+         red: ≈2^188.0
+         svp: ≈2^185.5
+           β:      555
+           η:      588
+           d:     4608
+         tag:      bdd
+DETAIL LWE 2 bdd_hybrid          rop: ≈2^188.2
+         red: ≈2^188.0
+         svp: ≈2^185.5
+           β:      555
+           η:      588
+           ζ:        0
+         |S|:        1
+           d:     4608
+        prob:      1.0
+           ↻:        1
+         tag:   hybrid
+DETAIL LWE 2 bdd_mitm_hybrid          rop: ≈2^412.5
+         red: ≈2^412.5
+         svp: ≈2^247.2
+           β:      561
+           η:        2
+           ζ:        0
+         |S|:        1
+           d:     4608
+        prob: ≈2^-220.6
+           ↻: ≈2^222.8
+         tag:   hybrid
+DETAIL LWE 2 dual          rop: ≈2^192.9
+         mem: ≈2^127.6
+           m:     1536
+           β:      569
+           d:     4608
+           ↻:        1
+         tag:     dual
+DETAIL LWE 2 dual_hybrid          rop: ≈2^165.6
+         red: ≈2^165.6
+       guess: ≈2^149.6
+           β:      469
+           p:        9
+           ζ:       10
+           t:       30
+          β':      479
+           N: ≈2^99.4
+           m: ≈2^11.6
+lattice  :: rop: ≈2^282.3, red: ≈2^281.2, sieve: ≈2^281.3, β: 889, η: 873, ζ: 0, d: 4608, prob: 1, ↻: 1, tag: infinity
+EXACT SIS 1000000 +Infinity bound 254000000.0 bits {'lattice': 282.278202}
+DETAIL SIS 1000000 +Infinity lattice          rop: ≈2^282.3
+         red: ≈2^281.2
+       sieve: ≈2^281.3
+           β:      889
+           η:      873
+           ζ:        0
+           d:     4608
+        prob:        1
+           ↻:        1
+         tag: infinity
+lattice  :: rop: ≈2^253.0, red: ≈2^253.0, δ: 1.002444, β: 788, d: 4608, tag: euclidean
+EXACT SIS 1000000 2 bound 17242091752.452778 bits {'lattice': 252.981087}
+DETAIL SIS 1000000 2 lattice          rop: ≈2^253.0
+         red: ≈2^253.0
+           δ: 1.002444
+           β:      788
+           d:     4608
+         tag: euclidean
+lattice  :: rop: ≈2^223.5, red: ≈2^222.6, sieve: ≈2^222.4, β: 679, η: 674, ζ: 0, d: 4608, prob: 1, ↻: 1, tag: infinity
+EXACT SIS 10000000 +Infinity bound 2540000000.0 bits {'lattice': 223.486294}
+DETAIL SIS 10000000 +Infinity lattice          rop: ≈2^223.5
+         red: ≈2^222.6
+       sieve: ≈2^222.4
+           β:      679
+           η:      674
+           ζ:        0
+           d:     4608
+        prob:        1
+           ↻:        1
+         tag: infinity
+lattice  :: rop: ≈2^203.2, red: ≈2^203.2, δ: 1.002950, β: 610, d: 4389, tag: euclidean
+EXACT SIS 10000000 2 bound 172420917524.52777 bits {'lattice': 203.23996}
+DETAIL SIS 10000000 2 lattice          rop: ≈2^203.2
+         red: ≈2^203.2
+           δ: 1.002950
+           β:      610
+           d:     4389
+         tag: euclidean

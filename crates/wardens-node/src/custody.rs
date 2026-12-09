@@ -17,7 +17,7 @@ use wardens_protocol::{ElectionId, VoterId};
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
 use crate::store::{self, ElectionRow, PackageRow};
-use crate::{After, Core, Handled, Node, Outcome, blocking, open_one};
+use crate::{After, Core, Handled, Node, Outcome, blocking, check_one};
 
 /// `voter_id` from the CanonicalPackage header (bytes 33..65). A package too short to hold one
 /// is stored with a zero id; it cannot parse, so it is `bad_transport` at every warden.
@@ -79,10 +79,11 @@ fn nack_unopenable(
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
     let (params, index) = (&row.params, row.my_index);
+    let matrix = core.matrix(params)?;
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     #[allow(unused_mut)]
     let mut opens = wardens_protocol::parallel::map(rows, threads, |r| {
-        open_one(params, index, &dk, &r.bytes).is_some()
+        check_one(params, &matrix, index, &dk, &r.bytes)
     });
     // The lying warden lies once, about the first package of its first offer.
     #[cfg(feature = "test-hooks")]

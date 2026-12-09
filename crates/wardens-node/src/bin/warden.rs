@@ -12,7 +12,7 @@ use wardens_protocol::params::{TrustedWardens, parse_warden_list};
 use wardens_protocol::wire::hex32;
 
 #[derive(Parser)]
-#[command(name = "warden", about = "Masked Shamir wardens PoC: warden node")]
+#[command(name = "warden", about = "Wardens PoC: warden node")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

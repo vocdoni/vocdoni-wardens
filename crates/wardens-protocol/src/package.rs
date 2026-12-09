@@ -1,25 +1,28 @@
-//! CanonicalPackage v3: build (voter), parse (hub, warden), open (warden) (D4).
+//! CanonicalPackage v5: build (voter), parse (hub, warden), check (warden) (D4). Each warden's
+//! slot holds its ML-KEM ciphertext and a lattice commitment to its shares, whose opening seed
+//! derives from the encapsulated key.
 use core::ops::Range;
 
-use rand_core::CryptoRng;
+use rand_core::{CryptoRng, Infallible, TryCryptoRng, TryRng};
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
+use wardens_crypto::lattice::{
+    Commitment, LatticeError, Matrix, Opening, T0_BYTES, check, commit, expand_r, kat_digest,
+};
 use wardens_crypto::{
-    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, SharedKey, UserSigningKey, ballot_ctx, h,
-    share_with_coeffs, warden_stream,
+    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, KemSeed, UserSigningKey, ballot_ctx, h,
+    lattice_seed, share_with_coeffs,
 };
 use zeroize::Zeroizing;
 
 use crate::ceremony::VerifiedKeySet;
 use crate::encoding::{Reader, Writer};
-use crate::error::{OpenError, PackageError};
-use crate::params::ElectionParams;
+use crate::error::{DecodeError, OpenError, PackageError};
+use crate::params::{ElectionParams, PARAMS_VERSION};
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId};
 
-/// One SHAKE256 stream per warden gives its masks and `h_i` ([`warden_stream`] over
-/// [`ballot_ctx`]); parse refuses any other version.
-pub const PACKAGE_VERSION: u8 = 3;
+/// Lattice-commitment packages; parse refuses any other version.
+pub const PACKAGE_VERSION: u8 = 5;
 /// `version (1) || election_id (32) || voter_id (32) || nonce (32)`.
 pub const HEADER_LEN: usize = 97;
 
@@ -38,51 +41,52 @@ impl PackageLayout {
         }
     }
 
-    /// `97 + nu * (1120 + 8 nf)`.
+    /// `ct_i (1088) || t0_i (10_240) || t1_i (8 nf)`.
+    pub fn slot_len(&self) -> usize {
+        CT_LEN + T0_BYTES + 8 * self.nf
+    }
+
+    /// `97 + nu * slot_len`.
     pub fn len(&self) -> usize {
-        HEADER_LEN + self.nu * (CT_LEN + 32 + 8 * self.nf)
+        HEADER_LEN + self.nu * self.slot_len()
     }
 
     pub fn is_empty(&self) -> bool {
         false
     }
 
-    fn slot(&self, index: u8) -> Option<usize> {
+    fn slot_start(&self, index: u8) -> Option<usize> {
         let i = usize::from(index).checked_sub(1)?;
-        (i < self.nu).then_some(i)
-    }
-
-    /// Bytes of `e_{i,1..nf}`.
-    pub fn e_range(&self, index: u8) -> Option<Range<usize>> {
-        let i = self.slot(index)?;
-        let start = HEADER_LEN + i * 8 * self.nf;
-        Some(start..start + 8 * self.nf)
+        (i < self.nu).then_some(HEADER_LEN + i * self.slot_len())
     }
 
     /// Bytes of `ct_i`.
     pub fn ct_range(&self, index: u8) -> Option<Range<usize>> {
-        let i = self.slot(index)?;
-        let start = HEADER_LEN + self.nu * 8 * self.nf + i * CT_LEN;
+        let start = self.slot_start(index)?;
         Some(start..start + CT_LEN)
     }
 
-    /// Bytes of `h_i`.
-    pub fn h_range(&self, index: u8) -> Option<Range<usize>> {
-        let i = self.slot(index)?;
-        let start = HEADER_LEN + self.nu * (8 * self.nf + CT_LEN) + i * 32;
-        Some(start..start + 32)
+    /// Bytes of `t0_i`, NTT form.
+    pub fn t0_range(&self, index: u8) -> Option<Range<usize>> {
+        let start = self.slot_start(index)? + CT_LEN;
+        Some(start..start + T0_BYTES)
+    }
+
+    /// Bytes of `t1_{i,1..nf}`.
+    pub fn t1_range(&self, index: u8) -> Option<Range<usize>> {
+        let start = self.slot_start(index)? + CT_LEN + T0_BYTES;
+        Some(start..start + 8 * self.nf)
     }
 }
 
-/// A parsed CanonicalPackage. `e` is warden-major: `e[(i-1)*nf + (f-1)]`.
+/// A parsed CanonicalPackage: per warden, in index order, its ciphertext and commitment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
     pub election_id: ElectionId,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
-    pub e: Vec<Fp>,
     pub cts: Vec<Ciphertext>,
-    pub h: Vec<Digest>,
+    pub commitments: Vec<Commitment>,
 }
 
 /// `pkgDigest = H("pkg-digest", CanonicalPackage)`.
@@ -110,26 +114,25 @@ pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, P
     }
     let voter_id = r.array()?;
     let nonce = r.array()?;
-    let mut e = Vec::with_capacity(layout.nu * layout.nf);
-    for _ in 0..layout.nu * layout.nf {
-        e.push(r.fp()?);
-    }
     let mut cts = Vec::with_capacity(layout.nu);
+    let mut commitments = Vec::with_capacity(layout.nu);
     for _ in 0..layout.nu {
         cts.push(Ciphertext::from_slice(r.take(CT_LEN)?)?);
-    }
-    let mut hs = Vec::with_capacity(layout.nu);
-    for _ in 0..layout.nu {
-        hs.push(r.array()?);
+        let c = Commitment::read(r.take(T0_BYTES + 8 * layout.nf)?, layout.nf).map_err(
+            |e| match e {
+                LatticeError::NonCanonical => DecodeError::NonCanonicalField,
+                _ => DecodeError::InvalidValue("commitment"),
+            },
+        )?;
+        commitments.push(c);
     }
     r.finish()?;
     Ok(Package {
         election_id,
         voter_id,
         nonce,
-        e,
         cts,
-        h: hs,
+        commitments,
     })
 }
 
@@ -138,8 +141,10 @@ pub struct PackageWitness {
     pub nonce: [u8; 32],
     /// Per field, the theta polynomial coefficients; `coeffs[f][0]` is the vote.
     pub coeffs: Vec<Zeroizing<Vec<Fp>>>,
-    /// `K_i` per warden, in index order.
-    pub keys: Vec<SharedKey>,
+    /// `seed_i` per warden, in index order.
+    pub seeds: Vec<Zeroizing<[u8; 32]>>,
+    /// `r_i = ExpandR(seed_i)` per warden, in index order.
+    pub r: Vec<Zeroizing<Vec<i8>>>,
 }
 
 impl core::fmt::Debug for PackageWitness {
@@ -148,113 +153,220 @@ impl core::fmt::Debug for PackageWitness {
     }
 }
 
-/// Voter side (D4 steps 1-4). `votes[f] <= max_value` is enforced client-side only.
+/// Voter side (D4 steps 1-4). `votes[f] <= max_value` is enforced client-side only. `matrix` is
+/// the election's ([`Matrix::for_election`]); another one gives a package no warden can open.
 pub fn build_package<R: CryptoRng + ?Sized>(
     keys: &VerifiedKeySet,
+    matrix: &Matrix,
     voter_id: &VoterId,
     votes: &[u64],
     rng: &mut R,
 ) -> Result<Vec<u8>, PackageError> {
-    build_package_with_witness(keys, voter_id, votes, rng).map(|(bytes, _)| bytes)
+    build_package_with_witness(keys, matrix, voter_id, votes, rng).map(|(bytes, _)| bytes)
 }
 
 /// [`build_package`] that also returns the witness, for a voter that attaches a validity proof.
 pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
     keys: &VerifiedKeySet,
+    matrix: &Matrix,
     voter_id: &VoterId,
     votes: &[u64],
     rng: &mut R,
 ) -> Result<(Vec<u8>, PackageWitness), PackageError> {
     let params = &keys.params;
-    let layout = PackageLayout::new(params);
-    let (nu, nf) = (layout.nu, layout.nf);
+    let (nu, nf) = (usize::from(params.nu), usize::from(params.num_fields));
     if votes.len() != nf {
         return Err(PackageError::VoteCount);
     }
     if votes.iter().any(|&v| v > params.max_value) {
         return Err(PackageError::VoteOutOfRange);
     }
-    if keys.eks.len() != nu {
+    // by_warden[i][f] = P_f(i + 1)
+    let mut by_warden: Vec<Zeroizing<Vec<Fp>>> = (0..nu)
+        .map(|_| Zeroizing::new(Vec::with_capacity(nf)))
+        .collect();
+    let mut coeffs: Vec<Zeroizing<Vec<Fp>>> = Vec::with_capacity(nf);
+    for &v in votes {
+        let b = Fp::from_canonical(v).ok_or(PackageError::VoteOutOfRange)?;
+        let (c, shares) = share_with_coeffs(b, params.theta, params.nu, rng)?;
+        if shares.len() != nu {
+            return Err(PackageError::KeyCount);
+        }
+        for (s, w) in shares.iter().zip(by_warden.iter_mut()) {
+            w.push(*s);
+        }
+        coeffs.push(c);
+    }
+    let (bytes, seeds, r) = build_package_from_shares(keys, matrix, voter_id, &by_warden, rng)?;
+    let mut nonce = [0u8; 32];
+    let at = bytes.get(65..HEADER_LEN).ok_or(PackageError::KeyCount)?;
+    nonce.copy_from_slice(at);
+    let witness = PackageWitness {
+        nonce,
+        coeffs,
+        seeds,
+        r,
+    };
+    Ok((bytes, witness))
+}
+
+/// Packages `shares[i][f]`, warden `i + 1`'s share of field `f`, whatever polynomial they lie on:
+/// per warden `(ct, K) = Encaps(ek_i)`, `seed_i = lattice_seed(K, ctx, i)`,
+/// `r_i = ExpandR(seed_i)` and `commit(matrix, s_i, r_i)`. Returns the bytes, seeds and `r`.
+#[allow(clippy::type_complexity)]
+pub fn build_package_from_shares<R: CryptoRng + ?Sized>(
+    keys: &VerifiedKeySet,
+    matrix: &Matrix,
+    voter_id: &VoterId,
+    shares: &[Zeroizing<Vec<Fp>>],
+    rng: &mut R,
+) -> Result<(Vec<u8>, Vec<Zeroizing<[u8; 32]>>, Vec<Zeroizing<Vec<i8>>>), PackageError> {
+    let params = &keys.params;
+    let layout = PackageLayout::new(params);
+    if keys.eks.len() != layout.nu || shares.len() != layout.nu {
         return Err(PackageError::KeyCount);
+    }
+    if shares.iter().any(|s| s.len() != layout.nf) {
+        return Err(PackageError::VoteCount);
     }
     let mut nonce = [0u8; 32];
     rng.fill_bytes(&mut nonce);
     let ctx = ballot_ctx(&params.election_id, voter_id, &nonce);
-    // shares[f][i] = P_f(i+1)
-    let mut shares: Vec<Zeroizing<Vec<Fp>>> = Vec::with_capacity(nf);
-    let mut coeffs: Vec<Zeroizing<Vec<Fp>>> = Vec::with_capacity(nf);
-    for &v in votes {
-        let b = Fp::from_canonical(v).ok_or(PackageError::VoteOutOfRange)?;
-        let (c, sh) = share_with_coeffs(b, params.theta, params.nu, rng)?;
-        coeffs.push(c);
-        shares.push(sh);
-    }
-    let mut ks: Vec<SharedKey> = Vec::with_capacity(nu);
-    let mut e = Writer::with_capacity(nu * nf * 8);
-    let mut cts = Writer::with_capacity(nu * CT_LEN);
-    let mut hs = Writer::with_capacity(nu * 32);
-    for (i, ek) in keys.eks.iter().enumerate() {
-        let index = u8::try_from(i + 1).map_err(|_| PackageError::KeyCount)?;
-        let (ct, k) = ek.encaps(rng);
-        let (h_i, mask) = warden_stream(&k, &ctx, index, nf);
-        let mut s_i: Zeroizing<Vec<Fp>> = Zeroizing::new(Vec::with_capacity(nf));
-        for sf in &shares {
-            s_i.push(*sf.get(i).ok_or(PackageError::KeyCount)?);
-        }
-        for (s, m) in s_i.iter().zip(mask.iter()) {
-            e.fp(*s + *m);
-        }
-        cts.raw(ct.as_bytes());
-        hs.raw(&h_i);
-        ks.push(k);
-    }
     let mut w = Writer::with_capacity(layout.len());
     w.u8(PACKAGE_VERSION)
         .raw(&params.election_id)
         .raw(voter_id)
-        .raw(&nonce)
-        .raw(&e.finish())
-        .raw(&cts.finish())
-        .raw(&hs.finish());
-    let witness = PackageWitness {
-        nonce,
-        coeffs,
-        keys: ks,
-    };
-    Ok((w.finish(), witness))
-}
-
-/// Warden side (D4 "Opening"): decapsulate (total), recompute `h_i` in constant time, unmask.
-/// `h_i` binds `K_i` only, so an altered `e_i` opens to a shifted share (README, hub table).
-pub fn open_share(
-    params: &ElectionParams,
-    index: u8,
-    dk: &KemDecapsKey,
-    pkg: &Package,
-) -> Result<Zeroizing<Vec<Fp>>, OpenError> {
-    open_share_keyed(params, index, dk, pkg).map(|(shares, _)| shares)
-}
-
-/// [`open_share`] that also returns `K_i`, the private input of a tally proof.
-pub fn open_share_keyed(
-    params: &ElectionParams,
-    index: u8,
-    dk: &KemDecapsKey,
-    pkg: &Package,
-) -> Result<(Zeroizing<Vec<Fp>>, SharedKey), OpenError> {
-    let nf = usize::from(params.num_fields);
-    let i = usize::from(index).checked_sub(1).ok_or(OpenError::Index)?;
-    let ct = pkg.cts.get(i).ok_or(OpenError::Index)?;
-    let expected = pkg.h.get(i).ok_or(OpenError::Index)?;
-    let e = pkg.e.get(i * nf..(i + 1) * nf).ok_or(OpenError::Index)?;
-    let k = dk.decaps(ct);
-    let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
-    let (got, mask) = warden_stream(&k, &ctx, index, nf);
-    if !bool::from(got.ct_eq(expected)) {
-        return Err(OpenError::BadTransport);
+        .raw(&nonce);
+    let mut seeds = Vec::with_capacity(layout.nu);
+    let mut rs = Vec::with_capacity(layout.nu);
+    let mut slot = Vec::with_capacity(layout.slot_len());
+    for ((i, ek), s_i) in keys.eks.iter().enumerate().zip(shares) {
+        let index = u8::try_from(i + 1).map_err(|_| PackageError::KeyCount)?;
+        let (ct, k) = ek.encaps(rng);
+        let seed = lattice_seed(&k, &ctx, index);
+        let r = expand_r(&seed);
+        let c = commit(matrix, s_i, &r).map_err(PackageError::Commitment)?;
+        slot.clear();
+        slot.extend_from_slice(ct.as_bytes());
+        c.write(&mut slot);
+        w.raw(&slot);
+        seeds.push(seed);
+        rs.push(r);
     }
-    let shares = Zeroizing::new(e.iter().zip(mask.iter()).map(|(e, m)| *e - *m).collect());
-    Ok((shares, k))
+    Ok((w.finish(), seeds, rs))
+}
+
+/// Warden side (D4 "Opening"): decapsulate `ct_i` (total), derive `seed_i` and check that the
+/// commitment opens under it; the opening holds the shares and `r_i`. A commitment that does not
+/// open under the decapsulated seed is [`OpenError::BadTransport`]. `t1` is bound only through
+/// `r_i`, so an altered `t1` opens to a shifted share.
+pub fn check_share(
+    params: &ElectionParams,
+    matrix: &Matrix,
+    index: u8,
+    dk: &KemDecapsKey,
+    pkg: &Package,
+) -> Result<Opening, OpenError> {
+    let i = usize::from(index).checked_sub(1).ok_or(OpenError::Index)?;
+    if i >= usize::from(params.nu) {
+        return Err(OpenError::Index);
+    }
+    let ct = pkg.cts.get(i).ok_or(OpenError::Index)?;
+    let c = pkg.commitments.get(i).ok_or(OpenError::Index)?;
+    let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
+    let seed = lattice_seed(&dk.decaps(ct), &ctx, index);
+    check(matrix, &seed, c).ok_or(OpenError::BadTransport)
+}
+
+/// The RNG of [`kat_check`]: `kat_digest("package-kat-rng" || counter)` blocks. Public and
+/// predictable; it carries the `CryptoRng` marker only because `build_package` requires it.
+struct KatRng {
+    counter: u64,
+    block: [u8; 32],
+    used: usize,
+}
+
+impl TryRng for KatRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+        for d in dst {
+            if self.used == self.block.len() {
+                let input = [b"package-kat-rng".as_slice(), &self.counter.to_le_bytes()].concat();
+                self.block = kat_digest(&input);
+                self.counter += 1;
+                self.used = 0;
+            }
+            *d = self.block.get(self.used).copied().unwrap_or(0);
+            self.used += 1;
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for KatRng {}
+
+/// `pkg_digest` of the [`kat_check`] package.
+const KAT_PKG_DIGEST: Digest = [
+    0xda, 0x0b, 0xc7, 0xab, 0xa4, 0x91, 0xb2, 0x18, 0xdb, 0x3c, 0x7e, 0xe2, 0xf7, 0x6b, 0x3b, 0xe6,
+    0x81, 0x4d, 0x5c, 0x04, 0x8a, 0x6f, 0xb3, 0xe5, 0x63, 0xcf, 0xbe, 0x18, 0xd8, 0xa5, 0x30, 0x7c,
+];
+
+/// Known answer of the package bytes, natively and under wasm32: a package of election `[0x11;
+/// 32]` (nu 3, theta 2, nf 2, votes `[3, 7]`) built with KEM seeds `[i; 64]` and [`KatRng`].
+pub fn kat_check() -> Result<(), &'static str> {
+    let params = ElectionParams {
+        version: PARAMS_VERSION,
+        election_id: [0x11; 32],
+        organizer_nonce: [0; 32],
+        nu: 3,
+        theta: 2,
+        quorum_q: 2,
+        num_fields: 2,
+        max_value: 10,
+        start: 0,
+        end: 1,
+        flags: 0,
+        organizer_pk: Vec::new(),
+        census_root: [0; 32],
+        census_size: 1,
+        ballot_rules: [0; 32],
+        committee: vec![[0; 32]; 3],
+    };
+    let eks = (1..=3u8)
+        .map(|i| KemDecapsKey::from_seed(&KemSeed::from_bytes(&[i; 64])).encaps_key())
+        .collect();
+    let keys = VerifiedKeySet {
+        params,
+        params_digest: [0; 32],
+        key_set_digest: [0; 32],
+        genesis: [0; 32],
+        eks,
+    };
+    let matrix = Matrix::for_election(&keys.params.election_id).map_err(|_| "KAT_PKG_MATRIX")?;
+    let mut rng = KatRng {
+        counter: 0,
+        block: [0; 32],
+        used: 32,
+    };
+    let bytes = build_package(&keys, &matrix, &[0x55; 32], &[3, 7], &mut rng)
+        .map_err(|_| "KAT_PKG_BUILD")?;
+    if pkg_digest(&bytes) != KAT_PKG_DIGEST {
+        return Err("KAT_PKG_DIGEST");
+    }
+    Ok(())
 }
 
 /// Submission envelope (D4.5): voter -> sequencer -> hub -> wardens, logged as admitted.

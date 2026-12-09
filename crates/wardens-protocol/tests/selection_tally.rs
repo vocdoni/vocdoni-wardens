@@ -158,17 +158,24 @@ fn signed_tally_messages_and_exclusion_set() {
     unsorted.bad.reverse();
     assert!(unsorted.verify(&f.params, &f.trusted).is_err());
 
-    let sums = [Fp::from(3u8), Fp::from(4u8)];
+    let mut sums = wardens_crypto::lattice::OpeningSum::new(2);
+    sums.add(&wardens_crypto::lattice::Opening {
+        s: vec![Fp::from(3u8), Fp::from(4u8)].into(),
+        r: vec![0; wardens_crypto::lattice::R_LEN].into(),
+    })
+    .unwrap();
     let p = PartialResult::create(
         eid,
         3,
         head,
         set.exclusion_digest,
+        [6; 32],
         &sums,
         &f.wardens[2],
         &mut f.rng,
     )
     .unwrap();
+    assert_eq!(p.sums, [3, 4]);
     p.verify(&f.params, &f.trusted).unwrap();
     let mut wrong = p.clone();
     wrong.index = 1;

@@ -129,6 +129,9 @@ pub struct AppInner {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(feature = "test-hooks")]
     crashed: watch::Sender<bool>,
+    /// Commitment sums built by every worker of this hub instance.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) sums_built: std::sync::atomic::AtomicU64,
 }
 
 /// Shared state of the axum router, sessions and workers.
@@ -274,6 +277,8 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         tasks: Mutex::new(Vec::new()),
         #[cfg(feature = "test-hooks")]
         crashed: watch::channel(false).0,
+        #[cfg(feature = "test-hooks")]
+        sums_built: std::sync::atomic::AtomicU64::new(0),
     }));
     // Register every recovered worker before the server accepts a session: a warden that
     // connects is then announced to its elections (`notify_connected`), so a `KeyCeremony`
@@ -361,6 +366,12 @@ impl HubHandle {
     pub async fn crashed(&self) {
         let mut rx = self.app.crashed.subscribe();
         let _ = rx.wait_for(|c| *c).await;
+    }
+
+    /// How many times this hub built an election's commitment sums.
+    #[cfg(feature = "test-hooks")]
+    pub fn sums_built(&self) -> u64 {
+        self.app.sums_built.load(Ordering::SeqCst)
     }
 }
 

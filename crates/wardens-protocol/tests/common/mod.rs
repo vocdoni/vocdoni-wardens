@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
+use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
@@ -51,6 +52,8 @@ pub struct Fixture {
     pub seeds: Vec<KemSeed>,
     pub key_set: ElectionKeySet,
     pub verified: VerifiedKeySet,
+    /// The election's lattice matrix.
+    pub matrix: Matrix,
 }
 
 pub fn base_params(
@@ -118,6 +121,7 @@ pub fn fixture(nu: u8, theta: u8, q: u8, nf: u8, n_voters: usize, seed: u64) -> 
     };
     let trusted = trusted_all();
     let verified = key_set.verify(&trusted, None).unwrap();
+    let matrix = Matrix::for_election(&params.election_id).unwrap();
     Fixture {
         rng: r,
         wardens,
@@ -129,5 +133,6 @@ pub fn fixture(nu: u8, theta: u8, q: u8, nf: u8, n_voters: usize, seed: u64) -> 
         seeds,
         key_set,
         verified,
+        matrix,
     }
 }

@@ -327,6 +327,27 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 }
 
 #[test]
+fn schema_8_and_9_are_refused() {
+    // Versions of earlier hub schemas: neither opens, and the file is left as it was.
+    let dir = tmpdir("schema_8_and_9");
+    for v in [8i64, 9] {
+        let p = dir.join(format!("v{v}.db"));
+        drop(hub_store::open(&p).unwrap());
+        rusqlite::Connection::open(&p)
+            .unwrap()
+            .pragma_update(None, "user_version", v)
+            .unwrap();
+        let e = hub_store::open(&p).expect_err("refused");
+        assert!(matches!(e, HubStoreError::Schema(_)), "{e}");
+        let kept: i64 = rusqlite::Connection::open(&p)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, v);
+    }
+}
+
+#[test]
 fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     use hub_store::{Hold, QuarantineIn};
     use wardens_protocol::wire::PackageStatus;

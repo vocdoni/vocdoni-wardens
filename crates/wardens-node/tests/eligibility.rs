@@ -27,9 +27,9 @@ fn ineligible(h: &mut Harness) -> Vec<(&'static str, BallotEnvelope)> {
 
     let outsider = UserSigningKey::generate(&mut rng(77));
     let vid = wardens_protocol::params::voter_id(outsider.public_key().as_bytes());
+    let (vks, matrix) = (h.vks.as_ref().unwrap(), &h.e.matrix);
     let pkg =
-        wardens_protocol::package::build_package(h.vks.as_ref().unwrap(), &vid, &[1], &mut h.rng)
-            .unwrap();
+        wardens_protocol::package::build_package(vks, matrix, &vid, &[1], &mut h.rng).unwrap();
     let mut env = BallotEnvelope::sign(pkg, &outsider, &mut rng(78)).unwrap();
     env.validity_proof = honest.validity_proof.clone();
     out.push(("NotInCensus", env));

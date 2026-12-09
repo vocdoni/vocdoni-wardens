@@ -26,7 +26,7 @@ impl Running {
             ns += s.open_ns_total;
         }
         (n > 0).then(|| OpenTime {
-            label: "WardenHandle::metrics, all wardens, includes the unmask and the h_i check; the tally re-open is not counted".into(),
+            label: "WardenHandle::metrics, all wardens, the custody check; the tally re-open is not counted".into(),
             packages: n,
             mean_us: ns as f64 / n as f64 / 1000.0,
             p50_us: None,

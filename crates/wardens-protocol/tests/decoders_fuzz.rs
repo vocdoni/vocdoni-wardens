@@ -1,8 +1,11 @@
 //! AC-U7: every wire and canonical decoder on arbitrary bytes (>= 10^4 cases each), no panic;
 //! a declared length or count of u32::MAX is rejected without allocating it.
 use proptest::prelude::*;
+use wardens_crypto::lattice::{R_BYTES, R_LEN};
+use wardens_protocol::complaint::{decode_complaint, encode_complaint};
 use wardens_protocol::error::DecodeError;
 use wardens_protocol::params::ElectionParams;
+use wardens_protocol::tally::PartialResult;
 use wardens_protocol::wire::*;
 
 fn minimal_params(nu: u8, nf: u8) -> ElectionParams {
@@ -50,20 +53,53 @@ proptest! {
     }
 
     #[test]
-    fn fuzz_package_parser(bytes in proptest::collection::vec(any::<u8>(), 0..3600), nu in 1u8..=3, nf in 1u8..=2) {
+    fn fuzz_package_parser(bytes in proptest::collection::vec(any::<u8>(), 0..2048), nu in 1u8..=3, nf in 1u8..=2) {
         let _ = wardens_protocol::package::parse_package(&minimal_params(nu, nf), &bytes);
     }
 
     #[test]
-    fn fuzz_package_parser_exact_length(seed in any::<u8>(), flip in 0usize..3505) {
-        // nu = 3, nf = 2 -> 3505 bytes; exercise the field/ciphertext paths, not just the length check.
-        let mut bytes = vec![seed; 3505];
+    fn fuzz_package_parser_exact_length(seed in any::<u8>(), flip in 0usize..PKG_3_2, word in any::<u64>()) {
+        // nu = 3, nf = 2; exercise the commitment and ciphertext paths, not just the length check.
+        let mut bytes = vec![seed; PKG_3_2];
         bytes[0] = wardens_protocol::package::PACKAGE_VERSION;
         bytes[1..33].copy_from_slice(&[0; 32]);
-        bytes[flip] ^= 0x55;
+        let at = flip.min(PKG_3_2 - 8);
+        bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
         let _ = wardens_protocol::package::parse_package(&minimal_params(3, 2), &bytes);
     }
+
+    #[test]
+    fn fuzz_partial_randomness(bytes in proptest::collection::vec(any::<u8>(), 0..64), len in prop_oneof![Just(R_BYTES), 0usize..R_BYTES + 8]) {
+        let mut randomness: Vec<u8> = bytes.iter().copied().cycle().take(len).collect();
+        if bytes.is_empty() {
+            randomness = vec![0; len];
+        }
+        let p = PartialResult {
+            election_id: [0; 32],
+            index: 1,
+            manifest_head: [0; 32],
+            exclusion_digest: [0; 32],
+            counted_set_digest: [0; 32],
+            sums: vec![0],
+            randomness,
+            sig: vec![],
+        };
+        if let Ok(r) = p.randomness() {
+            prop_assert_eq!(r.len(), R_LEN);
+        }
+    }
+
+    #[test]
+    fn fuzz_complaint_blob(bytes in proptest::collection::vec(any::<u8>(), 0..80)) {
+        if let Ok((claim, proof)) = decode_complaint(&bytes) {
+            prop_assert!(!proof.is_empty());
+            prop_assert_eq!(encode_complaint(&claim, proof), bytes);
+        }
+    }
 }
+
+/// `97 + 3·(1088 + 10_240 + 16)`.
+const PKG_3_2: usize = 34_129;
 
 /// postcard varint of u32::MAX.
 const VARINT_U32_MAX: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];

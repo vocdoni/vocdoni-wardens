@@ -1,6 +1,6 @@
 [package]
 name = "wardens-crypto"
-description = "IO-free cryptographic primitives for the masked Shamir wardens PoC"
+description = "IO-free cryptographic primitives for the wardens PoC"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -6,10 +6,14 @@ use std::os::unix::fs::PermissionsExt;
 use common::*;
 use wardens_crypto::{KemDecapsKey, KemSeed};
 use wardens_protocol::ceremony::seed_commit;
+use wardens_protocol::error::TallyError;
+use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::{parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
-use wardens_protocol::tally::{ExclusionSet, compute_tally, exclusion_digest, select_counted};
+use wardens_protocol::tally::{
+    ExclusionSet, PartialResult, compute_tally, exclusion_digest, select_counted,
+};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, encode, hex32};
 
 fn err_code(r: Option<WardenToHub>) -> ErrorCode {
@@ -32,13 +36,32 @@ fn status_counts(h: &Harness) -> (i64, i64, i64) {
 }
 
 /// Shares and K_i the node recovers for `pkg` (computed here from its seed file).
-fn node_secrets_for(params: &ElectionParams, seed: &[u8; 64], pkg: &[u8]) -> (Vec<u8>, [u8; 32]) {
+fn node_secrets_for(e: &Election, seed: &[u8; 64], pkg: &[u8]) -> (Vec<u8>, [u8; 32]) {
     let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(seed));
-    let p = parse_package(params, pkg).unwrap();
+    let p = parse_package(&e.params, pkg).unwrap();
     let k = dk.decaps(&p.cts[0]);
-    let shares = wardens_protocol::package::open_share(params, 1, &dk, &p).unwrap();
-    let bytes = shares.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let opening = wardens_protocol::package::check_share(&e.params, &e.matrix, 1, &dk, &p).unwrap();
+    let bytes = opening.s.iter().flat_map(|s| s.to_le_bytes()).collect();
     (bytes, *k.as_bytes())
+}
+
+/// The counted packages' bytes of `set`, in log order.
+fn counted_bytes(h: &Harness, set: &ExclusionSet) -> Vec<Vec<u8>> {
+    let logged = h.logged();
+    let log: Vec<_> = logged.iter().map(|(p, _)| *p).collect();
+    select_counted(&log, &set.as_set())
+        .iter()
+        .map(|c| logged.iter().find(|(p, _)| p == c).unwrap().1.clone())
+        .collect()
+}
+
+/// `p`'s aggregate check against the commitment sums of `packages`, with their own digest.
+fn check_against(h: &Harness, p: &PartialResult, set: &ExclusionSet) -> Result<(), TallyError> {
+    let logged = h.logged();
+    let log: Vec<_> = logged.iter().map(|(p, _)| *p).collect();
+    let csd = counted_set_digest(&h.e.eid(), &select_counted(&log, &set.as_set()));
+    let sums = h.e.commitment_sums(&counted_bytes(h, set));
+    p.check_aggregate(&h.e.params, &h.e.matrix, &csd, &sums)
 }
 
 #[tokio::test]
@@ -160,7 +183,7 @@ async fn custody_stores_then_acks_then_opens() {
     // No recovered share, K_i or seed bytes anywhere in the DB files.
     let seed = read_node_seed(&h.dir, &h.e.eid()).unwrap();
     for p in [&good, &good2] {
-        let (shares, k) = node_secrets_for(&h.e.params, &seed, p);
+        let (shares, k) = node_secrets_for(&h.e, &seed, p);
         assert_absent(&h.dir, &k, "K_i");
         assert_absent(&h.dir, &shares, "recovered shares");
     }
@@ -367,19 +390,33 @@ async fn an_unsigned_early_closing_poll_does_not_disable_custody() {
     );
 }
 
+/// A ciphertext or a `t0` that fails toward this warden is reported; one that fails elsewhere is
+/// not.
 #[tokio::test]
 async fn tally_start_reports_bad_transport_packages() {
-    let mut h = Harness::new("tally_start_report", election(&[0, 1, 2], 2, 2, 1, 4, 10));
+    let mut h = Harness::new("tally_start_report", election(&[0, 1, 2], 2, 2, 1, 5, 10));
     h.ready().await;
     let bad_here = h.bad_ballot(0, &[1], 1);
     let bad_elsewhere = h.bad_ballot(1, &[1], 2);
     let ok = h.ballot(2, &[1]);
-    h.commit(vec![ok, bad_here.clone(), bad_elsewhere]).await;
+    let t0_here = h.bad_t0_ballot(3, &[1], 1);
+    let t0_elsewhere = h.bad_t0_ballot(4, &[1], 2);
+    parse_package(&h.e.params, &t0_here).expect("an altered t0 still parses");
+    h.commit(vec![
+        ok,
+        bad_here.clone(),
+        bad_elsewhere,
+        t0_here.clone(),
+        t0_elsewhere,
+    ])
+    .await;
     let report = h.tally_start().await;
     report.verify(&h.e.params, &trusted_all()).unwrap();
     assert_eq!(report.index, 1);
     assert_eq!(report.manifest_head, h.head);
-    assert_eq!(report.bad, vec![pkg_digest(&bad_here)]);
+    let mut want = vec![pkg_digest(&bad_here), pkg_digest(&t0_here)];
+    want.sort();
+    assert_eq!(report.bad, want);
     // Re-sent unchanged (stored, not re-signed).
     let again = h.node.handle_push(h.close_push(h.manifest())).await;
     assert_eq!(again, Some(WardenToHub::ExclusionReport(report)));
@@ -400,10 +437,10 @@ async fn tally_start_with_mismatched_head_is_refused() {
     assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
 }
 
-/// Two batches with a revote; the node's partial and warden 2's partial interpolate to the
-/// tally of last votes.
+/// Two batches with a revote: the node's partial opens its commitment sum over the counted set,
+/// and with warden 2's opening it interpolates to the tally of last votes.
 #[tokio::test]
-async fn partial_matches_expected_share_sum() {
+async fn partial_is_a_valid_aggregate_opening() {
     let mut h = Harness::new("partial_sum", election(&[0, 1, 2], 2, 2, 2, 4, 12));
     h.ready().await;
     let b0 = vec![
@@ -429,18 +466,22 @@ async fn partial_matches_expected_share_sum() {
         (p.manifest_head, p.exclusion_digest),
         (set.manifest_head, set.exclusion_digest)
     );
-    // Expected: warden 2's share sums over the same counted set.
-    let logged = h.logged();
-    let counted = select_counted(
-        &logged.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
-        &set.as_set(),
-    );
+    let counted = counted_bytes(&h, &set);
     assert_eq!(counted.len(), 4);
-    let counted_bytes: Vec<Vec<u8>> = counted
-        .iter()
-        .map(|c| logged.iter().find(|(p, _)| p == c).unwrap().1.clone())
-        .collect();
-    let w2 = h.e.share_sum(2, &counted_bytes);
+    check_against(&h, &p, &set).unwrap();
+    // Over all five logged packages (the superseded one too) it opens nothing.
+    let all: Vec<Vec<u8>> = h.logged().into_iter().map(|(_, b)| b).collect();
+    assert!(
+        p.check_aggregate(
+            &h.e.params,
+            &h.e.matrix,
+            &p.counted_set_digest,
+            &h.e.commitment_sums(&all)
+        )
+        .is_err()
+    );
+    // Warden 2's opening of the same counted set.
+    let w2 = h.e.opening_sum(2, h.e.seed(2), &counted).s().to_vec();
     let mine = p.field_sums(&h.e.params).unwrap();
     let out = compute_tally(2, 2, &[(1, mine), (2, w2)]).unwrap();
     // Last votes: v0 [0,7] (revote), v1 [3,0], v2 [5,5], v3 [2,1].
@@ -451,6 +492,100 @@ async fn partial_matches_expected_share_sum() {
         reply
     );
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
+}
+
+/// The tally opens the counted set a chunk at a time in parallel: over three chunks (with a
+/// superseded package inside the first), its aggregate equals the sequential sum in log order.
+#[tokio::test]
+async fn parallel_reopen_sum_equals_the_sequential_sum() {
+    let n = 2 * wardens_node::tally::REOPEN_CHUNK + 3;
+    let mut h = Harness::new("reopen_parallel", election(&[0, 1, 2], 2, 2, 2, n, 38));
+    h.ready().await;
+    let batch: Vec<Vec<u8>> = (0..n)
+        .map(|v| h.ballot(v, &[(v % 11) as u64 % 10, (v % 7) as u64]))
+        .collect();
+    h.commit(batch).await;
+    let revote = vec![h.ballot(0, &[9, 9])];
+    h.commit(revote).await;
+    let mine = h.tally_start().await;
+    assert!(mine.bad.is_empty());
+    let set = h.freeze(&[mine]);
+    let reply = h
+        .node
+        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
+        .await;
+    let Some(WardenToHub::PartialResult(p)) = reply else {
+        panic!("expected PartialResult, got {reply:?}");
+    };
+    let counted = counted_bytes(&h, &set);
+    assert_eq!(counted.len(), n);
+    let seed = KemSeed::from_bytes(&read_node_seed(&h.dir, &h.e.eid()).unwrap());
+    let sequential = h.e.opening_sum(1, &seed, &counted);
+    assert_eq!(p.field_sums(&h.e.params).unwrap(), sequential.s());
+    assert_eq!(p.randomness, sequential.encode_r().unwrap());
+    check_against(&h, &p, &set).unwrap();
+}
+
+/// D7.8: after a restart the stored partial is sent again byte for byte, never re-signed.
+#[tokio::test]
+async fn restart_republishes_the_same_partial_bytes() {
+    let mut h = Harness::new("partial_restart", election(&[0, 1, 2], 2, 2, 1, 3, 35));
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
+    h.commit(batch).await;
+    let mine = h.tally_start().await;
+    let set = h.freeze(&[mine]);
+    let first = h
+        .node
+        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
+        .await
+        .unwrap();
+    assert!(matches!(first, WardenToHub::PartialResult(_)), "{first:?}");
+    let stored: Vec<u8> = h
+        .db()
+        .query_row("SELECT message FROM tally_output", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(encode(&first).unwrap(), stored);
+    let old = std::mem::replace(&mut h.node, open_node(&h.dir, &h.hub, trusted_all()));
+    drop(old);
+    let again = h
+        .node
+        .handle_push(HubToWarden::ExclusionSet { set })
+        .await
+        .unwrap();
+    assert_eq!(encode(&again).unwrap(), stored);
+    assert_eq!(h.node.reconcile_all().await, vec![first]);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
+}
+
+/// A counted package stored as `ok` whose bytes no longer open here: re-opening it at the tally
+/// fails, so the warden abstains instead of publishing a sum.
+#[tokio::test]
+async fn a_counted_package_that_no_longer_opens_abstains() {
+    let mut h = Harness::new("reopen_fails", election(&[0, 1, 2], 2, 2, 1, 3, 36));
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
+    h.commit(batch.clone()).await;
+    let mine = h.tally_start().await;
+    assert!(mine.bad.is_empty());
+    let altered = corrupt_t0(&h.e.params, batch[1].clone(), 1);
+    h.db()
+        .execute(
+            "UPDATE package_blobs SET bytes = ?1 WHERE batch_no = 0 AND position = 1",
+            [altered],
+        )
+        .unwrap();
+    let set = h.freeze(&[mine]);
+    let reply = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    let Some(WardenToHub::Abstain(a)) = reply else {
+        panic!("expected Abstain, got {reply:?}");
+    };
+    a.verify(&h.e.params, &trusted_all()).unwrap();
+    let kind: String = h
+        .db()
+        .query_row("SELECT kind FROM tally_output", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kind, "abstain");
 }
 
 /// AC-E14 unit: a counted package is bad at this warden and not in X -> Abstain.
@@ -886,7 +1021,7 @@ async fn db_and_wal_contain_no_seed_bytes() {
     let batch = vec![h.ballot(0, &[1, 2]), h.ballot(1, &[2, 2])];
     let secrets: Vec<_> = batch
         .iter()
-        .map(|p| node_secrets_for(&h.e.params, &seed, p))
+        .map(|p| node_secrets_for(&h.e, &seed, p))
         .collect();
     h.commit(batch).await;
     let mine = h.tally_start().await;
@@ -1100,38 +1235,73 @@ mod hooks {
         assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
     }
 
-    /// AC-E21 unit.
-    #[tokio::test]
-    async fn tamper_partial_adds_one_to_field_zero() {
-        let mut h = Harness::new("hook_tamper", election(&[0, 1, 2], 2, 2, 2, 2, 34));
+    /// AC-E21 unit: a closed election with the given hooks; returns the harness, the counted
+    /// set and the node's signed partial.
+    async fn tampered(
+        name: &str,
+        seed: u64,
+        hooks: NodeHooks,
+    ) -> (Harness, ExclusionSet, PartialResult) {
+        let mut h = Harness::new(name, election(&[0, 1, 2], 2, 2, 2, 2, seed));
         h.ready().await;
         let batch = vec![h.ballot(0, &[1, 2]), h.ballot(1, &[3, 4])];
-        h.commit(batch.clone()).await;
+        h.commit(batch).await;
         let mine = h.tally_start().await;
         let set = h.freeze(&[mine]);
-        let h = with_hooks(
-            h,
-            NodeHooks {
-                tamper_partial: true,
-                ..NodeHooks::default()
-            },
-        );
-        let Some(WardenToHub::PartialResult(p)) =
-            h.node.handle_push(HubToWarden::ExclusionSet { set }).await
+        let h = with_hooks(h, hooks);
+        let Some(WardenToHub::PartialResult(p)) = h
+            .node
+            .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
+            .await
         else {
             panic!("expected PartialResult");
         };
         p.verify(&h.e.params, &trusted_all()).unwrap();
-        let seed = read_node_seed(&h.dir, &h.e.eid()).unwrap();
-        let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(&seed));
-        let mut honest = vec![Fp::ZERO; 2];
-        for b in &batch {
-            let pkg = parse_package(&h.e.params, b).unwrap();
-            let s = wardens_protocol::package::open_share(&h.e.params, 1, &dk, &pkg).unwrap();
-            wardens_protocol::tally::accumulate(&mut honest, &s);
-        }
-        assert_eq!(p.sums[0], (honest[0] + Fp::from(1u8)).value());
-        assert_eq!(p.sums[1], honest[1].value());
+        (h, set, p)
+    }
+
+    /// The node's honest opening sum of the counted set.
+    fn honest(h: &Harness, set: &ExclusionSet) -> (Vec<Fp>, Vec<i64>) {
+        let seed = KemSeed::from_bytes(&read_node_seed(&h.dir, &h.e.eid()).unwrap());
+        let sum = h.e.opening_sum(1, &seed, &counted_bytes(h, set));
+        let r = wardens_crypto::lattice::decode_r(&sum.encode_r().unwrap()).unwrap();
+        (sum.s().to_vec(), r)
+    }
+
+    #[tokio::test]
+    async fn tamper_partial_fails_the_aggregate_check() {
+        let hooks = NodeHooks {
+            tamper_partial: true,
+            ..NodeHooks::default()
+        };
+        let (h, set, p) = tampered("hook_tamper", 34, hooks).await;
+        let (s, r) = honest(&h, &set);
+        assert_eq!(p.sums[0], (s[0] + Fp::from(1u8)).value());
+        assert_eq!(p.sums[1], s[1].value());
+        assert_eq!(p.randomness().unwrap(), r);
+        let err = check_against(&h, &p, &set).unwrap_err();
+        assert!(
+            matches!(err, TallyError::BadAggregate { index: 1, .. }),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tamper_partial_r_fails_the_aggregate_check() {
+        let hooks = NodeHooks {
+            tamper_partial_r: true,
+            ..NodeHooks::default()
+        };
+        let (h, set, p) = tampered("hook_tamper_r", 37, hooks).await;
+        let (s, mut r) = honest(&h, &set);
+        assert_eq!(p.field_sums(&h.e.params).unwrap(), s);
+        r[0] += 1;
+        assert_eq!(p.randomness().unwrap(), r);
+        let err = check_against(&h, &p, &set).unwrap_err();
+        assert!(
+            matches!(err, TallyError::BadAggregate { index: 1, .. }),
+            "{err}"
+        );
     }
 }
 
