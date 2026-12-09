@@ -1481,8 +1481,11 @@ not blind: the CSP maps identities to voter ids, and a voter key reused across e
 them.
 
 In a CSP-mode ballot the voter checks its credential against the params, builds the package with
-the credential's weight (`Voter::build_csp_ballot`) and puts the 3,309-byte signature in the
-envelope (`csp_sig`); a verified ballot is proved for that weight. Every checker rebuilds the
+the credential's weight and puts the 3,309-byte signature in the envelope (`csp_sig`).
+`Voter::build_csp_ballot` does all three for an unverified election, where every credential has
+weight 1. A verified ballot needs a proof for that weight, so `build_csp_ballot` refuses it: the
+voter checks the credential (`Credential::verify`), builds and proves the ballot at the returned
+weight (`wardens_circuit::voter::build_ballot`) and sets `csp_sig`. Every checker rebuilds the
 signed tuple from the package, so a credential for another election, voter or weight fails. The
 hub keeps the signature with every logged and every quarantined package and serves it with the
 batch, so `GET /batches/{n}/packages` alone is enough for an audit.

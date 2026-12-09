@@ -6,7 +6,7 @@ use common::*;
 use wardens_protocol::admission::check_eligibility;
 use wardens_protocol::credential::{Credential, credential_tuple};
 use wardens_protocol::error::{ParamsError, TallyError};
-use wardens_protocol::params::{CensusEntry, voter_id};
+use wardens_protocol::params::{CensusEntry, FLAG_VERIFIED, voter_id};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::wire::AdmissionError;
 use wardens_sdk::{SdkError, VerifyError, Voter, verify_election_data};
@@ -105,4 +105,13 @@ fn the_voter_builds_with_a_checked_credential() {
         voter.build_csp_ballot(&census.verified, &[1, 2], &credential(&e, 0, 1)),
         Err(SdkError::InvalidInput(_))
     ));
+    // A verified election needs a proof this call cannot build, whatever the weight.
+    let mut verified = e.verified.clone();
+    verified.params.flags |= FLAG_VERIFIED;
+    for w in [1, 2] {
+        assert!(matches!(
+            voter.build_csp_ballot(&verified, &[1, 2], &credential(&e, 0, w)),
+            Err(SdkError::InvalidInput(m)) if m.contains("build_ballot")
+        ));
+    }
 }

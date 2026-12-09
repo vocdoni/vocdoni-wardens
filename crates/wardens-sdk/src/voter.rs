@@ -113,10 +113,9 @@ impl Voter {
         Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
     }
 
-    /// A CSP-mode ballot: checks `credential` against the election's CSP key, election id and
-    /// this voter's id, builds the package binding the credential's weight and puts the
-    /// credential's signature in the envelope. A verified election's proof is the caller's, for
-    /// that same weight; an unverified election takes weight 1 only.
+    /// An unverified CSP election's ballot: checks `credential` (weight 1) against the params'
+    /// CSP key, election id and this voter's id, and puts its signature in the envelope. A
+    /// verified election is refused; README "Credentials (CSP)" gives its path.
     pub fn build_csp_ballot(
         &self,
         keys: &VerifiedKeySet,
@@ -127,8 +126,13 @@ impl Voter {
         let csp_pk = params
             .csp_key()
             .ok_or(SdkError::InvalidInput("not a CSP election"))?;
+        if params.verified() {
+            return Err(SdkError::InvalidInput(
+                "a verified election's ballot needs a proof: wardens_circuit::voter::build_ballot",
+            ));
+        }
         let weight = credential.verify(csp_pk, &params.election_id, &self.voter_id())?;
-        if !params.verified() && weight != 1 {
+        if weight != 1 {
             return Err(SdkError::InvalidInput(
                 "an unverified election takes credentials of weight 1 only",
             ));
