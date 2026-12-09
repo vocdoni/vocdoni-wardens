@@ -946,10 +946,9 @@ fn voters_below(
     u64::try_from(count).map_err(|_| StoreError::Corrupt("voters"))
 }
 
-/// The voter cap on batch `n` (README "Voter cap"): the distinct voter ids of the committed
-/// batches `0..n` and of `packages` may not exceed `cap`. Pending batches, the one being replaced
-/// included, do not count, so every honest warden at one log head decides alike. Returns that
-/// count, stored with the batch. Batch `n - 1` must be committed, else `NotNext`.
+/// The voter cap on batch `n` (README "Voter cap"): distinct voter ids of the committed batches
+/// `0..n` plus `packages` may not exceed `cap`; pending batches do not count. Returns that count,
+/// stored with the batch. Batch `n - 1` must be committed, else `NotNext`.
 fn check_cap(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,

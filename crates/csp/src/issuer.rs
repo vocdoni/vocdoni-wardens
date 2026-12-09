@@ -49,11 +49,9 @@ pub enum Bound {
 
 /// Remembers which voter_id and weight each identity was bound to, per election.
 pub trait IssuanceStore: Send + Sync {
-    /// Atomically: an identity already bound returns its stored pair, even at the cap; else, with
-    /// `cap = Some(n)` and `n` identities bound for `eid`, `CapReached`; else inserts (eid,
-    /// identity_key) -> (voter_id, weight) and returns it. Must be linearizable across all
-    /// callers sharing the store; over a SQL DB: one transaction with a unique key on (eid,
-    /// identity_key) and the count in the same transaction.
+    /// Atomically: a bound identity returns its stored pair, even at the cap; else with
+    /// `cap = Some(n)` and `n` bound for `eid`, `CapReached`; else binds and returns the pair.
+    /// Must be linearizable across callers: over SQL, the insert and the count in one transaction.
     fn bind(
         &self,
         eid: &ElectionId,

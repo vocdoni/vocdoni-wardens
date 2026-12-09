@@ -480,12 +480,9 @@ pub struct LoggedPackage {
     pub digest: Digest,
 }
 
-/// D7.4 (mirrors v3 §9.2): each voter's final package is its last in log order
-/// (`batch_no`, then position); a final package in `X` counts nothing and no earlier package is
-/// restored. Returns `C = {final packages} \ X` in log order. Fails when the log holds more than
-/// the voter cap `N` distinct voter ids, excluded and superseded ones included, so `|C| <= N`
-/// holds for every bound that uses `N` (README "Voter cap"). The hub, the wardens, the freeze
-/// check and the SDK all count with it.
+/// D7.4 (mirrors v3 §9.2): `C = {final packages} \ X` in log order, a voter's final package being
+/// its last (`batch_no`, then position); an excluded final one restores no earlier one. Fails over
+/// more than `N` distinct voter ids, excluded and superseded included (README "Voter cap").
 pub fn counted_set(
     params: &ElectionParams,
     log: &[LoggedPackage],

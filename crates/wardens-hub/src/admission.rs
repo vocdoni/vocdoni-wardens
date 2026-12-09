@@ -91,11 +91,9 @@ impl AdmittedBatch {
     }
 }
 
-/// [`check_envelope`] on every envelope, then in-batch duplicates (DuplicatePackage,
-/// ReusedNonce), sequentially so the outcome does not depend on the thread count. Each
-/// failing envelope is reported once. `census` is the election's in census mode, `None` in
-/// CSP mode. The voter cap is the election worker's. CPU-bound: callers run it in
-/// `spawn_blocking`.
+/// [`check_envelope`] on every envelope, then in-batch duplicates (DuplicatePackage, ReusedNonce)
+/// in order, so the outcome does not depend on the thread count. `census` is `None` in CSP mode;
+/// the voter cap is the worker's. CPU-bound: run it in `spawn_blocking`.
 pub fn admit_owned(
     params: &ElectionParams,
     census: Option<&Census>,

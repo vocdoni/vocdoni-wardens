@@ -44,13 +44,8 @@ enum Fail {
 }
 
 /// The one eligibility check (D6.2) of the hub, every warden and the SDK, cheaper than any
-/// proof: envelope version and package parse (Malformed, WrongElection), voter_id == H(voter_pk)
-/// (a key of the wrong length is BadVoterSignature), then by the params' mode the census entry
-/// (NotInCensus; a CSP signature here is Malformed) or the CSP signature (NoCredential, or
-/// BadCredential for another length), the package weight (WeightMismatch; 1 in an unverified
-/// election), the voter's signature over `pkgDigest` (BadVoterSignature) and the credential over
-/// the tuple rebuilt from the package (BadCredential). `census` is the election's census in
-/// census mode; without one nobody is in it. CSP mode ignores it: the key is the params'.
+/// proof; error mapping in [`AdmissionError`]. `census` is used in census mode only (`None`:
+/// nobody is in it); CSP mode takes the key from the params.
 pub fn check_eligibility(
     params: &ElectionParams,
     census: Option<&Census>,
