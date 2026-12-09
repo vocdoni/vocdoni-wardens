@@ -1,8 +1,8 @@
 //! Proven complaints of verified elections (README "Verified tally"). A warden whose share of a
 //! final package does not open proves so in zero knowledge and lists the package in its signed
-//! `Ready`; a package is excluded only with such a proof. This repository ships no proof
-//! system; one implements both traits. Every public input is rebuilt by the checker from the
-//! logged package and the verified key set, never taken from the prover.
+//! `Ready`; a package is excluded only with such a proof. This crate ships no proof system;
+//! wardens-complaint implements both traits. Every public input is rebuilt by the checker from
+//! the logged package and the verified key set, never taken from the prover.
 //!
 //! A complaint is one blob (D7): `0x01 || seed || proof`, a proven decapsulation whose public
 //! seed does not open the commitment, or `0x02 || proof`, a proven malformed ciphertext, which

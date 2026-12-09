@@ -1,0 +1,573 @@
+//! Shared e2e harness: a real hub and ν warden nodes in this process, all with the ballot and
+//! complaint proofs, and the verified election setup in order (eid, weighted census, policy).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::packing::wardens_shape;
+use wardens_ballot::params::{StarkElectionParams, ballot_rules};
+use wardens_circuit::circuit::ElectionCircuit;
+use wardens_circuit::config::ProverConfig;
+use wardens_circuit::validator::StarkValidator;
+use wardens_circuit::voter::build_ballot;
+use wardens_complaint::wardens::{WardensComplaintProver, WardensComplaintVerifier};
+use wardens_crypto::{UserSigningKey, WardenSigningKey, os_rng};
+use wardens_hub::hooks::{HubCrashPoint, HubHooks};
+use wardens_hub::{HubConfig, HubHandle, HubTimeouts, RegisteredWarden};
+use wardens_node::hooks::NodeHooks;
+use wardens_node::{WardenConfig, WardenHandle, identity};
+use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::complaint::ComplaintProver;
+use wardens_protocol::package::{
+    BallotEnvelope, PackageWitness, build_package_with_witness, parse_package, pkg_digest,
+};
+use wardens_protocol::params::{
+    CensusEntry, ElectionParams, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, sign_close, sign_create, voter_id, warden_id,
+};
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally::LoggedPackage;
+use wardens_protocol::wire::{
+    AdmissionError, BatchCommittedResponse, CloseElection, CreateElection, ErrorCode,
+    ResultResponse, SubmitBatch,
+};
+use wardens_protocol::{ElectionId, VoterId, WardenId};
+use wardens_sdk::{HubClient, RetryPolicy, SdkError, Sequencer};
+
+const POLL: Duration = Duration::from_millis(100);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Short hub timeouts, as the wardens e2e happy path uses.
+pub fn timeouts() -> HubTimeouts {
+    HubTimeouts {
+        ack_timeout: Duration::from_secs(20),
+        ceremony_timeout: Duration::from_secs(30),
+        report_timeout: Duration::from_secs(10),
+        ready_deadline: Duration::from_secs(60),
+        tally_deadline: Duration::from_secs(120),
+        partial_grace: Duration::from_millis(300),
+        tick: Duration::from_millis(200),
+        auth_timeout: Duration::from_secs(60),
+        transfer_idle: Duration::from_secs(60),
+        transfer_deadline: Duration::from_secs(900),
+        quarantine_timeout: Duration::from_secs(120),
+        nack_grace: Duration::from_secs(10),
+        reconnect_grace: Duration::from_secs(2),
+        progress_stall: Duration::from_secs(60),
+        max_tally_deadline: Duration::from_secs(24 * 3600),
+    }
+}
+
+pub fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+}
+
+/// Polls `f` every [`POLL`] until it yields a value; panics after `timeout`.
+pub async fn wait_until<T, F, Fut>(what: &str, timeout: Duration, mut f: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// What a cluster changes from the honest one (`Setup::default()`).
+#[derive(Default)]
+pub struct Setup {
+    /// Complaint provers that replace the real one, by committee index.
+    pub complaint_provers: Vec<(u8, Arc<dyn ComplaintProver>)>,
+    /// Committee indexes whose node adds 1 to `S[0]` of its aggregate opening before signing
+    /// (test hook).
+    pub tamper_partial: Vec<u8>,
+    /// Committee indexes whose node adds 1 to `R[0]` of its aggregate opening before signing
+    /// (test hook).
+    pub tamper_partial_r: Vec<u8>,
+    /// Committee indexes whose Ready also lists the first final package, which opens (test hook).
+    pub list_openable: Vec<u8>,
+    /// Committee indexes that NACK the first package of their first verified offer, which
+    /// opens (test hook).
+    pub nack_openable: Vec<u8>,
+    /// The hub flips one bit of the first package's `e` in every custody offer (test hook).
+    pub alter_offered_ct: bool,
+    /// The hub appends batch 0's first package and proof to every later offer (test hook).
+    pub replay_logged: bool,
+    /// Hub timeouts instead of [`timeouts`].
+    pub timeouts: Option<HubTimeouts>,
+    /// Where the hub stops as if it crashed (test hook).
+    pub hub_crash_at: Option<HubCrashPoint>,
+}
+
+pub struct Cluster {
+    hub: HubHandle,
+    wardens: Vec<WardenHandle>,
+    /// Each warden's config, kept so a stopped warden restarts on the same data dir.
+    configs: Vec<(WardenId, WardenConfig)>,
+    pub validator: Arc<StarkValidator>,
+    /// One per warden; each registers the election policy itself.
+    warden_validators: Vec<Arc<StarkValidator>>,
+    pub hub_db: PathBuf,
+    pub trusted: TrustedWardens,
+    pub client: HubClient,
+    /// Warden ids in ascending order: committee index `k + 1` is `committee[k]`.
+    pub committee: Vec<WardenId>,
+}
+
+/// One voter: signing key and census weight.
+pub struct Voter {
+    pub sk: UserSigningKey,
+    pub weight: u64,
+}
+
+pub struct Election {
+    pub policy: StarkElectionParams,
+    pub keys: VerifiedKeySet,
+    pub circuit: Arc<ElectionCircuit>,
+    pub voters: Vec<Voter>,
+    organizer: UserSigningKey,
+}
+
+impl Election {
+    pub fn id(&self) -> ElectionId {
+        self.policy.wardens.election_id
+    }
+
+    /// The census weight of voter `id`, as a warden or auditor looks it up.
+    pub fn weight_of(&self, id: &VoterId) -> u64 {
+        (self.voters.iter())
+            .find(|v| voter_id(v.sk.public_key().as_bytes()) == *id)
+            .map(|v| v.weight)
+            .expect("census voter")
+    }
+}
+
+impl Cluster {
+    /// Starts the hub and `nu` warden nodes, each with its own `StarkValidator` and the real
+    /// complaint proofs, under a fresh `CARGO_TARGET_TMPDIR/<name>`, with the changes
+    /// of `setup`, and waits until every warden is connected.
+    pub async fn start_with(name: &str, nu: u8, setup: Setup) -> Cluster {
+        let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        // A hub db left by an earlier run would resume elections nobody registered.
+        let _ = std::fs::remove_dir_all(&work);
+        let mut keys = Vec::new();
+        let mut dirs = Vec::new();
+        for i in 1..=nu {
+            let dir = work.join(format!("warden-{i}"));
+            std::fs::create_dir_all(&dir).expect("warden dir");
+            keys.push(
+                identity::load_or_create(&dir)
+                    .expect("warden key")
+                    .public_key(),
+            );
+            dirs.push(dir);
+        }
+        let trusted = TrustedWardens::from_public_keys(keys.iter().copied()).expect("trusted");
+        let registry = (keys.iter().enumerate())
+            .map(|(i, pk)| RegisteredWarden {
+                slh_pk: *pk,
+                display_name: format!("warden-{}", i + 1),
+            })
+            .collect();
+        let validator = Arc::new(StarkValidator::new());
+        let listen = "127.0.0.1:0".parse().expect("listen address");
+        let mut cfg = HubConfig::with_defaults(listen, work.join("hub"), registry);
+        cfg.timeouts = setup.timeouts.unwrap_or_else(timeouts);
+        cfg.validator = Some(validator.clone());
+        cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
+        cfg.alter_offered_ct = setup.alter_offered_ct;
+        cfg.replay_logged = setup.replay_logged;
+        cfg.hooks = HubHooks {
+            crash_at: setup.hub_crash_at,
+        };
+        let hub_db = cfg.db_path();
+        let hub = wardens_hub::run(cfg).await.expect("hub");
+        let url = format!("http://{}", hub.addr);
+        let mut committee: Vec<WardenId> = keys.iter().map(warden_id).collect();
+        committee.sort_unstable();
+        let mut wardens = Vec::new();
+        let mut configs = Vec::new();
+        let mut warden_validators = Vec::new();
+        for (dir, pk) in dirs.into_iter().zip(&keys) {
+            let pos = committee.iter().position(|w| *w == warden_id(pk));
+            let index = u8::try_from(pos.expect("in committee") + 1).expect("index");
+            let mut cfg = WardenConfig::with_defaults(url.clone(), dir, trusted.clone());
+            let v = Arc::new(StarkValidator::new());
+            cfg.validator = Some(v.clone());
+            warden_validators.push(v);
+            let prover = setup.complaint_provers.iter().find(|(i, _)| *i == index);
+            cfg.complaint_prover = Some(match prover {
+                Some((_, p)) => p.clone(),
+                None => Arc::new(WardensComplaintProver),
+            });
+            cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
+            // One proof at a time per warden bounds memory on CI runners; a short progress
+            // period keeps a warden still proving at the close inside `report_timeout`.
+            cfg.proving_slots = 1;
+            cfg.timeouts.progress_interval = Duration::from_secs(1);
+            cfg.hooks = NodeHooks {
+                tamper_partial: setup.tamper_partial.contains(&index),
+                tamper_partial_r: setup.tamper_partial_r.contains(&index),
+                list_openable: setup.list_openable.contains(&index),
+                nack_openable: setup.nack_openable.contains(&index),
+                ..NodeHooks::default()
+            };
+            configs.push((warden_id(pk), cfg.clone()));
+            wardens.push(wardens_node::run(cfg).await.expect("warden"));
+        }
+        let client = HubClient::new(&url, Duration::from_secs(30)).expect("client");
+        let c = Cluster {
+            hub,
+            wardens,
+            configs,
+            validator,
+            warden_validators,
+            hub_db,
+            trusted,
+            client,
+            committee,
+        };
+        let (client, ids) = (&c.client, &c.committee);
+        wait_until("wardens connected", CONNECT_TIMEOUT, || async move {
+            let r = client.wardens().await.ok()?;
+            (ids.iter())
+                .all(|w| r.wardens.iter().any(|x| x.warden_id == *w && x.connected))
+                .then_some(())
+        })
+        .await;
+        c
+    }
+
+    pub async fn shutdown(self) {
+        for w in self.wardens {
+            w.shutdown().await;
+        }
+        self.hub.shutdown().await;
+    }
+
+    /// Shuts committee member `index` down and waits until the hub sees it disconnected.
+    pub async fn stop_warden(&mut self, index: u8) {
+        let id = self.committee[usize::from(index) - 1];
+        let pos = self.wardens.iter().position(|w| w.warden_id == id);
+        self.wardens.remove(pos.expect("running")).shutdown().await;
+        let client = &self.client;
+        wait_until("warden disconnected", CONNECT_TIMEOUT, || async move {
+            let r = client.wardens().await.ok()?;
+            (r.wardens.iter())
+                .any(|x| x.warden_id == id && !x.connected)
+                .then_some(())
+        })
+        .await;
+    }
+
+    /// Committee member `index`'s config.
+    fn config(&self, index: u8) -> &WardenConfig {
+        let id = self.committee[usize::from(index) - 1];
+        let (_, cfg) = (self.configs.iter().find(|(w, _)| *w == id)).expect("config");
+        cfg
+    }
+
+    /// Committee member `index`'s database, read only.
+    pub fn warden_db(&self, index: u8) -> rusqlite::Connection {
+        let path = self.config(index).data_dir.join(wardens_node::DB_FILE);
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let db = rusqlite::Connection::open_with_flags(path, flags).expect("warden db");
+        db.busy_timeout(Duration::from_secs(10))
+            .expect("busy timeout");
+        db
+    }
+
+    /// Committee member `index`'s signing key, as a dishonest warden would use it.
+    pub fn warden_key(&self, index: u8) -> WardenSigningKey {
+        identity::load_or_create(&self.config(index).data_dir).expect("warden key")
+    }
+
+    /// Starts committee member `index` again from its data dir and waits until it is connected.
+    pub async fn restart_warden(&mut self, index: u8) {
+        let id = self.committee[usize::from(index) - 1];
+        let cfg = self.config(index).clone();
+        self.wardens
+            .push(wardens_node::run(cfg).await.expect("warden"));
+        let client = &self.client;
+        wait_until("warden reconnected", CONNECT_TIMEOUT, || async move {
+            let r = client.wardens().await.ok()?;
+            (r.wardens.iter())
+                .any(|x| x.warden_id == id && x.connected)
+                .then_some(())
+        })
+        .await;
+    }
+
+    /// Creates an election in order (eid, census with voter `i` at `weights[i]`, sorted
+    /// by voter id, params and policy, the policy's census check, validator registration,
+    /// `CreateElection`) and waits for the verified key set and the `Ready` state.
+    pub async fn create_election(
+        &self,
+        rng: &mut StdRng,
+        theta: u8,
+        mode: BallotMode,
+        max_weight: u64,
+        weights: &[u64],
+    ) -> Election {
+        let organizer = UserSigningKey::generate(rng);
+        let organizer_pk = organizer.public_key().as_bytes().to_vec();
+        let mut organizer_nonce = [0u8; 32];
+        rng.fill_bytes(&mut organizer_nonce);
+        let eid = compute_election_id(&organizer_pk, &organizer_nonce);
+
+        let voters: Vec<Voter> = (weights.iter())
+            .map(|&weight| Voter {
+                sk: UserSigningKey::generate(rng),
+                weight,
+            })
+            .collect();
+        let mut census: Vec<CensusEntry> = (voters.iter())
+            .map(|v| CensusEntry {
+                voter_id: voter_id(v.sk.public_key().as_bytes()),
+                weight: v.weight,
+            })
+            .collect();
+        census.sort_unstable();
+        let census_size = u32::try_from(census.len()).expect("census size");
+        let (num_fields, max_value) =
+            wardens_shape(&mode, max_weight, census_size).expect("wardens shape");
+        let start = now_s();
+        let params = ElectionParams {
+            version: PARAMS_VERSION,
+            election_id: eid,
+            organizer_nonce,
+            nu: u8::try_from(self.committee.len()).expect("nu"),
+            theta,
+            quorum_q: theta,
+            num_fields,
+            max_value,
+            start,
+            end: start + 600,
+            flags: FLAG_VERIFIED,
+            organizer_pk,
+            census_root: census_root(&census).expect("census root"),
+            census_size,
+            ballot_rules: ballot_rules(&mode, max_weight, census_size).expect("ballot rules"),
+            committee: self.committee.clone(),
+        };
+        let policy = StarkElectionParams::new(params.clone(), mode, max_weight).expect("policy");
+        policy
+            .check_census(&census)
+            .expect("census within the policy");
+        self.validator.register(policy.clone()).expect("register");
+        for v in &self.warden_validators {
+            v.register(policy.clone()).expect("register at a warden");
+        }
+        let circuit = self.validator.get(&eid).expect("registered");
+
+        let organizer_sig = sign_create(&params, &organizer, &mut os_rng()).expect("sign");
+        (self.client)
+            .create_election(&CreateElection {
+                params: params.clone(),
+                census,
+                organizer_sig,
+            })
+            .await
+            .expect("create election");
+        let client = &self.client;
+        let key_set = wait_until("key set", CONNECT_TIMEOUT, || async move {
+            client.election(&eid).await.ok()?.key_set
+        })
+        .await;
+        let keys = key_set.verify(&self.trusted, None).expect("key set");
+        assert_eq!(keys.params, params);
+        wait_until("election ready", CONNECT_TIMEOUT, || async move {
+            (client.election(&eid).await.ok()?.state == ElectionState::Ready).then_some(())
+        })
+        .await;
+        Election {
+            policy,
+            keys,
+            circuit,
+            voters,
+            organizer,
+        }
+    }
+
+    /// Submits one batch through the SDK sequencer, which checks the custody certificate.
+    pub async fn submit(
+        &self,
+        e: &Election,
+        envelopes: Vec<BallotEnvelope>,
+    ) -> BatchCommittedResponse {
+        let retry = RetryPolicy {
+            attempts: 1,
+            backoff: Duration::ZERO,
+        };
+        Sequencer::new(self.client.clone(), self.trusted.clone())
+            .submit_batch(&e.keys, envelopes, retry)
+            .await
+            .expect("submit batch")
+    }
+
+    /// Submits a batch the hub must reject and returns its per-position admission errors.
+    pub async fn reject(
+        &self,
+        e: &Election,
+        envelopes: Vec<BallotEnvelope>,
+    ) -> Vec<(u32, AdmissionError)> {
+        let req = SubmitBatch {
+            election_id: e.id(),
+            envelopes,
+        };
+        match self.client.submit_batch(&req).await {
+            Err(SdkError::Api(a)) => {
+                assert_eq!(a.code, ErrorCode::BatchRejected, "{a:?}");
+                a.batch_errors
+            }
+            other => panic!("expected BatchRejected, got {other:?}"),
+        }
+    }
+
+    pub async fn close(&self, e: &Election) -> ElectionState {
+        let organizer_sig = sign_close(&e.id(), &e.organizer, &mut os_rng()).expect("sign close");
+        (self.client)
+            .close(&CloseElection {
+                election_id: e.id(),
+                organizer_sig,
+            })
+            .await
+            .expect("close")
+            .state
+    }
+
+    /// Every logged package in log order, with its bytes.
+    pub async fn logged(&self, e: &Election) -> Vec<(LoggedPackage, Vec<u8>)> {
+        let mut out = Vec::new();
+        let log = self.client.log(&e.id()).await.expect("log");
+        for entry in log.entries {
+            let b = (self.client.batch_packages(&e.id(), entry.batch_no).await).expect("batch");
+            for (pos, env) in b.envelopes.into_iter().enumerate() {
+                let pkg = parse_package(&e.policy.wardens, &env.package).expect("package");
+                let lp = LoggedPackage {
+                    batch_no: entry.batch_no,
+                    position: u32::try_from(pos).expect("position"),
+                    voter_id: pkg.voter_id,
+                    digest: pkg_digest(&env.package),
+                };
+                out.push((lp, env.package));
+            }
+        }
+        out
+    }
+
+    pub async fn wait_terminal(&self, e: &Election, timeout: Duration) -> ResultResponse {
+        let (client, eid) = (&self.client, e.id());
+        wait_until("terminal state", timeout, || async move {
+            let r = client.result(&eid).await.ok()?;
+            r.state.is_terminal().then_some(r)
+        })
+        .await
+    }
+}
+
+/// Runs `f` over `jobs` on scoped threads, at most one per available core at a time (bounds
+/// memory on small CI runners), and returns the results in input order.
+fn on_cores<T: Sync, R: Send>(jobs: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let width = std::thread::available_parallelism().map_or(1, |n| n.get());
+    tokio::task::block_in_place(|| {
+        let mut out = Vec::with_capacity(jobs.len());
+        for chunk in jobs.chunks(width) {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = chunk.iter().map(|j| s.spawn(|| f(j))).collect();
+                out.extend(
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("prover thread")),
+                );
+            });
+        }
+        out
+    })
+}
+
+/// Builds and proves `(voter, votes)` ballots on [`on_cores`], each with its build time.
+/// Package randomness comes from `seed`; proving salts and blinding from the OS.
+pub fn build_ballots(
+    e: &Election,
+    ballots: &[(usize, Vec<u64>)],
+    seed: u64,
+) -> Vec<(BallotEnvelope, Duration)> {
+    let jobs: Vec<_> = ballots.iter().zip(seed..).collect();
+    on_cores(&jobs, |&((i, votes), seed)| {
+        let v = &e.voters[*i];
+        let mut rng = StdRng::seed_from_u64(seed);
+        let t = Instant::now();
+        let env = build_ballot(&e.circuit, &e.keys, &v.sk, votes, v.weight, &mut rng)
+            .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
+        (env, t.elapsed())
+    })
+}
+
+/// Edits the package bytes of a ballot, and its witness, before it is proved.
+pub type Edit = Box<dyn Fn(&mut [u8], &mut PackageWitness, &mut StdRng) + Send + Sync>;
+
+/// [`build_ballots`] with each package edited between building and proving. The ballot STARK
+/// binds the package bytes but not that `ct_i` encapsulates the key `seed_i` derives from, so
+/// an edited ciphertext or commitment keeps a valid proof.
+pub fn build_edited_ballots(
+    e: &Election,
+    ballots: &[(usize, Vec<u64>, Edit)],
+    seed: u64,
+) -> Vec<BallotEnvelope> {
+    let jobs: Vec<_> = ballots.iter().zip(seed..).collect();
+    on_cores(&jobs, |&((i, votes, edit), seed)| {
+        let (v, p) = (&e.voters[*i], &e.policy);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let lanes = (p.packing().pack(&p.mode, votes, v.weight)).expect("pack");
+        let vid = voter_id(v.sk.public_key().as_bytes());
+        let matrix = e.circuit.matrix();
+        let (mut bytes, mut witness) =
+            build_package_with_witness(&e.keys, matrix, &vid, &lanes, &mut rng).expect("package");
+        edit(&mut bytes, &mut witness, &mut rng);
+        let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
+        let cfg = ProverConfig::from_os().expect("prover config");
+        let proof = (e.circuit.prove(&cfg, &pkg, &witness, v.weight)).expect("ballot proof");
+        e.circuit
+            .verify(&pkg, v.weight, &proof)
+            .expect("valid for the edited package");
+        let mut env = BallotEnvelope::sign(bytes, &v.sk, &mut rng).expect("sign");
+        env.validity_proof = Some(proof);
+        env
+    })
+}
+
+/// Per-field tally of the last ballot of each voter, each value times the census weight when
+/// the mode is weighted.
+pub fn expected_tally(e: &Election, ballots: &[(usize, Vec<u64>)]) -> Vec<u64> {
+    let last: HashMap<usize, &Vec<u64>> = ballots.iter().map(|(i, v)| (*i, v)).collect();
+    let mut tally = vec![0u64; usize::from(e.policy.mode.num_fields)];
+    for (i, votes) in last {
+        let w = if e.policy.mode.weighted {
+            e.voters[i].weight
+        } else {
+            1
+        };
+        for (t, v) in tally.iter_mut().zip(votes) {
+            *t += w * v;
+        }
+    }
+    tally
+}

@@ -1,5 +1,5 @@
 //! The lattice commitment's ring `F_p[X]/(X^256 + 1)` and its public matrix (spec rulings R1, R6,
-//! R7). One implementation serves the wardens, the hub, the SDK and the STARK repo.
+//! R7). One implementation serves the wardens, the hub, the SDK and the STARK proofs.
 //!
 //! Operations on secret data (field arithmetic, the NTT, pointwise products, the sampler, commitments
 //! and opening sums) are branch-free and index tables only by public positions; the matrix and

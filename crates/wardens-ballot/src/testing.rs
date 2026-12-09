@@ -1,0 +1,330 @@
+//! Test fixtures for the ballot statement: an offline election with a real key ceremony and
+//! voters, like the wardens-protocol tests' `fixture()`. Test code only; it panics freely.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use wardens_crypto::lattice::Matrix;
+use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
+use wardens_protocol::VoterId;
+use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
+use wardens_protocol::package::{
+    Package, PackageWitness, build_package_with_witness, parse_package,
+};
+use wardens_protocol::params::{
+    CensusEntry, ElectionParams, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens, census_root,
+    compute_election_id, voter_id, warden_id,
+};
+
+use crate::mode::BallotMode;
+use crate::packing::wardens_shape;
+use crate::params::{StarkElectionParams, ballot_rules};
+
+/// The circuit tests pass each ballot's weight to the prover and verifier themselves, so the
+/// census is unit weights and is not consulted.
+pub struct Fixture {
+    pub policy: StarkElectionParams,
+    pub keys: VerifiedKeySet,
+    pub voters: Vec<UserSigningKey>,
+    pub trusted: TrustedWardens,
+    /// `rho_i` of warden i+1, for [`Fixture::decaps_key`].
+    pub seeds: Vec<KemSeed>,
+    pub organizer: UserSigningKey,
+    /// The election's lattice matrix, which every package commits with.
+    pub matrix: Arc<Matrix>,
+}
+
+type Key = (u8, u8, BallotMode, u64, usize, u64);
+
+/// One fixture per argument tuple, built once per test binary and shared.
+pub fn fixture(
+    nu: u8,
+    theta: u8,
+    mode: BallotMode,
+    max_weight: u64,
+    n_voters: usize,
+    seed: u64,
+) -> Arc<Fixture> {
+    static CACHE: OnceLock<Mutex<HashMap<Key, Arc<Fixture>>>> = OnceLock::new();
+    let key = (nu, theta, mode, max_weight, n_voters, seed);
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    cache
+        .entry(key)
+        .or_insert_with(|| Arc::new(build(nu, theta, mode, max_weight, n_voters, seed)))
+        .clone()
+}
+
+fn build(
+    nu: u8,
+    theta: u8,
+    mode: BallotMode,
+    max_weight: u64,
+    n_voters: usize,
+    seed: u64,
+) -> Fixture {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let organizer = UserSigningKey::generate(&mut rng);
+    let voters: Vec<UserSigningKey> = (0..n_voters)
+        .map(|_| UserSigningKey::generate(&mut rng))
+        .collect();
+    let mut census: Vec<CensusEntry> = voters
+        .iter()
+        .map(|v| CensusEntry::unit(voter_id(v.public_key().as_bytes())))
+        .collect();
+    census.sort_unstable();
+    let census_size = u32::try_from(n_voters).expect("census size");
+    let (num_fields, max_value) =
+        wardens_shape(&mode, max_weight, census_size).expect("fixture policy");
+    let wardens: Vec<WardenSigningKey> = (0..nu)
+        .map(|_| WardenSigningKey::generate(&mut rng))
+        .collect();
+    let trusted = TrustedWardens::from_public_keys(wardens.iter().map(|w| w.public_key()))
+        .expect("distinct warden keys");
+    let organizer_pk = organizer.public_key().as_bytes().to_vec();
+    let mut organizer_nonce = [0u8; 32];
+    rand::Rng::fill_bytes(&mut rng, &mut organizer_nonce);
+    let params = ElectionParams {
+        version: PARAMS_VERSION,
+        election_id: compute_election_id(&organizer_pk, &organizer_nonce),
+        organizer_nonce,
+        nu,
+        theta,
+        quorum_q: theta,
+        num_fields,
+        max_value,
+        start: 1_000,
+        end: 2_000,
+        flags: if theta == 1 { FLAG_ALLOW_THETA_ONE } else { 0 },
+        organizer_pk,
+        census_root: census_root(&census).expect("census"),
+        census_size,
+        ballot_rules: ballot_rules(&mode, max_weight, census_size).expect("fixture policy"),
+        committee: wardens.iter().map(|w| warden_id(&w.public_key())).collect(),
+    };
+    let seeds: Vec<KemSeed> = (0..nu).map(|_| KemSeed::generate(&mut rng)).collect();
+    let keys = seeds
+        .iter()
+        .zip(&wardens)
+        .zip(1..=nu)
+        .map(|((s, w), i)| {
+            WardenElectionKey::create(&params, i, s, w, &mut rng).expect("warden key")
+        })
+        .collect();
+    let keys = ElectionKeySet {
+        params: params.clone(),
+        keys,
+    }
+    .verify(&trusted, None)
+    .expect("key set");
+    let matrix = Arc::new(Matrix::for_election(&params.election_id).expect("matrix"));
+    let policy = StarkElectionParams::new(params, mode, max_weight).expect("fixture policy");
+    Fixture {
+        policy,
+        keys,
+        voters,
+        trusted,
+        seeds,
+        organizer,
+        matrix,
+    }
+}
+
+impl Fixture {
+    pub fn voter_id(&self, voter: usize) -> VoterId {
+        voter_id(self.voters[voter].public_key().as_bytes())
+    }
+
+    /// `dk` of warden `index` (1-based).
+    pub fn decaps_key(&self, index: u8) -> KemDecapsKey {
+        KemDecapsKey::from_seed(&self.seeds[usize::from(index) - 1])
+    }
+
+    /// Packs `votes` (no ballot-rule check, so negative tests can build bad ballots) and builds
+    /// the package with its witness.
+    pub fn ballot(
+        &self,
+        voter: usize,
+        votes: &[u64],
+        weight: u64,
+        rng: &mut StdRng,
+    ) -> (Vec<u8>, Package, PackageWitness) {
+        let lanes = self
+            .policy
+            .packing()
+            .pack(&self.policy.mode, votes, weight)
+            .expect("pack");
+        let (bytes, witness) = build_package_with_witness(
+            &self.keys,
+            &self.matrix,
+            &self.voter_id(voter),
+            &lanes,
+            rng,
+        )
+        .expect("package");
+        let pkg = parse_package(&self.policy.wardens, &bytes).expect("parse");
+        (bytes, pkg, witness)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wardens_crypto::reconstruct;
+    use wardens_protocol::package::{check_share, pkg_digest};
+
+    use super::*;
+    use crate::mode::check_ballot;
+    use crate::public::{
+        LayoutError, PV_PKG_DIGEST, PV_T0, num_public_values, public_values, pv_t1, pv_weight,
+        words_le,
+    };
+    use crate::witness::{decode_witness, encode_witness};
+
+    /// n = 4, B = 26, k = 2, L = 2 at 4 voters.
+    fn mode() -> BallotMode {
+        BallotMode {
+            num_fields: 4,
+            min_value: 0,
+            max_value: 15,
+            unique_values: false,
+            cost_exponent: 1,
+            max_value_sum: 30,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: true,
+        }
+    }
+
+    fn fx() -> Arc<Fixture> {
+        fixture(5, 3, mode(), 1 << 20, 4, 1)
+    }
+
+    #[test]
+    fn fixture_is_cached_and_valid() {
+        let f = fx();
+        assert!(Arc::ptr_eq(&f, &fx()));
+        assert_eq!(f.policy.packing().lanes, 2);
+        assert_eq!(f.policy.validate(), Ok(()));
+        // wardens_shape keeps the wardens tally bound max_value · census_size < p.
+        assert_eq!(f.policy.wardens.validate(&f.trusted, None), Ok(()));
+        assert_eq!(
+            *f.matrix,
+            Matrix::for_election(&f.policy.wardens.election_id).unwrap()
+        );
+    }
+
+    #[test]
+    fn package_opens_for_every_warden_and_reconstructs_the_lanes() {
+        let f = fx();
+        let mut rng = StdRng::seed_from_u64(9);
+        let votes = [3, 0, 15, 7];
+        assert_eq!(
+            check_ballot(&f.policy.mode, &votes, 5, f.policy.max_weight),
+            Ok(25)
+        );
+        let (_, pkg, witness) = f.ballot(2, &votes, 5, &mut rng);
+        let lanes = f.policy.packing().pack(&f.policy.mode, &votes, 5).unwrap();
+        let openings: Vec<_> = (1..=f.policy.wardens.nu)
+            .map(|i| {
+                check_share(&f.policy.wardens, &f.matrix, i, &f.decaps_key(i), &pkg).expect("open")
+            })
+            .collect();
+        for (o, r) in openings.iter().zip(&witness.r) {
+            assert_eq!(*o.r, **r);
+        }
+        for (l, lane) in lanes.iter().enumerate() {
+            let points: Vec<_> = (1..=3u8)
+                .map(|i| (i, openings[usize::from(i) - 1].s[l]))
+                .collect();
+            assert_eq!(reconstruct(&points).unwrap().value(), *lane);
+            assert_eq!(witness.coeffs[l][0].value(), *lane);
+        }
+        let back = f
+            .policy
+            .packing()
+            .unpack_ballot(&f.policy.mode, &lanes, 5)
+            .unwrap();
+        assert_eq!(back, votes);
+        let round = decode_witness(&encode_witness(&witness)).unwrap();
+        assert_eq!(round.nonce, witness.nonce);
+        assert_eq!(round.seeds.len(), 5);
+        assert!(round.r.iter().zip(&witness.r).all(|(a, b)| **a == **b));
+    }
+
+    #[test]
+    fn public_values_layout() {
+        let f = fx();
+        let mut rng = StdRng::seed_from_u64(10);
+        let (bytes, pkg, _) = f.ballot(1, &[1, 2, 3, 4], 2, &mut rng);
+        let pv = public_values(&f.policy, &pkg, 2).unwrap();
+        assert_eq!(pv.len(), num_public_values(5, 2));
+        assert_eq!(pv.len(), 8 + 8 + 5 * 1280 + 10 + 1);
+        assert_eq!(pv[..8], words_le(&f.policy.digest()));
+        // The digest the hub computes over the builder's bytes.
+        assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&bytes)));
+        // `t0` exactly as the package carries it: NTT form, warden, row, slot order.
+        for (i, c) in pkg.commitments.iter().enumerate() {
+            let at = PV_T0 + i * 1280;
+            assert!(
+                pv[at..at + 1280]
+                    .iter()
+                    .zip(&c.t0)
+                    .all(|(a, b)| *a == b.value())
+            );
+            for (l, t) in c.t1.iter().enumerate() {
+                assert_eq!(pv[pv_t1(5) + 2 * i + l], t.value());
+            }
+        }
+        assert_eq!(pv[pv_weight(5, 2)..], [2]);
+        let max = f.policy.max_weight;
+        assert_eq!(
+            public_values(&f.policy, &pkg, max).unwrap().last(),
+            Some(&max)
+        );
+        use LayoutError as E;
+        // 0, max_weight + 1 and p + 1 are refused natively.
+        for w in [0, max + 1, wardens_crypto::P + 1] {
+            assert_eq!(
+                public_values(&f.policy, &pkg, w),
+                Err(E::Weight),
+                "weight {w}"
+            );
+        }
+        let mut other = pkg.clone();
+        other.election_id[0] ^= 1;
+        assert_eq!(public_values(&f.policy, &other, 2), Err(E::WrongElection));
+        let mut few = pkg.clone();
+        few.commitments.pop();
+        assert_eq!(public_values(&f.policy, &few, 2), Err(E::Commitments));
+        let mut short = pkg.clone();
+        short.commitments[2].t1.pop();
+        assert_eq!(public_values(&f.policy, &short, 2), Err(E::Commitments));
+        let mut short = pkg.clone();
+        short.commitments[0].t0.pop();
+        assert_eq!(public_values(&f.policy, &short, 2), Err(E::Commitments));
+        let mut few = pkg;
+        few.cts.pop();
+        assert_eq!(public_values(&f.policy, &few, 2), Err(E::CtCount));
+    }
+
+    /// The package digest in the public values is the digest of the exact bytes the builder
+    /// emitted, so the re-encoding inverts the strict parse.
+    #[test]
+    fn package_digest_is_over_the_builder_bytes() {
+        let shapes = [
+            (fx(), [1, 2, 3, 4]),
+            (fixture(3, 2, mode(), 1 << 20, 4, 2), [15, 0, 0, 15]),
+        ];
+        for (f, votes) in shapes {
+            for (voter, seed) in [(0, 20), (3, 21)] {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let (bytes, pkg, _) = f.ballot(voter, &votes, 1, &mut rng);
+                let pv = public_values(&f.policy, &pkg, 1).unwrap();
+                assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&bytes)));
+            }
+        }
+    }
+}
