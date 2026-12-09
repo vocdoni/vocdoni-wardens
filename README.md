@@ -251,7 +251,7 @@ width and the aggregate norm bound.
 - The hub's election worker checks it when a batch is about to be offered. In position order, a
   voter id already logged, held in quarantine or met earlier in the batch passes; a new one passes
   while slots remain and is otherwise refused with `VoterCapReached`, which rejects the whole
-  batch. HTTP admission checks signatures only, so concurrent submissions cannot pass the cap
+  batch. HTTP admission does not check the cap, so concurrent submissions cannot pass it
   together. A held package keeps its voter's slot until it is rejected or dropped.
 - Every warden refuses to ack an offer, and to store a caught-up batch, when the distinct voter ids
   of its committed batches before it plus those of the batch exceed `N`. Pending batches do not
@@ -2080,7 +2080,7 @@ published in this repository.
 
 | PoC | DAVINCI v3-PQ |
 |---|---|
-| CanonicalPackage version 5 (with `voter_id`, 32-byte nonce) | v3 §5.1 CanonicalPackage (voteID, pkgCommit); the port maps `voter_id` to the slot / PQ key binding |
+| CanonicalPackage version 6 (with `voter_id`, the weight, 32-byte nonce) | v3 §5.1 CanonicalPackage (voteID, pkgCommit); the port maps `voter_id` to the slot / PQ key binding |
 | `pkgDigest = H("pkg-digest", ...)` (derive_key context) | v3 §5.1 unkeyed `Blake3(CanonicalPackage)`; the port switches to v3's |
 | No ciphertext digest `d`; `pkgDigest` (signed by the voter) covers the ciphertexts | paper §4 `d = H(c_1..c_ν)` in the `R_cast` statement; a port with a ballot proof must bind the ciphertexts (`d` or `pkgDigest`) into the proof statement |
 | `D_b`, `CustodyAck` (binds `batch_no`, `prev_head`), `CustodyCertificate` | proposal §4.3 (digest, ack) and §4.4 (acks verified in the ZisK batch guest; `D_b` in public outputs) |
