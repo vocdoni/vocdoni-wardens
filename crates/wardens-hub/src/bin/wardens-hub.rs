@@ -12,7 +12,7 @@ use wardens_hub::{HubConfig, RegisteredWarden};
 use wardens_protocol::params::parse_warden_list;
 
 #[derive(Parser, Debug)]
-#[command(name = "wardens-hub", version, about = "Masked Shamir wardens hub")]
+#[command(name = "wardens-hub", version, about = "Shamir wardens hub")]
 struct Args {
     /// Listen address (port 0 picks a free port).
     #[arg(long, default_value = "127.0.0.1:8700")]
