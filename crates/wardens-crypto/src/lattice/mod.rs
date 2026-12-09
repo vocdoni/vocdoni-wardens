@@ -1,20 +1,30 @@
 //! The lattice commitment's ring `F_p[X]/(X^256 + 1)` and its public matrix (spec rulings R1, R6,
 //! R7). One implementation serves the wardens, the hub, the SDK and the STARK repo.
 //!
-//! Operations on secret data (field arithmetic, the NTT, pointwise products) are branch-free and
-//! index tables only by public positions; the matrix is public and may be built in variable time.
+//! Operations on secret data (field arithmetic, the NTT, pointwise products, the sampler, commitments
+//! and opening sums) are branch-free and index tables only by public positions; the matrix and
+//! published aggregates are public and may be handled in variable time.
 use shake::{ExtendableOutput, Shake256, Shake256Reader, Update, XofReader};
 use thiserror::Error;
 
 use crate::field::Fp;
 
+mod cdt;
+mod commit;
 pub mod kat;
 mod kat_vectors;
 mod matrix;
 mod ntt;
+mod sampler;
 
+pub use cdt::CDT;
+pub use commit::{
+    AggregateError, Commitment, CommitmentSum, MAX_COUNT, Opening, OpeningSum, PROFILE_LEN, check,
+    check_aggregate, commit, decode_r, opens, profile_bytes,
+};
 pub use matrix::{Matrix, matrix_seed};
 pub use ntt::{PSI, ZETAS, ZETAS_INV, intt, ntt, pointwise_acc};
+pub use sampler::expand_r;
 
 /// Ring degree.
 pub const D: usize = 256;
@@ -61,6 +71,12 @@ pub enum LatticeError {
     NonCanonical,
     #[error("lane count out of range")]
     Lanes,
+    #[error("coefficient out of bound")]
+    Bound,
+    #[error("more openings than MAX_COUNT")]
+    Count,
+    #[error("opening sum overflow")]
+    Overflow,
 }
 
 /// A SHAKE256 reader over `[len(dst)] ‖ dst ‖ parts`.

@@ -12,6 +12,8 @@ pub const DOMAIN_PREFIX: &str = "vocdoni-wardens v1 ";
 pub const BALLOT_CTX_TAG: &str = "ballot-ctx";
 /// SHAKE header kind of the per-warden stream [`warden_stream`].
 pub const SHAKE_KIND_STREAM: u8 = 0x04;
+/// SHAKE header kind of [`lattice_seed`]; no other wardens SHAKE input uses it.
+pub const SHAKE_KIND_SEED: u8 = 0x06;
 
 /// SHAKE256 rate: the stream is read one block of this size at a time.
 const SHAKE_BLOCK: usize = 136;
@@ -23,6 +25,23 @@ pub type Digest = [u8; 32];
 /// `H(index)`: "v", format 2, [`SHAKE_KIND_STREAM`], warden index; starts every wardens SHAKE input.
 pub const fn shake_header(index: u8) -> [u8; 4] {
     [0x76, 0x02, SHAKE_KIND_STREAM, index]
+}
+
+/// "v", format 2, [`SHAKE_KIND_SEED`], warden index: starts the input of [`lattice_seed`].
+pub const fn seed_header(index: u8) -> [u8; 4] {
+    [0x76, 0x02, SHAKE_KIND_SEED, index]
+}
+
+/// `seed_i = SHAKE256(seed_header(i) ‖ K_i ‖ ctx)[0..32]`, the seed of warden `i`'s opening;
+/// hasher and reader zeroize on drop.
+pub fn lattice_seed(key: &SharedKey, ctx: &Digest, index: u8) -> Zeroizing<[u8; 32]> {
+    let mut xof = Shake256::default();
+    xof.update(&seed_header(index));
+    xof.update(key.as_bytes());
+    xof.update(ctx);
+    let mut seed = Zeroizing::new([0u8; 32]);
+    xof.finalize_xof().read(seed.as_mut());
+    seed
 }
 
 /// `H(tag, m)`: Blake3 derive-key mode with context `"vocdoni-wardens v1 " + tag`,

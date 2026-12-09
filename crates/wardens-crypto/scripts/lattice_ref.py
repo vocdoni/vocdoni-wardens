@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Independent reference of wardens-crypto's lattice ring and matrix (src/lattice).
+"""Independent reference of wardens-crypto's lattice module (src/lattice): ring, matrix, seed,
+sampler, commitment and aggregate.
 
     python3 -I scripts/lattice_ref.py               prints src/lattice/kat_vectors.rs
     python3 -I scripts/lattice_ref.py --check FILE  exits 1 when FILE differs from that output
 
-Integers mod p and hashlib.shake_256 only; self-checks run before any output.
+Integers mod p and hashlib.shake_256 only; self-checks run before any output. The CDT is read from
+src/lattice/cdt.rs, which scripts/gen_cdt.py generates and checks; the sampler here is a binary search.
 """
+import bisect
 import hashlib
+import os
+import re
 import sys
 
 P = 2**64 - 2**32 + 1
@@ -15,8 +20,23 @@ PROFILE_ID = 0x01
 PSI = 0x1905_D02A_5C41_1F4E
 DST_MATRIX_SEED = b"vocdoni-wardens v1 lattice-matrix-seed"
 DST_MATRIX = b"vocdoni-wardens v1 lattice-matrix"
+DST_R = b"vocdoni-wardens v1 lattice-r"
 DST_KAT = b"vocdoni-wardens v1 lattice-kat"
 KAT_ELECTION = bytes([0x11] * 32)
+R_LEN = RANK * D
+SHAKE_KIND_SEED = 0x06
+
+
+def read_cdt():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "lattice", "cdt.rs")
+    with open(path, encoding="utf-8") as f:
+        rows = re.findall(r"\[0x([0-9a-f]{16}), 0x([0-9a-f]{16}), 0x([0-9a-f]{16})\]", f.read())
+    cdt = [int(a, 16) | int(b, 16) << 64 | int(c, 16) << 128 for a, b, c in rows]
+    assert len(cdt) == 254 and cdt == sorted(cdt)
+    return cdt
+
+
+CDT = read_cdt()
 
 
 def shake(dst, data, n):
@@ -121,6 +141,26 @@ def kat_digest(data):
     return shake(DST_KAT, data, 32)
 
 
+def lattice_seed(key, ctx, index):
+    return hashlib.shake_256(bytes([0x76, 0x02, SHAKE_KIND_SEED, index]) + key + ctx).digest(32)
+
+
+def expand_r(seed):
+    out = shake(DST_R, bytes([PROFILE_ID]) + seed, 24 * R_LEN)
+    words = (int.from_bytes(out[i : i + 24], "little") for i in range(0, len(out), 24))
+    return [bisect.bisect_right(CDT, u) - 127 for u in words]
+
+
+def commit(a, b, s, r):
+    """(t0 in NTT form, row-major; t1 = s + coefficients of intt(<b, r>))."""
+    r_hat = [ntt([x % P for x in r[j * D : (j + 1) * D]]) for j in range(RANK)]
+    t0 = []
+    for row in a:
+        t0 += [sum(row[j][e] * r_hat[j][e] for j in range(RANK)) % P for e in range(D)]
+    u = intt([sum(b[j][e] * r_hat[j][e] for j in range(RANK)) % P for e in range(D)])
+    return t0, [(x + y) % P for x, y in zip(s, u)]
+
+
 def le(words):
     return b"".join(w.to_bytes(8, "little") for w in words)
 
@@ -135,6 +175,17 @@ def self_check():
     ident = [[[int(r == c)] * D for c in range(RANK)] for r in range(ROWS)]
     assert invertible(ident, [[int(c == ROWS)] * D for c in range(RANK)])
     assert not invertible(ident, [ident[0][c] for c in range(RANK)])
+    assert all(-127 <= x <= 127 for x in expand_r(bytes(32)))
+    assert bisect.bisect_right(CDT, 0) == 0 and bisect.bisect_right(CDT, 2**192 - 1) == 254
+
+
+def rust_i8(name, values):
+    """rustfmt's layout: one line when it fits in 100 columns."""
+    head = f"pub const {name}: [i8; {len(values)}] = ["
+    line = head + ", ".join(str(v) for v in values) + "];"
+    if len(line) <= 100:
+        return line
+    return "\n".join([head, "    " + " ".join(f"{v}," for v in values), "];"])
 
 
 def rust_bytes(name, data):
@@ -161,6 +212,28 @@ def render():
         f"pub const KAT_MATRIX_COUNTER: u8 = {counter};",
         "/// `kat_digest` of that matrix: every `a_hat` slot, then every `b_hat` slot, u64 LE.",
         rust_bytes("KAT_MATRIX", kat_digest(le(matrix))),
+    ]
+    cdt = b"".join(t.to_bytes(24, "little") for t in CDT)
+    r = expand_r(bytes([0x22] * 32))
+    t0, t1 = commit(a, b, [1, 2, 3], r)
+    r2 = expand_r(bytes([0x23] * 32))
+    big_r = [x + y for x, y in zip(r, r2)]
+    agg = le([5, 7, 9]) + b"".join(x.to_bytes(4, "little", signed=True) for x in big_r)
+    seed = lattice_seed(bytes([0x33] * 32), bytes([0x44] * 32), 3)
+    vectors += [
+        "/// `kat_digest` of `CDT`, three u64 LE limbs per threshold.",
+        rust_bytes("KAT_CDT", kat_digest(cdt)),
+        "/// `lattice_seed` of key `[0x33; 32]`, ctx `[0x44; 32]`, index 3.",
+        rust_bytes("KAT_SEED", seed),
+        "/// `kat_digest` of `expand_r([0x22; 32])` as bytes.",
+        rust_bytes("KAT_R", kat_digest(bytes(x & 0xFF for x in r))),
+        "/// The first 16 coefficients of `expand_r([0x22; 32])`.",
+        rust_i8("KAT_R_HEAD", r[:16]),
+        "/// `kat_digest` of the commitment to `s = [1, 2, 3]` with that `r` under the matrix above.",
+        rust_bytes("KAT_COMMIT", kat_digest(le(t0 + t1))),
+        "/// `kat_digest` of `S ‖ encode_r` for the openings of seeds `[0x22; 32]` (`s = [1, 2, 3]`)",
+        "/// and `[0x23; 32]` (`s = [4, 5, 6]`).",
+        rust_bytes("KAT_AGGREGATE", kat_digest(agg)),
     ]
     return "\n".join(vectors) + "\n"
 

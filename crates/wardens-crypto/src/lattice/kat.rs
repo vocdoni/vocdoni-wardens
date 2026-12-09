@@ -1,8 +1,16 @@
 //! Known-answer checks of the lattice module against `kat_vectors.rs`, which
 //! `scripts/lattice_ref.py` generates from an independent reference (AC7).
-use super::kat_vectors::{KAT_MATRIX, KAT_MATRIX_COUNTER, KAT_MATRIX_SEED, KAT_NTT, KAT_ZETAS};
-use super::{D, Matrix, ZETAS, kat_digest, matrix_seed, ntt};
+use super::kat_vectors::{
+    KAT_AGGREGATE, KAT_CDT, KAT_COMMIT, KAT_MATRIX, KAT_MATRIX_COUNTER, KAT_MATRIX_SEED, KAT_NTT,
+    KAT_R, KAT_R_HEAD, KAT_SEED, KAT_ZETAS,
+};
+use super::{
+    CDT, D, Matrix, OpeningSum, ZETAS, check as check_opening, commit, expand_r, kat_digest,
+    matrix_seed, ntt,
+};
 use crate::field::Fp;
+use crate::hash::lattice_seed;
+use crate::kem::SharedKey;
 
 /// Election id of the matrix vectors.
 const KAT_ELECTION: [u8; 32] = [0x11; 32];
@@ -36,6 +44,41 @@ pub fn check() -> Result<(), &'static str> {
     }
     if digest_of(m.a_hat().iter().chain(m.b_hat())) != KAT_MATRIX {
         return Err("KAT_MATRIX");
+    }
+    let cdt: Vec<u8> = CDT.iter().flatten().flat_map(|l| l.to_le_bytes()).collect();
+    if kat_digest(&cdt) != KAT_CDT {
+        return Err("KAT_CDT");
+    }
+    let key = SharedKey::from_bytes([0x33; 32]);
+    if *lattice_seed(&key, &[0x44; 32], 3) != KAT_SEED {
+        return Err("KAT_SEED");
+    }
+    let r = expand_r(&[0x22; 32]);
+    let r_bytes: Vec<u8> = r.iter().map(|x| x.to_le_bytes()[0]).collect();
+    if kat_digest(&r_bytes) != KAT_R {
+        return Err("KAT_R");
+    }
+    if r.get(..16) != Some(&KAT_R_HEAD[..]) {
+        return Err("KAT_R_HEAD");
+    }
+    let mut sum = OpeningSum::new(3);
+    for (seed, s) in [([0x22; 32], [1, 2, 3]), ([0x23; 32], [4, 5, 6])] {
+        let s = s.map(Fp::from_u64_reduced);
+        let c = commit(&m, &s, &expand_r(&seed)).map_err(|_| "KAT_COMMIT")?;
+        if seed == [0x22; 32] {
+            let mut bytes = Vec::new();
+            c.write(&mut bytes);
+            if kat_digest(&bytes) != KAT_COMMIT {
+                return Err("KAT_COMMIT");
+            }
+        }
+        let o = check_opening(&m, &seed, &c).ok_or("KAT_AGGREGATE")?;
+        sum.add(&o).map_err(|_| "KAT_AGGREGATE")?;
+    }
+    let mut agg: Vec<u8> = sum.s().iter().flat_map(|x| x.to_le_bytes()).collect();
+    agg.extend(sum.encode_r().map_err(|_| "KAT_AGGREGATE")?);
+    if kat_digest(&agg) != KAT_AGGREGATE {
+        return Err("KAT_AGGREGATE");
     }
     Ok(())
 }
