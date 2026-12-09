@@ -706,7 +706,7 @@ waits until no package is held (it answers `Ready`, keeps the request across a h
 from a later tick), for at most `tally_deadline` from the close request or the scheduled end,
 whichever is earlier; then it runs and logs those still held as an error. During that wait each
 unresolved package is offered at most once per backoff step, ν × (package plus ballot proof, about
-0.46 MB at ν = 5 and 16 fields) of hub egress each time (5,000 unresolved packages at ν = 5: about
+0.46 MB at ν = 5 and 8 fields) of hub egress each time (5,000 unresolved packages at ν = 5: about
 11 GB per step, at 2, 6, 14, 30 min and then every 32 min). So a lying NACK delays an honest ballot
 and keeps it out only if re-admission is still behind when the close runs at `tally_deadline` after
 the close request. With the queues in turn, the windows get every other re-admission offer, about
