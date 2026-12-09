@@ -1,7 +1,10 @@
 //! Allowlist condition with per-identifier weights.
 use std::collections::HashMap;
 
-use crate::condition::{Condition, Denied, ElectionId, Grant, Identity, MAX_WEIGHT};
+use wardens_protocol::ElectionId;
+use wardens_protocol::params::MAX_CENSUS_WEIGHT;
+
+use crate::condition::{Condition, Denied, Grant, Identity};
 
 /// Longest accepted identifier, in bytes.
 const MAX_IDENTIFIER_LEN: usize = 320;
@@ -45,7 +48,7 @@ pub struct Allowlist {
 impl Allowlist {
     /// Parses `identifier[,weight]` lines. A leading BOM is skipped; lines end at `\n` with a
     /// trailing `\r` dropped; blank lines and lines starting with `#` are skipped; the weight is
-    /// 1..=10 digits in `1..=MAX_WEIGHT` and defaults to 1 when there is no comma; duplicates are
+    /// 1..=10 digits in `1..=MAX_CENSUS_WEIGHT` and defaults to 1 when there is no comma; duplicates are
     /// rejected. Identifiers are normalized (trimmed, ASCII-lowercased).
     pub fn from_csv(eid: ElectionId, csv: &str) -> Result<Allowlist, CsvError> {
         let csv = csv.strip_prefix('\u{feff}').unwrap_or(csv);
@@ -101,7 +104,7 @@ fn parse_weight(field: &str) -> Option<u64> {
     }
     t.parse::<u64>()
         .ok()
-        .filter(|w| (1..=MAX_WEIGHT).contains(w))
+        .filter(|w| (1..=MAX_CENSUS_WEIGHT).contains(w))
 }
 
 impl Condition for Allowlist {
@@ -138,7 +141,7 @@ mod tests {
         assert_eq!(list.weight_of("alice@example.org"), Some(1));
         assert_eq!(list.weight_of(" ALICE@example.org\t"), Some(1));
         assert_eq!(list.weight_of("bob@example.org"), Some(42));
-        assert_eq!(list.weight_of("carol"), Some(MAX_WEIGHT));
+        assert_eq!(list.weight_of("carol"), Some(MAX_CENSUS_WEIGHT));
         assert_eq!(list.weight_of("dave"), None);
         assert_eq!(list.weight_of("a b"), None);
     }

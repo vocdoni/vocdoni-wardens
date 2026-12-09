@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use subtle::ConstantTimeEq;
+use wardens_protocol::ElectionId;
 use zeroize::Zeroizing;
 
 use crate::allowlist::normalize_identifier;
-use crate::condition::{Clock, Condition, Denied, ElectionId, Grant, Identity};
+use crate::condition::{Clock, Condition, Denied, Grant, Identity};
 
 /// Delivers a one-time code to an address.
 pub trait EmailSender: Send + Sync {
@@ -293,7 +294,9 @@ impl EmailSender for CapturingSender {
 mod tests {
     use super::*;
     use crate::allowlist::Allowlist;
-    use crate::condition::{ManualClock, VoterId};
+    use wardens_protocol::VoterId;
+
+    use crate::condition::ManualClock;
     use crate::credential::CspSigningKey;
     use crate::issuer::{IssueError, Issuer, MemoryStore};
     use rand_core::{TryCryptoRng, TryRng};
@@ -641,12 +644,14 @@ mod tests {
     fn same_identifier_via_allowlist_then_email_is_already_issued() {
         let list = Allowlist::from_csv(EID, "alice@example.org\n").unwrap();
         let issuer = Issuer::new(CspSigningKey::from_seed(&[5; 32]), MemoryStore::new());
-        issuer.issue(&list, &EID, &ALICE.to_owned(), &V1).unwrap();
+        issuer
+            .issue(&list, &EID, &ALICE.to_owned(), &V1, None)
+            .unwrap();
         let (otp, sender, _) = setup();
         otp.send_code(ALICE).unwrap();
         let code = last_code(&sender);
         assert_eq!(
-            issuer.issue(&otp, &EID, &proof(ALICE, &code), &V2),
+            issuer.issue(&otp, &EID, &proof(ALICE, &code), &V2, None),
             Err(IssueError::AlreadyIssued)
         );
         // the code was consumed even though the bind refused

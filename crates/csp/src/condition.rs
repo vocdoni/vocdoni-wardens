@@ -2,13 +2,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Election identifier (same meaning as in wardens-protocol).
-pub type ElectionId = [u8; 32];
-/// Voter identifier (same meaning as in wardens-protocol).
-pub type VoterId = [u8; 32];
-
-/// Largest valid weight, `2^32 - 1`: one range-checked 32-bit limb in a later STARK.
-pub const MAX_WEIGHT: u64 = u32::MAX as u64;
+use wardens_protocol::ElectionId;
 
 /// A stable, non-secret identity (1..=320 bytes, checked by the issuer).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

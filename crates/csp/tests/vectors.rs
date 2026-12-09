@@ -1,13 +1,17 @@
 //! Known-answer vectors for credentials (AC3) and tag uniqueness (AC12).
-use csp::{
-    CREDENTIAL_LEN, CREDENTIAL_TAG, CREDENTIAL_TUPLE_LEN, Credential, CspPublicKey, CspSigningKey,
-    IDENTITY_TAG, MAX_WEIGHT, credential_tuple,
-};
+use csp::CspSigningKey;
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
 use serde_json::{Value, json};
-use wardens_crypto::{USER_PK_LEN, UserSigningKey, signing_message};
+use wardens_crypto::{USER_PK_LEN, UserSigningKey, h, signing_message};
+use wardens_protocol::credential::{
+    CREDENTIAL_LEN, CREDENTIAL_TUPLE_LEN, Credential, CredentialError, CspPublicKey,
+    credential_tuple,
+};
+use wardens_protocol::params::MAX_CENSUS_WEIGHT;
 use wardens_protocol::tags;
+
+const CREDENTIAL_TAG: &str = tags::sig::CSP_CREDENTIAL;
 
 const PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -45,7 +49,17 @@ fn regenerate_credential_vectors() {
         weight: 7,
         signature,
     };
-    let max_tuple = credential_tuple(&EID, &VID, MAX_WEIGHT);
+    let max_tuple = credential_tuple(&EID, &VID, MAX_CENSUS_WEIGHT);
+    let prehashed = Credential {
+        signature: key
+            .sign(
+                CREDENTIAL_TAG,
+                &h(CREDENTIAL_TAG, &[&tuple]),
+                &mut ChaCha20Rng::seed_from_u64(2),
+            )
+            .unwrap(),
+        ..credential.clone()
+    };
     let v = json!({
         "seed": hex::encode(seed),
         "public_key": hex::encode(key.public_key().as_bytes()),
@@ -56,9 +70,10 @@ fn regenerate_credential_vectors() {
         "tuple": hex::encode(tuple),
         "message": hex::encode(signing_message(CREDENTIAL_TAG, &tuple)),
         "credential": hex::encode(credential.to_bytes()),
+        "prehashed_credential": hex::encode(prehashed.to_bytes()),
         "max_weight_vector": {
-            "weight": MAX_WEIGHT,
-            "weight_le": hex::encode(MAX_WEIGHT.to_le_bytes()),
+            "weight": MAX_CENSUS_WEIGHT,
+            "weight_le": hex::encode(MAX_CENSUS_WEIGHT.to_le_bytes()),
             "tuple": hex::encode(max_tuple),
             "message": hex::encode(signing_message(CREDENTIAL_TAG, &max_tuple)),
         },
@@ -81,7 +96,7 @@ fn credential_vector_matches() {
     let pk_bytes = field(&v, "public_key");
     assert_eq!(pk_bytes.len(), USER_PK_LEN);
     let key = CspSigningKey::from_seed(&seed);
-    assert_eq!(key.public_key().as_bytes(), pk_bytes);
+    assert_eq!(key.public_key().as_bytes().as_slice(), pk_bytes);
     let pk = CspPublicKey::from_bytes(&pk_bytes).unwrap();
 
     let tuple = credential_tuple(&eid, &vid, weight);
@@ -108,43 +123,36 @@ fn max_weight_vector_matches() {
     let eid: [u8; 32] = field(&v, "eid").try_into().unwrap();
     let vid: [u8; 32] = field(&v, "voter_id").try_into().unwrap();
     let m = &v["max_weight_vector"];
-    assert_eq!(m["weight"].as_u64(), Some(MAX_WEIGHT));
-    assert_eq!(MAX_WEIGHT, 4_294_967_295);
-    assert_eq!(field(m, "weight_le"), MAX_WEIGHT.to_le_bytes());
+    assert_eq!(m["weight"].as_u64(), Some(MAX_CENSUS_WEIGHT));
+    assert_eq!(MAX_CENSUS_WEIGHT, 4_294_967_295);
+    assert_eq!(field(m, "weight_le"), MAX_CENSUS_WEIGHT.to_le_bytes());
     assert_eq!(field(m, "weight_le"), [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
-    let tuple = credential_tuple(&eid, &vid, MAX_WEIGHT);
+    let tuple = credential_tuple(&eid, &vid, MAX_CENSUS_WEIGHT);
     assert_eq!(field(m, "tuple"), tuple);
     assert_eq!(field(m, "message"), signing_message(CREDENTIAL_TAG, &tuple));
 }
 
+/// A signature over a hash of the tuple instead of the tuple itself is refused.
+#[test]
+fn prehashed_vector_is_refused() {
+    let v = load();
+    let eid: [u8; 32] = field(&v, "eid").try_into().unwrap();
+    let vid: [u8; 32] = field(&v, "voter_id").try_into().unwrap();
+    let pk = CspPublicKey::from_bytes(&field(&v, "public_key")).unwrap();
+    let c = Credential::from_bytes(&field(&v, "prehashed_credential")).unwrap();
+    assert_eq!(c.weight, 7);
+    assert_eq!(
+        c.verify(&pk, &eid, &vid),
+        Err(CredentialError::BadSignature)
+    );
+}
+
+/// The credential and identity tags are protocol tags, unique among all of them.
 #[test]
 fn tags_are_unique_across_the_protocol() {
-    let used = [
-        tags::hash::ELECTION_ID,
-        tags::hash::PARAMS,
-        tags::hash::WARDEN_ID,
-        tags::hash::VOTER_ID,
-        tags::hash::CENSUS,
-        tags::hash::SEED_COMMIT,
-        tags::hash::BALLOT_CTX,
-        tags::hash::PKG_DIGEST,
-        tags::hash::BATCH_DIGEST,
-        tags::hash::KEY_SET_DIGEST,
-        tags::hash::MANIFEST,
-        tags::hash::EXCLUSION,
-        tags::sig::CREATE,
-        tags::sig::CLOSE,
-        tags::sig::BALLOT,
-        tags::sig::SESSION,
-        tags::sig::KEY_CEREMONY,
-        tags::sig::ACK,
-        tags::sig::EXCLUSION_REPORT,
-        tags::sig::ABSTAIN,
-        tags::sig::PARTIAL,
-    ];
-    for t in used {
-        assert_ne!(CREDENTIAL_TAG, t);
-        assert_ne!(IDENTITY_TAG, t);
+    for t in [tags::sig::CSP_CREDENTIAL, tags::hash::CSP_IDENTITY] {
+        assert_eq!(tags::ALL.iter().filter(|x| **x == t).count(), 1, "{t}");
     }
-    assert_ne!(CREDENTIAL_TAG, IDENTITY_TAG);
+    assert_eq!(CREDENTIAL_TAG, "csp-credential");
+    assert_eq!(tags::hash::CSP_IDENTITY, "csp-identity");
 }

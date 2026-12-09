@@ -7,10 +7,12 @@ use argon2::{
     ARGON2ID_IDENT, Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier,
     Version,
 };
+use wardens_protocol::ElectionId;
+use wardens_protocol::params::MAX_CENSUS_WEIGHT;
 use zeroize::Zeroizing;
 
 use crate::allowlist::normalize_identifier;
-use crate::condition::{Clock, Condition, Denied, ElectionId, Grant, Identity, MAX_WEIGHT};
+use crate::condition::{Clock, Condition, Denied, Grant, Identity};
 
 /// Wrong guesses allowed per user per window.
 const MAX_ATTEMPTS: u32 = 5;
@@ -80,7 +82,7 @@ impl Passwords {
                 reason: reason.to_owned(),
             };
             let key = normalize_identifier(&user, false).ok_or_else(|| fail("invalid user"))?;
-            if !(1..=MAX_WEIGHT).contains(&weight) {
+            if !(1..=MAX_CENSUS_WEIGHT).contains(&weight) {
                 return Err(fail("weight out of range"));
             }
             let ph = parse_phc(&phc).map_err(|r| fail(&r))?;
@@ -431,8 +433,8 @@ mod tests {
             Some(PasswordsError::Entry { index: 0, .. })
         ));
         assert!(mk(vec![("u".into(), good.clone(), 0)]).is_some());
-        assert!(mk(vec![("u".into(), good.clone(), MAX_WEIGHT + 1)]).is_some());
-        assert!(mk(vec![("u".into(), good, MAX_WEIGHT)]).is_none());
+        assert!(mk(vec![("u".into(), good.clone(), MAX_CENSUS_WEIGHT + 1)]).is_some());
+        assert!(mk(vec![("u".into(), good, MAX_CENSUS_WEIGHT)]).is_none());
         assert!(mk(vec![]).is_none());
     }
 
