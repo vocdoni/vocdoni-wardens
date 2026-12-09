@@ -210,24 +210,11 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     // may be above what its ballot proofs can carry.
     let max_weight = app.validator.max_weight(&req.params);
     let (req, census_ok) = blocking(move || {
-        let r = match req.params.csp_key() {
-            Some(_) if !req.census.is_empty() => Err("a CSP election takes no census".to_string()),
-            Some(_) => Ok(()),
-            None => req
-                .params
-                .check_census(&req.census)
-                .map_err(|e| e.to_string()),
-        }
-        .and_then(|()| match max_weight {
-            Some(m) if req.census.iter().any(|e| e.weight > m) => {
-                Err(format!("a census weight is above max_weight {m}"))
-            }
-            _ => Ok(()),
-        });
+        let r = req.params.check_creation_census(&req.census, max_weight);
         (req, r)
     })
     .await?;
-    census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e))?;
+    census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e.to_string()))?;
     if let Some(m) = req
         .params
         .committee

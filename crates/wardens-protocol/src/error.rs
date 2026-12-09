@@ -69,6 +69,8 @@ pub enum ParamsError {
     CensusMismatch,
     #[error("CSP public key refused")]
     CspKey,
+    #[error("a census weight is above max_weight {0}")]
+    AboveMaxWeight(u64),
     #[error("organizer signature: {0}")]
     Signature(CryptoError),
 }

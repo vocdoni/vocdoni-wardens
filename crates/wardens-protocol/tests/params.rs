@@ -223,6 +223,33 @@ fn census_weights_are_bound_by_the_root() {
         unverified.check_census(&census),
         Err(ParamsError::CensusWeight)
     );
+    // At creation the weights are also bound by what the ballot proofs carry.
+    for (max, want) in [
+        (None, Ok(())),
+        (Some(3), Ok(())),
+        (Some(2), Err(ParamsError::AboveMaxWeight(2))),
+    ] {
+        assert_eq!(
+            verified.check_creation_census(&census, max),
+            want,
+            "{max:?}"
+        );
+    }
+    assert_eq!(
+        verified.check_creation_census(&changed, None),
+        Err(ParamsError::CensusWeight)
+    );
+    // A CSP election is created with no census.
+    let mut csp = verified.clone();
+    csp.eligibility = Eligibility::Csp {
+        csp_pk: csp_key(9),
+        max_voters: 3,
+    };
+    assert_eq!(csp.check_creation_census(&[], Some(1)), Ok(()));
+    assert_eq!(
+        csp.check_creation_census(&census[..1], None),
+        Err(ParamsError::CensusMismatch)
+    );
 }
 
 #[test]

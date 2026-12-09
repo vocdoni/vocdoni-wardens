@@ -450,6 +450,25 @@ impl ElectionParams {
         }
         Ok(())
     }
+
+    /// The census an election is created with, at the hub and in each warden's ceremony: none in
+    /// CSP mode, else [`Self::check_census`]; and no weight above `max_weight`, the most the
+    /// election's ballot proofs carry.
+    pub fn check_creation_census(
+        &self,
+        entries: &[CensusEntry],
+        max_weight: Option<u64>,
+    ) -> Result<(), ParamsError> {
+        match self.eligibility {
+            Eligibility::Csp { .. } if !entries.is_empty() => Err(ParamsError::CensusMismatch),
+            Eligibility::Csp { .. } => Ok(()),
+            Eligibility::Census { .. } => self.check_census(entries),
+        }?;
+        match max_weight {
+            Some(m) if entries.iter().any(|e| e.weight > m) => Err(ParamsError::AboveMaxWeight(m)),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Parses a warden list file: one `<slh_pk hex (64 chars)> <display name>` per line; blank

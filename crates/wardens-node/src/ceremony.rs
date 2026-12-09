@@ -78,20 +78,10 @@ impl<A: HubApi> Node<A> {
         let core = self.core.clone();
         let key = blocking(move || {
             let now = now_secs();
-            if params.csp_key().is_none() {
-                params
-                    .check_census(&census)
-                    .map_err(|e| NodeError::refused(ErrorCode::CensusMismatch, e.to_string()))?;
-            }
             let max_weight = core.validator.as_ref().and_then(|v| v.max_weight(&params));
-            if let Some(m) = max_weight
-                && census.iter().any(|e| e.weight > m)
-            {
-                return Err(NodeError::refused(
-                    ErrorCode::CensusMismatch,
-                    format!("a census weight is above max_weight {m}"),
-                ));
-            }
+            params
+                .check_creation_census(&census, max_weight)
+                .map_err(|e| NodeError::refused(ErrorCode::CensusMismatch, e.to_string()))?;
             let eid = params.election_id;
             if let Some(key) = stored_key(&core, &params)? {
                 return Ok(key);
