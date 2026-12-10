@@ -212,11 +212,7 @@ impl BallotAir {
     }
 
     pub fn layout(&self) -> BallotLayout {
-        BallotLayout::new(
-            &self.mode,
-            self.max_weight,
-            usize::from(self.packing.lanes),
-        )
+        BallotLayout::new(&self.mode, self.max_weight, usize::from(self.packing.lanes))
     }
 
     /// `(lane, 2^(B·slot))` of field `j`.
@@ -248,11 +244,7 @@ impl BallotAir {
 
         if groups::on(BAL_BITS) {
             let mut g = b.when(active);
-            for &x in (c.vlo.iter())
-                .chain(c.vhi)
-                .chain(c.clo)
-                .chain(c.chi)
-            {
+            for &x in (c.vlo.iter()).chain(c.vhi).chain(c.clo).chain(c.chi) {
                 g.assert_bool(x);
             }
         }
@@ -599,15 +591,13 @@ mod tests {
 
     /// The cheat is rejected with any one of `groups` off and accepted with all of them off:
     /// together they reject it, and no other group does.
-    fn assert_caught_by_all(
-        groups: &[&'static str],
-        air: &BallotAir,
-        trace: RowMajorMatrix<Val>,
-    ) {
+    fn assert_caught_by_all(groups: &[&'static str], air: &BallotAir, trace: RowMajorMatrix<Val>) {
         let tuple = sent_tuple(air, &trace);
         assert_rejected(air, &trace, &tuple, "OodEvaluationMismatch");
         for &g in groups {
-            with_disabled(&[g], || assert_rejected(air, &trace, &tuple, "OodEvaluationMismatch"));
+            with_disabled(&[g], || {
+                assert_rejected(air, &trace, &tuple, "OodEvaluationMismatch")
+            });
         }
         with_disabled(groups, || run(air, trace, tuple)).unwrap();
     }

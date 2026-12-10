@@ -37,7 +37,10 @@ fn quotient_chunks_fit_the_fri_rate() {
         let proof = decode_proof(&bytes).unwrap();
         for (i, inst) in proof.opened_values.instances.iter().enumerate() {
             let chunks = inst.base_opened_values.quotient_chunks.len();
-            assert!(chunks <= 1 << BALLOT_PROFILE.log_blowup, "n {n}, table {i}: {chunks}");
+            assert!(
+                chunks <= 1 << BALLOT_PROFILE.log_blowup,
+                "n {n}, table {i}: {chunks}"
+            );
         }
     }
 }
