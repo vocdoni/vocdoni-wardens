@@ -9,7 +9,8 @@ use p3_field::PrimeCharacteristicRing;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::public::{LayoutError, public_values};
 use wardens_crypto::lattice::Matrix;
-use wardens_protocol::package::{Package, PackageWitness};
+use wardens_protocol::package::{Package, PackageWitness, pkg_digest};
+use zeroize::Zeroizing;
 
 use crate::blind::{self, RingValues};
 use crate::config::{Config, ConfigError, ProverConfig, PublicConfig, Val};
@@ -17,7 +18,7 @@ use crate::ring::PACK;
 use crate::stark::{self, StarkError};
 use crate::statement::{CircuitError, Statement};
 use crate::tables::{Table, fill_ring};
-use crate::wire::{WireError, decode_proof, encode_proof};
+use crate::wire::{WireError, decode_proof_for, encode_proof};
 use crate::witness::{BallotWitness, Traces, WitnessError};
 
 /// Why no proof was produced. Carries no witness data.
@@ -227,9 +228,9 @@ impl ElectionCircuit {
         Ok(())
     }
 
-    /// Witness, traces and the STARK proof of `pkg` at `weight`. A proof
-    /// whose LogUp `beta` is in the base field is discarded and proved again with fresh salts
-    /// and ring values (STATEMENT.md §BLIND).
+    /// Witness, traces and the STARK proof of `pkg` at `weight`. Salts, random codewords and
+    /// ring values are hedged with the witness (`hedge_mix`). A proof whose LogUp `beta` is in
+    /// the base field is discarded and proved again with fresh ones (STATEMENT.md §BLIND).
     fn prove_checked(
         &self,
         cfg: &ProverConfig,
@@ -244,26 +245,21 @@ impl ElectionCircuit {
         let bw = BallotWitness::new(&self.params, &self.matrix, pkg, w, weight)?;
         clock.phases.witness_ms += clock.lap();
         let pvs = self.instance_pvs(st, pkg, weight)?;
-        let mut traces = bw.traces(st, &RingValues::from_os(st.tables.len())?)?;
+        let mix = hedge_mix(pkg, w);
+        let mut traces = bw.traces(st, &RingValues::hedged(st.tables.len(), &mix)?)?;
         drop(bw);
         clock.phases.trace_ms += clock.lap();
-        let mut fresh = None;
+        let mut cfg = cfg.hedged_by(&mix);
         for _ in 0..PROVE_ATTEMPTS {
-            let proof = stark::prove(
-                fresh.as_ref().unwrap_or(cfg),
-                &s.pd,
-                &st.tables,
-                &traces.0,
-                &pvs,
-            )?;
+            let proof = stark::prove(&cfg, &s.pd, &st.tables, &traces.0, &pvs)?;
             if blind::ring_hides(&st.tables, &pvs, &proof, &s.pd.common) {
                 return Ok(Proved { proof, traces });
             }
-            fresh = Some(ProverConfig::from_os()?);
+            cfg = ProverConfig::hedged(&mix)?;
             fill_ring(
                 &st.tables,
                 &mut traces.0,
-                &RingValues::from_os(st.tables.len())?,
+                &RingValues::hedged(st.tables.len(), &mix)?,
             );
         }
         Err(ProveError::BaseFieldChallenge)
@@ -290,8 +286,9 @@ impl ElectionCircuit {
     /// from the package, the weight and the policy, never from the proof; a weight outside
     /// `[1, max_weight]`, the size cap and strict decoding are checked before verification.
     pub fn verify(&self, pkg: &Package, weight: u64, proof: &[u8]) -> Result<(), VerifyError> {
-        let pvs = self.instance_pvs(&self.cached.statement, pkg, weight)?;
-        let proof = decode_proof(proof)?;
+        let st = &self.cached.statement;
+        let pvs = self.instance_pvs(st, pkg, weight)?;
+        let proof = decode_proof_for(proof, st.tables.len())?;
         self.verify_pvs(&pvs, &proof)
     }
 
@@ -317,6 +314,21 @@ impl ElectionCircuit {
         }
         Ok(())
     }
+}
+
+/// The hedge of the ballot prover's randomness: the witness (seeds and Shamir coefficients) and
+/// the package digest, so a weak or repeating RNG alone does not expose the proof's salts.
+fn hedge_mix(pkg: &Package, w: &PackageWitness) -> Zeroizing<[u8; 32]> {
+    let coeffs: usize = w.coeffs.iter().map(|c| c.len()).sum();
+    let mut buf = Zeroizing::new(Vec::with_capacity(32 * w.seeds.len() + 8 * coeffs));
+    for seed in &w.seeds {
+        buf.extend_from_slice(&seed[..]);
+    }
+    for x in w.coeffs.iter().flat_map(|c| c.iter()) {
+        buf.extend_from_slice(&x.value().to_le_bytes());
+    }
+    let digest = pkg_digest(&pkg.to_bytes());
+    Zeroizing::new(wardens_crypto::h_secret("ballot-hedge", &[&buf, &digest]))
 }
 
 /// LogUp packing budget per table: `PACK` on T_ntt, so its 256 range lookups per row share fewer

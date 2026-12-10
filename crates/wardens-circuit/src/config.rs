@@ -160,7 +160,13 @@ fn config_from_seeds(
 
 /// The only config `stark::prove` accepts: Merkle salts and random codewords come from OS
 /// randomness (`crypto.getRandomValues` in the browser), fresh for every proof.
-pub struct ProverConfig(Config);
+pub struct ProverConfig {
+    cfg: Config,
+    seeds: Zeroizing<[[u8; 32]; 2]>,
+    profile: FriProfile,
+    batch_pow: usize,
+    codewords: usize,
+}
 
 /// Config for committing the public preprocessed traces and for verifying. Its seeds are public,
 /// so proving with it would break zero knowledge; the type keeps it out of `stark::prove`.
@@ -180,15 +186,39 @@ fn prover_seeds(mix: Option<&[u8; 32]>) -> Result<Zeroizing<[[u8; 32]; 2]>, Conf
 }
 
 impl ProverConfig {
-    fn new(profile: FriProfile, batch_pow: usize, mix: Option<&[u8; 32]>) -> Result<Self, ConfigError> {
-        let seeds = prover_seeds(mix)?;
-        Ok(Self(config_from_seeds(
+    fn build(
+        profile: FriProfile,
+        batch_pow: usize,
+        codewords: usize,
+        seeds: Zeroizing<[[u8; 32]; 2]>,
+    ) -> Self {
+        let cfg = config_from_seeds(profile, seeds[0], seeds[1], codewords, batch_pow);
+        Self {
+            cfg,
+            seeds,
             profile,
-            seeds[0],
-            seeds[1],
-            NUM_RANDOM_CODEWORDS,
             batch_pow,
-        )))
+            codewords,
+        }
+    }
+
+    fn new(
+        profile: FriProfile,
+        batch_pow: usize,
+        mix: Option<&[u8; 32]>,
+    ) -> Result<Self, ConfigError> {
+        let seeds = prover_seeds(mix)?;
+        Ok(Self::build(profile, batch_pow, NUM_RANDOM_CODEWORDS, seeds))
+    }
+
+    /// This config with each seed replaced by `BLAKE3(seed || mix || domain)` under the
+    /// `stark-hedge` tag: the salts then need both the caller's seeds and `mix` to predict.
+    pub(crate) fn hedged_by(&self, mix: &[u8; 32]) -> Self {
+        let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
+        for (i, (s, old)) in (0u8..).zip(seeds.iter_mut().zip(self.seeds.iter())) {
+            *s = wardens_crypto::h_secret("stark-hedge", &[old, mix, &[i]]);
+        }
+        Self::build(self.profile, self.batch_pow, self.codewords, seeds)
     }
 
     /// The ballot profile, seeded from OS randomness.
@@ -221,17 +251,16 @@ impl ProverConfig {
         s[..8].copy_from_slice(&seed.to_le_bytes());
         let mut t = s;
         t[31] = 1;
-        Self(config_from_seeds(
+        Self::build(
             BALLOT_PROFILE,
-            s,
-            t,
-            NUM_RANDOM_CODEWORDS,
             BATCH_POW_BITS,
-        ))
+            NUM_RANDOM_CODEWORDS,
+            Zeroizing::new([s, t]),
+        )
     }
 
     pub(crate) const fn inner(&self) -> &Config {
-        &self.0
+        &self.cfg
     }
 }
 
@@ -278,13 +307,12 @@ impl Default for PublicConfig {
 /// degree is refused.
 #[cfg(test)]
 pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
-    ProverConfig(config_from_seeds(
+    ProverConfig::build(
         BALLOT_PROFILE,
-        [3; 32],
-        [4; 32],
-        n,
         BATCH_POW_BITS,
-    ))
+        n,
+        Zeroizing::new([[3; 32], [4; 32]]),
+    )
 }
 
 #[cfg(test)]
