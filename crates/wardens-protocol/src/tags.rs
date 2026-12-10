@@ -18,6 +18,8 @@ pub mod hash {
     pub const COMPLAINT_PROOF: &str = "complaint-proof";
     pub const AGGREGATE_RANDOMNESS: &str = "aggregate-randomness";
     pub const TRANSFER: &str = "transfer";
+    /// A warden's local key for an envelope that passed its offer checks (`wardens-node`).
+    pub const OFFER_CHECK: &str = "offer-check";
     /// The CSP's per-identity store key (`csp` crate issuer).
     pub const CSP_IDENTITY: &str = "csp-identity";
     /// The CDT digest inside the lattice profile bytes (`wardens_crypto::lattice`).
@@ -67,6 +69,7 @@ pub const ALL: &[&str] = &[
     hash::COMPLAINT_PROOF,
     hash::AGGREGATE_RANDOMNESS,
     hash::TRANSFER,
+    hash::OFFER_CHECK,
     hash::CSP_IDENTITY,
     hash::LATTICE_CDT,
     hash::COMPLAINT_HEDGE,

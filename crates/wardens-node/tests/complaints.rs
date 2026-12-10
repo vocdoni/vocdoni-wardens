@@ -19,9 +19,11 @@ use wardens_protocol::complaint::{
     ComplaintClaim, ComplaintError, ComplaintProver, complaint_inputs, decode_complaint,
 };
 use wardens_protocol::complaint_testing::{TagComplaintProver, complaint_tag};
+use wardens_protocol::package::Package;
 use wardens_protocol::package::{parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
-use wardens_protocol::wire::{HubToWarden, WardenToHub};
+use wardens_protocol::validator::{BallotValidator, ValidityError};
+use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
 /// The test tag prover, with a call counter, refusing the ballots whose `ctx` `fail` names, and
 /// holding every call while `gate` is closed.
@@ -263,6 +265,91 @@ async fn a_package_that_does_not_open_is_nacked_at_custody_and_proved_from_quara
         h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
         1
     );
+}
+
+/// Accepts any proof, as `AnyProof`, counting its calls.
+struct CountingProofs(Arc<AtomicUsize>);
+
+impl BallotValidator for CountingProofs {
+    fn check(
+        &self,
+        _: &ElectionParams,
+        _: &Package,
+        _: u64,
+        proof: Option<&[u8]>,
+    ) -> Result<(), ValidityError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        proof
+            .map(|_| ())
+            .ok_or(ValidityError::Invalid("missing proof".into()))
+    }
+}
+
+/// The hub's re-offer of a NACKed batch without the NACKed package reuses the checks of the
+/// envelopes offered before: only an envelope that differs in any byte is checked again, so a
+/// copied package under another signature is refused and one under another proof is re-proved.
+#[tokio::test]
+async fn a_reoffer_checks_again_only_the_envelopes_that_changed() {
+    let mut h = ready_harness("reoffer_cache").await;
+    let checks = Arc::new(AtomicUsize::new(0));
+    h.node = Node::open(
+        &h.dir,
+        warden_sk(0),
+        h.hub.clone(),
+        trusted_all(),
+        test_timeouts(),
+    )
+    .unwrap()
+    .with_validator(Some(Arc::new(CountingProofs(checks.clone()))))
+    .with_complaints(
+        Some(Arc::new(TagComplaintProver)),
+        Some(complaint_verifier(&h.dir, &h.e)),
+    );
+    let ok: Vec<_> = (0..3).map(|v| h.ballot(v, &[1])).collect();
+    let bad = h.bad_ballot(3, &[1], 1);
+    let envs = h.e.envelopes(&[ok.clone(), vec![bad]].concat());
+    let offer = h.offer_envelopes(0, h.head, envs.clone());
+    assert!(matches!(
+        h.node.handle_push(offer).await,
+        Some(WardenToHub::CustodyNack(_))
+    ));
+    assert_eq!(checks.load(Ordering::SeqCst), 4);
+
+    let mut forged = envs[..3].to_vec();
+    forged[0].voter_sig[0] ^= 1;
+    let reply = h
+        .node
+        .handle_push(h.offer_envelopes(0, h.head, forged))
+        .await;
+    assert_eq!(err_code(reply), ErrorCode::BatchRejected);
+    assert_eq!(checks.load(Ordering::SeqCst), 4);
+
+    let mut reproved = envs[..3].to_vec();
+    reproved[0].validity_proof = Some(vec![2]);
+    let reply = h
+        .node
+        .handle_push(h.offer_envelopes(0, h.head, reproved))
+        .await;
+    assert!(
+        matches!(reply, Some(WardenToHub::CustodyAck(_))),
+        "{reply:?}"
+    );
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        5,
+        "only the changed envelope"
+    );
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
+        3
+    );
+}
+
+fn err_code(r: Option<WardenToHub>) -> ErrorCode {
+    match r {
+        Some(WardenToHub::Error { code, .. }) => code,
+        other => panic!("expected an Error reply, got {other:?}"),
+    }
 }
 
 /// Panics on its first call, then proves.

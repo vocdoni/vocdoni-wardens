@@ -104,6 +104,8 @@ pub(crate) struct Core {
     pub(crate) unopenable_finals: Mutex<HashMap<ElectionId, (Digest, Arc<UnopenableFinals>)>>,
     /// Complaints of other wardens already checked: `(election, index, digest, proof digest)`.
     pub(crate) checked_complaints: Mutex<HashSet<(ElectionId, u8, Digest, Digest)>>,
+    /// Per election, what the last offer of its pending batch passed (`custody::CheckedOffer`).
+    pub(crate) checked_offers: Mutex<HashMap<ElectionId, custody::CheckedOffer>>,
     pub(crate) timeouts: NodeTimeouts,
     pub(crate) metrics: Metrics,
     /// Preflight F11: set by `kill()` and by crash points; every loop selects on it and the
@@ -722,6 +724,7 @@ impl<A: HubApi> Node<A> {
                 prover_events: watch::Sender::new(0),
                 proving_at_close: Mutex::default(),
                 unopenable_finals: Mutex::default(),
+                checked_offers: Mutex::default(),
                 checked_complaints: Mutex::default(),
                 timeouts,
                 metrics: Metrics::default(),
