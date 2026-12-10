@@ -88,6 +88,14 @@ impl EncodedPush {
     }
 }
 
+impl std::fmt::Debug for EncodedPush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedPush")
+            .field("bytes", &self.msg.len())
+            .finish()
+    }
+}
+
 /// One queued push; the session writes `varint(id) || msg`, or its chunks.
 struct Outbound {
     id: u64,

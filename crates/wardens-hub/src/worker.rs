@@ -17,7 +17,7 @@ use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     Abstain, CommitmentSums, Consistency, ElectionResult, ExclusionReport, FinalManifest,
-    PartialResult, final_digests,
+    LoggedPackage, PartialResult, final_digests,
 };
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BatchCommittedResponse, ErrorCode, HubToWarden, hex32,
@@ -105,9 +105,9 @@ pub enum ElectionCmd {
     Tick,
 }
 
-/// Counted packages read per store call while the commitment sums are built, so the hub's other
-/// store calls interleave.
-const SUMS_CHUNK: usize = 64;
+/// Counted packages read per store call while the commitment sums are built (about 15 MB at
+/// nu = 5); each chunk is parsed on several threads.
+const SUMS_CHUNK: usize = 256;
 
 /// Commands queued for one worker besides batches. Senders never wait (`try_send`): a full queue
 /// answers `Busy` to a warden, drops a tick, and makes a close wait (backpressure).
@@ -261,6 +261,8 @@ struct Worker {
     matrix: Option<Arc<Matrix>>,
     /// `Tallying`: the hub's counted-set digest and commitment sums, built at the first partial.
     sums: Option<(Digest, Arc<CommitmentSums>)>,
+    /// The counted set computed at the freeze, until the commitment sums use it.
+    counted: Option<Arc<Vec<LoggedPackage>>>,
 }
 
 /// What every Ready and complaint of a verified election is checked against.
@@ -335,6 +337,7 @@ impl Worker {
             close_request,
             matrix: None,
             sums: None,
+            counted: None,
         }))
     }
 
@@ -688,7 +691,8 @@ impl Worker {
                 return Ok(isolated(&removed));
             }
             let d_b = batch_digest(&self.eid, &batch.digests);
-            // The offer owns the envelopes while it is encoded; they move back.
+            // The offer owns the envelopes while it is encoded off the executor (up to 48 MiB);
+            // they move back, and the encoding is kept for members that reconnect.
             let offer = HubToWarden::CustodyOffer {
                 election_id: self.eid,
                 batch_no: n,
@@ -696,9 +700,22 @@ impl Worker {
                 d_b,
                 envelopes: std::mem::take(&mut batch.envelopes),
             };
-            self.push_committee(&offer);
+            let Ok((offer, push)) = tokio::task::spawn_blocking(move || {
+                let push = EncodedPush::new(&offer);
+                (offer, push)
+            })
+            .await
+            else {
+                let _ = reply.send(Err(api_error(ErrorCode::Internal, "offer encoding failed")));
+                return Ok(Vec::new());
+            };
             if let HubToWarden::CustodyOffer { envelopes, .. } = offer {
                 batch.envelopes = envelopes;
+            }
+            if let Some(push) = &push {
+                for m in &self.params.committee {
+                    self.app.sessions.push_encoded(m, push);
+                }
             }
             let t = self.app.config.timeouts;
             self.inflight = Some(InFlight {
@@ -712,6 +729,7 @@ impl Worker {
                 spent: std::mem::take(&mut spent),
                 readmission,
                 parked: BTreeMap::new(),
+                offer: push,
                 // An alone re-admission offer waits at most nack_grace
                 // (SPEC.md "Admission-time complaints").
                 deadline: Instant::now()
@@ -1974,26 +1992,28 @@ impl Worker {
             .app
             .db
             .write(move |c| {
-                if verified {
+                let counted = if verified {
                     store::freeze_readys(c, &eid, now)?;
-                    store::ensure_freeze(c, &params)?;
+                    store::ensure_freeze_counted(c, &params)?.1
                 } else {
                     store::freeze_exclusion_set(c, &eid, now)?;
-                }
-                store::stored_exclusion_set(c, &eid)?.ok_or(HubStoreError::NotFound)
+                    None
+                };
+                let set = store::stored_exclusion_set(c, &eid)?.ok_or(HubStoreError::NotFound)?;
+                Ok((set, counted))
             })
             .await;
         let set = match r {
-            Ok(s) => s,
+            Ok((s, counted)) => {
+                self.counted = counted.map(Arc::new);
+                s
+            }
             Err(e) => return self.db_failed("freeze", &e),
         };
         self.state = ElectionState::Tallying;
         tracing::info!(election = %self.eid_hex(), excluded = set.excluded.len(), "Tallying");
         if verified {
-            for m in self.params.committee.clone() {
-                self.push_freeze_request(&m).await?;
-            }
-            return Ok(());
+            return self.push_freeze_requests().await;
         }
         let mut pushed = 0usize;
         let push = EncodedPush::new(&HubToWarden::ExclusionSet { set });
@@ -2191,34 +2211,54 @@ impl Worker {
     }
 
     /// The counted set of the hub's own log and the frozen `X`, its digest and its commitment
-    /// sums: built once per election, reading the counted packages a chunk at a time.
+    /// sums: built once per election, from the counted set of the freeze when this worker froze,
+    /// reading the counted packages a chunk at a time on a read connection.
     async fn commitment_sums(&mut self) -> Result<(Digest, Arc<CommitmentSums>), HubError> {
         if let Some(s) = &self.sums {
             return Ok(s.clone());
         }
         let (eid, params) = (self.eid, self.params.clone());
-        let counted = self
-            .app
-            .db
-            .read(move |c| store::counted(c, &params))
-            .await?;
+        let counted = match self.counted.take() {
+            Some(c) => c,
+            None => Arc::new(
+                self.app
+                    .db
+                    .query(move |c| store::counted(c, &params))
+                    .await?,
+            ),
+        };
         let digest = counted_set_digest(&eid, &counted);
         let mut sums = CommitmentSums::new(&self.params);
         for chunk in counted.chunks(SUMS_CHUNK) {
-            let (chunk, params, mut acc) = (chunk.to_vec(), self.params.clone(), sums);
-            sums = self
+            let chunk = chunk.to_vec();
+            let bytes = self
                 .app
                 .db
-                .read(move |c| {
-                    store::counted_package_bytes(c, &eid, &chunk, |bytes| {
-                        let pkg = parse_package(&params, bytes)
-                            .map_err(|_| HubStoreError::Corrupt("logged package"))?;
-                        acc.add(&pkg)
-                            .map_err(|_| HubStoreError::Corrupt("logged package"))
+                .query(move |c| {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    store::counted_package_bytes(c, &eid, &chunk, |b| {
+                        out.push(b.to_vec());
+                        Ok(())
                     })?;
-                    Ok(acc)
+                    Ok(out)
                 })
                 .await?;
+            let (params, mut acc) = (self.params.clone(), sums);
+            sums = tokio::task::spawn_blocking(move || {
+                let threads = wardens_protocol::parallel::threads(
+                    wardens_protocol::validator::MAX_PROOF_THREADS,
+                );
+                let parsed =
+                    wardens_protocol::parallel::map(&bytes, threads, |b| parse_package(&params, b));
+                for pkg in parsed {
+                    let pkg = pkg.map_err(|_| HubStoreError::Corrupt("logged package"))?;
+                    acc.add(&pkg)
+                        .map_err(|_| HubStoreError::Corrupt("logged package"))?;
+                }
+                Ok::<_, HubStoreError>(acc)
+            })
+            .await
+            .map_err(|e| HubError::Join(e.to_string()))??;
         }
         #[cfg(feature = "test-hooks")]
         self.app
@@ -2281,6 +2321,41 @@ impl Worker {
     }
 
     // ------------------------------------------------------------ verified tally
+
+    /// Pushes the stored freeze request to every committee member, encoded once off the
+    /// executor (each member's own under a test-hooks freeze attack).
+    async fn push_freeze_requests(&self) -> Step {
+        #[cfg(feature = "test-hooks")]
+        if self.app.config.freeze_attack.is_some() {
+            for m in self.params.committee.clone() {
+                self.push_freeze_request(&m).await?;
+            }
+            return Ok(());
+        }
+        let (eid, params) = (self.eid, self.params.clone());
+        let req = match self
+            .app
+            .db
+            .write(move |c| {
+                store::ensure_freeze(c, &params)?;
+                store::freeze_request(c, &eid)
+            })
+            .await
+        {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()),
+            Err(e) => return self.db_failed("load freeze request", &e),
+        };
+        let msg = HubToWarden::FreezeRequest { request: req };
+        let Ok(Some(push)) = tokio::task::spawn_blocking(move || EncodedPush::new(&msg)).await
+        else {
+            return Ok(());
+        };
+        for m in &self.params.committee {
+            self.app.sessions.push_encoded(m, &push);
+        }
+        Ok(())
+    }
 
     /// Pushes the stored freeze request to `member` (in chunks if large).
     async fn push_freeze_request(&self, member: &WardenId) -> Step {
@@ -2629,19 +2704,13 @@ impl Worker {
                 }
             }
             ElectionState::Ready => {
-                if let Some(inf) = &self.inflight
-                    && !inf.acks.contains_key(&index)
+                if let Some(push) = self
+                    .inflight
+                    .as_ref()
+                    .filter(|inf| !inf.acks.contains_key(&index))
+                    .and_then(|inf| inf.offer.as_ref())
                 {
-                    self.app.sessions.push(
-                        &id,
-                        HubToWarden::CustodyOffer {
-                            election_id: self.eid,
-                            batch_no: inf.batch_no,
-                            prev_head: inf.prev_head,
-                            d_b: inf.d_b,
-                            envelopes: inf.batch.envelopes.clone(),
-                        },
-                    );
+                    self.app.sessions.push_encoded(&id, push);
                 }
             }
             ElectionState::Closing | ElectionState::Tallying => {

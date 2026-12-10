@@ -356,6 +356,8 @@ pub const HUB_SCHEMA_VERSION: i64 = 12;
 /// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     let mut conn = Connection::open(path)?;
+    // Takes effect only on a new file, before WAL: 16 KiB pages suit the large package rows.
+    conn.pragma_update(None, "page_size", 16384)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     // The hub stores only public data, so freed pages need not be zeroed.
@@ -437,12 +439,7 @@ pub fn close_and_store_manifest(
     if state != ElectionState::Ready {
         return Err(HubStoreError::InvalidState(state));
     }
-    let (count, head): (u32, Option<Vec<u8>>) = tx.query_row(
-        "SELECT COUNT(*), (SELECT log_head FROM log_entries WHERE election_id = ?1 ORDER BY batch_no DESC LIMIT 1)
-         FROM log_entries WHERE election_id = ?1",
-        params![eid.as_slice()],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (count, head) = last_entry(&tx, eid)?;
     let head = match head {
         Some(h) => h,
         None => tx.query_row(
@@ -1680,13 +1677,30 @@ pub fn log_len_and_head(
     let Some(genesis) = genesis else {
         return Err(HubStoreError::InvalidState(state_of(conn, eid)?));
     };
-    let (count, head): (u32, Option<Vec<u8>>) = conn.query_row(
-        "SELECT COUNT(*), (SELECT log_head FROM log_entries WHERE election_id = ?1 ORDER BY batch_no DESC LIMIT 1)
-         FROM log_entries WHERE election_id = ?1",
-        params![eid.as_slice()],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (count, head) = last_entry(conn, eid)?;
     Ok((count, d32(head.unwrap_or(genesis))?))
+}
+
+/// `(committed batch count, last log head)` from the last entry alone: batch numbers are
+/// contiguous from 0 (`commit_batch` appends only the next one), so no count scans the log.
+fn last_entry(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<(u32, Option<Vec<u8>>), HubStoreError> {
+    let last: Option<(u32, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT batch_no, log_head FROM log_entries WHERE election_id = ?1
+             ORDER BY batch_no DESC LIMIT 1",
+        )?
+        .query_row(params![eid.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(match last {
+        Some((n, head)) => (
+            n.checked_add(1).ok_or(HubStoreError::Corrupt("batch_no"))?,
+            Some(head),
+        ),
+        None => (0, None),
+    })
 }
 
 /// In-log duplicates of an admitted batch (D6.2): `DuplicatePackage` is checked before
@@ -1854,11 +1868,7 @@ pub fn commit_batch(
     if state != ElectionState::Ready || stored_manifest(&tx, eid)?.is_some() {
         return Err(HubStoreError::InvalidState(state));
     }
-    let count: u32 = tx.query_row(
-        "SELECT COUNT(*) FROM log_entries WHERE election_id = ?1",
-        params![eid.as_slice()],
-        |r| r.get(0),
-    )?;
+    let (count, _) = last_entry(&tx, eid)?;
     if count != inflight.batch_no {
         return Err(HubStoreError::InvalidState(state));
     }
@@ -2344,6 +2354,15 @@ pub fn ensure_freeze(
     conn: &mut Connection,
     params: &ElectionParams,
 ) -> Result<Digest, HubStoreError> {
+    Ok(ensure_freeze_counted(conn, params)?.0)
+}
+
+/// [`ensure_freeze`], with the counted set when this call computed it (the commitment sums
+/// reuse it instead of reading the log again).
+pub fn ensure_freeze_counted(
+    conn: &mut Connection,
+    params: &ElectionParams,
+) -> Result<(Digest, Option<Vec<LoggedPackage>>), HubStoreError> {
     let eid = &params.election_id;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let stored: Option<Vec<u8>> = tx
@@ -2354,15 +2373,16 @@ pub fn ensure_freeze(
         )
         .optional()?;
     if let Some(d) = stored {
-        return d32(d);
+        return Ok((d32(d)?, None));
     }
-    let digest = counted_set_digest(eid, &counted(&tx, params)?);
+    let counted = counted(&tx, params)?;
+    let digest = counted_set_digest(eid, &counted);
     tx.execute(
         "INSERT INTO freezes (election_id, counted_set_digest) VALUES (?1, ?2)",
         params![eid.as_slice(), digest.as_slice()],
     )?;
     tx.commit()?;
-    Ok(digest)
+    Ok((digest, Some(counted)))
 }
 
 /// The stored freeze (manifest, `X`, counted-set digest), once [`ensure_freeze`] ran.

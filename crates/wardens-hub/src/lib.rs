@@ -138,7 +138,8 @@ pub struct AppInner {
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
     organizers: Option<std::collections::HashSet<Vec<u8>>>,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
-    contexts: Mutex<HashMap<ElectionId, Arc<ElectionCtx>>>,
+    /// One load per election: concurrent first submissions wait for the same census read.
+    contexts: Mutex<HashMap<ElectionId, Arc<tokio::sync::OnceCell<Arc<ElectionCtx>>>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(feature = "test-hooks")]
     crashed: watch::Sender<bool>,
@@ -203,35 +204,40 @@ impl AppState {
 
     /// Params and census of a non-terminal election (loaded once, then cached).
     pub async fn ctx(&self, eid: &ElectionId) -> Result<Option<Arc<ElectionCtx>>, HubError> {
-        if let Some(c) = locked(&self.contexts).get(eid) {
-            return Ok(Some(c.clone()));
-        }
         if self.worker(eid).is_none() {
             return Ok(None);
         }
+        let cell = locked(&self.contexts).entry(*eid).or_default().clone();
         let id = *eid;
-        let loaded = self
-            .db
-            .query(move |c| {
-                let Some(e) = store::load_election(c, &id)? else {
-                    return Ok(None);
-                };
-                let census = match e.params.csp_key() {
-                    Some(_) => None,
-                    None => Some(Arc::new(store::load_census(c, &id)?)),
-                };
-                Ok(Some((e.params, census)))
+        let ctx = cell
+            .get_or_try_init(|| async {
+                let loaded = self
+                    .db
+                    .query(move |c| {
+                        let Some(e) = store::load_election(c, &id)? else {
+                            return Err(store::HubStoreError::NotFound);
+                        };
+                        let census = match e.params.csp_key() {
+                            Some(_) => None,
+                            None => Some(Arc::new(store::load_census(c, &id)?)),
+                        };
+                        Ok((e.params, census))
+                    })
+                    .await?;
+                Ok::<_, HubError>(Arc::new(ElectionCtx {
+                    params: Arc::new(loaded.0),
+                    census: loaded.1,
+                }))
             })
-            .await?;
-        let Some((params, census)) = loaded else {
-            return Ok(None);
+            .await;
+        let ctx = match ctx {
+            Ok(c) => c.clone(),
+            Err(HubError::Store(store::HubStoreError::NotFound)) => return Ok(None),
+            Err(e) => return Err(e),
         };
-        let ctx = Arc::new(ElectionCtx {
-            params: Arc::new(params),
-            census,
-        });
-        if self.worker(eid).is_some() {
-            locked(&self.contexts).insert(*eid, ctx.clone());
+        // A worker that ended meanwhile does not leave its context behind.
+        if self.worker(eid).is_none() {
+            locked(&self.contexts).remove(eid);
         }
         Ok(Some(ctx))
     }

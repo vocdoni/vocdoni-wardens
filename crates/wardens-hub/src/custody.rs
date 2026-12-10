@@ -28,6 +28,8 @@ pub struct InFlight {
     /// taken out (and parked) only if the offer can no longer reach q.
     pub parked: BTreeMap<wardens_protocol::Digest, i64>,
     pub deadline: tokio::time::Instant,
+    /// The offer as pushed, re-pushed as is to a member that reconnects.
+    pub offer: Option<crate::sessions::EncodedPush>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
