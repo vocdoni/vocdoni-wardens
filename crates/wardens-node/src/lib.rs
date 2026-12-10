@@ -100,8 +100,8 @@ pub(crate) struct Core {
     /// Preflight F11: set by `kill()` and by crash points; every loop selects on it and the
     /// store refuses every access after it is set.
     pub(crate) dead: watch::Sender<bool>,
-    /// Number of running background open tasks (`Node::idle`).
-    busy: watch::Sender<usize>,
+    /// Running background open tasks per election (`Node::idle`, `Node::idle_for`).
+    busy: watch::Sender<HashMap<ElectionId, usize>>,
     /// Serializes seed loads with seed destruction: once `destroy_election` returns, no load
     /// can start (SPEC.md "Secret lifecycle").
     seed_lock: Mutex<()>,
@@ -164,11 +164,18 @@ pub(crate) fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct BusyGuard(Arc<Core>);
+struct BusyGuard(Arc<Core>, ElectionId);
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.0.busy.send_modify(|n| *n = n.saturating_sub(1));
+        self.0.busy.send_modify(|m| {
+            if let Some(n) = m.get_mut(&self.1) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(&self.1);
+                }
+            }
+        });
     }
 }
 
@@ -310,11 +317,17 @@ impl Core {
     /// Opens, on the blocking pool, the stored packages of `batch` (or of every batch) that
     /// have no status yet. Runs after the ack is queued (D6.5.6).
     pub(crate) fn spawn_open(self: &Arc<Self>, eid: ElectionId, batch: Option<u32>) {
-        self.busy.send_modify(|n| *n += 1);
-        let guard = BusyGuard(self.clone());
+        self.busy.send_modify(|m| *m.entry(eid).or_default() += 1);
+        let guard = BusyGuard(self.clone(), eid);
         let core = self.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
+            #[cfg(feature = "test-hooks")]
+            if let Some((e, d)) = core.hooks.open_delay
+                && e == eid
+            {
+                std::thread::sleep(d);
+            }
             if let Err(e) = core.open_unopened(&eid, batch) {
                 tracing::warn!(election = %hex32(&eid), error = %e, "background open failed");
             }
@@ -673,7 +686,7 @@ impl<A: HubApi> Node<A> {
                 timeouts,
                 metrics: Metrics::default(),
                 dead: watch::Sender::new(false),
-                busy: watch::Sender::new(0),
+                busy: watch::Sender::new(HashMap::new()),
                 seed_lock: Mutex::default(),
                 #[cfg(feature = "test-hooks")]
                 hooks: hooks::NodeHooks::default(),
@@ -780,10 +793,17 @@ impl<A: HubApi> Node<A> {
         self.core.is_dead()
     }
 
-    /// Resolves when no background open task is running (preflight F20).
+    /// Resolves when no background open task is running (preflight F20); for shutdown.
     pub async fn idle(&self) {
         let mut rx = self.core.busy.subscribe();
-        let _ = rx.wait_for(|n| *n == 0).await;
+        let _ = rx.wait_for(|m| m.is_empty()).await;
+    }
+
+    /// Resolves when no background open task of `eid` is running: another election's load
+    /// never delays this one's close (SPEC.md "Tally").
+    pub async fn idle_for(&self, eid: &ElectionId) {
+        let mut rx = self.core.busy.subscribe();
+        let _ = rx.wait_for(|m| !m.contains_key(eid)).await;
     }
 
     /// Handles one hub push and returns the response message (the session layer adds the push

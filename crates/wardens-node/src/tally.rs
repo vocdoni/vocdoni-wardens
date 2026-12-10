@@ -320,9 +320,10 @@ impl<A: HubApi> Node<A> {
         ))
     }
 
-    /// Opens every package still without a status, after the background opens are done.
+    /// Opens every package still without a status, after this election's background opens are
+    /// done.
     async fn open_all(&self, eid: ElectionId) -> Result<(), NodeError> {
-        self.idle().await;
+        self.idle_for(&eid).await;
         let core = self.core.clone();
         blocking(move || core.open_unopened(&eid, None)).await
     }

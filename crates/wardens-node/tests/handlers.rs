@@ -1721,3 +1721,62 @@ async fn a_batch_over_max_batch_bytes_is_refused_by_custody_and_catch_up() {
     assert!(detail.contains("MAX_BATCH_BYTES"), "{detail}");
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
 }
+
+/// R-15: a close waits only for its own election's background opens. Election B's open is held
+/// for 8 s; election A on the same warden still reports at once.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_close_does_not_wait_for_another_elections_opens() {
+    use std::time::{Duration, Instant};
+    use wardens_node::hooks::NodeHooks;
+    use wardens_protocol::package::build_package;
+    let b = election(&[0, 1, 2], 2, 2, 1, 2, 94);
+    let mut h = Harness::new(
+        "open_all_per_election",
+        election(&[0, 1, 2], 2, 2, 1, 2, 93),
+    );
+    let hooks = NodeHooks {
+        open_delay: Some((b.eid(), Duration::from_secs(8))),
+        ..NodeHooks::default()
+    };
+    h.node = open_node(&h.dir, &h.hub, trusted_all()).with_hooks(hooks);
+    h.ready().await;
+    // Election B: keyed, its genesis set as catch-up would, and one acked batch whose
+    // background open is now held.
+    h.hub.with(|s| s.censuses.insert(b.eid(), b.census.clone()));
+    let Some(WardenToHub::ElectionKey(key)) = h.node.handle_push(b.ceremony_request()).await else {
+        panic!("B keyed");
+    };
+    let vks = b.key_set(&key).verify(&trusted_all(), None).unwrap();
+    h.db()
+        .execute(
+            "UPDATE elections SET genesis = ?1 WHERE election_id = ?2",
+            [vks.genesis.as_slice(), b.eid().as_slice()],
+        )
+        .unwrap();
+    let pkg = build_package(&vks, &b.matrix, &b.voter_id(0), 1, &[1], &mut rng(5)).unwrap();
+    let packages = vec![pkg];
+    let offer = HubToWarden::CustodyOffer {
+        election_id: b.eid(),
+        batch_no: 0,
+        prev_head: vks.genesis,
+        d_b: wardens_protocol::batch::batch_digest(
+            &b.eid(),
+            &wardens_protocol::batch::package_digests(&packages),
+        ),
+        envelopes: b.envelopes(&packages),
+    };
+    let r = h.node.handle_push(offer).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+
+    let ballot = h.ballot(0, &[1]);
+    h.commit(vec![ballot]).await;
+    let t = Instant::now();
+    let report = h.tally_start().await;
+    assert!(report.bad.is_empty());
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "A's close waited {:?} for B's open",
+        t.elapsed()
+    );
+}
