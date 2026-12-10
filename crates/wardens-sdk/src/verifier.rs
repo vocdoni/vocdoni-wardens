@@ -26,7 +26,7 @@ use wardens_protocol::params::{CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{Consistency, FinalManifest, LoggedPackage};
 use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS};
-use wardens_protocol::wire::{ExclusionsResponse, ResultResponse};
+use wardens_protocol::wire::{ErrorCode, ExclusionsResponse, ResultResponse};
 use wardens_protocol::{Digest, ElectionId, VoterId};
 
 pub(crate) use check::check_key_set;
@@ -465,11 +465,13 @@ async fn prove_online(
         let window: Vec<_> = pending.drain(..take).collect();
         let fetched = futures_util::future::join_all(window.iter().map(|(d, _, l)| async move {
             match l.first() {
-                Some((i, _)) => client.complaint(id, *i, d).await.ok(),
-                None => None,
+                Some((i, _)) => served_proof(client.complaint(id, *i, d).await),
+                None => Ok(None),
             }
         }))
-        .await;
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
         let results = {
             let cs = s.complaints().ok_or(VerifyError::NotVerifiedElection)?;
             let items: Vec<_> = window.iter().zip(&fetched).collect();
@@ -497,6 +499,20 @@ async fn prove_online(
         s.proven(d);
     }
     Ok(())
+}
+
+/// A complaint fetch's proof; `None` when the hub answered without a usable one (not found,
+/// malformed, another complaint, too large), so the next listing may hold it. Any other failure
+/// is a failed fetch, not a verdict on the election.
+fn served_proof(r: Result<Vec<u8>, SdkError>) -> Result<Option<Vec<u8>>, SdkError> {
+    match r {
+        Ok(proof) => Ok(Some(proof)),
+        Err(SdkError::Api(e)) if e.code == ErrorCode::NotFound => Ok(None),
+        Err(
+            SdkError::Decode(_) | SdkError::InvalidInput(_) | SdkError::ResponseTooLarge { .. },
+        ) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Batches fetched ahead of their check, in order, at most this many in flight.
@@ -612,8 +628,8 @@ pub async fn fetch_verified_election_data(
     if let Some(req) = &request {
         for digest in &req.set.excluded {
             for r in req.readys.iter().filter(|r| r.entry(digest).is_some()) {
-                // A listing the hub cannot serve is skipped; another may prove the exclusion.
-                if let Ok(proof) = client.complaint(id, r.index, digest).await {
+                // A listing the hub has no proof for is skipped; another may prove the exclusion.
+                if let Some(proof) = served_proof(client.complaint(id, r.index, digest).await)? {
                     complaints.insert((r.index, *digest), proof);
                 }
             }

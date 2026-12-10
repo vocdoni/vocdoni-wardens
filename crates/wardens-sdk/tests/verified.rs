@@ -908,3 +908,84 @@ async fn ready_lists_and_signatures_come_before_batches_and_complaints() {
     verify_verified_election_data(&f.data, &id, &f.trusted, &counting, None).unwrap();
     assert!(counting.1.load(Ordering::Relaxed) > 0);
 }
+
+/// A complaint fetch that fails is a fetch error, not a verdict; a listing the hub has no proof
+/// for (404) moves on to the next listing.
+#[tokio::test]
+async fn a_failed_complaint_fetch_is_not_a_verdict() {
+    use wardens_protocol::wire::{ApiError, ErrorCode, encode, routes};
+    let f = fixture();
+    let id = f.params.election_id;
+    let req = f.data.evidence.request.as_ref().unwrap();
+    let d = req.set.excluded[0];
+    let listed: Vec<u8> = req
+        .readys
+        .iter()
+        .filter(|r| r.entry(&d).is_some())
+        .map(|r| r.index)
+        .collect();
+    assert_eq!(listed, vec![2, 3]);
+    let not_found = (
+        ErrorCode::NotFound.http_status(),
+        encode(&ApiError {
+            code: ErrorCode::NotFound,
+            detail: String::new(),
+            batch_errors: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let serve_with = |first: (u16, Vec<u8>)| {
+        let mut m = common::election_routes(&f.data.data, Some(&f.data.evidence));
+        m.insert(format!("GET {}", routes::complaint(&id, 2, &d)), first);
+        common::serve(common::static_routes(m))
+    };
+    let url = serve_with((503, b"proxy down".to_vec())).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_verified_election(&c, &id, &f.trusted, &f.complaints, None).await;
+    assert!(
+        matches!(out, Err(SdkError::Http { status: 503, .. })),
+        "{out:?}"
+    );
+    let receipt = wardens_sdk::verify_ballot_counted_online(
+        &c,
+        &id,
+        &f.trusted,
+        &f.params,
+        &d,
+        &f.complaints,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(receipt, Err(SdkError::Http { status: 503, .. })),
+        "{receipt:?}"
+    );
+    let fetched = wardens_sdk::fetch_verified_election_data(&c, &id, false).await;
+    assert!(matches!(fetched, Err(SdkError::Http { status: 503, .. })));
+
+    let url = serve_with(not_found).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_verified_election(&c, &id, &f.trusted, &f.complaints, None).await;
+    assert_eq!(out.unwrap().tally, vec![2]);
+    let receipt = wardens_sdk::verify_ballot_counted_online(
+        &c,
+        &id,
+        &f.trusted,
+        &f.params,
+        &d,
+        &f.complaints,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        receipt,
+        Err(wardens_sdk::ReceiptError::NotCounted(
+            wardens_sdk::NotCounted::Excluded
+        ))
+    );
+    let fetched = wardens_sdk::fetch_verified_election_data(&c, &id, false)
+        .await
+        .unwrap();
+    assert_eq!(fetched.evidence.complaints.len(), 1);
+}
