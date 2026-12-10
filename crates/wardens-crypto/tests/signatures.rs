@@ -63,3 +63,54 @@ fn hash_domain_separation() {
         .as_bytes();
     assert_eq!(h("a", &[b"xy"]), direct);
 }
+
+/// `InvalidPublicKey` has no trigger: SLH-DSA and ML-DSA keys of the right length have no invalid
+/// encoding, so a wrong length is the only malformed key and a junk key only fails verification.
+#[test]
+fn malformed_public_keys_are_refused_by_length() {
+    let len = |what, expected, got| {
+        Some(CryptoError::InvalidLength {
+            what,
+            expected,
+            got,
+        })
+    };
+    for n in [0, 31, 33] {
+        assert_eq!(
+            WardenPublicKey::from_bytes(&vec![0x5a; n]).err(),
+            len("warden public key", 32, n)
+        );
+    }
+    for n in [0, 63, 65] {
+        assert_eq!(
+            WardenSigningKey::from_bytes(&vec![0x5a; n]).err(),
+            len("warden signing key", 64, n)
+        );
+    }
+    for n in [0, USER_PK_LEN - 1, USER_PK_LEN + 1] {
+        assert_eq!(
+            UserPublicKey::from_bytes(&vec![0x5a; n]).err(),
+            len("user public key", USER_PK_LEN, n)
+        );
+    }
+
+    let mut rng = ChaCha20Rng::seed_from_u64(13);
+    let wsig = WardenSigningKey::generate(&mut rng)
+        .sign("ack", b"body", &mut rng)
+        .unwrap();
+    let usig = UserSigningKey::generate(&mut rng)
+        .sign("ballot", b"body", &mut rng)
+        .unwrap();
+    for b in [0x00, 0xff] {
+        let wpk = WardenPublicKey::from_bytes(&[b; WARDEN_PK_LEN]).unwrap();
+        assert_eq!(
+            wpk.verify("ack", b"body", &wsig),
+            Err(CryptoError::BadSignature)
+        );
+        let upk = UserPublicKey::from_bytes(&[b; USER_PK_LEN]).unwrap();
+        assert_eq!(
+            upk.verify("ballot", b"body", &usig),
+            Err(CryptoError::BadSignature)
+        );
+    }
+}
