@@ -6,7 +6,7 @@ use rusqlite::params;
 use wardens_hub::admission::AdmittedBatch;
 use wardens_hub::custody::InFlight;
 use wardens_hub::store as hub_store;
-use wardens_hub::store::HubStoreError;
+use wardens_hub::store::{HubStoreError, Put};
 use wardens_protocol::batch::CustodyCertificate;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::state::ElectionState;
@@ -410,11 +410,11 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 }
 
 #[test]
-fn schema_8_to_10_are_refused() {
+fn schema_8_to_11_are_refused() {
     // Versions of earlier hub schemas: none opens, and the file is left as it was.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 11);
-    let dir = tmpdir("schema_8_to_10");
-    for v in [8i64, 9, 10] {
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 12);
+    let dir = tmpdir("schema_8_to_11");
+    for v in [8i64, 9, 10, 11] {
         let p = dir.join(format!("v{v}.db"));
         drop(hub_store::open(&p).unwrap());
         rusqlite::Connection::open(&p)
@@ -501,7 +501,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     // Kept with its key and signature, so the wardens can check it again at re-admission.
     assert_eq!(loaded[0].envelope, env(2, 1));
     // A complaint rejects a held package for good.
-    hub_store::insert_complaint(&conn, &eid, 2, &[4; 32], b"c").unwrap();
+    hub_store::put_complaint(&conn, &eid, 2, &[4; 32], b"c").unwrap();
     assert!(hub_store::reject_held(&conn, &eid, &[4; 32], 2).unwrap());
     assert_eq!(
         hub_store::package_status(&conn, &eid, &[4; 32]).unwrap(),
@@ -539,8 +539,16 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     assert_eq!(flags.get(&2), None);
     // Warden 3's proof of package 2 comes late: that strike is reversed; a complaint of a
     // warden that did not NACK it reverses nothing.
-    assert!(hub_store::insert_complaint(&conn, &eid, 3, &[2; 32], b"late").unwrap());
-    assert!(!hub_store::insert_complaint(&conn, &eid, 3, &[2; 32], b"again").unwrap());
+    assert_eq!(
+        hub_store::put_complaint(&conn, &eid, 3, &[2; 32], b"late").unwrap(),
+        Put::New
+    );
+    // Another valid proof replaces it (no Ready signed the first), but is not new: the strike
+    // is reversed once.
+    assert_eq!(
+        hub_store::put_complaint(&conn, &eid, 3, &[2; 32], b"again").unwrap(),
+        Put::Replaced
+    );
     assert!(hub_store::reverse_strike(&conn, &eid, 3, &[2; 32]).unwrap());
     assert!(!hub_store::reverse_strike(&conn, &eid, 2, &[2; 32]).unwrap());
     assert_eq!(
@@ -641,54 +649,92 @@ fn readys_complete_with_their_complaints_and_freeze_to_their_union() {
         sig: vec![],
     };
     let proof = |d: u8, index: u8| vec![d, index];
+    let put = |conn: &rusqlite::Connection, index: u8, d: u8, proof: &[u8]| {
+        hub_store::put_complaint(conn, &eid, index, &[d; 32], proof).unwrap()
+    };
+    let complete = |conn: &rusqlite::Connection, index: u8| {
+        hub_store::ready_flags(conn, &eid, index)
+            .unwrap()
+            .unwrap()
+            .0
+    };
     // A complaint may come before its Ready; the Ready completes with the last one.
-    hub_store::insert_complaint(&conn, &eid, 1, &[5; 32], &proof(5, 1)).unwrap();
-    let (_, complete) = hub_store::insert_ready(&mut conn, &ready(1, &[5, 6]), 2).unwrap();
-    assert!(!complete);
+    assert_eq!(put(&conn, 1, 5, &proof(5, 1)), Put::New);
+    let (_, done) = hub_store::insert_ready(&mut conn, &ready(1, &[5, 6]), 2).unwrap();
+    assert!(!done);
     let first = hub_store::stored_ready(&conn, &eid, 1).unwrap().unwrap().0;
     assert_eq!(
-        hub_store::missing_complaints(&conn, &eid, &first).unwrap(),
+        hub_store::missing_complaints(&conn, &eid, 1).unwrap(),
         vec![[6; 32]]
     );
-    // A proof other than the signed one does not complete it.
-    hub_store::insert_complaint(&conn, &eid, 1, &[6; 32], b"other").unwrap();
+    // A proof other than the signed one does not complete it, nor does the same one again.
+    assert_eq!(put(&conn, 1, 6, b"other"), Put::New);
+    assert_eq!(put(&conn, 1, 5, &proof(5, 1)), Put::Kept);
+    assert!(!complete(&conn, 1));
+    // The signed proof replaces the other one (no Ready signed that) and completes it; a later
+    // other proof does not replace the signed one.
+    assert_eq!(put(&conn, 1, 6, &proof(6, 1)), Put::Replaced);
+    assert!(complete(&conn, 1));
+    assert_eq!(put(&conn, 1, 6, b"later"), Put::Kept);
+    assert_eq!(
+        hub_store::complaint(&conn, &eid, 1, &[6; 32]).unwrap(),
+        Some(proof(6, 1))
+    );
     assert!(
-        !hub_store::complete_if_ready(&conn, &eid, 1)
+        hub_store::missing_complaints(&conn, &eid, 1)
             .unwrap()
-            .unwrap()
-            .1
+            .is_empty()
     );
     // The first Ready per warden is kept.
     let (kept, _) = hub_store::insert_ready(&mut conn, &ready(1, &[7]), 3).unwrap();
     assert_eq!(kept, first);
-    let (_, complete) = hub_store::insert_ready(&mut conn, &ready(2, &[]), 4).unwrap();
-    assert!(complete);
+    let (_, done) = hub_store::insert_ready(&mut conn, &ready(2, &[]), 4).unwrap();
+    assert!(done);
     for d in [6, 8] {
-        hub_store::insert_complaint(&conn, &eid, 3, &[d; 32], &proof(d, 3)).unwrap();
+        put(&conn, 3, d, &proof(d, 3));
     }
-    let (_, complete) = hub_store::insert_ready(&mut conn, &ready(3, &[6, 8]), 5).unwrap();
-    assert!(complete);
-    assert_eq!(hub_store::complete_readys(&conn, &eid).unwrap(), vec![2, 3]);
+    let (_, done) = hub_store::insert_ready(&mut conn, &ready(3, &[6, 8]), 5).unwrap();
+    assert!(done);
+    // Warden 4 never sends its second proof.
+    put(&conn, 4, 6, &proof(6, 4));
+    let (_, done) = hub_store::insert_ready(&mut conn, &ready(4, &[6, 8]), 5).unwrap();
+    assert!(!done);
+    assert_eq!(
+        hub_store::complete_readys(&conn, &eid).unwrap(),
+        vec![1, 2, 3]
+    );
     // X is the union of the complete Ready messages only.
     let set = hub_store::freeze_readys(&mut conn, &eid, 6).unwrap();
-    assert_eq!(set.excluded, vec![[6; 32], [8; 32]]);
+    assert_eq!(set.excluded, vec![[5; 32], [6; 32], [8; 32]]);
     assert_eq!(hub_store::freeze_readys(&mut conn, &eid, 7).unwrap(), set);
     assert_eq!(
         hub_store::frozen_ready_indices(&conn, &eid).unwrap(),
-        vec![2, 3]
+        vec![1, 2, 3]
     );
-    // No complaint of a frozen Ready can be added afterwards; others still can.
-    assert!(hub_store::insert_complaint(&conn, &eid, 3, &[9; 32], &proof(9, 3)).is_err());
-    hub_store::insert_complaint(&conn, &eid, 1, &[9; 32], &proof(9, 1)).unwrap();
+    // No complaint of a frozen Ready can be added or replaced afterwards; others still can.
+    assert!(hub_store::put_complaint(&conn, &eid, 3, &[9; 32], &proof(9, 3)).is_err());
+    assert!(
+        conn.execute(
+            "UPDATE complaints SET proof = x'00', proof_digest = x'00' WHERE idx = 3",
+            []
+        )
+        .is_err()
+    );
+    put(&conn, 4, 9, &proof(9, 4));
     assert!(conn.execute("UPDATE readys SET ready = x'00'", []).is_err());
     assert!(conn.execute("UPDATE readys SET frozen = 0", []).is_err());
     assert!(conn.execute("UPDATE readys SET complete = 0", []).is_err());
     assert!(conn.execute("DELETE FROM readys", []).is_err());
+    assert!(conn.execute("DELETE FROM complaints", []).is_err());
     assert!(
-        conn.execute("UPDATE complaints SET proof = x'00'", [])
+        conn.execute("UPDATE complaints SET pkg_digest = x'00'", [])
             .is_err()
     );
-    assert!(conn.execute("DELETE FROM complaints", []).is_err());
+    assert!(
+        conn.execute("UPDATE ready_entries SET proof_digest = x'00'", [])
+            .is_err()
+    );
+    assert!(conn.execute("DELETE FROM ready_entries", []).is_err());
 }
 
 #[test]

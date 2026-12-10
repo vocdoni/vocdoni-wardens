@@ -188,8 +188,19 @@ CREATE TABLE IF NOT EXISTS readys (
     frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)), -- 1 = part of the freeze
     received_at INTEGER NOT NULL,
     complete    INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1)),
+    -- Listed entries without a stored complaint of the signed proof digest; 0 iff complete.
+    missing     INTEGER NOT NULL DEFAULT 0 CHECK (missing >= 0),
     PRIMARY KEY (election_id, idx)
 ) STRICT;
+-- The entries of each stored Ready, so an arriving complaint completes it with one lookup.
+CREATE TABLE IF NOT EXISTS ready_entries (
+    election_id  BLOB NOT NULL,
+    idx          INTEGER NOT NULL,
+    pkg_digest   BLOB NOT NULL,
+    proof_digest BLOB NOT NULL,
+    PRIMARY KEY (election_id, idx, pkg_digest),
+    FOREIGN KEY (election_id, idx) REFERENCES readys(election_id, idx)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS complaints (
     election_id  BLOB NOT NULL REFERENCES elections(election_id),
     idx          INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
@@ -269,8 +280,16 @@ WHEN NEW.ready IS NOT OLD.ready OR NEW.election_id IS NOT OLD.election_id
 BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
 CREATE TRIGGER IF NOT EXISTS readys_no_delete BEFORE DELETE ON readys
 BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
+-- A warden's later valid proof may replace its stored one until its Ready is frozen.
 CREATE TRIGGER IF NOT EXISTS complaints_immutable BEFORE UPDATE ON complaints
+WHEN NEW.election_id IS NOT OLD.election_id OR NEW.idx IS NOT OLD.idx
+    OR NEW.pkg_digest IS NOT OLD.pkg_digest
+    OR EXISTS (SELECT 1 FROM readys WHERE election_id = OLD.election_id AND idx = OLD.idx AND frozen = 1)
 BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
+CREATE TRIGGER IF NOT EXISTS ready_entries_immutable BEFORE UPDATE ON ready_entries
+BEGIN SELECT RAISE(ABORT, 'ready entries are written once'); END;
+CREATE TRIGGER IF NOT EXISTS ready_entries_no_delete BEFORE DELETE ON ready_entries
+BEGIN SELECT RAISE(ABORT, 'ready entries are written once'); END;
 CREATE TRIGGER IF NOT EXISTS complaints_no_delete BEFORE DELETE ON complaints
 BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
 CREATE TRIGGER IF NOT EXISTS complaints_closed_by_freeze BEFORE INSERT ON complaints
@@ -324,7 +343,7 @@ pub enum HubStoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 11;
+pub const HUB_SCHEMA_VERSION: i64 = 12;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
 /// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
@@ -508,40 +527,117 @@ pub fn freeze_exclusion_set(
     Ok(set)
 }
 
-/// Stores a checked complaint proof; the first one per `(index, digest)` is kept. True if
-/// this one was stored.
-pub fn insert_complaint(
+/// What [`put_complaint`] did with a checked proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+    /// First proof of this `(index, digest)`.
+    New,
+    /// Replaced a stored proof that no stored Ready of the warden signed (SPEC.md "Ready
+    /// messages": a warden restored from a backup re-proves).
+    Replaced,
+    /// The stored proof stays: the same one, or the one its Ready signed.
+    Kept,
+}
+
+/// Stores a checked complaint proof of warden `index`, then credits it to the warden's stored
+/// Ready if that lists it with this proof digest. Run it inside the caller's transaction.
+pub fn put_complaint(
     conn: &Connection,
     eid: &ElectionId,
     index: u8,
     digest: &Digest,
     proof: &[u8],
-) -> Result<bool, HubStoreError> {
-    let n = conn.execute(
-        "INSERT OR IGNORE INTO complaints (election_id, idx, pkg_digest, proof_digest, proof)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
+) -> Result<Put, HubStoreError> {
+    let pd = complaint_digest(proof);
+    let stored: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT proof_digest FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+        )?
+        .query_row(params![eid.as_slice(), index, digest.as_slice()], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let put = match stored {
+        None => {
+            conn.execute(
+                "INSERT INTO complaints (election_id, idx, pkg_digest, proof_digest, proof)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    eid.as_slice(),
+                    index,
+                    digest.as_slice(),
+                    pd.as_slice(),
+                    proof
+                ],
+            )?;
+            Put::New
+        }
+        Some(old) if old == pd || ready_lists(conn, eid, index, digest, &old)? => Put::Kept,
+        Some(_) => {
+            conn.execute(
+                "UPDATE complaints SET proof_digest = ?4, proof = ?5
+                 WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+                params![
+                    eid.as_slice(),
+                    index,
+                    digest.as_slice(),
+                    pd.as_slice(),
+                    proof
+                ],
+            )?;
+            Put::Replaced
+        }
+    };
+    if put != Put::Kept {
+        // The proof digest this entry now has may be the one the Ready waited for.
+        conn.prepare_cached(
+            "UPDATE readys SET missing = missing - 1, complete = (missing = 1)
+             WHERE election_id = ?1 AND idx = ?2 AND complete = 0 AND EXISTS
+                 (SELECT 1 FROM ready_entries WHERE election_id = ?1 AND idx = ?2
+                  AND pkg_digest = ?3 AND proof_digest = ?4)",
+        )?
+        .execute(params![
             eid.as_slice(),
             index,
             digest.as_slice(),
-            complaint_digest(proof).as_slice(),
-            proof
-        ],
-    )?;
-    Ok(n == 1)
+            pd.as_slice()
+        ])?;
+    }
+    Ok(put)
 }
 
-pub fn has_complaint(
+/// True if the stored Ready of `index` lists `digest` with proof digest `pd`.
+fn ready_lists(
     conn: &Connection,
     eid: &ElectionId,
     index: u8,
     digest: &Digest,
+    pd: &[u8],
 ) -> Result<bool, HubStoreError> {
     Ok(conn
         .prepare_cached(
-            "SELECT 1 FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+            "SELECT 1 FROM ready_entries WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3
+             AND proof_digest = ?4",
         )?
-        .exists(params![eid.as_slice(), index, digest.as_slice()])?)
+        .exists(params![eid.as_slice(), index, digest.as_slice(), pd])?)
+}
+
+/// The proof digest of the stored complaint of `(index, digest)`, if any.
+pub fn complaint_proof_digest(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    digest: &Digest,
+) -> Result<Option<Digest>, HubStoreError> {
+    let pd: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT proof_digest FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+        )?
+        .query_row(params![eid.as_slice(), index, digest.as_slice()], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    opt_d32(pd)
 }
 
 /// A stored Ready with its `(complete, frozen)` flags.
@@ -560,69 +656,77 @@ pub fn stored_ready(
     row.map(|(b, c, f)| Ok((decode(&b)?, c, f))).transpose()
 }
 
-/// Listed packages of `ready` without a stored complaint carrying the signed proof digest.
+/// The `(complete, frozen)` flags of warden `index`'s stored Ready, if any.
+pub fn ready_flags(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+) -> Result<Option<(bool, bool)>, HubStoreError> {
+    Ok(conn
+        .prepare_cached("SELECT complete, frozen FROM readys WHERE election_id = ?1 AND idx = ?2")?
+        .query_row(params![eid.as_slice(), index], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?)
+}
+
+/// Listed packages of the stored Ready of `index` without a stored complaint carrying the
+/// signed proof digest, in digest order.
 pub fn missing_complaints(
     conn: &Connection,
     eid: &ElectionId,
-    ready: &Ready,
+    index: u8,
 ) -> Result<Vec<Digest>, HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT proof_digest FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+        "SELECT e.pkg_digest FROM ready_entries e
+         WHERE e.election_id = ?1 AND e.idx = ?2 AND NOT EXISTS
+             (SELECT 1 FROM complaints c WHERE c.election_id = ?1 AND c.idx = ?2
+              AND c.pkg_digest = e.pkg_digest AND c.proof_digest = e.proof_digest)
+         ORDER BY e.pkg_digest",
     )?;
-    let mut out = Vec::new();
-    for e in &ready.unopenable {
-        let pd: Option<Vec<u8>> = stmt
-            .query_row(
-                params![eid.as_slice(), ready.index, e.digest.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if pd.as_deref() != Some(e.proof_digest.as_slice()) {
-            out.push(e.digest);
-        }
-    }
-    Ok(out)
+    let rows = stmt.query_map(params![eid.as_slice(), index], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|r| d32(r?)).collect()
 }
 
-/// Stores a checked Ready (the first per warden is kept) and marks it complete once every
-/// listed complaint is stored with the signed proof digest. Returns `(stored ready, complete)`.
+/// Stores a checked Ready (the first per warden is kept) with its entries, and counts the
+/// listed complaints not stored yet; it is complete at zero. Returns `(stored ready, complete)`.
 pub fn insert_ready(
     conn: &mut Connection,
     ready: &Ready,
     now: i64,
 ) -> Result<(Ready, bool), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let eid = ready.election_id;
-    tx.execute(
+    let (eid, index) = (ready.election_id, ready.index);
+    let new = tx.execute(
         "INSERT OR IGNORE INTO readys (election_id, idx, ready, complete, frozen, received_at)
          VALUES (?1, ?2, ?3, 0, 0, ?4)",
-        params![eid.as_slice(), ready.index, encode(ready)?, now],
-    )?;
-    let out = complete_if_ready(&tx, &eid, ready.index)?;
-    tx.commit()?;
-    out.ok_or(HubStoreError::Corrupt("ready row"))
-}
-
-/// Marks the stored Ready of `index` complete if every complaint is in; `None` without one.
-pub fn complete_if_ready(
-    conn: &Connection,
-    eid: &ElectionId,
-    index: u8,
-) -> Result<Option<(Ready, bool)>, HubStoreError> {
-    let Some((stored, complete, _)) = stored_ready(conn, eid, index)? else {
-        return Ok(None);
-    };
-    if complete {
-        return Ok(Some((stored, true)));
-    }
-    let done = missing_complaints(conn, eid, &stored)?.is_empty();
-    if done {
-        conn.execute(
-            "UPDATE readys SET complete = 1 WHERE election_id = ?1 AND idx = ?2",
-            params![eid.as_slice(), index],
+        params![eid.as_slice(), index, encode(ready)?, now],
+    )? == 1;
+    if new {
+        {
+            let mut entry = tx.prepare_cached(
+                "INSERT INTO ready_entries (election_id, idx, pkg_digest, proof_digest)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for e in &ready.unopenable {
+                entry.execute(params![
+                    eid.as_slice(),
+                    index,
+                    e.digest.as_slice(),
+                    e.proof_digest.as_slice()
+                ])?;
+            }
+        }
+        let missing = missing_complaints(&tx, &eid, index)?.len();
+        let missing = i64::try_from(missing).map_err(|_| HubStoreError::Corrupt("missing"))?;
+        tx.execute(
+            "UPDATE readys SET missing = ?3, complete = (?3 = 0) WHERE election_id = ?1 AND idx = ?2",
+            params![eid.as_slice(), index, missing],
         )?;
     }
-    Ok(Some((stored, done)))
+    let out = stored_ready(&tx, &eid, index)?.map(|(r, complete, _)| (r, complete));
+    tx.commit()?;
+    out.ok_or(HubStoreError::Corrupt("ready row"))
 }
 
 /// Indices of the complete Ready messages.

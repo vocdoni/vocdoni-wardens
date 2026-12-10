@@ -723,7 +723,7 @@ async fn check_complaint(
     let loaded = app
         .db
         .read(move |c| {
-            if crate::store::has_complaint(c, &eid, index, &digest)? {
+            if crate::store::complaint_proof_digest(c, &eid, index, &digest)?.is_some() {
                 return Ok(None);
             }
             let ek = crate::store::keys(c, &eid)?

@@ -1766,7 +1766,7 @@ impl Worker {
             .app
             .db
             .write(move |c| {
-                if store::stored_ready(c, &eid, index)?.is_some_and(|(_, _, f)| f) {
+                if store::ready_flags(c, &eid, index)?.is_some_and(|(_, f)| f) {
                     return Ok(Err(werr(ErrorCode::InvalidState, "Ready already frozen")));
                 }
                 // One complaint per rejected package; none for one that left quarantine.
@@ -1777,7 +1777,7 @@ impl Worker {
                         "package is neither logged nor held: complaint no longer needed",
                     )));
                 }
-                let new = store::insert_complaint(c, &eid, index, &digest, &proof)?;
+                let new = store::put_complaint(c, &eid, index, &digest, &proof)? == store::Put::New;
                 let rejected = store::reject_held(c, &eid, &digest, index)?;
                 // A late proof of a re-admitted package clears that strike
                 // (SPEC.md "Admission-time complaints").
@@ -1785,11 +1785,7 @@ impl Worker {
                     store::reverse_strike(c, &eid, index, &digest)?;
                 }
                 let flags = store::warden_flags(c, &eid)?;
-                Ok(Ok((
-                    rejected,
-                    store::complete_if_ready(c, &eid, index)?,
-                    flags,
-                )))
+                Ok(Ok((rejected, store::ready_flags(c, &eid, index)?, flags)))
             })
             .await;
         match r {
@@ -1801,7 +1797,7 @@ impl Worker {
                     self.push_resolved(vec![digest]);
                     self.just_rejected = Some(digest);
                 }
-                if complete.is_some_and(|(_, c)| c) {
+                if complete.is_some_and(|(c, _)| c) {
                     self.maybe_freeze_verified().await?;
                 }
                 Ok(HubToWarden::Ok)

@@ -668,11 +668,11 @@ async fn get_ready_status(
     let status = app
         .db
         .read(move |c| {
-            Ok(match store::stored_ready(c, &eid, index)? {
-                Some((ready, complete, _)) => ReadyStatus {
+            Ok(match store::ready_flags(c, &eid, index)? {
+                Some((complete, _)) => ReadyStatus {
                     stored: true,
                     complete,
-                    missing: store::missing_complaints(c, &eid, &ready)?,
+                    missing: store::missing_complaints(c, &eid, index)?,
                 },
                 None => ReadyStatus {
                     stored: false,
