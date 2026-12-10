@@ -310,11 +310,11 @@ async fn a_sum_needs_a_quorum_certificate_over_the_acked_freeze() {
     assert_eq!(code, ErrorCode::BadRequest, "below the quorum of 3");
     let (code, _) = refused(push(&h, cert_msg(certificate(&h, &f, &[1, 2, 2]))).await);
     assert_eq!(code, ErrorCode::BadRequest, "a repeated index");
-    let mut other = f.clone();
-    other.counted_set_digest = [9; 32];
-    let (code, _) = refused(push(&h, cert_msg(certificate(&h, &other, &[1, 2, 3]))).await);
-    assert_eq!(code, ErrorCode::ConflictingTallyInput, "another freeze");
-    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
+    assert_eq!(
+        h.count("SELECT halted FROM elections"),
+        0,
+        "invalid ones halt nothing"
+    );
 
     // A quorum of 3 of 4, the node among them.
     let valid = certificate(&h, &f, &[1, 3, 4]);
@@ -335,6 +335,33 @@ async fn a_sum_needs_a_quorum_certificate_over_the_acked_freeze() {
         .unwrap();
     assert_eq!(push(&h, cert_msg(valid)).await, reply, "re-sent unchanged");
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
+}
+
+/// SPEC.md "Verified tally": a valid quorum certificate over a freeze other than the acked one
+/// halts the warden for good; a retry, even after a restart, gets the halted answer.
+#[tokio::test]
+async fn a_certificate_over_another_freeze_halts_durably() {
+    let (mut h, own) = closed("freeze_certificate_conflict", 4, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let f = req.freeze();
+    let reply = push(&h, freeze_msg(&req)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+    let mut other = f.clone();
+    other.counted_set_digest = [9; 32];
+    let (code, _) = refused(push(&h, cert_msg(certificate(&h, &other, &[1, 2, 3]))).await);
+    assert_eq!(code, ErrorCode::ConflictingTallyInput, "another freeze");
+    assert_eq!(h.count("SELECT halted FROM elections"), 1, "halt persisted");
+
+    let valid = certificate(&h, &f, &[1, 3, 4]);
+    let (code, _) = refused(push(&h, cert_msg(valid.clone())).await);
+    assert_eq!(code, ErrorCode::ConflictingTallyInput, "retry");
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    let (code, _) = refused(push(&h, cert_msg(valid)).await);
+    assert_eq!(code, ErrorCode::ConflictingTallyInput, "after a restart");
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 }
 
 #[tokio::test]

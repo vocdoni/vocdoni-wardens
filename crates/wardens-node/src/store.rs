@@ -232,7 +232,8 @@ pub enum Binding {
     Conflict,
 }
 
-fn halt(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
+/// Halts the election (D7.8 rule 2): nothing more is published for it.
+pub fn halt(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE elections SET halted = 1 WHERE election_id = ?1",
         params![eid.as_slice()],

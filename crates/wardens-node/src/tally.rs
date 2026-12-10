@@ -874,8 +874,13 @@ impl<A: HubApi> Node<A> {
         .await?;
         let acked = self.core.db(move |c| store::acked_freeze(c, &eid)).await?;
         match acked {
+            // A verified quorum certificate over another freeze: halted durably, so neither a
+            // retry nor a restart publishes under the acked one (SPEC.md "Verified tally").
             Some(a) if a != cert.freeze => {
-                return Err(conflicting("certificate is over another freeze"));
+                self.core.db(move |c| store::halt(c, &eid)).await?;
+                return Err(conflicting(
+                    "certificate is over another freeze; election halted",
+                ));
             }
             Some(_) => {}
             None => {
