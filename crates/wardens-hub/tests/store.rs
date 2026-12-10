@@ -411,11 +411,12 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 }
 
 #[test]
-fn schema_8_to_12_are_refused() {
-    // Versions of earlier hub schemas: none opens, and the file is left as it was.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 13);
-    let dir = tmpdir("schema_8_to_12");
-    for v in [8i64, 9, 10, 11, 12] {
+fn schema_8_to_14_are_refused() {
+    // Versions of earlier hub schemas: none opens, and the file is left as it was. 15 stores
+    // each freeze's commitment sums and counted-set tree.
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 15);
+    let dir = tmpdir("schema_8_to_14");
+    for v in [8i64, 9, 10, 11, 12, 13, 14] {
         let p = dir.join(format!("v{v}.db"));
         drop(hub_store::open(&p).unwrap());
         rusqlite::Connection::open(&p)
@@ -1041,4 +1042,60 @@ fn only_a_package_cast_no_earlier_supersedes_a_held_one() {
     )
     .unwrap();
     assert_eq!(dropped, vec![[5; 32]]);
+}
+
+/// The stored counted-set tree serves the proofs the in-memory tree gives, across row chunks,
+/// and is written once.
+#[test]
+fn counted_proofs_come_from_the_stored_tree() {
+    use wardens_protocol::counted::CountedTree;
+    use wardens_protocol::tally::CommitmentSums;
+    let dir = tmpdir("counted_tree");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [7u8; 32];
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, genesis) VALUES (?1, x'00', x'00', 'tallying', 0, ?2)",
+        params![eid.as_slice(), [4u8; 32].as_slice()],
+    ).unwrap();
+    assert_eq!(
+        hub_store::counted_proof(&conn, &eid, &[1; 32]).unwrap(),
+        None
+    );
+    let n = 2 * hub_store::COUNTED_CHUNK + 452;
+    let leaves: Vec<[u8; 32]> = (0..n as u64)
+        .map(|i| wardens_crypto::h("hub-store-test", &[&i.to_le_bytes()]))
+        .collect();
+    let tree = CountedTree::new(leaves.iter().copied());
+    let sums = CommitmentSums::from_parts(Vec::new(), n as u64);
+    hub_store::insert_freeze(&mut conn, &eid, &tree, &sums).unwrap();
+    // A second store keeps the first.
+    let other = CountedTree::new(leaves[1..].iter().copied());
+    hub_store::insert_freeze(&mut conn, &eid, &other, &sums).unwrap();
+    assert!(hub_store::has_freeze(&conn, &eid).unwrap());
+    assert_eq!(
+        hub_store::stored_sums(&conn, &eid).unwrap(),
+        Some(sums.encode())
+    );
+    let sorted = &tree.levels()[0];
+    let c = hub_store::COUNTED_CHUNK;
+    let mut receipts: Vec<[u8; 32]> = [0, 1, c - 1, c, c + 1, 2 * c - 1, 2 * c, n - 1]
+        .iter()
+        .map(|&k| sorted[k])
+        .collect();
+    let mut gap = sorted[c - 1];
+    gap[31] ^= 1;
+    receipts.extend([[0; 32], [0xff; 32], gap]);
+    for r in &receipts {
+        let proof = hub_store::counted_proof(&conn, &eid, r).unwrap().unwrap();
+        assert_eq!(proof, tree.prove(r));
+        let member = proof.verify(&eid, n as u64, &tree.digest(&eid), r).unwrap();
+        assert_eq!(member, sorted.contains(r));
+    }
+    for sql in [
+        "UPDATE counted_tree SET nodes = x'00'",
+        "DELETE FROM counted_tree",
+        "UPDATE freezes SET sums = x'00'",
+    ] {
+        assert!(conn.execute(sql, []).is_err(), "{sql}");
+    }
 }

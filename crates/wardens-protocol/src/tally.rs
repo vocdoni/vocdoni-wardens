@@ -15,6 +15,10 @@ use crate::params::{ElectionParams, TrustedWardens};
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId};
 
+use crate::encoding::Reader;
+use crate::error::DecodeError;
+use wardens_crypto::lattice::{Commitment, LatticeError};
+
 /// `FinalManifest {election_id, batch_count, manifest_head = log_head}` (D7.1). Immutable.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalManifest {
@@ -469,6 +473,58 @@ impl CommitmentSums {
     pub fn warden(&self, index: u8) -> Option<&CommitmentSum> {
         self.sums.get(usize::from(index).checked_sub(1)?)
     }
+
+    /// Sums built elsewhere (the SDK's streaming verifier): one per committee index, in order,
+    /// over `count` packages.
+    pub fn from_parts(sums: Vec<CommitmentSum>, count: u64) -> CommitmentSums {
+        CommitmentSums { sums, count }
+    }
+
+    /// `count (u64 LE) || per warden in index order: t0 || t1`, canonical u64 LE words.
+    pub fn encode(&self) -> Vec<u8> {
+        let lanes = self.sums.first().map_or(0, |s| s.t1.len());
+        let mut w = Writer::with_capacity(8 + self.sums.len() * Commitment::byte_len(lanes));
+        w.u64(self.count);
+        for s in &self.sums {
+            for x in s.t0.iter().chain(&s.t1) {
+                w.fp(*x);
+            }
+        }
+        w.finish()
+    }
+
+    /// Strict decode of [`Self::encode`] for `params`: exact length, canonical words.
+    pub fn decode(params: &ElectionParams, bytes: &[u8]) -> Result<CommitmentSums, DecodeError> {
+        let lanes = usize::from(params.num_fields);
+        let mut r = Reader::new(bytes);
+        let count = r.u64()?;
+        let sums = (0..params.nu)
+            .map(|_| {
+                let c =
+                    Commitment::read(r.take(Commitment::byte_len(lanes))?, lanes).map_err(|e| {
+                        match e {
+                            LatticeError::NonCanonical => DecodeError::NonCanonicalField,
+                            _ => DecodeError::InvalidValue("commitment sums"),
+                        }
+                    })?;
+                Ok(CommitmentSum { t0: c.t0, t1: c.t1 })
+            })
+            .collect::<Result<Vec<_>, DecodeError>>()?;
+        r.finish()?;
+        Ok(CommitmentSums { sums, count })
+    }
+
+    /// [`sums_digest`] of [`Self::encode`].
+    pub fn digest(&self, election_id: &ElectionId) -> Digest {
+        sums_digest(election_id, &self.encode())
+    }
+}
+
+/// `H("commitment-sums", election_id || encoded)`, `encoded` a [`CommitmentSums::encode`]: what
+/// a freeze ack signs, so a light check can use sums it did not build (SPEC.md "Light receipt
+/// check").
+pub fn sums_digest(election_id: &ElectionId, encoded: &[u8]) -> Digest {
+    h(ht::COMMITMENT_SUMS, &[election_id, encoded])
 }
 
 /// One committed package in log order.

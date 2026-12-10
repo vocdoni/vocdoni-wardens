@@ -103,6 +103,10 @@ pub enum NotCounted {
     /// In a verified election: a warden proved it unopenable with a valid complaint.
     #[error("it is in the exclusion set")]
     Excluded,
+    /// Light check: the certified counted set does not hold it; the full check says whether
+    /// it was not logged, superseded or excluded.
+    #[error("it is not in the certified counted set")]
+    NotInCountedSet,
 }
 
 /// Outcome of `verify_ballot_counted` other than counted.

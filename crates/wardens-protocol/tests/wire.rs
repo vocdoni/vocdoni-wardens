@@ -161,10 +161,10 @@ fn largest_package() -> usize {
 #[test]
 fn old_protocol_versions_are_refused() {
     // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
-    // version 7 offers packages with a signed `cast_at` and signs complaint uploads and
-    // progress; 1 to 6 were used before.
-    assert_eq!(PROTOCOL_VERSION, 7);
-    for old in 1..=6u16 {
+    // version 8 binds the commitment sums into the freeze and its acks; 1 to 7 were used
+    // before.
+    assert_eq!(PROTOCOL_VERSION, 8);
+    for old in 1..=7u16 {
         assert_ne!(old, PROTOCOL_VERSION);
     }
 }

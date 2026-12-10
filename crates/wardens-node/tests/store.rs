@@ -373,11 +373,12 @@ fn any_other_schema_version_is_refused() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_schema"), 1);
 }
 
-/// Version 7 to 9 databases are refused and left untouched.
+/// Version 7 to 10 databases are refused and left untouched; 11 stores the freeze with its
+/// commitment sums digest.
 #[test]
-fn schema_7_to_9_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 10);
-    for old in [7i64, 8, 9] {
+fn schema_7_to_10_are_refused() {
+    assert_eq!(NODE_SCHEMA_VERSION, 11);
+    for old in [7i64, 8, 9, 10] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");
         drop(open(&path).unwrap());
@@ -473,6 +474,7 @@ fn bind_freeze_acks_once_and_its_rows_are_write_once() {
         manifest_head: [1; 32],
         exclusion_digest: [2; 32],
         counted_set_digest: [3; 32],
+        sums_digest: [5; 32],
     };
     let (b, first) = bind_freeze(&mut conn, &f, || Ok(WardenToHub::Ok)).unwrap();
     assert_eq!(b, Binding::Fresh);
@@ -485,8 +487,9 @@ fn bind_freeze_acks_once_and_its_rows_are_write_once() {
     ] {
         assert!(conn.execute(sql, []).is_err(), "{sql}");
     }
+    // A freeze that differs only in its commitment sums is another freeze.
     let other = Freeze {
-        counted_set_digest: [4; 32],
+        sums_digest: [6; 32],
         ..f.clone()
     };
     let (b, _) = bind_freeze(&mut conn, &other, || panic!("signed a conflict")).unwrap();

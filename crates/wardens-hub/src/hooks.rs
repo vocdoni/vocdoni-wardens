@@ -33,18 +33,31 @@ pub enum FreezeAttack {
     Resurrect,
 }
 
-/// The freeze request `attack` sends to committee index `index` instead of `req`.
+/// The freeze request `attack` sends to committee index `index` instead of `req`, with the
+/// commitment sums of its counted set; `logged` holds every logged package with its bytes.
 pub(crate) fn attack_freeze(
     attack: FreezeAttack,
     params: &wardens_protocol::params::ElectionParams,
     index: u8,
     mut req: wardens_protocol::freeze::FreezeRequest,
-    log: &[wardens_protocol::tally::LoggedPackage],
+    logged: &[(wardens_protocol::tally::LoggedPackage, Vec<u8>)],
 ) -> wardens_protocol::freeze::FreezeRequest {
     use std::collections::BTreeMap;
     use wardens_protocol::freeze::counted_set_digest;
-    use wardens_protocol::tally::{ExclusionSet, counted_set};
+    use wardens_protocol::package::parse_package;
+    use wardens_protocol::tally::{CommitmentSums, ExclusionSet, LoggedPackage, counted_set};
     let eid = params.election_id;
+    let log: Vec<LoggedPackage> = logged.iter().map(|(p, _)| *p).collect();
+    let log = log.as_slice();
+    let sums_of = |counted: &[LoggedPackage]| {
+        let mut sums = CommitmentSums::new(params);
+        for (_, bytes) in logged.iter().filter(|(p, _)| counted.contains(p)) {
+            if let Ok(pkg) = parse_package(params, bytes) {
+                let _ = sums.add(&pkg);
+            }
+        }
+        sums.digest(&eid)
+    };
     match attack {
         FreezeAttack::Split => {
             let drop = if index <= params.nu / 2 { params.nu } else { 1 };
@@ -56,6 +69,7 @@ pub(crate) fn attack_freeze(
             );
             let counted = counted_set(params, log, &req.set.as_set()).unwrap_or_default();
             req.counted_set_digest = counted_set_digest(&eid, &counted);
+            req.sums_digest = sums_of(&counted);
         }
         FreezeAttack::Resurrect => {
             let x = req.set.as_set();
@@ -66,6 +80,7 @@ pub(crate) fn attack_freeze(
             let mut counted: Vec<_> = last.into_values().collect();
             counted.sort_by_key(|p| (p.batch_no, p.position));
             req.counted_set_digest = counted_set_digest(&eid, &counted);
+            req.sums_digest = sums_of(&counted);
         }
     }
     req

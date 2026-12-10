@@ -201,4 +201,8 @@ pub enum TallyError {
     BadAggregate { index: u8, reason: String },
     #[error("the log holds {voters} distinct voter ids, over the voter cap {cap}")]
     VoterCap { voters: usize, cap: u32 },
+    #[error("commitment sums do not match the freeze")]
+    SumsMismatch,
+    #[error("counted-set proof does not open the counted-set digest")]
+    BadCountedProof,
 }

@@ -11,6 +11,7 @@
 //! the exclusion set; the superseded ones are subtracted at the end from their batches read again,
 //! and a verified election's excluded packages are read again for their complaints.
 mod check;
+mod light;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -33,6 +34,10 @@ pub(crate) use check::check_key_set;
 use check::{
     Served, Stream, TallyCheck, check_batch, check_chain, check_log, check_mode, election_matrix,
     unproven,
+};
+pub use light::{
+    LightEvidence, LightReceipt, fetch_light_evidence, verify_ballot_counted_light,
+    verify_ballot_counted_light_data,
 };
 
 use crate::client::HubClient;

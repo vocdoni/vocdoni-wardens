@@ -7,30 +7,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use wardens_crypto::lattice::Matrix;
-use wardens_crypto::{Digest, WardenSigningKey, h};
+use wardens_crypto::{Digest, WardenSigningKey};
 
 use crate::ElectionId;
 use crate::complaint::{ComplaintVerifier, Ready, check_entry};
+use crate::counted::CountedTree;
 use crate::encoding::Writer;
 use crate::error::TallyError;
 use crate::package::Package;
 use crate::params::{ElectionParams, TrustedWardens};
-use crate::tags::{hash as ht, sig as st};
+use crate::tags::sig as st;
 use crate::tally::{
-    ExclusionSet, FinalManifest, LoggedPackage, counted_set, final_digests, verify_warden_sig,
+    CommitmentSums, ExclusionSet, FinalManifest, LoggedPackage, counted_set, final_digests,
+    verify_warden_sig,
 };
 
-/// `H("counted-set", election_id || count || pkgDigest_1 || ... )`, digests in log order.
+/// `H("counted-root", election_id || count || root)`, `root` the Merkle root over the counted
+/// package digests, sorted ([`CountedTree`]).
 pub fn counted_set_digest(election_id: &ElectionId, counted: &[LoggedPackage]) -> Digest {
-    let mut w = Writer::with_capacity(36 + 32 * counted.len());
-    w.raw(election_id).len_prefix(counted.len());
-    for p in counted {
-        w.raw(&p.digest);
-    }
-    h(ht::COUNTED_SET, &[&w.finish()])
+    CountedTree::new(counted.iter().map(|p| p.digest)).digest(election_id)
 }
 
-/// What a warden acks: the final log, the exclusion set and the counted set they give.
+/// What a warden acks: the final log, the exclusion set, the counted set they give and that
+/// set's commitment sums.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Freeze {
     pub election_id: ElectionId,
@@ -38,18 +37,31 @@ pub struct Freeze {
     pub manifest_head: Digest,
     pub exclusion_digest: Digest,
     pub counted_set_digest: Digest,
+    /// [`CommitmentSums::digest`] of the counted set.
+    pub sums_digest: Digest,
 }
 
-/// Body of tag `freeze-ack`:
-/// `election_id || i || batch_count || manifest_head || exclusion_digest || counted_set_digest`.
+impl Freeze {
+    /// `sums`, built by the checker over the counted set, are the ones this freeze binds.
+    pub fn check_sums(&self, sums: &CommitmentSums) -> Result<(), TallyError> {
+        if sums.digest(&self.election_id) != self.sums_digest {
+            return Err(TallyError::SumsMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Body of tag `freeze-ack-sums`: `election_id || i || batch_count || manifest_head ||
+/// exclusion_digest || counted_set_digest || sums_digest`.
 pub fn freeze_ack_body(f: &Freeze, index: u8) -> Vec<u8> {
-    let mut w = Writer::with_capacity(133);
+    let mut w = Writer::with_capacity(165);
     w.raw(&f.election_id)
         .u8(index)
         .u32(f.batch_count)
         .raw(&f.manifest_head)
         .raw(&f.exclusion_digest)
-        .raw(&f.counted_set_digest);
+        .raw(&f.counted_set_digest)
+        .raw(&f.sums_digest);
     w.finish()
 }
 
@@ -68,7 +80,7 @@ impl FreezeAck {
         sk: &WardenSigningKey,
         rng: &mut R,
     ) -> Result<FreezeAck, wardens_crypto::CryptoError> {
-        let sig = sk.sign(st::FREEZE_ACK, &freeze_ack_body(&freeze, index), rng)?;
+        let sig = sk.sign(st::FREEZE_ACK_SUMS, &freeze_ack_body(&freeze, index), rng)?;
         Ok(FreezeAck { freeze, index, sig })
     }
 
@@ -85,7 +97,7 @@ impl FreezeAck {
             params,
             trusted,
             self.index,
-            st::FREEZE_ACK,
+            st::FREEZE_ACK_SUMS,
             &body,
             &self.sig,
         )
@@ -142,6 +154,9 @@ pub struct FreezeRequest {
     /// their lists.
     pub readys: Vec<Ready>,
     pub counted_set_digest: Digest,
+    /// The commitment sums of the counted set: each warden builds its own and compares
+    /// ([`Freeze::check_sums`]).
+    pub sums_digest: Digest,
 }
 
 /// What a freeze request's lists are checked against: the checker's own log.
@@ -173,6 +188,7 @@ impl FreezeRequest {
             manifest_head: self.manifest.manifest_head,
             exclusion_digest: self.set.exclusion_digest,
             counted_set_digest: self.counted_set_digest,
+            sums_digest: self.sums_digest,
         }
     }
 
@@ -183,9 +199,9 @@ impl FreezeRequest {
             .flat_map(|r| r.digests().map(move |d| (r.index, *d)))
     }
 
-    /// Everything but the complaint proofs, against the checker's own log: a quorum of distinct
-    /// signed Ready messages listing final packages only, `X` their union, and the counted set
-    /// from the log and `X`. The caller then checks every complaint ([`check_entry`]).
+    /// Against the checker's own log: a quorum of distinct signed Ready messages listing final
+    /// packages only, `X` their union, and the counted set from the log and `X`. The caller then
+    /// checks every complaint ([`check_entry`]) and its own sums ([`Freeze::check_sums`]).
     pub fn check_lists(&self, cx: &FreezeContext<'_>) -> Result<Freeze, TallyError> {
         let (params, m, set) = (cx.params, &self.manifest, &self.set);
         if m.election_id != params.election_id

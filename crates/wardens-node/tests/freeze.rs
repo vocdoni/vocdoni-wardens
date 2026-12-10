@@ -14,7 +14,7 @@ use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::parse_package;
-use wardens_protocol::tally::{ExclusionSet, LoggedPackage, counted_set};
+use wardens_protocol::tally::{CommitmentSums, ExclusionSet, LoggedPackage, counted_set};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
 /// A verified election (node = index 1 of `nu`, theta 2) with one committed batch: voters
@@ -103,13 +103,21 @@ fn request(h: &Harness, readys: Vec<Ready>) -> FreezeRequest {
         h.head,
         readys.iter().flat_map(|r| r.digests().copied()),
     );
-    let log: Vec<LoggedPackage> = h.logged().into_iter().map(|(p, _)| p).collect();
+    let logged = h.logged();
+    let log: Vec<LoggedPackage> = logged.iter().map(|(p, _)| *p).collect();
     let counted = counted_set(&h.e.params, &log, &set.as_set()).unwrap();
+    let mut sums = CommitmentSums::new(&h.e.params);
+    for c in &counted {
+        let (_, bytes) = logged.iter().find(|(p, _)| p == c).unwrap();
+        sums.add(&parse_package(&h.e.params, bytes).unwrap())
+            .unwrap();
+    }
     FreezeRequest {
         manifest: h.manifest(),
         set,
         readys,
         counted_set_digest: counted_set_digest(&h.e.eid(), &counted),
+        sums_digest: sums.digest(&h.e.eid()),
     }
 }
 
@@ -231,6 +239,12 @@ async fn a_freeze_request_that_fails_its_check_binds_nothing() {
     wrong.counted_set_digest = [0; 32];
     let (code, detail) = refused(push(&h, freeze_msg(&wrong)).await);
     assert_eq!(code, ErrorCode::BadRequest, "{detail}");
+    // Commitment sums other than the counted set's: no ack vouches for them.
+    let mut wrong_sums = honest.clone();
+    wrong_sums.sums_digest[0] ^= 1;
+    let (code, detail) = refused(push(&h, freeze_msg(&wrong_sums)).await);
+    assert_eq!(code, ErrorCode::BadRequest, "{detail}");
+    assert!(detail.contains("commitment sums"), "{detail}");
     let few = request(&h, honest.readys[..2].to_vec());
     let (code, detail) = refused(push(&h, freeze_msg(&few)).await);
     assert_eq!(code, ErrorCode::BadRequest);

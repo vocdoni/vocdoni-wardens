@@ -12,13 +12,14 @@ use common::{
     warden_sk,
 };
 use wardens_crypto::lattice::Matrix;
-use wardens_crypto::{Fp, KemDecapsKey, KemSeed, UserSigningKey, h};
+use wardens_crypto::{Digest, Fp, KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey, h};
 use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, WardenElectionKey};
 use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest, prove_complaint};
 use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
+use wardens_protocol::counted::{CountedProof, CountedTree};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
@@ -32,14 +33,15 @@ use wardens_protocol::params::{
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
-    Abstain, Consistency, ElectionResult, ExclusionSet, FinalManifest, LoggedPackage,
-    PartialResult, counted_set, final_digests, tally_partials,
+    Abstain, CommitmentSums, Consistency, ElectionResult, ExclusionSet, FinalManifest,
+    LoggedPackage, PartialResult, counted_set, final_digests, tally_partials,
 };
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
 use wardens_sdk::{
-    ElectionData, HubClient, SdkError, TallyEvidence, VerifiedElectionData, VerifyError,
-    fetch_verified_key_set, verify_election_data, verify_verified_election,
+    ElectionData, HubClient, LightEvidence, NotCounted, ReceiptError, SdkError, TallyEvidence,
+    VerifiedElectionData, VerifyError, fetch_verified_key_set, verify_ballot_counted,
+    verify_ballot_counted_light_data, verify_election_data, verify_verified_election,
     verify_verified_election_data,
 };
 
@@ -80,6 +82,12 @@ struct Fixture {
     organizer: UserSigningKey,
     params: ElectionParams,
     trusted: TrustedWardens,
+    /// The commitment sums of the counted set, which the certificate's acks sign.
+    sums: CommitmentSums,
+    /// Every logged package in log order, and the counted ones' digests.
+    logged: Vec<LoggedPackage>,
+    counted: Vec<Digest>,
+    wardens: Vec<WardenSigningKey>,
     data: VerifiedElectionData,
     complaints: DecapsComplaintVerifier,
 }
@@ -292,21 +300,26 @@ fn build(variant: Variant) -> Fixture {
     assert_eq!(set.excluded.len(), if empty { 4 } else { 1 });
     let counted = counted_set(&uncapped, &logged, &set.as_set()).unwrap();
     let csd = counted_set_digest(&params.election_id, &counted);
+    let counted_pkgs: Vec<Package> = counted
+        .iter()
+        .map(|c| parsed[logged.iter().position(|l| l == c).unwrap()].clone())
+        .collect();
+    let mut sums = CommitmentSums::new(&params);
+    for p in &counted_pkgs {
+        sums.add(p).unwrap();
+    }
     let freeze = Freeze {
         election_id: params.election_id,
         batch_count: 2,
         manifest_head: head,
         exclusion_digest: set.exclusion_digest,
         counted_set_digest: csd,
+        sums_digest: sums.digest(&params.election_id),
     };
     let acks = (1..=NU)
         .map(|i| {
             FreezeAck::create(freeze.clone(), i, &wardens[usize::from(i - 1)], &mut r).unwrap()
         })
-        .collect();
-    let counted_pkgs: Vec<Package> = counted
-        .iter()
-        .map(|c| parsed[logged.iter().position(|l| l == c).unwrap()].clone())
         .collect();
     let mut partials = Vec::new();
     // An empty counted set needs no partial.
@@ -340,6 +353,7 @@ fn build(variant: Variant) -> Fixture {
         set: set.clone(),
         readys,
         counted_set_digest: csd,
+        sums_digest: freeze.sums_digest,
     };
     // As the hub serves them: signed by their voters, with each proof for the census weight.
     let weight = |v: &[u8; 32]| {
@@ -392,6 +406,10 @@ fn build(variant: Variant) -> Fixture {
         organizer,
         params,
         trusted,
+        sums,
+        logged,
+        counted: counted.iter().map(|c| c.digest).collect(),
+        wardens,
         data: VerifiedElectionData {
             data,
             evidence: TallyEvidence {
@@ -990,4 +1008,223 @@ async fn a_failed_complaint_fetch_is_not_a_verdict() {
         .await
         .unwrap();
     assert_eq!(fetched.evidence.complaints.len(), 1);
+}
+
+/// The light evidence of `receipt` as an honest hub serves it.
+fn light(f: &Fixture, receipt: &Digest) -> LightEvidence {
+    let d = &f.data;
+    LightEvidence {
+        key_set: d.data.key_set.clone(),
+        organizer_sig: d.data.organizer_sig.clone(),
+        certificate: d.evidence.certificate.clone().unwrap(),
+        sums: f.sums.encode(),
+        proof: CountedTree::new(f.counted.iter().copied()).prove(receipt),
+        result: d.data.result.clone(),
+    }
+}
+
+fn light_check(
+    f: &Fixture,
+    ev: &LightEvidence,
+    receipt: &Digest,
+) -> Result<Vec<u64>, ReceiptError> {
+    verify_ballot_counted_light_data(&f.trusted, &f.params, receipt, ev).map(|r| r.tally)
+}
+
+/// Every logged package, and one never logged: counted for the light check exactly when the
+/// full check counts it, with the same tally; otherwise `NotInCountedSet`.
+#[test]
+fn the_light_check_agrees_with_the_full_check() {
+    let f = fixture();
+    let mut receipts: Vec<Digest> = f.logged.iter().map(|l| l.digest).collect();
+    receipts.push([0xEE; 32]);
+    let mut counted = 0;
+    for receipt in &receipts {
+        let full =
+            verify_ballot_counted(&f.trusted, &f.params, receipt, &f.data, &f.complaints, None);
+        let light =
+            verify_ballot_counted_light_data(&f.trusted, &f.params, receipt, &light(f, receipt));
+        match (full, light) {
+            (Ok(full), Ok(light)) => {
+                assert_eq!(
+                    (full.tally, full.consistency),
+                    (light.tally, light.consistency)
+                );
+                assert_eq!(light.counted, f.counted.len() as u64);
+                counted += 1;
+            }
+            (
+                Err(ReceiptError::NotFound | ReceiptError::NotCounted(_)),
+                Err(ReceiptError::NotCounted(NotCounted::NotInCountedSet)),
+            ) => {}
+            (full, light) => panic!("full {full:?}, light {light:?}"),
+        }
+    }
+    // Voters 0 (its re-vote) and 1 and 3; voter 0's first package and voter 2's excluded one
+    // are not counted.
+    assert_eq!(counted, 3);
+    assert_eq!(f.counted.len(), 3);
+}
+
+/// Sums with warden `index`'s `t1[0]` moved by one: what a partial whose `S[0]` moved by one
+/// opens (`lie_in_s`).
+fn forged_sums(f: &Fixture, index: u8) -> CommitmentSums {
+    let mut bytes = f.sums.encode();
+    let lanes = usize::from(f.params.num_fields);
+    let slot = wardens_crypto::lattice::Commitment::byte_len(lanes);
+    let at = 8 + slot * usize::from(index - 1) + 8 * wardens_crypto::lattice::T0_LEN;
+    let v = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let moved = Fp::from_canonical(v).unwrap() + Fp::ONE;
+    bytes[at..at + 8].copy_from_slice(&moved.value().to_le_bytes());
+    CommitmentSums::decode(&f.params, &bytes).unwrap()
+}
+
+/// A dishonest warden publishes a wrong partial and the hub serves sums it opens: the light
+/// check refuses unless r wardens signed those sums, and with r signers the full check still
+/// refuses (the light check's trust in fewer than r dishonest wardens).
+#[test]
+fn forged_sums_need_r_signers() {
+    let f = fixture();
+    let receipt = f.counted[0];
+    let honest = light(f, &receipt);
+    light_check(f, &honest, &receipt).unwrap();
+    let mut lying = honest.clone();
+    let index = theta_with_a_lie(&mut lying.result, &f.params, lie_in_s);
+    // The lie against the certified sums: refused by its aggregate check.
+    assert!(matches!(
+        light_check(f, &lying, &receipt),
+        Err(ReceiptError::Verify(VerifyError::BadAggregate { index: i, .. })) if i == index
+    ));
+    let forged = forged_sums(f, index);
+    lying.sums = forged.encode();
+    // The forged sums against the honest certificate.
+    assert_eq!(
+        light_check(f, &lying, &receipt),
+        Err(ReceiptError::Verify(VerifyError::Tally(
+            TallyError::SumsMismatch
+        )))
+    );
+    let mut freeze = honest.certificate.freeze.clone();
+    freeze.sums_digest = forged.digest(&f.params.election_id);
+    let ack = |i: u8, freeze: &Freeze| {
+        FreezeAck::create(
+            freeze.clone(),
+            i,
+            &f.wardens[usize::from(i - 1)],
+            &mut rng(90 + i as u64),
+        )
+        .unwrap()
+    };
+    // r - 1 signers of the forged sums.
+    lying.certificate = FreezeCertificate {
+        freeze: freeze.clone(),
+        acks: vec![ack(1, &freeze), ack(2, &freeze)],
+    };
+    assert_eq!(
+        light_check(f, &lying, &receipt),
+        Err(ReceiptError::Verify(VerifyError::Tally(
+            TallyError::IncompleteCertificate { got: 2, need: 3 }
+        )))
+    );
+    // r - 1 signers of the forged sums with an honest ack of the real ones.
+    lying
+        .certificate
+        .acks
+        .push(honest.certificate.acks[2].clone());
+    assert_eq!(
+        light_check(f, &lying, &receipt),
+        Err(ReceiptError::Verify(VerifyError::Tally(
+            TallyError::FreezeMismatch
+        )))
+    );
+    // r signers: the light check takes the lie, the full check does not.
+    lying.certificate.acks[2] = ack(3, &freeze);
+    let lied = light_check(f, &lying, &receipt).unwrap();
+    assert_ne!(lied, vec![2]);
+    let mut full = f.data.clone();
+    full.data.result = lying.result.clone();
+    full.evidence.certificate = Some(lying.certificate.clone());
+    full.evidence.request.as_mut().unwrap().sums_digest = freeze.sums_digest;
+    assert_eq!(
+        check(&full),
+        Err(VerifyError::Tally(TallyError::SumsMismatch))
+    );
+}
+
+/// A ballot outside the counted set is not counted, and no proof makes it so.
+#[test]
+fn the_light_check_refuses_a_ballot_not_in_the_counted_set() {
+    let f = fixture();
+    let superseded = f.logged[0].digest;
+    assert!(!f.counted.contains(&superseded));
+    let ev = light(f, &superseded);
+    assert!(matches!(ev.proof, CountedProof::Absent { .. }));
+    assert_eq!(
+        light_check(f, &ev, &superseded),
+        Err(ReceiptError::NotCounted(NotCounted::NotInCountedSet))
+    );
+    // A membership path from a tree that also holds it does not open the certified digest.
+    let mut wider = f.counted.clone();
+    wider.push(superseded);
+    let mut forged = ev.clone();
+    forged.proof = CountedTree::new(wider).prove(&superseded);
+    assert!(matches!(forged.proof, CountedProof::Member(_)));
+    assert_eq!(
+        light_check(f, &forged, &superseded),
+        Err(ReceiptError::Verify(VerifyError::Tally(
+            TallyError::BadCountedProof
+        )))
+    );
+    // Nor does another member's path, nor a counted receipt's absence claim.
+    let mut other = ev.clone();
+    other.proof = CountedTree::new(f.counted.iter().copied()).prove(&f.counted[0]);
+    assert_eq!(
+        light_check(f, &other, &superseded),
+        Err(ReceiptError::Verify(VerifyError::Tally(
+            TallyError::BadCountedProof
+        )))
+    );
+    let counted = f.counted[1];
+    let mut hidden = light(f, &counted);
+    hidden.proof = ev.proof.clone();
+    assert_eq!(
+        light_check(f, &hidden, &counted),
+        Err(ReceiptError::Verify(VerifyError::Tally(
+            TallyError::BadCountedProof
+        )))
+    );
+}
+
+/// The light check pins the params, checks the organizer's signature and the key set, and needs
+/// a finished election.
+#[test]
+fn the_light_check_pins_the_election() {
+    let f = fixture();
+    let receipt = f.counted[0];
+    let ev = light(f, &receipt);
+    let mut other = f.params.clone();
+    other.max_value += 1;
+    assert_eq!(
+        verify_ballot_counted_light_data(&f.trusted, &other, &receipt, &ev),
+        Err(ReceiptError::Verify(VerifyError::ParamsMismatch))
+    );
+    let mut unsigned = ev.clone();
+    unsigned.organizer_sig[0] ^= 1;
+    assert!(matches!(
+        light_check(f, &unsigned, &receipt),
+        Err(ReceiptError::Verify(VerifyError::OrganizerSignature(_)))
+    ));
+    let mut open = ev.clone();
+    open.result.state = ElectionState::Tallying;
+    open.result.result = None;
+    assert_eq!(
+        light_check(f, &open, &receipt),
+        Err(ReceiptError::NoTally(ElectionState::Tallying))
+    );
+    let mut wrong = ev.clone();
+    wrong.result.result.as_mut().unwrap().tally = vec![3];
+    assert_eq!(
+        light_check(f, &wrong, &receipt),
+        Err(ReceiptError::Verify(VerifyError::ResultMismatch))
+    );
 }
