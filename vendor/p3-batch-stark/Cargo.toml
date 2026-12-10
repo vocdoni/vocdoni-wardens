@@ -1,0 +1,112 @@
+# p3-batch-stark 0.8.0 from crates.io with the quotient-degree cache patch of
+# crates/wardens-circuit/UPSTREAM-p3-batch-stark.md (UPSTREAM.md). Upstream manifest minus its
+# tests, benches and dev-dependencies, which are not vendored.
+[package]
+edition = "2024"
+name = "p3-batch-stark"
+version = "0.8.0"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Batched STARK wrapper atop p3-uni-stark that reuses FRI openings across instances."
+homepage = "https://github.com/Plonky3/Plonky3"
+readme = "README.md"
+keywords = [
+    "cryptography",
+    "SNARK",
+    "PLONK",
+    "FRI",
+    "plonky3",
+]
+categories = ["cryptography::cryptocurrencies"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Plonky3/Plonky3"
+resolver = "2"
+publish = false
+
+[features]
+parallel = ["p3-maybe-rayon/parallel"]
+
+[lib]
+name = "p3_batch_stark"
+path = "src/lib.rs"
+
+[dependencies.hashbrown]
+version = "0.17.1"
+
+[dependencies.p3-air]
+version = "0.8.0"
+
+[dependencies.p3-challenger]
+version = "0.8.0"
+
+[dependencies.p3-commit]
+version = "0.8.0"
+
+[dependencies.p3-field]
+version = "0.8.0"
+
+[dependencies.p3-lookup]
+version = "0.8.0"
+
+[dependencies.p3-matrix]
+version = "0.8.0"
+
+[dependencies.p3-maybe-rayon]
+version = "0.8.0"
+
+[dependencies.p3-uni-stark]
+version = "0.8.0"
+
+[dependencies.p3-util]
+version = "0.8.0"
+
+[dependencies.serde]
+version = "1.0"
+features = [
+    "derive",
+    "alloc",
+]
+default-features = false
+
+[dependencies.thiserror]
+version = "2.0"
+default-features = false
+
+[dependencies.tracing]
+version = "0.1.44"
+features = ["attributes"]
+default-features = false
+
+[lints.clippy]
+cognitive_complexity = "allow"
+match_bool = "warn"
+needless_pass_by_value = "warn"
+redundant_pub_crate = "allow"
+semicolon_if_nothing_returned = "warn"
+too_long_first_doc_paragraph = "allow"
+transmute_undefined_repr = "allow"
+tuple_array_conversions = "allow"
+unused_peekable = "allow"
+
+[lints.clippy.all]
+level = "warn"
+priority = -1
+
+[lints.clippy.nursery]
+level = "warn"
+priority = -1
+
+[lints.rust]
+rust_2024_incompatible_pat = "warn"
+unused_must_use = "deny"
+
+[lints.rust.rust_2018_idioms]
+level = "deny"
+priority = -1
+
+[lints.rustdoc]
+all = "warn"

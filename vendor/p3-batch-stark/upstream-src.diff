@@ -1,0 +1,155 @@
+diff -ru upstream/src/common.rs vendored/src/common.rs
+--- upstream/src/common.rs
++++ vendored/src/common.rs
+@@ -70,10 +70,13 @@
+     ///
+     /// When `None`, no instance uses preprocessed columns.
+     pub preprocessed: Option<GlobalPreprocessed<SC>>,
+-    /// The lookups used by each STARK instance.
++        /// The lookups used by each STARK instance.
+     /// There is one `Lookups<Val<SC>>` per STARK instance.
+     /// They are stored in the same order as the STARK instance inputs provided to `new`.
+     pub lookups: Vec<Lookups<Val<SC>>>,
++    /// `(base degree bits, log quotient chunks)` per instance, inferred once at setup. Prover
++    /// and verifier use it for an instance at that degree instead of inferring it per proof.
++    pub log_quotient_chunks: Vec<Option<(usize, usize)>>,
+ }
+ 
+ /// Prover-exclusive data not shared with the verifier.
+@@ -104,9 +107,18 @@
+         preprocessed: Option<GlobalPreprocessed<SC>>,
+         lookups: Vec<Lookups<Val<SC>>>,
+     ) -> Self {
+-        Self {
++                Self {
+             preprocessed,
+             lookups,
++            log_quotient_chunks: Vec::new(),
++        }
++    }
++
++    /// The setup's log quotient chunk count of instance `i`, if it was set up at `base_db`.
++    pub fn cached_log_quotient_chunks(&self, i: usize, base_db: usize) -> Option<usize> {
++        match self.log_quotient_chunks.get(i) {
++            Some(&Some((db, chunks))) if db == base_db => Some(chunks),
++            _ => None,
+         }
+     }
+ 
+@@ -115,9 +127,10 @@
+     /// Use this when none of your [`Air`] implementations have preprocessed columns or lookups.
+     pub fn empty(num_instances: usize) -> Self {
+         let lookups = vec![Lookups::default(); num_instances];
+-        Self {
++                Self {
+             preprocessed: None,
+             lookups,
++            log_quotient_chunks: Vec::new(),
+         }
+     }
+ }
+@@ -402,10 +415,38 @@
+             })
+             .collect();
+ 
++                // The verifier's inference, with its layout, run once here instead of on every proof.
++        let log_quotient_chunks = (airs.iter().zip(trace_ext_degree_bits).zip(&lookups))
++            .enumerate()
++            .map(|(i, ((air, &ext_db), lookups))| {
++                let base_db = ext_db - is_zk;
++                let layout = AirLayout {
++                    preprocessed_width: preprocessed
++                        .as_ref()
++                        .and_then(|g| g.instances[i].as_ref().map(|m| m.width))
++                        .unwrap_or(0),
++                    main_width: air.width(),
++                    num_public_values: air.num_public_values(),
++                    num_periodic_columns: air.num_periodic_columns(),
++                    ..Default::default()
++                };
++                let chunks = get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
++                    air,
++                    layout,
++                    pcs.natural_domain_for_degree(1usize << base_db),
++                    lookups,
++                    is_zk,
++                    &lookup_gadget,
++                );
++                Some((base_db, chunks))
++            })
++            .collect();
++
+         Ok(Self {
+             common: CommonData {
+                 preprocessed,
+                 lookups,
++                log_quotient_chunks,
+             },
+             prover_only: ProverOnlyData {
+                 preprocessed_prover_data,
+diff -ru upstream/src/prover.rs vendored/src/prover.rs
+--- upstream/src/prover.rs
++++ vendored/src/prover.rs
+@@ -207,16 +207,19 @@
+             };
+ 
+             // Infer the log of the quotient polynomial degree from symbolic analysis.
+-            let lq_chunks =
+-                info_span!("infer log of constraint degree", air_idx = i).in_scope(|| {
+-                    get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
+-                        air,
+-                        layout,
+-                        pcs.natural_domain_for_degree(degrees[i]),
+-                        all_lookups[i],
+-                        config.is_zk(),
+-                        &lookup_gadget,
+-                    )
++                        let lq_chunks = common
++                .cached_log_quotient_chunks(i, log_degrees[i])
++                .unwrap_or_else(|| {
++                    info_span!("infer log of constraint degree", air_idx = i).in_scope(|| {
++                        get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
++                            air,
++                            layout,
++                            pcs.natural_domain_for_degree(degrees[i]),
++                            all_lookups[i],
++                            config.is_zk(),
++                            &lookup_gadget,
++                        )
++                    })
+                 });
+             // Actual number of quotient chunks (doubled when ZK is enabled).
+             let n_chunks = 1 << (lq_chunks + config.is_zk());
+diff -ru upstream/src/verifier/mod.rs vendored/src/verifier/mod.rs
+--- upstream/src/verifier/mod.rs
++++ vendored/src/verifier/mod.rs
+@@ -448,16 +448,19 @@
+             num_periodic_columns: air.num_periodic_columns(),
+             ..Default::default()
+         };
+-        let log_num_chunks =
+-            info_span!("infer log of constraint degree", air_idx = i).in_scope(|| {
+-                get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
+-                    air,
+-                    layout,
+-                    pcs.natural_domain_for_degree(1usize << base_db),
+-                    &all_lookups[i],
+-                    config.is_zk(),
+-                    &lookup_gadget,
+-                )
++                let log_num_chunks = common
++            .cached_log_quotient_chunks(i, base_db)
++            .unwrap_or_else(|| {
++                info_span!("infer log of constraint degree", air_idx = i).in_scope(|| {
++                    get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
++                        air,
++                        layout,
++                        pcs.natural_domain_for_degree(1usize << base_db),
++                        &all_lookups[i],
++                        config.is_zk(),
++                        &lookup_gadget,
++                    )
++                })
+             });
+         log_num_quotient_chunks.push(log_num_chunks);
+ 
