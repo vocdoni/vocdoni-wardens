@@ -9,9 +9,7 @@ use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::complaint::{Ready, complaint_digest};
 use wardens_protocol::counted::{CountedProof, CountedTree, level_widths, prove_with};
-use wardens_protocol::freeze::{
-    Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
-};
+use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, FreezeRequest};
 use wardens_protocol::package::{BallotEnvelope, header_cast_at, parse_package};
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
