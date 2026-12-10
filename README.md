@@ -238,6 +238,12 @@ async fn election(trusted_file: &str) -> Result<(), Box<dyn std::error::Error>> 
 }
 ```
 
+A voter that submits its own ballot can call `voter.cast(&client, &keys, &[1, 0])` (or
+`cast_ballot` with its own builder, as a verified voter does): the hub refuses a ballot cast before
+the voter's latest logged or held one (`CastAtBehind { min }`, a device clock behind the earlier
+ballot), and these sign it once more at `max(clock, min)` and submit it. A sequencer cannot re-sign;
+it returns the refusal, and `SdkError::cast_at_behind` reads the bound.
+
 Verified elections use `verify_verified_election` and, for a voter's receipt,
 `verify_ballot_counted_online` (or `verify_ballot_counted` on fetched data);
 `crates/wardens-e2e-verified/tests/verified.rs` shows the whole flow. The online verifiers run their
