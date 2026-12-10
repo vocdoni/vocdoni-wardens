@@ -1746,10 +1746,9 @@ async fn an_offer_after_the_voting_window_is_refused() {
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
 }
 
-/// SPEC.md "Custody": after `end + CLOSE_SKEW` a warden still acks a re-admission offer of
-/// packages it validated in an offer before it (another warden's lying NACK kept them out of the
-/// log), also after a restart, and refuses any package it did not validate before it. Committed
-/// packages leave the validated set; destruction empties it.
+/// SPEC.md "Custody": after `end + CLOSE_SKEW` a warden acks a re-admission of packages it
+/// validated before it, also after a restart, and refuses any other; committed packages leave
+/// the validated set and destruction empties it.
 #[tokio::test]
 async fn a_late_readmission_of_packages_validated_before_the_deadline_is_acked() {
     let mut h = Harness::new("late_readmission", election(&[0, 1, 2], 2, 2, 1, 4, 93));

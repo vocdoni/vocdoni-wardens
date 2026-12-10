@@ -951,10 +951,9 @@ pub fn park(
     Ok(cancelled)
 }
 
-/// Inserts `q` as held, in the caller's transaction, keeping at most one held package per voter
-/// (SPEC.md "Ballot order"): it drops the voter's held packages cast no later, and a package
-/// cast before the voter's held one (NACKed after a later package of its batch) is dropped at
-/// once. Returns the digests dropped, `q`'s own included.
+/// Inserts `q` as held in the caller's transaction, at most one held package per voter (SPEC.md
+/// "Ballot order"): it drops the voter's held packages cast no later, and is dropped at once if
+/// cast before the held one. Returns the digests dropped, `q`'s own included.
 fn insert_held(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
@@ -1825,11 +1824,9 @@ pub struct ReplayKey {
     pub cast_at: u64,
 }
 
-/// Positions of a submitted batch that repeat a logged or ever-quarantined package
-/// (`DuplicatePackage`) or its `(voter_id, nonce)` (`ReusedNonce`), or that are cast before
-/// their voter's latest logged package (`CastAtBehind`): refused before any signature or proof
-/// check. Held packages are left to the worker's check, which stays authoritative and runs after
-/// the voter's signature, so this unauthenticated answer reveals only the public log.
+/// Positions of a submitted batch that repeat a logged or ever-quarantined package or its
+/// `(voter_id, nonce)`, or are cast before their voter's latest logged one, refused before any
+/// signature check from the public log only; the worker's check stays authoritative.
 pub fn replay_refusals(
     conn: &Connection,
     eid: &ElectionId,

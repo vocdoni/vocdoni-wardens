@@ -137,11 +137,9 @@ const SMALL_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// Most concurrent reads of the routes that build large responses (census, log, batches).
 pub(crate) const HEAVY_READS: usize = 2;
 
-/// Reads a POST body of at most `limit` bytes; over it -> `BodyTooLarge` before decoding
-/// (AC-E20). A declared `Content-Length` over it is refused without reading. The body's bytes
-/// are first reserved in the hub-wide `body_budget` (the declared length, else `limit`), held by
-/// the returned permit; no room within `batch_queue_wait` -> `Busy`. A body not complete within
-/// `body_read_timeout` of its reservation is refused, which frees it (SPEC.md "Limits").
+/// Reads a POST body of at most `limit` bytes (`BodyTooLarge` over it, AC-E20), its declared or
+/// maximal length first reserved in `body_budget` (`Busy` without room within `batch_queue_wait`).
+/// A body not complete within `body_read_timeout` is refused, which frees it (SPEC.md "Limits").
 async fn read_body(
     app: &AppState,
     headers: &HeaderMap,

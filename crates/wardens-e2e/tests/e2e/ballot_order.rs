@@ -14,10 +14,9 @@ use wardens_sdk::{
 use crate::harness::*;
 use crate::verified::{timeouts, verified_cluster, verified_election};
 
-/// Voter 0 signs `held` (votes 1) first, then `later` (votes 0, cast a second later); `later`
-/// is logged first, and `held`, submitted after it, is refused as cast behind it. Voter 1 casts
-/// twice in the same second: the later logged one counts. Voters 2 and 3 vote 1 once.
-/// Expected tally: 0 + 1 + 1 + 1.
+/// Voter 0 signs `held` (votes 1), then `later` (votes 0, a second later); `later` is logged
+/// first and `held` is then refused as cast behind it. Voter 1 casts twice in one second: the
+/// later logged one counts. Voters 2 and 3 vote 1. Expected tally: 0 + 1 + 1 + 1.
 async fn held_ballot_scenario(c: &Cluster, e: &Election, proofs: bool) -> [BallotEnvelope; 2] {
     let s = e.params.start;
     let held = build_ballot_cast_at(&e.keys, 0, vec![1], s).await;
@@ -51,10 +50,9 @@ async fn held_ballot_scenario(c: &Cluster, e: &Election, proofs: bool) -> [Ballo
     [held, later]
 }
 
-/// SPEC.md "Ballot order": a revote dated before the voter's logged ballot (a device clock
-/// behind) is refused with the logged `cast_at`; the SDK signs it again at that bound, and the
-/// revote counts. A coerced ballot dated `CLOCK_SKEW` ahead does not outrank an immediate honest
-/// revote either: the retry ties it and, logged later, counts.
+/// SPEC.md "Ballot order": a revote dated before the voter's logged ballot is refused with that
+/// `cast_at`; the SDK signs it again at that bound and it counts, also against a coerced ballot
+/// dated `CLOCK_SKEW` ahead (the retry ties it and, logged later, wins).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_sdk_revote_behind_the_logged_ballot_is_signed_again_and_counted() {
     let cfg = ClusterConfig::new(3, timeouts(Duration::from_secs(20)));
