@@ -677,7 +677,7 @@ mod tests {
             for e in 1..=3 {
                 let mut m = mode(8, e, (0, 100), (0, 1000));
                 (m.unique_values, m.weighted, m.cost_from_weight) = (unique, weighted, cfw);
-                let t = Table::Ballot(air(m, 7));
+                let t = Table::Ballot(air(m, 1000));
                 let sym = InteractionSymbolicBuilder::<Val, Challenge>::from_air(
                     &t,
                     AirLayout::from_air::<Val>(&t),

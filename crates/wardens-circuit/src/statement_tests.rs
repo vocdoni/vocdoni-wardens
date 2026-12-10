@@ -807,7 +807,7 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
 fn security_report_meets_thresholds() {
     for (nu, theta) in [(5u8, 3u8), (16, 9)] {
         let c = case(nu, theta);
-        let chunks = report(&c.f.policy, &format!("P32 nu={nu} theta={theta} L=2"));
+        let chunks = report(&c.f.policy, &format!("P16x4 nu={nu} theta={theta} L=2"));
         let proof = c
             .circuit
             .prove(&ProverConfig::from_os().unwrap(), &c.pkg, &c.w, WEIGHT);
@@ -831,7 +831,7 @@ fn security_report_meets_thresholds() {
         };
         let f = fixture(16, 16, m, max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
-        report(&f.policy, &format!("P32 nu=16 theta=16 n={n} L={lanes}"));
+        report(&f.policy, &format!("P16x4 nu=16 theta=16 n={n} L={lanes}"));
     }
 }
 
@@ -1787,59 +1787,44 @@ fn inflated_proof_is_refused_before_its_instances_are_built() {
     );
 }
 
-/// The largest supported statements (ν = θ = 16 with 24 lanes, 32 unique fields, 64 approval
-/// fields in 22 lanes) prove well under the cap.
+/// The widest supported statements, at ν = θ = 16 with values of 20 bits and two decompositions
+/// and a 62-bit cost range: 64 fields in 22 lanes (the widest T_ballot), 48 fields in 24 lanes
+/// (the widest T_prod) and 32 unique fields. Each proves at most half the cap.
 #[test]
 fn largest_honest_proofs_fit_the_cap() {
-    let shapes: [(BallotMode, u64, u32, u8); 3] = [
-        (
-            BallotMode {
-                num_fields: 24,
-                min_value: 0,
-                max_value: 255,
-                unique_values: true,
-                cost_exponent: 3,
-                max_value_sum: 24 * 255u64.pow(3),
-                min_value_sum: 0,
-                cost_from_weight: false,
-                weighted: true,
-            },
-            1 << 30,
-            4,
-            24,
-        ),
-        (
-            BallotMode {
-                num_fields: 32,
-                max_value: 255,
-                unique_values: true,
-                cost_exponent: 1,
-                max_value_sum: 32 * 255,
-                ..mode()
-            },
-            1 << 20,
-            4,
-            16,
-        ),
-        (approval_64(), 1, 1_000_000, 22),
+    let wide = |num_fields: u8, unique_values: bool| BallotMode {
+        num_fields,
+        min_value: 0,
+        max_value: (1 << 20) - 2,
+        unique_values,
+        cost_exponent: 1,
+        max_value_sum: (1 << 62) - 1,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: false,
+    };
+    // (mode, voters = census, lanes)
+    let shapes: [(BallotMode, u32, u8); 3] = [
+        (wide(64, false), 1, 22),
+        (wide(48, false), 4, 24),
+        (wide(32, true), 4, 16),
     ];
-    for (seed, (m, max_weight, census, lanes)) in (70..).zip(shapes) {
+    let mut largest = 0;
+    for (seed, (m, census, lanes)) in (70..).zip(shapes) {
         let n = u64::from(m.num_fields);
-        let votes: Vec<u64> = match m.max_value {
-            1 => (0..n).map(|j| j % 2).collect(),
-            _ => (0..n).map(|j| 255 - 7 * j).collect(),
-        };
-        let f = fixture_with_census(16, 16, m, max_weight, 4, census, seed);
+        let votes: Vec<u64> = (0..n).map(|j| m.max_value - 7 * j).collect();
+        let f = fixture_with_census(16, 16, m, 1, census as usize, census, seed);
         assert_eq!(f.policy.packing().lanes, lanes);
-        let (_, pkg, w) = f.ballot(1, &votes, 1, &mut StdRng::seed_from_u64(9));
+        let (_, pkg, w) = f.ballot(0, &votes, 1, &mut StdRng::seed_from_u64(9));
         let circuit = circuit_of(&f);
         let bytes = circuit
             .prove(&ProverConfig::from_os().unwrap(), &pkg, &w, 1)
             .unwrap();
         circuit.verify(&pkg, 1, &bytes).unwrap();
         eprintln!("n={n} L={lanes}: proof {} bytes", bytes.len());
-        assert!(bytes.len() * 3 < MAX_PROOF_BYTES, "{} bytes", bytes.len());
+        largest = largest.max(bytes.len());
     }
+    assert!(largest * 2 <= MAX_PROOF_BYTES, "{largest} bytes");
 }
 
 /// Shape mutations of a decoded ballot proof (a vector one longer or shorter, an option dropped,

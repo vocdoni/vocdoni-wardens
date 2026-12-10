@@ -10,6 +10,7 @@ use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::public::{LayoutError, public_values};
 use wardens_crypto::lattice::Matrix;
 use wardens_protocol::package::{Package, PackageWitness, pkg_digest};
+use wardens_protocol::tags::hash::BALLOT_HEDGE;
 use zeroize::Zeroizing;
 
 use crate::blind::{self, RingValues};
@@ -328,7 +329,7 @@ fn hedge_mix(pkg: &Package, w: &PackageWitness) -> Zeroizing<[u8; 32]> {
         buf.extend_from_slice(&x.value().to_le_bytes());
     }
     let digest = pkg_digest(&pkg.to_bytes());
-    Zeroizing::new(wardens_crypto::h_secret("ballot-hedge", &[&buf, &digest]))
+    Zeroizing::new(wardens_crypto::h_secret(BALLOT_HEDGE, &[&buf, &digest]))
 }
 
 /// LogUp packing budget per table: `PACK` on T_ntt, so its 256 range lookups per row share fewer

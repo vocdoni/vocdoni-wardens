@@ -6,13 +6,13 @@ use p3_batch_stark::{BatchCommitments, BatchProof};
 
 use crate::config::Config;
 
-/// The lattice ballot statement under the P32 profile. The bytes `0x01` to `0x06`,
+/// The lattice ballot statement under the P16x4 profile. The bytes `0x01` to `0x06`,
 /// `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused; a proof with any other version
 /// gets `WireError::Version`.
 pub const PROOF_VERSION: u8 = 0xB5;
-/// Several times the largest honest proof (`largest_honest_proofs_fit_the_cap`), so decoding a
-/// crafted one allocates at most a few tens of MB.
-pub const MAX_PROOF_BYTES: usize = 2 << 20;
+/// At least twice the largest honest proof (`largest_honest_proofs_fit_the_cap`); the protocol's
+/// admission cap is the same constant.
+pub const MAX_PROOF_BYTES: usize = wardens_protocol::wire::MAX_PROOF_BYTES;
 // The ballot rules digest names this version.
 const _: () = assert!(PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[0]);
 
