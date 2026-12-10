@@ -1758,8 +1758,9 @@ Their parameters:
   sliding window of 1 h, and 3 tries per code. Codes are drawn without modulo bias.
 - `Passwords`: Argon2id hashes (crate defaults m = 19 MiB, t = 2, p = 1), passwords of at most
   1,024 bytes. A failed attempt makes the identity wait 1 s, doubling per failure up to 15 min; a
-  success resets it, and an identity quiet for 15 min after its wait is forgiven. `check_from`
-  takes an optional caller source (an IP class), which confines the wait to that source. Names
+  success resets it, and an identity quiet for 15 min after its wait is forgiven. The proof
+  (`PasswordProof`) carries a mandatory, non-empty caller source (an IP class), and the wait is
+  kept per `(identity, source)`; a proof with an empty source is refused. Names
   that are not users share 4,096 buckets, and the map of known users holds 10,000 entries and
   drops the oldest when full.
 
@@ -1799,12 +1800,32 @@ impl Condition for Token {
 - `EmailOtp` answers alike for listed and unlisted addresses: an unlisted one gets a phantom entry
   (at most 10,000) with the same cooldown and caps, and no mail. What still tells them apart is
   the delivery itself, its latency and its errors. A send inside the cooldown keeps the pending
-  code instead of replacing it, and a store failure after a match restores the code. With `M` listed addresses an attacker who sends to all of them gets about
-  `M × sends × tries / 10^digits` codes right; for large lists keep 8 digits or more.
-- A password guesser can delay a user by at most 15 min per attempt and never locks it out; with
-  `check_from` the delay stays on the guesser's own source. The map of known users drops its oldest
-  entry when full, so without a per-IP limit in front an attacker can reset a backoff with 10,000
-  requests.
+  code instead of replacing it, and a store failure after a match restores the code. With `M`
+  listed addresses an attacker who sends to all of them gets about `M × sends × tries / 10^digits`
+  codes right; for large lists keep 8 digits or more.
+- When the 10,000 phantoms are full, a new unlisted address replaces the oldest phantom whose send
+  window has lapsed and that holds no live code; with none, the send is answered
+  `TooManyAttempts`, as a listed address at its cap is. Filling the table takes 10,000 live
+  phantoms inside one send window, so an attacker that does can then tell a fresh unlisted address
+  (`TooManyAttempts`) from a fresh listed one (a sent code): put a per-source limit in front of
+  `send_code`.
+- `EmailOtp` delays a known listed address but cannot be made to lock it out for good: about 20
+  requests an hour keep a voter out (5 sends use the send budget, and 3 wrong `check` calls after
+  each kill the code that reached the inbox), and 5 mails an hour reach the inbox. Limit requests
+  per source in front of `send_code` and `check`, and use 8 or more digits.
+- A password guesser delays a user, never locks it out, only within the guesser's own source: the
+  backoff is per `(identity, source)` and the source is mandatory, so an attacker from another
+  source cannot delay the user. An attacker that shares the user's source (the same IP class)
+  can still hold the user out, by failing each time the wait lapses; the user then gets in only by
+  winning the race at each expiry, and an identity quiet for 15 min after its wait is forgiven.
+  Choose the source class with that in mind. The cost is the other side of the same key: `N`
+  sources give an attacker `N` times the guess rate on one identity, bounded only by the Argon2
+  cost, so keep a per-IP limit and a coarse per-identity ceiling in front.
+- Names that are not users share 4,096 backoff buckets. An attacker who pushes them all to a long
+  wait (about 45,000 attempts over 17 min) makes an unknown name answer `RateLimited` at once
+  while a known, untouched name answers `BadProof`: the user enumeration the dummy hash prevents
+  is possible then. The map of known users drops its oldest entry when full, so without a per-IP
+  limit in front an attacker can reset a backoff with 10,000 requests.
 - A verified election's ballot policy caps the weight (`max_weight`): a weight above it leaves that
   voter unable to vote (a census with one is refused at creation). `max_value` is the per-ballot
   maximum at that weight, and `max_value × N < p` for the voter cap `N`.
