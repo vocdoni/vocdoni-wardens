@@ -17,6 +17,7 @@ use wardens_protocol::complaint::{
 };
 use wardens_protocol::package::{BallotEnvelope, Package, pkg_digest};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, CloseResponse, ErrorCode, HubToWarden, ManifestResponse,
@@ -81,6 +82,11 @@ struct Setup {
 impl Setup {
     /// `n` registered wardens; the committee is wardens 0..4 (nu = 4, q = 3).
     async fn new(name: &str, n: usize) -> Setup {
+        Self::with(name, n, |_| {}).await
+    }
+
+    /// [`Setup::new`] with `tweak` applied to the hub config last.
+    async fn with(name: &str, n: usize, tweak: impl FnOnce(&mut wardens_hub::HubConfig)) -> Setup {
         let calls = Arc::new(AtomicUsize::new(0));
         let v = calls.clone();
         let c = Cluster::start(name, n, move |cfg| {
@@ -89,6 +95,7 @@ impl Setup {
             cfg.timeouts.ack_timeout = sc(Duration::from_secs(30));
             cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
             cfg.timeouts.ceremony_timeout = sc(cfg.timeouts.ceremony_timeout);
+            tweak(cfg);
         })
         .await;
         for w in &c.wardens {
@@ -361,4 +368,84 @@ async fn a_ready_and_a_complaint_from_outside_the_committee_are_unauthorized() {
     let (st, _) = s.c.http.get(&routes::ready(&eid, 1)).await;
     assert_eq!(st, 404, "no Ready stored for index 1");
     s.c.kill().await;
+}
+
+/// SPEC.md "Freeze certificate": with a complete quorum and one member whose Ready lacks a
+/// complaint, Readys in that member's session that are refused (unsigned) or repeat its stored
+/// one do not reset its silence, so the hub freezes after `report_timeout`, not `ready_deadline`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsigned_or_repeated_readys_do_not_delay_the_freeze() {
+    for repeat in [false, true] {
+        let name = format!("ready-silence-{repeat}");
+        let mut s = Setup::with(&name, 4, |cfg| {
+            cfg.timeouts.report_timeout = Duration::from_secs(1);
+            cfg.timeouts.ready_deadline = Duration::from_secs(40);
+        })
+        .await;
+        let b = s.ballot(0);
+        s.submit(std::slice::from_ref(&b)).await.expect("logged");
+        let eid = s.org.eid();
+        let _: CloseResponse = s.c.http.post_ok(&routes::close(&eid), &s.org.close()).await;
+        let closed = std::time::Instant::now();
+        let m =
+            s.c.http
+                .get_ok::<ManifestResponse>(&routes::manifest(&eid))
+                .await
+                .manifest;
+        let ready = |w: usize, entries: Vec<ReadyEntry>| {
+            let index = u8::try_from(w + 1).unwrap();
+            Ready::create(&m, index, entries, s.c.wardens[w].sk(), &mut os_rng()).unwrap()
+        };
+        // Warden 4 lists a complaint it never uploads: its Ready stays incomplete.
+        let entry = ReadyEntry {
+            digest: pkg_digest(&b.package),
+            proof_digest: [7; 32],
+        };
+        let incomplete = ready(3, vec![entry]);
+        let w4 = &s.c.wardens[3];
+        if repeat {
+            let r = w4
+                .send_initiated(WardenToHub::Ready(incomplete.clone()))
+                .await;
+            assert_eq!(r, Some(HubToWarden::Ok));
+        }
+        for w in 0..3 {
+            let r = s.c.wardens[w].send_initiated(WardenToHub::Ready(ready(w, vec![])));
+            assert_eq!(r.await, Some(HubToWarden::Ok));
+        }
+        let pump = async {
+            loop {
+                if repeat {
+                    let r = w4.send_initiated(WardenToHub::Ready(incomplete.clone()));
+                    assert_eq!(r.await, Some(HubToWarden::Ok), "a repeat is answered");
+                } else {
+                    let mut forged = incomplete.clone();
+                    forged.sig.clear();
+                    let r = w4.send_initiated(WardenToHub::Ready(forged)).await;
+                    assert_eq!(code(r), ErrorCode::BadRequest);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let frozen = async {
+            loop {
+                if s.c.http.info(&eid).await.state == ElectionState::Tallying {
+                    return closed.elapsed();
+                }
+                assert!(closed.elapsed() < Duration::from_secs(30), "never frozen");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let at = tokio::select! {
+            _ = pump => unreachable!(),
+            at = frozen => at,
+        };
+        assert!(
+            at < Duration::from_secs(10),
+            "repeat {repeat}: frozen after {at:?}, kept waiting by Readys that changed nothing"
+        );
+        let st: ReadyStatus = s.c.http.get_ok(&routes::ready_status(&eid, 4)).await;
+        assert_eq!(st.stored, repeat);
+        s.c.kill().await;
+    }
 }

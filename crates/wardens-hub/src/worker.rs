@@ -1734,14 +1734,15 @@ impl Worker {
         Ok(HubToWarden::Ok)
     }
 
-    /// Checks shared by Ready, complaint and progress: state, signer position, verified mode,
-    /// not refused earlier. Records the sender as heard from.
+    /// [`Self::precheck`] of a Ready. It marks nobody heard from: only a Ready stored as new does,
+    /// so an unsigned or repeated one keeps no member waited for (SPEC.md "Freeze certificate").
     fn ready_precheck(&mut self, from: &WardenId, index: u8) -> Option<HubToWarden> {
-        self.precheck(from, index, false, Some(true))
+        self.precheck(from, index, false, None)
     }
 
-    /// `voting`: also accepted while voting (complaints); `heard`: a sign of life (`Some(true)`
-    /// also for the silence rule), `None` when the caller marks it only after its own checks.
+    /// Checks shared by Ready, complaint and progress: state, signer position, verified mode, not
+    /// refused earlier. `voting`: also while voting (complaints); `heard`: a sign of life
+    /// (`Some(true)` also for the silence rule), `None` when the caller marks it after its checks.
     fn precheck(
         &mut self,
         from: &WardenId,
@@ -1863,11 +1864,20 @@ impl Worker {
         match self
             .app
             .db
-            .write(move |c| store::insert_ready(c, &ready, now))
+            .write(move |c| {
+                store::insert_ready(c, &ready, now).map(|(kept, done)| (kept == ready, done))
+            })
             .await
         {
-            Ok((_, true)) => self.maybe_freeze_verified().await?,
-            Ok((_, false)) => {}
+            Ok((ours, complete)) => {
+                if ours {
+                    self.last_seen.insert(index, now);
+                    self.last_heard.insert(index, now);
+                }
+                if complete {
+                    self.maybe_freeze_verified().await?;
+                }
+            }
             Err(e) => {
                 self.db_failed("store Ready", &e)?;
                 return Ok(werr(ErrorCode::Internal, e.to_string()));

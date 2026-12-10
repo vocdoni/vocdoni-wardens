@@ -992,7 +992,9 @@ waited for. A progress signs `election_id || i || manifest_head || remaining || 
 ms): the hub takes one only if it is newer than the last one taken from that warden and no older
 than `progress_stall` plus `CLOCK_SKEW`, nor more than `CLOCK_SKEW` ahead, and only then counts it
 as a sign of life. So a captured progress replayed in the same session is refused, and one replayed
-after a hub restart (which forgets the last one) counts at most once, within that window. At `ready_deadline` (30 min after the close) it freezes with at least r whatever the
+after a hub restart (which forgets the last one) counts at most once, within that window. A Ready
+is a sign of life only when the hub stores it as that member's first, after its signature checks:
+a refused Ready, or a repeat of the stored one, does not reset the member's silence. At `ready_deadline` (30 min after the close) it freezes with at least r whatever the
 progress. The freeze holds every Ready
 that counts. It sends every warden a `FreezeRequest` instead of the `ExclusionSet`: the final
 manifest, those Ready messages, the exclusion set X = the union of their lists, the counted-set
