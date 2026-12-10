@@ -448,7 +448,7 @@ does not re-encode to the same bytes, such as a padded varint.
 
 | Constant | Value | Where | What it versions |
 |---|---|---|---|
-| `PROTOCOL_VERSION` | 8 | `wardens_protocol::wire` | Hub and warden sessions and wire types; 8 binds the commitment sums into the freeze |
+| `PROTOCOL_VERSION` | 9 | `wardens_protocol::wire` | Hub and warden sessions and wire types; 9 binds the commitment sums into the freeze and signs each proving progress with its issue time |
 | `PARAMS_VERSION` | 5 | `wardens_protocol::params` | Organizer-signed election params; version 5 implies lattice profile `0x01` |
 | `PACKAGE_VERSION` | 7 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at` |
 | `ENVELOPE_VERSION` | 1 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`) |
@@ -982,7 +982,11 @@ every committee member's Ready counts. After `report_timeout` it freezes with at
 every missing member is refused, silent (no Ready or complaint for `report_timeout` and no
 progress whose `remaining` went down within `progress_stall`, 60 s), or disconnected for longer
 than `reconnect_grace` (30 s) since its last message; a member whose count keeps going down is
-waited for. At `ready_deadline` (30 min after the close) it freezes with at least r whatever the
+waited for. A progress signs `election_id || i || manifest_head || remaining || issued_at` (unix
+ms): the hub takes one only if it is newer than the last one taken from that warden and no older
+than `progress_stall` plus `CLOCK_SKEW`, nor more than `CLOCK_SKEW` ahead, and only then counts it
+as a sign of life. So a captured progress replayed in the same session is refused, and one replayed
+after a hub restart (which forgets the last one) counts at most once, within that window. At `ready_deadline` (30 min after the close) it freezes with at least r whatever the
 progress. The freeze holds every Ready
 that counts. It sends every warden a `FreezeRequest` instead of the `ExclusionSet`: the final
 manifest, those Ready messages, the exclusion set X = the union of their lists, the counted-set

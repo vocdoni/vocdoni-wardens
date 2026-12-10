@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use wardens_crypto::{Ciphertext, Digest, os_rng};
 use wardens_protocol::complaint::{
-    ComplaintClaim, ComplaintError, ComplaintVerifier, Ready, ReadyEntry,
+    ComplaintClaim, ComplaintError, ComplaintVerifier, Ready, ReadyEntry, ReadyProgress,
 };
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
@@ -189,12 +189,11 @@ async fn stalled_progress_counts_as_silence() {
     })
     .await;
     let eid = org.eid();
-    let stuck = progress(&m, 4, 5);
     // Warden 4 repeats the same count from the close on, while the others send their Ready.
     let start = Instant::now();
     let pump = async {
         loop {
-            ok(c.wardens[3].send_initiated(stuck.clone()).await);
+            ok(c.wardens[3].send_initiated(progress(&m, 4, 5)).await);
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
@@ -352,5 +351,37 @@ async fn only_a_signed_invalid_ready_refuses_its_warden() {
     );
     let eid = m.election_id;
     assert_eq!(c.http.get(&routes::ready(&eid, 3)).await.0, 404);
+    c.kill().await;
+}
+
+/// A signed progress is taken once: the same message again, or one older than `progress_stall`
+/// plus the clock skew (captured before a hub restart), is refused and keeps nobody waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_or_stale_progress_is_refused() {
+    let (c, _org, m) = closed("verified-replay", |cfg| {
+        cfg.timeouts.progress_stall = Duration::from_secs(2);
+    })
+    .await;
+    let send = |msg: WardenToHub| c.wardens[3].send_initiated(msg);
+    let p = progress(&m, 4, 3);
+    ok(send(p.clone()).await);
+    assert_eq!(refused(send(p).await), ErrorCode::BadRequest, "replayed");
+    let sk = c.wardens[3].sk();
+    let skew = wardens_protocol::package::CLOCK_SKEW * 1000;
+    for (why, at) in [
+        (
+            "older than progress_stall plus the skew",
+            now_ms() - 2_000 - skew - 1_000,
+        ),
+        ("further ahead than the skew", now_ms() + skew + 60_000),
+    ] {
+        let old = ReadyProgress::create(&m, 4, 1, at, sk, &mut os_rng()).unwrap();
+        assert_eq!(
+            refused(send(WardenToHub::Progress(old)).await),
+            ErrorCode::BadRequest,
+            "{why}"
+        );
+    }
+    ok(send(progress(&m, 4, 2)).await);
     c.kill().await;
 }

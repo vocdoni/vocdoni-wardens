@@ -348,7 +348,8 @@ fn ready_or_progress(
         }
         locked(&core.proving_at_close).insert(eid);
         core.kick_prover(eid);
-        let p = ReadyProgress::create(manifest, index, missing, &core.sk, &mut os_rng())?;
+        let at = u64::try_from(crate::now_ms()).unwrap_or(0);
+        let p = ReadyProgress::create(manifest, index, missing, at, &core.sk, &mut os_rng())?;
         return Ok(WardenToHub::Progress(p));
     }
     // Kept in `proving_at_close` until the hub holds every listed complaint (`missing_uploads`).

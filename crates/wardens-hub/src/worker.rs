@@ -13,7 +13,7 @@ use wardens_protocol::complaint::{Ready, ReadyProgress, ReadyRefusal};
 use wardens_protocol::counted::CountedTree;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
-use wardens_protocol::package::{header_cast_at, parse_package};
+use wardens_protocol::package::{CLOCK_SKEW, header_cast_at, parse_package};
 use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -237,6 +237,8 @@ struct Worker {
     started_at: i64,
     /// Last `remaining` of each warden's progress and when it last went down (ms).
     progress: BTreeMap<u8, (u32, i64)>,
+    /// The signed `issued_at` of each warden's last progress taken (ms).
+    progress_issued: BTreeMap<u8, i64>,
     /// Organizer-extended tally deadline (unix ms).
     tally_deadline_at: Option<i64>,
     /// A quarantine timeout may have passed: re-admit from the run loop.
@@ -334,6 +336,7 @@ impl Worker {
             banned: flags.iter().filter(|(_, f)| f.1).map(|(i, _)| *i).collect(),
             started_at: now_ms(),
             progress: BTreeMap::new(),
+            progress_issued: BTreeMap::new(),
             tally_deadline_at: e.tally_deadline_at,
             readmit_due: true,
             strikes: flags.iter().map(|(i, f)| (*i, f.0)).collect(),
@@ -1734,16 +1737,17 @@ impl Worker {
     /// Checks shared by Ready, complaint and progress: state, signer position, verified mode,
     /// not refused earlier. Records the sender as heard from.
     fn ready_precheck(&mut self, from: &WardenId, index: u8) -> Option<HubToWarden> {
-        self.precheck(from, index, false, true)
+        self.precheck(from, index, false, Some(true))
     }
 
-    /// `voting`: also accepted while voting (complaints); `heard`: counts as a sign of life.
+    /// `voting`: also accepted while voting (complaints); `heard`: a sign of life (`Some(true)`
+    /// also for the silence rule), `None` when the caller marks it only after its own checks.
     fn precheck(
         &mut self,
         from: &WardenId,
         index: u8,
         voting: bool,
-        heard: bool,
+        heard: Option<bool>,
     ) -> Option<HubToWarden> {
         let open = matches!(self.state, ElectionState::Closing | ElectionState::Tallying)
             || (voting && self.state == ElectionState::Ready);
@@ -1769,9 +1773,11 @@ impl Worker {
             ));
         }
         let now = now_ms();
-        self.last_seen.insert(index, now);
-        if heard {
-            self.last_heard.insert(index, now);
+        if let Some(heard) = heard {
+            self.last_seen.insert(index, now);
+            if heard {
+                self.last_heard.insert(index, now);
+            }
         }
         None
     }
@@ -1881,7 +1887,7 @@ impl Worker {
         proof: Vec<u8>,
         valid: Result<(), String>,
     ) -> Result<HubToWarden, Stop> {
-        if let Some(e) = self.precheck(&from, index, true, true) {
+        if let Some(e) = self.precheck(&from, index, true, Some(true)) {
             return Ok(e);
         }
         if let Err(why) = valid {
@@ -2017,7 +2023,7 @@ impl Worker {
 
     /// A warden still proving: keeps the freeze waiting for it, up to `ready_deadline`.
     async fn on_progress(&mut self, from: WardenId, p: ReadyProgress) -> HubToWarden {
-        if let Some(e) = self.precheck(&from, p.index, false, false) {
+        if let Some(e) = self.precheck(&from, p.index, false, None) {
             return e;
         }
         // Only the warden's own signed word keeps the freeze waiting (ADV-10).
@@ -2029,8 +2035,24 @@ impl Worker {
                 "progress not signed by this warden",
             );
         }
-        // Progress counts only while `remaining` goes down (SPEC.md "Freeze certificate").
+        // A replay is refused (SPEC.md "Freeze certificate"): each progress is newer than the
+        // last one taken from its warden, and not older than `progress_stall` plus the clock
+        // skew, so one captured before a hub restart soon stops counting too.
         let now = now_ms();
+        let skew = i64::try_from(CLOCK_SKEW.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let at = i64::try_from(p.issued_at).unwrap_or(i64::MAX);
+        let oldest = now
+            .saturating_sub(ms(self.app.config.timeouts.progress_stall))
+            .saturating_sub(skew);
+        let stale = at < oldest
+            || at > now.saturating_add(skew)
+            || self.progress_issued.get(&p.index).is_some_and(|t| at <= *t);
+        if stale {
+            return werr(ErrorCode::BadRequest, "stale or replayed progress");
+        }
+        self.progress_issued.insert(p.index, at);
+        self.last_seen.insert(p.index, now);
+        // Progress counts only while `remaining` goes down (SPEC.md "Freeze certificate").
         let down = self
             .progress
             .get(&p.index)
