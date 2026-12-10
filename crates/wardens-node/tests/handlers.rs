@@ -1598,3 +1598,42 @@ async fn a_log_over_the_voter_cap_publishes_nothing() {
     );
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 }
+
+/// SPEC.md "Verified mode": a warden keys a verified election only with a ballot validator, a
+/// complaint prover and a complaint verifier; otherwise it would sign a key it can never serve.
+#[tokio::test]
+async fn a_verified_ceremony_needs_the_validator_and_the_complaint_pair() {
+    use std::sync::Arc;
+    use wardens_protocol::complaint_testing::TagComplaintProver;
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 2, 90);
+    let h = Harness::new("ceremony_verified_needs_all", e);
+    let prover = || Some(Arc::new(TagComplaintProver) as Arc<_>);
+    let nodes = [
+        (
+            "no validator",
+            open_node(&h.dir, &h.hub, trusted_all())
+                .with_complaints(prover(), Some(complaint_verifier(&h.dir, &h.e))),
+        ),
+        (
+            "no prover",
+            open_node(&h.dir, &h.hub, trusted_all())
+                .with_validator(Some(Arc::new(AnyProof)))
+                .with_complaints(None, Some(complaint_verifier(&h.dir, &h.e))),
+        ),
+        (
+            "no verifier",
+            open_node(&h.dir, &h.hub, trusted_all())
+                .with_validator(Some(Arc::new(AnyProof)))
+                .with_complaints(prover(), None),
+        ),
+    ];
+    for (why, node) in nodes {
+        let r = node.handle_push(h.e.ceremony_request()).await;
+        assert_eq!(err_code(r), ErrorCode::InvalidParams, "{why}");
+        assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0, "{why}");
+        assert!(!seed_path(&h.dir, &h.e.eid()).exists(), "{why}: no seed");
+    }
+    let node = open_verified_node(&h.dir, &h.hub, &h.e);
+    let r = node.handle_push(h.e.ceremony_request()).await;
+    assert!(matches!(r, Some(WardenToHub::ElectionKey(_))), "{r:?}");
+}

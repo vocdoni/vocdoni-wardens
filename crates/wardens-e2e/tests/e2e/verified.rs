@@ -310,11 +310,19 @@ async fn verified_warden_without_validator_refuses() {
         },
     )
     .await;
-    let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
-    let ballots = with_proofs(build_ballots(&e.keys, &[(0, vec![1])]).await);
-    // q = nu = 3 and warden 3 cannot check proofs: no quorum.
-    insufficient_custody(c.try_submit(&e, ballots).await);
-    assert_eq!(stored_packages(&c, 3), 0);
+    // Warden 3 cannot check proofs, so it does not key a verified election (SPEC.md "Verified
+    // mode"): the ceremony never completes and no voter can start.
+    let mut spec = c.spec(&[1, 2, 3], 2, 3, 1, 1, 600);
+    spec.verified = true;
+    let org = c.organizer();
+    let params = org
+        .create_election(spec, vec![CensusEntry::unit(voter_vid(0))], &c.trusted())
+        .await
+        .expect("the hub creates it");
+    let ready = org
+        .wait_ready(&params.election_id, &c.trusted(), Duration::from_secs(5))
+        .await;
+    assert!(ready.is_err(), "{ready:?}");
     // An election without the flag needs no warden validator: warden 3 acks it. (The proof is
     // for the hub's validator, which wants one in every election.)
     let plain = c.create(c.spec(&[1, 2, 3], 2, 3, 1, 1, 600), &[0]).await;
