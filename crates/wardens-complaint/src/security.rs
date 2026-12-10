@@ -1,17 +1,18 @@
 //! Soundness bits of a complaint under the complaint profile (the P16 FRI profile with
-//! `COMPLAINT_BATCH_POW_BITS`), from the ballot circuit's shared `wardens_circuit::security`, with the
-//! constraint degree and quotient chunks measured on the lookups the setup packed.
+//! `COMPLAINT_BATCH_POW_BITS` and `COMPLAINT_NUM_QUERIES`), from the ballot circuit's shared
+//! `wardens_circuit::security`, with the constraint degree and quotient chunks measured on the
+//! lookups the setup packed.
 
 use p3_lookup::Lookups;
-use wardens_circuit::config::{NUM_QUERIES, fri_parameters_with};
+use wardens_circuit::config::fri_parameters_for;
 
 use crate::Val;
-use crate::proof::{COMPLAINT_BATCH_POW_BITS, ComplaintError, Statement};
+use crate::proof::{COMPLAINT_BATCH_POW_BITS, COMPLAINT_NUM_QUERIES, ComplaintError, Statement};
 
 /// Conjectured bits a complaint proof must keep.
 pub const MIN_CONJECTURED_BITS: f64 = 100.0;
-/// Proven list-decoding bits a complaint proof must keep, the ballot profile's floor.
-pub const MIN_PROVEN_BITS: f64 = 59.0;
+/// Proven list-decoding bits a complaint proof must keep.
+pub const MIN_PROVEN_BITS: f64 = 100.0;
 
 /// Conjectured and proven list-decoding bits, their binding terms, the LogUp term and the
 /// measured degree and quotient chunk count.
@@ -60,7 +61,7 @@ pub fn bits(st: &Statement) -> Result<Bits, ComplaintError> {
         st,
         &pd.common.lookups,
         COMPLAINT_BATCH_POW_BITS,
-        NUM_QUERIES,
+        COMPLAINT_NUM_QUERIES,
     ))
 }
 
@@ -71,8 +72,7 @@ pub fn bits_with(
     batch_pow_bits: usize,
     num_queries: usize,
 ) -> Bits {
-    let mut fri = fri_parameters_with((), batch_pow_bits);
-    fri.num_queries = num_queries;
+    let fri = fri_parameters_for((), batch_pow_bits, num_queries);
     let i = wardens_circuit::security::measured_instance(&st.tables, &st.heights, lookups);
     let (conjectured, proven, conjectured_binding, proven_binding, logup) =
         wardens_circuit::security::bounds(&fri.security_regime(), &fri.grinding_sites(), &i);

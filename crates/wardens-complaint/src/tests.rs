@@ -3,7 +3,7 @@
 //! cheat then verifies. Run in release: debug builds check constraints in the prover and panic.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use p3_air::symbolic::AirLayout;
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
@@ -13,7 +13,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
 use wardens_ballot::keccak_ref::keccak_f1600;
 use wardens_circuit::blind::{BLIND_RING, unmasked_terminal};
-use wardens_circuit::config::{LOG_BLOWUP, NUM_QUERIES};
+use wardens_circuit::config::{LOG_BLOWUP, MIN_TABLE_HEIGHT};
 use wardens_circuit::stark::StarkError;
 use wardens_crypto::{KemDecapsKey, KemSeed};
 use zeroize::Zeroizing;
@@ -498,7 +498,7 @@ fn wire_is_strict() {
     assert_eq!(proof[0], COMPLAINT_PROOF_VERSION);
     verify_public(p, proof).unwrap();
     // The ballot versions and the reserved complaint bytes.
-    for version in [wardens_circuit::wire::PROOF_VERSION, 0x16, 0x63, 0x64] {
+    for version in [wardens_circuit::wire::PROOF_VERSION, 0x16, 0x63, 0x64, 0xC4] {
         let mut other = proof.clone();
         other[0] = version;
         assert!(matches!(
@@ -520,16 +520,33 @@ fn wire_is_strict() {
     ));
 }
 
-/// A valid proof relabelled with the reserved complaint version `0x64`.
+/// A valid proof relabelled with a reserved complaint version, `0x64` or `0xC4` (batch PoW 1).
 #[test]
 fn old_complaint_proof_version_is_refused() {
     let (p, proof) = proved();
-    let mut old = proof.clone();
-    old[0] = 0x64;
-    assert!(matches!(
-        verify_complaint(&p.pk.ek, &p.ct.bytes, p.index, &p.ctx, &p.claim, &old),
-        Err(ComplaintError::Wire("unsupported version"))
-    ));
+    for v in [0x64, 0xC4] {
+        let mut old = proof.clone();
+        old[0] = v;
+        assert!(matches!(
+            verify_complaint(&p.pk.ek, &p.ct.bytes, p.index, &p.ctx, &p.claim, &old),
+            Err(ComplaintError::Wire("unsupported version"))
+        ));
+    }
+}
+
+/// The wardens blob cap is the proof cap plus the claim (tag and 32-byte seed), so a largest
+/// proof fits a blob and nothing larger is stored.
+#[test]
+fn blob_cap_is_proof_cap_plus_claim() {
+    assert_eq!(
+        wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES,
+        MAX_COMPLAINT_PROOF_BYTES + 33
+    );
+    const {
+        assert!(
+            wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES < wardens_protocol::wire::CHUNK_BYTES
+        )
+    };
 }
 
 /// Truncations and byte flips of a valid proof are refused, and never by a panic.
@@ -593,23 +610,27 @@ fn terminals_are_masked() {
     }
 }
 
-/// 100 conjectured bits under the complaint profile without the batch PoW, and the one bit of
-/// PoW kept as margin: it lifts the binding batch-combination term past 101.
+/// The complaint profile's 45 queries and 14-bit batch PoW give 100 proven list-decoding bits
+/// (and 107 conjectured); a query fewer, or the ballot's 2-bit PoW, does not.
 #[test]
 fn complaint_keeps_100_bits() {
     let st = Statement::new(&proved().0).unwrap();
     assert_eq!(st.heights, [256, 128, 512]);
-    assert_eq!(COMPLAINT_BATCH_POW_BITS, 1);
+    assert_eq!((COMPLAINT_NUM_QUERIES, COMPLAINT_BATCH_POW_BITS), (45, 14));
     let lookups = st.setup().unwrap().common.lookups;
-    let b = crate::security::bits_with(&st, &lookups, COMPLAINT_BATCH_POW_BITS, NUM_QUERIES);
-    let none = crate::security::bits_with(&st, &lookups, 0, NUM_QUERIES);
+    let at = |pow, queries| crate::security::bits_with(&st, &lookups, pow, queries);
+    let b = at(COMPLAINT_BATCH_POW_BITS, COMPLAINT_NUM_QUERIES);
     eprintln!(
-        "{} batch PoW {COMPLAINT_BATCH_POW_BITS}: {b}; without: {none}",
+        "{} complaint profile: {b}",
         wardens_circuit::config::PROFILE
     );
-    assert!(none.conjectured >= 100.0, "{none}");
-    assert!(b.conjectured >= none.conjectured, "{b}");
-    assert!(b.conjectured >= 101.0, "{b}");
+    assert!(b.proven >= 100.0 && b.conjectured >= 100.0, "{b}");
+    let fewer_queries = at(COMPLAINT_BATCH_POW_BITS, COMPLAINT_NUM_QUERIES - 1);
+    assert!(fewer_queries.proven < 100.0, "{fewer_queries}");
+    let ballot_pow = at(2, COMPLAINT_NUM_QUERIES);
+    assert!(ballot_pow.proven < 100.0, "{ballot_pow}");
+    // Zero knowledge needs the tables tall enough for the queries and two opening points.
+    const { assert!(2 * (COMPLAINT_NUM_QUERIES + 4) <= MIN_TABLE_HEIGHT) };
 }
 
 /// Both relations, Seed and Malformed (their only difference is the claim's constraints), from
@@ -636,7 +657,12 @@ fn security_report_meets_thresholds() {
             .max();
         assert_eq!(committed, Some(b.quotient_chunks), "{what}");
         let lookups = st.setup().unwrap().common.lookups;
-        let fewer = bits_with(&st, &lookups, COMPLAINT_BATCH_POW_BITS, NUM_QUERIES - 1);
+        let fewer = bits_with(
+            &st,
+            &lookups,
+            COMPLAINT_BATCH_POW_BITS,
+            COMPLAINT_NUM_QUERIES - 1,
+        );
         assert!(
             !fewer.meets_thresholds(),
             "{what}, one query fewer: {fewer}"
@@ -1726,4 +1752,29 @@ fn seed_claim_refuses_every_one_byte_change() {
             "byte {at}: {r:?}"
         );
     }
+}
+
+/// A verified complaint fills the setup cache, and a hit verifies the same proof; the cache is
+/// keyed by the whole statement, so no other statement or a bad proof gets through on it.
+#[test]
+fn verified_setup_is_cached_and_bound_to_its_statement() {
+    let (p, proof) = proved();
+    verify_public(p, proof).unwrap();
+    let first = cached(p).expect("cached after a verified proof");
+    verify_public(p, proof).expect("a cache hit verifies");
+    assert!(Arc::ptr_eq(&first, &cached(p).unwrap()));
+
+    let mut other_ctx = p.clone();
+    other_ctx.ctx = [0xC8; 32];
+    let mut other_claim = p.clone();
+    other_claim.claim = Claim::Seed([9; 32]);
+    for (what, q) in [("ctx", &other_ctx), ("claim", &other_claim)] {
+        assert!(cached(q).is_none(), "{what}");
+        assert!(verify_public(q, proof).is_err(), "{what}");
+        assert!(cached(q).is_none(), "{what}: a refusal is not cached");
+    }
+    let mut bad = proof.clone();
+    bad[proof.len() / 2] ^= 1;
+    assert!(verify_public(p, &bad).is_err());
+    verify_public(p, proof).expect("the cache survives a bad proof");
 }

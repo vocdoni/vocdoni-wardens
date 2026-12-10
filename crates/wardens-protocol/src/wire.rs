@@ -40,8 +40,9 @@ pub const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
 /// Cap on [`batch_bytes`] of one batch, in every election, so its catch-up
 /// `BatchResponse` (plus a certificate of at most 16 acks) stays below the 64 MiB body limit.
 pub const MAX_BATCH_BYTES: usize = 48 * 1024 * 1024;
-/// Largest complaint blob, claim and proof (as the ballot proof cap).
-pub const MAX_COMPLAINT_PROOF_BYTES: usize = 8 * 1024 * 1024;
+/// Largest complaint blob: the claim (tag and 32-byte seed) and a proof of at most the complaint
+/// crate's `MAX_COMPLAINT_PROOF_BYTES` (4 MiB, pinned by a test there). Far below one chunk.
+pub const MAX_COMPLAINT_PROOF_BYTES: usize = (4 << 20) + 33;
 /// Batches queued per election, admission in progress included, before a submission waits.
 pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 16;
 /// `Retry-After` (seconds) the hub sends with every retryable 503 but `Busy`.

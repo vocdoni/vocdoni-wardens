@@ -74,6 +74,8 @@ impl complaint::ComplaintVerifier for WardensComplaintVerifier {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use wardens_crypto::lattice::{Commitment, Matrix, commit, expand_r, opens};
@@ -291,10 +293,10 @@ mod tests {
     }
 
     /// A ciphertext that Decaps rejects implicitly, committed under the seed of its fallback key:
-    /// the fallback opens `t0`, and the published complaint is still a malformed claim that
-    /// excludes the package on its own, with no fallback key or seed in the blob.
+    /// that seed opens `t0`, so the wrapper refuses before proving. The malformed proof of the
+    /// same statement still excludes the package on its own, with no fallback key or seed in it.
     #[test]
-    fn malformed_fallback_opening_still_excludes() {
+    fn malformed_fallback_opening_is_refused_before_proving() {
         let p = params();
         let m = Matrix::for_election(&p.election_id).unwrap();
         let (seed, ek) = key(0x11);
@@ -309,8 +311,15 @@ mod tests {
             &pkg.commitments[usize::from(INDEX) - 1].t0
         ));
 
+        let counting = CountingProver::default();
+        let r = complaint::prove_complaint(&counting, &p, &m, INDEX, &seed, &ek, &pkg);
+        assert_eq!(r, Err(ComplaintError::Opens));
+        assert_eq!(counting.calls.load(Ordering::SeqCst), 0, "no proof spent");
+
+        // The probe's commitment does not open under the fallback seed: its malformed complaint
+        // is the proof of the same statement (ctx ignores the commitment).
         let blob =
-            complaint::prove_complaint(&WardensComplaintProver, &p, &m, INDEX, &seed, &ek, &pkg)
+            complaint::prove_complaint(&WardensComplaintProver, &p, &m, INDEX, &seed, &ek, &probe)
                 .expect("a malformed complaint");
         let (claim, _) = decode_complaint(&blob).unwrap();
         assert_eq!(claim, ComplaintClaim::Malformed);
@@ -339,6 +348,59 @@ mod tests {
             &as_seed,
         );
         assert_eq!(v, Err(ComplaintError::Opens));
+    }
+
+    /// Stands in for the STARK prover: returns a fixed claim and counts its calls.
+    #[derive(Default)]
+    struct CountingProver {
+        claim: Option<ComplaintClaim>,
+        calls: AtomicUsize,
+    }
+
+    impl complaint::ComplaintProver for CountingProver {
+        fn prove(
+            &self,
+            _: &ElectionParams,
+            index: u8,
+            seed: &KemSeed,
+            _: &[u8],
+            ct: &Ciphertext,
+            ctx: &Digest,
+        ) -> Result<(ComplaintClaim, Vec<u8>), ComplaintError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let own = lattice_seed(&KemDecapsKey::from_seed(seed).decaps(ct), ctx, index);
+            let claim = self.claim.clone().unwrap_or(ComplaintClaim::Seed(*own));
+            Ok((claim, vec![1]))
+        }
+    }
+
+    /// The wrapper publishes a seed claim only if it is the warden's own decapsulation: the same
+    /// package gives a blob for the own seed and a refusal for any other seed.
+    #[test]
+    fn wrapper_refuses_a_seed_that_is_not_the_wardens_decapsulation() {
+        let p = params();
+        let m = Matrix::for_election(&p.election_id).unwrap();
+        let (seed, ek) = key(0x11);
+        let (ct, _) = KemDecapsKey::from_seed(&seed)
+            .encaps_key()
+            .encaps(&mut StdRng::seed_from_u64(9));
+        let pkg = package(&p, &m, 1, &ct, &[0; 32]);
+
+        let own = CountingProver::default();
+        let blob = complaint::prove_complaint(&own, &p, &m, INDEX, &seed, &ek, &pkg)
+            .expect("the own seed is published");
+        assert!(matches!(
+            decode_complaint(&blob),
+            Ok((ComplaintClaim::Seed(_), _))
+        ));
+
+        let lying = CountingProver {
+            claim: Some(ComplaintClaim::Seed([0x55; 32])),
+            ..Default::default()
+        };
+        let r = complaint::prove_complaint(&lying, &p, &m, INDEX, &seed, &ek, &pkg);
+        assert!(matches!(&r, Err(ComplaintError::Prover(e)) if e.contains("not the warden's")));
+        assert_eq!(lying.calls.load(Ordering::SeqCst), 1);
     }
 
     /// Voter B copies voter A's ciphertext and commitment: B's complaint is upheld with a seed
