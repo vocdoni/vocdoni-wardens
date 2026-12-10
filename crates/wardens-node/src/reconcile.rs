@@ -36,29 +36,29 @@ pub enum CatchUpOutcome {
 }
 
 impl Core {
-    /// D8 destruction: records the terminal state (if given) and drops pending entries, then
-    /// zero-overwrites, fsyncs and unlinks the seed and fsyncs the directory, then records the
-    /// destruction. Idempotent; an id without an election row only loses its (orphan) seed.
+    /// D8 destruction: records the terminal state (if given, dropping pending entries) and the
+    /// destruction durably first, so no seed load starts after it; then zeroes, fsyncs and unlinks
+    /// the seed and fsyncs the directory. Idempotent; a row-less id only loses its orphan seed.
     pub(crate) fn destroy_election(
         &self,
         eid: &ElectionId,
         state: Option<ElectionState>,
     ) -> Result<(), NodeError> {
-        let known = self.with_db(|c| {
-            let known = store::has_election(c, eid)?;
-            if known && let Some(s) = state {
-                store::set_hub_state(c, eid, s)?;
-                store::delete_pending(c, eid)?;
+        let _gate = crate::locked(&self.seed_lock);
+        self.with_db(|c| {
+            if store::has_election(c, eid)? {
+                if let Some(s) = state {
+                    store::set_hub_state(c, eid, s)?;
+                    store::delete_pending(c, eid)?;
+                }
+                store::mark_destroyed(c, eid)?;
             }
-            Ok(known)
+            Ok(())
         })?;
         crate::locked(&self.proving_at_close).remove(eid);
         crate::locked(&self.checked_complaints).retain(|(e, ..)| e != eid);
         self.forget_election(eid);
         let removed = self.secrets.destroy(eid)?;
-        if known {
-            self.with_db(|c| store::mark_destroyed(c, eid))?;
-        }
         if removed {
             tracing::info!(election = %hex32(eid), "election seed destroyed");
         }
@@ -89,6 +89,25 @@ impl Core {
 }
 
 impl<A: HubApi> Node<A> {
+    /// D8 hard expiry, independent of the election queues: destroys every seed past
+    /// `end + max_tally_deadline`, and retries the destruction of seed files whose election is
+    /// already recorded destroyed. Returns the elections that expired now.
+    pub fn expire_due(&self) -> Result<Vec<ElectionId>, NodeError> {
+        let core = &self.core;
+        let due = core.expire_due()?;
+        for eid in core.secrets.list()? {
+            if core.with_db(|c| store::secrets_destroyed(c, &eid))? {
+                core.destroy_election(&eid, None)?;
+            }
+        }
+        Ok(due)
+    }
+
+    /// The earliest pending retention deadline (unix seconds), if any election holds a seed.
+    pub fn next_expiry(&self) -> Result<Option<u64>, NodeError> {
+        self.core.next_expiry()
+    }
+
     /// `Finished` / `ElectionFailed`: destroy the election's secrets if
     /// [`Core::destroy_if_closed`] allows it, answer `Ok`; otherwise refuse and keep them.
     pub(crate) async fn on_terminal(
@@ -106,11 +125,12 @@ impl<A: HubApi> Node<A> {
         Ok(Outcome::Reply(WardenToHub::Ok))
     }
 
-    /// Start-up (D8, preflight F10): retries destruction for terminal elections, destroys
-    /// every seed without an election row (no key was ever sent for it: the row is inserted
-    /// before the reply) and any seed of an election already terminal or destroyed.
+    /// Start-up (D8, preflight F10): destroys expired seeds, those of terminal or destroyed
+    /// elections, and every seed without an election row (no key was sent for it: the row is
+    /// inserted before the reply).
     pub fn destroy_terminal_on_startup(&self) -> Result<(), NodeError> {
         let core = &self.core;
+        core.expire_due()?;
         for eid in core.with_db(|c| store::terminal_not_destroyed(c))? {
             core.destroy_election(&eid, None)?;
         }
@@ -186,12 +206,8 @@ impl<A: HubApi> Node<A> {
             blocking(move || core.destroy_election(&eid, None)).await?;
             return Ok(Vec::new());
         }
-        // D8 hard expiry: past end + max_tally_deadline the seed goes, whatever the hub says or
-        // whether it answers at all.
-        let limit = row
-            .end_time
-            .saturating_add(self.core.timeouts.max_tally_deadline.as_secs());
-        if now_secs() > limit {
+        // D8 hard expiry, also run by its own timer (`Node::expire_due`) whatever the queues hold.
+        if self.core.seed_expired(&row) {
             tracing::warn!(election = %hex32(&eid), "past end + max_tally_deadline; destroying seed");
             let core = self.core.clone();
             blocking(move || core.destroy_election(&eid, None)).await?;

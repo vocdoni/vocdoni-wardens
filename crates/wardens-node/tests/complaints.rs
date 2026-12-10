@@ -101,6 +101,7 @@ async fn wait(what: &str, mut f: impl FnMut() -> bool) {
 async fn ready_harness(name: &str) -> Harness {
     let e = verified_election(&[0, 1, 2], 2, 2, 1, 5, 41);
     let mut h = Harness::new(name, e);
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
     h
 }

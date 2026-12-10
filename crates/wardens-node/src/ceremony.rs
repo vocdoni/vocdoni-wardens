@@ -14,6 +14,18 @@ fn check_request(core: &Core, params: &ElectionParams, sig: &[u8]) -> Result<u8,
     params
         .validate(&core.trusted, Some(now_secs()))
         .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;
+    // A verified election needs all three to ack, prove and check (SPEC.md "Verified mode"):
+    // without them this warden would key an election it can never serve.
+    if params.verified()
+        && (core.validator.is_none()
+            || core.complaint_prover.is_none()
+            || core.complaint_verifier.is_none())
+    {
+        return Err(NodeError::refused(
+            ErrorCode::InvalidParams,
+            "verified election, but this warden has no ballot validator or complaint prover and verifier",
+        ));
+    }
     if let Some(v) = &core.validator {
         v.serves(params)
             .map_err(|e| NodeError::refused(ErrorCode::InvalidParams, e.to_string()))?;

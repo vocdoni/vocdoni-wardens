@@ -131,11 +131,9 @@ async fn closed(ws: &mut Ws) -> bool {
 fn config(name: &str, hub_url: String) -> WardenConfig {
     let dir = tmpdir(name);
     // The node under test is warden 0 of the common fixtures.
-    std::fs::write(
-        dir.join(wardens_node::identity::IDENTITY_FILE),
-        warden_sk(0).to_bytes().as_slice(),
-    )
-    .unwrap();
+    let key = dir.join(wardens_node::identity::IDENTITY_FILE);
+    std::fs::write(&key, warden_sk(0).to_bytes().as_slice()).unwrap();
+    std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let mut c = WardenConfig::with_defaults(hub_url, dir, trusted_all());
     c.timeouts = NodeTimeouts {
         backoff_min: Duration::from_millis(50),
@@ -271,6 +269,58 @@ async fn kill_closes_every_warden_socket() {
     let (_ws, id) = hub2.accept().await;
     assert_eq!(id, handle.warden_id);
     handle.kill().await;
+}
+
+/// Floods `ws` with handshake frames, each of which the warden answers with an error, without
+/// ever reading; returns once the warden has dropped the connection.
+async fn flood_without_reading(mut ws: Ws) {
+    let frame = Frame {
+        id: 5,
+        msg: HubToWarden::Challenge {
+            challenge: [1; 32],
+            protocol: wardens_protocol::wire::PROTOCOL_VERSION,
+        },
+    };
+    let bytes = encode(&frame).unwrap();
+    loop {
+        if ws
+            .feed(Message::Binary(bytes.clone().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if ws.flush().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// SPEC.md "Limits": a hub that stops reading while it sends frames that each get a reply is
+/// disconnected, by the write deadline or by the outbound byte cap, and the warden reconnects.
+#[tokio::test]
+async fn a_hub_that_stops_reading_is_disconnected() {
+    for (name, write_deadline) in [
+        ("session_stalled_deadline", Duration::from_secs(3)),
+        ("session_stalled_cap", Duration::from_secs(600)),
+    ] {
+        let (hub, url) = FakeWsHub::bind().await;
+        let mut c = config(name, url);
+        c.timeouts.http_timeout = write_deadline;
+        let handle = run(c).await.unwrap();
+        let (ws, _) = hub.accept().await;
+        let flooder = tokio::spawn(flood_without_reading(ws));
+        let next = timeout(Duration::from_secs(120), async {
+            hub.sessions.lock().await.recv().await
+        })
+        .await;
+        assert!(
+            matches!(next, Ok(Some(_))),
+            "{name}: the stalled session was not dropped"
+        );
+        flooder.abort();
+        handle.kill().await;
+    }
 }
 
 #[cfg(feature = "test-hooks")]
@@ -415,6 +465,62 @@ async fn full_election_queue_drops_pushes_without_blocking() {
     handle.kill().await;
 }
 
+/// Answers the census route and holds every other request open, so a worker calling the hub
+/// stays blocked until its HTTP timeout.
+#[cfg(feature = "test-hooks")]
+async fn hanging_http_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = [0u8; 2048];
+                let n = tcp.peek(&mut head).await.unwrap_or(0);
+                if String::from_utf8_lossy(&head[..n]).contains("/census") {
+                    answer_http(tcp, census_route).await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    drop(tcp);
+                }
+            });
+        }
+    });
+    url
+}
+
+/// SPEC.md "Secret lifecycle": the seed goes at `end + max_tally_deadline` even while the
+/// election's queue is stuck behind a hub call that does not answer.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn seed_expiry_does_not_wait_for_a_blocked_election_queue() {
+    let url = hanging_http_server().await;
+    let mut c = config("session_expiry_blocked", url);
+    c.timeouts.http_timeout = Duration::from_secs(120);
+    let handle = run(c).await.unwrap();
+    let e = election(&[0, 1, 2], 2, 2, 1, 2, 45);
+    let r = handle.inject_push(e.ceremony_request()).await;
+    assert!(matches!(r, Some(WardenToHub::ElectionKey(_))), "{r:?}");
+    // No genesis yet: this push catches up against the hub, which never answers.
+    let blocking_push = HubToWarden::BatchCommitted {
+        election_id: e.eid(),
+        batch_no: 0,
+        d_b: [0; 32],
+        log_head: [0; 32],
+    };
+    assert_eq!(handle.enqueue_push_nowait(blocking_push), Some(true));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    past_retention(&handle.data_dir);
+    timeout(WAIT, async {
+        while read_node_seed(&handle.data_dir, &e.eid()).is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("seed destroyed while the queue is blocked");
+    assert_eq!(handle.election_queues(), 1, "the worker is still blocked");
+    handle.kill().await;
+}
+
 // ---------------------------------------------------------------- HTTP client
 
 /// Serves each request with `route(path) -> (status, body)` and closes the connection.
@@ -452,7 +558,7 @@ async fn answer_http(mut tcp: TcpStream, route: fn(&str) -> (u16, Vec<u8>)) {
 }
 
 /// Seeds of the elections whose ceremony these tests run; their censuses depend only on it.
-const CEREMONY_SEEDS: [u64; 4] = [40, 41, 42, 44];
+const CEREMONY_SEEDS: [u64; 5] = [40, 41, 42, 44, 45];
 
 /// `GET /census` of the elections of [`CEREMONY_SEEDS`]; anything else is 404.
 fn census_route(path: &str) -> (u16, Vec<u8>) {

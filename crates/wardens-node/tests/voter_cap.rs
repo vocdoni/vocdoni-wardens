@@ -122,7 +122,14 @@ async fn the_ceremony_refuses_a_census_weight_above_max_weight() {
         "cap_max_weight",
         weighted_election(&[0, 1, 2], 3, 43, &[(1, 3)]),
     );
-    h.node = open_node(&h.dir, &h.hub, trusted_all()).with_validator(Some(Arc::new(MaxWeightTwo)));
+    h.node = open_node(&h.dir, &h.hub, trusted_all())
+        .with_validator(Some(Arc::new(MaxWeightTwo)))
+        .with_complaints(
+            Some(Arc::new(
+                wardens_protocol::complaint_testing::TagComplaintProver,
+            )),
+            Some(complaint_verifier(&h.dir, &h.e)),
+        );
     let (code, detail) = refusal(h.node.handle_push(h.e.ceremony_request()).await);
     assert_eq!(code, ErrorCode::CensusMismatch, "{detail}");
     assert!(detail.contains("max_weight"), "{detail}");

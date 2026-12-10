@@ -1,5 +1,6 @@
 //! Test-only hooks (feature `test-hooks`; never compiled in default builds).
 use std::sync::Arc;
+use std::time::Duration;
 
 use wardens_protocol::ElectionId;
 
@@ -36,4 +37,6 @@ pub struct NodeHooks {
     /// A lying warden: NACKs the first package of its first verified offer, which opens, and
     /// its complaints skip the refusal of a seed that opens.
     pub nack_openable: bool,
+    /// Background opens of this election wait this long before they start.
+    pub open_delay: Option<(ElectionId, Duration)>,
 }

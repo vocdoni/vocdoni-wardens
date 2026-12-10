@@ -184,7 +184,13 @@ async fn a_warden_checks_each_proof_with_the_stored_census_weight() {
     let e = weighted_election(&[0, 1, 2], 3, 86, &[(1, 3)]);
     let mut h = Harness::new("elig_weight", e);
     h.node = open_node(&h.dir, &h.hub, trusted_all())
-        .with_validator(Some(std::sync::Arc::new(WeightProof)));
+        .with_validator(Some(std::sync::Arc::new(WeightProof)))
+        .with_complaints(
+            Some(std::sync::Arc::new(
+                wardens_protocol::complaint_testing::TagComplaintProver,
+            )),
+            Some(complaint_verifier(&h.dir, &h.e)),
+        );
     h.ready().await;
     let proven = |env: &BallotEnvelope, w: u64| BallotEnvelope {
         version: wardens_protocol::package::ENVELOPE_VERSION,

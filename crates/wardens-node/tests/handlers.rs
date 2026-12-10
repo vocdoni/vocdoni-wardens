@@ -1325,7 +1325,11 @@ async fn replaced_seed_is_refused_and_never_marks_packages_bad() {
         let original = read_node_seed(&h.dir, &eid).unwrap();
         std::fs::write(seed_path(&h.dir, &eid), bytes).unwrap();
         let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
-        h.commit(batch).await;
+        // A seed it cannot use gets no ack (SPEC.md "Custody"); the batch arrives by catch-up.
+        let r = h.node.handle_push(h.offer(0, h.head, &batch)).await;
+        assert_eq!(err_code(r), ErrorCode::Internal, "{name}: offer refused");
+        assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0, "{name}");
+        h.commit_by_catch_up(batch).await;
         h.node.idle().await;
         assert_eq!(status_counts(&h), (0, 0, 2), "{name}: nothing opened");
 
@@ -1377,7 +1381,7 @@ async fn failed_election_insert_destroys_the_new_seed() {
 /// is stored; exactly the bound is accepted.
 #[tokio::test]
 async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
-    use wardens_protocol::wire::MAX_BATCH_PACKAGES;
+    use wardens_protocol::wire::{MAX_BATCH_BYTES, MAX_BATCH_PACKAGES, batch_bytes};
     let mut h = Harness::new("custody_max_k", election(&[0, 1, 2], 2, 2, 1, 2, 64));
     h.ready().await;
     // Over the bound, junk is refused before any package is looked at.
@@ -1389,19 +1393,27 @@ async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
     assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
-    // At the count bound the real ballots exceed MAX_BATCH_BYTES, which the shared batch check
-    // refuses; a batch under both bounds is accepted.
+    // At the package bound these ballots are far over `MAX_BATCH_BYTES`: refused as well.
     let full: Vec<Vec<u8>> = (0..MAX_BATCH_PACKAGES as usize)
         .map(|i| h.ballot(i % 2, &[1]))
         .collect();
+    let envs = h.e.envelopes(&full);
+    assert!(batch_bytes(&envs) > MAX_BATCH_BYTES);
     let r = h.node.handle_push(h.offer(0, h.head, &full)).await;
-    assert_eq!(err_code(r), ErrorCode::BatchRejected);
+    assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
-    let fits: Vec<Vec<u8>> = (0..1000).map(|i| h.ballot(i % 2, &[1])).collect();
-    let r = h.node.handle_push(h.offer(0, h.head, &fits)).await;
+    // The longest prefix under both bounds is acked.
+    let mut k = full.len() * MAX_BATCH_BYTES / batch_bytes(&envs);
+    while batch_bytes(&envs[..k + 1]) <= MAX_BATCH_BYTES {
+        k += 1;
+    }
+    while batch_bytes(&envs[..k]) > MAX_BATCH_BYTES {
+        k -= 1;
+    }
+    let r = h.node.handle_push(h.offer(0, h.head, &full[..k])).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
     h.node.idle().await;
-    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 1000);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), k as i64);
 }
 
 /// Ruling S8: reconciliation while the hub is at the local `(count, head)` fetches no log.
@@ -1595,4 +1607,244 @@ async fn a_log_over_the_voter_cap_publishes_nothing() {
         "{reply:?}"
     );
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
+}
+
+/// SPEC.md "Verified mode": a warden keys a verified election only with a ballot validator, a
+/// complaint prover and a complaint verifier; otherwise it would sign a key it can never serve.
+#[tokio::test]
+async fn a_verified_ceremony_needs_the_validator_and_the_complaint_pair() {
+    use std::sync::Arc;
+    use wardens_protocol::complaint_testing::TagComplaintProver;
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 2, 90);
+    let h = Harness::new("ceremony_verified_needs_all", e);
+    let prover = || Some(Arc::new(TagComplaintProver) as Arc<_>);
+    let nodes = [
+        (
+            "no validator",
+            open_node(&h.dir, &h.hub, trusted_all())
+                .with_complaints(prover(), Some(complaint_verifier(&h.dir, &h.e))),
+        ),
+        (
+            "no prover",
+            open_node(&h.dir, &h.hub, trusted_all())
+                .with_validator(Some(Arc::new(AnyProof)))
+                .with_complaints(None, Some(complaint_verifier(&h.dir, &h.e))),
+        ),
+        (
+            "no verifier",
+            open_node(&h.dir, &h.hub, trusted_all())
+                .with_validator(Some(Arc::new(AnyProof)))
+                .with_complaints(prover(), None),
+        ),
+    ];
+    for (why, node) in nodes {
+        let r = node.handle_push(h.e.ceremony_request()).await;
+        assert_eq!(err_code(r), ErrorCode::InvalidParams, "{why}");
+        assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0, "{why}");
+        assert!(!seed_path(&h.dir, &h.e.eid()).exists(), "{why}: no seed");
+    }
+    let node = open_verified_node(&h.dir, &h.hub, &h.e);
+    let r = node.handle_push(h.e.ceremony_request()).await;
+    assert!(matches!(r, Some(WardenToHub::ElectionKey(_))), "{r:?}");
+}
+
+/// SPEC.md "Custody": a warden acks no offer after `end + CLOSE_SKEW`, so a hub that does not
+/// close cannot keep logging ballots past the signed end.
+#[tokio::test]
+async fn an_offer_after_the_voting_window_is_refused() {
+    let mut h = Harness::new("offer_after_end", election(&[0, 1, 2], 2, 2, 1, 3, 91));
+    let mut t = test_timeouts();
+    t.max_tally_deadline = std::time::Duration::from_secs(3600);
+    h.node =
+        wardens_node::Node::open(&h.dir, warden_sk(0), h.hub.clone(), trusted_all(), t).unwrap();
+    h.ready().await;
+    let set_end = |h: &Harness, end: u64| {
+        h.db()
+            .execute("UPDATE elections SET end_time = ?1", [end as i64])
+            .unwrap();
+    };
+    let batch = vec![h.ballot(0, &[1])];
+    set_end(&h, now() - 61 - 5);
+    let r = h.node.handle_push(h.offer(0, h.head, &batch)).await;
+    assert_eq!(err_code(r), ErrorCode::InvalidState);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+    // Within the skew it is still taken.
+    set_end(&h, now() - 30);
+    let r = h.node.handle_push(h.offer(0, h.head, &batch)).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+}
+
+/// Seven envelopes with 8 MiB proofs: over `MAX_BATCH_BYTES` (48 MiB), each valid on its own.
+fn oversized_envelopes(h: &mut Harness) -> Vec<wardens_protocol::package::BallotEnvelope> {
+    (0..7)
+        .map(|v| {
+            let b = h.ballot(v, &[1]);
+            let mut env = h.e.envelope(&b);
+            env.validity_proof = Some(vec![7; 8 << 20]);
+            env
+        })
+        .collect()
+}
+
+/// SPEC.md "Limits": a batch over `MAX_BATCH_BYTES` is refused before admission, by custody and
+/// by catch-up, so no warden acks or stores a batch a lagging warden could never fetch.
+#[tokio::test]
+async fn a_batch_over_max_batch_bytes_is_refused_by_custody_and_catch_up() {
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 8, 92);
+    let mut h = Harness::new("batch_over_bytes", e);
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.ready().await;
+    let envs = oversized_envelopes(&mut h);
+    let offer = h.offer_envelopes(0, h.head, envs.clone());
+    let r = h.node.handle_push(offer).await;
+    assert_eq!(err_code(r), ErrorCode::BadRequest);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+
+    // The hub logged it with other wardens' acks: catch-up refuses it too.
+    let packages: Vec<Vec<u8>> = envs.iter().map(|e| e.package.clone()).collect();
+    let entry = h.hub_commit(packages, vec![], &[2, 3]);
+    h.hub.with(|s| *s.batches.last_mut().unwrap() = envs);
+    let r = h
+        .node
+        .handle_push(HubToWarden::BatchCommitted {
+            election_id: h.e.eid(),
+            batch_no: 0,
+            d_b: entry.d_b,
+            log_head: entry.log_head,
+        })
+        .await;
+    let (code, detail) = match r {
+        Some(WardenToHub::Error { code, detail }) => (code, detail),
+        other => panic!("expected an error, got {other:?}"),
+    };
+    assert_eq!(code, ErrorCode::Conflict, "{detail}");
+    assert!(detail.contains("MAX_BATCH_BYTES"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+}
+
+/// R-15: a close waits only for its own election's background opens. Election B's open is held
+/// for 8 s; election A on the same warden still reports at once.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn a_close_does_not_wait_for_another_elections_opens() {
+    use std::time::{Duration, Instant};
+    use wardens_node::hooks::NodeHooks;
+    use wardens_protocol::package::build_package;
+    let b = election(&[0, 1, 2], 2, 2, 1, 2, 94);
+    let mut h = Harness::new(
+        "open_all_per_election",
+        election(&[0, 1, 2], 2, 2, 1, 2, 93),
+    );
+    let hooks = NodeHooks {
+        open_delay: Some((b.eid(), Duration::from_secs(8))),
+        ..NodeHooks::default()
+    };
+    h.node = open_node(&h.dir, &h.hub, trusted_all()).with_hooks(hooks);
+    h.ready().await;
+    // Election B: keyed, its genesis set as catch-up would, and one acked batch whose
+    // background open is now held.
+    h.hub.with(|s| s.censuses.insert(b.eid(), b.census.clone()));
+    let Some(WardenToHub::ElectionKey(key)) = h.node.handle_push(b.ceremony_request()).await else {
+        panic!("B keyed");
+    };
+    let vks = b.key_set(&key).verify(&trusted_all(), None).unwrap();
+    h.db()
+        .execute(
+            "UPDATE elections SET genesis = ?1 WHERE election_id = ?2",
+            [vks.genesis.as_slice(), b.eid().as_slice()],
+        )
+        .unwrap();
+    let pkg = build_package(&vks, &b.matrix, &b.voter_id(0), 1, &[1], &mut rng(5)).unwrap();
+    let packages = vec![pkg];
+    let offer = HubToWarden::CustodyOffer {
+        election_id: b.eid(),
+        batch_no: 0,
+        prev_head: vks.genesis,
+        d_b: wardens_protocol::batch::batch_digest(
+            &b.eid(),
+            &wardens_protocol::batch::package_digests(&packages),
+        ),
+        envelopes: b.envelopes(&packages),
+    };
+    let r = h.node.handle_push(offer).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+
+    let ballot = h.ballot(0, &[1]);
+    h.commit(vec![ballot]).await;
+    let t = Instant::now();
+    let report = h.tally_start().await;
+    assert!(report.bad.is_empty());
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "A's close waited {:?} for B's open",
+        t.elapsed()
+    );
+}
+
+/// Counts the proofs it checks, accepting any.
+struct CountingProof(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl wardens_protocol::validator::BallotValidator for CountingProof {
+    fn check(
+        &self,
+        _: &ElectionParams,
+        _: &wardens_protocol::package::Package,
+        _: u64,
+        _: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// R-O17: an exact retransmission of an acked pending offer gets the stored ack back without
+/// a second admission; a different batch under the same claimed `D_b` gets no shortcut.
+#[tokio::test]
+async fn an_exact_retransmission_resends_the_ack_without_checking_again() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wardens_protocol::complaint_testing::TagComplaintProver;
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 96);
+    let mut h = Harness::new("custody_retransmit", e);
+    let checks = Arc::new(AtomicUsize::new(0));
+    h.node = open_node(&h.dir, &h.hub, trusted_all())
+        .with_validator(Some(Arc::new(CountingProof(checks.clone()))))
+        .with_complaints(
+            Some(Arc::new(TagComplaintProver)),
+            Some(complaint_verifier(&h.dir, &h.e)),
+        );
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
+    let offer = h.offer(0, h.head, &batch);
+    let first = h.node.handle_push(offer.clone()).await;
+    assert!(
+        matches!(first, Some(WardenToHub::CustodyAck(_))),
+        "{first:?}"
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    assert_eq!(h.node.handle_push(offer.clone()).await, first, "same ack");
+    assert_eq!(checks.load(Ordering::SeqCst), 2, "no second admission");
+
+    // Other bytes under the claimed D_b: the full path runs and refuses it.
+    let HubToWarden::CustodyOffer {
+        election_id,
+        batch_no,
+        prev_head,
+        d_b,
+        ..
+    } = offer
+    else {
+        unreachable!()
+    };
+    let other = vec![h.ballot(2, &[1]), h.ballot(3, &[2])];
+    let forged = HubToWarden::CustodyOffer {
+        election_id,
+        batch_no,
+        prev_head,
+        d_b,
+        envelopes: h.e.envelopes(&other),
+    };
+    let r = h.node.handle_push(forged).await;
+    assert_eq!(err_code(r), ErrorCode::BadRequest);
+    assert_eq!(checks.load(Ordering::SeqCst), 4, "checked in full");
 }

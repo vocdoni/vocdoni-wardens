@@ -9,15 +9,18 @@ use wardens_protocol::admission::check_batch;
 use wardens_protocol::batch::{
     CustodyAck, CustodyNack, batch_digest, log_head_next, package_digests,
 };
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::package::{BallotEnvelope, pkg_digest};
 use wardens_protocol::validator::MAX_PROOF_THREADS;
-use wardens_protocol::wire::{ErrorCode, MAX_BATCH_PACKAGES, WardenToHub, hex32};
+use wardens_protocol::wire::{
+    ErrorCode, HubToWarden, MAX_BATCH_BYTES, MAX_BATCH_PACKAGES, WardenToHub, batch_bytes, hex32,
+};
 use wardens_protocol::{ElectionId, VoterId};
 
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
 use crate::store::{self, ElectionRow, PackageRow};
-use crate::{After, Core, Handled, Node, Outcome, blocking, check_one};
+use crate::tally::CLOSE_SKEW;
+use crate::{After, Core, Handled, Node, Outcome, blocking, check_one, now_secs};
 
 /// `voter_id` from the CanonicalPackage header (bytes 33..65). A package too short to hold one
 /// is stored with a zero id; it cannot parse, so it is `bad_transport` at every warden.
@@ -53,14 +56,15 @@ pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageR
 enum Opened {
     /// Every package opens: their statuses are `ok` already.
     All,
-    /// Not opened here (no seed): the background open sets the statuses.
+    /// Not opened here (test hook only): the background open sets the statuses.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     Unchecked,
     Nack(CustodyNack),
 }
 
 /// Verified custody (SPEC.md "Admission-time complaints"): opens every offered package, in
 /// parallel. If some do not open, keeps them to prove their complaints in the background and
-/// returns the signed NACK listing them.
+/// returns the signed NACK listing them. Without a usable seed the offer is refused: no ack.
 fn nack_unopenable(
     core: &Arc<Core>,
     row: &ElectionRow,
@@ -73,9 +77,7 @@ fn nack_unopenable(
     if core.hooks.skip_custody_open {
         return Ok(Opened::Unchecked);
     }
-    let Some(seed) = core.load_seed(row)? else {
-        return Ok(Opened::Unchecked);
-    };
+    let seed = core.load_seed(row)?;
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
     let (params, index) = (&row.params, row.my_index);
@@ -120,6 +122,32 @@ fn nack_unopenable(
     Ok(Opened::Nack(nack))
 }
 
+/// The size limits of a batch (SPEC.md "Limits"), checked before anything else is done with
+/// it: at most `MAX_BATCH_PACKAGES` packages and `MAX_BATCH_BYTES` bytes.
+pub(crate) fn check_batch_size(envelopes: &[BallotEnvelope]) -> Result<(), NodeError> {
+    if envelopes.len() > MAX_BATCH_PACKAGES as usize {
+        return Err(refused(
+            ErrorCode::BadRequest,
+            "batch has more than MAX_BATCH_PACKAGES packages",
+        ));
+    }
+    if batch_bytes(envelopes) > MAX_BATCH_BYTES {
+        return Err(refused(
+            ErrorCode::BadRequest,
+            "batch is over MAX_BATCH_BYTES",
+        ));
+    }
+    Ok(())
+}
+
+/// The session's early refusal of an oversized custody offer, before it is queued.
+pub(crate) fn oversized_offer(msg: &HubToWarden) -> Option<NodeError> {
+    match msg {
+        HubToWarden::CustodyOffer { envelopes, .. } => check_batch_size(envelopes).err(),
+        _ => None,
+    }
+}
+
 fn refused(code: ErrorCode, detail: &str) -> NodeError {
     NodeError::refused(code, detail)
 }
@@ -144,16 +172,22 @@ impl<A: HubApi> Node<A> {
                 "offers are refused once the election is closing",
             ));
         }
+        // SPEC.md "Custody": no ack outside the signed voting window, give or take the clock
+        // skew allowed for the close, so a hub cannot extend voting past `end`.
+        let now = now_secs();
+        if now.saturating_add(CLOSE_SKEW) < row.params.start
+            || now > row.end_time.saturating_add(CLOSE_SKEW)
+        {
+            return Err(refused(
+                ErrorCode::InvalidState,
+                "offer outside the voting window [start, end]",
+            ));
+        }
+        check_batch_size(&envelopes)?;
         let k = u32::try_from(envelopes.len())
             .ok()
             .filter(|k| *k >= 1)
             .ok_or_else(|| refused(ErrorCode::BadRequest, "empty batch"))?;
-        if k > MAX_BATCH_PACKAGES {
-            return Err(refused(
-                ErrorCode::BadRequest,
-                "batch has more than MAX_BATCH_PACKAGES packages",
-            ));
-        }
         // Preflight F13: without a genesis head, catch up first (it verifies the key set).
         let genesis = match row.genesis {
             Some(g) => g,
@@ -209,6 +243,33 @@ impl<A: HubApi> Node<A> {
                 )),
             };
         }
+        // Exact retransmission of the stored pending offer this warden acked (preflight F13):
+        // same `(n, prev_head, D_b, K)` and the same package bytes, recomputed here, so the
+        // stored ack is re-sent without admission, proof checks or opening again.
+        let stored = self
+            .core
+            .db(move |c| match store::pending(c, &eid, n)? {
+                Some(p) if p == (prev_head, d_b) => store::ack_for(c, &eid, n, &d_b),
+                _ => Ok(None),
+            })
+            .await?
+            .filter(|a| (a.prev_head, a.k) == (prev_head, k));
+        let envelopes = match stored {
+            Some(ack) => {
+                let (same, envelopes) = blocking(move || {
+                    let digests: Vec<Digest> =
+                        envelopes.iter().map(|e| pkg_digest(&e.package)).collect();
+                    Ok((batch_digest(&eid, &digests) == d_b, envelopes))
+                })
+                .await?;
+                if same {
+                    let after = Some(After { eid, batch: n });
+                    return Ok((Outcome::Reply(WardenToHub::CustodyAck(ack)), after));
+                }
+                envelopes
+            }
+            None => envelopes,
+        };
         // D6.5.5.3: check every envelope as the hub's admission does (census or credential,
         // voter signature and, in a verified election, the ballot proof), so the hub is not
         // trusted for any of it; then recompute every pkgDigest and D_b from the bytes.
@@ -236,6 +297,13 @@ impl<A: HubApi> Node<A> {
             Ok(rows)
         })
         .await?;
+        // A replay of a stored package is refused before anything is opened, NACKed or queued
+        // for a complaint (SPEC.md "Admission-time complaints").
+        let rows2 = rows.clone();
+        self.core
+            .db(move |c| store::check_offer_replay(c, &eid, n, &rows2))
+            .await
+            .inspect_err(|e| self.core.count_refusal(e))?;
         // Verified elections: every package must open here before anything is acked; the ones
         // that do not are NACKed, kept to prove their complaint, and nothing is stored.
         let opened = if row.params.verified() {
@@ -248,6 +316,10 @@ impl<A: HubApi> Node<A> {
                 Opened::Unchecked => false,
             }
         } else {
+            // A custodian acks only what it can open later (SPEC.md "Custody"): no usable
+            // seed, no ack.
+            let (core, r2) = (self.core.clone(), row.clone());
+            blocking(move || core.load_seed(&r2).map(drop)).await?;
             false
         };
         // D6.5.5.4: durable store (one transaction, synchronous=FULL) before any ack; the voter

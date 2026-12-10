@@ -32,6 +32,12 @@ pub struct State {
     pub certificate: Option<FreezeCertificate>,
     /// Complaint proofs by `(index, package digest)`.
     pub complaints: BTreeMap<(u8, Digest), Vec<u8>>,
+    /// Served instead of the summary of `freeze_request`, if set.
+    pub summary: Option<FreezeSummary>,
+    /// `GET /readys/{i}` requests served.
+    pub ready_calls: usize,
+    /// Served by `ready_status` instead of "stored and complete", if set.
+    pub ready_status: Option<ReadyStatus>,
 }
 
 #[derive(Clone, Default)]
@@ -125,7 +131,10 @@ impl HubApi for FakeHub {
     async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, NodeError> {
         self.check(id)?;
         Ok(self.with(|s| FreezeResponse {
-            summary: s.freeze_request.as_ref().map(FreezeSummary::of),
+            summary: s
+                .summary
+                .clone()
+                .or_else(|| s.freeze_request.as_ref().map(FreezeSummary::of)),
             certificate: s.certificate.clone(),
         }))
     }
@@ -133,6 +142,7 @@ impl HubApi for FakeHub {
     async fn ready(&self, id: &ElectionId, index: u8) -> Result<ReadyResponse, NodeError> {
         self.check(id)?;
         self.with(|s| {
+            s.ready_calls += 1;
             s.freeze_request
                 .as_ref()
                 .and_then(|r| r.readys.iter().find(|x| x.index == index).cloned())
@@ -149,11 +159,13 @@ impl HubApi for FakeHub {
 
     async fn ready_status(&self, id: &ElectionId, _index: u8) -> Result<ReadyStatus, NodeError> {
         self.check(id)?;
-        Ok(ReadyStatus {
-            stored: true,
-            complete: true,
-            missing: Vec::new(),
-        })
+        Ok(self
+            .with(|s| s.ready_status.clone())
+            .unwrap_or(ReadyStatus {
+                stored: true,
+                complete: true,
+                missing: Vec::new(),
+            }))
     }
 
     async fn complaint(

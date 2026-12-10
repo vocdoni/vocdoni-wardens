@@ -2,9 +2,9 @@
 //! `<data_dir>/secrets/<election_id_hex>.seed`, mode 0600, fsynced (file and directory) before
 //! `WardenElectionKey` is sent; overwritten with zeros, fsynced, unlinked on destruction.
 //! A seed file is created exclusively and is never replaced.
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use wardens_crypto::{KemSeed, SEED_LEN};
@@ -45,11 +45,13 @@ fn zero_file(path: &Path) -> io::Result<()> {
 }
 
 impl SecretStore {
-    /// Creates `<data_dir>/secrets` (mode 0700) and removes stale temporary seed files.
+    /// Creates `<data_dir>/secrets` (mode 0700), fsyncs `data_dir` so the directory survives a
+    /// power loss before the first seed is acknowledged, and removes stale temporary seeds.
     pub fn open(data_dir: &Path) -> Result<SecretStore, SecretError> {
         let dir = data_dir.join("secrets");
-        fs::create_dir_all(&dir)?;
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        fsync_dir(data_dir)?;
         let store = SecretStore { dir };
         store.remove_stale_tmp()?;
         Ok(store)

@@ -179,7 +179,7 @@ async fn no_package_secret_after_seed_destruction() {
     match h.node.handle_push(HubToWarden::ExclusionSet { set }).await {
         Some(WardenToHub::Error { code, detail }) => {
             assert_eq!(code, ErrorCode::InvalidState);
-            assert!(detail.contains("seed already destroyed"), "{detail}");
+            assert!(detail.contains("seed is destroyed"), "{detail}");
         }
         other => panic!("expected an error, got {other:?}"),
     }

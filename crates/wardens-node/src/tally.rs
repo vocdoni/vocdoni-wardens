@@ -4,23 +4,22 @@
 //! [`publish`] holds the crate's single call of `store::publish_once`: the signed output is
 //! committed before the caller gets the bytes, and the stored bytes are what is sent, unchanged,
 //! on every later request, reconnect or restart.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
 use futures_util::StreamExt;
 #[cfg(feature = "test-hooks")]
 use wardens_crypto::Fp;
-#[cfg(feature = "test-hooks")]
-use wardens_crypto::lattice::Opening;
-use wardens_crypto::lattice::{Matrix, OpeningSum};
+use wardens_crypto::lattice::{Matrix, Opening, OpeningSum};
 use wardens_crypto::{Digest, KemDecapsKey, os_rng};
 use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry};
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::package::{check_share, parse_package};
+use wardens_protocol::package::parse_package;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
@@ -61,10 +60,9 @@ fn publish(
 /// Counted packages read and opened per round at the tally: bounds the openings held at once.
 pub const REOPEN_CHUNK: usize = 256;
 
-/// Re-decapsulates every counted package (R3: no per-package secret is stored) and checks its
-/// opening, a chunk at a time on up to `MAX_PROOF_THREADS` threads, then adds the openings in log
-/// order. `None` if a package is missing or no longer opens: the caller then abstains. Openings
-/// and the sum zeroize when dropped, on every exit.
+/// Re-opens every counted package from this warden's slot (R3: no per-package secret is stored),
+/// pipelined: the next chunk is read while one is opened in parallel and the last one summed.
+/// `None` if a package is missing or no longer opens (the caller abstains); all zeroize on drop.
 fn reopen_sum(
     core: &Core,
     row: &ElectionRow,
@@ -72,35 +70,72 @@ fn reopen_sum(
     counted: &[LoggedPackage],
 ) -> Result<Option<OpeningSum>, NodeError> {
     let (eid, params, index) = (&row.election_id, &row.params, row.my_index);
-    let seed = core
-        .load_seed(row)?
-        .ok_or_else(|| NodeError::refused(ErrorCode::InvalidState, "seed already destroyed"))?;
+    let seed = core.load_seed(row)?;
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
-    // A sum over a strict prefix of `C` must not linger (D7.8).
-    let mut sum = OpeningSum::new(usize::from(params.num_fields));
-    for chunk in counted.chunks(REOPEN_CHUNK) {
-        let bytes = core.with_db(|c| {
-            chunk
-                .iter()
-                .map(|p| store::package_bytes(c, eid, p.batch_no, p.position))
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        let openings = wardens_protocol::parallel::map(&bytes, threads, |b| {
-            let pkg = parse_package(params, b.as_deref()?).ok()?;
-            check_share(params, matrix, index, &dk, &pkg).ok()
+    let lanes = usize::from(params.num_fields);
+    std::thread::scope(|s| {
+        // One chunk ahead at most, so at most three chunks are held at once.
+        let (bytes_tx, bytes_rx) = sync_channel::<Result<Vec<Option<Vec<u8>>>, NodeError>>(1);
+        s.spawn(move || {
+            for chunk in counted.chunks(REOPEN_CHUNK) {
+                let read = core.check_seed_live(row).and_then(|()| {
+                    core.with_db(|c| {
+                        chunk
+                            .iter()
+                            .map(|p| store::package_bytes(c, eid, p.batch_no, p.position))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                });
+                let stop = read.is_err();
+                if bytes_tx.send(read).is_err() || stop {
+                    return;
+                }
+            }
         });
-        for opening in &openings {
-            let Some(opening) = opening else {
-                return Ok(None);
+        let (open_tx, open_rx) = sync_channel::<Vec<Option<Opening>>>(1);
+        // A sum over a strict prefix of `C` must not linger (D7.8): it is dropped on every exit.
+        let summer = s.spawn(move || -> Result<Option<OpeningSum>, NodeError> {
+            let mut sum = OpeningSum::new(lanes);
+            for openings in open_rx {
+                for opening in &openings {
+                    let Some(opening) = opening else {
+                        return Ok(None);
+                    };
+                    sum.add(opening).map_err(|e| {
+                        NodeError::refused(ErrorCode::Internal, format!("opening sum: {e}"))
+                    })?;
+                }
+            }
+            Ok(Some(sum))
+        });
+        let mut failed = None;
+        for read in bytes_rx {
+            let bytes = match read {
+                Ok(b) => b,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
             };
-            sum.add(opening).map_err(|e| {
-                NodeError::refused(ErrorCode::Internal, format!("opening sum: {e}"))
-            })?;
+            let openings = wardens_protocol::parallel::map(&bytes, threads, |b| {
+                crate::open_own_slot(params, matrix, index, &dk, b.as_deref()?)
+            });
+            // The summer stopped (a package that does not open, or an error): stop too.
+            if open_tx.send(openings).is_err() {
+                break;
+            }
         }
-    }
-    Ok(Some(sum))
+        drop(open_tx);
+        let summed = summer
+            .join()
+            .map_err(|_| NodeError::Join("opening sum panicked".into()))?;
+        match failed {
+            Some(e) => Err(e),
+            None => summed,
+        }
+    })
 }
 
 /// Test hook: adds an opening of `S[0] = 1` (`tamper_partial`) or `R[0] = 1`
@@ -216,22 +251,16 @@ fn tally_and_publish(
     Ok(bytes)
 }
 
-/// Verified close (spec C2): the warden's Ready over every final package of the manifest log it
-/// cannot open, from the complaints proved in the background. While some are still missing it
-/// returns a `Progress` instead and keeps the prover going. Superseded packages are never listed.
-fn ready_or_progress(
-    core: &Arc<Core>,
-    row: &ElectionRow,
-    manifest: &FinalManifest,
-) -> Result<WardenToHub, NodeError> {
-    let (eid, index) = (row.election_id, row.my_index);
+/// The final packages of the log that do not open here (`bad_transport`).
+fn unopenable_finals(core: &Core, row: &ElectionRow) -> Result<crate::UnopenableFinals, NodeError> {
+    let eid = row.election_id;
     let log = core.with_db(|c| store::logged_packages(c, &eid))?;
     let packages: Vec<LoggedPackage> = log.iter().map(|(p, _)| *p).collect();
     // Over the voter cap this warden signs no Ready.
     let finals = final_digests(&row.params, &packages)
         .map_err(|e| NodeError::Verify(format!("counted set: {e}")))?;
     #[allow(unused_mut)]
-    let mut unopenable: BTreeMap<Digest, LoggedPackage> = log
+    let mut unopenable: crate::UnopenableFinals = log
         .iter()
         .filter(|(p, s)| finals.contains(&p.digest) && *s == Some(Status::BadTransport))
         .map(|(p, _)| (p.digest, *p))
@@ -242,6 +271,31 @@ fn ready_or_progress(
     {
         unopenable.insert(p.digest, *p);
     }
+    Ok(unopenable)
+}
+
+/// Verified close (spec C2): the warden's Ready over every final package of the manifest log it
+/// cannot open, from the complaints proved in the background. While some are still missing it
+/// returns a `Progress` instead and keeps the prover going. Superseded packages are never listed.
+fn ready_or_progress(
+    core: &Arc<Core>,
+    row: &ElectionRow,
+    manifest: &FinalManifest,
+) -> Result<WardenToHub, NodeError> {
+    let (eid, index) = (row.election_id, row.my_index);
+    let head = manifest.manifest_head;
+    let cached = locked(&core.unopenable_finals)
+        .get(&eid)
+        .filter(|(h, _)| *h == head)
+        .map(|(_, u)| u.clone());
+    let unopenable = match cached {
+        Some(u) => u,
+        None => {
+            let u = Arc::new(unopenable_finals(core, row)?);
+            locked(&core.unopenable_finals).insert(eid, (head, u.clone()));
+            u
+        }
+    };
     let rows: Vec<_> = unopenable
         .values()
         .map(|p| (p.batch_no, p.position, p.digest))
@@ -321,9 +375,10 @@ impl<A: HubApi> Node<A> {
         ))
     }
 
-    /// Opens every package still without a status, after the background opens are done.
+    /// Opens every package still without a status, after this election's background opens are
+    /// done.
     async fn open_all(&self, eid: ElectionId) -> Result<(), NodeError> {
-        self.idle().await;
+        self.idle_for(&eid).await;
         let core = self.core.clone();
         blocking(move || core.open_unopened(&eid, None)).await
     }
@@ -551,8 +606,9 @@ impl<A: HubApi> Node<A> {
     }
 
     /// Verified elections: the complaints this warden's stored Ready lists that the hub does not
-    /// hold yet (all of them while the hub has no Ready of this warden).
-    pub(crate) async fn missing_uploads(&self, eid: &ElectionId) -> Result<Vec<Digest>, NodeError> {
+    /// hold yet (all of them while the hub has no Ready of this warden). The hub's list is only a
+    /// hint: each digest is kept once, and only if the stored Ready lists it.
+    pub async fn missing_uploads(&self, eid: &ElectionId) -> Result<Vec<Digest>, NodeError> {
         let id = *eid;
         let Some(bytes) = self.core.db(move |c| store::stored_report(c, &id)).await? else {
             return Ok(Vec::new());
@@ -569,10 +625,16 @@ impl<A: HubApi> Node<A> {
             return Ok(Vec::new());
         }
         locked(&self.core.proving_at_close).insert(*eid);
+        let listed: BTreeSet<Digest> = ready.digests().copied().collect();
         Ok(if status.stored {
-            status.missing
+            let mut seen = BTreeSet::new();
+            status
+                .missing
+                .into_iter()
+                .filter(|d| listed.contains(d) && seen.insert(*d))
+                .collect()
         } else {
-            ready.digests().copied().collect()
+            listed.into_iter().collect()
         })
     }
 
@@ -626,12 +688,33 @@ impl<A: HubApi> Node<A> {
         })
     }
 
-    /// The hub's freeze request: its summary and each Ready fetched on its own.
+    /// The hub's freeze request: its summary and each Ready fetched on its own, once the
+    /// indices are a possible quorum: `r <= len <= nu`, distinct committee positions.
     pub(crate) async fn fetch_freeze_request(
         &self,
         eid: &ElectionId,
         summary: FreezeSummary,
     ) -> Result<FreezeRequest, NodeError> {
+        let id = *eid;
+        let params = self
+            .core
+            .db(move |c| store::election(c, &id))
+            .await?
+            .ok_or_else(|| NodeError::refused(ErrorCode::NotFound, "unknown election"))?
+            .params;
+        let (need, nu) = (params.freeze_quorum(), usize::from(params.nu));
+        let idx = &summary.ready_indices;
+        let distinct: BTreeSet<u8> = idx.iter().copied().collect();
+        if idx.len() < need
+            || idx.len() > nu
+            || distinct.len() != idx.len()
+            || distinct.iter().any(|&i| i == 0 || usize::from(i) > nu)
+        {
+            return Err(NodeError::refused(
+                ErrorCode::BadRequest,
+                "freeze summary: Ready indices are not distinct committee positions of a quorum",
+            ));
+        }
         let mut readys = Vec::with_capacity(summary.ready_indices.len());
         for &i in &summary.ready_indices {
             readys.push(self.api.ready(eid, i).await?.ready);
@@ -829,6 +912,10 @@ impl<A: HubApi> Node<A> {
         let core = self.core.clone();
         let index = row.my_index;
         let (binding, bytes) = blocking(move || {
+            // A new ack promises a sum under the certificate: refused without a usable seed.
+            if core.with_db(|c| store::acked_freeze(c, &eid))?.is_none() {
+                drop(core.load_seed(&row)?);
+            }
             core.with_db(|c| {
                 store::bind_freeze(c, &freeze, || {
                     FreezeAck::create(freeze.clone(), index, &core.sk, &mut os_rng())
@@ -871,8 +958,13 @@ impl<A: HubApi> Node<A> {
         .await?;
         let acked = self.core.db(move |c| store::acked_freeze(c, &eid)).await?;
         match acked {
+            // A verified quorum certificate over another freeze: halted durably, so neither a
+            // retry nor a restart publishes under the acked one (SPEC.md "Verified tally").
             Some(a) if a != cert.freeze => {
-                return Err(conflicting("certificate is over another freeze"));
+                self.core.db(move |c| store::halt(c, &eid)).await?;
+                return Err(conflicting(
+                    "certificate is over another freeze; election halted",
+                ));
             }
             Some(_) => {}
             None => {

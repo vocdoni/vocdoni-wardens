@@ -310,11 +310,11 @@ async fn a_sum_needs_a_quorum_certificate_over_the_acked_freeze() {
     assert_eq!(code, ErrorCode::BadRequest, "below the quorum of 3");
     let (code, _) = refused(push(&h, cert_msg(certificate(&h, &f, &[1, 2, 2]))).await);
     assert_eq!(code, ErrorCode::BadRequest, "a repeated index");
-    let mut other = f.clone();
-    other.counted_set_digest = [9; 32];
-    let (code, _) = refused(push(&h, cert_msg(certificate(&h, &other, &[1, 2, 3]))).await);
-    assert_eq!(code, ErrorCode::ConflictingTallyInput, "another freeze");
-    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
+    assert_eq!(
+        h.count("SELECT halted FROM elections"),
+        0,
+        "invalid ones halt nothing"
+    );
 
     // A quorum of 3 of 4, the node among them.
     let valid = certificate(&h, &f, &[1, 3, 4]);
@@ -335,6 +335,33 @@ async fn a_sum_needs_a_quorum_certificate_over_the_acked_freeze() {
         .unwrap();
     assert_eq!(push(&h, cert_msg(valid)).await, reply, "re-sent unchanged");
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 1);
+}
+
+/// SPEC.md "Verified tally": a valid quorum certificate over a freeze other than the acked one
+/// halts the warden for good; a retry, even after a restart, gets the halted answer.
+#[tokio::test]
+async fn a_certificate_over_another_freeze_halts_durably() {
+    let (mut h, own) = closed("freeze_certificate_conflict", 4, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let f = req.freeze();
+    let reply = push(&h, freeze_msg(&req)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+    let mut other = f.clone();
+    other.counted_set_digest = [9; 32];
+    let (code, _) = refused(push(&h, cert_msg(certificate(&h, &other, &[1, 2, 3]))).await);
+    assert_eq!(code, ErrorCode::ConflictingTallyInput, "another freeze");
+    assert_eq!(h.count("SELECT halted FROM elections"), 1, "halt persisted");
+
+    let valid = certificate(&h, &f, &[1, 3, 4]);
+    let (code, _) = refused(push(&h, cert_msg(valid.clone())).await);
+    assert_eq!(code, ErrorCode::ConflictingTallyInput, "retry");
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    let (code, _) = refused(push(&h, cert_msg(valid)).await);
+    assert_eq!(code, ErrorCode::ConflictingTallyInput, "after a restart");
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 }
 
 #[tokio::test]
@@ -387,4 +414,91 @@ async fn an_empty_counted_set_publishes_nothing() {
     let reply = push(&h, cert_msg(certificate(&h, &req.freeze(), &[1, 2, 3]))).await;
     assert_eq!(reply, None);
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
+}
+
+/// SPEC.md "Custody": an ack promises a sum under the certificate, so a warden whose seed file
+/// is gone (not destroyed by D8) acks no new freeze, even with every status `ok`.
+#[tokio::test]
+async fn a_missing_seed_gets_no_new_freeze_ack() {
+    let (h, own) = closed("freeze_missing_seed", 4, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let seed = h.dir.join("secrets").join(format!(
+        "{}.seed",
+        wardens_protocol::wire::hex32(&h.e.eid())
+    ));
+    let bytes = std::fs::read(&seed).unwrap();
+    std::fs::remove_file(&seed).unwrap();
+    let (code, detail) = refused(push(&h, freeze_msg(&req)).await);
+    assert_eq!(code, ErrorCode::InvalidState, "{detail}");
+    assert!(detail.contains("missing"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+    // With the seed back, the same request is acked.
+    std::fs::write(&seed, bytes).unwrap();
+    let reply = push(&h, freeze_msg(&req)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+}
+
+/// The hub's freeze summary names the Ready messages to fetch: indices that cannot be a quorum
+/// of distinct committee positions are refused before a single fetch.
+#[tokio::test]
+async fn a_freeze_summary_with_impossible_indices_fetches_nothing() {
+    use wardens_protocol::state::ElectionState;
+    use wardens_protocol::wire::FreezeSummary;
+    let (h, own) = closed("freeze_summary_indices", 4, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    h.hub.with(|s| {
+        s.freeze_request = Some(req.clone());
+        s.info.as_mut().unwrap().state = ElectionState::Tallying;
+    });
+    for bad in [
+        vec![1u8; 3000],
+        vec![1, 2],
+        vec![1, 2, 2],
+        vec![1, 2, 5],
+        vec![0, 1, 2],
+        vec![1, 2, 3, 4, 4],
+    ] {
+        h.hub.with(|s| {
+            s.summary = Some(FreezeSummary {
+                ready_indices: bad.clone(),
+                ..FreezeSummary::of(&req)
+            });
+            s.ready_calls = 0;
+        });
+        let out = h.node.reconcile_all().await;
+        assert!(
+            out.iter().all(|m| !matches!(m, WardenToHub::FreezeAck(_))),
+            "{bad:?}"
+        );
+        assert_eq!(h.hub.with(|s| s.ready_calls), 0, "{bad:?}: nothing fetched");
+    }
+    h.hub.with(|s| s.summary = None);
+    let out = h.node.reconcile_all().await;
+    assert!(
+        out.iter().any(|m| matches!(m, WardenToHub::FreezeAck(_))),
+        "{out:?}"
+    );
+    assert_eq!(h.hub.with(|s| s.ready_calls), 3);
+}
+
+/// The hub's list of complaints it still lacks is only a hint: each is uploaded once, and only
+/// if this warden's stored Ready lists it.
+#[tokio::test]
+async fn missing_uploads_are_the_ready_listings_the_hub_lacks_once_each() {
+    use wardens_protocol::wire::ReadyStatus;
+    let (h, own) = closed("freeze_missing_uploads", 3, 3, &[(1, 1), (2, 1)]).await;
+    let listed: Vec<Digest> = own.digests().copied().collect();
+    assert_eq!(listed.len(), 2);
+    h.hub.with(|s| {
+        s.ready_status = Some(ReadyStatus {
+            stored: true,
+            complete: false,
+            missing: vec![listed[1], listed[1], [9; 32], listed[1], listed[0]],
+        })
+    });
+    let todo = h.node.missing_uploads(&h.e.eid()).await.unwrap();
+    assert_eq!(todo, vec![listed[1], listed[0]]);
 }

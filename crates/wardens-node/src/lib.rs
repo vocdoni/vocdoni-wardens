@@ -37,18 +37,23 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use tokio::sync::watch;
-use wardens_crypto::lattice::Matrix;
-use wardens_crypto::{KemDecapsKey, KemSeed, WardenSigningKey};
+use wardens_crypto::lattice::{Commitment, Matrix, Opening, check};
+use wardens_crypto::{
+    Ciphertext, KemDecapsKey, KemSeed, WardenSigningKey, ballot_ctx, lattice_seed,
+};
 use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
 use wardens_protocol::complaint::{
     ComplaintError, ComplaintProver, ComplaintVerifier, prove_complaint,
 };
 use wardens_protocol::credential::CspPublicKey;
-use wardens_protocol::package::{BallotEnvelope, Package, check_share, parse_package};
+use wardens_protocol::package::{
+    BallotEnvelope, PACKAGE_VERSION, Package, PackageLayout, check_share, parse_package,
+};
 use wardens_protocol::params::{
-    Census, CensusEntry, ElectionParams, Eligibility, TrustedWardens, warden_id,
+    Census, CensusEntry, ElectionParams, Eligibility, MAX_CENSUS_WEIGHT, TrustedWardens, warden_id,
 };
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally::LoggedPackage;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode, hex32};
@@ -93,6 +98,10 @@ pub(crate) struct Core {
     pub(crate) prover_events: watch::Sender<u64>,
     /// Elections closed while complaints are still being proved (progress messages).
     pub(crate) proving_at_close: Mutex<HashSet<ElectionId>>,
+    /// Verified close: the final packages that do not open here, per election and bound
+    /// `manifest_head`. The log is fixed once bound and `open_all` has set every status, so
+    /// the progress ticks do not reread it.
+    pub(crate) unopenable_finals: Mutex<HashMap<ElectionId, (Digest, Arc<UnopenableFinals>)>>,
     /// Complaints of other wardens already checked: `(election, index, digest, proof digest)`.
     pub(crate) checked_complaints: Mutex<HashSet<(ElectionId, u8, Digest, Digest)>>,
     pub(crate) timeouts: NodeTimeouts,
@@ -100,8 +109,11 @@ pub(crate) struct Core {
     /// Preflight F11: set by `kill()` and by crash points; every loop selects on it and the
     /// store refuses every access after it is set.
     pub(crate) dead: watch::Sender<bool>,
-    /// Number of running background open tasks (`Node::idle`).
-    busy: watch::Sender<usize>,
+    /// Running background open tasks per election (`Node::idle`, `Node::idle_for`).
+    busy: watch::Sender<HashMap<ElectionId, usize>>,
+    /// Serializes seed loads with seed destruction: once `destroy_election` returns, no load
+    /// can start (SPEC.md "Secret lifecycle").
+    seed_lock: Mutex<()>,
     #[cfg(feature = "test-hooks")]
     pub(crate) hooks: hooks::NodeHooks,
     #[cfg(feature = "test-hooks")]
@@ -148,6 +160,36 @@ pub(crate) fn check_one(
         .is_ok_and(|pkg| check_share(params, matrix, index, dk, &pkg).is_ok())
 }
 
+/// The opening of warden `index`'s slot of a stored package, parsing only the header and that
+/// slot (SPEC.md "Tally"): the same result as [`check_share`] on the full parse for a package
+/// that passed admission or catch-up, which validate every slot. `None` if it does not open.
+pub fn open_own_slot(
+    params: &ElectionParams,
+    matrix: &Matrix,
+    index: u8,
+    dk: &KemDecapsKey,
+    bytes: &[u8],
+) -> Option<Opening> {
+    let layout = PackageLayout::new(params);
+    if bytes.len() != layout.len() || bytes.first() != Some(&PACKAGE_VERSION) {
+        return None;
+    }
+    let header = |r: std::ops::Range<usize>| -> Option<[u8; 32]> { bytes.get(r)?.try_into().ok() };
+    let (eid, voter, nonce) = (header(1..33)?, header(33..65)?, header(65..97)?);
+    let weight = u64::from_le_bytes(bytes.get(97..105)?.try_into().ok()?);
+    if eid != params.election_id || !(1..=MAX_CENSUS_WEIGHT).contains(&weight) {
+        return None;
+    }
+    let ct = Ciphertext::from_slice(bytes.get(layout.ct_range(index)?)?).ok()?;
+    let (t0, t1) = (layout.t0_range(index)?, layout.t1_range(index)?);
+    let c = Commitment::read(bytes.get(t0.start..t1.end)?, layout.nf).ok()?;
+    let seed = lattice_seed(&dk.decaps(&ct), &ballot_ctx(&eid, &voter, &nonce), index);
+    check(matrix, &seed, &c)
+}
+
+/// The final packages of a manifest log that do not open here, by digest.
+pub(crate) type UnopenableFinals = std::collections::BTreeMap<Digest, LoggedPackage>;
+
 /// Removes an election's prover entry when its task ends, even by a panic.
 struct ProverGuard(Arc<Core>, ElectionId);
 
@@ -161,11 +203,18 @@ pub(crate) fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct BusyGuard(Arc<Core>);
+struct BusyGuard(Arc<Core>, ElectionId);
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.0.busy.send_modify(|n| *n = n.saturating_sub(1));
+        self.0.busy.send_modify(|m| {
+            if let Some(n) = m.get_mut(&self.1) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(&self.1);
+                }
+            }
+        });
     }
 }
 
@@ -255,10 +304,12 @@ impl Core {
         params
     }
 
-    /// Drops the cached matrix and CSP key of an election that needs no more checks.
+    /// Drops the cached matrix, CSP key and final packages of an election that needs no more
+    /// checks.
     pub(crate) fn forget_election(&self, eid: &ElectionId) {
         locked(&self.matrices).remove(eid);
         locked(&self.csp_keys).remove(eid);
+        locked(&self.unopenable_finals).remove(eid);
     }
 
     /// Runs `f` on the DB in the calling (blocking) thread. Refused once the node is dead.
@@ -307,31 +358,92 @@ impl Core {
     /// Opens, on the blocking pool, the stored packages of `batch` (or of every batch) that
     /// have no status yet. Runs after the ack is queued (D6.5.6).
     pub(crate) fn spawn_open(self: &Arc<Self>, eid: ElectionId, batch: Option<u32>) {
-        self.busy.send_modify(|n| *n += 1);
-        let guard = BusyGuard(self.clone());
+        self.busy.send_modify(|m| *m.entry(eid).or_default() += 1);
+        let guard = BusyGuard(self.clone(), eid);
         let core = self.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
+            #[cfg(feature = "test-hooks")]
+            if let Some((e, d)) = core.hooks.open_delay
+                && e == eid
+            {
+                std::thread::sleep(d);
+            }
             if let Err(e) = core.open_unopened(&eid, batch) {
                 tracing::warn!(election = %hex32(&eid), error = %e, "background open failed");
             }
         });
     }
 
-    /// Reads `rho_i` (`None` if destroyed) and checks it, in constant time, against the seed
-    /// commitment `g_i` of this warden's stored election key. A replaced or damaged seed file
-    /// is an error: it must never be used to open (and so mark `bad_transport`) any package.
-    pub(crate) fn load_seed(&self, row: &ElectionRow) -> Result<Option<KemSeed>, NodeError> {
+    /// The seed retention deadline (D8): `end + max_tally_deadline`, in unix seconds.
+    pub(crate) fn seed_deadline(&self, row: &ElectionRow) -> u64 {
+        row.end_time
+            .saturating_add(self.timeouts.max_tally_deadline.as_secs())
+    }
+
+    /// Past the retention deadline no seed use may start, whether or not the file is gone yet.
+    pub(crate) fn seed_expired(&self, row: &ElectionRow) -> bool {
+        now_secs() > self.seed_deadline(row)
+    }
+
+    /// Refuses once the seed is expired or recorded as destroyed (read fresh, not from `row`);
+    /// long loops over one loaded key call it between chunks.
+    pub(crate) fn check_seed_live(&self, row: &ElectionRow) -> Result<(), NodeError> {
+        if self.seed_expired(row) {
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "past end + max_tally_deadline; the seed is not used",
+            ));
+        }
+        let eid = row.election_id;
+        if self.with_db(|c| store::secrets_destroyed(c, &eid))? {
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "the election's seed is destroyed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads `rho_i` and checks it in constant time against this warden's seed commitment `g_i`.
+    /// Refused after expiry or destruction; a missing, replaced or damaged file of a live election
+    /// is an error, so such a seed never decides that a package does not open.
+    pub(crate) fn load_seed(&self, row: &ElectionRow) -> Result<KemSeed, NodeError> {
         let eid = &row.election_id;
+        let _gate = locked(&self.seed_lock);
+        self.check_seed_live(row)?;
         let Some(seed) = self.secrets.read_seed(eid)? else {
-            return Ok(None);
+            tracing::error!(election = %hex32(eid), "seed file missing for a live election; refusing to act on it");
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "seed file missing for a live election",
+            ));
         };
         let key = decode::<WardenElectionKey>(&row.election_key)?;
         if !seed_matches_commit(eid, row.my_index, &seed, &key.g) {
             tracing::error!(election = %hex32(eid), "seed file does not match the published seed commitment; refusing to use it");
             return Err(SecretError::CommitmentMismatch.into());
         }
-        Ok(Some(seed))
+        Ok(seed)
+    }
+
+    /// Destroys the seed of every election past its retention deadline (D8), however busy its
+    /// queue is; returns the elections destroyed.
+    pub(crate) fn expire_due(&self) -> Result<Vec<ElectionId>, NodeError> {
+        let horizon = now_secs().saturating_sub(self.timeouts.max_tally_deadline.as_secs());
+        let due = self.with_db(|c| store::expired_elections(c, horizon))?;
+        for eid in &due {
+            tracing::warn!(election = %hex32(eid), "past end + max_tally_deadline; destroying seed");
+            self.destroy_election(eid, None)?;
+        }
+        Ok(due)
+    }
+
+    /// When [`Core::expire_due`] has work next: the earliest retention deadline still pending.
+    pub(crate) fn next_expiry(&self) -> Result<Option<u64>, NodeError> {
+        let end = self.with_db(|c| store::earliest_live_end(c))?;
+        let mtd = self.timeouts.max_tally_deadline.as_secs();
+        Ok(end.map(|e| e.saturating_add(mtd).saturating_add(1)))
     }
 
     /// Starts the background prover of `eid` (or asks the running one for another pass). It
@@ -381,7 +493,7 @@ impl Core {
         let Some(row) = self.with_db(|c| store::election(c, eid))? else {
             return Ok(0);
         };
-        if !row.params.verified() || row.secrets_destroyed {
+        if !row.params.verified() || row.secrets_destroyed || self.seed_expired(&row) {
             return Ok(0);
         }
         let threads = self.budget.slots();
@@ -390,9 +502,6 @@ impl Core {
         if due.is_empty() {
             return Ok(0);
         }
-        let Some(seed) = self.load_seed(&row)? else {
-            return Ok(0);
-        };
         let ek = decode::<WardenElectionKey>(&row.election_key)?.ek;
         let (params, index) = (&row.params, row.my_index);
         let matrix = self.matrix(params)?;
@@ -406,15 +515,20 @@ impl Core {
                 .ok_or_else(|| Failed::Retry("package bytes missing".into()))?;
             let pkg = parse_package(params, &bytes).map_err(|e| Failed::Retry(e.to_string()))?;
             // A panicking prover is one failed attempt of this package, retried with backoff.
-            let proved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let blob = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _slot = self.budget.acquire();
+                // Loaded only once a slot is held, so the expiry check is the last word before
+                // this use; a proof already running when the seed expires may finish.
+                let seed = self
+                    .load_seed(&row)
+                    .map_err(|e| Failed::Retry(e.to_string()))?;
                 self.complaint_blob(prover.as_ref(), params, &matrix, index, &seed, &ek, &pkg)
+                    .map_err(|e| match e {
+                        ComplaintError::Opens => Failed::Opens,
+                        e => Failed::Retry(e.to_string()),
+                    })
             }))
-            .map_err(|_| Failed::Retry("complaint prover panicked".into()))?;
-            let blob = proved.map_err(|e| match e {
-                ComplaintError::Opens => Failed::Opens,
-                e => Failed::Retry(e.to_string()),
-            })?;
+            .map_err(|_| Failed::Retry("complaint prover panicked".into()))??;
             if blob.len() > MAX_COMPLAINT_PROOF_BYTES {
                 return Err(Failed::Retry("proof over MAX_COMPLAINT_PROOF_BYTES".into()));
             }
@@ -473,8 +587,8 @@ impl Core {
         prove_complaint(prover, params, matrix, index, seed, ek, pkg)
     }
 
-    /// Opens every unopened package of `batch` (or all) and persists only `ok | bad_transport`
-    /// (D8: shares and `K_i` stay in zeroizing memory). Without a seed nothing can be opened.
+    /// Opens the unopened packages of `batch` (or all) and persists only `ok | bad_transport` (D8):
+    /// nothing after expiry or destruction, an error for a live election without a usable seed.
     /// In a verified election each package that does not open is queued for a complaint.
     pub(crate) fn open_unopened(
         self: &Arc<Self>,
@@ -484,21 +598,30 @@ impl Core {
         let Some(row) = self.with_db(|c| store::election(c, eid))? else {
             return Ok(());
         };
-        let Some(seed) = self.load_seed(&row)? else {
+        if row.secrets_destroyed || self.seed_expired(&row) {
             return Ok(());
-        };
-        let dk = KemDecapsKey::from_seed(&seed);
-        drop(seed);
-        let matrix = self.matrix(&row.params)?;
+        }
+        let mut key: Option<(KemDecapsKey, Arc<Matrix>)> = None;
         loop {
             let rows = self.with_db(|c| store::unopened(c, eid, batch, OPEN_CHUNK))?;
             if rows.is_empty() {
                 return Ok(());
             }
+            self.check_seed_live(&row)?;
+            // The seed is read only when a package waits for it.
+            let (dk, matrix) = match &key {
+                Some(k) => k,
+                None => {
+                    let seed = self.load_seed(&row)?;
+                    let dk = KemDecapsKey::from_seed(&seed);
+                    drop(seed);
+                    key.insert((dk, self.matrix(&row.params)?))
+                }
+            };
             let mut results = Vec::with_capacity(rows.len());
             for p in rows {
                 let t = Instant::now();
-                let ok = check_one(&row.params, &matrix, row.my_index, &dk, &p.bytes);
+                let ok = check_one(&row.params, matrix, row.my_index, dk, &p.bytes);
                 self.metrics.opened(t.elapsed());
                 let status = if ok { Status::Ok } else { Status::BadTransport };
                 results.push((p.batch_no, p.position, p.digest, status));
@@ -598,11 +721,13 @@ impl<A: HubApi> Node<A> {
                 provers: Mutex::default(),
                 prover_events: watch::Sender::new(0),
                 proving_at_close: Mutex::default(),
+                unopenable_finals: Mutex::default(),
                 checked_complaints: Mutex::default(),
                 timeouts,
                 metrics: Metrics::default(),
                 dead: watch::Sender::new(false),
-                busy: watch::Sender::new(0),
+                busy: watch::Sender::new(HashMap::new()),
+                seed_lock: Mutex::default(),
                 #[cfg(feature = "test-hooks")]
                 hooks: hooks::NodeHooks::default(),
                 #[cfg(feature = "test-hooks")]
@@ -622,7 +747,7 @@ impl<A: HubApi> Node<A> {
         trusted: TrustedWardens,
         timeouts: NodeTimeouts,
     ) -> Result<Node<A>, NodeError> {
-        std::fs::create_dir_all(data_dir)?;
+        identity::create_data_dir(data_dir)?;
         let db = store::open(&data_dir.join(DB_FILE))?;
         let secrets = SecretStore::open(data_dir)?;
         Ok(Node::new(sk, db, secrets, api, trusted, timeouts))
@@ -708,10 +833,17 @@ impl<A: HubApi> Node<A> {
         self.core.is_dead()
     }
 
-    /// Resolves when no background open task is running (preflight F20).
+    /// Resolves when no background open task is running (preflight F20); for shutdown.
     pub async fn idle(&self) {
         let mut rx = self.core.busy.subscribe();
-        let _ = rx.wait_for(|n| *n == 0).await;
+        let _ = rx.wait_for(|m| m.is_empty()).await;
+    }
+
+    /// Resolves when no background open task of `eid` is running: another election's load
+    /// never delays this one's close (SPEC.md "Tally").
+    pub async fn idle_for(&self, eid: &ElectionId) {
+        let mut rx = self.core.busy.subscribe();
+        let _ = rx.wait_for(|m| !m.contains_key(eid)).await;
     }
 
     /// Handles one hub push and returns the response message (the session layer adds the push
