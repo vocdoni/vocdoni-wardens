@@ -236,3 +236,15 @@ fn census_mode_refuses_a_credential_and_another_weight() {
         Err(AdmissionError::WeightMismatch)
     );
 }
+
+/// A forged credential is refused before the voter signature is looked at, so an envelope with
+/// both wrong reports `BadCredential`.
+#[test]
+fn the_credential_is_checked_before_the_voter_signature() {
+    let mut c = csp(false);
+    let mut env = c.honest(0, 1);
+    env.voter_sig[0] ^= 1;
+    assert_eq!(c.refusal(&env), AdmissionError::BadVoterSignature);
+    env.csp_sig.as_mut().unwrap()[0] ^= 1;
+    assert_eq!(c.refusal(&env), AdmissionError::BadCredential);
+}

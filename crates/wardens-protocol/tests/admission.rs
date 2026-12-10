@@ -181,3 +181,68 @@ fn a_warden_checks_no_proof_in_an_unverified_batch() {
     check_batch(&c.params, Some(&c.census), Some(&NoProofValidator), &batch).unwrap();
     assert_eq!(c.census.weight(&voter_id(&c.envs[0].voter_pk)), Some(1));
 }
+
+/// The header and census checks come before the body parse: an outsider with a malformed body is
+/// `NotInCensus`, and a member's malformed body is still `Malformed`.
+#[test]
+fn header_checks_precede_the_body_parse() {
+    let mut c = case(false);
+    // A t1 word of all ones is not a canonical field element, so the body parse refuses it.
+    let at = wardens_protocol::package::HEADER_LEN + 1088 + 10_240;
+    let mut member = c.envs[1].clone();
+    member.package[at..at + 8].fill(0xFF);
+    assert_eq!(
+        check_envelope(&c.params, Some(&c.census), c.validator, &member),
+        Err(AdmissionError::Malformed)
+    );
+    let vid = voter_id(c.outsider.public_key().as_bytes());
+    let mut pkg = build_package(&c.f.verified, &c.f.matrix, &vid, 1, &[1], &mut c.f.rng).unwrap();
+    pkg[at..at + 8].fill(0xFF);
+    let outsider = BallotEnvelope::sign(pkg, &c.outsider, &mut c.f.rng).unwrap();
+    assert_eq!(
+        check_envelope(&c.params, Some(&c.census), c.validator, &outsider),
+        Err(AdmissionError::NotInCensus)
+    );
+}
+
+fn junk_envelope(proof_len: usize) -> BallotEnvelope {
+    BallotEnvelope {
+        version: 1,
+        package: vec![],
+        voter_pk: vec![],
+        voter_sig: vec![],
+        validity_proof: Some(vec![0; proof_len]),
+        csp_sig: None,
+    }
+}
+
+/// A batch over `MAX_BATCH_BYTES` is refused whatever its content; at the limit it is checked.
+#[test]
+fn a_batch_over_the_byte_limit_is_refused() {
+    use wardens_protocol::wire::{MAX_BATCH_BYTES, batch_bytes};
+    let c = case(false);
+    let base = batch_bytes(&[junk_envelope(0)]);
+    let at_limit = junk_envelope(MAX_BATCH_BYTES - base);
+    assert_eq!(batch_bytes(&[at_limit.clone()]), MAX_BATCH_BYTES);
+    assert!(matches!(
+        check_batch(&c.params, Some(&c.census), None, &[at_limit]),
+        Err(BatchCheckError::Refused { position: 0, .. })
+    ));
+    let over = junk_envelope(MAX_BATCH_BYTES - base + 1);
+    assert_eq!(
+        check_batch(&c.params, Some(&c.census), None, &[over]),
+        Err(BatchCheckError::TooLarge {
+            bytes: MAX_BATCH_BYTES + 1
+        })
+    );
+}
+
+#[test]
+fn check_batch_digests_returns_the_package_digests_in_order() {
+    use wardens_protocol::admission::check_batch_digests;
+    use wardens_protocol::package::pkg_digest;
+    let c = case(false);
+    let d = check_batch_digests(&c.params, Some(&c.census), None, &c.envs).unwrap();
+    let want: Vec<_> = c.envs.iter().map(|e| pkg_digest(&e.package)).collect();
+    assert_eq!(d, want);
+}

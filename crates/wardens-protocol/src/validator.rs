@@ -56,5 +56,6 @@ impl BallotValidator for NoProofValidator {
     }
 }
 
-/// Most threads a batch check verifies ballot proofs on (fewer on a smaller machine).
-pub const MAX_PROOF_THREADS: usize = 8;
+/// Ceiling of the threads a batch check verifies ballot proofs on; `parallel::threads` takes the
+/// smaller of it and the machine's parallelism, so a large host does not oversubscribe memory.
+pub const MAX_PROOF_THREADS: usize = 32;
