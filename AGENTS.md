@@ -26,7 +26,7 @@ runs without TLS and must not be used for a real election.
 | `crates/wardens-node` | The warden: session, custody (`custody.rs`), catch-up, ceremony, tally, proving budget, secrets, sqlite store. Binary `warden` |
 | `crates/wardens-sdk` | Organizer, voter, sequencer and verifier clients |
 | `crates/csp` | The credential service provider library (conditions, issuer, store) |
-| `crates/wardens-ballot` | Ballot modes, policy and `ballot_rules`, packing, witness encoding; no Plonky3 |
+| `crates/wardens-ballot` | Ballot modes, policy and `ballot_rules`, packing, witness encoding, and the native `keccak_ref.rs` and `rq_ref.rs` references that only `wardens-complaint` uses; no Plonky3 |
 | `crates/wardens-circuit` | The ballot STARK: tables, statement, prover, verifier, `StarkValidator`, voter prover. `STATEMENT.md` is its exact statement |
 | `crates/wardens-complaint` | The complaint proof and its `README.md` |
 | `crates/wardens-wasm` | The WASM ballot prover, `run.mjs` and `kat.mjs` harnesses, examples `fixture`, `native`, `verify` |
@@ -34,6 +34,7 @@ runs without TLS and must not be used for a real election.
 | `crates/wardens-sim` | Simulator and load tester. Binary `wardens-sim` |
 | `crates/wardens-e2e`, `crates/wardens-e2e-verified` | End-to-end tests on real hubs and wardens |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 minus its Poseidon files (`UPSTREAM.md`) |
+| `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md` (`UPSTREAM.md`, `upstream-src.diff`) |
 | `scripts/` | `wasm-kat.sh`, `wasm-bench.sh`, `fields-bench.sh`, `check-vendor.sh` |
 
 `docs/` (git-ignored) and `.delivery/` (excluded in `.git/info/exclude`) hold local notes and
@@ -55,7 +56,7 @@ cargo build --release --workspace --locked      # everything
 cargo test --release --workspace --locked       # every test (about 920 pass, 4 ignored)
 cargo test --release -p <crate> --locked        # one crate
 scripts/wasm-kat.sh                             # lattice known answers under wasm32 (Node)
-scripts/check-vendor.sh                         # vendored p3-goldilocks equals upstream minus Poseidon
+scripts/check-vendor.sh                         # each vendored crate equals upstream plus its recorded diff
 ```
 
 Gotchas:
@@ -98,15 +99,20 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 - **Post-quantum only.** No elliptic curves, no pairings and no Poseidon or Poseidon2, in the
   protocol or in the proof stack. `crates/wardens-circuit/tests/lockfile.rs`
   (`no_poseidon_in_lockfile`) fails if `poseidon` appears in `Cargo.lock`, and
-  `scripts/check-vendor.sh` checks the vendored `p3-goldilocks`. Check any new dependency's tree.
+  `scripts/check-vendor.sh` checks both vendored crates against upstream. Check any new
+  dependency's tree.
 - **Constant time on secrets.** In `wardens-crypto` the field arithmetic, the NTT, the sampler's
   table scan, seed derivation, opening sums and every comparison of secret-derived values have no
-  secret-dependent branch, table index or early exit (`subtle`, `ct_eq`). Secrets are zeroized
-  (`zeroize`, `Zeroizing`, `h_secret`). The STARK provers are not constant time; do not claim it.
+  secret-dependent branch, table index or early exit (`subtle`, `ct_eq`). `Fp::pow` and
+  `Fp::inverse` are variable time: give them public inputs only. Secrets are zeroized (`zeroize`,
+  `Zeroizing`, `h_secret`). The STARK provers are not constant time; do not claim it.
 - **Strict canonical decoders.** Decoders return a typed error (`DecodeError` in
   `wardens-protocol`) and never panic: exact length, no trailing bytes, canonical field elements,
-  the current version byte only. Proofs above 8 MiB are refused before decoding. Keep the fuzz
-  tests (`decoders_fuzz.rs`) passing.
+  the current version byte only. Postcard values must re-encode to the same bytes
+  (`wardens_protocol::wire::decode`; the proof decoders do the same). Proofs above 4 MiB
+  (`MAX_PROOF_BYTES`) are refused before decoding, and decoding a proof may build at most
+  `DECODE_MEMORY_PER_BYTE` (3) bytes per proof byte. Keep the fuzz tests (`decoders_fuzz.rs`)
+  passing.
 - **Fresh version bytes on any format change.** The constants live in:
   `wardens_protocol::wire::PROTOCOL_VERSION`, `wardens_protocol::params::PARAMS_VERSION`,
   `wardens_protocol::package::{PACKAGE_VERSION, ENVELOPE_VERSION}`,
@@ -124,7 +130,9 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
   `DST_KAT` in `wardens_crypto::lattice`; the seed header `0x76 0x02 0x06 i`
   (`wardens_crypto::hash::seed_header`); `"vocdoni-wardens-stark v1 params"`,
   `"vocdoni-wardens-stark v1 ballot rules"` and `"vocdoni-wardens-stark v1 setup"` in the STARK
-  crates. A new hash or signature gets a new tag; an existing one is never reused or edited.
+  crates, which also use the hedge tags `stark-hedge` and `ballot-hedge` of `wardens_protocol::tags`.
+  A new hash or signature gets a new tag; an existing one is never reused or edited, and a retired
+  one (`organizer-request/close`) stays in `tags` so it is never taken again.
 - **No `unwrap` or panics on untrusted input.** Every crate has `#![forbid(unsafe_code)]`. `csp`,
   `wardens-crypto`, `wardens-protocol`, `wardens-hub`, `wardens-node` and `wardens-sdk` also
   `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)` outside
@@ -183,8 +191,11 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
   admission) and `test-complaints` in `wardens-protocol`. Keep every new hook behind them.
 - Release binaries carry no test hooks. CI builds `wardens-hub`, `warden`, `wardens-sim`,
   `wardens-hub-verified` and `warden-verified` and fails if `strings` finds any of
-  `AfterCustodyOffer`, `AfterPackagesStored`, `tamper_partial`, `ignore_ceremony`, `capture_seed`
-  or `skip_admission`. Add a new hook's name to that check.
+  `AfterCustodyOffer`, `AfterPackagesStored`, `tamper_partial`, `ignore_ceremony`, `capture_seed`,
+  `skip_admission` or `open_delay`. Add a new hook's name to that check.
 - The trusted warden list is local configuration, never taken from the hub. Keep it that way in
   any new client code.
+- A hub creates elections only for the organizer keys of its allowlist (`--organizers`, or
+  `HubConfig::organizers`). `--allow-any-organizer` is for development and tests; never make it a
+  default.
 - The proof provers are not constant time: run them where no timing or cache observer sits.

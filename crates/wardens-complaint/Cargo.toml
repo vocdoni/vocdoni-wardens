@@ -32,7 +32,7 @@ zeroize.workspace = true
 wardens-circuit = { workspace = true, features = ["security", "test-utils"] }
 # The independent implementation the tests cross-check against; `hazmat` for its deterministic
 # encapsulation. Not a library dependency.
-ml-kem = { version = "=0.3.4", features = ["zeroize", "hazmat"] }
+ml-kem = { version = "=0.3.7", features = ["zeroize", "hazmat"] }
 rand.workspace = true
 
 [features]

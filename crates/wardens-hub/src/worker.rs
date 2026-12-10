@@ -106,10 +106,6 @@ pub enum ElectionCmd {
     Tick,
 }
 
-/// Counted packages read per store call while the commitment sums are built (about 15 MB at
-/// nu = 5); each chunk is parsed on several threads.
-const SUMS_CHUNK: usize = 256;
-
 /// Commands queued for one worker besides batches. Senders never wait (`try_send`): a full queue
 /// answers `Busy` to a warden, drops a tick, and makes a close wait (backpressure).
 pub const WORKER_QUEUE: usize = 1024;
@@ -267,6 +263,9 @@ struct Worker {
     freeze_stored: bool,
     /// The counted set computed at the freeze, until the commitment sums use it.
     counted: Option<Arc<Vec<LoggedPackage>>>,
+    /// The commitment sums of every logged package, as last committed; `None` until loaded, and
+    /// after a failed commit, whose outcome only the store knows.
+    running: Option<CommitmentSums>,
 }
 
 /// What every Ready and complaint of a verified election is checked against.
@@ -343,6 +342,7 @@ impl Worker {
             sums: None,
             freeze_stored: false,
             counted: None,
+            running: None,
         }))
     }
 
@@ -1425,6 +1425,38 @@ impl Worker {
         }
     }
 
+    /// The running commitment sums with `batch`'s packages added, for its commit to store
+    /// (SPEC.md "Commitment sums"); loaded from the store the first time.
+    async fn running_with(
+        &mut self,
+        batch: Arc<AdmittedBatch>,
+    ) -> Result<CommitmentSums, HubError> {
+        let base = match &self.running {
+            Some(s) => s.clone(),
+            None => {
+                let params = self.params.clone();
+                self.app
+                    .db
+                    .query(move |c| store::running_sums(c, &params))
+                    .await?
+            }
+        };
+        let params = self.params.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut sums = base;
+            for env in &batch.envelopes {
+                let pkg = parse_package(&params, &env.package)
+                    .map_err(|_| HubStoreError::Corrupt("admitted package"))?;
+                sums.add(&pkg)
+                    .map_err(|_| HubStoreError::Corrupt("admitted package"))?;
+            }
+            Ok::<_, HubStoreError>(sums)
+        })
+        .await
+        .map_err(|e| HubError::Join(e.to_string()))?
+        .map_err(HubError::from)
+    }
+
     async fn commit(
         &mut self,
         inf: InFlight,
@@ -1445,16 +1477,27 @@ impl Worker {
         let (eid, now, cap) = (self.eid, now_ms(), self.params.voter_cap());
         let (batch_no, d_b) = (inf.batch_no, inf.d_b);
         let c2 = cert.clone();
-        let r = self
-            .app
-            .db
-            .write(move |c| {
-                let dropped = store::commit_batch(c, &eid, &inf, &c2, &log_head, now, cap)?;
-                Ok((dropped, store::warden_flags(c, &eid)?))
-            })
-            .await;
+        let r = match self.running_with(inf.batch.clone()).await {
+            Ok(running) => {
+                let sums = running.encode();
+                self.app
+                    .db
+                    .write(move |c| {
+                        let dropped =
+                            store::commit_batch(c, &eid, &inf, &c2, &log_head, now, cap, &sums)?;
+                        Ok((dropped, store::warden_flags(c, &eid)?))
+                    })
+                    .await
+                    .map(|r| (r, running))
+            }
+            Err(e) => Err(e),
+        };
+        if r.is_err() {
+            self.running = None;
+        }
         match r {
-            Ok((dropped, flags)) => {
+            Ok(((dropped, flags), running)) => {
+                self.running = Some(running);
                 self.strikes = flags.into_iter().map(|(i, f)| (i, f.0)).collect();
                 tracing::info!(election = %self.eid_hex(), batch_no, k = cert.k, "batch committed");
                 let _ = reply.send(Ok(BatchCommittedResponse {
@@ -2225,7 +2268,7 @@ impl Worker {
 
     /// The counted set of the hub's own log and the frozen `X`, its digest and its commitment
     /// sums: built once per election, from the counted set of the freeze when this worker froze,
-    /// reading the counted packages a chunk at a time on a read connection.
+    /// as the running sums minus the logged packages outside the counted set.
     async fn commitment_sums(&mut self) -> Result<(Digest, Arc<CommitmentSums>), HubError> {
         if let Some(s) = &self.sums {
             return Ok(s.clone());
@@ -2241,38 +2284,12 @@ impl Worker {
             ),
         };
         let digest = counted_set_digest(&eid, &counted);
-        let mut sums = CommitmentSums::new(&self.params);
-        for chunk in counted.chunks(SUMS_CHUNK) {
-            let chunk = chunk.to_vec();
-            let bytes = self
-                .app
-                .db
-                .query(move |c| {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    store::counted_package_bytes(c, &eid, &chunk, |b| {
-                        out.push(b.to_vec());
-                        Ok(())
-                    })?;
-                    Ok(out)
-                })
-                .await?;
-            let (params, mut acc) = (self.params.clone(), sums);
-            sums = tokio::task::spawn_blocking(move || {
-                let threads = wardens_protocol::parallel::threads(
-                    wardens_protocol::validator::MAX_PROOF_THREADS,
-                );
-                let parsed =
-                    wardens_protocol::parallel::map(&bytes, threads, |b| parse_package(&params, b));
-                for pkg in parsed {
-                    let pkg = pkg.map_err(|_| HubStoreError::Corrupt("logged package"))?;
-                    acc.add(&pkg)
-                        .map_err(|_| HubStoreError::Corrupt("logged package"))?;
-                }
-                Ok::<_, HubStoreError>(acc)
-            })
-            .await
-            .map_err(|e| HubError::Join(e.to_string()))??;
-        }
+        let params = self.params.clone();
+        let sums = self
+            .app
+            .db
+            .query(move |c| store::counted_sums(c, &params, &counted))
+            .await?;
         #[cfg(feature = "test-hooks")]
         self.app
             .sums_built

@@ -9,8 +9,10 @@ use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::complaint::{Ready, complaint_digest};
 use wardens_protocol::counted::{CountedProof, CountedTree, level_widths, prove_with};
-use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, FreezeRequest};
-use wardens_protocol::package::{BallotEnvelope, header_cast_at};
+use wardens_protocol::freeze::{
+    Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
+};
+use wardens_protocol::package::{BallotEnvelope, header_cast_at, parse_package};
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -137,6 +139,13 @@ CREATE TABLE IF NOT EXISTS results (
 
 -- Validity proofs of verified elections, one row per package, kept out of the `log_packages`
 -- rows that admission scans.
+-- The commitment sums of every logged package (CommitmentSums::encode), rewritten by each
+-- commit_batch; the close subtracts the logged packages it does not count.
+CREATE TABLE IF NOT EXISTS running_sums (
+    election_id BLOB PRIMARY KEY REFERENCES elections(election_id),
+    sums        BLOB NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS log_proofs (
     election_id BLOB NOT NULL,
     batch_no    INTEGER NOT NULL,
@@ -1876,8 +1885,10 @@ pub fn cap_refusals(
 
 /// Appends the batch in flight to the log in one IMMEDIATE transaction; `InvalidState` and no
 /// insert unless the state is `ready`, no manifest exists and `batch_no` is next (D7.0), and
-/// `VoterCap` unless the logged voters stay within `cap`. Returns the held packages its voters
+/// `VoterCap` unless the logged voters stay within `cap`. `running_sums` (the encoded sums of the
+/// log with this batch) is stored in the same transaction. Returns the held packages its voters
 /// superseded.
+#[allow(clippy::too_many_arguments)]
 pub fn commit_batch(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1886,6 +1897,7 @@ pub fn commit_batch(
     log_head: &Digest,
     now: i64,
     cap: u32,
+    running_sums: &[u8],
 ) -> Result<Vec<Digest>, HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let state = state_of(&tx, eid)?;
@@ -1982,9 +1994,80 @@ pub fn commit_batch(
             return Err(HubStoreError::Corrupt("voter_count"));
         }
     }
+    tx.execute(
+        "INSERT INTO running_sums (election_id, sums) VALUES (?1, ?2)
+         ON CONFLICT (election_id) DO UPDATE SET sums = excluded.sums",
+        params![eid.as_slice(), running_sums],
+    )?;
     let dropped = settle_quarantine(&tx, eid, &inflight.batch.digests, &logged_casts)?;
     tx.commit()?;
     Ok(dropped)
+}
+
+/// The commitment sums of every logged package, as the last commit stored them; empty before
+/// the first commit.
+pub fn running_sums(
+    conn: &Connection,
+    params: &ElectionParams,
+) -> Result<CommitmentSums, HubStoreError> {
+    let stored: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT sums FROM running_sums WHERE election_id = ?1",
+            params![params.election_id.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match stored {
+        Some(b) => {
+            CommitmentSums::decode(params, &b).map_err(|_| HubStoreError::Corrupt("running sums"))
+        }
+        None => Ok(CommitmentSums::new(params)),
+    }
+}
+
+/// Logged packages read per store call while the close subtracts them; each chunk is parsed on
+/// several threads.
+const SUMS_CHUNK: usize = 256;
+
+/// The commitment sums of `counted`: the running sums less every logged package outside it
+/// (superseded or excluded), so only those are read. Refused as `Corrupt` unless the running
+/// sums count the whole log and `counted` is part of it.
+pub fn counted_sums(
+    conn: &Connection,
+    params: &ElectionParams,
+    counted: &[LoggedPackage],
+) -> Result<CommitmentSums, HubStoreError> {
+    let eid = &params.election_id;
+    let mut sums = running_sums(conn, params)?;
+    let logged = logged_packages(conn, eid)?;
+    if sums.count() != logged.len() as u64 {
+        return Err(HubStoreError::Corrupt("running sums"));
+    }
+    let keep: std::collections::HashSet<(u32, u32)> =
+        counted.iter().map(|p| (p.batch_no, p.position)).collect();
+    let dropped: Vec<LoggedPackage> = logged
+        .into_iter()
+        .filter(|p| !keep.contains(&(p.batch_no, p.position)))
+        .collect();
+    let threads =
+        wardens_protocol::parallel::threads(wardens_protocol::validator::MAX_PROOF_THREADS);
+    for chunk in dropped.chunks(SUMS_CHUNK) {
+        let mut bytes = Vec::with_capacity(chunk.len());
+        counted_package_bytes(conn, eid, chunk, |b| {
+            bytes.push(b.to_vec());
+            Ok(())
+        })?;
+        let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| parse_package(params, b));
+        for pkg in parsed {
+            let pkg = pkg.map_err(|_| HubStoreError::Corrupt("logged package"))?;
+            sums.sub(&pkg)
+                .map_err(|_| HubStoreError::Corrupt("logged package"))?;
+        }
+    }
+    if sums.count() != counted.len() as u64 {
+        return Err(HubStoreError::Corrupt("counted set"));
+    }
+    Ok(sums)
 }
 
 fn entry_from_row(

@@ -37,7 +37,7 @@ encapsulation key `ek` (so `A = INTT(ExpandA(ρ))`, `t = INTT(t̂)` in coefficie
    `SHAKE256(76 02 06 i || K' || ctx)[0..32] = s` (the kind byte is `wardens_crypto::SHAKE_KIND_SEED`).
    `Malformed`: `eqC = 0`.
 
-Why this is what the warden's decapsulation gives: FIPS 203 Decaps (Algorithm 18, ml-kem 0.3.4
+Why this is what the warden's decapsulation gives: FIPS 203 Decaps (Algorithm 18, ml-kem 0.3.7
 `decapsulate`) returns `K'` when `c' = ct` and `J(z || ct)` otherwise. A seed claim says the warden's key is
 `K'` and `s` is the seed `wardens_crypto::lattice_seed` derives from it. A malformed claim says `ct` is not
 an encryption the warden's key re-encrypts; its fallback key `J(z || ct)` is never computed, proved or
@@ -247,7 +247,7 @@ proof must be zero knowledge on its own:
 
 ## Wire format
 
-`COMPLAINT_PROOF_VERSION (0xC5) || postcard(BatchProof)`, never a ballot version (`0xB4`); the ballot
+`COMPLAINT_PROOF_VERSION (0xC5) || postcard(BatchProof)`, never a ballot version (`0xB5`); the ballot
 rules digest names it (`wardens_ballot::params::PROOF_SUITE[1]`). The 4 MiB cap applies before decoding (a complaint blob, claim and proof, is capped at 4 MiB + 33 bytes
 in `wardens_protocol::wire`); any
 other version, trailing or missing bytes, and
@@ -284,7 +284,7 @@ and 15 KB of the proof (measured at 22 queries).
 `cargo test --release -p wardens-complaint`. Release only: debug builds check the
 constraints in the prover, which panics first.
 
-- ml-kem differentials (ml-kem 0.3.4 is a dev-dependency only, so library users do not get its
+- ml-kem differentials (ml-kem 0.3.7 is a dev-dependency only, so library users do not get its
   `hazmat` API): compress and decompress against the rational FIPS roundings for every residue
   (ties of Decompress included); NTT round trip and FIPS zetas; KeyGen from `d` re-encodes ml-kem's `ek`,
   natively and from the circuit's KeyGen rows and CBD slots (`keygen_rows_match_ml_kem`);
@@ -292,7 +292,7 @@ constraints in the prover, which panics first.
   ml-kem's on the differential ciphertexts (valid, a bit flipped in `c1` and in `c2`, all zero, all `0xFF`,
   Decompress ties 512 and 8, valid for another key, random); in the circuit, the trace's `eqC` and the
   G row's `K'` against ml-kem's Decaps on the same ciphertexts; T_hash's rows against the sha3, shake and
-  wardens crates. No ACVP or Wycheproof vectors: ml-kem 0.3.4's `tests/wycheproof.rs` reads them from
+  wardens crates. No ACVP or Wycheproof vectors: ml-kem 0.3.7's `tests/wycheproof.rs` reads them from
   `../thirdparty/wycheproof`, which the published crate does not ship, and none are on this machine.
 - Protocol: an honest ciphertext gives the seed `wardens_crypto::lattice_seed` derives from ml-kem's
   Decaps, a garbage one (and the tie and all-`0xFF` ones) a malformed claim; every other public input
@@ -305,7 +305,7 @@ constraints in the prover, which panics first.
   ballot opens.
 - Bits: `security_report_meets_thresholds` computes both relations from the real AIRs, the setup's
   packed lookups and the deployed grinding, asserts finite conjectured `≥ 100` and proven list-decoding
-  `≥ 59` bits, checks the measured quotient chunks against a proof's, and fails with one FRI query fewer;
+  `≥ 100` bits, checks the measured quotient chunks against a proof's, and fails with one FRI query fewer;
   `complaint_keeps_100_bits` pins 100 proven bits at the 45 queries and the 14-bit PoW, and fails with a query or the PoW short. These are
   individual-proof classical estimates, not joint-extraction, election-wide or quantum guarantees.
 - A negative test per group, each with a kill test showing the cheat verifies once that group is off;

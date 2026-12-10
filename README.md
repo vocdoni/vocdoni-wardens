@@ -24,7 +24,8 @@ specifies how it works.
 - An aggregate check in every election: each published sum must open the public commitment sum.
 - Verified elections: a zero-knowledge ballot STARK (Plonky3, in WASM or natively) per ballot, and
   exclusions only with a zero-knowledge complaint proof.
-- Census or CSP eligibility, public weights, revotes (the last ballot counts) and a voter cap.
+- Census or CSP eligibility, public weights, revotes (the ballot with the latest signed cast time
+  counts) and a voter cap.
 - Voter receipts: `verify_ballot_counted` answers "my ballot was counted" from public data.
 - Custody: wardens store and sign for every batch, and a restarted warden catches up and checks.
 
@@ -97,6 +98,12 @@ The hub reads a registry file and each warden reads a trusted list, both one war
 `<SLH-DSA public key hex> <display name>`. The registry only tells the hub which wardens may
 connect; the trusted list is the trust anchor of wardens and SDK clients, so keep them separate.
 
+The hub also needs to know who may create elections. `--organizers <file>` takes one hex ML-DSA-65
+organizer public key per line (`#` starts a comment); `--allow-any-organizer` lets any key create
+elections and is for development and tests only. Without either the hub runs but refuses every
+election. The demo below uses `--allow-any-organizer`, since the SDK example makes a fresh organizer
+key.
+
 ```sh
 D=/tmp/wardens-demo; mkdir -p $D
 for i in 1 2 3; do
@@ -104,15 +111,18 @@ for i in 1 2 3; do
 done | awk '{print $1" warden-"NR}' > $D/trusted.txt
 cp $D/trusted.txt $D/registry.txt
 
-target/release/wardens-hub --listen 127.0.0.1:8700 --data-dir $D/hub --registry $D/registry.txt &
+target/release/wardens-hub --listen 127.0.0.1:8700 --data-dir $D/hub --registry $D/registry.txt \
+  --allow-any-organizer &    # production: --organizers organizers.txt
 for i in 1 2 3; do
   target/release/warden run --data-dir $D/w$i --hub http://127.0.0.1:8700 --trusted $D/trusted.txt &
 done
 curl http://127.0.0.1:8700/v1/health
 ```
 
-Both binaries stop gracefully on SIGINT or SIGTERM. The hub's timers and queue limits are flags
-(`wardens-hub --help`, [Election states](SPEC.md#24-election-states)). Elections are created
+Both binaries stop gracefully on SIGINT or SIGTERM. The hub's timers, queue limits, organizer
+allowlist and live-election caps (`--max-live-elections-per-organizer`, default 16, and
+`--max-live-elections`, default 1,000) are flags (`wardens-hub --help`,
+[Election states](SPEC.md#24-election-states), [Limits](SPEC.md#155-limits)). Elections are created
 through [the SDK](#using-the-sdk); there is no CLI for that besides the simulator. A new release
 refuses an old database, so start it from a new data directory, and never replace a warden while
 an election it serves is live ([versions](SPEC.md#132-signals-timeouts-and-versions)).
@@ -132,9 +142,10 @@ D=/tmp/wardens-verified-demo; mkdir -p $D
 for i in 1 2 3; do target/release/warden-verified keygen --data-dir $D/w$i; done \
   | awk '{print $1" warden-"NR}' > $D/trusted.txt     # `<slh_pk hex> <name>` per line
 cp $D/trusted.txt $D/registry.txt                     # the hub registry, same format
+echo "<organizer ML-DSA-65 public key hex>" > $D/organizers.txt  # who may create elections
 
 target/release/wardens-hub-verified --listen 127.0.0.1:8700 --data-dir $D/hub \
-  --registry $D/registry.txt --policy-dir $D/hub/policies \
+  --registry $D/registry.txt --organizers $D/organizers.txt --policy-dir $D/hub/policies \
   --ready-deadline-secs 1800 --tally-deadline-secs 3600 &
 for i in 1 2 3; do
   target/release/warden-verified run --data-dir $D/w$i --hub http://127.0.0.1:8700 \
@@ -149,7 +160,9 @@ target/release/warden-verified policy --file <election id hex>.policy  # what th
 
 `crates/wardens-verified/tests/smoke.rs` runs one verified election on these entry points.
 [Verified binaries](SPEC.md#133-verified-binaries-and-policy-files) lists the extra flags and policy
-rules; size `--proving-slots` and the deadlines from [The residual](SPEC.md#105-the-residual).
+rules; size `--proving-slots` and the deadlines from [The residual](SPEC.md#105-the-residual). The
+tally deadline can be extended by the organizer up to 24 h after the close or the end, a protocol
+constant (`MAX_TALLY_DEADLINE`) that the hub and the wardens share, so neither has a flag for it.
 
 ## CSP credentials and CSP elections
 
@@ -226,7 +239,10 @@ async fn election(trusted_file: &str) -> Result<(), Box<dyn std::error::Error>> 
 ```
 
 Verified elections use `verify_verified_election` and, for a voter's receipt,
-`verify_ballot_counted`; `crates/wardens-e2e-verified/tests/verified.rs` shows the whole flow.
+`verify_ballot_counted_online` (or `verify_ballot_counted` on fetched data);
+`crates/wardens-e2e-verified/tests/verified.rs` shows the whole flow. The online verifiers run their
+CPU-heavy steps under `tokio::task::block_in_place`, so call them on a multi-thread Tokio runtime
+(`#[tokio::main]` is one); on a current-thread runtime they block it while they verify.
 
 ## Tests and benchmarks
 
@@ -251,9 +267,11 @@ tests in release. CI (`.github/workflows/ci.yml`) runs lint, the unit and integr
 end-to-end tests, the STARK and verified-mode tests, a release build with a simulator smoke run,
 and the wasm32 build with its known answers.
 
-`scripts/wasm-bench.sh` fails if the cold WASM call takes more than 15 s, the proof exceeds 8 MiB or
-the WASM memory exceeds 1 GiB (`WASM_BENCH_REPORT_ONLY=1` reports instead); it prints the memory.
-[Costs and benchmarks](SPEC.md#14-costs-and-benchmarks) has the measured numbers.
+`scripts/wasm-bench.sh` fails if the cold WASM call takes more than 15 s, the proof exceeds 4 MiB
+(`MAX_PROOF_BYTES`, the cap the hub and the wardens enforce) or the WASM memory exceeds 1 GiB
+(`WASM_BENCH_REPORT_ONLY=1` reports instead); it prints the memory.
+[Costs and benchmarks](SPEC.md#14-costs-and-benchmarks) has the measured numbers, which
+BENCHMARK.md refreshes.
 
 ## Crates
 
@@ -274,8 +292,9 @@ the WASM memory exceeds 1 GiB (`WASM_BENCH_REPORT_ONLY=1` reports instead); it p
 | `wardens-verified` | The verified-mode binaries `wardens-hub-verified` and `warden-verified` |
 | `wardens-e2e-verified` | End-to-end tests of verified elections |
 
-`vendor/p3-goldilocks` is `p3-goldilocks` 0.8.0 without its Poseidon files, checked by
-`scripts/check-vendor.sh`.
+`vendor/p3-goldilocks` is `p3-goldilocks` 0.8.0 without its Poseidon files, and
+`vendor/p3-batch-stark` is `p3-batch-stark` 0.8.0 with a patch that caches each instance's quotient
+degree at setup; `scripts/check-vendor.sh` checks both against upstream.
 
 ## Documentation
 
@@ -296,5 +315,5 @@ OSI open source license. You may copy, modify and redistribute the code and use 
 production: development, testing, research, audits, evaluation and demos. Production use, such as
 running real elections, needs a commercial license from Synergize S.L. (hello@synergize.dev) until
 the Change Date. Each version converts to AGPL-3.0-or-later on its Change Date, at most four years
-after publication (2030-12-09 for this version). `vendor/p3-goldilocks` keeps its own license,
-MIT OR Apache-2.0.
+after publication (2030-12-09 for this version). `vendor/p3-goldilocks` and `vendor/p3-batch-stark`
+keep their own license, MIT OR Apache-2.0.

@@ -75,16 +75,39 @@ struct Throttle {
     hasher: RandomState,
 }
 
+/// What a user submits to [`Passwords`]: the credentials and the origin of the request.
+pub struct PasswordProof {
+    pub user: String,
+    pub password: Zeroizing<String>,
+    /// Origin of the request (for example an IP class); the backoff is kept per
+    /// `(user, source)`. Must not be empty.
+    pub source: String,
+}
+
+impl PasswordProof {
+    pub fn new(
+        user: impl Into<String>,
+        password: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Self {
+        PasswordProof {
+            user: user.into(),
+            password: Zeroizing::new(password.into()),
+            source: source.into(),
+        }
+    }
+}
+
 /// Users with Argon2id password hashes and weights, for one election.
 ///
 /// Each verify allocates the entry's Argon2 memory (19 MiB at the defaults); consumers bound
 /// concurrent calls and should add per-IP limits.
 ///
-/// A failed attempt makes the same identity (and `source`, see [`Passwords::check_from`]) wait 1
-/// s, then 2 s, 4 s and so on up to 15 min; a success resets it. Anyone who knows an identifier
-/// can delay that identity by at most 15 min per attempt, never lock it out; passing the
-/// caller's source (an IP class) confines that delay to the attacker's own source. The map of
-/// known users holds 10,000 entries and drops the oldest when full.
+/// A failed attempt makes the same `(identity, source)` wait 1 s, then 2 s, 4 s and so on up to
+/// 15 min; a success resets it. The source is the caller's request origin (an IP class) and is
+/// mandatory, so an attacker only delays the identity for its own source; one that shares the
+/// user's source can still hold the user out (SPEC section 12.5). The map of known users holds
+/// 10,000 entries and drops the oldest when full.
 pub struct Passwords {
     eid: ElectionId,
     users: HashMap<String, (PasswordHash, u64)>,
@@ -210,19 +233,25 @@ impl Passwords {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.known.remove(&(user.to_owned(), source.to_owned()));
     }
+}
 
-    /// [`Condition::check`] with the caller's `source` of the request (for example an IP class),
-    /// which scopes the backoff to `(identity, source)`. `check` uses an empty source.
-    pub fn check_from(
-        &self,
-        eid: &ElectionId,
-        proof: &(String, Zeroizing<String>),
-        source: &str,
-    ) -> Result<Grant, Denied> {
+impl Condition for Passwords {
+    type Proof = PasswordProof;
+
+    fn check(&self, eid: &ElectionId, proof: &PasswordProof) -> Result<Grant, Denied> {
         if eid != &self.eid {
             return Err(Denied::NotEligible);
         }
-        let (user, password) = proof;
+        let PasswordProof {
+            user,
+            password,
+            source,
+        } = proof;
+        // An empty source would share one backoff between every caller, so a guesser could
+        // hold a user out.
+        if source.is_empty() {
+            return Err(Denied::Other("source required".to_owned()));
+        }
         let Some(user) = normalize_identifier(user, false) else {
             return Err(Denied::BadProof);
         };
@@ -249,14 +278,6 @@ impl Passwords {
             }
             _ => Err(Denied::BadProof),
         }
-    }
-}
-
-impl Condition for Passwords {
-    type Proof = (String, Zeroizing<String>);
-
-    fn check(&self, eid: &ElectionId, proof: &Self::Proof) -> Result<Grant, Denied> {
-        self.check_from(eid, proof, "")
     }
 }
 
@@ -296,8 +317,10 @@ mod tests {
         (p, clock)
     }
 
-    fn proof(user: &str, pw: &str) -> (String, Zeroizing<String>) {
-        (user.to_owned(), Zeroizing::new(pw.to_owned()))
+    const SRC: &str = "192.0.2.0/24";
+
+    fn proof(user: &str, pw: &str) -> PasswordProof {
+        PasswordProof::new(user, pw, SRC)
     }
 
     #[test]
@@ -410,23 +433,46 @@ mod tests {
         assert!(p.check(&EID, &proof("alice", "correct horse")).is_ok());
         // a success cleared it: no wait before the next attempt
         assert_eq!(bad(&p, "alice"), Err(Denied::BadProof));
-        assert_eq!(count_of(&p, "alice", ""), Some(1));
+        assert_eq!(count_of(&p, "alice", SRC), Some(1));
     }
 
     #[test]
-    fn the_source_scopes_the_backoff() {
+    fn an_attacker_cannot_delay_a_user_from_another_source() {
+        let (p, clock) = setup();
+        let from = |src: &str, pw: &str| p.check(&EID, &PasswordProof::new("alice", pw, src));
+        // the attacker fails every time its backoff allows, for a day
+        let mut waited = Duration::ZERO;
+        while waited < Duration::from_secs(24 * 3600) {
+            let _ = from("198.51.100.0/24", "x");
+            let Err(Denied::RateLimited { retry_after }) = from("198.51.100.0/24", "x") else {
+                panic!("not throttled")
+            };
+            clock.advance(retry_after);
+            waited += retry_after;
+        }
+        // at any moment the user, from its own source, is verified at once
+        let _ = from("198.51.100.0/24", "x");
+        assert!(from("203.0.113.0/24", "correct horse").is_ok());
+    }
+
+    #[test]
+    fn a_source_is_required() {
         let (p, _) = setup();
-        let attacker = (p.check_from(&EID, &proof("alice", "x"), "198.51.100.0/24")).unwrap_err();
-        assert_eq!(attacker, Denied::BadProof);
+        let r = p.check(&EID, &PasswordProof::new("alice", "correct horse", ""));
+        assert!(matches!(r, Err(Denied::Other(_))));
+        assert_eq!(p.verifies(), 0);
+        assert!(p.state.lock().unwrap().known.is_empty());
+    }
+
+    #[test]
+    fn an_attacker_sharing_the_users_source_still_delays_the_user() {
+        // the residual SPEC section 12.5 states: one source key, one backoff
+        let (p, _) = setup();
+        let _ = bad(&p, "alice");
         assert!(matches!(
-            p.check_from(&EID, &proof("alice", "x"), "198.51.100.0/24"),
+            p.check(&EID, &proof("alice", "correct horse")),
             Err(Denied::RateLimited { .. })
         ));
-        // the voter, from another source, is not delayed by the attacker
-        assert!(
-            p.check_from(&EID, &proof("alice", "correct horse"), "203.0.113.0/24")
-                .is_ok()
-        );
     }
 
     #[test]
@@ -590,8 +636,8 @@ mod tests {
         let _ = bad(&p, "u4");
         let st = p.state.lock().unwrap();
         assert_eq!(st.known.len(), 3);
-        assert!(!st.known.contains_key(&("u1".to_owned(), String::new())));
-        assert!(st.known.contains_key(&("u4".to_owned(), String::new())));
+        assert!(!st.known.contains_key(&("u1".to_owned(), SRC.to_owned())));
+        assert!(st.known.contains_key(&("u4".to_owned(), SRC.to_owned())));
     }
 
     #[test]
@@ -604,9 +650,9 @@ mod tests {
         let _ = bad(&p, "u3");
         clock.advance(SEC);
         let _ = bad(&p, "u4");
-        assert_eq!(count_of(&p, "u1", ""), None);
-        assert_eq!(count_of(&p, "u2", ""), Some(1));
-        assert_eq!(count_of(&p, "u3", ""), Some(1));
-        assert_eq!(count_of(&p, "u4", ""), Some(1));
+        assert_eq!(count_of(&p, "u1", SRC), None);
+        assert_eq!(count_of(&p, "u2", SRC), Some(1));
+        assert_eq!(count_of(&p, "u3", SRC), Some(1));
+        assert_eq!(count_of(&p, "u4", SRC), Some(1));
     }
 }

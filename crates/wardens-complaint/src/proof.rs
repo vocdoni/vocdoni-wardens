@@ -10,8 +10,10 @@ use p3_batch_stark::{BatchProof, CommonData, ProverData};
 use p3_field::PrimeCharacteristicRing;
 use p3_matrix::dense::RowMajorMatrix;
 use wardens_circuit::blind::{RING_MAIN, RingValues, ring_hides};
+use wardens_circuit::bounded::BoundedError;
 use wardens_circuit::config::{Config, ConfigError, ProverConfig, PublicConfig};
 use wardens_circuit::stark::{self, StarkError};
+use wardens_circuit::wire::take_proof_body;
 use wardens_crypto::KemSeed;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -129,7 +131,7 @@ impl Public {
     /// BLAKE3 of every public input under the `complaint-seed-statement` tag.
     pub fn digest(&self) -> [u8; 32] {
         wardens_crypto::h(
-            "complaint-seed-statement",
+            wardens_protocol::tags::hash::COMPLAINT_SEED_STATEMENT,
             &[
                 &[COMPLAINT_PROOF_VERSION, self.claim.tag()],
                 &self.pk.ek,
@@ -456,12 +458,13 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, ComplaintError> 
     }
     match bytes.split_first() {
         Some((&COMPLAINT_PROOF_VERSION, body)) => {
-            let (proof, rest) =
-                postcard::take_from_bytes(body).map_err(ComplaintError::Postcard)?;
+            let (proof, rest) = take_proof_body(body).map_err(|e| match e {
+                BoundedError::Budget => ComplaintError::Wire("over the decode memory bound"),
+                BoundedError::Postcard(e) => ComplaintError::Postcard(e),
+            })?;
             if !rest.is_empty() {
                 return Err(ComplaintError::Wire("trailing bytes"));
             }
-            let proof: BatchProof<Config> = proof;
             if postcard::serialize_with_flavor(&proof, wardens_circuit::wire::Exact::new(body))
                 != Ok(true)
             {

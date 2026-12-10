@@ -186,6 +186,64 @@ pub fn check_batch_digests(
     check_batch_digests_on(params, census, validator, envelopes, threads)
 }
 
+/// [`check_batch`] that skips the per-envelope checks (eligibility, signature, proof) where
+/// `known` is set, envelopes the caller saw pass them byte for byte; the size limit and the
+/// repeat checks still cover every envelope. A `known` of another length checks every envelope.
+pub fn check_batch_known(
+    params: &ElectionParams,
+    census: Option<&Census>,
+    validator: Option<&dyn BallotValidator>,
+    envelopes: &[BallotEnvelope],
+    known: &[bool],
+) -> Result<(), BatchCheckError> {
+    let bytes = batch_bytes(envelopes);
+    if bytes > MAX_BATCH_BYTES {
+        return Err(BatchCheckError::TooLarge { bytes });
+    }
+    let validator = match validator {
+        Some(v) if params.verified() => Some(v),
+        None if params.verified() => return Err(BatchCheckError::NoValidator),
+        _ => None,
+    };
+    let known = |i: usize| known.len() == envelopes.len() && known.get(i) == Some(&true);
+    let positions: Vec<usize> = (0..envelopes.len()).collect();
+    let threads = crate::parallel::threads(MAX_PROOF_THREADS);
+    let checked = crate::parallel::map(&positions, threads, |&i| {
+        let env = envelopes
+            .get(i)
+            .ok_or(Fail::Refused(AdmissionError::Malformed))?;
+        if known(i) {
+            let header = parse_header(params, &env.package)
+                .map_err(|_| Fail::Refused(AdmissionError::Malformed))?;
+            return Ok((pkg_digest(&env.package), header.voter_id, header.nonce));
+        }
+        let e = check_eligibility(params, census, env).map_err(Fail::Refused)?;
+        if let Some(v) = validator {
+            check_proof(params, v, &e, env.validity_proof.as_deref()).map_err(Fail::Proof)?;
+        }
+        Ok((e.digest, e.package.voter_id, e.package.nonce))
+    });
+    let mut digests = HashSet::new();
+    let mut nonces: HashSet<(VoterId, [u8; 32])> = HashSet::new();
+    for (position, r) in checked.into_iter().enumerate() {
+        let (digest, vid, nonce) = r.map_err(|e| match e {
+            Fail::Refused(error) => BatchCheckError::Refused { position, error },
+            Fail::Proof(error) => BatchCheckError::Proof { position, error },
+        })?;
+        let dup = if !digests.insert(digest) {
+            Some(AdmissionError::DuplicatePackage)
+        } else if !nonces.insert((vid, nonce)) {
+            Some(AdmissionError::ReusedNonce)
+        } else {
+            None
+        };
+        if let Some(error) = dup {
+            return Err(BatchCheckError::Refused { position, error });
+        }
+    }
+    Ok(())
+}
+
 /// [`check_batch_digests`] on at most `threads` threads (the caller's included).
 pub fn check_batch_digests_on(
     params: &ElectionParams,

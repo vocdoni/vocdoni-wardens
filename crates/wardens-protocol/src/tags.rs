@@ -25,12 +25,16 @@ pub mod hash {
     pub const COMPLAINT_PROOF: &str = "complaint-proof";
     pub const AGGREGATE_RANDOMNESS: &str = "aggregate-randomness";
     pub const TRANSFER: &str = "transfer";
+    /// A warden's local key for an envelope that passed its offer checks (`wardens-node`).
+    pub const OFFER_CHECK: &str = "offer-check";
     /// The CSP's per-identity store key (`csp` crate issuer).
     pub const CSP_IDENTITY: &str = "csp-identity";
     /// The CDT digest inside the lattice profile bytes (`wardens_crypto::lattice`).
     pub const LATTICE_CDT: &str = wardens_crypto::hash::LATTICE_CDT_TAG;
     /// The prover-randomness hedge of the complaint proof (`wardens-complaint`).
     pub const COMPLAINT_HEDGE: &str = "complaint-hedge";
+    /// The digest of the complaint statement's public inputs (`wardens-complaint`).
+    pub const COMPLAINT_SEED_STATEMENT: &str = "complaint-seed-statement";
     /// The prover-randomness hedge of the ballot STARK (`wardens-circuit`).
     pub const STARK_HEDGE: &str = "stark-hedge";
     /// The ballot prover's hedge input, from its witness and package (`wardens-circuit`).
@@ -88,9 +92,11 @@ pub const ALL: &[&str] = &[
     hash::COMPLAINT_PROOF,
     hash::AGGREGATE_RANDOMNESS,
     hash::TRANSFER,
+    hash::OFFER_CHECK,
     hash::CSP_IDENTITY,
     hash::LATTICE_CDT,
     hash::COMPLAINT_HEDGE,
+    hash::COMPLAINT_SEED_STATEMENT,
     hash::STARK_HEDGE,
     hash::BALLOT_HEDGE,
     sig::CREATE,
@@ -149,6 +155,10 @@ mod tests {
     fn tags_of_other_crates_are_unchanged() {
         assert_eq!(super::hash::LATTICE_CDT, "lattice-cdt");
         assert_eq!(super::hash::COMPLAINT_HEDGE, "complaint-hedge");
+        assert_eq!(
+            super::hash::COMPLAINT_SEED_STATEMENT,
+            "complaint-seed-statement"
+        );
         assert_eq!(super::hash::STARK_HEDGE, "stark-hedge");
         assert_eq!(super::hash::BALLOT_HEDGE, "ballot-hedge");
     }

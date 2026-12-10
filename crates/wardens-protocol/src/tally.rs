@@ -480,6 +480,29 @@ impl CommitmentSums {
         CommitmentSums { sums, count }
     }
 
+    /// Takes out one package added before: the hub's close drops the superseded and excluded
+    /// packages from the sums of the whole log (SPEC.md "Commitment sums").
+    pub fn sub(&mut self, pkg: &Package) -> Result<(), TallyError> {
+        if pkg.commitments.len() != self.sums.len()
+            || pkg
+                .commitments
+                .iter()
+                .zip(&self.sums)
+                .any(|(c, s)| c.t0.len() != s.t0.len() || c.t1.len() != s.t1.len())
+        {
+            return Err(TallyError::FieldCount);
+        }
+        let count = self
+            .count
+            .checked_sub(1)
+            .ok_or(TallyError::CountedSetMismatch)?;
+        for (s, c) in self.sums.iter_mut().zip(&pkg.commitments) {
+            s.sub(c).map_err(|_| TallyError::FieldCount)?;
+        }
+        self.count = count;
+        Ok(())
+    }
+
     /// `count (u64 LE) || per warden in index order: t0 || t1`, canonical u64 LE words.
     pub fn encode(&self) -> Vec<u8> {
         let lanes = self.sums.first().map_or(0, |s| s.t1.len());

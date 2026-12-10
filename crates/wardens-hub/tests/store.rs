@@ -1,16 +1,21 @@
 //! Hub sqlite store (D9, D7.8 hub rules): immutable manifest and exclusion set, log uniqueness.
+mod common;
+
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use rusqlite::params;
+use wardens_crypto::{CT_LEN, Ciphertext, Fp};
 use wardens_hub::admission::AdmittedBatch;
 use wardens_hub::custody::InFlight;
 use wardens_hub::store as hub_store;
 use wardens_hub::store::{HubStoreError, Put};
 use wardens_protocol::batch::CustodyCertificate;
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::package::{BallotEnvelope, Package, parse_package, pkg_digest};
+use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::tally::ExclusionReport;
+use wardens_protocol::tally::{CommitmentSums, ExclusionReport, counted_set};
 use wardens_protocol::wire::AdmissionError;
 
 fn tmpdir(name: &str) -> PathBuf {
@@ -202,6 +207,7 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
         &[50; 32],
         1,
         u32::MAX,
+        &[],
     )
     .unwrap();
     assert_eq!(
@@ -227,7 +233,8 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
             &cert(&dup_digest, eid),
             &[51; 32],
             2,
-            u32::MAX
+            u32::MAX,
+            &[]
         )
         .is_err()
     );
@@ -240,7 +247,8 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
             &cert(&dup_nonce, eid),
             &[51; 32],
             2,
-            u32::MAX
+            u32::MAX,
+            &[]
         )
         .is_err()
     );
@@ -285,7 +293,8 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
             &cert(&skip, eid),
             &[52; 32],
             3,
-            u32::MAX
+            u32::MAX,
+            &[]
         ),
         Err(HubStoreError::InvalidState(ElectionState::Ready))
     ));
@@ -302,7 +311,8 @@ fn commit_batch_enforces_unique_digest_and_nonce() {
             &cert(&late, eid),
             &[53; 32],
             5,
-            u32::MAX
+            u32::MAX,
+            &[]
         ),
         Err(HubStoreError::InvalidState(ElectionState::Closing))
     ));
@@ -324,7 +334,7 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
             ([11; 32], [21; 32], [31; 32]),
         ],
     );
-    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 3).unwrap();
+    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 3, &[]).unwrap();
     let refusals = |conn: &rusqlite::Connection, voters: &[[u8; 32]], cap| {
         hub_store::cap_refusals(conn, &eid, voters, cap).unwrap()
     };
@@ -347,7 +357,7 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
         ],
     );
     assert!(matches!(
-        hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 3),
+        hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 3, &[]),
         Err(HubStoreError::VoterCap(d)) if d == [13; 32]
     ));
     assert_eq!(
@@ -359,7 +369,7 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
         .unwrap();
     assert_eq!(n_pkgs, 2);
     assert_eq!(hub_store::voter_slots(&conn, &eid).unwrap(), 2);
-    hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 4).unwrap();
+    hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 4, &[]).unwrap();
     assert_eq!(hub_store::voter_slots(&conn, &eid).unwrap(), 4);
 }
 
@@ -535,6 +545,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         &[50; 32],
         1,
         u32::MAX,
+        &[],
     )
     .unwrap();
     assert_eq!(dropped, vec![[3; 32]]);
@@ -865,7 +876,7 @@ fn replays_and_quarantined_nonces_are_found_before_admission() {
     let eid = [9u8; 32];
     ready_election(&conn, eid, [1; 32]);
     let b0 = inflight(0, [1; 32], &[([10; 32], [20; 32], [30; 32])]);
-    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 99).unwrap();
+    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 99, &[]).unwrap();
     // Package 11 of voter 21, nonce 31, is held; a rejected or dropped row keeps the same.
     let env = BallotEnvelope {
         version: wardens_protocol::package::ENVELOPE_VERSION,
@@ -957,6 +968,117 @@ async fn pooled_reads_never_wait_for_the_writer() {
     assert_eq!(seen, Some(ElectionState::Ready));
 }
 
+/// A package of `params` with random canonical commitments: all the commitment sums read.
+fn synthetic_package(params: &ElectionParams, voter: u8, nonce: u8, seed: u64) -> Vec<u8> {
+    use wardens_crypto::lattice::{Commitment, T0_LEN};
+    let mut rng = common::rng(seed);
+    let mut fps = |n: usize| (0..n).map(|_| Fp::random(&mut rng)).collect::<Vec<_>>();
+    let nu = usize::from(params.nu);
+    Package {
+        election_id: params.election_id,
+        voter_id: [voter; 32],
+        nonce: [nonce; 32],
+        weight: 1,
+        cast_at: 1,
+        cts: (0..nu)
+            .map(|_| Ciphertext::from_slice(&[voter; CT_LEN]).unwrap())
+            .collect(),
+        commitments: (0..nu)
+            .map(|_| Commitment {
+                t0: fps(T0_LEN),
+                t1: fps(usize::from(params.num_fields)),
+            })
+            .collect(),
+    }
+    .to_bytes()
+}
+
+/// A batch in flight of real package bytes.
+fn package_batch(batch_no: u32, prev_head: [u8; 32], packages: &[Vec<u8>]) -> InFlight {
+    let headers: Vec<_> = packages
+        .iter()
+        .map(|p| {
+            (
+                pkg_digest(p),
+                p[33..65].try_into().unwrap(),
+                p[65..97].try_into().unwrap(),
+            )
+        })
+        .collect();
+    let mut inf = inflight(batch_no, prev_head, &headers);
+    let batch = Arc::get_mut(&mut inf.batch).unwrap();
+    for (env, p) in batch.envelopes.iter_mut().zip(packages) {
+        env.package = p.clone();
+    }
+    inf
+}
+
+/// The close's sums, the running sums of the log less its superseded and excluded packages,
+/// equal the sums of the counted packages added from scratch; running sums that miss a
+/// committed batch are refused.
+#[test]
+fn counted_sums_from_the_running_sums_equal_the_sums_from_scratch() {
+    let dir = tmpdir("running_sums");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let params = common::Org::new(3, &common::ElectionSpec::new(3, 2, 2, 2, 4)).params;
+    let eid = params.election_id;
+    ready_election(&conn, eid, [0; 32]);
+    // Voter 1 revotes twice, voter 2 once; voter 4's last package is excluded.
+    let batches: [&[(u8, u8)]; 3] = [
+        &[(1, 1), (2, 1), (3, 1)],
+        &[(1, 2), (4, 1)],
+        &[(2, 2), (1, 3)],
+    ];
+    let (mut head, mut seed) = ([0; 32], 0);
+    let mut running = CommitmentSums::new(&params);
+    let mut stale = Vec::new();
+    for (n, batch) in batches.iter().enumerate() {
+        let packages: Vec<Vec<u8>> = batch
+            .iter()
+            .map(|&(v, nonce)| {
+                seed += 1;
+                synthetic_package(&params, v, nonce, seed)
+            })
+            .collect();
+        stale = running.encode();
+        for p in &packages {
+            running.add(&parse_package(&params, p).unwrap()).unwrap();
+        }
+        let inf = package_batch(n as u32, head, &packages);
+        let next = [n as u8 + 60; 32];
+        let sums = running.encode();
+        hub_store::commit_batch(&mut conn, &eid, &inf, &cert(&inf, eid), &next, 1, 99, &sums)
+            .unwrap();
+        head = next;
+    }
+    let logged = hub_store::logged_packages(&conn, &eid).unwrap();
+    let excluded: BTreeSet<_> = [logged[4].digest].into();
+    let counted = counted_set(&params, &logged, &excluded).unwrap();
+    assert_eq!(counted.len(), 3, "voters 1, 2 and 3");
+    let mut scratch = CommitmentSums::new(&params);
+    hub_store::counted_package_bytes(&conn, &eid, &counted, |b| {
+        scratch.add(&parse_package(&params, b).unwrap()).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let sums = hub_store::counted_sums(&conn, &params, &counted).unwrap();
+    assert_eq!(sums.count(), 3);
+    assert_eq!(sums.encode(), scratch.encode());
+    assert_eq!(
+        CommitmentSums::decode(&params, &sums.encode())
+            .unwrap()
+            .encode(),
+        scratch.encode()
+    );
+
+    conn.execute("UPDATE running_sums SET sums = ?1", [&stale])
+        .unwrap();
+    assert!(matches!(
+        hub_store::counted_sums(&conn, &params, &counted),
+        Err(HubStoreError::Corrupt(_))
+    ));
+}
+
 /// [`envelope`] whose package is long enough to carry `cast_at` in its header.
 fn envelope_cast_at(d: u8, v: u8, cast_at: u64) -> BallotEnvelope {
     use wardens_protocol::package::{CAST_AT_RANGE, HEADER_LEN};
@@ -1020,6 +1142,7 @@ fn only_a_package_cast_no_earlier_supersedes_a_held_one() {
         &[50; 32],
         1,
         u32::MAX,
+        &[],
     )
     .unwrap();
     assert!(dropped.is_empty(), "{dropped:?}");
@@ -1039,6 +1162,7 @@ fn only_a_package_cast_no_earlier_supersedes_a_held_one() {
         &[51; 32],
         2,
         u32::MAX,
+        &[],
     )
     .unwrap();
     assert_eq!(dropped, vec![[5; 32]]);
