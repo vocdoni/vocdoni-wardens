@@ -637,6 +637,7 @@ fn aggregate(
                 position: pos as u32,
                 voter_id: pkg.voter_id,
                 digest: d,
+                cast_at: pkg.cast_at,
             });
             by_digest.insert(d, pkg);
         }

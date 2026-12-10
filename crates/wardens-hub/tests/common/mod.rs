@@ -415,10 +415,21 @@ impl Org {
 
     /// One ballot of voter `v` with `votes`, with its credential in CSP mode.
     pub fn ballot(&mut self, vks: &VerifiedKeySet, v: usize, votes: &[u64]) -> BallotEnvelope {
+        self.ballot_at(vks, v, votes, vks.params.start)
+    }
+
+    /// [`Org::ballot`] cast at `cast_at`.
+    pub fn ballot_at(
+        &mut self,
+        vks: &VerifiedKeySet,
+        v: usize,
+        votes: &[u64],
+        cast_at: u64,
+    ) -> BallotEnvelope {
         let sk = &self.voters[v];
         let vid = voter_id(sk.public_key().as_bytes());
         let matrix = self.matrix();
-        let pkg = build_package(vks, &matrix, &vid, 1, votes, &mut self.rng).unwrap();
+        let pkg = build_package(vks, &matrix, &vid, 1, cast_at, votes, &mut self.rng).unwrap();
         let mut env = BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap();
         if self.csp.is_some() {
             env.csp_sig = Some(self.credential(v, 1));
@@ -446,8 +457,16 @@ impl Org {
                     .into()
             })
             .collect();
-        let (pkg, _, _) =
-            build_package_from_shares(vks, &matrix, &vid, 1, &shares, &mut self.rng).unwrap();
+        let (pkg, _, _) = build_package_from_shares(
+            vks,
+            &matrix,
+            &vid,
+            1,
+            vks.params.start,
+            &shares,
+            &mut self.rng,
+        )
+        .unwrap();
         BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap()
     }
 

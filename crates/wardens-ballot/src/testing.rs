@@ -178,7 +178,7 @@ impl Fixture {
     }
 
     /// Packs `votes` (no ballot-rule check, so negative tests can build bad ballots) and builds
-    /// the package with its witness.
+    /// the package with its witness, cast at `start`.
     pub fn ballot(
         &self,
         voter: usize,
@@ -196,6 +196,7 @@ impl Fixture {
             &self.matrix,
             &self.voter_id(voter),
             weight,
+            self.policy.wardens.start,
             &lanes,
             rng,
         )

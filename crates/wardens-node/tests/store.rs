@@ -137,6 +137,7 @@ fn pkg(tag: u8) -> PackageRow {
         digest: [tag; 32],
         voter_id: [tag.wrapping_add(100); 32],
         nonce: Some([tag.wrapping_add(200); 32]),
+        cast_at: 0,
         bytes: vec![tag; 8],
     }
 }
@@ -372,11 +373,11 @@ fn any_other_schema_version_is_refused() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_schema"), 1);
 }
 
-/// Version 7 and 8 databases are refused and left untouched.
+/// Version 7 to 9 databases are refused and left untouched.
 #[test]
-fn schema_7_and_8_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 9);
-    for old in [7i64, 8] {
+fn schema_7_to_9_are_refused() {
+    assert_eq!(NODE_SCHEMA_VERSION, 10);
+    for old in [7i64, 8, 9] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");
         drop(open(&path).unwrap());

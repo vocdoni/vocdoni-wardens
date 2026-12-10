@@ -150,7 +150,16 @@ fn world(seed: u64) -> World {
         (3, None),
     ] {
         let vid = f.census[voter];
-        let mut p = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
+        let mut p = build_package(
+            &f.verified,
+            &f.matrix,
+            &vid,
+            1,
+            f.verified.params.start,
+            &[1],
+            &mut f.rng,
+        )
+        .unwrap();
         if let Some(i) = bad {
             p[layout.ct_range(i).unwrap().start + 3] ^= 1;
         }
@@ -165,6 +174,7 @@ fn world(seed: u64) -> World {
             position: pos as u32,
             voter_id: pkg.voter_id,
             digest: pkg_digest(b),
+            cast_at: pkg.cast_at,
         });
         packages.insert(pkg_digest(b), pkg);
     }
@@ -507,6 +517,7 @@ fn counted_set_digest_binds_order_and_content() {
         position,
         voter_id: [voter; 32],
         digest: [digest; 32],
+        cast_at: 0,
     };
     let eid = [3u8; 32];
     let a = [pkg(0, 1, 1), pkg(1, 2, 2)];
@@ -605,6 +616,7 @@ fn copied_ciphertext_complaint_is_upheld_and_does_not_open_the_victim() {
         &w.matrix,
         &w.f.census[0],
         1,
+        w.f.verified.params.start,
         &[1],
         &mut w.f.rng,
     )
@@ -616,6 +628,7 @@ fn copied_ciphertext_complaint_is_upheld_and_does_not_open_the_victim() {
         &w.matrix,
         &w.f.census[1],
         1,
+        w.f.verified.params.start,
         &[1],
         &mut w.f.rng,
     )

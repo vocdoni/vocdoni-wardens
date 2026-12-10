@@ -171,8 +171,16 @@ async fn admission_errors_are_specific() {
 
     let e0 = org.ballot(&vks, 0, &[1, 2]);
     let e1 = {
-        let pkg =
-            build_package(&vks, &org.matrix(), &outsider_id, 1, &[1, 1], &mut rng(32)).unwrap();
+        let pkg = build_package(
+            &vks,
+            &org.matrix(),
+            &outsider_id,
+            1,
+            vks.params.start,
+            &[1, 1],
+            &mut rng(32),
+        )
+        .unwrap();
         resign(pkg, &outsider)
     };
     let mut e2 = org.ballot(&vks, 1, &[0, 1]);

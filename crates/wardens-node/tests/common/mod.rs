@@ -524,7 +524,16 @@ impl Harness {
     pub fn weighted_ballot(&mut self, voter: usize, votes: &[u64], weight: u64) -> Vec<u8> {
         let vid = self.e.voter_id(voter);
         let (vks, matrix) = (self.vks.as_ref().unwrap(), &self.e.matrix);
-        build_package(vks, matrix, &vid, weight, votes, &mut self.rng).unwrap()
+        build_package(
+            vks,
+            matrix,
+            &vid,
+            weight,
+            vks.params.start,
+            votes,
+            &mut self.rng,
+        )
+        .unwrap()
     }
 
     /// A ballot whose ciphertext toward warden `index` is corrupted.
@@ -736,6 +745,7 @@ impl Harness {
                         position: pos as u32,
                         voter_id: p[33..65].try_into().unwrap(),
                         digest: wardens_protocol::package::pkg_digest(p),
+                        cast_at: wardens_protocol::package::header_cast_at(p).unwrap(),
                     },
                     p.clone(),
                 ));

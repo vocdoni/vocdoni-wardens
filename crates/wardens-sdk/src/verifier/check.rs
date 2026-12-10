@@ -324,6 +324,7 @@ impl<'a> Stream<'a> {
                 position,
                 voter_id: pkg.voter_id,
                 digest,
+                cast_at: pkg.cast_at,
             });
             self.nonces.push(pkg.nonce);
         }
@@ -858,6 +859,7 @@ mod tests {
             voter_id: [0; 32],
             nonce: [0; 32],
             weight: 1,
+            cast_at: 0,
             cts: Vec::new(),
             commitments: (0..params.nu)
                 .map(|_| Commitment {
@@ -901,6 +903,7 @@ mod tests {
             position,
             voter_id: [voter; 32],
             digest: [digest; 32],
+            cast_at: 0,
         };
         let log = [
             lp(0, 1, 1),

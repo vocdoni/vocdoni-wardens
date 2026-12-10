@@ -411,11 +411,11 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 }
 
 #[test]
-fn schema_8_to_11_are_refused() {
+fn schema_8_to_12_are_refused() {
     // Versions of earlier hub schemas: none opens, and the file is left as it was.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 12);
-    let dir = tmpdir("schema_8_to_11");
-    for v in [8i64, 9, 10, 11] {
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 13);
+    let dir = tmpdir("schema_8_to_12");
+    for v in [8i64, 9, 10, 11, 12] {
         let p = dir.join(format!("v{v}.db"));
         drop(hub_store::open(&p).unwrap());
         rusqlite::Connection::open(&p)
@@ -452,7 +452,9 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         };
         hub_store::hold(c, &eid, &q, i, 1, 3, 2).unwrap()
     };
-    let held = Hold::Held { cancelled: None };
+    let held = Hold::Held {
+        cancelled: Vec::new(),
+    };
     assert_eq!(hold(&mut conn, 1, 1, 2), held);
     assert_eq!(
         hold(&mut conn, 1, 1, 3),
@@ -469,7 +471,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     assert_eq!(
         hold(&mut conn, 2, 1, 3),
         Hold::Held {
-            cancelled: Some([1; 32])
+            cancelled: vec![[1; 32]]
         }
     );
     assert_eq!(
@@ -952,4 +954,91 @@ async fn pooled_reads_never_wait_for_the_writer() {
         .await
         .unwrap();
     assert_eq!(seen, Some(ElectionState::Ready));
+}
+
+/// [`envelope`] whose package is long enough to carry `cast_at` in its header.
+fn envelope_cast_at(d: u8, v: u8, cast_at: u64) -> BallotEnvelope {
+    use wardens_protocol::package::{CAST_AT_RANGE, HEADER_LEN};
+    let mut e = envelope(&[d; 32], &[v; 32], Some(b"proof".to_vec()));
+    e.package.resize(HEADER_LEN, 0);
+    e.package[CAST_AT_RANGE].copy_from_slice(&cast_at.to_le_bytes());
+    e
+}
+
+/// SPEC.md "Ballot order": a voter's held package is dropped only by a package of its voter
+/// cast no later than it, held or logged; a held ballot cast later survives an older one.
+#[test]
+fn only_a_package_cast_no_earlier_supersedes_a_held_one() {
+    use wardens_hub::store::{Hold, QuarantineIn};
+    use wardens_protocol::wire::PackageStatus;
+    let dir = tmpdir("cast-at-quarantine");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [8u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    let hold = |c: &mut rusqlite::Connection, d: u8, v: u8, at: u64| {
+        let e = envelope_cast_at(d, v, at);
+        let q = QuarantineIn {
+            digest: [d; 32],
+            voter_id: [v; 32],
+            nonce: [d; 32],
+            envelope: &e,
+        };
+        hub_store::hold(c, &eid, &q, 1, 1, 10, 10).unwrap()
+    };
+    let held = |c: &rusqlite::Connection, d: u8| {
+        matches!(
+            hub_store::package_status(c, &eid, &[d; 32]).unwrap(),
+            PackageStatus::Quarantined { .. }
+        )
+    };
+    let kept = Hold::Held {
+        cancelled: Vec::new(),
+    };
+    // Voter 1: package 1 cast at 200 is held; package 2, cast at 100 and held after it,
+    // cancels nothing; package 3 cast at 200 cancels both.
+    assert_eq!(hold(&mut conn, 1, 1, 200), kept);
+    assert_eq!(hold(&mut conn, 2, 1, 100), kept);
+    assert!(held(&conn, 1) && held(&conn, 2));
+    match hold(&mut conn, 3, 1, 200) {
+        Hold::Held { mut cancelled } => {
+            cancelled.sort();
+            assert_eq!(cancelled, vec![[1; 32], [2; 32]]);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Voter 2: package 5 cast at 300 is held; logging package 6, cast at 250, keeps it.
+    assert_eq!(hold(&mut conn, 5, 2, 300), kept);
+    let mut b0 = inflight(0, [4; 32], &[([6; 32], [2; 32], [6; 32])]);
+    let batch = Arc::get_mut(&mut b0.batch).unwrap();
+    batch.envelopes[0] = envelope_cast_at(6, 2, 250);
+    let dropped = hub_store::commit_batch(
+        &mut conn,
+        &eid,
+        &b0,
+        &cert(&b0, eid),
+        &[50; 32],
+        1,
+        u32::MAX,
+    )
+    .unwrap();
+    assert!(dropped.is_empty(), "{dropped:?}");
+    assert!(held(&conn, 5));
+    // The logged package keeps its cast_at for the counted set.
+    let log = hub_store::logged_packages(&conn, &eid).unwrap();
+    assert_eq!((log[0].digest, log[0].cast_at), ([6; 32], 250));
+    // Logging package 7 of voter 2, cast at 300, drops it.
+    let mut b1 = inflight(1, [50; 32], &[([7; 32], [2; 32], [7; 32])]);
+    let batch = Arc::get_mut(&mut b1.batch).unwrap();
+    batch.envelopes[0] = envelope_cast_at(7, 2, 300);
+    let dropped = hub_store::commit_batch(
+        &mut conn,
+        &eid,
+        &b1,
+        &cert(&b1, eid),
+        &[51; 32],
+        2,
+        u32::MAX,
+    )
+    .unwrap();
+    assert_eq!(dropped, vec![[5; 32]]);
 }

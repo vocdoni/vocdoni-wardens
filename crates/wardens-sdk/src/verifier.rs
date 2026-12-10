@@ -126,7 +126,8 @@ pub fn verify_verified_election_data(
 }
 
 /// "My ballot was counted": [`verify_verified_election_data`] with the params pinned to
-/// `expected`, then `receipt` must be logged, the last package of its voter and not excluded.
+/// `expected`, then `receipt` must be logged, the final package of its voter (highest
+/// `LoggedPackage::rank`) and not excluded.
 /// The positive answer rests on the freeze certificate, not on custody certificates;
 /// `NotCounted(Excluded)` means a warden proved the package unopenable with a valid complaint.
 pub fn verify_ballot_counted(
@@ -193,9 +194,11 @@ fn receipt_answer(
         .rev()
         .find(|p| p.digest == *receipt)
         .ok_or(ReceiptError::NotFound)?;
-    if view.log.iter().any(|p| {
-        p.voter_id == mine.voter_id && (p.batch_no, p.position) > (mine.batch_no, mine.position)
-    }) {
+    if view
+        .log
+        .iter()
+        .any(|p| p.voter_id == mine.voter_id && p.rank() > mine.rank())
+    {
         return Err(ReceiptError::NotCounted(NotCounted::Superseded));
     }
     if view.excluded.contains(receipt) {

@@ -7,7 +7,7 @@ use wardens_crypto::{USER_PK_LEN, USER_SIG_LEN, UserPublicKey};
 
 use crate::error::PackageError;
 use crate::package::{
-    BallotEnvelope, ENVELOPE_VERSION, Package, parse_header, parse_package, pkg_digest,
+    BallotEnvelope, CLOCK_SKEW, ENVELOPE_VERSION, Package, parse_header, parse_package, pkg_digest,
 };
 use crate::params::{Census, ElectionParams, Eligibility, voter_id};
 use crate::tags::sig as st;
@@ -52,8 +52,9 @@ enum Fail {
 /// nobody is in it); CSP mode takes the key from the params.
 ///
 /// Order, cheapest refusal first (SPEC section 5.2): envelope version, package header, voter key
-/// length, voter id, census membership or credential presence and length, weight, the CSP
-/// credential, then the package body, and last the voter signature.
+/// length, voter id, census membership or credential presence and length, weight, `cast_at` in
+/// `[start, end + CLOCK_SKEW]`, the CSP credential, then the package body, and last the voter
+/// signature. The clock bound is [`check_cast_at`], at the parties that have a clock.
 pub fn check_eligibility(
     params: &ElectionParams,
     census: Option<&Census>,
@@ -93,6 +94,9 @@ pub fn check_eligibility(
     if header.weight != weight || (!params.verified() && weight != 1) {
         return Err(AdmissionError::WeightMismatch);
     }
+    if header.cast_at < params.start || header.cast_at > params.end.saturating_add(CLOCK_SKEW) {
+        return Err(AdmissionError::CastAtOutOfWindow);
+    }
     // A voter makes its own key, so a forged credential is the cheapest refusal to reach first.
     if let Some((csp_pk, sig)) = csp {
         csp_pk
@@ -106,6 +110,15 @@ pub fn check_eligibility(
     pk.verify(st::BALLOT, &digest, &env.voter_sig)
         .map_err(|_| AdmissionError::BadVoterSignature)?;
     Ok(Eligible { package, digest })
+}
+
+/// The hub's admission and a warden's custody: a `cast_at` more than [`CLOCK_SKEW`] ahead of
+/// `now` (unix seconds) is refused, so no ballot can be dated past the voter's later ones.
+pub fn check_cast_at(cast_at: u64, now: u64) -> Result<(), AdmissionError> {
+    if cast_at > now.saturating_add(CLOCK_SKEW) {
+        return Err(AdmissionError::CastAtOutOfWindow);
+    }
+    Ok(())
 }
 
 /// The validity proof of an eligible envelope, checked with the weight its package binds. A

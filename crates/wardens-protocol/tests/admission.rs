@@ -4,8 +4,8 @@ mod common;
 
 use common::*;
 use wardens_crypto::UserSigningKey;
-use wardens_protocol::admission::{BatchCheckError, check_batch, check_envelope};
-use wardens_protocol::package::{BallotEnvelope, Package, build_package};
+use wardens_protocol::admission::{BatchCheckError, check_batch, check_cast_at, check_envelope};
+use wardens_protocol::package::{BallotEnvelope, CLOCK_SKEW, Package, build_package};
 use wardens_protocol::params::{
     Census, ElectionParams, Eligibility, FLAG_VERIFIED, census_root, voter_id,
 };
@@ -64,8 +64,16 @@ fn case(verified: bool) -> Case {
         .map(|v| {
             let vid = voter_id(v.public_key().as_bytes());
             let weight = census.weight(&vid).unwrap();
-            let pkg =
-                build_package(&f.verified, &f.matrix, &vid, weight, &[1], &mut f.rng).unwrap();
+            let pkg = build_package(
+                &f.verified,
+                &f.matrix,
+                &vid,
+                weight,
+                f.verified.params.start,
+                &[1],
+                &mut f.rng,
+            )
+            .unwrap();
             let mut env = BallotEnvelope::sign(pkg, v, &mut f.rng).unwrap();
             if verified {
                 env.validity_proof = Some(census.weight(&vid).unwrap().to_le_bytes().to_vec());
@@ -113,7 +121,16 @@ fn each_refusal_alone(verified: bool) {
 
     // A voter outside the census, with its own valid signature.
     let vid = voter_id(c.outsider.public_key().as_bytes());
-    let pkg = build_package(&c.f.verified, &c.f.matrix, &vid, 1, &[1], &mut c.f.rng).unwrap();
+    let pkg = build_package(
+        &c.f.verified,
+        &c.f.matrix,
+        &vid,
+        1,
+        c.f.verified.params.start,
+        &[1],
+        &mut c.f.rng,
+    )
+    .unwrap();
     let mut outsider = BallotEnvelope::sign(pkg, &c.outsider, &mut c.f.rng).unwrap();
     outsider.validity_proof = honest.validity_proof.clone();
     assert_eq!(refusal(&c, &outsider), AdmissionError::NotInCensus);
@@ -126,7 +143,16 @@ fn each_refusal_alone(verified: bool) {
     // A valid signature of this voter, over another package's digest.
     let mut other_sig = honest.clone();
     let vid = voter_id(c.f.voters[1].public_key().as_bytes());
-    let pkg = build_package(&c.f.verified, &c.f.matrix, &vid, 1, &[1], &mut c.f.rng).unwrap();
+    let pkg = build_package(
+        &c.f.verified,
+        &c.f.matrix,
+        &vid,
+        1,
+        c.f.verified.params.start,
+        &[1],
+        &mut c.f.rng,
+    )
+    .unwrap();
     other_sig.voter_sig = BallotEnvelope::sign(pkg, &c.f.voters[1], &mut c.f.rng)
         .unwrap()
         .voter_sig;
@@ -141,6 +167,44 @@ fn each_refusal_alone(verified: bool) {
     let mut unsigned = honest.clone();
     unsigned.voter_sig.clear();
     assert_eq!(refusal(&c, &unsigned), AdmissionError::BadVoterSignature);
+
+    // A signed `cast_at` outside `[start, end + CLOCK_SKEW]`.
+    let (start, end) = (c.params.start, c.params.end);
+    for at in [start - 1, end + CLOCK_SKEW + 1, u64::MAX] {
+        let env = cast_at(&mut c, at, &honest);
+        assert_eq!(refusal(&c, &env), AdmissionError::CastAtOutOfWindow, "{at}");
+    }
+}
+
+/// Voter 1's ballot, cast at `at` (its proof copied from `honest`).
+fn cast_at(c: &mut Case, at: u64, honest: &BallotEnvelope) -> BallotEnvelope {
+    let v = &c.f.voters[1];
+    let vid = voter_id(v.public_key().as_bytes());
+    let weight = c.census.weight(&vid).unwrap();
+    let (vks, m) = (&c.f.verified, &c.f.matrix);
+    let pkg = build_package(vks, m, &vid, weight, at, &[1], &mut c.f.rng).unwrap();
+    let mut env = BallotEnvelope::sign(pkg, v, &mut c.f.rng).unwrap();
+    env.validity_proof = honest.validity_proof.clone();
+    env
+}
+
+/// `cast_at` at either edge of the window is eligible; the clock bound is a separate check.
+#[test]
+fn cast_at_window_edges_and_the_clock_bound() {
+    let mut c = case(true);
+    let honest = c.envs[1].clone();
+    let (start, end) = (c.params.start, c.params.end);
+    for at in [start, end, end + CLOCK_SKEW] {
+        let env = cast_at(&mut c, at, &honest);
+        let e = check_envelope(&c.params, Some(&c.census), c.validator, &env).unwrap();
+        assert_eq!(e.package.cast_at, at);
+    }
+    assert_eq!(check_cast_at(start + CLOCK_SKEW, start), Ok(()));
+    assert_eq!(
+        check_cast_at(start + CLOCK_SKEW + 1, start),
+        Err(AdmissionError::CastAtOutOfWindow)
+    );
+    assert_eq!(check_cast_at(u64::MAX, u64::MAX), Ok(()));
 }
 
 #[test]
@@ -196,7 +260,16 @@ fn header_checks_precede_the_body_parse() {
         Err(AdmissionError::Malformed)
     );
     let vid = voter_id(c.outsider.public_key().as_bytes());
-    let mut pkg = build_package(&c.f.verified, &c.f.matrix, &vid, 1, &[1], &mut c.f.rng).unwrap();
+    let mut pkg = build_package(
+        &c.f.verified,
+        &c.f.matrix,
+        &vid,
+        1,
+        c.f.verified.params.start,
+        &[1],
+        &mut c.f.rng,
+    )
+    .unwrap();
     pkg[at..at + 8].fill(0xFF);
     let outsider = BallotEnvelope::sign(pkg, &c.outsider, &mut c.f.rng).unwrap();
     assert_eq!(

@@ -134,7 +134,16 @@ fn organizer_key_of_the_wrong_length_is_refused() {
 fn the_default_validator_refuses_any_proof() {
     let mut f = fixture(3, 2, 2, 1, 1, 65);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
+    let bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1],
+        &mut f.rng,
+    )
+    .unwrap();
     let pkg = parse_package(&f.params, &bytes).unwrap();
     assert_eq!(NoProofValidator.check(&f.params, &pkg, 1, None), Ok(()));
     assert_eq!(
@@ -147,7 +156,16 @@ fn the_default_validator_refuses_any_proof() {
 fn non_canonical_words_and_trailing_bytes_are_named() {
     let mut f = fixture(3, 2, 2, 2, 1, 66);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[1, 0], &mut f.rng).unwrap();
+    let bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1, 0],
+        &mut f.rng,
+    )
+    .unwrap();
     let layout = PackageLayout::new(&f.params);
     for at in [
         layout.t0_range(2).unwrap().start,

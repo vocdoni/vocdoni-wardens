@@ -410,6 +410,7 @@ async fn submit_batch(
             ctx.census.as_deref(),
             validator.as_ref(),
             req.envelopes,
+            now_secs(),
         )
     })
     .await?

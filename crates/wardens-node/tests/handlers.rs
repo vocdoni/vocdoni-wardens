@@ -1587,14 +1587,22 @@ async fn a_log_over_the_voter_cap_publishes_nothing() {
     let outsider = wardens_crypto::UserSigningKey::from_seed(&[0x77; 32]);
     let vid = wardens_protocol::params::voter_id(outsider.public_key().as_bytes());
     let vks = h.vks.clone().unwrap();
-    let pkg =
-        wardens_protocol::package::build_package(&vks, &h.e.matrix, &vid, 1, &[1], &mut h.rng)
-            .unwrap();
+    let pkg = wardens_protocol::package::build_package(
+        &vks,
+        &h.e.matrix,
+        &vid,
+        1,
+        vks.params.start,
+        &[1],
+        &mut h.rng,
+    )
+    .unwrap();
     let entry = h.hub_commit(vec![pkg.clone()], vec![], &[2, 3]);
     let row = wardens_node::store::PackageRow {
         digest: pkg_digest(&pkg),
         voter_id: vid,
         nonce: pkg[65..97].try_into().ok(),
+        cast_at: vks.params.start,
         bytes: pkg,
     };
     wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &[row], u32::MAX)
@@ -1754,7 +1762,16 @@ async fn a_close_does_not_wait_for_another_elections_opens() {
             [vks.genesis.as_slice(), b.eid().as_slice()],
         )
         .unwrap();
-    let pkg = build_package(&vks, &b.matrix, &b.voter_id(0), 1, &[1], &mut rng(5)).unwrap();
+    let pkg = build_package(
+        &vks,
+        &b.matrix,
+        &b.voter_id(0),
+        1,
+        vks.params.start,
+        &[1],
+        &mut rng(5),
+    )
+    .unwrap();
     let packages = vec![pkg];
     let offer = HubToWarden::CustodyOffer {
         election_id: b.eid(),
