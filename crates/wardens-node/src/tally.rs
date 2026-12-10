@@ -12,7 +12,9 @@ use std::time::Instant;
 use futures_util::StreamExt;
 #[cfg(feature = "test-hooks")]
 use wardens_crypto::Fp;
-use wardens_crypto::lattice::{Matrix, Opening, OpeningSum};
+#[cfg(feature = "test-hooks")]
+use wardens_crypto::lattice::Opening;
+use wardens_crypto::lattice::{LatticeError, Matrix, OpeningSum};
 use wardens_crypto::{Digest, KemDecapsKey, os_rng};
 use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry};
@@ -61,8 +63,9 @@ fn publish(
 pub const REOPEN_CHUNK: usize = 256;
 
 /// Re-opens every counted package from this warden's slot (R3: no per-package secret is stored),
-/// pipelined: the next chunk is read while one is opened in parallel and the last one summed.
-/// `None` if a package is missing or no longer opens (the caller abstains); all zeroize on drop.
+/// pipelined: the next chunk is read while one is opened and summed in parallel, each thread
+/// summing its own part. `None` if a package is missing or no longer opens (the caller
+/// abstains); all zeroize on drop.
 fn reopen_sum(
     core: &Core,
     row: &ElectionRow,
@@ -75,6 +78,8 @@ fn reopen_sum(
     drop(seed);
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     let lanes = usize::from(params.num_fields);
+    let summing =
+        |e: LatticeError| NodeError::refused(ErrorCode::Internal, format!("opening sum: {e}"));
     std::thread::scope(|s| {
         // One chunk ahead at most, so at most three chunks are held at once.
         let (bytes_tx, bytes_rx) = sync_channel::<Result<Vec<Option<Vec<u8>>>, NodeError>>(1);
@@ -94,47 +99,33 @@ fn reopen_sum(
                 }
             }
         });
-        let (open_tx, open_rx) = sync_channel::<Vec<Option<Opening>>>(1);
-        // A sum over a strict prefix of `C` must not linger (D7.8): it is dropped on every exit.
-        let summer = s.spawn(move || -> Result<Option<OpeningSum>, NodeError> {
-            let mut sum = OpeningSum::new(lanes);
-            for openings in open_rx {
-                for opening in &openings {
-                    let Some(opening) = opening else {
+        // A sum over a strict prefix of `C` must not linger (D7.8): it is dropped on every exit,
+        // which also stops the reader.
+        let mut sum = OpeningSum::new(lanes);
+        for read in bytes_rx {
+            let bytes = read?;
+            let parts: Vec<_> = bytes.chunks(bytes.len().div_ceil(threads).max(1)).collect();
+            let sums = wardens_protocol::parallel::map(&parts, threads, |part| {
+                let mut sum = OpeningSum::new(lanes);
+                for b in part.iter() {
+                    let opened = b
+                        .as_deref()
+                        .and_then(|b| crate::open_own_slot(params, matrix, index, &dk, b));
+                    let Some(opening) = opened else {
                         return Ok(None);
                     };
-                    sum.add(opening).map_err(|e| {
-                        NodeError::refused(ErrorCode::Internal, format!("opening sum: {e}"))
-                    })?;
+                    sum.add(&opening)?;
                 }
-            }
-            Ok(Some(sum))
-        });
-        let mut failed = None;
-        for read in bytes_rx {
-            let bytes = match read {
-                Ok(b) => b,
-                Err(e) => {
-                    failed = Some(e);
-                    break;
-                }
-            };
-            let openings = wardens_protocol::parallel::map(&bytes, threads, |b| {
-                crate::open_own_slot(params, matrix, index, &dk, b.as_deref()?)
+                Ok(Some(sum))
             });
-            // The summer stopped (a package that does not open, or an error): stop too.
-            if open_tx.send(openings).is_err() {
-                break;
+            for part in sums {
+                let Some(part) = part.map_err(summing)? else {
+                    return Ok(None);
+                };
+                sum.merge(&part).map_err(summing)?;
             }
         }
-        drop(open_tx);
-        let summed = summer
-            .join()
-            .map_err(|_| NodeError::Join("opening sum panicked".into()))?;
-        match failed {
-            Some(e) => Err(e),
-            None => summed,
-        }
+        Ok(Some(sum))
     })
 }
 

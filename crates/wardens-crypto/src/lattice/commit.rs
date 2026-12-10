@@ -231,6 +231,37 @@ impl OpeningSum {
         Ok(())
     }
 
+    /// Adds the sum `o` of other openings, so parts summed on separate threads combine to the
+    /// serial sum; the same count ceiling and overflow checks as [`Self::add`], unchanged on error.
+    pub fn merge(&mut self, o: &OpeningSum) -> Result<(), LatticeError> {
+        if o.s.len() != self.s.len() {
+            return Err(LatticeError::Lanes);
+        }
+        let count = self
+            .count
+            .checked_add(o.count)
+            .filter(|c| *c <= MAX_COUNT)
+            .ok_or(LatticeError::Count)?;
+        let overflow = self
+            .r
+            .iter()
+            .zip(o.r.iter())
+            .fold(Choice::from(0), |o, (a, b)| {
+                o | Choice::from(u8::from(a.overflowing_add(*b).1))
+            });
+        if bool::from(overflow) {
+            return Err(LatticeError::Overflow);
+        }
+        for (a, b) in self.r.iter_mut().zip(o.r.iter()) {
+            *a += *b;
+        }
+        for (a, b) in self.s.iter_mut().zip(o.s.iter()) {
+            *a += *b;
+        }
+        self.count = count;
+        Ok(())
+    }
+
     pub fn s(&self) -> &[Fp] {
         &self.s
     }
@@ -407,6 +438,69 @@ mod tests {
             (sum.count, sum.r[0], sum.r[1], sum.s[0]),
             (3, 7, i64::MIN, Fp::ZERO)
         );
+    }
+
+    /// Openings split over parts in any way merge to the serial sum, count included.
+    #[test]
+    fn merged_parts_equal_the_serial_sum() {
+        let opening = |i: i64| Opening {
+            s: Zeroizing::new(vec![
+                Fp::from_u64_reduced(i as u64 * 7 + 1),
+                Fp::from_u64_reduced(i as u64),
+            ]),
+            r: Zeroizing::new(
+                (0..R_LEN as i64)
+                    .map(|t| ((i * 31 + t) % 255 - 127) as i8)
+                    .collect(),
+            ),
+        };
+        let all: Vec<Opening> = (0..10).map(opening).collect();
+        let mut serial = OpeningSum::new(2);
+        for o in &all {
+            serial.add(o).unwrap();
+        }
+        let want = (
+            serial.s().to_vec(),
+            serial.encode_r().unwrap(),
+            serial.count(),
+        );
+        for split in [1, 3, 4, 10] {
+            let mut merged = OpeningSum::new(2);
+            for part in all.chunks(split) {
+                let mut sum = OpeningSum::new(2);
+                for o in part {
+                    sum.add(o).unwrap();
+                }
+                merged.merge(&sum).unwrap();
+            }
+            merged.merge(&OpeningSum::new(2)).unwrap();
+            let got = (
+                merged.s().to_vec(),
+                merged.encode_r().unwrap(),
+                merged.count(),
+            );
+            assert_eq!(got, want, "parts of {split}");
+        }
+    }
+
+    #[test]
+    fn merge_refuses_and_leaves_the_sum_unchanged() {
+        let unchanged = |s: &OpeningSum, count, r0, r1| {
+            assert_eq!((s.count, s.r[0], s.r[1], s.s[0]), (count, r0, r1, Fp::ZERO));
+        };
+        let mut sum = sum_with(3, 7, i64::MIN);
+        assert_eq!(sum.merge(&OpeningSum::new(2)), Err(LatticeError::Lanes));
+        assert_eq!(sum.merge(&sum_with(1, 0, -1)), Err(LatticeError::Overflow));
+        unchanged(&sum, 3, 7, i64::MIN);
+        let mut sum = sum_with(MAX_COUNT - 2, 5, 6);
+        assert_eq!(sum.merge(&sum_with(3, 1, 1)), Err(LatticeError::Count));
+        assert_eq!(
+            sum.merge(&sum_with(u64::MAX, 1, 1)),
+            Err(LatticeError::Count)
+        );
+        unchanged(&sum, MAX_COUNT - 2, 5, 6);
+        assert_eq!(sum.merge(&sum_with(2, 1, 1)), Ok(()));
+        unchanged(&sum, MAX_COUNT, 6, 7);
     }
 
     #[test]
