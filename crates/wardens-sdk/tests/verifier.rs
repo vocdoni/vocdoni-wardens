@@ -501,3 +501,36 @@ fn offline_data_of_another_election_is_refused() {
         Err(VerifyError::WrongElection)
     );
 }
+
+/// A warden publishes one partial or one abstain, in an unverified election too.
+#[test]
+fn one_record_per_index_in_an_unverified_election() {
+    use wardens_protocol::tally::Abstain;
+    let e = election();
+    let p = &e.data.result.partials[0];
+    let abstain = |i: u8| {
+        Abstain::create(
+            e.params.election_id,
+            i,
+            p.manifest_head,
+            p.exclusion_digest,
+            &e.wardens[usize::from(i) - 1],
+            &mut rng(6),
+        )
+        .unwrap()
+    };
+    // Warden 3 abstains instead: still a valid election with θ = 2 partials.
+    let mut ok = data();
+    ok.result.partials.truncate(2);
+    ok.result.abstains.push(abstain(3));
+    let published = ok.result.result.as_mut().unwrap();
+    published.consistency = Consistency::NoCrossCheck;
+    assert_eq!(verify(&ok).unwrap().tally, e.expected_tally);
+    // Warden 1 publishes both, or abstains twice.
+    let mut both = data();
+    both.result.abstains.push(abstain(1));
+    assert_eq!(verify(&both), Err(VerifyError::DuplicateRecord(1)));
+    let mut twice = ok.clone();
+    twice.result.abstains.push(abstain(3));
+    assert_eq!(verify(&twice), Err(VerifyError::DuplicateRecord(3)));
+}

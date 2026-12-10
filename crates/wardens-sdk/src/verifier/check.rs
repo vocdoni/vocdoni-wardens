@@ -248,14 +248,7 @@ impl<'a> Stream<'a> {
                 &served.exclusions.frozen_reports,
             )?,
         }
-        check_records(
-            params,
-            trusted,
-            manifest_head,
-            set,
-            served.result,
-            tally.is_some(),
-        )?;
+        check_records(params, trusted, manifest_head, set, served.result)?;
         Ok(Stream {
             vks,
             trusted,
@@ -651,27 +644,24 @@ fn check_reports(
     Ok(())
 }
 
-/// Every partial and abstain: signed, bound to the manifest and exclusion set; in a verified
-/// election, one record per index.
+/// Every partial and abstain: one per index, in every election, as a warden publishes once
+/// (SPEC.md "What the hub can and cannot do"); signed and bound to the manifest and exclusion set.
 fn check_records(
     params: &ElectionParams,
     trusted: &TrustedWardens,
     manifest_head: Digest,
     set: &ExclusionSet,
     res: &ResultResponse,
-    verified: bool,
 ) -> Result<(), VerifyError> {
-    if verified {
-        let mut seen = BTreeSet::new();
-        for i in res
-            .partials
-            .iter()
-            .map(|p| p.index)
-            .chain(res.abstains.iter().map(|a| a.index))
-        {
-            if !seen.insert(i) {
-                return Err(VerifyError::DuplicateRecord(i));
-            }
+    let mut seen = BTreeSet::new();
+    for i in res
+        .partials
+        .iter()
+        .map(|p| p.index)
+        .chain(res.abstains.iter().map(|a| a.index))
+    {
+        if !seen.insert(i) {
+            return Err(VerifyError::DuplicateRecord(i));
         }
     }
     for p in &res.partials {
