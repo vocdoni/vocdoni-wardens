@@ -579,14 +579,16 @@ fn prover_refuses_a_seed_claim_that_is_not_its_own() {
 }
 
 #[test]
-fn malformed_claim_is_produced_whatever_its_fallback_opens() {
+fn malformed_claim_is_refused_before_proving_when_the_own_seed_opens() {
     let w = world(12);
-    // Even for a package whose decapsulated seed opens, a Malformed claim is the prover's to
-    // make (its proof decides); the blob carries no seed.
+    // A package whose decapsulated seed opens is no complaint, whatever claim a prover would
+    // make: the wrapper refuses before it calls the prover.
     let honest = &w.packages[&w.digest(0)];
-    let blob = w
-        .prove(&FixedProver(ComplaintClaim::Malformed), 1, honest)
-        .unwrap();
+    let malformed = FixedProver(ComplaintClaim::Malformed);
+    assert_eq!(w.prove(&malformed, 1, honest), Err(ComplaintError::Opens));
+    // One whose seed does not open gets the malformed blob, with no seed in it.
+    let bad = &w.packages[&w.digest(1)];
+    let blob = w.prove(&malformed, 1, bad).unwrap();
     assert_eq!(blob[0], 0x02);
     assert_eq!(blob.len(), 1 + 32);
     assert_eq!(
