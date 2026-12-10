@@ -20,7 +20,7 @@ pub const RULES_CONTEXT: &str = "vocdoni-wardens-stark v1 ballot rules";
 pub const RULES_ENCODING_VERSION: u8 = 0x02;
 /// Version bytes of the ballot and complaint proofs, each asserted equal in its crate: they fix
 /// the statements and the FRI profile, so the rules name the verifiers an election needs.
-pub const PROOF_SUITE: [u8; 2] = [0xB4, 0xC4];
+pub const PROOF_SUITE: [u8; 2] = [0xB5, 0xC4];
 
 /// Why a policy is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -569,7 +569,7 @@ mod tests {
     }
 
     /// Pinned once; a change means every deployed prover and verifier disagree.
-    const GOLDEN_DIGEST: &str = "d720ac3681ab85e5db70dfa851107e801fdc362ae14d265bcfbbcdbbda9e94fb";
+    const GOLDEN_DIGEST: &str = "09caea83cffd30a8f2e1fd459506191f8e61aec194b0f4e060c8ca5354915988";
 
     #[test]
     fn params_digest_golden_vector() {
@@ -613,7 +613,7 @@ mod tests {
     }
 
     /// Pinned once, like [`GOLDEN_DIGEST`]: a change refuses every election signed before it.
-    const GOLDEN_RULES: &str = "743d3db76b068f38c353820ea357476d342e8a7312f0d4ef2f9d53df6de236ef";
+    const GOLDEN_RULES: &str = "ecefb3fbaec975437780a6f7cea215f019c51c9a898ab5d5ada7cbd99088deca";
 
     #[test]
     fn ballot_rules_golden_vector() {
@@ -677,7 +677,7 @@ mod tests {
                 policy().rules_digest()
             );
         }
-        assert_eq!((PROOF_SUITE, RULES_ENCODING_VERSION), ([0xB4, 0xC4], 0x02));
+        assert_eq!((PROOF_SUITE, RULES_ENCODING_VERSION), ([0xB5, 0xC4], 0x02));
     }
 
     /// Policy bytes of an earlier policy version, or carrying wardens params of an earlier

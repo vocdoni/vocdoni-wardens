@@ -393,7 +393,7 @@ fn old_proof_versions_are_refused() {
     let c = case(3, 2);
     let cfg = ProverConfig::from_os().unwrap();
     let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
-    for v in [0x16, 0xA5] {
+    for v in [0x16, 0xA5, 0xB4] {
         let mut old = bytes.clone();
         old[0] = v;
         assert!(matches!(decode_proof(&old), Err(WireError::Version(x)) if x == v));

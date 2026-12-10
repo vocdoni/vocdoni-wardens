@@ -6,9 +6,9 @@ use p3_batch_stark::BatchProof;
 use crate::config::Config;
 
 /// The lattice ballot statement under the P16 profile. The bytes `0x01` to `0x06`,
-/// `0x12` to `0x16` and `0xA5` are reserved and refused; a proof with any other version
+/// `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused; a proof with any other version
 /// gets `WireError::Version`.
-pub const PROOF_VERSION: u8 = 0xB4;
+pub const PROOF_VERSION: u8 = 0xB5;
 pub const MAX_PROOF_BYTES: usize = 8 << 20;
 // The ballot rules digest names this version.
 const _: () = assert!(PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[0]);
@@ -247,7 +247,7 @@ mod tests {
         let f = fixture();
         // The reserved version bytes and two never used.
         let earlier = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x12, 0x13, 0x14, 0x15, 0x16, 0xA5,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x12, 0x13, 0x14, 0x15, 0x16, 0xA5, 0xB4,
         ];
         for v in earlier.into_iter().chain([0, 0xff]) {
             let mut bytes = f.bytes.clone();
