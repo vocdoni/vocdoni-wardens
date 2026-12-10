@@ -33,6 +33,10 @@ pub struct Grant {
 pub trait Condition {
     type Proof;
     fn check(&self, eid: &ElectionId, proof: &Self::Proof) -> Result<Grant, Denied>;
+
+    /// Called by the issuer when its store failed after `check` granted, so a one-time proof
+    /// consumed by `check` can be given back. The default does nothing.
+    fn restore(&self, _eid: &ElectionId, _proof: &Self::Proof) {}
 }
 
 /// Why a condition refused. Never carries a proof, code or password.

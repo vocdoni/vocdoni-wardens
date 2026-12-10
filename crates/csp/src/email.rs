@@ -1,5 +1,5 @@
 //! Email one-time code condition.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +17,8 @@ pub trait EmailSender: Send + Sync {
 }
 
 /// Settings of [`EmailOtp`]. [`EmailOtp::new`] clamps out-of-range values: `code_digits` to
-/// `6..=9`, `max_sends` and `max_tries` to at least 1, and a zero `ttl` becomes 10 minutes.
+/// `6..=9`, `max_sends` and `max_tries` to at least 1, and a zero `ttl` becomes 10 minutes and
+/// a zero `send_window` one hour.
 #[derive(Clone, Debug)]
 pub struct OtpConfig {
     /// Digits per code, `6..=9`.
@@ -26,13 +27,18 @@ pub struct OtpConfig {
     pub ttl: Duration,
     /// Minimum time between two sends to one address.
     pub cooldown: Duration,
-    /// Codes that may be sent to one address.
+    /// Codes that may be sent to one address within `send_window`.
     pub max_sends: u32,
+    /// Sliding window of the `max_sends` cap.
+    pub send_window: Duration,
     /// Tries allowed per code.
     pub max_tries: u32,
 }
 
 const DEFAULT_TTL: Duration = Duration::from_secs(600);
+const DEFAULT_SEND_WINDOW: Duration = Duration::from_secs(3600);
+/// Phantom entries kept for unlisted addresses (see `EmailOtp::send_code`).
+const MAX_UNLISTED: usize = 10_000;
 
 impl Default for OtpConfig {
     fn default() -> Self {
@@ -41,6 +47,7 @@ impl Default for OtpConfig {
             ttl: DEFAULT_TTL,
             cooldown: Duration::from_secs(60),
             max_sends: 5,
+            send_window: DEFAULT_SEND_WINDOW,
             max_tries: 3,
         }
     }
@@ -53,6 +60,9 @@ impl OtpConfig {
         self.max_tries = self.max_tries.max(1);
         if self.ttl.is_zero() {
             self.ttl = DEFAULT_TTL;
+        }
+        if self.send_window.is_zero() {
+            self.send_window = DEFAULT_SEND_WINDOW;
         }
         self
     }
@@ -81,19 +91,24 @@ struct Pending {
     seq: u64,
     /// False until `sender.send` returned Ok; `check` ignores the code until then.
     delivered: bool,
+    /// Matched by `check`; `restore` can undo it after a store failure.
+    consumed: bool,
 }
 
-#[derive(Default)]
 struct Entry {
     pending: Option<Pending>,
-    sends: u32,
+    /// Send times inside the sliding window.
+    sends: VecDeque<Duration>,
     last_sent: Option<Duration>,
+    /// False for a phantom entry of an unlisted address.
+    listed: bool,
 }
 
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Entry>,
     next_seq: u64,
+    unlisted: usize,
 }
 
 type Eligible = Box<dyn Fn(&str) -> Option<u64> + Send + Sync>;
@@ -134,16 +149,35 @@ impl EmailOtp {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Sends a fresh code to an eligible address, replacing any pending one.
+    /// Sends a fresh code to an eligible address, replacing any pending one. An unlisted address
+    /// gets the same answers, counters and expiry from a phantom entry but no email, so neither
+    /// `send_code` nor `check` tells listed from unlisted (SPEC section 12.5).
     pub fn send_code(&self, email: &str) -> Result<(), Denied> {
         let email = normalize_identifier(email, true).ok_or(Denied::NotEligible)?;
-        if (self.eligible)(&email).is_none() {
-            return Err(Denied::NotEligible);
-        }
+        let listed = (self.eligible)(&email).is_some();
         let now = self.clock.now();
         let (code, seq, prev_last_sent) = {
             let mut st = self.lock();
-            let entry = st.entries.entry(email.clone()).or_default();
+            if !listed && !st.entries.contains_key(&email) {
+                if st.unlisted >= MAX_UNLISTED {
+                    let victim = st
+                        .entries
+                        .iter()
+                        .find(|(_, e)| !e.listed)
+                        .map(|(k, _)| k.clone());
+                    if let Some(k) = victim {
+                        st.entries.remove(&k);
+                        st.unlisted -= 1;
+                    }
+                }
+                st.unlisted += 1;
+            }
+            let entry = st.entries.entry(email.clone()).or_insert_with(|| Entry {
+                pending: None,
+                sends: VecDeque::new(),
+                last_sent: None,
+                listed,
+            });
             if let Some(last) = entry.last_sent {
                 let ready = last.saturating_add(self.config.cooldown);
                 if now < ready {
@@ -152,13 +186,21 @@ impl EmailOtp {
                     });
                 }
             }
-            if entry.sends >= self.config.max_sends {
+            while entry
+                .sends
+                .front()
+                .is_some_and(|t| t.saturating_add(self.config.send_window) <= now)
+            {
+                entry.sends.pop_front();
+            }
+            if entry.sends.len() >= self.config.max_sends as usize {
                 return Err(Denied::TooManyAttempts);
             }
             let code = draw_code(&mut wardens_crypto::os_rng(), self.config.code_digits);
             let prev_last_sent = entry.last_sent;
-            entry.sends += 1;
+            entry.sends.push_back(now);
             entry.last_sent = Some(now);
+            entry.pending = None;
             let seq = st.next_seq;
             st.next_seq = seq.wrapping_add(1);
             if let Some(entry) = st.entries.get_mut(&email) {
@@ -167,11 +209,15 @@ impl EmailOtp {
                     expires: now.saturating_add(self.config.ttl),
                     tries_left: self.config.max_tries,
                     seq,
-                    delivered: false,
+                    delivered: !listed,
+                    consumed: false,
                 });
             }
             (code, seq, prev_last_sent)
         };
+        if !listed {
+            return Ok(());
+        }
         match self.sender.send(&email, &code) {
             Ok(()) => {
                 let mut st = self.lock();
@@ -185,7 +231,7 @@ impl EmailOtp {
             Err(err) => {
                 let mut st = self.lock();
                 if let Some(entry) = st.entries.get_mut(&email) {
-                    entry.sends = entry.sends.saturating_sub(1);
+                    entry.sends.pop_back();
                     if entry.pending.as_ref().is_some_and(|p| p.seq == seq) {
                         entry.pending = None;
                         entry.last_sent = prev_last_sent;
@@ -199,7 +245,10 @@ impl EmailOtp {
     /// Operator unlock: clears the send count, the cooldown and the pending code of an address.
     pub fn reset(&self, email: &str) {
         if let Some(email) = normalize_identifier(email, true) {
-            self.lock().entries.remove(&email);
+            let mut st = self.lock();
+            if st.entries.remove(&email).is_some_and(|e| !e.listed) {
+                st.unlisted -= 1;
+            }
         }
     }
 }
@@ -212,7 +261,7 @@ impl Condition for EmailOtp {
             return Err(Denied::NotEligible);
         }
         let email = normalize_identifier(&proof.0, true).ok_or(Denied::NotEligible)?;
-        let weight = (self.eligible)(&email).ok_or(Denied::NotEligible)?;
+        let weight = (self.eligible)(&email);
         let submitted = proof.1.trim_ascii();
         let well_formed = submitted.len() == self.config.code_digits as usize
             && submitted.bytes().all(|b| b.is_ascii_digit());
@@ -222,7 +271,7 @@ impl Condition for EmailOtp {
         let pending = entry
             .pending
             .as_mut()
-            .filter(|p| p.delivered)
+            .filter(|p| p.delivered && !p.consumed)
             .ok_or(Denied::BadProof)?;
         if now >= pending.expires {
             entry.pending = None;
@@ -231,8 +280,8 @@ impl Condition for EmailOtp {
         pending.tries_left = pending.tries_left.saturating_sub(1);
         let matches =
             well_formed && bool::from(pending.code.as_bytes().ct_eq(submitted.as_bytes()));
-        if matches {
-            entry.pending = None;
+        if let (true, Some(weight)) = (matches, weight) {
+            pending.consumed = true;
             return Ok(Grant {
                 identity: Identity::new(email.into_bytes()),
                 weight,
@@ -243,6 +292,22 @@ impl Condition for EmailOtp {
             return Err(Denied::TooManyAttempts);
         }
         Err(Denied::BadProof)
+    }
+
+    fn restore(&self, eid: &ElectionId, proof: &(String, String)) {
+        let Some(email) = normalize_identifier(&proof.0, true) else {
+            return;
+        };
+        let submitted = proof.1.trim_ascii();
+        let mut st = self.lock();
+        if let Some(p) = st.entries.get_mut(&email).and_then(|e| e.pending.as_mut())
+            && *eid == self.eid
+            && p.consumed
+            && bool::from(p.code.as_bytes().ct_eq(submitted.as_bytes()))
+        {
+            p.consumed = false;
+            p.tries_left = p.tries_left.max(1);
+        }
     }
 }
 
@@ -298,7 +363,7 @@ mod tests {
 
     use crate::condition::ManualClock;
     use crate::credential::CspSigningKey;
-    use crate::issuer::{IssueError, Issuer, MemoryStore};
+    use crate::issuer::{Bound, IssuanceStore, IssueError, Issuer, MemoryStore, StoreError};
     use rand_core::{TryCryptoRng, TryRng};
     use std::convert::Infallible;
 
@@ -470,14 +535,155 @@ mod tests {
     #[test]
     fn ineligible_or_malformed_address() {
         let (otp, sender, _) = setup();
-        assert_eq!(otp.send_code("eve@example.org"), Err(Denied::NotEligible));
         assert_eq!(otp.send_code("a b@example.org"), Err(Denied::NotEligible));
         assert_eq!(otp.send_code(""), Err(Denied::NotEligible));
-        assert!(sender.sent().is_empty());
         assert_eq!(
-            otp.check(&EID, &proof("eve@example.org", "12345678")),
+            otp.check(&EID, &proof("a b@example.org", "12345678")),
             Err(Denied::NotEligible)
         );
+        assert!(sender.sent().is_empty());
+    }
+
+    /// Runs one scripted exchange and returns every answer, so two addresses can be compared.
+    fn script(otp: &EmailOtp, clock: &ManualClock, who: &str) -> Vec<Result<(), Denied>> {
+        let mut out = vec![];
+        out.push(otp.check(&EID, &proof(who, "12345678")).map(|_| ()));
+        out.push(otp.send_code(who));
+        out.push(otp.send_code(who));
+        for _ in 0..3 {
+            out.push(otp.check(&EID, &proof(who, "00000000")).map(|_| ()));
+        }
+        out.push(otp.check(&EID, &proof(who, "00000000")).map(|_| ()));
+        clock.advance(Duration::from_secs(60));
+        out.push(otp.send_code(who));
+        clock.advance(Duration::from_secs(600));
+        out.push(otp.check(&EID, &proof(who, "00000000")).map(|_| ()));
+        for _ in 0..8 {
+            clock.advance(Duration::from_secs(60));
+            out.push(otp.send_code(who));
+        }
+        out
+    }
+
+    #[test]
+    fn unlisted_and_listed_addresses_get_the_same_answers() {
+        let (a, _, ca) = setup();
+        let (b, _, cb) = setup();
+        let listed = script(&a, &ca, "bob@example.org");
+        let unlisted = script(&b, &cb, "eve@example.org");
+        assert_eq!(listed, unlisted);
+        assert!(listed.contains(&Err(Denied::RateLimited {
+            retry_after: Duration::from_secs(60)
+        })));
+        assert!(listed.contains(&Err(Denied::TooManyAttempts)));
+        assert!(listed.contains(&Err(Denied::Expired)));
+    }
+
+    #[test]
+    fn unlisted_address_gets_no_email_and_never_a_grant() {
+        let (otp, sender, _) = setup();
+        assert_eq!(otp.send_code("eve@example.org"), Ok(()));
+        assert!(sender.sent().is_empty());
+        let st = otp.lock();
+        let code = st.entries["eve@example.org"]
+            .pending
+            .as_ref()
+            .unwrap()
+            .code
+            .clone();
+        drop(st);
+        // even the phantom code (unknown to anyone) does not open an unlisted address
+        assert_eq!(
+            otp.check(&EID, &proof("eve@example.org", &code)),
+            Err(Denied::BadProof)
+        );
+    }
+
+    #[test]
+    fn unlisted_phantoms_are_bounded() {
+        let (otp, _, _) = setup();
+        for i in 0..MAX_UNLISTED + 50 {
+            otp.send_code(&format!("u{i}@example.org")).unwrap();
+        }
+        let st = otp.lock();
+        assert_eq!(st.unlisted, MAX_UNLISTED);
+        assert_eq!(st.entries.len(), MAX_UNLISTED);
+    }
+
+    #[test]
+    fn send_cap_is_a_sliding_window() {
+        let (otp, sender, clock) = setup();
+        for _ in 0..5 {
+            otp.send_code(ALICE).unwrap();
+            clock.advance(Duration::from_secs(60));
+        }
+        assert_eq!(otp.send_code(ALICE), Err(Denied::TooManyAttempts));
+        // the lock-out does not persist: the oldest send leaves the window
+        clock.advance(Duration::from_secs(3600));
+        otp.send_code(ALICE).unwrap();
+        assert_eq!(sender.sent().len(), 6);
+        assert!(otp.check(&EID, &proof(ALICE, &last_code(&sender))).is_ok());
+    }
+
+    #[test]
+    fn a_send_inside_the_cooldown_keeps_the_pending_code() {
+        let (otp, sender, clock) = setup();
+        otp.send_code(ALICE).unwrap();
+        let code = last_code(&sender);
+        clock.advance(Duration::from_secs(10));
+        assert!(matches!(
+            otp.send_code(ALICE),
+            Err(Denied::RateLimited { .. })
+        ));
+        assert!(otp.check(&EID, &proof(ALICE, &code)).is_ok());
+    }
+
+    #[test]
+    fn restore_gives_back_a_consumed_code_once() {
+        let (otp, sender, _) = setup();
+        otp.send_code(ALICE).unwrap();
+        let code = last_code(&sender);
+        let p = proof(ALICE, &code);
+        otp.restore(&EID, &p);
+        assert!(otp.check(&EID, &p).is_ok());
+        // a wrong code or another election does not restore it
+        otp.restore(&EID, &proof(ALICE, &wrong(&code)));
+        otp.restore(&[0x99; 32], &p);
+        assert_eq!(otp.check(&EID, &p), Err(Denied::BadProof));
+        otp.restore(&EID, &p);
+        assert!(otp.check(&EID, &p).is_ok());
+    }
+
+    #[test]
+    fn a_store_failure_does_not_burn_the_code() {
+        struct Flaky(Mutex<bool>, MemoryStore);
+        impl IssuanceStore for Flaky {
+            fn bind(
+                &self,
+                eid: &ElectionId,
+                key: &[u8; 32],
+                v: &VoterId,
+                w: u64,
+                cap: Option<u32>,
+            ) -> Result<Bound, StoreError> {
+                if std::mem::take(&mut *self.0.lock().unwrap()) {
+                    return Err(StoreError("down".into()));
+                }
+                self.1.bind(eid, key, v, w, cap)
+            }
+        }
+        let issuer = Issuer::new(
+            CspSigningKey::from_seed(&[5; 32]),
+            Flaky(Mutex::new(true), MemoryStore::new()),
+        );
+        let (otp, sender, _) = setup();
+        otp.send_code(ALICE).unwrap();
+        let p = proof(ALICE, &last_code(&sender));
+        assert!(matches!(
+            issuer.issue(&otp, &EID, &p, &V1, None),
+            Err(IssueError::Store(_))
+        ));
+        assert!(issuer.issue(&otp, &EID, &p, &V1, None).is_ok());
     }
 
     #[test]
@@ -622,6 +828,7 @@ mod tests {
             ttl: Duration::ZERO,
             cooldown: Duration::ZERO,
             max_sends: 0,
+            send_window: Duration::ZERO,
             max_tries: 0,
         });
         otp.send_code(ALICE).unwrap();
