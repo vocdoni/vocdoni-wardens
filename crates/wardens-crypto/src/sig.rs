@@ -147,7 +147,8 @@ impl UserSigningKey {
         body: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, CryptoError> {
-        let m = signing_message(tag, body);
+        // A copy of `body`, wiped after signing as on the warden path.
+        let m = Zeroizing::new(signing_message(tag, body));
         self.0
             .expanded_key()
             .sign_randomized(&m, &[], rng)
