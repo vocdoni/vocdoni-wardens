@@ -8,7 +8,7 @@
 use wardens_crypto::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::admission::check_batch;
-use wardens_protocol::batch::verify_log_from;
+use wardens_protocol::batch::{batch_digest, verify_log_from};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::wire::{ErrorCode, decode, hex32};
 
@@ -94,17 +94,17 @@ impl<A: HubApi> Node<A> {
                 if count > len {
                     return Ok(Err("hub log is shorter than the local log"));
                 }
-                for (n, want) in (0..count).zip(&local) {
-                    if store::committed_entry(c, &eid, n)?.as_ref() != Some(want) {
-                        return Ok(Err("hub log diverges from the local log"));
-                    }
+                let stored = store::committed_entries(c, &eid)?;
+                if stored.len() != count as usize || local.get(..stored.len()) != Some(&stored[..])
+                {
+                    return Ok(Err("hub log diverges from the local log"));
                 }
                 Ok(Ok((count, head)))
             })
             .await?
             .map_err(verify_err)?;
         // The hub's prefix is the local, already verified log: verify only the new entries,
-        // chained from the local head (positions, head links and every certificate).
+        // chained from the local head (positions, head links and every certificate, once).
         let core = self.core.clone();
         let params = row.params.clone();
         let (entries, head) = blocking(move || {
@@ -115,8 +115,15 @@ impl<A: HubApi> Node<A> {
         })
         .await?;
 
+        // Batch n + 1 is fetched while batch n is checked; at most two are held.
+        let mut next = match count < len {
+            true => Some(self.api.batch(&eid, count).await),
+            false => None,
+        };
         for (n, entry) in (count..len).zip(entries.into_iter().skip(count as usize)) {
-            let b = self.api.batch(&eid, n).await?;
+            let b = next
+                .take()
+                .ok_or_else(|| verify_err(format!("batch {n} not fetched")))??;
             if b.entry != entry {
                 return Err(verify_err(format!(
                     "batch {n} does not match its log entry"
@@ -126,7 +133,7 @@ impl<A: HubApi> Node<A> {
                 .map_err(|e| verify_err(format!("batch {n}: {e}")))?;
             let core = self.core.clone();
             let params = self.core.with_csp_key(row.params.clone());
-            let rows = blocking(move || {
+            let check = blocking(move || {
                 let census = core.batch_census(&params, &b.envelopes)?;
                 check_batch(
                     &params,
@@ -139,13 +146,27 @@ impl<A: HubApi> Node<A> {
                     verify_err(format!("batch {n}: {e}"))
                 })?;
                 let packages: Vec<Vec<u8>> = b.envelopes.into_iter().map(|e| e.package).collect();
-                b.entry
-                    .cert
-                    .verify_with_packages(&params, &core.trusted, &packages)
-                    .map_err(|e| verify_err(format!("batch {n}: {e}")))?;
-                Ok(package_rows(packages).1)
-            })
-            .await?;
+                // The certificate was verified with the log entry it equals: only `K` and `D_b`
+                // are left to recompute from the bytes.
+                let (digests, rows) = package_rows(packages);
+                if u32::try_from(rows.len()).ok() != Some(b.entry.k)
+                    || batch_digest(&eid, &digests) != b.entry.d_b
+                {
+                    return Err(verify_err(format!(
+                        "batch {n}: K or D_b does not recompute from the packages"
+                    )));
+                }
+                Ok(rows)
+            });
+            let fetch = async {
+                match n.checked_add(1).filter(|m| *m < len) {
+                    Some(m) => Some(self.api.batch(&eid, m).await),
+                    None => None,
+                }
+            };
+            let (rows, fetched) = tokio::join!(check, fetch);
+            let rows = rows?;
+            next = fetched;
             let cap = row.params.voter_cap();
             self.core
                 .db(move |c| store::store_committed(c, &eid, &entry, &rows, cap))

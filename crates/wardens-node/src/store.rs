@@ -851,6 +851,29 @@ pub fn committed_entry(
     .transpose()
 }
 
+/// `(d_b, log_head)` of every committed batch, in batch order (one range query).
+pub fn committed_entries(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<(Digest, Digest)>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT d_b, log_head FROM batches WHERE election_id = ?1 AND committed = 1
+         ORDER BY batch_no",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (d, h) = row?;
+        out.push((
+            to32(d, "d_b")?,
+            to32(h.ok_or(StoreError::Corrupt("log_head"))?, "log_head")?,
+        ));
+    }
+    Ok(out)
+}
+
 /// `(prev_head, d_b)` of the pending (uncommitted) entry for batch `n`.
 pub fn pending(
     conn: &Connection,
