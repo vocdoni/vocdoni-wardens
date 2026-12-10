@@ -4,7 +4,7 @@
 //! [`publish`] holds the crate's single call of `store::publish_once`: the signed output is
 //! committed before the caller gets the bytes, and the stored bytes are what is sent, unchanged,
 //! on every later request, reconnect or restart.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 use std::time::Instant;
