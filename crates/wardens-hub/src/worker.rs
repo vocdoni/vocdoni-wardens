@@ -1918,6 +1918,15 @@ impl Worker {
         if let Some(e) = self.precheck(&from, p.index, false, false) {
             return e;
         }
+        // Only the warden's own signed word keeps the freeze waiting (ADV-10).
+        let (params, app, p2) = (self.params.clone(), self.app.clone(), p.clone());
+        let signed = tokio::task::spawn_blocking(move || p2.verify(&params, &app.registry.trusted));
+        if !matches!(signed.await, Ok(Ok(()))) {
+            return werr(
+                ErrorCode::BadSignature,
+                "progress not signed by this warden",
+            );
+        }
         // Progress counts only while `remaining` goes down (SPEC.md "Freeze certificate").
         let now = now_ms();
         let down = self

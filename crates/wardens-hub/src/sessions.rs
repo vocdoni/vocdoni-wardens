@@ -625,10 +625,17 @@ fn on_frame(
             index,
             digest,
             proof,
+            sig,
         } => {
             let (app, from) = (app.clone(), *from);
             pending.spawn(async move {
-                let r = check_complaint(app, from, election_id, index, digest, proof).await;
+                let upload = Upload {
+                    index,
+                    digest,
+                    proof,
+                    sig,
+                };
+                let r = check_complaint(app, from, election_id, upload).await;
                 (id, r)
             });
             return;
@@ -734,19 +741,34 @@ enum Loaded {
     Unknown,
 }
 
+/// A complaint upload as the warden sent it.
+struct Upload {
+    index: u8,
+    digest: wardens_protocol::Digest,
+    proof: Vec<u8>,
+    sig: Vec<u8>,
+}
+
 /// An uploaded complaint, checked off the election worker on the hub-wide pool, then handed to
 /// the worker, which stores it (rejecting a held package) or refuses the warden. Every cheap
-/// refusal comes before a check permit; only a proof the verifier finds invalid refuses its
-/// warden, never a failure of the hub's own (SPEC.md "Admission-time complaints").
+/// refusal comes before a check permit; only a proof the verifier finds invalid, in an upload
+/// the warden signed, refuses its warden, never a failure of the hub's own or an unsigned
+/// upload (SPEC.md "Admission-time complaints").
 async fn check_complaint(
     app: AppState,
     from: WardenId,
     eid: ElectionId,
-    index: u8,
-    digest: wardens_protocol::Digest,
-    proof: Vec<u8>,
+    up: Upload,
 ) -> HubToWarden {
-    use wardens_protocol::complaint::{ComplaintError, complaint_digest, verify_complaint};
+    use wardens_protocol::complaint::{
+        ComplaintError, complaint_digest, verify_complaint, verify_upload,
+    };
+    let Upload {
+        index,
+        digest,
+        proof,
+        sig,
+    } = up;
     use wardens_protocol::crypto::lattice::Matrix;
     use wardens_protocol::package::parse_package;
     let Some(handle) = app.worker(&eid) else {
@@ -769,6 +791,22 @@ async fn check_complaint(
     if app.config.complaint_verifier.is_none() {
         return hub_err(ErrorCode::Unavailable, "this hub has no complaint verifier");
     }
+    // ADV-05: an upload the warden did not sign is refused and bans nobody.
+    let (p2, a2) = (params.clone(), app.clone());
+    let signed = tokio::task::spawn_blocking(move || {
+        let ok = verify_upload(&p2, &a2.registry.trusted, index, &digest, &proof, &sig).is_ok();
+        (ok, proof)
+    })
+    .await;
+    let proof = match signed {
+        Ok((true, proof)) => proof,
+        _ => {
+            return hub_err(
+                ErrorCode::BadSignature,
+                "complaint upload not signed by this warden",
+            );
+        }
+    };
     let Some(_claim) = app.complaints_in_flight.claim((eid, index, digest)) else {
         return hub_err(ErrorCode::Busy, "this complaint is being checked");
     };

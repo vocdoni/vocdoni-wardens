@@ -10,9 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use wardens_crypto::{Ciphertext, Digest, os_rng};
-use wardens_protocol::complaint::{
-    ComplaintClaim, ComplaintError, ComplaintVerifier, Ready, ReadyProgress,
-};
+use wardens_protocol::complaint::{ComplaintClaim, ComplaintError, ComplaintVerifier, Ready};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::FinalManifest;
@@ -82,17 +80,9 @@ async fn the_hub_waits_for_progress_up_to_ready_deadline_and_keeps_late_readys()
     let send = |w: usize, msg: WardenToHub| c.wardens[w].send_initiated(msg);
 
     // Warden 4 reports progress from the close on, its count going down, and never ends.
-    let progress = |remaining: u32| {
-        WardenToHub::Progress(ReadyProgress {
-            election_id: eid,
-            index: 4,
-            manifest_head: m.manifest_head,
-            remaining,
-        })
-    };
     let pump = async {
         for remaining in (1..10_000u32).rev() {
-            ok(send(3, progress(remaining)).await);
+            ok(send(3, progress(&m, 4, remaining)).await);
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
@@ -197,12 +187,7 @@ async fn stalled_progress_counts_as_silence() {
     })
     .await;
     let eid = org.eid();
-    let stuck = WardenToHub::Progress(ReadyProgress {
-        election_id: eid,
-        index: 4,
-        manifest_head: m.manifest_head,
-        remaining: 5,
-    });
+    let stuck = progress(&m, 4, 5);
     // Warden 4 repeats the same count from the close on, while the others send their Ready.
     let start = Instant::now();
     let pump = async {
@@ -238,20 +223,19 @@ async fn a_disconnected_warden_gets_the_reconnect_grace() {
     })
     .await;
     let eid = org.eid();
-    let p = WardenToHub::Progress(ReadyProgress {
-        election_id: eid,
-        index: 4,
-        manifest_head: m.manifest_head,
-        remaining: 1,
-    });
+    // ADV-10: progress the warden did not sign is refused and keeps nobody waiting.
+    let WardenToHub::Progress(mut forged) = progress(&m, 4, 1) else {
+        unreachable!()
+    };
+    forged.remaining = 0;
+    let r = c.wardens[3]
+        .send_initiated(WardenToHub::Progress(forged))
+        .await;
+    assert_eq!(refused(r), ErrorCode::BadSignature);
+    let p = progress(&m, 4, 1);
     ok(c.wardens[3].send_initiated(p).await);
     readys_of_three(&c, &m).await;
-    let p = WardenToHub::Progress(ReadyProgress {
-        election_id: eid,
-        index: 4,
-        manifest_head: m.manifest_head,
-        remaining: 0,
-    });
+    let p = progress(&m, 4, 0);
     ok(c.wardens[3].send_initiated(p).await);
     let gone = Instant::now();
     c.wardens[3].disconnect();

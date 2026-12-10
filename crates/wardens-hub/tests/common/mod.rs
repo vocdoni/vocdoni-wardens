@@ -603,3 +603,48 @@ pub fn slowdown() -> f64 {
 pub fn sc(d: Duration) -> Duration {
     d.mul_f64(slowdown())
 }
+
+/// Committee `index`'s signed upload of complaint `proof` against `digest`, with the default
+/// committee `0..nu` (its key is `warden_sk(index - 1)`).
+pub fn upload(
+    eid: ElectionId,
+    index: u8,
+    digest: wardens_protocol::Digest,
+    proof: Vec<u8>,
+) -> wardens_protocol::wire::WardenToHub {
+    let sk = warden_sk(usize::from(index) - 1);
+    let sig = wardens_protocol::complaint::sign_upload(
+        &eid,
+        index,
+        &digest,
+        &proof,
+        &sk,
+        &mut wardens_crypto::os_rng(),
+    )
+    .unwrap();
+    wardens_protocol::wire::WardenToHub::Complaint {
+        election_id: eid,
+        index,
+        digest,
+        proof,
+        sig,
+    }
+}
+
+/// Committee `index`'s signed progress over manifest `m`, as [`upload`] picks its key.
+pub fn progress(
+    m: &wardens_protocol::tally::FinalManifest,
+    index: u8,
+    remaining: u32,
+) -> wardens_protocol::wire::WardenToHub {
+    let sk = warden_sk(usize::from(index) - 1);
+    let p = wardens_protocol::complaint::ReadyProgress::create(
+        m,
+        index,
+        remaining,
+        &sk,
+        &mut wardens_crypto::os_rng(),
+    )
+    .unwrap();
+    wardens_protocol::wire::WardenToHub::Progress(p)
+}

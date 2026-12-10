@@ -466,12 +466,13 @@ pub enum WardenToHub {
     Ready(Ready),
     Chunk(Chunk),
     /// Verified elections: one complaint blob (claim and proof) of warden `index` against
-    /// package `digest`.
+    /// package `digest`, signed over `complaint::upload_body`.
     Complaint {
         election_id: ElectionId,
         index: u8,
         digest: Digest,
         proof: Vec<u8>,
+        sig: Vec<u8>,
     },
     /// Verified elections: complaints still being proved before the Ready can be signed.
     Progress(ReadyProgress),

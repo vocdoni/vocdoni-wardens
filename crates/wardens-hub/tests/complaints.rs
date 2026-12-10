@@ -136,12 +136,8 @@ impl Setup {
     }
 
     fn complaint(&self, index: u8, e: &BallotEnvelope, proof: &[u8]) -> WardenToHub {
-        WardenToHub::Complaint {
-            election_id: self.org.eid(),
-            index,
-            digest: pkg_digest(&e.package),
-            proof: encode_complaint(&ComplaintClaim::Malformed, proof),
-        }
+        let blob = encode_complaint(&ComplaintClaim::Malformed, proof);
+        upload(self.org.eid(), index, pkg_digest(&e.package), blob)
     }
 
     async fn status(&self, e: &BallotEnvelope) -> PackageStatus {
@@ -200,6 +196,65 @@ async fn a_refused_wardens_complaints_are_not_checked_again() {
     );
     assert_eq!(s.calls(), 1, "refused before the check");
     assert!(!rejected(&s.status(&b[1]).await));
+    s.c.kill().await;
+}
+
+/// ADV-05: an upload whose signature is not the warden's own over the upload body is refused
+/// before any check and bans nobody: an on-path injector cannot ban a warden. A signed invalid
+/// proof still bans (above).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsigned_complaint_upload_bans_nobody() {
+    let mut s = Setup::new("complaint-unsigned", 4).await;
+    let b = s.two_held().await;
+    let w = &s.c.wardens[0];
+    let forge = |up: WardenToHub, sig: Vec<u8>| match up {
+        WardenToHub::Complaint {
+            election_id,
+            index,
+            digest,
+            proof,
+            ..
+        } => WardenToHub::Complaint {
+            election_id,
+            index,
+            digest,
+            proof,
+            sig,
+        },
+        _ => unreachable!(),
+    };
+    let honest = s.complaint(1, &b[0], INVALID);
+    let WardenToHub::Complaint { sig: good, .. } = &honest else {
+        unreachable!()
+    };
+    let mut flipped = good.clone();
+    flipped[100] ^= 1;
+    // Warden 2's valid signature over the same body is not warden 1's.
+    let WardenToHub::Complaint { sig: other, .. } = upload(
+        s.org.eid(),
+        2,
+        pkg_digest(&b[0].package),
+        encode_complaint(&ComplaintClaim::Malformed, INVALID),
+    ) else {
+        unreachable!()
+    };
+    // A signature of another blob does not cover this one.
+    let WardenToHub::Complaint { sig: elsewhere, .. } = s.complaint(1, &b[0], &[7]) else {
+        unreachable!()
+    };
+    for sig in [Vec::new(), flipped, other, elsewhere] {
+        assert_eq!(
+            code(w.send_initiated(forge(honest.clone(), sig)).await),
+            ErrorCode::BadSignature
+        );
+    }
+    assert_eq!(s.calls(), 0, "refused before the check");
+    // Not refused: its signed complaint is checked and stored.
+    assert_eq!(
+        w.send_initiated(s.complaint(1, &b[1], &[7])).await,
+        Some(HubToWarden::Ok)
+    );
+    assert!(rejected(&s.status(&b[1]).await));
     s.c.kill().await;
 }
 

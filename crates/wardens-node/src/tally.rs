@@ -15,7 +15,7 @@ use wardens_crypto::Fp;
 use wardens_crypto::lattice::{Matrix, Opening, OpeningSum};
 use wardens_crypto::{Digest, KemDecapsKey, os_rng};
 use wardens_protocol::ElectionId;
-use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry};
+use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry, sign_upload};
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
@@ -325,12 +325,8 @@ fn ready_or_progress(
         }
         locked(&core.proving_at_close).insert(eid);
         core.kick_prover(eid);
-        return Ok(WardenToHub::Progress(ReadyProgress {
-            election_id: eid,
-            index,
-            manifest_head: manifest.manifest_head,
-            remaining: missing,
-        }));
+        let p = ReadyProgress::create(manifest, index, missing, &core.sk, &mut os_rng())?;
+        return Ok(WardenToHub::Progress(p));
     }
     // Kept in `proving_at_close` until the hub holds every listed complaint (`missing_uploads`).
     if entries.is_empty() {
@@ -680,15 +676,22 @@ impl<A: HubApi> Node<A> {
                 Ok((index, store::complaint_proof(c, &id, &digest)?))
             })
             .await?;
-        Ok(match found {
-            (Some(index), Some(proof)) => Some(WardenToHub::Complaint {
+        let (Some(index), Some(proof)) = found else {
+            return Ok(None);
+        };
+        // Signed, so the hub refuses this warden only on its own word (ADV-05).
+        let core = self.core.clone();
+        blocking(move || {
+            let sig = sign_upload(&id, index, &digest, &proof, &core.sk, &mut os_rng())?;
+            Ok(Some(WardenToHub::Complaint {
                 election_id: id,
                 index,
                 digest,
                 proof,
-            }),
-            _ => None,
+                sig,
+            }))
         })
+        .await
     }
 
     /// The hub's freeze request: its summary and each Ready fetched on its own, once the
