@@ -453,10 +453,12 @@ pub fn open_verified_node(dir: &Path, hub: &FakeHub, e: &Election) -> Node<FakeH
 }
 
 pub fn test_timeouts() -> NodeTimeouts {
-    NodeTimeouts {
-        max_tally_deadline: Duration::from_secs(1),
-        ..NodeTimeouts::default()
-    }
+    NodeTimeouts::default()
+}
+
+/// An `end_time` `secs` past the seed retention deadline (`end + MAX_TALLY_DEADLINE`).
+pub fn expired_end(secs: u64) -> i64 {
+    (now() - wardens_protocol::params::MAX_TALLY_DEADLINE - secs) as i64
 }
 
 impl Harness {

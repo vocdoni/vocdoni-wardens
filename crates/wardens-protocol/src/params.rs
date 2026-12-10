@@ -32,6 +32,10 @@ pub const MAX_CENSUS_WEIGHT: u64 = u32::MAX as u64;
 /// (366 days). Keeps `end` within the stores' signed 64-bit columns and the 24 h destruction
 /// fallback from being deferred by a far-future window.
 pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
+/// Seconds after `end` (or an earlier close) by which every warden destroys its seed, and past
+/// which no hub tally deadline, extended or not, may run: one constant, so hub and wardens never
+/// disagree (SPEC.md "Secret lifecycle").
+pub const MAX_TALLY_DEADLINE: u64 = 24 * 3600;
 pub const FLAG_ALLOW_THETA_ONE: u8 = 0x01;
 /// Verified mode: the hub and every warden refuse a package without a valid ballot proof, and an
 /// exclusion needs a valid complaint proof (SPEC.md "Verified mode").

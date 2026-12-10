@@ -756,7 +756,7 @@ async fn destroy_on_terminal_and_startup_retry() {
     assert_eq!(r, Some(WardenToHub::Ok));
 
     // ElectionFailed push (ceremony timeout) for a second election on the same node: kept until
-    // end + max_tally_deadline (1 s here), then destroyed.
+    // `end`, which makes the hub's terminal state provable, then destroyed.
     let e2 = election(&[0, 1, 2], 2, 2, 1, 2, 17);
     h.hub
         .with(|s| s.censuses.insert(e2.eid(), e2.census.clone()));
@@ -814,7 +814,7 @@ async fn destroy_on_terminal_and_startup_retry() {
     assert!(h.node.reconcile_all().await.is_empty());
     assert!(seed_path(&h.dir, &eid).exists(), "end not passed yet: kept");
     h.db()
-        .execute("UPDATE elections SET end_time = ?1", [now() as i64 - 5])
+        .execute("UPDATE elections SET end_time = ?1", [expired_end(5)])
         .unwrap();
     assert!(h.node.reconcile_all().await.is_empty());
     assert!(!seed_path(&h.dir, &eid).exists());
@@ -826,7 +826,7 @@ async fn destroy_on_terminal_and_startup_retry() {
     h.hub
         .with(|s| s.info.as_mut().unwrap().state = ElectionState::Ready);
     h.db()
-        .execute("UPDATE elections SET end_time = ?1", [now() as i64 - 5])
+        .execute("UPDATE elections SET end_time = ?1", [expired_end(5)])
         .unwrap();
     assert!(h.node.reconcile_all().await.is_empty());
     assert!(!seed_path(&h.dir, &h.e.eid()).exists());
@@ -1663,10 +1663,6 @@ async fn a_verified_ceremony_needs_the_validator_and_the_complaint_pair() {
 #[tokio::test]
 async fn an_offer_after_the_voting_window_is_refused() {
     let mut h = Harness::new("offer_after_end", election(&[0, 1, 2], 2, 2, 1, 3, 91));
-    let mut t = test_timeouts();
-    t.max_tally_deadline = std::time::Duration::from_secs(3600);
-    h.node =
-        wardens_node::Node::open(&h.dir, warden_sk(0), h.hub.clone(), trusted_all(), t).unwrap();
     h.ready().await;
     let set_end = |h: &Harness, end: u64| {
         h.db()

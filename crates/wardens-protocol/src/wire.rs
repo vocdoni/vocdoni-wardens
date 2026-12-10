@@ -561,7 +561,7 @@ pub enum PackageStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtendTallyDeadline {
     pub election_id: ElectionId,
-    /// Unix seconds; later than the current deadline, at most `max_tally_deadline` after close.
+    /// Unix seconds; later than the current deadline, at most `MAX_TALLY_DEADLINE` after the close or `end`.
     pub tally_deadline: u64,
     pub organizer_sig: Vec<u8>,
 }

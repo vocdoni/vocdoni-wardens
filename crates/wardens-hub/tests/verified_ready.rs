@@ -271,11 +271,10 @@ async fn a_disconnected_warden_gets_the_reconnect_grace() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_organizer_extends_the_tally_deadline_before_it_passes() {
-    use wardens_protocol::params::sign_extend;
+    use wardens_protocol::params::{MAX_TALLY_DEADLINE, sign_extend};
     use wardens_protocol::wire::{ExtendResponse, ExtendTallyDeadline};
     let (c, mut org, _) = closed("verified-extend", |cfg| {
         cfg.timeouts.tally_deadline = Duration::from_secs(4);
-        cfg.timeouts.max_tally_deadline = Duration::from_secs(60);
     })
     .await;
     let eid = org.eid();
@@ -304,7 +303,10 @@ async fn the_organizer_extends_the_tally_deadline_before_it_passes() {
     assert_eq!(status, 400);
     let (status, _) = c
         .http
-        .post_err(&routes::extend(&eid), &extend(&mut org, now() + 3600))
+        .post_err(
+            &routes::extend(&eid),
+            &extend(&mut org, now() + MAX_TALLY_DEADLINE + 60),
+        )
         .await;
     assert_eq!(status, 400);
     let mut forged = extend(&mut org, target + 5);

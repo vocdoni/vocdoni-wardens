@@ -1,5 +1,5 @@
 //! D7.0 reconciliation and D8 destruction (terminal push or poll after an authorized close, hard
-//! expiry at end + max_tally_deadline, start-up).
+//! expiry at end + MAX_TALLY_DEADLINE, start-up).
 use wardens_protocol::ElectionId;
 use wardens_protocol::params::SignedClose;
 use wardens_protocol::state::ElectionState;
@@ -92,7 +92,7 @@ impl Core {
 
 impl<A: HubApi> Node<A> {
     /// D8 hard expiry, independent of the election queues: destroys every seed past
-    /// `end + max_tally_deadline`, and retries the destruction of seed files whose election is
+    /// `end + MAX_TALLY_DEADLINE`, and retries the destruction of seed files whose election is
     /// already recorded destroyed. Returns the elections that expired now.
     pub fn expire_due(&self) -> Result<Vec<ElectionId>, NodeError> {
         let core = &self.core;
@@ -210,7 +210,7 @@ impl<A: HubApi> Node<A> {
         }
         // D8 hard expiry, also run by its own timer (`Node::expire_due`) whatever the queues hold.
         if self.core.seed_expired(&row) {
-            tracing::warn!(election = %hex32(&eid), "past end + max_tally_deadline; destroying seed");
+            tracing::warn!(election = %hex32(&eid), "past end + MAX_TALLY_DEADLINE; destroying seed");
             let core = self.core.clone();
             blocking(move || core.destroy_election(&eid, None)).await?;
             return Ok(Vec::new());

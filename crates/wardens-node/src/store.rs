@@ -772,7 +772,7 @@ pub fn secrets_destroyed(conn: &Connection, eid: &ElectionId) -> Result<bool, St
 }
 
 /// Elections not yet recorded destroyed whose `end_time` is before `horizon`
-/// (`now - max_tally_deadline`): their seeds are past the retention deadline (D8).
+/// (`now - MAX_TALLY_DEADLINE`): their seeds are past the retention deadline (D8).
 pub fn expired_elections(conn: &Connection, horizon: u64) -> Result<Vec<ElectionId>, StoreError> {
     let horizon = i64::try_from(horizon).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(
