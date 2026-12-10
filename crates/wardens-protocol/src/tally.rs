@@ -15,6 +15,10 @@ use crate::params::{ElectionParams, TrustedWardens};
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId};
 
+use crate::encoding::Reader;
+use crate::error::DecodeError;
+use wardens_crypto::lattice::{Commitment, LatticeError};
+
 /// `FinalManifest {election_id, batch_count, manifest_head = log_head}` (D7.1). Immutable.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalManifest {
@@ -468,6 +472,63 @@ impl CommitmentSums {
     /// Warden `index`'s commitment sum.
     pub fn warden(&self, index: u8) -> Option<&CommitmentSum> {
         self.sums.get(usize::from(index).checked_sub(1)?)
+    }
+
+    /// Takes out one package added before: the hub's close drops the superseded and excluded
+    /// packages from the sums of the whole log (SPEC.md "Commitment sums").
+    pub fn sub(&mut self, pkg: &Package) -> Result<(), TallyError> {
+        if pkg.commitments.len() != self.sums.len()
+            || pkg
+                .commitments
+                .iter()
+                .zip(&self.sums)
+                .any(|(c, s)| c.t0.len() != s.t0.len() || c.t1.len() != s.t1.len())
+        {
+            return Err(TallyError::FieldCount);
+        }
+        let count = self
+            .count
+            .checked_sub(1)
+            .ok_or(TallyError::CountedSetMismatch)?;
+        for (s, c) in self.sums.iter_mut().zip(&pkg.commitments) {
+            s.sub(c).map_err(|_| TallyError::FieldCount)?;
+        }
+        self.count = count;
+        Ok(())
+    }
+
+    /// `count (u64 LE) || per warden in index order: t0 || t1`, canonical u64 LE words.
+    pub fn encode(&self) -> Vec<u8> {
+        let lanes = self.sums.first().map_or(0, |s| s.t1.len());
+        let mut w = Writer::with_capacity(8 + self.sums.len() * Commitment::byte_len(lanes));
+        w.u64(self.count);
+        for s in &self.sums {
+            for x in s.t0.iter().chain(&s.t1) {
+                w.fp(*x);
+            }
+        }
+        w.finish()
+    }
+
+    /// Strict decode of [`Self::encode`] for `params`: exact length, canonical words.
+    pub fn decode(params: &ElectionParams, bytes: &[u8]) -> Result<CommitmentSums, DecodeError> {
+        let lanes = usize::from(params.num_fields);
+        let mut r = Reader::new(bytes);
+        let count = r.u64()?;
+        let sums = (0..params.nu)
+            .map(|_| {
+                let c =
+                    Commitment::read(r.take(Commitment::byte_len(lanes))?, lanes).map_err(|e| {
+                        match e {
+                            LatticeError::NonCanonical => DecodeError::NonCanonicalField,
+                            _ => DecodeError::InvalidValue("commitment sums"),
+                        }
+                    })?;
+                Ok(CommitmentSum { t0: c.t0, t1: c.t1 })
+            })
+            .collect::<Result<Vec<_>, DecodeError>>()?;
+        r.finish()?;
+        Ok(CommitmentSums { sums, count })
     }
 }
 

@@ -176,6 +176,20 @@ impl CommitmentSum {
         }
         Ok(())
     }
+
+    /// Takes out a commitment added before, so a sum can drop what it no longer counts.
+    pub fn sub(&mut self, c: &Commitment) -> Result<(), LatticeError> {
+        if c.t0.len() != self.t0.len() || c.t1.len() != self.t1.len() {
+            return Err(LatticeError::Length);
+        }
+        for (a, b) in self.t0.iter_mut().zip(&c.t0) {
+            *a -= *b;
+        }
+        for (a, b) in self.t1.iter_mut().zip(&c.t1) {
+            *a -= *b;
+        }
+        Ok(())
+    }
 }
 
 /// Sum of openings before publication: `S` in `F_p`, `R` on the integers, and their count.
