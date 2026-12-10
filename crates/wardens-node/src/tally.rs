@@ -25,8 +25,8 @@ use wardens_protocol::package::parse_package;
 use wardens_protocol::params::SignedClose;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
-    Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
-    counted_set, final_digests,
+    Abstain, CommitmentSums, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
+    PartialResult, counted_set, final_digests,
 };
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{ErrorCode, FreezeSummary, WardenToHub, decode, encode, hex32};
@@ -128,6 +128,38 @@ fn reopen_sum(
         }
         Ok(Some(sum))
     })
+}
+
+/// The commitment sums of `counted`, from this warden's own copies of the packages, read a
+/// chunk at a time and parsed in parallel: what its freeze ack signs (SPEC.md "Light receipt
+/// check"). Runs on the blocking pool.
+fn commitment_sums(
+    core: &Core,
+    row: &ElectionRow,
+    counted: &[LoggedPackage],
+) -> Result<CommitmentSums, NodeError> {
+    let (eid, params) = (&row.election_id, &row.params);
+    let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
+    let mut sums = CommitmentSums::new(params);
+    for chunk in counted.chunks(REOPEN_CHUNK) {
+        let bytes = core.with_db(|c| {
+            chunk
+                .iter()
+                .map(|p| store::package_bytes(c, eid, p.batch_no, p.position))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| {
+            b.as_deref().map(|b| parse_package(params, b))
+        });
+        for pkg in parsed {
+            let pkg = pkg
+                .ok_or_else(|| NodeError::Verify("a counted package is missing here".into()))?
+                .map_err(|e| NodeError::Verify(format!("counted package: {e}")))?;
+            sums.add(&pkg)
+                .map_err(|e| NodeError::Verify(format!("commitment sums: {e}")))?;
+        }
+    }
+    Ok(sums)
 }
 
 /// Test hook: adds an opening of `S[0] = 1` (`tamper_partial`) or `R[0] = 1`
@@ -721,10 +753,9 @@ impl<A: HubApi> Node<A> {
             .ok_or_else(|| NodeError::Verify("hub served Ready messages of other indices".into()))
     }
 
-    /// Checks `req` against this warden's own log (already at the manifest) and the verified
-    /// key set, then every complaint: fetched from the hub, checked and dropped one at a time, a
-    /// few in parallel (already checked ones are skipped). Returns the freeze and whether every
-    /// counted package opens here.
+    /// Checks `req` against this warden's own log (at the manifest), key set and commitment
+    /// sums, then every complaint, fetched, checked and dropped a few at a time (checked ones
+    /// skipped). Returns the freeze and whether every counted package opens here.
     async fn check_freeze_request(
         &self,
         row: &ElectionRow,
@@ -733,7 +764,7 @@ impl<A: HubApi> Node<A> {
         let eid = row.election_id;
         let eks = Arc::new(self.verified_eks(row).await?);
         let core = self.core.clone();
-        let (r, params) = (req.clone(), row.params.clone());
+        let (r, params, row2) = (req.clone(), row.params.clone(), row.clone());
         let (freeze, opens, matrix) = blocking(move || {
             let log = core.with_db(|c| store::logged_packages(c, &eid))?;
             let packages: Vec<LoggedPackage> = log.iter().map(|(p, _)| *p).collect();
@@ -749,10 +780,17 @@ impl<A: HubApi> Node<A> {
                 .iter()
                 .map(|(p, s)| ((p.batch_no, p.position), *s))
                 .collect();
-            let opens = counted_set(&params, &packages, &r.set.as_set())
-                .map_err(|e| NodeError::Verify(format!("counted set: {e}")))?
+            let counted = counted_set(&params, &packages, &r.set.as_set())
+                .map_err(|e| NodeError::Verify(format!("counted set: {e}")))?;
+            let opens = counted
                 .iter()
                 .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
+            // r acks then vouch for the sums a light check uses (SPEC.md "Light receipt check").
+            freeze
+                .check_sums(&commitment_sums(&core, &row2, &counted)?)
+                .map_err(|e| {
+                    NodeError::refused(ErrorCode::BadRequest, format!("freeze request: {e}"))
+                })?;
             Ok((freeze, opens, core.matrix(&params)?))
         })
         .await?;

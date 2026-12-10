@@ -19,8 +19,8 @@ use wardens_protocol::parallel;
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
-    Consistency, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
-    TallyOutcome, counted_set, tally_partials,
+    CommitmentSums, Consistency, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
+    PartialResult, TallyOutcome, counted_set, tally_partials,
 };
 use wardens_protocol::validator::{BallotValidator, MAX_PROOF_THREADS, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
@@ -362,12 +362,14 @@ impl<'a> Stream<'a> {
                 log: &self.log,
             };
             let requested = req.check_lists(&cx)?;
+            // The sums are complete only after the batches read again: `finish` checks them.
             let want = Freeze {
                 election_id: eid,
                 batch_count: self.served.manifest.batch_count,
                 manifest_head: self.served.manifest.manifest_head,
                 exclusion_digest: self.set.exclusion_digest,
                 counted_set_digest: counted_set_digest(&eid, &counted),
+                sums_digest: cert.freeze.sums_digest,
             };
             if cert.freeze != want || requested != want {
                 return Err(VerifyError::FreezeMismatch);
@@ -479,6 +481,10 @@ impl<'a> Stream<'a> {
                 reason: "commitment sums do not cover the counted set".into(),
             });
         }
+        // The certified sums are the ones a light check uses: r wardens signed them.
+        if let Some(cert) = self.tally.as_ref().and_then(|t| t.certificate) {
+            cert.freeze.check_sums(&self.sums.to_commitment_sums())?;
+        }
         let csd = counted_set_digest(&eid, &self.counted);
         let res = self.served.result;
         for p in &res.partials {
@@ -500,26 +506,9 @@ impl<'a> Stream<'a> {
             state: res.state,
         };
         let verified = self.tally.is_some();
-        let counted_empty = self.counted.is_empty();
         let out = match res.state {
             ElectionState::Finished => {
-                let published = res.result.as_ref().ok_or(VerifyError::MissingResult)?;
-                // A certified empty counted set needs no partial: its tally is zero.
-                let computed = if verified && counted_empty && res.partials.is_empty() {
-                    TallyOutcome {
-                        tally: vec![0; usize::from(params.num_fields)],
-                        consistency: Consistency::Consistent,
-                    }
-                } else {
-                    tally_partials(params, &res.partials)?
-                };
-                if published.election_id != eid
-                    || published.tally != computed.tally
-                    || published.consistency != computed.consistency
-                {
-                    return Err(VerifyError::ResultMismatch);
-                }
-                check_tally_bound(params, self.counted.len(), &computed.tally)?;
+                let computed = check_finished(params, res, self.counted.len(), verified)?;
                 outcome(computed.tally, computed.consistency)
             }
             ElectionState::Failed(FailReason::Inconsistent) => {
@@ -645,6 +634,33 @@ fn check_reports(
     Ok(())
 }
 
+/// A finished election's published result: the tally its partials (aggregates checked already)
+/// give, within its range; a certified empty counted set needs no partial, its tally is zero.
+pub(super) fn check_finished(
+    params: &ElectionParams,
+    res: &ResultResponse,
+    counted: usize,
+    verified: bool,
+) -> Result<TallyOutcome, VerifyError> {
+    let published = res.result.as_ref().ok_or(VerifyError::MissingResult)?;
+    let computed = if verified && counted == 0 && res.partials.is_empty() {
+        TallyOutcome {
+            tally: vec![0; usize::from(params.num_fields)],
+            consistency: Consistency::Consistent,
+        }
+    } else {
+        tally_partials(params, &res.partials)?
+    };
+    if published.election_id != params.election_id
+        || published.tally != computed.tally
+        || published.consistency != computed.consistency
+    {
+        return Err(VerifyError::ResultMismatch);
+    }
+    check_tally_bound(params, counted, &computed.tally)?;
+    Ok(computed)
+}
+
 /// Every partial and abstain: one per index, in every election, as a warden publishes once
 /// (SPEC.md "What the hub can and cannot do"); signed and bound to the manifest and exclusion set.
 fn check_records(
@@ -652,6 +668,17 @@ fn check_records(
     trusted: &TrustedWardens,
     manifest_head: Digest,
     set: &ExclusionSet,
+    res: &ResultResponse,
+) -> Result<(), VerifyError> {
+    check_records_of(params, trusted, manifest_head, set.exclusion_digest, res)
+}
+
+/// [`check_records`] against the manifest head and exclusion digest alone.
+pub(super) fn check_records_of(
+    params: &ElectionParams,
+    trusted: &TrustedWardens,
+    manifest_head: Digest,
+    exclusion_digest: Digest,
     res: &ResultResponse,
 ) -> Result<(), VerifyError> {
     let mut seen = BTreeSet::new();
@@ -667,13 +694,13 @@ fn check_records(
     }
     for p in &res.partials {
         p.verify(params, trusted)?;
-        if p.manifest_head != manifest_head || p.exclusion_digest != set.exclusion_digest {
+        if p.manifest_head != manifest_head || p.exclusion_digest != exclusion_digest {
             return Err(VerifyError::InputsMismatch(p.index));
         }
     }
     for a in &res.abstains {
         a.verify(params, trusted)?;
-        if a.manifest_head != manifest_head || a.exclusion_digest != set.exclusion_digest {
+        if a.manifest_head != manifest_head || a.exclusion_digest != exclusion_digest {
             return Err(VerifyError::InputsMismatch(a.index));
         }
     }
@@ -757,6 +784,10 @@ impl RunningSums {
     pub fn count(&self) -> u64 {
         self.count
     }
+
+    pub fn to_commitment_sums(&self) -> CommitmentSums {
+        CommitmentSums::from_parts(self.sums.clone(), self.count)
+    }
 }
 
 /// `PartialResult::check_aggregate` over [`RunningSums`]: the partial (signature already
@@ -819,7 +850,6 @@ mod tests {
     use wardens_crypto::Fp;
     use wardens_crypto::lattice::Commitment;
     use wardens_protocol::params::{Eligibility, PARAMS_VERSION};
-    use wardens_protocol::tally::CommitmentSums;
 
     fn params() -> ElectionParams {
         ElectionParams {
@@ -892,6 +922,7 @@ mod tests {
         for index in 1..=params.nu {
             assert_eq!(running.warden(index), direct.warden(index));
         }
+        assert_eq!(running.to_commitment_sums(), direct);
         assert_ne!(running.warden(1), RunningSums::new(&params).warden(1));
         assert!(RunningSums::new(&params).apply(&pkgs[0], false).is_err());
     }

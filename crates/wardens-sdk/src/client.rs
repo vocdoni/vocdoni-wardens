@@ -1,18 +1,22 @@
 //! Typed HTTP client: one method per hub route. Bodies are postcard.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::Ready;
+use wardens_protocol::counted::CountedProof;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
-    CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CreateElection,
-    CreateElectionResponse, ElectionInfo, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline,
-    FreezeResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse, PackageStatus, ReadyResponse,
-    ResultResponse, SubmitBatch, WardensResponse, decode, encode, routes,
+    CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse,
+    CreateElection, CreateElectionResponse, ElectionInfo, ExclusionsResponse, ExtendResponse,
+    ExtendTallyDeadline, FreezeResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse,
+    PackageStatus, ReadyResponse, ResultResponse, SubmitBatch, SumsResponse, WardensResponse,
+    decode, encode, routes,
 };
 
 use crate::error::SdkError;
@@ -30,6 +34,8 @@ pub const MAX_LOG_BYTES: usize = 1 << 30;
 pub struct HubClient {
     base: String,
     http: reqwest::Client,
+    /// Response body bytes read, shared by clones.
+    received: Arc<AtomicU64>,
 }
 
 impl HubClient {
@@ -43,7 +49,13 @@ impl HubClient {
         Ok(HubClient {
             base: base_url.trim_end_matches('/').to_string(),
             http,
+            received: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Response body bytes this client and its clones have read so far (a check's download).
+    pub fn bytes_received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
     }
 
     async fn call(&self, req: reqwest::RequestBuilder, max: usize) -> Result<Vec<u8>, SdkError> {
@@ -68,10 +80,14 @@ impl HubClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        (Self::read_body(&mut resp, max).await, retry_after)
+        (self.read_body(&mut resp, max).await, retry_after)
     }
 
-    async fn read_body(resp: &mut reqwest::Response, max: usize) -> Result<Vec<u8>, SdkError> {
+    async fn read_body(
+        &self,
+        resp: &mut reqwest::Response,
+        max: usize,
+    ) -> Result<Vec<u8>, SdkError> {
         let status = resp.status();
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(SdkError::ResponseTooLarge { limit: max });
@@ -82,6 +98,8 @@ impl HubClient {
                 return Err(SdkError::ResponseTooLarge { limit: max });
             }
             body.extend_from_slice(&chunk);
+            self.received
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
         }
         if status.is_success() {
             return Ok(body);
@@ -225,6 +243,22 @@ impl HubClient {
     /// Verified elections: the freeze summary and certificate, each once it exists.
     pub async fn freeze(&self, id: &ElectionId) -> Result<FreezeResponse, SdkError> {
         Ok(decode(&self.get(&routes::freeze(id)).await?)?)
+    }
+
+    /// Verified elections, once frozen: the encoded commitment sums of the counted set.
+    pub async fn sums(&self, id: &ElectionId) -> Result<Vec<u8>, SdkError> {
+        let r: SumsResponse = decode(&self.get(&routes::sums(id)).await?)?;
+        Ok(r.sums)
+    }
+
+    /// Verified elections, once frozen: membership of `digest` in the counted set, or absence.
+    pub async fn counted_proof(
+        &self,
+        id: &ElectionId,
+        digest: &Digest,
+    ) -> Result<CountedProof, SdkError> {
+        let r: CountedProofResponse = decode(&self.get(&routes::counted(id, digest)).await?)?;
+        Ok(r.proof)
     }
 
     /// Verified elections: the stored Ready of warden `index`.

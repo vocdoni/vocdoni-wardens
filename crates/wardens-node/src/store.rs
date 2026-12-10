@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS tally_output (
 -- Verified elections: the one freeze this warden acked, written once.
 CREATE TABLE IF NOT EXISTS freeze_ack (
     election_id BLOB PRIMARY KEY,
-    freeze      BLOB NOT NULL,                    -- postcard Freeze
+    freeze      BLOB NOT NULL,                    -- postcard Freeze, with its sums digest
     message     BLOB NOT NULL                     -- postcard WardenToHub::FreezeAck, re-sent unchanged
 ) STRICT;
 
@@ -191,7 +191,7 @@ pub enum StoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 10;
+pub const NODE_SCHEMA_VERSION: i64 = 11;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
 /// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration).

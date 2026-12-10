@@ -10,6 +10,7 @@ use wardens_protocol::batch::{
 };
 use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
 use wardens_protocol::complaint::{Ready, ReadyProgress};
+use wardens_protocol::counted::CountedTree;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
 use wardens_protocol::package::parse_package;
@@ -255,8 +256,11 @@ struct Worker {
     close_request: Option<(i64, SignedClose)>,
     /// The election's lattice matrix, expanded at the first partial.
     matrix: Option<Arc<Matrix>>,
-    /// `Tallying`: the hub's counted-set digest and commitment sums, built at the first partial.
+    /// `Tallying`: the hub's counted-set digest and commitment sums, built at the verified
+    /// freeze or at the first partial.
     sums: Option<(Digest, Arc<CommitmentSums>)>,
+    /// A verified election's freeze is stored.
+    freeze_stored: bool,
     /// The counted set computed at the freeze, until the commitment sums use it.
     counted: Option<Arc<Vec<LoggedPackage>>>,
     /// The commitment sums of every logged package, as last committed; `None` until loaded, and
@@ -336,6 +340,7 @@ impl Worker {
             close_request,
             matrix: None,
             sums: None,
+            freeze_stored: false,
             counted: None,
             running: None,
         }))
@@ -2041,30 +2046,24 @@ impl Worker {
     }
 
     /// `Closing -> Tallying`: freeze `X`, push the stored `ExclusionSet`, or in a verified
-    /// election store the counted-set digest and push the freeze request instead.
+    /// election store the freeze ([`Self::ensure_freeze`]) and push the freeze request instead.
     async fn do_freeze(&mut self) -> Step {
-        let (eid, now, params) = (self.eid, now_ms(), self.params.clone());
+        let (eid, now) = (self.eid, now_ms());
         let verified = self.params.verified();
         let r = self
             .app
             .db
             .write(move |c| {
-                let counted = if verified {
+                if verified {
                     store::freeze_readys(c, &eid, now)?;
-                    store::ensure_freeze_counted(c, &params)?.1
                 } else {
                     store::freeze_exclusion_set(c, &eid, now)?;
-                    None
-                };
-                let set = store::stored_exclusion_set(c, &eid)?.ok_or(HubStoreError::NotFound)?;
-                Ok((set, counted))
+                }
+                store::stored_exclusion_set(c, &eid)?.ok_or(HubStoreError::NotFound)
             })
             .await;
         let set = match r {
-            Ok((s, counted)) => {
-                self.counted = counted.map(Arc::new);
-                s
-            }
+            Ok(s) => s,
             Err(e) => return self.db_failed("freeze", &e),
         };
         self.state = ElectionState::Tallying;
@@ -2300,6 +2299,53 @@ impl Worker {
         Ok(built)
     }
 
+    /// Stores a verified election's freeze once, after its Ready messages are frozen: the
+    /// counted set of the hub's log and `X`, its Merkle tree and its commitment sums, which
+    /// every acking warden checks against its own (SPEC.md "Light receipt check").
+    async fn ensure_freeze(&mut self) -> Result<(), HubError> {
+        if self.freeze_stored {
+            return Ok(());
+        }
+        let eid = self.eid;
+        if self
+            .app
+            .db
+            .read(move |c| store::has_freeze(c, &eid))
+            .await?
+        {
+            self.freeze_stored = true;
+            return Ok(());
+        }
+        let counted = match &self.counted {
+            Some(c) => c.clone(),
+            None => {
+                let params = self.params.clone();
+                let c = Arc::new(
+                    self.app
+                        .db
+                        .query(move |c| store::counted(c, &params))
+                        .await?,
+                );
+                self.counted = Some(c.clone());
+                c
+            }
+        };
+        let tree =
+            tokio::task::spawn_blocking(move || CountedTree::new(counted.iter().map(|p| p.digest)))
+                .await
+                .map_err(|e| HubError::Join(e.to_string()))?;
+        let (digest, sums) = self.commitment_sums().await?;
+        if digest != tree.digest(&eid) {
+            return Err(HubStoreError::Corrupt("counted set changed during the freeze").into());
+        }
+        self.app
+            .db
+            .write(move |c| store::insert_freeze(c, &eid, &tree, &sums))
+            .await?;
+        self.freeze_stored = true;
+        Ok(())
+    }
+
     async fn on_abstain(&mut self, from: WardenId, a: Abstain) -> Result<HubToWarden, Stop> {
         if let Some(e) = self.tally_msg_precheck(&from, a.index) {
             return Ok(e);
@@ -2355,7 +2401,10 @@ impl Worker {
 
     /// Pushes the stored freeze request to every committee member, encoded once off the
     /// executor (each member's own under a test-hooks freeze attack).
-    async fn push_freeze_requests(&self) -> Step {
+    async fn push_freeze_requests(&mut self) -> Step {
+        if let Err(e) = self.ensure_freeze().await {
+            return self.db_failed("store the freeze", &e);
+        }
         #[cfg(feature = "test-hooks")]
         if self.app.config.freeze_attack.is_some() {
             for m in self.params.committee.clone() {
@@ -2363,14 +2412,11 @@ impl Worker {
             }
             return Ok(());
         }
-        let (eid, params) = (self.eid, self.params.clone());
+        let eid = self.eid;
         let req = match self
             .app
             .db
-            .write(move |c| {
-                store::ensure_freeze(c, &params)?;
-                store::freeze_request(c, &eid)
-            })
+            .read(move |c| store::freeze_request(c, &eid))
             .await
         {
             Ok(Some(r)) => r,
@@ -2388,17 +2434,17 @@ impl Worker {
         Ok(())
     }
 
-    /// Pushes the stored freeze request to `member` (in chunks if large).
-    async fn push_freeze_request(&self, member: &WardenId) -> Step {
-        let (eid, params) = (self.eid, self.params.clone());
+    /// Pushes the stored freeze request to `member` (in chunks if large); stores the freeze
+    /// first after a crash right after the Ready messages were frozen.
+    async fn push_freeze_request(&mut self, member: &WardenId) -> Step {
+        if let Err(e) = self.ensure_freeze().await {
+            return self.db_failed("store the freeze", &e);
+        }
+        let eid = self.eid;
         let req = match self
             .app
             .db
-            .write(move |c| {
-                // Idempotent: also stores the freeze after a crash right after the set's freeze.
-                store::ensure_freeze(c, &params)?;
-                store::freeze_request(c, &eid)
-            })
+            .read(move |c| store::freeze_request(c, &eid))
             .await
         {
             Ok(Some(r)) => r,
@@ -2411,7 +2457,15 @@ impl Worker {
                 let log = match self
                     .app
                     .db
-                    .read(move |c| store::logged_packages(c, &eid))
+                    .read(move |c| {
+                        let log = store::logged_packages(c, &eid)?;
+                        let mut bytes = Vec::with_capacity(log.len());
+                        store::counted_package_bytes(c, &eid, &log, |b| {
+                            bytes.push(b.to_vec());
+                            Ok(())
+                        })?;
+                        Ok(log.into_iter().zip(bytes).collect::<Vec<_>>())
+                    })
                     .await
                 {
                     Ok(l) => l,
@@ -2431,7 +2485,7 @@ impl Worker {
 
     /// Reconnect of a member in a verified `Tallying` election: the freeze request if its ack
     /// is missing, and the certificate once it exists.
-    async fn resend_freeze(&self, id: &WardenId, index: u8) -> Step {
+    async fn resend_freeze(&mut self, id: &WardenId, index: u8) -> Step {
         let eid = self.eid;
         let r = self
             .app
@@ -2475,12 +2529,15 @@ impl Worker {
             Ok(Err(e)) => return Ok(werr(ErrorCode::BadSignature, e.to_string())),
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
-        let (eid, quorum, params) = (self.eid, self.params.freeze_quorum(), self.params.clone());
+        if let Err(e) = self.ensure_freeze().await {
+            self.db_failed("store the freeze", &e)?;
+            return Ok(werr(ErrorCode::Internal, e.to_string()));
+        }
+        let (eid, quorum) = (self.eid, self.params.freeze_quorum());
         let res = self
             .app
             .db
             .write(move |c| {
-                store::ensure_freeze(c, &params)?;
                 let tx = c.transaction()?;
                 let Some(freeze) = store::stored_freeze(&tx, &eid)? else {
                     return Ok(Err("no freeze stored"));

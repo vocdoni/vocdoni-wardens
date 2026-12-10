@@ -474,6 +474,12 @@ impl CommitmentSums {
         self.sums.get(usize::from(index).checked_sub(1)?)
     }
 
+    /// Sums built elsewhere (the SDK's streaming verifier): one per committee index, in order,
+    /// over `count` packages.
+    pub fn from_parts(sums: Vec<CommitmentSum>, count: u64) -> CommitmentSums {
+        CommitmentSums { sums, count }
+    }
+
     /// Takes out one package added before: the hub's close drops the superseded and excluded
     /// packages from the sums of the whole log (SPEC.md "Commitment sums").
     pub fn sub(&mut self, pkg: &Package) -> Result<(), TallyError> {
@@ -530,6 +536,18 @@ impl CommitmentSums {
         r.finish()?;
         Ok(CommitmentSums { sums, count })
     }
+
+    /// [`sums_digest`] of [`Self::encode`].
+    pub fn digest(&self, election_id: &ElectionId) -> Digest {
+        sums_digest(election_id, &self.encode())
+    }
+}
+
+/// `H("commitment-sums", election_id || encoded)`, `encoded` a [`CommitmentSums::encode`]: what
+/// a freeze ack signs, so a light check can use sums it did not build (SPEC.md "Light receipt
+/// check").
+pub fn sums_digest(election_id: &ElectionId, encoded: &[u8]) -> Digest {
+    h(ht::COMMITMENT_SUMS, &[election_id, encoded])
 }
 
 /// One committed package in log order.

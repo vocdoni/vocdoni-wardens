@@ -20,7 +20,9 @@ use wardens_protocol::package::{
     Package, PackageLayout, build_package, check_share, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
-use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage, counted_set};
+use wardens_protocol::tally::{
+    CommitmentSums, ExclusionSet, FinalManifest, LoggedPackage, counted_set,
+};
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 
 const HEAD: Digest = [7; 32];
@@ -273,7 +275,17 @@ impl World {
             set,
             readys,
             counted_set_digest: counted_set_digest(&self.params.election_id, &counted),
+            sums_digest: self.sums(&counted).digest(&self.params.election_id),
         }
+    }
+
+    /// The commitment sums of `counted`.
+    fn sums(&self, counted: &[LoggedPackage]) -> CommitmentSums {
+        let mut sums = CommitmentSums::new(&self.params);
+        for p in counted {
+            sums.add(&self.packages[&p.digest]).unwrap();
+        }
+        sums
     }
 
     fn check(
@@ -322,6 +334,17 @@ fn honest_request_excludes_the_proven_packages() {
     assert_eq!(
         req.counted_set_digest,
         counted_set_digest(&w.params.election_id, &counted)
+    );
+    // The freeze binds the sums of exactly that set; the superseded E1 added is refused.
+    let freeze = req.freeze();
+    freeze.check_sums(&w.sums(&counted)).unwrap();
+    assert_eq!(
+        freeze.check_sums(&w.sums(&[w.log[0], w.log[3], w.log[4]])),
+        Err(TallyError::SumsMismatch)
+    );
+    assert_eq!(
+        freeze.check_sums(&w.sums(&[w.log[0]])),
+        Err(TallyError::SumsMismatch)
     );
 }
 
@@ -508,10 +531,28 @@ fn certificate_needs_a_quorum_over_one_freeze() {
         cert(split).verify(params, trusted),
         Err(TallyError::FreezeMismatch)
     );
+    // Nor can an ack over other commitment sums: r acks agree on the sums too.
+    let mut other_sums = freeze.clone();
+    other_sums.sums_digest = [9; 32];
+    let mut split = acks[..3].to_vec();
+    split[2] = FreezeAck::create(other_sums, 3, &w.f.wardens[2], &mut w.f.rng).unwrap();
+    assert_eq!(
+        cert(split).verify(params, trusted),
+        Err(TallyError::FreezeMismatch)
+    );
+    // The signed body covers the sums digest: an ack edited to other sums fails its signature.
+    let mut edited = acks[0].clone();
+    edited.freeze.sums_digest = [9; 32];
+    assert!(matches!(
+        edited.verify(params, trusted),
+        Err(TallyError::Signature(_))
+    ));
 }
 
+/// The digest binds the set of counted package digests and its size, not their log order
+/// (the leaves are sorted so a voter can be shown membership or absence).
 #[test]
-fn counted_set_digest_binds_order_and_content() {
+fn counted_set_digest_binds_the_set_not_its_order() {
     let pkg = |position: u32, voter: u8, digest: u8| LoggedPackage {
         batch_no: 0,
         position,
@@ -522,7 +563,11 @@ fn counted_set_digest_binds_order_and_content() {
     let eid = [3u8; 32];
     let a = [pkg(0, 1, 1), pkg(1, 2, 2)];
     let b = [pkg(1, 2, 2), pkg(0, 1, 1)];
-    assert_ne!(counted_set_digest(&eid, &a), counted_set_digest(&eid, &b));
+    assert_eq!(counted_set_digest(&eid, &a), counted_set_digest(&eid, &b));
+    assert_ne!(
+        counted_set_digest(&eid, &a),
+        counted_set_digest(&eid, &[pkg(0, 1, 1), pkg(1, 2, 3)])
+    );
     assert_ne!(
         counted_set_digest(&eid, &a),
         counted_set_digest(&eid, &a[..1])
@@ -531,15 +576,15 @@ fn counted_set_digest_binds_order_and_content() {
         counted_set_digest(&eid, &a),
         counted_set_digest(&[4; 32], &a)
     );
-    // Its own tag: the same bytes under another tag give another digest.
-    let bytes = [eid.as_slice(), &0u32.to_le_bytes()].concat();
+    // Its own tag over `election_id || count || root`, the empty root being zero.
+    let bytes = [eid.as_slice(), &0u64.to_le_bytes(), &[0u8; 32]].concat();
     assert_eq!(
         counted_set_digest(&eid, &[]),
-        wardens_crypto::h("counted-set", &[&bytes])
+        wardens_crypto::h("counted-root", &[&bytes])
     );
     assert_ne!(
         counted_set_digest(&eid, &[]),
-        wardens_crypto::h("exclusion", &[&bytes])
+        wardens_crypto::h("counted-set", &[&bytes])
     );
 }
 

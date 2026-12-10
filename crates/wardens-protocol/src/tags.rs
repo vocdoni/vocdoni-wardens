@@ -14,7 +14,14 @@ pub mod hash {
     pub const KEY_SET_DIGEST: &str = "key-set-digest";
     pub const MANIFEST: &str = "manifest";
     pub const EXCLUSION: &str = "exclusion";
+    /// Retired: the counted set as one list hash. Kept so the string is never reused.
     pub const COUNTED_SET: &str = "counted-set";
+    /// The counted-set digest over its Merkle root (`crate::freeze::counted_set_digest`).
+    pub const COUNTED_ROOT: &str = "counted-root";
+    /// An inner node of the counted-set Merkle tree (`crate::freeze::CountedTree`).
+    pub const COUNTED_NODE: &str = "counted-node";
+    /// The commitment sums of the counted set (`crate::tally::CommitmentSums::digest`).
+    pub const COMMITMENT_SUMS: &str = "commitment-sums";
     pub const COMPLAINT_PROOF: &str = "complaint-proof";
     pub const AGGREGATE_RANDOMNESS: &str = "aggregate-randomness";
     pub const TRANSFER: &str = "transfer";
@@ -49,7 +56,10 @@ pub mod sig {
     pub const EXCLUSION_REPORT: &str = "exclusion-report";
     pub const ABSTAIN: &str = "abstain";
     pub const PARTIAL: &str = "partial-aggregate";
+    /// Retired: the freeze ack without the commitment sums. Kept so the string is never reused.
     pub const FREEZE_ACK: &str = "freeze-ack";
+    /// The freeze ack over the freeze with its commitment sums (`crate::freeze::freeze_ack_body`).
+    pub const FREEZE_ACK_SUMS: &str = "freeze-ack-sums";
     pub const READY: &str = "ready";
     pub const NACK: &str = "custody-nack";
     /// A warden's complaint upload (`crate::complaint::upload_body`).
@@ -76,6 +86,9 @@ pub const ALL: &[&str] = &[
     hash::MANIFEST,
     hash::EXCLUSION,
     hash::COUNTED_SET,
+    hash::COUNTED_ROOT,
+    hash::COUNTED_NODE,
+    hash::COMMITMENT_SUMS,
     hash::COMPLAINT_PROOF,
     hash::AGGREGATE_RANDOMNESS,
     hash::TRANSFER,
@@ -97,6 +110,7 @@ pub const ALL: &[&str] = &[
     sig::ABSTAIN,
     sig::PARTIAL,
     sig::FREEZE_ACK,
+    sig::FREEZE_ACK_SUMS,
     sig::READY,
     sig::NACK,
     sig::COMPLAINT_UPLOAD,

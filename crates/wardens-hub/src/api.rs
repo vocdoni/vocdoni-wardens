@@ -19,11 +19,12 @@ use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
     self, ApiError, BUSY_RETRY_AFTER_SECS, BatchPackagesResponse, BatchResponse, CensusResponse,
-    CloseElection, CloseResponse, ComplaintResponse, CreateElection, CreateElectionResponse,
-    ElectionInfo, ErrorCode, ExclusionsResponse, ExtendResponse, ExtendTallyDeadline,
-    FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES, ManifestResponse,
-    RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch, WardenInfo,
-    WardensResponse, batch_bytes, parse_hex32, peek_envelope_count, routes,
+    CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse, CreateElection,
+    CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse, ExtendResponse,
+    ExtendTallyDeadline, FreezeResponse, HubToWarden, LogResponse, MAX_BATCH_BYTES, MAX_BODY_BYTES,
+    ManifestResponse, RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch,
+    SumsResponse, WardenInfo, WardensResponse, batch_bytes, parse_hex32, peek_envelope_count,
+    routes,
 };
 use wardens_protocol::{ElectionId, VoterId};
 
@@ -46,6 +47,8 @@ pub fn router(app: AppState) -> Router {
         .route(routes::EXCLUSIONS, get(get_exclusions))
         .route(routes::RESULT, get(get_result))
         .route(routes::FREEZE, get(get_freeze))
+        .route(routes::SUMS, get(get_sums))
+        .route(routes::COUNTED, get(get_counted))
         .route(routes::COMPLAINT, get(get_complaint))
         .route(routes::READY, get(get_ready))
         .route(routes::READY_STATUS, get(get_ready_status))
@@ -753,6 +756,34 @@ async fn get_freeze(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
         .await?
         .ok_or_else(not_found)?;
     ok(&resp)
+}
+
+/// The frozen counted set's commitment sums, which the freeze certificate's acks sign over
+/// (SPEC.md "Light receipt check").
+async fn get_sums(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let sums = app
+        .db
+        .query(move |c| store::stored_sums(c, &eid))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "no frozen counted set"))?;
+    ok(&SumsResponse { sums })
+}
+
+/// Membership of a package digest in the frozen counted set, or its absence.
+async fn get_counted(
+    State(app): State<AppState>,
+    Path((id, digest)): Path<(String, String)>,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let digest = parse_hex32(&digest)
+        .map_err(|_| err(ErrorCode::BadRequest, "digest must be 64 hex digits"))?;
+    let proof = app
+        .db
+        .query(move |c| store::counted_proof(c, &eid, &digest))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "no frozen counted set"))?;
+    ok(&CountedProofResponse { proof })
 }
 
 async fn get_complaint(

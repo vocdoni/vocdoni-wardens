@@ -16,6 +16,7 @@ pub mod ceremony;
 pub mod complaint;
 #[cfg(feature = "test-complaints")]
 pub mod complaint_testing;
+pub mod counted;
 pub mod credential;
 pub mod encoding;
 pub mod error;
