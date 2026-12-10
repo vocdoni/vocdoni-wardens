@@ -253,22 +253,16 @@ fn tally_and_publish(
     Ok(bytes)
 }
 
-/// Verified close (spec C2): the warden's Ready over every final package of the manifest log it
-/// cannot open, from the complaints proved in the background. While some are still missing it
-/// returns a `Progress` instead and keeps the prover going. Superseded packages are never listed.
-fn ready_or_progress(
-    core: &Arc<Core>,
-    row: &ElectionRow,
-    manifest: &FinalManifest,
-) -> Result<WardenToHub, NodeError> {
-    let (eid, index) = (row.election_id, row.my_index);
+/// The final packages of the log that do not open here (`bad_transport`).
+fn unopenable_finals(core: &Core, row: &ElectionRow) -> Result<crate::UnopenableFinals, NodeError> {
+    let eid = row.election_id;
     let log = core.with_db(|c| store::logged_packages(c, &eid))?;
     let packages: Vec<LoggedPackage> = log.iter().map(|(p, _)| *p).collect();
     // Over the voter cap this warden signs no Ready.
     let finals = final_digests(&row.params, &packages)
         .map_err(|e| NodeError::Verify(format!("counted set: {e}")))?;
     #[allow(unused_mut)]
-    let mut unopenable: BTreeMap<Digest, LoggedPackage> = log
+    let mut unopenable: crate::UnopenableFinals = log
         .iter()
         .filter(|(p, s)| finals.contains(&p.digest) && *s == Some(Status::BadTransport))
         .map(|(p, _)| (p.digest, *p))
@@ -279,6 +273,31 @@ fn ready_or_progress(
     {
         unopenable.insert(p.digest, *p);
     }
+    Ok(unopenable)
+}
+
+/// Verified close (spec C2): the warden's Ready over every final package of the manifest log it
+/// cannot open, from the complaints proved in the background. While some are still missing it
+/// returns a `Progress` instead and keeps the prover going. Superseded packages are never listed.
+fn ready_or_progress(
+    core: &Arc<Core>,
+    row: &ElectionRow,
+    manifest: &FinalManifest,
+) -> Result<WardenToHub, NodeError> {
+    let (eid, index) = (row.election_id, row.my_index);
+    let head = manifest.manifest_head;
+    let cached = locked(&core.unopenable_finals)
+        .get(&eid)
+        .filter(|(h, _)| *h == head)
+        .map(|(_, u)| u.clone());
+    let unopenable = match cached {
+        Some(u) => u,
+        None => {
+            let u = Arc::new(unopenable_finals(core, row)?);
+            locked(&core.unopenable_finals).insert(eid, (head, u.clone()));
+            u
+        }
+    };
     let rows: Vec<_> = unopenable
         .values()
         .map(|p| (p.batch_no, p.position, p.digest))

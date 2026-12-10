@@ -53,6 +53,7 @@ use wardens_protocol::params::{
     Census, CensusEntry, ElectionParams, Eligibility, MAX_CENSUS_WEIGHT, TrustedWardens, warden_id,
 };
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally::LoggedPackage;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode, hex32};
@@ -97,6 +98,10 @@ pub(crate) struct Core {
     pub(crate) prover_events: watch::Sender<u64>,
     /// Elections closed while complaints are still being proved (progress messages).
     pub(crate) proving_at_close: Mutex<HashSet<ElectionId>>,
+    /// Verified close: the final packages that do not open here, per election and bound
+    /// `manifest_head`. The log is fixed once bound and `open_all` has set every status, so
+    /// the progress ticks do not reread it.
+    pub(crate) unopenable_finals: Mutex<HashMap<ElectionId, (Digest, Arc<UnopenableFinals>)>>,
     /// Complaints of other wardens already checked: `(election, index, digest, proof digest)`.
     pub(crate) checked_complaints: Mutex<HashSet<(ElectionId, u8, Digest, Digest)>>,
     pub(crate) timeouts: NodeTimeouts,
@@ -181,6 +186,9 @@ pub fn open_own_slot(
     let seed = lattice_seed(&dk.decaps(&ct), &ballot_ctx(&eid, &voter, &nonce), index);
     check(matrix, &seed, &c)
 }
+
+/// The final packages of a manifest log that do not open here, by digest.
+pub(crate) type UnopenableFinals = std::collections::BTreeMap<Digest, LoggedPackage>;
 
 /// Removes an election's prover entry when its task ends, even by a panic.
 struct ProverGuard(Arc<Core>, ElectionId);
@@ -296,10 +304,12 @@ impl Core {
         params
     }
 
-    /// Drops the cached matrix and CSP key of an election that needs no more checks.
+    /// Drops the cached matrix, CSP key and final packages of an election that needs no more
+    /// checks.
     pub(crate) fn forget_election(&self, eid: &ElectionId) {
         locked(&self.matrices).remove(eid);
         locked(&self.csp_keys).remove(eid);
+        locked(&self.unopenable_finals).remove(eid);
     }
 
     /// Runs `f` on the DB in the calling (blocking) thread. Refused once the node is dead.
@@ -713,6 +723,7 @@ impl<A: HubApi> Node<A> {
                 provers: Mutex::default(),
                 prover_events: watch::Sender::new(0),
                 proving_at_close: Mutex::default(),
+                unopenable_finals: Mutex::default(),
                 checked_complaints: Mutex::default(),
                 timeouts,
                 metrics: Metrics::default(),
