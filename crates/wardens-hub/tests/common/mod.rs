@@ -212,13 +212,13 @@ impl Http {
         (s, ra, r.bytes().await.unwrap().to_vec())
     }
 
-    pub async fn get_ok<T: DeserializeOwned>(&self, path: &str) -> T {
+    pub async fn get_ok<T: DeserializeOwned + Serialize>(&self, path: &str) -> T {
         let (s, b) = self.get(path).await;
         assert_eq!(s, 200, "GET {path}: {:?}", decode::<ApiError>(&b));
         decode(&b).unwrap()
     }
 
-    pub async fn post_ok<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> T {
+    pub async fn post_ok<T: DeserializeOwned + Serialize, B: Serialize>(&self, path: &str, body: &B) -> T {
         let (s, b) = self.post(path, encode(body).unwrap()).await;
         assert_eq!(s, 200, "POST {path}: {:?}", decode::<ApiError>(&b));
         decode(&b).unwrap()

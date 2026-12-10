@@ -378,3 +378,46 @@ fn error_variant_indices_are_pinned() {
     }
     assert!(decode::<ErrorCode>(&[codes.len() as u8]).is_err());
 }
+
+/// A padded varint (`0x80 | b, 0x00` for `b`) decodes to the same value in plain postcard; the
+/// strict decode refuses it, in a length prefix, an option tag and an enum index.
+#[test]
+fn a_padded_varint_or_length_prefix_is_refused() {
+    use wardens_protocol::error::DecodeError;
+    let env = BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
+        package: vec![9; 10],
+        voter_pk: vec![7; 5],
+        voter_sig: vec![6; 4],
+        validity_proof: None,
+        csp_sig: None,
+    };
+    let good = encode(&env).unwrap();
+    assert_eq!(decode::<BallotEnvelope>(&good).unwrap(), env);
+    // [version, len(package) = 10, package ...]: pad the length 10 as 0x8A 0x00
+    assert_eq!(good[..2], [env.version, 10]);
+    let mut padded = vec![env.version, 0x8A, 0x00];
+    padded.extend_from_slice(&good[2..]);
+    assert_eq!(
+        postcard::from_bytes::<BallotEnvelope>(&padded).unwrap(),
+        env,
+        "plain postcard accepts the padding"
+    );
+    assert_eq!(
+        decode::<BallotEnvelope>(&padded),
+        Err(DecodeError::InvalidValue("non-canonical encoding"))
+    );
+    // an over-long prefix (ten continuation bytes) is refused by postcard itself
+    let mut long = vec![env.version];
+    long.extend_from_slice(&[0x80; 10]);
+    long.extend_from_slice(&good[2..]);
+    assert!(decode::<BallotEnvelope>(&long).is_err());
+    // a padded enum index
+    let code = encode(&ErrorCode::Internal).unwrap();
+    assert_eq!(code.len(), 1);
+    assert_eq!(
+        decode::<ErrorCode>(&[code[0] | 0x80, 0x00]),
+        Err(DecodeError::InvalidValue("non-canonical encoding"))
+    );
+    assert_eq!(decode::<ErrorCode>(&code), Ok(ErrorCode::Internal));
+}
