@@ -2776,6 +2776,7 @@ dependencies = [
  "wardens-circuit",
  "wardens-protocol",
  "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]

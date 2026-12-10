@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use ballot_stark_wasm::{lattice_kat, prove_bytes, prove_timed};
+use ballot_stark_wasm::{
+    lattice_kat, prove_bytes, prove_bytes_wiping, prove_timed, prove_timed_wiping,
+};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use wardens_ballot::mode::BallotMode;
@@ -108,6 +110,29 @@ fn bad_inputs_are_errors() {
         assert!(e.contains("is not the package's weight 3"), "{e}");
     }
     prove(&good).unwrap();
+}
+
+/// The browser entry points zero the witness bytes they are given, on success and on error.
+#[test]
+fn witness_bytes_are_zeroed_after_proving() {
+    let f = fx();
+    let Inputs { bytes: i, weight } = inputs(&f);
+    let c = ElectionCircuit::new(f.policy.clone()).unwrap();
+    let pkg = parse_package(&f.policy.wardens, &i[1]).unwrap();
+    let mut w = i[2].clone();
+    let proof = prove_bytes_wiping(&i[0], &i[1], &mut w, weight).unwrap();
+    c.verify(&pkg, weight, &proof).unwrap();
+    assert!(w.iter().all(|&b| b == 0));
+    let mut w = i[2].clone();
+    prove_timed_wiping(&i[0], &i[1], &mut w, weight, &|| 0.0).unwrap();
+    assert!(w.iter().all(|&b| b == 0));
+    let mut w = i[2].clone();
+    assert!(prove_bytes_wiping(&i[0], &i[1], &mut w, weight + 1).is_err());
+    assert!(w.iter().all(|&b| b == 0));
+    let mut w = i[2].clone();
+    w.truncate(w.len() / 2);
+    assert!(prove_bytes_wiping(&i[0], &i[1], &mut w, weight).is_err());
+    assert!(w.iter().all(|&b| b == 0));
 }
 
 #[test]
