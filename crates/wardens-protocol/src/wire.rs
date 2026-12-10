@@ -40,8 +40,9 @@ pub const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
 /// Cap on [`batch_bytes`] of one batch, in every election, so its catch-up
 /// `BatchResponse` (plus a certificate of at most 16 acks) stays below the 64 MiB body limit.
 pub const MAX_BATCH_BYTES: usize = 48 * 1024 * 1024;
-/// Largest complaint blob, claim and proof (as the ballot proof cap).
-pub const MAX_COMPLAINT_PROOF_BYTES: usize = 8 * 1024 * 1024;
+/// Largest complaint blob: the claim (tag and 32-byte seed) and a proof of at most the complaint
+/// crate's `MAX_COMPLAINT_PROOF_BYTES` (4 MiB, pinned by a test there). Far below one chunk.
+pub const MAX_COMPLAINT_PROOF_BYTES: usize = (4 << 20) + 33;
 /// Batches queued per election, admission in progress included, before a submission waits.
 pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 16;
 /// `Retry-After` (seconds) the hub sends with every retryable 503 but `Busy`.
@@ -152,16 +153,42 @@ pub fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, DecodeError> {
     postcard::to_allocvec(v).map_err(|e| DecodeError::Postcard(e.to_string()))
 }
 
-/// Strict postcard decode: trailing bytes are an error. Never panics; serde caps
+/// Accepts exactly the bytes it is built over, byte for byte, without buffering the encoding.
+struct Exact<'a>(&'a [u8]);
+
+impl postcard::ser_flavors::Flavor for Exact<'_> {
+    type Output = bool;
+
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+        self.0 = self
+            .0
+            .strip_prefix(data)
+            .ok_or(postcard::Error::SerializeBufferFull)?;
+        Ok(())
+    }
+
+    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+        self.try_extend(&[data])
+    }
+
+    fn finalize(self) -> postcard::Result<bool> {
+        Ok(self.0.is_empty())
+    }
+}
+
+/// Strict postcard decode: trailing bytes are an error, and so is any input that is not the
+/// canonical encoding of the value it decodes to (a padded varint, say). Never panics; serde caps
 /// pre-allocation and postcard checks byte lengths against the remaining input.
-pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
+pub fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, DecodeError> {
     let (v, rest) =
         postcard::take_from_bytes::<T>(bytes).map_err(|e| DecodeError::Postcard(e.to_string()))?;
-    if rest.is_empty() {
-        Ok(v)
-    } else {
-        Err(DecodeError::TrailingBytes)
+    if !rest.is_empty() {
+        return Err(DecodeError::TrailingBytes);
     }
+    if postcard::serialize_with_flavor(&v, Exact(bytes)) != Ok(true) {
+        return Err(DecodeError::InvalidValue("non-canonical encoding"));
+    }
+    Ok(v)
 }
 
 /// Bytes of a custody offer besides its envelopes (ids, digests, counts), rounded up.

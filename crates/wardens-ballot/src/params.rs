@@ -1,6 +1,7 @@
 //! Policy parameters and digests.
 use serde::{Deserialize, Serialize};
 use wardens_crypto::lattice::profile_bytes;
+use wardens_protocol::error::DecodeError;
 use wardens_protocol::params::{CensusEntry, ElectionParams, MAX_NU, PARAMS_VERSION};
 
 use crate::mode::BallotMode;
@@ -20,7 +21,7 @@ pub const RULES_CONTEXT: &str = "vocdoni-wardens-stark v1 ballot rules";
 pub const RULES_ENCODING_VERSION: u8 = 0x02;
 /// Version bytes of the ballot and complaint proofs, each asserted equal in its crate: they fix
 /// the statements and the FRI profile, so the rules name the verifiers an election needs.
-pub const PROOF_SUITE: [u8; 2] = [0xB5, 0xC4];
+pub const PROOF_SUITE: [u8; 2] = [0xB5, 0xC5];
 
 /// Why a policy is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -75,6 +76,8 @@ pub enum PolicyError {
     Decode,
     #[error("no ballot can meet the cost bounds")]
     CostUnsatisfiable,
+    #[error("a census weight is below the cost of every ballot (cost_from_weight)")]
+    CensusBelowCost,
 }
 
 /// The election policy: wardens params, ballot mode and weight bound. `packing` is derived by
@@ -156,11 +159,18 @@ impl StarkElectionParams {
     }
 
     /// The organizer's check of the census it signs: it matches the params (wardens
-    /// `check_census`) and no weight is above `max_weight`, a weight no ballot proof can carry.
+    /// `check_census`), no weight is above `max_weight`, a weight no ballot proof can carry, and
+    /// with `cost_from_weight` none is below the cost of the cheapest ballot (that voter could
+    /// cast none).
     pub fn check_census(&self, census: &[CensusEntry]) -> Result<(), PolicyError> {
         (self.wardens.check_census(census)).map_err(|_| PolicyError::Census)?;
         if census.iter().any(|e| e.weight > self.max_weight) {
             return Err(PolicyError::CensusWeight);
+        }
+        if let Some(floor) = self.mode.min_weight_to_vote()
+            && census.iter().any(|e| u128::from(e.weight) < floor)
+        {
+            return Err(PolicyError::CensusBelowCost);
         }
         Ok(())
     }
@@ -208,8 +218,11 @@ impl StarkElectionParams {
         if !rest.is_empty() || wire.version != POLICY_VERSION {
             return Err(PolicyError::Decode);
         }
-        let wardens =
-            ElectionParams::decode_canonical(&wire.wardens).map_err(|_| PolicyError::Decode)?;
+        // Params of another version are named as such, as `validate` names them.
+        let wardens = ElectionParams::decode_canonical(&wire.wardens).map_err(|e| match e {
+            DecodeError::InvalidValue("version") => PolicyError::ParamsVersion,
+            _ => PolicyError::Decode,
+        })?;
         let p = StarkElectionParams::new(wardens, wire.mode, wire.max_weight)?;
         if p.encode() != bytes {
             return Err(PolicyError::Decode);
@@ -532,7 +545,10 @@ mod tests {
 
     /// A verified policy at `max_weight` 100 whose params commit to `census`.
     fn census_policy(census: &[CensusEntry], flags: u8) -> StarkElectionParams {
-        let m = mode();
+        census_policy_of(mode(), census, flags)
+    }
+
+    fn census_policy_of(m: BallotMode, census: &[CensusEntry], flags: u8) -> StarkElectionParams {
         let n = u32::try_from(census.len()).unwrap();
         let (num_fields, max_value) = wardens_shape(&m, 100, n).unwrap();
         let w = ElectionParams {
@@ -547,6 +563,43 @@ mod tests {
             ..wardens(&m, 100)
         };
         StarkElectionParams::new(w, m, 100).unwrap()
+    }
+
+    /// With `cost_from_weight`, a census weight below the cheapest ballot's cost, or below
+    /// `min_value_sum`, is refused: that voter could cast no ballot.
+    #[test]
+    fn check_census_refuses_weights_below_the_cheapest_ballot() {
+        let cfw = |unique: bool, min_value_sum: u64| BallotMode {
+            num_fields: 4,
+            min_value: 1,
+            max_value: 15,
+            unique_values: unique,
+            cost_exponent: if unique { 2 } else { 1 },
+            max_value_sum: 0,
+            min_value_sum,
+            cost_from_weight: true,
+            weighted: false,
+        };
+        // (mode, least weight): 4·1 < min_value_sum 6; 1 + 4 + 9 + 16 = 30 distinct.
+        // Voters 1 and 3 at weight 50, voter 2 at `w`.
+        let census = |w: u64| {
+            let mut c = census(w);
+            c[0].weight = 50;
+            c[2].weight = 50;
+            c
+        };
+        for (m, floor) in [(cfw(false, 6), 6), (cfw(false, 0), 4), (cfw(true, 0), 30)] {
+            let ok = census(floor);
+            let p = census_policy_of(m, &ok, FLAG_VERIFIED);
+            assert_eq!(p.check_census(&ok), Ok(()), "{m:?}");
+            let low = census(floor - 1);
+            let p = census_policy_of(m, &low, FLAG_VERIFIED);
+            assert_eq!(
+                p.check_census(&low),
+                Err(PolicyError::CensusBelowCost),
+                "{m:?}"
+            );
+        }
     }
 
     /// A census weight above `max_weight` is refused before the election exists, as
@@ -571,7 +624,7 @@ mod tests {
     }
 
     /// Pinned once; a change means every deployed prover and verifier disagree.
-    const GOLDEN_DIGEST: &str = "09caea83cffd30a8f2e1fd459506191f8e61aec194b0f4e060c8ca5354915988";
+    const GOLDEN_DIGEST: &str = "ec7a9e9b98f3df97700965fdfb46f1ee401878ba0ca966540aed840f2b3c5544";
 
     #[test]
     fn params_digest_golden_vector() {
@@ -615,7 +668,7 @@ mod tests {
     }
 
     /// Pinned once, like [`GOLDEN_DIGEST`]: a change refuses every election signed before it.
-    const GOLDEN_RULES: &str = "ecefb3fbaec975437780a6f7cea215f019c51c9a898ab5d5ada7cbd99088deca";
+    const GOLDEN_RULES: &str = "46e356d02159782e386bd0ffdd1be9cabd9cf85c65d81afb1bcd34a72a0cca28";
 
     #[test]
     fn ballot_rules_golden_vector() {
@@ -679,7 +732,7 @@ mod tests {
                 policy().rules_digest()
             );
         }
-        assert_eq!((PROOF_SUITE, RULES_ENCODING_VERSION), ([0xB5, 0xC4], 0x02));
+        assert_eq!((PROOF_SUITE, RULES_ENCODING_VERSION), ([0xB5, 0xC5], 0x02));
     }
 
     /// Policy bytes of an earlier policy version, or carrying wardens params of an earlier

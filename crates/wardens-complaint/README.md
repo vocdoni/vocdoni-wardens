@@ -8,8 +8,9 @@ decapsulation by warden `i`'s key gives: a zero-knowledge STARK of either the se
 rejection (a malformed claim), revealing nothing else (no `m'`, no key), and the native code around it.
 The relation uses no `J`, no `z` and no ceremony change, and proves KeyGen from `d`.
 
-One complaint per proof. A complaint, seed or malformed, proves in 0.889 s on one thread (0.198 s on 32) and
-verifies in 19 to 24 ms at P16, with a 1.30 MB proof, 101.48 conjectured and 59.97 proven list-decoding bits
+One complaint per proof. A complaint, seed or malformed, proves in 0.93 to 0.99 s on one thread (0.24 s on 32) and
+verifies in 23 to 31 ms (13 to 16 ms with the setup cached), with a 2.44 MB proof, 107.06 conjectured and 100.48 proven
+list-decoding bits
 ([Measurements](#measurements)).
 
 The stack is `crates/wardens-circuit`'s: Plonky3 0.8.0 batch STARK with LogUp over Goldilocks, hiding FRI with
@@ -192,18 +193,19 @@ Every table has `BLIND-RING`. Every constraint has degree ≤ 3.
   its rate limbs are constants, AIR constants (`H(ek)`, `i`, ctx), bus values from a unique sender, or
   `d`, which is free and pinned by `ρ`.
 - Statement binding. T_cpoly's public values are the BLAKE3 statement digest
-  `H("complaint-seed-statement", 0xC4 || claim || ek || ct || i || ctx || seed)` (claim `0x01` seed,
+  `H("complaint-seed-statement", 0xC5 || claim || ek || ct || i || ctx || seed)` (claim `0x01` seed,
   `0x02` malformed, the wardens blob tags; seed zero for a malformed claim), absorbed before any
   challenge (as the ballot proof's package digest). `ct`'s compressed coefficients are preprocessed, in
   the commitment the verifier recomputes; `A`, `t`, `u'`, `v'`, `ρ`, `H(ek)`, `i`, ctx, the claim and the
   seed are AIR constants the verifier derives from the public inputs, covered by the digest. A proof for
   one statement does not verify for another (`statement_binds_seed_ctx_index_ct_key_and_claim`).
-- Bits. Both relations give 101.48 conjectured bits (binding: batch combination), with one bit of
-  batch PoW: without it the proof has 100.48, so the bit is margin. Proven list-decoding bits are 59.97
-  (binding: low-degree test) and the LogUp term 107.06; the degree (4) and quotient chunks (8) are
-  measured on the setup's packed lookups (`security_report_meets_thresholds`). Soundness relies on the
-  conjectured figure, as the ballot proof does: a forged complaint would censor one ballot. These are
-  individual-proof classical estimates.
+- Bits. The complaint profile is P16 with `COMPLAINT_NUM_QUERIES = 45` and a 14-bit batch PoW
+  (`COMPLAINT_BATCH_POW_BITS`; the prover grinds about 2^14 hashes). Both relations give 100.48 proven
+  list-decoding bits (binding: low-degree test) and 107.06 conjectured, which the LogUp term binds. A
+  query fewer gives 99.62 proven, and the ballot's 2-bit PoW stays below 100
+  (`complaint_keeps_100_bits`). The degree (4) and quotient chunks (8) are measured on the setup's
+  packed lookups (`security_report_meets_thresholds`, floors 100 conjectured and 100 proven). These
+  are individual-proof classical estimates.
 
 ## Zero knowledge
 
@@ -213,10 +215,10 @@ proof must be zero knowledge on its own:
 - Hiding PCS. `HidingFriPcs` randomizes every committed matrix (traces, LogUp aux and quotient chunks) by
   extending its domain to twice the trace height with fresh random rows, and adds
   `NUM_RANDOM_CODEWORDS = 2` random codewords to the FRI batch. A proof opens each committed polynomial
-  at `ζ`, `g·ζ` (trace) and at the `NUM_QUERIES` FRI query points of the extended domain (22), all
+  at `ζ`, `g·ζ` (trace) and at the 45 FRI query points of the extended domain, all
   outside the trace domain. Each randomized polynomial has at least `height` random
-  coefficients, and every table is at least `2·(queries + 2·openings)` rows tall (52; 128, 256
-  and 512 here), the budget circuit `config.rs` sets as `MIN_TABLE_HEIGHT` for the ballot proof, so the
+  coefficients, and every table is at least `2·(queries + 2·openings)` rows tall (98; 128, 256
+  and 512 here), within the `MIN_TABLE_HEIGHT` of circuit `config.rs`, so the
   opened values are statistically independent of the witness. Quotient chunks are randomized as in
   eprint 2024/1037 §4.2.
   Merkle leaves carry 128-bit salts (`MerkleTreeHidingMmcs`), so unopened leaves reveal nothing either.
@@ -245,8 +247,9 @@ proof must be zero knowledge on its own:
 
 ## Wire format
 
-`COMPLAINT_PROOF_VERSION (0xC4) || postcard(BatchProof)`, never a ballot version (`0xB4`); the ballot
-rules digest names it (`wardens_ballot::params::PROOF_SUITE[1]`). The 4 MiB cap applies before decoding; any
+`COMPLAINT_PROOF_VERSION (0xC5) || postcard(BatchProof)`, never a ballot version (`0xB4`); the ballot
+rules digest names it (`wardens_ballot::params::PROOF_SUITE[1]`). The 4 MiB cap applies before decoding (a complaint blob, claim and proof, is capped at 4 MiB + 33 bytes
+in `wardens_protocol::wire`); any
 other version, trailing or missing bytes, and
 bytes that are not the decoded proof's own encoding (postcard accepts overlong varints;
 `wire_is_canonical`) are refused; `verify_complaint` catches
@@ -265,13 +268,16 @@ seed|malformed`, medians of 3 runs, `--features parallel` with rayon at 1 or 32 
 
 | Profile | Claim | Threads | Prove | Verify | Proof | Peak RSS | Conjectured bits |
 |---|---|---|---|---|---|---|---|
-| P16 | seed | 1 | 0.889 s | 0.019 s | 1.30 MB | 0.57 GB | 101.48 |
-| P16 | malformed | 1 | 0.885 s | 0.020 s | 1.30 MB | 0.57 GB | 101.48 |
-| P16 | seed | 32 | 0.198 s | 0.024 s | 1.30 MB | 0.57 GB | 101.48 |
-| P16 | malformed | 32 | 0.194 s | 0.023 s | 1.30 MB | 0.57 GB | 101.48 |
+| P16 | seed | 1 | 0.931 s | 0.024 s | 2.44 MB | 0.57 GB | 107.06 |
+| P16 | malformed | 1 | 0.985 s | 0.023 s | 2.44 MB | 0.57 GB | 107.06 |
+| P16 | seed | 32 | 0.238 s | 0.028 s | 2.44 MB | 0.60 GB | 107.06 |
+| P16 | malformed | 32 | 0.238 s | 0.031 s | 2.44 MB | 0.60 GB | 107.06 |
+
+Every row has 100.48 proven list-decoding bits. Verify is the first check of a statement; a process that
+already verified it reuses the setup (13 to 16 ms). Measured on a machine shared with other jobs, medians of 5.
 
 The KeyGen part (seven permutations, six CBD slots) is about 0.33 s of the one-thread proving time
-and 15 KB of the proof.
+and 15 KB of the proof (measured at 22 queries).
 
 ## Tests
 
@@ -300,7 +306,7 @@ constraints in the prover, which panics first.
 - Bits: `security_report_meets_thresholds` computes both relations from the real AIRs, the setup's
   packed lookups and the deployed grinding, asserts finite conjectured `≥ 100` and proven list-decoding
   `≥ 59` bits, checks the measured quotient chunks against a proof's, and fails with one FRI query fewer;
-  `complaint_keeps_100_bits` keeps 100 bits without the batch PoW and 101 with it. These are
+  `complaint_keeps_100_bits` pins 100 proven bits at the 45 queries and the 14-bit PoW, and fails with a query or the PoW short. These are
   individual-proof classical estimates, not joint-extraction, election-wide or quantum guarantees.
 - A negative test per group, each with a kill test showing the cheat verifies once that group is off;
   a bus group is killed with its counterpart across the bus (`CG-M` with `CP-MSEND`, `CG-PRF` with
@@ -318,6 +324,5 @@ constraints in the prover, which panics first.
 - One complaint per proof. Batching a warden's complaints would share KeyGen and the key identity (seven
   permutations, `CP-KEY`) and add per complaint a T_cpoly part linked to `s` by a bus and nine
   permutations. Not done.
-- The wardens integration (Ready messages, freeze rule, gossip) is out of scope; `ek` and the package
-  are inputs the caller must take from the signed key set and the log. The caller binds `ek`
-  to warden `i` through that key set and checks `1 ≤ i ≤ ν`; the crate only refuses `i = 0`.
+- `ek` and the package are inputs the caller takes from the signed key set and the log. This crate
+  refuses `i = 0`; the `wardens.rs` adapter also checks `1 ≤ i ≤ ν` against the election params.

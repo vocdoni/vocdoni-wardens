@@ -121,9 +121,19 @@ pub fn pkg_digest(bytes: &[u8]) -> Digest {
     h(ht::PKG_DIGEST, &[bytes])
 }
 
-/// Strict parse: exact length, [`PACKAGE_VERSION`], the election's id, a weight in
-/// `1..=MAX_CENSUS_WEIGHT`, canonical field elements.
-pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {
+/// The header of a package: what eligibility needs before the body is parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackageHeader {
+    pub election_id: ElectionId,
+    pub voter_id: VoterId,
+    pub nonce: [u8; 32],
+    pub weight: u64,
+}
+
+/// The header checks of [`parse_package`] (exact length, [`PACKAGE_VERSION`], the election's id,
+/// a weight in `1..=MAX_CENSUS_WEIGHT`) without touching the body, so a cheap refusal does not
+/// pay for the full parse. A package is accepted only after [`parse_package`] too.
+pub fn parse_header(params: &ElectionParams, bytes: &[u8]) -> Result<PackageHeader, PackageError> {
     let layout = PackageLayout::new(params);
     if bytes.len() != layout.len() {
         return Err(PackageError::Length {
@@ -146,6 +156,26 @@ pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, P
     if !(1..=MAX_CENSUS_WEIGHT).contains(&weight) {
         return Err(DecodeError::InvalidValue("weight").into());
     }
+    Ok(PackageHeader {
+        election_id,
+        voter_id,
+        nonce,
+        weight,
+    })
+}
+
+/// Strict parse: exact length, [`PACKAGE_VERSION`], the election's id, a weight in
+/// `1..=MAX_CENSUS_WEIGHT`, canonical field elements.
+pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {
+    let layout = PackageLayout::new(params);
+    let PackageHeader {
+        election_id,
+        voter_id,
+        nonce,
+        weight,
+    } = parse_header(params, bytes)?;
+    let mut r = Reader::new(bytes);
+    r.take(HEADER_LEN)?;
     let mut cts = Vec::with_capacity(layout.nu);
     let mut commitments = Vec::with_capacity(layout.nu);
     for _ in 0..layout.nu {

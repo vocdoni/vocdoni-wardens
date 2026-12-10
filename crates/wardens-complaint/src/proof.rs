@@ -2,7 +2,9 @@
 //! verifier builds every table, constant and preprocessed column from the public side alone
 //! (`ek`, `ct`, `i`, ctx, the claim), never from the proof.
 
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex};
 
 use p3_batch_stark::{BatchProof, CommonData, ProverData};
 use p3_field::PrimeCharacteristicRing;
@@ -23,15 +25,18 @@ use crate::native::{
 };
 use crate::table::{CplTable, fill_ring};
 
-/// Batch PoW of the complaint profile: one bit above the fewest that keep 100 conjectured bits,
-/// as margin on the batch-combination term that binds at P16 (`complaint_keeps_100_bits`).
-pub const COMPLAINT_BATCH_POW_BITS: usize = 1;
-/// The complaint under P16: never a ballot (`0x0x`, `0x1x`, `0xBx`) version. `0x63` and `0x64`
-/// are reserved, never reused.
-pub const COMPLAINT_PROOF_VERSION: u8 = 0xC4;
+/// FRI queries of the complaint profile: the fewest that, with the batch PoW, give 100 proven
+/// list-decoding bits (`complaint_keeps_100_bits`). The ballot profile uses 22.
+pub const COMPLAINT_NUM_QUERIES: usize = 45;
+/// Batch PoW of the complaint profile: lifts the batch-combination term past the query phase's
+/// proven bits. A prover grinds about 2^14 hashes.
+pub const COMPLAINT_BATCH_POW_BITS: usize = 14;
+/// The complaint under P16: never a ballot (`0x0x`, `0x1x`, `0xBx`) version. `0x63`, `0x64` and
+/// `0xC4` are reserved, never reused.
+pub const COMPLAINT_PROOF_VERSION: u8 = 0xC5;
 // The ballot rules digest names this version.
 const _: () = assert!(COMPLAINT_PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[1]);
-/// A complaint proof is about 1.30 MB (README §Measurements).
+/// A complaint proof is about 1.30 MB (README §Measurements); the blob cap is this plus the claim.
 pub const MAX_COMPLAINT_PROOF_BYTES: usize = 4 << 20;
 /// Proofs drawn before giving up on a base-field LogUp `beta` (circuit STATEMENT.md §BLIND).
 const PROVE_ATTEMPTS: usize = 3;
@@ -59,7 +64,7 @@ pub enum ComplaintError {
 }
 
 pub fn public_config() -> PublicConfig {
-    PublicConfig::with_batch_pow::<COMPLAINT_BATCH_POW_BITS>()
+    PublicConfig::with_profile::<COMPLAINT_BATCH_POW_BITS, COMPLAINT_NUM_QUERIES>()
 }
 
 /// What a complaint proves about warden `i`'s FIPS 203 decapsulation of `ct` (README §Relation).
@@ -210,6 +215,7 @@ const _: () = assert!(SLOTS == PRF_CALLS + KEY_PRFS);
 
 /// The tables, heights and public values of a complaint, from its public side alone.
 pub struct Statement {
+    cpoly: CpolyAir,
     pub tables: Vec<CplTable>,
     pub heights: Vec<usize>,
     pub pvs: Vec<Vec<Val>>,
@@ -219,8 +225,9 @@ impl Statement {
     pub fn new(p: &Public) -> Result<Self, ComplaintError> {
         let keccak = KeccakTable::new(PERMS).map_err(|_| ComplaintError::Witness)?;
         let seed_claim = matches!(p.claim, Claim::Seed(_));
+        let cpoly = CpolyAir::new(&p.pk, &p.ct, seed_claim);
         let tables = vec![
-            CplTable::Cpoly(CpolyAir::new(&p.pk, &p.ct, seed_claim)),
+            CplTable::Cpoly(cpoly.clone()),
             CplTable::Hash(p.hash_air()),
             CplTable::Keccak(keccak),
         ];
@@ -233,6 +240,7 @@ impl Statement {
             .map(|w| Val::from_u32(u32::from_le_bytes(*w)))
             .collect();
         Ok(Self {
+            cpoly,
             tables,
             heights,
             pvs: vec![words, vec![], vec![]],
@@ -240,10 +248,7 @@ impl Statement {
     }
 
     pub fn cpoly(&self) -> &CpolyAir {
-        match &self.tables[0] {
-            CplTable::Cpoly(a) => a,
-            _ => unreachable!("instance 0 is T_cpoly"),
-        }
+        &self.cpoly
     }
 
     /// Full-width traces of the three tables (ring columns zero).
@@ -271,7 +276,10 @@ impl Statement {
         for _ in 0..PROVE_ATTEMPTS {
             let rho = RingValues::hedged(self.tables.len(), mix)?;
             fill_ring(&self.tables, traces, &rho);
-            let cfg = ProverConfig::hedged_with_batch_pow::<COMPLAINT_BATCH_POW_BITS>(mix)?;
+            let cfg = ProverConfig::hedged_with_profile::<
+                COMPLAINT_BATCH_POW_BITS,
+                COMPLAINT_NUM_QUERIES,
+            >(mix)?;
             let proof = stark::prove(&cfg, pd, &self.tables, traces, &self.pvs)?;
             // The transcript up to the LogUp challenges does not depend on FRI parameters, so
             // `ring_hides` replays it correctly under the complaint profile.
@@ -305,7 +313,7 @@ impl Statement {
 /// The hedge of the prover's randomness: the seed and the statement, never public data alone.
 fn hedge_mix(seed: &KemSeed, p: &Public) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(wardens_crypto::h_secret(
-        "complaint-hedge",
+        wardens_protocol::tags::hash::COMPLAINT_HEDGE,
         &[seed.as_bytes(), &p.digest()],
     ))
 }
@@ -373,11 +381,61 @@ pub fn verify_complaint(
     .unwrap_or(Err(ComplaintError::Panic))
 }
 
+/// Verified statements kept per process, each with the preprocessed commitment and lookups its
+/// setup derived (15 of the 26 ms of a check). A hub or SDK re-checks the same complaint at
+/// upload, at each Ready and in each audit.
+const SETUP_CACHE: usize = 32;
+
+type SetupCache = VecDeque<([u8; 32], Arc<CommonData<Config>>)>;
+
+static SETUPS: Mutex<SetupCache> = Mutex::new(VecDeque::new());
+
+fn cache() -> std::sync::MutexGuard<'static, SetupCache> {
+    SETUPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The setup of `st`, from the cache of a statement that already verified. The key is the
+/// statement digest, which covers every public input; only a verified proof fills the cache, so
+/// a flood of bad proofs evicts nothing.
+fn verify_cached(
+    p: &Public,
+    st: &Statement,
+    proof: &BatchProof<Config>,
+) -> Result<(), ComplaintError> {
+    #[cfg(test)]
+    if crate::groups::any_disabled() {
+        return st.verify(&st.setup()?.common, proof);
+    }
+    let key = p.digest();
+    let hit = cache()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, c)| c.clone());
+    if let Some(c) = hit {
+        return st.verify(&c, proof);
+    }
+    let c = Arc::new(st.setup()?.common);
+    st.verify(&c, proof)?;
+    let mut q = cache();
+    if q.len() == SETUP_CACHE {
+        q.pop_front();
+    }
+    q.push_back((key, c));
+    Ok(())
+}
+
 pub(crate) fn verify_public(p: &Public, proof: &[u8]) -> Result<(), ComplaintError> {
     let proof = decode_proof(proof)?;
-    let st = Statement::new(p)?;
-    let vd = st.setup()?;
-    st.verify(&vd.common, &proof)
+    verify_cached(p, &Statement::new(p)?, &proof)
+}
+
+#[cfg(test)]
+pub(crate) fn cached(p: &Public) -> Option<Arc<CommonData<Config>>> {
+    let key = p.digest();
+    cache()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, c)| c.clone())
 }
 
 /// `COMPLAINT_PROOF_VERSION || postcard(proof)`.

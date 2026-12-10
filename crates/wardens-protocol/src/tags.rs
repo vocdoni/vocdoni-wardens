@@ -20,6 +20,12 @@ pub mod hash {
     pub const TRANSFER: &str = "transfer";
     /// The CSP's per-identity store key (`csp` crate issuer).
     pub const CSP_IDENTITY: &str = "csp-identity";
+    /// The CDT digest inside the lattice profile bytes (`wardens_crypto::lattice`).
+    pub const LATTICE_CDT: &str = wardens_crypto::hash::LATTICE_CDT_TAG;
+    /// The prover-randomness hedge of the complaint proof (`wardens-complaint`).
+    pub const COMPLAINT_HEDGE: &str = "complaint-hedge";
+    /// The prover-randomness hedge of the ballot STARK (`wardens-circuit`).
+    pub const STARK_HEDGE: &str = "stark-hedge";
 }
 
 /// Tags of signed messages `"vocdoni-wardens v1 " + tag || 0x00 || body`.
@@ -60,6 +66,9 @@ pub const ALL: &[&str] = &[
     hash::AGGREGATE_RANDOMNESS,
     hash::TRANSFER,
     hash::CSP_IDENTITY,
+    hash::LATTICE_CDT,
+    hash::COMPLAINT_HEDGE,
+    hash::STARK_HEDGE,
     sig::CREATE,
     sig::CLOSE,
     sig::BALLOT,
@@ -81,6 +90,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::ALL;
+    use wardens_crypto::lattice::{DST_KAT, DST_MATRIX, DST_MATRIX_SEED, DST_R};
 
     /// `ALL` lists every tag constant of this file, and no two tags are equal.
     #[test]
@@ -92,5 +102,25 @@ mod tests {
             .count();
         assert_eq!(ALL.len(), declared);
         assert_eq!(ALL.iter().collect::<BTreeSet<_>>().len(), ALL.len());
+    }
+
+    /// No tag holds the 0x00 that ends a signing tag, and none equals a lattice DST suffix.
+    #[test]
+    fn tags_are_prefix_free_and_clear_of_the_lattice_domains() {
+        let prefix = wardens_crypto::DOMAIN_PREFIX.as_bytes();
+        for tag in ALL {
+            assert!(!tag.as_bytes().contains(&0), "{tag}");
+            for dst in [DST_MATRIX_SEED, DST_MATRIX, DST_R, DST_KAT] {
+                assert_ne!(dst, [prefix, tag.as_bytes()].concat(), "{tag}");
+            }
+        }
+    }
+
+    /// The tags that live in other crates keep their strings.
+    #[test]
+    fn tags_of_other_crates_are_unchanged() {
+        assert_eq!(super::hash::LATTICE_CDT, "lattice-cdt");
+        assert_eq!(super::hash::COMPLAINT_HEDGE, "complaint-hedge");
+        assert_eq!(super::hash::STARK_HEDGE, "stark-hedge");
     }
 }

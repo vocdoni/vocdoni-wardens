@@ -134,7 +134,8 @@ fn slot_block(m: &Matrix, e: usize) -> Option<[[Fp; BLOCK]; BLOCK]> {
     (filled == BLOCK).then_some(block)
 }
 
-/// Gaussian elimination with row pivoting; true when every column has a pivot.
+/// Gaussian elimination with row pivoting; true when every column has a pivot. Division-free: a
+/// row below pivot `p` becomes `p·row − row[col]·pivot`, which keeps the rank because `p ≠ 0`.
 fn nonsingular(mut rows: [[Fp; BLOCK]; BLOCK]) -> bool {
     let mut rest: &mut [[Fp; BLOCK]] = &mut rows;
     for col in 0..BLOCK {
@@ -146,15 +147,16 @@ fn nonsingular(mut rows: [[Fp; BLOCK]; BLOCK]) -> bool {
         let Some((pivot, below)) = mem::take(&mut rest).split_first_mut() else {
             return false;
         };
-        let Some(inv) = pivot.get(col).and_then(|x| x.inverse()) else {
+        let Some(&pv) = pivot.get(col) else {
             return false;
         };
         for r in below.iter_mut() {
-            let Some(f) = r.get(col).map(|x| *x * inv) else {
+            let Some(&f) = r.get(col) else {
                 return false;
             };
-            for (x, y) in r.iter_mut().zip(pivot.iter()) {
-                *x -= f * *y;
+            // Columns before `col` are already zero in both rows.
+            for (x, y) in r.iter_mut().zip(pivot.iter()).skip(col) {
+                *x = *x * pv - f * *y;
             }
         }
         rest = below;
@@ -250,6 +252,58 @@ mod tests {
         m.a_hat[BLOCK] = [Fp::ZERO; D];
         m.b_hat[RANK - 1] = m.b_hat[0];
         assert!(first_block_invertible(&m));
+    }
+
+    /// The elimination that normalizes by the pivot's inverse, which [`nonsingular`] must match.
+    fn nonsingular_by_inverse(mut rows: [[Fp; BLOCK]; BLOCK]) -> bool {
+        for col in 0..BLOCK {
+            let Some(p) = (col..BLOCK).find(|&r| rows[r][col] != Fp::ZERO) else {
+                return false;
+            };
+            rows.swap(col, p);
+            let pivot = rows[col];
+            let inv = pivot[col].inverse().unwrap();
+            for row in rows.iter_mut().skip(col + 1) {
+                let f = row[col] * inv;
+                for (x, y) in row.iter_mut().zip(pivot) {
+                    *x -= f * y;
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn rank_test_matches_the_inverse_elimination() {
+        use rand::rngs::ChaCha20Rng;
+        use rand::{RngExt, SeedableRng};
+
+        let mut rng = ChaCha20Rng::seed_from_u64(10);
+        let fp = |rng: &mut ChaCha20Rng, small: bool| {
+            let v: u64 = rng.random();
+            Fp::from_u64_reduced(if small { v % 3 } else { v })
+        };
+        let (mut singular, mut regular) = (0, 0);
+        for i in 0..3000 {
+            // Entries in {0, 1, 2} make zero pivots and rank deficiency common.
+            let small = i % 3 == 1;
+            let mut rows: [[Fp; BLOCK]; BLOCK] =
+                core::array::from_fn(|_| core::array::from_fn(|_| fp(&mut rng, small)));
+            if i % 3 == 2 {
+                // Forced singular: row `t` is a combination of rows `a` and `a + 1`.
+                let a = i % BLOCK;
+                let (b, t) = ((a + 1) % BLOCK, (a + 2 + i / BLOCK % 4) % BLOCK);
+                let (ka, kb) = (fp(&mut rng, false), fp(&mut rng, false));
+                rows[t] = core::array::from_fn(|c| ka * rows[a][c] + kb * rows[b][c]);
+            }
+            let got = nonsingular(rows);
+            assert_eq!(got, nonsingular_by_inverse(rows), "case {i}");
+            if i % 3 == 2 {
+                assert!(!got, "case {i}");
+            }
+            if got { regular += 1 } else { singular += 1 }
+        }
+        assert!(singular >= 1000 && regular >= 1000, "{singular} {regular}");
     }
 
     #[test]

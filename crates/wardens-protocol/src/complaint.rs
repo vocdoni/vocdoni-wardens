@@ -146,22 +146,21 @@ pub fn prove_complaint(
 ) -> Result<Vec<u8>, ComplaintError> {
     let (ct, ctx, c) = complaint_inputs(index, pkg)
         .ok_or_else(|| ComplaintError::Invalid("index outside the committee".into()))?;
+    // A seed that opens the commitment is never published: refuse before spending a proof on it.
+    // A ciphertext Decaps rejects gives a pseudorandom fallback seed, which opens only with
+    // negligible probability.
+    let own = lattice_seed(&KemDecapsKey::from_seed(seed).decaps(ct), &ctx, index);
+    if opens(matrix, &own, &c.t0) {
+        return Err(ComplaintError::Opens);
+    }
     let (mut claim, proof) = prover.prove(params, index, seed, ek, ct, &ctx)?;
-    if let ComplaintClaim::Seed(s) = &mut claim {
-        let own = lattice_seed(&KemDecapsKey::from_seed(seed).decaps(ct), &ctx, index);
-        let refusal = if !bool::from(s.ct_eq(&*own)) {
-            Some(ComplaintError::Prover(
-                "seed claim is not the warden's decapsulation".into(),
-            ))
-        } else if opens(matrix, s, &c.t0) {
-            Some(ComplaintError::Opens)
-        } else {
-            None
-        };
-        if let Some(e) = refusal {
-            s.zeroize();
-            return Err(e);
-        }
+    if let ComplaintClaim::Seed(s) = &mut claim
+        && !bool::from(s.ct_eq(&*own))
+    {
+        s.zeroize();
+        return Err(ComplaintError::Prover(
+            "seed claim is not the warden's decapsulation".into(),
+        ));
     }
     Ok(encode_complaint(&claim, &proof))
 }

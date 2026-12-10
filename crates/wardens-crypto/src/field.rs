@@ -98,6 +98,7 @@ impl Fp {
         Fp::from_le_bytes(arr)
     }
 
+    /// `self^e`. Variable time in `e`: public exponents only.
     pub fn pow(self, mut e: u64) -> Fp {
         let mut base = self;
         let mut acc = Fp::ONE;
@@ -111,7 +112,7 @@ impl Fp {
         acc
     }
 
-    /// Multiplicative inverse (Fermat), `None` for zero.
+    /// Multiplicative inverse (Fermat), `None` for zero. Branches on zero: public inputs only.
     pub fn inverse(self) -> Option<Fp> {
         if self.0 == 0 {
             None

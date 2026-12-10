@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use wardens_crypto::lattice::BOUND;
-use wardens_crypto::{Digest, P, USER_PK_LEN, UserPublicKey, UserSigningKey, WardenPublicKey, h};
+use wardens_crypto::{
+    Digest, HashStream, P, USER_PK_LEN, UserPublicKey, UserSigningKey, WardenPublicKey, h,
+};
 
 use crate::credential::CspPublicKey;
 use crate::encoding::{Reader, Writer};
@@ -25,8 +27,9 @@ const _: () = assert!((MAX_CENSUS as u64) * (BOUND as u64) <= i32::MAX as u64);
 /// Largest eligibility weight, of a census entry or a CSP credential; keeps every weight within
 /// the stores' signed 64-bit columns.
 pub const MAX_CENSUS_WEIGHT: u64 = u32::MAX as u64;
-/// Longest voting window `end - start`, in seconds (366 days). Bounds `end` so it always fits
-/// the stores' signed 64-bit columns and cannot defer the 24 h destruction fallback forever.
+/// Longest voting window `end - start`, and at creation the furthest `end` from now, in seconds
+/// (366 days). Keeps `end` within the stores' signed 64-bit columns and the 24 h destruction
+/// fallback from being deferred by a far-future window.
 pub const MAX_ELECTION_DURATION: u64 = 366 * 24 * 3600;
 pub const FLAG_ALLOW_THETA_ONE: u8 = 0x01;
 /// Verified mode: the hub and every warden refuse a package without a valid ballot proof, and an
@@ -126,12 +129,13 @@ pub fn census_root(entries: &[CensusEntry]) -> Result<Digest, ParamsError> {
     {
         return Err(ParamsError::CensusWeight);
     }
-    let mut w = Writer::with_capacity(4 + entries.len() * 40);
-    w.u32(n);
+    // Streamed, so there is no 40 MB intermediate at 10^6 voters.
+    let mut hasher = HashStream::new(ht::CENSUS);
+    hasher.update(&n.to_le_bytes());
     for e in entries {
-        w.raw(&e.voter_id).u64(e.weight);
+        hasher.update(&e.voter_id).update(&e.weight.to_le_bytes());
     }
-    Ok(h(ht::CENSUS, &[&w.finish()]))
+    Ok(hasher.finalize())
 }
 
 /// A census as a lookup from voter id to weight. Build it only from a list that passed
@@ -235,6 +239,9 @@ impl ElectionParams {
     pub fn decode_canonical(bytes: &[u8]) -> Result<ElectionParams, DecodeError> {
         let mut r = Reader::new(bytes);
         let version = r.u8()?;
+        if version != PARAMS_VERSION {
+            return Err(DecodeError::InvalidValue("version"));
+        }
         let election_id = r.array()?;
         let organizer_nonce = r.array()?;
         let nu = r.u8()?;
@@ -364,10 +371,6 @@ impl ElectionParams {
         if cap == 0 || cap > MAX_CENSUS {
             return Err(ParamsError::VoterCap);
         }
-        // Today only a length no CspPublicKey has fails here; this guards a stricter key parse.
-        if let Some(pk) = self.csp_key() {
-            UserPublicKey::from_bytes(pk.as_bytes()).map_err(|_| ParamsError::CspKey)?;
-        }
         let bound = u128::from(self.max_value) * u128::from(cap);
         if bound >= u128::from(P) {
             return Err(ParamsError::TallyOverflow);
@@ -378,10 +381,14 @@ impl ElectionParams {
         if self.end - self.start > MAX_ELECTION_DURATION || self.end > i64::MAX as u64 {
             return Err(ParamsError::Duration);
         }
-        if let Some(t) = now
-            && self.end <= t
-        {
-            return Err(ParamsError::Expired);
+        if let Some(t) = now {
+            if self.end <= t {
+                return Err(ParamsError::Expired);
+            }
+            // A far-future `start` would hold the election open past the destruction fallback.
+            if self.end > t.saturating_add(MAX_ELECTION_DURATION) {
+                return Err(ParamsError::Duration);
+            }
         }
         if self.organizer_pk.len() != USER_PK_LEN {
             return Err(ParamsError::OrganizerKey);

@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use wardens_circuit::config::PROFILE;
 use wardens_complaint::native::{PublicKey, encrypt, g, stream_seed};
-use wardens_complaint::proof::{COMPLAINT_BATCH_POW_BITS, Public, Statement};
+use wardens_complaint::proof::{
+    COMPLAINT_BATCH_POW_BITS, COMPLAINT_NUM_QUERIES, Public, Statement,
+};
 use wardens_complaint::{Claim, prove_complaint, verify_complaint};
 use wardens_crypto::{KemDecapsKey, KemSeed};
 
@@ -92,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let st = Statement::new(&p)?;
     let bits = wardens_complaint::security::bits(&st)?;
     println!(
-        "profile {PROFILE} (complaint batch PoW {COMPLAINT_BATCH_POW_BITS}), kind {}, threads \
+        "profile {PROFILE} (complaint batch PoW {COMPLAINT_BATCH_POW_BITS}, {COMPLAINT_NUM_QUERIES} queries), kind {}, threads \
          {threads}, parallel {}, H(ek) {:02x?}",
         if a.malformed { "malformed" } else { "seed" },
         cfg!(feature = "parallel"),
@@ -121,16 +123,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         v.sort_by(f64::total_cmp);
         v[v.len() / 2]
     };
-    let (ps, vs) = (med(&mut prove_s), med(&mut verify_s));
+    // The first verification builds the setup; the next ones of the same statement reuse it.
+    let cold = verify_s[0];
+    let mut rest = verify_s.get(1..).unwrap_or_default().to_vec();
+    let warm = if rest.is_empty() {
+        cold
+    } else {
+        med(&mut rest)
+    };
+    let (ps, vs) = (med(&mut prove_s), cold);
     let rss = status_kb("VmHWM:") as f64 / 1e6;
     println!(
-        "  prove {ps:.3} s, verify {vs:.3} s (medians of {})",
+        "  prove {ps:.3} s (median of {}), verify {vs:.3} s cold, {warm:.3} s with the setup cached",
         a.runs
     );
     println!("  proof {bytes} bytes, peak RSS {rss:.2} GB");
     println!(
-        "ROW|{PROFILE}|{threads}|{ps:.3}|{vs:.3}|{bytes}|{rss:.2}|{:.2}",
-        bits.conjectured
+        "ROW|{PROFILE}|{threads}|{ps:.3}|{vs:.3}|{bytes}|{rss:.2}|{:.2}|{:.2}",
+        bits.conjectured, bits.proven
     );
     Ok(())
 }

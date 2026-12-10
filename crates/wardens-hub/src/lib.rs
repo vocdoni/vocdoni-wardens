@@ -67,7 +67,7 @@ pub(crate) async fn decode_off_executor<T>(
     bytes: axum::body::Bytes,
 ) -> Result<Result<T, wardens_protocol::error::DecodeError>, tokio::task::JoinError>
 where
-    T: serde::de::DeserializeOwned + Send + 'static,
+    T: serde::de::DeserializeOwned + serde::Serialize + Send + 'static,
 {
     if bytes.len() < BLOCKING_DECODE_BYTES {
         return Ok(wardens_protocol::wire::decode(&bytes));

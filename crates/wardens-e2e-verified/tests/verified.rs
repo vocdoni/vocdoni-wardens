@@ -564,7 +564,8 @@ async fn verified_lying_wardens_are_rejected() {
     lie.sig = (c.warden_key(3).sign(sig::PARTIAL, &body, &mut rng)).expect("sign");
     lie.verify(p, &c.trusted).expect("a valid signature");
     data.data.result.partials[pos] = lie;
-    let res = verify_verified_election_data(&data, &c.trusted, &WardensComplaintVerifier, None);
+    let res =
+        verify_verified_election_data(&data, &e.id(), &c.trusted, &WardensComplaintVerifier, None);
     assert!(
         matches!(
             &res,
@@ -1521,7 +1522,8 @@ async fn verified_csp_weighted_voters() {
     assert!(data.data.census.is_empty());
     data.data.batches[0][1].csp_sig = Some(e.credential(1, WEIGHTS[1] + 1));
     for v in [Some(&validator as &dyn BallotValidator), None] {
-        let res = verify_verified_election_data(&data, &c.trusted, &WardensComplaintVerifier, v);
+        let res =
+            verify_verified_election_data(&data, &e.id(), &c.trusted, &WardensComplaintVerifier, v);
         assert_eq!(
             res.unwrap_err(),
             VerifyError::Ineligible {
