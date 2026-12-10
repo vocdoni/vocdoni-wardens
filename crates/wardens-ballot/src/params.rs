@@ -73,6 +73,8 @@ pub enum PolicyError {
     BallotRules,
     #[error("malformed policy bytes")]
     Decode,
+    #[error("no ballot can meet the cost bounds")]
+    CostUnsatisfiable,
 }
 
 /// The election policy: wardens params, ballot mode and weight bound. `packing` is derived by

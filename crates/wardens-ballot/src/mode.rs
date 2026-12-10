@@ -89,6 +89,18 @@ impl BallotMode {
         if max_weight == 0 || max_weight > MAX_CENSUS_WEIGHT {
             return Err(PolicyError::MaxWeight);
         }
+        // Every ballot costs between n·min^e and n·max^e; the bounds must leave one cost.
+        let min_cost = u128::from(self.num_fields)
+            * u128::from(self.min_value).pow(u32::from(self.cost_exponent));
+        let limit = u128::from(if self.cost_from_weight {
+            max_weight
+        } else {
+            self.max_value_sum
+        });
+        let min_sum = u128::from(self.min_value_sum);
+        if min_sum > max_cost || min_sum > limit || min_cost > limit {
+            return Err(PolicyError::CostUnsatisfiable);
+        }
         Ok(())
     }
 }
@@ -292,6 +304,57 @@ mod tests {
         // The inverted davinci row is also refused as a policy.
         let disabled = mode(3, false, false, 1, (0, 50), (0, 0));
         assert_eq!(disabled.validate(1), Err(PolicyError::MaxValueSum));
+    }
+
+    /// Cost bounds no ballot can meet are refused: `min_value_sum` above the largest cost or
+    /// the limit, or the smallest cost above the limit (`max_value_sum`, or `max_weight` with
+    /// `cost_from_weight`). One unit less on each side validates.
+    #[test]
+    fn unsatisfiable_cost_rules_are_refused() {
+        let unsat = Err(PolicyError::CostUnsatisfiable);
+        // n = 4, values 3..=3, e = 2: every ballot costs 36.
+        let m = mode(4, false, false, 2, (3, 3), (36, 0));
+        assert_eq!(m.validate(1), Ok(()));
+        assert_eq!(mode(4, false, false, 2, (3, 3), (35, 0)).validate(1), unsat);
+        assert_eq!(
+            mode(4, false, false, 2, (3, 3), (36, 36)).validate(1),
+            Ok(())
+        );
+        assert_eq!(
+            mode(4, false, false, 2, (3, 3), (36, 37)).validate(1),
+            unsat
+        );
+        // min_value_sum above max_value_sum, and above the largest cost n·max^e = 4·25.
+        assert_eq!(
+            mode(4, false, false, 2, (0, 5), (50, 50)).validate(1),
+            Ok(())
+        );
+        assert_eq!(
+            mode(4, false, false, 2, (0, 5), (50, 51)).validate(1),
+            unsat
+        );
+        assert_eq!(
+            mode(4, false, false, 2, (0, 5), (200, 100)).validate(1),
+            Ok(())
+        );
+        assert_eq!(
+            mode(4, false, false, 2, (0, 5), (200, 101)).validate(1),
+            unsat
+        );
+        // cost_from_weight: the limit is max_weight.
+        let w = mode(2, false, true, 1, (2, 9), (0, 4));
+        assert_eq!(w.validate(4), Ok(()));
+        assert_eq!(w.validate(3), unsat);
+        let w = mode(2, false, true, 1, (0, 9), (0, 5));
+        assert_eq!(w.validate(5), Ok(()));
+        assert_eq!(w.validate(4), unsat);
+        // Each such policy, accepted, would refuse every ballot.
+        let dead = mode(4, false, false, 2, (3, 3), (20, 0));
+        assert_eq!(
+            check_ballot(&dead, &[3, 3, 3, 3], 1, 1),
+            Err(BallotError::CostAboveLimit)
+        );
+        assert_eq!(dead.validate(1), unsat);
     }
 
     /// `unique_values` takes at most `MAX_UNIQUE_FIELDS` fields, and no more fields than allowed

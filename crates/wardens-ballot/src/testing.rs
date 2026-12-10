@@ -315,16 +315,25 @@ mod tests {
         }
         assert_eq!(pv[pv_weight(5, 2)..], [2]);
         let max = f.policy.max_weight;
+        let (_, top, _) = f.ballot(1, &[1, 2, 3, 4], max, &mut rng);
         assert_eq!(
-            public_values(&f.policy, &pkg, max).unwrap().last(),
+            public_values(&f.policy, &top, max).unwrap().last(),
             Some(&max)
         );
         use LayoutError as E;
-        // 0, max_weight + 1 and p + 1 are refused natively.
+        // 0, max_weight + 1 and p + 1 are refused natively, and so is a weight in range that is
+        // not the header's.
         for w in [0, max + 1, wardens_crypto::P + 1] {
             assert_eq!(
                 public_values(&f.policy, &pkg, w),
                 Err(E::Weight),
+                "weight {w}"
+            );
+        }
+        for w in [1, 3, max] {
+            assert_eq!(
+                public_values(&f.policy, &pkg, w),
+                Err(E::PackageWeight),
                 "weight {w}"
             );
         }
@@ -340,9 +349,28 @@ mod tests {
         let mut short = pkg.clone();
         short.commitments[0].t0.pop();
         assert_eq!(public_values(&f.policy, &short, 2), Err(E::Commitments));
-        let mut few = pkg;
+        let mut few = pkg.clone();
         few.cts.pop();
         assert_eq!(public_values(&f.policy, &few, 2), Err(E::CtCount));
+        // One too many of each, and a ciphertext or commitment short of a warden.
+        let mut more = pkg.clone();
+        more.cts.push(more.cts[0].clone());
+        assert_eq!(public_values(&f.policy, &more, 2), Err(E::CtCount));
+        let mut more = pkg.clone();
+        more.commitments.push(more.commitments[0].clone());
+        assert_eq!(public_values(&f.policy, &more, 2), Err(E::Commitments));
+        let mut long = pkg.clone();
+        let x = long.commitments[4].t0[0];
+        long.commitments[4].t0.push(x);
+        assert_eq!(public_values(&f.policy, &long, 2), Err(E::Commitments));
+        let mut long = pkg.clone();
+        let x = long.commitments[1].t1[0];
+        long.commitments[1].t1.push(x);
+        assert_eq!(public_values(&f.policy, &long, 2), Err(E::Commitments));
+        let mut none = pkg;
+        none.cts.clear();
+        none.commitments.clear();
+        assert_eq!(public_values(&f.policy, &none, 2), Err(E::CtCount));
     }
 
     /// The package digest in the public values is the digest of the exact bytes the builder

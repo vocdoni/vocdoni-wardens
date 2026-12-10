@@ -28,6 +28,8 @@ pub enum LayoutError {
     Commitments,
     #[error("weight outside [1, max_weight]")]
     Weight,
+    #[error("weight is not the package header's")]
+    PackageWeight,
 }
 
 /// Offset of `t1_{1,0}`, `16 + 1280ν`.
@@ -56,8 +58,8 @@ pub fn words_le(bytes: &[u8; 32]) -> [u64; 8] {
 
 /// Builds the public values from the parsed package, the voter's eligibility weight and the
 /// verifier's own policy, never from a proof. The weight's range is checked here because no
-/// constraint checks it. The package digest covers the header weight; eligibility makes it
-/// equal to `weight`.
+/// constraint checks it, and so is its equality with the header weight the package digest
+/// covers: a proof is never for a weight the package does not bind.
 pub fn public_values(
     p: &StarkElectionParams,
     pkg: &Package,
@@ -77,6 +79,9 @@ pub fn public_values(
     }
     if weight == 0 || weight > p.max_weight {
         return Err(LayoutError::Weight);
+    }
+    if weight != pkg.weight {
+        return Err(LayoutError::PackageWeight);
     }
     let mut pv = Vec::with_capacity(num_public_values(nu, lanes));
     pv.extend(words_le(&p.digest()));

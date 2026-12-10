@@ -17,7 +17,7 @@ use wardens_ballot::mode::BallotMode;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::public::LayoutError;
 use wardens_ballot::testing::{Fixture, fixture, fixture_with_census};
-use wardens_crypto::lattice::{self as lat, BOUND, D, Matrix, R_LEN, RANK, ROWS};
+use wardens_crypto::lattice::{self as lat, BOUND, D, Matrix, R_LEN, RANK, ROWS, T0_LEN};
 use wardens_crypto::{Fp, eval_poly};
 use wardens_protocol::package::{Package, PackageWitness, build_package_with_witness, check_share};
 use zeroize::Zeroizing;
@@ -383,6 +383,69 @@ fn proof_for_another_election_is_refused() {
     let res = b.prove(&cfg, &pkg, &w, WEIGHT);
     assert!(
         matches!(res, Err(ProveError::Witness(WitnessError::Package))),
+        "{res:?}"
+    );
+}
+
+/// A package with a ciphertext or a commitment too few or too many, or a `t0` or `t1` one short
+/// or long, is a layout error at the verifier and an error at the prover, never a panic.
+#[test]
+fn package_shape_mutations_are_layout_errors() {
+    let c = case(3, 2);
+    let cfg = ProverConfig::from_os().unwrap();
+    let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+    type Edit = fn(&mut Package);
+    let (cts, com) = (LayoutError::CtCount, LayoutError::Commitments);
+    let edits: [(&str, Edit, LayoutError); 8] = [
+        ("cts short", |p| p.cts.truncate(2), cts),
+        ("cts long", |p| p.cts.push(p.cts[0].clone()), cts),
+        ("commitments short", |p| p.commitments.truncate(2), com),
+        (
+            "commitments long",
+            |p| p.commitments.push(p.commitments[0].clone()),
+            com,
+        ),
+        (
+            "t0 short",
+            |p| p.commitments[1].t0.truncate(T0_LEN - 1),
+            com,
+        ),
+        ("t0 long", |p| p.commitments[1].t0.push(Fp::ONE), com),
+        ("t1 short", |p| p.commitments[2].t1.truncate(1), com),
+        ("t1 long", |p| p.commitments[0].t1.push(Fp::ONE), com),
+    ];
+    for (what, edit, want) in edits {
+        let mut pkg = c.pkg.clone();
+        edit(&mut pkg);
+        let res = catch_unwind(AssertUnwindSafe(|| c.circuit.verify(&pkg, WEIGHT, &bytes)));
+        assert!(
+            matches!(res, Ok(Err(VerifyError::Layout(e))) if e == want),
+            "{what}: {res:?}"
+        );
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            c.circuit.prove(&cfg, &pkg, &c.w, WEIGHT)
+        }));
+        assert!(matches!(res, Ok(Err(_))), "{what}: prove {res:?}");
+    }
+}
+
+/// A census weight other than the package header's is refused before decoding, even when the
+/// lanes were packed with it (STATEMENT.md §R-W).
+#[test]
+fn weight_other_than_the_package_header_is_refused() {
+    let c = case(3, 2);
+    let cfg = ProverConfig::from_os().unwrap();
+    let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+    let mut relabelled = c.pkg.clone();
+    relabelled.weight = WEIGHT - 1;
+    let res = c.circuit.verify(&relabelled, WEIGHT, &bytes);
+    assert!(
+        matches!(res, Err(VerifyError::Layout(LayoutError::PackageWeight))),
+        "{res:?}"
+    );
+    let res = c.circuit.prove(&cfg, &relabelled, &c.w, WEIGHT);
+    assert!(
+        matches!(res, Err(ProveError::Layout(LayoutError::PackageWeight))),
         "{res:?}"
     );
 }
@@ -1164,7 +1227,14 @@ fn trace_weight_differs_from_public(c: &Case) -> Cheat {
         .flat_map(|r| r.iter().map(|&x| lift(x)))
         .collect();
     let traces = c.traces(&r, None, &w.coeffs, WEIGHT + 1);
-    (traces, c.pvs(&pkg, WEIGHT))
+    (traces, c.pvs(&relabelled(pkg, WEIGHT), WEIGHT))
+}
+
+/// `pkg` with its header weight replaced, so the public values can carry `weight` while the
+/// commitments were packed at another (the native check refuses that pair; the cheat skips it).
+fn relabelled(mut pkg: Package, weight: u64) -> Package {
+    pkg.weight = weight;
+    pkg
 }
 
 #[test]
@@ -1504,7 +1574,7 @@ fn ballot_weight_differs_from_prod(c: &Case) -> Cheat {
     let mut traces = c.traces(&r, None, &w.coeffs, WEIGHT + 1);
     let (_, hats) = ntt_trace(c.ntt(), &r);
     traces[2] = prod_trace(c.prod(), &hats, &w.coeffs, WEIGHT);
-    (traces, c.pvs(&pkg, WEIGHT))
+    (traces, c.pvs(&relabelled(pkg, WEIGHT), WEIGHT))
 }
 
 #[test]

@@ -109,7 +109,7 @@ mod ballot_proof {
     use std::time::Instant;
 
     use rand::{Rng, RngExt};
-    use wardens_ballot::public::{PV_PKG_DIGEST, PV_T0, public_values, words_le};
+    use wardens_ballot::public::{LayoutError, PV_PKG_DIGEST, PV_T0, public_values, words_le};
     use wardens_ballot::testing::Fixture;
     use wardens_circuit::circuit::{ElectionCircuit, ProveError, VerifyError};
     use wardens_circuit::config::ProverConfig;
@@ -190,7 +190,7 @@ mod ballot_proof {
             let mut bytes = b.bytes.clone();
             edit(&mut bytes);
             let pkg = parse_package(&self.f.policy.wardens, &bytes).unwrap();
-            let pv = public_values(&self.f.policy, &pkg, WEIGHT).unwrap();
+            let pv = public_values(&self.f.policy, &pkg, pkg.weight).unwrap();
             assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&bytes)));
             pkg
         }
@@ -327,10 +327,15 @@ mod ballot_proof {
         let pkg = e.reparse(b, |x| x[HEADER_LEN - 9] ^= 1);
         assert_ne!(pkg.nonce, b.pkg.nonce);
         e.assert_unbound(&pkg, &b.proof, "nonce byte");
-        // The header weight: the proof was made for the package bytes with the other weight.
+        // The header weight: refused natively at the census weight, and by the STARK at the
+        // header's own, since the proof was made for the package bytes with the other weight.
         let pkg = e.reparse(b, |x| x[HEADER_LEN - 8] ^= 1);
         assert_ne!(pkg.weight, b.pkg.weight);
-        e.assert_unbound(&pkg, &b.proof, "weight byte");
+        assert!(matches!(
+            e.c.verify(&pkg, WEIGHT, &b.proof),
+            Err(VerifyError::Layout(LayoutError::PackageWeight))
+        ));
+        e.assert_unbound_at(&pkg, pkg.weight, &b.proof, "weight byte");
         let (r1, r2) = (layout.ct_range(1).unwrap(), layout.ct_range(2).unwrap());
         let pkg = e.reparse(b, |x| {
             let first = x[r1.clone()].to_vec();
@@ -498,8 +503,17 @@ mod ballot_proof {
     fn ac4_proof_for_another_weight() {
         let (e, b) = base();
         let max = e.f.policy.max_weight;
+        // A census weight other than the header's is refused before the proof is read.
         for w in [1, WEIGHT - 1, WEIGHT + 1, max] {
-            e.assert_unbound_at(&b.pkg, w, &b.proof, &format!("weight {w}"));
+            let res = e.check(&b.pkg, w, Some(&b.proof));
+            assert!(
+                matches!(&res, Err(ValidityError::Invalid(m)) if m.contains("header")),
+                "weight {w}: {res:?}"
+            );
+            assert!(matches!(
+                e.c.verify(&b.pkg, w, &b.proof),
+                Err(VerifyError::Layout(LayoutError::PackageWeight))
+            ));
         }
         for w in [0, max + 1, wardens_crypto::P + 1, u64::MAX] {
             let res = e.check(&b.pkg, w, Some(&b.proof));
