@@ -129,6 +129,8 @@ pub struct AppInner {
     pub transfers: Arc<tokio::sync::Semaphore>,
     /// Complaint proofs checked at once, hub-wide, off the election workers.
     pub complaint_checks: Arc<tokio::sync::Semaphore>,
+    /// Complaints being checked, so the same one is not checked twice at once.
+    pub complaints_in_flight: sessions::ComplaintsInFlight,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
     contexts: Mutex<HashMap<ElectionId, Arc<ElectionCtx>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -275,6 +277,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let app = AppState(Arc::new(AppInner {
         transfers,
         complaint_checks,
+        complaints_in_flight: Default::default(),
         config,
         registry,
         db,

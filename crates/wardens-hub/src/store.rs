@@ -622,6 +622,33 @@ fn ready_lists(
         .exists(params![eid.as_slice(), index, digest.as_slice(), pd])?)
 }
 
+/// The proof digest warden `index`'s stored Ready lists for `digest`, if any.
+pub fn ready_entry_proof(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    digest: &Digest,
+) -> Result<Option<Digest>, HubStoreError> {
+    let pd: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT proof_digest FROM ready_entries WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+        )?
+        .query_row(params![eid.as_slice(), index, digest.as_slice()], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    opt_d32(pd)
+}
+
+/// True once a Ready or complaint of warden `index` failed its check.
+pub fn is_banned(conn: &Connection, eid: &ElectionId, index: u8) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM warden_flags WHERE election_id = ?1 AND idx = ?2 AND banned = 1",
+        )?
+        .exists(params![eid.as_slice(), index])?)
+}
+
 /// The proof digest of the stored complaint of `(index, digest)`, if any.
 pub fn complaint_proof_digest(
     conn: &Connection,

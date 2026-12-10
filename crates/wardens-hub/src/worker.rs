@@ -1740,8 +1740,8 @@ impl Worker {
     }
 
     /// A complaint uploaded at any time from voting on, checked off the worker
-    /// (`sessions::check_complaint`): stored once, it rejects a held package for good and may
-    /// complete a stored Ready. One that failed its check refuses its warden from then on.
+    /// (`sessions::check_complaint`): stored, it rejects a held package for good and may
+    /// complete a stored Ready. One the verifier found invalid refuses its warden from then on.
     async fn on_complaint(
         &mut self,
         from: WardenId,
@@ -1762,30 +1762,35 @@ impl Worker {
             ));
         }
         let eid = self.eid;
+        // The complaint and its effects are one transaction: a crash in between would leave a
+        // stored complaint whose resend is answered without them.
         let r = self
             .app
             .db
             .write(move |c| {
-                if store::ready_flags(c, &eid, index)?.is_some_and(|(_, f)| f) {
+                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if store::ready_flags(&tx, &eid, index)?.is_some_and(|(_, f)| f) {
                     return Ok(Err(werr(ErrorCode::InvalidState, "Ready already frozen")));
                 }
                 // One complaint per rejected package; none for one that left quarantine.
-                let logged = store::package_by_digest(c, &eid, &digest)?.is_some();
-                if !logged && store::held_package(c, &eid, &digest)?.is_none() {
+                let logged = store::package_by_digest(&tx, &eid, &digest)?.is_some();
+                if !logged && store::held_package(&tx, &eid, &digest)?.is_none() {
                     return Ok(Err(werr(
                         ErrorCode::InvalidState,
                         "package is neither logged nor held: complaint no longer needed",
                     )));
                 }
-                let new = store::put_complaint(c, &eid, index, &digest, &proof)? == store::Put::New;
-                let rejected = store::reject_held(c, &eid, &digest, index)?;
+                let put = store::put_complaint(&tx, &eid, index, &digest, &proof)?;
+                let rejected = store::reject_held(&tx, &eid, &digest, index)?;
                 // A late proof of a re-admitted package clears that strike
                 // (SPEC.md "Admission-time complaints").
-                if new {
-                    store::reverse_strike(c, &eid, index, &digest)?;
+                if put == store::Put::New {
+                    store::reverse_strike(&tx, &eid, index, &digest)?;
                 }
-                let flags = store::warden_flags(c, &eid)?;
-                Ok(Ok((rejected, store::ready_flags(c, &eid, index)?, flags)))
+                let flags = store::warden_flags(&tx, &eid)?;
+                let ready = store::ready_flags(&tx, &eid, index)?;
+                tx.commit()?;
+                Ok(Ok((rejected, ready, flags)))
             })
             .await;
         match r {
