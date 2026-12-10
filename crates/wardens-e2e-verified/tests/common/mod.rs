@@ -203,6 +203,7 @@ impl Cluster {
         let listen = "127.0.0.1:0".parse().expect("listen address");
         let mut cfg = HubConfig::with_defaults(listen, work.join("hub"), registry);
         cfg.timeouts = setup.timeouts.unwrap_or_else(timeouts);
+        cfg.allow_any_organizer = true;
         cfg.validator = Some(validator.clone());
         cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
         cfg.alter_offered_ct = setup.alter_offered_ct;

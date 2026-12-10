@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 use wardens_protocol::ElectionId;
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::crypto::lattice::Matrix;
+use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
     self, ApiError, BUSY_RETRY_AFTER_SECS, BatchPackagesResponse, BatchResponse, CensusResponse,
@@ -155,8 +156,21 @@ async fn health() -> Response {
 
 // ---------------------------------------------------------------- POST
 
+/// Cheap refusals first (SPEC.md "Limits"): the organizer allowlist before the census is decoded
+/// or any signature checked, then the stored id and the committee's sessions before the matrix
+/// and the census root.
 async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: Body) -> ApiResult {
     let bytes = read_body(&headers, body).await?;
+    // The params lead the body; the census after them is not decoded yet.
+    let (params, _) = postcard::take_from_bytes::<ElectionParams>(&bytes)
+        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+    if !app.organizer_allowed(&params.organizer_pk) {
+        return Err(err(
+            ErrorCode::Unauthorized,
+            "this hub does not take elections from this organizer",
+        ));
+    }
+    drop(params);
     let req: CreateElection = decode_body(bytes).await?;
     req.params
         .validate(&app.registry.trusted, Some(now_secs()))
@@ -188,17 +202,7 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
             "verified election with nu < 3(theta - 1) + 1: theta - 1 silent wardens can stall the tally"
         );
     }
-    let (req, sig_ok) = blocking(move || {
-        let r = req.params.verify_create_sig(&req.organizer_sig);
-        (req, r)
-    })
-    .await?;
-    sig_ok.map_err(|e| err(ErrorCode::BadSignature, e.to_string()))?;
-    // Every package check and aggregate check of the election needs its matrix.
     let eid = req.params.election_id;
-    blocking(move || Matrix::for_election(&eid))
-        .await?
-        .map_err(|e| err(ErrorCode::InvalidParams, format!("lattice matrix: {e}")))?;
     if app
         .db
         .read(move |c| store::election_state(c, &eid))
@@ -207,15 +211,6 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
     {
         return Err(err(ErrorCode::ElectionExists, "election already exists"));
     }
-    // A CSP election has no census; a census election's must match its params, and no weight
-    // may be above what its ballot proofs can carry.
-    let max_weight = app.validator.max_weight(&req.params);
-    let (req, census_ok) = blocking(move || {
-        let r = req.params.check_creation_census(&req.census, max_weight);
-        (req, r)
-    })
-    .await?;
-    census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e.to_string()))?;
     if let Some(m) = req
         .params
         .committee
@@ -227,6 +222,25 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
             format!("committee member {} is not connected", wire::hex32(m)),
         ));
     }
+    let (req, sig_ok) = blocking(move || {
+        let r = req.params.verify_create_sig(&req.organizer_sig);
+        (req, r)
+    })
+    .await?;
+    sig_ok.map_err(|e| err(ErrorCode::BadSignature, e.to_string()))?;
+    // Every package check and aggregate check of the election needs its matrix.
+    blocking(move || Matrix::for_election(&eid))
+        .await?
+        .map_err(|e| err(ErrorCode::InvalidParams, format!("lattice matrix: {e}")))?;
+    // A CSP election has no census; a census election's must match its params, and no weight
+    // may be above what its ballot proofs can carry.
+    let max_weight = app.validator.max_weight(&req.params);
+    let (req, census_ok) = blocking(move || {
+        let r = req.params.check_creation_census(&req.census, max_weight);
+        (req, r)
+    })
+    .await?;
+    census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e.to_string()))?;
     if app.dead.is_dead() {
         return Err(unavailable());
     }
@@ -236,8 +250,12 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         organizer_sig,
     } = req;
     let (p, s, now) = (params.clone(), organizer_sig.clone(), now_ms());
+    let caps = store::LiveCaps {
+        per_organizer: app.config.max_live_elections_per_organizer,
+        total: app.config.max_live_elections,
+    };
     app.db
-        .write(move |c| store::insert_election(c, &p, &s, &census, now))
+        .write(move |c| store::insert_election(c, &p, &s, &census, now, caps))
         .await?;
     tracing::info!(election = %wire::hex32(&eid), nu = params.nu, "election created: KeyCeremony");
     spawn_worker(app.clone(), eid);

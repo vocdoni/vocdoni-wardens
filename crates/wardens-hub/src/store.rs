@@ -49,8 +49,12 @@ CREATE TABLE IF NOT EXISTS elections (
     close_sig          BLOB,
     -- Distinct voter ids in the log, kept by commit_batch: the voter cap's count (SPEC.md
     -- "Voter cap"). Committed ids never leave it.
-    voter_count        INTEGER NOT NULL DEFAULT 0 CHECK (voter_count >= 0)
+    voter_count        INTEGER NOT NULL DEFAULT 0 CHECK (voter_count >= 0),
+    -- params.organizer_pk: the live-election caps count per organizer.
+    organizer_pk       BLOB NOT NULL DEFAULT x''
 ) STRICT;
+CREATE INDEX IF NOT EXISTS elections_by_organizer ON elections(organizer_pk, state);
+CREATE INDEX IF NOT EXISTS elections_by_state ON elections(state);
 
 CREATE TABLE IF NOT EXISTS census (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
@@ -340,6 +344,9 @@ pub enum HubStoreError {
     /// over it.
     #[error("voter cap reached")]
     VoterCap(Digest),
+    /// A new election would exceed a live-election cap.
+    #[error("{0}")]
+    LiveCap(String),
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
@@ -1395,24 +1402,62 @@ pub fn sync_wardens(
     Ok(())
 }
 
-/// Stores a new election in `KeyCeremony` with its census, in one transaction.
-/// An existing `election_id` is [`HubStoreError::Exists`].
+/// The states of a live election, as stored.
+const LIVE_STATES: &str = "('key_ceremony', 'ready', 'closing', 'tallying')";
+
+/// Caps on non-terminal elections, checked when one is created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveCaps {
+    pub per_organizer: usize,
+    pub total: usize,
+}
+
+/// Stores a new election in `KeyCeremony` with its census, in one transaction that also counts
+/// the live elections against `caps` (`LiveCap`). An existing `election_id` is
+/// [`HubStoreError::Exists`].
 pub fn insert_election(
     conn: &mut Connection,
     params: &ElectionParams,
     organizer_sig: &[u8],
     census: &[CensusEntry],
     now: i64,
+    caps: LiveCaps,
 ) -> Result<(), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<usize, HubStoreError> {
+        let n: i64 = tx.query_row(sql, p, |r| r.get(0))?;
+        Ok(usize::try_from(n).unwrap_or(usize::MAX))
+    };
+    let mine = count(
+        &format!(
+            "SELECT COUNT(*) FROM elections WHERE organizer_pk = ?1 AND state IN {LIVE_STATES}"
+        ),
+        &[&params.organizer_pk],
+    )?;
+    if mine >= caps.per_organizer {
+        return Err(HubStoreError::LiveCap(format!(
+            "this organizer holds {mine} live elections, the most per organizer"
+        )));
+    }
+    let all = count(
+        &format!("SELECT COUNT(*) FROM elections WHERE state IN {LIVE_STATES}"),
+        &[],
+    )?;
+    if all >= caps.total {
+        return Err(HubStoreError::LiveCap(format!(
+            "the hub holds {all} live elections, its most"
+        )));
+    }
     let r = tx.execute(
-        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, organizer_pk)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             params.election_id.as_slice(),
             params.canonical(),
             organizer_sig,
             ElectionState::KeyCeremony.as_db_str(),
-            now
+            now,
+            params.organizer_pk
         ],
     );
     match r {
@@ -1516,9 +1561,9 @@ pub fn election_state(
 }
 
 pub fn non_terminal_elections(conn: &Connection) -> Result<Vec<ElectionId>, HubStoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT election_id FROM elections WHERE state IN ('key_ceremony', 'ready', 'closing', 'tallying')",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT election_id FROM elections WHERE state IN {LIVE_STATES}"
+    ))?;
     let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
     let mut out = Vec::new();
     for r in rows {

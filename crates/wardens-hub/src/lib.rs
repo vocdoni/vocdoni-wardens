@@ -131,6 +131,8 @@ pub struct AppInner {
     pub complaint_checks: Arc<tokio::sync::Semaphore>,
     /// Complaints being checked, so the same one is not checked twice at once.
     pub complaints_in_flight: sessions::ComplaintsInFlight,
+    /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
+    organizers: Option<std::collections::HashSet<Vec<u8>>>,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
     contexts: Mutex<HashMap<ElectionId, Arc<ElectionCtx>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -157,6 +159,13 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl AppState {
+    /// True if `organizer_pk` may create elections on this hub.
+    pub fn organizer_allowed(&self, organizer_pk: &[u8]) -> bool {
+        self.organizers
+            .as_ref()
+            .is_none_or(|keys| keys.contains(organizer_pk))
+    }
+
     /// The worker of a non-terminal election.
     pub fn worker(&self, eid: &ElectionId) -> Option<WorkerHandle> {
         locked(&self.workers).get(eid).cloned()
@@ -240,6 +249,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             wardens_protocol::wire::MAX_BATCH_PACKAGES
         )));
     }
+    let organizers = organizers(&config)?;
     std::fs::create_dir_all(&config.data_dir)?;
     let registry = Registry::new(&config.wardens)?;
     let dead = Dead::new();
@@ -278,6 +288,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         transfers,
         complaint_checks,
         complaints_in_flight: Default::default(),
+        organizers,
         config,
         registry,
         db,
@@ -322,6 +333,33 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         serve: Some(serve),
         scheduler: Some(scheduler),
     })
+}
+
+/// The organizer allowlist of `config` (SPEC.md "Limits"); `None` lets any key create.
+fn organizers(config: &HubConfig) -> Result<Option<std::collections::HashSet<Vec<u8>>>, HubError> {
+    match (&config.organizers, config.allow_any_organizer) {
+        (Some(_), true) => Err(HubError::Config(
+            "an organizer list and allow_any_organizer exclude each other".into(),
+        )),
+        (Some(path), false) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| HubError::Config(format!("organizer list {}: {e}", path.display())))?;
+            let keys = config::parse_organizer_list(&text)
+                .map_err(|e| HubError::Config(format!("organizer list {}: {e}", path.display())))?;
+            tracing::info!(organizers = keys.len(), "organizer allowlist loaded");
+            Ok(Some(keys.into_iter().collect()))
+        }
+        (None, true) => {
+            tracing::warn!(
+                "any organizer key may create elections (allow_any_organizer): development and tests only"
+            );
+            Ok(None)
+        }
+        (None, false) => {
+            tracing::warn!("no organizer list: this hub refuses every election creation");
+            Ok(Some(Default::default()))
+        }
+    }
 }
 
 pub struct HubHandle {

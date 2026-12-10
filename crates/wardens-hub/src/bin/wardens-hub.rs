@@ -23,6 +23,19 @@ struct Args {
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
     #[arg(long)]
     registry: PathBuf,
+    /// Organizer allowlist: one hex ML-DSA-65 public key per line, `#` comments. Without it
+    /// (and without --allow-any-organizer) the hub creates no election.
+    #[arg(long, conflicts_with = "allow_any_organizer")]
+    organizers: Option<PathBuf>,
+    /// Any organizer key may create elections. Development and tests only.
+    #[arg(long)]
+    allow_any_organizer: bool,
+    /// Live elections one organizer may hold (default 16).
+    #[arg(long)]
+    max_live_elections_per_organizer: Option<usize>,
+    /// Live elections on the hub (default 1000).
+    #[arg(long)]
+    max_live_elections: Option<usize>,
     /// Maximum envelopes per batch.
     #[arg(long)]
     max_batch: Option<u32>,
@@ -116,6 +129,14 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(n) = args.max_batch_waiters {
         cfg.max_batch_waiters = n;
+    }
+    cfg.organizers = args.organizers;
+    cfg.allow_any_organizer = args.allow_any_organizer;
+    if let Some(n) = args.max_live_elections_per_organizer {
+        cfg.max_live_elections_per_organizer = n;
+    }
+    if let Some(n) = args.max_live_elections {
+        cfg.max_live_elections = n;
     }
     let t = &mut cfg.timeouts;
     secs(args.ack_timeout_secs, &mut t.ack_timeout);

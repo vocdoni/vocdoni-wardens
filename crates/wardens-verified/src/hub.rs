@@ -32,6 +32,19 @@ pub struct HubArgs {
     /// Warden registry file: one `<slh_pk hex> <display name>` per line.
     #[arg(long)]
     pub registry: PathBuf,
+    /// Organizer allowlist: one hex ML-DSA-65 public key per line, `#` comments. Without it
+    /// (and without --allow-any-organizer) the hub creates no election.
+    #[arg(long, conflicts_with = "allow_any_organizer")]
+    pub organizers: Option<PathBuf>,
+    /// Any organizer key may create elections. Development and tests only.
+    #[arg(long)]
+    pub allow_any_organizer: bool,
+    /// Live elections one organizer may hold (default 16).
+    #[arg(long)]
+    pub max_live_elections_per_organizer: Option<usize>,
+    /// Live elections on the hub (default 1000).
+    #[arg(long)]
+    pub max_live_elections: Option<usize>,
     /// Directory of `<election id hex>.policy` files, rescanned periodically.
     #[arg(long)]
     pub policy_dir: PathBuf,
@@ -137,6 +150,14 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     }
     if let Some(n) = args.max_batch_waiters {
         cfg.max_batch_waiters = n;
+    }
+    cfg.organizers = args.organizers.clone();
+    cfg.allow_any_organizer = args.allow_any_organizer;
+    if let Some(n) = args.max_live_elections_per_organizer {
+        cfg.max_live_elections_per_organizer = n;
+    }
+    if let Some(n) = args.max_live_elections {
+        cfg.max_live_elections = n;
     }
     if let Some(n) = args.max_quarantine {
         cfg.max_quarantine = n;

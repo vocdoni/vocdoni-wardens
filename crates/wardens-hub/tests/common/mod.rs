@@ -111,6 +111,7 @@ pub fn hub_config(dir: &std::path::Path, n_wardens: usize) -> HubConfig {
         registered(n_wardens),
     );
     c.timeouts = fast_timeouts();
+    c.allow_any_organizer = true;
     c
 }
 

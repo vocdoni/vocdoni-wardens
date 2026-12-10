@@ -799,3 +799,55 @@ fn one_tally_message_per_warden_across_partials_and_abstains() {
         .collect();
     assert_eq!(r, vec![(0, 1), (1, 2)]);
 }
+
+#[test]
+fn live_election_caps_count_only_non_terminal_elections() {
+    use wardens_protocol::params::{ElectionParams, Eligibility, PARAMS_VERSION};
+    let dir = tmpdir("live-caps");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let params = |id: u8, organizer: u8| ElectionParams {
+        version: PARAMS_VERSION,
+        election_id: [id; 32],
+        organizer_nonce: [0; 32],
+        nu: 1,
+        theta: 1,
+        quorum_q: 1,
+        num_fields: 1,
+        max_value: 1,
+        start: 0,
+        end: 1,
+        flags: 0,
+        organizer_pk: vec![organizer; 8],
+        eligibility: Eligibility::Census {
+            root: [0; 32],
+            size: 0,
+        },
+        ballot_rules: [0; 32],
+        committee: vec![[1; 32]],
+    };
+    let caps = hub_store::LiveCaps {
+        per_organizer: 2,
+        total: 3,
+    };
+    let mut insert = |id: u8, organizer: u8| {
+        hub_store::insert_election(&mut conn, &params(id, organizer), b"sig", &[], 0, caps)
+    };
+    insert(1, 0xA).unwrap();
+    insert(2, 0xA).unwrap();
+    assert!(matches!(insert(3, 0xA), Err(HubStoreError::LiveCap(_))));
+    insert(3, 0xB).unwrap();
+    assert!(matches!(insert(4, 0xC), Err(HubStoreError::LiveCap(_))));
+    assert!(matches!(insert(1, 0xC), Err(HubStoreError::LiveCap(_))));
+    // A terminal election frees both its slots.
+    drop(insert);
+    conn.execute(
+        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
+        params![[1u8; 32].as_slice(), ElectionState::Finished.as_db_str()],
+    )
+    .unwrap();
+    hub_store::insert_election(&mut conn, &params(4, 0xA), b"sig", &[], 0, caps).unwrap();
+    assert!(matches!(
+        hub_store::insert_election(&mut conn, &params(4, 0xC), b"sig", &[], 0, caps),
+        Err(HubStoreError::LiveCap(_))
+    ));
+}

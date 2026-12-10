@@ -1079,3 +1079,102 @@ async fn an_election_the_validator_does_not_serve_is_not_created() {
     let (s, _) = c.http.get(&routes::election(&org.eid())).await;
     assert_eq!(s, 404, "nothing stored");
 }
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Only listed organizers create elections, and an unlisted one is refused before its census
+/// is decoded or its signature checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_listed_organizers_create_elections() {
+    let spec = ElectionSpec::new(3, 2, 2, 1, 3);
+    let (mut listed, mut other) = (Org::new(30, &spec), Org::new(31, &spec));
+    let file = tmpdir("api_organizer_list").join("organizers");
+    let list = format!(
+        "# allowed\n{}  # org 30\n",
+        hex(&listed.params.organizer_pk)
+    );
+    std::fs::write(&file, list).unwrap();
+    let c = Cluster::start("api_organizers", 3, |cfg| {
+        cfg.allow_any_organizer = false;
+        cfg.organizers = Some(file);
+    })
+    .await;
+    let unauthorized = (401, ErrorCode::Unauthorized);
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &other.create()).await;
+    assert_eq!((s, e.code), unauthorized);
+    let mut forged = other.create();
+    forged.organizer_sig[3] ^= 1;
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &forged).await;
+    assert_eq!((s, e.code), unauthorized, "before the signature check");
+    // Params followed by bytes that are no census: refused before they are decoded.
+    let mut raw = encode(&other.params).unwrap();
+    raw.extend_from_slice(&[0xFF; 64]);
+    let (s, b) = c.http.post(routes::ELECTIONS, raw).await;
+    assert_eq!((s, decode::<ApiError>(&b).unwrap().code), unauthorized);
+    // A listed organizer still gets every other check.
+    let mut forged = listed.create();
+    forged.organizer_sig[3] ^= 1;
+    let (_, e) = c.http.post_err(routes::ELECTIONS, &forged).await;
+    assert_eq!(e.code, ErrorCode::BadSignature);
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &listed.create()).await;
+    let (s, _) = c.http.get(&routes::election(&other.eid())).await;
+    assert_eq!(s, 404);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_an_organizer_list_no_election_is_created() {
+    let c = Cluster::start("api_no_organizers", 3, |cfg| {
+        cfg.allow_any_organizer = false
+    })
+    .await;
+    let mut org = Org::new(32, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &org.create()).await;
+    assert_eq!((s, e.code), (401, ErrorCode::Unauthorized));
+    c.kill().await;
+    // A list and allow_any_organizer together, or a list that does not parse, stop the start.
+    let dir = tmpdir("api_organizer_config");
+    let file = dir.join("organizers");
+    std::fs::write(&file, "not a key\n").unwrap();
+    for any in [true, false] {
+        let mut cfg = hub_config(&dir, 3);
+        cfg.allow_any_organizer = any;
+        cfg.organizers = Some(file.clone());
+        assert!(matches!(
+            wardens_hub::run(cfg).await,
+            Err(wardens_hub::HubError::Config(_))
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_elections_are_capped_per_organizer_and_per_hub() {
+    let c = Cluster::start("api_live_caps", 3, |cfg| {
+        cfg.max_live_elections_per_organizer = 1;
+        cfg.max_live_elections = 2;
+    })
+    .await;
+    let spec = ElectionSpec::new(3, 2, 2, 1, 3);
+    let mut a1 = Org::new(40, &spec);
+    // The same organizer key, another election.
+    let mut a2 = Org::new(40, &spec);
+    a2.params.organizer_nonce = [0xA2; 32];
+    a2.params.election_id = wardens_protocol::params::compute_election_id(
+        &a2.params.organizer_pk,
+        &a2.params.organizer_nonce,
+    );
+    let (mut b1, mut c1) = (Org::new(41, &spec), Org::new(42, &spec));
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &a1.create()).await;
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &a2.create()).await;
+    assert_eq!((s, e.code), (409, ErrorCode::InvalidState), "{}", e.detail);
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &b1.create()).await;
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &c1.create()).await;
+    assert_eq!((s, e.code), (409, ErrorCode::InvalidState), "{}", e.detail);
+    for eid in [a2.eid(), c1.eid()] {
+        let (s, _) = c.http.get(&routes::election(&eid)).await;
+        assert_eq!(s, 404);
+    }
+    c.kill().await;
+}
