@@ -17,6 +17,42 @@ pub const DEFAULT_BATCH_QUEUE_WAIT: Duration = Duration::from_secs(5);
 /// session holds at most a third.
 pub const DEFAULT_TRANSFER_BUDGET: usize = 3 * crate::sessions::MAX_WARDEN_TRANSFER;
 
+/// Default of [`HubConfig::max_live_elections_per_organizer`].
+pub const DEFAULT_MAX_LIVE_ELECTIONS_PER_ORGANIZER: usize = 16;
+
+/// Default of [`HubConfig::max_live_elections`].
+pub const DEFAULT_MAX_LIVE_ELECTIONS: usize = 1_000;
+
+/// Parses an organizer allowlist: one hex ML-DSA-65 public key per line; blank lines and
+/// anything after `#` are ignored. Every key must decode.
+pub fn parse_organizer_list(text: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |what: &str| format!("line {}: {what}", n + 1);
+        if line.len() != 2 * wardens_crypto::USER_PK_LEN {
+            return Err(bad("not an ML-DSA-65 public key in hex"));
+        }
+        let pk = (0..line.len())
+            .step_by(2)
+            .map(|i| {
+                line.get(i..i + 2)
+                    .and_then(|b| u8::from_str_radix(b, 16).ok())
+            })
+            .collect::<Option<Vec<u8>>>()
+            .ok_or_else(|| bad("not hex"))?;
+        wardens_crypto::UserPublicKey::from_bytes(&pk).map_err(|_| bad("not a public key"))?;
+        out.push(pk);
+    }
+    Ok(out)
+}
+
+/// Default of [`HubConfig::body_budget`]: four of the largest request bodies.
+pub const DEFAULT_BODY_BUDGET: usize = 4 * wardens_protocol::wire::MAX_BODY_BYTES;
+
 /// One registry entry: a warden identity key and a display name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredWarden {
@@ -113,6 +149,9 @@ pub struct HubConfig {
     /// (default 16). Each waiter holds its request body.
     pub max_batch_waiters: usize,
     pub timeouts: HubTimeouts,
+    /// Bytes of HTTP request bodies being read or admitted at once, hub-wide (default 256 MiB,
+    /// at least one 64 MiB body); a body that finds no room within `batch_queue_wait` is `Busy`.
+    pub body_budget: usize,
     /// Bytes all sessions together may hold in open chunked transfers (default about 186 MiB);
     /// one session holds at most a third, and a transfer that does not fit is answered `Busy`.
     pub transfer_budget: usize,
@@ -132,6 +171,16 @@ pub struct HubConfig {
     /// Verified elections: packages of one voter rejected by valid complaints (default 3)
     /// beyond which its packages are refused (`TooManyRejected`).
     pub max_rejected_per_voter: u32,
+    /// The organizer allowlist file ([`parse_organizer_list`]): only these keys create
+    /// elections. Without it every creation is refused, unless `allow_any_organizer`.
+    pub organizers: Option<PathBuf>,
+    /// Any organizer key may create elections: development and tests only (logged at start).
+    /// Excludes `organizers`.
+    pub allow_any_organizer: bool,
+    /// Non-terminal elections one organizer key may hold (default 16).
+    pub max_live_elections_per_organizer: usize,
+    /// Non-terminal elections on the hub (default 1,000).
+    pub max_live_elections: usize,
     /// Ballot validator; `None` is `NoProofValidator`, and verified elections are then refused.
     pub validator: Option<Arc<dyn BallotValidator>>,
     /// Checks the complaint proofs of every Ready of a verified election; without one, verified
@@ -173,12 +222,20 @@ impl fmt::Debug for HubConfig {
             .field("batch_queue_wait", &self.batch_queue_wait)
             .field("max_batch_waiters", &self.max_batch_waiters)
             .field("timeouts", &self.timeouts)
+            .field("body_budget", &self.body_budget)
             .field("transfer_budget", &self.transfer_budget)
             .field("max_quarantine", &self.max_quarantine)
             .field("max_held_per_warden", &self.max_held_per_warden)
             .field("max_unproven_nacks", &self.max_unproven_nacks)
             .field("silent_batches", &self.silent_batches)
             .field("max_rejected_per_voter", &self.max_rejected_per_voter)
+            .field("organizers", &self.organizers)
+            .field("allow_any_organizer", &self.allow_any_organizer)
+            .field(
+                "max_live_elections_per_organizer",
+                &self.max_live_elections_per_organizer,
+            )
+            .field("max_live_elections", &self.max_live_elections)
             .field("validator", &self.validator.as_ref().map(|_| "<validator>"))
             .field(
                 "complaint_verifier",
@@ -213,12 +270,17 @@ impl HubConfig {
             batch_queue_wait: DEFAULT_BATCH_QUEUE_WAIT,
             max_batch_waiters: DEFAULT_MAX_QUEUED_BATCHES,
             timeouts: HubTimeouts::default(),
+            body_budget: DEFAULT_BODY_BUDGET,
             transfer_budget: DEFAULT_TRANSFER_BUDGET,
             max_quarantine: 10_000,
             max_held_per_warden: 1_000,
             max_unproven_nacks: 8,
             silent_batches: 3,
             max_rejected_per_voter: 3,
+            organizers: None,
+            allow_any_organizer: false,
+            max_live_elections_per_organizer: DEFAULT_MAX_LIVE_ELECTIONS_PER_ORGANIZER,
+            max_live_elections: DEFAULT_MAX_LIVE_ELECTIONS,
             validator: None,
             complaint_verifier: None,
             #[cfg(feature = "test-hooks")]
@@ -260,5 +322,35 @@ mod tests {
         assert_eq!(c.max_batch_waiters, 16);
         assert_eq!(c.batch_queue_wait, Duration::from_secs(5));
         assert_eq!(c.timeouts, t);
+        assert_eq!(
+            (c.organizers.as_ref(), c.allow_any_organizer),
+            (None, false)
+        );
+        assert_eq!(
+            (c.max_live_elections_per_organizer, c.max_live_elections),
+            (16, 1_000)
+        );
+    }
+
+    #[test]
+    fn organizer_lists_take_hex_keys_and_comments_only() {
+        let mut rng = wardens_crypto::os_rng();
+        let mut pk = || {
+            wardens_crypto::UserSigningKey::generate(&mut rng)
+                .public_key()
+                .as_bytes()
+                .to_vec()
+        };
+        let (a, b) = (pk(), pk());
+        let hex = |k: &[u8]| k.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let text = format!("# organizers\n\n{}\n  {}  # second\n", hex(&a), hex(&b));
+        assert_eq!(parse_organizer_list(&text).unwrap(), vec![a.clone(), b]);
+        assert!(parse_organizer_list("# none\n").unwrap().is_empty());
+        let short = hex(&a[1..]);
+        assert!(parse_organizer_list(&short).unwrap_err().contains("line 1"));
+        let mut not_hex = hex(&a);
+        not_hex.replace_range(0..2, "zz");
+        let e = parse_organizer_list(&format!("\n{not_hex}")).unwrap_err();
+        assert!(e.contains("line 2") && e.contains("hex"), "{e}");
     }
 }

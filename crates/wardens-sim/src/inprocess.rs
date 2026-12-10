@@ -68,6 +68,8 @@ pub async fn start(work: &Path, opts: &ClusterOpts) -> Result<Cluster> {
     let listen = "127.0.0.1:0".parse().context("listen address")?;
     let mut hub_cfg = HubConfig::with_defaults(listen, hub_dir.clone(), registry);
     hub_cfg.max_batch = hub_cfg.max_batch.max(opts.batch);
+    // The simulator's organizers are throwaway keys.
+    hub_cfg.allow_any_organizer = true;
     hub_cfg.timeouts.ack_timeout = Duration::from_secs(opts.ack_timeout_secs);
     hub_cfg.timeouts.partial_grace = Duration::from_secs(opts.partial_grace_secs);
     let hub = wardens_hub::run(hub_cfg).await.context("starting hub")?;

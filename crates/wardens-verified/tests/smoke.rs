@@ -279,6 +279,7 @@ async fn binaries_run_a_verified_election() {
         "2",
         "--reconnect-grace-secs",
         "2",
+        "--allow-any-organizer",
     ])
     .expect("hub args");
     let hub = wardens_verified::hub::start(&args).await.expect("hub");
@@ -435,6 +436,7 @@ async fn verified_wardens_refuse_to_key_what_they_do_not_serve() {
     cfg.validator = Some(Arc::new(NoProofValidator));
     cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
     cfg.timeouts.ceremony_timeout = Duration::from_secs(3);
+    cfg.allow_any_organizer = true;
     let hub = wardens_hub::run(cfg).await.expect("hub");
     let url = format!("http://{}", hub.addr);
     let wardens = start_wardens(&work, &url, &trusted_file).await;

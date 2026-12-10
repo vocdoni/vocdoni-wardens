@@ -14,7 +14,7 @@ use wardens_protocol::complaint::{ComplaintClaim, ComplaintError, ComplaintVerif
 use wardens_protocol::package::Package;
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::{ElectionState, FailReason};
-use wardens_protocol::tally::Consistency;
+use wardens_protocol::tally::{Consistency, ExclusionSet};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchResponse, CloseResponse, CreateElectionResponse,
@@ -1031,5 +1031,82 @@ async fn end_time_during_in_flight_batch_closes_after_commit() {
         (m.manifest.batch_count, m.manifest.manifest_head),
         (1, r.log_head)
     );
+    c.kill().await;
+}
+
+/// One warden, one tally message (SPEC.md "One election, step by step"): warden 1 publishes
+/// alone so the election stays `Tallying`; returns the frozen set.
+async fn lone_tally(name: &str, seed: u64, first: Tally) -> (Cluster, Org, ExclusionSet) {
+    let c = Cluster::start(name, 3, |cfg| {
+        cfg.timeouts.report_timeout = Duration::from_secs(1);
+        cfg.timeouts.tally_deadline = Duration::from_secs(30);
+    })
+    .await;
+    let mut org = Org::new(seed, &ElectionSpec::new(3, 2, 2, 1, 2));
+    let vks = c.ready(&mut org).await;
+    let batch = batch_of(org.eid(), vec![org.ballot(&vks, 0, &[1])]);
+    let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
+    c.wardens[0].set_behavior(|b| b.tally = first);
+    c.wardens[1].set_behavior(|b| b.tally = Tally::Silent);
+    c.wardens[2].set_behavior(|b| b.tally = Tally::Silent);
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    let partial = usize::from(first == Tally::Partial);
+    wait_tally_inputs(&c, &org, partial, 1 - partial).await;
+    let ex: ExclusionsResponse = c.http.get_ok(&routes::exclusions(&org.eid())).await;
+    (c, org, ex.set.unwrap())
+}
+
+fn is_conflict(r: Option<HubToWarden>) -> bool {
+    matches!(
+        r,
+        Some(HubToWarden::Error {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abstain_after_the_partial_of_the_same_warden_is_refused() {
+    let (c, org, set) = lone_tally("partial_then_abstain", 181, Tally::Partial).await;
+    let abstain = c.wardens[0].tally_msg(&set, Tally::Abstain).unwrap();
+    assert!(is_conflict(c.wardens[0].send_initiated(abstain).await));
+    let r = result(&c, &org).await;
+    assert_eq!(r.partials.len(), 1);
+    assert!(r.abstains.is_empty(), "{:?}", r.abstains);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partial_after_the_abstain_of_the_same_warden_is_refused() {
+    let (c, org, set) = lone_tally("abstain_then_partial", 182, Tally::Abstain).await;
+    let partial = c.wardens[0].tally_msg(&set, Tally::Partial).unwrap();
+    assert!(is_conflict(c.wardens[0].send_initiated(partial).await));
+    let r = result(&c, &org).await;
+    assert!(r.partials.is_empty(), "{:?}", r.partials);
+    assert_eq!(r.abstains.len(), 1);
+    c.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_different_partial_is_a_conflict_and_a_resend_is_ok() {
+    let (c, org, set) = lone_tally("second_partial", 183, Tally::Partial).await;
+    let stored = result(&c, &org).await.partials.remove(0);
+    let again = WardenToHub::PartialResult(stored.clone());
+    assert_eq!(
+        c.wardens[0].send_initiated(again).await,
+        Some(HubToWarden::Ok)
+    );
+    let Some(WardenToHub::PartialResult(other)) = c.wardens[0].tally_msg(&set, Tally::Partial)
+    else {
+        panic!("no partial")
+    };
+    assert_ne!(other, stored, "a fresh signature");
+    let other = WardenToHub::PartialResult(other);
+    assert!(is_conflict(c.wardens[0].send_initiated(other).await));
+    assert_eq!(result(&c, &org).await.partials, vec![stored]);
     c.kill().await;
 }

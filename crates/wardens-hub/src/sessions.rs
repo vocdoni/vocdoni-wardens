@@ -88,6 +88,14 @@ impl EncodedPush {
     }
 }
 
+impl std::fmt::Debug for EncodedPush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedPush")
+            .field("bytes", &self.msg.len())
+            .finish()
+    }
+}
+
 /// One queued push; the session writes `varint(id) || msg`, or its chunks.
 struct Outbound {
     id: u64,
@@ -686,9 +694,50 @@ fn hub_err(code: ErrorCode, detail: impl Into<String>) -> HubToWarden {
     }
 }
 
+/// Complaints being checked, by `(election, index, package)`: one check of each at a time.
+#[derive(Default)]
+pub struct ComplaintsInFlight(Mutex<std::collections::HashSet<(ElectionId, u8, Digest)>>);
+
+/// A claimed [`ComplaintsInFlight`] key, released on drop.
+struct InFlightComplaint<'a> {
+    set: &'a ComplaintsInFlight,
+    key: (ElectionId, u8, Digest),
+}
+
+impl ComplaintsInFlight {
+    fn claim(&self, key: (ElectionId, u8, Digest)) -> Option<InFlightComplaint<'_>> {
+        let new = self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(key);
+        // Built only when claimed: a dropped guard releases its key.
+        new.then(|| InFlightComplaint { set: self, key })
+    }
+}
+
+impl Drop for InFlightComplaint<'_> {
+    fn drop(&mut self) {
+        let mut set = self.set.0.lock().unwrap_or_else(|p| p.into_inner());
+        set.remove(&self.key);
+    }
+}
+
+/// What the store says of an uploaded complaint before it is checked.
+enum Loaded {
+    /// This warden's complaints are refused (an earlier one failed its check).
+    Banned,
+    /// Nothing to check: this proof is stored, or the stored one stays (signed by the warden's
+    /// Ready, or the Ready is frozen).
+    Settled,
+    /// Check it against the package: the warden's key, the package bytes.
+    Check(Vec<u8>, Vec<u8>),
+    NoKey,
+    /// The package left quarantine without being logged.
+    Gone,
+    Unknown,
+}
+
 /// An uploaded complaint, checked off the election worker on the hub-wide pool, then handed to
-/// the worker, which stores it (rejecting a held package) or refuses the warden. A complaint
-/// already stored is answered at once, without a check.
+/// the worker, which stores it (rejecting a held package) or refuses the warden. Every cheap
+/// refusal comes before a check permit; only a proof the verifier finds invalid refuses its
+/// warden, never a failure of the hub's own (SPEC.md "Admission-time complaints").
 async fn check_complaint(
     app: AppState,
     from: WardenId,
@@ -697,7 +746,7 @@ async fn check_complaint(
     digest: wardens_protocol::Digest,
     proof: Vec<u8>,
 ) -> HubToWarden {
-    use wardens_protocol::complaint::{ReadyEntry, check_entry, complaint_digest};
+    use wardens_protocol::complaint::{ComplaintError, complaint_digest, verify_complaint};
     use wardens_protocol::crypto::lattice::Matrix;
     use wardens_protocol::package::parse_package;
     let Some(handle) = app.worker(&eid) else {
@@ -720,72 +769,92 @@ async fn check_complaint(
     if app.config.complaint_verifier.is_none() {
         return hub_err(ErrorCode::Unavailable, "this hub has no complaint verifier");
     }
-    let loaded = app
+    let Some(_claim) = app.complaints_in_flight.claim((eid, index, digest)) else {
+        return hub_err(ErrorCode::Busy, "this complaint is being checked");
+    };
+    let (proof, loaded) = match app
         .db
-        .read(move |c| {
-            if crate::store::has_complaint(c, &eid, index, &digest)? {
-                return Ok(None);
-            }
-            let ek = crate::store::keys(c, &eid)?
-                .into_iter()
-                .find(|k| k.index == index)
-                .map(|k| k.ek);
-            let bytes = match crate::store::package_by_digest(c, &eid, &digest)? {
-                Some(b) => Some(b),
-                None => crate::store::held_package(c, &eid, &digest)?,
-            };
-            let gone = bytes.is_none() && crate::store::in_quarantine(c, &eid, &digest)?;
-            Ok(Some((ek, bytes, gone)))
+        .query(move |c| {
+            let loaded = (|| -> Result<Loaded, crate::store::HubStoreError> {
+                if crate::store::is_banned(c, &eid, index)? {
+                    return Ok(Loaded::Banned);
+                }
+                if let Some(stored) = crate::store::complaint_proof_digest(c, &eid, index, &digest)?
+                {
+                    let signed = crate::store::ready_entry_proof(c, &eid, index, &digest)?;
+                    let frozen = crate::store::ready_flags(c, &eid, index)?.is_some_and(|f| f.1);
+                    if stored == complaint_digest(&proof) || signed == Some(stored) || frozen {
+                        return Ok(Loaded::Settled);
+                    }
+                }
+                let ek = crate::store::keys(c, &eid)?
+                    .into_iter()
+                    .find(|k| k.index == index)
+                    .map(|k| k.ek);
+                let bytes = match crate::store::package_by_digest(c, &eid, &digest)? {
+                    Some(b) => Some(b),
+                    None => crate::store::held_package(c, &eid, &digest)?,
+                };
+                Ok(match (ek, bytes) {
+                    (None, _) => Loaded::NoKey,
+                    (Some(ek), Some(bytes)) => Loaded::Check(ek, bytes),
+                    (_, None) if crate::store::in_quarantine(c, &eid, &digest)? => Loaded::Gone,
+                    (_, None) => Loaded::Unknown,
+                })
+            })();
+            Ok((proof, loaded))
         })
-        .await;
+        .await
+    {
+        Ok((proof, Ok(l))) => (proof, l),
+        Ok((_, Err(e))) => return hub_err(ErrorCode::Internal, e.to_string()),
+        Err(e) => return hub_err(ErrorCode::Internal, e.to_string()),
+    };
     let (ek, bytes) = match loaded {
-        Ok(None) => return HubToWarden::Ok,
-        Ok(Some((Some(ek), Some(bytes), _))) => (ek, bytes),
-        Ok(Some((None, _, _))) => {
-            return hub_err(ErrorCode::Internal, "no key stored for this index");
+        Loaded::Banned => {
+            return hub_err(
+                ErrorCode::BadRequest,
+                "an earlier Ready or complaint of this warden failed its check",
+            );
         }
+        Loaded::Settled => return HubToWarden::Ok,
+        Loaded::Check(ek, bytes) => (ek, bytes),
+        Loaded::NoKey => return hub_err(ErrorCode::Internal, "no key stored for this index"),
         // Rejected or superseded: the warden drops it. Unknown: it may still be held soon.
-        Ok(Some((_, None, true))) => {
+        Loaded::Gone => {
             return hub_err(
                 ErrorCode::InvalidState,
                 "package left quarantine: complaint no longer needed",
             );
         }
-        Ok(Some((_, None, false))) => return hub_err(ErrorCode::NotFound, "unknown package"),
-        Err(e) => return hub_err(ErrorCode::Internal, e.to_string()),
+        Loaded::Unknown => return hub_err(ErrorCode::NotFound, "unknown package"),
     };
     let Ok(permit) = app.complaint_checks.clone().acquire_owned().await else {
         return hub_err(ErrorCode::Unavailable, "hub is stopping");
     };
     let verifier = app.config.complaint_verifier.clone();
     let p2 = proof.clone();
-    let checked = tokio::task::spawn_blocking(move || {
-        // Expanded at election creation already: a failure here is the hub's, not the warden's.
-        let matrix = Matrix::for_election(&params.election_id).ok()?;
-        let pkg = parse_package(&params, &bytes).map_err(|e| e.to_string());
-        let entry = ReadyEntry {
-            digest,
-            proof_digest: complaint_digest(&p2),
-        };
-        Some(pkg.and_then(|pkg| {
-            check_entry(
-                &params,
-                &matrix,
-                index,
-                &entry,
-                &ek,
-                &pkg,
-                &p2,
-                verifier.as_deref(),
-            )
-            .map_err(|e| e.to_string())
-        }))
+    // `Err(None)`: the hub could not check (its matrix, its stored package, the verifier's own
+    // failure); `Err(Some(why))`: the proof is invalid.
+    let checked = tokio::task::spawn_blocking(move || -> Result<(), Option<String>> {
+        let matrix = Matrix::for_election(&params.election_id).map_err(|_| None)?;
+        let pkg = parse_package(&params, &bytes).map_err(|_| None)?;
+        match verify_complaint(verifier.as_deref(), &params, &matrix, index, &ek, &pkg, &p2) {
+            Ok(()) => Ok(()),
+            Err(ComplaintError::Internal(_) | ComplaintError::NoVerifier) => Err(None),
+            Err(e) => Err(Some(e.to_string())),
+        }
     })
     .await;
     drop(permit);
-    // A failed check task (a panicking verifier) refuses nobody.
-    let Ok(Some(valid)) = checked else {
-        return hub_err(ErrorCode::Internal, "complaint check failed");
+    let valid = match checked {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(Some(why))) => Err(why),
+        // A failed check task (a panicking verifier) or a hub-side failure refuses nobody.
+        Ok(Err(None)) | Err(_) => {
+            tracing::error!(election = %hex32(&eid), index, "complaint could not be checked");
+            return hub_err(ErrorCode::Internal, "complaint check failed");
+        }
     };
     let (tx, rx) = oneshot::channel();
     match handle.cmds.try_send(ElectionCmd::Complaint {
@@ -810,7 +879,7 @@ async fn terminal_or_missing(app: &AppState, eid: &ElectionId) -> HubToWarden {
     let eid = *eid;
     match app
         .db
-        .read(move |c| crate::store::election_state(c, &eid))
+        .query(move |c| crate::store::election_state(c, &eid))
         .await
     {
         Ok(Some(state)) => HubToWarden::Error {

@@ -9,8 +9,10 @@ use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::AdmissionError;
 use wardens_protocol::{Digest, VoterId};
 
-/// Upper bound on admission worker threads, and the smallest envelope count worth a thread.
-const MAX_ADMIT_THREADS: usize = 8;
+/// Upper bound on one batch's admission threads: the ballot-proof check's ceiling
+/// (`MAX_PROOF_THREADS`), so both follow the machine up to the same cap.
+const MAX_ADMIT_THREADS: usize = wardens_protocol::validator::MAX_PROOF_THREADS;
+/// The smallest envelope count worth a thread.
 const MIN_CHUNK: usize = 8;
 
 /// An admitted batch, in submission order. Each envelope keeps its voter key and signature,
@@ -159,48 +161,44 @@ impl Drop for ThreadLease<'_> {
     }
 }
 
-/// `check_one` for every envelope, in input order. The caller's thread checks the first chunk;
-/// the others go to scoped threads leased from [`EXTRA_THREADS`], and a chunk whose thread cannot
-/// be spawned is checked on the caller's thread.
+/// `check_one` for every envelope, in input order. The caller's thread and scoped threads leased
+/// from [`EXTRA_THREADS`] take envelopes from one shared counter, so a run of cheap refusals
+/// leaves no thread idle; a thread that cannot be spawned leaves its share to the others.
 fn check_all(
     params: &ElectionParams,
     census: Option<&Census>,
     validator: &dyn BallotValidator,
     envelopes: &[BallotEnvelope],
 ) -> Vec<Checked> {
-    let check = |part: &[BallotEnvelope]| -> Vec<Checked> {
-        part.iter()
-            .map(|e| check_one(params, census, validator, e))
-            .collect()
-    };
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = cores
         .min(MAX_ADMIT_THREADS)
         .min(envelopes.len().div_ceil(MIN_CHUNK))
         .max(1);
     let lease = ThreadLease::take(&EXTRA_THREADS, cores, threads - 1);
-    if lease.n == 0 {
-        return check(envelopes);
-    }
-    let mut chunks = envelopes.chunks(envelopes.len().div_ceil(lease.n + 1));
-    let own = chunks.next().unwrap_or_default();
-    std::thread::scope(|s| {
-        let spawned: Vec<_> = chunks
-            .map(|part| {
-                std::thread::Builder::new()
-                    .spawn_scoped(s, move || check(part))
-                    .map_err(|_| part)
-            })
-            .collect();
-        let mut out = check(own);
-        for h in spawned {
-            match h {
-                Ok(h) => out.extend(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))),
-                Err(part) => out.extend(check(part)),
-            }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(e) = envelopes.get(i) else {
+                return done;
+            };
+            done.push((i, check_one(params, census, validator, e)));
         }
-        out
-    })
+    };
+    let mut all = std::thread::scope(|s| {
+        let spawned: Vec<_> = (0..lease.n)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(s, work).ok())
+            .collect();
+        let mut all = work();
+        for h in spawned {
+            all.extend(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+        }
+        all
+    });
+    all.sort_unstable_by_key(|(i, _)| *i);
+    all.into_iter().map(|(_, c)| c).collect()
 }
 
 fn check_one(
@@ -216,6 +214,48 @@ fn check_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_envelope_is_checked_once_in_order() {
+        use wardens_protocol::params::{Eligibility, PARAMS_VERSION};
+        use wardens_protocol::validator::NoProofValidator;
+        let params = ElectionParams {
+            version: PARAMS_VERSION,
+            election_id: [1; 32],
+            organizer_nonce: [0; 32],
+            nu: 1,
+            theta: 1,
+            quorum_q: 1,
+            num_fields: 1,
+            max_value: 1,
+            start: 0,
+            end: 1,
+            flags: 0,
+            organizer_pk: vec![],
+            eligibility: Eligibility::Census {
+                root: [0; 32],
+                size: 0,
+            },
+            ballot_rules: [0; 32],
+            committee: vec![[1; 32]],
+        };
+        // Malformed envelopes of different versions: the error says which position it was.
+        let envs: Vec<BallotEnvelope> = (0..200u8)
+            .map(|v| BallotEnvelope {
+                version: v,
+                package: vec![v],
+                voter_pk: vec![],
+                voter_sig: vec![],
+                validity_proof: None,
+                csp_sig: None,
+            })
+            .collect();
+        let one: Vec<_> = envs
+            .iter()
+            .map(|e| check_one(&params, None, &NoProofValidator, e))
+            .collect();
+        assert_eq!(check_all(&params, None, &NoProofValidator, &envs), one);
+    }
 
     #[test]
     fn thread_leases_share_one_capped_budget() {

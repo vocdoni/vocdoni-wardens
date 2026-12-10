@@ -222,6 +222,7 @@ impl Cluster {
             registry,
         );
         hub_config.timeouts = cfg.hub;
+        hub_config.allow_any_organizer = true;
         hub_config.max_batch = cfg.max_batch;
         hub_config.max_queued_batches = cfg.max_queued_batches;
         hub_config.hooks = cfg.hub_hooks.clone();

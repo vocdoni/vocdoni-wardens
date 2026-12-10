@@ -6,7 +6,7 @@ use rusqlite::params;
 use wardens_hub::admission::AdmittedBatch;
 use wardens_hub::custody::InFlight;
 use wardens_hub::store as hub_store;
-use wardens_hub::store::HubStoreError;
+use wardens_hub::store::{HubStoreError, Put};
 use wardens_protocol::batch::CustodyCertificate;
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::state::ElectionState;
@@ -159,6 +159,7 @@ fn inflight(
         readmission: false,
         parked: Default::default(),
         deadline: tokio::time::Instant::now(),
+        offer: None,
     }
 }
 
@@ -335,7 +336,8 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
     assert_eq!(refusals(&conn, &[[20; 32], [22; 32]], 3), vec![]);
     assert_eq!(refusals(&conn, &[[22; 32], [22; 32]], 3), vec![]);
     assert_eq!(refusals(&conn, &[[22; 32], [23; 32]], 3), over);
-    // The commit itself refuses a batch over the cap and inserts nothing.
+    // The commit itself refuses a batch over the cap, naming the first voter over it, and
+    // inserts nothing.
     let b1 = inflight(
         1,
         [50; 32],
@@ -346,7 +348,7 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
     );
     assert!(matches!(
         hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 3),
-        Err(HubStoreError::InvalidState(ElectionState::Ready))
+        Err(HubStoreError::VoterCap(d)) if d == [13; 32]
     ));
     assert_eq!(
         hub_store::log_len_and_head(&conn, &eid).unwrap(),
@@ -409,11 +411,11 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 }
 
 #[test]
-fn schema_8_to_10_are_refused() {
+fn schema_8_to_11_are_refused() {
     // Versions of earlier hub schemas: none opens, and the file is left as it was.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 11);
-    let dir = tmpdir("schema_8_to_10");
-    for v in [8i64, 9, 10] {
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 12);
+    let dir = tmpdir("schema_8_to_11");
+    for v in [8i64, 9, 10, 11] {
         let p = dir.join(format!("v{v}.db"));
         drop(hub_store::open(&p).unwrap());
         rusqlite::Connection::open(&p)
@@ -500,7 +502,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     // Kept with its key and signature, so the wardens can check it again at re-admission.
     assert_eq!(loaded[0].envelope, env(2, 1));
     // A complaint rejects a held package for good.
-    hub_store::insert_complaint(&conn, &eid, 2, &[4; 32], b"c").unwrap();
+    hub_store::put_complaint(&conn, &eid, 2, &[4; 32], b"c").unwrap();
     assert!(hub_store::reject_held(&conn, &eid, &[4; 32], 2).unwrap());
     assert_eq!(
         hub_store::package_status(&conn, &eid, &[4; 32]).unwrap(),
@@ -538,8 +540,16 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
     assert_eq!(flags.get(&2), None);
     // Warden 3's proof of package 2 comes late: that strike is reversed; a complaint of a
     // warden that did not NACK it reverses nothing.
-    assert!(hub_store::insert_complaint(&conn, &eid, 3, &[2; 32], b"late").unwrap());
-    assert!(!hub_store::insert_complaint(&conn, &eid, 3, &[2; 32], b"again").unwrap());
+    assert_eq!(
+        hub_store::put_complaint(&conn, &eid, 3, &[2; 32], b"late").unwrap(),
+        Put::New
+    );
+    // Another valid proof replaces it (no Ready signed the first), but is not new: the strike
+    // is reversed once.
+    assert_eq!(
+        hub_store::put_complaint(&conn, &eid, 3, &[2; 32], b"again").unwrap(),
+        Put::Replaced
+    );
     assert!(hub_store::reverse_strike(&conn, &eid, 3, &[2; 32]).unwrap());
     assert!(!hub_store::reverse_strike(&conn, &eid, 2, &[2; 32]).unwrap());
     assert_eq!(
@@ -640,52 +650,306 @@ fn readys_complete_with_their_complaints_and_freeze_to_their_union() {
         sig: vec![],
     };
     let proof = |d: u8, index: u8| vec![d, index];
+    let put = |conn: &rusqlite::Connection, index: u8, d: u8, proof: &[u8]| {
+        hub_store::put_complaint(conn, &eid, index, &[d; 32], proof).unwrap()
+    };
+    let complete = |conn: &rusqlite::Connection, index: u8| {
+        hub_store::ready_flags(conn, &eid, index)
+            .unwrap()
+            .unwrap()
+            .0
+    };
     // A complaint may come before its Ready; the Ready completes with the last one.
-    hub_store::insert_complaint(&conn, &eid, 1, &[5; 32], &proof(5, 1)).unwrap();
-    let (_, complete) = hub_store::insert_ready(&mut conn, &ready(1, &[5, 6]), 2).unwrap();
-    assert!(!complete);
+    assert_eq!(put(&conn, 1, 5, &proof(5, 1)), Put::New);
+    let (_, done) = hub_store::insert_ready(&mut conn, &ready(1, &[5, 6]), 2).unwrap();
+    assert!(!done);
     let first = hub_store::stored_ready(&conn, &eid, 1).unwrap().unwrap().0;
     assert_eq!(
-        hub_store::missing_complaints(&conn, &eid, &first).unwrap(),
+        hub_store::missing_complaints(&conn, &eid, 1).unwrap(),
         vec![[6; 32]]
     );
-    // A proof other than the signed one does not complete it.
-    hub_store::insert_complaint(&conn, &eid, 1, &[6; 32], b"other").unwrap();
+    // A proof other than the signed one does not complete it, nor does the same one again.
+    assert_eq!(put(&conn, 1, 6, b"other"), Put::New);
+    assert_eq!(put(&conn, 1, 5, &proof(5, 1)), Put::Kept);
+    assert!(!complete(&conn, 1));
+    // The signed proof replaces the other one (no Ready signed that) and completes it; a later
+    // other proof does not replace the signed one.
+    assert_eq!(put(&conn, 1, 6, &proof(6, 1)), Put::Replaced);
+    assert!(complete(&conn, 1));
+    assert_eq!(put(&conn, 1, 6, b"later"), Put::Kept);
+    assert_eq!(
+        hub_store::complaint(&conn, &eid, 1, &[6; 32]).unwrap(),
+        Some(proof(6, 1))
+    );
     assert!(
-        !hub_store::complete_if_ready(&conn, &eid, 1)
+        hub_store::missing_complaints(&conn, &eid, 1)
             .unwrap()
-            .unwrap()
-            .1
+            .is_empty()
     );
     // The first Ready per warden is kept.
     let (kept, _) = hub_store::insert_ready(&mut conn, &ready(1, &[7]), 3).unwrap();
     assert_eq!(kept, first);
-    let (_, complete) = hub_store::insert_ready(&mut conn, &ready(2, &[]), 4).unwrap();
-    assert!(complete);
+    let (_, done) = hub_store::insert_ready(&mut conn, &ready(2, &[]), 4).unwrap();
+    assert!(done);
     for d in [6, 8] {
-        hub_store::insert_complaint(&conn, &eid, 3, &[d; 32], &proof(d, 3)).unwrap();
+        put(&conn, 3, d, &proof(d, 3));
     }
-    let (_, complete) = hub_store::insert_ready(&mut conn, &ready(3, &[6, 8]), 5).unwrap();
-    assert!(complete);
-    assert_eq!(hub_store::complete_readys(&conn, &eid).unwrap(), vec![2, 3]);
+    let (_, done) = hub_store::insert_ready(&mut conn, &ready(3, &[6, 8]), 5).unwrap();
+    assert!(done);
+    // Warden 4 never sends its second proof.
+    put(&conn, 4, 6, &proof(6, 4));
+    let (_, done) = hub_store::insert_ready(&mut conn, &ready(4, &[6, 8]), 5).unwrap();
+    assert!(!done);
+    assert_eq!(
+        hub_store::complete_readys(&conn, &eid).unwrap(),
+        vec![1, 2, 3]
+    );
     // X is the union of the complete Ready messages only.
     let set = hub_store::freeze_readys(&mut conn, &eid, 6).unwrap();
-    assert_eq!(set.excluded, vec![[6; 32], [8; 32]]);
+    assert_eq!(set.excluded, vec![[5; 32], [6; 32], [8; 32]]);
     assert_eq!(hub_store::freeze_readys(&mut conn, &eid, 7).unwrap(), set);
     assert_eq!(
         hub_store::frozen_ready_indices(&conn, &eid).unwrap(),
-        vec![2, 3]
+        vec![1, 2, 3]
     );
-    // No complaint of a frozen Ready can be added afterwards; others still can.
-    assert!(hub_store::insert_complaint(&conn, &eid, 3, &[9; 32], &proof(9, 3)).is_err());
-    hub_store::insert_complaint(&conn, &eid, 1, &[9; 32], &proof(9, 1)).unwrap();
+    // No complaint of a frozen Ready can be added or replaced afterwards; others still can.
+    assert!(hub_store::put_complaint(&conn, &eid, 3, &[9; 32], &proof(9, 3)).is_err());
+    assert!(
+        conn.execute(
+            "UPDATE complaints SET proof = x'00', proof_digest = x'00' WHERE idx = 3",
+            []
+        )
+        .is_err()
+    );
+    put(&conn, 4, 9, &proof(9, 4));
     assert!(conn.execute("UPDATE readys SET ready = x'00'", []).is_err());
     assert!(conn.execute("UPDATE readys SET frozen = 0", []).is_err());
     assert!(conn.execute("UPDATE readys SET complete = 0", []).is_err());
     assert!(conn.execute("DELETE FROM readys", []).is_err());
+    assert!(conn.execute("DELETE FROM complaints", []).is_err());
     assert!(
-        conn.execute("UPDATE complaints SET proof = x'00'", [])
+        conn.execute("UPDATE complaints SET pkg_digest = x'00'", [])
             .is_err()
     );
-    assert!(conn.execute("DELETE FROM complaints", []).is_err());
+    assert!(
+        conn.execute("UPDATE ready_entries SET proof_digest = x'00'", [])
+            .is_err()
+    );
+    assert!(conn.execute("DELETE FROM ready_entries", []).is_err());
+}
+
+#[test]
+fn one_tally_message_per_warden_across_partials_and_abstains() {
+    use wardens_protocol::tally::{Abstain, PartialResult};
+    let dir = tmpdir("one-tally-msg");
+    let conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [9u8; 32];
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at) VALUES (?1, x'00', x'00', 'tallying', 0)",
+        params![eid.as_slice()],
+    )
+    .unwrap();
+    let partial = |index: u8, sig: u8| PartialResult {
+        election_id: eid,
+        index,
+        manifest_head: [1; 32],
+        exclusion_digest: [2; 32],
+        counted_set_digest: [3; 32],
+        sums: vec![4],
+        randomness: vec![5],
+        sig: vec![sig],
+    };
+    let abstain = |index: u8| Abstain {
+        election_id: eid,
+        index,
+        manifest_head: [1; 32],
+        exclusion_digest: [2; 32],
+        sig: vec![6],
+    };
+    let conflict = |r: Result<bool, HubStoreError>| matches!(r, Err(HubStoreError::Conflict(_)));
+    // Index 1: partial first; the same bytes again are a no-op, anything else a conflict.
+    assert!(hub_store::insert_partial(&conn, &partial(1, 0), 1).unwrap());
+    assert!(!hub_store::insert_partial(&conn, &partial(1, 0), 2).unwrap());
+    assert!(conflict(hub_store::insert_partial(
+        &conn,
+        &partial(1, 7),
+        3
+    )));
+    assert!(conflict(hub_store::insert_abstain(&conn, &abstain(1))));
+    // Index 2: abstain first.
+    assert!(hub_store::insert_abstain(&conn, &abstain(2)).unwrap());
+    assert!(conflict(hub_store::insert_partial(
+        &conn,
+        &partial(2, 0),
+        4
+    )));
+    // Index 3: a rejected partial is a published message too.
+    hub_store::insert_rejected(&conn, &partial(3, 0), "does not open", 5).unwrap();
+    assert!(conflict(hub_store::insert_abstain(&conn, &abstain(3))));
+    let r: Vec<(u8, u8)> = ["partials", "abstains"]
+        .iter()
+        .enumerate()
+        .flat_map(|(t, table)| {
+            conn.prepare(&format!("SELECT idx FROM {table} ORDER BY idx"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, u8>(0))
+                .unwrap()
+                .map(move |i| (t as u8, i.unwrap()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(r, vec![(0, 1), (1, 2)]);
+}
+
+#[test]
+fn live_election_caps_count_only_non_terminal_elections() {
+    use wardens_protocol::params::{ElectionParams, Eligibility, PARAMS_VERSION};
+    let dir = tmpdir("live-caps");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let params = |id: u8, organizer: u8| ElectionParams {
+        version: PARAMS_VERSION,
+        election_id: [id; 32],
+        organizer_nonce: [0; 32],
+        nu: 1,
+        theta: 1,
+        quorum_q: 1,
+        num_fields: 1,
+        max_value: 1,
+        start: 0,
+        end: 1,
+        flags: 0,
+        organizer_pk: vec![organizer; 8],
+        eligibility: Eligibility::Census {
+            root: [0; 32],
+            size: 0,
+        },
+        ballot_rules: [0; 32],
+        committee: vec![[1; 32]],
+    };
+    let caps = hub_store::LiveCaps {
+        per_organizer: 2,
+        total: 3,
+    };
+    let mut insert = |id: u8, organizer: u8| {
+        hub_store::insert_election(&mut conn, &params(id, organizer), b"sig", &[], 0, caps)
+    };
+    insert(1, 0xA).unwrap();
+    insert(2, 0xA).unwrap();
+    assert!(matches!(insert(3, 0xA), Err(HubStoreError::LiveCap(_))));
+    insert(3, 0xB).unwrap();
+    assert!(matches!(insert(4, 0xC), Err(HubStoreError::LiveCap(_))));
+    assert!(matches!(insert(1, 0xC), Err(HubStoreError::LiveCap(_))));
+    // A terminal election frees both its slots.
+    drop(insert);
+    conn.execute(
+        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
+        params![[1u8; 32].as_slice(), ElectionState::Finished.as_db_str()],
+    )
+    .unwrap();
+    hub_store::insert_election(&mut conn, &params(4, 0xA), b"sig", &[], 0, caps).unwrap();
+    assert!(matches!(
+        hub_store::insert_election(&mut conn, &params(4, 0xC), b"sig", &[], 0, caps),
+        Err(HubStoreError::LiveCap(_))
+    ));
+}
+
+#[test]
+fn replays_and_quarantined_nonces_are_found_before_admission() {
+    use hub_store::ReplayKey;
+    use wardens_protocol::package::BallotEnvelope;
+    let dir = tmpdir("replays");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [9u8; 32];
+    ready_election(&conn, eid, [1; 32]);
+    let b0 = inflight(0, [1; 32], &[([10; 32], [20; 32], [30; 32])]);
+    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 99).unwrap();
+    // Package 11 of voter 21, nonce 31, is held; a rejected or dropped row keeps the same.
+    let env = BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
+        package: vec![11; 8],
+        voter_pk: vec![1],
+        voter_sig: vec![2],
+        validity_proof: Some(vec![3]),
+        csp_sig: None,
+    };
+    let q = hub_store::QuarantineIn {
+        digest: [11; 32],
+        voter_id: [21; 32],
+        nonce: [31; 32],
+        envelope: &env,
+    };
+    hub_store::hold(&mut conn, &eid, &q, 1, 0, 10, 10).unwrap();
+    let key = |position: u32, d: u8, v: u8, n: u8| ReplayKey {
+        position,
+        digest: [d; 32],
+        voter_id: [v; 32],
+        nonce: [n; 32],
+    };
+    let keys = [
+        key(0, 10, 20, 30), // logged
+        key(1, 12, 20, 30), // logged (voter, nonce), other package
+        key(2, 11, 21, 31), // held
+        key(3, 13, 21, 31), // held (voter, nonce), other package
+        key(4, 14, 21, 32), // the held voter with a fresh nonce
+        key(5, 15, 25, 35), // new
+    ];
+    assert_eq!(
+        hub_store::replay_refusals(&conn, &eid, &keys).unwrap(),
+        vec![
+            (0, AdmissionError::DuplicatePackage),
+            (1, AdmissionError::ReusedNonce),
+            (2, AdmissionError::DuplicatePackage),
+            (3, AdmissionError::ReusedNonce),
+        ]
+    );
+    assert!(!hub_store::nonce_in_quarantine(&conn, &eid, &[21; 32], &[31; 32], &[11; 32]).unwrap());
+    assert!(hub_store::nonce_in_quarantine(&conn, &eid, &[21; 32], &[31; 32], &[13; 32]).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pooled_reads_never_wait_for_the_writer() {
+    let dir = tmpdir("read-pool");
+    let path = dir.join("hub.db");
+    let writer = hub_store::open(&path).unwrap();
+    let readers = vec![hub_store::open_reader(&path).unwrap()];
+    let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let db = hub_store::Db::with_readers(writer, readers, dead);
+    let eid = [5u8; 32];
+    // The writer is busy for a while (a long transaction on the single writing connection).
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let w = db.clone();
+    let write = tokio::spawn(async move {
+        w.write(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO elections (election_id, params, organizer_sig, state, created_at) VALUES (?1, x'00', x'00', 'ready', 0)",
+                params![eid.as_slice()],
+            )?;
+            started_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    });
+    tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+        .await
+        .unwrap();
+    let t = std::time::Instant::now();
+    let seen = db
+        .query(move |c| hub_store::election_state(c, &eid))
+        .await
+        .unwrap();
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(seen, None, "the reader sees the last commit only");
+    write.await.unwrap().unwrap();
+    let seen = db
+        .query(move |c| hub_store::election_state(c, &eid))
+        .await
+        .unwrap();
+    assert_eq!(seen, Some(ElectionState::Ready));
 }

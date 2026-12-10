@@ -67,8 +67,14 @@ impl complaint::ComplaintVerifier for WardensComplaintVerifier {
         proof: &[u8],
     ) -> Result<(), ComplaintError> {
         in_committee(params, index).map_err(ComplaintError::Invalid)?;
-        verify_complaint(ek, ct.as_bytes(), index, ctx, &from_wardens(claim), proof)
-            .map_err(|e| ComplaintError::Invalid(e.to_string()))
+        verify_complaint(ek, ct.as_bytes(), index, ctx, &from_wardens(claim), proof).map_err(|e| {
+            match e {
+                crate::proof::ComplaintError::Panic | crate::proof::ComplaintError::Config(_) => {
+                    ComplaintError::Internal(e.to_string())
+                }
+                e => ComplaintError::Invalid(e.to_string()),
+            }
+        })
     }
 }
 

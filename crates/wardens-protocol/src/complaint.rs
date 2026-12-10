@@ -47,6 +47,10 @@ pub enum ComplaintError {
     Opens,
     #[error("malformed complaint blob")]
     Blob,
+    /// The verifier could not check the proof (a caught panic, a setup error): no verdict on
+    /// the complaint or its warden.
+    #[error("complaint check failed: {0}")]
+    Internal(String),
 }
 
 /// What a complaint proves about warden `i`'s slot. `Seed(s)`: FIPS 203 decapsulation of `ct_i`

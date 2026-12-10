@@ -3,7 +3,12 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
-    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
 )]
 
 pub mod admission;
@@ -124,8 +129,17 @@ pub struct AppInner {
     pub transfers: Arc<tokio::sync::Semaphore>,
     /// Complaint proofs checked at once, hub-wide, off the election workers.
     pub complaint_checks: Arc<tokio::sync::Semaphore>,
+    /// Complaints being checked, so the same one is not checked twice at once.
+    pub complaints_in_flight: sessions::ComplaintsInFlight,
+    /// Request bodies being read or admitted, hub-wide, in KiB (`HubConfig::body_budget`).
+    pub body_budget: Arc<tokio::sync::Semaphore>,
+    /// Seats for the HTTP reads that build large responses (census, log, batches).
+    pub heavy_reads: Arc<tokio::sync::Semaphore>,
+    /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
+    organizers: Option<std::collections::HashSet<Vec<u8>>>,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
-    contexts: Mutex<HashMap<ElectionId, Arc<ElectionCtx>>>,
+    /// One load per election: concurrent first submissions wait for the same census read.
+    contexts: Mutex<HashMap<ElectionId, Arc<tokio::sync::OnceCell<Arc<ElectionCtx>>>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(feature = "test-hooks")]
     crashed: watch::Sender<bool>,
@@ -150,6 +164,13 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl AppState {
+    /// True if `organizer_pk` may create elections on this hub.
+    pub fn organizer_allowed(&self, organizer_pk: &[u8]) -> bool {
+        self.organizers
+            .as_ref()
+            .is_none_or(|keys| keys.contains(organizer_pk))
+    }
+
     /// The worker of a non-terminal election.
     pub fn worker(&self, eid: &ElectionId) -> Option<WorkerHandle> {
         locked(&self.workers).get(eid).cloned()
@@ -183,35 +204,40 @@ impl AppState {
 
     /// Params and census of a non-terminal election (loaded once, then cached).
     pub async fn ctx(&self, eid: &ElectionId) -> Result<Option<Arc<ElectionCtx>>, HubError> {
-        if let Some(c) = locked(&self.contexts).get(eid) {
-            return Ok(Some(c.clone()));
-        }
         if self.worker(eid).is_none() {
             return Ok(None);
         }
+        let cell = locked(&self.contexts).entry(*eid).or_default().clone();
         let id = *eid;
-        let loaded = self
-            .db
-            .read(move |c| {
-                let Some(e) = store::load_election(c, &id)? else {
-                    return Ok(None);
-                };
-                let census = match e.params.csp_key() {
-                    Some(_) => None,
-                    None => Some(Arc::new(store::load_census(c, &id)?)),
-                };
-                Ok(Some((e.params, census)))
+        let ctx = cell
+            .get_or_try_init(|| async {
+                let loaded = self
+                    .db
+                    .query(move |c| {
+                        let Some(e) = store::load_election(c, &id)? else {
+                            return Err(store::HubStoreError::NotFound);
+                        };
+                        let census = match e.params.csp_key() {
+                            Some(_) => None,
+                            None => Some(Arc::new(store::load_census(c, &id)?)),
+                        };
+                        Ok((e.params, census))
+                    })
+                    .await?;
+                Ok::<_, HubError>(Arc::new(ElectionCtx {
+                    params: Arc::new(loaded.0),
+                    census: loaded.1,
+                }))
             })
-            .await?;
-        let Some((params, census)) = loaded else {
-            return Ok(None);
+            .await;
+        let ctx = match ctx {
+            Ok(c) => c.clone(),
+            Err(HubError::Store(store::HubStoreError::NotFound)) => return Ok(None),
+            Err(e) => return Err(e),
         };
-        let ctx = Arc::new(ElectionCtx {
-            params: Arc::new(params),
-            census,
-        });
-        if self.worker(eid).is_some() {
-            locked(&self.contexts).insert(*eid, ctx.clone());
+        // A worker that ended meanwhile does not leave its context behind.
+        if self.worker(eid).is_none() {
+            locked(&self.contexts).remove(eid);
         }
         Ok(Some(ctx))
     }
@@ -233,6 +259,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             wardens_protocol::wire::MAX_BATCH_PACKAGES
         )));
     }
+    let organizers = organizers(&config)?;
     std::fs::create_dir_all(&config.data_dir)?;
     let registry = Registry::new(&config.wardens)?;
     let dead = Dead::new();
@@ -248,15 +275,18 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             )
         })
         .collect();
-    let conn = tokio::task::spawn_blocking(move || {
+    let (conn, readers) = tokio::task::spawn_blocking(move || {
         let mut conn = store::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         store::sync_wardens(&mut conn, &rows)?;
-        Ok::<_, store::HubStoreError>(conn)
+        let readers = (0..store::READ_CONNECTIONS)
+            .map(|_| store::open_reader(&path))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, store::HubStoreError>((conn, readers))
     })
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
-    let db = Db::new(conn, dead.flag.clone());
+    let db = Db::with_readers(conn, readers, dead.flag.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let addr = listener.local_addr()?;
     let validator = config
@@ -267,9 +297,16 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let complaint_checks = Arc::new(tokio::sync::Semaphore::new(
         wardens_protocol::parallel::threads(wardens_protocol::validator::MAX_PROOF_THREADS),
     ));
+    let body_budget = Arc::new(tokio::sync::Semaphore::new(
+        (config.body_budget / 1024).max(wardens_protocol::wire::MAX_BODY_BYTES / 1024),
+    ));
     let app = AppState(Arc::new(AppInner {
+        body_budget,
+        heavy_reads: Arc::new(tokio::sync::Semaphore::new(api::HEAVY_READS)),
         transfers,
         complaint_checks,
+        complaints_in_flight: Default::default(),
+        organizers,
         config,
         registry,
         db,
@@ -314,6 +351,33 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         serve: Some(serve),
         scheduler: Some(scheduler),
     })
+}
+
+/// The organizer allowlist of `config` (SPEC.md "Limits"); `None` lets any key create.
+fn organizers(config: &HubConfig) -> Result<Option<std::collections::HashSet<Vec<u8>>>, HubError> {
+    match (&config.organizers, config.allow_any_organizer) {
+        (Some(_), true) => Err(HubError::Config(
+            "an organizer list and allow_any_organizer exclude each other".into(),
+        )),
+        (Some(path), false) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| HubError::Config(format!("organizer list {}: {e}", path.display())))?;
+            let keys = config::parse_organizer_list(&text)
+                .map_err(|e| HubError::Config(format!("organizer list {}: {e}", path.display())))?;
+            tracing::info!(organizers = keys.len(), "organizer allowlist loaded");
+            Ok(Some(keys.into_iter().collect()))
+        }
+        (None, true) => {
+            tracing::warn!(
+                "any organizer key may create elections (allow_any_organizer): development and tests only"
+            );
+            Ok(None)
+        }
+        (None, false) => {
+            tracing::warn!("no organizer list: this hub refuses every election creation");
+            Ok(Some(Default::default()))
+        }
+    }
 }
 
 pub struct HubHandle {

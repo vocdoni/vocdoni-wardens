@@ -49,8 +49,12 @@ CREATE TABLE IF NOT EXISTS elections (
     close_sig          BLOB,
     -- Distinct voter ids in the log, kept by commit_batch: the voter cap's count (SPEC.md
     -- "Voter cap"). Committed ids never leave it.
-    voter_count        INTEGER NOT NULL DEFAULT 0 CHECK (voter_count >= 0)
+    voter_count        INTEGER NOT NULL DEFAULT 0 CHECK (voter_count >= 0),
+    -- params.organizer_pk: the live-election caps count per organizer.
+    organizer_pk       BLOB NOT NULL DEFAULT x''
 ) STRICT;
+CREATE INDEX IF NOT EXISTS elections_by_organizer ON elections(organizer_pk, state);
+CREATE INDEX IF NOT EXISTS elections_by_state ON elections(state);
 
 CREATE TABLE IF NOT EXISTS census (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
@@ -188,8 +192,19 @@ CREATE TABLE IF NOT EXISTS readys (
     frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)), -- 1 = part of the freeze
     received_at INTEGER NOT NULL,
     complete    INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1)),
+    -- Listed entries without a stored complaint of the signed proof digest; 0 iff complete.
+    missing     INTEGER NOT NULL DEFAULT 0 CHECK (missing >= 0),
     PRIMARY KEY (election_id, idx)
 ) STRICT;
+-- The entries of each stored Ready, so an arriving complaint completes it with one lookup.
+CREATE TABLE IF NOT EXISTS ready_entries (
+    election_id  BLOB NOT NULL,
+    idx          INTEGER NOT NULL,
+    pkg_digest   BLOB NOT NULL,
+    proof_digest BLOB NOT NULL,
+    PRIMARY KEY (election_id, idx, pkg_digest),
+    FOREIGN KEY (election_id, idx) REFERENCES readys(election_id, idx)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS complaints (
     election_id  BLOB NOT NULL REFERENCES elections(election_id),
     idx          INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
@@ -269,8 +284,16 @@ WHEN NEW.ready IS NOT OLD.ready OR NEW.election_id IS NOT OLD.election_id
 BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
 CREATE TRIGGER IF NOT EXISTS readys_no_delete BEFORE DELETE ON readys
 BEGIN SELECT RAISE(ABORT, 'readys are written once'); END;
+-- A warden's later valid proof may replace its stored one until its Ready is frozen.
 CREATE TRIGGER IF NOT EXISTS complaints_immutable BEFORE UPDATE ON complaints
+WHEN NEW.election_id IS NOT OLD.election_id OR NEW.idx IS NOT OLD.idx
+    OR NEW.pkg_digest IS NOT OLD.pkg_digest
+    OR EXISTS (SELECT 1 FROM readys WHERE election_id = OLD.election_id AND idx = OLD.idx AND frozen = 1)
 BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
+CREATE TRIGGER IF NOT EXISTS ready_entries_immutable BEFORE UPDATE ON ready_entries
+BEGIN SELECT RAISE(ABORT, 'ready entries are written once'); END;
+CREATE TRIGGER IF NOT EXISTS ready_entries_no_delete BEFORE DELETE ON ready_entries
+BEGIN SELECT RAISE(ABORT, 'ready entries are written once'); END;
 CREATE TRIGGER IF NOT EXISTS complaints_no_delete BEFORE DELETE ON complaints
 BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
 CREATE TRIGGER IF NOT EXISTS complaints_closed_by_freeze BEFORE INSERT ON complaints
@@ -314,15 +337,27 @@ pub enum HubStoreError {
     Schema(String),
     #[error("tally: {0}")]
     Tally(#[from] wardens_protocol::error::TallyError),
+    /// The write contradicts a stored message of the same sender.
+    #[error("conflict: {0}")]
+    Conflict(&'static str),
+    /// A commit would log more distinct voters than the cap; the package of the first voter
+    /// over it.
+    #[error("voter cap reached")]
+    VoterCap(Digest),
+    /// A new election would exceed a live-election cap.
+    #[error("{0}")]
+    LiveCap(String),
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 11;
+pub const HUB_SCHEMA_VERSION: i64 = 12;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
 /// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     let mut conn = Connection::open(path)?;
+    // Takes effect only on a new file, before WAL: 16 KiB pages suit the large package rows.
+    conn.pragma_update(None, "page_size", 16384)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     // The hub stores only public data, so freed pages need not be zeroed.
@@ -404,12 +439,7 @@ pub fn close_and_store_manifest(
     if state != ElectionState::Ready {
         return Err(HubStoreError::InvalidState(state));
     }
-    let (count, head): (u32, Option<Vec<u8>>) = tx.query_row(
-        "SELECT COUNT(*), (SELECT log_head FROM log_entries WHERE election_id = ?1 ORDER BY batch_no DESC LIMIT 1)
-         FROM log_entries WHERE election_id = ?1",
-        params![eid.as_slice()],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (count, head) = last_entry(&tx, eid)?;
     let head = match head {
         Some(h) => h,
         None => tx.query_row(
@@ -501,40 +531,144 @@ pub fn freeze_exclusion_set(
     Ok(set)
 }
 
-/// Stores a checked complaint proof; the first one per `(index, digest)` is kept. True if
-/// this one was stored.
-pub fn insert_complaint(
+/// What [`put_complaint`] did with a checked proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+    /// First proof of this `(index, digest)`.
+    New,
+    /// Replaced a stored proof that no stored Ready of the warden signed (SPEC.md "Ready
+    /// messages": a warden restored from a backup re-proves).
+    Replaced,
+    /// The stored proof stays: the same one, or the one its Ready signed.
+    Kept,
+}
+
+/// Stores a checked complaint proof of warden `index`, then credits it to the warden's stored
+/// Ready if that lists it with this proof digest. Run it inside the caller's transaction.
+pub fn put_complaint(
     conn: &Connection,
     eid: &ElectionId,
     index: u8,
     digest: &Digest,
     proof: &[u8],
-) -> Result<bool, HubStoreError> {
-    let n = conn.execute(
-        "INSERT OR IGNORE INTO complaints (election_id, idx, pkg_digest, proof_digest, proof)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
+) -> Result<Put, HubStoreError> {
+    let pd = complaint_digest(proof);
+    let stored: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT proof_digest FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+        )?
+        .query_row(params![eid.as_slice(), index, digest.as_slice()], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let put = match stored {
+        None => {
+            conn.execute(
+                "INSERT INTO complaints (election_id, idx, pkg_digest, proof_digest, proof)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    eid.as_slice(),
+                    index,
+                    digest.as_slice(),
+                    pd.as_slice(),
+                    proof
+                ],
+            )?;
+            Put::New
+        }
+        Some(old) if old == pd || ready_lists(conn, eid, index, digest, &old)? => Put::Kept,
+        Some(_) => {
+            conn.execute(
+                "UPDATE complaints SET proof_digest = ?4, proof = ?5
+                 WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+                params![
+                    eid.as_slice(),
+                    index,
+                    digest.as_slice(),
+                    pd.as_slice(),
+                    proof
+                ],
+            )?;
+            Put::Replaced
+        }
+    };
+    if put != Put::Kept {
+        // The proof digest this entry now has may be the one the Ready waited for.
+        conn.prepare_cached(
+            "UPDATE readys SET missing = missing - 1, complete = (missing = 1)
+             WHERE election_id = ?1 AND idx = ?2 AND complete = 0 AND EXISTS
+                 (SELECT 1 FROM ready_entries WHERE election_id = ?1 AND idx = ?2
+                  AND pkg_digest = ?3 AND proof_digest = ?4)",
+        )?
+        .execute(params![
             eid.as_slice(),
             index,
             digest.as_slice(),
-            complaint_digest(proof).as_slice(),
-            proof
-        ],
-    )?;
-    Ok(n == 1)
+            pd.as_slice()
+        ])?;
+    }
+    Ok(put)
 }
 
-pub fn has_complaint(
+/// True if the stored Ready of `index` lists `digest` with proof digest `pd`.
+fn ready_lists(
     conn: &Connection,
     eid: &ElectionId,
     index: u8,
     digest: &Digest,
+    pd: &[u8],
 ) -> Result<bool, HubStoreError> {
     Ok(conn
         .prepare_cached(
-            "SELECT 1 FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+            "SELECT 1 FROM ready_entries WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3
+             AND proof_digest = ?4",
         )?
-        .exists(params![eid.as_slice(), index, digest.as_slice()])?)
+        .exists(params![eid.as_slice(), index, digest.as_slice(), pd])?)
+}
+
+/// The proof digest warden `index`'s stored Ready lists for `digest`, if any.
+pub fn ready_entry_proof(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    digest: &Digest,
+) -> Result<Option<Digest>, HubStoreError> {
+    let pd: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT proof_digest FROM ready_entries WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+        )?
+        .query_row(params![eid.as_slice(), index, digest.as_slice()], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    opt_d32(pd)
+}
+
+/// True once a Ready or complaint of warden `index` failed its check.
+pub fn is_banned(conn: &Connection, eid: &ElectionId, index: u8) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM warden_flags WHERE election_id = ?1 AND idx = ?2 AND banned = 1",
+        )?
+        .exists(params![eid.as_slice(), index])?)
+}
+
+/// The proof digest of the stored complaint of `(index, digest)`, if any.
+pub fn complaint_proof_digest(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+    digest: &Digest,
+) -> Result<Option<Digest>, HubStoreError> {
+    let pd: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT proof_digest FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+        )?
+        .query_row(params![eid.as_slice(), index, digest.as_slice()], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    opt_d32(pd)
 }
 
 /// A stored Ready with its `(complete, frozen)` flags.
@@ -553,69 +687,77 @@ pub fn stored_ready(
     row.map(|(b, c, f)| Ok((decode(&b)?, c, f))).transpose()
 }
 
-/// Listed packages of `ready` without a stored complaint carrying the signed proof digest.
+/// The `(complete, frozen)` flags of warden `index`'s stored Ready, if any.
+pub fn ready_flags(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+) -> Result<Option<(bool, bool)>, HubStoreError> {
+    Ok(conn
+        .prepare_cached("SELECT complete, frozen FROM readys WHERE election_id = ?1 AND idx = ?2")?
+        .query_row(params![eid.as_slice(), index], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?)
+}
+
+/// Listed packages of the stored Ready of `index` without a stored complaint carrying the
+/// signed proof digest, in digest order.
 pub fn missing_complaints(
     conn: &Connection,
     eid: &ElectionId,
-    ready: &Ready,
+    index: u8,
 ) -> Result<Vec<Digest>, HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT proof_digest FROM complaints WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+        "SELECT e.pkg_digest FROM ready_entries e
+         WHERE e.election_id = ?1 AND e.idx = ?2 AND NOT EXISTS
+             (SELECT 1 FROM complaints c WHERE c.election_id = ?1 AND c.idx = ?2
+              AND c.pkg_digest = e.pkg_digest AND c.proof_digest = e.proof_digest)
+         ORDER BY e.pkg_digest",
     )?;
-    let mut out = Vec::new();
-    for e in &ready.unopenable {
-        let pd: Option<Vec<u8>> = stmt
-            .query_row(
-                params![eid.as_slice(), ready.index, e.digest.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if pd.as_deref() != Some(e.proof_digest.as_slice()) {
-            out.push(e.digest);
-        }
-    }
-    Ok(out)
+    let rows = stmt.query_map(params![eid.as_slice(), index], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|r| d32(r?)).collect()
 }
 
-/// Stores a checked Ready (the first per warden is kept) and marks it complete once every
-/// listed complaint is stored with the signed proof digest. Returns `(stored ready, complete)`.
+/// Stores a checked Ready (the first per warden is kept) with its entries, and counts the
+/// listed complaints not stored yet; it is complete at zero. Returns `(stored ready, complete)`.
 pub fn insert_ready(
     conn: &mut Connection,
     ready: &Ready,
     now: i64,
 ) -> Result<(Ready, bool), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let eid = ready.election_id;
-    tx.execute(
+    let (eid, index) = (ready.election_id, ready.index);
+    let new = tx.execute(
         "INSERT OR IGNORE INTO readys (election_id, idx, ready, complete, frozen, received_at)
          VALUES (?1, ?2, ?3, 0, 0, ?4)",
-        params![eid.as_slice(), ready.index, encode(ready)?, now],
-    )?;
-    let out = complete_if_ready(&tx, &eid, ready.index)?;
-    tx.commit()?;
-    out.ok_or(HubStoreError::Corrupt("ready row"))
-}
-
-/// Marks the stored Ready of `index` complete if every complaint is in; `None` without one.
-pub fn complete_if_ready(
-    conn: &Connection,
-    eid: &ElectionId,
-    index: u8,
-) -> Result<Option<(Ready, bool)>, HubStoreError> {
-    let Some((stored, complete, _)) = stored_ready(conn, eid, index)? else {
-        return Ok(None);
-    };
-    if complete {
-        return Ok(Some((stored, true)));
-    }
-    let done = missing_complaints(conn, eid, &stored)?.is_empty();
-    if done {
-        conn.execute(
-            "UPDATE readys SET complete = 1 WHERE election_id = ?1 AND idx = ?2",
-            params![eid.as_slice(), index],
+        params![eid.as_slice(), index, encode(ready)?, now],
+    )? == 1;
+    if new {
+        {
+            let mut entry = tx.prepare_cached(
+                "INSERT INTO ready_entries (election_id, idx, pkg_digest, proof_digest)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for e in &ready.unopenable {
+                entry.execute(params![
+                    eid.as_slice(),
+                    index,
+                    e.digest.as_slice(),
+                    e.proof_digest.as_slice()
+                ])?;
+            }
+        }
+        let missing = missing_complaints(&tx, &eid, index)?.len();
+        let missing = i64::try_from(missing).map_err(|_| HubStoreError::Corrupt("missing"))?;
+        tx.execute(
+            "UPDATE readys SET missing = ?3, complete = (?3 = 0) WHERE election_id = ?1 AND idx = ?2",
+            params![eid.as_slice(), index, missing],
         )?;
     }
-    Ok(Some((stored, done)))
+    let out = stored_ready(&tx, &eid, index)?.map(|(r, complete, _)| (r, complete));
+    tx.commit()?;
+    out.ok_or(HubStoreError::Corrupt("ready row"))
 }
 
 /// Indices of the complete Ready messages.
@@ -1257,24 +1399,62 @@ pub fn sync_wardens(
     Ok(())
 }
 
-/// Stores a new election in `KeyCeremony` with its census, in one transaction.
-/// An existing `election_id` is [`HubStoreError::Exists`].
+/// The states of a live election, as stored.
+const LIVE_STATES: &str = "('key_ceremony', 'ready', 'closing', 'tallying')";
+
+/// Caps on non-terminal elections, checked when one is created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveCaps {
+    pub per_organizer: usize,
+    pub total: usize,
+}
+
+/// Stores a new election in `KeyCeremony` with its census, in one transaction that also counts
+/// the live elections against `caps` (`LiveCap`). An existing `election_id` is
+/// [`HubStoreError::Exists`].
 pub fn insert_election(
     conn: &mut Connection,
     params: &ElectionParams,
     organizer_sig: &[u8],
     census: &[CensusEntry],
     now: i64,
+    caps: LiveCaps,
 ) -> Result<(), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<usize, HubStoreError> {
+        let n: i64 = tx.query_row(sql, p, |r| r.get(0))?;
+        Ok(usize::try_from(n).unwrap_or(usize::MAX))
+    };
+    let mine = count(
+        &format!(
+            "SELECT COUNT(*) FROM elections WHERE organizer_pk = ?1 AND state IN {LIVE_STATES}"
+        ),
+        &[&params.organizer_pk],
+    )?;
+    if mine >= caps.per_organizer {
+        return Err(HubStoreError::LiveCap(format!(
+            "this organizer holds {mine} live elections, the most per organizer"
+        )));
+    }
+    let all = count(
+        &format!("SELECT COUNT(*) FROM elections WHERE state IN {LIVE_STATES}"),
+        &[],
+    )?;
+    if all >= caps.total {
+        return Err(HubStoreError::LiveCap(format!(
+            "the hub holds {all} live elections, its most"
+        )));
+    }
     let r = tx.execute(
-        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at, organizer_pk)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             params.election_id.as_slice(),
             params.canonical(),
             organizer_sig,
             ElectionState::KeyCeremony.as_db_str(),
-            now
+            now,
+            params.organizer_pk
         ],
     );
     match r {
@@ -1378,9 +1558,9 @@ pub fn election_state(
 }
 
 pub fn non_terminal_elections(conn: &Connection) -> Result<Vec<ElectionId>, HubStoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT election_id FROM elections WHERE state IN ('key_ceremony', 'ready', 'closing', 'tallying')",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT election_id FROM elections WHERE state IN {LIVE_STATES}"
+    ))?;
     let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
     let mut out = Vec::new();
     for r in rows {
@@ -1497,13 +1677,30 @@ pub fn log_len_and_head(
     let Some(genesis) = genesis else {
         return Err(HubStoreError::InvalidState(state_of(conn, eid)?));
     };
-    let (count, head): (u32, Option<Vec<u8>>) = conn.query_row(
-        "SELECT COUNT(*), (SELECT log_head FROM log_entries WHERE election_id = ?1 ORDER BY batch_no DESC LIMIT 1)
-         FROM log_entries WHERE election_id = ?1",
-        params![eid.as_slice()],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (count, head) = last_entry(conn, eid)?;
     Ok((count, d32(head.unwrap_or(genesis))?))
+}
+
+/// `(committed batch count, last log head)` from the last entry alone: batch numbers are
+/// contiguous from 0 (`commit_batch` appends only the next one), so no count scans the log.
+fn last_entry(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<(u32, Option<Vec<u8>>), HubStoreError> {
+    let last: Option<(u32, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT batch_no, log_head FROM log_entries WHERE election_id = ?1
+             ORDER BY batch_no DESC LIMIT 1",
+        )?
+        .query_row(params![eid.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(match last {
+        Some((n, head)) => (
+            n.checked_add(1).ok_or(HubStoreError::Corrupt("batch_no"))?,
+            Some(head),
+        ),
+        None => (0, None),
+    })
 }
 
 /// In-log duplicates of an admitted batch (D6.2): `DuplicatePackage` is checked before
@@ -1526,6 +1723,60 @@ pub fn digest_or_nonce_in_log(
             out.push((pos, AdmissionError::DuplicatePackage));
         } else if by_nonce.exists(params![eid.as_slice(), vid.as_slice(), nonce.as_slice()])? {
             out.push((pos, AdmissionError::ReusedNonce));
+        }
+    }
+    Ok(out)
+}
+
+/// True if `(voter, nonce)` was ever quarantined under a digest other than `digest`: a package
+/// reusing the nonce and ciphertexts of a held or rejected one would make every honest warden
+/// publish that one's seed (SPEC.md "Seed and malformed claims").
+pub fn nonce_in_quarantine(
+    conn: &Connection,
+    eid: &ElectionId,
+    voter: &VoterId,
+    nonce: &[u8; 32],
+    digest: &Digest,
+) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM quarantine WHERE election_id = ?1 AND voter_id = ?2 AND nonce = ?3
+             AND pkg_digest != ?4",
+        )?
+        .exists(params![
+            eid.as_slice(),
+            voter.as_slice(),
+            nonce.as_slice(),
+            digest.as_slice()
+        ])?)
+}
+
+/// One envelope of a submitted batch, read from its package header before admission.
+pub struct ReplayKey {
+    pub position: u32,
+    pub digest: Digest,
+    pub voter_id: VoterId,
+    pub nonce: [u8; 32],
+}
+
+/// Positions of a submitted batch that repeat a logged or ever-quarantined package
+/// (`DuplicatePackage`) or its `(voter_id, nonce)` (`ReusedNonce`): refused before any signature
+/// or proof check. The worker's check before the offer stays authoritative.
+pub fn replay_refusals(
+    conn: &Connection,
+    eid: &ElectionId,
+    keys: &[ReplayKey],
+) -> Result<Vec<(u32, AdmissionError)>, HubStoreError> {
+    let mut out = Vec::new();
+    for k in keys {
+        let (d, v, n) = (&[k.digest], &[(k.voter_id, k.nonce)], &k.nonce);
+        let logged = digest_or_nonce_in_log(conn, eid, d, v)?;
+        if let Some((_, e)) = logged.first() {
+            out.push((k.position, *e));
+        } else if in_quarantine(conn, eid, &k.digest)? {
+            out.push((k.position, AdmissionError::DuplicatePackage));
+        } else if nonce_in_quarantine(conn, eid, &k.voter_id, n, &k.digest)? {
+            out.push((k.position, AdmissionError::ReusedNonce));
         }
     }
     Ok(out)
@@ -1600,8 +1851,9 @@ pub fn cap_refusals(
 }
 
 /// Appends the batch in flight to the log in one IMMEDIATE transaction; `InvalidState` and no
-/// insert unless the state is `ready`, no manifest exists, `batch_no` is next and the logged
-/// voters stay within `cap` (D7.0). Returns the held packages its voters superseded.
+/// insert unless the state is `ready`, no manifest exists and `batch_no` is next (D7.0), and
+/// `VoterCap` unless the logged voters stay within `cap`. Returns the held packages its voters
+/// superseded.
 pub fn commit_batch(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1616,11 +1868,7 @@ pub fn commit_batch(
     if state != ElectionState::Ready || stored_manifest(&tx, eid)?.is_some() {
         return Err(HubStoreError::InvalidState(state));
     }
-    let count: u32 = tx.query_row(
-        "SELECT COUNT(*) FROM log_entries WHERE election_id = ?1",
-        params![eid.as_slice()],
-        |r| r.get(0),
-    )?;
+    let (count, _) = last_entry(&tx, eid)?;
     if count != inflight.batch_no {
         return Err(HubStoreError::InvalidState(state));
     }
@@ -1652,6 +1900,11 @@ pub fn commit_batch(
             "SELECT 1 FROM log_packages WHERE election_id = ?1 AND voter_id = ?2 LIMIT 1",
         )?;
         let mut new_voters: i64 = 0;
+        let logged_voters: i64 = tx.query_row(
+            "SELECT voter_count FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )?;
         let mut proof = tx.prepare(
             "INSERT INTO log_proofs (election_id, batch_no, position, proof) VALUES (?1, ?2, ?3, ?4)",
         )?;
@@ -1666,6 +1919,9 @@ pub fn commit_batch(
             // Before its row: a second package of the voter in this batch finds the first.
             if !logged_voter.exists(params![eid, vid.as_slice()])? {
                 new_voters += 1;
+                if logged_voters.saturating_add(new_voters) > i64::from(cap) {
+                    return Err(HubStoreError::VoterCap(*d));
+                }
             }
             package.execute(params![
                 eid,
@@ -1694,7 +1950,7 @@ pub fn commit_batch(
             params![eid.as_slice(), new_voters, cap],
         )?;
         if counted != 1 {
-            return Err(HubStoreError::InvalidState(state));
+            return Err(HubStoreError::Corrupt("voter_count"));
         }
     }
     let dropped = settle_quarantine(&tx, eid, &inflight.batch.digests, &inflight.batch.voter_ids)?;
@@ -1852,11 +2108,15 @@ pub fn report_count(conn: &Connection, eid: &ElectionId) -> Result<u32, HubStore
 }
 
 /// Inserts a tally message (first one per index kept) only while the election is `Tallying`.
-/// Returns whether it was stored; a differing re-send is logged at error level.
+/// Returns whether it was stored. A differing re-send, or a message of an index that already has
+/// a row in one of `others`, is `Conflict` and logged at error level: a warden publishes exactly
+/// one signed tally message (SPEC.md "One election, step by step").
+#[allow(clippy::too_many_arguments)]
 fn insert_tally_msg(
     conn: &Connection,
     table: &'static str,
     column: &'static str,
+    others: &[&'static str],
     eid: &ElectionId,
     index: u8,
     bytes: &[u8],
@@ -1873,16 +2133,30 @@ fn insert_tally_msg(
             |r| r.get(0),
         )
         .optional()?;
+    let conflict = |why: &'static str| {
+        tracing::error!(
+            election = %wardens_protocol::wire::hex32(eid),
+            index,
+            table,
+            "{why}; the first message is kept"
+        );
+        Err(HubStoreError::Conflict(why))
+    };
     if let Some(existing) = existing {
         if existing != bytes {
-            tracing::error!(
-                election = %wardens_protocol::wire::hex32(eid),
-                index,
-                table,
-                "differing re-send ignored; the first message is kept"
-            );
+            return conflict("a differing tally message of this warden is stored");
         }
         return Ok(false);
+    }
+    for other in others {
+        let found = conn
+            .prepare_cached(&format!(
+                "SELECT 1 FROM {other} WHERE election_id = ?1 AND idx = ?2"
+            ))?
+            .exists(params![eid.as_slice(), index])?;
+        if found {
+            return conflict("this warden already published another kind of tally message");
+        }
     }
     match now {
         Some(now) => conn.execute(
@@ -1908,6 +2182,7 @@ pub fn insert_partial(
         conn,
         "partials",
         "partial",
+        &["abstains"],
         &p.election_id,
         p.index,
         &encode(p)?,
@@ -1920,6 +2195,7 @@ pub fn insert_abstain(conn: &Connection, a: &Abstain) -> Result<bool, HubStoreEr
         conn,
         "abstains",
         "abstain",
+        &["partials", "rejected_partials"],
         &a.election_id,
         a.index,
         &encode(a)?,
@@ -2078,6 +2354,15 @@ pub fn ensure_freeze(
     conn: &mut Connection,
     params: &ElectionParams,
 ) -> Result<Digest, HubStoreError> {
+    Ok(ensure_freeze_counted(conn, params)?.0)
+}
+
+/// [`ensure_freeze`], with the counted set when this call computed it (the commitment sums
+/// reuse it instead of reading the log again).
+pub fn ensure_freeze_counted(
+    conn: &mut Connection,
+    params: &ElectionParams,
+) -> Result<(Digest, Option<Vec<LoggedPackage>>), HubStoreError> {
     let eid = &params.election_id;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let stored: Option<Vec<u8>> = tx
@@ -2088,15 +2373,16 @@ pub fn ensure_freeze(
         )
         .optional()?;
     if let Some(d) = stored {
-        return d32(d);
+        return Ok((d32(d)?, None));
     }
-    let digest = counted_set_digest(eid, &counted(&tx, params)?);
+    let counted = counted(&tx, params)?;
+    let digest = counted_set_digest(eid, &counted);
     tx.execute(
         "INSERT INTO freezes (election_id, counted_set_digest) VALUES (?1, ?2)",
         params![eid.as_slice(), digest.as_slice()],
     )?;
     tx.commit()?;
-    Ok(digest)
+    Ok((digest, Some(counted)))
 }
 
 /// The stored freeze (manifest, `X`, counted-set digest), once [`ensure_freeze`] ran.
@@ -2215,9 +2501,21 @@ pub fn freeze_certificate(
     Ok(b.flatten().map(|b| decode(&b)).transpose()?)
 }
 
-pub fn has_partial(conn: &Connection, eid: &ElectionId, index: u8) -> Result<bool, HubStoreError> {
+/// The stored partial of `index`, as stored (postcard).
+pub fn partial_bytes(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+) -> Result<Option<Vec<u8>>, HubStoreError> {
     Ok(conn
-        .prepare_cached("SELECT 1 FROM partials WHERE election_id = ?1 AND idx = ?2")?
+        .prepare_cached("SELECT partial FROM partials WHERE election_id = ?1 AND idx = ?2")?
+        .query_row(params![eid.as_slice(), index], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn has_abstain(conn: &Connection, eid: &ElectionId, index: u8) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM abstains WHERE election_id = ?1 AND idx = ?2")?
         .exists(params![eid.as_slice(), index])?)
 }
 
@@ -2245,20 +2543,112 @@ pub fn is_rejected(conn: &Connection, eid: &ElectionId, index: u8) -> Result<boo
 
 // ------------------------------------------------------------------ async wrapper
 
-/// The hub's single connection behind a mutex, used only inside `spawn_blocking`. After the
+/// Read-only connections that serve HTTP reads beside the writer.
+pub const READ_CONNECTIONS: usize = 4;
+
+/// Opens a read-only connection to the hub DB (WAL lets it read beside the writer).
+pub fn open_reader(path: &std::path::Path) -> Result<Connection, HubStoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    Ok(conn)
+}
+
+/// A read-only connection out of the pool, back in it on drop.
+struct Lent<'a> {
+    conn: Option<Connection>,
+    pool: &'a Readers,
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            self.pool
+                .idle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(c);
+        }
+    }
+}
+
+/// Idle read-only connections and the permits that hand them out.
+struct Readers {
+    idle: Mutex<Vec<Connection>>,
+    permits: tokio::sync::Semaphore,
+}
+
+/// The hub's single writing connection behind a mutex, and a small pool of read-only ones for
+/// the HTTP routes (SPEC.md "Sizing under load"), used only inside `spawn_blocking`. After the
 /// dead flag is set (kill, crash point, shutdown) every write is refused.
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<Readers>>,
     dead: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Db {
+    /// Every read on the writer's connection.
     pub fn new(conn: Connection, dead: Arc<std::sync::atomic::AtomicBool>) -> Db {
         Db {
             conn: Arc::new(Mutex::new(conn)),
+            readers: None,
             dead,
         }
+    }
+
+    /// [`Db::new`] with `readers` serving [`Db::query`].
+    pub fn with_readers(
+        conn: Connection,
+        readers: Vec<Connection>,
+        dead: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Db {
+        let n = readers.len();
+        Db {
+            readers: (n > 0).then(|| {
+                Arc::new(Readers {
+                    idle: Mutex::new(readers),
+                    permits: tokio::sync::Semaphore::new(n),
+                })
+            }),
+            ..Db::new(conn, dead)
+        }
+    }
+
+    /// A read on a read-only connection, which sees the last committed state and never waits
+    /// for the writer; on the writer's connection when the pool is empty.
+    pub async fn query<T, F>(&self, f: F) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        let Some(readers) = self.readers.clone() else {
+            return self.read(f).await;
+        };
+        let Ok(permit) = readers.permits.acquire().await else {
+            return Err(HubError::Stopped);
+        };
+        let pool = readers.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            // A permit guarantees an idle connection; the guard returns it even on unwind.
+            let lent = Lent {
+                conn: pool.idle.lock().unwrap_or_else(|p| p.into_inner()).pop(),
+                pool: &pool,
+            };
+            let conn = lent
+                .conn
+                .as_ref()
+                .ok_or(HubError::Store(HubStoreError::Corrupt("reader pool")))?;
+            f(conn).map_err(HubError::from)
+        })
+        .await
+        .map_err(|e| HubError::Join(e.to_string()))?;
+        drop(permit);
+        r
     }
 
     /// Runs a read-only closure on the blocking pool.
