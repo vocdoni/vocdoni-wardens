@@ -34,7 +34,7 @@ fn credential(e: &Election, v: usize, weight: u64) -> Credential {
 fn a_csp_election_verifies_without_a_census() {
     let e = build_election_with(Last::Honest, Some(4));
     assert!(e.data.census.is_empty());
-    let out = verify_election_data(&e.data, &e.trusted).unwrap();
+    let out = verify_election_data(&e.data, &e.params.election_id, &e.trusted).unwrap();
     assert_eq!(out.tally, e.expected_tally);
 }
 
@@ -43,7 +43,7 @@ fn a_csp_election_verifies_without_a_census() {
 fn a_log_over_the_voter_cap_is_invalid() {
     let e = build_election_with(Last::Honest, Some(3));
     assert_eq!(
-        verify_election_data(&e.data, &e.trusted).unwrap_err(),
+        verify_election_data(&e.data, &e.params.election_id, &e.trusted).unwrap_err(),
         VerifyError::Tally(TallyError::VoterCap { voters: 4, cap: 3 })
     );
 }
@@ -56,7 +56,7 @@ fn each_logged_credential_is_checked() {
     let mut bare = e.data.clone();
     bare.batches[1][1].csp_sig = None;
     assert_eq!(
-        verify_election_data(&bare, &e.trusted).unwrap_err(),
+        verify_election_data(&bare, &e.params.election_id, &e.trusted).unwrap_err(),
         VerifyError::Ineligible {
             batch_no: 1,
             position: 1,
@@ -66,7 +66,7 @@ fn each_logged_credential_is_checked() {
     let mut swapped = e.data.clone();
     swapped.batches[1][1].csp_sig = Some(credential(&e, 3, 2).signature);
     assert_eq!(
-        verify_election_data(&swapped, &e.trusted).unwrap_err(),
+        verify_election_data(&swapped, &e.params.election_id, &e.trusted).unwrap_err(),
         VerifyError::Ineligible {
             batch_no: 1,
             position: 1,
@@ -76,7 +76,7 @@ fn each_logged_credential_is_checked() {
     let mut with_census = e.data.clone();
     with_census.census = vec![CensusEntry::unit([1; 32])];
     assert_eq!(
-        verify_election_data(&with_census, &e.trusted).unwrap_err(),
+        verify_election_data(&with_census, &e.params.election_id, &e.trusted).unwrap_err(),
         VerifyError::Params(ParamsError::CensusMismatch)
     );
 }

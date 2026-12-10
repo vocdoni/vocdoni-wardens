@@ -31,7 +31,7 @@ async fn a_forged_committee_under_the_real_id_is_refused() {
     forged.key_set.verify(&forged.trusted, None).unwrap();
 
     assert!(matches!(
-        verify_election_data(&forged.data, &forged.trusted),
+        verify_election_data(&forged.data, &id, &forged.trusted),
         Err(VerifyError::OrganizerSignature(_))
     ));
     let (url, _) = serve_election(&forged.data, None).await;
@@ -47,7 +47,7 @@ async fn a_forged_committee_under_the_real_id_is_refused() {
 
     // The signature is the only thing missing: signed over the forged params, all of it passes.
     let signed = signed_by_the_organizer(&forged);
-    let out = verify_election_data(&signed, &forged.trusted).unwrap();
+    let out = verify_election_data(&signed, &id, &forged.trusted).unwrap();
     assert_eq!(out.tally, forged.expected_tally);
     let (url, _) = serve_election(&signed, None).await;
     let c = HubClient::new(&url, Duration::from_secs(30)).unwrap();

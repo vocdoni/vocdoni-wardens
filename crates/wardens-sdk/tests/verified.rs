@@ -411,7 +411,7 @@ fn fixture() -> &'static Fixture {
 
 fn check(d: &VerifiedElectionData) -> Result<wardens_sdk::VerifiedOutcome, VerifyError> {
     let f = fixture();
-    verify_verified_election_data(d, &f.trusted, &f.complaints, None)
+    verify_verified_election_data(d, &f.params.election_id, &f.trusted, &f.complaints, None)
 }
 
 /// Keeps the first θ = 2 partials, forges the second (`forge` maps it to the lie, signed by its
@@ -455,12 +455,17 @@ fn a_verified_election_verifies_and_can_be_audited() {
     let out = check(&f.data).unwrap();
     assert_eq!(out.tally, vec![2]);
     assert_eq!(out.consistency, Consistency::Consistent);
-    let audited =
-        verify_verified_election_data(&f.data, &f.trusted, &f.complaints, Some(&TagValidator));
+    let audited = verify_verified_election_data(
+        &f.data,
+        &f.params.election_id,
+        &f.trusted,
+        &f.complaints,
+        Some(&TagValidator),
+    );
     assert_eq!(audited.unwrap().tally, vec![2]);
     // Without its freeze evidence, the plain check refuses it.
     assert_eq!(
-        verify_election_data(&f.data.data, &f.trusted),
+        verify_election_data(&f.data.data, &f.params.election_id, &f.trusted),
         Err(VerifyError::MissingFreezeRequest)
     );
 }
@@ -469,7 +474,13 @@ fn a_verified_election_verifies_and_can_be_audited() {
 fn the_ballot_audit_needs_every_valid_proof() {
     let f = fixture();
     let audit = |d: &VerifiedElectionData| {
-        verify_verified_election_data(d, &f.trusted, &f.complaints, Some(&TagValidator))
+        verify_verified_election_data(
+            d,
+            &f.params.election_id,
+            &f.trusted,
+            &f.complaints,
+            Some(&TagValidator),
+        )
     };
     let mut missing = f.data.clone();
     for e in missing.data.batches.iter_mut().flatten() {
@@ -539,6 +550,7 @@ fn every_logged_ballot_needs_its_voter_signature_and_census_entry() {
     assert_eq!(
         verify_verified_election_data(
             &outsider.data,
+            &outsider.params.election_id,
             &outsider.trusted,
             &outsider.complaints,
             None
@@ -557,6 +569,7 @@ fn a_replayed_package_in_the_log_is_rejected() {
     assert_eq!(
         verify_verified_election_data(
             &replayed.data,
+            &replayed.params.election_id,
             &replayed.trusted,
             &replayed.complaints,
             None
@@ -639,7 +652,7 @@ fn forged_aggregate_is_rejected_in_both_modes() {
         let mut d = plain.data.clone();
         let i = theta_with_a_lie(&mut d.result, &plain.params, lie);
         assert!(matches!(
-            verify_election_data(&d, &plain.trusted),
+            verify_election_data(&d, &plain.params.election_id, &plain.trusted),
             Err(VerifyError::BadAggregate { index, .. }) if index == i
         ));
     }
@@ -749,7 +762,7 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
 fn an_empty_counted_set_gives_a_zero_tally_without_partials() {
     let f = build(Variant::Empty);
     let run = |d: &VerifiedElectionData| {
-        verify_verified_election_data(d, &f.trusted, &f.complaints, None)
+        verify_verified_election_data(d, &f.params.election_id, &f.trusted, &f.complaints, None)
     };
     let out = run(&f.data).unwrap();
     assert_eq!((out.tally, out.partials, out.excluded), (vec![0], 0, 4));
@@ -794,7 +807,7 @@ async fn a_forged_committee_under_the_real_id_is_refused() {
         matches!(r, Err(VerifyError::OrganizerSignature(_)))
     };
     let offline = |d: &VerifiedElectionData| {
-        verify_verified_election_data(d, &forged.trusted, &forged.complaints, None)
+        verify_verified_election_data(d, &id, &forged.trusted, &forged.complaints, None)
     };
     assert!(refused(offline(&forged.data)));
     let (url, _) = common::serve_election(&forged.data.data, Some(&forged.data.evidence)).await;
@@ -817,4 +830,13 @@ async fn a_forged_committee_under_the_real_id_is_refused() {
     let (keys, out) = online(&forged, &url).await;
     keys.unwrap();
     assert_eq!(out.unwrap().tally, vec![2]);
+}
+
+#[test]
+fn offline_data_of_another_verified_election_is_refused() {
+    let f = fixture();
+    assert_eq!(
+        verify_verified_election_data(&f.data, &[0x77; 32], &f.trusted, &f.complaints, None),
+        Err(VerifyError::WrongElection)
+    );
 }

@@ -83,14 +83,16 @@ pub struct VerifiedOutcome {
     pub state: ElectionState,
 }
 
-/// D7.7, pure: key set, census, log chain with every batch's packages (each eligible and
-/// logged once), exclusion set, partials with their aggregate openings and the recomputed tally
-/// with its bound. A verified election is refused here: see [`verify_verified_election_data`].
+/// Election `id`'s data, offline: key set, census, log chain with every batch's packages (each
+/// eligible and logged once), exclusion set, partials with their aggregate openings and the
+/// recomputed tally with its bound. Data of another election is refused, so a mirror cannot
+/// substitute one. A verified election is refused here: see [`verify_verified_election_data`].
 pub fn verify_election_data(
     data: &ElectionData,
+    id: &ElectionId,
     trusted: &TrustedWardens,
 ) -> Result<VerifiedOutcome, VerifyError> {
-    verify_inner(data, trusted, None).map(|(o, _)| o)
+    verify_inner(data, id, trusted, None).map(|(o, _)| o)
 }
 
 /// [`verify_election_data`] of a verified election, which also checks the freeze and every
@@ -98,6 +100,7 @@ pub fn verify_election_data(
 /// rest on the wardens.
 pub fn verify_verified_election_data(
     d: &VerifiedElectionData,
+    id: &ElectionId,
     trusted: &TrustedWardens,
     complaints: &dyn ComplaintVerifier,
     validator: Option<&dyn BallotValidator>,
@@ -108,7 +111,7 @@ pub fn verify_verified_election_data(
         validator,
         approved: &BTreeSet::new(),
     };
-    verify_inner(&d.data, trusted, Some(check)).map(|(o, _)| o)
+    verify_inner(&d.data, id, trusted, Some(check)).map(|(o, _)| o)
 }
 
 /// "My ballot was counted": [`verify_verified_election_data`] with the params pinned to
@@ -172,7 +175,7 @@ fn counted_receipt(
     if !expected.verified() {
         return Err(VerifyError::NotVerifiedElection.into());
     }
-    let (outcome, view) = verify_inner(data, trusted, Some(check))?;
+    let (outcome, view) = verify_inner(data, &expected.election_id, trusted, Some(check))?;
     if outcome.state != ElectionState::Finished {
         return Err(ReceiptError::NoTally(outcome.state));
     }
@@ -219,15 +222,11 @@ struct CountedView {
 
 fn verify_inner(
     data: &ElectionData,
+    id: &ElectionId,
     trusted: &TrustedWardens,
     tally: Option<TallyCheck<'_>>,
 ) -> Result<(VerifiedOutcome, Option<CountedView>), VerifyError> {
-    let vks = check_key_set(
-        &data.key_set,
-        &data.organizer_sig,
-        trusted,
-        &data.key_set.params.election_id,
-    )?;
+    let vks = check_key_set(&data.key_set, &data.organizer_sig, trusted, id)?;
     let params = &vks.params;
     let eid = &params.election_id;
     // A CSP election has no census: any census data with it is refused.
@@ -686,7 +685,7 @@ pub async fn verify_election(
     trusted: &TrustedWardens,
 ) -> Result<VerifiedOutcome, SdkError> {
     let data = fetch_election_data(client, id).await?;
-    Ok(verify_election_data(&data, trusted)?)
+    Ok(verify_election_data(&data, id, trusted)?)
 }
 
 /// Fetches everything (ballot proofs too with a `validator`) and runs
@@ -710,7 +709,7 @@ pub async fn verify_verified_election(
         validator,
         approved: &approved,
     };
-    Ok(verify_inner(&d.data, trusted, Some(check)).map(|(o, _)| o)?)
+    Ok(verify_inner(&d.data, id, trusted, Some(check)).map(|(o, _)| o)?)
 }
 
 /// Offline data for [`verify_verified_election_data`] and [`verify_ballot_counted`], holding one

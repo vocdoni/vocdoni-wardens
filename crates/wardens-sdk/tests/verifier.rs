@@ -13,7 +13,7 @@ fn data() -> ElectionData {
 }
 
 fn verify(d: &ElectionData) -> Result<wardens_sdk::VerifiedOutcome, VerifyError> {
-    verify_election_data(d, &election().trusted)
+    verify_election_data(d, &election().params.election_id, &election().trusted)
 }
 
 #[test]
@@ -218,10 +218,10 @@ fn accepts_failed_inconsistent_without_result() {
         d.result.state,
         ElectionState::Failed(FailReason::Inconsistent)
     );
-    let out = verify_election_data(&d, &off.trusted).unwrap();
+    let out = verify_election_data(&d, &off.params.election_id, &off.trusted).unwrap();
     assert!(out.tally.is_empty());
     assert_eq!(out.state, ElectionState::Failed(FailReason::Inconsistent));
-    let verify = |d: &ElectionData| verify_election_data(d, &off.trusted);
+    let verify = |d: &ElectionData| verify_election_data(d, &off.params.election_id, &off.trusted);
 
     // A warden cannot fake the failure: a polynomial-breaking sum fails its aggregate.
     let mut lying = data();
@@ -235,7 +235,7 @@ fn accepts_failed_inconsistent_without_result() {
     lying.result.state = ElectionState::Failed(FailReason::Inconsistent);
     lying.result.result = None;
     assert!(matches!(
-        verify_election_data(&lying, &e.trusted),
+        verify_election_data(&lying, &e.params.election_id, &e.trusted),
         Err(VerifyError::BadAggregate { index: 3, .. })
     ));
 
@@ -253,7 +253,7 @@ fn accepts_failed_inconsistent_without_result() {
     false_claim.result.state = ElectionState::Failed(FailReason::Inconsistent);
     false_claim.result.result = None;
     assert_eq!(
-        verify_election_data(&false_claim, &e.trusted),
+        verify_election_data(&false_claim, &e.params.election_id, &e.trusted),
         Err(VerifyError::FailureNotProven)
     );
 }
@@ -434,7 +434,7 @@ fn rejects_tally_above_max_value_times_counted_bound() {
     assert_eq!(published.tally[0], e.expected_tally[0] + 1000);
     // census_size = 4, Σ K = 5, max_value = 10.
     assert_eq!(
-        verify_election_data(d, &over.trusted),
+        verify_election_data(d, &over.params.election_id, &over.trusted),
         Err(VerifyError::TallyOutOfRange {
             field: 0,
             value: e.expected_tally[0] + 1000,
@@ -477,4 +477,16 @@ fn every_logged_ballot_of_an_unverified_election_is_checked() {
         verify(&missing),
         Err(VerifyError::BatchCountMismatch { .. })
     ));
+}
+
+/// A mirror serving the complete, valid data of another election is refused: the caller names
+/// the election it asked for.
+#[test]
+fn offline_data_of_another_election_is_refused() {
+    let e = election();
+    verify(&data()).unwrap();
+    assert_eq!(
+        verify_election_data(&data(), &[0x77; 32], &e.trusted),
+        Err(VerifyError::WrongElection)
+    );
 }
