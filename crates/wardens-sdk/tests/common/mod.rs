@@ -22,7 +22,7 @@ use wardens_protocol::package::{
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, PARAMS_VERSION, TrustedWardens, census_root,
-    compute_election_id, voter_id, warden_id,
+    compute_election_id, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tags::sig as st;
@@ -83,6 +83,8 @@ pub struct Election {
     pub seeds: Vec<KemSeed>,
     pub trusted: TrustedWardens,
     pub params: ElectionParams,
+    /// The organizer's create signature over the params of the committee `0..NU`.
+    pub organizer_sig: Vec<u8>,
     pub matrix: Matrix,
     pub key_set: ElectionKeySet,
     pub verified: VerifiedKeySet,
@@ -220,6 +222,17 @@ pub fn build_election(last: Last) -> Election {
 /// [`build_election`], in CSP mode with `max_voters` when `csp_max` is set: no census, and each
 /// logged envelope carries a weight-1 credential. The four voters may be over the cap.
 pub fn build_election_with(last: Last, csp_max: Option<u32>) -> Election {
+    build_election_full(last, csp_max, 0)
+}
+
+/// The organizer's election id under a committee of the trusted wardens `first..first + NU`,
+/// complete and consistent, carrying the organizer's signature over the committee `0..NU`: what
+/// a hub and wardens outside the real committee forge (`first > 0`).
+pub fn build_forged_election(first: usize) -> Election {
+    build_election_full(Last::Honest, None, first)
+}
+
+fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Election {
     let mut r = rng(7);
     let organizer = UserSigningKey::generate(&mut r);
     let voters: Vec<UserSigningKey> = (0..4).map(voter_sk).collect();
@@ -262,13 +275,17 @@ pub fn build_election_with(last: Last, csp_max: Option<u32>) -> Election {
         census.clear();
         csp
     });
+    let organizer_sig = sign_create(&params, &organizer, &mut rng(8)).unwrap();
+    params.committee = (first..first + usize::from(NU))
+        .map(|i| warden_id(&warden_sk(i).public_key()))
+        .collect();
     // The fixture counts the log whatever the cap; the verifier is what checks it.
     let mut uncapped = params.clone();
     uncapped.eligibility = Eligibility::Census {
         root: [0; 32],
         size: 100,
     };
-    let wardens: Vec<WardenSigningKey> = (0..usize::from(NU)).map(warden_sk).collect();
+    let wardens: Vec<WardenSigningKey> = (first..first + usize::from(NU)).map(warden_sk).collect();
     let seeds: Vec<KemSeed> = (0..NU).map(|_| KemSeed::generate(&mut r)).collect();
     let keys = (0..NU)
         .map(|i| {
@@ -473,6 +490,7 @@ pub fn build_election_with(last: Last, csp_max: Option<u32>) -> Election {
         .collect();
     let data = ElectionData {
         key_set: key_set.clone(),
+        organizer_sig: organizer_sig.clone(),
         census,
         log,
         batches,
@@ -491,6 +509,7 @@ pub fn build_election_with(last: Last, csp_max: Option<u32>) -> Election {
         seeds,
         trusted,
         params,
+        organizer_sig,
         matrix,
         key_set,
         verified,
@@ -608,4 +627,115 @@ pub fn static_routes(routes: HashMap<String, (u16, Vec<u8>)>) -> Handler {
             .cloned()
             .unwrap_or((404, b"not found".to_vec()))
     })
+}
+
+/// Batch requests a [`serve_election`] hub answered.
+pub type Fetches = Arc<std::sync::atomic::AtomicUsize>;
+
+/// A hub serving `data` (and a verified election's `evidence`) on every read route, with
+/// `organizer_sig` in `GET /election`. Counts the batch requests.
+pub async fn serve_election(
+    data: &ElectionData,
+    evidence: Option<&wardens_sdk::TallyEvidence>,
+) -> (String, Fetches) {
+    use wardens_protocol::wire::{
+        BatchPackagesResponse, BatchResponse, CensusResponse, ComplaintResponse, ElectionInfo,
+        FreezeResponse, FreezeSummary, LogResponse, ManifestResponse, ReadyResponse, encode,
+        routes,
+    };
+    let id = data.key_set.params.election_id;
+    let mut m: HashMap<String, (u16, Vec<u8>)> = HashMap::new();
+    let mut put = |path: String, body: Vec<u8>| {
+        m.insert(format!("GET {path}"), (200, body));
+    };
+    let info = ElectionInfo {
+        params: data.key_set.params.clone(),
+        organizer_sig: data.organizer_sig.clone(),
+        state: data.result.state,
+        key_set: Some(data.key_set.clone()),
+        batch_count: data.log.len() as u32,
+        log_head: data.log.last().map(|e| e.log_head),
+        close_sig: None,
+    };
+    put(routes::election(&id), encode(&info).unwrap());
+    put(
+        routes::manifest(&id),
+        encode(&ManifestResponse {
+            manifest: data.manifest.clone(),
+        })
+        .unwrap(),
+    );
+    put(
+        routes::log(&id),
+        encode(&LogResponse {
+            entries: data.log.clone(),
+        })
+        .unwrap(),
+    );
+    put(
+        routes::census(&id),
+        encode(&CensusResponse {
+            census: data.census.clone(),
+        })
+        .unwrap(),
+    );
+    put(routes::exclusions(&id), encode(&data.exclusions).unwrap());
+    put(routes::result(&id), encode(&data.result).unwrap());
+    for (entry, envelopes) in data.log.iter().zip(&data.batches) {
+        let n = entry.batch_no;
+        let full = BatchResponse {
+            entry: entry.clone(),
+            envelopes: envelopes.clone(),
+        };
+        let bare = BatchPackagesResponse {
+            entry: entry.clone(),
+            envelopes: envelopes
+                .iter()
+                .map(|e| BallotEnvelope {
+                    validity_proof: None,
+                    ..e.clone()
+                })
+                .collect(),
+        };
+        put(routes::batch(&id, n), encode(&full).unwrap());
+        put(routes::batch_packages(&id, n), encode(&bare).unwrap());
+    }
+    let freeze = FreezeResponse {
+        summary: evidence
+            .and_then(|e| e.request.as_ref())
+            .map(FreezeSummary::of),
+        certificate: evidence.and_then(|e| e.certificate.clone()),
+    };
+    put(routes::freeze(&id), encode(&freeze).unwrap());
+    if let Some(ev) = evidence {
+        for r in ev.request.iter().flat_map(|r| &r.readys) {
+            let resp = ReadyResponse {
+                ready: r.clone(),
+                complete: true,
+            };
+            put(routes::ready(&id, r.index), encode(&resp).unwrap());
+        }
+        for ((index, digest), proof) in &ev.complaints {
+            let resp = ComplaintResponse {
+                index: *index,
+                digest: *digest,
+                proof: proof.clone(),
+            };
+            put(
+                routes::complaint(&id, *index, digest),
+                encode(&resp).unwrap(),
+            );
+        }
+    }
+    let fetches: Fetches = Arc::default();
+    let counter = fetches.clone();
+    let prefix = format!("{}/batches/", routes::election(&id));
+    let inner = static_routes(m);
+    let handler: Handler = Arc::new(move |meth, path, body| {
+        if path.starts_with(&prefix) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        inner(meth, path, body)
+    });
+    (serve(handler).await, fetches)
 }

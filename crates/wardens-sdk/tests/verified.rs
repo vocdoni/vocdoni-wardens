@@ -28,7 +28,7 @@ use wardens_protocol::package::{
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
-    census_root, compute_election_id, voter_id, warden_id,
+    census_root, compute_election_id, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
@@ -38,7 +38,8 @@ use wardens_protocol::tally::{
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
 use wardens_sdk::{
-    ElectionData, TallyEvidence, VerifiedElectionData, VerifyError, verify_election_data,
+    ElectionData, HubClient, SdkError, TallyEvidence, VerifiedElectionData, VerifyError,
+    fetch_verified_key_set, verify_election_data, verify_verified_election,
     verify_verified_election_data,
 };
 
@@ -76,6 +77,7 @@ impl BallotValidator for TagValidator {
 }
 
 struct Fixture {
+    organizer: UserSigningKey,
     params: ElectionParams,
     trusted: TrustedWardens,
     data: VerifiedElectionData,
@@ -91,6 +93,9 @@ enum Variant {
     Empty,
     /// Batch 1 also holds a signed package of a voter outside the census.
     Outsider,
+    /// The organizer's id and signature over a complete election run by trusted wardens 2..5,
+    /// not the signed committee 0..3.
+    Forged,
 }
 
 /// Voter 3's census weight (the others weigh 1).
@@ -139,7 +144,13 @@ fn build(variant: Variant) -> Fixture {
             .map(|i| warden_id(&warden_sk(i).public_key()))
             .collect(),
     };
-    let wardens: Vec<_> = (0..usize::from(NU)).map(warden_sk).collect();
+    let mut params = params;
+    let organizer_sig = sign_create(&params, &organizer, &mut rng(12)).unwrap();
+    let first = if variant == Variant::Forged { 2 } else { 0 };
+    params.committee = (first..first + usize::from(NU))
+        .map(|i| warden_id(&warden_sk(i).public_key()))
+        .collect();
+    let wardens: Vec<_> = (first..first + usize::from(NU)).map(warden_sk).collect();
     let seeds: Vec<KemSeed> = (0..NU).map(|_| KemSeed::generate(&mut r)).collect();
     let keys = (1..=NU)
         .map(|i| {
@@ -354,6 +365,7 @@ fn build(variant: Variant) -> Fixture {
         .collect();
     let data = ElectionData {
         key_set,
+        organizer_sig,
         census,
         log,
         batches,
@@ -375,6 +387,7 @@ fn build(variant: Variant) -> Fixture {
         },
     };
     Fixture {
+        organizer,
         params,
         trusted,
         data: VerifiedElectionData {
@@ -751,4 +764,57 @@ fn an_empty_counted_set_gives_a_zero_tally_without_partials() {
         check(&honest),
         Err(VerifyError::Tally(TallyError::NotEnoughPartials))
     );
+}
+
+/// The voter's key-set fetch and the verified-election verifier against a hub at `url`.
+async fn online(
+    f: &Fixture,
+    url: &str,
+) -> (
+    Result<(), SdkError>,
+    Result<wardens_sdk::VerifiedOutcome, SdkError>,
+) {
+    let id = f.params.election_id;
+    let c = HubClient::new(url, std::time::Duration::from_secs(30)).unwrap();
+    let keys = fetch_verified_key_set(&c, &id, &f.trusted)
+        .await
+        .map(|_| ());
+    let out = verify_verified_election(&c, &id, &f.trusted, &f.complaints, None).await;
+    (keys, out)
+}
+
+#[tokio::test]
+async fn a_forged_committee_under_the_real_id_is_refused() {
+    let real = fixture();
+    let forged = build(Variant::Forged);
+    let id = real.params.election_id;
+    assert_eq!(forged.params.election_id, id);
+    assert_ne!(forged.params.committee, real.params.committee);
+    let refused = |r: Result<wardens_sdk::VerifiedOutcome, VerifyError>| {
+        matches!(r, Err(VerifyError::OrganizerSignature(_)))
+    };
+    let offline = |d: &VerifiedElectionData| {
+        verify_verified_election_data(d, &forged.trusted, &forged.complaints, None)
+    };
+    assert!(refused(offline(&forged.data)));
+    let (url, _) = common::serve_election(&forged.data.data, Some(&forged.data.evidence)).await;
+    let (keys, out) = online(&forged, &url).await;
+    assert!(matches!(
+        keys,
+        Err(SdkError::Verify(VerifyError::OrganizerSignature(_)))
+    ));
+    assert!(matches!(
+        out,
+        Err(SdkError::Verify(VerifyError::OrganizerSignature(_)))
+    ));
+
+    // The signature is the only thing missing: signed over the forged params, all of it passes.
+    let mut signed = forged.data.clone();
+    signed.data.organizer_sig =
+        sign_create(&forged.params, &forged.organizer, &mut rng(13)).unwrap();
+    assert_eq!(offline(&signed).unwrap().tally, vec![2]);
+    let (url, _) = common::serve_election(&signed.data, Some(&signed.evidence)).await;
+    let (keys, out) = online(&forged, &url).await;
+    keys.unwrap();
+    assert_eq!(out.unwrap().tally, vec![2]);
 }

@@ -89,6 +89,10 @@ pub enum VerifyError {
         position: u32,
         error: wardens_protocol::wire::AdmissionError,
     },
+    /// The organizer's create signature does not cover the served params: they, and with them
+    /// the committee and θ, are not the organizer's (SPEC.md "Who is trusted for what").
+    #[error("params are not signed by the organizer: {0}")]
+    OrganizerSignature(ParamsError),
 }
 
 /// Why a logged receipt package is not counted.

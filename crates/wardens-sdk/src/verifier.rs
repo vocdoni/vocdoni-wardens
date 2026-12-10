@@ -8,7 +8,7 @@ use wardens_protocol::admission::{Eligible, check_eligibility, check_proof};
 use wardens_protocol::batch::{
     CustodyCertificate, LogEntryInfo, batch_digest, verify_cert_in_log, verify_log,
 };
-use wardens_protocol::ceremony::ElectionKeySet;
+use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet};
 use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry, check_entry};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
@@ -32,6 +32,8 @@ use crate::error::{NotCounted, ReceiptError, SdkError, VerifyError};
 #[derive(Clone, Debug)]
 pub struct ElectionData {
     pub key_set: ElectionKeySet,
+    /// The organizer's create signature over `key_set.params`, as in `ElectionInfo`.
+    pub organizer_sig: Vec<u8>,
     /// Empty in CSP mode, which has no census.
     pub census: Vec<CensusEntry>,
     pub log: Vec<LogEntryInfo>,
@@ -220,10 +222,12 @@ fn verify_inner(
     trusted: &TrustedWardens,
     tally: Option<TallyCheck<'_>>,
 ) -> Result<(VerifiedOutcome, Option<CountedView>), VerifyError> {
-    let vks = data
-        .key_set
-        .verify(trusted, None)
-        .map_err(VerifyError::KeySet)?;
+    let vks = check_key_set(
+        &data.key_set,
+        &data.organizer_sig,
+        trusted,
+        &data.key_set.params.election_id,
+    )?;
     let params = &vks.params;
     let eid = &params.election_id;
     // A CSP election has no census: any census data with it is refused.
@@ -353,6 +357,25 @@ fn verify_inner(
         }
         other => Err(VerifyError::NotVerifiable(other)),
     }
+}
+
+/// The key set of election `id` against `trusted`, and its params against the organizer's create
+/// signature: the id binds only the organizer key and nonce, so without the signature the hub
+/// could choose the committee and θ (SPEC.md "Who is trusted for what").
+pub(crate) fn check_key_set(
+    key_set: &ElectionKeySet,
+    organizer_sig: &[u8],
+    trusted: &TrustedWardens,
+    id: &ElectionId,
+) -> Result<VerifiedKeySet, VerifyError> {
+    let vks = key_set.verify(trusted, None).map_err(VerifyError::KeySet)?;
+    if vks.params.election_id != *id {
+        return Err(VerifyError::WrongElection);
+    }
+    vks.params
+        .verify_create_sig(organizer_sig)
+        .map_err(VerifyError::OrganizerSignature)?;
+    Ok(vks)
 }
 
 /// The logged packages, checked against the log and the census. Parsed packages are not kept:
@@ -909,6 +932,7 @@ async fn fetch_data(
     };
     let data = ElectionData {
         key_set,
+        organizer_sig: info.organizer_sig,
         census,
         log,
         batches,

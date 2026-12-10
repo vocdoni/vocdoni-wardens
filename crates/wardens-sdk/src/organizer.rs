@@ -200,10 +200,8 @@ impl Organizer {
                 return Err(SdkError::ElectionFailed(info.state));
             }
             if let Some(key_set) = info.key_set {
-                let vks = key_set.verify(trusted, None).map_err(VerifyError::KeySet)?;
-                if vks.params.election_id != *id {
-                    return Err(VerifyError::WrongElection.into());
-                }
+                let vks =
+                    crate::verifier::check_key_set(&key_set, &info.organizer_sig, trusted, id)?;
                 let expected = self.created.lock().ok().and_then(|m| m.get(id).cloned());
                 if expected.is_some_and(|p| p != vks.params) {
                     return Err(VerifyError::ParamsMismatch.into());

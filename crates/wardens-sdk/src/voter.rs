@@ -42,10 +42,7 @@ pub async fn fetch_verified_key_set_with_policy(
 ) -> Result<VerifiedKeySet, SdkError> {
     let info = client.election(id).await?;
     let key_set = info.key_set.ok_or(SdkError::KeySetNotReady)?;
-    let vks = key_set.verify(trusted, None).map_err(VerifyError::KeySet)?;
-    if vks.params.election_id != *id {
-        return Err(VerifyError::WrongElection.into());
-    }
+    let vks = crate::verifier::check_key_set(&key_set, &info.organizer_sig, trusted, id)?;
     if vks.params.theta < 2 && !policy.allow_theta_one {
         return Err(VerifyError::ThetaBelowTwo {
             theta: vks.params.theta,
