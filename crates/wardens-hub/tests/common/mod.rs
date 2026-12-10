@@ -218,7 +218,11 @@ impl Http {
         decode(&b).unwrap()
     }
 
-    pub async fn post_ok<T: DeserializeOwned + Serialize, B: Serialize>(&self, path: &str, body: &B) -> T {
+    pub async fn post_ok<T: DeserializeOwned + Serialize, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> T {
         let (s, b) = self.post(path, encode(body).unwrap()).await;
         assert_eq!(s, 200, "POST {path}: {:?}", decode::<ApiError>(&b));
         decode(&b).unwrap()
