@@ -461,7 +461,7 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `HUB_SCHEMA_VERSION` | 14 | `wardens_hub::store` | The hub database (`PRAGMA user_version`) |
-| `NODE_SCHEMA_VERSION` | 10 | `wardens_node::store` | The warden database (`PRAGMA user_version`) |
+| `NODE_SCHEMA_VERSION` | 11 | `wardens_node::store` | The warden database (`PRAGMA user_version`) |
 
 A binary refuses a database of any other schema version, so a new release starts from a new data
 directory ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
@@ -703,7 +703,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | In a verified election, exclude an honest package | An exclusion needs a valid complaint proof, which an honest package does not have; hub, wardens and verifiers check every complaint |
 | Count a wrong sum, in any election | The hub and every verifier check each published aggregate against the commitment sum of the counted set they rebuild from the log; another opening of the same commitments needs an MSIS solution (see [Security contract](#151-security-contract)) |
 | Replay a voter's earlier package after a re-vote | Every warden refuses a batch with a package digest or `(voter_id, nonce)` already in its stored log, and a package logged late still loses to the voter's later `cast_at` ([Ballot order](#64-ballot-order)) |
-| Keep custody open past the window | Every warden acks no offer outside `[start − 60 s, end + 60 s]` of its own clock, and refuses a package whose `cast_at` is outside `[start, end + CLOCK_SKEW]` |
+| Keep custody open past the window | Every warden acks no offer outside `[start − 60 s, end + 60 s]` of its own clock, except, after `end + 60 s`, an offer whose every package it validated in an offer before then (re-admission of a held package, [Admission-time complaints](#721-admission-time-complaints)); and it refuses a package whose `cast_at` is outside `[start, end + CLOCK_SKEW]` |
 
 | A misbehaving hub can | Effect |
 |---|---|
@@ -854,7 +854,14 @@ it is in a re-admission offer takes it out of that offer before any commit, so a
 both rejected and logged; one arriving after the commit makes it an exclusion at the freeze.
 
 A held package without a valid complaint after `quarantine_timeout` (2 min) is offered again. It
-stays held until the transaction that logs it. Re-admission never holds up the batch queue: the
+stays held until the transaction that logs it. A re-admission may come after `end + 60 s`, when a
+warden acks no new ballot: each warden persists the digests of the packages that passed its custody
+checks in an offer before `end + 60 s` and are not committed yet (at most 65,536 per election; a
+committed package leaves the set, and destruction empties it), and after that deadline acks an
+offer only if it validated every package of it. A ballot NACKed shortly before `end` is so still
+re-admitted, also across a warden restart, while a package first offered after the deadline is
+refused. A warden that was offline at the first offer does not ack its late re-admission, so it
+needs q wardens that saw it in time. Re-admission never holds up the batch queue: the
 worker makes one re-admission offer per step, a window cut by count (`max_batch`) and bytes (48 MiB)
 or one package alone, the two queues in turn, and serves a queued batch between two offers, so an
 honest batch waits at most one re-admission offer whatever the number of held packages. Each tick
@@ -1853,7 +1860,7 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 `--max-live-elections` (1,000) cap the elections not yet finished or failed. Elections are created
 through `wardens-sdk`; there is no CLI for that besides the simulator.
 
-Both databases carry a schema version (`PRAGMA user_version`: 14 for the hub, 10 for a warden),
+Both databases carry a schema version (`PRAGMA user_version`: 14 for the hub, 11 for a warden),
 and a binary refuses any other version: a new release starts from a new data directory. A new hub
 database uses 16 KiB pages. The protocol version (7), the params version (5), the package version
 (7) and the envelope version (1) are checked the same way: a session, an election or a package of

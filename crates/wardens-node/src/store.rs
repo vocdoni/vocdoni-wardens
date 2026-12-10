@@ -146,6 +146,14 @@ CREATE TABLE IF NOT EXISTS quarantine (
     bytes       BLOB NOT NULL,
     PRIMARY KEY (election_id, pkg_digest)
 ) STRICT;
+-- Packages that passed this warden's custody checks in an offer before end + CLOSE_SKEW and are
+-- not committed yet: after that deadline only offers of these are acked (SPEC.md "Custody").
+CREATE TABLE IF NOT EXISTS validated (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    PRIMARY KEY (election_id, pkg_digest)
+) STRICT, WITHOUT ROWID;
+
 CREATE TRIGGER IF NOT EXISTS complaints_proof_once BEFORE UPDATE ON complaints
 WHEN OLD.proof IS NOT NULL AND NEW.proof IS NOT OLD.proof
 BEGIN SELECT RAISE(ABORT, 'a complaint proof is written once'); END;
@@ -191,7 +199,7 @@ pub enum StoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 10;
+pub const NODE_SCHEMA_VERSION: i64 = 11;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
 /// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration).
@@ -803,6 +811,67 @@ pub fn mark_destroyed(conn: &Connection, eid: &ElectionId) -> Result<(), StoreEr
         "UPDATE elections SET secrets_destroyed = 1 WHERE election_id = ?1",
         params![eid.as_slice()],
     )?;
+    conn.execute(
+        "DELETE FROM validated WHERE election_id = ?1",
+        params![eid.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Most uncommitted validated packages kept per election: well above what an honest hub holds
+/// for re-admission (`max_quarantine + max_parked`), so only an attack fills it.
+pub const MAX_VALIDATED: i64 = 1 << 16;
+
+/// Records packages that passed custody before `end + CLOSE_SKEW`, up to [`MAX_VALIDATED`] per
+/// election; one over it is not recorded, so only its late re-admission is refused.
+pub fn record_validated(
+    conn: &Connection,
+    eid: &ElectionId,
+    digests: &[Digest],
+) -> Result<(), StoreError> {
+    let mut held: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM validated WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))?;
+    let mut insert = conn.prepare_cached(
+        "INSERT OR IGNORE INTO validated (election_id, pkg_digest) VALUES (?1, ?2)",
+    )?;
+    for d in digests {
+        if held >= MAX_VALIDATED {
+            break;
+        }
+        held += i64::try_from(insert.execute(params![eid.as_slice(), d.as_slice()])?)
+            .map_err(|_| StoreError::Corrupt("validated"))?;
+    }
+    Ok(())
+}
+
+/// True if every digest passed custody here before `end + CLOSE_SKEW` and is not committed.
+pub fn all_validated(
+    conn: &Connection,
+    eid: &ElectionId,
+    digests: &[Digest],
+) -> Result<bool, StoreError> {
+    let mut known =
+        conn.prepare_cached("SELECT 1 FROM validated WHERE election_id = ?1 AND pkg_digest = ?2")?;
+    for d in digests {
+        if !known.exists(params![eid.as_slice(), d.as_slice()])? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A committed batch's packages need no late re-admission: they leave `validated`.
+fn forget_validated(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM validated WHERE election_id = ?1 AND pkg_digest IN
+             (SELECT pkg_digest FROM packages WHERE election_id = ?1 AND batch_no = ?2)",
+        params![eid.as_slice(), n],
+    )?;
     Ok(())
 }
 
@@ -1181,6 +1250,7 @@ pub fn mark_committed(
          WHERE election_id = ?1 AND batch_no = ?2 AND d_b = ?3 AND committed = 0",
         params![eid.as_slice(), n, d_b.as_slice(), log_head.as_slice()],
     )?;
+    forget_validated(&tx, eid, n)?;
     tx.commit()?;
     Ok(marked == 1)
 }
@@ -1233,6 +1303,7 @@ pub fn store_committed(
             voters,
         )?;
     }
+    forget_validated(&tx, eid, n)?;
     tx.commit()?;
     Ok(())
 }
