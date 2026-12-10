@@ -64,7 +64,7 @@ pub(crate) fn hedge(mix: &[u8; 32], domain: u8) -> Result<[u8; 32], ConfigError>
     let mut os = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *os).map_err(ConfigError::Entropy)?;
     Ok(wardens_crypto::h_secret(
-        "stark-hedge",
+        wardens_protocol::tags::hash::STARK_HEDGE,
         &[&*os, mix, &[domain]],
     ))
 }
