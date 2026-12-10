@@ -1,4 +1,4 @@
-//! D7.7 independent verification (offline) and AC-E10 unit level.
+//! Independent verification of unverified elections, offline.
 mod common;
 use common::*;
 use wardens_crypto::Fp;

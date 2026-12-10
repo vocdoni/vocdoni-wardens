@@ -161,8 +161,8 @@ pub enum SdkError {
 
 impl SdkError {
     /// Busy, insufficient custody, a stopping hub and connection errors are worth retrying
-    /// (D6.6), and so is a 502, 503 or 504 without an `ApiError` body, as a proxy or a hub
-    /// answering with a code this build does not know sends.
+    /// (SPEC.md "What if wardens are down?"), and so is a 502, 503 or 504 without an `ApiError`
+    /// body, as a proxy or a hub answering with a code this build does not know sends.
     pub fn is_retryable(&self) -> bool {
         match self {
             SdkError::Transport(_) => true,

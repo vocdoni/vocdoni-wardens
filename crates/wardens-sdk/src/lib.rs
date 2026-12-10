@@ -1,8 +1,11 @@
-//! Consumer SDK of the wardens PoC: organizer, voter, sequencer and verifier
-//! clients (spec D5.1, D5.5, D6.1, D6.9, D7.7).
+//! Consumer SDK of the wardens PoC: organizer, voter, sequencer and verifier clients (SPEC.md
+//! "One election, step by step").
 //!
-//! Every check is made against a locally configured [`wardens_protocol::params::TrustedWardens`];
-//! nothing the hub returns is trusted without verification.
+//! Key sets, params, certificates, logs, tallies and complaints are checked against a locally
+//! configured [`wardens_protocol::params::TrustedWardens`] and the organizer's signature. What
+//! the hub says about a submitted package is taken as stated, since the hub may censor: the
+//! sequencer's `quarantined` and `refused` lists and the `Quarantined` and `Rejected` statuses
+//! (a rejection's complaint can be checked with [`verify_rejection`]).
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),

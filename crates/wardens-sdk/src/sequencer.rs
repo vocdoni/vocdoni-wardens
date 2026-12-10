@@ -1,4 +1,4 @@
-//! Sequencer side (D6.1, D6.9): submit batches and verify the returned certificate locally.
+//! Sequencer side: submit batches and verify the returned certificate locally.
 use std::time::Duration;
 
 use wardens_protocol::batch::{batch_digest, log_head_next, package_digests, verify_cert_in_log};

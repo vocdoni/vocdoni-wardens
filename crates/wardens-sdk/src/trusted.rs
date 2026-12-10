@@ -1,4 +1,4 @@
-//! Local trust anchor: the warden list file (D2).
+//! Local trust anchor: the warden list file (SPEC.md "Registry and trusted list").
 use std::path::Path;
 
 use wardens_protocol::params::{TrustedWardens, parse_warden_list};

@@ -1,4 +1,4 @@
-//! AC-E18 unit level: a voter refuses any key set that fails local verification.
+//! A voter refuses any key set that fails local verification.
 mod common;
 use std::collections::HashMap;
 use std::time::Duration;
