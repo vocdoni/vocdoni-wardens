@@ -131,6 +131,10 @@ pub struct AppInner {
     pub complaint_checks: Arc<tokio::sync::Semaphore>,
     /// Complaints being checked, so the same one is not checked twice at once.
     pub complaints_in_flight: sessions::ComplaintsInFlight,
+    /// Request bodies being read or admitted, hub-wide, in KiB (`HubConfig::body_budget`).
+    pub body_budget: Arc<tokio::sync::Semaphore>,
+    /// Seats for the HTTP reads that build large responses (census, log, batches).
+    pub heavy_reads: Arc<tokio::sync::Semaphore>,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
     organizers: Option<std::collections::HashSet<Vec<u8>>>,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
@@ -208,7 +212,7 @@ impl AppState {
         let id = *eid;
         let loaded = self
             .db
-            .read(move |c| {
+            .query(move |c| {
                 let Some(e) = store::load_election(c, &id)? else {
                     return Ok(None);
                 };
@@ -265,15 +269,18 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             )
         })
         .collect();
-    let conn = tokio::task::spawn_blocking(move || {
+    let (conn, readers) = tokio::task::spawn_blocking(move || {
         let mut conn = store::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         store::sync_wardens(&mut conn, &rows)?;
-        Ok::<_, store::HubStoreError>(conn)
+        let readers = (0..store::READ_CONNECTIONS)
+            .map(|_| store::open_reader(&path))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, store::HubStoreError>((conn, readers))
     })
     .await
     .map_err(|e| HubError::Join(e.to_string()))??;
-    let db = Db::new(conn, dead.flag.clone());
+    let db = Db::with_readers(conn, readers, dead.flag.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let addr = listener.local_addr()?;
     let validator = config
@@ -284,7 +291,12 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let complaint_checks = Arc::new(tokio::sync::Semaphore::new(
         wardens_protocol::parallel::threads(wardens_protocol::validator::MAX_PROOF_THREADS),
     ));
+    let body_budget = Arc::new(tokio::sync::Semaphore::new(
+        (config.body_budget / 1024).max(wardens_protocol::wire::MAX_BODY_BYTES / 1024),
+    ));
     let app = AppState(Arc::new(AppInner {
+        body_budget,
+        heavy_reads: Arc::new(tokio::sync::Semaphore::new(api::HEAVY_READS)),
         transfers,
         complaint_checks,
         complaints_in_flight: Default::default(),

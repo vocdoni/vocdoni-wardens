@@ -596,6 +596,16 @@ impl Worker {
             .db
             .read(move |c| {
                 let mut dups = store::digest_or_nonce_in_log(c, &eid, &digests, &voter_nonces)?;
+                // Nor is a package reusing the nonce of one ever quarantined (SPEC.md "Seed and
+                // malformed claims").
+                for (pos, (d, (v, n))) in digests.iter().zip(&voter_nonces).enumerate() {
+                    let p = u32::try_from(pos).unwrap_or(u32::MAX);
+                    if !dups.iter().any(|(q, _)| *q == p)
+                        && store::nonce_in_quarantine(c, &eid, v, n, d)?
+                    {
+                        dups.push((p, AdmissionError::ReusedNonce));
+                    }
+                }
                 // A package ever quarantined is not submitted again (re-admission is the hub's).
                 if verified {
                     for (pos, d) in digests.iter().enumerate() {
@@ -614,6 +624,7 @@ impl Worker {
                 }
                 // The voter cap, here only: this worker offers one batch at a time, so the log
                 // and the held packages it counts cannot change under it.
+                dups.sort_by_key(|(p, _)| *p);
                 if dups.is_empty() {
                     dups = store::cap_refusals(c, &eid, &voters, cap)?;
                 }

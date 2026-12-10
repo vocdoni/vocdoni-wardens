@@ -766,7 +766,7 @@ async fn check_complaint(
     };
     let (proof, loaded) = match app
         .db
-        .read(move |c| {
+        .query(move |c| {
             let loaded = (|| -> Result<Loaded, crate::store::HubStoreError> {
                 if crate::store::is_banned(c, &eid, index)? {
                     return Ok(Loaded::Banned);
@@ -871,7 +871,7 @@ async fn terminal_or_missing(app: &AppState, eid: &ElectionId) -> HubToWarden {
     let eid = *eid;
     match app
         .db
-        .read(move |c| crate::store::election_state(c, &eid))
+        .query(move |c| crate::store::election_state(c, &eid))
         .await
     {
         Ok(Some(state)) => HubToWarden::Error {

@@ -1714,6 +1714,60 @@ pub fn digest_or_nonce_in_log(
     Ok(out)
 }
 
+/// True if `(voter, nonce)` was ever quarantined under a digest other than `digest`: a package
+/// reusing the nonce and ciphertexts of a held or rejected one would make every honest warden
+/// publish that one's seed (SPEC.md "Seed and malformed claims").
+pub fn nonce_in_quarantine(
+    conn: &Connection,
+    eid: &ElectionId,
+    voter: &VoterId,
+    nonce: &[u8; 32],
+    digest: &Digest,
+) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM quarantine WHERE election_id = ?1 AND voter_id = ?2 AND nonce = ?3
+             AND pkg_digest != ?4",
+        )?
+        .exists(params![
+            eid.as_slice(),
+            voter.as_slice(),
+            nonce.as_slice(),
+            digest.as_slice()
+        ])?)
+}
+
+/// One envelope of a submitted batch, read from its package header before admission.
+pub struct ReplayKey {
+    pub position: u32,
+    pub digest: Digest,
+    pub voter_id: VoterId,
+    pub nonce: [u8; 32],
+}
+
+/// Positions of a submitted batch that repeat a logged or ever-quarantined package
+/// (`DuplicatePackage`) or its `(voter_id, nonce)` (`ReusedNonce`): refused before any signature
+/// or proof check. The worker's check before the offer stays authoritative.
+pub fn replay_refusals(
+    conn: &Connection,
+    eid: &ElectionId,
+    keys: &[ReplayKey],
+) -> Result<Vec<(u32, AdmissionError)>, HubStoreError> {
+    let mut out = Vec::new();
+    for k in keys {
+        let (d, v, n) = (&[k.digest], &[(k.voter_id, k.nonce)], &k.nonce);
+        let logged = digest_or_nonce_in_log(conn, eid, d, v)?;
+        if let Some((_, e)) = logged.first() {
+            out.push((k.position, *e));
+        } else if in_quarantine(conn, eid, &k.digest)? {
+            out.push((k.position, AdmissionError::DuplicatePackage));
+        } else if nonce_in_quarantine(conn, eid, &k.voter_id, n, &k.digest)? {
+            out.push((k.position, AdmissionError::ReusedNonce));
+        }
+    }
+    Ok(out)
+}
+
 /// Voter ids holding a slot of the voter cap: the log's, and those of held packages whose voter
 /// has nothing logged (SPEC.md "Voter cap"). A slot of a held package is freed when it is
 /// rejected or dropped and its voter has no other logged or held package.
@@ -2469,20 +2523,112 @@ pub fn is_rejected(conn: &Connection, eid: &ElectionId, index: u8) -> Result<boo
 
 // ------------------------------------------------------------------ async wrapper
 
-/// The hub's single connection behind a mutex, used only inside `spawn_blocking`. After the
+/// Read-only connections that serve HTTP reads beside the writer.
+pub const READ_CONNECTIONS: usize = 4;
+
+/// Opens a read-only connection to the hub DB (WAL lets it read beside the writer).
+pub fn open_reader(path: &std::path::Path) -> Result<Connection, HubStoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    Ok(conn)
+}
+
+/// A read-only connection out of the pool, back in it on drop.
+struct Lent<'a> {
+    conn: Option<Connection>,
+    pool: &'a Readers,
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            self.pool
+                .idle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(c);
+        }
+    }
+}
+
+/// Idle read-only connections and the permits that hand them out.
+struct Readers {
+    idle: Mutex<Vec<Connection>>,
+    permits: tokio::sync::Semaphore,
+}
+
+/// The hub's single writing connection behind a mutex, and a small pool of read-only ones for
+/// the HTTP routes (SPEC.md "Sizing under load"), used only inside `spawn_blocking`. After the
 /// dead flag is set (kill, crash point, shutdown) every write is refused.
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<Readers>>,
     dead: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Db {
+    /// Every read on the writer's connection.
     pub fn new(conn: Connection, dead: Arc<std::sync::atomic::AtomicBool>) -> Db {
         Db {
             conn: Arc::new(Mutex::new(conn)),
+            readers: None,
             dead,
         }
+    }
+
+    /// [`Db::new`] with `readers` serving [`Db::query`].
+    pub fn with_readers(
+        conn: Connection,
+        readers: Vec<Connection>,
+        dead: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Db {
+        let n = readers.len();
+        Db {
+            readers: (n > 0).then(|| {
+                Arc::new(Readers {
+                    idle: Mutex::new(readers),
+                    permits: tokio::sync::Semaphore::new(n),
+                })
+            }),
+            ..Db::new(conn, dead)
+        }
+    }
+
+    /// A read on a read-only connection, which sees the last committed state and never waits
+    /// for the writer; on the writer's connection when the pool is empty.
+    pub async fn query<T, F>(&self, f: F) -> Result<T, HubError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, HubStoreError> + Send + 'static,
+    {
+        let Some(readers) = self.readers.clone() else {
+            return self.read(f).await;
+        };
+        let Ok(permit) = readers.permits.acquire().await else {
+            return Err(HubError::Stopped);
+        };
+        let pool = readers.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            // A permit guarantees an idle connection; the guard returns it even on unwind.
+            let lent = Lent {
+                conn: pool.idle.lock().unwrap_or_else(|p| p.into_inner()).pop(),
+                pool: &pool,
+            };
+            let conn = lent
+                .conn
+                .as_ref()
+                .ok_or(HubError::Store(HubStoreError::Corrupt("reader pool")))?;
+            f(conn).map_err(HubError::from)
+        })
+        .await
+        .map_err(|e| HubError::Join(e.to_string()))?;
+        drop(permit);
+        r
     }
 
     /// Runs a read-only closure on the blocking pool.

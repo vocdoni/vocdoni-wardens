@@ -248,15 +248,18 @@ async fn admission_errors_are_specific() {
         .post_err(&routes::batches(&org.eid()), &org.batch(vec![reused]))
         .await;
     assert_eq!(e.batch_errors, vec![(0, AdmissionError::ReusedNonce)]);
-    // The path id must equal the body id.
+    // The path id must equal the body id; an unknown path id is refused before the body.
+    let b = org.ballot(&vks, 1, &[1, 1]);
+    let batch = org.batch(vec![b]);
+    let mut other = Org::new(33, &ElectionSpec::new(3, 2, 2, 2, 3));
+    c.ready(&mut other).await;
     let (s, e) = c
         .http
-        .post_err(&routes::batches(&[1u8; 32]), &{
-            let b = org.ballot(&vks, 1, &[1, 1]);
-            org.batch(vec![b])
-        })
+        .post_err(&routes::batches(&other.eid()), &batch)
         .await;
     assert_eq!((s, e.code), (400, ErrorCode::BadRequest));
+    let (s, e) = c.http.post_err(&routes::batches(&[1u8; 32]), &batch).await;
+    assert_eq!((s, e.code), (404, ErrorCode::NotFound));
     c.kill().await;
 }
 
@@ -326,18 +329,16 @@ async fn raw_post(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn body_over_64_mib_and_batch_over_max_are_rejected_before_parsing() {
-    let dir = tmpdir("api_limits");
-    let mut cfg = hub_config(&dir, 3);
-    cfg.max_batch = 2;
-    let hub = start_hub(cfg).await;
-    let http = Http::new(hub.addr);
-    let eid = [0x5Au8; 32];
+    let c = Cluster::start("api_limits", 3, |cfg| cfg.max_batch = 2).await;
+    let mut org = Org::new(13, &ElectionSpec::new(3, 2, 2, 1, 3));
+    c.ready(&mut org).await;
+    let (hub, http, eid) = (&c, c.http.clone(), org.eid());
 
     // A declared length over 64 MiB, and a chunked body that grows past it: both 413
     // BodyTooLarge before any decoding.
     for chunked in [false, true] {
         let (s, b) = raw_post(
-            hub.addr,
+            hub.addr(),
             &routes::batches(&eid),
             &eid,
             MAX_BODY_BYTES + 1,
@@ -349,7 +350,7 @@ async fn body_over_64_mib_and_batch_over_max_are_rejected_before_parsing() {
             (413, ErrorCode::BodyTooLarge)
         );
         let (s, b) = raw_post(
-            hub.addr,
+            hub.addr(),
             routes::ELECTIONS,
             &[],
             MAX_BODY_BYTES + 1,
@@ -396,10 +397,128 @@ async fn body_over_64_mib_and_batch_over_max_are_rejected_before_parsing() {
         (s, decode::<ApiError>(&b).unwrap().code),
         (400, ErrorCode::BadRequest)
     );
-    hub.kill().await;
+    c.kill().await;
 }
 
-/// Counts the envelopes admission hands to the validator; accepts all of them.
+/// The request head of a POST declaring `len` body bytes, none of them sent.
+async fn post_head_only(
+    addr: std::net::SocketAddr,
+    path: &str,
+    len: usize,
+) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// A batch for an election that takes no ballots is answered without reading its body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_for_a_closed_or_unknown_election_is_refused_unread() {
+    use tokio::io::AsyncReadExt;
+    let c = Cluster::start("api_unread", 3, |_| {}).await;
+    let mut spec = ElectionSpec::new(3, 2, 2, 1, 3);
+    spec.start = now_s() + 3600;
+    spec.end = now_s() + 7200;
+    let mut later = Org::new(14, &spec);
+    c.ready(&mut later).await;
+    for (eid, code) in [([0x5Au8; 32], "404"), (later.eid(), "409")] {
+        let mut stream = post_head_only(c.addr(), &routes::batches(&eid), 1 << 20).await;
+        let mut head = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut head))
+            .await
+            .expect("answered before the body")
+            .unwrap();
+        assert_eq!(&head[9..12], code.as_bytes());
+    }
+    c.kill().await;
+}
+
+/// Bodies being read hold a hub-wide byte budget: a batch finding no room is `Busy`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_bodies_share_a_hub_wide_byte_budget() {
+    let c = Cluster::start("api_body_budget", 3, |cfg| {
+        cfg.body_budget = MAX_BODY_BYTES;
+        cfg.batch_queue_wait = Duration::from_millis(500);
+    })
+    .await;
+    let mut org = Org::new(15, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let path = routes::batches(&org.eid());
+    // A slow upload declaring the largest body holds the whole budget.
+    let slow = post_head_only(c.addr(), &path, MAX_BODY_BYTES).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ballot = org.ballot(&vks, 0, &[1]);
+    let batch = org.batch(vec![ballot]);
+    let (s, e) = c.http.post_err(&path, &batch).await;
+    assert_eq!((s, e.code), (503, ErrorCode::Busy));
+    drop(slow);
+    let ok = wait_for(Duration::from_secs(10), || {
+        let (http, path, body) = (c.http.clone(), path.clone(), encode(&batch).unwrap());
+        async move { (http.post(&path, body).await.0 == 200).then_some(()) }
+    })
+    .await;
+    assert!(ok.is_some(), "room again once the upload is gone");
+    c.kill().await;
+}
+
+struct Counting(Arc<AtomicUsize>);
+
+impl wardens_protocol::validator::BallotValidator for Counting {
+    fn check(
+        &self,
+        _params: &wardens_protocol::params::ElectionParams,
+        _package: &wardens_protocol::package::Package,
+        _weight: u64,
+        _proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Anyone can replay a logged batch (GET /batches/n serves it with its proofs): the replay is
+/// refused on a lookup, before any envelope reaches the validator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_logged_batch_is_refused_before_its_proofs_are_checked() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let v = calls.clone();
+    let c = Cluster::start("api_replay", 3, move |cfg| {
+        cfg.validator = Some(Arc::new(Counting(v)));
+    })
+    .await;
+    let mut org = Org::new(41, &ElectionSpec::new(3, 2, 2, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let (b0, b1) = (org.ballot(&vks, 0, &[1, 2]), org.ballot(&vks, 1, &[2, 1]));
+    let batch = org.batch(vec![b0.clone(), b1]);
+    let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for _ in 0..3 {
+        let (s, e) = c.http.post_err(&routes::batches(&org.eid()), &batch).await;
+        assert_eq!((s, e.code), (422, ErrorCode::BatchRejected));
+        assert_eq!(
+            e.batch_errors,
+            vec![
+                (0, AdmissionError::DuplicatePackage),
+                (1, AdmissionError::DuplicatePackage)
+            ]
+        );
+    }
+    // The logged (voter, nonce) under another package.
+    let mut pkg = b0.package.clone();
+    pkg[wardens_protocol::package::HEADER_LEN] ^= 1;
+    let again = resign(pkg, &org.voters[0]);
+    let (_, e) = c
+        .http
+        .post_err(&routes::batches(&org.eid()), &org.batch(vec![again]))
+        .await;
+    assert_eq!(e.batch_errors, vec![(0, AdmissionError::ReusedNonce)]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    c.kill().await;
+}
 #[derive(Default)]
 struct CountingValidator(AtomicUsize);
 

@@ -50,6 +50,9 @@ pub fn parse_organizer_list(text: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
+/// Default of [`HubConfig::body_budget`]: four of the largest request bodies.
+pub const DEFAULT_BODY_BUDGET: usize = 4 * wardens_protocol::wire::MAX_BODY_BYTES;
+
 /// One registry entry: a warden identity key and a display name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredWarden {
@@ -146,6 +149,9 @@ pub struct HubConfig {
     /// (default 16). Each waiter holds its request body.
     pub max_batch_waiters: usize,
     pub timeouts: HubTimeouts,
+    /// Bytes of HTTP request bodies being read or admitted at once, hub-wide (default 256 MiB,
+    /// at least one 64 MiB body); a body that finds no room within `batch_queue_wait` is `Busy`.
+    pub body_budget: usize,
     /// Bytes all sessions together may hold in open chunked transfers (default about 186 MiB);
     /// one session holds at most a third, and a transfer that does not fit is answered `Busy`.
     pub transfer_budget: usize,
@@ -216,6 +222,7 @@ impl fmt::Debug for HubConfig {
             .field("batch_queue_wait", &self.batch_queue_wait)
             .field("max_batch_waiters", &self.max_batch_waiters)
             .field("timeouts", &self.timeouts)
+            .field("body_budget", &self.body_budget)
             .field("transfer_budget", &self.transfer_budget)
             .field("max_quarantine", &self.max_quarantine)
             .field("max_held_per_warden", &self.max_held_per_warden)
@@ -263,6 +270,7 @@ impl HubConfig {
             batch_queue_wait: DEFAULT_BATCH_QUEUE_WAIT,
             max_batch_waiters: DEFAULT_MAX_QUEUED_BATCHES,
             timeouts: HubTimeouts::default(),
+            body_budget: DEFAULT_BODY_BUDGET,
             transfer_budget: DEFAULT_TRANSFER_BUDGET,
             max_quarantine: 10_000,
             max_held_per_warden: 1_000,

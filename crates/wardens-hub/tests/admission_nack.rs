@@ -1227,3 +1227,39 @@ async fn a_nack_listing_more_packages_than_its_offer_is_ignored() {
     assert!(logged(&s.status(&b).await));
     s.c.kill().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_package_reusing_a_quarantined_nonce_is_refused() {
+    let mut s = Setup::new("nack-nonce-reuse", |_| {}).await;
+    let p1 = s.ballot(0);
+    s.nack(0, &[&p1]);
+    s.nack(1, &[&p1]);
+    let held = s.submit(std::slice::from_ref(&p1)).await.unwrap_err();
+    assert_eq!(held.batch_errors, vec![(0, AdmissionError::Quarantined)]);
+    // Same voter and nonce, other ciphertexts: its seed claims would open p1's share.
+    let mut pkg = p1.package.clone();
+    pkg[wardens_protocol::package::HEADER_LEN] ^= 1;
+    let mut p2 = BallotEnvelope::sign(pkg, &s.org.voters[0], &mut rng(7)).unwrap();
+    p2.validity_proof = Some(vec![1]);
+    let reused = vec![(0, AdmissionError::ReusedNonce)];
+    let e = s.submit(std::slice::from_ref(&p2)).await.unwrap_err();
+    assert_eq!(e.batch_errors, reused);
+    // Still refused once p1 is rejected by a complaint.
+    let up = WardenToHub::Complaint {
+        election_id: s.org.eid(),
+        index: 1,
+        digest: d(&p1),
+        proof: blob(&[1]),
+    };
+    assert_eq!(
+        s.c.wardens[0].send_initiated(up).await,
+        Some(HubToWarden::Ok)
+    );
+    assert!(matches!(
+        s.status(&p1).await,
+        PackageStatus::Rejected { .. }
+    ));
+    let e = s.submit(&[p2]).await.unwrap_err();
+    assert_eq!(e.batch_errors, reused);
+    s.c.kill().await;
+}

@@ -851,3 +851,104 @@ fn live_election_caps_count_only_non_terminal_elections() {
         Err(HubStoreError::LiveCap(_))
     ));
 }
+
+#[test]
+fn replays_and_quarantined_nonces_are_found_before_admission() {
+    use hub_store::ReplayKey;
+    use wardens_protocol::package::BallotEnvelope;
+    let dir = tmpdir("replays");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [9u8; 32];
+    ready_election(&conn, eid, [1; 32]);
+    let b0 = inflight(0, [1; 32], &[([10; 32], [20; 32], [30; 32])]);
+    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 99).unwrap();
+    // Package 11 of voter 21, nonce 31, is held; a rejected or dropped row keeps the same.
+    let env = BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
+        package: vec![11; 8],
+        voter_pk: vec![1],
+        voter_sig: vec![2],
+        validity_proof: Some(vec![3]),
+        csp_sig: None,
+    };
+    let q = hub_store::QuarantineIn {
+        digest: [11; 32],
+        voter_id: [21; 32],
+        nonce: [31; 32],
+        envelope: &env,
+    };
+    hub_store::hold(&mut conn, &eid, &q, 1, 0, 10, 10).unwrap();
+    let key = |position: u32, d: u8, v: u8, n: u8| ReplayKey {
+        position,
+        digest: [d; 32],
+        voter_id: [v; 32],
+        nonce: [n; 32],
+    };
+    let keys = [
+        key(0, 10, 20, 30), // logged
+        key(1, 12, 20, 30), // logged (voter, nonce), other package
+        key(2, 11, 21, 31), // held
+        key(3, 13, 21, 31), // held (voter, nonce), other package
+        key(4, 14, 21, 32), // the held voter with a fresh nonce
+        key(5, 15, 25, 35), // new
+    ];
+    assert_eq!(
+        hub_store::replay_refusals(&conn, &eid, &keys).unwrap(),
+        vec![
+            (0, AdmissionError::DuplicatePackage),
+            (1, AdmissionError::ReusedNonce),
+            (2, AdmissionError::DuplicatePackage),
+            (3, AdmissionError::ReusedNonce),
+        ]
+    );
+    assert!(!hub_store::nonce_in_quarantine(&conn, &eid, &[21; 32], &[31; 32], &[11; 32]).unwrap());
+    assert!(hub_store::nonce_in_quarantine(&conn, &eid, &[21; 32], &[31; 32], &[13; 32]).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pooled_reads_never_wait_for_the_writer() {
+    let dir = tmpdir("read-pool");
+    let path = dir.join("hub.db");
+    let writer = hub_store::open(&path).unwrap();
+    let readers = vec![hub_store::open_reader(&path).unwrap()];
+    let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let db = hub_store::Db::with_readers(writer, readers, dead);
+    let eid = [5u8; 32];
+    // The writer is busy for a while (a long transaction on the single writing connection).
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let w = db.clone();
+    let write = tokio::spawn(async move {
+        w.write(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "INSERT INTO elections (election_id, params, organizer_sig, state, created_at) VALUES (?1, x'00', x'00', 'ready', 0)",
+                params![eid.as_slice()],
+            )?;
+            started_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    });
+    tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+        .await
+        .unwrap();
+    let t = std::time::Instant::now();
+    let seen = db
+        .query(move |c| hub_store::election_state(c, &eid))
+        .await
+        .unwrap();
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(seen, None, "the reader sees the last commit only");
+    write.await.unwrap().unwrap();
+    let seen = db
+        .query(move |c| hub_store::election_state(c, &eid))
+        .await
+        .unwrap();
+    assert_eq!(seen, Some(ElectionState::Ready));
+}
