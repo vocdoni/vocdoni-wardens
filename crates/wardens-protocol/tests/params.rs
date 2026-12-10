@@ -486,3 +486,22 @@ fn census_root_is_h_of_the_canonical_list() {
         wardens_crypto::h(wardens_protocol::tags::hash::CENSUS, &[&flat])
     );
 }
+
+/// The lookup finds every entry's weight in any input order, a repeated id keeps its last
+/// weight, and an id outside the census (below, between and above the entries) has none.
+#[test]
+fn census_lookup_matches_a_map() {
+    let id = |b: u8| [b; 32];
+    let entries = [(9, 3), (1, 1), (5, 7), (1, 4), (200, 2)].map(|(b, w)| CensusEntry {
+        voter_id: id(b),
+        weight: w,
+    });
+    let census = Census::new(entries);
+    let map: std::collections::HashMap<_, _> =
+        entries.iter().map(|e| (e.voter_id, e.weight)).collect();
+    for b in 0..=255 {
+        assert_eq!(census.weight(&id(b)), map.get(&id(b)).copied(), "id {b}");
+    }
+    assert_eq!(census.weight(&id(1)), Some(4));
+    assert_eq!(Census::new([]).weight(&id(1)), None);
+}

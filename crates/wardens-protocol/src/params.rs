@@ -1,6 +1,6 @@
 //! Election parameters, identities, the trusted warden set, eligibility and the census (D2, D3,
 //! D5.1-2).
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use wardens_crypto::lattice::BOUND;
@@ -139,23 +139,31 @@ pub fn census_root(entries: &[CensusEntry]) -> Result<Digest, ParamsError> {
 }
 
 /// A census as a lookup from voter id to weight. Build it only from a list that passed
-/// [`ElectionParams::check_census`].
+/// [`ElectionParams::check_census`]. Sorted by id for a binary search, so it holds 40 bytes an
+/// entry and no hash table's spare capacity.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Census(HashMap<VoterId, u64>);
+pub struct Census(Vec<(VoterId, u64)>);
 
 impl Census {
+    /// A repeated id keeps its last weight, as a map insert would.
     pub fn new(entries: impl IntoIterator<Item = CensusEntry>) -> Census {
-        Census(
-            entries
-                .into_iter()
-                .map(|e| (e.voter_id, e.weight))
-                .collect(),
-        )
+        let mut v: Vec<(VoterId, u64)> = entries
+            .into_iter()
+            .map(|e| (e.voter_id, e.weight))
+            .collect();
+        // Stable, and linear on a checked census, which is sorted already.
+        v.sort_by_key(|e| e.0);
+        v.reverse();
+        v.dedup_by(|a, b| a.0 == b.0);
+        v.reverse();
+        v.shrink_to_fit();
+        Census(v)
     }
 
     /// The voter's weight, `None` outside the census.
     pub fn weight(&self, id: &VoterId) -> Option<u64> {
-        self.0.get(id).copied()
+        let i = self.0.binary_search_by(|(v, _)| v.cmp(id)).ok()?;
+        self.0.get(i).map(|(_, w)| *w)
     }
 }
 
