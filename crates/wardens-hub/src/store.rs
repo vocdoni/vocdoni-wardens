@@ -2897,7 +2897,7 @@ impl Drop for Lent<'_> {
 /// Idle read-only connections and the permits that hand them out.
 struct Readers {
     idle: Mutex<Vec<Connection>>,
-    permits: tokio::sync::Semaphore,
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// The hub's single writing connection behind a mutex, and a small pool of read-only ones for
@@ -2931,7 +2931,7 @@ impl Db {
             readers: (n > 0).then(|| {
                 Arc::new(Readers {
                     idle: Mutex::new(readers),
-                    permits: tokio::sync::Semaphore::new(n),
+                    permits: Arc::new(tokio::sync::Semaphore::new(n)),
                 })
             }),
             ..Db::new(conn, dead)
@@ -2948,12 +2948,14 @@ impl Db {
         let Some(readers) = self.readers.clone() else {
             return self.read(f).await;
         };
-        let Ok(permit) = readers.permits.acquire().await else {
+        let Ok(permit) = readers.permits.clone().acquire_owned().await else {
             return Err(HubError::Stopped);
         };
         let pool = readers.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            // A permit guarantees an idle connection; the guard returns it even on unwind.
+        tokio::task::spawn_blocking(move || {
+            // A permit guarantees an idle connection. It lives in the closure and drops after
+            // the guard returns the connection, also when the caller's future is dropped first.
+            let _permit = permit;
             let lent = Lent {
                 conn: pool.idle.lock().unwrap_or_else(|p| p.into_inner()).pop(),
                 pool: &pool,
@@ -2965,9 +2967,7 @@ impl Db {
             f(conn).map_err(HubError::from)
         })
         .await
-        .map_err(|e| HubError::Join(e.to_string()))?;
-        drop(permit);
-        r
+        .map_err(|e| HubError::Join(e.to_string()))?
     }
 
     /// Runs a read-only closure on the blocking pool.

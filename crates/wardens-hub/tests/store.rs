@@ -921,6 +921,38 @@ fn replays_and_quarantined_nonces_are_found_before_admission() {
     assert!(hub_store::nonce_in_quarantine(&conn, &eid, &[21; 32], &[31; 32], &[13; 32]).unwrap());
 }
 
+/// A pooled read whose caller is dropped mid-read keeps its seat until its connection is
+/// back: reads started right after never find the pool empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_pooled_read_holds_its_seat_until_its_connection_is_back() {
+    use std::time::Duration;
+    let dir = tmpdir("read-pool-cancel");
+    let path = dir.join("hub.db");
+    let writer = hub_store::open(&path).unwrap();
+    let readers = (0..2)
+        .map(|_| hub_store::open_reader(&path).unwrap())
+        .collect();
+    let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let db = hub_store::Db::with_readers(writer, readers, dead);
+    for round in 0..20 {
+        for _ in 0..2 {
+            let slow = db.query(|c| {
+                std::thread::sleep(Duration::from_millis(30));
+                hub_store::election_state(c, &[0; 32])
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(2), slow)
+                    .await
+                    .is_err()
+            );
+        }
+        let reads = (0..4).map(|_| db.query(|c| hub_store::election_state(c, &[0; 32])));
+        for r in futures_util::future::join_all(reads).await {
+            assert!(r.is_ok(), "round {round}: {r:?}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_reads_never_wait_for_the_writer() {
     let dir = tmpdir("read-pool");
