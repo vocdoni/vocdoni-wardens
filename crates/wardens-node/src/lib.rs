@@ -313,6 +313,7 @@ impl Core {
         locked(&self.matrices).remove(eid);
         locked(&self.csp_keys).remove(eid);
         locked(&self.unopenable_finals).remove(eid);
+        locked(&self.checked_offers).remove(eid);
     }
 
     /// Runs `f` on the DB in the calling (blocking) thread. Refused once the node is dead.
@@ -803,6 +804,14 @@ impl<A: HubApi> Node<A> {
 
     pub fn warden_id(&self) -> WardenId {
         self.core.warden_id
+    }
+
+    /// Entries of `eid`'s re-offer cache (test hook).
+    #[cfg(feature = "test-hooks")]
+    pub fn checked_offer_entries(&self, eid: &ElectionId) -> usize {
+        locked(&self.core.checked_offers)
+            .get(eid)
+            .map_or(0, custody::CheckedOffer::len)
     }
 
     /// Logs an error for each open verified election this node cannot serve: without a

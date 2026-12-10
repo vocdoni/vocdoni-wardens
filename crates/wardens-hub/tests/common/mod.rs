@@ -637,11 +637,20 @@ pub fn progress(
     index: u8,
     remaining: u32,
 ) -> wardens_protocol::wire::WardenToHub {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    // Strictly increasing per process, as a warden's clock is between its progress messages.
+    static LAST: AtomicU64 = AtomicU64::new(0);
     let sk = warden_sk(usize::from(index) - 1);
+    let mut at = 0;
+    let _ = LAST.try_update(SeqCst, SeqCst, |last| {
+        at = last.max(now_ms() - 1) + 1;
+        Some(at)
+    });
     let p = wardens_protocol::complaint::ReadyProgress::create(
         m,
         index,
         remaining,
+        at,
         &sk,
         &mut wardens_crypto::os_rng(),
     )

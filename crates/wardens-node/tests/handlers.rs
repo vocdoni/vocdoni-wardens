@@ -1274,6 +1274,32 @@ mod hooks {
         (sum.s().to_vec(), r)
     }
 
+    /// SPEC.md "Secret lifecycle": no tally chunk starts after the seed is destroyed or
+    /// expired, a chunk the reader prefetched before that included; nothing is published.
+    #[tokio::test]
+    async fn a_chunk_prefetched_before_destruction_is_not_opened() {
+        let mut h = Harness::new("prefetch_expiry", election(&[0, 1, 2], 2, 2, 2, 2, 35));
+        h.ready().await;
+        let batch = vec![h.ballot(0, &[1, 2]), h.ballot(1, &[3, 4])];
+        h.commit(batch).await;
+        let mine = h.tally_start().await;
+        let set = h.freeze(&[mine]);
+        let db = h.dir.join(wardens_node::DB_FILE);
+        let hooks = NodeHooks {
+            reopen_chunk_read: Some(Arc::new(move |_| {
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .execute("UPDATE elections SET secrets_destroyed = 1", [])
+                    .unwrap();
+            })),
+            ..NodeHooks::default()
+        };
+        let h = with_hooks(h, hooks);
+        let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+        assert_eq!(err_code(r), ErrorCode::InvalidState);
+        assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
+    }
+
     #[tokio::test]
     async fn tamper_partial_fails_the_aggregate_check() {
         let hooks = NodeHooks {
@@ -1564,6 +1590,46 @@ impl wardens_protocol::validator::BallotValidator for ServesNothing {
     }
 }
 
+/// A validator whose own census check refuses every census (as a policy whose cheapest
+/// ballot costs more than a voter's weight).
+struct RefusesCensus;
+
+impl wardens_protocol::validator::BallotValidator for RefusesCensus {
+    fn check(
+        &self,
+        _: &ElectionParams,
+        _: &wardens_protocol::package::Package,
+        _: u64,
+        _: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Ok(())
+    }
+
+    fn check_census(
+        &self,
+        _: &ElectionParams,
+        _: &[wardens_protocol::params::CensusEntry],
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Err(wardens_protocol::validator::ValidityError::Invalid(
+            "a weight below the cheapest ballot".into(),
+        ))
+    }
+}
+
+/// The validator's census check runs at the key ceremony: a census it refuses gets no key,
+/// no seed and no row.
+#[tokio::test]
+async fn a_census_the_validator_refuses_gets_no_key() {
+    let mut h = Harness::new("census_refused", election(&[0, 1, 2], 2, 2, 1, 2, 30));
+    let node = open_node(&h.dir, &h.hub, trusted_all())
+        .with_validator(Some(std::sync::Arc::new(RefusesCensus)));
+    drop(std::mem::replace(&mut h.node, node));
+    let r = h.node.handle_push(h.e.ceremony_request()).await;
+    assert_eq!(err_code(r), ErrorCode::CensusMismatch);
+    assert!(read_node_seed(&h.dir, &h.e.eid()).is_none());
+    assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
+}
+
 /// A warden whose validator does not serve the election refuses its ceremony before it
 /// writes a seed or stores anything.
 #[tokio::test]
@@ -1678,6 +1744,120 @@ async fn an_offer_after_the_voting_window_is_refused() {
     set_end(&h, now() - 30);
     let r = h.node.handle_push(h.offer(0, h.head, &batch)).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+}
+
+/// SPEC.md "Custody": after `end + CLOSE_SKEW` a warden acks a re-admission of packages it
+/// validated before it, also after a restart, and refuses any other; committed packages leave
+/// the validated set and destruction empties it.
+#[tokio::test]
+async fn a_late_readmission_of_packages_validated_before_the_deadline_is_acked() {
+    let mut h = Harness::new("late_readmission", election(&[0, 1, 2], 2, 2, 1, 4, 93));
+    h.ready().await;
+    let (honest, other, unseen) = (h.ballot(0, &[1]), h.ballot(1, &[1]), h.ballot(2, &[1]));
+    // Batch 0 with both before the deadline: acked here; a lying NACK elsewhere takes `honest`
+    // out, and the rest commits.
+    let both = [honest.clone(), other.clone()];
+    let r = h.node.handle_push(h.offer(0, h.head, &both)).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    h.commit(vec![other.clone()]).await;
+    assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 1);
+    // The first re-admission comes after end + CLOSE_SKEW, and after a restart.
+    let skew = wardens_node::tally::CLOSE_SKEW;
+    h.db()
+        .execute(
+            "UPDATE elections SET end_time = ?1",
+            [(now() - skew - 5) as i64],
+        )
+        .unwrap();
+    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    for (why, batch) in [
+        ("never offered before the deadline", vec![unseen.clone()]),
+        ("one of them unseen", vec![honest.clone(), unseen]),
+        ("committed", vec![other]),
+    ] {
+        let r = h.node.handle_push(h.offer(1, h.head, &batch)).await;
+        assert_eq!(err_code(r), ErrorCode::InvalidState, "{why}");
+    }
+    let r = h
+        .node
+        .handle_push(h.offer(1, h.head, std::slice::from_ref(&honest)))
+        .await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    // Destruction drops the set.
+    h.db()
+        .execute("UPDATE elections SET end_time = ?1", [expired_end(30)])
+        .unwrap();
+    assert_eq!(h.node.expire_due().unwrap(), vec![h.e.eid()]);
+    assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 0);
+}
+
+/// The re-offer cache holds the last offer's entries only, and only once they are bound to its
+/// `D_b`: offers with a wrong `D_b` and fresh envelope bytes add nothing, a re-offer of a subset
+/// shrinks it, and destruction drops it.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 94);
+    let mut h = Harness::new("reoffer_cache", e);
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.ready().await;
+    let eid = h.e.eid();
+    let (a, b) = (h.ballot(0, &[1]), h.ballot(1, &[1]));
+    for i in 0..20u8 {
+        let mut envs = h.e.envelopes(&[a.clone(), b.clone()]);
+        envs[0].validity_proof = Some(vec![i; 8]);
+        let HubToWarden::CustodyOffer {
+            batch_no,
+            prev_head,
+            envelopes,
+            ..
+        } = h.offer_envelopes(0, h.head, envs)
+        else {
+            unreachable!()
+        };
+        let wrong = HubToWarden::CustodyOffer {
+            election_id: eid,
+            batch_no,
+            prev_head,
+            d_b: [i; 32],
+            envelopes,
+        };
+        assert_eq!(
+            err_code(h.node.handle_push(wrong).await),
+            ErrorCode::BadRequest
+        );
+    }
+    assert_eq!(
+        h.node.checked_offer_entries(&eid),
+        0,
+        "nothing from a wrong D_b"
+    );
+    let r = h
+        .node
+        .handle_push(h.offer(0, h.head, &[a.clone(), b]))
+        .await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    assert_eq!(
+        h.node.checked_offer_entries(&eid),
+        4,
+        "two envelopes, two opened"
+    );
+    let r = h.node.handle_push(h.offer(0, h.head, &[a])).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    assert_eq!(
+        h.node.checked_offer_entries(&eid),
+        2,
+        "the re-offer's one, both sets"
+    );
+    h.db()
+        .execute("UPDATE elections SET end_time = ?1", [expired_end(30)])
+        .unwrap();
+    assert_eq!(h.node.expire_due().unwrap(), vec![eid]);
+    assert_eq!(
+        h.node.checked_offer_entries(&eid),
+        0,
+        "dropped at destruction"
+    );
 }
 
 /// Seven envelopes with 8 MiB proofs: over `MAX_BATCH_BYTES` (48 MiB), each valid on its own.

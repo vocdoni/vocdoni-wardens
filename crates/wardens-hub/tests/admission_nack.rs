@@ -122,6 +122,14 @@ impl Setup {
         e
     }
 
+    /// [`Setup::ballot`] cast `after` seconds after `start`.
+    fn ballot_at(&mut self, v: usize, after: u64) -> BallotEnvelope {
+        let at = self.vks.params.start + after;
+        let mut e = self.org.ballot_at(&self.vks, v, &[1], at);
+        e.validity_proof = Some(vec![1]);
+        e
+    }
+
     async fn submit(&self, envs: &[BallotEnvelope]) -> Result<BatchCommittedResponse, ApiError> {
         let body = encode(&self.org.batch(envs.to_vec())).unwrap();
         let (s, b) = self
@@ -368,6 +376,22 @@ async fn the_close_waits_until_no_package_is_held() {
         ElectionState::Ready,
         "the close waits for the held package"
     );
+    // The election is still `Ready` and inside its window, but takes no batch: refused before
+    // its body is read.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (addr, path) = (s.c.addr(), routes::batches(&eid));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head =
+            format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 1048576\r\n\r\n");
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut status = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut status))
+            .await
+            .expect("answered before the body")
+            .unwrap();
+        assert_eq!(&status[9..12], b"409");
+    }
     tokio::time::sleep(sc(Duration::from_secs(14))).await;
     assert_eq!(s.c.http.info(&eid).await.state, ElectionState::Ready);
     for w in 1..4 {
@@ -1231,5 +1255,103 @@ async fn a_package_reusing_a_quarantined_nonce_is_refused() {
     ));
     let e = s.submit(&[p2]).await.unwrap_err();
     assert_eq!(e.batch_errors, reused);
+    s.c.kill().await;
+}
+
+/// SPEC.md "Ballot order": a ballot cast before its voter's logged or held one is refused with
+/// that bound, both by the pre-check (logged) and by the worker (held); a tie passes and the
+/// later one counts. A voter keeps at most one held package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revote_cast_before_the_voters_logged_or_held_ballot_is_refused() {
+    let mut s = Setup::new("cast-at-behind", |_| {}).await;
+    let start = s.vks.params.start;
+    let behind = |after: u64| AdmissionError::CastAtBehind { min: start + after };
+    let first = s.ballot_at(0, 100);
+    s.submit(std::slice::from_ref(&first))
+        .await
+        .expect("logged");
+    let early = s.ballot_at(0, 50);
+    let e = s.submit(std::slice::from_ref(&early)).await.unwrap_err();
+    assert_eq!(e.batch_errors, vec![(0, behind(100))]);
+    // Held: the worker refuses with the held package's cast_at.
+    let held = s.ballot_at(1, 100);
+    s.nack(0, &[&held]);
+    s.nack(1, &[&held]);
+    let e = s.submit(std::slice::from_ref(&held)).await.unwrap_err();
+    assert_eq!(e.batch_errors, vec![(0, AdmissionError::Quarantined)]);
+    let early = s.ballot_at(1, 99);
+    let e = s.submit(std::slice::from_ref(&early)).await.unwrap_err();
+    assert_eq!(e.batch_errors, vec![(0, behind(100))]);
+    // Within one batch: a position behind an earlier one of its voter.
+    let (a, b) = (s.ballot_at(2, 30), s.ballot_at(2, 20));
+    let e = s.submit(&[a, b]).await.unwrap_err();
+    assert_eq!(e.batch_errors, vec![(1, behind(30))]);
+    // A tie passes, logs, and drops the held one.
+    let tie = s.ballot_at(1, 100);
+    s.submit(std::slice::from_ref(&tie))
+        .await
+        .expect("a tie passes");
+    assert_eq!(s.status(&held).await, PackageStatus::Unknown);
+    assert!(logged(&s.status(&tie).await));
+    s.c.kill().await;
+}
+
+/// Parked packages pass every hold cap, yet a voter cannot pile up decreasing-cast_at packages
+/// through the parked path (each is behind its held one), a later one supersedes the held one,
+/// and once the quarantine retains its bound new batches get `Busy` until it drains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_parked_path_is_bounded_per_voter_and_in_total() {
+    let mut s = Setup::new("parked-bound", |cfg| {
+        // Every NACK holds nothing, so two NACKs park the package.
+        cfg.max_held_per_warden = 0;
+        cfg.max_quarantine = 0;
+        cfg.max_parked = 2;
+        // A failed re-admission offer backs off this long.
+        cfg.timeouts.quarantine_timeout = sc(Duration::from_secs(2));
+    })
+    .await;
+    let start = s.vks.params.start;
+    let (p, q, r) = (
+        s.ballot_at(0, 100),
+        s.ballot_at(0, 110),
+        s.ballot_at(1, 100),
+    );
+    s.nack(0, &[&p, &q, &r]);
+    s.nack(1, &[&p, &q, &r]);
+    let quarantined = vec![(0, AdmissionError::Quarantined)];
+    let e = s.submit(std::slice::from_ref(&p)).await.unwrap_err();
+    assert_eq!(e.batch_errors, quarantined);
+    // The flood: every earlier package of voter 0 is refused before any offer.
+    for after in [99, 60, 1] {
+        let flood = s.ballot_at(0, after);
+        let e = s.submit(std::slice::from_ref(&flood)).await.unwrap_err();
+        let min = start + 100;
+        assert_eq!(
+            e.batch_errors,
+            vec![(0, AdmissionError::CastAtBehind { min })]
+        );
+    }
+    // A later one parks and supersedes p: one held package for voter 0.
+    let e = s.submit(std::slice::from_ref(&q)).await.unwrap_err();
+    assert_eq!(e.batch_errors, quarantined);
+    assert_eq!(s.status(&p).await, PackageStatus::Unknown);
+    assert!(matches!(
+        s.status(&q).await,
+        PackageStatus::Quarantined { .. }
+    ));
+    // Voter 1's parked package fills the bound of two: new batches get Busy.
+    let e = s.submit(std::slice::from_ref(&r)).await.unwrap_err();
+    assert_eq!(e.batch_errors, quarantined);
+    let other = s.ballot(5);
+    let e = s.submit(std::slice::from_ref(&other)).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::Busy);
+    // Once the wardens stop lying, re-admission drains it and batches pass again.
+    s.nack(0, &[]);
+    s.nack(1, &[]);
+    s.wait_status(&q, "re-admitted", logged).await;
+    s.wait_status(&r, "re-admitted", logged).await;
+    s.submit(std::slice::from_ref(&other))
+        .await
+        .expect("logged");
     s.c.kill().await;
 }

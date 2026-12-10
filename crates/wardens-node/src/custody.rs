@@ -58,13 +58,22 @@ pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageR
 
 /// What the last offer of an election's pending batch `(batch_no, prev_head)` passed, so a
 /// re-offer of that batch after a NACK checks and opens only what changed (SPEC.md "Custody").
+/// Both sets hold the last offer's entries only, so a hub cannot grow them.
 #[derive(Default)]
 pub(crate) struct CheckedOffer {
     batch: (u32, Digest),
-    /// [`envelope_key`]s of the envelopes that passed `check_batch`'s per-envelope checks.
+    /// [`envelope_key`]s of the last offer that passed `check_batch` and its `D_b`.
     envelopes: HashSet<Digest>,
-    /// Package digests that opened here.
+    /// Package digests of the last opened offer that opened here.
     opened: HashSet<Digest>,
+}
+
+impl CheckedOffer {
+    /// Entries held, for the bound's test.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn len(&self) -> usize {
+        self.envelopes.len() + self.opened.len()
+    }
 }
 
 impl CheckedOffer {
@@ -144,7 +153,7 @@ fn nack_unopenable(
     });
     if let Some(c) = locked(&core.checked_offers).get_mut(&eid) {
         let ok = rows.iter().zip(&opens).filter(|(_, ok)| **ok);
-        c.of(n, prev_head).opened.extend(ok.map(|(r, _)| r.digest));
+        c.of(n, prev_head).opened = ok.map(|(r, _)| r.digest).collect();
     }
     // The lying warden lies once, about the first package of its first offer.
     #[cfg(feature = "test-hooks")]
@@ -242,21 +251,42 @@ impl<A: HubApi> Node<A> {
             ));
         }
         // SPEC.md "Custody": no ack outside the signed voting window, give or take the clock
-        // skew allowed for the close, so a hub cannot extend voting past `end`.
+        // skew allowed for the close, so a hub cannot extend voting past `end`. After it only a
+        // re-admission of packages this warden validated before it is acked.
         let now = now_secs();
-        if now.saturating_add(CLOSE_SKEW) < row.params.start
-            || now > row.end_time.saturating_add(CLOSE_SKEW)
-        {
+        if now.saturating_add(CLOSE_SKEW) < row.params.start {
             return Err(refused(
                 ErrorCode::InvalidState,
                 "offer outside the voting window [start, end]",
             ));
         }
+        let late = now > row.end_time.saturating_add(CLOSE_SKEW);
         check_batch_size(&envelopes)?;
         let k = u32::try_from(envelopes.len())
             .ok()
             .filter(|k| *k >= 1)
             .ok_or_else(|| refused(ErrorCode::BadRequest, "empty batch"))?;
+        let envelopes = if late {
+            let (envelopes, digests) = blocking(move || {
+                let digests: Vec<Digest> =
+                    envelopes.iter().map(|e| pkg_digest(&e.package)).collect();
+                Ok((envelopes, digests))
+            })
+            .await?;
+            if !self
+                .core
+                .db(move |c| store::all_validated(c, &eid, &digests))
+                .await?
+            {
+                return Err(refused(
+                    ErrorCode::InvalidState,
+                    "after end + CLOSE_SKEW only packages validated here before it are acked",
+                ));
+            }
+            envelopes
+        } else {
+            envelopes
+        };
         // Preflight F13: without a genesis head, catch up first (it verifies the key set).
         let genesis = match row.genesis {
             Some(g) => g,
@@ -366,12 +396,6 @@ impl<A: HubApi> Node<A> {
                 core.metrics.batch_refused();
                 refused(ErrorCode::BatchRejected, &e.to_string())
             })?;
-            locked(&core.checked_offers)
-                .entry(eid)
-                .or_default()
-                .of(n, prev_head)
-                .envelopes
-                .extend(keys);
             let (digests, rows) = package_rows(envelopes.into_iter().map(|e| e.package).collect());
             if batch_digest(&eid, &digests) != d_b {
                 return Err(refused(
@@ -379,6 +403,12 @@ impl<A: HubApi> Node<A> {
                     "D_b does not recompute from the packages",
                 ));
             }
+            // Only this offer's envelopes, once bound to its D_b: a re-offer is a subset of it.
+            locked(&core.checked_offers)
+                .entry(eid)
+                .or_default()
+                .of(n, prev_head)
+                .envelopes = keys.into_iter().collect();
             Ok(rows)
         })
         .await?;
@@ -386,7 +416,14 @@ impl<A: HubApi> Node<A> {
         // for a complaint (SPEC.md "Admission-time complaints").
         let rows2 = rows.clone();
         self.core
-            .db(move |c| store::check_offer_replay(c, &eid, n, &rows2))
+            .db(move |c| {
+                store::check_offer_replay(c, &eid, n, &rows2)?;
+                if !late {
+                    let digests: Vec<Digest> = rows2.iter().map(|r| r.digest).collect();
+                    store::record_validated(c, &eid, &digests)?;
+                }
+                Ok(())
+            })
             .await
             .inspect_err(|e| self.core.count_refusal(e))?;
         // Verified elections: every package must open here before anything is acked; the ones

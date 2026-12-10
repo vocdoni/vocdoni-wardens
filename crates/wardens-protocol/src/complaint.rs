@@ -198,28 +198,32 @@ pub fn verify_complaint(
 }
 
 /// Warden `index` is still proving `remaining` complaints before it can sign its Ready. Signed,
-/// so only the warden itself keeps the hub waiting for it, not whoever holds its session.
+/// so only the warden itself keeps the hub waiting for it, not whoever holds its session; the
+/// signed `issued_at` (unix ms) lets the hub refuse a replayed one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadyProgress {
     pub election_id: ElectionId,
     pub index: u8,
     pub manifest_head: Digest,
     pub remaining: u32,
+    pub issued_at: u64,
     pub sig: Vec<u8>,
 }
 
-/// Body of tag `ready-progress`: `election_id || i || manifest_head || remaining`.
+/// Body of tag `ready-progress`: `election_id || i || manifest_head || remaining || issued_at`.
 pub fn progress_body(
     election_id: &ElectionId,
     index: u8,
     manifest_head: &Digest,
     remaining: u32,
+    issued_at: u64,
 ) -> Vec<u8> {
-    let mut w = Writer::with_capacity(69);
+    let mut w = Writer::with_capacity(77);
     w.raw(election_id)
         .u8(index)
         .raw(manifest_head)
-        .u32(remaining);
+        .u32(remaining)
+        .u64(issued_at);
     w.finish()
 }
 
@@ -228,13 +232,14 @@ impl ReadyProgress {
         manifest: &FinalManifest,
         index: u8,
         remaining: u32,
+        issued_at: u64,
         sk: &WardenSigningKey,
         rng: &mut R,
     ) -> Result<ReadyProgress, wardens_crypto::CryptoError> {
         let (eid, head) = (manifest.election_id, manifest.manifest_head);
         let sig = sk.sign(
             st::READY_PROGRESS,
-            &progress_body(&eid, index, &head, remaining),
+            &progress_body(&eid, index, &head, remaining, issued_at),
             rng,
         )?;
         Ok(ReadyProgress {
@@ -242,6 +247,7 @@ impl ReadyProgress {
             index,
             manifest_head: head,
             remaining,
+            issued_at,
             sig,
         })
     }
@@ -260,6 +266,7 @@ impl ReadyProgress {
             self.index,
             &self.manifest_head,
             self.remaining,
+            self.issued_at,
         );
         verify_warden_sig(
             params,
@@ -365,6 +372,26 @@ pub fn ready_body(
     w.finish()
 }
 
+/// Why [`Ready::check`] refused a Ready.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadyRefusal {
+    /// Of another election, or not signed by committee `index`: nothing is known of its warden.
+    #[error("unauthenticated Ready: {0}")]
+    Unauthenticated(TallyError),
+    /// Signed by committee `index` for this election, but bound to another manifest, not sorted
+    /// and distinct, or listing a package that is not final.
+    #[error("signed Ready is invalid: {0}")]
+    SignedInvalid(TallyError),
+}
+
+impl ReadyRefusal {
+    pub fn into_error(self) -> TallyError {
+        match self {
+            ReadyRefusal::Unauthenticated(e) | ReadyRefusal::SignedInvalid(e) => e,
+        }
+    }
+}
+
 /// Warden `index`'s signed list `L_i` of the final packages of the manifest log it cannot open,
 /// each with the digest of its complaint proof. A warden signs one per election.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,22 +445,21 @@ impl Ready {
         manifest: &FinalManifest,
         finals: &BTreeSet<Digest>,
     ) -> Result<(), TallyError> {
-        if self.election_id != params.election_id
-            || manifest.election_id != params.election_id
-            || (self.batch_count, self.manifest_head)
-                != (manifest.batch_count, manifest.manifest_head)
-            || !self
-                .unopenable
-                .windows(2)
-                .all(|w| matches!(w, [a, b] if a.digest < b.digest))
-        {
-            return Err(TallyError::MismatchedInputs);
-        }
-        if let Some(d) = self.digests().find(|d| !finals.contains(*d)) {
-            return Err(TallyError::NotFinal {
-                index: self.index,
-                digest: *d,
-            });
+        self.check(params, trusted, manifest, finals)
+            .map_err(ReadyRefusal::into_error)
+    }
+
+    /// [`Ready::verify`], the signature first: only a Ready its warden signed for this election
+    /// can be [`ReadyRefusal::SignedInvalid`], the one refusal that says something about it.
+    pub fn check(
+        &self,
+        params: &ElectionParams,
+        trusted: &TrustedWardens,
+        manifest: &FinalManifest,
+        finals: &BTreeSet<Digest>,
+    ) -> Result<(), ReadyRefusal> {
+        if self.election_id != params.election_id {
+            return Err(ReadyRefusal::Unauthenticated(TallyError::MismatchedInputs));
         }
         let body = ready_body(
             &self.election_id,
@@ -443,6 +469,24 @@ impl Ready {
             &self.unopenable,
         );
         verify_warden_sig(params, trusted, self.index, st::READY, &body, &self.sig)
+            .map_err(ReadyRefusal::Unauthenticated)?;
+        if manifest.election_id != params.election_id
+            || (self.batch_count, self.manifest_head)
+                != (manifest.batch_count, manifest.manifest_head)
+            || !self
+                .unopenable
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a.digest < b.digest))
+        {
+            return Err(ReadyRefusal::SignedInvalid(TallyError::MismatchedInputs));
+        }
+        if let Some(d) = self.digests().find(|d| !finals.contains(*d)) {
+            return Err(ReadyRefusal::SignedInvalid(TallyError::NotFinal {
+                index: self.index,
+                digest: *d,
+            }));
+        }
+        Ok(())
     }
 
     pub fn entry(&self, digest: &Digest) -> Option<&ReadyEntry> {

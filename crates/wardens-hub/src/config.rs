@@ -50,6 +50,9 @@ pub fn parse_organizer_list(text: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
+/// Default of [`HubConfig::body_read_timeout`].
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Default of [`HubConfig::body_budget`]: four of the largest request bodies.
 pub const DEFAULT_BODY_BUDGET: usize = 4 * wardens_protocol::wire::MAX_BODY_BYTES;
 
@@ -148,12 +151,29 @@ pub struct HubConfig {
     /// Bytes of HTTP request bodies being read or admitted at once, hub-wide (default 256 MiB,
     /// at least one 64 MiB body); a body that finds no room within `batch_queue_wait` is `Busy`.
     pub body_budget: usize,
+    /// Longest time a request body may take to arrive, from its headers (default 120 s, a
+    /// 64 MiB body at about 4.5 Mbit/s); a slower or stalled upload is refused and its share of
+    /// `body_budget` freed. Close and extension bodies get at most 10 s, from their own budget.
+    pub body_read_timeout: Duration,
+    /// A census, log or batch response holds its heavy-read seat until it is written; one not
+    /// written within this plus its size at `heavy_write_rate` is cut off and its seat freed
+    /// (default 10 s).
+    pub heavy_write_timeout: Duration,
+    /// Slowest write, in bytes per second, a heavy response is given time for (default 1 MiB/s).
+    pub heavy_write_rate: u64,
     /// Bytes all sessions together may hold in open chunked transfers (default about 186 MiB);
     /// one session holds at most a third, and a transfer that does not fit is answered `Busy`.
     pub transfer_budget: usize,
     /// Verified elections: packages held in quarantine at once per election (default 10,000);
     /// beyond it a NACKed package is refused to its submitter (`QuarantineFull`).
     pub max_quarantine: usize,
+    /// Verified elections: held packages beyond `max_quarantine` (default 1,000). Parked packages
+    /// pass every hold cap, so once the election holds `max_quarantine + max_parked` packages,
+    /// or `max_held_bytes`, a new batch is answered `Busy` until re-admission drains them.
+    pub max_parked: usize,
+    /// Verified elections: stored bytes of held packages (default 4 GiB) at which new batches
+    /// are answered `Busy`, as for `max_parked`.
+    pub max_held_bytes: u64,
     /// Verified elections: held packages one warden's NACKs may keep without its complaint
     /// (default 1,000); beyond it its NACK holds nothing, and the package is parked only if the
     /// offer can no longer reach q.
@@ -205,6 +225,10 @@ pub struct HubConfig {
     /// unchecked. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub skip_admission: bool,
+    /// Test hook: the next this many stores of a verified freeze fail, as a transient store
+    /// error would. Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub freeze_store_failures: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl fmt::Debug for HubConfig {
@@ -219,8 +243,13 @@ impl fmt::Debug for HubConfig {
             .field("max_batch_waiters", &self.max_batch_waiters)
             .field("timeouts", &self.timeouts)
             .field("body_budget", &self.body_budget)
+            .field("body_read_timeout", &self.body_read_timeout)
+            .field("heavy_write_timeout", &self.heavy_write_timeout)
+            .field("heavy_write_rate", &self.heavy_write_rate)
             .field("transfer_budget", &self.transfer_budget)
             .field("max_quarantine", &self.max_quarantine)
+            .field("max_parked", &self.max_parked)
+            .field("max_held_bytes", &self.max_held_bytes)
             .field("max_held_per_warden", &self.max_held_per_warden)
             .field("max_unproven_nacks", &self.max_unproven_nacks)
             .field("silent_batches", &self.silent_batches)
@@ -246,7 +275,8 @@ impl fmt::Debug for HubConfig {
             .field("alter_offered_ct", &self.alter_offered_ct)
             .field("freeze_attack", &self.freeze_attack)
             .field("replay_logged", &self.replay_logged)
-            .field("skip_admission", &self.skip_admission);
+            .field("skip_admission", &self.skip_admission)
+            .field("freeze_store_failures", &self.freeze_store_failures);
         d.finish()
     }
 }
@@ -267,8 +297,13 @@ impl HubConfig {
             max_batch_waiters: DEFAULT_MAX_QUEUED_BATCHES,
             timeouts: HubTimeouts::default(),
             body_budget: DEFAULT_BODY_BUDGET,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            heavy_write_timeout: Duration::from_secs(10),
+            heavy_write_rate: 1 << 20,
             transfer_budget: DEFAULT_TRANSFER_BUDGET,
             max_quarantine: 10_000,
+            max_parked: 1_000,
+            max_held_bytes: 4 << 30,
             max_held_per_warden: 1_000,
             max_unproven_nacks: 8,
             silent_batches: 3,
@@ -291,6 +326,8 @@ impl HubConfig {
             replay_logged: false,
             #[cfg(feature = "test-hooks")]
             skip_admission: false,
+            #[cfg(feature = "test-hooks")]
+            freeze_store_failures: Default::default(),
         }
     }
 

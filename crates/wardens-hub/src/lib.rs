@@ -35,7 +35,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use wardens_protocol::ElectionId;
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE};
 use wardens_protocol::validator::{BallotValidator, NoProofValidator};
 
 pub use config::{HubConfig, HubTimeouts, RegisteredWarden};
@@ -133,6 +133,9 @@ pub struct AppInner {
     pub complaints_in_flight: sessions::ComplaintsInFlight,
     /// Request bodies being read or admitted, hub-wide, in KiB (`HubConfig::body_budget`).
     pub body_budget: Arc<tokio::sync::Semaphore>,
+    /// Close and deadline-extension bodies being read, in KiB: apart from `body_budget`, so large
+    /// uploads never keep an organizer from closing.
+    pub control_budget: Arc<tokio::sync::Semaphore>,
     /// Seats for the HTTP reads that build large responses (census, log, batches).
     pub heavy_reads: Arc<tokio::sync::Semaphore>,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
@@ -259,6 +262,12 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             wardens_protocol::wire::MAX_BATCH_PACKAGES
         )));
     }
+    // SPEC.md "Secret lifecycle": no tally runs past the wardens' seed destruction.
+    if config.timeouts.tally_deadline > std::time::Duration::from_secs(MAX_TALLY_DEADLINE) {
+        return Err(HubError::Config(format!(
+            "tally_deadline must be at most MAX_TALLY_DEADLINE ({MAX_TALLY_DEADLINE} s)"
+        )));
+    }
     let organizers = organizers(&config)?;
     std::fs::create_dir_all(&config.data_dir)?;
     let registry = Registry::new(&config.wardens)?;
@@ -302,6 +311,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     ));
     let app = AppState(Arc::new(AppInner {
         body_budget,
+        control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
         heavy_reads: Arc::new(tokio::sync::Semaphore::new(api::HEAVY_READS)),
         transfers,
         complaint_checks,

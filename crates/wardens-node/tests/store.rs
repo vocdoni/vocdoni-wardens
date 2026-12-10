@@ -373,12 +373,12 @@ fn any_other_schema_version_is_refused() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_schema"), 1);
 }
 
-/// Version 7 to 10 databases are refused and left untouched; 11 stores the freeze with its
-/// commitment sums digest.
+/// Version 7 to 11 databases are refused and left untouched; 12 stores the freeze with its
+/// commitment sums digest and the packages validated in time for a late re-admission.
 #[test]
-fn schema_7_to_10_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 11);
-    for old in [7i64, 8, 9, 10] {
+fn schema_7_to_11_are_refused() {
+    assert_eq!(NODE_SCHEMA_VERSION, 12);
+    for old in [7i64, 8, 9, 10, 11] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");
         drop(open(&path).unwrap());

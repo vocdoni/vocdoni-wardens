@@ -21,7 +21,7 @@ use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (SPEC.md
@@ -347,6 +347,11 @@ pub enum AdmissionError {
     /// The package `cast_at` is before `start`, after `end + CLOCK_SKEW`, or more than
     /// `CLOCK_SKEW` ahead of the checker's clock (SPEC.md "Ballot order").
     CastAtOutOfWindow,
+    /// The package `cast_at` is below `min`, the latest `cast_at` of this voter's logged or held
+    /// packages, so it could never be counted: sign it again cast at `min` or later.
+    CastAtBehind {
+        min: u64,
+    },
 }
 
 /// Body of every non-2xx HTTP response.

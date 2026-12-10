@@ -9,11 +9,11 @@ use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, CustodyNack, batch_digest, log_head_next,
 };
 use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
-use wardens_protocol::complaint::{Ready, ReadyProgress};
+use wardens_protocol::complaint::{Ready, ReadyProgress, ReadyRefusal};
 use wardens_protocol::counted::CountedTree;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::{CLOCK_SKEW, header_cast_at, parse_package};
 use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -202,6 +202,14 @@ fn ms(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// The latest close of an election still holding quarantined packages: `tally_deadline` after
+/// `from` (the close request or `end`, whichever is first), never past `MAX_TALLY_DEADLINE`,
+/// when the wardens destroy their seeds (SPEC.md "Admission-time complaints").
+fn drain_bound(from: i64, tally_deadline: std::time::Duration) -> i64 {
+    let max = std::time::Duration::from_secs(MAX_TALLY_DEADLINE);
+    from.saturating_add(ms(tally_deadline.min(max)))
+}
+
 struct Worker {
     app: AppState,
     eid: ElectionId,
@@ -229,6 +237,8 @@ struct Worker {
     started_at: i64,
     /// Last `remaining` of each warden's progress and when it last went down (ms).
     progress: BTreeMap<u8, (u32, i64)>,
+    /// The signed `issued_at` of each warden's last progress taken (ms).
+    progress_issued: BTreeMap<u8, i64>,
     /// Organizer-extended tally deadline (unix ms).
     tally_deadline_at: Option<i64>,
     /// A quarantine timeout may have passed: re-admit from the run loop.
@@ -326,6 +336,7 @@ impl Worker {
             banned: flags.iter().filter(|(_, f)| f.1).map(|(i, _)| *i).collect(),
             started_at: now_ms(),
             progress: BTreeMap::new(),
+            progress_issued: BTreeMap::new(),
             tally_deadline_at: e.tally_deadline_at,
             readmit_due: true,
             strikes: flags.iter().map(|(i, f)| (*i, f.0)).collect(),
@@ -599,10 +610,30 @@ impl Worker {
             self.app.config.max_rejected_per_voter,
             self.params.voter_cap(),
         );
+        let cast_ats: Vec<u64> = batch
+            .envelopes
+            .iter()
+            .map(|e| header_cast_at(&e.package).unwrap_or(0))
+            .collect();
+        let held_bound = verified.then(|| {
+            let c = &self.app.config;
+            (
+                c.max_quarantine.saturating_add(c.max_parked),
+                c.max_held_bytes,
+            )
+        });
         let pre = self
             .app
             .db
             .read(move |c| {
+                // SPEC.md "Admission-time complaints": parked packages pass every hold cap, so
+                // what the quarantine retains is bounded here, before anything is offered.
+                if let Some((count, bytes)) = held_bound {
+                    let (n, b) = store::held_retained(c, &eid)?;
+                    if n >= count as u64 || b >= bytes {
+                        return Ok(Err(()));
+                    }
+                }
                 let mut dups = store::digest_or_nonce_in_log(c, &eid, &digests, &voter_nonces)?;
                 // Nor is a package reusing the nonce of one ever quarantined (SPEC.md "Seed and
                 // malformed claims").
@@ -630,6 +661,15 @@ impl Worker {
                         }
                     }
                 }
+                // SPEC.md "Ballot order": no package its voter's logged or held ones outrank.
+                // Re-admission offers held packages, which no logged package outranks.
+                if !readmission {
+                    for r in store::cast_at_refusals(c, &eid, &voters, &cast_ats)? {
+                        if !dups.iter().any(|(q, _)| *q == r.0) {
+                            dups.push(r);
+                        }
+                    }
+                }
                 // The voter cap, here only: this worker offers one batch at a time, so the log
                 // and the held packages it counts cannot change under it.
                 dups.sort_by_key(|(p, _)| *p);
@@ -637,15 +677,22 @@ impl Worker {
                     dups = store::cap_refusals(c, &eid, &voters, cap)?;
                 }
                 let head = store::log_len_and_head(c, &eid)?;
-                Ok((dups, head))
+                Ok(Ok((dups, head)))
             })
             .await;
         let (n, prev_head) = match pre {
-            Ok((dups, _)) if !dups.is_empty() => {
+            Ok(Err(())) => {
+                let _ = reply.send(Err(api_error(
+                    ErrorCode::Busy,
+                    "the quarantine retains its bound of held packages",
+                )));
+                return Ok(Vec::new());
+            }
+            Ok(Ok((dups, _))) if !dups.is_empty() => {
                 let _ = reply.send(Err(batch_rejected(dups)));
                 return Ok(Vec::new());
             }
-            Ok((_, head)) => head,
+            Ok(Ok((_, head))) => head,
             Err(e) => {
                 self.db_failed("batch pre-check", &e)?;
                 let _ = reply.send(Err(ApiError::from(&e)));
@@ -888,7 +935,7 @@ impl Worker {
                 .close_request
                 .as_ref()
                 .map_or(end_ms, |(r, _)| (*r).min(end_ms));
-            let bound = from.saturating_add(ms(self.app.config.timeouts.tally_deadline));
+            let bound = drain_bound(from, self.app.config.timeouts.tally_deadline);
             if held && now_ms() < bound {
                 // Answered now; the close runs from a later tick.
                 for w in self.close_waiters.drain(..) {
@@ -1518,6 +1565,16 @@ impl Worker {
             Err(HubError::Store(HubStoreError::InvalidState(_))) => {
                 let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is not open")));
             }
+            // Unreachable while `cast_at_refusals` holds (one batch in flight per election).
+            Err(HubError::Store(HubStoreError::CastAtBehind { digest, min })) => {
+                tracing::error!(election = %self.eid_hex(), "package cast before its voter's logged one at commit");
+                let pos = submitted.iter().position(|x| *x == digest).unwrap_or(0);
+                let pos = u32::try_from(pos).unwrap_or(u32::MAX);
+                let _ = reply.send(Err(batch_rejected(vec![(
+                    pos,
+                    AdmissionError::CastAtBehind { min },
+                )])));
+            }
             // Unreachable while `cap_refusals` holds (one batch in flight per election).
             Err(HubError::Store(HubStoreError::VoterCap(d))) => {
                 tracing::error!(election = %self.eid_hex(), "voter cap reached at commit");
@@ -1680,16 +1737,17 @@ impl Worker {
     /// Checks shared by Ready, complaint and progress: state, signer position, verified mode,
     /// not refused earlier. Records the sender as heard from.
     fn ready_precheck(&mut self, from: &WardenId, index: u8) -> Option<HubToWarden> {
-        self.precheck(from, index, false, true)
+        self.precheck(from, index, false, Some(true))
     }
 
-    /// `voting`: also accepted while voting (complaints); `heard`: counts as a sign of life.
+    /// `voting`: also accepted while voting (complaints); `heard`: a sign of life (`Some(true)`
+    /// also for the silence rule), `None` when the caller marks it only after its own checks.
     fn precheck(
         &mut self,
         from: &WardenId,
         index: u8,
         voting: bool,
-        heard: bool,
+        heard: Option<bool>,
     ) -> Option<HubToWarden> {
         let open = matches!(self.state, ElectionState::Closing | ElectionState::Tallying)
             || (voting && self.state == ElectionState::Ready);
@@ -1715,9 +1773,11 @@ impl Worker {
             ));
         }
         let now = now_ms();
-        self.last_seen.insert(index, now);
-        if heard {
-            self.last_heard.insert(index, now);
+        if let Some(heard) = heard {
+            self.last_seen.insert(index, now);
+            if heard {
+                self.last_heard.insert(index, now);
+            }
         }
         None
     }
@@ -1783,15 +1843,15 @@ impl Worker {
         };
         let (params, app) = (self.params.clone(), self.app.clone());
         let checked = tokio::task::spawn_blocking(move || {
-            let r = ready.verify(&params, &app.registry.trusted, &cx.manifest, &cx.finals);
+            let r = ready.check(&params, &app.registry.trusted, &cx.manifest, &cx.finals);
             (ready, r)
         })
         .await;
         let ready = match checked {
             Ok((r, Ok(()))) => r,
             Ok((_, Err(why))) => {
-                // A forged signature says nothing about the warden; a signed bad list does.
-                if !matches!(why, wardens_protocol::error::TallyError::Signature(_)) {
+                // An unsigned Ready says nothing about the warden; a signed bad list does.
+                if matches!(why, ReadyRefusal::SignedInvalid(_)) {
                     self.ban(index).await?;
                 }
                 tracing::warn!(election = %self.eid_hex(), index, %why, "Ready refused");
@@ -1827,7 +1887,7 @@ impl Worker {
         proof: Vec<u8>,
         valid: Result<(), String>,
     ) -> Result<HubToWarden, Stop> {
-        if let Some(e) = self.precheck(&from, index, true, true) {
+        if let Some(e) = self.precheck(&from, index, true, Some(true)) {
             return Ok(e);
         }
         if let Err(why) = valid {
@@ -1963,7 +2023,7 @@ impl Worker {
 
     /// A warden still proving: keeps the freeze waiting for it, up to `ready_deadline`.
     async fn on_progress(&mut self, from: WardenId, p: ReadyProgress) -> HubToWarden {
-        if let Some(e) = self.precheck(&from, p.index, false, false) {
+        if let Some(e) = self.precheck(&from, p.index, false, None) {
             return e;
         }
         // Only the warden's own signed word keeps the freeze waiting (ADV-10).
@@ -1975,8 +2035,24 @@ impl Worker {
                 "progress not signed by this warden",
             );
         }
-        // Progress counts only while `remaining` goes down (SPEC.md "Freeze certificate").
+        // A replay is refused (SPEC.md "Freeze certificate"): each progress is newer than the
+        // last one taken from its warden, and not older than `progress_stall` plus the clock
+        // skew, so one captured before a hub restart soon stops counting too.
         let now = now_ms();
+        let skew = i64::try_from(CLOCK_SKEW.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let at = i64::try_from(p.issued_at).unwrap_or(i64::MAX);
+        let oldest = now
+            .saturating_sub(ms(self.app.config.timeouts.progress_stall))
+            .saturating_sub(skew);
+        let stale = at < oldest
+            || at > now.saturating_add(skew)
+            || self.progress_issued.get(&p.index).is_some_and(|t| at <= *t);
+        if stale {
+            return werr(ErrorCode::BadRequest, "stale or replayed progress");
+        }
+        self.progress_issued.insert(p.index, at);
+        self.last_seen.insert(p.index, now);
+        // Progress counts only while `remaining` goes down (SPEC.md "Freeze certificate").
         let down = self
             .progress
             .get(&p.index)
@@ -2069,6 +2145,7 @@ impl Worker {
         self.state = ElectionState::Tallying;
         tracing::info!(election = %self.eid_hex(), excluded = set.excluded.len(), "Tallying");
         if verified {
+            crash_point!(self, AfterFreezeReadys);
             return self.push_freeze_requests().await;
         }
         let mut pushed = 0usize;
@@ -2179,7 +2256,7 @@ impl Worker {
             ));
         }
         let certified = match (verified, cert) {
-            (true, Some(c)) => Some(c.freeze.counted_set_digest),
+            (true, Some(c)) => Some(c.freeze),
             (true, None) => return Ok(werr(ErrorCode::InvalidState, "no freeze certificate yet")),
             (false, _) => None,
         };
@@ -2190,11 +2267,15 @@ impl Worker {
                 return Ok(werr(ErrorCode::Internal, e.to_string()));
             }
         };
-        if certified.is_some_and(|c| c != digest) {
-            tracing::error!(election = %self.eid_hex(), "counted set differs from the certificate");
+        // Rebuilt after a restart: the sums must be the certified ones too, or the hub would
+        // finish an election the light check refuses (SPEC.md "Light receipt check").
+        if let Some(f) = &certified
+            && (f.counted_set_digest != digest || f.check_sums(&sums).is_err())
+        {
+            tracing::error!(election = %self.eid_hex(), "counted set or sums differ from the certificate");
             return Ok(werr(
                 ErrorCode::Internal,
-                "counted set differs from the certificate",
+                "counted set or commitment sums differ from the certificate",
             ));
         }
         let matrix = match self.matrix().await {
@@ -2337,6 +2418,20 @@ impl Worker {
         let (digest, sums) = self.commitment_sums().await?;
         if digest != tree.digest(&eid) {
             return Err(HubStoreError::Corrupt("counted set changed during the freeze").into());
+        }
+        #[cfg(feature = "test-hooks")]
+        if self
+            .app
+            .config
+            .freeze_store_failures
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(HubStoreError::Corrupt("injected freeze store failure").into());
         }
         self.app
             .db
@@ -2637,6 +2732,11 @@ impl Worker {
         {
             return self.fail(FailReason::TallyTimeout).await;
         }
+        // A freeze whose store failed after the Ready messages were frozen is stored and pushed
+        // from the tick, so connected wardens that never reconnect still get it.
+        if self.state == ElectionState::Tallying && self.params.verified() && !self.freeze_stored {
+            self.push_freeze_requests().await?;
+        }
         if self.state == ElectionState::Tallying {
             self.maybe_finish(now).await?;
         }
@@ -2840,5 +2940,22 @@ impl Worker {
             ElectionState::Finished | ElectionState::Failed(_) => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_drain_never_outlives_the_seeds() {
+        let max = i64::try_from(MAX_TALLY_DEADLINE * 1000).unwrap();
+        assert_eq!(drain_bound(5, Duration::from_secs(60)), 60_005);
+        assert_eq!(
+            drain_bound(5, Duration::from_secs(MAX_TALLY_DEADLINE + 1)),
+            5 + max
+        );
+        assert_eq!(drain_bound(5, Duration::MAX), 5 + max);
     }
 }

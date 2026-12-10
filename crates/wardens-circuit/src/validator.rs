@@ -10,7 +10,7 @@ use wardens_ballot::packing::Packing;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_protocol::ElectionId;
 use wardens_protocol::package::Package;
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::params::{CensusEntry, ElectionParams};
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 
 use crate::circuit::ElectionCircuit;
@@ -126,5 +126,24 @@ impl BallotValidator for StarkValidator {
         let c = self.get(&params.election_id)?;
         matches_policy(c.params(), params).ok()?;
         Some(c.params().max_weight)
+    }
+
+    /// The policy's census check ([`StarkElectionParams::check_census`]): no weight above
+    /// `max_weight`, and none below the cost of the cheapest ballot, which could cast none.
+    fn check_census(
+        &self,
+        params: &ElectionParams,
+        census: &[CensusEntry],
+    ) -> Result<(), ValidityError> {
+        if params.csp_key().is_some() {
+            return Ok(());
+        }
+        let c = self
+            .get(&params.election_id)
+            .ok_or_else(|| invalid("election not registered"))?;
+        matches_policy(c.params(), params)?;
+        c.params()
+            .check_census(census)
+            .map_err(|e| ValidityError::Invalid(format!("census: {e}")))
     }
 }

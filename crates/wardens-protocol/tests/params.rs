@@ -141,8 +141,10 @@ fn election_end_is_bounded_by_duration_and_i64() {
     p.validate(&f.trusted, Some(1_500)).unwrap();
     p.end += 1;
     assert_eq!(p.validate(&f.trusted, None), Err(ParamsError::Duration));
-    p.start = i64::MAX as u64 - 100;
-    p.end = i64::MAX as u64;
+    // The latest `cast_at`, `end + CLOCK_SKEW`, must fit an i64.
+    let skew = wardens_protocol::package::CLOCK_SKEW;
+    p.start = i64::MAX as u64 - skew - 100;
+    p.end = i64::MAX as u64 - skew;
     p.validate(&f.trusted, None).unwrap();
     p.end += 1;
     assert_eq!(p.validate(&f.trusted, None), Err(ParamsError::Duration));

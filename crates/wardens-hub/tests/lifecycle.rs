@@ -726,10 +726,19 @@ async fn verified(
     seed: u64,
     tallies: [Tally; 4],
 ) -> (Cluster, Org, wardens_protocol::ceremony::VerifiedKeySet) {
+    verified_with(name, seed, tallies, |_| {}).await
+}
+
+/// The verified config of [`verified`], tweaked before the hub starts.
+async fn verified_with(
+    name: &str,
+    seed: u64,
+    tallies: [Tally; 4],
+    tweak: impl FnOnce(&mut wardens_hub::HubConfig),
+) -> (Cluster, Org, wardens_protocol::ceremony::VerifiedKeySet) {
     let c = Cluster::start(name, 4, |cfg| {
-        cfg.validator = Some(Arc::new(AnyProof));
-        cfg.complaint_verifier = Some(Arc::new(NoComplaint));
-        cfg.timeouts.partial_grace = Duration::from_secs(60);
+        verified_config(cfg);
+        tweak(cfg);
     })
     .await;
     for (w, t) in c.wardens.iter().zip(tallies) {
@@ -742,6 +751,13 @@ async fn verified(
     org.params.flags |= FLAG_VERIFIED;
     let vks = c.ready(&mut org).await;
     (c, org, vks)
+}
+
+/// The validator, complaint verifier and partial grace of [`verified`], also after a restart.
+fn verified_config(cfg: &mut wardens_hub::HubConfig) {
+    cfg.validator = Some(Arc::new(AnyProof));
+    cfg.complaint_verifier = Some(Arc::new(NoComplaint));
+    cfg.timeouts.partial_grace = Duration::from_secs(60);
 }
 
 /// Logs three ballots (tally `[6, 4]`) with a dummy validity proof and closes.
@@ -789,6 +805,59 @@ async fn verified_finishes_on_the_theta_th_valid_aggregate() {
     assert_eq!(r.partials.len(), 2);
     #[cfg(feature = "test-hooks")]
     assert_eq!(c.hub.as_ref().unwrap().sums_built(), 1);
+    c.kill().await;
+}
+
+/// A freeze whose store fails after the Ready messages were frozen (`Tallying`) is stored and
+/// pushed again from the tick: connected wardens that never reconnect still get the request,
+/// and the election finishes.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_freeze_store_is_retried_from_the_tick() {
+    let failures = Arc::new(std::sync::atomic::AtomicU32::new(2));
+    let f = failures.clone();
+    let (c, mut org, vks) = verified_with("life_freeze_retry", 210, [Tally::Partial; 4], |cfg| {
+        cfg.freeze_store_failures = f;
+    })
+    .await;
+    vote_and_close(&c, &mut org, &vks).await;
+    let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+    assert_eq!(info.state, ElectionState::Finished);
+    assert_eq!(failures.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let r = result(&c, &org).await;
+    assert_eq!(r.result.unwrap().tally, vec![6, 4]);
+    c.kill().await;
+}
+
+/// A crash after the Ready messages are frozen and before the freeze is stored: the restarted
+/// hub stores it (with sums checked again at every partial) and finishes.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_before_the_freeze_is_stored_finishes_after_restart() {
+    use wardens_hub::hooks::{HubCrashPoint, HubHooks};
+    let (mut c, mut org, vks) =
+        verified_with("life_freeze_crash", 211, [Tally::Partial; 4], |cfg| {
+            cfg.hooks = HubHooks {
+                crash_at: Some(HubCrashPoint::AfterFreezeReadys),
+            };
+        })
+        .await;
+    vote_and_close(&c, &mut org, &vks).await;
+    await_crash(&c).await;
+    let freeze: wardens_protocol::wire::FreezeResponse = {
+        let db = rusqlite::Connection::open(c.dir.join("hub.db")).unwrap();
+        let n: i64 = db
+            .query_row("SELECT COUNT(*) FROM freezes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "the crash came before the freeze was stored");
+        c.restart(verified_config).await;
+        let info = c.http.wait_state(&org.eid(), T, |s| s.is_terminal()).await;
+        assert_eq!(info.state, ElectionState::Finished);
+        c.http.get_ok(&routes::freeze(&org.eid())).await
+    };
+    assert!(freeze.certificate.is_some());
+    let r = result(&c, &org).await;
+    assert_eq!(r.result.unwrap().tally, vec![6, 4]);
     c.kill().await;
 }
 

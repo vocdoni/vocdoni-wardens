@@ -161,10 +161,9 @@ fn largest_package() -> usize {
 #[test]
 fn old_protocol_versions_are_refused() {
     // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
-    // version 8 binds the commitment sums into the freeze and its acks; 1 to 7 were used
-    // before.
-    assert_eq!(PROTOCOL_VERSION, 8);
-    for old in 1..=7u16 {
+    // version 9 signs each proving progress with its issue time; 1 to 8 were used before.
+    assert_eq!(PROTOCOL_VERSION, 9);
+    for old in 1..=8u16 {
         assert_ne!(old, PROTOCOL_VERSION);
     }
 }
@@ -352,7 +351,11 @@ fn error_variant_indices_are_pinned() {
         assert_eq!(encode(e).unwrap(), [i as u8], "{e:?}");
         assert_eq!(decode::<AdmissionError>(&[i as u8]).unwrap(), *e);
     }
-    assert!(decode::<AdmissionError>(&[admission.len() as u8]).is_err());
+    let n = admission.len() as u8;
+    let behind = A::CastAtBehind { min: 300 };
+    assert_eq!(encode(&behind).unwrap(), [n, 0xac, 0x02]);
+    assert_eq!(decode::<AdmissionError>(&[n, 0xac, 0x02]).unwrap(), behind);
+    assert!(decode::<AdmissionError>(&[n + 1]).is_err());
     use ErrorCode as C;
     let codes = [
         C::BadRequest,

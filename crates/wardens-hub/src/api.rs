@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rand::RngExt;
 use serde::Serialize;
+use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::OwnedPermit;
 use tokio::sync::mpsc::error::TrySendError;
@@ -14,7 +15,7 @@ use tokio::sync::oneshot;
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::error::ParamsError;
-use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, header_cast_at, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
@@ -127,15 +128,41 @@ fn parse_id(s: &str) -> Result<ElectionId, ApiErr> {
 /// Largest body of a close or a deadline extension: an id, a deadline and a signature.
 const SMALL_BODY_BYTES: usize = 64 * 1024;
 
+/// `AppInner::control_budget`, in KiB: sixteen close or extension bodies at once.
+pub(crate) const CONTROL_BUDGET_KIB: usize = 16 * SMALL_BODY_BYTES / 1024;
+
+/// Longest read of a close or extension body.
+const SMALL_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Most concurrent reads of the routes that build large responses (census, log, batches).
 pub(crate) const HEAVY_READS: usize = 2;
 
-/// Reads a POST body of at most `limit` bytes; over it -> `BodyTooLarge` before decoding
-/// (AC-E20). A declared `Content-Length` over it is refused without reading. The body's bytes
-/// are first reserved in the hub-wide `body_budget` (the declared length, else `limit`), held by
-/// the returned permit; no room within `batch_queue_wait` -> `Busy`.
+/// Reads a POST body of at most `limit` bytes (`BodyTooLarge` over it, AC-E20), its declared or
+/// maximal length first reserved in `body_budget` (`Busy` without room within `batch_queue_wait`).
+/// A body not complete within `body_read_timeout` is refused, which frees it (SPEC.md "Limits").
 async fn read_body(
     app: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<(Bytes, OwnedSemaphorePermit), ApiErr> {
+    let budget = (&app.body_budget, app.config.body_read_timeout);
+    read_body_from(app, budget, headers, body, limit).await
+}
+
+/// [`read_body`] of a close or extension, from `control_budget` within `SMALL_BODY_TIMEOUT`.
+async fn read_small_body(
+    app: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<(Bytes, OwnedSemaphorePermit), ApiErr> {
+    let budget = (&app.control_budget, SMALL_BODY_TIMEOUT);
+    read_body_from(app, budget, headers, body, SMALL_BODY_BYTES).await
+}
+
+async fn read_body_from(
+    app: &AppState,
+    (budget, deadline): (&Arc<tokio::sync::Semaphore>, std::time::Duration),
     headers: &HeaderMap,
     body: Body,
     limit: usize,
@@ -145,17 +172,21 @@ async fn read_body(
     let kib = u32::try_from(limit.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
     let room = tokio::time::timeout(
         app.config.batch_queue_wait,
-        app.body_budget.clone().acquire_many_owned(kib),
+        budget.clone().acquire_many_owned(kib),
     );
     let permit = match room.await {
         Ok(Ok(p)) => p,
         Ok(Err(_)) => return Err(unavailable()),
         Err(_) => return Err(err(ErrorCode::Busy, "request bodies fill the hub's budget")),
     };
-    let bytes = axum::body::to_bytes(body, limit)
-        .await
-        .map_err(|_| too_large())?;
-    Ok((bytes, permit))
+    match tokio::time::timeout(deadline, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => Ok((bytes, permit)),
+        Ok(Err(_)) => Err(too_large()),
+        Err(_) => Err(err(
+            ErrorCode::BadRequest,
+            format!("body not received within {} s", deadline.as_secs()),
+        )),
+    }
 }
 
 /// The declared `Content-Length`, refused over `limit` (`BodyTooLarge`).
@@ -172,6 +203,44 @@ fn declared_len(headers: &HeaderMap, limit: usize) -> Result<Option<usize>, ApiE
         Some(n) => Ok(Some(usize::try_from(n).unwrap_or(limit))),
         None => Ok(None),
     }
+}
+
+/// Frames of a heavy response: the seat is held until hyper has taken the last one.
+const HEAVY_FRAME: usize = 64 * 1024;
+
+/// `v` as a response that holds `seat` until its last frame is taken or the client is gone. A
+/// writer task feeds it, so a client that stops reading loses the rest, and the seat, after
+/// `heavy_write_timeout` plus its size at `heavy_write_rate` (SPEC.md "Sizing under load").
+fn ok_heavy<T: Serialize>(app: &AppState, v: &T, seat: OwnedSemaphorePermit) -> ApiResult {
+    let body = Bytes::from(wire::encode(v).map_err(|e| err(ErrorCode::Internal, e.to_string()))?);
+    let len = body.len();
+    let rate = app.config.heavy_write_rate.max(1);
+    let secs = u64::try_from(len).unwrap_or(u64::MAX) / rate;
+    let end = tokio::time::Instant::now()
+        + app.config.heavy_write_timeout
+        + std::time::Duration::from_secs(secs);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+    tokio::spawn(async move {
+        let _seat = seat;
+        let mut rest = body;
+        while !rest.is_empty() {
+            let frame = rest.split_to(rest.len().min(HEAVY_FRAME));
+            match tokio::time::timeout_at(end, tx.send(Ok(frame))).await {
+                Ok(Ok(())) => {}
+                // The client went away, or stalled past the deadline: drop the rest.
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
+    });
+    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+    let headers = [
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(wire::CONTENT_TYPE),
+        ),
+        (header::CONTENT_LENGTH, HeaderValue::from(len)),
+    ];
+    Ok((headers, Body::from_stream(stream)).into_response())
 }
 
 /// A seat for a large response; `Busy` if none frees within `batch_queue_wait`.
@@ -289,13 +358,21 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         .map_err(|e| err(ErrorCode::InvalidParams, format!("lattice matrix: {e}")))?;
     // A CSP election has no census; a census election's must match its params, and no weight
     // may be above what its ballot proofs can carry.
-    let max_weight = app.validator.max_weight(&req.params);
+    let (max_weight, validator) = (app.validator.max_weight(&req.params), app.validator.clone());
     let (req, census_ok) = blocking(move || {
-        let r = req.params.check_creation_census(&req.census, max_weight);
+        let r = req
+            .params
+            .check_creation_census(&req.census, max_weight)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                validator
+                    .check_census(&req.params, &req.census)
+                    .map_err(|e| e.to_string())
+            });
         (req, r)
     })
     .await?;
-    census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e.to_string()))?;
+    census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e))?;
     if app.dead.is_dead() {
         return Err(unavailable());
     }
@@ -348,6 +425,10 @@ async fn submit_batch(
     };
     let now = now_secs();
     if now < ctx.params.start || now >= ctx.params.end {
+        return Err(err(ErrorCode::NotOpen, "election is not open"));
+    }
+    // Its stored state too: key ceremony, a close accepted or under way takes no ballot.
+    if !app.db.query(move |c| store::takes_ballots(c, &eid)).await? {
         return Err(err(ErrorCode::NotOpen, "election is not open"));
     }
     let (bytes, budget) = read_body(&app, &headers, body, MAX_BODY_BYTES).await?;
@@ -454,6 +535,7 @@ fn replay_keys(eid: &ElectionId, envelopes: &[BallotEnvelope]) -> Vec<store::Rep
                 digest: pkg_digest(p),
                 voter_id,
                 nonce: p.get(65..97)?.try_into().ok()?,
+                cast_at: header_cast_at(p)?,
             })
         })
         .collect()
@@ -520,7 +602,7 @@ async fn close_election(
     body: Body,
 ) -> ApiResult {
     let eid = parse_id(&id)?;
-    let (bytes, _budget) = read_body(&app, &headers, body, SMALL_BODY_BYTES).await?;
+    let (bytes, _budget) = read_small_body(&app, &headers, body).await?;
     let req: CloseElection = decode_body(bytes).await?;
     if req.election_id != eid {
         return Err(err(ErrorCode::BadRequest, "path id differs from body id"));
@@ -613,7 +695,7 @@ async fn get_election(State(app): State<AppState>, Path(id): Path<String>) -> Ap
 /// `NotFound` for an unknown election and for a CSP election, which has no census.
 async fn get_census(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
-    let _seat = heavy_read(&app).await?;
+    let seat = heavy_read(&app).await?;
     let census = app
         .db
         .query(move |c| {
@@ -627,12 +709,12 @@ async fn get_census(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
         })
         .await?
         .ok_or_else(not_found)?;
-    ok(&CensusResponse { census })
+    ok_heavy(&app, &CensusResponse { census }, seat)
 }
 
 async fn get_log(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let eid = parse_id(&id)?;
-    let _seat = heavy_read(&app).await?;
+    let seat = heavy_read(&app).await?;
     let entries = app
         .db
         .query(move |c| {
@@ -643,7 +725,7 @@ async fn get_log(State(app): State<AppState>, Path(id): Path<String>) -> ApiResu
         })
         .await?
         .ok_or_else(not_found)?;
-    ok(&LogResponse { entries })
+    ok_heavy(&app, &LogResponse { entries }, seat)
 }
 
 async fn get_batch(
@@ -654,13 +736,13 @@ async fn get_batch(
     let n: u32 = n
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
-    let _seat = heavy_read(&app).await?;
+    let seat = heavy_read(&app).await?;
     let (entry, envelopes) = app
         .db
         .query(move |c| store::batch(c, &eid, n))
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok(&BatchResponse { entry, envelopes })
+    ok_heavy(&app, &BatchResponse { entry, envelopes }, seat)
 }
 
 async fn get_batch_packages(
@@ -671,13 +753,13 @@ async fn get_batch_packages(
     let n: u32 = n
         .parse()
         .map_err(|_| err(ErrorCode::BadRequest, "batch number must be a u32"))?;
-    let _seat = heavy_read(&app).await?;
+    let seat = heavy_read(&app).await?;
     let (entry, envelopes) = app
         .db
         .query(move |c| store::batch_packages(c, &eid, n))
         .await?
         .ok_or_else(|| err(ErrorCode::NotFound, "batch not found"))?;
-    ok(&BatchPackagesResponse { entry, envelopes })
+    ok_heavy(&app, &BatchPackagesResponse { entry, envelopes }, seat)
 }
 
 async fn get_manifest(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
@@ -882,7 +964,7 @@ async fn extend_tally_deadline(
     body: Body,
 ) -> ApiResult {
     let eid = parse_id(&id)?;
-    let (bytes, _budget) = read_body(&app, &headers, body, SMALL_BODY_BYTES).await?;
+    let (bytes, _budget) = read_small_body(&app, &headers, body).await?;
     let req: ExtendTallyDeadline = decode_body(bytes).await?;
     if req.election_id != eid {
         return Err(err(ErrorCode::BadRequest, "path id differs from body id"));

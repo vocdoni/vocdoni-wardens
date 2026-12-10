@@ -38,4 +38,7 @@ pub use verifier::{
     verify_election_data, verify_rejection, verify_verified_election,
     verify_verified_election_data,
 };
-pub use voter::{Voter, VoterPolicy, fetch_verified_key_set, fetch_verified_key_set_with_policy};
+pub use voter::{
+    Voter, VoterPolicy, cast_ballot, cast_ballot_at, fetch_verified_key_set,
+    fetch_verified_key_set_with_policy,
+};

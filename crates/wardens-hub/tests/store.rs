@@ -898,6 +898,7 @@ fn replays_and_quarantined_nonces_are_found_before_admission() {
         digest: [d; 32],
         voter_id: [v; 32],
         nonce: [n; 32],
+        cast_at: u64::MAX,
     };
     let keys = [
         key(0, 10, 20, 30), // logged
@@ -918,6 +919,38 @@ fn replays_and_quarantined_nonces_are_found_before_admission() {
     );
     assert!(!hub_store::nonce_in_quarantine(&conn, &eid, &[21; 32], &[31; 32], &[11; 32]).unwrap());
     assert!(hub_store::nonce_in_quarantine(&conn, &eid, &[21; 32], &[31; 32], &[13; 32]).unwrap());
+}
+
+/// A pooled read whose caller is dropped mid-read keeps its seat until its connection is
+/// back: reads started right after never find the pool empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_pooled_read_holds_its_seat_until_its_connection_is_back() {
+    use std::time::Duration;
+    let dir = tmpdir("read-pool-cancel");
+    let path = dir.join("hub.db");
+    let writer = hub_store::open(&path).unwrap();
+    let readers = (0..2)
+        .map(|_| hub_store::open_reader(&path).unwrap())
+        .collect();
+    let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let db = hub_store::Db::with_readers(writer, readers, dead);
+    for round in 0..20 {
+        for _ in 0..2 {
+            let slow = db.query(|c| {
+                std::thread::sleep(Duration::from_millis(30));
+                hub_store::election_state(c, &[0; 32])
+            });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(2), slow)
+                    .await
+                    .is_err()
+            );
+        }
+        let reads = (0..4).map(|_| db.query(|c| hub_store::election_state(c, &[0; 32])));
+        for r in futures_util::future::join_all(reads).await {
+            assert!(r.is_ok(), "round {round}: {r:?}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1088,10 +1121,11 @@ fn envelope_cast_at(d: u8, v: u8, cast_at: u64) -> BallotEnvelope {
     e
 }
 
-/// SPEC.md "Ballot order": a voter's held package is dropped only by a package of its voter
-/// cast no later than it, held or logged; a held ballot cast later survives an older one.
+/// SPEC.md "Ballot order": a voter keeps at most one held package. A package cast no earlier
+/// drops the held one; one cast earlier than the held one (NACKed after a later package of its
+/// batch) is dropped at once; logging drops held packages cast no later than the logged one.
 #[test]
-fn only_a_package_cast_no_earlier_supersedes_a_held_one() {
+fn a_voter_keeps_at_most_one_held_package() {
     use wardens_hub::store::{Hold, QuarantineIn};
     use wardens_protocol::wire::PackageStatus;
     let dir = tmpdir("cast-at-quarantine");
@@ -1114,22 +1148,52 @@ fn only_a_package_cast_no_earlier_supersedes_a_held_one() {
             PackageStatus::Quarantined { .. }
         )
     };
+    let held_of = |c: &rusqlite::Connection, v: u8| -> i64 {
+        c.query_row(
+            "SELECT COUNT(*) FROM quarantine WHERE voter_id = ?1 AND state = 'held'",
+            [[v; 32].as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
     let kept = Hold::Held {
         cancelled: Vec::new(),
     };
-    // Voter 1: package 1 cast at 200 is held; package 2, cast at 100 and held after it,
-    // cancels nothing; package 3 cast at 200 cancels both.
+    // Voter 1: package 1 cast at 200 is held; package 2, cast at 100 and held after it, is
+    // dropped at once; package 3 cast at 200 drops package 1.
     assert_eq!(hold(&mut conn, 1, 1, 200), kept);
-    assert_eq!(hold(&mut conn, 2, 1, 100), kept);
-    assert!(held(&conn, 1) && held(&conn, 2));
-    match hold(&mut conn, 3, 1, 200) {
-        Hold::Held { mut cancelled } => {
-            cancelled.sort();
-            assert_eq!(cancelled, vec![[1; 32], [2; 32]]);
+    assert_eq!(
+        hold(&mut conn, 2, 1, 100),
+        Hold::Held {
+            cancelled: vec![[2; 32]]
         }
-        other => panic!("{other:?}"),
-    }
-    // Voter 2: package 5 cast at 300 is held; logging package 6, cast at 250, keeps it.
+    );
+    assert!(held(&conn, 1) && !held(&conn, 2));
+    assert!(hub_store::in_quarantine(&conn, &eid, &[2; 32]).unwrap());
+    assert_eq!(held_of(&conn, 1), 1);
+    assert_eq!(
+        hold(&mut conn, 3, 1, 200),
+        Hold::Held {
+            cancelled: vec![[1; 32]]
+        }
+    );
+    assert_eq!(held_of(&conn, 1), 1);
+    // A parked package follows the same rule.
+    let e = envelope_cast_at(4, 1, 150);
+    let q = QuarantineIn {
+        digest: [4; 32],
+        voter_id: [1; 32],
+        nonce: [4; 32],
+        envelope: &e,
+    };
+    assert_eq!(
+        hub_store::park(&mut conn, &eid, &q, 2, 1).unwrap(),
+        vec![[4; 32]]
+    );
+    assert!(held(&conn, 3) && !held(&conn, 4));
+    assert_eq!(held_of(&conn, 1), 1);
+    // Voter 2: package 5 cast at 300 is held; logging package 6, cast at 250 in the batch
+    // it was taken out of, keeps it.
     assert_eq!(hold(&mut conn, 5, 2, 300), kept);
     let mut b0 = inflight(0, [4; 32], &[([6; 32], [2; 32], [6; 32])]);
     let batch = Arc::get_mut(&mut b0.batch).unwrap();
@@ -1166,6 +1230,74 @@ fn only_a_package_cast_no_earlier_supersedes_a_held_one() {
     )
     .unwrap();
     assert_eq!(dropped, vec![[5; 32]]);
+}
+
+/// SPEC.md "Ballot order": admission refuses a package cast before its voter's latest logged
+/// or held one (`CastAtBehind` with that bound); ties pass. The unauthenticated pre-check sees
+/// the log only, and the commit refuses what the log outranks.
+#[test]
+fn a_package_cast_before_its_voters_logged_or_held_one_is_refused() {
+    use wardens_hub::store::{HubStoreError, QuarantineIn, ReplayKey};
+    use wardens_protocol::wire::AdmissionError;
+    let dir = tmpdir("cast-at-behind");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [9u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    let behind = |min| AdmissionError::CastAtBehind { min };
+    // Voter 1 has package 1 logged at 200; voter 2 has package 2 held at 300.
+    let mut b0 = inflight(0, [4; 32], &[([1; 32], [1; 32], [1; 32])]);
+    Arc::get_mut(&mut b0.batch).unwrap().envelopes[0] = envelope_cast_at(1, 1, 200);
+    hub_store::commit_batch(&mut conn, &eid, &b0, &cert(&b0, eid), &[50; 32], 1, 9, &[]).unwrap();
+    let e = envelope_cast_at(2, 2, 300);
+    let q = QuarantineIn {
+        digest: [2; 32],
+        voter_id: [2; 32],
+        nonce: [2; 32],
+        envelope: &e,
+    };
+    hub_store::hold(&mut conn, &eid, &q, 1, 1, 10, 10).unwrap();
+    let (v1, v2, v3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    // Positions: voter 1 at 199 (behind), 200 (tie), voter 2 at 299 (behind its held one),
+    // voter 3 at 50 then 40 (behind position 4), voter 1 at 250 then 210 (behind position 6).
+    let voters = [v1, v1, v2, v3, v3, v1, v1];
+    let casts = [199, 200, 299, 50, 40, 250, 210];
+    assert_eq!(
+        hub_store::cast_at_refusals(&conn, &eid, &voters, &casts).unwrap(),
+        vec![
+            (0, behind(200)),
+            (2, behind(300)),
+            (4, behind(50)),
+            (6, behind(250))
+        ]
+    );
+    // The pre-check before any signature: the log's bound only, never a held package's.
+    let key = |position: u32, v: [u8; 32], cast_at: u64| ReplayKey {
+        position,
+        digest: [100 + position as u8; 32],
+        voter_id: v,
+        nonce: [100 + position as u8; 32],
+        cast_at,
+    };
+    let keys = [key(0, v1, 199), key(1, v1, 200), key(2, v2, 1)];
+    assert_eq!(
+        hub_store::replay_refusals(&conn, &eid, &keys).unwrap(),
+        vec![(0, behind(200))]
+    );
+    // The commit refuses a package its voter's logged one outranks, and logs nothing.
+    let mut b1 = inflight(1, [50; 32], &[([3; 32], [1; 32], [3; 32])]);
+    Arc::get_mut(&mut b1.batch).unwrap().envelopes[0] = envelope_cast_at(3, 1, 150);
+    let r = hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 9, &[]);
+    assert!(
+        matches!(r, Err(HubStoreError::CastAtBehind { digest, min: 200 }) if digest == [3; 32]),
+        "{r:?}"
+    );
+    assert_eq!(hub_store::logged_packages(&conn, &eid).unwrap().len(), 1);
+    // What the quarantine retains: one held package and its stored bytes.
+    let (n, bytes) = hub_store::held_retained(&conn, &eid).unwrap();
+    assert_eq!(n, 1);
+    let e = envelope_cast_at(2, 2, 300);
+    let size = e.package.len() + 5 + e.voter_pk.len() + e.voter_sig.len();
+    assert_eq!(bytes, size as u64);
 }
 
 /// The stored counted-set tree serves the proofs the in-memory tree gives, across row chunks,

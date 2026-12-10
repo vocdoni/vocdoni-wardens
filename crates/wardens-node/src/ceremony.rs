@@ -94,6 +94,10 @@ impl<A: HubApi> Node<A> {
             params
                 .check_creation_census(&census, max_weight)
                 .map_err(|e| NodeError::refused(ErrorCode::CensusMismatch, e.to_string()))?;
+            if let Some(v) = &core.validator {
+                v.check_census(&params, &census)
+                    .map_err(|e| NodeError::refused(ErrorCode::CensusMismatch, e.to_string()))?;
+            }
             let eid = params.election_id;
             if let Some(key) = stored_key(&core, &params)? {
                 return Ok(key);

@@ -15,6 +15,9 @@ pub enum NodeCrashPoint {
 /// Receives `(election_id, rho_i)` once the seed file is durable (test-only).
 pub type SeedHook = Arc<dyn Fn(ElectionId, [u8; 64]) + Send + Sync>;
 
+/// Called with the election id after the tally reader read a chunk, before it is handed on.
+pub type ChunkHook = Arc<dyn Fn(ElectionId) + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct NodeHooks {
     /// Called with rho_i right after the seed file is durably written (AC-E9 byte search).
@@ -39,4 +42,6 @@ pub struct NodeHooks {
     pub nack_openable: bool,
     /// Background opens of this election wait this long before they start.
     pub open_delay: Option<(ElectionId, Duration)>,
+    /// Runs after each chunk the tally reader prefetched (`reopen_chunk_read`).
+    pub reopen_chunk_read: Option<ChunkHook>,
 }

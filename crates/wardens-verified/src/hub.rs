@@ -66,6 +66,12 @@ pub struct HubArgs {
     /// Packages held in quarantine at once per election (default 10000).
     #[arg(long)]
     pub max_quarantine: Option<usize>,
+    /// Held packages beyond --max-quarantine before new batches get Busy (default 1000).
+    #[arg(long)]
+    pub max_parked: Option<usize>,
+    /// Stored bytes of held packages at which new batches get Busy (default 4 GiB).
+    #[arg(long)]
+    pub max_held_bytes: Option<u64>,
     /// Held packages one warden's NACKs may keep without its complaint (default 1000).
     #[arg(long)]
     pub max_held_per_warden: Option<usize>,
@@ -158,6 +164,12 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     }
     if let Some(n) = args.max_quarantine {
         cfg.max_quarantine = n;
+    }
+    if let Some(n) = args.max_parked {
+        cfg.max_parked = n;
+    }
+    if let Some(n) = args.max_held_bytes {
+        cfg.max_held_bytes = n;
     }
     if let Some(n) = args.max_held_per_warden {
         cfg.max_held_per_warden = n;

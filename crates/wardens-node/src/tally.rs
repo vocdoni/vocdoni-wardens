@@ -94,6 +94,10 @@ fn reopen_sum(
                             .collect::<Result<Vec<_>, _>>()
                     })
                 });
+                #[cfg(feature = "test-hooks")]
+                if let Some(hook) = &core.hooks.reopen_chunk_read {
+                    hook(*eid);
+                }
                 let stop = read.is_err();
                 if bytes_tx.send(read).is_err() || stop {
                     return;
@@ -105,6 +109,9 @@ fn reopen_sum(
         let mut sum = OpeningSum::new(lanes);
         for read in bytes_rx {
             let bytes = read?;
+            // A chunk already started may finish, none starts after expiry or destruction, a
+            // prefetched one included (SPEC.md "Secret lifecycle").
+            core.check_seed_live(row)?;
             let parts: Vec<_> = bytes.chunks(bytes.len().div_ceil(threads).max(1)).collect();
             let sums = wardens_protocol::parallel::map(&parts, threads, |part| {
                 let mut sum = OpeningSum::new(lanes);
@@ -348,7 +355,8 @@ fn ready_or_progress(
         }
         locked(&core.proving_at_close).insert(eid);
         core.kick_prover(eid);
-        let p = ReadyProgress::create(manifest, index, missing, &core.sk, &mut os_rng())?;
+        let at = u64::try_from(crate::now_ms()).unwrap_or(0);
+        let p = ReadyProgress::create(manifest, index, missing, at, &core.sk, &mut os_rng())?;
         return Ok(WardenToHub::Progress(p));
     }
     // Kept in `proving_at_close` until the hub holds every listed complaint (`missing_uploads`).
@@ -926,6 +934,12 @@ impl<A: HubApi> Node<A> {
         let m = &req.manifest;
         let eid = m.election_id;
         let row = self.verified_row(eid).await?;
+        // The freeze this warden acked already: the stored ack again, without reading the log
+        // or the packages; it vouches for nothing new.
+        let f = req.freeze();
+        if let Some(bytes) = self.core.db(move |c| store::freeze_ack_of(c, &f)).await? {
+            return Ok(Outcome::Reply(decode(&bytes)?));
+        }
         // Binds the manifest as `TallyStart` does (a different one halts) and stores our Ready.
         self.tally_start_for_freeze(m).await?;
         self.ensure_at_manifest(eid, m.batch_count, m.manifest_head)

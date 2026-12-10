@@ -225,6 +225,27 @@ async fn freeze_ack_is_signed_once_and_resent_after_a_restart() {
     assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 1);
 }
 
+/// A request for the freeze this warden acked already is answered with the stored ack, without
+/// reading the log again: it still comes once the package bytes are gone.
+#[tokio::test]
+async fn a_repeated_freeze_request_gets_the_stored_ack_without_a_recount() {
+    let (h, own) = closed("freeze_ack_repeat", 3, 64, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let t = std::time::Instant::now();
+    let first = push(&h, freeze_msg(&req)).await;
+    let full = t.elapsed();
+    assert!(
+        matches!(first, Some(WardenToHub::FreezeAck(_))),
+        "{first:?}"
+    );
+    h.db().execute("DELETE FROM package_blobs", []).unwrap();
+    let t = std::time::Instant::now();
+    let again = push(&h, freeze_msg(&req)).await;
+    let stored = t.elapsed();
+    assert_eq!(again, first, "same bytes, with no package to read");
+    eprintln!("freeze request to ack, 64 packages: {full:?} checked, {stored:?} stored");
+}
+
 #[tokio::test]
 async fn a_freeze_request_that_fails_its_check_binds_nothing() {
     // Voter 0's package fails at warden 2, which lists it.
