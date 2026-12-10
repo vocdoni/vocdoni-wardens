@@ -12,7 +12,7 @@ Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe 
 | Largest at ν = 16 | 100,000 voters (74 ballots/s): 10^6 would need about 3.5 TB of disk, this machine has 1.2 TB free |
 | Ballot proof, native, one thread | 144 to 189 ms at ν ≤ 5 and 498 to 586 ms at ν = 16, every shape from 1 to 64 fields; the committee, not the fields, sets the cost |
 | Ballot proof, WASM (Node) | 1.7 to 1.8 times native: 0.27 to 0.33 s warm at ν = 5, 0.90 to 0.99 s at ν = 16; at most 1.14 s cold and 178 MB |
-| Ballot proof size and verify | 582 to 959 KB (under a quarter of `MAX_PROOF_BYTES`), 2.3 to 3.7 ms to verify |
+| Ballot proof size and verify | 582 to 959 KB over the grid, 2.3 to 3.7 ms to verify; the widest policy the circuit accepts (20-bit values, 62-bit cost range, ν = θ = 16) reaches 1.82 MB, under half of `MAX_PROOF_BYTES` |
 | Admission at the hub | 0.10 ms per envelope without a proof (0.14 ms with a CSP credential), 2.4 ms with one; 5,800 proved envelopes/s on 32 threads |
 | Verified end to end | largest 20,000 voters at ν = 5; 97 proofs/s on 32 threads (about 6 per physical core), 27/s at ν = 16; verified ingest about 110 ballots/s with one batch in flight |
 | Warden tally | 1.44 ms of CPU per counted ballot per warden; 0.30 ms of wall time per counted ballot with five wardens on 32 threads (5 minutes at 10^6) |
@@ -254,8 +254,8 @@ xychart-beta
 The mode changes the cost by at most 12 % at 8 fields. Lanes are what costs: a weight bound of
 2^32 − 1 makes every slot 56 bits (one per lane), which doubles the lanes of range15 and halves the
 fields that fit. Unique values cost most in size, `n(n−1)/2` comparison columns: 896 KB at 32
-fields against 680 KB for range15. The largest honest proof measured is 959,225 bytes (ranked, 32
-fields, ν = 16), under a quarter of `MAX_PROOF_BYTES`; the largest prove time 586 ms on one thread.
+fields against 680 KB for range15. The largest proof in this grid is 959,225 bytes (ranked, 32
+fields, ν = 16), under a quarter of `MAX_PROOF_BYTES`; the largest prove time 586 ms on one thread. The widest policy the circuit accepts (64 fields of 20-bit values with a 62-bit cost range, ν = θ = 16, 22 lanes) is outside this grid and gives 1,816,281 bytes (`largest_honest_proofs_fit_the_cap` in `wardens-circuit`), still under half of `MAX_PROOF_BYTES`.
 Verification costs 2.3 to 3.7 ms on one thread in every shape.
 
 Plonky3's multithreading helps mainly at large ν:

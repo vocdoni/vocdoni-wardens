@@ -8,8 +8,8 @@ decapsulation by warden `i`'s key gives: a zero-knowledge STARK of either the se
 rejection (a malformed claim), revealing nothing else (no `m'`, no key), and the native code around it.
 The relation uses no `J`, no `z` and no ceremony change, and proves KeyGen from `d`.
 
-One complaint per proof. A complaint, seed or malformed, proves in 0.93 to 0.99 s on one thread (0.24 s on 32) and
-verifies in 23 to 31 ms (13 to 16 ms with the setup cached), with a 2.44 MB proof, 107.06 conjectured and 100.48 proven
+One complaint per proof. A complaint, seed or malformed, proves in about 0.9 s on one thread (0.18 to 0.19 s on 16 to 32)
+and verifies in 27 to 30 ms (8 to 10 ms with the setup cached), with a 2.44 MB proof, 107.06 conjectured and 100.48 proven
 list-decoding bits
 ([Measurements](#measurements)).
 
@@ -266,15 +266,16 @@ seed|malformed`, medians of 3 runs, `--features parallel` with rayon at 1 or 32 
 `prove_complaint` end to end (key derivation, witness, setup, traces, STARK, self-check); verify is
 `verify_complaint` (statement, setup, STARK).
 
-| Profile | Claim | Threads | Prove | Verify | Proof | Peak RSS | Conjectured bits |
-|---|---|---|---|---|---|---|---|
-| P16 | seed | 1 | 0.931 s | 0.024 s | 2.44 MB | 0.57 GB | 107.06 |
-| P16 | malformed | 1 | 0.985 s | 0.023 s | 2.44 MB | 0.57 GB | 107.06 |
-| P16 | seed | 32 | 0.238 s | 0.028 s | 2.44 MB | 0.60 GB | 107.06 |
-| P16 | malformed | 32 | 0.238 s | 0.031 s | 2.44 MB | 0.60 GB | 107.06 |
+| Profile | Claim | Threads | Prove | Verify | Verify, setup cached | Proof | Peak RSS | Conjectured bits |
+|---|---|---|---|---|---|---|---|---|
+| P16 | seed | 1 | 0.893 s | 30 ms | 8 ms | 2.44 MB | 0.58 GB | 107.06 |
+| P16 | malformed | 1 | 0.901 s | 29 ms | 8 ms | 2.44 MB | 0.57 GB | 107.06 |
+| P16 | seed | 16 | 0.184 s | 27 ms | 8 to 9 ms | 2.44 MB | 0.58 GB | 107.06 |
+| P16 | seed | 32 | 0.190 s | 27 ms | 8 to 9 ms | 2.44 MB | 0.61 GB | 107.06 |
+| P16 | malformed | 32 | 0.194 s | 28 ms | 8 to 10 ms | 2.44 MB | 0.60 GB | 107.06 |
 
-Every row has 100.48 proven list-decoding bits. Verify is the first check of a statement; a process that
-already verified it reuses the setup (13 to 16 ms). Measured on a machine shared with other jobs, medians of 5.
+Every row has 100.48 proven list-decoding bits. Medians of 3 at commit 15d8a94, from
+[BENCHMARK.md](../../BENCHMARK.md#complaint-proofs), which has every thread count.
 
 The KeyGen part (seven permutations, six CBD slots) is about 0.33 s of the one-thread proving time
 and 15 KB of the proof (measured at 22 queries).

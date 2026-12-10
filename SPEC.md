@@ -2145,8 +2145,10 @@ Larger ballots (BENCHMARK.md). "Heavy" is a voter cap of 10^6, values 0 to 15, c
 weighted with `max_weight = 2^32 − 1`: one lane per field. "Approval" is 64 approval fields,
 unweighted, voter cap 10^6, in 22 lanes. At ν = 5 a heavy ballot of 24 fields has a proof of about
 695 KB and an approval ballot of 64 fields one of about 652 KB; 64 approval fields at ν = θ = 16
-give about 795 KB. The largest honest proof measured is 959,225 bytes (32 ranked fields with
-`unique_values` at ν = 16), under a quarter of `MAX_PROOF_BYTES`. Prove time grows with ν far more
+give about 795 KB. The largest proof in the benchmark grid is 959,225 bytes (32 ranked fields with
+`unique_values` at ν = 16). The widest policy the circuit accepts (64 fields of 20-bit values and a
+62-bit cost range at ν = θ = 16, 22 lanes) gives 1,816,281 bytes, under half of `MAX_PROOF_BYTES`;
+`largest_honest_proofs_fit_the_cap` pins that bound. Prove time grows with ν far more
 than with the fields: one thread proves 1 to 64 approval fields in 155 to 182 ms at ν = 5 and 498 to
 547 ms at ν = 16. `unique_values` adds `n(n−1)/2` columns: at 32 fields, the cap, 496.
 
