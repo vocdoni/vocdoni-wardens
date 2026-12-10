@@ -53,14 +53,15 @@ pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageR
 enum Opened {
     /// Every package opens: their statuses are `ok` already.
     All,
-    /// Not opened here (no seed): the background open sets the statuses.
+    /// Not opened here (test hook only): the background open sets the statuses.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     Unchecked,
     Nack(CustodyNack),
 }
 
 /// Verified custody (SPEC.md "Admission-time complaints"): opens every offered package, in
 /// parallel. If some do not open, keeps them to prove their complaints in the background and
-/// returns the signed NACK listing them.
+/// returns the signed NACK listing them. Without a usable seed the offer is refused: no ack.
 fn nack_unopenable(
     core: &Arc<Core>,
     row: &ElectionRow,
@@ -73,9 +74,7 @@ fn nack_unopenable(
     if core.hooks.skip_custody_open {
         return Ok(Opened::Unchecked);
     }
-    let Some(seed) = core.load_seed(row)? else {
-        return Ok(Opened::Unchecked);
-    };
+    let seed = core.load_seed(row)?;
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
     let (params, index) = (&row.params, row.my_index);
@@ -248,6 +247,10 @@ impl<A: HubApi> Node<A> {
                 Opened::Unchecked => false,
             }
         } else {
+            // A custodian acks only what it can open later (SPEC.md "Custody"): no usable
+            // seed, no ack.
+            let (core, r2) = (self.core.clone(), row.clone());
+            blocking(move || core.load_seed(&r2).map(drop)).await?;
             false
         };
         // D6.5.5.4: durable store (one transaction, synchronous=FULL) before any ack; the voter

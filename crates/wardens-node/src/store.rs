@@ -758,6 +758,42 @@ pub fn set_closing_seen(conn: &Connection, eid: &ElectionId) -> Result<(), Store
     Ok(())
 }
 
+/// Whether the election's secrets are recorded as destroyed (`false` without a row).
+pub fn secrets_destroyed(conn: &Connection, eid: &ElectionId) -> Result<bool, StoreError> {
+    let v: Option<i64> = conn
+        .prepare_cached("SELECT secrets_destroyed FROM elections WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))
+        .optional()?;
+    Ok(v == Some(1))
+}
+
+/// Elections not yet recorded destroyed whose `end_time` is before `horizon`
+/// (`now - max_tally_deadline`): their seeds are past the retention deadline (D8).
+pub fn expired_elections(conn: &Connection, horizon: u64) -> Result<Vec<ElectionId>, StoreError> {
+    let horizon = i64::try_from(horizon).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT election_id FROM elections WHERE secrets_destroyed = 0 AND end_time < ?1
+         ORDER BY election_id",
+    )?;
+    let rows = stmt.query_map(params![horizon], |r| r.get::<_, Vec<u8>>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(to32(row?, "election_id")?);
+    }
+    Ok(out)
+}
+
+/// The smallest `end_time` of the elections whose secrets are not destroyed.
+pub fn earliest_live_end(conn: &Connection) -> Result<Option<u64>, StoreError> {
+    let end: Option<i64> = conn.query_row(
+        "SELECT MIN(end_time) FROM elections WHERE secrets_destroyed = 0",
+        [],
+        |r| r.get(0),
+    )?;
+    end.map(|e| u64::try_from(e).map_err(|_| StoreError::Corrupt("end_time")))
+        .transpose()
+}
+
 pub fn mark_destroyed(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE elections SET secrets_destroyed = 1 WHERE election_id = ?1",

@@ -388,3 +388,28 @@ async fn an_empty_counted_set_publishes_nothing() {
     assert_eq!(reply, None);
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 }
+
+/// SPEC.md "Custody": an ack promises a sum under the certificate, so a warden whose seed file
+/// is gone (not destroyed by D8) acks no new freeze, even with every status `ok`.
+#[tokio::test]
+async fn a_missing_seed_gets_no_new_freeze_ack() {
+    let (h, own) = closed("freeze_missing_seed", 4, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let seed = h.dir.join("secrets").join(format!(
+        "{}.seed",
+        wardens_protocol::wire::hex32(&h.e.eid())
+    ));
+    let bytes = std::fs::read(&seed).unwrap();
+    std::fs::remove_file(&seed).unwrap();
+    let (code, detail) = refused(push(&h, freeze_msg(&req)).await);
+    assert_eq!(code, ErrorCode::InvalidState, "{detail}");
+    assert!(detail.contains("missing"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+    // With the seed back, the same request is acked.
+    std::fs::write(&seed, bytes).unwrap();
+    let reply = push(&h, freeze_msg(&req)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+}

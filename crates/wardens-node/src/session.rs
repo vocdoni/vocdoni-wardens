@@ -704,6 +704,34 @@ async fn reconcile_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     }
 }
 
+/// Longest sleep of the expiry timer, so a new election's deadline is seen in time.
+pub const EXPIRY_POLL: Duration = Duration::from_secs(5);
+
+/// D8 hard expiry on its own task: it never waits behind an election queue, so a busy or
+/// flooded election cannot keep a seed past `end + max_tally_deadline` (SPEC.md "Secret
+/// lifecycle").
+async fn expiry_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
+    loop {
+        let s = sh.clone();
+        let next = blocking(move || {
+            if let Err(e) = s.node.expire_due() {
+                tracing::error!(error = %e, "seed expiry failed; retrying");
+            }
+            s.node.next_expiry()
+        })
+        .await;
+        let now = crate::now_secs();
+        let wait = match next {
+            Ok(Some(at)) => Duration::from_secs(at.saturating_sub(now)).min(EXPIRY_POLL),
+            _ => EXPIRY_POLL,
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = sh.halted() => return,
+        }
+    }
+}
+
 /// Loads the identity key, opens the DB and secret store, retries destruction for terminal
 /// elections, then runs the session loop (connect, auth, reconcile, handle pushes, reconnect
 /// with backoff) until shutdown.
@@ -752,6 +780,7 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         tokio::spawn(session_loop(sh.clone())),
         tokio::spawn(reconcile_timer(sh.clone())),
         tokio::spawn(progress_ticker(sh.clone())),
+        tokio::spawn(expiry_timer(sh.clone())),
     ];
     Ok(WardenHandle {
         warden_id,

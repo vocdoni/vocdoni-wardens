@@ -1325,7 +1325,11 @@ async fn replaced_seed_is_refused_and_never_marks_packages_bad() {
         let original = read_node_seed(&h.dir, &eid).unwrap();
         std::fs::write(seed_path(&h.dir, &eid), bytes).unwrap();
         let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
-        h.commit(batch).await;
+        // A seed it cannot use gets no ack (SPEC.md "Custody"); the batch arrives by catch-up.
+        let r = h.node.handle_push(h.offer(0, h.head, &batch)).await;
+        assert_eq!(err_code(r), ErrorCode::Internal, "{name}: offer refused");
+        assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0, "{name}");
+        h.commit_by_catch_up(batch).await;
         h.node.idle().await;
         assert_eq!(status_counts(&h), (0, 0, 2), "{name}: nothing opened");
 

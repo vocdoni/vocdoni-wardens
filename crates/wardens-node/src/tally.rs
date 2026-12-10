@@ -72,15 +72,14 @@ fn reopen_sum(
     counted: &[LoggedPackage],
 ) -> Result<Option<OpeningSum>, NodeError> {
     let (eid, params, index) = (&row.election_id, &row.params, row.my_index);
-    let seed = core
-        .load_seed(row)?
-        .ok_or_else(|| NodeError::refused(ErrorCode::InvalidState, "seed already destroyed"))?;
+    let seed = core.load_seed(row)?;
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     // A sum over a strict prefix of `C` must not linger (D7.8).
     let mut sum = OpeningSum::new(usize::from(params.num_fields));
     for chunk in counted.chunks(REOPEN_CHUNK) {
+        core.check_seed_live(row)?;
         let bytes = core.with_db(|c| {
             chunk
                 .iter()
@@ -829,6 +828,10 @@ impl<A: HubApi> Node<A> {
         let core = self.core.clone();
         let index = row.my_index;
         let (binding, bytes) = blocking(move || {
+            // A new ack promises a sum under the certificate: refused without a usable seed.
+            if core.with_db(|c| store::acked_freeze(c, &eid))?.is_none() {
+                drop(core.load_seed(&row)?);
+            }
             core.with_db(|c| {
                 store::bind_freeze(c, &freeze, || {
                     FreezeAck::create(freeze.clone(), index, &core.sk, &mut os_rng())

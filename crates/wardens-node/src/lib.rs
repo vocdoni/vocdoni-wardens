@@ -102,6 +102,9 @@ pub(crate) struct Core {
     pub(crate) dead: watch::Sender<bool>,
     /// Number of running background open tasks (`Node::idle`).
     busy: watch::Sender<usize>,
+    /// Serializes seed loads with seed destruction: once `destroy_election` returns, no load
+    /// can start (SPEC.md "Secret lifecycle").
+    seed_lock: Mutex<()>,
     #[cfg(feature = "test-hooks")]
     pub(crate) hooks: hooks::NodeHooks,
     #[cfg(feature = "test-hooks")]
@@ -318,20 +321,76 @@ impl Core {
         });
     }
 
-    /// Reads `rho_i` (`None` if destroyed) and checks it, in constant time, against the seed
-    /// commitment `g_i` of this warden's stored election key. A replaced or damaged seed file
-    /// is an error: it must never be used to open (and so mark `bad_transport`) any package.
-    pub(crate) fn load_seed(&self, row: &ElectionRow) -> Result<Option<KemSeed>, NodeError> {
+    /// The seed retention deadline (D8): `end + max_tally_deadline`, in unix seconds.
+    pub(crate) fn seed_deadline(&self, row: &ElectionRow) -> u64 {
+        row.end_time
+            .saturating_add(self.timeouts.max_tally_deadline.as_secs())
+    }
+
+    /// Past the retention deadline no seed use may start, whether or not the file is gone yet.
+    pub(crate) fn seed_expired(&self, row: &ElectionRow) -> bool {
+        now_secs() > self.seed_deadline(row)
+    }
+
+    /// Refuses once the seed is expired or recorded as destroyed (read fresh, not from `row`);
+    /// long loops over one loaded key call it between chunks.
+    pub(crate) fn check_seed_live(&self, row: &ElectionRow) -> Result<(), NodeError> {
+        if self.seed_expired(row) {
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "past end + max_tally_deadline; the seed is not used",
+            ));
+        }
+        let eid = row.election_id;
+        if self.with_db(|c| store::secrets_destroyed(c, &eid))? {
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "the election's seed is destroyed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads `rho_i` and checks it, in constant time, against the seed commitment `g_i` of this
+    /// warden's stored election key. Refused after expiry or destruction; a missing file for a
+    /// live election, or a replaced or damaged one, is an error: such a seed must never decide
+    /// that a package does not open.
+    pub(crate) fn load_seed(&self, row: &ElectionRow) -> Result<KemSeed, NodeError> {
         let eid = &row.election_id;
+        let _gate = locked(&self.seed_lock);
+        self.check_seed_live(row)?;
         let Some(seed) = self.secrets.read_seed(eid)? else {
-            return Ok(None);
+            tracing::error!(election = %hex32(eid), "seed file missing for a live election; refusing to act on it");
+            return Err(NodeError::refused(
+                ErrorCode::InvalidState,
+                "seed file missing for a live election",
+            ));
         };
         let key = decode::<WardenElectionKey>(&row.election_key)?;
         if !seed_matches_commit(eid, row.my_index, &seed, &key.g) {
             tracing::error!(election = %hex32(eid), "seed file does not match the published seed commitment; refusing to use it");
             return Err(SecretError::CommitmentMismatch.into());
         }
-        Ok(Some(seed))
+        Ok(seed)
+    }
+
+    /// Destroys the seed of every election past its retention deadline (D8), however busy its
+    /// queue is; returns the elections destroyed.
+    pub(crate) fn expire_due(&self) -> Result<Vec<ElectionId>, NodeError> {
+        let horizon = now_secs().saturating_sub(self.timeouts.max_tally_deadline.as_secs());
+        let due = self.with_db(|c| store::expired_elections(c, horizon))?;
+        for eid in &due {
+            tracing::warn!(election = %hex32(eid), "past end + max_tally_deadline; destroying seed");
+            self.destroy_election(eid, None)?;
+        }
+        Ok(due)
+    }
+
+    /// When [`Core::expire_due`] has work next: the earliest retention deadline still pending.
+    pub(crate) fn next_expiry(&self) -> Result<Option<u64>, NodeError> {
+        let end = self.with_db(|c| store::earliest_live_end(c))?;
+        let mtd = self.timeouts.max_tally_deadline.as_secs();
+        Ok(end.map(|e| e.saturating_add(mtd).saturating_add(1)))
     }
 
     /// Starts the background prover of `eid` (or asks the running one for another pass). It
@@ -381,7 +440,7 @@ impl Core {
         let Some(row) = self.with_db(|c| store::election(c, eid))? else {
             return Ok(0);
         };
-        if !row.params.verified() || row.secrets_destroyed {
+        if !row.params.verified() || row.secrets_destroyed || self.seed_expired(&row) {
             return Ok(0);
         }
         let threads = self.budget.slots();
@@ -390,9 +449,6 @@ impl Core {
         if due.is_empty() {
             return Ok(0);
         }
-        let Some(seed) = self.load_seed(&row)? else {
-            return Ok(0);
-        };
         let ek = decode::<WardenElectionKey>(&row.election_key)?.ek;
         let (params, index) = (&row.params, row.my_index);
         let matrix = self.matrix(params)?;
@@ -406,15 +462,20 @@ impl Core {
                 .ok_or_else(|| Failed::Retry("package bytes missing".into()))?;
             let pkg = parse_package(params, &bytes).map_err(|e| Failed::Retry(e.to_string()))?;
             // A panicking prover is one failed attempt of this package, retried with backoff.
-            let proved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let blob = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _slot = self.budget.acquire();
+                // Loaded only once a slot is held, so the expiry check is the last word before
+                // this use; a proof already running when the seed expires may finish.
+                let seed = self
+                    .load_seed(&row)
+                    .map_err(|e| Failed::Retry(e.to_string()))?;
                 self.complaint_blob(prover.as_ref(), params, &matrix, index, &seed, &ek, &pkg)
+                    .map_err(|e| match e {
+                        ComplaintError::Opens => Failed::Opens,
+                        e => Failed::Retry(e.to_string()),
+                    })
             }))
-            .map_err(|_| Failed::Retry("complaint prover panicked".into()))?;
-            let blob = proved.map_err(|e| match e {
-                ComplaintError::Opens => Failed::Opens,
-                e => Failed::Retry(e.to_string()),
-            })?;
+            .map_err(|_| Failed::Retry("complaint prover panicked".into()))??;
             if blob.len() > MAX_COMPLAINT_PROOF_BYTES {
                 return Err(Failed::Retry("proof over MAX_COMPLAINT_PROOF_BYTES".into()));
             }
@@ -474,7 +535,8 @@ impl Core {
     }
 
     /// Opens every unopened package of `batch` (or all) and persists only `ok | bad_transport`
-    /// (D8: shares and `K_i` stay in zeroizing memory). Without a seed nothing can be opened.
+    /// (D8: shares and `K_i` stay in zeroizing memory). After expiry or destruction nothing is
+    /// opened; a live election without a usable seed is an error, never `bad_transport`.
     /// In a verified election each package that does not open is queued for a complaint.
     pub(crate) fn open_unopened(
         self: &Arc<Self>,
@@ -484,21 +546,30 @@ impl Core {
         let Some(row) = self.with_db(|c| store::election(c, eid))? else {
             return Ok(());
         };
-        let Some(seed) = self.load_seed(&row)? else {
+        if row.secrets_destroyed || self.seed_expired(&row) {
             return Ok(());
-        };
-        let dk = KemDecapsKey::from_seed(&seed);
-        drop(seed);
-        let matrix = self.matrix(&row.params)?;
+        }
+        let mut key: Option<(KemDecapsKey, Arc<Matrix>)> = None;
         loop {
             let rows = self.with_db(|c| store::unopened(c, eid, batch, OPEN_CHUNK))?;
             if rows.is_empty() {
                 return Ok(());
             }
+            self.check_seed_live(&row)?;
+            // The seed is read only when a package waits for it.
+            let (dk, matrix) = match &key {
+                Some(k) => k,
+                None => {
+                    let seed = self.load_seed(&row)?;
+                    let dk = KemDecapsKey::from_seed(&seed);
+                    drop(seed);
+                    key.insert((dk, self.matrix(&row.params)?))
+                }
+            };
             let mut results = Vec::with_capacity(rows.len());
             for p in rows {
                 let t = Instant::now();
-                let ok = check_one(&row.params, &matrix, row.my_index, &dk, &p.bytes);
+                let ok = check_one(&row.params, matrix, row.my_index, dk, &p.bytes);
                 self.metrics.opened(t.elapsed());
                 let status = if ok { Status::Ok } else { Status::BadTransport };
                 results.push((p.batch_no, p.position, p.digest, status));
@@ -603,6 +674,7 @@ impl<A: HubApi> Node<A> {
                 metrics: Metrics::default(),
                 dead: watch::Sender::new(false),
                 busy: watch::Sender::new(0),
+                seed_lock: Mutex::default(),
                 #[cfg(feature = "test-hooks")]
                 hooks: hooks::NodeHooks::default(),
                 #[cfg(feature = "test-hooks")]
