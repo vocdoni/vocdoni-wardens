@@ -335,7 +335,8 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
     assert_eq!(refusals(&conn, &[[20; 32], [22; 32]], 3), vec![]);
     assert_eq!(refusals(&conn, &[[22; 32], [22; 32]], 3), vec![]);
     assert_eq!(refusals(&conn, &[[22; 32], [23; 32]], 3), over);
-    // The commit itself refuses a batch over the cap and inserts nothing.
+    // The commit itself refuses a batch over the cap, naming the first voter over it, and
+    // inserts nothing.
     let b1 = inflight(
         1,
         [50; 32],
@@ -346,7 +347,7 @@ fn the_cap_check_and_the_commit_bound_the_logged_voters() {
     );
     assert!(matches!(
         hub_store::commit_batch(&mut conn, &eid, &b1, &cert(&b1, eid), &[51; 32], 2, 3),
-        Err(HubStoreError::InvalidState(ElectionState::Ready))
+        Err(HubStoreError::VoterCap(d)) if d == [13; 32]
     ));
     assert_eq!(
         hub_store::log_len_and_head(&conn, &eid).unwrap(),

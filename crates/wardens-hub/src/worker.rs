@@ -722,7 +722,7 @@ impl Worker {
                         let pick = |f: Fate| removed.iter().filter(move |r| r.1 == f).map(|r| r.0);
                         let held = pick(Fate::Held).chain(pick(Fate::Parked)).collect();
                         let refused = pick(Fate::Refused).collect();
-                        self.commit(inf, reply, held, refused).await?;
+                        self.commit(inf, reply, held, refused, &submitted).await?;
                     } else {
                         let _ = reply.send(Err(api_error(ErrorCode::Internal, "batch lost")));
                     }
@@ -1379,6 +1379,7 @@ impl Worker {
         reply: oneshot::Sender<Result<BatchCommittedResponse, ApiError>>,
         quarantined: Vec<Digest>,
         refused: Vec<Digest>,
+        submitted: &[Digest],
     ) -> Step {
         let cert = CustodyCertificate {
             election_id: self.eid,
@@ -1421,6 +1422,16 @@ impl Worker {
             }
             Err(HubError::Store(HubStoreError::InvalidState(_))) => {
                 let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is not open")));
+            }
+            // Unreachable while `cap_refusals` holds (one batch in flight per election).
+            Err(HubError::Store(HubStoreError::VoterCap(d))) => {
+                tracing::error!(election = %self.eid_hex(), "voter cap reached at commit");
+                let pos = submitted.iter().position(|x| *x == d).unwrap_or(0);
+                let pos = u32::try_from(pos).unwrap_or(u32::MAX);
+                let _ = reply.send(Err(batch_rejected(vec![(
+                    pos,
+                    AdmissionError::VoterCapReached,
+                )])));
             }
             Err(e) => {
                 self.db_failed("commit batch", &e)?;

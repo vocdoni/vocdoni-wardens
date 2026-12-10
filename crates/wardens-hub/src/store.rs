@@ -317,6 +317,10 @@ pub enum HubStoreError {
     /// The write contradicts a stored message of the same sender.
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    /// A commit would log more distinct voters than the cap; the package of the first voter
+    /// over it.
+    #[error("voter cap reached")]
+    VoterCap(Digest),
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
@@ -1603,8 +1607,9 @@ pub fn cap_refusals(
 }
 
 /// Appends the batch in flight to the log in one IMMEDIATE transaction; `InvalidState` and no
-/// insert unless the state is `ready`, no manifest exists, `batch_no` is next and the logged
-/// voters stay within `cap` (D7.0). Returns the held packages its voters superseded.
+/// insert unless the state is `ready`, no manifest exists and `batch_no` is next (D7.0), and
+/// `VoterCap` unless the logged voters stay within `cap`. Returns the held packages its voters
+/// superseded.
 pub fn commit_batch(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1655,6 +1660,11 @@ pub fn commit_batch(
             "SELECT 1 FROM log_packages WHERE election_id = ?1 AND voter_id = ?2 LIMIT 1",
         )?;
         let mut new_voters: i64 = 0;
+        let logged_voters: i64 = tx.query_row(
+            "SELECT voter_count FROM elections WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )?;
         let mut proof = tx.prepare(
             "INSERT INTO log_proofs (election_id, batch_no, position, proof) VALUES (?1, ?2, ?3, ?4)",
         )?;
@@ -1669,6 +1679,9 @@ pub fn commit_batch(
             // Before its row: a second package of the voter in this batch finds the first.
             if !logged_voter.exists(params![eid, vid.as_slice()])? {
                 new_voters += 1;
+                if logged_voters.saturating_add(new_voters) > i64::from(cap) {
+                    return Err(HubStoreError::VoterCap(*d));
+                }
             }
             package.execute(params![
                 eid,
@@ -1697,7 +1710,7 @@ pub fn commit_batch(
             params![eid.as_slice(), new_voters, cap],
         )?;
         if counted != 1 {
-            return Err(HubStoreError::InvalidState(state));
+            return Err(HubStoreError::Corrupt("voter_count"));
         }
     }
     let dropped = settle_quarantine(&tx, eid, &inflight.batch.digests, &inflight.batch.voter_ids)?;
