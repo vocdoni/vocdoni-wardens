@@ -1334,6 +1334,47 @@ async fn a_tally_deadline_past_the_seed_retention_is_refused_at_startup() {
         .await;
 }
 
+/// A validator whose own census check refuses every census.
+struct RefusesCensus;
+
+impl wardens_protocol::validator::BallotValidator for RefusesCensus {
+    fn check(
+        &self,
+        _params: &wardens_protocol::params::ElectionParams,
+        _package: &wardens_protocol::package::Package,
+        _weight: u64,
+        _proof: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Ok(())
+    }
+
+    fn check_census(
+        &self,
+        _params: &wardens_protocol::params::ElectionParams,
+        _census: &[wardens_protocol::params::CensusEntry],
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Err(wardens_protocol::validator::ValidityError::Invalid(
+            "a weight below the cheapest ballot".into(),
+        ))
+    }
+}
+
+/// The validator's census check runs at creation: a census it refuses is `CensusMismatch` and
+/// no election is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_census_the_validator_refuses_creates_no_election() {
+    let c = Cluster::start("api_census_policy", 3, |cfg| {
+        cfg.validator = Some(Arc::new(RefusesCensus));
+    })
+    .await;
+    let mut org = Org::new(21, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let (s, e) = c.http.post_err(routes::ELECTIONS, &org.create()).await;
+    assert_eq!((s, e.code), (400, ErrorCode::CensusMismatch), "{e:?}");
+    assert!(e.detail.contains("cheapest ballot"), "{}", e.detail);
+    assert_eq!(c.http.get(&routes::election(&org.eid())).await.0, 404);
+    c.kill().await;
+}
+
 struct RejectProofless;
 
 impl wardens_protocol::validator::BallotValidator for RejectProofless {

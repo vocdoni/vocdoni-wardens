@@ -105,6 +105,54 @@ fn serves_only_registered_verified_elections_with_the_policys_params() {
     refused(&u, &f.policy.wardens, "not verified");
 }
 
+/// The policy's census check (`StarkElectionParams::check_census`) runs through the validator,
+/// which the hub and every warden call at creation and at the key ceremony: a weight below the
+/// cheapest ballot's cost (`CensusBelowCost`) or above `max_weight` is refused.
+#[test]
+fn the_validator_checks_the_census_against_the_policy() {
+    use wardens_protocol::params::{CensusEntry, census_root};
+    let m = BallotMode {
+        num_fields: 2,
+        min_value: 1,
+        max_value: 15,
+        unique_values: false,
+        cost_exponent: 1,
+        max_value_sum: 0,
+        min_value_sum: 0,
+        cost_from_weight: true,
+        weighted: false,
+    };
+    let f = fixture(3, 2, m, 100, 4, 9);
+    let census = |w: u64| {
+        let mut c: Vec<CensusEntry> = f
+            .voters
+            .iter()
+            .map(|v| CensusEntry {
+                voter_id: wardens_protocol::params::voter_id(v.public_key().as_bytes()),
+                weight: w,
+            })
+            .collect();
+        c.sort_by_key(|e| e.voter_id);
+        c
+    };
+    // Two fields of at least 1, each costing its value: a weight below 2 can cast nothing.
+    for (w, ok) in [(1, false), (2, true), (100, true), (101, false)] {
+        let c = census(w);
+        let mut wardens = f.policy.wardens.clone();
+        wardens.flags |= FLAG_VERIFIED;
+        wardens.eligibility = Eligibility::Census {
+            root: census_root(&c).unwrap(),
+            size: c.len() as u32,
+        };
+        let policy = StarkElectionParams::new(wardens, m, 100).unwrap();
+        let v = StarkValidator::new();
+        assert!(v.check_census(&policy.wardens, &c).is_err(), "unregistered");
+        v.register(policy.clone()).unwrap();
+        let got = v.check_census(&policy.wardens, &c);
+        assert_eq!(got.is_ok(), ok, "weight {w}: {got:?}");
+    }
+}
+
 /// Honest, refused and repeated ballot proofs on the real statement.
 mod ballot_proof {
     use std::panic::{AssertUnwindSafe, catch_unwind};

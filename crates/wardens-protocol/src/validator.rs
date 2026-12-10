@@ -2,7 +2,7 @@
 use thiserror::Error;
 
 use crate::package::Package;
-use crate::params::ElectionParams;
+use crate::params::{CensusEntry, ElectionParams};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ValidityError {
@@ -33,6 +33,16 @@ pub trait BallotValidator: Send + Sync {
     /// with a heavier voter is refused at creation and at the key ceremony.
     fn max_weight(&self, _params: &ElectionParams) -> Option<u64> {
         None
+    }
+
+    /// This validator's own check of a census election's census, run with `max_weight` at
+    /// creation and at the key ceremony (SPEC.md "Eligibility and election setup order").
+    fn check_census(
+        &self,
+        _params: &ElectionParams,
+        _census: &[CensusEntry],
+    ) -> Result<(), ValidityError> {
+        Ok(())
     }
 }
 

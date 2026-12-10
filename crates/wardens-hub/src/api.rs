@@ -360,13 +360,21 @@ async fn create_election(State(app): State<AppState>, headers: HeaderMap, body: 
         .map_err(|e| err(ErrorCode::InvalidParams, format!("lattice matrix: {e}")))?;
     // A CSP election has no census; a census election's must match its params, and no weight
     // may be above what its ballot proofs can carry.
-    let max_weight = app.validator.max_weight(&req.params);
+    let (max_weight, validator) = (app.validator.max_weight(&req.params), app.validator.clone());
     let (req, census_ok) = blocking(move || {
-        let r = req.params.check_creation_census(&req.census, max_weight);
+        let r = req
+            .params
+            .check_creation_census(&req.census, max_weight)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                validator
+                    .check_census(&req.params, &req.census)
+                    .map_err(|e| e.to_string())
+            });
         (req, r)
     })
     .await?;
-    census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e.to_string()))?;
+    census_ok.map_err(|e| err(ErrorCode::CensusMismatch, e))?;
     if app.dead.is_dead() {
         return Err(unavailable());
     }

@@ -1393,7 +1393,10 @@ under `cost_from_weight` a weight below the larger of `min_value_sum` and the ch
 cost (`CensusBelowCost`: that voter could cast no ballot) and, as the wardens do, any weight but 1
 in an unverified election. A CSP election has no census to check: its CSP must not issue a weight
 below that floor, and a voter with one gets `CostAboveLimit` from its own prover. The hub at creation and every
-warden at the key ceremony also refuse a census weight above their validator's `max_weight`. A
+warden at the key ceremony also run it themselves, through their validator
+(`BallotValidator::check_census`, which `StarkValidator` answers with the registered policy's
+`check_census`), and refuse a census weight above their validator's `max_weight`: a census it
+refuses gets `CensusMismatch`, and no election or key. A
 voter enrolled after the census was fixed is refused as not in the census; enrol it with CSP mode
 instead. With the production binaries, registering means installing the policy file
 ([Verified binaries and policy files](#133-verified-binaries-and-policy-files)).

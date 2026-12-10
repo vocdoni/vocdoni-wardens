@@ -1564,6 +1564,46 @@ impl wardens_protocol::validator::BallotValidator for ServesNothing {
     }
 }
 
+/// A validator whose own census check refuses every census (as a policy whose cheapest
+/// ballot costs more than a voter's weight).
+struct RefusesCensus;
+
+impl wardens_protocol::validator::BallotValidator for RefusesCensus {
+    fn check(
+        &self,
+        _: &ElectionParams,
+        _: &wardens_protocol::package::Package,
+        _: u64,
+        _: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Ok(())
+    }
+
+    fn check_census(
+        &self,
+        _: &ElectionParams,
+        _: &[wardens_protocol::params::CensusEntry],
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        Err(wardens_protocol::validator::ValidityError::Invalid(
+            "a weight below the cheapest ballot".into(),
+        ))
+    }
+}
+
+/// The validator's census check runs at the key ceremony: a census it refuses gets no key,
+/// no seed and no row.
+#[tokio::test]
+async fn a_census_the_validator_refuses_gets_no_key() {
+    let mut h = Harness::new("census_refused", election(&[0, 1, 2], 2, 2, 1, 2, 30));
+    let node = open_node(&h.dir, &h.hub, trusted_all())
+        .with_validator(Some(std::sync::Arc::new(RefusesCensus)));
+    drop(std::mem::replace(&mut h.node, node));
+    let r = h.node.handle_push(h.e.ceremony_request()).await;
+    assert_eq!(err_code(r), ErrorCode::CensusMismatch);
+    assert!(read_node_seed(&h.dir, &h.e.eid()).is_none());
+    assert_eq!(h.count("SELECT COUNT(*) FROM elections"), 0);
+}
+
 /// A warden whose validator does not serve the election refuses its ceremony before it
 /// writes a seed or stores anything.
 #[tokio::test]
