@@ -432,13 +432,24 @@ fn rejects_tally_above_max_value_times_counted_bound() {
     let published = d.result.result.as_ref().unwrap();
     assert_eq!(published.consistency, Consistency::Consistent);
     assert_eq!(published.tally[0], e.expected_tally[0] + 1000);
-    // census_size = 4, Σ K = 5, max_value = 10.
+    // |C| = 3 (voter 1 re-votes, voter 2 is excluded), max_value = 10.
     assert_eq!(
         verify_election_data(d, &over.params.election_id, &over.trusted),
         Err(VerifyError::TallyOutOfRange {
             field: 0,
             value: e.expected_tally[0] + 1000,
-            bound: u128::from(MAX_VALUE) * 4,
+            bound: u128::from(MAX_VALUE) * 3,
+        })
+    );
+    // The bound is the exact counted set, not the smaller of the census and Σ K (4 here).
+    let slight = build_election(Last::SlightlyOver);
+    assert_eq!(slight.expected_tally[0], 32);
+    assert_eq!(
+        verify_election_data(&slight.data, &slight.params.election_id, &slight.trusted),
+        Err(VerifyError::TallyOutOfRange {
+            field: 0,
+            value: 32,
+            bound: u128::from(MAX_VALUE) * 3,
         })
     );
 }

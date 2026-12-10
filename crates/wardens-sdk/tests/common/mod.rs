@@ -74,6 +74,20 @@ pub enum Last {
     OffPolynomial,
     /// Field 0 is shared as `1009`, past `max_value`; every share is on one polynomial.
     OverMax,
+    /// Field 0 is shared as `24`: the tally (32) passes `max_value * min(N, Σ K)` = 40 but not
+    /// `max_value * |C|` = 30.
+    SlightlyOver,
+}
+
+impl Last {
+    /// What voter 3 adds to field 0 past its vote.
+    fn excess(self) -> u64 {
+        match self {
+            Last::OverMax => 1000,
+            Last::SlightlyOver => 15,
+            _ => 0,
+        }
+    }
 }
 
 pub struct Election {
@@ -194,9 +208,7 @@ fn last_package(
 ) -> Vec<u8> {
     let params = &verified.params;
     let mut votes = votes.to_vec();
-    if last == Last::OverMax {
-        votes[0] += 1000;
-    }
+    votes[0] += last.excess();
     let mut rows = vec![Vec::new(); usize::from(params.nu)];
     for v in votes {
         let shares = share(Fp::from_canonical(v).unwrap(), params.theta, params.nu, r).unwrap();
@@ -423,7 +435,7 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
     let csd = counted_set_digest(&params.election_id, &counted);
     // Final packages: voter 0 [1, 2], voter 1 re-votes votes[3] = [7, 8], voter 2 is excluded,
     // voter 3 [9, 10] (field 0 is 1009 with `OverMax`).
-    let over = if last == Last::OverMax { 1000 } else { 0 };
+    let over = last.excess();
     let expected_tally = vec![1 + 7 + 9 + over, 2 + 8 + 10];
     let pkgs: Vec<Package> = counted
         .iter()

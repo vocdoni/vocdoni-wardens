@@ -525,7 +525,7 @@ impl<'a> Stream<'a> {
                 {
                     return Err(VerifyError::ResultMismatch);
                 }
-                check_tally_bound(params, self.served.log, &computed.tally)?;
+                check_tally_bound(params, self.counted.len(), &computed.tally)?;
                 outcome(computed.tally, computed.consistency)
             }
             ElectionState::Failed(FailReason::Inconsistent) => {
@@ -801,16 +801,14 @@ pub(super) fn election_matrix(params: &ElectionParams) -> Result<Matrix, VerifyE
 }
 
 /// No ballot proof bounds a voter's values, so a modified client can push a field tally past
-/// what honest ballots allow. Each counted ballot adds at most `max_value` per field, and the
-/// counted set holds at most one package per voter id, at most the voter cap `N` of them, and at
-/// most every logged package, so `tally[f] <= max_value * min(N, Σ K)`.
+/// what honest ballots allow. Each of the `counted` ballots adds at most `max_value` per field,
+/// so `tally[f] <= max_value * |C|` (SPEC.md "Who is trusted for what").
 fn check_tally_bound(
     params: &ElectionParams,
-    log: &[LogEntryInfo],
+    counted: usize,
     tally: &[u64],
 ) -> Result<(), VerifyError> {
-    let logged: u64 = log.iter().map(|e| u64::from(e.k)).sum();
-    let counted = logged.min(u64::from(params.voter_cap()));
+    let counted = u64::try_from(counted).unwrap_or(u64::MAX);
     let bound = u128::from(params.max_value) * u128::from(counted);
     for (field, &value) in tally.iter().enumerate() {
         if u128::from(value) > bound {
