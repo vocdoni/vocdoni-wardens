@@ -421,6 +421,10 @@ async fn submit_batch(
     if now < ctx.params.start || now >= ctx.params.end {
         return Err(err(ErrorCode::NotOpen, "election is not open"));
     }
+    // Its stored state too: key ceremony, a close accepted or under way takes no ballot.
+    if !app.db.query(move |c| store::takes_ballots(c, &eid)).await? {
+        return Err(err(ErrorCode::NotOpen, "election is not open"));
+    }
     let (bytes, budget) = read_body(&app, &headers, body, MAX_BODY_BYTES).await?;
     if bytes.get(..32) != Some(eid.as_slice()) {
         return Err(err(ErrorCode::BadRequest, "path id differs from body id"));

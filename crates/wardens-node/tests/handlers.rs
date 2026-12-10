@@ -1715,7 +1715,7 @@ async fn a_late_readmission_of_packages_validated_before_the_deadline_is_acked()
     }
     let r = h
         .node
-        .handle_push(h.offer(1, h.head, &[honest.clone()]))
+        .handle_push(h.offer(1, h.head, std::slice::from_ref(&honest)))
         .await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
     // Destruction drops the set.

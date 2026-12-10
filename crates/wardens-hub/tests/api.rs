@@ -445,6 +445,87 @@ async fn a_batch_for_a_closed_or_unknown_election_is_refused_unread() {
     c.kill().await;
 }
 
+/// Answers the head of a batch POST without its body: the status code it got.
+async fn unread_status(addr: std::net::SocketAddr, eid: &wardens_protocol::ElectionId) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut stream = post_head_only(addr, &routes::batches(eid), 1 << 20).await;
+    let mut head = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut head))
+        .await
+        .expect("answered before the body")
+        .unwrap();
+    String::from_utf8_lossy(&head[9..12]).into_owned()
+}
+
+/// The pre-body check reads the stored state: a batch during the key ceremony, `Closing` or
+/// `Tallying` inside the signed window is refused without its body being read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_outside_the_ready_state_is_refused_unread() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let v = calls.clone();
+    let c = Cluster::start("api_unread_state", 3, move |cfg| {
+        cfg.validator = Some(Arc::new(Counting(v)));
+    })
+    .await;
+    // Key ceremony: the wardens never answer it.
+    for w in &c.wardens {
+        w.set_behavior(|b| b.ceremony = false);
+    }
+    let mut keying = Org::new(18, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let _: CreateElectionResponse = c.http.post_ok(routes::ELECTIONS, &keying.create()).await;
+    assert_eq!(
+        unread_status(c.addr(), &keying.eid()).await,
+        "409",
+        "key ceremony"
+    );
+    // Closing: no warden reports.
+    for w in &c.wardens {
+        w.set_behavior(|b| {
+            b.ceremony = true;
+            b.report = false;
+        });
+    }
+    let mut closing = Org::new(19, &ElectionSpec::new(3, 2, 2, 1, 3));
+    c.ready(&mut closing).await;
+    let r: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&closing.eid()), &closing.close())
+        .await;
+    assert_eq!(r.state, ElectionState::Closing);
+    assert_eq!(
+        unread_status(c.addr(), &closing.eid()).await,
+        "409",
+        "closing"
+    );
+    // Tallying: reports come, partials do not.
+    for w in &c.wardens {
+        w.set_behavior(|b| {
+            b.report = true;
+            b.tally = fake_warden::Tally::Silent;
+        });
+    }
+    let mut tallying = Org::new(20, &ElectionSpec::new(3, 2, 2, 1, 3));
+    c.ready(&mut tallying).await;
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&tallying.eid()), &tallying.close())
+        .await;
+    let eid = tallying.eid();
+    let state = wait_for(Duration::from_secs(10), || {
+        let http = c.http.clone();
+        async move { (http.info(&eid).await.state == ElectionState::Tallying).then_some(()) }
+    })
+    .await;
+    assert!(state.is_some(), "tallying");
+    assert_eq!(unread_status(c.addr(), &eid).await, "409", "tallying");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no envelope reached the validator"
+    );
+    c.kill().await;
+}
+
 /// Bodies being read hold a hub-wide byte budget: a batch finding no room is `Busy`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_bodies_share_a_hub_wide_byte_budget() {
@@ -1230,6 +1311,27 @@ async fn max_batch_outside_what_wardens_accept_is_refused_at_startup() {
             Ok(_) => panic!("max_batch {bad}: hub started"),
         }
     }
+}
+
+/// SPEC.md "Secret lifecycle": a tally deadline past `MAX_TALLY_DEADLINE`, which the pre-close
+/// quarantine wait would also use, is refused at startup; the maximum itself is taken.
+#[tokio::test]
+async fn a_tally_deadline_past_the_seed_retention_is_refused_at_startup() {
+    let max = Duration::from_secs(wardens_protocol::params::MAX_TALLY_DEADLINE);
+    let mut cfg = hub_config(&tmpdir("api_tally_deadline"), 3);
+    cfg.timeouts.tally_deadline = max + Duration::from_secs(1);
+    match wardens_hub::run(cfg).await {
+        Err(wardens_hub::HubError::Config(m)) => assert!(m.contains("tally_deadline"), "{m}"),
+        Err(e) => panic!("unexpected error {e}"),
+        Ok(_) => panic!("hub started"),
+    }
+    let mut cfg = hub_config(&tmpdir("api_tally_deadline_max"), 3);
+    cfg.timeouts.tally_deadline = max;
+    wardens_hub::run(cfg)
+        .await
+        .expect("the maximum is taken")
+        .kill()
+        .await;
 }
 
 struct RejectProofless;

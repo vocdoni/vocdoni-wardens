@@ -202,6 +202,14 @@ fn ms(d: std::time::Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// The latest close of an election still holding quarantined packages: `tally_deadline` after
+/// `from` (the close request or `end`, whichever is first), never past `MAX_TALLY_DEADLINE`,
+/// when the wardens destroy their seeds (SPEC.md "Admission-time complaints").
+fn drain_bound(from: i64, tally_deadline: std::time::Duration) -> i64 {
+    let max = std::time::Duration::from_secs(MAX_TALLY_DEADLINE);
+    from.saturating_add(ms(tally_deadline.min(max)))
+}
+
 struct Worker {
     app: AppState,
     eid: ElectionId,
@@ -924,7 +932,7 @@ impl Worker {
                 .close_request
                 .as_ref()
                 .map_or(end_ms, |(r, _)| (*r).min(end_ms));
-            let bound = from.saturating_add(ms(self.app.config.timeouts.tally_deadline));
+            let bound = drain_bound(from, self.app.config.timeouts.tally_deadline);
             if held && now_ms() < bound {
                 // Answered now; the close runs from a later tick.
                 for w in self.close_waiters.drain(..) {
@@ -2886,5 +2894,22 @@ impl Worker {
             ElectionState::Finished | ElectionState::Failed(_) => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_drain_never_outlives_the_seeds() {
+        let max = i64::try_from(MAX_TALLY_DEADLINE * 1000).unwrap();
+        assert_eq!(drain_bound(5, Duration::from_secs(60)), 60_005);
+        assert_eq!(
+            drain_bound(5, Duration::from_secs(MAX_TALLY_DEADLINE + 1)),
+            5 + max
+        );
+        assert_eq!(drain_bound(5, Duration::MAX), 5 + max);
     }
 }

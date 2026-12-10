@@ -35,7 +35,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use wardens_protocol::ElectionId;
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE};
 use wardens_protocol::validator::{BallotValidator, NoProofValidator};
 
 pub use config::{HubConfig, HubTimeouts, RegisteredWarden};
@@ -260,6 +260,12 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         return Err(HubError::Config(format!(
             "max_batch must be 1..={}",
             wardens_protocol::wire::MAX_BATCH_PACKAGES
+        )));
+    }
+    // SPEC.md "Secret lifecycle": no tally runs past the wardens' seed destruction.
+    if config.timeouts.tally_deadline > std::time::Duration::from_secs(MAX_TALLY_DEADLINE) {
+        return Err(HubError::Config(format!(
+            "tally_deadline must be at most MAX_TALLY_DEADLINE ({MAX_TALLY_DEADLINE} s)"
         )));
     }
     let organizers = organizers(&config)?;

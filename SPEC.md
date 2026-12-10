@@ -871,7 +871,9 @@ offered alone from then on. A package not logged backs off: its next offer comes
 `quarantine_timeout` later, doubling up to 16 times that (2, 4, 8, 16, then every 32 min). The close
 waits until no package is held (it answers `Ready`, keeps the request across a hub restart, and runs
 from a later tick), for at most `tally_deadline` from the close request or the scheduled end,
-whichever is earlier; then it runs and logs those still held as an error. During that wait each
+whichever is earlier, and never past `MAX_TALLY_DEADLINE` (24 h) after it, when the wardens
+destroy their seeds (a hub refuses to start with a `tally_deadline` above it); then it runs and logs
+those still held as an error. During that wait each
 unresolved package is offered at most once per backoff step, ν × (package plus ballot proof, about
 0.66 MB at ν = 5 and 8 fields) of hub egress each time (5,000 unresolved packages at ν = 5: about
 17 GB per step, at 2, 6, 14, 30 min and then every 32 min). So a lying NACK delays an honest ballot
@@ -2358,8 +2360,10 @@ seed is missing or does not match its key gets no custody ack and no new freeze 
 database holds only public data, so it does not use `secure_delete`.
 
 The warden's identity key, `<data_dir>/identity.key`, must be a regular file of the warden's user
-with mode 0600; the warden refuses any other. It creates the data directory with mode 0700, and
-sets an existing one to 0700.
+with mode 0600; the warden refuses any other. The warden's user is the process's effective uid,
+read from `/proc/self/status`, or else as the owner of a file the warden creates (and removes) in
+the data directory; if neither works the key is refused, never compared with the directory's
+owner. It creates the data directory with mode 0700, and sets an existing one to 0700.
 
 On the voter's side, the WASM `prove` zeroes the caller's witness array, but the prover's internal
 buffers (traces, LDEs) are not cleared. A page SHOULD drop the WASM module after proving.
@@ -2403,8 +2407,10 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   that finds no room within `--batch-queue-wait-ms` gets `Busy`. A body not complete within
   `body_read_timeout` (120 s) of its reservation, whether no byte comes or it trickles in, is
   refused with `BadRequest` and its reservation freed, so stalled uploads hold the budget for at
-  most that long each. A batch for an unknown, finished, failed or not yet open election is refused
-  before its body is read. A close or extension body is capped at 64 KiB and read from a budget of
+  most that long each. A batch for an unknown, finished, failed or not yet open election, or for one
+  in key ceremony, closing, tallying or with an organizer close accepted and pending, is refused
+  before its body is read (the stored state, read on a read-only connection; the worker's check
+  stays authoritative). A close or extension body is capped at 64 KiB and read from a budget of
   its own (sixteen such bodies, each within 10 s), so uploads filling the body budget never keep the
   organizer from closing or extending.
 - A submission takes its queue slot or waiter seat before its signatures are checked, so

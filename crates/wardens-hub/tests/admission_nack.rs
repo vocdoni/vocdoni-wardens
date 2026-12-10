@@ -376,6 +376,22 @@ async fn the_close_waits_until_no_package_is_held() {
         ElectionState::Ready,
         "the close waits for the held package"
     );
+    // The election is still `Ready` and inside its window, but takes no batch: refused before
+    // its body is read.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (addr, path) = (s.c.addr(), routes::batches(&eid));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head =
+            format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 1048576\r\n\r\n");
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut status = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut status))
+            .await
+            .expect("answered before the body")
+            .unwrap();
+        assert_eq!(&status[9..12], b"409");
+    }
     tokio::time::sleep(sc(Duration::from_secs(14))).await;
     assert_eq!(s.c.http.info(&eid).await.state, ElectionState::Ready);
     for w in 1..4 {

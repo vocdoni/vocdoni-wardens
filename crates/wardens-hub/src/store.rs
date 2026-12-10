@@ -1175,6 +1175,17 @@ pub fn request_close(
     Ok(())
 }
 
+/// True while the election takes ballots as stored: `ready` and no organizer close accepted. The
+/// worker's own check stays authoritative.
+pub fn takes_ballots(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM elections WHERE election_id = ?1 AND state = 'ready'
+             AND close_requested_at IS NULL",
+        )?
+        .exists(params![eid.as_slice()])?)
+}
+
 /// The accepted organizer close of the election, if any: when (unix ms) and its signature.
 pub fn close_request(
     conn: &Connection,
