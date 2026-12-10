@@ -271,6 +271,58 @@ async fn kill_closes_every_warden_socket() {
     handle.kill().await;
 }
 
+/// Floods `ws` with handshake frames, each of which the warden answers with an error, without
+/// ever reading; returns once the warden has dropped the connection.
+async fn flood_without_reading(mut ws: Ws) {
+    let frame = Frame {
+        id: 5,
+        msg: HubToWarden::Challenge {
+            challenge: [1; 32],
+            protocol: wardens_protocol::wire::PROTOCOL_VERSION,
+        },
+    };
+    let bytes = encode(&frame).unwrap();
+    loop {
+        if ws
+            .feed(Message::Binary(bytes.clone().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if ws.flush().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// SPEC.md "Limits": a hub that stops reading while it sends frames that each get a reply is
+/// disconnected, by the write deadline or by the outbound byte cap, and the warden reconnects.
+#[tokio::test]
+async fn a_hub_that_stops_reading_is_disconnected() {
+    for (name, write_deadline) in [
+        ("session_stalled_deadline", Duration::from_secs(3)),
+        ("session_stalled_cap", Duration::from_secs(600)),
+    ] {
+        let (hub, url) = FakeWsHub::bind().await;
+        let mut c = config(name, url);
+        c.timeouts.http_timeout = write_deadline;
+        let handle = run(c).await.unwrap();
+        let (ws, _) = hub.accept().await;
+        let flooder = tokio::spawn(flood_without_reading(ws));
+        let next = timeout(Duration::from_secs(120), async {
+            hub.sessions.lock().await.recv().await
+        })
+        .await;
+        assert!(
+            matches!(next, Ok(Some(_))),
+            "{name}: the stalled session was not dropped"
+        );
+        flooder.abort();
+        handle.kill().await;
+    }
+}
+
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn inject_push_runs_through_the_election_queue() {

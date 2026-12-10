@@ -8,13 +8,13 @@
 //! warden-initiated frames are never waited for and never answered.
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -46,13 +46,92 @@ pub const ELECTION_QUEUE_CAPACITY: usize = 256;
 pub const UPLOAD_WINDOW: usize = 8;
 /// Uploads answered `NotFound` before the complaint is marked as not needed.
 const UPLOAD_NOT_FOUND_TRIES: u32 = 5;
+/// Encoded warden frames waiting for the socket. A frame that would pass it (unless the queue is
+/// empty) ends the session as stalled: a hub that stops reading cannot grow the warden's memory.
+pub const MAX_OUTBOUND_BYTES: usize = 64 * 1024 * 1024;
+/// Wire bytes of hub pushes held in all election queues together. A push that would pass it
+/// (unless none is held) is dropped like one that finds its queue full (SPEC.md "Limits").
+pub const MAX_INBOUND_BYTES: usize = 512 * 1024 * 1024;
+
+/// Reserves `len` bytes of `budget` if they fit, or if nothing is reserved (so no single
+/// message is refused for its size alone); `false` otherwise.
+fn reserve(budget: &AtomicUsize, len: usize, max: usize) -> bool {
+    budget
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur == 0 || cur.saturating_add(len) <= max).then(|| cur.saturating_add(len))
+        })
+        .is_ok()
+}
 
 /// Id of the `counter`-th warden-initiated frame.
 pub fn initiated_id(counter: u64) -> u64 {
     INITIATED_BIT | (counter & !INITIATED_BIT)
 }
 
-type Out = mpsc::UnboundedSender<Frame<WardenToHub>>;
+/// One frame for the socket: its id and its encoded message.
+struct Outgoing {
+    id: u64,
+    msg: Vec<u8>,
+}
+
+/// The sending side of one session: a queue bounded in bytes. Overflow wakes the session, which
+/// then ends.
+#[derive(Clone)]
+struct Out {
+    tx: mpsc::UnboundedSender<Outgoing>,
+    queued: Arc<AtomicUsize>,
+    overflow: Arc<Notify>,
+}
+
+impl Out {
+    fn new() -> (Out, mpsc::UnboundedReceiver<Outgoing>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let out = Out {
+            tx,
+            queued: Arc::new(AtomicUsize::new(0)),
+            overflow: Arc::new(Notify::new()),
+        };
+        (out, rx)
+    }
+
+    /// Queues `frame`; `false` if it was dropped (session gone, or over `MAX_OUTBOUND_BYTES`,
+    /// which also ends the session).
+    fn send(&self, frame: Frame<WardenToHub>) -> bool {
+        let msg = match encode(&frame.msg) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::error!(error = %e, "warden frame does not encode; dropped");
+                return false;
+            }
+        };
+        let len = msg.len();
+        if !reserve(&self.queued, len, MAX_OUTBOUND_BYTES) {
+            tracing::warn!(
+                queued = self.queued.load(Ordering::Acquire),
+                "hub is not reading its session; dropping it"
+            );
+            self.overflow.notify_one();
+            return false;
+        }
+        if self.tx.send(Outgoing { id: frame.id, msg }).is_err() {
+            self.queued.fetch_sub(len, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+}
+
+/// Bytes of a queued push, given back to the inbound budget when the job is dropped.
+struct InboundBytes {
+    budget: Arc<AtomicUsize>,
+    len: usize,
+}
+
+impl Drop for InboundBytes {
+    fn drop(&mut self) {
+        self.budget.fetch_sub(self.len, Ordering::AcqRel);
+    }
+}
 
 enum Reply {
     /// Answer on the session the push came from, repeating its id.
@@ -66,6 +145,8 @@ enum Job {
     Push {
         msg: Box<HubToWarden>,
         reply: Reply,
+        /// `None` for an injected push, which is not counted.
+        bytes: Option<InboundBytes>,
     },
     Reconcile,
     /// Upload the proved complaints the hub has not accepted yet.
@@ -94,6 +175,8 @@ struct Shared<A: HubApi> {
     awaited: Mutex<HashMap<u64, oneshot::Sender<HubToWarden>>>,
     /// Complaint uploads answered `NotFound`: tries so far and the next try.
     upload_retry: Mutex<HashMap<(ElectionId, Digest), (u32, tokio::time::Instant)>>,
+    /// Wire bytes of the pushes held in election queues (`MAX_INBOUND_BYTES`).
+    inbound: Arc<AtomicUsize>,
 }
 
 impl<A: HubApi + 'static> Shared<A> {
@@ -121,7 +204,7 @@ impl<A: HubApi + 'static> Shared<A> {
     fn send_initiated(&self, msg: WardenToHub) {
         if let Some(out) = lock(&self.outbound).as_ref() {
             let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
-            let _ = out.send(Frame { id, msg });
+            out.send(Frame { id, msg });
         }
     }
 
@@ -131,9 +214,8 @@ impl<A: HubApi + 'static> Shared<A> {
         let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         lock(&self.awaited).insert(id, tx);
-        let sent = lock(&self.outbound)
-            .as_ref()
-            .is_some_and(|out| out.send(Frame { id, msg }).is_ok());
+        let out = lock(&self.outbound).clone();
+        let sent = out.is_some_and(|out| out.send(Frame { id, msg }));
         let answer = if sent {
             tokio::time::timeout(self.timeouts.http_timeout, rx)
                 .await
@@ -281,8 +363,8 @@ impl<A: HubApi + 'static> Shared<A> {
         }
     }
 
-    /// Routes one hub frame (after the handshake).
-    fn route(self: &Arc<Self>, frame: Frame<HubToWarden>, out: &Out) {
+    /// Routes one hub frame (after the handshake) of `len` wire bytes.
+    fn route(self: &Arc<Self>, frame: Frame<HubToWarden>, len: usize, out: &Out) {
         if matches!(frame.msg, HubToWarden::Ok | HubToWarden::Error { .. })
             && let Some(tx) = lock(&self.awaited).remove(&frame.id)
         {
@@ -304,7 +386,7 @@ impl<A: HubApi + 'static> Shared<A> {
             return;
         }
         if let Some(e) = crate::custody::oversized_offer(&frame.msg) {
-            let _ = out.send(Frame {
+            out.send(Frame {
                 id: frame.id,
                 msg: WardenToHub::Error {
                     code: e.code(),
@@ -315,6 +397,18 @@ impl<A: HubApi + 'static> Shared<A> {
         }
         match election_of(&frame.msg) {
             Some(eid) => {
+                if !reserve(&self.inbound, len, MAX_INBOUND_BYTES) {
+                    tracing::warn!(
+                        election = %hex32(&eid),
+                        bytes = len,
+                        "inbound byte budget full; push dropped (reconciliation recovers)"
+                    );
+                    return;
+                }
+                let bytes = InboundBytes {
+                    budget: self.inbound.clone(),
+                    len,
+                };
                 self.enqueue(
                     eid,
                     Job::Push {
@@ -323,11 +417,12 @@ impl<A: HubApi + 'static> Shared<A> {
                             id: frame.id,
                             out: out.clone(),
                         },
+                        bytes: Some(bytes),
                     },
                 );
             }
             None => {
-                let _ = out.send(Frame {
+                out.send(Frame {
                     id: frame.id,
                     msg: WardenToHub::Error {
                         code: ErrorCode::BadRequest,
@@ -361,7 +456,7 @@ async fn worker<A: HubApi + 'static>(
             _ = sh.halted() => return,
         };
         match job {
-            Job::Push { msg, reply } => {
+            Job::Push { msg, reply, bytes } => {
                 // After the close, a reconciliation sends the Ready or progress and uploads
                 // the complaints the hub lacks.
                 let follow = matches!(
@@ -372,7 +467,7 @@ async fn worker<A: HubApi + 'static>(
                     .handle_push_then(*msg, |r| match reply {
                         Reply::Socket { id, out } => {
                             if let Some(msg) = r {
-                                let _ = out.send(Frame { id, msg });
+                                out.send(Frame { id, msg });
                             }
                         }
                         Reply::Direct(tx) => {
@@ -380,6 +475,7 @@ async fn worker<A: HubApi + 'static>(
                         }
                     })
                     .await;
+                drop(bytes);
                 if follow {
                     sh.queue_reconcile(eid);
                 }
@@ -443,11 +539,11 @@ fn ws_err(e: impl std::fmt::Display) -> NodeError {
     NodeError::Http(format!("websocket: {e}"))
 }
 
-/// Next binary frame from the hub (pings and pongs are skipped).
-async fn read_frame(stream: &mut WsRead) -> Result<Frame<HubToWarden>, NodeError> {
+/// Next binary frame from the hub and its wire length (pings and pongs are skipped).
+async fn read_frame(stream: &mut WsRead) -> Result<(Frame<HubToWarden>, usize), NodeError> {
     loop {
         match stream.next().await {
-            Some(Ok(Message::Binary(b))) => return Ok(decode(&b)?),
+            Some(Ok(Message::Binary(b))) => return Ok((decode(&b)?, b.len())),
             Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
             Some(Ok(Message::Text(_))) => return Err(ws_err("unexpected text frame")),
             Some(Ok(Message::Close(_))) | None => return Err(ws_err("closed")),
@@ -456,16 +552,37 @@ async fn read_frame(stream: &mut WsRead) -> Result<Frame<HubToWarden>, NodeError
     }
 }
 
-/// Sends one frame, or its message in chunks under the frame's id when it is larger than one
-/// chunk. A message over `MAX_TRANSFER_BYTES` is dropped (logged); the session stays up.
-async fn send_frame(sink: &mut WsWrite, frame: &Frame<WardenToHub>) -> Result<(), NodeError> {
-    let msg = encode(&frame.msg)?;
+/// One WebSocket message, refused if the socket does not take it within `deadline`.
+async fn send_message(
+    sink: &mut WsWrite,
+    bytes: Vec<u8>,
+    deadline: Duration,
+) -> Result<(), NodeError> {
+    tokio::time::timeout(deadline, sink.send(Message::Binary(bytes.into())))
+        .await
+        .map_err(|_| ws_err("write deadline passed; the hub is not reading"))?
+        .map_err(ws_err)
+}
+
+/// `Frame { id, msg }` as postcard writes it: the fields in order, so the encoded message is
+/// appended to the encoded id unchanged.
+fn frame_bytes(id: u64, msg: &[u8]) -> Result<Vec<u8>, NodeError> {
+    let mut bytes = encode(&id)?;
+    bytes.extend_from_slice(msg);
+    Ok(bytes)
+}
+
+/// Sends one encoded message under `id`, in chunks when it is larger than one chunk, each
+/// WebSocket message within `deadline`. A message over `MAX_TRANSFER_BYTES` is dropped
+/// (logged); the session stays up.
+async fn send_frame(
+    sink: &mut WsWrite,
+    id: u64,
+    msg: Vec<u8>,
+    deadline: Duration,
+) -> Result<(), NodeError> {
     if !needs_chunks(&msg) {
-        let bytes = encode(frame)?;
-        return sink
-            .send(Message::Binary(bytes.into()))
-            .await
-            .map_err(ws_err);
+        return send_message(sink, frame_bytes(id, &msg)?, deadline).await;
     }
     if msg.len() > MAX_TRANSFER_BYTES {
         tracing::error!(
@@ -481,12 +598,10 @@ async fn send_frame(sink: &mut WsWrite, frame: &Frame<WardenToHub>) -> Result<()
     .await?;
     for c in chunks(&msg, digest) {
         let bytes = encode(&Frame {
-            id: frame.id,
+            id,
             msg: WardenToHub::Chunk(c),
         })?;
-        sink.send(Message::Binary(bytes.into()))
-            .await
-            .map_err(ws_err)?;
+        send_message(sink, bytes, deadline).await?;
     }
     Ok(())
 }
@@ -495,23 +610,24 @@ async fn send_frame(sink: &mut WsWrite, frame: &Frame<WardenToHub>) -> Result<()
 /// `Ok(None)` while a transfer is open; an error ends the session.
 async fn reassemble(
     reassembler: &mut Reassembler,
-    frame: Frame<HubToWarden>,
-) -> Result<Option<Frame<HubToWarden>>, NodeError> {
+    (frame, len): (Frame<HubToWarden>, usize),
+) -> Result<Option<(Frame<HubToWarden>, usize)>, NodeError> {
     let Frame {
         id,
         msg: HubToWarden::Chunk(c),
     } = frame
     else {
-        return Ok(Some(frame));
+        return Ok(Some((frame, len)));
     };
     let Some((whole, digest)) = reassembler.push(id, c).map_err(ws_err)? else {
         return Ok(None);
     };
+    let len = whole.len();
     let msg = blocking(move || finish::<HubToWarden>(&whole, &digest).map_err(ws_err)).await?;
     if matches!(msg, HubToWarden::Chunk(_)) {
         return Err(ws_err("chunk inside a chunked message"));
     }
-    Ok(Some(Frame { id, msg }))
+    Ok(Some((Frame { id, msg }, len)))
 }
 
 /// Connects and authenticates: `Challenge` -> `SessionAuth` -> `SessionAccepted` (all id 0).
@@ -530,7 +646,7 @@ async fn connect_and_auth<A: HubApi + 'static>(
     .map_err(|_| ws_err("connect timed out"))?
     .map_err(ws_err)?;
     let (mut sink, mut stream) = ws.split();
-    let first = tokio::time::timeout(t, read_frame(&mut stream))
+    let (first, _) = tokio::time::timeout(t, read_frame(&mut stream))
         .await
         .map_err(|_| ws_err("no challenge"))??;
     let challenge = match first {
@@ -558,19 +674,13 @@ async fn connect_and_auth<A: HubApi + 'static>(
     let core = sh.node.core.clone();
     let (slh_pk, sig) =
         blocking(move || Ok(answer_challenge(&challenge, &core.sk, &mut os_rng())?)).await?;
-    send_frame(
-        &mut sink,
-        &Frame {
-            id: 0,
-            msg: WardenToHub::SessionAuth {
-                slh_pk,
-                sig,
-                protocol: PROTOCOL_VERSION,
-            },
-        },
-    )
-    .await?;
-    let accepted = tokio::time::timeout(t, read_frame(&mut stream))
+    let auth = encode(&WardenToHub::SessionAuth {
+        slh_pk,
+        sig,
+        protocol: PROTOCOL_VERSION,
+    })?;
+    send_frame(&mut sink, 0, auth, t).await?;
+    let (accepted, _) = tokio::time::timeout(t, read_frame(&mut stream))
         .await
         .map_err(|_| ws_err("no SessionAccepted"))??;
     match accepted {
@@ -595,13 +705,18 @@ async fn run_session<A: HubApi + 'static>(
     mut sink: WsWrite,
     mut stream: WsRead,
 ) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Frame<WardenToHub>>();
+    let (tx, mut rx) = Out::new();
     sh.set_outbound(Some(tx.clone()));
     tracing::info!("session accepted");
     sh.reconcile_all_queued().await;
+    let deadline = sh.timeouts.http_timeout;
+    let (queued, overflow) = (tx.queued.clone(), tx.overflow.clone());
     let writer = async {
-        while let Some(frame) = rx.recv().await {
-            if let Err(e) = send_frame(&mut sink, &frame).await {
+        while let Some(Outgoing { id, msg }) = rx.recv().await {
+            let len = msg.len();
+            let sent = send_frame(&mut sink, id, msg, deadline).await;
+            queued.fetch_sub(len, Ordering::AcqRel);
+            if let Err(e) = sent {
                 tracing::warn!(error = %e, "session write failed");
                 return;
             }
@@ -615,7 +730,7 @@ async fn run_session<A: HubApi + 'static>(
                 Err(e) => Err(e),
             };
             match frame {
-                Ok(Some(frame)) => sh.route(frame, &tx),
+                Ok(Some((frame, len))) => sh.route(frame, len, &tx),
                 Ok(None) => {}
                 Err(e) => {
                     tracing::info!(error = %e, "session ended");
@@ -627,6 +742,7 @@ async fn run_session<A: HubApi + 'static>(
     tokio::select! {
         _ = writer => {}
         _ = reader => {}
+        _ = overflow.notified() => {}
         _ = sh.halted() => {}
     }
     sh.set_outbound(None);
@@ -785,6 +901,7 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         next_id: AtomicU64::new(1),
         awaited: Mutex::default(),
         upload_retry: Mutex::default(),
+        inbound: Arc::default(),
     });
     let main = vec![
         tokio::spawn(session_loop(sh.clone())),
@@ -869,6 +986,7 @@ impl WardenHandle {
             Job::Push {
                 msg: Box::new(msg),
                 reply: Reply::Direct(tx),
+                bytes: None,
             },
         ))
     }
@@ -885,6 +1003,7 @@ impl WardenHandle {
             Job::Push {
                 msg: Box::new(msg),
                 reply: Reply::Direct(tx),
+                bytes: None,
             },
         );
         rx.await.unwrap_or(None)
@@ -915,6 +1034,38 @@ mod tests {
             assert_ne!(initiated_id(c) & INITIATED_BIT, 0);
         }
         assert_ne!(initiated_id(1), initiated_id(2));
+    }
+
+    #[test]
+    fn frame_bytes_equal_the_encoded_frame() {
+        let msgs = [
+            WardenToHub::Ok,
+            WardenToHub::Error {
+                code: ErrorCode::Busy,
+                detail: "x".repeat(300),
+            },
+        ];
+        for id in [0u64, 1, 127, 128, 1 << 40, initiated_id(5)] {
+            for msg in &msgs {
+                let want = encode(&Frame {
+                    id,
+                    msg: msg.clone(),
+                })
+                .unwrap();
+                assert_eq!(frame_bytes(id, &encode(msg).unwrap()).unwrap(), want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_budget_takes_one_message_of_any_size_and_then_only_what_fits() {
+        let b = AtomicUsize::new(0);
+        assert!(reserve(&b, 1000, 100), "an empty budget takes anything");
+        assert!(!reserve(&b, 1, 100));
+        b.store(60, Ordering::Release);
+        assert!(reserve(&b, 40, 100));
+        assert!(!reserve(&b, 1, 100));
+        assert_eq!(b.load(Ordering::Acquire), 100);
     }
 
     #[test]
