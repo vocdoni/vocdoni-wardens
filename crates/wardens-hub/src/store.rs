@@ -314,6 +314,9 @@ pub enum HubStoreError {
     Schema(String),
     #[error("tally: {0}")]
     Tally(#[from] wardens_protocol::error::TallyError),
+    /// The write contradicts a stored message of the same sender.
+    #[error("conflict: {0}")]
+    Conflict(&'static str),
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
@@ -1852,11 +1855,15 @@ pub fn report_count(conn: &Connection, eid: &ElectionId) -> Result<u32, HubStore
 }
 
 /// Inserts a tally message (first one per index kept) only while the election is `Tallying`.
-/// Returns whether it was stored; a differing re-send is logged at error level.
+/// Returns whether it was stored. A differing re-send, or a message of an index that already has
+/// a row in one of `others`, is `Conflict` and logged at error level: a warden publishes exactly
+/// one signed tally message (SPEC.md "One election, step by step").
+#[allow(clippy::too_many_arguments)]
 fn insert_tally_msg(
     conn: &Connection,
     table: &'static str,
     column: &'static str,
+    others: &[&'static str],
     eid: &ElectionId,
     index: u8,
     bytes: &[u8],
@@ -1873,16 +1880,30 @@ fn insert_tally_msg(
             |r| r.get(0),
         )
         .optional()?;
+    let conflict = |why: &'static str| {
+        tracing::error!(
+            election = %wardens_protocol::wire::hex32(eid),
+            index,
+            table,
+            "{why}; the first message is kept"
+        );
+        Err(HubStoreError::Conflict(why))
+    };
     if let Some(existing) = existing {
         if existing != bytes {
-            tracing::error!(
-                election = %wardens_protocol::wire::hex32(eid),
-                index,
-                table,
-                "differing re-send ignored; the first message is kept"
-            );
+            return conflict("a differing tally message of this warden is stored");
         }
         return Ok(false);
+    }
+    for other in others {
+        let found = conn
+            .prepare_cached(&format!(
+                "SELECT 1 FROM {other} WHERE election_id = ?1 AND idx = ?2"
+            ))?
+            .exists(params![eid.as_slice(), index])?;
+        if found {
+            return conflict("this warden already published another kind of tally message");
+        }
     }
     match now {
         Some(now) => conn.execute(
@@ -1908,6 +1929,7 @@ pub fn insert_partial(
         conn,
         "partials",
         "partial",
+        &["abstains"],
         &p.election_id,
         p.index,
         &encode(p)?,
@@ -1920,6 +1942,7 @@ pub fn insert_abstain(conn: &Connection, a: &Abstain) -> Result<bool, HubStoreEr
         conn,
         "abstains",
         "abstain",
+        &["partials", "rejected_partials"],
         &a.election_id,
         a.index,
         &encode(a)?,
@@ -2215,9 +2238,21 @@ pub fn freeze_certificate(
     Ok(b.flatten().map(|b| decode(&b)).transpose()?)
 }
 
-pub fn has_partial(conn: &Connection, eid: &ElectionId, index: u8) -> Result<bool, HubStoreError> {
+/// The stored partial of `index`, as stored (postcard).
+pub fn partial_bytes(
+    conn: &Connection,
+    eid: &ElectionId,
+    index: u8,
+) -> Result<Option<Vec<u8>>, HubStoreError> {
     Ok(conn
-        .prepare_cached("SELECT 1 FROM partials WHERE election_id = ?1 AND idx = ?2")?
+        .prepare_cached("SELECT partial FROM partials WHERE election_id = ?1 AND idx = ?2")?
+        .query_row(params![eid.as_slice(), index], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn has_abstain(conn: &Connection, eid: &ElectionId, index: u8) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM abstains WHERE election_id = ?1 AND idx = ?2")?
         .exists(params![eid.as_slice(), index])?)
 }
 

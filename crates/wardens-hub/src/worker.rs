@@ -2007,6 +2007,10 @@ impl Worker {
             Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
         };
         let (eid, index, verified) = (self.eid, p.index, self.params.verified());
+        let bytes = match wardens_protocol::wire::encode(&p) {
+            Ok(b) => b,
+            Err(e) => return Ok(werr(ErrorCode::Internal, e.to_string())),
+        };
         let pre = self
             .app
             .db
@@ -2019,18 +2023,32 @@ impl Worker {
                 Ok((
                     store::stored_exclusion_set(c, &eid)?,
                     cert,
-                    store::has_partial(c, &eid, index)?,
+                    store::partial_bytes(c, &eid, index)?,
                     store::is_rejected(c, &eid, index)?,
+                    store::has_abstain(c, &eid, index)?,
                 ))
             })
             .await;
         let (set, cert) = match pre {
-            // A re-send of an accepted partial.
-            Ok((_, _, true, _)) => return Ok(HubToWarden::Ok),
-            Ok((_, _, _, true)) => {
+            // A re-send of the accepted partial.
+            Ok((_, _, Some(stored), _, _)) if stored == bytes => return Ok(HubToWarden::Ok),
+            // Two signed partials of one index: a restored or rolled-back warden (SPEC.md
+            // "Secrets and backups").
+            Ok((_, _, Some(_), _, _)) => {
+                tracing::error!(election = %self.eid_hex(), index, "a second, different partial; the first is kept");
+                return Ok(werr(
+                    ErrorCode::Conflict,
+                    "this warden already published another partial",
+                ));
+            }
+            Ok((_, _, _, true, _)) => {
                 return Ok(werr(ErrorCode::BadRequest, "partial rejected earlier"));
             }
-            Ok((Some(set), cert, _, _)) => (set, cert),
+            Ok((_, _, _, _, true)) => {
+                tracing::error!(election = %self.eid_hex(), index, "a partial after this warden's abstain; refused");
+                return Ok(werr(ErrorCode::Conflict, "this warden already abstained"));
+            }
+            Ok((Some(set), cert, ..)) => (set, cert),
             Ok((None, ..)) => return Ok(werr(ErrorCode::InvalidState, "no exclusion set stored")),
             Err(e) => {
                 self.db_failed("load tally inputs", &e)?;
@@ -2082,7 +2100,7 @@ impl Worker {
             .app
             .db
             .write(move |c| {
-                let tx = c.transaction()?;
+                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 store::insert_partial(&tx, &p, now)?;
                 let reached = if store::partials(&tx, &eid)?.len() >= theta {
                     store::set_theta_reached(&tx, &eid, now)?
@@ -2105,6 +2123,9 @@ impl Worker {
             }
             Err(HubError::Store(HubStoreError::InvalidState(s))) => {
                 Ok(werr(ErrorCode::InvalidState, format!("election is {s:?}")))
+            }
+            Err(HubError::Store(HubStoreError::Conflict(why))) => {
+                Ok(werr(ErrorCode::Conflict, why))
             }
             Err(e) => {
                 self.db_failed("store partial", &e)?;
@@ -2186,14 +2207,16 @@ impl Worker {
             .app
             .db
             .write(move |c| {
-                let set = store::stored_exclusion_set(c, &eid)?.ok_or(HubStoreError::NotFound)?;
+                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let set = store::stored_exclusion_set(&tx, &eid)?.ok_or(HubStoreError::NotFound)?;
                 if set.manifest_head != a.manifest_head
                     || set.exclusion_digest != a.exclusion_digest
-                    || (verified && store::freeze_certificate(c, &eid)?.is_none())
+                    || (verified && store::freeze_certificate(&tx, &eid)?.is_none())
                 {
                     return Ok(false);
                 }
-                store::insert_abstain(c, &a)?;
+                store::insert_abstain(&tx, &a)?;
+                tx.commit()?;
                 Ok(true)
             })
             .await;
@@ -2205,6 +2228,9 @@ impl Worker {
             )),
             Err(HubError::Store(HubStoreError::InvalidState(s))) => {
                 Ok(werr(ErrorCode::InvalidState, format!("election is {s:?}")))
+            }
+            Err(HubError::Store(HubStoreError::Conflict(why))) => {
+                Ok(werr(ErrorCode::Conflict, why))
             }
             Err(e) => {
                 self.db_failed("store abstain", &e)?;

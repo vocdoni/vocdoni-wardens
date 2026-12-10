@@ -689,3 +689,66 @@ fn readys_complete_with_their_complaints_and_freeze_to_their_union() {
     );
     assert!(conn.execute("DELETE FROM complaints", []).is_err());
 }
+
+#[test]
+fn one_tally_message_per_warden_across_partials_and_abstains() {
+    use wardens_protocol::tally::{Abstain, PartialResult};
+    let dir = tmpdir("one-tally-msg");
+    let conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [9u8; 32];
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, state, created_at) VALUES (?1, x'00', x'00', 'tallying', 0)",
+        params![eid.as_slice()],
+    )
+    .unwrap();
+    let partial = |index: u8, sig: u8| PartialResult {
+        election_id: eid,
+        index,
+        manifest_head: [1; 32],
+        exclusion_digest: [2; 32],
+        counted_set_digest: [3; 32],
+        sums: vec![4],
+        randomness: vec![5],
+        sig: vec![sig],
+    };
+    let abstain = |index: u8| Abstain {
+        election_id: eid,
+        index,
+        manifest_head: [1; 32],
+        exclusion_digest: [2; 32],
+        sig: vec![6],
+    };
+    let conflict = |r: Result<bool, HubStoreError>| matches!(r, Err(HubStoreError::Conflict(_)));
+    // Index 1: partial first; the same bytes again are a no-op, anything else a conflict.
+    assert!(hub_store::insert_partial(&conn, &partial(1, 0), 1).unwrap());
+    assert!(!hub_store::insert_partial(&conn, &partial(1, 0), 2).unwrap());
+    assert!(conflict(hub_store::insert_partial(
+        &conn,
+        &partial(1, 7),
+        3
+    )));
+    assert!(conflict(hub_store::insert_abstain(&conn, &abstain(1))));
+    // Index 2: abstain first.
+    assert!(hub_store::insert_abstain(&conn, &abstain(2)).unwrap());
+    assert!(conflict(hub_store::insert_partial(
+        &conn,
+        &partial(2, 0),
+        4
+    )));
+    // Index 3: a rejected partial is a published message too.
+    hub_store::insert_rejected(&conn, &partial(3, 0), "does not open", 5).unwrap();
+    assert!(conflict(hub_store::insert_abstain(&conn, &abstain(3))));
+    let r: Vec<(u8, u8)> = ["partials", "abstains"]
+        .iter()
+        .enumerate()
+        .flat_map(|(t, table)| {
+            conn.prepare(&format!("SELECT idx FROM {table} ORDER BY idx"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, u8>(0))
+                .unwrap()
+                .map(move |i| (t as u8, i.unwrap()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(r, vec![(0, 1), (1, 2)]);
+}

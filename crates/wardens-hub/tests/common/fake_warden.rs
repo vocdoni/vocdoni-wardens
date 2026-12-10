@@ -362,6 +362,12 @@ impl FakeWarden {
     pub fn sk(&self) -> &WardenSigningKey {
         &self.shared.sk
     }
+
+    /// A freshly signed tally message of kind `t` over `set`, as this warden would publish it.
+    pub fn tally_msg(&self, set: &ExclusionSet, t: Tally) -> Option<WardenToHub> {
+        let els = self.shared.elections.lock().unwrap();
+        tally(&self.shared, els.get(&set.election_id)?, set, t)
+    }
 }
 
 async fn next_frame<S>(stream: &mut S) -> Option<Frame<HubToWarden>>
