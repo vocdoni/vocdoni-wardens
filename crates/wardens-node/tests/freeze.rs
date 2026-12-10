@@ -440,3 +440,65 @@ async fn a_missing_seed_gets_no_new_freeze_ack() {
         "{reply:?}"
     );
 }
+
+/// The hub's freeze summary names the Ready messages to fetch: indices that cannot be a quorum
+/// of distinct committee positions are refused before a single fetch.
+#[tokio::test]
+async fn a_freeze_summary_with_impossible_indices_fetches_nothing() {
+    use wardens_protocol::state::ElectionState;
+    use wardens_protocol::wire::FreezeSummary;
+    let (h, own) = closed("freeze_summary_indices", 4, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    h.hub.with(|s| {
+        s.freeze_request = Some(req.clone());
+        s.info.as_mut().unwrap().state = ElectionState::Tallying;
+    });
+    for bad in [
+        vec![1u8; 3000],
+        vec![1, 2],
+        vec![1, 2, 2],
+        vec![1, 2, 5],
+        vec![0, 1, 2],
+        vec![1, 2, 3, 4, 4],
+    ] {
+        h.hub.with(|s| {
+            s.summary = Some(FreezeSummary {
+                ready_indices: bad.clone(),
+                ..FreezeSummary::of(&req)
+            });
+            s.ready_calls = 0;
+        });
+        let out = h.node.reconcile_all().await;
+        assert!(
+            out.iter().all(|m| !matches!(m, WardenToHub::FreezeAck(_))),
+            "{bad:?}"
+        );
+        assert_eq!(h.hub.with(|s| s.ready_calls), 0, "{bad:?}: nothing fetched");
+    }
+    h.hub.with(|s| s.summary = None);
+    let out = h.node.reconcile_all().await;
+    assert!(
+        out.iter().any(|m| matches!(m, WardenToHub::FreezeAck(_))),
+        "{out:?}"
+    );
+    assert_eq!(h.hub.with(|s| s.ready_calls), 3);
+}
+
+/// The hub's list of complaints it still lacks is only a hint: each is uploaded once, and only
+/// if this warden's stored Ready lists it.
+#[tokio::test]
+async fn missing_uploads_are_the_ready_listings_the_hub_lacks_once_each() {
+    use wardens_protocol::wire::ReadyStatus;
+    let (h, own) = closed("freeze_missing_uploads", 3, 3, &[(1, 1), (2, 1)]).await;
+    let listed: Vec<Digest> = own.digests().copied().collect();
+    assert_eq!(listed.len(), 2);
+    h.hub.with(|s| {
+        s.ready_status = Some(ReadyStatus {
+            stored: true,
+            complete: false,
+            missing: vec![listed[1], listed[1], [9; 32], listed[1], listed[0]],
+        })
+    });
+    let todo = h.node.missing_uploads(&h.e.eid()).await.unwrap();
+    assert_eq!(todo, vec![listed[1], listed[0]]);
+}

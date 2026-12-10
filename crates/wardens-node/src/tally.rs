@@ -550,8 +550,9 @@ impl<A: HubApi> Node<A> {
     }
 
     /// Verified elections: the complaints this warden's stored Ready lists that the hub does not
-    /// hold yet (all of them while the hub has no Ready of this warden).
-    pub(crate) async fn missing_uploads(&self, eid: &ElectionId) -> Result<Vec<Digest>, NodeError> {
+    /// hold yet (all of them while the hub has no Ready of this warden). The hub's list is only a
+    /// hint: each digest is kept once, and only if the stored Ready lists it.
+    pub async fn missing_uploads(&self, eid: &ElectionId) -> Result<Vec<Digest>, NodeError> {
         let id = *eid;
         let Some(bytes) = self.core.db(move |c| store::stored_report(c, &id)).await? else {
             return Ok(Vec::new());
@@ -568,10 +569,16 @@ impl<A: HubApi> Node<A> {
             return Ok(Vec::new());
         }
         locked(&self.core.proving_at_close).insert(*eid);
+        let listed: BTreeSet<Digest> = ready.digests().copied().collect();
         Ok(if status.stored {
-            status.missing
+            let mut seen = BTreeSet::new();
+            status
+                .missing
+                .into_iter()
+                .filter(|d| listed.contains(d) && seen.insert(*d))
+                .collect()
         } else {
-            ready.digests().copied().collect()
+            listed.into_iter().collect()
         })
     }
 
@@ -625,12 +632,33 @@ impl<A: HubApi> Node<A> {
         })
     }
 
-    /// The hub's freeze request: its summary and each Ready fetched on its own.
+    /// The hub's freeze request: its summary and each Ready fetched on its own, once the
+    /// indices are a possible quorum: `r <= len <= nu`, distinct committee positions.
     pub(crate) async fn fetch_freeze_request(
         &self,
         eid: &ElectionId,
         summary: FreezeSummary,
     ) -> Result<FreezeRequest, NodeError> {
+        let id = *eid;
+        let params = self
+            .core
+            .db(move |c| store::election(c, &id))
+            .await?
+            .ok_or_else(|| NodeError::refused(ErrorCode::NotFound, "unknown election"))?
+            .params;
+        let (need, nu) = (params.freeze_quorum(), usize::from(params.nu));
+        let idx = &summary.ready_indices;
+        let distinct: BTreeSet<u8> = idx.iter().copied().collect();
+        if idx.len() < need
+            || idx.len() > nu
+            || distinct.len() != idx.len()
+            || distinct.iter().any(|&i| i == 0 || usize::from(i) > nu)
+        {
+            return Err(NodeError::refused(
+                ErrorCode::BadRequest,
+                "freeze summary: Ready indices are not distinct committee positions of a quorum",
+            ));
+        }
         let mut readys = Vec::with_capacity(summary.ready_indices.len());
         for &i in &summary.ready_indices {
             readys.push(self.api.ready(eid, i).await?.ready);
