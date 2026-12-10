@@ -13,8 +13,6 @@ pub enum CryptoError {
     NonCanonicalField,
     #[error("ML-KEM encapsulation key failed the FIPS 203 check")]
     InvalidEncapsKey,
-    #[error("invalid public key encoding")]
-    InvalidPublicKey,
     #[error("invalid signature encoding")]
     InvalidSignatureEncoding,
     #[error("signature verification failed")]
