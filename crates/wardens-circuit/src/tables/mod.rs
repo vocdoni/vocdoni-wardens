@@ -131,7 +131,7 @@ impl BaseAir<Val> for Table {
 
     fn periodic_columns(&self) -> Cow<'_, [Vec<Val>]> {
         match self {
-            Self::Prod(a) => Cow::Owned(a.periodic()),
+            Self::Prod(a) => Cow::Borrowed(a.periodic()),
             _ => Cow::Borrowed(&[]),
         }
     }

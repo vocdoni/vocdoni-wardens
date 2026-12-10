@@ -32,6 +32,8 @@ struct ProdConsts {
     matrix: Arc<Matrix>,
     /// `wb[l][j][e] = Vinv[l][e]·b̂_j[e]`: `coeff_l(⟨b, r⟩) = Σ_{j,e} wb·r̂_j[e]`.
     wb: Vec<Val>,
+    /// [`ProdAir::periodic`], built once: the prover and verifier read it several times a proof.
+    periodic: Vec<Vec<Val>>,
 }
 
 #[derive(Clone)]
@@ -74,6 +76,42 @@ impl ProdLayout {
     }
 }
 
+fn wb_at(wb: &[Val], l: usize, j: usize, e: usize) -> Val {
+    wb[(l * RANK + j) * D + e]
+}
+
+/// Periodic, period `C`: `csel_c` (`C`), `Â[k][j][c·w + t]` (`n·m·w`) and
+/// `wb[l][j][c·w + t]` (`L·m·w`).
+fn periodic_columns(mat: &Matrix, wb: &[Val], lanes: usize) -> Vec<Vec<Val>> {
+    let mut cols: Vec<Vec<Val>> = Vec::with_capacity(CHUNKS + (ROWS + lanes) * RANK * CHUNK);
+    for c in 0..CHUNKS {
+        cols.push((0..CHUNKS).map(|x| Val::from_bool(x == c)).collect());
+    }
+    for k in 0..ROWS {
+        for j in 0..RANK {
+            for t in 0..CHUNK {
+                cols.push(
+                    (0..CHUNKS)
+                        .map(|c| b0_hat(mat, k, j, c * CHUNK + t))
+                        .collect(),
+                );
+            }
+        }
+    }
+    for l in 0..lanes {
+        for j in 0..RANK {
+            for t in 0..CHUNK {
+                cols.push(
+                    (0..CHUNKS)
+                        .map(|c| wb_at(wb, l, j, c * CHUNK + t))
+                        .collect(),
+                );
+            }
+        }
+    }
+    cols
+}
+
 impl ProdAir {
     pub fn new(nu: usize, theta: usize, lanes: usize, matrix: Arc<Matrix>) -> Self {
         let vinv = inverse_rows(lanes);
@@ -85,11 +123,16 @@ impl ProdAir {
                 }
             }
         }
+        let periodic = periodic_columns(&matrix, &wb, lanes);
         Self {
             nu,
             theta,
             lanes,
-            consts: Arc::new(ProdConsts { matrix, wb }),
+            consts: Arc::new(ProdConsts {
+                matrix,
+                wb,
+                periodic,
+            }),
         }
     }
 
@@ -99,7 +142,7 @@ impl ProdAir {
 
     /// The lane functional at NTT position `e` of polynomial `j`.
     pub fn wb(&self, l: usize, j: usize, e: usize) -> Val {
-        self.consts.wb[(l * RANK + j) * D + e]
+        wb_at(&self.consts.wb, l, j, e)
     }
 
     /// Rows holding a chunk of a warden.
@@ -150,37 +193,13 @@ impl ProdAir {
         m
     }
 
-    /// Periodic, period `C`: `csel_c` (`C`), `Â[k][j][c·w + t]` (`n·m·w`) and
-    /// `wb[l][j][c·w + t]` (`L·m·w`).
+    /// The count of [`periodic_columns`].
     pub fn num_periodic(&self) -> usize {
         CHUNKS + (ROWS + self.lanes) * RANK * CHUNK
     }
 
-    pub(crate) fn periodic(&self) -> Vec<Vec<Val>> {
-        let mat = self.matrix();
-        let mut cols: Vec<Vec<Val>> = Vec::with_capacity(self.num_periodic());
-        for c in 0..CHUNKS {
-            cols.push((0..CHUNKS).map(|x| Val::from_bool(x == c)).collect());
-        }
-        for k in 0..ROWS {
-            for j in 0..RANK {
-                for t in 0..CHUNK {
-                    cols.push(
-                        (0..CHUNKS)
-                            .map(|c| b0_hat(mat, k, j, c * CHUNK + t))
-                            .collect(),
-                    );
-                }
-            }
-        }
-        for l in 0..self.lanes {
-            for j in 0..RANK {
-                for t in 0..CHUNK {
-                    cols.push((0..CHUNKS).map(|c| self.wb(l, j, c * CHUNK + t)).collect());
-                }
-            }
-        }
-        cols
+    pub(crate) fn periodic(&self) -> &[Vec<Val>] {
+        &self.consts.periodic
     }
 
     pub(crate) fn eval<AB: InteractionBuilder<F = Val>>(&self, b: &mut AB) {
