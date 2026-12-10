@@ -1389,17 +1389,19 @@ async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
     assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
-    // At the bound, signed ballots of the two census voters, each with its own nonce.
+    // At the count bound the real ballots exceed MAX_BATCH_BYTES, which the shared batch check
+    // refuses; a batch under both bounds is accepted.
     let full: Vec<Vec<u8>> = (0..MAX_BATCH_PACKAGES as usize)
         .map(|i| h.ballot(i % 2, &[1]))
         .collect();
     let r = h.node.handle_push(h.offer(0, h.head, &full)).await;
+    assert_eq!(err_code(r), ErrorCode::BatchRejected);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+    let fits: Vec<Vec<u8>> = (0..1000).map(|i| h.ballot(i % 2, &[1])).collect();
+    let r = h.node.handle_push(h.offer(0, h.head, &fits)).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
     h.node.idle().await;
-    assert_eq!(
-        h.count("SELECT COUNT(*) FROM packages"),
-        i64::from(MAX_BATCH_PACKAGES)
-    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 1000);
 }
 
 /// Ruling S8: reconciliation while the hub is at the local `(count, head)` fetches no log.
