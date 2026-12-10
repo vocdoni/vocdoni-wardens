@@ -131,11 +131,9 @@ async fn closed(ws: &mut Ws) -> bool {
 fn config(name: &str, hub_url: String) -> WardenConfig {
     let dir = tmpdir(name);
     // The node under test is warden 0 of the common fixtures.
-    std::fs::write(
-        dir.join(wardens_node::identity::IDENTITY_FILE),
-        warden_sk(0).to_bytes().as_slice(),
-    )
-    .unwrap();
+    let key = dir.join(wardens_node::identity::IDENTITY_FILE);
+    std::fs::write(&key, warden_sk(0).to_bytes().as_slice()).unwrap();
+    std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let mut c = WardenConfig::with_defaults(hub_url, dir, trusted_all());
     c.timeouts = NodeTimeouts {
         backoff_min: Duration::from_millis(50),

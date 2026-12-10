@@ -622,7 +622,7 @@ impl<A: HubApi> Node<A> {
         trusted: TrustedWardens,
         timeouts: NodeTimeouts,
     ) -> Result<Node<A>, NodeError> {
-        std::fs::create_dir_all(data_dir)?;
+        identity::create_data_dir(data_dir)?;
         let db = store::open(&data_dir.join(DB_FILE))?;
         let secrets = SecretStore::open(data_dir)?;
         Ok(Node::new(sk, db, secrets, api, trusted, timeouts))

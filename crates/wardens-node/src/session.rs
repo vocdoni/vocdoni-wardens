@@ -709,7 +709,7 @@ async fn reconcile_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
 /// with backoff) until shutdown.
 pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
     let ws_url = config.ws_url()?;
-    std::fs::create_dir_all(&config.data_dir)?;
+    identity::create_data_dir(&config.data_dir)?;
     let sk = identity::load_or_create(&config.data_dir)?;
     let api = HttpHubApi::new(&config.hub_url, config.timeouts.http_timeout)?;
     let node = Node::open(
