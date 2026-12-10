@@ -223,9 +223,17 @@ fn a_batch_over_the_byte_limit_is_refused() {
     let c = case(false);
     let base = batch_bytes(&[junk_envelope(0)]);
     let at_limit = junk_envelope(MAX_BATCH_BYTES - base);
-    assert_eq!(batch_bytes(&[at_limit.clone()]), MAX_BATCH_BYTES);
+    assert_eq!(
+        batch_bytes(std::slice::from_ref(&at_limit)),
+        MAX_BATCH_BYTES
+    );
     assert!(matches!(
-        check_batch(&c.params, Some(&c.census), None, &[at_limit]),
+        check_batch(
+            &c.params,
+            Some(&c.census),
+            None,
+            std::slice::from_ref(&at_limit)
+        ),
         Err(BatchCheckError::Refused { position: 0, .. })
     ));
     let over = junk_envelope(MAX_BATCH_BYTES - base + 1);
