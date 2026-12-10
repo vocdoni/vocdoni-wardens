@@ -4,13 +4,15 @@ mod common;
 
 use std::collections::BTreeMap;
 
+use rand::rngs::ChaCha20Rng;
+
 use common::*;
 use wardens_crypto::lattice::{Matrix, opens};
 use wardens_crypto::{Ciphertext, Digest, KemDecapsKey, KemSeed, h, lattice_seed};
 use wardens_protocol::complaint::{
     ComplaintClaim, ComplaintError, ComplaintProver, ComplaintVerifier, Ready, ReadyEntry,
-    complaint_digest, complaint_inputs, decode_complaint, encode_complaint, prove_complaint,
-    verify_complaint,
+    ReadyRefusal, complaint_digest, complaint_inputs, decode_complaint, encode_complaint,
+    prove_complaint, ready_body, verify_complaint,
 };
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{
@@ -20,7 +22,9 @@ use wardens_protocol::package::{
     Package, PackageLayout, build_package, check_share, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
-use wardens_protocol::tally::{ExclusionSet, FinalManifest, LoggedPackage, counted_set};
+use wardens_protocol::tally::{
+    ExclusionSet, FinalManifest, LoggedPackage, counted_set, final_digests,
+};
 use wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES;
 
 const HEAD: Digest = [7; 32];
@@ -748,5 +752,85 @@ fn test_complaint_pair_upholds_only_a_mismatched_seed() {
     assert!(matches!(
         w.verify(&v, 1, mismatched, &malformed),
         Err(ComplaintError::Invalid(_))
+    ));
+}
+
+/// A Ready is checked for its signature before anything else: a wrong manifest, an unsorted
+/// list or a non-final package is `SignedInvalid` (its warden may be refused) only when that
+/// warden signed it for this election, and `Unauthenticated` otherwise.
+#[test]
+fn a_ready_is_attributed_only_once_its_signature_holds() {
+    let mut w = world(9);
+    let (honest, _) = w.ready(1, &[1, 2]);
+    let mut sig_rng = rng(99);
+    let finals = final_digests(&w.params, &w.log).unwrap();
+    let m = manifest(&w);
+    let check = |r: &Ready| r.check(&w.params, &w.f.trusted, &m, &finals);
+    assert_eq!(check(&honest), Ok(()));
+    assert!(!finals.contains(&w.digest(3)), "superseded by position 4");
+    let sk = &w.f.wardens[0];
+    let resign = |mut r: Ready, rng: &mut ChaCha20Rng| {
+        let body = ready_body(
+            &r.election_id,
+            r.index,
+            r.batch_count,
+            &r.manifest_head,
+            &r.unopenable,
+        );
+        r.sig = sk
+            .sign(wardens_protocol::tags::sig::READY, &body, rng)
+            .unwrap();
+        r
+    };
+    let mut wrong_manifest = honest.clone();
+    wrong_manifest.batch_count += 1;
+    let mut unsorted = honest.clone();
+    unsorted.unopenable.reverse();
+    let mut not_final = honest.clone();
+    not_final.unopenable[0].digest = w.digest(3);
+    not_final.unopenable.sort_by_key(|e| e.digest);
+    for (why, bad) in [
+        ("wrong manifest", wrong_manifest),
+        ("unsorted", unsorted),
+        ("not final", not_final),
+    ] {
+        // Unsigned: an empty or another message's signature.
+        let mut unsigned = bad.clone();
+        unsigned.sig.clear();
+        assert!(
+            matches!(check(&unsigned), Err(ReadyRefusal::Unauthenticated(_))),
+            "{why}, unsigned"
+        );
+        assert!(
+            matches!(check(&bad), Err(ReadyRefusal::Unauthenticated(_))),
+            "{why}, honest signature over other content"
+        );
+        let signed = resign(bad, &mut sig_rng);
+        let got = check(&signed);
+        assert!(
+            matches!(got, Err(ReadyRefusal::SignedInvalid(_))),
+            "{why}: {got:?}"
+        );
+        assert_eq!(
+            signed.verify(&w.params, &w.f.trusted, &m, &finals),
+            Err(got.unwrap_err().into_error())
+        );
+    }
+    // Signed by its warden for another election: says nothing about it here.
+    let mut other = resign(
+        Ready {
+            election_id: [0xEE; 32],
+            ..honest.clone()
+        },
+        &mut sig_rng,
+    );
+    assert!(matches!(
+        check(&other),
+        Err(ReadyRefusal::Unauthenticated(_))
+    ));
+    other.election_id = w.params.election_id;
+    assert!(matches!(
+        check(&other),
+        Err(ReadyRefusal::Unauthenticated(_))
     ));
 }

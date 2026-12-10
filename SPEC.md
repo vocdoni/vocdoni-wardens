@@ -960,12 +960,15 @@ it every `progress_interval` (10 s) until the Ready can be signed. The Ready tra
 complaint proof is its own signed `Complaint` message, usually uploaded during voting already,
 and the warden asks `GET /readys/{index}/status` which ones the hub still lacks. The hub checks a
 Ready before it loads anything: the signer is that committee member, an identical re-send is answered at once,
-another Ready of the same warden is refused, then the signature, the manifest and that every
-listed package is a final package of the log. It checks each complaint once, against the signer's
+another Ready of the same warden is refused, then the election id and the signature, and only
+then the manifest, the sorted distinct list and that every listed package is a final package of
+the log (`Ready::check`: `Unauthenticated` or `SignedInvalid`). It checks each complaint once, against the signer's
 `ek` and the logged package, and stores it by `(index, pkgDigest)`. A Ready counts once every
 listed complaint is stored with the signed digest. A warden whose signed Ready or signed
 complaint upload fails its check, for example one that lists an honest package or a package that
-is not final, is refused for the rest of the election; a forged signature refuses nobody. Ready
+is not final, is refused for the rest of the election; a Ready that does not verify under its
+warden's key for this election (a forgery in its plaintext session, or its Ready of another
+election) refuses nobody, whatever else is wrong with it. Ready
 messages and proofs are served by `GET /readys/{index}` and
 `GET /complaints/{index}/{digest}`.
 

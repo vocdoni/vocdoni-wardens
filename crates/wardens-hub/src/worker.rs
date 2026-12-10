@@ -9,7 +9,7 @@ use wardens_protocol::batch::{
     CustodyAck, CustodyCertificate, CustodyNack, batch_digest, log_head_next,
 };
 use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
-use wardens_protocol::complaint::{Ready, ReadyProgress};
+use wardens_protocol::complaint::{Ready, ReadyProgress, ReadyRefusal};
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
 use wardens_protocol::package::{header_cast_at, parse_package};
@@ -1824,15 +1824,15 @@ impl Worker {
         };
         let (params, app) = (self.params.clone(), self.app.clone());
         let checked = tokio::task::spawn_blocking(move || {
-            let r = ready.verify(&params, &app.registry.trusted, &cx.manifest, &cx.finals);
+            let r = ready.check(&params, &app.registry.trusted, &cx.manifest, &cx.finals);
             (ready, r)
         })
         .await;
         let ready = match checked {
             Ok((r, Ok(()))) => r,
             Ok((_, Err(why))) => {
-                // A forged signature says nothing about the warden; a signed bad list does.
-                if !matches!(why, wardens_protocol::error::TallyError::Signature(_)) {
+                // An unsigned Ready says nothing about the warden; a signed bad list does.
+                if matches!(why, ReadyRefusal::SignedInvalid(_)) {
                     self.ban(index).await?;
                 }
                 tracing::warn!(election = %self.eid_hex(), index, %why, "Ready refused");

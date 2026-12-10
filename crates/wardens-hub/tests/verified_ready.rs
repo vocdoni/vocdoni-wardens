@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use wardens_crypto::{Ciphertext, Digest, os_rng};
-use wardens_protocol::complaint::{ComplaintClaim, ComplaintError, ComplaintVerifier, Ready};
+use wardens_protocol::complaint::{
+    ComplaintClaim, ComplaintError, ComplaintVerifier, Ready, ReadyEntry,
+};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::FinalManifest;
@@ -310,5 +312,45 @@ async fn the_organizer_extends_the_tally_deadline_before_it_passes() {
         s,
         ElectionState::Failed(wardens_protocol::state::FailReason::TallyTimeout)
     );
+    c.kill().await;
+}
+
+/// A Ready that fails a check but does not verify under its warden's key (an on-path forgery
+/// in that warden's session) refuses nobody; only a Ready its warden signed refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_signed_invalid_ready_refuses_its_warden() {
+    let (c, _org, m) = closed("ready-attribution", |_| {}).await;
+    let send = |w: usize, r: Ready| c.wardens[w].send_initiated(WardenToHub::Ready(r));
+    let ready = |w: usize, entries: Vec<ReadyEntry>| {
+        let index = u8::try_from(w + 1).unwrap();
+        Ready::create(&m, index, entries, c.wardens[w].sk(), &mut os_rng()).unwrap()
+    };
+    let not_final = || {
+        vec![ReadyEntry {
+            digest: [9; 32],
+            proof_digest: [0; 32],
+        }]
+    };
+    // Unsigned: a wrong manifest, and a non-final package with an empty signature.
+    let mut wrong = ready(0, vec![]);
+    wrong.batch_count += 1;
+    assert_eq!(refused(send(0, wrong).await), ErrorCode::BadRequest);
+    let mut forged = ready(1, not_final());
+    forged.sig.clear();
+    assert_eq!(refused(send(1, forged).await), ErrorCode::BadRequest);
+    // Neither warden is refused: their own Ready is taken.
+    ok(send(0, ready(0, vec![])).await);
+    ok(send(1, ready(1, vec![])).await);
+    // Signed by warden 3 over a non-final package: it is refused from then on.
+    assert_eq!(
+        refused(send(2, ready(2, not_final())).await),
+        ErrorCode::BadRequest
+    );
+    assert_eq!(
+        refused(send(2, ready(2, vec![])).await),
+        ErrorCode::BadRequest
+    );
+    let eid = m.election_id;
+    assert_eq!(c.http.get(&routes::ready(&eid, 3)).await.0, 404);
     c.kill().await;
 }
