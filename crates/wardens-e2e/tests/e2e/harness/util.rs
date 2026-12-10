@@ -82,6 +82,29 @@ pub async fn build_weighted_ballots(
     out
 }
 
+/// Builds one ballot of weight 1 whose package carries `cast_at` instead of the voter's clock:
+/// a ballot signed earlier and held back, or one dated outside the window.
+pub async fn build_ballot_cast_at(
+    keys: &VerifiedKeySet,
+    voter: u32,
+    votes: Vec<u64>,
+    cast_at: u64,
+) -> BallotEnvelope {
+    use wardens_crypto::lattice::Matrix;
+    use wardens_protocol::package::build_package;
+    let keys = keys.clone();
+    tokio::task::spawn_blocking(move || {
+        let sk = voter_sk(voter);
+        let vid = wardens_protocol::params::voter_id(sk.public_key().as_bytes());
+        let matrix = Matrix::for_election(&keys.params.election_id).expect("matrix");
+        let mut rng = wardens_crypto::os_rng();
+        let pkg = build_package(&keys, &matrix, &vid, 1, cast_at, &votes, &mut rng).expect("pkg");
+        BallotEnvelope::sign(pkg, &sk, &mut rng).expect("sign")
+    })
+    .await
+    .expect("ballot task")
+}
+
 /// Builds one ballot whose ciphertext is corrupted toward every committee index in `indices`.
 pub async fn build_corrupt_ballot(
     keys: &VerifiedKeySet,

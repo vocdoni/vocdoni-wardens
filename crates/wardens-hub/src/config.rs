@@ -77,7 +77,8 @@ pub struct HubTimeouts {
     /// it well below `tally_deadline`, which must also cover the acks and the partials.
     pub ready_deadline: Duration,
     /// `Closing`/`Tallying` -> `Failed{TallyTimeout}`, measured from entering `Closing`. It
-    /// covers the acks and the wardens' re-decapsulation of the counted set.
+    /// covers the acks and the wardens' re-decapsulation of the counted set. It never runs past
+    /// `MAX_TALLY_DEADLINE` after the close or `end`, whichever is first.
     pub tally_deadline: Duration,
     /// Unverified elections: wait after the theta-th valid partial before computing the result,
     /// so later partials cross-check it. A verified election finishes on the theta-th.
@@ -104,10 +105,6 @@ pub struct HubTimeouts {
     /// Verified close: progress keeps a warden waited for only if `remaining` went down within
     /// this.
     pub progress_stall: Duration,
-    /// The latest tally deadline an organizer extension may set, from the close or `end`,
-    /// whichever is first. Keep it at most the wardens' `max_tally_deadline`, after which they
-    /// destroy their seeds without being told.
-    pub max_tally_deadline: Duration,
 }
 
 impl Default for HubTimeouts {
@@ -127,7 +124,6 @@ impl Default for HubTimeouts {
             nack_grace: Duration::from_secs(10),
             reconnect_grace: Duration::from_secs(30),
             progress_stall: Duration::from_secs(60),
-            max_tally_deadline: Duration::from_secs(24 * 3600),
         }
     }
 }

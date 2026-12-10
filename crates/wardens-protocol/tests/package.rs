@@ -18,13 +18,13 @@ fn dks(f: &Fixture) -> Vec<KemDecapsKey> {
 fn package_len_matches_spec_example() {
     let layout = PackageLayout { nu: 5, nf: 2 };
     assert_eq!(layout.slot_len(), 1088 + 10_240 + 16);
-    assert_eq!(layout.len(), 56_825);
-    assert_eq!(layout.ct_range(1), Some(105..105 + 1088));
-    assert_eq!(layout.t0_range(1), Some(105 + 1088..105 + 1088 + 10_240));
-    assert_eq!(layout.t1_range(5), Some(56_825 - 16..56_825));
+    assert_eq!(layout.len(), 56_833);
+    assert_eq!(layout.ct_range(1), Some(113..113 + 1088));
+    assert_eq!(layout.t0_range(1), Some(113 + 1088..113 + 1088 + 10_240));
+    assert_eq!(layout.t1_range(5), Some(56_833 - 16..56_833));
     assert_eq!(layout.ct_range(0), None);
     assert_eq!(layout.t1_range(6), None);
-    assert_eq!(PackageLayout { nu: 16, nf: 16 }.len(), 183_401);
+    assert_eq!(PackageLayout { nu: 16, nf: 16 }.len(), 183_409);
 }
 
 #[test]
@@ -38,7 +38,16 @@ fn build_parse_check_round_trip() {
         let mut f = fixture(nu, theta, theta, nf, 1, 60 + u64::from(nu));
         let vid = voter_id(f.voters[0].public_key().as_bytes());
         let votes: Vec<u64> = (0..u64::from(nf)).map(|v| (v * 3 + 1) % 11).collect();
-        let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &votes, &mut f.rng).unwrap();
+        let bytes = build_package(
+            &f.verified,
+            &f.matrix,
+            &vid,
+            1,
+            f.verified.params.start,
+            &votes,
+            &mut f.rng,
+        )
+        .unwrap();
         assert_eq!(bytes.len(), PackageLayout::new(&f.params).len());
         assert_eq!(bytes[0], PACKAGE_VERSION);
         let pkg = parse_package(&f.params, &bytes).unwrap();
@@ -70,7 +79,16 @@ fn build_parse_check_round_trip() {
 fn corrupted_ct_fails_the_check() {
     let mut f = fixture(3, 2, 2, 1, 1, 12);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let mut bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
+    let mut bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1],
+        &mut f.rng,
+    )
+    .unwrap();
     let r = PackageLayout::new(&f.params).ct_range(2).unwrap();
     bytes[r.start + 5] ^= 0x01;
     let pkg = parse_package(&f.params, &bytes).unwrap();
@@ -85,7 +103,16 @@ fn corrupted_ct_fails_the_check() {
 fn corrupted_t0_fails_the_check() {
     let mut f = fixture(3, 2, 2, 1, 1, 13);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
+    let bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1],
+        &mut f.rng,
+    )
+    .unwrap();
     let r = PackageLayout::new(&f.params).t0_range(3).unwrap();
     for word in [0, T0_LEN - 1] {
         let mut b = bytes.clone();
@@ -105,7 +132,16 @@ fn corrupted_t0_fails_the_check() {
 fn check_is_bound_to_the_warden_index_and_the_nonce() {
     let mut f = fixture(3, 2, 2, 2, 1, 61);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let mut bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[4, 9], &mut f.rng).unwrap();
+    let mut bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[4, 9],
+        &mut f.rng,
+    )
+    .unwrap();
     let dk1 = KemDecapsKey::from_seed(&f.seeds[0]);
     // Warden 1's slot copied into slot 2: K_1 decapsulates, but index 2 changes the seed.
     let layout = PackageLayout::new(&f.params);
@@ -133,7 +169,16 @@ fn package_with_another_elections_matrix_fails_the_check() {
     let mut f = fixture(3, 2, 2, 1, 1, 62);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
     let other = Matrix::for_election(&[0x77; 32]).unwrap();
-    let bytes = build_package(&f.verified, &other, &vid, 1, &[1], &mut f.rng).unwrap();
+    let bytes = build_package(
+        &f.verified,
+        &other,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1],
+        &mut f.rng,
+    )
+    .unwrap();
     let pkg = parse_package(&f.params, &bytes).unwrap();
     for (i, dk) in dks(&f).iter().enumerate() {
         let index = (i + 1) as u8;
@@ -149,7 +194,16 @@ fn package_with_another_elections_matrix_fails_the_check() {
 fn parse_rejects_malformed_packages() {
     let mut f = fixture(3, 2, 2, 2, 1, 11);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[1, 0], &mut f.rng).unwrap();
+    let bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1, 0],
+        &mut f.rng,
+    )
+    .unwrap();
     let n = bytes.len();
     assert!(matches!(
         parse_package(&f.params, &bytes[..n - 1]),
@@ -173,9 +227,18 @@ fn parse_rejects_malformed_packages() {
 fn old_package_versions_are_refused() {
     let mut f = fixture(3, 2, 2, 2, 1, 21);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[1, 0], &mut f.rng).unwrap();
-    assert_eq!(bytes[0], 6);
-    for version in [1u8, 2, 3, 4, 5, 7, 0xA4] {
+    let bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1, 0],
+        &mut f.rng,
+    )
+    .unwrap();
+    assert_eq!(bytes[0], 7);
+    for version in [1u8, 2, 3, 4, 5, 6, 8, 0xA4] {
         let mut v = bytes.clone();
         v[0] = version;
         assert_eq!(
@@ -193,7 +256,16 @@ fn the_package_binds_its_weight() {
     use wardens_protocol::params::MAX_CENSUS_WEIGHT;
     let mut f = fixture(3, 2, 2, 2, 1, 23);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(&f.verified, &f.matrix, &vid, 7, &[1, 0], &mut f.rng).unwrap();
+    let bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        7,
+        f.verified.params.start,
+        &[1, 0],
+        &mut f.rng,
+    )
+    .unwrap();
     assert_eq!(bytes[97..105], 7u64.to_le_bytes());
     let pkg = parse_package(&f.params, &bytes).unwrap();
     assert_eq!(pkg.weight, 7);
@@ -213,17 +285,54 @@ fn the_package_binds_its_weight() {
             "{w}"
         );
         assert!(matches!(
-            build_package(&f.verified, &f.matrix, &vid, w, &[1, 0], &mut f.rng),
+            build_package(
+                &f.verified,
+                &f.matrix,
+                &vid,
+                w,
+                f.verified.params.start,
+                &[1, 0],
+                &mut f.rng
+            ),
             Err(PackageError::Weight)
         ));
     }
+}
+
+/// The header binds the voter's `cast_at` (bytes 105..113, u64 LE), so the package digest the
+/// voter signs does.
+#[test]
+fn the_package_binds_its_cast_at() {
+    let mut f = fixture(3, 2, 2, 2, 1, 24);
+    let vid = voter_id(f.voters[0].public_key().as_bytes());
+    let at = f.verified.params.start + 77;
+    let bytes = build_package(&f.verified, &f.matrix, &vid, 1, at, &[1, 0], &mut f.rng).unwrap();
+    assert_eq!(bytes[CAST_AT_RANGE], at.to_le_bytes());
+    assert_eq!(header_cast_at(&bytes), Some(at));
+    assert_eq!(header_cast_at(&bytes[..HEADER_LEN - 1]), None);
+    let pkg = parse_package(&f.params, &bytes).unwrap();
+    assert_eq!(pkg.cast_at, at);
+    assert_eq!(pkg.to_bytes(), bytes);
+    let mut other = bytes.clone();
+    other[CAST_AT_RANGE].copy_from_slice(&(at + 1).to_le_bytes());
+    assert_eq!(parse_package(&f.params, &other).unwrap().cast_at, at + 1);
+    assert_ne!(pkg_digest(&other), pkg_digest(&bytes));
 }
 
 #[test]
 fn non_canonical_t0_or_t1_is_refused_at_parse() {
     let mut f = fixture(3, 2, 2, 2, 1, 22);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[1, 0], &mut f.rng).unwrap();
+    let bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1, 0],
+        &mut f.rng,
+    )
+    .unwrap();
     let layout = PackageLayout::new(&f.params);
     for at in [
         layout.t0_range(1).unwrap().start,
@@ -248,7 +357,16 @@ fn altered_t1_opens_to_a_share_shifted_by_the_delta() {
     // (SPEC.md "What the hub can and cannot do").
     let mut f = fixture(3, 2, 2, 2, 1, 19);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[5, 8], &mut f.rng).unwrap();
+    let bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[5, 8],
+        &mut f.rng,
+    )
+    .unwrap();
     let honest = parse_package(&f.params, &bytes).unwrap();
     let delta = Fp::from_canonical(12_345).unwrap();
     let r = PackageLayout::new(&f.params).t1_range(2).unwrap();
@@ -275,7 +393,16 @@ fn revote_uses_fresh_nonce_and_ciphertexts() {
     let mut f = fixture(3, 2, 2, 1, 1, 14);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
     let mut build = || {
-        let b = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
+        let b = build_package(
+            &f.verified,
+            &f.matrix,
+            &vid,
+            1,
+            f.verified.params.start,
+            &[1],
+            &mut f.rng,
+        )
+        .unwrap();
         parse_package(&f.params, &b).unwrap()
     };
     let (a, b) = (build(), build());
@@ -311,7 +438,16 @@ fn opened_shares_through_packages_give_the_vote_sum() {
             *e += b;
         }
         let vid = voter_id(f.voters[n].public_key().as_bytes());
-        let b = build_package(&f.verified, &f.matrix, &vid, 1, &votes, &mut f.rng).unwrap();
+        let b = build_package(
+            &f.verified,
+            &f.matrix,
+            &vid,
+            1,
+            f.verified.params.start,
+            &votes,
+            &mut f.rng,
+        )
+        .unwrap();
         let pkg = parse_package(&f.params, &b).unwrap();
         for (i, sum) in sums.iter_mut().enumerate() {
             let o = check_share(&f.params, &f.matrix, (i + 1) as u8, &dks[i], &pkg).unwrap();
@@ -334,16 +470,41 @@ fn build_rejects_bad_votes_and_shares() {
     let mut f = fixture(3, 2, 2, 2, 1, 17);
     let vid = [0u8; 32];
     assert_eq!(
-        build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng),
+        build_package(
+            &f.verified,
+            &f.matrix,
+            &vid,
+            1,
+            f.verified.params.start,
+            &[1],
+            &mut f.rng
+        ),
         Err(PackageError::VoteCount)
     );
     assert_eq!(
-        build_package(&f.verified, &f.matrix, &vid, 1, &[1, 11], &mut f.rng),
+        build_package(
+            &f.verified,
+            &f.matrix,
+            &vid,
+            1,
+            f.verified.params.start,
+            &[1, 11],
+            &mut f.rng
+        ),
         Err(PackageError::VoteOutOfRange)
     );
     let share = |n: usize| zeroize::Zeroizing::new(vec![Fp::ONE; n]);
     let build = |shares: &[zeroize::Zeroizing<Vec<Fp>>], f: &mut Fixture| {
-        build_package_from_shares(&f.verified, &f.matrix, &vid, 1, shares, &mut f.rng).map(|_| ())
+        build_package_from_shares(
+            &f.verified,
+            &f.matrix,
+            &vid,
+            1,
+            f.verified.params.start,
+            shares,
+            &mut f.rng,
+        )
+        .map(|_| ())
     };
     assert_eq!(
         build(&[share(2), share(2)], &mut f),
@@ -360,7 +521,16 @@ fn build_rejects_bad_votes_and_shares() {
 fn envelope_signature_binds_pkg_digest() {
     let mut f = fixture(3, 2, 2, 1, 1, 18);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
+    let bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1],
+        &mut f.rng,
+    )
+    .unwrap();
     let env = BallotEnvelope::sign(bytes.clone(), &f.voters[0], &mut f.rng).unwrap();
     let pk = wardens_crypto::UserPublicKey::from_bytes(&env.voter_pk).unwrap();
     pk.verify("ballot", &pkg_digest(&bytes), &env.voter_sig)
@@ -373,9 +543,26 @@ fn witness_build_is_byte_identical() {
     let f = fixture(3, 2, 2, 2, 1, 40);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
     let votes = [3u64, 7];
-    let plain = build_package(&f.verified, &f.matrix, &vid, 1, &votes, &mut rng(41)).unwrap();
-    let (bytes, w) =
-        build_package_with_witness(&f.verified, &f.matrix, &vid, 1, &votes, &mut rng(41)).unwrap();
+    let plain = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &votes,
+        &mut rng(41),
+    )
+    .unwrap();
+    let (bytes, w) = build_package_with_witness(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &votes,
+        &mut rng(41),
+    )
+    .unwrap();
     assert_eq!(plain, bytes);
     let pkg = parse_package(&f.params, &bytes).unwrap();
     assert_eq!(w.nonce, pkg.nonce);
@@ -412,8 +599,17 @@ fn sixteen_fields_sixteen_wardens() {
     let mut f = fixture(16, 9, 9, 16, 1, 63);
     let vid = voter_id(f.voters[0].public_key().as_bytes());
     let votes: Vec<u64> = (0..16).map(|v| v % 11).collect();
-    let bytes = build_package(&f.verified, &f.matrix, &vid, 1, &votes, &mut f.rng).unwrap();
-    assert_eq!(bytes.len(), 183_401);
+    let bytes = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &votes,
+        &mut f.rng,
+    )
+    .unwrap();
+    assert_eq!(bytes.len(), 183_409);
     let pkg = parse_package(&f.params, &bytes).unwrap();
     let opened: Vec<_> = dks(&f)
         .iter()
@@ -460,7 +656,16 @@ fn verified_batch_check_fails_closed() {
     let t1 = PackageLayout::new(&params).t1_range(1).unwrap().start;
     let envs: Vec<BallotEnvelope> = (0..2)
         .map(|_| {
-            let p = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
+            let p = build_package(
+                &f.verified,
+                &f.matrix,
+                &vid,
+                1,
+                f.verified.params.start,
+                &[1],
+                &mut f.rng,
+            )
+            .unwrap();
             let proof = vec![p[t1]; 4];
             let mut e = BallotEnvelope::sign(p, &f.voters[0], &mut f.rng).unwrap();
             e.validity_proof = Some(proof);

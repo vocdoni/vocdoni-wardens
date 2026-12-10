@@ -38,7 +38,10 @@ fn ws_frames_round_trip() {
                 batch_count: 0,
                 manifest_head: [4; 32],
             },
-            close_sig: Some(vec![5; 6]),
+            close_sig: Some(wardens_protocol::params::SignedClose {
+                issued_at: 9,
+                sig: vec![5; 6],
+            }),
         },
         HubToWarden::ElectionFailed {
             election_id: [1; 32],
@@ -147,21 +150,21 @@ fn election_state_db_strings_round_trip() {
     assert_eq!(ElectionState::from_db_str("nope"), None);
 }
 
-/// `ν = 16`, 64 fields: 189,545 bytes.
+/// `ν = 16`, 64 fields: 189,553 bytes.
 fn largest_package() -> usize {
     use wardens_protocol::package::PackageLayout;
     let n = PackageLayout { nu: 16, nf: 64 }.len();
-    assert_eq!(n, 189_545);
+    assert_eq!(n, 189_553);
     n
 }
 
 #[test]
 fn old_protocol_versions_are_refused() {
     // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
-    // version 6 binds the weight in the package and versions the envelope; 1 to 5 were used
-    // before.
-    assert_eq!(PROTOCOL_VERSION, 6);
-    for old in 1..=5u16 {
+    // version 7 offers packages with a signed `cast_at` and signs complaint uploads and
+    // progress; 1 to 6 were used before.
+    assert_eq!(PROTOCOL_VERSION, 7);
+    for old in 1..=6u16 {
         assert_ne!(old, PROTOCOL_VERSION);
     }
 }
@@ -343,6 +346,7 @@ fn error_variant_indices_are_pinned() {
         A::BadCredential,
         A::VoterCapReached,
         A::WeightMismatch,
+        A::CastAtOutOfWindow,
     ];
     for (i, e) in admission.iter().enumerate() {
         assert_eq!(encode(e).unwrap(), [i as u8], "{e:?}");

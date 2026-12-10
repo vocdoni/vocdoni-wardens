@@ -156,10 +156,27 @@ fn forgeries(
     proof[mid] ^= 1;
     // Voter 5's census weight is 1.
     let v = &e.voters[5];
-    let heavy = build_ballot(&e.circuit, &e.keys, &v.sk, &votes, 3, rng).expect("weight 3");
+    let heavy = build_ballot(
+        &e.circuit,
+        &e.keys,
+        &v.sk,
+        &votes,
+        3,
+        e.keys.params.start,
+        rng,
+    )
+    .expect("weight 3");
     let late = UserSigningKey::generate(rng);
-    let outsider =
-        build_ballot(&e.circuit, &e.keys, &late, &votes, 1, rng).expect("outsider ballot");
+    let outsider = build_ballot(
+        &e.circuit,
+        &e.keys,
+        &late,
+        &votes,
+        1,
+        e.keys.params.start,
+        rng,
+    )
+    .expect("outsider ballot");
     let mut unsigned = honest[3].clone();
     unsigned.voter_sig[17] ^= 1;
     use AdmissionError::{BadVoterSignature, InvalidProof, NotInCensus, WeightMismatch};
@@ -465,12 +482,36 @@ async fn verified_cost_from_weight_is_the_census_weight() {
     ];
     let envelopes = envelopes(&e, &ballots, 700);
     let (v, over) = (&e.voters[3], [1, 1, 1, 0, 0, 0, 0, 0]);
-    let refused = build_ballot(&e.circuit, &e.keys, &v.sk, &over, v.weight, &mut rng);
+    let refused = build_ballot(
+        &e.circuit,
+        &e.keys,
+        &v.sk,
+        &over,
+        v.weight,
+        e.keys.params.start,
+        &mut rng,
+    );
     assert!(refused.is_err(), "cost 3 at weight 1: {refused:?}");
-    let refused = build_ballot(&e.circuit, &e.keys, &v.sk, &over, 4, &mut rng);
+    let refused = build_ballot(
+        &e.circuit,
+        &e.keys,
+        &v.sk,
+        &over,
+        4,
+        e.keys.params.start,
+        &mut rng,
+    );
     assert!(matches!(refused, Err(ProveError::Weight)), "{refused:?}");
-    let forged =
-        build_ballot(&e.circuit, &e.keys, &v.sk, &over, 3, &mut rng).expect("proof at weight 3");
+    let forged = build_ballot(
+        &e.circuit,
+        &e.keys,
+        &v.sk,
+        &over,
+        3,
+        e.keys.params.start,
+        &mut rng,
+    )
+    .expect("proof at weight 3");
     // Its package binds weight 3; the census says 1.
     assert_eq!(
         c.reject(&e, vec![forged]).await,
@@ -990,8 +1031,16 @@ async fn verified_bad_t0_gets_a_seed_claim_and_is_excluded() {
         .expect("pack");
     let vid = voter_id(v.sk.public_key().as_bytes());
     let (mut bytes, mut w) = tokio::task::block_in_place(|| {
-        build_package_with_witness(&e.keys, matrix, &vid, v.weight, &lanes, &mut rng)
-            .expect("package")
+        build_package_with_witness(
+            &e.keys,
+            matrix,
+            &vid,
+            v.weight,
+            e.keys.params.start,
+            &lanes,
+            &mut rng,
+        )
+        .expect("package")
     });
     let honest_seed = *w.seeds[usize::from(OFFLINE) - 1];
     foreign_t0(&e, &[OFFLINE])(&mut bytes, &mut w, &mut rng);
@@ -1437,6 +1486,7 @@ async fn verified_proof_from_another_election_is_refused() {
             a.circuit.matrix(),
             &vid,
             bv.weight,
+            b.keys.params.start,
             &lanes,
             &mut rng,
         )

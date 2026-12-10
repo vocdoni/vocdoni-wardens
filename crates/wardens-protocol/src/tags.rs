@@ -35,7 +35,11 @@ pub mod hash {
 /// Tags of signed messages `"vocdoni-wardens v1 " + tag || 0x00 || body`.
 pub mod sig {
     pub const CREATE: &str = "organizer-request/create";
+    /// Retired: the close over `election_id` alone, replayable once `start` passed. Kept so the
+    /// string is never reused.
     pub const CLOSE: &str = "organizer-request/close";
+    /// The close over `election_id || issued_at` (`crate::params::close_body`).
+    pub const CLOSE_AT: &str = "organizer-request/close-at";
     pub const BALLOT: &str = "ballot";
     pub const SESSION: &str = "session";
     pub const KEY_CEREMONY: &str = "key-ceremony";
@@ -46,6 +50,10 @@ pub mod sig {
     pub const FREEZE_ACK: &str = "freeze-ack";
     pub const READY: &str = "ready";
     pub const NACK: &str = "custody-nack";
+    /// A warden's complaint upload (`crate::complaint::upload_body`).
+    pub const COMPLAINT_UPLOAD: &str = "complaint-upload";
+    /// A warden's proving progress before its Ready (`crate::complaint::progress_body`).
+    pub const READY_PROGRESS: &str = "ready-progress";
     pub const EXTEND: &str = "organizer-request/extend";
     /// A CSP credential over `eid || voter_id || weight` (`crate::credential`).
     pub const CSP_CREDENTIAL: &str = "csp-credential";
@@ -77,6 +85,7 @@ pub const ALL: &[&str] = &[
     hash::BALLOT_HEDGE,
     sig::CREATE,
     sig::CLOSE,
+    sig::CLOSE_AT,
     sig::BALLOT,
     sig::SESSION,
     sig::KEY_CEREMONY,
@@ -87,6 +96,8 @@ pub const ALL: &[&str] = &[
     sig::FREEZE_ACK,
     sig::READY,
     sig::NACK,
+    sig::COMPLAINT_UPLOAD,
+    sig::READY_PROGRESS,
     sig::EXTEND,
     sig::CSP_CREDENTIAL,
 ];

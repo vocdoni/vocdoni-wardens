@@ -150,9 +150,16 @@ async fn a_log_over_the_voter_cap_gets_no_ready() {
     let outsider = wardens_crypto::UserSigningKey::from_seed(&[0x78; 32]);
     let vid = wardens_protocol::params::voter_id(outsider.public_key().as_bytes());
     let vks = h.vks.clone().unwrap();
-    let extra =
-        wardens_protocol::package::build_package(&vks, &h.e.matrix, &vid, 1, &[1], &mut h.rng)
-            .unwrap();
+    let extra = wardens_protocol::package::build_package(
+        &vks,
+        &h.e.matrix,
+        &vid,
+        1,
+        vks.params.start,
+        &[1],
+        &mut h.rng,
+    )
+    .unwrap();
     let mut all = over;
     all.push(extra);
     let entry = h.hub_commit(all.clone(), vec![], &[2, 3]);
@@ -162,6 +169,7 @@ async fn a_log_over_the_voter_cap_gets_no_ready() {
             digest: wardens_protocol::package::pkg_digest(&bytes),
             voter_id: bytes[33..65].try_into().unwrap(),
             nonce: bytes[65..97].try_into().ok(),
+            cast_at: wardens_protocol::package::header_cast_at(&bytes).unwrap(),
             bytes,
         })
         .collect();

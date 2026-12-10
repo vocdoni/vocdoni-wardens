@@ -1,6 +1,6 @@
 //! D8 secret destruction: AC-E9 (after Finished), AC-E15 (ceremony timeout), AC-E16 (tally
 //! timeout). A terminal state destroys a seed after a close the warden accepted, or past
-//! `end + max_tally_deadline`.
+//! `end + MAX_TALLY_DEADLINE`.
 use std::time::Duration;
 
 use wardens_crypto::lattice::expand_r;
@@ -82,7 +82,6 @@ async fn ac_e09_secrets_destroyed_after_finished() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
-                max_tally_deadline: Duration::from_secs(24 * 3600),
             },
         ),
     )
@@ -143,7 +142,6 @@ async fn ac_e15_ceremony_timeout_destroys_seeds_after_the_retention() {
                     nack_grace: Duration::from_millis(300),
                     reconnect_grace: Duration::from_secs(2),
                     progress_stall: Duration::from_secs(60),
-                    max_tally_deadline: Duration::from_secs(24 * 3600),
                 },
             )
         },
@@ -167,7 +165,7 @@ async fn ac_e15_ceremony_timeout_destroys_seeds_after_the_retention() {
         "warden 3 ignored the ceremony"
     );
     assert!(!c.seed_path(3, &eid).exists());
-    // The hub's word alone does not erase a seed before end + max_tally_deadline.
+    // The hub's word alone does not erase a seed before end + MAX_TALLY_DEADLINE.
     tokio::time::sleep(Duration::from_secs(3)).await;
     for i in [1, 2] {
         assert!(c.seed_path(i, &eid).exists(), "warden {i} keeps its seed");
@@ -203,7 +201,6 @@ async fn ac_e16_tally_timeout_destroys_secrets() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
-                max_tally_deadline: Duration::from_secs(24 * 3600),
             },
         ),
     )
@@ -254,7 +251,6 @@ fn no_share_timeouts() -> HubTimeouts {
         nack_grace: Duration::from_millis(300),
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
-        max_tally_deadline: Duration::from_secs(24 * 3600),
     }
 }
 

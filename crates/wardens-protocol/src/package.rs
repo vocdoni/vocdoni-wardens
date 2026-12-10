@@ -1,6 +1,7 @@
-//! CanonicalPackage v6: build (voter), parse (hub, warden), check (warden) (D4). The header binds
-//! the voter's eligibility weight; each warden's slot holds its ML-KEM ciphertext and a lattice
-//! commitment to its shares, whose opening seed derives from the encapsulated key.
+//! CanonicalPackage v7: build (voter), parse (hub, warden), check (warden) (D4). The header binds
+//! the voter's eligibility weight and signed cast time; each warden's slot holds its ML-KEM
+//! ciphertext and a lattice commitment to its shares, whose opening seed derives from the
+//! encapsulated key.
 use core::ops::Range;
 
 use rand_core::{CryptoRng, Infallible, TryCryptoRng, TryRng};
@@ -21,12 +22,18 @@ use crate::params::{ElectionParams, Eligibility, MAX_CENSUS_WEIGHT, PARAMS_VERSI
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId};
 
-/// Weight-binding packages; parse refuses any other version.
-pub const PACKAGE_VERSION: u8 = 6;
-/// `version (1) || election_id (32) || voter_id (32) || nonce (32) || weight u64 LE (8)`.
-pub const HEADER_LEN: usize = 105;
+/// Packages with a voter-signed `cast_at`; parse refuses any other version.
+pub const PACKAGE_VERSION: u8 = 7;
+/// `version (1) || election_id (32) || voter_id (32) || nonce (32) || weight u64 LE (8) ||
+/// cast_at u64 LE (8)`.
+pub const HEADER_LEN: usize = 113;
 /// Bytes of the header nonce.
 const NONCE_RANGE: Range<usize> = 65..97;
+/// Bytes of the header `cast_at` (unix seconds, little endian).
+pub const CAST_AT_RANGE: Range<usize> = 105..113;
+/// Clock skew allowed between voters, hub and wardens (seconds): `cast_at` may be this far
+/// ahead of a checker's clock, or of `end` (SPEC.md "Ballot order").
+pub const CLOCK_SKEW: u64 = 300;
 /// The envelope format; [`crate::admission`] refuses any other version as `Malformed`.
 pub const ENVELOPE_VERSION: u8 = 1;
 
@@ -50,7 +57,7 @@ impl PackageLayout {
         CT_LEN + T0_BYTES + 8 * self.nf
     }
 
-    /// `105 + nu * slot_len`.
+    /// `HEADER_LEN + nu * slot_len`.
     pub fn len(&self) -> usize {
         HEADER_LEN + self.nu * self.slot_len()
     }
@@ -91,6 +98,9 @@ pub struct Package {
     pub nonce: [u8; 32],
     /// The eligibility weight the voter signed: its census weight or its credential's.
     pub weight: u64,
+    /// When the voter cast it (unix seconds): a voter's counted package is its highest
+    /// `(cast_at, log position)` (SPEC.md "Ballot order").
+    pub cast_at: u64,
     pub cts: Vec<Ciphertext>,
     pub commitments: Vec<Commitment>,
 }
@@ -104,7 +114,8 @@ impl Package {
             .raw(&self.election_id)
             .raw(&self.voter_id)
             .raw(&self.nonce)
-            .u64(self.weight);
+            .u64(self.weight)
+            .u64(self.cast_at);
         let mut slot = Vec::new();
         for (ct, c) in self.cts.iter().zip(&self.commitments) {
             slot.clear();
@@ -128,6 +139,14 @@ pub struct PackageHeader {
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
     pub weight: u64,
+    pub cast_at: u64,
+}
+
+/// `cast_at` of package bytes long enough to hold a header, unchecked.
+pub fn header_cast_at(bytes: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        bytes.get(CAST_AT_RANGE)?.try_into().ok()?,
+    ))
 }
 
 /// The header checks of [`parse_package`] (exact length, [`PACKAGE_VERSION`], the election's id,
@@ -156,11 +175,13 @@ pub fn parse_header(params: &ElectionParams, bytes: &[u8]) -> Result<PackageHead
     if !(1..=MAX_CENSUS_WEIGHT).contains(&weight) {
         return Err(DecodeError::InvalidValue("weight").into());
     }
+    let cast_at = r.u64()?;
     Ok(PackageHeader {
         election_id,
         voter_id,
         nonce,
         weight,
+        cast_at,
     })
 }
 
@@ -173,6 +194,7 @@ pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, P
         voter_id,
         nonce,
         weight,
+        cast_at,
     } = parse_header(params, bytes)?;
     let mut r = Reader::new(bytes);
     r.take(HEADER_LEN)?;
@@ -194,6 +216,7 @@ pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, P
         voter_id,
         nonce,
         weight,
+        cast_at,
         cts,
         commitments,
     })
@@ -218,16 +241,19 @@ impl core::fmt::Debug for PackageWitness {
 
 /// Voter side (D4 steps 1-4). `votes[f] <= max_value` is enforced client-side only. `matrix` is
 /// the election's ([`Matrix::for_election`]); another one gives a package no warden can open.
-/// `weight` is the voter's census or credential weight (1 in an unverified election).
+/// `weight` is the voter's census or credential weight (1 in an unverified election);
+/// `cast_at` the voter's clock in unix seconds, in `[start, now + CLOCK_SKEW]` for admission.
 pub fn build_package<R: CryptoRng + ?Sized>(
     keys: &VerifiedKeySet,
     matrix: &Matrix,
     voter_id: &VoterId,
     weight: u64,
+    cast_at: u64,
     votes: &[u64],
     rng: &mut R,
 ) -> Result<Vec<u8>, PackageError> {
-    build_package_with_witness(keys, matrix, voter_id, weight, votes, rng).map(|(bytes, _)| bytes)
+    build_package_with_witness(keys, matrix, voter_id, weight, cast_at, votes, rng)
+        .map(|(bytes, _)| bytes)
 }
 
 /// [`build_package`] that also returns the witness, for a voter that attaches a validity proof.
@@ -236,6 +262,7 @@ pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
     matrix: &Matrix,
     voter_id: &VoterId,
     weight: u64,
+    cast_at: u64,
     votes: &[u64],
     rng: &mut R,
 ) -> Result<(Vec<u8>, PackageWitness), PackageError> {
@@ -264,7 +291,7 @@ pub fn build_package_with_witness<R: CryptoRng + ?Sized>(
         coeffs.push(c);
     }
     let (bytes, seeds, r) =
-        build_package_from_shares(keys, matrix, voter_id, weight, &by_warden, rng)?;
+        build_package_from_shares(keys, matrix, voter_id, weight, cast_at, &by_warden, rng)?;
     let mut nonce = [0u8; 32];
     let at = bytes.get(NONCE_RANGE).ok_or(PackageError::KeyCount)?;
     nonce.copy_from_slice(at);
@@ -286,6 +313,7 @@ pub fn build_package_from_shares<R: CryptoRng + ?Sized>(
     matrix: &Matrix,
     voter_id: &VoterId,
     weight: u64,
+    cast_at: u64,
     shares: &[Zeroizing<Vec<Fp>>],
     rng: &mut R,
 ) -> Result<(Vec<u8>, Vec<Zeroizing<[u8; 32]>>, Vec<Zeroizing<Vec<i8>>>), PackageError> {
@@ -308,7 +336,8 @@ pub fn build_package_from_shares<R: CryptoRng + ?Sized>(
         .raw(&params.election_id)
         .raw(voter_id)
         .raw(&nonce)
-        .u64(weight);
+        .u64(weight)
+        .u64(cast_at);
     let mut seeds = Vec::with_capacity(layout.nu);
     let mut rs = Vec::with_capacity(layout.nu);
     let mut slot = Vec::with_capacity(layout.slot_len());
@@ -392,13 +421,13 @@ impl TryCryptoRng for KatRng {}
 
 /// `pkg_digest` of the [`kat_check`] package.
 const KAT_PKG_DIGEST: Digest = [
-    0xdf, 0x3b, 0xb5, 0x1a, 0xa9, 0xbf, 0xdb, 0x6a, 0xaf, 0x38, 0x9d, 0x65, 0xac, 0x1e, 0xc8, 0xe2,
-    0xc9, 0xb0, 0x72, 0xb7, 0x01, 0x4f, 0x25, 0x70, 0x47, 0xe8, 0x0a, 0xad, 0xdc, 0x47, 0x29, 0x8a,
+    0x5d, 0x64, 0xb0, 0xbe, 0x52, 0xf1, 0x10, 0x95, 0xcd, 0x98, 0xf0, 0x86, 0x2f, 0xc2, 0xe0, 0xac,
+    0x50, 0x60, 0x00, 0xc9, 0x8a, 0x3e, 0x0e, 0xcf, 0x74, 0x5e, 0x78, 0xf8, 0xbf, 0x5a, 0x84, 0x8e,
 ];
 
 /// Known answer of the package bytes, natively and under wasm32: a package of election `[0x11;
-/// 32]` (nu 3, theta 2, nf 2, weight 1, votes `[3, 7]`) built with KEM seeds `[i; 64]` and
-/// [`KatRng`].
+/// 32]` (nu 3, theta 2, nf 2, weight 1, cast_at 1, votes `[3, 7]`) built with KEM seeds
+/// `[i; 64]` and [`KatRng`].
 pub fn kat_check() -> Result<(), &'static str> {
     let params = ElectionParams {
         version: PARAMS_VERSION,
@@ -436,7 +465,7 @@ pub fn kat_check() -> Result<(), &'static str> {
         block: [0; 32],
         used: 32,
     };
-    let bytes = build_package(&keys, &matrix, &[0x55; 32], 1, &[3, 7], &mut rng)
+    let bytes = build_package(&keys, &matrix, &[0x55; 32], 1, 1, &[3, 7], &mut rng)
         .map_err(|_| "KAT_PKG_BUILD")?;
     if pkg_digest(&bytes) != KAT_PKG_DIGEST {
         return Err("KAT_PKG_DIGEST");

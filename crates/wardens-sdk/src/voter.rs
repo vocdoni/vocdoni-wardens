@@ -1,5 +1,6 @@
 //! Voter side: verify the key set locally, then build and sign a ballot.
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{UserSigningKey, os_rng};
@@ -9,7 +10,7 @@ use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::Credential;
 use wardens_protocol::error::PackageError;
 use wardens_protocol::package::{BallotEnvelope, build_package};
-use wardens_protocol::params::{TrustedWardens, voter_id};
+use wardens_protocol::params::{ElectionParams, TrustedWardens, voter_id};
 
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
@@ -50,6 +51,15 @@ pub async fn fetch_verified_key_set_with_policy(
         .into());
     }
     Ok(vks)
+}
+
+/// A ballot's `cast_at`: this machine's clock, kept within `[start, end]` so a clock off the
+/// hub's still casts inside the window (SPEC.md "Ballot order").
+pub fn cast_at(params: &ElectionParams) -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    now.max(params.start).min(params.end)
 }
 
 pub struct Voter {
@@ -115,7 +125,15 @@ impl Voter {
     ) -> Result<BallotEnvelope, SdkError> {
         let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
-        let package = build_package(keys, &matrix, &self.voter_id(), weight, votes, &mut rng)?;
+        let package = build_package(
+            keys,
+            &matrix,
+            &self.voter_id(),
+            weight,
+            cast_at(&keys.params),
+            votes,
+            &mut rng,
+        )?;
         Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
     }
 
@@ -160,7 +178,9 @@ impl Voter {
         use wardens_protocol::package::PackageLayout;
         let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
-        let mut package = build_package(keys, &matrix, &self.voter_id(), 1, votes, &mut rng)?;
+        let cast_at = cast_at(&keys.params);
+        let mut package =
+            build_package(keys, &matrix, &self.voter_id(), 1, cast_at, votes, &mut rng)?;
         let layout = PackageLayout::new(&keys.params);
         for &i in indices {
             let range = layout
@@ -216,8 +236,15 @@ impl Voter {
         // Each row becomes the zeroizing buffer `build_package_from_shares` takes.
         let rows: Vec<_> = rows.into_iter().map(Into::into).collect();
         let matrix = self.matrix(keys)?;
-        let (package, _, _) =
-            build_package_from_shares(keys, &matrix, &self.voter_id(), 1, &rows, &mut rng)?;
+        let (package, _, _) = build_package_from_shares(
+            keys,
+            &matrix,
+            &self.voter_id(),
+            1,
+            cast_at(&keys.params),
+            &rows,
+            &mut rng,
+        )?;
         Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
     }
 }

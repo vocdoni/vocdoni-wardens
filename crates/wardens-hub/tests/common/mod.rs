@@ -100,7 +100,6 @@ pub fn fast_timeouts() -> HubTimeouts {
         nack_grace: Duration::from_millis(300),
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
-        max_tally_deadline: Duration::from_secs(24 * 3600),
     }
 }
 
@@ -407,18 +406,34 @@ impl Org {
     }
 
     pub fn close(&mut self) -> CloseElection {
+        self.close_at(now_s())
+    }
+
+    /// A close request issued at `issued_at` (unix seconds).
+    pub fn close_at(&mut self, issued_at: u64) -> CloseElection {
         CloseElection {
             election_id: self.eid(),
-            organizer_sig: sign_close(&self.eid(), &self.sk, &mut self.rng).unwrap(),
+            close: sign_close(&self.eid(), issued_at, &self.sk, &mut self.rng).unwrap(),
         }
     }
 
     /// One ballot of voter `v` with `votes`, with its credential in CSP mode.
     pub fn ballot(&mut self, vks: &VerifiedKeySet, v: usize, votes: &[u64]) -> BallotEnvelope {
+        self.ballot_at(vks, v, votes, vks.params.start)
+    }
+
+    /// [`Org::ballot`] cast at `cast_at`.
+    pub fn ballot_at(
+        &mut self,
+        vks: &VerifiedKeySet,
+        v: usize,
+        votes: &[u64],
+        cast_at: u64,
+    ) -> BallotEnvelope {
         let sk = &self.voters[v];
         let vid = voter_id(sk.public_key().as_bytes());
         let matrix = self.matrix();
-        let pkg = build_package(vks, &matrix, &vid, 1, votes, &mut self.rng).unwrap();
+        let pkg = build_package(vks, &matrix, &vid, 1, cast_at, votes, &mut self.rng).unwrap();
         let mut env = BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap();
         if self.csp.is_some() {
             env.csp_sig = Some(self.credential(v, 1));
@@ -446,8 +461,16 @@ impl Org {
                     .into()
             })
             .collect();
-        let (pkg, _, _) =
-            build_package_from_shares(vks, &matrix, &vid, 1, &shares, &mut self.rng).unwrap();
+        let (pkg, _, _) = build_package_from_shares(
+            vks,
+            &matrix,
+            &vid,
+            1,
+            vks.params.start,
+            &shares,
+            &mut self.rng,
+        )
+        .unwrap();
         BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap()
     }
 
@@ -579,4 +602,49 @@ pub fn slowdown() -> f64 {
 /// `d` scaled by [`slowdown`].
 pub fn sc(d: Duration) -> Duration {
     d.mul_f64(slowdown())
+}
+
+/// Committee `index`'s signed upload of complaint `proof` against `digest`, with the default
+/// committee `0..nu` (its key is `warden_sk(index - 1)`).
+pub fn upload(
+    eid: ElectionId,
+    index: u8,
+    digest: wardens_protocol::Digest,
+    proof: Vec<u8>,
+) -> wardens_protocol::wire::WardenToHub {
+    let sk = warden_sk(usize::from(index) - 1);
+    let sig = wardens_protocol::complaint::sign_upload(
+        &eid,
+        index,
+        &digest,
+        &proof,
+        &sk,
+        &mut wardens_crypto::os_rng(),
+    )
+    .unwrap();
+    wardens_protocol::wire::WardenToHub::Complaint {
+        election_id: eid,
+        index,
+        digest,
+        proof,
+        sig,
+    }
+}
+
+/// Committee `index`'s signed progress over manifest `m`, as [`upload`] picks its key.
+pub fn progress(
+    m: &wardens_protocol::tally::FinalManifest,
+    index: u8,
+    remaining: u32,
+) -> wardens_protocol::wire::WardenToHub {
+    let sk = warden_sk(usize::from(index) - 1);
+    let p = wardens_protocol::complaint::ReadyProgress::create(
+        m,
+        index,
+        remaining,
+        &sk,
+        &mut wardens_crypto::os_rng(),
+    )
+    .unwrap();
+    wardens_protocol::wire::WardenToHub::Progress(p)
 }

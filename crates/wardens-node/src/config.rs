@@ -20,9 +20,6 @@ pub struct NodeTimeouts {
     pub backoff_max: Duration,
     /// D7.0 reconciliation poll (30 s); runs with or without a session.
     pub reconcile_interval: Duration,
-    /// D8, counted from `params.end`: past it a warden destroys the seed whatever the hub says
-    /// (24 h). Keep it at least the hub's `max_tally_deadline`.
-    pub max_tally_deadline: Duration,
     /// HTTP request timeout and WebSocket handshake timeout (30 s).
     pub http_timeout: Duration,
     /// Verified elections: how often a warden still proving at the close tells the hub (10 s).
@@ -38,7 +35,6 @@ impl Default for NodeTimeouts {
             backoff_min: Duration::from_millis(100),
             backoff_max: Duration::from_secs(5),
             reconcile_interval: Duration::from_secs(30),
-            max_tally_deadline: Duration::from_secs(24 * 3600),
             http_timeout: Duration::from_secs(30),
             progress_interval: Duration::from_secs(10),
             complaint_retry: Duration::from_secs(5),

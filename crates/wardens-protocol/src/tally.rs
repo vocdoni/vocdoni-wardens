@@ -539,10 +539,20 @@ pub struct LoggedPackage {
     pub position: u32,
     pub voter_id: VoterId,
     pub digest: Digest,
+    /// The package header's voter-signed `cast_at`.
+    pub cast_at: u64,
+}
+
+impl LoggedPackage {
+    /// The order of one voter's packages: the highest is its final one (SPEC.md "Ballot
+    /// order"), so a held older ballot logged late loses to the voter's later one.
+    pub fn rank(&self) -> (u64, u32, u32) {
+        (self.cast_at, self.batch_no, self.position)
+    }
 }
 
 /// D7.4 (mirrors v3 §9.2): `C = {final packages} \ X` in log order, a voter's final package being
-/// its last (`batch_no`, then position); an excluded final one restores no earlier one. Fails over
+/// its highest [`LoggedPackage::rank`]; an excluded final one restores no earlier one. Fails over
 /// more than `N` distinct voter ids, excluded and superseded included (SPEC.md "Voter cap").
 pub fn counted_set(
     params: &ElectionParams,
@@ -552,7 +562,7 @@ pub fn counted_set(
     let mut finals: BTreeMap<VoterId, LoggedPackage> = BTreeMap::new();
     for p in log {
         match finals.get(&p.voter_id) {
-            Some(cur) if (cur.batch_no, cur.position) > (p.batch_no, p.position) => {}
+            Some(cur) if cur.rank() > p.rank() => {}
             _ => {
                 finals.insert(p.voter_id, *p);
             }

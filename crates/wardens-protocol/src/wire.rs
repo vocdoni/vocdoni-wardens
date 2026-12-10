@@ -11,7 +11,7 @@ use crate::complaint::{Ready, ReadyProgress};
 use crate::error::DecodeError;
 use crate::freeze::{FreezeAck, FreezeCertificate, FreezeRequest};
 use crate::package::BallotEnvelope;
-use crate::params::{CensusEntry, ElectionParams};
+use crate::params::{CensusEntry, ElectionParams, SignedClose};
 use crate::state::{ElectionState, FailReason};
 use crate::tally::{
     Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, PartialResult,
@@ -20,7 +20,7 @@ use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (SPEC.md
@@ -335,6 +335,9 @@ pub enum AdmissionError {
     /// The package weight is not the census or credential weight, or not 1 in an unverified
     /// election.
     WeightMismatch,
+    /// The package `cast_at` is before `start`, after `end + CLOCK_SKEW`, or more than
+    /// `CLOCK_SKEW` ahead of the checker's clock (SPEC.md "Ballot order").
+    CastAtOutOfWindow,
 }
 
 /// Body of every non-2xx HTTP response.
@@ -401,7 +404,7 @@ pub enum HubToWarden {
         manifest: FinalManifest,
         /// The organizer's signed close request, when the organizer closed; a warden accepts
         /// a close without it only from `params.end` on.
-        close_sig: Option<Vec<u8>>,
+        close_sig: Option<SignedClose>,
     },
     ExclusionSet {
         set: ExclusionSet,
@@ -463,12 +466,13 @@ pub enum WardenToHub {
     Ready(Ready),
     Chunk(Chunk),
     /// Verified elections: one complaint blob (claim and proof) of warden `index` against
-    /// package `digest`.
+    /// package `digest`, signed over `complaint::upload_body`.
     Complaint {
         election_id: ElectionId,
         index: u8,
         digest: Digest,
         proof: Vec<u8>,
+        sig: Vec<u8>,
     },
     /// Verified elections: complaints still being proved before the Ready can be signed.
     Progress(ReadyProgress),
@@ -502,7 +506,7 @@ pub struct ElectionInfo {
     pub batch_count: u32,
     pub log_head: Option<Digest>,
     /// As in `TallyStart`, for a warden that missed it.
-    pub close_sig: Option<Vec<u8>>,
+    pub close_sig: Option<SignedClose>,
 }
 
 /// `GET /v1/elections/{id}/census`.
@@ -558,7 +562,7 @@ pub enum PackageStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtendTallyDeadline {
     pub election_id: ElectionId,
-    /// Unix seconds; later than the current deadline, at most `max_tally_deadline` after close.
+    /// Unix seconds; later than the current deadline, at most `MAX_TALLY_DEADLINE` after the close or `end`.
     pub tally_deadline: u64,
     pub organizer_sig: Vec<u8>,
 }
@@ -572,7 +576,8 @@ pub struct ExtendResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseElection {
     pub election_id: ElectionId,
-    pub organizer_sig: Vec<u8>,
+    /// Signed over `election_id || issued_at`; refused if `issued_at` is before `start`.
+    pub close: SignedClose,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

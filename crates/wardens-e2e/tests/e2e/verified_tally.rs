@@ -9,7 +9,7 @@ use wardens_hub::hooks::{FreezeAttack, HubCrashPoint, HubHooks};
 use wardens_node::hooks::NodeHooks;
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, counted_set_digest};
-use wardens_protocol::package::{HEADER_LEN, pkg_digest};
+use wardens_protocol::package::{HEADER_LEN, header_cast_at, pkg_digest};
 use wardens_protocol::params::FLAG_ALLOW_THETA_ONE;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Consistency, LoggedPackage};
@@ -62,6 +62,7 @@ async fn logged(c: &Cluster, e: &Election) -> Vec<(LoggedPackage, Vec<u8>)> {
                 position: pos as u32,
                 voter_id: p[33..65].try_into().unwrap(),
                 digest: pkg_digest(&p),
+                cast_at: header_cast_at(&p).unwrap(),
             };
             out.push((lp, p));
         }

@@ -95,9 +95,6 @@ pub struct HubArgs {
     /// Tally deadline after close (default 3600).
     #[arg(long)]
     pub tally_deadline_secs: Option<u64>,
-    /// Latest tally deadline an organizer extension may set, from the close (default 86400).
-    #[arg(long)]
-    pub max_tally_deadline_secs: Option<u64>,
     /// Grace after the theta-th partial (default 10).
     #[arg(long)]
     pub partial_grace_secs: Option<u64>,
@@ -180,7 +177,6 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     secs(args.report_timeout_secs, &mut t.report_timeout);
     secs(args.ready_deadline_secs, &mut t.ready_deadline);
     secs(args.tally_deadline_secs, &mut t.tally_deadline);
-    secs(args.max_tally_deadline_secs, &mut t.max_tally_deadline);
     secs(args.partial_grace_secs, &mut t.partial_grace);
     secs(args.quarantine_timeout_secs, &mut t.quarantine_timeout);
     secs(args.nack_grace_secs, &mut t.nack_grace);

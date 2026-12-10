@@ -78,6 +78,7 @@ impl Csp {
             &self.f.matrix,
             &vid,
             weight,
+            self.f.verified.params.start,
             &[1],
             &mut self.f.rng,
         )
@@ -217,7 +218,16 @@ fn census_mode_refuses_a_credential_and_another_weight() {
             .map(|id| wardens_protocol::params::CensusEntry::unit(*id)),
     );
     let vid = voter_id(f.voters[0].public_key().as_bytes());
-    let pkg = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
+    let pkg = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1],
+        &mut f.rng,
+    )
+    .unwrap();
     let mut env = BallotEnvelope::sign(pkg, &f.voters[0], &mut f.rng).unwrap();
     check_envelope(&f.params, Some(&census), &NoProofValidator, &env).unwrap();
     assert_eq!(
@@ -229,7 +239,16 @@ fn census_mode_refuses_a_credential_and_another_weight() {
         check_envelope(&f.params, Some(&census), &NoProofValidator, &env),
         Err(AdmissionError::Malformed)
     );
-    let pkg = build_package(&f.verified, &f.matrix, &vid, 2, &[1], &mut f.rng).unwrap();
+    let pkg = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        2,
+        f.verified.params.start,
+        &[1],
+        &mut f.rng,
+    )
+    .unwrap();
     let two = BallotEnvelope::sign(pkg, &f.voters[0], &mut f.rng).unwrap();
     assert_eq!(
         check_envelope(&f.params, Some(&census), &NoProofValidator, &two),

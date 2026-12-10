@@ -149,6 +149,7 @@ mod tests {
             voter_id: [voter; 32],
             nonce: [0x0A; 32],
             weight: 1,
+            cast_at: p.start,
             cts: vec![ct.clone(); usize::from(p.nu)],
             commitments: vec![c; usize::from(p.nu)],
         }

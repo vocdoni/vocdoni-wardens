@@ -7,11 +7,11 @@ use wardens_crypto::{Digest, os_rng};
 
 use wardens_crypto::KemDecapsKey;
 use wardens_crypto::hash::HashStream;
-use wardens_protocol::admission::check_batch_known;
+use wardens_protocol::admission::{BatchCheckError, check_batch_known, check_cast_at};
 use wardens_protocol::batch::{
     CustodyAck, CustodyNack, batch_digest, log_head_next, package_digests,
 };
-use wardens_protocol::package::{BallotEnvelope, pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, header_cast_at, pkg_digest};
 use wardens_protocol::tags;
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{
@@ -49,6 +49,7 @@ pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageR
             digest: *d,
             voter_id: voter_id_of(&bytes),
             nonce: nonce_of(&bytes),
+            cast_at: header_cast_at(&bytes).unwrap_or(0),
             bytes,
         })
         .collect();
@@ -177,6 +178,17 @@ fn nack_unopenable(
     )?;
     tracing::info!(election = %hex32(&eid), batch = n, bad = nack.bad.len(), "custody NACK: packages do not open here");
     Ok(Opened::Nack(nack))
+}
+
+/// No offered package dated more than `CLOCK_SKEW` ahead of this warden's clock (SPEC.md
+/// "Ballot order"); caught-up batches skip it, as their clock bound was checked at custody.
+fn cast_at_not_ahead(envelopes: &[BallotEnvelope], now: u64) -> Result<(), BatchCheckError> {
+    for (position, e) in envelopes.iter().enumerate() {
+        let cast_at = header_cast_at(&e.package).unwrap_or(u64::MAX);
+        check_cast_at(cast_at, now)
+            .map_err(|error| BatchCheckError::Refused { position, error })?;
+    }
+    Ok(())
 }
 
 /// The size limits of a batch (SPEC.md "Limits"), checked before anything else is done with
@@ -349,6 +361,7 @@ impl<A: HubApi> Node<A> {
                 &envelopes,
                 &known,
             )
+            .and_then(|()| cast_at_not_ahead(&envelopes, now))
             .map_err(|e| {
                 core.metrics.batch_refused();
                 refused(ErrorCode::BatchRejected, &e.to_string())

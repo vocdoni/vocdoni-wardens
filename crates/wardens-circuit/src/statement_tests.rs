@@ -377,8 +377,16 @@ fn proof_for_another_election_is_refused() {
         .unwrap();
     let mut rng = StdRng::seed_from_u64(5);
     let vid = fb.voter_id(1);
-    let (bytes, w) =
-        build_package_with_witness(&fb.keys, &a.f.matrix, &vid, WEIGHT, &lanes, &mut rng).unwrap();
+    let (bytes, w) = build_package_with_witness(
+        &fb.keys,
+        &a.f.matrix,
+        &vid,
+        WEIGHT,
+        fb.keys.params.start,
+        &lanes,
+        &mut rng,
+    )
+    .unwrap();
     let pkg = wardens_protocol::package::parse_package(&fb.policy.wardens, &bytes).unwrap();
     let res = b.prove(&cfg, &pkg, &w, WEIGHT);
     assert!(

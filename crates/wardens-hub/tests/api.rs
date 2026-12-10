@@ -171,8 +171,16 @@ async fn admission_errors_are_specific() {
 
     let e0 = org.ballot(&vks, 0, &[1, 2]);
     let e1 = {
-        let pkg =
-            build_package(&vks, &org.matrix(), &outsider_id, 1, &[1, 1], &mut rng(32)).unwrap();
+        let pkg = build_package(
+            &vks,
+            &org.matrix(),
+            &outsider_id,
+            1,
+            vks.params.start,
+            &[1, 1],
+            &mut rng(32),
+        )
+        .unwrap();
         resign(pkg, &outsider)
     };
     let mut e2 = org.ballot(&vks, 1, &[0, 1]);
@@ -985,12 +993,19 @@ async fn close_before_start_is_invalid_state_and_idempotent_after() {
     let vks = c.ready(&mut org).await;
     let close = routes::close(&org.eid());
 
-    let (s, e) = c.http.post_err(&close, &org.close()).await;
+    // ADV-08: a close signed before `start` is refused, and stays refused after it.
+    let early = org.close();
+    assert!(early.close.issued_at < org.params.start);
+    let (s, e) = c.http.post_err(&close, &early).await;
     assert_eq!((s, e.code), (409, ErrorCode::InvalidState));
-    let mut bad = org.close();
-    bad.organizer_sig[0] ^= 1;
+    let mut bad = org.close_at(org.params.start);
+    bad.close.sig[0] ^= 1;
     let (s, e) = c.http.post_err(&close, &bad).await;
     assert_eq!((s, e.code), (400, ErrorCode::BadSignature));
+    // Dated further ahead of the hub's clock than CLOCK_SKEW.
+    let ahead = org.close_at(now_s() + wardens_protocol::package::CLOCK_SKEW + 60);
+    let (s, e) = c.http.post_err(&close, &ahead).await;
+    assert_eq!((s, e.code), (409, ErrorCode::InvalidState));
     let ballot = org.ballot(&vks, 0, &[1]);
     let (s, e) = c
         .http
@@ -1011,6 +1026,12 @@ async fn close_before_start_is_invalid_state_and_idempotent_after() {
         .http
         .post_ok(&routes::batches(&org.eid()), &org.batch(vec![ballot]))
         .await;
+    let (s, e) = c.http.post_err(&close, &early).await;
+    assert_eq!(
+        (s, e.code),
+        (409, ErrorCode::InvalidState),
+        "the early close replayed after start"
+    );
     let r: CloseResponse = c.http.post_ok(&close, &org.close()).await;
     assert_eq!(r.state, ElectionState::Closing);
     for w in &mut c.wardens {
@@ -1030,7 +1051,7 @@ async fn close_before_start_is_invalid_state_and_idempotent_after() {
         assert_eq!(manifest.batch_count, 1);
         // The organizer's close request goes to the wardens, which check it themselves.
         org.params
-            .verify_close_sig(close_sig.as_deref().unwrap())
+            .verify_close(close_sig.as_ref().unwrap(), None)
             .unwrap();
     }
     // Idempotent in Closing or later: returns the current state.

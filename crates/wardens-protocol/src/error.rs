@@ -71,6 +71,8 @@ pub enum ParamsError {
     AboveMaxWeight(u64),
     #[error("organizer signature: {0}")]
     Signature(CryptoError),
+    #[error("close issued before start, or more than CLOCK_SKEW ahead of this clock")]
+    CloseTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

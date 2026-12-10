@@ -191,6 +191,8 @@ pub async fn start(
         opts.ack_timeout_secs.to_string().into(),
         "--partial-grace-secs".into(),
         opts.partial_grace_secs.to_string().into(),
+        // The simulator's organizers are throwaway keys.
+        "--allow-any-organizer".into(),
     ];
     hub_args.extend(opts.hub_args.iter().map(OsString::from));
     let mut hub = Proc {

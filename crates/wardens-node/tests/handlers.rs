@@ -756,7 +756,7 @@ async fn destroy_on_terminal_and_startup_retry() {
     assert_eq!(r, Some(WardenToHub::Ok));
 
     // ElectionFailed push (ceremony timeout) for a second election on the same node: kept until
-    // end + max_tally_deadline (1 s here), then destroyed.
+    // `end`, which makes the hub's terminal state provable, then destroyed.
     let e2 = election(&[0, 1, 2], 2, 2, 1, 2, 17);
     h.hub
         .with(|s| s.censuses.insert(e2.eid(), e2.census.clone()));
@@ -814,7 +814,7 @@ async fn destroy_on_terminal_and_startup_retry() {
     assert!(h.node.reconcile_all().await.is_empty());
     assert!(seed_path(&h.dir, &eid).exists(), "end not passed yet: kept");
     h.db()
-        .execute("UPDATE elections SET end_time = ?1", [now() as i64 - 5])
+        .execute("UPDATE elections SET end_time = ?1", [expired_end(5)])
         .unwrap();
     assert!(h.node.reconcile_all().await.is_empty());
     assert!(!seed_path(&h.dir, &eid).exists());
@@ -826,7 +826,7 @@ async fn destroy_on_terminal_and_startup_retry() {
     h.hub
         .with(|s| s.info.as_mut().unwrap().state = ElectionState::Ready);
     h.db()
-        .execute("UPDATE elections SET end_time = ?1", [now() as i64 - 5])
+        .execute("UPDATE elections SET end_time = ?1", [expired_end(5)])
         .unwrap();
     assert!(h.node.reconcile_all().await.is_empty());
     assert!(!seed_path(&h.dir, &h.e.eid()).exists());
@@ -866,8 +866,10 @@ async fn early_close_needs_the_organizer_and_a_refused_manifest_binds_nothing() 
     };
     let before = state(&h);
     let mut forged = h.e.close_sig.clone();
-    forged[0] ^= 1;
-    for close_sig in [None, Some(forged)] {
+    forged.sig[0] ^= 1;
+    // ADV-08: a close the organizer signed before `start` never authorizes a close.
+    let early = Some(h.e.early_close.clone());
+    for close_sig in [None, Some(forged), early] {
         let push = HubToWarden::TallyStart {
             manifest: h.manifest(),
             close_sig,
@@ -912,8 +914,8 @@ async fn early_close_needs_the_organizer_and_a_refused_manifest_binds_nothing() 
     let mut h = Harness::new("missed_close", election(&[0, 1, 2], 2, 2, 1, 2, 30));
     h.ready().await;
     let mut forged = h.e.close_sig.clone();
-    forged[0] ^= 1;
-    for sig in [None, Some(forged)] {
+    forged.sig[0] ^= 1;
+    for sig in [None, Some(forged), Some(h.e.early_close.clone())] {
         h.hub.with(|s| {
             let info = s.info.as_mut().unwrap();
             info.state = ElectionState::Finished;
@@ -1587,14 +1589,22 @@ async fn a_log_over_the_voter_cap_publishes_nothing() {
     let outsider = wardens_crypto::UserSigningKey::from_seed(&[0x77; 32]);
     let vid = wardens_protocol::params::voter_id(outsider.public_key().as_bytes());
     let vks = h.vks.clone().unwrap();
-    let pkg =
-        wardens_protocol::package::build_package(&vks, &h.e.matrix, &vid, 1, &[1], &mut h.rng)
-            .unwrap();
+    let pkg = wardens_protocol::package::build_package(
+        &vks,
+        &h.e.matrix,
+        &vid,
+        1,
+        vks.params.start,
+        &[1],
+        &mut h.rng,
+    )
+    .unwrap();
     let entry = h.hub_commit(vec![pkg.clone()], vec![], &[2, 3]);
     let row = wardens_node::store::PackageRow {
         digest: pkg_digest(&pkg),
         voter_id: vid,
         nonce: pkg[65..97].try_into().ok(),
+        cast_at: vks.params.start,
         bytes: pkg,
     };
     wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &[row], u32::MAX)
@@ -1653,10 +1663,6 @@ async fn a_verified_ceremony_needs_the_validator_and_the_complaint_pair() {
 #[tokio::test]
 async fn an_offer_after_the_voting_window_is_refused() {
     let mut h = Harness::new("offer_after_end", election(&[0, 1, 2], 2, 2, 1, 3, 91));
-    let mut t = test_timeouts();
-    t.max_tally_deadline = std::time::Duration::from_secs(3600);
-    h.node =
-        wardens_node::Node::open(&h.dir, warden_sk(0), h.hub.clone(), trusted_all(), t).unwrap();
     h.ready().await;
     let set_end = |h: &Harness, end: u64| {
         h.db()
@@ -1754,7 +1760,16 @@ async fn a_close_does_not_wait_for_another_elections_opens() {
             [vks.genesis.as_slice(), b.eid().as_slice()],
         )
         .unwrap();
-    let pkg = build_package(&vks, &b.matrix, &b.voter_id(0), 1, &[1], &mut rng(5)).unwrap();
+    let pkg = build_package(
+        &vks,
+        &b.matrix,
+        &b.voter_id(0),
+        1,
+        vks.params.start,
+        &[1],
+        &mut rng(5),
+    )
+    .unwrap();
     let packages = vec![pkg];
     let offer = HubToWarden::CustodyOffer {
         election_id: b.eid(),

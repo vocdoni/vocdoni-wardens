@@ -197,14 +197,120 @@ pub fn verify_complaint(
     verifier.verify(params, index, ek, ct, &ctx, &claim, proof)
 }
 
-/// Warden `index` is still proving `remaining` complaints before it can sign its Ready. Sent on
-/// the authenticated session, so the hub keeps waiting for a warden that makes progress.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Warden `index` is still proving `remaining` complaints before it can sign its Ready. Signed,
+/// so only the warden itself keeps the hub waiting for it, not whoever holds its session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadyProgress {
     pub election_id: ElectionId,
     pub index: u8,
     pub manifest_head: Digest,
     pub remaining: u32,
+    pub sig: Vec<u8>,
+}
+
+/// Body of tag `ready-progress`: `election_id || i || manifest_head || remaining`.
+pub fn progress_body(
+    election_id: &ElectionId,
+    index: u8,
+    manifest_head: &Digest,
+    remaining: u32,
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(69);
+    w.raw(election_id)
+        .u8(index)
+        .raw(manifest_head)
+        .u32(remaining);
+    w.finish()
+}
+
+impl ReadyProgress {
+    pub fn create<R: CryptoRng + ?Sized>(
+        manifest: &FinalManifest,
+        index: u8,
+        remaining: u32,
+        sk: &WardenSigningKey,
+        rng: &mut R,
+    ) -> Result<ReadyProgress, wardens_crypto::CryptoError> {
+        let (eid, head) = (manifest.election_id, manifest.manifest_head);
+        let sig = sk.sign(
+            st::READY_PROGRESS,
+            &progress_body(&eid, index, &head, remaining),
+            rng,
+        )?;
+        Ok(ReadyProgress {
+            election_id: eid,
+            index,
+            manifest_head: head,
+            remaining,
+            sig,
+        })
+    }
+
+    /// Of `params`' election and signed by committee `index`.
+    pub fn verify(
+        &self,
+        params: &ElectionParams,
+        trusted: &TrustedWardens,
+    ) -> Result<(), TallyError> {
+        if self.election_id != params.election_id {
+            return Err(TallyError::MismatchedInputs);
+        }
+        let body = progress_body(
+            &self.election_id,
+            self.index,
+            &self.manifest_head,
+            self.remaining,
+        );
+        verify_warden_sig(
+            params,
+            trusted,
+            self.index,
+            st::READY_PROGRESS,
+            &body,
+            &self.sig,
+        )
+    }
+}
+
+/// Body of tag `complaint-upload`: `election_id || i || pkgDigest || H("complaint-proof",
+/// blob)`. The hub refuses a warden only on a blob it signed this way (SPEC.md
+/// "Admission-time complaints").
+pub fn upload_body(election_id: &ElectionId, index: u8, digest: &Digest, blob: &[u8]) -> Vec<u8> {
+    let mut w = Writer::with_capacity(97);
+    w.raw(election_id)
+        .u8(index)
+        .raw(digest)
+        .raw(&complaint_digest(blob));
+    w.finish()
+}
+
+/// Warden `index`'s signature over the upload of complaint `blob` against package `digest`.
+pub fn sign_upload<R: CryptoRng + ?Sized>(
+    election_id: &ElectionId,
+    index: u8,
+    digest: &Digest,
+    blob: &[u8],
+    sk: &WardenSigningKey,
+    rng: &mut R,
+) -> Result<Vec<u8>, wardens_crypto::CryptoError> {
+    sk.sign(
+        st::COMPLAINT_UPLOAD,
+        &upload_body(election_id, index, digest, blob),
+        rng,
+    )
+}
+
+/// The upload of `blob` is signed by committee `index` of `params`' election.
+pub fn verify_upload(
+    params: &ElectionParams,
+    trusted: &TrustedWardens,
+    index: u8,
+    digest: &Digest,
+    blob: &[u8],
+    sig: &[u8],
+) -> Result<(), TallyError> {
+    let body = upload_body(&params.election_id, index, digest, blob);
+    verify_warden_sig(params, trusted, index, st::COMPLAINT_UPLOAD, &body, sig)
 }
 
 /// One complaint: `blob` hashes to the digest signed in `entry` and verifies against `ek`

@@ -111,13 +111,13 @@ fn pkg_3_2() -> usize {
 fn valid_3_2() -> Vec<u8> {
     let mut bytes = vec![0; pkg_3_2()];
     bytes[0] = PACKAGE_VERSION;
-    bytes[HEADER_LEN - 8..HEADER_LEN].copy_from_slice(&1u64.to_le_bytes());
+    bytes[HEADER_LEN - 16..HEADER_LEN - 8].copy_from_slice(&1u64.to_le_bytes());
     bytes
 }
 
 #[test]
 fn the_fuzzed_package_parses_unmutated() {
-    assert_eq!(pkg_3_2(), 105 + 3 * (1088 + 10_240 + 16));
+    assert_eq!(pkg_3_2(), 113 + 3 * (1088 + 10_240 + 16));
     let pkg = parse_package(&minimal_params(3, 2), &valid_3_2()).unwrap();
     assert_eq!((pkg.weight, pkg.cts.len()), (1, 3));
 }

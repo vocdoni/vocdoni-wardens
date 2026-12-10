@@ -35,7 +35,9 @@ fn public_values_digest_the_bytes_of_unusual_packages() {
     use rand::Rng;
     use wardens_ballot::public::{PV_PKG_DIGEST, PV_T0, public_values, words_le};
     use wardens_crypto::P;
-    use wardens_protocol::package::{HEADER_LEN, PackageLayout, parse_package, pkg_digest};
+    use wardens_protocol::package::{
+        CAST_AT_RANGE, HEADER_LEN, PackageLayout, parse_package, pkg_digest,
+    };
 
     let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
     let params = &f.policy.wardens;
@@ -44,7 +46,8 @@ fn public_values_digest_the_bytes_of_unusual_packages() {
     for _ in 0..4 {
         let (mut b, _, _) = f.ballot(0, &[1, 2], 1, &mut rng);
         // Voter id and nonce; the weight (bytes 97..105) must stay in range to parse.
-        rng.fill_bytes(&mut b[33..HEADER_LEN - 8]);
+        rng.fill_bytes(&mut b[33..HEADER_LEN - 16]);
+        rng.fill_bytes(&mut b[CAST_AT_RANGE]);
         for i in 1..=params.nu {
             rng.fill_bytes(&mut b[layout.ct_range(i).unwrap()]);
             for at in layout.t1_range(i).unwrap().step_by(8) {
@@ -306,8 +309,9 @@ mod ballot_proof {
         e.assert_invalid(&other, Some(&b.proof), "another package of the voter");
     }
 
-    /// The proof binds the package digest, so the ML-KEM ciphertexts no constraint reads:
-    /// one flipped ciphertext byte, a flipped nonce byte and two swapped ciphertexts.
+    /// The proof binds the package digest, so the ML-KEM ciphertexts and the `cast_at` no
+    /// constraint reads: one flipped ciphertext byte, a flipped nonce or `cast_at` byte and two
+    /// swapped ciphertexts.
     #[test]
     fn ac4_proof_for_another_ciphertext_or_nonce() {
         let (e, b) = base();
@@ -324,12 +328,16 @@ mod ballot_proof {
             assert_ne!(pkg.cts, b.pkg.cts);
             e.assert_unbound(&pkg, &b.proof, &format!("ct_{i} byte"));
         }
-        let pkg = e.reparse(b, |x| x[HEADER_LEN - 9] ^= 1);
+        let pkg = e.reparse(b, |x| x[HEADER_LEN - 17] ^= 1);
         assert_ne!(pkg.nonce, b.pkg.nonce);
         e.assert_unbound(&pkg, &b.proof, "nonce byte");
+        let pkg = e.reparse(b, |x| x[HEADER_LEN - 8] ^= 1);
+        assert_ne!(pkg.cast_at, b.pkg.cast_at);
+        assert_eq!(pkg.nonce, b.pkg.nonce);
+        e.assert_unbound(&pkg, &b.proof, "cast_at byte");
         // The header weight: refused natively at the census weight, and by the STARK at the
         // header's own, since the proof was made for the package bytes with the other weight.
-        let pkg = e.reparse(b, |x| x[HEADER_LEN - 8] ^= 1);
+        let pkg = e.reparse(b, |x| x[HEADER_LEN - 16] ^= 1);
         assert_ne!(pkg.weight, b.pkg.weight);
         assert!(matches!(
             e.c.verify(&pkg, WEIGHT, &b.proof),
@@ -528,13 +536,30 @@ mod ballot_proof {
     fn build_ballot_returns_a_checked_envelope() {
         let (e, _) = base();
         let mut rng = StdRng::seed_from_u64(12);
-        let env = build_ballot(&e.c, &e.f.keys, &e.f.voters[2], &VOTES, WEIGHT, &mut rng).unwrap();
+        let env = build_ballot(
+            &e.c,
+            &e.f.keys,
+            &e.f.voters[2],
+            &VOTES,
+            WEIGHT,
+            e.f.keys.params.start,
+            &mut rng,
+        )
+        .unwrap();
         let pkg = parse_package(&e.f.policy.wardens, &env.package).unwrap();
         assert_eq!(pkg.voter_id, e.f.voter_id(2));
         e.check(&pkg, WEIGHT, env.validity_proof.as_deref())
             .unwrap();
         for w in [0, e.f.policy.max_weight + 1] {
-            let res = build_ballot(&e.c, &e.f.keys, &e.f.voters[2], &VOTES, w, &mut rng);
+            let res = build_ballot(
+                &e.c,
+                &e.f.keys,
+                &e.f.voters[2],
+                &VOTES,
+                w,
+                e.f.keys.params.start,
+                &mut rng,
+            );
             assert!(matches!(res, Err(ProveError::Weight)), "{w}: {res:?}");
         }
     }

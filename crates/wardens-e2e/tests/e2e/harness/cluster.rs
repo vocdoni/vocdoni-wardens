@@ -70,7 +70,6 @@ pub fn node_timeouts() -> NodeTimeouts {
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(500),
         reconcile_interval: Duration::from_secs(1),
-        max_tally_deadline: Duration::from_secs(24 * 3600),
         http_timeout: super::util::sc(Duration::from_secs(20)),
         progress_interval: Duration::from_millis(500),
         complaint_retry: Duration::from_millis(200),
@@ -479,7 +478,7 @@ impl Cluster {
         .expect("open warden db")
     }
 
-    /// Moves warden `i`'s election past `end + max_tally_deadline`, after which a terminal state
+    /// Moves warden `i`'s election past `end + MAX_TALLY_DEADLINE`, after which a terminal state
     /// destroys its seed without a close the warden accepted.
     pub fn past_retention(&self, i: usize, id: &ElectionId) {
         let db = rusqlite::Connection::open(self.warden_data_dir(i).join(wardens_node::DB_FILE))
