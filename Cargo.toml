@@ -32,8 +32,8 @@ csp = { path = "crates/csp" }
 wardens-ballot = { path = "crates/wardens-ballot" }
 wardens-circuit = { path = "crates/wardens-circuit" }
 wardens-complaint = { path = "crates/wardens-complaint" }
-ml-kem = { version = "0.3.4", features = ["zeroize"] }
-slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
+ml-kem = { version = "0.3.7", features = ["zeroize"] }
+slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 blake3 = { version = "1.8.9", features = ["zeroize"] }
 shake = { version = "0.1", features = ["zeroize"] }

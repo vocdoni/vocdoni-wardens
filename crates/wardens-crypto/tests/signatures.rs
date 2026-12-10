@@ -64,8 +64,8 @@ fn hash_domain_separation() {
     assert_eq!(h("a", &[b"xy"]), direct);
 }
 
-/// `InvalidPublicKey` has no trigger: SLH-DSA and ML-DSA keys of the right length have no invalid
-/// encoding, so a wrong length is the only malformed key and a junk key only fails verification.
+/// SLH-DSA and ML-DSA keys of the right length have no invalid encoding, so a wrong length is the
+/// only malformed key and a junk key only fails verification.
 #[test]
 fn malformed_public_keys_are_refused_by_length() {
     let len = |what, expected, got| {

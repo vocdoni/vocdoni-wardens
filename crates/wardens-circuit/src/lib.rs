@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blind;
+pub mod bounded;
 pub mod bus;
 pub mod circuit;
 pub mod config;

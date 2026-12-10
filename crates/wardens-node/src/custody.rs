@@ -1,15 +1,18 @@
 //! D6.5 custody intake in the order store -> ack -> open, and D6.7 `BatchCommitted`.
 use std::time::Instant;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use wardens_crypto::{Digest, os_rng};
 
 use wardens_crypto::KemDecapsKey;
-use wardens_protocol::admission::{BatchCheckError, check_batch, check_cast_at};
+use wardens_crypto::hash::HashStream;
+use wardens_protocol::admission::{BatchCheckError, check_batch_known, check_cast_at};
 use wardens_protocol::batch::{
     CustodyAck, CustodyNack, batch_digest, log_head_next, package_digests,
 };
 use wardens_protocol::package::{BallotEnvelope, header_cast_at, pkg_digest};
+use wardens_protocol::tags;
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{
     ErrorCode, HubToWarden, MAX_BATCH_BYTES, MAX_BATCH_PACKAGES, WardenToHub, batch_bytes, hex32,
@@ -20,7 +23,7 @@ use crate::error::NodeError;
 use crate::hub_api::HubApi;
 use crate::store::{self, ElectionRow, PackageRow};
 use crate::tally::CLOSE_SKEW;
-use crate::{After, Core, Handled, Node, Outcome, blocking, check_one, now_secs};
+use crate::{After, Core, Handled, Node, Outcome, blocking, check_one, locked, now_secs};
 
 /// `voter_id` from the CanonicalPackage header (bytes 33..65). A package too short to hold one
 /// is stored with a zero id; it cannot parse, so it is `bad_transport` at every warden.
@@ -51,6 +54,52 @@ pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageR
         })
         .collect();
     (digests, rows)
+}
+
+/// What the last offer of an election's pending batch `(batch_no, prev_head)` passed, so a
+/// re-offer of that batch after a NACK checks and opens only what changed (SPEC.md "Custody").
+#[derive(Default)]
+pub(crate) struct CheckedOffer {
+    batch: (u32, Digest),
+    /// [`envelope_key`]s of the envelopes that passed `check_batch`'s per-envelope checks.
+    envelopes: HashSet<Digest>,
+    /// Package digests that opened here.
+    opened: HashSet<Digest>,
+}
+
+impl CheckedOffer {
+    fn of(&mut self, n: u32, prev_head: Digest) -> &mut CheckedOffer {
+        if self.batch != (n, prev_head) {
+            *self = CheckedOffer {
+                batch: (n, prev_head),
+                ..CheckedOffer::default()
+            };
+        }
+        self
+    }
+}
+
+/// Binds every byte of an envelope: a check remembered under it covers that envelope only.
+fn envelope_key(env: &BallotEnvelope) -> Digest {
+    let mut h = HashStream::new(tags::hash::OFFER_CHECK);
+    h.update(&[env.version]);
+    let parts = [
+        Some(&env.package),
+        Some(&env.voter_pk),
+        Some(&env.voter_sig),
+        env.validity_proof.as_ref(),
+        env.csp_sig.as_ref(),
+    ];
+    for part in parts {
+        match part {
+            Some(b) => h
+                .update(&[1])
+                .update(&(b.len() as u64).to_le_bytes())
+                .update(b),
+            None => h.update(&[0]),
+        };
+    }
+    h.finalize()
 }
 
 /// What the custody open found.
@@ -84,10 +133,19 @@ fn nack_unopenable(
     let (params, index) = (&row.params, row.my_index);
     let matrix = core.matrix(params)?;
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
+    let eid = row.election_id;
+    let opened: HashSet<Digest> = locked(&core.checked_offers)
+        .get_mut(&eid)
+        .map(|c| c.of(n, prev_head).opened.clone())
+        .unwrap_or_default();
     #[allow(unused_mut)]
     let mut opens = wardens_protocol::parallel::map(rows, threads, |r| {
-        check_one(params, &matrix, index, &dk, &r.bytes)
+        opened.contains(&r.digest) || check_one(params, &matrix, index, &dk, &r.bytes)
     });
+    if let Some(c) = locked(&core.checked_offers).get_mut(&eid) {
+        let ok = rows.iter().zip(&opens).filter(|(_, ok)| **ok);
+        c.of(n, prev_head).opened.extend(ok.map(|(r, _)| r.digest));
+    }
     // The lying warden lies once, about the first package of its first offer.
     #[cfg(feature = "test-hooks")]
     if core.hooks.nack_openable
@@ -105,7 +163,6 @@ fn nack_unopenable(
     if bad.is_empty() {
         return Ok(Opened::All);
     }
-    let eid = row.election_id;
     core.with_db(|c| store::quarantine_packages(c, &eid, &bad))?;
     core.kick_prover(eid);
     let digests = bad.into_iter().map(|(d, _)| d).collect();
@@ -289,17 +346,32 @@ impl<A: HubApi> Node<A> {
         let params = self.core.with_csp_key(row.params.clone());
         let rows = blocking(move || {
             let census = core.batch_census(&params, &envelopes)?;
-            check_batch(
+            let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
+            let keys = wardens_protocol::parallel::map(&envelopes, threads, envelope_key);
+            let known: Vec<bool> = match locked(&core.checked_offers).get(&eid) {
+                Some(c) if c.batch == (n, prev_head) => {
+                    keys.iter().map(|k| c.envelopes.contains(k)).collect()
+                }
+                _ => Vec::new(),
+            };
+            check_batch_known(
                 &params,
                 census.as_ref(),
                 core.validator.as_deref(),
                 &envelopes,
+                &known,
             )
             .and_then(|()| cast_at_not_ahead(&envelopes, now))
             .map_err(|e| {
                 core.metrics.batch_refused();
                 refused(ErrorCode::BatchRejected, &e.to_string())
             })?;
+            locked(&core.checked_offers)
+                .entry(eid)
+                .or_default()
+                .of(n, prev_head)
+                .envelopes
+                .extend(keys);
             let (digests, rows) = package_rows(envelopes.into_iter().map(|e| e.package).collect());
             if batch_digest(&eid, &digests) != d_b {
                 return Err(refused(
@@ -395,6 +467,7 @@ impl<A: HubApi> Node<A> {
         d_b: Digest,
         log_head: Digest,
     ) -> Result<Outcome, NodeError> {
+        locked(&self.core.checked_offers).remove(&eid);
         let row = self
             .core
             .db(move |c| store::election(c, &eid))

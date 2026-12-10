@@ -47,9 +47,10 @@ impl WardenSigningKey {
         if bytes.len() != WARDEN_SK_LEN {
             return Err(len_err("warden signing key", WARDEN_SK_LEN, bytes.len()));
         }
+        // Every 64-byte string is a key: only the length can be wrong.
         slh_dsa::SigningKey::<Sha2_128s>::try_from(bytes)
             .map(WardenSigningKey)
-            .map_err(|_| CryptoError::InvalidPublicKey)
+            .map_err(|_| len_err("warden signing key", WARDEN_SK_LEN, bytes.len()))
     }
 
     /// The 64-byte encoding; the intermediate stack array is wiped before returning.
@@ -100,7 +101,7 @@ impl WardenPublicKey {
             .try_into()
             .map_err(|_| len_err("warden public key", WARDEN_PK_LEN, bytes.len()))?;
         slh_dsa::VerifyingKey::<Sha2_128s>::try_from(&arr[..])
-            .map_err(|_| CryptoError::InvalidPublicKey)?;
+            .map_err(|_| len_err("warden public key", WARDEN_PK_LEN, bytes.len()))?;
         Ok(WardenPublicKey(arr))
     }
 
@@ -113,7 +114,7 @@ impl WardenPublicKey {
             return Err(CryptoError::InvalidSignatureEncoding);
         }
         let vk = slh_dsa::VerifyingKey::<Sha2_128s>::try_from(&self.0[..])
-            .map_err(|_| CryptoError::InvalidPublicKey)?;
+            .map_err(|_| len_err("warden public key", WARDEN_PK_LEN, self.0.len()))?;
         let sig = slh_dsa::Signature::<Sha2_128s>::try_from(sig)
             .map_err(|_| CryptoError::InvalidSignatureEncoding)?;
         let m = signing_message(tag, body);
