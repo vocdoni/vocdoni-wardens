@@ -215,13 +215,19 @@ impl Organizer {
         }
     }
 
+    /// Closes the election with a close issued now: one signed before `start` is refused, by
+    /// the hub and by every warden, for good (SPEC.md "Close").
     pub async fn close(&self, id: &ElectionId) -> Result<ElectionState, SdkError> {
-        let organizer_sig = sign_close(id, &self.sk, &mut os_rng())?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| SdkError::InvalidInput("system clock before the unix epoch"))?
+            .as_secs();
+        let close = sign_close(id, now, &self.sk, &mut os_rng())?;
         let resp = self
             .client
             .close(&CloseElection {
                 election_id: *id,
-                organizer_sig,
+                close,
             })
             .await?;
         Ok(resp.state)

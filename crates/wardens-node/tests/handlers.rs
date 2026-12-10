@@ -866,8 +866,10 @@ async fn early_close_needs_the_organizer_and_a_refused_manifest_binds_nothing() 
     };
     let before = state(&h);
     let mut forged = h.e.close_sig.clone();
-    forged[0] ^= 1;
-    for close_sig in [None, Some(forged)] {
+    forged.sig[0] ^= 1;
+    // ADV-08: a close the organizer signed before `start` never authorizes a close.
+    let early = Some(h.e.early_close.clone());
+    for close_sig in [None, Some(forged), early] {
         let push = HubToWarden::TallyStart {
             manifest: h.manifest(),
             close_sig,
@@ -912,8 +914,8 @@ async fn early_close_needs_the_organizer_and_a_refused_manifest_binds_nothing() 
     let mut h = Harness::new("missed_close", election(&[0, 1, 2], 2, 2, 1, 2, 30));
     h.ready().await;
     let mut forged = h.e.close_sig.clone();
-    forged[0] ^= 1;
-    for sig in [None, Some(forged)] {
+    forged.sig[0] ^= 1;
+    for sig in [None, Some(forged), Some(h.e.early_close.clone())] {
         h.hub.with(|s| {
             let info = s.info.as_mut().unwrap();
             info.state = ElectionState::Finished;

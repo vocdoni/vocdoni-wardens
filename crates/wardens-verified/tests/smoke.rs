@@ -393,10 +393,14 @@ async fn binaries_run_a_verified_election() {
     let cv = WardensComplaintVerifier;
     verify_rejection(&keys, &envelopes[2].package, index, &proof, &cv).expect("rejection verifies");
 
-    let organizer_sig = sign_close(&eid, &e.organizer, &mut os_rng()).expect("sign close");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let close = sign_close(&eid, now, &e.organizer, &mut os_rng()).expect("sign close");
     let close = CloseElection {
         election_id: eid,
-        organizer_sig,
+        close,
     };
     client.close(&close).await.expect("close");
     let r = wait_until("terminal", Duration::from_secs(180), || async move {

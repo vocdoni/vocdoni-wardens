@@ -11,7 +11,7 @@ use crate::complaint::{Ready, ReadyProgress};
 use crate::error::DecodeError;
 use crate::freeze::{FreezeAck, FreezeCertificate, FreezeRequest};
 use crate::package::BallotEnvelope;
-use crate::params::{CensusEntry, ElectionParams};
+use crate::params::{CensusEntry, ElectionParams, SignedClose};
 use crate::state::{ElectionState, FailReason};
 use crate::tally::{
     Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, PartialResult,
@@ -404,7 +404,7 @@ pub enum HubToWarden {
         manifest: FinalManifest,
         /// The organizer's signed close request, when the organizer closed; a warden accepts
         /// a close without it only from `params.end` on.
-        close_sig: Option<Vec<u8>>,
+        close_sig: Option<SignedClose>,
     },
     ExclusionSet {
         set: ExclusionSet,
@@ -505,7 +505,7 @@ pub struct ElectionInfo {
     pub batch_count: u32,
     pub log_head: Option<Digest>,
     /// As in `TallyStart`, for a warden that missed it.
-    pub close_sig: Option<Vec<u8>>,
+    pub close_sig: Option<SignedClose>,
 }
 
 /// `GET /v1/elections/{id}/census`.
@@ -575,7 +575,8 @@ pub struct ExtendResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseElection {
     pub election_id: ElectionId,
-    pub organizer_sig: Vec<u8>,
+    /// Signed over `election_id || issued_at`; refused if `issued_at` is before `start`.
+    pub close: SignedClose,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

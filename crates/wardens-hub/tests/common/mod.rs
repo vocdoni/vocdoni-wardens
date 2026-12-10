@@ -407,9 +407,14 @@ impl Org {
     }
 
     pub fn close(&mut self) -> CloseElection {
+        self.close_at(now_s())
+    }
+
+    /// A close request issued at `issued_at` (unix seconds).
+    pub fn close_at(&mut self, issued_at: u64) -> CloseElection {
         CloseElection {
             election_id: self.eid(),
-            organizer_sig: sign_close(&self.eid(), &self.sk, &mut self.rng).unwrap(),
+            close: sign_close(&self.eid(), issued_at, &self.sk, &mut self.rng).unwrap(),
         }
     }
 

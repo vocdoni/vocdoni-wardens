@@ -38,7 +38,10 @@ fn ws_frames_round_trip() {
                 batch_count: 0,
                 manifest_head: [4; 32],
             },
-            close_sig: Some(vec![5; 6]),
+            close_sig: Some(wardens_protocol::params::SignedClose {
+                issued_at: 9,
+                sig: vec![5; 6],
+            }),
         },
         HubToWarden::ElectionFailed {
             election_id: [1; 32],

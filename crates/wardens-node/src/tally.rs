@@ -20,6 +20,7 @@ use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::parse_package;
+use wardens_protocol::params::SignedClose;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
@@ -383,13 +384,14 @@ impl<A: HubApi> Node<A> {
         blocking(move || core.open_unopened(&eid, None)).await
     }
 
-    /// Accepts the close of `m`'s election once (D7.8 rule 2): only with the organizer's close
-    /// signature or from `params.end - CLOSE_SKEW` on, and only for a manifest this warden's
-    /// log reaches, so a refused request binds nothing. A later different manifest halts.
+    /// Accepts the close of `m`'s election once (D7.8 rule 2): only with the organizer's close,
+    /// issued from `start` on (SPEC.md "Close"), or from `params.end - CLOSE_SKEW` on, and only
+    /// for a manifest this warden's log reaches, so a refused request binds nothing. A later
+    /// different manifest halts.
     async fn accept_close(
         &self,
         m: &FinalManifest,
-        close_sig: Option<&[u8]>,
+        close_sig: Option<&SignedClose>,
     ) -> Result<ElectionRow, NodeError> {
         let eid = m.election_id;
         let (row, bound) = self
@@ -408,10 +410,11 @@ impl<A: HubApi> Node<A> {
             ));
         }
         if !bound {
-            let (params, sig) = (row.params.clone(), close_sig.map(<[u8]>::to_vec));
-            let signed =
-                blocking(move || Ok(sig.is_some_and(|s| params.verify_close_sig(&s).is_ok())))
-                    .await?;
+            let (params, sig, now) = (row.params.clone(), close_sig.cloned(), now_secs());
+            let signed = blocking(move || {
+                Ok(sig.is_some_and(|s| params.verify_close(&s, Some(now)).is_ok()))
+            })
+            .await?;
             if !signed && now_secs().saturating_add(CLOSE_SKEW) < row.end_time {
                 return Err(NodeError::refused(
                     ErrorCode::InvalidState,
@@ -460,7 +463,7 @@ impl<A: HubApi> Node<A> {
     pub(crate) async fn on_tally_start(
         &self,
         m: &FinalManifest,
-        close_sig: Option<&[u8]>,
+        close_sig: Option<&SignedClose>,
     ) -> Result<Outcome, NodeError> {
         let eid = m.election_id;
         let row = self.accept_close(m, close_sig).await?;

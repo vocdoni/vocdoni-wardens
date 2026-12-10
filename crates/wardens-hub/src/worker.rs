@@ -13,7 +13,7 @@ use wardens_protocol::complaint::{Ready, ReadyProgress};
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
 use wardens_protocol::package::parse_package;
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::params::{ElectionParams, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     Abstain, CommitmentSums, Consistency, ElectionResult, ExclusionReport, FinalManifest,
@@ -57,7 +57,7 @@ pub enum ElectionCmd {
     },
     /// The organizer's close request; `sig` is already checked.
     Close {
-        sig: Vec<u8>,
+        sig: SignedClose,
         reply: oneshot::Sender<Result<ElectionState, ApiError>>,
     },
     Report {
@@ -256,7 +256,7 @@ struct Worker {
     /// The next re-admission step serves the alone queue first (the two alternate).
     solo_turn: bool,
     /// The accepted organizer close, if any: when (unix ms) and its signature.
-    close_request: Option<(i64, Vec<u8>)>,
+    close_request: Option<(i64, SignedClose)>,
     /// The election's lattice matrix, expanded at the first partial.
     matrix: Option<Arc<Matrix>>,
     /// `Tallying`: the hub's counted-set digest and commitment sums, built at the first partial.
@@ -1492,7 +1492,7 @@ impl Worker {
 
     async fn on_close(
         &mut self,
-        sig: Vec<u8>,
+        sig: SignedClose,
         reply: oneshot::Sender<Result<ElectionState, ApiError>>,
     ) -> Step {
         match self.state {
@@ -1517,7 +1517,7 @@ impl Worker {
     /// resumes it; run by `after_step`.
     async fn accept_close(
         &mut self,
-        sig: Vec<u8>,
+        sig: SignedClose,
         reply: oneshot::Sender<Result<ElectionState, ApiError>>,
     ) -> Step {
         let (eid, now, s) = (self.eid, now_ms(), sig.clone());
@@ -1536,7 +1536,7 @@ impl Worker {
     }
 
     /// The organizer's close signature that `TallyStart` carries, if the organizer closed.
-    fn close_sig(&self) -> Option<Vec<u8>> {
+    fn close_sig(&self) -> Option<SignedClose> {
         self.close_request.as_ref().map(|(_, sig)| sig.clone())
     }
 

@@ -13,6 +13,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::crypto::lattice::Matrix;
+use wardens_protocol::error::ParamsError;
 use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
@@ -524,14 +525,18 @@ async fn close_election(
     let Some(stored) = app.db.query(move |c| store::load_election(c, &eid)).await? else {
         return Err(err(ErrorCode::NotFound, "election not found"));
     };
-    let (params, sig) = (stored.params, req.organizer_sig.clone());
-    blocking(move || params.verify_close_sig(&sig))
+    // SPEC.md "Close": a close signed before `start` stays invalid, so it cannot be replayed.
+    let (params, close) = (stored.params, req.close.clone());
+    blocking(move || params.verify_close(&close, Some(now_secs())))
         .await?
-        .map_err(|e| err(ErrorCode::BadSignature, e.to_string()))?;
+        .map_err(|e| match e {
+            ParamsError::CloseTime => err(ErrorCode::InvalidState, e.to_string()),
+            e => err(ErrorCode::BadSignature, e.to_string()),
+        })?;
     if let Some(h) = app.worker(&eid) {
         let (tx, rx) = oneshot::channel();
         let close = ElectionCmd::Close {
-            sig: req.organizer_sig,
+            sig: req.close,
             reply: tx,
         };
         if h.cmds.send(close).await.is_ok()

@@ -370,12 +370,59 @@ fn organizer_signatures_verify_and_reject() {
     assert!(p.verify_create_sig(&sig).is_err());
     assert_ne!(p.digest(), f.params.digest());
     assert_eq!(ElectionParams::decode_canonical(&p.canonical()).unwrap(), p);
-    let close = sign_close(&f.params.election_id, &f.organizer, &mut f.rng).unwrap();
-    f.params.verify_close_sig(&close).unwrap();
+    let start = f.params.start;
+    let close = sign_close(&f.params.election_id, start, &f.organizer, &mut f.rng).unwrap();
+    f.params.verify_close(&close, Some(start)).unwrap();
     assert!(
-        f.params.verify_create_sig(&close).is_err(),
+        f.params.verify_create_sig(&close.sig).is_err(),
         "tags separate create and close"
     );
+}
+
+/// ADV-08: the close binds `issued_at`. One signed before `start` is refused forever, one dated
+/// past `now + CLOCK_SKEW` is refused, and the signature covers the time.
+#[test]
+fn a_close_issued_before_start_is_never_valid() {
+    use wardens_protocol::error::ParamsError;
+    use wardens_protocol::package::CLOCK_SKEW;
+    use wardens_protocol::params::{SignedClose, close_body};
+    use wardens_protocol::tags::sig as st;
+    let mut f = fixture(3, 2, 2, 1, 1, 33);
+    let (p, start) = (f.params.clone(), f.params.start);
+    let early = sign_close(&p.election_id, start - 1, &f.organizer, &mut f.rng).unwrap();
+    for now in [None, Some(start), Some(start + 10_000_000)] {
+        assert_eq!(p.verify_close(&early, now), Err(ParamsError::CloseTime));
+    }
+    let ahead = sign_close(&p.election_id, start + 400, &f.organizer, &mut f.rng).unwrap();
+    assert_eq!(
+        p.verify_close(&ahead, Some(start + 400 - CLOCK_SKEW - 1)),
+        Err(ParamsError::CloseTime)
+    );
+    p.verify_close(&ahead, Some(start + 400 - CLOCK_SKEW))
+        .unwrap();
+    // The time is signed: moving it breaks the signature.
+    let moved = SignedClose {
+        issued_at: start + 1,
+        ..ahead.clone()
+    };
+    assert!(matches!(
+        p.verify_close(&moved, None),
+        Err(ParamsError::Signature(_))
+    ));
+    // The retired close tag over `election_id` alone does not verify as a close.
+    let old = f
+        .organizer
+        .sign(st::CLOSE, &p.election_id, &mut f.rng)
+        .unwrap();
+    let old = SignedClose {
+        issued_at: start,
+        sig: old,
+    };
+    assert!(matches!(
+        p.verify_close(&old, None),
+        Err(ParamsError::Signature(_))
+    ));
+    assert_eq!(close_body(&p.election_id, 7)[32..], 7u64.to_le_bytes());
 }
 
 #[test]

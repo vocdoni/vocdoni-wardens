@@ -131,7 +131,7 @@ fn generate() -> String {
     )
     .unwrap();
     let create_sig = sign_create(&params, &organizer, &mut rng).unwrap();
-    let close_sig = sign_close(&eid, &organizer, &mut rng).unwrap();
+    let close = sign_close(&eid, params.start, &organizer, &mut rng).unwrap();
 
     let mut o = Out(vec![
         "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2, params v5, package v6). name hex".into(),
@@ -168,7 +168,11 @@ fn generate() -> String {
     );
     // Signature table rows (message bytes M, plus a digest of the hedged signature).
     o.sig("organizer-request/create", &params.canonical(), &create_sig);
-    o.sig("organizer-request/close", &eid, &close_sig);
+    o.sig(
+        "organizer-request/close-at",
+        &close_body(&eid, params.start),
+        &close.sig,
+    );
     o.sig("ballot", &pd, &env.voter_sig);
     o.sig(
         "session",
@@ -217,7 +221,7 @@ fn generate() -> String {
 
     // Every generated signature verifies.
     params.verify_create_sig(&create_sig).unwrap();
-    params.verify_close_sig(&close_sig).unwrap();
+    params.verify_close(&close, Some(params.start)).unwrap();
     verify_session(
         &challenge,
         wardens[0].public_key().as_bytes(),

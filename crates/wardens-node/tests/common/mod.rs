@@ -23,8 +23,8 @@ use wardens_protocol::package::{
     BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
-    census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, SignedClose,
+    TrustedWardens, census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags;
@@ -84,8 +84,10 @@ pub fn trusted_all() -> TrustedWardens {
 pub struct Election {
     pub params: ElectionParams,
     pub organizer_sig: Vec<u8>,
-    /// The organizer's close request, as `TallyStart` carries it.
-    pub close_sig: Vec<u8>,
+    /// The organizer's close request, issued at `start`, as `TallyStart` carries it.
+    pub close_sig: SignedClose,
+    /// A validly signed close issued a second before `start`: never valid (ADV-08).
+    pub early_close: SignedClose,
     pub voters: Vec<UserSigningKey>,
     /// Weight 1 each, sorted by voter id.
     pub census: Vec<CensusEntry>,
@@ -239,7 +241,9 @@ fn election_weighted(
         csp
     });
     let organizer_sig = sign_create(&params, &organizer, &mut r).unwrap();
-    let close_sig = sign_close(&params.election_id, &organizer, &mut r).unwrap();
+    let close_sig = sign_close(&params.election_id, params.start, &organizer, &mut r).unwrap();
+    let early_close =
+        sign_close(&params.election_id, params.start - 1, &organizer, &mut r).unwrap();
     let seeds = members
         .iter()
         .map(|&i| (i != 0).then(|| KemSeed::generate(&mut r)))
@@ -249,6 +253,7 @@ fn election_weighted(
         params,
         organizer_sig,
         close_sig,
+        early_close,
         voters,
         census,
         members: members.to_vec(),

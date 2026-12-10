@@ -11,6 +11,7 @@ use wardens_crypto::{
 use crate::credential::CspPublicKey;
 use crate::encoding::{Reader, Writer};
 use crate::error::{DecodeError, ParamsError};
+use crate::package::CLOCK_SKEW;
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId, WardenId};
 
@@ -420,10 +421,18 @@ impl ElectionParams {
             .map_err(ParamsError::Signature)
     }
 
-    /// Verifies the organizer's `organizer-request/close` signature over `election_id`.
-    pub fn verify_close_sig(&self, sig: &[u8]) -> Result<(), ParamsError> {
+    /// Verifies the organizer's close (SPEC.md "Close"): `issued_at` from `start` on, at most
+    /// `CLOCK_SKEW` ahead of `now` when a clock is given, and the `organizer-request/close-at`
+    /// signature over [`close_body`]. A close signed before `start` is never valid.
+    pub fn verify_close(&self, close: &SignedClose, now: Option<u64>) -> Result<(), ParamsError> {
+        if close.issued_at < self.start
+            || now.is_some_and(|t| close.issued_at > t.saturating_add(CLOCK_SKEW))
+        {
+            return Err(ParamsError::CloseTime);
+        }
         let pk = UserPublicKey::from_bytes(&self.organizer_pk).map_err(ParamsError::Signature)?;
-        pk.verify(st::CLOSE, &self.election_id, sig)
+        let body = close_body(&self.election_id, close.issued_at);
+        pk.verify(st::CLOSE_AT, &body, &close.sig)
             .map_err(ParamsError::Signature)
     }
 
@@ -516,13 +525,30 @@ pub fn sign_create<R: rand_core::CryptoRng + ?Sized>(
     sk.sign(st::CREATE, &params.canonical(), rng)
 }
 
-/// Organizer helper: signs `election_id` with tag `organizer-request/close`.
+/// An organizer's signed close request, as the hub forwards it to wardens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedClose {
+    /// When the organizer signed it, unix seconds.
+    pub issued_at: u64,
+    pub sig: Vec<u8>,
+}
+
+/// Body of tag `organizer-request/close-at`: `election_id || issued_at` (u64, unix seconds).
+pub fn close_body(election_id: &ElectionId, issued_at: u64) -> Vec<u8> {
+    let mut w = Writer::with_capacity(40);
+    w.raw(election_id).u64(issued_at);
+    w.finish()
+}
+
+/// Organizer helper: signs the close of `election_id` issued at `issued_at` (unix seconds).
 pub fn sign_close<R: rand_core::CryptoRng + ?Sized>(
     election_id: &ElectionId,
+    issued_at: u64,
     sk: &UserSigningKey,
     rng: &mut R,
-) -> Result<Vec<u8>, wardens_crypto::CryptoError> {
-    sk.sign(st::CLOSE, election_id, rng)
+) -> Result<SignedClose, wardens_crypto::CryptoError> {
+    let sig = sk.sign(st::CLOSE_AT, &close_body(election_id, issued_at), rng)?;
+    Ok(SignedClose { issued_at, sig })
 }
 
 /// Body of tag `organizer-request/extend`: `election_id || tally_deadline` (u64, unix seconds).

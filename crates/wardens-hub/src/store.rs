@@ -12,7 +12,7 @@ use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::{BallotEnvelope, header_cast_at};
-use wardens_protocol::params::{Census, CensusEntry, ElectionParams};
+use wardens_protocol::params::{Census, CensusEntry, ElectionParams, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     Abstain, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage,
@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS elections (
     -- An accepted organizer close: it may wait for held packages, across restarts, and its
     -- signature goes with every TallyStart, so wardens accept the close before `end`.
     close_requested_at INTEGER,
-    close_sig          BLOB,
+    close_sig          BLOB,                      -- postcard SignedClose
     -- Distinct voter ids in the log, kept by commit_batch: the voter cap's count (SPEC.md
     -- "Voter cap"). Committed ids never leave it.
     voter_count        INTEGER NOT NULL DEFAULT 0 CHECK (voter_count >= 0),
@@ -1121,13 +1121,13 @@ pub fn request_close(
     conn: &Connection,
     eid: &ElectionId,
     now: i64,
-    sig: &[u8],
+    sig: &SignedClose,
 ) -> Result<(), HubStoreError> {
     conn.execute(
         "UPDATE elections SET close_requested_at = coalesce(close_requested_at, ?2),
              close_sig = coalesce(close_sig, ?3)
          WHERE election_id = ?1",
-        params![eid.as_slice(), now, sig],
+        params![eid.as_slice(), now, encode(sig)?],
     )?;
     Ok(())
 }
@@ -1136,12 +1136,13 @@ pub fn request_close(
 pub fn close_request(
     conn: &Connection,
     eid: &ElectionId,
-) -> Result<Option<(i64, Vec<u8>)>, HubStoreError> {
+) -> Result<Option<(i64, SignedClose)>, HubStoreError> {
     let (at, sig): (Option<i64>, Option<Vec<u8>>) = conn.query_row(
         "SELECT close_requested_at, close_sig FROM elections WHERE election_id = ?1",
         params![eid.as_slice()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let sig = sig.map(|b| decode::<SignedClose>(&b)).transpose()?;
     Ok(at.zip(sig))
 }
 

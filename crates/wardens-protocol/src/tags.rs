@@ -33,7 +33,11 @@ pub mod hash {
 /// Tags of signed messages `"vocdoni-wardens v1 " + tag || 0x00 || body`.
 pub mod sig {
     pub const CREATE: &str = "organizer-request/create";
+    /// Retired: the close over `election_id` alone, replayable once `start` passed. Kept so the
+    /// string is never reused.
     pub const CLOSE: &str = "organizer-request/close";
+    /// The close over `election_id || issued_at` (`crate::params::close_body`).
+    pub const CLOSE_AT: &str = "organizer-request/close-at";
     pub const BALLOT: &str = "ballot";
     pub const SESSION: &str = "session";
     pub const KEY_CEREMONY: &str = "key-ceremony";
@@ -74,6 +78,7 @@ pub const ALL: &[&str] = &[
     hash::BALLOT_HEDGE,
     sig::CREATE,
     sig::CLOSE,
+    sig::CLOSE_AT,
     sig::BALLOT,
     sig::SESSION,
     sig::KEY_CEREMONY,

@@ -1,6 +1,7 @@
 //! D7.0 reconciliation and D8 destruction (terminal push or poll after an authorized close, hard
 //! expiry at end + max_tally_deadline, start-up).
 use wardens_protocol::ElectionId;
+use wardens_protocol::params::SignedClose;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{ErrorCode, WardenToHub, hex32};
 
@@ -72,13 +73,14 @@ impl Core {
         &self,
         eid: &ElectionId,
         state: ElectionState,
-        close_sig: Option<&[u8]>,
+        close_sig: Option<&SignedClose>,
     ) -> Result<bool, NodeError> {
         let row = self.with_db(|c| store::election(c, eid))?;
         if let Some(row) = row {
             let closed = self.with_db(|c| store::bound_manifest(c, eid))?.is_some();
-            let authorized = now_secs().saturating_add(CLOSE_SKEW) >= row.end_time
-                || close_sig.is_some_and(|s| row.params.verify_close_sig(s).is_ok());
+            let now = now_secs();
+            let authorized = now.saturating_add(CLOSE_SKEW) >= row.end_time
+                || close_sig.is_some_and(|s| row.params.verify_close(s, Some(now)).is_ok());
             if !closed && !authorized {
                 return Ok(false);
             }
@@ -216,7 +218,7 @@ impl<A: HubApi> Node<A> {
         let info = self.api.election(&eid).await?;
         if info.state.is_terminal() {
             let (core, state, sig) = (self.core.clone(), info.state, info.close_sig);
-            if !blocking(move || core.destroy_if_closed(&eid, state, sig.as_deref())).await? {
+            if !blocking(move || core.destroy_if_closed(&eid, state, sig.as_ref())).await? {
                 tracing::debug!(election = %hex32(&eid), "hub reports a terminal state without an authorized close; seed kept");
             }
             return Ok(Vec::new());
@@ -268,14 +270,14 @@ impl<A: HubApi> Node<A> {
             }
             ElectionState::Closing => match self.api.manifest(&eid).await? {
                 Some(m) => Ok(reply(
-                    self.on_tally_start(&m, info.close_sig.as_deref()).await?,
+                    self.on_tally_start(&m, info.close_sig.as_ref()).await?,
                 )),
                 None => Ok(Vec::new()),
             },
             ElectionState::Tallying => {
                 let mut out = Vec::new();
                 if let Some(m) = self.api.manifest(&eid).await? {
-                    let o = self.on_tally_start(&m, info.close_sig.as_deref()).await?;
+                    let o = self.on_tally_start(&m, info.close_sig.as_ref()).await?;
                     // A late Ready or progress still goes to the hub; a report is not needed.
                     if row.params.verified() {
                         out.extend(reply(o));

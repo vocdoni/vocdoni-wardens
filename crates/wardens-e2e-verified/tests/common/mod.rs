@@ -498,11 +498,15 @@ impl Cluster {
     }
 
     pub async fn close(&self, e: &Election) -> ElectionState {
-        let organizer_sig = sign_close(&e.id(), &e.organizer, &mut os_rng()).expect("sign close");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let close = sign_close(&e.id(), now, &e.organizer, &mut os_rng()).expect("sign close");
         (self.client)
             .close(&CloseElection {
                 election_id: e.id(),
-                organizer_sig,
+                close,
             })
             .await
             .expect("close")

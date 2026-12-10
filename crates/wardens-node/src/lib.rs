@@ -906,7 +906,7 @@ impl<A: HubApi> Node<A> {
                 manifest,
                 close_sig,
             } => self
-                .on_tally_start(&manifest, close_sig.as_deref())
+                .on_tally_start(&manifest, close_sig.as_ref())
                 .await
                 .map(|o| (o, None)),
             HubToWarden::ExclusionSet { set } => {
