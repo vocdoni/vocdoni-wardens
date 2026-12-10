@@ -11,7 +11,6 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::OwnedPermit;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot;
-use wardens_protocol::ElectionId;
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, pkg_digest};
@@ -25,6 +24,7 @@ use wardens_protocol::wire::{
     RETRY_AFTER_SECS, ReadyResponse, ReadyStatus, ResultResponse, SubmitBatch, WardenInfo,
     WardensResponse, batch_bytes, parse_hex32, peek_envelope_count, routes,
 };
+use wardens_protocol::{ElectionId, VoterId};
 
 use crate::error::{HubError, api_error, batch_rejected};
 use crate::worker::{ElectionCmd, WorkerHandle, spawn_worker};
@@ -379,8 +379,16 @@ async fn submit_batch(
     }
     // A replay of logged or quarantined packages costs a lookup, not a proof check
     // (SPEC.md "Limits"); the worker's check before the offer stays authoritative.
+    #[cfg(feature = "test-hooks")]
+    let skip = app.config.skip_admission;
+    #[cfg(not(feature = "test-hooks"))]
+    let skip = false;
     let (req, keys) = blocking(move || {
-        let keys = replay_keys(&eid, &req.envelopes);
+        let keys = if skip {
+            Vec::new()
+        } else {
+            replay_keys(&eid, &req.envelopes)
+        };
         (req, keys)
     })
     .await?;
@@ -392,8 +400,6 @@ async fn submit_batch(
         return Err(ApiErr(batch_rejected(refused)));
     }
     let validator = app.validator.clone();
-    #[cfg(feature = "test-hooks")]
-    let skip = app.config.skip_admission;
     let admitted = blocking(move || {
         #[cfg(feature = "test-hooks")]
         if skip {
@@ -422,8 +428,9 @@ async fn submit_batch(
     }
 }
 
-/// Header fields of each envelope whose package claims this election, for
-/// [`store::replay_refusals`]; admission checks the rest.
+/// Header fields of each envelope whose package claims this election and whose voter key
+/// matches its voter id, for [`store::replay_refusals`]; admission reports the rest first
+/// (a logged package in another voter's envelope stays `VoterIdMismatch`).
 fn replay_keys(eid: &ElectionId, envelopes: &[BallotEnvelope]) -> Vec<store::ReplayKey> {
     envelopes
         .iter()
@@ -433,10 +440,14 @@ fn replay_keys(eid: &ElectionId, envelopes: &[BallotEnvelope]) -> Vec<store::Rep
             if p.first() != Some(&PACKAGE_VERSION) || p.get(1..33) != Some(eid.as_slice()) {
                 return None;
             }
+            let voter_id: VoterId = p.get(33..65)?.try_into().ok()?;
+            if wardens_protocol::params::voter_id(&e.voter_pk) != voter_id {
+                return None;
+            }
             Some(store::ReplayKey {
                 position: u32::try_from(pos).ok()?,
                 digest: pkg_digest(p),
-                voter_id: p.get(33..65)?.try_into().ok()?,
+                voter_id,
                 nonce: p.get(65..97)?.try_into().ok()?,
             })
         })
