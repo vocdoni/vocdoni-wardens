@@ -5,7 +5,7 @@ use p3_batch_stark::BatchProof;
 
 use crate::config::Config;
 
-/// The lattice ballot statement under the P16 profile. The bytes `0x01` to `0x06`,
+/// The lattice ballot statement under the P32 profile. The bytes `0x01` to `0x06`,
 /// `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused; a proof with any other version
 /// gets `WireError::Version`.
 pub const PROOF_VERSION: u8 = 0xB5;

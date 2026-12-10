@@ -25,12 +25,12 @@ use zeroize::Zeroizing;
 use crate::blind::{RING_MAIN, RING_PRE, RingValues, unmasked_terminal, with_ring_disabled};
 use crate::circuit::{ElectionCircuit, ProveError, Proved, VerifyError, budgets};
 use crate::config::{
-    Challenge, Config, LOG_BLOWUP, MIN_TABLE_HEIGHT, NUM_QUERIES, NUM_RANDOM_CODEWORDS,
+    BALLOT_PROFILE, Challenge, Config, MIN_PROVEN_LDR_BITS, MIN_TABLE_HEIGHT, NUM_RANDOM_CODEWORDS,
     ProverConfig, PublicConfig, Val, config_with_codewords, fri_parameters,
 };
 use crate::groups::with_disabled;
 use crate::ring::{CHUNK, CHUNKS, Ntt, STAGES, b_hat, b0_hat, inverse_rows, lift, stage_cuts, val};
-use crate::security::{bounds, measured_instance};
+use crate::security::{bounds, measured_instance_at};
 use crate::stark::{self, StarkError};
 use crate::tables::ballot::{BAL_RANGE, BAL_UNIQ, BUS_BALLOT, ballot_trace, fill_trace};
 use crate::tables::ntt::{NTT_RANGE, NTT_SEND, NTT_STAGE, NttAir, ntt_trace};
@@ -689,7 +689,8 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
     let s = ElectionCircuit::setup(p, matrix).unwrap();
     let (tables, heights) = (&s.statement.tables, &s.statement.heights);
     let fri = fri_parameters(());
-    let i = measured_instance(tables, heights, &s.pd.common.lookups);
+    let lb = BALLOT_PROFILE.log_blowup;
+    let i = measured_instance_at(tables, heights, &s.pd.common.lookups, lb);
     let (conj, ldr, conj_by, ldr_by, logup) =
         bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
     eprintln!(
@@ -708,9 +709,9 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
         conj.is_finite() && conj >= 100.0,
         "{label}: conjectured {conj}"
     );
-    assert!(ldr >= 59.0, "{label}: proven {ldr}");
+    assert!(ldr >= MIN_PROVEN_LDR_BITS, "{label}: proven {ldr}");
     assert!(
-        i.air.num_quotient_chunks <= 1 << LOG_BLOWUP,
+        i.air.num_quotient_chunks <= 1 << lb,
         "{label}: {} chunks",
         i.air.num_quotient_chunks
     );
@@ -724,7 +725,7 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
 fn security_report_meets_thresholds() {
     for (nu, theta) in [(5u8, 3u8), (16, 9)] {
         let c = case(nu, theta);
-        let chunks = report(&c.f.policy, &format!("P16 nu={nu} theta={theta} L=2"));
+        let chunks = report(&c.f.policy, &format!("P32 nu={nu} theta={theta} L=2"));
         let proof = c
             .circuit
             .prove(&ProverConfig::from_os().unwrap(), &c.pkg, &c.w, WEIGHT);
@@ -748,7 +749,7 @@ fn security_report_meets_thresholds() {
         };
         let f = fixture(16, 16, m, max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
-        report(&f.policy, &format!("P16 nu=16 theta=16 n={n} L={lanes}"));
+        report(&f.policy, &format!("P32 nu=16 theta=16 n={n} L={lanes}"));
     }
 }
 
@@ -775,7 +776,7 @@ fn ring_has_all_four_tables() {
         ]
     ));
     // Two opening points per table (`ζ`, `ζg`: lookups always open both).
-    let budget = 2 * (NUM_QUERIES + 2 * 2);
+    let budget = 2 * (BALLOT_PROFILE.num_queries + 2 * 2);
     for (t, &h) in tables.iter().zip(&c.circuit.cached.statement.heights) {
         assert!(h >= MIN_TABLE_HEIGHT && h >= budget, "{h}");
         use p3_air::BaseAir;
