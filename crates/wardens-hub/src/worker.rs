@@ -1298,7 +1298,7 @@ impl Worker {
             return Ok(Some(
                 listed
                     .iter()
-                    .map(|p| (batch.digests[*p], Fate::Isolated))
+                    .filter_map(|p| batch.digests.get(*p).map(|d| (*d, Fate::Isolated)))
                     .collect(),
             ));
         }
