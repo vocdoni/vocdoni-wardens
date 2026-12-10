@@ -68,6 +68,8 @@ pub struct Behavior {
     pub nack_one_at_a_time: bool,
     /// NACKs every offer, listing a package that is not in it.
     pub nack_bogus: bool,
+    /// Listed in every NACK besides the packages of the offer.
+    pub nack_extra: Vec<Digest>,
     /// Answers nothing to an offer holding any of these packages.
     pub silent_for: Vec<Digest>,
     pub ack_tamper: AckTamper,
@@ -88,6 +90,7 @@ impl Default for Behavior {
             nack: Vec::new(),
             nack_one_at_a_time: false,
             nack_bogus: false,
+            nack_extra: Vec::new(),
             silent_for: Vec::new(),
             ack_tamper: AckTamper::None,
             verified_tally: false,
@@ -473,6 +476,9 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             }
             if b.nack_bogus {
                 bad = vec![[0xEE; 32]];
+            }
+            if !bad.is_empty() {
+                bad.extend(&b.nack_extra);
             }
             if !bad.is_empty() {
                 let nack = CustodyNack::create(

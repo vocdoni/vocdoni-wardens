@@ -1260,6 +1260,17 @@ impl Worker {
             return Ok(None);
         }
         let current = nack.d_b == inf.d_b;
+        // An honest NACK lists distinct packages of its offer; an earlier offer of this batch
+        // held at most `max_batch`. Refused before its signature is checked.
+        let most = if current {
+            inf.batch.digests.len()
+        } else {
+            self.app.config.max_batch as usize
+        };
+        if nack.bad.len() > most {
+            tracing::warn!(election = %self.eid_hex(), index = nack.index, listed = nack.bad.len(), "custody NACK lists more packages than its offer; ignored");
+            return Ok(None);
+        }
         let (params, app) = (self.params.clone(), self.app.clone());
         let checked = tokio::task::spawn_blocking(move || {
             nack.verify(&params, &app.registry.trusted).map(|()| nack)
@@ -1277,19 +1288,26 @@ impl Worker {
         if current {
             inf.nacked.insert(index);
         }
+        let batch = inf.batch.clone();
+        let positions: std::collections::HashMap<&Digest, usize> = batch
+            .digests
+            .iter()
+            .enumerate()
+            .map(|(p, d)| (d, p))
+            .collect();
         if ignored || !inf.spent.insert(index) {
             // Holds nothing; taken out only if the offer can no longer reach q.
-            for d in nack.bad.iter().filter(|d| inf.batch.digests.contains(d)) {
+            for d in nack.bad.iter().filter(|d| positions.contains_key(d)) {
                 *inf.parked.entry(*d).or_insert(0) |= store::bit(index);
             }
             return Ok(None);
         }
-        let batch = inf.batch.clone();
         let listed: Vec<usize> = nack
             .bad
             .iter()
-            .filter_map(|d| batch.digests.iter().position(|x| x == d))
+            .filter_map(|d| positions.get(d).copied())
             .collect();
+        drop(positions);
         if inf.readmission {
             // Already held: taken out to be offered alone, unless it is alone already.
             if batch.digests.len() < 2 || listed.is_empty() {

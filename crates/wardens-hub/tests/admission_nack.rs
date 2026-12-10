@@ -1211,3 +1211,19 @@ async fn a_held_package_keeps_its_slot_and_its_credential() {
     assert_eq!(s.submit(&b[2..]).await.unwrap_err().batch_errors, cap);
     s.c.kill().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nack_listing_more_packages_than_its_offer_is_ignored() {
+    // Its NACK not counting, the quorum waits out nack_grace for warden 0.
+    let mut s = Setup::new("nack-too-long", |cfg| {
+        cfg.timeouts.nack_grace = Duration::from_secs(1);
+    })
+    .await;
+    let b = s.ballot(0);
+    s.nack(0, &[&b]);
+    s.c.wardens[0].set_behavior(|w| w.nack_extra = vec![[0xEE; 32]]);
+    let r = s.submit(std::slice::from_ref(&b)).await.expect("commits");
+    assert!(r.quarantined.is_empty(), "{:?}", r.quarantined);
+    assert!(logged(&s.status(&b).await));
+    s.c.kill().await;
+}
