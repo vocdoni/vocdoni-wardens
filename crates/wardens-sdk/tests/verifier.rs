@@ -534,3 +534,110 @@ fn one_record_per_index_in_an_unverified_election() {
     twice.result.abstains.push(abstain(3));
     assert_eq!(verify(&twice), Err(VerifyError::DuplicateRecord(3)));
 }
+
+/// An exclusion set or a frozen report bound to another manifest head is refused. A report's
+/// own head has no other check: `ExclusionSet::from_reports` takes the manifest head as given.
+#[test]
+fn exclusion_set_and_reports_are_bound_to_the_manifest_head() {
+    use wardens_protocol::tally::ExclusionReport;
+    let e = election();
+    let other = [0xAB; 32];
+    let mut d = data();
+    let set = d.exclusions.set.clone().unwrap();
+    d.exclusions.set = Some(ExclusionSet::from_digests(
+        e.params.election_id,
+        other,
+        set.excluded.iter().copied(),
+    ));
+    assert_eq!(verify(&d), Err(VerifyError::ManifestHeadMismatch));
+
+    // Warden 1 signs its (unchanged) list for another manifest.
+    let mut d = data();
+    let r = &d.exclusions.frozen_reports[0];
+    let moved = ExclusionReport::create(
+        e.params.election_id,
+        r.index,
+        other,
+        r.bad.clone(),
+        &e.wardens[0],
+        &mut rng(7),
+    )
+    .unwrap();
+    moved.verify(&e.params, &e.trusted).unwrap();
+    d.exclusions.frozen_reports[0] = moved;
+    assert_eq!(verify(&d), Err(VerifyError::ManifestHeadMismatch));
+}
+
+/// An abstain is bound to the manifest head and the exclusion digest like a partial.
+#[test]
+fn abstains_are_bound_to_the_manifest_and_exclusion_set() {
+    use wardens_protocol::tally::Abstain;
+    let e = election();
+    let p = &e.data.result.partials[2];
+    for (head, excl) in [
+        ([0xAB; 32], p.exclusion_digest),
+        (p.manifest_head, [0xCD; 32]),
+        (p.manifest_head, p.exclusion_digest),
+    ] {
+        let mut d = data();
+        d.result.partials.truncate(2);
+        d.result.result.as_mut().unwrap().consistency = Consistency::NoCrossCheck;
+        let a = Abstain::create(
+            e.params.election_id,
+            3,
+            head,
+            excl,
+            &e.wardens[2],
+            &mut rng(8),
+        )
+        .unwrap();
+        d.result.abstains.push(a);
+        let bound = (head, excl) == (p.manifest_head, p.exclusion_digest);
+        assert_eq!(
+            verify(&d).map(|o| o.tally),
+            if bound {
+                Ok(e.expected_tally.clone())
+            } else {
+                Err(VerifyError::InputsMismatch(3))
+            }
+        );
+    }
+}
+
+/// The verified-election checks refuse an unverified election instead of skipping the freeze.
+#[tokio::test]
+async fn verified_checks_refuse_an_unverified_election() {
+    use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, lookup_in};
+    use wardens_sdk::{
+        HubClient, ReceiptError, SdkError, TallyEvidence, VerifiedElectionData,
+        verify_ballot_counted, verify_verified_election, verify_verified_election_data,
+    };
+    let e = election();
+    let id = e.params.election_id;
+    let cv =
+        DecapsComplaintVerifier::new(lookup_in(e.seeds.iter().map(|s| *s.as_bytes()).collect()));
+    let d = VerifiedElectionData {
+        data: data(),
+        evidence: TallyEvidence {
+            request: None,
+            complaints: Default::default(),
+            certificate: None,
+        },
+    };
+    assert_eq!(
+        verify_verified_election_data(&d, &id, &e.trusted, &cv, None),
+        Err(VerifyError::NotVerifiedElection)
+    );
+    let receipt = wardens_protocol::package::pkg_digest(&e.batch_packages[0][0]);
+    assert_eq!(
+        verify_ballot_counted(&e.trusted, &e.params, &receipt, &d, &cv, None),
+        Err(ReceiptError::Verify(VerifyError::NotVerifiedElection))
+    );
+    let (url, fetches) = serve_election(&e.data, None).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    assert!(matches!(
+        verify_verified_election(&c, &id, &e.trusted, &cv, None).await,
+        Err(SdkError::Verify(VerifyError::NotVerifiedElection))
+    ));
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
