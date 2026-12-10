@@ -840,3 +840,71 @@ fn offline_data_of_another_verified_election_is_refused() {
         Err(VerifyError::WrongElection)
     );
 }
+
+/// A `ComplaintVerifier` that counts its calls.
+struct Counting<'a>(&'a DecapsComplaintVerifier, std::sync::atomic::AtomicUsize);
+
+impl wardens_protocol::complaint::ComplaintVerifier for Counting<'_> {
+    fn verify(
+        &self,
+        params: &ElectionParams,
+        index: u8,
+        ek: &[u8],
+        ct: &wardens_crypto::Ciphertext,
+        ctx: &wardens_protocol::Digest,
+        claim: &wardens_protocol::complaint::ComplaintClaim,
+        proof: &[u8],
+    ) -> Result<(), wardens_protocol::complaint::ComplaintError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.verify(params, index, ek, ct, ctx, claim, proof)
+    }
+}
+
+/// The hub's Ready list is bounded and distinct before any Ready or batch is fetched, and the
+/// Ready signatures are checked before any complaint proof.
+#[tokio::test]
+async fn ready_lists_and_signatures_come_before_batches_and_complaints() {
+    use std::sync::atomic::Ordering;
+    let f = fixture();
+    let id = f.params.election_id;
+    let readys = &f.data.evidence.request.as_ref().unwrap().readys;
+    let (r0, r1, r2) = (&readys[0], &readys[1], &readys[2]);
+    for listed in [
+        vec![r0.clone(), r0.clone(), r1.clone()],
+        vec![r0.clone(), r1.clone(), r2.clone(), r0.clone()],
+    ] {
+        let mut ev = f.data.evidence.clone();
+        ev.request.as_mut().unwrap().readys = listed;
+        let (url, fetches) = common::serve_election(&f.data.data, Some(&ev)).await;
+        let (_, out) = online(f, &url).await;
+        assert!(matches!(out, Err(SdkError::InvalidInput(_))), "{out:?}");
+        assert_eq!(fetches.load(Ordering::Relaxed), 0);
+    }
+
+    // Warden 2's Ready, which lists the excluded package, altered after signing.
+    let mut ev = f.data.evidence.clone();
+    ev.request.as_mut().unwrap().readys[1].sig[0] ^= 1;
+    let counting = Counting(&f.complaints, Default::default());
+    let (url, _) = common::serve_election(&f.data.data, Some(&ev)).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_verified_election(&c, &id, &f.trusted, &counting, None).await;
+    assert!(
+        matches!(
+            out,
+            Err(SdkError::Verify(VerifyError::Tally(TallyError::Signature(
+                _
+            ))))
+        ),
+        "{out:?}"
+    );
+    let mut d = f.data.clone();
+    d.evidence = ev;
+    assert!(matches!(
+        verify_verified_election_data(&d, &id, &f.trusted, &counting, None),
+        Err(VerifyError::Tally(TallyError::Signature(_)))
+    ));
+    assert_eq!(counting.1.load(Ordering::Relaxed), 0, "complaint checks");
+    // Untouched, the same checker proves the exclusion.
+    verify_verified_election_data(&f.data, &id, &f.trusted, &counting, None).unwrap();
+    assert!(counting.1.load(Ordering::Relaxed) > 0);
+}

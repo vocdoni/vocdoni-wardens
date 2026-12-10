@@ -638,6 +638,25 @@ pub async fn serve_election(
     data: &ElectionData,
     evidence: Option<&wardens_sdk::TallyEvidence>,
 ) -> (String, Fetches) {
+    let id = data.key_set.params.election_id;
+    let fetches: Fetches = Arc::default();
+    let counter = fetches.clone();
+    let prefix = format!("{}/batches/", wardens_protocol::wire::routes::election(&id));
+    let inner = static_routes(election_routes(data, evidence));
+    let handler: Handler = Arc::new(move |meth, path, body| {
+        if path.starts_with(&prefix) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        inner(meth, path, body)
+    });
+    (serve(handler).await, fetches)
+}
+
+/// The routes of [`serve_election`].
+pub fn election_routes(
+    data: &ElectionData,
+    evidence: Option<&wardens_sdk::TallyEvidence>,
+) -> HashMap<String, (u16, Vec<u8>)> {
     use wardens_protocol::wire::{
         BatchPackagesResponse, BatchResponse, CensusResponse, ComplaintResponse, ElectionInfo,
         FreezeResponse, FreezeSummary, LogResponse, ManifestResponse, ReadyResponse, encode,
@@ -727,15 +746,5 @@ pub async fn serve_election(
             );
         }
     }
-    let fetches: Fetches = Arc::default();
-    let counter = fetches.clone();
-    let prefix = format!("{}/batches/", routes::election(&id));
-    let inner = static_routes(m);
-    let handler: Handler = Arc::new(move |meth, path, body| {
-        if path.starts_with(&prefix) {
-            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        inner(meth, path, body)
-    });
-    (serve(handler).await, fetches)
+    m
 }

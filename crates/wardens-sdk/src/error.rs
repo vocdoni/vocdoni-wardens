@@ -154,6 +154,9 @@ pub enum SdkError {
     /// The hub's response body exceeded the client's cap for that route.
     #[error("hub response larger than {limit} bytes")]
     ResponseTooLarge { limit: usize },
+    /// A background fetch task panicked or was cancelled.
+    #[error("fetch task: {0}")]
+    Task(String),
 }
 
 impl SdkError {
