@@ -53,7 +53,7 @@ plans. Never commit them.
 ```sh
 cargo build                                     # default members only: the crates without STARKs
 cargo build --release --workspace --locked      # everything
-cargo test --release --workspace --locked       # every test (about 920 pass, 4 ignored)
+cargo test --release --workspace --locked       # every test (about 1,100 pass, 6 ignored)
 cargo test --release -p <crate> --locked        # one crate
 scripts/wasm-kat.sh                             # lattice known answers under wasm32 (Node)
 scripts/check-vendor.sh                         # each vendored crate equals upstream plus its recorded diff
