@@ -430,3 +430,59 @@ fn freeze_quorum_is_minimal_with_an_honest_overlap() {
         }
     }
 }
+
+#[test]
+fn creation_refuses_an_end_beyond_a_year_from_now() {
+    let f = fixture(3, 2, 2, 1, 2, 4);
+    let now = 1_500;
+    let mut p = f.params.clone();
+    p.end = now + MAX_ELECTION_DURATION;
+    p.start = p.end - 100;
+    p.validate(&f.trusted, Some(now)).unwrap();
+    p.start += 1;
+    p.end += 1;
+    assert_eq!(
+        p.validate(&f.trusted, Some(now)),
+        Err(ParamsError::Duration)
+    );
+    // the bound is a creation-time check only
+    p.validate(&f.trusted, None).unwrap();
+}
+
+#[test]
+fn decode_canonical_refuses_another_params_version() {
+    let f = fixture(3, 2, 2, 1, 2, 4);
+    let mut c = f.params.canonical();
+    for v in [0u8, 1, PARAMS_VERSION + 1, 0xFF] {
+        c[0] = v;
+        assert_eq!(
+            ElectionParams::decode_canonical(&c),
+            Err(wardens_protocol::error::DecodeError::InvalidValue(
+                "version"
+            ))
+        );
+    }
+}
+
+#[test]
+fn census_root_is_h_of_the_canonical_list() {
+    let entries: Vec<CensusEntry> = (0..300u32)
+        .map(|i| {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            CensusEntry {
+                voter_id: id,
+                weight: u64::from(i) + 1,
+            }
+        })
+        .collect();
+    let mut flat = 300u32.to_le_bytes().to_vec();
+    for e in &entries {
+        flat.extend_from_slice(&e.voter_id);
+        flat.extend_from_slice(&e.weight.to_le_bytes());
+    }
+    assert_eq!(
+        census_root(&entries).unwrap(),
+        wardens_crypto::h(wardens_protocol::tags::hash::CENSUS, &[&flat])
+    );
+}

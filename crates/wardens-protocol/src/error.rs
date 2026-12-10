@@ -67,8 +67,6 @@ pub enum ParamsError {
     CensusWeight,
     #[error("census does not match the params' census root and size, or a CSP election has one")]
     CensusMismatch,
-    #[error("CSP public key refused")]
-    CspKey,
     #[error("a census weight is above max_weight {0}")]
     AboveMaxWeight(u64),
     #[error("organizer signature: {0}")]
@@ -79,8 +77,6 @@ pub enum ParamsError {
 pub enum CeremonyError {
     #[error("params: {0}")]
     Params(#[from] ParamsError),
-    #[error("warden is not in the committee")]
-    NotInCommittee,
     #[error("key for election {0:?} does not match")]
     WrongElection([u8; 32]),
     #[error("key index {0} out of range or misplaced")]
@@ -181,8 +177,6 @@ pub enum TallyError {
     Signature(CryptoError),
     #[error("crypto: {0}")]
     Crypto(CryptoError),
-    #[error("{got} exclusion reports, theta is {theta}")]
-    TooFewReports { got: usize, theta: u8 },
     #[error("exclusion set does not follow from the reports")]
     ExclusionMismatch,
     #[error("counted set digest does not recompute from the log and the exclusion set")]
