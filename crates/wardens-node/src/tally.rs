@@ -6,21 +6,20 @@
 //! on every later request, reconnect or restart.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
 use futures_util::StreamExt;
 #[cfg(feature = "test-hooks")]
 use wardens_crypto::Fp;
-#[cfg(feature = "test-hooks")]
-use wardens_crypto::lattice::Opening;
-use wardens_crypto::lattice::{Matrix, OpeningSum};
+use wardens_crypto::lattice::{Matrix, Opening, OpeningSum};
 use wardens_crypto::{Digest, KemDecapsKey, os_rng};
 use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry};
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::package::{check_share, parse_package};
+use wardens_protocol::package::parse_package;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
@@ -62,9 +61,10 @@ fn publish(
 pub const REOPEN_CHUNK: usize = 256;
 
 /// Re-decapsulates every counted package (R3: no per-package secret is stored) and checks its
-/// opening, a chunk at a time on up to `MAX_PROOF_THREADS` threads, then adds the openings in log
-/// order. `None` if a package is missing or no longer opens: the caller then abstains. Openings
-/// and the sum zeroize when dropped, on every exit.
+/// opening, parsing only this warden's slot. A three-stage pipeline: one thread reads the next
+/// chunk from the DB, the chunk is opened on up to `MAX_PROOF_THREADS` threads, and one thread
+/// adds the previous chunk's openings. `None` if a package is missing or no longer opens: the
+/// caller then abstains. Openings and the sum zeroize when dropped, on every exit.
 fn reopen_sum(
     core: &Core,
     row: &ElectionRow,
@@ -76,30 +76,68 @@ fn reopen_sum(
     let dk = KemDecapsKey::from_seed(&seed);
     drop(seed);
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
-    // A sum over a strict prefix of `C` must not linger (D7.8).
-    let mut sum = OpeningSum::new(usize::from(params.num_fields));
-    for chunk in counted.chunks(REOPEN_CHUNK) {
-        core.check_seed_live(row)?;
-        let bytes = core.with_db(|c| {
-            chunk
-                .iter()
-                .map(|p| store::package_bytes(c, eid, p.batch_no, p.position))
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        let openings = wardens_protocol::parallel::map(&bytes, threads, |b| {
-            let pkg = parse_package(params, b.as_deref()?).ok()?;
-            check_share(params, matrix, index, &dk, &pkg).ok()
+    let lanes = usize::from(params.num_fields);
+    std::thread::scope(|s| {
+        // One chunk ahead at most, so at most three chunks are held at once.
+        let (bytes_tx, bytes_rx) = sync_channel::<Result<Vec<Option<Vec<u8>>>, NodeError>>(1);
+        s.spawn(move || {
+            for chunk in counted.chunks(REOPEN_CHUNK) {
+                let read = core.check_seed_live(row).and_then(|()| {
+                    core.with_db(|c| {
+                        chunk
+                            .iter()
+                            .map(|p| store::package_bytes(c, eid, p.batch_no, p.position))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                });
+                let stop = read.is_err();
+                if bytes_tx.send(read).is_err() || stop {
+                    return;
+                }
+            }
         });
-        for opening in &openings {
-            let Some(opening) = opening else {
-                return Ok(None);
+        let (open_tx, open_rx) = sync_channel::<Vec<Option<Opening>>>(1);
+        // A sum over a strict prefix of `C` must not linger (D7.8): it is dropped on every exit.
+        let summer = s.spawn(move || -> Result<Option<OpeningSum>, NodeError> {
+            let mut sum = OpeningSum::new(lanes);
+            for openings in open_rx {
+                for opening in &openings {
+                    let Some(opening) = opening else {
+                        return Ok(None);
+                    };
+                    sum.add(opening).map_err(|e| {
+                        NodeError::refused(ErrorCode::Internal, format!("opening sum: {e}"))
+                    })?;
+                }
+            }
+            Ok(Some(sum))
+        });
+        let mut failed = None;
+        for read in bytes_rx {
+            let bytes = match read {
+                Ok(b) => b,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
             };
-            sum.add(opening).map_err(|e| {
-                NodeError::refused(ErrorCode::Internal, format!("opening sum: {e}"))
-            })?;
+            let openings = wardens_protocol::parallel::map(&bytes, threads, |b| {
+                crate::open_own_slot(params, matrix, index, &dk, b.as_deref()?)
+            });
+            // The summer stopped (a package that does not open, or an error): stop too.
+            if open_tx.send(openings).is_err() {
+                break;
+            }
         }
-    }
-    Ok(Some(sum))
+        drop(open_tx);
+        let summed = summer
+            .join()
+            .map_err(|_| NodeError::Join("opening sum panicked".into()))?;
+        match failed {
+            Some(e) => Err(e),
+            None => summed,
+        }
+    })
 }
 
 /// Test hook: adds an opening of `S[0] = 1` (`tamper_partial`) or `R[0] = 1`

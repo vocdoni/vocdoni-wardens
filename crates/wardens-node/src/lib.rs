@@ -37,16 +37,20 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use tokio::sync::watch;
-use wardens_crypto::lattice::Matrix;
-use wardens_crypto::{KemDecapsKey, KemSeed, WardenSigningKey};
+use wardens_crypto::lattice::{Commitment, Matrix, Opening, check};
+use wardens_crypto::{
+    Ciphertext, KemDecapsKey, KemSeed, WardenSigningKey, ballot_ctx, lattice_seed,
+};
 use wardens_protocol::ceremony::{WardenElectionKey, seed_matches_commit};
 use wardens_protocol::complaint::{
     ComplaintError, ComplaintProver, ComplaintVerifier, prove_complaint,
 };
 use wardens_protocol::credential::CspPublicKey;
-use wardens_protocol::package::{BallotEnvelope, Package, check_share, parse_package};
+use wardens_protocol::package::{
+    BallotEnvelope, PACKAGE_VERSION, Package, PackageLayout, check_share, parse_package,
+};
 use wardens_protocol::params::{
-    Census, CensusEntry, ElectionParams, Eligibility, TrustedWardens, warden_id,
+    Census, CensusEntry, ElectionParams, Eligibility, MAX_CENSUS_WEIGHT, TrustedWardens, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::BallotValidator;
@@ -149,6 +153,33 @@ pub(crate) fn check_one(
 ) -> bool {
     parse_package(params, bytes)
         .is_ok_and(|pkg| check_share(params, matrix, index, dk, &pkg).is_ok())
+}
+
+/// The opening of warden `index`'s slot of a stored package, parsing only the header and that
+/// slot (SPEC.md "Tally"): the same result as [`check_share`] on the full parse for a package
+/// that passed admission or catch-up, which validate every slot. `None` if it does not open.
+pub fn open_own_slot(
+    params: &ElectionParams,
+    matrix: &Matrix,
+    index: u8,
+    dk: &KemDecapsKey,
+    bytes: &[u8],
+) -> Option<Opening> {
+    let layout = PackageLayout::new(params);
+    if bytes.len() != layout.len() || bytes.first() != Some(&PACKAGE_VERSION) {
+        return None;
+    }
+    let header = |r: std::ops::Range<usize>| -> Option<[u8; 32]> { bytes.get(r)?.try_into().ok() };
+    let (eid, voter, nonce) = (header(1..33)?, header(33..65)?, header(65..97)?);
+    let weight = u64::from_le_bytes(bytes.get(97..105)?.try_into().ok()?);
+    if eid != params.election_id || !(1..=MAX_CENSUS_WEIGHT).contains(&weight) {
+        return None;
+    }
+    let ct = Ciphertext::from_slice(bytes.get(layout.ct_range(index)?)?).ok()?;
+    let (t0, t1) = (layout.t0_range(index)?, layout.t1_range(index)?);
+    let c = Commitment::read(bytes.get(t0.start..t1.end)?, layout.nf).ok()?;
+    let seed = lattice_seed(&dk.decaps(&ct), &ballot_ctx(&eid, &voter, &nonce), index);
+    check(matrix, &seed, &c)
 }
 
 /// Removes an election's prover entry when its task ends, even by a panic.
