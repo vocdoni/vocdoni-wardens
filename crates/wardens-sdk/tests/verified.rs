@@ -169,7 +169,8 @@ fn build(variant: Variant) -> Fixture {
     let ballot = |r: &mut rand::rngs::ChaCha20Rng, v: usize, vote: u64, bad: &[u8]| {
         let vid = voter_id(voters[v].public_key().as_bytes());
         let weight = if v == 3 { HEAVY } else { 1 };
-        let mut p = build_package(&vks, &matrix, &vid, weight, &[vote], r).unwrap();
+        let mut p =
+            build_package(&vks, &matrix, &vid, weight, vks.params.start, &[vote], r).unwrap();
         for &i in bad {
             p[PackageLayout::new(&params).ct_range(i).unwrap().start] ^= 1;
         }
@@ -236,6 +237,7 @@ fn build(variant: Variant) -> Fixture {
                 position: pos as u32,
                 voter_id: pkg.voter_id,
                 digest: pkg_digest(p),
+                cast_at: pkg.cast_at,
             });
             parsed.push(pkg);
         }

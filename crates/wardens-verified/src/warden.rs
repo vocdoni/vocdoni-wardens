@@ -63,10 +63,6 @@ pub struct RunArgs {
     /// Slots of the proving budget for complaint proofs (default: one per core while each gets 0.6 GiB free).
     #[arg(long)]
     pub proving_slots: Option<usize>,
-    /// Seed kept this long after `end` without a close this warden accepted; at least the hub's
-    /// `--max-tally-deadline-secs` (default 86400).
-    #[arg(long)]
-    pub max_tally_deadline_secs: Option<u64>,
     /// How often a warden still proving at the close reports progress (default 10).
     #[arg(long)]
     pub progress_interval_secs: Option<u64>,
@@ -91,9 +87,6 @@ pub fn warden_config(
     }
     if let Some(s) = args.progress_interval_secs {
         cfg.timeouts.progress_interval = Duration::from_secs(s);
-    }
-    if let Some(s) = args.max_tally_deadline_secs {
-        cfg.timeouts.max_tally_deadline = Duration::from_secs(s);
     }
     if let Some(n) = args.proving_slots {
         anyhow::ensure!(n > 0, "--proving-slots must be > 0");

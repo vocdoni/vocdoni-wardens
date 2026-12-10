@@ -28,8 +28,16 @@ fn ineligible(h: &mut Harness) -> Vec<(&'static str, BallotEnvelope)> {
     let outsider = UserSigningKey::generate(&mut rng(77));
     let vid = wardens_protocol::params::voter_id(outsider.public_key().as_bytes());
     let (vks, matrix) = (h.vks.as_ref().unwrap(), &h.e.matrix);
-    let pkg =
-        wardens_protocol::package::build_package(vks, matrix, &vid, 1, &[1], &mut h.rng).unwrap();
+    let pkg = wardens_protocol::package::build_package(
+        vks,
+        matrix,
+        &vid,
+        1,
+        vks.params.start,
+        &[1],
+        &mut h.rng,
+    )
+    .unwrap();
     let mut env = BallotEnvelope::sign(pkg, &outsider, &mut rng(78)).unwrap();
     env.validity_proof = honest.validity_proof.clone();
     out.push(("NotInCensus", env));
@@ -211,6 +219,49 @@ async fn a_warden_checks_each_proof_with_the_stored_census_weight() {
     assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
     assert!(detail.contains("WeightMismatch"), "{detail}");
     let offer = h.offer_envelopes(0, h.head, vec![proven(&light, 1), proven(&heavy, 3)]);
+    let r = h.node.handle_push(offer).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+}
+
+/// SPEC.md "Ballot order": a warden refuses at custody a package dated more than CLOCK_SKEW
+/// ahead of its clock, though inside `[start, end + CLOCK_SKEW]`, and one before `start`.
+#[tokio::test]
+async fn a_warden_refuses_a_cast_at_ahead_of_its_clock() {
+    use wardens_protocol::package::CLOCK_SKEW;
+    let mut h = Harness::new("elig_cast_at", election(&[0, 1, 2], 2, 2, 1, 3, 84));
+    h.ready().await;
+    let good = signed(&mut h, 0, 1);
+    let at = |h: &mut Harness, cast_at: u64| {
+        let vid = h.e.voter_id(1);
+        let (vks, matrix) = (h.vks.as_ref().unwrap(), &h.e.matrix);
+        let pkg = wardens_protocol::package::build_package(
+            vks,
+            matrix,
+            &vid,
+            1,
+            cast_at,
+            &[1],
+            &mut h.rng,
+        )
+        .unwrap();
+        h.e.envelope(&pkg)
+    };
+    let start = h.e.params.start;
+    let ahead = now() + CLOCK_SKEW + 120;
+    assert!(ahead < h.e.params.end);
+    for cast_at in [ahead, start - 1] {
+        let bad = at(&mut h, cast_at);
+        let offer = h.offer_envelopes(0, h.head, vec![good.clone(), bad]);
+        let (code, detail) = refusal(h.node.handle_push(offer).await);
+        assert_eq!(code, ErrorCode::BatchRejected, "{detail}");
+        assert!(
+            detail.contains("package 1: CastAtOutOfWindow"),
+            "{cast_at}: {detail}"
+        );
+        assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 0);
+    }
+    let in_time = at(&mut h, now() + CLOCK_SKEW - 60);
+    let offer = h.offer_envelopes(0, h.head, vec![good, in_time]);
     let r = h.node.handle_push(offer).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
 }

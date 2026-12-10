@@ -23,8 +23,8 @@ use wardens_protocol::package::{
     BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package,
 };
 use wardens_protocol::params::{
-    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
-    census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
+    CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, SignedClose,
+    TrustedWardens, census_root, compute_election_id, sign_close, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tags;
@@ -84,8 +84,10 @@ pub fn trusted_all() -> TrustedWardens {
 pub struct Election {
     pub params: ElectionParams,
     pub organizer_sig: Vec<u8>,
-    /// The organizer's close request, as `TallyStart` carries it.
-    pub close_sig: Vec<u8>,
+    /// The organizer's close request, issued at `start`, as `TallyStart` carries it.
+    pub close_sig: SignedClose,
+    /// A validly signed close issued a second before `start`: never valid (ADV-08).
+    pub early_close: SignedClose,
     pub voters: Vec<UserSigningKey>,
     /// Weight 1 each, sorted by voter id.
     pub census: Vec<CensusEntry>,
@@ -239,7 +241,9 @@ fn election_weighted(
         csp
     });
     let organizer_sig = sign_create(&params, &organizer, &mut r).unwrap();
-    let close_sig = sign_close(&params.election_id, &organizer, &mut r).unwrap();
+    let close_sig = sign_close(&params.election_id, params.start, &organizer, &mut r).unwrap();
+    let early_close =
+        sign_close(&params.election_id, params.start - 1, &organizer, &mut r).unwrap();
     let seeds = members
         .iter()
         .map(|&i| (i != 0).then(|| KemSeed::generate(&mut r)))
@@ -249,6 +253,7 @@ fn election_weighted(
         params,
         organizer_sig,
         close_sig,
+        early_close,
         voters,
         census,
         members: members.to_vec(),
@@ -448,10 +453,12 @@ pub fn open_verified_node(dir: &Path, hub: &FakeHub, e: &Election) -> Node<FakeH
 }
 
 pub fn test_timeouts() -> NodeTimeouts {
-    NodeTimeouts {
-        max_tally_deadline: Duration::from_secs(1),
-        ..NodeTimeouts::default()
-    }
+    NodeTimeouts::default()
+}
+
+/// An `end_time` `secs` past the seed retention deadline (`end + MAX_TALLY_DEADLINE`).
+pub fn expired_end(secs: u64) -> i64 {
+    (now() - wardens_protocol::params::MAX_TALLY_DEADLINE - secs) as i64
 }
 
 impl Harness {
@@ -524,7 +531,16 @@ impl Harness {
     pub fn weighted_ballot(&mut self, voter: usize, votes: &[u64], weight: u64) -> Vec<u8> {
         let vid = self.e.voter_id(voter);
         let (vks, matrix) = (self.vks.as_ref().unwrap(), &self.e.matrix);
-        build_package(vks, matrix, &vid, weight, votes, &mut self.rng).unwrap()
+        build_package(
+            vks,
+            matrix,
+            &vid,
+            weight,
+            vks.params.start,
+            votes,
+            &mut self.rng,
+        )
+        .unwrap()
     }
 
     /// A ballot whose ciphertext toward warden `index` is corrupted.
@@ -736,6 +752,7 @@ impl Harness {
                         position: pos as u32,
                         voter_id: p[33..65].try_into().unwrap(),
                         digest: wardens_protocol::package::pkg_digest(p),
+                        cast_at: wardens_protocol::package::header_cast_at(p).unwrap(),
                     },
                     p.clone(),
                 ));

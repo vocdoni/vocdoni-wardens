@@ -17,7 +17,7 @@ fn admit(
     validator: &dyn BallotValidator,
     envelopes: &[BallotEnvelope],
 ) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
-    admit_owned(params, Some(census), validator, envelopes.to_vec())
+    admit_owned(params, Some(census), validator, envelopes.to_vec(), now_s())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -43,7 +43,14 @@ async fn mixed_batch_keeps_order_and_duplicates() {
     let errs = run(&envs).unwrap_err();
     assert_eq!(errs, expected);
     assert_eq!(
-        admit_owned(&org.params, Some(&census), &NoProofValidator, envs.clone()).unwrap_err(),
+        admit_owned(
+            &org.params,
+            Some(&census),
+            &NoProofValidator,
+            envs.clone(),
+            now_s()
+        )
+        .unwrap_err(),
         expected
     );
     // The same verdicts, one envelope at a time (sequential path).
@@ -63,5 +70,26 @@ async fn mixed_batch_keeps_order_and_duplicates() {
         .collect();
     let admitted = run(&good).unwrap();
     assert_eq!(admitted.envelopes, good);
+
+    // SPEC.md "Ballot order": a `cast_at` more than CLOCK_SKEW ahead of the hub's clock is
+    // refused, though inside `[start, end + CLOCK_SKEW]`; at the bound it is admitted.
+    use wardens_protocol::package::CLOCK_SKEW;
+    let now = now_s();
+    let ahead = org.ballot_at(&vks, 0, &[1, 2], now + CLOCK_SKEW + 1);
+    let at_bound = org.ballot_at(&vks, 1, &[1, 2], now + CLOCK_SKEW);
+    let batch = vec![at_bound.clone(), ahead.clone()];
+    let errs = admit_owned(&org.params, Some(&census), &NoProofValidator, batch, now);
+    assert_eq!(
+        errs.unwrap_err(),
+        vec![(1, AdmissionError::CastAtOutOfWindow)]
+    );
+    let later = admit_owned(
+        &org.params,
+        Some(&census),
+        &NoProofValidator,
+        vec![ahead],
+        now + 1,
+    );
+    assert_eq!(later.unwrap().envelopes.len(), 1);
     c.kill().await;
 }

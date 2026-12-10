@@ -62,7 +62,6 @@ pub fn timeouts() -> HubTimeouts {
         nack_grace: Duration::from_secs(10),
         reconnect_grace: Duration::from_secs(2),
         progress_stall: Duration::from_secs(60),
-        max_tally_deadline: Duration::from_secs(24 * 3600),
     }
 }
 
@@ -498,11 +497,15 @@ impl Cluster {
     }
 
     pub async fn close(&self, e: &Election) -> ElectionState {
-        let organizer_sig = sign_close(&e.id(), &e.organizer, &mut os_rng()).expect("sign close");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let close = sign_close(&e.id(), now, &e.organizer, &mut os_rng()).expect("sign close");
         (self.client)
             .close(&CloseElection {
                 election_id: e.id(),
-                organizer_sig,
+                close,
             })
             .await
             .expect("close")
@@ -522,6 +525,7 @@ impl Cluster {
                     position: u32::try_from(pos).expect("position"),
                     voter_id: pkg.voter_id,
                     digest: pkg_digest(&env.package),
+                    cast_at: pkg.cast_at,
                 };
                 out.push((lp, env.package));
             }
@@ -571,8 +575,16 @@ pub fn build_ballots(
         let v = &e.voters[*i];
         let mut rng = StdRng::seed_from_u64(seed);
         let t = Instant::now();
-        let mut env = build_ballot(&e.circuit, &e.keys, &v.sk, votes, v.weight, &mut rng)
-            .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
+        let mut env = build_ballot(
+            &e.circuit,
+            &e.keys,
+            &v.sk,
+            votes,
+            v.weight,
+            e.keys.params.start,
+            &mut rng,
+        )
+        .unwrap_or_else(|err| panic!("ballot of voter {i}: {err}"));
         if e.csp.is_some() {
             env.csp_sig = Some(e.credential(*i, v.weight));
         }
@@ -598,9 +610,16 @@ pub fn build_edited_ballots(
         let lanes = (p.packing().pack(&p.mode, votes, v.weight)).expect("pack");
         let vid = voter_id(v.sk.public_key().as_bytes());
         let matrix = e.circuit.matrix();
-        let (mut bytes, mut witness) =
-            build_package_with_witness(&e.keys, matrix, &vid, v.weight, &lanes, &mut rng)
-                .expect("package");
+        let (mut bytes, mut witness) = build_package_with_witness(
+            &e.keys,
+            matrix,
+            &vid,
+            v.weight,
+            e.keys.params.start,
+            &lanes,
+            &mut rng,
+        )
+        .expect("package");
         edit(&mut bytes, &mut witness, &mut rng);
         let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
         let cfg = ProverConfig::from_os().expect("prover config");

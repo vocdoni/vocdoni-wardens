@@ -37,7 +37,6 @@ async fn ac_e22_copy_attack() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
-                max_tally_deadline: Duration::from_secs(24 * 3600),
             },
         ),
     )

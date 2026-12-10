@@ -13,7 +13,7 @@ use wardens_protocol::complaint::{Ready, ReadyProgress};
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
 use wardens_protocol::package::parse_package;
-use wardens_protocol::params::ElectionParams;
+use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     Abstain, CommitmentSums, Consistency, ElectionResult, ExclusionReport, FinalManifest,
@@ -57,7 +57,7 @@ pub enum ElectionCmd {
     },
     /// The organizer's close request; `sig` is already checked.
     Close {
-        sig: Vec<u8>,
+        sig: SignedClose,
         reply: oneshot::Sender<Result<ElectionState, ApiError>>,
     },
     Report {
@@ -256,7 +256,7 @@ struct Worker {
     /// The next re-admission step serves the alone queue first (the two alternate).
     solo_turn: bool,
     /// The accepted organizer close, if any: when (unix ms) and its signature.
-    close_request: Option<(i64, Vec<u8>)>,
+    close_request: Option<(i64, SignedClose)>,
     /// The election's lattice matrix, expanded at the first partial.
     matrix: Option<Arc<Matrix>>,
     /// `Tallying`: the hub's counted-set digest and commitment sums, built at the first partial.
@@ -1492,7 +1492,7 @@ impl Worker {
 
     async fn on_close(
         &mut self,
-        sig: Vec<u8>,
+        sig: SignedClose,
         reply: oneshot::Sender<Result<ElectionState, ApiError>>,
     ) -> Step {
         match self.state {
@@ -1517,7 +1517,7 @@ impl Worker {
     /// resumes it; run by `after_step`.
     async fn accept_close(
         &mut self,
-        sig: Vec<u8>,
+        sig: SignedClose,
         reply: oneshot::Sender<Result<ElectionState, ApiError>>,
     ) -> Step {
         let (eid, now, s) = (self.eid, now_ms(), sig.clone());
@@ -1536,7 +1536,7 @@ impl Worker {
     }
 
     /// The organizer's close signature that `TallyStart` carries, if the organizer closed.
-    fn close_sig(&self) -> Option<Vec<u8>> {
+    fn close_sig(&self) -> Option<SignedClose> {
         self.close_request.as_ref().map(|(_, sig)| sig.clone())
     }
 
@@ -1844,7 +1844,7 @@ impl Worker {
     }
 
     /// An organizer-signed later tally deadline (signature checked by the API): after the
-    /// close, before the current deadline, later than it, at most `max_tally_deadline` after the
+    /// close, before the current deadline, later than it, at most `MAX_TALLY_DEADLINE` after the
     /// close or `end`, whichever is first. Wardens keep the seed that long without being told.
     async fn on_extend(&mut self, deadline_ms: i64) -> Result<Result<i64, ApiError>, Stop> {
         let Some(closing_at) = self.closing_at else {
@@ -1859,16 +1859,12 @@ impl Worker {
                 format!("election is {:?}", self.state),
             )));
         }
-        let t = self.app.config.timeouts;
         let current = self.tally_deadline(closing_at);
-        let end_ms = i64::try_from(self.params.end.saturating_mul(1000)).unwrap_or(i64::MAX);
-        let cap = closing_at
-            .min(end_ms)
-            .saturating_add(ms(t.max_tally_deadline));
-        if now_ms() >= current || deadline_ms <= current || deadline_ms > cap {
+        if now_ms() >= current || deadline_ms <= current || deadline_ms > self.retention(closing_at)
+        {
             return Ok(Err(api_error(
                 ErrorCode::BadRequest,
-                "the new deadline must be later than the current one, set before it, within max_tally_deadline of the close or end",
+                "the new deadline must be later than the current one, set before it, within MAX_TALLY_DEADLINE of the close or end",
             )));
         }
         let eid = self.eid;
@@ -1903,15 +1899,33 @@ impl Worker {
 
     /// The tally deadline (unix ms): extended by the organizer, or `tally_deadline` after close.
     fn tally_deadline(&self, closing_at: i64) -> i64 {
-        self.tally_deadline_at.unwrap_or_else(|| {
+        let d = self.tally_deadline_at.unwrap_or_else(|| {
             closing_at.saturating_add(ms(self.app.config.timeouts.tally_deadline))
-        })
+        });
+        d.min(self.retention(closing_at))
+    }
+
+    /// `MAX_TALLY_DEADLINE` after the close or `end`, whichever is first (unix ms): the wardens
+    /// keep their seeds at least that long, so no tally deadline runs past it.
+    fn retention(&self, closing_at: i64) -> i64 {
+        let end_ms = i64::try_from(self.params.end.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let max = i64::try_from(MAX_TALLY_DEADLINE.saturating_mul(1000)).unwrap_or(i64::MAX);
+        closing_at.min(end_ms).saturating_add(max)
     }
 
     /// A warden still proving: keeps the freeze waiting for it, up to `ready_deadline`.
     async fn on_progress(&mut self, from: WardenId, p: ReadyProgress) -> HubToWarden {
         if let Some(e) = self.precheck(&from, p.index, false, false) {
             return e;
+        }
+        // Only the warden's own signed word keeps the freeze waiting (ADV-10).
+        let (params, app, p2) = (self.params.clone(), self.app.clone(), p.clone());
+        let signed = tokio::task::spawn_blocking(move || p2.verify(&params, &app.registry.trusted));
+        if !matches!(signed.await, Ok(Ok(()))) {
+            return werr(
+                ErrorCode::BadSignature,
+                "progress not signed by this warden",
+            );
         }
         // Progress counts only while `remaining` goes down (SPEC.md "Freeze certificate").
         let now = now_ms();

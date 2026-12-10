@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use wardens_protocol::admission::check_envelope;
+use wardens_protocol::admission::{check_cast_at, check_eligibility, check_proof};
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::params::{Census, ElectionParams};
 use wardens_protocol::validator::BallotValidator;
@@ -93,16 +93,18 @@ impl AdmittedBatch {
     }
 }
 
-/// [`check_envelope`] on every envelope, then in-batch duplicates (DuplicatePackage, ReusedNonce)
-/// in order, so the outcome does not depend on the thread count. `census` is `None` in CSP mode;
-/// the voter cap is the worker's. CPU-bound: run it in `spawn_blocking`.
+/// `check_envelope`, with a `cast_at` at most `CLOCK_SKEW` ahead of `now` (unix seconds), on
+/// every envelope, then in-batch duplicates (DuplicatePackage, ReusedNonce) in order, so the
+/// outcome does not depend on the thread count. `census` is `None` in CSP mode; the voter cap is
+/// the worker's. CPU-bound: run it in `spawn_blocking`.
 pub fn admit_owned(
     params: &ElectionParams,
     census: Option<&Census>,
     validator: &dyn BallotValidator,
     envelopes: Vec<BallotEnvelope>,
+    now: u64,
 ) -> Result<AdmittedBatch, Vec<(u32, AdmissionError)>> {
-    let checked = check_all(params, census, validator, &envelopes);
+    let checked = check_all(params, census, validator, &envelopes, now);
     let mut errors = Vec::new();
     let mut batch = AdmittedBatch::with_capacity(envelopes.len());
     let mut seen_digests = HashSet::new();
@@ -169,6 +171,7 @@ fn check_all(
     census: Option<&Census>,
     validator: &dyn BallotValidator,
     envelopes: &[BallotEnvelope],
+    now: u64,
 ) -> Vec<Checked> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = cores
@@ -184,7 +187,7 @@ fn check_all(
             let Some(e) = envelopes.get(i) else {
                 return done;
             };
-            done.push((i, check_one(params, census, validator, e)));
+            done.push((i, check_one(params, census, validator, e, now)));
         }
     };
     let mut all = std::thread::scope(|s| {
@@ -206,8 +209,12 @@ fn check_one(
     census: Option<&Census>,
     validator: &dyn BallotValidator,
     env: &BallotEnvelope,
+    now: u64,
 ) -> Checked {
-    let e = check_envelope(params, census, validator, env)?;
+    let e = check_eligibility(params, census, env)?;
+    check_cast_at(e.package.cast_at, now)?;
+    check_proof(params, validator, &e, env.validity_proof.as_deref())
+        .map_err(|_| AdmissionError::InvalidProof)?;
     Ok((e.digest, e.package.voter_id, e.package.nonce))
 }
 
@@ -252,9 +259,9 @@ mod tests {
             .collect();
         let one: Vec<_> = envs
             .iter()
-            .map(|e| check_one(&params, None, &NoProofValidator, e))
+            .map(|e| check_one(&params, None, &NoProofValidator, e, 0))
             .collect();
-        assert_eq!(check_all(&params, None, &NoProofValidator, &envs), one);
+        assert_eq!(check_all(&params, None, &NoProofValidator, &envs, 0), one);
     }
 
     #[test]

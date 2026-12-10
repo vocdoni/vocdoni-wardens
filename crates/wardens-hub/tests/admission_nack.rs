@@ -297,12 +297,7 @@ async fn a_valid_complaint_rejects_once_and_later_ones_are_not_stored() {
     s.nack(1, &[&b[1]]);
     s.submit(&b).await.expect("commits");
     let eid = s.org.eid();
-    let complaint = |index: u8| WardenToHub::Complaint {
-        election_id: eid,
-        index,
-        digest: d(&b[1]),
-        proof: blob(&[index]),
-    };
+    let complaint = |index: u8| upload(eid, index, d(&b[1]), blob(&[index]));
     assert_eq!(
         s.c.wardens[0].send_initiated(complaint(1)).await,
         Some(HubToWarden::Ok)
@@ -470,12 +465,7 @@ async fn the_hub_checks_an_uploaded_complaint_in_bounded_time() {
     let eid = s.org.eid();
     let t = Instant::now();
     for e in &b {
-        let up = WardenToHub::Complaint {
-            election_id: eid,
-            index: 1,
-            digest: d(e),
-            proof: blob(&vec![0; 1 << 20]),
-        };
+        let up = upload(eid, 1, d(e), blob(&vec![0; 1 << 20]));
         assert_eq!(
             s.c.wardens[0].send_initiated(up).await,
             Some(HubToWarden::Ok)
@@ -520,12 +510,7 @@ async fn late_proofs_reverse_strikes_and_exclude_at_the_freeze_while_a_liar_stay
     );
     // Warden 1's proofs land: its strikes are reversed and its NACKs hold again.
     let eid = s.org.eid();
-    let complaint = |e: &BallotEnvelope| WardenToHub::Complaint {
-        election_id: eid,
-        index: 1,
-        digest: d(e),
-        proof: blob(&d(e)),
-    };
+    let complaint = |e: &BallotEnvelope| upload(eid, 1, d(e), blob(&d(e)));
     for e in [&a1, &a2, &x] {
         let r = s.c.wardens[0].send_initiated(complaint(e)).await;
         assert_eq!(r, Some(HubToWarden::Ok));
@@ -756,12 +741,7 @@ async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
         })
         .await;
     assert!(offered.is_some(), "re-admission offer");
-    let up = WardenToHub::Complaint {
-        election_id: s.org.eid(),
-        index: 1,
-        digest: d(&b[1]),
-        proof: blob(&[1]),
-    };
+    let up = upload(s.org.eid(), 1, d(&b[1]), blob(&[1]));
     assert_eq!(
         s.c.wardens[0].send_initiated(up).await,
         Some(HubToWarden::Ok)
@@ -810,12 +790,7 @@ async fn a_voter_with_rejected_packages_is_refused() {
     s.nack(0, &[&p1]);
     s.nack(1, &[&p1]);
     assert!(s.submit(std::slice::from_ref(&p1)).await.is_err(), "held");
-    let up = WardenToHub::Complaint {
-        election_id: s.org.eid(),
-        index: 1,
-        digest: d(&p1),
-        proof: blob(&[1]),
-    };
+    let up = upload(s.org.eid(), 1, d(&p1), blob(&[1]));
     assert_eq!(
         s.c.wardens[0].send_initiated(up).await,
         Some(HubToWarden::Ok)
@@ -1245,12 +1220,7 @@ async fn a_package_reusing_a_quarantined_nonce_is_refused() {
     let e = s.submit(std::slice::from_ref(&p2)).await.unwrap_err();
     assert_eq!(e.batch_errors, reused);
     // Still refused once p1 is rejected by a complaint.
-    let up = WardenToHub::Complaint {
-        election_id: s.org.eid(),
-        index: 1,
-        digest: d(&p1),
-        proof: blob(&[1]),
-    };
+    let up = upload(s.org.eid(), 1, d(&p1), blob(&[1]));
     assert_eq!(
         s.c.wardens[0].send_initiated(up).await,
         Some(HubToWarden::Ok)

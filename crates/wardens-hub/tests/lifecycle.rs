@@ -418,7 +418,7 @@ async fn restart_in_closing_and_tallying_resends_stored_bytes() {
     let m: ManifestResponse = c.http.get_ok(&routes::manifest(&org.eid())).await;
     let close_sig = c.http.info(&org.eid()).await.close_sig;
     org.params
-        .verify_close_sig(close_sig.as_deref().unwrap())
+        .verify_close(close_sig.as_ref().unwrap(), None)
         .unwrap();
     assert_eq!(
         encode(&HubToWarden::TallyStart {

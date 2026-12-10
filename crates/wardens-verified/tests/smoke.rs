@@ -90,9 +90,16 @@ fn bad_ballot(
     let p = circuit.params();
     let lanes = p.packing().pack(&p.mode, votes, weight).expect("pack");
     let vid = voter_id(sk.public_key().as_bytes());
-    let (mut bytes, witness) =
-        build_package_with_witness(keys, circuit.matrix(), &vid, weight, &lanes, rng)
-            .expect("package");
+    let (mut bytes, witness) = build_package_with_witness(
+        keys,
+        circuit.matrix(),
+        &vid,
+        weight,
+        keys.params.start,
+        &lanes,
+        rng,
+    )
+    .expect("package");
     let (ct, _) = keys.eks[0].encaps(rng);
     let r = PackageLayout::new(&p.wardens).ct_range(1).expect("index");
     bytes[r].copy_from_slice(ct.as_bytes());
@@ -347,7 +354,16 @@ async fn binaries_run_a_verified_election() {
     let mut envelopes: Vec<BallotEnvelope> = (0..2)
         .map(|i| {
             let (sk, weight) = &voters[i];
-            build_ballot(&circuit, &keys, sk, &votes[i], *weight, &mut rng).expect("ballot")
+            build_ballot(
+                &circuit,
+                &keys,
+                sk,
+                &votes[i],
+                *weight,
+                keys.params.start,
+                &mut rng,
+            )
+            .expect("ballot")
         })
         .collect();
     let (sk, weight) = &voters[2];
@@ -377,10 +393,14 @@ async fn binaries_run_a_verified_election() {
     let cv = WardensComplaintVerifier;
     verify_rejection(&keys, &envelopes[2].package, index, &proof, &cv).expect("rejection verifies");
 
-    let organizer_sig = sign_close(&eid, &e.organizer, &mut os_rng()).expect("sign close");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let close = sign_close(&eid, now, &e.organizer, &mut os_rng()).expect("sign close");
     let close = CloseElection {
         election_id: eid,
-        organizer_sig,
+        close,
     };
     client.close(&close).await.expect("close");
     let r = wait_until("terminal", Duration::from_secs(180), || async move {

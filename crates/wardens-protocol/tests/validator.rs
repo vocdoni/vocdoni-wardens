@@ -40,7 +40,16 @@ fn batch(n: usize) -> (ElectionParams, Census, Vec<BallotEnvelope>) {
         .iter()
         .map(|v| {
             let vid = voter_id(v.public_key().as_bytes());
-            let pkg = build_package(&f.verified, &f.matrix, &vid, 1, &[1], &mut f.rng).unwrap();
+            let pkg = build_package(
+                &f.verified,
+                &f.matrix,
+                &vid,
+                1,
+                f.verified.params.start,
+                &[1],
+                &mut f.rng,
+            )
+            .unwrap();
             let mut env = BallotEnvelope::sign(pkg, v, &mut f.rng).unwrap();
             env.validity_proof = Some(vec![1u8]);
             env

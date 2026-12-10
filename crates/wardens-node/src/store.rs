@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS packages (
     voter_id    BLOB NOT NULL,
     status      TEXT CHECK (status IN ('ok', 'bad_transport')), -- NULL until opened
     nonce       BLOB,                             -- header nonce; NULL if the bytes are too short
+    cast_at     INTEGER NOT NULL,                 -- header cast_at; 0 if the bytes are too short
     PRIMARY KEY (election_id, batch_no, position),
     FOREIGN KEY (election_id, batch_no) REFERENCES batches(election_id, batch_no) ON DELETE CASCADE
 ) STRICT;
@@ -190,7 +191,7 @@ pub enum StoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 9;
+pub const NODE_SCHEMA_VERSION: i64 = 10;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
 /// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration).
@@ -518,6 +519,8 @@ pub struct PackageRow {
     pub voter_id: VoterId,
     /// `None` for bytes too short to hold the header (they never parse).
     pub nonce: Option<[u8; 32]>,
+    /// The header's `cast_at`; 0 for bytes too short to hold the header.
+    pub cast_at: u64,
     pub bytes: Vec<u8>,
 }
 
@@ -769,7 +772,7 @@ pub fn secrets_destroyed(conn: &Connection, eid: &ElectionId) -> Result<bool, St
 }
 
 /// Elections not yet recorded destroyed whose `end_time` is before `horizon`
-/// (`now - max_tally_deadline`): their seeds are past the retention deadline (D8).
+/// (`now - MAX_TALLY_DEADLINE`): their seeds are past the retention deadline (D8).
 pub fn expired_elections(conn: &Connection, horizon: u64) -> Result<Vec<ElectionId>, StoreError> {
     let horizon = i64::try_from(horizon).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(
@@ -919,8 +922,8 @@ fn insert_batch(
         ],
     )?;
     let mut meta = tx.prepare_cached(
-        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, nonce)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, cast_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
     let mut blob = tx.prepare_cached(
         "INSERT INTO package_blobs (election_id, batch_no, position, bytes) VALUES (?1, ?2, ?3, ?4)",
@@ -933,7 +936,8 @@ fn insert_batch(
             pos,
             p.digest.as_slice(),
             p.voter_id.as_slice(),
-            p.nonce.as_ref().map(|x| x.as_slice())
+            p.nonce.as_ref().map(|x| x.as_slice()),
+            i64::try_from(p.cast_at).unwrap_or(i64::MAX)
         ])?;
         blob.execute(params![eid.as_slice(), n, pos, p.bytes])?;
     }
@@ -1307,7 +1311,7 @@ pub fn logged_packages(
     eid: &ElectionId,
 ) -> Result<Vec<(LoggedPackage, Option<Status>)>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT p.batch_no, p.position, p.voter_id, p.pkg_digest, p.status
+        "SELECT p.batch_no, p.position, p.voter_id, p.pkg_digest, p.status, p.cast_at
          FROM packages p JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
          WHERE p.election_id = ?1 AND b.committed = 1
          ORDER BY p.batch_no, p.position",
@@ -1319,17 +1323,19 @@ pub fn logged_packages(
             r.get::<_, Vec<u8>>(2)?,
             r.get::<_, Vec<u8>>(3)?,
             r.get::<_, Option<String>>(4)?,
+            r.get::<_, i64>(5)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (batch_no, position, voter, digest, status) = row?;
+        let (batch_no, position, voter, digest, status, cast_at) = row?;
         out.push((
             LoggedPackage {
                 batch_no,
                 position,
                 voter_id: to32(voter, "voter_id")?,
                 digest: to32(digest, "pkg_digest")?,
+                cast_at: u64::try_from(cast_at).map_err(|_| StoreError::Corrupt("cast_at"))?,
             },
             Status::parse(status)?,
         ));
@@ -1390,7 +1396,8 @@ pub fn queue_complaints(
 
 /// Up to `limit` pending complaints due at `now`: those of committed packages first, in log
 /// order (the Ready needs them), then those of quarantined ones. A complaint whose voter has a
-/// later committed package is marked `skipped` instead: only final packages are ever listed.
+/// committed package of higher rank (`LoggedPackage::rank`) is marked `skipped` instead: only
+/// final packages are ever listed.
 pub fn due_complaints(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1403,8 +1410,8 @@ pub fn due_complaints(
          WHERE election_id = ?1 AND state = 'pending' AND EXISTS (
             SELECT 1 FROM packages p JOIN packages later
               ON later.election_id = p.election_id AND later.voter_id = p.voter_id
-             AND (later.batch_no > p.batch_no
-                  OR (later.batch_no = p.batch_no AND later.position > p.position))
+             AND (later.cast_at, later.batch_no, later.position)
+                 > (p.cast_at, p.batch_no, p.position)
             JOIN batches b ON b.election_id = later.election_id AND b.batch_no = later.batch_no
             WHERE p.election_id = complaints.election_id AND p.batch_no = complaints.batch_no
               AND p.position = complaints.position AND b.committed = 1)",

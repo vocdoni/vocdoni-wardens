@@ -12,7 +12,7 @@ use crate::harness::*;
 
 /// Offset of `voter_id` and of warden 1's `t0` (after `ct_1`) in a CanonicalPackage.
 const VOTER_ID_AT: usize = 1 + 32;
-const T0_AT: usize = 97 + 1088;
+const T0_AT: usize = wardens_protocol::package::HEADER_LEN + 1088;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac_e11_admission_specific_errors() {
@@ -35,7 +35,6 @@ async fn ac_e11_admission_specific_errors() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
-                max_tally_deadline: Duration::from_secs(24 * 3600),
             },
         ),
     )
@@ -126,6 +125,17 @@ async fn ac_e11_admission_specific_errors() {
         reject(vec![resign(pkg, 5)]).await,
         vec![(0, AdmissionError::Malformed)]
     );
+
+    // A signed `cast_at` before `start`, or further ahead of the hub's clock than CLOCK_SKEW.
+    use wardens_protocol::package::CLOCK_SKEW;
+    for at in [e.params.start - 1, now_s() + CLOCK_SKEW + 60] {
+        let env = build_ballot_cast_at(&e.keys, 5, vec![1], at).await;
+        assert_eq!(
+            reject(vec![env]).await,
+            vec![(0, AdmissionError::CastAtOutOfWindow)],
+            "{at}"
+        );
+    }
 
     // Wrong election id.
     let mut pkg = fresh(5).package;

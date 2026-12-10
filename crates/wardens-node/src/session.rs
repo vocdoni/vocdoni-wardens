@@ -834,7 +834,7 @@ async fn reconcile_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
 pub const EXPIRY_POLL: Duration = Duration::from_secs(5);
 
 /// D8 hard expiry on its own task: it never waits behind an election queue, so a busy or
-/// flooded election cannot keep a seed past `end + max_tally_deadline` (SPEC.md "Secret
+/// flooded election cannot keep a seed past `end + MAX_TALLY_DEADLINE` (SPEC.md "Secret
 /// lifecycle").
 async fn expiry_timer<A: HubApi + 'static>(sh: Arc<Shared<A>>) {
     loop {

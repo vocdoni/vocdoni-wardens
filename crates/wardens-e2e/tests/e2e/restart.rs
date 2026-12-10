@@ -36,7 +36,6 @@ async fn ac_e08_hub_and_warden_restart_mid_election() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
-                max_tally_deadline: Duration::from_secs(24 * 3600),
             },
         ),
     )
@@ -217,7 +216,6 @@ async fn ac_e19_hub_killed_in_closing_and_tallying() {
                     nack_grace: Duration::from_millis(300),
                     reconnect_grace: Duration::from_secs(2),
                     progress_stall: Duration::from_secs(60),
-                    max_tally_deadline: Duration::from_secs(24 * 3600),
                 },
             )
         },
@@ -335,7 +333,6 @@ async fn restart_republishes_the_same_partial() {
                 nack_grace: Duration::from_millis(300),
                 reconnect_grace: Duration::from_secs(2),
                 progress_stall: Duration::from_secs(60),
-                max_tally_deadline: Duration::from_secs(24 * 3600),
             },
         ),
     )

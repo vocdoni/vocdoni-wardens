@@ -44,12 +44,52 @@ fn counted_set_fails_over_the_voter_cap() {
 }
 
 fn lp(batch_no: u32, position: u32, voter: u8, digest: u8) -> LoggedPackage {
+    lp_at(batch_no, position, voter, digest, 0)
+}
+
+fn lp_at(batch_no: u32, position: u32, voter: u8, digest: u8, cast_at: u64) -> LoggedPackage {
     LoggedPackage {
         batch_no,
         position,
         voter_id: [voter; 32],
         digest: [digest; 32],
+        cast_at,
     }
+}
+
+/// ADV-04: a ballot cast at 100 but held back and logged after the voter's ballot cast at 200
+/// does not become final; the later-cast one counts wherever it sits in the log.
+#[test]
+fn select_highest_cast_at_over_log_order() {
+    let log = vec![lp_at(0, 0, 1, 11, 200), lp_at(3, 0, 1, 10, 100)];
+    let c = select_counted(&log, &BTreeSet::new());
+    assert_eq!(c.iter().map(|p| p.digest[0]).collect::<Vec<_>>(), vec![11]);
+    assert_eq!(
+        final_digests(&params(100), &log).unwrap(),
+        [[11u8; 32]].into_iter().collect()
+    );
+    // Excluding the later-cast final one restores nothing, as with log order.
+    let x: BTreeSet<_> = [[11u8; 32]].into_iter().collect();
+    assert!(select_counted(&log, &x).is_empty());
+}
+
+/// Equal `cast_at`: the later log position wins, batch first, then position.
+#[test]
+fn select_equal_cast_at_falls_back_to_log_order() {
+    let log = vec![
+        lp_at(1, 0, 1, 12, 50),
+        lp_at(0, 3, 1, 11, 50),
+        lp_at(1, 1, 2, 21, 70),
+        lp_at(1, 2, 2, 22, 70),
+        lp_at(0, 0, 2, 20, 70),
+    ];
+    let c = select_counted(&log, &BTreeSet::new());
+    assert_eq!(
+        c.iter().map(|p| p.digest[0]).collect::<Vec<_>>(),
+        vec![12, 22]
+    );
+    assert!(lp_at(0, 1, 1, 0, 9).rank() > lp_at(0, 0, 1, 0, 9).rank());
+    assert!(lp_at(0, 0, 1, 0, 10).rank() > lp_at(9, 9, 1, 0, 9).rank());
 }
 
 #[test]

@@ -15,11 +15,12 @@ use wardens_crypto::Fp;
 use wardens_crypto::lattice::{Matrix, Opening, OpeningSum};
 use wardens_crypto::{Digest, KemDecapsKey, os_rng};
 use wardens_protocol::ElectionId;
-use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry};
+use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry, sign_upload};
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::parse_package;
+use wardens_protocol::params::SignedClose;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
     Abstain, ExclusionReport, ExclusionSet, FinalManifest, LoggedPackage, PartialResult,
@@ -324,12 +325,8 @@ fn ready_or_progress(
         }
         locked(&core.proving_at_close).insert(eid);
         core.kick_prover(eid);
-        return Ok(WardenToHub::Progress(ReadyProgress {
-            election_id: eid,
-            index,
-            manifest_head: manifest.manifest_head,
-            remaining: missing,
-        }));
+        let p = ReadyProgress::create(manifest, index, missing, &core.sk, &mut os_rng())?;
+        return Ok(WardenToHub::Progress(p));
     }
     // Kept in `proving_at_close` until the hub holds every listed complaint (`missing_uploads`).
     if entries.is_empty() {
@@ -383,13 +380,14 @@ impl<A: HubApi> Node<A> {
         blocking(move || core.open_unopened(&eid, None)).await
     }
 
-    /// Accepts the close of `m`'s election once (D7.8 rule 2): only with the organizer's close
-    /// signature or from `params.end - CLOSE_SKEW` on, and only for a manifest this warden's
-    /// log reaches, so a refused request binds nothing. A later different manifest halts.
+    /// Accepts the close of `m`'s election once (D7.8 rule 2): only with the organizer's close,
+    /// issued from `start` on (SPEC.md "Close"), or from `params.end - CLOSE_SKEW` on, and only
+    /// for a manifest this warden's log reaches, so a refused request binds nothing. A later
+    /// different manifest halts.
     async fn accept_close(
         &self,
         m: &FinalManifest,
-        close_sig: Option<&[u8]>,
+        close_sig: Option<&SignedClose>,
     ) -> Result<ElectionRow, NodeError> {
         let eid = m.election_id;
         let (row, bound) = self
@@ -408,10 +406,11 @@ impl<A: HubApi> Node<A> {
             ));
         }
         if !bound {
-            let (params, sig) = (row.params.clone(), close_sig.map(<[u8]>::to_vec));
-            let signed =
-                blocking(move || Ok(sig.is_some_and(|s| params.verify_close_sig(&s).is_ok())))
-                    .await?;
+            let (params, sig, now) = (row.params.clone(), close_sig.cloned(), now_secs());
+            let signed = blocking(move || {
+                Ok(sig.is_some_and(|s| params.verify_close(&s, Some(now)).is_ok()))
+            })
+            .await?;
             if !signed && now_secs().saturating_add(CLOSE_SKEW) < row.end_time {
                 return Err(NodeError::refused(
                     ErrorCode::InvalidState,
@@ -460,7 +459,7 @@ impl<A: HubApi> Node<A> {
     pub(crate) async fn on_tally_start(
         &self,
         m: &FinalManifest,
-        close_sig: Option<&[u8]>,
+        close_sig: Option<&SignedClose>,
     ) -> Result<Outcome, NodeError> {
         let eid = m.election_id;
         let row = self.accept_close(m, close_sig).await?;
@@ -677,15 +676,22 @@ impl<A: HubApi> Node<A> {
                 Ok((index, store::complaint_proof(c, &id, &digest)?))
             })
             .await?;
-        Ok(match found {
-            (Some(index), Some(proof)) => Some(WardenToHub::Complaint {
+        let (Some(index), Some(proof)) = found else {
+            return Ok(None);
+        };
+        // Signed, so the hub refuses this warden only on its own word (ADV-05).
+        let core = self.core.clone();
+        blocking(move || {
+            let sig = sign_upload(&id, index, &digest, &proof, &core.sk, &mut os_rng())?;
+            Ok(Some(WardenToHub::Complaint {
                 election_id: id,
                 index,
                 digest,
                 proof,
-            }),
-            _ => None,
+                sig,
+            }))
         })
+        .await
     }
 
     /// The hub's freeze request: its summary and each Ready fetched on its own, once the

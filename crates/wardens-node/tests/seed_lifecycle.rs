@@ -1,5 +1,5 @@
 //! Seed lifecycle at the warden (SPEC.md "Secret lifecycle", "Custody"): a live election whose
-//! seed file is missing gets no ack, and past `end + max_tally_deadline` no seed use starts and
+//! seed file is missing gets no ack, and past `end + MAX_TALLY_DEADLINE` no seed use starts and
 //! the seed is destroyed by `expire_due`, whatever else the node is doing.
 mod common;
 
@@ -54,20 +54,22 @@ async fn past_the_retention_deadline_no_seed_use_starts_and_expiry_destroys_it()
     h.commit(vec![b]).await;
     h.node.idle().await;
     let eid = h.e.eid();
-    // The test retention is 1 s after `end`: `end` 30 s ago is inside the voting window's
-    // close skew but past the retention deadline.
-    let end = now() - 30;
+    // `end` 30 s past the retention deadline `end + MAX_TALLY_DEADLINE`.
+    let end = expired_end(30);
     h.db()
-        .execute("UPDATE elections SET end_time = ?1", [end as i64])
+        .execute("UPDATE elections SET end_time = ?1", [end])
         .unwrap();
     assert!(read_node_seed(&h.dir, &eid).is_some(), "not destroyed yet");
     let batch = vec![h.ballot(1, &[1])];
     let (code, detail) = err(h.node.handle_push(h.offer(1, h.head, &batch)).await);
     assert_eq!(code, ErrorCode::InvalidState, "{detail}");
-    assert!(detail.contains("max_tally_deadline"), "{detail}");
     assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 1);
 
-    assert_eq!(h.node.next_expiry().unwrap(), Some(end + 2));
+    let retention = wardens_protocol::params::MAX_TALLY_DEADLINE as i64;
+    assert_eq!(
+        h.node.next_expiry().unwrap(),
+        Some((end + retention + 1) as u64)
+    );
     assert_eq!(h.node.expire_due().unwrap(), vec![eid]);
     assert!(read_node_seed(&h.dir, &eid).is_none(), "seed destroyed");
     assert_eq!(

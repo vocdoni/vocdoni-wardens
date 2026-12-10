@@ -50,7 +50,8 @@ use wardens_protocol::package::{
     BallotEnvelope, PACKAGE_VERSION, Package, PackageLayout, check_share, parse_package,
 };
 use wardens_protocol::params::{
-    Census, CensusEntry, ElectionParams, Eligibility, MAX_CENSUS_WEIGHT, TrustedWardens, warden_id,
+    Census, CensusEntry, ElectionParams, Eligibility, MAX_CENSUS_WEIGHT, MAX_TALLY_DEADLINE,
+    TrustedWardens, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::LoggedPackage;
@@ -375,10 +376,9 @@ impl Core {
         });
     }
 
-    /// The seed retention deadline (D8): `end + max_tally_deadline`, in unix seconds.
+    /// The seed retention deadline (D8): `end + MAX_TALLY_DEADLINE`, in unix seconds.
     pub(crate) fn seed_deadline(&self, row: &ElectionRow) -> u64 {
-        row.end_time
-            .saturating_add(self.timeouts.max_tally_deadline.as_secs())
+        row.end_time.saturating_add(MAX_TALLY_DEADLINE)
     }
 
     /// Past the retention deadline no seed use may start, whether or not the file is gone yet.
@@ -392,7 +392,7 @@ impl Core {
         if self.seed_expired(row) {
             return Err(NodeError::refused(
                 ErrorCode::InvalidState,
-                "past end + max_tally_deadline; the seed is not used",
+                "past end + MAX_TALLY_DEADLINE; the seed is not used",
             ));
         }
         let eid = row.election_id;
@@ -430,10 +430,10 @@ impl Core {
     /// Destroys the seed of every election past its retention deadline (D8), however busy its
     /// queue is; returns the elections destroyed.
     pub(crate) fn expire_due(&self) -> Result<Vec<ElectionId>, NodeError> {
-        let horizon = now_secs().saturating_sub(self.timeouts.max_tally_deadline.as_secs());
+        let horizon = now_secs().saturating_sub(MAX_TALLY_DEADLINE);
         let due = self.with_db(|c| store::expired_elections(c, horizon))?;
         for eid in &due {
-            tracing::warn!(election = %hex32(eid), "past end + max_tally_deadline; destroying seed");
+            tracing::warn!(election = %hex32(eid), "past end + MAX_TALLY_DEADLINE; destroying seed");
             self.destroy_election(eid, None)?;
         }
         Ok(due)
@@ -442,8 +442,7 @@ impl Core {
     /// When [`Core::expire_due`] has work next: the earliest retention deadline still pending.
     pub(crate) fn next_expiry(&self) -> Result<Option<u64>, NodeError> {
         let end = self.with_db(|c| store::earliest_live_end(c))?;
-        let mtd = self.timeouts.max_tally_deadline.as_secs();
-        Ok(end.map(|e| e.saturating_add(mtd).saturating_add(1)))
+        Ok(end.map(|e| e.saturating_add(MAX_TALLY_DEADLINE).saturating_add(1)))
     }
 
     /// Starts the background prover of `eid` (or asks the running one for another pass). It
@@ -906,7 +905,7 @@ impl<A: HubApi> Node<A> {
                 manifest,
                 close_sig,
             } => self
-                .on_tally_start(&manifest, close_sig.as_deref())
+                .on_tally_start(&manifest, close_sig.as_ref())
                 .await
                 .map(|o| (o, None)),
             HubToWarden::ExclusionSet { set } => {

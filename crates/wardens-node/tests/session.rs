@@ -139,7 +139,6 @@ fn config(name: &str, hub_url: String) -> WardenConfig {
         backoff_min: Duration::from_millis(50),
         backoff_max: Duration::from_millis(200),
         reconcile_interval: Duration::from_secs(3600),
-        max_tally_deadline: Duration::from_secs(3600),
         http_timeout: Duration::from_secs(5),
         ..NodeTimeouts::default()
     };
@@ -356,7 +355,7 @@ async fn inject_push_runs_through_the_election_queue() {
     handle.kill().await;
 }
 
-/// Moves every election of the warden past `end + max_tally_deadline`, so a terminal push
+/// Moves every election of the warden past `end + MAX_TALLY_DEADLINE`, so a terminal push
 /// destroys its seed without a close accepted first.
 #[cfg(feature = "test-hooks")]
 fn past_retention(dir: &std::path::Path) {
@@ -488,7 +487,7 @@ async fn hanging_http_server() -> String {
     url
 }
 
-/// SPEC.md "Secret lifecycle": the seed goes at `end + max_tally_deadline` even while the
+/// SPEC.md "Secret lifecycle": the seed goes at `end + MAX_TALLY_DEADLINE` even while the
 /// election's queue is stuck behind a hub call that does not answer.
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
