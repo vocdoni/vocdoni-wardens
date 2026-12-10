@@ -247,6 +247,13 @@ impl<A: HubApi> Node<A> {
             Ok(rows)
         })
         .await?;
+        // A replay of a stored package is refused before anything is opened, NACKed or queued
+        // for a complaint (SPEC.md "Admission-time complaints").
+        let rows2 = rows.clone();
+        self.core
+            .db(move |c| store::check_offer_replay(c, &eid, n, &rows2))
+            .await
+            .inspect_err(|e| self.core.count_refusal(e))?;
         // Verified elections: every package must open here before anything is acked; the ones
         // that do not are NACKed, kept to prove their complaint, and nothing is stored.
         let opened = if row.params.verified() {

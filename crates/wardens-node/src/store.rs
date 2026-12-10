@@ -962,6 +962,52 @@ fn check_unique(
     Ok(())
 }
 
+/// Run before any package of an offer for batch `n` is opened (SPEC.md "Admission-time
+/// complaints"): refuses a package whose digest is stored in another batch, or whose
+/// `(voter_id, nonce)` is stored under another digest in any batch, `n`'s pending entry
+/// included. Opening such a replay could publish, in its complaint, the seed of the stored one.
+pub fn check_offer_replay(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+    packages: &[PackageRow],
+) -> Result<(), StoreError> {
+    let mut by_digest = conn.prepare_cached(
+        "SELECT 1 FROM packages WHERE election_id = ?1 AND pkg_digest = ?2 AND batch_no != ?3",
+    )?;
+    let mut by_nonce = conn.prepare_cached(
+        "SELECT 1 FROM packages
+         WHERE election_id = ?1 AND voter_id = ?2 AND nonce = ?3 AND pkg_digest != ?4",
+    )?;
+    let (mut digests, mut nonces) = (BTreeSet::new(), BTreeSet::new());
+    for (pos, p) in packages.iter().enumerate() {
+        let position = u32::try_from(pos).map_err(|_| StoreError::Corrupt("position"))?;
+        if !digests.insert(p.digest)
+            || by_digest.exists(params![eid.as_slice(), p.digest.as_slice(), n])?
+        {
+            return Err(StoreError::Duplicate {
+                position,
+                what: "package digest",
+            });
+        }
+        if let Some(nonce) = &p.nonce
+            && (!nonces.insert((p.voter_id, *nonce))
+                || by_nonce.exists(params![
+                    eid.as_slice(),
+                    p.voter_id.as_slice(),
+                    nonce.as_slice(),
+                    p.digest.as_slice()
+                ])?)
+        {
+            return Err(StoreError::Duplicate {
+                position,
+                what: "(voter_id, nonce)",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Distinct voter ids of batches `0..n`, as stored with batch `n - 1`, which must be committed
 /// here: a batch is only stored after the one before it, so the cap never counts a pending one.
 fn voters_below(
