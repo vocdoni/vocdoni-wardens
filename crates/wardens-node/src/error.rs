@@ -53,6 +53,7 @@ impl NodeError {
             NodeError::Store(StoreError::Duplicate { .. } | StoreError::VoterCap { .. }) => {
                 ErrorCode::BatchRejected
             }
+            NodeError::Store(StoreError::ValidatedFull { .. }) => ErrorCode::Busy,
             _ => ErrorCode::Internal,
         }
     }

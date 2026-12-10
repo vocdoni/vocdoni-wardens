@@ -1791,6 +1791,113 @@ async fn a_late_readmission_of_packages_validated_before_the_deadline_is_acked()
     assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 0);
 }
 
+/// SPEC.md "Admission-time complaints": a package the hub resolves as rejected or superseded
+/// leaves the validated set, and with the set full an offer is refused (`Busy`), nothing of it
+/// stored or recorded: no package is acked without the record of its late re-admission.
+#[tokio::test]
+async fn a_full_validated_set_refuses_the_offer_and_resolution_frees_room() {
+    let mut h = Harness::new("validated_full", election(&[0, 1, 2], 2, 2, 1, 4, 95));
+    h.ready().await;
+    let (a, b) = (h.ballot(0, &[1]), h.ballot(1, &[1]));
+    let r = h
+        .node
+        .handle_push(h.offer(0, h.head, std::slice::from_ref(&a)))
+        .await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 1);
+    let resolved = |d| HubToWarden::QuarantineResolved {
+        election_id: h.e.eid(),
+        digests: vec![d],
+    };
+    let r = h.node.handle_push(resolved(pkg_digest(&a))).await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+    assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 0, "resolved");
+    // Fill the set with packages validated in other offers.
+    let cap = wardens_node::store::MIN_VALIDATED;
+    {
+        let mut db = h.db();
+        let tx = db.transaction().unwrap();
+        for i in 0..cap {
+            let mut d = [0xEEu8; 32];
+            d[..8].copy_from_slice(&i.to_be_bytes());
+            tx.execute(
+                "INSERT INTO validated (election_id, pkg_digest) VALUES (?1, ?2)",
+                rusqlite::params![h.e.eid().as_slice(), d.as_slice()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let offer_b = h.offer(0, h.head, std::slice::from_ref(&b));
+    let r = h.node.handle_push(offer_b.clone()).await;
+    assert_eq!(err_code(r), ErrorCode::Busy);
+    let stored_b = format!(
+        "SELECT COUNT(*) FROM packages WHERE pkg_digest = x'{}'",
+        hex32(&pkg_digest(&b))
+    );
+    assert_eq!(h.count(&stored_b), 0, "nothing stored");
+    assert_eq!(h.count("SELECT COUNT(*) FROM validated"), cap as i64);
+    // A resolution frees room: the same offer is acked and recorded.
+    let mut first = [0xEEu8; 32];
+    first[..8].copy_from_slice(&0u64.to_be_bytes());
+    assert_eq!(
+        h.node.handle_push(resolved(first)).await,
+        Some(WardenToHub::Ok)
+    );
+    let r = h.node.handle_push(offer_b).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    assert_eq!(h.count(&stored_b), 1);
+    assert_eq!(h.count("SELECT COUNT(*) FROM validated"), cap as i64);
+}
+
+/// SPEC.md "Custody": deadline eligibility is judged when the session reads the offer. One read
+/// before `end + CLOSE_SKEW` and handled after it is validated in time, so its held package is
+/// re-admitted late, also after a restart; one read after it takes nothing new.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn an_offer_read_before_the_deadline_counts_as_in_time() {
+    let mut h = Harness::new("read_in_time", election(&[0, 1, 2], 2, 2, 1, 4, 96));
+    h.ready().await;
+    let (held, other, unseen) = (h.ballot(0, &[1]), h.ballot(1, &[1]), h.ballot(2, &[1]));
+    let skew = wardens_node::tally::CLOSE_SKEW;
+    let end = now() - skew - 5;
+    h.db()
+        .execute("UPDATE elections SET end_time = ?1", [end as i64])
+        .unwrap();
+    let both = [held.clone(), other.clone()];
+    let r = h
+        .node
+        .handle_push_received(h.offer(0, h.head, &both), end + skew - 1)
+        .await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    let r = h
+        .node
+        .handle_push_received(
+            h.offer(0, h.head, std::slice::from_ref(&unseen)),
+            end + skew + 1,
+        )
+        .await;
+    assert_eq!(
+        err_code(r),
+        ErrorCode::InvalidState,
+        "read after the deadline"
+    );
+    // The hub commits `other` without this warden; `held` is re-admitted after a restart.
+    h.commit_by_catch_up(vec![other]).await;
+    assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 1);
+    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    let r = h
+        .node
+        .handle_push(h.offer(1, h.head, std::slice::from_ref(&unseen)))
+        .await;
+    assert_eq!(err_code(r), ErrorCode::InvalidState);
+    let r = h
+        .node
+        .handle_push(h.offer(1, h.head, std::slice::from_ref(&held)))
+        .await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+}
+
 /// The re-offer cache holds the last offer's entries only, and only once they are bound to its
 /// `D_b`: offers with a wrong `D_b` and fresh envelope bytes add nothing, a re-offer of a subset
 /// shrinks it, and destruction drops it.

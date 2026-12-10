@@ -628,3 +628,51 @@ fn the_voter_cap_lookup_is_voter_first() {
         "{plan:?}"
     );
 }
+
+/// SPEC.md "Admission-time complaints": the validated set holds max(2^16, 4N) packages; a
+/// resolved package leaves it and frees its room, and an offer that would pass the cap records
+/// none of its packages and is refused.
+#[test]
+fn the_validated_set_is_capped_and_resolution_frees_room() {
+    assert_eq!(validated_cap(1), MIN_VALIDATED);
+    assert_eq!(validated_cap(1 << 15), 1 << 17);
+    let dir = tmpdir("validated_cap");
+    let eid = [8u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    let cap = MIN_VALIDATED;
+    let digest = |i: u64| {
+        let mut d = [0u8; 32];
+        d[..8].copy_from_slice(&i.to_be_bytes());
+        d
+    };
+    let record = |conn: &mut rusqlite::Connection, ds: &[[u8; 32]]| {
+        let tx = conn.transaction().unwrap();
+        record_validated(&tx, &eid, ds, cap)?;
+        tx.commit().unwrap();
+        Ok::<_, StoreError>(())
+    };
+    let full: Vec<[u8; 32]> = (0..cap).map(digest).collect();
+    record(&mut conn, &full).unwrap();
+    // Already recorded packages take no more room.
+    record(&mut conn, &full[..3]).unwrap();
+    let fresh = [digest(cap), digest(cap + 1)];
+    assert!(matches!(
+        record(&mut conn, &fresh),
+        Err(StoreError::ValidatedFull { cap: c }) if c == cap
+    ));
+    let held = |conn: &rusqlite::Connection| count(conn, "SELECT COUNT(*) FROM validated");
+    assert_eq!(held(&conn), cap as i64, "nothing of the refused offer");
+    resolve_quarantined(&mut conn, &eid, &full[..1]).unwrap();
+    assert!(
+        matches!(
+            record(&mut conn, &fresh),
+            Err(StoreError::ValidatedFull { .. })
+        ),
+        "one freed, two asked"
+    );
+    resolve_quarantined(&mut conn, &eid, &full[1..2]).unwrap();
+    record(&mut conn, &fresh).unwrap();
+    assert!(all_validated(&conn, &eid, &fresh).unwrap());
+    assert!(!all_validated(&conn, &eid, &full[..1]).unwrap());
+    assert_eq!(held(&conn), cap as i64);
+}

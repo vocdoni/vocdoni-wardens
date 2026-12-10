@@ -238,6 +238,7 @@ impl<A: HubApi> Node<A> {
         prev_head: Digest,
         d_b: Digest,
         envelopes: Vec<BallotEnvelope>,
+        received: u64,
     ) -> Handled {
         let row = self
             .core
@@ -251,8 +252,8 @@ impl<A: HubApi> Node<A> {
             ));
         }
         // SPEC.md "Custody": no ack outside the signed voting window, give or take the clock
-        // skew allowed for the close, so a hub cannot extend voting past `end`. After it only a
-        // re-admission of packages this warden validated before it is acked.
+        // skew allowed for the close, so a hub cannot extend voting past `end`. An offer read
+        // after it is acked only as a re-admission of packages validated here in time.
         let now = now_secs();
         if now.saturating_add(CLOSE_SKEW) < row.params.start {
             return Err(refused(
@@ -260,7 +261,7 @@ impl<A: HubApi> Node<A> {
                 "offer outside the voting window [start, end]",
             ));
         }
-        let late = now > row.end_time.saturating_add(CLOSE_SKEW);
+        let late = received > row.end_time.saturating_add(CLOSE_SKEW);
         check_batch_size(&envelopes)?;
         let k = u32::try_from(envelopes.len())
             .ok()
@@ -415,13 +416,16 @@ impl<A: HubApi> Node<A> {
         // A replay of a stored package is refused before anything is opened, NACKed or queued
         // for a complaint (SPEC.md "Admission-time complaints").
         let rows2 = rows.clone();
+        let cap = store::validated_cap(row.params.voter_cap());
         self.core
             .db(move |c| {
-                store::check_offer_replay(c, &eid, n, &rows2)?;
+                let tx = c.transaction()?;
+                store::check_offer_replay(&tx, &eid, n, &rows2)?;
                 if !late {
                     let digests: Vec<Digest> = rows2.iter().map(|r| r.digest).collect();
-                    store::record_validated(c, &eid, &digests)?;
+                    store::record_validated(&tx, &eid, &digests, cap)?;
                 }
+                tx.commit()?;
                 Ok(())
             })
             .await
