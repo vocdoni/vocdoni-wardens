@@ -54,9 +54,11 @@ async fn past_the_retention_deadline_no_seed_use_starts_and_expiry_destroys_it()
     h.commit(vec![b]).await;
     h.node.idle().await;
     let eid = h.e.eid();
-    // The test retention is 1 s after `end`: move `end` into the past.
+    // The test retention is 1 s after `end`: `end` 30 s ago is inside the voting window's
+    // close skew but past the retention deadline.
+    let end = now() - 30;
     h.db()
-        .execute("UPDATE elections SET end_time = 0", [])
+        .execute("UPDATE elections SET end_time = ?1", [end as i64])
         .unwrap();
     assert!(read_node_seed(&h.dir, &eid).is_some(), "not destroyed yet");
     let batch = vec![h.ballot(1, &[1])];
@@ -65,7 +67,7 @@ async fn past_the_retention_deadline_no_seed_use_starts_and_expiry_destroys_it()
     assert!(detail.contains("max_tally_deadline"), "{detail}");
     assert_eq!(h.count("SELECT COUNT(*) FROM acks"), 1);
 
-    assert_eq!(h.node.next_expiry().unwrap(), Some(2));
+    assert_eq!(h.node.next_expiry().unwrap(), Some(end + 2));
     assert_eq!(h.node.expire_due().unwrap(), vec![eid]);
     assert!(read_node_seed(&h.dir, &eid).is_none(), "seed destroyed");
     assert_eq!(

@@ -17,7 +17,8 @@ use wardens_protocol::{ElectionId, VoterId};
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
 use crate::store::{self, ElectionRow, PackageRow};
-use crate::{After, Core, Handled, Node, Outcome, blocking, check_one};
+use crate::tally::CLOSE_SKEW;
+use crate::{After, Core, Handled, Node, Outcome, blocking, check_one, now_secs};
 
 /// `voter_id` from the CanonicalPackage header (bytes 33..65). A package too short to hold one
 /// is stored with a zero id; it cannot parse, so it is `bad_transport` at every warden.
@@ -141,6 +142,17 @@ impl<A: HubApi> Node<A> {
             return Err(refused(
                 ErrorCode::InvalidState,
                 "offers are refused once the election is closing",
+            ));
+        }
+        // SPEC.md "Custody": no ack outside the signed voting window, give or take the clock
+        // skew allowed for the close, so a hub cannot extend voting past `end`.
+        let now = now_secs();
+        if now.saturating_add(CLOSE_SKEW) < row.params.start
+            || now > row.end_time.saturating_add(CLOSE_SKEW)
+        {
+            return Err(refused(
+                ErrorCode::InvalidState,
+                "offer outside the voting window [start, end]",
             ));
         }
         let k = u32::try_from(envelopes.len())

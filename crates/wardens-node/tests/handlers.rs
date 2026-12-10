@@ -1637,3 +1637,29 @@ async fn a_verified_ceremony_needs_the_validator_and_the_complaint_pair() {
     let r = node.handle_push(h.e.ceremony_request()).await;
     assert!(matches!(r, Some(WardenToHub::ElectionKey(_))), "{r:?}");
 }
+
+/// SPEC.md "Custody": a warden acks no offer after `end + CLOSE_SKEW`, so a hub that does not
+/// close cannot keep logging ballots past the signed end.
+#[tokio::test]
+async fn an_offer_after_the_voting_window_is_refused() {
+    let mut h = Harness::new("offer_after_end", election(&[0, 1, 2], 2, 2, 1, 3, 91));
+    let mut t = test_timeouts();
+    t.max_tally_deadline = std::time::Duration::from_secs(3600);
+    h.node =
+        wardens_node::Node::open(&h.dir, warden_sk(0), h.hub.clone(), trusted_all(), t).unwrap();
+    h.ready().await;
+    let set_end = |h: &Harness, end: u64| {
+        h.db()
+            .execute("UPDATE elections SET end_time = ?1", [end as i64])
+            .unwrap();
+    };
+    let batch = vec![h.ballot(0, &[1])];
+    set_end(&h, now() - 61 - 5);
+    let r = h.node.handle_push(h.offer(0, h.head, &batch)).await;
+    assert_eq!(err_code(r), ErrorCode::InvalidState);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+    // Within the skew it is still taken.
+    set_end(&h, now() - 30);
+    let r = h.node.handle_push(h.offer(0, h.head, &batch)).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+}
