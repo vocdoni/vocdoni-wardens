@@ -179,6 +179,18 @@ impl Voter {
         self.sign_ballot(keys, votes, weight, cast_at(&keys.params))
     }
 
+    /// Test hook: [`Voter::build_weighted_ballot`] cast at `cast_at` (unix seconds).
+    #[cfg(feature = "test-hooks")]
+    pub fn build_weighted_ballot_at(
+        &self,
+        keys: &VerifiedKeySet,
+        votes: &[u64],
+        weight: u64,
+        cast_at: u64,
+    ) -> Result<BallotEnvelope, SdkError> {
+        self.sign_ballot(keys, votes, weight, cast_at)
+    }
+
     /// Range-checks `votes` (count and `<= max_value`), builds the package binding `weight` with
     /// the OS CSPRNG and signs the envelope.
     fn sign_ballot(

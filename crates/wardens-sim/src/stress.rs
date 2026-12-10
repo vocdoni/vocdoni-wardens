@@ -480,9 +480,15 @@ fn build_all(
                     plan.voter_seeds.get(i)?,
                 )))
             });
+            // One cast time per election: ties go to log order (SPEC.md "Ballot order"), so a
+            // revote planned after its voter's first ballot counts however the builds interleave.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(keys.params.start, |d| d.as_secs());
+            let at = now.clamp(keys.params.start, keys.params.end);
             par_map(plan.ballots.len(), threads, |b| {
                 let pb = plan.ballots.get(b)?;
-                match voters.get(pb.voter)?.build_ballot(keys, &pb.votes) {
+                match voters.get(pb.voter)?.build_ballot_at(keys, &pb.votes, at) {
                     Ok(env) => Some(env),
                     Err(err) => {
                         tracing::error!(%err, "ballot build failed");

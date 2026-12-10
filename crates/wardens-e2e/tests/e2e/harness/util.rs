@@ -56,6 +56,13 @@ pub async fn build_weighted_ballots(
     weights: &[(u32, u64)],
 ) -> Vec<BallotEnvelope> {
     const CHUNK: usize = 25;
+    // One cast time for the whole call: ties go to log order (SPEC.md "Ballot order"), so a
+    // revote listed after its voter's first ballot counts however the parallel builds finish.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let at = now.clamp(keys.params.start, keys.params.end);
     let weights: std::collections::HashMap<u32, u64> = weights.iter().copied().collect();
     let mut tasks = Vec::new();
     for chunk in votes.chunks(CHUNK) {
@@ -69,7 +76,7 @@ pub async fn build_weighted_ballots(
                 .iter()
                 .map(|(n, v, w)| {
                     Voter::new(voter_sk(*n))
-                        .build_weighted_ballot(&keys, v, *w)
+                        .build_weighted_ballot_at(&keys, v, *w, at)
                         .expect("build ballot")
                 })
                 .collect::<Vec<_>>()
