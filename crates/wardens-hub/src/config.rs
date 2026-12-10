@@ -225,6 +225,10 @@ pub struct HubConfig {
     /// unchecked. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub skip_admission: bool,
+    /// Test hook: the next this many stores of a verified freeze fail, as a transient store
+    /// error would. Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub freeze_store_failures: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl fmt::Debug for HubConfig {
@@ -271,7 +275,8 @@ impl fmt::Debug for HubConfig {
             .field("alter_offered_ct", &self.alter_offered_ct)
             .field("freeze_attack", &self.freeze_attack)
             .field("replay_logged", &self.replay_logged)
-            .field("skip_admission", &self.skip_admission);
+            .field("skip_admission", &self.skip_admission)
+            .field("freeze_store_failures", &self.freeze_store_failures);
         d.finish()
     }
 }
@@ -321,6 +326,8 @@ impl HubConfig {
             replay_logged: false,
             #[cfg(feature = "test-hooks")]
             skip_admission: false,
+            #[cfg(feature = "test-hooks")]
+            freeze_store_failures: Default::default(),
         }
     }
 

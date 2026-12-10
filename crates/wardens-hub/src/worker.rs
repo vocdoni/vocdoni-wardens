@@ -2145,6 +2145,7 @@ impl Worker {
         self.state = ElectionState::Tallying;
         tracing::info!(election = %self.eid_hex(), excluded = set.excluded.len(), "Tallying");
         if verified {
+            crash_point!(self, AfterFreezeReadys);
             return self.push_freeze_requests().await;
         }
         let mut pushed = 0usize;
@@ -2255,7 +2256,7 @@ impl Worker {
             ));
         }
         let certified = match (verified, cert) {
-            (true, Some(c)) => Some(c.freeze.counted_set_digest),
+            (true, Some(c)) => Some(c.freeze),
             (true, None) => return Ok(werr(ErrorCode::InvalidState, "no freeze certificate yet")),
             (false, _) => None,
         };
@@ -2266,11 +2267,15 @@ impl Worker {
                 return Ok(werr(ErrorCode::Internal, e.to_string()));
             }
         };
-        if certified.is_some_and(|c| c != digest) {
-            tracing::error!(election = %self.eid_hex(), "counted set differs from the certificate");
+        // Rebuilt after a restart: the sums must be the certified ones too, or the hub would
+        // finish an election the light check refuses (SPEC.md "Light receipt check").
+        if let Some(f) = &certified
+            && (f.counted_set_digest != digest || f.check_sums(&sums).is_err())
+        {
+            tracing::error!(election = %self.eid_hex(), "counted set or sums differ from the certificate");
             return Ok(werr(
                 ErrorCode::Internal,
-                "counted set differs from the certificate",
+                "counted set or commitment sums differ from the certificate",
             ));
         }
         let matrix = match self.matrix().await {
@@ -2413,6 +2418,20 @@ impl Worker {
         let (digest, sums) = self.commitment_sums().await?;
         if digest != tree.digest(&eid) {
             return Err(HubStoreError::Corrupt("counted set changed during the freeze").into());
+        }
+        #[cfg(feature = "test-hooks")]
+        if self
+            .app
+            .config
+            .freeze_store_failures
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(HubStoreError::Corrupt("injected freeze store failure").into());
         }
         self.app
             .db
@@ -2712,6 +2731,11 @@ impl Worker {
             && !quorum_in_time
         {
             return self.fail(FailReason::TallyTimeout).await;
+        }
+        // A freeze whose store failed after the Ready messages were frozen is stored and pushed
+        // from the tick, so connected wardens that never reconnect still get it.
+        if self.state == ElectionState::Tallying && self.params.verified() && !self.freeze_stored {
+            self.push_freeze_requests().await?;
         }
         if self.state == ElectionState::Tallying {
             self.maybe_finish(now).await?;

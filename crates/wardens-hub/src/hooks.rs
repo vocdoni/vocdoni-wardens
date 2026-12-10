@@ -15,6 +15,8 @@ pub enum HubCrashPoint {
     AfterExclusionSetPush,
     /// The theta-th valid partial is stored, the result not yet.
     AfterThetaValidPartial,
+    /// Verified: the Ready messages are frozen (`Tallying`), the freeze is not stored yet.
+    AfterFreezeReadys,
 }
 
 #[derive(Clone, Default, Debug)]

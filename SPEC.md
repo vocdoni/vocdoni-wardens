@@ -998,7 +998,9 @@ right and carries an odd last node up unchanged, and the root of an empty set is
 CommitmentSums::encode())`, the encoding being `count (u64) || t0_1 || t1_1 || ... || t0_ν ||
 t1_ν` in canonical u64 words: the commitment sums of every warden's slot over the counted set.
 The hub builds the counted set, its tree and its sums once, stores them with the freeze and only
-then sends the request. Each warden checks, before it fetches anything, that the manifest matches
+then sends the request; a store that fails is tried again at every tick, and the request is sent
+once it succeeds, also after a hub restart. A warden asked again for the freeze it acked answers
+with its stored ack, without reading its log. Each warden checks, before it fetches anything, that the manifest matches
 its own log and that the Ready indices are distinct committee positions, at least r and at most ν;
 then that each Ready is signed and lists final packages only, that X is exactly their union, that the counted set it computes from its own log gives
 the same digest, and that the commitment sums it adds up from its own copies of the counted
@@ -1013,7 +1015,8 @@ instead. The warden then stores and signs one `FreezeAck` under the tag `freeze-
 sums_digest`, but only if it can open every counted package, so every signer can sum. A different freeze later gets `ConflictingTallyInput` and the
 warden publishes nothing more for that election; a valid quorum certificate over another freeze
 halts the election at that warden, and the halt is stored. The hub collects r acks into a
-`FreezeCertificate` and sends it on. A warden publishes its partial sum or abstain only after it
+`FreezeCertificate` and sends it on; at every partial it checks that the counted set and the sums
+it rebuilt (after a restart, from the log) are the certified ones. A warden publishes its partial sum or abstain only after it
 has checked r distinct valid signatures over one freeze: the freeze it acked, or, if it acked
 none, the hub's freeze request, which it then checks in full and binds. So a warden that was
 down, or that cannot open a counted package, still publishes under the certificate. Two
@@ -1129,8 +1132,14 @@ ballot proofs, ballot order, the voter cap, no repeated package, a valid complai
 exclusion) and for the commitment sums. Since r ≥ θ, the assumption holds whenever privacy holds
 (fewer than θ dishonest wardens). With r or more dishonest wardens it can accept a wrong tally that
 opens their certified sums; the full check refuses it, since it builds the sums itself and compares
-them with the certified ones. The hub is trusted only to serve the evidence: everything it serves is
-signed by wardens or checked against signed digests. The full check stays the reference.
+them with the certified ones. Fewer than r dishonest wardens make the certified freeze valid, not
+unique: with θ to r − 1 dishonest wardens a hub that shows different freezes to different honest
+wardens can get two certificates (ν = 5, θ = 3, r = 4: three dishonest signers with one honest
+signer each), and the light check accepts the one it is served. As for the full check, which checks
+the log it is served, a unique freeze needs fewer than θ dishonest wardens or an honest hub
+([Who is trusted for what](#152-who-is-trusted-for-what)). Beyond that the hub only serves the
+evidence: everything it serves is signed by wardens or checked against signed digests. The full
+check stays the reference.
 
 ### 7.3 What a verified election still trusts
 
