@@ -1791,6 +1791,24 @@ async fn a_late_readmission_of_packages_validated_before_the_deadline_is_acked()
     assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 0);
 }
 
+/// Records `n` validated packages of `n` other voters, one each, as offers before this test's
+/// would have: digest and voter id `0xEE.. || i`.
+fn fill_validated(h: &Harness, n: u64) {
+    let mut db = h.db();
+    let tx = db.transaction().unwrap();
+    for i in 0..n {
+        let mut d = [0xEEu8; 32];
+        d[..8].copy_from_slice(&i.to_be_bytes());
+        tx.execute(
+            "INSERT INTO validated (election_id, pkg_digest, voter_id, cast_at, seq)
+             VALUES (?1, ?2, ?2, 0, 1)",
+            rusqlite::params![h.e.eid().as_slice(), d.as_slice()],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
 /// SPEC.md "Admission-time complaints": a package the hub resolves as rejected or superseded
 /// leaves the validated set, and with the set full an offer is refused (`Busy`), nothing of it
 /// stored or recorded: no package is acked without the record of its late re-admission.
@@ -1814,20 +1832,7 @@ async fn a_full_validated_set_refuses_the_offer_and_resolution_frees_room() {
     assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 0, "resolved");
     // Fill the set with packages validated in other offers.
     let cap = wardens_node::store::MIN_VALIDATED;
-    {
-        let mut db = h.db();
-        let tx = db.transaction().unwrap();
-        for i in 0..cap {
-            let mut d = [0xEEu8; 32];
-            d[..8].copy_from_slice(&i.to_be_bytes());
-            tx.execute(
-                "INSERT INTO validated (election_id, pkg_digest) VALUES (?1, ?2)",
-                rusqlite::params![h.e.eid().as_slice(), d.as_slice()],
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
-    }
+    fill_validated(&h, cap);
     let offer_b = h.offer(0, h.head, std::slice::from_ref(&b));
     let r = h.node.handle_push(offer_b.clone()).await;
     assert_eq!(err_code(r), ErrorCode::Busy);
@@ -2149,4 +2154,161 @@ async fn an_exact_retransmission_resends_the_ack_without_checking_again() {
     let r = h.node.handle_push(forged).await;
     assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(checks.load(Ordering::SeqCst), 4, "checked in full");
+}
+
+/// Sets the election's end so that an offer read now is past `end + CLOSE_SKEW`.
+fn past_deadline(h: &Harness) {
+    let skew = wardens_node::tally::CLOSE_SKEW;
+    h.db()
+        .execute(
+            "UPDATE elections SET end_time = ?1",
+            [(now() - skew - 5) as i64],
+        )
+        .unwrap();
+}
+
+fn acked(r: Option<WardenToHub>) -> bool {
+    matches!(r, Some(WardenToHub::CustodyAck(_)))
+}
+
+/// SPEC.md "Admission-time complaints": A is held after a lying NACK and the voter's newer revotes
+/// time out uncommitted. A stays eligible late, across a restart, until K later validations of
+/// the voter evict it; its in-time re-admission offer refreshes it.
+#[tokio::test]
+async fn a_held_ballot_outlives_its_voters_abandoned_revotes_up_to_k() {
+    use wardens_node::store::VALIDATED_PER_VOTER as K;
+    let mut h = Harness::new(
+        "held_abandoned_revotes",
+        election(&[0, 1, 2], 2, 2, 1, 4, 97),
+    );
+    h.ready().await;
+    let held = h.ballot_at(0, &[1], 0);
+    assert!(acked(
+        h.node
+            .handle_push(h.offer(0, h.head, std::slice::from_ref(&held)))
+            .await
+    ));
+    // K - 1 newer revotes in offers that time out: A is still held at the hub.
+    for i in 1..K {
+        let b = h.ballot_at(0, &[1], i);
+        assert!(acked(h.node.handle_push(h.offer(0, h.head, &[b])).await));
+    }
+    assert_eq!(h.count("SELECT COUNT(*) FROM validated"), K as i64);
+    // Its re-admission offer before the deadline NACKed again elsewhere: A is the newest now.
+    assert!(acked(
+        h.node
+            .handle_push(h.offer(0, h.head, std::slice::from_ref(&held)))
+            .await
+    ));
+    let b = h.ballot_at(0, &[1], K);
+    assert!(acked(
+        h.node
+            .handle_push(h.offer(0, h.head, std::slice::from_ref(&b)))
+            .await
+    ));
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM validated"),
+        K as i64,
+        "one voter, K rows"
+    );
+    past_deadline(&h);
+    h.node = open_node(&h.dir, &h.hub, trusted_all());
+    let late_a = h.offer(0, h.head, std::slice::from_ref(&held));
+    assert!(
+        acked(h.node.handle_push(late_a.clone()).await),
+        "held A re-admitted late"
+    );
+    // Another election: K abandoned revotes after A's last validation evict it.
+    let mut h2 = Harness::new("held_evicted", election(&[0, 1, 2], 2, 2, 1, 4, 98));
+    h2.ready().await;
+    let held = h2.ballot_at(0, &[1], 0);
+    assert!(acked(
+        h2.node
+            .handle_push(h2.offer(0, h2.head, std::slice::from_ref(&held)))
+            .await
+    ));
+    for i in 1..=K {
+        let b = h2.ballot_at(0, &[1], i);
+        assert!(acked(h2.node.handle_push(h2.offer(0, h2.head, &[b])).await));
+    }
+    past_deadline(&h2);
+    let r = h2
+        .node
+        .handle_push(h2.offer(0, h2.head, std::slice::from_ref(&held)))
+        .await;
+    assert_eq!(
+        err_code(r),
+        ErrorCode::InvalidState,
+        "evicted after K newer validations"
+    );
+}
+
+/// SPEC.md "Admission-time complaints": abandoned offers whose resolutions are lost do not grow
+/// a voter past K rows, so with the set K + 1 rows short of its backstop many revotes of voter 0
+/// never refuse the fresh custody of voter 1.
+#[tokio::test]
+async fn abandoned_revotes_never_make_fresh_custody_busy() {
+    use wardens_node::store::{MIN_VALIDATED, VALIDATED_PER_VOTER as K};
+    let mut h = Harness::new("abandoned_not_busy", election(&[0, 1, 2], 2, 2, 1, 4, 99));
+    h.ready().await;
+    fill_validated(&h, MIN_VALIDATED - K - 1);
+    for i in 0..3 * K {
+        let b = h.ballot_at(0, &[1], i);
+        let r = h.node.handle_push(h.offer(0, h.head, &[b])).await;
+        assert!(acked(r.clone()), "revote {i}: {r:?}");
+    }
+    let voter0 = format!(
+        "SELECT COUNT(*) FROM validated WHERE voter_id = x'{}'",
+        hex32(&h.e.voter_id(0))
+    );
+    assert_eq!(h.count(&voter0), K as i64);
+    let fresh = h.ballot(1, &[1]);
+    let r = h.node.handle_push(h.offer(0, h.head, &[fresh])).await;
+    assert!(acked(r.clone()), "{r:?}");
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM validated"),
+        MIN_VALIDATED as i64
+    );
+}
+
+/// SPEC.md "Ballot order": a committed package of a voter drops the voter's validated packages
+/// cast no later, itself included, and keeps a newer one eligible for its late re-admission.
+#[tokio::test]
+async fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
+    let mut h = Harness::new("commit_drops_voter", election(&[0, 1, 2], 2, 2, 1, 4, 100));
+    h.ready().await;
+    let (old, logged, newer) = (
+        h.ballot_at(0, &[1], 1),
+        h.ballot_at(0, &[1], 2),
+        h.ballot_at(0, &[1], 3),
+    );
+    let other = h.ballot_at(1, &[1], 1);
+    for b in [&old, &newer, &other] {
+        assert!(acked(
+            h.node
+                .handle_push(h.offer(0, h.head, std::slice::from_ref(b)))
+                .await
+        ));
+    }
+    h.commit(vec![logged]).await;
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM validated"),
+        2,
+        "newer and other"
+    );
+    past_deadline(&h);
+    let r = h
+        .node
+        .handle_push(h.offer(1, h.head, std::slice::from_ref(&old)))
+        .await;
+    assert_eq!(
+        err_code(r),
+        ErrorCode::InvalidState,
+        "superseded by the commit"
+    );
+    assert!(acked(
+        h.node
+            .handle_push(h.offer(1, h.head, std::slice::from_ref(&newer)))
+            .await
+    ));
 }

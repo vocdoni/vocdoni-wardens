@@ -422,8 +422,11 @@ impl<A: HubApi> Node<A> {
                 let tx = c.transaction()?;
                 store::check_offer_replay(&tx, &eid, n, &rows2)?;
                 if !late {
-                    let digests: Vec<Digest> = rows2.iter().map(|r| r.digest).collect();
-                    store::record_validated(&tx, &eid, &digests, cap)?;
+                    let validated: Vec<store::ValidatedIn> = rows2
+                        .iter()
+                        .map(|r| (r.digest, r.voter_id, r.cast_at))
+                        .collect();
+                    store::record_validated(&tx, &eid, &validated, cap)?;
                 }
                 tx.commit()?;
                 Ok(())

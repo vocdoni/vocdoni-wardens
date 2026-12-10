@@ -461,7 +461,7 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `HUB_SCHEMA_VERSION` | 15 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 15 stores each freeze's commitment sums and counted-set tree |
-| `NODE_SCHEMA_VERSION` | 12 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 12 stores the acked freeze with its sums digest and the packages validated in time for a late re-admission |
+| `NODE_SCHEMA_VERSION` | 13 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 13 keys the packages validated in time for a late re-admission by voter, at most 4 per voter |
 
 A binary refuses a database of any other schema version, so a new release starts from a new data
 directory ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
@@ -860,13 +860,20 @@ stays held until the transaction that logs it. A re-admission may come after `en
 warden acks no new ballot: each warden persists the digests of the packages that passed its custody
 checks in an offer its session read before `end + 60 s` by its own clock (the time of reading, not
 of the checks, which may finish later) and that are not committed yet, and after that deadline acks
-an offer only if it validated every package of it. A committed package leaves the set, so does one
-the hub reports rejected or superseded (`QuarantineResolved`), and destruction empties it. The set
-holds at most max(65,536, 4N) digests per election, N the voter cap; an offer whose packages would
-take it past that is refused with `Busy`, none of them recorded or acked, so a warden never acks a
-package without the record its late re-admission needs. A ballot NACKed shortly before `end` is so
-still re-admitted, also across a warden restart, while a package first offered after the deadline
-is refused. A warden that was offline at the first offer does not ack its late re-admission, so it
+an offer only if it validated every package of it. The set keeps at most K = 4 packages per voter
+(`VALIDATED_PER_VOTER`): validating one more evicts the voter's least recently validated, and a
+package validated again counts as validated last, without a new entry. A committed package takes
+its voter's packages cast no later out of the set, itself included; so does the hub's
+`QuarantineResolved` for the packages it names, and destruction empties the set. An abandoned offer
+(timeout, no quorum, a hub restart) or a lost `QuarantineResolved` so leaves at most K entries per
+voter, and no `Busy` follows from it. Residual: a held ballot loses its late re-admission only after
+K later validations of its voter's newer packages that never commit (the voter's own failed
+revotes); the voter repairs it by voting again before the deadline. As a backstop the set refuses,
+with `Busy` and nothing recorded or acked, an offer that would take it past max(65,536, 4N)
+packages per election, N the voter cap: K entries for each of N voters, unreachable for an honest
+census or CSP, which admits at most N voters. A ballot NACKed shortly before `end` is so still
+re-admitted, also across a warden restart, while a package first offered after the deadline is
+refused. A warden that was offline at the first offer does not ack its late re-admission, so it
 needs q wardens that saw it in time. Re-admission never holds up the batch queue: the
 worker makes one re-admission offer per step, a window cut by count (`max_batch`) and bytes (48 MiB)
 or one package alone, the two queues in turn, and serves a queued batch between two offers, so an
@@ -1952,7 +1959,7 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 `--max-live-elections` (1,000) cap the elections not yet finished or failed. Elections are created
 through `wardens-sdk`; there is no CLI for that besides the simulator.
 
-Both databases carry a schema version (`PRAGMA user_version`: 15 for the hub, 12 for a warden),
+Both databases carry a schema version (`PRAGMA user_version`: 15 for the hub, 13 for a warden),
 and a binary refuses any other version: a new release starts from a new data directory. A new hub
 database uses 16 KiB pages. The protocol version (9), the params version (5), the package version
 (7) and the envelope version (1) are checked the same way: a session, an election or a package of
