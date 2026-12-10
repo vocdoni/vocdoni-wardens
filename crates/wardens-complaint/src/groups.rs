@@ -19,6 +19,12 @@ pub fn on(id: &'static str) -> bool {
     DISABLED.with(|d| !d.borrow().contains(&id))
 }
 
+/// Whether any group is off on this thread (the setup cache is bypassed then).
+#[cfg(test)]
+pub fn any_disabled() -> bool {
+    DISABLED.with(|d| !d.borrow().is_empty())
+}
+
 /// Runs `f` with the groups `ids` off on this thread; restores the previous set on unwind too.
 #[cfg(test)]
 pub fn with_disabled<R>(ids: &[&'static str], f: impl FnOnce() -> R) -> R {

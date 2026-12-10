@@ -76,11 +76,20 @@ pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
 /// The profile's FRI parameters with another batch PoW, for statements taller than the ballot's
 /// (the batch-combination term loses a bit per doubling of the trace).
 pub const fn fri_parameters_with<M>(mmcs: M, batch_pow_bits: usize) -> FriParameters<M> {
+    fri_parameters_for(mmcs, batch_pow_bits, NUM_QUERIES)
+}
+
+/// [`fri_parameters_with`] with another query count (the complaint profile).
+pub const fn fri_parameters_for<M>(
+    mmcs: M,
+    batch_pow_bits: usize,
+    num_queries: usize,
+) -> FriParameters<M> {
     FriParameters {
         log_blowup: LOG_BLOWUP,
         log_final_poly_len: 0,
         max_log_arity: 1,
-        num_queries: NUM_QUERIES,
+        num_queries,
         batch_proof_of_work_bits: batch_pow_bits,
         commit_proof_of_work_bits: COMMIT_POW_BITS,
         query_proof_of_work_bits: QUERY_POW_BITS,
@@ -94,13 +103,27 @@ fn config_from_seeds(
     codewords: usize,
     batch_pow_bits: usize,
 ) -> Config {
+    config_from_seeds_for(mmcs_seed, pcs_seed, codewords, batch_pow_bits, NUM_QUERIES)
+}
+
+fn config_from_seeds_for(
+    mmcs_seed: [u8; 32],
+    pcs_seed: [u8; 32],
+    codewords: usize,
+    batch_pow_bits: usize,
+    num_queries: usize,
+) -> Config {
     let mmcs = Mmcs::new(
         FieldHash::new(Blake3),
         Compress::new(Blake3),
         0,
         StdRng::from_seed(mmcs_seed),
     );
-    let fri = fri_parameters_with(ChallengeMmcs::new(mmcs.clone()), batch_pow_bits);
+    let fri = fri_parameters_for(
+        ChallengeMmcs::new(mmcs.clone()),
+        batch_pow_bits,
+        num_queries,
+    );
     let pcs = Pcs::new(
         Dft::default(),
         mmcs,
@@ -156,6 +179,25 @@ impl ProverConfig {
         )))
     }
 
+    /// `hedged_with_batch_pow` with `Q` queries; the verifier must use
+    /// `PublicConfig::with_profile::<B, Q>`.
+    pub fn hedged_with_profile<const B: usize, const Q: usize>(
+        mix: &[u8; 32],
+    ) -> Result<Self, ConfigError> {
+        const { assert!(B < 32 && Q > 0) };
+        let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
+        for (i, seed) in (0u8..).zip(seeds.iter_mut()) {
+            *seed = hedge(mix, i)?;
+        }
+        Ok(Self(config_from_seeds_for(
+            seeds[0],
+            seeds[1],
+            NUM_RANDOM_CODEWORDS,
+            B,
+            Q,
+        )))
+    }
+
     /// Deterministic prover config, for reproducible tests only.
     #[cfg(test)]
     pub(crate) fn seeded(seed: u64) -> Self {
@@ -189,6 +231,18 @@ impl PublicConfig {
             PUBLIC_SETUP_SEED,
             NUM_RANDOM_CODEWORDS,
             B,
+        ))
+    }
+
+    /// The public config of a statement proved with `ProverConfig::hedged_with_profile::<B, Q>`.
+    pub fn with_profile<const B: usize, const Q: usize>() -> Self {
+        const { assert!(B < 32 && Q > 0) };
+        Self(config_from_seeds_for(
+            PUBLIC_SETUP_SEED,
+            PUBLIC_SETUP_SEED,
+            NUM_RANDOM_CODEWORDS,
+            B,
+            Q,
         ))
     }
 
