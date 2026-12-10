@@ -1,5 +1,6 @@
 //! Password condition backed by Argon2id.
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -14,13 +15,15 @@ use zeroize::Zeroizing;
 use crate::allowlist::normalize_identifier;
 use crate::condition::{Clock, Condition, Denied, Grant, Identity};
 
-/// Wrong guesses allowed per user per window.
-const MAX_ATTEMPTS: u32 = 5;
-/// Length of the lockout window, counted from a user's first attempt.
-const WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Wait after the first failed attempt; each further failure doubles it.
+const BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// Longest wait, and how long after it a quiet identity is forgiven.
+const BACKOFF_CAP: Duration = Duration::from_secs(15 * 60);
+/// Buckets that hold the backoff of identities that are not users.
+const UNKNOWN_BUCKETS: usize = 4096;
 /// Longest accepted password, in bytes.
 const MAX_PASSWORD_LEN: usize = 1024;
-/// Cap on the lockout map.
+/// Cap on the backoff map of known users.
 const MAX_ENTRIES: usize = 10_000;
 
 /// Why a [`Passwords`] could not be built or a password could not be hashed.
@@ -33,11 +36,43 @@ pub enum PasswordsError {
     Hash,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Attempts {
-    count: u32,
-    /// Clock reading of the first attempt in the current window.
-    started: Duration,
+#[derive(Clone, Copy, Debug, Default)]
+struct Backoff {
+    /// Attempts since the identity was last forgiven or succeeded.
+    failures: u32,
+    /// The identity may try again at this clock reading.
+    next_allowed: Duration,
+    /// Clock reading of the latest attempt.
+    last: Duration,
+}
+
+impl Backoff {
+    /// Charges one attempt, or says how long to wait. The attempt is charged before its hash runs,
+    /// so concurrent guesses at one identity are refused rather than all verified.
+    fn charge(&mut self, now: Duration) -> Result<(), Denied> {
+        if self.failures > 0 && now >= self.next_allowed.saturating_add(BACKOFF_CAP) {
+            self.failures = 0;
+        }
+        if now < self.next_allowed {
+            return Err(Denied::RateLimited {
+                retry_after: self.next_allowed.saturating_sub(now),
+            });
+        }
+        self.failures = self.failures.saturating_add(1);
+        let doubled = BACKOFF_BASE.saturating_mul(1u32 << (self.failures - 1).min(20));
+        self.next_allowed = now.saturating_add(doubled.min(BACKOFF_CAP));
+        self.last = now;
+        Ok(())
+    }
+}
+
+struct Throttle {
+    /// Known users, by `(user, source)`; bounded by `max_entries`.
+    known: HashMap<(String, String), Backoff>,
+    /// Identities that are not users share these buckets, so a flood of made-up names cannot
+    /// evict a real user's backoff.
+    unknown: Vec<Backoff>,
+    hasher: RandomState,
 }
 
 /// Users with Argon2id password hashes and weights, for one election.
@@ -45,15 +80,17 @@ struct Attempts {
 /// Each verify allocates the entry's Argon2 memory (19 MiB at the defaults); consumers bound
 /// concurrent calls and should add per-IP limits.
 ///
-/// The lockout map holds 10,000 users; when it is full
-/// the oldest entry is dropped, even a locked one.
-/// Without a per-IP limit in front, an attacker can evict a lock with 10,000 requests.
+/// A failed attempt makes the same identity (and `source`, see [`Passwords::check_from`]) wait 1
+/// s, then 2 s, 4 s and so on up to 15 min; a success resets it. Anyone who knows an identifier
+/// can delay that identity by at most 15 min per attempt, never lock it out; passing the
+/// caller's source (an IP class) confines that delay to the attacker's own source. The map of
+/// known users holds 10,000 entries and drops the oldest when full.
 pub struct Passwords {
     eid: ElectionId,
     users: HashMap<String, (PasswordHash, u64)>,
     dummy: PasswordHash,
     clock: Box<dyn Clock>,
-    state: Mutex<HashMap<String, Attempts>>,
+    state: Mutex<Throttle>,
     max_entries: usize,
     #[cfg(test)]
     verifies: std::sync::atomic::AtomicUsize,
@@ -108,7 +145,11 @@ impl Passwords {
             users,
             dummy,
             clock: Box::new(clock),
-            state: Mutex::new(HashMap::new()),
+            state: Mutex::new(Throttle {
+                known: HashMap::new(),
+                unknown: vec![Backoff::default(); UNKNOWN_BUCKETS],
+                hasher: RandomState::new(),
+            }),
             max_entries: MAX_ENTRIES,
             #[cfg(test)]
             verifies: std::sync::atomic::AtomicUsize::new(0),
@@ -138,60 +179,46 @@ impl Passwords {
         self.verifies.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Counts one attempt for `user`, or says how long the user is locked out.
-    fn count_attempt(&self, user: &str) -> Result<(), Denied> {
+    /// Charges one attempt of `user` from `source`, or says how long to wait.
+    fn charge(&self, user: &str, source: &str) -> Result<(), Denied> {
         let now = self.clock.now();
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(a) = state.get_mut(user) {
-            let elapsed = now.saturating_sub(a.started);
-            if elapsed >= WINDOW {
-                *a = Attempts {
-                    count: 1,
-                    started: now,
-                };
-                return Ok(());
-            }
-            if a.count >= MAX_ATTEMPTS {
-                return Err(Denied::RateLimited {
-                    retry_after: WINDOW.saturating_sub(elapsed),
-                });
-            }
-            a.count += 1;
-            return Ok(());
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.users.contains_key(user) {
+            let i = st.hasher.hash_one((user, source)) as usize % UNKNOWN_BUCKETS;
+            return st.unknown.get_mut(i).map_or(Ok(()), |b| b.charge(now));
         }
-        if state.len() >= self.max_entries {
-            state.retain(|_, a| now.saturating_sub(a.started) < WINDOW);
-            while state.len() >= self.max_entries.max(1) {
-                let oldest = state
+        let key = (user.to_owned(), source.to_owned());
+        if !st.known.contains_key(&key) && st.known.len() >= self.max_entries {
+            st.known
+                .retain(|_, b| now < b.next_allowed.saturating_add(BACKOFF_CAP));
+            while st.known.len() >= self.max_entries.max(1) {
+                let oldest = st
+                    .known
                     .iter()
-                    .min_by_key(|(_, a)| a.started)
+                    .min_by_key(|(_, b)| b.last)
                     .map(|(k, _)| k.clone());
                 match oldest {
-                    Some(k) => state.remove(&k),
+                    Some(k) => st.known.remove(&k),
                     None => break,
                 };
             }
         }
-        state.insert(
-            user.to_owned(),
-            Attempts {
-                count: 1,
-                started: now,
-            },
-        );
-        Ok(())
+        st.known.entry(key).or_default().charge(now)
     }
 
-    fn clear(&self, user: &str) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.remove(user);
+    fn clear(&self, user: &str, source: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.known.remove(&(user.to_owned(), source.to_owned()));
     }
-}
 
-impl Condition for Passwords {
-    type Proof = (String, Zeroizing<String>);
-
-    fn check(&self, eid: &ElectionId, proof: &Self::Proof) -> Result<Grant, Denied> {
+    /// [`Condition::check`] with the caller's `source` of the request (for example an IP class),
+    /// which scopes the backoff to `(identity, source)`. `check` uses an empty source.
+    pub fn check_from(
+        &self,
+        eid: &ElectionId,
+        proof: &(String, Zeroizing<String>),
+        source: &str,
+    ) -> Result<Grant, Denied> {
         if eid != &self.eid {
             return Err(Denied::NotEligible);
         }
@@ -202,7 +229,7 @@ impl Condition for Passwords {
         if password.len() > MAX_PASSWORD_LEN {
             return Err(Denied::BadProof);
         }
-        self.count_attempt(&user)?;
+        self.charge(&user, source)?;
         // The Argon2 work runs outside the lock; unknown users verify against the dummy hash.
         let entry = self.users.get(&user);
         let hash = entry.map_or(&self.dummy, |(ph, _)| ph);
@@ -214,7 +241,7 @@ impl Condition for Passwords {
             .is_ok();
         match entry {
             Some((_, weight)) if ok => {
-                self.clear(&user);
+                self.clear(&user, source);
                 Ok(Grant {
                     identity: Identity::new(user.into_bytes()),
                     weight: *weight,
@@ -222,6 +249,14 @@ impl Condition for Passwords {
             }
             _ => Err(Denied::BadProof),
         }
+    }
+}
+
+impl Condition for Passwords {
+    type Proof = (String, Zeroizing<String>);
+
+    fn check(&self, eid: &ElectionId, proof: &Self::Proof) -> Result<Grant, Denied> {
+        self.check_from(eid, proof, "")
     }
 }
 
@@ -290,64 +325,141 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lockout_after_five_and_unlock_after_window() {
-        let (p, clock) = setup();
-        for _ in 0..5 {
-            assert_eq!(p.check(&EID, &proof("alice", "x")), Err(Denied::BadProof));
-        }
-        let before = p.verifies();
-        // Even the right password is refused while locked, with no Argon2 work.
-        let r = p.check(&EID, &proof("alice", "correct horse"));
-        assert!(matches!(r, Err(Denied::RateLimited { .. })));
-        assert_eq!(p.verifies(), before);
-        clock.advance(WINDOW);
-        assert!(p.check(&EID, &proof("alice", "correct horse")).is_ok());
+    const SEC: Duration = Duration::from_secs(1);
+
+    fn bad(p: &Passwords, user: &str) -> Result<Grant, Denied> {
+        p.check(&EID, &proof(user, "x"))
     }
 
     #[test]
-    fn retry_after_reports_remaining_window() {
+    fn each_failure_doubles_the_wait_up_to_the_cap() {
         let (p, clock) = setup();
-        for _ in 0..5 {
-            let _ = p.check(&EID, &proof("alice", "x"));
+        let mut wait = SEC;
+        for _ in 0..12 {
+            assert_eq!(bad(&p, "alice"), Err(Denied::BadProof));
+            let want = wait.min(BACKOFF_CAP);
+            assert_eq!(
+                bad(&p, "alice"),
+                Err(Denied::RateLimited { retry_after: want })
+            );
+            clock.advance(want);
+            wait *= 2;
         }
-        clock.advance(Duration::from_secs(60));
+        // at the cap the wait stays 15 min
+        assert_eq!(bad(&p, "alice"), Err(Denied::BadProof));
         assert_eq!(
-            p.check(&EID, &proof("alice", "x")),
+            bad(&p, "alice"),
             Err(Denied::RateLimited {
-                retry_after: WINDOW - Duration::from_secs(60)
+                retry_after: BACKOFF_CAP
             })
         );
     }
 
     #[test]
-    fn unknown_user_locked_out_like_known_one() {
+    fn a_refused_attempt_does_no_argon2_work_and_costs_nothing_more() {
         let (p, clock) = setup();
-        for _ in 0..5 {
-            assert_eq!(p.check(&EID, &proof("ghost", "x")), Err(Denied::BadProof));
+        assert_eq!(bad(&p, "alice"), Err(Denied::BadProof));
+        let before = p.verifies();
+        for _ in 0..50 {
+            assert!(matches!(
+                p.check(&EID, &proof("alice", "correct horse")),
+                Err(Denied::RateLimited { .. })
+            ));
         }
+        assert_eq!(p.verifies(), before);
+        // refused attempts do not extend the wait
+        clock.advance(SEC);
+        assert!(p.check(&EID, &proof("alice", "correct horse")).is_ok());
+    }
+
+    #[test]
+    fn an_attackers_failures_hold_the_right_password_out_for_at_most_the_cap() {
+        let (p, clock) = setup();
+        // the attacker fails every time the backoff allows, for a day
+        let mut waited = Duration::ZERO;
+        while waited < Duration::from_secs(24 * 3600) {
+            let _ = bad(&p, "alice");
+            let Err(Denied::RateLimited { retry_after }) = bad(&p, "alice") else {
+                panic!("not throttled")
+            };
+            assert!(retry_after <= BACKOFF_CAP);
+            clock.advance(retry_after);
+            waited += retry_after;
+        }
+        // the victim, one wait after the attacker's latest failure, gets in
+        let _ = bad(&p, "alice");
+        clock.advance(BACKOFF_CAP);
+        assert!(p.check(&EID, &proof("alice", "correct horse")).is_ok());
+    }
+
+    #[test]
+    fn a_quiet_identity_is_forgiven_and_success_resets() {
+        let (p, clock) = setup();
+        for _ in 0..6 {
+            let _ = bad(&p, "alice");
+            clock.advance(BACKOFF_CAP);
+        }
+        clock.advance(BACKOFF_CAP);
+        // forgiven: the next failure waits the base again
+        assert_eq!(bad(&p, "alice"), Err(Denied::BadProof));
+        assert_eq!(
+            bad(&p, "alice"),
+            Err(Denied::RateLimited { retry_after: SEC })
+        );
+        clock.advance(SEC);
+        assert!(p.check(&EID, &proof("alice", "correct horse")).is_ok());
+        // a success cleared it: no wait before the next attempt
+        assert_eq!(bad(&p, "alice"), Err(Denied::BadProof));
+        assert_eq!(count_of(&p, "alice", ""), Some(1));
+    }
+
+    #[test]
+    fn the_source_scopes_the_backoff() {
+        let (p, _) = setup();
+        let attacker = (p.check_from(&EID, &proof("alice", "x"), "198.51.100.0/24")).unwrap_err();
+        assert_eq!(attacker, Denied::BadProof);
         assert!(matches!(
-            p.check(&EID, &proof("ghost", "x")),
+            p.check_from(&EID, &proof("alice", "x"), "198.51.100.0/24"),
             Err(Denied::RateLimited { .. })
         ));
-        clock.advance(WINDOW);
-        assert_eq!(p.check(&EID, &proof("ghost", "x")), Err(Denied::BadProof));
+        // the voter, from another source, is not delayed by the attacker
+        assert!(
+            p.check_from(&EID, &proof("alice", "correct horse"), "203.0.113.0/24")
+                .is_ok()
+        );
     }
 
     #[test]
-    fn success_clears_the_counter() {
+    fn unknown_identities_are_throttled_like_known_ones_in_fixed_memory() {
+        let (p, clock) = setup();
+        assert_eq!(bad(&p, "ghost"), Err(Denied::BadProof));
+        assert_eq!(
+            bad(&p, "ghost"),
+            Err(Denied::RateLimited { retry_after: SEC })
+        );
+        clock.advance(SEC);
+        assert_eq!(bad(&p, "ghost"), Err(Denied::BadProof));
+        for i in 0..3 * UNKNOWN_BUCKETS {
+            let _ = bad(&p, &format!("made-up-{i}"));
+        }
+        assert!(p.state.lock().unwrap().known.is_empty());
+    }
+
+    #[test]
+    fn a_flood_of_unknown_names_does_not_evict_a_users_backoff() {
         let (p, _) = setup();
-        for _ in 0..4 {
-            let _ = p.check(&EID, &proof("alice", "x"));
+        let _ = bad(&p, "alice");
+        for i in 0..3 * UNKNOWN_BUCKETS {
+            let _ = bad(&p, &format!("made-up-{i}"));
         }
-        assert!(p.check(&EID, &proof("alice", "correct horse")).is_ok());
-        for _ in 0..5 {
-            assert_eq!(p.check(&EID, &proof("alice", "x")), Err(Denied::BadProof));
-        }
+        assert!(matches!(
+            p.check(&EID, &proof("alice", "correct horse")),
+            Err(Denied::RateLimited { .. })
+        ));
     }
 
     #[test]
-    fn sixteen_threads_run_at_most_five_verifies() {
+    fn sixteen_threads_run_one_verify() {
         let (p, _) = setup();
         let results: Vec<_> = std::thread::scope(|s| {
             let hs: Vec<_> = (0..16)
@@ -355,12 +467,12 @@ mod tests {
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        assert_eq!(p.verifies(), 5);
+        assert_eq!(p.verifies(), 1);
         let limited = results
             .iter()
             .filter(|r| matches!(r, Err(Denied::RateLimited { .. })))
             .count();
-        assert_eq!(limited, 11);
+        assert_eq!(limited, 15);
     }
 
     #[test]
@@ -373,7 +485,7 @@ mod tests {
         assert_eq!(p.check(&EID, &proof("al ice", "x")), Err(Denied::BadProof));
         assert_eq!(p.check(&EID, &proof("", "x")), Err(Denied::BadProof));
         assert_eq!(p.verifies(), 0);
-        assert!(p.state.lock().unwrap().is_empty());
+        assert!(p.state.lock().unwrap().known.is_empty());
     }
 
     #[test]
@@ -384,7 +496,7 @@ mod tests {
             Err(Denied::NotEligible)
         );
         assert_eq!(p.verifies(), 0);
-        assert!(p.state.lock().unwrap().is_empty());
+        assert!(p.state.lock().unwrap().known.is_empty());
     }
 
     #[test]
@@ -449,62 +561,52 @@ mod tests {
     }
 
     fn three_users_with_cap() -> (Passwords, ManualClock) {
-        let (p, clock) = setup();
+        let clock = ManualClock::new();
+        let users = ["u1", "u2", "u3", "u4"]
+            .iter()
+            .enumerate()
+            .map(|(i, u)| ((*u).to_owned(), cheap_hash("pw", i as u64), 1))
+            .collect();
+        let p = Passwords::new(EID, users, clock.clone()).unwrap();
         (p.with_max_entries(3), clock)
     }
 
-    fn count_of(p: &Passwords, user: &str) -> Option<u32> {
-        p.state.lock().unwrap().get(user).map(|a| a.count)
+    fn count_of(p: &Passwords, user: &str, source: &str) -> Option<u32> {
+        p.state
+            .lock()
+            .unwrap()
+            .known
+            .get(&(user.to_owned(), source.to_owned()))
+            .map(|b| b.failures)
     }
 
     #[test]
     fn eviction_drops_the_oldest_when_all_unexpired() {
         let (p, clock) = three_users_with_cap();
         for u in ["u1", "u2", "u3"] {
-            let _ = p.check(&EID, &proof(u, "x"));
-            clock.advance(Duration::from_secs(1));
+            let _ = bad(&p, u);
+            clock.advance(SEC);
         }
-        let _ = p.check(&EID, &proof("u4", "x"));
-        let state = p.state.lock().unwrap();
-        assert_eq!(state.len(), 3);
-        assert!(!state.contains_key("u1"));
-        assert!(state.contains_key("u2") && state.contains_key("u3") && state.contains_key("u4"));
+        let _ = bad(&p, "u4");
+        let st = p.state.lock().unwrap();
+        assert_eq!(st.known.len(), 3);
+        assert!(!st.known.contains_key(&("u1".to_owned(), String::new())));
+        assert!(st.known.contains_key(&("u4".to_owned(), String::new())));
     }
 
     #[test]
-    fn eviction_drops_an_expired_entry_before_older_live_ones() {
+    fn eviction_drops_a_forgiven_entry_first() {
         let (p, clock) = three_users_with_cap();
-        // u1 is oldest but gets a second attempt later; u2 started earlier than u3.
-        let _ = p.check(&EID, &proof("u1", "x"));
-        clock.advance(Duration::from_secs(10 * 60));
-        let _ = p.check(&EID, &proof("u2", "x"));
-        let _ = p.check(&EID, &proof("u2", "x"));
-        let _ = p.check(&EID, &proof("u3", "x"));
-        // u1's window has expired (16 min), u2 and u3 are live.
-        clock.advance(Duration::from_secs(6 * 60));
-        let _ = p.check(&EID, &proof("u4", "x"));
-        assert_eq!(count_of(&p, "u1"), None);
-        assert_eq!(count_of(&p, "u2"), Some(2));
-        assert_eq!(count_of(&p, "u3"), Some(1));
-        assert_eq!(count_of(&p, "u4"), Some(1));
-        assert_eq!(p.state.lock().unwrap().len(), 3);
-    }
-
-    #[test]
-    fn locked_user_who_is_not_oldest_stays_locked_after_eviction() {
-        let (p, clock) = three_users_with_cap();
-        let _ = p.check(&EID, &proof("u1", "x"));
-        clock.advance(Duration::from_secs(1));
-        for _ in 0..5 {
-            let _ = p.check(&EID, &proof("u2", "x"));
-        }
-        clock.advance(Duration::from_secs(1));
-        let _ = p.check(&EID, &proof("u3", "x"));
-        let _ = p.check(&EID, &proof("u4", "x"));
-        assert_eq!(count_of(&p, "u1"), None);
-        assert!(matches!(
-            p.check(&EID, &proof("u2", "x")),
-            Err(Denied::RateLimited { .. })
-        ));
+        let _ = bad(&p, "u1");
+        clock.advance(BACKOFF_CAP * 2);
+        let _ = bad(&p, "u2");
+        clock.advance(SEC);
+        let _ = bad(&p, "u3");
+        clock.advance(SEC);
+        let _ = bad(&p, "u4");
+        assert_eq!(count_of(&p, "u1", ""), None);
+        assert_eq!(count_of(&p, "u2", ""), Some(1));
+        assert_eq!(count_of(&p, "u3", ""), Some(1));
+        assert_eq!(count_of(&p, "u4", ""), Some(1));
     }
 }

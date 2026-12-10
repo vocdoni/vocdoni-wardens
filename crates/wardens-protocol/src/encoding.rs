@@ -10,10 +10,6 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn new() -> Writer {
-        Writer { buf: Vec::new() }
-    }
-
     pub fn with_capacity(n: usize) -> Writer {
         Writer {
             buf: Vec::with_capacity(n),
@@ -72,10 +68,6 @@ impl<'a> Reader<'a> {
         Reader { buf }
     }
 
-    pub fn remaining(&self) -> usize {
-        self.buf.len()
-    }
-
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         if n > self.buf.len() {
             return Err(DecodeError::Truncated);
@@ -100,10 +92,6 @@ impl<'a> Reader<'a> {
 
     pub fn u64(&mut self) -> Result<u64, DecodeError> {
         Ok(u64::from_le_bytes(self.array::<8>()?))
-    }
-
-    pub fn fp(&mut self) -> Result<Fp, DecodeError> {
-        Fp::from_le_bytes(self.array::<8>()?).map_err(|_| DecodeError::NonCanonicalField)
     }
 
     /// Reads a u32 prefix and rejects it if above `max`, before touching the payload.

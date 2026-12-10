@@ -139,10 +139,15 @@ impl<S: IssuanceStore> Issuer<S> {
         let (stored_voter, stored_weight) =
             match self
                 .store
-                .bind(eid, &identity_key, voter_id, grant.weight, cap)?
+                .bind(eid, &identity_key, voter_id, grant.weight, cap)
             {
-                Bound::Stored(v, w) => (v, w),
-                Bound::CapReached => return Err(IssueError::CapReached),
+                Ok(Bound::Stored(v, w)) => (v, w),
+                Ok(Bound::CapReached) => return Err(IssueError::CapReached),
+                Err(e) => {
+                    // A transient store failure must not cost the voter a one-time code.
+                    cond.restore(eid, proof);
+                    return Err(e.into());
+                }
             };
         if stored_voter != *voter_id {
             return Err(IssueError::AlreadyIssued);

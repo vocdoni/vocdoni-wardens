@@ -326,7 +326,7 @@ pub fn check_aggregate(
 /// as its 254 thresholds of three u64 LE limbs, least significant first.
 pub fn profile_bytes() -> [u8; PROFILE_LEN] {
     let cdt: Vec<u8> = CDT.iter().flatten().flat_map(|l| l.to_le_bytes()).collect();
-    let digest = h("lattice-cdt", &[&cdt]);
+    let digest = h(crate::hash::LATTICE_CDT_TAG, &[&cdt]);
     let mut out = [0u8; PROFILE_LEN];
     let fields = [PROFILE_ID]
         .into_iter()

@@ -313,7 +313,7 @@ impl Statement {
 /// The hedge of the prover's randomness: the seed and the statement, never public data alone.
 fn hedge_mix(seed: &KemSeed, p: &Public) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(wardens_crypto::h_secret(
-        "complaint-hedge",
+        wardens_protocol::tags::hash::COMPLAINT_HEDGE,
         &[seed.as_bytes(), &p.digest()],
     ))
 }

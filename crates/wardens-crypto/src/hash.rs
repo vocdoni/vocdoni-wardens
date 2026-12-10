@@ -9,6 +9,8 @@ use crate::kem::SharedKey;
 pub const DOMAIN_PREFIX: &str = "vocdoni-wardens v1 ";
 /// Tag of [`ballot_ctx`].
 pub const BALLOT_CTX_TAG: &str = "ballot-ctx";
+/// Tag of the CDT digest in the lattice profile bytes.
+pub const LATTICE_CDT_TAG: &str = "lattice-cdt";
 /// SHAKE header kind of [`lattice_seed`]; no other wardens SHAKE input uses it.
 pub const SHAKE_KIND_SEED: u8 = 0x06;
 
@@ -42,6 +44,27 @@ pub fn h(tag: &str, parts: &[&[u8]]) -> Digest {
     *hasher.finalize().as_bytes()
 }
 
+/// Incremental [`h`]: the digest equals `h(tag, &[all updates concatenated])`, for inputs too
+/// large to hold in one buffer.
+pub struct HashStream(blake3::Hasher);
+
+impl HashStream {
+    pub fn new(tag: &str) -> HashStream {
+        HashStream(blake3::Hasher::new_derive_key(&format!(
+            "{DOMAIN_PREFIX}{tag}"
+        )))
+    }
+
+    pub fn update(&mut self, part: &[u8]) -> &mut Self {
+        self.0.update(part);
+        self
+    }
+
+    pub fn finalize(&self) -> Digest {
+        *self.0.finalize().as_bytes()
+    }
+}
+
 /// [`h`] for inputs that hold secrets (`K_i`, shares, `rho_i`): same output, and the hasher
 /// state that absorbed them (chunk buffer, chaining values) is zeroized after finalize.
 pub fn h_secret(tag: &str, parts: &[&[u8]]) -> Digest {
@@ -63,6 +86,16 @@ pub fn ballot_ctx(election_id: &[u8; 32], voter_id: &[u8; 32], nonce: &[u8; 32])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_stream_matches_h() {
+        let long = vec![0x5Au8; 5000];
+        let mut s = HashStream::new("t");
+        s.update(&long[..7])
+            .update(&long[7..4099])
+            .update(&long[4099..]);
+        assert_eq!(s.finalize(), h("t", &[&long]));
+    }
 
     #[test]
     fn h_secret_matches_h() {

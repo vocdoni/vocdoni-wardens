@@ -135,7 +135,7 @@ async fn read_body(headers: &HeaderMap, body: Body) -> Result<Bytes, ApiErr> {
 /// Decodes a request body; large ones on the blocking pool (`decode_off_executor`).
 async fn decode_body<T>(bytes: Bytes) -> Result<T, ApiErr>
 where
-    T: serde::de::DeserializeOwned + Send + 'static,
+    T: serde::de::DeserializeOwned + serde::Serialize + Send + 'static,
 {
     crate::decode_off_executor(bytes)
         .await

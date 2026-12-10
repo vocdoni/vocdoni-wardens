@@ -122,7 +122,10 @@ impl Reassembler {
 }
 
 /// Digest check, then strict decode of a reassembled message (run it off the async executor).
-pub fn finish<T: DeserializeOwned>(message: &[u8], digest: &Digest) -> Result<T, TransferError> {
+pub fn finish<T: DeserializeOwned + serde::Serialize>(
+    message: &[u8],
+    digest: &Digest,
+) -> Result<T, TransferError> {
     if transfer_digest(message) != *digest {
         return Err(TransferError::Digest);
     }
