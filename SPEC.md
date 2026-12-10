@@ -2314,16 +2314,24 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   fixed wait between attempts, so a policy of many short attempts ends on the 60 s budget.
   The SDK also retries a 502, 503 or 504 whose body is not a hub error, as from a proxy. Request
   bodies being read or admitted share a hub-wide budget of 256 MiB (four 64 MiB bodies); a body
-  that finds no room within `--batch-queue-wait-ms` gets `Busy`. A batch for an unknown, finished,
-  failed or not yet open election is refused before its body is read, and a close or extension
-  body is capped at 64 KiB.
+  that finds no room within `--batch-queue-wait-ms` gets `Busy`. A body not complete within
+  `body_read_timeout` (120 s) of its reservation, whether no byte comes or it trickles in, is
+  refused with `BadRequest` and its reservation freed, so stalled uploads hold the budget for at
+  most that long each. A batch for an unknown, finished, failed or not yet open election is refused
+  before its body is read. A close or extension body is capped at 64 KiB and read from a budget of
+  its own (sixteen such bodies, each within 10 s), so uploads filling the body budget never keep the
+  organizer from closing or extending.
 - A submission takes its queue slot or waiter seat before its signatures are checked, so
   unauthenticated requests with a plausible header can hold them and push honest submitters of
   one election to `Busy`. A deployment SHOULD put a per-client rate limit in front of the batch route.
 - The hub's database has one writer and 4 read-only WAL connections for the API. `GET /census`,
   `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` build large responses and share 2
   seats; a request that finds none free within `--batch-queue-wait-ms` gets `Busy`. Without those
-  seats, unauthenticated reads could stall every election on the hub, not only slow it.
+  seats, unauthenticated reads could stall every election on the hub, not only slow it. A response
+  keeps its seat until it is written (in 64 KiB frames) or its client goes away; one not written
+  within `heavy_write_timeout` (10 s) plus its size at `heavy_write_rate` (1 MiB/s) is cut off and
+  its seat and bytes freed. So clients that stop reading hold at most 2 responses at once, each for
+  a bounded time, and the next reader gets `Busy`.
 - Every batch, in every election, takes at most 48 MiB of envelopes with framing
   (`MAX_BATCH_BYTES`), so its catch-up response stays under 64 MiB; `Sequencer::submit_batches`
   splits a larger submission. At ν = 16 and 16 fields that is about 260 packages without proofs.

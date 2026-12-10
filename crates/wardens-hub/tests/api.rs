@@ -473,6 +473,137 @@ async fn request_bodies_share_a_hub_wide_byte_budget() {
     c.kill().await;
 }
 
+/// SPEC.md "Limits": a body not complete within `body_read_timeout` is refused and frees its
+/// share of the budget, whether no byte comes or the body trickles in, while the client stays
+/// connected; a close has its own small budget, so an organizer closes meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_and_trickling_bodies_free_the_budget_on_their_own() {
+    use tokio::io::AsyncWriteExt;
+    let c = Cluster::start("api_body_deadline", 3, |cfg| {
+        cfg.body_budget = MAX_BODY_BYTES;
+        cfg.batch_queue_wait = Duration::from_millis(500);
+        cfg.body_read_timeout = Duration::from_secs(2);
+    })
+    .await;
+    let mut org = Org::new(16, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let path = routes::batches(&org.eid());
+    let ballot = org.ballot(&vks, 0, &[1]);
+    let batch = org.batch(vec![ballot]);
+    let accepted = || {
+        let (http, path, body) = (c.http.clone(), path.clone(), encode(&batch).unwrap());
+        async move { (http.post(&path, body).await.0 == 200).then_some(()) }
+    };
+    // Header only, kept open: the budget is full until its deadline, not until it disconnects.
+    let _stalled = post_head_only(c.addr(), &path, MAX_BODY_BYTES).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (s, e) = c.http.post_err(&path, &batch).await;
+    assert_eq!((s, e.code), (503, ErrorCode::Busy));
+    assert!(
+        wait_for(Duration::from_secs(10), accepted).await.is_some(),
+        "the stalled upload's budget comes back while it stays connected"
+    );
+    // A trickle of one byte per 100 ms holds it no longer.
+    let mut trickle = post_head_only(c.addr(), &path, MAX_BODY_BYTES).await;
+    let feeder = tokio::spawn(async move {
+        while trickle.write_all(&[0]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ballot = org.ballot(&vks, 1, &[1]);
+    let batch2 = org.batch(vec![ballot]);
+    let (s, e) = c.http.post_err(&path, &batch2).await;
+    assert_eq!((s, e.code), (503, ErrorCode::Busy));
+    // The organizer closes while the trickle still holds the body budget.
+    let close: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    assert_ne!(close.state, ElectionState::KeyCeremony);
+    let posted = wait_for(Duration::from_secs(10), || {
+        let (http, path, body) = (c.http.clone(), path.clone(), encode(&batch2).unwrap());
+        async move { (http.post(&path, body).await.0 != 503).then_some(()) }
+    })
+    .await;
+    assert!(posted.is_some(), "the trickling upload's budget comes back");
+    feeder.abort();
+    c.kill().await;
+}
+
+/// An organizer whose census holds `n` synthetic voters, so the census served back is larger
+/// than what loopback sockets buffer.
+fn large_census_org(seed: u64, n: u32) -> Org {
+    use wardens_protocol::params::{Eligibility, census_root};
+    let mut org = Org::new(seed, &ElectionSpec::new(3, 2, 2, 1, 1));
+    org.census = (0..n)
+        .map(|i| {
+            let mut v = [0u8; 32];
+            v[..4].copy_from_slice(&i.to_be_bytes());
+            v
+        })
+        .collect();
+    org.params.eligibility = Eligibility::Census {
+        root: census_root(&unit_census(&org.census)).unwrap(),
+        size: n,
+    };
+    org
+}
+
+/// GETs of `path` that send their request and never read the answer.
+async fn stalled_gets(
+    addr: std::net::SocketAddr,
+    path: &str,
+    n: usize,
+) -> Vec<tokio::net::TcpStream> {
+    use tokio::io::AsyncWriteExt;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        stream.write_all(head.as_bytes()).await.unwrap();
+        out.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    out
+}
+
+/// SPEC.md "Sizing under load": a heavy response keeps its seat until it is written, so clients
+/// that stop reading hold at most `HEAVY_READS` responses and the next one gets `Busy`; a seat
+/// comes back when its client goes away, or after the write deadline while it stays connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heavy_responses_hold_their_seat_until_written() {
+    for (name, deadline) in [("disconnect", 3600), ("deadline", 2)] {
+        let c = Cluster::start(&format!("api_heavy_{name}"), 3, move |cfg| {
+            cfg.batch_queue_wait = Duration::from_millis(500);
+            cfg.heavy_write_timeout = Duration::from_secs(deadline);
+            cfg.heavy_write_rate = u64::MAX;
+        })
+        .await;
+        let mut org = large_census_org(17, 600_000);
+        c.ready(&mut org).await;
+        let path = routes::census(&org.eid());
+        let (s, b) = c.http.get(&path).await;
+        assert_eq!(s, 200, "{name}");
+        assert!(b.len() > 16 << 20, "{name}: {} bytes", b.len());
+        let mut stalled = stalled_gets(c.addr(), &path, 2).await;
+        let (s, b) = c.http.get(&path).await;
+        assert_eq!(s, 503, "{name}: both seats held");
+        assert_eq!(decode::<ApiError>(&b).unwrap().code, ErrorCode::Busy);
+        if name == "disconnect" {
+            stalled.pop();
+        }
+        let served = wait_for(Duration::from_secs(10), || {
+            let (http, path) = (c.http.clone(), path.clone());
+            async move { (http.get(&path).await.0 == 200).then_some(()) }
+        })
+        .await;
+        assert!(served.is_some(), "{name}: a seat comes back");
+        drop(stalled);
+        c.kill().await;
+    }
+}
+
 struct Counting(Arc<AtomicUsize>);
 
 impl wardens_protocol::validator::BallotValidator for Counting {

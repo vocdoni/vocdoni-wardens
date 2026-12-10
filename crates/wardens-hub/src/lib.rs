@@ -133,6 +133,9 @@ pub struct AppInner {
     pub complaints_in_flight: sessions::ComplaintsInFlight,
     /// Request bodies being read or admitted, hub-wide, in KiB (`HubConfig::body_budget`).
     pub body_budget: Arc<tokio::sync::Semaphore>,
+    /// Close and deadline-extension bodies being read, in KiB: apart from `body_budget`, so large
+    /// uploads never keep an organizer from closing.
+    pub control_budget: Arc<tokio::sync::Semaphore>,
     /// Seats for the HTTP reads that build large responses (census, log, batches).
     pub heavy_reads: Arc<tokio::sync::Semaphore>,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
@@ -302,6 +305,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     ));
     let app = AppState(Arc::new(AppInner {
         body_budget,
+        control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
         heavy_reads: Arc::new(tokio::sync::Semaphore::new(api::HEAVY_READS)),
         transfers,
         complaint_checks,
