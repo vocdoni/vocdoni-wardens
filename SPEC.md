@@ -1954,7 +1954,7 @@ through `wardens-sdk`; there is no CLI for that besides the simulator.
 
 Both databases carry a schema version (`PRAGMA user_version`: 15 for the hub, 12 for a warden),
 and a binary refuses any other version: a new release starts from a new data directory. A new hub
-database uses 16 KiB pages. The protocol version (7), the params version (5), the package version
+database uses 16 KiB pages. The protocol version (9), the params version (5), the package version
 (7) and the envelope version (1) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.
