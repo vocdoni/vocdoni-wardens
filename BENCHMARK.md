@@ -1,10 +1,23 @@
 # Benchmarks
 
-> Work in progress (snapshot of 2026-12-10, 09:50 UTC): the sections below are measured and final; the
-> one-million-voter run, WASM proving, stress and fault runs, audit versus light check at scale, the
-> tally and the summary are still running and will be added.
+Measured on one AMD Ryzen 9 9950X3D (16 cores, 32 threads, 59 GiB RAM, one NVMe SSD) at commit
+`15d8a94`. Every component of an election ran on this one machine.
 
-<!-- summary: filled in when every section is measured -->
+## Summary
+
+| What | Result |
+|---|---|
+| Largest end-to-end election | 1,000,000 voters, 1,100,073 ballots (10 % revotes), ν = 5, unverified: 35.5 min of submission (517 ballots/s on average), result 300 s after the close, full audit of the 131 GB log in 126 s, tally correct |
+| What limited it | the ingest rate of one election (one batch in flight, each warden's per-batch work), which fell from 770 to 380 ballots/s as six SQLite databases on one disk grew to 389 GB (980 GB written, IO stalls 21 % of the time); not CPU (8 of 32 threads busy) and not memory (hub 1.6 GB, wardens under 0.9 GB) |
+| Largest at ν = 16 | 100,000 voters (74 ballots/s): 10^6 would need about 3.5 TB of disk, this machine has 1.2 TB free |
+| Ballot proof, native, one thread | 144 to 189 ms at ν ≤ 5 and 498 to 586 ms at ν = 16, every shape from 1 to 64 fields; the committee, not the fields, sets the cost |
+| Ballot proof, WASM (Node) | 1.7 to 1.8 times native: 0.27 to 0.33 s warm at ν = 5, 0.90 to 0.99 s at ν = 16; at most 1.14 s cold and 178 MB |
+| Ballot proof size and verify | 582 to 959 KB (under a quarter of `MAX_PROOF_BYTES`), 2.3 to 3.7 ms to verify |
+| Admission at the hub | 0.10 ms per envelope without a proof (0.14 ms with a CSP credential), 2.4 ms with one; 5,800 proved envelopes/s on 32 threads |
+| Verified end to end | largest 20,000 voters at ν = 5; 97 proofs/s on 32 threads (about 6 per physical core), 27/s at ν = 16; verified ingest about 110 ballots/s with one batch in flight |
+| Warden tally | 1.44 ms of CPU per counted ballot per warden; 0.30 ms of wall time per counted ballot with five wardens on 32 threads (5 minutes at 10^6) |
+| Receipt check | light: 220 KB and 3 ms at ν = 5 at any size; full: about 64 KB per ballot (verified), the unverified audit 119 KB per ballot at 1.1 GB/s |
+| Complaint proof | 0.89 s on one thread, 0.18 s on 16; 2.44 MB; 30 ms cold verify, 8 ms cached |
 
 ## Machine and method
 
@@ -20,8 +33,12 @@
 
 Method:
 
-- One benchmark at a time on an otherwise idle machine (background services only, load average
-  about 1 before each run).
+- One benchmark at a time. The machine had no other build or benchmark running, but it is shared:
+  another user's test suites (Node and Go) ran in bursts of about 10 to 15 busy threads at times.
+  The `/proc` samples of the end-to-end runs record the whole machine's busy CPU, and during the
+  one-million-voter submission other processes used under one thread on average. Runs that
+  overlapped one of our own stray processes, or a burst of the other user's load, were discarded
+  and repeated.
 - Every binary was built once at the commit and copied to a pinned directory before any
   measurement, so no rebuild could change it mid-run (SHA-256 sums recorded with the raw results).
   The release binaries carry no test hooks (the CI `strings` check passes on them).
@@ -184,9 +201,10 @@ xychart-beta
 ```
 
 The committee dominates prove time, the fields barely matter. Prove time is flat from ν = 3 to
-ν = 5 and then steps up (294 ms at ν = 9, about 500 ms at ν = 16): the trace height is a power of
-two, and the ν commitment openings fill it. From 1 to 64 fields it grows by 15 % at ν = 5 and 10 %
-at ν = 16. The proof stays between 580 KB and 800 KB in approval mode, under a fifth of `MAX_PROOF_BYTES`.
+ν = 5 and then steps up (294 ms at ν = 9, about 500 ms at ν = 16), as a power-of-two trace height
+filled by the ν commitment openings would make it (the trace heights were not instrumented here).
+From 1 to 64 fields it grows by 15 % at ν = 5 and 10 % at ν = 16. The proof stays between 580 KB
+and 800 KB in approval mode, under a fifth of `MAX_PROOF_BYTES`.
 
 Ballot modes:
 
@@ -240,7 +258,7 @@ fields against 680 KB for range15. The largest honest proof measured is 959,225 
 fields, ν = 16), under a quarter of `MAX_PROOF_BYTES`; the largest prove time 586 ms on one thread.
 Verification costs 2.3 to 3.7 ms on one thread in every shape.
 
-Plonky3's multithreading helps only where the trace is tall (large ν) and narrow:
+Plonky3's multithreading helps mainly at large ν:
 
 ```mermaid
 xychart-beta
@@ -263,7 +281,68 @@ below about 24 fields; from 32 fields up one proof on 32 threads is slower than 
 against 182 ms at 64 fields). A server proving many ballots should run one single-threaded proof
 per core instead (the verified end-to-end section measures that).
 
-<!-- wasm section -->
+## Ballot STARK, WASM (Node)
+
+The same prover compiled to `wasm32-unknown-unknown` with `simd128`, wrapped by wasm-bindgen and run
+by `crates/wardens-wasm/run.mjs` in Node 22 on one thread. The first call of a process is cold (it
+builds the per-election setup), the next are warm; memory is the WASM linear memory after the last
+call (its peak). Native is `examples/native` on the same fixture, one thread, warm.
+
+```sh
+B/harness/zz-fixture <dir> <nu> <theta> <n> <config>
+node B/run.mjs B/wasm-pkg/ballot_stark_wasm.js <dir> 4   # three processes per shape
+B/examples/native <dir> 4
+```
+
+Main shapes, approval mode, census cap 10^6, three Node processes of four calls each (median,
+range):
+
+| ν / θ | Fields | WASM cold | WASM warm | WASM memory | Native warm | WASM / native | Proof |
+|---|---|---|---|---|---|---|---|
+| 5 / 3 | 8 | 351 ms (347 to 353) | 281 ms (272 to 291) | 56 MB | 160 ms | 1.76 | 593 KB |
+| 5 / 3 | 24 | 380 ms (363 to 385) | 297 ms (283 to 312) | 60 MB | 165 ms | 1.80 | 610 KB |
+| 5 / 3 | 64 | 406 ms (402 to 408) | 328 ms (322 to 343) | 81 MB | 191 ms | 1.72 | 657 KB |
+| 16 / 9 | 8 | 1,064 ms (1,040 to 1,065) | 918 ms (914 to 941) | 146 MB | 519 ms | 1.77 | 627 KB |
+| 16 / 9 | 24 | 1,082 ms (1,076 to 1,083) | 950 ms (939 to 983) | 151 MB | 539 ms | 1.76 | 653 KB |
+| 16 / 9 | 64 | 1,136 ms (1,136 to 1,136) | 993 ms (977 to 1,003) | 178 MB | 558 ms | 1.78 | 730 KB |
+
+`bench` configuration of `scripts/wasm-bench.sh` (quadratic, weighted, 8 fields, `L` 2) and
+range15 (values 0 to 15), three Node processes of four calls each (median, range):
+
+| ν / θ | Shape | WASM cold | WASM warm | WASM memory | Native warm | Proof |
+|---|---|---|---|---|---|---|
+| 5 / 3 | bench, 8 fields | 336 ms (330 to 341) | 275 ms (270 to 306) | 53 MB | 161 ms | 602 KB |
+| 16 / 9 | bench, 8 fields | 1,021 ms (1,020 to 1,033) | 905 ms (901 to 910) | 146 MB | 513 ms | 627 KB |
+| 5 / 3 | range15, 8 fields | 350 ms (346 to 354) | 279 ms (273 to 297) | 58 MB | 165 ms | 612 KB |
+| 5 / 3 | range15, 24 fields | 371 ms (358 to 395) | 299 ms (288 to 327) | 69 MB | 165 ms | 660 KB |
+
+Every field count, from the native grid's one Node process per shape (one cold, two warm calls;
+warm median, approval):
+
+| Fields | 1 | 8 | 16 | 24 | 32 | 48 | 64 |
+|---|---|---|---|---|---|---|---|
+| ν = 5, WASM warm | 265 ms | 276 ms | 285 ms | 290 ms | 290 ms | 309 ms | 326 ms |
+| ν = 16, WASM warm | 903 ms | 922 ms | 921 ms | 935 ms | 957 ms | 981 ms | 980 ms |
+
+```mermaid
+xychart-beta
+    title "WASM prove time vs fields, warm, nu = 5, approval (ms)"
+    x-axis "fields" [1, 8, 16, 24, 32, 48, 64]
+    y-axis "prove (ms)" 0 --> 1100
+    line [265, 276, 285, 290, 290, 309, 326]
+```
+
+```mermaid
+xychart-beta
+    title "WASM prove time vs fields, warm, nu = 16, approval (ms)"
+    x-axis "fields" [1, 8, 16, 24, 32, 48, 64]
+    y-axis "prove (ms)" 0 --> 1100
+    line [903, 922, 921, 935, 957, 981, 980]
+```
+
+WASM costs 1.7 to 1.8 times native, whatever the shape. The worst case measured, 64 fields at
+ν = 16, proves in 1.14 s cold with 178 MB of linear memory, far inside the browser budget of 15 s
+cold and 1 GiB that `scripts/wasm-bench.sh` enforces.
 
 ## Complaint proofs
 
@@ -349,13 +428,13 @@ xychart-beta
     line [10209, 31362, 47304, 37055, 27205]
 ```
 
-With proofs, the ballot STARK is 96 % of the cost and admission scales with the cores: about
-5,800 envelopes per second on the whole machine, 14 times one thread. Without proofs an envelope
-costs 0.1 ms (mostly the voter's ML-DSA verification); a 64-envelope batch is then too small to
-feed more than 8 threads, and above that thread start-up costs more than it saves. The hub sizes
-its pool the same way (one thread per 8 envelopes, `MIN_CHUNK`, at most the core count), so it
-never runs 32 threads on such a batch. A CSP credential adds 0.034 ms per envelope.
-Building and proving the 512 ballots took 5.5 s on 32 threads (93 proved ballots per second).
+With proofs, the ballot STARK is 96 % of the cost and admission scales with the cores: about 5,800
+envelopes per second on the whole machine, 14 times one thread. Without proofs an envelope costs 0.1
+ms (mostly the voter's ML-DSA verification), and the rate peaks at 8 threads: with 64-envelope
+batches, starting more threads per batch apparently costs more than it saves. The hub sizes its pool
+the same way (one thread per 8 envelopes, `MIN_CHUNK`, at most the core count), so it never runs 32
+threads on such a batch. A CSP credential adds 0.034 ms per envelope. Building and proving the 512
+ballots took 5.5 s on 32 threads (93 proved ballots per second).
 
 ## End to end, verified (real proofs)
 
@@ -365,7 +444,8 @@ Building and proving the 512 ballots took 5.5 s on 32 threads (93 proved ballots
 admitted in batches of 50 one after the other, then closed. Three runs.
 
 ```sh
-B/e2e-verified-bench --ignored --nocapture   # cargo test --release -p wardens-e2e-verified --test bench
+# cargo test --release -p wardens-e2e-verified --test bench -- --ignored --nocapture
+B/e2e-verified-bench --ignored --nocapture
 ```
 
 | ν / θ | Prove 1,000 ballots (32 threads) | Admit 1,000 (batches of 50) | Close to result | Peak RSS |
@@ -377,11 +457,29 @@ Proving throughput is 97 ballots per second at ν = 5 on the whole machine, abou
 physical core (3 per hardware thread), and 27 per second at ν = 16. Admission of a verified ballot
 (the hub checks the proof, then each warden checks it again with its custody check) runs at 113
 ballots per second at ν = 5 and 48 at ν = 16 here, with one batch of 50 in flight at a time; the
-close costs well under two seconds at either size because the hub keeps running commitment sums.
+close takes under two seconds at 1,000 ballots.
 The hub's tick is 200 ms and the test polls every 100 ms, so close-to-result carries a few hundred
 milliseconds of timer granularity.
 
-<!-- verified big -->
+Larger verified elections, ν = 5, one run each (a throwaway copy of the test with the voter count
+from the environment; the in-process cluster as above):
+
+```sh
+VOTERS=<n> NU=5 B/harness/zz-verified-big --ignored --nocapture
+```
+
+| Voters | Prove (32 threads) | Admit (batches of 50) | Close to result | Peak RSS of the test |
+|---|---|---|---|---|
+| 1,000 | 10.3 s (97/s) | 8.8 s (113/s) | 0.63 s | 10 GB (both ν) |
+| 5,000 | 51.7 s (97/s) | 45.7 s (109/s) | 1.80 s | 6.5 GB |
+| 20,000 | 210.7 s (95/s) | 191.0 s (105/s) | 6.37 s | 17.8 GB |
+
+20,000 is the largest verified election run here. It is bounded by this test's design, which holds
+every proved envelope (about 660 KB each) in memory before it submits them and runs the hub and the
+wardens in the same process, and by time: at 95 proofs per second on this machine a verified
+election of 10^6 voters would need about 3 hours of proving alone (an extrapolation), which in a
+real election the voters' devices do. Verified admission ran at about 105 to 113 ballots per second
+with one batch of 50 in flight; each warden verifies every proof again in its custody check.
 
 ## End to end, unverified
 
@@ -441,4 +539,263 @@ B/harness/zz-stream check --hub <url> --trusted <dir>/trusted.txt --election <id
   --receipt <digest> --which audit
 ```
 
-<!-- stream table -->
+One run per row (the largest takes 41 minutes):
+
+| ν / θ / q | Voters | Ballots (10 % revote) | Ingest (ballots/s) | Batch ack p50 / p95 | Close to result | Full audit | Driver peak RSS |
+|---|---|---|---|---|---|---|---|
+| 5 / 3 / 4 | 100,000 | 110,028 | 895 | 3.1 s / 3.8 s (768 per batch) | 32.4 s | 13.1 GB in 11.5 s, 0.6 GB RSS | 3.4 GB |
+| 5 / 3 / 4 | 1,000,000 | 1,100,073 | 517 | 5.4 s / 10.1 s (768 per batch) | 300 s | 131.1 GB in 126 s, 1.2 GB RSS | 3.8 GB |
+| 16 / 9 / 12 | 100,000 | 110,028 | 74 | 13.7 s / 18.6 s (256 per batch) | 94.8 s | 39.6 GB in 34.9 s, 0.7 GB RSS | 3.7 GB |
+
+Every election finished with the expected tally and passed the full audit (`Finished`,
+`Consistent`, ν partials, 0 excluded).
+
+Per process, from the `/proc` samples:
+
+| Run | Hub CPU | CPU per warden | Hub peak RSS | Warden peak RSS | Hub disk | Disk per warden | Written to disk, hub / each warden | Loopback traffic |
+|---|---|---|---|---|---|---|---|---|
+| ν = 5, 100,000 voters | 112 s | 326 s | 0.95 GB | 0.28 to 0.34 GB | 7.0 GB | 6.4 GB | 16.7 / 14.5 GB | 41.4 GB |
+| ν = 5, 1,000,000 voters | 1,158 s | 3,182 s | 1.59 GB | 0.65 to 0.84 GB | 69.7 GB | 63.8 GB | 207 / 155 GB | 416 GB |
+| ν = 16, 100,000 voters | 1,899 s | 578 to 596 s | 1.67 GB | 0.32 to 0.59 GB | 20.9 GB | 20.4 GB | 46.9 / 43.2 GB | 354 GB |
+
+The one-million-voter election is the largest this machine ran: 1,000,000 voters in the census,
+1,100,073 ballots in 35.5 minutes of submission (517 ballots per second on average), the result
+5 minutes after the close, and a full audit of the 131 GB log in 2 minutes. Nothing ran out: the
+hub and the wardens stayed under 1.6 GB of RSS, the disk kept over 800 GB free, and the CPU
+averaged 8 of 32 threads busy during submission (other users' processes took under one thread).
+What limited it is the ingest rate of one election, which fell as the databases grew:
+
+| Minutes into submission | 0 to 2 | 4 to 6 | 8 to 10 | 12 to 14 | 16 to 18 | 20 to 22 | 24 to 26 | 28 to 30 | 32 to 34 |
+|---|---|---|---|---|---|---|---|---|---|
+| Ballots per second | 768 | 666 | 634 | 506 | 448 | 461 | 358 | 390 | 378 |
+
+```mermaid
+xychart-beta
+    title "Ingest rate of one election vs time, 1,000,000 voters, nu = 5 (ballots/s)"
+    x-axis "minutes into submission" [1, 5, 9, 13, 17, 21, 25, 29, 33]
+    y-axis "ballots per second" 0 --> 900
+    line [768, 666, 634, 506, 448, 461, 358, 390, 378]
+```
+
+Two things set that rate. The hub handles the batches of one election one at a time, so one election
+commits one batch after the other (a 768-ballot batch about every 0.9 s at 100,000 voters, every 2 s
+at the end of the 10^6 run; the sequencers' ack latency above includes the wait in that queue): the
+per-batch work at each warden (decapsulate and check every package, ML-DSA, store, sign once with
+SLH-DSA) is on the critical path, while most cores stay idle. And the six SQLite databases share one
+NVMe: by the end of the run they held 389 GB, far more than the 40 GB page cache, the machine had
+written 980 GB to the disk (each database writes about 2.3 times its final size: WAL, then
+checkpoint), and `/proc/pressure/io` showed tasks stalled on IO about 21 % of the time. Running
+several elections on the same wardens does not raise the total (stress below: four elections
+together ingest 887 ballots per second), so the per-election pipeline is not the only limit: each
+warden process, with its one SQLite store for every election, keeps about 1.6 cores busy and no
+more. Separate disks per warden would lift the IO part; this machine cannot show by how much.
+
+At ν = 16 both limits are tighter. The hub sends every envelope to all 16 wardens (3.2 MB of
+loopback traffic per ballot against 0.38 MB at ν = 5), and its CPU per ballot grows to 17 ms,
+against 1 ms at ν = 5; 17 databases take 3.2 MB per ballot (347 GB for this run) and wrote 737 GB.
+With the IO stall share at about 44 %, the 100,000-voter election ingested 74 ballots per second,
+against 165 per second for 10,000 voters (`wardens-sim run`, databases still in the page cache).
+At 10^6 voters ν = 16 would need about 3.5 TB of disk on one machine, more than this one has free
+(1.2 TB): 100,000 voters is the largest ν = 16 run here. At the measured 74 ballots per second a
+million-voter ν = 16 election would take over 4 hours of submission on one machine, an
+extrapolation. With each warden on its own machine and disk, the hub's 17 ms of CPU per ballot
+(about 60 ballots per second for each core it can use) sets the ceiling.
+
+## Stress: parallel elections and faults
+
+`wardens-sim stress`: one cluster of warden processes and one hub, K elections at once (committee of
+election `e` is wardens `e, e+1, ...` modulo N), ballots built first on 16 threads, then submitted
+by every election at once; then all close; each election is checked against its expected tally and
+with `verify_election`. 8 fields, values 0 to 10, ν = 5, θ = 3, q = 4. One run each.
+
+```sh
+B/wardens-sim stress --hub-bin B/wardens-hub --warden-bin B/warden --work-dir <dir> \
+  --out <report.md> --wardens <N> --elections <K> --nu 5 --theta 3 --q 4 --nf 8 \
+  --max-value 10 --voters <n> --revote <r> --batch 512 [--submitters 2] [--fault <spec>]
+```
+
+| Run | Wardens | Elections | Voters each | Ballots | Aggregate ingest (ballots/s) | Batch latency p50 / p95 | Close phase | Result |
+|---|---|---|---|---|---|---|---|---|
+| K = 4 | 5 | 4 | 25,000 (10 % revote) | 110,000 | 887 | 4.1 s / 7.4 s | 27.5 s | 4 of 4 correct and verified |
+| K = 16 | 8 | 16 | 6,000 (10 % revote) | 105,600 | 991 | 7.4 s / 12.4 s | 26.1 s | 16 of 16 correct and verified |
+| warden killed | 5 | 1 | 50,000 | 50,000 | 657 | 1.1 s / 3.0 s | 16.6 s | correct and verified |
+| hub killed | 5 | 1 | 50,000 | 50,000 | 582 | 1.3 s / 3.1 s | 15.3 s | correct and verified |
+
+```mermaid
+xychart-beta
+    title "Aggregate ingest vs parallel elections, nu = 5 (ballots/s)"
+    x-axis "elections at once" [1, 4, 16]
+    y-axis "ballots per second" 0 --> 1100
+    bar [895, 887, 991]
+```
+
+(One election: the 100,000-voter streaming run, the same ballot shape.) A batch of 1,024 envelopes
+of 16 fields no longer fits in `MAX_BATCH_BYTES` (48 MiB) at ν = 5: the stress tool refused it
+client-side, so at most about 770 envelopes fit in one batch. Parallel elections share the
+warden processes and the disk, and the total stays near 900 to 1,000 ballots per second: in K = 4
+each warden averaged 1.6 cores during submission (peaks of 7 to 10), with up to 38 threads in
+uninterruptible IO sleep at a sample. Peak RSS stayed at 1.6 GB (hub) and 0.5 to 1.0 GB (wardens)
+for K = 4, 2.7 GB for the hub at K = 16.
+
+Faults, `--fault kill-warden:2@submit+5/5` (SIGKILL warden 2 five seconds into submission, restart
+it five seconds later) and `--fault kill-hub@submit+5/3` (SIGKILL the hub, restart it three seconds
+later):
+
+| Fault | Down for | Reconnected after restart | First commit after restart | Ingest in the 5 s buckets around it | Client errors |
+|---|---|---|---|---|---|
+| warden 2 killed | 5.0 s | 2.3 s | 3.5 s | 922, 717, 410, then 819 | none |
+| hub killed | 3.0 s | 3.8 s (all wardens) | 3.5 s | 922, 0, 410, then 614 | 9 connect and 2 other transport errors, retried |
+
+Both elections finished with the expected tally and passed `verify_election` with all 5 partials:
+the restarted warden caught up and published its partial, and the restarted hub resumed from its
+database while the sequencers retried.
+
+## Verification: full audit vs light receipt check
+
+A voter's receipt is its package digest. The light check (`verify_ballot_counted_light`) downloads
+the key set, the partials, the r acks, the ν commitment sums and one Merkle path of the counted set,
+and checks the receipt against them; the full check (`verify_ballot_counted_online`) first rebuilds
+and checks the whole election from the log (without the ballot proofs). Both exist for verified
+elections only: on an unverified election they return `NotVerifiedElection`, and the full audit
+there is `verify_election`. Downloads are the client's received bytes over loopback.
+
+Verified elections (`tests/bench.rs` at 1,000 ballots, three runs; a throwaway copy of it with the
+voter count from the environment at 5,000 and 20,000, one run each), ν = 5 unless noted:
+
+```sh
+B/e2e-verified-bench --ignored --nocapture
+VOTERS=<n> NU=5 B/harness/zz-verified-big --ignored --nocapture
+```
+
+| ν | Ballots | Light check: download, time | Full check: download, time |
+|---|---|---|---|
+| 5 | 1,000 | 220,252 bytes, 3 ms | 63.9 MB, 151 ms (127 to 173) |
+| 5 | 5,000 | 220,348 bytes, 3 ms | 318.9 MB, 478 ms |
+| 5 | 20,000 | 220,487 bytes, 4 ms | 1,275.7 MB, 2,812 ms |
+| 16 | 1,000 | 664,812 bytes, 8 ms (8 to 10) | 192.6 MB, 266 ms (240 to 284) |
+
+```mermaid
+xychart-beta
+    title "Full receipt check time vs ballots, verified, nu = 5 (ms)"
+    x-axis "ballots" ["1,000", "5,000", "20,000"]
+    y-axis "full check (ms)" 0 --> 3000
+    line [151, 478, 2812]
+```
+
+```mermaid
+xychart-beta
+    title "Light receipt check time vs ballots, verified, nu = 5 (ms)"
+    x-axis "ballots" ["1,000", "5,000", "20,000"]
+    y-axis "light check (ms)" 0 --> 3000
+    line [3, 3, 4]
+```
+
+The full check downloads 63.8 KB per ballot and takes 0.10 to 0.15 ms per ballot (download and
+rebuild), about linear; at 10^6 ballots it would download about 64 GB. The light check grows by 32
+bytes per doubling of the counted set (235 bytes from 1,000 to 20,000 ballots). The memory of the
+two receipt checks cannot be separated inside the in-process test; the light check's evidence is
+about 220 KB.
+
+Unverified elections, full audit `verify_election` in its own process (`/usr/bin/time` for the
+peak RSS):
+
+| ν | Logged ballots | Downloaded | Time | Peak RSS | Download rate |
+|---|---|---|---|---|---|
+| 5 | 110,028 | 13.1 GB | 11.5 s | 0.61 GB | 1.14 GB/s |
+| 5 | 1,100,073 | 131.1 GB | 126 s | 1.19 GB | 1.04 GB/s |
+| 16 | 110,028 | 39.6 GB | 34.9 s | 0.69 GB | 1.13 GB/s |
+
+```mermaid
+xychart-beta
+    title "Full audit download vs logged ballots, nu = 5 (GB, unverified)"
+    x-axis "logged ballots" ["110,028", "1,100,073"]
+    y-axis "downloaded (GB)" 0 --> 140
+    bar [13.1, 131.1]
+```
+
+The full audit streams: its memory grows by 0.6 GB from 110,000 to 1.1 million ballots while the
+download grows tenfold, and it runs at the loopback rate of about 1.1 GB/s, so at 10^6 voters it
+costs 131 GB and two minutes on one machine (about 119 KB per logged ballot at ν = 5 and 360 KB at
+ν = 16, about twice the envelope; this run did not break the rest down). The light check does not
+grow with the
+election except by its Merkle path (32 bytes per doubling): 220 KB at ν = 5 whether 1,000 or
+20,000 ballots were cast, and a few milliseconds.
+
+## Warden tally time vs counted ballots
+
+Close to result is the organizer's close request to the `Finished` result: the hub freezes the
+log, each warden re-opens its share of every counted package (decapsulate, derive `r`, check the
+commitment, sum), signs its partial, and the hub waits the 2 s partial grace after the θ-th partial.
+Warden CPU in the close is each warden's CPU time from the end of submission to the end of the run,
+from the `/proc` samples (1,000 and 10,000 voters from `wardens-sim run`, the rest from the
+streaming driver). On this machine all five wardens share the 32 threads.
+
+| ν | Counted ballots | Logged ballots | Close to result | Minus the 2 s grace, per counted ballot | Warden CPU in the close, per counted ballot |
+|---|---|---|---|---|---|
+| 5 | 1,000 | 1,000 | 3.45 s | 1.45 ms | |
+| 5 | 10,000 | 10,000 | 5.12 s | 0.31 ms | |
+| 5 | 100,000 | 110,028 | 32.4 s | 0.30 ms | 1.43 ms (143 s per warden) |
+| 5 | 1,000,000 | 1,100,073 | 300 s | 0.30 ms | 1.44 ms (1,435 s per warden) |
+| 16 | 1,000 | 1,000 | 3.54 s | 1.54 ms | |
+| 16 | 10,000 | 10,000 | 10.75 s | 0.88 ms | |
+| 16 | 100,000 | 110,028 | 94.8 s | 0.93 ms | 1.49 ms (149 s per warden) |
+
+```mermaid
+xychart-beta
+    title "Close to result per counted ballot, nu = 5, 5 wardens on one machine (ms, minus 2 s grace)"
+    x-axis "counted ballots" ["1,000", "10,000", "100,000", "1,000,000"]
+    y-axis "ms per counted ballot" 0 --> 1.6
+    line [1.45, 0.31, 0.30, 0.30]
+```
+
+The tally is linear in the counted ballots once the fixed cost (ceremony messages, signatures, the
+grace) is amortized: 0.30 ms of wall time per counted ballot at ν = 5 with five wardens on 32
+threads, 5 minutes at 10^6. Each warden spends 1.44 ms of CPU per counted ballot, twice the
+0.73 ms `check_share` of the micro-benchmark (the rest was not broken down here), and spreads it
+over the cores: during the close the machine ran 25 of 32 threads busy, so the close is CPU-bound
+here. A warden on its own 16-core machine would need about 1.44 ms × 10^6 / 16 ≈ 90 s at 10^6 if
+its tally used every core, an estimate.
+
+## Conclusions
+
+Bottlenecks, in the order a growing election meets them:
+
+1. **One election's ingest pipeline.** The hub handles one election's batches one at a time, and
+   every warden must check, store and sign each batch before the next goes out, so one election
+   ingests one batch after the other: 700 to 900 ballots/s at ν = 5 with small databases, 165/s at
+   ν = 16. Most cores stay idle while it runs. More elections on the same wardens do not add up
+   (887 ballots/s for four, 991 for sixteen on eight wardens): each warden process keeps about 1.6
+   cores busy.
+2. **Storage.** Each ballot costs about 63 KB at the hub and 58 KB at every warden at ν = 5 (3.2 MB
+   in all at ν = 16), and SQLite writes about 2.3 times that. With every database on one disk the
+   IO stall share reached 21 % (ν = 5, 10^6 voters) and 44 % (ν = 16, 10^5 voters), and the ingest
+   rate halved while the databases grew past the 40 GB page cache. Disk size, not RAM or CPU, is
+   what stops a 10^6-voter ν = 16 election on this machine (about 3.5 TB).
+3. **The hub's fan-out at large ν.** The hub forwards every envelope to every warden: loopback
+   traffic is about ν + 1 envelopes per ballot (0.38 MB at ν = 5, 3.2 MB at ν = 16), and the hub's
+   CPU per ballot grows from 1 ms to 17 ms. At ν = 16 the hub, not the wardens, is the busiest
+   process.
+4. **Proving, for verified elections.** A proof costs 0.15 to 0.6 s of one core natively and 1.7 to
+   1.8 times that in WASM, so a voter's browser proves in at most about 1.2 s; a server proving
+   for voters gets about 6 proofs per second per physical core at ν = 5. Verifying a proof (2.4 ms)
+   is 96 % of the hub's admission cost, and admission scales with the cores (5,800 proofs/s).
+
+Scaling laws measured here:
+
+- Prove time ≈ a step function of ν (flat to ν = 5, about 2 times at ν = 9, 3.3 times at ν = 16),
+  plus 0.4 (ν = 5) to 0.8 ms (ν = 16) per field; proof size ≈ 580 to 610 KB plus 3 (ν = 5) to
+  6 KB (ν = 16) per lane, more with `unique_values`.
+- Voter package build ≈ 0.73·ν ms; warden custody check 0.73 ms per package; warden tally 1.44 ms of
+  CPU per counted ballot; hub close: a fixed few seconds plus the wardens' tally.
+- Storage and audit download are linear in the ballots: 63 KB (hub), 58 KB (each warden) and
+  119 KB (full audit) per ballot at ν = 5; the light receipt check stays at about 220 KB.
+- Memory grows slowly with the election: the hub peaked at 0.95 GB at 10^5 and 1.6 GB at 10^6
+  voters, each warden at 0.3 and 0.8 GB, the full audit at 0.6 and 1.2 GB, while the data grew
+  tenfold. The component that grows in step with the voters is the simulator's `run` mode, which
+  keeps every voter and envelope in memory (about 0.47 MB per ballot at ν = 5) and fails well
+  before 100,000 voters on 59 GB.
+
+What dominates the cost of a 10^6-voter election at ν = 5 on one machine: submission time (35 min,
+pipeline and disk bound), then the wardens' tally CPU (5 × 24 CPU-minutes, 5 minutes of wall time on
+32 threads), then the audit (2 minutes for 131 GB). Proving adds about 44 CPU-hours for a verified
+election (10^6 × 0.16 s on one core), spread over the voters' own devices.
