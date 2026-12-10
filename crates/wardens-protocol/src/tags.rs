@@ -26,6 +26,8 @@ pub mod hash {
     pub const COMPLAINT_HEDGE: &str = "complaint-hedge";
     /// The prover-randomness hedge of the ballot STARK (`wardens-circuit`).
     pub const STARK_HEDGE: &str = "stark-hedge";
+    /// The ballot prover's hedge input, from its witness and package (`wardens-circuit`).
+    pub const BALLOT_HEDGE: &str = "ballot-hedge";
 }
 
 /// Tags of signed messages `"vocdoni-wardens v1 " + tag || 0x00 || body`.
@@ -69,6 +71,7 @@ pub const ALL: &[&str] = &[
     hash::LATTICE_CDT,
     hash::COMPLAINT_HEDGE,
     hash::STARK_HEDGE,
+    hash::BALLOT_HEDGE,
     sig::CREATE,
     sig::CLOSE,
     sig::BALLOT,
@@ -122,5 +125,6 @@ mod tests {
         assert_eq!(super::hash::LATTICE_CDT, "lattice-cdt");
         assert_eq!(super::hash::COMPLAINT_HEDGE, "complaint-hedge");
         assert_eq!(super::hash::STARK_HEDGE, "stark-hedge");
+        assert_eq!(super::hash::BALLOT_HEDGE, "ballot-hedge");
     }
 }

@@ -14,6 +14,7 @@ use wardens_ballot::witness::decode_witness;
 use wardens_circuit::circuit::ElectionCircuit;
 use wardens_circuit::config::ProverConfig;
 use wardens_protocol::package::parse_package;
+use zeroize::Zeroize;
 
 /// Milliseconds per phase of one proof, and the shape it was proved at.
 #[derive(Clone, Debug, Default)]
@@ -138,6 +139,33 @@ pub fn prove_timed(
     ))
 }
 
+/// [`prove_bytes`], then zeroes `witness` whatever the outcome. The browser entry points pass
+/// the witness as `&mut [u8]`, so wasm-bindgen copies the zeroes back to the caller's array and
+/// the copy in linear memory is cleared before it is freed.
+pub fn prove_bytes_wiping(
+    policy: &[u8],
+    package: &[u8],
+    witness: &mut [u8],
+    weight: u64,
+) -> Result<Vec<u8>, String> {
+    let res = prove_bytes(policy, package, witness, weight);
+    witness.zeroize();
+    res
+}
+
+/// [`prove_timed`], then zeroes `witness` as [`prove_bytes_wiping`] does.
+pub fn prove_timed_wiping(
+    policy: &[u8],
+    package: &[u8],
+    witness: &mut [u8],
+    weight: u64,
+    now: &dyn Fn() -> f64,
+) -> Result<(Vec<u8>, Timings), String> {
+    let res = prove_timed(policy, package, witness, weight, now);
+    witness.zeroize();
+    res
+}
+
 /// `"ok"`, or the name of the first failing known answer: the lattice module's
 /// (`lattice::kat::check`), then the package bytes' (`package::kat_check`).
 pub fn lattice_kat() -> String {
@@ -163,14 +191,15 @@ mod web {
 
     /// Proves the package (policy, package and witness bytes) for the eligibility `weight` (a
     /// BigInt), which must be the package's, with OS entropy from `crypto.getRandomValues`.
+    /// Zeroes the caller's `witness` array; the prover's own buffers are freed uncleared.
     #[wasm_bindgen]
     pub fn prove(
         policy: &[u8],
         package: &[u8],
-        witness: &[u8],
+        witness: &mut [u8],
         weight: u64,
     ) -> Result<Vec<u8>, JsError> {
-        super::prove_bytes(policy, package, witness, weight).map_err(|e| JsError::new(&e))
+        super::prove_bytes_wiping(policy, package, witness, weight).map_err(|e| JsError::new(&e))
     }
 
     /// [`super::lattice_kat`] under wasm32: `"ok"` or the first failing known answer.
@@ -180,9 +209,10 @@ mod web {
     }
 
     /// Bytes of WASM linear memory; it only grows, so the value after a call is the peak so far.
+    /// In `f64`: 65,536 pages of 64 KiB is 4 GiB, which overflows a wasm32 `usize`.
     #[wasm_bindgen]
     pub fn memory_bytes() -> f64 {
-        (core::arch::wasm32::memory_size::<0>() * 65536) as f64
+        core::arch::wasm32::memory_size::<0>() as f64 * 65536.0
     }
 
     #[wasm_bindgen(getter_with_clone)]
@@ -192,12 +222,13 @@ mod web {
         pub timings: String,
     }
 
-    /// [`prove`] with phase timings from the JS clock `now` (e.g. `performance.now`).
+    /// [`prove`] with phase timings from the JS clock `now` (e.g. `performance.now`); zeroes
+    /// `witness` too.
     #[wasm_bindgen]
     pub fn prove_timed(
         policy: &[u8],
         package: &[u8],
-        witness: &[u8],
+        witness: &mut [u8],
         weight: u64,
         now: &js_sys::Function,
     ) -> Result<TimedProof, JsError> {
@@ -206,7 +237,7 @@ mod web {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(f64::NAN)
         };
-        let (proof, t) = super::prove_timed(policy, package, witness, weight, &clock)
+        let (proof, t) = super::prove_timed_wiping(policy, package, witness, weight, &clock)
             .map_err(|e| JsError::new(&e))?;
         let timings = t.json(proof.len());
         Ok(TimedProof { proof, timings })

@@ -1223,8 +1223,6 @@ dependencies = [
 [[package]]
 name = "p3-batch-stark"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3de9ea6d9df5aaa3bcd70a2deb1be64b88281f0908f7b5032079dc1b1b1ead02"
 dependencies = [
  "hashbrown",
  "p3-air",
@@ -2779,6 +2777,7 @@ dependencies = [
  "wardens-circuit",
  "wardens-protocol",
  "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]

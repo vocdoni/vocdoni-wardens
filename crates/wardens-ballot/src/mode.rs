@@ -89,7 +89,43 @@ impl BallotMode {
         if max_weight == 0 || max_weight > MAX_CENSUS_WEIGHT {
             return Err(PolicyError::MaxWeight);
         }
+        // Every ballot costs within `cost_range`; the bounds must leave one cost.
+        let (min_cost, max_cost) = self.cost_range();
+        let limit = u128::from(if self.cost_from_weight {
+            max_weight
+        } else {
+            self.max_value_sum
+        });
+        let min_sum = u128::from(self.min_value_sum);
+        if min_sum > max_cost || min_sum > limit || min_cost > limit {
+            return Err(PolicyError::CostUnsatisfiable);
+        }
         Ok(())
+    }
+
+    /// The smallest and largest cost `Σ v^e` of a ballot in range: `n` values at `min` (or
+    /// `min, min + 1, ...` with `unique_values`) and `n` at `max` (or `max, max − 1, ...`).
+    /// For a mode whose `max_value < 2^20` and `n <= 64` (`validate`'s first checks).
+    pub fn cost_range(&self) -> (u128, u128) {
+        let e = u32::from(self.cost_exponent);
+        let n = u64::from(self.num_fields);
+        let (lo, hi) = (u128::from(self.min_value), u128::from(self.max_value));
+        if self.unique_values {
+            let lows = (0..n).map(|i| (lo + u128::from(i)).pow(e)).sum();
+            let highs = (0..n)
+                .map(|i| hi.saturating_sub(u128::from(i)).pow(e))
+                .sum();
+            (lows, highs)
+        } else {
+            (u128::from(n) * lo.pow(e), u128::from(n) * hi.pow(e))
+        }
+    }
+
+    /// The least weight a voter needs to cast any ballot when `cost_from_weight`: the larger of
+    /// `min_value_sum` and the smallest cost. `None` without `cost_from_weight`.
+    pub fn min_weight_to_vote(&self) -> Option<u128> {
+        self.cost_from_weight
+            .then(|| self.cost_range().0.max(u128::from(self.min_value_sum)))
     }
 }
 
@@ -292,6 +328,89 @@ mod tests {
         // The inverted davinci row is also refused as a policy.
         let disabled = mode(3, false, false, 1, (0, 50), (0, 0));
         assert_eq!(disabled.validate(1), Err(PolicyError::MaxValueSum));
+    }
+
+    /// Cost bounds no ballot can meet are refused: `min_value_sum` above the largest cost or
+    /// the limit, or the smallest cost above the limit (`max_value_sum`, or `max_weight` with
+    /// `cost_from_weight`). One unit less on each side validates.
+    #[test]
+    fn unsatisfiable_cost_rules_are_refused() {
+        let unsat = Err(PolicyError::CostUnsatisfiable);
+        // n = 4, values 3..=3, e = 2: every ballot costs 36.
+        let m = mode(4, false, false, 2, (3, 3), (36, 0));
+        assert_eq!(m.validate(1), Ok(()));
+        assert_eq!(mode(4, false, false, 2, (3, 3), (35, 0)).validate(1), unsat);
+        assert_eq!(
+            mode(4, false, false, 2, (3, 3), (36, 36)).validate(1),
+            Ok(())
+        );
+        assert_eq!(
+            mode(4, false, false, 2, (3, 3), (36, 37)).validate(1),
+            unsat
+        );
+        // min_value_sum above max_value_sum, and above the largest cost n·max^e = 4·25.
+        assert_eq!(
+            mode(4, false, false, 2, (0, 5), (50, 50)).validate(1),
+            Ok(())
+        );
+        assert_eq!(
+            mode(4, false, false, 2, (0, 5), (50, 51)).validate(1),
+            unsat
+        );
+        assert_eq!(
+            mode(4, false, false, 2, (0, 5), (200, 100)).validate(1),
+            Ok(())
+        );
+        assert_eq!(
+            mode(4, false, false, 2, (0, 5), (200, 101)).validate(1),
+            unsat
+        );
+        // cost_from_weight: the limit is max_weight.
+        let w = mode(2, false, true, 1, (2, 9), (0, 4));
+        assert_eq!(w.validate(4), Ok(()));
+        assert_eq!(w.validate(3), unsat);
+        let w = mode(2, false, true, 1, (0, 9), (0, 5));
+        assert_eq!(w.validate(5), Ok(()));
+        assert_eq!(w.validate(4), unsat);
+        // Each such policy, accepted, would refuse every ballot.
+        let dead = mode(4, false, false, 2, (3, 3), (20, 0));
+        assert_eq!(
+            check_ballot(&dead, &[3, 3, 3, 3], 1, 1),
+            Err(BallotError::CostAboveLimit)
+        );
+        assert_eq!(dead.validate(1), unsat);
+    }
+
+    /// With `unique_values` the cost range is that of `n` distinct values: `min, min + 1, ...`
+    /// at least, `max, max − 1, ...` at most; bounds outside it are refused.
+    #[test]
+    fn unique_values_narrow_the_cost_range() {
+        let unsat = Err(PolicyError::CostUnsatisfiable);
+        // n = 4 distinct values in 1..=15, e = 2: 1 + 4 + 9 + 16 = 30 at least.
+        let m = mode(4, true, false, 2, (1, 15), (30, 0));
+        assert_eq!(m.cost_range(), (30, 225 + 196 + 169 + 144));
+        assert_eq!(m.validate(1), Ok(()));
+        assert_eq!(mode(4, true, false, 2, (1, 15), (29, 0)).validate(1), unsat);
+        assert_eq!(
+            mode(4, false, false, 2, (1, 15), (29, 0)).validate(1),
+            Ok(())
+        );
+        // n = 3 distinct values in 0..=2 cost at most 2 + 1 + 0 = 3.
+        assert_eq!(mode(3, true, false, 1, (0, 2), (9, 3)).validate(1), Ok(()));
+        assert_eq!(mode(3, true, false, 1, (0, 2), (9, 4)).validate(1), unsat);
+        assert_eq!(mode(3, false, false, 1, (0, 2), (9, 4)).validate(1), Ok(()));
+        // With cost_from_weight the smallest cost must fit max_weight.
+        let w = mode(4, true, true, 2, (1, 15), (0, 0));
+        assert_eq!(w.validate(30), Ok(()));
+        assert_eq!(w.validate(29), unsat);
+        assert_eq!(w.min_weight_to_vote(), Some(30));
+        assert_eq!(
+            mode(4, false, true, 1, (1, 15), (0, 6)).min_weight_to_vote(),
+            Some(6)
+        );
+        assert_eq!(m.min_weight_to_vote(), None);
+        // The least unique ballot proves the bound tight.
+        assert_eq!(check_ballot(&m, &[4, 3, 2, 1], 1, 1), Ok(30));
     }
 
     /// `unique_values` takes at most `MAX_UNIQUE_FIELDS` fields, and no more fields than allowed

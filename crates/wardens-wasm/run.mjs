@@ -24,7 +24,8 @@ const walls = [];
 let last;
 for (let run = 1; run <= runs; run++) {
   const start = now();
-  const out = prove_timed(policy, pkg, witness, weight, now);
+  // The prover zeroes the witness array it is given.
+  const out = prove_timed(policy, pkg, Uint8Array.from(witness), weight, now);
   const wall = now() - start;
   walls.push(wall);
   last = out.proof;

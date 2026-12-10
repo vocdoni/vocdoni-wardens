@@ -50,9 +50,9 @@ witness for which it is not the package's commitment (`prover_refuses_a_witness_
 and every warden's `check_share` opens the proven commitment to the proven share
 (`wardens_open_the_proven_commitment`). The statement has no Keccak and no SHAKE.
 
-Proof bytes: `PROOF_VERSION (0xB4, the P16 profile) || postcard(BatchProof)`. The size cap
+Proof bytes: `PROOF_VERSION (0xB5, the P16x4 profile) || postcard(BatchProof)`. The size cap
 applies before decoding; trailing or missing bytes and any other version are rejected. The
-bytes `0x01` to `0x06`, `0x12` to `0x16` and `0xA5` are reserved and refused
+bytes `0x01` to `0x06`, `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused
 (`old_proof_versions_are_refused`). Bytes that are not the decoded proof's own encoding (postcard
 accepts overlong varints) are rejected too (`WireError::NonCanonical`).
 
@@ -92,14 +92,14 @@ binds the whole package without the voter's signature: a relay that changes or s
 ciphertext, the nonce or the voter id gets the proof rejected (`swapped_ciphertext_fails_the_proof`,
 `ac4_proof_for_another_ciphertext_or_nonce`).
 
-No constraint reads these words. They are bound by the transcript only: p3-batch-stark 0.8.0
+No constraint reads these words. They are bound by the transcript only: p3-batch-stark 0.8.0 (vendored)
 absorbs every instance's public values after the main commitment and before any challenge, on
-both sides (`prover.rs:271` → `transcript.rs:601-612`, `add_public_scalars` absorbing each value at
-p3-challenger `fs/state/prover.rs:182-206`; `verifier/mod.rs:650` → `transcript.rs:805-815`,
+both sides (`prover.rs:274` → `transcript.rs:601-612`, `add_public_scalars` absorbing each value at
+p3-challenger `fs/state/prover.rs:182-206`; `verifier/mod.rs:653` → `transcript.rs:805-815`,
 `observe_public_scalars` at `fs/state/verifier.rs:574-598`). The first draw is the lookup grind
-and `α, β` (`transcript.rs:644-652` and `878-887`, called at `prover.rs:282` and
-`verifier/mod.rs:658`); the verifier rejects a public-value count other than the AIR's
-(`verifier/mod.rs:487`). So another digest gives other challenges, and reusing the proof needs a
+and `α, β` (`transcript.rs:644-652` and `878-887`, called at `prover.rs:285` and
+`verifier/mod.rs:661`); the verifier rejects a public-value count other than the AIR's
+(`verifier/mod.rs:490`). So another digest gives other challenges, and reusing the proof needs a
 new one, which needs the witness. The voter, who has the witness, can prove any digest, but the
 verifier only takes the one of the package it holds. This is non-malleability, not plain
 soundness: it rests on the proof being zero-knowledge (hiding PCS) and on the simulation
@@ -115,43 +115,52 @@ honest trace. Mode constants (`n`, `min`, `max`, `e`, `min_sum`, `max_sum`, `uni
 `n ≤ 32` and `n ≤ max − min + 1` with `unique`.
 `bits(x[0..m]) = Σ_k x_k·2^k` with constants `2^k` (never `pack_bits_le`).
 
-Main columns: `v[n]`, `vlo[n][20]`, `vhi[n][20]`, `inv[n(n−1)/2]` (if `unique`), `p2[n]` (`e ≥ 2`),
-`p3[n]` (`e = 3`), `cost`, `clo[62]`, `chi[62]`, `weight`, `t[n]` (if `weighted`), `lane[L]`.
-Absent groups have no columns.
+Bit widths come from the policy (`tables::ballot::{value_bits, cost_bits}`), sized for the
+honest values only. With `d = max − min` and `b = bitlen(d)` (the smallest `b` with `d < 2^b`):
+`vlo` and `vhi` have `b` bits per field; `vhi` is absent when `d = 2^b − 1`; both are absent when
+`d ≤ 1`. With `limit_max = max_weight` if `cost_from_weight`, else `max_sum`, `clo` and `chi` have
+`c = bitlen(limit_max − min_sum)` bits (`c ≤ 62`).
+
+Main columns: `v[n]`, `vlo[n][b]`, `vhi[n][b]`, `inv[n(n−1)/2]` (if `unique`), `p2[n]` (`e = 3`),
+`cost`, `clo[c]`, `chi[c]`, `weight`, `lane[L]`. Absent groups have no columns.
 
 | ID | Constraint (each times `active`) |
 |---|---|
 | `BAL-BITS` | every column of `vlo, vhi, clo, chi` is Boolean |
-| `BAL-RANGE` | `v_j − min = bits(vlo_j)`, `max − v_j = bits(vhi_j)` |
+| `BAL-RANGE` | `v_j − min = bits(vlo_j)` and, if `vhi` is present, `max − v_j = bits(vhi_j)`; if `d = 1`, `(v_j − min)·(v_j − min − 1) = 0` |
 | `BAL-UNIQ` | `(v_a − v_b)·inv_ab = 1` for `a < b < n` (only if `unique`) |
-| `BAL-POW` | `p2_j = v_j·v_j`; `p3_j = p2_j·v_j` |
-| `BAL-COST` | `cost = Σ_j v_j^e`, read from `v`, `p2` or `p3` |
+| `BAL-POW` | `p2_j = v_j·v_j` (only if `e = 3`) |
+| `BAL-COST` | `cost = Σ_j v_j` (`e = 1`), `Σ_j v_j·v_j` (`e = 2`), `Σ_j p2_j·v_j` (`e = 3`) |
 | `BAL-MIN` | `cost − min_sum = bits(clo)` |
 | `BAL-MAX` | `limit − cost = bits(chi)`, `limit = cost_from_weight ? weight : max_sum` |
 
 Integer safety. The policy (`StarkElectionParams::validate`) guarantees `max < 2^20`,
 `min ≤ max`, `n·max^e < 2^62`, `min_sum, max_sum < 2^62` and `1 ≤ max_weight ≤ 2^32 − 1`, and
 `p > 2^63`. Then:
-- `BAL-RANGE` with `BAL-BITS` gives `v_j − min ∈ [0, 2^20)` and `max − v_j ∈ [0, 2^20)` as field
-  elements; since both sides are below `2^21 ≪ p`, `v_j` is the integer in `[min, max]`.
-- `v_j^3 < 2^60`, so `p2`, `p3` and `cost < n·max^e < 2^62` are the integers, without wrap.
+- `BAL-RANGE` with `BAL-BITS` gives `v_j − min = X ∈ [0, 2^b)` as a field element, `b ≤ 20`, so
+  `v_j` is the integer `min + X < 2^21`, without wrap. If `vhi` is absent, `X ≤ 2^b − 1 = d`. If
+  present, `max − v_j ∈ [0, 2^b)`, while for `v_j > max` it is `p − (v_j − max) > 2^62`. If
+  `d = 1`, `X ∈ {0, 1}`; if `d = 0`, `X = 0`. Either way `v_j` is the integer in `[min, max]`.
+- `v_j^3 < 2^60`, so `p2`, the terms and `cost ≤ n·max^e < 2^62` are the integers, without wrap.
 - `weight` is the integer in `[1, max_weight]`: `PROD-W` makes it the public weight, which the
   verifier range-checks natively (§R-W).
-- `BAL-MIN`/`BAL-MAX`: both operands are integers below `2^62`. A negative difference is
-  `p − d ≥ p − 2^62 > 2^62 − 1`, outside the 62-bit range, so the comparison is exact.
+- `BAL-MIN`/`BAL-MAX`: both operands are integers below `2^62` and `c ≤ 62`. A negative difference
+  is `p − d ≥ p − 2^62 > 2^62 − 1`, outside the `c`-bit range, so the comparison is exact. The
+  width `c` only decides which honest ballots fit, and every honest difference is at most
+  `limit_max − min_sum < 2^c`.
 - The upper bound is always enforced (`max_sum ≥ 1` when not `cost_from_weight`); a zero never
   disables it.
 
 ## §R-PACK
 
 Packing `(B, k, L)` is derived from the policy (`wardens_ballot::packing::Packing::derive`): field `j` goes
-to lane `j / k`, slot `j % k`. `t_j = weight·v_j < 2^52` when `weighted`, else `t_j = v_j`. Each
-`t_j ≤ S_max < 2^B` and `k·B ≤ 63`, so a lane is the integer `Σ t_j·2^(B·slot) < 2^63 < p`.
+to lane `j / k`, slot `j % k`. A field counts `t_j = weight·v_j < 2^52` when `weighted`, else
+`t_j = v_j`; `t_j` has no column. Each `t_j ≤ S_max < 2^B` and `k·B ≤ 63`, so a lane is the
+integer `Σ t_j·2^(B·slot) < 2^63 < p`.
 
 | ID | Constraint |
 |---|---|
-| `PACK-T` | `active·(t_j − weight·v_j) = 0` (only if `weighted`) |
-| `PACK-LANE` | `active·(lane_l − Σ_{j: j/k = l} t_j·2^(B·(j%k))) = 0` |
+| `PACK-LANE` | `active·(lane_l − w·Σ_{j: j/k = l} v_j·2^(B·(j%k))) = 0`, `w = weight` if `weighted`, else 1 |
 | `BUS-BALLOT` | send `(TAG_BALLOT, weight, lane_0..lane_{L−1})` on `ballot_out` with count `active` |
 
 The receiver (T_prod, `PROD-BALLOT`) takes `lane_l` as the Shamir constant `a[l][0]` and `weight`
@@ -257,7 +266,7 @@ eligibility requires the package header to bind the same weight. It refuses one 
 | `PROD-W` | `ballot_row·(weight − pv[pv_weight]) = 0` |
 
 So the weight T_ballot uses for the cost limit (`BAL-MAX` with `cost_from_weight`) and the
-packing (`PACK-T`) is the eligibility weight, an integer in `[1, max_weight] ⊂ [1, 2^32 − 1]`, and a
+packing (`PACK-LANE`) is the eligibility weight, an integer in `[1, max_weight] ⊂ [1, 2^32 − 1]`, and a
 proof made for another weight is rejected (`neg_prod_w_trace_weight_differs_from_public`,
 `ac4_proof_for_another_weight`). No AIR range check is needed because the verifier supplies the
 value; a weight above `max_weight` would let `t_j` overflow its slot and move other fields'

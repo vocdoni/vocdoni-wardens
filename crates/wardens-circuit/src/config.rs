@@ -13,6 +13,7 @@ use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
 use p3_uni_stark::StarkConfig;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use wardens_protocol::tags::hash::STARK_HEDGE;
 use zeroize::Zeroizing;
 
 pub type Val = Goldilocks;
@@ -27,26 +28,67 @@ pub type Challenger = SerializingChallenger64<Val, HashChallenger<u8, Blake3, 32
 pub type Pcs = HidingFriPcs<Val, Dft, Mmcs, ChallengeMmcs, StdRng>;
 pub type Config = StarkConfig<Pcs, Challenge, Challenger>;
 
-/// The one FRI profile, P16 (SPEC.md "STARK security", FRI profile). Neither a proof nor a
-/// policy can pick the verifier's parameters.
-pub const PROFILE: &str = "P16";
-pub const LOG_BLOWUP: usize = 4;
-/// The smallest count passing `security_bound_holds_on_supported_shapes`.
-pub const NUM_QUERIES: usize = 22;
-pub const QUERY_POW_BITS: usize = 16;
-/// Lifts the batched-openings term, which binds at blowup 4 and no query can raise.
-pub const BATCH_POW_BITS: usize = 2;
+/// FRI parameters other than the batch PoW (SPEC.md "STARK security", FRI profile). Neither a
+/// proof nor a policy can pick the verifier's parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FriProfile {
+    pub name: &'static str,
+    pub log_blowup: usize,
+    pub num_queries: usize,
+    pub query_pow_bits: usize,
+    pub log_final_poly_len: usize,
+    pub max_log_arity: usize,
+}
+
+/// The ballot proof's profile: blowup 16 and 4-to-1 folding to 16 coefficients. `num_queries`
+/// is the smallest count passing `security_bound_holds_on_supported_shapes` (proven >=
+/// `MIN_PROVEN_LDR_BITS`).
+pub const P16X4: FriProfile = FriProfile {
+    name: "P16x4",
+    log_blowup: 4,
+    num_queries: 46,
+    query_pow_bits: 16,
+    log_final_poly_len: 4,
+    max_log_arity: 2,
+};
+
+/// The profile of the `*_with_batch_pow` and `*_with_profile` configs (`wardens-complaint`, which
+/// sets its own query count), with binary folding.
+pub const P16: FriProfile = FriProfile {
+    name: "P16",
+    log_blowup: 4,
+    num_queries: 22,
+    query_pow_bits: 16,
+    log_final_poly_len: 0,
+    max_log_arity: 1,
+};
+
+pub const BALLOT_PROFILE: FriProfile = P16X4;
+/// Name, blowup and query count of P16, the profile of the `*_with_batch_pow` configs.
+pub const PROFILE: &str = P16.name;
+pub const LOG_BLOWUP: usize = P16.log_blowup;
+pub const NUM_QUERIES: usize = P16.num_queries;
+/// The ballot proof's batch PoW: it lifts the batched-openings term, which binds the proven
+/// bound and no query can raise.
+pub const BATCH_POW_BITS: usize = 16;
 pub const COMMIT_POW_BITS: usize = 0;
+/// The ballot proof's proven list-decoding floor (SPEC.md "STARK security").
 #[cfg(test)]
-const MIN_PROVEN_LDR_BITS: f64 = 59.0;
+pub(crate) const MIN_PROVEN_LDR_BITS: f64 = 100.0;
 
 // p3-challenger asserts `bits < usize::BITS`, which is 32 in the browser (wasm32).
-const _: () = assert!(QUERY_POW_BITS < 32 && BATCH_POW_BITS < 32 && COMMIT_POW_BITS < 32);
+const _: () = assert!(
+    P16X4.query_pow_bits < 32
+        && P16.query_pow_bits < 32
+        && BATCH_POW_BITS < 32
+        && COMMIT_POW_BITS < 32
+);
 
 /// p3-fri 0.8.0 rejects fewer than `Challenge::DIMENSION` random codewords.
 pub const NUM_RANDOM_CODEWORDS: usize = 2;
 pub const SALT_ELEMS: usize = 2;
-/// The hiding budget needs `height >= 2 * (NUM_QUERIES + 2 * opening points)` per table.
+/// The hiding budget needs `height >= 2 * (queries + 2 * opening points)` per table: 100 for
+/// the ballot's 46 queries.
 pub const MIN_TABLE_HEIGHT: usize = 128;
 
 /// Seed of the public setup config. Preprocessed traces are public and the verifier must
@@ -64,19 +106,20 @@ pub(crate) fn hedge(mix: &[u8; 32], domain: u8) -> Result<[u8; 32], ConfigError>
     let mut os = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *os).map_err(ConfigError::Entropy)?;
     Ok(wardens_crypto::h_secret(
-        wardens_protocol::tags::hash::STARK_HEDGE,
+        STARK_HEDGE,
         &[&*os, mix, &[domain]],
     ))
 }
 
+/// The ballot proof's FRI parameters.
 pub const fn fri_parameters<M>(mmcs: M) -> FriParameters<M> {
-    fri_parameters_with(mmcs, BATCH_POW_BITS)
+    fri_parameters_of(BALLOT_PROFILE, mmcs, BATCH_POW_BITS)
 }
 
-/// The profile's FRI parameters with another batch PoW, for statements taller than the ballot's
-/// (the batch-combination term loses a bit per doubling of the trace).
+/// P16's FRI parameters with another batch PoW, for statements taller than the ballot's (the
+/// batch-combination term loses a bit per doubling of the trace).
 pub const fn fri_parameters_with<M>(mmcs: M, batch_pow_bits: usize) -> FriParameters<M> {
-    fri_parameters_for(mmcs, batch_pow_bits, NUM_QUERIES)
+    fri_parameters_of(P16, mmcs, batch_pow_bits)
 }
 
 /// [`fri_parameters_with`] with another query count (the complaint profile).
@@ -85,33 +128,37 @@ pub const fn fri_parameters_for<M>(
     batch_pow_bits: usize,
     num_queries: usize,
 ) -> FriParameters<M> {
+    fri_parameters_of(p16_with(num_queries), mmcs, batch_pow_bits)
+}
+
+/// P16 with `num_queries` queries.
+const fn p16_with(num_queries: usize) -> FriProfile {
+    FriProfile { num_queries, ..P16 }
+}
+
+pub const fn fri_parameters_of<M>(
+    p: FriProfile,
+    mmcs: M,
+    batch_pow_bits: usize,
+) -> FriParameters<M> {
     FriParameters {
-        log_blowup: LOG_BLOWUP,
-        log_final_poly_len: 0,
-        max_log_arity: 1,
-        num_queries,
+        log_blowup: p.log_blowup,
+        log_final_poly_len: p.log_final_poly_len,
+        max_log_arity: p.max_log_arity,
+        num_queries: p.num_queries,
         batch_proof_of_work_bits: batch_pow_bits,
         commit_proof_of_work_bits: COMMIT_POW_BITS,
-        query_proof_of_work_bits: QUERY_POW_BITS,
+        query_proof_of_work_bits: p.query_pow_bits,
         mmcs,
     }
 }
 
 fn config_from_seeds(
+    profile: FriProfile,
     mmcs_seed: [u8; 32],
     pcs_seed: [u8; 32],
     codewords: usize,
     batch_pow_bits: usize,
-) -> Config {
-    config_from_seeds_for(mmcs_seed, pcs_seed, codewords, batch_pow_bits, NUM_QUERIES)
-}
-
-fn config_from_seeds_for(
-    mmcs_seed: [u8; 32],
-    pcs_seed: [u8; 32],
-    codewords: usize,
-    batch_pow_bits: usize,
-    num_queries: usize,
 ) -> Config {
     let mmcs = Mmcs::new(
         FieldHash::new(Blake3),
@@ -119,11 +166,7 @@ fn config_from_seeds_for(
         0,
         StdRng::from_seed(mmcs_seed),
     );
-    let fri = fri_parameters_for(
-        ChallengeMmcs::new(mmcs.clone()),
-        batch_pow_bits,
-        num_queries,
-    );
+    let fri = fri_parameters_of(profile, ChallengeMmcs::new(mmcs.clone()), batch_pow_bits);
     let pcs = Pcs::new(
         Dft::default(),
         mmcs,
@@ -136,47 +179,88 @@ fn config_from_seeds_for(
 
 /// The only config `stark::prove` accepts: Merkle salts and random codewords come from OS
 /// randomness (`crypto.getRandomValues` in the browser), fresh for every proof.
-pub struct ProverConfig(Config);
+pub struct ProverConfig {
+    cfg: Config,
+    seeds: Zeroizing<[[u8; 32]; 2]>,
+    profile: FriProfile,
+    batch_pow: usize,
+    codewords: usize,
+}
 
 /// Config for committing the public preprocessed traces and for verifying. Its seeds are public,
 /// so proving with it would break zero knowledge; the type keeps it out of `stark::prove`.
-pub struct PublicConfig(Config);
+pub struct PublicConfig(Config, FriProfile);
+
+/// Two independent seeds, one for the Merkle salts and one for the PCS codewords, from OS
+/// randomness or, with `mix`, hedged: BLAKE3 of fresh OS bytes and `mix`.
+fn prover_seeds(mix: Option<&[u8; 32]>) -> Result<Zeroizing<[[u8; 32]; 2]>, ConfigError> {
+    let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
+    for (i, seed) in (0u8..).zip(seeds.iter_mut()) {
+        match mix {
+            Some(mix) => *seed = hedge(mix, i)?,
+            None => getrandom::fill(seed).map_err(ConfigError::Entropy)?,
+        }
+    }
+    Ok(seeds)
+}
 
 impl ProverConfig {
-    /// Draws two independent seeds, one for the Merkle salts and one for the PCS codewords.
-    pub fn from_os() -> Result<Self, ConfigError> {
-        Self::from_os_with_batch_pow::<BATCH_POW_BITS>()
+    fn build(
+        profile: FriProfile,
+        batch_pow: usize,
+        codewords: usize,
+        seeds: Zeroizing<[[u8; 32]; 2]>,
+    ) -> Self {
+        let cfg = config_from_seeds(profile, seeds[0], seeds[1], codewords, batch_pow);
+        Self {
+            cfg,
+            seeds,
+            profile,
+            batch_pow,
+            codewords,
+        }
     }
 
-    /// `from_os` with batch PoW `B`; the verifier must use `PublicConfig::with_batch_pow::<B>`.
+    fn new(
+        profile: FriProfile,
+        batch_pow: usize,
+        mix: Option<&[u8; 32]>,
+    ) -> Result<Self, ConfigError> {
+        let seeds = prover_seeds(mix)?;
+        Ok(Self::build(profile, batch_pow, NUM_RANDOM_CODEWORDS, seeds))
+    }
+
+    /// This config with each seed replaced by `BLAKE3(seed || mix || domain)` under the
+    /// `stark-hedge` tag: the salts then need both the caller's seeds and `mix` to predict.
+    pub(crate) fn hedged_by(&self, mix: &[u8; 32]) -> Self {
+        let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
+        for (i, (s, old)) in (0u8..).zip(seeds.iter_mut().zip(self.seeds.iter())) {
+            *s = wardens_crypto::h_secret(STARK_HEDGE, &[old, mix, &[i]]);
+        }
+        Self::build(self.profile, self.batch_pow, self.codewords, seeds)
+    }
+
+    /// The ballot profile, seeded from OS randomness.
+    pub fn from_os() -> Result<Self, ConfigError> {
+        Self::new(BALLOT_PROFILE, BATCH_POW_BITS, None)
+    }
+
+    /// `from_os` with each seed hedged with `mix`, so a broken OS RNG alone cannot give two
+    /// statements over a long-lived secret the same salts.
+    pub fn hedged(mix: &[u8; 32]) -> Result<Self, ConfigError> {
+        Self::new(BALLOT_PROFILE, BATCH_POW_BITS, Some(mix))
+    }
+
+    /// P16 with batch PoW `B`; the verifier must use `PublicConfig::with_batch_pow::<B>`.
     pub fn from_os_with_batch_pow<const B: usize>() -> Result<Self, ConfigError> {
         const { assert!(B < 32) };
-        let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
-        for seed in seeds.iter_mut() {
-            getrandom::fill(seed).map_err(ConfigError::Entropy)?;
-        }
-        Ok(Self(config_from_seeds(
-            seeds[0],
-            seeds[1],
-            NUM_RANDOM_CODEWORDS,
-            B,
-        )))
+        Self::new(P16, B, None)
     }
 
-    /// `from_os_with_batch_pow` with each seed hedged: BLAKE3 of fresh OS bytes and `mix`, so a
-    /// broken OS RNG alone cannot give two statements over a long-lived secret the same salts.
+    /// `from_os_with_batch_pow` with each seed hedged with `mix`.
     pub fn hedged_with_batch_pow<const B: usize>(mix: &[u8; 32]) -> Result<Self, ConfigError> {
         const { assert!(B < 32) };
-        let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
-        for (i, seed) in (0u8..).zip(seeds.iter_mut()) {
-            *seed = hedge(mix, i)?;
-        }
-        Ok(Self(config_from_seeds(
-            seeds[0],
-            seeds[1],
-            NUM_RANDOM_CODEWORDS,
-            B,
-        )))
+        Self::new(P16, B, Some(mix))
     }
 
     /// `hedged_with_batch_pow` with `Q` queries; the verifier must use
@@ -185,17 +269,7 @@ impl ProverConfig {
         mix: &[u8; 32],
     ) -> Result<Self, ConfigError> {
         const { assert!(B < 32 && Q > 0) };
-        let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
-        for (i, seed) in (0u8..).zip(seeds.iter_mut()) {
-            *seed = hedge(mix, i)?;
-        }
-        Ok(Self(config_from_seeds_for(
-            seeds[0],
-            seeds[1],
-            NUM_RANDOM_CODEWORDS,
-            B,
-            Q,
-        )))
+        Self::new(p16_with(Q), B, Some(mix))
     }
 
     /// Deterministic prover config, for reproducible tests only.
@@ -205,49 +279,55 @@ impl ProverConfig {
         s[..8].copy_from_slice(&seed.to_le_bytes());
         let mut t = s;
         t[31] = 1;
-        Self(config_from_seeds(
-            s,
-            t,
-            NUM_RANDOM_CODEWORDS,
+        Self::build(
+            BALLOT_PROFILE,
             BATCH_POW_BITS,
-        ))
+            NUM_RANDOM_CODEWORDS,
+            Zeroizing::new([s, t]),
+        )
     }
 
     pub(crate) const fn inner(&self) -> &Config {
-        &self.0
+        &self.cfg
     }
 }
 
 impl PublicConfig {
+    fn of(profile: FriProfile, batch_pow: usize) -> Self {
+        let cfg = config_from_seeds(
+            profile,
+            PUBLIC_SETUP_SEED,
+            PUBLIC_SETUP_SEED,
+            NUM_RANDOM_CODEWORDS,
+            batch_pow,
+        );
+        Self(cfg, profile)
+    }
+
+    /// The ballot profile's public config.
     pub fn new() -> Self {
-        Self::with_batch_pow::<BATCH_POW_BITS>()
+        Self::of(BALLOT_PROFILE, BATCH_POW_BITS)
     }
 
     /// The public config of a statement proved with `ProverConfig::from_os_with_batch_pow::<B>`.
     pub fn with_batch_pow<const B: usize>() -> Self {
         const { assert!(B < 32) };
-        Self(config_from_seeds(
-            PUBLIC_SETUP_SEED,
-            PUBLIC_SETUP_SEED,
-            NUM_RANDOM_CODEWORDS,
-            B,
-        ))
+        Self::of(P16, B)
     }
 
     /// The public config of a statement proved with `ProverConfig::hedged_with_profile::<B, Q>`.
     pub fn with_profile<const B: usize, const Q: usize>() -> Self {
         const { assert!(B < 32 && Q > 0) };
-        Self(config_from_seeds_for(
-            PUBLIC_SETUP_SEED,
-            PUBLIC_SETUP_SEED,
-            NUM_RANDOM_CODEWORDS,
-            B,
-            Q,
-        ))
+        Self::of(p16_with(Q), B)
     }
 
     pub(crate) const fn inner(&self) -> &Config {
         &self.0
+    }
+
+    /// The profile's log blowup, which bounds every table's quotient chunk count.
+    pub const fn log_blowup(&self) -> usize {
+        self.1.log_blowup
     }
 }
 
@@ -261,7 +341,12 @@ impl Default for PublicConfig {
 /// degree is refused.
 #[cfg(test)]
 pub(crate) fn config_with_codewords(n: usize) -> ProverConfig {
-    ProverConfig(config_from_seeds([3; 32], [4; 32], n, BATCH_POW_BITS))
+    ProverConfig::build(
+        BALLOT_PROFILE,
+        BATCH_POW_BITS,
+        n,
+        Zeroizing::new([[3; 32], [4; 32]]),
+    )
 }
 
 #[cfg(test)]
@@ -281,7 +366,7 @@ mod tests {
 
     use super::*;
     use crate::circuit::{ElectionCircuit, VerifyError};
-    use crate::security::{Instance, bounds, measured_instance};
+    use crate::security::{Instance, bounds, measured_instance_at};
     use crate::stark::StarkError;
     use crate::statement::{CircuitError, Statement};
     use crate::wire::{decode_proof, encode_proof};
@@ -337,8 +422,9 @@ mod tests {
         let s = ElectionCircuit::setup(&f.policy, f.matrix.clone()).unwrap();
         let st = &s.statement;
         assert_eq!(st.tables.len(), 4, "the batch has four tables");
-        let i = measured_instance(&st.tables, &st.heights, &s.pd.common.lookups);
-        assert!(i.air.num_quotient_chunks <= 1 << LOG_BLOWUP);
+        let lb = BALLOT_PROFILE.log_blowup;
+        let i = measured_instance_at(&st.tables, &st.heights, &s.pd.common.lookups, lb);
+        assert!(i.air.num_quotient_chunks <= 1 << lb);
         i
     }
 
@@ -373,10 +459,11 @@ mod tests {
     /// tables, LogUp fingerprint term included; one query fewer fails at some shape.
     #[test]
     fn security_bound_holds_on_supported_shapes() {
+        let name = BALLOT_PROFILE.name;
         let fri = fri_parameters(());
         let (regime, grinding) = (fri.security_regime(), fri.grinding_sites());
         let fewer = FriRegime {
-            num_queries: NUM_QUERIES - 1,
+            num_queries: BALLOT_PROFILE.num_queries - 1,
             ..regime
         };
         let mut fewer_fails = false;
@@ -384,7 +471,7 @@ mod tests {
             let i = instance(nu, theta, n, max_weight, lanes);
             let (conj, ldr, conj_by, ldr_by, logup) = bounds(&regime, &grinding, &i);
             eprintln!(
-                "{PROFILE} nu={nu} theta={theta} n={n} L={lanes}: conj {conj:.2} (binding {conj_by}), \
+                "{name} nu={nu} theta={theta} n={n} L={lanes}: conj {conj:.2} (binding {conj_by}), \
                  proven ldr {ldr:.2} (binding {ldr_by}), logup {logup:.2}; {} constraints, \
                  {} batched, 2^{} rows, {} interactions of width <= {}",
                 i.air.num_constraints,
@@ -395,38 +482,47 @@ mod tests {
             );
             assert!(
                 conj >= 100.0,
-                "{PROFILE} {nu}/{theta}/n{n}: conjectured {conj}"
+                "{name} {nu}/{theta}/n{n}: conjectured {conj}"
             );
             assert!(
                 ldr >= MIN_PROVEN_LDR_BITS,
-                "{PROFILE} {nu}/{theta}/n{n}: proven {ldr} < {MIN_PROVEN_LDR_BITS}"
+                "{name} {nu}/{theta}/n{n}: proven {ldr} < {MIN_PROVEN_LDR_BITS}"
             );
             let (conj, ldr, ..) = bounds(&fewer, &grinding, &i);
             fewer_fails |= !passes(conj, ldr);
         }
         assert!(
             fewer_fails,
-            "{PROFILE}: {} queries also pass",
-            NUM_QUERIES - 1
+            "{name}: {} queries also pass",
+            BALLOT_PROFILE.num_queries - 1
         );
     }
 
+    /// The ballot profile P16x4 and P16 (the `*_with_batch_pow` configs) are pinned.
     #[test]
     fn profile_constants_match_fri_parameters() {
+        let shape = |fri: &FriParameters<()>| {
+            (
+                fri.log_blowup,
+                fri.num_queries,
+                fri.query_proof_of_work_bits,
+                fri.batch_proof_of_work_bits,
+                fri.commit_proof_of_work_bits,
+                fri.log_final_poly_len,
+                fri.max_log_arity,
+            )
+        };
         let fri = fri_parameters(());
-        let got = (
-            fri.log_blowup,
-            fri.num_queries,
-            fri.query_proof_of_work_bits,
-            fri.batch_proof_of_work_bits,
-            fri.commit_proof_of_work_bits,
-            fri.log_final_poly_len,
-            fri.max_log_arity,
+        assert_eq!(
+            (BALLOT_PROFILE.name, shape(&fri), MIN_PROVEN_LDR_BITS),
+            ("P16x4", (4, 46, 16, 16, 0, 4, 2), 100.0)
         );
         assert_eq!(
-            (PROFILE, got, MIN_PROVEN_LDR_BITS),
-            ("P16", (4, 22, 16, 2, 0, 0, 1), 59.0)
+            (PROFILE, shape(&fri_parameters_with((), 2))),
+            ("P16", (4, 22, 16, 2, 0, 0, 1))
         );
+        assert_eq!(PublicConfig::new().log_blowup(), 4);
+        assert_eq!(PublicConfig::with_batch_pow::<2>().log_blowup(), LOG_BLOWUP);
         assert_eq!(
             fri.grinding_sites().batch_combination,
             BATCH_POW_BITS,

@@ -35,8 +35,10 @@ pub const DEFAULT_MAX_BATCH: u32 = 512;
 /// Hard upper bound on the packages of one batch (`K`), whatever a hub's configured
 /// `max_batch`: a warden refuses a `CustodyOffer` with more before storing anything.
 pub const MAX_BATCH_PACKAGES: u32 = 4096;
-/// Largest validity proof a verified election admits (the STARK wire's `MAX_PROOF_BYTES`).
-pub const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
+/// Largest validity proof a verified election admits, the ballot STARK's cap
+/// (`wardens_circuit::wire::MAX_PROOF_BYTES` is this constant): twice the largest honest proof,
+/// 1.82 MB, rounded up to a power of two.
+pub const MAX_PROOF_BYTES: usize = 4 * 1024 * 1024;
 /// Cap on [`batch_bytes`] of one batch, in every election, so its catch-up
 /// `BatchResponse` (plus a certificate of at most 16 acks) stays below the 64 MiB body limit.
 pub const MAX_BATCH_BYTES: usize = 48 * 1024 * 1024;

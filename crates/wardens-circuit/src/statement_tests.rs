@@ -17,7 +17,7 @@ use wardens_ballot::mode::BallotMode;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::public::LayoutError;
 use wardens_ballot::testing::{Fixture, fixture, fixture_with_census};
-use wardens_crypto::lattice::{self as lat, BOUND, D, Matrix, R_LEN, RANK, ROWS};
+use wardens_crypto::lattice::{self as lat, BOUND, D, Matrix, R_LEN, RANK, ROWS, T0_LEN};
 use wardens_crypto::{Fp, eval_poly};
 use wardens_protocol::package::{Package, PackageWitness, build_package_with_witness, check_share};
 use zeroize::Zeroizing;
@@ -25,12 +25,12 @@ use zeroize::Zeroizing;
 use crate::blind::{RING_MAIN, RING_PRE, RingValues, unmasked_terminal, with_ring_disabled};
 use crate::circuit::{ElectionCircuit, ProveError, Proved, VerifyError, budgets};
 use crate::config::{
-    Challenge, Config, LOG_BLOWUP, MIN_TABLE_HEIGHT, NUM_QUERIES, NUM_RANDOM_CODEWORDS,
+    BALLOT_PROFILE, Challenge, Config, MIN_PROVEN_LDR_BITS, MIN_TABLE_HEIGHT, NUM_RANDOM_CODEWORDS,
     ProverConfig, PublicConfig, Val, config_with_codewords, fri_parameters,
 };
 use crate::groups::with_disabled;
 use crate::ring::{CHUNK, CHUNKS, Ntt, STAGES, b_hat, b0_hat, inverse_rows, lift, stage_cuts, val};
-use crate::security::{bounds, measured_instance};
+use crate::security::{bounds, measured_instance_at};
 use crate::stark::{self, StarkError};
 use crate::tables::ballot::{BAL_RANGE, BAL_UNIQ, BUS_BALLOT, ballot_trace, fill_trace};
 use crate::tables::ntt::{NTT_RANGE, NTT_SEND, NTT_STAGE, NttAir, ntt_trace};
@@ -39,7 +39,7 @@ use crate::tables::prod::{
 };
 use crate::tables::range::{RANGE_TABLE, RANGE_WIDTH, RangeAir};
 use crate::tables::{Table, fill_ring};
-use crate::wire::{PROOF_VERSION, WireError, decode_proof};
+use crate::wire::{MAX_PROOF_BYTES, PROOF_VERSION, WireError, decode_proof};
 use crate::witness::WitnessError;
 
 const VOTES: [u64; 8] = [3, 1, 0, 2, 3, 3, 0, 1];
@@ -387,13 +387,95 @@ fn proof_for_another_election_is_refused() {
     );
 }
 
+/// The prover's salts and random codewords are hedged with the witness: one deterministic
+/// config gives the same random-polynomial commitment for one ballot twice and another for a
+/// second ballot, which an unhedged config would share.
+#[test]
+fn prover_randomness_is_hedged_with_the_witness() {
+    let c = case(3, 2);
+    let random = |pkg: &Package, w: &PackageWitness| {
+        let bytes = (c.circuit)
+            .prove(&ProverConfig::seeded(3), pkg, w, WEIGHT)
+            .unwrap();
+        c.circuit.verify(pkg, WEIGHT, &bytes).unwrap();
+        postcard::to_allocvec(&decode_proof(&bytes).unwrap().commitments.random).unwrap()
+    };
+    let first = random(&c.pkg, &c.w);
+    assert_eq!(first, random(&c.pkg, &c.w));
+    let (_, other, ow) = c.f.ballot(4, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(5));
+    assert_ne!(first, random(&other, &ow));
+}
+
+/// A package with a ciphertext or a commitment too few or too many, or a `t0` or `t1` one short
+/// or long, is a layout error at the verifier and an error at the prover, never a panic.
+#[test]
+fn package_shape_mutations_are_layout_errors() {
+    let c = case(3, 2);
+    let cfg = ProverConfig::from_os().unwrap();
+    let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+    type Edit = fn(&mut Package);
+    let (cts, com) = (LayoutError::CtCount, LayoutError::Commitments);
+    let edits: [(&str, Edit, LayoutError); 8] = [
+        ("cts short", |p| p.cts.truncate(2), cts),
+        ("cts long", |p| p.cts.push(p.cts[0].clone()), cts),
+        ("commitments short", |p| p.commitments.truncate(2), com),
+        (
+            "commitments long",
+            |p| p.commitments.push(p.commitments[0].clone()),
+            com,
+        ),
+        (
+            "t0 short",
+            |p| p.commitments[1].t0.truncate(T0_LEN - 1),
+            com,
+        ),
+        ("t0 long", |p| p.commitments[1].t0.push(Fp::ONE), com),
+        ("t1 short", |p| p.commitments[2].t1.truncate(1), com),
+        ("t1 long", |p| p.commitments[0].t1.push(Fp::ONE), com),
+    ];
+    for (what, edit, want) in edits {
+        let mut pkg = c.pkg.clone();
+        edit(&mut pkg);
+        let res = catch_unwind(AssertUnwindSafe(|| c.circuit.verify(&pkg, WEIGHT, &bytes)));
+        assert!(
+            matches!(res, Ok(Err(VerifyError::Layout(e))) if e == want),
+            "{what}: {res:?}"
+        );
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            c.circuit.prove(&cfg, &pkg, &c.w, WEIGHT)
+        }));
+        assert!(matches!(res, Ok(Err(_))), "{what}: prove {res:?}");
+    }
+}
+
+/// A census weight other than the package header's is refused before decoding, even when the
+/// lanes were packed with it (STATEMENT.md §R-W).
+#[test]
+fn weight_other_than_the_package_header_is_refused() {
+    let c = case(3, 2);
+    let cfg = ProverConfig::from_os().unwrap();
+    let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
+    let mut relabelled = c.pkg.clone();
+    relabelled.weight = WEIGHT - 1;
+    let res = c.circuit.verify(&relabelled, WEIGHT, &bytes);
+    assert!(
+        matches!(res, Err(VerifyError::Layout(LayoutError::PackageWeight))),
+        "{res:?}"
+    );
+    let res = c.circuit.prove(&cfg, &relabelled, &c.w, WEIGHT);
+    assert!(
+        matches!(res, Err(ProveError::Layout(LayoutError::PackageWeight))),
+        "{res:?}"
+    );
+}
+
 /// Proof bytes of the earlier ballot statements are refused by their version byte.
 #[test]
 fn old_proof_versions_are_refused() {
     let c = case(3, 2);
     let cfg = ProverConfig::from_os().unwrap();
     let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
-    for v in [0x16, 0xA5] {
+    for v in [0x16, 0xA5, 0xB4] {
         let mut old = bytes.clone();
         old[0] = v;
         assert!(matches!(decode_proof(&old), Err(WireError::Version(x)) if x == v));
@@ -689,7 +771,8 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
     let s = ElectionCircuit::setup(p, matrix).unwrap();
     let (tables, heights) = (&s.statement.tables, &s.statement.heights);
     let fri = fri_parameters(());
-    let i = measured_instance(tables, heights, &s.pd.common.lookups);
+    let lb = BALLOT_PROFILE.log_blowup;
+    let i = measured_instance_at(tables, heights, &s.pd.common.lookups, lb);
     let (conj, ldr, conj_by, ldr_by, logup) =
         bounds(&fri.security_regime(), &fri.grinding_sites(), &i);
     eprintln!(
@@ -708,9 +791,9 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
         conj.is_finite() && conj >= 100.0,
         "{label}: conjectured {conj}"
     );
-    assert!(ldr >= 59.0, "{label}: proven {ldr}");
+    assert!(ldr >= MIN_PROVEN_LDR_BITS, "{label}: proven {ldr}");
     assert!(
-        i.air.num_quotient_chunks <= 1 << LOG_BLOWUP,
+        i.air.num_quotient_chunks <= 1 << lb,
         "{label}: {} chunks",
         i.air.num_quotient_chunks
     );
@@ -724,7 +807,7 @@ fn report(p: &StarkElectionParams, label: &str) -> usize {
 fn security_report_meets_thresholds() {
     for (nu, theta) in [(5u8, 3u8), (16, 9)] {
         let c = case(nu, theta);
-        let chunks = report(&c.f.policy, &format!("P16 nu={nu} theta={theta} L=2"));
+        let chunks = report(&c.f.policy, &format!("P16x4 nu={nu} theta={theta} L=2"));
         let proof = c
             .circuit
             .prove(&ProverConfig::from_os().unwrap(), &c.pkg, &c.w, WEIGHT);
@@ -748,7 +831,7 @@ fn security_report_meets_thresholds() {
         };
         let f = fixture(16, 16, m, max_weight, 4, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
-        report(&f.policy, &format!("P16 nu=16 theta=16 n={n} L={lanes}"));
+        report(&f.policy, &format!("P16x4 nu=16 theta=16 n={n} L={lanes}"));
     }
 }
 
@@ -775,7 +858,7 @@ fn ring_has_all_four_tables() {
         ]
     ));
     // Two opening points per table (`ζ`, `ζg`: lookups always open both).
-    let budget = 2 * (NUM_QUERIES + 2 * 2);
+    let budget = 2 * (BALLOT_PROFILE.num_queries + 2 * 2);
     for (t, &h) in tables.iter().zip(&c.circuit.cached.statement.heights) {
         assert!(h >= MIN_TABLE_HEIGHT && h >= budget, "{h}");
         use p3_air::BaseAir;
@@ -1163,7 +1246,14 @@ fn trace_weight_differs_from_public(c: &Case) -> Cheat {
         .flat_map(|r| r.iter().map(|&x| lift(x)))
         .collect();
     let traces = c.traces(&r, None, &w.coeffs, WEIGHT + 1);
-    (traces, c.pvs(&pkg, WEIGHT))
+    (traces, c.pvs(&relabelled(pkg, WEIGHT), WEIGHT))
+}
+
+/// `pkg` with its header weight replaced, so the public values can carry `weight` while the
+/// commitments were packed at another (the native check refuses that pair; the cheat skips it).
+fn relabelled(mut pkg: Package, weight: u64) -> Package {
+    pkg.weight = weight;
+    pkg
 }
 
 #[test]
@@ -1503,7 +1593,7 @@ fn ballot_weight_differs_from_prod(c: &Case) -> Cheat {
     let mut traces = c.traces(&r, None, &w.coeffs, WEIGHT + 1);
     let (_, hats) = ntt_trace(c.ntt(), &r);
     traces[2] = prod_trace(c.prod(), &hats, &w.coeffs, WEIGHT);
-    (traces, c.pvs(&pkg, WEIGHT))
+    (traces, c.pvs(&relabelled(pkg, WEIGHT), WEIGHT))
 }
 
 #[test]
@@ -1647,6 +1737,94 @@ fn public_value_count_is_checked() {
             "{what}: {res:?}"
         );
     }
+}
+
+// --- proof size bounds (STATEMENT.md "Proof bytes") ---
+
+/// A crafted proof of `MAX_PROOF_BYTES`: an honest proof's commitments, then as many empty
+/// instances (8 bytes each) as fit. The verifier refuses it on the announced instance count,
+/// before it builds any instance; without that check the decoder builds them all and fails at
+/// the end of the buffer. One byte over the cap is refused on its size alone.
+#[test]
+fn inflated_proof_is_refused_before_its_instances_are_built() {
+    let c = case(3, 2);
+    let honest = c
+        .circuit
+        .prove(&ProverConfig::from_os().unwrap(), &c.pkg, &c.w, WEIGHT)
+        .unwrap();
+    let mut bytes = vec![PROOF_VERSION];
+    bytes.extend(postcard::to_allocvec(&decode_proof(&honest).unwrap().commitments).unwrap());
+    let n = (MAX_PROOF_BYTES - bytes.len() - 4) / 8;
+    bytes.extend(postcard::to_allocvec(&n).unwrap());
+    bytes.extend(std::iter::repeat_n([0u8; 8], n).flatten());
+    assert!(bytes.len() <= MAX_PROOF_BYTES && bytes.len() > MAX_PROOF_BYTES - 16);
+    let res = c.circuit.verify(&c.pkg, WEIGHT, &bytes);
+    assert!(
+        matches!(res, Err(VerifyError::Wire(WireError::InstanceCount(x))) if x == n),
+        "{res:?}"
+    );
+    assert!(matches!(decode_proof(&bytes), Err(WireError::Postcard(_))));
+    // An honest proof announcing one instance more or less is refused the same way.
+    let at = 1 + postcard::to_allocvec(&decode_proof(&honest).unwrap().commitments)
+        .unwrap()
+        .len();
+    assert_eq!(honest[at], 4, "the instance count follows the commitments");
+    for k in [3, 5] {
+        let mut b = honest.clone();
+        b[at] = k;
+        let res = c.circuit.verify(&c.pkg, WEIGHT, &b);
+        assert!(
+            matches!(res, Err(VerifyError::Wire(WireError::InstanceCount(x))) if x == usize::from(k)),
+            "{k}: {res:?}"
+        );
+    }
+    let mut big = honest;
+    big.resize(MAX_PROOF_BYTES + 1, 0);
+    let res = c.circuit.verify(&c.pkg, WEIGHT, &big);
+    assert!(
+        matches!(res, Err(VerifyError::Wire(WireError::TooLarge(_)))),
+        "{res:?}"
+    );
+}
+
+/// The widest supported statements, at ν = θ = 16 with values of 20 bits and two decompositions
+/// and a 62-bit cost range: 64 fields in 22 lanes (the widest T_ballot), 48 fields in 24 lanes
+/// (the widest T_prod) and 32 unique fields. Each proves at most half the cap.
+#[test]
+fn largest_honest_proofs_fit_the_cap() {
+    let wide = |num_fields: u8, unique_values: bool| BallotMode {
+        num_fields,
+        min_value: 0,
+        max_value: (1 << 20) - 2,
+        unique_values,
+        cost_exponent: 1,
+        max_value_sum: (1 << 62) - 1,
+        min_value_sum: 0,
+        cost_from_weight: false,
+        weighted: false,
+    };
+    // (mode, voters = census, lanes)
+    let shapes: [(BallotMode, u32, u8); 3] = [
+        (wide(64, false), 1, 22),
+        (wide(48, false), 4, 24),
+        (wide(32, true), 4, 16),
+    ];
+    let mut largest = 0;
+    for (seed, (m, census, lanes)) in (70..).zip(shapes) {
+        let n = u64::from(m.num_fields);
+        let votes: Vec<u64> = (0..n).map(|j| m.max_value - 7 * j).collect();
+        let f = fixture_with_census(16, 16, m, 1, census as usize, census, seed);
+        assert_eq!(f.policy.packing().lanes, lanes);
+        let (_, pkg, w) = f.ballot(0, &votes, 1, &mut StdRng::seed_from_u64(9));
+        let circuit = circuit_of(&f);
+        let bytes = circuit
+            .prove(&ProverConfig::from_os().unwrap(), &pkg, &w, 1)
+            .unwrap();
+        circuit.verify(&pkg, 1, &bytes).unwrap();
+        eprintln!("n={n} L={lanes}: proof {} bytes", bytes.len());
+        largest = largest.max(bytes.len());
+    }
+    assert!(largest * 2 <= MAX_PROOF_BYTES, "{largest} bytes");
 }
 
 /// Shape mutations of a decoded ballot proof (a vector one longer or shorter, an option dropped,

@@ -84,7 +84,9 @@ js-sys = "0.3"
 
 # p3-goldilocks 0.8.0 depends on p3-poseidon1/2 unconditionally; the vendored copy drops them
 # (the owner rule is no Poseidon anywhere, checked by the no_poseidon_in_lockfile test).
+# p3-batch-stark 0.8.0 is vendored with the quotient-degree cache (vendor/p3-batch-stark/UPSTREAM.md).
 [patch.crates-io]
+p3-batch-stark = { path = "vendor/p3-batch-stark" }
 p3-goldilocks = { path = "vendor/p3-goldilocks" }
 
 [profile.release]

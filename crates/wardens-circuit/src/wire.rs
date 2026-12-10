@@ -1,15 +1,18 @@
 //! Proof wire format and size caps: `PROOF_VERSION || postcard(BatchProof)`. Decoding checks the
 //! size cap first and rejects trailing or missing bytes and non-canonical encodings.
 
-use p3_batch_stark::BatchProof;
+use p3_batch_stark::config::Commitment;
+use p3_batch_stark::{BatchCommitments, BatchProof};
 
 use crate::config::Config;
 
-/// The lattice ballot statement under the P16 profile. The bytes `0x01` to `0x06`,
-/// `0x12` to `0x16` and `0xA5` are reserved and refused; a proof with any other version
+/// The lattice ballot statement under the P16x4 profile. The bytes `0x01` to `0x06`,
+/// `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused; a proof with any other version
 /// gets `WireError::Version`.
-pub const PROOF_VERSION: u8 = 0xB4;
-pub const MAX_PROOF_BYTES: usize = 8 << 20;
+pub const PROOF_VERSION: u8 = 0xB5;
+/// At least twice the largest honest proof (`largest_honest_proofs_fit_the_cap`); the protocol's
+/// admission cap is the same constant.
+pub const MAX_PROOF_BYTES: usize = wardens_protocol::wire::MAX_PROOF_BYTES;
 // The ballot rules digest names this version.
 const _: () = assert!(PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[0]);
 
@@ -27,6 +30,8 @@ pub enum WireError {
     TrailingBytes,
     #[error("proof bytes are not the proof's own encoding")]
     NonCanonical,
+    #[error("proof announces {0} instances")]
+    InstanceCount(usize),
 }
 
 /// Encodes `p` as `PROOF_VERSION || postcard(p)`.
@@ -40,8 +45,8 @@ pub fn encode_proof(p: &BatchProof<Config>) -> Result<Vec<u8>, WireError> {
     Ok(out)
 }
 
-/// Decodes untrusted proof bytes.
-pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
+/// The body after the size cap and the version byte.
+fn body(bytes: &[u8]) -> Result<&[u8], WireError> {
     if bytes.len() > MAX_PROOF_BYTES {
         return Err(WireError::TooLarge(bytes.len()));
     }
@@ -49,15 +54,43 @@ pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
     if version != PROOF_VERSION {
         return Err(WireError::Version(version));
     }
+    Ok(body)
+}
+
+/// [`decode_proof`] for a statement of `instances` tables. The instance count is read right after
+/// the commitments and checked before any instance is built: empty instances are the cheapest
+/// bytes for a crafted proof to make the decoder allocate.
+pub fn decode_proof_for(bytes: &[u8], instances: usize) -> Result<BatchProof<Config>, WireError> {
+    let body = body(bytes)?;
+    let (_, rest): (BatchCommitments<Commitment<Config>>, _) =
+        postcard::take_from_bytes(body).map_err(WireError::Postcard)?;
+    let (n, _): (usize, _) = postcard::take_from_bytes(rest).map_err(WireError::Postcard)?;
+    if n != instances {
+        return Err(WireError::InstanceCount(n));
+    }
+    decode_proof(bytes)
+}
+
+/// Decodes untrusted proof bytes.
+pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
+    let body = body(bytes)?;
     let (proof, remainder) = postcard::take_from_bytes(body).map_err(WireError::Postcard)?;
     if !remainder.is_empty() {
         return Err(WireError::TrailingBytes);
     }
     let proof: BatchProof<Config> = proof;
-    if postcard::serialize_with_flavor(&proof, Exact::new(body)) != Ok(true) {
+    if !is_canonical_length(&proof, body) {
         return Err(WireError::NonCanonical);
     }
     Ok(proof)
+}
+
+/// Whether `body`, which decoded to `proof`, is as long as `proof`'s own encoding. That is the
+/// [`Exact`] check: postcard's only non-canonical forms are overlong varints (its decoder refuses
+/// bad bools, tags and varint tails, Goldilocks refuses values `>= p`, and no proof type
+/// normalises), and no form is shorter, so any non-canonical body is longer.
+fn is_canonical_length(proof: &BatchProof<Config>, body: &[u8]) -> bool {
+    postcard::experimental::serialized_size(proof) == Ok(body.len())
 }
 
 /// A postcard flavor that compares what it is fed with `expected` and finalizes to whether the two
@@ -242,12 +275,51 @@ mod tests {
         assert!(matches!(decode_proof(&long), Err(WireError::NonCanonical)));
     }
 
+    /// The length check agrees with the byte-exact [`Exact`] oracle on the honest proof, on a
+    /// lengthened byte (an overlong varint where it is one) at every position and on random byte
+    /// mutations, whenever the result still decodes.
+    #[test]
+    fn canonical_length_check_matches_the_exact_oracle() {
+        let f = fixture();
+        let body = &f.bytes[1..];
+        let verdicts = |b: &[u8]| -> Option<(bool, bool)> {
+            let (p, rest) = postcard::take_from_bytes::<BatchProof<Config>>(b).ok()?;
+            let b = &b[..b.len() - rest.len()];
+            let exact = postcard::serialize_with_flavor(&p, Exact::new(b)) == Ok(true);
+            Some((is_canonical_length(&p, b), exact))
+        };
+        assert_eq!(verdicts(body), Some((true, true)));
+        let mut overlong = 0;
+        for at in 0..body.len() {
+            let mut long = body[..at].to_vec();
+            long.extend([body[at] | 0x80, 0x00]);
+            long.extend_from_slice(&body[at + 1..]);
+            if let Some((len, exact)) = verdicts(&long) {
+                assert_eq!(len, exact, "overlong at {at}");
+                overlong += usize::from(!exact);
+            }
+        }
+        assert!(overlong > 0, "no overlong encoding decoded");
+        let mut rng = StdRng::seed_from_u64(0x5eed_0003);
+        let mut decoded = 0;
+        for _ in 0..3000 {
+            let mut b = body.to_vec();
+            let pos = rng.random_range(0..b.len());
+            b[pos] ^= rng.random_range(1..=255u8);
+            if let Some((len, exact)) = verdicts(&b) {
+                assert_eq!(len, exact, "mutation at {pos}");
+                decoded += 1;
+            }
+        }
+        assert!(decoded > 0);
+    }
+
     #[test]
     fn wrong_version_is_rejected() {
         let f = fixture();
         // The reserved version bytes and two never used.
         let earlier = [
-            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x12, 0x13, 0x14, 0x15, 0x16, 0xA5,
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x12, 0x13, 0x14, 0x15, 0x16, 0xA5, 0xB4,
         ];
         for v in earlier.into_iter().chain([0, 0xff]) {
             let mut bytes = f.bytes.clone();

@@ -1,6 +1,7 @@
 //! T_ballot (STATEMENT.md §R-BAL, §R-PACK): the ballot-mode rules and the radix packing of one
 //! ballot, all on row 0 under the preprocessed selector `active`. Other rows are unconstrained
-//! and zero in honest traces. Absent groups (no uniqueness, `e < 3`, unweighted) have no columns.
+//! and zero in honest traces. Bit columns are as wide as the policy's honest values need, and
+//! absent groups (no uniqueness, `e < 3`) have no columns.
 
 use core::ops::Range;
 
@@ -8,7 +9,7 @@ use p3_air::{AirBuilder, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
-use wardens_ballot::mode::{BallotError, BallotMode, INT_BITS, VALUE_BITS, check_ballot};
+use wardens_ballot::mode::{BallotError, BallotMode, check_ballot};
 use wardens_ballot::packing::Packing;
 use wardens_ballot::params::{PolicyError, StarkElectionParams};
 
@@ -24,30 +25,57 @@ pub const BAL_POW: &str = "BAL-POW";
 pub const BAL_COST: &str = "BAL-COST";
 pub const BAL_MIN: &str = "BAL-MIN";
 pub const BAL_MAX: &str = "BAL-MAX";
-pub const PACK_T: &str = "PACK-T";
 pub const PACK_LANE: &str = "PACK-LANE";
 pub const BUS_BALLOT: &str = "BUS-BALLOT";
 
 pub const BALLOT_HEIGHT: usize = MIN_TABLE_HEIGHT;
 /// Own preprocessed columns: `active` (1 on row 0 only).
 pub const BALLOT_PRE_WIDTH: usize = 1;
-const VBITS: usize = VALUE_BITS as usize;
-const IBITS: usize = INT_BITS as usize;
+
+/// Bits of `x`: the smallest `b` with `x < 2^b`.
+fn bitlen(x: u64) -> usize {
+    (u64::BITS - x.leading_zeros()) as usize
+}
+
+/// Bits per field of `v − min` and of `max − v` (STATEMENT.md §R-BAL). `max − min ≤ 1` takes no
+/// bit column, and `max − min = 2^b − 1` needs only the lower decomposition.
+pub fn value_bits(mode: &BallotMode) -> (usize, usize) {
+    let d = mode.max_value.saturating_sub(mode.min_value);
+    let b = bitlen(d);
+    match d {
+        0 | 1 => (0, 0),
+        _ if d.checked_add(1).is_some_and(u64::is_power_of_two) => (b, 0),
+        _ => (b, b),
+    }
+}
+
+/// Bits of `cost − min_sum` and of `limit − cost`: wide enough for every honest ballot, whose
+/// cost lies in `[min_sum, limit]` and `limit ≤ max_sum`, or `≤ max_weight` with
+/// `cost_from_weight`. Below `2^62` for a validated policy.
+pub fn cost_bits(mode: &BallotMode, max_weight: u64) -> usize {
+    let limit = if mode.cost_from_weight {
+        max_weight
+    } else {
+        mode.max_value_sum
+    };
+    bitlen(limit.saturating_sub(mode.min_value_sum))
+}
 
 /// Column ranges of the table's own main columns; empty ranges for absent groups.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BallotLayout {
     pub v: Range<usize>,
+    /// Bits per field in `vlo` and in `vhi` ([`value_bits`]).
+    pub lo_bits: usize,
+    pub hi_bits: usize,
     pub vlo: Range<usize>,
     pub vhi: Range<usize>,
     pub inv: Range<usize>,
     pub p2: Range<usize>,
-    pub p3: Range<usize>,
     pub cost: usize,
     pub clo: Range<usize>,
     pub chi: Range<usize>,
     pub weight: usize,
-    pub t: Range<usize>,
     pub lane: Range<usize>,
     pub width: usize,
 }
@@ -56,23 +84,27 @@ pub struct BallotLayout {
 /// view of slices rather than a `#[repr(C)]` struct.
 pub struct BallotCols<'a, T> {
     pub v: &'a [T],
-    pub vlo: &'a [[T; VBITS]],
-    pub vhi: &'a [[T; VBITS]],
+    pub vlo: &'a [T],
+    pub vhi: &'a [T],
     pub inv: &'a [T],
     pub p2: &'a [T],
-    pub p3: &'a [T],
     pub cost: &'a T,
     pub clo: &'a [T],
     pub chi: &'a [T],
     pub weight: &'a T,
-    pub t: &'a [T],
     pub lane: &'a [T],
 }
 
+/// Field `j`'s `w` bit cells of a per-field bit block; empty if out of range.
+fn field_bits<T>(block: &[T], w: usize, j: usize) -> &[T] {
+    block.get(j * w..(j + 1) * w).unwrap_or(&[])
+}
+
 impl BallotLayout {
-    fn new(mode: &BallotMode, lanes: usize) -> Self {
+    fn new(mode: &BallotMode, max_weight: u64, lanes: usize) -> Self {
         let n = usize::from(mode.num_fields);
-        let e = mode.cost_exponent;
+        let (lo_bits, hi_bits) = value_bits(mode);
+        let c = cost_bits(mode, max_weight);
         let mut at = 0;
         let mut take = |len: usize| {
             let r = at..at + len;
@@ -80,33 +112,31 @@ impl BallotLayout {
             r
         };
         let v = take(n);
-        let vlo = take(n * VBITS);
-        let vhi = take(n * VBITS);
+        let vlo = take(n * lo_bits);
+        let vhi = take(n * hi_bits);
         let inv = take(if mode.unique_values {
             n * (n - 1) / 2
         } else {
             0
         });
-        let p2 = take(if e >= 2 { n } else { 0 });
-        let p3 = take(if e >= 3 { n } else { 0 });
+        let p2 = take(if mode.cost_exponent >= 3 { n } else { 0 });
         let cost = take(1).start;
-        let clo = take(IBITS);
-        let chi = take(IBITS);
+        let clo = take(c);
+        let chi = take(c);
         let weight = take(1).start;
-        let t = take(if mode.weighted { n } else { 0 });
         let lane = take(lanes);
         Self {
             v,
+            lo_bits,
+            hi_bits,
             vlo,
             vhi,
             inv,
             p2,
-            p3,
             cost,
             clo,
             chi,
             weight,
-            t,
             lane,
             width: at,
         }
@@ -116,16 +146,14 @@ impl BallotLayout {
     pub fn cols<'a, T>(&self, row: &'a [T]) -> Option<BallotCols<'a, T>> {
         Some(BallotCols {
             v: row.get(self.v.clone())?,
-            vlo: row.get(self.vlo.clone())?.as_chunks().0,
-            vhi: row.get(self.vhi.clone())?.as_chunks().0,
+            vlo: row.get(self.vlo.clone())?,
+            vhi: row.get(self.vhi.clone())?,
             inv: row.get(self.inv.clone())?,
             p2: row.get(self.p2.clone())?,
-            p3: row.get(self.p3.clone())?,
             cost: row.get(self.cost)?,
             clo: row.get(self.clo.clone())?,
             chi: row.get(self.chi.clone())?,
             weight: row.get(self.weight)?,
-            t: row.get(self.t.clone())?,
             lane: row.get(self.lane.clone())?,
         })
     }
@@ -158,6 +186,7 @@ impl BallotAir {
         max_weight: u64,
         census_size: u32,
     ) -> Result<Self, PolicyError> {
+        mode.validate(max_weight)?;
         let packing = Packing::derive(&mode, max_weight, census_size)?;
         Ok(Self::from_parts(mode, max_weight, packing))
     }
@@ -183,7 +212,7 @@ impl BallotAir {
     }
 
     pub fn layout(&self) -> BallotLayout {
-        BallotLayout::new(&self.mode, usize::from(self.packing.lanes))
+        BallotLayout::new(&self.mode, self.max_weight, usize::from(self.packing.lanes))
     }
 
     /// `(lane, 2^(B·slot))` of field `j`.
@@ -197,7 +226,8 @@ impl BallotAir {
     pub(crate) fn eval<AB: InteractionBuilder>(&self, b: &mut AB) {
         let local: Vec<AB::Var> = b.main().current_slice().to_vec();
         let active = b.preprocessed().current_slice().first().copied();
-        let (Some(c), Some(active)) = (self.layout().cols(&local), active) else {
+        let layout = self.layout();
+        let (Some(c), Some(active)) = (layout.cols(&local), active) else {
             // Unreachable: every builder sizes the window from `width()`. Fail closed anyway.
             b.assert_zero(AB::Expr::ONE);
             return;
@@ -214,19 +244,23 @@ impl BallotAir {
 
         if groups::on(BAL_BITS) {
             let mut g = b.when(active);
-            for &x in (c.vlo.iter().flatten())
-                .chain(c.vhi.iter().flatten())
-                .chain(c.clo)
-                .chain(c.chi)
-            {
+            for &x in (c.vlo.iter()).chain(c.vhi).chain(c.clo).chain(c.chi) {
                 g.assert_bool(x);
             }
         }
         if groups::on(BAL_RANGE) {
             let mut g = b.when(active);
-            for ((&v, lo), hi) in c.v.iter().zip(c.vlo).zip(c.vhi) {
-                g.assert_eq(v.into() - k(m.min_value), bits(lo));
-                g.assert_eq(k(m.max_value) - v.into(), bits(hi));
+            let (lo, hi) = (layout.lo_bits, layout.hi_bits);
+            for (j, &v) in c.v.iter().enumerate() {
+                let above_min = v.into() - k(m.min_value);
+                if m.max_value.saturating_sub(m.min_value) == 1 {
+                    g.assert_bool(above_min);
+                    continue;
+                }
+                g.assert_eq(above_min, bits(field_bits(c.vlo, lo, j)));
+                if hi > 0 {
+                    g.assert_eq(k(m.max_value) - v.into(), bits(field_bits(c.vhi, hi, j)));
+                }
             }
         }
         if m.unique_values && groups::on(BAL_UNIQ) {
@@ -244,17 +278,15 @@ impl BallotAir {
             for (&v, &p2) in c.v.iter().zip(c.p2) {
                 g.assert_eq(p2, v.into() * v.into());
             }
-            for ((&v, &p2), &p3) in c.v.iter().zip(c.p2).zip(c.p3) {
-                g.assert_eq(p3, p2.into() * v.into());
-            }
         }
         if groups::on(BAL_COST) {
-            let terms = match m.cost_exponent {
-                1 => c.v,
-                2 => c.p2,
-                _ => c.p3,
+            let sum: AB::Expr = match m.cost_exponent {
+                1 => c.v.iter().map(|&v| v.into()).sum(),
+                2 => c.v.iter().map(|&v| v.into() * v.into()).sum(),
+                _ => (c.v.iter().zip(c.p2))
+                    .map(|(&v, &p2)| p2.into() * v.into())
+                    .sum(),
             };
-            let sum: AB::Expr = terms.iter().map(|&x| x.into()).sum();
             b.when(active).assert_eq(cost.clone(), sum);
         }
         if groups::on(BAL_MIN) {
@@ -269,24 +301,21 @@ impl BallotAir {
             };
             b.when(active).assert_eq(limit - cost, bits(c.chi));
         }
-        if m.weighted && groups::on(PACK_T) {
-            let mut g = b.when(active);
-            for (&v, &t) in c.v.iter().zip(c.t) {
-                g.assert_eq(t, weight.clone() * v.into());
-            }
-        }
         if groups::on(PACK_LANE) {
-            let src = if m.weighted { c.t } else { c.v };
             let mut packed = vec![AB::Expr::ZERO; c.lane.len()];
-            for (j, &x) in src.iter().enumerate() {
+            for (j, &v) in c.v.iter().enumerate() {
                 let (l, pow) = self.slot(j);
                 if let Some(acc) = packed.get_mut(l) {
-                    *acc += x.into() * k(pow);
+                    *acc += v.into() * k(pow);
                 }
             }
             let mut g = b.when(active);
             for (&lane, p) in c.lane.iter().zip(packed) {
-                g.assert_eq(lane, p);
+                if m.weighted {
+                    g.assert_eq(lane, weight.clone() * p);
+                } else {
+                    g.assert_eq(lane, p);
+                }
             }
         }
         if groups::on(BUS_BALLOT) {
@@ -339,7 +368,6 @@ enum Stage {
     Pow,
     Cost,
     CostBits,
-    T,
     Lanes,
 }
 
@@ -362,10 +390,10 @@ fn derive(air: &BallotAir, row: &mut [Val], from: Stage) {
     if from <= Stage::Ranges {
         for j in 0..n {
             let vj = canon(v(row, j));
-            let lo = l.vlo.start + j * VBITS;
-            let hi = l.vhi.start + j * VBITS;
-            write_bits(&mut row[lo..lo + VBITS], vj.wrapping_sub(m.min_value));
-            write_bits(&mut row[hi..hi + VBITS], m.max_value.wrapping_sub(vj));
+            let lo = l.vlo.start + j * l.lo_bits;
+            let hi = l.vhi.start + j * l.hi_bits;
+            write_bits(&mut row[lo..lo + l.lo_bits], vj.wrapping_sub(m.min_value));
+            write_bits(&mut row[hi..hi + l.hi_bits], m.max_value.wrapping_sub(vj));
         }
         let pairs = (0..n).flat_map(|a| (a + 1..n).map(move |b| (a, b)));
         for (i, (a, b)) in l.inv.clone().zip(pairs) {
@@ -376,17 +404,15 @@ fn derive(air: &BallotAir, row: &mut [Val], from: Stage) {
         for (j, i) in l.p2.clone().enumerate() {
             row[i] = v(row, j).square();
         }
-        for (j, i) in l.p3.clone().enumerate() {
-            row[i] = v(row, j).cube();
-        }
     }
     if from <= Stage::Cost {
-        let terms = match m.cost_exponent {
-            1 => l.v.clone(),
-            2 => l.p2.clone(),
-            _ => l.p3.clone(),
-        };
-        row[l.cost] = row[terms].iter().copied().sum();
+        row[l.cost] = (0..n)
+            .map(|j| match m.cost_exponent {
+                1 => v(row, j),
+                2 => v(row, j).square(),
+                _ => row[l.p2.start + j] * v(row, j),
+            })
+            .sum();
     }
     if from <= Stage::CostBits {
         let cost = canon(row[l.cost]);
@@ -398,17 +424,12 @@ fn derive(air: &BallotAir, row: &mut [Val], from: Stage) {
         write_bits(&mut row[l.clo.clone()], cost.wrapping_sub(m.min_value_sum));
         write_bits(&mut row[l.chi.clone()], limit.wrapping_sub(cost));
     }
-    if from <= Stage::T {
-        for (j, i) in l.t.clone().enumerate() {
-            row[i] = weight * v(row, j);
-        }
-    }
     if from <= Stage::Lanes {
-        let src = if m.weighted { l.t.start } else { l.v.start };
+        let scale = if m.weighted { weight } else { Val::ONE };
         row[l.lane.clone()].fill(Val::ZERO);
         for j in 0..n {
             let (lane, pow) = air.slot(j);
-            row[l.lane.start + lane] += row[src + j] * Val::from_u64(pow);
+            row[l.lane.start + lane] += scale * v(row, j) * Val::from_u64(pow);
         }
     }
 }
@@ -568,6 +589,19 @@ mod tests {
         with_disabled(&[group], || run(air, trace, tuple)).unwrap();
     }
 
+    /// The cheat is rejected with any one of `groups` off and accepted with all of them off:
+    /// together they reject it, and no other group does.
+    fn assert_caught_by_all(groups: &[&'static str], air: &BallotAir, trace: RowMajorMatrix<Val>) {
+        let tuple = sent_tuple(air, &trace);
+        assert_rejected(air, &trace, &tuple, "OodEvaluationMismatch");
+        for &g in groups {
+            with_disabled(&[g], || {
+                assert_rejected(air, &trace, &tuple, "OodEvaluationMismatch")
+            });
+        }
+        with_disabled(groups, || run(air, trace, tuple)).unwrap();
+    }
+
     fn row<'a>(air: &BallotAir, trace: &'a mut RowMajorMatrix<Val>) -> &'a mut [Val] {
         &mut trace.values[..air.layout().width]
     }
@@ -643,7 +677,7 @@ mod tests {
             for e in 1..=3 {
                 let mut m = mode(8, e, (0, 100), (0, 1000));
                 (m.unique_values, m.weighted, m.cost_from_weight) = (unique, weighted, cfw);
-                let t = Table::Ballot(air(m, 7));
+                let t = Table::Ballot(air(m, 1000));
                 let sym = InteractionSymbolicBuilder::<Val, Challenge>::from_air(
                     &t,
                     AirLayout::from_air::<Val>(&t),
@@ -686,8 +720,8 @@ mod tests {
         let a = air(mode(2, 1, (0, 5), (0, 10)), 1);
         let mut trace = fill_trace(&a, &[6, 3], 1);
         // max − v = −1 balanced by a "bit" equal to −1: BAL-RANGE holds, only BAL-BITS fails.
-        let hi = a.layout().vhi.start;
-        row(&a, &mut trace)[hi..hi + VBITS].fill(Val::ZERO);
+        let (hi, w) = (a.layout().vhi.start, a.layout().hi_bits);
+        row(&a, &mut trace)[hi..hi + w].fill(Val::ZERO);
         row(&a, &mut trace)[hi] = Val::NEG_ONE;
         assert_caught_by(BAL_BITS, &a, trace);
     }
@@ -702,24 +736,29 @@ mod tests {
 
     #[test]
     fn neg_bal_pow_fake_square() {
-        let a = air(mode(2, 2, (0, 5), (0, 10)), 1);
-        // True cost 9 + 9 = 18 > 10; claim 3² = 1 so the cost is 10.
+        let a = air(mode(2, 3, (0, 5), (0, 30)), 1);
+        // True cost 27 + 27 = 54 > 30; claim 3² = 1 so the cost is 1·3 + 9·3 = 30.
         let mut trace = fill_trace(&a, &[3, 3], 1);
         let r = row(&a, &mut trace);
         r[a.layout().p2.start] = Val::ONE;
         derive(&a, r, Stage::Cost);
-        assert_eq!(r[a.layout().cost], Val::from_u64(10));
+        assert_eq!(r[a.layout().cost], Val::from_u64(30));
         assert_caught_by(BAL_POW, &a, trace);
     }
 
+    /// With `e = 2` the squares are read from `v` (no `p2` column); with `e = 3` the cubes are
+    /// `p2·v`. An understated cost is rejected by `BAL-COST` alone in both.
     #[test]
-    fn neg_bal_pow_fake_cube() {
-        let a = air(mode(2, 3, (0, 5), (0, 30)), 1);
-        let mut trace = fill_trace(&a, &[3, 1], 1);
-        let r = row(&a, &mut trace);
-        r[a.layout().p3.start] = Val::from_u64(2);
-        derive(&a, r, Stage::Cost);
-        assert_caught_by(BAL_POW, &a, trace);
+    fn neg_bal_cost_square_and_cube_understated() {
+        for (e, limit) in [(2, 10), (3, 30)] {
+            let a = air(mode(2, e, (0, 5), (0, limit)), 1);
+            assert!(a.layout().p2.len() == if e == 3 { 2 } else { 0 });
+            let mut trace = fill_trace(&a, &[3, 3], 1);
+            let r = row(&a, &mut trace);
+            r[a.layout().cost] = Val::from_u64(limit);
+            derive(&a, r, Stage::CostBits);
+            assert_caught_by(BAL_COST, &a, trace);
+        }
     }
 
     #[test]
@@ -750,6 +789,144 @@ mod tests {
         m.cost_from_weight = true;
         let a = air(m, 20);
         assert_caught_by(BAL_MAX, &a, fill_trace(&a, &[5, 6], 10));
+    }
+
+    /// Policy-sized value columns (`value_bits`): two decompositions of `b = bitlen(max − min)`
+    /// bits, one when `max − min = 2^b − 1`, none when `max − min ≤ 1`.
+    #[test]
+    fn value_bits_follow_the_range() {
+        let bits = |min, max| value_bits(&mode(1, 1, (min, max), (0, 1 << 30)));
+        assert_eq!(bits(5, 5), (0, 0));
+        assert_eq!(bits(0, 1), (0, 0));
+        assert_eq!(bits(3, 4), (0, 0));
+        assert_eq!(bits(0, 2), (2, 2));
+        assert_eq!(bits(0, 3), (2, 0));
+        assert_eq!(bits(1, 8), (3, 0));
+        assert_eq!(bits(0, 5), (3, 3));
+        assert_eq!(bits(0, 1000), (10, 10));
+        assert_eq!(bits(0, (1 << 20) - 1), (20, 0));
+        assert_eq!(bits(1, (1 << 20) - 1), (20, 20));
+        let c = |cfw: bool, (min_sum, max_sum), max_weight| {
+            let mut m = mode(1, 1, (0, 1), (min_sum, max_sum));
+            m.cost_from_weight = cfw;
+            cost_bits(&m, max_weight)
+        };
+        assert_eq!(c(false, (0, 15), 1), 4);
+        assert_eq!(c(false, (0, 16), 1), 5);
+        assert_eq!(c(false, (5, 20), 1), 4);
+        assert_eq!(c(false, (3, 3), 1), 0);
+        assert_eq!(c(false, (0, (1 << 62) - 1), 1), 62);
+        assert_eq!(c(true, (0, 999), 50), 6);
+        assert_eq!(c(true, (2, 0), MAX_CENSUS_WEIGHT), 32);
+    }
+
+    /// At every width shape: `max + 1` and `min − 1` are rejected by `BAL-RANGE` alone, and
+    /// `max` and `min` prove. The cost bound is wide enough that only the range can reject.
+    #[test]
+    fn neg_bal_range_one_past_each_end_at_every_width() {
+        let ranges = [
+            (5, 5),
+            (0, 1),
+            (3, 4),
+            (0, 2),
+            (0, 3),
+            (1, 8),
+            (0, 5),
+            (0, 255),
+            (7, 1000),
+            (0, (1 << 20) - 1),
+            (1, (1 << 20) - 1),
+        ];
+        for (min, max) in ranges {
+            let a = air(mode(2, 1, (min, max), (0, 1 << 22)), 1);
+            honest(&a, &[min, max], 1);
+            assert_caught_by(BAL_RANGE, &a, fill_trace(&a, &[max + 1, min], 1));
+            if min > 0 {
+                assert_caught_by(BAL_RANGE, &a, fill_trace(&a, &[max, min - 1], 1));
+            }
+        }
+    }
+
+    /// `max + 1` with the decomposition filled by a non-Boolean top cell, so `BAL-RANGE` holds:
+    /// `BAL-BITS` alone rejects it, for one decomposition (`0..3`, `0..255`, `0..2^20−1`) and
+    /// for two (`0..5`).
+    #[test]
+    fn neg_bal_bits_value_past_the_width() {
+        for (min, max) in [(0, 3), (0, 255), (0, (1 << 20) - 1), (0, 5)] {
+            let a = air(mode(1, 1, (min, max), (0, 1 << 22)), 1);
+            let l = a.layout();
+            let mut trace = fill_trace(&a, &[max + 1], 1);
+            let r = row(&a, &mut trace);
+            // v − min = max + 1 − min: the top cell carries the overflow as 2 (or more).
+            let x = max + 1 - min;
+            let top = l.lo_bits - 1;
+            write_bits(&mut r[l.vlo.start..l.vlo.start + top], x);
+            r[l.vlo.start + top] = Val::from_u64(x >> top);
+            if l.hi_bits > 0 {
+                // max − v = −1: one cell of −1.
+                r[l.vhi.clone()].fill(Val::ZERO);
+                r[l.vhi.start] = Val::NEG_ONE;
+            }
+            assert_caught_by(BAL_BITS, &a, trace);
+        }
+    }
+
+    /// Policy-sized cost columns: cost `min_sum` and `limit` prove; `limit + 1` is rejected by
+    /// `BAL-MAX` and `min_sum − 1` by `BAL-MIN`. At a span `limit − min_sum = 2^c − 1` (and 0)
+    /// neither fits the other decomposition either, so the two groups reject it together.
+    #[test]
+    fn neg_bal_cost_one_past_each_bound_at_every_width() {
+        for (min_sum, max_sum) in [(0, 15), (5, 20), (0, 16), (3, 9), (4, 4)] {
+            let a = air(mode(2, 1, (0, 20), (min_sum, max_sum)), 1);
+            honest(&a, &[min_sum / 2, min_sum - min_sum / 2], 1);
+            honest(&a, &[max_sum / 2, max_sum - max_sum / 2], 1);
+            let full = (max_sum - min_sum + 1).is_power_of_two();
+            let check = |group, cost: u64| {
+                let trace = fill_trace(&a, &[cost / 2, cost - cost / 2], 1);
+                if full {
+                    assert_caught_by_all(&[BAL_MIN, BAL_MAX], &a, trace);
+                } else {
+                    assert_caught_by(group, &a, trace);
+                }
+            };
+            check(BAL_MAX, max_sum + 1);
+            if min_sum > 0 {
+                check(BAL_MIN, min_sum - 1);
+            }
+        }
+    }
+
+    /// `cost_from_weight` at the largest census weight: the cost columns are 32 bits wide, a
+    /// cost equal to the weight proves and one above it is rejected by `BAL-MAX`.
+    #[test]
+    fn neg_bal_max_cost_from_weight_at_the_weight_cap() {
+        let mut m = mode(4, 3, (0, (1 << 20) - 1), (0, 0));
+        m.cost_from_weight = true;
+        let a = air(m, MAX_CENSUS_WEIGHT);
+        assert_eq!(a.layout().clo.len(), 32);
+        // 1625³ = 4,291,015,625 ≤ 2^32 − 1 < 1626³.
+        let w = 1625u64.pow(3);
+        honest(&a, &[1625, 0, 0, 0], w);
+        honest(&a, &[1625, 0, 0, 0], MAX_CENSUS_WEIGHT);
+        assert_caught_by(BAL_MAX, &a, fill_trace(&a, &[1625, 0, 0, 1], w));
+        // 1626³ needs 33 bits: neither decomposition holds it.
+        assert_caught_by_all(
+            &[BAL_MIN, BAL_MAX],
+            &a,
+            fill_trace(&a, &[1626, 0, 0, 0], MAX_CENSUS_WEIGHT),
+        );
+    }
+
+    /// `unique_values` over a power-of-two range (one decomposition): a permutation of `0..3`
+    /// proves and a duplicate is rejected by `BAL-UNIQ` alone.
+    #[test]
+    fn neg_bal_uniq_duplicate_over_a_full_range() {
+        let mut m = mode(4, 2, (0, 3), (0, 36));
+        m.unique_values = true;
+        let a = air(m, 1);
+        assert_eq!((a.layout().lo_bits, a.layout().hi_bits), (2, 0));
+        honest(&a, &[3, 0, 2, 1], 1);
+        assert_caught_by(BAL_UNIQ, &a, fill_trace(&a, &[3, 0, 3, 1], 1));
     }
 
     /// At 24 fields: a cost one above `max_value_sum` and a value above `max_value` in the last
@@ -814,29 +991,28 @@ mod tests {
         with_disabled(&[group], || run(air, trace, tuple)).unwrap();
     }
 
-    /// `t_0 = weight·v_0 + 1`, with the lanes packed from it.
-    fn t_not_weight_times_v() -> (BallotAir, RowMajorMatrix<Val>) {
+    /// A weighted ballot whose lane packs the votes without the weight (`weight = 5`).
+    fn lane_without_the_weight() -> (BallotAir, RowMajorMatrix<Val>) {
         let mut m = mode(2, 1, (0, 9), (0, 10));
         m.weighted = true;
         let a = air(m, 5);
         let mut trace = fill_trace(&a, &[1, 2], 5);
-        let r = row(&a, &mut trace);
-        r[a.layout().t.start] += Val::ONE;
-        derive(&a, r, Stage::Lanes);
+        let unweighted = a.packing.pack(&a.mode, &[1, 2], 1).unwrap();
+        row(&a, &mut trace)[a.layout().lane.start] = Val::from_u64(unweighted[0]);
         (a, trace)
     }
 
     #[test]
-    fn neg_pack_t_not_weight_times_v() {
-        let (a, trace) = t_not_weight_times_v();
+    fn neg_pack_lane_weighted_lane_without_the_weight() {
+        let (a, trace) = lane_without_the_weight();
         let tuple = sent_tuple(&a, &trace);
         assert_rejected(&a, &trace, &tuple, "OodEvaluationMismatch");
     }
 
     #[test]
-    fn kill_pack_t_not_weight_times_v_verifies() {
-        let (a, trace) = t_not_weight_times_v();
-        assert_killed_by(PACK_T, &a, trace);
+    fn kill_pack_lane_weighted_lane_without_the_weight_verifies() {
+        let (a, trace) = lane_without_the_weight();
+        assert_killed_by(PACK_LANE, &a, trace);
     }
 
     fn lane_not_packing() -> (BallotAir, RowMajorMatrix<Val>) {

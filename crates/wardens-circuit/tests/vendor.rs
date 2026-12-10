@@ -1,7 +1,8 @@
-//! The vendored p3-goldilocks equals upstream 0.8.0 except for the recorded Poseidon removals.
+//! The vendored p3-goldilocks and p3-batch-stark equal upstream 0.8.0 except for their recorded
+//! diffs (`scripts/check-vendor.sh`).
 
 #[test]
-fn vendored_goldilocks_matches_upstream() {
+fn vendored_crates_match_upstream() {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/check-vendor.sh");
     let out = std::process::Command::new("bash")
         .arg(script)

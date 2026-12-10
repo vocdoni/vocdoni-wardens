@@ -15,7 +15,7 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_uni_stark::StarkGenericConfig;
 
 use crate::config::{
-    Challenge, Config, ConfigError, LOG_BLOWUP, MIN_TABLE_HEIGHT, ProverConfig, PublicConfig, Val,
+    Challenge, Config, ConfigError, MIN_TABLE_HEIGHT, ProverConfig, PublicConfig, Val,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +69,7 @@ pub fn setup_with_budgets<A>(
 where
     A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
 {
+    let log_blowup = cfg.log_blowup();
     let cfg = cfg.inner();
     if airs.len() != heights.len() || airs.len() != budgets.len() {
         return Err(StarkError::Shape);
@@ -81,7 +82,7 @@ where
         }
     }
     let pd = ProverData::from_airs_and_degrees_with_lookup_budgets(
-        cfg, airs, &bits, budgets, LOG_BLOWUP,
+        cfg, airs, &bits, budgets, log_blowup,
     )
     .map_err(|e| StarkError::Setup(format!("{e:?}")))?;
     // batch-stark leaves the uniform-width check of every bus to the caller.

@@ -2,7 +2,7 @@
 # Ballot prove time in WASM (Node 22 = V8, one thread, simd128 + BLAKE3 wasm SIMD) and natively,
 # on the same prover (crates/wardens-wasm). Usage: scripts/wasm-bench.sh ballot [runs] [nu] [theta] [n]
 # [config] (defaults 3 5 3 8 bench; configs in the fixture example). Fails if the cold WASM call
-# exceeds WASM_BENCH_MAX_COLD_MS (15000), the proof exceeds 8 MiB or mem_bytes (the WASM linear
+# exceeds WASM_BENCH_MAX_COLD_MS (15000), the proof exceeds 4 MiB or mem_bytes (the WASM linear
 # memory after the last call, its peak) exceeds WASM_BENCH_MAX_MEM_BYTES (1 GiB);
 # WASM_BENCH_REPORT_ONLY=1 reports instead.
 set -euo pipefail
@@ -18,7 +18,7 @@ theta=${4:-3}
 n=${5:-8}
 config=${6:-bench}
 max_cold_ms=${WASM_BENCH_MAX_COLD_MS:-15000}
-max_proof_bytes=$((8 << 20))
+max_proof_bytes=$((4 << 20))
 max_mem_bytes=${WASM_BENCH_MAX_MEM_BYTES:-$((1 << 30))}
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"

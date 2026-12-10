@@ -20,7 +20,16 @@ pub struct Instance {
     pub logup: LogUpAir,
 }
 
+/// The statement at P16's blowup (`config::LOG_BLOWUP`).
 pub fn instance<A>(airs: &[A], heights: &[usize]) -> Instance
+where
+    A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
+{
+    instance_at(airs, heights, LOG_BLOWUP)
+}
+
+/// [`instance`] at another FRI blowup, which changes the count of batched openings.
+pub fn instance_at<A>(airs: &[A], heights: &[usize], log_blowup: usize) -> Instance
 where
     A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
 {
@@ -37,7 +46,7 @@ where
             !BaseAir::<Val>::main_next_row_columns(air).is_empty(),
             BaseAir::<Val>::preprocessed_width(air),
             !BaseAir::<Val>::preprocessed_next_row_columns(air).is_empty(),
-            1 << LOG_BLOWUP,
+            1 << log_blowup,
             globals.len(),
             2,
             hiding,
@@ -95,7 +104,20 @@ pub fn measured_instance<A>(airs: &[A], heights: &[usize], lookups: &[Lookups<Va
 where
     A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
 {
-    let mut i = instance(airs, heights);
+    measured_instance_at(airs, heights, lookups, LOG_BLOWUP)
+}
+
+/// [`measured_instance`] at another FRI blowup.
+pub fn measured_instance_at<A>(
+    airs: &[A],
+    heights: &[usize],
+    lookups: &[Lookups<Val>],
+    log_blowup: usize,
+) -> Instance
+where
+    A: Air<InteractionSymbolicBuilder<Val, Challenge>>,
+{
+    let mut i = instance_at(airs, heights, log_blowup);
     let (degree, chunks) = quotient_shape(airs, heights, lookups);
     i.air.max_constraint_degree = degree;
     i.air.num_quotient_chunks = chunks;
