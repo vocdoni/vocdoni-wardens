@@ -556,7 +556,8 @@ async fn request_bodies_share_a_hub_wide_byte_budget() {
 
 /// SPEC.md "Limits": a body not complete within `body_read_timeout` is refused and frees its
 /// share of the budget, whether no byte comes or the body trickles in, while the client stays
-/// connected; a close has its own small budget, so an organizer closes meanwhile.
+/// connected; a close has its own small budget, so an organizer closes meanwhile. The budget is
+/// hub-wide: the trickle's share comes back to a batch of another open election.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_and_trickling_bodies_free_the_budget_on_their_own() {
     use tokio::io::AsyncWriteExt;
@@ -568,6 +569,8 @@ async fn stalled_and_trickling_bodies_free_the_budget_on_their_own() {
     .await;
     let mut org = Org::new(16, &ElectionSpec::new(3, 2, 2, 1, 3));
     let vks = c.ready(&mut org).await;
+    let mut other = Org::new(18, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let other_vks = c.ready(&mut other).await;
     let path = routes::batches(&org.eid());
     let ballot = org.ballot(&vks, 0, &[1]);
     let batch = org.batch(vec![ballot]);
@@ -592,9 +595,10 @@ async fn stalled_and_trickling_bodies_free_the_budget_on_their_own() {
         }
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let ballot = org.ballot(&vks, 1, &[1]);
-    let batch2 = org.batch(vec![ballot]);
-    let (s, e) = c.http.post_err(&path, &batch2).await;
+    let other_path = routes::batches(&other.eid());
+    let ballot = other.ballot(&other_vks, 0, &[1]);
+    let batch2 = other.batch(vec![ballot]);
+    let (s, e) = c.http.post_err(&other_path, &batch2).await;
     assert_eq!((s, e.code), (503, ErrorCode::Busy));
     // The organizer closes while the trickle still holds the body budget.
     let close: CloseResponse = c
@@ -603,11 +607,14 @@ async fn stalled_and_trickling_bodies_free_the_budget_on_their_own() {
         .await;
     assert_ne!(close.state, ElectionState::KeyCeremony);
     let posted = wait_for(Duration::from_secs(10), || {
-        let (http, path, body) = (c.http.clone(), path.clone(), encode(&batch2).unwrap());
-        async move { (http.post(&path, body).await.0 != 503).then_some(()) }
+        let (http, path, body) = (c.http.clone(), other_path.clone(), encode(&batch2).unwrap());
+        async move { (http.post(&path, body).await.0 == 200).then_some(()) }
     })
     .await;
-    assert!(posted.is_some(), "the trickling upload's budget comes back");
+    assert!(
+        posted.is_some(),
+        "the trickling upload's budget comes back to the open election"
+    );
     feeder.abort();
     c.kill().await;
 }
