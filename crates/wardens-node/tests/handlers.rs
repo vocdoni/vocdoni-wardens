@@ -1780,3 +1780,71 @@ async fn a_close_does_not_wait_for_another_elections_opens() {
         t.elapsed()
     );
 }
+
+/// Counts the proofs it checks, accepting any.
+struct CountingProof(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl wardens_protocol::validator::BallotValidator for CountingProof {
+    fn check(
+        &self,
+        _: &ElectionParams,
+        _: &wardens_protocol::package::Package,
+        _: u64,
+        _: Option<&[u8]>,
+    ) -> Result<(), wardens_protocol::validator::ValidityError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// R-O17: an exact retransmission of an acked pending offer gets the stored ack back without
+/// a second admission; a different batch under the same claimed `D_b` gets no shortcut.
+#[tokio::test]
+async fn an_exact_retransmission_resends_the_ack_without_checking_again() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wardens_protocol::complaint_testing::TagComplaintProver;
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 96);
+    let mut h = Harness::new("custody_retransmit", e);
+    let checks = Arc::new(AtomicUsize::new(0));
+    h.node = open_node(&h.dir, &h.hub, trusted_all())
+        .with_validator(Some(Arc::new(CountingProof(checks.clone()))))
+        .with_complaints(
+            Some(Arc::new(TagComplaintProver)),
+            Some(complaint_verifier(&h.dir, &h.e)),
+        );
+    h.ready().await;
+    let batch = vec![h.ballot(0, &[1]), h.ballot(1, &[2])];
+    let offer = h.offer(0, h.head, &batch);
+    let first = h.node.handle_push(offer.clone()).await;
+    assert!(
+        matches!(first, Some(WardenToHub::CustodyAck(_))),
+        "{first:?}"
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    assert_eq!(h.node.handle_push(offer.clone()).await, first, "same ack");
+    assert_eq!(checks.load(Ordering::SeqCst), 2, "no second admission");
+
+    // Other bytes under the claimed D_b: the full path runs and refuses it.
+    let HubToWarden::CustodyOffer {
+        election_id,
+        batch_no,
+        prev_head,
+        d_b,
+        ..
+    } = offer
+    else {
+        unreachable!()
+    };
+    let other = vec![h.ballot(2, &[1]), h.ballot(3, &[2])];
+    let forged = HubToWarden::CustodyOffer {
+        election_id,
+        batch_no,
+        prev_head,
+        d_b,
+        envelopes: h.e.envelopes(&other),
+    };
+    let r = h.node.handle_push(forged).await;
+    assert_eq!(err_code(r), ErrorCode::BadRequest);
+    assert_eq!(checks.load(Ordering::SeqCst), 4, "checked in full");
+}

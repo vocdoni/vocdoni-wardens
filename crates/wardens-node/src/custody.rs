@@ -9,7 +9,7 @@ use wardens_protocol::admission::check_batch;
 use wardens_protocol::batch::{
     CustodyAck, CustodyNack, batch_digest, log_head_next, package_digests,
 };
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::package::{BallotEnvelope, pkg_digest};
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{
     ErrorCode, HubToWarden, MAX_BATCH_BYTES, MAX_BATCH_PACKAGES, WardenToHub, batch_bytes, hex32,
@@ -243,6 +243,33 @@ impl<A: HubApi> Node<A> {
                 )),
             };
         }
+        // Exact retransmission of the stored pending offer this warden acked (preflight F13):
+        // same `(n, prev_head, D_b, K)` and the same package bytes, recomputed here, so the
+        // stored ack is re-sent without admission, proof checks or opening again.
+        let stored = self
+            .core
+            .db(move |c| match store::pending(c, &eid, n)? {
+                Some(p) if p == (prev_head, d_b) => store::ack_for(c, &eid, n, &d_b),
+                _ => Ok(None),
+            })
+            .await?
+            .filter(|a| (a.prev_head, a.k) == (prev_head, k));
+        let envelopes = match stored {
+            Some(ack) => {
+                let (same, envelopes) = blocking(move || {
+                    let digests: Vec<Digest> =
+                        envelopes.iter().map(|e| pkg_digest(&e.package)).collect();
+                    Ok((batch_digest(&eid, &digests) == d_b, envelopes))
+                })
+                .await?;
+                if same {
+                    let after = Some(After { eid, batch: n });
+                    return Ok((Outcome::Reply(WardenToHub::CustodyAck(ack)), after));
+                }
+                envelopes
+            }
+            None => envelopes,
+        };
         // D6.5.5.3: check every envelope as the hub's admission does (census or credential,
         // voter signature and, in a verified election, the ballot proof), so the hub is not
         // trusted for any of it; then recompute every pkgDigest and D_b from the bytes.
