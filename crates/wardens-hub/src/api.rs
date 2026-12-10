@@ -208,31 +208,16 @@ fn declared_len(headers: &HeaderMap, limit: usize) -> Result<Option<usize>, ApiE
 /// Frames of a heavy response: the seat is held until hyper has taken the last one.
 const HEAVY_FRAME: usize = 64 * 1024;
 
-/// `v` as a response that holds `seat` until its last frame is taken or the client is gone. A
-/// writer task feeds it, so a client that stops reading loses the rest, and the seat, after
-/// `heavy_write_timeout` plus its size at `heavy_write_rate` (SPEC.md "Sizing under load").
+/// `v` as a response that holds `seat` until its last frame is taken or the client is gone, or
+/// until `heavy_write_timeout` plus its size at `heavy_write_rate` (SPEC.md "Sizing under load").
 fn ok_heavy<T: Serialize>(app: &AppState, v: &T, seat: OwnedSemaphorePermit) -> ApiResult {
-    let body = Bytes::from(wire::encode(v).map_err(|e| err(ErrorCode::Internal, e.to_string()))?);
+    let body = wire::encode(v).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
     let len = body.len();
     let rate = app.config.heavy_write_rate.max(1);
     let secs = u64::try_from(len).unwrap_or(u64::MAX) / rate;
     let end = tokio::time::Instant::now()
         + app.config.heavy_write_timeout
         + std::time::Duration::from_secs(secs);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
-    tokio::spawn(async move {
-        let _seat = seat;
-        let mut rest = body;
-        while !rest.is_empty() {
-            let frame = rest.split_to(rest.len().min(HEAVY_FRAME));
-            match tokio::time::timeout_at(end, tx.send(Ok(frame))).await {
-                Ok(Ok(())) => {}
-                // The client went away, or stalled past the deadline: drop the rest.
-                Ok(Err(_)) | Err(_) => return,
-            }
-        }
-    });
-    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
     let headers = [
         (
             header::CONTENT_TYPE,
@@ -240,7 +225,72 @@ fn ok_heavy<T: Serialize>(app: &AppState, v: &T, seat: OwnedSemaphorePermit) -> 
         ),
         (header::CONTENT_LENGTH, HeaderValue::from(len)),
     ];
-    Ok((headers, Body::from_stream(stream)).into_response())
+    Ok((headers, heavy_body(body, end, seat)).into_response())
+}
+
+/// The frames of a heavy response not yet taken by hyper, and whether the writer gave up.
+struct HeavyFeed {
+    rx: std::sync::Mutex<tokio::sync::mpsc::Receiver<Bytes>>,
+    aborted: std::sync::atomic::AtomicBool,
+}
+
+impl HeavyFeed {
+    fn rx(&self) -> std::sync::MutexGuard<'_, tokio::sync::mpsc::Receiver<Bytes>> {
+        self.rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A body fed `body` by a writer task, the only owner of `body`: each frame is a copy, so a
+/// frame hyper still holds pins 64 KiB, not the response. At `end` the writer drops the queued
+/// frame, `body` and `seat` together, and the body yields an error so hyper ends the connection.
+fn heavy_body<B>(body: B, end: tokio::time::Instant, seat: OwnedSemaphorePermit) -> Body
+where
+    B: AsRef<[u8]> + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let feed = Arc::new(HeavyFeed {
+        rx: std::sync::Mutex::new(rx),
+        aborted: std::sync::atomic::AtomicBool::new(false),
+    });
+    // Weak, so the body going away (the client is gone) drops the receiver and ends the writer.
+    let writer = Arc::downgrade(&feed);
+    tokio::spawn(async move {
+        let data: &[u8] = body.as_ref();
+        for frame in data.chunks(HEAVY_FRAME) {
+            match tokio::time::timeout_at(end, tx.send(Bytes::copy_from_slice(frame))).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    if let Some(feed) = writer.upgrade() {
+                        feed.aborted.store(true, Ordering::SeqCst);
+                        let mut rx = feed.rx();
+                        rx.close();
+                        while rx.try_recv().is_ok() {}
+                    }
+                    break;
+                }
+            }
+        }
+        drop(tx);
+        drop(body);
+        drop(seat);
+    });
+    let timed_out = || std::io::Error::new(std::io::ErrorKind::TimedOut, "heavy write deadline");
+    let stream = futures_util::stream::poll_fn(move |cx| {
+        if feed.aborted.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(Some(Err(timed_out())));
+        }
+        match feed.rx().poll_recv(cx) {
+            std::task::Poll::Ready(None) if feed.aborted.load(Ordering::SeqCst) => {
+                std::task::Poll::Ready(Some(Err(timed_out())))
+            }
+            p => p.map(|f| f.map(Ok)),
+        }
+    });
+    Body::from_stream(stream)
 }
 
 /// A seat for a large response; `Busy` if none frees within `batch_queue_wait`.
@@ -1020,4 +1070,77 @@ async fn get_wardens(State(app): State<AppState>) -> ApiResult {
         })
         .collect();
     ok(&WardensResponse { wardens })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// A response buffer that reports when it is freed.
+    struct Tracked(Vec<u8>, Arc<AtomicBool>);
+
+    impl AsRef<[u8]> for Tracked {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// SPEC.md "Sizing under load": at the write deadline a stalled response frees its seat and
+    /// its whole buffer together, though its client stays connected and keeps the frame hyper
+    /// took, and the body then fails; over successive stalls only those 64 KiB frames remain.
+    #[tokio::test]
+    async fn a_stalled_heavy_response_keeps_no_buffer_past_its_deadline() {
+        let seats = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut connected = Vec::new();
+        for cycle in 0..3 {
+            let freed = Arc::new(AtomicBool::new(false));
+            let buf = Tracked(vec![7; 8 * HEAVY_FRAME + 5], freed.clone());
+            let seat = seats.clone().acquire_owned().await.unwrap();
+            let end = tokio::time::Instant::now() + Duration::from_millis(200);
+            let mut stream = heavy_body(buf, end, seat).into_data_stream();
+            let taken = stream.next().await.unwrap().unwrap();
+            assert_eq!(taken.len(), HEAVY_FRAME, "cycle {cycle}");
+            let seat = tokio::time::timeout(Duration::from_secs(5), seats.acquire())
+                .await
+                .expect("the seat comes back at the deadline");
+            drop(seat);
+            assert!(
+                freed.load(Ordering::SeqCst),
+                "cycle {cycle}: the buffer is freed with the seat"
+            );
+            assert!(
+                stream.next().await.unwrap().is_err(),
+                "cycle {cycle}: the body fails, so hyper ends the connection"
+            );
+            connected.push((stream, taken));
+        }
+        let held: usize = connected.iter().map(|(_, f)| f.len()).sum();
+        assert_eq!(held, 3 * HEAVY_FRAME);
+    }
+
+    /// A response read to its end is the encoded bytes, and frees its seat.
+    #[tokio::test]
+    async fn a_heavy_response_read_to_its_end_is_whole() {
+        let seats = Arc::new(tokio::sync::Semaphore::new(1));
+        let data: Vec<u8> = (0..3 * HEAVY_FRAME + 17).map(|i| i as u8).collect();
+        let seat = seats.clone().acquire_owned().await.unwrap();
+        let end = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut stream = heavy_body(data.clone(), end, seat).into_data_stream();
+        let mut got = Vec::new();
+        while let Some(frame) = stream.next().await {
+            got.extend_from_slice(&frame.unwrap());
+        }
+        assert_eq!(got, data);
+        let seat = tokio::time::timeout(Duration::from_secs(5), seats.acquire()).await;
+        assert!(seat.is_ok(), "the seat comes back");
+    }
 }

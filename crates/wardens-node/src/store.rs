@@ -196,6 +196,8 @@ pub enum StoreError {
     VoterCap { position: u32, cap: u32 },
     #[error("batch {0} does not follow a committed batch")]
     NotNext(u32),
+    #[error("{cap} packages await a late re-admission already; no room to record this offer's")]
+    ValidatedFull { cap: u64 },
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
@@ -836,29 +838,38 @@ pub fn mark_destroyed(conn: &Connection, eid: &ElectionId) -> Result<(), StoreEr
     Ok(())
 }
 
-/// Most uncommitted validated packages kept per election: well above what an honest hub holds
-/// for re-admission (`max_quarantine + max_parked`), so only an attack fills it.
-pub const MAX_VALIDATED: i64 = 1 << 16;
+/// Least room for uncommitted validated packages per election (SPEC.md "Admission-time
+/// complaints"); see [`validated_cap`].
+pub const MIN_VALIDATED: u64 = 1 << 16;
 
-/// Records packages that passed custody before `end + CLOSE_SKEW`, up to [`MAX_VALIDATED`] per
-/// election; one over it is not recorded, so only its late re-admission is refused.
+/// Most uncommitted validated packages kept for an election of voter cap N: max(2^16, 4N), well
+/// above what an honest hub holds for re-admission, as resolved packages leave the set.
+pub fn validated_cap(voter_cap: u32) -> u64 {
+    MIN_VALIDATED.max(4 * u64::from(voter_cap))
+}
+
+/// Records packages that passed custody in an offer received before `end + CLOSE_SKEW`, in the
+/// caller's transaction. If they would take the election past `cap`, none is recorded and the
+/// offer is refused: a package is never acked without the evidence of its late re-admission.
 pub fn record_validated(
-    conn: &Connection,
+    tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
     digests: &[Digest],
+    cap: u64,
 ) -> Result<(), StoreError> {
-    let mut held: i64 = conn
+    let held: i64 = tx
         .prepare_cached("SELECT COUNT(*) FROM validated WHERE election_id = ?1")?
         .query_row(params![eid.as_slice()], |r| r.get(0))?;
-    let mut insert = conn.prepare_cached(
+    let mut held = u64::try_from(held).map_err(|_| StoreError::Corrupt("validated"))?;
+    let mut insert = tx.prepare_cached(
         "INSERT OR IGNORE INTO validated (election_id, pkg_digest) VALUES (?1, ?2)",
     )?;
     for d in digests {
-        if held >= MAX_VALIDATED {
-            break;
-        }
-        held += i64::try_from(insert.execute(params![eid.as_slice(), d.as_slice()])?)
+        held += u64::try_from(insert.execute(params![eid.as_slice(), d.as_slice()])?)
             .map_err(|_| StoreError::Corrupt("validated"))?;
+    }
+    if held > cap {
+        return Err(StoreError::ValidatedFull { cap });
     }
     Ok(())
 }
@@ -1672,7 +1683,8 @@ pub fn mark_uploaded(
 }
 
 /// The hub reports these quarantined packages rejected or superseded: their complaints are
-/// not proved (or not uploaded) and their bytes are dropped. Logged packages are not touched.
+/// not proved (or not uploaded), their bytes are dropped and they leave `validated`, as no
+/// re-admission is due. Logged packages are not touched.
 pub fn resolve_quarantined(
     conn: &mut Connection,
     eid: &ElectionId,
@@ -1695,6 +1707,10 @@ pub fn resolve_quarantined(
             "DELETE FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2
              AND NOT EXISTS (SELECT 1 FROM complaints WHERE election_id = ?1 AND pkg_digest = ?2
                              AND batch_no >= 0)",
+            p,
+        )?;
+        tx.execute(
+            "DELETE FROM validated WHERE election_id = ?1 AND pkg_digest = ?2",
             p,
         )?;
     }

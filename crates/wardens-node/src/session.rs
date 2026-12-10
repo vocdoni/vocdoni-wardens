@@ -147,6 +147,8 @@ enum Job {
         reply: Reply,
         /// `None` for an injected push, which is not counted.
         bytes: Option<InboundBytes>,
+        /// Unix seconds when the session read it: a custody offer's deadline is judged at it.
+        received: u64,
     },
     Reconcile,
     /// Upload the proved complaints the hub has not accepted yet.
@@ -418,6 +420,7 @@ impl<A: HubApi + 'static> Shared<A> {
                             out: out.clone(),
                         },
                         bytes: Some(bytes),
+                        received: crate::now_secs(),
                     },
                 );
             }
@@ -456,7 +459,12 @@ async fn worker<A: HubApi + 'static>(
             _ = sh.halted() => return,
         };
         match job {
-            Job::Push { msg, reply, bytes } => {
+            Job::Push {
+                msg,
+                reply,
+                bytes,
+                received,
+            } => {
                 // After the close, a reconciliation sends the Ready or progress and uploads
                 // the complaints the hub lacks.
                 let follow = matches!(
@@ -464,7 +472,7 @@ async fn worker<A: HubApi + 'static>(
                     HubToWarden::TallyStart { .. } | HubToWarden::FreezeRequest { .. }
                 );
                 sh.node
-                    .handle_push_then(*msg, |r| match reply {
+                    .handle_push_then(*msg, received, |r| match reply {
                         Reply::Socket { id, out } => {
                             if let Some(msg) = r {
                                 out.send(Frame { id, msg });
@@ -987,6 +995,7 @@ impl WardenHandle {
                 msg: Box::new(msg),
                 reply: Reply::Direct(tx),
                 bytes: None,
+                received: crate::now_secs(),
             },
         ))
     }
@@ -1004,6 +1013,7 @@ impl WardenHandle {
                 msg: Box::new(msg),
                 reply: Reply::Direct(tx),
                 bytes: None,
+                received: crate::now_secs(),
             },
         );
         rx.await.unwrap_or(None)

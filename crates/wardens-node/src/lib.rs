@@ -861,18 +861,34 @@ impl<A: HubApi> Node<A> {
     /// id). Errors become `WardenToHub::Error{code, detail}`.
     pub async fn handle_push(&self, msg: HubToWarden) -> Option<WardenToHub> {
         let mut out = None;
-        self.handle_push_then(msg, |reply| out = reply).await;
+        self.handle_push_then(msg, now_secs(), |reply| out = reply)
+            .await;
         out
     }
 
-    /// Handles one push, hands the reply to `send` (which queues it on the socket), and only
-    /// then starts follow-up work such as opening the acked packages.
+    /// [`Node::handle_push`] of a push the session read at `received` (unix seconds).
+    #[cfg(feature = "test-hooks")]
+    pub async fn handle_push_received(
+        &self,
+        msg: HubToWarden,
+        received: u64,
+    ) -> Option<WardenToHub> {
+        let mut out = None;
+        self.handle_push_then(msg, received, |reply| out = reply)
+            .await;
+        out
+    }
+
+    /// Handles one push read at `received` (unix seconds), hands the reply to `send` (which
+    /// queues it on the socket), and only then starts follow-up work such as opening the acked
+    /// packages.
     pub(crate) async fn handle_push_then(
         &self,
         msg: HubToWarden,
+        received: u64,
         send: impl FnOnce(Option<WardenToHub>),
     ) {
-        let (reply, after) = self.dispatch(msg).await;
+        let (reply, after) = self.dispatch(msg, received).await;
         send(reply);
         if let Some(After { eid, batch }) = after
             && !self.core.is_dead()
@@ -881,7 +897,11 @@ impl<A: HubApi> Node<A> {
         }
     }
 
-    async fn dispatch(&self, msg: HubToWarden) -> (Option<WardenToHub>, Option<After>) {
+    async fn dispatch(
+        &self,
+        msg: HubToWarden,
+        received: u64,
+    ) -> (Option<WardenToHub>, Option<After>) {
         if self.core.is_dead() {
             return (None, None);
         }
@@ -901,7 +921,7 @@ impl<A: HubApi> Node<A> {
                 d_b,
                 envelopes,
             } => {
-                self.on_custody_offer(election_id, batch_no, prev_head, d_b, envelopes)
+                self.on_custody_offer(election_id, batch_no, prev_head, d_b, envelopes, received)
                     .await
             }
             HubToWarden::BatchCommitted {

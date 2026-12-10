@@ -703,7 +703,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | In a verified election, exclude an honest package | An exclusion needs a valid complaint proof, which an honest package does not have; hub, wardens and verifiers check every complaint |
 | Count a wrong sum, in any election | The hub and every verifier check each published aggregate against the commitment sum of the counted set they rebuild from the log; another opening of the same commitments needs an MSIS solution (see [Security contract](#151-security-contract)) |
 | Replay a voter's earlier package after a re-vote | Every warden refuses a batch with a package digest or `(voter_id, nonce)` already in its stored log, and a package logged late still loses to the voter's later `cast_at` ([Ballot order](#64-ballot-order)) |
-| Keep custody open past the window | Every warden acks no offer outside `[start − 60 s, end + 60 s]` of its own clock, except, after `end + 60 s`, an offer whose every package it validated in an offer before then (re-admission of a held package, [Admission-time complaints](#721-admission-time-complaints)); and it refuses a package whose `cast_at` is outside `[start, end + CLOCK_SKEW]` |
+| Keep custody open past the window | Every warden acks no offer outside `[start − 60 s, end + 60 s]` of its own clock, except, after `end + 60 s`, an offer whose every package it validated in an offer read before then (re-admission of a held package, [Admission-time complaints](#721-admission-time-complaints)); and it refuses a package whose `cast_at` is outside `[start, end + CLOCK_SKEW]` |
 
 | A misbehaving hub can | Effect |
 |---|---|
@@ -858,11 +858,15 @@ both rejected and logged; one arriving after the commit makes it an exclusion at
 A held package without a valid complaint after `quarantine_timeout` (2 min) is offered again. It
 stays held until the transaction that logs it. A re-admission may come after `end + 60 s`, when a
 warden acks no new ballot: each warden persists the digests of the packages that passed its custody
-checks in an offer before `end + 60 s` and are not committed yet (at most 65,536 per election; a
-committed package leaves the set, and destruction empties it), and after that deadline acks an
-offer only if it validated every package of it. A ballot NACKed shortly before `end` is so still
-re-admitted, also across a warden restart, while a package first offered after the deadline is
-refused. A warden that was offline at the first offer does not ack its late re-admission, so it
+checks in an offer its session read before `end + 60 s` by its own clock (the time of reading, not
+of the checks, which may finish later) and that are not committed yet, and after that deadline acks
+an offer only if it validated every package of it. A committed package leaves the set, so does one
+the hub reports rejected or superseded (`QuarantineResolved`), and destruction empties it. The set
+holds at most max(65,536, 4N) digests per election, N the voter cap; an offer whose packages would
+take it past that is refused with `Busy`, none of them recorded or acked, so a warden never acks a
+package without the record its late re-admission needs. A ballot NACKed shortly before `end` is so
+still re-admitted, also across a warden restart, while a package first offered after the deadline
+is refused. A warden that was offline at the first offer does not ack its late re-admission, so it
 needs q wardens that saw it in time. Re-admission never holds up the batch queue: the
 worker makes one re-admission offer per step, a window cut by count (`max_batch`) and bytes (48 MiB)
 or one package alone, the two queues in turn, and serves a queued batch between two offers, so an
@@ -988,7 +992,9 @@ waited for. A progress signs `election_id || i || manifest_head || remaining || 
 ms): the hub takes one only if it is newer than the last one taken from that warden and no older
 than `progress_stall` plus `CLOCK_SKEW`, nor more than `CLOCK_SKEW` ahead, and only then counts it
 as a sign of life. So a captured progress replayed in the same session is refused, and one replayed
-after a hub restart (which forgets the last one) counts at most once, within that window. At `ready_deadline` (30 min after the close) it freezes with at least r whatever the
+after a hub restart (which forgets the last one) counts at most once, within that window. A Ready
+is a sign of life only when the hub stores it as that member's first, after its signature checks:
+a refused Ready, or a repeat of the stored one, does not reset the member's silence. At `ready_deadline` (30 min after the close) it freezes with at least r whatever the
 progress. The freeze holds every Ready
 that counts. It sends every warden a `FreezeRequest` instead of the `ExclusionSet`: the final
 manifest, those Ready messages, the exclusion set X = the union of their lists, the counted-set
@@ -1948,7 +1954,7 @@ through `wardens-sdk`; there is no CLI for that besides the simulator.
 
 Both databases carry a schema version (`PRAGMA user_version`: 15 for the hub, 12 for a warden),
 and a binary refuses any other version: a new release starts from a new data directory. A new hub
-database uses 16 KiB pages. The protocol version (7), the params version (5), the package version
+database uses 16 KiB pages. The protocol version (9), the params version (5), the package version
 (7) and the envelope version (1) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.
@@ -2441,10 +2447,13 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` build large responses and share 2
   seats; a request that finds none free within `--batch-queue-wait-ms` gets `Busy`. Without those
   seats, unauthenticated reads could stall every election on the hub, not only slow it. A response
-  keeps its seat until it is written (in 64 KiB frames) or its client goes away; one not written
-  within `heavy_write_timeout` (10 s) plus its size at `heavy_write_rate` (1 MiB/s) is cut off and
-  its seat and bytes freed. So clients that stop reading hold at most 2 responses at once, each for
-  a bounded time, and the next reader gets `Busy`.
+  keeps its seat until it is written (in 64 KiB frames, each a copy, so a frame the connection
+  still holds keeps 64 KiB, not the response) or its client goes away; one not written within
+  `heavy_write_timeout` (10 s) plus its size at `heavy_write_rate` (1 MiB/s) is cut off: its seat,
+  its encoded bytes and its queued frame are freed together, and the response ends in an error,
+  so the connection closes when it is next written to. So clients that stop reading hold at most
+  2 responses at once, each for a bounded time and then only the frame its connection took, and
+  the next reader gets `Busy`.
 - Every batch, in every election, takes at most 48 MiB of envelopes with framing
   (`MAX_BATCH_BYTES`), so its catch-up response stays under 64 MiB; `Sequencer::submit_batches`
   splits a larger submission. At ν = 16 and 16 fields that is about 260 packages without proofs.
