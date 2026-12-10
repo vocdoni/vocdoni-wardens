@@ -235,6 +235,7 @@ async fn verified_tally_and_voter_receipts() {
     let audit = |d: &wardens_sdk::VerifiedElectionData| {
         wardens_sdk::verify_verified_election_data(
             d,
+            &e.id,
             &trusted,
             cv.as_ref(),
             Some(&DigestProofValidator),

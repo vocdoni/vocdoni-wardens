@@ -1,4 +1,4 @@
-//! AC-E18 unit level: a voter refuses any key set that fails local verification.
+//! A voter refuses any key set that fails local verification.
 mod common;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use common::*;
 use wardens_protocol::ceremony::{ElectionKeySet, WardenElectionKey};
 use wardens_protocol::error::{CeremonyError, ParamsError};
-use wardens_protocol::params::TrustedWardens;
+use wardens_protocol::params::{TrustedWardens, sign_create};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{ElectionInfo, encode, routes};
 use wardens_sdk::{
@@ -15,10 +15,18 @@ use wardens_sdk::{
 };
 
 async fn client_serving(key_set: Option<ElectionKeySet>, route_id: [u8; 32]) -> HubClient {
+    client_serving_signed(key_set, route_id, election().organizer_sig.clone()).await
+}
+
+async fn client_serving_signed(
+    key_set: Option<ElectionKeySet>,
+    route_id: [u8; 32],
+    organizer_sig: Vec<u8>,
+) -> HubClient {
     let e = election();
     let info = ElectionInfo {
         params: e.params.clone(),
-        organizer_sig: Vec::new(),
+        organizer_sig,
         state: ElectionState::Ready,
         key_set,
         batch_count: 0,
@@ -121,8 +129,9 @@ async fn voter_reports_missing_key_set() {
     assert!(matches!(err, SdkError::KeySetNotReady));
 }
 
-/// The fixture's committee and seeds, re-keyed for θ = 1 with `allow_theta_one` set.
-fn theta_one_key_set() -> ElectionKeySet {
+/// The fixture's committee and seeds, re-keyed for θ = 1 with `allow_theta_one` set, and the
+/// organizer's signature over those params.
+fn theta_one_key_set() -> (ElectionKeySet, Vec<u8>) {
     let e = election();
     let mut params = e.params.clone();
     params.theta = 1;
@@ -135,15 +144,16 @@ fn theta_one_key_set() -> ElectionKeySet {
             WardenElectionKey::create(&params, i, &e.seeds[n], &e.wardens[n], &mut r).unwrap()
         })
         .collect();
-    ElectionKeySet { params, keys }
+    let sig = sign_create(&params, &e.organizer, &mut rng(78)).unwrap();
+    (ElectionKeySet { params, keys }, sig)
 }
 
 #[tokio::test]
 async fn voter_refuses_theta_one_unless_opted_in() {
     let e = election();
-    let ks = theta_one_key_set();
+    let (ks, sig) = theta_one_key_set();
     let id = ks.params.election_id;
-    let c = client_serving(Some(ks), id).await;
+    let c = client_serving_signed(Some(ks), id, sig).await;
     let err = fetch_verified_key_set(&c, &id, &e.trusted)
         .await
         .unwrap_err();

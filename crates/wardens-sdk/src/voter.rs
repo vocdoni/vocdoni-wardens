@@ -1,4 +1,4 @@
-//! Voter side (D4, D5.5): verify the key set locally, then build and sign a ballot.
+//! Voter side: verify the key set locally, then build and sign a ballot.
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wardens_crypto::lattice::Matrix;
@@ -14,7 +14,7 @@ use wardens_protocol::params::{TrustedWardens, voter_id};
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
 
-/// What a voter accepts beyond D5.5. The organizer chooses θ, and with θ = 1 a single warden
+/// What a voter accepts beyond a verified key set. The organizer chooses θ, and with θ = 1 a single warden
 /// can open every ballot, so the default refuses it even when the params set `allow_theta_one`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VoterPolicy {
@@ -22,8 +22,8 @@ pub struct VoterPolicy {
     pub allow_theta_one: bool,
 }
 
-/// D5.5: fetch the key set and verify it against the local `TrustedWardens`, with the default
-/// [`VoterPolicy`] (θ >= 2). This is the only way to obtain a `VerifiedKeySet` through the SDK,
+/// Fetches the key set and verifies it against the local `TrustedWardens` and the organizer's
+/// signature over its params, with the default [`VoterPolicy`] (θ >= 2). This is the only way to obtain a `VerifiedKeySet` through the SDK,
 /// so a ballot can only be built over a verified ceremony.
 pub async fn fetch_verified_key_set(
     client: &HubClient,
@@ -42,10 +42,7 @@ pub async fn fetch_verified_key_set_with_policy(
 ) -> Result<VerifiedKeySet, SdkError> {
     let info = client.election(id).await?;
     let key_set = info.key_set.ok_or(SdkError::KeySetNotReady)?;
-    let vks = key_set.verify(trusted, None).map_err(VerifyError::KeySet)?;
-    if vks.params.election_id != *id {
-        return Err(VerifyError::WrongElection.into());
-    }
+    let vks = crate::verifier::check_key_set(&key_set, &info.organizer_sig, trusted, id)?;
     if vks.params.theta < 2 && !policy.allow_theta_one {
         return Err(VerifyError::ThetaBelowTwo {
             theta: vks.params.theta,
@@ -152,7 +149,7 @@ impl Voter {
     }
 
     /// Test hook: flips one byte of `ct_i` for every warden in `indices` after building, then
-    /// re-signs (AC-E7/E14/E22).
+    /// re-signs.
     #[cfg(feature = "test-hooks")]
     pub fn build_ballot_corrupt_ct(
         &self,

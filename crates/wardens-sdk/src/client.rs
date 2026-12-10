@@ -1,4 +1,4 @@
-//! Typed HTTP client: one method per hub route (D9). Bodies are postcard.
+//! Typed HTTP client: one method per hub route. Bodies are postcard.
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
@@ -161,7 +161,7 @@ impl HubClient {
         (r.and_then(|b| Ok(decode(&b)?)), hint)
     }
 
-    /// Posts an arbitrary body to the batch route (AC-E20 oversize and malformed bodies).
+    /// Posts an arbitrary body to the batch route, for oversize and malformed-body tests.
     #[cfg(feature = "test-hooks")]
     pub async fn submit_raw(
         &self,

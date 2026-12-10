@@ -1,4 +1,4 @@
-//! Organizer side (D5.1): fill the params, sign, create, close and follow an election.
+//! Organizer side: fill the params, sign, create, close and follow an election.
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -185,8 +185,8 @@ impl Organizer {
         Ok(ids)
     }
 
-    /// Polls until the key set exists, then verifies it locally (D5.5). The key set must be of
-    /// this election and, when this organizer created it, carry exactly the created params.
+    /// Polls until the key set exists, then verifies it locally, with this organizer's signature
+    /// over its params. When this organizer created it, it must carry exactly the created params.
     pub async fn wait_ready(
         &self,
         id: &ElectionId,
@@ -200,10 +200,8 @@ impl Organizer {
                 return Err(SdkError::ElectionFailed(info.state));
             }
             if let Some(key_set) = info.key_set {
-                let vks = key_set.verify(trusted, None).map_err(VerifyError::KeySet)?;
-                if vks.params.election_id != *id {
-                    return Err(VerifyError::WrongElection.into());
-                }
+                let vks =
+                    crate::verifier::check_key_set(&key_set, &info.organizer_sig, trusted, id)?;
                 let expected = self.created.lock().ok().and_then(|m| m.get(id).cloned());
                 if expected.is_some_and(|p| p != vks.params) {
                     return Err(VerifyError::ParamsMismatch.into());

@@ -28,7 +28,7 @@ use wardens_protocol::package::{
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
-    census_root, compute_election_id, voter_id, warden_id,
+    census_root, compute_election_id, sign_create, voter_id, warden_id,
 };
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
@@ -38,7 +38,8 @@ use wardens_protocol::tally::{
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{AdmissionError, ExclusionsResponse, ResultResponse};
 use wardens_sdk::{
-    ElectionData, TallyEvidence, VerifiedElectionData, VerifyError, verify_election_data,
+    ElectionData, HubClient, SdkError, TallyEvidence, VerifiedElectionData, VerifyError,
+    fetch_verified_key_set, verify_election_data, verify_verified_election,
     verify_verified_election_data,
 };
 
@@ -76,6 +77,7 @@ impl BallotValidator for TagValidator {
 }
 
 struct Fixture {
+    organizer: UserSigningKey,
     params: ElectionParams,
     trusted: TrustedWardens,
     data: VerifiedElectionData,
@@ -91,6 +93,9 @@ enum Variant {
     Empty,
     /// Batch 1 also holds a signed package of a voter outside the census.
     Outsider,
+    /// The organizer's id and signature over a complete election run by trusted wardens 2..5,
+    /// not the signed committee 0..3.
+    Forged,
 }
 
 /// Voter 3's census weight (the others weigh 1).
@@ -139,7 +144,13 @@ fn build(variant: Variant) -> Fixture {
             .map(|i| warden_id(&warden_sk(i).public_key()))
             .collect(),
     };
-    let wardens: Vec<_> = (0..usize::from(NU)).map(warden_sk).collect();
+    let mut params = params;
+    let organizer_sig = sign_create(&params, &organizer, &mut rng(12)).unwrap();
+    let first = if variant == Variant::Forged { 2 } else { 0 };
+    params.committee = (first..first + usize::from(NU))
+        .map(|i| warden_id(&warden_sk(i).public_key()))
+        .collect();
+    let wardens: Vec<_> = (first..first + usize::from(NU)).map(warden_sk).collect();
     let seeds: Vec<KemSeed> = (0..NU).map(|_| KemSeed::generate(&mut r)).collect();
     let keys = (1..=NU)
         .map(|i| {
@@ -354,6 +365,7 @@ fn build(variant: Variant) -> Fixture {
         .collect();
     let data = ElectionData {
         key_set,
+        organizer_sig,
         census,
         log,
         batches,
@@ -375,6 +387,7 @@ fn build(variant: Variant) -> Fixture {
         },
     };
     Fixture {
+        organizer,
         params,
         trusted,
         data: VerifiedElectionData {
@@ -398,7 +411,7 @@ fn fixture() -> &'static Fixture {
 
 fn check(d: &VerifiedElectionData) -> Result<wardens_sdk::VerifiedOutcome, VerifyError> {
     let f = fixture();
-    verify_verified_election_data(d, &f.trusted, &f.complaints, None)
+    verify_verified_election_data(d, &f.params.election_id, &f.trusted, &f.complaints, None)
 }
 
 /// Keeps the first θ = 2 partials, forges the second (`forge` maps it to the lie, signed by its
@@ -442,12 +455,17 @@ fn a_verified_election_verifies_and_can_be_audited() {
     let out = check(&f.data).unwrap();
     assert_eq!(out.tally, vec![2]);
     assert_eq!(out.consistency, Consistency::Consistent);
-    let audited =
-        verify_verified_election_data(&f.data, &f.trusted, &f.complaints, Some(&TagValidator));
+    let audited = verify_verified_election_data(
+        &f.data,
+        &f.params.election_id,
+        &f.trusted,
+        &f.complaints,
+        Some(&TagValidator),
+    );
     assert_eq!(audited.unwrap().tally, vec![2]);
     // Without its freeze evidence, the plain check refuses it.
     assert_eq!(
-        verify_election_data(&f.data.data, &f.trusted),
+        verify_election_data(&f.data.data, &f.params.election_id, &f.trusted),
         Err(VerifyError::MissingFreezeRequest)
     );
 }
@@ -456,7 +474,13 @@ fn a_verified_election_verifies_and_can_be_audited() {
 fn the_ballot_audit_needs_every_valid_proof() {
     let f = fixture();
     let audit = |d: &VerifiedElectionData| {
-        verify_verified_election_data(d, &f.trusted, &f.complaints, Some(&TagValidator))
+        verify_verified_election_data(
+            d,
+            &f.params.election_id,
+            &f.trusted,
+            &f.complaints,
+            Some(&TagValidator),
+        )
     };
     let mut missing = f.data.clone();
     for e in missing.data.batches.iter_mut().flatten() {
@@ -526,6 +550,7 @@ fn every_logged_ballot_needs_its_voter_signature_and_census_entry() {
     assert_eq!(
         verify_verified_election_data(
             &outsider.data,
+            &outsider.params.election_id,
             &outsider.trusted,
             &outsider.complaints,
             None
@@ -544,6 +569,7 @@ fn a_replayed_package_in_the_log_is_rejected() {
     assert_eq!(
         verify_verified_election_data(
             &replayed.data,
+            &replayed.params.election_id,
             &replayed.trusted,
             &replayed.complaints,
             None
@@ -626,7 +652,7 @@ fn forged_aggregate_is_rejected_in_both_modes() {
         let mut d = plain.data.clone();
         let i = theta_with_a_lie(&mut d.result, &plain.params, lie);
         assert!(matches!(
-            verify_election_data(&d, &plain.trusted),
+            verify_election_data(&d, &plain.params.election_id, &plain.trusted),
             Err(VerifyError::BadAggregate { index, .. }) if index == i
         ));
     }
@@ -736,7 +762,7 @@ fn every_exclusion_needs_a_valid_complaint_in_a_ready_quorum() {
 fn an_empty_counted_set_gives_a_zero_tally_without_partials() {
     let f = build(Variant::Empty);
     let run = |d: &VerifiedElectionData| {
-        verify_verified_election_data(d, &f.trusted, &f.complaints, None)
+        verify_verified_election_data(d, &f.params.election_id, &f.trusted, &f.complaints, None)
     };
     let out = run(&f.data).unwrap();
     assert_eq!((out.tally, out.partials, out.excluded), (vec![0], 0, 4));
@@ -751,4 +777,215 @@ fn an_empty_counted_set_gives_a_zero_tally_without_partials() {
         check(&honest),
         Err(VerifyError::Tally(TallyError::NotEnoughPartials))
     );
+}
+
+/// The voter's key-set fetch and the verified-election verifier against a hub at `url`.
+async fn online(
+    f: &Fixture,
+    url: &str,
+) -> (
+    Result<(), SdkError>,
+    Result<wardens_sdk::VerifiedOutcome, SdkError>,
+) {
+    let id = f.params.election_id;
+    let c = HubClient::new(url, std::time::Duration::from_secs(30)).unwrap();
+    let keys = fetch_verified_key_set(&c, &id, &f.trusted)
+        .await
+        .map(|_| ());
+    let out = verify_verified_election(&c, &id, &f.trusted, &f.complaints, None).await;
+    (keys, out)
+}
+
+#[tokio::test]
+async fn a_forged_committee_under_the_real_id_is_refused() {
+    let real = fixture();
+    let forged = build(Variant::Forged);
+    let id = real.params.election_id;
+    assert_eq!(forged.params.election_id, id);
+    assert_ne!(forged.params.committee, real.params.committee);
+    let refused = |r: Result<wardens_sdk::VerifiedOutcome, VerifyError>| {
+        matches!(r, Err(VerifyError::OrganizerSignature(_)))
+    };
+    let offline = |d: &VerifiedElectionData| {
+        verify_verified_election_data(d, &id, &forged.trusted, &forged.complaints, None)
+    };
+    assert!(refused(offline(&forged.data)));
+    let (url, _) = common::serve_election(&forged.data.data, Some(&forged.data.evidence)).await;
+    let (keys, out) = online(&forged, &url).await;
+    assert!(matches!(
+        keys,
+        Err(SdkError::Verify(VerifyError::OrganizerSignature(_)))
+    ));
+    assert!(matches!(
+        out,
+        Err(SdkError::Verify(VerifyError::OrganizerSignature(_)))
+    ));
+
+    // The signature is the only thing missing: signed over the forged params, all of it passes.
+    let mut signed = forged.data.clone();
+    signed.data.organizer_sig =
+        sign_create(&forged.params, &forged.organizer, &mut rng(13)).unwrap();
+    assert_eq!(offline(&signed).unwrap().tally, vec![2]);
+    let (url, _) = common::serve_election(&signed.data, Some(&signed.evidence)).await;
+    let (keys, out) = online(&forged, &url).await;
+    keys.unwrap();
+    assert_eq!(out.unwrap().tally, vec![2]);
+}
+
+#[test]
+fn offline_data_of_another_verified_election_is_refused() {
+    let f = fixture();
+    assert_eq!(
+        verify_verified_election_data(&f.data, &[0x77; 32], &f.trusted, &f.complaints, None),
+        Err(VerifyError::WrongElection)
+    );
+}
+
+/// A `ComplaintVerifier` that counts its calls.
+struct Counting<'a>(&'a DecapsComplaintVerifier, std::sync::atomic::AtomicUsize);
+
+impl wardens_protocol::complaint::ComplaintVerifier for Counting<'_> {
+    fn verify(
+        &self,
+        params: &ElectionParams,
+        index: u8,
+        ek: &[u8],
+        ct: &wardens_crypto::Ciphertext,
+        ctx: &wardens_protocol::Digest,
+        claim: &wardens_protocol::complaint::ComplaintClaim,
+        proof: &[u8],
+    ) -> Result<(), wardens_protocol::complaint::ComplaintError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.verify(params, index, ek, ct, ctx, claim, proof)
+    }
+}
+
+/// The hub's Ready list is bounded and distinct before any Ready or batch is fetched, and the
+/// Ready signatures are checked before any complaint proof.
+#[tokio::test]
+async fn ready_lists_and_signatures_come_before_batches_and_complaints() {
+    use std::sync::atomic::Ordering;
+    let f = fixture();
+    let id = f.params.election_id;
+    let readys = &f.data.evidence.request.as_ref().unwrap().readys;
+    let (r0, r1, r2) = (&readys[0], &readys[1], &readys[2]);
+    for listed in [
+        vec![r0.clone(), r0.clone(), r1.clone()],
+        vec![r0.clone(), r1.clone(), r2.clone(), r0.clone()],
+    ] {
+        let mut ev = f.data.evidence.clone();
+        ev.request.as_mut().unwrap().readys = listed;
+        let (url, fetches) = common::serve_election(&f.data.data, Some(&ev)).await;
+        let (_, out) = online(f, &url).await;
+        assert!(matches!(out, Err(SdkError::InvalidInput(_))), "{out:?}");
+        assert_eq!(fetches.load(Ordering::Relaxed), 0);
+    }
+
+    // Warden 2's Ready, which lists the excluded package, altered after signing.
+    let mut ev = f.data.evidence.clone();
+    ev.request.as_mut().unwrap().readys[1].sig[0] ^= 1;
+    let counting = Counting(&f.complaints, Default::default());
+    let (url, _) = common::serve_election(&f.data.data, Some(&ev)).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_verified_election(&c, &id, &f.trusted, &counting, None).await;
+    assert!(
+        matches!(
+            out,
+            Err(SdkError::Verify(VerifyError::Tally(TallyError::Signature(
+                _
+            ))))
+        ),
+        "{out:?}"
+    );
+    let mut d = f.data.clone();
+    d.evidence = ev;
+    assert!(matches!(
+        verify_verified_election_data(&d, &id, &f.trusted, &counting, None),
+        Err(VerifyError::Tally(TallyError::Signature(_)))
+    ));
+    assert_eq!(counting.1.load(Ordering::Relaxed), 0, "complaint checks");
+    // Untouched, the same checker proves the exclusion.
+    verify_verified_election_data(&f.data, &id, &f.trusted, &counting, None).unwrap();
+    assert!(counting.1.load(Ordering::Relaxed) > 0);
+}
+
+/// A complaint fetch that fails is a fetch error, not a verdict; a listing the hub has no proof
+/// for (404) moves on to the next listing.
+#[tokio::test]
+async fn a_failed_complaint_fetch_is_not_a_verdict() {
+    use wardens_protocol::wire::{ApiError, ErrorCode, encode, routes};
+    let f = fixture();
+    let id = f.params.election_id;
+    let req = f.data.evidence.request.as_ref().unwrap();
+    let d = req.set.excluded[0];
+    let listed: Vec<u8> = req
+        .readys
+        .iter()
+        .filter(|r| r.entry(&d).is_some())
+        .map(|r| r.index)
+        .collect();
+    assert_eq!(listed, vec![2, 3]);
+    let not_found = (
+        ErrorCode::NotFound.http_status(),
+        encode(&ApiError {
+            code: ErrorCode::NotFound,
+            detail: String::new(),
+            batch_errors: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let serve_with = |first: (u16, Vec<u8>)| {
+        let mut m = common::election_routes(&f.data.data, Some(&f.data.evidence));
+        m.insert(format!("GET {}", routes::complaint(&id, 2, &d)), first);
+        common::serve(common::static_routes(m))
+    };
+    let url = serve_with((503, b"proxy down".to_vec())).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_verified_election(&c, &id, &f.trusted, &f.complaints, None).await;
+    assert!(
+        matches!(out, Err(SdkError::Http { status: 503, .. })),
+        "{out:?}"
+    );
+    let receipt = wardens_sdk::verify_ballot_counted_online(
+        &c,
+        &id,
+        &f.trusted,
+        &f.params,
+        &d,
+        &f.complaints,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(receipt, Err(SdkError::Http { status: 503, .. })),
+        "{receipt:?}"
+    );
+    let fetched = wardens_sdk::fetch_verified_election_data(&c, &id, false).await;
+    assert!(matches!(fetched, Err(SdkError::Http { status: 503, .. })));
+
+    let url = serve_with(not_found).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    let out = verify_verified_election(&c, &id, &f.trusted, &f.complaints, None).await;
+    assert_eq!(out.unwrap().tally, vec![2]);
+    let receipt = wardens_sdk::verify_ballot_counted_online(
+        &c,
+        &id,
+        &f.trusted,
+        &f.params,
+        &d,
+        &f.complaints,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        receipt,
+        Err(wardens_sdk::ReceiptError::NotCounted(
+            wardens_sdk::NotCounted::Excluded
+        ))
+    );
+    let fetched = wardens_sdk::fetch_verified_election_data(&c, &id, false)
+        .await
+        .unwrap();
+    assert_eq!(fetched.evidence.complaints.len(), 1);
 }

@@ -89,6 +89,10 @@ pub enum VerifyError {
         position: u32,
         error: wardens_protocol::wire::AdmissionError,
     },
+    /// The organizer's create signature does not cover the served params: they, and with them
+    /// the committee and θ, are not the organizer's (SPEC.md "Who is trusted for what").
+    #[error("params are not signed by the organizer: {0}")]
+    OrganizerSignature(ParamsError),
 }
 
 /// Why a logged receipt package is not counted.
@@ -150,12 +154,15 @@ pub enum SdkError {
     /// The hub's response body exceeded the client's cap for that route.
     #[error("hub response larger than {limit} bytes")]
     ResponseTooLarge { limit: usize },
+    /// A background fetch task panicked or was cancelled.
+    #[error("fetch task: {0}")]
+    Task(String),
 }
 
 impl SdkError {
     /// Busy, insufficient custody, a stopping hub and connection errors are worth retrying
-    /// (D6.6), and so is a 502, 503 or 504 without an `ApiError` body, as a proxy or a hub
-    /// answering with a code this build does not know sends.
+    /// (SPEC.md "What if wardens are down?"), and so is a 502, 503 or 504 without an `ApiError`
+    /// body, as a proxy or a hub answering with a code this build does not know sends.
     pub fn is_retryable(&self) -> bool {
         match self {
             SdkError::Transport(_) => true,

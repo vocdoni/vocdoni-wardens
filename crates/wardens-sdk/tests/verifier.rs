@@ -1,4 +1,4 @@
-//! D7.7 independent verification (offline) and AC-E10 unit level.
+//! Independent verification of unverified elections, offline.
 mod common;
 use common::*;
 use wardens_crypto::Fp;
@@ -13,7 +13,7 @@ fn data() -> ElectionData {
 }
 
 fn verify(d: &ElectionData) -> Result<wardens_sdk::VerifiedOutcome, VerifyError> {
-    verify_election_data(d, &election().trusted)
+    verify_election_data(d, &election().params.election_id, &election().trusted)
 }
 
 #[test]
@@ -218,10 +218,10 @@ fn accepts_failed_inconsistent_without_result() {
         d.result.state,
         ElectionState::Failed(FailReason::Inconsistent)
     );
-    let out = verify_election_data(&d, &off.trusted).unwrap();
+    let out = verify_election_data(&d, &off.params.election_id, &off.trusted).unwrap();
     assert!(out.tally.is_empty());
     assert_eq!(out.state, ElectionState::Failed(FailReason::Inconsistent));
-    let verify = |d: &ElectionData| verify_election_data(d, &off.trusted);
+    let verify = |d: &ElectionData| verify_election_data(d, &off.params.election_id, &off.trusted);
 
     // A warden cannot fake the failure: a polynomial-breaking sum fails its aggregate.
     let mut lying = data();
@@ -235,7 +235,7 @@ fn accepts_failed_inconsistent_without_result() {
     lying.result.state = ElectionState::Failed(FailReason::Inconsistent);
     lying.result.result = None;
     assert!(matches!(
-        verify_election_data(&lying, &e.trusted),
+        verify_election_data(&lying, &e.params.election_id, &e.trusted),
         Err(VerifyError::BadAggregate { index: 3, .. })
     ));
 
@@ -253,7 +253,7 @@ fn accepts_failed_inconsistent_without_result() {
     false_claim.result.state = ElectionState::Failed(FailReason::Inconsistent);
     false_claim.result.result = None;
     assert_eq!(
-        verify_election_data(&false_claim, &e.trusted),
+        verify_election_data(&false_claim, &e.params.election_id, &e.trusted),
         Err(VerifyError::FailureNotProven)
     );
 }
@@ -432,13 +432,24 @@ fn rejects_tally_above_max_value_times_counted_bound() {
     let published = d.result.result.as_ref().unwrap();
     assert_eq!(published.consistency, Consistency::Consistent);
     assert_eq!(published.tally[0], e.expected_tally[0] + 1000);
-    // census_size = 4, Σ K = 5, max_value = 10.
+    // |C| = 3 (voter 1 re-votes, voter 2 is excluded), max_value = 10.
     assert_eq!(
-        verify_election_data(d, &over.trusted),
+        verify_election_data(d, &over.params.election_id, &over.trusted),
         Err(VerifyError::TallyOutOfRange {
             field: 0,
             value: e.expected_tally[0] + 1000,
-            bound: u128::from(MAX_VALUE) * 4,
+            bound: u128::from(MAX_VALUE) * 3,
+        })
+    );
+    // The bound is the exact counted set, not the smaller of the census and Σ K (4 here).
+    let slight = build_election(Last::SlightlyOver);
+    assert_eq!(slight.expected_tally[0], 32);
+    assert_eq!(
+        verify_election_data(&slight.data, &slight.params.election_id, &slight.trusted),
+        Err(VerifyError::TallyOutOfRange {
+            field: 0,
+            value: 32,
+            bound: u128::from(MAX_VALUE) * 3,
         })
     );
 }
@@ -477,4 +488,156 @@ fn every_logged_ballot_of_an_unverified_election_is_checked() {
         verify(&missing),
         Err(VerifyError::BatchCountMismatch { .. })
     ));
+}
+
+/// A mirror serving the complete, valid data of another election is refused: the caller names
+/// the election it asked for.
+#[test]
+fn offline_data_of_another_election_is_refused() {
+    let e = election();
+    verify(&data()).unwrap();
+    assert_eq!(
+        verify_election_data(&data(), &[0x77; 32], &e.trusted),
+        Err(VerifyError::WrongElection)
+    );
+}
+
+/// A warden publishes one partial or one abstain, in an unverified election too.
+#[test]
+fn one_record_per_index_in_an_unverified_election() {
+    use wardens_protocol::tally::Abstain;
+    let e = election();
+    let p = &e.data.result.partials[0];
+    let abstain = |i: u8| {
+        Abstain::create(
+            e.params.election_id,
+            i,
+            p.manifest_head,
+            p.exclusion_digest,
+            &e.wardens[usize::from(i) - 1],
+            &mut rng(6),
+        )
+        .unwrap()
+    };
+    // Warden 3 abstains instead: still a valid election with θ = 2 partials.
+    let mut ok = data();
+    ok.result.partials.truncate(2);
+    ok.result.abstains.push(abstain(3));
+    let published = ok.result.result.as_mut().unwrap();
+    published.consistency = Consistency::NoCrossCheck;
+    assert_eq!(verify(&ok).unwrap().tally, e.expected_tally);
+    // Warden 1 publishes both, or abstains twice.
+    let mut both = data();
+    both.result.abstains.push(abstain(1));
+    assert_eq!(verify(&both), Err(VerifyError::DuplicateRecord(1)));
+    let mut twice = ok.clone();
+    twice.result.abstains.push(abstain(3));
+    assert_eq!(verify(&twice), Err(VerifyError::DuplicateRecord(3)));
+}
+
+/// An exclusion set or a frozen report bound to another manifest head is refused. A report's
+/// own head has no other check: `ExclusionSet::from_reports` takes the manifest head as given.
+#[test]
+fn exclusion_set_and_reports_are_bound_to_the_manifest_head() {
+    use wardens_protocol::tally::ExclusionReport;
+    let e = election();
+    let other = [0xAB; 32];
+    let mut d = data();
+    let set = d.exclusions.set.clone().unwrap();
+    d.exclusions.set = Some(ExclusionSet::from_digests(
+        e.params.election_id,
+        other,
+        set.excluded.iter().copied(),
+    ));
+    assert_eq!(verify(&d), Err(VerifyError::ManifestHeadMismatch));
+
+    // Warden 1 signs its (unchanged) list for another manifest.
+    let mut d = data();
+    let r = &d.exclusions.frozen_reports[0];
+    let moved = ExclusionReport::create(
+        e.params.election_id,
+        r.index,
+        other,
+        r.bad.clone(),
+        &e.wardens[0],
+        &mut rng(7),
+    )
+    .unwrap();
+    moved.verify(&e.params, &e.trusted).unwrap();
+    d.exclusions.frozen_reports[0] = moved;
+    assert_eq!(verify(&d), Err(VerifyError::ManifestHeadMismatch));
+}
+
+/// An abstain is bound to the manifest head and the exclusion digest like a partial.
+#[test]
+fn abstains_are_bound_to_the_manifest_and_exclusion_set() {
+    use wardens_protocol::tally::Abstain;
+    let e = election();
+    let p = &e.data.result.partials[2];
+    for (head, excl) in [
+        ([0xAB; 32], p.exclusion_digest),
+        (p.manifest_head, [0xCD; 32]),
+        (p.manifest_head, p.exclusion_digest),
+    ] {
+        let mut d = data();
+        d.result.partials.truncate(2);
+        d.result.result.as_mut().unwrap().consistency = Consistency::NoCrossCheck;
+        let a = Abstain::create(
+            e.params.election_id,
+            3,
+            head,
+            excl,
+            &e.wardens[2],
+            &mut rng(8),
+        )
+        .unwrap();
+        d.result.abstains.push(a);
+        let bound = (head, excl) == (p.manifest_head, p.exclusion_digest);
+        assert_eq!(
+            verify(&d).map(|o| o.tally),
+            if bound {
+                Ok(e.expected_tally.clone())
+            } else {
+                Err(VerifyError::InputsMismatch(3))
+            }
+        );
+    }
+}
+
+/// The verified-election checks refuse an unverified election instead of skipping the freeze.
+#[tokio::test]
+async fn verified_checks_refuse_an_unverified_election() {
+    use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, lookup_in};
+    use wardens_sdk::{
+        HubClient, ReceiptError, SdkError, TallyEvidence, VerifiedElectionData,
+        verify_ballot_counted, verify_verified_election, verify_verified_election_data,
+    };
+    let e = election();
+    let id = e.params.election_id;
+    let cv =
+        DecapsComplaintVerifier::new(lookup_in(e.seeds.iter().map(|s| *s.as_bytes()).collect()));
+    let d = VerifiedElectionData {
+        data: data(),
+        evidence: TallyEvidence {
+            request: None,
+            complaints: Default::default(),
+            certificate: None,
+        },
+    };
+    assert_eq!(
+        verify_verified_election_data(&d, &id, &e.trusted, &cv, None),
+        Err(VerifyError::NotVerifiedElection)
+    );
+    let receipt = wardens_protocol::package::pkg_digest(&e.batch_packages[0][0]);
+    assert_eq!(
+        verify_ballot_counted(&e.trusted, &e.params, &receipt, &d, &cv, None),
+        Err(ReceiptError::Verify(VerifyError::NotVerifiedElection))
+    );
+    let (url, fetches) = serve_election(&e.data, None).await;
+    let c = HubClient::new(&url, std::time::Duration::from_secs(30)).unwrap();
+    assert!(matches!(
+        verify_verified_election(&c, &id, &e.trusted, &cv, None).await,
+        Err(SdkError::Verify(VerifyError::NotVerifiedElection))
+    ));
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
