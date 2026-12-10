@@ -391,7 +391,10 @@ impl ElectionParams {
         if self.start >= self.end {
             return Err(ParamsError::Window);
         }
-        if self.end - self.start > MAX_ELECTION_DURATION || self.end > i64::MAX as u64 {
+        // Every `cast_at` in the window, up to `end + CLOCK_SKEW`, fits the i64 the stores keep,
+        // so every party ranks the same values (SPEC.md "Ballot order").
+        let latest = self.end.saturating_add(crate::package::CLOCK_SKEW);
+        if self.end - self.start > MAX_ELECTION_DURATION || latest > i64::MAX as u64 {
             return Err(ParamsError::Duration);
         }
         if let Some(t) = now {

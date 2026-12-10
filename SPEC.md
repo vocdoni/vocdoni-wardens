@@ -730,7 +730,9 @@ exclusion set; an excluded final package restores no earlier one. Every party co
 same way from the log: the hub, every warden and every verifier.
 
 - Every party refuses a package whose `cast_at` is outside `[start, end + CLOCK_SKEW]`
-  (`CastAtOutOfWindow`, `CLOCK_SKEW` = 300 s). The hub at admission and a warden at custody also
+  (`CastAtOutOfWindow`, `CLOCK_SKEW` = 300 s). Params with `end + CLOCK_SKEW` above `i64::MAX` are
+  refused (`Duration`), so every `cast_at` the hub and the wardens store as an i64 is the signed
+  value the SDK ranks. The hub at admission and a warden at custody also
   refuse a `cast_at` more than `CLOCK_SKEW` ahead of their own clock. Catch-up and verifiers apply
   the window only, since a logged batch is checked after the fact.
 - The SDK sets `cast_at` from the machine clock, clamped to `[start, end]`. A voter whose clock runs

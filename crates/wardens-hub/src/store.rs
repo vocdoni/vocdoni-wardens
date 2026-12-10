@@ -1263,6 +1263,7 @@ fn drop_superseded(
 }
 
 /// A package's `cast_at` as stored: bytes too short for a header (never admitted) store 0.
+/// An admitted one never saturates: params bound `end + CLOCK_SKEW` to an i64.
 fn cast_at_of(package: &[u8]) -> i64 {
     header_cast_at(package).map_or(0, |t| i64::try_from(t).unwrap_or(i64::MAX))
 }
