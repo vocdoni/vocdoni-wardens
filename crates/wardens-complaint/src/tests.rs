@@ -492,6 +492,27 @@ fn wire_is_canonical() {
     ));
 }
 
+/// A proof whose vectors would decode to more memory than the bound allows (one empty-vector
+/// slot per two bytes, filling the cap) is refused before they are built.
+#[test]
+fn wire_bounds_decode_memory() {
+    let (p, proof) = proved();
+    let mut crafted = decode_proof(proof).unwrap();
+    crafted.opening_proof.1.input_openings[0]
+        .opened_values
+        .clear();
+    let base = encode_proof(&crafted).unwrap().len();
+    let n = (MAX_COMPLAINT_PROOF_BYTES - base - 4) / 2;
+    crafted.opening_proof.1.input_openings[0].opened_values = vec![vec![vec![]]; n];
+    let bytes = encode_proof(&crafted).unwrap();
+    assert!(bytes.len() > MAX_COMPLAINT_PROOF_BYTES - 8);
+    assert!(matches!(
+        decode_proof(&bytes),
+        Err(ComplaintError::Wire("over the decode memory bound"))
+    ));
+    assert!(verify_public(p, &bytes).is_err());
+}
+
 #[test]
 fn wire_is_strict() {
     let (p, proof) = proved();

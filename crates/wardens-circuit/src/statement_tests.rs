@@ -1743,8 +1743,8 @@ fn public_value_count_is_checked() {
 
 /// A crafted proof of `MAX_PROOF_BYTES`: an honest proof's commitments, then as many empty
 /// instances (8 bytes each) as fit. The verifier refuses it on the announced instance count,
-/// before it builds any instance; without that check the decoder builds them all and fails at
-/// the end of the buffer. One byte over the cap is refused on its size alone.
+/// before it builds any instance; without that check the decoder's memory bound refuses it.
+/// One byte over the cap is refused on its size alone.
 #[test]
 fn inflated_proof_is_refused_before_its_instances_are_built() {
     let c = case(3, 2);
@@ -1763,7 +1763,7 @@ fn inflated_proof_is_refused_before_its_instances_are_built() {
         matches!(res, Err(VerifyError::Wire(WireError::InstanceCount(x))) if x == n),
         "{res:?}"
     );
-    assert!(matches!(decode_proof(&bytes), Err(WireError::Postcard(_))));
+    assert!(matches!(decode_proof(&bytes), Err(WireError::DecodeMemory)));
     // An honest proof announcing one instance more or less is refused the same way.
     let at = 1 + postcard::to_allocvec(&decode_proof(&honest).unwrap().commitments)
         .unwrap()

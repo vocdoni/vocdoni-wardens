@@ -29,6 +29,7 @@ p3-uni-stark.workspace = true
 rand.workspace = true
 getrandom.workspace = true
 postcard.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 p3-security = { workspace = true, optional = true }
 

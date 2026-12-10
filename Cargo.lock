@@ -2558,6 +2558,7 @@ dependencies = [
  "p3-uni-stark",
  "postcard",
  "rand 0.10.4",
+ "serde",
  "thiserror",
  "wardens-ballot",
  "wardens-crypto",

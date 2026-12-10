@@ -4,6 +4,7 @@
 use p3_batch_stark::config::Commitment;
 use p3_batch_stark::{BatchCommitments, BatchProof};
 
+use crate::bounded::{self, BoundedError};
 use crate::config::Config;
 
 /// The lattice ballot statement under the P16x4 profile. The bytes `0x01` to `0x06`,
@@ -13,6 +14,9 @@ pub const PROOF_VERSION: u8 = 0xB5;
 /// At least twice the largest honest proof (`largest_honest_proofs_fit_the_cap`); the protocol's
 /// admission cap is the same constant.
 pub const MAX_PROOF_BYTES: usize = wardens_protocol::wire::MAX_PROOF_BYTES;
+/// Memory the decoder may build per proof byte (SPEC.md "Untrusted input"). Honest proofs need
+/// about 1.5; without the bound a crafted proof makes postcard build about 24.
+pub const DECODE_MEMORY_PER_BYTE: usize = 3;
 // The ballot rules digest names this version.
 const _: () = assert!(PROOF_VERSION == wardens_ballot::params::PROOF_SUITE[0]);
 
@@ -32,6 +36,8 @@ pub enum WireError {
     NonCanonical,
     #[error("proof announces {0} instances")]
     InstanceCount(usize),
+    #[error("proof would decode to more than {DECODE_MEMORY_PER_BYTE} bytes of memory per byte")]
+    DecodeMemory,
 }
 
 /// Encodes `p` as `PROOF_VERSION || postcard(p)`.
@@ -74,15 +80,27 @@ pub fn decode_proof_for(bytes: &[u8], instances: usize) -> Result<BatchProof<Con
 /// Decodes untrusted proof bytes.
 pub fn decode_proof(bytes: &[u8]) -> Result<BatchProof<Config>, WireError> {
     let body = body(bytes)?;
-    let (proof, remainder) = postcard::take_from_bytes(body).map_err(WireError::Postcard)?;
+    let (proof, remainder) = take_proof_body(body).map_err(|e| match e {
+        BoundedError::Budget => WireError::DecodeMemory,
+        BoundedError::Postcard(e) => WireError::Postcard(e),
+    })?;
     if !remainder.is_empty() {
         return Err(WireError::TrailingBytes);
     }
-    let proof: BatchProof<Config> = proof;
     if !is_canonical_length(&proof, body) {
         return Err(WireError::NonCanonical);
     }
     Ok(proof)
+}
+
+/// postcard-decodes a proof from the front of `body`, refusing before it is built any proof that
+/// needs more than [`DECODE_MEMORY_PER_BYTE`] bytes of memory per byte of `body`.
+pub fn take_proof_body(body: &[u8]) -> Result<(BatchProof<Config>, &[u8]), BoundedError> {
+    let budget = DECODE_MEMORY_PER_BYTE
+        .saturating_mul(body.len())
+        .saturating_add(size_of::<BatchProof<Config>>());
+    let (proof, rest, _) = bounded::take_from_bytes(body, budget)?;
+    Ok((proof, rest))
 }
 
 /// Whether `body`, which decoded to `proof`, is as long as `proof`'s own encoding. That is the
