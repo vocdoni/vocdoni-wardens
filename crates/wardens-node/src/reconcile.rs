@@ -36,10 +36,9 @@ pub enum CatchUpOutcome {
 }
 
 impl Core {
-    /// D8 destruction: records the terminal state (if given), drops pending entries and records
-    /// the destruction, durably and before the file is touched, so no seed load starts after it;
-    /// then zero-overwrites, fsyncs and unlinks the seed and fsyncs the directory. Idempotent; an
-    /// id without an election row only loses its (orphan) seed.
+    /// D8 destruction: records the terminal state (if given, dropping pending entries) and the
+    /// destruction durably first, so no seed load starts after it; then zeroes, fsyncs and unlinks
+    /// the seed and fsyncs the directory. Idempotent; a row-less id only loses its orphan seed.
     pub(crate) fn destroy_election(
         &self,
         eid: &ElectionId,
@@ -126,10 +125,9 @@ impl<A: HubApi> Node<A> {
         Ok(Outcome::Reply(WardenToHub::Ok))
     }
 
-    /// Start-up (D8, preflight F10): destroys the seeds past their retention deadline, retries
-    /// destruction for terminal elections, destroys every seed without an election row (no key
-    /// was ever sent for it: the row is inserted before the reply) and any seed of an election
-    /// already terminal or destroyed.
+    /// Start-up (D8, preflight F10): destroys expired seeds, those of terminal or destroyed
+    /// elections, and every seed without an election row (no key was sent for it: the row is
+    /// inserted before the reply).
     pub fn destroy_terminal_on_startup(&self) -> Result<(), NodeError> {
         let core = &self.core;
         core.expire_due()?;

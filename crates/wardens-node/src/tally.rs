@@ -60,11 +60,9 @@ fn publish(
 /// Counted packages read and opened per round at the tally: bounds the openings held at once.
 pub const REOPEN_CHUNK: usize = 256;
 
-/// Re-decapsulates every counted package (R3: no per-package secret is stored) and checks its
-/// opening, parsing only this warden's slot. A three-stage pipeline: one thread reads the next
-/// chunk from the DB, the chunk is opened on up to `MAX_PROOF_THREADS` threads, and one thread
-/// adds the previous chunk's openings. `None` if a package is missing or no longer opens: the
-/// caller then abstains. Openings and the sum zeroize when dropped, on every exit.
+/// Re-opens every counted package from this warden's slot (R3: no per-package secret is stored),
+/// pipelined: the next chunk is read while one is opened in parallel and the last one summed.
+/// `None` if a package is missing or no longer opens (the caller abstains); all zeroize on drop.
 fn reopen_sum(
     core: &Core,
     row: &ElectionRow,

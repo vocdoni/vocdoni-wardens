@@ -985,10 +985,9 @@ fn check_unique(
     Ok(())
 }
 
-/// Run before any package of an offer for batch `n` is opened (SPEC.md "Admission-time
-/// complaints"): refuses a package whose digest is stored in another batch, or whose
-/// `(voter_id, nonce)` is stored under another digest in any batch, `n`'s pending entry
-/// included. Opening such a replay could publish, in its complaint, the seed of the stored one.
+/// Before an offer for batch `n` is opened (SPEC.md "Admission-time complaints"): refuses a
+/// package whose digest is stored in another batch, or whose `(voter_id, nonce)` is stored under
+/// another digest anywhere, `n`'s pending entry included: its seed claim would open that one.
 pub fn check_offer_replay(
     conn: &Connection,
     eid: &ElectionId,

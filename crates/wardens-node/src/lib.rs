@@ -405,10 +405,9 @@ impl Core {
         Ok(())
     }
 
-    /// Reads `rho_i` and checks it, in constant time, against the seed commitment `g_i` of this
-    /// warden's stored election key. Refused after expiry or destruction; a missing file for a
-    /// live election, or a replaced or damaged one, is an error: such a seed must never decide
-    /// that a package does not open.
+    /// Reads `rho_i` and checks it in constant time against this warden's seed commitment `g_i`.
+    /// Refused after expiry or destruction; a missing, replaced or damaged file of a live election
+    /// is an error, so such a seed never decides that a package does not open.
     pub(crate) fn load_seed(&self, row: &ElectionRow) -> Result<KemSeed, NodeError> {
         let eid = &row.election_id;
         let _gate = locked(&self.seed_lock);
@@ -588,9 +587,8 @@ impl Core {
         prove_complaint(prover, params, matrix, index, seed, ek, pkg)
     }
 
-    /// Opens every unopened package of `batch` (or all) and persists only `ok | bad_transport`
-    /// (D8: shares and `K_i` stay in zeroizing memory). After expiry or destruction nothing is
-    /// opened; a live election without a usable seed is an error, never `bad_transport`.
+    /// Opens the unopened packages of `batch` (or all) and persists only `ok | bad_transport` (D8):
+    /// nothing after expiry or destruction, an error for a live election without a usable seed.
     /// In a verified election each package that does not open is queued for a complaint.
     pub(crate) fn open_unopened(
         self: &Arc<Self>,
