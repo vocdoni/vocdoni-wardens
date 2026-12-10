@@ -2,7 +2,10 @@
 use proptest::prelude::*;
 use rand::SeedableRng;
 use rand::rngs::ChaCha20Rng;
-use wardens_crypto::{Fp, P, eval_poly, interpolate_at, reconstruct, share};
+use wardens_crypto::{
+    CryptoError, Fp, P, eval_poly, interpolate_at, lagrange_coefficients, reconstruct, share,
+    share_with_coeffs,
+};
 
 /// All subsets of {1..nu} with exactly `k` elements (nu <= 16).
 fn subsets(nu: u8, k: u8) -> Vec<Vec<u8>> {
@@ -100,9 +103,37 @@ fn shamir_interpolate_matches_eval() {
 #[test]
 fn shamir_rejects_bad_inputs() {
     let mut rng = ChaCha20Rng::seed_from_u64(1);
-    assert!(share(Fp::ONE, 0, 3, &mut rng).is_err());
-    assert!(share(Fp::ONE, 4, 3, &mut rng).is_err());
-    assert!(reconstruct(&[]).is_err());
-    assert!(reconstruct(&[(0, Fp::ONE)]).is_err());
-    assert!(reconstruct(&[(1, Fp::ONE), (1, Fp::ONE)]).is_err());
+    assert!(matches!(
+        share(Fp::ONE, 0, 3, &mut rng),
+        Err(CryptoError::InvalidThreshold)
+    ));
+    assert!(matches!(
+        share(Fp::ONE, 4, 3, &mut rng),
+        Err(CryptoError::InvalidThreshold)
+    ));
+    assert!(matches!(
+        share_with_coeffs(Fp::ONE, 0, 0, &mut rng),
+        Err(CryptoError::InvalidThreshold)
+    ));
+    assert!(matches!(reconstruct(&[]), Err(CryptoError::NoPoints)));
+    assert!(matches!(
+        lagrange_coefficients(&[], Fp::ZERO),
+        Err(CryptoError::NoPoints)
+    ));
+    assert!(matches!(
+        reconstruct(&[(0, Fp::ONE)]),
+        Err(CryptoError::ZeroIndex)
+    ));
+    assert!(matches!(
+        reconstruct(&[(2, Fp::ONE), (0, Fp::ONE)]),
+        Err(CryptoError::ZeroIndex)
+    ));
+    assert!(matches!(
+        reconstruct(&[(1, Fp::ONE), (1, Fp::ONE)]),
+        Err(CryptoError::DuplicateIndex(1))
+    ));
+    assert!(matches!(
+        interpolate_at(&[(7, Fp::ONE), (3, Fp::ONE), (7, Fp::ZERO)], Fp::ONE),
+        Err(CryptoError::DuplicateIndex(7))
+    ));
 }
