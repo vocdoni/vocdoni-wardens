@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::error::ParamsError;
-use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, header_cast_at, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
@@ -451,6 +451,7 @@ fn replay_keys(eid: &ElectionId, envelopes: &[BallotEnvelope]) -> Vec<store::Rep
                 digest: pkg_digest(p),
                 voter_id,
                 nonce: p.get(65..97)?.try_into().ok()?,
+                cast_at: header_cast_at(p)?,
             })
         })
         .collect()

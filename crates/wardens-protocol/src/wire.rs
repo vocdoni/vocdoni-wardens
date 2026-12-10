@@ -338,6 +338,11 @@ pub enum AdmissionError {
     /// The package `cast_at` is before `start`, after `end + CLOCK_SKEW`, or more than
     /// `CLOCK_SKEW` ahead of the checker's clock (SPEC.md "Ballot order").
     CastAtOutOfWindow,
+    /// The package `cast_at` is below `min`, the latest `cast_at` of this voter's logged or held
+    /// packages, so it could never be counted: sign it again cast at `min` or later.
+    CastAtBehind {
+        min: u64,
+    },
 }
 
 /// Body of every non-2xx HTTP response.

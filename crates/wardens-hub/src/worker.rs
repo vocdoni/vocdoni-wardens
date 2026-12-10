@@ -12,7 +12,7 @@ use wardens_protocol::ceremony::{WardenElectionKey, key_set_digest};
 use wardens_protocol::complaint::{Ready, ReadyProgress};
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::{header_cast_at, parse_package};
 use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -594,10 +594,30 @@ impl Worker {
             self.app.config.max_rejected_per_voter,
             self.params.voter_cap(),
         );
+        let cast_ats: Vec<u64> = batch
+            .envelopes
+            .iter()
+            .map(|e| header_cast_at(&e.package).unwrap_or(0))
+            .collect();
+        let held_bound = verified.then(|| {
+            let c = &self.app.config;
+            (
+                c.max_quarantine.saturating_add(c.max_parked),
+                c.max_held_bytes,
+            )
+        });
         let pre = self
             .app
             .db
             .read(move |c| {
+                // SPEC.md "Admission-time complaints": parked packages pass every hold cap, so
+                // what the quarantine retains is bounded here, before anything is offered.
+                if let Some((count, bytes)) = held_bound {
+                    let (n, b) = store::held_retained(c, &eid)?;
+                    if n >= count as u64 || b >= bytes {
+                        return Ok(Err(()));
+                    }
+                }
                 let mut dups = store::digest_or_nonce_in_log(c, &eid, &digests, &voter_nonces)?;
                 // Nor is a package reusing the nonce of one ever quarantined (SPEC.md "Seed and
                 // malformed claims").
@@ -625,6 +645,15 @@ impl Worker {
                         }
                     }
                 }
+                // SPEC.md "Ballot order": no package its voter's logged or held ones outrank.
+                // Re-admission offers held packages, which no logged package outranks.
+                if !readmission {
+                    for r in store::cast_at_refusals(c, &eid, &voters, &cast_ats)? {
+                        if !dups.iter().any(|(q, _)| *q == r.0) {
+                            dups.push(r);
+                        }
+                    }
+                }
                 // The voter cap, here only: this worker offers one batch at a time, so the log
                 // and the held packages it counts cannot change under it.
                 dups.sort_by_key(|(p, _)| *p);
@@ -632,15 +661,22 @@ impl Worker {
                     dups = store::cap_refusals(c, &eid, &voters, cap)?;
                 }
                 let head = store::log_len_and_head(c, &eid)?;
-                Ok((dups, head))
+                Ok(Ok((dups, head)))
             })
             .await;
         let (n, prev_head) = match pre {
-            Ok((dups, _)) if !dups.is_empty() => {
+            Ok(Err(())) => {
+                let _ = reply.send(Err(api_error(
+                    ErrorCode::Busy,
+                    "the quarantine retains its bound of held packages",
+                )));
+                return Ok(Vec::new());
+            }
+            Ok(Ok((dups, _))) if !dups.is_empty() => {
                 let _ = reply.send(Err(batch_rejected(dups)));
                 return Ok(Vec::new());
             }
-            Ok((_, head)) => head,
+            Ok(Ok((_, head))) => head,
             Err(e) => {
                 self.db_failed("batch pre-check", &e)?;
                 let _ = reply.send(Err(ApiError::from(&e)));
@@ -1512,6 +1548,16 @@ impl Worker {
             }
             Err(HubError::Store(HubStoreError::InvalidState(_))) => {
                 let _ = reply.send(Err(api_error(ErrorCode::NotOpen, "election is not open")));
+            }
+            // Unreachable while `cast_at_refusals` holds (one batch in flight per election).
+            Err(HubError::Store(HubStoreError::CastAtBehind { digest, min })) => {
+                tracing::error!(election = %self.eid_hex(), "package cast before its voter's logged one at commit");
+                let pos = submitted.iter().position(|x| *x == digest).unwrap_or(0);
+                let pos = u32::try_from(pos).unwrap_or(u32::MAX);
+                let _ = reply.send(Err(batch_rejected(vec![(
+                    pos,
+                    AdmissionError::CastAtBehind { min },
+                )])));
             }
             // Unreachable while `cap_refusals` holds (one batch in flight per election).
             Err(HubError::Store(HubStoreError::VoterCap(d))) => {

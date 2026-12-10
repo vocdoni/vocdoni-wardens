@@ -356,6 +356,9 @@ pub enum HubStoreError {
     /// A new election would exceed a live-election cap.
     #[error("{0}")]
     LiveCap(String),
+    /// A commit would log a package cast before its voter's latest logged one.
+    #[error("package cast before its voter's latest logged one ({min})")]
+    CastAtBehind { digest: Digest, min: u64 },
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
@@ -903,30 +906,9 @@ pub fn hold(
         {
             Hold::Full
         }
-        None => {
-            let cast_at = cast_at_of(&q.envelope.package);
-            let cancelled = drop_superseded(&tx, eid, &q.voter_id, cast_at)?;
-            tx.execute(
-                "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, cast_at, package,
-                     proof, voter_pk, voter_sig, csp_sig, nacked_by, state, held_at)
-                 VALUES (?1, ?2, ?3, ?4, ?12, ?5, ?6, ?7, ?8, ?9, ?10, 'held', ?11)",
-                params![
-                    eid.as_slice(),
-                    q.digest.as_slice(),
-                    q.voter_id.as_slice(),
-                    q.nonce.as_slice(),
-                    q.envelope.package,
-                    q.proof(),
-                    q.envelope.voter_pk,
-                    q.envelope.voter_sig,
-                    q.envelope.csp_sig,
-                    bit,
-                    now,
-                    cast_at
-                ],
-            )?;
-            Hold::Held { cancelled }
-        }
+        None => Hold::Held {
+            cancelled: insert_held(&tx, eid, q, bit, now, false)?,
+        },
     };
     tx.commit()?;
     Ok(out)
@@ -950,28 +932,68 @@ pub fn park(
     if exists {
         return Ok(Vec::new());
     }
+    let cancelled = insert_held(&tx, eid, q, bits, due, true)?;
+    tx.commit()?;
+    Ok(cancelled)
+}
+
+/// Inserts `q` as held, in the caller's transaction, keeping at most one held package per voter
+/// (SPEC.md "Ballot order"): it drops the voter's held packages cast no later, and a package
+/// cast before the voter's held one (NACKed after a later package of its batch) is dropped at
+/// once. Returns the digests dropped, `q`'s own included.
+fn insert_held(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &ElectionId,
+    q: &QuarantineIn<'_>,
+    bits: i64,
+    held_at: i64,
+    offered: bool,
+) -> Result<Vec<Digest>, HubStoreError> {
     let cast_at = cast_at_of(&q.envelope.package);
-    let cancelled = drop_superseded(&tx, eid, &q.voter_id, cast_at)?;
+    let later = tx
+        .prepare_cached(
+            "SELECT 1 FROM quarantine WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held'
+             AND cast_at > ?3",
+        )?
+        .exists(params![eid.as_slice(), q.voter_id.as_slice(), cast_at])?;
+    let (cancelled, state) = if later {
+        (vec![q.digest], "dropped")
+    } else {
+        (drop_superseded(tx, eid, &q.voter_id, cast_at)?, "held")
+    };
+    let kept = |b: &[u8]| if later { Vec::new() } else { b.to_vec() };
     tx.execute(
         "INSERT INTO quarantine (election_id, pkg_digest, voter_id, nonce, cast_at, package, proof,
              voter_pk, voter_sig, csp_sig, nacked_by, state, held_at, offered)
-         VALUES (?1, ?2, ?3, ?4, ?12, ?5, ?6, ?7, ?8, ?9, ?10, 'held', ?11, 1)",
+         VALUES (?1, ?2, ?3, ?4, ?12, ?5, ?6, ?7, ?8, ?9, ?10, ?13, ?11, ?14)",
         params![
             eid.as_slice(),
             q.digest.as_slice(),
             q.voter_id.as_slice(),
             q.nonce.as_slice(),
-            q.envelope.package,
-            q.proof(),
-            q.envelope.voter_pk,
-            q.envelope.voter_sig,
-            q.envelope.csp_sig,
+            kept(&q.envelope.package),
+            kept(q.proof()),
+            kept(&q.envelope.voter_pk),
+            kept(&q.envelope.voter_sig),
+            q.envelope.csp_sig.as_ref().filter(|_| !later),
             bits,
-            due,
-            cast_at
+            held_at,
+            cast_at,
+            state,
+            offered
         ],
     )?;
-    tx.commit()?;
+    let held: i64 = tx
+        .prepare_cached(
+            "SELECT COUNT(*) FROM quarantine WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held'",
+        )?
+        .query_row(params![eid.as_slice(), q.voter_id.as_slice()], |r| r.get(0))?;
+    debug_assert!(held <= 1, "{held} held packages of one voter");
+    if held > 1 {
+        return Err(HubStoreError::Corrupt(
+            "more than one held package of a voter",
+        ));
+    }
     Ok(cancelled)
 }
 
@@ -1774,11 +1796,14 @@ pub struct ReplayKey {
     pub digest: Digest,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
+    pub cast_at: u64,
 }
 
 /// Positions of a submitted batch that repeat a logged or ever-quarantined package
-/// (`DuplicatePackage`) or its `(voter_id, nonce)` (`ReusedNonce`): refused before any signature
-/// or proof check. The worker's check before the offer stays authoritative.
+/// (`DuplicatePackage`) or its `(voter_id, nonce)` (`ReusedNonce`), or that are cast before
+/// their voter's latest logged package (`CastAtBehind`): refused before any signature or proof
+/// check. Held packages are left to the worker's check, which stays authoritative and runs after
+/// the voter's signature, so this unauthenticated answer reveals only the public log.
 pub fn replay_refusals(
     conn: &Connection,
     eid: &ElectionId,
@@ -1794,9 +1819,95 @@ pub fn replay_refusals(
             out.push((k.position, AdmissionError::DuplicatePackage));
         } else if nonce_in_quarantine(conn, eid, &k.voter_id, n, &k.digest)? {
             out.push((k.position, AdmissionError::ReusedNonce));
+        } else if let Some(min) = logged_cast_at(conn, eid, &k.voter_id)?
+            && stored_cast_at(k.cast_at) < min
+        {
+            out.push((k.position, behind(min)));
         }
     }
     Ok(out)
+}
+
+/// `CastAtBehind` with a stored `cast_at` as its bound.
+fn behind(min: i64) -> AdmissionError {
+    AdmissionError::CastAtBehind {
+        min: u64::try_from(min).unwrap_or(0),
+    }
+}
+
+/// A header `cast_at` as the store keeps it.
+fn stored_cast_at(cast_at: u64) -> i64 {
+    i64::try_from(cast_at).unwrap_or(i64::MAX)
+}
+
+/// The latest `cast_at` of the voter's logged packages.
+fn logged_cast_at(
+    conn: &Connection,
+    eid: &ElectionId,
+    voter: &VoterId,
+) -> Result<Option<i64>, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT max(cast_at) FROM log_packages WHERE election_id = ?1 AND voter_id = ?2",
+        )?
+        .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
+}
+
+/// The latest `cast_at` of the voter's held packages.
+fn held_cast_at(
+    conn: &Connection,
+    eid: &ElectionId,
+    voter: &VoterId,
+) -> Result<Option<i64>, HubStoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT max(cast_at) FROM quarantine
+             WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held'",
+        )?
+        .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
+}
+
+/// SPEC.md "Ballot order": positions of an admitted batch cast before the latest `cast_at` of
+/// their voter's logged or held packages, or of an earlier position of the batch, which no
+/// counted set could ever pick (`CastAtBehind`). Ties pass: the later logged one counts.
+pub fn cast_at_refusals(
+    conn: &Connection,
+    eid: &ElectionId,
+    voters: &[VoterId],
+    cast_ats: &[u64],
+) -> Result<Vec<(u32, AdmissionError)>, HubStoreError> {
+    let mut latest: std::collections::HashMap<VoterId, Option<i64>> = Default::default();
+    let mut out = Vec::new();
+    for (pos, (v, c)) in voters.iter().zip(cast_ats).enumerate() {
+        let pos = u32::try_from(pos).unwrap_or(u32::MAX);
+        let floor = match latest.get(v) {
+            Some(f) => *f,
+            None => logged_cast_at(conn, eid, v)?.max(held_cast_at(conn, eid, v)?),
+        };
+        let cast_at = stored_cast_at(*c);
+        if let Some(min) = floor.filter(|min| cast_at < *min) {
+            out.push((pos, behind(min)));
+            latest.insert(*v, Some(min));
+        } else {
+            latest.insert(*v, Some(cast_at));
+        }
+    }
+    Ok(out)
+}
+
+/// Held packages of the election, quarantined or parked: their count and stored bytes.
+pub fn held_retained(conn: &Connection, eid: &ElectionId) -> Result<(u64, u64), HubStoreError> {
+    let (n, bytes): (i64, i64) = conn
+        .prepare_cached(
+            "SELECT COUNT(*), coalesce(sum(length(package) + length(proof) + length(voter_pk)
+                 + length(voter_sig) + coalesce(length(csp_sig), 0)), 0)
+             FROM quarantine WHERE election_id = ?1 AND state = 'held'",
+        )?
+        .query_row(params![eid.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok((
+        u64::try_from(n).unwrap_or(0),
+        u64::try_from(bytes).unwrap_or(0),
+    ))
 }
 
 /// Voter ids holding a slot of the voter cap: the log's, and those of held packages whose voter
@@ -1920,6 +2031,9 @@ pub fn commit_batch(
         let mut logged_voter = tx.prepare(
             "SELECT 1 FROM log_packages WHERE election_id = ?1 AND voter_id = ?2 LIMIT 1",
         )?;
+        let mut logged_latest = tx.prepare(
+            "SELECT max(cast_at) FROM log_packages WHERE election_id = ?1 AND voter_id = ?2",
+        )?;
         let mut new_voters: i64 = 0;
         let logged_voters: i64 = tx.query_row(
             "SELECT voter_count FROM elections WHERE election_id = ?1",
@@ -1940,6 +2054,15 @@ pub fn commit_batch(
             let latest = logged_casts.entry(*vid).or_insert(cast_at);
             *latest = (*latest).max(cast_at);
             let (eid, n) = (eid.as_slice(), inflight.batch_no);
+            // SPEC.md "Ballot order": never log a package its voter's logged ones outrank.
+            let min: Option<i64> =
+                logged_latest.query_row(params![eid, vid.as_slice()], |r| r.get(0))?;
+            if let Some(min) = min.filter(|min| cast_at < *min) {
+                return Err(HubStoreError::CastAtBehind {
+                    digest: *d,
+                    min: u64::try_from(min).unwrap_or(0),
+                });
+            }
             // Before its row: a second package of the voter in this batch finds the first.
             if !logged_voter.exists(params![eid, vid.as_slice()])? {
                 new_voters += 1;

@@ -12,6 +12,8 @@ use wardens_protocol::error::PackageError;
 use wardens_protocol::package::{BallotEnvelope, build_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, voter_id};
 
+use wardens_protocol::wire::{BatchCommittedResponse, SubmitBatch};
+
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
 
@@ -62,6 +64,47 @@ pub fn cast_at(params: &ElectionParams) -> u64 {
     now.max(params.start).min(params.end)
 }
 
+/// Submits the ballot `build(cast_at)` alone, cast at this machine's clock ([`cast_at`]); see
+/// [`cast_ballot_at`].
+pub async fn cast_ballot<F>(
+    client: &HubClient,
+    keys: &VerifiedKeySet,
+    build: F,
+) -> Result<BatchCommittedResponse, SdkError>
+where
+    F: FnMut(u64) -> Result<BallotEnvelope, SdkError>,
+{
+    cast_ballot_at(client, keys, cast_at(&keys.params), build).await
+}
+
+/// Submits the ballot `build(first)` alone. A `CastAtBehind { min }` refusal (this voter has a
+/// ballot logged or held cast later, SPEC.md "Ballot order") builds and submits it once more,
+/// cast at `max(clock, min)`; every other outcome, a second refusal included, is returned.
+pub async fn cast_ballot_at<F>(
+    client: &HubClient,
+    keys: &VerifiedKeySet,
+    first: u64,
+    mut build: F,
+) -> Result<BatchCommittedResponse, SdkError>
+where
+    F: FnMut(u64) -> Result<BallotEnvelope, SdkError>,
+{
+    let batch = |envelope: BallotEnvelope| SubmitBatch {
+        election_id: keys.params.election_id,
+        envelopes: vec![envelope],
+    };
+    match client.submit_batch(&batch(build(first)?)).await {
+        Err(e) => match e.cast_at_behind() {
+            Some(min) => {
+                let again = batch(build(cast_at(&keys.params).max(min))?);
+                client.submit_batch(&again).await
+            }
+            None => Err(e),
+        },
+        ok => ok,
+    }
+}
+
 pub struct Voter {
     sk: UserSigningKey,
     /// The last election's matrix, expanded on a miss.
@@ -101,7 +144,28 @@ impl Voter {
         keys: &VerifiedKeySet,
         votes: &[u64],
     ) -> Result<BallotEnvelope, SdkError> {
-        self.sign_ballot(keys, votes, 1)
+        self.sign_ballot(keys, votes, 1, cast_at(&keys.params))
+    }
+
+    /// [`Voter::build_ballot`] cast at `cast_at` (unix seconds) instead of the clock.
+    pub fn build_ballot_at(
+        &self,
+        keys: &VerifiedKeySet,
+        votes: &[u64],
+        cast_at: u64,
+    ) -> Result<BallotEnvelope, SdkError> {
+        self.sign_ballot(keys, votes, 1, cast_at)
+    }
+
+    /// Builds this voter's unverified census ballot and submits it with [`cast_ballot`], so a
+    /// clock behind its earlier ballot is corrected once.
+    pub async fn cast(
+        &self,
+        client: &HubClient,
+        keys: &VerifiedKeySet,
+        votes: &[u64],
+    ) -> Result<BatchCommittedResponse, SdkError> {
+        cast_ballot(client, keys, |at| self.build_ballot_at(keys, votes, at)).await
     }
 
     /// Test hook: a ballot at any `weight`, for admission's weight checks.
@@ -112,7 +176,7 @@ impl Voter {
         votes: &[u64],
         weight: u64,
     ) -> Result<BallotEnvelope, SdkError> {
-        self.sign_ballot(keys, votes, weight)
+        self.sign_ballot(keys, votes, weight, cast_at(&keys.params))
     }
 
     /// Range-checks `votes` (count and `<= max_value`), builds the package binding `weight` with
@@ -122,6 +186,7 @@ impl Voter {
         keys: &VerifiedKeySet,
         votes: &[u64],
         weight: u64,
+        cast_at: u64,
     ) -> Result<BallotEnvelope, SdkError> {
         let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
@@ -130,7 +195,7 @@ impl Voter {
             &matrix,
             &self.voter_id(),
             weight,
-            cast_at(&keys.params),
+            cast_at,
             votes,
             &mut rng,
         )?;
@@ -161,7 +226,7 @@ impl Voter {
                 "an unverified election takes credentials of weight 1 only",
             ));
         }
-        let mut env = self.sign_ballot(keys, votes, weight)?;
+        let mut env = self.sign_ballot(keys, votes, weight, cast_at(&keys.params))?;
         env.csp_sig = Some(credential.signature.clone());
         Ok(env)
     }

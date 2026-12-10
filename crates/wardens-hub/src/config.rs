@@ -154,6 +154,13 @@ pub struct HubConfig {
     /// Verified elections: packages held in quarantine at once per election (default 10,000);
     /// beyond it a NACKed package is refused to its submitter (`QuarantineFull`).
     pub max_quarantine: usize,
+    /// Verified elections: held packages beyond `max_quarantine` (default 1,000). Parked packages
+    /// pass every hold cap, so once the election holds `max_quarantine + max_parked` packages,
+    /// or `max_held_bytes`, a new batch is answered `Busy` until re-admission drains them.
+    pub max_parked: usize,
+    /// Verified elections: stored bytes of held packages (default 4 GiB) at which new batches
+    /// are answered `Busy`, as for `max_parked`.
+    pub max_held_bytes: u64,
     /// Verified elections: held packages one warden's NACKs may keep without its complaint
     /// (default 1,000); beyond it its NACK holds nothing, and the package is parked only if the
     /// offer can no longer reach q.
@@ -221,6 +228,8 @@ impl fmt::Debug for HubConfig {
             .field("body_budget", &self.body_budget)
             .field("transfer_budget", &self.transfer_budget)
             .field("max_quarantine", &self.max_quarantine)
+            .field("max_parked", &self.max_parked)
+            .field("max_held_bytes", &self.max_held_bytes)
             .field("max_held_per_warden", &self.max_held_per_warden)
             .field("max_unproven_nacks", &self.max_unproven_nacks)
             .field("silent_batches", &self.silent_batches)
@@ -269,6 +278,8 @@ impl HubConfig {
             body_budget: DEFAULT_BODY_BUDGET,
             transfer_budget: DEFAULT_TRANSFER_BUDGET,
             max_quarantine: 10_000,
+            max_parked: 1_000,
+            max_held_bytes: 4 << 30,
             max_held_per_warden: 1_000,
             max_unproven_nacks: 8,
             silent_batches: 3,

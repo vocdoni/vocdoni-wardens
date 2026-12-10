@@ -709,7 +709,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 |---|---|
 | Stop or stall the election | No result. The hub is trusted for liveness |
 | Refuse or delay ballots | Censorship |
-| Submit a voter's held, never-logged ballot late | It counts only if its `cast_at` is the voter's latest; a voter overrides it by casting again ([Ballot order](#64-ballot-order)) |
+| Submit a voter's held, never-logged ballot late | It counts only if its `cast_at` is the voter's latest; a voter overrides it by casting again ([Ballot order](#64-ballot-order)). An honest hub refuses it once a later ballot of the voter is logged or held |
 | Choose which batches enter the log, and which reports make the freeze | It shapes the counted set |
 | Shrink the counted set to one ballot | The tally then equals that ballot. In an unverified election wardens accept the exclusion set the hub sends, and one warden's report can exclude any package; `verify_election` catches an exclusion set that the signed reports do not give only afterwards, and cannot tell a lying report from a true one. A verified election excludes only proven-bad packages, so the hub can shrink the counted set only by censoring batches before they are logged, until `end` unless the organizer closes earlier |
 | In a verified election, keep a warden's Ready or complaints from reaching the freeze | Packages that only that warden proved bad stay counted (it abstains); only provably bad packages move (see "A late option on a bad ballot" under [What a verified election still trusts](#73-what-a-verified-election-still-trusts)) |
@@ -735,9 +735,22 @@ same way from the log: the hub, every warden and every verifier.
   the window only, since a logged batch is checked after the fact.
 - The SDK sets `cast_at` from the machine clock, clamped to `[start, end]`. A voter whose clock runs
   more than 300 s ahead is refused.
+- The hub refuses a package whose `cast_at` is below the latest `cast_at` of the voter's logged or
+  held packages, or of an earlier package of the voter in the same batch, since it could never be
+  counted: `CastAtBehind { min }` carries that latest `cast_at`. A tie passes, and of two logged
+  packages cast at the same second the later logged one counts. Before any signature check the hub
+  compares with the logged packages only (they are public); the worker's check after admission
+  adds the held ones, and the commit refuses again any package its voter's logged ones outrank.
+  So a voter whose device clock runs behind its earlier ballot, or who revotes right after a
+  coercer logged a ballot dated `CLOCK_SKEW` ahead, is told, not silently outranked. The SDK
+  (`cast_ballot`, `Voter::cast`) signs the ballot again once, cast at `max(clock, min)`, and
+  submits it; `SdkError::cast_at_behind` reads the bound. A coerced ballot dated past `end` stays
+  beatable: the retry may be cast up to `end + CLOCK_SKEW`.
 - A held package (verified elections, [Admission-time complaints](#721-admission-time-complaints))
-  is dropped only by a package of the same voter whose `cast_at` is at least its own, held or
-  logged. A voter may have several held packages.
+  is dropped by a package of the same voter whose `cast_at` is at least its own, held or logged.
+  With the rule above every package the hub takes supersedes the voter's held one, so a voter has
+  at most one held package. A package NACKed after a later package of its voter in the same batch
+  was held is dropped at once.
 - Logging order does not decide. A held older ballot that is logged late does not replace the
   voter's later one. Whoever holds a signed ballot that was never logged (the hub, or a sequencer)
   can still submit it until the window closes, and it counts if no later ballot of that voter is
@@ -864,7 +877,8 @@ makes alone offers last `ack_timeout`).
 
 Abuse is bounded per voter and per warden. A held package is dropped by a package of the same
 voter cast no earlier (its `cast_at` at least the held one's), whether that one is held or logged,
-and the committee is told ([Ballot order](#64-ballot-order)).
+and the committee is told; a package cast earlier is refused (`CastAtBehind`), so a voter has at
+most one held package ([Ballot order](#64-ballot-order)).
 A digest ever quarantined is a duplicate when sent again, so resending a bad package costs no offer.
 A voter with `max_rejected_per_voter` (3) rejected packages has its packages refused
 (`TooManyRejected`; no honest package is ever rejected). Each rejection keeps the package (about 57
@@ -872,8 +886,11 @@ KB at ν = 5 and 16 fields) and one complaint proof, so at most 3 of each per vo
 replaces its held package before the proof lands is not counted (each replacement costs one NACK
 round and no disk: the dropped row keeps only its digest). An election holds at most
 `max_quarantine` (10,000) packages through NACKs; parked packages (taken out only when q was out of
-reach) are outside that cap and every other (a voter's later-cast hold drops the earlier), about
-0.7 MB each with the ballot proof. One warden's NACKs hold at most `max_held_per_warden`
+reach) are outside that cap and every other, about 0.7 MB each with the ballot proof, and still one
+per voter. What the quarantine retains is bounded before any new batch is offered: once an election
+holds `max_quarantine + max_parked` (11,000) packages or `max_held_bytes` (4 GiB) of them, new
+batches get `Busy` until re-admission drains them; a batch adds at most `max_batch` packages past
+the bound. One warden's NACKs hold at most `max_held_per_warden`
 (1,000) packages not yet offered again. Only one NACK per warden acts on a batch, across its offers.
 Each package re-admitted and logged with other wardens' acks and no valid complaint gives its
 NACKing wardens a strike, and a valid complaint of that warden arriving later (the package is then
@@ -1852,7 +1869,7 @@ injected:
 
 | Binary | Injected | Extra flags |
 |---|---|---|
-| `wardens-hub-verified` | `StarkValidator` for every election, `WardensComplaintVerifier` | `--policy-dir`, `--policy-rescan-secs`, `--max-quarantine`, `--max-held-per-warden`, `--max-unproven-nacks`, `--silent-batches`, `--max-rejected-per-voter` and the verified timers: `--ready-deadline-secs`, `--quarantine-timeout-secs`, `--nack-grace-secs`, `--reconnect-grace-secs`, `--progress-stall-secs` |
+| `wardens-hub-verified` | `StarkValidator` for every election, `WardensComplaintVerifier` | `--policy-dir`, `--policy-rescan-secs`, `--max-quarantine`, `--max-parked`, `--max-held-bytes`, `--max-held-per-warden`, `--max-unproven-nacks`, `--silent-batches`, `--max-rejected-per-voter` and the verified timers: `--ready-deadline-secs`, `--quarantine-timeout-secs`, `--nack-grace-secs`, `--reconnect-grace-secs`, `--progress-stall-secs` |
 | `warden-verified` | its own `StarkValidator`, `WardensComplaintProver`, `WardensComplaintVerifier` | `run`: `--policy-dir`, `--policy-rescan-secs`, `--proving-slots`, `--progress-interval-secs`; `policy --file F` checks a policy file and prints what it commits to, its ballot rules digest included |
 
 Build them on their own, so no test-only feature of the wardens crates is unified in:
@@ -2362,9 +2379,10 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   strikes and the close request are persisted.
 - Verified elections hold at most `max_quarantine` (10,000) packages in quarantine through NACKs
   at once per election, and at most `max_held_per_warden` (1,000) on one warden's NACKs; parked
-  packages are outside both caps, about 0.7 MB each. A held package is dropped by a later-cast one
-  of its voter ([Ballot order](#64-ballot-order)). A dropped or re-admitted package keeps only its
-  digest.
+  packages are outside both caps, about 0.7 MB each, and new batches get `Busy` while the election
+  holds `max_quarantine + max_parked` (11,000) packages or `max_held_bytes` (4 GiB). A voter has at
+  most one held package: a later-cast one drops it, and an earlier-cast one is refused
+  ([Ballot order](#64-ballot-order)). A dropped or re-admitted package keeps only its digest.
 - Sizing. Write t_p for the time one complaint proof takes on one thread, s_p for its size, t_c for
   the time to check it, and k for `proving_slots`; the injected complaint prover determines all
   three. A warden proves k / t_p complaints a second, complaints of logged packages first. The hub's

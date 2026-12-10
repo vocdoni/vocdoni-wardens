@@ -6,7 +6,7 @@ use wardens_protocol::error::{
     CeremonyError, CustodyError, DecodeError, PackageError, ParamsError, TallyError,
 };
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::ApiError;
+use wardens_protocol::wire::{AdmissionError, ApiError};
 
 /// A check of hub-supplied data against the local trust anchor failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -170,5 +170,17 @@ impl SdkError {
             SdkError::Http { status, .. } => matches!(status, 502..=504),
             _ => false,
         }
+    }
+
+    /// The bound of a `CastAtBehind` refusal: a ballot of this voter is logged or held cast at
+    /// `min`, so one cast earlier could never count (SPEC.md "Ballot order").
+    pub fn cast_at_behind(&self) -> Option<u64> {
+        let SdkError::Api(e) = self else {
+            return None;
+        };
+        e.batch_errors.iter().find_map(|(_, a)| match a {
+            AdmissionError::CastAtBehind { min } => Some(*min),
+            _ => None,
+        })
     }
 }
