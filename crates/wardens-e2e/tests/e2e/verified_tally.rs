@@ -1107,8 +1107,8 @@ async fn verified_empty_counted_set_finishes_with_zero() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_large_messages_travel_in_chunks() {
-    // The custody offer carries two 5 MiB ballot proofs: together they exceed one WebSocket
-    // message and travel in chunks.
+    // The custody offer carries three ballot proofs just under the proof cap: together they
+    // exceed one WebSocket message and travel in chunks.
     let mut cfg = verified_cluster(3, Duration::from_secs(60));
     cfg.hub_validator = Some(Arc::new(PrefixProofValidator));
     cfg.node_validator = Some(Arc::new(PrefixProofValidator));
@@ -1116,8 +1116,10 @@ async fn verified_large_messages_travel_in_chunks() {
     let e = verified_election(&c, &[1, 2, 3], 2, 3).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
     let mut ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    for b in &mut ballots[..2] {
-        b.validity_proof.as_mut().unwrap().resize(5 << 20, 0);
+    let big = wardens_protocol::wire::MAX_PROOF_BYTES - (64 << 10);
+    assert!(3 * big > wardens_protocol::wire::CHUNK_BYTES);
+    for b in &mut ballots[..3] {
+        b.validity_proof.as_mut().unwrap().resize(big, 0);
     }
     let r = c.submit(&e, ballots).await;
     assert_eq!(
