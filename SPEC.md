@@ -448,7 +448,7 @@ does not re-encode to the same bytes, such as a padded varint.
 
 | Constant | Value | Where | What it versions |
 |---|---|---|---|
-| `PROTOCOL_VERSION` | 7 | `wardens_protocol::wire` | Hub and warden sessions and wire types |
+| `PROTOCOL_VERSION` | 8 | `wardens_protocol::wire` | Hub and warden sessions and wire types; 8 binds the commitment sums into the freeze |
 | `PARAMS_VERSION` | 5 | `wardens_protocol::params` | Organizer-signed election params; version 5 implies lattice profile `0x01` |
 | `PACKAGE_VERSION` | 7 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at` |
 | `ENVELOPE_VERSION` | 1 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`) |
@@ -460,8 +460,8 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
-| `HUB_SCHEMA_VERSION` | 14 | `wardens_hub::store` | The hub database (`PRAGMA user_version`) |
-| `NODE_SCHEMA_VERSION` | 10 | `wardens_node::store` | The warden database (`PRAGMA user_version`) |
+| `HUB_SCHEMA_VERSION` | 15 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 15 stores each freeze's commitment sums and counted-set tree |
+| `NODE_SCHEMA_VERSION` | 11 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 11 stores the acked freeze with its sums digest |
 
 A binary refuses a database of any other schema version, so a new release starts from a new data
 directory ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
@@ -491,10 +491,10 @@ stored election, signature and proof.
 
 | Kind | Tags (`wardens_protocol::tags`) |
 |---|---|
-| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-set`, `complaint-proof`, `aggregate-randomness`, `transfer` |
+| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer` |
 | Hash, local or prover only | `offer-check` (a warden's cache of checked envelopes, never on the wire), `csp-identity` (the CSP store key), `lattice-cdt` (the sampler table digest in the profile bytes), `complaint-hedge`, `stark-hedge` and `ballot-hedge` (prover-randomness hedges) |
-| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack`, `partial-aggregate`, `abstain`, `csp-credential` |
-| Retired, never reused | `organizer-request/close` (a close over `election_id` alone) |
+| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-sums`, `partial-aggregate`, `abstain`, `csp-credential` |
+| Retired, never reused | `organizer-request/close` (a close over `election_id` alone), `counted-set` (the counted set as one list hash), `freeze-ack` (an ack without the commitment sums) |
 
 ### 4.3 Ballot package
 
@@ -956,19 +956,28 @@ than `reconnect_grace` (30 s) since its last message; a member whose count keeps
 waited for. At `ready_deadline` (30 min after the close) it freezes with at least r whatever the
 progress. The freeze holds every Ready
 that counts. It sends every warden a `FreezeRequest` instead of the `ExclusionSet`: the final
-manifest, those Ready messages, the exclusion set X = the union of their lists, and the digest of
-the counted set, `H("counted-set", election_id || count || pkgDigest_1 || ...)` over the counted
-packages in log order. Each warden checks, before it fetches anything, that the manifest matches
+manifest, those Ready messages, the exclusion set X = the union of their lists, the counted-set
+digest and the sums digest. The counted-set digest is `H("counted-root", election_id || count ||
+root)` (count as u64), where `root` is the Merkle root over the counted package digests sorted
+ascending: an inner node is `H("counted-node", left || right)`, a level pairs its nodes left to
+right and carries an odd last node up unchanged, and the root of an empty set is 32 zero bytes
+(`wardens_protocol::counted`). The sums digest is `H("commitment-sums", election_id ||
+CommitmentSums::encode())`, the encoding being `count (u64) || t0_1 || t1_1 || ... || t0_ν ||
+t1_ν` in canonical u64 words: the commitment sums of every warden's slot over the counted set.
+The hub builds the counted set, its tree and its sums once, stores them with the freeze and only
+then sends the request. Each warden checks, before it fetches anything, that the manifest matches
 its own log and that the Ready indices are distinct committee positions, at least r and at most ν;
-then that each Ready is signed and lists final packages only, that X is exactly their union, and that the counted set it computes from its own log gives
-the same digest; then, for each excluded package it did not list itself, it fetches one listed
+then that each Ready is signed and lists final packages only, that X is exactly their union, that the counted set it computes from its own log gives
+the same digest, and that the commitment sums it adds up from its own copies of the counted
+packages give the same sums digest; then, for each excluded package it did not list itself, it fetches one listed
 complaint, checks it with its own `ComplaintVerifier` and drops it, trying the next listing if
 one fails, four packages at a time (the keys come from the verified key set). One valid complaint
 is what an exclusion needs; the hub checked every complaint and refused any warden with a bad
 one. The
 counted set is each voter's final package, then minus X; an earlier package is never counted
-instead. The warden then stores and signs one `FreezeAck`, but only if it can open every counted
-package, so every signer can sum. A different freeze later gets `ConflictingTallyInput` and the
+instead. The warden then stores and signs one `FreezeAck` under the tag `freeze-ack-sums`, over
+`election_id || i || batch_count || manifest_head || exclusion_digest || counted_set_digest ||
+sums_digest`, but only if it can open every counted package, so every signer can sum. A different freeze later gets `ConflictingTallyInput` and the
 warden publishes nothing more for that election; a valid quorum certificate over another freeze
 halts the election at that warden, and the halt is stored. The hub collects r acks into a
 `FreezeCertificate` and sends it on. A warden publishes its partial sum or abstain only after it
@@ -980,7 +989,9 @@ warden would have acked both, which it never does. A hub that shows different fr
 different wardens gets no certificate, nobody publishes, and the election ends
 `Failed(TallyTimeout)`. A certified counted set that is empty needs no sum: the hub finishes with
 a zero tally and no partial. `GET /freeze` serves the freeze with the indices of its Ready
-messages; clients fetch each Ready on its own.
+messages; clients fetch each Ready on its own. Since every ack covers the sums digest, a
+certificate is r agreeing signatures over the counted set and its commitment sums, which is what
+the [light receipt check](#light-receipt-check) uses.
 
 #### 7.2.5 Publishing aggregate openings
 
@@ -1023,7 +1034,9 @@ verification checks them; fetched data carries no "already checked" mark. The ve
 log in which a package digest or `(voter_id, nonce)` repeats, allows one partial or abstain per
 index, checks the signature of every published partial and its aggregate opening against the
 commitment sums it builds itself from the counted set, with its own count (every election, not only
-verified ones), and accepts a zero tally without partials only for an empty certified counted set.
+verified ones), requires the certificate's sums digest to be the digest of those sums
+(`Tally(SumsMismatch)` otherwise), and accepts a zero tally without partials only for an empty
+certified counted set.
 `verify_election` on a verified election returns `MissingFreezeRequest`.
 
 Eligibility is always checked: every logged package must name a census voter, or carry a
@@ -1053,9 +1066,38 @@ trusted, expected_params, receipt_digest, complaints, validator)` compares the s
 complaint proof as it arrives, holding none; `fetch_verified_election_data` keeps every listed
 proof, for offline archives. The receipt check still downloads every logged envelope (about
 62 KB per ballot at ν = 5, more with the ballot proofs of an audit), since the counted set and
-the commitment sums need every package; the 1 GiB cap on `GET /log` applies too. The online
+the commitment sums need every package; the 1 GiB cap on `GET /log` applies too (the [light
+receipt check](#light-receipt-check) below needs neither). The online
 verifiers run their CPU-heavy steps under `block_in_place` on a multi-thread Tokio runtime; on a
 current-thread runtime they block it.
+
+##### Light receipt check
+
+`verify_ballot_counted_light(client, id, trusted, expected_params, receipt_digest)` (or
+`verify_ballot_counted_light_data` on a `LightEvidence` from `fetch_light_evidence`) answers the
+same question from a few hundred kilobytes, whatever the number of ballots. It reads `GET
+/elections/{id}`, the certificate from `GET /freeze`, `GET /sums` (the `CommitmentSums` encoding
+of the frozen counted set), `GET /counted/{digest}` (the receipt's Merkle path, or the two
+neighbouring leaves that show it absent) and `GET /result`; no log, census or batch. It checks, in
+order: the served params equal `expected_params` and are verified; the key set and the
+organizer's signature; the freeze certificate (r distinct trusted acks over one freeze); that the
+served sums decode strictly and hash to the certified sums digest; every partial and abstain, one
+per index, signed and bound to the certified manifest head and exclusion digest; that the
+election is `Finished`; each partial's aggregate opening against its warden's certified sum with
+the certified count; the published tally from the partials and its bound; and last the receipt's
+path against the certified counted-set digest. The answer is a `LightReceipt` (position among the
+sorted counted digests, counted-set size, tally, consistency), `NotCounted(NotInCountedSet)` when
+the proof shows the receipt absent (the full check says whether it was not logged, superseded or
+excluded), or `NoTally(state)`; a forged path is `Tally(BadCountedProof)`.
+
+The light check trusts that fewer than r of the ν wardens are dishonest, so that at least one of
+the r freeze signers is honest; it then rests on that warden for the counted set (eligibility,
+ballot proofs, ballot order, the voter cap, no repeated package, a valid complaint behind every
+exclusion) and for the commitment sums. Since r ≥ θ, the assumption holds whenever privacy holds
+(fewer than θ dishonest wardens). With r or more dishonest wardens it can accept a wrong tally that
+opens their certified sums; the full check refuses it, since it builds the sums itself and compares
+them with the certified ones. The hub is trusted only to serve the evidence: everything it serves is
+signed by wardens or checked against signed digests. The full check stays the reference.
 
 ### 7.3 What a verified election still trusts
 
@@ -2049,6 +2091,20 @@ of weight 1 admitted in batches of 50, close request to `Finished` with the resu
 The hub's tick is 200 ms and the test polls every 100 ms, so the figures carry up to a few hundred
 milliseconds of timer granularity.
 
+The same test then checks one receipt both ways on the finished election, over loopback
+(`HubClient::bytes_received`):
+
+| ν / θ | Light check: download, time | Full check (no ballot proofs): download, time |
+|---|---|---|
+| 5 / 3 | 220,252 bytes, 3 ms | 63,944,703 bytes, 101 ms |
+| 16 / 9 | 664,814 bytes, 8 ms | 192,648,715 bytes, 199 ms |
+
+The full check grows by about 64 KB per ballot at ν = 5 (about 64 GB at 10^6 ballots); the light
+check grows only by its Merkle path, 32 bytes per doubling (20 digests at 10^6, about 221 KB in
+all). Most of it is the partials, the r acks and the ν commitment sums. Building the counted-set
+tree over 10^6 digests takes 245 ms on one thread, and a path is built and checked in under 10 µs
+(`crates/wardens-protocol/tests/counted.rs`, an ignored test).
+
 Complaint proofs, `complaint-bench` (P16 with 45 queries and a 14-bit batch proof of work, median
 of 3, one proof each):
 
@@ -2098,7 +2154,10 @@ Every claim below is conditional. Where an assumption fails, the claim does not 
   yields an MSIS solution with coefficient bound `254N`, N being the number of counted ballots. The
   protocol checks the aggregate opening and its integer norm against the checker's own count;
   interpolation is applied only to public message sums. The assumptions are joint knowledge
-  extraction of the ballot STARKs and MSIS.
+  extraction of the ballot STARKs and MSIS. The full check builds the counted set and its
+  commitment sums itself; the [light receipt check](#light-receipt-check) takes both from the r
+  signers of the freeze certificate, so for it the claim also assumes fewer than r dishonest
+  wardens (implied by fewer than θ, since r ≥ θ).
 - **Unverified elections.** There are no ballot proofs, so there is no soundness theorem. A published
   sum still has to open the public commitment sum, and another opening of it needs an MSIS solution.
 - **Share consistency.** The ballot proof constrains every share to the same Shamir polynomial. A
@@ -2162,7 +2221,10 @@ check the hub's counted set, but a quorum of r wardens is still needed for liven
 unverified election the exclusions are trusted by design: one warden's report can list any
 package, the hub joins the reports it chooses, and a verifier checks only that the exclusion set is
 the union of signed reports. One warden, with the hub's help or not, can therefore shrink an
-unverified counted set; the verified mode removes that trust.
+unverified counted set; the verified mode removes that trust. A voter who uses the light
+receipt check instead of the full one trusts the wardens once more: fewer than r of them may be
+dishonest, since it takes the counted set and its commitment sums from the r signers of the freeze
+certificate ([Light receipt check](#light-receipt-check)).
 
 The organizer is trusted for what it signs. Its signature over the params fixes the committee, θ,
 q, the census root or the CSP key, the window and the ballot rules, and every warden, voter and
@@ -2336,8 +2398,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   warden.
 - Catch-up fetches the whole batch log in one response: about 32 KB per batch at q = 4 and 128 KB
   at q = 16. A warden accepts at most 1 GiB, which is about 33,500 batches at q = 4 and 8,400 at
-  q = 16. The SDK's `GET /log` has the same 1 GiB cap, so beyond those counts no one can verify the
-  election. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.
+  q = 16. The SDK's `GET /log` has the same 1 GiB cap, so beyond those counts no one can run the
+  full verification; the [light receipt check](#light-receipt-check) reads no log and stays
+  available, under its own trust assumption. Raise the warden's `--http-timeout-secs` if you expect logs over a few hundred MiB.
   Paginated catch-up is future work.
 - Verified elections: a ballot proof takes at most 4 MiB (`MAX_PROOF_BYTES`), and a batch's
   envelopes (packages, voter keys, signatures and proofs) at most 48 MiB with framing
