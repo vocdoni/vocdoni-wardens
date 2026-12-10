@@ -122,6 +122,8 @@ impl<A: HubApi> Node<A> {
                     "batch {n} does not match its log entry"
                 )));
             }
+            crate::custody::check_batch_size(&b.envelopes)
+                .map_err(|e| verify_err(format!("batch {n}: {e}")))?;
             let core = self.core.clone();
             let params = self.core.with_csp_key(row.params.clone());
             let rows = blocking(move || {

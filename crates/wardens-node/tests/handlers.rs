@@ -1381,7 +1381,7 @@ async fn failed_election_insert_destroys_the_new_seed() {
 /// is stored; exactly the bound is accepted.
 #[tokio::test]
 async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
-    use wardens_protocol::wire::MAX_BATCH_PACKAGES;
+    use wardens_protocol::wire::{MAX_BATCH_BYTES, MAX_BATCH_PACKAGES, batch_bytes};
     let mut h = Harness::new("custody_max_k", election(&[0, 1, 2], 2, 2, 1, 2, 64));
     h.ready().await;
     // Over the bound, junk is refused before any package is looked at.
@@ -1393,17 +1393,27 @@ async fn custody_offer_above_max_batch_packages_is_refused_before_storing() {
     assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(h.count("SELECT COUNT(*) FROM batches"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
-    // At the bound, signed ballots of the two census voters, each with its own nonce.
+    // At the package bound these ballots are far over `MAX_BATCH_BYTES`: refused as well.
     let full: Vec<Vec<u8>> = (0..MAX_BATCH_PACKAGES as usize)
         .map(|i| h.ballot(i % 2, &[1]))
         .collect();
+    let envs = h.e.envelopes(&full);
+    assert!(batch_bytes(&envs) > MAX_BATCH_BYTES);
     let r = h.node.handle_push(h.offer(0, h.head, &full)).await;
+    assert_eq!(err_code(r), ErrorCode::BadRequest);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+    // The longest prefix under both bounds is acked.
+    let mut k = full.len() * MAX_BATCH_BYTES / batch_bytes(&envs);
+    while batch_bytes(&envs[..k + 1]) <= MAX_BATCH_BYTES {
+        k += 1;
+    }
+    while batch_bytes(&envs[..k]) > MAX_BATCH_BYTES {
+        k -= 1;
+    }
+    let r = h.node.handle_push(h.offer(0, h.head, &full[..k])).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
     h.node.idle().await;
-    assert_eq!(
-        h.count("SELECT COUNT(*) FROM packages"),
-        i64::from(MAX_BATCH_PACKAGES)
-    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), k as i64);
 }
 
 /// Ruling S8: reconciliation while the hub is at the local `(count, head)` fetches no log.
@@ -1662,4 +1672,52 @@ async fn an_offer_after_the_voting_window_is_refused() {
     set_end(&h, now() - 30);
     let r = h.node.handle_push(h.offer(0, h.head, &batch)).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+}
+
+/// Seven envelopes with 8 MiB proofs: over `MAX_BATCH_BYTES` (48 MiB), each valid on its own.
+fn oversized_envelopes(h: &mut Harness) -> Vec<wardens_protocol::package::BallotEnvelope> {
+    (0..7)
+        .map(|v| {
+            let b = h.ballot(v, &[1]);
+            let mut env = h.e.envelope(&b);
+            env.validity_proof = Some(vec![7; 8 << 20]);
+            env
+        })
+        .collect()
+}
+
+/// SPEC.md "Limits": a batch over `MAX_BATCH_BYTES` is refused before admission, by custody and
+/// by catch-up, so no warden acks or stores a batch a lagging warden could never fetch.
+#[tokio::test]
+async fn a_batch_over_max_batch_bytes_is_refused_by_custody_and_catch_up() {
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 8, 92);
+    let mut h = Harness::new("batch_over_bytes", e);
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.ready().await;
+    let envs = oversized_envelopes(&mut h);
+    let offer = h.offer_envelopes(0, h.head, envs.clone());
+    let r = h.node.handle_push(offer).await;
+    assert_eq!(err_code(r), ErrorCode::BadRequest);
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
+
+    // The hub logged it with other wardens' acks: catch-up refuses it too.
+    let packages: Vec<Vec<u8>> = envs.iter().map(|e| e.package.clone()).collect();
+    let entry = h.hub_commit(packages, vec![], &[2, 3]);
+    h.hub.with(|s| *s.batches.last_mut().unwrap() = envs);
+    let r = h
+        .node
+        .handle_push(HubToWarden::BatchCommitted {
+            election_id: h.e.eid(),
+            batch_no: 0,
+            d_b: entry.d_b,
+            log_head: entry.log_head,
+        })
+        .await;
+    let (code, detail) = match r {
+        Some(WardenToHub::Error { code, detail }) => (code, detail),
+        other => panic!("expected an error, got {other:?}"),
+    };
+    assert_eq!(code, ErrorCode::Conflict, "{detail}");
+    assert!(detail.contains("MAX_BATCH_BYTES"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
 }

@@ -11,7 +11,9 @@ use wardens_protocol::batch::{
 };
 use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::validator::MAX_PROOF_THREADS;
-use wardens_protocol::wire::{ErrorCode, MAX_BATCH_PACKAGES, WardenToHub, hex32};
+use wardens_protocol::wire::{
+    ErrorCode, HubToWarden, MAX_BATCH_BYTES, MAX_BATCH_PACKAGES, WardenToHub, batch_bytes, hex32,
+};
 use wardens_protocol::{ElectionId, VoterId};
 
 use crate::error::NodeError;
@@ -120,6 +122,32 @@ fn nack_unopenable(
     Ok(Opened::Nack(nack))
 }
 
+/// The size limits of a batch (SPEC.md "Limits"), checked before anything else is done with
+/// it: at most `MAX_BATCH_PACKAGES` packages and `MAX_BATCH_BYTES` bytes.
+pub(crate) fn check_batch_size(envelopes: &[BallotEnvelope]) -> Result<(), NodeError> {
+    if envelopes.len() > MAX_BATCH_PACKAGES as usize {
+        return Err(refused(
+            ErrorCode::BadRequest,
+            "batch has more than MAX_BATCH_PACKAGES packages",
+        ));
+    }
+    if batch_bytes(envelopes) > MAX_BATCH_BYTES {
+        return Err(refused(
+            ErrorCode::BadRequest,
+            "batch is over MAX_BATCH_BYTES",
+        ));
+    }
+    Ok(())
+}
+
+/// The session's early refusal of an oversized custody offer, before it is queued.
+pub(crate) fn oversized_offer(msg: &HubToWarden) -> Option<NodeError> {
+    match msg {
+        HubToWarden::CustodyOffer { envelopes, .. } => check_batch_size(envelopes).err(),
+        _ => None,
+    }
+}
+
 fn refused(code: ErrorCode, detail: &str) -> NodeError {
     NodeError::refused(code, detail)
 }
@@ -155,16 +183,11 @@ impl<A: HubApi> Node<A> {
                 "offer outside the voting window [start, end]",
             ));
         }
+        check_batch_size(&envelopes)?;
         let k = u32::try_from(envelopes.len())
             .ok()
             .filter(|k| *k >= 1)
             .ok_or_else(|| refused(ErrorCode::BadRequest, "empty batch"))?;
-        if k > MAX_BATCH_PACKAGES {
-            return Err(refused(
-                ErrorCode::BadRequest,
-                "batch has more than MAX_BATCH_PACKAGES packages",
-            ));
-        }
         // Preflight F13: without a genesis head, catch up first (it verifies the key set).
         let genesis = match row.genesis {
             Some(g) => g,

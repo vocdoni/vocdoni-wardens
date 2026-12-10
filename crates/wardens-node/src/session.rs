@@ -303,6 +303,16 @@ impl<A: HubApi + 'static> Shared<A> {
             );
             return;
         }
+        if let Some(e) = crate::custody::oversized_offer(&frame.msg) {
+            let _ = out.send(Frame {
+                id: frame.id,
+                msg: WardenToHub::Error {
+                    code: e.code(),
+                    detail: e.to_string(),
+                },
+            });
+            return;
+        }
         match election_of(&frame.msg) {
             Some(eid) => {
                 self.enqueue(
