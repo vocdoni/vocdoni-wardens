@@ -1,4 +1,5 @@
-//! Close-to-result time of a verified election with 1000 ballots (SPEC.md "Measured numbers").
+//! Close-to-result time of a verified election with 1000 ballots (SPEC.md "Measured numbers"),
+//! and the download and time of a light and a full receipt check on it.
 //! Run with `cargo test --release -p wardens-e2e-verified --test bench -- --ignored --nocapture`.
 
 #[allow(dead_code)]
@@ -10,7 +11,10 @@ use common::{Cluster, Setup, build_ballots, expected_tally};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use wardens_ballot::mode::BallotMode;
+use wardens_complaint::wardens::WardensComplaintVerifier;
+use wardens_protocol::package::pkg_digest;
 use wardens_protocol::state::ElectionState;
+use wardens_sdk::{verify_ballot_counted_light, verify_ballot_counted_online};
 
 const VOTERS: usize = 1000;
 const BATCH: usize = 50;
@@ -62,7 +66,39 @@ async fn close_to_result(name: &str, nu: u8, theta: u8) {
         .expect("decode tally");
     assert_eq!(fields, expected_tally(&e, &ballots));
     eprintln!("BENCH close_to_result nu={nu} theta={theta} ballots={VOTERS}: {ms:.0} ms");
+
+    let receipt = pkg_digest(&envelopes[0].package);
+    let (id, p) = (e.id(), &e.policy.wardens);
+    let (before, t) = (c.client.bytes_received(), Instant::now());
+    let light = verify_ballot_counted_light(&c.client, &id, &c.trusted, p, &receipt)
+        .await
+        .expect("fetch")
+        .expect("counted, light");
+    let (light_ms, light_bytes) = (ms_since(t), c.client.bytes_received() - before);
+    let (before, t) = (c.client.bytes_received(), Instant::now());
+    let full = verify_ballot_counted_online(
+        &c.client,
+        &id,
+        &c.trusted,
+        p,
+        &receipt,
+        &WardensComplaintVerifier,
+        None,
+    )
+    .await
+    .expect("fetch")
+    .expect("counted, full");
+    let (full_ms, full_bytes) = (ms_since(t), c.client.bytes_received() - before);
+    assert_eq!(light.tally, full.tally);
+    eprintln!(
+        "BENCH receipt_check nu={nu} ballots={VOTERS}: light {light_bytes} B {light_ms:.0} ms, \
+         full {full_bytes} B {full_ms:.0} ms"
+    );
     c.shutdown().await;
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

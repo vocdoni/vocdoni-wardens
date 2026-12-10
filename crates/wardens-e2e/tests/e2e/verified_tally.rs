@@ -15,8 +15,8 @@ use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Consistency, LoggedPackage};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub, decode};
 use wardens_sdk::{
-    NotCounted, ReceiptError, SdkError, VerifyError, fetch_verified_election_data,
-    verify_ballot_counted, verify_ballot_counted_online,
+    HubClient, NotCounted, ReceiptError, SdkError, VerifyError, fetch_verified_election_data,
+    verify_ballot_counted, verify_ballot_counted_light, verify_ballot_counted_online,
 };
 
 use crate::harness::*;
@@ -178,6 +178,54 @@ async fn verified_tally_and_voter_receipts() {
     .unwrap();
     assert_eq!(online, Ok(counted.clone()));
     assert_eq!(counted.tally, expected);
+
+    // The light check agrees with the full one on every receipt, and downloads less.
+    let fresh = || HubClient::new(&c.hub_url(), Duration::from_secs(30)).unwrap();
+    let light = |receipt: [u8; 32]| {
+        let (client, trusted) = (fresh(), trusted.clone());
+        let (id, params) = (e.id, e.params.clone());
+        async move {
+            let r = verify_ballot_counted_light(&client, &id, &trusted, &params, &receipt)
+                .await
+                .unwrap();
+            (r, client.bytes_received())
+        }
+    };
+    let (mine, light_bytes) = light(pkg_digest(&b0[1].package)).await;
+    let mine = mine.expect("voter 1 is counted, light");
+    assert_eq!(
+        (mine.tally.clone(), mine.consistency),
+        (expected.clone(), consistency)
+    );
+    assert_eq!(mine.counted, 5, "voters 0 to 4");
+    assert_eq!(
+        light(pkg_digest(&b1[0].package)).await.0.unwrap().tally,
+        expected
+    );
+    for out in [b0[0].package.clone(), b0[5].package.clone(), vec![0x55; 8]] {
+        assert_eq!(
+            light(pkg_digest(&out)).await.0,
+            Err(ReceiptError::NotCounted(NotCounted::NotInCountedSet))
+        );
+    }
+    let full = fresh();
+    verify_ballot_counted_online(
+        &full,
+        &e.id,
+        &trusted,
+        &e.params,
+        &pkg_digest(&b0[1].package),
+        cv.as_ref(),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    eprintln!(
+        "receipt check download, 6 ballots: light {light_bytes} B, full {} B",
+        full.bytes_received()
+    );
+    assert!(light_bytes < full.bytes_received());
     assert_eq!(check(&data, &b1[0].package).unwrap().voter_id, voter_vid(0));
     assert_eq!(
         check(&data, &b0[0].package),
@@ -529,9 +577,16 @@ async fn attacked_request(
         req.manifest.manifest_head,
         req.readys.iter().flat_map(|r| r.digests().copied()),
     );
-    let log: Vec<LoggedPackage> = logged(c, e).await.into_iter().map(|(p, _)| p).collect();
+    let logged = logged(c, e).await;
+    let log: Vec<LoggedPackage> = logged.iter().map(|(p, _)| *p).collect();
     let counted = wardens_protocol::tally::counted_set(&e.params, &log, &req.set.as_set()).unwrap();
     req.counted_set_digest = counted_set_digest(&e.id, &counted);
+    let mut sums = wardens_protocol::tally::CommitmentSums::new(&e.params);
+    for (_, bytes) in logged.iter().filter(|(p, _)| counted.contains(p)) {
+        let pkg = wardens_protocol::package::parse_package(&e.params, bytes).unwrap();
+        sums.add(&pkg).unwrap();
+    }
+    req.sums_digest = sums.digest(&e.id);
     req
 }
 

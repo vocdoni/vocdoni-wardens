@@ -26,4 +26,4 @@ pub use condition::{Clock, Condition, Denied, Grant, Identity, ManualClock, Syst
 pub use credential::CspSigningKey;
 pub use email::{CapturingSender, EmailOtp, EmailSender, OtpConfig};
 pub use issuer::{Bound, IssuanceStore, IssueError, Issuer, MemoryStore, StoreError};
-pub use password::{Passwords, PasswordsError};
+pub use password::{PasswordProof, Passwords, PasswordsError};

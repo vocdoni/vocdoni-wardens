@@ -8,15 +8,14 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::complaint::{Ready, complaint_digest};
-use wardens_protocol::freeze::{
-    Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
-};
+use wardens_protocol::counted::{CountedProof, CountedTree, level_widths, prove_with};
+use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, FreezeRequest};
 use wardens_protocol::package::{BallotEnvelope, header_cast_at, parse_package};
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
     Abstain, CommitmentSums, ElectionResult, ExclusionReport, ExclusionSet, FinalManifest,
-    LoggedPackage, PartialResult, counted_set,
+    LoggedPackage, PartialResult, counted_set, sums_digest,
 };
 use wardens_protocol::wire::{AdmissionError, BATCH_FRAMING_BYTES, decode, encode, envelope_bytes};
 use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
@@ -173,7 +172,17 @@ CREATE TABLE IF NOT EXISTS log_voters (
 CREATE TABLE IF NOT EXISTS freezes (
     election_id        BLOB PRIMARY KEY REFERENCES elections(election_id),
     counted_set_digest BLOB NOT NULL,
+    sums               BLOB NOT NULL,             -- CommitmentSums::encode of the counted set
     certificate        BLOB                       -- postcard FreezeCertificate, once all nu acks are in
+) STRICT;
+-- The counted-set Merkle tree of a freeze (`wardens_protocol::counted`), level 0 the sorted
+-- package digests, each level in chunks of COUNTED_CHUNK nodes, for membership proofs.
+CREATE TABLE IF NOT EXISTS counted_tree (
+    election_id BLOB NOT NULL REFERENCES freezes(election_id),
+    level       INTEGER NOT NULL,
+    chunk       INTEGER NOT NULL,
+    nodes       BLOB NOT NULL,                    -- 32-byte digests, concatenated
+    PRIMARY KEY (election_id, level, chunk)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS freeze_acks (
     election_id BLOB NOT NULL REFERENCES elections(election_id),
@@ -268,9 +277,14 @@ CREATE TRIGGER IF NOT EXISTS results_immutable BEFORE UPDATE ON results
 BEGIN SELECT RAISE(ABORT, 'results are immutable'); END;
 CREATE TRIGGER IF NOT EXISTS freezes_set_once BEFORE UPDATE ON freezes
 WHEN OLD.certificate IS NOT NULL OR NEW.counted_set_digest != OLD.counted_set_digest
+    OR NEW.sums != OLD.sums
 BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
 CREATE TRIGGER IF NOT EXISTS freezes_no_delete BEFORE DELETE ON freezes
 BEGIN SELECT RAISE(ABORT, 'a freeze is written once'); END;
+CREATE TRIGGER IF NOT EXISTS counted_tree_immutable BEFORE UPDATE ON counted_tree
+BEGIN SELECT RAISE(ABORT, 'counted_tree is written once'); END;
+CREATE TRIGGER IF NOT EXISTS counted_tree_no_delete BEFORE DELETE ON counted_tree
+BEGIN SELECT RAISE(ABORT, 'counted_tree is written once'); END;
 CREATE TRIGGER IF NOT EXISTS log_proofs_immutable BEFORE UPDATE ON log_proofs
 BEGIN SELECT RAISE(ABORT, 'log_proofs are written once'); END;
 CREATE TRIGGER IF NOT EXISTS log_proofs_no_delete BEFORE DELETE ON log_proofs
@@ -362,7 +376,7 @@ pub enum HubStoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 14;
+pub const HUB_SCHEMA_VERSION: i64 = 15;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
 /// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
@@ -2569,54 +2583,64 @@ pub fn counted_package_bytes(
     Ok(())
 }
 
-/// Stores the counted-set digest of the frozen exclusion set once and returns it. Idempotent:
-/// the log and `X` are immutable by then, so a recomputation after a crash gives the same value.
-pub fn ensure_freeze(
-    conn: &mut Connection,
-    params: &ElectionParams,
-) -> Result<Digest, HubStoreError> {
-    Ok(ensure_freeze_counted(conn, params)?.0)
+/// Nodes per `counted_tree` row (32 KiB): a membership proof reads about two rows per level.
+pub const COUNTED_CHUNK: usize = 1024;
+
+/// Whether the freeze of `eid` is stored.
+pub fn has_freeze(conn: &Connection, eid: &ElectionId) -> Result<bool, HubStoreError> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM freezes WHERE election_id = ?1")?
+        .exists(params![eid.as_slice()])?)
 }
 
-/// [`ensure_freeze`], with the counted set when this call computed it (the commitment sums
-/// reuse it instead of reading the log again).
-pub fn ensure_freeze_counted(
+/// Stores the freeze of the frozen exclusion set once: the counted-set digest, the counted
+/// set's commitment sums and its Merkle tree. Idempotent: the log and `X` are immutable by
+/// then, so a recomputation after a crash gives the same values, and a second call keeps the
+/// first.
+pub fn insert_freeze(
     conn: &mut Connection,
-    params: &ElectionParams,
-) -> Result<(Digest, Option<Vec<LoggedPackage>>), HubStoreError> {
-    let eid = &params.election_id;
+    eid: &ElectionId,
+    tree: &CountedTree,
+    sums: &CommitmentSums,
+) -> Result<(), HubStoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let stored: Option<Vec<u8>> = tx
-        .query_row(
-            "SELECT counted_set_digest FROM freezes WHERE election_id = ?1",
-            params![eid.as_slice()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(d) = stored {
-        return Ok((d32(d)?, None));
+    if has_freeze(&tx, eid)? {
+        return Ok(());
     }
-    let counted = counted(&tx, params)?;
-    let digest = counted_set_digest(eid, &counted);
     tx.execute(
-        "INSERT INTO freezes (election_id, counted_set_digest) VALUES (?1, ?2)",
-        params![eid.as_slice(), digest.as_slice()],
+        "INSERT INTO freezes (election_id, counted_set_digest, sums) VALUES (?1, ?2, ?3)",
+        params![eid.as_slice(), tree.digest(eid).as_slice(), sums.encode()],
     )?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO counted_tree (election_id, level, chunk, nodes) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (level, nodes) in tree.levels().iter().enumerate() {
+            for (chunk, part) in nodes.chunks(COUNTED_CHUNK).enumerate() {
+                stmt.execute(params![
+                    eid.as_slice(),
+                    i64::try_from(level).map_err(|_| HubStoreError::Corrupt("tree level"))?,
+                    i64::try_from(chunk).map_err(|_| HubStoreError::Corrupt("tree chunk"))?,
+                    part.concat()
+                ])?;
+            }
+        }
+    }
     tx.commit()?;
-    Ok((digest, Some(counted)))
+    Ok(())
 }
 
-/// The stored freeze (manifest, `X`, counted-set digest), once [`ensure_freeze`] ran.
+/// The stored freeze (manifest, `X`, counted-set digest, sums digest), once it is stored.
 pub fn stored_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freeze>, HubStoreError> {
-    let digest: Option<Vec<u8>> = conn
+    let row: Option<(Vec<u8>, Vec<u8>)> = conn
         .query_row(
-            "SELECT counted_set_digest FROM freezes WHERE election_id = ?1",
+            "SELECT counted_set_digest, sums FROM freezes WHERE election_id = ?1",
             params![eid.as_slice()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let (Some(digest), Some(m), Some(set)) = (
-        digest,
+    let (Some((digest, sums)), Some(m), Some(set)) = (
+        row,
         stored_manifest(conn, eid)?,
         stored_exclusion_set(conn, eid)?,
     ) else {
@@ -2628,7 +2652,68 @@ pub fn stored_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freez
         manifest_head: m.manifest_head,
         exclusion_digest: set.exclusion_digest,
         counted_set_digest: d32(digest)?,
+        sums_digest: sums_digest(eid, &sums),
     }))
+}
+
+/// `GET /sums`: the stored encoding of the counted set's commitment sums.
+pub fn stored_sums(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u8>>, HubStoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT sums FROM freezes WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// `GET /counted/{digest}`: membership of `receipt` in the stored counted set, or its absence,
+/// from the stored tree, reading a few rows per level.
+pub fn counted_proof(
+    conn: &Connection,
+    eid: &ElectionId,
+    receipt: &Digest,
+) -> Result<Option<CountedProof>, HubStoreError> {
+    if !has_freeze(conn, eid)? {
+        return Ok(None);
+    }
+    let count: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(length(nodes)), 0) / 32 FROM counted_tree \
+         WHERE election_id = ?1 AND level = 0",
+        params![eid.as_slice()],
+        |r| r.get(0),
+    )?;
+    let count = u64::try_from(count).map_err(|_| HubStoreError::Corrupt("counted tree"))?;
+    let widths = level_widths(count);
+    let mut stmt = conn.prepare_cached(
+        "SELECT nodes FROM counted_tree WHERE election_id = ?1 AND level = ?2 AND chunk = ?3",
+    )?;
+    // The last chunk read per level: the binary search and the path reread the same rows.
+    let mut last: BTreeMap<usize, (u64, Vec<u8>)> = BTreeMap::new();
+    let chunk_len = COUNTED_CHUNK as u64;
+    let read = |level: usize, i: u64| -> Result<Digest, HubStoreError> {
+        if widths.get(level).is_none_or(|w| i >= *w) {
+            return Err(HubStoreError::Corrupt("counted tree"));
+        }
+        let chunk = i / chunk_len;
+        if last.get(&level).is_none_or(|(c, _)| *c != chunk) {
+            let nodes: Vec<u8> = stmt.query_row(
+                params![
+                    eid.as_slice(),
+                    i64::try_from(level).map_err(|_| HubStoreError::Corrupt("tree level"))?,
+                    i64::try_from(chunk).map_err(|_| HubStoreError::Corrupt("tree chunk"))?
+                ],
+                |r| r.get(0),
+            )?;
+            last.insert(level, (chunk, nodes));
+        }
+        let at = usize::try_from(i % chunk_len).map_err(|_| HubStoreError::Corrupt("tree"))? * 32;
+        last.get(&level)
+            .and_then(|(_, nodes)| nodes.get(at..at + 32))
+            .and_then(|b| Digest::try_from(b).ok())
+            .ok_or(HubStoreError::Corrupt("counted tree"))
+    };
+    Ok(Some(prove_with(count, receipt, read)?))
 }
 
 /// `GET /freeze`: the stored freeze with the indices of its Ready messages.
@@ -2650,6 +2735,7 @@ pub fn freeze_summary(
         set,
         ready_indices: frozen_ready_indices(conn, eid)?,
         counted_set_digest: freeze.counted_set_digest,
+        sums_digest: freeze.sums_digest,
     }))
 }
 
@@ -2672,6 +2758,7 @@ pub fn freeze_request(
         set,
         readys: readys(conn, eid, true)?,
         counted_set_digest: freeze.counted_set_digest,
+        sums_digest: freeze.sums_digest,
     }))
 }
 

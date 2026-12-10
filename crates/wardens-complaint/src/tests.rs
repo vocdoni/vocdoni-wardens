@@ -656,7 +656,7 @@ fn complaint_keeps_100_bits() {
 
 /// Both relations, Seed and Malformed (their only difference is the claim's constraints), from
 /// the real AIRs, the setup's packed lookups and the deployed grinding: finite conjectured bits
-/// `>= 100` and proven list-decoding bits `>= 59`, the measured quotient chunks are the ones a
+/// `>= 100` and proven list-decoding bits `>= 100`, the measured quotient chunks are the ones a
 /// proof commits, and one FRI query fewer fails. Individual-proof classical estimates only.
 #[test]
 fn security_report_meets_thresholds() {

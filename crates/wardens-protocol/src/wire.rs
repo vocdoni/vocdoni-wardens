@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::batch::{CustodyAck, CustodyCertificate, CustodyNack, LogEntryInfo};
 use crate::ceremony::{ElectionKeySet, WardenElectionKey};
 use crate::complaint::{Ready, ReadyProgress};
+use crate::counted::CountedProof;
 use crate::error::DecodeError;
 use crate::freeze::{FreezeAck, FreezeCertificate, FreezeRequest};
 use crate::package::BallotEnvelope;
@@ -20,7 +21,7 @@ use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (SPEC.md
@@ -72,6 +73,8 @@ pub mod routes {
     pub const EXCLUSIONS: &str = "/v1/elections/{id}/exclusions";
     pub const RESULT: &str = "/v1/elections/{id}/result";
     pub const FREEZE: &str = "/v1/elections/{id}/freeze";
+    pub const SUMS: &str = "/v1/elections/{id}/sums";
+    pub const COUNTED: &str = "/v1/elections/{id}/counted/{digest}";
     pub const COMPLAINT: &str = "/v1/elections/{id}/complaints/{index}/{digest}";
     pub const READY: &str = "/v1/elections/{id}/readys/{index}";
     pub const READY_STATUS: &str = "/v1/elections/{id}/readys/{index}/status";
@@ -112,6 +115,12 @@ pub mod routes {
     }
     pub fn freeze(id: &ElectionId) -> String {
         format!("{}/freeze", election(id))
+    }
+    pub fn sums(id: &ElectionId) -> String {
+        format!("{}/sums", election(id))
+    }
+    pub fn counted(id: &ElectionId, digest: &[u8; 32]) -> String {
+        format!("{}/counted/{}", election(id), hex32(digest))
     }
     pub fn complaint(id: &ElectionId, index: u8, digest: &[u8; 32]) -> String {
         format!("{}/complaints/{index}/{}", election(id), hex32(digest))
@@ -652,6 +661,7 @@ pub struct FreezeSummary {
     pub set: ExclusionSet,
     pub ready_indices: Vec<u8>,
     pub counted_set_digest: Digest,
+    pub sums_digest: Digest,
 }
 
 impl FreezeSummary {
@@ -661,6 +671,7 @@ impl FreezeSummary {
             set: r.set.clone(),
             ready_indices: r.readys.iter().map(|x| x.index).collect(),
             counted_set_digest: r.counted_set_digest,
+            sums_digest: r.sums_digest,
         }
     }
 
@@ -676,8 +687,23 @@ impl FreezeSummary {
             set: self.set,
             readys,
             counted_set_digest: self.counted_set_digest,
+            sums_digest: self.sums_digest,
         })
     }
+}
+
+/// `GET /v1/elections/{id}/sums`: verified elections, once frozen. `sums` is the
+/// `CommitmentSums` encoding the freeze's `sums_digest` covers (SPEC.md "Light receipt check").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SumsResponse {
+    pub sums: Vec<u8>,
+}
+
+/// `GET /v1/elections/{id}/counted/{digest}`: verified elections, once frozen. Membership of a
+/// package digest in the frozen counted set, or its absence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountedProofResponse {
+    pub proof: CountedProof,
 }
 
 /// `GET /v1/elections/{id}/readys/{index}`: the stored Ready of a warden.

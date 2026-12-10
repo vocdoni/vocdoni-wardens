@@ -131,7 +131,7 @@ impl Public {
     /// BLAKE3 of every public input under the `complaint-seed-statement` tag.
     pub fn digest(&self) -> [u8; 32] {
         wardens_crypto::h(
-            "complaint-seed-statement",
+            wardens_protocol::tags::hash::COMPLAINT_SEED_STATEMENT,
             &[
                 &[COMPLAINT_PROOF_VERSION, self.claim.tag()],
                 &self.pk.ek,

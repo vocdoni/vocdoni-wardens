@@ -10,7 +10,7 @@ use wardens_crypto::{
 use wardens_protocol::batch::*;
 use wardens_protocol::ceremony::*;
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
-use wardens_protocol::freeze::counted_set_digest;
+use wardens_protocol::freeze::{Freeze, FreezeAck, counted_set_digest, freeze_ack_body};
 use wardens_protocol::package::*;
 use wardens_protocol::params::Eligibility;
 use wardens_protocol::params::*;
@@ -218,6 +218,23 @@ fn generate() -> String {
         )
         .unwrap();
     o.sig("csp-credential", &tuple, &csp_sig);
+    let mut sums = CommitmentSums::new(&params);
+    sums.add(&parsed).unwrap();
+    let freeze = Freeze {
+        election_id: eid,
+        batch_count: 1,
+        manifest_head: head0,
+        exclusion_digest: set.exclusion_digest,
+        counted_set_digest: counted,
+        sums_digest: sums.digest(&eid),
+    };
+    let freeze_ack = FreezeAck::create(freeze.clone(), 1, &wardens[0], &mut rng).unwrap();
+    o.put("commitment_sums_digest", &freeze.sums_digest);
+    o.sig(
+        "freeze-ack-sums",
+        &freeze_ack_body(&freeze, 1),
+        &freeze_ack.sig,
+    );
 
     // Every generated signature verifies.
     params.verify_create_sig(&create_sig).unwrap();
@@ -233,6 +250,7 @@ fn generate() -> String {
     report.verify(&params, &trusted).unwrap();
     abstain.verify(&params, &trusted).unwrap();
     partial.verify(&params, &trusted).unwrap();
+    freeze_ack.verify(&params, &trusted).unwrap();
     CspPublicKey::from_user_key(&csp.public_key())
         .verify(&eid, &vid, 1, &csp_sig)
         .unwrap();

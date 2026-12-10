@@ -31,8 +31,8 @@ use wardens_protocol::complaint::{
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::{
-    BallotEnvelope, Package, PackageLayout, PackageWitness, build_package_with_witness,
-    parse_package, pkg_digest,
+    BallotEnvelope, CAST_AT_RANGE, Package, PackageLayout, PackageWitness,
+    build_package_with_witness, parse_package, pkg_digest,
 };
 use wardens_protocol::params::{ElectionParams, voter_id};
 use wardens_protocol::state::ElectionState;
@@ -1461,6 +1461,9 @@ async fn verified_proof_from_another_election_is_refused() {
     bytes[1..33].copy_from_slice(&b.id());
     let bv = &b.voters[0];
     bytes[33..65].copy_from_slice(&voter_id(bv.sk.public_key().as_bytes()));
+    // B may start a second after A: keep the relabelled cast_at in B's window, so only the proof
+    // can refuse it.
+    bytes[CAST_AT_RANGE].copy_from_slice(&b.policy.wardens.start.to_le_bytes());
     let mut relabelled = BallotEnvelope::sign(bytes, &bv.sk, &mut rng).expect("sign");
     relabelled.validity_proof = from_a[0].validity_proof.clone();
     for (what, env) in [
