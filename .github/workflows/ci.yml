@@ -94,7 +94,7 @@ jobs:
       - name: release binaries contain no test hooks
         run: |
           for b in wardens-hub warden wardens-sim wardens-hub-verified warden-verified; do
-            n=$(strings "target/release/$b" | grep -cE 'AfterCustodyOffer|AfterPackagesStored|tamper_partial|ignore_ceremony|capture_seed|skip_admission|open_delay|reopen_chunk_read' || true)
+            n=$(strings "target/release/$b" | grep -cE 'AfterCustodyOffer|AfterPackagesStored|tamper_partial|ignore_ceremony|capture_seed|skip_admission|open_delay|reopen_chunk_read|AfterFreezeReadys' || true)
             echo "$b: $n"
             test "$n" -eq 0
           done

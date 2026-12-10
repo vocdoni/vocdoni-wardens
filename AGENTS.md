@@ -192,7 +192,8 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 - Release binaries carry no test hooks. CI builds `wardens-hub`, `warden`, `wardens-sim`,
   `wardens-hub-verified` and `warden-verified` and fails if `strings` finds any of
   `AfterCustodyOffer`, `AfterPackagesStored`, `tamper_partial`, `ignore_ceremony`, `capture_seed`,
-  `skip_admission` or `open_delay`. Add a new hook's name to that check.
+  `skip_admission`, `open_delay`, `reopen_chunk_read` or `AfterFreezeReadys`. Add a new hook's name to
+  that check.
 - The trusted warden list is local configuration, never taken from the hub. Keep it that way in
   any new client code.
 - A hub creates elections only for the organizer keys of its allowlist (`--organizers`, or
