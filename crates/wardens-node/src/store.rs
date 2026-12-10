@@ -1029,6 +1029,14 @@ fn voters_below(
     u64::try_from(count).map_err(|_| StoreError::Corrupt("voters"))
 }
 
+/// Whether voter `?2` has a package in a committed batch below `?3`. Voter first, through
+/// `packages_by_nonce`: left to itself SQLite walks every package of the batches below `?3`,
+/// quadratic over an election (SPEC.md "Voter cap").
+pub const VOTER_COMMITTED_SQL: &str = "SELECT 1 FROM packages p INDEXED BY packages_by_nonce
+     CROSS JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
+     WHERE p.election_id = ?1 AND p.voter_id = ?2 AND p.batch_no < ?3 AND b.committed = 1
+     LIMIT 1";
+
 /// The voter cap on batch `n` (SPEC.md "Voter cap"): distinct voter ids of the committed batches
 /// `0..n` plus `packages` may not exceed `cap`; pending batches do not count. Returns that count,
 /// stored with the batch. Batch `n - 1` must be committed, else `NotNext`.
@@ -1039,12 +1047,7 @@ fn check_cap(
     packages: &[PackageRow],
     cap: u32,
 ) -> Result<u64, StoreError> {
-    let mut committed = tx.prepare_cached(
-        "SELECT 1 FROM packages p
-         JOIN batches b ON b.election_id = p.election_id AND b.batch_no = p.batch_no
-         WHERE p.election_id = ?1 AND p.voter_id = ?2 AND p.batch_no < ?3 AND b.committed = 1
-         LIMIT 1",
-    )?;
+    let mut committed = tx.prepare_cached(VOTER_COMMITTED_SQL)?;
     let mut total = voters_below(tx, eid, n)?;
     let mut seen = BTreeSet::new();
     for (pos, p) in packages.iter().enumerate() {

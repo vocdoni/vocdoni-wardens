@@ -597,3 +597,30 @@ fn params_fixture() -> wardens_protocol::params::ElectionParams {
         committee: vec![[0; 32]],
     }
 }
+
+/// R-O5: the voter-cap lookup goes voter first through `packages_by_nonce` and then to one
+/// batch row, never through the packages of every earlier batch.
+#[test]
+fn the_voter_cap_lookup_is_voter_first() {
+    let dir = tmpdir("store_cap_plan");
+    let conn = node_with_election(&dir, [7; 32]);
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {VOTER_COMMITTED_SQL}"))
+        .unwrap()
+        .query_map(
+            params![[7u8; 32].as_slice(), [1u8; 32].as_slice(), 100],
+            |r| r.get(3),
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(plan.len(), 2, "{plan:?}");
+    assert!(
+        plan[0].contains("SEARCH p USING INDEX packages_by_nonce (election_id=? AND voter_id=?)"),
+        "{plan:?}"
+    );
+    assert!(
+        plan[1].contains("SEARCH b USING") && plan[1].contains("(election_id=? AND batch_no=?)"),
+        "{plan:?}"
+    );
+}
