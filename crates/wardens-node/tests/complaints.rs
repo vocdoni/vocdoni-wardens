@@ -371,8 +371,8 @@ async fn complaint_blob_carries_the_seed_claim() {
     assert!(!blob.windows(64).any(|w| w == seed.as_bytes()));
 }
 
-/// A package stored as `bad_transport` that opens under the node's own seed: the prover
-/// refuses the complaint (the seed opens), it is never retried, and the Ready does not list it.
+/// A package stored as `bad_transport` that opens under the node's own seed: the wrapper refuses
+/// the complaint before proving (the seed opens), it is never retried, and the Ready does not list it.
 #[tokio::test]
 async fn complaint_prover_refuses_a_package_that_opens() {
     let mut h = ready_harness("complaint_opens").await;
@@ -397,9 +397,10 @@ async fn complaint_prover_refuses_a_package_that_opens() {
     assert_eq!((state.as_str(), attempts), ("skipped", 0));
     assert!(err.unwrap().contains("opens"));
     assert!(h.node_proof(&df).is_none());
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // One call, the real complaint: no proof is spent on the package that opens.
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     // Later passes and closes neither retry it nor list it.
     let again = h.node.handle_push(h.close_push(h.manifest())).await;
     assert_eq!(again, Some(WardenToHub::Ready(ready)));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
