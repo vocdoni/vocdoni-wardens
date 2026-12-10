@@ -413,6 +413,24 @@ pub fn bind_freeze(
 }
 
 /// The freeze this warden acked, if any.
+/// The stored ack message of `freeze`, if exactly that freeze was acked and the election is
+/// not halted.
+pub fn freeze_ack_of(conn: &Connection, freeze: &Freeze) -> Result<Option<Vec<u8>>, StoreError> {
+    let eid = freeze.election_id;
+    if is_halted(conn, &eid)? {
+        return Ok(None);
+    }
+    let stored: Option<(Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT freeze, message FROM freeze_ack WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let encoded = encode(freeze)?;
+    Ok(stored.and_then(|(f, message)| (f == encoded).then_some(message)))
+}
+
 pub fn acked_freeze(conn: &Connection, eid: &ElectionId) -> Result<Option<Freeze>, StoreError> {
     let b: Option<Vec<u8>> = conn
         .query_row(

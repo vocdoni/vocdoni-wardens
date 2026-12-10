@@ -934,6 +934,12 @@ impl<A: HubApi> Node<A> {
         let m = &req.manifest;
         let eid = m.election_id;
         let row = self.verified_row(eid).await?;
+        // The freeze this warden acked already: the stored ack again, without reading the log
+        // or the packages; it vouches for nothing new.
+        let f = req.freeze();
+        if let Some(bytes) = self.core.db(move |c| store::freeze_ack_of(c, &f)).await? {
+            return Ok(Outcome::Reply(decode(&bytes)?));
+        }
         // Binds the manifest as `TallyStart` does (a different one halts) and stores our Ready.
         self.tally_start_for_freeze(m).await?;
         self.ensure_at_manifest(eid, m.batch_count, m.manifest_head)
