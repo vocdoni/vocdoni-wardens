@@ -151,8 +151,12 @@ CREATE TABLE IF NOT EXISTS quarantine (
 CREATE TABLE IF NOT EXISTS validated (
     election_id BLOB NOT NULL,
     pkg_digest  BLOB NOT NULL,
+    voter_id    BLOB NOT NULL,
+    cast_at     INTEGER NOT NULL,                 -- header cast_at, as in `packages`
+    seq         INTEGER NOT NULL,                 -- the voter's validation order; refreshed on re-validation
     PRIMARY KEY (election_id, pkg_digest)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS validated_by_voter ON validated(election_id, voter_id, seq);
 
 CREATE TRIGGER IF NOT EXISTS complaints_proof_once BEFORE UPDATE ON complaints
 WHEN OLD.proof IS NOT NULL AND NEW.proof IS NOT OLD.proof
@@ -201,7 +205,7 @@ pub enum StoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const NODE_SCHEMA_VERSION: i64 = 12;
+pub const NODE_SCHEMA_VERSION: i64 = 13;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
 /// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration).
@@ -842,34 +846,62 @@ pub fn mark_destroyed(conn: &Connection, eid: &ElectionId) -> Result<(), StoreEr
 /// complaints"); see [`validated_cap`].
 pub const MIN_VALIDATED: u64 = 1 << 16;
 
-/// Most uncommitted validated packages kept for an election of voter cap N: max(2^16, 4N), well
-/// above what an honest hub holds for re-admission, as resolved packages leave the set.
+/// Validated packages kept per voter: recording one more evicts the voter's least recently
+/// validated (SPEC.md "Admission-time complaints").
+pub const VALIDATED_PER_VOTER: u64 = 4;
+
+/// Backstop on the validated packages of an election of voter cap N: max(2^16, K·N), K =
+/// [`VALIDATED_PER_VOTER`]. Only an issuer admitting more than N voters reaches it.
 pub fn validated_cap(voter_cap: u32) -> u64 {
-    MIN_VALIDATED.max(4 * u64::from(voter_cap))
+    MIN_VALIDATED.max(VALIDATED_PER_VOTER * u64::from(voter_cap))
 }
 
+/// One package that passed custody: its digest, voter id and header `cast_at`.
+pub type ValidatedIn = (Digest, VoterId, u64);
+
 /// Records packages that passed custody in an offer received before `end + CLOSE_SKEW`, in the
-/// caller's transaction. If they would take the election past `cap`, none is recorded and the
-/// offer is refused: a package is never acked without the evidence of its late re-admission.
+/// caller's transaction, as each voter's most recently validated, keeping at most
+/// [`VALIDATED_PER_VOTER`] per voter. Past `cap` the offer is refused and the caller rolls back.
 pub fn record_validated(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
-    digests: &[Digest],
+    packages: &[ValidatedIn],
     cap: u64,
 ) -> Result<(), StoreError> {
-    let held: i64 = tx
-        .prepare_cached("SELECT COUNT(*) FROM validated WHERE election_id = ?1")?
-        .query_row(params![eid.as_slice()], |r| r.get(0))?;
-    let mut held = u64::try_from(held).map_err(|_| StoreError::Corrupt("validated"))?;
-    let mut insert = tx.prepare_cached(
-        "INSERT OR IGNORE INTO validated (election_id, pkg_digest) VALUES (?1, ?2)",
+    let mut exists =
+        tx.prepare_cached("SELECT 1 FROM validated WHERE election_id = ?1 AND pkg_digest = ?2")?;
+    let mut upsert = tx.prepare_cached(
+        "INSERT INTO validated (election_id, pkg_digest, voter_id, cast_at, seq)
+         VALUES (?1, ?2, ?3, ?4, (SELECT coalesce(MAX(seq), 0) + 1 FROM validated
+                                  WHERE election_id = ?1 AND voter_id = ?3))
+         ON CONFLICT (election_id, pkg_digest) DO UPDATE SET seq = excluded.seq",
     )?;
-    for d in digests {
-        held += u64::try_from(insert.execute(params![eid.as_slice(), d.as_slice()])?)
-            .map_err(|_| StoreError::Corrupt("validated"))?;
+    let mut evict = tx.prepare_cached(
+        "DELETE FROM validated WHERE election_id = ?1 AND voter_id = ?2 AND seq <=
+             (SELECT seq FROM validated WHERE election_id = ?1 AND voter_id = ?2
+              ORDER BY seq DESC LIMIT 1 OFFSET ?3)",
+    )?;
+    let k = i64::try_from(VALIDATED_PER_VOTER).map_err(|_| StoreError::Corrupt("validated"))?;
+    let mut grown = false;
+    for (d, v, cast_at) in packages {
+        let p = params![eid.as_slice(), d.as_slice()];
+        let new = !exists.exists(p)?;
+        upsert.execute(params![
+            eid.as_slice(),
+            d.as_slice(),
+            v.as_slice(),
+            i64::try_from(*cast_at).unwrap_or(i64::MAX)
+        ])?;
+        let evicted = evict.execute(params![eid.as_slice(), v.as_slice(), k])?;
+        grown |= new && evicted == 0;
     }
-    if held > cap {
-        return Err(StoreError::ValidatedFull { cap });
+    if grown {
+        let held: i64 = tx
+            .prepare_cached("SELECT COUNT(*) FROM validated WHERE election_id = ?1")?
+            .query_row(params![eid.as_slice()], |r| r.get(0))?;
+        if u64::try_from(held).map_err(|_| StoreError::Corrupt("validated"))? > cap {
+            return Err(StoreError::ValidatedFull { cap });
+        }
     }
     Ok(())
 }
@@ -890,17 +922,32 @@ pub fn all_validated(
     Ok(true)
 }
 
-/// A committed batch's packages need no late re-admission: they leave `validated`.
+/// A committed package supersedes its voter's packages cast no later (SPEC.md "Ballot order"):
+/// they, and it, need no late re-admission and leave `validated`.
 fn forget_validated(
     tx: &rusqlite::Transaction<'_>,
     eid: &ElectionId,
     n: u32,
 ) -> Result<(), StoreError> {
-    tx.execute(
-        "DELETE FROM validated WHERE election_id = ?1 AND pkg_digest IN
-             (SELECT pkg_digest FROM packages WHERE election_id = ?1 AND batch_no = ?2)",
-        params![eid.as_slice(), n],
+    let mut committed = tx.prepare_cached(
+        "SELECT pkg_digest, voter_id, cast_at FROM packages WHERE election_id = ?1 AND batch_no = ?2",
     )?;
+    let rows = committed
+        .query_map(params![eid.as_slice(), n], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut forget = tx.prepare_cached(
+        "DELETE FROM validated WHERE election_id = ?1 AND voter_id = ?2
+         AND (cast_at <= ?3 OR pkg_digest = ?4)",
+    )?;
+    for (d, v, cast_at) in rows {
+        forget.execute(params![eid.as_slice(), v, cast_at, d])?;
+    }
     Ok(())
 }
 

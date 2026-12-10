@@ -373,12 +373,12 @@ fn any_other_schema_version_is_refused() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_schema"), 1);
 }
 
-/// Version 7 to 11 databases are refused and left untouched; 12 stores the freeze with its
-/// commitment sums digest and the packages validated in time for a late re-admission.
+/// Version 7 to 12 databases are refused and left untouched; 13 keys the packages validated in
+/// time for a late re-admission by voter.
 #[test]
-fn schema_7_to_11_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 12);
-    for old in [7i64, 8, 9, 10, 11] {
+fn schema_7_to_12_are_refused() {
+    assert_eq!(NODE_SCHEMA_VERSION, 13);
+    for old in [7i64, 8, 9, 10, 11, 12] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");
         drop(open(&path).unwrap());
@@ -645,9 +645,11 @@ fn the_validated_set_is_capped_and_resolution_frees_room() {
         d[..8].copy_from_slice(&i.to_be_bytes());
         d
     };
+    // One package per voter here: the voter id is the digest.
     let record = |conn: &mut rusqlite::Connection, ds: &[[u8; 32]]| {
         let tx = conn.transaction().unwrap();
-        record_validated(&tx, &eid, ds, cap)?;
+        let rows: Vec<ValidatedIn> = ds.iter().map(|d| (*d, *d, 0)).collect();
+        record_validated(&tx, &eid, &rows, cap)?;
         tx.commit().unwrap();
         Ok::<_, StoreError>(())
     };
@@ -675,4 +677,136 @@ fn the_validated_set_is_capped_and_resolution_frees_room() {
     assert!(all_validated(&conn, &eid, &fresh).unwrap());
     assert!(!all_validated(&conn, &eid, &full[..1]).unwrap());
     assert_eq!(held(&conn), cap as i64);
+}
+
+fn voter_row(tag: u8, voter: u8, cast_at: u64) -> ValidatedIn {
+    ([tag; 32], [voter; 32], cast_at)
+}
+
+fn validated_of(conn: &rusqlite::Connection, voter: u8) -> Vec<u8> {
+    let mut stmt = conn
+        .prepare("SELECT pkg_digest FROM validated WHERE voter_id = ?1 ORDER BY seq")
+        .unwrap();
+    stmt.query_map([[voter; 32].as_slice()], |r| r.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .map(|d| d.unwrap()[0])
+        .collect()
+}
+
+/// SPEC.md "Admission-time complaints": a voter keeps its K = 4 most recently validated packages,
+/// one more evicts the least recent and a re-validation refreshes one without a new row, so one
+/// voter's revotes never fill a backstop that other voters still fit.
+#[test]
+fn the_validated_set_keeps_k_per_voter_and_evicts_the_least_recent() {
+    assert_eq!(VALIDATED_PER_VOTER, 4);
+    assert_eq!(validated_cap(1 << 15), VALIDATED_PER_VOTER << 15);
+    let dir = tmpdir("validated_per_voter");
+    let eid = [9u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    let cap = VALIDATED_PER_VOTER + 1;
+    let record = |conn: &mut rusqlite::Connection, rows: &[ValidatedIn]| {
+        let tx = conn.transaction().unwrap();
+        record_validated(&tx, &eid, rows, cap)?;
+        tx.commit().unwrap();
+        Ok::<_, StoreError>(())
+    };
+    let v = 1u8;
+    record(
+        &mut conn,
+        &[1, 2, 3, 4].map(|t| voter_row(t, v, u64::from(t))),
+    )
+    .unwrap();
+    assert_eq!(validated_of(&conn, v), vec![1, 2, 3, 4]);
+    record(&mut conn, &[voter_row(1, v, 1)]).unwrap();
+    assert_eq!(
+        validated_of(&conn, v),
+        vec![2, 3, 4, 1],
+        "1 refreshed, no new row"
+    );
+    record(&mut conn, &[voter_row(5, v, 5)]).unwrap();
+    assert_eq!(validated_of(&conn, v), vec![3, 4, 1, 5], "2 evicted");
+    // An older cast_at validated last is still the most recent.
+    record(&mut conn, &[voter_row(6, v, 0)]).unwrap();
+    assert_eq!(validated_of(&conn, v), vec![4, 1, 5, 6]);
+    // Many revotes of one voter, in one offer and in many, take K rows only.
+    let many: Vec<ValidatedIn> = (10..40).map(|t| voter_row(t, v, 9)).collect();
+    record(&mut conn, &many).unwrap();
+    for t in 40..60 {
+        record(&mut conn, &[voter_row(t, v, 9)]).unwrap();
+    }
+    assert_eq!(validated_of(&conn, v), vec![56, 57, 58, 59]);
+    record(&mut conn, &[voter_row(100, 2, 0)]).unwrap();
+    assert!(matches!(
+        record(&mut conn, &[voter_row(101, 3, 0)]),
+        Err(StoreError::ValidatedFull { .. })
+    ));
+    assert!(validated_of(&conn, 3).is_empty(), "rolled back");
+}
+
+/// SPEC.md "Ballot order": a commit, by `BatchCommitted` or by catch-up, drops its voters'
+/// validated packages cast no later than the committed one, the committed one included.
+#[test]
+fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
+    let dir = tmpdir("validated_commit");
+    let eid = [10u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    let tx = conn.transaction().unwrap();
+    let rows = [
+        voter_row(1, 1, 10),
+        voter_row(2, 1, 20),
+        voter_row(3, 1, 30),
+        voter_row(4, 2, 5),
+        voter_row(5, 3, 7),
+    ];
+    record_validated(&tx, &eid, &rows, u64::MAX).unwrap();
+    tx.commit().unwrap();
+    let row = |tag: u8, voter: u8, cast_at: u64| PackageRow {
+        digest: [tag; 32],
+        voter_id: [voter; 32],
+        nonce: Some([tag; 32]),
+        cast_at,
+        bytes: vec![tag; 8],
+    };
+    // Voter 1's package 2 commits: 1 and 2 go, the newer 3 stays.
+    let genesis = [0xAA; 32];
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &genesis,
+        &[0xD0; 32],
+        &[row(2, 1, 20)],
+        u32::MAX,
+    )
+    .unwrap();
+    assert!(mark_committed(&mut conn, &eid, 0, &[0xD0; 32], &[0xE0; 32]).unwrap());
+    assert_eq!(validated_of(&conn, 1), vec![3]);
+    // By catch-up, another package of voter 2 cast later; voter 3's cast earlier keeps 5.
+    let cert = wardens_protocol::batch::CustodyCertificate {
+        election_id: eid,
+        batch_no: 1,
+        prev_head: [0xE0; 32],
+        d_b: [0xD1; 32],
+        k: 2,
+        acks: vec![],
+    };
+    let entry = wardens_protocol::batch::LogEntryInfo {
+        batch_no: 1,
+        prev_head: [0xE0; 32],
+        d_b: [0xD1; 32],
+        k: 2,
+        cert,
+        log_head: [0xE1; 32],
+    };
+    store_committed(
+        &mut conn,
+        &eid,
+        &entry,
+        &[row(8, 2, 6), row(9, 3, 6)],
+        u32::MAX,
+    )
+    .unwrap();
+    assert!(validated_of(&conn, 2).is_empty());
+    assert_eq!(validated_of(&conn, 3), vec![5]);
+    assert!(all_validated(&conn, &eid, &[[3; 32], [5; 32]]).unwrap());
 }
