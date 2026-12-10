@@ -160,15 +160,24 @@ impl EmailOtp {
             let mut st = self.lock();
             if !listed && !st.entries.contains_key(&email) {
                 if st.unlisted >= MAX_UNLISTED {
+                    // Only a phantom that equals a fresh entry may go; with none, answer as a
+                    // listed address at its cap would (SPEC section 12.5).
+                    let window = self.config.send_window;
                     let victim = st
                         .entries
                         .iter()
-                        .find(|(_, e)| !e.listed)
+                        .filter(|(_, e)| {
+                            !e.listed
+                                && e.last_sent.is_none_or(|t| t.saturating_add(window) <= now)
+                                && e.pending.as_ref().is_none_or(|p| now >= p.expires)
+                        })
+                        .min_by_key(|(_, e)| e.last_sent)
                         .map(|(k, _)| k.clone());
-                    if let Some(k) = victim {
-                        st.entries.remove(&k);
-                        st.unlisted -= 1;
-                    }
+                    let Some(k) = victim else {
+                        return Err(Denied::TooManyAttempts);
+                    };
+                    st.entries.remove(&k);
+                    st.unlisted -= 1;
                 }
                 st.unlisted += 1;
             }
@@ -599,15 +608,50 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unlisted_phantoms_are_bounded() {
-        let (otp, _, _) = setup();
-        for i in 0..MAX_UNLISTED + 50 {
-            otp.send_code(&format!("u{i}@example.org")).unwrap();
+    fn fill_phantoms(otp: &EmailOtp) {
+        for i in 0..MAX_UNLISTED {
+            // the last one is refused once the candidates hold slots
+            let _ = otp.send_code(&format!("u{i}@example.org"));
         }
+    }
+
+    #[test]
+    fn unlisted_phantoms_are_bounded_and_only_lapsed_ones_are_evicted() {
+        let (otp, _, clock) = setup();
+        fill_phantoms(&otp);
+        // all live: a new unlisted address is refused like a listed one at its cap
+        assert_eq!(
+            otp.send_code("eve@example.org"),
+            Err(Denied::TooManyAttempts)
+        );
+        assert_eq!(otp.lock().entries.len(), MAX_UNLISTED);
+        // once their window lapsed the oldest make room
+        clock.advance(DEFAULT_SEND_WINDOW);
+        otp.send_code("eve@example.org").unwrap();
         let st = otp.lock();
         assert_eq!(st.unlisted, MAX_UNLISTED);
         assert_eq!(st.entries.len(), MAX_UNLISTED);
+    }
+
+    #[test]
+    fn a_phantom_flood_does_not_split_listed_from_unlisted_candidates() {
+        // the attacker sends 5 codes to each candidate, floods, then sends a sixth.
+        let cfg = OtpConfig {
+            cooldown: Duration::from_secs(1),
+            ..OtpConfig::default()
+        };
+        let (otp, _, clock) = setup_with(cfg);
+        let cands = ["bob@example.org", "ghost@example.org"];
+        for _ in 0..5 {
+            for c in cands {
+                otp.send_code(c).unwrap();
+            }
+            clock.advance(Duration::from_secs(2));
+        }
+        fill_phantoms(&otp);
+        let answers: Vec<_> = cands.iter().map(|c| otp.send_code(c)).collect();
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(answers[0], Err(Denied::TooManyAttempts));
     }
 
     #[test]
