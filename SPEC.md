@@ -1566,10 +1566,12 @@ cost 3, validly proved for weight 3, is refused (`InvalidProof`). The complaint 
 
 Aggregate openings carry no capacity rule and no proof; the voter cap `N` bounds the counted set
 ([Voter cap](#53-voter-cap)), at most the wardens' `MAX_CENSUS`. A warden's partial still costs one
-re-decapsulation and one re-derivation of `r` for every counted package, about 0.75 ms each, run
-on up to `MAX_PROOF_THREADS` (32) threads, fewer on a machine with fewer cores; each thread sums its
-own openings and the parts are merged. `tally_deadline` MUST therefore cover
-`N × 0.75 ms / threads` plus the close and freeze: about 12.5 CPU-minutes for `N` = 10^6.
+re-decapsulation and one re-derivation of `r` for every counted package, about 0.73 ms each
+(`check_share`) and about 1.44 ms of warden CPU per counted package over the whole tally as measured
+end to end (BENCHMARK.md), run on up to `MAX_PROOF_THREADS` (32) threads, fewer on a machine with
+fewer cores; each thread sums its own openings and the parts are merged. `tally_deadline` MUST
+therefore cover `N × 1.5 ms / threads` plus the close and freeze: about 24 CPU-minutes for
+`N` = 10^6.
 
 ## 10. Proven complaints
 
@@ -1629,11 +1631,11 @@ witness code with a fixed shape that does not branch on secrets (`crates/wardens
 
 ### 10.3 Complaint proof cost
 
-Complaint proof cost (`crates/wardens-complaint/README.md`, one complaint per proof):
+Complaint proof cost (BENCHMARK.md, one complaint per proof):
 
 | Profile | Prove, 1 thread / 32 threads | Verify, first / cached setup | Proof | Peak RSS | Conjectured / proven bits |
 |---|---|---|---|---|---|
-| P16, 45 queries, 14-bit batch PoW | 0.93 to 0.99 s / 0.24 s | about 23 ms / 13 to 16 ms | 2.44 MB | 0.57 GB | 107.06 / 100.48 |
+| P16, 45 queries, 14-bit batch PoW | 0.89 to 0.90 s / 0.19 s | about 30 ms / 8 to 10 ms | 2.44 MB | 0.57 to 0.61 GB | 107.06 / 100.48 |
 
 ### 10.4 Resolution at admission
 
@@ -2037,7 +2039,7 @@ residual bound under [Proven complaints](#10-proven-complaints).
   exclusion set with θ reports.
 - `report_timeout` MUST exceed the time the slowest healthy warden needs to report, or every close
   freezes with only the θ fastest reports and spends the ν − θ margin of the tally. A warden that
-  must open its packages at the close (one that was down) needs about 0.75 ms per package and core
+  must open its packages at the close (one that was down) needs about 0.73 ms per package and core
   ([Lattice code](#142-lattice-code)), so for 10^5 or more packages per warden raise
   `--report-timeout-secs` above 30 s.
 
@@ -2074,7 +2076,10 @@ which the hub stores and wardens do not).
 Wardens store the packages only. The hub stores every envelope (package, voter key and signature,
 and the CSP signature in CSP mode) and, in a verified election, every ballot proof: about 0.6 MB
 more per ballot at ν = 5 and 8 fields ([Measured numbers](#143-measured-numbers)), about ten times
-the package.
+the package. On disk (SQLite, after the close, ν = 5, 8 fields) an unverified election takes about
+63 KB per ballot at the hub and 58 KB at each warden: 1,100,073 ballots took 69.7 GB at the hub and
+63.8 GB at each warden, and each database wrote about 2.3 times its final size (WAL, then
+checkpoint).
 
 ### 14.2 Lattice code
 
@@ -2083,34 +2088,39 @@ load, release build):
 
 | Operation | Time |
 |---|---|
-| `expand_r`, one opening (4,608 coefficients, 127 thresholds scanned each) | about 0.61 ms |
-| `commit`, given `r` | 0.145 ms |
-| `check`: expand, commit and compare, one warden's package | 0.74 to 0.77 ms |
-| `Matrix::for_election` | about 0.43 ms |
-| `OpeningSum::add` | 0.025 ms |
-| `check_aggregate` | 0.136 ms |
+| `expand_r`, one opening (4,608 coefficients, 127 thresholds scanned each) | 0.58 ms |
+| `commit`, given `r` | 0.139 ms |
+| `check`: expand, commit and compare, one warden's package | 0.72 ms |
+| `check_share`: decapsulate, derive the seed and `check` | 0.73 ms |
+| `Matrix::for_election` | 0.41 ms |
+| `OpeningSum::add` | 0.016 ms |
+| `CommitmentSum::add` | 0.001 to 0.002 ms |
+| `check_aggregate` | 0.131 ms |
+| `build_package`, the voter's whole package | 0.73·ν ms (3.65 ms at ν = 5, 11.7 ms at ν = 16) |
 
 What that means:
 
 - A voter at ν = 16 spends about 12 ms of native time on its 16 openings.
-- A warden spends about 0.75 ms per counted package at the tally, most of it `expand_r`: it
-  re-decapsulates its own slot of the package and re-derives `r` (no per-package secret is stored),
-  and reading, opening and summing run as a pipeline. At 10^6 counted packages that is about 12 to
-  13 CPU-minutes, spread over the cores it has. The custody check costs the same `check` plus one
+- A warden's `check_share` of a counted package at the tally costs about 0.73 ms, most of it
+  `expand_r`: it re-decapsulates its own slot of the package and re-derives `r` (no per-package
+  secret is stored), and reading, opening and summing run as a pipeline. Measured end to end the
+  whole tally costs a warden about 1.44 ms of CPU per counted package, about 24 CPU-minutes at
+  10^6, spread over the cores it has. The custody check costs the same `check` plus one
   decapsulation per package.
 - The hub keeps running commitment sums of the whole log, updated in each commit, and at the close
   subtracts the superseded and excluded packages, so its close costs one pass over those packages
   only (about 7.5 ms at 4,200 packages). Every verifier rebuilds the sums from the log, one package
   at a time. Each then runs one `check_aggregate` per published partial, about 0.1 ms.
-- A ballot proof verifies in 1.6 to 2.7 ms on one thread, 2.26 ms at ν = 5 and 8 fields. Proof
-  verification alone allows about 440 ballots per second per core there; the voter's ML-DSA
-  signature and the parse, and at a warden the custody check, lower the admission rate
-  (BENCHMARK.md).
-- Proving a ballot of 8 fields takes 164 ms natively and about 350 to 440 ms in WASM at ν = 5, and
-  526 ms and about 0.9 to 1.0 s at ν = 16 (one thread, warm).
-- SLH-DSA signing is slow by design: a warden signs once per batch, whatever the batch size, and the hub
-  handles the batches of one election one at a time, so the throughput of one election is roughly the
-  batch size divided by the ack latency.
+- A ballot proof verifies in 2.2 to 3.7 ms on one thread, about 2.4 ms at ν = 5 and 8 fields. Proof
+  verification alone allows about 420 ballots per second per thread there; with the voter's ML-DSA
+  signature (0.08 ms) and the parse, the hub's admission check runs at 400 envelopes per second on
+  one thread and about 5,800 on 32 threads (BENCHMARK.md). At a warden the custody check adds
+  0.73 ms per package.
+- Proving a ballot of 8 fields takes 161 ms natively and about 275 ms in WASM at ν = 5, and 513 ms
+  and about 0.9 s at ν = 16 (one thread, warm).
+- SLH-DSA signing (about 100 ms) is slow by design: a warden signs once per batch, whatever the
+  batch size, and the hub handles the batches of one election one at a time, so the throughput of
+  one election is roughly the batch size divided by the ack latency.
 
 `wardens-sim run` writes a report for each run with the package size, the warden open time, one
 `check_aggregate` over the sums of 1,000 packages, the machine details and the database sizes before
@@ -2119,25 +2129,26 @@ and after the close; [README.md](README.md#running-the-simulator) gives the comm
 ### 14.3 Measured numbers
 
 AMD Ryzen 9 9950X3D (16 cores, 32 threads), rustc 1.99.1, release build, Node 22 (V8, simd128) for
-WASM. The proving and verifying rows run on one thread; the ballot rows come from
-`scripts/wasm-bench.sh ballot 3 <nu> <theta> 8` (`n` 8, `L` 2, warm runs). The ballot proof uses
-the P16x4 profile ([STARK security](#11-stark-security)).
+WASM. The proving and verifying rows run on one thread; the ballot rows use the `bench` fixture of
+`scripts/wasm-bench.sh` at `n` 8 (`L` 2), warm medians of three Node processes (BENCHMARK.md). The
+ballot proof uses the P16x4 profile ([STARK security](#11-stark-security)).
 
 | ν / θ | Native prove | WASM prove | WASM memory | Proof | Native verify |
 |---|---|---|---|---|---|
-| 5 / 3 | 164 ms | about 350 to 440 ms | 56 MB | about 600 KB | 2.26 ms |
-| 16 / 9 | 526 ms | about 0.9 to 1.0 s | 153 MB | about 627 KB | BENCHMARK.md |
+| 5 / 3 | 161 ms | about 275 ms (cold 336 ms) | 53 MB | about 602 KB | 2.5 ms |
+| 16 / 9 | 513 ms | about 0.9 s (cold 1.0 s) | 146 MB | about 627 KB | 2.8 ms |
 
 The WASM figures are inside the browser budget, 15 s cold and 1 GiB (`WASM_BENCH_MAX_MEM_BYTES`), by
 a wide margin. Native prove includes the commitment check of every warden.
 
-Larger ballots (`scripts/fields-bench.sh`). "Heavy" is a voter cap of 10^6, values 0 to 15, cost
-exponent 3, weighted with `max_weight = 2^32 − 1`: one lane per field. "Approval" is 64 approval
-fields, unweighted, voter cap 10^6, in 22 lanes. At ν = 5 a heavy ballot of 24 fields has a proof of
-about 700 KB and an approval ballot of 64 fields one of about 656 KB. The largest honest proof
-measured is 1,815,897 bytes (64 fields of 20-bit values at ν = θ = 16, 22 lanes), under half of
-`MAX_PROOF_BYTES`. Prove and verify times of these shapes are in BENCHMARK.md. `unique_values` adds
-`n(n−1)/2` columns: at 32 fields, the cap, 496.
+Larger ballots (BENCHMARK.md). "Heavy" is a voter cap of 10^6, values 0 to 15, cost exponent 3,
+weighted with `max_weight = 2^32 − 1`: one lane per field. "Approval" is 64 approval fields,
+unweighted, voter cap 10^6, in 22 lanes. At ν = 5 a heavy ballot of 24 fields has a proof of about
+695 KB and an approval ballot of 64 fields one of about 652 KB; 64 approval fields at ν = θ = 16
+give about 795 KB. The largest honest proof measured is 959,225 bytes (32 ranked fields with
+`unique_values` at ν = 16), under a quarter of `MAX_PROOF_BYTES`. Prove time grows with ν far more
+than with the fields: one thread proves 1 to 64 approval fields in 155 to 182 ms at ν = 5 and 498 to
+547 ms at ν = 16. `unique_values` adds `n(n−1)/2` columns: at 32 fields, the cap, 496.
 
 End to end (`crates/wardens-e2e-verified/tests/bench.rs`, an ignored test: `cargo test --release -p wardens-e2e-verified --test bench --
 --ignored --nocapture`), a hub and ν warden nodes in one process on 32 threads, 1000 proved ballots
@@ -2145,8 +2156,8 @@ of weight 1 admitted in batches of 50, close request to `Finished` with the resu
 
 | ν / θ | Close to result |
 |---|---|
-| 5 / 3 | 0.72 to 0.82 s |
-| 16 / 9 | 1.60 to 1.66 s |
+| 5 / 3 | 0.62 to 0.72 s |
+| 16 / 9 | 1.66 to 1.69 s |
 
 The hub's tick is 200 ms and the test polls every 100 ms, so the figures carry up to a few hundred
 milliseconds of timer granularity.
@@ -2156,27 +2167,37 @@ The same test then checks one receipt both ways on the finished election, over l
 
 | ν / θ | Light check: download, time | Full check (no ballot proofs): download, time |
 |---|---|---|
-| 5 / 3 | 220,252 bytes, 3 ms | 63,944,703 bytes, 101 ms |
-| 16 / 9 | 664,814 bytes, 8 ms | 192,648,715 bytes, 199 ms |
+| 5 / 3 | 220,252 bytes, 3 ms | 63,944,703 bytes, 127 to 173 ms |
+| 16 / 9 | 664,812 bytes, 8 to 10 ms | 192,648,714 bytes, 240 to 284 ms |
 
-The full check grows by about 64 KB per ballot at ν = 5 (about 64 GB at 10^6 ballots); the light
-check grows only by its Merkle path, 32 bytes per doubling (20 digests at 10^6, about 221 KB in
-all). Most of it is the partials, the r acks and the ν commitment sums. Building the counted-set
+At 20,000 ballots (ν = 5) the light check downloads 220,487 bytes in 4 ms and the full check 1.28 GB
+in 2.8 s. The full check grows by about 64 KB per ballot at ν = 5 (about 64 GB at 10^6 ballots); the
+light check grows only by its Merkle path, 32 bytes per doubling (20 digests at 10^6, about 221 KB
+in all). Most of it is the partials, the r acks and the ν commitment sums. Building the counted-set
 tree over 10^6 digests takes 245 ms on one thread, and a path is built and checked in under 10 µs
 (`crates/wardens-protocol/tests/counted.rs`, an ignored test).
 
+End to end on one machine, unverified, ν = 5, 8 fields (BENCHMARK.md): an election of 10^6 voters
+(1,100,073 ballots with 10 % revotes) ingested in 35.5 minutes, 517 ballots per second on average
+(the hub handles one election's batches one at a time, and the rate fell from about 770 to 380 per
+second as the six databases on one disk grew), reached `Finished` 300 s after the close and passed
+`verify_election`, which downloaded 131 GB in 126 s with 1.2 GB of memory. The hub peaked at 1.6 GB
+of RSS and each warden under 0.9 GB. At the tally each warden spends 1.44 ms of CPU per counted
+ballot. At ν = 16 the hub forwards about 3.2 MB per ballot to its wardens and spends about 17 ms of
+CPU per ballot; 100,000 voters ingested at 74 ballots per second with all 17 databases on one disk.
+
 Complaint proofs, `complaint-bench` (P16 with 45 queries and a 14-bit batch proof of work, median
-of 3, one proof each):
+of three processes of five proofs each):
 
 | Kind | Prove, 1 thread / 32 threads | Verify | Proof | Peak RSS, 1 / 32 threads |
 |---|---|---|---|---|
-| seed claim | 0.931 s / 0.238 s | 24 ms | 2.44 MB | 0.57 / 0.60 GB |
-| malformed claim | 0.985 s / 0.238 s | 23 ms | 2.44 MB | 0.57 / 0.60 GB |
+| seed claim | 0.893 s / 0.190 s | 30 ms | 2.44 MB | 0.58 / 0.61 GB |
+| malformed claim | 0.901 s / 0.194 s | 29 ms | 2.44 MB | 0.57 / 0.60 GB |
 
 Verify is the first check of a statement; a process that already verified it reuses the setup and
-verifies in 13 to 16 ms. Both proofs verify with the vendored `p3-batch-stark`, which infers each
-instance's quotient degree once at setup instead of on every proof; proofs are byte-identical
-either way.
+verifies in 8 to 10 ms. Proving scales to the 16 physical cores (0.184 s on 16 threads) and no
+further. Both proofs verify with the vendored `p3-batch-stark`, which infers each instance's
+quotient degree once at setup instead of on every proof; proofs are byte-identical either way.
 
 ## 15. Trust model and limits
 
@@ -2487,11 +2508,11 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   custody offer over 8 MiB travels in chunks (below). Catch-up fetches one batch per request; only
   the log itself is fetched whole (above). The proof cap bounds what decoding a proof can build
   ([STARK security](#11-stark-security), "Untrusted input").
-- A warden re-opens the counted set at the tally, about 0.75 ms per package and core (10^6
-  packages: about 12.5 CPU-minutes, spread over its cores). The hub keeps the commitment sums of
-  the whole log as it commits batches and, at the close, reads again only the superseded and
-  excluded packages to subtract them, during which that election's hub worker handles no other
-  command (its queue holds 1,024; a full queue answers `Busy`). Every verifier adds up the
+- A warden re-opens the counted set at the tally, about 1.44 ms of CPU per counted package as
+  measured end to end (10^6 packages: about 24 CPU-minutes, spread over its cores). The hub keeps
+  the commitment sums of the whole log as it commits batches and, at the close, reads again only the
+  superseded and excluded packages to subtract them, during which that election's hub worker handles
+  no other command (its queue holds 1,024; a full queue answers `Busy`). Every verifier adds up the
   commitments itself, streaming through the log: one read of every logged package (183 GB at 10^6
   voters, ν = 16, 16 fields). The only bound on a sum is `tally_deadline`.
 - Large messages travel in chunks of 8 MiB (`CHUNK_BYTES`) under one frame id, one open transfer per
