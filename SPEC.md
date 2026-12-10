@@ -2441,10 +2441,13 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` build large responses and share 2
   seats; a request that finds none free within `--batch-queue-wait-ms` gets `Busy`. Without those
   seats, unauthenticated reads could stall every election on the hub, not only slow it. A response
-  keeps its seat until it is written (in 64 KiB frames) or its client goes away; one not written
-  within `heavy_write_timeout` (10 s) plus its size at `heavy_write_rate` (1 MiB/s) is cut off and
-  its seat and bytes freed. So clients that stop reading hold at most 2 responses at once, each for
-  a bounded time, and the next reader gets `Busy`.
+  keeps its seat until it is written (in 64 KiB frames, each a copy, so a frame the connection
+  still holds keeps 64 KiB, not the response) or its client goes away; one not written within
+  `heavy_write_timeout` (10 s) plus its size at `heavy_write_rate` (1 MiB/s) is cut off: its seat,
+  its encoded bytes and its queued frame are freed together, and the response ends in an error,
+  so the connection closes when it is next written to. So clients that stop reading hold at most
+  2 responses at once, each for a bounded time and then only the frame its connection took, and
+  the next reader gets `Busy`.
 - Every batch, in every election, takes at most 48 MiB of envelopes with framing
   (`MAX_BATCH_BYTES`), so its catch-up response stays under 64 MiB; `Sequencer::submit_batches`
   splits a larger submission. At ν = 16 and 16 fields that is about 260 packages without proofs.
