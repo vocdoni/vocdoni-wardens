@@ -67,7 +67,7 @@ async fn reused_nonce_in_a_replacement_of_the_pending_batch_is_refused() {
     let victim = h.ballot(0, &[1]);
     let r = h
         .node
-        .handle_push(h.offer(0, h.head, &[victim.clone()]))
+        .handle_push(h.offer(0, h.head, std::slice::from_ref(&victim)))
         .await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
     let other = h.ballot(0, &[0]);
