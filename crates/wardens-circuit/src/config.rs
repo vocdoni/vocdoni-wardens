@@ -88,7 +88,9 @@ const _: () = assert!(
 pub const NUM_RANDOM_CODEWORDS: usize = 2;
 pub const SALT_ELEMS: usize = 2;
 /// The hiding budget needs `height >= 2 * (queries + 2 * opening points)` per table: 100 for
-/// the ballot's 46 queries.
+/// the ballot's 46 queries. With 4-to-1 folding each query also opens 3 sibling values of the
+/// combined codeword; the random codewords mask them (about 376 equations on 512 unknowns at
+/// 128 rows).
 pub const MIN_TABLE_HEIGHT: usize = 128;
 
 /// Seed of the public setup config. Preprocessed traces are public and the verifier must
@@ -361,7 +363,7 @@ mod tests {
     use rand::rngs::StdRng;
     use wardens_ballot::mode::{BallotMode, MAX_UNIQUE_FIELDS};
     use wardens_ballot::params::{PolicyError, StarkElectionParams};
-    use wardens_ballot::testing::fixture;
+    use wardens_ballot::testing::{fixture, fixture_with_census};
     use wardens_crypto::lattice::Matrix;
 
     use super::*;
@@ -374,7 +376,8 @@ mod tests {
     /// Shapes (ν, θ, n, max_weight, L): the bound grows worse with the largest height, the summed
     /// widths, the constraint and interaction counts and the quotient degree, all monotone in ν,
     /// θ, L and n. These reach every T_ntt and T_prod height step (ν = 7, 8, 9, 14, 15), the
-    /// widest T_prod (θ = 16, L = 24) and the widest T_ballots (n = 32 unique, n = 64).
+    /// widest T_prod (θ = 16, L = 24) and the widest T_ballots with `mode` (n = 32 unique, n = 64);
+    /// `wide_shapes` adds the policy-sized ones.
     const SHAPES: [(u8, u8, u8, u64, u8); 20] = [
         (1, 1, 1, 1 << 30, 1),
         (5, 3, 2, 1 << 30, 2),
@@ -398,6 +401,36 @@ mod tests {
         (16, 16, 64, 1 << 10, 22),
     ];
 
+    /// Policy-sized widest shapes at ν = θ = 16: 20-bit values with two decompositions, a 62-bit
+    /// cost range, 64 fields, e = 1 and 2, a weighted 24-lane statement and the unique and
+    /// approval extremes. Here the T_ballot is about 3.5 times wider than with `mode`.
+    /// (mode, max_weight, census, lanes)
+    fn wide_shapes() -> Vec<(BallotMode, u64, u32, u8)> {
+        let wide = |num_fields: u8, max_value: u64, unique_values: bool, e: u8, weighted: bool| {
+            BallotMode {
+                num_fields,
+                min_value: 0,
+                max_value,
+                unique_values,
+                cost_exponent: e,
+                max_value_sum: (1 << 62) - 1,
+                min_value_sum: 0,
+                cost_from_weight: false,
+                weighted,
+            }
+        };
+        let v20 = (1 << 20) - 2;
+        vec![
+            (wide(64, v20, false, 1, false), 1, 1, 22),
+            (wide(48, v20, false, 1, false), 1, 4, 24),
+            (wide(32, v20, true, 1, false), 1, 4, 16),
+            (wide(64, v20, false, 2, false), 1, 1, 22),
+            (wide(48, v20, false, 2, true), 1, 4, 24),
+            (wide(64, 1, false, 1, false), 1, 1, 2),
+            (wide(32, 31, true, 1, false), 1, 4, 4),
+        ]
+    }
+
     /// At census 4, 38-bit slots (63 · 2^30) leave one slot per lane, so `L = n`; 28-bit slots
     /// (63 · 2^20) leave two. Up to 32 fields take `unique_values`, its largest shape.
     fn mode(num_fields: u8) -> BallotMode {
@@ -417,7 +450,18 @@ mod tests {
     /// The measured instance of the statement's setup: degree and quotient chunks from the AIRs
     /// and the lookups the setup packed.
     fn instance(nu: u8, theta: u8, n: u8, max_weight: u64, lanes: u8) -> Instance {
-        let f = fixture(nu, theta, mode(n), max_weight, 4, 1);
+        instance_of(nu, theta, mode(n), max_weight, 4, lanes)
+    }
+
+    fn instance_of(
+        nu: u8,
+        theta: u8,
+        mode: BallotMode,
+        max_weight: u64,
+        census: u32,
+        lanes: u8,
+    ) -> Instance {
+        let f = fixture_with_census(nu, theta, mode, max_weight, census as usize, census, 1);
         assert_eq!(f.policy.packing().lanes, lanes);
         let s = ElectionCircuit::setup(&f.policy, f.matrix.clone()).unwrap();
         let st = &s.statement;
@@ -467,11 +511,20 @@ mod tests {
             ..regime
         };
         let mut fewer_fails = false;
-        for (nu, theta, n, max_weight, lanes) in SHAPES {
-            let i = instance(nu, theta, n, max_weight, lanes);
+        let mut cases: Vec<(String, Instance)> = SHAPES
+            .iter()
+            .map(|&(nu, theta, n, w, l)| {
+                (format!("{nu}/{theta}/n{n}"), instance(nu, theta, n, w, l))
+            })
+            .collect();
+        for (k, (m, w, census, lanes)) in wide_shapes().into_iter().enumerate() {
+            let label = format!("wide{k}/n{}/e{}", m.num_fields, m.cost_exponent);
+            cases.push((label, instance_of(16, 16, m, w, census, lanes)));
+        }
+        for (label, i) in cases {
             let (conj, ldr, conj_by, ldr_by, logup) = bounds(&regime, &grinding, &i);
             eprintln!(
-                "{name} nu={nu} theta={theta} n={n} L={lanes}: conj {conj:.2} (binding {conj_by}), \
+                "{name} {label}: conj {conj:.2} (binding {conj_by}), \
                  proven ldr {ldr:.2} (binding {ldr_by}), logup {logup:.2}; {} constraints, \
                  {} batched, 2^{} rows, {} interactions of width <= {}",
                 i.air.num_constraints,
@@ -480,13 +533,10 @@ mod tests {
                 i.logup.num_interactions,
                 i.logup.max_message_width,
             );
-            assert!(
-                conj >= 100.0,
-                "{name} {nu}/{theta}/n{n}: conjectured {conj}"
-            );
+            assert!(conj >= 100.0, "{name} {label}: conjectured {conj}");
             assert!(
                 ldr >= MIN_PROVEN_LDR_BITS,
-                "{name} {nu}/{theta}/n{n}: proven {ldr} < {MIN_PROVEN_LDR_BITS}"
+                "{name} {label}: proven {ldr} < {MIN_PROVEN_LDR_BITS}"
             );
             let (conj, ldr, ..) = bounds(&fewer, &grinding, &i);
             fewer_fails |= !passes(conj, ldr);

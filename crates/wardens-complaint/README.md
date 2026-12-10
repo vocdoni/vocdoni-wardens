@@ -247,7 +247,7 @@ proof must be zero knowledge on its own:
 
 ## Wire format
 
-`COMPLAINT_PROOF_VERSION (0xC5) || postcard(BatchProof)`, never a ballot version (`0xB4`); the ballot
+`COMPLAINT_PROOF_VERSION (0xC5) || postcard(BatchProof)`, never a ballot version (`0xB5`); the ballot
 rules digest names it (`wardens_ballot::params::PROOF_SUITE[1]`). The 4 MiB cap applies before decoding (a complaint blob, claim and proof, is capped at 4 MiB + 33 bytes
 in `wardens_protocol::wire`); any
 other version, trailing or missing bytes, and
@@ -305,7 +305,7 @@ constraints in the prover, which panics first.
   ballot opens.
 - Bits: `security_report_meets_thresholds` computes both relations from the real AIRs, the setup's
   packed lookups and the deployed grinding, asserts finite conjectured `≥ 100` and proven list-decoding
-  `≥ 59` bits, checks the measured quotient chunks against a proof's, and fails with one FRI query fewer;
+  `≥ 100` bits, checks the measured quotient chunks against a proof's, and fails with one FRI query fewer;
   `complaint_keeps_100_bits` pins 100 proven bits at the 45 queries and the 14-bit PoW, and fails with a query or the PoW short. These are
   individual-proof classical estimates, not joint-extraction, election-wide or quantum guarantees.
 - A negative test per group, each with a kill test showing the cheat verifies once that group is off;
