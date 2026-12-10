@@ -94,6 +94,10 @@ fn reopen_sum(
                             .collect::<Result<Vec<_>, _>>()
                     })
                 });
+                #[cfg(feature = "test-hooks")]
+                if let Some(hook) = &core.hooks.reopen_chunk_read {
+                    hook(*eid);
+                }
                 let stop = read.is_err();
                 if bytes_tx.send(read).is_err() || stop {
                     return;
@@ -105,6 +109,9 @@ fn reopen_sum(
         let mut sum = OpeningSum::new(lanes);
         for read in bytes_rx {
             let bytes = read?;
+            // A chunk already started may finish, none starts after expiry or destruction, a
+            // prefetched one included (SPEC.md "Secret lifecycle").
+            core.check_seed_live(row)?;
             let parts: Vec<_> = bytes.chunks(bytes.len().div_ceil(threads).max(1)).collect();
             let sums = wardens_protocol::parallel::map(&parts, threads, |part| {
                 let mut sum = OpeningSum::new(lanes);

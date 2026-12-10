@@ -2362,7 +2362,10 @@ overwritten, fsynced and unlinked when the election has finished or failed after
 close, and in any case `MAX_TALLY_DEADLINE` (24 h) after its `end`; the destruction is recorded in
 the database before the file is erased, and the expiry runs on its own timer, apart from the
 election queues. No use of the seed starts after either point; a complaint proof already running
-may finish, and a prover reads the seed only once it holds a proving slot. A live election whose
+may finish, and a prover reads the seed only once it holds a proving slot. Openings at custody and
+at the tally go by chunks of packages (256 at the tally): a chunk already started may finish, and
+no chunk starts after either point, one read ahead before it included, so such a tally publishes
+nothing. A live election whose
 seed is missing or does not match its key gets no custody ack and no new freeze ack. The warden
 database holds only public data, so it does not use `secure_delete`.
 

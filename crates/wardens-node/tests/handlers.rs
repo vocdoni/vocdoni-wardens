@@ -1274,6 +1274,32 @@ mod hooks {
         (sum.s().to_vec(), r)
     }
 
+    /// SPEC.md "Secret lifecycle": no tally chunk starts after the seed is destroyed or
+    /// expired, a chunk the reader prefetched before that included; nothing is published.
+    #[tokio::test]
+    async fn a_chunk_prefetched_before_destruction_is_not_opened() {
+        let mut h = Harness::new("prefetch_expiry", election(&[0, 1, 2], 2, 2, 2, 2, 35));
+        h.ready().await;
+        let batch = vec![h.ballot(0, &[1, 2]), h.ballot(1, &[3, 4])];
+        h.commit(batch).await;
+        let mine = h.tally_start().await;
+        let set = h.freeze(&[mine]);
+        let db = h.dir.join(wardens_node::DB_FILE);
+        let hooks = NodeHooks {
+            reopen_chunk_read: Some(Arc::new(move |_| {
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .execute("UPDATE elections SET secrets_destroyed = 1", [])
+                    .unwrap();
+            })),
+            ..NodeHooks::default()
+        };
+        let h = with_hooks(h, hooks);
+        let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+        assert_eq!(err_code(r), ErrorCode::InvalidState);
+        assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
+    }
+
     #[tokio::test]
     async fn tamper_partial_fails_the_aggregate_check() {
         let hooks = NodeHooks {
