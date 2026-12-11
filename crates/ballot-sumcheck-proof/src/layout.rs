@@ -1,0 +1,410 @@
+//! Witness-vector layout (STATEMENT.md "Witness vector"). Every block starts at a multiple of
+//! its own power-of-two size, so a block's MLE is `w̃` with its prefix bits fixed to
+//! constants. The layout is a pure function of the policy and the profile; it is shared by
+//! prover and verifier.
+//!
+//! Bit-width helpers for `vlo`/`vhi`/`clo`/`chi` are reimplemented here, matching
+//! `wardens_circuit::tables::ballot::{value_bits, cost_bits}` exactly, so the crate does not
+//! depend on `wardens-circuit`.
+
+use wardens_ballot::mode::BallotMode;
+use wardens_ballot::params::StarkElectionParams;
+use wardens_crypto::lattice::{D, RANK};
+
+use crate::config::Profile;
+
+/// Aligned block of entries: base offset in `w`, number of live entries, power-of-two length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub offset: usize,
+    pub live: usize,
+    pub len: usize,
+}
+
+/// Bits per field of `v - min` and of `max - v` (STATEMENT.md §R-BAL). `max - min ≤ 1` takes
+/// no bit column; `max - min = 2^b - 1` needs only the lower decomposition.
+pub fn value_bits(mode: &BallotMode) -> (usize, usize) {
+    let d = mode.max_value.saturating_sub(mode.min_value);
+    let b = bitlen(d);
+    match d {
+        0 | 1 => (0, 0),
+        _ if d.checked_add(1).is_some_and(u64::is_power_of_two) => (b, 0),
+        _ => (b, b),
+    }
+}
+
+/// Bits of `cost - min_sum` and of `limit - cost` (STATEMENT.md §R-BAL).
+pub fn cost_bits(mode: &BallotMode, max_weight: u64) -> usize {
+    let limit = if mode.cost_from_weight {
+        max_weight
+    } else {
+        mode.max_value_sum
+    };
+    bitlen(limit.saturating_sub(mode.min_value_sum))
+}
+
+fn bitlen(x: u64) -> usize {
+    (u64::BITS - x.leading_zeros()) as usize
+}
+
+/// Smallest `2^k >= live`.
+pub fn pow2_ceil(live: usize) -> usize {
+    live.max(1).next_power_of_two()
+}
+
+/// Witness-vector layout for one policy and profile.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub profile: Profile,
+    pub nu: usize,
+    pub theta: usize,
+    pub lanes: usize,
+    pub n_fields: usize,
+    pub unique: bool,
+    pub lo_bits: usize,
+    pub hi_bits: usize,
+    pub cost_bits: usize,
+    pub e: u8,
+    /// `R` block: `18ν·256` live entries, must be power-of-two aligned.
+    pub r: Block,
+    pub a: Block,
+    pub v: Block,
+    pub vlo: Vec<Block>,
+    pub vhi: Vec<Block>,
+    pub p2: Option<Block>,
+    pub p3: Option<Block>,
+    pub dif: Option<Block>,
+    pub inv: Option<Block>,
+    pub s: Block,
+    pub mu: Block,
+    /// Mask block for the five Libra sumchecks (STATEMENT.md "Masks and zero knowledge").
+    pub g: Block,
+    /// Aligned random pad block (STATEMENT.md "Masks and zero knowledge"): queries plus PCS
+    /// opening points fit inside it.
+    pub padw: Block,
+    /// `h`'s HT block at the address of `MU` (STATEMENT.md "Lookup"). Live on the first 256.
+    pub ht: Block,
+    /// `h`'s aligned random block (same rule as `PADW` for `h`).
+    pub h_random: Block,
+    pub n: usize,
+}
+
+impl Layout {
+    /// Builds the layout from a validated policy. Returns `Err` if a mode option is unsupported
+    /// or the pad cannot fit the profile's queries and opening points.
+    pub fn new(p: &StarkElectionParams, profile: Profile) -> Result<Self, LayoutError> {
+        let nu = usize::from(p.wardens.nu);
+        let theta = usize::from(p.wardens.theta);
+        let lanes = usize::from(p.packing().lanes);
+        let n_fields = usize::from(p.mode.num_fields);
+        let unique = p.mode.unique_values;
+        let (lo_bits, hi_bits) = value_bits(&p.mode);
+        let cb = cost_bits(&p.mode, p.max_weight);
+        // Row `n_fields` is a pad in every ballot column (its block claim at σ_F is
+        // otherwise unmasked), so `bitlen(n_fields)` not `bitlen(n_fields − 1)`.
+        let fb = bitlen(n_fields as u64);
+        let fb_len = 1usize << fb;
+
+        let mut off = 0usize;
+        let r_live = nu.saturating_mul(RANK).saturating_mul(D);
+        let r_len = pow2_ceil(r_live);
+        off = align_up(off, r_len);
+        let r = Block {
+            offset: off,
+            live: r_live,
+            len: r_len,
+        };
+        off = r.offset + r.len;
+
+        let a_live = lanes.saturating_mul(theta.saturating_sub(1));
+        let a_len = pow2_ceil(a_live.saturating_add(1));
+        off = align_up(off, a_len);
+        let a = Block {
+            offset: off,
+            live: a_live,
+            len: a_len,
+        };
+        off = a.offset + a.len;
+
+        let v = place(&mut off, n_fields, fb_len);
+
+        let mut vlo = Vec::with_capacity(lo_bits);
+        for _ in 0..lo_bits {
+            vlo.push(place(&mut off, n_fields, fb_len));
+        }
+        let mut vhi = Vec::with_capacity(hi_bits);
+        for _ in 0..hi_bits {
+            vhi.push(place(&mut off, n_fields, fb_len));
+        }
+
+        let p2 = if p.mode.cost_exponent >= 2 {
+            Some(place(&mut off, n_fields, fb_len))
+        } else {
+            None
+        };
+        let p3 = if p.mode.cost_exponent == 3 {
+            Some(place(&mut off, n_fields, fb_len))
+        } else {
+            None
+        };
+
+        let (dif, inv) = if unique {
+            let pairs = n_fields.saturating_mul(n_fields.saturating_sub(1)) / 2;
+            // Ensure one pad row past the live entries so the block's claim at σ_P is masked.
+            let plen = pow2_ceil(pairs.saturating_add(1));
+            (
+                Some(place(&mut off, pairs, plen)),
+                Some(place(&mut off, pairs, plen)),
+            )
+        } else {
+            (None, None)
+        };
+
+        let s_live = 1usize.saturating_add(2usize.saturating_mul(cb));
+        let s_len = pow2_ceil(s_live.saturating_add(1));
+        let s = Block {
+            offset: {
+                off = align_up(off, s_len);
+                off
+            },
+            live: s_live,
+            len: s_len,
+        };
+        off = s.offset + s.len;
+
+        // MU: 256 live entries, 512 slots. HT (for h) sits at MU's address.
+        let mu_len = 512usize;
+        let mu_live = 256usize;
+        off = align_up(off, mu_len);
+        let mu = Block {
+            offset: off,
+            live: mu_live,
+            len: mu_len,
+        };
+        off = mu.offset + mu.len;
+        let ht = Block {
+            offset: mu.offset,
+            live: mu_live,
+            len: mu_len,
+        };
+
+        // G: Σ_ZC (s · 4 + 1) K-elements stored as two base halves. The five ZCs have
+        // variables (fb, pb, sb, ℓ_w, 9) and degree 4; concrete sizes depend on blocks that
+        // are picked below, so the pessimistic sum uses the full extent.
+        let pb = if unique {
+            bitlen(n_fields.saturating_mul(n_fields.saturating_sub(1)) as u64 / 2)
+        } else {
+            0
+        };
+        let sb = bitlen(s_len.saturating_sub(1) as u64);
+        // Use l_w as log2(current off + some upper bound); the final N is a power of two, so
+        // overshooting slightly is fine.
+        let g_live = 2 * (4 * fb + 1 + 4 * pb + 1 + 4 * sb + 1 + 4 * 17 + 1 + 4 * 9 + 1);
+        // One pad row past the live mask coefficients: the block's σ claim is masked.
+        let g_len = pow2_ceil(g_live.saturating_add(1));
+        off = align_up(off, g_len);
+        let g = Block {
+            offset: off,
+            live: g_live,
+            len: g_len,
+        };
+        off = g.offset + g.len;
+
+        // PADW: aligned random block. 256 is also the h-random block size; both must cover
+        // the backend's clear reveals plus the two opened points (STATEMENT.md "Zero
+        // knowledge", `Profile::w_reveals`).
+        let pad_min = profile.w_reveals().saturating_add(2);
+        let pad_len = pow2_ceil(pad_min.max(256));
+        off = align_up(off, pad_len);
+        let padw = Block {
+            offset: off,
+            live: 0,
+            len: pad_len,
+        };
+        off = padw.offset + padw.len;
+
+        let h_random = Block {
+            offset: padw.offset,
+            live: 0,
+            len: pad_len,
+        };
+
+        // Round N up to a power of two.
+        let n = pow2_ceil(off);
+        if pad_len < pad_min {
+            return Err(LayoutError::PadTooSmall);
+        }
+        // Every block opened at a point needs at least one pad past the live entries.
+        let opened: Vec<Block> = {
+            let mut bs = vec![r, a, v, s, mu, g];
+            bs.extend_from_slice(&vlo);
+            bs.extend_from_slice(&vhi);
+            bs.extend(p2);
+            bs.extend(p3);
+            bs.extend(dif);
+            bs.extend(inv);
+            bs
+        };
+        for b in &opened {
+            if b.len <= b.live {
+                return Err(LayoutError::BlockWithoutPad);
+            }
+        }
+        Ok(Self {
+            profile,
+            nu,
+            theta,
+            lanes,
+            n_fields,
+            unique,
+            lo_bits,
+            hi_bits,
+            cost_bits: cb,
+            e: p.mode.cost_exponent,
+            r,
+            a,
+            v,
+            vlo,
+            vhi,
+            p2,
+            p3,
+            dif,
+            inv,
+            s,
+            mu,
+            g,
+            padw,
+            ht,
+            h_random,
+            n,
+        })
+    }
+}
+
+/// Why a policy produced no layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LayoutError {
+    #[error("pad is smaller than the profile needs")]
+    PadTooSmall,
+    #[error("an opened block has no pad past its live entries")]
+    BlockWithoutPad,
+}
+
+fn place(off: &mut usize, live: usize, len: usize) -> Block {
+    *off = align_up(*off, len);
+    let b = Block {
+        offset: *off,
+        live,
+        len,
+    };
+    *off = b.offset + b.len;
+    b
+}
+
+fn align_up(x: usize, len: usize) -> usize {
+    let mask = len.saturating_sub(1);
+    (x.saturating_add(mask)) & !mask
+}
+
+#[cfg(test)]
+mod tests {
+    use wardens_ballot::mode::BallotMode;
+    use wardens_ballot::testing::fixture_with_census;
+
+    use super::*;
+    use crate::config::B16;
+
+    fn bench_policy() -> StarkElectionParams {
+        let mode = BallotMode {
+            num_fields: 8,
+            min_value: 0,
+            max_value: 3,
+            unique_values: false,
+            cost_exponent: 2,
+            max_value_sum: 72,
+            min_value_sum: 0,
+            cost_from_weight: false,
+            weighted: true,
+        };
+        fixture_with_census(5, 3, mode, 10, 6, 6, 1).policy.clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mode_builder(
+        n: u8,
+        max: u64,
+        min: u64,
+        unique: bool,
+        e: u8,
+        max_sum: u64,
+        min_sum: u64,
+        weighted: bool,
+        from_weight: bool,
+    ) -> BallotMode {
+        BallotMode {
+            num_fields: n,
+            min_value: min,
+            max_value: max,
+            unique_values: unique,
+            cost_exponent: e,
+            max_value_sum: max_sum,
+            min_value_sum: min_sum,
+            cost_from_weight: from_weight,
+            weighted,
+        }
+    }
+
+    #[test]
+    fn layout_covers_bench_fixture_both_profiles() {
+        let p = bench_policy();
+        for profile in crate::config::ALL_PROFILES {
+            let lay = Layout::new(&p, profile).expect(profile.name);
+            assert!(
+                lay.n.is_power_of_two(),
+                "{}: N must be power of two",
+                profile.name
+            );
+            assert!(
+                lay.r.len.is_power_of_two(),
+                "{}: R.len is power of two",
+                profile.name
+            );
+            assert_eq!(lay.r.offset, 0, "{}: R starts at zero", profile.name);
+            assert!(lay.padw.len >= profile.w_reveals() + 2);
+            // `HT` sits at the address of `MU` (STATEMENT.md "Lookup").
+            assert_eq!(lay.ht.offset, lay.mu.offset);
+        }
+    }
+
+    #[test]
+    fn value_bits_matches_the_statement_cases() {
+        // d = 0 and d = 1: no bit columns.
+        assert_eq!(
+            value_bits(&mode_builder(4, 0, 0, false, 1, 0, 0, false, false)),
+            (0, 0)
+        );
+        assert_eq!(
+            value_bits(&mode_builder(4, 1, 0, false, 1, 4, 0, false, false)),
+            (0, 0)
+        );
+        // d = 2^b - 1: only the lower decomposition.
+        assert_eq!(
+            value_bits(&mode_builder(4, 7, 0, false, 1, 28, 0, false, false)),
+            (3, 0)
+        );
+        // generic d: both.
+        assert_eq!(
+            value_bits(&mode_builder(4, 5, 0, false, 1, 20, 0, false, false)),
+            (3, 3)
+        );
+    }
+
+    #[test]
+    fn every_block_is_aligned_to_its_length() {
+        let p = bench_policy();
+        let lay = Layout::new(&p, B16).unwrap();
+        for b in [lay.r, lay.a, lay.v, lay.s, lay.mu, lay.g, lay.padw] {
+            assert_eq!(b.offset & b.len.saturating_sub(1), 0, "{b:?}");
+        }
+    }
+}

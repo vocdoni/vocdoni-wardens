@@ -162,6 +162,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "ballot-sumcheck-proof"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "getrandom 0.4.3",
+ "p3-blake3",
+ "p3-challenger",
+ "p3-commit",
+ "p3-dft",
+ "p3-field",
+ "p3-fri",
+ "p3-goldilocks",
+ "p3-matrix",
+ "p3-merkle-tree",
+ "p3-security",
+ "p3-symmetric",
+ "postcard",
+ "rand 0.10.4",
+ "serde",
+ "thiserror",
+ "wardens-ballot",
+ "wardens-circuit",
+ "wardens-crypto",
+ "wardens-protocol",
+ "zeroize",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

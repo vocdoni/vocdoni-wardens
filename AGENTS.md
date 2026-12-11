@@ -29,6 +29,7 @@ runs without TLS and must not be used for a real election.
 | `crates/wardens-ballot` | Ballot modes, policy and `ballot_rules`, packing, witness encoding, and the native `keccak_ref.rs` and `rq_ref.rs` references that only `wardens-complaint` uses; no Plonky3 |
 | `crates/wardens-circuit` | The ballot STARK: tables, statement, prover, verifier, `StarkValidator`, voter prover. `STATEMENT.md` is its exact statement |
 | `crates/wardens-complaint` | The complaint proof and its `README.md` |
+| `crates/ballot-sumcheck-proof` | Sumcheck-based proof of the ballot STATEMENT: Möbius-polynomial PCS over p3's FRI, five Libra-masked zero-checks and one univariate sumcheck U-LIN. Its own `STATEMENT.md` is the relation; a native bench harness compares it with `wardens-circuit`. Not in `default-members` |
 | `crates/wardens-wasm` | The WASM ballot prover, `run.mjs` and `kat.mjs` harnesses, examples `fixture`, `native`, `verify` |
 | `crates/wardens-verified` | Binaries `wardens-hub-verified` and `warden-verified`, policy files |
 | `crates/wardens-sim` | Simulator and load tester. Binary `wardens-sim` |

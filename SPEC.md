@@ -146,6 +146,7 @@ contract](#151-security-contract) states what is and is not claimed.
 | `wardens-circuit` | The ballot STARK: its tables, the statement, the prover and verifier (`ElectionCircuit`), the proof wire format, the hub's and wardens' `StarkValidator` and the voter's `build_ballot`. `STATEMENT.md` documents the AIR. |
 | `wardens-complaint` | Proven complaints: a zero-knowledge proof of a seed claim or a malformed claim about warden `i`'s ML-KEM-768 decapsulation of a package's ciphertext, revealing nothing else, with the native ML-KEM reference and its ml-kem 0.3.7 differentials and the Keccak table. `wardens_complaint::wardens` implements the `ComplaintProver` and `ComplaintVerifier` traits with it. `README.md` has the relation, the constraints and the numbers. Binary `complaint-bench`. |
 | `wardens-wasm` | The wasm-bindgen entry `prove(policy, package, witness, weight)`, its timed variant, `lattice_kat()` and the harnesses (`run.mjs`, `kat.mjs`, examples `fixture`, `native`, `verify`). The wasm library is `ballot_stark_wasm`. |
+| `ballot-sumcheck-proof` | Standalone sumcheck-based proof of the same ballot STATEMENT as `wardens-circuit`: one Möbius-polynomial PCS commitment on p3's `TwoAdicFriPcs`, five Libra-masked zero-checks and one univariate sumcheck. `STATEMENT.md` is the exact relation and the two FRI profiles; a native bench harness compares it against the STARK. Not in `default-members`, not wired into the hub, wardens or `PROOF_SUITE`. |
 | `wardens-verified` | The production binaries `wardens-hub-verified` and `warden-verified`: the stock hub and warden with the `StarkValidator` and the complaint proof always injected, and election policies loaded from a directory ([Verified binaries and policy files](#133-verified-binaries-and-policy-files)). |
 | `wardens-e2e-verified` | End-to-end tests of verified elections (`verified.rs`): a weighted census, a real hub and five warden nodes in one process, forged envelopes, aggregate openings, proven complaints and voter receipts. |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
@@ -2151,6 +2152,12 @@ give about 795 KB. The largest proof in the benchmark grid is 959,225 bytes (32 
 `largest_honest_proofs_fit_the_cap` pins that bound. Prove time grows with ν far more
 than with the fields: one thread proves 1 to 64 approval fields in 155 to 182 ms at ν = 5 and 498 to
 547 ms at ν = 16. `unique_values` adds `n(n−1)/2` columns: at 32 fields, the cap, 496.
+
+An alternative proof system for the same ballot statement lives in `ballot-sumcheck-proof`
+(one Möbius-polynomial commitment on p3's `TwoAdicFriPcs`, five Libra-masked zero-checks
+and one univariate sumcheck) as a measurement benchmark; it is not wired into the protocol
+or `PROOF_SUITE`. `crates/ballot-sumcheck-proof/BENCHMARK.md` compares it against the
+STARK on the same `bench` fixture at ν ∈ {5, 16}.
 
 End to end (`crates/wardens-e2e-verified/tests/bench.rs`, an ignored test: `cargo test --release -p wardens-e2e-verified --test bench --
 --ignored --nocapture`), a hub and ν warden nodes in one process on 32 threads, 1000 proved ballots

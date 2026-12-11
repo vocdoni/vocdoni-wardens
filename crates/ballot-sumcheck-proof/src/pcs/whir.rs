@@ -1,0 +1,607 @@
+//! WHIR behind the [`Pcs`] trait (STATEMENT.md "PCS backends" §WHIR). Same commitment as
+//! Basefold (Reed–Solomon codeword of the coefficient form on `7·H_{N·2^{log_blowup}}`,
+//! coset-grouped leaves), and the opening is Basefold's sumcheck-with-folds with the three
+//! WHIR changes:
+//!
+//! - the domain only halves per round (`L_{i+1} = L_i²`), so folding `k` variables improves
+//!   the rate by `2^{k−1}` and round `i` needs `t_i = ⌈t_0·log_blowup / log2(1/ρ_i)⌉`
+//!   queries instead of `t_0`;
+//! - after each committed fold the verifier samples an out-of-domain point `z_ood` and the
+//!   prover answers `ĝ_{i+1}(z_ood)`;
+//! - the queried values are not re-opened in the next layer: a query at the `2^{k_i}`-coset
+//!   of `x` folds to `ĝ_{i+1}(y)` with `y = x^{2^{k_i}}`, which is the multilinear value
+//!   `g̃_{i+1}(y, y², …)`, so it joins the out-of-domain claim as one more `eq`-constraint
+//!   of the next sumcheck, weighted by powers of a fresh `γ`.
+//!
+//! The weight is always a list of `(coef, point)` pairs for the verifier and their `eq`
+//! tables summed for the prover; after the last round the prover sends the final
+//! coefficients, the queries of the last layer are checked against them directly and the
+//! sumcheck claim against `Σ_c coef_c·f̃_final(point_c)`.
+
+use p3_challenger::{CanObserve, CanSampleBits, FieldChallenger, GrindingChallenger};
+use p3_field::PrimeCharacteristicRing;
+use serde::{Deserialize, Serialize};
+
+use super::basefold::schedule;
+use super::merkle::{
+    BaseTree, ExtTree, LayerOpening, Trees, batch_columns, coset_evals_base, coset_evals_ext,
+    coset_point, coset_shift, eval_coeffs, eval_coeffs_multilinear, eval_round, fold_coeffs,
+    fold_leaf, fold_table, leaf_value, powers, round_poly,
+};
+use super::{Pcs, PcsError, column_shape, pow_point};
+use crate::config::{Backend, Challenger, Commitment, Profile};
+use crate::field::{F, K};
+use crate::linear::mobius_k;
+use crate::mle::{eq_closed_form, eq_table, evaluate_f_at_k, mobius};
+
+/// The WHIR backend.
+pub struct WhirPcs {
+    profile: Profile,
+    trees: Trees,
+}
+
+/// One committed round: the hypercube columns and the codeword tree.
+pub struct ProverData {
+    columns: Vec<Vec<F>>,
+    log_n: usize,
+    tree: BaseTree,
+}
+
+/// The WHIR opening (STATEMENT.md "PCS backends" §WHIR).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WhirProof {
+    /// `f̂_0(z_ood)` of the batched input.
+    pub ood0: K,
+    /// One entry per step of the fold schedule.
+    pub rounds: Vec<WhirRound>,
+    /// The last `2^{log_final_poly_len}` coefficients.
+    pub final_poly: Vec<K>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WhirRound {
+    /// `h(0), h(1), h(2)` per sumcheck round of this step.
+    pub sumcheck: Vec<[K; 3]>,
+    /// Root of the next layer's codeword; absent in the last round.
+    pub commit: Option<Commitment>,
+    /// `ĝ_{i+1}(z_ood)`; absent in the last round.
+    pub ood: Option<K>,
+    pub pow_witness: F,
+    /// Round 0 only: the queried input leaves of every committed round.
+    pub inputs: Vec<LayerOpening<F>>,
+    /// Rounds after the first: the queried leaves of this round's layer.
+    pub leaves: Option<LayerOpening<K>>,
+}
+
+/// Per-round geometry: layer `i` is a codeword of `2^{n_i}` coefficients on a domain of
+/// `2^{log_l}` points, folded by `k` variables with `t` queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Round {
+    pub n: usize,
+    pub log_l: usize,
+    pub k: usize,
+    pub queries: usize,
+}
+
+/// The rounds of `profile` at `N = 2^log_n` (`None` when `n ≤ log_final_poly_len`).
+pub fn rounds(profile: &Profile, log_n: usize) -> Option<Vec<Round>> {
+    let steps = schedule(profile, log_n)?;
+    let lb = profile.log_blowup;
+    let mut out = Vec::with_capacity(steps.len());
+    let mut n = log_n;
+    let mut log_l = log_n + lb;
+    for k in steps {
+        let log_inv_rate = log_l - n;
+        let queries = (profile.num_queries * lb).div_ceil(log_inv_rate).max(1);
+        out.push(Round {
+            n,
+            log_l,
+            k,
+            queries,
+        });
+        n -= k;
+        log_l -= 1;
+    }
+    Some(out)
+}
+
+/// Verifier-side weight: `Σ_c coef_c·eq(point_c, ·)`.
+struct Constraints {
+    items: Vec<(K, Vec<K>)>,
+}
+
+impl Constraints {
+    /// Fixes the first `rs.len()` variables of every constraint to `rs`.
+    fn fold(&mut self, rs: &[K]) {
+        for (coef, point) in &mut self.items {
+            let (head, tail) = point.split_at(rs.len().min(point.len()));
+            *coef *= eq_closed_form(head, rs);
+            *point = tail.to_vec();
+        }
+    }
+
+    fn push(&mut self, coef: K, point: Vec<K>) {
+        self.items.push((coef, point));
+    }
+
+    /// `Σ_c coef_c·f̃(point_c)` for the final coefficient vector.
+    fn apply(&self, final_poly: &[K]) -> K {
+        self.items
+            .iter()
+            .map(|(coef, point)| *coef * eval_coeffs_multilinear(final_poly, point))
+            .sum()
+    }
+}
+
+/// `(x_0, y)` of query `idx` on layer `(shift, log_l)` folded by `k`: the base point and
+/// the folded point `x_0^{2^k}`.
+fn query_points(shift: F, log_l: usize, k: usize, idx: usize) -> (F, F) {
+    let x0 = coset_point(shift, log_l, idx);
+    (x0, x0.exp_power_of_2(k))
+}
+
+impl Pcs for WhirPcs {
+    const BACKEND: Backend = Backend::Whir;
+    type ProverData = ProverData;
+    type Proof = WhirProof;
+
+    fn new(profile: Profile, seed: [u8; 32]) -> Self {
+        Self {
+            profile,
+            trees: Trees::new(seed),
+        }
+    }
+
+    fn commit(&self, columns: &[&[F]]) -> Result<(Commitment, Self::ProverData), PcsError> {
+        let (_, log_n) = column_shape(columns)?;
+        let rounds = rounds(&self.profile, log_n).ok_or(PcsError::Shape)?;
+        let first = rounds.first().ok_or(PcsError::Shape)?;
+        let shift = coset_shift();
+        let codewords: Vec<Vec<F>> = columns
+            .iter()
+            .map(|c| coset_evals_base(&mobius(c), first.log_l, shift))
+            .collect();
+        let refs: Vec<&[F]> = codewords.iter().map(Vec::as_slice).collect();
+        let (root, tree) = self.trees.commit_base(&refs, first.log_l, first.k)?;
+        Ok((
+            root,
+            ProverData {
+                columns: columns.iter().map(|c| c.to_vec()).collect(),
+                log_n,
+                tree,
+            },
+        ))
+    }
+
+    fn open(
+        &self,
+        inputs: &[&Self::ProverData],
+        zeta: K,
+        ch: &mut Challenger,
+    ) -> Result<(Vec<Vec<K>>, Self::Proof), PcsError> {
+        let log_n = inputs
+            .first()
+            .map(|r| r.log_n)
+            .ok_or(PcsError::EmptyRound)?;
+        if inputs.iter().any(|r| r.log_n != log_n) {
+            return Err(PcsError::Shape);
+        }
+        let rounds = rounds(&self.profile, log_n).ok_or(PcsError::Shape)?;
+        let shift = coset_shift();
+        let z = pow_point(zeta, log_n);
+
+        // Claimed values, β, batched tables, the initial out-of-domain sample.
+        let opened: Vec<Vec<K>> = inputs
+            .iter()
+            .map(|r| r.columns.iter().map(|c| evaluate_f_at_k(c, &z)).collect())
+            .collect();
+        for v in opened.iter().flatten() {
+            ch.observe_algebra_element(*v);
+        }
+        let beta: K = ch.sample_algebra_element();
+        let all_cols: Vec<&[F]> = inputs
+            .iter()
+            .flat_map(|r| r.columns.iter().map(Vec::as_slice))
+            .collect();
+        let betas = powers(beta, all_cols.len());
+        let mut table = batch_columns(&all_cols, beta);
+        let mut coeffs = mobius_k(&table);
+        let mut w_table = eq_table(&z);
+        let z_ood0: K = ch.sample_algebra_element();
+        let ood0 = eval_coeffs(&coeffs, z_ood0);
+        ch.observe_algebra_element(ood0);
+        let gamma0: K = ch.sample_algebra_element();
+        for (dst, src) in w_table
+            .iter_mut()
+            .zip(eq_table(&pow_point(z_ood0, log_n)).iter())
+        {
+            *dst += gamma0 * *src;
+        }
+
+        let mut proof_rounds: Vec<WhirRound> = Vec::with_capacity(rounds.len());
+        let mut final_poly: Vec<K> = Vec::new();
+        let mut cur_tree: Option<ExtTree> = None;
+        let mut cur_shift = shift;
+        for (i, rd) in rounds.iter().enumerate() {
+            // k_i sumcheck rounds.
+            let mut rs = Vec::with_capacity(rd.k);
+            let mut sumcheck = Vec::with_capacity(rd.k);
+            for _ in 0..rd.k {
+                let h = round_poly(&table, &w_table);
+                for v in h {
+                    ch.observe_algebra_element(v);
+                }
+                let r: K = ch.sample_algebra_element();
+                table = fold_table(&table, r);
+                w_table = fold_table(&w_table, r);
+                coeffs = fold_coeffs(&coeffs, r);
+                rs.push(r);
+                sumcheck.push(h);
+            }
+            let n_next = rd.n - rd.k;
+
+            // Next layer: commit, out-of-domain sample; or the final polynomial.
+            let next = rounds.get(i + 1);
+            let mut next_tree = None;
+            let (commit, ood, z_ood) = if let Some(nx) = next {
+                let code = coset_evals_ext(&coeffs, nx.log_l, cur_shift.square());
+                let (root, tree) = self.trees.commit_ext(&code, nx.log_l, nx.k)?;
+                ch.observe(root.clone());
+                next_tree = Some(tree);
+                let z_ood: K = ch.sample_algebra_element();
+                let y = eval_coeffs(&coeffs, z_ood);
+                ch.observe_algebra_element(y);
+                (Some(root), Some(y), Some(z_ood))
+            } else {
+                final_poly = coeffs.clone();
+                for v in &final_poly {
+                    ch.observe_algebra_element(*v);
+                }
+                (None, None, None)
+            };
+
+            // Queries on this round's layer.
+            let pow_witness = ch.grind(self.profile.query_pow_bits);
+            let log_m = rd.log_l - rd.k;
+            let positions: Vec<usize> = (0..rd.queries).map(|_| ch.sample_bits(log_m)).collect();
+            let mut vals: Vec<K> = Vec::with_capacity(rd.queries);
+            let mut ys: Vec<F> = Vec::with_capacity(rd.queries);
+            let (input_openings, leaves) = if i == 0 {
+                let openings: Vec<LayerOpening<F>> = inputs
+                    .iter()
+                    .map(|r| self.trees.open_base(&r.tree, &positions))
+                    .collect();
+                for (q, &idx) in positions.iter().enumerate() {
+                    let rows: Vec<&[F]> = openings
+                        .iter()
+                        .map(|o| o.rows.get(q).map(Vec::as_slice).unwrap_or(&[]))
+                        .collect();
+                    let cols: Vec<usize> = inputs.iter().map(|r| r.columns.len()).collect();
+                    let coset = batched_coset(&rows, &cols, rd.k, &betas)?;
+                    let (x0, y) = query_points(cur_shift, rd.log_l, rd.k, idx);
+                    vals.push(fold_leaf(&coset, x0, rd.log_l, &rs).ok_or(PcsError::Open)?);
+                    ys.push(y);
+                }
+                (openings, None)
+            } else {
+                let tree = cur_tree.as_ref().ok_or(PcsError::Open)?;
+                let opening = self.trees.open_ext(tree, &positions);
+                for (q, &idx) in positions.iter().enumerate() {
+                    let row = opening.rows.get(q).ok_or(PcsError::Open)?;
+                    let (x0, y) = query_points(cur_shift, rd.log_l, rd.k, idx);
+                    vals.push(fold_leaf(row, x0, rd.log_l, &rs).ok_or(PcsError::Open)?);
+                    ys.push(y);
+                }
+                (Vec::new(), Some(opening))
+            };
+            for v in &vals {
+                ch.observe_algebra_element(*v);
+            }
+
+            // Fold the query claims and the out-of-domain claim into the next weight.
+            if let Some(z_ood) = z_ood {
+                let gamma: K = ch.sample_algebra_element();
+                let gammas = powers(gamma, rd.queries + 2);
+                add_eq(&mut w_table, gamma, &pow_point(z_ood, n_next));
+                for (q, y) in ys.iter().enumerate() {
+                    let g = gammas.get(q + 2).copied().unwrap_or(K::ZERO);
+                    add_eq(&mut w_table, g, &pow_point(K::from(*y), n_next));
+                }
+            }
+
+            proof_rounds.push(WhirRound {
+                sumcheck,
+                commit,
+                ood,
+                pow_witness,
+                inputs: input_openings,
+                leaves,
+            });
+            cur_tree = next_tree;
+            cur_shift = cur_shift.square();
+        }
+
+        Ok((
+            opened,
+            WhirProof {
+                ood0,
+                rounds: proof_rounds,
+                final_poly,
+            },
+        ))
+    }
+
+    fn verify(
+        &self,
+        inputs: &[(Commitment, Vec<K>)],
+        log_n: usize,
+        zeta: K,
+        proof: &Self::Proof,
+        ch: &mut Challenger,
+    ) -> Result<(), PcsError> {
+        if inputs.is_empty() {
+            return Err(PcsError::EmptyRound);
+        }
+        let rounds = rounds(&self.profile, log_n).ok_or(PcsError::Shape)?;
+        let lfpl = self.profile.log_final_poly_len;
+        if proof.rounds.len() != rounds.len() || proof.final_poly.len() != 1usize << lfpl {
+            return Err(PcsError::Verify("shape"));
+        }
+        let shift = coset_shift();
+        let z = pow_point(zeta, log_n);
+        let cols: Vec<usize> = inputs.iter().map(|(_, v)| v.len()).collect();
+
+        let claimed: Vec<K> = inputs.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+        for v in &claimed {
+            ch.observe_algebra_element(*v);
+        }
+        let beta: K = ch.sample_algebra_element();
+        let betas = powers(beta, claimed.len());
+        let mut claim: K = claimed.iter().zip(betas.iter()).map(|(y, b)| *y * *b).sum();
+        let z_ood0: K = ch.sample_algebra_element();
+        ch.observe_algebra_element(proof.ood0);
+        let gamma0: K = ch.sample_algebra_element();
+        let mut constraints = Constraints {
+            items: vec![(K::ONE, z), (gamma0, pow_point(z_ood0, log_n))],
+        };
+        claim += gamma0 * proof.ood0;
+
+        let mut cur_shift = shift;
+        let mut cur_root: Option<&Commitment> = None;
+        for (i, (rd, pr)) in rounds.iter().zip(proof.rounds.iter()).enumerate() {
+            if pr.sumcheck.len() != rd.k {
+                return Err(PcsError::Verify("sumcheck shape"));
+            }
+            let mut rs = Vec::with_capacity(rd.k);
+            for h in &pr.sumcheck {
+                if h[0] + h[1] != claim {
+                    return Err(PcsError::Verify("sumcheck round"));
+                }
+                for v in h {
+                    ch.observe_algebra_element(*v);
+                }
+                let r: K = ch.sample_algebra_element();
+                claim = eval_round(h, r);
+                rs.push(r);
+            }
+            constraints.fold(&rs);
+            let n_next = rd.n - rd.k;
+
+            let last = i + 1 == rounds.len();
+            let z_ood = match (last, &pr.commit, &pr.ood) {
+                (false, Some(root), Some(y)) => {
+                    ch.observe(root.clone());
+                    let z_ood: K = ch.sample_algebra_element();
+                    ch.observe_algebra_element(*y);
+                    Some(z_ood)
+                }
+                (true, None, None) => {
+                    for v in &proof.final_poly {
+                        ch.observe_algebra_element(*v);
+                    }
+                    None
+                }
+                _ => return Err(PcsError::Verify("round shape")),
+            };
+
+            if !ch.check_witness(self.profile.query_pow_bits, pr.pow_witness) {
+                return Err(PcsError::Verify("pow"));
+            }
+            let log_m = rd.log_l - rd.k;
+            let positions: Vec<usize> = (0..rd.queries).map(|_| ch.sample_bits(log_m)).collect();
+            let mut vals: Vec<K> = Vec::with_capacity(rd.queries);
+            let mut ys: Vec<F> = Vec::with_capacity(rd.queries);
+            if i == 0 {
+                if pr.inputs.len() != inputs.len() || pr.leaves.is_some() {
+                    return Err(PcsError::Verify("round shape"));
+                }
+                let mut per_round: Vec<&[Vec<F>]> = Vec::with_capacity(inputs.len());
+                for (((root, _), opening), &c) in
+                    inputs.iter().zip(pr.inputs.iter()).zip(cols.iter())
+                {
+                    per_round.push(self.trees.verify_base(
+                        root,
+                        c << rd.k,
+                        1usize << log_m,
+                        &positions,
+                        opening,
+                    )?);
+                }
+                for (q, &idx) in positions.iter().enumerate() {
+                    let rows: Vec<&[F]> = per_round
+                        .iter()
+                        .map(|rows| rows.get(q).map(Vec::as_slice).unwrap_or(&[]))
+                        .collect();
+                    let coset = batched_coset(&rows, &cols, rd.k, &betas)?;
+                    let (x0, y) = query_points(cur_shift, rd.log_l, rd.k, idx);
+                    vals.push(
+                        fold_leaf(&coset, x0, rd.log_l, &rs).ok_or(PcsError::Verify("fold"))?,
+                    );
+                    ys.push(y);
+                }
+            } else {
+                let root = cur_root.ok_or(PcsError::Verify("round shape"))?;
+                let opening = pr.leaves.as_ref().ok_or(PcsError::Verify("round shape"))?;
+                if !pr.inputs.is_empty() {
+                    return Err(PcsError::Verify("round shape"));
+                }
+                let rows = self.trees.verify_ext(
+                    root,
+                    1usize << rd.k,
+                    1usize << log_m,
+                    &positions,
+                    opening,
+                )?;
+                for (row, &idx) in rows.iter().zip(positions.iter()) {
+                    let (x0, y) = query_points(cur_shift, rd.log_l, rd.k, idx);
+                    vals.push(fold_leaf(row, x0, rd.log_l, &rs).ok_or(PcsError::Verify("fold"))?);
+                    ys.push(y);
+                }
+            }
+            for v in &vals {
+                ch.observe_algebra_element(*v);
+            }
+
+            match z_ood {
+                Some(z_ood) => {
+                    let gamma: K = ch.sample_algebra_element();
+                    let gammas = powers(gamma, rd.queries + 2);
+                    let y_ood = pr.ood.ok_or(PcsError::Verify("round shape"))?;
+                    constraints.push(gamma, pow_point(z_ood, n_next));
+                    claim += gamma * y_ood;
+                    for (q, (y, v)) in ys.iter().zip(vals.iter()).enumerate() {
+                        let g = gammas.get(q + 2).copied().unwrap_or(K::ZERO);
+                        constraints.push(g, pow_point(K::from(*y), n_next));
+                        claim += g * *v;
+                    }
+                }
+                None => {
+                    for (y, v) in ys.iter().zip(vals.iter()) {
+                        if eval_coeffs(&proof.final_poly, K::from(*y)) != *v {
+                            return Err(PcsError::Verify("final poly"));
+                        }
+                    }
+                    if constraints.apply(&proof.final_poly) != claim {
+                        return Err(PcsError::Verify("sumcheck final"));
+                    }
+                }
+            }
+            cur_root = pr.commit.as_ref();
+            cur_shift = cur_shift.square();
+        }
+        Ok(())
+    }
+}
+
+/// `w += coef·eq(point, ·)` on the hypercube table.
+fn add_eq(w: &mut [K], coef: K, point: &[K]) {
+    for (dst, src) in w.iter_mut().zip(eq_table(point).iter()) {
+        *dst += coef * *src;
+    }
+}
+
+/// The `β`-batched `2^k`-coset of one query from the opened input rows (one row per
+/// committed round, `cols[r]` columns each).
+fn batched_coset(rows: &[&[F]], cols: &[usize], k: usize, betas: &[K]) -> Result<Vec<K>, PcsError> {
+    let mut coset = vec![K::ZERO; 1usize << k];
+    let mut col_base = 0usize;
+    for (row, &c) in rows.iter().zip(cols.iter()) {
+        for (slot, dst) in coset.iter_mut().enumerate() {
+            for col in 0..c {
+                let v = leaf_value(row, c, slot, col).ok_or(PcsError::Verify("leaf"))?;
+                let coef = betas.get(col_base + col).copied().unwrap_or(K::ZERO);
+                *dst += coef * v;
+            }
+        }
+        col_base += c;
+    }
+    Ok(coset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{WHIR_B4, WHIR_B16};
+    use crate::pcs::basefold::tests::{roundtrip, verify_with};
+
+    #[test]
+    fn rounds_halve_the_domain_and_scale_queries_by_rate() {
+        let r = rounds(&WHIR_B16, 15).unwrap();
+        let got: Vec<(usize, usize, usize, usize)> =
+            r.iter().map(|x| (x.n, x.log_l, x.k, x.queries)).collect();
+        // log2(1/ρ): 4, 5, 8, 11 → queries 46·4/log2(1/ρ) rounded up.
+        assert_eq!(
+            got,
+            vec![
+                (15, 19, 2, 46),
+                (13, 18, 4, 37),
+                (9, 17, 4, 23),
+                (5, 16, 1, 17)
+            ]
+        );
+        let r = rounds(&WHIR_B4, 17).unwrap();
+        assert_eq!(r[0].queries, 93);
+        assert_eq!(r[1].queries, (93 * 2usize).div_ceil(3));
+        assert!(rounds(&WHIR_B16, 4).is_none());
+    }
+
+    #[test]
+    fn roundtrip_three_rounds_both_profiles() {
+        for (profile, seed) in [(WHIR_B16, 1u64), (WHIR_B4, 2)] {
+            let _ = roundtrip::<WhirPcs>(profile, 10, seed);
+            let _ = roundtrip::<WhirPcs>(profile, 12, seed + 10);
+        }
+    }
+
+    #[test]
+    fn neg_tampered_claimed_value_rejected() {
+        let (mut rounds, zeta, proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 3);
+        rounds[1].1[0] += K::ONE;
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+    }
+
+    #[test]
+    fn neg_tampered_ood_answer_rejected() {
+        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 4);
+        proof.ood0 += K::ONE;
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 5);
+        if let Some(y) = proof.rounds[0].ood.as_mut() {
+            *y += K::ONE;
+        }
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+    }
+
+    #[test]
+    fn neg_tampered_round_polynomial_rejected() {
+        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 6);
+        proof.rounds[1].sumcheck[0][2] += K::ONE;
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+    }
+
+    #[test]
+    fn neg_tampered_final_poly_rejected() {
+        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 7);
+        proof.final_poly[3] += K::ONE;
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+    }
+
+    #[test]
+    fn neg_tampered_leaf_rejected() {
+        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 8);
+        proof.rounds[0].inputs[0].rows[0][0] += F::ONE;
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 9);
+        if let Some(l) = proof.rounds[1].leaves.as_mut() {
+            l.rows[0][0] += K::ONE;
+        }
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+    }
+
+    #[test]
+    fn neg_wrong_pow_rejected() {
+        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 10);
+        proof.rounds[1].pow_witness += F::ONE;
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+    }
+}

@@ -1,0 +1,362 @@
+# Statement of the ballot sumcheck proof
+
+The crate `ballot-sumcheck-proof` proves exactly the relation of
+`crates/wardens-circuit/STATEMENT.md` §Statement with a different argument system: one
+Möbius-polynomial commitment on p3's `TwoAdicFriPcs`, five Libra-masked zero-checks and one
+univariate sumcheck `U-LIN`. Public inputs, public values and native witness checks are
+identical to the STARK's (`crates/wardens-ballot/public.rs` and
+`witness::check_witness`). The crate is a measurement benchmark; nothing in the protocol,
+the hub, the wardens, the SDK or `PROOF_SUITE` reads this proof.
+
+## §Conventions
+
+- Fields: `F = p3_goldilocks::Goldilocks` (base, `p = 2^64 − 2^32 + 1`) and
+  `K = BinomialExtensionField<F, 2>` (challenges, `|K| ≈ 2^128`).
+- A vector `v ∈ F^N` with `N = 2^n` has a multilinear extension `ṽ: K^n → K`. The crate binds
+  the low-index bit first (`src/mle.rs`, `src/sumcheck.rs`), so `ṽ(X_0, …, X_{n−1})` reads
+  `v[Σ_k 2^k·X_k]` at Boolean points.
+- The Möbius polynomial of `v` is the univariate `P_v(Y) ∈ K[Y]` of degree `< N` with
+  `P_v(Y) = ṽ(Y, Y^2, Y^4, …, Y^{2^{n−1}})` (`src/linear.rs::eval_e_w_k`,
+  `src/mle.rs::mobius`). Everything the PCS commits and opens is a Möbius polynomial; p3's
+  FRI operates on their coefficients.
+- `eq(z, x) = Π_k (z_k x_k + (1 − z_k)(1 − x_k))` is the equality indicator, evaluated in
+  closed form by `src/mle.rs::eq_closed_form`.
+- `H = H_N ⊂ F*` is the multiplicative subgroup of order `N`; the `U-LIN` identity lives on
+  it.
+- `(ν, θ)` are the wardens' committee size and threshold, `L` the number of lanes,
+  `n_fields` the number of fields in the ballot, `(B, k)` the lane packing
+  (`wardens_ballot::params::StarkElectionParams::packing`).
+- Every check has an ID (`ZC-F`, `ZC-P`, `ZC-S`, `ZC-L`, `ZC-T`, `U-LIN`, `U-LIN-DEG`,
+  `PCS`) with a test-only kill switch (`src/groups.rs::on`).
+
+## §Statement
+
+The statement is the one of `crates/wardens-circuit/STATEMENT.md` §Statement: for one
+ballot, with every warden's commitment `(t0_i, t1_i)` from the package, the eligibility
+weight and the policy, the proof shows that the prover knows votes, Shamir coefficients
+`a[l][k]` and `r_i ∈ R^18` for every warden such that the votes satisfy the ballot mode and
+pack into the lanes at the weight; `a[l][0] = lane_l` and warden `i`'s share is
+`s_{i,l} = Σ_k a[l][k]·i^k`; every coefficient of every `r_i` is in `[−127, 127]`; and
+`t̂0_i = Â·r̂_i` with `t1_{i,l} = s_{i,l} + [X^l]⟨b, r_i⟩`. Public values are
+`wardens_ballot::public::public_values` (same encoding as the STARK).
+
+## §Witness vector
+
+One `w ∈ F^N` laid out in aligned blocks (`src/layout.rs::Layout::new`). Every block
+starts at a multiple of its own power-of-two size, so its MLE is `w̃` with the block's
+prefix bits fixed. `act_X` is the public `0/1` indicator of the live rows of block `X`.
+Every block has at least one pad past its live entries; every pad is sampled uniformly at
+prove time (`src/prover.rs::fill_random_pads`, `fill_padw`) so revealing a block at a
+point meets a uniform coefficient and hides the live entries (STATEMENT.md §Zero
+knowledge).
+
+| Block | Live rows | Length | Comment |
+|---|---|---|---|
+| `R`    | `18ν·256` | next power of two | prefix of `w`; signed-lifted openings `r_i[t]` |
+| `A`    | `L(θ−1)` | next pow2 ≥ live+1 | Shamir coefficients `a_{l,k}` for `k ≥ 1` |
+| `V, VLO_c, VHI_c, P2, P3` | `n_fields` each | next pow2 ≥ `n_fields+1` | ballot columns; absent groups skipped |
+| `DIF`, `INV` | `n_fields(n_fields−1)/2` each | next pow2 | present iff `unique_values` |
+| `S`    | `1 + 2·cost_bits` | next pow2 ≥ live+1 | cost and bit decompositions |
+| `MU`   | 256 (of 512) | 512 | lookup multiplicities; `HT` lives on the first 256 of `MU` on the `h` side |
+| `G`    | `Σ_ZC (s·4+1)` K-pairs | next pow2 | Libra mask coefficients |
+| `PADW` | 0 | `max(256, next pow2 ≥ reveals+2)` | aligned random pad, final slot; `reveals = Profile::w_reveals()` |
+
+Between adjacent blocks, the alignment gap is filled with uniform entropy
+(`src/prover.rs::fill_random_pads`) so the witness MLE stays uniformly masked on any
+reveal that falls inside a gap (§Follow-ups notes the status of that masking).
+
+`h ∈ K^N` is committed in a second round, after the LogUp challenge `α`. On the `R`
+prefix it holds the LogUp inverses `1/(α − w_x)`; on `HT` (the first 256 rows of `MU`'s
+address) it holds `mu_v/(α − T_v)`; the rest is random pads
+(`src/prover.rs::fill_h`).
+
+`R ∈ K^N` is a uniform mask with two base columns `R = R_0 + u·R_1`, committed with `w`
+in round 1 (§Zero knowledge).
+
+## §Checks
+
+Each `ZC-X` is a sumcheck of `Σ_x act_X(x)·C_X(x) = 0` over the Boolean hypercube,
+Libra-masked with a random polynomial of the same shape (`src/zerocheck.rs::prove`).
+Degree is the total degree in the K-variables of the constraint evaluation. `d` indices
+in the table refer to the block-shape cases of `src/layout.rs::value_bits` (`d = 0`, `d
+= 1`, `vhi` absent).
+
+| ID | Constraint | Degree |
+|---|---|---|
+| `ZC-F` | `act_F·[p2 − v², p3 − p2·v, vlo_c(vlo_c−1), vhi_c(vhi_c−1), v − min − Σ 2^c vlo_c, max − v − Σ 2^c vhi_c]` with variants for `d = 0`, `d = 1`, vhi-absent | 4 |
+| `ZC-P` | `act_P·(dif·inv − 1)`, only when `unique_values` | 4 |
+| `ZC-S` | `act_S·s(s − 1)` on the bit rows of `S` | 4 |
+| `ZC-L` | `act_R·(h·(α − w) − 1)` on the `R` prefix | 4 |
+| `ZC-T` | `act_T·(ht·(α − T) − mu)` on `HT` | 4 |
+
+`act_` tables and closures live in `src/ballot.rs`; mask coefficients come from block `G`
+and are committed alongside `w` in round 1, so the mask sums `G_S` are opened by the
+transcript, not by the PCS.
+
+`U-LIN` batches every linear claim read from the opened base columns at one point
+`ζ ∈ K`, with per-claim random weights `γ_m`:
+
+    p(Y) = a_w(Y)·P_w(Y) + a_h(Y)·P_h(Y) + a_R(Y)·P_R(Y),
+    Σ_{Y ∈ H} p(Y) = C = Σ_m γ_m·c_m + δ_R,
+    p = q·Z_H + Y·g + C/N        with  Z_H = Y^N − 1.
+
+Weights `a_y(ζ)` are evaluated by the closed form of `src/mle.rs::eval_e_w_closed_form`:
+
+    E_W(ζ) = (1/N)·[(1 − ζ^N)·Σ_x W(x) + ζ^N·Π_k(2 + ζ^{−2^k})·W̃(z*)],
+    z*_k = (1 + ζ^{−2^k})/(2 + ζ^{−2^k}).
+
+The base case at `n = 1` is checked by `e_w_closed_form_matches_brute_force`
+(`E_{e_1}(Y) = (1 + Y)/2`, `E_{e_0}(Y) = 1/2`). The verifier accepts when
+`a_w(ζ)·P_w(ζ) + a_h(ζ)·P_h(ζ) + a_R(ζ)·P_R(ζ) = q(ζ)·(ζ^N − 1) + ζ·g(ζ) + C/N`
+(`src/linear.rs::ulin_identity`). Prover `(q, g)` from the Aurora decomposition
+(`src/linear.rs::qg_decomposition`) are committed in round 3.
+
+`U-LIN-DEG` is the degree gate the identity needs: `Σ_{Y∈H} Y·g(Y) = N·g_{N−1}`, so the
+identity implies `Σ_H p = C` only when `deg g ≤ N − 2`, and the PCS alone bounds a
+committed column at `deg ≤ N` (p3's FRI tests the quotient `(f − f(ζ))/(Y − ζ)`, not
+the column). The prover therefore also commits `s = (Y²·g) mod Z_H = Y²·g − c·Z_H` with
+`c = g_{N−2}` as two more base columns in round 3, puts `c` on the transcript before
+`ζ`, and the verifier checks `s(ζ) = ζ²·g(ζ) − c·(ζ^N − 1)`
+(`src/linear.rs::g_degree_identity`). With `deg s ≤ N` this forces `deg g ≤ N − 2`.
+Without the gate a prover shifts any claim mismatch into `g_{N−1}` (`g' = g +
+δ·Y^{N−1}`, `q' = q − δ`, `C' = C − N·δ`) and the identity still holds.
+
+Claim kinds (`src/claims.rs`) and their U-LIN sub-labels:
+
+- `U-LIN/BAL-COST`, `U-LIN/BAL-MIN`, `U-LIN/BAL-MAX`: the three ballot linear claims over
+  the `S` block (public cost, min and max bounds on `v` and the sum).
+- `U-LIN/DIF`: each pair `(j, k)` of `DIF` evaluated against the two `V` rows.
+- `U-LIN/BAL-COEF`: Shamir coefficient range (`a_{l,k}` block evaluations).
+- `U-LIN/MAP`: the Map(ρ) relation linking `A` to the per-warden openings.
+- Mask sums per ZC and the ZC-L / ZC-T final evals carry their own claim rows; the lookup
+  sum is `Prefix(18ν·256, 1) − Prefix(HT 256, 1)` on `h`.
+
+`PCS` is one backend behind the `src/pcs::Pcs` trait (§PCS backends). Three commitment
+rounds: round 1 commits `(w, R_0, R_1)`; round 2 commits `(h_0, h_1)` after `α`; round 3
+commits `(q_0, q_1, g_0, g_1, s_0, s_1)` after the `γ_m`. The PCS opens all eleven base
+columns at `ζ` in a single batched opening.
+
+## §PCS backends
+
+`src/pcs/mod.rs::Pcs` is the interface every backend implements: `commit` takes one
+round of hypercube vectors `v ∈ F^N`, `open` and `verify` handle every round at once and
+open each column at the single point `ζ ∈ K`, where the opened value is the Möbius
+polynomial `P_v(ζ) = ṽ(ζ, ζ², …, ζ^{2^{n−1}})` (§Conventions). That value is a univariate
+evaluation for a univariate backend and the multilinear evaluation at the point
+`(ζ^{2^j})_j` for a multilinear one, so the prover, the verifier, the transcript and the
+wire format never name a backend: `prover::Prover<P>` is generic, `SumcheckProver =
+Prover<FriPcs>` the default. A profile names its backend (`Profile::backend`) and
+`Prover::<P>::with_profile` refuses a profile of another backend. Every backend hashes
+with the same `MerkleTreeHidingMmcs` (two Goldilocks salts per leaf), draws its challenges
+from the caller's `Challenger` only after `ζ` was sampled, and bounds every committed
+column at `deg ≤ N` or better, which is what `U-LIN-DEG` needs.
+
+- `FRI` (`src/pcs/fri.rs`, p3's `TwoAdicFriPcs`): each column is committed as the
+  natural-domain evaluations of `P_v`; the opening is p3's quotient-batched FRI at `ζ`.
+- `Basefold` (`src/pcs/basefold.rs`): each column is committed as the Reed–Solomon
+  codeword of its coefficient form on the coset `7·H_{N·2^{log_blowup}}`, in leaves that
+  hold one `2^{k_0}`-coset of the domain (`src/pcs/merkle.rs`). The opening batches every
+  column with powers of `β` (drawn after the claimed values), runs the sumcheck of
+  `Σ_b f(b)·eq(z, b)` for `n − log_final_poly_len` rounds with `z = (ζ^{2^j})_j`, folds the
+  codeword by each round's challenge (fixing `X_0 = r` in the coefficient form is the FRI
+  fold), commits the folded codeword after `k_0` and then every `k` rounds, sends the final
+  `2^{log_final_poly_len}` coefficients, and checks the last claim against
+  `eq(z_head, r)·f̃_final(z_tail)`. Each query folds the opened input coset and follows the
+  value through every committed layer to the final polynomial; the leaves of all queries
+  are opened with one pruned multi-proof per layer, as p3's FRI does. Query PoW as FRI.
+- `Ligero` (`src/pcs/ligero.rs`): the coefficient vector of a column is cut into
+  `m = ⌈N/ℓ⌉` rows of `ℓ` coefficients, each padded with `t` uniformly random
+  coefficients (`t = num_queries`) to `ℓ' = ℓ + t`, a power of two chosen by
+  `ligero::shape` to minimise the proof-size estimate; each row's polynomial of degree
+  `< ℓ'` is evaluated on `7·H_{ℓ'·2^{log_blowup}}` and a Merkle leaf is one position of
+  every row of the round. `P_v(ζ) = Σ_r ζ^{rℓ}·Σ_j c_{r,j}·ζ^j` is a tensor functional, so
+  the opening sends `u_eval = Σ_v β^v Σ_r ζ^{rℓ}·C_v[r]` and the proximity vector
+  `u_prox = Σ_{v,r} r_{v,r}·C_v[r]` (uniform `r_{v,r}` from the transcript), both of length
+  `ℓ'`, then opens `t` positions of every round. The verifier checks
+  `⟨u_eval[..ℓ], (ζ^j)_j⟩ = Σ β^v y_v` and, at each opened position, that both
+  combinations of the opened symbols equal the codewords of `u_eval` and `u_prox` there.
+  The `t` pad coefficients make any `t` opened positions of a row independent of its data,
+  and the uniform `R` rows in both combinations make `u_eval` and `u_prox` uniform, so the
+  opening reveals nothing of `w` (`Profile::w_reveals = 0`).
+- `WHIR` (`src/pcs/whir.rs`): Basefold's commitment and sumcheck-with-folds with the
+  three WHIR changes. The domain only halves per round (`L_{i+1} = L_i²`, `whir::rounds`),
+  so a fold of `k` variables improves the rate by `2^{k−1}` and round `i` draws
+  `t_i = ⌈t_0·log_blowup / log2(1/ρ_i)⌉` queries (the per-query error of the Johnson
+  regime is `≈ √ρ_i`); after `β` and after every committed fold the verifier samples an
+  out-of-domain point `z_ood` and the prover answers `ĝ(z_ood)`; and a query's folded value
+  `ĝ_{i+1}(y)` with `y = x^{2^{k_i}}` is the multilinear value at `(y, y², …)`, so it is
+  not re-opened in the next layer but joins the out-of-domain claim as an `eq`-constraint
+  of the next sumcheck, weighted by powers of a fresh `γ` drawn after the folded values.
+  The weight is a list of `(coef, point)` pairs for the verifier (folded by each round's
+  challenges) and the sum of their `eq` tables for the prover; after the last round the
+  prover sends the final coefficients, the last layer's queries are checked against them
+  and the claim against `Σ_c coef_c·f̃_final(point_c)`. Round `0` folds `k_0 = 2` variables
+  (the input openings stay as wide as FRI's), later rounds `k = 4`.
+
+## §Transcript
+
+`src/transcript.rs::Transcript` wraps p3's `SerializingChallenger64` with labelled
+`absorb` and `challenge` helpers. The prover and verifier walk the same order:
+
+1. domain string `"vocdoni-wardens sumcheck v0"`, the profile's version byte and the
+   public values (`public_values(policy, pkg, weight)`);
+2. `commit_w`, the Libra mask sums `G_S`, the LogUp challenge `α`;
+3. for each ZC in order `F, P (if unique), S`: `τ`, `γ`, `λ`, its round polynomials
+   (one `d+1`-tuple per round, each absorbed before drawing the round challenge) and
+   claimed evaluations;
+4. `commit_h`, then ZC-L and ZC-T in the same shape;
+5. `ζ_1`, `δ_R`, `γ_M` and the per-claim `γ_m`;
+6. `commit_qg`, the degree witness `c = g_{N−2}`, `ζ`;
+7. the backend's `open` (it absorbs its own messages, draws its batching challenge,
+   grinds and draws query indices; §PCS backends).
+
+## §Proof format
+
+`version || postcard(Proof)`. `Proof` (`src/wire.rs`) carries, as flat vectors:
+
+- `commit_w`, `commit_h`, `commit_qg` (three Merkle roots);
+- `mask_sums` (five `WireK`, or four when `!unique_values`);
+- `zero_checks`: per ZC, its round polynomials (`s·(d+1)` K-coefficients) and claimed
+  evals, in order `F, (P), S, L, T`;
+- `delta_r`;
+- `opened_round1 = [P_w(ζ), P_{R_0}(ζ), P_{R_1}(ζ)]`;
+- `opened_round2 = [P_{h_0}(ζ), P_{h_1}(ζ)]`;
+- `opened_qg = [P_{q_0}(ζ), P_{q_1}(ζ), P_{g_0}(ζ), P_{g_1}(ζ), P_{s_0}(ζ), P_{s_1}(ζ)]`;
+- `g_top = c = g_{N−2}`, the degree witness of `U-LIN-DEG`;
+- `pcs_opening`: the backend's typed opening (`Pcs::Proof`), decoded under the same
+  budget and re-encode check as the rest;
+- `roots`: reserved alternative binding slot for the fuller proof format.
+
+Decoding (`src/wire.rs::decode_proof`, `src/bounded.rs`): refuse anything above
+`MAX_PROOF_BYTES`; check the version byte against the configured profile; postcard-decode
+under the memory-budget flavour of `DECODE_MEMORY_PER_BYTE = 3` bytes per body byte,
+charged per sequence before its first element; strict re-encode equality (`NonCanonical`
+otherwise); every vector length checked against `expected_lengths(layout, mode)` before
+use. `tests/wire.rs` keeps a 10,000-random-input `catch_unwind` fuzz, a 4 MiB oversize
+test, a padded-varint `NonCanonical`, and a widest-policy roundtrip. No `Vec<Vec<_>>`
+anywhere. `src/bounded.rs` is a crate-local copy of `wardens_circuit::bounded`, so the
+library stays independent of `wardens-circuit`.
+
+## §Profiles
+
+Two FRI profiles (`src/config.rs`). `B16` (version byte `0x03`) is the STARK's own
+`P16x4`: log blowup 4, 46 queries, 16-bit query PoW, final poly len 16, arity 4; running
+the two proofs at identical FRI isolates the sumcheck change. `B4` (version byte `0x04`)
+is the low-blowup profile: log blowup 2, 93 queries, 16-bit query PoW, final poly len 16,
+arity 4. The profile's version byte is the first byte of the proof; its high nibble names
+the backend and its low nibble the profile's wire revision; the verifier refuses any other
+(`neg_wire::other_profile_version_byte_is_refused`).
+
+Every other backend has the same two profiles with the same rate, query count and PoW
+(`config::ALL_PROFILES`), so the benchmark compares the schemes at one proximity dial:
+`BASEFOLD_B16`/`B4` (`0x11`/`0x12`, `k_0 = k = 2` as FRI's arity 4), `LIGERO_B16`/`B4`
+(`0x21`/`0x22`, `num_queries` opened columns), `WHIR_B16`/`B4` (`0x31`/`0x32`, `k_0 = 2`,
+`k = 4`, `num_queries` in round 0 and fewer after).
+
+Security bits per profile at the crate's two operating sizes
+(`src/security.rs::prints_all_profiles`). `max_combo = 1` (one opening point `ζ`) and
+`num_batched_functions = 11` for the eleven base columns:
+
+| profile | N | conjectured | UDR (proven) | Johnson (proven, best `m`) |
+|---|---|---|---|---|
+| B16 | 2^15 | 197.24 | 57.98 | 96.58 (m = 3) |
+| B16 | 2^17 | 197.24 | 57.98 | 94.58 (m = 3) |
+| B4  | 2^15 | 198.44 | 79.06 | 97.90 (m = 6) |
+| B4  | 2^17 | 198.44 | 79.06 | 96.21 (m = 5) |
+
+The conjectured regime clears 100 bits at both profiles and both sizes. UDR and Johnson
+proven bits sit below 100 because the LDR commit-phase line count grows with `N`; the
+STARK's own `P16x4` reaches 100.18 proven Johnson bits at its smaller trace shape
+(log height ≈ 10), which `security::b16_reaches_100_johnson_bits_at_the_stark_shape`
+pins. Field-arithmetic terms (sumcheck round polynomials and U-LIN batching) are bounded
+by `terms / |K|` with `|K| ≈ 2^128` and well under 1,500 total functionals, i.e. under
+`2^−110` per term.
+
+The other backends are accounted with FRI's query-phase term only
+(`security::bits_table_every_backend`): each query of a Reed–Solomon proximity test at
+rate `ρ` passes a cheating prover with probability at most `α = (1 + 1/(2m))·√ρ` in the
+Johnson regime (the correlated-agreement theorem for RS codes; `m` as `best_ldr_m` picks
+for the FRI profile of the same rate) and `ρ` under the random-words conjecture, so `t`
+queries with 16 PoW bits give `16 − t·log2(α)` bits. Basefold and Ligero test one rate;
+WHIR tests round `i` at its own rate with `t_i` queries and the bound is the minimum over
+rounds. The commit-phase line-count term that caps FRI below 100 is not modelled, and
+Basefold's and WHIR's list-decoding soundness assumes mutual correlated agreement up to
+the Johnson bound (proven only up to unique decoding), so these figures are the papers'
+conjectured-regime bounds, not proven ones. Both sizes give the same numbers.
+
+| backend-profile | conjectured | Johnson | queries |
+|---|---|---|---|
+| basefold-b16, ligero-b16 | 200.00 | 97.77 | 46 |
+| basefold-b4, ligero-b4 | 202.00 | 98.26 (N = 2^15), 96.21 (2^17) | 93 |
+| whir-b16 | 200.00 | 97.77 | 46 + 37 + 23 + 17 |
+| whir-b4 | 202.00 | 98.26 (N = 2^15), 96.21 (2^17) | 93 + 62 + 31 + 21 |
+
+## §Zero knowledge
+
+Three independent masking sources cover three disjoint reveal sets.
+
+- Libra masks (`src/zerocheck.rs`) guard the five zero-check transcripts: one random
+  polynomial per ZC committed with `w` in block `G`, so the opened round polynomials
+  carry no witness information.
+- The uniform `R = R_0 + u·R_1` in the first commitment round masks everything the PCS
+  reveals at `ζ`. The joint rank condition on all `R`-functionals read by the proof is
+  tested at `N = 2^10` with 8 queries (`statement_tests::zk_mask_rank_is_full`).
+- Aligned pads (`PADW`, `h`'s random block, `MU`'s 256 free rows, the ballot column
+  pads) guarantee every `w̃` or `h̃` value revealed at a block point meets a uniform
+  coefficient with nonzero `eq` weight; the Vandermonde argument gives full rank on the
+  pad coefficients when the number of opened positions is ≤ the pad size (asserted by
+  `Layout`, exercised by `statement_tests::zk_every_opened_block_has_a_pad`).
+
+Honest-verifier zero-knowledge is the claim: on an honest witness, the proof's reveal is
+statistically close to a simulation from the public values alone. The simulator uses the
+Libra masks for the ZC transcripts, the uniform `R` for the PCS opens and the pads for
+the block-point evals; `statement_tests::zk_revealed_values_are_fresh` checks that two
+proofs of the same witness differ in every opened value, mask sum and query. The prover
+is not constant time; see §Not constant time.
+
+Hedge: all prover randomness (`R`, pads, Libra masks, Merkle salts) is derived from OS
+entropy mixed with the witness nonce and the package digest through
+`blake3::derive_key("vocdoni-wardens sumcheck v0 hedge", ...)`, with the hasher state
+zeroized (the `h_secret` pattern of `wardens_crypto::hash`).
+
+## §Tests
+
+Every ID has at least one `neg_*` and one `kill_*` test, read from the registry of
+`src/statement_tests.rs::every_check_has_neg_and_kill`.
+
+| ID | Negative tests | Kill tests |
+|---|---|---|
+| `ZC-F` | `neg_zc_f_vlo_bit_tampered_is_refused`, `neg_zc_f_p2_tampered_is_refused`, `neg_bal_vote_above_max_is_refused` | `kill_zc_f_group_off_passes_tampered_witness` |
+| `ZC-P` | `roundtrip_unique_mode_accepts_and_refuses_duplicate` | `kill_zc_p_group_off_passes_tampered_unique` |
+| `ZC-S` | `neg_zc_s_cost_cell_tampered_is_refused` | `kill_zc_s_group_off_passes_compensated_tamper` |
+| `ZC-L` | `neg_zc_l_h_tampered_is_refused` | `kill_zc_l_group_off_passes_sum_preserving_h_tamper` |
+| `ZC-T` | `neg_zc_t_mu_tampered_is_refused` | `kill_zc_t_group_off_passes_sum_preserving_ht_tamper` |
+| `U-LIN` (honest) | `roundtrip_bench_nu5` | — (identity is the sum of its sub-claims) |
+| `U-LIN-DEG` | `neg_ulin_g_degree_shift_is_refused` | `kill_ulin_g_degree_shift_passes_with_check_off` |
+
+`PCS` and the six `U-LIN` sub-functionals (`BAL-COST`, `BAL-MIN`, `BAL-MAX`, `DIF`,
+`BAL-COEF`, `MAP`) each have a `neg_*` test but no individual `kill_*` test. These are
+documented exceptions: `PCS` has no in-crate kill switch because turning off p3's FRI
+is not a local change, and the U-LIN sub-functionals share one identity, so killing any
+one kills the honest-case roundtrip. §Follow-ups notes both.
+
+## §Not constant time
+
+Neither the sumcheck prover nor the FRI opening is constant time: field inverses,
+Merkle-tree leaf layout and the LDE's radix-2 DFT all have secret-dependent timings. Run
+the prover where no timing or cache observer sits. The verifier takes only public
+inputs, the proof bytes and the policy, so it is independent of any secret.
+
+## §Follow-ups
+
+- Grouped inverses: cut the `h` columns to a quarter by storing one inverse per group of
+  four `(α − w)` denominators and proving the group identity (§Costs of the design spec).
+- Individual kill switches for the six `U-LIN` sub-functionals, so a sub-functional's
+  `kill_*` test can target it in isolation.
+- Element-wise zeroization of `h` after the opens (today the outer vector is dropped;
+  per-cell `zeroize` would match the `h_secret` pattern).
+- Compile-time tabulation of the `W_h` fills for the lookup block so the prover's
+  `h` fill does not grow quadratically with ν.
+- Alignment-gap randomisation: the gaps between adjacent blocks are filled with uniform
+  F today; a formal rank check against the gap coefficients would make the pad
+  argument apply to the gap positions the PCS could reveal under future opening schemes.
