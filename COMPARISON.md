@@ -1,7 +1,8 @@
 # Post-quantum voting protocols compared with vocdoni-wardens
 
 December 2026. This document compares vocdoni-wardens with the post-quantum (PQ) voting
-protocols we found in the literature. It covers 21 published protocols plus our own.
+protocols we found in the literature. It covers 21 published protocols, our own protocol, and
+DAVINCI v3-PQ, the draft post-quantum version of Vocdoni's on-chain voting protocol.
 
 ## How this comparison was made
 
@@ -54,6 +55,7 @@ No individual ballot is ever decrypted.
 | **Epoque** (EuroS&P 2021) | one honest trustee, honest devices | relaxed (from EVOLVE) | not measured | not measured | not measured | as EVOLVE | protocol theorems, honest board | IBE only; **inherits EVOLVE's broken parameters** |
 | **EVOLVE** (CCS 2017) | one honest authority | relaxed | 78 KB (original parameters, later shown invalid) | 8.5 ms | 2.9 ms (T-EVOLVE remeasure) | 18 KB and 0.15–0.22 s per voter per authority | classical ROM | C prototype, 11,000 voters; **binding broken at published parameters** |
 | **Haechi-PQ** (ePrint 2026/613) | the booth device (sees every vote) | relaxed | 98–584 KiB (10–100 options, computed) | not measured | not measured | device proof tree | QROM conjectural | sizes only |
+| **DAVINCI v3-PQ** (draft spec v1.6, 2026) | fewer than θ of ν wardens (ν ≤ 8), over the keys' whole lifetime | exact STARK (private; checked inside a ZisK batch proof) | 6.3 KB public per ballot (5 wardens, 16 fields); ≈202 KB upload to the sequencer | 1.71 s native, 4.5 s WASM (prototype circuit; final circuit not built) | 0.33 s of GPU per ballot in the batch proof | none per ballot; each warden proves its sum in ZisK on a 32 GB GPU | no proofs (≈106 conjectured bits); integrity through a classical BN254 wrapper and KZG | spec with 8 component PoCs |
 | **KMSS26 polling** (ePrint 2026/813) | at most t servers (honest majority for liveness) | exact, but discrete log | 74.8 KB at 16 servers | 109 ms at 128 servers | 0.45 ms (partial check) | none | classical ROM | Rust + Move contract |
 
 ### Mixnets
@@ -201,6 +203,41 @@ Merino-Gallardo showed that the shuffle proof first published in ABGST21 is unso
     by the authors.
 - **Costa et al.'s thesis** is a design for single-choice ballots with a single key holder.
 
+### DAVINCI v3-PQ: our on-chain sibling
+
+**The design.** DAVINCI v3-PQ is Vocdoni's draft post-quantum version of its deployed on-chain
+protocol, DAVINCI v2. It shares our core idea:
+- the voter splits the vote into Shamir shares over Goldilocks;
+- the shares travel to the wardens under ML-KEM-768;
+- a Plonky3 STARK proves the ballot valid;
+- the wardens' sums are interpolated at the end.
+
+**How it differs.** It commits each share with a 32-byte hash instead of a lattice commitment,
+so nobody can check the tally against a sum of commitments. Instead:
+- a sequencer verifies ballot proofs inside a ZisK zkVM batch proof;
+- each warden proves its own sum in ZisK on a 32 GB-class GPU;
+- an Ethereum contract verifies those proofs and interpolates the result.
+
+**Where it is ahead of us:**
+- **Smaller public record.** About 6.3 KB per ballot, against our ≈658 KB; its 196 KB ballot
+  proof is never published.
+- **Permissionless sequencers.** Several sequencers can accept ballots, so a voter can route
+  around a censoring one, where we have a single hub.
+- **A normative Benaloh cast-as-intended audit.**
+- **Hidden-write revoting.** A revote publishes nothing about which slot it overwrote.
+
+**Where it is behind:**
+- **Its integrity path is classical.** Every proof the contract checks goes through a BN254
+  PLONK wrapper, blobs use KZG commitments, and ECDSA authorises voter key registration. The
+  spec says so itself: only ballot secrecy is post-quantum today.
+- **It is a draft.** The final ballot circuit, the contracts and an end-to-end run do not exist
+  yet, and Annex A reports component proofs of concept only.
+- **Its voter prover is slower.** 1.71 s native on a prototype circuit, against our 155 ms.
+- **No security analysis yet.** It has none, and the spec states that no human cryptographer
+  has reviewed it.
+
+**How it scores.** 65.7 under the scorecard, flagged non-PQ.
+
 ### FHE, anonymity and coercion: things we do not do
 
 - **IRV without a mixnet.** Bonte–Nicolas–Smart and Goldhahn–Gjøsteen count IRV on encrypted
@@ -257,8 +294,9 @@ Merino-Gallardo showed that the shuffle proof first published in ABGST21 is unso
 
 ## Scorecard
 
-We scored the 12 complete protocols that have enough detail to score on 30 properties, and
-weighted them into one number from 0 to 100.
+We scored the 12 complete protocols that have enough detail to score, plus DAVINCI v3-PQ, on 30
+properties, and weighted them into one number from 0 to 100. DAVINCI v3-PQ was added later with
+the same rubric, weights and rules, and the same two experts.
 
 ### How the score was built
 
@@ -354,6 +392,10 @@ Settling those as rules resolved most cells at once.
 Both experts' first, independent scorings already put us first among the eligible protocols:
 64.0 against T-EVOLVE's 63.0 from Fable, and 66.3 against 59.0 from Astra.
 
+For DAVINCI v3-PQ the two independent scorings matched on 24 of 30 cells (69.7 from Fable,
+67.3 from Astra). The six differences were settled by the precedents already set for the
+other protocols, and both experts agreed to every cell.
+
 ### Decisions taken during scoring
 
 Each was argued by both experts and applied to every protocol:
@@ -416,7 +458,7 @@ Karuta second, and weighting proofs moves PQKryvos up. Our PQ rule changes no po
 - **It rates what each paper specifies and supports, not audited deployments.** A protocol whose
   paper leaves a part unstated loses points for that part, even if a later implementation fills
   it in. Karuta has 4 such cells and HSS-NTRU has 5.
-- **We scored our own protocol.**
+- **We scored our own protocol, and DAVINCI v3-PQ is also a Vocdoni design.**
   - What we did about it: both experts were told to be strict, our worked example was re-checked
     rather than copied, and a second model family scored independently.
   - What we can show: our cells were argued with citations to SPEC.md, and the sensitivity test
@@ -468,39 +510,39 @@ H = High, M = Medium, L = Low, – = None (absent by design), ? = not stated. Co
 order. Wardens is scored in verified mode with 5 wardens, threshold 3, census eligibility. In CSP
 mode V4 drops to Medium, and in unverified mode V3 drops to Low.
 
-| Id | W | wardens | T-EVOLVE | KMSS26 | ABGST21 | Karuta | PQKryvos | BNS25 | EVOLVE | BHM20 | Epoque | ABGS23 | HSS-NTRU |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| P1 | 7 | H | M | M | L | M | M | M | M | M | L | M | M |
-| P2 | 3 | L | L | L | L | ? | L | L | L | ? | L | L | ? |
-| P3 | 1 | L | L | L | M | ? | L | L | L | ? | L | L | ? |
-| P4 | 4 | L | L | L | L | L | L | L | L | L | L | L | L |
-| P5 | 2 | H | H | H | M | H | H | H | H | H | H | M | M |
-| P6 | 2 | H | H | H | H | M | H | M | L | H | H | H | M |
-| P7 | 2 | M | M | M | M | L | H | M | M | L | M | L | L |
-| V1 | 6 | – | – | – | M | – | – | – | – | – | M | – | – |
-| V2 | 5 | M | M | M | M | L | L | M | M | L | M | M | L |
-| V3 | 7 | H | H | H | L | H | M | M | L | M | L | L | L |
-| V4 | 5 | H | M | L | M | ? | L | M | M | L | L | ? | ? |
-| V5 | 2 | M | M | M | M | M | M | L | M | M | M | M | L |
-| Q1 | 9 | H | H | M | H | M | M | M | M | M | M | M | M |
-| Q2 | 4 | M | M | M | M | M | H | M | M | M | M | M | M |
-| Q3 | 5 | M | H | M | M | M | H | M | H | M | H | M | M |
-| Q4 | 4 | M | M | M | L | M | M | ? | L | L | L | L | L |
-| C1 | 3 | – | – | – | – | – | – | – | – | – | – | – | – |
-| C2 | 4 | L | – | – | M | – | – | – | – | – | – | L | – |
-| T1 | 2 | H | H | M | L | M | M | ? | M | M | M | L | L |
-| T2 | 0 | H | L | L | L | ? | L | L | L | L | L | L | L |
-| T3 | 1 | M | M | H | L | M | M | M | M | M | M | M | M |
-| T4 | 3 | M | L | M | M | L | L | L | L | L | L | ? | ? |
-| A1 | 4 | M | M | M | L | M | L | M | L | L | L | L | L |
-| A2 | 3 | L | L | H | M | L | L | L | L | L | L | M | L |
-| F1 | 3 | M | M | L | H | H | H | M | M | H | L | H | H |
-| F2 | 2 | M | ? | H | M | H | ? | M | ? | H | ? | ? | ? |
-| F3 | 2 | M | L | L | L | M | L | L | L | L | L | L | L |
-| F4 | 1 | M | M | M | M | M | ? | L | M | H | ? | L | M |
-| F5 | 3 | M | L | M | L | M | L | L | L | L | L | L | L |
-| F6 | 1 | M | H | M | M | M | H | L | L | L | L | H | H |
-| **Score** | | **67.0** | **59.7** | **57.7** | **57.0** | **52.7** | **51.3** | **47.7** | **46.7** | **46.7** | **46.3** | **46.3** | **40.0** |
+| Id | W | wardens | DAVINCI-PQ | T-EVOLVE | KMSS26 | ABGST21 | Karuta | PQKryvos | BNS25 | EVOLVE | BHM20 | Epoque | ABGS23 | HSS-NTRU |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| P1 | 7 | H | H | M | M | L | M | M | M | M | M | L | M | M |
+| P2 | 3 | L | L | L | L | L | ? | L | L | L | ? | L | L | ? |
+| P3 | 1 | L | L | L | L | M | ? | L | L | L | ? | L | L | ? |
+| P4 | 4 | L | L | L | L | L | L | L | L | L | L | L | L | L |
+| P5 | 2 | H | H | H | H | M | H | H | H | H | H | H | M | M |
+| P6 | 2 | H | H | H | H | H | M | H | M | L | H | H | H | M |
+| P7 | 2 | M | M | M | M | M | L | H | M | M | L | M | L | L |
+| V1 | 6 | – | M | – | – | M | – | – | – | – | – | M | – | – |
+| V2 | 5 | M | M | M | M | M | L | L | M | M | L | M | M | L |
+| V3 | 7 | H | H | H | H | L | H | M | M | L | M | L | L | L |
+| V4 | 5 | H | H | M | L | M | ? | L | M | M | L | L | ? | ? |
+| V5 | 2 | M | M | M | M | M | M | M | L | M | M | M | M | L |
+| Q1 | 9 | H | M | H | M | H | M | M | M | M | M | M | M | M |
+| Q2 | 4 | M | L | M | M | M | M | H | M | M | M | M | M | M |
+| Q3 | 5 | M | M | H | M | M | M | H | M | H | M | H | M | M |
+| Q4 | 4 | M | M | M | M | L | M | M | ? | L | L | L | L | L |
+| C1 | 3 | – | – | – | – | – | – | – | – | – | – | – | – | – |
+| C2 | 4 | L | M | – | – | M | – | – | – | – | – | – | L | – |
+| T1 | 2 | H | L | H | M | L | M | M | ? | M | M | M | L | L |
+| T2 | 0 | H | H | L | L | L | ? | L | L | L | L | L | L | L |
+| T3 | 1 | M | H | M | H | L | M | M | M | M | M | M | M | M |
+| T4 | 3 | M | M | L | M | M | L | L | L | L | L | L | ? | ? |
+| A1 | 4 | M | M | M | M | L | M | L | M | L | L | L | L | L |
+| A2 | 3 | L | H | L | H | M | L | L | L | L | L | L | M | L |
+| F1 | 3 | M | M | M | L | H | H | H | M | M | H | L | H | H |
+| F2 | 2 | M | ? | ? | H | M | H | ? | M | ? | H | ? | ? | ? |
+| F3 | 2 | M | L | L | L | L | M | L | L | L | L | L | L | L |
+| F4 | 1 | M | L | M | M | M | M | ? | L | M | H | ? | L | M |
+| F5 | 3 | M | L | L | M | L | M | L | L | L | L | L | L | L |
+| F6 | 1 | M | M | H | M | M | M | H | L | L | L | L | H | H |
+| **Score** | | **67.0** | **65.7** | **59.7** | **57.7** | **57.0** | **52.7** | **51.3** | **47.7** | **46.7** | **46.7** | **46.3** | **46.3** | **40.0** |
 
 ### Scores by category
 
@@ -509,6 +551,7 @@ Each category score is out of 100. The last column counts the cells the paper le
 | Protocol | Score | Privacy | Verifiability | PQ security | Coercion | Trust | Availability | Practicality | n/s |
 |---|---|---|---|---|---|---|---|---|---|
 | wardens | 67.0 | 71 | 67 | 80 | 19 | 78 | 52 | 67 | 0 |
+| DAVINCI-PQ | 65.7 | 71 | 83 | 61 | 38 | 61 | 81 | 39 | 1 |
 | T-EVOLVE | 59.7 | 60 | 60 | 88 | 0 | 61 | 52 | 44 | 1 |
 | KMSS26 | 57.7 | 60 | 53 | 67 | 0 | 72 | 81 | 58 | 0 |
 | ABGST21 | 57.0 | 48 | 57 | 74 | 38 | 50 | 48 | 61 | 0 |
@@ -554,6 +597,13 @@ Each category score is out of 100. The last column counts the cells the paper le
 
 **Not post-quantum throughout** (scores for information):
 
+- **DAVINCI v3-PQ, 65.7.** Close behind us, with a different profile:
+  - **Ahead of us** on verifiability (83: a Benaloh audit and proof-checked exclusions) and
+    availability (81: permissionless sequencers and a contract instead of a single hub).
+  - **Behind us** on PQ security (61) and practicality (39): its integrity is classical, it has
+    no security analysis, and it is a draft with no end-to-end run.
+  - **If its integrity path became post-quantum** (Q1 High) it would score 68.7. It has a
+    stated migration path to direct on-chain STARK verification.
 - **KMSS26 polling, 57.7.** Its public chain gives it the best availability and censorship
   scores, but its commitments and proofs are classical, and it has no census.
 - **Bonte–Nicolas–Smart, 47.7.** The only built IRV count on encrypted ballots, but its ballot
@@ -579,9 +629,11 @@ coverage weighs most. With them, a complete PQ design with strong trust properti
 mixnet. A reader who cares most about ballot size, any-format ballots or published theorems
 would put Karuta or T-EVOLVE first. The category scores show the trade-off.
 
-**No protocol does well on coercion or long-term privacy.** Every one scores Low or None on
-everlasting privacy, receipt-freeness and coercion resistance. The best coercion score is
-ABGST21's hidden revoting, at 38, and ABGST21 is broken.
+**No protocol does well on coercion or long-term privacy.**
+- Every protocol scores Low on everlasting privacy and None on receipt-freeness.
+- The best coercion category score is 38, reached only through hidden revoting (Medium on C2):
+  - ABGST21, which is broken;
+  - DAVINCI v3-PQ, whose integrity is not post-quantum.
 
 **What would raise our score** (points at these weights):
 
@@ -693,6 +745,24 @@ scoring records.
     - parameters (trip-wire detection is far below 100 bits);
     - robustness (any mixer or auditor can abort);
     - maturity and openness.
+- **DAVINCI v3-PQ (65.7, integrity not PQ).**
+  - **High** on:
+    - privacy (fewer than θ wardens);
+    - fairness and ballot independence;
+    - universal and eligibility verifiability (every step proven, census and PQ key map pinned
+      at creation);
+    - decentralization and censorship (permissionless sequencers, an Ethereum contract as
+      coordinator).
+  - **Medium** on:
+    - cast-as-intended: a Benaloh audit, but a device holding the voter's key can later
+      overwrite the vote invisibly;
+    - coercion: hidden revoting;
+    - PQ coverage: the BN254 wrapper, KZG and ECDSA key registration are classical.
+  - **Low** on:
+    - the proof model (no proofs, conjectured FRI bounds);
+    - setup (the KZG and PLONK ceremonies leave toxic waste);
+    - scalability, infrastructure and maturity (32 GB GPUs, a draft with component PoCs only).
+  - Voter cost is unstated, because the final ballot circuit does not exist yet.
 - **KMSS26 polling (57.7, integrity not PQ).**
   - **High** on fairness, decentralization and censorship, thanks to the public chain.
   - **Medium** on PQ coverage: Pedersen and Ristretto255 proofs are classical.
@@ -789,6 +859,8 @@ Category totals (out of 100) in each round, and the weight of PQ coverage (Q1):
 - Costa, Martínez, Morillo. *Lattice-based proof of a shuffle*. FC 2019 Voting workshop, ePrint
   2019/357; Costa Miranda, *Long-term privacy in electronic voting systems*, PhD, UPC 2021.
 - Bonte, Nicolas, Smart. *Complex Elections via Threshold FHE*. ePrint 2025/1482.
+- Vocdoni. *DAVINCI v3-PQ: Post-Quantum Protocol Specification*, draft v1.6, 2026-11-10.
+  https://spec.davinci.vote/v3-pq/
 - Goldhahn, Gjøsteen. *Depth Optimized Circuits for Lattice Based Voting*. ePrint 2024/1513.
 - Chillotti, Gama, Georgieva, Izabachène. *A Homomorphic LWE Based E-voting Scheme*. PQCrypto
   2016.
