@@ -583,120 +583,13 @@ Each category score is out of 100. The last column counts the cells the paper le
 | HSS-NTRU | 40.0 | 44 | 25 | 61 | 0 | 39 | 33 | 53 | 5 |
 
 
-### Charts
+### Chart
 
-The charts below draw the tables above; the tables remain the reference. In the labels, * marks a
-protocol whose integrity is not post-quantum and † marks a broken one.
+![Total and category scores per protocol](comparison-scores.svg)
 
-**Total score.** All 13 scored protocols. The scale has a floor of about 30.
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
-xychart-beta horizontal
-    title "Total score, 0 to 100 (* integrity not PQ, † broken)"
-    x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "ABGST21 †", "Karuta", "PQKryvos", "BNS25 *", "EVOLVE †", "BHM20", "Epoque †", "ABGS23 †", "HSS-NTRU †"]
-    y-axis "Score" 0 --> 100
-    bar [67.0, 65.7, 59.7, 57.7, 57.0, 52.7, 51.3, 47.7, 46.7, 46.7, 46.3, 46.3, 40.0]
-```
-
-**Category scores.** The five ranked protocols plus DAVINCI v3-PQ and KMSS26, on the
-same 0 to 100 scale. Each chart is one category, so a protocol's profile reads across the
-seven charts.
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
-xychart-beta
-    title "Privacy, category score 0 to 100"
-    x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
-    y-axis "Score" 0 --> 100
-    bar [71, 71, 60, 60, 48, 63, 51]
-```
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
-xychart-beta
-    title "Verifiability, category score 0 to 100"
-    x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
-    y-axis "Score" 0 --> 100
-    bar [67, 83, 60, 53, 47, 37, 37]
-```
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
-xychart-beta
-    title "PQ security and analysis, category score 0 to 100"
-    x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
-    y-axis "Score" 0 --> 100
-    bar [80, 61, 88, 67, 67, 80, 61]
-```
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
-xychart-beta
-    title "Coercion, category score 0 to 100"
-    x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
-    y-axis "Score" 0 --> 100
-    bar [19, 38, 0, 0, 0, 0, 0]
-```
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
-xychart-beta
-    title "Trust and decentralization, category score 0 to 100"
-    x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
-    y-axis "Score" 0 --> 100
-    bar [78, 61, 61, 72, 50, 50, 50]
-```
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
-xychart-beta
-    title "Availability and censorship, category score 0 to 100"
-    x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
-    y-axis "Score" 0 --> 100
-    bar [52, 81, 52, 81, 52, 33, 33]
-```
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
-xychart-beta
-    title "Practicality, category score 0 to 100"
-    x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
-    y-axis "Score" 0 --> 100
-    bar [67, 39, 44, 58, 81, 47, 67]
-```
-
-
-**Costs, as reported.** These come from the summary tables, measured by each paper on its own
-hardware, so the bars show orders of magnitude, not exact ratios.
-- **Record size:**
-  - DAVINCI v3-PQ counts its 6.3 KB public package; the voter also uploads a 196 KB proof
-    that is never published.
-  - T-EVOLVE is an estimate for this comparison (187 to 205 KB).
-  - wardens counts the full envelope with its STARK.
-  - PQKryvos is left out because its total ballot size is not reported.
-- **Voter time:**
-  - T-EVOLVE is the upper end of its 24 to 47 ms range.
-  - KMSS26 is measured at 128 servers.
-  - DAVINCI v3-PQ is measured on a prototype circuit, not its final one.
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
-xychart-beta horizontal
-    title "Bytes one ballot adds to the record, KB"
-    x-axis ["DAVINCI-PQ *", "BNS25 *", "KMSS26 *", "Karuta", "T-EVOLVE", "wardens"]
-    y-axis "KB per ballot" 0 --> 700
-    bar [6.3, 19.3, 74.8, 181.5, 196, 658]
-```
-
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
-xychart-beta horizontal
-    title "Voter time to build a ballot, ms (as reported, different machines)"
-    x-axis ["T-EVOLVE", "KMSS26 *", "Karuta", "wardens", "BNS25 *", "PQKryvos", "DAVINCI-PQ *"]
-    y-axis "Milliseconds" 0 --> 1800
-    bar [47, 109, 148, 155, 1075, 1500, 1710]
-```
+The chart shows the total score and the seven category scores of the five ranked protocols plus
+DAVINCI v3-PQ and KMSS26, on the same 0 to 100 scale. Each protocol has its own colour and marker
+shape. The tables above hold the exact values.
 
 ## Verdict: ranking
 

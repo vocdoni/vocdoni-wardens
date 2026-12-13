@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="560" viewBox="0 0 980 560" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="980" height="560" fill="#fcfcfb"/>
+<text x="70" y="30" font-size="17" font-weight="600" fill="#0b0b0b">Total score and category scores, 0 to 100</text>
+<text x="70" y="50" font-size="12" fill="#52514e">Weighted scorecard of COMPARISON.md. * = integrity not post-quantum. Broken protocols are not shown.</text>
+<circle cx="76.0" cy="74.0" r="5.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="88" y="78" font-size="12.5" fill="#0b0b0b">vocdoni-wardens <tspan fill="#52514e">67.0</tspan></text>
+<rect x="296.0" y="69.0" width="10.0" height="10.0" rx="1.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/>
+<text x="313" y="78" font-size="12.5" fill="#0b0b0b">DAVINCI v3-PQ * <tspan fill="#52514e">65.7</tspan></text>
+<polygon points="526.0,67.0 533.0,74.0 526.0,81.0 519.0,74.0" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"/>
+<text x="538" y="78" font-size="12.5" fill="#0b0b0b">T-EVOLVE <tspan fill="#52514e">59.7</tspan></text>
+<polygon points="751.0,67.0 757.5,79.0 744.5,79.0" fill="#eda100" stroke="#fcfcfb" stroke-width="2"/>
+<text x="763" y="78" font-size="12.5" fill="#0b0b0b">KMSS26 polling * <tspan fill="#52514e">57.7</tspan></text>
+<polygon points="76.0,103.0 82.5,91.0 69.5,91.0" fill="#e87ba4" stroke="#fcfcfb" stroke-width="2"/>
+<text x="88" y="100" font-size="12.5" fill="#0b0b0b">Karuta <tspan fill="#52514e">52.7</tspan></text>
+<polygon points="307.0,96.0 304.0,101.2 298.0,101.2 295.0,96.0 298.0,90.8 304.0,90.8" fill="#008300" stroke="#fcfcfb" stroke-width="2"/>
+<text x="313" y="100" font-size="12.5" fill="#0b0b0b">PQKryvos <tspan fill="#52514e">51.3</tspan></text>
+<polygon points="523.4,90.0 528.6,90.0 528.6,93.4 532.0,93.4 532.0,98.6 528.6,98.6 528.6,102.0 523.4,102.0 523.4,98.6 520.0,98.6 520.0,93.4 523.4,93.4" fill="#6250d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="538" y="100" font-size="12.5" fill="#0b0b0b">BHM20 <tspan fill="#52514e">46.7</tspan></text>
+<line x1="70" x2="960" y1="490.0" y2="490.0" stroke="#e6e5e1" stroke-width="1"/>
+<text x="60" y="494.0" font-size="11.5" fill="#52514e" text-anchor="end">0</text>
+<line x1="70" x2="960" y1="416.0" y2="416.0" stroke="#e6e5e1" stroke-width="1"/>
+<text x="60" y="420.0" font-size="11.5" fill="#52514e" text-anchor="end">20</text>
+<line x1="70" x2="960" y1="342.0" y2="342.0" stroke="#e6e5e1" stroke-width="1"/>
+<text x="60" y="346.0" font-size="11.5" fill="#52514e" text-anchor="end">40</text>
+<line x1="70" x2="960" y1="268.0" y2="268.0" stroke="#e6e5e1" stroke-width="1"/>
+<text x="60" y="272.0" font-size="11.5" fill="#52514e" text-anchor="end">60</text>
+<line x1="70" x2="960" y1="194.0" y2="194.0" stroke="#e6e5e1" stroke-width="1"/>
+<text x="60" y="198.0" font-size="11.5" fill="#52514e" text-anchor="end">80</text>
+<line x1="70" x2="960" y1="120.0" y2="120.0" stroke="#e6e5e1" stroke-width="1"/>
+<text x="60" y="124.0" font-size="11.5" fill="#52514e" text-anchor="end">100</text>
+<line x1="181.2" x2="181.2" y1="114" y2="490" stroke="#a8a7a2" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="125.6" y="514" font-size="12.5" fill="#0b0b0b" text-anchor="middle" font-weight="600">Total</text>
+<text x="236.9" y="514" font-size="12.5" fill="#0b0b0b" text-anchor="middle">Privacy</text>
+<text x="348.1" y="514" font-size="12.5" fill="#0b0b0b" text-anchor="middle">Verifiability</text>
+<text x="459.4" y="514" font-size="12.5" fill="#0b0b0b" text-anchor="middle">PQ security</text>
+<text x="570.6" y="514" font-size="12.5" fill="#0b0b0b" text-anchor="middle">Coercion</text>
+<text x="681.9" y="514" font-size="12.5" fill="#0b0b0b" text-anchor="middle">Trust</text>
+<text x="793.1" y="514" font-size="12.5" fill="#0b0b0b" text-anchor="middle">Availability</text>
+<text x="904.4" y="514" font-size="12.5" fill="#0b0b0b" text-anchor="middle">Practicality</text>
+<line x1="70" x2="960" y1="490" y2="490" stroke="#a8a7a2" stroke-width="1"/>
+<g><title>vocdoni-wardens: Total 67.0</title><circle cx="90.0" cy="242.1" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>DAVINCI v3-PQ *: Total 65.7</title><rect x="95.9" y="240.9" width="12.0" height="12.0" rx="1.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>T-EVOLVE: Total 59.7</title><polygon points="113.8,261.1 121.8,269.1 113.8,277.1 105.8,269.1" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>KMSS26 polling *: Total 57.7</title><polygon points="125.6,268.5 133.1,282.5 118.1,282.5" fill="#eda100" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>Karuta: Total 52.7</title><polygon points="137.5,303.0 145.0,289.0 130.0,289.0" fill="#e87ba4" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>PQKryvos: Total 51.3</title><polygon points="156.4,300.2 152.9,306.3 145.9,306.3 142.4,300.2 145.9,294.1 152.9,294.1" fill="#008300" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>BHM20: Total 46.7</title><polygon points="158.6,310.2 163.8,310.2 163.8,314.6 168.2,314.6 168.2,319.8 163.8,319.8 163.8,324.2 158.6,324.2 158.6,319.8 154.2,319.8 154.2,314.6 158.6,314.6" fill="#6250d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>vocdoni-wardens: Privacy 71</title><circle cx="201.3" cy="227.3" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>DAVINCI v3-PQ *: Privacy 71</title><rect x="207.1" y="221.3" width="12.0" height="12.0" rx="1.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>T-EVOLVE: Privacy 60</title><polygon points="225.0,260.0 233.0,268.0 225.0,276.0 217.0,268.0" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>KMSS26 polling *: Privacy 60</title><polygon points="236.9,260.0 244.4,274.0 229.4,274.0" fill="#eda100" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>Karuta: Privacy 48</title><polygon points="248.7,320.4 256.2,306.4 241.2,306.4" fill="#e87ba4" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>PQKryvos: Privacy 63</title><polygon points="267.6,256.9 264.1,263.0 257.1,263.0 253.6,256.9 257.1,250.8 264.1,250.8" fill="#008300" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>BHM20: Privacy 51</title><polygon points="269.9,294.3 275.1,294.3 275.1,298.7 279.5,298.7 279.5,303.9 275.1,303.9 275.1,308.3 269.9,308.3 269.9,303.9 265.5,303.9 265.5,298.7 269.9,298.7" fill="#6250d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>vocdoni-wardens: Verifiability 67</title><circle cx="312.5" cy="242.1" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>DAVINCI v3-PQ *: Verifiability 83</title><rect x="318.4" y="176.9" width="12.0" height="12.0" rx="1.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>T-EVOLVE: Verifiability 60</title><polygon points="336.3,260.0 344.3,268.0 336.3,276.0 328.3,268.0" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>KMSS26 polling *: Verifiability 53</title><polygon points="348.1,285.9 355.6,299.9 340.6,299.9" fill="#eda100" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>Karuta: Verifiability 47</title><polygon points="360.0,324.1 367.5,310.1 352.5,310.1" fill="#e87ba4" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>PQKryvos: Verifiability 37</title><polygon points="378.9,353.1 375.4,359.2 368.4,359.2 364.9,353.1 368.4,347.0 375.4,347.0" fill="#008300" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>BHM20: Verifiability 37</title><polygon points="381.1,346.1 386.3,346.1 386.3,350.5 390.7,350.5 390.7,355.7 386.3,355.7 386.3,360.1 381.1,360.1 381.1,355.7 376.7,355.7 376.7,350.5 381.1,350.5" fill="#6250d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>vocdoni-wardens: PQ security 80</title><circle cx="423.8" cy="194.0" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>DAVINCI v3-PQ *: PQ security 61</title><rect x="429.6" y="258.3" width="12.0" height="12.0" rx="1.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>T-EVOLVE: PQ security 88</title><polygon points="447.5,156.4 455.5,164.4 447.5,172.4 439.5,164.4" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>KMSS26 polling *: PQ security 67</title><polygon points="459.4,234.1 466.9,248.1 451.9,248.1" fill="#eda100" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>Karuta: PQ security 67</title><polygon points="471.2,250.1 478.7,236.1 463.7,236.1" fill="#e87ba4" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>PQKryvos: PQ security 80</title><polygon points="490.1,194.0 486.6,200.1 479.6,200.1 476.1,194.0 479.6,187.9 486.6,187.9" fill="#008300" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>BHM20: PQ security 61</title><polygon points="492.4,257.3 497.6,257.3 497.6,261.7 502.0,261.7 502.0,266.9 497.6,266.9 497.6,271.3 492.4,271.3 492.4,266.9 488.0,266.9 488.0,261.7 492.4,261.7" fill="#6250d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>vocdoni-wardens: Coercion 19</title><circle cx="535.0" cy="419.7" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>DAVINCI v3-PQ *: Coercion 38</title><rect x="540.9" y="343.4" width="12.0" height="12.0" rx="1.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>T-EVOLVE: Coercion 0</title><polygon points="558.8,482.0 566.8,490.0 558.8,498.0 550.8,490.0" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>KMSS26 polling *: Coercion 0</title><polygon points="570.6,482.0 578.1,496.0 563.1,496.0" fill="#eda100" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>Karuta: Coercion 0</title><polygon points="582.5,498.0 590.0,484.0 575.0,484.0" fill="#e87ba4" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>PQKryvos: Coercion 0</title><polygon points="601.4,490.0 597.9,496.1 590.9,496.1 587.4,490.0 590.9,483.9 597.9,483.9" fill="#008300" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>BHM20: Coercion 0</title><polygon points="603.6,483.0 608.8,483.0 608.8,487.4 613.2,487.4 613.2,492.6 608.8,492.6 608.8,497.0 603.6,497.0 603.6,492.6 599.2,492.6 599.2,487.4 603.6,487.4" fill="#6250d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>vocdoni-wardens: Trust 78</title><circle cx="646.3" cy="201.4" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>DAVINCI v3-PQ *: Trust 61</title><rect x="652.1" y="258.3" width="12.0" height="12.0" rx="1.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>T-EVOLVE: Trust 61</title><polygon points="670.0,256.3 678.0,264.3 670.0,272.3 662.0,264.3" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>KMSS26 polling *: Trust 72</title><polygon points="681.9,215.6 689.4,229.6 674.4,229.6" fill="#eda100" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>Karuta: Trust 50</title><polygon points="693.7,313.0 701.2,299.0 686.2,299.0" fill="#e87ba4" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>PQKryvos: Trust 50</title><polygon points="712.6,305.0 709.1,311.1 702.1,311.1 698.6,305.0 702.1,298.9 709.1,298.9" fill="#008300" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>BHM20: Trust 50</title><polygon points="714.9,298.0 720.1,298.0 720.1,302.4 724.5,302.4 724.5,307.6 720.1,307.6 720.1,312.0 714.9,312.0 714.9,307.6 710.5,307.6 710.5,302.4 714.9,302.4" fill="#6250d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>vocdoni-wardens: Availability 52</title><circle cx="757.5" cy="297.6" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>DAVINCI v3-PQ *: Availability 81</title><rect x="763.4" y="184.3" width="12.0" height="12.0" rx="1.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>T-EVOLVE: Availability 52</title><polygon points="781.3,289.6 789.3,297.6 781.3,305.6 773.3,297.6" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>KMSS26 polling *: Availability 81</title><polygon points="793.1,182.3 800.6,196.3 785.6,196.3" fill="#eda100" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>Karuta: Availability 52</title><polygon points="805.0,305.6 812.5,291.6 797.5,291.6" fill="#e87ba4" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>PQKryvos: Availability 33</title><polygon points="823.9,367.9 820.4,374.0 813.4,374.0 809.9,367.9 813.4,361.8 820.4,361.8" fill="#008300" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>BHM20: Availability 33</title><polygon points="826.1,360.9 831.3,360.9 831.3,365.3 835.7,365.3 835.7,370.5 831.3,370.5 831.3,374.9 826.1,374.9 826.1,370.5 821.7,370.5 821.7,365.3 826.1,365.3" fill="#6250d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>vocdoni-wardens: Practicality 67</title><circle cx="868.8" cy="242.1" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>DAVINCI v3-PQ *: Practicality 39</title><rect x="874.6" y="339.7" width="12.0" height="12.0" rx="1.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>T-EVOLVE: Practicality 44</title><polygon points="892.5,319.2 900.5,327.2 892.5,335.2 884.5,327.2" fill="#1baf7a" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>KMSS26 polling *: Practicality 58</title><polygon points="904.4,267.4 911.9,281.4 896.9,281.4" fill="#eda100" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>Karuta: Practicality 81</title><polygon points="916.2,198.3 923.7,184.3 908.7,184.3" fill="#e87ba4" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>PQKryvos: Practicality 47</title><polygon points="935.1,316.1 931.6,322.2 924.6,322.2 921.1,316.1 924.6,310.0 931.6,310.0" fill="#008300" stroke="#fcfcfb" stroke-width="2"/></g>
+<g><title>BHM20: Practicality 67</title><polygon points="937.4,235.1 942.6,235.1 942.6,239.5 947.0,239.5 947.0,244.7 942.6,244.7 942.6,249.1 937.4,249.1 937.4,244.7 933.0,244.7 933.0,239.5 937.4,239.5" fill="#6250d6" stroke="#fcfcfb" stroke-width="2"/></g>
+</svg>
