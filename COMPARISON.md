@@ -591,6 +591,7 @@ protocol whose integrity is not post-quantum and † marks a broken one.
 **Total score.** All 13 scored protocols. The scale has a floor of about 30.
 
 ```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
 xychart-beta horizontal
     title "Total score, 0 to 100 (* integrity not PQ, † broken)"
     x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "ABGST21 †", "Karuta", "PQKryvos", "BNS25 *", "EVOLVE †", "BHM20", "Epoque †", "ABGS23 †", "HSS-NTRU †"]
@@ -603,6 +604,7 @@ same 0 to 100 scale. Each chart is one category, so a protocol's profile reads a
 seven charts.
 
 ```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
 xychart-beta
     title "Privacy, category score 0 to 100"
     x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
@@ -611,6 +613,7 @@ xychart-beta
 ```
 
 ```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
 xychart-beta
     title "Verifiability, category score 0 to 100"
     x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
@@ -619,6 +622,7 @@ xychart-beta
 ```
 
 ```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
 xychart-beta
     title "PQ security and analysis, category score 0 to 100"
     x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
@@ -627,6 +631,7 @@ xychart-beta
 ```
 
 ```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
 xychart-beta
     title "Coercion, category score 0 to 100"
     x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
@@ -635,6 +640,7 @@ xychart-beta
 ```
 
 ```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
 xychart-beta
     title "Trust and decentralization, category score 0 to 100"
     x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
@@ -643,6 +649,7 @@ xychart-beta
 ```
 
 ```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
 xychart-beta
     title "Availability and censorship, category score 0 to 100"
     x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
@@ -651,6 +658,7 @@ xychart-beta
 ```
 
 ```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
 xychart-beta
     title "Practicality, category score 0 to 100"
     x-axis ["wardens", "DAVINCI-PQ *", "T-EVOLVE", "KMSS26 *", "Karuta", "PQKryvos", "BHM20"]
@@ -673,6 +681,7 @@ hardware, so the bars show orders of magnitude, not exact ratios.
   - DAVINCI v3-PQ is measured on a prototype circuit, not its final one.
 
 ```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
 xychart-beta horizontal
     title "Bytes one ballot adds to the record, KB"
     x-axis ["DAVINCI-PQ *", "BNS25 *", "KMSS26 *", "Karuta", "T-EVOLVE", "wardens"]
@@ -681,6 +690,7 @@ xychart-beta horizontal
 ```
 
 ```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2b6cb0"}}}}%%
 xychart-beta horizontal
     title "Voter time to build a ballot, ms (as reported, different machines)"
     x-axis ["T-EVOLVE", "KMSS26 *", "Karuta", "wardens", "BNS25 *", "PQKryvos", "DAVINCI-PQ *"]
