@@ -262,37 +262,170 @@ weighted them into one number from 0 to 100.
 
 ### How the score was built
 
-- **Properties.** An e-voting expert drew the list from the standard references: the Council of
-  Europe e-voting recommendation CM/Rec(2017)5, the Swiss e-voting ordinance (VEleS), the
-  verifiability and ballot-privacy SoKs (S&P 2016, S&P 2015), the accountability, coercion and
-  receipt-freeness definitions (Küsters et al., Juels et al., Benaloh–Tuinstra) and the
-  everlasting-privacy SoK (PoPETs 2023). Each property has three levels, High, Medium and Low
-  (plus None), defined so that a paper decides the level.
-- **Weights.** Two experts on different model families, Fable 5.2 and GPT Astra, proposed
-  weights independently, then challenged each other for two rounds until both agreed. One fixed
-  rule came from us: post-quantum coverage gets the highest weight, because quantum computing is
-  advancing fast. Security properties carry 88 points and practicality 12.
-- **Scores.** The same two experts scored every cell independently from the papers and the
-  verified entries above, with a citation for each. They disagreed on 90 of 360 cells at first.
-  Two challenge rounds and a coordinator proposal, which both then accepted cell by cell, closed
-  every one.
-- **Formula.** High = 3, Medium = 2, Low = 1, None = 0. The score is the weighted sum divided by
-  the maximum (300). A property the paper does not state ("?") scores 0, except on the trust rows
-  P1, V3, V4, T1, T2 and T4, where it counts as Low: an unstated trust assumption is a trusted
-  party.
-- **Breaks.** A published, unrepaired attack lowers the property it defeats and marks the
-  protocol "broken". A broken protocol is shown but not ranked. Two such breaks apply:
-  - the BLM25 shuffle flaw (ABGST21, ABGS23, HSS-NTRU);
-  - T-EVOLVE's demonstration that EVOLVE's published parameters let one commitment open to two
-    different messages (EVOLVE, and Epoque, which reuses those parameters). T-EVOLVE notes that
-    a larger modulus repairs it.
+The score answers one question: which published PQ voting protocol is the best basis for real,
+remote elections, given what each paper specifies and supports? It was built in six steps, and
+each step was fixed before the next one started.
 
-**The scale has a floor.** A protocol at Low everywhere would still score about 30, so read the
-numbers as a ranking, not a percentage of perfection.
+1. **A fixed list of properties.** An e-voting expert drew 30 properties in 7 categories from
+   the standard references rather than inventing them. The sources were:
+   - the Council of Europe e-voting standards (CM/Rec(2017)5);
+   - the Swiss e-voting ordinance (VEleS), binding e-voting regulation in force;
+   - the SoKs on verifiability (S&P 2016), ballot privacy (S&P 2015) and everlasting privacy
+     (PoPETs 2023);
+   - the definitions of accountability (Küsters et al.), coercion resistance (Juels et al.) and
+     receipt-freeness (Benaloh–Tuinstra).
 
-**We scored our own protocol.** Both experts were told to be strict with it, and one of them
-lowered two of our cells in its first pass before the evidence moved them back. Read our row
-with that in mind.
+   The 11 properties we asked for are all in. The expert added cast-as-intended,
+   recorded-as-cast, universal and eligibility verifiability, and ten more the standards require.
+   Candidates that a paper cannot decide, such as usability, accessibility and legal compliance,
+   were dropped with a reason.
+2. **A rubric a paper can decide.** Each property has three levels, High, Medium and Low (plus
+   None where it is absent by design). Each level is stated in terms a paper either meets or
+   does not: who must collude, which check exists, which measurement is reported. Appendix A has
+   the full rubric.
+3. **Weights agreed between two independent experts.** Fable 5.2 and GPT Astra are models from
+   different families. Each proposed weights alone, with a reason for every weight, then
+   challenged the other's proposal. After two rounds they agreed on 26 of 30 weights. The last
+   four had each been proposed or accepted by both at some point, so the coordinator picked one
+   value for each, and both signed off on the final vector.
+   - One rule came from us: post-quantum coverage gets the highest weight, because quantum
+     computing is advancing fast.
+   - Appendix C shows how the weights moved round by round.
+4. **Cells scored twice, independently, with evidence.** The same two experts scored all 360
+   cells (12 protocols × 30 properties) without seeing each other's work.
+   - They used the paper texts and the verified entries above, with a citation (file and line or
+     section) for every cell that was not obvious.
+   - They were told to be strict with our own protocol.
+5. **Disagreements resolved by evidence, not by averaging.** Each expert received the other's
+   scores and notes, and for every disputed cell had to accept, hold with a citation, or propose
+   a level.
+   - Recurring disputes were settled as explicit rules (listed below) and applied to every
+     protocol alike.
+   - The last 52 cells went to a coordinator proposal that both experts reviewed cell by cell.
+     Astra's six objections were checked against the sources and accepted, and Fable confirmed
+     them.
+   - Every cell ended with both experts' agreement.
+6. **One formula, plus gates.** The total is a weighted sum: High = 3, Medium = 2, Low = 1,
+   None = 0, divided by the maximum of 300. Two properties are not averaged away: a published,
+   unrepaired break, and a classical component in the integrity path. They act as gates, so
+   such protocols are shown with their score but not ranked.
+
+### Why this method
+
+**It is the standard way to compare options against many criteria.** A weighted sum over
+explicit criteria (multi-attribute scoring) is what procurement, certification and technology
+assessments use when no option wins on every axis. Its advantages over the alternatives:
+
+- **It is transparent and decomposable.** Every point of a total traces to one cell, one rubric
+  level and one citation, and anyone can change a weight and recompute.
+- **It keeps trade-offs visible.** The category scores sit next to the total, so a reader who
+  cares about practicality more than privacy can see which protocol wins for them.
+- **It does not let strengths hide disqualifiers.** Security breaks and classical components are
+  gates outside the sum, so a fast but broken mixnet cannot outscore a sound one.
+
+**We considered the alternatives and rejected them:**
+
+| Alternative | Why we did not use it |
+|---|---|
+| Holistic expert ranking | Our own first draft ranked Karuta first, judging by feel. Its weighting of implementation and ballot size was implicit and could not be checked. Making the criteria explicit is what exposed that. |
+| Unweighted count of properties | Treats "who can read the votes" like "which licence". It is kept below as a sensitivity check, and gives the same order. |
+| AHP pairwise comparison | 30 criteria need 435 pairwise judgments, and pairwise answers are often inconsistent. It is no less subjective than direct weights and much harder to audit. |
+| No aggregation (Pareto front only) | Honest, but no protocol dominates, so it gives no answer. The category table serves readers who want this view. |
+| Lexicographic (one criterion first) | One property would decide everything. We use gates for the true disqualifiers instead. |
+
+**Its weak points are the subjective weights and self-scoring.** We address both with
+measurements rather than assertions: the agreement statistics below, and a sensitivity test
+showing whether the ranking depends on the weights.
+
+### How far the two experts agreed
+
+Before any discussion, the two independent scorings matched on 270 of 360 cells (75%). That
+gives Cohen's κ = 0.66, "substantial" agreement on the usual Landis–Koch scale. 331 cells (92%)
+were within one level.
+
+Most of the 90 differences came from a handful of reading questions, not from different
+readings of the papers. The main ones were:
+- how to score something a paper leaves unstated;
+- whether a 2⁻⁸⁰ statistical term counts against the 100-bit floor;
+- whether a known attack lowers only the parameters row.
+
+Settling those as rules resolved most cells at once.
+
+Both experts' first, independent scorings already put us first among the eligible protocols:
+64.0 against T-EVOLVE's 63.0 from Fable, and 66.3 against 59.0 from Astra.
+
+### Decisions taken during scoring
+
+Each was argued by both experts and applied to every protocol:
+
+- **Unstated properties.** A property the paper does not state scores 0 and is printed as "?".
+  On the trust rows (P1, V3, V4, T1, T2, T4) it counts as Low, because an unstated trust
+  assumption means a trusted party.
+- **Published breaks.** An applicable, unrepaired attack lowers the property it defeats, sets a
+  "broken" flag, and removes the protocol from the ranking. It must apply to the version
+  scored, and a repaired successor would be scored separately. Two breaks apply:
+  - the BLM25 shuffle flaw, affecting ABGST21, ABGS23 and HSS-NTRU;
+  - T-EVOLVE's executed construction of two valid openings of one commitment to different
+    messages at EVOLVE's published parameters. This breaks EVOLVE, and Epoque, which reuses
+    those parameters. T-EVOLVE notes that a larger modulus repairs it.
+- **Proof strength is scored once.** Whether something is proven counts only in Q2 and Q3. P6,
+  C1 and C2 score the mechanism and the attacker it covers. An informal claim with no named
+  definition gets at most Medium on C1 and C2.
+- **Post-quantum coverage left unspecified.** A protocol whose core is post-quantum but whose
+  voter authentication is left abstract gets Medium on Q1, flagged "PQ-unspecified". Medium is
+  exactly the case "an integrity or authentication component may be classical". A 0 would rank
+  it below protocols whose integrity is known to be classical.
+- **Statistical error terms.** Terms of 2⁻⁶⁴ or less per election that run online and cannot be
+  ground offline do not lower Q4. This is standard practice for statistical security in MPC.
+  The 100- and 128-bit bands apply to computational and grindable terms.
+- **Phases and closes.** An authenticated phase transition by the paper's board or scheduler
+  counts as the "close" for fairness (P5). Whether the board itself is realised is charged once,
+  in T4.
+- **Missing checks.** A missing individual check is the rubric's Low ("or no check"), not "?".
+  Public code that we could not find counts as "not published" (F6 Low).
+- **One mode per protocol.** Each protocol is scored in one mode across all rows: the paper's
+  main presentation (ABGS23 with its trusted setup), and our verified mode with census
+  eligibility.
+- **T2 has weight 0.** It summarises P1, V3 and V4, so it is shown as a diagnostic only.
+
+### Does the ranking depend on the weights?
+
+We recomputed the ranking of the eligible protocols under nine alternative weight sets:
+
+| Weight set | 1st | 2nd | 3rd | 4th | 5th |
+|---|---|---|---|---|---|
+| Agreed weights | wardens 67.0 | T-EVOLVE 59.7 | Karuta 52.7 | PQKryvos 51.3 | BHM20 46.7 |
+| All weights equal | wardens 65.6 | T-EVOLVE 56.7 | Karuta 52.2 | PQKryvos 51.1 | BHM20 47.8 |
+| Fable's first proposal | wardens 68.3 | T-EVOLVE 60.3 | Karuta 54.0 | PQKryvos 52.3 | BHM20 47.7 |
+| Astra's first proposal | wardens 64.0 | T-EVOLVE 55.7 | Karuta 51.3 | PQKryvos 47.3 | BHM20 45.0 |
+| Without our PQ rule (Q1 = 5) | wardens 66.3 | T-EVOLVE 58.7 | Karuta 53.0 | PQKryvos 51.3 | BHM20 46.3 |
+| Unstated scored as Low everywhere | wardens 67.0 | T-EVOLVE 60.3 | Karuta 54.0 | PQKryvos 52.3 | BHM20 48.0 |
+| Practicality weights ×3 | wardens 66.9 | Karuta 58.1 | T-EVOLVE 56.7 | PQKryvos 50.5 | BHM20 50.5 |
+| Proof weights (Q2, Q3) ×3 | wardens 66.9 | T-EVOLVE 63.6 | PQKryvos 58.8 | Karuta 54.8 | BHM20 49.7 |
+
+**First place does not depend on the weights.** Removing any single property does not change
+it either. To pass us:
+- T-EVOLVE would need the "security analysis" weight raised from 5 to 28;
+- Karuta would need the ballot-flexibility or voter-cost weight raised by 44.
+
+**The order behind us does depend on what the reader values.** Weighting practicality puts
+Karuta second, and weighting proofs moves PQKryvos up. Our PQ rule changes no position.
+
+### Limits of the score
+
+- **It rates what each paper specifies and supports, not audited deployments.** A protocol whose
+  paper leaves a part unstated loses points for that part, even if a later implementation fills
+  it in. Karuta has 4 such cells and HSS-NTRU has 5.
+- **We scored our own protocol.**
+  - What we did about it: both experts were told to be strict, our worked example was re-checked
+    rather than copied, and a second model family scored independently.
+  - What we can show: our cells were argued with citations to SPEC.md, and the sensitivity test
+    shows our place does not hinge on any one weight.
+  - An external human review would still be the stronger check.
+- **The experts are AI models.** They are from different families and had to cite sources, but
+  their judgement is not a substitute for peer review by cryptographers.
+- **The scale has a floor.** A protocol at Low everywhere scores about 30, so the numbers rank
+  protocols. They do not measure distance from perfection.
 
 ### Properties and weights
 
@@ -462,6 +595,163 @@ ABGST21's hidden revoting, at 38, and ABGST21 is broken.
 
 Together these could take us from 67 to about 80.
 
+## Appendix A: scoring rubric
+
+Wording is condensed from the scorers' rubric, with the agreed amendments to P6, C1 and C2.
+"Low / None" lists the Low level and, where the rubric has one, the None level.
+
+| Id | Property | Definition | High | Medium | Low / None |
+|---|---|---|---|---|---|
+| P1 | Ballot privacy: who must collude | Nobody learns how a voter voted beyond what the result reveals, unless a stated set of parties collude. | Needs collusion of at least t ≥ 2 of n independent authorities, t stated; holds against a malicious ballot box / bulletin board and against malicious (not only honest-but-curious) authorities | Threshold or split trust, but only against passive authorities, or only with an honest bulletin board, or with a trusted dealer who once held the key | One party (a single tallier, server or mixer) can read votes linked to voters |
+| P2 | Ballot-identity unlinkability toward authorities | Whether the stored or published ballot is tied to a voter identity, and who can make the link. | Ballot unlinkable to the voter for everyone, credential issuer included (anonymous credential, ZK census membership, blind signature over an anonymous channel the paper specifies) | Pseudonymous: one authority (registrar, CSP) can link pseudonym to person, or pseudonyms link across elections | Ballot stored or published next to a public voter identifier |
+| P3 | Participation privacy | Whether it stays hidden who voted, how often and when. | Hidden from the public and from any single authority (dummy ballots, anonymous casting plus hidden membership) | Hidden from the public, known to one authority | Public |
+| P4 | Everlasting privacy | Whether vote secrecy survives a future break of every computational assumption, and toward whom. | Information-theoretic toward the public **and** toward fewer than a threshold of authorities (what they store included) | Practical everlasting privacy: public data is perfectly hiding or carries no identity; authority-held data is only computational | No everlasting privacy; the public transcript is protected by post-quantum assumptions only. **None**: the transcript is protected by classical assumptions (harvest now, decrypt later applies) |
+| P5 | Fairness: no premature partial results (new) | Nobody learns a running or partial tally before the close. | No partial result without the same collusion threshold as P1; no sum or decryption can be produced before a certified close | One specific party can compute partial results (single tallier, last mixer, the opener in a blind-signature scheme) | Running tally visible, or votes opened as they arrive |
+| P6 | Ballot independence / non-malleability (new) | A voter cannot cast a ballot related to another voter's (copy, replay, re-randomise) and so learn or bias it. | Context and casting-authorisation binding (or equivalent non-malleability) plus explicit duplicate handling defeats copying, replay and related-ballot attacks by malicious voters, with no discretionary trusted filter | A concrete defence that needs an extra trusted filter or a weaker stated adversary model (a known attack in the claimed model is Low) | Ballots are malleable or copies are accepted |
+| P7 | Result disclosure (tally-hiding) (new) | How much beyond the winner the tally procedure publishes. Separates mixnets, homomorphic sums and FHE designs. | Only the declared result function (winner, seats, top-k) | Aggregate counts per option or field, no individual ballot | Every individual plaintext ballot is published (mixnet output); complex ballots then allow signature ("Italian") attacks |
+| V1 | Cast-as-intended | The voter can check that the ballot built by the device encodes the intended choice. | Sound against a fully malicious voting device without trusting any other single component (cast-or-audit challenge, or an independent second device with a sound protocol) | A mechanism exists but its soundness needs a trusted component (return codes with trusted print/setup, a verification app that sees the randomness) | **None**: the device is trusted; the client only self-checks |
+| V2 | Recorded-as-cast | The voter can check that the exact ballot is in the set that gets tallied. | Voter checks inclusion from public data; the receipt is binding (omission is provable to third parties); the board's uniqueness does not rest on one party; clash attacks excluded | Voter can check inclusion in the tallied set, but only after the close, or the receipt is not binding, or uniqueness rests on a quorum of the tallying authorities themselves | Only a server acknowledgement, or no check |
+| V3 | Universal verifiability (tallied-as-recorded) | Anyone can check that the result is the correct count of the recorded ballots. | From public data only, with no secret material; sound even if every authority is corrupt (cryptographic assumptions only) | Verifiable, but soundness needs at least one honest authority or auditor, or a designated verifier, or covers only part of the pipeline (ballot validity or mixing left to authorities) | The talliers are trusted for the count |
+| V4 | Eligibility verifiability | Anyone can check that every counted ballot comes from an eligible voter, at most one per voter. | Publicly checkable against a census fixed before voting; no party can add a voter or a ballot afterwards without detection | Publicly checkable signatures or credentials, but one issuer can mint voters during the election, or stuffing needs two parties to collude (registrar and ballot box) | The ballot box or one authority can add ballots undetected |
+| V5 | Accountability and dispute resolution (new) | When a check fails, public evidence names the party at fault, and voter-versus-authority disputes can be settled. | Every protocol failure is attributable with publicly verifiable evidence, voter-versus-authority disputes included (binding receipts, proven exclusions) | Authorities' messages are signed and wrong outputs are attributable, but some disputes stay open (a voter cannot prove a dropped ballot, or an accusation is not proven) | Failures are detected at best, not attributed |
+| Q1 | Post-quantum coverage of primitives | Whether every cryptographic component is post-quantum. | Every component is PQ: encryption/commitments, proofs, signatures, voter authentication, setup | Privacy-relevant components are PQ, but an integrity or authentication component is classical (a quantum attacker active during the election can forge; no retroactive privacy loss) | A classical component protects vote secrecy |
+| Q2 | Adversary model of the proofs | Whether the security arguments hold against a quantum adversary. | Security shown against quantum adversaries: QROM (Fiat-Shamir included) or standard model | Classical-ROM proofs or bounds on post-quantum assumptions; no QROM treatment | Heuristic arguments only, or the model is not stated |
+| Q3 | Strength of the security analysis | What is proven: the protocol, or only its parts. | Protocol-level theorems for privacy and verifiability in a named model, with reductions (machine-checked is a bonus to note) | Per-component statements only (ZK soundness, commitment hiding/binding, estimator figures), composition argued informally or assumed | No security argument beyond a description |
+| Q4 | Concrete parameters and primitive maturity (new) | Whether a concrete parameter set is given, its security level, and how standard the primitives are. | Full parameter set with reproducible estimates, every component at 128-bit classical or NIST level 1 or above, assumptions standard (MLWE, MSIS, hash) | Parameters given, but the weakest component is between 100 and 128 bits, or an assumption is less studied (hint-MLWE variants, NTRU with unusual parameters, LPN at aggressive rates) | Weakest component below 100 bits, asymptotic parameters only, or a later attack invalidates them |
+| C1 | Receipt-freeness | The voter cannot produce evidence that convinces a third party how they voted, even if willing. | A specified PQ instantiation stops a willing voter from producing convincing evidence even after revealing all local state and randomness, with no extra trust, stated against a named definition | Needs an untappable channel, a trusted re-randomiser or hardware, or is only deniability through revoting | **None**: the voter's randomness or receipt opens the ballot |
+| C2 | Coercion resistance | A coerced voter can still vote freely and the coercer cannot tell: covers forced vote, forced abstention, randomisation and credential surrender. | JCJ-level counter-strategy against forced voting, forced abstention, randomisation and credential surrender in an explicit model, with the tally cost, stated against a named definition | Partial: hidden or deniable revoting, or a key change that trusts a coordinator | Plain public revoting. **None**: no measure |
+| T1 | Setup and key generation (new) | How election keys and public parameters come to exist, and who could have learned a secret. | No shared secret exists (independent per-authority keys) or a dealerless, verifiable, post-quantum DKG; public parameters derived transparently from a hash | DKG that is only passively secure or n-of-n, or public-coin parameters whose generation the paper does not specify | Trusted dealer, a single key holder, or a setup with toxic waste |
+| T2 | Single points of trust ("trustless level") | Whether any one party, acting alone, can break privacy, change the result, or add voters without detection. | No single party can do any of the three (the census authority deciding who is eligible does not count) | Exactly one single party can break exactly one of them, detectably or within a stated cap (typically a credential issuer) | A single party can break privacy or tally integrity |
+| T3 | Decentralization of roles | How many independent operators run collection, storage and tally, and whether a coordinator stands above them. | Every role is distributed across independent operators with a threshold; no single coordinator | The tally is distributed with a threshold, but one coordinator, ballot box or organizer server sits in the path | One operator runs everything |
+| T4 | Bulletin board assumption (new) | What the protocol assumes about the board or ballot box: consistency, append-only, no equivocation. | The board is realised by the protocol: threshold or BFT replicas, or a public chain, with a stated fault bound | One board operator, but its history is pinned by signatures or certificates of other parties so equivocation is detectable or bounded | An ideal append-only board is assumed and left unspecified |
+| A1 | Robustness / guaranteed output (new) | The election still produces a correct result when some authorities fail or misbehave, or when voters send bad ballots. | Tolerates up to n − t faulty authorities, malicious ones included, in every phase; bad ballots and bad authority contributions are excluded with public proofs; no single party can force an abort | Tolerates crashes of a minority; a malicious authority, a flood of bad ballots or one coordinator can delay or abort (with identification), or one phase needs everyone | n-of-n: any single authority blocks the result, or a single bad ballot spoils the tally |
+| A2 | Censorship resistance | No party can keep an eligible voter's ballot out of the count, or at least cannot do so without provable evidence. | Several independent entry points or a decentralized board; a ballot is recorded unless a threshold colludes | One entry point, but the voter holds binding evidence of submission, so censorship is provable to third parties | One entry point can drop ballots; the voter detects it at best and cannot prove it |
+| F1 | Ballot expressiveness | Which election types the ballot format and the tally support. | Any ballot and any counting rule, elimination methods (IRV/STV) or write-ins included (mixnet reveal or general FHE circuit) | Additive tallies with configurable validity rules: approval, k-of-L, range/score, budget or quadratic cost, weights | Yes/no or 1-of-L only |
+| F2 | Voter-device cost | Bytes the voter uploads and time to build ballot plus proofs on a commodity device. | ≤ 100 KB and ≤ 1 s on one commodity thread | ≤ 1 MB and ≤ 10 s | Above either bound. **n/s**: not measured |
+| F3 | Scalability | Largest measured end-to-end election with all proofs, and how tally and audit cost grow with the number of voters. | Measured ≥ 10^6 ballots end to end with all proofs, or linear cost with ≤ 10 ms per ballot per authority **and** a measured run ≥ 10^5 | Linear cost, measured 10^3 to 10^5 with all proofs, extrapolation to 10^6 plausible | Measured below 10^3 or primitives only, superlinear cost, or a hard cap below 10^5 |
+| F4 | Infrastructure cost | CPU, storage and bandwidth per ballot per authority, and for a public auditor. | ≤ 10 ms CPU and ≤ 100 KB stored or transferred per ballot per authority; commodity hardware | ≤ 1 s and ≤ 1 MB | Above either bound, or special hardware (GPU, hundreds of GB of RAM) |
+| F5 | Feasibility and maturity of the implementation | How far the protocol is from running an election. | Used in a real election, or an externally audited end-to-end implementation | End-to-end prototype (network, persistence, client prover, tally, audit) with integrated benchmarks and tests | Benchmarks of cryptographic operations only. **None**: paper only |
+| F6 | Openness of spec and code (new) | Whether the specification and the source are published, and under what terms. | Full specification and source under an OSI licence, benchmarks reproducible | Source available with restrictions, or code without a full specification | Not published |
+
+**Scoring rules.**
+- **Levels:** take the lower level when a cell falls between two, and say why.
+- **Modes:** score the paper's main or secure mode.
+- **Costs:** costs use the paper's own measurements, with hardware stated; no number means "?".
+
+## Appendix B: why each protocol scored what it did
+
+The main cells behind each total. The full cell-by-cell notes with citations are kept with the
+scoring records.
+
+- **vocdoni-wardens (67.0).**
+  - **High** on:
+    - privacy (fewer than θ wardens can learn nothing, even with a malicious hub);
+    - fairness and ballot independence (context-bound signed packages, replay refused);
+    - universal verifiability (full public audit; conditional on the stated extraction
+      assumption);
+    - eligibility (organizer-signed census fixed before voting);
+    - PQ coverage;
+    - setup (independent warden keys, transparent matrix and STARK).
+  - **None** on cast-as-intended and receipt-freeness, and **Low** on coercion: revoting is
+    public, and the voter can open its own commitments.
+  - **Low** on:
+    - unlinkability and participation privacy (public key-linked voter id);
+    - everlasting privacy;
+    - censorship (the single hub can drop a ballot before logging).
+  - **Medium** on the proof model and analysis: no QROM, and no protocol theorem.
+- **T-EVOLVE (59.7).**
+  - **High** on:
+    - universal verifiability and the security analysis (protocol theorems with every
+      authority corrupt);
+    - setup (public seed);
+    - PQ coverage and openness (MIT).
+  - **Medium** on privacy (needs an honest board) and on eligibility (PKI keys, no fixed
+    census).
+  - **Low** on the board, censorship and maturity: encryption, signatures and complaints are
+    not built.
+- **Karuta (52.7).**
+  - **High** on:
+    - universal verifiability (public checks hold even if every mixer and trustee colludes);
+    - election types (any ballot);
+    - voter cost (40.7 KB and 148 ms).
+  - Four cells are unstated because the paper does not specify voter credentials: P2, P3, V4
+    and T2. PQ coverage is Medium for the same reason.
+  - **Low** on result disclosure (every ballot is published), recorded-as-cast (no individual
+    check) and the board (assumed).
+- **PQKryvos (51.3).**
+  - **High** on:
+    - result disclosure (tally-hiding);
+    - the proof model (QROM claimed) and the analysis (KTV theorems);
+    - election types and openness.
+  - **Medium** on universal verifiability: its judge leaves ballot validity to the honest
+    board.
+  - **Low** on robustness (every tallier needed) and on eligibility (the board alone checks it).
+- **BHM20 (46.7).**
+  - **High** on election types, voter cost and infrastructure cost.
+  - **Medium** on universal verifiability, which needs an honest auditor.
+  - **Low** on:
+    - parameters (trip-wire detection is far below 100 bits);
+    - robustness (any mixer or auditor can abort);
+    - maturity and openness.
+- **KMSS26 polling (57.7, integrity not PQ).**
+  - **High** on fairness, decentralization and censorship, thanks to the public chain.
+  - **Medium** on PQ coverage: Pedersen and Ristretto255 proofs are classical.
+  - **Low** on eligibility (no census) and unlinkability.
+- **Bonte–Nicolas–Smart (47.7, integrity not PQ).**
+  - **Medium** on PQ coverage (pairing-based ballot proofs) and on universal verifiability
+    (decryption is not publicly verifiable).
+  - **Low** on infrastructure cost: it was benchmarked on a 512 GB machine.
+- **ABGST21 (57.0, broken).**
+  - It has the best coercion score of all (hidden revoting) and return codes for
+    cast-as-intended.
+  - **Low** on universal verifiability (the shuffle flaw), privacy (the return-code generator
+    learns revotes) and setup (a single key holder).
+- **EVOLVE (46.7, broken).**
+  - **Low** on universal verifiability and parameters: binding is broken at its published
+    parameters.
+  - **Low** on ballot independence: the proof does not bind the voter's identity, so a ballot
+    can be copied under another identity. This is the scorer's reading of the paper; it was not
+    executed.
+  - **Low** on robustness (every authority needed).
+  - **High** on the security analysis.
+- **Epoque (46.3, broken).**
+  - **High** on the analysis, and **Medium** on cast-as-intended (return codes).
+  - **Low** on universal verifiability: it inherits EVOLVE's broken parameters.
+  - **Low** on privacy: the return-code authority can learn votes.
+- **ABGS23 (46.3, broken).**
+  - **Low** on universal verifiability (the shuffle flaw) and setup (trusted setup in its main
+    presentation).
+  - **High** on election types and openness.
+- **HSS-NTRU (40.0, broken).**
+  - **Low** on universal verifiability (the shuffle flaw) and setup (a trusted dealer).
+  - Five cells are unstated: unlinkability, participation privacy, eligibility, the board and
+    voter cost.
+
+## Appendix C: how the weights were agreed
+
+Category totals (out of 100) in each round, and the weight of PQ coverage (Q1):
+
+| Round | Privacy | Verifiability | PQ security | Coercion | Trust | Availability | Practicality | Q1 |
+|---|---|---|---|---|---|---|---|---|
+| Fable, first proposal | 24 | 26 | 17 | 5 | 9 | 7 | 12 | 5 |
+| Astra, first proposal | 19 | 26 | 17 | 9 | 5 | 9 | 15 | 5 |
+| Fable, round 1 | 21 | 25 | 21 | 6 | 6 | 8 | 13 | 9 |
+| Astra, round 1 | 21 | 26 | 22 | 7 | 5 | 7 | 12 | 9 |
+| **Agreed** | **21** | **25** | **22** | **7** | **6** | **7** | **12** | **9** |
+
+**The main arguments:**
+- **Q1:** we fixed it as the single highest weight. Both experts then raised everlasting privacy
+  (P4) and the quantum proof model (Q2) for the same reason.
+- **Coercion:** Astra argued that a missing solution does not make coercion less important.
+  Fable argued that no candidate reaches High, so a large weight mostly rewards plain revoting.
+  They settled on 4 for C2.
+- **Cast-as-intended:** Astra pointed to malicious devices as the central remote-voting threat.
+  Fable noted that an audit layer can be added to most designs. They settled on 6.
+- **T2:** both agreed it double-counts privacy, the tally and eligibility, so it has weight 0
+  and stays as a diagnostic.
+- **Practicality:** at 12 points in total. Costs improve with engineering; the security design
+  of a protocol does not.
+
 ## References
 
 - Alizadeh, Imamverdiyev, Huseynli. *Threshold Post-Quantum E-Voting from Lattice Commitments*
@@ -510,3 +800,16 @@ Together these could take us from 67 to about 80.
   2024/2087.
 - Haines, Mosaheb, Müller, Pryvalov. *SoK: Secure E-Voting with Everlasting Privacy*. PoPETs
   2023.
+- Council of Europe. *Recommendation CM/Rec(2017)5 on standards for e-voting*, 2017.
+- Swiss Federal Chancellery. *Ordinance on Electronic Voting (OEV/VEleS)*, SR 161.116, 2022.
+- Cortier, Galindo, Küsters, Müller, Truderung. *SoK: Verifiability Notions for E-Voting
+  Protocols*. S&P 2016, ePrint 2016/287.
+- Bernhard, Cortier, Galindo, Pereira, Warinschi. *SoK: A Comprehensive Analysis of Game-Based
+  Ballot Privacy Definitions*. S&P 2015, ePrint 2015/255.
+- Küsters, Truderung, Vogt. *Accountability: Definition and Relationship to Verifiability*. CCS
+  2010, ePrint 2010/236.
+- Juels, Catalano, Jakobsson. *Coercion-Resistant Electronic Elections*. WPES 2005, ePrint
+  2002/165.
+- Benaloh, Tuinstra. *Receipt-Free Secret-Ballot Elections*. STOC 1994.
+- Landis, Koch. *The Measurement of Observer Agreement for Categorical Data*. Biometrics 33(1),
+  1977.
