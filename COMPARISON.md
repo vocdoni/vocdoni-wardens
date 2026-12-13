@@ -18,6 +18,8 @@ protocols we found in the literature. It covers 21 published protocols plus our 
   material errors in 9 of the 21 entries and smaller corrections in the rest, and this document
   uses the corrected versions. Our own row was written from SPEC.md and BENCHMARK.md, and the
   comparisons were checked against it.
+- **Scoring.** Two experts on different model families weighted 30 properties and scored 12
+  protocols until they agreed on every weight and every cell (see Scorecard).
 
 Numbers come from the papers and from BENCHMARK.md, on different machines, so ratios between
 rows are indicative only. Where a number is our estimate rather than a measurement, it says so.
@@ -49,8 +51,8 @@ No individual ballot is ever decrypted.
 | **vocdoni-wardens** | fewer than θ of ν wardens collude (2 of 5, 8 of 16) | exact (STARK) | ≈658 KB (8 fields), ≈645 KB (yes/no) at 5 wardens; ≈808 KB at 16 | 155 ms native, 281 ms WASM (5 wardens); 505 ms native at 16 | 2.3 ms (2.8 ms at 16) | none; one ≈26 KB opening per warden per election | classical, ≈100-bit per proof; no system theorem | full prototype, unaudited; 20,000 verified voters, 10⁶ unverified |
 | **T-EVOLVE** (ePrint 2026/2500) | fewer than t of n authorities | relaxed (lattice Σ) | ≈187–205 KB at 10⁶ capacity (our estimate with its ciphertexts) | 24–47 ms (10⁴ capacity) | 7.7–10.8 ms | ≈28–34 KiB published per ballot per authority (10⁴ to 10⁶ capacity) | classical ROM, not tight | ballot and aggregation in C; no encryption, signatures or complaints |
 | **PQKryvos** (PoPETs 2026) | one honest tallier (all talliers for hidden tally) | exact (Ligero) | up to ≈1 MB (652 KiB measured by others) | 1.5 s yes/no, 35 s IRV-7 | up to 30 s across circuits; no yes/no figure given | none | QROM claimed for Ligero | proof circuits only |
-| **Epoque** (EuroS&P 2021) | one honest trustee, honest devices | relaxed (from EVOLVE) | not measured | not measured | not measured | as EVOLVE | protocol theorems, honest board | IBE only |
-| **EVOLVE** (CCS 2017) | one honest authority | relaxed | 78 KB (original parameters, later shown invalid) | 8.5 ms | 2.9 ms (T-EVOLVE remeasure) | 18 KB and 0.15–0.22 s per voter per authority | classical ROM | C prototype, 11,000 voters |
+| **Epoque** (EuroS&P 2021) | one honest trustee, honest devices | relaxed (from EVOLVE) | not measured | not measured | not measured | as EVOLVE | protocol theorems, honest board | IBE only; **inherits EVOLVE's broken parameters** |
+| **EVOLVE** (CCS 2017) | one honest authority | relaxed | 78 KB (original parameters, later shown invalid) | 8.5 ms | 2.9 ms (T-EVOLVE remeasure) | 18 KB and 0.15–0.22 s per voter per authority | classical ROM | C prototype, 11,000 voters; **binding broken at published parameters** |
 | **Haechi-PQ** (ePrint 2026/613) | the booth device (sees every vote) | relaxed | 98–584 KiB (10–100 options, computed) | not measured | not measured | device proof tree | QROM conjectural | sizes only |
 | **KMSS26 polling** (ePrint 2026/813) | at most t servers (honest majority for liveness) | exact, but discrete log | 74.8 KB at 16 servers | 109 ms at 128 servers | 0.45 ms (partial check) | none | classical ROM | Rust + Move contract |
 
@@ -127,7 +129,8 @@ hash-based proof. So it needs no per-ballot tally proofs either.
 **EVOLVE and Epoque are the ancestors.**
 
 - EVOLVE (2017) started this line of work. It needs every authority, is measured for yes/no
-  only, and a later paper showed its published parameters do not hold.
+  only. T-EVOLVE showed its published parameters are broken: one commitment can be opened to
+  two different messages. A larger modulus repairs this, and Epoque reuses the broken parameters.
 - Epoque fixed EVOLVE's worst problem: an authority could quietly reject an honest ballot.
   Epoque made complaints provable and added return codes, so voters can check that their device
   encrypted the right choice.
@@ -252,69 +255,212 @@ Merino-Gallardo showed that the shuffle proof first published in ABGST21 is unso
 - **Long-term privacy.** None, which is true of every PQ protocol here. Issues #1 and #2 would
   make us the first in this list to offer it toward the public.
 
+## Scorecard
+
+We scored the 12 complete protocols that have enough detail to score on 30 properties, and
+weighted them into one number from 0 to 100.
+
+### How the score was built
+
+- **Properties.** An e-voting expert drew the list from the standard references: the Council of
+  Europe e-voting recommendation CM/Rec(2017)5, the Swiss e-voting ordinance (VEleS), the
+  verifiability and ballot-privacy SoKs (S&P 2016, S&P 2015), the accountability, coercion and
+  receipt-freeness definitions (Küsters et al., Juels et al., Benaloh–Tuinstra) and the
+  everlasting-privacy SoK (PoPETs 2023). Each property has three levels, High, Medium and Low
+  (plus None), defined so that a paper decides the level.
+- **Weights.** Two experts on different model families, Fable 5.2 and GPT Astra, proposed
+  weights independently, then challenged each other for two rounds until both agreed. One fixed
+  rule came from us: post-quantum coverage gets the highest weight, because quantum computing is
+  advancing fast. Security properties carry 88 points and practicality 12.
+- **Scores.** The same two experts scored every cell independently from the papers and the
+  verified entries above, with a citation for each. They disagreed on 90 of 360 cells at first.
+  Two challenge rounds and a coordinator proposal, which both then accepted cell by cell, closed
+  every one.
+- **Formula.** High = 3, Medium = 2, Low = 1, None = 0. The score is the weighted sum divided by
+  the maximum (300). A property the paper does not state ("?") scores 0, except on the trust rows
+  P1, V3, V4, T1, T2 and T4, where it counts as Low: an unstated trust assumption is a trusted
+  party.
+- **Breaks.** A published, unrepaired attack lowers the property it defeats and marks the
+  protocol "broken". A broken protocol is shown but not ranked. Two such breaks apply:
+  - the BLM25 shuffle flaw (ABGST21, ABGS23, HSS-NTRU);
+  - T-EVOLVE's demonstration that EVOLVE's published parameters let one commitment open to two
+    different messages (EVOLVE, and Epoque, which reuses those parameters). T-EVOLVE notes that
+    a larger modulus repairs it.
+
+**The scale has a floor.** A protocol at Low everywhere would still score about 30, so read the
+numbers as a ranking, not a percentage of perfection.
+
+**We scored our own protocol.** Both experts were told to be strict with it, and one of them
+lowered two of our cells in its first pass before the evidence moved them back. Read our row
+with that in mind.
+
+### Properties and weights
+
+| Id | Property | Weight | High means |
+|---|---|---|---|
+| P1 | Ballot privacy | 7 | votes stay secret unless a threshold of independent authorities collude, even with a malicious ballot box |
+| P2 | Ballot-identity unlinkability | 3 | no one, the credential issuer included, can link a ballot to the voter |
+| P3 | Participation privacy | 1 | who voted, and when, stays hidden |
+| P4 | Everlasting privacy | 4 | secrecy survives a future break of every computational assumption |
+| P5 | Fairness | 2 | no partial results before an authorised close |
+| P6 | Ballot independence | 2 | a voter cannot copy, replay or maul another voter's ballot |
+| P7 | Result disclosure | 2 | only the declared result is published (tally-hiding) |
+| V1 | Cast-as-intended | 6 | the voter can check the ballot encodes the intended choice, even against a malicious device |
+| V2 | Recorded-as-cast | 5 | the voter can check the ballot is in the tallied set, with binding evidence |
+| V3 | Universal verifiability | 7 | anyone can check the count from public data, even if every authority is corrupt |
+| V4 | Eligibility verifiability | 5 | anyone can check every counted ballot comes from an eligible voter, one per voter, against a census fixed before voting |
+| V5 | Accountability | 2 | public evidence names the party at fault and settles disputes |
+| Q1 | PQ coverage | 9 | every cryptographic component is post-quantum |
+| Q2 | Quantum proof model | 4 | security arguments hold against quantum adversaries (QROM or standard model) |
+| Q3 | Security analysis | 5 | protocol-level privacy and verifiability theorems, not only component bounds |
+| Q4 | Parameters | 4 | a full parameter set at 128 bits or more with standard assumptions |
+| C1 | Receipt-freeness | 3 | a willing voter cannot prove how they voted |
+| C2 | Coercion resistance | 4 | a coerced voter can still vote freely (JCJ-level) |
+| T1 | Setup | 2 | no dealer and no toxic waste: independent keys or a verifiable dealerless DKG |
+| T2 | Single points of trust | 0 | no single party can break privacy, the tally or eligibility (diagnostic, weight 0) |
+| T3 | Decentralization | 1 | every role is run by independent operators with a threshold |
+| T4 | Bulletin board | 3 | the board is realised by the protocol, not assumed |
+| A1 | Robustness | 4 | the result is produced despite faulty or malicious authorities and bad ballots |
+| A2 | Censorship resistance | 3 | no single entry point can drop a ballot, or censorship is provable |
+| F1 | Election types | 3 | any ballot and counting rule, IRV and write-ins included |
+| F2 | Voter cost | 2 | at most 100 KB and 1 s on one commodity thread |
+| F3 | Scalability | 2 | a measured end-to-end election with all proofs at 10^6 ballots |
+| F4 | Infrastructure cost | 1 | at most 10 ms and 100 KB per ballot per authority |
+| F5 | Maturity | 3 | used in a real election, or an audited end-to-end implementation |
+| F6 | Openness | 1 | full specification and source under an OSI licence |
+
+### The matrix
+
+H = High, M = Medium, L = Low, – = None (absent by design), ? = not stated. Columns are in score
+order. Wardens is scored in verified mode with 5 wardens, threshold 3, census eligibility. In CSP
+mode V4 drops to Medium, and in unverified mode V3 drops to Low.
+
+| Id | W | wardens | T-EVOLVE | KMSS26 | ABGST21 | Karuta | PQKryvos | BNS25 | EVOLVE | BHM20 | Epoque | ABGS23 | HSS-NTRU |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| P1 | 7 | H | M | M | L | M | M | M | M | M | L | M | M |
+| P2 | 3 | L | L | L | L | ? | L | L | L | ? | L | L | ? |
+| P3 | 1 | L | L | L | M | ? | L | L | L | ? | L | L | ? |
+| P4 | 4 | L | L | L | L | L | L | L | L | L | L | L | L |
+| P5 | 2 | H | H | H | M | H | H | H | H | H | H | M | M |
+| P6 | 2 | H | H | H | H | M | H | M | L | H | H | H | M |
+| P7 | 2 | M | M | M | M | L | H | M | M | L | M | L | L |
+| V1 | 6 | – | – | – | M | – | – | – | – | – | M | – | – |
+| V2 | 5 | M | M | M | M | L | L | M | M | L | M | M | L |
+| V3 | 7 | H | H | H | L | H | M | M | L | M | L | L | L |
+| V4 | 5 | H | M | L | M | ? | L | M | M | L | L | ? | ? |
+| V5 | 2 | M | M | M | M | M | M | L | M | M | M | M | L |
+| Q1 | 9 | H | H | M | H | M | M | M | M | M | M | M | M |
+| Q2 | 4 | M | M | M | M | M | H | M | M | M | M | M | M |
+| Q3 | 5 | M | H | M | M | M | H | M | H | M | H | M | M |
+| Q4 | 4 | M | M | M | L | M | M | ? | L | L | L | L | L |
+| C1 | 3 | – | – | – | – | – | – | – | – | – | – | – | – |
+| C2 | 4 | L | – | – | M | – | – | – | – | – | – | L | – |
+| T1 | 2 | H | H | M | L | M | M | ? | M | M | M | L | L |
+| T2 | 0 | H | L | L | L | ? | L | L | L | L | L | L | L |
+| T3 | 1 | M | M | H | L | M | M | M | M | M | M | M | M |
+| T4 | 3 | M | L | M | M | L | L | L | L | L | L | ? | ? |
+| A1 | 4 | M | M | M | L | M | L | M | L | L | L | L | L |
+| A2 | 3 | L | L | H | M | L | L | L | L | L | L | M | L |
+| F1 | 3 | M | M | L | H | H | H | M | M | H | L | H | H |
+| F2 | 2 | M | ? | H | M | H | ? | M | ? | H | ? | ? | ? |
+| F3 | 2 | M | L | L | L | M | L | L | L | L | L | L | L |
+| F4 | 1 | M | M | M | M | M | ? | L | M | H | ? | L | M |
+| F5 | 3 | M | L | M | L | M | L | L | L | L | L | L | L |
+| F6 | 1 | M | H | M | M | M | H | L | L | L | L | H | H |
+| **Score** | | **67.0** | **59.7** | **57.7** | **57.0** | **52.7** | **51.3** | **47.7** | **46.7** | **46.7** | **46.3** | **46.3** | **40.0** |
+
+### Scores by category
+
+Each category score is out of 100. The last column counts the cells the paper leaves unstated.
+
+| Protocol | Score | Privacy | Verifiability | PQ security | Coercion | Trust | Availability | Practicality | n/s |
+|---|---|---|---|---|---|---|---|---|---|
+| wardens | 67.0 | 71 | 67 | 80 | 19 | 78 | 52 | 67 | 0 |
+| T-EVOLVE | 59.7 | 60 | 60 | 88 | 0 | 61 | 52 | 44 | 1 |
+| KMSS26 | 57.7 | 60 | 53 | 67 | 0 | 72 | 81 | 58 | 0 |
+| ABGST21 | 57.0 | 48 | 57 | 74 | 38 | 50 | 48 | 61 | 0 |
+| Karuta | 52.7 | 48 | 47 | 67 | 0 | 50 | 52 | 81 | 4 |
+| PQKryvos | 51.3 | 63 | 37 | 80 | 0 | 50 | 33 | 47 | 2 |
+| BNS25 | 47.7 | 57 | 48 | 55 | 0 | 39 | 52 | 47 | 2 |
+| EVOLVE | 46.7 | 54 | 41 | 68 | 0 | 50 | 33 | 39 | 1 |
+| BHM20 | 46.7 | 51 | 37 | 61 | 0 | 50 | 33 | 67 | 2 |
+| Epoque | 46.3 | 49 | 51 | 68 | 0 | 50 | 33 | 25 | 2 |
+| ABGS23 | 46.3 | 54 | 35 | 61 | 19 | 39 | 48 | 50 | 3 |
+| HSS-NTRU | 40.0 | 44 | 25 | 61 | 0 | 39 | 33 | 53 | 5 |
+
+
 ## Verdict: ranking
 
-We ranked complete voting protocols on five criteria, in this order:
+**Ranked** (post-quantum throughout and no published break):
 
-1. sound and PQ integrity;
-2. how much trust privacy needs;
-3. how much of the system is built and measured;
-4. efficiency;
-5. ballot flexibility.
+1. **vocdoni-wardens: 67.0.** The best privacy, trust and verifiability scores among the
+   eligible protocols, an exact STARK, independent warden keys with no dealer, and the largest
+   verified run.
+   - It loses points on coercion (19): revoting is public and the voter can open its own
+     commitments.
+   - It loses points on availability (52): a single hub, and a freeze that needs 4 of 5
+     wardens.
+   - It has no cast-as-intended check and no everlasting privacy.
+2. **T-EVOLVE: 59.7.** The best post-quantum score (88), thanks to protocol theorems and a
+   transparent setup.
+   - It loses points on practicality (44): encryption, signatures and complaints are not built,
+     and there is no measured complete ballot.
+   - Its census is not fixed before voting, and its board is assumed honest.
+3. **Karuta: 52.7.** The best practicality score (81): small uploads, any ballot format, and
+   built end to end.
+   - It loses points because the paper does not specify voter authentication or an individual
+     check. That leaves 4 cells unstated, and post-quantum coverage is unspecified.
+   - It also publishes every ballot and assumes the board.
+4. **PQKryvos: 51.3.** Tally-hiding and the strongest proof model.
+   - It needs every tallier.
+   - Ballot validity is checked only by the assumed-honest board, which brings verifiability
+     down to 37.
+5. **BHM20: 46.7.** Cheap and simple.
+   - Its verifiability rests on an honest auditor, and its trip-wire integrity bound is far
+     below 100 bits.
 
-Building blocks, designs without parameters and partly classical schemes are listed after the
-ranking. We wrote this ranking about our own work, so read our place in it with that in mind.
+**Not post-quantum throughout** (scores for information):
 
-1. **Karuta** (Kimura, Aranha, Acharya, ePrint 2026/3154). The best-rounded published PQ
-   voting system.
-   - A shuffle that avoids the known flaw, threshold trustees (one corrupt of four tolerated),
-     small records, any ballot format, ROM proofs for mixing and decryption, and an end-to-end
-     implementation.
-   - Weak spots: heavy per-ballot work for authorities, full elections only up to 16,384
-     ballots, no theorem for the whole protocol, no check for the voter, and every ballot made
-     public.
-2. **vocdoni-wardens.** The largest verified run reported here, no per-ballot tally material
-   and rich ballot rules, built on PQ primitives only.
-   - Held back by the lack of a protocol-level security theorem, large ballots and no
-     cast-as-intended check. It is an unaudited prototype.
-   - This place rests on criterion 3. A reader who puts proofs before implementation would
-     place T-EVOLVE and PQKryvos above us.
-3. **T-EVOLVE** (Alizadeh, Imamverdiyev, Huseynli, ePrint 2026/2500). Our architecture with
-   smaller ballots and a theorem.
-   - Held back by per-ballot tally proofs, simple ballots only, and no encryption or complaints
-     built.
-4. **PQKryvos** (Huber, Reisert, Küsters, PoPETs 2026). The most flexible results (IRV,
-   Condorcet, tally hiding) and a claimed QROM proof for its proof system.
-   - Held back by needing every tallier, slow proving and verification, and a partial
-     implementation.
-5. **Epoque** (Boyen, Haines, Müller, EuroS&P 2021). A PQ scheme with an end-to-end
-   verifiability and accountability proof, plus return codes.
-   - Held back by needing every trustee, an honest bulletin board and a mostly unbuilt system.
-6. **BHM20** (Boyen, Haines, Müller, ESORICS 2020). Simple and very fast.
-   - Verifiability rests on trusted auditors.
-7. **EVOLVE** (del Pino, Lyubashevsky, Neven, Seiler, CCS 2017). Historically important, but
-   superseded and with invalid published parameters.
-8. **ABGS23 and HSS-NTRU.** Careful systems with measured numbers, but their shuffle proof is
-   broken until the BLM25 fix is applied and measured.
-9. **ABGST21 and its Helios port.** A single server sees every vote, and the shuffle is broken.
+- **KMSS26 polling, 57.7.** Its public chain gives it the best availability and censorship
+  scores, but its commitments and proofs are classical, and it has no census.
+- **Bonte–Nicolas–Smart, 47.7.** The only built IRV count on encrypted ballots, but its ballot
+  proofs use pairings.
 
-**Not ranked.**
+**Broken** (scores for information):
+
+- ABGST21 57.0, EVOLVE 46.7, Epoque 46.3, ABGS23 46.3, HSS-NTRU 40.0.
+
+**Not scored:**
 
 - **Building blocks:** BLM25 (the shuffle fix, sizes only), FPSW25 and FWK22 (components).
 - **Designs without parameters or proofs:** Costa et al., Kaim et al., FHE-JCJ, Chillotti et
   al., Goldhahn–Gjøsteen.
-- **Integrity not PQ:** Bonte–Nicolas–Smart (the only implemented IRV count on encrypted
-  ballots in this list), KMSS26 polling, de Perthuis–Peters.
+- **Integrity not PQ:** de Perthuis–Peters.
 - **Polling station only:** Haechi.
 - **Single trustee and an unsettled soundness level:** HMM-LPN25.
 
-**What would move us to first place:**
+### What the number hides
 
-- a protocol-level security proof;
-- a smaller ballot proof, through recursive aggregation or tuned FRI parameters;
-- issues #1 to #5.
+**The weights decide the order.** Under these weights, security outweighs practicality and PQ
+coverage weighs most. With them, a complete PQ design with strong trust properties beats a lean
+mixnet. A reader who cares most about ballot size, any-format ballots or published theorems
+would put Karuta or T-EVOLVE first. The category scores show the trade-off.
 
-T-EVOLVE has a protocol theorem, and both T-EVOLVE and Karuta have smaller ballots.
+**No protocol does well on coercion or long-term privacy.** Every one scores Low or None on
+everlasting privacy, receipt-freeness and coercion resistance. The best coercion score is
+ABGST21's hidden revoting, at 38, and ABGST21 is broken.
+
+**What would raise our score** (points at these weights):
+
+- **Cast-as-intended (#4).** A Benaloh audit that holds against a malicious device moves V1 from
+  None to High: +6.0.
+- **Long-term privacy (#1 and #2).** Taking ciphertexts off the public log and making the
+  commitments statistically hiding moves P4 from Low to Medium or High: +1.3 to +2.7.
+- **Unlinkable credentials (#3).** Moves P2 from Low to High: +2.0.
+- **A protocol-level proof (#5 and beyond).** Moves Q3 from Medium to High: +1.7.
+- **Hidden or deniable revoting.** Moves C2 from Low to Medium: +1.3.
+
+Together these could take us from 67 to about 80.
 
 ## References
 
