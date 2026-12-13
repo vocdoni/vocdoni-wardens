@@ -1,8 +1,10 @@
 # Post-quantum voting protocols compared with vocdoni-wardens
 
 December 2026. This document compares vocdoni-wardens with the post-quantum (PQ) voting
-protocols we found in the literature. It covers 21 published protocols, our own protocol, and
-DAVINCI v3-PQ, the draft post-quantum version of Vocdoni's on-chain voting protocol.
+protocols found in the literature. It covers 21 published protocols, vocdoni-wardens itself,
+and DAVINCI v3-PQ, the draft post-quantum version of Vocdoni's on-chain voting protocol.
+vocdoni-wardens and DAVINCI v3-PQ are both Vocdoni designs, and this comparison was prepared by
+the vocdoni-wardens authors.
 
 ## How this comparison was made
 
@@ -17,22 +19,23 @@ DAVINCI v3-PQ, the draft post-quantum version of Vocdoni's on-chain voting proto
   same schema for each one.
 - **Verification.** A fifth model checked every entry against the paper texts. It found
   material errors in 9 of the 21 entries and smaller corrections in the rest, and this document
-  uses the corrected versions. Our own row was written from SPEC.md and BENCHMARK.md, and the
-  comparisons were checked against it.
+  uses the corrected versions. The vocdoni-wardens row was written from SPEC.md and
+  BENCHMARK.md, and the comparisons were checked against it.
 - **Scoring.** Two experts on different model families weighted 30 properties and scored 12
   protocols until they agreed on every weight and every cell (see Scorecard).
 
 Numbers come from the papers and from BENCHMARK.md, on different machines, so ratios between
-rows are indicative only. Where a number is our estimate rather than a measurement, it says so.
+rows are indicative only. Where a number is an estimate made for this comparison rather than a
+measurement, it says so.
 
 Three caveats apply to every row:
 
-- **Classical proofs only.** No PQ voting paper we found, ours included, has a proof against
-  quantum adversaries for the whole system (QROM). "PQ" below means the system uses only
+- **Classical proofs only.** Neither vocdoni-wardens nor any PQ voting paper found has a proof
+  against quantum adversaries for the whole system (QROM). "PQ" below means the system uses only
   post-quantum primitives.
-- **Nothing is deployed.** We found no PQ voting system in use. Switzerland and Estonia have
+- **Nothing is deployed.** No PQ voting system in use was found. Switzerland and Estonia have
   only migration studies.
-- **No complete coercion resistance.** No PQ protocol we found offers complete, proven
+- **No complete coercion resistance.** No PQ protocol found offers complete, proven
   coercion resistance.
 
 ## Summary table
@@ -42,15 +45,15 @@ adds to the public record or the upload, as stated. "Verify" is the cost to chec
 proof. Voter times cover proving and leave out different things in each paper (encryption,
 signing, network).
 
-### The homomorphic family (our family)
+### The homomorphic family
 
 The vote is split into shares, each share is committed, and the tally adds the commitments.
-No individual ballot is ever decrypted.
+No individual ballot is ever decrypted. vocdoni-wardens belongs to this family.
 
 | Protocol | Privacy holds if | Validity proof | Size per ballot | Voter time | Verify | Tally extra per ballot | Proof model | Built |
 |---|---|---|---|---|---|---|---|---|
 | **vocdoni-wardens** | fewer than θ of ν wardens collude (2 of 5, 8 of 16) | exact (STARK) | ≈658 KB (8 fields), ≈645 KB (yes/no) at 5 wardens; ≈808 KB at 16 | 155 ms native, 281 ms WASM (5 wardens); 505 ms native at 16 | 2.3 ms (2.8 ms at 16) | none; one ≈26 KB opening per warden per election | classical, ≈100-bit per proof; no system theorem | full prototype, unaudited; 20,000 verified voters, 10⁶ unverified |
-| **T-EVOLVE** (ePrint 2026/2500) | fewer than t of n authorities | relaxed (lattice Σ) | ≈187–205 KB at 10⁶ capacity (our estimate with its ciphertexts) | 24–47 ms (10⁴ capacity) | 7.7–10.8 ms | ≈28–34 KiB published per ballot per authority (10⁴ to 10⁶ capacity) | classical ROM, not tight | ballot and aggregation in C; no encryption, signatures or complaints |
+| **T-EVOLVE** (ePrint 2026/2500) | fewer than t of n authorities | relaxed (lattice Σ) | ≈187–205 KB at 10⁶ capacity (estimate for this comparison, with its ciphertexts) | 24–47 ms (10⁴ capacity) | 7.7–10.8 ms | ≈28–34 KiB published per ballot per authority (10⁴ to 10⁶ capacity) | classical ROM, not tight | ballot and aggregation in C; no encryption, signatures or complaints |
 | **PQKryvos** (PoPETs 2026) | one honest tallier (all talliers for hidden tally) | exact (Ligero) | up to ≈1 MB (652 KiB measured by others) | 1.5 s yes/no, 35 s IRV-7 | up to 30 s across circuits; no yes/no figure given | none | QROM claimed for Ligero | proof circuits only |
 | **Epoque** (EuroS&P 2021) | one honest trustee, honest devices | relaxed (from EVOLVE) | not measured | not measured | not measured | as EVOLVE | protocol theorems, honest board | IBE only; **inherits EVOLVE's broken parameters** |
 | **EVOLVE** (CCS 2017) | one honest authority | relaxed | 78 KB (original parameters, later shown invalid) | 8.5 ms | 2.9 ms (T-EVOLVE remeasure) | 18 KB and 0.15–0.22 s per voter per authority | classical ROM | C prototype, 11,000 voters; **binding broken at published parameters** |
@@ -71,7 +74,7 @@ specify single-choice ballots only, and FPSW25's homomorphic mode is cumulative 
 | **ABGS23** (CCS 2023) | one honest mixer and one honest decryptor (n-of-n) | ≈2,188 KB + unmeasured ballot proof | 0.74 ms (encrypt only) | 260 ms | ≈192 ms | ROM | **shuffle broken (BLM25)** |
 | **HSS-NTRU** (CiC 2025) | as ABGS23, plus a trusted dealer | ≈875 KB + unmeasured ballot proof | 0.20 ms (encrypt only) | 62 ms | ≈50 ms | ROM | **shuffle broken**, fix not applied |
 | **ABGST21** (CT-RSA 2021) + Helios port | one shuffle server that sees every vote | 120 KB (240 KB with return codes) | 209 ms (about double with return codes) | 27–33 ms (one server) | not reported | ROM | **shuffle broken** |
-| **FPSW25** (J. Cryptology 2025) | key holders who reassemble the key | ≈1,120 KiB per voter in total (homomorphic); ≈3.5 MiB per voter in total (mixnet) | 166 ms (homomorphic ballot; table value we could not re-check) | 1.5 s (FWK22 mixer) | 105 ms (homomorphic ballot; not re-checked) | classical ROM | component prototypes |
+| **FPSW25** (J. Cryptology 2025) | key holders who reassemble the key | ≈1,120 KiB per voter in total (homomorphic); ≈3.5 MiB per voter in total (mixnet) | 166 ms (homomorphic ballot; table value not re-checked here) | 1.5 s (FWK22 mixer) | 105 ms (homomorphic ballot; not re-checked) | classical ROM | component prototypes |
 | **BHM20** (ESORICS 2020) | one honest mixer and one honest auditor | ≈2.3 KB per onion layer | ≈0.2 ms (encryption) | 0.13 ms per ciphertext, trip wires included | trip-wire audit; needs an honest auditor | standard model, no ZK | mixnet built |
 | **HMM-LPN25** (CSF 2025) | the single trustee | 35 KB voter proof | 28 ms | ≈59 ms (17 msgs/s) | under 28 ms (voter proof only) | classical (EasyCrypt) | estimates; shuffle soundness 2⁻¹⁶ claimed, possibly ≈2⁻⁷ (see below) |
 | **Costa et al.** (FC 2019, PhD 2021) | the single key holder | not given | not given | not given | not given | classical | design only |
@@ -89,88 +92,94 @@ specify single-choice ballots only, and FPSW25's homomorphic mode is cumulative 
 
 ## The differences, in plain words
 
-### Our closest relatives: T-EVOLVE and PQKryvos
+### T-EVOLVE and PQKryvos
 
-**T-EVOLVE is almost our protocol.** It has the same design: Shamir
-shares, a lattice commitment per share, a seed encrypted to each authority, public complaints,
-and a tally by interpolating column sums. The difference is the ballot proof:
+**T-EVOLVE has almost the same design as vocdoni-wardens:** Shamir shares, a lattice commitment
+per share, a seed encrypted to each authority, public complaints, and a tally by interpolating
+column sums. The difference is the ballot proof:
 
-- **Their proof is smaller and cheaper for the voter.** It is a lattice Σ-proof. A yes/no ballot
-  is about 3.2 to 3.5 times smaller than our reference ballot (our estimate at a million-voter
-  capacity), and the voter proves it in 24 to 47 ms against our 155 ms. Their times are for
-  the 10,000-voter parameters.
-- **The price is a looser proof.** It establishes only a relaxed version of each opening. So at
-  tally time every authority must publish about 28 to 34 KiB per ballot of extra proof material,
-  and the aggregation can fail and be retried.
-- **Our tally carries no per-ballot material.** Our STARK proves the exact opening. Each warden
-  publishes one 26 KB opening for the whole election, whether it has 1,000 voters or a million.
-- **Ballot formats.** T-EVOLVE handles yes/no and 1-of-L. We handle ranges, weights, quadratic
-  costs and unique values.
-- **Where T-EVOLVE is stronger:** it has a security theorem for the protocol, and we do not. The
-  theorem is classical and not tight, and the authors say it gives no concrete guarantee at
-  their parameters. Still, it is a theorem.
-- **Where we are stronger:** we run the whole system, and they have not built encryption,
-  signatures or complaints. Their paper also says no efficient proof is known that a ciphertext
-  fails to decrypt. Our malformed-claim complaint is such a proof: about 0.9 s and 2.44 MB for
-  ML-KEM-768.
+- **Proof size and voter time.** T-EVOLVE uses a lattice Σ-proof. A T-EVOLVE yes/no ballot is
+  about 3.2 to 3.5 times smaller than the vocdoni-wardens reference ballot (an estimate for this
+  comparison at a million-voter capacity). A T-EVOLVE voter proves it in 24 to 47 ms; a
+  vocdoni-wardens voter takes 155 ms. The T-EVOLVE times are for the 10,000-voter parameters.
+- **Relaxed openings.** In exchange, the T-EVOLVE proof establishes only a relaxed version of
+  each opening. So at tally time every authority must publish about 28 to 34 KiB per ballot of
+  extra proof material, and the aggregation can fail and be retried.
+- **No per-ballot tally material in vocdoni-wardens.** Its STARK proves the exact opening. Each
+  warden publishes one 26 KB opening for the whole election, whether it has 1,000 voters or a
+  million.
+- **Ballot formats.** T-EVOLVE handles yes/no and 1-of-L. vocdoni-wardens handles ranges,
+  weights, quadratic costs and unique values.
+- **Security theorem.** T-EVOLVE has a security theorem for the protocol, and vocdoni-wardens
+  does not. The theorem is classical and not tight, and the authors say it gives no concrete
+  guarantee at their parameters. It is still a protocol-level theorem.
+- **Implementation.** vocdoni-wardens runs the whole system. T-EVOLVE has not built encryption,
+  signatures or complaints. The T-EVOLVE paper also says no efficient proof is known that a
+  ciphertext fails to decrypt. The vocdoni-wardens malformed-claim complaint is such a proof:
+  about 0.9 s and 2.44 MB for ML-KEM-768.
 
-**PQKryvos made the same key choice we did:** lattice commitments over Goldilocks plus an exact
-hash-based proof. So it needs no per-ballot tally proofs either.
+**PQKryvos makes the same key choice as vocdoni-wardens:** lattice commitments over Goldilocks
+plus an exact hash-based proof. So neither needs per-ballot tally proofs.
 
-- **Where it beats us:**
+- **Features that vocdoni-wardens lacks:**
   - It supports IRV, Condorcet and Borda.
   - It can keep the tally hidden and publish only the winner.
   - Its proof system has a claimed quantum-oracle (QROM) proof.
-- **Where it loses:**
+- **Limitations:**
   - Every tallier must take part, so one absent tallier stops the election.
-  - Proving takes 1.5 s for a yes/no ballot and up to 35 s for IRV. We take 155 ms.
+  - Proving takes 1.5 s for a yes/no ballot and up to 35 s for IRV. vocdoni-wardens takes
+    155 ms.
   - Verifying can take up to 30 s across its circuits. The paper gives no figure for a yes/no
-    ballot, so there is no direct comparison with our 2.3 ms.
+    ballot, so there is no direct comparison with the 2.3 ms of vocdoni-wardens.
   - Only the proof circuits are built.
 
-**EVOLVE and Epoque are the ancestors.**
+**EVOLVE and Epoque are the earlier designs in this line.**
 
 - EVOLVE (2017) started this line of work. It needs every authority, is measured for yes/no
   only. T-EVOLVE showed its published parameters are broken: one commitment can be opened to
   two different messages. A larger modulus repairs this, and Epoque reuses the broken parameters.
-- Epoque fixed EVOLVE's worst problem: an authority could quietly reject an honest ballot.
+- Epoque fixed this EVOLVE problem: an authority could quietly reject an honest ballot.
   Epoque made complaints provable and added return codes, so voters can check that their device
   encrypted the right choice.
 - Epoque proves end-to-end verifiability and accountability. Those proofs assume an honest
-  bulletin board. Our hub is not trusted for the tally, but it can censor or delay ballots,
-  and we have no comparable proof. Only Epoque's identity-based encryption is implemented.
+  bulletin board. The vocdoni-wardens hub is not trusted for the tally, but it can censor or
+  delay ballots, and vocdoni-wardens has no comparable proof. Only Epoque's identity-based
+  encryption is implemented.
 
-**Two that share our data flow but not our goals.**
+**Two that share the vocdoni-wardens data flow but not its goals.**
 
-- **Haechi** is for polling stations. The booth device sees every vote, so the comparison with
-  us is about record size only.
-- **KMSS26** looks like us, with Shamir shares to servers. Its commitments are Pedersen
-  commitments on an elliptic curve, though, so a quantum computer could forge the tally. Only
-  its privacy is post-quantum.
+- **Haechi** is for polling stations. The booth device sees every vote, so its comparison with
+  vocdoni-wardens is about record size only.
+- **KMSS26** resembles vocdoni-wardens, with Shamir shares to servers. Its commitments are
+  Pedersen commitments on an elliptic curve, though, so a quantum computer could forge the
+  tally. Only its privacy is post-quantum.
 
-### The mixnets: a different trade
+### The mixnets
 
 A mixnet decrypts every ballot after shuffling them, so it can count anything: IRV, write-ins,
-any rule applied to the full list. Our additive tally cannot do IRV. Two elections can have
-the same per-candidate sums and different IRV winners. The cost is that every individual
-ballot is revealed, and unusual ballots can identify the voter. Most mixnets here publish the
-decrypted ballots; in ABGST21 only the shuffle server and the auditors see them.
+any rule applied to the full list. The additive tally of vocdoni-wardens cannot do IRV. Two
+elections can have the same per-candidate sums and different IRV winners. The cost is that every
+individual ballot is revealed, and unusual ballots can identify the voter. Most mixnets here
+publish the decrypted ballots; in ABGST21 only the shuffle server and the auditors see them.
 
-**Karuta is the best mixnet, and on several points the best paper in this comparison.**
+**Karuta has the highest score of the unbroken mixnets, 52.7, and the highest practicality
+score in this comparison, 81.**
 
 - **It is built.** It runs end to end, and its shuffle avoids the flaw described below.
-- **Its records are small.** A ballot adds about 153 KB to the record, 182 KB with the voter's
-  proof, against our 658 KB.
-- **Voters are cheaper.** A voter spends 148 ms on a slower machine, encryption included.
-- **Its trust is milder than ours in one way:** one honest mixer is enough for the shuffle.
-  Trustees must still include no more than one corrupt party in four.
-- **Its authorities pay for it.** Each mixer spends 132 ms per ballot. A full public audit costs
-  about 293 ms per ballot plus the decryption proofs, against about 2.3 ms to check our ballot
-  proof (our full audit with every ballot proof has not been timed end to end). Its largest
-  full election is 16,384 ballots, and one mix server was run on a million. Our largest
-  verified election is 20,000 voters.
-- **Its proofs cover mixing and decryption.** Like us, it has no theorem for the whole voting
-  protocol. It has no check for the voter, and it does not say how eligibility works.
+- **Record size.** A ballot adds about 153 KB to the record, 182 KB with the voter's proof. A
+  vocdoni-wardens ballot adds 658 KB.
+- **Voter cost.** A voter spends 148 ms, encryption included, on a slower machine than the
+  one used for the vocdoni-wardens figure of 155 ms.
+- **Trust.** One honest mixer is enough for the shuffle, a milder assumption than the
+  vocdoni-wardens one in this respect. Trustees must still include no more than one corrupt
+  party in four.
+- **Authority and audit cost.** Each mixer spends 132 ms per ballot. A full public audit costs
+  about 293 ms per ballot plus the decryption proofs. Checking a vocdoni-wardens ballot proof
+  takes about 2.3 ms (a vocdoni-wardens full audit with every ballot proof has not been timed
+  end to end). Karuta's largest full election is 16,384 ballots, and one mix server was run on a
+  million. The largest verified vocdoni-wardens election is 20,000 voters.
+- **Its proofs cover mixing and decryption.** Like vocdoni-wardens, it has no theorem for the
+  whole voting protocol. It has no check for the voter, and it does not say how eligibility works.
 
 **A flaw runs through the earlier lattice mixnets.** In 2025, Bootle, Lyubashevsky and
 Merino-Gallardo showed that the shuffle proof first published in ABGST21 is unsound.
@@ -181,10 +190,10 @@ Merino-Gallardo showed that the shuffle proof first published in ABGST21 is unso
   without being caught. The attack is demonstrated against ABGS23's code; nobody has shown it
   can pick the replacement vote.
 - **Who is affected.** ABGST21, its Helios port, ABGS23 and HSS-NTRU. Their performance numbers
-  describe broken constructions. The papers we read report no timings for repaired versions.
-- **Who is not.** BLM25 introduces the fix and Karuta builds on it. The fix needs care: it works
-  only in rings where the chosen index values have invertible differences, which is not true of
-  every lattice ring.
+  describe broken constructions. The papers reviewed report no timings for repaired versions.
+- **Who is not.** BLM25 introduces the fix and Karuta builds on it. The fix has a condition: it
+  works only in rings where the chosen index values have invertible differences, which is not
+  true of every lattice ring.
 
 **The rest of the mixnet family has narrower uses:**
 
@@ -193,20 +202,21 @@ Merino-Gallardo showed that the shuffle proof first published in ABGST21 is unso
   - A mixnet pipeline costs about 3.5 MiB per voter.
   - Its decryption key is shared among key holders who reassemble it in a ceremony. There is
     no distributed decryption.
-- **BHM20** avoids zero-knowledge proofs entirely and is very fast, at 0.13 ms per ciphertext per
-  mixer. Catching a cheating mixer depends on an honest auditor who planted trip wires.
+- **BHM20** avoids zero-knowledge proofs entirely and has the lowest work per mixer in the
+  mixnet table, 0.13 ms per ciphertext. Catching a cheating mixer depends on an honest auditor
+  who planted trip wires.
 - **HMM-LPN25** is the only scheme here based on error-correcting codes instead of lattices,
   and its proofs are machine-checked, for classical adversaries.
   - It has a single trustee who sees every vote.
-  - The paper targets 2⁻¹⁶ soundness. Our verifier found a strategy that seems to lower the
-    shuffle's soundness to about 2⁻⁷ at the paper's repetition count. This needs confirming
-    by the authors.
+  - The paper targets 2⁻¹⁶ soundness. The verifying model of this comparison found a strategy
+    that seems to lower the shuffle's soundness to about 2⁻⁷ at the paper's repetition count.
+    This needs confirming by the authors.
 - **Costa et al.'s thesis** is a design for single-choice ballots with a single key holder.
 
-### DAVINCI v3-PQ: our on-chain sibling
+### DAVINCI v3-PQ
 
 **The design.** DAVINCI v3-PQ is Vocdoni's draft post-quantum version of its deployed on-chain
-protocol, DAVINCI v2. It shares our core idea:
+protocol, DAVINCI v2. It shares the core idea of vocdoni-wardens:
 - the voter splits the vote into Shamir shares over Goldilocks;
 - the shares travel to the wardens under ML-KEM-768;
 - a Plonky3 STARK proves the ballot valid;
@@ -218,85 +228,89 @@ so nobody can check the tally against a sum of commitments. Instead:
 - each warden proves its own sum in ZisK on a 32 GB-class GPU;
 - an Ethereum contract verifies those proofs and interpolates the result.
 
-**Where it is ahead of us:**
-- **Smaller public record.** About 6.3 KB per ballot, against our ≈658 KB; its 196 KB ballot
-  proof is never published.
+**Record, sequencers, audit and revoting:**
+- **Public record.** DAVINCI v3-PQ publishes about 6.3 KB per ballot; vocdoni-wardens publishes
+  ≈658 KB. Its 196 KB ballot proof is never published.
 - **Permissionless sequencers.** Several sequencers can accept ballots, so a voter can route
-  around a censoring one, where we have a single hub.
+  around a censoring one. vocdoni-wardens has a single hub.
 - **A normative Benaloh cast-as-intended audit.**
 - **Hidden-write revoting.** A revote publishes nothing about which slot it overwrote.
 
-**Where it is behind:**
+**Integrity, maturity, voter time and analysis:**
 - **Its integrity path is classical.** Every proof the contract checks goes through a BN254
   PLONK wrapper, blobs use KZG commitments, and ECDSA authorises voter key registration. The
   spec says so itself: only ballot secrecy is post-quantum today.
 - **It is a draft.** The final ballot circuit, the contracts and an end-to-end run do not exist
   yet, and Annex A reports component proofs of concept only.
-- **Its voter prover is slower.** 1.71 s native on a prototype circuit, against our 155 ms.
+- **Voter prover time.** 1.71 s native on a prototype circuit; vocdoni-wardens takes 155 ms.
 - **No security analysis yet.** It has none, and the spec states that no human cryptographer
   has reviewed it.
 
 **How it scores.** 65.7 under the scorecard, flagged non-PQ.
 
-### FHE, anonymity and coercion: things we do not do
+### FHE, anonymity and coercion
+
+vocdoni-wardens does none of the following.
 
 - **IRV without a mixnet.** Bonte–Nicolas–Smart and Goldhahn–Gjøsteen count IRV on encrypted
   data, so no ballot is ever decrypted.
   - Bonte–Nicolas–Smart is implemented and measured, with 19 KB ballots.
   - Its ballot proofs use pairings, which a quantum computer breaks, and its decryption cannot
     be checked publicly.
-  - If we ever need IRV, this line is worth watching, alongside a mixnet mode.
+  - If vocdoni-wardens ever needs IRV, this line is a candidate, alongside a mixnet mode.
 - **Anonymous ballots.** Kaim et al. use lattice blind signatures, so the authority cannot link
   a ballot to a voter. It needs a perfectly anonymous network, which is hard to provide in
-  practice, and the paper reports no implementation. Our issue #3 takes a different route:
-  proving an ML-DSA credential inside the STARK.
+  practice, and the paper reports no implementation. vocdoni-wardens issue #3 takes a different
+  route: proving an ML-DSA credential inside the STARK.
 - **Coercion resistance.** The only PQ attempt in this list is the FHE-JCJ outline, with no
   proofs.
   - The receipt-freeness scheme in this list (de Perthuis–Peters) is a hybrid: its ballots are
     about 107 MB and its soundness uses pairings.
-  - Our revoting is publicly visible, so it is an override, not protection against coercion.
-    None of the papers here solves this for PQ voting.
+  - vocdoni-wardens revoting is publicly visible, so it is an override, not protection against
+    coercion. None of the papers here solves this for PQ voting.
 
-### Where we stand, honestly
+### vocdoni-wardens: strengths and gaps
 
-**What we do better than anyone in this list:**
+**Strengths:**
 
-- **The largest verified run reported here.** Ours ran ballot proofs, eligibility, custody,
-  complaints, freeze, tally and audit together with 20,000 verified voters. The million-voter
-  run is unverified mode only. Karuta is the other system built end to end, up to 16,384
-  ballots. Ours is still an unaudited prototype with no browser client.
+- **The largest verified run reported here.** The vocdoni-wardens run covered ballot proofs,
+  eligibility, custody, complaints, freeze, tally and audit together with 20,000 verified
+  voters. The million-voter run is unverified mode only. Karuta is the other system built end to
+  end, up to 16,384 ballots. vocdoni-wardens is still an unaudited prototype with no browser
+  client.
 - **No per-ballot tally material.** Checking a ballot proof takes 2.3 ms, and checking each
   warden's single opening takes 131 µs. A full audit that includes every ballot proof has not
   been timed end to end.
-- **Liveness.** Of the homomorphic designs here with no classical component, only we and
-  T-EVOLVE work with some authorities absent. Note that our freeze step needs 4 of 5 or 13 of
-  16 wardens, more than the tally threshold, that setup needs every warden's key, and that
-  the hub can stall an election.
+- **Liveness.** Of the homomorphic designs here with no classical component, only
+  vocdoni-wardens and T-EVOLVE work with some authorities absent. The vocdoni-wardens freeze
+  step needs 4 of 5 or 13 of 16 wardens, more than the tally threshold. Setup needs every
+  warden's key, and the hub can stall an election.
 - **Expressive ballots.** Ranges, weights, costs and unique values are all proven before
   counting.
 - **A complaint proof for ML-KEM.** None of the other papers has implemented one.
 
-**Where we are behind:**
+**Gaps:**
 
 - **Formal security.** T-EVOLVE, PQKryvos and Epoque have protocol theorems, and Karuta has
-  theorems for its mixing and decryption. We have per-proof bounds and stated assumptions.
-  This is our biggest gap.
+  theorems for its mixing and decryption. vocdoni-wardens has per-proof bounds and stated
+  assumptions. Its authors count this as its largest gap.
 - **Ballot size.**
-  - Ours is 3 to 5 times larger than T-EVOLVE or Karuta, almost all of it STARK proof.
+  - A vocdoni-wardens ballot is 3 to 5 times larger than a T-EVOLVE or Karuta ballot, almost all
+    of it STARK proof.
   - At a million voters, that is about 600 GB of proofs.
-- **Ballot formats.** We have no IRV and no write-ins.
+- **Ballot formats.** vocdoni-wardens has no IRV and no write-ins.
 - **Checks for the voter.**
   - There is no cast-as-intended check, which Epoque and ABGST21 have with return codes
     (issue #4).
   - There is no tally hiding, which PQKryvos has.
 - **Long-term privacy.** None, which is true of every PQ protocol here. Issues #1 and #2 would
-  make us the first in this list to offer it toward the public.
+  make vocdoni-wardens the first in this list to offer it toward the public.
 
 ## Scorecard
 
-We scored the 12 complete protocols that have enough detail to score, plus DAVINCI v3-PQ, on 30
-properties, and weighted them into one number from 0 to 100. DAVINCI v3-PQ was added later with
-the same rubric, weights and rules, and the same two experts.
+The 12 complete protocols that have enough detail to score, plus DAVINCI v3-PQ, were scored on
+30 properties, and the scores were weighted into one number from 0 to 100. DAVINCI v3-PQ was
+added later with the same rubric, weights and rules, and the same two experts.
 
 ### How the score was built
 
@@ -313,10 +327,10 @@ each step was fixed before the next one started.
    - the definitions of accountability (Küsters et al.), coercion resistance (Juels et al.) and
      receipt-freeness (Benaloh–Tuinstra).
 
-   The 11 properties we asked for are all in. The expert added cast-as-intended,
-   recorded-as-cast, universal and eligibility verifiability, and ten more the standards require.
-   Candidates that a paper cannot decide, such as usability, accessibility and legal compliance,
-   were dropped with a reason.
+   The 11 properties requested by the owner of the comparison are all in. The expert added
+   cast-as-intended, recorded-as-cast, universal and eligibility verifiability, and ten more the
+   standards require. Candidates that a paper cannot decide, such as usability, accessibility
+   and legal compliance, were dropped with a reason.
 2. **A rubric a paper can decide.** Each property has three levels, High, Medium and Low (plus
    None where it is absent by design). Each level is stated in terms a paper either meets or
    does not: who must collude, which check exists, which measurement is reported. Appendix A has
@@ -326,14 +340,14 @@ each step was fixed before the next one started.
    challenged the other's proposal. After two rounds they agreed on 26 of 30 weights. The last
    four had each been proposed or accepted by both at some point, so the coordinator picked one
    value for each, and both signed off on the final vector.
-   - One rule came from us: post-quantum coverage gets the highest weight, because quantum
-     computing is advancing fast.
+   - The owner of the comparison fixed one rule: post-quantum coverage gets the highest weight,
+     because quantum computing is advancing fast.
    - Appendix C shows how the weights moved round by round.
 4. **Cells scored twice, independently, with evidence.** The same two experts scored all 360
    cells (12 protocols × 30 properties) without seeing each other's work.
    - They used the paper texts and the verified entries above, with a citation (file and line or
      section) for every cell that was not obvious.
-   - They were told to be strict with our own protocol.
+   - They were told to be strict with vocdoni-wardens.
 5. **Disagreements resolved by evidence, not by averaging.** Each expert received the other's
    scores and notes, and for every disputed cell had to accept, hold with a citation, or propose
    a level.
@@ -361,17 +375,17 @@ assessments use when no option wins on every axis. Its advantages over the alter
 - **It does not let strengths hide disqualifiers.** Security breaks and classical components are
   gates outside the sum, so a fast but broken mixnet cannot outscore a sound one.
 
-**We considered the alternatives and rejected them:**
+**Alternatives considered and rejected:**
 
-| Alternative | Why we did not use it |
+| Alternative | Why it was not used |
 |---|---|
-| Holistic expert ranking | Our own first draft ranked Karuta first, judging by feel. Its weighting of implementation and ballot size was implicit and could not be checked. Making the criteria explicit is what exposed that. |
+| Holistic expert ranking | The first draft of this comparison ranked Karuta first, judging by feel. Its weighting of implementation and ballot size was implicit and could not be checked. Making the criteria explicit is what exposed that. |
 | Unweighted count of properties | Treats "who can read the votes" like "which licence". It is kept below as a sensitivity check, and gives the same order. |
 | AHP pairwise comparison | 30 criteria need 435 pairwise judgments, and pairwise answers are often inconsistent. It is no less subjective than direct weights and much harder to audit. |
-| No aggregation (Pareto front only) | Honest, but no protocol dominates, so it gives no answer. The category table serves readers who want this view. |
-| Lexicographic (one criterion first) | One property would decide everything. We use gates for the true disqualifiers instead. |
+| No aggregation (Pareto front only) | Needs no weights, but no protocol dominates, so it gives no answer. The category table serves readers who want this view. |
+| Lexicographic (one criterion first) | One property would decide everything. Gates handle the true disqualifiers instead. |
 
-**Its weak points are the subjective weights and self-scoring.** We address both with
+**Its weak points are the subjective weights and self-scoring.** Both are addressed with
 measurements rather than assertions: the agreement statistics below, and a sensitivity test
 showing whether the ranking depends on the weights.
 
@@ -389,8 +403,9 @@ readings of the papers. The main ones were:
 
 Settling those as rules resolved most cells at once.
 
-Both experts' first, independent scorings already put us first among the eligible protocols:
-64.0 against T-EVOLVE's 63.0 from Fable, and 66.3 against 59.0 from Astra.
+Both experts' first, independent scorings already put vocdoni-wardens first among the eligible
+protocols: 64.0 for vocdoni-wardens and 63.0 for T-EVOLVE from Fable, and 66.3 and 59.0 from
+Astra.
 
 For DAVINCI v3-PQ the two independent scorings matched on 24 of 30 cells (69.7 from Fable,
 67.3 from Astra). The six differences were settled by the precedents already set for the
@@ -424,45 +439,48 @@ Each was argued by both experts and applied to every protocol:
   counts as the "close" for fairness (P5). Whether the board itself is realised is charged once,
   in T4.
 - **Missing checks.** A missing individual check is the rubric's Low ("or no check"), not "?".
-  Public code that we could not find counts as "not published" (F6 Low).
+  Public code that could not be found counts as "not published" (F6 Low).
 - **One mode per protocol.** Each protocol is scored in one mode across all rows: the paper's
-  main presentation (ABGS23 with its trusted setup), and our verified mode with census
-  eligibility.
+  main presentation (ABGS23 with its trusted setup), and vocdoni-wardens in its verified mode
+  with census eligibility.
 - **T2 has weight 0.** It summarises P1, V3 and V4, so it is shown as a diagnostic only.
 
 ### Does the ranking depend on the weights?
 
-We recomputed the ranking of the eligible protocols under nine alternative weight sets:
+The ranking of the eligible protocols was recomputed under eight alternative weight sets:
 
 | Weight set | 1st | 2nd | 3rd | 4th | 5th |
 |---|---|---|---|---|---|
 | Agreed weights | wardens 67.0 | T-EVOLVE 59.7 | Karuta 52.7 | PQKryvos 51.3 | BHM20 46.7 |
 | All weights equal | wardens 65.6 | T-EVOLVE 56.7 | Karuta 52.2 | PQKryvos 51.1 | BHM20 47.8 |
+| All weights equal, T2 at 0 | wardens 64.4 | T-EVOLVE 57.5 | Karuta 52.9 | PQKryvos 51.7 | BHM20 48.3 |
 | Fable's first proposal | wardens 68.3 | T-EVOLVE 60.3 | Karuta 54.0 | PQKryvos 52.3 | BHM20 47.7 |
 | Astra's first proposal | wardens 64.0 | T-EVOLVE 55.7 | Karuta 51.3 | PQKryvos 47.3 | BHM20 45.0 |
-| Without our PQ rule (Q1 = 5) | wardens 66.3 | T-EVOLVE 58.7 | Karuta 53.0 | PQKryvos 51.3 | BHM20 46.3 |
+| Without the owner's PQ rule (Q1 = 5) | wardens 66.3 | T-EVOLVE 58.7 | Karuta 53.0 | PQKryvos 51.3 | BHM20 46.3 |
 | Unstated scored as Low everywhere | wardens 67.0 | T-EVOLVE 60.3 | Karuta 54.0 | PQKryvos 52.3 | BHM20 48.0 |
 | Practicality weights ×3 | wardens 66.9 | Karuta 58.1 | T-EVOLVE 56.7 | PQKryvos 50.5 | BHM20 50.5 |
 | Proof weights (Q2, Q3) ×3 | wardens 66.9 | T-EVOLVE 63.6 | PQKryvos 58.8 | Karuta 54.8 | BHM20 49.7 |
 
 **First place does not depend on the weights.** Removing any single property does not change
-it either. To pass us:
+it either. To pass vocdoni-wardens:
 - T-EVOLVE would need the "security analysis" weight raised from 5 to 28;
 - Karuta would need the ballot-flexibility or voter-cost weight raised by 44.
 
-**The order behind us does depend on what the reader values.** Weighting practicality puts
-Karuta second, and weighting proofs moves PQKryvos up. Our PQ rule changes no position.
+**The order of the other places does depend on what the reader values.** Weighting
+practicality puts Karuta second, and weighting proofs moves PQKryvos up. The owner's PQ rule
+changes no position.
 
 ### Limits of the score
 
 - **It rates what each paper specifies and supports, not audited deployments.** A protocol whose
   paper leaves a part unstated loses points for that part, even if a later implementation fills
   it in. Karuta has 4 such cells and HSS-NTRU has 5.
-- **We scored our own protocol, and DAVINCI v3-PQ is also a Vocdoni design.**
-  - What we did about it: both experts were told to be strict, our worked example was re-checked
-    rather than copied, and a second model family scored independently.
-  - What we can show: our cells were argued with citations to SPEC.md, and the sensitivity test
-    shows our place does not hinge on any one weight.
+- **The vocdoni-wardens authors scored their own protocol, and DAVINCI v3-PQ is also a Vocdoni
+  design.**
+  - Mitigations: both experts were told to be strict, the vocdoni-wardens worked example was
+    re-checked rather than copied, and a second model family scored independently.
+  - Evidence: the vocdoni-wardens cells were argued with citations to SPEC.md, and the
+    sensitivity test shows its place does not hinge on any one weight.
   - An external human review would still be the stronger check.
 - **The experts are AI models.** They are from different families and had to cite sources, but
   their judgement is not a substitute for peer review by cryptographers.
@@ -569,43 +587,44 @@ Each category score is out of 100. The last column counts the cells the paper le
 
 **Ranked** (post-quantum throughout and no published break):
 
-1. **vocdoni-wardens: 67.0.** The best privacy, trust and verifiability scores among the
-   eligible protocols, an exact STARK, independent warden keys with no dealer, and the largest
-   verified run.
+1. **vocdoni-wardens: 67.0.** The highest privacy (71), trust (78) and verifiability (67) scores
+   among the eligible protocols, an exact STARK, independent warden keys with no dealer, and the
+   largest verified run.
    - It loses points on coercion (19): revoting is public and the voter can open its own
      commitments.
    - It loses points on availability (52): a single hub, and a freeze that needs 4 of 5
      wardens.
    - It has no cast-as-intended check and no everlasting privacy.
-2. **T-EVOLVE: 59.7.** The best post-quantum score (88), thanks to protocol theorems and a
+2. **T-EVOLVE: 59.7.** The highest post-quantum score (88), thanks to protocol theorems and a
    transparent setup.
    - It loses points on practicality (44): encryption, signatures and complaints are not built,
      and there is no measured complete ballot.
    - Its census is not fixed before voting, and its board is assumed honest.
-3. **Karuta: 52.7.** The best practicality score (81): small uploads, any ballot format, and
+3. **Karuta: 52.7.** The highest practicality score (81): small uploads, any ballot format, and
    built end to end.
    - It loses points because the paper does not specify voter authentication or an individual
      check. That leaves 4 cells unstated, and post-quantum coverage is unspecified.
    - It also publishes every ballot and assumes the board.
-4. **PQKryvos: 51.3.** Tally-hiding and the strongest proof model.
+4. **PQKryvos: 51.3.** Tally-hiding, and the only High on the quantum proof model (Q2).
    - It needs every tallier.
    - Ballot validity is checked only by the assumed-honest board, which brings verifiability
      down to 37.
-5. **BHM20: 46.7.** Cheap and simple.
+5. **BHM20: 46.7.** High on voter cost and infrastructure cost, with no zero-knowledge proofs.
    - Its verifiability rests on an honest auditor, and its trip-wire integrity bound is far
      below 100 bits.
 
 **Not post-quantum throughout** (scores for information):
 
-- **DAVINCI v3-PQ, 65.7.** Close behind us, with a different profile:
-  - **Ahead of us** on verifiability (83: a Benaloh audit and proof-checked exclusions) and
-    availability (81: permissionless sequencers and a contract instead of a single hub).
-  - **Behind us** on PQ security (61) and practicality (39): its integrity is classical, it has
-    no security analysis, and it is a draft with no end-to-end run.
+- **DAVINCI v3-PQ, 65.7.** 1.3 points below vocdoni-wardens, with a different profile:
+  - **Verifiability 83 and availability 81** (vocdoni-wardens: 67 and 52): a Benaloh audit and
+    proof-checked exclusions; permissionless sequencers and a contract instead of a single hub.
+  - **PQ security 61 and practicality 39** (vocdoni-wardens: 80 and 67): its integrity is
+    classical, it has no security analysis, and it is a draft with no end-to-end run.
   - **If its integrity path became post-quantum** (Q1 High) it would score 68.7. It has a
     stated migration path to direct on-chain STARK verification.
-- **KMSS26 polling, 57.7.** Its public chain gives it the best availability and censorship
-  scores, but its commitments and proofs are classical, and it has no census.
+- **KMSS26 polling, 57.7.** Its public chain gives it the highest availability (81) and
+  censorship (High) scores, shared with DAVINCI v3-PQ, but its commitments and proofs are
+  classical, and it has no census.
 - **Bonte–Nicolas–Smart, 47.7.** The only built IRV count on encrypted ballots, but its ballot
   proofs use pairings.
 
@@ -625,17 +644,17 @@ Each category score is out of 100. The last column counts the cells the paper le
 ### What the number hides
 
 **The weights decide the order.** Under these weights, security outweighs practicality and PQ
-coverage weighs most. With them, a complete PQ design with strong trust properties beats a lean
-mixnet. A reader who cares most about ballot size, any-format ballots or published theorems
-would put Karuta or T-EVOLVE first. The category scores show the trade-off.
+coverage weighs most. With them, a complete PQ design with high trust scores ranks above a
+mixnet with small ballots. A reader who cares most about ballot size, any-format ballots or
+published theorems would put Karuta or T-EVOLVE first. The category scores show the trade-off.
 
 **No protocol does well on coercion or long-term privacy.**
 - Every protocol scores Low on everlasting privacy and None on receipt-freeness.
-- The best coercion category score is 38, reached only through hidden revoting (Medium on C2):
+- The highest coercion category score is 38, reached only through hidden revoting (Medium on C2):
   - ABGST21, which is broken;
   - DAVINCI v3-PQ, whose integrity is not post-quantum.
 
-**What would raise our score** (points at these weights):
+**Changes that would raise the vocdoni-wardens score** (points at these weights):
 
 - **Cast-as-intended (#4).** A Benaloh audit that holds against a malicious device moves V1 from
   None to High: +6.0.
@@ -645,7 +664,7 @@ would put Karuta or T-EVOLVE first. The category scores show the trade-off.
 - **A protocol-level proof (#5 and beyond).** Moves Q3 from Medium to High: +1.7.
 - **Hidden or deniable revoting.** Moves C2 from Low to Medium: +1.3.
 
-Together these could take us from 67 to about 80.
+Together these could take vocdoni-wardens from 67 to about 80.
 
 ## Appendix A: scoring rubric
 
@@ -772,8 +791,8 @@ scoring records.
     (decryption is not publicly verifiable).
   - **Low** on infrastructure cost: it was benchmarked on a 512 GB machine.
 - **ABGST21 (57.0, broken).**
-  - It has the best coercion score of all (hidden revoting) and return codes for
-    cast-as-intended.
+  - It has the highest coercion score (38, shared with DAVINCI v3-PQ; hidden revoting) and
+    return codes for cast-as-intended.
   - **Low** on universal verifiability (the shuffle flaw), privacy (the return-code generator
     learns revotes) and setup (a single key holder).
 - **EVOLVE (46.7, broken).**
@@ -810,8 +829,8 @@ Category totals (out of 100) in each round, and the weight of PQ coverage (Q1):
 | **Agreed** | **21** | **25** | **22** | **7** | **6** | **7** | **12** | **9** |
 
 **The main arguments:**
-- **Q1:** we fixed it as the single highest weight. Both experts then raised everlasting privacy
-  (P4) and the quantum proof model (Q2) for the same reason.
+- **Q1:** the owner of the comparison fixed it as the single highest weight. Both experts then
+  raised everlasting privacy (P4) and the quantum proof model (Q2) for the same reason.
 - **Coercion:** Astra argued that a missing solution does not make coercion less important.
   Fable argued that no candidate reaches High, so a large weight mostly rewards plain revoting.
   They settled on 4 for C2.
