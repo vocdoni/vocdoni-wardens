@@ -305,6 +305,8 @@ degree at setup; `scripts/check-vendor.sh` checks both against upstream.
 ## Documentation
 
 - [SPEC.md](SPEC.md): protocol, formats, proofs, costs, [trust and limits](SPEC.md#15-trust-model-and-limits).
+- [COMPARISON.md](COMPARISON.md): comparison with the published post-quantum voting protocols
+  and a weighted scorecard.
 - [STATEMENT.md](crates/wardens-circuit/STATEMENT.md): the exact ballot STARK statement.
 - [AGENTS.md](AGENTS.md): the rules for changing the code.
 
