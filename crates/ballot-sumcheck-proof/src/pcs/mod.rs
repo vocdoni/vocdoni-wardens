@@ -1,15 +1,16 @@
 //! Polynomial commitment interface used by the sumcheck proof (STATEMENT.md "PCS backends").
 //!
 //! A backend commits base-field vectors `v ∈ F^N` and later opens every committed column of
-//! every round at one point `ζ ∈ K`, where the opened value is the Möbius polynomial
-//! `P_v(ζ) = ṽ(ζ, ζ², …, ζ^{2^{n−1}})` (STATEMENT.md "Conventions"). That one value is a
-//! univariate evaluation for FRI and Ligero and a multilinear evaluation at the point
-//! `(ζ^{2^j})_j` for Basefold and WHIR, so the four backends sit behind one trait and the
-//! prover, verifier and wire format never name a backend.
+//! every round at one [`Point`]: either the Möbius value `P_v(ζ) = ṽ(ζ, ζ², …, ζ^{2^{n−1}})`
+//! of a univariate point `ζ ∈ K` (STATEMENT.md "Conventions"), or the multilinear value
+//! `ṽ(r)` of a point `r ∈ K^n`. The univariate FRI backend serves the first form only; the
+//! multilinear backends (Basefold, Ligero, WHIR) serve both, since the Möbius value is the
+//! multilinear value at `(ζ^{2^j})_j`. The prover, verifier and wire format never name a
+//! backend; they pick the binding path from `Pcs::MULTILINEAR`.
 //!
 //! Every backend hashes with the shared `MerkleTreeHidingMmcs` (salted leaves) and draws its
 //! challenges from the caller's `Challenger`, after the caller has absorbed every commitment
-//! and sampled `ζ`.
+//! and sampled the point.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -23,12 +24,42 @@ pub mod ligero;
 pub mod merkle;
 pub mod whir;
 
+/// Where the committed columns are opened (module doc).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Point {
+    /// `P_v(ζ) = ṽ(ζ, ζ², …)`.
+    Mobius(K),
+    /// `ṽ(r)` with `r ∈ K^n`.
+    Multilinear(Vec<K>),
+}
+
+impl Point {
+    /// The univariate point, if this is one.
+    pub fn mobius(&self) -> Option<K> {
+        match self {
+            Point::Mobius(z) => Some(*z),
+            Point::Multilinear(_) => None,
+        }
+    }
+
+    /// The multilinear point in `n` variables: `(ζ^{2^j})_j` for a Möbius point, `r` itself
+    /// when it has `n` coordinates.
+    pub fn coords(&self, n: usize) -> Option<Vec<K>> {
+        match self {
+            Point::Mobius(z) => Some(pow_point(*z, n)),
+            Point::Multilinear(r) => (r.len() == n).then(|| r.clone()),
+        }
+    }
+}
+
 /// One PCS backend. `commit` takes hypercube vectors (one per column, each `N = 2^n` long,
 /// all of one length within a round); `open` and `verify` handle every round at once so a
 /// single batched opening covers all columns.
 pub trait Pcs: Sized {
     /// The backend a profile must name (`Profile::backend`) to be used with this type.
     const BACKEND: Backend;
+    /// Whether `open` accepts `Point::Multilinear`; selects the prover's binding path.
+    const MULTILINEAR: bool;
     /// Prover-side state of one committed round.
     type ProverData;
     /// The opening carried on the wire inside `wire::Proof`.
@@ -40,23 +71,23 @@ pub trait Pcs: Sized {
     /// Commits one round of columns.
     fn commit(&self, columns: &[&[F]]) -> Result<(Commitment, Self::ProverData), PcsError>;
 
-    /// Opens every column of every round at `ζ`. Returns the opened values per round (in
+    /// Opens every column of every round at `point`. Returns the opened values per round (in
     /// column order) and the proof. Draws challenges from `ch` only after the caller has
-    /// absorbed `ζ`'s preimage.
+    /// absorbed the point's preimage.
     fn open(
         &self,
         rounds: &[&Self::ProverData],
-        zeta: K,
+        point: &Point,
         ch: &mut Challenger,
     ) -> Result<(Vec<Vec<K>>, Self::Proof), PcsError>;
 
     /// Verifies `proof` against `rounds = [(commitment, claimed values)]`, all of height
-    /// `2^log_n`, at `ζ`; replays the same challenge draws as `open`.
+    /// `2^log_n`, at `point`; replays the same challenge draws as `open`.
     fn verify(
         &self,
         rounds: &[(Commitment, Vec<K>)],
         log_n: usize,
-        zeta: K,
+        point: &Point,
         proof: &Self::Proof,
         ch: &mut Challenger,
     ) -> Result<(), PcsError>;
@@ -72,6 +103,8 @@ pub enum PcsError {
     Shape,
     #[error("profile names {expected:?}, backend is {got:?}")]
     Backend { expected: Backend, got: Backend },
+    #[error("the backend opens univariate points only")]
+    Unsupported,
     #[error("PCS commit failed")]
     Commit,
     #[error("PCS open failed")]
@@ -114,6 +147,7 @@ pub mod testing {
 
     impl Pcs for BytesPcs {
         const BACKEND: Backend = Backend::Fri;
+        const MULTILINEAR: bool = false;
         type ProverData = ();
         type Proof = Vec<u8>;
 
@@ -128,7 +162,7 @@ pub mod testing {
         fn open(
             &self,
             _rounds: &[&()],
-            _zeta: K,
+            _point: &Point,
             _ch: &mut Challenger,
         ) -> Result<(Vec<Vec<K>>, Vec<u8>), PcsError> {
             Err(PcsError::Open)
@@ -138,7 +172,7 @@ pub mod testing {
             &self,
             _rounds: &[(Commitment, Vec<K>)],
             _log_n: usize,
-            _zeta: K,
+            _point: &Point,
             _proof: &Vec<u8>,
             _ch: &mut Challenger,
         ) -> Result<(), PcsError> {

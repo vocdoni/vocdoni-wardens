@@ -75,6 +75,28 @@ pub struct WireZeroCheck {
     pub g_at_sigma: WireK,
 }
 
+/// How the linear claims are bound to the opened columns (STATEMENT.md "Checks" §U-LIN).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Binding {
+    /// Univariate backend (FRI): the Aurora `(q, g, s)` columns committed in round 3 and
+    /// opened at `ζ`, with the degree witness `c = g_{N−2}` (`U-LIN`, `U-LIN-DEG`).
+    Univariate {
+        commit_qg: Commitment,
+        /// `(P_{q0}, P_{q1}, P_{g0}, P_{g1}, P_{s0}, P_{s1})(ζ)`.
+        opened_qg: [WireK; 6],
+        g_top: WireK,
+    },
+    /// Multilinear backend: the collapse sumcheck's round polynomials, `3·log N` entries
+    /// round-major, ending at the point every column is opened at (`U-LIN-ML`).
+    Multilinear { rounds_flat: Vec<WireK> },
+}
+
+impl Binding {
+    pub fn is_multilinear(&self) -> bool {
+        matches!(self, Binding::Multilinear { .. })
+    }
+}
+
 /// Proof body for backend `P`. The commitments and `pcs_opening` are typed so the decoder
 /// rejects a malformed opening before the verifier reads it; everything is bounded on decode
 /// by the per-byte memory budget.
@@ -89,20 +111,13 @@ pub struct Proof<P: Pcs> {
     pub commit_w: Commitment,
     /// Round-2 Merkle commitment: `(h_0, h_1)` (STATEMENT.md "Lookup").
     pub commit_h: Commitment,
-    /// Round-3 Merkle commitment: `(q_0, q_1, g_0, g_1, s_0, s_1)`.
-    pub commit_qg: Commitment,
-    /// Round-1 opened values at `ζ`: `(P_w(ζ), P_{R_0}(ζ), P_{R_1}(ζ))` (STATEMENT.md
-    /// "Masks and zero knowledge"). `R = R_0 + u·R_1` is the uniform mask that keeps every
-    /// PCS reveal hiding.
+    /// Round-1 opened values at the point: `(w, R_0, R_1)` (STATEMENT.md "Masks and zero
+    /// knowledge"). `R = R_0 + u·R_1` is the uniform mask that keeps every PCS reveal hiding.
     pub opened_round1: [WireK; 3],
-    /// Round-2 opened values at `ζ`: `(P_{h_0}(ζ), P_{h_1}(ζ))` (STATEMENT.md "Lookup").
+    /// Round-2 opened values at the point: `(h_0, h_1)` (STATEMENT.md "Lookup").
     pub opened_round2: [WireK; 2],
-    /// `(P_{q0}, P_{q1}, P_{g0}, P_{g1}, P_{s0}, P_{s1})(ζ)` (STATEMENT.md "Proof format").
-    /// The extra `s`-pair commits the shifted copy of `g` the degree gate needs.
-    pub opened_qg: [WireK; 6],
-    /// `c = g_{N−2}`, observed on the transcript before `ζ` and read by the verifier's
-    /// `g_degree_identity` check (STATEMENT.md "Checks" §U-LIN).
-    pub g_top: WireK,
+    /// The claim binding of the backend's kind (STATEMENT.md "Proof format").
+    pub binding: Binding,
     /// The backend's opening of all eleven columns at `ζ` (STATEMENT.md "PCS backends").
     pub pcs_opening: P::Proof,
     /// Flat round polynomials for zero-checks (STATEMENT.md "Proof format"). Empty in the
@@ -121,8 +136,7 @@ impl<P: Pcs> fmt::Debug for Proof<P> {
         f.debug_struct("Proof")
             .field("opened_round1", &self.opened_round1)
             .field("opened_round2", &self.opened_round2)
-            .field("opened_qg", &self.opened_qg)
-            .field("g_top", &self.g_top)
+            .field("binding", &self.binding)
             .field("zero_checks", &self.zero_checks.len())
             .field("mask_sums", &self.mask_sums.len())
             .field("delta_r", &self.delta_r)
@@ -156,6 +170,8 @@ pub enum WireError {
     },
     #[error("K element is not canonical (component >= p)")]
     NonCanonicalK,
+    #[error("the proof's claim binding is not the backend's kind")]
+    Binding,
 }
 
 /// Encodes `profile.version || postcard(proof)`, refusing anything above the cap.
@@ -206,6 +222,8 @@ fn size_of_proof<P: Pcs>() -> usize {
 /// indexes into the vector. `pcs_opening` is the backend's typed opening whose shape the
 /// backend's own verify checks; it is not pinned here beyond the per-byte memory budget.
 pub struct ExpectedLengths {
+    /// `3·log N` round values of the collapse sumcheck (multilinear bindings only).
+    pub collapse_rounds: usize,
     pub zero_checks: usize,
     pub mask_sums: usize,
     pub roots: usize,
@@ -219,6 +237,7 @@ pub struct ExpectedLengths {
 /// that build a stub proof).
 pub fn minimal_lengths() -> ExpectedLengths {
     ExpectedLengths {
+        collapse_rounds: 0,
         zero_checks: 0,
         mask_sums: 0,
         roots: 0,
@@ -257,6 +276,7 @@ pub fn expected_lengths(
     final_evals_per_zc.push(3);
     let zero_checks = rounds_per_zc.len();
     ExpectedLengths {
+        collapse_rounds: 3 * log_n,
         zero_checks,
         mask_sums: zero_checks,
         roots: 0,
@@ -271,6 +291,18 @@ pub fn check_lengths<P: Pcs>(
     proof: &Proof<P>,
     expected: &ExpectedLengths,
 ) -> Result<(), WireError> {
+    if proof.binding.is_multilinear() != P::MULTILINEAR {
+        return Err(WireError::Binding);
+    }
+    if let Binding::Multilinear { rounds_flat } = &proof.binding
+        && rounds_flat.len() != expected.collapse_rounds
+    {
+        return Err(WireError::LengthMismatch {
+            what: "collapse rounds",
+            expected: expected.collapse_rounds,
+            got: rounds_flat.len(),
+        });
+    }
     if proof.zero_checks.len() != expected.zero_checks {
         return Err(WireError::LengthMismatch {
             what: "zero_checks",
@@ -333,22 +365,24 @@ mod tests {
         Proof {
             commit_w: sample_commitment(),
             commit_h: sample_commitment(),
-            commit_qg: sample_commitment(),
             opened_round1: [
                 WireK { a: 1, b: 2 },
                 WireK { a: 11, b: 12 },
                 WireK { a: 13, b: 14 },
             ],
             opened_round2: [WireK { a: 21, b: 22 }, WireK { a: 23, b: 24 }],
-            opened_qg: [
-                WireK { a: 3, b: 4 },
-                WireK { a: 5, b: 6 },
-                WireK { a: 7, b: 8 },
-                WireK { a: 9, b: 10 },
-                WireK { a: 15, b: 16 },
-                WireK { a: 17, b: 18 },
-            ],
-            g_top: WireK { a: 19, b: 20 },
+            binding: Binding::Univariate {
+                commit_qg: sample_commitment(),
+                opened_qg: [
+                    WireK { a: 3, b: 4 },
+                    WireK { a: 5, b: 6 },
+                    WireK { a: 7, b: 8 },
+                    WireK { a: 9, b: 10 },
+                    WireK { a: 15, b: 16 },
+                    WireK { a: 17, b: 18 },
+                ],
+                g_top: WireK { a: 19, b: 20 },
+            },
             pcs_opening: vec![0xAB; 1024],
             zero_checks: vec![],
             mask_sums: vec![],

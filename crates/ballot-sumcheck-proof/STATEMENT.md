@@ -27,7 +27,7 @@ the hub, the wardens, the SDK or `PROOF_SUITE` reads this proof.
   `n_fields` the number of fields in the ballot, `(B, k)` the lane packing
   (`wardens_ballot::params::StarkElectionParams::packing`).
 - Every check has an ID (`ZC-F`, `ZC-P`, `ZC-S`, `ZC-L`, `ZC-T`, `U-LIN`, `U-LIN-DEG`,
-  `PCS`) with a test-only kill switch (`src/groups.rs::on`).
+  `U-LIN-ML`, `PCS`) with a test-only kill switch (`src/groups.rs::on`).
 
 ## §Statement
 
@@ -121,6 +121,24 @@ the column). The prover therefore also commits `s = (Y²·g) mod Z_H = Y²·g �
 Without the gate a prover shifts any claim mismatch into `g_{N−1}` (`g' = g +
 δ·Y^{N−1}`, `q' = q − δ`, `C' = C − N·δ`) and the identity still holds.
 
+`U-LIN-ML` is the multilinear form of the same batch, used with every backend that opens
+multilinear points (Basefold, Ligero, WHIR; §PCS backends). Instead of the univariate
+decomposition, the prover runs one degree-2 sumcheck over the five base columns with
+their batched weights,
+
+    Σ_{x ∈ {0,1}^n} [W_w(x)·w(x) + W_h(x)·(h_0 + u·h_1)(x) + W_R(x)·(R_0 + u·R_1)(x)] = C,
+
+`log N` rounds of three values each, ending at the random point `r`; the verifier checks
+`h_i(0) + h_i(1)` against the running claim, folds it to `h_i(r_i)`, and at the end checks
+the claim against `W̃_w(r)·w̃(r) + W̃_h(r)·h̃(r) + W̃_R(r)·R̃(r)` with the weights' MLEs in
+closed form (`M̃(ρ, r)` by `linmap::m_tilde_at_closed_form`, each claim by its
+`evaluate_at`, `W̃_R(r) = γ_R·eq(ζ_1, r)`). Every column is then opened at `r` by the PCS,
+with the opened values absorbed before the PCS's batching challenge, so the per-column
+evaluations are fixed before they are combined. No `(q, g, s)` columns, no third commitment
+round and no degree gate: the sumcheck binds the claims to the committed columns directly.
+The uniform `R` in the batch masks the round polynomials (two fresh evaluations of `R̃` per
+round, the same rank argument as the PCS reveals) and the pads mask the opened values.
+
 Claim kinds (`src/claims.rs`) and their U-LIN sub-labels:
 
 - `U-LIN/BAL-COST`, `U-LIN/BAL-MIN`, `U-LIN/BAL-MAX`: the three ballot linear claims over
@@ -131,21 +149,23 @@ Claim kinds (`src/claims.rs`) and their U-LIN sub-labels:
 - Mask sums per ZC and the ZC-L / ZC-T final evals carry their own claim rows; the lookup
   sum is `Prefix(18ν·256, 1) − Prefix(HT 256, 1)` on `h`.
 
-`PCS` is one backend behind the `src/pcs::Pcs` trait (§PCS backends). Three commitment
-rounds: round 1 commits `(w, R_0, R_1)`; round 2 commits `(h_0, h_1)` after `α`; round 3
-commits `(q_0, q_1, g_0, g_1, s_0, s_1)` after the `γ_m`. The PCS opens all eleven base
-columns at `ζ` in a single batched opening.
+`PCS` is one backend behind the `src/pcs::Pcs` trait (§PCS backends). Round 1 commits
+`(w, R_0, R_1)`; round 2 commits `(h_0, h_1)` after `α`. With the univariate FRI backend a
+round 3 commits `(q_0, q_1, g_0, g_1, s_0, s_1)` after the `γ_m` and the PCS opens all
+eleven base columns at `ζ` in one batched opening; with a multilinear backend there is no
+round 3 and the five base columns are opened at the collapse point `r` (`U-LIN-ML`).
 
 ## §PCS backends
 
 `src/pcs/mod.rs::Pcs` is the interface every backend implements: `commit` takes one
 round of hypercube vectors `v ∈ F^N`, `open` and `verify` handle every round at once and
-open each column at the single point `ζ ∈ K`, where the opened value is the Möbius
-polynomial `P_v(ζ) = ṽ(ζ, ζ², …, ζ^{2^{n−1}})` (§Conventions). That value is a univariate
-evaluation for a univariate backend and the multilinear evaluation at the point
-`(ζ^{2^j})_j` for a multilinear one, so the prover, the verifier, the transcript and the
-wire format never name a backend: `prover::Prover<P>` is generic, `SumcheckProver =
-Prover<FriPcs>` the default. A profile names its backend (`Profile::backend`) and
+open each column at one `Point`: `Mobius(ζ)`, the Möbius polynomial value
+`P_v(ζ) = ṽ(ζ, ζ², …, ζ^{2^{n−1}})` (§Conventions), or `Multilinear(r)`, the value `ṽ(r)`.
+The univariate FRI backend serves the first form only (`Pcs::MULTILINEAR = false`) and the
+prover binds the claims through `U-LIN`; Basefold, Ligero and WHIR serve both (the Möbius
+value is the multilinear value at `(ζ^{2^j})_j`) and the prover binds through `U-LIN-ML`.
+The prover, the verifier, the transcript and the wire format never name a backend:
+`prover::Prover<P>` is generic, `SumcheckProver = Prover<FriPcs>` the default. A profile names its backend (`Profile::backend`) and
 `Prover::<P>::with_profile` refuses a profile of another backend. Every backend hashes
 with the same `MerkleTreeHidingMmcs` (two Goldilocks salts per leaf), draws its challenges
 from the caller's `Challenger` only after `ζ` was sampled, and bounds every committed
@@ -165,15 +185,17 @@ column at `deg ≤ N` or better, which is what `U-LIN-DEG` needs.
   value through every committed layer to the final polynomial; the leaves of all queries
   are opened with one pruned multi-proof per layer, as p3's FRI does. Query PoW as FRI.
 - `Ligero` (`src/pcs/ligero.rs`): the coefficient vector of a column is cut into
-  `m = ⌈N/ℓ⌉` rows of `ℓ` coefficients, each padded with `t` uniformly random
-  coefficients (`t = num_queries`) to `ℓ' = ℓ + t`, a power of two chosen by
-  `ligero::shape` to minimise the proof-size estimate; each row's polynomial of degree
-  `< ℓ'` is evaluated on `7·H_{ℓ'·2^{log_blowup}}` and a Merkle leaf is one position of
-  every row of the round. `P_v(ζ) = Σ_r ζ^{rℓ}·Σ_j c_{r,j}·ζ^j` is a tensor functional, so
-  the opening sends `u_eval = Σ_v β^v Σ_r ζ^{rℓ}·C_v[r]` and the proximity vector
+  `m = ⌈N/ℓ⌉` rows of `ℓ = 2^{log ℓ}` coefficients (`ligero::shape` picks the power of two
+  minimising the proof-size estimate), each padded with `t` uniformly random coefficients
+  (`t = num_queries`); each row's polynomial of degree `< ℓ + t` is evaluated on
+  `7·H_{ℓ·2^{log_blowup}}` (rate `(ℓ + t)/(ℓ·2^{log_blowup})`) and a Merkle leaf is one
+  position of every row of the round. `P_v(ζ) = Σ_r ζ^{rℓ}·Σ_j c_{r,j}·ζ^j` and
+  `ṽ(r) = Σ_i c_i·Π_{j ∈ i} r_j` are tensor functionals (powers of `ζ`, or the monomials of
+  `r`'s high and low bits), so the opening sends `u_eval = Σ_v β^v Σ_r a_r·C_v[r]` and the
+  proximity vector
   `u_prox = Σ_{v,r} r_{v,r}·C_v[r]` (uniform `r_{v,r}` from the transcript), both of length
-  `ℓ'`, then opens `t` positions of every round. The verifier checks
-  `⟨u_eval[..ℓ], (ζ^j)_j⟩ = Σ β^v y_v` and, at each opened position, that both
+  `ℓ + t`, then opens `t` positions of every round. The verifier checks
+  `⟨u_eval[..ℓ], b⟩ = Σ β^v y_v` and, at each opened position, that both
   combinations of the opened symbols equal the codewords of `u_eval` and `u_prox` there.
   The `t` pad coefficients make any `t` opened positions of a row independent of its data,
   and the uniform `R` rows in both combinations make `u_eval` and `u_prox` uniform, so the
@@ -206,7 +228,8 @@ column at `deg ≤ N` or better, which is what `U-LIN-DEG` needs.
    claimed evaluations;
 4. `commit_h`, then ZC-L and ZC-T in the same shape;
 5. `ζ_1`, `δ_R`, `γ_M` and the per-claim `γ_m`;
-6. `commit_qg`, the degree witness `c = g_{N−2}`, `ζ`;
+6. with FRI: `commit_qg`, the degree witness `c = g_{N−2}`, `ζ`; with a multilinear
+   backend: the label `collapse`, then per round the three values of `h_i` and `r_i`;
 7. the backend's `open` (it absorbs its own messages, draws its batching challenge,
    grinds and draws query indices; §PCS backends).
 
@@ -219,10 +242,11 @@ column at `deg ≤ N` or better, which is what `U-LIN-DEG` needs.
 - `zero_checks`: per ZC, its round polynomials (`s·(d+1)` K-coefficients) and claimed
   evals, in order `F, (P), S, L, T`;
 - `delta_r`;
-- `opened_round1 = [P_w(ζ), P_{R_0}(ζ), P_{R_1}(ζ)]`;
-- `opened_round2 = [P_{h_0}(ζ), P_{h_1}(ζ)]`;
-- `opened_qg = [P_{q_0}(ζ), P_{q_1}(ζ), P_{g_0}(ζ), P_{g_1}(ζ), P_{s_0}(ζ), P_{s_1}(ζ)]`;
-- `g_top = c = g_{N−2}`, the degree witness of `U-LIN-DEG`;
+- `opened_round1 = [w, R_0, R_1]` and `opened_round2 = [h_0, h_1]` at the point (`ζ` as
+  Möbius values, or `r`);
+- `binding`: `Univariate { commit_qg, opened_qg = [q_0, q_1, g_0, g_1, s_0, s_1](ζ),
+  g_top = c }` for FRI, or `Multilinear { rounds_flat }` with the `3·log N` values of the
+  collapse sumcheck; the decoder refuses the other kind for the backend;
 - `pcs_opening`: the backend's typed opening (`Pcs::Proof`), decoded under the same
   budget and re-encode check as the rest;
 - `roots`: reserved alternative binding slot for the fuller proof format.
@@ -248,7 +272,8 @@ the backend and its low nibble the profile's wire revision; the verifier refuses
 (`neg_wire::other_profile_version_byte_is_refused`).
 
 Every other backend has the same two profiles with the same rate, query count and PoW
-(`config::ALL_PROFILES`), so the benchmark compares the schemes at one proximity dial:
+(`config::ALL_PROFILES`), so the benchmark compares the schemes at one proximity dial;
+they open five base columns at the collapse point instead of eleven at `ζ`:
 `BASEFOLD_B16`/`B4` (`0x11`/`0x12`, `k_0 = k = 2` as FRI's arity 4), `LIGERO_B16`/`B4`
 (`0x21`/`0x22`, `num_queries` opened columns), `WHIR_B16`/`B4` (`0x31`/`0x32`, `k_0 = 2`,
 `k = 4`, `num_queries` in round 0 and fewer after).
@@ -333,6 +358,7 @@ Every ID has at least one `neg_*` and one `kill_*` test, read from the registry 
 | `ZC-T` | `neg_zc_t_mu_tampered_is_refused` | `kill_zc_t_group_off_passes_sum_preserving_ht_tamper` |
 | `U-LIN` (honest) | `roundtrip_bench_nu5` | — (identity is the sum of its sub-claims) |
 | `U-LIN-DEG` | `neg_ulin_g_degree_shift_is_refused` | `kill_ulin_g_degree_shift_passes_with_check_off` |
+| `U-LIN-ML` | `neg_collapse_bal_min_tampered_is_refused` | `kill_collapse_check_off_passes_bal_min_tamper` |
 
 `PCS` and the six `U-LIN` sub-functionals (`BAL-COST`, `BAL-MIN`, `BAL-MAX`, `DIF`,
 `BAL-COEF`, `MAP`) each have a `neg_*` test but no individual `kill_*` test. These are

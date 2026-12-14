@@ -25,7 +25,7 @@ use super::merkle::{
     coset_shift, eval_coeffs, eval_coeffs_multilinear, eval_round, fold_codeword, fold_leaf,
     fold_table, leaf_value, powers, round_poly,
 };
-use super::{Pcs, PcsError, column_shape, pow_point};
+use super::{Pcs, PcsError, Point, column_shape};
 use crate::config::{Backend, Challenger, Commitment, Profile};
 use crate::field::{F, K};
 use crate::linear::mobius_k;
@@ -114,6 +114,7 @@ fn query_layer_leaves(indices: &[usize], log_l0: usize, steps: &[usize]) -> Vec<
 
 impl Pcs for BasefoldPcs {
     const BACKEND: Backend = Backend::Basefold;
+    const MULTILINEAR: bool = true;
     type ProverData = ProverData;
     type Proof = BasefoldProof;
 
@@ -149,7 +150,7 @@ impl Pcs for BasefoldPcs {
     fn open(
         &self,
         rounds: &[&Self::ProverData],
-        zeta: K,
+        point: &Point,
         ch: &mut Challenger,
     ) -> Result<(Vec<Vec<K>>, Self::Proof), PcsError> {
         let log_n = rounds
@@ -163,7 +164,7 @@ impl Pcs for BasefoldPcs {
         let k0 = steps.first().copied().unwrap_or(0);
         let log_l0 = log_n + self.profile.log_blowup;
         let shift = coset_shift();
-        let z = pow_point(zeta, log_n);
+        let z = point.coords(log_n).ok_or(PcsError::Shape)?;
 
         // Claimed values, absorbed before β.
         let opened: Vec<Vec<K>> = rounds
@@ -272,7 +273,7 @@ impl Pcs for BasefoldPcs {
         &self,
         rounds: &[(Commitment, Vec<K>)],
         log_n: usize,
-        zeta: K,
+        point: &Point,
         proof: &Self::Proof,
         ch: &mut Challenger,
     ) -> Result<(), PcsError> {
@@ -285,7 +286,7 @@ impl Pcs for BasefoldPcs {
         let lfpl = self.profile.log_final_poly_len;
         let n_rounds = log_n - lfpl;
         let shift = coset_shift();
-        let z = pow_point(zeta, log_n);
+        let z = point.coords(log_n).ok_or(PcsError::Shape)?;
         if proof.rounds.len() != n_rounds
             || proof.final_poly.len() != 1usize << lfpl
             || proof.fold_commits.len() + 1 != steps.len()
@@ -447,11 +448,31 @@ pub(crate) mod tests {
     }
 
     /// Rounds, point and proof of one [`roundtrip`].
-    pub(crate) type Roundtrip<P> = (Vec<(Commitment, Vec<K>)>, K, <P as Pcs>::Proof);
+    pub(crate) type Roundtrip<P> = (Vec<(Commitment, Vec<K>)>, Point, <P as Pcs>::Proof);
 
     /// Three rounds of (3, 2, 6) columns at `N = 2^log_n`, opened and verified with fresh
     /// transcripts; returns the proof and the claimed values for tamper tests.
     pub(crate) fn roundtrip<P: Pcs>(profile: Profile, log_n: usize, seed: u64) -> Roundtrip<P> {
+        roundtrip_at::<P>(profile, log_n, seed, false)
+    }
+
+    /// A Möbius point, or a uniformly random multilinear point when `multilinear` (the
+    /// collapse path of `Prover<P>`), drawn from the transcript.
+    pub(crate) fn sample_point(ch: &mut Challenger, log_n: usize, multilinear: bool) -> Point {
+        if multilinear {
+            Point::Multilinear((0..log_n).map(|_| ch.sample_algebra_element()).collect())
+        } else {
+            Point::Mobius(ch.sample_algebra_element())
+        }
+    }
+
+    /// [`roundtrip`] at either kind of point.
+    pub(crate) fn roundtrip_at<P: Pcs>(
+        profile: Profile,
+        log_n: usize,
+        seed: u64,
+        multilinear: bool,
+    ) -> Roundtrip<P> {
         let n = 1usize << log_n;
         let pcs = P::new(profile, [seed as u8; 32]);
         let widths = [3usize, 2, 6];
@@ -469,28 +490,29 @@ pub(crate) mod tests {
             roots.push(root);
             data.push(pd);
         }
-        let zeta: K = tp.sample_algebra_element();
+        let point = sample_point(&mut tp, log_n, multilinear);
         let refs: Vec<&P::ProverData> = data.iter().collect();
-        let (opened, proof) = pcs.open(&refs, zeta, &mut tp).unwrap();
+        let (opened, proof) = pcs.open(&refs, &point, &mut tp).unwrap();
 
         let mut tv = new_challenger();
         tv.observe(F::from_u64(u64::from(profile.version)));
         for r in &roots {
             tv.observe(r.clone());
         }
-        let zeta_v: K = tv.sample_algebra_element();
-        assert_eq!(zeta, zeta_v);
+        let point_v = sample_point(&mut tv, log_n, multilinear);
+        assert_eq!(point, point_v);
         let rounds: Vec<(Commitment, Vec<K>)> = roots.into_iter().zip(opened).collect();
-        pcs.verify(&rounds, log_n, zeta_v, &proof, &mut tv).unwrap();
+        pcs.verify(&rounds, log_n, &point_v, &proof, &mut tv)
+            .unwrap();
         // The claimed values are the Möbius values.
         for (ri, (_, vals)) in rounds.iter().enumerate() {
             for (c, v) in vals.iter().enumerate() {
                 let col = rand_col(n, seed * 100 + (ri * 10 + c) as u64);
-                let z = pow_point(zeta, log_n);
+                let z = point.coords(log_n).unwrap();
                 assert_eq!(*v, evaluate_f_at_k(&col, &z));
             }
         }
-        (rounds, zeta, proof)
+        (rounds, point, proof)
     }
 
     /// Verifies `proof` against `rounds` with a fresh transcript.
@@ -498,7 +520,7 @@ pub(crate) mod tests {
         profile: Profile,
         log_n: usize,
         rounds: &[(Commitment, Vec<K>)],
-        zeta: K,
+        point: &Point,
         proof: &P::Proof,
     ) -> Result<(), PcsError> {
         let pcs = P::new(profile, [9; 32]);
@@ -507,8 +529,8 @@ pub(crate) mod tests {
         for (r, _) in rounds {
             tv.observe(r.clone());
         }
-        let _zeta_v: K = tv.sample_algebra_element();
-        pcs.verify(rounds, log_n, zeta, proof, &mut tv)
+        let _ = sample_point(&mut tv, log_n, matches!(point, Point::Multilinear(_)));
+        pcs.verify(rounds, log_n, point, proof, &mut tv)
     }
 
     #[test]
@@ -528,48 +550,49 @@ pub(crate) mod tests {
     fn roundtrip_three_rounds_both_profiles() {
         for (profile, seed) in [(BASEFOLD_B16, 1u64), (BASEFOLD_B4, 2)] {
             let _ = roundtrip::<BasefoldPcs>(profile, 10, seed);
+            let _ = roundtrip_at::<BasefoldPcs>(profile, 10, seed + 20, true);
         }
     }
 
     #[test]
     fn neg_tampered_claimed_value_rejected() {
-        let (mut rounds, zeta, proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 3);
+        let (mut rounds, point, proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 3);
         rounds[2].1[4] += K::ONE;
-        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_round_polynomial_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 4);
+        let (rounds, point, mut proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 4);
         proof.rounds[3][1] += K::ONE;
-        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_final_poly_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 5);
+        let (rounds, point, mut proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 5);
         proof.final_poly[0] += K::ONE;
-        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_fold_leaf_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 6);
+        let (rounds, point, mut proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 6);
         proof.folds[0].rows[0][1] += K::ONE;
-        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_input_leaf_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 8);
+        let (rounds, point, mut proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 8);
         proof.inputs[1].rows[2][0] += F::ONE;
-        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_wrong_pow_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 7);
+        let (rounds, point, mut proof) = roundtrip::<BasefoldPcs>(BASEFOLD_B16, 10, 7);
         proof.pow_witness += F::ONE;
-        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<BasefoldPcs>(BASEFOLD_B16, 10, &rounds, &point, &proof).is_err());
     }
 }

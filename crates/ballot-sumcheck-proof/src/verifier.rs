@@ -20,10 +20,12 @@ use crate::linear::{c_over_n, g_degree_identity, ulin_identity};
 use crate::linmap::{log_y, m_tilde_at_closed_form, y_tilde_at};
 use crate::lookup::{TABLE_LEN, table as lookup_table};
 use crate::mle::{eq_closed_form, evaluate_k_at_k, prefix_indicator};
-use crate::pcs::Pcs;
+use crate::pcs::merkle::eval_round;
+use crate::pcs::{Pcs, Point};
 use crate::prover::{Prover, VerifyError, k_unit};
 use crate::sumcheck;
 use crate::transcript::Transcript;
+use crate::wire::Binding;
 use crate::zerocheck::gamma_powers;
 
 impl<P: Pcs> Prover<P> {
@@ -39,7 +41,6 @@ impl<P: Pcs> Prover<P> {
 
         let commit_w = proof.commit_w.clone();
         let commit_h = proof.commit_h.clone();
-        let commit_qg = proof.commit_qg.clone();
 
         let mut tp = Transcript::new(self.profile);
         for v in &pv {
@@ -215,12 +216,14 @@ impl<P: Pcs> Prover<P> {
         let h_claims = build_h_claims(&self.layout, &zc_l_rec, &zc_t_rec);
         let gammas_w: Vec<K> = (0..w_claims.len()).map(|_| tp.sample_k()).collect();
         let gammas_h: Vec<K> = (0..h_claims.len()).map(|_| tp.sample_k()).collect();
-        tp.observe_commitment(&commit_qg);
-        // Degree witness c on the transcript before ζ (STATEMENT.md "Transcript"): binds
-        // the g_degree_identity check to the shared challenger state.
-        let c_g = proof.g_top.into_k().ok_or(VerifyError::CommitDecode)?;
-        tp.observe_k(c_g);
-        let zeta: K = tp.sample_k();
+        // C = γ_M·ỹ(ρ) + Σ γ_m_w·c_m + Σ γ_m_h·c_m + γ_R·δ_R.
+        let mut big_c = gamma_m * y_tilde_at(&self.params, &pv, &rho) + gamma_r * delta_r;
+        for (gi, c) in gammas_w.iter().zip(w_claims.iter()) {
+            big_c += *gi * c.value();
+        }
+        for (gi, c) in gammas_h.iter().zip(h_claims.iter()) {
+            big_c += *gi * c.value();
+        }
 
         // Opened values -> K.
         let p_w_z = proof.opened_round1[0]
@@ -240,36 +243,87 @@ impl<P: Pcs> Prover<P> {
             .ok_or(VerifyError::CommitDecode)?;
         let p_r_z = p_r0_z + k_unit() * p_r1_z;
         let p_h_z = p_h0_z + k_unit() * p_h1_z;
-        let q0_z = proof.opened_qg[0]
-            .into_k()
-            .ok_or(VerifyError::CommitDecode)?;
-        let q1_z = proof.opened_qg[1]
-            .into_k()
-            .ok_or(VerifyError::CommitDecode)?;
-        let g0_z = proof.opened_qg[2]
-            .into_k()
-            .ok_or(VerifyError::CommitDecode)?;
-        let g1_z = proof.opened_qg[3]
-            .into_k()
-            .ok_or(VerifyError::CommitDecode)?;
-        let s0_z = proof.opened_qg[4]
-            .into_k()
-            .ok_or(VerifyError::CommitDecode)?;
-        let s1_z = proof.opened_qg[5]
-            .into_k()
-            .ok_or(VerifyError::CommitDecode)?;
+
+        let (commit_qg, opened_qg, c_g) = match &proof.binding {
+            Binding::Multilinear { rounds_flat } => {
+                // Collapse sumcheck (STATEMENT.md "Checks" §U-LIN-ML): fold the round
+                // polynomials from C to a claim at r, check it against the opened values
+                // weighted by the claims' MLEs at r, then open every column at r.
+                tp.label(b"collapse");
+                let mut claim = big_c;
+                let mut r_point: Vec<K> = Vec::with_capacity(log_n);
+                for chunk in rounds_flat.as_chunks::<3>().0 {
+                    let mut h = [K::ZERO; 3];
+                    for (dst, wk) in h.iter_mut().zip(chunk.iter()) {
+                        *dst = wk.into_k().ok_or(VerifyError::CommitDecode)?;
+                    }
+                    if crate::groups::on("U-LIN-ML") && h[0] + h[1] != claim {
+                        return Err(VerifyError::IdentityFailed);
+                    }
+                    for v in h {
+                        tp.observe_k(v);
+                    }
+                    let r: K = tp.sample_k();
+                    claim = eval_round(&h, r);
+                    r_point.push(r);
+                }
+                let mut a_w = gamma_m
+                    * m_tilde_at_closed_form(
+                        &self.params,
+                        &self.matrix,
+                        &self.layout,
+                        &rho,
+                        &r_point,
+                        weight,
+                    );
+                for (gi, c) in gammas_w.iter().zip(w_claims.iter()) {
+                    a_w += *gi * c.evaluate_at(&r_point);
+                }
+                let mut a_h = K::ZERO;
+                for (gi, c) in gammas_h.iter().zip(h_claims.iter()) {
+                    a_h += *gi * c.evaluate_at(&r_point);
+                }
+                let a_r = gamma_r * eq_closed_form(&zeta1, &r_point);
+                if crate::groups::on("U-LIN-ML") && claim != a_w * p_w_z + a_h * p_h_z + a_r * p_r_z
+                {
+                    return Err(VerifyError::IdentityFailed);
+                }
+                let mmcs_seed = *b"vocdoni-wardens sumcheck verify\0";
+                let pcs = P::new(self.profile, mmcs_seed);
+                pcs.verify(
+                    &[
+                        (commit_w, vec![p_w_z, p_r0_z, p_r1_z]),
+                        (commit_h, vec![p_h0_z, p_h1_z]),
+                    ],
+                    log_n,
+                    &Point::Multilinear(r_point),
+                    &proof.pcs_opening,
+                    tp.inner(),
+                )?;
+                return Ok(());
+            }
+            Binding::Univariate {
+                commit_qg,
+                opened_qg,
+                g_top,
+            } => (commit_qg.clone(), *opened_qg, *g_top),
+        };
+        tp.observe_commitment(&commit_qg);
+        // Degree witness c on the transcript before ζ (STATEMENT.md "Transcript"): binds
+        // the g_degree_identity check to the shared challenger state.
+        let c_g = c_g.into_k().ok_or(VerifyError::CommitDecode)?;
+        tp.observe_k(c_g);
+        let zeta: K = tp.sample_k();
+        let q0_z = opened_qg[0].into_k().ok_or(VerifyError::CommitDecode)?;
+        let q1_z = opened_qg[1].into_k().ok_or(VerifyError::CommitDecode)?;
+        let g0_z = opened_qg[2].into_k().ok_or(VerifyError::CommitDecode)?;
+        let g1_z = opened_qg[3].into_k().ok_or(VerifyError::CommitDecode)?;
+        let s0_z = opened_qg[4].into_k().ok_or(VerifyError::CommitDecode)?;
+        let s1_z = opened_qg[5].into_k().ok_or(VerifyError::CommitDecode)?;
         let q_z = q0_z + k_unit() * q1_z;
         let g_z = g0_z + k_unit() * g1_z;
         let s_z = s0_z + k_unit() * s1_z;
 
-        // C = γ_M·ỹ(ρ) + Σ γ_m_w·c_m + Σ γ_m_h·c_m + γ_R·δ_R.
-        let mut big_c = gamma_m * y_tilde_at(&self.params, &pv, &rho) + gamma_r * delta_r;
-        for (gi, c) in gammas_w.iter().zip(w_claims.iter()) {
-            big_c += *gi * c.value();
-        }
-        for (gi, c) in gammas_h.iter().zip(h_claims.iter()) {
-            big_c += *gi * c.value();
-        }
         let c_n = c_over_n(big_c, big_n);
 
         // E_W(ζ) precomputations.
@@ -363,7 +417,7 @@ impl<P: Pcs> Prover<P> {
                 (commit_qg, vec![q0_z, q1_z, g0_z, g1_z, s0_z, s1_z]),
             ],
             log_n,
-            zeta,
+            &Point::Mobius(zeta),
             &proof.pcs_opening,
             tp.inner(),
         )?;

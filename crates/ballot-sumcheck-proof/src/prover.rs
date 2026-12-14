@@ -26,9 +26,10 @@ use crate::linmap::{log_y, tabulate_m_rho, y_tilde_at};
 use crate::lookup::{TABLE_LEN, invert_denominators, table as lookup_table};
 use crate::mle::{inv_mobius, mobius};
 use crate::pcs::fri::FriPcs;
-use crate::pcs::{Pcs, PcsError};
+use crate::pcs::merkle::{fold_table, round_poly};
+use crate::pcs::{Pcs, PcsError, Point};
 use crate::transcript::Transcript;
-use crate::wire::{Proof, WireError, WireK, WireZeroCheck, decode_proof, encode_proof};
+use crate::wire::{Binding, Proof, WireError, WireK, WireZeroCheck, decode_proof, encode_proof};
 use crate::witness::{WitnessError, check_witness};
 use crate::zerocheck;
 use p3_field::{Field, PrimeCharacteristicRing};
@@ -433,81 +434,153 @@ impl<P: Pcs> Prover<P> {
         }
         let c_n = c_over_n(big_c, big_n);
 
-        let e_ww = e_w_coeffs(&w_w);
-        let e_wh = e_w_coeffs(&w_h_vec);
-        let e_wr = e_w_coeffs(&w_r);
-        let p_w_coeffs_f = mobius(w_vec.as_slice());
-        let p_w_coeffs: Vec<K> = p_w_coeffs_f.into_iter().map(K::from).collect();
-        let p_r0_coeffs_f = mobius(r0_vec.as_slice());
-        let p_r1_coeffs_f = mobius(r1_vec.as_slice());
-        let p_r_coeffs: Vec<K> = p_r0_coeffs_f
-            .iter()
-            .zip(p_r1_coeffs_f.iter())
-            .map(|(a, b)| K::from(*a) + k_unit() * K::from(*b))
-            .collect();
-        let p_h0_coeffs =
-            crate::linear::mobius_k(&h0_vec.iter().copied().map(K::from).collect::<Vec<_>>());
-        let p_h1_coeffs =
-            crate::linear::mobius_k(&h1_vec.iter().copied().map(K::from).collect::<Vec<_>>());
-        let p_h_coeffs: Vec<K> = p_h0_coeffs
-            .iter()
-            .zip(p_h1_coeffs.iter())
-            .map(|(a, b)| *a + k_unit() * *b)
-            .collect();
+        let (opened_round1, opened_round2, binding, pcs_opening) = if P::MULTILINEAR {
+            // Collapse sumcheck (STATEMENT.md "Checks" §U-LIN-ML): Σ_x Σ_v W_v(x)·v(x) = C
+            // over the five base columns with their batched weights, ending at the point r
+            // every column is then opened at. The uniform R in the batch masks the round
+            // polynomials; the pads mask the opened values.
+            tp.label(b"collapse");
+            let u = k_unit();
+            let to_k = |v: &[F]| v.iter().copied().map(K::from).collect::<Vec<K>>();
+            let mut cols: [Vec<K>; 5] = [
+                to_k(&w_vec),
+                to_k(&h0_vec),
+                to_k(&h1_vec),
+                to_k(&r0_vec),
+                to_k(&r1_vec),
+            ];
+            let w_h1: Vec<K> = w_h_vec.iter().map(|x| *x * u).collect();
+            let w_r1: Vec<K> = w_r.iter().map(|x| *x * u).collect();
+            let mut wts: [Vec<K>; 5] = [w_w, w_h_vec, w_h1, w_r, w_r1];
+            let mut r_point: Vec<K> = Vec::with_capacity(log_n);
+            let mut rounds_flat: Vec<WireK> = Vec::with_capacity(3 * log_n);
+            for _ in 0..log_n {
+                let mut h = [K::ZERO; 3];
+                for (c, wt) in cols.iter().zip(wts.iter()) {
+                    for (acc, v) in h.iter_mut().zip(round_poly(c, wt).iter()) {
+                        *acc += *v;
+                    }
+                }
+                for v in h {
+                    tp.observe_k(v);
+                    rounds_flat.push(WireK::from_k(v));
+                }
+                let r: K = tp.sample_k();
+                for c in cols.iter_mut() {
+                    *c = fold_table(c, r);
+                }
+                for wt in wts.iter_mut() {
+                    *wt = fold_table(wt, r);
+                }
+                r_point.push(r);
+            }
+            let ev = |i: usize| {
+                cols.get(i)
+                    .and_then(|c| c.first())
+                    .copied()
+                    .unwrap_or(K::ZERO)
+            };
+            let (y_w, y_h0, y_h1, y_r0, y_r1) = (ev(0), ev(1), ev(2), ev(3), ev(4));
+            let point = Point::Multilinear(r_point);
+            let (opened, pcs_opening) = pcs.open(&[&pd_w, &pd_h], &point, tp.inner())?;
+            let flat: Vec<K> = opened.into_iter().flatten().collect();
+            if flat != vec![y_w, y_r0, y_r1, y_h0, y_h1] {
+                return Err(ProveError::Ulin(
+                    "collapse evaluations differ from the opening",
+                ));
+            }
+            (
+                [y_w, y_r0, y_r1],
+                [y_h0, y_h1],
+                Binding::Multilinear { rounds_flat },
+                pcs_opening,
+            )
+        } else {
+            let e_ww = e_w_coeffs(&w_w);
+            let e_wh = e_w_coeffs(&w_h_vec);
+            let e_wr = e_w_coeffs(&w_r);
+            let p_w_coeffs_f = mobius(w_vec.as_slice());
+            let p_w_coeffs: Vec<K> = p_w_coeffs_f.into_iter().map(K::from).collect();
+            let p_r0_coeffs_f = mobius(r0_vec.as_slice());
+            let p_r1_coeffs_f = mobius(r1_vec.as_slice());
+            let p_r_coeffs: Vec<K> = p_r0_coeffs_f
+                .iter()
+                .zip(p_r1_coeffs_f.iter())
+                .map(|(a, b)| K::from(*a) + k_unit() * K::from(*b))
+                .collect();
+            let p_h0_coeffs =
+                crate::linear::mobius_k(&h0_vec.iter().copied().map(K::from).collect::<Vec<_>>());
+            let p_h1_coeffs =
+                crate::linear::mobius_k(&h1_vec.iter().copied().map(K::from).collect::<Vec<_>>());
+            let p_h_coeffs: Vec<K> = p_h0_coeffs
+                .iter()
+                .zip(p_h1_coeffs.iter())
+                .map(|(a, b)| *a + k_unit() * *b)
+                .collect();
 
-        let (q_coeffs, g_coeffs, s_coeffs, c_g) = qg_decomposition(
-            &[&e_ww, &e_wh, &e_wr],
-            &[&p_w_coeffs, &p_h_coeffs, &p_r_coeffs],
-            c_n,
-            big_n,
-        )
-        .ok_or(ProveError::Ulin("qg decomposition failed"))?;
-        // Test-only hook: shifts c on both prover and verifier to simulate a g-degree
-        // tamper the U-LIN-DEG gate must refuse (STATEMENT.md "Checks" §U-LIN).
-        let c_g = apply_qg_shift(c_g);
+            let (q_coeffs, g_coeffs, s_coeffs, c_g) = qg_decomposition(
+                &[&e_ww, &e_wh, &e_wr],
+                &[&p_w_coeffs, &p_h_coeffs, &p_r_coeffs],
+                c_n,
+                big_n,
+            )
+            .ok_or(ProveError::Ulin("qg decomposition failed"))?;
+            // Test-only hook: shifts c on both prover and verifier to simulate a g-degree
+            // tamper the U-LIN-DEG gate must refuse (STATEMENT.md "Checks" §U-LIN).
+            let c_g = apply_qg_shift(c_g);
 
-        // Commit (q_0, q_1, g_0, g_1, s_0, s_1) as six base columns: the hypercube vectors
-        // whose Möbius polynomials are the coefficient vectors.
-        let (q0_vec, q1_vec) = split_k(&q_coeffs);
-        let (g0_vec, g1_vec) = split_k(&g_coeffs);
-        let (s0_vec, s1_vec) = split_k(&s_coeffs);
-        let q0_hc = inv_mobius(&q0_vec);
-        let q1_hc = inv_mobius(&q1_vec);
-        let g0_hc = inv_mobius(&g0_vec);
-        let g1_hc = inv_mobius(&g1_vec);
-        let s0_hc = inv_mobius(&s0_vec);
-        let s1_hc = inv_mobius(&s1_vec);
-        let (commit_qg, pd_qg) = pcs.commit(&[&q0_hc, &q1_hc, &g0_hc, &g1_hc, &s0_hc, &s1_hc])?;
-        tp.observe_commitment(&commit_qg);
-        // Degree witness c on the transcript before ζ (STATEMENT.md "Transcript"): binds
-        // the verifier's g_degree_identity check to the shared challenger state.
-        tp.observe_k(c_g);
+            // Commit (q_0, q_1, g_0, g_1, s_0, s_1) as six base columns: the hypercube vectors
+            // whose Möbius polynomials are the coefficient vectors.
+            let (q0_vec, q1_vec) = split_k(&q_coeffs);
+            let (g0_vec, g1_vec) = split_k(&g_coeffs);
+            let (s0_vec, s1_vec) = split_k(&s_coeffs);
+            let q0_hc = inv_mobius(&q0_vec);
+            let q1_hc = inv_mobius(&q1_vec);
+            let g0_hc = inv_mobius(&g0_vec);
+            let g1_hc = inv_mobius(&g1_vec);
+            let s0_hc = inv_mobius(&s0_vec);
+            let s1_hc = inv_mobius(&s1_vec);
+            let (commit_qg, pd_qg) =
+                pcs.commit(&[&q0_hc, &q1_hc, &g0_hc, &g1_hc, &s0_hc, &s1_hc])?;
+            tp.observe_commitment(&commit_qg);
+            // Degree witness c on the transcript before ζ (STATEMENT.md "Transcript"): binds
+            // the verifier's g_degree_identity check to the shared challenger state.
+            tp.observe_k(c_g);
 
-        let zeta: K = tp.sample_k();
-        let (opened, pcs_opening) = pcs.open(&[&pd_w, &pd_h, &pd_qg], zeta, tp.inner())?;
+            let zeta: K = tp.sample_k();
+            let point = Point::Mobius(zeta);
+            let (opened, pcs_opening) = pcs.open(&[&pd_w, &pd_h, &pd_qg], &point, tp.inner())?;
 
-        let mut iter = opened.into_iter();
-        let r1_vals = iter.next().unwrap_or_default();
-        let r2_vals = iter.next().unwrap_or_default();
-        let qg_vals = iter.next().unwrap_or_default();
-        if r1_vals.len() != 3 || r2_vals.len() != 2 || qg_vals.len() != 6 {
-            return Err(ProveError::Ulin("unexpected opened-value shape"));
-        }
-        let p_w_z = r1_vals.first().copied().unwrap_or(K::ZERO);
-        let p_r0_z = r1_vals.get(1).copied().unwrap_or(K::ZERO);
-        let p_r1_z = r1_vals.get(2).copied().unwrap_or(K::ZERO);
-        let p_h0_z = r2_vals.first().copied().unwrap_or(K::ZERO);
-        let p_h1_z = r2_vals.get(1).copied().unwrap_or(K::ZERO);
-        let qv0 = qg_vals.first().copied().unwrap_or(K::ZERO);
-        let qv1 = qg_vals.get(1).copied().unwrap_or(K::ZERO);
-        let qv2 = qg_vals.get(2).copied().unwrap_or(K::ZERO);
-        let qv3 = qg_vals.get(3).copied().unwrap_or(K::ZERO);
-        let qv4 = qg_vals.get(4).copied().unwrap_or(K::ZERO);
-        let qv5 = qg_vals.get(5).copied().unwrap_or(K::ZERO);
-        let _ = (
-            p_r0_z, p_r1_z, p_h0_z, p_h1_z, qv0, qv1, qv2, qv3, qv4, qv5, p_w_z, zeta, c_n, c_g,
-            e_ww, e_wh, e_wr,
-        );
+            let mut iter = opened.into_iter();
+            let r1_vals = iter.next().unwrap_or_default();
+            let r2_vals = iter.next().unwrap_or_default();
+            let qg_vals = iter.next().unwrap_or_default();
+            if r1_vals.len() != 3 || r2_vals.len() != 2 || qg_vals.len() != 6 {
+                return Err(ProveError::Ulin("unexpected opened-value shape"));
+            }
+            let p_w_z = r1_vals.first().copied().unwrap_or(K::ZERO);
+            let p_r0_z = r1_vals.get(1).copied().unwrap_or(K::ZERO);
+            let p_r1_z = r1_vals.get(2).copied().unwrap_or(K::ZERO);
+            let p_h0_z = r2_vals.first().copied().unwrap_or(K::ZERO);
+            let p_h1_z = r2_vals.get(1).copied().unwrap_or(K::ZERO);
+            let qv0 = qg_vals.first().copied().unwrap_or(K::ZERO);
+            let qv1 = qg_vals.get(1).copied().unwrap_or(K::ZERO);
+            let qv2 = qg_vals.get(2).copied().unwrap_or(K::ZERO);
+            let qv3 = qg_vals.get(3).copied().unwrap_or(K::ZERO);
+            let qv4 = qg_vals.get(4).copied().unwrap_or(K::ZERO);
+            let qv5 = qg_vals.get(5).copied().unwrap_or(K::ZERO);
+            let binding = Binding::Univariate {
+                commit_qg,
+                opened_qg: [qv0, qv1, qv2, qv3, qv4, qv5].map(WireK::from_k),
+                g_top: WireK::from_k(c_g),
+            };
+            (
+                [p_w_z, p_r0_z, p_r1_z],
+                [p_h0_z, p_h1_z],
+                binding,
+                pcs_opening,
+            )
+        };
 
         // Wire-encode all five zero-checks and their mask sums (F, (P), S, L, T).
         let mut zero_checks: Vec<WireZeroCheck> = Vec::new();
@@ -528,22 +601,9 @@ impl<P: Pcs> Prover<P> {
         let proof: Proof<P> = Proof {
             commit_w,
             commit_h,
-            commit_qg,
-            opened_round1: [
-                WireK::from_k(p_w_z),
-                WireK::from_k(p_r0_z),
-                WireK::from_k(p_r1_z),
-            ],
-            opened_round2: [WireK::from_k(p_h0_z), WireK::from_k(p_h1_z)],
-            opened_qg: [
-                WireK::from_k(qv0),
-                WireK::from_k(qv1),
-                WireK::from_k(qv2),
-                WireK::from_k(qv3),
-                WireK::from_k(qv4),
-                WireK::from_k(qv5),
-            ],
-            g_top: WireK::from_k(c_g),
+            opened_round1: opened_round1.map(WireK::from_k),
+            opened_round2: opened_round2.map(WireK::from_k),
+            binding,
             pcs_opening,
             zero_checks,
             mask_sums,

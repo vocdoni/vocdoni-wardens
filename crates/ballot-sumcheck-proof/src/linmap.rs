@@ -22,6 +22,39 @@ fn omega(e: usize) -> F {
     fp_to_f(PSI).exp_u64(exp)
 }
 
+/// `out[t] = Σ_e c[e]·ω_e^t` for `t < 256` with `ω_e = ψ^{2·bitrev8(e)+1}`: the transposed
+/// negacyclic NTT. Since `ω_e^t = ψ^t·(ψ²)^{bitrev8(e)·t}`, it is one size-256 DFT with root
+/// `ψ²` whose input is `c` read in bit-reversed order (a decimation-in-time pass takes exactly
+/// that order and returns natural order), then a twist by `ψ^t`. O(D log D) in place of the
+/// O(D²) product (MOrPS "factor public encodings").
+fn transposed_ntt(c: &[K]) -> Vec<K> {
+    let mut a: Vec<K> = c.to_vec();
+    a.resize(D, K::ZERO);
+    let omega = fp_to_f(PSI).square();
+    let mut len = 2usize;
+    while len <= D {
+        let step = omega.exp_u64((D / len) as u64);
+        for chunk in a.chunks_mut(len) {
+            let (lo, hi) = chunk.split_at_mut(len / 2);
+            let mut tw = F::ONE;
+            for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+                let t = *y * K::from(tw);
+                *y = *x - t;
+                *x += t;
+                tw *= step;
+            }
+        }
+        len <<= 1;
+    }
+    let psi = fp_to_f(PSI);
+    let mut twist = F::ONE;
+    for v in a.iter_mut() {
+        *v *= K::from(twist);
+        twist *= psi;
+    }
+    a
+}
+
 /// `b` in coefficient form from `b̂` through `intt`; shared across `ν`.
 fn b_coeffs(matrix: &wardens_crypto::lattice::Matrix) -> Vec<[F; D]> {
     let mut out = Vec::with_capacity(matrix.b_hat().len());
@@ -109,37 +142,20 @@ pub fn tabulate_m_rho(
             }
         }
     }
-    // ω_e^t table: D × D of F.
-    let mut omega_pow = vec![F::ZERO; D * D];
-    for e in 0..D {
-        let w = omega(e);
-        let mut cur = F::ONE;
-        for t_idx in 0..D {
-            if let Some(cell) = omega_pow.get_mut(e * D + t_idx) {
-                *cell = cur;
-            }
-            cur *= w;
-        }
-    }
     let b_c = b_coeffs(matrix);
     for i in 0..nu {
         let base_t1 = out_t0_len + i * lanes;
         for j in 0..RANK {
             let bj = b_c.get(j).copied().unwrap_or([F::ZERO; D]);
+            // t̂0 part for every t at once: Σ_e inner[e]·ω_e^t is the transposed NTT.
+            let start = (i * RANK + j) * D;
+            let t0_part = transposed_ntt(inner.get(start..start + D).unwrap_or(&[]));
             for t_idx in 0..D {
                 let addr = r_off + (i * RANK + j) * D + t_idx;
                 if addr >= big_n {
                     break;
                 }
-                let mut acc = K::ZERO;
-                for e in 0..D {
-                    let w = omega_pow.get(e * D + t_idx).copied().unwrap_or(F::ZERO);
-                    let inn = inner
-                        .get((i * RANK + j) * D + e)
-                        .copied()
-                        .unwrap_or(K::ZERO);
-                    acc += inn * K::from(w);
-                }
+                let mut acc = t0_part.get(t_idx).copied().unwrap_or(K::ZERO);
                 for l in 0..lanes {
                     let (sgn, idx) = b_index(l, t_idx);
                     let bval = bj.get(idx).copied().unwrap_or(F::ZERO);
@@ -561,6 +577,28 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn transposed_ntt_matches_the_direct_sum() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let c: Vec<K> = (0..D)
+            .map(|_| {
+                use rand::RngExt;
+                crate::field::base_to_k(
+                    F::from_u64(rng.random::<u64>() % 0xFFFF_FFFF_0000_0001),
+                    F::from_u64(rng.random::<u64>() % 0xFFFF_FFFF_0000_0001),
+                )
+            })
+            .collect();
+        let fast = transposed_ntt(&c);
+        for (t, got) in fast.iter().enumerate() {
+            let mut acc = K::ZERO;
+            for (e, ce) in c.iter().enumerate() {
+                acc += *ce * K::from(omega(e).exp_u64(t as u64));
+            }
+            assert_eq!(*got, acc, "t = {t}");
+        }
     }
 
     #[test]

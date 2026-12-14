@@ -28,7 +28,7 @@ use super::merkle::{
     coset_point, coset_shift, eval_coeffs, eval_coeffs_multilinear, eval_round, fold_coeffs,
     fold_leaf, fold_table, leaf_value, powers, round_poly,
 };
-use super::{Pcs, PcsError, column_shape, pow_point};
+use super::{Pcs, PcsError, Point, column_shape, pow_point};
 use crate::config::{Backend, Challenger, Commitment, Profile};
 use crate::field::{F, K};
 use crate::linear::mobius_k;
@@ -142,6 +142,7 @@ fn query_points(shift: F, log_l: usize, k: usize, idx: usize) -> (F, F) {
 
 impl Pcs for WhirPcs {
     const BACKEND: Backend = Backend::Whir;
+    const MULTILINEAR: bool = true;
     type ProverData = ProverData;
     type Proof = WhirProof;
 
@@ -176,7 +177,7 @@ impl Pcs for WhirPcs {
     fn open(
         &self,
         inputs: &[&Self::ProverData],
-        zeta: K,
+        point: &Point,
         ch: &mut Challenger,
     ) -> Result<(Vec<Vec<K>>, Self::Proof), PcsError> {
         let log_n = inputs
@@ -188,7 +189,7 @@ impl Pcs for WhirPcs {
         }
         let rounds = rounds(&self.profile, log_n).ok_or(PcsError::Shape)?;
         let shift = coset_shift();
-        let z = pow_point(zeta, log_n);
+        let z = point.coords(log_n).ok_or(PcsError::Shape)?;
 
         // Claimed values, β, batched tables, the initial out-of-domain sample.
         let opened: Vec<Vec<K>> = inputs
@@ -335,7 +336,7 @@ impl Pcs for WhirPcs {
         &self,
         inputs: &[(Commitment, Vec<K>)],
         log_n: usize,
-        zeta: K,
+        point: &Point,
         proof: &Self::Proof,
         ch: &mut Challenger,
     ) -> Result<(), PcsError> {
@@ -348,7 +349,7 @@ impl Pcs for WhirPcs {
             return Err(PcsError::Verify("shape"));
         }
         let shift = coset_shift();
-        let z = pow_point(zeta, log_n);
+        let z = point.coords(log_n).ok_or(PcsError::Shape)?;
         let cols: Vec<usize> = inputs.iter().map(|(_, v)| v.len()).collect();
 
         let claimed: Vec<K> = inputs.iter().flat_map(|(_, v)| v.iter().copied()).collect();
@@ -522,7 +523,7 @@ fn batched_coset(rows: &[&[F]], cols: &[usize], k: usize, betas: &[K]) -> Result
 mod tests {
     use super::*;
     use crate::config::{WHIR_B4, WHIR_B16};
-    use crate::pcs::basefold::tests::{roundtrip, verify_with};
+    use crate::pcs::basefold::tests::{roundtrip, roundtrip_at, verify_with};
 
     #[test]
     fn rounds_halve_the_domain_and_scale_queries_by_rate() {
@@ -550,58 +551,59 @@ mod tests {
         for (profile, seed) in [(WHIR_B16, 1u64), (WHIR_B4, 2)] {
             let _ = roundtrip::<WhirPcs>(profile, 10, seed);
             let _ = roundtrip::<WhirPcs>(profile, 12, seed + 10);
+            let _ = roundtrip_at::<WhirPcs>(profile, 11, seed + 20, true);
         }
     }
 
     #[test]
     fn neg_tampered_claimed_value_rejected() {
-        let (mut rounds, zeta, proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 3);
+        let (mut rounds, point, proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 3);
         rounds[1].1[0] += K::ONE;
-        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_ood_answer_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 4);
+        let (rounds, point, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 4);
         proof.ood0 += K::ONE;
-        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
-        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 5);
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
+        let (rounds, point, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 5);
         if let Some(y) = proof.rounds[0].ood.as_mut() {
             *y += K::ONE;
         }
-        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_round_polynomial_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 6);
+        let (rounds, point, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 6);
         proof.rounds[1].sumcheck[0][2] += K::ONE;
-        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_final_poly_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 7);
+        let (rounds, point, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 7);
         proof.final_poly[3] += K::ONE;
-        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_leaf_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 8);
+        let (rounds, point, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 8);
         proof.rounds[0].inputs[0].rows[0][0] += F::ONE;
-        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
-        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 9);
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
+        let (rounds, point, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 9);
         if let Some(l) = proof.rounds[1].leaves.as_mut() {
             l.rows[0][0] += K::ONE;
         }
-        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_wrong_pow_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 10);
+        let (rounds, point, mut proof) = roundtrip::<WhirPcs>(WHIR_B16, 10, 10);
         proof.rounds[1].pow_witness += F::ONE;
-        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<WhirPcs>(WHIR_B16, 10, &rounds, &point, &proof).is_err());
     }
 }

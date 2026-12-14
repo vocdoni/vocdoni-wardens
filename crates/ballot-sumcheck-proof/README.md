@@ -56,22 +56,22 @@ n = 8 under `bench`), and runs each prover (`stark`, then `fri-b16`, `fri-b4`,
 `RAYON_NUM_THREADS=1` process, six prove runs plus seven verify calls. Peak RSS is read
 from `/proc/self/status` (`VmHWM`), so no GNU `/usr/bin/time` is required.
 
-The current numbers at commit `432e66c` on AMD Ryzen 9 5900XT, rustc 1.99.1 release
+The current numbers at commit `fa7ca7c` on AMD Ryzen 9 5900XT, rustc 1.99.1 release
 (`BENCHMARK.md`), warm prove median, proof size and verify median:
 
 | Prover | ν = 5 prove | ν = 5 proof | ν = 5 verify | ν = 16 prove | ν = 16 proof | ν = 16 verify |
 |---|---|---|---|---|---|---|
-| STARK (P16x4) | 223 ms | 586 KB | 3.1 ms | 766 ms | 612 KB | 3.7 ms |
-| fri-b16 | 690 ms | 147 KB | 3.7 ms | 3365 ms | 176 KB | 9.3 ms |
-| fri-b4 | 298 ms | 216 KB | 4.3 ms | 1252 ms | 272 KB | 10.1 ms |
-| basefold-b16 | 1098 ms | 133 KB | 3.6 ms | 4811 ms | 162 KB | 9.0 ms |
-| basefold-b4 | 371 ms | 201 KB | 4.2 ms | 1519 ms | 250 KB | 10.3 ms |
-| ligero-b16 | 619 ms | 243 KB | 4.6 ms | 2885 ms | 439 KB | 11.8 ms |
-| ligero-b4 | 255 ms | 328 KB | 6.3 ms | 1101 ms | 594 KB | 15.3 ms |
-| whir-b16 | 824 ms | 112 KB | 3.6 ms | 3815 ms | 127 KB | 9.0 ms |
-| whir-b4 | 321 ms | 165 KB | 4.0 ms | 1325 ms | 192 KB | 9.7 ms |
+| STARK (P16x4) | 226 ms | 586 KB | 3.2 ms | 765 ms | 613 KB | 3.6 ms |
+| fri-b16 | 664 ms | 145 KB | 3.6 ms | 3298 ms | 176 KB | 9.4 ms |
+| fri-b4 | 275 ms | 217 KB | 4.4 ms | 1225 ms | 271 KB | 10.3 ms |
+| basefold-b16 | 681 ms | 106 KB | 2.5 ms | 2974 ms | 135 KB | 6.1 ms |
+| basefold-b4 | 188 ms | 154 KB | 3.0 ms | 768 ms | 198 KB | 6.7 ms |
+| ligero-b16 | 232 ms | 154 KB | 2.7 ms | 1133 ms | 279 KB | 7.0 ms |
+| ligero-b4 | 88 ms | 235 KB | 4.9 ms | 348 ms | 429 KB | 11.1 ms |
+| whir-b16 | 422 ms | 87 KB | 2.3 ms | 1878 ms | 98 KB | 5.7 ms |
+| whir-b4 | 148 ms | 122 KB | 2.8 ms | 591 ms | 146 KB | 6.4 ms |
 
-WHIR gives the smallest proofs (five times under the STARK), Ligero the fastest sumcheck
-prover but the largest proofs; every sumcheck prover is slower than the STARK's and uses
-more memory. See `BENCHMARK.md` for the full method, peak RSS, the exact pinned commands and
-the reading of the numbers.
+WHIR gives the smallest proofs (four to six times under the STARK); at the `B4` rate the
+three multilinear backends prove faster than the STARK with a fraction of its memory, Ligero
+the fastest and WHIR the smallest. See `BENCHMARK.md` for the full method, peak RSS, the
+exact pinned commands and the reading of the numbers.

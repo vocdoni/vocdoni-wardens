@@ -8,7 +8,8 @@
 //! the round.
 //!
 //! `P_v(ζ) = Σ_i c_i ζ^i` splits by `i = r·ℓ + j` into `Σ_r ζ^{rℓ} Σ_j c_{r,j} ζ^j = aᵀ C b`,
-//! so the opening sends `u_eval = Σ_v β^v Σ_r a_r·C_v[r]` (all columns of all rounds
+//! and `ṽ(r) = Σ_i c_i·Π_{j ∈ i} r_j` at a multilinear point splits the same way with `ℓ` a
+//! power of two (`a_row` and `b_j` the monomials of `r_hi` and `r_lo`), so the opening sends `u_eval = Σ_v β^v Σ_r a_r·C_v[r]` (all columns of all rounds
 //! batched with powers of `β`) and the proximity vector `u_prox = Σ_{v,r} r_{v,r}·C_v[r]`
 //! with uniformly random `r_{v,r}`, both of length `ℓ'`, and opens `t` positions of every
 //! round. The verifier checks `⟨u_eval[..ℓ], (ζ^j)_j⟩ = Σ β^v y_v` and, at every opened
@@ -27,7 +28,7 @@ use super::merkle::{
     BaseTree, LayerOpening, Trees, coset_evals_base, coset_point, coset_shift, eval_coeffs,
     leaf_value, powers,
 };
-use super::{Pcs, PcsError, column_shape, pow_point};
+use super::{Pcs, PcsError, Point, column_shape};
 use crate::config::{Backend, Challenger, Commitment, Profile};
 use crate::field::{F, K};
 use crate::mle::{evaluate_f_at_k, mobius};
@@ -61,32 +62,68 @@ pub struct LigeroProof {
 /// Row shape for `N = 2^log_n` and `t` opened columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
-    /// Data coefficients per row.
+    /// Data coefficients per row, `ℓ = 2^log_row`.
     pub row_len: usize,
-    /// `row_len + t`, a power of two.
+    pub log_row: usize,
+    /// Live data coefficients of a row: `min(ℓ, N)`.
+    pub data_len: usize,
+    /// `ℓ + t`.
     pub padded_len: usize,
     pub rows: usize,
+    /// Code length `2^log_code = ℓ·2^log_blowup`; the rate is `(ℓ + t)/2^log_code`.
     pub log_code: usize,
 }
 
-/// `ℓ' = 2^lrl` minimising the proof-size estimate `32·ℓ' + 88·t·N/(ℓ' − t)` (the two `K`
-/// vectors plus the opened symbols of the crate's eleven columns), then `ℓ = ℓ' − t`. A
-/// small `N` gets a single zero-padded row rather than no shape. `None` only when `t = 0`.
+/// Row weights `a_r` and in-row weights `b_j` of the opened functional on the coefficient
+/// rows: `ζ^{rℓ}` and `ζ^j` at a Möbius point; at a multilinear point `r` the value
+/// `ṽ(r) = Σ_i c_i·Π_{j ∈ i} r_j` weights coefficient `i` by the monomial of its bits, which
+/// splits into the monomials of `r_hi` (row index, the high `log N − log ℓ` bits) and `r_lo`.
+fn functional(point: &Point, sh: &Shape, log_n: usize) -> Option<(Vec<K>, Vec<K>)> {
+    match point {
+        Point::Mobius(z) => Some((
+            powers(z.exp_u64(sh.row_len as u64), sh.rows),
+            powers(*z, sh.data_len),
+        )),
+        Point::Multilinear(r) => {
+            if r.len() != log_n {
+                return None;
+            }
+            let (r_lo, r_hi) = r.split_at(sh.log_row.min(log_n));
+            Some((monomial_table(r_hi), monomial_table(r_lo)))
+        }
+    }
+}
+
+/// `tab[i] = Π_{j: bit_j(i) = 1} r_j`, low bit first: the coefficient-form twin of `eq_table`.
+fn monomial_table(r: &[K]) -> Vec<K> {
+    let mut tab = vec![K::ONE];
+    for &rj in r {
+        let hi: Vec<K> = tab.iter().map(|t| *t * rj).collect();
+        tab.extend(hi);
+    }
+    tab
+}
+
+/// `ℓ = 2^log_row` minimising the proof-size estimate `32·(ℓ + t) + 88·t·⌈N/ℓ⌉` (the two
+/// `K` vectors plus the opened symbols of the crate's eleven columns), with `ℓ > t` so the
+/// padded row fits the code. A small `N` gets a single zero-padded row. `None` when `t = 0`.
 pub fn shape(profile: &Profile, log_n: usize) -> Option<Shape> {
     let t = profile.num_queries;
+    if t == 0 {
+        return None;
+    }
     let n = 1usize << log_n;
     let lrl_min = usize::BITS as usize - t.leading_zeros() as usize;
     let mut best: Option<(u128, Shape)> = None;
-    for lrl in 1..=log_n.max(lrl_min) {
-        let padded = 1usize << lrl;
-        if padded <= t {
-            continue;
-        }
-        let row_len = padded - t;
-        let rows = n.div_ceil(row_len);
-        let cost = 32u128 * padded as u128 + 88u128 * t as u128 * n as u128 / row_len as u128;
+    for lrl in lrl_min..=log_n.max(lrl_min) {
+        let row_len = 1usize << lrl;
+        let rows = n.div_ceil(row_len).max(1);
+        let padded = row_len + t;
+        let cost = 32u128 * padded as u128 + 88u128 * t as u128 * rows as u128;
         let s = Shape {
             row_len,
+            log_row: lrl,
+            data_len: row_len.min(n),
             padded_len: padded,
             rows,
             log_code: lrl + profile.log_blowup,
@@ -105,6 +142,7 @@ fn row_count(cols_per_round: &[usize], rows: usize) -> usize {
 
 impl Pcs for LigeroPcs {
     const BACKEND: Backend = Backend::Ligero;
+    const MULTILINEAR: bool = true;
     type ProverData = ProverData;
     type Proof = LigeroProof;
 
@@ -160,7 +198,7 @@ impl Pcs for LigeroPcs {
     fn open(
         &self,
         rounds: &[&Self::ProverData],
-        zeta: K,
+        point: &Point,
         ch: &mut Challenger,
     ) -> Result<(Vec<Vec<K>>, Self::Proof), PcsError> {
         let log_n = rounds
@@ -171,7 +209,8 @@ impl Pcs for LigeroPcs {
             return Err(PcsError::Shape);
         }
         let sh = shape(&self.profile, log_n).ok_or(PcsError::Shape)?;
-        let z = pow_point(zeta, log_n);
+        let z = point.coords(log_n).ok_or(PcsError::Shape)?;
+        let (a, _) = functional(point, &sh, log_n).ok_or(PcsError::Shape)?;
 
         let opened: Vec<Vec<K>> = rounds
             .iter()
@@ -187,8 +226,6 @@ impl Pcs for LigeroPcs {
             .map(|_| ch.sample_algebra_element())
             .collect();
 
-        // a_r = ζ^{rℓ}.
-        let a = powers(zeta.exp_u64(sh.row_len as u64), sh.rows);
         let mut u_eval = vec![K::ZERO; sh.padded_len];
         let mut u_prox = vec![K::ZERO; sh.padded_len];
         let mut flat_col = 0usize;
@@ -236,7 +273,7 @@ impl Pcs for LigeroPcs {
         &self,
         rounds: &[(Commitment, Vec<K>)],
         log_n: usize,
-        zeta: K,
+        point: &Point,
         proof: &Self::Proof,
         ch: &mut Challenger,
     ) -> Result<(), PcsError> {
@@ -244,6 +281,7 @@ impl Pcs for LigeroPcs {
             return Err(PcsError::EmptyRound);
         }
         let sh = shape(&self.profile, log_n).ok_or(PcsError::Shape)?;
+        let (a, b) = functional(point, &sh, log_n).ok_or(PcsError::Shape)?;
         let cols_per_round: Vec<usize> = rounds.iter().map(|(_, v)| v.len()).collect();
         let cols_total: usize = cols_per_round.iter().sum();
         if proof.u_eval.len() != sh.padded_len
@@ -274,13 +312,13 @@ impl Pcs for LigeroPcs {
 
         // Evaluation: ⟨u_eval[..ℓ], (ζ^j)⟩ = Σ β^v y_v.
         let want: K = claimed.iter().zip(betas.iter()).map(|(y, b)| *y * *b).sum();
-        let data = proof.u_eval.get(..sh.row_len).unwrap_or(&[]);
-        if eval_coeffs(data, zeta) != want {
+        let data = proof.u_eval.get(..sh.data_len).unwrap_or(&[]);
+        let got: K = data.iter().zip(b.iter()).map(|(u, b)| *u * *b).sum();
+        if got != want {
             return Err(PcsError::Verify("evaluation"));
         }
 
         // Column consistency at every opened position.
-        let a = powers(zeta.exp_u64(sh.row_len as u64), sh.rows);
         let shift = coset_shift();
         let mut round_rows: Vec<&[Vec<F>]> = Vec::with_capacity(rounds.len());
         for (((root, _), opening), &cols) in rounds
@@ -333,25 +371,25 @@ impl Pcs for LigeroPcs {
 mod tests {
     use super::*;
     use crate::config::{LIGERO_B4, LIGERO_B16};
-    use crate::pcs::basefold::tests::{roundtrip, verify_with};
+    use crate::pcs::basefold::tests::{roundtrip, roundtrip_at, verify_with};
 
     #[test]
     fn shape_picks_the_cheapest_power_of_two_row() {
         let s = shape(&LIGERO_B16, 15).unwrap();
         assert_eq!(
             (s.padded_len, s.row_len, s.rows, s.log_code),
-            (2048, 2002, 17, 15)
+            (2094, 2048, 16, 15)
         );
         let s = shape(&LIGERO_B16, 17).unwrap();
-        assert_eq!((s.padded_len, s.rows), (4096, 33));
-        let s = shape(&LIGERO_B4, 15).unwrap();
-        assert_eq!(s.padded_len, 4096);
-        // Rows always cover N.
+        assert_eq!((s.padded_len, s.rows), (4142, 32));
+        // Rows always cover N and the padded row fits the code.
         for log_n in 6..=17 {
             for p in [LIGERO_B16, LIGERO_B4] {
                 let s = shape(&p, log_n).unwrap();
                 assert!(s.rows * s.row_len >= 1 << log_n);
-                assert!(s.padded_len > p.num_queries);
+                assert!(s.row_len > p.num_queries);
+                assert!(s.padded_len <= 1 << s.log_code);
+                assert_eq!(s.data_len, s.row_len.min(1 << log_n));
             }
         }
     }
@@ -360,43 +398,46 @@ mod tests {
     fn roundtrip_three_rounds_both_profiles() {
         for (profile, seed) in [(LIGERO_B16, 1u64), (LIGERO_B4, 2)] {
             let _ = roundtrip::<LigeroPcs>(profile, 10, seed);
+            let _ = roundtrip_at::<LigeroPcs>(profile, 10, seed + 20, true);
+            // One zero-padded row: ℓ > N.
+            let _ = roundtrip_at::<LigeroPcs>(profile, 5, seed + 30, true);
         }
     }
 
     #[test]
     fn neg_tampered_claimed_value_rejected() {
-        let (mut rounds, zeta, proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 3);
+        let (mut rounds, point, proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 3);
         rounds[0].1[1] += K::ONE;
-        assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_u_eval_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 4);
+        let (rounds, point, mut proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 4);
         proof.u_eval[5] += K::ONE;
-        assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_u_prox_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 5);
+        let (rounds, point, mut proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 5);
         let last = proof.u_prox.len() - 1;
         proof.u_prox[last] += K::ONE;
-        assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_tampered_opened_symbol_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 6);
+        let (rounds, point, mut proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 6);
         proof.openings[2].rows[3][0] += F::ONE;
-        assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     #[test]
     fn neg_wrong_pow_rejected() {
-        let (rounds, zeta, mut proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 7);
+        let (rounds, point, mut proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 7);
         proof.pow_witness += F::ONE;
-        assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, zeta, &proof).is_err());
+        assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, &point, &proof).is_err());
     }
 
     /// Two commits of the same column differ in every opened symbol: the row pads make

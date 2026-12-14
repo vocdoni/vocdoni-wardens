@@ -19,7 +19,7 @@ use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
-use super::{Pcs, PcsError, column_shape};
+use super::{Pcs, PcsError, Point, column_shape};
 use crate::config::{
     Backend, Challenge, ChallengeMmcs, Challenger, Commitment, Mmcs, Profile, SALT_ELEMS, Val,
 };
@@ -157,6 +157,7 @@ pub struct FriPcs {
 
 impl Pcs for FriPcs {
     const BACKEND: Backend = Backend::Fri;
+    const MULTILINEAR: bool = false;
     type ProverData = ProverData;
     type Proof = FriProof;
 
@@ -175,9 +176,10 @@ impl Pcs for FriPcs {
     fn open(
         &self,
         rounds: &[&Self::ProverData],
-        zeta: K,
+        point: &Point,
         ch: &mut Challenger,
     ) -> Result<(Vec<Vec<K>>, Self::Proof), PcsError> {
+        let zeta = point.mobius().ok_or(PcsError::Unsupported)?;
         let (opened, proof) = open_rounds(&self.inner, rounds, zeta, ch)?;
         // One matrix and one point per round: flatten to the column values.
         let values = opened
@@ -196,10 +198,11 @@ impl Pcs for FriPcs {
         &self,
         rounds: &[(Commitment, Vec<K>)],
         log_n: usize,
-        zeta: K,
+        point: &Point,
         proof: &Self::Proof,
         ch: &mut Challenger,
     ) -> Result<(), PcsError> {
+        let zeta = point.mobius().ok_or(PcsError::Unsupported)?;
         let rounds = rounds
             .iter()
             .map(|(c, v)| (c.clone(), log_n, v.clone()))

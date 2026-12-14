@@ -334,6 +334,64 @@ fn neg_bal_min_cost_below_sum_tampered() {
     assert!(p.verify(&pkg, 1, &bytes).is_err());
 }
 
+/// The BAL-MIN tamper of `neg_bal_min_cost_below_sum_tampered` through a multilinear
+/// backend: the flipped `clo` bit stays Boolean (ZC-S passes) and only the collapse check
+/// reads the cost identity. Returns the prover, the package and the tampered proof.
+fn collapse_bal_min_tampered(
+    seed: u64,
+) -> (
+    crate::prover::Prover<crate::pcs::whir::WhirPcs>,
+    wardens_protocol::package::Package,
+    Vec<u8>,
+) {
+    let mode = BallotMode {
+        min_value_sum: 4,
+        max_value_sum: 72,
+        ..bench_mode()
+    };
+    let f = fixture_with_census(5, 3, mode, 10, 4, 4, seed);
+    let p = crate::prover::Prover::<crate::pcs::whir::WhirPcs>::with_profile(
+        f.policy.clone(),
+        crate::config::WHIR_B16,
+    )
+    .unwrap();
+    let votes: Vec<u64> = vec![1u64; 8];
+    let (_, pkg, w) = f.ballot(0, &votes, 1, &mut StdRng::seed_from_u64(1));
+    let bytes = with_tamper(
+        hook(|wv, l| {
+            if l.cost_bits > 0
+                && let Some(cell) = wv.get_mut(l.s.offset + 1)
+            {
+                *cell += F::ONE;
+            }
+        }),
+        || p.prove(&pkg, &w, 1).expect("prove with clo tamper"),
+    );
+    (p, pkg, bytes)
+}
+
+/// U-LIN-ML: the collapse check refuses the BAL-MIN tamper, and the refusal is the
+/// identity (STATEMENT.md "Checks" §U-LIN-ML), not a zero-check or the PCS.
+#[test]
+fn neg_collapse_bal_min_tampered_is_refused() {
+    let (p, pkg, bytes) = collapse_bal_min_tampered(0xAB_10);
+    assert!(matches!(
+        p.verify(&pkg, 1, &bytes),
+        Err(crate::prover::VerifyError::IdentityFailed)
+    ));
+}
+
+/// Kill pair of `neg_collapse_bal_min_tampered_is_refused`: with U-LIN-ML off the same
+/// tampered proof verifies, so the refusal above comes from the collapse check alone.
+#[test]
+fn kill_collapse_check_off_passes_bal_min_tamper() {
+    crate::groups::with_disabled(&["U-LIN-ML"], || {
+        let (p, pkg, bytes) = collapse_bal_min_tampered(0xAB_11);
+        p.verify(&pkg, 1, &bytes)
+            .expect("verify accepts with U-LIN-ML off");
+    });
+}
+
 /// BAL-MAX: tampering a `chi` bit so the cost identity `cost + Σ 2^c chi_c = limit` fails.
 #[test]
 fn neg_bal_max_cost_above_limit_tampered() {
@@ -635,6 +693,11 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
         &["neg_ulin_g_degree_shift_is_refused"],
         &["kill_ulin_g_degree_shift_passes_with_check_off"],
     ),
+    (
+        "U-LIN-ML",
+        &["neg_collapse_bal_min_tampered_is_refused"],
+        &["kill_collapse_check_off_passes_bal_min_tamper"],
+    ),
     // PCS: only neg tests, one set per backend; a kill switch over a Merkle or proximity
     // check is not a thing (STATEMENT.md "Checks" §PCS — documented exception).
     ("PCS", &["tampered_opened_value_rejected"], &[]),
@@ -705,6 +768,7 @@ fn every_check_has_neg_and_kill() {
         "ZC-T",
         "U-LIN",
         "U-LIN-DEG",
+        "U-LIN-ML",
         "PCS",
     ];
     for id in expected {
@@ -727,7 +791,16 @@ fn every_check_has_neg_and_kill() {
     // PCS stands alone). The ZC-* entries exactly mirror the five zero-checks.
     let ids_seen: std::collections::BTreeSet<&str> =
         NEG_KILL_REGISTRY.iter().map(|(id, ..)| *id).collect();
-    for id in ["ZC-F", "ZC-P", "ZC-S", "ZC-L", "ZC-T", "U-LIN-DEG", "PCS"] {
+    for id in [
+        "ZC-F",
+        "ZC-P",
+        "ZC-S",
+        "ZC-L",
+        "ZC-T",
+        "U-LIN-DEG",
+        "U-LIN-ML",
+        "PCS",
+    ] {
         assert!(ids_seen.contains(id), "registry missing `{id}`");
     }
     let has_u_lin = ids_seen.iter().any(|s| s.starts_with("U-LIN"));
