@@ -254,6 +254,8 @@ impl<CFn: Fn(&[K]) -> Vec<K>> RoundEvals for ColumnState<CFn> {
     }
 }
 
+/// Folds the lowest variable to `r`; the previous table (witness columns are secret) is
+/// overwritten before it drops (STATEMENT.md "Zero knowledge").
 fn bind_in_place(v: &mut Vec<K>, r: K) {
     let mut out = Vec::with_capacity(v.len() / 2);
     let mut j = 0;
@@ -263,6 +265,7 @@ fn bind_in_place(v: &mut Vec<K>, r: K) {
         out.push(lo + r * (hi - lo));
         j += 2;
     }
+    crate::field::wipe_k(v);
     *v = out;
 }
 
@@ -292,12 +295,77 @@ pub fn prove<CFn: Fn(&[K]) -> Vec<K>>(
     transcript: &mut Transcript,
     label: &'static [u8],
 ) -> (ZeroCheckProof, Vec<K>) {
-    let eq = eq_table(tau);
+    prove_weighted(
+        cols,
+        act,
+        eq_table(tau),
+        gamma,
+        constraint,
+        m_constraints,
+        d_total,
+        lambda,
+        mask,
+        K::ZERO,
+        transcript,
+        label,
+    )
+}
+
+/// Plain sum: `Σ_x act(x)·C(x) = claim_base` with no `eq` weight (STATEMENT.md "Checks"
+/// §SC-SUM), Libra-masked like a zero-check.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_sum<CFn: Fn(&[K]) -> Vec<K>>(
+    cols: Vec<Vec<K>>,
+    act: &[K],
+    s: usize,
+    gamma: K,
+    constraint: CFn,
+    m_constraints: usize,
+    d_total: usize,
+    lambda: K,
+    mask: Mask,
+    claim_base: K,
+    transcript: &mut Transcript,
+    label: &'static [u8],
+) -> (ZeroCheckProof, Vec<K>) {
+    prove_weighted(
+        cols,
+        act,
+        vec![K::ONE; 1usize << s],
+        gamma,
+        constraint,
+        m_constraints,
+        d_total,
+        lambda,
+        mask,
+        claim_base,
+        transcript,
+        label,
+    )
+}
+
+/// `Σ_x weight(x)·act(x)·Σ_m γ^m C_m(x) + λ·Σ_x g(x) = claim_base + λ·G_S`, the common form
+/// of the zero-checks (`weight = eq(τ, ·)`, `claim_base = 0`) and of SC-SUM (`weight = 1`).
+#[allow(clippy::too_many_arguments)]
+fn prove_weighted<CFn: Fn(&[K]) -> Vec<K>>(
+    cols: Vec<Vec<K>>,
+    act: &[K],
+    weight: Vec<K>,
+    gamma: K,
+    constraint: CFn,
+    m_constraints: usize,
+    d_total: usize,
+    lambda: K,
+    mask: Mask,
+    claim_base: K,
+    transcript: &mut Transcript,
+    label: &'static [u8],
+) -> (ZeroCheckProof, Vec<K>) {
+    let s = mask.s;
     let gp = gamma_powers(gamma, m_constraints);
-    let claim = lambda * mask.sum();
-    let mut state = ColumnState::new(cols, eq, act.to_vec(), gp, constraint, lambda, mask);
-    let (sc, challenges) =
-        sumcheck::prove(&mut state, claim, tau.len(), d_total, transcript, label);
+    let claim = claim_base + lambda * mask.sum();
+    let mut state = ColumnState::new(cols, weight, act.to_vec(), gp, constraint, lambda, mask);
+    let (sc, challenges) = sumcheck::prove(&mut state, claim, s, d_total, transcript, label);
     let final_evals: Vec<K> = state
         .cols
         .iter()
@@ -340,17 +408,43 @@ pub fn verify<CFn: Fn(&[K]) -> Vec<K>>(
         label,
     )?;
     let eq_s = evaluate_k_at_k(&eq_table(tau), &sigma);
+    final_check(
+        proof,
+        eq_s,
+        gamma,
+        constraint,
+        m_constraints,
+        lambda,
+        g_at_sigma,
+        act_at_sigma,
+    )?;
+    Ok(sigma)
+}
+
+/// The last step of a verified sumcheck: `weight(σ)·act(σ)·Σ γ^m C_m(evals) + λ·g(σ)` must
+/// be the prover's final value (`weight(σ) = eq(τ, σ)` for a zero-check, `1` for SC-SUM).
+#[allow(clippy::too_many_arguments)]
+pub fn final_check<CFn: Fn(&[K]) -> Vec<K>>(
+    proof: &ZeroCheckProof,
+    weight_at_sigma: K,
+    gamma: K,
+    constraint: CFn,
+    m_constraints: usize,
+    lambda: K,
+    g_at_sigma: K,
+    act_at_sigma: K,
+) -> Result<(), SumcheckError> {
     let cs = constraint(&proof.final_evals);
     let gp = gamma_powers(gamma, m_constraints);
     let mut c_sum = K::ZERO;
     for (m, &cm) in cs.iter().enumerate() {
         c_sum += gp.get(m).copied().unwrap_or(K::ZERO) * cm;
     }
-    let expected = eq_s * act_at_sigma * c_sum + lambda * g_at_sigma;
+    let expected = weight_at_sigma * act_at_sigma * c_sum + lambda * g_at_sigma;
     if expected != proof.sumcheck.final_value {
         return Err(SumcheckError::FinalValue);
     }
-    Ok(sigma)
+    Ok(())
 }
 
 #[cfg(test)]

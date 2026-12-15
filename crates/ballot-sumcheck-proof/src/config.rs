@@ -33,8 +33,10 @@ pub type Commitment = <Mmcs as p3_commit::Mmcs<Val>>::Commitment;
 
 /// The polynomial commitment backends (STATEMENT.md "PCS backends"). The high nibble of a
 /// profile's version byte names the backend (`0x4` FRI, `0x5` Basefold, `0x6` Ligero, `0x7`
-/// WHIR) so proofs of one are never fed to another, and the low nibble is the profile; the
-/// range avoids every byte the ballot STARK uses or reserves (SPEC.md "Version constants").
+/// WHIR) so proofs of one are never fed to another, and the low nibble is the profile with
+/// its high bit set for the current wire revision (`9` B16, `A` B4); the range avoids every
+/// byte the ballot STARK or the complaint proof uses or reserves (SPEC.md "Version
+/// constants").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Fri,
@@ -109,7 +111,7 @@ pub const B4: Profile = FRI_B4;
 pub const FRI_B16: Profile = Profile {
     name: "B16",
     backend: Backend::Fri,
-    version: 0x41,
+    version: 0x49,
     log_blowup: 4,
     num_queries: 46,
     query_pow_bits: 16,
@@ -121,7 +123,7 @@ pub const FRI_B16: Profile = Profile {
 pub const FRI_B4: Profile = Profile {
     name: "B4",
     backend: Backend::Fri,
-    version: 0x42,
+    version: 0x4A,
     log_blowup: 2,
     num_queries: 93,
     query_pow_bits: 16,
@@ -135,14 +137,14 @@ pub const FRI_B4: Profile = Profile {
 pub const BASEFOLD_B16: Profile = Profile {
     name: "B16",
     backend: Backend::Basefold,
-    version: 0x51,
+    version: 0x59,
     ..FRI_B16
 };
 
 pub const BASEFOLD_B4: Profile = Profile {
     name: "B4",
     backend: Backend::Basefold,
-    version: 0x52,
+    version: 0x5A,
     ..FRI_B4
 };
 
@@ -151,14 +153,14 @@ pub const BASEFOLD_B4: Profile = Profile {
 pub const LIGERO_B16: Profile = Profile {
     name: "B16",
     backend: Backend::Ligero,
-    version: 0x61,
+    version: 0x69,
     ..FRI_B16
 };
 
 pub const LIGERO_B4: Profile = Profile {
     name: "B4",
     backend: Backend::Ligero,
-    version: 0x62,
+    version: 0x6A,
     ..FRI_B4
 };
 
@@ -167,7 +169,7 @@ pub const LIGERO_B4: Profile = Profile {
 pub const WHIR_B16: Profile = Profile {
     name: "B16",
     backend: Backend::Whir,
-    version: 0x71,
+    version: 0x79,
     max_log_arity: 4,
     ..FRI_B16
 };
@@ -175,7 +177,7 @@ pub const WHIR_B16: Profile = Profile {
 pub const WHIR_B4: Profile = Profile {
     name: "B4",
     backend: Backend::Whir,
-    version: 0x72,
+    version: 0x7A,
     max_log_arity: 4,
     ..FRI_B4
 };
@@ -217,7 +219,7 @@ mod tests {
             assert!(
                 !(0x01..=0x06).contains(&p.version)
                     && !(0x12..=0x16).contains(&p.version)
-                    && ![0xA5, 0xB4, 0xB5].contains(&p.version),
+                    && ![0x63, 0x64, 0xA5, 0xB4, 0xB5, 0xC4, 0xC5].contains(&p.version),
                 "{} clashes with a ballot-proof version byte",
                 p.label()
             );

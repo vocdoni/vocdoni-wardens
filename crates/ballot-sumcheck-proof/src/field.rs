@@ -32,3 +32,20 @@ pub fn k_to_base(x: K) -> (F, F) {
 pub fn base_to_k(a: F, b: F) -> K {
     K::from_basis_coefficients_iter([a, b].into_iter()).unwrap_or_else(|| K::from(a) + K::from(b))
 }
+
+/// Overwrites a base-field buffer with zeros; `black_box` keeps the stores from being
+/// optimised away (Goldilocks does not implement `Zeroize`).
+pub fn wipe_f(v: &mut [F]) {
+    for x in v.iter_mut() {
+        *x = F::ZERO;
+    }
+    core::hint::black_box(&*v);
+}
+
+/// [`wipe_f`] for extension-field buffers.
+pub fn wipe_k(v: &mut [K]) {
+    for x in v.iter_mut() {
+        *x = K::ZERO;
+    }
+    core::hint::black_box(&*v);
+}

@@ -295,8 +295,8 @@ pub fn m_tilde_at_closed_form(
     let eq_rho_out = eq_table(rho);
     let mut acc = K::ZERO;
 
-    // ----- R block: addr = r.offset + (i*18+j)·256 + t, i<ν, j<18, t<256 -----
-    let log_r = layout.r.len.trailing_zeros() as usize;
+    // ----- R block: addr = (i*18+j)·256 + t, i<ν, j<18, t<256, a prefix of the cube -----
+    let log_r = log_n;
     if log_r >= 8 && log_r <= log_n {
         let r_id = if log_r < usize::BITS as usize {
             layout.r.offset >> log_r

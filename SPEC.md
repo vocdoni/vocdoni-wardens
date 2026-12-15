@@ -456,7 +456,7 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PROFILE_ID` | `0x01` | `wardens_crypto::lattice` | The lattice profile (`profile_bytes`, 40 bytes) |
 | `PROOF_VERSION` | `0xB5` | `wardens_circuit::wire` | The ballot STARK proof (FRI profile P16x4). `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused |
 | `COMPLAINT_PROOF_VERSION` | `0xC5` | `wardens_complaint::proof` | The complaint proof (45 queries, 14-bit batch PoW). `0x63`, `0x64` and `0xC4` are reserved, never reused |
-| `ballot-sumcheck-proof` profile bytes | `0x41`, `0x42`, `0x51`, `0x52`, `0x61`, `0x62`, `0x71`, `0x72` | `ballot_sumcheck_proof::config` | First byte of the benchmark sumcheck proof: high nibble the PCS backend (`0x4` FRI, `0x5` Basefold, `0x6` Ligero, `0x7` WHIR), low nibble the profile (`1` B16, `2` B4). Outside `PROOF_SUITE`; never a ballot-proof version |
+| `ballot-sumcheck-proof` profile bytes | `0x49`, `0x4A`, `0x59`, `0x5A`, `0x69`, `0x6A`, `0x79`, `0x7A` | `ballot_sumcheck_proof::config` | First byte of the benchmark sumcheck proof: high nibble the PCS backend (`0x4` FRI, `0x5` Basefold, `0x6` Ligero, `0x7` WHIR), low nibble the profile (`9` B16, `A` B4; the high bit marks the wire revision). Outside `PROOF_SUITE`; never a ballot-proof version |
 | `PROOF_SUITE` | `[0xB5, 0xC5]` | `wardens_ballot::params` | Both proof versions, inside `ballot_rules` |
 | `RULES_ENCODING_VERSION` | `0x02` | `wardens_ballot::params` | The `ballot_rules` input |
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |

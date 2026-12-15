@@ -28,15 +28,19 @@ pub enum BallotFillError {
 }
 
 /// Libra masks of the five zero-checks (STATEMENT.md "Zero knowledge"). ZC-P is
-/// present only when `unique_values` holds; ZC-L runs over `log N` variables, ZC-T over 9
+/// present only when `unique_values` holds; ZC-G and SC-SUM run over `log N − 1` group
+/// variables, ZC-T over 9
 /// (the lookup table width).
 #[derive(Clone, Debug, Default)]
 pub struct BallotMasks {
     pub zc_f: Mask,
     pub zc_p: Option<Mask>,
     pub zc_s: Mask,
-    pub zc_l: Mask,
+    /// ZC-G over the `log N − 1` group variables.
+    pub zc_g: Mask,
     pub zc_t: Mask,
+    /// SC-SUM over the `log N − 1` group variables.
+    pub sc_sum: Mask,
 }
 
 /// Which range-row shape ZC-F uses for the policy (STATEMENT.md "Checks" §ZC-F).
@@ -184,6 +188,10 @@ pub fn zc_s_closure() -> impl Fn(&[K]) -> Vec<K> + Clone {
 /// Sumcheck degree of every ballot zero-check: constraint degree 2 times the linear
 /// `eq` and `act` terms (STATEMENT.md "Checks").
 pub const BALLOT_ZC_DEGREE: usize = 4;
+
+/// Round-polynomial degree of ZC-G: `eq` and `act` add one each to the degree-3 pair
+/// constraint `(h_lo + u·h_hi)·(α − w_even)·(α − w_odd) − 1` (STATEMENT.md "Checks" §ZC-G).
+pub const ZC_G_DEGREE: usize = BALLOT_ZC_DEGREE + 1;
 
 /// `act` table over `{0,1}^fb` for ZC-F: ones on the first `n_fields` rows, zeros
 /// after.
@@ -370,8 +378,9 @@ pub fn fill_ballot_masks(
         None
     };
     let s_mask = random_mask(sb, BALLOT_ZC_DEGREE, rng);
-    let l_mask = random_mask(l_w, BALLOT_ZC_DEGREE, rng);
+    let g_mask = random_mask(l_w.saturating_sub(1), BALLOT_ZC_DEGREE, rng);
     let t_mask = random_mask(ZC_T_S, BALLOT_ZC_DEGREE, rng);
+    let sum_mask = random_mask(l_w.saturating_sub(1), BALLOT_ZC_DEGREE, rng);
     let widths = mask_widths(mode, fb, pb, sb, l_w);
     let g_half = layout.g.len / 2;
     write_mask(&f_mask, layout.g.offset, g_half, widths.f_off, w_vec);
@@ -379,14 +388,16 @@ pub fn fill_ballot_masks(
         write_mask(pm, layout.g.offset, g_half, widths.p_off, w_vec);
     }
     write_mask(&s_mask, layout.g.offset, g_half, widths.s_off, w_vec);
-    write_mask(&l_mask, layout.g.offset, g_half, widths.l_off, w_vec);
+    write_mask(&g_mask, layout.g.offset, g_half, widths.l_off, w_vec);
     write_mask(&t_mask, layout.g.offset, g_half, widths.t_off, w_vec);
+    write_mask(&sum_mask, layout.g.offset, g_half, widths.sum_off, w_vec);
     BallotMasks {
         zc_f: f_mask,
         zc_p: p_mask,
         zc_s: s_mask,
-        zc_l: l_mask,
+        zc_g: g_mask,
         zc_t: t_mask,
+        sc_sum: sum_mask,
     }
 }
 
@@ -436,11 +447,11 @@ pub fn read_ballot_masks(layout: &Layout, unique: bool, l_w: usize, w_vec: &[F])
         BALLOT_ZC_DEGREE,
         w_vec,
     );
-    let l_mask = read_mask(
+    let g_mask = read_mask(
         layout.g.offset,
         g_half,
         widths.l_off,
-        l_w,
+        l_w.saturating_sub(1),
         BALLOT_ZC_DEGREE,
         w_vec,
     );
@@ -452,12 +463,21 @@ pub fn read_ballot_masks(layout: &Layout, unique: bool, l_w: usize, w_vec: &[F])
         BALLOT_ZC_DEGREE,
         w_vec,
     );
+    let sum_mask = read_mask(
+        layout.g.offset,
+        g_half,
+        widths.sum_off,
+        l_w.saturating_sub(1),
+        BALLOT_ZC_DEGREE,
+        w_vec,
+    );
     BallotMasks {
         zc_f: f_mask,
         zc_p: p_mask,
         zc_s: s_mask,
-        zc_l: l_mask,
+        zc_g: g_mask,
         zc_t: t_mask,
+        sc_sum: sum_mask,
     }
 }
 
@@ -467,31 +487,37 @@ pub struct MaskWidths {
     pub f_off: usize,
     pub p_off: usize,
     pub s_off: usize,
+    /// ZC-G's slot (`log N − 1` variables).
     pub l_off: usize,
     pub t_off: usize,
+    /// SC-SUM's slot (`log N − 1` variables).
+    pub sum_off: usize,
     pub total: usize,
 }
 
-/// K-slot widths and cumulative offsets of each ZC in G. `l_w = log N`, `d = BALLOT_ZC_DEGREE`.
+/// K-slot widths and cumulative offsets of each sumcheck's mask in G. `l_w = log N`
+/// (ZC-G and SC-SUM run over `log N − 1` group variables), `d = BALLOT_ZC_DEGREE`.
 pub fn mask_widths(mode: &BallotMode, fb: usize, pb: usize, sb: usize, l_w: usize) -> MaskWidths {
     let d = BALLOT_ZC_DEGREE;
     let f_w = d * fb + 1;
     let p_w = if mode.unique_values { d * pb + 1 } else { 1 };
     let s_w = d * sb + 1;
-    let l_w_slot = d * l_w + 1;
+    let g_w = d * l_w.saturating_sub(1) + 1;
     let t_w = d * ZC_T_S + 1;
     let f_off = 0;
     let p_off = f_off + f_w;
     let s_off = p_off + p_w;
     let l_off = s_off + s_w;
-    let t_off = l_off + l_w_slot;
+    let t_off = l_off + g_w;
+    let sum_off = t_off + t_w;
     MaskWidths {
         f_off,
         p_off,
         s_off,
         l_off,
         t_off,
-        total: t_off + t_w,
+        sum_off,
+        total: sum_off + g_w,
     }
 }
 
@@ -606,7 +632,7 @@ pub fn fill_random_pads(
         mark_block(&mut written, i.offset, pairs);
     }
     mark_block(&mut written, layout.s.offset, 1 + 2 * layout.cost_bits);
-    // G block: K-coefficients of ZC-F, ZC-P, ZC-S, ZC-L, ZC-T in both halves (STATEMENT.md
+    // G block: K-coefficients of ZC-F, ZC-P, ZC-S, ZC-G, ZC-T, SC-SUM in both halves (STATEMENT.md
     // "Masks and zero knowledge").
     let fb = log2_len(layout.v.len);
     let sb = log2_len(layout.s.len);

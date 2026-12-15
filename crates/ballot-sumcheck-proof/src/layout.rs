@@ -65,7 +65,7 @@ pub struct Layout {
     pub hi_bits: usize,
     pub cost_bits: usize,
     pub e: u8,
-    /// `R` block: `18ν·256` live entries, must be power-of-two aligned.
+    /// `R` block: `18ν·256` live entries, the unpadded prefix of `w`.
     pub r: Block,
     pub a: Block,
     pub v: Block,
@@ -82,7 +82,8 @@ pub struct Layout {
     /// Aligned random pad block (STATEMENT.md "Zero knowledge"): queries plus PCS
     /// opening points fit inside it.
     pub padw: Block,
-    /// `h`'s HT block at the address of `MU` (STATEMENT.md "Checks"). Live on the first 256.
+    /// `h`'s HT block in group space (`h` is indexed by pairs of `w` rows): offset
+    /// `mu.offset / 2`, 512 groups with the 256 table entries live (STATEMENT.md "Checks").
     pub ht: Block,
     /// `h`'s aligned random block (same rule as `PADW` for `h`).
     pub h_random: Block,
@@ -93,9 +94,10 @@ impl Layout {
     /// Builds the layout from a validated policy. Returns `Err` if a mode option is unsupported
     /// or the pad cannot fit the profile's queries and opening points.
     pub fn new(p: &StarkElectionParams, profile: Profile) -> Result<Self, LayoutError> {
-        // ZC-L's Libra mask has `4·log N + 1` coefficients, and `log N` is only known once
-        // the blocks are placed: build with a guess, rebuild with the real value when it
-        // was short (placing a larger G never shrinks N, so one rebuild settles it).
+        // ZC-G's and SC-SUM's Libra masks have `4·(log N − 1) + 1` coefficients each, and
+        // `log N` is only known once the blocks are placed: build with a guess, rebuild with
+        // the real value when it was short (a larger G never shrinks N, so one rebuild
+        // settles it).
         let mut l_w = 17usize;
         loop {
             let lay = Self::build(p, profile, l_w)?;
@@ -113,7 +115,7 @@ impl Layout {
         }
     }
 
-    /// The layout with ZC-L's mask sized for `l_w` variables (`new` picks `l_w`).
+    /// The layout with the group sumchecks' masks sized for `log N = l_w` (`new` picks it).
     fn build(p: &StarkElectionParams, profile: Profile, l_w: usize) -> Result<Self, LayoutError> {
         let nu = usize::from(p.wardens.nu);
         let theta = usize::from(p.wardens.theta);
@@ -129,8 +131,11 @@ impl Layout {
 
         let mut off = 0usize;
         let r_live = nu.saturating_mul(RANK).saturating_mul(D);
-        let r_len = pow2_ceil(r_live);
-        off = align_up(off, r_len);
+        // R is a plain prefix at offset 0 with no power-of-two rounding: no claim opens the
+        // R block as a whole (ZC-G and SC-SUM use the prefix of its live groups, the
+        // linear map its 256-aligned sub-blocks), and rounding it alone would push N to
+        // 2·R at ν ∈ {9, …, 16}.
+        let r_len = r_live;
         let r = Block {
             offset: off,
             live: r_live,
@@ -194,18 +199,21 @@ impl Layout {
         };
         off = s.offset + s.len;
 
-        // MU: 256 live entries, 512 slots. HT (for h) sits at MU's address.
+        // MU: 256 live multiplicities in a 512-slot block, placed on a 1024 boundary with the
+        // next 512 slots left random: `h` is indexed by pairs of `w` rows, so the HT block of
+        // `h` (256 live table entries) is the 512-group block at `mu.offset / 2` and keeps a
+        // pad past its live entries.
         let mu_len = 512usize;
         let mu_live = 256usize;
-        off = align_up(off, mu_len);
+        off = align_up(off, 2 * mu_len);
         let mu = Block {
             offset: off,
             live: mu_live,
             len: mu_len,
         };
-        off = mu.offset + mu.len;
+        off = mu.offset + 2 * mu_len;
         let ht = Block {
-            offset: mu.offset,
+            offset: mu.offset / 2,
             live: mu_live,
             len: mu_len,
         };
@@ -219,9 +227,10 @@ impl Layout {
             0
         };
         let sb = bitlen(s_len.saturating_sub(1) as u64);
-        // One K-pair per Libra coefficient of the five zero-checks (`ballot::mask_widths`);
-        // ZC-L runs over all `l_w = log N` variables, ZC-T over 9.
-        let g_live = 2 * (4 * fb + 1 + 4 * pb + 1 + 4 * sb + 1 + 4 * l_w + 1 + 4 * 9 + 1);
+        // One K-pair per Libra coefficient of the six sumchecks (`ballot::mask_widths`);
+        // ZC-G and SC-SUM run over the `l_w − 1` group variables, ZC-T over 9.
+        let g_w = 4 * l_w.saturating_sub(1) + 1;
+        let g_live = 2 * (4 * fb + 1 + 4 * pb + 1 + 4 * sb + 1 + 2 * g_w + 4 * 9 + 1);
         // One pad row past the live mask coefficients: the block's σ claim is masked.
         let g_len = pow2_ceil(g_live.saturating_add(1));
         off = align_up(off, g_len);
@@ -256,9 +265,10 @@ impl Layout {
         if pad_len < pad_min {
             return Err(LayoutError::PadTooSmall);
         }
-        // Every block opened at a point needs at least one pad past the live entries.
+        // Every block opened at a point needs at least one pad past the live entries; R is
+        // never opened as a block.
         let opened: Vec<Block> = {
-            let mut bs = vec![r, a, v, s, mu, g];
+            let mut bs = vec![a, v, s, mu, g];
             bs.extend_from_slice(&vlo);
             bs.extend_from_slice(&vhi);
             bs.extend(p2);
@@ -388,20 +398,18 @@ mod tests {
                 "{}: N must be power of two",
                 profile.name
             );
-            assert!(
-                lay.r.len.is_power_of_two(),
-                "{}: R.len is power of two",
-                profile.name
-            );
+            assert_eq!(lay.r.len, lay.r.live, "{}: R is unpadded", profile.name);
+            assert_eq!(lay.r.len % 256, 0, "{}: R sub-blocks aligned", profile.name);
             assert_eq!(lay.r.offset, 0, "{}: R starts at zero", profile.name);
             assert!(lay.padw.len >= profile.w_reveals() + 2);
-            // `HT` sits at the address of `MU` (STATEMENT.md "Checks").
-            assert_eq!(lay.ht.offset, lay.mu.offset);
+            // `HT` is the group-space block at half of `MU`'s address (STATEMENT.md "Checks").
+            assert_eq!(lay.ht.offset, lay.mu.offset / 2);
+            assert_eq!(lay.ht.offset % lay.ht.len, 0);
         }
     }
 
-    /// "Choose exactly one of four" at ν = 16: N = 2^18, so ZC-L's mask needs 73 K-slots
-    /// and the G block must grow past 256 (a fixed `4·17 + 1` reservation overflowed it).
+    /// "Choose exactly one of four" at ν = 16: the G block must hold ZC-L's `4·log N + 1`
+    /// mask coefficients (a fixed `4·17 + 1` reservation once overflowed it at N = 2^18).
     #[test]
     fn g_block_fits_the_masks_at_nu16_small_mode() {
         use wardens_ballot::mode::BallotMode;
@@ -419,7 +427,7 @@ mod tests {
         };
         let f = fixture_with_census(16, 9, mode, 20, 6, 6, 2);
         let lay = Layout::new(&f.policy, B16).unwrap();
-        assert_eq!(lay.n, 1 << 18);
+        assert_eq!(lay.n, 1 << 17);
         let widths = crate::claims::widths_for(&lay, &f.policy.mode);
         assert!(
             widths.total <= lay.g.len / 2,

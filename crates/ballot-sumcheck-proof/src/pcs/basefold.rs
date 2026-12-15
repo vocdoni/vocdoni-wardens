@@ -27,7 +27,7 @@ use super::merkle::{
 };
 use super::{Pcs, PcsError, Point, column_shape};
 use crate::config::{Backend, Challenger, Commitment, Profile};
-use crate::field::{F, K};
+use crate::field::{F, K, wipe_f, wipe_k};
 use crate::linear::mobius_k;
 use crate::mle::{eq_closed_form, eq_table, evaluate_f_at_k, mobius};
 
@@ -80,10 +80,19 @@ pub struct BasefoldPcs {
 }
 
 /// One committed round: the hypercube columns (for the sumcheck) and their codeword tree.
+/// The columns are wiped on drop; the codeword inside p3's tree is not reachable.
 pub struct ProverData {
     columns: Vec<Vec<F>>,
     log_n: usize,
     tree: BaseTree,
+}
+
+impl Drop for ProverData {
+    fn drop(&mut self) {
+        for c in self.columns.iter_mut() {
+            wipe_f(c);
+        }
+    }
 }
 
 /// The Basefold opening (STATEMENT.md "PCS backends" §Basefold).
@@ -261,9 +270,13 @@ impl Pcs for BasefoldPcs {
                     ch.observe_algebra_element(v);
                 }
                 let r: K = ch.sample_algebra_element();
-                f_table = fold_table(&f_table, r);
+                let next_table = fold_table(&f_table, r);
+                wipe_k(&mut f_table);
+                f_table = next_table;
                 w_table = fold_table(&w_table, r);
-                f_code = fold_codeword(&f_code, cur_shift, cur_log_l, r);
+                let next_code = fold_codeword(&f_code, cur_shift, cur_log_l, r);
+                wipe_k(&mut f_code);
+                f_code = next_code;
                 cur_shift = cur_shift.square();
                 cur_log_l -= 1;
                 rs.push(r);
@@ -301,6 +314,8 @@ impl Pcs for BasefoldPcs {
             }
         }
 
+        wipe_k(&mut f_table);
+        wipe_k(&mut f_code);
         let pow_witness = ch.grind(self.profile.query_pow_bits);
         let log_m0 = log_l0 - k0;
         let indices: Vec<usize> = (0..self.profile.num_queries)

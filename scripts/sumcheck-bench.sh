@@ -197,8 +197,8 @@ Every prover targets the same statement and the same proximity dial. The STARK u
 Plonky3's `P16x4` FRI profile (46 queries, log blowup 4, 16-bit query PoW): 100.18 proven
 Johnson bits at its own trace shape (log height ≈ 10). The sumcheck's `B16` profiles keep
 that rate, query count and PoW for every backend and `B4` is the low-blowup dial (log
-blowup 2, 93 queries); FRI's batched opening covers eleven base columns at one point `ζ`
-and the multilinear backends open five at the collapse point, on a flat witness of length
+blowup 2, 93 queries); FRI's batched opening covers ten base columns at one point `ζ`
+and the multilinear backends open four at the collapse point, on a flat witness of length
 `N ∈ {2^15, 2^17}`. FRI's proven Johnson bits sit at ≈ 96.6
 (B16) and ≈ 97.9 (B4) at `N = 2^15` because the LDR commit-phase line count grows with
 `N`; conjectured bits are ≈ 197. Basefold, Ligero and WHIR are accounted with the same
@@ -208,32 +208,30 @@ the assumptions behind each backend's figure.
 
 ## Reading the numbers
 
-Proof size is the PCS's. WHIR is the smallest at both sizes (88 KB and 102 KB at `B16`,
-about six times under the STARK; the domain halves per round, later rounds draw fewer
+Proof size is the PCS's. WHIR is the smallest at both sizes (83 KB and 93 KB at `B16`,
+about seven times under the STARK; the domain halves per round, later rounds draw fewer
 queries, and queried values fold into the next sumcheck instead of being re-opened).
 Basefold sits under p3's FRI at the same rate (the same fold schedule without the
-quotient batching, and five opened columns instead of eleven). Ligero is the largest
-sumcheck proof (two row-length `K` vectors in the clear plus `m` symbols per opened
-column, growing with `N`): its `B4` proof at ν = 16 is two thirds of the STARK's. Every
-backend stays under the STARK at either ν, from 1.5× (`ligero-b4`, ν = 16) to 6.6×.
+quotient batching, and four opened columns instead of ten). Ligero is the largest
+sumcheck proof at ν = 16 (two row-length `K` vectors in the clear plus `m` symbols per
+opened column, growing with `N`), still 2.3 times under the STARK at `B4`. Every backend
+stays between 2.3 and 7 times under the STARK at either ν.
 
-Prover time and peak RSS follow the committed data. The multilinear backends bind the
-linear claims with one cheap sumcheck and open five columns at its point, while FRI
-needs the univariate decomposition and six more committed columns, so at the same rate
-Basefold is 1.2 to 1.6 times faster than FRI, WHIR 1.8 to 2.1 and Ligero 2.9 to 3.3.
-`B4` encodes every column at blowup 4 and `B16` at blowup 16, so `B4` is three to four
-times faster and leaner at the cost of twice the queries. At `B4` all three multilinear
-backends prove faster than the STARK at both sizes: Ligero in well under half its time,
-WHIR in about three quarters, Basefold by a small margin (749 ms against 794 ms at
-ν = 16), at the STARK's memory (141 to 160 MB against 148 MB at ν = 16). At `B16` only
-Ligero at ν = 5 is faster than the STARK, by a small margin; the blowup-16 codeword of
-the flat witness dominates everything else, and FRI at `B16` needs twelve times the
-STARK's memory. FRI is the slowest sumcheck prover at `B4` and at `B16` for ν = 16.
+Prover time and peak RSS follow the committed data: the unpadded `R` prefix keeps `N` at
+2^17 for ν = 16, `h` is one column, the multilinear backends bind the linear claims with
+one cheap sumcheck and open four columns at its point, while FRI needs the univariate
+decomposition and six more committed columns. At `B4` every backend proves faster than
+the STARK at both sizes: Ligero in under a quarter of its time, WHIR in about 40 percent,
+Basefold in about half, FRI in 75 percent, the multilinear three at half the STARK's
+memory (63 to 71 MB against 147 MB at ν = 16). At `B16` Ligero is 1.7 to 2.3 times faster
+than the STARK and WHIR is level with it (200 ms against 216 ms at ν = 5, 782 ms against
+766 ms at ν = 16); Basefold and FRI at `B16` are 1.4 to 2.1 times slower, and FRI at `B16`
+needs six times the STARK's memory. FRI is the slowest sumcheck prover at both rates.
 
-Verification stays in the milliseconds for every backend: within a millisecond of the
-STARK at ν = 5 and 1.2 to 2.4 times slower at ν = 16. The multilinear backends verify
-faster than FRI at the same rate (five opened columns, no round 3); among them Ligero,
-which evaluates two row-length polynomials at every opened position, is the slowest.
+Verification stays in the milliseconds for every backend: at ν = 5 the multilinear
+backends verify in 2.0 to 3.0 ms, under the STARK's 3.1 ms, and FRI in 3.4 to 3.9 ms; at
+ν = 16 every backend is 1.25 to 2.4 times slower than the STARK's 3.6 ms, the multilinear
+ones faster than FRI (four opened columns, no round 3).
 
 Caveat. Neither prover is constant time; both are proofs of concept. The sumcheck
 prover is not wired into the protocol, the hub, the wardens, the SDK or

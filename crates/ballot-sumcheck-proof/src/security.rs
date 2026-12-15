@@ -1,7 +1,7 @@
 //! Security bits per profile and backend (STATEMENT.md "Profiles"). Test-only.
 //!
-//! FRI is computed with `p3-security`'s `fri` module: one `TwoAdicFriPcs` opens eleven base
-//! columns at a single point `ζ`, so `max_combo = 1` and `num_batched_functions = 11`;
+//! FRI is computed with `p3-security`'s `fri` module: one `TwoAdicFriPcs` opens ten base
+//! columns at a single point `ζ`, so `max_combo = 1` and `num_batched_functions = 10`;
 //! `log_trace_length` is `log N` on the natural domain. Field terms (sumcheck and batching)
 //! are bounded by `terms / |K|` with `|K| = p² ≈ 2^128`, so `modulus_bits = 128`.
 //!
@@ -56,15 +56,15 @@ fn regime(p: Profile) -> FriRegime {
 
 /// `InstanceShape` the crate uses: `K` is the challenge field with `|K| ≈ 2^128`,
 /// `collision_resistance = 128` (Blake3 truncated to 32 bytes, as the STARK).
-/// `num_batched_functions = 11` counts the base columns the single PCS batches at `ζ`:
-/// `w`, `R_0`, `R_1`, `h_0`, `h_1`, `q_0`, `q_1`, `g_0`, `g_1`, `s_0`, `s_1` (the two
-/// `s` columns pin `deg g ≤ N − 2` under the degree gate, STATEMENT.md "Checks" §U-LIN).
+/// `num_batched_functions = 10` counts the base columns the single PCS batches at `ζ`:
+/// `w`, `R_0`, `R_1`, `h`, `q_0`, `q_1`, `g_0`, `g_1`, `s_0`, `s_1` (the two `s` columns
+/// pin `deg g ≤ N − 2` under the degree gate, STATEMENT.md "Checks" §U-LIN).
 fn shape(log_n: usize) -> InstanceShape {
     InstanceShape {
         log_trace_length: log_n,
         modulus_bits: 128,
         collision_resistance: 128,
-        num_batched_functions: 11,
+        num_batched_functions: 10,
     }
 }
 

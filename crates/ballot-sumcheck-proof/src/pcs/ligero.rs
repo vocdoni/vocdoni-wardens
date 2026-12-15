@@ -25,12 +25,12 @@ use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use super::merkle::{
-    BaseTree, LayerOpening, Trees, coset_evals_base, coset_point, coset_shift, eval_coeffs,
-    leaf_value, powers,
+    BaseTree, LayerOpening, Trees, coset_evals_base, coset_evals_ext, coset_shift, leaf_value,
+    powers,
 };
 use super::{Pcs, PcsError, Point, column_shape};
 use crate::config::{Backend, Challenger, Commitment, Profile};
-use crate::field::{F, K};
+use crate::field::{F, K, wipe_f};
 use crate::mle::{evaluate_f_at_k, mobius};
 
 /// Test-only tamper of the prover: commits or absorbs data that is Merkle- and
@@ -81,12 +81,24 @@ pub struct LigeroPcs {
 }
 
 /// One committed round: the hypercube columns, their padded coefficient rows and the tree.
+/// Columns and rows are wiped on drop; the codewords inside p3's tree are not reachable.
 pub struct ProverData {
     columns: Vec<Vec<F>>,
     /// `rows[col][r]`: `ℓ'` coefficients (data then pad).
     rows: Vec<Vec<Vec<F>>>,
     log_n: usize,
     tree: BaseTree,
+}
+
+impl Drop for ProverData {
+    fn drop(&mut self) {
+        for c in self.columns.iter_mut() {
+            wipe_f(c);
+        }
+        for row in self.rows.iter_mut().flatten() {
+            wipe_f(row);
+        }
+    }
 }
 
 /// The Ligero opening (STATEMENT.md "PCS backends" §Ligero).
@@ -386,10 +398,13 @@ impl Pcs for LigeroPcs {
                 opening,
             )?);
         }
+        // The codewords of `u_eval` and `u_prox` on the whole domain with one DFT each,
+        // instead of Horner at every opened position.
+        let e_eval = coset_evals_ext(&proof.u_eval, sh.log_code, shift);
+        let e_prox = coset_evals_ext(&proof.u_prox, sh.log_code, shift);
         for (q, &p) in positions.iter().enumerate() {
-            let x = K::from(coset_point(shift, sh.log_code, p));
-            let want_eval = eval_coeffs(&proof.u_eval, x);
-            let want_prox = eval_coeffs(&proof.u_prox, x);
+            let want_eval = e_eval.get(p).copied().ok_or(PcsError::Verify("position"))?;
+            let want_prox = e_prox.get(p).copied().ok_or(PcsError::Verify("position"))?;
             let mut got_eval = K::ZERO;
             let mut got_prox = K::ZERO;
             let mut flat_col = 0usize;

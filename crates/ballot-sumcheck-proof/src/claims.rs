@@ -312,41 +312,69 @@ pub fn _prefix_mle_sanity(z: &[K], len: usize) -> K {
 }
 
 /// Build the ordered lists of U-LIN claims on `w` and on `h` (STATEMENT.md "Checks").
-/// The `h` list contains the two ZC-L/ZC-T column claims and the lookup-sum MultiPrefix.
-#[allow(clippy::too_many_arguments)]
-pub fn build_h_claims(layout: &Layout, zc_l: &ZcRecord, zc_t: &ZcRecord) -> Vec<HClaim> {
+/// `σ` with `bit` appended as the top variable: the half of the `h` column (`0` the base
+/// parts, `1` the `u` parts) at group point `σ`.
+pub fn h_half_point(sigma: &[K], bit: K) -> Vec<K> {
+    let mut z = sigma.to_vec();
+    z.push(bit);
+    z
+}
+
+/// `bit` prepended to `σ` as the low variable: the even (`0`) or odd (`1`) row of each pair
+/// at group point `σ`.
+pub fn pair_point(bit: K, sigma: &[K]) -> Vec<K> {
+    let mut z = Vec::with_capacity(sigma.len() + 1);
+    z.push(bit);
+    z.extend_from_slice(sigma);
+    z
+}
+
+/// The `h` list: the base and `u` halves of `h` at the ZC-G, ZC-T and SC-SUM points, and the
+/// HT sum `Σ_v ht_v = S` as one MultiPrefix over both halves (STATEMENT.md "Checks" §SC-SUM).
+pub fn build_h_claims(
+    layout: &Layout,
+    zc_g: &ZcRecord,
+    zc_t: &ZcRecord,
+    sc_sum: &ZcRecord,
+    lookup_sum: K,
+) -> Vec<HClaim> {
     let log_n = layout.n.trailing_zeros() as usize;
+    let half = layout.n / 2;
+    let u = k_unit();
     let mut out = Vec::new();
-    // ZC-L final eval of the h column at σ_L.
-    out.push(HClaim::Point {
-        z: zc_l.sigma.clone(),
-        value: zc_l.final_evals.first().copied().unwrap_or(K::ZERO),
-    });
-    // ZC-T final eval of the ht column at (σ_T, prefix(HT)).
-    if let Some(ht) = zc_t.columns.first().copied() {
-        let z = full_point_z(&zc_t.sigma, ht, log_n);
-        let value = zc_t.final_evals.first().copied().unwrap_or(K::ZERO);
-        out.push(HClaim::Point { z, value });
+    for rec in [zc_g, sc_sum] {
+        for (bit, idx) in [(K::ZERO, 0usize), (K::ONE, 1)] {
+            out.push(HClaim::Point {
+                z: h_half_point(&rec.sigma, bit),
+                value: rec.final_evals.get(idx).copied().unwrap_or(K::ZERO),
+            });
+        }
     }
-    // Lookup sum: Σ_live_R h − Σ_HT_256 ht = 0 as one MultiPrefix (STATEMENT.md "Checks" §Lookup sum).
-    let ht_offset = layout.mu.offset;
-    let ht_log_len = layout.mu.len.trailing_zeros() as usize;
+    // ZC-T: the HT block of `h` is the group-space block `layout.ht`.
+    for (bit, idx) in [(K::ZERO, 0usize), (K::ONE, 1)] {
+        let z = h_half_point(&full_point_z(&zc_t.sigma, layout.ht, log_n - 1), bit);
+        out.push(HClaim::Point {
+            z,
+            value: zc_t.final_evals.get(idx).copied().unwrap_or(K::ZERO),
+        });
+    }
+    let ht_log_len = layout.ht.len.trailing_zeros() as usize;
     out.push(HClaim::MultiPrefix {
         parts: vec![
             PrefixPart {
-                block_offset: layout.r.offset,
-                log_len: layout.r.len.trailing_zeros() as usize,
-                len: layout.r.live,
+                block_offset: layout.ht.offset,
+                log_len: ht_log_len,
+                len: layout.ht.live,
                 coeff: K::ONE,
             },
             PrefixPart {
-                block_offset: ht_offset,
+                block_offset: half + layout.ht.offset,
                 log_len: ht_log_len,
-                len: 256,
-                coeff: -K::ONE,
+                len: layout.ht.live,
+                coeff: u,
             },
         ],
-        value: K::ZERO,
+        value: lookup_sum,
     });
     out
 }
@@ -362,8 +390,9 @@ pub fn build_claims(
     zc_f: &ZcRecord,
     zc_p: Option<&ZcRecord>,
     zc_s: &ZcRecord,
-    zc_l: &ZcRecord,
+    zc_g: &ZcRecord,
     zc_t: &ZcRecord,
+    sc_sum: &ZcRecord,
 ) -> Vec<WClaim> {
     let log_n = layout.n.trailing_zeros() as usize;
     let g_off = layout.g.offset;
@@ -414,28 +443,30 @@ pub fn build_claims(
         entries: g_sum_entries(zc_s.mask_s, d, g_off, g_half, s_base_k),
         value: zc_s.mask_sum,
     });
-    // ZC-L: w column claim at σ_L (Eval), plus g(σ) and G_S Sparse claims on the G block.
+    // ZC-G and SC-SUM: the even and odd rows of each pair at σ (columns 2 and 3), plus
+    // g(σ) and G_S Sparse claims on the G block.
     let widths = widths_for(layout, mode);
-    out.push(WClaim::Point {
-        z: zc_l.sigma.clone(),
-        value: zc_l.final_evals.get(1).copied().unwrap_or(K::ZERO),
-    });
-    out.push(WClaim::Sparse {
-        entries: g_sigma_entries(&zc_l.sigma, d, g_off, g_half, widths.l_off),
-        value: zc_l.g_at_sigma,
-    });
-    out.push(WClaim::Sparse {
-        entries: g_sum_entries(zc_l.mask_s, d, g_off, g_half, widths.l_off),
-        value: zc_l.mask_sum,
-    });
-    // ZC-T: w column claim at (σ_T, prefix(MU)) (BlockEval), plus g(σ) and G_S.
-    if let Some(mu_block) = zc_t.columns.get(1).copied() {
-        let z = full_point_z(&zc_t.sigma, mu_block, log_n);
-        out.push(WClaim::Point {
-            z,
-            value: zc_t.final_evals.get(1).copied().unwrap_or(K::ZERO),
+    for (rec, base_k) in [(zc_g, widths.l_off), (sc_sum, widths.sum_off)] {
+        for (bit, idx) in [(K::ZERO, 2usize), (K::ONE, 3)] {
+            out.push(WClaim::Point {
+                z: pair_point(bit, &rec.sigma),
+                value: rec.final_evals.get(idx).copied().unwrap_or(K::ZERO),
+            });
+        }
+        out.push(WClaim::Sparse {
+            entries: g_sigma_entries(&rec.sigma, d, g_off, g_half, base_k),
+            value: rec.g_at_sigma,
+        });
+        out.push(WClaim::Sparse {
+            entries: g_sum_entries(rec.mask_s, d, g_off, g_half, base_k),
+            value: rec.mask_sum,
         });
     }
+    // ZC-T: the MU column at (σ_T, prefix(MU)) (column 2), plus g(σ) and G_S.
+    out.push(WClaim::Point {
+        z: full_point_z(&zc_t.sigma, layout.mu, log_n),
+        value: zc_t.final_evals.get(2).copied().unwrap_or(K::ZERO),
+    });
     out.push(WClaim::Sparse {
         entries: g_sigma_entries(&zc_t.sigma, d, g_off, g_half, widths.t_off),
         value: zc_t.g_at_sigma,
@@ -541,9 +572,8 @@ pub fn zc_s_column_blocks(layout: &Layout) -> Vec<Block> {
     vec![layout.s]
 }
 
-/// Full-domain "block" placeholder: offset 0, length N (STATEMENT.md "Checks" §ZC-L). Used
-/// for the two columns `[h, w]` of ZC-L so `full_point_z` degenerates to `sigma` with no
-/// prefix bits.
+/// Full-domain "block" placeholder: offset 0, length N (STATEMENT.md "Checks"), so
+/// `full_point_z` degenerates to `sigma` with no prefix bits.
 pub fn full_n_block(layout: &Layout) -> Block {
     Block {
         offset: 0,
@@ -552,8 +582,8 @@ pub fn full_n_block(layout: &Layout) -> Block {
     }
 }
 
-/// ZC-T columns: HT and MU blocks (same address, length 512). The verifier evaluates the
-/// public table `T` separately and does not treat it as a U-LIN claim.
+/// ZC-T's `w` column: the MU block. The `h` halves and the public table `T` are not
+/// blocks of `w`.
 pub fn zc_t_column_blocks(layout: &Layout) -> Vec<Block> {
-    vec![layout.ht, layout.mu]
+    vec![layout.mu]
 }

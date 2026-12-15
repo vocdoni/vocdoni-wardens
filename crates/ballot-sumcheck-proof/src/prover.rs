@@ -11,19 +11,20 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use crate::ballot::{
-    BALLOT_ZC_DEGREE, BallotMasks, ZC_T_S, ZcFShape, fill_ballot_blocks, fill_ballot_masks,
-    fill_random_pads, zc_f_act, zc_f_closure, zc_p_act, zc_p_closure, zc_s_act, zc_s_closure,
+    BALLOT_ZC_DEGREE, BallotMasks, ZC_G_DEGREE, ZC_T_S, ZcFShape, fill_ballot_blocks,
+    fill_ballot_masks, fill_random_pads, zc_f_act, zc_f_closure, zc_p_act, zc_p_closure, zc_s_act,
+    zc_s_closure,
 };
 use crate::claims::{
     ZcRecord, build_claims, mask_k_offsets, zc_f_column_blocks, zc_p_column_blocks,
     zc_s_column_blocks,
 };
 use crate::config::{B16, Profile};
-use crate::field::{F, K, fp_to_f, i8_to_f};
+use crate::field::{F, K, fp_to_f, i8_to_f, wipe_f, wipe_k};
 use crate::layout::{Block, Layout, LayoutError};
 use crate::linear::{c_over_n, e_w_coeffs, qg_decomposition};
 use crate::linmap::{log_y, tabulate_m_rho, y_tilde_at};
-use crate::lookup::{TABLE_LEN, invert_denominators, table as lookup_table};
+use crate::lookup::{TABLE_LEN, table as lookup_table};
 use crate::mle::{inv_mobius, mobius};
 use crate::pcs::fri::FriPcs;
 use crate::pcs::merkle::{fold_table, round_poly};
@@ -134,7 +135,7 @@ type TamperFn = Box<dyn Fn(&mut [F], &Layout)>;
 thread_local! {
     static TAMPER: core::cell::RefCell<Option<TamperFn>> =
         const { core::cell::RefCell::new(None) };
-    static H_TAMPER: core::cell::RefCell<Option<TamperFn>> =
+    static H_TAMPER: core::cell::RefCell<Option<HTamperFn>> =
         const { core::cell::RefCell::new(None) };
     static QG_SHIFT: core::cell::RefCell<K> = const { core::cell::RefCell::new(K::ZERO) };
 }
@@ -152,11 +153,14 @@ pub fn with_tamper<R>(f_t: TamperFn, body: impl FnOnce() -> R) -> R {
     body()
 }
 
-/// Runs `body` with a tamper hook that lets a test mutate `h_0` and `h_1` after the honest
-/// fill and before commit_2 (STATEMENT.md "Tests"). The hook receives one slice, with
-/// `h_0` in the first half and `h_1` in the second.
+/// Test-only hook on the `h` column after the honest fill and before `commit_h`: it gets the
+/// column (base parts of group `g` at `g` and `N/2 + g`), the layout, `w` and `α`.
 #[cfg(test)]
-pub fn with_h_tamper<R>(f_t: TamperFn, body: impl FnOnce() -> R) -> R {
+pub type HTamperFn = Box<dyn Fn(&mut [F], &Layout, &[F], K)>;
+
+/// Runs `body` with an `h` tamper hook (STATEMENT.md "Tests").
+#[cfg(test)]
+pub fn with_h_tamper<R>(f_t: HTamperFn, body: impl FnOnce() -> R) -> R {
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -206,15 +210,15 @@ fn apply_qg_shift(c: K) -> K {
 }
 
 #[cfg(test)]
-fn apply_h_tamper(h_vec: &mut [F], layout: &Layout) {
+fn apply_h_tamper(h_vec: &mut [F], layout: &Layout, w_vec: &[F], alpha: K) {
     H_TAMPER.with(|c| {
         if let Some(ref f) = *c.borrow() {
-            f(h_vec, layout);
+            f(h_vec, layout, w_vec, alpha);
         }
     });
 }
 #[cfg(not(test))]
-fn apply_h_tamper(_h_vec: &mut [F], _layout: &Layout) {}
+fn apply_h_tamper(_h_vec: &mut [F], _layout: &Layout, _w_vec: &[F], _alpha: K) {}
 
 impl<P: Pcs> Prover<P> {
     /// The backend's `B16` profile, the STARK's own FRI dial (STATEMENT.md "Profiles").
@@ -328,19 +332,21 @@ impl<P: Pcs> Prover<P> {
         }
         tp.observe_commitment(&commit_w);
 
-        // Absorb all five mask sums (STATEMENT.md "Transcript"): F, (P), S, L, T.
+        // Absorb all six mask sums (STATEMENT.md "Transcript"): F, (P), S, G, T, SUM.
         let g_s_f = masks.zc_f.sum();
         let g_s_p = masks.zc_p.as_ref().map(|m| m.sum());
         let g_s_s = masks.zc_s.sum();
-        let g_s_l = masks.zc_l.sum();
+        let g_s_g = masks.zc_g.sum();
         let g_s_t = masks.zc_t.sum();
+        let g_s_sum = masks.sc_sum.sum();
         tp.observe_k(g_s_f);
         if let Some(gs) = g_s_p {
             tp.observe_k(gs);
         }
         tp.observe_k(g_s_s);
-        tp.observe_k(g_s_l);
+        tp.observe_k(g_s_g);
         tp.observe_k(g_s_t);
+        tp.observe_k(g_s_sum);
         let ly = log_y(&self.layout);
         let rho: Vec<K> = tp.sample_k_vec(ly);
 
@@ -352,29 +358,19 @@ impl<P: Pcs> Prover<P> {
         // α comes after the three ballot zero-checks (STATEMENT.md "Transcript"). Then h is
         // computed and committed as round 2.
         let alpha: K = tp.sample_k();
-        let (mut h0_vec, mut h1_vec) = build_h_columns(&self.layout, &w_vec, alpha, &mut rng)?;
-        {
-            // Test-only hook: lets a kill/negative test tamper h before commit_2. The slice is
-            // `h_0 || h_1` (concatenation); the index passed is the h index, not the base-pair
-            // offset.
-            let mut both: Vec<F> = Vec::with_capacity(h0_vec.len() + h1_vec.len());
-            both.extend_from_slice(&h0_vec);
-            both.extend_from_slice(&h1_vec);
-            apply_h_tamper(&mut both, &self.layout);
-            h0_vec = both.get(..big_n).unwrap_or(&[]).to_vec();
-            h1_vec = both.get(big_n..).unwrap_or(&[]).to_vec();
-        }
-        let (commit_h, pd_h) = pcs.commit(&[&h0_vec, &h1_vec])?;
+        let mut hcol = build_h_column(&self.layout, &w_vec, alpha, &mut rng)?;
+        // Test-only hook: lets a kill/negative test tamper h before commit_h.
+        apply_h_tamper(&mut hcol, &self.layout, &w_vec, alpha);
+        let (commit_h, pd_h) = pcs.commit(&[&hcol])?;
         tp.observe_commitment(&commit_h);
 
-        // ZC-L on the full domain, ZC-T on the HT block.
-        let zc_l_rec = run_zc_l(
+        // ZC-G over the pairs, ZC-T on the HT block, then the lookup sum SC-SUM.
+        let zc_g_rec = run_zc_g(
             &self.layout,
             &self.params.mode,
             &masks,
             &w_vec,
-            &h0_vec,
-            &h1_vec,
+            &hcol,
             alpha,
             &mut tp,
         )?;
@@ -383,8 +379,16 @@ impl<P: Pcs> Prover<P> {
             &self.params.mode,
             &masks,
             &w_vec,
-            &h0_vec,
-            &h1_vec,
+            &hcol,
+            alpha,
+            &mut tp,
+        )?;
+        let (sc_sum_rec, lookup_sum) = run_sc_sum(
+            &self.layout,
+            &self.params.mode,
+            &masks,
+            &w_vec,
+            &hcol,
             alpha,
             &mut tp,
         )?;
@@ -403,8 +407,9 @@ impl<P: Pcs> Prover<P> {
         let zc_f_record = zc_f_rec.as_record();
         let zc_p_record = zc_p_rec.as_ref().map(|r| r.as_record());
         let zc_s_record = zc_s_rec.as_record();
-        let zc_l_record = zc_l_rec.as_record();
+        let zc_g_record = zc_g_rec.as_record();
         let zc_t_record = zc_t_rec.as_record();
+        let sc_sum_record = sc_sum_rec.as_record();
         let w_claims = build_claims(
             &self.layout,
             &self.params.mode,
@@ -412,10 +417,17 @@ impl<P: Pcs> Prover<P> {
             &zc_f_record,
             zc_p_record.as_ref(),
             &zc_s_record,
-            &zc_l_record,
+            &zc_g_record,
             &zc_t_record,
+            &sc_sum_record,
         );
-        let h_claims = crate::claims::build_h_claims(&self.layout, &zc_l_record, &zc_t_record);
+        let h_claims = crate::claims::build_h_claims(
+            &self.layout,
+            &zc_g_record,
+            &zc_t_record,
+            &sc_sum_record,
+            lookup_sum,
+        );
         let gammas_w: Vec<K> = (0..w_claims.len()).map(|_| tp.sample_k()).collect();
         let gammas_h: Vec<K> = (0..h_claims.len()).map(|_| tp.sample_k()).collect();
 
@@ -456,16 +468,9 @@ impl<P: Pcs> Prover<P> {
             tp.label(b"collapse");
             let u = k_unit();
             let to_k = |v: &[F]| v.iter().copied().map(K::from).collect::<Vec<K>>();
-            let mut cols: [Vec<K>; 5] = [
-                to_k(&w_vec),
-                to_k(&h0_vec),
-                to_k(&h1_vec),
-                to_k(&r0_vec),
-                to_k(&r1_vec),
-            ];
-            let w_h1: Vec<K> = w_h_vec.iter().map(|x| *x * u).collect();
+            let mut cols: [Vec<K>; 4] = [to_k(&w_vec), to_k(&hcol), to_k(&r0_vec), to_k(&r1_vec)];
             let w_r1: Vec<K> = w_r.iter().map(|x| *x * u).collect();
-            let mut wts: [Vec<K>; 5] = [w_w, w_h_vec, w_h1, w_r, w_r1];
+            let mut wts: [Vec<K>; 4] = [w_w, w_h_vec, w_r, w_r1];
             let mut r_point: Vec<K> = Vec::with_capacity(log_n);
             let mut rounds_flat: Vec<WireK> = Vec::with_capacity(3 * log_n);
             for _ in 0..log_n {
@@ -481,7 +486,9 @@ impl<P: Pcs> Prover<P> {
                 }
                 let r: K = tp.sample_k();
                 for c in cols.iter_mut() {
-                    *c = fold_table(c, r);
+                    let next = fold_table(c, r);
+                    wipe_k(c);
+                    *c = next;
                 }
                 for wt in wts.iter_mut() {
                     *wt = fold_table(wt, r);
@@ -494,18 +501,21 @@ impl<P: Pcs> Prover<P> {
                     .copied()
                     .unwrap_or(K::ZERO)
             };
-            let (y_w, y_h0, y_h1, y_r0, y_r1) = (ev(0), ev(1), ev(2), ev(3), ev(4));
+            let (y_w, y_h, y_r0, y_r1) = (ev(0), ev(1), ev(2), ev(3));
+            for c in cols.iter_mut() {
+                wipe_k(c);
+            }
             let point = Point::Multilinear(r_point);
             let (opened, pcs_opening) = pcs.open(&[&pd_w, &pd_h], &point, tp.inner())?;
             let flat: Vec<K> = opened.into_iter().flatten().collect();
-            if flat != vec![y_w, y_r0, y_r1, y_h0, y_h1] {
+            if flat != vec![y_w, y_r0, y_r1, y_h] {
                 return Err(ProveError::Ulin(
                     "collapse evaluations differ from the opening",
                 ));
             }
             (
                 [y_w, y_r0, y_r1],
-                [y_h0, y_h1],
+                [y_h],
                 Binding::Multilinear { rounds_flat },
                 pcs_opening,
             )
@@ -522,15 +532,8 @@ impl<P: Pcs> Prover<P> {
                 .zip(p_r1_coeffs_f.iter())
                 .map(|(a, b)| K::from(*a) + k_unit() * K::from(*b))
                 .collect();
-            let p_h0_coeffs =
-                crate::linear::mobius_k(&h0_vec.iter().copied().map(K::from).collect::<Vec<_>>());
-            let p_h1_coeffs =
-                crate::linear::mobius_k(&h1_vec.iter().copied().map(K::from).collect::<Vec<_>>());
-            let p_h_coeffs: Vec<K> = p_h0_coeffs
-                .iter()
-                .zip(p_h1_coeffs.iter())
-                .map(|(a, b)| *a + k_unit() * *b)
-                .collect();
+            let p_h_coeffs =
+                crate::linear::mobius_k(&hcol.iter().copied().map(K::from).collect::<Vec<_>>());
 
             let (q_coeffs, g_coeffs, s_coeffs, c_g) = qg_decomposition(
                 &[&e_ww, &e_wh, &e_wr],
@@ -569,14 +572,13 @@ impl<P: Pcs> Prover<P> {
             let r1_vals = iter.next().unwrap_or_default();
             let r2_vals = iter.next().unwrap_or_default();
             let qg_vals = iter.next().unwrap_or_default();
-            if r1_vals.len() != 3 || r2_vals.len() != 2 || qg_vals.len() != 6 {
+            if r1_vals.len() != 3 || r2_vals.len() != 1 || qg_vals.len() != 6 {
                 return Err(ProveError::Ulin("unexpected opened-value shape"));
             }
             let p_w_z = r1_vals.first().copied().unwrap_or(K::ZERO);
             let p_r0_z = r1_vals.get(1).copied().unwrap_or(K::ZERO);
             let p_r1_z = r1_vals.get(2).copied().unwrap_or(K::ZERO);
-            let p_h0_z = r2_vals.first().copied().unwrap_or(K::ZERO);
-            let p_h1_z = r2_vals.get(1).copied().unwrap_or(K::ZERO);
+            let p_h_z = r2_vals.first().copied().unwrap_or(K::ZERO);
             let qv0 = qg_vals.first().copied().unwrap_or(K::ZERO);
             let qv1 = qg_vals.get(1).copied().unwrap_or(K::ZERO);
             let qv2 = qg_vals.get(2).copied().unwrap_or(K::ZERO);
@@ -588,15 +590,10 @@ impl<P: Pcs> Prover<P> {
                 opened_qg: [qv0, qv1, qv2, qv3, qv4, qv5].map(WireK::from_k),
                 g_top: WireK::from_k(c_g),
             };
-            (
-                [p_w_z, p_r0_z, p_r1_z],
-                [p_h0_z, p_h1_z],
-                binding,
-                pcs_opening,
-            )
+            ([p_w_z, p_r0_z, p_r1_z], [p_h_z], binding, pcs_opening)
         };
 
-        // Wire-encode all five zero-checks and their mask sums (F, (P), S, L, T).
+        // Wire-encode all six sumchecks and their mask sums (F, (P), S, G, T, SUM).
         let mut zero_checks: Vec<WireZeroCheck> = Vec::new();
         let mut mask_sums: Vec<WireK> = Vec::new();
         zero_checks.push(to_wire(&zc_f_rec));
@@ -607,10 +604,12 @@ impl<P: Pcs> Prover<P> {
         }
         zero_checks.push(to_wire(&zc_s_rec));
         mask_sums.push(WireK::from_k(zc_s_rec.mask_sum));
-        zero_checks.push(to_wire(&zc_l_rec));
-        mask_sums.push(WireK::from_k(zc_l_rec.mask_sum));
+        zero_checks.push(to_wire(&zc_g_rec));
+        mask_sums.push(WireK::from_k(zc_g_rec.mask_sum));
         zero_checks.push(to_wire(&zc_t_rec));
         mask_sums.push(WireK::from_k(zc_t_rec.mask_sum));
+        zero_checks.push(to_wire(&sc_sum_rec));
+        mask_sums.push(WireK::from_k(sc_sum_rec.mask_sum));
 
         let proof: Proof<P> = Proof {
             commit_w,
@@ -622,30 +621,15 @@ impl<P: Pcs> Prover<P> {
             zero_checks,
             mask_sums,
             delta_r: WireK::from_k(delta_r),
-            roots: vec![],
+            lookup_sum: WireK::from_k(lookup_sum),
         };
         // The base-field secret columns are cleared before they drop (STATEMENT.md "Zero
         // knowledge"); the K-valued sumcheck tables derived from them are not.
-        for v in [
-            &mut w_vec,
-            &mut r0_vec,
-            &mut r1_vec,
-            &mut h0_vec,
-            &mut h1_vec,
-        ] {
+        for v in [&mut w_vec, &mut r0_vec, &mut r1_vec, &mut hcol] {
             wipe_f(v);
         }
         Ok(encode_proof(self.profile, &proof)?)
     }
-}
-
-/// Overwrites a base-field buffer with zeros; `black_box` keeps the stores from being
-/// optimised away (Goldilocks does not implement `Zeroize`).
-fn wipe_f(v: &mut [F]) {
-    for x in v.iter_mut() {
-        *x = F::ZERO;
-    }
-    core::hint::black_box(&*v);
 }
 
 /// Wire form of a ZC record (STATEMENT.md "Proof format"): round polynomials flattened
@@ -823,164 +807,171 @@ fn run_zc_p(
     }))
 }
 
-/// Build the two base columns of `h = h_0 + u·h_1` (STATEMENT.md "Checks"). `h` is live on
-/// the R prefix (`1/(α − w_x)`) and on HT (`mu_v/(α − T_v)` for the 256-entry table at MU's
-/// address). Every other cell gets a fresh K sample so the committed polynomial reveals
-/// nothing about live rows. A zero denominator aborts with `ProveError::Ulin`.
-fn build_h_columns(
+/// Build the `h` column (STATEMENT.md "Checks" §ZC-G, §ZC-T, §SC-SUM). `h` is indexed by
+/// pairs of `w` rows: group `g < 18ν·128` holds `1/((α − w_{2g})(α − w_{2g+1}))`, the HT
+/// block of groups (`layout.ht`) holds `mu_v/(α − T_v)` on its first 256 entries, and every
+/// other group is a fresh `K` sample so each reveal of `h̃` hits a random slot. The `K` value
+/// of group `g` is stored as base parts at `g` and `N/2 + g`, so `h` is one base column. A
+/// zero denominator aborts with `ProveError::Ulin`.
+fn build_h_column(
     layout: &Layout,
     w_vec: &[F],
     alpha: K,
     rng: &mut StdRng,
-) -> Result<(Vec<F>, Vec<F>), ProveError> {
+) -> Result<Vec<F>, ProveError> {
     use rand::RngExt;
     let big_n = layout.n;
-    let mut h = vec![K::ZERO; big_n];
-    // R prefix: h_x = 1/(α − w_x).
-    let r_off = layout.r.offset;
-    let r_live = layout.r.live;
-    let r_slice = w_vec.get(r_off..r_off + r_live).unwrap_or(&[]);
-    let inv_r = invert_denominators(alpha, r_slice).map_err(|_| ProveError::Ulin("zero α−w"))?;
-    for (i, v) in inv_r.into_iter().enumerate() {
-        if let Some(cell) = h.get_mut(r_off + i) {
+    let half = big_n / 2;
+    let mut hk = vec![K::ZERO; half];
+    // R groups: one inverse per pair, batch-inverted.
+    let groups = layout.r.live / 2;
+    let mut denoms = Vec::with_capacity(groups);
+    for g in 0..groups {
+        let a = K::from(w_vec.get(2 * g).copied().unwrap_or(F::ZERO));
+        let b = K::from(w_vec.get(2 * g + 1).copied().unwrap_or(F::ZERO));
+        let d = (alpha - a) * (alpha - b);
+        if d == K::ZERO {
+            return Err(ProveError::Ulin("zero α−w"));
+        }
+        denoms.push(d);
+    }
+    for (g, v) in batch_invert(&denoms)?.into_iter().enumerate() {
+        if let Some(cell) = hk.get_mut(g) {
             *cell = v;
         }
     }
-    // HT: ht_v = mu_v / (α − T_v) on the first 256 slots of MU's address.
+    // HT: ht_v = mu_v / (α − T_v) on the first 256 groups of the HT block.
     let t_table = lookup_table();
     let mut denoms_t = Vec::with_capacity(TABLE_LEN);
     for v in 0..TABLE_LEN {
-        let tv = t_table.get(v).copied().unwrap_or(K::ZERO);
-        let d = alpha - tv;
+        let d = alpha - t_table.get(v).copied().unwrap_or(K::ZERO);
         if d == K::ZERO {
             return Err(ProveError::Ulin("zero α−T"));
         }
         denoms_t.push(d);
     }
-    // Batch-invert the 256 denominators.
-    let mut prefix = Vec::with_capacity(TABLE_LEN);
-    let mut acc = K::ONE;
-    for d in &denoms_t {
-        prefix.push(acc);
-        acc *= *d;
-    }
-    let mut inv_acc = acc.try_inverse().ok_or(ProveError::Ulin("zero α−T"))?;
-    let mut inv_t = vec![K::ZERO; TABLE_LEN];
-    for i in (0..TABLE_LEN).rev() {
-        let d = denoms_t.get(i).copied().unwrap_or(K::ONE);
-        let p = prefix.get(i).copied().unwrap_or(K::ONE);
-        if let Some(cell) = inv_t.get_mut(i) {
-            *cell = inv_acc * p;
-        }
-        inv_acc *= d;
-    }
-    let ht_off = layout.mu.offset;
-    for v in 0..TABLE_LEN {
-        let mu_v = w_vec.get(ht_off + v).copied().unwrap_or(F::ZERO);
-        let ht_v = K::from(mu_v) * inv_t.get(v).copied().unwrap_or(K::ZERO);
-        if let Some(cell) = h.get_mut(ht_off + v) {
-            *cell = ht_v;
+    let inv_t = batch_invert(&denoms_t)?;
+    let ht_off = layout.ht.offset;
+    for (v, inv) in inv_t.into_iter().enumerate() {
+        let mu_v = w_vec.get(layout.mu.offset + v).copied().unwrap_or(F::ZERO);
+        if let Some(cell) = hk.get_mut(ht_off + v) {
+            *cell = K::from(mu_v) * inv;
         }
     }
-    // Every other cell: fresh K sample so each reveal of `h̃` hits a random slot.
-    let r_end = r_off + layout.r.len;
-    let ht_end = ht_off + layout.mu.len;
-    for (addr, cell) in h.iter_mut().enumerate() {
-        let in_r_live = addr >= r_off && addr < r_off + r_live;
-        let in_ht_live = addr >= ht_off && addr < ht_off + TABLE_LEN;
-        if !in_r_live && !in_ht_live {
-            // R pad, HT pad, every outside-block cell: random K.
-            *cell = {
-                let a = rng.random::<F>();
-                let b = rng.random::<F>();
-                crate::field::base_to_k(a, b)
-            };
+    // Every other group: fresh K sample.
+    for (g, cell) in hk.iter_mut().enumerate() {
+        let live_r = g < groups;
+        let live_ht = g >= ht_off && g < ht_off + TABLE_LEN;
+        if !live_r && !live_ht {
+            *cell = crate::field::base_to_k(rng.random::<F>(), rng.random::<F>());
         }
-        let _ = (r_end, ht_end);
     }
-    // Split into two base halves, then clear the K vector (the LogUp inverses are secret;
-    // STATEMENT.md "Zero knowledge").
-    let mut h0 = Vec::with_capacity(big_n);
-    let mut h1 = Vec::with_capacity(big_n);
-    for v in &h {
+    // Split into the two base halves of one column, then clear the K vector (the LogUp
+    // inverses are secret; STATEMENT.md "Zero knowledge").
+    let mut hcol = vec![F::ZERO; big_n];
+    for (g, v) in hk.iter().enumerate() {
         let (a, b) = crate::field::k_to_base(*v);
-        h0.push(a);
-        h1.push(b);
+        if let Some(cell) = hcol.get_mut(g) {
+            *cell = a;
+        }
+        if let Some(cell) = hcol.get_mut(half + g) {
+            *cell = b;
+        }
     }
-    for x in h.iter_mut() {
-        *x = K::ZERO;
-    }
-    core::hint::black_box(&h);
-    Ok((h0, h1))
+    wipe_k(&mut hk);
+    Ok(hcol)
 }
 
-/// ZC-L: `act_R · (h · (α − w) − 1) = 0` over the full `log N` hypercube (STATEMENT.md
-/// "Checks" §ZC-L).
-#[allow(clippy::too_many_arguments)]
-fn run_zc_l(
+/// Montgomery batch inversion of nonzero `K` values.
+fn batch_invert(d: &[K]) -> Result<Vec<K>, ProveError> {
+    let mut prefix = Vec::with_capacity(d.len());
+    let mut acc = K::ONE;
+    for x in d {
+        prefix.push(acc);
+        acc *= *x;
+    }
+    let mut inv_acc = acc
+        .try_inverse()
+        .ok_or(ProveError::Ulin("zero denominator"))?;
+    let mut out = vec![K::ZERO; d.len()];
+    for i in (0..d.len()).rev() {
+        let x = d.get(i).copied().unwrap_or(K::ONE);
+        let p = prefix.get(i).copied().unwrap_or(K::ONE);
+        if let Some(cell) = out.get_mut(i) {
+            *cell = inv_acc * p;
+        }
+        inv_acc *= x;
+    }
+    Ok(out)
+}
+
+/// The four group columns of ZC-G and SC-SUM as `K` tables over the `log N − 1` group
+/// variables (`[h_lo, h_hi, w_even, w_odd]`), with the activity prefix of the live R groups.
+fn group_columns(layout: &Layout, w_vec: &[F], hcol: &[F]) -> (Vec<Vec<K>>, Vec<K>, usize) {
+    let half = layout.n / 2;
+    let s = half.trailing_zeros() as usize;
+    let col = |f: &dyn Fn(usize) -> F| -> Vec<K> { (0..half).map(|g| K::from(f(g))).collect() };
+    let h_lo = col(&|g| hcol.get(g).copied().unwrap_or(F::ZERO));
+    let h_hi = col(&|g| hcol.get(half + g).copied().unwrap_or(F::ZERO));
+    let w_e = col(&|g| w_vec.get(2 * g).copied().unwrap_or(F::ZERO));
+    let w_o = col(&|g| w_vec.get(2 * g + 1).copied().unwrap_or(F::ZERO));
+    let act: Vec<K> = crate::mle::prefix_indicator(layout.r.live / 2, s)
+        .into_iter()
+        .map(K::from)
+        .collect();
+    (vec![h_lo, h_hi, w_e, w_o], act, s)
+}
+
+/// ZC-G: `act_G · ((h_lo + u·h_hi)·(α − w_even)·(α − w_odd) − 1) = 0` over the `log N − 1`
+/// group variables (STATEMENT.md "Checks" §ZC-G): every live pair's inverse is right.
+fn run_zc_g(
     layout: &Layout,
     mode: &wardens_ballot::mode::BallotMode,
     masks: &BallotMasks,
     w_vec: &[F],
-    h0: &[F],
-    h1: &[F],
+    hcol: &[F],
     alpha: K,
     tp: &mut Transcript,
 ) -> Result<ZcCompleteRecord, ProveError> {
-    let log_n = layout.n.trailing_zeros() as usize;
-    let big_n = layout.n;
-    // h column as a K table (combined on the fly).
-    let h_col: Vec<K> = (0..big_n)
-        .map(|i| {
-            let a = h0.get(i).copied().unwrap_or(F::ZERO);
-            let b = h1.get(i).copied().unwrap_or(F::ZERO);
-            K::from(a) + k_unit() * K::from(b)
-        })
-        .collect();
-    let w_col: Vec<K> = (0..big_n)
-        .map(|i| K::from(w_vec.get(i).copied().unwrap_or(F::ZERO)))
-        .collect();
-    let act_f = crate::mle::prefix_indicator(layout.r.live, log_n);
-    let act_k: Vec<K> = act_f.into_iter().map(K::from).collect();
-    tp.label(b"ZC-L");
-    let tau: Vec<K> = tp.sample_k_vec(log_n);
+    let (cols, act_k, s) = group_columns(layout, w_vec, hcol);
+    tp.label(b"ZC-G");
+    let tau: Vec<K> = tp.sample_k_vec(s);
     let gamma: K = tp.sample_k();
     let lambda: K = tp.sample_k();
-    let (mask_sum, mask_s) = (masks.zc_l.sum(), masks.zc_l.s);
-    let active = crate::groups::on("ZC-L");
+    let (mask_sum, mask_s) = (masks.zc_g.sum(), masks.zc_g.s);
+    let active = crate::groups::on("ZC-G");
+    let u = k_unit();
     let closure = move |c: &[K]| -> Vec<K> {
         if !active {
             return vec![K::ZERO];
         }
-        let h = c.first().copied().unwrap_or(K::ZERO);
-        let w = c.get(1).copied().unwrap_or(K::ZERO);
-        vec![h * (alpha - w) - K::ONE]
+        let h = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
+        let w_e = c.get(2).copied().unwrap_or(K::ZERO);
+        let w_o = c.get(3).copied().unwrap_or(K::ZERO);
+        vec![h * (alpha - w_e) * (alpha - w_o) - K::ONE]
     };
     let (zp, sigma) = zerocheck::prove(
-        vec![h_col, w_col],
+        cols,
         &act_k,
         &tau,
         gamma,
         closure,
         1,
-        BALLOT_ZC_DEGREE,
+        ZC_G_DEGREE,
         lambda,
-        masks.zc_l.clone(),
+        masks.zc_g.clone(),
         tp,
-        b"ZC-L-sc",
+        b"ZC-G-sc",
     );
     for e in &zp.final_evals {
         tp.observe_k(*e);
     }
-    let g_at_sigma = masks.zc_l.evaluate(&sigma);
+    let g_at_sigma = masks.zc_g.evaluate(&sigma);
     Ok(ZcCompleteRecord {
         sigma,
         final_evals: zp.final_evals.clone(),
         mask_sum,
-        columns: vec![
-            crate::claims::full_n_block(layout),
-            crate::claims::full_n_block(layout),
-        ],
+        columns: vec![],
         mask_base_k: crate::claims::widths_for(layout, mode).l_off,
         mask_s,
         sumcheck_final_value: zp.sumcheck.final_value,
@@ -989,38 +980,104 @@ fn run_zc_l(
     })
 }
 
-/// ZC-T: `act_T · (ht · (α − T) − mu) = 0` over the 9-variable HT block (STATEMENT.md
-/// "Checks" §ZC-T). `T` is public; final_eval[2] is T̃(σ_T) (verifier recomputes it).
-#[allow(clippy::too_many_arguments)]
+/// SC-SUM: `Σ_g act_G(g)·(h_lo + u·h_hi)(g)·(2α − w_even(g) − w_odd(g)) = S` with
+/// `S = Σ_v ht_v` (STATEMENT.md "Checks" §SC-SUM): the two LogUp terms of a pair share its
+/// inverse. `S` goes on the transcript before the sumcheck and is the value of the HT
+/// prefix claim on `h`.
+fn run_sc_sum(
+    layout: &Layout,
+    mode: &wardens_ballot::mode::BallotMode,
+    masks: &BallotMasks,
+    w_vec: &[F],
+    hcol: &[F],
+    alpha: K,
+    tp: &mut Transcript,
+) -> Result<(ZcCompleteRecord, K), ProveError> {
+    let (cols, act_k, s) = group_columns(layout, w_vec, hcol);
+    let half = layout.n / 2;
+    let u = k_unit();
+    let ht_off = layout.ht.offset;
+    let lookup_sum: K = (0..TABLE_LEN)
+        .map(|v| {
+            K::from(hcol.get(ht_off + v).copied().unwrap_or(F::ZERO))
+                + u * K::from(hcol.get(half + ht_off + v).copied().unwrap_or(F::ZERO))
+        })
+        .sum();
+    tp.label(b"SC-SUM");
+    tp.observe_k(lookup_sum);
+    let gamma: K = tp.sample_k();
+    let lambda: K = tp.sample_k();
+    let (mask_sum, mask_s) = (masks.sc_sum.sum(), masks.sc_sum.s);
+    let active = crate::groups::on("SC-SUM");
+    let closure = move |c: &[K]| -> Vec<K> {
+        if !active {
+            return vec![K::ZERO];
+        }
+        let h = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
+        let w_e = c.get(2).copied().unwrap_or(K::ZERO);
+        let w_o = c.get(3).copied().unwrap_or(K::ZERO);
+        vec![h * (alpha.double() - w_e - w_o)]
+    };
+    let claim_base = if active { lookup_sum } else { K::ZERO };
+    let (zp, sigma) = zerocheck::prove_sum(
+        cols,
+        &act_k,
+        s,
+        gamma,
+        closure,
+        1,
+        BALLOT_ZC_DEGREE,
+        lambda,
+        masks.sc_sum.clone(),
+        claim_base,
+        tp,
+        b"SC-SUM-sc",
+    );
+    for e in &zp.final_evals {
+        tp.observe_k(*e);
+    }
+    let g_at_sigma = masks.sc_sum.evaluate(&sigma);
+    Ok((
+        ZcCompleteRecord {
+            sigma,
+            final_evals: zp.final_evals.clone(),
+            mask_sum,
+            columns: vec![],
+            mask_base_k: crate::claims::widths_for(layout, mode).sum_off,
+            mask_s,
+            sumcheck_final_value: zp.sumcheck.final_value,
+            g_at_sigma,
+            sumcheck: zp,
+        },
+        lookup_sum,
+    ))
+}
+
+/// ZC-T: `act_T · ((ht_lo + u·ht_hi)·(α − T) − mu) = 0` over the 9-variable HT block of `h`
+/// (STATEMENT.md "Checks" §ZC-T): columns `[ht_lo, ht_hi, mu, T]`, `T` public.
 fn run_zc_t(
     layout: &Layout,
     mode: &wardens_ballot::mode::BallotMode,
     masks: &BallotMasks,
     w_vec: &[F],
-    h0: &[F],
-    h1: &[F],
+    hcol: &[F],
     alpha: K,
     tp: &mut Transcript,
 ) -> Result<ZcCompleteRecord, ProveError> {
-    let ht_off = layout.mu.offset;
-    let block_len = layout.mu.len;
-    let ht_col: Vec<K> = (0..block_len)
-        .map(|i| {
-            let a = h0.get(ht_off + i).copied().unwrap_or(F::ZERO);
-            let b = h1.get(ht_off + i).copied().unwrap_or(F::ZERO);
-            K::from(a) + k_unit() * K::from(b)
-        })
-        .collect();
-    let mu_col: Vec<K> = (0..block_len)
-        .map(|i| K::from(w_vec.get(ht_off + i).copied().unwrap_or(F::ZERO)))
-        .collect();
+    let half = layout.n / 2;
+    let ht_off = layout.ht.offset;
+    let block_len = layout.ht.len;
+    let col =
+        |f: &dyn Fn(usize) -> F| -> Vec<K> { (0..block_len).map(|i| K::from(f(i))).collect() };
+    let ht_lo = col(&|i| hcol.get(ht_off + i).copied().unwrap_or(F::ZERO));
+    let ht_hi = col(&|i| hcol.get(half + ht_off + i).copied().unwrap_or(F::ZERO));
+    let mu_col = col(&|i| w_vec.get(layout.mu.offset + i).copied().unwrap_or(F::ZERO));
     // Public table column: first 256 entries from `lookup::table`, pad to 512 with the extra
-    // zero slot 255 repeated (STATEMENT.md "Checks" §Lookup).
+    // zero slot 255 repeated (STATEMENT.md "Checks" §ZC-T).
     let t_table = lookup_table();
-    let mut t_col: Vec<K> = Vec::with_capacity(block_len);
-    for i in 0..block_len {
-        t_col.push(t_table.get(i % TABLE_LEN).copied().unwrap_or(K::ZERO));
-    }
+    let t_col: Vec<K> = (0..block_len)
+        .map(|i| t_table.get(i % TABLE_LEN).copied().unwrap_or(K::ZERO))
+        .collect();
     let mut act_f = vec![F::ZERO; block_len];
     for cell in act_f.iter_mut().take(TABLE_LEN) {
         *cell = F::ONE;
@@ -1033,17 +1090,18 @@ fn run_zc_t(
     let lambda: K = tp.sample_k();
     let (mask_sum, mask_s) = (masks.zc_t.sum(), masks.zc_t.s);
     let active = crate::groups::on("ZC-T");
+    let u = k_unit();
     let closure = move |c: &[K]| -> Vec<K> {
         if !active {
             return vec![K::ZERO];
         }
-        let ht = c.first().copied().unwrap_or(K::ZERO);
-        let mu = c.get(1).copied().unwrap_or(K::ZERO);
-        let t = c.get(2).copied().unwrap_or(K::ZERO);
+        let ht = c.first().copied().unwrap_or(K::ZERO) + u * c.get(1).copied().unwrap_or(K::ZERO);
+        let mu = c.get(2).copied().unwrap_or(K::ZERO);
+        let t = c.get(3).copied().unwrap_or(K::ZERO);
         vec![ht * (alpha - t) - mu]
     };
     let (zp, sigma) = zerocheck::prove(
-        vec![ht_col, mu_col, t_col],
+        vec![ht_lo, ht_hi, mu_col, t_col],
         &act_k,
         &tau,
         gamma,
@@ -1063,7 +1121,7 @@ fn run_zc_t(
         sigma,
         final_evals: zp.final_evals.clone(),
         mask_sum,
-        columns: vec![layout.ht, layout.mu],
+        columns: crate::claims::zc_t_column_blocks(layout),
         mask_base_k: crate::claims::widths_for(layout, mode).t_off,
         mask_s,
         sumcheck_final_value: zp.sumcheck.final_value,
@@ -1377,8 +1435,8 @@ mod tests {
         }
     }
 
-    /// ν = 16 with a small mode: N = 2^18 and the G block must hold ZC-L's longer mask
-    /// (`Layout::new` sizes it from the real `log N`); an honest proof verifies.
+    /// ν = 16 with a small mode: the unpadded R prefix keeps N at 2^17 and the G block holds
+    /// ZC-L's mask (`Layout::new` sizes it from the real `log N`); an honest proof verifies.
     #[test]
     fn roundtrip_nu16_small_mode() {
         use crate::config::B4;
@@ -1395,7 +1453,7 @@ mod tests {
         };
         let f = fixture_with_census(16, 9, mode, 20, 6, 6, 2);
         let p = SumcheckProver::with_profile(f.policy.clone(), B4).unwrap();
-        assert_eq!(p.layout.n, 1 << 18);
+        assert_eq!(p.layout.n, 1 << 17);
         let (_, pkg, w) = f.ballot(0, &[0, 1, 0, 0], 1, &mut StdRng::seed_from_u64(3));
         let bytes = p.prove(&pkg, &w, 1).expect("prove");
         p.verify(&pkg, 1, &bytes)
@@ -1708,15 +1766,41 @@ mod tests {
         );
         assert!(matches!(
             p.verify(&pkg, 7, &bytes),
-            Err(VerifyError::IdentityFailed)
+            Err(VerifyError::ZeroCheck("SC-SUM"))
         ));
+    }
+
+    /// Hook on `h`: `ht_lo[0] += 1`, `ht_lo[1] −= 1` in the HT block keeps `S = Σ_HT ht`, so
+    /// only ZC-T's rows 0 and 1 refuse.
+    fn ht_pair_tamper() -> super::HTamperFn {
+        Box::new(|hv: &mut [F], l: &Layout, _w: &[F], _a: K| {
+            if let Some(cell) = hv.get_mut(l.ht.offset) {
+                *cell += F::ONE;
+            }
+            if let Some(cell) = hv.get_mut(l.ht.offset + 1) {
+                *cell -= F::ONE;
+            }
+        })
+    }
+
+    /// Hook on `h`: `h(0) += 1` and `h(1) −= f_0/f_1` with `f_g = 2α − w_{2g} − w_{2g+1}`,
+    /// so SC-SUM's pair sum is unchanged and only ZC-G's pair identities refuse.
+    fn zc_g_pair_tamper() -> super::HTamperFn {
+        Box::new(|hv: &mut [F], l: &Layout, wv: &[F], alpha: K| {
+            let half = l.n / 2;
+            let f = |g: usize| K::TWO * alpha - K::from(wv[2 * g]) - K::from(wv[2 * g + 1]);
+            let ratio = f(0) * f(1).inverse();
+            let (a, b) = crate::field::k_to_base(ratio);
+            hv[0] += F::ONE;
+            hv[1] -= a;
+            hv[half + 1] -= b;
+        })
     }
 
     #[test]
     fn neg_zc_t_sum_preserving_ht_tamper_is_refused() {
-        // The input of `kill_zc_t_group_off_passes_sum_preserving_ht_tamper` with ZC-T on:
-        // ht[0] += 1 and ht[1] −= 1 keep the lookup sum, so only ZC-T's
-        // `ht·(α − T) − mu` rows refuse (STATEMENT.md "Checks" §ZC-T).
+        // The input of `kill_zc_t_group_off_passes_sum_preserving_ht_tamper` with ZC-T on
+        // (STATEMENT.md "Checks" §ZC-T).
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
         let (_, pkg, w) = f.ballot(
@@ -1725,17 +1809,9 @@ mod tests {
             7,
             &mut StdRng::seed_from_u64(0xB3),
         );
-        let bytes = with_h_tamper(
-            tamper_hook(|hv, l| {
-                if let Some(cell) = hv.get_mut(l.mu.offset) {
-                    *cell += F::ONE;
-                }
-                if let Some(cell) = hv.get_mut(l.mu.offset + 1) {
-                    *cell -= F::ONE;
-                }
-            }),
-            || p.prove(&pkg, &w, 7).expect("prove with ht tamper"),
-        );
+        let bytes = with_h_tamper(ht_pair_tamper(), || {
+            p.prove(&pkg, &w, 7).expect("prove with ht tamper")
+        });
         assert!(matches!(
             p.verify(&pkg, 7, &bytes),
             Err(VerifyError::ZeroCheck("ZC-T"))
@@ -1743,9 +1819,10 @@ mod tests {
     }
 
     #[test]
-    fn neg_lookup_sum_mu_tampered_is_refused() {
-        // MU[idx] incremented before h is built, so ZC-T still holds (ht follows mu) and the
-        // U-LIN lookup sum Σ_R h − Σ_HT ht ≠ 0 refuses (STATEMENT.md "Checks" §U-LIN).
+    fn neg_sc_sum_mu_tampered_is_refused() {
+        // MU[idx] incremented before h is built, so ZC-T still holds (ht follows mu) and
+        // only SC-SUM, whose claimed S = Σ_HT ht no longer equals the pair sum, refuses
+        // (STATEMENT.md "Checks" §SC-SUM).
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
         let (_, pkg, w) = f.ballot(
@@ -1764,15 +1841,40 @@ mod tests {
         );
         assert!(matches!(
             p.verify(&pkg, 7, &bytes),
-            Err(VerifyError::IdentityFailed)
+            Err(VerifyError::ZeroCheck("SC-SUM"))
         ));
     }
 
     #[test]
-    fn neg_zc_l_h_tampered_is_refused() {
-        // The input of `kill_zc_l_group_off_passes_sum_preserving_h_tamper` with ZC-L on:
-        // h[0] += 1 and h[1] −= 1 on the R prefix keep the lookup sum, so only ZC-L's
-        // `h·(α − w) − 1` rows refuse (STATEMENT.md "Checks" §ZC-L).
+    fn kill_sc_sum_group_off_passes_mu_tamper() {
+        // Kill pair of `neg_sc_sum_mu_tampered_is_refused`: with SC-SUM off the same MU
+        // tamper verifies (ZC-T follows mu, the HT prefix claim takes the prover's S).
+        let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
+        let p = SumcheckProver::new(f.policy.clone()).unwrap();
+        let (_, pkg, w) = f.ballot(
+            0,
+            &[3, 1, 0, 2, 3, 3, 0, 1],
+            7,
+            &mut StdRng::seed_from_u64(0xB1),
+        );
+        crate::groups::with_disabled(&["SC-SUM"], || {
+            let bytes = with_tamper(
+                tamper_hook(|wv, l| {
+                    if let Some(cell) = wv.get_mut(l.mu.offset) {
+                        *cell += F::ONE;
+                    }
+                }),
+                || p.prove(&pkg, &w, 7).expect("prove with tampered MU"),
+            );
+            p.verify(&pkg, 7, &bytes)
+                .expect("verify accepts with SC-SUM off");
+        });
+    }
+
+    #[test]
+    fn neg_zc_g_pair_tamper_is_refused() {
+        // The input of `kill_zc_g_group_off_passes_sum_preserving_pair_tamper` with ZC-G on
+        // (STATEMENT.md "Checks" §ZC-G).
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
         let (_, pkg, w) = f.ballot(
@@ -1781,28 +1883,19 @@ mod tests {
             7,
             &mut StdRng::seed_from_u64(0xB2),
         );
-        let bytes = with_h_tamper(
-            tamper_hook(|hv, l| {
-                if let Some(cell) = hv.get_mut(l.r.offset) {
-                    *cell += F::ONE;
-                }
-                if let Some(cell) = hv.get_mut(l.r.offset + 1) {
-                    *cell -= F::ONE;
-                }
-            }),
-            || p.prove(&pkg, &w, 7).expect("prove with h tamper"),
-        );
+        let bytes = with_h_tamper(zc_g_pair_tamper(), || {
+            p.prove(&pkg, &w, 7).expect("prove with pair tamper")
+        });
         assert!(matches!(
             p.verify(&pkg, 7, &bytes),
-            Err(VerifyError::ZeroCheck("ZC-L"))
+            Err(VerifyError::ZeroCheck("ZC-G"))
         ));
     }
 
     #[test]
-    fn kill_zc_l_group_off_passes_sum_preserving_h_tamper() {
-        // Kill test for ZC-L: tamper h[0] += δ and h[1] −= δ on the R prefix so Σ_R h stays
-        // honest. ZC-L fails locally; the lookup sum does not. Group off → both sides
-        // return K::ZERO for the constraint and verify accepts.
+    fn kill_zc_g_group_off_passes_sum_preserving_pair_tamper() {
+        // Kill pair of `neg_zc_g_pair_tamper_is_refused`: with ZC-G off the pair-sum-preserving
+        // tamper verifies, so the refusal above comes from ZC-G alone.
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
         let (_, pkg, w) = f.ballot(
@@ -1811,27 +1904,19 @@ mod tests {
             7,
             &mut StdRng::seed_from_u64(0xC0),
         );
-        crate::groups::with_disabled(&["ZC-L"], || {
-            let bytes = with_h_tamper(
-                tamper_hook(|hv, l| {
-                    if let Some(cell) = hv.get_mut(l.r.offset) {
-                        *cell += F::ONE;
-                    }
-                    if let Some(cell) = hv.get_mut(l.r.offset + 1) {
-                        *cell -= F::ONE;
-                    }
-                }),
-                || p.prove(&pkg, &w, 7).expect("prove with ZC-L off"),
-            );
+        crate::groups::with_disabled(&["ZC-G"], || {
+            let bytes = with_h_tamper(zc_g_pair_tamper(), || {
+                p.prove(&pkg, &w, 7).expect("prove with ZC-G off")
+            });
             p.verify(&pkg, 7, &bytes)
-                .expect("verify accepts with ZC-L off");
+                .expect("verify accepts with ZC-G off");
         });
     }
 
     #[test]
     fn kill_zc_t_group_off_passes_sum_preserving_ht_tamper() {
-        // Kill test for ZC-T: tamper ht[0] += δ and ht[1] −= δ in the HT block so Σ_HT ht
-        // stays honest. ZC-T's local constraint fails at rows 0/1; the lookup sum does not.
+        // Kill pair of `neg_zc_t_sum_preserving_ht_tamper_is_refused`: with ZC-T off the
+        // S-preserving tamper verifies.
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
         let (_, pkg, w) = f.ballot(
@@ -1841,17 +1926,9 @@ mod tests {
             &mut StdRng::seed_from_u64(0xC1),
         );
         crate::groups::with_disabled(&["ZC-T"], || {
-            let bytes = with_h_tamper(
-                tamper_hook(|hv, l| {
-                    if let Some(cell) = hv.get_mut(l.mu.offset) {
-                        *cell += F::ONE;
-                    }
-                    if let Some(cell) = hv.get_mut(l.mu.offset + 1) {
-                        *cell -= F::ONE;
-                    }
-                }),
-                || p.prove(&pkg, &w, 7).expect("prove with ZC-T off"),
-            );
+            let bytes = with_h_tamper(ht_pair_tamper(), || {
+                p.prove(&pkg, &w, 7).expect("prove with ZC-T off")
+            });
             p.verify(&pkg, 7, &bytes)
                 .expect("verify accepts with ZC-T off");
         });

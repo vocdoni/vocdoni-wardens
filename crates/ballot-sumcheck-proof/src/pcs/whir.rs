@@ -30,7 +30,7 @@ use super::merkle::{
 };
 use super::{Pcs, PcsError, Point, column_shape, pow_point};
 use crate::config::{Backend, Challenger, Commitment, Profile};
-use crate::field::{F, K};
+use crate::field::{F, K, wipe_f, wipe_k};
 use crate::linear::mobius_k;
 use crate::mle::{eq_closed_form, eq_table, evaluate_f_at_k, mobius};
 
@@ -82,11 +82,20 @@ pub struct WhirPcs {
     trees: Trees,
 }
 
-/// One committed round: the hypercube columns and the codeword tree.
+/// One committed round: the hypercube columns and the codeword tree. The columns are wiped
+/// on drop; the codeword inside p3's tree is not reachable.
 pub struct ProverData {
     columns: Vec<Vec<F>>,
     log_n: usize,
     tree: BaseTree,
+}
+
+impl Drop for ProverData {
+    fn drop(&mut self) {
+        for c in self.columns.iter_mut() {
+            wipe_f(c);
+        }
+    }
 }
 
 /// The WHIR opening (STATEMENT.md "PCS backends" §WHIR).
@@ -278,9 +287,13 @@ impl Pcs for WhirPcs {
                     ch.observe_algebra_element(v);
                 }
                 let r: K = ch.sample_algebra_element();
-                table = fold_table(&table, r);
+                let next_table = fold_table(&table, r);
+                wipe_k(&mut table);
+                table = next_table;
                 w_table = fold_table(&w_table, r);
-                coeffs = fold_coeffs(&coeffs, r);
+                let next_coeffs = fold_coeffs(&coeffs, r);
+                wipe_k(&mut coeffs);
+                coeffs = next_coeffs;
                 rs.push(r);
                 sumcheck.push(h);
             }
@@ -372,6 +385,8 @@ impl Pcs for WhirPcs {
             cur_shift = cur_shift.square();
         }
 
+        wipe_k(&mut table);
+        wipe_k(&mut coeffs);
         Ok((
             opened,
             WhirProof {

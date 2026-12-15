@@ -5,8 +5,7 @@
 //!
 //! The `Proof` struct holds three Merkle commitments and the backend's typed opening, decoded
 //! under the same memory budget and re-encode check as the rest, plus the few field elements
-//! the verifier reads directly. A `roots` slot kept from the scaffolded shape holds auxiliary
-//! binding roots the test wire roundtrips without the full prover populating them.
+//! the verifier reads directly.
 
 use core::fmt;
 
@@ -114,16 +113,18 @@ pub struct Proof<P: Pcs> {
     /// Round-1 Merkle commitment (typed; postcard decodes into the same `Mmcs::Commitment`
     /// the verifier hands p3 directly).
     pub commit_w: Commitment,
-    /// Round-2 Merkle commitment: `(h_0, h_1)` (STATEMENT.md "Checks").
+    /// Round-2 Merkle commitment: `h`, one base column (STATEMENT.md "Checks").
     pub commit_h: Commitment,
-    /// Round-1 opened values at the point: `(w, R_0, R_1)` (STATEMENT.md "Masks and zero
-    /// knowledge"). `R = R_0 + u·R_1` is the uniform mask that keeps every PCS reveal hiding.
+    /// Round-1 opened values at the point: `(w, R_0, R_1)` (STATEMENT.md "Zero knowledge").
+    /// `R = R_0 + u·R_1` is the uniform mask that keeps every PCS reveal hiding.
     pub opened_round1: [WireK; 3],
-    /// Round-2 opened values at the point: `(h_0, h_1)` (STATEMENT.md "Checks").
-    pub opened_round2: [WireK; 2],
+    /// Round-2 opened value at the point: `h`, the base column of the pairwise LogUp inverses
+    /// (STATEMENT.md "Checks" §ZC-G).
+    pub opened_round2: [WireK; 1],
     /// The claim binding of the backend's kind (STATEMENT.md "Proof format").
     pub binding: Binding,
-    /// The backend's opening of all eleven columns at `ζ` (STATEMENT.md "PCS backends").
+    /// The backend's opening of every committed column at the point (STATEMENT.md "PCS
+    /// backends").
     pub pcs_opening: P::Proof,
     /// Flat round polynomials for zero-checks (STATEMENT.md "Proof format"). Empty in the
     /// current minimal proof; decoder refuses any length when the layout expects none.
@@ -132,8 +133,9 @@ pub struct Proof<P: Pcs> {
     pub mask_sums: Vec<WireK>,
     /// Mask reveal `δ_R` (STATEMENT.md "Zero knowledge").
     pub delta_r: WireK,
-    /// Reserved alternative binding slot kept for the fuller proof format.
-    pub roots: Vec<[u8; 32]>,
+    /// `S = Σ_v ht_v`, the claimed value of SC-SUM and of the HT prefix claim on `h`
+    /// (STATEMENT.md "Checks" §SC-SUM).
+    pub lookup_sum: WireK,
 }
 
 impl<P: Pcs> Proof<P> {
@@ -152,7 +154,7 @@ impl<P: Pcs> Proof<P> {
             .chain(self.opened_round2.iter())
             .chain(binding.iter())
             .chain(self.mask_sums.iter())
-            .chain(core::iter::once(&self.delta_r))
+            .chain([&self.delta_r, &self.lookup_sum])
             .chain(self.zero_checks.iter().flat_map(|zc| {
                 zc.rounds_flat
                     .iter()
@@ -177,7 +179,7 @@ impl<P: Pcs> fmt::Debug for Proof<P> {
             .field("zero_checks", &self.zero_checks.len())
             .field("mask_sums", &self.mask_sums.len())
             .field("delta_r", &self.delta_r)
-            .field("roots", &self.roots.len())
+            .field("lookup_sum", &self.lookup_sum)
             .finish_non_exhaustive()
     }
 }
@@ -265,7 +267,6 @@ pub struct ExpectedLengths {
     pub collapse_rounds: usize,
     pub zero_checks: usize,
     pub mask_sums: usize,
-    pub roots: usize,
     /// Per-ZC `s · (d + 1)` for `rounds_flat`, in order F, (P), S.
     pub rounds_per_zc: Vec<usize>,
     /// Per-ZC column count for `final_evals`, in order F, (P), S.
@@ -279,7 +280,6 @@ pub fn minimal_lengths() -> ExpectedLengths {
         collapse_rounds: 0,
         zero_checks: 0,
         mask_sums: 0,
-        roots: 0,
         rounds_per_zc: vec![],
         final_evals_per_zc: vec![],
     }
@@ -307,18 +307,21 @@ pub fn expected_lengths(
     }
     rounds_per_zc.push(sb * (d + 1));
     final_evals_per_zc.push(n_s_cols);
-    // ZC-L: `log N` rounds, two columns (h, w).
-    rounds_per_zc.push(log_n * (d + 1));
-    final_evals_per_zc.push(2);
-    // ZC-T: 9 rounds, three columns (ht, mu, T) — T is public but still a column slot.
+    // ZC-G: `log N − 1` rounds of degree `ZC_G_DEGREE`, four columns (h_lo, h_hi, w_even,
+    // w_odd).
+    rounds_per_zc.push((log_n - 1) * (crate::ballot::ZC_G_DEGREE + 1));
+    final_evals_per_zc.push(4);
+    // ZC-T: 9 rounds, four columns (ht_lo, ht_hi, mu, T) — T is public but still a slot.
     rounds_per_zc.push(crate::ballot::ZC_T_S * (d + 1));
-    final_evals_per_zc.push(3);
+    final_evals_per_zc.push(4);
+    // SC-SUM: `log N − 1` rounds, the four group columns again.
+    rounds_per_zc.push((log_n - 1) * (d + 1));
+    final_evals_per_zc.push(4);
     let zero_checks = rounds_per_zc.len();
     ExpectedLengths {
         collapse_rounds: 3 * log_n,
         zero_checks,
         mask_sums: zero_checks,
-        roots: 0,
         rounds_per_zc,
         final_evals_per_zc,
     }
@@ -354,13 +357,6 @@ pub fn check_lengths<P: Pcs>(
             what: "mask_sums",
             expected: expected.mask_sums,
             got: proof.mask_sums.len(),
-        });
-    }
-    if proof.roots.len() != expected.roots {
-        return Err(WireError::LengthMismatch {
-            what: "roots",
-            expected: expected.roots,
-            got: proof.roots.len(),
         });
     }
     for (i, zc) in proof.zero_checks.iter().enumerate() {
@@ -409,7 +405,7 @@ mod tests {
                 WireK { a: 11, b: 12 },
                 WireK { a: 13, b: 14 },
             ],
-            opened_round2: [WireK { a: 21, b: 22 }, WireK { a: 23, b: 24 }],
+            opened_round2: [WireK { a: 21, b: 22 }],
             binding: Binding::Univariate {
                 commit_qg: sample_commitment(),
                 opened_qg: [
@@ -426,7 +422,7 @@ mod tests {
             zero_checks: vec![],
             mask_sums: vec![],
             delta_r: WireK::default(),
-            roots: vec![],
+            lookup_sum: WireK { a: 25, b: 26 },
         }
     }
 

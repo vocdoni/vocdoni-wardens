@@ -543,7 +543,8 @@ fn zk_every_opened_block_has_a_pad() {
         let f = fixture_with_census(5, 3, mode, 10, 4, 4, 0xC0_02);
         for profile in crate::config::ALL_PROFILES {
             let lay = Layout::new(&f.policy, profile).expect(profile.name);
-            let mut blocks = vec![lay.r, lay.a, lay.v, lay.s, lay.mu, lay.g];
+            // R is never opened as one block, so it carries no pad.
+            let mut blocks = vec![lay.a, lay.v, lay.s, lay.mu, lay.g];
             blocks.extend(lay.vlo.iter().copied());
             blocks.extend(lay.vhi.iter().copied());
             blocks.extend(lay.p2);
@@ -687,9 +688,9 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
         &["kill_zc_s_group_off_passes_compensated_tamper"],
     ),
     (
-        "ZC-L",
-        &["neg_zc_l_h_tampered_is_refused"],
-        &["kill_zc_l_group_off_passes_sum_preserving_h_tamper"],
+        "ZC-G",
+        &["neg_zc_g_pair_tamper_is_refused"],
+        &["kill_zc_g_group_off_passes_sum_preserving_pair_tamper"],
     ),
     (
         "ZC-T",
@@ -717,12 +718,12 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
     ),
     ("U-LIN/DIF", &["neg_dif_copy_tampered"], &[]),
     (
-        "U-LIN/LOOKUP-SUM",
+        "SC-SUM",
         &[
             "neg_bal_coefficient_above_bound_is_refused",
-            "neg_lookup_sum_mu_tampered_is_refused",
+            "neg_sc_sum_mu_tampered_is_refused",
         ],
-        &[],
+        &["kill_sc_sum_group_off_passes_mu_tamper"],
     ),
     ("U-LIN/MAP", &["neg_map_shamir_coefficient_tampered"], &[]),
     (
@@ -800,7 +801,6 @@ const KILL_EXCEPTIONS: &[&str] = &[
     "U-LIN/BAL-MIN",
     "U-LIN/BAL-MAX",
     "U-LIN/DIF",
-    "U-LIN/LOOKUP-SUM",
     "U-LIN/MAP",
     "PCS",
 ];
@@ -815,8 +815,9 @@ fn every_check_has_neg_and_kill() {
         "ZC-F",
         "ZC-P",
         "ZC-S",
-        "ZC-L",
+        "ZC-G",
         "ZC-T",
+        "SC-SUM",
         "U-LIN",
         "U-LIN-DEG",
         "U-LIN-ML",
@@ -862,8 +863,9 @@ fn every_check_has_neg_and_kill() {
         "ZC-F",
         "ZC-P",
         "ZC-S",
-        "ZC-L",
+        "ZC-G",
         "ZC-T",
+        "SC-SUM",
         "U-LIN-DEG",
         "U-LIN-ML",
         "PCS",
