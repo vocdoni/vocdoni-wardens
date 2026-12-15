@@ -1,0 +1,43 @@
+[package]
+name = "ballot-sumcheck-proof"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+name = "ballot_sumcheck_proof"
+
+[dependencies]
+# Local references used by the native witness checks and public values; no dependency on
+# wardens-circuit (STATEMENT.md §Statement and §Public values describe what this crate mirrors).
+wardens-ballot = { workspace = true }
+wardens-crypto = { workspace = true }
+wardens-protocol = { workspace = true }
+# p3 crates for the Möbius-polynomial commitment and the challenger used as the transcript.
+p3-blake3 = { workspace = true }
+p3-challenger = { workspace = true }
+p3-commit = { workspace = true }
+p3-dft = { workspace = true }
+p3-field = { workspace = true }
+p3-fri = { workspace = true }
+p3-goldilocks = { workspace = true }
+p3-matrix = { workspace = true }
+p3-merkle-tree = { workspace = true }
+p3-symmetric = { workspace = true }
+# serialization and errors
+blake3 = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+rand = { workspace = true }
+getrandom = { workspace = true }
+
+[dev-dependencies]
+wardens-ballot = { workspace = true, features = ["testing"] }
+# examples/compare.rs only; the library has no dependency on wardens-circuit.
+wardens-circuit = { workspace = true }
+p3-security = { workspace = true }
+rand = { workspace = true }
