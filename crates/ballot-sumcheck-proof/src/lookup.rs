@@ -1,4 +1,4 @@
-//! The `R` range check as a LogUp lookup (STATEMENT.md "Lookup (ZC-L, ZC-T, lookup sum)").
+//! The `R` range check as a LogUp lookup (STATEMENT.md "Checks").
 //! `h = 1/(α − w)` on the `R` prefix; `ht = mu/(α − T)` on `HT` (256 live entries). The table
 //! `T` is the lift of `[−127, 127]` plus `0` at index 255 (as `T_range`).
 
@@ -7,10 +7,10 @@ use wardens_crypto::lattice::BOUND;
 
 use crate::field::{F, K, i8_to_f};
 
-/// Length of the lookup table (STATEMENT.md "Lookup"): 256 entries, placed at `HT`'s address.
+/// Length of the lookup table (STATEMENT.md "Checks"): 256 entries, placed at `HT`'s address.
 pub const TABLE_LEN: usize = 256;
 
-/// `T_v` for `v = 0..256` (STATEMENT.md "Lookup"). `v ∈ [0, 254]` carries the signed-lifted
+/// `T_v` for `v = 0..256` (STATEMENT.md "Checks"). `v ∈ [0, 254]` carries the signed-lifted
 /// integer `v − BOUND` (so `v = 0` → `−127`, `v = 254` → `127`, `v = 127` → `0`); `v = 255` is
 /// the extra zero slot (`T_range`). Returned as `K` ready for `ht_v = mu / (α − T_v)`.
 pub fn table() -> Vec<K> {
@@ -29,7 +29,7 @@ pub fn table() -> Vec<K> {
 
 /// Index of coefficient `c ∈ [−BOUND, BOUND]` in the table: `c + BOUND`. Slot 255 (the extra
 /// zero) is never written by the live R entries; a value outside `[−BOUND, BOUND]` returns
-/// `None`, which the caller turns into a soundness failure (STATEMENT.md "Lookup").
+/// `None`, which the caller turns into a soundness failure (STATEMENT.md "Checks").
 pub fn mu_index(c: i32) -> Option<usize> {
     let b = BOUND;
     if c < -b || c > b {
@@ -38,9 +38,9 @@ pub fn mu_index(c: i32) -> Option<usize> {
     usize::try_from(c + b).ok()
 }
 
-/// Batch-inverted `h_x = 1/(α − w_x)` on a slice. Panics on a zero denominator via `Err`.
-/// `h_x` is a `K` element (base + `u·base`), so it does not impl `Zeroize`; the caller clears
-/// it on drop with explicit `fill(K::ZERO)` in the prover.
+/// Batch-inverted `h_x = 1/(α − w_x)` on a slice; a zero denominator is an `Err`. `K` does
+/// not impl `Zeroize`; `prover::build_h_columns` overwrites the vector with zeros once it
+/// has split it into the two base columns.
 pub fn invert_denominators(alpha: K, w: &[F]) -> Result<Vec<K>, LookupError> {
     let mut denoms = Vec::with_capacity(w.len());
     for &wi in w {

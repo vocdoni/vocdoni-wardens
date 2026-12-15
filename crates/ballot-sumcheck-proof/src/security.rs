@@ -9,7 +9,8 @@
 //! Reed–Solomon proximity test at rate `ρ` passes a cheating prover with probability at most
 //! `α = (1 + 1/(2m))·√ρ` in the Johnson (list-decoding) regime (`p3_security::alpha_ldr_m`,
 //! BCHKS25 §4.2) and `ρ` under the random-words conjecture, so `t` queries with `pow` bits
-//! of grinding give `pow − t·log2(α)` bits. Basefold and Ligero test one rate; WHIR tests
+//! of grinding give `pow − t·log2(α)` bits. Basefold tests one rate, Ligero its real rate
+//! `(ℓ + t)/(ℓ·2^log_blowup)` with the `t` pad coefficients counted; WHIR tests
 //! round `i` at its own rate `ρ_i` with `t_i` queries and its own PoW, and the bound is the
 //! minimum over rounds (union bound). `m` is the one `best_ldr_m` picks for the FRI profile
 //! of the same rate. These are query-phase bounds under the correlated-agreement theorems
@@ -36,7 +37,7 @@ use crate::config::{
     ALL_PROFILES, B4, B16, BASEFOLD_B4, BASEFOLD_B16, Backend, LIGERO_B4, LIGERO_B16, Profile,
     WHIR_B4, WHIR_B16,
 };
-use crate::pcs::whir;
+use crate::pcs::{ligero, whir};
 
 const JOHNSON_FLOOR: f64 = 90.0;
 
@@ -113,6 +114,23 @@ fn conjectured_query_bits(log_inv_rate: usize, queries: usize, pow: usize) -> f6
     pow as f64 + (queries * log_inv_rate) as f64
 }
 
+/// The two query-phase figures at an arbitrary rate `ρ` (Ligero's `(ℓ + t)/(ℓ·2^lb)` is not
+/// a power of two).
+fn query_bits_at_rate(rho: f64, queries: usize, pow: usize, m: usize) -> (f64, f64) {
+    let alpha = (1.0 + 0.5 / m.max(1) as f64) * rho.sqrt();
+    (
+        pow as f64 - queries as f64 * rho.log2(),
+        pow as f64 - queries as f64 * alpha.log2(),
+    )
+}
+
+/// Ligero's real code rate: the row of `ℓ` data and `t` pad coefficients on a code of
+/// length `ℓ·2^log_blowup` (`ligero::shape`).
+fn ligero_rate(profile: Profile, log_n: usize) -> f64 {
+    let sh = ligero::shape(&profile, log_n).unwrap_or_else(|| panic!("{}", profile.label()));
+    sh.padded_len as f64 / (1u64 << sh.log_code) as f64
+}
+
 /// `(conjectured, Johnson)` query-phase bits of a non-FRI backend at `N = 2^log_n`.
 fn backend_bits(profile: Profile, log_n: usize) -> (f64, f64) {
     let (.., m) = bits_of(fri_twin(profile), log_n);
@@ -122,10 +140,13 @@ fn backend_bits(profile: Profile, log_n: usize) -> (f64, f64) {
             let (c, _, l, _) = bits_of(profile, log_n);
             (c, l)
         }
-        Backend::Basefold | Backend::Ligero => (
+        Backend::Basefold => (
             conjectured_query_bits(profile.log_blowup, profile.num_queries, pow),
             johnson_query_bits(profile.log_blowup, profile.num_queries, pow, m),
         ),
+        Backend::Ligero => {
+            query_bits_at_rate(ligero_rate(profile, log_n), profile.num_queries, pow, m)
+        }
         Backend::Whir => {
             let rounds = whir::rounds(&profile, log_n).unwrap_or_default();
             rounds.iter().fold((f64::MAX, f64::MAX), |(c, j), r| {
@@ -280,7 +301,7 @@ fn b4_query_count_clears_the_johnson_floor_and_is_monotone() {
 }
 
 /// Field terms (sumcheck, batching) are bounded by `terms / |K|`; with `|K| ≈ 2^128`,
-/// well under 1,500 total functionals (STATEMENT.md "Masks and zero knowledge") gives at
+/// well under 1,500 total functionals (STATEMENT.md "Zero knowledge") gives at
 /// least `128 − log2(1500) ≈ 117` bits of separation, far above the 100-bit floor.
 #[test]
 fn field_term_bits_meet_the_floor() {

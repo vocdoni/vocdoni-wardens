@@ -1,6 +1,6 @@
 //! Generic degree-`d` sumcheck over `{0,1}^s` (Xie et al. 2019, "Libra"). Each round sends the
 //! `d+1` evaluations of a `K` univariate; the verifier interpolates to the round challenge.
-//! The Libra mask of STATEMENT.md "Masks and zero knowledge": a random `g(x) = c_0 + Σ_i
+//! The Libra mask of STATEMENT.md "Zero knowledge": a random `g(x) = c_0 + Σ_i
 //! Σ_{k=1..d} c_{i,k} x_i^k` with `G = Σ_x g(x) = 2^s c_0 + 2^{s-1} Σ_{i,k} c_{i,k}`; the
 //! zero-check runs on `f + λ·g` with claim `λ·G`.
 
@@ -149,7 +149,7 @@ pub fn verify(
     Ok(challenges)
 }
 
-/// Libra mask sum (STATEMENT.md "Masks and zero knowledge"). `G = Σ_{x∈{0,1}^s} g(x) =
+/// Libra mask sum (STATEMENT.md "Zero knowledge"). `G = Σ_{x∈{0,1}^s} g(x) =
 /// 2^s · c_0 + 2^{s-1} · Σ_{i,k} c_{i,k}`.
 pub fn libra_mask_sum(c0: K, cs: &[K], s: usize) -> K {
     let two_s = K::from_u64(1u64 << s);

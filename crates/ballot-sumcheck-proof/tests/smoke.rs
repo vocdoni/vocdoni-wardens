@@ -5,7 +5,7 @@ use ballot_sumcheck_proof::config::{B4, B16};
 
 #[test]
 fn profile_version_bytes_are_pinned() {
-    assert_eq!((B16.version, B4.version), (0x03, 0x04));
+    assert_eq!((B16.version, B4.version), (0x41, 0x42));
     assert_ne!(B16.version, B4.version);
     assert!(DOMAIN.starts_with("vocdoni-wardens sumcheck v0"));
 }

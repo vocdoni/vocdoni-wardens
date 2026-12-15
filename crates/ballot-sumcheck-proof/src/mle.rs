@@ -1,5 +1,5 @@
 //! Multilinear extensions, the per-variable Möbius transform, and the E_W closed form of
-//! STATEMENT.md "Linear claims". Lowest-index variable is bound first (standard sumcheck order).
+//! STATEMENT.md "Checks". Lowest-index variable is bound first (standard sumcheck order).
 
 use p3_field::{Field, PrimeCharacteristicRing};
 use zeroize::Zeroize;
@@ -15,7 +15,7 @@ pub fn log2_len(len: usize) -> Option<usize> {
 }
 
 /// Per-variable Möbius transform `c <- (v_1 - v_0, v_0)`: `P_v(Y) = ṽ(Y, Y², …) = Σ c_i Y^i`
-/// (STATEMENT.md "Linear claims").
+/// (STATEMENT.md "Checks").
 pub fn mobius(v: &[F]) -> Vec<F> {
     let mut c = v.to_vec();
     let n = log2_len(c.len()).unwrap_or(0);
@@ -150,7 +150,7 @@ where
     }
 }
 
-/// `E_W(ζ)` of STATEMENT.md "Linear claims": the unique polynomial of degree `< N` with
+/// `E_W(ζ)` of STATEMENT.md "Checks": the unique polynomial of degree `< N` with
 /// `Σ_{Y∈H} P_v(Y)·E_W(Y) = ⟨W, v⟩` for every `v`. `n = log2(N)`.
 pub fn eval_e_w_closed_form(w: &[F], zeta: K, n: usize) -> K {
     let big_n = 1u64 << n;
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn mobius_p_v_identity_at_random_point() {
-        // STATEMENT.md "Linear claims": P_v(Y) = ṽ(Y, Y², …, Y^{2^{n-1}}).
+        // STATEMENT.md "Checks": P_v(Y) = ṽ(Y, Y², …, Y^{2^{n-1}}).
         let mut rng = StdRng::seed_from_u64(0xA11C5);
         let n = 4;
         let v: Vec<F> = (0..1 << n).map(|_| rand_f(&mut rng)).collect();

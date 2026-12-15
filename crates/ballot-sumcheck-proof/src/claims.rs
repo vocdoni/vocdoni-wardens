@@ -148,7 +148,7 @@ pub fn k_unit() -> K {
 
 /// Sparse entries implementing `g(σ) = c_0 + Σ_i Σ_k c_{i,k}·σ_i^k` on the base entries of
 /// the `G` block. Each K-valued mask coefficient `c = a + u·b` occupies two base cells
-/// (STATEMENT.md "Masks and zero knowledge").
+/// (STATEMENT.md "Zero knowledge").
 pub fn g_sigma_entries(
     sigma: &[K],
     d: usize,
@@ -172,7 +172,7 @@ pub fn g_sigma_entries(
 }
 
 /// Sparse entries implementing `G_S = 2^s·c_0 + 2^{s-1}·Σ_{i,k} c_{i,k}` on the base entries
-/// of the `G` block (STATEMENT.md "Masks and zero knowledge"). `s = 0` collapses to
+/// of the `G` block (STATEMENT.md "Zero knowledge"). `s = 0` collapses to
 /// `K::ZERO` with the convention from `libra_mask_sum`.
 pub fn g_sum_entries(
     s: usize,
@@ -228,7 +228,7 @@ pub struct ZcRecord {
     pub mask_s: usize,
 }
 
-/// One linear claim on the `h` column (STATEMENT.md "Linear claims" §Lookup).
+/// One linear claim on the `h` column (STATEMENT.md "Checks" §Lookup).
 #[derive(Clone, Debug)]
 pub enum HClaim {
     /// `Ã(u) = eq(z, u)`; sum = 1.
@@ -311,7 +311,7 @@ pub fn _prefix_mle_sanity(z: &[K], len: usize) -> K {
     prefix_mle_at(z, len)
 }
 
-/// Build the ordered lists of U-LIN claims on `w` and on `h` (STATEMENT.md "Linear claims").
+/// Build the ordered lists of U-LIN claims on `w` and on `h` (STATEMENT.md "Checks").
 /// The `h` list contains the two ZC-L/ZC-T column claims and the lookup-sum MultiPrefix.
 #[allow(clippy::too_many_arguments)]
 pub fn build_h_claims(layout: &Layout, zc_l: &ZcRecord, zc_t: &ZcRecord) -> Vec<HClaim> {
@@ -328,7 +328,7 @@ pub fn build_h_claims(layout: &Layout, zc_l: &ZcRecord, zc_t: &ZcRecord) -> Vec<
         let value = zc_t.final_evals.first().copied().unwrap_or(K::ZERO);
         out.push(HClaim::Point { z, value });
     }
-    // Lookup sum: Σ_live_R h − Σ_HT_256 ht = 0 as one MultiPrefix (STATEMENT.md §Lookup sum).
+    // Lookup sum: Σ_live_R h − Σ_HT_256 ht = 0 as one MultiPrefix (STATEMENT.md "Checks" §Lookup sum).
     let ht_offset = layout.mu.offset;
     let ht_log_len = layout.mu.len.trailing_zeros() as usize;
     out.push(HClaim::MultiPrefix {
@@ -353,7 +353,7 @@ pub fn build_h_claims(layout: &Layout, zc_l: &ZcRecord, zc_t: &ZcRecord) -> Vec<
 
 /// Build the full ordered list of U-LIN claims on `w`. ZC-F / ZC-P / ZC-S contribute block
 /// evals plus the `g(σ)` and `G_S` sparse claims; BAL-COST, BAL-MIN, BAL-MAX and the DIF
-/// copies carry the ballot functionals (STATEMENT.md "Linear claims and U-LIN").
+/// copies carry the ballot functionals (STATEMENT.md "Checks").
 #[allow(clippy::too_many_arguments)]
 pub fn build_claims(
     layout: &Layout,

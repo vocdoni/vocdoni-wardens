@@ -3,7 +3,7 @@
 //! `verify` call p3 with the single point `ζ` for every matrix.
 //!
 //! Not `HidingFriPcs`: its randomized openings do not satisfy the U-LIN identity
-//! (STATEMENT.md "Why not HidingFriPcs"). Hiding comes from the `R` mask in the FRI batch
+//! (STATEMENT.md "PCS backends"). Hiding comes from the `R` mask in the FRI batch
 //! and from the salted Merkle leaves.
 
 use p3_blake3::Blake3;
@@ -53,7 +53,7 @@ pub fn new_pcs(profile: Profile, mmcs_seed: [u8; 32]) -> P3Fri {
 /// Natural-domain evaluations of `P_v(Y) = ṽ(Y, Y², …)` from a base-field vector of length
 /// `N` (power of two). The Möbius transform turns `v` into the monomial coefficients `c` of
 /// `P_v`; a radix-2 DFT then evaluates them on `H_N` in O(N log N). The prior O(N²) Horner
-/// loop was the prover's dominant cost (STATEMENT.md "Linear claims").
+/// loop was the prover's dominant cost (STATEMENT.md "Checks").
 pub fn commit_evals(v: &[F]) -> Vec<F> {
     let c = mobius(v);
     if c.is_empty() {

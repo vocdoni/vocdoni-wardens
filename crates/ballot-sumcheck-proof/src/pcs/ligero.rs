@@ -19,7 +19,7 @@
 use std::sync::Mutex;
 
 use p3_challenger::{CanSampleBits, FieldChallenger, GrindingChallenger};
-use p3_field::{PrimeCharacteristicRing, PrimeField64};
+use p3_field::PrimeCharacteristicRing;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,46 @@ use super::{Pcs, PcsError, Point, column_shape};
 use crate::config::{Backend, Challenger, Commitment, Profile};
 use crate::field::{F, K};
 use crate::mle::{evaluate_f_at_k, mobius};
+
+/// Test-only tamper of the prover: commits or absorbs data that is Merkle- and
+/// transcript-consistent but off the protocol, so the negative tests of the proximity
+/// checks reach them instead of dying at the PoW or Merkle stage (STATEMENT.md "Tests").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tamper {
+    /// Adds one to every symbol of the first committed row: a row off the code.
+    RowOffCode,
+    /// Adds one to the first claimed value before it is absorbed.
+    Claim,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TAMPER: core::cell::RefCell<Option<Tamper>> = const { core::cell::RefCell::new(None) };
+}
+
+/// Runs `body` with `t` active on this thread.
+#[cfg(test)]
+pub fn with_tamper<R>(t: Tamper, body: impl FnOnce() -> R) -> R {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TAMPER.with(|c| *c.borrow_mut() = None);
+        }
+    }
+    TAMPER.with(|c| *c.borrow_mut() = Some(t));
+    let _g = Guard;
+    body()
+}
+
+#[cfg(test)]
+fn tamper() -> Option<Tamper> {
+    TAMPER.with(|c| *c.borrow())
+}
+
+#[cfg(not(test))]
+fn tamper() -> Option<Tamper> {
+    None
+}
 
 /// The Ligero backend.
 pub struct LigeroPcs {
@@ -104,9 +144,10 @@ fn monomial_table(r: &[K]) -> Vec<K> {
     tab
 }
 
-/// `ℓ = 2^log_row` minimising the proof-size estimate `32·(ℓ + t) + 88·t·⌈N/ℓ⌉` (the two
-/// `K` vectors plus the opened symbols of the crate's eleven columns), with `ℓ > t` so the
-/// padded row fits the code. A small `N` gets a single zero-padded row. `None` when `t = 0`.
+/// `ℓ = 2^log_row` minimising the proof-size estimate `32·(ℓ + t) + 40·t·⌈N/ℓ⌉` (the two
+/// `K` vectors plus the opened symbols of the five columns the multilinear binding opens),
+/// with `ℓ > t` so the padded row fits the code. A small `N` gets a single zero-padded row.
+/// `None` when `t = 0`.
 pub fn shape(profile: &Profile, log_n: usize) -> Option<Shape> {
     let t = profile.num_queries;
     if t == 0 {
@@ -119,7 +160,7 @@ pub fn shape(profile: &Profile, log_n: usize) -> Option<Shape> {
         let row_len = 1usize << lrl;
         let rows = n.div_ceil(row_len).max(1);
         let padded = row_len + t;
-        let cost = 32u128 * padded as u128 + 88u128 * t as u128 * rows as u128;
+        let cost = 32u128 * padded as u128 + 40u128 * t as u128 * rows as u128;
         let s = Shape {
             row_len,
             log_row: lrl,
@@ -174,9 +215,15 @@ impl Pcs for LigeroPcs {
                     row.extend_from_slice(c.get(start..end).unwrap_or(&[]));
                     row.resize(sh.row_len, F::ZERO);
                     for _ in 0..t {
-                        row.push(F::from_u64(rng.random::<u64>() % F::ORDER_U64));
+                        row.push(rng.random::<F>());
                     }
-                    codewords.push(coset_evals_base(&row, sh.log_code, shift));
+                    let mut cw = coset_evals_base(&row, sh.log_code, shift);
+                    if codewords.is_empty() && tamper() == Some(Tamper::RowOffCode) {
+                        for x in cw.iter_mut() {
+                            *x += F::ONE;
+                        }
+                    }
+                    codewords.push(cw);
                     col_rows.push(row);
                 }
                 rows.push(col_rows);
@@ -212,10 +259,15 @@ impl Pcs for LigeroPcs {
         let z = point.coords(log_n).ok_or(PcsError::Shape)?;
         let (a, _) = functional(point, &sh, log_n).ok_or(PcsError::Shape)?;
 
-        let opened: Vec<Vec<K>> = rounds
+        let mut opened: Vec<Vec<K>> = rounds
             .iter()
             .map(|r| r.columns.iter().map(|c| evaluate_f_at_k(c, &z)).collect())
             .collect();
+        if tamper() == Some(Tamper::Claim)
+            && let Some(y) = opened.first_mut().and_then(|r| r.first_mut())
+        {
+            *y += K::ONE;
+        }
         for v in opened.iter().flatten() {
             ch.observe_algebra_element(*v);
         }
@@ -314,7 +366,7 @@ impl Pcs for LigeroPcs {
         let want: K = claimed.iter().zip(betas.iter()).map(|(y, b)| *y * *b).sum();
         let data = proof.u_eval.get(..sh.data_len).unwrap_or(&[]);
         let got: K = data.iter().zip(b.iter()).map(|(u, b)| *u * *b).sum();
-        if got != want {
+        if crate::groups::on("PCS-LIGERO-EVAL") && got != want {
             return Err(PcsError::Verify("evaluation"));
         }
 
@@ -359,7 +411,9 @@ impl Pcs for LigeroPcs {
                     flat_col += 1;
                 }
             }
-            if got_eval != want_eval || got_prox != want_prox {
+            if crate::groups::on("PCS-LIGERO-COLUMN")
+                && (got_eval != want_eval || got_prox != want_prox)
+            {
                 return Err(PcsError::Verify("column"));
             }
         }
@@ -371,17 +425,17 @@ impl Pcs for LigeroPcs {
 mod tests {
     use super::*;
     use crate::config::{LIGERO_B4, LIGERO_B16};
-    use crate::pcs::basefold::tests::{roundtrip, roundtrip_at, verify_with};
+    use crate::pcs::basefold::tests::{attempt, roundtrip, roundtrip_at, verify_with};
 
     #[test]
     fn shape_picks_the_cheapest_power_of_two_row() {
         let s = shape(&LIGERO_B16, 15).unwrap();
         assert_eq!(
             (s.padded_len, s.row_len, s.rows, s.log_code),
-            (2094, 2048, 16, 15)
+            (1070, 1024, 32, 14)
         );
         let s = shape(&LIGERO_B16, 17).unwrap();
-        assert_eq!((s.padded_len, s.rows), (4142, 32));
+        assert_eq!((s.padded_len, s.rows), (2094, 64));
         // Rows always cover N and the padded row fits the code.
         for log_n in 6..=17 {
             for p in [LIGERO_B16, LIGERO_B4] {
@@ -438,6 +492,45 @@ mod tests {
         let (rounds, point, mut proof) = roundtrip::<LigeroPcs>(LIGERO_B16, 10, 7);
         proof.pow_witness += F::ONE;
         assert!(verify_with::<LigeroPcs>(LIGERO_B16, 10, &rounds, &point, &proof).is_err());
+    }
+
+    /// A committed row off the code is Merkle-valid, so only the column check refuses it.
+    #[test]
+    fn neg_row_off_code_is_refused_by_the_column_check() {
+        let (_, res) = with_tamper(Tamper::RowOffCode, || {
+            attempt::<LigeroPcs>(LIGERO_B16, 10, 40, true)
+        });
+        assert!(matches!(res, Err(PcsError::Verify("column"))));
+    }
+
+    #[test]
+    fn kill_column_check_off_passes_row_off_code() {
+        crate::groups::with_disabled(&["PCS-LIGERO-COLUMN"], || {
+            let (_, res) = with_tamper(Tamper::RowOffCode, || {
+                attempt::<LigeroPcs>(LIGERO_B16, 10, 41, true)
+            });
+            res.expect("verify accepts with PCS-LIGERO-COLUMN off");
+        });
+    }
+
+    /// A wrong claimed value with honest `u_eval` passes every column and is refused by
+    /// the evaluation check alone.
+    #[test]
+    fn neg_wrong_claim_is_refused_by_the_evaluation_check() {
+        let (_, res) = with_tamper(Tamper::Claim, || {
+            attempt::<LigeroPcs>(LIGERO_B16, 10, 42, true)
+        });
+        assert!(matches!(res, Err(PcsError::Verify("evaluation"))));
+    }
+
+    #[test]
+    fn kill_evaluation_check_off_passes_wrong_claim() {
+        crate::groups::with_disabled(&["PCS-LIGERO-EVAL"], || {
+            let (_, res) = with_tamper(Tamper::Claim, || {
+                attempt::<LigeroPcs>(LIGERO_B16, 10, 43, true)
+            });
+            res.expect("verify accepts with PCS-LIGERO-EVAL off");
+        });
     }
 
     /// Two commits of the same column differ in every opened symbol: the row pads make

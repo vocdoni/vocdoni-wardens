@@ -1,6 +1,7 @@
-//! Sumcheck-based proof of the ballot STATEMENT: one Möbius-polynomial PCS commitment, five
-//! Libra-masked zero-checks and a univariate sumcheck U-LIN. STATEMENT.md and the crate's own
-//! `STATEMENT.md` state the relation and the FRI profiles.
+//! Sumcheck-based proof of the ballot STATEMENT: one flat committed witness, five
+//! Libra-masked zero-checks and the linear claims bound through U-LIN (p3's FRI) or a
+//! collapse sumcheck (Basefold, Ligero, WHIR) behind the `pcs::Pcs` trait. The crate's
+//! `STATEMENT.md` states the relation, the backends and the profiles.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),

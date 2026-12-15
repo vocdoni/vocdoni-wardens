@@ -1,7 +1,9 @@
-//! `SumcheckProver::verify` (STATEMENT.md "API"). Rebuilds the transcript in the exact
-//! order the prover followed (STATEMENT.md "Transcript"), verifies ZC-F / ZC-P / ZC-S, then
-//! computes `a_w(ζ)` through the per-claim closed form (STATEMENT.md "Linear claims and
-//! U-LIN") and checks the Aurora identity. The verifier never builds a size-`N` table.
+//! `Prover<P>::verify` (STATEMENT.md "API"). Rebuilds the transcript in the exact order
+//! the prover followed (STATEMENT.md "Transcript"), verifies the five zero-checks, then
+//! binds the linear claims either through the Aurora identity at `ζ` (FRI) or through the
+//! collapse sumcheck at `r` (STATEMENT.md "Checks" §U-LIN, §U-LIN-ML) and the backend's
+//! opening. The verifier never builds a size-`N` table: ZC-L's activity indicator is the
+//! closed-form prefix MLE.
 
 use p3_field::{Field, PrimeCharacteristicRing};
 use wardens_ballot::public::public_values;
@@ -19,7 +21,7 @@ use crate::field::K;
 use crate::linear::{c_over_n, g_degree_identity, ulin_identity};
 use crate::linmap::{log_y, m_tilde_at_closed_form, y_tilde_at};
 use crate::lookup::{TABLE_LEN, table as lookup_table};
-use crate::mle::{eq_closed_form, evaluate_k_at_k, prefix_indicator};
+use crate::mle::{eq_closed_form, evaluate_k_at_k, prefix_mle_at};
 use crate::pcs::merkle::eval_round;
 use crate::pcs::{Pcs, Point};
 use crate::prover::{Prover, VerifyError, k_unit};
@@ -118,7 +120,7 @@ impl<P: Pcs> Prover<P> {
                         vec![K::ZERO]
                     }
                 },
-                zc_p_act_lifted(&self.layout).unwrap_or_default(),
+                zc_p_act_lifted(&self.layout).unwrap_or(Act::Table(Vec::new())),
                 zc_idx,
                 zc_p_column_blocks(&self.layout).unwrap_or_default(),
                 p_base_k,
@@ -176,7 +178,7 @@ impl<P: Pcs> Prover<P> {
                     vec![K::ZERO]
                 }
             },
-            prefix_indicator_lifted(self.layout.r.live, log_n),
+            Act::Prefix(self.layout.r.live),
             zc_idx,
             vec![full_n_block(&self.layout), full_n_block(&self.layout)],
             widths.l_off,
@@ -426,7 +428,7 @@ impl<P: Pcs> Prover<P> {
 }
 
 /// Decode and verify one zero-check from the proof. Returns the record used to build U-LIN
-/// claims on `w` (STATEMENT.md "Linear claims and U-LIN").
+/// claims on `w` (STATEMENT.md "Checks").
 #[allow(clippy::too_many_arguments)]
 fn verify_zc<P: Pcs, C: Fn(&[K]) -> Vec<K>>(
     proof: &crate::wire::Proof<P>,
@@ -438,7 +440,7 @@ fn verify_zc<P: Pcs, C: Fn(&[K]) -> Vec<K>>(
     m_constraints: usize,
     mask_sum: K,
     constraint: C,
-    act_k: Vec<K>,
+    act: Act,
     zc_idx: usize,
     columns: Vec<crate::layout::Block>,
     mask_base_k: usize,
@@ -473,7 +475,7 @@ fn verify_zc<P: Pcs, C: Fn(&[K]) -> Vec<K>>(
         .map_err(|_| map_zc_err(label_outer))?;
     // Recompute the expected final value using the real σ (zerocheck final-value equation).
     let eq_s = eq_closed_form(&tau, &sigma);
-    let act_at_sigma = evaluate_k_at_k(&act_k, &sigma);
+    let act_at_sigma = act.at(&sigma);
     let cs = constraint(&final_evals);
     let gp = gamma_powers(gamma, m_constraints);
     let mut c_sum = K::ZERO;
@@ -500,11 +502,21 @@ fn verify_zc<P: Pcs, C: Fn(&[K]) -> Vec<K>>(
 
 /// Prefix indicator of `len` ones on `{0,1}^log_n`, lifted to K (STATEMENT.md "Checks" §ZC-L).
 /// Uses the O(N) table form; the closed-form `prefix_mle_at` is used only for σ evaluation.
-fn prefix_indicator_lifted(len: usize, log_n: usize) -> Vec<K> {
-    prefix_indicator(len, log_n)
-        .into_iter()
-        .map(K::from)
-        .collect()
+/// The public activity indicator of a zero-check, evaluated at `σ`: a small table for the
+/// ballot blocks, or the prefix of the `R` rows in closed form for ZC-L, so the verifier
+/// never materialises the `N`-long indicator.
+enum Act {
+    Table(Vec<K>),
+    Prefix(usize),
+}
+
+impl Act {
+    fn at(&self, sigma: &[K]) -> K {
+        match self {
+            Act::Table(t) => evaluate_k_at_k(t, sigma),
+            Act::Prefix(len) => prefix_mle_at(sigma, *len),
+        }
+    }
 }
 
 /// ZC-T special verifier. The public T column is evaluated from the lookup table; the prover's
@@ -549,7 +561,7 @@ fn verify_zc_t<P: Pcs>(
     };
     let sigma = sumcheck::verify(&sc_proof, claim, s, BALLOT_ZC_DEGREE, tp, b"ZC-T-sc")
         .map_err(|_| VerifyError::ZeroCheck("ZC-T"))?;
-    // act_T is the first 256 of 512 (STATEMENT.md §ZC-T).
+    // act_T is the first 256 of 512 (STATEMENT.md "Checks" §ZC-T).
     let act_f = {
         let mut v = vec![K::ZERO; 512];
         for cell in v.iter_mut().take(TABLE_LEN) {
@@ -600,16 +612,16 @@ fn verify_zc_t<P: Pcs>(
     })
 }
 
-fn zc_f_act_lifted(layout: &crate::layout::Layout) -> Vec<K> {
-    zc_f_act(layout).into_iter().map(K::from).collect()
+fn zc_f_act_lifted(layout: &crate::layout::Layout) -> Act {
+    Act::Table(zc_f_act(layout).into_iter().map(K::from).collect())
 }
 
-fn zc_p_act_lifted(layout: &crate::layout::Layout) -> Option<Vec<K>> {
-    zc_p_act(layout).map(|v| v.into_iter().map(K::from).collect())
+fn zc_p_act_lifted(layout: &crate::layout::Layout) -> Option<Act> {
+    zc_p_act(layout).map(|v| Act::Table(v.into_iter().map(K::from).collect()))
 }
 
-fn zc_s_act_lifted(layout: &crate::layout::Layout) -> Vec<K> {
-    zc_s_act(layout).into_iter().map(K::from).collect()
+fn zc_s_act_lifted(layout: &crate::layout::Layout) -> Act {
+    Act::Table(zc_s_act(layout).into_iter().map(K::from).collect())
 }
 
 fn decode_rounds(

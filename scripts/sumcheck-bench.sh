@@ -70,9 +70,9 @@ row_md() {
     # fmt: label warm cold bytes rss_kb verify_ms
     local label=$1 warm=$2 cold=$3 bytes_=$4 rss_kb=$5 verify_ms=$6
     local rss_mb
-    rss_mb=$(python3 -I -c "print(f'{int('$rss_kb')/1024:.0f}')")
+    rss_mb=$(awk -v kb="$rss_kb" 'BEGIN { printf "%.0f", kb / 1024 }')
     local bytes_kb
-    bytes_kb=$(python3 -I -c "print(f'{int('$bytes_')/1024:.1f}')")
+    bytes_kb=$(awk -v b="$bytes_" 'BEGIN { printf "%.1f", b / 1024 }')
     printf '| %s | %s ms | %s ms | %s (%s KB) | %s MB | %s ms |\n' \
         "$label" "$warm" "$cold" "$bytes_" "$bytes_kb" "$rss_mb" "$verify_ms"
 }
@@ -83,8 +83,8 @@ summary_md() {
     local label=$1
     local w5=$2 b5=$3 w16=$4 b16=$5 v16=$6
     local kb5 kb16
-    kb5=$(python3 -I -c "print(f'{int('$b5')/1024:.0f}')")
-    kb16=$(python3 -I -c "print(f'{int('$b16')/1024:.0f}')")
+    kb5=$(awk -v b="$b5" 'BEGIN { printf "%.0f", b / 1024 }')
+    kb16=$(awk -v b="$b16" 'BEGIN { printf "%.0f", b / 1024 }')
     printf '| %s | %.0f ms | %s KB | %.0f ms | %s KB | %.1f ms |\n' \
         "$label" "$w5" "$kb5" "$w16" "$kb16" "$v16"
 }
@@ -208,34 +208,39 @@ the assumptions behind each backend's figure.
 
 ## Reading the numbers
 
-Proof size is the PCS's. WHIR is the smallest at both sizes (the domain halves per
-round, later rounds draw fewer queries, and queried values fold into the next sumcheck
-instead of being re-opened), Basefold sits under p3's FRI (the same fold schedule without
-the quotient batching, and five opened columns instead of eleven), and Ligero is the
-largest (two row-length `K` vectors in the clear plus `m` symbols per opened column,
-growing with `N`). Every backend stays two to six times under the STARK at either ν.
+Proof size is the PCS's. WHIR is the smallest at both sizes (88 KB and 102 KB at `B16`,
+about six times under the STARK; the domain halves per round, later rounds draw fewer
+queries, and queried values fold into the next sumcheck instead of being re-opened).
+Basefold sits under p3's FRI at the same rate (the same fold schedule without the
+quotient batching, and five opened columns instead of eleven). Ligero is the largest
+sumcheck proof (two row-length `K` vectors in the clear plus `m` symbols per opened
+column, growing with `N`): its `B4` proof at ν = 16 is two thirds of the STARK's. Every
+backend stays under the STARK at either ν, from 1.5× (`ligero-b4`, ν = 16) to 6.6×.
 
 Prover time and peak RSS follow the committed data. The multilinear backends bind the
 linear claims with one cheap sumcheck and open five columns at its point, while FRI
-needs the univariate decomposition and six more committed columns, so Basefold, Ligero
-and WHIR are two to four times faster than FRI at the same rate. `B4` encodes every
-column at blowup 4 and `B16` at blowup 16, so `B4` is three to four times faster and
-leaner at the cost of twice the queries. At `B4`, Ligero, WHIR and Basefold all prove
-faster than the STARK at both sizes (Ligero in under half the STARK's time, WHIR in about
-three quarters) with a fraction of its memory; at `B16` only Ligero stays under the
-STARK at ν = 5, and none does at ν = 16, where the blowup-16 codeword of the flat witness
-dominates. FRI is the slowest sumcheck prover at both rates.
+needs the univariate decomposition and six more committed columns, so at the same rate
+Basefold is 1.2 to 1.6 times faster than FRI, WHIR 1.8 to 2.1 and Ligero 2.9 to 3.3.
+`B4` encodes every column at blowup 4 and `B16` at blowup 16, so `B4` is three to four
+times faster and leaner at the cost of twice the queries. At `B4` all three multilinear
+backends prove faster than the STARK at both sizes: Ligero in well under half its time,
+WHIR in about three quarters, Basefold by a small margin (749 ms against 794 ms at
+ν = 16), at the STARK's memory (141 to 160 MB against 148 MB at ν = 16). At `B16` only
+Ligero at ν = 5 is faster than the STARK, by a small margin; the blowup-16 codeword of
+the flat witness dominates everything else, and FRI at `B16` needs twelve times the
+STARK's memory. FRI is the slowest sumcheck prover at `B4` and at `B16` for ν = 16.
 
-Verification stays in the milliseconds for every backend, within three milliseconds of
-the STARK at ν = 5 and two to three times slower at ν = 16; the multilinear backends
-verify faster than FRI (five opened columns, no round 3), and Ligero's verifier, which
-evaluates two row-length polynomials at every opened position, is the slowest at `B4`.
+Verification stays in the milliseconds for every backend: within a millisecond of the
+STARK at ν = 5 and 1.2 to 2.4 times slower at ν = 16. The multilinear backends verify
+faster than FRI at the same rate (five opened columns, no round 3); among them Ligero,
+which evaluates two row-length polynomials at every opened position, is the slowest.
 
 Caveat. Neither prover is constant time; both are proofs of concept. The sumcheck
 prover is not wired into the protocol, the hub, the wardens, the SDK or
 `PROOF_SUITE`. Do not read these numbers as a production benchmark; the BENCHMARK.md
 at the repo root is the measured cost on the project's reference machine.
 MD
-} > "$out"
+} > "$out.tmp"
+mv -f "$out.tmp" "$out"
 
 echo "wrote $out"

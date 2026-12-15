@@ -10,9 +10,9 @@ use wardens_ballot::mode::BallotMode;
 use wardens_ballot::testing::fixture_with_census;
 
 use crate::config::{B4, B16};
-use crate::field::F;
+use crate::field::{F, K};
 use crate::layout::Layout;
-use crate::prover::{SumcheckProver, with_tamper};
+use crate::prover::{SumcheckProver, VerifyError, with_tamper};
 use p3_field::{Field, PrimeCharacteristicRing};
 
 // --- AC1: policy branches ---------------------------------------------------------------
@@ -303,7 +303,7 @@ fn hook(patch: impl Fn(&mut [F], &Layout) + 'static) -> TamperFn {
     Box::new(patch)
 }
 
-/// BAL-MIN (STATEMENT.md "Linear claims and U-LIN"): tampering a `clo` bit so the cost
+/// BAL-MIN (STATEMENT.md "Checks"): tampering a `clo` bit so the cost
 /// identity `cost − Σ 2^c clo_c = min_sum` no longer holds is refused. Pairs with
 /// `kill_bal_min_group_off_passes_tampered_witness` — deferred, see the coverage test's
 /// documented exceptions.
@@ -322,7 +322,7 @@ fn neg_bal_min_cost_below_sum_tampered() {
     let bytes = with_tamper(
         hook(|wv, l| {
             // Flip the lowest `clo` bit; BAL-MIN's cost sum now differs from min_sum by
-            // ±1, which the U-LIN identity refuses (STATEMENT.md §BAL-MIN).
+            // ±1, which the U-LIN identity refuses (STATEMENT.md "Checks" §BAL-MIN).
             if l.cost_bits > 0
                 && let Some(cell) = wv.get_mut(l.s.offset + 1)
             {
@@ -331,7 +331,10 @@ fn neg_bal_min_cost_below_sum_tampered() {
         }),
         || p.prove(&pkg, &w, 1).expect("prove with clo tamper"),
     );
-    assert!(p.verify(&pkg, 1, &bytes).is_err());
+    assert!(matches!(
+        p.verify(&pkg, 1, &bytes),
+        Err(VerifyError::IdentityFailed)
+    ));
 }
 
 /// The BAL-MIN tamper of `neg_bal_min_cost_below_sum_tampered` through a multilinear
@@ -401,20 +404,24 @@ fn neg_bal_max_cost_above_limit_tampered() {
     let (_, pkg, w) = f.ballot(0, &votes, 7, &mut StdRng::seed_from_u64(1));
     let bytes = with_tamper(
         hook(|wv, l| {
-            // Flip the lowest `chi` bit (offset = s.offset + 1 + cost_bits).
-            if l.cost_bits > 0
-                && let Some(cell) = wv.get_mut(l.s.offset + 1 + l.cost_bits)
+            // Set `chi_3`, a zero bit of 72 − 33 = 39 = 0b100111, so the bit stays Boolean
+            // (ZC-S passes) and only the BAL-MAX identity refuses.
+            if l.cost_bits > 3
+                && let Some(cell) = wv.get_mut(l.s.offset + 1 + l.cost_bits + 3)
             {
-                *cell += F::ONE;
+                *cell = F::ONE;
             }
         }),
         || p.prove(&pkg, &w, 7).expect("prove with chi tamper"),
     );
-    assert!(p.verify(&pkg, 7, &bytes).is_err());
+    assert!(matches!(
+        p.verify(&pkg, 7, &bytes),
+        Err(VerifyError::IdentityFailed)
+    ));
 }
 
 /// DIF copy: when `unique`, tampering a DIF cell breaks `dif_{a,b} − v_a + v_b = 0` at
-/// the U-LIN level (STATEMENT.md "Linear claims and U-LIN" §DIF copies).
+/// the U-LIN level (STATEMENT.md "Checks" §DIF copies).
 #[test]
 fn neg_dif_copy_tampered() {
     let mode = BallotMode {
@@ -433,21 +440,29 @@ fn neg_dif_copy_tampered() {
     let (_, pkg, w) = f.ballot(0, &[1, 2, 3, 4], 1, &mut StdRng::seed_from_u64(1));
     let bytes = with_tamper(
         hook(|wv, l| {
-            // Tamper DIF[0]; the DIF copy identity on (v_0, v_1) no longer holds.
-            if let Some(b) = l.dif
-                && let Some(cell) = wv.get_mut(b.offset)
+            // DIF[0] = v_0 − v_1 = −1 becomes 1 and INV[0] its inverse, so ZC-P's
+            // `dif·inv − 1` still holds and only the DIF copy identity refuses.
+            if let (Some(d), Some(inv)) = (l.dif, l.inv)
+                && let Some(cell) = wv.get_mut(d.offset)
             {
-                *cell += F::ONE;
+                *cell += F::TWO;
+                let new = *cell;
+                if let Some(icell) = wv.get_mut(inv.offset) {
+                    *icell = new.inverse();
+                }
             }
         }),
         || p.prove(&pkg, &w, 1).expect("prove with DIF tamper"),
     );
-    assert!(p.verify(&pkg, 1, &bytes).is_err());
+    assert!(matches!(
+        p.verify(&pkg, 1, &bytes),
+        Err(VerifyError::IdentityFailed)
+    ));
 }
 
 /// Map functional: tampering a Shamir coefficient `A[0]` (a Shamir `a_{l,k}` with `k ≥ 1`)
 /// changes the linear-map output `t0`. No ZC-* check reads `A`, so the only test that
-/// refuses the proof is U-LIN's Map term at `ρ` (STATEMENT.md "Linear map").
+/// refuses the proof is U-LIN's Map term at `ρ` (STATEMENT.md "Checks").
 #[test]
 fn neg_map_shamir_coefficient_tampered() {
     let f = bench_fixture(0xAA_02);
@@ -466,14 +481,17 @@ fn neg_map_shamir_coefficient_tampered() {
         }),
         || p.prove(&pkg, &w, 7).expect("prove with A tamper"),
     );
-    assert!(p.verify(&pkg, 7, &bytes).is_err());
+    assert!(matches!(
+        p.verify(&pkg, 7, &bytes),
+        Err(VerifyError::IdentityFailed)
+    ));
 }
 
 // --- AC5: zero-knowledge sanity --------------------------------------------------------
 
 /// Two proofs of the same witness differ in their claimed evaluations, mask sums and opened
 /// values. Each run draws fresh Libra masks, `R`, pads and salts from the hedged RNG
-/// (STATEMENT.md "Masks and zero knowledge").
+/// (STATEMENT.md "Zero knowledge").
 #[test]
 fn zk_revealed_values_are_fresh() {
     let f = bench_fixture(0xC0_01);
@@ -505,7 +523,7 @@ fn zk_revealed_values_are_fresh() {
 
 /// Every block the proof opens at a sumcheck point has `len > live` (at least one pad row
 /// past the live entries) and the two aligned random blocks `PADW` and `h_random` cover
-/// `arity · q + 2` opening points per profile (STATEMENT.md "Masks and zero knowledge").
+/// `arity · q + 2` opening points per profile (STATEMENT.md "Zero knowledge").
 #[test]
 fn zk_every_opened_block_has_a_pad() {
     for mode in [
@@ -557,72 +575,88 @@ fn zk_every_opened_block_has_a_pad() {
     }
 }
 
-/// The pad Vandermonde system at the opened positions has full rank: at `N = 2^log_n`
-/// with `q` opening points inside an aligned random block of length `L`, the
-/// `q × L` Vandermonde with distinct domain positions has rank `min(q, L)`. The crate's
-/// `Layout` already pins `L ≥ q + 3` for `PADW`, and p3's FRI query positions are
-/// distinct, so the joint rank condition from "Masks and zero knowledge" holds structurally
-/// at both profiles. Verify by sampling random positions and row-reducing.
+/// The `R`-functionals a proof reveals are jointly independent, so their values are
+/// jointly uniform (STATEMENT.md "Zero knowledge"). Every reveal of `R` is an evaluation
+/// of `R̃` at some point: `δ_R = R̃(ζ_1)`; the collapse sumcheck's round coefficients
+/// `R̃(r_{<i}, 0, ζ_1[i+1..])` and `R̃(r_{<i}, 1, ζ_1[i+1..])`; the opened `R̃(r)`; the
+/// backend sumcheck's round coefficients `R̃(r'_{<i}, 0, r[i+1..])`, `R̃(r'_{<i}, 1, r[i+1..])`;
+/// and every queried codeword position `x`, which is `R̃(x, x², …)`. The sumcheck
+/// identities tie them: `R̃(ζ_1)` is the `eq`-combination of round 0's pair, each round's
+/// claim `h_i(r_i)` is the combination of its pair and also of the next pair, and `R̃(r)`
+/// of the last pair, so each of the two chains has `n + 1` relations and the PCS chain
+/// starts from `R̃(r)`: `2n + 1` relations in all, which the verifier knows and which hold
+/// for the `w`, `h` parts identically. The `eq` vectors over the `N` coordinates of `R`
+/// must then have rank exactly `count − (2n + 1)`: every free observation meets one
+/// independent uniform coordinate. Built with the crate's `pow_point` and `eq_table` at
+/// `N = 2^10` with 8 queries of 4 positions and eliminated over `K`.
 #[test]
 fn zk_mask_rank_is_full() {
-    use p3_field::{PrimeCharacteristicRing, TwoAdicField};
+    use crate::mle::eq_table;
+    use crate::pcs::merkle::{coset_point, coset_shift};
+    use crate::pcs::pow_point;
+    use p3_field::Field;
     let log_n = 10usize;
     let n: usize = 1 << log_n;
-    let q = 8usize;
-    let g = F::two_adic_generator(log_n);
-    let mut positions = Vec::with_capacity(q);
+    let log_blowup = 4usize;
+    let (q, log_arity) = (8usize, 2usize);
     let mut rng = StdRng::seed_from_u64(0xC0_03);
-    while positions.len() < q {
-        let idx = rng.random_range(0..n);
-        if !positions.contains(&idx) {
-            positions.push(idx);
-        }
-    }
-    // Build the q × q Vandermonde submatrix at distinct generator powers.
-    let mut rows: Vec<Vec<F>> = Vec::with_capacity(q);
-    for &pos in &positions {
-        let y = g.exp_u64(pos as u64);
-        let mut row = Vec::with_capacity(q);
-        let mut acc = F::ONE;
-        for _ in 0..q {
-            row.push(acc);
-            acc *= y;
-        }
-        rows.push(row);
-    }
-    // Gaussian elimination over F.
-    let mut rank = 0usize;
-    for col in 0..q {
-        let mut pivot = None;
-        for (r, row) in rows.iter_mut().enumerate().skip(rank) {
-            if !row[col].is_zero() {
-                pivot = Some(r);
-                break;
+    let mut rand_k = || crate::field::base_to_k(rng.random::<F>(), rng.random::<F>());
+    let zeta1: Vec<K> = (0..log_n).map(|_| rand_k()).collect();
+    let r: Vec<K> = (0..log_n).map(|_| rand_k()).collect();
+    let r_pcs: Vec<K> = (0..log_n).map(|_| rand_k()).collect();
+    let mut points: Vec<Vec<K>> = vec![zeta1.clone(), r.clone()];
+    // Two round coefficients per collapse round and per backend sumcheck round.
+    for i in 0..log_n {
+        for (head, tail) in [(&r, &zeta1), (&r_pcs, &r)] {
+            for bit in [K::ZERO, K::ONE] {
+                let mut p: Vec<K> = head[..i].to_vec();
+                p.push(bit);
+                p.extend_from_slice(&tail[i + 1..]);
+                points.push(p);
             }
         }
-        let Some(pr) = pivot else { continue };
+    }
+    // Queried positions on the codeword's coset: full `2^log_arity` cosets of `q` leaves.
+    let log_l = log_n + log_blowup;
+    let leaves = 1usize << (log_l - log_arity);
+    for _ in 0..q {
+        let leaf = rng.random_range(0..leaves);
+        for slot in 0..(1usize << log_arity) {
+            let x = coset_point(coset_shift(), log_l, leaf + slot * leaves);
+            points.push(pow_point(K::from(x), log_n));
+        }
+    }
+    let count = points.len();
+    assert!(count < n, "{count} functionals on {n} coordinates");
+    let mut rows: Vec<Vec<K>> = points.iter().map(|p| eq_table(p)).collect();
+    // Gaussian elimination over K.
+    let mut rank = 0usize;
+    for col in 0..n {
+        let Some(pr) = (rank..count).find(|&rw| !rows[rw][col].is_zero()) else {
+            continue;
+        };
         rows.swap(rank, pr);
         let inv = rows[rank][col].try_inverse().expect("nonzero pivot");
         for v in rows[rank].iter_mut() {
             *v *= inv;
         }
-        for r in 0..q {
-            if r == rank {
-                continue;
-            }
-            let factor = rows[r][col];
-            if factor.is_zero() {
-                continue;
-            }
-            let pivot_row = rows[rank].clone();
-            for (c, pivot_val) in pivot_row.iter().enumerate() {
-                let sub = factor * *pivot_val;
-                rows[r][c] -= sub;
+        let pivot_row = rows[rank].clone();
+        for (rw, row) in rows.iter_mut().enumerate() {
+            if rw != rank && !row[col].is_zero() {
+                let factor = row[col];
+                for (v, pv) in row.iter_mut().zip(pivot_row.iter()) {
+                    *v -= factor * *pv;
+                }
             }
         }
         rank += 1;
     }
-    assert_eq!(rank, q, "pad Vandermonde rank {rank} < {q}");
+    let relations = 2 * log_n + 1;
+    assert_eq!(
+        rank,
+        count - relations,
+        "R-functional rank {rank}, expected {count} − {relations}"
+    );
 }
 
 // --- AC2: statement coverage -----------------------------------------------------------
@@ -649,7 +683,7 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
     ),
     (
         "ZC-S",
-        &["neg_zc_s_cost_cell_tampered_is_refused"],
+        &["neg_zc_s_compensated_bit_tamper_is_refused"],
         &["kill_zc_s_group_off_passes_compensated_tamper"],
     ),
     (
@@ -659,16 +693,16 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
     ),
     (
         "ZC-T",
-        &["neg_zc_t_mu_tampered_is_refused"],
+        &["neg_zc_t_sum_preserving_ht_tamper_is_refused"],
         &["kill_zc_t_group_off_passes_sum_preserving_ht_tamper"],
     ),
     // U-LIN sub-functionals: neg tests cover each functional; kill-switch infrastructure
-    // for individual U-LIN terms is deferred (STATEMENT.md "Open items") because it would
+    // for individual U-LIN terms is deferred (STATEMENT.md "Follow-ups") because it would
     // require conditionally skipping claims on both prover and verifier sides. The whole
     // U-LIN identity has `roundtrip_bench_nu5` as the honest-case witness.
     (
         "U-LIN/BAL-COST",
-        &["neg_zc_s_cost_cell_tampered_is_refused"],
+        &["neg_bal_cost_cell_tampered_is_refused"],
         &[],
     ),
     (
@@ -684,7 +718,10 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
     ("U-LIN/DIF", &["neg_dif_copy_tampered"], &[]),
     (
         "U-LIN/LOOKUP-SUM",
-        &["neg_bal_coefficient_above_bound_is_refused"],
+        &[
+            "neg_bal_coefficient_above_bound_is_refused",
+            "neg_lookup_sum_mu_tampered_is_refused",
+        ],
         &[],
     ),
     ("U-LIN/MAP", &["neg_map_shamir_coefficient_tampered"], &[]),
@@ -701,9 +738,13 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
     // PCS: only neg tests, one set per backend; a kill switch over a Merkle or proximity
     // check is not a thing (STATEMENT.md "Checks" §PCS — documented exception).
     ("PCS", &["tampered_opened_value_rejected"], &[]),
+    // The hand-written backends: wire tampers die at the PoW or Merkle stage, so each
+    // proximity check also gets a prover-side tamper that reaches it and a kill switch.
     (
         "PCS/BASEFOLD",
         &[
+            "neg_fold_layer_is_refused_by_the_fold_check",
+            "neg_final_poly_shift_is_refused_by_the_final_check",
             "neg_tampered_claimed_value_rejected",
             "neg_tampered_round_polynomial_rejected",
             "neg_tampered_final_poly_rejected",
@@ -711,22 +752,32 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
             "neg_tampered_input_leaf_rejected",
             "neg_wrong_pow_rejected",
         ],
-        &[],
+        &[
+            "kill_fold_check_off_passes_fold_layer",
+            "kill_final_check_off_passes_final_poly_shift",
+        ],
     ),
     (
         "PCS/LIGERO",
         &[
+            "neg_row_off_code_is_refused_by_the_column_check",
+            "neg_wrong_claim_is_refused_by_the_evaluation_check",
             "neg_tampered_claimed_value_rejected",
             "neg_tampered_u_eval_rejected",
             "neg_tampered_u_prox_rejected",
             "neg_tampered_opened_symbol_rejected",
             "neg_wrong_pow_rejected",
         ],
-        &[],
+        &[
+            "kill_column_check_off_passes_row_off_code",
+            "kill_evaluation_check_off_passes_wrong_claim",
+        ],
     ),
     (
         "PCS/WHIR",
         &[
+            "neg_last_layer_is_refused_by_the_final_check",
+            "neg_last_round_shift_is_refused_by_the_final_claim_check",
             "neg_tampered_claimed_value_rejected",
             "neg_tampered_ood_answer_rejected",
             "neg_tampered_round_polynomial_rejected",
@@ -734,7 +785,10 @@ const NEG_KILL_REGISTRY: &[(&str, &[&str], &[&str])] = &[
             "neg_tampered_leaf_rejected",
             "neg_wrong_pow_rejected",
         ],
-        &[],
+        &[
+            "kill_final_check_off_passes_last_layer",
+            "kill_final_claim_check_off_passes_last_round_shift",
+        ],
     ),
 ];
 
@@ -749,9 +803,6 @@ const KILL_EXCEPTIONS: &[&str] = &[
     "U-LIN/LOOKUP-SUM",
     "U-LIN/MAP",
     "PCS",
-    "PCS/BASEFOLD",
-    "PCS/LIGERO",
-    "PCS/WHIR",
 ];
 
 /// Every check ID in STATEMENT.md's checks table has at least one `neg_*` test in the
@@ -778,7 +829,23 @@ fn every_check_has_neg_and_kill() {
             "STATEMENT.md checks table missing `{id}`"
         );
     }
+    // Every registered name is a `#[test]` of this crate.
+    let sources = [
+        include_str!("prover.rs"),
+        include_str!("statement_tests.rs"),
+        include_str!("pcs/fri.rs"),
+        include_str!("pcs/basefold.rs"),
+        include_str!("pcs/ligero.rs"),
+        include_str!("pcs/whir.rs"),
+    ];
     for (id, negs, kills) in NEG_KILL_REGISTRY {
+        for name in negs.iter().chain(kills.iter()) {
+            let needle = format!("fn {name}(");
+            assert!(
+                sources.iter().any(|s| s.contains(&needle)),
+                "check `{id}` names `{name}`, which is not a test"
+            );
+        }
         assert!(!negs.is_empty(), "check `{id}` has no neg test");
         if kills.is_empty() {
             assert!(

@@ -146,7 +146,7 @@ contract](#151-security-contract) states what is and is not claimed.
 | `wardens-circuit` | The ballot STARK: its tables, the statement, the prover and verifier (`ElectionCircuit`), the proof wire format, the hub's and wardens' `StarkValidator` and the voter's `build_ballot`. `STATEMENT.md` documents the AIR. |
 | `wardens-complaint` | Proven complaints: a zero-knowledge proof of a seed claim or a malformed claim about warden `i`'s ML-KEM-768 decapsulation of a package's ciphertext, revealing nothing else, with the native ML-KEM reference and its ml-kem 0.3.7 differentials and the Keccak table. `wardens_complaint::wardens` implements the `ComplaintProver` and `ComplaintVerifier` traits with it. `README.md` has the relation, the constraints and the numbers. Binary `complaint-bench`. |
 | `wardens-wasm` | The wasm-bindgen entry `prove(policy, package, witness, weight)`, its timed variant, `lattice_kat()` and the harnesses (`run.mjs`, `kat.mjs`, examples `fixture`, `native`, `verify`). The wasm library is `ballot_stark_wasm`. |
-| `ballot-sumcheck-proof` | Standalone sumcheck-based proof of the same ballot STATEMENT as `wardens-circuit`: one Möbius-polynomial PCS commitment on p3's `TwoAdicFriPcs`, five Libra-masked zero-checks and one univariate sumcheck. `STATEMENT.md` is the exact relation and the two FRI profiles; a native bench harness compares it against the STARK. Not in `default-members`, not wired into the hub, wardens or `PROOF_SUITE`. |
+| `ballot-sumcheck-proof` | Standalone sumcheck-based proof of the same ballot STATEMENT as `wardens-circuit`, its polynomial commitment behind a trait with four hash-based backends (p3's FRI, Basefold, Ligero, WHIR; eight profiles). `STATEMENT.md` is the exact relation, the backends and the profiles; a native bench harness compares every backend against the STARK. Not in `default-members`, not wired into the hub, wardens or `PROOF_SUITE`. |
 | `wardens-verified` | The production binaries `wardens-hub-verified` and `warden-verified`: the stock hub and warden with the `StarkValidator` and the complaint proof always injected, and election policies loaded from a directory ([Verified binaries and policy files](#133-verified-binaries-and-policy-files)). |
 | `wardens-e2e-verified` | End-to-end tests of verified elections (`verified.rs`): a weighted census, a real hub and five warden nodes in one process, forged envelopes, aggregate openings, proven complaints and voter receipts. |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
@@ -456,6 +456,7 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PROFILE_ID` | `0x01` | `wardens_crypto::lattice` | The lattice profile (`profile_bytes`, 40 bytes) |
 | `PROOF_VERSION` | `0xB5` | `wardens_circuit::wire` | The ballot STARK proof (FRI profile P16x4). `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused |
 | `COMPLAINT_PROOF_VERSION` | `0xC5` | `wardens_complaint::proof` | The complaint proof (45 queries, 14-bit batch PoW). `0x63`, `0x64` and `0xC4` are reserved, never reused |
+| `ballot-sumcheck-proof` profile bytes | `0x41`, `0x42`, `0x51`, `0x52`, `0x61`, `0x62`, `0x71`, `0x72` | `ballot_sumcheck_proof::config` | First byte of the benchmark sumcheck proof: high nibble the PCS backend (`0x4` FRI, `0x5` Basefold, `0x6` Ligero, `0x7` WHIR), low nibble the profile (`1` B16, `2` B4). Outside `PROOF_SUITE`; never a ballot-proof version |
 | `PROOF_SUITE` | `[0xB5, 0xC5]` | `wardens_ballot::params` | Both proof versions, inside `ballot_rules` |
 | `RULES_ENCODING_VERSION` | `0x02` | `wardens_ballot::params` | The `ballot_rules` input |
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
@@ -493,7 +494,7 @@ stored election, signature and proof.
 | Kind | Tags (`wardens_protocol::tags`) |
 |---|---|
 | Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer` |
-| Hash, local or prover only | `offer-check` (a warden's cache of checked envelopes, never on the wire), `csp-identity` (the CSP store key), `lattice-cdt` (the sampler table digest in the profile bytes), `complaint-hedge`, `stark-hedge` and `ballot-hedge` (prover-randomness hedges) |
+| Hash, local or prover only | `offer-check` (a warden's cache of checked envelopes, never on the wire), `csp-identity` (the CSP store key), `lattice-cdt` (the sampler table digest in the profile bytes), `complaint-hedge`, `stark-hedge`, `ballot-hedge` and `sumcheck-hedge` (prover-randomness hedges) |
 | Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-sums`, `partial-aggregate`, `abstain`, `csp-credential` |
 | Retired, never reused | `organizer-request/close` (a close over `election_id` alone), `counted-set` (the counted set as one list hash), `freeze-ack` (an ack without the commitment sums) |
 
@@ -2154,10 +2155,11 @@ than with the fields: one thread proves 1 to 64 approval fields in 155 to 182 ms
 547 ms at ν = 16. `unique_values` adds `n(n−1)/2` columns: at 32 fields, the cap, 496.
 
 An alternative proof system for the same ballot statement lives in `ballot-sumcheck-proof`
-(one Möbius-polynomial commitment on p3's `TwoAdicFriPcs`, five Libra-masked zero-checks
-and one univariate sumcheck) as a measurement benchmark; it is not wired into the protocol
-or `PROOF_SUITE`. `crates/ballot-sumcheck-proof/BENCHMARK.md` compares it against the
-STARK on the same `bench` fixture at ν ∈ {5, 16}.
+(five Libra-masked zero-checks and the linear claims batched into one sumcheck, over a
+polynomial commitment with four interchangeable hash-based backends: p3's FRI, Basefold,
+Ligero and WHIR) as a measurement benchmark; it is not wired into the protocol or
+`PROOF_SUITE`. `crates/ballot-sumcheck-proof/BENCHMARK.md` compares every backend against
+the STARK on the same `bench` fixture at ν ∈ {5, 16}.
 
 End to end (`crates/wardens-e2e-verified/tests/bench.rs`, an ignored test: `cargo test --release -p wardens-e2e-verified --test bench --
 --ignored --nocapture`), a hub and ν warden nodes in one process on 32 threads, 1000 proved ballots

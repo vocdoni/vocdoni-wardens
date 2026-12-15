@@ -1,4 +1,4 @@
-//! Linear-map pieces of U-LIN (STATEMENT.md "Linear map"). Prover tabulates
+//! Linear-map pieces of U-LIN (STATEMENT.md "Checks"). Prover tabulates
 //! `T[x] = M̃(ρ, x)` for `x ∈ {0,1}^{ℓ_w}`; verifier evaluates `ỹ(ρ)` and `M̃(ρ, u)` at an
 //! arbitrary `u ∈ K^{ℓ_w}` from the public values. `A`, `b` are read from
 //! `wardens_crypto::lattice::Matrix`; the per-ballot weight enters the `V` columns as a public
@@ -233,7 +233,7 @@ pub fn tabulate_m_rho(
 }
 
 /// Verifier `M̃(ρ, u)`. Table-based evaluation; kept as the reference the closed form is
-/// tested against. Verifiers call [`m_tilde_at_closed_form`] (STATEMENT.md "Linear map").
+/// tested against. Verifiers call [`m_tilde_at_closed_form`] (STATEMENT.md "Checks").
 pub fn m_tilde_at(
     params: &StarkElectionParams,
     matrix: &Arc<wardens_crypto::lattice::Matrix>,
@@ -263,7 +263,7 @@ fn block_tail_eq(u: &[K], log_len: usize, id: usize) -> K {
     p
 }
 
-/// Closed-form `M̃(ρ, u)` (STATEMENT.md "Linear map"). Avoids tabulating `T[x]` across the
+/// Closed-form `M̃(ρ, u)` (STATEMENT.md "Checks"). Avoids tabulating `T[x]` across the
 /// full `w` index space: for the R block the sum over `e` is pre-aggregated with
 /// `V(e, u_lo) = Π_β((1−u_β) + u_β·ω_e^{2^β})` and the (i,j) sum carries `eq(u_mid, i·18+j)`;
 /// A and V are closed sums over their live entries with `block_tail_eq` zeroing the other

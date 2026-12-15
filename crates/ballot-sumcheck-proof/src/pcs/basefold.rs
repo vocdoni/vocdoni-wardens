@@ -31,6 +31,48 @@ use crate::field::{F, K};
 use crate::linear::mobius_k;
 use crate::mle::{eq_closed_form, eq_table, evaluate_f_at_k, mobius};
 
+/// Test-only tamper of the prover: commits or absorbs data that is Merkle- and
+/// transcript-consistent but off the protocol, so the negative tests of the proximity
+/// checks reach them instead of dying at the PoW or Merkle stage (STATEMENT.md "Tests").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tamper {
+    /// Commits the first fold layer off by one (the honest codeword keeps folding): not
+    /// the fold of the input, and not what the next layer folds from.
+    FoldLayer,
+    /// Adds `X_0 − z_tail[0]` to the final polynomial: the sumcheck's final claim still
+    /// holds, the queried domain points do not.
+    FinalPoly,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TAMPER: core::cell::RefCell<Option<Tamper>> = const { core::cell::RefCell::new(None) };
+}
+
+/// Runs `body` with `t` active on this thread.
+#[cfg(test)]
+pub fn with_tamper<R>(t: Tamper, body: impl FnOnce() -> R) -> R {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TAMPER.with(|c| *c.borrow_mut() = None);
+        }
+    }
+    TAMPER.with(|c| *c.borrow_mut() = Some(t));
+    let _g = Guard;
+    body()
+}
+
+#[cfg(test)]
+fn tamper() -> Option<Tamper> {
+    TAMPER.with(|c| *c.borrow())
+}
+
+#[cfg(not(test))]
+fn tamper() -> Option<Tamper> {
+    None
+}
+
 /// The Basefold backend.
 pub struct BasefoldPcs {
     profile: Profile,
@@ -228,12 +270,31 @@ impl Pcs for BasefoldPcs {
                 round_msgs.push(h);
             }
             if let Some(&next_k) = steps.get(si + 1) {
-                let (root, tree) = self.trees.commit_ext(&f_code, cur_log_l, next_k)?;
+                // The tamper commits an off-by-one copy of the first layer only; the
+                // honest codeword keeps folding so just the fold-consistency check fires.
+                let committed: Vec<K> = if si == 0 && tamper() == Some(Tamper::FoldLayer) {
+                    f_code.iter().map(|x| *x + K::ONE).collect()
+                } else {
+                    f_code.clone()
+                };
+                let (root, tree) = self.trees.commit_ext(&committed, cur_log_l, next_k)?;
                 ch.observe(root.clone());
                 fold_commits.push(root);
                 fold_trees.push(tree);
             } else {
                 final_poly = mobius_k(&f_table);
+                if tamper() == Some(Tamper::FinalPoly) {
+                    let z0 = z
+                        .get(log_n - self.profile.log_final_poly_len)
+                        .copied()
+                        .unwrap_or(K::ZERO);
+                    if let Some(c0) = final_poly.first_mut() {
+                        *c0 -= z0;
+                    }
+                    if let Some(c1) = final_poly.get_mut(1) {
+                        *c1 += K::ONE;
+                    }
+                }
                 for v in &final_poly {
                     ch.observe_algebra_element(*v);
                 }
@@ -409,7 +470,7 @@ impl Pcs for BasefoldPcs {
                 .zip(steps.iter().skip(1))
             {
                 let row = rows.get(q).ok_or(PcsError::Verify("leaf"))?;
-                if row.get(slot).copied() != Some(val) {
+                if crate::groups::on("PCS-BASEFOLD-FOLD") && row.get(slot).copied() != Some(val) {
                     return Err(PcsError::Verify("fold consistency"));
                 }
                 let x0 = coset_point(cur_shift, cur_log_l, leaf);
@@ -421,7 +482,9 @@ impl Pcs for BasefoldPcs {
                 cur_log_l -= k;
             }
             let x = coset_point(cur_shift, cur_log_l, cur_idx);
-            if eval_coeffs(&proof.final_poly, K::from(x)) != val {
+            if crate::groups::on("PCS-BASEFOLD-FINAL")
+                && eval_coeffs(&proof.final_poly, K::from(x)) != val
+            {
                 return Err(PcsError::Verify("final poly"));
             }
         }
@@ -466,13 +529,36 @@ pub(crate) mod tests {
         }
     }
 
-    /// [`roundtrip`] at either kind of point.
+    /// [`roundtrip`] at either kind of point; the verifier must accept and the claimed
+    /// values are checked against the Möbius / multilinear values.
     pub(crate) fn roundtrip_at<P: Pcs>(
         profile: Profile,
         log_n: usize,
         seed: u64,
         multilinear: bool,
     ) -> Roundtrip<P> {
+        let (rt, res) = attempt::<P>(profile, log_n, seed, multilinear);
+        res.unwrap();
+        let (rounds, point, _) = &rt;
+        let n = 1usize << log_n;
+        for (ri, (_, vals)) in rounds.iter().enumerate() {
+            for (c, v) in vals.iter().enumerate() {
+                let col = rand_col(n, seed * 100 + (ri * 10 + c) as u64);
+                let z = point.coords(log_n).unwrap();
+                assert_eq!(*v, evaluate_f_at_k(&col, &z));
+            }
+        }
+        rt
+    }
+
+    /// Commits three rounds of (3, 2, 6) columns, opens and verifies with fresh
+    /// transcripts; returns the proof and the verifier's result (for the tamper tests).
+    pub(crate) fn attempt<P: Pcs>(
+        profile: Profile,
+        log_n: usize,
+        seed: u64,
+        multilinear: bool,
+    ) -> (Roundtrip<P>, Result<(), PcsError>) {
         let n = 1usize << log_n;
         let pcs = P::new(profile, [seed as u8; 32]);
         let widths = [3usize, 2, 6];
@@ -502,17 +588,8 @@ pub(crate) mod tests {
         let point_v = sample_point(&mut tv, log_n, multilinear);
         assert_eq!(point, point_v);
         let rounds: Vec<(Commitment, Vec<K>)> = roots.into_iter().zip(opened).collect();
-        pcs.verify(&rounds, log_n, &point_v, &proof, &mut tv)
-            .unwrap();
-        // The claimed values are the Möbius values.
-        for (ri, (_, vals)) in rounds.iter().enumerate() {
-            for (c, v) in vals.iter().enumerate() {
-                let col = rand_col(n, seed * 100 + (ri * 10 + c) as u64);
-                let z = point.coords(log_n).unwrap();
-                assert_eq!(*v, evaluate_f_at_k(&col, &z));
-            }
-        }
-        (rounds, point, proof)
+        let res = pcs.verify(&rounds, log_n, &point_v, &proof, &mut tv);
+        ((rounds, point, proof), res)
     }
 
     /// Verifies `proof` against `rounds` with a fresh transcript.
@@ -552,6 +629,46 @@ pub(crate) mod tests {
             let _ = roundtrip::<BasefoldPcs>(profile, 10, seed);
             let _ = roundtrip_at::<BasefoldPcs>(profile, 10, seed + 20, true);
         }
+    }
+
+    /// A committed fold layer that is not the fold of the input is Merkle-valid and keeps
+    /// every later layer consistent, so only the fold-consistency check refuses it.
+    #[test]
+    fn neg_fold_layer_is_refused_by_the_fold_check() {
+        let (_, res) = with_tamper(Tamper::FoldLayer, || {
+            attempt::<BasefoldPcs>(BASEFOLD_B16, 10, 50, false)
+        });
+        assert!(matches!(res, Err(PcsError::Verify("fold consistency"))));
+    }
+
+    #[test]
+    fn kill_fold_check_off_passes_fold_layer() {
+        crate::groups::with_disabled(&["PCS-BASEFOLD-FOLD"], || {
+            let (_, res) = with_tamper(Tamper::FoldLayer, || {
+                attempt::<BasefoldPcs>(BASEFOLD_B16, 10, 51, false)
+            });
+            res.expect("verify accepts with PCS-BASEFOLD-FOLD off");
+        });
+    }
+
+    /// A final polynomial shifted by `X_0 − z_tail[0]` keeps the sumcheck's final claim and
+    /// is refused by the per-query final-polynomial check alone.
+    #[test]
+    fn neg_final_poly_shift_is_refused_by_the_final_check() {
+        let (_, res) = with_tamper(Tamper::FinalPoly, || {
+            attempt::<BasefoldPcs>(BASEFOLD_B16, 10, 52, false)
+        });
+        assert!(matches!(res, Err(PcsError::Verify("final poly"))));
+    }
+
+    #[test]
+    fn kill_final_check_off_passes_final_poly_shift() {
+        crate::groups::with_disabled(&["PCS-BASEFOLD-FINAL"], || {
+            let (_, res) = with_tamper(Tamper::FinalPoly, || {
+                attempt::<BasefoldPcs>(BASEFOLD_B16, 10, 53, false)
+            });
+            res.expect("verify accepts with PCS-BASEFOLD-FINAL off");
+        });
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crate::transcript::Transcript;
 
 /// Zero-check proof: inner sumcheck plus the final column MLE evaluations at `σ ∈ K^s`.
 /// Each entry is one column's `ṽ(σ)`; the caller binds these through U-LIN as
-/// `BlockEval`/`Eval` claims on the committed columns (STATEMENT.md "Linear claims").
+/// `BlockEval`/`Eval` claims on the committed columns (STATEMENT.md "Checks").
 #[derive(Clone, Debug)]
 pub struct ZeroCheckProof {
     pub sumcheck: Proof,

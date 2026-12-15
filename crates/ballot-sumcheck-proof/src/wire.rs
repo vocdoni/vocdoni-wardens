@@ -43,8 +43,13 @@ impl WireK {
         Self { a, b }
     }
 
+    /// Both components below `p`.
+    pub fn is_canonical(self) -> bool {
+        self.a < F::ORDER_U64 && self.b < F::ORDER_U64
+    }
+
     pub fn into_k(self) -> Option<K> {
-        if self.a >= F::ORDER_U64 || self.b >= F::ORDER_U64 {
+        if !self.is_canonical() {
             return None;
         }
         let fa = F::from_u64(self.a);
@@ -109,12 +114,12 @@ pub struct Proof<P: Pcs> {
     /// Round-1 Merkle commitment (typed; postcard decodes into the same `Mmcs::Commitment`
     /// the verifier hands p3 directly).
     pub commit_w: Commitment,
-    /// Round-2 Merkle commitment: `(h_0, h_1)` (STATEMENT.md "Lookup").
+    /// Round-2 Merkle commitment: `(h_0, h_1)` (STATEMENT.md "Checks").
     pub commit_h: Commitment,
     /// Round-1 opened values at the point: `(w, R_0, R_1)` (STATEMENT.md "Masks and zero
     /// knowledge"). `R = R_0 + u·R_1` is the uniform mask that keeps every PCS reveal hiding.
     pub opened_round1: [WireK; 3],
-    /// Round-2 opened values at the point: `(h_0, h_1)` (STATEMENT.md "Lookup").
+    /// Round-2 opened values at the point: `(h_0, h_1)` (STATEMENT.md "Checks").
     pub opened_round2: [WireK; 2],
     /// The claim binding of the backend's kind (STATEMENT.md "Proof format").
     pub binding: Binding,
@@ -125,10 +130,42 @@ pub struct Proof<P: Pcs> {
     pub zero_checks: Vec<WireZeroCheck>,
     /// Libra mask sums per zero-check.
     pub mask_sums: Vec<WireK>,
-    /// Mask reveal `δ_R` (STATEMENT.md "Masks and zero knowledge").
+    /// Mask reveal `δ_R` (STATEMENT.md "Zero knowledge").
     pub delta_r: WireK,
     /// Reserved alternative binding slot kept for the fuller proof format.
     pub roots: Vec<[u8; 32]>,
+}
+
+impl<P: Pcs> Proof<P> {
+    /// Every `WireK` of the body is canonical (AGENTS.md "Strict canonical decoders"); the
+    /// backend's opening checks its own field elements on decode.
+    fn check_canonical(&self) -> Result<(), WireError> {
+        let binding: Vec<WireK> = match &self.binding {
+            Binding::Univariate {
+                opened_qg, g_top, ..
+            } => opened_qg.iter().copied().chain([*g_top]).collect(),
+            Binding::Multilinear { rounds_flat } => rounds_flat.clone(),
+        };
+        let all = self
+            .opened_round1
+            .iter()
+            .chain(self.opened_round2.iter())
+            .chain(binding.iter())
+            .chain(self.mask_sums.iter())
+            .chain(core::iter::once(&self.delta_r))
+            .chain(self.zero_checks.iter().flat_map(|zc| {
+                zc.rounds_flat
+                    .iter()
+                    .chain(zc.final_evals.iter())
+                    .chain([&zc.sumcheck_final_value, &zc.g_at_sigma])
+            }));
+        for wk in all {
+            if !wk.is_canonical() {
+                return Err(WireError::NonCanonicalK);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<P: Pcs> fmt::Debug for Proof<P> {
@@ -206,10 +243,12 @@ pub fn decode_proof<P: Pcs>(profile: Profile, bytes: &[u8]) -> Result<Proof<P>, 
     if !rest.is_empty() {
         return Err(WireError::TrailingBytes);
     }
-    // Strict canonical check: re-encoding must match the body byte-for-byte.
+    // Strict canonical check: re-encoding must match the body byte-for-byte, and every
+    // field element is below p.
     if postcard::experimental::serialized_size(&proof) != Ok(body.len()) {
         return Err(WireError::NonCanonical);
     }
+    proof.check_canonical()?;
     Ok(proof)
 }
 
@@ -399,6 +438,34 @@ mod tests {
         let decoded = decode_proof::<BytesPcs>(B16, &bytes).unwrap();
         let bytes2 = encode_proof(B16, &decoded).unwrap();
         assert_eq!(bytes, bytes2);
+    }
+
+    /// A `WireK` component at or above `p` re-encodes to the same bytes, so only the
+    /// explicit canonical check refuses it.
+    #[test]
+    fn non_canonical_field_element_refused() {
+        let mut p = sample_proof();
+        p.delta_r = WireK {
+            a: F::ORDER_U64,
+            b: 0,
+        };
+        let bytes = encode_proof(B16, &p).unwrap();
+        assert!(matches!(
+            decode_proof::<BytesPcs>(B16, &bytes),
+            Err(WireError::NonCanonicalK)
+        ));
+        let mut p = sample_proof();
+        p.zero_checks.push(WireZeroCheck {
+            rounds_flat: vec![WireK { a: 1, b: u64::MAX }],
+            final_evals: vec![],
+            sumcheck_final_value: WireK::default(),
+            g_at_sigma: WireK::default(),
+        });
+        let bytes = encode_proof(B16, &p).unwrap();
+        assert!(matches!(
+            decode_proof::<BytesPcs>(B16, &bytes),
+            Err(WireError::NonCanonicalK)
+        ));
     }
 
     #[test]

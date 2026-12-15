@@ -32,8 +32,9 @@ pub type Pcs = TwoAdicFriPcs<Val, Dft, Mmcs, ChallengeMmcs>;
 pub type Commitment = <Mmcs as p3_commit::Mmcs<Val>>::Commitment;
 
 /// The polynomial commitment backends (STATEMENT.md "PCS backends"). The high nibble of a
-/// profile's version byte names the backend so proofs of one are never fed to another; the
-/// low nibble is the profile's wire revision (FRI is at its second, after the typed opening).
+/// profile's version byte names the backend (`0x4` FRI, `0x5` Basefold, `0x6` Ligero, `0x7`
+/// WHIR) so proofs of one are never fed to another, and the low nibble is the profile; the
+/// range avoids every byte the ballot STARK uses or reserves (SPEC.md "Version constants").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Fri,
@@ -108,7 +109,7 @@ pub const B4: Profile = FRI_B4;
 pub const FRI_B16: Profile = Profile {
     name: "B16",
     backend: Backend::Fri,
-    version: 0x03,
+    version: 0x41,
     log_blowup: 4,
     num_queries: 46,
     query_pow_bits: 16,
@@ -120,7 +121,7 @@ pub const FRI_B16: Profile = Profile {
 pub const FRI_B4: Profile = Profile {
     name: "B4",
     backend: Backend::Fri,
-    version: 0x04,
+    version: 0x42,
     log_blowup: 2,
     num_queries: 93,
     query_pow_bits: 16,
@@ -134,29 +135,30 @@ pub const FRI_B4: Profile = Profile {
 pub const BASEFOLD_B16: Profile = Profile {
     name: "B16",
     backend: Backend::Basefold,
-    version: 0x11,
+    version: 0x51,
     ..FRI_B16
 };
 
 pub const BASEFOLD_B4: Profile = Profile {
     name: "B4",
     backend: Backend::Basefold,
-    version: 0x12,
+    version: 0x52,
     ..FRI_B4
 };
 
-/// Ligero at the same rate and PoW, opening `num_queries` columns.
+/// Ligero at the same code parameters and PoW, opening `num_queries` columns; its rate is
+/// `(ℓ + t)/(ℓ·2^log_blowup)`, a little below `2^−log_blowup` (STATEMENT.md "Profiles").
 pub const LIGERO_B16: Profile = Profile {
     name: "B16",
     backend: Backend::Ligero,
-    version: 0x21,
+    version: 0x61,
     ..FRI_B16
 };
 
 pub const LIGERO_B4: Profile = Profile {
     name: "B4",
     backend: Backend::Ligero,
-    version: 0x22,
+    version: 0x62,
     ..FRI_B4
 };
 
@@ -165,7 +167,7 @@ pub const LIGERO_B4: Profile = Profile {
 pub const WHIR_B16: Profile = Profile {
     name: "B16",
     backend: Backend::Whir,
-    version: 0x31,
+    version: 0x71,
     max_log_arity: 4,
     ..FRI_B16
 };
@@ -173,7 +175,7 @@ pub const WHIR_B16: Profile = Profile {
 pub const WHIR_B4: Profile = Profile {
     name: "B4",
     backend: Backend::Whir,
-    version: 0x32,
+    version: 0x72,
     max_log_arity: 4,
     ..FRI_B4
 };
@@ -205,12 +207,20 @@ mod tests {
                 p.version
             );
             let nibble = match p.backend {
-                Backend::Fri => 0x0,
-                Backend::Basefold => 0x1,
-                Backend::Ligero => 0x2,
-                Backend::Whir => 0x3,
+                Backend::Fri => 0x4,
+                Backend::Basefold => 0x5,
+                Backend::Ligero => 0x6,
+                Backend::Whir => 0x7,
             };
             assert_eq!(p.version >> 4, nibble, "{}", p.label());
+            // Never a byte the ballot STARK uses or reserves (wardens_circuit::wire).
+            assert!(
+                !(0x01..=0x06).contains(&p.version)
+                    && !(0x12..=0x16).contains(&p.version)
+                    && ![0xA5, 0xB4, 0xB5].contains(&p.version),
+                "{} clashes with a ballot-proof version byte",
+                p.label()
+            );
         }
     }
 }

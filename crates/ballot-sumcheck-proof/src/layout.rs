@@ -21,7 +21,7 @@ pub struct Block {
     pub len: usize,
 }
 
-/// Bits per field of `v - min` and of `max - v` (STATEMENT.md §R-BAL). `max - min ≤ 1` takes
+/// Bits per field of `v - min` and of `max - v` (STATEMENT.md "Checks" §R-BAL). `max - min ≤ 1` takes
 /// no bit column; `max - min = 2^b - 1` needs only the lower decomposition.
 pub fn value_bits(mode: &BallotMode) -> (usize, usize) {
     let d = mode.max_value.saturating_sub(mode.min_value);
@@ -33,7 +33,7 @@ pub fn value_bits(mode: &BallotMode) -> (usize, usize) {
     }
 }
 
-/// Bits of `cost - min_sum` and of `limit - cost` (STATEMENT.md §R-BAL).
+/// Bits of `cost - min_sum` and of `limit - cost` (STATEMENT.md "Checks" §R-BAL).
 pub fn cost_bits(mode: &BallotMode, max_weight: u64) -> usize {
     let limit = if mode.cost_from_weight {
         max_weight
@@ -77,12 +77,12 @@ pub struct Layout {
     pub inv: Option<Block>,
     pub s: Block,
     pub mu: Block,
-    /// Mask block for the five Libra sumchecks (STATEMENT.md "Masks and zero knowledge").
+    /// Mask block for the five Libra sumchecks (STATEMENT.md "Zero knowledge").
     pub g: Block,
-    /// Aligned random pad block (STATEMENT.md "Masks and zero knowledge"): queries plus PCS
+    /// Aligned random pad block (STATEMENT.md "Zero knowledge"): queries plus PCS
     /// opening points fit inside it.
     pub padw: Block,
-    /// `h`'s HT block at the address of `MU` (STATEMENT.md "Lookup"). Live on the first 256.
+    /// `h`'s HT block at the address of `MU` (STATEMENT.md "Checks"). Live on the first 256.
     pub ht: Block,
     /// `h`'s aligned random block (same rule as `PADW` for `h`).
     pub h_random: Block,
@@ -93,6 +93,28 @@ impl Layout {
     /// Builds the layout from a validated policy. Returns `Err` if a mode option is unsupported
     /// or the pad cannot fit the profile's queries and opening points.
     pub fn new(p: &StarkElectionParams, profile: Profile) -> Result<Self, LayoutError> {
+        // ZC-L's Libra mask has `4·log N + 1` coefficients, and `log N` is only known once
+        // the blocks are placed: build with a guess, rebuild with the real value when it
+        // was short (placing a larger G never shrinks N, so one rebuild settles it).
+        let mut l_w = 17usize;
+        loop {
+            let lay = Self::build(p, profile, l_w)?;
+            let log_n = lay.n.trailing_zeros() as usize;
+            if log_n <= l_w {
+                // The masks are written as K-pairs at `g.offset + k` and
+                // `g.offset + g.len/2 + k` (`ballot::write_k_at`); every coefficient must
+                // land inside G.
+                if crate::claims::widths_for(&lay, &p.mode).total > lay.g.len / 2 {
+                    return Err(LayoutError::MaskSpace);
+                }
+                return Ok(lay);
+            }
+            l_w = log_n;
+        }
+    }
+
+    /// The layout with ZC-L's mask sized for `l_w` variables (`new` picks `l_w`).
+    fn build(p: &StarkElectionParams, profile: Profile, l_w: usize) -> Result<Self, LayoutError> {
         let nu = usize::from(p.wardens.nu);
         let theta = usize::from(p.wardens.theta);
         let lanes = usize::from(p.packing().lanes);
@@ -197,9 +219,9 @@ impl Layout {
             0
         };
         let sb = bitlen(s_len.saturating_sub(1) as u64);
-        // Use l_w as log2(current off + some upper bound); the final N is a power of two, so
-        // overshooting slightly is fine.
-        let g_live = 2 * (4 * fb + 1 + 4 * pb + 1 + 4 * sb + 1 + 4 * 17 + 1 + 4 * 9 + 1);
+        // One K-pair per Libra coefficient of the five zero-checks (`ballot::mask_widths`);
+        // ZC-L runs over all `l_w = log N` variables, ZC-T over 9.
+        let g_live = 2 * (4 * fb + 1 + 4 * pb + 1 + 4 * sb + 1 + 4 * l_w + 1 + 4 * 9 + 1);
         // One pad row past the live mask coefficients: the block's σ claim is masked.
         let g_len = pow2_ceil(g_live.saturating_add(1));
         off = align_up(off, g_len);
@@ -288,6 +310,8 @@ pub enum LayoutError {
     PadTooSmall,
     #[error("an opened block has no pad past its live entries")]
     BlockWithoutPad,
+    #[error("the Libra masks do not fit the G block")]
+    MaskSpace,
 }
 
 fn place(off: &mut usize, live: usize, len: usize) -> Block {
@@ -371,9 +395,38 @@ mod tests {
             );
             assert_eq!(lay.r.offset, 0, "{}: R starts at zero", profile.name);
             assert!(lay.padw.len >= profile.w_reveals() + 2);
-            // `HT` sits at the address of `MU` (STATEMENT.md "Lookup").
+            // `HT` sits at the address of `MU` (STATEMENT.md "Checks").
             assert_eq!(lay.ht.offset, lay.mu.offset);
         }
+    }
+
+    /// "Choose exactly one of four" at ν = 16: N = 2^18, so ZC-L's mask needs 73 K-slots
+    /// and the G block must grow past 256 (a fixed `4·17 + 1` reservation overflowed it).
+    #[test]
+    fn g_block_fits_the_masks_at_nu16_small_mode() {
+        use wardens_ballot::mode::BallotMode;
+        use wardens_ballot::testing::fixture_with_census;
+        let mode = BallotMode {
+            num_fields: 4,
+            min_value: 0,
+            max_value: 1,
+            unique_values: false,
+            cost_exponent: 1,
+            max_value_sum: 1,
+            min_value_sum: 1,
+            cost_from_weight: false,
+            weighted: false,
+        };
+        let f = fixture_with_census(16, 9, mode, 20, 6, 6, 2);
+        let lay = Layout::new(&f.policy, B16).unwrap();
+        assert_eq!(lay.n, 1 << 18);
+        let widths = crate::claims::widths_for(&lay, &f.policy.mode);
+        assert!(
+            widths.total <= lay.g.len / 2,
+            "masks need {} K-slots, G holds {}",
+            widths.total,
+            lay.g.len / 2
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Ballot blocks of the witness vector and ZC-F/ZC-P/ZC-S constraint closures
 //! (STATEMENT.md "Witness vector" and "Checks"). Raw column semantics mirror
-//! `wardens_circuit::tables::ballot::ballot_trace` (STATEMENT.md "R-BAL").
+//! `wardens_circuit::tables::ballot::ballot_trace` (STATEMENT.md "Checks").
 //!
 //! ZC-F column order is `[v, vlo_0..vlo_{lo_bits-1}, vhi_0..vhi_{hi_bits-1}, p2?, p3?]`
 //! and row order is: the range row(s) first, then `p2 − v·v` and `p3 − p2·v` where
@@ -20,14 +20,14 @@ use crate::layout::Layout;
 use crate::zerocheck::Mask;
 
 /// Why the ballot fill failed. Shape only; tampered values do not fail, they just produce
-/// column cells that break the zero-checks (STATEMENT.md "Failure modes").
+/// column cells that break the zero-checks (STATEMENT.md "Tests").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BallotFillError {
     #[error("vote count does not match num_fields")]
     VoteCount,
 }
 
-/// Libra masks of the five zero-checks (STATEMENT.md "Masks and zero knowledge"). ZC-P is
+/// Libra masks of the five zero-checks (STATEMENT.md "Zero knowledge"). ZC-P is
 /// present only when `unique_values` holds; ZC-L runs over `log N` variables, ZC-T over 9
 /// (the lookup table width).
 #[derive(Clone, Debug, Default)]
@@ -101,7 +101,7 @@ impl ZcFShape {
 }
 
 /// ZC-F constraint closure. `cols` is a row in the order `ZcFShape` documents. Every
-/// entry of the returned vector is zero on a well-formed row (STATEMENT.md "R-BAL").
+/// entry of the returned vector is zero on a well-formed row (STATEMENT.md "Checks").
 pub fn zc_f_closure(mode: &BallotMode) -> impl Fn(&[K]) -> Vec<K> + Clone {
     let shape = ZcFShape::new(mode);
     let min = K::from_u64(mode.min_value);
@@ -228,7 +228,7 @@ fn prefix_ones(len: usize, live: usize) -> Vec<F> {
 /// Fills V, VLO, VHI, P2, P3, DIF, INV and S from `votes` at `weight`. Returns the
 /// `u64` cost (low 64 bits) that the S block carries; for a validated ballot it equals
 /// `check_ballot`'s result. Tampered votes are not refused; their columns break their
-/// zero-check (see STATEMENT.md "R-BAL").
+/// zero-check (see STATEMENT.md "Checks").
 pub fn fill_ballot_blocks(
     layout: &Layout,
     mode: &BallotMode,
@@ -262,7 +262,7 @@ pub fn fill_ballot_blocks(
             }
         }
     }
-    // P2 = v·v, P3 = P2·v (STATEMENT.md "R-BAL"; P2 exists at `e ≥ 2`, P3 at `e = 3`).
+    // P2 = v·v, P3 = P2·v (STATEMENT.md "Checks"; P2 exists at `e ≥ 2`, P3 at `e = 3`).
     if let Some(block) = layout.p2 {
         for (j, &v) in votes.iter().enumerate() {
             let vf = F::from_u64(v);
@@ -279,7 +279,7 @@ pub fn fill_ballot_blocks(
             }
         }
     }
-    // DIF, INV for every pair `a < b` (STATEMENT.md "R-BAL" `BAL-UNIQ`). A zero diff
+    // DIF, INV for every pair `a < b` (STATEMENT.md "Checks" `BAL-UNIQ`). A zero diff
     // leaves INV at zero and ZC-P flags the duplicate.
     if let (Some(dif), Some(inv)) = (layout.dif, layout.inv) {
         let mut idx = 0usize;
@@ -301,7 +301,7 @@ pub fn fill_ballot_blocks(
     }
     // S: `cost` (one cell), then `cost_bits` bits of `cost − min_sum` and `cost_bits`
     // bits of `limit − cost` with `limit = weight` when `cost_from_weight` else
-    // `max_value_sum` (STATEMENT.md "R-BAL").
+    // `max_value_sum` (STATEMENT.md "Checks").
     let cost_u64 = cost_of(mode, votes);
     let limit = if mode.cost_from_weight {
         weight
@@ -461,7 +461,7 @@ pub fn read_ballot_masks(layout: &Layout, unique: bool, l_w: usize, w_vec: &[F])
     }
 }
 
-/// Fixed K-slot offsets of the five ZC masks inside the G block (STATEMENT.md "Masks").
+/// Fixed K-slot offsets of the five ZC masks inside the G block (STATEMENT.md "Zero knowledge").
 #[derive(Clone, Copy, Debug)]
 pub struct MaskWidths {
     pub f_off: usize,
@@ -540,12 +540,13 @@ fn random_mask(s: usize, d: usize, rng: &mut StdRng) -> Mask {
 }
 
 fn rand_k(rng: &mut StdRng) -> K {
-    // Reject above the Goldilocks modulus `p = 2^64 − 2^32 + 1` to keep the draw uniform.
     base_to_k(rand_f(rng), rand_f(rng))
 }
 
+/// Uniform in `F`: Goldilocks's `StandardUniform` rejects draws at or above `p`, so no
+/// residue is favoured (a plain `u64 % p` would double the weight of values below `2^32`).
 fn rand_f(rng: &mut StdRng) -> F {
-    F::from_u64(rng.random::<u64>() % 0xFFFF_FFFF_0000_0001)
+    rng.random::<F>()
 }
 
 fn log2_len(len: usize) -> usize {

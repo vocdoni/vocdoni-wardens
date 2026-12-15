@@ -1,4 +1,4 @@
-//! Linear claims and U-LIN batching (STATEMENT.md "Linear claims and U-LIN"). A claim is a
+//! Linear claims and U-LIN batching (STATEMENT.md "Checks"). A claim is a
 //! public linear functional `A` on a committed column `f`. The verifier knows `A` through its
 //! `Ã` evaluation and `Σ_x A(x)`; the prover's weight vectors `W_w`, `W_h`, `W_R` combine the
 //! per-column claims linearly with transcript γ-powers.
@@ -20,7 +20,7 @@ pub enum Column {
     R,
 }
 
-/// One linear functional on a committed column (STATEMENT.md "Linear claims"). The verifier
+/// One linear functional on a committed column (STATEMENT.md "Checks"). The verifier
 /// uses `evaluate_tilde` and `sum`; the prover uses `tabulate` to build the batched weight
 /// vector. `Map` is left to the caller because it leans on `linmap::tabulate_m_rho`.
 #[derive(Clone, Debug)]
@@ -109,7 +109,7 @@ impl Claim {
     }
 }
 
-/// `E_W(ζ)` closed form (STATEMENT.md "Linear claims"). `W` is `K`-valued; `log_n` fixes `N`.
+/// `E_W(ζ)` closed form (STATEMENT.md "Checks"). `W` is `K`-valued; `log_n` fixes `N`.
 pub fn eval_e_w_k(w: &[K], zeta: K, log_n: usize) -> K {
     let big_n = 1u64 << log_n;
     let inv_n = K::from_u64(big_n).try_inverse().unwrap_or(K::ZERO);
@@ -128,7 +128,7 @@ pub fn eval_e_w_k(w: &[K], zeta: K, log_n: usize) -> K {
     inv_n * ((K::ONE - zeta_n) * sum_w + zeta_n * prod * w_tilde_z_star)
 }
 
-/// Explicit `E_W` coefficient vector of length `N` (STATEMENT.md "Linear claims"):
+/// Explicit `E_W` coefficient vector of length `N` (STATEMENT.md "Checks"):
 /// `E_W = (1/N)[Ŵ[0] + Σ_{i≥1} Ŵ[i]·Y^{N−i}]` with `Ŵ_0 = W(0) + W(1)`, `Ŵ_1 = W(1)`
 /// applied low-bit-first per variable.
 pub fn e_w_coeffs(w: &[K]) -> Vec<K> {

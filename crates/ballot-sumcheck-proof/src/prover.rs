@@ -37,8 +37,11 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::public::public_values;
+use wardens_crypto::hash::h_secret;
 use wardens_crypto::lattice::{D, Matrix, RANK};
 use wardens_protocol::package::{Package, PackageWitness, pkg_digest};
+use wardens_protocol::tags;
+use zeroize::Zeroizing;
 
 /// Milliseconds per phase of one proof (STATEMENT.md "API").
 #[derive(Clone, Copy, Debug, Default)]
@@ -123,7 +126,7 @@ pub enum VerifyError {
 }
 
 // Test-only hook that lets a unit test mutate `w_vec` after the ballot blocks are filled,
-// so negative tests can reach the proof body (STATEMENT.md "Failure modes"). Absent in
+// so negative tests can reach the proof body (STATEMENT.md "Tests"). Absent in
 // non-test builds; matches `wardens_circuit::groups::with_disabled`'s shape.
 #[cfg(test)]
 type TamperFn = Box<dyn Fn(&mut [F], &Layout)>;
@@ -150,7 +153,7 @@ pub fn with_tamper<R>(f_t: TamperFn, body: impl FnOnce() -> R) -> R {
 }
 
 /// Runs `body` with a tamper hook that lets a test mutate `h_0` and `h_1` after the honest
-/// fill and before commit_2 (STATEMENT.md "Failure modes"). The hook receives one slice, with
+/// fill and before commit_2 (STATEMENT.md "Tests"). The hook receives one slice, with
 /// `h_0` in the first half and `h_1` in the second.
 #[cfg(test)]
 pub fn with_h_tamper<R>(f_t: TamperFn, body: impl FnOnce() -> R) -> R {
@@ -257,20 +260,31 @@ impl<P: Pcs> Prover<P> {
         let big_n = self.layout.n;
         let log_n = big_n.trailing_zeros() as usize;
 
-        // Hedge: OS entropy mixed with the package digest and the witness nonce.
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).map_err(|e| ProveError::Entropy(e.to_string()))?;
-        let mix = blake3::derive_key(
-            "vocdoni-wardens sumcheck v0 hedge",
-            &[
-                seed.as_slice(),
-                pkg_digest(&pkg.to_bytes()).as_slice(),
-                &w.nonce,
-            ]
-            .concat(),
-        );
-        let mut rng = StdRng::from_seed(mix);
-        let mmcs_seed = blake3::derive_key("vocdoni-wardens sumcheck v0 mmcs", &mix);
+        // Hedge: OS entropy mixed with the witness secrets (seeds and Shamir coefficients)
+        // and the public package digest and nonce through `h_secret`, as the STARK's
+        // `ballot-hedge`, so a weak OS RNG alone does not expose the masks (STATEMENT.md
+        // "Zero knowledge"). Every secret buffer is zeroized on drop.
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut()).map_err(|e| ProveError::Entropy(e.to_string()))?;
+        let mut secret: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+        for s in &w.seeds {
+            secret.extend_from_slice(s.as_ref());
+        }
+        for poly in &w.coeffs {
+            for c in poly.iter() {
+                secret.extend_from_slice(&c.value().to_le_bytes());
+            }
+        }
+        let digest = pkg_digest(&pkg.to_bytes());
+        let mix = Zeroizing::new(h_secret(
+            tags::hash::SUMCHECK_HEDGE,
+            &[seed.as_slice(), &secret, digest.as_slice(), &w.nonce],
+        ));
+        let mut rng = StdRng::from_seed(*mix);
+        let mmcs_seed = Zeroizing::new(h_secret(
+            tags::hash::SUMCHECK_HEDGE,
+            &[b"mmcs", mix.as_slice()],
+        ));
 
         // Fill w: R, A, ballot blocks, Libra masks (G), random pads inside the ballot
         // extent, PADW and the inter-block gaps outside the ballot extent.
@@ -286,7 +300,7 @@ impl<P: Pcs> Prover<P> {
         )?;
         let masks = fill_ballot_masks(&self.layout, &self.params.mode, log_n, &mut rng, &mut w_vec);
         fill_random_pads(&self.layout, &self.params.mode, log_n, &mut rng, &mut w_vec);
-        // MU multiplicities (STATEMENT.md "Lookup"). Fills live entries from R's coefficients;
+        // MU multiplicities (STATEMENT.md "Checks"). Fills live entries from R's coefficients;
         // unused slots stay random so the block MLE is masked on every reveal.
         fill_mu_from_r(&self.layout, &mut w_vec)?;
         fill_padw(&self.layout, &mut rng, &mut w_vec);
@@ -297,12 +311,12 @@ impl<P: Pcs> Prover<P> {
         let mut r1_vec: Vec<F> = Vec::with_capacity(big_n);
         use rand::RngExt;
         for _ in 0..big_n {
-            r0_vec.push(F::from_u64(rng.random::<u64>() % 0xFFFF_FFFF_0000_0001));
-            r1_vec.push(F::from_u64(rng.random::<u64>() % 0xFFFF_FFFF_0000_0001));
+            r0_vec.push(rng.random::<F>());
+            r1_vec.push(rng.random::<F>());
         }
 
         // Round 1: commit (w, R_0, R_1).
-        let pcs = P::new(self.profile, mmcs_seed);
+        let pcs = P::new(self.profile, *mmcs_seed);
         let (commit_w, pd_w) = pcs.commit(&[&w_vec, &r0_vec, &r1_vec])?;
 
         // Transcript: domain, version, public values, commit_1.
@@ -610,8 +624,28 @@ impl<P: Pcs> Prover<P> {
             delta_r: WireK::from_k(delta_r),
             roots: vec![],
         };
+        // The base-field secret columns are cleared before they drop (STATEMENT.md "Zero
+        // knowledge"); the K-valued sumcheck tables derived from them are not.
+        for v in [
+            &mut w_vec,
+            &mut r0_vec,
+            &mut r1_vec,
+            &mut h0_vec,
+            &mut h1_vec,
+        ] {
+            wipe_f(v);
+        }
         Ok(encode_proof(self.profile, &proof)?)
     }
+}
+
+/// Overwrites a base-field buffer with zeros; `black_box` keeps the stores from being
+/// optimised away (Goldilocks does not implement `Zeroize`).
+fn wipe_f(v: &mut [F]) {
+    for x in v.iter_mut() {
+        *x = F::ZERO;
+    }
+    core::hint::black_box(&*v);
 }
 
 /// Wire form of a ZC record (STATEMENT.md "Proof format"): round polynomials flattened
@@ -789,7 +823,7 @@ fn run_zc_p(
     }))
 }
 
-/// Build the two base columns of `h = h_0 + u·h_1` (STATEMENT.md "Lookup"). `h` is live on
+/// Build the two base columns of `h = h_0 + u·h_1` (STATEMENT.md "Checks"). `h` is live on
 /// the R prefix (`1/(α − w_x)`) and on HT (`mu_v/(α − T_v)` for the 256-entry table at MU's
 /// address). Every other cell gets a fresh K sample so the committed polynomial reveals
 /// nothing about live rows. A zero denominator aborts with `ProveError::Ulin`.
@@ -857,14 +891,15 @@ fn build_h_columns(
         if !in_r_live && !in_ht_live {
             // R pad, HT pad, every outside-block cell: random K.
             *cell = {
-                let a = F::from_u64(rng.random::<u64>() % 0xFFFF_FFFF_0000_0001);
-                let b = F::from_u64(rng.random::<u64>() % 0xFFFF_FFFF_0000_0001);
+                let a = rng.random::<F>();
+                let b = rng.random::<F>();
                 crate::field::base_to_k(a, b)
             };
         }
         let _ = (r_end, ht_end);
     }
-    // Split into two base halves.
+    // Split into two base halves, then clear the K vector (the LogUp inverses are secret;
+    // STATEMENT.md "Zero knowledge").
     let mut h0 = Vec::with_capacity(big_n);
     let mut h1 = Vec::with_capacity(big_n);
     for v in &h {
@@ -872,6 +907,10 @@ fn build_h_columns(
         h0.push(a);
         h1.push(b);
     }
+    for x in h.iter_mut() {
+        *x = K::ZERO;
+    }
+    core::hint::black_box(&h);
     Ok((h0, h1))
 }
 
@@ -976,7 +1015,7 @@ fn run_zc_t(
         .map(|i| K::from(w_vec.get(ht_off + i).copied().unwrap_or(F::ZERO)))
         .collect();
     // Public table column: first 256 entries from `lookup::table`, pad to 512 with the extra
-    // zero slot 255 repeated (STATEMENT.md §Lookup).
+    // zero slot 255 repeated (STATEMENT.md "Checks" §Lookup).
     let t_table = lookup_table();
     let mut t_col: Vec<K> = Vec::with_capacity(block_len);
     for i in 0..block_len {
@@ -1133,7 +1172,7 @@ fn fill_a(layout: &Layout, w: &PackageWitness, w_vec: &mut [F]) {
     }
 }
 
-/// MU multiplicities from the live R coefficients (STATEMENT.md "Lookup"). For every R entry
+/// MU multiplicities from the live R coefficients (STATEMENT.md "Checks"). For every R entry
 /// in `[−127, 127]`, increments `mu[c + 127]`. Values outside the range (a tampered witness)
 /// are left uncounted on purpose: the resulting lookup sum is nonzero and the verifier
 /// refuses the proof. R pads do not contribute.
@@ -1172,14 +1211,14 @@ fn signed_from_f(u: u64) -> i32 {
     }
 }
 
-/// Fill `PADW` with uniform base F elements (the ZK pad; STATEMENT.md "Masks and ZK").
+/// Fill `PADW` with uniform base F elements (the ZK pad; STATEMENT.md "Zero knowledge").
 fn fill_padw(layout: &Layout, rng: &mut StdRng, w_vec: &mut [F]) {
     use rand::RngExt;
     let padw_off = layout.padw.offset;
     let padw_len = layout.padw.len;
     for addr in padw_off..padw_off + padw_len {
         if let Some(cell) = w_vec.get_mut(addr) {
-            *cell = F::from_u64(rng.random::<u64>() % 0xFFFF_FFFF_0000_0001);
+            *cell = rng.random::<F>();
         }
     }
 }
@@ -1338,6 +1377,31 @@ mod tests {
         }
     }
 
+    /// ν = 16 with a small mode: N = 2^18 and the G block must hold ZC-L's longer mask
+    /// (`Layout::new` sizes it from the real `log N`); an honest proof verifies.
+    #[test]
+    fn roundtrip_nu16_small_mode() {
+        use crate::config::B4;
+        let mode = BallotMode {
+            num_fields: 4,
+            min_value: 0,
+            max_value: 1,
+            unique_values: false,
+            cost_exponent: 1,
+            max_value_sum: 1,
+            min_value_sum: 1,
+            cost_from_weight: false,
+            weighted: false,
+        };
+        let f = fixture_with_census(16, 9, mode, 20, 6, 6, 2);
+        let p = SumcheckProver::with_profile(f.policy.clone(), B4).unwrap();
+        assert_eq!(p.layout.n, 1 << 18);
+        let (_, pkg, w) = f.ballot(0, &[0, 1, 0, 0], 1, &mut StdRng::seed_from_u64(3));
+        let bytes = p.prove(&pkg, &w, 1).expect("prove");
+        p.verify(&pkg, 1, &bytes)
+            .expect("verify honest ν = 16 small mode");
+    }
+
     #[test]
     fn profile_of_another_backend_is_refused() {
         use crate::config::BASEFOLD_B16;
@@ -1378,7 +1442,10 @@ mod tests {
         });
         let b_bad = crate::witness::with_skip_ballot_check(|| p.prove(&pkg_bad, &w_bad, 1));
         assert!(
-            b_bad.is_err() || p.verify(&pkg_bad, 1, &b_bad.unwrap()).is_err(),
+            matches!(
+                b_bad.as_deref().map(|b| p.verify(&pkg_bad, 1, b)),
+                Ok(Err(VerifyError::ZeroCheck("ZC-P")))
+            ),
             "duplicate vote must fail"
         );
     }
@@ -1409,14 +1476,48 @@ mod tests {
             }),
             || p.prove(&pkg, &w, 7).expect("prove with tamper"),
         );
-        assert!(p.verify(&pkg, 7, &bytes).is_err());
+        assert!(matches!(
+            p.verify(&pkg, 7, &bytes),
+            Err(VerifyError::ZeroCheck("ZC-F"))
+        ));
     }
 
     #[test]
-    fn neg_zc_s_cost_cell_tampered_is_refused() {
-        // Tamper S[0] (the cost cell); U-LIN BAL-COST breaks (STATEMENT.md "Linear claims
-        // and U-LIN" §BAL-COST). ZC-S itself may still accept because the tampered S[0] is
-        // not a bit row, but the BAL-COST functional refuses it.
+    fn neg_zc_s_compensated_bit_tamper_is_refused() {
+        // The input of `kill_zc_s_group_off_passes_compensated_tamper` with ZC-S on: clo_0 = 2
+        // and clo_1 = (p−1)/2 keep BAL-MIN's linear sum, so only ZC-S's booleanity refuses
+        // (STATEMENT.md "Checks" §ZC-S).
+        let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
+        let p = SumcheckProver::new(f.policy.clone()).unwrap();
+        let (_, pkg, w) = f.ballot(
+            0,
+            &[3, 1, 0, 2, 3, 3, 0, 1],
+            7,
+            &mut StdRng::seed_from_u64(0xA3),
+        );
+        let bytes = with_tamper(
+            tamper_hook(|wv, l| {
+                let s0 = l.s.offset;
+                if let Some(cell) = wv.get_mut(s0 + 1) {
+                    *cell = F::from_u64(2);
+                }
+                if let Some(cell) = wv.get_mut(s0 + 2) {
+                    *cell = F::from_u64(0x7FFF_FFFF_8000_0000);
+                }
+            }),
+            || p.prove(&pkg, &w, 7).expect("prove with compensated tamper"),
+        );
+        assert!(matches!(
+            p.verify(&pkg, 7, &bytes),
+            Err(VerifyError::ZeroCheck("ZC-S"))
+        ));
+    }
+
+    #[test]
+    fn neg_bal_cost_cell_tampered_is_refused() {
+        // Tamper S[0] (the cost cell); U-LIN BAL-COST breaks (STATEMENT.md "Checks"
+        // §U-LIN/BAL-COST). ZC-S accepts because S[0] is not a bit row, so the refusal is
+        // the batched identity.
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
         let (_, pkg, w) = f.ballot(
@@ -1433,7 +1534,10 @@ mod tests {
             }),
             || p.prove(&pkg, &w, 7).expect("prove with tamper"),
         );
-        assert!(p.verify(&pkg, 7, &bytes).is_err());
+        assert!(matches!(
+            p.verify(&pkg, 7, &bytes),
+            Err(VerifyError::IdentityFailed)
+        ));
     }
 
     #[test]
@@ -1457,7 +1561,10 @@ mod tests {
             }),
             || p.prove(&pkg, &w, 7).expect("prove with tamper"),
         );
-        assert!(p.verify(&pkg, 7, &bytes).is_err());
+        assert!(matches!(
+            p.verify(&pkg, 7, &bytes),
+            Err(VerifyError::ZeroCheck("ZC-F"))
+        ));
     }
 
     #[test]
@@ -1488,7 +1595,10 @@ mod tests {
         let bytes = crate::witness::with_skip_ballot_check(|| {
             p.prove(&pkg, &w, 1).expect("prove above max")
         });
-        assert!(p.verify(&pkg, 1, &bytes).is_err());
+        assert!(matches!(
+            p.verify(&pkg, 1, &bytes),
+            Err(VerifyError::ZeroCheck("ZC-F"))
+        ));
     }
 
     #[test]
@@ -1578,7 +1688,7 @@ mod tests {
     #[test]
     fn neg_bal_coefficient_above_bound_is_refused() {
         // R[0] tampered to 128 (outside [−127, 127]): the lookup identity Σ_R h = Σ_T mu·ht
-        // breaks because MU has no slot for 128 (STATEMENT.md "Lookup"). The U-LIN identity
+        // breaks because MU has no slot for 128 (STATEMENT.md "Checks"). The U-LIN identity
         // at ζ then disagrees.
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
@@ -1596,14 +1706,46 @@ mod tests {
             }),
             || p.prove(&pkg, &w, 7).expect("prove with tampered R[0]"),
         );
-        assert!(p.verify(&pkg, 7, &bytes).is_err());
+        assert!(matches!(
+            p.verify(&pkg, 7, &bytes),
+            Err(VerifyError::IdentityFailed)
+        ));
     }
 
     #[test]
-    fn neg_zc_t_mu_tampered_is_refused() {
-        // MU[idx] incremented: ht is built from stale mu, so ZC-T's `ht·(α − T) − mu` row
-        // picks up the added count and the sumcheck round polys disagree at σ_T
-        // (STATEMENT.md "Checks" §ZC-T).
+    fn neg_zc_t_sum_preserving_ht_tamper_is_refused() {
+        // The input of `kill_zc_t_group_off_passes_sum_preserving_ht_tamper` with ZC-T on:
+        // ht[0] += 1 and ht[1] −= 1 keep the lookup sum, so only ZC-T's
+        // `ht·(α − T) − mu` rows refuse (STATEMENT.md "Checks" §ZC-T).
+        let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
+        let p = SumcheckProver::new(f.policy.clone()).unwrap();
+        let (_, pkg, w) = f.ballot(
+            0,
+            &[3, 1, 0, 2, 3, 3, 0, 1],
+            7,
+            &mut StdRng::seed_from_u64(0xB3),
+        );
+        let bytes = with_h_tamper(
+            tamper_hook(|hv, l| {
+                if let Some(cell) = hv.get_mut(l.mu.offset) {
+                    *cell += F::ONE;
+                }
+                if let Some(cell) = hv.get_mut(l.mu.offset + 1) {
+                    *cell -= F::ONE;
+                }
+            }),
+            || p.prove(&pkg, &w, 7).expect("prove with ht tamper"),
+        );
+        assert!(matches!(
+            p.verify(&pkg, 7, &bytes),
+            Err(VerifyError::ZeroCheck("ZC-T"))
+        ));
+    }
+
+    #[test]
+    fn neg_lookup_sum_mu_tampered_is_refused() {
+        // MU[idx] incremented before h is built, so ZC-T still holds (ht follows mu) and the
+        // U-LIN lookup sum Σ_R h − Σ_HT ht ≠ 0 refuses (STATEMENT.md "Checks" §U-LIN).
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
         let (_, pkg, w) = f.ballot(
@@ -1620,13 +1762,17 @@ mod tests {
             }),
             || p.prove(&pkg, &w, 7).expect("prove with tampered MU"),
         );
-        assert!(p.verify(&pkg, 7, &bytes).is_err());
+        assert!(matches!(
+            p.verify(&pkg, 7, &bytes),
+            Err(VerifyError::IdentityFailed)
+        ));
     }
 
     #[test]
     fn neg_zc_l_h_tampered_is_refused() {
-        // h[0] offset by +1 on the R prefix breaks ZC-L's `h·(α − w) − 1 = 0` row
-        // (STATEMENT.md "Checks" §ZC-L). The U-LIN lookup sum also breaks because Σ_R h changes.
+        // The input of `kill_zc_l_group_off_passes_sum_preserving_h_tamper` with ZC-L on:
+        // h[0] += 1 and h[1] −= 1 on the R prefix keep the lookup sum, so only ZC-L's
+        // `h·(α − w) − 1` rows refuse (STATEMENT.md "Checks" §ZC-L).
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
         let (_, pkg, w) = f.ballot(
@@ -1640,10 +1786,16 @@ mod tests {
                 if let Some(cell) = hv.get_mut(l.r.offset) {
                     *cell += F::ONE;
                 }
+                if let Some(cell) = hv.get_mut(l.r.offset + 1) {
+                    *cell -= F::ONE;
+                }
             }),
-            || p.prove(&pkg, &w, 7).expect("prove with tampered h[0]"),
+            || p.prove(&pkg, &w, 7).expect("prove with h tamper"),
         );
-        assert!(p.verify(&pkg, 7, &bytes).is_err());
+        assert!(matches!(
+            p.verify(&pkg, 7, &bytes),
+            Err(VerifyError::ZeroCheck("ZC-L"))
+        ));
     }
 
     #[test]
@@ -1753,7 +1905,7 @@ mod tests {
     #[test]
     fn roundtrip_bench_nu16_theta9() {
         // ν = 16, θ = 9: wide policy exercises the full witness size and the Prefix claim
-        // on the R block (STATEMENT.md "Lookup").
+        // on the R block (STATEMENT.md "Checks").
         use std::time::Instant;
         let f = fixture_with_census(16, 9, bench_mode(), 10, 6, 6, 0xA16);
         let p = SumcheckProver::new(f.policy.clone()).unwrap();
@@ -1779,7 +1931,7 @@ mod tests {
     fn two_proofs_of_the_same_witness_differ_in_mask_sums() {
         // Each run draws fresh Libra masks and R mask (hedged RNG), so the mask sums and
         // claimed openings must differ between two proofs of the same witness
-        // (STATEMENT.md "Masks and zero knowledge").
+        // (STATEMENT.md "Zero knowledge").
         let f = fixture_with_census(5, 3, bench_mode(), 10, 6, 6, 1);
         let (_, pkg, w) = f.ballot(
             0,

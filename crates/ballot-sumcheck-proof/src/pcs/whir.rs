@@ -34,6 +34,48 @@ use crate::field::{F, K};
 use crate::linear::mobius_k;
 use crate::mle::{eq_closed_form, eq_table, evaluate_f_at_k, mobius};
 
+/// Test-only tamper of the prover: commits or absorbs data that is Merkle- and
+/// transcript-consistent but off the protocol, so the negative tests of the proximity
+/// checks reach them instead of dying at the PoW or Merkle stage (STATEMENT.md "Tests").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tamper {
+    /// Adds one to every value of the last committed layer: its queries no longer match
+    /// the final polynomial.
+    LastLayer,
+    /// Adds `2·X(X − 1)` to the last round polynomial: `h(0) + h(1)` is kept, `h(r)` is
+    /// not, so only the final claim check refuses.
+    LastRound,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TAMPER: core::cell::RefCell<Option<Tamper>> = const { core::cell::RefCell::new(None) };
+}
+
+/// Runs `body` with `t` active on this thread.
+#[cfg(test)]
+pub fn with_tamper<R>(t: Tamper, body: impl FnOnce() -> R) -> R {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TAMPER.with(|c| *c.borrow_mut() = None);
+        }
+    }
+    TAMPER.with(|c| *c.borrow_mut() = Some(t));
+    let _g = Guard;
+    body()
+}
+
+#[cfg(test)]
+fn tamper() -> Option<Tamper> {
+    TAMPER.with(|c| *c.borrow())
+}
+
+#[cfg(not(test))]
+fn tamper() -> Option<Tamper> {
+    None
+}
+
 /// The WHIR backend.
 pub struct WhirPcs {
     profile: Profile,
@@ -227,8 +269,11 @@ impl Pcs for WhirPcs {
             // k_i sumcheck rounds.
             let mut rs = Vec::with_capacity(rd.k);
             let mut sumcheck = Vec::with_capacity(rd.k);
-            for _ in 0..rd.k {
-                let h = round_poly(&table, &w_table);
+            for j in 0..rd.k {
+                let mut h = round_poly(&table, &w_table);
+                if tamper() == Some(Tamper::LastRound) && i + 1 == rounds.len() && j + 1 == rd.k {
+                    h[2] += K::TWO;
+                }
                 for v in h {
                     ch.observe_algebra_element(v);
                 }
@@ -245,7 +290,12 @@ impl Pcs for WhirPcs {
             let next = rounds.get(i + 1);
             let mut next_tree = None;
             let (commit, ood, z_ood) = if let Some(nx) = next {
-                let code = coset_evals_ext(&coeffs, nx.log_l, cur_shift.square());
+                let mut code = coset_evals_ext(&coeffs, nx.log_l, cur_shift.square());
+                if tamper() == Some(Tamper::LastLayer) && rounds.get(i + 2).is_none() {
+                    for x in code.iter_mut() {
+                        *x += K::ONE;
+                    }
+                }
                 let (root, tree) = self.trees.commit_ext(&code, nx.log_l, nx.k)?;
                 ch.observe(root.clone());
                 next_tree = Some(tree);
@@ -478,11 +528,15 @@ impl Pcs for WhirPcs {
                 }
                 None => {
                     for (y, v) in ys.iter().zip(vals.iter()) {
-                        if eval_coeffs(&proof.final_poly, K::from(*y)) != *v {
+                        if crate::groups::on("PCS-WHIR-FINAL")
+                            && eval_coeffs(&proof.final_poly, K::from(*y)) != *v
+                        {
                             return Err(PcsError::Verify("final poly"));
                         }
                     }
-                    if constraints.apply(&proof.final_poly) != claim {
+                    if crate::groups::on("PCS-WHIR-SUM")
+                        && constraints.apply(&proof.final_poly) != claim
+                    {
                         return Err(PcsError::Verify("sumcheck final"));
                     }
                 }
@@ -523,7 +577,7 @@ fn batched_coset(rows: &[&[F]], cols: &[usize], k: usize, betas: &[K]) -> Result
 mod tests {
     use super::*;
     use crate::config::{WHIR_B4, WHIR_B16};
-    use crate::pcs::basefold::tests::{roundtrip, roundtrip_at, verify_with};
+    use crate::pcs::basefold::tests::{attempt, roundtrip, roundtrip_at, verify_with};
 
     #[test]
     fn rounds_halve_the_domain_and_scale_queries_by_rate() {
@@ -553,6 +607,47 @@ mod tests {
             let _ = roundtrip::<WhirPcs>(profile, 12, seed + 10);
             let _ = roundtrip_at::<WhirPcs>(profile, 11, seed + 20, true);
         }
+    }
+
+    /// The last committed layer off by a constant is Merkle-valid; its queries fold to
+    /// values the final polynomial does not take, so only the final-polynomial check
+    /// refuses.
+    #[test]
+    fn neg_last_layer_is_refused_by_the_final_check() {
+        let (_, res) = with_tamper(Tamper::LastLayer, || {
+            attempt::<WhirPcs>(WHIR_B16, 10, 60, true)
+        });
+        assert!(matches!(res, Err(PcsError::Verify("final poly"))));
+    }
+
+    #[test]
+    fn kill_final_check_off_passes_last_layer() {
+        crate::groups::with_disabled(&["PCS-WHIR-FINAL"], || {
+            let (_, res) = with_tamper(Tamper::LastLayer, || {
+                attempt::<WhirPcs>(WHIR_B16, 10, 61, true)
+            });
+            res.expect("verify accepts with PCS-WHIR-FINAL off");
+        });
+    }
+
+    /// `2·X(X − 1)` added to the last round polynomial keeps every `h(0) + h(1)` check and
+    /// moves the final claim, which only the final claim check refuses.
+    #[test]
+    fn neg_last_round_shift_is_refused_by_the_final_claim_check() {
+        let (_, res) = with_tamper(Tamper::LastRound, || {
+            attempt::<WhirPcs>(WHIR_B16, 10, 62, true)
+        });
+        assert!(matches!(res, Err(PcsError::Verify("sumcheck final"))));
+    }
+
+    #[test]
+    fn kill_final_claim_check_off_passes_last_round_shift() {
+        crate::groups::with_disabled(&["PCS-WHIR-SUM"], || {
+            let (_, res) = with_tamper(Tamper::LastRound, || {
+                attempt::<WhirPcs>(WHIR_B16, 10, 63, true)
+            });
+            res.expect("verify accepts with PCS-WHIR-SUM off");
+        });
     }
 
     #[test]

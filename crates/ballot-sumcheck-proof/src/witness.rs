@@ -1,7 +1,7 @@
 //! Native checks of one ballot witness (STATEMENT.md §Statement). Identical to the STARK's
 //! `BallotWitness::new`: shape, nonce, votes unpacked from the Shamir constants `coeffs[l][0]`,
 //! `check_ballot`, and every warden's commitment recomputed with `wardens_crypto::lattice::
-//! commit`. Errors carry no witness value (STATEMENT.md "Failure modes").
+//! commit`. Errors carry no witness value (STATEMENT.md "Tests").
 //!
 //! Witness-vector fill, `h` fill and the hedged pads land in task 11 on top of this; this
 //! module owns the pre-prove rejection side.
@@ -11,7 +11,7 @@ use wardens_ballot::mode::{BallotError, check_ballot};
 // Test-only skip of the native ballot check inside `check_witness` (mirrors
 // `wardens_circuit::groups` kill-switch style). Lets a prover run on a package built from
 // out-of-mode votes so the ZC-F / ZC-P / ZC-S negative tests reach the proof body
-// (STATEMENT.md "Failure modes"). Absent in non-test builds.
+// (STATEMENT.md "Tests"). Absent in non-test builds.
 #[cfg(test)]
 thread_local! {
     static SKIP_BALLOT_CHECK: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
