@@ -293,3 +293,40 @@ async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregat
     let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
     assert!(matches!(r, Some(WardenToHub::PartialResult(_))), "{r:?}");
 }
+
+/// SPEC.md "Custody": a terminal notice before an authorized close deletes nothing; the seed
+/// destruction after the close deletes the own ciphertexts with it.
+#[tokio::test]
+async fn own_ciphertexts_go_with_the_seed_and_only_after_an_authorized_close() {
+    let mut h = Harness::new("own_cts_destroy", election(&[0, 1, 2], 2, 2, 1, 3, 76));
+    h.ready().await;
+    let b = h.ballot(0, &[1]);
+    h.commit(vec![b]).await;
+    h.node.idle().await;
+    let finished = HubToWarden::Finished {
+        election_id: h.e.eid(),
+    };
+    let _ = h.node.handle_push(finished.clone()).await;
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1, "no close yet");
+    assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 0);
+    h.tally_start().await;
+    let _ = h.node.handle_push(finished).await;
+    assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 0);
+}
+
+/// The hard expiry at `end + MAX_TALLY_DEADLINE` deletes the own ciphertexts with the seed.
+#[tokio::test]
+async fn the_hard_expiry_deletes_the_own_ciphertexts() {
+    let mut h = Harness::new("own_cts_expiry", election(&[0, 1, 2], 2, 2, 1, 3, 77));
+    h.ready().await;
+    let b = h.ballot(0, &[1]);
+    h.commit(vec![b]).await;
+    h.node.idle().await;
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1);
+    h.db()
+        .execute("UPDATE elections SET end_time = ?1", [expired_end(10)])
+        .unwrap();
+    assert_eq!(h.node.expire_due().unwrap(), vec![h.e.eid()]);
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 0);
+}

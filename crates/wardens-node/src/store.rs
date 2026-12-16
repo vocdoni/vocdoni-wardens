@@ -224,18 +224,23 @@ pub enum StoreError {
     NotNext(u32),
     #[error("{cap} packages await a late re-admission already; no room to record this offer's")]
     ValidatedFull { cap: u64 },
+    /// The election's seed is destroyed and its own ciphertexts deleted: none is written again.
+    #[error("election {0:?} is destroyed: no ciphertext of it is stored")]
+    Destroyed(ElectionId),
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
 pub const NODE_SCHEMA_VERSION: i64 = 14;
 
 /// Opens (or creates) the warden DB with WAL, `synchronous=FULL` and `secure_delete=OFF`. A new
-/// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration).
+/// file gets [`NODE_SCHEMA`]; any other version is refused (there is no migration). The own
+/// ciphertexts of elections already destroyed are deleted before it is used (idempotent).
 pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    // Every table holds public data (D8), so zeroing freed pages would only add writes.
+    // Zeroing freed pages costs writes; the deletion of an election's own ciphertexts turns it
+    // on for its own transaction (SPEC.md "Secrets and backups").
     conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -255,7 +260,52 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
         }
     }
     tx.commit()?;
+    erasing(&mut conn, |tx| {
+        for table in ["own_cts", "quarantine_cts"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE election_id IN
+                     (SELECT election_id FROM elections WHERE secrets_destroyed = 1)"
+                ),
+                [],
+            )?;
+        }
+        Ok(())
+    })?;
     Ok(conn)
+}
+
+/// Runs `f` in an immediate transaction with `secure_delete` on, then truncates the WAL, so the
+/// ciphertexts it deletes are overwritten in the database file and its journal. Best effort:
+/// remapped flash blocks, snapshots and backups keep what they hold (SPEC.md "Secrets and
+/// backups").
+fn erasing<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    let out = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)
+        .and_then(|tx| {
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        });
+    if out.is_ok() {
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+    conn.pragma_update(None, "secure_delete", "OFF")?;
+    out
+}
+
+/// Refuses, in the caller's transaction, to write a ciphertext of a destroyed election: a delayed
+/// write never brings back what the destruction deleted (SPEC.md "Custody").
+fn refuse_destroyed(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
+    if secrets_destroyed(conn, eid)? {
+        return Err(StoreError::Destroyed(*eid));
+    }
+    Ok(())
 }
 
 /// Outcome of binding a tally input (D7.8 rule 2).
@@ -854,16 +904,22 @@ pub fn earliest_live_end(conn: &Connection) -> Result<Option<u64>, StoreError> {
         .transpose()
 }
 
-pub fn mark_destroyed(conn: &Connection, eid: &ElectionId) -> Result<(), StoreError> {
-    conn.execute(
-        "UPDATE elections SET secrets_destroyed = 1 WHERE election_id = ?1",
-        params![eid.as_slice()],
-    )?;
-    conn.execute(
-        "DELETE FROM validated WHERE election_id = ?1",
-        params![eid.as_slice()],
-    )?;
-    Ok(())
+/// Records the seed destruction and, in the same transaction, deletes this warden's own
+/// ciphertexts of the election (SPEC.md "Custody").
+pub fn mark_destroyed(conn: &mut Connection, eid: &ElectionId) -> Result<(), StoreError> {
+    erasing(conn, |tx| {
+        tx.execute(
+            "UPDATE elections SET secrets_destroyed = 1 WHERE election_id = ?1",
+            params![eid.as_slice()],
+        )?;
+        for table in ["validated", "own_cts", "quarantine_cts"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE election_id = ?1"),
+                params![eid.as_slice()],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Least room for uncommitted validated packages per election (SPEC.md "Admission-time
@@ -1292,6 +1348,7 @@ pub fn store_pending(
     cap: u32,
 ) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_destroyed(&tx, eid)?;
     if committed_d_b(&tx, eid, n)?.is_some() {
         return Err(StoreError::CommittedBatch(n));
     }
@@ -1371,6 +1428,7 @@ pub fn store_committed(
 ) -> Result<(), StoreError> {
     let n = entry.batch_no;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_destroyed(&tx, eid)?;
     if let Some(d) = committed_d_b(&tx, eid, n)? {
         if d.as_slice() == entry.d_b.as_slice() {
             return Ok(());
@@ -1577,6 +1635,7 @@ pub fn repair_own_cts(
     cts: &[(u32, Vec<u8>)],
 ) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    refuse_destroyed(&tx, eid)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO own_cts (election_id, batch_no, position, ct)
@@ -1947,6 +2006,7 @@ pub fn quarantine_packages(
     packages: &[Quarantined],
 ) -> Result<(), StoreError> {
     let tx = conn.transaction()?;
+    refuse_destroyed(&tx, eid)?;
     for (d, bytes, ct) in packages {
         tx.execute(
             "INSERT OR IGNORE INTO quarantine (election_id, pkg_digest, bytes) VALUES (?1, ?2, ?3)",

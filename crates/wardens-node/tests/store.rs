@@ -820,3 +820,140 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
     assert_eq!(validated_of(&conn, 3), vec![5]);
     assert!(all_validated(&conn, &eid, &[[3; 32], [5; 32]]).unwrap());
 }
+
+/// Bytes of the warden database and its journal.
+fn db_bytes(dir: &std::path::Path) -> Vec<u8> {
+    ["warden.db", "warden.db-wal"]
+        .iter()
+        .filter_map(|f| std::fs::read(dir.join(f)).ok())
+        .flatten()
+        .collect()
+}
+
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle)
+}
+
+/// SPEC.md "Custody": the seed destruction deletes this warden's own ciphertexts in its
+/// transaction, overwritten in the file and the journal; no delayed custody, catch-up,
+/// quarantine or repair write brings one back, each refused as `Destroyed`.
+#[test]
+fn destruction_deletes_the_own_ciphertexts_and_no_write_brings_them_back() {
+    let dir = tmpdir("destroy_own_cts");
+    let eid = [5u8; 32];
+    let mut conn = node_with_election(&dir, eid);
+    store_pending(
+        &mut conn,
+        &eid,
+        0,
+        &[7; 32],
+        &[2; 32],
+        &[pkg(2), pkg(3)],
+        u32::MAX,
+    )
+    .unwrap();
+    quarantine_packages(&mut conn, &eid, &[([8; 32], vec![8], vec![8; 1088])]).unwrap();
+    let count = |c: &rusqlite::Connection, t: &str| -> i64 {
+        c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        (count(&conn, "own_cts"), count(&conn, "quarantine_cts")),
+        (2, 1)
+    );
+    assert!(holds(&db_bytes(&dir), &[3; 1088]), "stored before");
+    mark_destroyed(&mut conn, &eid).unwrap();
+    assert_eq!(
+        (count(&conn, "own_cts"), count(&conn, "quarantine_cts")),
+        (0, 0)
+    );
+    for ct in [[2u8; 1088], [3; 1088], [8; 1088]] {
+        assert!(!holds(&db_bytes(&dir), &ct), "erased from the file");
+    }
+    assert!(secrets_destroyed(&conn, &eid).unwrap());
+    let destroyed = |r: Result<(), StoreError>| matches!(r, Err(StoreError::Destroyed(_)));
+    assert!(destroyed(store_pending(
+        &mut conn,
+        &eid,
+        1,
+        &[7; 32],
+        &[4; 32],
+        &[pkg(4)],
+        u32::MAX
+    )));
+    let entry = wardens_protocol::batch::LogEntryInfo {
+        batch_no: 1,
+        prev_head: [7; 32],
+        d_b: [9; 32],
+        k: 1,
+        cert: wardens_protocol::batch::CustodyCertificate {
+            election_id: eid,
+            batch_no: 1,
+            prev_head: [7; 32],
+            d_b: [9; 32],
+            k: 1,
+            acks: vec![],
+        },
+        log_head: [11; 32],
+    };
+    assert!(destroyed(store_committed(
+        &mut conn,
+        &eid,
+        &entry,
+        &[pkg(9)],
+        u32::MAX
+    )));
+    assert!(destroyed(quarantine_packages(
+        &mut conn,
+        &eid,
+        &[([10; 32], vec![10], vec![10; 1088])]
+    )));
+    assert!(destroyed(repair_own_cts(
+        &mut conn,
+        &eid,
+        0,
+        &[(0, vec![2; 1088])]
+    )));
+    assert_eq!(
+        (count(&conn, "own_cts"), count(&conn, "quarantine_cts")),
+        (0, 0)
+    );
+    // Idempotent.
+    mark_destroyed(&mut conn, &eid).unwrap();
+}
+
+/// A database whose election was destroyed with its own ciphertexts still there (a run that
+/// stopped half way) loses them when it is opened again, and opening twice is harmless.
+#[test]
+fn opening_sweeps_the_own_ciphertexts_of_destroyed_elections() {
+    let dir = tmpdir("sweep_own_cts");
+    let (live, gone) = ([6u8; 32], [7u8; 32]);
+    let mut conn = node_with_election(&dir, live);
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, x'00', x'00', 1, x'00', 0, 'closing', 0)",
+        params![gone.as_slice()],
+    )
+    .unwrap();
+    store_pending(&mut conn, &live, 0, &[7; 32], &[2; 32], &[pkg(2)], u32::MAX).unwrap();
+    store_pending(&mut conn, &gone, 0, &[7; 32], &[3; 32], &[pkg(3)], u32::MAX).unwrap();
+    conn.execute(
+        "UPDATE elections SET secrets_destroyed = 1 WHERE election_id = ?1",
+        params![gone.as_slice()],
+    )
+    .unwrap();
+    let left = |c: &rusqlite::Connection, e: &[u8; 32]| -> i64 {
+        c.query_row(
+            "SELECT COUNT(*) FROM own_cts WHERE election_id = ?1",
+            params![e.as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!((left(&conn, &live), left(&conn, &gone)), (1, 1));
+    drop(conn);
+    for _ in 0..2 {
+        let conn = open(&dir.join("warden.db")).unwrap();
+        assert_eq!((left(&conn, &live), left(&conn, &gone)), (1, 0));
+    }
+}

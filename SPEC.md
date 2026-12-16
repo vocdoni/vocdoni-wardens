@@ -419,6 +419,22 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   ciphertexts are checked apart: each catch-up also fetches the ciphertexts that committed
   packages lack here, even when the public head matches, and a failed repair does not hold up the
   log. A warden that learns from the election info that the election is terminal fetches nothing.
+- **Deletion and the lifecycle gate.** The hub deletes every private ciphertext of an election
+  (logged, held, quarantined) in the transaction that records `Finished` or any `Failed` state;
+  there is no separate timer, since the hub reaches a terminal state by `tally_deadline`, at most
+  `MAX_TALLY_DEADLINE` after the close or `end`, also after a restart. At start-up, before it serves
+  anything, an idempotent sweep deletes those of every election already terminal. A held
+  package's are deleted in the transaction that marks it `dropped` or `rejected`, and kept when it
+  is re-admitted. Every private insert, fetch and re-push checks, in its own transaction, that the
+  election is not terminal, so a delayed write never recreates rows after the deletion; a terminal
+  election's worker is gone with its cached per-member suffixes. A warden deletes its own
+  ciphertexts in the transaction that records its seed destruction (`mark_destroyed`), under the
+  existing authorized-close guard and hard expiry (`end + MAX_TALLY_DEADLINE`): an unauthenticated
+  terminal notice does not bypass them. Its inserts (custody, catch-up, quarantine, repair) check
+  in the same transaction that the election is not destroyed (`StoreError::Destroyed`). After the
+  deletion no new opening or complaint proof starts (a proof already running may finish under the
+  seed rule), and public verification and complaint verification need no private row. See
+  [Secrets and backups](#154-secrets-and-backups) for the erasure itself.
 - **Invariant.** A warden never opens, reports, NACKs or complains about a package without a
   hash-matching own `ct_i`. A missing or mismatched own ciphertext is a delivery or storage
   error, never `bad_transport`: the package stays unopened, and a stored ciphertext that no longer
@@ -2494,8 +2510,18 @@ may finish, and a prover reads the seed only once it holds a proving slot. Openi
 at the tally go by chunks of packages (256 at the tally): a chunk already started may finish, and
 no chunk starts after either point, one read ahead before it included, so such a tally publishes
 nothing. A live election whose
-seed is missing or does not match its key gets no custody ack and no new freeze ack. The warden
-database holds only public data, so it does not use `secure_delete`.
+seed is missing or does not match its key gets no custody ack and no new freeze ack.
+
+Both databases hold delivery ciphertexts until a deletion point ([Custody](#25-custody)): the hub
+every `ct_i` of each logged or held package, a warden its own `ct_i`. The hub deletes an election's
+in the transaction that records `Finished` or any `Failed` state, a held package's when it is dropped
+or rejected, and at start-up those of every election already terminal; a warden deletes its own in
+the transaction that records the seed destruction, and at start-up those of every election already
+destroyed. That transaction runs with `PRAGMA secure_delete = ON`, then `PRAGMA
+wal_checkpoint(TRUNCATE)`, then `secure_delete` goes back to off. **A ciphertext-bearing database or
+its journal MUST be excluded from retained backups, or destroyed on the same schedule.** A hub
+restored from a backup without its ciphertext store cannot serve catch-up or re-admission for a
+live election, which SHOULD be treated as failed.
 
 The warden's identity key, `<data_dir>/identity.key`, must be a regular file of the warden's user
 with mode 0600; the warden refuses any other. The warden's user is the process's effective uid,
@@ -2506,8 +2532,9 @@ owner. It creates the data directory with mode 0700, and sets an existing one to
 On the voter's side, the WASM `prove` zeroes the caller's witness array, but the prover's internal
 buffers (traces, LDEs) are not cleared. A page SHOULD drop the WASM module after proving.
 
-This is logical erasure on an ordinary filesystem. SSD remapping, filesystem snapshots and backups
-are out of scope, so **`secrets/` MUST be excluded from backups**.
+This is logical erasure on an ordinary filesystem, plus the best effort of `secure_delete`. SSD
+remapping, filesystem snapshots, freed WAL blocks and backups are out of scope, so **`secrets/`
+MUST be excluded from backups**, and nobody can verify that a party erased what it held.
 
 **A warden database MUST NOT be restored from a backup during a live election.** The publish-once rule
 relies on the database, and a restored one can sign a second partial sum over a different counted

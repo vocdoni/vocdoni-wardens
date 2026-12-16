@@ -333,6 +333,18 @@ BEGIN SELECT RAISE(ABORT, 'complaints are written once'); END;
 CREATE TRIGGER IF NOT EXISTS complaints_closed_by_freeze BEFORE INSERT ON complaints
 WHEN EXISTS (SELECT 1 FROM readys WHERE election_id = NEW.election_id AND idx = NEW.idx AND frozen = 1)
 BEGIN SELECT RAISE(ABORT, 'the Ready of this warden is frozen'); END;
+-- SPEC.md "Custody": an election's ciphertexts go in the transaction that records its terminal
+-- state, a held package's when it is dropped or rejected, and none is written afterwards.
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_terminal AFTER UPDATE OF state ON elections
+WHEN NEW.state IN ('finished', 'failed_ceremony_timeout', 'failed_tally_timeout', 'failed_inconsistent')
+BEGIN DELETE FROM cts WHERE election_id = NEW.election_id; END;
+CREATE TRIGGER IF NOT EXISTS cts_gone_when_not_held AFTER UPDATE OF state ON quarantine
+WHEN NEW.state IN ('dropped', 'rejected')
+BEGIN DELETE FROM cts WHERE election_id = NEW.election_id AND pkg_digest = NEW.pkg_digest; END;
+CREATE TRIGGER IF NOT EXISTS cts_live_only BEFORE INSERT ON cts
+WHEN NOT EXISTS (SELECT 1 FROM elections WHERE election_id = NEW.election_id
+    AND state IN ('key_ceremony', 'ready', 'closing', 'tallying'))
+BEGIN SELECT RAISE(ABORT, 'no ciphertext of a terminal election is written'); END;
 CREATE TRIGGER IF NOT EXISTS quarantine_no_delete BEFORE DELETE ON quarantine
 BEGIN SELECT RAISE(ABORT, 'quarantine rows are kept'); END;
 -- Rows stay as tombstones (a resent digest is a duplicate); a dropped or re-admitted row's
@@ -453,7 +465,43 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
         }
     }
     tx.commit()?;
+    // Before anything is served: the ciphertexts of elections already terminal are deleted,
+    // whatever stopped an earlier run before it did (idempotent).
+    erasing(&mut conn, |tx| {
+        tx.execute(
+            &format!(
+                "DELETE FROM cts WHERE election_id NOT IN
+                 (SELECT election_id FROM elections WHERE state IN {LIVE_STATES})"
+            ),
+            [],
+        )?;
+        Ok(())
+    })?;
     Ok(conn)
+}
+
+/// Runs `f` in an immediate transaction with `secure_delete` on, then truncates the WAL, so the
+/// ciphertexts it deletes are overwritten in the database file and its journal. Best effort:
+/// remapped flash blocks, snapshots and backups keep what they hold (SPEC.md "Secrets and
+/// backups").
+fn erasing<T>(
+    conn: &mut Connection,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, HubStoreError>,
+) -> Result<T, HubStoreError> {
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    let out = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(HubStoreError::from)
+        .and_then(|tx| {
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        });
+    if out.is_ok() {
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+    conn.pragma_update(None, "secure_delete", "OFF")?;
+    out
 }
 
 fn state_of(conn: &Connection, eid: &ElectionId) -> Result<ElectionState, HubStoreError> {
@@ -1765,18 +1813,19 @@ pub fn fail(
     eid: &ElectionId,
     reason: FailReason,
 ) -> Result<ElectionState, HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let state = state_of(&tx, eid)?;
-    if state.is_terminal() {
-        return Ok(state);
-    }
-    let failed = ElectionState::Failed(reason);
-    tx.execute(
-        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
-        params![eid.as_slice(), failed.as_db_str()],
-    )?;
-    tx.commit()?;
-    Ok(failed)
+    // The state change deletes the election's ciphertexts (trigger `cts_gone_when_terminal`).
+    erasing(conn, |tx| {
+        let state = state_of(tx, eid)?;
+        if state.is_terminal() {
+            return Ok(state);
+        }
+        let failed = ElectionState::Failed(reason);
+        tx.execute(
+            "UPDATE elections SET state = ?2 WHERE election_id = ?1",
+            params![eid.as_slice(), failed.as_db_str()],
+        )?;
+        Ok(failed)
+    })
 }
 
 /// `(committed batch count, current log head)`; the head is genesis for an empty log.
@@ -2614,21 +2663,22 @@ pub fn finish(
     eid: &ElectionId,
     result: &ElectionResult,
 ) -> Result<(), HubStoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let state = state_of(&tx, eid)?;
-    if state != ElectionState::Tallying {
-        return Err(HubStoreError::InvalidState(state));
-    }
-    tx.execute(
-        "INSERT INTO results (election_id, bytes) VALUES (?1, ?2)",
-        params![eid.as_slice(), encode(result)?],
-    )?;
-    tx.execute(
-        "UPDATE elections SET state = ?2 WHERE election_id = ?1",
-        params![eid.as_slice(), ElectionState::Finished.as_db_str()],
-    )?;
-    tx.commit()?;
-    Ok(())
+    // The state change deletes the election's ciphertexts (trigger `cts_gone_when_terminal`).
+    erasing(conn, |tx| {
+        let state = state_of(tx, eid)?;
+        if state != ElectionState::Tallying {
+            return Err(HubStoreError::InvalidState(state));
+        }
+        tx.execute(
+            "INSERT INTO results (election_id, bytes) VALUES (?1, ?2)",
+            params![eid.as_slice(), encode(result)?],
+        )?;
+        tx.execute(
+            "UPDATE elections SET state = ?2 WHERE election_id = ?1",
+            params![eid.as_slice(), ElectionState::Finished.as_db_str()],
+        )?;
+        Ok(())
+    })
 }
 
 pub fn stored_result(

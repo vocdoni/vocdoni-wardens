@@ -46,7 +46,9 @@ impl NodeError {
             NodeError::Refused { code, .. } => *code,
             NodeError::Verify(_) => ErrorCode::Conflict,
             NodeError::Store(StoreError::Halted(_)) => ErrorCode::ConflictingTallyInput,
-            NodeError::Store(StoreError::ManifestNotBound(_)) => ErrorCode::InvalidState,
+            NodeError::Store(StoreError::ManifestNotBound(_) | StoreError::Destroyed(_)) => {
+                ErrorCode::InvalidState
+            }
             NodeError::Store(StoreError::CommittedBatch(_) | StoreError::NotNext(_)) => {
                 ErrorCode::Conflict
             }

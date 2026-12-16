@@ -1362,3 +1362,139 @@ fn counted_proofs_come_from_the_stored_tree() {
         assert!(conn.execute(sql, []).is_err(), "{sql}");
     }
 }
+
+/// The ciphertexts the hub holds of election `eid`.
+fn cts_of(conn: &rusqlite::Connection, eid: &[u8; 32]) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM cts WHERE election_id = ?1",
+        [eid.as_slice()],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Holds package `d` of voter `v`, cast at `at`, with ciphertexts `[d; 1088]` for two wardens.
+fn hold_with_cts(conn: &mut rusqlite::Connection, eid: &[u8; 32], d: u8, v: u8, at: u64) {
+    let e = envelope_cast_at(d, v, at);
+    let cts = vec![vec![d; 1088], vec![d.wrapping_add(1); 1088]];
+    let q = hub_store::QuarantineIn {
+        digest: [d; 32],
+        voter_id: [v; 32],
+        nonce: [d; 32],
+        envelope: &e,
+        cts: &cts,
+    };
+    hub_store::hold(conn, eid, &q, 1, 1, 10, 10).unwrap();
+}
+
+/// SPEC.md "Custody": a held package's ciphertexts go when it is rejected or dropped and stay when
+/// it is re-admitted; an election's go in the transaction that records its terminal state,
+/// `Failed` or `Finished`, overwritten in the file and journal; and none is written afterwards.
+#[test]
+fn ciphertexts_go_with_the_terminal_state_and_never_come_back() {
+    use wardens_protocol::state::FailReason;
+    use wardens_protocol::tally::{Consistency, ElectionResult};
+    let dir = tmpdir("cts_lifecycle");
+    let path = dir.join("hub.db");
+    let mut conn = hub_store::open(&path).unwrap();
+    let (failed, finished) = ([20u8; 32], [21u8; 32]);
+    ready_election(&conn, failed, [4; 32]);
+    ready_election(&conn, finished, [4; 32]);
+    // Rejected and dropped: gone; held: kept.
+    hold_with_cts(&mut conn, &failed, 1, 1, 200);
+    hold_with_cts(&mut conn, &failed, 2, 2, 200);
+    hold_with_cts(&mut conn, &failed, 3, 3, 200);
+    assert_eq!(cts_of(&conn, &failed), 6);
+    assert!(hub_store::reject_held(&conn, &failed, &[1; 32], 1).unwrap());
+    hold_with_cts(&mut conn, &failed, 4, 2, 300);
+    assert_eq!(cts_of(&conn, &failed), 4, "1 rejected, 2 dropped by 4");
+    // Re-admitted and logged: kept.
+    let inf = inflight(0, [4; 32], &[([3; 32], [3; 32], [3; 32])]);
+    hub_store::commit_batch(
+        &mut conn,
+        &failed,
+        &inf,
+        &cert(&inf, failed),
+        &[5; 32],
+        1,
+        99,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(cts_of(&conn, &failed), 4);
+    let bytes = |p: &std::path::Path| -> Vec<u8> {
+        ["", "-wal"]
+            .iter()
+            .filter_map(|s| std::fs::read(format!("{}{s}", p.display())).ok())
+            .flatten()
+            .collect()
+    };
+    assert!(bytes(&path).windows(1088).any(|w| w == [3; 1088]));
+    hub_store::fail(&mut conn, &failed, FailReason::TallyTimeout).unwrap();
+    assert_eq!(cts_of(&conn, &failed), 0);
+    for d in [3u8, 4, 5] {
+        assert!(!bytes(&path).windows(1088).any(|w| w == [d; 1088]), "{d}");
+    }
+    // Finished, from Tallying.
+    hold_with_cts(&mut conn, &finished, 7, 7, 200);
+    conn.execute(
+        "UPDATE elections SET state = 'tallying' WHERE election_id = ?1",
+        [finished.as_slice()],
+    )
+    .unwrap();
+    assert_eq!(cts_of(&conn, &finished), 2);
+    let result = ElectionResult {
+        election_id: finished,
+        tally: vec![],
+        consistency: Consistency::NoCrossCheck,
+    };
+    hub_store::finish(&mut conn, &finished, &result).unwrap();
+    assert_eq!(cts_of(&conn, &finished), 0);
+    // The lifecycle gate: a delayed hold or commit of a terminal election writes nothing.
+    let e = envelope_cast_at(9, 9, 200);
+    let cts = vec![vec![9; 1088]];
+    let q = hub_store::QuarantineIn {
+        digest: [9; 32],
+        voter_id: [9; 32],
+        nonce: [9; 32],
+        envelope: &e,
+        cts: &cts,
+    };
+    assert!(hub_store::hold(&mut conn, &failed, &q, 1, 1, 10, 10).is_err());
+    assert!(
+        conn.execute(
+            "INSERT INTO cts (election_id, pkg_digest, idx, ct) VALUES (?1, ?2, 1, ?3)",
+            params![finished.as_slice(), [9u8; 32].as_slice(), vec![9u8; 1088]],
+        )
+        .is_err()
+    );
+    assert_eq!(cts_of(&conn, &failed) + cts_of(&conn, &finished), 0);
+}
+
+/// A store left with ciphertexts of a terminal election (a run stopped before its deletion) loses
+/// them when it is opened again, before anything is served; opening again is harmless.
+#[test]
+fn opening_sweeps_the_ciphertexts_of_terminal_elections() {
+    let dir = tmpdir("cts_sweep");
+    let path = dir.join("hub.db");
+    let (live, gone) = ([22u8; 32], [23u8; 32]);
+    {
+        let mut conn = hub_store::open(&path).unwrap();
+        ready_election(&conn, live, [4; 32]);
+        ready_election(&conn, gone, [4; 32]);
+        hold_with_cts(&mut conn, &live, 1, 1, 200);
+        hold_with_cts(&mut conn, &gone, 2, 2, 200);
+        conn.execute_batch("DROP TRIGGER cts_gone_when_terminal")
+            .unwrap();
+        conn.execute(
+            "UPDATE elections SET state = 'finished' WHERE election_id = ?1",
+            [gone.as_slice()],
+        )
+        .unwrap();
+        assert_eq!((cts_of(&conn, &live), cts_of(&conn, &gone)), (2, 2));
+    }
+    for _ in 0..2 {
+        let conn = hub_store::open(&path).unwrap();
+        assert_eq!((cts_of(&conn, &live), cts_of(&conn, &gone)), (2, 0));
+    }
+}

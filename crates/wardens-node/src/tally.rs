@@ -66,11 +66,14 @@ type Stored = Option<(Vec<u8>, Vec<u8>)>;
 /// a counted package: unavailability is never an abstain or a smaller sum (SPEC.md "Custody").
 fn require_own_cts(
     core: &Core,
-    eid: &ElectionId,
+    row: &ElectionRow,
     counted: &[LoggedPackage],
 ) -> Result<(), NodeError> {
-    let missing = core.with_db(|c| store::missing_own_cts(c, eid, counted))?;
+    let eid = row.election_id;
+    let missing = core.with_db(|c| store::missing_own_cts(c, &eid, counted))?;
     if missing > 0 {
+        // Destruction deletes them too: say so rather than ask for a repair.
+        core.check_seed_live(row)?;
         return Err(NodeError::refused(
             ErrorCode::InvalidState,
             format!("{missing} own ciphertexts of the counted set are missing here"),
@@ -254,7 +257,7 @@ fn tally_and_publish(
             "local counted set differs from the acked freeze".into(),
         ));
     }
-    require_own_cts(core, &eid, &counted)?;
+    require_own_cts(core, row, &counted)?;
     // D7.5 sit-out rule: any counted package not `ok` here (bad, unopened or missing).
     let all_ok = counted
         .iter()
@@ -817,7 +820,7 @@ impl<A: HubApi> Node<A> {
             let opens = counted
                 .iter()
                 .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
-            require_own_cts(&core, &eid, &counted)?;
+            require_own_cts(&core, &row2, &counted)?;
             // r acks then vouch for the sums a light check uses (SPEC.md "Light receipt check").
             freeze
                 .check_sums(&commitment_sums(&core, &row2, &counted)?)
