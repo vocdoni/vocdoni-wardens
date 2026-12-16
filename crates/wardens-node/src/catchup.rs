@@ -47,7 +47,8 @@ impl<A: HubApi> Node<A> {
         if info.params != row.params {
             return Err(verify_err("hub serves different params for this election"));
         }
-        // A terminal election's ciphertexts are gone at the hub: nothing is fetched or stored.
+        // A terminal election's ciphertexts are gone at the hub, a destroyed or expired one's
+        // here: nothing is fetched or stored.
         let terminal = info.state.is_terminal();
         let Some(key_set) = info.key_set else {
             return Ok(None);
@@ -90,7 +91,7 @@ impl<A: HubApi> Node<A> {
             .core
             .db(move |c| store::committed_count_and_head(c, &eid, &genesis))
             .await?;
-        if terminal {
+        if terminal || row.secrets_destroyed || self.core.seed_expired(&row) {
             return Ok(Some((count, local_head)));
         }
         // Checked apart from the public log, whose sync a failed repair does not hold up: own

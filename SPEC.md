@@ -419,7 +419,8 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   ciphertexts are checked apart: each catch-up, and each poll in `Closing` or `Tallying`, also
   fetches the ciphertexts that committed packages lack here, even when the public head matches,
   and a failed repair does not hold up the log. A warden that learns from the election info that
-  the election is terminal fetches nothing.
+  the election is terminal fetches nothing, nor does one whose seed is destroyed or past its hard
+  expiry (`end + MAX_TALLY_DEADLINE`), even before the destruction is recorded.
 - **Deletion and the lifecycle gate.** The hub deletes every private ciphertext of an election
   (logged, held, quarantined) in the transaction that records `Finished` or any `Failed` state;
   there is no separate timer, since the hub reaches a terminal state by `tally_deadline`, at most

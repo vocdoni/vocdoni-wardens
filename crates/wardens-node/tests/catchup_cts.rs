@@ -239,3 +239,30 @@ async fn a_terminal_election_fetches_no_ciphertexts() {
     assert!(h.hub.with(|s| s.cts_calls.is_empty()));
     nothing_stored(&h, "terminal");
 }
+
+/// A destroyed election, or one past its hard expiry before the destruction is recorded, fetches
+/// no ciphertext on a `BatchCommitted` while the hub is still live, and stores none.
+#[tokio::test]
+async fn a_destroyed_or_expired_election_fetches_no_ciphertexts() {
+    for (name, destroy) in [("cts_destroyed", true), ("cts_expired", false)] {
+        let mut h = Harness::new(name, election(&[0, 1, 2], 2, 2, 1, 3, 86));
+        h.ready().await;
+        let b = h.ballot(0, &[1]);
+        h.commit(vec![b]).await;
+        h.node.idle().await;
+        h.db()
+            .execute("UPDATE elections SET end_time = ?1", [expired_end(10)])
+            .unwrap();
+        if destroy {
+            assert_eq!(h.node.expire_due().unwrap(), vec![h.e.eid()]);
+        }
+        let b = h.ballot(1, &[0]);
+        h.hub_commit(vec![b], vec![], &[2, 3]);
+        let _ = announce(&h, 1).await;
+        assert!(h.hub.with(|s| s.cts_calls.is_empty()), "{name}");
+        // Only batch 0's row, from its offer, before the destruction.
+        let own = h.count("SELECT COUNT(*) FROM own_cts");
+        assert_eq!(own, if destroy { 0 } else { 1 }, "{name}");
+        assert_eq!(h.count("SELECT COUNT(*) FROM quarantine_cts"), 0, "{name}");
+    }
+}
