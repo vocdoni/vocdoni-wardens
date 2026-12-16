@@ -3,7 +3,8 @@ resolver = "3"
 members = ["crates/*"]
 exclude = ["vendor"]
 # A plain `cargo build` or `cargo test` covers the fast crates only; the STARK proof crates
-# (wardens-ballot, -circuit, -complaint, -verified, -e2e-verified, -wasm) need `--workspace` or `-p`.
+# (wardens-ballot, -circuit, -complaint, -verified, -e2e-verified, -wasm, -sdk-wasm) need
+# `--workspace` or `-p`.
 default-members = [
     "crates/csp",
     "crates/wardens-crypto",

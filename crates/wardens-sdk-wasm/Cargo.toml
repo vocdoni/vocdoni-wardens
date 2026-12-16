@@ -1,0 +1,35 @@
+[package]
+name = "wardens-sdk-wasm"
+description = "wasm-bindgen exports of the SDK for browsers and Node: the whole-election verifier and the light receipt check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "wardens_sdk_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wardens-sdk.workspace = true
+wardens-protocol.workspace = true
+wardens-ballot.workspace = true
+wardens-circuit.workspace = true
+wardens-complaint.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+hex.workspace = true
+# Already in the graph through slh-dsa: the trusted list's SHA-256 in the report.
+sha2 = "0.11"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+
+[dev-dependencies]
+# The SDK's in-memory stock election (`crates/wardens-sdk/tests/common`).
+wardens-crypto.workspace = true
+rand = { version = "0.10", default-features = false, features = ["chacha"] }
+tokio = { workspace = true, features = ["macros", "net", "io-util", "rt-multi-thread", "time"] }

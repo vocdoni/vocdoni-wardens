@@ -1,0 +1,232 @@
+//! The JSON report of a check, built from the SDK's typed results, never parsed from error
+//! text. A verdict belongs to the one run that produced it.
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally;
+use wardens_sdk::{CheckedElection, Phase, Progress, ReceiptStatus, SdkError, VerifyError};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Verdict {
+    /// Every check passed on the served data.
+    Verified,
+    /// The served data is wrong: a `VerifyError`, a receipt's params not served, a policy that
+    /// does not bind the params.
+    Refuted,
+    /// No verdict: a fetch failed or was cut off, a limit, a missing policy, bad input.
+    Incomplete,
+    /// No manifest yet, or no tally yet.
+    NotClosed,
+    /// Written by the page that stopped the run (it terminates the Worker); never returned here.
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckKind {
+    Full,
+    FullWithProofs,
+    Light,
+}
+
+/// Where the trusted list came from; recorded, never acted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrustSource {
+    User,
+    Config,
+    /// The hub's own warden list: a self-consistency check, never an independent one.
+    Hub,
+}
+
+impl TrustSource {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "user" => Some(TrustSource::User),
+            "config" => Some(TrustSource::Config),
+            "hub" => Some(TrustSource::Hub),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Consistency {
+    Consistent,
+    NoCrossCheck,
+}
+
+/// A receipt's fate. The light check knows only `counted` and the counted-set fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptReport {
+    pub pkg_digest: String,
+    pub logged: Option<bool>,
+    pub batch_no: Option<u32>,
+    pub position: Option<u32>,
+    pub voter_id: Option<String>,
+    pub final_for_voter: Option<bool>,
+    pub excluded: Option<bool>,
+    pub counted: bool,
+    /// Light check: the receipt's index among the certified counted digests, sorted.
+    pub counted_index: Option<u64>,
+    /// Light check: how many packages the certified counted set holds.
+    pub counted_total: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub verdict: Verdict,
+    /// `null` for a transcript.
+    pub hub_url: Option<String>,
+    pub election_id: String,
+    pub params_digest: Option<String>,
+    pub manifest_head: Option<String>,
+    /// The state the check proved: `finished` or `failed_inconsistent`.
+    pub state: Option<String>,
+    /// The tally the check recomputed, as decimal strings: the params' fields (a verified
+    /// election's packed lanes). `null` without a proven tally.
+    pub tally: Option<Vec<String>>,
+    pub consistency: Option<Consistency>,
+    pub excluded_count: Option<u64>,
+    pub partials: Option<u64>,
+    pub check_kind: CheckKind,
+    /// Every ballot proof was checked against the bound policy, and passed.
+    pub ballot_proofs_checked: bool,
+    pub receipt: Option<ReceiptReport>,
+    /// `null` when the caller passed none of `user`, `config`, `hub`.
+    pub trust_source: Option<TrustSource>,
+    /// Lowercase hex SHA-256 of the trusted list text as passed.
+    pub trust_list_sha256: String,
+    pub bytes_received: u64,
+    pub error: Option<String>,
+}
+
+impl Report {
+    /// An `incomplete` report with nothing proven yet.
+    pub fn new(
+        hub_url: Option<&str>,
+        election_id_hex: &str,
+        trusted_list_text: &str,
+        trust_source: &str,
+        check_kind: CheckKind,
+    ) -> Self {
+        Report {
+            verdict: Verdict::Incomplete,
+            hub_url: hub_url.map(str::to_string),
+            election_id: election_id_hex.to_string(),
+            params_digest: None,
+            manifest_head: None,
+            state: None,
+            tally: None,
+            consistency: None,
+            excluded_count: None,
+            partials: None,
+            check_kind,
+            ballot_proofs_checked: false,
+            receipt: None,
+            trust_source: TrustSource::parse(trust_source),
+            trust_list_sha256: hex::encode(Sha256::digest(trusted_list_text.as_bytes())),
+            bytes_received: 0,
+            error: None,
+        }
+    }
+
+    /// Serializing these types cannot fail; the fallback keeps the export panic-free.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| r#"{"verdict":"incomplete"}"#.to_string())
+    }
+
+    pub(crate) fn stop(&mut self, verdict: Verdict, error: String) {
+        self.verdict = verdict;
+        self.error = Some(error);
+    }
+
+    pub(crate) fn fetch_failed(&mut self, e: SdkError) {
+        let (verdict, error) = fetch_verdict(e);
+        self.stop(verdict, error);
+    }
+
+    pub(crate) fn refuted(&mut self, e: VerifyError) {
+        let (verdict, error) = verify_verdict(e);
+        self.stop(verdict, error);
+    }
+
+    /// A full check that passed.
+    pub(crate) fn proven(&mut self, c: CheckedElection, with_proofs: bool) {
+        let o = c.outcome;
+        self.verdict = Verdict::Verified;
+        self.params_digest = Some(hex::encode(c.params.digest()));
+        self.manifest_head = Some(hex::encode(c.manifest_head));
+        self.set_outcome(o.state, &o.tally, o.consistency);
+        self.excluded_count = Some(o.excluded as u64);
+        self.partials = Some(o.partials as u64);
+        self.ballot_proofs_checked = with_proofs;
+        if let Some(r) = self.receipt.as_mut()
+            && let Some(s) = c.receipt
+        {
+            fill_receipt(r, s);
+        }
+    }
+
+    pub(crate) fn set_outcome(
+        &mut self,
+        state: ElectionState,
+        tally: &[u64],
+        consistency: tally::Consistency,
+    ) {
+        self.state = Some(state.as_db_str().to_string());
+        if state == ElectionState::Finished {
+            self.tally = Some(tally.iter().map(u64::to_string).collect());
+            self.consistency = Some(match consistency {
+                tally::Consistency::Consistent => Consistency::Consistent,
+                tally::Consistency::NoCrossCheck => Consistency::NoCrossCheck,
+            });
+        }
+    }
+}
+
+/// A failed fetch, or a verdict the SDK carried as one.
+pub(crate) fn fetch_verdict(e: SdkError) -> (Verdict, String) {
+    match e {
+        SdkError::NotClosed | SdkError::KeySetNotReady => (Verdict::NotClosed, e.to_string()),
+        SdkError::Verify(v) => verify_verdict(v),
+        e => (Verdict::Incomplete, e.to_string()),
+    }
+}
+
+/// A check that stopped on the served data. An election not yet tallied, or failed by a
+/// timeout, has no tally to prove: that is no verdict.
+pub(crate) fn verify_verdict(e: VerifyError) -> (Verdict, String) {
+    let verdict = match e {
+        VerifyError::NotVerifiable(s) if !s.is_terminal() => Verdict::NotClosed,
+        VerifyError::NotVerifiable(_) => Verdict::Incomplete,
+        _ => Verdict::Refuted,
+    };
+    (verdict, e.to_string())
+}
+
+fn fill_receipt(r: &mut ReceiptReport, s: ReceiptStatus) {
+    r.logged = Some(s.logged.is_some());
+    r.batch_no = s.logged.map(|(b, _)| b);
+    r.position = s.logged.map(|(_, p)| p);
+    r.voter_id = s.voter_id.map(hex::encode);
+    r.final_for_voter = Some(s.final_for_voter);
+    r.excluded = Some(s.excluded);
+    r.counted = s.counted;
+}
+
+/// The progress callback's argument, as JSON.
+pub fn progress_json(p: &Progress) -> String {
+    let phase = match p.phase {
+        Phase::Batches => "batches",
+        Phase::Revisit => "revisit",
+    };
+    format!(
+        "{{\"phase\":\"{phase}\",\"batchesDone\":{},\"batchesTotal\":{},\"proofsChecked\":{}}}",
+        p.batches_done, p.batches_total, p.proofs_checked
+    )
+}
