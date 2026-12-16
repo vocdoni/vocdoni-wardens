@@ -1,0 +1,334 @@
+import {
+  TrustListError,
+  VerificationLimitError,
+  VerifierUnavailableError,
+  WardensSDK,
+  createMockVerifierModule,
+  createVerifierWorker,
+  createWasmVerifier,
+  parseReport,
+  type MockVerifierCall,
+  type VerificationProgress,
+  type VerificationReport,
+} from '../../src';
+import { fakeFetch, ID_A, ID_B, pagination, summary } from '../helpers/fakeHub';
+import { loopbackWorker } from '../helpers/loopbackWorker';
+
+const HUB = 'http://hub.test:8700';
+const LIST = `${'11'.repeat(32)} warden-1\n${'22'.repeat(32)} warden-2\n`;
+const BIG = '76861433640456465';
+
+const rawReport = (call: MockVerifierCall, over: Record<string, unknown> = {}) => ({
+  verdict: 'verified',
+  hubUrl: call.hubUrl,
+  electionId: call.electionId,
+  paramsDigest: 'aa',
+  manifestHead: 'bb',
+  state: 'finished',
+  tally: [BIG, '3'],
+  consistency: 'consistent',
+  excludedCount: 0,
+  partials: [{ index: 0, sums: [BIG, '3'] }],
+  checkKind:
+    call.kind === 'checkReceipt' ? 'light' : call.checkBallotProofs ? 'fullWithProofs' : 'full',
+  ballotProofsChecked: call.checkBallotProofs,
+  receipt: call.pkgDigest
+    ? { pkgDigest: call.pkgDigest, logged: true, final: true, excluded: false, counted: true }
+    : null,
+  trustSource: call.trustSource,
+  trustListSha256: 'cc',
+  bytesReceived: 4096,
+  error: null,
+  ...over,
+});
+
+const hub = (ballotCount = 3) =>
+  fakeFetch(url =>
+    url.pathname.endsWith('/ballots')
+      ? { body: { ballots: [{ sizeBytes: 1000 }, { sizeBytes: 3000 }], pagination: pagination(2) } }
+      : { body: summary({ ballotCount }) }
+  );
+
+const sdkWith = (respond: (call: MockVerifierCall) => unknown, ballotCount = 3) => {
+  const calls: MockVerifierCall[] = [];
+  const mod = createMockVerifierModule(call => {
+    calls.push(call);
+    return { report: respond(call), batches: 3 };
+  });
+  const sdk = new WardensSDK({
+    hubUrl: HUB,
+    fetch: hub(ballotCount).fetchImpl,
+    trustedWardens: LIST,
+    verifier: createWasmVerifier(() => Promise.resolve(mod)),
+  });
+  return { sdk, calls };
+};
+
+describe('verifier wrapper', () => {
+  it('runs a whole-election check and returns the typed report with progress', async () => {
+    const { sdk, calls } = sdkWith(call => JSON.stringify(rawReport(call)));
+    const progress: VerificationProgress[] = [];
+    const report = await sdk.verifyElection(`0x${ID_A.toUpperCase()}`, {
+      checkBallotProofs: true,
+      receipt: ID_B,
+      onProgress: p => progress.push(p),
+    });
+    expect(calls).toEqual([
+      {
+        kind: 'verifyElection',
+        hubUrl: HUB,
+        electionId: ID_A,
+        trustedListText: LIST,
+        trustSource: 'user',
+        checkBallotProofs: true,
+        pkgDigest: ID_B,
+      },
+    ]);
+    expect(report).toMatchObject({
+      verdict: 'verified',
+      state: 'finished',
+      tally: [BIG, '3'],
+      checkKind: 'fullWithProofs',
+      ballotProofsChecked: true,
+      trustSource: 'user',
+      receipt: { pkgDigest: ID_B, counted: true },
+    });
+    expect(progress.map(p => p.batchesDone)).toEqual([1, 2, 3]);
+    expect(progress[0].batchesTotal).toBe(3);
+  });
+
+  it('passes each verdict through unchanged', async () => {
+    for (const verdict of [
+      'verified',
+      'refuted',
+      'incomplete',
+      'notClosed',
+      'cancelled',
+    ] as const) {
+      const { sdk } = sdkWith(call =>
+        rawReport(call, { verdict, error: verdict === 'refuted' ? 'bad sum' : null })
+      );
+      await expect(sdk.verifyElection(ID_A)).resolves.toMatchObject({ verdict });
+    }
+  });
+
+  it('runs the light check with the receipt params, never fetched ones', async () => {
+    const { sdk, calls } = sdkWith(call => rawReport(call));
+    const report = await sdk.checkReceipt(
+      JSON.stringify({ electionId: ID_A, pkgDigest: ID_B, paramsHex: 'C0FFEE' })
+    );
+    expect(calls[0]).toMatchObject({
+      kind: 'checkReceipt',
+      electionId: ID_A,
+      pkgDigest: ID_B,
+      expectedParamsHex: 'c0ffee',
+      trustedListText: LIST,
+    });
+    expect(report).toMatchObject({ verdict: 'verified', checkKind: 'light' });
+  });
+
+  it('has no fallback: no trust anchor or no verifier is an error, not a run', async () => {
+    const { sdk, calls } = sdkWith(call => rawReport(call));
+    sdk.clearTrustedWardens();
+    await expect(sdk.verifyElection(ID_A)).rejects.toBeInstanceOf(TrustListError);
+    expect(() => sdk.setTrustedWardens('not a list')).toThrow(TrustListError);
+    await expect(sdk.verifyElection(ID_A)).rejects.toBeInstanceOf(TrustListError);
+    await expect(
+      sdk.checkReceipt({ electionId: ID_A, pkgDigest: ID_B, paramsHex: 'aa' })
+    ).rejects.toBeInstanceOf(TrustListError);
+    expect(calls).toEqual([]);
+
+    const bare = new WardensSDK({ hubUrl: HUB, fetch: hub().fetchImpl, trustedWardens: LIST });
+    await expect(bare.verifyElection(ID_A)).rejects.toBeInstanceOf(VerifierUnavailableError);
+  });
+
+  it('labels a check against the hub list as trustSource hub, with no list text', async () => {
+    const { sdk, calls } = sdkWith(call => rawReport(call, { trustListSha256: null }));
+    sdk.useHubWardens();
+    const report = await sdk.verifyElection(ID_A);
+    expect(calls[0]).toMatchObject({ trustSource: 'hub', trustedListText: '' });
+    expect(report).toMatchObject({
+      verdict: 'verified',
+      trustSource: 'hub',
+      trustListSha256: null,
+    });
+  });
+
+  it('refuses elections over the size limit and points to the CLI', async () => {
+    const plain = sdkWith(call => rawReport(call), 100_001);
+    const err = await plain.sdk.verifyElection(ID_A).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(VerificationLimitError);
+    expect((err as VerificationLimitError).plan).toMatchObject({
+      allowed: false,
+      maxBallots: 100_000,
+      cliCommand: `wardens-cli verify election --hub ${HUB} --trusted trusted.txt --election ${ID_A}`,
+    });
+    expect(plain.calls).toEqual([]);
+
+    const proofs = sdkWith(call => rawReport(call), 2_001);
+    await expect(
+      proofs.sdk.verifyElection(ID_A, { checkBallotProofs: true })
+    ).rejects.toBeInstanceOf(VerificationLimitError);
+    await expect(proofs.sdk.verifyElection(ID_A)).resolves.toMatchObject({ verdict: 'verified' });
+    await expect(
+      proofs.sdk.planVerification(ID_A, { checkBallotProofs: true })
+    ).resolves.toMatchObject({ allowed: false, ballotCount: 2_001, estimatedBytes: 2000 * 2_001 });
+  });
+
+  it('turns a throwing module and a malformed report into incomplete', async () => {
+    const trap = sdkWith(() => {
+      throw new Error('unreachable executed');
+    });
+    await expect(trap.sdk.verifyElection(ID_A)).resolves.toMatchObject({
+      verdict: 'incomplete',
+      error: 'unreachable executed',
+      tally: null,
+      trustSource: 'user',
+    });
+
+    const cases: unknown[] = [
+      'verified',
+      { verdict: 'ok' },
+      null,
+      { verdict: 'verified', checkKind: 'full', trustSource: 'user', tally: [Number(BIG)] },
+      { verdict: 'verified', checkKind: 'full', trustSource: 'user', tally: ['01'] },
+    ];
+    for (const raw of cases) {
+      const { sdk } = sdkWith(() => raw);
+      const report = await sdk.verifyElection(ID_A);
+      expect(report.verdict).toBe('incomplete');
+      expect(report.error).toMatch(/malformed report/);
+      expect(report.tally).toBeNull();
+    }
+  });
+
+  it('does not accept a report for another election or trust source', () => {
+    const context = {
+      hubUrl: HUB,
+      electionId: ID_A,
+      checkKind: 'full' as const,
+      trustSource: 'hub' as const,
+      trustListSha256: null,
+    };
+    const base = { verdict: 'verified', checkKind: 'full', tally: null };
+    expect(parseReport({ ...base, trustSource: 'user' }, context).verdict).toBe('incomplete');
+    expect(parseReport({ ...base, trustSource: 'hub', electionId: ID_B }, context).verdict).toBe(
+      'incomplete'
+    );
+    expect(parseReport({ ...base, trustSource: 'hub', electionId: ID_A }, context).verdict).toBe(
+      'verified'
+    );
+  });
+
+  it('resolves cancelled when the signal aborts', async () => {
+    const mod = createMockVerifierModule(call => ({ report: rawReport(call), batches: 50 }), {
+      stepMs: 20,
+    });
+    const sdk = new WardensSDK({
+      hubUrl: HUB,
+      fetch: hub().fetchImpl,
+      trustedWardens: LIST,
+      verifier: createWasmVerifier(() => Promise.resolve(mod)),
+    });
+    const controller = new AbortController();
+    const run = sdk.verifyElection(ID_A, {
+      signal: controller.signal,
+      onProgress: () => controller.abort(),
+    });
+    await expect(run).resolves.toMatchObject({ verdict: 'cancelled', tally: null, error: null });
+  });
+});
+
+describe('verifier worker', () => {
+  const request = {
+    hubUrl: HUB,
+    electionId: ID_A,
+    trustedListText: LIST,
+    trustSource: 'user' as const,
+    checkBallotProofs: false,
+  };
+
+  it('runs checks in the worker and reuses it', async () => {
+    const mod = createMockVerifierModule(call => ({ report: rawReport(call), batches: 2 }));
+    const spawned: ReturnType<typeof loopbackWorker>[] = [];
+    const verifier = createVerifierWorker(() => {
+      spawned.push(loopbackWorker(() => Promise.resolve(mod)));
+      return spawned[spawned.length - 1];
+    });
+    const progress: number[] = [];
+    const [a, b] = await Promise.all([
+      verifier.verifyElection(request, { onProgress: p => progress.push(p.batchesDone) }),
+      verifier.checkReceipt({ ...request, pkgDigest: ID_B, expectedParamsHex: 'aa' }),
+    ]);
+    expect(a).toMatchObject({ verdict: 'verified', checkKind: 'full', tally: [BIG, '3'] });
+    expect(b).toMatchObject({ verdict: 'verified', checkKind: 'light' });
+    expect(progress).toEqual([1, 2]);
+    expect(spawned).toHaveLength(1);
+    verifier.dispose?.();
+    expect(spawned[0].terminated).toBe(true);
+  });
+
+  it('answers incomplete after a trap, discards the worker and recreates it', async () => {
+    let trap = true;
+    const mod = createMockVerifierModule(call => {
+      if (trap) throw new Error('RuntimeError: unreachable');
+      return { report: rawReport(call) };
+    });
+    const spawned: ReturnType<typeof loopbackWorker>[] = [];
+    const verifier = createVerifierWorker(() => {
+      spawned.push(loopbackWorker(() => Promise.resolve(mod)));
+      return spawned[spawned.length - 1];
+    });
+    await expect(verifier.verifyElection(request)).resolves.toMatchObject({
+      verdict: 'incomplete',
+      error: 'RuntimeError: unreachable',
+    });
+    expect(spawned[0].terminated).toBe(true);
+
+    trap = false;
+    await expect(verifier.verifyElection(request)).resolves.toMatchObject({ verdict: 'verified' });
+    expect(spawned).toHaveLength(2);
+
+    // The worker itself dying (an uncaught trap) is reported through onerror.
+    const hang = createVerifierWorker(() => {
+      spawned.push(loopbackWorker(() => new Promise(() => undefined)));
+      return spawned[spawned.length - 1];
+    });
+    const pending = hang.verifyElection(request);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    spawned[2].crash('memory access out of bounds');
+    await expect(pending).resolves.toMatchObject({
+      verdict: 'incomplete',
+      error: 'memory access out of bounds',
+    });
+    expect(spawned[2].terminated).toBe(true);
+  });
+
+  it('terminates the worker on cancel and reports cancelled', async () => {
+    const mod = createMockVerifierModule(call => ({ report: rawReport(call), batches: 100 }), {
+      stepMs: 10,
+    });
+    const spawned: ReturnType<typeof loopbackWorker>[] = [];
+    const verifier = createVerifierWorker(() => {
+      spawned.push(loopbackWorker(() => Promise.resolve(mod)));
+      return spawned[spawned.length - 1];
+    });
+    const controller = new AbortController();
+    const report: Promise<VerificationReport> = verifier.verifyElection(request, {
+      signal: controller.signal,
+      onProgress: () => controller.abort(),
+    });
+    await expect(report).resolves.toMatchObject({ verdict: 'cancelled' });
+    expect(spawned[0].terminated).toBe(true);
+  });
+
+  it('answers incomplete when the worker cannot be created', async () => {
+    const verifier = createVerifierWorker(() => {
+      throw new Error('Worker is not defined');
+    });
+    await expect(verifier.verifyElection(request)).resolves.toMatchObject({
+      verdict: 'incomplete',
+      error: 'no verifier worker: Worker is not defined',
+    });
+  });
+});
