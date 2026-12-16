@@ -1,5 +1,7 @@
-//! HTTP catch-up and reconciliation (D6.8, D7.0). A trait so handlers are testable offline.
+//! HTTP catch-up and reconciliation (D6.8, D7.0), and the catch-up fetch of this warden's own
+//! ciphertexts over its authenticated session. A trait so handlers are testable offline.
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use wardens_protocol::Digest;
@@ -8,11 +10,23 @@ use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchResponse, CensusResponse, ComplaintResponse, ElectionInfo, ErrorCode,
-    ExclusionsResponse, FreezeResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse,
-    ReadyResponse, ReadyStatus, decode, routes,
+    ExclusionsResponse, FreezeResponse, HubToWarden, LogResponse, MAX_BODY_BYTES, ManifestResponse,
+    ReadyResponse, ReadyStatus, WardenToHub, decode, routes,
 };
 
 use crate::error::NodeError;
+use crate::session::SessionLink;
+
+/// The hub's `Ciphertexts` answer: the requester's own `(pkgDigest, ct_i)` of each package of
+/// a logged batch, unchecked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedCts {
+    pub election_id: ElectionId,
+    pub batch_no: u32,
+    pub d_b: Digest,
+    pub index: u8,
+    pub cts: Vec<(Digest, Vec<u8>)>,
+}
 
 pub trait HubApi: Send + Sync {
     fn election(
@@ -64,6 +78,14 @@ pub trait HubApi: Send + Sync {
         index: u8,
         digest: &Digest,
     ) -> impl Future<Output = Result<Vec<u8>, NodeError>> + Send;
+    /// This warden's own ciphertexts of logged batch `n` (`D_b` `d_b`), over its authenticated
+    /// session, never HTTP (SPEC.md "Custody"); the caller checks every field.
+    fn ciphertexts(
+        &self,
+        id: &ElectionId,
+        n: u32,
+        d_b: &Digest,
+    ) -> impl Future<Output = Result<FetchedCts, NodeError>> + Send;
 }
 
 /// Largest accepted `GET /log` response. The log carries every custody certificate (about
@@ -71,11 +93,22 @@ pub trait HubApi: Send + Sync {
 /// spec limits are reached. 1 GiB is about 33,500 batches at q = 4 and 8,400 at q = 16.
 const MAX_LOG_BYTES: usize = 1 << 30;
 
-/// `reqwest` client against the hub's `/v1` API (postcard bodies).
-#[derive(Clone, Debug)]
+/// `reqwest` client against the hub's `/v1` API (postcard bodies), and the session link that
+/// carries the ciphertext fetches.
+#[derive(Clone)]
 pub struct HttpHubApi {
     client: reqwest::Client,
     base: String,
+    timeout: Duration,
+    link: Arc<SessionLink>,
+}
+
+impl std::fmt::Debug for HttpHubApi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpHubApi")
+            .field("base", &self.base)
+            .finish()
+    }
 }
 
 impl HttpHubApi {
@@ -87,7 +120,14 @@ impl HttpHubApi {
         Ok(HttpHubApi {
             client,
             base: hub_url.trim_end_matches('/').to_string(),
+            timeout,
+            link: Arc::default(),
         })
+    }
+
+    /// The session link the warden's session loop drives.
+    pub fn link(&self) -> Arc<SessionLink> {
+        self.link.clone()
     }
 
     /// GET `path`; the body is read up to `MAX_BODY_BYTES`. A non-2xx body is an `ApiError`.
@@ -192,5 +232,40 @@ impl HubApi for HttpHubApi {
             return Err(NodeError::Verify("hub served another complaint".into()));
         }
         Ok(r.proof)
+    }
+
+    async fn ciphertexts(
+        &self,
+        id: &ElectionId,
+        n: u32,
+        d_b: &Digest,
+    ) -> Result<FetchedCts, NodeError> {
+        let fetch = WardenToHub::FetchCiphertexts {
+            election_id: *id,
+            batch_no: n,
+            d_b: *d_b,
+        };
+        match self.link.send_awaited(fetch, self.timeout).await {
+            Some(HubToWarden::Ciphertexts {
+                election_id,
+                batch_no,
+                d_b,
+                index,
+                cts,
+            }) => Ok(FetchedCts {
+                election_id,
+                batch_no,
+                d_b,
+                index,
+                cts,
+            }),
+            Some(HubToWarden::Error { code, detail }) => Err(NodeError::Hub { code, detail }),
+            Some(_) => Err(NodeError::Verify(
+                "hub answered a fetch with another message".into(),
+            )),
+            None => Err(NodeError::Http(
+                "no session, or no answer to the ciphertext fetch in time".into(),
+            )),
+        }
     }
 }

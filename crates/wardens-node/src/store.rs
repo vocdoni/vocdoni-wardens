@@ -1521,6 +1521,76 @@ pub fn drop_own_ct(
     Ok(())
 }
 
+/// Committed batches `(batch_no, D_b)` with a package that lacks this warden's own ciphertext.
+pub fn batches_missing_own_cts(
+    conn: &Connection,
+    eid: &ElectionId,
+) -> Result<Vec<(u32, Digest)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT b.batch_no, b.d_b FROM batches b
+         JOIN packages p ON p.election_id = b.election_id AND p.batch_no = b.batch_no
+         WHERE b.election_id = ?1 AND b.committed = 1
+           AND NOT EXISTS (SELECT 1 FROM own_cts c WHERE c.election_id = p.election_id
+                           AND c.batch_no = p.batch_no AND c.position = p.position)
+         ORDER BY b.batch_no",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (n, d) = row?;
+        out.push((n, to32(d, "d_b")?));
+    }
+    Ok(out)
+}
+
+/// `(position, pkgDigest, public bytes)` of every package of stored batch `n`, in order.
+pub fn batch_packages(
+    conn: &Connection,
+    eid: &ElectionId,
+    n: u32,
+) -> Result<Vec<(u32, Digest, Vec<u8>)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.position, p.pkg_digest, b.bytes FROM packages p
+         JOIN package_blobs b
+           ON b.election_id = p.election_id AND b.batch_no = p.batch_no AND b.position = p.position
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (pos, d, bytes) = row?;
+        out.push((pos, to32(d, "pkg_digest")?, bytes));
+    }
+    Ok(out)
+}
+
+/// Puts back the own ciphertexts of batch `n` a repair fetched and checked, `(position, ct)`;
+/// one already there is kept.
+pub fn repair_own_cts(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    n: u32,
+    cts: &[(u32, Vec<u8>)],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO own_cts (election_id, batch_no, position, ct)
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM packages
+                 WHERE election_id = ?1 AND batch_no = ?2 AND position = ?3)",
+        )?;
+        for (pos, ct) in cts {
+            stmt.execute(params![eid.as_slice(), n, pos, ct])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// How many of `packages` (stored, by position) lack this warden's own ciphertext: a past `ok`
 /// status is no evidence that the row is still there (SPEC.md "Custody").
 pub fn missing_own_cts(

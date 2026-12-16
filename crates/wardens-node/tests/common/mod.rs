@@ -502,6 +502,7 @@ impl Harness {
             if e.csp.is_none() {
                 s.censuses.insert(e.eid(), e.census.clone());
             }
+            s.my_index = e.my_index();
             s.info = Some(ElectionInfo {
                 params: e.params.clone(),
                 organizer_sig: e.organizer_sig.clone(),

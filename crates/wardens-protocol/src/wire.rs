@@ -459,6 +459,16 @@ pub enum HubToWarden {
         election_id: ElectionId,
         digests: Vec<Digest>,
     },
+    /// Answer to `FetchCiphertexts`: the requester's own `ct_i` of each package of the logged
+    /// batch, with its `pkgDigest`, in position order. `index` is the requester's, taken from
+    /// its session identity (SPEC.md "Custody").
+    Ciphertexts {
+        election_id: ElectionId,
+        batch_no: u32,
+        d_b: Digest,
+        index: u8,
+        cts: Vec<(Digest, Vec<u8>)>,
+    },
 }
 
 /// Warden -> hub.
@@ -500,6 +510,13 @@ pub enum WardenToHub {
     Progress(ReadyProgress),
     /// Verified elections, instead of `CustodyAck`: packages of the offer that do not open.
     CustodyNack(CustodyNack),
+    /// Catch-up: this warden's own ciphertexts of logged batch `batch_no`, which it checked
+    /// against `d_b`; answered by `Ciphertexts` on the authenticated session only.
+    FetchCiphertexts {
+        election_id: ElectionId,
+        batch_no: u32,
+        d_b: Digest,
+    },
 }
 
 // ---------------------------------------------------------------- HTTP

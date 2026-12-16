@@ -399,6 +399,26 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
 - **Storage.** The warden stores the public form of each package and its own `ct_i` in a private
   table, in the same transaction as the package row (pending, committed by catch-up,
   quarantined), before any ack. Pending to committed and quarantined to re-admitted keep the row.
+- **Catch-up and repair.** A warden fetches the public envelopes of missed batches from the
+  public HTTP route and checks them against `D_b`, as for an offer. It fetches its own ciphertexts
+  with `FetchCiphertexts { election_id, batch_no, d_b }` over its authenticated session, never over
+  HTTP, one batch per request. The hub derives the requester's index from the session identity and
+  the election's committee, never from the request: a registered identity outside the committee
+  gets `Unauthorized`, an unknown election or batch `NotFound`, another `D_b` `Conflict`, a
+  terminal election `InvalidState`, and a second fetch in flight on that session and election
+  `Busy`; there is no partial answer. The answer, `Ciphertexts { election_id, batch_no, d_b,
+  index, cts }`, pairs each `pkgDigest` with the requester's `ct_i`, in position order. The node
+  hands an awaited answer to its waiter straight from the session reader, before the push-id rule
+  or any election queue, so a job awaiting it cannot deadlock; a lost session or a timeout cancels
+  it, and the fetch is tried at most three times (`FETCH_TRIES`). An answer for another session or
+  request is dropped. The warden checks the identifiers and its index, one entry per package, each
+  package's digest, and every `H(ct_i) = cd_i` against its independently verified public batch,
+  then stores the batch together with its own ciphertexts in one transaction. A failed fetch, a
+  wrong count or a mismatch is a hub fault: nothing of that batch is stored, the local log does not
+  advance, and catch-up retries on the next poll. Public-log sync and the completeness of the own
+  ciphertexts are checked apart: each catch-up also fetches the ciphertexts that committed
+  packages lack here, even when the public head matches, and a failed repair does not hold up the
+  log. A warden that learns from the election info that the election is terminal fetches nothing.
 - **Invariant.** A warden never opens, reports, NACKs or complains about a package without a
   hash-matching own `ct_i`. A missing or mismatched own ciphertext is a delivery or storage
   error, never `bad_transport`: the package stays unopened, and a stored ciphertext that no longer

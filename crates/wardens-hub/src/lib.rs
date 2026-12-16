@@ -131,6 +131,8 @@ pub struct AppInner {
     pub complaint_checks: Arc<tokio::sync::Semaphore>,
     /// Complaints being checked, so the same one is not checked twice at once.
     pub complaints_in_flight: sessions::ComplaintsInFlight,
+    /// Catch-up fetches of own ciphertexts being answered, one per session and election.
+    pub fetches_in_flight: sessions::FetchesInFlight,
     /// Request bodies being read or admitted, hub-wide, in KiB (`HubConfig::body_budget`).
     pub body_budget: Arc<tokio::sync::Semaphore>,
     /// Close and deadline-extension bodies being read, in KiB: apart from `body_budget`, so large
@@ -316,6 +318,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         transfers,
         complaint_checks,
         complaints_in_flight: Default::default(),
+        fetches_in_flight: Default::default(),
         organizers,
         config,
         registry,

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use wardens_node::NodeError;
-use wardens_node::hub_api::HubApi;
+use wardens_node::hub_api::{FetchedCts, HubApi};
 use wardens_protocol::batch::LogEntryInfo;
 use wardens_protocol::freeze::{FreezeCertificate, FreezeRequest};
 use wardens_protocol::package::BallotEnvelope;
@@ -38,6 +38,14 @@ pub struct State {
     pub ready_calls: usize,
     /// Served by `ready_status` instead of "stored and complete", if set.
     pub ready_status: Option<ReadyStatus>,
+    /// The node's committee index: `ciphertexts` serves its own `ct_i`.
+    pub my_index: u8,
+    /// Batch numbers asked for with `FetchCiphertexts`, in order.
+    pub cts_calls: Vec<u32>,
+    /// Edits every `Ciphertexts` answer before it is served (a dishonest hub).
+    pub cts_edit: Option<fn(&mut FetchedCts)>,
+    /// `ciphertexts` fails as a lost session this many more times.
+    pub cts_lost: u32,
 }
 
 #[derive(Clone, Default)]
@@ -180,5 +188,48 @@ impl HubApi for FakeHub {
                 code: ErrorCode::NotFound,
                 detail: "no stored complaint".into(),
             })
+    }
+
+    async fn ciphertexts(
+        &self,
+        id: &ElectionId,
+        n: u32,
+        d_b: &Digest,
+    ) -> Result<FetchedCts, NodeError> {
+        self.check(id)?;
+        self.with(|s| {
+            s.cts_calls.push(n);
+            if s.cts_lost > 0 {
+                s.cts_lost -= 1;
+                return Err(NodeError::Http("session lost (fake)".into()));
+            }
+            let params = &s.info.as_ref().unwrap().params;
+            let (entry, envs) = match (s.log.get(n as usize), s.batches.get(n as usize)) {
+                (Some(e), Some(envs)) if e.d_b == *d_b => (e, envs),
+                _ => {
+                    return Err(NodeError::Hub {
+                        code: ErrorCode::NotFound,
+                        detail: "no such batch".into(),
+                    });
+                }
+            };
+            let packages: Vec<Vec<u8>> = envs.iter().map(|e| e.package.clone()).collect();
+            let cts = super::own_cts(params, s.my_index, &packages);
+            let mut f = FetchedCts {
+                election_id: *id,
+                batch_no: n,
+                d_b: entry.d_b,
+                index: s.my_index,
+                cts: packages
+                    .iter()
+                    .map(|p| super::digest_in(params, p))
+                    .zip(cts)
+                    .collect(),
+            };
+            if let Some(edit) = s.cts_edit {
+                edit(&mut f);
+            }
+            Ok(f)
+        })
     }
 }

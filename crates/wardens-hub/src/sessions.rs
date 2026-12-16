@@ -234,7 +234,8 @@ fn push_election(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::SessionAccepted { .. }
         | HubToWarden::Ok
         | HubToWarden::Error { .. }
-        | HubToWarden::Chunk(_) => None,
+        | HubToWarden::Chunk(_)
+        | HubToWarden::Ciphertexts { .. } => None,
     }
 }
 
@@ -749,6 +750,18 @@ fn on_frame(
                 }),
             )
         }
+        WardenToHub::FetchCiphertexts {
+            election_id,
+            batch_no,
+            d_b,
+        } => {
+            let (app, from) = (app.clone(), *from);
+            pending.spawn(async move {
+                let r = fetch_ciphertexts(app, from, conn_id, election_id, batch_no, d_b).await;
+                (id, r)
+            });
+            return;
+        }
         // Reassembled before this point; a NACK is a response to an offer.
         WardenToHub::Ok
         | WardenToHub::Error { .. }
@@ -1009,6 +1022,72 @@ async fn check_complaint(
     }
 }
 
+/// Catch-up fetches being answered, by `(connection, election)`: one at a time each.
+#[derive(Default)]
+pub struct FetchesInFlight(Mutex<std::collections::HashSet<(u64, ElectionId)>>);
+
+/// A claimed [`FetchesInFlight`] key, released on drop.
+struct InFlightFetch<'a> {
+    set: &'a FetchesInFlight,
+    key: (u64, ElectionId),
+}
+
+impl FetchesInFlight {
+    fn claim(&self, key: (u64, ElectionId)) -> Option<InFlightFetch<'_>> {
+        let new = self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(key);
+        new.then(|| InFlightFetch { set: self, key })
+    }
+}
+
+impl Drop for InFlightFetch<'_> {
+    fn drop(&mut self) {
+        let mut set = self.set.0.lock().unwrap_or_else(|p| p.into_inner());
+        set.remove(&self.key);
+    }
+}
+
+/// A member's catch-up fetch of its own ciphertexts of logged batch `n` (SPEC.md "Custody"):
+/// its index comes from its session identity, never from the request; a registered identity
+/// outside the committee is `Unauthorized`; an unknown election or batch is `NotFound`, a
+/// terminal election `InvalidState`, another `D_b` `Conflict`. No partial answer.
+async fn fetch_ciphertexts(
+    app: AppState,
+    from: WardenId,
+    conn_id: u64,
+    eid: ElectionId,
+    n: u32,
+    d_b: Digest,
+) -> HubToWarden {
+    let Some(_claim) = app.fetches_in_flight.claim((conn_id, eid)) else {
+        return hub_err(ErrorCode::Busy, "a fetch of this election is in progress");
+    };
+    let params = match app.ctx(&eid).await {
+        Ok(Some(ctx)) => ctx.params.clone(),
+        _ => return terminal_or_missing(&app, &eid).await,
+    };
+    let Some(index) = params.index_of(&from) else {
+        return hub_err(ErrorCode::Unauthorized, "not a member of this committee");
+    };
+    let found = app
+        .db
+        .query(move |c| crate::store::own_cts_of_batch(c, &params, n, &d_b, index))
+        .await;
+    use crate::store::OwnCts;
+    match found {
+        Ok(OwnCts::Found(cts)) => HubToWarden::Ciphertexts {
+            election_id: eid,
+            batch_no: n,
+            d_b,
+            index,
+            cts,
+        },
+        Ok(OwnCts::NotFound) => hub_err(ErrorCode::NotFound, "no such logged batch"),
+        Ok(OwnCts::Terminal(s)) => hub_err(ErrorCode::InvalidState, format!("election is {s:?}")),
+        Ok(OwnCts::OtherBatch) => hub_err(ErrorCode::Conflict, "batch is logged with another D_b"),
+        Err(e) => hub_err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
 /// Answer for an election without a worker: terminal -> `InvalidState`, unknown -> `NotFound`.
 async fn terminal_or_missing(app: &AppState, eid: &ElectionId) -> HubToWarden {
     let eid = *eid;
@@ -1117,8 +1196,11 @@ fn on_response(app: &AppState, from: &WardenId, conn_id: u64, id: u64, msg: Ward
         WardenToHub::CustodyNack(nack) => {
             route(&nack.election_id.clone(), ElectionCmd::Nack { from, nack });
         }
-        // Complaints are warden-initiated only.
-        WardenToHub::Ok | WardenToHub::Chunk(_) | WardenToHub::Complaint { .. } => {}
+        // Complaints and catch-up fetches are warden-initiated only.
+        WardenToHub::Ok
+        | WardenToHub::Chunk(_)
+        | WardenToHub::Complaint { .. }
+        | WardenToHub::FetchCiphertexts { .. } => {}
         WardenToHub::Error { code, detail } => match code {
             ErrorCode::ConflictingTallyInput => tracing::error!(
                 warden = %hex32(&from), election = %hex32(&push_eid), ?code, %detail,
@@ -1261,6 +1343,19 @@ mod tests {
         // The other warden is unaffected.
         assert!(sessions.is_connected(&fast));
         assert!(sessions.push_encoded(&fast, &push).is_some());
+    }
+
+    /// One catch-up fetch per session and election at a time (`Busy` otherwise), released when
+    /// it is answered.
+    #[test]
+    fn one_fetch_per_session_and_election_at_a_time() {
+        let f = FetchesInFlight::default();
+        let first = f.claim((1, [1; 32])).unwrap();
+        assert!(f.claim((1, [1; 32])).is_none());
+        assert!(f.claim((2, [1; 32])).is_some());
+        assert!(f.claim((1, [2; 32])).is_some());
+        drop(first);
+        assert!(f.claim((1, [1; 32])).is_some());
     }
 
     #[test]

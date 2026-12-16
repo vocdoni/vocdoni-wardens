@@ -163,7 +163,8 @@ pub(crate) fn parse_stored(params: &ElectionParams, bytes: &[u8]) -> Result<Pack
 /// Whether one stored package opens toward warden `index` with its own ciphertext `ct`:
 /// `Some(false)` (parse or check failure) is `bad_transport`; `None` is a ciphertext that does
 /// not hash to `cd_i`, a delivery or storage fault that says nothing of the voter (SPEC.md
-/// "Custody"). The opening is dropped, and so zeroized, before this returns.
+/// "Custody"). `unbound` (the `skip_ct_check` kill switch) opens `ct` as if it were bound. The
+/// opening is dropped, and so zeroized, before this returns.
 pub(crate) fn check_one(
     params: &ElectionParams,
     matrix: &Matrix,
@@ -171,11 +172,19 @@ pub(crate) fn check_one(
     dk: &KemDecapsKey,
     bytes: &[u8],
     ct: &[u8],
+    unbound: bool,
 ) -> Option<bool> {
     let ct = Ciphertext::from_slice(ct).ok()?;
-    let Ok(pkg) = parse_stored(params, bytes) else {
+    let Ok(mut pkg) = parse_stored(params, bytes) else {
         return Some(false);
     };
+    if unbound
+        && let Some(cd) = usize::from(index)
+            .checked_sub(1)
+            .and_then(|i| pkg.cds.get_mut(i))
+    {
+        *cd = kem_ct_digest(&ct);
+    }
     match check_share(params, matrix, index, dk, &pkg, &ct) {
         Ok(_) => Some(true),
         Err(OpenError::CtMismatch) => None,
@@ -312,6 +321,14 @@ impl Core {
 
     pub(crate) fn is_dead(&self) -> bool {
         *self.dead.borrow()
+    }
+
+    /// The `skip_ct_check` test hook; always false without `test-hooks`.
+    pub(crate) fn ct_check_off(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        return self.hooks.skip_ct_check;
+        #[cfg(not(feature = "test-hooks"))]
+        false
     }
 
     /// The election's lattice matrix, expanded on first use (about 1 ms) and cached.
@@ -674,7 +691,15 @@ impl Core {
             let mut unbound = Vec::new();
             for p in rows {
                 let t = Instant::now();
-                let ok = check_one(&row.params, matrix, row.my_index, dk, &p.bytes, &p.ct);
+                let ok = check_one(
+                    &row.params,
+                    matrix,
+                    row.my_index,
+                    dk,
+                    &p.bytes,
+                    &p.ct,
+                    self.ct_check_off(),
+                );
                 self.metrics.opened(t.elapsed());
                 match ok {
                     Some(ok) => {
@@ -750,7 +775,8 @@ pub(crate) fn election_of(msg: &HubToWarden) -> Option<ElectionId> {
         | HubToWarden::SessionAccepted { .. }
         | HubToWarden::Ok
         | HubToWarden::Error { .. }
-        | HubToWarden::Chunk(_) => None,
+        | HubToWarden::Chunk(_)
+        | HubToWarden::Ciphertexts { .. } => None,
     }
 }
 
@@ -1043,7 +1069,9 @@ impl<A: HubApi> Node<A> {
                 .await
                 .map(|()| (Outcome::Reply(WardenToHub::Ok), None)),
             // Responses to warden-initiated frames: never answered (preflight F1 rule 7).
-            HubToWarden::Ok | HubToWarden::Error { .. } => return (None, None),
+            HubToWarden::Ok | HubToWarden::Error { .. } | HubToWarden::Ciphertexts { .. } => {
+                return (None, None);
+            }
             HubToWarden::Challenge { .. }
             | HubToWarden::SessionAccepted { .. }
             | HubToWarden::Chunk(_) => Err(NodeError::refused(

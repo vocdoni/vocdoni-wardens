@@ -121,6 +121,69 @@ impl Out {
     }
 }
 
+/// The live session's sending side, shared by the session loop and [`HttpHubApi`]: the
+/// warden-initiated frames and the answers awaited for them. A new or lost session cancels every
+/// awaited answer.
+pub struct SessionLink {
+    outbound: Mutex<Option<Out>>,
+    next_id: AtomicU64,
+    awaited: Mutex<HashMap<u64, oneshot::Sender<HubToWarden>>>,
+}
+
+impl Default for SessionLink {
+    fn default() -> Self {
+        SessionLink {
+            outbound: Mutex::default(),
+            next_id: AtomicU64::new(1),
+            awaited: Mutex::default(),
+        }
+    }
+}
+
+impl SessionLink {
+    fn set_outbound(&self, out: Option<Out>) {
+        *lock(&self.outbound) = out;
+        lock(&self.awaited).clear();
+    }
+
+    fn is_live(&self) -> bool {
+        lock(&self.outbound).is_some()
+    }
+
+    /// Sends a warden-initiated frame on the live session; dropped without one (the next
+    /// reconciliation re-sends stored bytes).
+    fn send_initiated(&self, msg: WardenToHub) {
+        if let Some(out) = lock(&self.outbound).as_ref() {
+            let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
+            out.send(Frame { id, msg });
+        }
+    }
+
+    /// Sends a warden-initiated frame and waits for the hub's answer (`None`: no session, the
+    /// session ended, or no answer within `timeout`).
+    pub(crate) async fn send_awaited(
+        &self,
+        msg: WardenToHub,
+        timeout: Duration,
+    ) -> Option<HubToWarden> {
+        let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        lock(&self.awaited).insert(id, tx);
+        let out = lock(&self.outbound).clone();
+        let sent = out.is_some_and(|out| out.send(Frame { id, msg }));
+        let answer = if sent {
+            tokio::time::timeout(timeout, rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        lock(&self.awaited).remove(&id);
+        answer
+    }
+}
+
 /// Bytes of a queued push, given back to the inbound budget when the job is dropped.
 struct InboundBytes {
     budget: Arc<AtomicUsize>,
@@ -170,11 +233,9 @@ struct Shared<A: HubApi> {
     /// Elections whose catch-up ran on the current session; cleared when the session changes.
     synced: Mutex<HashSet<ElectionId>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
-    /// Sender of the live session, if any (warden-initiated frames).
-    outbound: Mutex<Option<Out>>,
-    next_id: AtomicU64,
-    /// Warden-initiated frames whose answer someone awaits (complaint uploads).
-    awaited: Mutex<HashMap<u64, oneshot::Sender<HubToWarden>>>,
+    /// The live session's sender and the warden-initiated frames awaiting an answer (complaint
+    /// uploads, catch-up fetches), shared with the hub API.
+    link: Arc<SessionLink>,
     /// Complaint uploads answered `NotFound`: tries so far and the next try.
     upload_retry: Mutex<HashMap<(ElectionId, Digest), (u32, tokio::time::Instant)>>,
     /// Wire bytes of the pushes held in election queues (`MAX_INBOUND_BYTES`).
@@ -198,36 +259,17 @@ impl<A: HubApi + 'static> Shared<A> {
 
     fn set_outbound(&self, out: Option<Out>) {
         lock(&self.synced).clear();
-        *lock(&self.outbound) = out;
+        self.link.set_outbound(out);
     }
 
-    /// Sends a warden-initiated frame on the live session; dropped without one (the next
-    /// reconciliation re-sends stored bytes).
     fn send_initiated(&self, msg: WardenToHub) {
-        if let Some(out) = lock(&self.outbound).as_ref() {
-            let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
-            out.send(Frame { id, msg });
-        }
+        self.link.send_initiated(msg);
     }
 
-    /// Sends a warden-initiated frame and waits for the hub's answer (`None`: no session, or no
-    /// answer within the HTTP timeout).
     async fn send_awaited(&self, msg: WardenToHub) -> Option<HubToWarden> {
-        let id = initiated_id(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
-        lock(&self.awaited).insert(id, tx);
-        let out = lock(&self.outbound).clone();
-        let sent = out.is_some_and(|out| out.send(Frame { id, msg }));
-        let answer = if sent {
-            tokio::time::timeout(self.timeouts.http_timeout, rx)
-                .await
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            None
-        };
-        lock(&self.awaited).remove(&id);
-        answer
+        self.link
+            .send_awaited(msg, self.timeouts.http_timeout)
+            .await
     }
 
     /// Queues one reconciliation of `eid` unless one is pending.
@@ -367,10 +409,29 @@ impl<A: HubApi + 'static> Shared<A> {
 
     /// Routes one hub frame (after the handshake) of `len` wire bytes.
     fn route(self: &Arc<Self>, frame: Frame<HubToWarden>, len: usize, out: &Out) {
-        if matches!(frame.msg, HubToWarden::Ok | HubToWarden::Error { .. })
-            && let Some(tx) = lock(&self.awaited).remove(&frame.id)
-        {
-            let _ = tx.send(frame.msg);
+        // An awaited answer goes straight to its waiter from the reader, so a job blocked on a
+        // catch-up fetch never waits behind its own election's queue (SPEC.md "Custody").
+        let answer = matches!(
+            frame.msg,
+            HubToWarden::Ok | HubToWarden::Error { .. } | HubToWarden::Ciphertexts { .. }
+        );
+        let frame = if answer {
+            let Frame { id, msg } = frame;
+            match lock(&self.link.awaited).remove(&id) {
+                Some(tx) => {
+                    let _ = tx.send(msg);
+                    return;
+                }
+                None => Frame { id, msg },
+            }
+        } else {
+            frame
+        };
+        if matches!(frame.msg, HubToWarden::Ciphertexts { .. }) {
+            tracing::warn!(
+                id = frame.id,
+                "ciphertexts nobody awaits on this session; dropped"
+            );
             return;
         }
         if matches!(frame.msg, HubToWarden::Ok | HubToWarden::Error { .. }) {
@@ -491,7 +552,7 @@ async fn worker<A: HubApi + 'static>(
             Job::Upload => sh.upload_complaints(eid).await,
             Job::Reconcile => {
                 lock(&sh.reconcile_queued).remove(&eid);
-                let hint = lock(&sh.outbound).is_some().then(|| LiveHint {
+                let hint = sh.link.is_live().then(|| LiveHint {
                     synced: lock(&sh.synced).contains(&eid),
                     queued: rx.len(),
                 });
@@ -874,6 +935,7 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
     identity::create_data_dir(&config.data_dir)?;
     let sk = identity::load_or_create(&config.data_dir)?;
     let api = HttpHubApi::new(&config.hub_url, config.timeouts.http_timeout)?;
+    let link = api.link();
     let node = Node::open(
         &config.data_dir,
         sk,
@@ -905,9 +967,7 @@ pub async fn run(config: WardenConfig) -> Result<WardenHandle, NodeError> {
         reconcile_queued: Mutex::default(),
         synced: Mutex::default(),
         workers: Mutex::default(),
-        outbound: Mutex::default(),
-        next_id: AtomicU64::new(1),
-        awaited: Mutex::default(),
+        link,
         upload_retry: Mutex::default(),
         inbound: Arc::default(),
     });

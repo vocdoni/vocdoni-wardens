@@ -54,7 +54,7 @@ pub(crate) fn offered_digests(
 
 /// `cd_i` of warden `index`'s slot of offered package `bytes`; `None` if the bytes are not a
 /// package of that form.
-fn offered_cd(params: &ElectionParams, bytes: &[u8], index: u8) -> Option<Digest> {
+pub(crate) fn offered_cd(params: &ElectionParams, bytes: &[u8], index: u8) -> Option<Digest> {
     let layout = PackageLayout::new(params);
     if bytes.len() != layout.len_of(crate::OFFER_FORM) {
         return None;
@@ -68,6 +68,25 @@ fn offered_cd(params: &ElectionParams, bytes: &[u8], index: u8) -> Option<Digest
     }
 }
 
+/// `cd_i` of warden `index`'s slot of a stored (public-form) package.
+pub(crate) fn stored_cd(params: &ElectionParams, bytes: &[u8], index: u8) -> Option<Digest> {
+    let layout = PackageLayout::new(params);
+    if bytes.len() != layout.public_len() {
+        return None;
+    }
+    bytes.get(layout.cd_range(index)?)?.try_into().ok()
+}
+
+/// `pkgDigest` of each offered or caught-up package; `None` if one does not parse.
+pub(crate) fn offered_package_digests(
+    params: &ElectionParams,
+    packages: &[Vec<u8>],
+) -> Option<Vec<Digest>> {
+    (packages.iter())
+        .map(|p| pkg_digest_of(params, crate::OFFER_FORM, p).ok())
+        .collect()
+}
+
 /// The offer's own ciphertexts, checked before any other work on it (SPEC.md "Custody"): one per
 /// envelope, 1,088 bytes each, each hashing to `cd_i` of this warden's slot. A failure is the
 /// hub's: the whole offer is refused, with no ack, NACK, complaint or `bad_transport`.
@@ -78,12 +97,9 @@ pub(crate) fn check_offered_cts(
     envelopes: &[BallotEnvelope],
     cts: &[Vec<u8>],
 ) -> Result<(), NodeError> {
-    #[cfg(feature = "test-hooks")]
-    if core.hooks.skip_ct_check {
+    if core.ct_check_off() {
         return Ok(());
     }
-    #[cfg(not(feature = "test-hooks"))]
-    let _ = core;
     let bound = cts.len() == envelopes.len()
         && envelopes.iter().zip(cts).all(|(e, ct)| {
             let ct = wardens_crypto::Ciphertext::from_slice(ct);
@@ -224,7 +240,15 @@ fn nack_unopenable(
         if opened.contains(&r.digest) {
             return Some(true);
         }
-        check_one(params, &matrix, index, &dk, &r.bytes, &r.own_ct)
+        check_one(
+            params,
+            &matrix,
+            index,
+            &dk,
+            &r.bytes,
+            &r.own_ct,
+            core.ct_check_off(),
+        )
     });
     // Checked on arrival: a ciphertext that does not bind here is still the hub's fault.
     #[allow(unused_mut)]

@@ -1181,3 +1181,81 @@ async fn a_second_different_partial_is_a_conflict_and_a_resend_is_ok() {
     assert_eq!(result(&c, &org).await.partials, vec![stored]);
     c.kill().await;
 }
+
+fn code(r: Option<HubToWarden>) -> ErrorCode {
+    match r {
+        Some(HubToWarden::Error { code, .. }) => code,
+        other => panic!("expected an Error, got {other:?}"),
+    }
+}
+
+/// SPEC.md "Custody": a member fetches its own ciphertexts of a logged batch over its session,
+/// its index taken from that session; a registered warden outside the committee, another batch,
+/// `D_b` or election, and a terminal election get nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_fetches_only_its_own_ciphertexts_over_its_session() {
+    let c = Cluster::start("life_fetch_cts", 4, |cfg| {
+        cfg.timeouts.tally_deadline = Duration::from_secs(2);
+    })
+    .await;
+    let mut org = Org::new(150, &ElectionSpec::new(3, 2, 2, 1, 3));
+    let vks = c.ready(&mut org).await;
+    let envs = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[0])];
+    let r: BatchCommittedResponse = c
+        .http
+        .post_ok(
+            &routes::batches(&org.eid()),
+            &batch_of(org.eid(), envs.clone()),
+        )
+        .await;
+    let (eid, d_b) = (org.eid(), r.certificate.d_b);
+    let fetch = |election_id, n, d_b| WardenToHub::FetchCiphertexts {
+        election_id,
+        batch_no: n,
+        d_b,
+    };
+    for (k, w) in c.wardens.iter().take(3).enumerate() {
+        let index = u8::try_from(k + 1).unwrap();
+        let cts = (envs.iter())
+            .map(|e| (org.digest(e), org.ct(e, index).as_bytes().to_vec()))
+            .collect();
+        let want = HubToWarden::Ciphertexts {
+            election_id: eid,
+            batch_no: 0,
+            d_b,
+            index,
+            cts,
+        };
+        assert_eq!(w.send_initiated(fetch(eid, 0, d_b)).await, Some(want));
+    }
+    let (w1, outsider) = (&c.wardens[0], &c.wardens[3]);
+    assert_eq!(
+        code(outsider.send_initiated(fetch(eid, 0, d_b)).await),
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        code(w1.send_initiated(fetch(eid, 1, d_b)).await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(w1.send_initiated(fetch(eid, 0, [9; 32])).await),
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        code(w1.send_initiated(fetch([7; 32], 0, d_b)).await),
+        ErrorCode::NotFound
+    );
+    // Failed at its tally deadline: terminal, nothing served.
+    for w in &c.wardens {
+        w.set_behavior(|b| b.report = false);
+    }
+    let _: CloseResponse = c.http.post_ok(&routes::close(&eid), &org.close()).await;
+    c.http
+        .wait_state(&eid, T, is_failed(FailReason::TallyTimeout))
+        .await;
+    assert_eq!(
+        code(w1.send_initiated(fetch(eid, 0, d_b)).await),
+        ErrorCode::InvalidState
+    );
+    c.kill().await;
+}

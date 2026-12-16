@@ -104,7 +104,8 @@ async fn an_offer_whose_own_ciphertexts_do_not_bind_is_refused_before_anything_e
 }
 
 /// Kill test of the one above: with the check off, the flipped ciphertext is acked, so the
-/// refusal there comes from the binding check alone.
+/// refusal there comes from the binding check alone, and the hub's fault would be pinned on the
+/// voter as `bad_transport`.
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn without_the_ct_check_a_flipped_ciphertext_is_acked() {
@@ -120,13 +121,32 @@ async fn without_the_ct_check_a_flipped_ciphertext_is_acked() {
     let offer = edit_cts(h.offer(0, h.head, &packages), |c| *c = cts);
     let r = h.node.handle_push(offer).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
-    // Its open finds the stored ciphertext unbound: dropped, never `bad_transport`.
     h.node.idle().await;
     assert_eq!(
         h.count("SELECT COUNT(*) FROM packages WHERE status = 'bad_transport'"),
-        0
+        1
     );
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 2);
+}
+
+/// A stored own ciphertext that no longer hashes to its `cd_i` is dropped for a repair, and its
+/// package stays unopened: never `bad_transport`.
+#[tokio::test]
+async fn a_stored_ciphertext_that_no_longer_binds_is_dropped_not_blamed() {
+    let mut h = Harness::new("own_cts_unbound", election(&[0, 1, 2], 2, 2, 1, 3, 75));
+    h.ready().await;
+    let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
+    let entry = h.hub_commit(packages.clone(), vec![], &[2, 3]);
+    let mut rows: Vec<_> = packages.iter().map(|p| h.row(p)).collect();
+    rows[0].own_ct[5] ^= 1;
+    wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &rows, u32::MAX).unwrap();
+    let report = h.tally_start().await;
+    assert!(report.bad.is_empty());
     assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status IS NULL"),
+        1
+    );
 }
 
 /// The check holds on every shortcut: an exact retransmission of an acked offer, a re-offer
@@ -243,6 +263,8 @@ async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregat
     h.db()
         .execute("DELETE FROM own_cts WHERE position = 1", [])
         .unwrap();
+    // The hub withholds it, so no catch-up repair brings it back.
+    h.hub.with(|s| s.cts_edit = Some(|f| f.cts.clear()));
     let report = h.tally_start().await;
     assert!(report.bad.is_empty(), "nothing reported");
     assert_eq!(
@@ -261,6 +283,7 @@ async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregat
     assert_eq!(err_code(r), ErrorCode::InvalidState);
     assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
     // Back (as a repair puts it): the package opens and the partial covers both packages.
+    h.hub.with(|s| s.cts_edit = None);
     h.db()
         .execute(
             "INSERT INTO own_cts (election_id, batch_no, position, ct) VALUES (?1, 0, 1, ?2)",

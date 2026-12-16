@@ -2278,6 +2278,72 @@ pub fn batch(
     Ok(Some((entry, envelopes)))
 }
 
+/// What a catch-up fetch of one member's own ciphertexts finds (SPEC.md "Custody").
+#[derive(Debug, PartialEq, Eq)]
+pub enum OwnCts {
+    /// No such election or logged batch.
+    NotFound,
+    /// The election is terminal: its ciphertexts are gone or about to be.
+    Terminal(ElectionState),
+    /// The batch is logged under another `D_b`.
+    OtherBatch,
+    /// `(pkgDigest, ct_i)` of each package, in position order.
+    Found(Vec<(Digest, Vec<u8>)>),
+}
+
+/// Committee index `index`'s own ciphertexts of logged batch `n`, read in one transaction with
+/// the election's state, so nothing is served once it is terminal.
+pub fn own_cts_of_batch(
+    conn: &Connection,
+    params: &ElectionParams,
+    n: u32,
+    d_b: &Digest,
+    index: u8,
+) -> Result<OwnCts, HubStoreError> {
+    let eid = &params.election_id;
+    let tx = conn.unchecked_transaction()?;
+    match election_state(&tx, eid)? {
+        None => return Ok(OwnCts::NotFound),
+        Some(s) if s.is_terminal() => return Ok(OwnCts::Terminal(s)),
+        Some(_) => {}
+    }
+    let logged: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT d_b FROM log_entries WHERE election_id = ?1 AND batch_no = ?2",
+            params![eid.as_slice(), n],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match logged {
+        None => return Ok(OwnCts::NotFound),
+        Some(d) if d.as_slice() != d_b.as_slice() => return Ok(OwnCts::OtherBatch),
+        Some(_) => {}
+    }
+    let layout = wardens_protocol::package::PackageLayout::new(params);
+    let range = layout
+        .ct_range(index)
+        .ok_or(HubStoreError::Corrupt("index"))?;
+    let mut stmt = tx.prepare(
+        "SELECT pkg_digest, bytes FROM log_packages
+         WHERE election_id = ?1 AND batch_no = ?2 ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (d, bytes) = row?;
+        let d: Digest = d
+            .try_into()
+            .map_err(|_| HubStoreError::Corrupt("pkg_digest"))?;
+        let ct = bytes
+            .get(range.clone())
+            .ok_or(HubStoreError::Corrupt("logged package"))?;
+        out.push((d, ct.to_vec()));
+    }
+    Ok(OwnCts::Found(out))
+}
+
 /// One log entry with its envelopes in position order, without ballot proofs. A package without
 /// its `log_voters` row (a damaged store) gets an empty key and signature, which every checker
 /// refuses.
