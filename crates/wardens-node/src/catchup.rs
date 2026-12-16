@@ -239,7 +239,8 @@ impl<A: HubApi> Node<A> {
                 Err(e) => return Err(e),
             }
         };
-        let bad = |why: &str| verify_err(format!("batch {n}: own ciphertexts: {why} (hub fault)"));
+        let bad =
+            move |why: &str| verify_err(format!("batch {n}: own ciphertexts: {why} (hub fault)"));
         if (
             fetched.election_id,
             fetched.batch_no,
@@ -252,19 +253,24 @@ impl<A: HubApi> Node<A> {
         if self.core.ct_check_off() {
             return Ok(fetched.cts.into_iter().map(|(_, ct)| ct).collect());
         }
-        if fetched.cts.len() != digests.len() || cds.len() != digests.len() {
-            return Err(bad("not one per package"));
-        }
-        let mut cts = Vec::with_capacity(digests.len());
-        for (((d, ct), want), cd) in fetched.cts.into_iter().zip(digests).zip(cds) {
-            let bound =
-                wardens_crypto::Ciphertext::from_slice(&ct).is_ok_and(|c| kem_ct_digest(&c) == *cd);
-            if d != *want || !bound {
-                return Err(bad("not bound to the packages"));
+        let (digests, cds) = (digests.to_vec(), cds.to_vec());
+        // A batch of hashes, off the executor.
+        blocking(move || {
+            if fetched.cts.len() != digests.len() || cds.len() != digests.len() {
+                return Err(bad("not one per package"));
             }
-            cts.push(ct);
-        }
-        Ok(cts)
+            let mut cts = Vec::with_capacity(digests.len());
+            for (((d, ct), want), cd) in fetched.cts.into_iter().zip(&digests).zip(&cds) {
+                let bound = wardens_crypto::Ciphertext::from_slice(&ct)
+                    .is_ok_and(|c| kem_ct_digest(&c) == *cd);
+                if d != *want || !bound {
+                    return Err(bad("not bound to the packages"));
+                }
+                cts.push(ct);
+            }
+            Ok(cts)
+        })
+        .await
     }
 
     /// Fetches again the own ciphertexts that committed packages lack here, batch by batch,

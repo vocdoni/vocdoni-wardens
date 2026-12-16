@@ -335,9 +335,14 @@ impl<A: HubApi> Node<A> {
             .await?
             .ok_or_else(|| refused(ErrorCode::NotFound, "unknown election"))?;
         // SPEC.md "Custody": the own ciphertexts first, before any other work on the offer
-        // (the size limits bound this check).
-        check_batch_size(&envelopes)?;
-        check_offered_cts(&self.core, &row.params, row.my_index, &envelopes, &cts)?;
+        // (the size limits bound this check), hashed off the executor.
+        let (core, p, index) = (self.core.clone(), row.params.clone(), row.my_index);
+        let (envelopes, cts) = blocking(move || {
+            check_batch_size(&envelopes)?;
+            check_offered_cts(&core, &p, index, &envelopes, &cts)?;
+            Ok((envelopes, cts))
+        })
+        .await?;
         if row.halted || row.closing_seen || row.hub_state.is_terminal() || row.secrets_destroyed {
             return Err(refused(
                 ErrorCode::InvalidState,

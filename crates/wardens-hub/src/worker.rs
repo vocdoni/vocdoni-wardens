@@ -198,13 +198,13 @@ fn isolated(removed: &[(Digest, Fate)]) -> Vec<Digest> {
         .collect()
 }
 
-/// Each committee index's own ciphertexts of `batch`, in position order: what that member's
-/// offer carries besides the envelopes (SPEC.md "Custody"). A package without one gives an empty
-/// entry, which its warden refuses.
-fn own_cts(params: &ElectionParams, batch: &AdmittedBatch) -> Vec<Vec<Vec<u8>>> {
-    (0..usize::from(params.nu))
+/// Each of the `nu` committee indices' own ciphertexts out of a batch's per-package `ct`s, in
+/// position order: what that member's offer carries besides the envelopes (SPEC.md "Custody").
+/// A package without one gives an empty entry, which its warden refuses.
+fn own_cts(nu: u8, batch_cts: &[Vec<Vec<u8>>]) -> Vec<Vec<Vec<u8>>> {
+    (0..usize::from(nu))
         .map(|i| {
-            (batch.cts.iter())
+            (batch_cts.iter())
                 .map(|cts| cts.get(i).cloned().unwrap_or_default())
                 .collect()
         })
@@ -772,15 +772,9 @@ impl Worker {
                 return Ok(isolated(&removed));
             }
             let d_b = batch_digest(&self.eid, &batch.digests);
-            // The offer owns the envelopes while it is encoded off the executor (up to 48 MiB);
-            // they move back, and the encoding is kept for members that reconnect.
-            #[allow(unused_mut)]
-            let mut cts = own_cts(&self.params, &batch);
-            #[cfg(feature = "test-hooks")]
-            if self.app.config.alter_offered_ct {
-                cts.iter_mut()
-                    .for_each(|own| crate::hooks::flip_first(own.iter_mut()));
-            }
+            // The offer owns the envelopes and ciphertexts while they are split per member and
+            // encoded off the executor (up to 48 MiB); they move back, and the encoding is kept
+            // for members that reconnect.
             let offer = HubToWarden::CustodyOffer {
                 election_id: self.eid,
                 batch_no: n,
@@ -789,15 +783,26 @@ impl Worker {
                 envelopes: std::mem::take(&mut batch.envelopes),
                 cts: Vec::new(),
             };
-            let Ok((offer, push)) = tokio::task::spawn_blocking(move || {
+            let (nu, batch_cts) = (self.params.nu, std::mem::take(&mut batch.cts));
+            #[cfg(feature = "test-hooks")]
+            let alter = self.app.config.alter_offered_ct;
+            let Ok((offer, batch_cts, push)) = tokio::task::spawn_blocking(move || {
+                #[allow(unused_mut)]
+                let mut cts = own_cts(nu, &batch_cts);
+                #[cfg(feature = "test-hooks")]
+                if alter {
+                    cts.iter_mut()
+                        .for_each(|own| crate::hooks::flip_first(own.iter_mut()));
+                }
                 let push = EncodedOffer::new(&offer, &cts);
-                (offer, push)
+                (offer, batch_cts, push)
             })
             .await
             else {
                 let _ = reply.send(Err(api_error(ErrorCode::Internal, "offer encoding failed")));
                 return Ok(Vec::new());
             };
+            batch.cts = batch_cts;
             if let HubToWarden::CustodyOffer { envelopes, .. } = offer {
                 batch.envelopes = envelopes;
             }
