@@ -52,6 +52,7 @@ fn cts_of(e: &Election, ballots: &[BallotEnvelope]) -> Vec<Vec<Vec<u8>>> {
 }
 
 /// Every public `GET` route of the election, with its body (error bodies included).
+/// Keep in step with `wardens_hub::api::router`.
 async fn public_bodies(c: &Cluster, e: &Election, digests: &[[u8; 32]]) -> Vec<(String, Vec<u8>)> {
     let id = &e.id;
     let batches = c.client().log(id).await.expect("log").entries.len();
@@ -65,6 +66,7 @@ async fn public_bodies(c: &Cluster, e: &Election, digests: &[[u8; 32]]) -> Vec<(
         routes::freeze(id),
         routes::sums(id),
         routes::WARDENS.to_string(),
+        routes::HEALTH.to_string(),
     ];
     for n in 0..u32::try_from(batches).unwrap() {
         paths.push(routes::batch(id, n));
@@ -285,7 +287,17 @@ async fn without_the_check_an_altered_offered_ciphertext_is_opened() {
     let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &[0, 1]).await;
     let ballots = build_ballots(&e.keys, &[(0, vec![1]), (1, vec![0])]).await;
     c.submit(&e, ballots).await;
-    assert!((1..=3).all(|i| c.warden_metrics(i).packages_opened > 0));
+    // The opening runs in the background after the ack.
+    wait_until(
+        "every warden opens the batch",
+        sc(Duration::from_secs(30)),
+        || async {
+            (1..=3)
+                .all(|i| c.warden_metrics(i).packages_opened > 0)
+                .then_some(())
+        },
+    )
+    .await;
     c.shutdown().await;
 }
 
