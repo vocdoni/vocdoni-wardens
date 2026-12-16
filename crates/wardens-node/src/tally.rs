@@ -70,8 +70,8 @@ enum Reopened {
     Sum(OpeningSum),
     /// A package is missing or no longer opens: the caller abstains.
     Unopened,
-    /// The own ciphertext at `(batch_no, position)` no longer binds to `cd_i`.
-    Unbound((u32, u32)),
+    /// The own ciphertexts at these `(batch_no, position)` no longer bind to their `cd_i`.
+    Unbound(Vec<(u32, u32)>),
 }
 
 /// Refuses, so the caller retries after a repair, while this warden lacks the own ciphertext of
@@ -152,6 +152,8 @@ fn reopen_sum(
             let parts: Vec<_> = bytes.chunks(bytes.len().div_ceil(threads).max(1)).collect();
             let sums = wardens_protocol::parallel::map(&parts, threads, |part| {
                 let mut sum = OpeningSum::new(lanes);
+                // Goes on past a fault, so one attempt finds every unbound row of the part.
+                let (mut unbound, mut unopened) = (Vec::new(), false);
                 for (at, b) in part.iter() {
                     let opened = match b {
                         Some((b, ct)) => crate::open_own_slot(params, matrix, index, &dk, b, ct),
@@ -159,23 +161,35 @@ fn reopen_sum(
                     };
                     match opened {
                         Ok(Some(opening)) => sum.add(&opening)?,
-                        Err(OpenError::CtMismatch) => return Ok(Reopened::Unbound(*at)),
-                        Ok(None) | Err(_) => return Ok(Reopened::Unopened),
+                        Err(OpenError::CtMismatch) => unbound.push(*at),
+                        Ok(None) | Err(_) => unopened = true,
                     }
                 }
-                Ok(Reopened::Sum(sum))
+                Ok(if !unbound.is_empty() {
+                    Reopened::Unbound(unbound)
+                } else if unopened {
+                    Reopened::Unopened
+                } else {
+                    Reopened::Sum(sum)
+                })
             });
             let mut outcomes = Vec::with_capacity(sums.len());
             for part in sums {
                 outcomes.push(part.map_err(summing)?);
             }
             // A binding fault is repairable, so it goes before an abstain, which is final.
-            if let Some((n, pos)) = outcomes.iter().find_map(|p| match p {
-                Reopened::Unbound(at) => Some(*at),
-                _ => None,
-            }) {
-                core.with_db(|c| store::drop_own_ct(c, eid, n, pos))?;
-                tracing::warn!(election = %hex32(eid), batch = n, position = pos, "an own ciphertext no longer binds; dropped for a repair");
+            let unbound: Vec<(u32, u32)> = (outcomes.iter())
+                .flat_map(|p| match p {
+                    Reopened::Unbound(at) => at.as_slice(),
+                    _ => &[],
+                })
+                .copied()
+                .collect();
+            if !unbound.is_empty() {
+                core.with_db(|c| {
+                    (unbound.iter()).try_for_each(|(n, pos)| store::drop_own_ct(c, eid, *n, *pos))
+                })?;
+                tracing::warn!(election = %hex32(eid), rows = unbound.len(), "own ciphertexts no longer bind; dropped for a repair");
                 return Err(NodeError::refused(
                     ErrorCode::InvalidState,
                     "an own ciphertext of the counted set no longer binds here",

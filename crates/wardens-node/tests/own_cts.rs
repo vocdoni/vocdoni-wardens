@@ -208,6 +208,45 @@ async fn an_own_ciphertext_that_stops_binding_at_the_tally_is_refetched_not_abst
     assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 2);
 }
 
+/// Every own ciphertext of a chunk that stopped binding is dropped on the first refused tally, so
+/// one repair round fetches them all.
+#[tokio::test]
+async fn every_unbound_own_ciphertext_of_a_chunk_is_dropped_at_once() {
+    let mut h = Harness::new("own_cts_unbound_all", election(&[0, 1, 2], 2, 2, 1, 4, 79));
+    h.ready().await;
+    let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0]), h.ballot(2, &[1])];
+    h.commit_by_catch_up(packages).await;
+    h.node.idle().await;
+    for pos in [0, 2] {
+        let mut ct: Vec<u8> = h
+            .db()
+            .query_row("SELECT ct FROM own_cts WHERE position = ?1", [pos], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        ct[5] ^= 1;
+        h.db()
+            .execute(
+                "UPDATE own_cts SET ct = ?1 WHERE position = ?2",
+                rusqlite::params![ct, pos],
+            )
+            .unwrap();
+    }
+    let report = h.tally_start().await;
+    let set = h.freeze(&[report]);
+    let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    assert_eq!(err_code(r), ErrorCode::InvalidState);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1, "both dropped");
+    let out = h.node.reconcile_all().await;
+    assert!(
+        out.iter()
+            .any(|m| matches!(m, WardenToHub::PartialResult(_))),
+        "{out:?}"
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 3);
+}
+
 /// The check holds on every shortcut: an exact retransmission of an acked offer, a re-offer
 /// after a NACK whose packages hit the opening cache, and an offer of a committed batch.
 #[tokio::test]
