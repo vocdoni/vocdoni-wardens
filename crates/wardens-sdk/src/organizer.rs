@@ -63,23 +63,12 @@ impl Organizer {
         census: Vec<CensusEntry>,
         trusted: &TrustedWardens,
     ) -> Result<ElectionParams, SdkError> {
-        let mut census = census;
-        census.sort_unstable();
-        census.dedup();
-        if census
-            .windows(2)
-            .any(|w| matches!(w, [a, b] if a.voter_id == b.voter_id))
-        {
-            return Err(SdkError::InvalidInput(
-                "census lists a voter with two weights",
-            ));
-        }
-        let eligibility = Eligibility::Census {
-            root: census_root(&census)?,
-            size: u32::try_from(census.len())
-                .map_err(|_| SdkError::InvalidInput("census too large"))?,
-        };
-        self.create(spec, eligibility, census, trusted).await
+        let census = sorted_census(census)?;
+        let params = self
+            .prepare(spec, census_eligibility(&census)?, trusted)
+            .await?;
+        self.submit(&params, census).await?;
+        Ok(params)
     }
 
     /// A CSP election (SPEC.md "Census and CSP modes"): no census; a voter is eligible with a
@@ -93,14 +82,18 @@ impl Organizer {
         trusted: &TrustedWardens,
     ) -> Result<ElectionParams, SdkError> {
         let eligibility = Eligibility::Csp { csp_pk, max_voters };
-        self.create(spec, eligibility, Vec::new(), trusted).await
+        let params = self.prepare(spec, eligibility, trusted).await?;
+        self.submit(&params, Vec::new()).await?;
+        Ok(params)
     }
 
-    async fn create(
+    /// The params of a new election, validated against `trusted` and the clock, not yet sent:
+    /// a fresh nonce (so a fresh election id) and, without `spec.committee`, the default
+    /// committee. A verified election's policy is installed for this id before [`Self::submit`].
+    pub async fn prepare(
         &self,
         spec: ElectionSpec,
         eligibility: Eligibility,
-        census: Vec<CensusEntry>,
         trusted: &TrustedWardens,
     ) -> Result<ElectionParams, SdkError> {
         let committee = match spec.committee {
@@ -108,7 +101,6 @@ impl Organizer {
             None => self.default_committee(spec.nu, trusted).await?,
         };
         let organizer_pk = self.sk.public_key().as_bytes().to_vec();
-        let mut rng = os_rng();
         // Fresh 32 random bytes from the OS CSPRNG.
         let organizer_nonce = random_bytes::<32>();
         let params = ElectionParams {
@@ -132,15 +124,27 @@ impl Organizer {
             ballot_rules: spec.ballot_rules,
             committee,
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| SdkError::InvalidInput("system clock before the unix epoch"))?
-            .as_secs();
-        params.validate(trusted, Some(now))?;
+        params.validate(trusted, Some(unix_now()?))?;
+        Ok(params)
+    }
+
+    /// Signs and POSTs `params` (from [`Self::prepare`]) with `census`, sorted by id without
+    /// repeats, which must match their census root; empty in CSP mode.
+    pub async fn submit(
+        &self,
+        params: &ElectionParams,
+        census: Vec<CensusEntry>,
+    ) -> Result<(), SdkError> {
+        let census = sorted_census(census)?;
+        if params.organizer_pk != self.sk.public_key().as_bytes() {
+            return Err(SdkError::InvalidInput("params of another organizer"));
+        }
         if params.csp_key().is_none() {
             params.check_census(&census)?;
+        } else if !census.is_empty() {
+            return Err(SdkError::InvalidInput("a CSP election has no census"));
         }
-        let organizer_sig = sign_create(&params, &self.sk, &mut rng)?;
+        let organizer_sig = sign_create(params, &self.sk, &mut os_rng())?;
         let resp = self
             .client
             .create_election(&CreateElection {
@@ -155,7 +159,7 @@ impl Organizer {
         if let Ok(mut m) = self.created.lock() {
             m.insert(params.election_id, params.clone());
         }
-        Ok(params)
+        Ok(())
     }
 
     async fn default_committee(
@@ -218,11 +222,7 @@ impl Organizer {
     /// Closes the election with a close issued now: one signed before `start` is refused, by
     /// the hub and by every warden, for good (SPEC.md "Close").
     pub async fn close(&self, id: &ElectionId) -> Result<ElectionState, SdkError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| SdkError::InvalidInput("system clock before the unix epoch"))?
-            .as_secs();
-        let close = sign_close(id, now, &self.sk, &mut os_rng())?;
+        let close = sign_close(id, unix_now()?, &self.sk, &mut os_rng())?;
         let resp = self
             .client
             .close(&CloseElection {
@@ -271,4 +271,38 @@ impl Organizer {
             tokio::time::sleep(POLL).await;
         }
     }
+}
+
+/// `census` sorted by voter id without repeated entries; a voter listed with two weights is
+/// refused.
+fn sorted_census(mut census: Vec<CensusEntry>) -> Result<Vec<CensusEntry>, SdkError> {
+    census.sort_unstable();
+    census.dedup();
+    if census
+        .windows(2)
+        .any(|w| matches!(w, [a, b] if a.voter_id == b.voter_id))
+    {
+        return Err(SdkError::InvalidInput(
+            "census lists a voter with two weights",
+        ));
+    }
+    Ok(census)
+}
+
+/// The census eligibility of `census` (root and size), for [`Organizer::prepare`]; the same
+/// census then goes to [`Organizer::submit`].
+pub fn census_eligibility(census: &[CensusEntry]) -> Result<Eligibility, SdkError> {
+    let census = sorted_census(census.to_vec())?;
+    Ok(Eligibility::Census {
+        root: census_root(&census)?,
+        size: u32::try_from(census.len())
+            .map_err(|_| SdkError::InvalidInput("census too large"))?,
+    })
+}
+
+fn unix_now() -> Result<u64, SdkError> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| SdkError::InvalidInput("system clock before the unix epoch"))?
+        .as_secs())
 }

@@ -33,7 +33,7 @@ pub mod voter;
 pub use client::HubClient;
 pub use error::{NotCounted, ReceiptError, SdkError, VerifyError};
 #[cfg(not(target_arch = "wasm32"))]
-pub use organizer::{ElectionSpec, Organizer};
+pub use organizer::{ElectionSpec, Organizer, census_eligibility};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sequencer::{RetryPolicy, Sequencer, split_for_submission};
 pub use transcript::Transcript;
