@@ -1471,6 +1471,53 @@ fn ciphertexts_go_with_the_terminal_state_and_never_come_back() {
     assert_eq!(cts_of(&conn, &failed) + cts_of(&conn, &finished), 0);
 }
 
+/// Kill test of the lifecycle gate above: the late raw insert into a finished election is
+/// refused, and written once the trigger `cts_live_only` is gone, so the refusal is the gate's.
+#[test]
+fn without_the_gate_a_late_ciphertext_is_written() {
+    let dir = tmpdir("cts_gate_kill");
+    let conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let finished = [24u8; 32];
+    ready_election(&conn, finished, [4; 32]);
+    conn.execute(
+        "UPDATE elections SET state = 'finished' WHERE election_id = ?1",
+        [finished.as_slice()],
+    )
+    .unwrap();
+    let insert = || {
+        conn.execute(
+            "INSERT INTO cts (election_id, pkg_digest, idx, ct) VALUES (?1, ?2, 1, ?3)",
+            params![finished.as_slice(), [9u8; 32].as_slice(), vec![9u8; 1088]],
+        )
+    };
+    assert!(insert().is_err());
+    conn.execute_batch("DROP TRIGGER cts_live_only").unwrap();
+    insert().unwrap();
+    assert_eq!(cts_of(&conn, &finished), 1);
+}
+
+/// Kill test of the rejection above: a rejected package's two ciphertexts go, and stay once the
+/// trigger `cts_gone_when_not_held` is gone, so the deletion is the trigger's.
+#[test]
+fn without_the_trigger_a_rejected_package_keeps_its_ciphertexts() {
+    let dir = tmpdir("cts_not_held_kill");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [25u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    hold_with_cts(&mut conn, &eid, 1, 1, 200);
+    hold_with_cts(&mut conn, &eid, 2, 2, 200);
+    assert!(hub_store::reject_held(&conn, &eid, &[1; 32], 1).unwrap());
+    assert_eq!(cts_of(&conn, &eid), 2);
+    conn.execute_batch("DROP TRIGGER cts_gone_when_not_held")
+        .unwrap();
+    assert!(hub_store::reject_held(&conn, &eid, &[2; 32], 1).unwrap());
+    assert_eq!(
+        cts_of(&conn, &eid),
+        2,
+        "the rejected package's two rows stay"
+    );
+}
+
 /// A store left with ciphertexts of a terminal election (a run stopped before its deletion) loses
 /// them when it is opened again, before anything is served; opening again is harmless.
 #[test]
