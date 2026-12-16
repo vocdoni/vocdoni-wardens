@@ -739,16 +739,22 @@ A warden can be down, slow or restarting at any time. The table shows what each 
 | Voting | q custody acks per batch within `ack_timeout` | ν − q | The batch is rejected with `InsufficientCustody` and the log is unchanged. The election stays `Ready`, and the SDK sequencer retries |
 | Close | Exclusion reports (verified: Ready messages). The hub freezes the exclusion set when all ν are in. After `report_timeout` it freezes as soon as θ are in (verified: r, once every missing warden is down, refused or silent, at the latest at `ready_deadline`; then r freeze acks) | ν − θ (verified: ν − r) | The hub keeps waiting. With too few at `tally_deadline`: `Failed(TallyTimeout)`, no tally |
 | Tally | θ partial sums | ν − θ, counting abstains | `Failed(TallyTimeout)` at `tally_deadline`, no tally. Fewer than θ published sums reveal nothing about the votes |
-| After the tally | Nothing | Any | The result stands. A warden destroys its seed when it learns the result after an authorized close, which a warden that missed the close checks from the organizer's signature or `end`; at the latest at `end + MAX_TALLY_DEADLINE` |
+| After the tally | Nothing | Any | The result stands. A warden destroys its seed, and deletes its own ciphertexts with it, when it learns the result after an authorized close, which a warden that missed the close checks from the organizer's signature or `end`; at the latest at `end + MAX_TALLY_DEADLINE`. The hub deletes every private ciphertext with the terminal state ([Custody](#25-custody)) |
 
 What a warden does when it comes back:
 
 - It restarts from its sqlite database and its seed file, reconnects to the hub (retrying every
   100 ms to 5 s) and asks for the state of each open election. It repeats that poll every 30 s.
-- During voting it catches up. It downloads the log and the batches it missed from the hub, and
-  before storing anything it checks the key set, the chain of log heads, every certificate and the
-  bytes of every batch against `D_b`. It sends no ack for batches that are already in the log, and
-  it acks new ones as usual.
+- During voting it catches up. It downloads the log and the batches it missed from the hub (the
+  public form), and before storing anything it checks the key set, the chain of log heads, every
+  certificate and the bytes of every batch against `D_b`. Its own ciphertext of each package comes
+  over its authenticated session and must hash to the package's `cd_i`; a missing or wrong one
+  stores nothing of that batch, blames no voter, and the next poll asks again
+  ([Custody](#25-custody)). It sends no ack for batches that are already in the log, and it acks
+  new ones as usual.
+- A warden that lacks its own ciphertext of a counted package refuses the freeze ack and the tally
+  until it holds it: missing ciphertexts cost liveness, never an abstain or a sum over fewer
+  packages.
 - At the close it catches up first, then reports. A report that arrives after the freeze is stored
   but never changes the exclusion set. If that warden cannot open a counted package, it abstains.
 - After a close before `end`, a warden that missed `TallyStart` refuses a verified freeze request,
@@ -778,6 +784,7 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | A misbehaving hub cannot | Why |
 |---|---|
 | Open a package or learn a share | It holds no ML-KEM key, seed or opening |
+| Have a warden blame a voter for a ciphertext the hub altered, swapped or withheld | A warden checks the count of its own ciphertexts and `H("kem-ct", ct_i) = cd_i` before it opens, stores or caches anything; a mismatch is the hub's fault, refused without a NACK, report or complaint ([Custody](#25-custody)) |
 | Forge a warden key, custody ack, exclusion report, partial sum or abstain | Each one carries an SLH-DSA signature that is checked against the local trusted list |
 | Swap in its own wardens or KEM keys, or another committee, θ or census | Voters and wardens verify the key set against their local list, and the params against the organizer's signature: the hub cannot pick another committee even from the trusted list. A warden also checks that the set holds its own key |
 | Change or reorder a batch after the wardens recorded it as committed | Each warden recomputes the log head from its own copy and refuses a manifest that does not match. A certificate binds a batch to its position, but before that position is committed an honest warden also acks a replacement batch offered for it. So the hub alone can collect valid certificates for two different batches at the same uncommitted position and show either one to outsiders |
@@ -797,6 +804,8 @@ The design assumes the hub is honest. A hub that misbehaves is still limited:
 | A misbehaving hub can | Effect |
 |---|---|
 | Stop or stall the election | No result. The hub is trusted for liveness |
+| Lose, withhold or alter a warden's private ciphertexts | Liveness only. That warden can neither open nor complain and acks no freeze or tally until it holds them; once fewer than θ (verified: r) wardens hold every counted package's ciphertext, the election fails. No ballot is excluded and no sum is wrong |
+| Keep the private ciphertexts after the terminal state | Their privacy toward a later breach of the hub rests on its deletion ([Privacy](#153-privacy)) |
 | Refuse or delay ballots | Censorship |
 | Submit a voter's held, never-logged ballot late | It counts only if its `cast_at` is the voter's latest; a voter overrides it by casting again ([Ballot order](#64-ballot-order)). An honest hub refuses it once a later ballot of the voter is logged or held |
 | Choose which batches enter the log, and which reports make the freeze | It shapes the counted set |
@@ -899,7 +908,9 @@ election without a `ComplaintVerifier` (`InvalidParams`).
 #### 7.2.1 Admission-time complaints
 
 Before it acks a verified batch, each warden opens every package (in
-parallel): it derives its seed and randomness and checks the package's `t0_i`. If some do not open
+parallel): it checks its own ciphertext against the package's `cd_i` (a mismatch is the hub's
+fault, answered with an error, never a NACK; [Custody](#25-custody)), then derives its seed and
+randomness and checks the package's `t0_i`. If some do not open
 it acks nothing and answers with a signed `CustodyNack` listing them. The hub moves each NACKed
 package to a quarantine (persisted, per election), or refuses it to the submitter when the
 quarantine is full, and offers the rest of the batch again at once: an honest package costs one more
@@ -1351,8 +1362,8 @@ vectors `r_i`).
    commitments hide.
 
 The ballot's freshness and binding come from the package, not from a constraint: the package digest
-(the wardens `pkg_digest` of the whole package, ciphertexts included) goes into the public values,
-and the Fiat-Shamir transcript binds it.
+(the wardens `pkg_digest` of the public form, each `cd_i = H("kem-ct", ct_i)` included) goes into
+the public values, and the Fiat-Shamir transcript binds it.
 
 The public inputs are the policy digest, the package digest, every `t0_i` (in NTT form, as the
 package carries it), every `t1_i` and the voter's weight. The verifier rebuilds them from the
@@ -1379,10 +1390,13 @@ the share it reads is the share the proof shows. A bad ciphertext or a wrong com
 stops that warden from opening the voter's own ballot, and then a [proven complaint](#10-proven-complaints)
 excludes it. It cannot move another ballot or the tally. Leaving ML-KEM out keeps the proof small.
 
-The ciphertexts are still bound to the proof, through the package digest in the public inputs.
-No constraint reads that digest; the Fiat-Shamir transcript binds it. A relay that changes or swaps
-a ciphertext therefore gets the proof rejected and cannot have an honest ballot excluded at the
-tally, even without the voter's signature over the package. The hub keeps every ballot proof and
+The ciphertexts are still bound to the proof, transitively: the package digest in the public
+inputs covers each `cd_i`, and `cd_i` is the hash of `ct_i`. No constraint reads that digest; the
+Fiat-Shamir transcript binds it. A relay that changes a `cd_i` gets the proof rejected. The proof
+alone does not see a substituted private ciphertext, which travels beside the package: every user
+of a `ct_i` first checks `H("kem-ct", ct_i) = cd_i` ([Custody](#25-custody)), so a relay that
+swaps one cannot have an honest ballot excluded at the tally, even without the voter's signature
+over the package. The hub keeps every ballot proof and
 serves it with the log, so a voter or auditor can check them again
 ([Aggregate openings](#9-aggregate-openings)).
 
@@ -1672,7 +1686,7 @@ therefore cover `N × 1.5 ms / threads` plus the close and freeze: about 24 CPU-
 
 ## 10. Proven complaints
 
-The ballot STARK binds the ML-KEM ciphertexts and the commitments but proves neither that `ct_i`
+The ballot STARK binds the ML-KEM ciphertexts (through `cd_i`) and the commitments but proves neither that `ct_i`
 carries `K_i` nor that the committed `t0_i` opens with the seed derived from it
 ([Why ML-KEM and the seed are not in the circuit](#82-why-ml-kem-and-the-seed-are-not-in-the-circuit)),
 so a voter can send a valid ballot proof whose package warden `i` cannot open. That warden proves
@@ -1680,7 +1694,8 @@ a complaint with `crates/wardens-complaint`: a zero-knowledge STARK of what FIPS
 `ct_i` under its key gives, one of two claims. Public: the warden's signed `ek`, `ct_i`, `i` and
 ctx, all rebuilt by the checker from the verified key set and the logged package. Private:
 KeyGen's seed `d`, from which the proof re-derives the key `ek` encodes, and every intermediate
-value.
+value. A complaint is checked only if `H("kem-ct", ct_i) = cd_i` of the package's public form, for
+the `ct_i` its blob carries.
 
 ### 10.1 Seed and malformed claims
 
@@ -1699,7 +1714,10 @@ attempted share, which on a well-formed ballot is its actual share: that is why 
 proves a complaint about a package its own seed opens, and why a seed claim about a package that
 opens excludes nothing. KEM shared keys are never published. A copied ciphertext under another ctx
 gives a seed other than the victim's, which does not open the copied commitment: the copy is
-excluded and the victim's seed stays private.
+excluded and the victim's seed stays private. Its complaint blob does publish the victim's `ct_i`,
+the copy's own: a ciphertext is private only toward the public archive, and an honest voter's
+`ct_i` is published once someone copies it into a package that warden `i` then proves bad. That
+reveals nothing more while `K_i` stays secret ([Privacy](#153-privacy)).
 
 The seed is derived from `(K', ctx, i)` alone, so one seed claim opens every package made under
 the same `(ct_i, ctx)`, which a voter that reuses its nonce and ciphertext can produce. Wardens
@@ -1874,8 +1892,9 @@ Runs in `crates/wardens-e2e-verified/tests/verified.rs` use the real ballot and 
   the census or the credential, and the package header binds it: a constraint ties it to the weight the ballot is packed and limited with, and the
   verifier refuses one outside `[1, max_weight]` or other than the header's, so a proof made for
   another weight fails. Everything else public comes from the package. The verifier recomputes the
-  package digest from the package, so a proof covers the whole package, the nonce and the ML-KEM
-  ciphertexts included; no constraint reads the nonce or `ctx`.
+  package digest from the public form, so a proof covers the whole package, the nonce and each
+  `cd_i` (so, transitively, the ML-KEM ciphertexts) included; no constraint reads the nonce or
+  `ctx`.
 - Untrusted input. Proofs above 4 MiB (`MAX_PROOF_BYTES`, one constant for the protocol and the
   circuit, at least twice the largest honest proof) are refused before decoding. Decoding is strict
   (version byte, exact framing, the canonical encoding only), reads the instance count before it
@@ -2158,25 +2177,30 @@ BENCHMARK.md has it.
 
 ### 14.1 Sizes
 
-A package grows linearly with the committee: `113 + ν·(11,328 + 8·nf)` bytes. Each warden's slot is
-1,088 bytes of ML-KEM ciphertext, 10,240 bytes of `t0` and 8 bytes per field. The envelope adds 5,261
-bytes (the voter's ML-DSA key and signature), and in CSP mode 3,309 more (the credential signature,
-which the hub stores and wardens do not).
+A package grows linearly with the committee. The public form, which the log holds and every party
+but the hub and the voter sees, is `113 + ν·(10,272 + 8·nf)` bytes: each warden's slot is 32 bytes
+of `cd_i`, 10,240 bytes of `t0` and 8 bytes per field. The full form the voter submits carries the
+1,088-byte ML-KEM ciphertext in place of each `cd_i`: `113 + ν·(11,328 + 8·nf)` bytes. The envelope
+adds 5,261 bytes (the voter's ML-DSA key and signature), and in CSP mode 3,309 more (the credential
+signature, which the hub stores and wardens do not).
 
-| ν | nf | Package | Envelope | Packages of 10^6 voters, at the hub and at each warden |
+| ν | nf | Package (public / full) | Envelope (public) | Public packages of 10^6 voters |
 |---|---|---|---|---|
-| 5 | 2 | 56,833 bytes | 62,094 bytes | 57 GB |
-| 5 | 16 | 57,393 bytes | 62,654 bytes | 57 GB |
-| 16 | 16 | 183,409 bytes | 188,670 bytes | 183 GB |
-| 16 | 64 | 189,553 bytes | 194,814 bytes | 190 GB |
+| 5 | 2 | 51,553 / 56,833 bytes | 56,814 bytes | 52 GB |
+| 5 | 16 | 52,113 / 57,393 bytes | 57,374 bytes | 52 GB |
+| 16 | 16 | 166,513 / 183,409 bytes | 171,774 bytes | 167 GB |
+| 16 | 64 | 172,657 / 189,553 bytes | 177,918 bytes | 173 GB |
 
-Wardens store the packages only. The hub stores every envelope (package, voter key and signature,
+Until the terminal state the hub also holds `1,088·ν` bytes of private ciphertexts per logged or
+held package (5.4 GB at ν = 5 for 10^6 voters) and each warden 1,088 bytes of its own.
+Wardens store the public packages and their own ciphertexts only. The hub stores every envelope (package, voter key and signature,
 and the CSP signature in CSP mode) and, in a verified election, every ballot proof: about 0.6 MB
 more per ballot at ν = 5 and 8 fields ([Measured numbers](#143-measured-numbers)), about ten times
 the package. On disk (SQLite, after the close, ν = 5, 8 fields) an unverified election takes about
 63 KB per ballot at the hub and 58 KB at each warden: 1,100,073 ballots took 69.7 GB at the hub and
 63.8 GB at each warden, and each database wrote about 2.3 times its final size (WAL, then
-checkpoint).
+checkpoint). Those figures were measured with version 7 packages, which logged every ciphertext;
+version 8 stores about 5 KB less per ballot at each party after the deletion.
 
 ### 14.2 Lattice code
 
@@ -2379,6 +2403,10 @@ Every claim below is conditional. Where an assumption fails, the claim does not 
   valid. It does not show that every submitted ballot was counted: the hub decides which batches enter
   the log. No honest ballot can be excluded by a complaint (up to the decryption failure above), but
   the hub can refuse it before it is logged.
+- **Ciphertext binding is transitive.** Signatures, ballot proofs, receipts and `D_b` cover the
+  public form, which holds `cd_i = H("kem-ct", ct_i)`; a `ct_i` is bound to them only through the
+  collision resistance of that hash, and only for a party that checks it. Every user of a `ct_i`
+  checks it first ([Custody](#25-custody)).
 - **Custody is not final inclusion.** A custody certificate shows that q wardens stored a batch at a
   log position. Before that position is committed the hub can collect a certificate for another batch
   at the same position, so a certificate alone is no receipt of inclusion. The freeze certificate is:
@@ -2484,6 +2512,18 @@ shared keys are never published, and under the context-separated SHAKE model a s
 `K_i`. The proofs must be zero-knowledge for the warden's key (see [What a verified election still
 trusts](#73-what-a-verified-election-still-trusts)).
 
+Toward the public archive and toward the endpoints the claim rests on different assumptions. The
+public values derived from warden `i`'s key `K_i` are `t0_i` and `t1_i` of every package (hidden
+by the lattice commitment, MLWE), the published openings `R_i` (hiding as above), the seeds of seed
+claims (one ballot's randomness each, as above) and `cd_i = H("kem-ct", ct_i)` (a hash of a
+ciphertext, which says nothing about `K_i`). The public archive holds no ciphertext except the
+`ct_i` inside complaint blobs, so its privacy does not rest on ML-KEM for any other package, now
+or later. The hub, warden `i` and the network path between them (no TLS) see every `ct_i` they
+carry, so privacy toward them, or toward a recorder of that traffic, rests on ML-KEM-768 hiding
+`K_i` (IND-CCA2) and, after the election, on the hub and the warden deleting their ciphertexts
+([Secrets and backups](#154-secrets-and-backups)). A breach of either before deletion, or a hub
+that does not delete, gets every ciphertext it held; that is not protected against.
+
 Public weights can reveal votes through the tally. With yes/no ballots and weights 1, 2, 4, …,
 2^31, each voter's choice is one bit of the published weighted tally, and any weights that keep
 voters' contributions apart leak the same way. The census and its weights are public before the
@@ -2548,6 +2588,9 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 ### 15.5 Limits
 
 - ν ≤ 16 and `nf` ≤ 64 (a verified ballot: up to 64 fields in at most 24 lanes).
+- Ciphertext availability rests on the hub. A copy of the public log no longer lets a warden open
+  a batch it missed: it needs its own ciphertexts from the hub, over its session, until the
+  terminal state ([Custody](#25-custody)).
 - Elections: the voting window `end − start` is at most `MAX_ELECTION_DURATION` (366 days), and at
   creation `end` is at most that far from now. A hub creates elections only for the organizer keys
   of its allowlist (`--organizers`; `--allow-any-organizer` is for development), checked before the
@@ -2777,9 +2820,9 @@ published in this repository.
 
 | PoC | DAVINCI v3-PQ |
 |---|---|
-| CanonicalPackage version 7 (with `voter_id`, the weight, 32-byte nonce, signed `cast_at`) | v3 §5.1 CanonicalPackage (voteID, pkgCommit); the port maps `voter_id` to the slot / PQ key binding |
+| CanonicalPackage version 8 (with `voter_id`, the weight, 32-byte nonce, signed `cast_at`; public form with `cd_i` per slot) | v3 §5.1 CanonicalPackage (voteID, pkgCommit); the port maps `voter_id` to the slot / PQ key binding |
 | `pkgDigest = H("pkg-digest", ...)` (derive_key context) | v3 §5.1 unkeyed `Blake3(CanonicalPackage)`; the port switches to v3's |
-| No ciphertext digest `d`; `pkgDigest` (signed by the voter) covers the ciphertexts | paper §4 `d = H(c_1..c_ν)` in the `R_cast` statement; a port with a ballot proof must bind the ciphertexts (`d` or `pkgDigest`) into the proof statement |
+| No ciphertext digest `d`; `pkgDigest` (signed by the voter) covers each `cd_i = H("kem-ct", ct_i)`, so the ciphertexts | paper §4 `d = H(c_1..c_ν)` in the `R_cast` statement; a port with a ballot proof must bind the ciphertexts (`d` or `pkgDigest`) into the proof statement |
 | `D_b`, `CustodyAck` (binds `batch_no`, `prev_head`), `CustodyCertificate` | proposal §4.3 (digest, ack) and §4.4 (acks verified in the ZisK batch guest; `D_b` in public outputs) |
 | Hub batch log + `log_head` | L1 `ProcessRegistry` state roots + `archiveAcc` |
 | Hub catch-up | warden peers / archives authenticated against `D_b` |

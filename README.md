@@ -27,7 +27,8 @@ specifies how it works.
 - Census or CSP eligibility, public weights, revotes (the ballot with the latest signed cast time
   counts) and a voter cap.
 - Voter receipts: `verify_ballot_counted` answers "my ballot was counted" from public data.
-- Custody: wardens store and sign for every batch, and a restarted warden catches up and checks.
+- Custody: wardens store and sign for every batch, each with only its own ciphertext of each
+  package (the log is public and holds none), and a restarted warden catches up and checks.
 
 ## Getting started
 
