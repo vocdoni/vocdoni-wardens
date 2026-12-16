@@ -418,23 +418,26 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   advance, and catch-up retries on the next poll. Public-log sync and the completeness of the own
   ciphertexts are checked apart: each catch-up, and each poll in `Closing` or `Tallying`, also
   fetches the ciphertexts that committed packages lack here, even when the public head matches,
-  and a failed repair does not hold up the log. A warden that learns from the election info that the election is terminal fetches nothing.
+  and a failed repair does not hold up the log. A warden that learns from the election info that
+  the election is terminal fetches nothing.
 - **Deletion and the lifecycle gate.** The hub deletes every private ciphertext of an election
   (logged, held, quarantined) in the transaction that records `Finished` or any `Failed` state;
   there is no separate timer, since the hub reaches a terminal state by `tally_deadline`, at most
   `MAX_TALLY_DEADLINE` after the close or `end`, also after a restart. At start-up, before it serves
   anything, an idempotent sweep deletes those of every election already terminal. A held
   package's are deleted in the transaction that marks it `dropped` or `rejected`, and kept when it
-  is re-admitted. Every private insert, fetch and re-push checks, in its own transaction, that the
-  election is not terminal, so a delayed write never recreates rows after the deletion; a terminal
-  election's worker is gone with its cached per-member suffixes. A warden deletes its own
-  ciphertexts in the transaction that records its seed destruction (`mark_destroyed`), under the
-  existing authorized-close guard and hard expiry (`end + MAX_TALLY_DEADLINE`): an unauthenticated
-  terminal notice does not bypass them. Its inserts (custody, catch-up, quarantine, repair) check
-  in the same transaction that the election is not destroyed (`StoreError::Destroyed`). After the
-  deletion no new opening or complaint proof starts (a proof already running may finish under the
-  seed rule), and public verification and complaint verification need no private row. See
-  [Secrets and backups](#154-secrets-and-backups) for the erasure itself.
+  is re-admitted. Every private insert and fetch checks, in its own transaction, that the election
+  is not terminal, so a delayed write never recreates rows after the deletion. A re-push to a
+  reconnecting member comes from the election's serialized worker, only while its in-memory state
+  is `Ready`; a terminal election's worker is gone with its cached per-member suffixes. A warden
+  deletes its own ciphertexts in the transaction that records its seed destruction
+  (`mark_destroyed`), under the existing authorized-close guard and hard expiry
+  (`end + MAX_TALLY_DEADLINE`): an unauthenticated terminal notice does not bypass them. Its inserts
+  (custody, catch-up, quarantine, repair) check in the same transaction that the election is not
+  destroyed (`StoreError::Destroyed`). After the deletion no new opening or complaint proof starts
+  (a proof already running may finish under the seed rule), and public verification and complaint
+  verification need no private row. See [Secrets and backups](#154-secrets-and-backups) for the
+  erasure itself.
 - **Invariant.** A warden never opens, reports, NACKs or complains about a package without a
   hash-matching own `ct_i`. A missing or mismatched own ciphertext is a delivery or storage
   error, never `bad_transport`: the package stays unopened, and a stored ciphertext that no longer
@@ -2177,8 +2180,8 @@ BENCHMARK.md has it.
 
 ### 14.1 Sizes
 
-A package grows linearly with the committee. The public form, which the log holds and every party
-but the hub and the voter sees, is `113 + ν·(10,272 + 8·nf)` bytes: each warden's slot is 32 bytes
+A package grows linearly with the committee. The public form, which the log holds and public
+verification consumes, is `113 + ν·(10,272 + 8·nf)` bytes: each warden's slot is 32 bytes
 of `cd_i`, 10,240 bytes of `t0` and 8 bytes per field. The full form the voter submits carries the
 1,088-byte ML-KEM ciphertext in place of each `cd_i`: `113 + ν·(11,328 + 8·nf)` bytes. The envelope
 adds 5,261 bytes (the voter's ML-DSA key and signature), and in CSP mode 3,309 more (the credential
@@ -2369,9 +2372,14 @@ Every claim below is conditional. Where an assumption fails, the claim does not 
   proof knowledge soundness fails.
 - **Privacy.** Privacy is computational, against fewer than θ corrupted wardens, and relative to the
   authorized result and the public metadata. It needs at least two honest counted voters and no other
-  aggregates (prefixes, per-chunk sums) published, and it relies on the hint-MLWE assumption at the
-  parameters above, ML-KEM-768 confidentiality and SHAKE256 as a pseudorandom function in the seed
-  derivation. It is not information-theoretic, not receipt-free and gives no coercion resistance.
+  aggregates (prefixes, per-chunk sums) published. Toward the public archive, and for a package none
+  of whose delivery ciphertexts has been disclosed, it relies on the hint-MLWE assumption at the
+  parameters above, SHAKE256 as the seed-derivation PRF and randomness expander, Blake3 preimage
+  resistance for the hidden ciphertexts and the zero knowledge of the ballot STARK in the
+  random-oracle model. Toward a party that holds delivery ciphertexts (the voter, a sequencer, the
+  hub, the recipient warden, a recorder of the traffic) it also relies on ML-KEM-768
+  confidentiality while that copy remains ([Privacy](#153-privacy)). It is not
+  information-theoretic, not receipt-free and gives no coercion resistance.
 - **Complaints.** A proven seed claim can exclude a well-formed ballot only after a public
   commitment-mismatch check. A malformed ciphertext is independently invalid. A disclosed seed reveals
   that warden's randomness and attempted share for one ballot, which on a valid ballot is its actual
@@ -2456,10 +2464,13 @@ the voter cap is full. It can sign two weights for one voter id; only the one in
 package counts, and the key holder picks it and can change it by revoting. A credential cannot be
 revoked and a lost one cannot be recovered.
 
-A sequencer and the network are trusted for liveness only. They can drop or delay a ballot, and
-one that holds a voter's signed ballot that was never logged can submit it later, until the window
-closes; it counts only if its `cast_at` is that voter's latest. A voter who suspects a held ballot
-casts again.
+For protocol integrity and liveness, under the cryptographic assumptions above, a sequencer and
+the network are trusted for liveness only. They can drop or delay a ballot, and one that holds a
+voter's signed ballot that was never logged can submit it later, until the window closes; it counts
+only if its `cast_at` is that voter's latest. A voter who suspects a held ballot casts again. This
+does not remove their exposure as ciphertext holders: a sequencer handles the full submission and
+the network carries it, and privacy toward either rests on ML-KEM-768 while it keeps a copy
+([Privacy](#153-privacy)).
 
 Voters may misbehave in two ways only: by sending a bad KEM ciphertext or a commitment that does not
 open under the seed it yields, which gets the package excluded (in a verified election once a warden
@@ -2512,17 +2523,29 @@ shared keys are never published, and under the context-separated SHAKE model a s
 `K_i`. The proofs must be zero-knowledge for the warden's key (see [What a verified election still
 trusts](#73-what-a-verified-election-still-trusts)).
 
-Toward the public archive and toward the endpoints the claim rests on different assumptions. The
-public values derived from warden `i`'s key `K_i` are `t0_i` and `t1_i` of every package (hidden
-by the lattice commitment, MLWE), the published openings `R_i` (hiding as above), the seeds of seed
-claims (one ballot's randomness each, as above) and `cd_i = H("kem-ct", ct_i)` (a hash of a
-ciphertext, which says nothing about `K_i`). The public archive holds no ciphertext except the
-`ct_i` inside complaint blobs, so its privacy does not rest on ML-KEM for any other package, now
-or later. The hub, warden `i` and the network path between them (no TLS) see every `ct_i` they
-carry, so privacy toward them, or toward a recorder of that traffic, rests on ML-KEM-768 hiding
-`K_i` (IND-CCA2) and, after the election, on the hub and the warden deleting their ciphertexts
-([Secrets and backups](#154-secrets-and-backups)). A breach of either before deletion, or a hub
-that does not delete, gets every ciphertext it held; that is not protected against.
+Toward the public archive and toward the holders of delivery ciphertexts the claim rests on
+different assumptions. For an honest voter's package, the public-archive claim holds only while none
+of its delivery ciphertexts under the warden keys has been disclosed, including inside a complaint
+about a different package that copied one. The public transcript holds, per warden `i`, the
+commitments `t0_i` and `t1_i` of every package, the aggregates `(S_i, R_i)`, the ciphertext digests
+`cd_i = H("kem-ct", ct_i)`, the ballot proofs and any published complaint evidence. The argument
+relies on hint-MLWE at this profile's parameters for `t0_i`, `t1_i` and `R_i` (hiding as above); on
+Shamir sharing for `S_i`, which together reveal only the aggregate polynomial; on SHAKE256 as the
+seed-derivation PRF and the expander of `r_i`, both derived from `K_i`; on Blake3 preimage
+resistance for `cd_i` over the hidden 1,088-byte ciphertexts; on the zero knowledge of the ballot
+STARK in the random-oracle model for the proofs; and on the seed claims revealing one ballot's
+randomness each, as above. All of it is subject to the [Security contract](#151-security-contract).
+Keeping the ciphertexts out of the public transcript removes the ordinary ciphertext-based ML-KEM
+attack surface; it is not everlasting privacy, nor a quantified quantum-security claim. A complaint
+publishes its ciphertext irreversibly, also when that ciphertext belongs to an honest counted victim
+whose package was copied: context separation protects the victim's seed from the copier's disclosed
+seed, not from a later recovery of the KEM shared key from the published ciphertext. The voter, any
+sequencer that handles the full submission, the hub, the recipient warden and any recorder of the
+unencrypted delivery traffic (no TLS) can hold delivery ciphertexts. Privacy toward them rests on
+ML-KEM-768 hiding `K_i` (IND-CCA2) while their copies remain. The hub and the warden delete theirs
+by logical deletion only ([Secrets and backups](#154-secrets-and-backups)), and nothing makes a
+sequencer or a network recorder delete. A breach of a holder before deletion, or a hub that does not
+delete, gets every ciphertext it held; that is not protected against.
 
 Public weights can reveal votes through the tally. With yes/no ballots and weights 1, 2, 4, …,
 2^31, each voter's choice is one bit of the published weighted tally, and any weights that keep
