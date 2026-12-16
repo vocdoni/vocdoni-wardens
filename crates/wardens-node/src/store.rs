@@ -275,10 +275,9 @@ pub fn open(path: &std::path::Path) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 
-/// Runs `f` in an immediate transaction with `secure_delete` on, then truncates the WAL, so the
-/// ciphertexts it deletes are overwritten in the database file and its journal. Best effort:
-/// remapped flash blocks, snapshots and backups keep what they hold (SPEC.md "Secrets and
-/// backups").
+/// Runs `f` in an immediate transaction with `secure_delete` on, then truncates the WAL: what
+/// `f` frees is zeroed. Best effort: unallocated page space, remapped flash blocks, snapshots
+/// and backups keep what they hold (SPEC.md "Secrets and backups").
 fn erasing<T>(
     conn: &mut Connection,
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, StoreError>,

@@ -2557,11 +2557,15 @@ every `ct_i` of each logged or held package, a warden its own `ct_i`. The hub de
 in the transaction that records `Finished` or any `Failed` state, a held package's when it is dropped
 or rejected, and at start-up those of every election already terminal; a warden deletes its own in
 the transaction that records the seed destruction, and at start-up those of every election already
-destroyed. That transaction runs with `PRAGMA secure_delete = ON`, then `PRAGMA
-wal_checkpoint(TRUNCATE)`, then `secure_delete` goes back to off. **A ciphertext-bearing database or
-its journal MUST be excluded from retained backups, or destroyed on the same schedule.** A hub
-restored from a backup without its ciphertext store cannot serve catch-up or re-admission for a
-live election, which SHOULD be treated as failed.
+destroyed. The terminal and the destruction transaction run with `PRAGMA secure_delete = ON`,
+followed by `PRAGMA wal_checkpoint(TRUNCATE)`, then `secure_delete` goes back to off; the deletion
+of a held package's ciphertexts when it is dropped or rejected, and of a pending batch that is
+replaced, run with it off. Erasure is logical: SQLite zeroes only what that one transaction frees.
+Ciphertext bytes MAY remain in the database file afterwards, in the unallocated space of pages
+still in use and in pages freed by earlier transactions, and nobody can verify that a party erased
+what it held. **A ciphertext-bearing database or its journal MUST be excluded from retained
+backups, or destroyed on the same schedule.** A hub restored from a backup without its ciphertext
+store cannot serve catch-up or re-admission for a live election, which SHOULD be treated as failed.
 
 The warden's identity key, `<data_dir>/identity.key`, must be a regular file of the warden's user
 with mode 0600; the warden refuses any other. The warden's user is the process's effective uid,
