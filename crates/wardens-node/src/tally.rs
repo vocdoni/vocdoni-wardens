@@ -22,6 +22,7 @@ use wardens_protocol::error::OpenError;
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
+use wardens_protocol::package::kem_ct_digest;
 use wardens_protocol::params::SignedClose;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
@@ -191,34 +192,60 @@ fn reopen_sum(
     })
 }
 
-/// The commitment sums of `counted`, from this warden's own copies of the packages, read a
-/// chunk at a time and parsed in parallel: what its freeze ack signs (SPEC.md "Light receipt
-/// check"). Runs on the blocking pool.
+/// The commitment sums of `counted` from this warden's copies of the packages, which its freeze
+/// ack signs (SPEC.md "Light receipt check"), on the blocking pool. An own ciphertext that no
+/// longer binds refuses the ack and is dropped for a repair (SPEC.md "Custody").
 fn commitment_sums(
     core: &Core,
     row: &ElectionRow,
     counted: &[LoggedPackage],
 ) -> Result<CommitmentSums, NodeError> {
     let (eid, params) = (&row.election_id, &row.params);
+    let slot = usize::from(row.my_index).checked_sub(1);
     let threads = wardens_protocol::parallel::threads(MAX_PROOF_THREADS);
     let mut sums = CommitmentSums::new(params);
+    let mut unbound = Vec::new();
     for chunk in counted.chunks(REOPEN_CHUNK) {
-        let bytes = core.with_db(|c| {
+        let rows = core.with_db(|c| {
             chunk
                 .iter()
-                .map(|p| store::package_bytes(c, eid, p.batch_no, p.position))
-                .collect::<Result<Vec<_>, _>>()
+                .map(|p| {
+                    let bytes = store::package_bytes(c, eid, p.batch_no, p.position)?;
+                    Ok((bytes, store::own_ct(c, eid, p.batch_no, p.position)?))
+                })
+                .collect::<Result<Vec<_>, StoreError>>()
         })?;
-        let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| {
-            b.as_deref().map(|b| crate::parse_stored(params, b))
+        let parsed = wardens_protocol::parallel::map(&rows, threads, |(b, ct)| {
+            b.as_deref().map(|b| {
+                crate::parse_stored(params, b).map(|pkg| {
+                    let ct = ct.as_deref().map(wardens_crypto::Ciphertext::from_slice);
+                    let cd = slot.and_then(|i| pkg.cds.get(i));
+                    let bound =
+                        matches!((ct, cd), (Some(Ok(ct)), Some(cd)) if kem_ct_digest(&ct) == *cd);
+                    (pkg, bound || core.ct_check_off())
+                })
+            })
         });
-        for pkg in parsed {
-            let pkg = pkg
+        for (pkg, p) in parsed.into_iter().zip(chunk) {
+            let (pkg, bound) = pkg
                 .ok_or_else(|| NodeError::Verify("a counted package is missing here".into()))?
                 .map_err(|e| NodeError::Verify(format!("counted package: {e}")))?;
+            if !bound {
+                unbound.push((p.batch_no, p.position));
+            }
             sums.add(&pkg)
                 .map_err(|e| NodeError::Verify(format!("commitment sums: {e}")))?;
         }
+    }
+    if !unbound.is_empty() {
+        core.with_db(|c| {
+            (unbound.iter()).try_for_each(|(n, pos)| store::drop_own_ct(c, eid, *n, *pos))
+        })?;
+        tracing::warn!(election = %hex32(eid), rows = unbound.len(), "own ciphertexts no longer bind; dropped for a repair, no freeze ack");
+        return Err(NodeError::refused(
+            ErrorCode::InvalidState,
+            "an own ciphertext of the counted set no longer binds here",
+        ));
     }
     Ok(sums)
 }

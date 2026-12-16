@@ -45,6 +45,7 @@ pub struct NodeHooks {
     /// Runs after each chunk the tally reader prefetched (`reopen_chunk_read`).
     pub reopen_chunk_read: Option<ChunkHook>,
     /// Kill-test switch: skips the count, length and `cd_i` checks of the own ciphertexts an
-    /// offer or a catch-up reply carries, and opens a stored one as if it were bound.
+    /// offer or a catch-up reply carries, and opens, or acks a freeze over, a stored one as if
+    /// it were bound.
     pub skip_ct_check: bool,
 }
