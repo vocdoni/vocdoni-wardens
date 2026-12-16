@@ -9,7 +9,7 @@ use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::error::{
     CeremonyError, CustodyError, DecodeError, PackageError, ParamsError, TallyError,
 };
-use wardens_protocol::package::{PackageLayout, build_package, parse_package};
+use wardens_protocol::package::{PackageLayout, build_package, parse_full_package, parse_package};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, voter_id};
 use wardens_protocol::tally::PartialResult;
 use wardens_protocol::validator::{BallotValidator, NoProofValidator, ValidityError};
@@ -144,7 +144,7 @@ fn the_default_validator_refuses_any_proof() {
         &mut f.rng,
     )
     .unwrap();
-    let pkg = parse_package(&f.params, &bytes).unwrap();
+    let pkg = parse_full_package(&f.params, &bytes).unwrap();
     assert_eq!(NoProofValidator.check(&f.params, &pkg, 1, None), Ok(()));
     assert_eq!(
         NoProofValidator.check(&f.params, &pkg, 1, Some(&[])),
@@ -172,6 +172,22 @@ fn non_canonical_words_and_trailing_bytes_are_named() {
         layout.t1_range(2).unwrap().start,
     ] {
         let mut nc = bytes.clone();
+        nc[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            parse_full_package(&f.params, &nc),
+            Err(PackageError::Decode(DecodeError::NonCanonicalField))
+        );
+    }
+    // The same words of the public form.
+    let public = parse_full_package(&f.params, &bytes)
+        .unwrap()
+        .package
+        .to_bytes();
+    for at in [
+        layout.public_t0_range(2).unwrap().start,
+        layout.public_t1_range(2).unwrap().start,
+    ] {
+        let mut nc = public.clone();
         nc[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(
             parse_package(&f.params, &nc),

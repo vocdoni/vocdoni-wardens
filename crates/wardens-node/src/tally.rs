@@ -21,7 +21,6 @@ use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry,
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::package::parse_package;
 use wardens_protocol::params::SignedClose;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{
@@ -156,7 +155,7 @@ fn commitment_sums(
                 .collect::<Result<Vec<_>, _>>()
         })?;
         let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| {
-            b.as_deref().map(|b| parse_package(params, b))
+            b.as_deref().map(|b| crate::parse_stored(params, b))
         });
         for pkg in parsed {
             let pkg = pkg
@@ -853,7 +852,7 @@ impl<A: HubApi> Node<A> {
                                     store::committed_package_by_digest(c, &eid, &e.digest)
                                 })?
                                 .ok_or_else(|| NodeError::Verify("not in this log".into()))?;
-                            let pkg = parse_package(&params, &bytes)
+                            let pkg = crate::parse_stored(&params, &bytes)
                                 .map_err(|x| NodeError::Verify(x.to_string()))?;
                             let ek = usize::from(i)
                                 .checked_sub(1)

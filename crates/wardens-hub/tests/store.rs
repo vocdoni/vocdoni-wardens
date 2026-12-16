@@ -12,7 +12,9 @@ use wardens_hub::custody::InFlight;
 use wardens_hub::store as hub_store;
 use wardens_hub::store::{HubStoreError, Put};
 use wardens_protocol::batch::CustodyCertificate;
-use wardens_protocol::package::{BallotEnvelope, Package, parse_package, pkg_digest};
+use wardens_protocol::package::{
+    BallotEnvelope, FullPackage, Package, full_pkg_digest, kem_ct_digest, parse_full_package,
+};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::{CommitmentSums, ExclusionReport, counted_set};
@@ -1007,32 +1009,38 @@ fn synthetic_package(params: &ElectionParams, voter: u8, nonce: u8, seed: u64) -
     let mut rng = common::rng(seed);
     let mut fps = |n: usize| (0..n).map(|_| Fp::random(&mut rng)).collect::<Vec<_>>();
     let nu = usize::from(params.nu);
-    Package {
+    let cts: Vec<Ciphertext> = (0..nu)
+        .map(|_| Ciphertext::from_slice(&[voter; CT_LEN]).unwrap())
+        .collect();
+    let package = Package {
         election_id: params.election_id,
         voter_id: [voter; 32],
         nonce: [nonce; 32],
         weight: 1,
         cast_at: 1,
-        cts: (0..nu)
-            .map(|_| Ciphertext::from_slice(&[voter; CT_LEN]).unwrap())
-            .collect(),
+        cds: cts.iter().map(kem_ct_digest).collect(),
         commitments: (0..nu)
             .map(|_| Commitment {
                 t0: fps(T0_LEN),
                 t1: fps(usize::from(params.num_fields)),
             })
             .collect(),
-    }
-    .to_bytes()
+    };
+    FullPackage { package, cts }.to_bytes()
 }
 
 /// A batch in flight of real package bytes.
-fn package_batch(batch_no: u32, prev_head: [u8; 32], packages: &[Vec<u8>]) -> InFlight {
+fn package_batch(
+    params: &ElectionParams,
+    batch_no: u32,
+    prev_head: [u8; 32],
+    packages: &[Vec<u8>],
+) -> InFlight {
     let headers: Vec<_> = packages
         .iter()
         .map(|p| {
             (
-                pkg_digest(p),
+                full_pkg_digest(params, p).unwrap(),
                 p[33..65].try_into().unwrap(),
                 p[65..97].try_into().unwrap(),
             )
@@ -1075,9 +1083,11 @@ fn counted_sums_from_the_running_sums_equal_the_sums_from_scratch() {
             .collect();
         stale = running.encode();
         for p in &packages {
-            running.add(&parse_package(&params, p).unwrap()).unwrap();
+            running
+                .add(&parse_full_package(&params, p).unwrap())
+                .unwrap();
         }
-        let inf = package_batch(n as u32, head, &packages);
+        let inf = package_batch(&params, n as u32, head, &packages);
         let next = [n as u8 + 60; 32];
         let sums = running.encode();
         hub_store::commit_batch(&mut conn, &eid, &inf, &cert(&inf, eid), &next, 1, 99, &sums)
@@ -1090,7 +1100,9 @@ fn counted_sums_from_the_running_sums_equal_the_sums_from_scratch() {
     assert_eq!(counted.len(), 3, "voters 1, 2 and 3");
     let mut scratch = CommitmentSums::new(&params);
     hub_store::counted_package_bytes(&conn, &eid, &counted, |b| {
-        scratch.add(&parse_package(&params, b).unwrap()).unwrap();
+        scratch
+            .add(&parse_full_package(&params, b).unwrap())
+            .unwrap();
         Ok(())
     })
     .unwrap();

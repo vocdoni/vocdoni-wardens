@@ -156,8 +156,25 @@ async fn create_rejects_bad_signature_census_mismatch_and_unconnected_committee(
     c.kill().await;
 }
 
-fn resign(pkg: Vec<u8>, sk: &UserSigningKey) -> BallotEnvelope {
-    BallotEnvelope::sign(pkg, sk, &mut rng(99)).unwrap()
+/// `pkg` signed by `sk`. A package with no digest (malformed, or of another election) is signed
+/// over its raw bytes: the hub refuses its header before it checks the signature.
+fn resign(
+    params: &wardens_protocol::params::ElectionParams,
+    pkg: Vec<u8>,
+    sk: &UserSigningKey,
+) -> BallotEnvelope {
+    if let Ok(env) = BallotEnvelope::sign(params, pkg.clone(), sk, &mut rng(99)) {
+        return env;
+    }
+    let digest = wardens_protocol::package::pkg_digest(&pkg);
+    BallotEnvelope {
+        version: wardens_protocol::package::ENVELOPE_VERSION,
+        voter_sig: sk.sign("ballot", &digest, &mut rng(99)).unwrap(),
+        voter_pk: sk.public_key().as_bytes().to_vec(),
+        package: pkg,
+        validity_proof: None,
+        csp_sig: None,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -181,7 +198,7 @@ async fn admission_errors_are_specific() {
             &mut rng(32),
         )
         .unwrap();
-        resign(pkg, &outsider)
+        resign(&org.params, pkg, &outsider)
     };
     let mut e2 = org.ballot(&vks, 1, &[0, 1]);
     e2.voter_sig[10] ^= 1;
@@ -192,17 +209,17 @@ async fn admission_errors_are_specific() {
         let mut pkg = e0.package.clone();
         let ct = layout.ct_range(1).unwrap();
         pkg[ct.start] ^= 1;
-        resign(pkg, &org.voters[0])
+        resign(&org.params, pkg, &org.voters[0])
     };
     let e6 = {
         let mut pkg = e0.package.clone();
         pkg.pop();
-        resign(pkg, &org.voters[0])
+        resign(&org.params, pkg, &org.voters[0])
     };
     let e7 = {
         let mut pkg = e0.package.clone();
         pkg[1] ^= 1;
-        resign(pkg, &org.voters[0])
+        resign(&org.params, pkg, &org.voters[0])
     };
     let mut e8 = org.ballot(&vks, 1, &[0, 0]);
     e8.voter_pk.truncate(100);
@@ -737,7 +754,7 @@ async fn a_replayed_logged_batch_is_refused_before_its_proofs_are_checked() {
     // The logged (voter, nonce) under another package.
     let mut pkg = b0.package.clone();
     pkg[wardens_protocol::package::HEADER_LEN] ^= 1;
-    let again = resign(pkg, &org.voters[0]);
+    let again = resign(&org.params, pkg, &org.voters[0]);
     let (_, e) = c
         .http
         .post_err(&routes::batches(&org.eid()), &org.batch(vec![again]))

@@ -19,7 +19,7 @@ use wardens_protocol::batch::{CustodyAck, CustodyNack};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::complaint::Ready;
 use wardens_protocol::freeze::{FreezeAck, counted_set_digest};
-use wardens_protocol::package::{check_share, parse_package, pkg_digest};
+use wardens_protocol::package::{check_full_share, full_pkg_digest, parse_full_package};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::session::answer_challenge;
 use wardens_protocol::tally::{
@@ -462,13 +462,15 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             ..
         } => {
             let packages: Vec<Vec<u8>> = envelopes.into_iter().map(|e| e.package).collect();
-            let (index, k) = {
+            let (index, k, params) = {
                 let els = s.elections.lock().unwrap();
-                (els.get(&election_id)?.index, packages.len() as u32)
+                let e = els.get(&election_id)?;
+                (e.index, packages.len() as u32, e.params.clone())
             };
+            let digest = |p: &[u8]| full_pkg_digest(&params, p).unwrap_or_default();
             let mut bad: Vec<Digest> = packages
                 .iter()
-                .map(|p| pkg_digest(p))
+                .map(|p| digest(p))
                 .filter(|d| b.nack.contains(d))
                 .collect();
             if b.nack_one_at_a_time {
@@ -494,11 +496,7 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
                 .unwrap();
                 return Some(WardenToHub::CustodyNack(nack));
             }
-            if !b.ack
-                || packages
-                    .iter()
-                    .any(|p| b.silent_for.contains(&pkg_digest(p)))
-            {
+            if !b.ack || packages.iter().any(|p| b.silent_for.contains(&digest(p))) {
                 return None;
             }
             let (mut d_b, mut index) = (d_b, index);
@@ -630,8 +628,8 @@ fn aggregate(
     let mut by_digest = HashMap::new();
     for (bn, pkgs) in &e.committed {
         for (pos, bytes) in pkgs.iter().enumerate() {
-            let pkg = parse_package(&e.params, bytes).ok()?;
-            let d = pkg_digest(bytes);
+            let pkg = parse_full_package(&e.params, bytes).ok()?;
+            let d = pkg.digest();
             log.push(LoggedPackage {
                 batch_no: *bn,
                 position: pos as u32,
@@ -650,7 +648,7 @@ fn aggregate(
     let mut sum = OpeningSum::new(usize::from(e.params.num_fields));
     for p in &counted {
         let pkg = by_digest.get(&p.digest)?;
-        let opening = check_share(&e.params, &e.matrix, e.index, &dk, pkg).ok()?;
+        let opening = check_full_share(&e.params, &e.matrix, e.index, &dk, pkg).ok()?;
         sum.add(&opening).ok()?;
     }
     Some((counted_set_digest(&e.params.election_id, &counted), sum))

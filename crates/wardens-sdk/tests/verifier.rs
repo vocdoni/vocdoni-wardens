@@ -270,7 +270,7 @@ fn certificate_offline_rejects_tampered_forged_duplicate_and_foreign() {
     let e = election();
     let log = &e.data.log;
     let cert = log[0].cert.clone();
-    let pkgs = e.batch_packages[0].clone();
+    let pkgs = served_packages(e, 0);
     verify_certificate_offline(&e.params, &e.trusted, &cert, &pkgs, log).unwrap();
 
     // Tampered package bytes: D_b no longer recomputes.
@@ -347,7 +347,8 @@ fn certificate_offline_validates_params_before_counting_acks() {
     let e = election();
     let log = &e.data.log;
     let cert = log[0].cert.clone();
-    let pkgs = e.batch_packages[0].clone();
+    let pkgs = served_packages(e, 0);
+    let public = public_of(&e.params, &e.batch_packages[0]);
 
     // Committee [A, A, B]: the ack body carries no index, so warden A's single ack relabelled
     // as index 2 also verifies against committee[1] = A and would count as a second position.
@@ -359,7 +360,7 @@ fn certificate_offline_validates_params_before_counting_acks() {
     a2.index = 2;
     dup.acks = vec![a, a2];
     assert!(
-        dup.verify_with_packages(&dup_params, &e.trusted, &pkgs)
+        dup.verify_with_packages(&dup_params, &e.trusted, &public)
             .is_ok()
     );
     assert_eq!(
@@ -374,7 +375,7 @@ fn certificate_offline_validates_params_before_counting_acks() {
     empty.acks.clear();
     assert!(
         empty
-            .verify_with_packages(&zero_q, &e.trusted, &pkgs)
+            .verify_with_packages(&zero_q, &e.trusted, &public)
             .is_ok()
     );
     assert_eq!(
@@ -628,7 +629,8 @@ async fn verified_checks_refuse_an_unverified_election() {
         verify_verified_election_data(&d, &id, &e.trusted, &cv, None),
         Err(VerifyError::NotVerifiedElection)
     );
-    let receipt = wardens_protocol::package::pkg_digest(&e.batch_packages[0][0]);
+    let receipt =
+        wardens_protocol::package::full_pkg_digest(&e.params, &e.batch_packages[0][0]).unwrap();
     assert_eq!(
         verify_ballot_counted(&e.trusted, &e.params, &receipt, &d, &cv, None),
         Err(ReceiptError::Verify(VerifyError::NotVerifiedElection))

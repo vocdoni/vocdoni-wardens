@@ -6,6 +6,7 @@ use common::*;
 use wardens_protocol::admission::check_eligibility;
 use wardens_protocol::credential::{Credential, credential_tuple};
 use wardens_protocol::error::{ParamsError, TallyError};
+use wardens_protocol::package::PackageForm;
 use wardens_protocol::params::{CensusEntry, FLAG_VERIFIED, voter_id};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::wire::AdmissionError;
@@ -90,7 +91,7 @@ fn the_voter_builds_with_a_checked_credential() {
     let env = voter
         .build_csp_ballot(&e.verified, &[1, 2], &credential(&e, 0, 1))
         .unwrap();
-    let ok = check_eligibility(&e.params, None, &env).unwrap();
+    let ok = check_eligibility(&e.params, None, &env, PackageForm::Full).unwrap();
     assert_eq!(ok.package.weight, 1);
     assert!(matches!(
         voter.build_csp_ballot(&e.verified, &[1, 2], &credential(&e, 1, 1)),

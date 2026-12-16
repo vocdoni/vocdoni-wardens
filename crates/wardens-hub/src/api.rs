@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::error::ParamsError;
-use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, header_cast_at, pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, full_pkg_digest, header_cast_at};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{
@@ -518,11 +518,12 @@ async fn submit_batch(
     let skip = app.config.skip_admission;
     #[cfg(not(feature = "test-hooks"))]
     let skip = false;
+    let p = ctx.clone();
     let (req, keys) = blocking(move || {
         let keys = if skip {
             Vec::new()
         } else {
-            replay_keys(&eid, &req.envelopes)
+            replay_keys(&p.params, &req.envelopes)
         };
         (req, keys)
     })
@@ -538,7 +539,10 @@ async fn submit_batch(
     let admitted = blocking(move || {
         #[cfg(feature = "test-hooks")]
         if skip {
-            return Ok(crate::admission::AdmittedBatch::unchecked(req.envelopes));
+            return Ok(crate::admission::AdmittedBatch::unchecked(
+                &ctx.params,
+                req.envelopes,
+            ));
         }
         crate::admission::admit_owned(
             &ctx.params,
@@ -567,7 +571,8 @@ async fn submit_batch(
 /// Header fields of each envelope whose package claims this election and whose voter key
 /// matches its voter id, for [`store::replay_refusals`]; admission reports the rest first
 /// (a logged package in another voter's envelope stays `VoterIdMismatch`).
-fn replay_keys(eid: &ElectionId, envelopes: &[BallotEnvelope]) -> Vec<store::ReplayKey> {
+fn replay_keys(params: &ElectionParams, envelopes: &[BallotEnvelope]) -> Vec<store::ReplayKey> {
+    let eid = &params.election_id;
     envelopes
         .iter()
         .enumerate()
@@ -582,7 +587,7 @@ fn replay_keys(eid: &ElectionId, envelopes: &[BallotEnvelope]) -> Vec<store::Rep
             }
             Some(store::ReplayKey {
                 position: u32::try_from(pos).ok()?,
-                digest: pkg_digest(p),
+                digest: full_pkg_digest(params, p).ok()?,
                 voter_id,
                 nonce: p.get(65..97)?.try_into().ok()?,
                 cast_at: header_cast_at(p)?,

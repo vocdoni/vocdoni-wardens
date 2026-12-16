@@ -19,7 +19,9 @@ use wardens_ballot::public::LayoutError;
 use wardens_ballot::testing::{Fixture, fixture, fixture_with_census};
 use wardens_crypto::lattice::{self as lat, BOUND, D, Matrix, R_LEN, RANK, ROWS, T0_LEN};
 use wardens_crypto::{Fp, eval_poly};
-use wardens_protocol::package::{Package, PackageWitness, build_package_with_witness, check_share};
+use wardens_protocol::package::{
+    Package, PackageWitness, build_package_with_witness, check_full_share, parse_full_package,
+};
 use zeroize::Zeroizing;
 
 use crate::blind::{RING_MAIN, RING_PRE, RingValues, unmasked_terminal, with_ring_disabled};
@@ -258,7 +260,7 @@ fn honest_proof_verifies_and_binds_the_package() {
             ("t1", |p| p.commitments[0].t1[1] += Fp::ONE),
             ("nonce", |p| p.nonce[0] ^= 1),
             ("voter_id", |p| p.voter_id[31] ^= 1),
-            ("ciphertext", |p| p.cts.swap(0, 1)),
+            ("ciphertext digest", |p| p.cds.swap(0, 1)),
         ];
         for (what, edit) in edits {
             let mut other = c.pkg.clone();
@@ -272,8 +274,8 @@ fn honest_proof_verifies_and_binds_the_package() {
     }
 }
 
-/// The proof binds the whole package, ML-KEM ciphertexts included: two slots' ciphertexts
-/// swapped, or one ciphertext of another package, fail it.
+/// The proof binds the whole public package, each `cd_i = H("kem-ct", ct_i)` included: two
+/// slots' digests swapped, or one digest of another package, fail it.
 #[test]
 fn swapped_ciphertext_fails_the_proof() {
     let c = case(3, 2);
@@ -281,7 +283,7 @@ fn swapped_ciphertext_fails_the_proof() {
     let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
     c.circuit.verify(&c.pkg, WEIGHT, &bytes).unwrap();
     let mut swapped = c.pkg.clone();
-    swapped.cts.swap(0, 1);
+    swapped.cds.swap(0, 1);
     assert!(matches!(
         c.circuit.verify(&swapped, WEIGHT, &bytes),
         Err(VerifyError::Stark(_))
@@ -289,8 +291,8 @@ fn swapped_ciphertext_fails_the_proof() {
     let (_, other, _) =
         c.f.ballot(2, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(99));
     let mut foreign = c.pkg.clone();
-    foreign.cts[2] = other.cts[2].clone();
-    assert_ne!(foreign.cts[2], c.pkg.cts[2]);
+    foreign.cds[2] = other.cds[2];
+    assert_ne!(foreign.cds[2], c.pkg.cds[2]);
     assert!(matches!(
         c.circuit.verify(&foreign, WEIGHT, &bytes),
         Err(VerifyError::Stark(_))
@@ -306,8 +308,12 @@ fn wardens_open_the_proven_commitment() {
     let bytes = c.circuit.prove(&cfg, &c.pkg, &c.w, WEIGHT).unwrap();
     c.circuit.verify(&c.pkg, WEIGHT, &bytes).unwrap();
     let params = &c.f.policy.wardens;
+    // The case's ballot again (same voter and seed), in the full form a warden's ct_i comes from.
+    let (full, _, _) = c.f.ballot(4, &VOTES, WEIGHT, &mut StdRng::seed_from_u64(4));
+    let full = parse_full_package(params, &full).unwrap();
+    assert_eq!(full.package, c.pkg);
     for i in 1..=params.nu {
-        let open = check_share(params, &c.f.matrix, i, &c.f.decaps_key(i), &c.pkg).unwrap();
+        let open = check_full_share(params, &c.f.matrix, i, &c.f.decaps_key(i), &full).unwrap();
         for (l, f) in c.w.coeffs.iter().enumerate() {
             assert_eq!(open.s[l], eval_poly(f, Fp::from(i)), "warden {i} lane {l}");
         }
@@ -387,7 +393,9 @@ fn proof_for_another_election_is_refused() {
         &mut rng,
     )
     .unwrap();
-    let pkg = wardens_protocol::package::parse_package(&fb.policy.wardens, &bytes).unwrap();
+    let pkg = wardens_protocol::package::parse_full_package(&fb.policy.wardens, &bytes)
+        .unwrap()
+        .package;
     let res = b.prove(&cfg, &pkg, &w, WEIGHT);
     assert!(
         matches!(res, Err(ProveError::Witness(WitnessError::Package))),
@@ -424,8 +432,8 @@ fn package_shape_mutations_are_layout_errors() {
     type Edit = fn(&mut Package);
     let (cts, com) = (LayoutError::CtCount, LayoutError::Commitments);
     let edits: [(&str, Edit, LayoutError); 8] = [
-        ("cts short", |p| p.cts.truncate(2), cts),
-        ("cts long", |p| p.cts.push(p.cts[0].clone()), cts),
+        ("cds short", |p| p.cds.truncate(2), cts),
+        ("cds long", |p| p.cds.push(p.cds[0]), cts),
         ("commitments short", |p| p.commitments.truncate(2), com),
         (
             "commitments long",

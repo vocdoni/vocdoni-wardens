@@ -40,5 +40,5 @@ pub use verifier::{
 };
 pub use voter::{
     Voter, VoterPolicy, cast_ballot, cast_ballot_at, fetch_verified_key_set,
-    fetch_verified_key_set_with_policy,
+    fetch_verified_key_set_with_policy, receipt,
 };

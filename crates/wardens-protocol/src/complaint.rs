@@ -4,9 +4,10 @@
 //! wardens-complaint implements both traits. Every public input is rebuilt by the checker from
 //! the logged package and the verified key set, never taken from the prover.
 //!
-//! A complaint is one blob (D7): `0x01 || seed || proof`, a proven decapsulation whose public
-//! seed does not open the commitment, or `0x02 || proof`, a proven malformed ciphertext, which
-//! excludes the package on its own (R14).
+//! A complaint is one blob (D7): `0x03 || ct_i || seed || proof`, a proven decapsulation whose
+//! public seed does not open the commitment, or `0x04 || ct_i || proof`, a proven malformed
+//! ciphertext, which excludes the package on its own (R14). The public package holds only
+//! `cd_i = H("kem-ct", ct_i)`, so the blob carries the ciphertext it is about.
 use std::collections::BTreeSet;
 
 use rand_core::CryptoRng;
@@ -15,23 +16,25 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use wardens_crypto::lattice::{Commitment, Matrix, opens};
 use wardens_crypto::{
-    Ciphertext, Digest, KemDecapsKey, KemSeed, WardenSigningKey, ballot_ctx, h, lattice_seed,
+    CT_LEN, Ciphertext, Digest, KemDecapsKey, KemSeed, WardenSigningKey, ballot_ctx, h,
+    lattice_seed,
 };
 use zeroize::Zeroize;
 
 use crate::ElectionId;
 use crate::encoding::Writer;
 use crate::error::TallyError;
-use crate::package::Package;
+use crate::package::{Package, kem_ct_digest};
 use crate::params::{ElectionParams, TrustedWardens};
 use crate::tags::{hash as ht, sig as st};
 use crate::tally::{FinalManifest, verify_warden_sig};
-use crate::wire::MAX_COMPLAINT_PROOF_BYTES;
+use crate::wire::{MAX_COMPLAINT_INNER_PROOF_BYTES, MAX_COMPLAINT_PROOF_BYTES};
 
-/// Blob tag of [`ComplaintClaim::Seed`].
-pub const CLAIM_SEED: u8 = 0x01;
+/// Blob tag of [`ComplaintClaim::Seed`]. The tags `0x01` and `0x02` of the blob without its
+/// ciphertext are retired: refused, never reused.
+pub const BLOB_SEED: u8 = 0x03;
 /// Blob tag of [`ComplaintClaim::Malformed`].
-pub const CLAIM_MALFORMED: u8 = 0x02;
+pub const BLOB_MALFORMED: u8 = 0x04;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ComplaintError {
@@ -62,34 +65,47 @@ pub enum ComplaintClaim {
     Malformed,
 }
 
-/// `0x01 || seed || proof` or `0x02 || proof`.
-pub fn encode_complaint(claim: &ComplaintClaim, proof: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(33 + proof.len());
+/// `0x03 || ct || seed || proof` or `0x04 || ct || proof`.
+pub fn encode_complaint(claim: &ComplaintClaim, ct: &Ciphertext, proof: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + CT_LEN + 32 + proof.len());
     match claim {
         ComplaintClaim::Seed(s) => {
-            out.push(CLAIM_SEED);
+            out.push(BLOB_SEED);
+            out.extend_from_slice(ct.as_bytes());
             out.extend_from_slice(s);
         }
-        ComplaintClaim::Malformed => out.push(CLAIM_MALFORMED),
+        ComplaintClaim::Malformed => {
+            out.push(BLOB_MALFORMED);
+            out.extend_from_slice(ct.as_bytes());
+        }
     }
     out.extend_from_slice(proof);
     out
 }
 
-/// Strict decode of [`encode_complaint`]: a known tag, a whole seed, a non-empty proof.
-pub fn decode_complaint(blob: &[u8]) -> Result<(ComplaintClaim, &[u8]), ComplaintError> {
-    let (claim, proof) = match blob.split_first() {
-        Some((&CLAIM_SEED, rest)) => {
-            let (seed, proof) = rest.split_first_chunk::<32>().ok_or(ComplaintError::Blob)?;
-            (ComplaintClaim::Seed(*seed), proof)
-        }
-        Some((&CLAIM_MALFORMED, proof)) => (ComplaintClaim::Malformed, proof),
-        _ => return Err(ComplaintError::Blob),
-    };
-    if proof.is_empty() {
+/// Strict decode of [`encode_complaint`]: a known tag, a whole ciphertext, a whole seed for a
+/// seed claim, and a non-empty proof of at most `MAX_COMPLAINT_INNER_PROOF_BYTES`.
+pub fn decode_complaint(
+    blob: &[u8],
+) -> Result<(ComplaintClaim, Ciphertext, &[u8]), ComplaintError> {
+    let (&tag, rest) = blob.split_first().ok_or(ComplaintError::Blob)?;
+    if tag != BLOB_SEED && tag != BLOB_MALFORMED {
         return Err(ComplaintError::Blob);
     }
-    Ok((claim, proof))
+    let (ct, rest) = rest
+        .split_first_chunk::<CT_LEN>()
+        .ok_or(ComplaintError::Blob)?;
+    let ct = Ciphertext::from_slice(ct).map_err(|_| ComplaintError::Blob)?;
+    let (claim, proof) = if tag == BLOB_SEED {
+        let (seed, proof) = rest.split_first_chunk::<32>().ok_or(ComplaintError::Blob)?;
+        (ComplaintClaim::Seed(*seed), proof)
+    } else {
+        (ComplaintClaim::Malformed, rest)
+    };
+    if proof.is_empty() || proof.len() > MAX_COMPLAINT_INNER_PROOF_BYTES {
+        return Err(ComplaintError::Blob);
+    }
+    Ok((claim, ct, proof))
 }
 
 /// Warden side. Proves, with the ML-KEM-768 decapsulation key of `seed` private, the claim it
@@ -122,12 +138,12 @@ pub trait ComplaintVerifier: Send + Sync {
     ) -> Result<(), ComplaintError>;
 }
 
-/// `(ct_i, ctx, commitment_i)` of warden `index` in a parsed package; `None` outside the
+/// `(cd_i, ctx, commitment_i)` of warden `index` in a parsed package; `None` outside the
 /// committee.
-pub fn complaint_inputs(index: u8, pkg: &Package) -> Option<(&Ciphertext, Digest, &Commitment)> {
+pub fn complaint_inputs(index: u8, pkg: &Package) -> Option<(Digest, Digest, &Commitment)> {
     let i = usize::from(index).checked_sub(1)?;
     let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
-    Some((pkg.cts.get(i)?, ctx, pkg.commitments.get(i)?))
+    Some((pkg.cd(index)?, ctx, pkg.commitments.get(i)?))
 }
 
 /// `H("complaint-proof", blob)`: what a `Ready` signs for each complaint.
@@ -135,9 +151,10 @@ pub fn complaint_digest(blob: &[u8]) -> Digest {
     h(ht::COMPLAINT_PROOF, &[blob])
 }
 
-/// Warden `index`'s complaint blob against `pkg`. A `Seed` claim is published only when it is the
-/// warden's own decapsulated seed and does not open the commitment; a `Malformed` claim is
-/// published whatever its fallback key opens, and no key or seed of it is ever encoded.
+/// Warden `index`'s complaint blob against `pkg`, about its own ciphertext `ct`, which must hash
+/// to `cd_i`. A `Seed` claim is published only when it is the warden's own decapsulated seed and
+/// does not open the commitment; a `Malformed` claim is published whatever its fallback key
+/// opens, and no key or seed of it is ever encoded.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_complaint(
     prover: &dyn ComplaintProver,
@@ -147,9 +164,15 @@ pub fn prove_complaint(
     seed: &KemSeed,
     ek: &[u8],
     pkg: &Package,
+    ct: &Ciphertext,
 ) -> Result<Vec<u8>, ComplaintError> {
-    let (ct, ctx, c) = complaint_inputs(index, pkg)
+    let (cd, ctx, c) = complaint_inputs(index, pkg)
         .ok_or_else(|| ComplaintError::Invalid("index outside the committee".into()))?;
+    if kem_ct_digest(ct) != cd {
+        return Err(ComplaintError::Invalid(
+            "ciphertext does not hash to the package's cd_i".into(),
+        ));
+    }
     // A seed that opens the commitment is never published: refuse before spending a proof on it.
     // A ciphertext Decaps rejects gives a pseudorandom fallback seed, which opens only with
     // negligible probability.
@@ -166,10 +189,11 @@ pub fn prove_complaint(
             "seed claim is not the warden's decapsulation".into(),
         ));
     }
-    Ok(encode_complaint(&claim, &proof))
+    Ok(encode_complaint(&claim, ct, &proof))
 }
 
-/// The size cap, the blob, the proof (no verifier: refused), and for a `Seed` claim the public
+/// The size cap, the blob, its ciphertext against `cd_i` of the logged public package (before
+/// any proof is checked), the proof (no verifier: refused), and for a `Seed` claim the public
 /// check that the seed does not open the commitment: the one entry point of hub, wardens and
 /// SDK. A `Malformed` claim excludes on its proof alone.
 #[allow(clippy::too_many_arguments)]
@@ -185,16 +209,23 @@ pub fn verify_complaint(
     if blob.len() > MAX_COMPLAINT_PROOF_BYTES {
         return Err(ComplaintError::TooLarge);
     }
-    let (claim, proof) = decode_complaint(blob)?;
-    let verifier = verifier.ok_or(ComplaintError::NoVerifier)?;
-    let (ct, ctx, c) = complaint_inputs(index, pkg)
+    let (claim, ct, proof) = decode_complaint(blob)?;
+    let (cd, ctx, c) = complaint_inputs(index, pkg)
         .ok_or_else(|| ComplaintError::Invalid("index outside the committee".into()))?;
+    // SPEC.md "Complaint proving": the blob's ciphertext is the package's, or the complaint is
+    // about something else.
+    if kem_ct_digest(&ct) != cd {
+        return Err(ComplaintError::Invalid(
+            "ciphertext does not hash to the package's cd_i".into(),
+        ));
+    }
+    let verifier = verifier.ok_or(ComplaintError::NoVerifier)?;
     if let ComplaintClaim::Seed(s) = &claim
         && opens(matrix, s, &c.t0)
     {
         return Err(ComplaintError::Opens);
     }
-    verifier.verify(params, index, ek, ct, &ctx, &claim, proof)
+    verifier.verify(params, index, ek, &ct, &ctx, &claim, proof)
 }
 
 /// Warden `index` is still proving `remaining` complaints before it can sign its Ready. Signed,

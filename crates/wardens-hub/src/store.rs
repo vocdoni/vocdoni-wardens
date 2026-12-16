@@ -9,8 +9,9 @@ use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::complaint::{Ready, complaint_digest};
 use wardens_protocol::counted::{CountedProof, CountedTree, level_widths, prove_with};
+use wardens_protocol::error::PackageError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, FreezeRequest};
-use wardens_protocol::package::{BallotEnvelope, header_cast_at, parse_package};
+use wardens_protocol::package::{BallotEnvelope, Package, header_cast_at, parse_full_package};
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -376,6 +377,11 @@ pub enum HubStoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
+/// A logged or held package, parsed into its public form (SPEC.md "Ballot package").
+pub fn parse_logged(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {
+    Ok(parse_full_package(params, bytes)?.package)
+}
+
 pub const HUB_SCHEMA_VERSION: i64 = 15;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
@@ -2187,7 +2193,7 @@ pub fn counted_sums(
             bytes.push(b.to_vec());
             Ok(())
         })?;
-        let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| parse_package(params, b));
+        let parsed = wardens_protocol::parallel::map(&bytes, threads, |b| parse_logged(params, b));
         for pkg in parsed {
             let pkg = pkg.map_err(|_| HubStoreError::Corrupt("logged package"))?;
             sums.sub(&pkg)

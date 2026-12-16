@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use wardens_crypto::UserSigningKey;
 use wardens_protocol::admission::{BatchCheckError, check_batch, check_cast_at, check_envelope};
-use wardens_protocol::package::{BallotEnvelope, CLOCK_SKEW, Package, build_package};
+use wardens_protocol::package::{BallotEnvelope, CLOCK_SKEW, Package, PackageForm, build_package};
 use wardens_protocol::params::{
     Census, ElectionParams, Eligibility, FLAG_VERIFIED, census_root, voter_id,
 };
@@ -74,7 +74,7 @@ fn case(verified: bool) -> Case {
                 &mut f.rng,
             )
             .unwrap();
-            let mut env = BallotEnvelope::sign(pkg, v, &mut f.rng).unwrap();
+            let mut env = BallotEnvelope::sign(&f.params, pkg, v, &mut f.rng).unwrap();
             if verified {
                 env.validity_proof = Some(census.weight(&vid).unwrap().to_le_bytes().to_vec());
             }
@@ -97,11 +97,24 @@ fn case(verified: bool) -> Case {
 }
 
 fn refusal(c: &Case, env: &BallotEnvelope) -> AdmissionError {
-    let one = check_envelope(&c.params, Some(&c.census), c.validator, env).unwrap_err();
+    let one = check_envelope(
+        &c.params,
+        Some(&c.census),
+        c.validator,
+        env,
+        PackageForm::Full,
+    )
+    .unwrap_err();
     // A warden's batch check refuses the same envelope for the same reason.
     let mut batch = c.envs.clone();
     batch[1] = env.clone();
-    match check_batch(&c.params, Some(&c.census), Some(c.validator), &batch) {
+    match check_batch(
+        &c.params,
+        Some(&c.census),
+        Some(c.validator),
+        &batch,
+        PackageForm::Full,
+    ) {
         Err(BatchCheckError::Refused { position: 1, error }) => assert_eq!(error, one),
         Err(BatchCheckError::Proof { position: 1, .. }) => {
             assert_eq!(one, AdmissionError::InvalidProof)
@@ -114,9 +127,23 @@ fn refusal(c: &Case, env: &BallotEnvelope) -> AdmissionError {
 fn each_refusal_alone(verified: bool) {
     let mut c = case(verified);
     for env in &c.envs {
-        check_envelope(&c.params, Some(&c.census), c.validator, env).unwrap();
+        check_envelope(
+            &c.params,
+            Some(&c.census),
+            c.validator,
+            env,
+            PackageForm::Full,
+        )
+        .unwrap();
     }
-    check_batch(&c.params, Some(&c.census), Some(c.validator), &c.envs).unwrap();
+    check_batch(
+        &c.params,
+        Some(&c.census),
+        Some(c.validator),
+        &c.envs,
+        PackageForm::Full,
+    )
+    .unwrap();
     let honest = c.envs[1].clone();
 
     // A voter outside the census, with its own valid signature.
@@ -131,7 +158,7 @@ fn each_refusal_alone(verified: bool) {
         &mut c.f.rng,
     )
     .unwrap();
-    let mut outsider = BallotEnvelope::sign(pkg, &c.outsider, &mut c.f.rng).unwrap();
+    let mut outsider = BallotEnvelope::sign(&c.params, pkg, &c.outsider, &mut c.f.rng).unwrap();
     outsider.validity_proof = honest.validity_proof.clone();
     assert_eq!(refusal(&c, &outsider), AdmissionError::NotInCensus);
 
@@ -153,7 +180,7 @@ fn each_refusal_alone(verified: bool) {
         &mut c.f.rng,
     )
     .unwrap();
-    other_sig.voter_sig = BallotEnvelope::sign(pkg, &c.f.voters[1], &mut c.f.rng)
+    other_sig.voter_sig = BallotEnvelope::sign(&c.params, pkg, &c.f.voters[1], &mut c.f.rng)
         .unwrap()
         .voter_sig;
     assert_eq!(refusal(&c, &other_sig), AdmissionError::BadVoterSignature);
@@ -183,7 +210,7 @@ fn cast_at(c: &mut Case, at: u64, honest: &BallotEnvelope) -> BallotEnvelope {
     let weight = c.census.weight(&vid).unwrap();
     let (vks, m) = (&c.f.verified, &c.f.matrix);
     let pkg = build_package(vks, m, &vid, weight, at, &[1], &mut c.f.rng).unwrap();
-    let mut env = BallotEnvelope::sign(pkg, v, &mut c.f.rng).unwrap();
+    let mut env = BallotEnvelope::sign(&c.params, pkg, v, &mut c.f.rng).unwrap();
     env.validity_proof = honest.validity_proof.clone();
     env
 }
@@ -196,7 +223,14 @@ fn cast_at_window_edges_and_the_clock_bound() {
     let (start, end) = (c.params.start, c.params.end);
     for at in [start, end, end + CLOCK_SKEW] {
         let env = cast_at(&mut c, at, &honest);
-        let e = check_envelope(&c.params, Some(&c.census), c.validator, &env).unwrap();
+        let e = check_envelope(
+            &c.params,
+            Some(&c.census),
+            c.validator,
+            &env,
+            PackageForm::Full,
+        )
+        .unwrap();
         assert_eq!(e.package.cast_at, at);
     }
     assert_eq!(check_cast_at(start + CLOCK_SKEW, start), Ok(()));
@@ -224,11 +258,18 @@ fn the_validator_gets_the_census_weight() {
     let mut light = c.envs[1].clone();
     light.validity_proof = Some(1u64.to_le_bytes().to_vec());
     assert_eq!(refusal(&c, &light), AdmissionError::InvalidProof);
-    let eligible = check_envelope(&c.params, Some(&c.census), &WeightProof, &c.envs[1]).unwrap();
+    let eligible = check_envelope(
+        &c.params,
+        Some(&c.census),
+        &WeightProof,
+        &c.envs[1],
+        PackageForm::Full,
+    )
+    .unwrap();
     assert_eq!(eligible.package.weight, 3);
     // A warden without a validator refuses a verified batch, never skips the proofs.
     assert_eq!(
-        check_batch(&c.params, Some(&c.census), None, &c.envs),
+        check_batch(&c.params, Some(&c.census), None, &c.envs, PackageForm::Full),
         Err(BatchCheckError::NoValidator)
     );
 }
@@ -237,12 +278,26 @@ fn the_validator_gets_the_census_weight() {
 fn a_warden_checks_no_proof_in_an_unverified_batch() {
     let c = case(false);
     // `WeightProof` would refuse a missing proof: an unverified batch is checked without it.
-    check_batch(&c.params, Some(&c.census), Some(&WeightProof), &c.envs).unwrap();
-    check_batch(&c.params, Some(&c.census), None, &c.envs).unwrap();
+    check_batch(
+        &c.params,
+        Some(&c.census),
+        Some(&WeightProof),
+        &c.envs,
+        PackageForm::Full,
+    )
+    .unwrap();
+    check_batch(&c.params, Some(&c.census), None, &c.envs, PackageForm::Full).unwrap();
     // A hub whose injected validator wants proofs there may forward one; it is not checked.
     let mut batch = c.envs.clone();
     batch[2].validity_proof = Some(vec![0xEE]);
-    check_batch(&c.params, Some(&c.census), Some(&NoProofValidator), &batch).unwrap();
+    check_batch(
+        &c.params,
+        Some(&c.census),
+        Some(&NoProofValidator),
+        &batch,
+        PackageForm::Full,
+    )
+    .unwrap();
     assert_eq!(c.census.weight(&voter_id(&c.envs[0].voter_pk)), Some(1));
 }
 
@@ -256,11 +311,17 @@ fn header_checks_precede_the_body_parse() {
     let mut member = c.envs[1].clone();
     member.package[at..at + 8].fill(0xFF);
     assert_eq!(
-        check_envelope(&c.params, Some(&c.census), c.validator, &member),
+        check_envelope(
+            &c.params,
+            Some(&c.census),
+            c.validator,
+            &member,
+            PackageForm::Full
+        ),
         Err(AdmissionError::Malformed)
     );
     let vid = voter_id(c.outsider.public_key().as_bytes());
-    let mut pkg = build_package(
+    let pkg = build_package(
         &c.f.verified,
         &c.f.matrix,
         &vid,
@@ -270,10 +331,17 @@ fn header_checks_precede_the_body_parse() {
         &mut c.f.rng,
     )
     .unwrap();
-    pkg[at..at + 8].fill(0xFF);
-    let outsider = BallotEnvelope::sign(pkg, &c.outsider, &mut c.f.rng).unwrap();
+    // Signed before the body is broken: a non-canonical package has no digest to sign.
+    let mut outsider = BallotEnvelope::sign(&c.params, pkg, &c.outsider, &mut c.f.rng).unwrap();
+    outsider.package[at..at + 8].fill(0xFF);
     assert_eq!(
-        check_envelope(&c.params, Some(&c.census), c.validator, &outsider),
+        check_envelope(
+            &c.params,
+            Some(&c.census),
+            c.validator,
+            &outsider,
+            PackageForm::Full
+        ),
         Err(AdmissionError::NotInCensus)
     );
 }
@@ -305,13 +373,14 @@ fn a_batch_over_the_byte_limit_is_refused() {
             &c.params,
             Some(&c.census),
             None,
-            std::slice::from_ref(&at_limit)
+            std::slice::from_ref(&at_limit),
+            PackageForm::Full
         ),
         Err(BatchCheckError::Refused { position: 0, .. })
     ));
     let over = junk_envelope(MAX_BATCH_BYTES - base + 1);
     assert_eq!(
-        check_batch(&c.params, Some(&c.census), None, &[over]),
+        check_batch(&c.params, Some(&c.census), None, &[over], PackageForm::Full),
         Err(BatchCheckError::TooLarge {
             bytes: MAX_BATCH_BYTES + 1
         })
@@ -321,9 +390,12 @@ fn a_batch_over_the_byte_limit_is_refused() {
 #[test]
 fn check_batch_digests_returns_the_package_digests_in_order() {
     use wardens_protocol::admission::check_batch_digests;
-    use wardens_protocol::package::pkg_digest;
+    use wardens_protocol::package::full_pkg_digest;
     let c = case(false);
-    let d = check_batch_digests(&c.params, Some(&c.census), None, &c.envs).unwrap();
-    let want: Vec<_> = c.envs.iter().map(|e| pkg_digest(&e.package)).collect();
+    let d =
+        check_batch_digests(&c.params, Some(&c.census), None, &c.envs, PackageForm::Full).unwrap();
+    let want: Vec<_> = (c.envs.iter())
+        .map(|e| full_pkg_digest(&c.params, &e.package).unwrap())
+        .collect();
     assert_eq!(d, want);
 }

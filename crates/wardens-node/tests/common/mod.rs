@@ -13,14 +13,15 @@ use wardens_crypto::lattice::{Matrix, OpeningSum};
 use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_node::{Node, NodeTimeouts};
 use wardens_protocol::batch::{
-    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
+    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::complaint::{ComplaintVerifier, Ready};
 use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintProver, lookup_in};
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::package::{
-    BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package,
+    BallotEnvelope, Package, PackageLayout, build_package, check_full_share, full_pkg_digest,
+    parse_full_package,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, SignedClose,
@@ -288,7 +289,10 @@ impl Election {
             .iter()
             .find(|v| named == Some(voter_id(v.public_key().as_bytes()).as_slice()))
         {
-            Some(v) => BallotEnvelope::sign(pkg.to_vec(), v, &mut rng(pkg.len() as u64)).unwrap(),
+            Some(v) => {
+                BallotEnvelope::sign(&self.params, pkg.to_vec(), v, &mut rng(pkg.len() as u64))
+                    .unwrap()
+            }
             None => BallotEnvelope {
                 version: wardens_protocol::package::ENVELOPE_VERSION,
                 package: pkg.to_vec(),
@@ -361,8 +365,8 @@ impl Election {
         let dk = KemDecapsKey::from_seed(seed);
         let mut sum = OpeningSum::new(usize::from(self.params.num_fields));
         for p in packages {
-            let pkg = parse_package(&self.params, p).unwrap();
-            let o = check_share(&self.params, &self.matrix, index, &dk, &pkg).unwrap();
+            let pkg = parse_full_package(&self.params, p).unwrap();
+            let o = check_full_share(&self.params, &self.matrix, index, &dk, &pkg).unwrap();
             sum.add(&o).unwrap();
         }
         sum
@@ -372,7 +376,8 @@ impl Election {
     pub fn commitment_sums(&self, packages: &[Vec<u8>]) -> CommitmentSums {
         let mut sums = CommitmentSums::new(&self.params);
         for p in packages {
-            sums.add(&parse_package(&self.params, p).unwrap()).unwrap();
+            sums.add(&parse_full_package(&self.params, p).unwrap())
+                .unwrap();
         }
         sums
     }
@@ -381,6 +386,17 @@ impl Election {
         ExclusionReport::create(self.eid(), index, head, bad, &self.sk(index), &mut rng(99))
             .unwrap()
     }
+}
+
+/// `pkgDigest` of a full-form package the tests built; bytes that are no package (junk offers)
+/// get the digest of their raw bytes.
+pub fn digest_in(params: &ElectionParams, pkg: &[u8]) -> Digest {
+    full_pkg_digest(params, pkg).unwrap_or_else(|_| wardens_protocol::package::pkg_digest(pkg))
+}
+
+/// [`digest_in`] of each package.
+pub fn digests_in(params: &ElectionParams, packages: &[Vec<u8>]) -> Vec<Digest> {
+    packages.iter().map(|p| digest_in(params, p)).collect()
 }
 
 /// Flips one byte of `ct_index` (bad KEM ciphertext toward that warden only).
@@ -496,6 +512,11 @@ impl Harness {
         }
     }
 
+    /// `pkgDigest` of a package built for this election.
+    pub fn digest(&self, pkg: &[u8]) -> Digest {
+        digest_in(&self.e.params, pkg)
+    }
+
     pub fn db(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.dir.join(wardens_node::DB_FILE)).unwrap()
     }
@@ -572,7 +593,7 @@ impl Harness {
             election_id: self.e.eid(),
             batch_no: n,
             prev_head: prev,
-            d_b: batch_digest(&self.e.eid(), &package_digests(&packages)),
+            d_b: batch_digest(&self.e.eid(), &digests_in(&self.e.params, &packages)),
             envelopes,
         }
     }
@@ -586,7 +607,7 @@ impl Harness {
     ) -> LogEntryInfo {
         let n = self.committed.len() as u32;
         let k = packages.len() as u32;
-        let d_b = batch_digest(&self.e.eid(), &package_digests(&packages));
+        let d_b = batch_digest(&self.e.eid(), &digests_in(&self.e.params, &packages));
         for &i in signers {
             acks.push(self.e.ack(i, n, &self.head, &d_b, k));
         }
@@ -753,7 +774,7 @@ impl Harness {
                         batch_no: n as u32,
                         position: pos as u32,
                         voter_id: p[33..65].try_into().unwrap(),
-                        digest: wardens_protocol::package::pkg_digest(p),
+                        digest: digest_in(&self.e.params, p),
                         cast_at: wardens_protocol::package::header_cast_at(p).unwrap(),
                     },
                     p.clone(),

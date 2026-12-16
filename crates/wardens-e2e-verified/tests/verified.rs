@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{
-    Cluster, Edit, Election, Setup, build_ballots, build_edited_ballots, expected_tally, timeouts,
-    wait_until,
+    Cluster, Edit, Election, Setup, build_ballots, build_edited_ballots, built, expected_tally,
+    receipt, served, timeouts, wait_until,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -32,7 +32,7 @@ use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::{
     BallotEnvelope, CAST_AT_RANGE, Package, PackageLayout, PackageWitness,
-    build_package_with_witness, parse_package, pkg_digest,
+    build_package_with_witness,
 };
 use wardens_protocol::params::{ElectionParams, voter_id};
 use wardens_protocol::state::ElectionState;
@@ -280,7 +280,7 @@ async fn verified_tally_and_voter_receipts() {
     // Each voter's last envelope is counted, the two overwritten ones are not.
     let mut last = vec![None; n];
     for ((i, _), env) in ballots.iter().zip(&envelopes) {
-        last[*i] = Some(pkg_digest(&env.package));
+        last[*i] = Some(receipt(&e, &env.package));
     }
     for (i, receipt) in last.iter().enumerate() {
         let counted = check(&receipt.expect("voted")).expect("counted");
@@ -288,7 +288,7 @@ async fn verified_tally_and_voter_receipts() {
     }
     for overwritten in [3, 8] {
         assert_eq!(
-            check(&pkg_digest(&envelopes[overwritten].package)),
+            check(&receipt(&e, &envelopes[overwritten].package)),
             Err(ReceiptError::NotCounted(NotCounted::Superseded))
         );
     }
@@ -389,7 +389,7 @@ async fn verified_every_theta_subset_gives_the_result() {
     let packages: Vec<_> = (counted.iter())
         .map(|lp| {
             let (_, bytes) = (logged.iter().find(|(l, _)| l == lp)).expect("logged");
-            parse_package(p, bytes).expect("package")
+            served(&e, bytes)
         })
         .collect();
     let sums_of = |pkgs: &[Package]| {
@@ -664,7 +664,7 @@ async fn verified_replayed_package_is_refused() {
     // Both the replayed package and the re-vote carry valid proofs: the refusal is the replay rule.
     let audit = auditor(&e);
     for env in [&envelopes[0], &envelopes[3]] {
-        let pkg = parse_package(&e.policy.wardens, &env.package).expect("package");
+        let pkg = built(&e, &env.package);
         let w = e.weight_of(&pkg.voter_id);
         (audit.check(&e.policy.wardens, &pkg, w, env.validity_proof.as_deref()))
             .expect("valid proof");
@@ -697,10 +697,15 @@ async fn verified_swapped_ciphertext_is_refused_at_admission() {
     let mut relayed = honest[0].clone();
     relayed.package[r.clone()].copy_from_slice(&honest[1].package[r]);
     assert_ne!(relayed.package, honest[0].package);
-    let mut signed =
-        BallotEnvelope::sign(relayed.package.clone(), &e.voters[0].sk, &mut rng).expect("sign");
+    let mut signed = BallotEnvelope::sign(
+        &e.policy.wardens,
+        relayed.package.clone(),
+        &e.voters[0].sk,
+        &mut rng,
+    )
+    .expect("sign");
     signed.validity_proof = relayed.validity_proof.clone();
-    let pkg = parse_package(&e.policy.wardens, &signed.package).expect("package");
+    let pkg = built(&e, &signed.package);
     let proof = signed.validity_proof.as_deref().expect("proof");
     assert!(e.circuit.verify(&pkg, e.voters[0].weight, proof).is_err());
     assert_eq!(
@@ -837,7 +842,7 @@ async fn verified_bad_ciphertexts_are_rejected_at_admission_by_proven_complaints
     );
     let audit_v = auditor(&e);
     for env in &bad {
-        let pkg = parse_package(&e.policy.wardens, &env.package).expect("package");
+        let pkg = built(&e, &env.package);
         let w = e.weight_of(&pkg.voter_id);
         (audit_v.check(&e.policy.wardens, &pkg, w, env.validity_proof.as_deref()))
             .expect("valid proof");
@@ -857,14 +862,14 @@ async fn verified_bad_ciphertexts_are_rejected_at_admission_by_proven_complaints
     assert!(r.refused.is_empty());
     let mut held = r.quarantined.clone();
     held.sort_unstable();
-    let mut want: Vec<Digest> = bad.iter().map(|b| pkg_digest(&b.package)).collect();
+    let mut want: Vec<Digest> = bad.iter().map(|b| receipt(&e, &b.package)).collect();
     want.sort_unstable();
     assert_eq!(held, want);
 
     let t = Instant::now();
     let cv = WardensComplaintVerifier;
     for ((env, at), malformed) in bad.iter().zip(targets).zip(malformed) {
-        let d = pkg_digest(&env.package);
+        let d = receipt(&e, &env.package);
         let (index, proof) = wait_status(&c, &e, &d, "rejected during voting", |s| match s {
             PackageStatus::Rejected { index, proof } => Some((index, proof)),
             _ => None,
@@ -909,7 +914,7 @@ async fn verified_bad_ciphertexts_are_rejected_at_admission_by_proven_complaints
         verify_ballot_counted(
             &c.trusted,
             &e.policy.wardens,
-            &pkg_digest(receipt),
+            &common::receipt(&e, receipt),
             &data,
             &cv,
             validator,
@@ -965,7 +970,7 @@ async fn exclude_by_catch_up(
         .await
         .expect("fetch");
     let req = data.evidence.request.as_ref().expect("freeze request");
-    let digests: Vec<Digest> = bad.iter().map(|b| pkg_digest(&b.package)).collect();
+    let digests: Vec<Digest> = bad.iter().map(|b| receipt(e, &b.package)).collect();
     let mut x = digests.clone();
     x.sort_unstable();
     assert_eq!(req.set.excluded, x);
@@ -983,7 +988,7 @@ async fn exclude_by_catch_up(
         verify_ballot_counted(
             &c.trusted,
             &e.policy.wardens,
-            &pkg_digest(receipt),
+            &common::receipt(e, receipt),
             &data,
             &WardensComplaintVerifier,
             None,
@@ -1044,7 +1049,7 @@ async fn verified_bad_t0_gets_a_seed_claim_and_is_excluded() {
     });
     let honest_seed = *w.seeds[usize::from(OFFLINE) - 1];
     foreign_t0(&e, &[OFFLINE])(&mut bytes, &mut w, &mut rng);
-    let pkg = parse_package(&p.wardens, &bytes).expect("package");
+    let pkg = built(&e, &bytes);
     let proof = tokio::task::block_in_place(|| {
         let cfg = ProverConfig::from_os().expect("prover config");
         e.circuit.prove(&cfg, &pkg, &w, v.weight).expect("proof")
@@ -1067,7 +1072,7 @@ async fn verified_bad_t0_gets_a_seed_claim_and_is_excluded() {
     let t0_5 = &pkg.commitments[usize::from(OFFLINE) - 1].t0;
     assert!(opens(matrix, &w.seeds[usize::from(OFFLINE) - 1], t0_5));
     assert!(!opens(matrix, &honest_seed, t0_5));
-    let mut env = BallotEnvelope::sign(bytes, &v.sk, &mut rng).expect("sign");
+    let mut env = BallotEnvelope::sign(&p.wardens, bytes, &v.sk, &mut rng).expect("sign");
     env.validity_proof = Some(proof);
 
     let (blobs, _, _) =
@@ -1106,7 +1111,7 @@ async fn verified_malformed_ciphertext_is_excluded() {
             &e.id(),
             &c.trusted,
             &e.policy.wardens,
-            &pkg_digest(&env.package),
+            &receipt(&e, &env.package),
             &cv,
             None,
         )
@@ -1119,7 +1124,7 @@ async fn verified_malformed_ciphertext_is_excluded() {
         }
     }
     // The malformed claim's proof moved to the other excluded package fails.
-    let [da, db] = [0, 1].map(|k| pkg_digest(&bad[k].package));
+    let [da, db] = [0, 1].map(|k| receipt(&e, &bad[k].package));
     let mut held = data.clone();
     held.evidence
         .complaints
@@ -1127,7 +1132,7 @@ async fn verified_malformed_ciphertext_is_excluded() {
     let check = verify_ballot_counted(
         &c.trusted,
         &e.policy.wardens,
-        &pkg_digest(&honest[0].package),
+        &receipt(&e, &honest[0].package),
         &held,
         &cv,
         None,
@@ -1161,7 +1166,7 @@ async fn verified_copied_ciphertext_is_excluded_and_the_victim_counted() {
         panic!("a seed claim")
     };
     let p = &e.policy.wardens;
-    let victim_pkg = parse_package(p, &victim.package).expect("package");
+    let victim_pkg = built(&e, &victim.package);
     let k = usize::from(OFFLINE) - 1;
     assert!(!opens(
         e.circuit.matrix(),
@@ -1176,7 +1181,7 @@ async fn verified_copied_ciphertext_is_excluded_and_the_victim_counted() {
         &e.id(),
         &c.trusted,
         p,
-        &pkg_digest(&victim.package),
+        &receipt(&e, &victim.package),
         &cv,
         None,
     )
@@ -1261,7 +1266,7 @@ async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
     let e = (c.create_election(&mut rng, THETA, mode(), MAX_WEIGHT, &WEIGHTS[..4])).await;
     let ballots = first_votes(4);
     let envelopes = envelopes(&e, &ballots, 900);
-    let d0 = pkg_digest(&envelopes[0].package);
+    let d0 = receipt(&e, &envelopes[0].package);
     let r = c.submit(&e, envelopes.clone()).await;
     assert_eq!(r.quarantined, vec![d0]);
     assert_eq!(r.certificate.k, 3);
@@ -1302,10 +1307,9 @@ async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
 
 /// The honest package warden `liar` listed, by its recorded ctx.
 fn listed<'a>(e: &Election, envelopes: &'a [BallotEnvelope], ctx: &Digest) -> &'a BallotEnvelope {
-    let p = &e.policy.wardens;
     (envelopes.iter())
         .find(|env| {
-            let pkg = parse_package(p, &env.package).expect("package");
+            let pkg = built(e, &env.package);
             complaint_inputs(1, &pkg).expect("inputs").1 == *ctx
         })
         .expect("the listed package is an honest one")
@@ -1353,7 +1357,7 @@ async fn verified_forged_complaint_is_refused() {
     assert_relabelled(&e, LIAR, &forged);
     assert_liar_left_out(&c, &e, LIAR).await;
     let ctx = forged.lock().expect("slot").as_ref().expect("forged").1;
-    let receipt = pkg_digest(&listed(&e, &envelopes, &ctx).package);
+    let receipt = receipt(&e, &listed(&e, &envelopes, &ctx).package);
     let counted = verify_ballot_counted_online(
         &c.client,
         &e.id(),
@@ -1400,7 +1404,7 @@ async fn verified_false_complaint_is_refused_and_the_ballot_counted() {
     };
     let env = listed(&e, &envelopes, &ctx);
     let (p, matrix) = (&e.policy.wardens, e.circuit.matrix());
-    let pkg = parse_package(p, &env.package).expect("package");
+    let pkg = built(&e, &env.package);
     let ek = e.keys.eks[usize::from(LIAR) - 1].to_bytes();
     let cv = WardensComplaintVerifier;
     cv.verify(p, LIAR, &ek, &ct, &ctx, &claim, &proof)
@@ -1409,16 +1413,16 @@ async fn verified_false_complaint_is_refused_and_the_ballot_counted() {
         let ek = e.keys.eks[usize::from(index) - 1].to_bytes();
         verify_complaint(Some(&cv), p, matrix, index, &ek, &pkg, blob)
     };
-    let blob = encode_complaint(&claim, &proof);
+    let blob = encode_complaint(&claim, &ct, &proof);
     assert_eq!(verify(LIAR, &blob), Err(ComplaintError::Opens));
-    let malformed = encode_complaint(&ComplaintClaim::Malformed, &proof);
+    let malformed = encode_complaint(&ComplaintClaim::Malformed, &ct, &proof);
     assert!(matches!(
         verify(LIAR, &malformed),
         Err(ComplaintError::Invalid(_))
     ));
     let mut other = seed;
     other[0] ^= 1;
-    let other = encode_complaint(&ComplaintClaim::Seed(other), &proof);
+    let other = encode_complaint(&ComplaintClaim::Seed(other), &ct, &proof);
     assert!(matches!(
         verify(LIAR, &other),
         Err(ComplaintError::Invalid(_))
@@ -1430,7 +1434,7 @@ async fn verified_false_complaint_is_refused_and_the_ballot_counted() {
         &e.id(),
         &c.trusted,
         p,
-        &pkg_digest(&env.package),
+        &receipt(&e, &env.package),
         &cv,
         None,
     )
@@ -1464,7 +1468,8 @@ async fn verified_proof_from_another_election_is_refused() {
     // B may start a second after A: keep the relabelled cast_at in B's window, so only the proof
     // can refuse it.
     bytes[CAST_AT_RANGE].copy_from_slice(&b.policy.wardens.start.to_le_bytes());
-    let mut relabelled = BallotEnvelope::sign(bytes, &bv.sk, &mut rng).expect("sign");
+    let mut relabelled =
+        BallotEnvelope::sign(&b.policy.wardens, bytes, &bv.sk, &mut rng).expect("sign");
     relabelled.validity_proof = from_a[0].validity_proof.clone();
     for (what, env) in [
         ("A's proof", a_proof),
@@ -1494,7 +1499,7 @@ async fn verified_proof_from_another_election_is_refused() {
             &mut rng,
         )
         .expect("package");
-        let pkg = parse_package(&p.wardens, &bytes).expect("package");
+        let pkg = built(&b, &bytes);
         let cfg = ProverConfig::from_os().expect("prover config");
         b.circuit.prove(&cfg, &pkg, &w, bv.weight)
     });
@@ -1554,7 +1559,8 @@ async fn verified_csp_weighted_voters() {
     let mut rng = StdRng::seed_from_u64(0xC5_02);
     let mut bytes = envelopes[0].package.clone();
     bytes[97..105].copy_from_slice(&over.to_le_bytes());
-    let mut heavy = BallotEnvelope::sign(bytes, &e.voters[0].sk, &mut rng).expect("sign");
+    let mut heavy =
+        BallotEnvelope::sign(&e.policy.wardens, bytes, &e.voters[0].sk, &mut rng).expect("sign");
     heavy.validity_proof = envelopes[0].validity_proof.clone();
     heavy.csp_sig = Some(e.credential(0, over));
     assert_eq!(

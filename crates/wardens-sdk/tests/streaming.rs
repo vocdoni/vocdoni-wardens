@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::*;
 use wardens_crypto::Fp;
 use wardens_protocol::error::CustodyError;
-use wardens_protocol::package::pkg_digest;
+use wardens_protocol::package::full_pkg_digest;
 use wardens_protocol::tally::{ExclusionReport, ExclusionSet};
 use wardens_protocol::wire::{BatchPackagesResponse, encode, routes};
 use wardens_sdk::{
@@ -107,7 +107,7 @@ async fn a_batch_served_differently_the_second_time_is_refused() {
 fn a_superseded_package_in_the_exclusion_set_is_not_subtracted() {
     let e = election();
     let mut d: ElectionData = e.data.clone();
-    let superseded = pkg_digest(&e.batch_packages[0][1]);
+    let superseded = full_pkg_digest(&e.params, &e.batch_packages[0][1]).unwrap();
     assert!(!e.counted.iter().any(|c| c.digest == superseded));
     let head = d.manifest.manifest_head;
     let old = &d.exclusions.frozen_reports[0];

@@ -13,7 +13,7 @@ use wardens_protocol::complaint_testing::TagComplaintProver;
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::parse_full_package;
 use wardens_protocol::tally::{CommitmentSums, ExclusionSet, LoggedPackage, counted_set};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
@@ -63,12 +63,13 @@ fn sim_ready(h: &Harness, index: u8, positions: &[usize]) -> Ready {
     let mut proofs = Vec::new();
     for &pos in positions {
         let (lp, bytes) = &logged[pos];
-        let pkg = parse_package(&h.e.params, bytes).unwrap();
-        let (ct, ctx, _) = complaint_inputs(index, &pkg).unwrap();
+        let pkg = parse_full_package(&h.e.params, bytes).unwrap();
+        let (_, ctx, _) = complaint_inputs(index, &pkg).unwrap();
+        let ct = pkg.ct(index).unwrap();
         let (claim, tag) = TagComplaintProver
             .prove(&h.e.params, index, h.e.seed(index), &ek, ct, &ctx)
             .unwrap();
-        let proof = encode_complaint(&claim, &tag);
+        let proof = encode_complaint(&claim, ct, &tag);
         entries.push(ReadyEntry {
             digest: lp.digest,
             proof_digest: complaint_digest(&proof),
@@ -109,7 +110,7 @@ fn request(h: &Harness, readys: Vec<Ready>) -> FreezeRequest {
     let mut sums = CommitmentSums::new(&h.e.params);
     for c in &counted {
         let (_, bytes) = logged.iter().find(|(p, _)| p == c).unwrap();
-        sums.add(&parse_package(&h.e.params, bytes).unwrap())
+        sums.add(&parse_full_package(&h.e.params, bytes).unwrap())
             .unwrap();
     }
     FreezeRequest {
@@ -169,7 +170,7 @@ async fn the_ready_lists_unopenable_final_packages_with_valid_complaints() {
             .find(|(p, _)| p.digest == *d)
             .unwrap()
             .1;
-        let pkg = parse_package(&h.e.params, bytes).unwrap();
+        let pkg = parse_full_package(&h.e.params, bytes).unwrap();
         let proof = h.hub.with(|s| s.complaints[&(1, *d)].clone());
         wardens_protocol::complaint::verify_complaint(
             Some(verifier.as_ref()),

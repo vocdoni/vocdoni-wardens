@@ -312,7 +312,7 @@ fn envelope_encodes_its_version_first() {
         csp_sig: None,
     };
     let bytes = encode(&env).unwrap();
-    assert_eq!(bytes[0], 1);
+    assert_eq!(bytes[0], 2);
     assert!(bytes.len() <= envelope_bytes(&env));
     let without = envelope_bytes(&env);
     env.csp_sig = Some(vec![4; USER_SIG_LEN]);

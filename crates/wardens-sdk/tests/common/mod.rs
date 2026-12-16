@@ -10,15 +10,15 @@ use rand::rngs::ChaCha20Rng;
 use wardens_crypto::lattice::{Matrix, OpeningSum};
 use wardens_crypto::{Digest, Fp, KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey, share};
 use wardens_protocol::batch::{
-    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
+    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::{
-    BallotEnvelope, Package, PackageLayout, build_package, build_package_from_shares, check_share,
-    parse_package, pkg_digest,
+    BallotEnvelope, FullPackage, PackageLayout, build_package, build_package_from_shares,
+    check_full_share, full_pkg_digest, parse_full_package,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, PARAMS_VERSION, TrustedWardens, census_root,
@@ -131,25 +131,47 @@ pub fn opening_sum(
     matrix: &Matrix,
     seed: &KemSeed,
     index: u8,
-    pkgs: &[Package],
+    pkgs: &[FullPackage],
 ) -> OpeningSum {
     let dk = KemDecapsKey::from_seed(seed);
     let mut sum = OpeningSum::new(usize::from(params.num_fields));
     for p in pkgs {
-        sum.add(&check_share(params, matrix, index, &dk, p).unwrap())
+        sum.add(&check_full_share(params, matrix, index, &dk, p).unwrap())
             .unwrap();
     }
     sum
 }
 
 /// The parsed packages of `e`'s counted set.
-pub fn counted_packages(e: &Election) -> Vec<Package> {
+pub fn counted_packages(e: &Election) -> Vec<FullPackage> {
     e.counted
         .iter()
         .map(|c| {
             let bytes = &e.batch_packages[c.batch_no as usize][c.position as usize];
-            parse_package(&e.params, bytes).unwrap()
+            parse_full_package(&e.params, bytes).unwrap()
         })
+        .collect()
+}
+
+/// The packages of batch `n` as the hub serves them.
+pub fn served_packages(e: &Election, n: usize) -> Vec<Vec<u8>> {
+    e.data.batches[n]
+        .iter()
+        .map(|x| x.package.clone())
+        .collect()
+}
+
+/// The public forms of full-form `packages`.
+pub fn public_of(params: &ElectionParams, packages: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    (packages.iter())
+        .map(|p| wardens_protocol::package::public_form(params, p).unwrap())
+        .collect()
+}
+
+/// `pkgDigest` of each of the full-form `packages`.
+pub fn digests_of(params: &ElectionParams, packages: &[Vec<u8>]) -> Vec<Digest> {
+    (packages.iter())
+        .map(|p| full_pkg_digest(params, p).unwrap())
         .collect()
 }
 
@@ -356,7 +378,7 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
     let mut head = verified.genesis;
     for (n, pkgs) in batch_packages.iter().enumerate() {
         let n = n as u32;
-        let d_b = batch_digest(&params.election_id, &package_digests(pkgs));
+        let d_b = batch_digest(&params.election_id, &digests_of(&params, pkgs));
         let k = pkgs.len() as u32;
         // Acks from wardens 1 and 2 (q = 2) in batch 0, from all three in batch 1.
         let signers: Vec<u8> = if n == 0 { vec![1, 2] } else { vec![1, 2, 3] };
@@ -407,9 +429,9 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
         let mut bad = Vec::new();
         for pkgs in &batch_packages {
             for p in pkgs {
-                let pkg = parse_package(&params, p).unwrap();
-                if check_share(&params, &matrix, i, &dks[usize::from(i) - 1], &pkg).is_err() {
-                    bad.push(pkg_digest(p));
+                let pkg = parse_full_package(&params, p).unwrap();
+                if check_full_share(&params, &matrix, i, &dks[usize::from(i) - 1], &pkg).is_err() {
+                    bad.push(pkg.digest());
                 }
             }
         }
@@ -431,12 +453,12 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
     let mut logged = Vec::new();
     for (b, pkgs) in batch_packages.iter().enumerate() {
         for (pos, p) in pkgs.iter().enumerate() {
-            let pkg = parse_package(&params, p).unwrap();
+            let pkg = parse_full_package(&params, p).unwrap();
             logged.push(LoggedPackage {
                 batch_no: b as u32,
                 position: pos as u32,
                 voter_id: pkg.voter_id,
-                digest: pkg_digest(p),
+                digest: pkg.digest(),
                 cast_at: pkg.cast_at,
             });
         }
@@ -447,11 +469,11 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
     // voter 3 [9, 10] (field 0 is 1009 with `OverMax`).
     let over = last.excess();
     let expected_tally = vec![1 + 7 + 9 + over, 2 + 8 + 10];
-    let pkgs: Vec<Package> = counted
+    let pkgs: Vec<FullPackage> = counted
         .iter()
         .map(|lp| {
             let bytes = &batch_packages[lp.batch_no as usize][lp.position as usize];
-            parse_package(&params, bytes).unwrap()
+            parse_full_package(&params, bytes).unwrap()
         })
         .collect();
     let mut partials = Vec::new();
@@ -499,7 +521,7 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
         .map(|pkgs| {
             pkgs.iter()
                 .map(|p| {
-                    let mut env = signed_by_its_voter(&voters, p, &mut sr);
+                    let mut env = signed_by_its_voter(&params, &voters, p, &mut sr);
                     if let Some(csp) = &csp {
                         let vid: [u8; 32] = p[33..65].try_into().unwrap();
                         let tuple = credential_tuple(&params.election_id, &vid, 1);
@@ -550,6 +572,7 @@ pub fn envelopes(e: &Election, batch: usize) -> Vec<BallotEnvelope> {
 
 /// `package` signed by the voter its header names.
 fn signed_by_its_voter(
+    params: &ElectionParams,
     voters: &[UserSigningKey],
     package: &[u8],
     r: &mut rand::rngs::ChaCha20Rng,
@@ -558,7 +581,7 @@ fn signed_by_its_voter(
         .iter()
         .find(|v| voter_id(v.public_key().as_bytes()).as_slice() == &package[33..65])
         .expect("a census voter");
-    BallotEnvelope::sign(package.to_vec(), v, r).unwrap()
+    BallotEnvelope::sign(params, package.to_vec(), v, r).unwrap()
 }
 
 pub fn distinct(xs: &[[u8; 32]]) -> bool {

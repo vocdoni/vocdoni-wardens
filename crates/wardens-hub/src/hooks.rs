@@ -46,7 +46,6 @@ pub(crate) fn attack_freeze(
 ) -> wardens_protocol::freeze::FreezeRequest {
     use std::collections::BTreeMap;
     use wardens_protocol::freeze::counted_set_digest;
-    use wardens_protocol::package::parse_package;
     use wardens_protocol::tally::{CommitmentSums, ExclusionSet, LoggedPackage, counted_set};
     let eid = params.election_id;
     let log: Vec<LoggedPackage> = logged.iter().map(|(p, _)| *p).collect();
@@ -54,7 +53,7 @@ pub(crate) fn attack_freeze(
     let sums_of = |counted: &[LoggedPackage]| {
         let mut sums = CommitmentSums::new(params);
         for (_, bytes) in logged.iter().filter(|(p, _)| counted.contains(p)) {
-            if let Ok(pkg) = parse_package(params, bytes) {
+            if let Ok(pkg) = crate::store::parse_logged(params, bytes) {
                 let _ = sums.add(&pkg);
             }
         }

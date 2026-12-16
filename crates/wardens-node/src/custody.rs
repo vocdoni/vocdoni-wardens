@@ -8,10 +8,9 @@ use wardens_crypto::{Digest, os_rng};
 use wardens_crypto::KemDecapsKey;
 use wardens_crypto::hash::HashStream;
 use wardens_protocol::admission::{BatchCheckError, check_batch_known, check_cast_at};
-use wardens_protocol::batch::{
-    CustodyAck, CustodyNack, batch_digest, log_head_next, package_digests,
-};
-use wardens_protocol::package::{BallotEnvelope, header_cast_at, pkg_digest};
+use wardens_protocol::batch::{CustodyAck, CustodyNack, batch_digest, log_head_next};
+use wardens_protocol::package::{BallotEnvelope, header_cast_at, pkg_digest_of};
+use wardens_protocol::params::ElectionParams;
 use wardens_protocol::tags;
 use wardens_protocol::validator::MAX_PROOF_THREADS;
 use wardens_protocol::wire::{
@@ -39,9 +38,25 @@ fn nonce_of(bytes: &[u8]) -> Option<[u8; 32]> {
     bytes.get(65..97).and_then(|s| <[u8; 32]>::try_from(s).ok())
 }
 
-/// Package rows with `pkgDigest` recomputed from the bytes.
-pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageRow>) {
-    let digests = package_digests(&packages);
+/// `pkgDigest` of each package of an offer or a caught-up batch, recomputed from its bytes;
+/// `None` if one does not parse.
+pub(crate) fn offered_digests(
+    params: &ElectionParams,
+    envelopes: &[BallotEnvelope],
+) -> Option<Vec<Digest>> {
+    (envelopes.iter())
+        .map(|e| pkg_digest_of(params, crate::OFFER_FORM, &e.package).ok())
+        .collect()
+}
+
+/// Package rows with `pkgDigest` recomputed from the bytes; `None` if one does not parse.
+pub(crate) fn package_rows(
+    params: &ElectionParams,
+    packages: Vec<Vec<u8>>,
+) -> Option<(Vec<Digest>, Vec<PackageRow>)> {
+    let digests = (packages.iter())
+        .map(|p| pkg_digest_of(params, crate::OFFER_FORM, p).ok())
+        .collect::<Option<Vec<Digest>>>()?;
     let rows = packages
         .into_iter()
         .zip(&digests)
@@ -53,7 +68,7 @@ pub(crate) fn package_rows(packages: Vec<Vec<u8>>) -> (Vec<Digest>, Vec<PackageR
             bytes,
         })
         .collect();
-    (digests, rows)
+    Some((digests, rows))
 }
 
 /// What the last offer of an election's pending batch `(batch_no, prev_head)` passed, so a
@@ -268,9 +283,10 @@ impl<A: HubApi> Node<A> {
             .filter(|k| *k >= 1)
             .ok_or_else(|| refused(ErrorCode::BadRequest, "empty batch"))?;
         let envelopes = if late {
+            let p = row.params.clone();
             let (envelopes, digests) = blocking(move || {
-                let digests: Vec<Digest> =
-                    envelopes.iter().map(|e| pkg_digest(&e.package)).collect();
+                let digests = offered_digests(&p, &envelopes)
+                    .ok_or_else(|| refused(ErrorCode::BadRequest, "malformed package"))?;
                 Ok((envelopes, digests))
             })
             .await?;
@@ -356,10 +372,11 @@ impl<A: HubApi> Node<A> {
             .filter(|a| (a.prev_head, a.k) == (prev_head, k));
         let envelopes = match stored {
             Some(ack) => {
+                let p = row.params.clone();
                 let (same, envelopes) = blocking(move || {
-                    let digests: Vec<Digest> =
-                        envelopes.iter().map(|e| pkg_digest(&e.package)).collect();
-                    Ok((batch_digest(&eid, &digests) == d_b, envelopes))
+                    let same = offered_digests(&p, &envelopes)
+                        .is_some_and(|d| batch_digest(&eid, &d) == d_b);
+                    Ok((same, envelopes))
                 })
                 .await?;
                 if same {
@@ -390,6 +407,7 @@ impl<A: HubApi> Node<A> {
                 census.as_ref(),
                 core.validator.as_deref(),
                 &envelopes,
+                crate::OFFER_FORM,
                 &known,
             )
             .and_then(|()| cast_at_not_ahead(&envelopes, now))
@@ -397,7 +415,9 @@ impl<A: HubApi> Node<A> {
                 core.metrics.batch_refused();
                 refused(ErrorCode::BatchRejected, &e.to_string())
             })?;
-            let (digests, rows) = package_rows(envelopes.into_iter().map(|e| e.package).collect());
+            let (digests, rows) =
+                package_rows(&params, envelopes.into_iter().map(|e| e.package).collect())
+                    .ok_or_else(|| refused(ErrorCode::BadRequest, "malformed package"))?;
             if batch_digest(&eid, &digests) != d_b {
                 return Err(refused(
                     ErrorCode::BadRequest,

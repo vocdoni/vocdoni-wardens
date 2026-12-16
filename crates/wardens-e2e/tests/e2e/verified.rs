@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
-use wardens_protocol::package::pkg_digest;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::{AdmissionError, ErrorCode, SubmitBatch};
@@ -276,7 +275,7 @@ async fn verified_one_valid_complaint_excludes() {
     let mut ballots = build_ballots(&e.keys, &honest).await;
     let two = build_corrupt_ballot(&e.keys, 10, vec![1], vec![1, 2]).await;
     let three = build_corrupt_ballot(&e.keys, 11, vec![1], vec![3, 4, 5]).await;
-    let mut x = vec![pkg_digest(&two.package), pkg_digest(&three.package)];
+    let mut x = vec![digest_of(&two.package), digest_of(&three.package)];
     x.sort();
     ballots.push(two);
     ballots.push(three);

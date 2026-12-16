@@ -200,7 +200,7 @@ async fn ac_e13c_hub_killed_after_first_exclusion_push_serves_same_digest() {
     let mut ballots = build_ballots(&e.keys, &votes[..9]).await;
     // Voter 9's ciphertext is corrupted toward warden 3 only: its late report names it.
     let bad = build_corrupt_ballot(&e.keys, 9, vec![1], vec![3]).await;
-    let bad_digest = pkg_digest(&bad.package);
+    let bad_digest = digest_of(&bad.package);
     ballots.push(bad);
     c.submit(&e, ballots).await;
 

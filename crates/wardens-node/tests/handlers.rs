@@ -8,7 +8,7 @@ use wardens_crypto::{KemDecapsKey, KemSeed};
 use wardens_protocol::ceremony::seed_commit;
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::counted_set_digest;
-use wardens_protocol::package::{parse_package, pkg_digest};
+use wardens_protocol::package::parse_full_package;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -38,9 +38,10 @@ fn status_counts(h: &Harness) -> (i64, i64, i64) {
 /// Shares and K_i the node recovers for `pkg` (computed here from its seed file).
 fn node_secrets_for(e: &Election, seed: &[u8; 64], pkg: &[u8]) -> (Vec<u8>, [u8; 32]) {
     let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(seed));
-    let p = parse_package(&e.params, pkg).unwrap();
+    let p = parse_full_package(&e.params, pkg).unwrap();
     let k = dk.decaps(&p.cts[0]);
-    let opening = wardens_protocol::package::check_share(&e.params, &e.matrix, 1, &dk, &p).unwrap();
+    let opening =
+        wardens_protocol::package::check_full_share(&e.params, &e.matrix, 1, &dk, &p).unwrap();
     let bytes = opening.s.iter().flat_map(|s| s.to_le_bytes()).collect();
     (bytes, *k.as_bytes())
 }
@@ -405,7 +406,7 @@ async fn tally_start_reports_bad_transport_packages() {
     let ok = h.ballot(2, &[1]);
     let t0_here = h.bad_t0_ballot(3, &[1], 1);
     let t0_elsewhere = h.bad_t0_ballot(4, &[1], 2);
-    parse_package(&h.e.params, &t0_here).expect("an altered t0 still parses");
+    parse_full_package(&h.e.params, &t0_here).expect("an altered t0 still parses");
     h.commit(vec![
         ok,
         bad_here.clone(),
@@ -418,7 +419,7 @@ async fn tally_start_reports_bad_transport_packages() {
     report.verify(&h.e.params, &trusted_all()).unwrap();
     assert_eq!(report.index, 1);
     assert_eq!(report.manifest_head, h.head);
-    let mut want = vec![pkg_digest(&bad_here), pkg_digest(&t0_here)];
+    let mut want = vec![h.digest(&bad_here), h.digest(&t0_here)];
     want.sort();
     assert_eq!(report.bad, want);
     // Re-sent unchanged (stored, not re-signed).
@@ -602,7 +603,7 @@ async fn sit_out_abstains_when_counted_package_bad() {
 
     h.commit(batch).await;
     let mine = h.tally_start().await;
-    assert_eq!(mine.bad, vec![pkg_digest(&bad)]);
+    assert_eq!(mine.bad, vec![h.digest(&bad)]);
     // X frozen before this warden's report arrived: only warden 2's (empty) report.
     let set = h.freeze(&[h.e.report(2, h.head, vec![])]);
     assert!(set.excluded.is_empty());
@@ -1667,7 +1668,7 @@ async fn a_log_over_the_voter_cap_publishes_nothing() {
     .unwrap();
     let entry = h.hub_commit(vec![pkg.clone()], vec![], &[2, 3]);
     let row = wardens_node::store::PackageRow {
-        digest: pkg_digest(&pkg),
+        digest: h.digest(&pkg),
         voter_id: vid,
         nonce: pkg[65..97].try_into().ok(),
         cast_at: vks.params.start,
@@ -1827,7 +1828,7 @@ async fn a_full_validated_set_refuses_the_offer_and_resolution_frees_room() {
         election_id: h.e.eid(),
         digests: vec![d],
     };
-    let r = h.node.handle_push(resolved(pkg_digest(&a))).await;
+    let r = h.node.handle_push(resolved(h.digest(&a))).await;
     assert_eq!(r, Some(WardenToHub::Ok));
     assert_eq!(h.count("SELECT COUNT(*) FROM validated"), 0, "resolved");
     // Fill the set with packages validated in other offers.
@@ -1838,7 +1839,7 @@ async fn a_full_validated_set_refuses_the_offer_and_resolution_frees_room() {
     assert_eq!(err_code(r), ErrorCode::Busy);
     let stored_b = format!(
         "SELECT COUNT(*) FROM packages WHERE pkg_digest = x'{}'",
-        hex32(&pkg_digest(&b))
+        hex32(&h.digest(&b))
     );
     assert_eq!(h.count(&stored_b), 0, "nothing stored");
     assert_eq!(h.count("SELECT COUNT(*) FROM validated"), cap as i64);
@@ -2067,10 +2068,7 @@ async fn a_close_does_not_wait_for_another_elections_opens() {
         election_id: b.eid(),
         batch_no: 0,
         prev_head: vks.genesis,
-        d_b: wardens_protocol::batch::batch_digest(
-            &b.eid(),
-            &wardens_protocol::batch::package_digests(&packages),
-        ),
+        d_b: wardens_protocol::batch::batch_digest(&b.eid(), &digests_in(&b.params, &packages)),
         envelopes: b.envelopes(&packages),
     };
     let r = h.node.handle_push(offer).await;

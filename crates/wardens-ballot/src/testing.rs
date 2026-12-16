@@ -10,7 +10,7 @@ use wardens_crypto::{KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey};
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet, WardenElectionKey};
 use wardens_protocol::package::{
-    Package, PackageWitness, build_package_with_witness, parse_package,
+    Package, PackageWitness, build_package_with_witness, parse_full_package,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, PARAMS_VERSION, TrustedWardens,
@@ -178,7 +178,8 @@ impl Fixture {
     }
 
     /// Packs `votes` (no ballot-rule check, so negative tests can build bad ballots) and builds
-    /// the package with its witness, cast at `start`.
+    /// the package with its witness, cast at `start`: the full-form bytes the voter submits and
+    /// the parsed public form a verifier holds.
     pub fn ballot(
         &self,
         voter: usize,
@@ -201,7 +202,9 @@ impl Fixture {
             rng,
         )
         .expect("package");
-        let pkg = parse_package(&self.policy.wardens, &bytes).expect("parse");
+        let pkg = parse_full_package(&self.policy.wardens, &bytes)
+            .expect("parse")
+            .package;
         (bytes, pkg, witness)
     }
 }
@@ -209,7 +212,7 @@ impl Fixture {
 #[cfg(test)]
 mod tests {
     use wardens_crypto::reconstruct;
-    use wardens_protocol::package::{check_share, pkg_digest};
+    use wardens_protocol::package::{check_full_share, full_pkg_digest, pkg_digest};
 
     use super::*;
     use crate::mode::check_ballot;
@@ -261,11 +264,13 @@ mod tests {
             check_ballot(&f.policy.mode, &votes, 5, f.policy.max_weight),
             Ok(25)
         );
-        let (_, pkg, witness) = f.ballot(2, &votes, 5, &mut rng);
+        let (bytes, _, witness) = f.ballot(2, &votes, 5, &mut rng);
+        let pkg = parse_full_package(&f.policy.wardens, &bytes).unwrap();
         let lanes = f.policy.packing().pack(&f.policy.mode, &votes, 5).unwrap();
         let openings: Vec<_> = (1..=f.policy.wardens.nu)
             .map(|i| {
-                check_share(&f.policy.wardens, &f.matrix, i, &f.decaps_key(i), &pkg).expect("open")
+                check_full_share(&f.policy.wardens, &f.matrix, i, &f.decaps_key(i), &pkg)
+                    .expect("open")
             })
             .collect();
         for (o, r) in openings.iter().zip(&witness.r) {
@@ -299,8 +304,11 @@ mod tests {
         assert_eq!(pv.len(), num_public_values(5, 2));
         assert_eq!(pv.len(), 8 + 8 + 5 * 1280 + 10 + 1);
         assert_eq!(pv[..8], words_le(&f.policy.digest()));
-        // The digest the hub computes over the builder's bytes.
-        assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&bytes)));
+        // The digest the hub computes: over the public form of the builder's bytes.
+        let digest = full_pkg_digest(&f.policy.wardens, &bytes).unwrap();
+        assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&digest));
+        assert_eq!(digest, pkg_digest(&pkg.to_bytes()));
+        assert_ne!(digest, pkg_digest(&bytes));
         // `t0` exactly as the package carries it: NTT form, warden, row, slot order.
         for (i, c) in pkg.commitments.iter().enumerate() {
             let at = PV_T0 + i * 1280;
@@ -351,11 +359,11 @@ mod tests {
         short.commitments[0].t0.pop();
         assert_eq!(public_values(&f.policy, &short, 2), Err(E::Commitments));
         let mut few = pkg.clone();
-        few.cts.pop();
+        few.cds.pop();
         assert_eq!(public_values(&f.policy, &few, 2), Err(E::CtCount));
-        // One too many of each, and a ciphertext or commitment short of a warden.
+        // One too many of each, and a ciphertext digest or commitment short of a warden.
         let mut more = pkg.clone();
-        more.cts.push(more.cts[0].clone());
+        more.cds.push(more.cds[0]);
         assert_eq!(public_values(&f.policy, &more, 2), Err(E::CtCount));
         let mut more = pkg.clone();
         more.commitments.push(more.commitments[0].clone());
@@ -369,13 +377,13 @@ mod tests {
         long.commitments[1].t1.push(x);
         assert_eq!(public_values(&f.policy, &long, 2), Err(E::Commitments));
         let mut none = pkg;
-        none.cts.clear();
+        none.cds.clear();
         none.commitments.clear();
         assert_eq!(public_values(&f.policy, &none, 2), Err(E::CtCount));
     }
 
-    /// The package digest in the public values is the digest of the exact bytes the builder
-    /// emitted, so the re-encoding inverts the strict parse.
+    /// The package digest in the public values is the digest of the public form of the exact
+    /// bytes the builder emitted, so the re-encoding inverts the strict parse.
     #[test]
     fn package_digest_is_over_the_builder_bytes() {
         let shapes = [
@@ -387,7 +395,8 @@ mod tests {
                 let mut rng = StdRng::seed_from_u64(seed);
                 let (bytes, pkg, _) = f.ballot(voter, &votes, 1, &mut rng);
                 let pv = public_values(&f.policy, &pkg, 1).unwrap();
-                assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&bytes)));
+                let digest = full_pkg_digest(&f.policy.wardens, &bytes).unwrap();
+                assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&digest));
             }
         }
     }

@@ -450,8 +450,8 @@ does not re-encode to the same bytes, such as a padded varint.
 |---|---|---|---|
 | `PROTOCOL_VERSION` | 9 | `wardens_protocol::wire` | Hub and warden sessions and wire types; 9 binds the commitment sums into the freeze and signs each proving progress with its issue time |
 | `PARAMS_VERSION` | 5 | `wardens_protocol::params` | Organizer-signed election params; version 5 implies lattice profile `0x01` |
-| `PACKAGE_VERSION` | 7 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at` |
-| `ENVELOPE_VERSION` | 1 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`) |
+| `PACKAGE_VERSION` | 8 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at`, in its full and its public form |
+| `ENVELOPE_VERSION` | 2 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`); `package` is the full form when submitted |
 | `PROFILE_ID` | `0x01` | `wardens_crypto::lattice` | The lattice profile (`profile_bytes`, 40 bytes) |
 | `PROOF_VERSION` | `0xB5` | `wardens_circuit::wire` | The ballot STARK proof (FRI profile P16x4). `0x12` to `0x16`, `0xA5` and `0xB4` are reserved and refused |
 | `COMPLAINT_PROOF_VERSION` | `0xC5` | `wardens_complaint::proof` | The complaint proof (45 queries, 14-bit batch PoW). `0x63`, `0x64` and `0xC4` are reserved, never reused |
@@ -491,21 +491,35 @@ stored election, signature and proof.
 
 | Kind | Tags (`wardens_protocol::tags`) |
 |---|---|
-| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer` |
+| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `kem-ct`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer` |
 | Hash, local or prover only | `offer-check` (a warden's cache of checked envelopes, never on the wire), `csp-identity` (the CSP store key), `lattice-cdt` (the sampler table digest in the profile bytes), `complaint-hedge`, `stark-hedge` and `ballot-hedge` (prover-randomness hedges) |
 | Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-sums`, `partial-aggregate`, `abstain`, `csp-credential` |
 | Retired, never reused | `organizer-request/close` (a close over `election_id` alone), `counted-set` (the counted set as one list hash), `freeze-ack` (an ack without the commitment sums) |
 
 ### 4.3 Ballot package
 
-A package (version 7) is `113 + ν·(11,328 + 8·nf)` bytes: a 113-byte header, then for each warden
-`ct_i` (1,088 bytes), `t0_i` (10,240) and `t1_i` (`8·nf`). The header is `version (1) ||
-election_id (32) || voter_id (32) || nonce (32) || weight (u64 LE) || cast_at (u64 LE, unix
-seconds, bytes 105..113)`, so the voter's signature covers the weight and the cast time
-([Ballot order](#64-ballot-order)). That is 56,833 bytes at ν = 5 and `nf = 2`, and 189,553 bytes
-at ν = 16 and `nf = 64`. Every field element is canonical and the parse is strict. A warden and the
-hub MUST reject any other package version, envelope version (1), protocol version (7) or params
-version (5) outright. The 40 profile bytes (profile id, `d`, rows, rank,
+A package (version 8) has two forms with one 113-byte header, `version (1) || election_id (32) ||
+voter_id (32) || nonce (32) || weight (u64 LE) || cast_at (u64 LE, unix seconds, bytes
+105..113)`, so the voter's signature covers the weight and the cast time
+([Ballot order](#64-ballot-order)).
+
+- The **full form** is the header, then for each warden `ct_i` (1,088 bytes), `t0_i` (10,240) and
+  `t1_i` (`8·nf`): `113 + ν·(11,328 + 8·nf)` bytes, 56,833 at ν = 5 and `nf = 2` and 189,553 at
+  ν = 16 and `nf = 64`. The voter builds and submits it.
+- The **public form** holds `cd_i = H("kem-ct", ct_i)` (32 bytes) in place of each `ct_i`:
+  `113 + ν·(10,272 + 8·nf)` bytes, 51,553 at ν = 5 and `nf = 2` and 172,657 at ν = 16 and
+  `nf = 64`. The two lengths differ by 1,056 bytes per slot, so they never coincide.
+
+`pkgDigest = H("pkg-digest", public form)`. The voter's signature, the receipt, `D_b`, the
+counted set, the ballot STARK's public value and its prover hedge all use it, and a party that
+holds the full form derives the public form first (`full_pkg_digest`). Binding is transitive
+through `cd_i`: two full packages with one public form give a `kem-ct` collision, and two public
+forms with one digest a `pkg-digest` collision. A ballot proof alone does not detect a substituted
+private ciphertext; the comparison `H("kem-ct", ct_i) = cd_i` that every user of a `ct_i` makes
+first does (`check_share`, the complaint check). Which form a party parses comes from its context
+and the trusted params, never from trying both. Each decoder is strict (exact length, canonical
+field elements, no trailing bytes) and refuses the other form. A warden and the hub MUST reject
+any other package version, envelope version (2), protocol version or params version (5) outright. The 40 profile bytes (profile id, `d`, rows, rank,
 bound, σ and a digest of the table) are part of `ballot_rules` in a verified election; in an
 unverified one params version 5 implies the profile.
 
@@ -940,11 +954,16 @@ Each proof takes one slot, granted in arrival order. A committed package that do
 possible for a warden that missed its admission and caught up later) is proved the same way. The
 prover gets the params, the warden index, the warden's `KemSeed`, its signed encapsulation key `ek`
 from the key set, and the package's `ct_i` and `ctx`. It returns a claim and a zero-knowledge proof,
-and the complaint on the wire is one blob: `0x01 || seed || proof` for a *seed claim* or `0x02 ||
-proof` for a *malformed claim*. A seed claim proves that `seed_i` is the seed derived from
+and the complaint on the wire is one blob that carries the ciphertext it is about:
+`0x03 || ct_i (1,088) || seed (32) || proof` for a *seed claim* or `0x04 || ct_i || proof` for a
+*malformed claim*. The tags `0x01` and `0x02` of the blob without its ciphertext are refused and
+never reused; the complaint STARK's own claim bytes (`0x01`, `0x02`, inside its statement digest)
+are a separate encoding and unchanged. Decoding is strict: a whole ciphertext, a whole seed for
+`0x03`, and a non-empty proof of at most 4 MiB. A seed claim proves that `seed_i` is the seed derived from
 decapsulating `ct_i` under the key generated from `KemSeed`. A malformed claim proves that decapsulating
-`ct_i` under that key fails the re-encryption check, so the key it yields is the implicit-rejection one. The `Ready` signs `H("complaint-proof", blob)`, and
-`MAX_COMPLAINT_PROOF_BYTES` (4 MiB + 33 bytes, for a 4 MiB proof) caps the blob. A prover error or panic on one package is logged and
+`ct_i` under that key fails the re-encryption check, so the key it yields is the implicit-rejection one. The `Ready` and the upload sign `H("complaint-proof", blob)`, which covers the ciphertext, and
+`MAX_COMPLAINT_PROOF_BYTES` (4,195,425 bytes: the tag, the ciphertext, the seed and a 4 MiB proof)
+caps the blob. A prover error or panic on one package is logged and
 retried with a backoff from `complaint_retry` (5 s) doubling up to 5 minutes; the other packages go
 on. A complaint whose voter has a later committed package is skipped. Every proved complaint is
 uploaded as soon as it exists, during voting too, a window of 8 at a time, each awaiting the hub's
@@ -954,8 +973,11 @@ seed only once it holds a proving slot. The injected prover MUST pass differenti
 `ml-kem`: a ciphertext on which
 circuit and `ml-kem` disagree would make one voter's package unprovable.
 
-Every checker applies the same rules (`verify_complaint`). A seed claim excludes a package only
-after a public check: the checker expands `r` from the claimed seed and the claim is refused if
+Every checker applies the same rules (`verify_complaint`). It accepts a complaint about warden `i`
+of package P only if `H("kem-ct", ct) = cd_i` of P's public form, for the blob's `ct`; that check
+runs before the proof check, and a mismatch is `ComplaintError::Invalid`, refused like any invalid
+signed complaint. The unchanged complaint STARK then runs with that `ct`. A seed claim excludes a
+package only after a public check: the checker expands `r` from the claimed seed and the claim is refused if
 `A · r` equals the package's `t0_i` (`ComplaintError::Opens`), because then the commitment is fine.
 A malformed claim excludes the package on its proof alone, independently of any seed. A warden
 never proves or uploads a complaint about a package its own seed opens: before proving, the
@@ -1618,7 +1640,7 @@ signing key in the attacker's hands and a malicious hub (or one that sees P1 bef
 and that attacker can already replace the voter's vote. Closing it needs a zero-knowledge proof
 that the seed does not open, a second complaint circuit. `wardens_complaint::wardens` plugs the proof into the wardens
 `ComplaintProver` and `ComplaintVerifier` traits, refusing an index outside `1..=ν`. A complaint
-travels as one blob, `0x01 || seed || proof` or `0x02 || proof`.
+travels as one blob, `0x03 || ct_i || seed || proof` or `0x04 || ct_i || proof`.
 
 ### 10.2 Zero knowledge of complaints
 
@@ -2531,7 +2553,7 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
   session. The hub enforces these timers on the transfers it receives. A warden has no timers on
   the transfers it receives; it bounds what it sends to the hub to 64 MiB per session
   (`MAX_OUTBOUND_BYTES`), each write within `--http-timeout-secs`, and the pushes it holds to 512 MiB
-  across its sessions (`MAX_INBOUND_BYTES`). A complaint blob takes at most 4 MiB + 33 bytes
+  across its sessions (`MAX_INBOUND_BYTES`). A complaint blob takes at most 4,195,425 bytes
   (`MAX_COMPLAINT_PROOF_BYTES`). No message holds more
   than one complaint proof, so the number of complaints is bounded by the voter cap, not by a message
   size: a Ready takes 64 bytes per listed package, and wardens and verifiers fetch, check and drop

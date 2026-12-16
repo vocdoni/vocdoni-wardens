@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use wardens_hub::HubTimeouts;
-use wardens_protocol::package::pkg_digest;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::Consistency;
 
@@ -57,7 +56,7 @@ async fn unverified_warden_that_cannot_open_abstains() {
         .collect();
     let mut ballots = build_ballots(&e.keys, &votes[..9]).await;
     let bad = build_corrupt_ballot(&e.keys, 9, votes[9].1.clone(), vec![3]).await;
-    let bad_digest = pkg_digest(&bad.package);
+    let bad_digest = digest_of(&bad.package);
     ballots.push(bad);
     c.submit(&e, ballots).await;
     c.close(&e).await;
@@ -138,7 +137,7 @@ async fn ac_e14_too_many_sit_outs_fail_without_tally() {
     let mut ballots = build_ballots(&e.keys, &votes[..5]).await;
     // nu - theta + 1 = 2 wardens (2 and 3) cannot open this package.
     let bad = build_corrupt_ballot(&e.keys, 5, vec![1], vec![2, 3]).await;
-    let bad_digest = pkg_digest(&bad.package);
+    let bad_digest = digest_of(&bad.package);
     ballots.push(bad);
     c.submit(&e, ballots).await;
     for i in [2, 3] {

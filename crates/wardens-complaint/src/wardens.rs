@@ -1,6 +1,7 @@
 //! The wardens complaint traits (`wardens_protocol::complaint`) over this crate's proof. The
-//! callers pass `ek` from the verified key set and rebuild `ct` and ctx from the logged package;
-//! the proof binds them, the index and the claim. `wardens_protocol::complaint` decides what a
+//! callers pass `ek` from the verified key set, `ct` from the complaint blob once it hashes to
+//! the logged package's `cd_i`, and ctx from that package; the proof binds them, the index and
+//! the claim. `wardens_protocol::complaint` decides what a
 //! claim excludes and refuses to publish a seed that opens the commitment.
 
 use wardens_crypto::{Ciphertext, Digest, KemSeed};
@@ -150,7 +151,7 @@ mod tests {
             nonce: [0x0A; 32],
             weight: 1,
             cast_at: p.start,
-            cts: vec![ct.clone(); usize::from(p.nu)],
+            cds: vec![wardens_protocol::package::kem_ct_digest(ct); usize::from(p.nu)],
             commitments: vec![c; usize::from(p.nu)],
         }
     }
@@ -283,10 +284,18 @@ mod tests {
             &pkg.commitments[usize::from(INDEX) - 1].t0
         ));
 
-        let published =
-            complaint::prove_complaint(&WardensComplaintProver, &p, &m, INDEX, &seed, &ek, &pkg);
+        let published = complaint::prove_complaint(
+            &WardensComplaintProver,
+            &p,
+            &m,
+            INDEX,
+            &seed,
+            &ek,
+            &pkg,
+            &ct,
+        );
         assert_eq!(published, Err(ComplaintError::Opens));
-        let blob = encode_complaint(&claim, &proof);
+        let blob = encode_complaint(&claim, &ct, &proof);
         let v = complaint::verify_complaint(
             Some(&WardensComplaintVerifier),
             &p,
@@ -319,16 +328,25 @@ mod tests {
         ));
 
         let counting = CountingProver::default();
-        let r = complaint::prove_complaint(&counting, &p, &m, INDEX, &seed, &ek, &pkg);
+        let r = complaint::prove_complaint(&counting, &p, &m, INDEX, &seed, &ek, &pkg, &ct);
         assert_eq!(r, Err(ComplaintError::Opens));
         assert_eq!(counting.calls.load(Ordering::SeqCst), 0, "no proof spent");
 
         // The probe's commitment does not open under the fallback seed: its malformed complaint
         // is the proof of the same statement (ctx ignores the commitment).
-        let blob =
-            complaint::prove_complaint(&WardensComplaintProver, &p, &m, INDEX, &seed, &ek, &probe)
-                .expect("a malformed complaint");
-        let (claim, _) = decode_complaint(&blob).unwrap();
+        let blob = complaint::prove_complaint(
+            &WardensComplaintProver,
+            &p,
+            &m,
+            INDEX,
+            &seed,
+            &ek,
+            &probe,
+            &ct,
+        )
+        .expect("a malformed complaint");
+        let (claim, blob_ct, _) = decode_complaint(&blob).unwrap();
+        assert_eq!(blob_ct, ct);
         assert_eq!(claim, ComplaintClaim::Malformed);
         for secret in [&fallback_seed[..], fallback.as_bytes()] {
             assert!(!blob.windows(16).any(|w| w == &secret[..16]));
@@ -344,7 +362,11 @@ mod tests {
         )
         .expect("excludes on its own");
         // The same proof as a seed claim of the fallback seed: it opens, and the proof is not one.
-        let as_seed = encode_complaint(&ComplaintClaim::Seed(*fallback_seed), &blob[1..]);
+        let as_seed = encode_complaint(
+            &ComplaintClaim::Seed(*fallback_seed),
+            &ct,
+            &blob[1 + wardens_crypto::CT_LEN..],
+        );
         let v = complaint::verify_complaint(
             Some(&WardensComplaintVerifier),
             &p,
@@ -394,18 +416,18 @@ mod tests {
         let pkg = package(&p, &m, 1, &ct, &[0; 32]);
 
         let own = CountingProver::default();
-        let blob = complaint::prove_complaint(&own, &p, &m, INDEX, &seed, &ek, &pkg)
+        let blob = complaint::prove_complaint(&own, &p, &m, INDEX, &seed, &ek, &pkg, &ct)
             .expect("the own seed is published");
         assert!(matches!(
             decode_complaint(&blob),
-            Ok((ComplaintClaim::Seed(_), _))
+            Ok((ComplaintClaim::Seed(_), _, _))
         ));
 
         let lying = CountingProver {
             claim: Some(ComplaintClaim::Seed([0x55; 32])),
             ..Default::default()
         };
-        let r = complaint::prove_complaint(&lying, &p, &m, INDEX, &seed, &ek, &pkg);
+        let r = complaint::prove_complaint(&lying, &p, &m, INDEX, &seed, &ek, &pkg, &ct);
         assert!(matches!(&r, Err(ComplaintError::Prover(e)) if e.contains("not the warden's")));
         assert_eq!(lying.calls.load(Ordering::SeqCst), 1);
     }
@@ -428,10 +450,20 @@ mod tests {
             ..victim.clone()
         };
 
-        let blob =
-            complaint::prove_complaint(&WardensComplaintProver, &p, &m, INDEX, &seed, &ek, &copy)
-                .expect("the copy has a complaint");
-        let (claim, _) = decode_complaint(&blob).unwrap();
+        let blob = complaint::prove_complaint(
+            &WardensComplaintProver,
+            &p,
+            &m,
+            INDEX,
+            &seed,
+            &ek,
+            &copy,
+            &ct,
+        )
+        .expect("the copy has a complaint");
+        let (claim, blob_ct, _) = decode_complaint(&blob).unwrap();
+        // The complaint publishes the copied ciphertext, which is the victim's.
+        assert_eq!(blob_ct, ct);
         let copy_seed = lattice_seed(&k, &ctx_of(&copy), INDEX);
         assert_eq!(claim, ComplaintClaim::Seed(*copy_seed));
         assert_ne!(*copy_seed, *victim_seed);
@@ -458,8 +490,16 @@ mod tests {
             &blob,
         );
         assert!(replayed.is_err(), "replayed against the victim's package");
-        let victim_complaint =
-            complaint::prove_complaint(&WardensComplaintProver, &p, &m, INDEX, &seed, &ek, &victim);
+        let victim_complaint = complaint::prove_complaint(
+            &WardensComplaintProver,
+            &p,
+            &m,
+            INDEX,
+            &seed,
+            &ek,
+            &victim,
+            &ct,
+        );
         assert_eq!(
             victim_complaint,
             Err(ComplaintError::Opens),

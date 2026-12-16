@@ -81,7 +81,10 @@ async fn batch_commits_with_quorum_and_certificate_verifies() {
         cert.acks.iter().map(|a| a.index).collect::<Vec<_>>(),
         vec![1, 2]
     );
-    cert.verify_with_packages(&org.params, &trusted, &packages)
+    let public: Vec<Vec<u8>> = (packages.iter())
+        .map(|p| wardens_protocol::package::public_form(&org.params, p).unwrap())
+        .collect();
+    cert.verify_with_packages(&org.params, &trusted, &public)
         .unwrap();
     let b: BatchResponse = c.http.get_ok(&routes::batch(&org.eid(), 0)).await;
     let served: Vec<_> = b.envelopes.iter().map(|e| e.package.clone()).collect();
@@ -251,7 +254,6 @@ async fn scheduler_closes_at_end_and_rejects_later_batches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exclusion_freeze_ignores_late_reports_after_restart() {
     use wardens_hub::hooks::{HubCrashPoint, HubHooks};
-    use wardens_protocol::package::pkg_digest;
     use wardens_protocol::tally::ExclusionReport;
     let mut c = Cluster::start("life_late_report", 3, |cfg| {
         cfg.timeouts.report_timeout = Duration::from_secs(1);
@@ -263,7 +265,7 @@ async fn exclusion_freeze_ignores_late_reports_after_restart() {
     let mut org = Org::new(140, &ElectionSpec::new(3, 2, 2, 1, 3));
     let vks = c.ready(&mut org).await;
     let e0 = org.ballot(&vks, 0, &[2]);
-    let d0 = pkg_digest(&e0.package);
+    let d0 = org.digest(&e0);
     let batch = batch_of(org.eid(), vec![e0, org.ballot(&vks, 1, &[5])]);
     let _: BatchCommittedResponse = c.http.post_ok(&routes::batches(&org.eid()), &batch).await;
     c.wardens[2].set_behavior(|b| b.report = false);

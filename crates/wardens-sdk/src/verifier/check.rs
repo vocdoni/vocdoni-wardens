@@ -14,7 +14,9 @@ use wardens_protocol::error::{CustodyError, TallyError};
 use wardens_protocol::freeze::{
     Freeze, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
-use wardens_protocol::package::{BallotEnvelope, Package, parse_package, pkg_digest};
+use wardens_protocol::package::{
+    BallotEnvelope, Package, PackageForm, parse_full_package, parse_package, pkg_digest_of,
+};
 use wardens_protocol::parallel;
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, TrustedWardens};
 use wardens_protocol::state::{ElectionState, FailReason};
@@ -28,6 +30,17 @@ use wardens_protocol::{Digest, ElectionId};
 
 use super::{CountedView, VerifiedOutcome};
 use crate::error::VerifyError;
+
+/// The form of the packages the hub logs and serves (SPEC.md "Ballot package").
+pub(super) const SERVED: PackageForm = PackageForm::Full;
+
+/// A served package parsed, in its public form; `None` if it is malformed.
+pub(super) fn served_package(params: &ElectionParams, bytes: &[u8]) -> Option<Package> {
+    match SERVED {
+        PackageForm::Public => parse_package(params, bytes).ok(),
+        PackageForm::Full => parse_full_package(params, bytes).ok().map(|f| f.package),
+    }
+}
 
 /// What a verified election is checked with, besides its plain data.
 pub(super) struct TallyCheck<'a> {
@@ -160,7 +173,7 @@ pub(super) fn check_chain(
 
 /// `envelopes` against their log entry: `K`, and `D_b` over their package digests.
 pub(super) fn check_batch(
-    eid: &ElectionId,
+    params: &ElectionParams,
     entry: &LogEntryInfo,
     envelopes: &[BallotEnvelope],
     threads: usize,
@@ -168,8 +181,14 @@ pub(super) fn check_batch(
     if u32::try_from(envelopes.len()).ok() != Some(entry.k) {
         return Err(VerifyError::BatchDataMismatch(entry.batch_no));
     }
-    let digests = parallel::map(envelopes, threads, |e| pkg_digest(&e.package));
-    if batch_digest(eid, &digests) != entry.d_b {
+    let digests = parallel::map(envelopes, threads, |e| {
+        pkg_digest_of(params, SERVED, &e.package)
+    });
+    let digests: Vec<Digest> = digests
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .map_err(|_| VerifyError::BatchDataMismatch(entry.batch_no))?;
+    if batch_digest(&params.election_id, &digests) != entry.d_b {
         return Err(VerifyError::BatchDataMismatch(entry.batch_no));
     }
     Ok(())
@@ -282,7 +301,7 @@ impl<'a> Stream<'a> {
             })?;
         self.next += 1;
         let batch_no = entry.batch_no;
-        check_batch(&params.election_id, entry, envelopes, self.threads)?;
+        check_batch(params, entry, envelopes, self.threads)?;
         let validator = self.tally.as_ref().and_then(|t| t.validator);
         if validator.is_some() && envelopes.iter().any(|e| e.validity_proof.is_none()) {
             return Err(VerifyError::MissingBallotProofs);
@@ -290,7 +309,7 @@ impl<'a> Stream<'a> {
         // The hub's and the wardens' admission check, on every logged package.
         let census = self.census.as_ref();
         let checked = parallel::map(envelopes, self.threads, |env| {
-            let e = check_eligibility(params, census, env).map_err(Fail::Ineligible)?;
+            let e = check_eligibility(params, census, env, SERVED).map_err(Fail::Ineligible)?;
             if let Some(v) = validator {
                 check_proof(params, v, &e, env.validity_proof.as_deref()).map_err(Fail::Proof)?;
             }
@@ -302,6 +321,7 @@ impl<'a> Stream<'a> {
             let Eligible {
                 package: pkg,
                 digest,
+                ..
             } = r.map_err(|e| match e {
                 Fail::Ineligible(AdmissionError::Malformed | AdmissionError::WrongElection) => {
                     VerifyError::MalformedPackage { batch_no, position }
@@ -417,14 +437,14 @@ impl<'a> Stream<'a> {
             .ok()
             .and_then(|i| self.served.log.get(i))
             .ok_or(VerifyError::BatchDataMismatch(batch_no))?;
-        check_batch(&params.election_id, entry, envelopes, self.threads)?;
+        check_batch(params, entry, envelopes, self.threads)?;
         let mut prove = Vec::new();
         for r in needs {
             let position = r.position;
             let pkg = usize::try_from(position)
                 .ok()
                 .and_then(|i| envelopes.get(i))
-                .and_then(|e| parse_package(params, &e.package).ok())
+                .and_then(|e| served_package(params, &e.package))
                 .ok_or(VerifyError::MalformedPackage { batch_no, position })?;
             if r.prove {
                 prove.push((r.digest, pkg));
@@ -890,7 +910,7 @@ mod tests {
             nonce: [0; 32],
             weight: 1,
             cast_at: 0,
-            cts: Vec::new(),
+            cds: Vec::new(),
             commitments: (0..params.nu)
                 .map(|_| Commitment {
                     t0: shape.t0.iter().map(|_| next()).collect(),

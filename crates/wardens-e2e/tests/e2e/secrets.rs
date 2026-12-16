@@ -8,7 +8,7 @@ use wardens_crypto::{KemDecapsKey, KemSeed, ballot_ctx, lattice_seed};
 use wardens_hub::HubTimeouts;
 use wardens_node::hooks::NodeHooks;
 use wardens_protocol::ElectionId;
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::parse_full_package;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_sdk::ElectionSpec;
@@ -269,7 +269,7 @@ async fn no_share_opens_after_seed_destruction() {
     let dk = KemDecapsKey::from_seed(&KemSeed::from_bytes(&rho));
     let mut secrets: Vec<Vec<u8>> = Vec::new();
     for b in &ballots {
-        let pkg = parse_package(&e.params, &b.package).unwrap();
+        let pkg = parse_full_package(&e.params, &b.package).unwrap();
         let key = dk.decaps(&pkg.cts[0]);
         let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
         let seed = lattice_seed(&key, &ctx, 1);

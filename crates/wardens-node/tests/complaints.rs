@@ -20,7 +20,7 @@ use wardens_protocol::complaint::{
 };
 use wardens_protocol::complaint_testing::{TagComplaintProver, complaint_tag};
 use wardens_protocol::package::Package;
-use wardens_protocol::package::{parse_package, pkg_digest};
+use wardens_protocol::package::parse_full_package;
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::validator::{BallotValidator, ValidityError};
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
@@ -76,7 +76,7 @@ fn node_with(h: &Harness, prover: Option<Arc<dyn ComplaintProver>>) -> Node<Fake
 
 /// `ctx` of a package: what the prover sees for it.
 fn ctx_of(h: &Harness, bytes: &[u8]) -> Digest {
-    complaint_inputs(1, &parse_package(&h.e.params, bytes).unwrap())
+    complaint_inputs(1, &parse_full_package(&h.e.params, bytes).unwrap())
         .unwrap()
         .1
 }
@@ -112,10 +112,7 @@ async fn ready_harness(name: &str) -> Harness {
 async fn a_prover_error_is_retried_with_backoff_and_blocks_no_other_package() {
     let mut h = ready_harness("complaint_retry").await;
     let (a, b) = (h.bad_ballot(0, &[1], 1), h.bad_ballot(1, &[1], 1));
-    let (da, db) = (
-        wardens_protocol::package::pkg_digest(&a),
-        wardens_protocol::package::pkg_digest(&b),
-    );
+    let (da, db) = (h.digest(&a), h.digest(&b));
     let target = ctx_of(&h, &a);
     let left = Arc::new(AtomicUsize::new(2));
     let l = left.clone();
@@ -151,7 +148,7 @@ async fn proofs_survive_a_restart_and_superseded_packages_are_skipped() {
         h.bad_ballot(1, &[1], 1),
         h.bad_ballot(2, &[1], 1),
     );
-    let digest = wardens_protocol::package::pkg_digest;
+    let digest = |p: &[u8]| h.digest(p);
     let (da, db, dc) = (digest(&a), digest(&b), digest(&c));
     let ha = ctx_of(&h, &a);
     // Before the restart only A can be proved.
@@ -222,7 +219,7 @@ async fn a_package_that_does_not_open_is_nacked_at_custody_and_proved_from_quara
     let calls = prover.calls.clone();
     h.node = node_with(&h, Some(Arc::new(prover)));
     let (ok, bad) = (h.ballot(0, &[1]), h.bad_ballot(1, &[1], 1));
-    let db = wardens_protocol::package::pkg_digest(&bad);
+    let db = h.digest(&bad);
     let offer = h.offer(0, h.head, &[ok.clone(), bad.clone()]);
     let nack = match h.node.handle_push(offer).await {
         Some(WardenToHub::CustodyNack(n)) => n,
@@ -377,7 +374,7 @@ async fn a_panicking_prover_is_one_failed_attempt_retried_with_backoff() {
     let mut h = ready_harness("complaint_panic").await;
     h.node = node_with(&h, Some(Arc::new(PanicsOnce(AtomicBool::new(false)))));
     let bad = h.bad_ballot(0, &[1], 1);
-    let d = wardens_protocol::package::pkg_digest(&bad);
+    let d = h.digest(&bad);
     h.commit_by_catch_up(vec![bad]).await;
     wait("the panic recorded", || row(&h, &d).1 == 1).await;
     let (state, _, err) = row(&h, &d);
@@ -397,10 +394,7 @@ async fn a_quarantined_package_the_hub_resolves_is_not_proved() {
     gate.store(false, Ordering::SeqCst);
     h.node = node_with(&h, Some(Arc::new(prover)));
     let (bad1, bad2) = (h.bad_ballot(1, &[1], 1), h.bad_ballot(2, &[1], 1));
-    let (d1, d2) = (
-        wardens_protocol::package::pkg_digest(&bad1),
-        wardens_protocol::package::pkg_digest(&bad2),
-    );
+    let (d1, d2) = (h.digest(&bad1), h.digest(&bad2));
     let offer = h.offer(0, h.head, &[bad1, bad2]);
     assert!(matches!(
         h.node.handle_push(offer).await,
@@ -441,14 +435,17 @@ async fn complaint_blob_carries_the_seed_claim() {
     let mut h = ready_harness("complaint_blob").await;
     h.node = node_with(&h, Some(Arc::new(TagComplaintProver)));
     let bad = h.bad_t0_ballot(0, &[1], 1);
-    let d = pkg_digest(&bad);
+    let d = h.digest(&bad);
     h.commit_by_catch_up(vec![bad.clone()]).await;
     let (ready, blobs) = h.tally_start_ready().await;
     assert_eq!(ready.digests().copied().collect::<Vec<_>>(), vec![d]);
     let blob = &blobs[0];
-    let (claim, proof) = decode_complaint(blob).unwrap();
-    let pkg = parse_package(&h.e.params, &bad).unwrap();
-    let (ct, ctx, c) = complaint_inputs(1, &pkg).unwrap();
+    let (claim, blob_ct, proof) = decode_complaint(blob).unwrap();
+    let pkg = parse_full_package(&h.e.params, &bad).unwrap();
+    let (_, ctx, c) = complaint_inputs(1, &pkg).unwrap();
+    let ct = pkg.ct(1).unwrap();
+    // The blob carries this warden's own ciphertext, the one cd_1 binds.
+    assert_eq!(&blob_ct, ct);
     let seed = KemSeed::from_bytes(&read_node_seed(&h.dir, &h.e.eid()).unwrap());
     let own = lattice_seed(&KemDecapsKey::from_seed(&seed).decaps(ct), &ctx, 1);
     assert_eq!(claim, ComplaintClaim::Seed(*own));
@@ -468,7 +465,7 @@ async fn complaint_prover_refuses_a_package_that_opens() {
     let calls = prover.calls.clone();
     h.node = node_with(&h, Some(Arc::new(prover)));
     let (fine, bad) = (h.ballot(0, &[1]), h.bad_ballot(1, &[1], 1));
-    let (df, db) = (pkg_digest(&fine), pkg_digest(&bad));
+    let (df, db) = (h.digest(&fine), h.digest(&bad));
     h.commit_by_catch_up(vec![fine, bad]).await;
     h.node.idle().await;
     wait("the real complaint proved", || row(&h, &db).0 == "proved").await;

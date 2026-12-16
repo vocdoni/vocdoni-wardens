@@ -13,7 +13,7 @@ use wardens_protocol::complaint::{Ready, ReadyProgress, ReadyRefusal};
 use wardens_protocol::counted::CountedTree;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
-use wardens_protocol::package::{CLOCK_SKEW, header_cast_at, parse_package};
+use wardens_protocol::package::{CLOCK_SKEW, header_cast_at, parse_full_package};
 use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -705,7 +705,7 @@ impl Worker {
             if let Ok(Some((_, envelopes))) = r
                 && let Some(env) = envelopes.into_iter().next()
             {
-                batch.push_unchecked(env);
+                batch.push_unchecked(&self.params, env);
             }
         }
         #[cfg(feature = "test-hooks")]
@@ -714,7 +714,7 @@ impl Worker {
             && let Some(b) = e.package.get_mut(wardens_protocol::package::HEADER_LEN)
         {
             *b ^= 1;
-            *d = wardens_protocol::package::pkg_digest(&e.package);
+            *d = wardens_protocol::package::full_pkg_digest(&self.params, &e.package).unwrap_or(*d);
         }
         let submitted = batch.digests.clone();
         let mut removed: Vec<(Digest, Fate)> = Vec::new();
@@ -1492,7 +1492,7 @@ impl Worker {
         tokio::task::spawn_blocking(move || {
             let mut sums = base;
             for env in &batch.envelopes {
-                let pkg = parse_package(&params, &env.package)
+                let pkg = parse_full_package(&params, &env.package)
                     .map_err(|_| HubStoreError::Corrupt("admitted package"))?;
                 sums.add(&pkg)
                     .map_err(|_| HubStoreError::Corrupt("admitted package"))?;

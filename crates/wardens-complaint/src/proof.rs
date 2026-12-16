@@ -79,7 +79,8 @@ pub enum Claim {
 }
 
 impl Claim {
-    /// The statement digest's claim byte, the wardens blob tag of the same claim.
+    /// The statement digest's claim byte. The wardens blob has its own outer tags (`0x03`,
+    /// `0x04`), which carry the ciphertext too (SPEC.md "Complaint proving").
     pub fn tag(&self) -> u8 {
         match self {
             Claim::Seed(_) => 0x01,

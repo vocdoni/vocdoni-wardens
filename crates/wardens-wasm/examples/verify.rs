@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use wardens_ballot::params::StarkElectionParams;
 use wardens_circuit::circuit::ElectionCircuit;
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::parse_full_package;
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -15,7 +15,9 @@ fn main() -> ExitCode {
     let runs: usize = args.next().map_or(1, |r| r.parse().expect("runs"));
     let read = |name: &str| std::fs::read(dir.join(name)).expect(name);
     let policy = StarkElectionParams::decode(&read("policy.bin")).expect("policy");
-    let pkg = parse_package(&policy.wardens, &read("package.bin")).expect("package");
+    let pkg = parse_full_package(&policy.wardens, &read("package.bin"))
+        .expect("package")
+        .package;
     let proof = read("proof.bin");
     let weight: u64 = (String::from_utf8(read("weight.txt")).expect("weight.txt"))
         .trim()

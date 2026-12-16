@@ -26,7 +26,8 @@ use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::complaint::ComplaintProver;
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::package::{
-    BallotEnvelope, PackageWitness, build_package_with_witness, parse_package, pkg_digest,
+    BallotEnvelope, Package, PackageWitness, build_package_with_witness, full_pkg_digest,
+    parse_full_package,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
@@ -39,7 +40,7 @@ use wardens_protocol::wire::{
     AdmissionError, BatchCommittedResponse, CloseElection, CreateElection, ErrorCode,
     ResultResponse, SubmitBatch,
 };
-use wardens_protocol::{ElectionId, VoterId, WardenId};
+use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
 use wardens_sdk::{HubClient, RetryPolicy, SdkError, Sequencer};
 
 const POLL: Duration = Duration::from_millis(100);
@@ -519,12 +520,12 @@ impl Cluster {
         for entry in log.entries {
             let b = (self.client.batch_packages(&e.id(), entry.batch_no).await).expect("batch");
             for (pos, env) in b.envelopes.into_iter().enumerate() {
-                let pkg = parse_package(&e.policy.wardens, &env.package).expect("package");
+                let pkg = served(e, &env.package);
                 let lp = LoggedPackage {
                     batch_no: entry.batch_no,
                     position: u32::try_from(pos).expect("position"),
                     voter_id: pkg.voter_id,
-                    digest: pkg_digest(&env.package),
+                    digest: pkg.digest(),
                     cast_at: pkg.cast_at,
                 };
                 out.push((lp, env.package));
@@ -621,16 +622,31 @@ pub fn build_edited_ballots(
         )
         .expect("package");
         edit(&mut bytes, &mut witness, &mut rng);
-        let pkg = parse_package(&p.wardens, &bytes).expect("edited package parses");
+        let pkg = (parse_full_package(&p.wardens, &bytes).expect("edited package parses")).package;
         let cfg = ProverConfig::from_os().expect("prover config");
         let proof = (e.circuit.prove(&cfg, &pkg, &witness, v.weight)).expect("ballot proof");
         e.circuit
             .verify(&pkg, v.weight, &proof)
             .expect("valid for the edited package");
-        let mut env = BallotEnvelope::sign(bytes, &v.sk, &mut rng).expect("sign");
+        let mut env = BallotEnvelope::sign(&p.wardens, bytes, &v.sk, &mut rng).expect("sign");
         env.validity_proof = Some(proof);
         env
     })
+}
+
+/// The receipt of a ballot built for `e`: `pkgDigest` of its package's public form.
+pub fn receipt(e: &Election, package: &[u8]) -> Digest {
+    full_pkg_digest(&e.policy.wardens, package).expect("digest")
+}
+
+/// A package as the voter built it (full form), parsed into its public form.
+pub fn built(e: &Election, package: &[u8]) -> Package {
+    (parse_full_package(&e.policy.wardens, package).expect("package")).package
+}
+
+/// A package as the hub serves it, parsed.
+pub fn served(e: &Election, package: &[u8]) -> Package {
+    built(e, package)
 }
 
 /// Per-field tally of the last ballot of each voter, each value times the census weight when

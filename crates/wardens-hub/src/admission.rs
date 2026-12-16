@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wardens_protocol::admission::{check_cast_at, check_eligibility, check_proof};
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::package::{BallotEnvelope, PackageForm};
 use wardens_protocol::params::{Census, ElectionParams};
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::AdmissionError;
@@ -70,17 +70,18 @@ impl AdmittedBatch {
 
     /// Test hook of a dishonest hub that skips admission: nothing is checked.
     #[cfg(feature = "test-hooks")]
-    pub fn unchecked(envelopes: Vec<BallotEnvelope>) -> AdmittedBatch {
+    pub fn unchecked(params: &ElectionParams, envelopes: Vec<BallotEnvelope>) -> AdmittedBatch {
         let mut b = AdmittedBatch::with_capacity(envelopes.len());
         for env in envelopes {
-            b.push_unchecked(env);
+            b.push_unchecked(params, env);
         }
         b
     }
 
-    /// Test hook: appends `env` with its digest, voter id and nonce read from its bytes.
+    /// Test hook: appends `env` with its digest, voter id and nonce read from its bytes. A
+    /// package that does not parse gets the digest of its raw bytes, which no warden recomputes.
     #[cfg(feature = "test-hooks")]
-    pub fn push_unchecked(&mut self, env: BallotEnvelope) {
+    pub fn push_unchecked(&mut self, params: &ElectionParams, env: BallotEnvelope) {
         let field = |at: usize| {
             env.package
                 .get(at..at + 32)
@@ -88,7 +89,8 @@ impl AdmittedBatch {
                 .unwrap_or([0; 32])
         };
         let (vid, nonce) = (field(33), field(65));
-        let digest = wardens_protocol::package::pkg_digest(&env.package);
+        let digest = wardens_protocol::package::full_pkg_digest(params, &env.package)
+            .unwrap_or_else(|_| wardens_protocol::package::pkg_digest(&env.package));
         self.push(env, digest, vid, nonce);
     }
 }
@@ -211,7 +213,7 @@ fn check_one(
     env: &BallotEnvelope,
     now: u64,
 ) -> Checked {
-    let e = check_eligibility(params, census, env)?;
+    let e = check_eligibility(params, census, env, PackageForm::Full)?;
     check_cast_at(e.package.cast_at, now)?;
     check_proof(params, validator, &e, env.validity_proof.as_deref())
         .map_err(|_| AdmissionError::InvalidProof)?;

@@ -23,7 +23,7 @@ use wardens_hub::{HubConfig, RegisteredWarden};
 use wardens_node::identity;
 use wardens_protocol::WardenId;
 use wardens_protocol::package::{
-    BallotEnvelope, PackageLayout, build_package_with_witness, parse_package, pkg_digest,
+    BallotEnvelope, PackageLayout, build_package_with_witness, full_pkg_digest, parse_full_package,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
@@ -103,10 +103,12 @@ fn bad_ballot(
     let (ct, _) = keys.eks[0].encaps(rng);
     let r = PackageLayout::new(&p.wardens).ct_range(1).expect("index");
     bytes[r].copy_from_slice(ct.as_bytes());
-    let pkg = parse_package(&p.wardens, &bytes).expect("parses");
+    let pkg = parse_full_package(&p.wardens, &bytes)
+        .expect("parses")
+        .package;
     let cfg = ProverConfig::from_os().expect("prover config");
     let proof = circuit.prove(&cfg, &pkg, &witness, weight).expect("proof");
-    let mut env = BallotEnvelope::sign(bytes, sk, rng).expect("sign");
+    let mut env = BallotEnvelope::sign(&p.wardens, bytes, sk, rng).expect("sign");
     env.validity_proof = Some(proof);
     env
 }
@@ -379,7 +381,7 @@ async fn binaries_run_a_verified_election() {
         .submit_batch(&keys, envelopes.clone(), retry)
         .await
         .expect("submit");
-    let bad = pkg_digest(&envelopes[2].package);
+    let bad = full_pkg_digest(&keys.params, &envelopes[2].package).expect("digest");
     assert_eq!(r.quarantined, vec![bad]);
     assert_eq!(r.certificate.k, 2);
     let (index, proof) = wait_until("rejected", Duration::from_secs(120), || async move {

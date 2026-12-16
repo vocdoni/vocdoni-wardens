@@ -25,6 +25,150 @@ fn package_len_matches_spec_example() {
     assert_eq!(layout.ct_range(0), None);
     assert_eq!(layout.t1_range(6), None);
     assert_eq!(PackageLayout { nu: 16, nf: 16 }.len(), 183_409);
+    // The public form: cd_i (32 bytes) in place of each ct_i, 1,056 bytes less per slot.
+    assert_eq!(layout.public_slot_len(), 32 + 10_240 + 16);
+    assert_eq!(layout.public_len(), 51_553);
+    assert_eq!(layout.len() - layout.public_len(), 5 * 1056);
+    assert_eq!(layout.cd_range(1), Some(113..113 + 32));
+    assert_eq!(layout.public_t0_range(1), Some(145..145 + 10_240));
+    assert_eq!(layout.public_t1_range(5), Some(51_553 - 16..51_553));
+    assert_eq!(layout.cd_range(6), None);
+    assert_eq!(PackageLayout { nu: 16, nf: 64 }.len(), 189_553);
+    assert_eq!(PackageLayout { nu: 16, nf: 64 }.public_len(), 172_657);
+}
+
+/// AC9: the full and the public form of one package give one digest, one voter signature, the
+/// same public values and `D_b`; each decoder refuses the other's form.
+#[test]
+fn both_forms_give_one_digest_and_refuse_each_other() {
+    use wardens_protocol::admission::check_eligibility;
+    use wardens_protocol::batch::{batch_digest, package_digests};
+    use wardens_protocol::params::Census;
+    let mut f = fixture(3, 2, 2, 2, 1, 64);
+    let vid = voter_id(f.voters[0].public_key().as_bytes());
+    let full = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[2, 5],
+        &mut f.rng,
+    )
+    .unwrap();
+    let parsed = parse_full_package(&f.params, &full).unwrap();
+    let public = parsed.package.to_bytes();
+    assert_eq!(public.len(), PackageLayout::new(&f.params).public_len());
+    assert_eq!(public_form(&f.params, &full).unwrap(), public);
+    assert_eq!(parse_package(&f.params, &public).unwrap(), parsed.package);
+    for (i, ct) in parsed.cts.iter().enumerate() {
+        assert_eq!(parsed.cds[i], kem_ct_digest(ct));
+        let r = PackageLayout::new(&f.params).cd_range(i as u8 + 1).unwrap();
+        assert_eq!(public[r], parsed.cds[i]);
+    }
+    let digest = pkg_digest(&public);
+    assert_eq!(full_pkg_digest(&f.params, &full).unwrap(), digest);
+    assert_eq!(parsed.digest(), digest);
+    assert_eq!(
+        pkg_digest_of(&f.params, PackageForm::Full, &full).unwrap(),
+        pkg_digest_of(&f.params, PackageForm::Public, &public).unwrap()
+    );
+    assert_ne!(pkg_digest(&full), digest, "the full bytes are never hashed");
+    assert_eq!(
+        batch_digest(&f.params.election_id, &[digest]),
+        batch_digest(
+            &f.params.election_id,
+            &package_digests(std::slice::from_ref(&public))
+        )
+    );
+    // Each decoder refuses the other form.
+    assert!(matches!(
+        parse_package(&f.params, &full),
+        Err(PackageError::Length { .. })
+    ));
+    assert!(matches!(
+        parse_full_package(&f.params, &public),
+        Err(PackageError::Length { .. })
+    ));
+    // One signature over the digest verifies in both envelopes.
+    let census = Census::new(unit_census(&f.census));
+    let submitted = BallotEnvelope::sign(&f.params, full, &f.voters[0], &mut f.rng).unwrap();
+    let mut logged = submitted.clone();
+    logged.package = public;
+    let a = check_eligibility(&f.params, Some(&census), &submitted, PackageForm::Full).unwrap();
+    let b = check_eligibility(&f.params, Some(&census), &logged, PackageForm::Public).unwrap();
+    assert_eq!((a.digest, &a.package), (b.digest, &b.package));
+    assert_eq!((a.cts.len(), b.cts.len()), (3, 0));
+    // Read as the other form, each envelope is malformed.
+    assert_eq!(
+        check_eligibility(&f.params, Some(&census), &submitted, PackageForm::Public),
+        Err(wardens_protocol::wire::AdmissionError::Malformed)
+    );
+    assert_eq!(
+        check_eligibility(&f.params, Some(&census), &logged, PackageForm::Full),
+        Err(wardens_protocol::wire::AdmissionError::Malformed)
+    );
+}
+
+/// `check_share` refuses a ciphertext that does not hash to the slot's `cd_i` before it
+/// decapsulates (SPEC.md "Custody"), and its own `ct_i` opens.
+#[test]
+fn check_share_refuses_a_ciphertext_other_than_the_bound_one() {
+    let mut f = fixture(3, 2, 2, 1, 1, 65);
+    let vid = voter_id(f.voters[0].public_key().as_bytes());
+    let full = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1],
+        &mut f.rng,
+    )
+    .unwrap();
+    let full = parse_full_package(&f.params, &full).unwrap();
+    let dk = KemDecapsKey::from_seed(&f.seeds[1]);
+    let (pkg, own) = (&full.package, &full.cts[1]);
+    assert!(check_share(&f.params, &f.matrix, 2, &dk, pkg, own).is_ok());
+    let mut flipped = own.as_bytes().to_vec();
+    flipped[9] ^= 1;
+    let flipped = wardens_crypto::Ciphertext::from_slice(&flipped).unwrap();
+    for wrong in [&full.cts[0], &full.cts[2], &flipped] {
+        assert_eq!(
+            check_share(&f.params, &f.matrix, 2, &dk, pkg, wrong).err(),
+            Some(OpenError::CtMismatch)
+        );
+    }
+}
+
+/// Kill test of [`check_share_refuses_a_ciphertext_other_than_the_bound_one`]: a package whose
+/// `cd_2` is made to bind the flipped ciphertext gets past the binding, and only then fails as
+/// `BadTransport`; the refusal above comes from the binding alone.
+#[test]
+fn without_the_binding_a_flipped_ciphertext_is_bad_transport() {
+    let mut f = fixture(3, 2, 2, 1, 1, 65);
+    let vid = voter_id(f.voters[0].public_key().as_bytes());
+    let full = build_package(
+        &f.verified,
+        &f.matrix,
+        &vid,
+        1,
+        f.verified.params.start,
+        &[1],
+        &mut f.rng,
+    )
+    .unwrap();
+    let full = parse_full_package(&f.params, &full).unwrap();
+    let dk = KemDecapsKey::from_seed(&f.seeds[1]);
+    let mut flipped = full.cts[1].as_bytes().to_vec();
+    flipped[9] ^= 1;
+    let flipped = wardens_crypto::Ciphertext::from_slice(&flipped).unwrap();
+    let mut rebound = full.package.clone();
+    rebound.cds[1] = kem_ct_digest(&flipped);
+    assert_eq!(
+        check_share(&f.params, &f.matrix, 2, &dk, &rebound, &flipped).err(),
+        Some(OpenError::BadTransport)
+    );
 }
 
 #[test]
@@ -50,12 +194,12 @@ fn build_parse_check_round_trip() {
         .unwrap();
         assert_eq!(bytes.len(), PackageLayout::new(&f.params).len());
         assert_eq!(bytes[0], PACKAGE_VERSION);
-        let pkg = parse_package(&f.params, &bytes).unwrap();
+        let pkg = parse_full_package(&f.params, &bytes).unwrap();
         assert_eq!(pkg.voter_id, vid);
         let opened: Vec<_> = dks(&f)
             .iter()
             .enumerate()
-            .map(|(i, dk)| check_share(&f.params, &f.matrix, (i + 1) as u8, dk, &pkg).unwrap())
+            .map(|(i, dk)| check_full_share(&f.params, &f.matrix, (i + 1) as u8, dk, &pkg).unwrap())
             .collect();
         for (field, &vote) in votes.iter().enumerate() {
             let pts: Vec<(u8, Fp)> = (1..=theta)
@@ -65,11 +209,11 @@ fn build_parse_check_round_trip() {
         }
         let dk = KemDecapsKey::from_seed(&f.seeds[0]);
         assert_eq!(
-            check_share(&f.params, &f.matrix, nu + 1, &dk, &pkg).err(),
+            check_full_share(&f.params, &f.matrix, nu + 1, &dk, &pkg).err(),
             Some(OpenError::Index)
         );
         assert_eq!(
-            check_share(&f.params, &f.matrix, 0, &dk, &pkg).err(),
+            check_full_share(&f.params, &f.matrix, 0, &dk, &pkg).err(),
             Some(OpenError::Index)
         );
     }
@@ -91,10 +235,10 @@ fn corrupted_ct_fails_the_check() {
     .unwrap();
     let r = PackageLayout::new(&f.params).ct_range(2).unwrap();
     bytes[r.start + 5] ^= 0x01;
-    let pkg = parse_package(&f.params, &bytes).unwrap();
+    let pkg = parse_full_package(&f.params, &bytes).unwrap();
     for (i, dk) in dks(&f).iter().enumerate() {
         let index = (i + 1) as u8;
-        let res = check_share(&f.params, &f.matrix, index, dk, &pkg);
+        let res = check_full_share(&f.params, &f.matrix, index, dk, &pkg);
         assert_eq!(res.err(), (index == 2).then_some(OpenError::BadTransport));
     }
 }
@@ -119,10 +263,10 @@ fn corrupted_t0_fails_the_check() {
         let at = r.start + 8 * word;
         let x = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         b[at..at + 8].copy_from_slice(&((x + 1) % P).to_le_bytes());
-        let pkg = parse_package(&f.params, &b).unwrap();
+        let pkg = parse_full_package(&f.params, &b).unwrap();
         for (i, dk) in dks(&f).iter().enumerate() {
             let index = (i + 1) as u8;
-            let res = check_share(&f.params, &f.matrix, index, dk, &pkg);
+            let res = check_full_share(&f.params, &f.matrix, index, dk, &pkg);
             assert_eq!(res.err(), (index == 3).then_some(OpenError::BadTransport));
         }
     }
@@ -147,18 +291,18 @@ fn check_is_bound_to_the_warden_index_and_the_nonce() {
     let layout = PackageLayout::new(&f.params);
     let (s1, s2) = (layout.ct_range(1).unwrap(), layout.ct_range(2).unwrap());
     bytes.copy_within(s1.start..s1.start + layout.slot_len(), s2.start);
-    let pkg = parse_package(&f.params, &bytes).unwrap();
-    assert!(check_share(&f.params, &f.matrix, 1, &dk1, &pkg).is_ok());
+    let pkg = parse_full_package(&f.params, &bytes).unwrap();
+    assert!(check_full_share(&f.params, &f.matrix, 1, &dk1, &pkg).is_ok());
     assert_eq!(
-        check_share(&f.params, &f.matrix, 2, &dk1, &pkg).err(),
+        check_full_share(&f.params, &f.matrix, 2, &dk1, &pkg).err(),
         Some(OpenError::BadTransport)
     );
     let mut other_nonce = bytes.clone();
     other_nonce[65] ^= 1;
-    let pkg = parse_package(&f.params, &other_nonce).unwrap();
+    let pkg = parse_full_package(&f.params, &other_nonce).unwrap();
     for (i, dk) in dks(&f).iter().enumerate() {
         assert_eq!(
-            check_share(&f.params, &f.matrix, (i + 1) as u8, dk, &pkg).err(),
+            check_full_share(&f.params, &f.matrix, (i + 1) as u8, dk, &pkg).err(),
             Some(OpenError::BadTransport)
         );
     }
@@ -179,14 +323,14 @@ fn package_with_another_elections_matrix_fails_the_check() {
         &mut f.rng,
     )
     .unwrap();
-    let pkg = parse_package(&f.params, &bytes).unwrap();
+    let pkg = parse_full_package(&f.params, &bytes).unwrap();
     for (i, dk) in dks(&f).iter().enumerate() {
         let index = (i + 1) as u8;
         assert_eq!(
-            check_share(&f.params, &f.matrix, index, dk, &pkg).err(),
+            check_full_share(&f.params, &f.matrix, index, dk, &pkg).err(),
             Some(OpenError::BadTransport)
         );
-        assert!(check_share(&f.params, &other, index, dk, &pkg).is_ok());
+        assert!(check_full_share(&f.params, &other, index, dk, &pkg).is_ok());
     }
 }
 
@@ -206,19 +350,19 @@ fn parse_rejects_malformed_packages() {
     .unwrap();
     let n = bytes.len();
     assert!(matches!(
-        parse_package(&f.params, &bytes[..n - 1]),
+        parse_full_package(&f.params, &bytes[..n - 1]),
         Err(PackageError::Length { .. })
     ));
     let mut long = bytes.clone();
     long.push(0);
     assert!(matches!(
-        parse_package(&f.params, &long),
+        parse_full_package(&f.params, &long),
         Err(PackageError::Length { .. })
     ));
     let mut e = bytes.clone();
     e[1] ^= 1;
     assert_eq!(
-        parse_package(&f.params, &e),
+        parse_full_package(&f.params, &e),
         Err(PackageError::WrongElection)
     );
 }
@@ -237,12 +381,22 @@ fn old_package_versions_are_refused() {
         &mut f.rng,
     )
     .unwrap();
-    assert_eq!(bytes[0], 7);
-    for version in [1u8, 2, 3, 4, 5, 6, 8, 0xA4] {
-        let mut v = bytes.clone();
+    assert_eq!(bytes[0], 8);
+    let public = parse_full_package(&f.params, &bytes)
+        .unwrap()
+        .package
+        .to_bytes();
+    for version in [1u8, 2, 3, 4, 5, 6, 7, 9, 0xA4] {
+        let mut v = public.clone();
         v[0] = version;
         assert_eq!(
             parse_package(&f.params, &v),
+            Err(PackageError::Version(version))
+        );
+        let mut v = bytes.clone();
+        v[0] = version;
+        assert_eq!(
+            parse_full_package(&f.params, &v),
             Err(PackageError::Version(version))
         );
     }
@@ -267,19 +421,22 @@ fn the_package_binds_its_weight() {
     )
     .unwrap();
     assert_eq!(bytes[97..105], 7u64.to_le_bytes());
-    let pkg = parse_package(&f.params, &bytes).unwrap();
+    let pkg = parse_full_package(&f.params, &bytes).unwrap();
     assert_eq!(pkg.weight, 7);
     assert_eq!(pkg.to_bytes(), bytes);
     let mut other = bytes.clone();
     other[97..105].copy_from_slice(&8u64.to_le_bytes());
-    assert_eq!(parse_package(&f.params, &other).unwrap().weight, 8);
-    assert_ne!(pkg_digest(&other), pkg_digest(&bytes));
+    assert_eq!(parse_full_package(&f.params, &other).unwrap().weight, 8);
+    assert_ne!(
+        full_pkg_digest(&f.params, &other).unwrap(),
+        full_pkg_digest(&f.params, &bytes).unwrap()
+    );
     for w in [0, MAX_CENSUS_WEIGHT + 1, u64::MAX] {
         let mut bad = bytes.clone();
         bad[97..105].copy_from_slice(&w.to_le_bytes());
         assert!(
             matches!(
-                parse_package(&f.params, &bad),
+                parse_full_package(&f.params, &bad),
                 Err(PackageError::Decode(DecodeError::InvalidValue("weight")))
             ),
             "{w}"
@@ -310,13 +467,19 @@ fn the_package_binds_its_cast_at() {
     assert_eq!(bytes[CAST_AT_RANGE], at.to_le_bytes());
     assert_eq!(header_cast_at(&bytes), Some(at));
     assert_eq!(header_cast_at(&bytes[..HEADER_LEN - 1]), None);
-    let pkg = parse_package(&f.params, &bytes).unwrap();
+    let pkg = parse_full_package(&f.params, &bytes).unwrap();
     assert_eq!(pkg.cast_at, at);
     assert_eq!(pkg.to_bytes(), bytes);
     let mut other = bytes.clone();
     other[CAST_AT_RANGE].copy_from_slice(&(at + 1).to_le_bytes());
-    assert_eq!(parse_package(&f.params, &other).unwrap().cast_at, at + 1);
-    assert_ne!(pkg_digest(&other), pkg_digest(&bytes));
+    assert_eq!(
+        parse_full_package(&f.params, &other).unwrap().cast_at,
+        at + 1
+    );
+    assert_ne!(
+        full_pkg_digest(&f.params, &other).unwrap(),
+        full_pkg_digest(&f.params, &bytes).unwrap()
+    );
 }
 
 #[test]
@@ -344,7 +507,7 @@ fn non_canonical_t0_or_t1_is_refused_at_parse() {
             let mut nc = bytes.clone();
             nc[at..at + 8].copy_from_slice(&word.to_le_bytes());
             assert!(matches!(
-                parse_package(&f.params, &nc),
+                parse_full_package(&f.params, &nc),
                 Err(PackageError::Decode(_))
             ));
         }
@@ -367,18 +530,18 @@ fn altered_t1_opens_to_a_share_shifted_by_the_delta() {
         &mut f.rng,
     )
     .unwrap();
-    let honest = parse_package(&f.params, &bytes).unwrap();
+    let honest = parse_full_package(&f.params, &bytes).unwrap();
     let delta = Fp::from_canonical(12_345).unwrap();
     let r = PackageLayout::new(&f.params).t1_range(2).unwrap();
     // Warden 2, field 1.
     let t1 = honest.commitments[1].t1[1] + delta;
     let mut altered = bytes.clone();
     altered[r.start + 8..r.start + 16].copy_from_slice(&t1.to_le_bytes());
-    let pkg = parse_package(&f.params, &altered).unwrap();
+    let pkg = parse_full_package(&f.params, &altered).unwrap();
     for (i, dk) in dks(&f).iter().enumerate() {
         let index = (i + 1) as u8;
-        let want = check_share(&f.params, &f.matrix, index, dk, &honest).unwrap();
-        let got = check_share(&f.params, &f.matrix, index, dk, &pkg).unwrap();
+        let want = check_full_share(&f.params, &f.matrix, index, dk, &honest).unwrap();
+        let got = check_full_share(&f.params, &f.matrix, index, dk, &pkg).unwrap();
         if index == 2 {
             assert_eq!(got.s[0], want.s[0]);
             assert_eq!(got.s[1], want.s[1] + delta);
@@ -403,7 +566,7 @@ fn revote_uses_fresh_nonce_and_ciphertexts() {
             &mut f.rng,
         )
         .unwrap();
-        parse_package(&f.params, &b).unwrap()
+        parse_full_package(&f.params, &b).unwrap()
     };
     let (a, b) = (build(), build());
     assert_ne!(a.nonce, b.nonce);
@@ -448,9 +611,9 @@ fn opened_shares_through_packages_give_the_vote_sum() {
             &mut f.rng,
         )
         .unwrap();
-        let pkg = parse_package(&f.params, &b).unwrap();
+        let pkg = parse_full_package(&f.params, &b).unwrap();
         for (i, sum) in sums.iter_mut().enumerate() {
-            let o = check_share(&f.params, &f.matrix, (i + 1) as u8, &dks[i], &pkg).unwrap();
+            let o = check_full_share(&f.params, &f.matrix, (i + 1) as u8, &dks[i], &pkg).unwrap();
             for (s, x) in sum.iter_mut().zip(o.s.iter()) {
                 *s += *x;
             }
@@ -531,10 +694,14 @@ fn envelope_signature_binds_pkg_digest() {
         &mut f.rng,
     )
     .unwrap();
-    let env = BallotEnvelope::sign(bytes.clone(), &f.voters[0], &mut f.rng).unwrap();
+    let env = BallotEnvelope::sign(&f.params, bytes.clone(), &f.voters[0], &mut f.rng).unwrap();
     let pk = wardens_crypto::UserPublicKey::from_bytes(&env.voter_pk).unwrap();
-    pk.verify("ballot", &pkg_digest(&bytes), &env.voter_sig)
-        .unwrap();
+    pk.verify(
+        "ballot",
+        &full_pkg_digest(&f.params, &bytes).unwrap(),
+        &env.voter_sig,
+    )
+    .unwrap();
     assert_eq!(voter_id(&env.voter_pk), vid);
 }
 
@@ -564,7 +731,7 @@ fn witness_build_is_byte_identical() {
     )
     .unwrap();
     assert_eq!(plain, bytes);
-    let pkg = parse_package(&f.params, &bytes).unwrap();
+    let pkg = parse_full_package(&f.params, &bytes).unwrap();
     assert_eq!(w.nonce, pkg.nonce);
     assert_eq!((w.seeds.len(), w.r.len(), w.coeffs.len()), (3, 3, 2));
     for (c, v) in w.coeffs.iter().zip(votes) {
@@ -587,7 +754,7 @@ fn witness_build_is_byte_identical() {
         assert_eq!(*w.r[i], *expand_r(&w.seeds[i]));
         let c = wardens_crypto::lattice::commit(&f.matrix, &s_i, &w.r[i]).unwrap();
         assert_eq!(c, pkg.commitments[i]);
-        let opened = check_share(&f.params, &f.matrix, index, &dk, &pkg).unwrap();
+        let opened = check_full_share(&f.params, &f.matrix, index, &dk, &pkg).unwrap();
         assert_eq!(*opened.s, s_i);
         assert_eq!(*opened.r, *w.r[i]);
     }
@@ -610,12 +777,12 @@ fn sixteen_fields_sixteen_wardens() {
     )
     .unwrap();
     assert_eq!(bytes.len(), 183_409);
-    let pkg = parse_package(&f.params, &bytes).unwrap();
+    let pkg = parse_full_package(&f.params, &bytes).unwrap();
     let opened: Vec<_> = dks(&f)
         .iter()
         .enumerate()
         .take(9)
-        .map(|(i, dk)| check_share(&f.params, &f.matrix, (i + 1) as u8, dk, &pkg).unwrap())
+        .map(|(i, dk)| check_full_share(&f.params, &f.matrix, (i + 1) as u8, dk, &pkg).unwrap())
         .collect();
     for (field, &vote) in votes.iter().enumerate() {
         let pts: Vec<(u8, Fp)> = (1..=9u8)
@@ -667,13 +834,14 @@ fn verified_batch_check_fails_closed() {
             )
             .unwrap();
             let proof = vec![p[t1]; 4];
-            let mut e = BallotEnvelope::sign(p, &f.voters[0], &mut f.rng).unwrap();
+            let mut e = BallotEnvelope::sign(&f.params, p, &f.voters[0], &mut f.rng).unwrap();
             e.validity_proof = Some(proof);
             e
         })
         .collect();
     let v: &dyn wardens_protocol::validator::BallotValidator = &FirstT1Byte;
-    let check = |e: &[BallotEnvelope], v| check_batch(&params, Some(&census), v, e);
+    let check =
+        |e: &[BallotEnvelope], v| check_batch(&params, Some(&census), v, e, PackageForm::Full);
     check(&envs, Some(v)).unwrap();
     // No validator, a missing proof, a wrong proof, an altered t1, a repeated package.
     assert!(check(&envs, None).is_err());
@@ -686,9 +854,14 @@ fn verified_batch_check_fails_closed() {
     // An altered t1, re-signed by its voter, keeps the original proof: the proof fails.
     let mut altered = envs.clone();
     altered[0].package[t1] ^= 1;
-    let resigned = BallotEnvelope::sign(altered[0].package.clone(), &f.voters[0], &mut f.rng)
-        .unwrap()
-        .voter_sig;
+    let resigned = BallotEnvelope::sign(
+        &f.params,
+        altered[0].package.clone(),
+        &f.voters[0],
+        &mut f.rng,
+    )
+    .unwrap()
+    .voter_sig;
     let unsigned = altered.clone();
     altered[0].voter_sig = resigned;
     assert!(matches!(

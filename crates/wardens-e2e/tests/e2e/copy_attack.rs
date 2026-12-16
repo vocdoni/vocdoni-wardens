@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use wardens_crypto::os_rng;
 use wardens_hub::HubTimeouts;
-use wardens_protocol::package::{BallotEnvelope, pkg_digest};
+use wardens_protocol::package::BallotEnvelope;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::PackageStatus;
 use wardens_protocol::wire::{AdmissionError, ErrorCode};
@@ -50,7 +50,13 @@ async fn ac_e22_copy_attack() {
     c.submit(&e, ballots).await;
 
     // Unchanged copy in the attacker's envelope.
-    let copy = BallotEnvelope::sign(victim.package.clone(), &voter_sk(9), &mut os_rng()).unwrap();
+    let copy = BallotEnvelope::sign(
+        &e.params,
+        victim.package.clone(),
+        &voter_sk(9),
+        &mut os_rng(),
+    )
+    .unwrap();
     match c.try_submit(&e, vec![copy]).await {
         Err(SdkError::Api(a)) => {
             assert_eq!(a.code, ErrorCode::BatchRejected);
@@ -63,8 +69,8 @@ async fn ac_e22_copy_attack() {
     // and signed by a census member) ...
     let mut pkg = victim.package.clone();
     pkg[VOTER_ID_AT..VOTER_ID_AT + 32].copy_from_slice(&voter_vid(9));
-    let rewritten = BallotEnvelope::sign(pkg, &voter_sk(9), &mut os_rng()).unwrap();
-    let digest = pkg_digest(&rewritten.package);
+    let rewritten = BallotEnvelope::sign(&e.params, pkg, &voter_sk(9), &mut os_rng()).unwrap();
+    let digest = digest_of(&rewritten.package);
     c.submit(&e, vec![rewritten]).await;
     c.close(&e).await;
     let r = c.wait_terminal(&e.id, Duration::from_secs(60)).await;
@@ -105,10 +111,10 @@ async fn copy_attack_complaint_is_upheld_and_victim_counted() {
     let ballots = with_proofs(build_ballots(&e.keys, &honest).await);
     let mut pkg = ballots[0].package.clone();
     pkg[VOTER_ID_AT..VOTER_ID_AT + 32].copy_from_slice(&voter_vid(9));
-    let mut copy = BallotEnvelope::sign(pkg, &voter_sk(9), &mut os_rng()).unwrap();
+    let mut copy = BallotEnvelope::sign(&e.params, pkg, &voter_sk(9), &mut os_rng()).unwrap();
     copy.validity_proof = Some(test_proof(&copy.package));
     let copy_package = copy.package.clone();
-    let digest = pkg_digest(&copy.package);
+    let digest = digest_of(&copy.package);
     let mut batch = ballots.clone();
     batch.push(copy);
     let r = c.submit(&e, batch).await;

@@ -4,9 +4,8 @@ use std::time::Duration;
 
 use wardens_crypto::os_rng;
 use wardens_hub::HubTimeouts;
-use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest, package_digests};
+use wardens_protocol::batch::{CustodyAck, CustodyCertificate, batch_digest};
 use wardens_protocol::error::CustodyError;
-use wardens_protocol::package::pkg_digest;
 use wardens_protocol::state::ElectionState;
 use wardens_sdk::{VerifyError, verify_certificate_offline};
 
@@ -42,12 +41,12 @@ async fn ac_e07_corrupted_ct_excluded_revote_counts() {
     let mut b1 = build_ballots(&e.keys, &honest).await;
     let bad10 = build_corrupt_ballot(&e.keys, 10, vec![1], vec![2]).await;
     let bad11 = build_corrupt_ballot(&e.keys, 11, vec![1], vec![2]).await;
-    let bad = [pkg_digest(&bad10.package), pkg_digest(&bad11.package)];
+    let bad = [digest_of(&bad10.package), digest_of(&bad11.package)];
     b1.push(bad10);
     b1.push(bad11);
     c.submit(&e, b1).await;
     let revote = build_ballots(&e.keys, &[(11, vec![1])]).await;
-    let revote_digest = pkg_digest(&revote[0].package);
+    let revote_digest = digest_of(&revote[0].package);
     c.submit(&e, revote).await;
     c.close(&e).await;
 
@@ -140,7 +139,8 @@ async fn ac_e10_certificate_offline_verification() {
     // A certificate with q valid committee acks over real packages, for a (batch_no, D_b) the
     // log does not hold.
     let other_packages: Vec<Vec<u8>> = ballots[10..].iter().map(|b| b.package.clone()).collect();
-    let d_b = batch_digest(&e.id, &package_digests(&other_packages));
+    let digests: Vec<_> = other_packages.iter().map(|p| digest_of(p)).collect();
+    let d_b = batch_digest(&e.id, &digests);
     let (n, prev) = (1u32, resp.log_head);
     let acks = [1u8, 2]
         .iter()
@@ -166,9 +166,10 @@ async fn ac_e10_certificate_offline_verification() {
         k: 10,
         acks,
     };
-    unlogged
-        .verify_with_packages(p, &t, &other_packages)
-        .unwrap();
+    let public: Vec<Vec<u8>> = (other_packages.iter())
+        .map(|x| wardens_protocol::package::public_form(p, x).unwrap())
+        .collect();
+    unlogged.verify_with_packages(p, &t, &public).unwrap();
     assert_eq!(
         custody(verify_certificate_offline(
             p,

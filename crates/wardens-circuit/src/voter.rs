@@ -3,7 +3,7 @@
 use rand::CryptoRng;
 use wardens_crypto::UserSigningKey;
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::{BallotEnvelope, build_package_with_witness, parse_package};
+use wardens_protocol::package::{BallotEnvelope, build_package_with_witness, parse_full_package};
 use wardens_protocol::params::voter_id;
 use zeroize::Zeroizing;
 
@@ -39,12 +39,15 @@ pub fn build_ballot<R: CryptoRng + ?Sized>(
     let (bytes, witness) =
         build_package_with_witness(keys, c.matrix(), &vid, weight, cast_at, &lanes, rng)
             .map_err(|e| ProveError::Build(e.to_string()))?;
-    let pkg = parse_package(&p.wardens, &bytes).map_err(|e| ProveError::Build(e.to_string()))?;
+    // The proof is over the public form, which the voter derives from the full one it built.
+    let pkg = parse_full_package(&p.wardens, &bytes)
+        .map_err(|e| ProveError::Build(e.to_string()))?
+        .package;
     let proof = c.prove(&ProverConfig::from_os()?, &pkg, &witness, weight)?;
     c.verify(&pkg, weight, &proof)
         .map_err(|_| ProveError::SelfCheck)?;
-    let mut env =
-        BallotEnvelope::sign(bytes, voter, rng).map_err(|e| ProveError::Build(e.to_string()))?;
+    let mut env = BallotEnvelope::sign(&p.wardens, bytes, voter, rng)
+        .map_err(|e| ProveError::Build(e.to_string()))?;
     env.validity_proof = Some(proof);
     Ok(env)
 }

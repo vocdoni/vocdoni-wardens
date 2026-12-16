@@ -125,6 +125,10 @@ pub enum OpenError {
     BadTransport,
     #[error("warden index out of range")]
     Index,
+    /// The ciphertext given does not hash to the package's `cd_i`: a delivery fault, never a
+    /// claim about the voter (SPEC.md "Custody").
+    #[error("ciphertext does not match the package's cd_i")]
+    CtMismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

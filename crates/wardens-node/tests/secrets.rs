@@ -11,7 +11,7 @@ use wardens_crypto::lattice::expand_r;
 use wardens_crypto::{KemDecapsKey, KemSeed, lattice_seed};
 use wardens_node::secrets::{SecretError, SecretStore};
 use wardens_protocol::complaint::complaint_inputs;
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::parse_full_package;
 use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
 fn tmpdir(name: &str) -> PathBuf {
@@ -116,8 +116,9 @@ fn package_secrets(h: &Harness, seed: &[u8; 64], packages: &[Vec<u8>]) -> Vec<[V
     packages
         .iter()
         .map(|b| {
-            let pkg = parse_package(&h.e.params, b).unwrap();
-            let (ct, ctx, _) = complaint_inputs(1, &pkg).unwrap();
+            let pkg = parse_full_package(&h.e.params, b).unwrap();
+            let (_, ctx, _) = complaint_inputs(1, &pkg).unwrap();
+            let ct = pkg.ct(1).unwrap();
             let k = dk.decaps(ct);
             let s = lattice_seed(&k, &ctx, 1);
             let r: Vec<u8> = expand_r(&s)[..32].iter().map(|x| *x as u8).collect();

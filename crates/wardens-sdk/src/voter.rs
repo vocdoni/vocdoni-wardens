@@ -4,18 +4,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{UserSigningKey, os_rng};
+use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::Credential;
 use wardens_protocol::error::PackageError;
-use wardens_protocol::package::{BallotEnvelope, build_package};
+use wardens_protocol::package::{BallotEnvelope, build_package, full_pkg_digest};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, voter_id};
 
 use wardens_protocol::wire::{BatchCommittedResponse, SubmitBatch};
 
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
+
+/// The receipt of a ballot the voter built: `pkgDigest` of its package's public form, the form
+/// the log holds (SPEC.md "Ballot package"). `env.package` is the full form the voter submits.
+pub fn receipt(params: &ElectionParams, env: &BallotEnvelope) -> Result<Digest, SdkError> {
+    Ok(full_pkg_digest(params, &env.package)?)
+}
 
 /// What a voter accepts beyond a verified key set. The organizer chooses θ, and with θ = 1 a single warden
 /// can open every ballot, so the default refuses it even when the params set `allow_theta_one`.
@@ -211,7 +218,12 @@ impl Voter {
             votes,
             &mut rng,
         )?;
-        Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
+        Ok(BallotEnvelope::sign(
+            &keys.params,
+            package,
+            &self.sk,
+            &mut rng,
+        )?)
     }
 
     /// An unverified CSP election's ballot: checks `credential` (weight 1) against the params'
@@ -268,7 +280,12 @@ impl Voter {
                 .ok_or(SdkError::InvalidInput("package shorter than its layout"))?;
             *byte ^= 0x01;
         }
-        Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
+        Ok(BallotEnvelope::sign(
+            &keys.params,
+            package,
+            &self.sk,
+            &mut rng,
+        )?)
     }
 
     /// Test hook: shares `votes` as usual, then adds one to every share of each warden in
@@ -322,6 +339,11 @@ impl Voter {
             &rows,
             &mut rng,
         )?;
-        Ok(BallotEnvelope::sign(package, &self.sk, &mut rng)?)
+        Ok(BallotEnvelope::sign(
+            &keys.params,
+            package,
+            &self.sk,
+            &mut rng,
+        )?)
     }
 }

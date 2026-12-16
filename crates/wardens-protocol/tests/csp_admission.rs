@@ -6,7 +6,7 @@ use common::*;
 use wardens_crypto::UserSigningKey;
 use wardens_protocol::admission::{BatchCheckError, check_batch, check_envelope};
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
-use wardens_protocol::package::{BallotEnvelope, Package, build_package};
+use wardens_protocol::package::{BallotEnvelope, Package, PackageForm, build_package};
 use wardens_protocol::params::{Census, ElectionParams, Eligibility, FLAG_VERIFIED, voter_id};
 use wardens_protocol::tags::sig as st;
 use wardens_protocol::validator::{BallotValidator, NoProofValidator, ValidityError};
@@ -83,7 +83,7 @@ impl Csp {
             &mut self.f.rng,
         )
         .unwrap();
-        let mut env = BallotEnvelope::sign(pkg, sk, &mut self.f.rng).unwrap();
+        let mut env = BallotEnvelope::sign(&self.params, pkg, sk, &mut self.f.rng).unwrap();
         env.csp_sig = csp_sig;
         if self.params.verified() {
             env.validity_proof = Some(weight.to_le_bytes().to_vec());
@@ -101,12 +101,14 @@ impl Csp {
 
     /// The single check's refusal, which a warden's batch check reports at the same position.
     fn refusal(&self, env: &BallotEnvelope) -> AdmissionError {
-        let one = check_envelope(&self.params, None, self.validator, env).unwrap_err();
+        let one =
+            check_envelope(&self.params, None, self.validator, env, PackageForm::Full).unwrap_err();
         match check_batch(
             &self.params,
             None,
             Some(self.validator),
             std::slice::from_ref(env),
+            PackageForm::Full,
         ) {
             Err(BatchCheckError::Refused { position: 0, error }) => assert_eq!(error, one),
             other => panic!("batch check: {other:?}"),
@@ -121,10 +123,17 @@ fn each_csp_failure_is_refused_in_an_unverified_election() {
     let mut c = csp(false);
     let eid = c.params.election_id;
     let honest = c.honest(0, 1);
-    let e = check_envelope(&c.params, None, c.validator, &honest).unwrap();
+    let e = check_envelope(&c.params, None, c.validator, &honest, PackageForm::Full).unwrap();
     assert_eq!(e.package.weight, 1);
     // A census is ignored in CSP mode: the params name the key.
-    check_envelope(&c.params, Some(&Census::default()), c.validator, &honest).unwrap();
+    check_envelope(
+        &c.params,
+        Some(&Census::default()),
+        c.validator,
+        &honest,
+        PackageForm::Full,
+    )
+    .unwrap();
 
     assert_eq!(
         {
@@ -182,10 +191,12 @@ fn each_csp_failure_is_refused_in_an_unverified_election() {
     // A valid credential of weight 7 in an unverified election, which binds no weight.
     let seven = c.honest(0, 7);
     assert_eq!(c.refusal(&seven), AdmissionError::WeightMismatch);
-    // Another envelope version.
-    let mut v2 = honest.clone();
-    v2.version = 2;
-    assert_eq!(c.refusal(&v2), AdmissionError::Malformed);
+    // Another envelope version: the retired 1, or a later one.
+    for version in [1, 3] {
+        let mut other = honest.clone();
+        other.version = version;
+        assert_eq!(c.refusal(&other), AdmissionError::Malformed);
+    }
 }
 
 /// Verified CSP mode: the validator gets the credential weight, which the package binds.
@@ -193,18 +204,31 @@ fn each_csp_failure_is_refused_in_an_unverified_election() {
 fn the_validator_gets_the_credential_weight() {
     let mut c = csp(true);
     let heavy = c.honest(1, 5);
-    let e = check_envelope(&c.params, None, c.validator, &heavy).unwrap();
+    let e = check_envelope(&c.params, None, c.validator, &heavy, PackageForm::Full).unwrap();
     assert_eq!(e.package.weight, 5);
     let mut light_proof = heavy.clone();
     light_proof.validity_proof = Some(1u64.to_le_bytes().to_vec());
     assert_eq!(
-        check_envelope(&c.params, None, c.validator, &light_proof),
+        check_envelope(
+            &c.params,
+            None,
+            c.validator,
+            &light_proof,
+            PackageForm::Full
+        ),
         Err(AdmissionError::InvalidProof)
     );
     // A revote of the same voter with another valid credential is judged on its own.
     let again = c.honest(1, 5);
     assert_ne!(again.csp_sig, heavy.csp_sig);
-    check_batch(&c.params, None, Some(c.validator), &[heavy, again]).unwrap();
+    check_batch(
+        &c.params,
+        None,
+        Some(c.validator),
+        &[heavy, again],
+        PackageForm::Full,
+    )
+    .unwrap();
 }
 
 /// Census mode refuses an envelope that carries a CSP signature, and a package whose weight is
@@ -228,15 +252,28 @@ fn census_mode_refuses_a_credential_and_another_weight() {
         &mut f.rng,
     )
     .unwrap();
-    let mut env = BallotEnvelope::sign(pkg, &f.voters[0], &mut f.rng).unwrap();
-    check_envelope(&f.params, Some(&census), &NoProofValidator, &env).unwrap();
+    let mut env = BallotEnvelope::sign(&f.params, pkg, &f.voters[0], &mut f.rng).unwrap();
+    check_envelope(
+        &f.params,
+        Some(&census),
+        &NoProofValidator,
+        &env,
+        PackageForm::Full,
+    )
+    .unwrap();
     assert_eq!(
-        check_envelope(&f.params, None, &NoProofValidator, &env),
+        check_envelope(&f.params, None, &NoProofValidator, &env, PackageForm::Full),
         Err(AdmissionError::NotInCensus)
     );
     env.csp_sig = Some(vec![0; wardens_crypto::USER_SIG_LEN]);
     assert_eq!(
-        check_envelope(&f.params, Some(&census), &NoProofValidator, &env),
+        check_envelope(
+            &f.params,
+            Some(&census),
+            &NoProofValidator,
+            &env,
+            PackageForm::Full
+        ),
         Err(AdmissionError::Malformed)
     );
     let pkg = build_package(
@@ -249,9 +286,15 @@ fn census_mode_refuses_a_credential_and_another_weight() {
         &mut f.rng,
     )
     .unwrap();
-    let two = BallotEnvelope::sign(pkg, &f.voters[0], &mut f.rng).unwrap();
+    let two = BallotEnvelope::sign(&f.params, pkg, &f.voters[0], &mut f.rng).unwrap();
     assert_eq!(
-        check_envelope(&f.params, Some(&census), &NoProofValidator, &two),
+        check_envelope(
+            &f.params,
+            Some(&census),
+            &NoProofValidator,
+            &two,
+            PackageForm::Full
+        ),
         Err(AdmissionError::WeightMismatch)
     );
 }

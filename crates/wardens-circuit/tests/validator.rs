@@ -27,16 +27,16 @@ fn mode(num_fields: u8, weighted: bool, cost_from_weight: bool) -> BallotMode {
     }
 }
 
-/// The public values digest exactly the bytes `parse_package` read, also for packages the
-/// builder never emits: random ciphertexts, voter id and nonce, every `t1 = p − 1` and all-zero
-/// `t0`.
+/// The public values digest exactly the public form of the bytes `parse_full_package` read, also
+/// for packages the builder never emits: random ciphertexts, voter id and nonce, every
+/// `t1 = p − 1` and all-zero `t0`.
 #[test]
 fn public_values_digest_the_bytes_of_unusual_packages() {
     use rand::Rng;
     use wardens_ballot::public::{PV_PKG_DIGEST, PV_T0, public_values, words_le};
     use wardens_crypto::P;
     use wardens_protocol::package::{
-        CAST_AT_RANGE, HEADER_LEN, PackageLayout, parse_package, pkg_digest,
+        CAST_AT_RANGE, HEADER_LEN, PackageLayout, full_pkg_digest, parse_full_package,
     };
 
     let f = fixture(3, 2, mode(2, false, false), 100, 4, 7);
@@ -55,14 +55,15 @@ fn public_values_digest_the_bytes_of_unusual_packages() {
             }
             b[layout.t0_range(i).unwrap()].fill(0);
         }
-        let pkg = parse_package(params, &b).unwrap();
+        let pkg = parse_full_package(params, &b).unwrap().package;
         assert!(
             pkg.commitments
                 .iter()
                 .all(|c| c.t1.iter().all(|x| x.value() == P - 1))
         );
         let pv = public_values(&f.policy, &pkg, 1).unwrap();
-        assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&b)));
+        let digest = full_pkg_digest(params, &b).unwrap();
+        assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&digest));
     }
 }
 
@@ -171,7 +172,7 @@ mod ballot_proof {
     use wardens_circuit::witness::WitnessError;
     use wardens_crypto::Fp;
     use wardens_protocol::package::{
-        HEADER_LEN, Package, PackageLayout, PackageWitness, parse_package, pkg_digest,
+        HEADER_LEN, Package, PackageLayout, PackageWitness, full_pkg_digest, parse_full_package,
     };
     use wardens_protocol::params::ElectionParams;
 
@@ -240,9 +241,12 @@ mod ballot_proof {
         fn reparse(&self, b: &Ballot, edit: impl FnOnce(&mut Vec<u8>)) -> Package {
             let mut bytes = b.bytes.clone();
             edit(&mut bytes);
-            let pkg = parse_package(&self.f.policy.wardens, &bytes).unwrap();
+            let pkg = parse_full_package(&self.f.policy.wardens, &bytes)
+                .unwrap()
+                .package;
             let pv = public_values(&self.f.policy, &pkg, pkg.weight).unwrap();
-            assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&bytes)));
+            let digest = full_pkg_digest(&self.f.policy.wardens, &bytes).unwrap();
+            assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&digest));
             pkg
         }
 
@@ -357,9 +361,9 @@ mod ballot_proof {
         e.assert_invalid(&other, Some(&b.proof), "another package of the voter");
     }
 
-    /// The proof binds the package digest, so the ML-KEM ciphertexts and the `cast_at` no
-    /// constraint reads: one flipped ciphertext byte, a flipped nonce or `cast_at` byte and two
-    /// swapped ciphertexts.
+    /// The proof binds the package digest, so each `cd_i` and the `cast_at` no constraint
+    /// reads: one flipped ciphertext byte (a new `cd_i`), a flipped nonce or `cast_at` byte and
+    /// two swapped ciphertexts.
     #[test]
     fn ac4_proof_for_another_ciphertext_or_nonce() {
         let (e, b) = base();
@@ -373,7 +377,7 @@ mod ballot_proof {
                 (&pkg.commitments, pkg.nonce),
                 (&b.pkg.commitments, b.pkg.nonce)
             );
-            assert_ne!(pkg.cts, b.pkg.cts);
+            assert_ne!(pkg.cds, b.pkg.cds);
             e.assert_unbound(&pkg, &b.proof, &format!("ct_{i} byte"));
         }
         let pkg = e.reparse(b, |x| x[HEADER_LEN - 17] ^= 1);
@@ -398,7 +402,7 @@ mod ballot_proof {
             x.copy_within(r2.clone(), r1.start);
             x[r2].copy_from_slice(&first);
         });
-        assert_eq!((&pkg.cts[0], &pkg.cts[1]), (&b.pkg.cts[1], &b.pkg.cts[0]));
+        assert_eq!((&pkg.cds[0], &pkg.cds[1]), (&b.pkg.cds[1], &b.pkg.cds[0]));
         assert_eq!(&pkg.commitments, &b.pkg.commitments);
         e.assert_unbound(&pkg, &b.proof, "ct_1 and ct_2 swapped");
     }
@@ -408,7 +412,8 @@ mod ballot_proof {
     fn public_values_carry_the_package_digest() {
         let (e, b) = base();
         let pv = public_values(&e.f.policy, &b.pkg, WEIGHT).unwrap();
-        assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&pkg_digest(&b.bytes)));
+        let digest = full_pkg_digest(&e.f.policy.wardens, &b.bytes).unwrap();
+        assert_eq!(pv[PV_PKG_DIGEST..PV_T0], words_le(&digest));
     }
 
     #[test]
@@ -594,7 +599,9 @@ mod ballot_proof {
             &mut rng,
         )
         .unwrap();
-        let pkg = parse_package(&e.f.policy.wardens, &env.package).unwrap();
+        let pkg = parse_full_package(&e.f.policy.wardens, &env.package)
+            .unwrap()
+            .package;
         assert_eq!(pkg.voter_id, e.f.voter_id(2));
         e.check(&pkg, WEIGHT, env.validity_proof.as_deref())
             .unwrap();

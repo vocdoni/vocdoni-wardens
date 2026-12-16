@@ -10,6 +10,8 @@ pub mod hash {
     pub const SEED_COMMIT: &str = "seed-commit";
     pub const BALLOT_CTX: &str = wardens_crypto::hash::BALLOT_CTX_TAG;
     pub const PKG_DIGEST: &str = "pkg-digest";
+    /// `cd_i = H("kem-ct", ct_i)`: what the public package holds in place of a ciphertext.
+    pub const KEM_CT: &str = "kem-ct";
     pub const BATCH_DIGEST: &str = "batch-digest";
     pub const KEY_SET_DIGEST: &str = "key-set-digest";
     pub const MANIFEST: &str = "manifest";
@@ -81,6 +83,7 @@ pub const ALL: &[&str] = &[
     hash::SEED_COMMIT,
     hash::BALLOT_CTX,
     hash::PKG_DIGEST,
+    hash::KEM_CT,
     hash::BATCH_DIGEST,
     hash::KEY_SET_DIGEST,
     hash::MANIFEST,

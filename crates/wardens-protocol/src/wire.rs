@@ -43,9 +43,13 @@ pub const MAX_PROOF_BYTES: usize = 4 * 1024 * 1024;
 /// Cap on [`batch_bytes`] of one batch, in every election, so its catch-up
 /// `BatchResponse` (plus a certificate of at most 16 acks) stays below the 64 MiB body limit.
 pub const MAX_BATCH_BYTES: usize = 48 * 1024 * 1024;
-/// Largest complaint blob: the claim (tag and 32-byte seed) and a proof of at most the complaint
-/// crate's `MAX_COMPLAINT_PROOF_BYTES` (4 MiB, pinned by a test there). Far below one chunk.
-pub const MAX_COMPLAINT_PROOF_BYTES: usize = (4 << 20) + 33;
+/// Largest proof inside a complaint blob: the complaint crate's `MAX_COMPLAINT_PROOF_BYTES`
+/// (4 MiB, pinned by a test there).
+pub const MAX_COMPLAINT_INNER_PROOF_BYTES: usize = 4 << 20;
+/// Largest complaint blob: its tag, the 1,088-byte ciphertext, the 32-byte seed and a proof of
+/// at most `MAX_COMPLAINT_INNER_PROOF_BYTES`; 4,195,425 bytes. Far below one chunk.
+pub const MAX_COMPLAINT_PROOF_BYTES: usize =
+    1 + wardens_crypto::CT_LEN + 32 + MAX_COMPLAINT_INNER_PROOF_BYTES;
 /// Batches queued per election, admission in progress included, before a submission waits.
 pub const DEFAULT_MAX_QUEUED_BATCHES: usize = 16;
 /// `Retry-After` (seconds) the hub sends with every retryable 503 but `Busy`.

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use wardens_protocol::batch::{batch_digest, log_head_next, package_digests, verify_cert_in_log};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::BallotEnvelope;
+use wardens_protocol::package::{BallotEnvelope, full_pkg_digest, public_form};
 use wardens_protocol::params::TrustedWardens;
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BATCH_FRAMING_BYTES, BatchCommittedResponse, ErrorCode,
@@ -257,15 +257,16 @@ impl Sequencer {
         resp: &BatchCommittedResponse,
     ) -> Result<(), SdkError> {
         let c = &resp.certificate;
+        let public = public_forms(keys, packages)?;
         // Quarantined or refused packages (verified elections) are left out, order kept.
-        let digests = package_digests(packages);
+        let digests = package_digests(&public);
         let out = || resp.quarantined.iter().chain(&resp.refused);
         if out().any(|q| !digests.contains(q)) {
             return Err(SdkError::InvalidInput(
                 "hub left out a package it was not sent",
             ));
         }
-        let logged: Vec<Vec<u8>> = packages
+        let logged: Vec<Vec<u8>> = public
             .iter()
             .zip(&digests)
             .filter(|(_, d)| !out().any(|q| q == *d))
@@ -296,7 +297,7 @@ impl Sequencer {
             let Some(env) = req.envelopes.get(*pos as usize) else {
                 return Ok(None);
             };
-            let d = wardens_protocol::package::pkg_digest(&env.package);
+            let d = full_pkg_digest(&keys.params, &env.package)?;
             match self.client.package_status(&id, &d).await? {
                 PackageStatus::Logged { batch_no, position } => {
                     if log.is_none() {
@@ -307,8 +308,12 @@ impl Sequencer {
                         return Ok(None);
                     };
                     let batch = self.client.batch(&id, batch_no).await?;
-                    let packages: Vec<Vec<u8>> =
-                        batch.envelopes.into_iter().map(|e| e.package).collect();
+                    let Ok(packages) = (batch.envelopes.iter())
+                        .map(|e| public_form(&keys.params, &e.package))
+                        .collect::<Result<Vec<_>, _>>()
+                    else {
+                        return Ok(None);
+                    };
                     let at = packages.get(position as usize);
                     if verify_cert_in_log(&entry.cert, entries).is_err()
                         || entry
@@ -340,7 +345,7 @@ impl Sequencer {
     ) -> Result<BatchCommittedResponse, SdkError> {
         use wardens_protocol::wire::PackageStatus;
         let id = keys.params.election_id;
-        let digests = package_digests(packages);
+        let digests = package_digests(&public_forms(keys, packages)?);
         let (mut out, mut batches) = (Vec::new(), std::collections::BTreeSet::new());
         for d in &digests {
             match self.client.package_status(&id, d).await? {
@@ -387,7 +392,7 @@ impl Sequencer {
         packages: &[Vec<u8>],
     ) -> Result<Option<BatchCommittedResponse>, SdkError> {
         let id = keys.params.election_id;
-        let d_b = batch_digest(&id, &package_digests(packages));
+        let d_b = batch_digest(&id, &package_digests(&public_forms(keys, packages)?));
         let log = self.client.log(&id).await?.entries;
         let Some(entry) = log.iter().find(|e| e.d_b == d_b) else {
             return Ok(None);
@@ -403,6 +408,14 @@ impl Sequencer {
         self.check(keys, packages, &resp)?;
         Ok(Some(resp))
     }
+}
+
+/// The public forms of submitted (full-form) packages: what the log holds and `D_b` covers
+/// (SPEC.md "Ballot package").
+fn public_forms(keys: &VerifiedKeySet, packages: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, SdkError> {
+    (packages.iter())
+        .map(|p| Ok(public_form(&keys.params, p)?))
+        .collect()
 }
 
 #[cfg(test)]

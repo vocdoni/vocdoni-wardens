@@ -95,8 +95,10 @@ fn generate() -> String {
     let matrix = Matrix::for_election(&eid).unwrap();
     let package =
         build_package(&vks, &matrix, &vid, 1, vks.params.start, &[4, 9], &mut rng).unwrap();
-    let pd = pkg_digest(&package);
-    let env = BallotEnvelope::sign(package.clone(), &voters[0], &mut rng).unwrap();
+    let parsed = parse_full_package(&params, &package).unwrap();
+    let public = parsed.package.to_bytes();
+    let pd = pkg_digest(&public);
+    let env = BallotEnvelope::sign(&params, package.clone(), &voters[0], &mut rng).unwrap();
     let d_b = batch_digest(&eid, &[pd]);
     let head0 = log_head_next(&vks.genesis, 0, &d_b);
     let ack = CustodyAck::create(eid, 0, vks.genesis, d_b, 1, 1, &wardens[0], &mut rng).unwrap();
@@ -106,9 +108,8 @@ fn generate() -> String {
     let set = ExclusionSet::from_reports(eid, head0, std::slice::from_ref(&report));
     let abstain =
         Abstain::create(eid, 2, head0, set.exclusion_digest, &wardens[1], &mut rng).unwrap();
-    let parsed = parse_package(&params, &package).unwrap();
     let dk1 = KemDecapsKey::from_seed(&seeds[0]);
-    let opening = check_share(&params, &matrix, 1, &dk1, &parsed).unwrap();
+    let opening = check_full_share(&params, &matrix, 1, &dk1, &parsed).unwrap();
     let mut sum = OpeningSum::new(2);
     sum.add(&opening).unwrap();
     let logged = LoggedPackage {
@@ -134,7 +135,7 @@ fn generate() -> String {
     let close = sign_close(&eid, params.start, &organizer, &mut rng).unwrap();
 
     let mut o = Out(vec![
-        "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2, params v5, package v6). name hex".into(),
+        "# D3 test vectors v1 (nu=3, theta=2, q=2, nf=2, params v5, package v8). name hex".into(),
     ]);
     // Hash table rows.
     o.put("canonical_params", &params.canonical());
@@ -148,6 +149,8 @@ fn generate() -> String {
     parsed.commitments[0].write(&mut c1);
     o.put("commitment.1", &c1);
     o.put("package", &package);
+    o.put("kem_ct.1", &parsed.package.cds[0]);
+    o.put("package_public", &public);
     o.put("pkg_digest", &pd);
     o.put("batch_digest", &d_b);
     o.put("key_set_digest", &vks.key_set_digest);
@@ -290,12 +293,32 @@ fn d3_vector_decoders_reject_short_long_and_non_canonical() {
     assert!(ElectionParams::decode_canonical(&canon[..canon.len() - 1]).is_err());
     assert!(ElectionParams::decode_canonical(&[canon.as_slice(), &[0]].concat()).is_err());
     let pkg = get("package");
-    assert_eq!(pkg_digest(&pkg).to_vec(), get("pkg_digest"));
-    parse_package(&params, &pkg).unwrap();
-    assert!(parse_package(&params, &pkg[..pkg.len() - 1]).is_err());
-    assert!(parse_package(&params, &[pkg.as_slice(), &[0]].concat()).is_err());
+    let public = get("package_public");
+    // Both forms give the same digest; each decoder refuses the other form.
+    assert_eq!(pkg_digest(&public).to_vec(), get("pkg_digest"));
+    assert_eq!(
+        full_pkg_digest(&params, &pkg).unwrap().to_vec(),
+        get("pkg_digest")
+    );
+    let full = parse_full_package(&params, &pkg).unwrap();
+    assert_eq!(full.cds[0].to_vec(), get("kem_ct.1"));
+    assert_eq!(kem_ct_digest(&full.cts[0]).to_vec(), get("kem_ct.1"));
+    assert_eq!(parse_package(&params, &public).unwrap(), full.package);
+    assert!(parse_package(&params, &pkg).is_err());
+    assert!(parse_full_package(&params, &public).is_err());
+    for form in [pkg.as_slice(), public.as_slice()] {
+        assert!(parse_package(&params, &form[..form.len() - 1]).is_err());
+        assert!(parse_full_package(&params, &form[..form.len() - 1]).is_err());
+        assert!(parse_package(&params, &[form, &[0]].concat()).is_err());
+        assert!(parse_full_package(&params, &[form, &[0]].concat()).is_err());
+    }
+    let layout = PackageLayout::new(&params);
     let mut nc = pkg.clone();
-    let t0 = PackageLayout::new(&params).t0_range(1).unwrap().start;
+    let t0 = layout.t0_range(1).unwrap().start;
+    nc[t0..t0 + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(parse_full_package(&params, &nc).is_err());
+    let mut nc = public.clone();
+    let t0 = layout.public_t0_range(1).unwrap().start;
     nc[t0..t0 + 8].copy_from_slice(&u64::MAX.to_le_bytes());
     assert!(parse_package(&params, &nc).is_err());
 }

@@ -12,7 +12,7 @@ use wardens_ballot::mode::BallotMode;
 use wardens_ballot::testing::{Fixture, fixture};
 use wardens_ballot::witness::encode_witness;
 use wardens_circuit::circuit::ElectionCircuit;
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::parse_full_package;
 
 const VOTES: [u64; 4] = [3, 0, 2, 1];
 const WEIGHT: u64 = 3;
@@ -56,7 +56,9 @@ fn proof_round_trips_through_the_hub_verifier() {
     let f = fx();
     let Inputs { bytes: i, weight } = inputs(&f);
     let c = ElectionCircuit::new(f.policy.clone()).unwrap();
-    let pkg = parse_package(&f.policy.wardens, &i[1]).unwrap();
+    let pkg = parse_full_package(&f.policy.wardens, &i[1])
+        .unwrap()
+        .package;
     let cold = prove_timed(&i[0], &i[1], &i[2], weight, &|| 0.0).unwrap();
     let warm = prove_timed(&i[0], &i[1], &i[2], weight, &|| 0.0).unwrap();
     assert!(!cold.1.cached && warm.1.cached);
@@ -118,7 +120,9 @@ fn witness_bytes_are_zeroed_after_proving() {
     let f = fx();
     let Inputs { bytes: i, weight } = inputs(&f);
     let c = ElectionCircuit::new(f.policy.clone()).unwrap();
-    let pkg = parse_package(&f.policy.wardens, &i[1]).unwrap();
+    let pkg = parse_full_package(&f.policy.wardens, &i[1])
+        .unwrap()
+        .package;
     let mut w = i[2].clone();
     let proof = prove_bytes_wiping(&i[0], &i[1], &mut w, weight).unwrap();
     c.verify(&pkg, weight, &proof).unwrap();

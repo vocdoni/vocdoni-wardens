@@ -429,7 +429,7 @@ fn verified_keys() -> wardens_protocol::ceremony::VerifiedKeySet {
 fn retry_hub(status: PackageStatus, then: Vec<(u16, Vec<u8>)>) -> Handler {
     let e = election();
     let id = e.params.election_id;
-    let x = wardens_protocol::package::pkg_digest(&e.batch_packages[0][0]);
+    let x = wardens_protocol::package::full_pkg_digest(&e.params, &e.batch_packages[0][0]).unwrap();
     let posts = Arc::new(AtomicUsize::new(0));
     let log = encode(&LogResponse {
         entries: e.data.log.clone(),
@@ -492,7 +492,7 @@ async fn retry(
 #[tokio::test]
 async fn a_partial_duplicate_retry_checks_each_duplicate_and_sends_the_rest() {
     let e = election();
-    let x = wardens_protocol::package::pkg_digest(&e.batch_packages[0][0]);
+    let x = wardens_protocol::package::full_pkg_digest(&e.params, &e.batch_packages[0][0]).unwrap();
     let ok = (200, encode(&committed(1)).unwrap());
     let logged = PackageStatus::Logged {
         batch_no: 0,

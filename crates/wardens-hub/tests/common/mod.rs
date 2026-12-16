@@ -434,7 +434,8 @@ impl Org {
         let vid = voter_id(sk.public_key().as_bytes());
         let matrix = self.matrix();
         let pkg = build_package(vks, &matrix, &vid, 1, cast_at, votes, &mut self.rng).unwrap();
-        let mut env = BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap();
+        let mut env =
+            BallotEnvelope::sign(&self.params, pkg, &self.voters[v], &mut self.rng).unwrap();
         if self.csp.is_some() {
             env.csp_sig = Some(self.credential(v, 1));
         }
@@ -471,7 +472,18 @@ impl Org {
             &mut self.rng,
         )
         .unwrap();
-        BallotEnvelope::sign(pkg, &self.voters[v], &mut self.rng).unwrap()
+        BallotEnvelope::sign(&self.params, pkg, &self.voters[v], &mut self.rng).unwrap()
+    }
+
+    /// The receipt of a submitted envelope: `pkgDigest` of its package's public form.
+    pub fn digest(&self, e: &BallotEnvelope) -> wardens_protocol::Digest {
+        wardens_protocol::package::full_pkg_digest(&self.params, &e.package).unwrap()
+    }
+
+    /// Warden `index`'s ciphertext in a submitted envelope's package.
+    pub fn ct(&self, e: &BallotEnvelope, index: u8) -> wardens_crypto::Ciphertext {
+        let full = wardens_protocol::package::parse_full_package(&self.params, &e.package).unwrap();
+        full.ct(index).unwrap().clone()
     }
 
     pub fn batch(&self, envelopes: Vec<BallotEnvelope>) -> SubmitBatch {

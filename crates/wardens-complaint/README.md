@@ -61,9 +61,10 @@ wardens_complaint::verify_complaint(&ek, &ct, i, &ctx, &claim, &proof) -> Result
 The prover's claim follows its own re-encryption check: a seed claim when `ct` re-encrypts, else a
 malformed one. `wardens_complaint::wardens` plugs these two into the wardens `ComplaintProver` and
 `ComplaintVerifier` traits, mapping `Claim` to `ComplaintClaim` both ways and refusing an index outside
-the committee (`1 ≤ i ≤ ν`); the wardens side passes `ek` from the verified key set, rebuilds `ct` and ctx
-from the logged package, and carries the claim in the complaint blob (`0x01 || seed || proof` or
-`0x02 || proof`).
+the committee (`1 ≤ i ≤ ν`); the wardens side passes `ek` from the verified key set, takes `ct` from the
+complaint blob once it hashes to the logged public package's `cd_i = H("kem-ct", ct_i)`, rebuilds ctx
+from that package, and carries the claim and the ciphertext in the blob (`0x03 || ct_i || seed || proof`
+or `0x04 || ct_i || proof`).
 
 ## Design
 
@@ -194,7 +195,7 @@ Every table has `BLIND-RING`. Every constraint has degree ≤ 3.
   `d`, which is free and pinned by `ρ`.
 - Statement binding. T_cpoly's public values are the BLAKE3 statement digest
   `H("complaint-seed-statement", 0xC5 || claim || ek || ct || i || ctx || seed)` (claim `0x01` seed,
-  `0x02` malformed, the wardens blob tags; seed zero for a malformed claim), absorbed before any
+  `0x02` malformed, not the wardens blob tags; seed zero for a malformed claim), absorbed before any
   challenge (as the ballot proof's package digest). `ct`'s compressed coefficients are preprocessed, in
   the commitment the verifier recomputes; `A`, `t`, `u'`, `v'`, `ρ`, `H(ek)`, `i`, ctx, the claim and the
   seed are AIR constants the verifier derives from the public inputs, covered by the digest. A proof for
@@ -248,7 +249,7 @@ proof must be zero knowledge on its own:
 ## Wire format
 
 `COMPLAINT_PROOF_VERSION (0xC5) || postcard(BatchProof)`, never a ballot version (`0xB5`); the ballot
-rules digest names it (`wardens_ballot::params::PROOF_SUITE[1]`). The 4 MiB cap applies before decoding (a complaint blob, claim and proof, is capped at 4 MiB + 33 bytes
+rules digest names it (`wardens_ballot::params::PROOF_SUITE[1]`). The 4 MiB cap applies before decoding (a complaint blob, tag, ciphertext, seed and proof, is capped at 4,195,425 bytes
 in `wardens_protocol::wire`); any
 other version, trailing or missing bytes, and
 bytes that are not the decoded proof's own encoding (postcard accepts overlong varints;

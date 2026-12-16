@@ -10,7 +10,8 @@ use wardens_crypto::{Digest, Fp, KemDecapsKey, P};
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::{
-    Package, build_package, build_package_from_shares, check_share, parse_package, pkg_digest,
+    FullPackage, Package, build_package, build_package_from_shares, check_full_share,
+    full_pkg_digest, parse_full_package,
 };
 use wardens_protocol::tally::{
     CommitmentSums, LoggedPackage, PartialResult, compute_tally, counted_set, tally_partials,
@@ -22,7 +23,10 @@ const HEAD: Digest = [7; 32];
 const EXCL: Digest = [8; 32];
 
 /// The log of `ballots` `(voter, votes)` in order, with parsed packages.
-fn submit(f: &mut Fixture, ballots: &[(usize, Vec<u64>)]) -> (Vec<LoggedPackage>, Vec<Package>) {
+fn submit(
+    f: &mut Fixture,
+    ballots: &[(usize, Vec<u64>)],
+) -> (Vec<LoggedPackage>, Vec<FullPackage>) {
     let mut log = Vec::new();
     let mut pkgs = Vec::new();
     for (pos, (voter, votes)) in ballots.iter().enumerate() {
@@ -41,10 +45,10 @@ fn submit(f: &mut Fixture, ballots: &[(usize, Vec<u64>)]) -> (Vec<LoggedPackage>
             batch_no: 0,
             position: pos as u32,
             voter_id: vid,
-            digest: pkg_digest(&b),
+            digest: full_pkg_digest(&f.params, &b).unwrap(),
             cast_at: f.verified.params.start,
         });
-        pkgs.push(parse_package(&f.params, &b).unwrap());
+        pkgs.push(parse_full_package(&f.params, &b).unwrap());
     }
     (log, pkgs)
 }
@@ -52,9 +56,9 @@ fn submit(f: &mut Fixture, ballots: &[(usize, Vec<u64>)]) -> (Vec<LoggedPackage>
 /// The packages of `counted`, in its order.
 fn counted_pkgs<'a>(
     log: &[LoggedPackage],
-    pkgs: &'a [Package],
+    pkgs: &'a [FullPackage],
     counted: &[LoggedPackage],
-) -> Vec<&'a Package> {
+) -> Vec<&'a FullPackage> {
     counted
         .iter()
         .map(|c| &pkgs[log.iter().position(|l| l.digest == c.digest).unwrap()])
@@ -62,11 +66,11 @@ fn counted_pkgs<'a>(
 }
 
 /// Warden `index`'s opening sum over `pkgs`.
-fn opening_sum(f: &Fixture, index: u8, pkgs: &[&Package]) -> OpeningSum {
+fn opening_sum(f: &Fixture, index: u8, pkgs: &[&FullPackage]) -> OpeningSum {
     let dk = KemDecapsKey::from_seed(&f.seeds[usize::from(index) - 1]);
     let mut sum = OpeningSum::new(usize::from(f.params.num_fields));
     for p in pkgs {
-        sum.add(&check_share(&f.params, &f.matrix, index, &dk, p).unwrap())
+        sum.add(&check_full_share(&f.params, &f.matrix, index, &dk, p).unwrap())
             .unwrap();
     }
     sum
@@ -101,7 +105,7 @@ fn tallied(nu: u8, theta: u8, nf: u8, ballots: &[(usize, Vec<u64>)], seed: u64) 
     let counted = counted_set(&f.params, &log, &BTreeSet::new()).unwrap();
     let cp = counted_pkgs(&log, &pkgs, &counted);
     let digest = counted_set_digest(&f.params.election_id, &counted);
-    let sums = commitment_sums(&f, &cp);
+    let sums = commitment_sums(&f, &cp.iter().map(|p| &p.package).collect::<Vec<_>>());
     let partials = (1..=nu)
         .map(|i| {
             let s = opening_sum(&f, i, &cp);
@@ -210,7 +214,7 @@ fn at_the_bound(seed: u64) -> (Fixture, Vec<Package>, Vec<OpeningSum>) {
         &mut f.rng,
     )
     .unwrap();
-    let template = parse_package(&f.params, &template).unwrap();
+    let template = parse_full_package(&f.params, &template).unwrap().package;
     let mut sums: Vec<OpeningSum> = (0..3).map(|_| OpeningSum::new(1)).collect();
     let mut pkgs = Vec::new();
     for k in 0..2u8 {
@@ -364,7 +368,7 @@ fn off_polynomial_shares_are_inconsistent() {
         &mut f.rng,
     )
     .unwrap();
-    let pkg = parse_package(&f.params, &bytes).unwrap();
+    let pkg = parse_full_package(&f.params, &bytes).unwrap();
     let points: Vec<(u8, Vec<Fp>)> = (1..=3u8)
         .map(|i| (i, opening_sum(&f, i, &[&pkg]).s().to_vec()))
         .collect();
@@ -380,7 +384,7 @@ fn revote_counts_only_the_final_package() {
     assert_eq!(counted, [log[1], log[2]]);
     let cp = counted_pkgs(&log, &pkgs, &counted);
     let digest = counted_set_digest(&f.params.election_id, &counted);
-    let sums = commitment_sums(&f, &cp);
+    let sums = commitment_sums(&f, &cp.iter().map(|p| &p.package).collect::<Vec<_>>());
     let partials: Vec<_> = (1..=3)
         .map(|i| {
             let s = opening_sum(&f, i, &cp);
@@ -403,7 +407,7 @@ fn excluded_package_is_in_no_sum() {
     assert_eq!(counted, [log[0], log[2]]);
     let cp = counted_pkgs(&log, &pkgs, &counted);
     let digest = counted_set_digest(&f.params.election_id, &counted);
-    let sums = commitment_sums(&f, &cp);
+    let sums = commitment_sums(&f, &cp.iter().map(|p| &p.package).collect::<Vec<_>>());
     assert_eq!(sums.count(), 2);
     let partials: Vec<_> = (1..=3)
         .map(|i| {
@@ -417,7 +421,7 @@ fn excluded_package_is_in_no_sum() {
     }
     assert_eq!(tally_partials(&f.params, &partials).unwrap().tally, [4]);
     // A warden that also adds the excluded package does not open the sums.
-    let all: Vec<&Package> = pkgs.iter().collect();
+    let all: Vec<&FullPackage> = pkgs.iter().collect();
     let s = opening_sum(&f, 1, &all);
     let p = partial(&mut f, 1, &digest, &s);
     assert!(matches!(

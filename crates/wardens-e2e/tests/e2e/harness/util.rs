@@ -106,7 +106,7 @@ pub async fn build_ballot_cast_at(
         let matrix = Matrix::for_election(&keys.params.election_id).expect("matrix");
         let mut rng = wardens_crypto::os_rng();
         let pkg = build_package(&keys, &matrix, &vid, 1, cast_at, &votes, &mut rng).expect("pkg");
-        BallotEnvelope::sign(pkg, &sk, &mut rng).expect("sign")
+        BallotEnvelope::sign(&keys.params, pkg, &sk, &mut rng).expect("sign")
     })
     .await
     .expect("ballot task")

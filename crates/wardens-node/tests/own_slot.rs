@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use wardens_crypto::KemDecapsKey;
 use wardens_node::open_own_slot;
-use wardens_protocol::package::{check_share, parse_package};
+use wardens_protocol::package::{check_full_share, parse_full_package};
 
 #[tokio::test]
 async fn own_slot_openings_equal_full_parse_openings_at_every_index() {
@@ -28,9 +28,9 @@ async fn own_slot_openings_equal_full_parse_openings_at_every_index() {
         };
         let dk = KemDecapsKey::from_seed(seed);
         for p in &packages {
-            let full = parse_package(&h.e.params, p)
+            let full = parse_full_package(&h.e.params, p)
                 .ok()
-                .and_then(|pkg| check_share(&h.e.params, &h.e.matrix, index, &dk, &pkg).ok());
+                .and_then(|pkg| check_full_share(&h.e.params, &h.e.matrix, index, &dk, &pkg).ok());
             let own = open_own_slot(&h.e.params, &h.e.matrix, index, &dk, p);
             match (full, own) {
                 (Some(a), Some(b)) => {

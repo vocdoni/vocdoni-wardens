@@ -9,7 +9,7 @@ use wardens_crypto::lattice::{
 };
 use wardens_crypto::{Fp, KemDecapsKey, KemSeed, os_rng};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::{build_package, check_share, parse_package};
+use wardens_protocol::package::{build_package, check_full_share, parse_full_package};
 use wardens_protocol::params::{ElectionParams, Eligibility, PARAMS_VERSION};
 
 /// Nearest-rank percentile (`p` in 0..=100) of `samples`; 0.0 for an empty slice.
@@ -168,9 +168,9 @@ pub fn check_share_bench(nu: u8, theta: u8, nf: u8, max_value: u64, n: usize) ->
     for _ in 0..n {
         let votes: Vec<u64> = (0..nf).map(|_| rng.random_range(0..=max_value)).collect();
         let bytes = build_package(&keys, &matrix, &[3; 32], 1, params.start, &votes, &mut rng)?;
-        let pkg = parse_package(&params, &bytes)?;
+        let pkg = parse_full_package(&params, &bytes)?;
         let t = Instant::now();
-        let opened = check_share(&params, &matrix, 1, dk, &pkg)?;
+        let opened = check_full_share(&params, &matrix, 1, dk, &pkg)?;
         samples.push(t.elapsed().as_secs_f64() * 1e6);
         drop(opened);
     }

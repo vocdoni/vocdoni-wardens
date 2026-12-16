@@ -210,7 +210,7 @@ fn ballot_is_signed_and_uses_fresh_randomness() {
     let pk = wardens_crypto::UserPublicKey::from_bytes(&a.voter_pk).unwrap();
     pk.verify(
         "ballot",
-        &wardens_protocol::package::pkg_digest(&a.package),
+        &wardens_sdk::receipt(&e.params, &a).unwrap(),
         &a.voter_sig,
     )
     .unwrap();
@@ -229,11 +229,11 @@ fn opened(
 ) -> Result<Vec<wardens_crypto::Fp>, wardens_protocol::error::OpenError> {
     use wardens_crypto::KemDecapsKey;
     use wardens_crypto::lattice::Matrix;
-    use wardens_protocol::package::{check_share, parse_package};
+    use wardens_protocol::package::{check_full_share, parse_full_package};
     let matrix = Matrix::for_election(&params.election_id).unwrap();
-    let pkg = parse_package(params, package).unwrap();
+    let pkg = parse_full_package(params, package).unwrap();
     let dk = KemDecapsKey::from_seed(&seeds[usize::from(i) - 1]);
-    check_share(params, &matrix, i, &dk, &pkg).map(|o| o.s.to_vec())
+    check_full_share(params, &matrix, i, &dk, &pkg).map(|o| o.s.to_vec())
 }
 
 /// One voter alternating between two elections gets each election's matrix: every package

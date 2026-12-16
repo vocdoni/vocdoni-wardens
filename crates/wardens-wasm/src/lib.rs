@@ -1,7 +1,8 @@
 //! Browser ballot prover: `prove(policy, package, witness, weight)` returns the proof
 //! bytes `ElectionCircuit::verify` accepts for the voter's `weight`: its census weight (from the
 //! organizer or the census list) or, in CSP mode, its credential's, the one the package binds.
-//! The package is built natively; building it in WASM is
+//! The package is the full form the voter built; the proof is over its public form, derived
+//! here (SPEC.md "Ballot package"). The package is built natively; building it in WASM is
 //! a follow-up. `scripts/wasm-bench.sh` times it in Node and natively; `lattice_kat` runs the
 //! lattice and package known answers (`node kat.mjs`).
 #![forbid(unsafe_code)]
@@ -13,7 +14,7 @@ use wardens_ballot::params::StarkElectionParams;
 use wardens_ballot::witness::decode_witness;
 use wardens_circuit::circuit::ElectionCircuit;
 use wardens_circuit::config::ProverConfig;
-use wardens_protocol::package::parse_package;
+use wardens_protocol::package::parse_full_package;
 use zeroize::Zeroize;
 
 /// Milliseconds per phase of one proof, and the shape it was proved at.
@@ -102,7 +103,9 @@ pub fn prove_timed(
 ) -> Result<(Vec<u8>, Timings), String> {
     let t0 = now();
     let params = StarkElectionParams::decode(policy).map_err(|e| format!("policy: {e}"))?;
-    let pkg = parse_package(&params.wardens, package).map_err(|e| format!("package: {e}"))?;
+    let pkg = parse_full_package(&params.wardens, package)
+        .map_err(|e| format!("package: {e}"))?
+        .package;
     if weight != pkg.weight {
         return Err(format!(
             "weight {weight} is not the package's weight {}",

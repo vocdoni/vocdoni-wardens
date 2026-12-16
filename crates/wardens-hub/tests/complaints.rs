@@ -15,7 +15,7 @@ use wardens_protocol::complaint::{
     ComplaintClaim, ComplaintError, ComplaintVerifier, Ready, ReadyEntry, complaint_digest,
     encode_complaint,
 };
-use wardens_protocol::package::{BallotEnvelope, Package, pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, Package};
 use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::validator::{BallotValidator, ValidityError};
@@ -130,7 +130,7 @@ impl Setup {
     /// Two held packages: wardens 0 and 1 NACK both.
     async fn two_held(&mut self) -> [BallotEnvelope; 2] {
         let b = [self.ballot(0), self.ballot(1)];
-        let ds: Vec<Digest> = b.iter().map(|e| pkg_digest(&e.package)).collect();
+        let ds: Vec<Digest> = b.iter().map(|e| self.org.digest(e)).collect();
         for w in 0..2 {
             let ds = ds.clone();
             self.c.wardens[w].set_behavior(|x| x.nack = ds);
@@ -143,12 +143,12 @@ impl Setup {
     }
 
     fn complaint(&self, index: u8, e: &BallotEnvelope, proof: &[u8]) -> WardenToHub {
-        let blob = encode_complaint(&ComplaintClaim::Malformed, proof);
-        upload(self.org.eid(), index, pkg_digest(&e.package), blob)
+        let blob = encode_complaint(&ComplaintClaim::Malformed, &self.org.ct(e, index), proof);
+        upload(self.org.eid(), index, self.org.digest(e), blob)
     }
 
     async fn status(&self, e: &BallotEnvelope) -> PackageStatus {
-        let path = routes::package(&self.org.eid(), &pkg_digest(&e.package));
+        let path = routes::package(&self.org.eid(), &self.org.digest(e));
         self.c.http.get_ok(&path).await
     }
 
@@ -240,8 +240,8 @@ async fn an_unsigned_complaint_upload_bans_nobody() {
     let WardenToHub::Complaint { sig: other, .. } = upload(
         s.org.eid(),
         2,
-        pkg_digest(&b[0].package),
-        encode_complaint(&ComplaintClaim::Malformed, INVALID),
+        s.org.digest(&b[0]),
+        encode_complaint(&ComplaintClaim::Malformed, &s.org.ct(&b[0], 2), INVALID),
     ) else {
         unreachable!()
     };
@@ -307,7 +307,7 @@ async fn a_re_proved_complaint_completes_the_ready_that_signs_it() {
         unreachable!()
     };
     let entry = ReadyEntry {
-        digest: pkg_digest(&b.package),
+        digest: s.org.digest(&b),
         proof_digest: complaint_digest(blob_b),
     };
     let ready = Ready::create(&m, 1, vec![entry], w.sk(), &mut os_rng()).unwrap();
@@ -352,7 +352,7 @@ async fn a_ready_and_a_complaint_from_outside_the_committee_are_unauthorized() {
     );
     assert_eq!(s.calls(), 0);
     let eid = s.org.eid();
-    let path = routes::complaint(&eid, 1, &pkg_digest(&b.package));
+    let path = routes::complaint(&eid, 1, &s.org.digest(&b));
     assert_eq!(s.c.http.get(&path).await.0, 404, "no complaint stored");
     let _: CloseResponse = s.c.http.post_ok(&routes::close(&eid), &s.org.close()).await;
     let m =
@@ -398,7 +398,7 @@ async fn unsigned_or_repeated_readys_do_not_delay_the_freeze() {
         };
         // Warden 4 lists a complaint it never uploads: its Ready stays incomplete.
         let entry = ReadyEntry {
-            digest: pkg_digest(&b.package),
+            digest: s.org.digest(&b),
             proof_digest: [7; 32],
         };
         let incomplete = ready(3, vec![entry]);

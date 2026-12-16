@@ -68,15 +68,15 @@ the census entry or CSP credential that gives the weight and that the package he
 
 ## §Public values
 
-`wardens_ballot::public::public_values` builds them from the parsed package (`wardens_protocol::package`
-v6), the voter's eligibility weight and the verifier's policy, never from a proof; it refuses a package
-of another election or with the wrong ciphertext or commitment count or shape, and a weight
+`wardens_ballot::public::public_values` builds them from the parsed package in its public form
+(`wardens_protocol::package` v8), the voter's eligibility weight and the verifier's policy, never from a
+proof; it refuses a package of another election or with the wrong `cd_i` or commitment count or shape, and a weight
 outside `[1, max_weight]`. A word is the LE u32 of 4 bytes; total `17 + 1280ν + νL`.
 
 | Offset | Count | Value |
 |---|---|---|
 | 0 (`PV_PARAMS_DIGEST`) | 8 | params_digest words of the policy |
-| 8 (`PV_PKG_DIGEST`) | 8 | words of `pkg_digest` of the package bytes (transcript only) |
+| 8 (`PV_PKG_DIGEST`) | 8 | words of `pkg_digest` of the public package bytes (transcript only) |
 | 16 (`PV_T0`) | `1280ν` | `t̂0_i[k][e]` as in the package: warden, row `k < 5`, NTT slot `e < 256` (`PROD-T0`) |
 | `16 + 1280ν` (`pv_t1`) | `νL` | `t1_{i,l}`, warden-major (`PROD-T1`) |
 | `16 + 1280ν + νL` (`pv_weight`) | 1 | the voter's eligibility weight (`PROD-W`) |
@@ -85,12 +85,15 @@ outside `[1, max_weight]`. A word is the LE u32 of 4 bytes; total `17 + 1280ν +
 canonical: `parse_package` refuses a field element `≥ p`.
 
 The package digest is the wardens `pkg_digest` (BLAKE3 under the `pkg-digest` tag), the digest the
-hub computes, over the bytes `parse_package` read (it is strict, so `wardens_ballot::public` re-encodes
-them byte for byte; `package_digest_is_over_the_builder_bytes`). It covers what no other public
-value does: the header (election id, voter id, nonce, weight) and the ML-KEM ciphertexts. So the proof
-binds the whole package without the voter's signature: a relay that changes or swaps a
-ciphertext, the nonce or the voter id gets the proof rejected (`swapped_ciphertext_fails_the_proof`,
-`ac4_proof_for_another_ciphertext_or_nonce`).
+hub computes, over the public form of the package: the bytes `parse_package` reads, or the public form
+a voter derives from the full form it built (the parse is strict, so `wardens_ballot::public`
+re-encodes them byte for byte; `package_digest_is_over_the_builder_bytes`). It covers what no other
+public value does: the header (election id, voter id, nonce, weight) and each `cd_i = H("kem-ct",
+ct_i)`, so the ML-KEM ciphertexts through their digests. The proof binds the whole package without the
+voter's signature: a relay that changes or swaps a ciphertext, the nonce or the voter id gets the proof
+rejected (`swapped_ciphertext_fails_the_proof`, `ac4_proof_for_another_ciphertext_or_nonce`). The proof
+alone does not detect a ciphertext substituted on a private path: a warden compares `H("kem-ct", ct_i)`
+with `cd_i` before it uses one.
 
 No constraint reads these words. They are bound by the transcript only: p3-batch-stark 0.8.0 (vendored)
 absorbs every instance's public values after the main commitment and before any challenge, on

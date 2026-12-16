@@ -555,13 +555,28 @@ fn old_complaint_proof_version_is_refused() {
     }
 }
 
-/// The wardens blob cap is the proof cap plus the claim (tag and 32-byte seed), so a largest
-/// proof fits a blob and nothing larger is stored.
+/// The statement's claim bytes stay `0x01` and `0x02`, inside the statement digest, whatever the
+/// outer tags of the wardens blob (`0x03`, `0x04`) are.
+#[test]
+fn statement_claim_bytes_are_pinned() {
+    assert_eq!(Claim::Seed([7; 32]).tag(), 0x01);
+    assert_eq!(Claim::Malformed.tag(), 0x02);
+    assert_eq!(wardens_protocol::complaint::BLOB_SEED, 0x03);
+    assert_eq!(wardens_protocol::complaint::BLOB_MALFORMED, 0x04);
+}
+
+/// The wardens blob cap is the proof cap plus the tag, the 1,088-byte ciphertext and the 32-byte
+/// seed, so a largest proof fits a blob and nothing larger is stored.
 #[test]
 fn blob_cap_is_proof_cap_plus_claim() {
     assert_eq!(
         wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES,
-        MAX_COMPLAINT_PROOF_BYTES + 33
+        MAX_COMPLAINT_PROOF_BYTES + 1 + 1088 + 32
+    );
+    assert_eq!(wardens_protocol::wire::MAX_COMPLAINT_PROOF_BYTES, 4_195_425);
+    assert_eq!(
+        wardens_protocol::wire::MAX_COMPLAINT_INNER_PROOF_BYTES,
+        MAX_COMPLAINT_PROOF_BYTES
     );
     const {
         assert!(

@@ -45,8 +45,21 @@ async fn ac_e11_admission_specific_errors() {
     let ballots = build_ballots(&e.keys, &votes).await;
     c.submit(&e, ballots[..5].to_vec()).await;
     let log_before = c.client().log(&e.id).await.unwrap();
+    // A package with no digest (malformed, or of another election) is signed over its raw
+    // bytes: the hub refuses its header before it checks the signature.
     let resign = |pkg: Vec<u8>, voter: u32| {
-        BallotEnvelope::sign(pkg, &voter_sk(voter), &mut os_rng()).unwrap()
+        let sk = voter_sk(voter);
+        BallotEnvelope::sign(&e.params, pkg.clone(), &sk, &mut os_rng()).unwrap_or_else(|_| {
+            let digest = wardens_protocol::package::pkg_digest(&pkg);
+            BallotEnvelope {
+                version: wardens_protocol::package::ENVELOPE_VERSION,
+                voter_sig: sk.sign("ballot", &digest, &mut os_rng()).unwrap(),
+                voter_pk: sk.public_key().as_bytes().to_vec(),
+                package: pkg,
+                validity_proof: None,
+                csp_sig: None,
+            }
+        })
     };
     let fresh = |k: usize| ballots[k].clone();
 

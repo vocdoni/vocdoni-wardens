@@ -46,8 +46,10 @@ use wardens_protocol::complaint::{
     ComplaintError, ComplaintProver, ComplaintVerifier, prove_complaint,
 };
 use wardens_protocol::credential::CspPublicKey;
+use wardens_protocol::error::PackageError;
 use wardens_protocol::package::{
-    BallotEnvelope, PACKAGE_VERSION, Package, PackageLayout, check_share, parse_package,
+    BallotEnvelope, FullPackage, PACKAGE_VERSION, PackageForm, PackageLayout, check_full_share,
+    parse_full_package,
 };
 use wardens_protocol::params::{
     Census, CensusEntry, ElectionParams, Eligibility, MAX_CENSUS_WEIGHT, MAX_TALLY_DEADLINE,
@@ -150,6 +152,17 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|e| NodeError::Join(e.to_string()))?
 }
 
+/// The form of the packages of an offer or a caught-up batch (SPEC.md "Ballot package").
+pub(crate) const OFFER_FORM: PackageForm = PackageForm::Full;
+
+/// A stored package, parsed: the public form and this warden's view of it.
+pub(crate) fn parse_stored(
+    params: &ElectionParams,
+    bytes: &[u8],
+) -> Result<FullPackage, PackageError> {
+    parse_full_package(params, bytes)
+}
+
 /// Whether one package opens toward warden `index`; `false` (parse or check failure) is
 /// `bad_transport`. The opening is dropped, and so zeroized, before this returns.
 pub(crate) fn check_one(
@@ -159,8 +172,8 @@ pub(crate) fn check_one(
     dk: &KemDecapsKey,
     bytes: &[u8],
 ) -> bool {
-    parse_package(params, bytes)
-        .is_ok_and(|pkg| check_share(params, matrix, index, dk, &pkg).is_ok())
+    parse_stored(params, bytes)
+        .is_ok_and(|pkg| check_full_share(params, matrix, index, dk, &pkg).is_ok())
 }
 
 /// The opening of warden `index`'s slot of a stored package, parsing only the header and that
@@ -515,7 +528,7 @@ impl Core {
                 })
                 .map_err(|e| Failed::Retry(e.to_string()))?
                 .ok_or_else(|| Failed::Retry("package bytes missing".into()))?;
-            let pkg = parse_package(params, &bytes).map_err(|e| Failed::Retry(e.to_string()))?;
+            let pkg = parse_stored(params, &bytes).map_err(|e| Failed::Retry(e.to_string()))?;
             // A panicking prover is one failed attempt of this package, retried with backoff.
             let blob = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _slot = self.budget.acquire();
@@ -575,18 +588,21 @@ impl Core {
         index: u8,
         seed: &KemSeed,
         ek: &[u8],
-        pkg: &Package,
+        pkg: &FullPackage,
     ) -> Result<Vec<u8>, ComplaintError> {
+        let ct = pkg
+            .ct(index)
+            .ok_or_else(|| ComplaintError::Invalid("index outside the committee".into()))?;
         #[cfg(feature = "test-hooks")]
         if self.hooks.list_openable || self.hooks.nack_openable {
-            let (ct, ctx, _) = wardens_protocol::complaint::complaint_inputs(index, pkg)
+            let (_, ctx, _) = wardens_protocol::complaint::complaint_inputs(index, pkg)
                 .ok_or_else(|| ComplaintError::Invalid("index outside the committee".into()))?;
             let (claim, proof) = prover.prove(params, index, seed, ek, ct, &ctx)?;
             return Ok(wardens_protocol::complaint::encode_complaint(
-                &claim, &proof,
+                &claim, ct, &proof,
             ));
         }
-        prove_complaint(prover, params, matrix, index, seed, ek, pkg)
+        prove_complaint(prover, params, matrix, index, seed, ek, &pkg.package, ct)
     }
 
     /// Opens the unopened packages of `batch` (or all) and persists only `ok | bad_transport` (D8):

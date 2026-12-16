@@ -140,6 +140,7 @@ impl<A: HubApi> Node<A> {
                     census.as_ref(),
                     core.validator.as_deref(),
                     &b.envelopes,
+                    crate::OFFER_FORM,
                 )
                 .map_err(|e| {
                     core.metrics.batch_refused();
@@ -148,7 +149,8 @@ impl<A: HubApi> Node<A> {
                 let packages: Vec<Vec<u8>> = b.envelopes.into_iter().map(|e| e.package).collect();
                 // The certificate was verified with the log entry it equals: only `K` and `D_b`
                 // are left to recompute from the bytes.
-                let (digests, rows) = package_rows(packages);
+                let (digests, rows) = package_rows(&params, packages)
+                    .ok_or_else(|| verify_err(format!("batch {n}: malformed package")))?;
                 if u32::try_from(rows.len()).ok() != Some(b.entry.k)
                     || batch_digest(&eid, &digests) != b.entry.d_b
                 {

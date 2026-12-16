@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use common::{
-    forge_partial, opening_sum, rng, shifted_randomness, shifted_sums, trusted_all, voter_sk,
-    warden_sk,
+    digests_of, forge_partial, opening_sum, rng, shifted_randomness, shifted_sums, trusted_all,
+    voter_sk, warden_sk,
 };
 use wardens_crypto::lattice::Matrix;
 use wardens_crypto::{Digest, Fp, KemDecapsKey, KemSeed, UserSigningKey, WardenSigningKey, h};
 use wardens_protocol::batch::{
-    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next, package_digests,
+    CustodyAck, CustodyCertificate, LogEntryInfo, batch_digest, log_head_next,
 };
 use wardens_protocol::ceremony::{ElectionKeySet, WardenElectionKey};
 use wardens_protocol::complaint::{Ready, ReadyEntry, complaint_digest, prove_complaint};
@@ -25,7 +25,8 @@ use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeRequest, counted_set_digest,
 };
 use wardens_protocol::package::{
-    BallotEnvelope, Package, PackageLayout, build_package, check_share, parse_package, pkg_digest,
+    BallotEnvelope, FullPackage, Package, PackageLayout, build_package, check_full_share,
+    parse_full_package,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, TrustedWardens,
@@ -203,7 +204,7 @@ fn build(variant: Variant) -> Fixture {
     let mut head = vks.genesis;
     for (n, pkgs) in batches.iter().enumerate() {
         let n = n as u32;
-        let d_b = batch_digest(&params.election_id, &package_digests(pkgs));
+        let d_b = batch_digest(&params.election_id, &digests_of(&params, pkgs));
         let k = pkgs.len() as u32;
         let acks = (1..=NU)
             .map(|i| {
@@ -239,12 +240,12 @@ fn build(variant: Variant) -> Fixture {
     let mut parsed = Vec::new();
     for (n, pkgs) in batches.iter().enumerate() {
         for (pos, p) in pkgs.iter().enumerate() {
-            let pkg = parse_package(&params, p).unwrap();
+            let pkg = parse_full_package(&params, p).unwrap();
             logged.push(LoggedPackage {
                 batch_no: n as u32,
                 position: pos as u32,
                 voter_id: pkg.voter_id,
-                digest: pkg_digest(p),
+                digest: pkg.digest(),
                 cast_at: pkg.cast_at,
             });
             parsed.push(pkg);
@@ -268,7 +269,7 @@ fn build(variant: Variant) -> Fixture {
                 .zip(&parsed)
                 .filter(|(l, pkg)| {
                     finals.contains(&l.digest)
-                        && check_share(&params, &matrix, i, &dks[k], pkg).is_err()
+                        && check_full_share(&params, &matrix, i, &dks[k], pkg).is_err()
                 })
                 .map(|(l, pkg)| {
                     let proof = prove_complaint(
@@ -279,6 +280,7 @@ fn build(variant: Variant) -> Fixture {
                         &seeds[k],
                         ek,
                         pkg,
+                        pkg.ct(i).unwrap(),
                     )
                     .unwrap();
                     let e = ReadyEntry {
@@ -300,7 +302,7 @@ fn build(variant: Variant) -> Fixture {
     assert_eq!(set.excluded.len(), if empty { 4 } else { 1 });
     let counted = counted_set(&uncapped, &logged, &set.as_set()).unwrap();
     let csd = counted_set_digest(&params.election_id, &counted);
-    let counted_pkgs: Vec<Package> = counted
+    let counted_pkgs: Vec<FullPackage> = counted
         .iter()
         .map(|c| parsed[logged.iter().position(|l| l == c).unwrap()].clone())
         .collect();
@@ -367,12 +369,12 @@ fn build(variant: Variant) -> Fixture {
         .map(|pkgs| {
             pkgs.iter()
                 .map(|p| {
-                    let pkg = parse_package(&params, p).unwrap();
+                    let pkg = parse_full_package(&params, p).unwrap();
                     let v = voters
                         .iter()
                         .find(|v| voter_id(v.public_key().as_bytes()) == pkg.voter_id)
                         .unwrap();
-                    let mut env = BallotEnvelope::sign(p.clone(), v, &mut r).unwrap();
+                    let mut env = BallotEnvelope::sign(&params, p.clone(), v, &mut r).unwrap();
                     env.validity_proof = Some(ballot_tag(&pkg, weight(&pkg.voter_id)));
                     env
                 })
@@ -521,7 +523,7 @@ fn the_ballot_audit_needs_every_valid_proof() {
     // Voter 3 (batch 1, position 1) weighs HEAVY: a proof made for weight 1 fails.
     let mut light = f.data.clone();
     let env = &mut light.data.batches[1][1];
-    let pkg = parse_package(&f.params, &env.package).unwrap();
+    let pkg = parse_full_package(&f.params, &env.package).unwrap();
     env.validity_proof = Some(ballot_tag(&pkg, 1));
     assert!(matches!(
         audit(&light),

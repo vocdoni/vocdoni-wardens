@@ -3,7 +3,7 @@
 //! cast before its voter's logged one (`CastAtBehind`), and the SDK signs it again once.
 use std::time::Duration;
 
-use wardens_protocol::package::{BallotEnvelope, CLOCK_SKEW, pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, CLOCK_SKEW};
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::wire::AdmissionError;
 use wardens_sdk::{
@@ -121,7 +121,7 @@ async fn an_older_ballot_is_refused_in_a_verified_election() {
         verify_ballot_counted(
             &trusted,
             &e.params,
-            &pkg_digest(&p.package),
+            &digest_of(&p.package),
             &data,
             cv.as_ref(),
             None,

@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use wardens_protocol::package::{PackageLayout, parse_package, pkg_digest};
+use wardens_protocol::package::{PackageLayout, parse_full_package};
 use wardens_protocol::wire::{ErrorCode, WardenToHub};
 
 /// `victim` with the commitments of `other`: same header and ciphertexts, another digest.
@@ -34,7 +34,7 @@ async fn assert_replay_refused(h: &Harness, n: u32, bad: &[u8]) {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(h.count("SELECT COUNT(*) FROM quarantine"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM complaints"), 0);
-    assert!(h.node_proof(&pkg_digest(bad)).is_none());
+    assert!(h.node_proof(&h.digest(bad)).is_none());
 }
 
 #[tokio::test]
@@ -49,8 +49,8 @@ async fn reused_nonce_offer_is_refused_before_it_is_opened() {
     let other = h.ballot(0, &[0]);
     let bad = reuse_header(&h, &victim, &other);
     let (pv, pb) = (
-        parse_package(&h.e.params, &victim).unwrap(),
-        parse_package(&h.e.params, &bad).unwrap(),
+        parse_full_package(&h.e.params, &victim).unwrap(),
+        parse_full_package(&h.e.params, &bad).unwrap(),
     );
     assert_eq!((pv.voter_id, pv.nonce), (pb.voter_id, pb.nonce));
     assert_replay_refused(&h, 1, &bad).await;

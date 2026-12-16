@@ -1,7 +1,9 @@
-//! CanonicalPackage v7: build (voter), parse (hub, warden), check (warden) (D4). The header binds
-//! the voter's eligibility weight and signed cast time; each warden's slot holds its ML-KEM
-//! ciphertext and a lattice commitment to its shares, whose opening seed derives from the
-//! encapsulated key.
+//! CanonicalPackage v8: build (voter), parse (hub, warden, verifier), check (warden) (D4). The
+//! header binds the voter's eligibility weight and signed cast time; each warden's slot holds
+//! its ML-KEM ciphertext `ct_i` and a lattice commitment to its shares, whose opening seed
+//! derives from the encapsulated key. A package has two forms (SPEC.md "Ballot package"): the
+//! full form the voter submits, with every `ct_i`, and the public form logged and served, with
+//! `cd_i = H("kem-ct", ct_i)` in place of each `ct_i`. The digest is over the public form.
 use core::ops::Range;
 
 use rand_core::{CryptoRng, Infallible, TryCryptoRng, TryRng};
@@ -22,11 +24,13 @@ use crate::params::{ElectionParams, Eligibility, MAX_CENSUS_WEIGHT, PARAMS_VERSI
 use crate::tags::{hash as ht, sig as st};
 use crate::{ElectionId, VoterId};
 
-/// Packages with a voter-signed `cast_at`; parse refuses any other version.
-pub const PACKAGE_VERSION: u8 = 7;
+/// Packages with a voter-signed `cast_at` and a public form; parse refuses any other version.
+pub const PACKAGE_VERSION: u8 = 8;
 /// `version (1) || election_id (32) || voter_id (32) || nonce (32) || weight u64 LE (8) ||
 /// cast_at u64 LE (8)`.
 pub const HEADER_LEN: usize = 113;
+/// Bytes of `cd_i` in the public form.
+pub const CD_LEN: usize = 32;
 /// Bytes of the header nonce.
 const NONCE_RANGE: Range<usize> = 65..97;
 /// Bytes of the header `cast_at` (unix seconds, little endian).
@@ -34,10 +38,22 @@ pub const CAST_AT_RANGE: Range<usize> = 105..113;
 /// Clock skew allowed between voters, hub and wardens (seconds): `cast_at` may be this far
 /// ahead of a checker's clock, or of `end` (SPEC.md "Ballot order").
 pub const CLOCK_SKEW: u64 = 300;
-/// The envelope format; [`crate::admission`] refuses any other version as `Malformed`.
-pub const ENVELOPE_VERSION: u8 = 1;
+/// The envelope format: `package` is the full form when submitted, the public form when
+/// offered, logged or served. [`crate::admission`] refuses any other version as `Malformed`.
+pub const ENVELOPE_VERSION: u8 = 2;
 
-/// Byte layout of a package for given (nu, nf); all lengths derive from the params.
+/// Which of the two encodings some package bytes are. It comes from the caller's context, never
+/// from trying both parses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageForm {
+    /// Header and, per warden, `ct_i || t0_i || t1_i`: what the voter builds and submits.
+    Full,
+    /// Header and, per warden, `cd_i || t0_i || t1_i`: what the hub logs, offers and serves.
+    Public,
+}
+
+/// Byte layout of a package for given (nu, nf); all lengths derive from the params. The plain
+/// ranges are of the full form, the `public_` ones of the public form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackageLayout {
     pub nu: usize,
@@ -52,12 +68,12 @@ impl PackageLayout {
         }
     }
 
-    /// `ct_i (1088) || t0_i (10_240) || t1_i (8 nf)`.
+    /// Full form: `ct_i (1088) || t0_i (10_240) || t1_i (8 nf)`.
     pub fn slot_len(&self) -> usize {
         CT_LEN + T0_BYTES + 8 * self.nf
     }
 
-    /// `HEADER_LEN + nu * slot_len`.
+    /// Full form: `HEADER_LEN + nu * slot_len`.
     pub fn len(&self) -> usize {
         HEADER_LEN + self.nu * self.slot_len()
     }
@@ -66,31 +82,70 @@ impl PackageLayout {
         false
     }
 
-    fn slot_start(&self, index: u8) -> Option<usize> {
-        let i = usize::from(index).checked_sub(1)?;
-        (i < self.nu).then_some(HEADER_LEN + i * self.slot_len())
+    /// Public form: `cd_i (32) || t0_i (10_240) || t1_i (8 nf)`.
+    pub fn public_slot_len(&self) -> usize {
+        CD_LEN + T0_BYTES + 8 * self.nf
     }
 
-    /// Bytes of `ct_i`.
+    /// Public form: `HEADER_LEN + nu * public_slot_len`, 1,056 bytes per slot below [`len`].
+    ///
+    /// [`len`]: PackageLayout::len
+    pub fn public_len(&self) -> usize {
+        HEADER_LEN + self.nu * self.public_slot_len()
+    }
+
+    /// Length of `form`.
+    pub fn len_of(&self, form: PackageForm) -> usize {
+        match form {
+            PackageForm::Full => self.len(),
+            PackageForm::Public => self.public_len(),
+        }
+    }
+
+    fn slot_start(&self, index: u8, slot_len: usize) -> Option<usize> {
+        let i = usize::from(index).checked_sub(1)?;
+        (i < self.nu).then_some(HEADER_LEN + i * slot_len)
+    }
+
+    /// Full form: bytes of `ct_i`.
     pub fn ct_range(&self, index: u8) -> Option<Range<usize>> {
-        let start = self.slot_start(index)?;
+        let start = self.slot_start(index, self.slot_len())?;
         Some(start..start + CT_LEN)
     }
 
-    /// Bytes of `t0_i`, NTT form.
+    /// Full form: bytes of `t0_i`, NTT form.
     pub fn t0_range(&self, index: u8) -> Option<Range<usize>> {
-        let start = self.slot_start(index)? + CT_LEN;
+        let start = self.slot_start(index, self.slot_len())? + CT_LEN;
         Some(start..start + T0_BYTES)
     }
 
-    /// Bytes of `t1_{i,1..nf}`.
+    /// Full form: bytes of `t1_{i,1..nf}`.
     pub fn t1_range(&self, index: u8) -> Option<Range<usize>> {
-        let start = self.slot_start(index)? + CT_LEN + T0_BYTES;
+        let start = self.slot_start(index, self.slot_len())? + CT_LEN + T0_BYTES;
+        Some(start..start + 8 * self.nf)
+    }
+
+    /// Public form: bytes of `cd_i`.
+    pub fn cd_range(&self, index: u8) -> Option<Range<usize>> {
+        let start = self.slot_start(index, self.public_slot_len())?;
+        Some(start..start + CD_LEN)
+    }
+
+    /// Public form: bytes of `t0_i`, NTT form.
+    pub fn public_t0_range(&self, index: u8) -> Option<Range<usize>> {
+        let start = self.slot_start(index, self.public_slot_len())? + CD_LEN;
+        Some(start..start + T0_BYTES)
+    }
+
+    /// Public form: bytes of `t1_{i,1..nf}`.
+    pub fn public_t1_range(&self, index: u8) -> Option<Range<usize>> {
+        let start = self.slot_start(index, self.public_slot_len())? + CD_LEN + T0_BYTES;
         Some(start..start + 8 * self.nf)
     }
 }
 
-/// A parsed CanonicalPackage: per warden, in index order, its ciphertext and commitment.
+/// A parsed package in its public form: per warden, in index order, `cd_i` and its commitment.
+/// The type every verifier takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
     pub election_id: ElectionId,
@@ -101,23 +156,53 @@ pub struct Package {
     /// When the voter cast it (unix seconds): a voter's counted package is its highest
     /// `(cast_at, log position)` (SPEC.md "Ballot order").
     pub cast_at: u64,
-    pub cts: Vec<Ciphertext>,
+    /// `cd_i = H("kem-ct", ct_i)` per warden.
+    pub cds: Vec<Digest>,
     pub commitments: Vec<Commitment>,
 }
 
 impl Package {
-    /// The bytes [`parse_package`] read this package from; that parse is strict, so this is its
-    /// inverse.
+    /// `cd_i` of warden `index`'s slot; `None` outside the committee.
+    pub fn cd(&self, index: u8) -> Option<Digest> {
+        let i = usize::from(index).checked_sub(1)?;
+        self.cds.get(i).copied()
+    }
+
+    /// The public form [`parse_package`] read this package from; that parse is strict, so this
+    /// is its inverse.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(HEADER_LEN);
-        w.u8(PACKAGE_VERSION)
-            .raw(&self.election_id)
-            .raw(&self.voter_id)
-            .raw(&self.nonce)
-            .u64(self.weight)
-            .u64(self.cast_at);
+        let mut w = header_writer(self, self.cds.len() * (CD_LEN + T0_BYTES));
         let mut slot = Vec::new();
-        for (ct, c) in self.cts.iter().zip(&self.commitments) {
+        for (cd, c) in self.cds.iter().zip(&self.commitments) {
+            slot.clear();
+            slot.extend_from_slice(cd);
+            c.write(&mut slot);
+            w.raw(&slot);
+        }
+        w.finish()
+    }
+
+    /// `pkgDigest` of this package.
+    pub fn digest(&self) -> Digest {
+        pkg_digest(&self.to_bytes())
+    }
+}
+
+/// A parsed package in its full form: the public form plus every warden's ciphertext, which
+/// hashes to its `cd_i` by construction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FullPackage {
+    pub package: Package,
+    pub cts: Vec<Ciphertext>,
+}
+
+impl FullPackage {
+    /// The full form [`parse_full_package`] read this package from.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let p = &self.package;
+        let mut w = header_writer(p, self.cts.len() * (CT_LEN + T0_BYTES));
+        let mut slot = Vec::new();
+        for (ct, c) in self.cts.iter().zip(&p.commitments) {
             slot.clear();
             slot.extend_from_slice(ct.as_bytes());
             c.write(&mut slot);
@@ -125,11 +210,40 @@ impl Package {
         }
         w.finish()
     }
+
+    /// Warden `index`'s ciphertext; `None` outside the committee.
+    pub fn ct(&self, index: u8) -> Option<&Ciphertext> {
+        self.cts.get(usize::from(index).checked_sub(1)?)
+    }
+}
+
+impl core::ops::Deref for FullPackage {
+    type Target = Package;
+
+    fn deref(&self) -> &Package {
+        &self.package
+    }
+}
+
+fn header_writer(p: &Package, body: usize) -> Writer {
+    let mut w = Writer::with_capacity(HEADER_LEN + body);
+    w.u8(PACKAGE_VERSION)
+        .raw(&p.election_id)
+        .raw(&p.voter_id)
+        .raw(&p.nonce)
+        .u64(p.weight)
+        .u64(p.cast_at);
+    w
 }
 
 /// `pkgDigest = H("pkg-digest", CanonicalPackage)`.
 pub fn pkg_digest(bytes: &[u8]) -> Digest {
     h(ht::PKG_DIGEST, &[bytes])
+}
+
+/// `cd_i = H("kem-ct", ct_i)`, the binding of a delivery ciphertext (SPEC.md "Ballot package").
+pub fn kem_ct_digest(ct: &Ciphertext) -> Digest {
+    h(ht::KEM_CT, &[ct.as_bytes()])
 }
 
 /// The header of a package: what eligibility needs before the body is parsed.
@@ -149,14 +263,23 @@ pub fn header_cast_at(bytes: &[u8]) -> Option<u64> {
     ))
 }
 
-/// The header checks of [`parse_package`] (exact length, [`PACKAGE_VERSION`], the election's id,
-/// a weight in `1..=MAX_CENSUS_WEIGHT`) without touching the body, so a cheap refusal does not
-/// pay for the full parse. A package is accepted only after [`parse_package`] too.
+/// The header checks of [`parse_package`] (exact public-form length, [`PACKAGE_VERSION`], the
+/// election's id, a weight in `1..=MAX_CENSUS_WEIGHT`) without touching the body, so a cheap
+/// refusal does not pay for the full parse. A package is accepted only after the full parse too.
 pub fn parse_header(params: &ElectionParams, bytes: &[u8]) -> Result<PackageHeader, PackageError> {
-    let layout = PackageLayout::new(params);
-    if bytes.len() != layout.len() {
+    parse_header_of(params, PackageForm::Public, bytes)
+}
+
+/// [`parse_header`] of bytes of the given form.
+pub fn parse_header_of(
+    params: &ElectionParams,
+    form: PackageForm,
+    bytes: &[u8],
+) -> Result<PackageHeader, PackageError> {
+    let expected = PackageLayout::new(params).len_of(form);
+    if bytes.len() != expected {
         return Err(PackageError::Length {
-            expected: layout.len(),
+            expected,
             got: bytes.len(),
         });
     }
@@ -185,41 +308,91 @@ pub fn parse_header(params: &ElectionParams, bytes: &[u8]) -> Result<PackageHead
     })
 }
 
-/// Strict parse: exact length, [`PACKAGE_VERSION`], the election's id, a weight in
-/// `1..=MAX_CENSUS_WEIGHT`, canonical field elements.
+fn read_commitment(r: &mut Reader<'_>, nf: usize) -> Result<Commitment, PackageError> {
+    Ok(
+        Commitment::read(r.take(T0_BYTES + 8 * nf)?, nf).map_err(|e| match e {
+            LatticeError::NonCanonical => DecodeError::NonCanonicalField,
+            _ => DecodeError::InvalidValue("commitment"),
+        })?,
+    )
+}
+
+/// Strict parse of the public form: exact length, [`PACKAGE_VERSION`], the election's id, a
+/// weight in `1..=MAX_CENSUS_WEIGHT`, canonical field elements. The full form is refused (its
+/// length differs by 1,056 bytes per slot).
 pub fn parse_package(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {
     let layout = PackageLayout::new(params);
-    let PackageHeader {
-        election_id,
-        voter_id,
-        nonce,
-        weight,
-        cast_at,
-    } = parse_header(params, bytes)?;
+    let h = parse_header(params, bytes)?;
+    let mut r = Reader::new(bytes);
+    r.take(HEADER_LEN)?;
+    let mut cds = Vec::with_capacity(layout.nu);
+    let mut commitments = Vec::with_capacity(layout.nu);
+    for _ in 0..layout.nu {
+        cds.push(r.array()?);
+        commitments.push(read_commitment(&mut r, layout.nf)?);
+    }
+    r.finish()?;
+    Ok(Package {
+        election_id: h.election_id,
+        voter_id: h.voter_id,
+        nonce: h.nonce,
+        weight: h.weight,
+        cast_at: h.cast_at,
+        cds,
+        commitments,
+    })
+}
+
+/// Strict parse of the full form, as [`parse_package`]; each `cd_i` is computed here.
+pub fn parse_full_package(
+    params: &ElectionParams,
+    bytes: &[u8],
+) -> Result<FullPackage, PackageError> {
+    let layout = PackageLayout::new(params);
+    let h = parse_header_of(params, PackageForm::Full, bytes)?;
     let mut r = Reader::new(bytes);
     r.take(HEADER_LEN)?;
     let mut cts = Vec::with_capacity(layout.nu);
     let mut commitments = Vec::with_capacity(layout.nu);
     for _ in 0..layout.nu {
         cts.push(Ciphertext::from_slice(r.take(CT_LEN)?)?);
-        let c = Commitment::read(r.take(T0_BYTES + 8 * layout.nf)?, layout.nf).map_err(
-            |e| match e {
-                LatticeError::NonCanonical => DecodeError::NonCanonicalField,
-                _ => DecodeError::InvalidValue("commitment"),
-            },
-        )?;
-        commitments.push(c);
+        commitments.push(read_commitment(&mut r, layout.nf)?);
     }
     r.finish()?;
-    Ok(Package {
-        election_id,
-        voter_id,
-        nonce,
-        weight,
-        cast_at,
+    Ok(FullPackage {
+        package: Package {
+            election_id: h.election_id,
+            voter_id: h.voter_id,
+            nonce: h.nonce,
+            weight: h.weight,
+            cast_at: h.cast_at,
+            cds: cts.iter().map(kem_ct_digest).collect(),
+            commitments,
+        },
         cts,
-        commitments,
     })
+}
+
+/// The public form of full-form `bytes` (strictly parsed first).
+pub fn public_form(params: &ElectionParams, bytes: &[u8]) -> Result<Vec<u8>, PackageError> {
+    Ok(parse_full_package(params, bytes)?.package.to_bytes())
+}
+
+/// `pkgDigest` of full-form `bytes`: the digest of its public form.
+pub fn full_pkg_digest(params: &ElectionParams, bytes: &[u8]) -> Result<Digest, PackageError> {
+    Ok(pkg_digest(&public_form(params, bytes)?))
+}
+
+/// `pkgDigest` of package `bytes` of the given form.
+pub fn pkg_digest_of(
+    params: &ElectionParams,
+    form: PackageForm,
+    bytes: &[u8],
+) -> Result<Digest, PackageError> {
+    match form {
+        PackageForm::Full => full_pkg_digest(params, bytes),
+        PackageForm::Public => Ok(pkg_digest(bytes)),
+    }
 }
 
 /// Voter-side secrets a ballot validity proof is built from.
@@ -357,26 +530,41 @@ pub fn build_package_from_shares<R: CryptoRng + ?Sized>(
     Ok((w.finish(), seeds, rs))
 }
 
-/// Warden side (D4 "Opening"): decapsulate `ct_i` (total), derive `seed_i` and check that the
-/// commitment opens under it; the opening holds the shares and `r_i`. A commitment that does not
-/// open under the decapsulated seed is [`OpenError::BadTransport`]. `t1` is bound only through
-/// `r_i`, so an altered `t1` opens to a shifted share.
+/// Warden side (D4 "Opening"): `ct` must hash to `cd_i` ([`OpenError::CtMismatch`] otherwise,
+/// before any decapsulation); then decapsulate it (total), derive `seed_i` and check that the
+/// commitment opens under it. A commitment that does not open is [`OpenError::BadTransport`].
+/// `t1` is bound only through `r_i`, so an altered `t1` opens to a shifted share.
 pub fn check_share(
     params: &ElectionParams,
     matrix: &Matrix,
     index: u8,
     dk: &KemDecapsKey,
     pkg: &Package,
+    ct: &Ciphertext,
 ) -> Result<Opening, OpenError> {
     let i = usize::from(index).checked_sub(1).ok_or(OpenError::Index)?;
     if i >= usize::from(params.nu) {
         return Err(OpenError::Index);
     }
-    let ct = pkg.cts.get(i).ok_or(OpenError::Index)?;
     let c = pkg.commitments.get(i).ok_or(OpenError::Index)?;
+    if pkg.cd(index) != Some(kem_ct_digest(ct)) {
+        return Err(OpenError::CtMismatch);
+    }
     let ctx = ballot_ctx(&pkg.election_id, &pkg.voter_id, &pkg.nonce);
     let seed = lattice_seed(&dk.decaps(ct), &ctx, index);
     check(matrix, &seed, c).ok_or(OpenError::BadTransport)
+}
+
+/// [`check_share`] of a full-form package with its own `ct_i`: the voter's and the tests' check.
+pub fn check_full_share(
+    params: &ElectionParams,
+    matrix: &Matrix,
+    index: u8,
+    dk: &KemDecapsKey,
+    full: &FullPackage,
+) -> Result<Opening, OpenError> {
+    let ct = full.ct(index).ok_or(OpenError::Index)?;
+    check_share(params, matrix, index, dk, &full.package, ct)
 }
 
 /// The RNG of [`kat_check`]: `kat_digest("package-kat-rng" || counter)` blocks. Public and
@@ -419,10 +607,10 @@ impl TryRng for KatRng {
 
 impl TryCryptoRng for KatRng {}
 
-/// `pkg_digest` of the [`kat_check`] package.
+/// `pkg_digest` of the [`kat_check`] package's public form.
 const KAT_PKG_DIGEST: Digest = [
-    0x5d, 0x64, 0xb0, 0xbe, 0x52, 0xf1, 0x10, 0x95, 0xcd, 0x98, 0xf0, 0x86, 0x2f, 0xc2, 0xe0, 0xac,
-    0x50, 0x60, 0x00, 0xc9, 0x8a, 0x3e, 0x0e, 0xcf, 0x74, 0x5e, 0x78, 0xf8, 0xbf, 0x5a, 0x84, 0x8e,
+    0x9a, 0x0f, 0x6b, 0x5a, 0x04, 0xf9, 0xef, 0xfa, 0xa2, 0x8d, 0xb6, 0x8a, 0xe0, 0xf8, 0x70, 0xf4,
+    0xdd, 0x9f, 0xd9, 0x4b, 0x2e, 0xb4, 0x5c, 0x6d, 0x16, 0x6a, 0xb3, 0x15, 0xb8, 0x58, 0x89, 0x6f,
 ];
 
 /// Known answer of the package bytes, natively and under wasm32: a package of election `[0x11;
@@ -467,7 +655,8 @@ pub fn kat_check() -> Result<(), &'static str> {
     };
     let bytes = build_package(&keys, &matrix, &[0x55; 32], 1, 1, &[3, 7], &mut rng)
         .map_err(|_| "KAT_PKG_BUILD")?;
-    if pkg_digest(&bytes) != KAT_PKG_DIGEST {
+    let digest = full_pkg_digest(&keys.params, &bytes).map_err(|_| "KAT_PKG_PARSE")?;
+    if digest != KAT_PKG_DIGEST {
         return Err("KAT_PKG_DIGEST");
     }
     Ok(())
@@ -488,13 +677,15 @@ pub struct BallotEnvelope {
 }
 
 impl BallotEnvelope {
-    /// Signs `pkgDigest` with tag `ballot`; no proof, no credential.
+    /// Signs `pkgDigest` of the full-form `package` (the digest of its public form) with tag
+    /// `ballot`; no proof, no credential.
     pub fn sign<R: CryptoRng + ?Sized>(
+        params: &ElectionParams,
         package: Vec<u8>,
         sk: &UserSigningKey,
         rng: &mut R,
-    ) -> Result<BallotEnvelope, wardens_crypto::CryptoError> {
-        let voter_sig = sk.sign(st::BALLOT, &pkg_digest(&package), rng)?;
+    ) -> Result<BallotEnvelope, PackageError> {
+        let voter_sig = sk.sign(st::BALLOT, &full_pkg_digest(params, &package)?, rng)?;
         Ok(BallotEnvelope {
             version: ENVELOPE_VERSION,
             package,

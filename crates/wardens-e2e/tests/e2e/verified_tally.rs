@@ -9,7 +9,7 @@ use wardens_hub::hooks::{FreezeAttack, HubCrashPoint, HubHooks};
 use wardens_node::hooks::NodeHooks;
 use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, counted_set_digest};
-use wardens_protocol::package::{HEADER_LEN, header_cast_at, pkg_digest};
+use wardens_protocol::package::{HEADER_LEN, header_cast_at};
 use wardens_protocol::params::FLAG_ALLOW_THETA_ONE;
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{Consistency, LoggedPackage};
@@ -61,7 +61,7 @@ async fn logged(c: &Cluster, e: &Election) -> Vec<(LoggedPackage, Vec<u8>)> {
                 batch_no: entry.batch_no,
                 position: pos as u32,
                 voter_id: p[33..65].try_into().unwrap(),
-                digest: pkg_digest(&p),
+                digest: digest_of(&p),
                 cast_at: header_cast_at(&p).unwrap(),
             };
             out.push((lp, p));
@@ -87,7 +87,7 @@ async fn verified_tally_and_voter_receipts() {
     b0.push(rejected);
     let b0 = with_proofs(b0);
     let r0 = c.submit(&e, b0.clone()).await;
-    assert_eq!(r0.quarantined, vec![pkg_digest(&b0[5].package)]);
+    assert_eq!(r0.quarantined, vec![digest_of(&b0[5].package)]);
     assert_eq!(
         r0.certificate.k, 5,
         "the honest packages are logged at once"
@@ -95,7 +95,7 @@ async fn verified_tally_and_voter_receipts() {
     let status = wait_until("voter 5 rejected", sc(Duration::from_secs(30)), || async {
         match c
             .client()
-            .package_status(&e.id, &pkg_digest(&b0[5].package))
+            .package_status(&e.id, &digest_of(&b0[5].package))
             .await
             .ok()?
         {
@@ -157,7 +157,7 @@ async fn verified_tally_and_voter_receipts() {
         verify_ballot_counted(
             &trusted,
             &e.params,
-            &pkg_digest(receipt),
+            &digest_of(receipt),
             d,
             cv.as_ref(),
             None,
@@ -170,7 +170,7 @@ async fn verified_tally_and_voter_receipts() {
         &e.id,
         &trusted,
         &e.params,
-        &pkg_digest(&b0[1].package),
+        &digest_of(&b0[1].package),
         cv.as_ref(),
         None,
     )
@@ -191,7 +191,7 @@ async fn verified_tally_and_voter_receipts() {
             (r, client.bytes_received())
         }
     };
-    let (mine, light_bytes) = light(pkg_digest(&b0[1].package)).await;
+    let (mine, light_bytes) = light(digest_of(&b0[1].package)).await;
     let mine = mine.expect("voter 1 is counted, light");
     assert_eq!(
         (mine.tally.clone(), mine.consistency),
@@ -199,12 +199,12 @@ async fn verified_tally_and_voter_receipts() {
     );
     assert_eq!(mine.counted, 5, "voters 0 to 4");
     assert_eq!(
-        light(pkg_digest(&b1[0].package)).await.0.unwrap().tally,
+        light(digest_of(&b1[0].package)).await.0.unwrap().tally,
         expected
     );
     for out in [b0[0].package.clone(), b0[5].package.clone(), vec![0x55; 8]] {
         assert_eq!(
-            light(pkg_digest(&out)).await.0,
+            light(digest_of(&out)).await.0,
             Err(ReceiptError::NotCounted(NotCounted::NotInCountedSet))
         );
     }
@@ -214,7 +214,7 @@ async fn verified_tally_and_voter_receipts() {
         &e.id,
         &trusted,
         &e.params,
-        &pkg_digest(&b0[1].package),
+        &digest_of(&b0[1].package),
         cv.as_ref(),
         None,
     )
@@ -273,7 +273,7 @@ async fn verified_tally_and_voter_receipts() {
         verify_ballot_counted(
             &trusted,
             &other,
-            &pkg_digest(&b0[1].package),
+            &digest_of(&b0[1].package),
             &data,
             cv.as_ref(),
             None
@@ -291,7 +291,7 @@ async fn verified_tally_and_voter_receipts() {
         )
     };
     assert_eq!(audit(&data).unwrap().tally, expected);
-    let receipt = pkg_digest(&b0[1].package);
+    let receipt = digest_of(&b0[1].package);
     let audited = verify_ballot_counted(
         &trusted,
         &e.params,
@@ -583,7 +583,7 @@ async fn attacked_request(
     req.counted_set_digest = counted_set_digest(&e.id, &counted);
     let mut sums = wardens_protocol::tally::CommitmentSums::new(&e.params);
     for (_, bytes) in logged.iter().filter(|(p, _)| counted.contains(p)) {
-        let pkg = wardens_protocol::package::parse_package(&e.params, bytes).unwrap();
+        let pkg = wardens_protocol::package::parse_full_package(&e.params, bytes).unwrap();
         sums.add(&pkg).unwrap();
     }
     req.sums_digest = sums.digest(&e.id);
@@ -690,11 +690,11 @@ async fn verified_bad_packages_are_rejected_at_admission() {
     );
     let mut held = r.quarantined.clone();
     held.sort();
-    let mut want: Vec<_> = bad.iter().map(|b| pkg_digest(&b.package)).collect();
+    let mut want: Vec<_> = bad.iter().map(|b| digest_of(&b.package)).collect();
     want.sort();
     assert_eq!(held, want);
     for b in &bad {
-        let d = pkg_digest(&b.package);
+        let d = digest_of(&b.package);
         wait_until(
             "rejected during voting",
             sc(Duration::from_secs(30)),
@@ -749,7 +749,7 @@ async fn verified_lying_nack_is_readmitted_after_the_quarantine_timeout() {
     let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
     let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    let d0 = pkg_digest(&ballots[0].package);
+    let d0 = digest_of(&ballots[0].package);
     let r = c.submit(&e, ballots).await;
     assert_eq!(r.quarantined, vec![d0]);
     wait_until(
@@ -786,7 +786,7 @@ async fn verified_held_packages_are_readmitted_before_the_close() {
     let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
     let votes: Vec<Vote> = (0..4).map(|n| (n, vec![1])).collect();
     let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    let d0 = pkg_digest(&ballots[0].package);
+    let d0 = digest_of(&ballots[0].package);
     assert_eq!(c.submit(&e, ballots).await.quarantined, vec![d0]);
     assert_eq!(c.close(&e).await, ElectionState::Ready, "the close waits");
     c.wait_state(
@@ -823,7 +823,7 @@ async fn verified_package_bad_for_an_offline_warden_is_excluded_by_its_catch_up_
     ballots.extend(bad.clone());
     let r = c.submit(&e, ballots).await;
     assert!(r.quarantined.is_empty(), "wardens 1 and 2 open it");
-    let d = pkg_digest(&bad[0].package);
+    let d = digest_of(&bad[0].package);
     c.restart_warden(3).await;
     let hub = c.hub_db_path();
     wait_until(
@@ -1236,7 +1236,7 @@ async fn verified_retry_after_a_partial_quarantine_is_resolved_by_package_status
     let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
     let votes: Vec<Vote> = (0..3).map(|n| (n, vec![1])).collect();
     let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    let d0 = pkg_digest(&ballots[0].package);
+    let d0 = digest_of(&ballots[0].package);
     let first = c.submit(&e, ballots.clone()).await;
     assert_eq!(first.quarantined, vec![d0]);
     let again = c.try_submit(&e, ballots).await.expect("resolved");
@@ -1260,7 +1260,7 @@ async fn verified_partial_duplicate_retry_sends_the_rest_once() {
     let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
     let votes: Vec<Vote> = (0..3).map(|n| (n, vec![1])).collect();
     let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    let d0 = pkg_digest(&ballots[0].package);
+    let d0 = digest_of(&ballots[0].package);
     let first = c.submit(&e, ballots[..2].to_vec()).await;
     assert_eq!(first.quarantined, vec![d0]);
     let r = c
@@ -1282,7 +1282,7 @@ async fn verified_retry_of_a_logged_and_a_new_package_verifies_the_logged_one() 
     let e = verified_election(&c, &[1, 2, 3, 4], 2, 3).await;
     let votes: Vec<Vote> = (0..2).map(|n| (n, vec![1])).collect();
     let ballots = with_proofs(build_ballots(&e.keys, &votes).await);
-    let d0 = pkg_digest(&ballots[0].package);
+    let d0 = digest_of(&ballots[0].package);
     c.submit(&e, ballots[..1].to_vec()).await;
     let r = c
         .try_submit(&e, ballots)

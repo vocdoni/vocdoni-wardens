@@ -770,7 +770,6 @@ async fn check_complaint(
         sig,
     } = up;
     use wardens_protocol::crypto::lattice::Matrix;
-    use wardens_protocol::package::parse_package;
     let Some(handle) = app.worker(&eid) else {
         return terminal_or_missing(&app, &eid).await;
     };
@@ -876,7 +875,7 @@ async fn check_complaint(
     // failure); `Err(Some(why))`: the proof is invalid.
     let checked = tokio::task::spawn_blocking(move || -> Result<(), Option<String>> {
         let matrix = Matrix::for_election(&params.election_id).map_err(|_| None)?;
-        let pkg = parse_package(&params, &bytes).map_err(|_| None)?;
+        let pkg = crate::store::parse_logged(&params, &bytes).map_err(|_| None)?;
         match verify_complaint(verifier.as_deref(), &params, &matrix, index, &ek, &pkg, &p2) {
             Ok(()) => Ok(()),
             Err(ComplaintError::Internal(_) | ComplaintError::NoVerifier) => Err(None),
