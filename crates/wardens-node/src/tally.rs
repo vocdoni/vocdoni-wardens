@@ -59,6 +59,26 @@ fn publish(
     core.with_db(|c| store::publish_once(c, eid, kind, sign))
 }
 
+/// A stored package's public bytes and this warden's own ciphertext, if it holds both.
+type Stored = Option<(Vec<u8>, Vec<u8>)>;
+
+/// Refuses, so the caller retries after a repair, while this warden lacks the own ciphertext of
+/// a counted package: unavailability is never an abstain or a smaller sum (SPEC.md "Custody").
+fn require_own_cts(
+    core: &Core,
+    eid: &ElectionId,
+    counted: &[LoggedPackage],
+) -> Result<(), NodeError> {
+    let missing = core.with_db(|c| store::missing_own_cts(c, eid, counted))?;
+    if missing > 0 {
+        return Err(NodeError::refused(
+            ErrorCode::InvalidState,
+            format!("{missing} own ciphertexts of the counted set are missing here"),
+        ));
+    }
+    Ok(())
+}
+
 /// Counted packages read and opened per round at the tally: bounds the openings held at once.
 pub const REOPEN_CHUNK: usize = 256;
 
@@ -82,14 +102,18 @@ fn reopen_sum(
         |e: LatticeError| NodeError::refused(ErrorCode::Internal, format!("opening sum: {e}"));
     std::thread::scope(|s| {
         // One chunk ahead at most, so at most three chunks are held at once.
-        let (bytes_tx, bytes_rx) = sync_channel::<Result<Vec<Option<Vec<u8>>>, NodeError>>(1);
+        let (bytes_tx, bytes_rx) = sync_channel::<Result<Vec<Stored>, NodeError>>(1);
         s.spawn(move || {
             for chunk in counted.chunks(REOPEN_CHUNK) {
                 let read = core.check_seed_live(row).and_then(|()| {
                     core.with_db(|c| {
                         chunk
                             .iter()
-                            .map(|p| store::package_bytes(c, eid, p.batch_no, p.position))
+                            .map(|p| {
+                                let bytes = store::package_bytes(c, eid, p.batch_no, p.position)?;
+                                let ct = store::own_ct(c, eid, p.batch_no, p.position)?;
+                                Ok(bytes.zip(ct))
+                            })
                             .collect::<Result<Vec<_>, _>>()
                     })
                 });
@@ -115,9 +139,9 @@ fn reopen_sum(
             let sums = wardens_protocol::parallel::map(&parts, threads, |part| {
                 let mut sum = OpeningSum::new(lanes);
                 for b in part.iter() {
-                    let opened = b
-                        .as_deref()
-                        .and_then(|b| crate::open_own_slot(params, matrix, index, &dk, b));
+                    let opened = b.as_ref().and_then(|(b, ct)| {
+                        crate::open_own_slot(params, matrix, index, &dk, b, ct)
+                    });
                     let Some(opening) = opened else {
                         return Ok(None);
                     };
@@ -230,6 +254,7 @@ fn tally_and_publish(
             "local counted set differs from the acked freeze".into(),
         ));
     }
+    require_own_cts(core, &eid, &counted)?;
     // D7.5 sit-out rule: any counted package not `ok` here (bad, unopened or missing).
     let all_ok = counted
         .iter()
@@ -792,6 +817,7 @@ impl<A: HubApi> Node<A> {
             let opens = counted
                 .iter()
                 .all(|p| statuses.get(&(p.batch_no, p.position)) == Some(&Some(Status::Ok)));
+            require_own_cts(&core, &eid, &counted)?;
             // r acks then vouch for the sums a light check uses (SPEC.md "Light receipt check").
             freeze
                 .check_sums(&commitment_sums(&core, &row2, &counted)?)

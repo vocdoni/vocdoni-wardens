@@ -147,9 +147,18 @@ impl<A: HubApi> Node<A> {
                     verify_err(format!("batch {n}: {e}"))
                 })?;
                 let packages: Vec<Vec<u8>> = b.envelopes.into_iter().map(|e| e.package).collect();
+                // This warden's own ciphertext of each package, from the served full form.
+                let layout = wardens_protocol::package::PackageLayout::new(&params);
+                let cts = (packages.iter())
+                    .map(|p| {
+                        let r = layout.ct_range(index)?;
+                        p.get(r).map(<[u8]>::to_vec)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| verify_err(format!("batch {n}: malformed package")))?;
                 // The certificate was verified with the log entry it equals: only `K` and `D_b`
                 // are left to recompute from the bytes.
-                let (digests, rows) = package_rows(&params, packages)
+                let (digests, rows) = package_rows(&params, packages, cts)
                     .ok_or_else(|| verify_err(format!("batch {n}: malformed package")))?;
                 if u32::try_from(rows.len()).ok() != Some(b.entry.k)
                     || batch_digest(&eid, &digests) != b.entry.d_b

@@ -16,6 +16,7 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [2.2 The parties](#22-the-parties)
   - [2.3 One election, step by step](#23-one-election-step-by-step)
   - [2.4 Election states](#24-election-states)
+  - [2.5 Custody](#25-custody)
 - [3. Lattice commitments](#3-lattice-commitments)
   - [3.1 Seed derivation](#31-seed-derivation)
   - [3.2 Randomness sampler](#32-randomness-sampler)
@@ -378,6 +379,35 @@ configured or extended, runs past it. The timers are hub flags:
 
 The hub does not check the SHOULDs above; the operator sets the timers consistently.
 
+### 2.5 Custody
+
+Each warden receives and stores only its own ciphertext `ct_i` of each package.
+
+- **The offer.** A `CustodyOffer` carries the batch's envelopes and, as its last field `cts`,
+  the recipient's own `ct_i` of each envelope, in position order. The hub encodes the fields
+  before `cts` once per offer and shares them across the committee; for each member it builds and
+  keeps only that member's encoded `cts` suffix (at most `MAX_BATCH_PACKAGES` × 1,088 bytes, sent
+  with the shared part as one message, chunked like any other), never ν encodings of the
+  envelopes. The re-offer of the rest after a NACK, a re-admission offer and the re-push to a
+  member that reconnects are each built for that member's own index.
+- **The check, first.** Before any other work on an offer (decapsulation, recording the timely
+  validation, the opening cache and every stored-ack shortcut, retransmissions included), the
+  warden checks that `cts` has one entry per envelope, that each is 1,088 bytes, and that
+  `H("kem-ct", ct_i) = cd_i` of its own slot of that package. Any failure is a hub fault: the
+  warden refuses the whole offer (`BadRequest`), with no ack, no NACK, no complaint and no
+  `bad_transport` status, and never blames the voter, who signed `cd_i`.
+- **Storage.** The warden stores the public form of each package and its own `ct_i` in a private
+  table, in the same transaction as the package row (pending, committed by catch-up,
+  quarantined), before any ack. Pending to committed and quarantined to re-admitted keep the row.
+- **Invariant.** A warden never opens, reports, NACKs or complains about a package without a
+  hash-matching own `ct_i`. A missing or mismatched own ciphertext is a delivery or storage
+  error, never `bad_transport`: the package stays unopened, and a stored ciphertext that no longer
+  matches is dropped so it is fetched again. Only a correctly bound ciphertext whose seed fails the
+  opening check enters the complaint path. Before a freeze ack or an aggregate the warden checks
+  that it holds every own ciphertext of the counted set, since a past `ok` status is no evidence
+  that the row is still there; without them it refuses, and retries later, rather than ack, abstain
+  or publish an aggregate over a subset. Unavailability never changes the counted set.
+
 ## 3. Lattice commitments
 
 ### 3.1 Seed derivation
@@ -448,7 +478,7 @@ does not re-encode to the same bytes, such as a padded varint.
 
 | Constant | Value | Where | What it versions |
 |---|---|---|---|
-| `PROTOCOL_VERSION` | 9 | `wardens_protocol::wire` | Hub and warden sessions and wire types; 9 binds the commitment sums into the freeze and signs each proving progress with its issue time |
+| `PROTOCOL_VERSION` | 10 | `wardens_protocol::wire` | Hub and warden sessions and wire types; 10 sends each warden its own ciphertexts in the custody offer |
 | `PARAMS_VERSION` | 5 | `wardens_protocol::params` | Organizer-signed election params; version 5 implies lattice profile `0x01` |
 | `PACKAGE_VERSION` | 8 | `wardens_protocol::package` | The ballot package, with the voter-signed `cast_at`, in its full and its public form |
 | `ENVELOPE_VERSION` | 2 | `wardens_protocol::package` | The ballot envelope (package, voter key, voter signature, optional validity proof, optional `csp_sig`); `package` is the full form when submitted |
@@ -461,7 +491,7 @@ does not re-encode to the same bytes, such as a padded varint.
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
 | `HUB_SCHEMA_VERSION` | 15 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 15 stores each freeze's commitment sums and counted-set tree |
-| `NODE_SCHEMA_VERSION` | 13 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 13 keys the packages validated in time for a late re-admission by voter, at most 4 per voter |
+| `NODE_SCHEMA_VERSION` | 14 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`) |
 
 A binary refuses a database of any other schema version, so a new release starts from a new data
 directory ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
@@ -1983,10 +2013,10 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 `--max-live-elections` (1,000) cap the elections not yet finished or failed. Elections are created
 through `wardens-sdk`; there is no CLI for that besides the simulator.
 
-Both databases carry a schema version (`PRAGMA user_version`: 15 for the hub, 13 for a warden),
+Both databases carry a schema version (`PRAGMA user_version`: 15 for the hub, 14 for a warden),
 and a binary refuses any other version: a new release starts from a new data directory. A new hub
-database uses 16 KiB pages. The protocol version (9), the params version (5), the package version
-(7) and the envelope version (1) are checked the same way: a session, an election or a package of
+database uses 16 KiB pages. The protocol version (10), the params version (5), the package version
+(8) and the envelope version (2) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.
 

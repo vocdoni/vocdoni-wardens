@@ -31,6 +31,7 @@ fn ws_frames_round_trip() {
                 validity_proof: Some(vec![8; 3]),
                 csp_sig: None,
             }],
+            cts: vec![vec![5; 1088]],
         },
         HubToWarden::TallyStart {
             manifest: FinalManifest {
@@ -161,9 +162,10 @@ fn largest_package() -> usize {
 #[test]
 fn old_protocol_versions_are_refused() {
     // The hub refuses any session protocol but its own at connect (`ErrorCode::ProtocolVersion`);
-    // version 9 signs each proving progress with its issue time; 1 to 8 were used before.
-    assert_eq!(PROTOCOL_VERSION, 9);
-    for old in 1..=8u16 {
+    // version 10 sends each warden its own ciphertexts in the custody offer; 1 to 9 were used
+    // before.
+    assert_eq!(PROTOCOL_VERSION, 10);
+    for old in 1..=9u16 {
         assert_ne!(old, PROTOCOL_VERSION);
     }
 }
@@ -204,10 +206,14 @@ fn a_full_batch_fits_its_offer_limit_with_keys_and_signatures() {
             prev_head: [2; 32],
             d_b: [3; 32],
             envelopes: envelopes.clone(),
+            cts: vec![vec![5; wardens_crypto::CT_LEN]; k],
         },
     })
     .unwrap();
-    assert!(offer.len() <= counted, "{} > {counted}", offer.len());
+    // The recipient's own ciphertexts add at most 1,091 bytes per package (length prefix).
+    let with_cts = counted + k * (wardens_crypto::CT_LEN + 3);
+    assert!(offer.len() <= with_cts, "{} > {with_cts}", offer.len());
+    assert!(offer.len() <= MAX_TRANSFER_BYTES);
     let ack = CustodyAck {
         election_id: [1; 32],
         batch_no: u32::MAX,

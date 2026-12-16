@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use wardens_crypto::KemDecapsKey;
 use wardens_node::open_own_slot;
-use wardens_protocol::package::{check_full_share, parse_full_package};
+use wardens_protocol::package::{check_full_share, parse_full_package, public_form};
 
 #[tokio::test]
 async fn own_slot_openings_equal_full_parse_openings_at_every_index() {
@@ -31,7 +31,11 @@ async fn own_slot_openings_equal_full_parse_openings_at_every_index() {
             let full = parse_full_package(&h.e.params, p)
                 .ok()
                 .and_then(|pkg| check_full_share(&h.e.params, &h.e.matrix, index, &dk, &pkg).ok());
-            let own = open_own_slot(&h.e.params, &h.e.matrix, index, &dk, p);
+            let (public, ct) = (
+                public(&h, p),
+                own_cts(&h.e.params, index, std::slice::from_ref(p)),
+            );
+            let own = open_own_slot(&h.e.params, &h.e.matrix, index, &dk, &public, &ct[0]);
             match (full, own) {
                 (Some(a), Some(b)) => {
                     assert_eq!(a.s.as_slice(), b.s.as_slice(), "index {index}");
@@ -43,17 +47,30 @@ async fn own_slot_openings_equal_full_parse_openings_at_every_index() {
             }
         }
         // Outside the committee nothing opens.
-        assert!(open_own_slot(&h.e.params, &h.e.matrix, 6, &dk, &packages[0]).is_none());
+        let (public, ct) = (
+            public(&h, &packages[0]),
+            &own_cts(&h.e.params, 1, &packages)[0],
+        );
+        assert!(open_own_slot(&h.e.params, &h.e.matrix, 6, &dk, &public, ct).is_none());
     }
     assert!(
         opened > 0 && refused >= 5,
         "{opened} opened, {refused} refused"
     );
-    // A truncated or foreign package opens nowhere.
+    // A truncated or foreign package, the full form or another slot's ciphertext opens nowhere.
     let dk = KemDecapsKey::from_seed(&node_seed);
-    let p = &packages[0];
-    assert!(open_own_slot(&h.e.params, &h.e.matrix, 1, &dk, &p[..p.len() - 1]).is_none());
+    let (full, p) = (&packages[0], &public(&h, &packages[0]));
+    let ct = &own_cts(&h.e.params, 1, &packages)[0];
+    let open = |bytes: &[u8], ct: &[u8]| open_own_slot(&h.e.params, &h.e.matrix, 1, &dk, bytes, ct);
+    assert!(open(p, ct).is_some());
+    assert!(open(&p[..p.len() - 1], ct).is_none());
     let mut other = p.clone();
     other[1] ^= 1;
-    assert!(open_own_slot(&h.e.params, &h.e.matrix, 1, &dk, &other).is_none());
+    assert!(open(&other, ct).is_none());
+    assert!(open(full, ct).is_none());
+    assert!(open(p, &own_cts(&h.e.params, 2, &packages)[0]).is_none());
+}
+
+fn public(h: &Harness, full: &[u8]) -> Vec<u8> {
+    public_form(&h.e.params, full).unwrap()
 }

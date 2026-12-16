@@ -883,6 +883,60 @@ async fn a_warden_reconnecting_within_the_grace_still_acks_the_offer() {
     s.c.kill().await;
 }
 
+/// SPEC.md "Custody": every offer a member receives carries its own `ct_i` of each package, in
+/// position order: the first offer, the offer of the rest after a NACK took a package out, and
+/// the re-push to a member that reconnects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_member_is_offered_only_its_own_ciphertexts() {
+    let mut s = Setup::new("offer-own-cts", |cfg| {
+        cfg.timeouts.reconnect_grace = sc(Duration::from_secs(10));
+    })
+    .await;
+    let b = [s.ballot(0), s.ballot(1), s.ballot(2)];
+    s.nack(0, &[&b[1]]);
+    s.nack(1, &[&b[1]]);
+    // Warden 3 stays silent, so the quorum waits for warden 4's answer to its re-push.
+    s.c.wardens[2].set_behavior(|x| x.ack = false);
+    for w in s.c.wardens.iter_mut() {
+        w.drain_pushes();
+    }
+    s.c.wardens[3].disconnect();
+    tokio::time::sleep(sc(Duration::from_millis(500))).await;
+    let (http, path) = (s.c.http.clone(), routes::batches(&s.org.eid()));
+    let body = encode(&s.org.batch(b.to_vec())).unwrap();
+    let addr = s.c.addr();
+    let w4 = &mut s.c.wardens[3];
+    let back = async {
+        tokio::time::sleep(sc(Duration::from_secs(2))).await;
+        w4.reconnect(addr).await;
+    };
+    let ((status, body), ()) = tokio::join!(http.post(&path, body), back);
+    assert_eq!(status, 200, "{:?}", decode::<ApiError>(&body));
+    let mut shapes = Vec::new();
+    for (k, w) in s.c.wardens.iter_mut().enumerate() {
+        let index = u8::try_from(k + 1).unwrap();
+        for m in w.drain_pushes() {
+            let HubToWarden::CustodyOffer { envelopes, cts, .. } = m else {
+                continue;
+            };
+            let want: Vec<Vec<u8>> = (envelopes.iter())
+                .map(|e| s.org.ct(e, index).as_bytes().to_vec())
+                .collect();
+            assert_eq!(cts, want, "warden {index}");
+            shapes.push((index, envelopes.len()));
+        }
+    }
+    // Wardens 1 to 3 got the offer of three and the rest of two; warden 4 the re-push.
+    for index in 1..=3 {
+        assert!(
+            shapes.contains(&(index, 3)) && shapes.contains(&(index, 2)),
+            "{shapes:?}"
+        );
+    }
+    assert!(shapes.iter().any(|(i, _)| *i == 4), "{shapes:?}");
+    s.c.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readmission_commits_do_not_flag_a_slow_warden_silent() {
     // Warden 4 is slow but answers within nack_grace. Two re-admission commits in a row (no

@@ -21,7 +21,7 @@ use wardens_protocol::complaint_testing::{DecapsComplaintVerifier, TagComplaintP
 use wardens_protocol::credential::{CspPublicKey, credential_tuple};
 use wardens_protocol::package::{
     BallotEnvelope, Package, PackageLayout, build_package, check_full_share, full_pkg_digest,
-    parse_full_package,
+    parse_full_package, public_form,
 };
 use wardens_protocol::params::{
     CensusEntry, ElectionParams, Eligibility, FLAG_VERIFIED, PARAMS_VERSION, SignedClose,
@@ -276,6 +276,12 @@ impl Election {
         }
     }
 
+    /// The node's (warden 0's) committee index.
+    pub fn my_index(&self) -> u8 {
+        let at = self.members.iter().position(|&m| m == 0).unwrap();
+        u8::try_from(at + 1).unwrap()
+    }
+
     pub fn voter_id(&self, v: usize) -> VoterId {
         voter_id(self.voters[v].public_key().as_bytes())
     }
@@ -386,6 +392,14 @@ impl Election {
         ExclusionReport::create(self.eid(), index, head, bad, &self.sk(index), &mut rng(99))
             .unwrap()
     }
+}
+
+/// Warden `index`'s own ciphertext of each full-form package (empty for bytes too short).
+pub fn own_cts(params: &ElectionParams, index: u8, packages: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let r = PackageLayout::new(params).ct_range(index).unwrap();
+    (packages.iter())
+        .map(|p| p.get(r.clone()).map(<[u8]>::to_vec).unwrap_or_default())
+        .collect()
 }
 
 /// `pkgDigest` of a full-form package the tests built; bytes that are no package (junk offers)
@@ -595,6 +609,20 @@ impl Harness {
             prev_head: prev,
             d_b: batch_digest(&self.e.eid(), &digests_in(&self.e.params, &packages)),
             envelopes,
+            cts: own_cts(&self.e.params, self.e.my_index(), &packages),
+        }
+    }
+
+    /// The row the node stores for full-form `pkg`: its public form and the node's own `ct_i`.
+    pub fn row(&self, pkg: &[u8]) -> wardens_node::store::PackageRow {
+        let public = public_form(&self.e.params, pkg).unwrap();
+        wardens_node::store::PackageRow {
+            digest: self.digest(pkg),
+            voter_id: pkg[33..65].try_into().unwrap(),
+            nonce: pkg[65..97].try_into().ok(),
+            cast_at: wardens_protocol::package::header_cast_at(pkg).unwrap(),
+            bytes: public,
+            own_ct: own_cts(&self.e.params, self.e.my_index(), &[pkg.to_vec()]).remove(0),
         }
     }
 

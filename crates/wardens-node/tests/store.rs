@@ -139,6 +139,7 @@ fn pkg(tag: u8) -> PackageRow {
         nonce: Some([tag.wrapping_add(200); 32]),
         cast_at: 0,
         bytes: vec![tag; 8],
+        own_ct: vec![tag; 1088],
     }
 }
 
@@ -373,12 +374,12 @@ fn any_other_schema_version_is_refused() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_schema"), 1);
 }
 
-/// Version 7 to 12 databases are refused and left untouched; 13 keys the packages validated in
-/// time for a late re-admission by voter.
+/// Version 7 to 13 databases are refused and left untouched; 14 stores the public form of each
+/// package and this warden's own ciphertexts apart.
 #[test]
-fn schema_7_to_12_are_refused() {
-    assert_eq!(NODE_SCHEMA_VERSION, 13);
-    for old in [7i64, 8, 9, 10, 11, 12] {
+fn schema_7_to_13_are_refused() {
+    assert_eq!(NODE_SCHEMA_VERSION, 14);
+    for old in [7i64, 8, 9, 10, 11, 12, 13] {
         let dir = tmpdir(&format!("refuse_schema_{old}"));
         let path = dir.join("old.db");
         drop(open(&path).unwrap());
@@ -509,7 +510,15 @@ fn complaints_of_logged_packages_come_first_and_resolved_ones_stop() {
     let mut conn = node_with_election(&dir, eid);
     let genesis = [0xAA; 32];
     // Two packages NACKed at custody (quarantined), then one logged package.
-    quarantine_packages(&mut conn, &eid, &[([8; 32], vec![8]), ([9; 32], vec![9])]).unwrap();
+    quarantine_packages(
+        &mut conn,
+        &eid,
+        &[
+            ([8; 32], vec![8], vec![8; 1088]),
+            ([9; 32], vec![9], vec![9; 1088]),
+        ],
+    )
+    .unwrap();
     store_pending(&mut conn, &eid, 0, &genesis, &[2; 32], &[pkg(2)], u32::MAX).unwrap();
     assert!(mark_committed(&mut conn, &eid, 0, &[2; 32], &[7; 32]).unwrap());
     queue_complaints(&mut conn, &eid, &[(0, 0, [2; 32])]).unwrap();
@@ -766,6 +775,7 @@ fn a_commit_drops_its_voters_validated_packages_cast_no_later() {
         nonce: Some([tag; 32]),
         cast_at,
         bytes: vec![tag; 8],
+        own_ct: vec![tag; 1088],
     };
     // Voter 1's package 2 commits: 1 and 2 go, the newer 3 stays.
     let genesis = [0xAA; 32];

@@ -28,7 +28,7 @@ use wardens_protocol::{Digest, ElectionId, WardenId};
 use crate::admission::AdmittedBatch;
 use crate::custody::{AckOutcome, InFlight};
 use crate::error::{HubError, api_error, batch_rejected};
-use crate::sessions::EncodedPush;
+use crate::sessions::{EncodedOffer, EncodedPush};
 use crate::store::{self, HubStoreError};
 use crate::{AppState, now_ms, now_secs};
 
@@ -195,6 +195,23 @@ fn isolated(removed: &[(Digest, Fate)]) -> Vec<Digest> {
         .iter()
         .filter(|r| r.1 == Fate::Isolated)
         .map(|r| r.0)
+        .collect()
+}
+
+/// Each committee index's own ciphertexts of `batch`, in position order: what that member's
+/// offer carries besides the envelopes (SPEC.md "Custody"). A package too short for a slot gives
+/// an empty entry, which its warden refuses.
+fn own_cts(params: &ElectionParams, batch: &AdmittedBatch) -> Vec<Vec<Vec<u8>>> {
+    let layout = wardens_protocol::package::PackageLayout::new(params);
+    (1..=params.nu)
+        .map(|i| {
+            (batch.envelopes.iter())
+                .map(|e| {
+                    let ct = layout.ct_range(i).and_then(|r| e.package.get(r));
+                    ct.map(<[u8]>::to_vec).unwrap_or_default()
+                })
+                .collect()
+        })
         .collect()
 }
 
@@ -745,15 +762,17 @@ impl Worker {
             let d_b = batch_digest(&self.eid, &batch.digests);
             // The offer owns the envelopes while it is encoded off the executor (up to 48 MiB);
             // they move back, and the encoding is kept for members that reconnect.
+            let cts = own_cts(&self.params, &batch);
             let offer = HubToWarden::CustodyOffer {
                 election_id: self.eid,
                 batch_no: n,
                 prev_head,
                 d_b,
                 envelopes: std::mem::take(&mut batch.envelopes),
+                cts: Vec::new(),
             };
             let Ok((offer, push)) = tokio::task::spawn_blocking(move || {
-                let push = EncodedPush::new(&offer);
+                let push = EncodedOffer::new(&offer, &cts);
                 (offer, push)
             })
             .await
@@ -765,8 +784,8 @@ impl Worker {
                 batch.envelopes = envelopes;
             }
             if let Some(push) = &push {
-                for m in &self.params.committee {
-                    self.app.sessions.push_encoded(m, push);
+                for (i, m) in (1..=self.params.nu).zip(&self.params.committee) {
+                    self.app.sessions.push_offer(m, push, i);
                 }
             }
             let t = self.app.config.timeouts;
@@ -2908,7 +2927,7 @@ impl Worker {
                     .filter(|inf| !inf.acks.contains_key(&index))
                     .and_then(|inf| inf.offer.as_ref())
                 {
-                    self.app.sessions.push_encoded(&id, push);
+                    self.app.sessions.push_offer(&id, push, index);
                 }
             }
             ElectionState::Closing | ElectionState::Tallying => {

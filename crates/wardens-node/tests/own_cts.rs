@@ -1,0 +1,272 @@
+//! A warden's own ciphertexts (SPEC.md "Custody"): every offer carries this warden's `ct_i` of
+//! each package, checked before any other work on it; only those are stored, beside the public
+//! form; and one that is missing is never `bad_transport`.
+mod common;
+
+use common::*;
+use wardens_protocol::package::PackageLayout;
+use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
+
+fn err_code(r: Option<WardenToHub>) -> ErrorCode {
+    match r {
+        Some(WardenToHub::Error { code, .. }) => code,
+        other => panic!("expected an Error reply, got {other:?}"),
+    }
+}
+
+/// `offer` with its own ciphertexts edited by `edit`.
+fn edit_cts(offer: HubToWarden, edit: impl FnOnce(&mut Vec<Vec<u8>>)) -> HubToWarden {
+    let HubToWarden::CustodyOffer {
+        election_id,
+        batch_no,
+        prev_head,
+        d_b,
+        envelopes,
+        mut cts,
+    } = offer
+    else {
+        unreachable!()
+    };
+    edit(&mut cts);
+    HubToWarden::CustodyOffer {
+        election_id,
+        batch_no,
+        prev_head,
+        d_b,
+        envelopes,
+        cts,
+    }
+}
+
+/// The edits of a hub that sends this warden a wrong, missing, extra or short `ct_i`, or another
+/// warden's, while the public form is left alone.
+fn bad_edits(h: &Harness, packages: &[Vec<u8>]) -> Vec<(&'static str, Vec<Vec<u8>>)> {
+    let own = own_cts(&h.e.params, h.e.my_index(), packages);
+    let mut flipped = own.clone();
+    flipped[0][3] ^= 1;
+    let mut short = own.clone();
+    short[1].pop();
+    let mut extra = own.clone();
+    extra.push(own[0].clone());
+    let other = own_cts(&h.e.params, h.e.my_index() + 1, packages);
+    vec![
+        ("flipped", flipped),
+        ("missing", own[..1].to_vec()),
+        ("extra", extra),
+        ("short", short),
+        ("another warden's", other),
+        ("none", vec![]),
+    ]
+}
+
+/// Nothing of the refused offer is anywhere: no batch, package, own ciphertext, quarantine,
+/// complaint, timely validation or `bad_transport`.
+fn assert_untouched(h: &Harness, what: &str) {
+    for table in [
+        "batches",
+        "packages",
+        "own_cts",
+        "quarantine",
+        "complaints",
+        "validated",
+    ] {
+        let n = h.count(&format!("SELECT COUNT(*) FROM {table}"));
+        assert_eq!(n, 0, "{what}: {table}");
+    }
+}
+
+#[tokio::test]
+async fn an_offer_whose_own_ciphertexts_do_not_bind_is_refused_before_anything_else() {
+    for verified in [false, true] {
+        let e = if verified {
+            verified_election(&[0, 1, 2], 2, 2, 1, 3, 70)
+        } else {
+            election(&[0, 1, 2], 2, 2, 1, 3, 70)
+        };
+        let mut h = Harness::new(&format!("own_cts_refused_{verified}"), e);
+        if verified {
+            h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+        }
+        h.ready().await;
+        let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
+        for (what, cts) in bad_edits(&h, &packages) {
+            let offer = edit_cts(h.offer(0, h.head, &packages), |c| *c = cts);
+            let r = h.node.handle_push(offer).await;
+            assert_eq!(err_code(r), ErrorCode::BadRequest, "{what}");
+            h.node.idle().await;
+            assert_untouched(&h, what);
+        }
+        // The same offer with this warden's own ciphertexts is acked, and they are stored.
+        let r = h.node.handle_push(h.offer(0, h.head, &packages)).await;
+        assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+        assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 2);
+    }
+}
+
+/// Kill test of the one above: with the check off, the flipped ciphertext is acked, so the
+/// refusal there comes from the binding check alone.
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn without_the_ct_check_a_flipped_ciphertext_is_acked() {
+    let mut h = Harness::new("own_cts_kill", election(&[0, 1, 2], 2, 2, 1, 3, 71));
+    let hooks = wardens_node::hooks::NodeHooks {
+        skip_ct_check: true,
+        ..Default::default()
+    };
+    h.node = open_node(&h.dir, &h.hub, trusted_all()).with_hooks(hooks);
+    h.ready().await;
+    let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
+    let cts = bad_edits(&h, &packages).remove(0).1;
+    let offer = edit_cts(h.offer(0, h.head, &packages), |c| *c = cts);
+    let r = h.node.handle_push(offer).await;
+    assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
+    // Its open finds the stored ciphertext unbound: dropped, never `bad_transport`.
+    h.node.idle().await;
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'bad_transport'"),
+        0
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1);
+}
+
+/// The check holds on every shortcut: an exact retransmission of an acked offer, a re-offer
+/// after a NACK whose packages hit the opening cache, and an offer of a committed batch.
+#[tokio::test]
+async fn retransmissions_and_cache_hits_check_the_ciphertexts_too() {
+    let e = verified_election(&[0, 1, 2], 2, 2, 1, 4, 72);
+    let mut h = Harness::new("own_cts_shortcuts", e);
+    h.node = open_verified_node(&h.dir, &h.hub, &h.e);
+    h.ready().await;
+    let flip = |c: &mut Vec<Vec<u8>>| c[0][9] ^= 1;
+    // A NACK leaves `a` in the opening cache; its re-offer alone must still bind.
+    let (a, bad) = (h.ballot(0, &[1]), h.bad_ballot(1, &[1], 1));
+    let r = h
+        .node
+        .handle_push(h.offer(0, h.head, &[a.clone(), bad]))
+        .await;
+    assert!(matches!(r, Some(WardenToHub::CustodyNack(_))), "{r:?}");
+    let cached = edit_cts(h.offer(0, h.head, std::slice::from_ref(&a)), flip);
+    assert_eq!(
+        err_code(h.node.handle_push(cached).await),
+        ErrorCode::BadRequest
+    );
+    let first = h
+        .node
+        .handle_push(h.offer(0, h.head, std::slice::from_ref(&a)))
+        .await;
+    assert!(
+        matches!(first, Some(WardenToHub::CustodyAck(_))),
+        "{first:?}"
+    );
+    // An exact retransmission re-sends the stored ack, a flipped one gets nothing.
+    let again = h.offer(0, h.head, std::slice::from_ref(&a));
+    assert_eq!(h.node.handle_push(again.clone()).await, first);
+    assert_eq!(
+        err_code(h.node.handle_push(edit_cts(again, flip)).await),
+        ErrorCode::BadRequest
+    );
+    // Committed: the stored ack again, and still not for a flipped ciphertext.
+    let entry = h.hub_commit(vec![a.clone()], vec![], &[2]);
+    let r = h
+        .node
+        .handle_push(HubToWarden::BatchCommitted {
+            election_id: h.e.eid(),
+            batch_no: 0,
+            d_b: entry.d_b,
+            log_head: entry.log_head,
+        })
+        .await;
+    assert_eq!(r, Some(WardenToHub::Ok));
+    let late = h.offer(0, entry.prev_head, std::slice::from_ref(&a));
+    assert_eq!(h.node.handle_push(late.clone()).await, first);
+    assert_eq!(
+        err_code(h.node.handle_push(edit_cts(late, flip)).await),
+        ErrorCode::BadRequest
+    );
+}
+
+/// A warden stores the public form and its own `ct_i` only: no other warden's ciphertext is
+/// anywhere in its data directory.
+#[tokio::test]
+async fn only_the_public_form_and_the_own_ciphertext_are_stored() {
+    let members = [0, 1, 2];
+    let mut h = Harness::new("own_cts_stored", election(&members, 2, 2, 1, 3, 73));
+    h.ready().await;
+    let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0]), h.ballot(2, &[1])];
+    h.commit(packages.clone()).await;
+    h.node.idle().await;
+    let layout = PackageLayout::new(&h.e.params);
+    let lens: Vec<i64> = {
+        let db = h.db();
+        let mut stmt = db
+            .prepare("SELECT length(bytes) FROM package_blobs")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(lens, vec![layout.public_len() as i64; 3]);
+    let own = own_cts(&h.e.params, h.e.my_index(), &packages);
+    let stored: Vec<Vec<u8>> = {
+        let db = h.db();
+        let mut stmt = db
+            .prepare("SELECT ct FROM own_cts ORDER BY batch_no, position")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(stored, own);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
+        3
+    );
+    for index in (1..=3u8).filter(|i| *i != h.e.my_index()) {
+        for ct in own_cts(&h.e.params, index, &packages) {
+            assert_absent(&h.dir, &ct, &format!("warden {index}'s ciphertext"));
+        }
+    }
+}
+
+/// A committed package whose own ciphertext is gone is left unopened, never `bad_transport` or
+/// reported, and the tally refuses (no partial, no abstain) until the row is back.
+#[tokio::test]
+async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregate() {
+    let mut h = Harness::new("own_cts_missing", election(&[0, 1, 2], 2, 2, 1, 3, 74));
+    h.ready().await;
+    let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
+    let entry = h.hub_commit(packages.clone(), vec![], &[2, 3]);
+    let rows: Vec<_> = packages.iter().map(|p| h.row(p)).collect();
+    wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &rows, u32::MAX).unwrap();
+    h.db()
+        .execute("DELETE FROM own_cts WHERE position = 1", [])
+        .unwrap();
+    let report = h.tally_start().await;
+    assert!(report.bad.is_empty(), "nothing reported");
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status IS NULL"),
+        1
+    );
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'bad_transport'"),
+        0
+    );
+    let set = h.freeze(&[report]);
+    let r = h
+        .node
+        .handle_push(HubToWarden::ExclusionSet { set: set.clone() })
+        .await;
+    assert_eq!(err_code(r), ErrorCode::InvalidState);
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
+    // Back (as a repair puts it): the package opens and the partial covers both packages.
+    h.db()
+        .execute(
+            "INSERT INTO own_cts (election_id, batch_no, position, ct) VALUES (?1, 0, 1, ?2)",
+            rusqlite::params![h.e.eid().as_slice(), rows[1].own_ct],
+        )
+        .unwrap();
+    let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    assert!(matches!(r, Some(WardenToHub::PartialResult(_))), "{r:?}");
+}

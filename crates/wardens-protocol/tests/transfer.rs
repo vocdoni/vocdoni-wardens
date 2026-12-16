@@ -1,7 +1,8 @@
 //! Chunked transfer: ordered chunks under one frame id, one open transfer, bounded size, digest
 //! checked on reassembly.
 use wardens_protocol::transfer::{
-    Reassembler, TransferError, chunks, finish, needs_chunks, transfer_digest,
+    Reassembler, TransferError, chunks, chunks_of_parts, finish, needs_chunks, transfer_digest,
+    transfer_digest_parts,
 };
 use wardens_protocol::wire::{CHUNK_BYTES, Chunk, HubToWarden, MAX_TRANSFER_BYTES, encode};
 
@@ -15,6 +16,28 @@ fn big_message() -> (Vec<u8>, Vec<Chunk>) {
     let cs: Vec<Chunk> = chunks(&msg, transfer_digest(&msg)).collect();
     assert_eq!(cs.len(), 3);
     (msg, cs)
+}
+
+/// A message sent as two parts (a custody offer's shared head, one warden's own tail) chunks
+/// and digests exactly as the joined message, at every split point.
+#[test]
+fn two_part_chunks_equal_the_joined_message() {
+    let (msg, cs) = big_message();
+    for split in [
+        0,
+        1,
+        CHUNK_BYTES - 1,
+        CHUNK_BYTES,
+        CHUNK_BYTES + 7,
+        msg.len() - 1,
+        msg.len(),
+    ] {
+        let (head, tail) = msg.split_at(split);
+        let d = transfer_digest_parts(head, tail);
+        assert_eq!(d, transfer_digest(&msg));
+        let parts: Vec<Chunk> = chunks_of_parts(head, tail, d).collect();
+        assert_eq!(parts, cs, "split at {split}");
+    }
 }
 
 #[test]

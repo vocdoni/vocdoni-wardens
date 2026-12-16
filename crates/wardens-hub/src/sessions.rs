@@ -22,7 +22,9 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 use wardens_protocol::session::verify_session;
-use wardens_protocol::transfer::{Reassembler, chunks, finish, needs_chunks, transfer_digest};
+use wardens_protocol::transfer::{
+    Reassembler, chunks_of_parts, finish, needs_chunks, transfer_digest,
+};
 use wardens_protocol::wire::{
     ErrorCode, Frame, HubToWarden, MAX_TRANSFER_BYTES, MAX_WS_MESSAGE_BYTES, PROTOCOL_VERSION,
     WardenToHub, decode, encode, hex32,
@@ -88,6 +90,64 @@ impl EncodedPush {
     }
 }
 
+/// A custody offer encoded for the whole committee at once: the fields before `cts` once, shared
+/// by every session, and per committee index only its own encoded `cts` suffix (SPEC.md
+/// "Custody"). No session is given another member's ciphertexts.
+#[derive(Clone)]
+pub struct EncodedOffer {
+    election: Option<ElectionId>,
+    head: Bytes,
+    /// Per index - 1: the encoded `cts` and the transfer digest of `head || tail` if chunked.
+    tails: Vec<(Bytes, Option<Digest>)>,
+}
+
+impl EncodedOffer {
+    /// `offer` must be a `CustodyOffer` with empty `cts`; `cts[i - 1]` are committee index `i`'s
+    /// own ciphertexts. `None` if it does not encode or exceeds `MAX_TRANSFER_BYTES` (logged).
+    pub fn new(offer: &HubToWarden, cts: &[Vec<Vec<u8>>]) -> Option<EncodedOffer> {
+        if !matches!(offer, HubToWarden::CustodyOffer { cts, .. } if cts.is_empty()) {
+            return None;
+        }
+        let mut head = encode(offer).ok()?;
+        // postcard writes the empty `cts` last, as the single byte varint(0).
+        if head.pop() != Some(0) {
+            return None;
+        }
+        let mut prefix =
+            wardens_crypto::hash::HashStream::new(wardens_protocol::tags::hash::TRANSFER);
+        prefix.update(&head);
+        let mut tails = Vec::with_capacity(cts.len());
+        for own in cts {
+            let tail = encode(own).ok()?;
+            let len = head.len().saturating_add(tail.len());
+            if len > MAX_TRANSFER_BYTES {
+                tracing::error!(bytes = len, "offer over MAX_TRANSFER_BYTES; not sent");
+                return None;
+            }
+            let digest = (len > wardens_protocol::wire::CHUNK_BYTES).then(|| {
+                let mut h = prefix.clone();
+                h.update(&tail);
+                h.finalize()
+            });
+            tails.push((Bytes::from(tail), digest));
+        }
+        Some(EncodedOffer {
+            election: push_election(offer),
+            head: Bytes::from(head),
+            tails,
+        })
+    }
+}
+
+impl std::fmt::Debug for EncodedOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedOffer")
+            .field("bytes", &self.head.len())
+            .field("members", &self.tails.len())
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for EncodedPush {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EncodedPush")
@@ -96,31 +156,36 @@ impl std::fmt::Debug for EncodedPush {
     }
 }
 
-/// One queued push; the session writes `varint(id) || msg`, or its chunks.
+/// One queued push; the session writes `varint(id) || msg || tail`, or its chunks. `tail` is a
+/// custody offer's per-member suffix, empty for every other push.
 struct Outbound {
     id: u64,
     msg: Bytes,
+    tail: Bytes,
     digest: Option<Digest>,
 }
 
 /// The WebSocket messages of one queued push: the frame itself, or one frame per chunk.
 fn wire_frames(out: &Outbound) -> Box<dyn Iterator<Item = Vec<u8>> + Send + '_> {
     match out.digest {
-        None => Box::new(frame_bytes(out.id, &out.msg).into_iter()),
-        Some(digest) => Box::new(chunks(&out.msg, digest).filter_map(|c| {
-            encode(&Frame {
-                id: out.id,
-                msg: HubToWarden::Chunk(c),
-            })
-            .ok()
-        })),
+        None => Box::new(frame_bytes(out.id, &out.msg, &out.tail).into_iter()),
+        Some(digest) => Box::new(
+            chunks_of_parts(&out.msg, &out.tail, digest).filter_map(|c| {
+                encode(&Frame {
+                    id: out.id,
+                    msg: HubToWarden::Chunk(c),
+                })
+                .ok()
+            }),
+        ),
     }
 }
 
-/// The bytes of `Frame { id, msg }` from an already encoded `msg`.
-fn frame_bytes(id: u64, msg: &[u8]) -> Option<Vec<u8>> {
+/// The bytes of `Frame { id, msg }` from an already encoded `msg = head || tail`.
+fn frame_bytes(id: u64, head: &[u8], tail: &[u8]) -> Option<Vec<u8>> {
     let mut out = encode(&id).ok()?;
-    out.extend_from_slice(msg);
+    out.extend_from_slice(head);
+    out.extend_from_slice(tail);
     Some(out)
 }
 
@@ -190,6 +255,37 @@ impl Sessions {
     /// [`Sessions::push`] of an already encoded message (one encoding for a whole committee).
     /// Never waits: if the session's queue is full the session is dropped and closed.
     pub fn push_encoded(&self, id: &WardenId, push: &EncodedPush) -> Option<u64> {
+        self.queue(
+            id,
+            push.election,
+            push.msg.clone(),
+            Bytes::new(),
+            push.digest,
+        )
+    }
+
+    /// Pushes `offer` to member `id` at committee `index`, with that index's own ciphertexts only.
+    pub fn push_offer(&self, id: &WardenId, offer: &EncodedOffer, index: u8) -> Option<u64> {
+        let (tail, digest) = usize::from(index)
+            .checked_sub(1)
+            .and_then(|i| offer.tails.get(i))?;
+        self.queue(
+            id,
+            offer.election,
+            offer.head.clone(),
+            tail.clone(),
+            *digest,
+        )
+    }
+
+    fn queue(
+        &self,
+        id: &WardenId,
+        election: Option<ElectionId>,
+        msg: Bytes,
+        tail: Bytes,
+        digest: Option<Digest>,
+    ) -> Option<u64> {
         let mut map = self.lock();
         let e = map.get_mut(id)?;
         let frame_id = e.next_id;
@@ -200,12 +296,13 @@ impl Sessions {
         };
         let out = Outbound {
             id: frame_id,
-            msg: push.msg.clone(),
-            digest: push.digest,
+            msg,
+            tail,
+            digest,
         };
         match e.tx.try_send(out) {
             Ok(()) => {
-                if let Some(eid) = push.election {
+                if let Some(eid) = election {
                     e.outstanding.insert(frame_id, eid);
                     while e.outstanding.len() > MAX_OUTSTANDING {
                         e.outstanding.pop_first();
@@ -233,6 +330,7 @@ impl Sessions {
         tx.try_send(Outbound {
             id: 0,
             msg: Bytes::from(accepted),
+            tail: Bytes::new(),
             digest: None,
         })
         .ok()?;
@@ -1075,6 +1173,7 @@ mod tests {
                         csp_sig: None,
                     },
                 ],
+                cts: vec![vec![1; 1088]],
             },
         ];
         for msg in msgs {
@@ -1084,7 +1183,48 @@ mod tests {
                     id,
                     msg: msg.clone(),
                 };
-                assert_eq!(frame_bytes(id, &push.msg).unwrap(), encode(&frame).unwrap());
+                assert_eq!(
+                    frame_bytes(id, &push.msg, &[]).unwrap(),
+                    encode(&frame).unwrap()
+                );
+            }
+        }
+    }
+
+    /// Each member's offer is the shared head and its own `cts` suffix: byte for byte the
+    /// encoding of the offer with that member's ciphertexts, chunked under its own digest.
+    #[test]
+    fn offer_bytes_per_member_equal_the_encoded_offer() {
+        let offer = |envelopes: usize, cts: Vec<Vec<u8>>| HubToWarden::CustodyOffer {
+            election_id: [1; 32],
+            batch_no: 300,
+            prev_head: [2; 32],
+            d_b: [4; 32],
+            envelopes: vec![
+                wardens_protocol::package::BallotEnvelope {
+                    version: wardens_protocol::package::ENVELOPE_VERSION,
+                    package: vec![5; 4 << 20],
+                    voter_pk: vec![8; 20],
+                    voter_sig: vec![9; 30],
+                    validity_proof: None,
+                    csp_sig: None,
+                };
+                envelopes
+            ],
+            cts,
+        };
+        for k in [1usize, 3] {
+            let cts: Vec<Vec<Vec<u8>>> = (1..=4u8).map(|i| vec![vec![i; 1088]; k]).collect();
+            let shared = EncodedOffer::new(&offer(k, vec![]), &cts).unwrap();
+            assert!(EncodedOffer::new(&offer(k, cts[0].clone()), &cts).is_none());
+            for (i, own) in cts.iter().enumerate() {
+                let whole = encode(&offer(k, own.clone())).unwrap();
+                let (tail, digest) = &shared.tails[i];
+                assert_eq!([&shared.head[..], &tail[..]].concat(), whole);
+                assert_eq!(digest.is_some(), needs_chunks(&whole), "k = {k}");
+                if let Some(d) = digest {
+                    assert_eq!(*d, transfer_digest(&whole));
+                }
             }
         }
     }

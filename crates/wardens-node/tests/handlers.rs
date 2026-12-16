@@ -1667,13 +1667,7 @@ async fn a_log_over_the_voter_cap_publishes_nothing() {
     )
     .unwrap();
     let entry = h.hub_commit(vec![pkg.clone()], vec![], &[2, 3]);
-    let row = wardens_node::store::PackageRow {
-        digest: h.digest(&pkg),
-        voter_id: vid,
-        nonce: pkg[65..97].try_into().ok(),
-        cast_at: vks.params.start,
-        bytes: pkg,
-    };
+    let row = h.row(&pkg);
     wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &[row], u32::MAX)
         .unwrap();
     let report = h.tally_start().await;
@@ -1923,6 +1917,7 @@ async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
             batch_no,
             prev_head,
             envelopes,
+            cts,
             ..
         } = h.offer_envelopes(0, h.head, envs)
         else {
@@ -1934,6 +1929,7 @@ async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
             prev_head,
             d_b: [i; 32],
             envelopes,
+            cts,
         };
         assert_eq!(
             err_code(h.node.handle_push(wrong).await),
@@ -2070,6 +2066,7 @@ async fn a_close_does_not_wait_for_another_elections_opens() {
         prev_head: vks.genesis,
         d_b: wardens_protocol::batch::batch_digest(&b.eid(), &digests_in(&b.params, &packages)),
         envelopes: b.envelopes(&packages),
+        cts: own_cts(&b.params, b.my_index(), &packages),
     };
     let r = h.node.handle_push(offer).await;
     assert!(matches!(r, Some(WardenToHub::CustodyAck(_))), "{r:?}");
@@ -2148,6 +2145,7 @@ async fn an_exact_retransmission_resends_the_ack_without_checking_again() {
         prev_head,
         d_b,
         envelopes: h.e.envelopes(&other),
+        cts: own_cts(&h.e.params, h.e.my_index(), &other),
     };
     let r = h.node.handle_push(forged).await;
     assert_eq!(err_code(r), ErrorCode::BadRequest);

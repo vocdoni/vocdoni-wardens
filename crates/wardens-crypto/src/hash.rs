@@ -45,7 +45,8 @@ pub fn h(tag: &str, parts: &[&[u8]]) -> Digest {
 }
 
 /// Incremental [`h`]: the digest equals `h(tag, &[all updates concatenated])`, for inputs too
-/// large to hold in one buffer.
+/// large to hold in one buffer. A clone continues from the same prefix; use it on public data only.
+#[derive(Clone)]
 pub struct HashStream(blake3::Hasher);
 
 impl HashStream {

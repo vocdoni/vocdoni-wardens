@@ -163,16 +163,7 @@ async fn a_log_over_the_voter_cap_gets_no_ready() {
     let mut all = over;
     all.push(extra);
     let entry = h.hub_commit(all.clone(), vec![], &[2, 3]);
-    let rows: Vec<_> = all
-        .into_iter()
-        .map(|bytes| wardens_node::store::PackageRow {
-            digest: h.digest(&bytes),
-            voter_id: bytes[33..65].try_into().unwrap(),
-            nonce: bytes[65..97].try_into().ok(),
-            cast_at: wardens_protocol::package::header_cast_at(&bytes).unwrap(),
-            bytes,
-        })
-        .collect();
+    let rows: Vec<_> = all.iter().map(|bytes| h.row(bytes)).collect();
     wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &rows, u32::MAX).unwrap();
     let m = h.manifest();
     h.hub.with(|s| {

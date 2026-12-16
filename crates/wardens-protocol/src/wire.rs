@@ -21,7 +21,7 @@ use crate::{Digest, ElectionId, WardenId};
 
 /// Version of the hub-warden session protocol, exchanged in the handshake; a mismatch is refused
 /// at connect with `ErrorCode::ProtocolVersion` instead of failing mid-election.
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 /// Maximum HTTP request body, and default limit of a client's HTTP response (64 MiB).
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Data bytes of one [`Chunk`]. Hub and wardens send any larger message in chunks (SPEC.md
@@ -411,6 +411,10 @@ pub enum HubToWarden {
         d_b: Digest,
         /// As admitted, voter key and signature included, so a warden checks each one itself.
         envelopes: Vec<BallotEnvelope>,
+        /// The recipient's own `ct_i` of each envelope, in position order: each hashes to the
+        /// `cd_i` of the recipient's slot (SPEC.md "Custody"). Last, so the fields before it are
+        /// encoded once for the whole committee.
+        cts: Vec<Vec<u8>>,
     },
     BatchCommitted {
         election_id: ElectionId,
