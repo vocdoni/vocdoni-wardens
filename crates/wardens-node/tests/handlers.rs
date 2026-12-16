@@ -1970,15 +1970,18 @@ async fn the_reoffer_cache_is_bounded_to_the_last_bound_offer() {
 }
 
 /// Seven envelopes with 8 MiB proofs: over `MAX_BATCH_BYTES` (48 MiB), each valid on its own.
-fn oversized_envelopes(h: &mut Harness) -> Vec<wardens_protocol::package::BallotEnvelope> {
+/// The full packages and their envelopes, each with an 8 MiB proof.
+fn oversized_envelopes(
+    h: &mut Harness,
+) -> (Vec<Vec<u8>>, Vec<wardens_protocol::package::BallotEnvelope>) {
     (0..7)
         .map(|v| {
             let b = h.ballot(v, &[1]);
             let mut env = h.e.envelope(&b);
             env.validity_proof = Some(vec![7; 8 << 20]);
-            env
+            (b, env)
         })
-        .collect()
+        .unzip()
 }
 
 /// SPEC.md "Limits": a batch over `MAX_BATCH_BYTES` is refused before admission, by custody and
@@ -1989,14 +1992,13 @@ async fn a_batch_over_max_batch_bytes_is_refused_by_custody_and_catch_up() {
     let mut h = Harness::new("batch_over_bytes", e);
     h.node = open_verified_node(&h.dir, &h.hub, &h.e);
     h.ready().await;
-    let envs = oversized_envelopes(&mut h);
+    let (packages, envs) = oversized_envelopes(&mut h);
     let offer = h.offer_envelopes(0, h.head, envs.clone());
     let r = h.node.handle_push(offer).await;
     assert_eq!(err_code(r), ErrorCode::BadRequest);
     assert_eq!(h.count("SELECT COUNT(*) FROM packages"), 0);
 
     // The hub logged it with other wardens' acks: catch-up refuses it too.
-    let packages: Vec<Vec<u8>> = envs.iter().map(|e| e.package.clone()).collect();
     let entry = h.hub_commit(packages, vec![], &[2, 3]);
     h.hub.with(|s| *s.batches.last_mut().unwrap() = envs);
     let r = h

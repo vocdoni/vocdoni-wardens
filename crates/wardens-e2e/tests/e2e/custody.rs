@@ -87,7 +87,10 @@ async fn ac_e10_certificate_offline_verification() {
     let e = c.create(c.spec(&[1, 2, 3], 2, 2, 1, 1, 600), &voters).await;
     let votes: Vec<Vote> = voters.iter().map(|n| (*n, vec![1])).collect();
     let ballots = build_ballots(&e.keys, &votes).await;
-    let packages: Vec<Vec<u8>> = ballots[..10].iter().map(|b| b.package.clone()).collect();
+    // As the log holds and serves them: the public form.
+    let packages: Vec<Vec<u8>> = (ballots[..10].iter())
+        .map(|b| wardens_protocol::package::public_form(&e.params, &b.package).unwrap())
+        .collect();
     let resp = c.submit(&e, ballots[..10].to_vec()).await;
     let cert = resp.certificate;
     let log = c.client().log(&e.id).await.unwrap().entries;
@@ -171,13 +174,7 @@ async fn ac_e10_certificate_offline_verification() {
         .collect();
     unlogged.verify_with_packages(p, &t, &public).unwrap();
     assert_eq!(
-        custody(verify_certificate_offline(
-            p,
-            &t,
-            &unlogged,
-            &other_packages,
-            &log
-        )),
+        custody(verify_certificate_offline(p, &t, &unlogged, &public, &log)),
         CustodyError::CertNotInLog(1)
     );
     // The genuine certificate of batch 0 presented for a different position is not in the log

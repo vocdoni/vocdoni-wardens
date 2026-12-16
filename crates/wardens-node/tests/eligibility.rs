@@ -38,7 +38,8 @@ fn ineligible(h: &mut Harness) -> Vec<(&'static str, BallotEnvelope)> {
         &mut h.rng,
     )
     .unwrap();
-    let mut env = BallotEnvelope::sign(&h.e.params, pkg, &outsider, &mut rng(78)).unwrap();
+    let mut env =
+        h.e.to_public(BallotEnvelope::sign(&h.e.params, pkg, &outsider, &mut rng(78)).unwrap());
     env.validity_proof = honest.validity_proof.clone();
     out.push(("NotInCensus", env));
 

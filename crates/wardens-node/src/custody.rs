@@ -10,8 +10,7 @@ use wardens_crypto::hash::HashStream;
 use wardens_protocol::admission::{BatchCheckError, check_batch_known, check_cast_at};
 use wardens_protocol::batch::{CustodyAck, CustodyNack, batch_digest, log_head_next};
 use wardens_protocol::package::{
-    BallotEnvelope, PackageForm, PackageLayout, header_cast_at, kem_ct_digest, pkg_digest_of,
-    public_form,
+    BallotEnvelope, PackageLayout, header_cast_at, kem_ct_digest, pkg_digest_of,
 };
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::tags;
@@ -52,24 +51,9 @@ pub(crate) fn offered_digests(
         .collect()
 }
 
-/// `cd_i` of warden `index`'s slot of offered package `bytes`; `None` if the bytes are not a
-/// package of that form.
-pub(crate) fn offered_cd(params: &ElectionParams, bytes: &[u8], index: u8) -> Option<Digest> {
-    let layout = PackageLayout::new(params);
-    if bytes.len() != layout.len_of(crate::OFFER_FORM) {
-        return None;
-    }
-    match crate::OFFER_FORM {
-        PackageForm::Public => bytes.get(layout.cd_range(index)?)?.try_into().ok(),
-        PackageForm::Full => {
-            let ct = wardens_crypto::Ciphertext::from_slice(bytes.get(layout.ct_range(index)?)?);
-            ct.ok().map(|ct| kem_ct_digest(&ct))
-        }
-    }
-}
-
-/// `cd_i` of warden `index`'s slot of a stored (public-form) package.
-pub(crate) fn stored_cd(params: &ElectionParams, bytes: &[u8], index: u8) -> Option<Digest> {
+/// `cd_i` of warden `index`'s slot of public-form package `bytes` (offered, caught up or
+/// stored); `None` if the bytes are not a package of that length.
+pub(crate) fn cd_of(params: &ElectionParams, bytes: &[u8], index: u8) -> Option<Digest> {
     let layout = PackageLayout::new(params);
     if bytes.len() != layout.public_len() {
         return None;
@@ -103,7 +87,7 @@ pub(crate) fn check_offered_cts(
     let bound = cts.len() == envelopes.len()
         && envelopes.iter().zip(cts).all(|(e, ct)| {
             let ct = wardens_crypto::Ciphertext::from_slice(ct);
-            ct.is_ok_and(|ct| offered_cd(params, &e.package, index) == Some(kem_ct_digest(&ct)))
+            ct.is_ok_and(|ct| cd_of(params, &e.package, index) == Some(kem_ct_digest(&ct)))
         });
     if !bound {
         return Err(refused(
@@ -114,8 +98,8 @@ pub(crate) fn check_offered_cts(
     Ok(())
 }
 
-/// Package rows with `pkgDigest` recomputed from the bytes, stored in their public form with
-/// this warden's own ciphertext `cts[k]` each; `None` if one does not parse.
+/// Package rows with `pkgDigest` recomputed from the public-form bytes, stored with this
+/// warden's own ciphertext `cts[k]` each; `None` if one does not parse.
 pub(crate) fn package_rows(
     params: &ElectionParams,
     packages: Vec<Vec<u8>>,
@@ -129,10 +113,6 @@ pub(crate) fn package_rows(
         .collect::<Option<Vec<Digest>>>()?;
     let mut rows = Vec::with_capacity(packages.len());
     for ((bytes, d), own_ct) in packages.into_iter().zip(&digests).zip(cts) {
-        let bytes = match crate::OFFER_FORM {
-            PackageForm::Public => bytes,
-            PackageForm::Full => public_form(params, &bytes).ok()?,
-        };
         rows.push(PackageRow {
             digest: *d,
             voter_id: voter_id_of(&bytes),

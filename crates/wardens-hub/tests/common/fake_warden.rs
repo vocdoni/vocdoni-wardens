@@ -19,7 +19,7 @@ use wardens_protocol::batch::{CustodyAck, CustodyNack};
 use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::complaint::Ready;
 use wardens_protocol::freeze::{FreezeAck, counted_set_digest};
-use wardens_protocol::package::{check_full_share, full_pkg_digest, parse_full_package};
+use wardens_protocol::package::{check_share, parse_package, pkg_digest};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::session::answer_challenge;
 use wardens_protocol::tally::{
@@ -98,6 +98,9 @@ impl Default for Behavior {
     }
 }
 
+/// Packages (public form), each with this warden's own ciphertext.
+type Held = Vec<(Vec<u8>, Vec<u8>)>;
+
 struct Elec {
     params: ElectionParams,
     index: u8,
@@ -106,8 +109,9 @@ struct Elec {
     key: WardenElectionKey,
     /// The `X` of the acked freeze request.
     frozen: Option<ExclusionSet>,
-    pending: BTreeMap<u32, (Digest, Vec<Vec<u8>>)>,
-    committed: BTreeMap<u32, Vec<Vec<u8>>>,
+    /// Offered packages, by batch.
+    pending: BTreeMap<u32, (Digest, Held)>,
+    committed: BTreeMap<u32, Held>,
 }
 
 struct Shared {
@@ -397,10 +401,13 @@ fn observe(s: &Shared, msg: &HubToWarden) {
             batch_no,
             d_b,
             envelopes,
+            cts,
             ..
         } => {
             if let Some(e) = els.get_mut(election_id) {
-                let packages = envelopes.iter().map(|e| e.package.clone()).collect();
+                let packages = (envelopes.iter().map(|e| e.package.clone()))
+                    .zip(cts.iter().cloned())
+                    .collect();
                 e.pending.insert(*batch_no, (*d_b, packages));
             }
         }
@@ -462,12 +469,11 @@ fn handle(s: &Shared, msg: HubToWarden) -> Option<WardenToHub> {
             ..
         } => {
             let packages: Vec<Vec<u8>> = envelopes.into_iter().map(|e| e.package).collect();
-            let (index, k, params) = {
+            let (index, k) = {
                 let els = s.elections.lock().unwrap();
-                let e = els.get(&election_id)?;
-                (e.index, packages.len() as u32, e.params.clone())
+                (els.get(&election_id)?.index, packages.len() as u32)
             };
-            let digest = |p: &[u8]| full_pkg_digest(&params, p).unwrap_or_default();
+            let digest = |p: &[u8]| pkg_digest(p);
             let mut bad: Vec<Digest> = packages
                 .iter()
                 .map(|p| digest(p))
@@ -627,8 +633,8 @@ fn aggregate(
     let mut log = Vec::new();
     let mut by_digest = HashMap::new();
     for (bn, pkgs) in &e.committed {
-        for (pos, bytes) in pkgs.iter().enumerate() {
-            let pkg = parse_full_package(&e.params, bytes).ok()?;
+        for (pos, (bytes, ct)) in pkgs.iter().enumerate() {
+            let pkg = parse_package(&e.params, bytes).ok()?;
             let d = pkg.digest();
             log.push(LoggedPackage {
                 batch_no: *bn,
@@ -637,7 +643,7 @@ fn aggregate(
                 digest: d,
                 cast_at: pkg.cast_at,
             });
-            by_digest.insert(d, pkg);
+            by_digest.insert(d, (pkg, wardens_crypto::Ciphertext::from_slice(ct).ok()?));
         }
     }
     let dk = KemDecapsKey::from_seed(&e.seed);
@@ -647,8 +653,8 @@ fn aggregate(
     }
     let mut sum = OpeningSum::new(usize::from(e.params.num_fields));
     for p in &counted {
-        let pkg = by_digest.get(&p.digest)?;
-        let opening = check_full_share(&e.params, &e.matrix, e.index, &dk, pkg).ok()?;
+        let (pkg, ct) = by_digest.get(&p.digest)?;
+        let opening = check_share(&e.params, &e.matrix, e.index, &dk, pkg, ct).ok()?;
         sum.add(&opening).ok()?;
     }
     Some((counted_set_digest(&e.params.election_id, &counted), sum))

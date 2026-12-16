@@ -376,6 +376,7 @@ fn build(variant: Variant) -> Fixture {
                         .unwrap();
                     let mut env = BallotEnvelope::sign(&params, p.clone(), v, &mut r).unwrap();
                     env.validity_proof = Some(ballot_tag(&pkg, weight(&pkg.voter_id)));
+                    env.package = pkg.package.to_bytes();
                     env
                 })
                 .collect()
@@ -523,7 +524,7 @@ fn the_ballot_audit_needs_every_valid_proof() {
     // Voter 3 (batch 1, position 1) weighs HEAVY: a proof made for weight 1 fails.
     let mut light = f.data.clone();
     let env = &mut light.data.batches[1][1];
-    let pkg = parse_full_package(&f.params, &env.package).unwrap();
+    let pkg = wardens_protocol::package::parse_package(&f.params, &env.package).unwrap();
     env.validity_proof = Some(ballot_tag(&pkg, 1));
     assert!(matches!(
         audit(&light),

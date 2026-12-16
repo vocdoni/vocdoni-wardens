@@ -22,6 +22,8 @@ pub struct State {
     pub censuses: BTreeMap<ElectionId, Vec<CensusEntry>>,
     pub log: Vec<LogEntryInfo>,
     pub batches: Vec<Vec<BallotEnvelope>>,
+    /// The full form of the packages of each batch, which only the hub holds.
+    pub full: Vec<Vec<Vec<u8>>>,
     pub manifest: Option<FinalManifest>,
     pub set: Option<ExclusionSet>,
     pub unreachable: bool,
@@ -204,8 +206,8 @@ impl HubApi for FakeHub {
                 return Err(NodeError::Http("session lost (fake)".into()));
             }
             let params = &s.info.as_ref().unwrap().params;
-            let (entry, envs) = match (s.log.get(n as usize), s.batches.get(n as usize)) {
-                (Some(e), Some(envs)) if e.d_b == *d_b => (e, envs),
+            let (entry, packages) = match (s.log.get(n as usize), s.full.get(n as usize)) {
+                (Some(e), Some(full)) if e.d_b == *d_b => (e, full.clone()),
                 _ => {
                     return Err(NodeError::Hub {
                         code: ErrorCode::NotFound,
@@ -213,7 +215,6 @@ impl HubApi for FakeHub {
                     });
                 }
             };
-            let packages: Vec<Vec<u8>> = envs.iter().map(|e| e.package.clone()).collect();
             let cts = super::own_cts(params, s.my_index, &packages);
             let mut f = FetchedCts {
                 election_id: *id,

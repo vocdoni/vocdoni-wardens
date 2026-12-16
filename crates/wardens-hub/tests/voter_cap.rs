@@ -81,7 +81,8 @@ async fn credentials_are_checked_stored_and_served() {
     let b = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[1])];
     submit(&c, org.eid(), b.clone()).await.unwrap();
     let served: BatchPackagesResponse = c.http.get_ok(&routes::batch_packages(&org.eid(), 0)).await;
-    assert_eq!(served.envelopes, b);
+    let public: Vec<_> = b.iter().map(|e| org.public(e)).collect();
+    assert_eq!(served.envelopes, public);
     c.kill().await;
 }
 
@@ -126,7 +127,8 @@ async fn the_worker_refuses_the_voter_over_the_cap() {
         .await
         .unwrap();
     let served: BatchPackagesResponse = c.http.get_ok(&routes::batch_packages(&org.eid(), 1)).await;
-    assert_eq!(served.envelopes, b[..3].to_vec());
+    let public: Vec<_> = b[..3].iter().map(|e| org.public(e)).collect();
+    assert_eq!(served.envelopes, public);
     c.kill().await;
 }
 

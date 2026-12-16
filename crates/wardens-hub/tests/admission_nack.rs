@@ -766,8 +766,8 @@ async fn a_complaint_during_readmission_takes_the_package_out_of_the_offer() {
         s.c.wardens[w].set_behavior(|b| b.ack_delay = sc(Duration::from_secs(6)));
     }
     s.c.wardens[0].drain_pushes();
-    // Re-offered as submitted: key and signature kept, so each warden checks it again.
-    let held = b[1].clone();
+    // Re-offered as logged: key and signature kept, so each warden checks it again.
+    let held = s.org.public(&b[1]);
     let offered = s.c.wardens[0]
         .wait_push(sc(Duration::from_secs(20)), |m| {
             matches!(m, HubToWarden::CustodyOffer { envelopes, .. } if envelopes.contains(&held))
@@ -848,6 +848,7 @@ async fn an_unloggable_package_backs_off_between_offers() {
     tokio::time::sleep(sc(Duration::from_secs(5))).await;
     s.c.wardens[1].drain_pushes();
     tokio::time::sleep(sc(Duration::from_secs(12))).await;
+    let bad = s.org.public(&bad);
     let offers = s.c.wardens[1]
         .drain_pushes()
         .iter()
@@ -912,6 +913,11 @@ async fn each_member_is_offered_only_its_own_ciphertexts() {
     };
     let ((status, body), ()) = tokio::join!(http.post(&path, body), back);
     assert_eq!(status, 200, "{:?}", decode::<ApiError>(&body));
+    // Each offered envelope is the public form of one submitted.
+    let submitted = |offered: &BallotEnvelope| {
+        let e = b.iter().find(|e| s.org.public(e) == *offered);
+        e.expect("an offered envelope was submitted").clone()
+    };
     let mut shapes = Vec::new();
     for (k, w) in s.c.wardens.iter_mut().enumerate() {
         let index = u8::try_from(k + 1).unwrap();
@@ -920,7 +926,7 @@ async fn each_member_is_offered_only_its_own_ciphertexts() {
                 continue;
             };
             let want: Vec<Vec<u8>> = (envelopes.iter())
-                .map(|e| s.org.ct(e, index).as_bytes().to_vec())
+                .map(|e| s.org.ct(&submitted(e), index).as_bytes().to_vec())
                 .collect();
             assert_eq!(cts, want, "warden {index}");
             shapes.push((index, envelopes.len()));
@@ -1028,7 +1034,9 @@ async fn held_honest_packages_are_readmitted_while_alone_offers_are_queued() {
         for m in s.c.wardens[3].drain_pushes() {
             if let HubToWarden::CustodyOffer { envelopes, .. } = m
                 && envelopes.len() == 1
-                && let Some(i) = bad.iter().position(|b| b.package == envelopes[0].package)
+                && let Some(i) = bad
+                    .iter()
+                    .position(|b| s.org.public(b).package == envelopes[0].package)
             {
                 alone.insert(i);
             }

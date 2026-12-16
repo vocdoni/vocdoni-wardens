@@ -527,6 +527,8 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
                         let tuple = credential_tuple(&params.election_id, &vid, 1);
                         env.csp_sig = Some(csp.sign(st::CSP_CREDENTIAL, &tuple, &mut sr).unwrap());
                     }
+                    // Served as the hub logs it: the public form.
+                    env.package = public_of(&params, std::slice::from_ref(p)).remove(0);
                     env
                 })
                 .collect()
@@ -566,8 +568,20 @@ fn build_election_full(last: Last, csp_max: Option<u32>, first: usize) -> Electi
     }
 }
 
+/// The envelopes of `batch` as the hub serves them (the public form).
 pub fn envelopes(e: &Election, batch: usize) -> Vec<BallotEnvelope> {
     e.data.batches[batch].clone()
+}
+
+/// The envelopes of `batch` as their voters submitted them (the full form, same signature).
+pub fn submitted(e: &Election, batch: usize) -> Vec<BallotEnvelope> {
+    (e.data.batches[batch].iter())
+        .zip(&e.batch_packages[batch])
+        .map(|(env, full)| BallotEnvelope {
+            package: full.clone(),
+            ..env.clone()
+        })
+        .collect()
 }
 
 /// `package` signed by the voter its header names.

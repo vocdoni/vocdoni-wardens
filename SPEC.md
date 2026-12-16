@@ -510,7 +510,7 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
-| `HUB_SCHEMA_VERSION` | 15 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 15 stores each freeze's commitment sums and counted-set tree |
+| `HUB_SCHEMA_VERSION` | 16 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`) |
 | `NODE_SCHEMA_VERSION` | 14 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`) |
 
 A binary refuses a database of any other schema version, so a new release starts from a new data
@@ -559,6 +559,15 @@ voter_id (32) || nonce (32) || weight (u64 LE) || cast_at (u64 LE, unix seconds,
 - The **public form** holds `cd_i = H("kem-ct", ct_i)` (32 bytes) in place of each `ct_i`:
   `113 + ν·(10,272 + 8·nf)` bytes, 51,553 at ν = 5 and `nf = 2` and 172,657 at ν = 16 and
   `nf = 64`. The two lengths differ by 1,056 bytes per slot, so they never coincide.
+
+The voter submits the full form (`POST /batches`). The hub checks it, derives the public form and
+the digest, and checks the voter signature, eligibility and (verified) the ballot proof against
+them; it stores `ct_1..ct_ν` in a private table (`cts`), in the same transaction as the public form
+it belongs to (log commit, quarantine), and offers, logs and serves the public form only. In an
+envelope (version 2) `package` is the full form when submitted and the public form when offered,
+logged or served: the hub rewrites `package` and changes nothing else, and the voter signature,
+over the digest of the public form, verifies on both. The admission byte cap applies to the
+submitted full form.
 
 `pkgDigest = H("pkg-digest", public form)`. The voter's signature, the receipt, `D_b`, the
 counted set, the ballot STARK's public value and its prover hedge all use it, and a party that
@@ -2033,7 +2042,7 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 `--max-live-elections` (1,000) cap the elections not yet finished or failed. Elections are created
 through `wardens-sdk`; there is no CLI for that besides the simulator.
 
-Both databases carry a schema version (`PRAGMA user_version`: 15 for the hub, 14 for a warden),
+Both databases carry a schema version (`PRAGMA user_version`: 16 for the hub, 14 for a warden),
 and a binary refuses any other version: a new release starts from a new data directory. A new hub
 database uses 16 KiB pages. The protocol version (10), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of

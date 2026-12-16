@@ -1084,6 +1084,7 @@ async fn fetch_ciphertexts(
         Ok(OwnCts::NotFound) => hub_err(ErrorCode::NotFound, "no such logged batch"),
         Ok(OwnCts::Terminal(s)) => hub_err(ErrorCode::InvalidState, format!("election is {s:?}")),
         Ok(OwnCts::OtherBatch) => hub_err(ErrorCode::Conflict, "batch is logged with another D_b"),
+        Ok(OwnCts::Missing) => hub_err(ErrorCode::NotFound, "ciphertexts of this batch not held"),
         Err(e) => hub_err(ErrorCode::Internal, e.to_string()),
     }
 }

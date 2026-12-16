@@ -308,12 +308,8 @@ impl Sequencer {
                         return Ok(None);
                     };
                     let batch = self.client.batch(&id, batch_no).await?;
-                    let Ok(packages) = (batch.envelopes.iter())
-                        .map(|e| public_form(&keys.params, &e.package))
-                        .collect::<Result<Vec<_>, _>>()
-                    else {
-                        return Ok(None);
-                    };
+                    let packages: Vec<Vec<u8>> =
+                        batch.envelopes.into_iter().map(|e| e.package).collect();
                     let at = packages.get(position as usize);
                     if verify_cert_in_log(&entry.cert, entries).is_err()
                         || entry

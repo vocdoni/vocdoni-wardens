@@ -16,7 +16,7 @@ use wardens_protocol::ceremony::WardenElectionKey;
 use wardens_protocol::package::kem_ct_digest;
 use wardens_protocol::wire::{ErrorCode, decode, hex32};
 
-use crate::custody::{offered_cd, package_rows};
+use crate::custody::{cd_of, package_rows};
 use crate::error::NodeError;
 use crate::hub_api::HubApi;
 use crate::store::ElectionRow;
@@ -178,7 +178,7 @@ impl<A: HubApi> Node<A> {
                     )));
                 }
                 let cds = (packages.iter())
-                    .map(|p| offered_cd(&params, p, index))
+                    .map(|p| cd_of(&params, p, index))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| verify_err(format!("batch {n}: malformed package")))?;
                 Ok((packages, digests, cds))
@@ -282,7 +282,7 @@ impl<A: HubApi> Node<A> {
                 .await?;
             let (params, index) = (row.params.clone(), row.my_index);
             let cds = (stored.iter())
-                .map(|(_, _, bytes)| crate::custody::stored_cd(&params, bytes, index))
+                .map(|(_, _, bytes)| cd_of(&params, bytes, index))
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| verify_err(format!("batch {n}: stored package malformed")))?;
             let digests: Vec<Digest> = stored.iter().map(|(_, d, _)| *d).collect();

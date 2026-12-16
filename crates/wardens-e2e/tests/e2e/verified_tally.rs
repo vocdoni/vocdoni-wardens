@@ -61,7 +61,7 @@ async fn logged(c: &Cluster, e: &Election) -> Vec<(LoggedPackage, Vec<u8>)> {
                 batch_no: entry.batch_no,
                 position: pos as u32,
                 voter_id: p[33..65].try_into().unwrap(),
-                digest: digest_of(&p),
+                digest: wardens_protocol::package::pkg_digest(&p),
                 cast_at: header_cast_at(&p).unwrap(),
             };
             out.push((lp, p));
@@ -583,7 +583,7 @@ async fn attacked_request(
     req.counted_set_digest = counted_set_digest(&e.id, &counted);
     let mut sums = wardens_protocol::tally::CommitmentSums::new(&e.params);
     for (_, bytes) in logged.iter().filter(|(p, _)| counted.contains(p)) {
-        let pkg = wardens_protocol::package::parse_full_package(&e.params, bytes).unwrap();
+        let pkg = wardens_protocol::package::parse_package(&e.params, bytes).unwrap();
         sums.add(&pkg).unwrap();
     }
     req.sums_digest = sums.digest(&e.id);

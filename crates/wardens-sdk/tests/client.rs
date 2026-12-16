@@ -114,7 +114,7 @@ async fn sequencer_returns_verified_certificate() {
     let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
     let seq = Sequencer::new(c, e.trusted.clone());
     let resp = seq
-        .submit_batch(&e.verified, envelopes(e, 0), policy(1))
+        .submit_batch(&e.verified, submitted(e, 0), policy(1))
         .await
         .unwrap();
     assert_eq!(resp, committed(0));
@@ -133,7 +133,7 @@ async fn sequencer_rejects_forged_and_foreign_certificates() {
     let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
     let seq = Sequencer::new(c, e.trusted.clone());
     let err = seq
-        .submit_batch(&e.verified, envelopes(e, 0), policy(1))
+        .submit_batch(&e.verified, submitted(e, 0), policy(1))
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::Verify(VerifyError::Custody(_))));
@@ -149,7 +149,7 @@ async fn sequencer_rejects_forged_and_foreign_certificates() {
     let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
     let seq = Sequencer::new(c, e.trusted.clone());
     let err = seq
-        .submit_batch(&e.verified, envelopes(e, 0), policy(1))
+        .submit_batch(&e.verified, submitted(e, 0), policy(1))
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::Verify(VerifyError::CertHead)));
@@ -163,7 +163,7 @@ async fn sequencer_rejects_forged_and_foreign_certificates() {
     let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
     let none = wardens_protocol::params::TrustedWardens::default();
     let err = Sequencer::new(c, none)
-        .submit_batch(&e.verified, envelopes(e, 0), policy(1))
+        .submit_batch(&e.verified, submitted(e, 0), policy(1))
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::Verify(VerifyError::Custody(_))));
@@ -185,7 +185,7 @@ async fn sequencer_retries_busy_then_succeeds_and_gives_up() {
     });
     let c = HubClient::new(&serve(handler).await, Duration::from_secs(5)).unwrap();
     let seq = Sequencer::new(c, e.trusted.clone());
-    seq.submit_batch(&e.verified, envelopes(e, 0), policy(3))
+    seq.submit_batch(&e.verified, submitted(e, 0), policy(3))
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -193,7 +193,7 @@ async fn sequencer_retries_busy_then_succeeds_and_gives_up() {
     // Too few attempts: the last Busy is returned.
     calls.store(0, Ordering::SeqCst);
     let err = seq
-        .submit_batch(&e.verified, envelopes(e, 0), policy(2))
+        .submit_batch(&e.verified, submitted(e, 0), policy(2))
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::Api(a) if a.code == ErrorCode::Busy));
@@ -207,7 +207,7 @@ async fn sequencer_retries_busy_then_succeeds_and_gives_up() {
     });
     let c = HubClient::new(&serve(handler).await, Duration::from_secs(5)).unwrap();
     let err = Sequencer::new(c, e.trusted.clone())
-        .submit_batch(&e.verified, envelopes(e, 0), policy(5))
+        .submit_batch(&e.verified, submitted(e, 0), policy(5))
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::Api(a) if a.code == ErrorCode::NotOpen));
@@ -232,7 +232,7 @@ async fn sequencer_retries_unavailable_after_retry_after() {
     let start = std::time::Instant::now();
     // backoff is 10 ms: only the hub's Retry-After explains a 1 s wait per retry.
     Sequencer::new(c, e.trusted.clone())
-        .submit_batch(&e.verified, envelopes(e, 0), policy(3))
+        .submit_batch(&e.verified, submitted(e, 0), policy(3))
         .await
         .unwrap();
     let took = start.elapsed();
@@ -297,7 +297,7 @@ async fn duplicate_resubmission_returns_the_committed_certificate() {
     let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
     let seq = Sequencer::new(c, e.trusted.clone());
     let resp = seq
-        .submit_batch(&e.verified, envelopes(e, 0), policy(1))
+        .submit_batch(&e.verified, submitted(e, 0), policy(1))
         .await
         .unwrap();
     assert_eq!(resp, committed(0));
@@ -314,7 +314,7 @@ async fn duplicate_resubmission_returns_the_committed_certificate() {
     );
     let c = HubClient::new(&serve(static_routes(m)).await, Duration::from_secs(5)).unwrap();
     let err = Sequencer::new(c, e.trusted.clone())
-        .submit_batch(&e.verified, envelopes(e, 0), policy(1))
+        .submit_batch(&e.verified, submitted(e, 0), policy(1))
         .await
         .unwrap_err();
     assert!(matches!(err, SdkError::Api(a) if a.code == ErrorCode::BatchRejected));
@@ -468,8 +468,8 @@ fn retry_hub(status: PackageStatus, then: Vec<(u16, Vec<u8>)>) -> Handler {
 /// Batch 0's first package, then batch 1's packages: position 0 is the duplicate.
 fn retry_envelopes() -> Vec<wardens_protocol::package::BallotEnvelope> {
     let e = election();
-    let mut v = vec![envelopes(e, 0).remove(0)];
-    v.extend(envelopes(e, 1));
+    let mut v = vec![submitted(e, 0).remove(0)];
+    v.extend(submitted(e, 1));
     v
 }
 

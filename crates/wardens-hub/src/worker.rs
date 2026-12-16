@@ -13,7 +13,7 @@ use wardens_protocol::complaint::{Ready, ReadyProgress, ReadyRefusal};
 use wardens_protocol::counted::CountedTree;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::freeze::{FreezeAck, FreezeCertificate, counted_set_digest};
-use wardens_protocol::package::{CLOCK_SKEW, header_cast_at, parse_full_package};
+use wardens_protocol::package::{CLOCK_SKEW, header_cast_at};
 use wardens_protocol::params::{ElectionParams, MAX_TALLY_DEADLINE, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -199,17 +199,13 @@ fn isolated(removed: &[(Digest, Fate)]) -> Vec<Digest> {
 }
 
 /// Each committee index's own ciphertexts of `batch`, in position order: what that member's
-/// offer carries besides the envelopes (SPEC.md "Custody"). A package too short for a slot gives
-/// an empty entry, which its warden refuses.
+/// offer carries besides the envelopes (SPEC.md "Custody"). A package without one gives an empty
+/// entry, which its warden refuses.
 fn own_cts(params: &ElectionParams, batch: &AdmittedBatch) -> Vec<Vec<Vec<u8>>> {
-    let layout = wardens_protocol::package::PackageLayout::new(params);
-    (1..=params.nu)
+    (0..usize::from(params.nu))
         .map(|i| {
-            (batch.envelopes.iter())
-                .map(|e| {
-                    let ct = layout.ct_range(i).and_then(|r| e.package.get(r));
-                    ct.map(<[u8]>::to_vec).unwrap_or_default()
-                })
+            (batch.cts.iter())
+                .map(|cts| cts.get(i).cloned().unwrap_or_default())
                 .collect()
         })
         .collect()
@@ -718,11 +714,27 @@ impl Worker {
         };
         #[cfg(feature = "test-hooks")]
         if self.app.config.replay_logged && n > 0 {
-            let r = self.app.db.read(move |c| store::batch(c, &eid, 0)).await;
-            if let Ok(Some((_, envelopes))) = r
-                && let Some(env) = envelopes.into_iter().next()
-            {
-                batch.push_unchecked(&self.params, env);
+            let r = self
+                .app
+                .db
+                .read(move |c| {
+                    let Some((_, envelopes)) = store::batch(c, &eid, 0)? else {
+                        return Ok(None);
+                    };
+                    let Some(env) = envelopes.into_iter().next() else {
+                        return Ok(None);
+                    };
+                    let d = wardens_protocol::package::pkg_digest(&env.package);
+                    Ok(Some((env, d, store::package_cts(c, &eid, &d)?)))
+                })
+                .await;
+            if let Ok(Some((env, d, cts))) = r {
+                let field = |at: usize| -> [u8; 32] {
+                    let b = env.package.get(at..at + 32).unwrap_or_default();
+                    b.try_into().unwrap_or([0; 32])
+                };
+                let (vid, nonce) = (field(33), field(65));
+                batch.push(env, d, vid, nonce, cts);
             }
         }
         #[cfg(feature = "test-hooks")]
@@ -731,7 +743,7 @@ impl Worker {
             && let Some(b) = e.package.get_mut(wardens_protocol::package::HEADER_LEN)
         {
             *b ^= 1;
-            *d = wardens_protocol::package::full_pkg_digest(&self.params, &e.package).unwrap_or(*d);
+            *d = wardens_protocol::package::pkg_digest(&e.package);
         }
         let submitted = batch.digests.clone();
         let mut removed: Vec<(Digest, Fate)> = Vec::new();
@@ -879,6 +891,7 @@ impl Worker {
                     voter_id: *batch.voter_ids.get(pos)?,
                     nonce: *batch.nonces.get(pos)?,
                     envelope: batch.envelopes.get(pos)?.clone(),
+                    cts: batch.cts.get(pos)?.clone(),
                 };
                 Some((held, parked.get(d).copied().unwrap_or(0)))
             })
@@ -899,6 +912,7 @@ impl Worker {
                         voter_id: h.voter_id,
                         nonce: h.nonce,
                         envelope: &h.envelope,
+                        cts: &h.cts,
                     };
                     cancelled.extend(store::park(c, &eid, &q, *bits, due)?);
                 }
@@ -1089,7 +1103,7 @@ impl Worker {
         }
         let mut batch = AdmittedBatch::with_capacity(held.len());
         for h in held {
-            batch.push(h.envelope, h.digest, h.voter_id, h.nonce);
+            batch.push(h.envelope, h.digest, h.voter_id, h.nonce, h.cts);
         }
         let (tx, rx) = oneshot::channel();
         let isolated = self.submit_inner(batch, tx, true).await?;
@@ -1431,11 +1445,12 @@ impl Worker {
             .write(move |c| {
                 let (mut out, mut cancelled, mut capped) = (Vec::new(), Vec::new(), Vec::new());
                 for pos in listed {
-                    let (Some(d), Some(envelope), Some(voter_id), Some(nonce)) = (
+                    let (Some(d), Some(envelope), Some(voter_id), Some(nonce), Some(cts)) = (
                         batch.digests.get(pos),
                         batch.envelopes.get(pos),
                         batch.voter_ids.get(pos),
                         batch.nonces.get(pos),
+                        batch.cts.get(pos),
                     ) else {
                         continue;
                     };
@@ -1444,6 +1459,7 @@ impl Worker {
                         voter_id: *voter_id,
                         nonce: *nonce,
                         envelope,
+                        cts,
                     };
                     match store::hold(c, &eid, &q, index, now, max, per_warden)? {
                         store::Hold::Held { cancelled: c } => {
@@ -1511,7 +1527,7 @@ impl Worker {
         tokio::task::spawn_blocking(move || {
             let mut sums = base;
             for env in &batch.envelopes {
-                let pkg = parse_full_package(&params, &env.package)
+                let pkg = wardens_protocol::package::parse_package(&params, &env.package)
                     .map_err(|_| HubStoreError::Corrupt("admitted package"))?;
                 sums.add(&pkg)
                     .map_err(|_| HubStoreError::Corrupt("admitted package"))?;

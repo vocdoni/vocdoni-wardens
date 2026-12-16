@@ -69,7 +69,15 @@ async fn mixed_batch_keeps_order_and_duplicates() {
         .map(|(_, e)| e.clone())
         .collect();
     let admitted = run(&good).unwrap();
-    assert_eq!(admitted.envelopes, good);
+    // Each goes on in the public form, nothing else changed; the hub keeps the ciphertexts.
+    let public: Vec<_> = good.iter().map(|e| org.public(e)).collect();
+    assert_eq!(admitted.envelopes, public);
+    for (e, cts) in good.iter().zip(&admitted.cts) {
+        let want: Vec<Vec<u8>> = (1..=org.params.nu)
+            .map(|i| org.ct(e, i).as_bytes().to_vec())
+            .collect();
+        assert_eq!(*cts, want);
+    }
 
     // SPEC.md "Ballot order": a `cast_at` more than CLOCK_SKEW ahead of the hub's clock is
     // refused, though inside `[start, end + CLOCK_SKEW]`; at the bound it is admitted.

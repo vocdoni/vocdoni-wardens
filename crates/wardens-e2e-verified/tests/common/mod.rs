@@ -644,9 +644,9 @@ pub fn built(e: &Election, package: &[u8]) -> Package {
     (parse_full_package(&e.policy.wardens, package).expect("package")).package
 }
 
-/// A package as the hub serves it, parsed.
+/// A package as the hub serves it (the public form), parsed.
 pub fn served(e: &Election, package: &[u8]) -> Package {
-    built(e, package)
+    wardens_protocol::package::parse_package(&e.policy.wardens, package).expect("package")
 }
 
 /// Per-field tally of the last ballot of each voter, each value times the census weight when

@@ -480,6 +480,14 @@ impl Org {
         wardens_protocol::package::full_pkg_digest(&self.params, &e.package).unwrap()
     }
 
+    /// A submitted envelope as the hub offers, logs and serves it: its package in the public
+    /// form, nothing else changed.
+    pub fn public(&self, e: &BallotEnvelope) -> BallotEnvelope {
+        let mut p = e.clone();
+        p.package = wardens_protocol::package::public_form(&self.params, &e.package).unwrap();
+        p
+    }
+
     /// Warden `index`'s ciphertext in a submitted envelope's package.
     pub fn ct(&self, e: &BallotEnvelope, index: u8) -> wardens_crypto::Ciphertext {
         let full = wardens_protocol::package::parse_full_package(&self.params, &e.package).unwrap();

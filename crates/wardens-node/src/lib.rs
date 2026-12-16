@@ -152,8 +152,9 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|e| NodeError::Join(e.to_string()))?
 }
 
-/// The form of the packages of an offer or a caught-up batch (SPEC.md "Ballot package").
-pub(crate) const OFFER_FORM: PackageForm = PackageForm::Full;
+/// The form of the packages of an offer or a caught-up batch: the public one, as logged
+/// (SPEC.md "Ballot package").
+pub(crate) const OFFER_FORM: PackageForm = PackageForm::Public;
 
 /// A stored package, parsed: the public form.
 pub(crate) fn parse_stored(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {

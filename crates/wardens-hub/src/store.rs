@@ -11,7 +11,7 @@ use wardens_protocol::complaint::{Ready, complaint_digest};
 use wardens_protocol::counted::{CountedProof, CountedTree, level_widths, prove_with};
 use wardens_protocol::error::PackageError;
 use wardens_protocol::freeze::{Freeze, FreezeAck, FreezeCertificate, FreezeRequest};
-use wardens_protocol::package::{BallotEnvelope, Package, header_cast_at, parse_full_package};
+use wardens_protocol::package::{BallotEnvelope, Package, header_cast_at, parse_package};
 use wardens_protocol::params::{Census, CensusEntry, ElectionParams, SignedClose};
 use wardens_protocol::state::{ElectionState, FailReason};
 use wardens_protocol::tally::{
@@ -96,6 +96,16 @@ CREATE TABLE IF NOT EXISTS log_packages (
     UNIQUE (election_id, voter_id, nonce),
     FOREIGN KEY (election_id, batch_no) REFERENCES log_entries(election_id, batch_no)
 ) STRICT;
+
+-- The private ciphertexts ct_1..ct_nu of each logged or held package: offered and fetched only
+-- by their own warden over its session, never served on a public route (SPEC.md "Custody").
+CREATE TABLE IF NOT EXISTS cts (
+    election_id BLOB NOT NULL,
+    pkg_digest  BLOB NOT NULL,
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    ct          BLOB NOT NULL CHECK (length(ct) = 1088),
+    PRIMARY KEY (election_id, pkg_digest, idx)
+) STRICT, WITHOUT ROWID;
 
 -- D7.8 rule 1: single row per election, immutable.
 CREATE TABLE IF NOT EXISTS manifests (
@@ -377,12 +387,42 @@ pub enum HubStoreError {
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
-/// A logged or held package, parsed into its public form (SPEC.md "Ballot package").
+/// A logged or held package, parsed: the hub keeps the public form only (SPEC.md "Ballot
+/// package").
 pub fn parse_logged(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {
-    Ok(parse_full_package(params, bytes)?.package)
+    parse_package(params, bytes)
 }
 
-pub const HUB_SCHEMA_VERSION: i64 = 15;
+/// Stores package `digest`'s ciphertexts `cts[i - 1]`, in the caller's transaction.
+fn insert_cts(
+    tx: &rusqlite::Transaction<'_>,
+    eid: &[u8],
+    digest: &Digest,
+    cts: &[Vec<u8>],
+) -> Result<(), HubStoreError> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO cts (election_id, pkg_digest, idx, ct) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (i, ct) in (1u8..).zip(cts) {
+        stmt.execute(params![eid, digest.as_slice(), i, ct])?;
+    }
+    Ok(())
+}
+
+/// The ciphertexts `ct_1..ct_ν` the hub holds for package `digest`, in index order.
+pub fn package_cts(
+    conn: &Connection,
+    eid: &ElectionId,
+    digest: &Digest,
+) -> Result<Vec<Vec<u8>>, HubStoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT ct FROM cts WHERE election_id = ?1 AND pkg_digest = ?2 ORDER BY idx",
+    )?;
+    let rows = stmt.query_map(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub const HUB_SCHEMA_VERSION: i64 = 16;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
 /// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
@@ -392,7 +432,8 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     conn.pragma_update(None, "page_size", 16384)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    // The hub stores only public data, so freed pages need not be zeroed.
+    // Zeroing freed pages costs writes; the deletion of an election's ciphertexts turns it on
+    // for its own transaction (SPEC.md "Secrets and backups").
     conn.pragma_update(None, "secure_delete", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -857,12 +898,14 @@ pub enum Hold {
     WardenCap,
 }
 
-/// One package to hold, with what a warden needs to check it again at re-admission.
+/// One package to hold, with what a warden needs to check it again at re-admission and the
+/// ciphertexts each warden is offered then.
 pub struct QuarantineIn<'a> {
     pub digest: Digest,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
     pub envelope: &'a BallotEnvelope,
+    pub cts: &'a [Vec<u8>],
 }
 
 impl QuarantineIn<'_> {
@@ -1002,6 +1045,9 @@ fn insert_held(
             offered
         ],
     )?;
+    if !later {
+        insert_cts(tx, eid.as_slice(), &q.digest, q.cts)?;
+    }
     let held: i64 = tx
         .prepare_cached(
             "SELECT COUNT(*) FROM quarantine WHERE election_id = ?1 AND voter_id = ?2 AND state = 'held'",
@@ -1029,13 +1075,15 @@ pub fn rejected_count(
         .query_row(params![eid.as_slice(), voter.as_slice()], |r| r.get(0))?)
 }
 
-/// A held package's voter, nonce and envelope (ballot proof included), for re-admission.
+/// A held package's voter, nonce, envelope (ballot proof included) and ciphertexts, for
+/// re-admission.
 #[derive(Clone)]
 pub struct Held {
     pub digest: Digest,
     pub voter_id: VoterId,
     pub nonce: [u8; 32],
     pub envelope: BallotEnvelope,
+    pub cts: Vec<Vec<u8>>,
 }
 
 /// Digests of the packages held since `before` (unix ms) or earlier, oldest first.
@@ -1102,6 +1150,7 @@ pub fn load_held(
             voter_id: d32(v)?,
             nonce: d32(n)?,
             envelope,
+            cts: package_cts(conn, eid, d)?,
         });
     }
     Ok(out)
@@ -2076,8 +2125,9 @@ pub fn commit_batch(
             .envelopes
             .iter()
             .zip(&b.digests)
-            .zip(b.voter_ids.iter().zip(&b.nonces));
-        for (pos, ((env, d), (vid, nonce))) in rows.enumerate() {
+            .zip(b.voter_ids.iter().zip(&b.nonces))
+            .zip(&b.cts);
+        for (pos, (((env, d), (vid, nonce)), cts)) in rows.enumerate() {
             let pos = u32::try_from(pos).map_err(|_| HubStoreError::Corrupt("position"))?;
             let cast_at = cast_at_of(&env.package);
             let latest = logged_casts.entry(*vid).or_insert(cast_at);
@@ -2120,6 +2170,7 @@ pub fn commit_batch(
             if let Some(p) = &env.validity_proof {
                 proof.execute(params![eid, n, pos, p])?;
             }
+            insert_cts(&tx, eid, d, cts)?;
         }
         let counted = tx.execute(
             "UPDATE elections SET voter_count = voter_count + ?2
@@ -2287,6 +2338,8 @@ pub enum OwnCts {
     Terminal(ElectionState),
     /// The batch is logged under another `D_b`.
     OtherBatch,
+    /// The hub does not hold a ciphertext of the batch (lost, or a restored backup).
+    Missing,
     /// `(pkgDigest, ct_i)` of each package, in position order.
     Found(Vec<(Digest, Vec<u8>)>),
 }
@@ -2319,27 +2372,23 @@ pub fn own_cts_of_batch(
         Some(d) if d.as_slice() != d_b.as_slice() => return Ok(OwnCts::OtherBatch),
         Some(_) => {}
     }
-    let layout = wardens_protocol::package::PackageLayout::new(params);
-    let range = layout
-        .ct_range(index)
-        .ok_or(HubStoreError::Corrupt("index"))?;
     let mut stmt = tx.prepare(
-        "SELECT pkg_digest, bytes FROM log_packages
-         WHERE election_id = ?1 AND batch_no = ?2 ORDER BY position",
+        "SELECT p.pkg_digest, c.ct FROM log_packages p
+         LEFT JOIN cts c ON c.election_id = p.election_id AND c.pkg_digest = p.pkg_digest
+             AND c.idx = ?3
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 ORDER BY p.position",
     )?;
-    let rows = stmt.query_map(params![eid.as_slice(), n], |r| {
-        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+    let rows = stmt.query_map(params![eid.as_slice(), n, index], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (d, bytes) = row?;
-        let d: Digest = d
-            .try_into()
-            .map_err(|_| HubStoreError::Corrupt("pkg_digest"))?;
-        let ct = bytes
-            .get(range.clone())
-            .ok_or(HubStoreError::Corrupt("logged package"))?;
-        out.push((d, ct.to_vec()));
+        let (d, ct) = row?;
+        // No partial answer: a package whose ciphertext is not held fails the whole fetch.
+        let Some(ct) = ct else {
+            return Ok(OwnCts::Missing);
+        };
+        out.push((d32(d)?, ct));
     }
     Ok(OwnCts::Found(out))
 }

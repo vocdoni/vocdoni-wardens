@@ -13,7 +13,7 @@ use wardens_hub::store as hub_store;
 use wardens_hub::store::{HubStoreError, Put};
 use wardens_protocol::batch::CustodyCertificate;
 use wardens_protocol::package::{
-    BallotEnvelope, FullPackage, Package, full_pkg_digest, kem_ct_digest, parse_full_package,
+    BallotEnvelope, Package, kem_ct_digest, parse_package, pkg_digest,
 };
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
@@ -159,6 +159,7 @@ fn inflight(
             digests: rows.iter().map(|(d, _, _)| *d).collect(),
             voter_ids: rows.iter().map(|(_, v, _)| *v).collect(),
             nonces: rows.iter().map(|(_, _, n)| *n).collect(),
+            cts: rows.iter().map(|_| Vec::new()).collect(),
         }),
         acks: Default::default(),
         nacked: Default::default(),
@@ -423,12 +424,12 @@ fn hub_schema_is_versioned_and_any_other_version_is_refused() {
 }
 
 #[test]
-fn schema_8_to_14_are_refused() {
-    // Versions of earlier hub schemas: none opens, and the file is left as it was. 15 stores
-    // each freeze's commitment sums and counted-set tree.
-    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 15);
-    let dir = tmpdir("schema_8_to_14");
-    for v in [8i64, 9, 10, 11, 12, 13, 14] {
+fn schema_8_to_15_are_refused() {
+    // Versions of earlier hub schemas: none opens, and the file is left as it was. 16 logs the
+    // public form of each package and keeps its ciphertexts apart (`cts`).
+    assert_eq!(hub_store::HUB_SCHEMA_VERSION, 16);
+    let dir = tmpdir("schema_8_to_15");
+    for v in [8i64, 9, 10, 11, 12, 13, 14, 15] {
         let p = dir.join(format!("v{v}.db"));
         drop(hub_store::open(&p).unwrap());
         rusqlite::Connection::open(&p)
@@ -462,6 +463,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
             voter_id: [v; 32],
             nonce: [d; 32],
             envelope: &e,
+            cts: &[],
         };
         hub_store::hold(c, &eid, &q, i, 1, 3, 2).unwrap()
     };
@@ -893,6 +895,7 @@ fn replays_and_quarantined_nonces_are_found_before_admission() {
         voter_id: [21; 32],
         nonce: [31; 32],
         envelope: &env,
+        cts: &[],
     };
     hub_store::hold(&mut conn, &eid, &q, 1, 0, 10, 10).unwrap();
     let key = |position: u32, d: u8, v: u8, n: u8| ReplayKey {
@@ -1009,38 +1012,31 @@ fn synthetic_package(params: &ElectionParams, voter: u8, nonce: u8, seed: u64) -
     let mut rng = common::rng(seed);
     let mut fps = |n: usize| (0..n).map(|_| Fp::random(&mut rng)).collect::<Vec<_>>();
     let nu = usize::from(params.nu);
-    let cts: Vec<Ciphertext> = (0..nu)
-        .map(|_| Ciphertext::from_slice(&[voter; CT_LEN]).unwrap())
-        .collect();
-    let package = Package {
+    let ct = Ciphertext::from_slice(&[voter; CT_LEN]).unwrap();
+    Package {
         election_id: params.election_id,
         voter_id: [voter; 32],
         nonce: [nonce; 32],
         weight: 1,
         cast_at: 1,
-        cds: cts.iter().map(kem_ct_digest).collect(),
+        cds: vec![kem_ct_digest(&ct); nu],
         commitments: (0..nu)
             .map(|_| Commitment {
                 t0: fps(T0_LEN),
                 t1: fps(usize::from(params.num_fields)),
             })
             .collect(),
-    };
-    FullPackage { package, cts }.to_bytes()
+    }
+    .to_bytes()
 }
 
 /// A batch in flight of real package bytes.
-fn package_batch(
-    params: &ElectionParams,
-    batch_no: u32,
-    prev_head: [u8; 32],
-    packages: &[Vec<u8>],
-) -> InFlight {
+fn package_batch(batch_no: u32, prev_head: [u8; 32], packages: &[Vec<u8>]) -> InFlight {
     let headers: Vec<_> = packages
         .iter()
         .map(|p| {
             (
-                full_pkg_digest(params, p).unwrap(),
+                pkg_digest(p),
                 p[33..65].try_into().unwrap(),
                 p[65..97].try_into().unwrap(),
             )
@@ -1083,11 +1079,9 @@ fn counted_sums_from_the_running_sums_equal_the_sums_from_scratch() {
             .collect();
         stale = running.encode();
         for p in &packages {
-            running
-                .add(&parse_full_package(&params, p).unwrap())
-                .unwrap();
+            running.add(&parse_package(&params, p).unwrap()).unwrap();
         }
-        let inf = package_batch(&params, n as u32, head, &packages);
+        let inf = package_batch(n as u32, head, &packages);
         let next = [n as u8 + 60; 32];
         let sums = running.encode();
         hub_store::commit_batch(&mut conn, &eid, &inf, &cert(&inf, eid), &next, 1, 99, &sums)
@@ -1100,9 +1094,7 @@ fn counted_sums_from_the_running_sums_equal_the_sums_from_scratch() {
     assert_eq!(counted.len(), 3, "voters 1, 2 and 3");
     let mut scratch = CommitmentSums::new(&params);
     hub_store::counted_package_bytes(&conn, &eid, &counted, |b| {
-        scratch
-            .add(&parse_full_package(&params, b).unwrap())
-            .unwrap();
+        scratch.add(&parse_package(&params, b).unwrap()).unwrap();
         Ok(())
     })
     .unwrap();
@@ -1151,6 +1143,7 @@ fn a_voter_keeps_at_most_one_held_package() {
             voter_id: [v; 32],
             nonce: [d; 32],
             envelope: &e,
+            cts: &[],
         };
         hub_store::hold(c, &eid, &q, 1, 1, 10, 10).unwrap()
     };
@@ -1197,6 +1190,7 @@ fn a_voter_keeps_at_most_one_held_package() {
         voter_id: [1; 32],
         nonce: [4; 32],
         envelope: &e,
+        cts: &[],
     };
     assert_eq!(
         hub_store::park(&mut conn, &eid, &q, 2, 1).unwrap(),
@@ -1266,6 +1260,7 @@ fn a_package_cast_before_its_voters_logged_or_held_one_is_refused() {
         voter_id: [2; 32],
         nonce: [2; 32],
         envelope: &e,
+        cts: &[],
     };
     hub_store::hold(&mut conn, &eid, &q, 1, 1, 10, 10).unwrap();
     let (v1, v2, v3) = ([1u8; 32], [2u8; 32], [3u8; 32]);

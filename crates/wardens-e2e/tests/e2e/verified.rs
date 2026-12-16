@@ -115,9 +115,16 @@ async fn verified_happy_path_keeps_and_forwards_proofs() {
     // q = nu: every warden checked every proof and acked.
     assert_eq!(certs[0].certificate.acks.len(), 3);
     let served = c.client().batch(&e.id, 0).await.unwrap();
+    let public: Vec<_> = (ballots.iter())
+        .map(|b| {
+            let mut b = b.clone();
+            b.package = wardens_protocol::package::public_form(&e.params, &b.package).unwrap();
+            b
+        })
+        .collect();
     assert_eq!(
-        served.envelopes, ballots,
-        "the hub serves each envelope: package, voter key, signature and proof"
+        served.envelopes, public,
+        "the hub serves each envelope: public package, voter key, signature and proof"
     );
 
     c.close(&e).await;
