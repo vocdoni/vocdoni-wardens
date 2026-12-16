@@ -161,11 +161,9 @@ pub(crate) fn parse_stored(params: &ElectionParams, bytes: &[u8]) -> Result<Pack
     parse_package(params, bytes)
 }
 
-/// Whether one stored package opens toward warden `index` with its own ciphertext `ct`:
-/// `Some(false)` (parse or check failure) is `bad_transport`; `None` is a ciphertext that does
-/// not hash to `cd_i`, a delivery or storage fault that says nothing of the voter (SPEC.md
-/// "Custody"). `unbound` (the `skip_ct_check` kill switch) opens `ct` as if it were bound. The
-/// opening is dropped, and so zeroized, before this returns.
+/// Whether a stored package opens toward warden `index` with `ct`: `Some(false)` is
+/// `bad_transport`, `None` a `ct` not bound to `cd_i` (a fault that says nothing of the voter,
+/// SPEC.md "Custody"). `unbound` is the `skip_ct_check` kill switch, read with `test-hooks` only.
 pub(crate) fn check_one(
     params: &ElectionParams,
     matrix: &Matrix,
@@ -176,9 +174,11 @@ pub(crate) fn check_one(
     unbound: bool,
 ) -> Option<bool> {
     let ct = Ciphertext::from_slice(ct).ok()?;
+    #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
     let Ok(mut pkg) = parse_stored(params, bytes) else {
         return Some(false);
     };
+    #[cfg(feature = "test-hooks")]
     if unbound
         && let Some(cd) = usize::from(index)
             .checked_sub(1)
@@ -186,6 +186,8 @@ pub(crate) fn check_one(
     {
         *cd = kem_ct_digest(&ct);
     }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = unbound;
     match check_share(params, matrix, index, dk, &pkg, &ct) {
         Ok(_) => Some(true),
         Err(OpenError::CtMismatch) => None,
