@@ -469,7 +469,7 @@ impl<'a> Stream<'a> {
 
     /// Every excluded package proven, every partial's aggregate against the sums of the counted
     /// set, the published result and its range.
-    pub fn finish(self) -> Result<(VerifiedOutcome, Option<CountedView>), VerifyError> {
+    pub fn finish(self) -> Result<(VerifiedOutcome, CountedView), VerifyError> {
         let params = &self.vks.params;
         let eid = params.election_id;
         if self.tally.is_some()
@@ -526,10 +526,10 @@ impl<'a> Stream<'a> {
             }
             other => return Err(VerifyError::NotVerifiable(other)),
         };
-        let view = verified.then_some(CountedView {
+        let view = CountedView {
             log: self.log,
             excluded: self.excluded,
-        });
+        };
         Ok((out, view))
     }
 }

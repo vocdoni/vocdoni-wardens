@@ -1,6 +1,6 @@
 //! Typed HTTP client: one method per hub route. Bodies are postcard.
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
@@ -13,13 +13,15 @@ use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
     ApiError, BatchCommittedResponse, BatchPackagesResponse, BatchResponse, CONTENT_TYPE as OCTETS,
     CensusResponse, CloseElection, CloseResponse, ComplaintResponse, CountedProofResponse,
-    CreateElection, CreateElectionResponse, ElectionInfo, ExclusionsResponse, ExtendResponse,
-    ExtendTallyDeadline, FreezeResponse, LogResponse, MAX_BODY_BYTES, ManifestResponse,
-    PackageStatus, ReadyResponse, ResultResponse, SubmitBatch, SumsResponse, WardensResponse,
-    decode, encode, routes,
+    CreateElection, CreateElectionResponse, ElectionInfo, ErrorCode, ExclusionsResponse,
+    ExtendResponse, ExtendTallyDeadline, FreezeResponse, LogResponse, MAX_BODY_BYTES,
+    ManifestResponse, PackageStatus, RETRY_AFTER_SECS, ReadyResponse, ResultResponse, SubmitBatch,
+    SumsResponse, WardensResponse, decode, encode, routes,
 };
 
 use crate::error::SdkError;
+use crate::rt;
+use crate::transcript::Transcript;
 
 /// Longest hub error body copied into `SdkError::Http`.
 const MAX_ERR_BODY: usize = 512;
@@ -28,38 +30,82 @@ const MAX_ERR_BODY: usize = 512;
 /// every custody certificate (about 32 KB per batch at q = 4, 128 KB at q = 16), so it outgrows
 /// `MAX_BODY_BYTES` long before the spec limits are reached. 1 GiB is about 33,500 batches at
 /// q = 4 and 8,400 at q = 16. Every other response is capped at `MAX_BODY_BYTES`.
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_LOG_BYTES: usize = 1 << 30;
+/// On wasm32 a 4 GiB address space that never shrinks holds the log, its decoded form and the
+/// batches in flight, so the cap is 256 MiB (about 8,300 batches at q = 4).
+#[cfg(target_arch = "wasm32")]
+pub const MAX_LOG_BYTES: usize = 256 << 20;
+
+/// Tries of one GET answered `Busy` or `Unavailable`, and the `Retry-After` waits they may add
+/// up to (SPEC.md "Limits").
+pub const GET_TRIES: u32 = 8;
+pub const GET_RETRY_BUDGET: Duration = Duration::from_secs(60);
+
+/// Largest policy encoding accepted, `wardens_ballot::params::MAX_POLICY_LEN`.
+pub const MAX_POLICY_BYTES: usize = 8192;
+
+#[derive(Clone, Debug)]
+enum Backend {
+    Http {
+        client: reqwest::Client,
+        timeout: Duration,
+    },
+    /// GETs answered from a transcript; nothing is sent.
+    Replay(Arc<Transcript>),
+}
 
 #[derive(Clone, Debug)]
 pub struct HubClient {
     base: String,
-    http: reqwest::Client,
+    backend: Backend,
     /// Response body bytes read, shared by clones.
     received: Arc<AtomicU64>,
+    /// GET responses kept for [`HubClient::transcript`], shared by clones.
+    tape: Option<Arc<Mutex<Transcript>>>,
 }
 
 impl HubClient {
-    /// `timeout` must exceed the hub's `batch_queue_wait` and `ack_timeout` plus the time to
-    /// drain a full batch queue, or a slow batch fails client-side.
+    /// `timeout` bounds each request, body included. It must exceed the hub's
+    /// `batch_queue_wait` and `ack_timeout` plus the time to drain a full batch queue, or a slow
+    /// batch fails client-side.
     pub fn new(base_url: &str, timeout: Duration) -> Result<Self, SdkError> {
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
+        let client = reqwest::Client::builder()
             .build()
             .map_err(SdkError::Transport)?;
         Ok(HubClient {
             base: base_url.trim_end_matches('/').to_string(),
-            http,
+            backend: Backend::Http { client, timeout },
             received: Arc::new(AtomicU64::new(0)),
+            tape: None,
         })
+    }
+
+    /// A client that answers GETs from `transcript` and sends nothing; POSTs fail.
+    pub fn replay(transcript: Transcript) -> Self {
+        HubClient {
+            base: String::new(),
+            backend: Backend::Replay(Arc::new(transcript)),
+            received: Arc::new(AtomicU64::new(0)),
+            tape: None,
+        }
+    }
+
+    /// This client, keeping every GET response for [`HubClient::transcript`].
+    pub fn recording(mut self) -> Self {
+        self.tape = Some(Arc::new(Mutex::new(Transcript::new())));
+        self
+    }
+
+    /// The GET responses a [`HubClient::recording`] client and its clones have read so far.
+    pub fn transcript(&self) -> Option<Transcript> {
+        let tape = self.tape.as_ref()?;
+        Some(tape.lock().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
     /// Response body bytes this client and its clones have read so far (a check's download).
     pub fn bytes_received(&self) -> u64 {
         self.received.load(Ordering::Relaxed)
-    }
-
-    async fn call(&self, req: reqwest::RequestBuilder, max: usize) -> Result<Vec<u8>, SdkError> {
-        self.call_hinted(req, max).await.0
     }
 
     /// Sends `req` and reads the response up to `max` bytes (declared or streamed); a larger
@@ -69,8 +115,8 @@ impl HubClient {
         &self,
         req: reqwest::RequestBuilder,
         max: usize,
-    ) -> (Result<Vec<u8>, SdkError>, Option<Duration>) {
-        let mut resp = match req.send().await {
+    ) -> (Result<(u16, Vec<u8>), SdkError>, Option<Duration>) {
+        let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => return (Err(SdkError::Transport(e)), None),
         };
@@ -80,34 +126,65 @@ impl HubClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        (self.read_body(&mut resp, max).await, retry_after)
+        (self.read_body(resp, max).await, retry_after)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn read_body(
         &self,
-        resp: &mut reqwest::Response,
+        mut resp: reqwest::Response,
         max: usize,
-    ) -> Result<Vec<u8>, SdkError> {
-        let status = resp.status();
+    ) -> Result<(u16, Vec<u8>), SdkError> {
+        let status = resp.status().as_u16();
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(SdkError::ResponseTooLarge { limit: max });
         }
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(SdkError::Transport)? {
-            if body.len() + chunk.len() > max {
-                return Err(SdkError::ResponseTooLarge { limit: max });
-            }
-            body.extend_from_slice(&chunk);
-            self.received
-                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            self.take(&mut body, &chunk, max)?;
         }
-        if status.is_success() {
+        Ok((status, body))
+    }
+
+    /// The wasm backend has no `chunk`; its stream keeps the request's timeout armed.
+    #[cfg(target_arch = "wasm32")]
+    async fn read_body(
+        &self,
+        resp: reqwest::Response,
+        max: usize,
+    ) -> Result<(u16, Vec<u8>), SdkError> {
+        use futures_util::StreamExt;
+        let status = resp.status().as_u16();
+        if resp.content_length().is_some_and(|n| n > max as u64) {
+            return Err(SdkError::ResponseTooLarge { limit: max });
+        }
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            self.take(&mut body, &chunk.map_err(SdkError::Transport)?, max)?;
+        }
+        Ok((status, body))
+    }
+
+    fn take(&self, body: &mut Vec<u8>, chunk: &[u8], max: usize) -> Result<(), SdkError> {
+        if body.len() + chunk.len() > max {
+            return Err(SdkError::ResponseTooLarge { limit: max });
+        }
+        body.extend_from_slice(chunk);
+        self.received
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// A 2xx body, or the hub's `ApiError`, or the status with the start of the body.
+    fn judge(status: u16, body: Vec<u8>) -> Result<Vec<u8>, SdkError> {
+        if (200..300).contains(&status) {
             return Ok(body);
         }
         match decode::<ApiError>(&body) {
             Ok(e) => Err(SdkError::Api(e)),
             Err(_) => Err(SdkError::Http {
-                status: status.as_u16(),
+                status,
                 body: String::from_utf8_lossy(&body)
                     .chars()
                     .take(MAX_ERR_BODY)
@@ -116,9 +193,60 @@ impl HubClient {
         }
     }
 
+    /// One GET; `Busy` and `Unavailable` are tried again after the hub's `Retry-After` (1 s
+    /// without one), at most [`GET_TRIES`] times and [`GET_RETRY_BUDGET`] of waiting in all.
     async fn get_limited(&self, path: &str, max: usize) -> Result<Vec<u8>, SdkError> {
-        let url = format!("{}{path}", self.base);
-        self.call(self.http.get(url), max).await
+        let mut waited = Duration::ZERO;
+        let mut tries = 1;
+        loop {
+            let (r, hint) = self.get_once(path, max).await;
+            let wait = hint.unwrap_or(Duration::from_secs(RETRY_AFTER_SECS));
+            match r {
+                Err(SdkError::Api(e))
+                    if matches!(e.code, ErrorCode::Busy | ErrorCode::Unavailable)
+                        && tries < GET_TRIES
+                        && waited + wait <= GET_RETRY_BUDGET =>
+                {
+                    rt::sleep(wait).await;
+                    waited += wait;
+                    tries += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn get_once(
+        &self,
+        path: &str,
+        max: usize,
+    ) -> (Result<Vec<u8>, SdkError>, Option<Duration>) {
+        let (read, hint) = match &self.backend {
+            Backend::Http { client, timeout } => {
+                let req = client.get(format!("{}{path}", self.base)).timeout(*timeout);
+                self.call_hinted(req, max).await
+            }
+            Backend::Replay(t) => (self.replayed(t, path, max), None),
+        };
+        let (status, body) = match read {
+            Ok(r) => r,
+            Err(e) => return (Err(e), hint),
+        };
+        if let Some(tape) = &self.tape {
+            let mut t = tape.lock().unwrap_or_else(PoisonError::into_inner);
+            t.responses.insert(path.to_string(), (status, body.clone()));
+        }
+        (Self::judge(status, body), hint)
+    }
+
+    /// A path the transcript lacks reads as a bare 404, as an unknown route does.
+    fn replayed(&self, t: &Transcript, path: &str, max: usize) -> Result<(u16, Vec<u8>), SdkError> {
+        let Some((status, body)) = t.responses.get(path) else {
+            return Ok((404, b"not in transcript".to_vec()));
+        };
+        let mut out = Vec::new();
+        self.take(&mut out, body, max)?;
+        Ok((*status, out))
     }
 
     async fn get(&self, path: &str) -> Result<Vec<u8>, SdkError> {
@@ -134,9 +262,19 @@ impl HubClient {
         path: &str,
         body: Vec<u8>,
     ) -> (Result<Vec<u8>, SdkError>, Option<Duration>) {
-        let url = format!("{}{path}", self.base);
-        let req = self.http.post(url).header(CONTENT_TYPE, OCTETS).body(body);
-        self.call_hinted(req, MAX_BODY_BYTES).await
+        let Backend::Http { client, timeout } = &self.backend else {
+            return (
+                Err(SdkError::InvalidInput("a transcript answers GETs only")),
+                None,
+            );
+        };
+        let req = client
+            .post(format!("{}{path}", self.base))
+            .timeout(*timeout)
+            .header(CONTENT_TYPE, OCTETS)
+            .body(body);
+        let (r, hint) = self.call_hinted(req, MAX_BODY_BYTES).await;
+        (r.and_then(|(status, body)| Self::judge(status, body)), hint)
     }
 
     pub async fn create_election(
@@ -165,6 +303,7 @@ impl HubClient {
     }
 
     /// `submit_batch` plus the hub's `Retry-After`, for the sequencer's backoff.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn submit_batch_hinted(
         &self,
         req: &SubmitBatch,
@@ -291,9 +430,7 @@ impl HubClient {
                 let r: ManifestResponse = decode(&b)?;
                 Ok(Some(r.manifest))
             }
-            Err(SdkError::Api(e)) if e.code == wardens_protocol::wire::ErrorCode::NotFound => {
-                Ok(None)
-            }
+            Err(SdkError::Api(e)) if e.code == ErrorCode::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -304,6 +441,20 @@ impl HubClient {
 
     pub async fn result(&self, id: &ElectionId) -> Result<ResultResponse, SdkError> {
         Ok(decode(&self.get(&routes::result(id)).await?)?)
+    }
+
+    /// Verified hubs: the registered ballot policy's encoding, untrusted until decoded and
+    /// bound to verified params; `None` when the hub has none for `id` (404).
+    pub async fn policy(&self, id: &ElectionId) -> Result<Option<Vec<u8>>, SdkError> {
+        match self
+            .get_limited(&routes::policy(id), MAX_POLICY_BYTES)
+            .await
+        {
+            Ok(b) => Ok(Some(b)),
+            Err(SdkError::Api(e)) if e.code == ErrorCode::NotFound => Ok(None),
+            Err(SdkError::Http { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn wardens(&self) -> Result<WardensResponse, SdkError> {

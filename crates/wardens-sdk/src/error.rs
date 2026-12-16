@@ -151,6 +151,8 @@ pub enum SdkError {
     CommitteeUnavailable { needed: usize, available: usize },
     #[error("the election has no key set yet")]
     KeySetNotReady,
+    #[error("the election has no manifest yet: it is not closed")]
+    NotClosed,
     #[error("election failed: {0:?}")]
     ElectionFailed(ElectionState),
     #[error("timed out waiting for {0}")]

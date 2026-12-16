@@ -15,7 +15,6 @@ mod light;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use tokio::task::JoinHandle;
 use wardens_protocol::batch::{CustodyCertificate, LogEntryInfo, verify_cert_in_log};
 use wardens_protocol::ceremony::{ElectionKeySet, VerifiedKeySet};
 use wardens_protocol::complaint::{ComplaintVerifier, ReadyEntry};
@@ -42,6 +41,7 @@ pub use light::{
 
 use crate::client::HubClient;
 use crate::error::{NotCounted, ReceiptError, SdkError, VerifyError};
+use crate::rt::{self, cpu};
 
 /// An election's data as served, for offline verification.
 #[derive(Clone, Debug)]
@@ -98,7 +98,7 @@ pub struct VerifiedOutcome {
     pub state: ElectionState,
 }
 
-/// The verified log a verified election's check leaves for the receipt check.
+/// The verified log a check leaves for the receipt answers.
 struct CountedView {
     log: Vec<LoggedPackage>,
     excluded: BTreeSet<Digest>,
@@ -165,8 +165,8 @@ pub async fn verify_ballot_counted_online(
         complaints,
         validator,
     });
-    match verify_online(client, id, trusted, tally, Some(expected)).await {
-        Ok((outcome, view)) => Ok(receipt_answer(outcome, view, receipt)),
+    match verify_online(client, id, trusted, tally, Some(expected), None).await {
+        Ok(p) => Ok(receipt_answer(p.outcome, p.view, receipt)),
         Err(Stop::Verify(e)) => Ok(Err(e.into())),
         Err(Stop::Fetch(e)) => Err(e),
     }
@@ -183,16 +183,16 @@ fn pin(served: &ElectionParams, expected: &ElectionParams) -> Result<(), VerifyE
     Ok(())
 }
 
-/// The receipt check once the election verified.
+/// The receipt check once the election verified; its callers [`pin`] the params first, so the
+/// election is a verified one.
 fn receipt_answer(
     outcome: VerifiedOutcome,
-    view: Option<CountedView>,
+    view: CountedView,
     receipt: &Digest,
 ) -> Result<CountedReceipt, ReceiptError> {
     if outcome.state != ElectionState::Finished {
         return Err(ReceiptError::NoTally(outcome.state));
     }
-    let view = view.ok_or(VerifyError::NotVerifiedElection)?;
     let mine = view
         .log
         .iter()
@@ -238,7 +238,7 @@ fn verify_data(
     id: &ElectionId,
     trusted: &TrustedWardens,
     tally: Option<(TallyCheck<'_>, &TallyEvidence)>,
-) -> Result<(VerifiedOutcome, Option<CountedView>), VerifyError> {
+) -> Result<(VerifiedOutcome, CountedView), VerifyError> {
     let (check, held) = tally.unzip();
     let vks = check_key_set(&data.key_set, &data.organizer_sig, trusted, id)?;
     check_mode(&vks.params, check.is_some())?;
@@ -323,7 +323,9 @@ pub async fn verify_election(
     id: &ElectionId,
     trusted: &TrustedWardens,
 ) -> Result<VerifiedOutcome, SdkError> {
-    Ok(verify_online(client, id, trusted, None, None).await?.0)
+    Ok(verify_online(client, id, trusted, None, None, None)
+        .await?
+        .outcome)
 }
 
 /// [`verify_election`] for a verified election, as [`verify_verified_election_data`] does: ballot
@@ -340,7 +342,9 @@ pub async fn verify_verified_election(
         complaints,
         validator,
     });
-    Ok(verify_online(client, id, trusted, tally, None).await?.0)
+    Ok(verify_online(client, id, trusted, tally, None, None)
+        .await?
+        .outcome)
 }
 
 /// What an online check of a verified election is checked with.
@@ -376,6 +380,143 @@ impl From<Stop> for SdkError {
     }
 }
 
+/// Where an online check is, reported after each batch it checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub phase: Phase,
+    pub batches_done: u32,
+    pub batches_total: u32,
+    /// Ballot proofs checked so far; 0 without a validator.
+    pub proofs_checked: u64,
+}
+
+/// Called after each batch. `Sync` natively, so a check's future stays `Send`; on wasm32 it
+/// wraps a JS function.
+#[cfg(not(target_arch = "wasm32"))]
+pub type OnProgress<'a> = &'a (dyn Fn(Progress) + Sync);
+#[cfg(target_arch = "wasm32")]
+pub type OnProgress<'a> = &'a dyn Fn(Progress);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Every logged batch, in log order.
+    Batches,
+    /// The batches read again for superseded and excluded packages.
+    Revisit,
+}
+
+/// What [`verify_election_with`] checks with. The default checks a stock election.
+#[derive(Clone, Copy, Default)]
+pub struct CheckOptions<'a> {
+    /// Checks a verified election, its freeze and every complaint, with this verifier.
+    pub complaints: Option<&'a dyn ComplaintVerifier>,
+    /// With `complaints`: every ballot proof too.
+    pub validator: Option<&'a dyn BallotValidator>,
+    /// The served params must equal these, of a verified election, before anything else is
+    /// fetched.
+    pub expected: Option<&'a ElectionParams>,
+    /// Answers what became of this package in the verified log.
+    pub receipt: Option<Digest>,
+    pub progress: Option<OnProgress<'a>>,
+}
+
+/// A receipt's fate in a check's verified log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptStatus {
+    /// `(batch_no, position)` when the log holds it.
+    pub logged: Option<(u32, u32)>,
+    pub voter_id: Option<VoterId>,
+    /// No logged package of its voter ranks higher (`LoggedPackage::rank`).
+    pub final_for_voter: bool,
+    pub excluded: bool,
+    /// Logged, final, not excluded and the election finished: the tally counts it.
+    pub counted: bool,
+}
+
+/// What [`verify_election_with`] proved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedElection {
+    pub outcome: VerifiedOutcome,
+    /// The params the trusted committee and the organizer signed.
+    pub params: ElectionParams,
+    pub manifest_head: Digest,
+    pub receipt: Option<ReceiptStatus>,
+}
+
+/// [`verify_election`] or [`verify_verified_election`] as `opts` say, with progress and an
+/// optional receipt. The outer error is a failed fetch (`SdkError::NotClosed` before the close),
+/// the inner result the verdict on the served data.
+pub async fn verify_election_with(
+    client: &HubClient,
+    id: &ElectionId,
+    trusted: &TrustedWardens,
+    opts: CheckOptions<'_>,
+) -> Result<Result<CheckedElection, VerifyError>, SdkError> {
+    let tally = opts.complaints.map(|complaints| Online {
+        complaints,
+        validator: opts.validator,
+    });
+    match verify_online(client, id, trusted, tally, opts.expected, opts.progress).await {
+        Ok(p) => {
+            let receipt = (opts.receipt).map(|r| receipt_status(&p.view, &r, p.outcome.state));
+            Ok(Ok(CheckedElection {
+                outcome: p.outcome,
+                params: p.params,
+                manifest_head: p.manifest_head,
+                receipt,
+            }))
+        }
+        Err(Stop::Verify(e)) => Ok(Err(e)),
+        Err(Stop::Fetch(e)) => Err(e),
+    }
+}
+
+/// The served key set, checked against `trusted` and the organizer's signature, with no voter
+/// policy on θ. The outer error is a failed fetch, the inner the verdict.
+pub async fn fetch_key_set(
+    client: &HubClient,
+    id: &ElectionId,
+    trusted: &TrustedWardens,
+) -> Result<Result<VerifiedKeySet, VerifyError>, SdkError> {
+    let info = client.election(id).await?;
+    let key_set = info.key_set.ok_or(SdkError::KeySetNotReady)?;
+    Ok(cpu(|| {
+        check_key_set(&key_set, &info.organizer_sig, trusted, id)
+    }))
+}
+
+fn receipt_status(view: &CountedView, receipt: &Digest, state: ElectionState) -> ReceiptStatus {
+    let Some(mine) = view.log.iter().rev().find(|p| p.digest == *receipt) else {
+        return ReceiptStatus {
+            logged: None,
+            voter_id: None,
+            final_for_voter: false,
+            excluded: false,
+            counted: false,
+        };
+    };
+    let final_for_voter = !view
+        .log
+        .iter()
+        .any(|p| p.voter_id == mine.voter_id && p.rank() > mine.rank());
+    let excluded = view.excluded.contains(receipt);
+    ReceiptStatus {
+        logged: Some((mine.batch_no, mine.position)),
+        voter_id: Some(mine.voter_id),
+        final_for_voter,
+        excluded,
+        counted: final_for_voter && !excluded && state == ElectionState::Finished,
+    }
+}
+
+/// What an online check proved, with the verified log it leaves for receipt answers.
+struct Proven {
+    outcome: VerifiedOutcome,
+    view: CountedView,
+    params: ElectionParams,
+    manifest_head: Digest,
+}
+
 /// The two passes against the hub. With `expected`, the served params must equal it before
 /// anything else is fetched.
 async fn verify_online(
@@ -384,7 +525,8 @@ async fn verify_online(
     trusted: &TrustedWardens,
     tally: Option<Online<'_>>,
     expected: Option<&ElectionParams>,
-) -> Result<(VerifiedOutcome, Option<CountedView>), Stop> {
+    progress: Option<OnProgress<'_>>,
+) -> Result<Proven, Stop> {
     let info = client.election(id).await?;
     let key_set = info.key_set.ok_or(SdkError::KeySetNotReady)?;
     if let Some(expected) = expected {
@@ -393,10 +535,7 @@ async fn verify_online(
     let vks = cpu(|| check_key_set(&key_set, &info.organizer_sig, trusted, id))?;
     let params = &vks.params;
     check_mode(params, tally.is_some())?;
-    let manifest = client
-        .manifest(id)
-        .await?
-        .ok_or(SdkError::InvalidInput("election has no manifest yet"))?;
+    let manifest = client.manifest(id).await?.ok_or(SdkError::NotClosed)?;
     let log = client.log(id).await?.entries;
     cpu(|| check_log(&vks, trusted, &manifest, &log))?;
     // A CSP election has no census: its ballots carry their credentials.
@@ -428,12 +567,28 @@ async fn verify_online(
     let mut s = cpu(|| Stream::begin(&vks, trusted, served, check))?;
     let numbers = log.iter().map(|e| e.batch_no).collect();
     let mut batches = Prefetch::new(client, id, ballot_proofs, numbers);
+    let mut done = Progress {
+        phase: Phase::Batches,
+        batches_done: 0,
+        batches_total: u32::try_from(log.len()).unwrap_or(u32::MAX),
+        proofs_checked: 0,
+    };
     while let Some(envelopes) = batches.next().await? {
         cpu(|| s.batch(&envelopes))?;
+        done.batches_done += 1;
+        if ballot_proofs {
+            done.proofs_checked += envelopes.len() as u64;
+        }
+        if let Some(f) = progress {
+            f(done);
+        }
     }
     let plan = cpu(|| s.settle())?;
     let numbers = plan.iter().map(|(n, _)| *n).collect();
     let mut again = Prefetch::new(client, id, false, numbers);
+    done.phase = Phase::Revisit;
+    done.batches_done = 0;
+    done.batches_total = u32::try_from(plan.len()).unwrap_or(u32::MAX);
     for (n, needs) in &plan {
         let envelopes = again
             .next()
@@ -442,8 +597,18 @@ async fn verify_online(
         let prove = cpu(|| s.revisit(*n, needs, &envelopes))?;
         drop(envelopes);
         prove_online(client, id, &mut s, prove).await?;
+        done.batches_done += 1;
+        if let Some(f) = progress {
+            f(done);
+        }
     }
-    Ok(cpu(|| s.finish())?)
+    let (outcome, view) = cpu(|| s.finish())?;
+    Ok(Proven {
+        outcome,
+        view,
+        params: vks.params.clone(),
+        manifest_head: manifest.manifest_head,
+    })
 }
 
 /// Complaint proofs fetched and checked at once.
@@ -523,8 +688,12 @@ fn served_proof(r: Result<Vec<u8>, SdkError>) -> Result<Option<Vec<u8>>, SdkErro
     }
 }
 
-/// Batches fetched ahead of their check, in order, at most this many in flight.
+/// Batches fetched ahead of their check, in order, at most this many in flight. On wasm32 one:
+/// the browser's memory, not the round trips, bounds a check there.
+#[cfg(not(target_arch = "wasm32"))]
 const FETCH_WINDOW: usize = 4;
+#[cfg(target_arch = "wasm32")]
+const FETCH_WINDOW: usize = 1;
 
 /// Batch fetches run by spawned tasks, so they go on while the caller checks a batch; dropping
 /// it aborts the rest.
@@ -533,7 +702,7 @@ struct Prefetch {
     id: ElectionId,
     ballot_proofs: bool,
     todo: std::vec::IntoIter<u32>,
-    inflight: VecDeque<JoinHandle<Result<Vec<BallotEnvelope>, SdkError>>>,
+    inflight: VecDeque<rt::Task<Result<Vec<BallotEnvelope>, SdkError>>>,
 }
 
 impl Prefetch {
@@ -553,7 +722,7 @@ impl Prefetch {
         while self.inflight.len() < FETCH_WINDOW {
             let Some(n) = self.todo.next() else { return };
             let (client, id, proofs) = (self.client.clone(), self.id, self.ballot_proofs);
-            self.inflight.push_back(tokio::spawn(async move {
+            self.inflight.push_back(rt::spawn(async move {
                 if proofs {
                     client.batch(&id, n).await.map(|r| r.envelopes)
                 } else {
@@ -565,31 +734,12 @@ impl Prefetch {
 
     /// The next batch's envelopes, `None` past the last.
     async fn next(&mut self) -> Result<Option<Vec<BallotEnvelope>>, SdkError> {
-        let Some(task) = self.inflight.pop_front() else {
+        let Some(mut task) = self.inflight.pop_front() else {
             return Ok(None);
         };
-        let envelopes = task.await.map_err(|e| SdkError::Task(e.to_string()))??;
+        let envelopes = task.join().await??;
         self.fill();
         Ok(Some(envelopes))
-    }
-}
-
-impl Drop for Prefetch {
-    fn drop(&mut self) {
-        for task in &self.inflight {
-            task.abort();
-        }
-    }
-}
-
-/// Runs a CPU-heavy step under `block_in_place` on a multi-thread runtime, so the runtime's
-/// other tasks move to another worker; elsewhere it runs inline.
-fn cpu<R>(f: impl FnOnce() -> R) -> R {
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
-        }
-        _ => f(),
     }
 }
 
@@ -713,10 +863,7 @@ async fn fetch_data(
     if key_set.params.election_id != *id {
         return Err(VerifyError::WrongElection.into());
     }
-    let manifest = client
-        .manifest(id)
-        .await?
-        .ok_or(SdkError::InvalidInput("election has no manifest yet"))?;
+    let manifest = client.manifest(id).await?.ok_or(SdkError::NotClosed)?;
     let log = client.log(id).await?.entries;
     check_chain(&key_set, &manifest, &log)?;
     let threads = parallel::threads(MAX_PROOF_THREADS);

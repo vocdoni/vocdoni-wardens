@@ -16,11 +16,24 @@ test-hooks = []
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
 reqwest.workspace = true
-tokio = { workspace = true }
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 futures-util.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+
+# The verifier runs in a browser: the page's event loop and timers, a streamed body.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { workspace = true, features = ["sync"] }
+reqwest = { workspace = true, features = ["stream"] }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+getrandom = { workspace = true, features = ["wasm_js"] }
+
 [dev-dependencies]
 wardens-protocol = { workspace = true, features = ["test-complaints"] }
 rand = { version = "0.10", default-features = false, features = ["chacha"] }
+tokio = { workspace = true, features = ["macros", "net", "io-util", "rt-multi-thread", "time"] }

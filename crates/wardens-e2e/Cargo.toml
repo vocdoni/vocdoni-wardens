@@ -15,7 +15,7 @@ wardens-node = { workspace = true, features = ["test-hooks"] }
 wardens-sdk = { workspace = true, features = ["test-hooks"] }
 wardens-protocol = { workspace = true, features = ["test-complaints"] }
 wardens-crypto.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true

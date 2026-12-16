@@ -19,25 +19,35 @@
 
 pub mod client;
 pub mod error;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod organizer;
+mod rt;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod sequencer;
+pub mod transcript;
 pub mod trusted;
 pub mod verifier;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod voter;
 
 pub use client::HubClient;
 pub use error::{NotCounted, ReceiptError, SdkError, VerifyError};
+#[cfg(not(target_arch = "wasm32"))]
 pub use organizer::{ElectionSpec, Organizer};
+#[cfg(not(target_arch = "wasm32"))]
 pub use sequencer::{RetryPolicy, Sequencer, split_for_submission};
-pub use trusted::load_trusted_wardens;
+pub use transcript::Transcript;
+pub use trusted::{load_trusted_wardens, parse_trusted_wardens};
 pub use verifier::{
-    CountedReceipt, ElectionData, LightEvidence, LightReceipt, TallyEvidence, VerifiedElectionData,
-    VerifiedOutcome, fetch_election_data, fetch_light_evidence, fetch_verified_election_data,
-    verify_ballot_counted, verify_ballot_counted_light, verify_ballot_counted_light_data,
-    verify_ballot_counted_online, verify_certificate_offline, verify_election,
-    verify_election_data, verify_rejection, verify_verified_election,
-    verify_verified_election_data,
+    CheckOptions, CheckedElection, CountedReceipt, ElectionData, LightEvidence, LightReceipt,
+    OnProgress, Phase, Progress, ReceiptStatus, TallyEvidence, VerifiedElectionData,
+    VerifiedOutcome, fetch_election_data, fetch_key_set, fetch_light_evidence,
+    fetch_verified_election_data, verify_ballot_counted, verify_ballot_counted_light,
+    verify_ballot_counted_light_data, verify_ballot_counted_online, verify_certificate_offline,
+    verify_election, verify_election_data, verify_election_with, verify_rejection,
+    verify_verified_election, verify_verified_election_data,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use voter::{
     Voter, VoterPolicy, cast_ballot, cast_ballot_at, fetch_verified_key_set,
     fetch_verified_key_set_with_policy, receipt,

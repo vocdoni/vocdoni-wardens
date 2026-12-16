@@ -13,7 +13,7 @@ wardens-node.workspace = true
 wardens-sdk.workspace = true
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "process"] }
 reqwest.workspace = true
 clap.workspace = true
 anyhow.workspace = true

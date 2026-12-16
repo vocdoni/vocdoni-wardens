@@ -15,7 +15,7 @@ test-hooks = []
 [dependencies]
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 axum.workspace = true
 tower-http.workspace = true
 utoipa.workspace = true

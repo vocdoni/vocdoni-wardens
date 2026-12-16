@@ -19,7 +19,7 @@ wardens-complaint.workspace = true
 wardens-hub.workspace = true
 wardens-node.workspace = true
 wardens-protocol.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "signal"] }
 hex.workspace = true
 blake3.workspace = true
 anyhow.workspace = true
