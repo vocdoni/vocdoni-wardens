@@ -84,6 +84,8 @@ pub mod routes {
     pub const READY_STATUS: &str = "/v1/elections/{id}/readys/{index}/status";
     pub const PACKAGE: &str = "/v1/elections/{id}/packages/{digest}";
     pub const EXTEND: &str = "/v1/elections/{id}/extend";
+    /// A verified hub's registered ballot policy (raw encoding, untrusted until bound).
+    pub const POLICY: &str = "/v1/elections/{id}/policy";
     pub const WARDENS: &str = "/v1/wardens";
     pub const SESSION: &str = "/v1/wardens/session";
 
@@ -140,6 +142,9 @@ pub mod routes {
     }
     pub fn extend(id: &ElectionId) -> String {
         format!("{}/extend", election(id))
+    }
+    pub fn policy(id: &ElectionId) -> String {
+        format!("{}/policy", election(id))
     }
 }
 
