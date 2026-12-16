@@ -18,8 +18,10 @@ wardens-crypto.workspace = true
 tokio.workspace = true
 axum.workspace = true
 tower-http.workspace = true
+utoipa.workspace = true
 futures-util.workspace = true
-rusqlite.workspace = true
+# The explorer readers' authorizer and work budget.
+rusqlite = { workspace = true, features = ["hooks"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -33,6 +35,4 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 tokio-tungstenite.workspace = true
 reqwest.workspace = true
-# The authorizer injects a failing WAL checkpoint in the store tests.
-rusqlite = { workspace = true, features = ["hooks"] }
 rand = { version = "0.10", default-features = false, features = ["chacha"] }

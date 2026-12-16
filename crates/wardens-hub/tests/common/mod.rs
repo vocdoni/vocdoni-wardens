@@ -1,6 +1,7 @@
 //! Shared hub test helpers: hub start-up under `CARGO_TARGET_TMPDIR`, deterministic warden
 //! identities, an HTTP client and an organizer/voter fixture.
 #![allow(dead_code)]
+pub mod explorer;
 pub mod fake_warden;
 
 use std::path::PathBuf;

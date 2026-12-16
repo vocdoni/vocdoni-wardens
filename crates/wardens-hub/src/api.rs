@@ -34,8 +34,8 @@ use crate::error::{HubError, api_error, batch_rejected};
 use crate::worker::{ElectionCmd, WorkerHandle, spawn_worker};
 use crate::{AppState, now_ms, now_secs, sessions, store};
 
-/// The read router (every `GET` but the session, under `cors`) merged with the write router
-/// (the `POST`s and the warden WebSocket), which never carries CORS headers (SPEC.md "CORS").
+/// The read router (every `GET` but the session, the explorer API included, under `cors`) merged
+/// with the write router (the `POST`s and the warden WebSocket), which never carries CORS headers.
 pub fn router(app: AppState, cors: Option<CorsLayer>) -> Router {
     let read = Router::new()
         .route(routes::HEALTH, get(health))
@@ -56,8 +56,9 @@ pub fn router(app: AppState, cors: Option<CorsLayer>) -> Router {
         .route(routes::PACKAGE, get(get_package))
         .route(routes::POLICY, get(get_policy))
         .route(routes::WARDENS, get(get_wardens))
-        // Axum's own 404, but inside the layer, so a browser can read it.
-        .fallback(|| async { StatusCode::NOT_FOUND });
+        .nest(crate::explorer::PREFIX, crate::explorer::router())
+        // Inside the layer, so a browser can read it.
+        .fallback(no_route);
     let read = match cors {
         Some(cors) => read.layer(cors),
         None => read,
@@ -71,6 +72,11 @@ pub fn router(app: AppState, cors: Option<CorsLayer>) -> Router {
         .layer(DefaultBodyLimit::disable())
         .merge(read)
         .with_state(app)
+}
+
+/// Axum's empty 404, or the explorer's JSON one under its prefix.
+async fn no_route(uri: axum::http::Uri) -> Response {
+    crate::explorer::not_found(uri.path()).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
 /// The CORS layer of the read router for `origins` (`--cors-origin`), `None` when empty: `*`
