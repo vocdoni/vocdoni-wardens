@@ -1,14 +1,22 @@
 //! The explorer's queries. Each selects only the columns its DTO needs (never a package,
 //! proof, complaint or ciphertext blob) and runs inside the caller's read transaction.
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use wardens_protocol::batch::CustodyCertificate;
+use wardens_protocol::package::{HEADER_LEN, PackageLayout};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
+use wardens_protocol::tally::Consistency;
 use wardens_protocol::{Digest, ElectionId};
 
 use super::dto::{
-    ElectionSummary, ElectionsPage, Hex32, HitKind, SearchHit, StateCounts, StateName,
+    AbstainEntry, BallotStatus, BallotsPage, Batch, BatchBallot, BatchDetail, BatchesPage,
+    Complaint, ComplaintKind, ComplaintPackageStatus, ComplaintsPage, ConsistencyName, Decimal,
+    ElectionSummary, ElectionsPage, Exclusion, ExclusionsPage, Failure, FreezeView, Hex32, HitKind,
+    LoggedBallot, Partial, RejectedBallot, ResultView, SearchHit, StateCounts, StateName, Time,
 };
-use super::error::ExplorerError;
+use super::error::{Code, ExplorerError};
 use super::input::Page;
 
 fn state(s: &str) -> Result<ElectionState, ExplorerError> {
@@ -259,4 +267,433 @@ pub fn search(
         });
     }
     Ok(hits)
+}
+
+fn i64_of(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn batch_not_found() -> ExplorerError {
+    ExplorerError::new(Code::BatchNotFound, "batch not found")
+}
+
+/// Acks in a custody certificate, from its first bytes: its postcard encoding starts with the
+/// id, batch number, two digests, `k`, then the acks' count.
+fn signer_count(prefix: &[u8]) -> Result<u32, ExplorerError> {
+    type Head = ([u8; 32], u32, [u8; 32], [u8; 32], u32, u32);
+    let (head, _) = postcard::take_from_bytes::<Head>(prefix)
+        .map_err(|_| ExplorerError::internal("custody certificate prefix"))?;
+    Ok(head.5)
+}
+
+/// Bytes of a certificate enough for [`signer_count`] (at most 111 are read).
+const CERT_PREFIX: i64 = 128;
+
+type BatchRow = (u32, Vec<u8>, Vec<u8>, u32, Vec<u8>);
+
+fn batch_of(row: BatchRow, signer_count: u32) -> Result<Batch, ExplorerError> {
+    let (batch_no, prev_head, d_b, k, log_head) = row;
+    Ok(Batch {
+        batch_no,
+        prev_head: Hex32::of(&digest(prev_head)?),
+        d_b: Hex32::of(&digest(d_b)?),
+        k,
+        log_head: Hex32::of(&digest(log_head)?),
+        signer_count,
+    })
+}
+
+/// One page of the log: batch numbers run from 0 without a gap, so a page is a key range.
+pub fn batches(c: &Connection, eid: &ElectionId, page: Page) -> Result<BatchesPage, ExplorerError> {
+    require_election(c, eid)?;
+    let total: i64 = c
+        .prepare_cached(
+            "SELECT coalesce(max(batch_no) + 1, 0) FROM log_entries WHERE election_id = ?1",
+        )?
+        .query_row(params![eid.as_slice()], |r| r.get(0))?;
+    let pagination = page.of(u64_of(total)?)?;
+    let from = page.offset();
+    let mut stmt = c.prepare_cached(
+        "SELECT batch_no, prev_head, d_b, k, log_head, substr(cert, 1, ?4) FROM log_entries
+         WHERE election_id = ?1 AND batch_no >= ?2 AND batch_no < ?3 ORDER BY batch_no",
+    )?;
+    let to = from + u64::from(page.limit);
+    let rows = stmt.query_map(
+        params![eid.as_slice(), i64_of(from), i64_of(to), CERT_PREFIX],
+        |r| {
+            Ok((
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                r.get::<_, Vec<u8>>(5)?,
+            ))
+        },
+    )?;
+    let mut batches = Vec::new();
+    for row in rows {
+        let (row, cert): (BatchRow, _) = row?;
+        batches.push(batch_of(row, signer_count(&cert)?)?);
+    }
+    Ok(BatchesPage {
+        batches,
+        pagination,
+    })
+}
+
+/// One log entry with its certificate's signer indices; 4040 or 4041.
+pub fn batch(c: &Connection, eid: &ElectionId, n: u32) -> Result<BatchDetail, ExplorerError> {
+    require_election(c, eid)?;
+    let (row, cert) = c
+        .prepare_cached(
+            "SELECT batch_no, prev_head, d_b, k, log_head, cert FROM log_entries
+             WHERE election_id = ?1 AND batch_no = ?2",
+        )?
+        .query_row(params![eid.as_slice(), n], |r| {
+            Ok((
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                r.get::<_, Vec<u8>>(5)?,
+            ))
+        })
+        .optional()?
+        .ok_or_else(batch_not_found)?;
+    let cert: CustodyCertificate = wardens_protocol::wire::decode(&cert)?;
+    let signer_indices: Vec<u8> = cert.acks.iter().map(|a| a.index).collect();
+    let count = u32::try_from(signer_indices.len()).unwrap_or(u32::MAX);
+    Ok(BatchDetail {
+        batch: batch_of(row, count)?,
+        signer_indices,
+    })
+}
+
+/// Another logged package of the same voter ranks higher by `(cast_at, batch_no, position)`
+/// (SPEC.md "Ballot order"), through the `(election_id, voter_id, nonce)` index.
+const SUPERSEDED: &str = "EXISTS (SELECT 1 FROM log_packages o
+    WHERE o.election_id = p.election_id AND o.voter_id = p.voter_id
+    AND (o.cast_at, o.batch_no, o.position) > (p.cast_at, p.batch_no, p.position))";
+
+/// What the ballot flags need: the state and the exclusion set, read once per request.
+pub struct Flags {
+    finished: bool,
+    excluded: Option<BTreeSet<Digest>>,
+}
+
+impl Flags {
+    pub fn read(
+        c: &Connection,
+        eid: &ElectionId,
+        state: ElectionState,
+    ) -> Result<Flags, ExplorerError> {
+        Ok(Flags {
+            finished: state == ElectionState::Finished,
+            excluded: excluded(c, eid)?.map(|x| x.into_iter().collect()),
+        })
+    }
+
+    /// `(excluded, counted)` of a logged package.
+    fn of(&self, d: &Digest, superseded: bool) -> (Option<bool>, Option<bool>) {
+        let excluded = self.excluded.as_ref().map(|x| x.contains(d));
+        let counted = self.finished.then(|| !superseded && excluded != Some(true));
+        (excluded, counted)
+    }
+}
+
+fn election_state(c: &Connection, eid: &ElectionId) -> Result<ElectionState, ExplorerError> {
+    let s: String = c
+        .prepare_cached("SELECT state FROM elections WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))
+        .optional()?
+        .ok_or_else(ExplorerError::election_not_found)?;
+    state(&s)
+}
+
+fn cast_time(v: i64) -> Result<Time, ExplorerError> {
+    Ok(Time::of(u64_of(v)?))
+}
+
+/// One page of a batch's packages by position (contiguous from 0, so a key range).
+pub fn ballots(
+    c: &Connection,
+    eid: &ElectionId,
+    n: u32,
+    page: Page,
+) -> Result<BallotsPage, ExplorerError> {
+    let flags = Flags::read(c, eid, election_state(c, eid)?)?;
+    let k: u32 = c
+        .prepare_cached("SELECT k FROM log_entries WHERE election_id = ?1 AND batch_no = ?2")?
+        .query_row(params![eid.as_slice(), n], |r| r.get(0))
+        .optional()?
+        .ok_or_else(batch_not_found)?;
+    let pagination = page.of(u64::from(k))?;
+    let from = page.offset();
+    let to = from + u64::from(page.limit);
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT p.position, p.pkg_digest, p.voter_id, p.cast_at, length(p.bytes), {SUPERSEDED}
+         FROM log_packages p
+         WHERE p.election_id = ?1 AND p.batch_no = ?2 AND p.position >= ?3 AND p.position < ?4
+         ORDER BY p.position"
+    ))?;
+    let rows = stmt.query_map(params![eid.as_slice(), n, i64_of(from), i64_of(to)], |r| {
+        Ok((
+            r.get::<_, u32>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, bool>(5)?,
+        ))
+    })?;
+    let mut ballots = Vec::new();
+    for row in rows {
+        let (position, d, voter, cast_at, size, superseded) = row?;
+        let d = digest(d)?;
+        let (excluded, counted) = flags.of(&d, superseded);
+        ballots.push(BatchBallot {
+            position,
+            pkg_digest: Hex32::of(&d),
+            voter_id: Hex32::of(&digest(voter)?),
+            cast_at: cast_time(cast_at)?,
+            size_bytes: u64_of(size)?,
+            superseded,
+            excluded,
+            counted,
+        });
+    }
+    Ok(BallotsPage {
+        ballots,
+        pagination,
+    })
+}
+
+/// What became of package `d`: logged (header, `cd_i` and flags, read with `substr`, never the
+/// package whole), held, rejected (by whom, the proof's digest) or unknown.
+pub fn ballot(c: &Connection, eid: &ElectionId, d: &Digest) -> Result<BallotStatus, ExplorerError> {
+    let e = election(c, eid)?;
+    let layout = PackageLayout::new(&e.params);
+    let cds = (1..=e.params.nu)
+        .map(|i| {
+            let r = layout
+                .cd_range(i)
+                .ok_or_else(|| ExplorerError::internal("cd range"))?;
+            Ok(format!(", substr(p.bytes, {}, 32)", r.start + 1))
+        })
+        .collect::<Result<String, ExplorerError>>()?;
+    let sql = format!(
+        "SELECT p.batch_no, p.position, p.voter_id, p.cast_at, length(p.bytes), {SUPERSEDED},
+                substr(p.bytes, 1, {HEADER_LEN}){cds}
+         FROM log_packages p WHERE p.election_id = ?1 AND p.pkg_digest = ?2"
+    );
+    let nu = usize::from(e.params.nu);
+    let logged = c
+        .prepare_cached(&sql)?
+        .query_row(params![eid.as_slice(), d.as_slice()], |r| {
+            let cds = (0..nu)
+                .map(|i| r.get::<_, Vec<u8>>(7 + i))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((
+                (
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, bool>(5)?,
+                ),
+                r.get::<_, Vec<u8>>(6)?,
+                cds,
+            ))
+        })
+        .optional()?;
+    if let Some(((batch_no, position, voter, cast_at, size, superseded), header, cds)) = logged {
+        let (excluded, counted) = Flags::read(c, eid, e.state)?.of(d, superseded);
+        let field = |r: std::ops::Range<usize>| {
+            header
+                .get(r)
+                .ok_or_else(|| ExplorerError::internal("stored package header"))
+        };
+        let version = *field(0..1)?
+            .first()
+            .ok_or_else(|| ExplorerError::internal("stored package header"))?;
+        let nonce = digest(field(65..97)?.to_vec())?;
+        let weight = u64::from_le_bytes(
+            field(97..105)?
+                .try_into()
+                .map_err(|_| ExplorerError::internal("stored package weight"))?,
+        );
+        return Ok(BallotStatus::Logged(LoggedBallot {
+            batch_no,
+            position,
+            voter_id: Hex32::of(&digest(voter)?),
+            cast_at: cast_time(cast_at)?,
+            size_bytes: u64_of(size)?,
+            version,
+            nonce: Hex32::of(&nonce),
+            weight: Decimal::of(weight),
+            cds: cds
+                .into_iter()
+                .map(|cd| Ok(Hex32::of(&digest(cd)?)))
+                .collect::<Result<_, ExplorerError>>()?,
+            superseded,
+            excluded,
+            counted,
+        }));
+    }
+    let held: Option<(String, Option<u8>)> = c
+        .prepare_cached(
+            "SELECT state, rejected_by FROM quarantine WHERE election_id = ?1 AND pkg_digest = ?2",
+        )?
+        .query_row(params![eid.as_slice(), d.as_slice()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    Ok(match held {
+        Some((s, _)) if s == "held" => BallotStatus::Quarantined,
+        Some((s, Some(index))) if s == "rejected" => {
+            let proof: Option<Vec<u8>> = c
+                .prepare_cached(
+                    "SELECT proof_digest FROM complaints
+                     WHERE election_id = ?1 AND idx = ?2 AND pkg_digest = ?3",
+                )?
+                .query_row(params![eid.as_slice(), index, d.as_slice()], |r| r.get(0))
+                .optional()?;
+            BallotStatus::Rejected(RejectedBallot {
+                rejected_by: index,
+                complaint_proof_digest: opt_digest(proof)?.as_ref().map(Hex32::of),
+            })
+        }
+        _ => BallotStatus::Unknown,
+    })
+}
+
+/// Indices of a per-warden table, in order.
+fn indices(c: &Connection, table: &str, eid: &ElectionId) -> Result<Vec<u8>, ExplorerError> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT idx FROM {table} WHERE election_id = ?1 ORDER BY idx"
+    ))?;
+    let rows = stmt.query_map(params![eid.as_slice()], |r| r.get::<_, u8>(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The election's result, partials, abstains, exclusion set and (verified) freeze.
+pub fn result(c: &Connection, eid: &ElectionId) -> Result<ResultView, ExplorerError> {
+    let state = election_state(c, eid)?;
+    let result = crate::store::stored_result(c, eid)?;
+    let set = crate::store::stored_exclusion_set(c, eid)?;
+    let freeze = match crate::store::stored_freeze(c, eid)? {
+        Some(f) => {
+            let certified = c
+                .prepare_cached(
+                    "SELECT 1 FROM freezes WHERE election_id = ?1 AND certificate IS NOT NULL",
+                )?
+                .exists(params![eid.as_slice()])?;
+            Some(FreezeView {
+                counted_set_digest: Hex32::of(&f.counted_set_digest),
+                sums_digest: Hex32::of(&f.sums_digest),
+                ready_indices: crate::store::frozen_ready_indices(c, eid)?,
+                ack_indices: indices(c, "freeze_acks", eid)?,
+                certified,
+            })
+        }
+        None => None,
+    };
+    Ok(ResultView {
+        state: StateName::of(state),
+        failure: Failure::of(state),
+        tally: result
+            .as_ref()
+            .map(|r| r.tally.iter().copied().map(Decimal::of).collect()),
+        consistency: result.as_ref().map(|r| match r.consistency {
+            Consistency::Consistent => ConsistencyName::Consistent,
+            Consistency::NoCrossCheck => ConsistencyName::NoCrossCheck,
+        }),
+        partials: crate::store::partials(c, eid)?
+            .into_iter()
+            .map(|p| Partial {
+                index: p.index,
+                sums: p.sums.into_iter().map(Decimal::of).collect(),
+                counted_set_digest: Hex32::of(&p.counted_set_digest),
+            })
+            .collect(),
+        abstains: indices(c, "abstains", eid)?
+            .into_iter()
+            .map(|index| AbstainEntry { index })
+            .collect(),
+        excluded_count: set.as_ref().map(|s| s.excluded.len() as u64),
+        exclusion_digest: set.as_ref().map(|s| Hex32::of(&s.exclusion_digest)),
+        freeze,
+    })
+}
+
+/// One page of the exclusion set (sorted digests); empty before the set exists.
+pub fn exclusions(
+    c: &Connection,
+    eid: &ElectionId,
+    page: Page,
+) -> Result<ExclusionsPage, ExplorerError> {
+    require_election(c, eid)?;
+    let all = excluded(c, eid)?.unwrap_or_default();
+    let pagination = page.of(all.len() as u64)?;
+    let exclusions = all
+        .iter()
+        .skip(usize::try_from(page.offset()).unwrap_or(usize::MAX))
+        .take(usize::try_from(page.limit).unwrap_or(usize::MAX))
+        .map(|d| Exclusion {
+            pkg_digest: Hex32::of(d),
+        })
+        .collect();
+    Ok(ExclusionsPage {
+        exclusions,
+        pagination,
+    })
+}
+
+/// One page of the complaints against logged packages, by index then package digest; the
+/// kind is the proof blob's first byte, the only byte of it read.
+pub fn complaints(
+    c: &Connection,
+    eid: &ElectionId,
+    page: Page,
+) -> Result<ComplaintsPage, ExplorerError> {
+    let flags = Flags::read(c, eid, election_state(c, eid)?)?;
+    let pagination = page.of(complaint_count(c, eid)?)?;
+    let mut stmt = c.prepare_cached(
+        "SELECT c.idx, c.pkg_digest, c.proof_digest, substr(c.proof, 1, 1)
+         FROM complaints c JOIN log_packages p
+           ON p.election_id = c.election_id AND p.pkg_digest = c.pkg_digest
+         WHERE c.election_id = ?1 ORDER BY c.idx, c.pkg_digest LIMIT ?2 OFFSET ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![eid.as_slice(), page.limit, i64_of(page.offset())],
+        |r| {
+            Ok((
+                r.get::<_, u8>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        },
+    )?;
+    let mut complaints = Vec::new();
+    for row in rows {
+        let (index, d, proof_digest, tag) = row?;
+        let d = digest(d)?;
+        let kind = match tag.as_slice() {
+            [wardens_protocol::complaint::BLOB_SEED] => ComplaintKind::Seed,
+            [wardens_protocol::complaint::BLOB_MALFORMED] => ComplaintKind::Malformed,
+            _ => return Err(ExplorerError::internal("stored complaint tag")),
+        };
+        let excluded = flags.excluded.as_ref().is_some_and(|x| x.contains(&d));
+        complaints.push(Complaint {
+            index,
+            pkg_digest: Hex32::of(&d),
+            proof_digest: Hex32::of(&digest(proof_digest)?),
+            kind,
+            package_status: if excluded {
+                ComplaintPackageStatus::Excluded
+            } else {
+                ComplaintPackageStatus::Logged
+            },
+        });
+    }
+    Ok(ComplaintsPage {
+        complaints,
+        pagination,
+    })
 }

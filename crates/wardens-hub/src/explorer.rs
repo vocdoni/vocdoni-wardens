@@ -20,11 +20,12 @@ pub mod reader;
 mod sql;
 
 use dto::{
-    CommitteeMember, ElectionDetail, ElectionSummary, ElectionsPage, Hex32, HexBytes, Info, Params,
-    SearchResult, StateName, Warden, WardensPage,
+    BallotStatus, BallotsPage, BatchDetail, BatchesPage, CommitteeMember, ComplaintsPage,
+    ElectionDetail, ElectionSummary, ElectionsPage, ExclusionsPage, Hex32, HexBytes, Info, Params,
+    ResultView, SearchResult, StateName, Warden, WardensPage,
 };
 use error::{Code, ErrorBody, ExplorerError};
-use input::{ExPath, Query, hex_param, hex32_param};
+use input::{ExPath, Query, hex_param, hex32_param, u32_param};
 
 /// Where the router is nested.
 pub const PREFIX: &str = "/explorer/v1";
@@ -44,6 +45,16 @@ pub fn router() -> Router<AppState> {
         .route("/info", get(info))
         .route("/elections", get(elections))
         .route("/elections/{electionId}", get(election))
+        .route("/elections/{electionId}/batches", get(batches))
+        .route("/elections/{electionId}/batches/{batchNo}", get(batch))
+        .route(
+            "/elections/{electionId}/batches/{batchNo}/ballots",
+            get(ballots),
+        )
+        .route("/elections/{electionId}/ballots/{pkgDigest}", get(ballot))
+        .route("/elections/{electionId}/result", get(result))
+        .route("/elections/{electionId}/exclusions", get(exclusions))
+        .route("/elections/{electionId}/complaints", get(complaints))
         .route("/wardens", get(wardens))
         .route("/search", get(search))
         .route("/openapi.json", get(openapi_json))
@@ -204,6 +215,211 @@ async fn election(
 
 #[utoipa::path(
     get,
+    path = "/explorer/v1/elections/{electionId}/batches",
+    tag = "log",
+    params(
+        ("electionId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$"),
+        ("page" = Option<u32>, Query, minimum = 0, description = "0-based page (default 0)"),
+        ("limit" = Option<u32>, Query, minimum = 1, maximum = 100,
+            description = "Items per page (default 20)"),
+    ),
+    responses(
+        (status = 200, description = "The log entries, by batch number", body = BatchesPage),
+        (status = 400, description = "Malformed id (4002) or a bad parameter (4000, 4001)", body = ErrorBody),
+        (status = 404, description = "Election not found (4040) or page past the last one (4043)", body = ErrorBody),
+        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds"))),
+    )
+)]
+async fn batches(
+    State(app): State<AppState>,
+    ExPath(id): ExPath<String>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    let page = Query::parse(q.as_deref(), &["page", "limit"])?.page()?;
+    let eid = election_id(&id)?;
+    json(
+        &app.explorer
+            .read(move |c| sql::batches(c, &eid, page))
+            .await?,
+    )
+}
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/elections/{electionId}/batches/{batchNo}",
+    tag = "log",
+    params(
+        ("electionId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$"),
+        ("batchNo" = u32, Path, minimum = 0),
+    ),
+    responses(
+        (status = 200, description = "The log entry with its certificate's signers", body = BatchDetail),
+        (status = 400, description = "Malformed id (4002), batch number (4000) or a query parameter (4001)", body = ErrorBody),
+        (status = 404, description = "Election (4040) or batch (4041) not found", body = ErrorBody),
+        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds"))),
+    )
+)]
+async fn batch(
+    State(app): State<AppState>,
+    ExPath((id, n)): ExPath<(String, String)>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    Query::parse(q.as_deref(), &[])?;
+    let (eid, n) = (election_id(&id)?, u32_param("batchNo", &n)?);
+    json(&app.explorer.read(move |c| sql::batch(c, &eid, n)).await?)
+}
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/elections/{electionId}/batches/{batchNo}/ballots",
+    tag = "log",
+    params(
+        ("electionId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$"),
+        ("batchNo" = u32, Path, minimum = 0),
+        ("page" = Option<u32>, Query, minimum = 0, description = "0-based page (default 0)"),
+        ("limit" = Option<u32>, Query, minimum = 1, maximum = 100,
+            description = "Items per page (default 20)"),
+    ),
+    responses(
+        (status = 200, description = "The batch's packages by position", body = BallotsPage),
+        (status = 400, description = "Malformed id (4002), batch number or parameter (4000, 4001)", body = ErrorBody),
+        (status = 404, description = "Election (4040) or batch (4041) not found, or page past the last one (4043)", body = ErrorBody),
+        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds"))),
+    )
+)]
+async fn ballots(
+    State(app): State<AppState>,
+    ExPath((id, n)): ExPath<(String, String)>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    let page = Query::parse(q.as_deref(), &["page", "limit"])?.page()?;
+    let (eid, n) = (election_id(&id)?, u32_param("batchNo", &n)?);
+    json(
+        &app.explorer
+            .read(move |c| sql::ballots(c, &eid, n, page))
+            .await?,
+    )
+}
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/elections/{electionId}/ballots/{pkgDigest}",
+    tag = "log",
+    params(
+        ("electionId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$"),
+        ("pkgDigest" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$",
+            description = "A receipt: the package digest"),
+    ),
+    responses(
+        (status = 200, description = "What became of the package, as the hub reports it; `unknown` for a digest this election does not know", body = BallotStatus),
+        (status = 400, description = "Malformed id or digest (4002) or a query parameter (4001)", body = ErrorBody),
+        (status = 404, description = "Election not found (4040)", body = ErrorBody),
+        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds"))),
+    )
+)]
+async fn ballot(
+    State(app): State<AppState>,
+    ExPath((id, d)): ExPath<(String, String)>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    Query::parse(q.as_deref(), &[])?;
+    let (eid, d) = (election_id(&id)?, hex32_param("pkgDigest", &d)?);
+    json(&app.explorer.read(move |c| sql::ballot(c, &eid, &d)).await?)
+}
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/elections/{electionId}/result",
+    tag = "tally",
+    params(("electionId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$")),
+    responses(
+        (status = 200, description = "Tally, partials, abstains, exclusion set and freeze, as stored", body = ResultView),
+        (status = 400, description = "Malformed id (4002) or a query parameter (4001)", body = ErrorBody),
+        (status = 404, description = "Election not found (4040)", body = ErrorBody),
+        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds"))),
+    )
+)]
+async fn result(
+    State(app): State<AppState>,
+    ExPath(id): ExPath<String>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    Query::parse(q.as_deref(), &[])?;
+    let eid = election_id(&id)?;
+    json(&app.explorer.read(move |c| sql::result(c, &eid)).await?)
+}
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/elections/{electionId}/exclusions",
+    tag = "tally",
+    params(
+        ("electionId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$"),
+        ("page" = Option<u32>, Query, minimum = 0, description = "0-based page (default 0)"),
+        ("limit" = Option<u32>, Query, minimum = 1, maximum = 100,
+            description = "Items per page (default 20)"),
+    ),
+    responses(
+        (status = 200, description = "The excluded package digests, ascending", body = ExclusionsPage),
+        (status = 400, description = "Malformed id (4002) or a bad parameter (4000, 4001)", body = ErrorBody),
+        (status = 404, description = "Election not found (4040) or page past the last one (4043)", body = ErrorBody),
+        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds"))),
+    )
+)]
+async fn exclusions(
+    State(app): State<AppState>,
+    ExPath(id): ExPath<String>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    let page = Query::parse(q.as_deref(), &["page", "limit"])?.page()?;
+    let eid = election_id(&id)?;
+    json(
+        &app.explorer
+            .read(move |c| sql::exclusions(c, &eid, page))
+            .await?,
+    )
+}
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/elections/{electionId}/complaints",
+    tag = "tally",
+    params(
+        ("electionId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$"),
+        ("page" = Option<u32>, Query, minimum = 0, description = "0-based page (default 0)"),
+        ("limit" = Option<u32>, Query, minimum = 1, maximum = 100,
+            description = "Items per page (default 20)"),
+    ),
+    responses(
+        (status = 200, description = "Complaints against logged packages, by warden index then package", body = ComplaintsPage),
+        (status = 400, description = "Malformed id (4002) or a bad parameter (4000, 4001)", body = ErrorBody),
+        (status = 404, description = "Election not found (4040) or page past the last one (4043)", body = ErrorBody),
+        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds"))),
+    )
+)]
+async fn complaints(
+    State(app): State<AppState>,
+    ExPath(id): ExPath<String>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    let page = Query::parse(q.as_deref(), &["page", "limit"])?.page()?;
+    let eid = election_id(&id)?;
+    json(
+        &app.explorer
+            .read(move |c| sql::complaints(c, &eid, page))
+            .await?,
+    )
+}
+
+#[utoipa::path(
+    get,
     path = "/explorer/v1/wardens",
     tag = "hub",
     params(
@@ -296,7 +512,21 @@ pub fn openapi_document() -> String {
             reported by the hub; only the SDK's verifier checks it.",
         license(name = "BUSL-1.1")
     ),
-    paths(info, elections, election, wardens, search, openapi_json),
+    paths(
+        info,
+        elections,
+        election,
+        batches,
+        batch,
+        ballots,
+        ballot,
+        result,
+        exclusions,
+        complaints,
+        wardens,
+        search,
+        openapi_json
+    ),
     components(schemas(ErrorBody))
 )]
 pub struct ApiDoc;

@@ -447,6 +447,231 @@ pub struct SearchResult {
     pub hits: Vec<SearchHit>,
 }
 
+/// A log entry.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Batch {
+    pub batch_no: u32,
+    pub prev_head: Hex32,
+    /// `D_b`, the batch digest the custody acks sign.
+    pub d_b: Hex32,
+    /// Packages in the batch.
+    #[schema(minimum = 1, maximum = 4096)]
+    pub k: u32,
+    pub log_head: Hex32,
+    /// Acks in the custody certificate.
+    #[schema(minimum = 1, maximum = 16)]
+    pub signer_count: u32,
+}
+
+/// `GET /elections/{electionId}/batches`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BatchesPage {
+    pub batches: Vec<Batch>,
+    pub pagination: Pagination,
+}
+
+/// `GET /elections/{electionId}/batches/{batchNo}`.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDetail {
+    #[serde(flatten)]
+    pub batch: Batch,
+    /// Committee indices of the certificate's acks, in its order.
+    pub signer_indices: Vec<u8>,
+}
+
+/// A logged package of a batch. The flags are the hub's current view, not a verification.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchBallot {
+    pub position: u32,
+    pub pkg_digest: Hex32,
+    pub voter_id: Hex32,
+    /// The voter-signed cast time.
+    pub cast_at: Time,
+    /// Length of the stored public package (no proof, no delivery ciphertext).
+    pub size_bytes: u64,
+    /// Another logged package of this voter ranks higher by `(castAt, batchNo, position)`.
+    pub superseded: bool,
+    /// In the exclusion set; `null` before it exists.
+    #[schema(required = true)]
+    pub excluded: Option<bool>,
+    /// In the counted set (final for its voter, not excluded); `null` before `finished`.
+    #[schema(required = true)]
+    pub counted: Option<bool>,
+}
+
+/// `GET /elections/{electionId}/batches/{batchNo}/ballots`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BallotsPage {
+    pub ballots: Vec<BatchBallot>,
+    pub pagination: Pagination,
+}
+
+/// A logged package, with its public header and the per-warden ciphertext digests.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LoggedBallot {
+    pub batch_no: u32,
+    pub position: u32,
+    pub voter_id: Hex32,
+    pub cast_at: Time,
+    pub size_bytes: u64,
+    /// The package format version.
+    pub version: u8,
+    pub nonce: Hex32,
+    /// The eligibility weight the voter signed.
+    pub weight: Decimal,
+    /// `cd_i = H("kem-ct", ct_i)` of committee index `i`, entry `i - 1`.
+    pub cds: Vec<Hex32>,
+    pub superseded: bool,
+    #[schema(required = true)]
+    pub excluded: Option<bool>,
+    #[schema(required = true)]
+    pub counted: Option<bool>,
+}
+
+/// A held package rejected for good by a warden's valid complaint (the proof is not served).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedBallot {
+    #[schema(minimum = 1, maximum = 16)]
+    pub rejected_by: u8,
+    /// `H("complaint-proof", proof)` of the rejecting complaint.
+    #[schema(required = true)]
+    pub complaint_proof_digest: Option<Hex32>,
+}
+
+/// `GET /elections/{electionId}/ballots/{pkgDigest}`: what became of a receipt, as the hub
+/// reports it.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BallotStatus {
+    Logged(LoggedBallot),
+    /// Held in quarantine (verified elections); nothing more is served.
+    Quarantined,
+    Rejected(RejectedBallot),
+    /// Not a package this election logged, holds or rejected.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsistencyName {
+    /// More than theta partials, all on one polynomial.
+    Consistent,
+    /// Exactly theta partials: nothing to cross-check them against.
+    NoCrossCheck,
+}
+
+/// A warden's partial result.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Partial {
+    #[schema(minimum = 1, maximum = 16)]
+    pub index: u8,
+    /// Its share of each field's sum.
+    pub sums: Vec<Decimal>,
+    pub counted_set_digest: Hex32,
+}
+
+/// A warden's signed abstention.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AbstainEntry {
+    #[schema(minimum = 1, maximum = 16)]
+    pub index: u8,
+}
+
+/// The freeze of a verified election.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FreezeView {
+    pub counted_set_digest: Hex32,
+    pub sums_digest: Hex32,
+    /// Committee indices of the frozen Ready messages.
+    pub ready_indices: Vec<u8>,
+    /// Committee indices whose freeze acks are stored.
+    pub ack_indices: Vec<u8>,
+    /// The freeze certificate is complete.
+    pub certified: bool,
+}
+
+/// `GET /elections/{electionId}/result`.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultView {
+    pub state: StateName,
+    #[schema(required = true)]
+    pub failure: Option<Failure>,
+    /// Per field, once `finished`.
+    #[schema(required = true)]
+    pub tally: Option<Vec<Decimal>>,
+    #[schema(required = true)]
+    pub consistency: Option<ConsistencyName>,
+    pub partials: Vec<Partial>,
+    pub abstains: Vec<AbstainEntry>,
+    /// `null` before the exclusion set exists.
+    #[schema(required = true)]
+    pub excluded_count: Option<u64>,
+    #[schema(required = true)]
+    pub exclusion_digest: Option<Hex32>,
+    /// Verified elections, once frozen.
+    #[schema(required = true)]
+    pub freeze: Option<FreezeView>,
+}
+
+/// An excluded package.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Exclusion {
+    pub pkg_digest: Hex32,
+}
+
+/// `GET /elections/{electionId}/exclusions`: empty before the exclusion set exists.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ExclusionsPage {
+    pub exclusions: Vec<Exclusion>,
+    pub pagination: Pagination,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComplaintKind {
+    /// Blob tag 0x03: a proven decapsulation whose seed does not open the commitment.
+    Seed,
+    /// Blob tag 0x04: a proven malformed ciphertext.
+    Malformed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComplaintPackageStatus {
+    Logged,
+    Excluded,
+}
+
+/// A stored complaint against a logged package (the proof is not served).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Complaint {
+    #[schema(minimum = 1, maximum = 16)]
+    pub index: u8,
+    pub pkg_digest: Hex32,
+    /// `H("complaint-proof", proof)`.
+    pub proof_digest: Hex32,
+    pub kind: ComplaintKind,
+    pub package_status: ComplaintPackageStatus,
+}
+
+/// `GET /elections/{electionId}/complaints`: complaints of quarantine-only packages are not
+/// listed.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ComplaintsPage {
+    pub complaints: Vec<Complaint>,
+    pub pagination: Pagination,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,13 +1,45 @@
 //! The JSON explorer API (SPEC.md "Explorer API"): every answer is checked against the served
-//! OpenAPI document; strict input, pagination edges, the u64 vector past 2^53, CORS on its
-//! errors and bounded admission.
+//! OpenAPI document, which is the committed one; strict input, pagination edges, u64 strings,
+//! ballot flags by protocol rank, no ciphertext in any answer, CORS and bounded admission.
 mod common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
 
 use common::explorer::{Explorer, PREFIX};
 use common::*;
 use serde_json::Value;
+use wardens_crypto::{Ciphertext, Digest};
 use wardens_protocol::ceremony::{VerifiedKeySet, key_set_digest};
-use wardens_protocol::wire::{BatchCommittedResponse, hex32, routes};
+use wardens_protocol::complaint::{
+    ComplaintClaim, ComplaintError, ComplaintVerifier, complaint_digest, encode_complaint,
+};
+use wardens_protocol::package::{BallotEnvelope, Package, PackageLayout, parse_package};
+use wardens_protocol::params::{ElectionParams, FLAG_VERIFIED};
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::validator::{BallotValidator, ValidityError};
+use wardens_protocol::wire::{
+    BatchCommittedResponse, CloseResponse, ExclusionsResponse, HubToWarden, LogResponse,
+    ManifestResponse, decode, encode, hex32, routes,
+};
+
+/// Every explorer route, as the OpenAPI document lists it.
+const ROUTES: [&str; 13] = [
+    "/info",
+    "/elections",
+    "/elections/{electionId}",
+    "/elections/{electionId}/batches",
+    "/elections/{electionId}/batches/{batchNo}",
+    "/elections/{electionId}/batches/{batchNo}/ballots",
+    "/elections/{electionId}/ballots/{pkgDigest}",
+    "/elections/{electionId}/result",
+    "/elections/{electionId}/exclusions",
+    "/elections/{electionId}/complaints",
+    "/wardens",
+    "/search",
+    "/openapi.json",
+];
 
 /// A legitimate packed lane maximum that an f64 rounds to ...464 (SPEC.md "Explorer API").
 const MAX_VALUE: u64 = 76_861_433_640_456_465;
@@ -374,4 +406,547 @@ async fn a_full_explorer_admission_is_busy() {
     // Free again once the held queries are done.
     assert_eq!(ex.get("/info", "/info").await.status, 200);
     h.kill().await;
+}
+
+/// AC2: the served document is the committed `apps/explorer/openapi.json` (`UPDATE_OPENAPI=1`
+/// rewrites it) and lists exactly the explorer routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_served_document_is_the_committed_one() {
+    let h = start_hub(hub_config(&tmpdir("explorer_openapi"), 1)).await;
+    let r = reqwest::get(format!("http://{}{PREFIX}/openapi.json", h.addr))
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["content-type"], "application/json");
+    let served = r.text().await.unwrap();
+    assert_eq!(served, wardens_hub::explorer::openapi_document());
+    let file =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/explorer/openapi.json");
+    if std::env::var_os("UPDATE_OPENAPI").is_some() {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &served).unwrap();
+    }
+    let committed = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(
+        committed == served,
+        "apps/explorer/openapi.json differs from the served document: run \
+         UPDATE_OPENAPI=1 cargo test -p wardens-hub --test explorer the_served_document"
+    );
+    let doc: Value = serde_json::from_str(&served).unwrap();
+    assert_eq!(doc["openapi"], "3.1.0");
+    let listed: BTreeSet<String> = doc["paths"].as_object().unwrap().keys().cloned().collect();
+    let want: BTreeSet<String> = ROUTES.iter().map(|r| format!("{PREFIX}{r}")).collect();
+    assert_eq!(listed, want);
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        assert_eq!(
+            item.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["get"],
+            "{path}"
+        );
+    }
+    // The checker the other tests rely on refuses what the document does not allow.
+    let ex = Explorer::new(h.addr).await;
+    let schema = |name: &str| serde_json::json!({ "$ref": format!("#/components/schemas/{name}") });
+    let page = serde_json::json!({
+        "totalItems": 0, "currentPage": 0, "lastPage": 0, "previousPage": null, "nextPage": null,
+    });
+    assert!(ex.check(&schema("Pagination"), &page, "$").is_ok());
+    let mut extra = page.clone();
+    extra["extra"] = 1.into();
+    assert!(ex.check(&schema("Pagination"), &extra, "$").is_err());
+    let mut missing = page.clone();
+    missing.as_object_mut().unwrap().remove("nextPage");
+    assert!(ex.check(&schema("Pagination"), &missing, "$").is_err());
+    for bad in [
+        serde_json::json!(MAX_VALUE),
+        "007".into(),
+        "-1".into(),
+        "1e3".into(),
+    ] {
+        assert!(ex.check(&schema("Decimal"), &bad, "$").is_err(), "{bad}");
+    }
+    assert!(
+        ex.check(&schema("Hex32"), &"AB".repeat(32).into(), "$")
+            .is_err()
+    );
+    assert!(
+        ex.check(&schema("Time"), &"2026-12-16T10:00:00.000Z".into(), "$")
+            .is_err()
+    );
+    let status = schema("BallotStatus");
+    assert!(
+        ex.check(&status, &serde_json::json!({"status": "unknown"}), "$")
+            .is_ok()
+    );
+    assert!(
+        ex.check(&status, &serde_json::json!({"status": "logged"}), "$")
+            .is_err()
+    );
+    assert!(
+        ex.check(&status, &serde_json::json!({"status": "gone"}), "$")
+            .is_err()
+    );
+    h.kill().await;
+}
+
+/// The `cast_at` of an envelope's package.
+fn cast_at(e: &BallotEnvelope) -> u64 {
+    wardens_protocol::package::header_cast_at(&e.package).unwrap()
+}
+
+/// A finished stock election (voter 0 votes twice, voter 2 excluded) reads as its log and counted
+/// set; then an older package of voter 0 is written after its final one, as a late re-admission
+/// would leave it, and only it reads superseded (SPEC.md "Ballot order").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_election_reads_as_its_log_and_counted_set() {
+    let c = Cluster::start("explorer_finished", 3, |_| {}).await;
+    let mut org = Org::new(311, &ElectionSpec::new(3, 2, 2, 2, 3));
+    let vks = c.ready(&mut org).await;
+    let start = vks.params.start;
+    let b0 = [
+        org.ballot_at(&vks, 0, &[1, 2], start),
+        org.ballot(&vks, 1, &[0, 1]),
+    ];
+    let b1 = [
+        org.ballot_at(&vks, 0, &[2, 0], start + 1),
+        org.ballot(&vks, 2, &[1, 1]),
+    ];
+    let path = routes::batches(&org.eid());
+    let _: BatchCommittedResponse = c.http.post_ok(&path, &org.batch(b0.to_vec())).await;
+    let _: BatchCommittedResponse = c.http.post_ok(&path, &org.batch(b1.to_vec())).await;
+    let bad = org.digest(&b1[1]);
+    c.wardens[0].set_behavior(|b| b.report_bad = vec![bad]);
+    let _: CloseResponse = c
+        .http
+        .post_ok(&routes::close(&org.eid()), &org.close())
+        .await;
+    c.http
+        .wait_state(&org.eid(), sc(Duration::from_secs(60)), |s| {
+            s == ElectionState::Finished
+        })
+        .await;
+    let ex = Explorer::new(c.addr()).await;
+    let id = hex32(&org.eid());
+    let e = format!("/elections/{id}");
+
+    // The log, as /v1 serves it.
+    let log: LogResponse = c.http.get_ok(&routes::log(&org.eid())).await;
+    let page = ex.ok(ROUTES[3], &format!("{e}/batches")).await;
+    let batches = page["batches"].as_array().unwrap();
+    assert_eq!(batches.len(), 2);
+    for (b, entry) in batches.iter().zip(&log.entries) {
+        assert_eq!(b["batchNo"], entry.batch_no);
+        assert_eq!(b["prevHead"], hex32(&entry.prev_head));
+        assert_eq!(b["dB"], hex32(&entry.d_b));
+        assert_eq!(b["k"], entry.k);
+        assert_eq!(b["logHead"], hex32(&entry.log_head));
+        assert_eq!(b["signerCount"], entry.cert.acks.len());
+    }
+    let one = ex.ok(ROUTES[4], &format!("{e}/batches/1")).await;
+    let signers: Vec<u64> = log.entries[1]
+        .cert
+        .acks
+        .iter()
+        .map(|a| u64::from(a.index))
+        .collect();
+    assert_eq!(one["signerIndices"], serde_json::json!(signers));
+    assert_eq!(one["logHead"], batches[1]["logHead"]);
+    let p = ex
+        .ok(ROUTES[3], &format!("{e}/batches?limit=1&page=1"))
+        .await;
+    assert_eq!(p["batches"][0]["batchNo"], 1);
+    assert_eq!(
+        ex.err(ROUTES[3], &format!("{e}/batches?limit=1&page=2"), 404)
+            .await,
+        4043
+    );
+    assert_eq!(
+        ex.err(ROUTES[4], &format!("{e}/batches/2"), 404).await,
+        4041
+    );
+    assert_eq!(
+        ex.err(ROUTES[5], &format!("{e}/batches/2/ballots"), 404)
+            .await,
+        4041
+    );
+    for n in ["x", "-1", "%2B1", "4294967296"] {
+        assert_eq!(
+            ex.err(ROUTES[4], &format!("{e}/batches/{n}"), 400).await,
+            4000,
+            "{n}"
+        );
+    }
+    let missing = format!("/elections/{}", "ef".repeat(32));
+    assert_eq!(
+        ex.err(ROUTES[3], &format!("{missing}/batches"), 404).await,
+        4040
+    );
+    assert_eq!(
+        ex.err(ROUTES[4], &format!("{missing}/batches/0"), 404)
+            .await,
+        4040
+    );
+
+    // Ballots: voter 0's first ballot is superseded, voter 2's excluded; the rest counted.
+    let flags = |v: &Value| {
+        (
+            v["superseded"].as_bool().unwrap(),
+            v["excluded"].as_bool(),
+            v["counted"].as_bool(),
+        )
+    };
+    let p0 = ex.ok(ROUTES[5], &format!("{e}/batches/0/ballots")).await;
+    let p1 = ex.ok(ROUTES[5], &format!("{e}/batches/1/ballots")).await;
+    let (r0, r1) = (
+        p0["ballots"].as_array().unwrap(),
+        p1["ballots"].as_array().unwrap(),
+    );
+    assert_eq!(flags(&r0[0]), (true, Some(false), Some(false)));
+    assert_eq!(flags(&r0[1]), (false, Some(false), Some(true)));
+    assert_eq!(flags(&r1[0]), (false, Some(false), Some(true)));
+    assert_eq!(flags(&r1[1]), (false, Some(true), Some(false)));
+    assert_eq!(r0[0]["pkgDigest"], hex32(&org.digest(&b0[0])));
+    assert_eq!(r1[1]["castAt"].as_str().unwrap().len(), 20);
+    let layout = PackageLayout::new(&org.params);
+    assert_eq!(r0[1]["sizeBytes"], layout.public_len());
+    let p = ex
+        .ok(ROUTES[5], &format!("{e}/batches/0/ballots?limit=1&page=1"))
+        .await;
+    assert_eq!(p["ballots"][0]["position"], 1);
+    assert_eq!(p["pagination"]["totalItems"], 2);
+    assert_eq!(
+        ex.err(
+            ROUTES[5],
+            &format!("{e}/batches/0/ballots?limit=1&page=2"),
+            404
+        )
+        .await,
+        4043
+    );
+
+    // One ballot in full: the public header and the cd_i of each warden.
+    let d = org.digest(&b0[0]);
+    let b = ex
+        .ok(ROUTES[6], &format!("{e}/ballots/{}", hex32(&d)))
+        .await;
+    let public = org.public(&b0[0]);
+    let pkg: Package = parse_package(&org.params, &public.package).unwrap();
+    assert_eq!(b["status"], "logged");
+    assert_eq!(
+        (b["batchNo"].as_u64(), b["position"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert_eq!(b["voterId"], hex32(&pkg.voter_id));
+    assert_eq!(b["nonce"], hex32(&pkg.nonce));
+    assert_eq!(b["weight"], "1");
+    assert_eq!(b["version"], 8);
+    assert_eq!(b["sizeBytes"], public.package.len());
+    let cds: Vec<String> = pkg.cds.iter().map(hex32).collect();
+    assert_eq!(b["cds"], serde_json::json!(cds));
+    assert_eq!(flags(&b), (true, Some(false), Some(false)));
+    let unknown = ex
+        .ok(ROUTES[6], &format!("{e}/ballots/{}", "12".repeat(32)))
+        .await;
+    assert_eq!(unknown, serde_json::json!({"status": "unknown"}));
+    assert_eq!(
+        ex.err(ROUTES[6], &format!("{e}/ballots/12"), 400).await,
+        4002
+    );
+    assert_eq!(
+        ex.err(
+            ROUTES[6],
+            &format!("{missing}/ballots/{}", "12".repeat(32)),
+            404
+        )
+        .await,
+        4040
+    );
+
+    // The result, exclusions and (none) complaints.
+    let r = ex.ok(ROUTES[7], &format!("{e}/result")).await;
+    assert_eq!(r["state"], "finished");
+    assert_eq!(r["tally"], serde_json::json!(["2", "1"]));
+    assert!(matches!(
+        r["consistency"].as_str(),
+        Some("consistent" | "no_cross_check")
+    ));
+    let partials = r["partials"].as_array().unwrap();
+    assert!(partials.len() >= 2);
+    assert!(
+        partials
+            .iter()
+            .all(|p| p["sums"].as_array().unwrap().len() == 2)
+    );
+    let x: ExclusionsResponse = c.http.get_ok(&routes::exclusions(&org.eid())).await;
+    let set = x.set.unwrap();
+    assert_eq!(r["excludedCount"], 1);
+    assert_eq!(r["exclusionDigest"], hex32(&set.exclusion_digest));
+    assert!(r["freeze"].is_null() && r["failure"].is_null());
+    assert_eq!(r["abstains"], serde_json::json!([]));
+    let x = ex.ok(ROUTES[8], &format!("{e}/exclusions")).await;
+    assert_eq!(
+        x["exclusions"],
+        serde_json::json!([{"pkgDigest": hex32(&bad)}])
+    );
+    assert_eq!(
+        ex.err(ROUTES[8], &format!("{e}/exclusions?page=1"), 404)
+            .await,
+        4043
+    );
+    let cp = ex.ok(ROUTES[9], &format!("{e}/complaints")).await;
+    assert_eq!(cp["pagination"]["totalItems"], 0);
+    let m: ManifestResponse = c.http.get_ok(&routes::manifest(&org.eid())).await;
+    let detail = ex.ok(ROUTES[2], &e).await;
+    assert_eq!(detail["manifestHead"], hex32(&m.manifest.manifest_head));
+    assert_eq!(
+        (detail["excludedCount"].as_u64(), detail["state"].as_str()),
+        (Some(1), Some("finished"))
+    );
+    assert_eq!(
+        (
+            detail["ballotCount"].as_u64(),
+            detail["voterCount"].as_u64()
+        ),
+        (Some(4), Some(3))
+    );
+
+    // An older package of voter 0 logged after its final one, written as a late re-admission
+    // would leave it: rank, not log order, decides.
+    let db = rusqlite::Connection::open(c.dir.join("hub.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let eid = org.eid();
+    db.execute(
+        "INSERT INTO log_entries (election_id, batch_no, prev_head, d_b, k, cert, log_head, committed_at)
+         SELECT election_id, 2, log_head, d_b, 1, cert, log_head, committed_at FROM log_entries
+         WHERE election_id = ?1 AND batch_no = 1",
+        rusqlite::params![eid.as_slice()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, cast_at, bytes)
+         SELECT election_id, 2, 0, ?2, voter_id, ?3, cast_at - 100, bytes FROM log_packages
+         WHERE election_id = ?1 AND batch_no = 1 AND position = 0",
+        rusqlite::params![eid.as_slice(), [0x77u8; 32].as_slice(), [0x78u8; 32].as_slice()],
+    )
+    .unwrap();
+    assert_eq!(cast_at(&b1[0]), start + 1);
+    let late = ex.ok(ROUTES[5], &format!("{e}/batches/2/ballots")).await;
+    assert_eq!(flags(&late["ballots"][0]), (true, Some(false), Some(false)));
+    let p1 = ex.ok(ROUTES[5], &format!("{e}/batches/1/ballots")).await;
+    assert_eq!(flags(&p1["ballots"][0]), (false, Some(false), Some(true)));
+    let late = ex
+        .ok(ROUTES[6], &format!("{e}/ballots/{}", "77".repeat(32)))
+        .await;
+    assert_eq!(late["superseded"], true);
+    // Equal cast times: the later log position ranks higher.
+    db.execute(
+        "UPDATE log_packages SET cast_at = cast_at + 100 WHERE election_id = ?1 AND batch_no = 2",
+        rusqlite::params![eid.as_slice()],
+    )
+    .unwrap();
+    let late = ex.ok(ROUTES[5], &format!("{e}/batches/2/ballots")).await;
+    assert_eq!(late["ballots"][0]["superseded"], false);
+    let p1 = ex.ok(ROUTES[5], &format!("{e}/batches/1/ballots")).await;
+    assert_eq!(p1["ballots"][0]["superseded"], true);
+    drop(db);
+    c.kill().await;
+}
+
+/// Accepts every ballot proof.
+struct AnyProof;
+
+impl BallotValidator for AnyProof {
+    fn check(
+        &self,
+        _: &ElectionParams,
+        _: &Package,
+        _: u64,
+        _: Option<&[u8]>,
+    ) -> Result<(), ValidityError> {
+        Ok(())
+    }
+}
+
+/// Accepts every complaint proof.
+struct AnyComplaint;
+
+impl ComplaintVerifier for AnyComplaint {
+    fn verify(
+        &self,
+        _: &ElectionParams,
+        _: u8,
+        _: &[u8],
+        _: &Ciphertext,
+        _: &Digest,
+        _: &ComplaintClaim,
+        _: &[u8],
+    ) -> Result<(), ComplaintError> {
+        Ok(())
+    }
+}
+
+/// AC3: a live verified election with logged, quarantined and rejected packages and stored
+/// complaints: no explorer answer holds any of their ciphertexts, hex in either case or raw,
+/// while the hub still stores them. Complaints of quarantine-only packages are not listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_explorer_answer_holds_a_ciphertext() {
+    let c = Cluster::start("explorer_private", 4, |cfg| {
+        cfg.validator = Some(Arc::new(AnyProof));
+        cfg.complaint_verifier = Some(Arc::new(AnyComplaint));
+        cfg.timeouts.ack_timeout = sc(Duration::from_secs(30));
+        cfg.timeouts.nack_grace = sc(Duration::from_secs(20));
+    })
+    .await;
+    for w in &c.wardens {
+        w.set_behavior(|b| b.report = false);
+    }
+    let mut org = Org::new(321, &ElectionSpec::new(4, 2, 3, 1, 8));
+    org.params.flags |= FLAG_VERIFIED;
+    let vks = c.ready(&mut org).await;
+    let mut ballot = |v: usize| {
+        let mut e = org.ballot(&vks, v, &[1]);
+        e.validity_proof = Some(vec![1]);
+        e
+    };
+    let b: Vec<BallotEnvelope> = (0..4).map(&mut ballot).collect();
+    let path = routes::batches(&org.eid());
+    let _: BatchCommittedResponse = c.http.post_ok(&path, &org.batch(b[..2].to_vec())).await;
+    let held: Vec<Digest> = b[2..].iter().map(|e| org.digest(e)).collect();
+    for w in &c.wardens[..2] {
+        let held = held.clone();
+        w.set_behavior(|x| x.nack = held);
+    }
+    let (s, _) = c
+        .http
+        .post(&path, encode(&org.batch(b[2..].to_vec())).unwrap())
+        .await;
+    assert_ne!(s, 200, "both held");
+    for w in &c.wardens[..2] {
+        w.set_behavior(|x| x.nack = Vec::new());
+    }
+    // Warden 1 rejects package 3 and complains about logged package 0.
+    let blob =
+        |e: &BallotEnvelope| encode_complaint(&ComplaintClaim::Malformed, &org.ct(e, 1), &[7]);
+    for e in [&b[3], &b[0]] {
+        let up = upload(org.eid(), 1, org.digest(e), blob(e));
+        assert_eq!(c.wardens[0].send_initiated(up).await, Some(HubToWarden::Ok));
+    }
+    let status = |e: &BallotEnvelope| {
+        let path = routes::package(&org.eid(), &org.digest(e));
+        let http = c.http.clone();
+        async move { decode::<wardens_protocol::wire::PackageStatus>(&http.get(&path).await.1) }
+    };
+    assert!(matches!(
+        status(&b[3]).await,
+        Ok(wardens_protocol::wire::PackageStatus::Rejected { .. })
+    ));
+
+    let ex = Explorer::new(c.addr()).await;
+    let id = hex32(&org.eid());
+    let e = format!("/elections/{id}");
+    let d: Vec<String> = b.iter().map(|x| hex32(&org.digest(x))).collect();
+    let mut answers: Vec<(&str, String)> = vec![
+        (ROUTES[0], "/info".into()),
+        (ROUTES[1], "/elections".into()),
+        (ROUTES[2], e.clone()),
+        (ROUTES[3], format!("{e}/batches")),
+        (ROUTES[4], format!("{e}/batches/0")),
+        (ROUTES[5], format!("{e}/batches/0/ballots")),
+        (ROUTES[7], format!("{e}/result")),
+        (ROUTES[8], format!("{e}/exclusions")),
+        (ROUTES[9], format!("{e}/complaints")),
+        (ROUTES[10], "/wardens".into()),
+        (ROUTES[11], format!("/search?q={id}")),
+    ];
+    for x in &d {
+        answers.push((ROUTES[6], format!("{e}/ballots/{x}")));
+        answers.push((ROUTES[11], format!("/search?q={id}/{x}")));
+    }
+    let mut bodies = Vec::new();
+    for (route, path) in &answers {
+        let a = ex.get(route, path).await;
+        assert_eq!(a.status, 200, "{path}: {}", a.body);
+        bodies.push((path.clone(), a.raw, a.body));
+    }
+    let doc = ex.raw("/openapi.json").await;
+    bodies.push(("/openapi.json".into(), doc.raw, doc.body));
+    let covered: BTreeSet<&str> = answers
+        .iter()
+        .map(|(r, _)| *r)
+        .chain([ROUTES[12]])
+        .collect();
+    assert_eq!(
+        covered,
+        ROUTES.iter().copied().collect(),
+        "every route is scanned"
+    );
+
+    // The ciphertexts are live in the hub's store while none is served.
+    let db = rusqlite::Connection::open(c.dir.join("hub.db")).unwrap();
+    let stored: i64 = db
+        .query_row(
+            "SELECT count(*) FROM cts WHERE election_id = ?1",
+            [org.eid().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(stored >= 8, "{stored} ciphertexts stored");
+    let cts: Vec<Vec<u8>> = b
+        .iter()
+        .flat_map(|x| (1..=4u8).map(|i| org.ct(x, i).as_bytes().to_vec()))
+        .collect();
+    for (path, raw, _) in &bodies {
+        let text = String::from_utf8_lossy(raw);
+        for ct in &cts {
+            let lower: String = ct.iter().map(|x| format!("{x:02x}")).collect();
+            assert!(
+                !text.contains(&lower) && !text.contains(&lower.to_uppercase()),
+                "{path}"
+            );
+            assert!(!raw.windows(ct.len()).any(|w| w == ct.as_slice()), "{path}");
+        }
+    }
+
+    // What the statuses and lists show.
+    let get = |path: &str| bodies.iter().find(|(p, _, _)| p == path).unwrap().2.clone();
+    assert_eq!(get(&format!("{e}/ballots/{}", d[0]))["status"], "logged");
+    assert_eq!(
+        get(&format!("{e}/ballots/{}", d[2]))["status"],
+        "quarantined"
+    );
+    let rejected = get(&format!("{e}/ballots/{}", d[3]));
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["rejectedBy"], 1);
+    assert_eq!(
+        rejected["complaintProofDigest"],
+        hex32(&complaint_digest(&blob(&b[3])))
+    );
+    let complaints = get(&format!("{e}/complaints"));
+    assert_eq!(
+        complaints["complaints"],
+        serde_json::json!([{
+            "index": 1,
+            "pkgDigest": d[0],
+            "proofDigest": hex32(&complaint_digest(&blob(&b[0]))),
+            "kind": "malformed",
+            "packageStatus": "logged",
+        }])
+    );
+    let detail = get(&e);
+    assert_eq!(
+        (
+            detail["quarantinedCount"].as_u64(),
+            detail["complaintCount"].as_u64()
+        ),
+        (Some(1), Some(1))
+    );
+    for x in &d[2..] {
+        let hits = get(&format!("/search?q={id}/{x}"))["hits"].clone();
+        assert_eq!(
+            hits[1]["type"], "ballot",
+            "a held or rejected receipt is found"
+        );
+    }
+    let result = get(&format!("{e}/result"));
+    assert!(result["tally"].is_null() && result["excludedCount"].is_null());
+    c.kill().await;
 }

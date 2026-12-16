@@ -1,0 +1,2339 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Wardens hub explorer API",
+    "description": "Read-only JSON views of a wardens hub's public data. Every value is reported by the hub; only the SDK's verifier checks it.",
+    "license": {
+      "name": "BUSL-1.1"
+    },
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/explorer/v1/elections": {
+      "get": {
+        "tags": [
+          "elections"
+        ],
+        "operationId": "elections",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "description": "0-based page (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Items per page (default 20)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Only elections in this state",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/StateName"
+            }
+          },
+          {
+            "name": "organizer",
+            "in": "query",
+            "description": "Only elections of this organizer key (hex)",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{3904}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Newest first; pages are live, not snapshots",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ElectionsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad, unknown, repeated or empty parameter (4000, 4001, 4002)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Page past the last one (4043)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030); retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/elections/{electionId}": {
+      "get": {
+        "tags": [
+          "elections"
+        ],
+        "operationId": "election",
+        "parameters": [
+          {
+            "name": "electionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The election with its params and committee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ElectionDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002) or a query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Election not found (4040)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030); retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/elections/{electionId}/ballots/{pkgDigest}": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "operationId": "ballot",
+        "parameters": [
+          {
+            "name": "electionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "pkgDigest",
+            "in": "path",
+            "description": "A receipt: the package digest",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What became of the package, as the hub reports it; `unknown` for a digest this election does not know",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BallotStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id or digest (4002) or a query parameter (4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Election not found (4040)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030); retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/elections/{electionId}/batches": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "operationId": "batches",
+        "parameters": [
+          {
+            "name": "electionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "0-based page (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Items per page (default 20)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The log entries, by batch number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchesPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002) or a bad parameter (4000, 4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Election not found (4040) or page past the last one (4043)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030); retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/elections/{electionId}/batches/{batchNo}": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "operationId": "batch",
+        "parameters": [
+          {
+            "name": "electionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "batchNo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The log entry with its certificate's signers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002), batch number (4000) or a query parameter (4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Election (4040) or batch (4041) not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030); retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/elections/{electionId}/batches/{batchNo}/ballots": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "operationId": "ballots",
+        "parameters": [
+          {
+            "name": "electionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "batchNo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "0-based page (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Items per page (default 20)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The batch's packages by position",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BallotsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002), batch number or parameter (4000, 4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Election (4040) or batch (4041) not found, or page past the last one (4043)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030); retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/elections/{electionId}/complaints": {
+      "get": {
+        "tags": [
+          "tally"
+        ],
+        "operationId": "complaints",
+        "parameters": [
+          {
+            "name": "electionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "0-based page (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Items per page (default 20)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Complaints against logged packages, by warden index then package",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComplaintsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002) or a bad parameter (4000, 4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Election not found (4040) or page past the last one (4043)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030); retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/elections/{electionId}/exclusions": {
+      "get": {
+        "tags": [
+          "tally"
+        ],
+        "operationId": "exclusions",
+        "parameters": [
+          {
+            "name": "electionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "0-based page (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Items per page (default 20)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The excluded package digests, ascending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExclusionsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002) or a bad parameter (4000, 4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Election not found (4040) or page past the last one (4043)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030); retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/elections/{electionId}/result": {
+      "get": {
+        "tags": [
+          "tally"
+        ],
+        "operationId": "result",
+        "parameters": [
+          {
+            "name": "electionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tally, partials, abstains, exclusion set and freeze, as stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002) or a query parameter (4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Election not found (4040)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030); retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/info": {
+      "get": {
+        "tags": [
+          "hub"
+        ],
+        "operationId": "info",
+        "responses": {
+          "200": {
+            "description": "Versions, mode and counts of this hub",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Info"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A query parameter was given",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy; retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "hub"
+        ],
+        "operationId": "openapi_json",
+        "responses": {
+          "200": {
+            "description": "This document",
+            "content": {
+              "application/json": {}
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/search": {
+      "get": {
+        "tags": [
+          "hub"
+        ],
+        "operationId": "search",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "An election id, or `<electionId>/<pkgDigest>`",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}(/(0[xX])?[0-9a-fA-F]{64})?$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The election if it exists, then the package if this election knows it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or malformed `q` (4000, 4002) or another parameter (4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030); retry after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/wardens": {
+      "get": {
+        "tags": [
+          "hub"
+        ],
+        "operationId": "wardens",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "description": "0-based page (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Items per page (default 20)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 100,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The hub's warden registry, ascending id; informational, never a trust anchor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WardensPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad, unknown, repeated or empty parameter (4000, 4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Page past the last one (4043)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AbstainEntry": {
+        "type": "object",
+        "description": "A warden's signed abstention.",
+        "required": [
+          "index"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 16,
+            "minimum": 1
+          }
+        }
+      },
+      "BallotStatus": {
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/LoggedBallot"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "logged"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "description": "Held in quarantine (verified elections); nothing more is served.",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "quarantined"
+                ]
+              }
+            }
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RejectedBallot"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "rejected"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "description": "Not a package this election logged, holds or rejected.",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "unknown"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "`GET /elections/{electionId}/ballots/{pkgDigest}`: what became of a receipt, as the hub\nreports it."
+      },
+      "BallotsPage": {
+        "type": "object",
+        "description": "`GET /elections/{electionId}/batches/{batchNo}/ballots`.",
+        "required": [
+          "ballots",
+          "pagination"
+        ],
+        "properties": {
+          "ballots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BatchBallot"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          }
+        }
+      },
+      "Batch": {
+        "type": "object",
+        "description": "A log entry.",
+        "required": [
+          "batchNo",
+          "prevHead",
+          "dB",
+          "k",
+          "logHead",
+          "signerCount"
+        ],
+        "properties": {
+          "batchNo": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "dB": {
+            "$ref": "#/components/schemas/Hex32",
+            "description": "`D_b`, the batch digest the custody acks sign."
+          },
+          "k": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Packages in the batch.",
+            "maximum": 4096,
+            "minimum": 1
+          },
+          "logHead": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "prevHead": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "signerCount": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Acks in the custody certificate.",
+            "maximum": 16,
+            "minimum": 1
+          }
+        }
+      },
+      "BatchBallot": {
+        "type": "object",
+        "description": "A logged package of a batch. The flags are the hub's current view, not a verification.",
+        "required": [
+          "position",
+          "pkgDigest",
+          "voterId",
+          "castAt",
+          "sizeBytes",
+          "superseded",
+          "excluded",
+          "counted"
+        ],
+        "properties": {
+          "castAt": {
+            "$ref": "#/components/schemas/Time",
+            "description": "The voter-signed cast time."
+          },
+          "counted": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "In the counted set (final for its voter, not excluded); `null` before `finished`."
+          },
+          "excluded": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "In the exclusion set; `null` before it exists."
+          },
+          "pkgDigest": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "position": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Length of the stored public package (no proof, no delivery ciphertext).",
+            "minimum": 0
+          },
+          "superseded": {
+            "type": "boolean",
+            "description": "Another logged package of this voter ranks higher by `(castAt, batchNo, position)`."
+          },
+          "voterId": {
+            "$ref": "#/components/schemas/Hex32"
+          }
+        }
+      },
+      "BatchDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Batch"
+          },
+          {
+            "type": "object",
+            "required": [
+              "signerIndices"
+            ],
+            "properties": {
+              "signerIndices": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Committee indices of the certificate's acks, in its order."
+              }
+            }
+          }
+        ],
+        "description": "`GET /elections/{electionId}/batches/{batchNo}`."
+      },
+      "BatchesPage": {
+        "type": "object",
+        "description": "`GET /elections/{electionId}/batches`.",
+        "required": [
+          "batches",
+          "pagination"
+        ],
+        "properties": {
+          "batches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Batch"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          }
+        }
+      },
+      "CensusEligibility": {
+        "type": "object",
+        "description": "A census election's eligibility.",
+        "required": [
+          "root",
+          "size"
+        ],
+        "properties": {
+          "root": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 1000000,
+            "minimum": 1
+          }
+        }
+      },
+      "CommitteeMember": {
+        "type": "object",
+        "description": "A committee member.",
+        "required": [
+          "index",
+          "wardenId",
+          "displayName"
+        ],
+        "properties": {
+          "displayName": {
+            "type": "string",
+            "description": "The hub registry's name; empty for a warden no longer registered."
+          },
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 16,
+            "minimum": 1
+          },
+          "wardenId": {
+            "$ref": "#/components/schemas/Hex32"
+          }
+        }
+      },
+      "Complaint": {
+        "type": "object",
+        "description": "A stored complaint against a logged package (the proof is not served).",
+        "required": [
+          "index",
+          "pkgDigest",
+          "proofDigest",
+          "kind",
+          "packageStatus"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 16,
+            "minimum": 1
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ComplaintKind"
+          },
+          "packageStatus": {
+            "$ref": "#/components/schemas/ComplaintPackageStatus"
+          },
+          "pkgDigest": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "proofDigest": {
+            "$ref": "#/components/schemas/Hex32",
+            "description": "`H(\"complaint-proof\", proof)`."
+          }
+        }
+      },
+      "ComplaintKind": {
+        "type": "string",
+        "enum": [
+          "seed",
+          "malformed"
+        ]
+      },
+      "ComplaintPackageStatus": {
+        "type": "string",
+        "enum": [
+          "logged",
+          "excluded"
+        ]
+      },
+      "ComplaintsPage": {
+        "type": "object",
+        "description": "`GET /elections/{electionId}/complaints`: complaints of quarantine-only packages are not\nlisted.",
+        "required": [
+          "complaints",
+          "pagination"
+        ],
+        "properties": {
+          "complaints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Complaint"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          }
+        }
+      },
+      "ConsistencyName": {
+        "type": "string",
+        "enum": [
+          "consistent",
+          "no_cross_check"
+        ]
+      },
+      "CspEligibility": {
+        "type": "object",
+        "description": "A CSP election's eligibility.",
+        "required": [
+          "cspPk",
+          "maxVoters"
+        ],
+        "properties": {
+          "cspPk": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "maxVoters": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "Decimal": {
+        "type": "string",
+        "description": "A protocol u64 as a canonical decimal string (no sign, exponent or leading zero), exact\nbeyond 2^53.",
+        "example": "76861433640456465",
+        "pattern": "^(0|[1-9][0-9]*)$"
+      },
+      "ElectionDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ElectionSummary"
+          },
+          {
+            "type": "object",
+            "required": [
+              "params",
+              "paramsHex",
+              "failure",
+              "committee",
+              "keySetDigest",
+              "logHead",
+              "manifestHead",
+              "quarantinedCount",
+              "excludedCount",
+              "complaintCount"
+            ],
+            "properties": {
+              "committee": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/CommitteeMember"
+                }
+              },
+              "complaintCount": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Stored complaints against logged packages.",
+                "minimum": 0
+              },
+              "excludedCount": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "`null` before the exclusion set exists.",
+                "minimum": 0
+              },
+              "failure": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Failure"
+                  }
+                ]
+              },
+              "keySetDigest": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Hex32",
+                    "description": "Set once the key ceremony completed."
+                  }
+                ]
+              },
+              "logHead": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Hex32",
+                    "description": "The log head (the genesis head before any batch); `null` before the key ceremony."
+                  }
+                ]
+              },
+              "manifestHead": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Hex32",
+                    "description": "Set once the election is closed."
+                  }
+                ]
+              },
+              "params": {
+                "$ref": "#/components/schemas/Params"
+              },
+              "paramsHex": {
+                "$ref": "#/components/schemas/HexBytes",
+                "description": "The canonical params bytes the organizer signed."
+              },
+              "quarantinedCount": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Packages held in quarantine now (verified elections).",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "`GET /elections/{electionId}`."
+      },
+      "ElectionSummary": {
+        "type": "object",
+        "description": "One election of the list.",
+        "required": [
+          "electionId",
+          "state",
+          "start",
+          "end",
+          "nu",
+          "theta",
+          "quorumQ",
+          "numFields",
+          "maxValue",
+          "eligibility",
+          "verified",
+          "organizerPk",
+          "batchCount",
+          "ballotCount",
+          "voterCount"
+        ],
+        "properties": {
+          "ballotCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Logged packages, superseded and excluded ones included (`SUM(k)` over the batches).",
+            "minimum": 0
+          },
+          "batchCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Committed batches.",
+            "minimum": 0
+          },
+          "electionId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "eligibility": {
+            "$ref": "#/components/schemas/EligibilityKind"
+          },
+          "end": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "maxValue": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "nu": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 16,
+            "minimum": 1
+          },
+          "numFields": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 64,
+            "minimum": 1
+          },
+          "organizerPk": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "quorumQ": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 16,
+            "minimum": 1
+          },
+          "start": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "state": {
+            "$ref": "#/components/schemas/StateName"
+          },
+          "theta": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 16,
+            "minimum": 1
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "The params' verified flag (ballot and complaint proofs)."
+          },
+          "voterCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Distinct voters in the log.",
+            "minimum": 0
+          }
+        }
+      },
+      "ElectionsPage": {
+        "type": "object",
+        "description": "`GET /elections`.",
+        "required": [
+          "elections",
+          "pagination"
+        ],
+        "properties": {
+          "elections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ElectionSummary"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          }
+        }
+      },
+      "EligibilityKind": {
+        "type": "string",
+        "enum": [
+          "census",
+          "csp"
+        ]
+      },
+      "EligibilityParams": {
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CensusEligibility"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "census"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CspEligibility"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "csp"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "description": "Who may vote."
+      },
+      "ErrorBody": {
+        "type": "object",
+        "description": "The JSON body of every explorer error.",
+        "required": [
+          "error",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "4000 bad parameter, 4001 unknown parameter, 4002 malformed hex, 4040 election not found,\n4041 batch not found, 4043 page not found, 4044 route not found, 4050 method not allowed,\n5000 internal, 5030 busy (retry after `Retry-After` seconds).",
+            "example": 4043,
+            "maximum": 5999,
+            "minimum": 4000
+          },
+          "error": {
+            "type": "string",
+            "description": "What went wrong, for people; clients match on `code`.",
+            "example": "page 7 is past the last page, 2"
+          }
+        }
+      },
+      "Exclusion": {
+        "type": "object",
+        "description": "An excluded package.",
+        "required": [
+          "pkgDigest"
+        ],
+        "properties": {
+          "pkgDigest": {
+            "$ref": "#/components/schemas/Hex32"
+          }
+        }
+      },
+      "ExclusionsPage": {
+        "type": "object",
+        "description": "`GET /elections/{electionId}/exclusions`: empty before the exclusion set exists.",
+        "required": [
+          "exclusions",
+          "pagination"
+        ],
+        "properties": {
+          "exclusions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Exclusion"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          }
+        }
+      },
+      "Failure": {
+        "type": "string",
+        "description": "Why a failed election failed.",
+        "enum": [
+          "ceremony_timeout",
+          "tally_timeout",
+          "inconsistent"
+        ]
+      },
+      "FreezeView": {
+        "type": "object",
+        "description": "The freeze of a verified election.",
+        "required": [
+          "countedSetDigest",
+          "sumsDigest",
+          "readyIndices",
+          "ackIndices",
+          "certified"
+        ],
+        "properties": {
+          "ackIndices": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Committee indices whose freeze acks are stored."
+          },
+          "certified": {
+            "type": "boolean",
+            "description": "The freeze certificate is complete."
+          },
+          "countedSetDigest": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "readyIndices": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Committee indices of the frozen Ready messages."
+          },
+          "sumsDigest": {
+            "$ref": "#/components/schemas/Hex32"
+          }
+        }
+      },
+      "Hex32": {
+        "type": "string",
+        "description": "A 32-byte id or digest, lowercase hex.",
+        "example": "3f1c9a0b5e2d4c6f8a7b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f",
+        "pattern": "^[0-9a-f]{64}$"
+      },
+      "HexBytes": {
+        "type": "string",
+        "description": "Bytes of any length, lowercase hex.",
+        "example": "0a1b2c",
+        "pattern": "^([0-9a-f]{2})*$"
+      },
+      "HitKind": {
+        "type": "string",
+        "enum": [
+          "election",
+          "ballot"
+        ]
+      },
+      "Info": {
+        "type": "object",
+        "description": "`GET /info`.",
+        "required": [
+          "protocolVersion",
+          "envelopeVersion",
+          "hubSchemaVersion",
+          "verified",
+          "wardens",
+          "wardensConnected",
+          "elections"
+        ],
+        "properties": {
+          "elections": {
+            "$ref": "#/components/schemas/StateCounts"
+          },
+          "envelopeVersion": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The ballot envelope format version.",
+            "example": 2,
+            "minimum": 0
+          },
+          "hubSchemaVersion": {
+            "type": "integer",
+            "format": "int32",
+            "example": 16,
+            "minimum": 0
+          },
+          "protocolVersion": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The hub-warden session protocol version.",
+            "example": 10,
+            "minimum": 0
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "This hub has a ballot validator, so it serves verified elections only."
+          },
+          "wardens": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Registered wardens.",
+            "minimum": 0
+          },
+          "wardensConnected": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Registered wardens with an open session now.",
+            "minimum": 0
+          }
+        }
+      },
+      "LoggedBallot": {
+        "type": "object",
+        "description": "A logged package, with its public header and the per-warden ciphertext digests.",
+        "required": [
+          "batchNo",
+          "position",
+          "voterId",
+          "castAt",
+          "sizeBytes",
+          "version",
+          "nonce",
+          "weight",
+          "cds",
+          "superseded",
+          "excluded",
+          "counted"
+        ],
+        "properties": {
+          "batchNo": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "castAt": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "cds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Hex32"
+            },
+            "description": "`cd_i = H(\"kem-ct\", ct_i)` of committee index `i`, entry `i - 1`."
+          },
+          "counted": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "excluded": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "nonce": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "position": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "superseded": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The package format version.",
+            "minimum": 0
+          },
+          "voterId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "weight": {
+            "$ref": "#/components/schemas/Decimal",
+            "description": "The eligibility weight the voter signed."
+          }
+        }
+      },
+      "Pagination": {
+        "type": "object",
+        "description": "vocdoni-node's pagination: pages are 0-based, `lastPage` is 0 for an empty list.",
+        "required": [
+          "totalItems",
+          "previousPage",
+          "currentPage",
+          "nextPage",
+          "lastPage"
+        ],
+        "properties": {
+          "currentPage": {
+            "type": "integer",
+            "format": "int64",
+            "example": 1,
+            "minimum": 0
+          },
+          "lastPage": {
+            "type": "integer",
+            "format": "int64",
+            "example": 2,
+            "minimum": 0
+          },
+          "nextPage": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "example": 2,
+            "minimum": 0
+          },
+          "previousPage": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "example": 0,
+            "minimum": 0
+          },
+          "totalItems": {
+            "type": "integer",
+            "format": "int64",
+            "example": 42,
+            "minimum": 0
+          }
+        }
+      },
+      "Params": {
+        "type": "object",
+        "description": "Every field of the organizer-signed `ElectionParams`.",
+        "required": [
+          "version",
+          "electionId",
+          "organizerNonce",
+          "nu",
+          "theta",
+          "quorumQ",
+          "numFields",
+          "maxValue",
+          "start",
+          "end",
+          "flags",
+          "organizerPk",
+          "eligibility",
+          "ballotRules",
+          "committee"
+        ],
+        "properties": {
+          "ballotRules": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "committee": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Hex32"
+            },
+            "description": "Warden ids; committee index `i` is entry `i - 1`."
+          },
+          "electionId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "eligibility": {
+            "$ref": "#/components/schemas/EligibilityParams"
+          },
+          "end": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "flags": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "maxValue": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "nu": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "numFields": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "organizerNonce": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "organizerPk": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "quorumQ": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "start": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "theta": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "Partial": {
+        "type": "object",
+        "description": "A warden's partial result.",
+        "required": [
+          "index",
+          "sums",
+          "countedSetDigest"
+        ],
+        "properties": {
+          "countedSetDigest": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "index": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 16,
+            "minimum": 1
+          },
+          "sums": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Decimal"
+            },
+            "description": "Its share of each field's sum."
+          }
+        }
+      },
+      "RejectedBallot": {
+        "type": "object",
+        "description": "A held package rejected for good by a warden's valid complaint (the proof is not served).",
+        "required": [
+          "rejectedBy",
+          "complaintProofDigest"
+        ],
+        "properties": {
+          "complaintProofDigest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Hex32",
+                "description": "`H(\"complaint-proof\", proof)` of the rejecting complaint."
+              }
+            ]
+          },
+          "rejectedBy": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 16,
+            "minimum": 1
+          }
+        }
+      },
+      "ResultView": {
+        "type": "object",
+        "description": "`GET /elections/{electionId}/result`.",
+        "required": [
+          "state",
+          "failure",
+          "tally",
+          "consistency",
+          "partials",
+          "abstains",
+          "excludedCount",
+          "exclusionDigest",
+          "freeze"
+        ],
+        "properties": {
+          "abstains": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AbstainEntry"
+            }
+          },
+          "consistency": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ConsistencyName"
+              }
+            ]
+          },
+          "excludedCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`null` before the exclusion set exists.",
+            "minimum": 0
+          },
+          "exclusionDigest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Hex32"
+              }
+            ]
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Failure"
+              }
+            ]
+          },
+          "freeze": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FreezeView",
+                "description": "Verified elections, once frozen."
+              }
+            ]
+          },
+          "partials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Partial"
+            }
+          },
+          "state": {
+            "$ref": "#/components/schemas/StateName"
+          },
+          "tally": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/Decimal"
+            },
+            "description": "Per field, once `finished`."
+          }
+        }
+      },
+      "SearchHit": {
+        "type": "object",
+        "description": "A search hit: an election, or a package known to this election (logged, quarantined or\nrejected).",
+        "required": [
+          "type",
+          "electionId"
+        ],
+        "properties": {
+          "electionId": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "pkgDigest": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Hex32"
+              }
+            ]
+          },
+          "type": {
+            "$ref": "#/components/schemas/HitKind"
+          }
+        }
+      },
+      "SearchResult": {
+        "type": "object",
+        "description": "`GET /search`.",
+        "required": [
+          "hits"
+        ],
+        "properties": {
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            }
+          }
+        }
+      },
+      "StateCounts": {
+        "type": "object",
+        "description": "Elections per state.",
+        "required": [
+          "keyCeremony",
+          "ready",
+          "closing",
+          "tallying",
+          "finished",
+          "failed"
+        ],
+        "properties": {
+          "closing": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "finished": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "keyCeremony": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "ready": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "tallying": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "StateName": {
+        "type": "string",
+        "description": "An election's state; `failed` is any failure (see `failure`).",
+        "enum": [
+          "key_ceremony",
+          "ready",
+          "closing",
+          "tallying",
+          "finished",
+          "failed"
+        ]
+      },
+      "Time": {
+        "type": "string",
+        "format": "date-time",
+        "description": "A signed time (unix seconds) as RFC 3339 UTC, second precision.",
+        "example": "2026-12-16T10:00:00Z"
+      },
+      "Warden": {
+        "type": "object",
+        "description": "A registered warden; informational, never a trust anchor.",
+        "required": [
+          "wardenId",
+          "slhPk",
+          "displayName",
+          "connected"
+        ],
+        "properties": {
+          "connected": {
+            "type": "boolean"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "slhPk": {
+            "$ref": "#/components/schemas/HexBytes"
+          },
+          "wardenId": {
+            "$ref": "#/components/schemas/Hex32"
+          }
+        }
+      },
+      "WardensPage": {
+        "type": "object",
+        "description": "`GET /wardens`.",
+        "required": [
+          "wardens",
+          "pagination"
+        ],
+        "properties": {
+          "pagination": {
+            "$ref": "#/components/schemas/Pagination"
+          },
+          "wardens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Warden"
+            }
+          }
+        }
+      }
+    }
+  }
+}
