@@ -410,6 +410,11 @@ impl Cluster {
         self.organizer = Arc::new(Organizer::new(organizer_sk(), self.client.clone()));
     }
 
+    /// Tampered catch-up ciphertext answers the hub has served so far.
+    pub fn tampered_served(&self) -> u64 {
+        self.hub.as_ref().expect("hub running").tampered_served()
+    }
+
     /// Resolves once a hub crash point fired.
     pub async fn wait_hub_crashed(&self, timeout: Duration) {
         let hub = self.hub.as_ref().expect("hub running");

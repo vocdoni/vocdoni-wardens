@@ -352,8 +352,14 @@ async fn tampered_catch_up(
     c.submit(&e, ballots).await;
     c.restart_warden(n).await;
     c.wait_connected(&[n], CONNECT_TIMEOUT).await;
-    // A few reconciliation polls (1 s each) fetch and refuse the tampered answer.
-    tokio::time::sleep(sc(Duration::from_secs(4))).await;
+    // The reconciliation poll fetches the tampered answer; then the victim refuses (or stores) it.
+    wait_until(
+        "a tampered catch-up answer served",
+        sc(Duration::from_secs(30)),
+        || async { (c.tampered_served() > 0).then_some(()) },
+    )
+    .await;
+    tokio::time::sleep(sc(Duration::from_secs(2))).await;
     let before_close: Vec<String> = {
         let db = c.warden_db(n);
         let mut q = db.prepare("SELECT status FROM packages").unwrap();

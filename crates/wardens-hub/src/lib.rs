@@ -151,6 +151,9 @@ pub struct AppInner {
     /// Commitment sums built by every worker of this hub instance.
     #[cfg(feature = "test-hooks")]
     pub(crate) sums_built: std::sync::atomic::AtomicU64,
+    /// Tampered catch-up ciphertext answers served (`tamper_catch_up_cts`).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) tampered_served: std::sync::atomic::AtomicU64,
 }
 
 /// Shared state of the axum router, sessions and workers.
@@ -350,6 +353,8 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         crashed: watch::channel(false).0,
         #[cfg(feature = "test-hooks")]
         sums_built: std::sync::atomic::AtomicU64::new(0),
+        #[cfg(feature = "test-hooks")]
+        tampered_served: std::sync::atomic::AtomicU64::new(0),
     }));
     // Register every recovered worker before the server accepts a session: a warden that
     // connects is then announced to its elections (`notify_connected`), so a `KeyCeremony`
@@ -470,6 +475,12 @@ impl HubHandle {
     #[cfg(feature = "test-hooks")]
     pub fn sums_built(&self) -> u64 {
         self.app.sums_built.load(Ordering::SeqCst)
+    }
+
+    /// How many tampered catch-up ciphertext answers this hub served.
+    #[cfg(feature = "test-hooks")]
+    pub fn tampered_served(&self) -> u64 {
+        self.app.tampered_served.load(Ordering::SeqCst)
     }
 }
 

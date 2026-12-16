@@ -1076,7 +1076,10 @@ async fn fetch_ciphertexts(
         Ok(OwnCts::Found(cts)) => {
             #[cfg(feature = "test-hooks")]
             let cts = match app.config.tamper_catch_up_cts {
-                Some(t) => crate::hooks::tamper_catch_up(t, cts),
+                Some(t) => {
+                    app.tampered_served.fetch_add(1, Ordering::SeqCst);
+                    crate::hooks::tamper_catch_up(t, cts)
+                }
                 None => cts,
             };
             HubToWarden::Ciphertexts {
