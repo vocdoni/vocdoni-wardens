@@ -52,7 +52,7 @@ No individual ballot is ever decrypted. vocdoni-wardens belongs to this family.
 
 | Protocol | Privacy holds if | Validity proof | Size per ballot | Voter time | Verify | Tally extra per ballot | Proof model | Built |
 |---|---|---|---|---|---|---|---|---|
-| **vocdoni-wardens** | fewer than θ of ν wardens collude (2 of 5, 8 of 16) | exact (STARK) | ≈658 KB (8 fields), ≈645 KB (yes/no) at 5 wardens; ≈808 KB at 16 | 155 ms native, 281 ms WASM (5 wardens); 505 ms native at 16 | 2.3 ms (2.8 ms at 16) | none; one ≈26 KB opening per warden per election | classical, ≈100-bit per proof; no system theorem | full prototype, unaudited; 20,000 verified voters, 10⁶ unverified |
+| **vocdoni-wardens** | fewer than θ of ν wardens collude (2 of 5, 8 of 16) | exact (STARK) | ≈658 KB (8 fields), ≈645 KB (yes/no) at 5 wardens; ≈808 KB at 16 (upload; the public record is 5.3 KB smaller at 5 wardens and 16.9 KB at 16) | 155 ms native, 281 ms WASM (5 wardens); 505 ms native at 16 | 2.3 ms (2.8 ms at 16) | none; one ≈26 KB opening per warden per election | classical, ≈100-bit per proof; no system theorem | full prototype, unaudited; 20,000 verified voters, 10⁶ unverified |
 | **T-EVOLVE** (ePrint 2026/2500) | fewer than t of n authorities | relaxed (lattice Σ) | ≈187–205 KB at 10⁶ capacity (estimate for this comparison, with its ciphertexts) | 24–47 ms (10⁴ capacity) | 7.7–10.8 ms | ≈28–34 KiB published per ballot per authority (10⁴ to 10⁶ capacity) | classical ROM, not tight | ballot and aggregation in C; no encryption, signatures or complaints |
 | **PQKryvos** (PoPETs 2026) | one honest tallier (all talliers for hidden tally) | exact (Ligero) | up to ≈1 MB (652 KiB measured by others) | 1.5 s yes/no, 35 s IRV-7 | up to 30 s across circuits; no yes/no figure given | none | QROM claimed for Ligero | proof circuits only |
 | **Epoque** (EuroS&P 2021) | one honest trustee, honest devices | relaxed (from EVOLVE) | not measured | not measured | not measured | as EVOLVE | protocol theorems, honest board | IBE only; **inherits EVOLVE's broken parameters** |
@@ -230,7 +230,7 @@ so nobody can check the tally against a sum of commitments. Instead:
 
 **Record, sequencers, audit and revoting:**
 - **Public record.** DAVINCI v3-PQ publishes about 6.3 KB per ballot; vocdoni-wardens publishes
-  ≈658 KB. Its 196 KB ballot proof is never published.
+  ≈653 KB. Its 196 KB ballot proof is never published.
 - **Permissionless sequencers.** Several sequencers can accept ballots, so a voter can route
   around a censoring one. vocdoni-wardens has a single hub.
 - **A normative Benaloh cast-as-intended audit.**
@@ -303,8 +303,12 @@ vocdoni-wardens does none of the following.
   - There is no cast-as-intended check, which Epoque and ABGST21 have with return codes
     (issue #4).
   - There is no tally hiding, which PQKryvos has.
-- **Long-term privacy.** None, which is true of every PQ protocol here. Issues #1 and #2 would
-  make vocdoni-wardens the first in this list to offer it toward the public.
+- **Long-term privacy.** None, which is true of every PQ protocol here.
+  - The public log no longer carries the ML-KEM ciphertexts, only a 32-byte hash of each (issue
+    #1). Privacy toward the public archive therefore no longer depends on ML-KEM, only on
+    hint-MLWE and the hash functions.
+  - The commitments are still only computationally hiding, so everlasting privacy stays Low.
+    Statistically hiding commitments (issue #2) are the remaining step.
 
 ## Scorecard
 
@@ -410,6 +414,14 @@ Astra.
 For DAVINCI v3-PQ the two independent scorings matched on 24 of 30 cells (69.7 from Fable,
 67.3 from Astra). The six differences were settled by the precedents already set for the
 other protocols, and both experts agreed to every cell.
+
+After the ML-KEM ciphertexts were taken off the public log (issue #1), both experts re-scored
+the vocdoni-wardens column independently. Neither changed a cell, so the score stays 67.0:
+- **Everlasting privacy.** The gain falls short of Medium, because the commitments stay only
+  computationally hiding.
+- **Availability and decentralization.** A warden that missed a batch can now get its
+  ciphertexts only from the hub. That fits the existing Medium levels.
+- **Sizes.** The savings stay inside the same bands.
 
 ### Decisions taken during scoring
 
@@ -666,8 +678,10 @@ published theorems would put Karuta or T-EVOLVE first. The category scores show 
 
 - **Cast-as-intended (#4).** A Benaloh audit that holds against a malicious device moves V1 from
   None to High: +6.0.
-- **Long-term privacy (#1 and #2).** Taking ciphertexts off the public log and making the
-  commitments statistically hiding moves P4 from Low to Medium or High: +1.3 to +2.7.
+- **Long-term privacy (#2).** The ciphertexts are already off the public log (#1). Making the
+  commitments statistically hiding moves P4 from Low to Medium or High: +1.3 to +2.7. Medium
+  also needs the ciphertext hashes and the ballot proofs to hide the vote against an unbounded
+  adversary, which has not been checked.
 - **Unlinkable credentials (#3).** Moves P2 from Low to High: +2.0.
 - **A protocol-level proof (#5 and beyond).** Moves Q3 from Medium to High: +1.7.
 - **Hidden or deniable revoting.** Moves C2 from Low to Medium: +1.3.
@@ -735,7 +749,8 @@ scoring records.
     public, and the voter can open its own commitments.
   - **Low** on:
     - unlinkability and participation privacy (public key-linked voter id);
-    - everlasting privacy;
+    - everlasting privacy (the public log no longer carries ciphertexts, but the commitments
+      are only computationally hiding);
     - censorship (the single hub can drop a ballot before logging).
   - **Medium** on the proof model and analysis: no QROM, and no protocol theorem.
 - **T-EVOLVE (59.7).**
