@@ -254,6 +254,18 @@ impl AppState {
     }
 }
 
+/// Creates the data dir (and any missing parent) with mode 0700, and sets an existing one to
+/// 0700, before the database opens: it holds private delivery ciphertexts (SPEC.md "Secrets and
+/// backups").
+pub fn create_data_dir(data_dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data_dir)?;
+    std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))
+}
+
 /// Binds `config.listen` (port 0 allowed), opens the DB, resumes every non-terminal
 /// election (spawns its worker, re-runs the tick at once), then serves and starts the scheduler.
 pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
@@ -271,7 +283,12 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         )));
     }
     let organizers = organizers(&config)?;
-    std::fs::create_dir_all(&config.data_dir)?;
+    create_data_dir(&config.data_dir).map_err(|e| {
+        HubError::Config(format!(
+            "data dir {} cannot be made private (mode 0700): {e}",
+            config.data_dir.display()
+        ))
+    })?;
     let registry = Registry::new(&config.wardens)?;
     let dead = Dead::new();
     let path = config.db_path();

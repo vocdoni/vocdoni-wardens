@@ -2571,6 +2571,10 @@ what it held. **A ciphertext-bearing database or its journal MUST be excluded fr
 backups, or destroyed on the same schedule.** A hub restored from a backup without its ciphertext
 store cannot serve catch-up or re-admission for a live election, which SHOULD be treated as failed.
 
+The hub's data directory holds `hub.db` and its SQLite sidecar files, and so the private delivery
+ciphertexts: the hub creates it with mode 0700, sets an existing one to 0700, before the database
+opens, and refuses to start if it cannot. It MUST NOT be shared with other local users.
+
 The warden's identity key, `<data_dir>/identity.key`, must be a regular file of the warden's user
 with mode 0600; the warden refuses any other. The warden's user is the process's effective uid,
 read from `/proc/self/status`, or else as the owner of a file the warden creates (and removes) in
