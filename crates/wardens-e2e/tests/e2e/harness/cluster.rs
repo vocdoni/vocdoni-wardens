@@ -47,8 +47,12 @@ pub struct ClusterConfig {
     /// Every warden's ballot validator, except the wardens in `without_validator`.
     pub node_validator: Option<Arc<dyn BallotValidator>>,
     pub without_validator: Vec<usize>,
-    /// The hub flips a bit of `e` in every custody offer (a dishonest hub).
+    /// The hub flips a bit of the first package's own ciphertext in every member's offer.
     pub alter_offered_ct: bool,
+    /// The hub flips a bit of the first package's `cd_1` in every custody offer.
+    pub alter_offered_cd: bool,
+    /// The hub's answer to every catch-up fetch of own ciphertexts.
+    pub tamper_catch_up_cts: Option<wardens_hub::hooks::CatchUpTamper>,
     /// A dishonest hub's freeze request in verified elections.
     pub freeze_attack: Option<wardens_hub::hooks::FreezeAttack>,
     /// The hub appends batch 0's first package to every later offer (a replaying hub).
@@ -91,6 +95,8 @@ impl ClusterConfig {
             node_validator: None,
             without_validator: Vec::new(),
             alter_offered_ct: false,
+            alter_offered_cd: false,
+            tamper_catch_up_cts: None,
             freeze_attack: None,
             replay_logged: false,
             skip_admission: false,
@@ -227,6 +233,8 @@ impl Cluster {
         hub_config.hooks = cfg.hub_hooks.clone();
         hub_config.validator = cfg.hub_validator.clone();
         hub_config.alter_offered_ct = cfg.alter_offered_ct;
+        hub_config.alter_offered_cd = cfg.alter_offered_cd;
+        hub_config.tamper_catch_up_cts = cfg.tamper_catch_up_cts;
         hub_config.freeze_attack = cfg.freeze_attack;
         hub_config.replay_logged = cfg.replay_logged;
         hub_config.skip_admission = cfg.skip_admission;

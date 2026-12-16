@@ -17,6 +17,7 @@ mod inconsistent;
 mod limits;
 mod multi;
 mod offline;
+mod private_cts;
 mod publish_once;
 mod restart;
 mod sdk_refusal;

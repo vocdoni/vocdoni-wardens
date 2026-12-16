@@ -738,7 +738,7 @@ impl Worker {
             }
         }
         #[cfg(feature = "test-hooks")]
-        if self.app.config.alter_offered_ct
+        if self.app.config.alter_offered_cd
             && let (Some(e), Some(d)) = (batch.envelopes.first_mut(), batch.digests.first_mut())
             && let Some(b) = e.package.get_mut(wardens_protocol::package::HEADER_LEN)
         {
@@ -774,7 +774,13 @@ impl Worker {
             let d_b = batch_digest(&self.eid, &batch.digests);
             // The offer owns the envelopes while it is encoded off the executor (up to 48 MiB);
             // they move back, and the encoding is kept for members that reconnect.
-            let cts = own_cts(&self.params, &batch);
+            #[allow(unused_mut)]
+            let mut cts = own_cts(&self.params, &batch);
+            #[cfg(feature = "test-hooks")]
+            if self.app.config.alter_offered_ct {
+                cts.iter_mut()
+                    .for_each(|own| crate::hooks::flip_first(own.iter_mut()));
+            }
             let offer = HubToWarden::CustodyOffer {
                 election_id: self.eid,
                 batch_no: n,

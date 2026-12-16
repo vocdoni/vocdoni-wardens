@@ -1074,13 +1074,20 @@ async fn fetch_ciphertexts(
         .await;
     use crate::store::OwnCts;
     match found {
-        Ok(OwnCts::Found(cts)) => HubToWarden::Ciphertexts {
-            election_id: eid,
-            batch_no: n,
-            d_b,
-            index,
-            cts,
-        },
+        Ok(OwnCts::Found(cts)) => {
+            #[cfg(feature = "test-hooks")]
+            let cts = match app.config.tamper_catch_up_cts {
+                Some(t) => crate::hooks::tamper_catch_up(t, cts),
+                None => cts,
+            };
+            HubToWarden::Ciphertexts {
+                election_id: eid,
+                batch_no: n,
+                d_b,
+                index,
+                cts,
+            }
+        }
         Ok(OwnCts::NotFound) => hub_err(ErrorCode::NotFound, "no such logged batch"),
         Ok(OwnCts::Terminal(s)) => hub_err(ErrorCode::InvalidState, format!("election is {s:?}")),
         Ok(OwnCts::OtherBatch) => hub_err(ErrorCode::Conflict, "batch is logged with another D_b"),

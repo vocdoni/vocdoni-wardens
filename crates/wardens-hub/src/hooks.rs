@@ -35,6 +35,36 @@ pub enum FreezeAttack {
     Resurrect,
 }
 
+/// A dishonest hub's answer to a warden's catch-up fetch of its own ciphertexts (test-only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchUpTamper {
+    /// The last ciphertext is withheld.
+    Drop,
+    /// One bit of the first ciphertext is flipped.
+    Flip,
+}
+
+/// The `cts` of a `Ciphertexts` reply as `tamper` edits them.
+pub(crate) fn tamper_catch_up(
+    tamper: CatchUpTamper,
+    mut cts: Vec<(wardens_crypto::Digest, Vec<u8>)>,
+) -> Vec<(wardens_crypto::Digest, Vec<u8>)> {
+    match tamper {
+        CatchUpTamper::Drop => {
+            cts.pop();
+        }
+        CatchUpTamper::Flip => flip_first(cts.iter_mut().map(|(_, ct)| ct)),
+    }
+    cts
+}
+
+/// Flips one bit of the first of `cts` (a ciphertext that no longer hashes to its `cd_i`).
+pub(crate) fn flip_first<'a>(mut cts: impl Iterator<Item = &'a mut Vec<u8>>) {
+    if let Some(b) = cts.next().and_then(|ct| ct.get_mut(7)) {
+        *b ^= 1;
+    }
+}
+
 /// The freeze request `attack` sends to committee index `index` instead of `req`, with the
 /// commitment sums of its counted set; `logged` holds every logged package with its bytes.
 pub(crate) fn attack_freeze(

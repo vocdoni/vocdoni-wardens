@@ -32,7 +32,7 @@ use wardens_protocol::error::TallyError;
 use wardens_protocol::freeze::counted_set_digest;
 use wardens_protocol::package::{
     BallotEnvelope, CAST_AT_RANGE, Package, PackageLayout, PackageWitness,
-    build_package_with_witness,
+    build_package_with_witness, parse_full_package,
 };
 use wardens_protocol::params::{ElectionParams, voter_id};
 use wardens_protocol::state::ElectionState;
@@ -617,12 +617,12 @@ async fn verified_lying_wardens_are_rejected() {
     c.shutdown().await;
 }
 
-/// A hub that flips one bit of a package in its custody offer (bytes changed, original
+/// A hub that flips one bit of a package's `cd_1` in its custody offer (bytes changed, original
 /// signature and proof) gets no ack: each warden refuses the batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_altered_offer_gets_no_custody() {
     let setup = Setup {
-        alter_offered_ct: true,
+        alter_offered_cd: true,
         ..verified(Some(wardens_hub::HubTimeouts {
             ack_timeout: Duration::from_secs(5),
             ..timeouts()
@@ -1166,6 +1166,11 @@ async fn verified_copied_ciphertext_is_excluded_and_the_victim_counted() {
         panic!("a seed claim")
     };
     let p = &e.policy.wardens;
+    // The complaint publishes the victim's ct_5 itself (SPEC.md §10.1), which the copier's
+    // seed alone does not open.
+    let (_, published, _) = decode_complaint(&blobs[0]).expect("complaint blob");
+    let victim_full = parse_full_package(p, &victim.package).expect("package");
+    assert!(victim_full.ct(OFFLINE) == Some(&published));
     let victim_pkg = built(&e, &victim.package);
     let k = usize::from(OFFLINE) - 1;
     assert!(!opens(

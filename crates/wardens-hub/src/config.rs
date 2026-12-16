@@ -209,10 +209,18 @@ pub struct HubConfig {
     /// which callers build as a struct literal.
     #[cfg(feature = "test-hooks")]
     pub recovery_delay: Option<Duration>,
-    /// Test hook: a dishonest hub that flips one bit of the first package's `ct_1` in every
-    /// custody offer (after admission, with `D_b` recomputed). Kept out of `HubHooks` as above.
+    /// Test hook: a dishonest hub that flips one bit of the first package's own ciphertext in
+    /// every member's custody offer, the public form left alone. Kept out of `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
     pub alter_offered_ct: bool,
+    /// Test hook: a dishonest hub that flips one bit of the first package's `cd_1` in every
+    /// custody offer (after admission, with `D_b` recomputed). Kept out of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub alter_offered_cd: bool,
+    /// Test hook: a dishonest hub's answer to every catch-up fetch of own ciphertexts. Kept out
+    /// of `HubHooks` as above.
+    #[cfg(feature = "test-hooks")]
+    pub tamper_catch_up_cts: Option<crate::hooks::CatchUpTamper>,
     /// Test hook: a dishonest hub's freeze request in verified elections. Kept out of
     /// `HubHooks` as above.
     #[cfg(feature = "test-hooks")]
@@ -273,6 +281,8 @@ impl fmt::Debug for HubConfig {
         d.field("hooks", &self.hooks)
             .field("recovery_delay", &self.recovery_delay)
             .field("alter_offered_ct", &self.alter_offered_ct)
+            .field("alter_offered_cd", &self.alter_offered_cd)
+            .field("tamper_catch_up_cts", &self.tamper_catch_up_cts)
             .field("freeze_attack", &self.freeze_attack)
             .field("replay_logged", &self.replay_logged)
             .field("skip_admission", &self.skip_admission)
@@ -320,6 +330,10 @@ impl HubConfig {
             recovery_delay: None,
             #[cfg(feature = "test-hooks")]
             alter_offered_ct: false,
+            #[cfg(feature = "test-hooks")]
+            alter_offered_cd: false,
+            #[cfg(feature = "test-hooks")]
+            tamper_catch_up_cts: None,
             #[cfg(feature = "test-hooks")]
             freeze_attack: None,
             #[cfg(feature = "test-hooks")]

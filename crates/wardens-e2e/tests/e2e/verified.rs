@@ -67,7 +67,7 @@ async fn submit_retrying(
 }
 
 /// Rows in warden `i`'s `packages` table.
-fn stored_packages(c: &Cluster, i: usize) -> i64 {
+pub fn stored_packages(c: &Cluster, i: usize) -> i64 {
     c.warden_db(i)
         .query_row("SELECT COUNT(*) FROM packages", [], |r| r.get(0))
         .unwrap()
@@ -176,11 +176,11 @@ async fn verified_wrong_proof_is_acked_by_no_warden() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn verified_altered_ct_is_refused_by_the_wardens() {
+async fn verified_altered_cd_is_refused_by_the_wardens() {
     let c = Cluster::start(
-        "v-altered-ct",
+        "v-altered-cd",
         ClusterConfig {
-            alter_offered_ct: true,
+            alter_offered_cd: true,
             ..verified_cluster(3, Duration::from_secs(5))
         },
     )

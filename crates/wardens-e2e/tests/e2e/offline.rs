@@ -87,6 +87,12 @@ async fn ac_e04_offline_warden_catches_up_and_contributes() {
         async move { done.then_some(()) }
     })
     .await;
+    // Its own ciphertexts came over its session (SPEC.md "Custody").
+    let own: i64 = (c
+        .warden_db(3)
+        .query_row("SELECT COUNT(*) FROM own_cts", [], |r| r.get(0)))
+    .unwrap();
+    assert_eq!(own, 30);
 
     c.close(&e).await;
     let r = c

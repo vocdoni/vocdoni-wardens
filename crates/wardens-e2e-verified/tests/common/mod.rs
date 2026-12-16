@@ -108,8 +108,8 @@ pub struct Setup {
     /// Committee indexes that NACK the first package of their first verified offer, which
     /// opens (test hook).
     pub nack_openable: Vec<u8>,
-    /// The hub flips one bit of the first package's `e` in every custody offer (test hook).
-    pub alter_offered_ct: bool,
+    /// The hub flips one bit of the first package's `cd_1` in every custody offer (test hook).
+    pub alter_offered_cd: bool,
     /// The hub appends batch 0's first package and proof to every later offer (test hook).
     pub replay_logged: bool,
     /// Hub timeouts instead of [`timeouts`].
@@ -206,7 +206,7 @@ impl Cluster {
         cfg.allow_any_organizer = true;
         cfg.validator = Some(validator.clone());
         cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
-        cfg.alter_offered_ct = setup.alter_offered_ct;
+        cfg.alter_offered_cd = setup.alter_offered_cd;
         cfg.replay_logged = setup.replay_logged;
         cfg.hooks = HubHooks {
             crash_at: setup.hub_crash_at,
