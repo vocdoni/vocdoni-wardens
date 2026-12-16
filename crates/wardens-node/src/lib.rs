@@ -193,10 +193,9 @@ pub(crate) fn check_one(
     }
 }
 
-/// The opening of warden `index`'s slot of a stored public-form package with its own
-/// ciphertext `ct`, parsing only the header and that slot (SPEC.md "Tally"): the same result as
-/// [`check_share`] on the full parse for a package that passed admission or catch-up, which
-/// validate every slot. `None` if `ct` does not hash to `cd_i` or the slot does not open.
+/// Warden `index`'s opening of a stored public-form package, parsing only the header and that
+/// slot: as [`check_share`] for a package that passed admission or catch-up (SPEC.md "Tally").
+/// `CtMismatch` if `ct` is not bound to `cd_i`; `None` if the slot does not open.
 pub fn open_own_slot(
     params: &ElectionParams,
     matrix: &Matrix,
@@ -204,28 +203,38 @@ pub fn open_own_slot(
     dk: &KemDecapsKey,
     bytes: &[u8],
     ct: &[u8],
-) -> Option<Opening> {
+) -> Result<Option<Opening>, OpenError> {
     let layout = PackageLayout::new(params);
     if bytes.len() != layout.public_len() || bytes.first() != Some(&PACKAGE_VERSION) {
-        return None;
+        return Ok(None);
     }
     let header = |r: std::ops::Range<usize>| -> Option<[u8; 32]> { bytes.get(r)?.try_into().ok() };
-    let (eid, voter, nonce) = (header(1..33)?, header(33..65)?, header(65..97)?);
-    let weight = u64::from_le_bytes(bytes.get(97..105)?.try_into().ok()?);
+    let (Some(eid), Some(voter), Some(nonce), Some(weight), Some(cd)) = (
+        header(1..33),
+        header(33..65),
+        header(65..97),
+        bytes.get(97..105).and_then(|w| w.try_into().ok()),
+        layout.cd_range(index).and_then(|r| bytes.get(r)),
+    ) else {
+        return Ok(None);
+    };
+    let weight = u64::from_le_bytes(weight);
     if eid != params.election_id || !(1..=MAX_CENSUS_WEIGHT).contains(&weight) {
-        return None;
+        return Ok(None);
     }
-    let ct = Ciphertext::from_slice(ct).ok()?;
-    if bytes.get(layout.cd_range(index)?)? != kem_ct_digest(&ct).as_slice() {
-        return None;
+    let ct = Ciphertext::from_slice(ct).map_err(|_| OpenError::CtMismatch)?;
+    if cd != kem_ct_digest(&ct).as_slice() {
+        return Err(OpenError::CtMismatch);
     }
-    let (t0, t1) = (
-        layout.public_t0_range(index)?,
-        layout.public_t1_range(index)?,
-    );
-    let c = Commitment::read(bytes.get(t0.start..t1.end)?, layout.nf).ok()?;
+    let (Some(t0), Some(t1)) = (layout.public_t0_range(index), layout.public_t1_range(index))
+    else {
+        return Ok(None);
+    };
+    let Some(Ok(c)) = (bytes.get(t0.start..t1.end)).map(|b| Commitment::read(b, layout.nf)) else {
+        return Ok(None);
+    };
     let seed = lattice_seed(&dk.decaps(&ct), &ballot_ctx(&eid, &voter, &nonce), index);
-    check(matrix, &seed, &c)
+    Ok(check(matrix, &seed, &c))
 }
 
 /// The final packages of a manifest log that do not open here, by digest.

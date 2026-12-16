@@ -149,6 +149,52 @@ async fn a_stored_ciphertext_that_no_longer_binds_is_dropped_not_blamed() {
     );
 }
 
+/// At the tally, an own ciphertext of an `ok` package that stopped binding is dropped and the
+/// tally refused, never an abstain; the repair then fetches it again and the aggregate follows.
+#[tokio::test]
+async fn an_own_ciphertext_that_stops_binding_at_the_tally_is_refetched_not_abstained() {
+    let mut h = Harness::new(
+        "own_cts_unbound_tally",
+        election(&[0, 1, 2], 2, 2, 1, 3, 78),
+    );
+    h.ready().await;
+    let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
+    h.commit_by_catch_up(packages).await;
+    h.node.idle().await;
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
+        2
+    );
+    let mut ct: Vec<u8> = h
+        .db()
+        .query_row("SELECT ct FROM own_cts WHERE position = 0", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    ct[5] ^= 1;
+    h.db()
+        .execute("UPDATE own_cts SET ct = ?1 WHERE position = 0", [ct])
+        .unwrap();
+    let report = h.tally_start().await;
+    let set = h.freeze(&[report]);
+    let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    assert_eq!(err_code(r), ErrorCode::InvalidState);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM tally_output"),
+        0,
+        "no abstain"
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1, "dropped");
+    // The next poll repairs the row and publishes the aggregate.
+    let out = h.node.reconcile_all().await;
+    assert!(
+        out.iter()
+            .any(|m| matches!(m, WardenToHub::PartialResult(_))),
+        "{out:?}"
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 2);
+}
+
 /// The check holds on every shortcut: an exact retransmission of an acked offer, a re-offer
 /// after a NACK whose packages hit the opening cache, and an offer of a committed batch.
 #[tokio::test]

@@ -18,6 +18,7 @@ use wardens_crypto::lattice::{LatticeError, Matrix, OpeningSum};
 use wardens_crypto::{Digest, KemDecapsKey, os_rng};
 use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::{Ready, ReadyEntry, ReadyProgress, check_entry, sign_upload};
+use wardens_protocol::error::OpenError;
 use wardens_protocol::freeze::{
     Freeze, FreezeAck, FreezeCertificate, FreezeContext, FreezeRequest, counted_set_digest,
 };
@@ -59,8 +60,18 @@ fn publish(
     core.with_db(|c| store::publish_once(c, eid, kind, sign))
 }
 
-/// A stored package's public bytes and this warden's own ciphertext, if it holds both.
-type Stored = Option<(Vec<u8>, Vec<u8>)>;
+/// A stored package's `(batch_no, position)`, with its public bytes and this warden's own
+/// ciphertext if it holds both.
+type Stored = ((u32, u32), Option<(Vec<u8>, Vec<u8>)>);
+
+/// What one thread's part of a chunk gives at the tally.
+enum Reopened {
+    Sum(OpeningSum),
+    /// A package is missing or no longer opens: the caller abstains.
+    Unopened,
+    /// The own ciphertext at `(batch_no, position)` no longer binds to `cd_i`.
+    Unbound((u32, u32)),
+}
 
 /// Refuses, so the caller retries after a repair, while this warden lacks the own ciphertext of
 /// a counted package: unavailability is never an abstain or a smaller sum (SPEC.md "Custody").
@@ -88,7 +99,8 @@ pub const REOPEN_CHUNK: usize = 256;
 /// Re-opens every counted package from this warden's slot (R3: no per-package secret is stored),
 /// pipelined: the next chunk is read while one is opened and summed in parallel, each thread
 /// summing its own part. `None` if a package is missing or no longer opens (the caller
-/// abstains); all zeroize on drop.
+/// abstains); an own ciphertext that no longer binds is dropped for a repair and the tally
+/// refused (SPEC.md "Custody"). All zeroize on drop.
 fn reopen_sum(
     core: &Core,
     row: &ElectionRow,
@@ -115,7 +127,7 @@ fn reopen_sum(
                             .map(|p| {
                                 let bytes = store::package_bytes(c, eid, p.batch_no, p.position)?;
                                 let ct = store::own_ct(c, eid, p.batch_no, p.position)?;
-                                Ok(bytes.zip(ct))
+                                Ok(((p.batch_no, p.position), bytes.zip(ct)))
                             })
                             .collect::<Result<Vec<_>, _>>()
                     })
@@ -141,19 +153,37 @@ fn reopen_sum(
             let parts: Vec<_> = bytes.chunks(bytes.len().div_ceil(threads).max(1)).collect();
             let sums = wardens_protocol::parallel::map(&parts, threads, |part| {
                 let mut sum = OpeningSum::new(lanes);
-                for b in part.iter() {
-                    let opened = b.as_ref().and_then(|(b, ct)| {
-                        crate::open_own_slot(params, matrix, index, &dk, b, ct)
-                    });
-                    let Some(opening) = opened else {
-                        return Ok(None);
+                for (at, b) in part.iter() {
+                    let opened = match b {
+                        Some((b, ct)) => crate::open_own_slot(params, matrix, index, &dk, b, ct),
+                        None => Ok(None),
                     };
-                    sum.add(&opening)?;
+                    match opened {
+                        Ok(Some(opening)) => sum.add(&opening)?,
+                        Err(OpenError::CtMismatch) => return Ok(Reopened::Unbound(*at)),
+                        Ok(None) | Err(_) => return Ok(Reopened::Unopened),
+                    }
                 }
-                Ok(Some(sum))
+                Ok(Reopened::Sum(sum))
             });
+            let mut outcomes = Vec::with_capacity(sums.len());
             for part in sums {
-                let Some(part) = part.map_err(summing)? else {
+                outcomes.push(part.map_err(summing)?);
+            }
+            // A binding fault is repairable, so it goes before an abstain, which is final.
+            if let Some((n, pos)) = outcomes.iter().find_map(|p| match p {
+                Reopened::Unbound(at) => Some(*at),
+                _ => None,
+            }) {
+                core.with_db(|c| store::drop_own_ct(c, eid, n, pos))?;
+                tracing::warn!(election = %hex32(eid), batch = n, position = pos, "an own ciphertext no longer binds; dropped for a repair");
+                return Err(NodeError::refused(
+                    ErrorCode::InvalidState,
+                    "an own ciphertext of the counted set no longer binds here",
+                ));
+            }
+            for part in outcomes {
+                let Reopened::Sum(part) = part else {
                     return Ok(None);
                 };
                 sum.merge(&part).map_err(summing)?;

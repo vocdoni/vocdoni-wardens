@@ -5,6 +5,7 @@ mod common;
 use common::*;
 use wardens_crypto::KemDecapsKey;
 use wardens_node::open_own_slot;
+use wardens_protocol::error::OpenError;
 use wardens_protocol::package::{check_full_share, parse_full_package, public_form};
 
 #[tokio::test]
@@ -35,7 +36,8 @@ async fn own_slot_openings_equal_full_parse_openings_at_every_index() {
                 public(&h, p),
                 own_cts(&h.e.params, index, std::slice::from_ref(p)),
             );
-            let own = open_own_slot(&h.e.params, &h.e.matrix, index, &dk, &public, &ct[0]);
+            let own = open_own_slot(&h.e.params, &h.e.matrix, index, &dk, &public, &ct[0])
+                .expect("the package's own ciphertext binds");
             match (full, own) {
                 (Some(a), Some(b)) => {
                     assert_eq!(a.s.as_slice(), b.s.as_slice(), "index {index}");
@@ -51,7 +53,10 @@ async fn own_slot_openings_equal_full_parse_openings_at_every_index() {
             public(&h, &packages[0]),
             &own_cts(&h.e.params, 1, &packages)[0],
         );
-        assert!(open_own_slot(&h.e.params, &h.e.matrix, 6, &dk, &public, ct).is_none());
+        assert!(matches!(
+            open_own_slot(&h.e.params, &h.e.matrix, 6, &dk, &public, ct),
+            Ok(None)
+        ));
     }
     assert!(
         opened > 0 && refused >= 5,
@@ -62,13 +67,16 @@ async fn own_slot_openings_equal_full_parse_openings_at_every_index() {
     let (full, p) = (&packages[0], &public(&h, &packages[0]));
     let ct = &own_cts(&h.e.params, 1, &packages)[0];
     let open = |bytes: &[u8], ct: &[u8]| open_own_slot(&h.e.params, &h.e.matrix, 1, &dk, bytes, ct);
-    assert!(open(p, ct).is_some());
-    assert!(open(&p[..p.len() - 1], ct).is_none());
+    assert!(matches!(open(p, ct), Ok(Some(_))));
+    assert!(matches!(open(&p[..p.len() - 1], ct), Ok(None)));
     let mut other = p.clone();
     other[1] ^= 1;
-    assert!(open(&other, ct).is_none());
-    assert!(open(full, ct).is_none());
-    assert!(open(p, &own_cts(&h.e.params, 2, &packages)[0]).is_none());
+    assert!(matches!(open(&other, ct), Ok(None)));
+    assert!(matches!(open(full, ct), Ok(None)));
+    // A ciphertext not bound to `cd_1` is told apart: a storage fault, not a slot that fails.
+    let foreign = &own_cts(&h.e.params, 2, &packages)[0];
+    assert_eq!(open(p, foreign).err(), Some(OpenError::CtMismatch));
+    assert_eq!(open(p, &ct[1..]).err(), Some(OpenError::CtMismatch));
 }
 
 fn public(h: &Harness, full: &[u8]) -> Vec<u8> {
