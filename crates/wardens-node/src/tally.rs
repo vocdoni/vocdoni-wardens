@@ -96,11 +96,9 @@ fn require_own_cts(
 /// Counted packages read and opened per round at the tally: bounds the openings held at once.
 pub const REOPEN_CHUNK: usize = 256;
 
-/// Re-opens every counted package from this warden's slot (R3: no per-package secret is stored),
-/// pipelined: the next chunk is read while one is opened and summed in parallel, each thread
-/// summing its own part. `None` if a package is missing or no longer opens (the caller
-/// abstains); an own ciphertext that no longer binds is dropped for a repair and the tally
-/// refused (SPEC.md "Custody"). All zeroize on drop.
+/// Re-opens every counted package from this warden's slot (R3), pipelined, each thread summing
+/// its own part; all zeroize on drop. `None` if a package is missing or does not open (abstain);
+/// an own ciphertext that no longer binds is dropped and the tally refused (SPEC.md "Custody").
 fn reopen_sum(
     core: &Core,
     row: &ElectionRow,

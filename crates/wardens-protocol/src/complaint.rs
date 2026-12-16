@@ -151,10 +151,9 @@ pub fn complaint_digest(blob: &[u8]) -> Digest {
     h(ht::COMPLAINT_PROOF, &[blob])
 }
 
-/// Warden `index`'s complaint blob against `pkg`, about its own ciphertext `ct`, which must hash
-/// to `cd_i`. A `Seed` claim is published only when it is the warden's own decapsulated seed and
-/// does not open the commitment; a `Malformed` claim is published whatever its fallback key
-/// opens, and no key or seed of it is ever encoded.
+/// Warden `index`'s complaint blob against `pkg` about its own `ct`, which must hash to `cd_i`. A
+/// `Seed` claim only for its own decapsulated seed that does not open the commitment; a
+/// `Malformed` claim whatever its fallback key opens. No key or seed of it is ever encoded.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_complaint(
     prover: &dyn ComplaintProver,

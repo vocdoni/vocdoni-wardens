@@ -289,10 +289,9 @@ async fn without_the_check_an_altered_offered_ciphertext_is_opened() {
     c.shutdown().await;
 }
 
-/// AC6 and AC7: the last warden misses a batch and the hub tampers with its catch-up
-/// ciphertexts. It stores nothing of the batch and blames no voter; the others count every
-/// package. Verified runs ν = 5, θ = 3, so the freeze quorum r = 4 holds without it.
-/// Returns its package statuses before the close and the excluded digests, for the kill test.
+/// AC6, AC7: the hub tampers with the catch-up ciphertexts of the last warden, which stores
+/// nothing of that batch and blames no voter (verified: ν = 5, θ = 3, so r = 4 holds without it).
+/// Returns its statuses before the close and the excluded digests, for the kill test.
 async fn tampered_catch_up(
     name: &str,
     tamper: CatchUpTamper,

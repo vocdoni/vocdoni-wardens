@@ -530,10 +530,9 @@ pub fn build_package_from_shares<R: CryptoRng + ?Sized>(
     Ok((w.finish(), seeds, rs))
 }
 
-/// Warden side (D4 "Opening"): `ct` must hash to `cd_i` ([`OpenError::CtMismatch`] otherwise,
-/// before any decapsulation); then decapsulate it (total), derive `seed_i` and check that the
-/// commitment opens under it. A commitment that does not open is [`OpenError::BadTransport`].
-/// `t1` is bound only through `r_i`, so an altered `t1` opens to a shifted share.
+/// Warden side (D4 "Opening"): [`OpenError::CtMismatch`] before any decapsulation unless `ct`
+/// hashes to `cd_i`, [`OpenError::BadTransport`] if the commitment does not open under its
+/// seed. `t1` is bound only through `r_i`, so an altered `t1` opens to a shifted share.
 pub fn check_share(
     params: &ElectionParams,
     matrix: &Matrix,

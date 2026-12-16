@@ -1,13 +1,13 @@
 //! D6.8 catch-up over HTTP, and this warden's own ciphertexts of each caught-up batch over its
-//! authenticated session (SPEC.md "Custody"). Everything the hub serves is checked against this warden's own
-//! `TrustedWardens` and its own ceremony data before anything is stored: the key set (and that
-//! it holds this warden's stored key over the stored params), the log head chain with every
-//! certificate, and `D_b`/`K` recomputed from each batch's bytes. No ack is sent. The local
-//! committed log is already verified, so only the entries after it are verified (chained from
-//! the local head), and nothing is fetched when the hub reports the local `(count, head)`.
-//! Every envelope is checked as for a custody offer: census, voter signature and proof. A batch
-//! is stored only with a bound own ciphertext for each of its packages, in one transaction, and
-//! committed packages that lack theirs are repaired even when the public log is in sync.
+//! authenticated session (SPEC.md "Custody"). Everything the hub serves is checked against this
+//! warden's own `TrustedWardens` and its own ceremony data before anything is stored: the key set
+//! (and that it holds this warden's stored key over the stored params), the log head chain with
+//! every certificate, and `D_b`/`K` recomputed from each batch's bytes. No ack is sent. The local
+//! committed log is already verified, so only the entries after it are verified (chained from the
+//! local head), and nothing is fetched when the hub reports the local `(count, head)`. Every
+//! envelope is checked as for a custody offer: census, voter signature and proof. A batch is stored
+//! only with a bound own ciphertext for each of its packages, in one transaction, and committed
+//! packages that lack theirs are repaired even when the public log is in sync.
 use wardens_crypto::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::admission::check_batch;
@@ -212,9 +212,8 @@ impl<A: HubApi> Node<A> {
     }
 
     /// This warden's own ciphertexts of logged batch `n`, fetched over its session and checked
-    /// against the independently verified public batch: the identifiers and index, one per
-    /// package, each package's digest, and every `H("kem-ct", ct_i) = cd_i`. Any mismatch is a
-    /// hub fault: nothing of the batch is stored and the next poll tries again.
+    /// against the verified public batch (SPEC.md "Custody"). Any mismatch is a hub fault:
+    /// nothing of the batch is stored and the next poll tries again.
     pub(crate) async fn fetch_own_cts(
         &self,
         row: &ElectionRow,

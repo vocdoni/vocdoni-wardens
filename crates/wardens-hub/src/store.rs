@@ -398,7 +398,6 @@ pub enum HubStoreError {
     CastAtBehind { digest: Digest, min: u64 },
 }
 
-/// Schema version kept in `PRAGMA user_version`; any other is refused.
 /// A logged or held package, parsed: the hub keeps the public form only (SPEC.md "Ballot
 /// package").
 pub fn parse_logged(params: &ElectionParams, bytes: &[u8]) -> Result<Package, PackageError> {
@@ -434,6 +433,7 @@ pub fn package_cts(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Schema version kept in `PRAGMA user_version`; any other is refused.
 pub const HUB_SCHEMA_VERSION: i64 = 16;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets

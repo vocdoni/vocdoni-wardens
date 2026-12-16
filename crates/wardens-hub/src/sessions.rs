@@ -1046,10 +1046,9 @@ impl Drop for InFlightFetch<'_> {
     }
 }
 
-/// A member's catch-up fetch of its own ciphertexts of logged batch `n` (SPEC.md "Custody"):
-/// its index comes from its session identity, never from the request; a registered identity
-/// outside the committee is `Unauthorized`; an unknown election or batch is `NotFound`, a
-/// terminal election `InvalidState`, another `D_b` `Conflict`. No partial answer.
+/// A member's catch-up fetch of its own ciphertexts of logged batch `n`, with its index taken
+/// from its session identity, never from the request. Refusals and their codes are in SPEC.md
+/// "Custody"; there is no partial answer.
 async fn fetch_ciphertexts(
     app: AppState,
     from: WardenId,
