@@ -63,6 +63,14 @@ struct Args {
     /// Grace after the theta-th partial (default 10).
     #[arg(long)]
     partial_grace_secs: Option<u64>,
+    /// An origin whose pages may read the GET routes (repeatable; `*` for any). Without it the
+    /// hub sends no CORS headers.
+    #[arg(long = "cors-origin", value_name = "ORIGIN")]
+    cors_origins: Vec<String>,
+    /// Census, log and batch responses served at once, half of them kept for requests without
+    /// an `Origin` header (default 4).
+    #[arg(long)]
+    heavy_reads: Option<usize>,
 }
 
 fn secs(v: Option<u64>, target: &mut Duration) {
@@ -137,6 +145,10 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(n) = args.max_live_elections {
         cfg.max_live_elections = n;
+    }
+    cfg.cors_origins = args.cors_origins;
+    if let Some(n) = args.heavy_reads {
+        cfg.heavy_reads = n;
     }
     let t = &mut cfg.timeouts;
     secs(args.ack_timeout_secs, &mut t.ack_timeout);

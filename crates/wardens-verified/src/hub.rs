@@ -116,6 +116,14 @@ pub struct HubArgs {
     /// Progress keeps a proving warden waited for only if it advanced within this (default 60).
     #[arg(long)]
     pub progress_stall_secs: Option<u64>,
+    /// An origin whose pages may read the GET routes (repeatable; `*` for any). Without it the
+    /// hub sends no CORS headers.
+    #[arg(long = "cors-origin", value_name = "ORIGIN")]
+    pub cors_origins: Vec<String>,
+    /// Census, log and batch responses served at once, half of them kept for requests without
+    /// an `Origin` header (default 4).
+    #[arg(long)]
+    pub heavy_reads: Option<usize>,
 }
 
 fn secs(v: Option<u64>, target: &mut Duration) {
@@ -124,7 +132,8 @@ fn secs(v: Option<u64>, target: &mut Duration) {
     }
 }
 
-/// The hub config of `args` with `validator` and the real complaint verifier.
+/// The hub config of `args` with `validator`, the real complaint verifier and the policy route
+/// fed from `validator`'s registered policies (never from the policy directory).
 pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Result<HubConfig> {
     let text = std::fs::read_to_string(&args.registry)
         .with_context(|| format!("reading registry {}", args.registry.display()))?;
@@ -183,6 +192,10 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     if let Some(n) = args.max_rejected_per_voter {
         cfg.max_rejected_per_voter = n;
     }
+    cfg.cors_origins = args.cors_origins.clone();
+    if let Some(n) = args.heavy_reads {
+        cfg.heavy_reads = n;
+    }
     let t = &mut cfg.timeouts;
     secs(args.ack_timeout_secs, &mut t.ack_timeout);
     secs(args.ceremony_timeout_secs, &mut t.ceremony_timeout);
@@ -194,6 +207,10 @@ pub fn hub_config(args: &HubArgs, validator: Arc<StarkValidator>) -> anyhow::Res
     secs(args.nack_grace_secs, &mut t.nack_grace);
     secs(args.reconnect_grace_secs, &mut t.reconnect_grace);
     secs(args.progress_stall_secs, &mut t.progress_stall);
+    let registered = validator.clone();
+    cfg.policy_source = Some(Arc::new(move |id| {
+        registered.get(id).map(|c| c.params().encode())
+    }));
     cfg.validator = Some(validator);
     cfg.complaint_verifier = Some(Arc::new(WardensComplaintVerifier));
     Ok(cfg)

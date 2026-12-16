@@ -655,17 +655,22 @@ fn large_census_org(seed: u64, n: u32) -> Org {
     org
 }
 
-/// GETs of `path` that send their request and never read the answer.
+/// GETs of `path`, with an `Origin` header if given, that send their request and never read the
+/// answer.
 async fn stalled_gets(
     addr: std::net::SocketAddr,
     path: &str,
     n: usize,
+    origin: Option<&str>,
 ) -> Vec<tokio::net::TcpStream> {
     use tokio::io::AsyncWriteExt;
     let mut out = Vec::new();
     for _ in 0..n {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        let origin = origin
+            .map(|o| format!("Origin: {o}\r\n"))
+            .unwrap_or_default();
+        let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{origin}\r\n");
         stream.write_all(head.as_bytes()).await.unwrap();
         out.push(stream);
     }
@@ -674,12 +679,13 @@ async fn stalled_gets(
 }
 
 /// SPEC.md "Sizing under load": a heavy response keeps its seat until it is written, so clients
-/// that stop reading hold at most `HEAVY_READS` responses and the next one gets `Busy`; a seat
+/// that stop reading hold at most `heavy_reads` responses and the next one gets `Busy`; a seat
 /// comes back when its client goes away, or after the write deadline while it stays connected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn heavy_responses_hold_their_seat_until_written() {
     for (name, deadline) in [("disconnect", 3600), ("deadline", 2)] {
         let c = Cluster::start(&format!("api_heavy_{name}"), 3, move |cfg| {
+            cfg.heavy_reads = 2;
             cfg.batch_queue_wait = Duration::from_millis(500);
             cfg.heavy_write_timeout = Duration::from_secs(deadline);
             cfg.heavy_write_rate = u64::MAX;
@@ -691,7 +697,7 @@ async fn heavy_responses_hold_their_seat_until_written() {
         let (s, b) = c.http.get(&path).await;
         assert_eq!(s, 200, "{name}");
         assert!(b.len() > 16 << 20, "{name}: {} bytes", b.len());
-        let mut stalled = stalled_gets(c.addr(), &path, 2).await;
+        let mut stalled = stalled_gets(c.addr(), &path, 2, None).await;
         let (s, b) = c.http.get(&path).await;
         assert_eq!(s, 503, "{name}: both seats held");
         assert_eq!(decode::<ApiError>(&b).unwrap().code, ErrorCode::Busy);
@@ -707,6 +713,46 @@ async fn heavy_responses_hold_their_seat_until_written() {
         drop(stalled);
         c.kill().await;
     }
+}
+
+/// SPEC.md "CORS": half the heavy seats serve only requests without an `Origin` header, so
+/// browsers stalling every seat they can take leave wardens and native clients theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browsers_cannot_take_the_reserved_heavy_seats() {
+    let c = Cluster::start("api_heavy_origin", 3, |cfg| {
+        cfg.heavy_reads = 2;
+        cfg.batch_queue_wait = Duration::from_millis(500);
+        cfg.heavy_write_timeout = Duration::from_secs(3600);
+        cfg.heavy_write_rate = u64::MAX;
+    })
+    .await;
+    let mut org = large_census_org(18, 600_000);
+    c.ready(&mut org).await;
+    let path = routes::census(&org.eid());
+    let get = |origin: Option<&'static str>| {
+        let url = format!("http://{}{path}", c.addr());
+        async move {
+            let mut req = reqwest::Client::new().get(url);
+            if let Some(o) = origin {
+                req = req.header("origin", o);
+            }
+            let r = req.send().await.unwrap();
+            let s = r.status().as_u16();
+            let _ = r.bytes().await;
+            s
+        }
+    };
+    let browser = Some("http://explorer.test");
+    let _held = stalled_gets(c.addr(), &path, 1, browser).await;
+    assert_eq!(get(browser).await, 503, "the one open seat is held");
+    assert_eq!(
+        get(None).await,
+        200,
+        "the reserved seat serves a native client"
+    );
+    let _native = stalled_gets(c.addr(), &path, 1, None).await;
+    assert_eq!(get(None).await, 503, "both seats held");
+    c.kill().await;
 }
 
 struct Counting(Arc<AtomicUsize>);

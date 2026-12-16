@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wardens_crypto::WardenPublicKey;
+use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::ComplaintVerifier;
 use wardens_protocol::validator::BallotValidator;
 use wardens_protocol::wire::{DEFAULT_MAX_BATCH, DEFAULT_MAX_QUEUED_BATCHES};
@@ -49,6 +50,12 @@ pub fn parse_organizer_list(text: &str) -> Result<Vec<Vec<u8>>, String> {
     }
     Ok(out)
 }
+
+/// Default of [`HubConfig::heavy_reads`].
+pub const DEFAULT_HEAVY_READS: usize = 4;
+
+/// The registered ballot policy of an election, encoded, or `None` (`GET /v1/elections/{id}/policy`).
+pub type PolicySource = Arc<dyn Fn(&ElectionId) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Default of [`HubConfig::body_read_timeout`].
 pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
@@ -161,6 +168,13 @@ pub struct HubConfig {
     pub heavy_write_timeout: Duration,
     /// Slowest write, in bytes per second, a heavy response is given time for (default 1 MiB/s).
     pub heavy_write_rate: u64,
+    /// Census, log and batch responses served at once (default 4); half of them, rounded down,
+    /// only to requests without an `Origin` header, so browsers cannot take every seat.
+    pub heavy_reads: usize,
+    /// Origins allowed to read the GET routes cross-origin (`*`: any); empty, no CORS headers.
+    pub cors_origins: Vec<String>,
+    /// The registered policy of an election, served by the policy route; `None`: always 404.
+    pub policy_source: Option<PolicySource>,
     /// Bytes all sessions together may hold in open chunked transfers (default about 186 MiB);
     /// one session holds at most a third, and a transfer that does not fit is answered `Busy`.
     pub transfer_budget: usize,
@@ -254,6 +268,12 @@ impl fmt::Debug for HubConfig {
             .field("body_read_timeout", &self.body_read_timeout)
             .field("heavy_write_timeout", &self.heavy_write_timeout)
             .field("heavy_write_rate", &self.heavy_write_rate)
+            .field("heavy_reads", &self.heavy_reads)
+            .field("cors_origins", &self.cors_origins)
+            .field(
+                "policy_source",
+                &self.policy_source.as_ref().map(|_| "<policy source>"),
+            )
             .field("transfer_budget", &self.transfer_budget)
             .field("max_quarantine", &self.max_quarantine)
             .field("max_parked", &self.max_parked)
@@ -310,6 +330,9 @@ impl HubConfig {
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             heavy_write_timeout: Duration::from_secs(10),
             heavy_write_rate: 1 << 20,
+            heavy_reads: DEFAULT_HEAVY_READS,
+            cors_origins: Vec::new(),
+            policy_source: None,
             transfer_budget: DEFAULT_TRANSFER_BUDGET,
             max_quarantine: 10_000,
             max_parked: 1_000,
@@ -377,6 +400,8 @@ mod tests {
             (c.max_live_elections_per_organizer, c.max_live_elections),
             (16, 1_000)
         );
+        assert_eq!((c.heavy_reads, c.cors_origins.len()), (4, 0));
+        assert!(c.policy_source.is_none());
     }
 
     #[test]

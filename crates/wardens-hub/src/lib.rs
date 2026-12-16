@@ -139,7 +139,7 @@ pub struct AppInner {
     /// uploads never keep an organizer from closing.
     pub control_budget: Arc<tokio::sync::Semaphore>,
     /// Seats for the HTTP reads that build large responses (census, log, batches).
-    pub heavy_reads: Arc<tokio::sync::Semaphore>,
+    pub heavy_reads: api::HeavySeats,
     /// Organizer keys that may create elections; `None`: any (`allow_any_organizer`).
     organizers: Option<std::collections::HashSet<Vec<u8>>>,
     workers: Mutex<HashMap<ElectionId, WorkerHandle>>,
@@ -285,6 +285,10 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
             "tally_deadline must be at most MAX_TALLY_DEADLINE ({MAX_TALLY_DEADLINE} s)"
         )));
     }
+    if config.heavy_reads == 0 {
+        return Err(HubError::Config("heavy_reads must be at least 1".into()));
+    }
+    let cors = api::cors_layer(&config.cors_origins).map_err(HubError::Config)?;
     let organizers = organizers(&config)?;
     create_data_dir(&config.data_dir).map_err(|e| {
         HubError::Config(format!(
@@ -334,7 +338,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
     let app = AppState(Arc::new(AppInner {
         body_budget,
         control_budget: Arc::new(tokio::sync::Semaphore::new(api::CONTROL_BUDGET_KIB)),
-        heavy_reads: Arc::new(tokio::sync::Semaphore::new(api::HEAVY_READS)),
+        heavy_reads: api::HeavySeats::new(config.heavy_reads),
         transfers,
         complaint_checks,
         complaints_in_flight: Default::default(),
@@ -368,7 +372,7 @@ pub async fn run(config: HubConfig) -> Result<HubHandle, HubError> {
         let h = spawn_worker(app.clone(), eid);
         let _ = h.cmds.try_send(ElectionCmd::Tick);
     }
-    let router = api::router(app.clone());
+    let router = api::router(app.clone(), cors);
     let signal_app = app.clone();
     let serve = tokio::spawn(async move {
         let r = axum::serve(listener, router)
