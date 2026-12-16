@@ -242,6 +242,12 @@ impl<A: HubApi> Node<A> {
         if row.params.verified() {
             self.core.kick_prover(eid);
         }
+        // SPEC.md "Custody": own ciphertexts are repaired apart from the log, also after the close.
+        if matches!(info.state, ElectionState::Closing | ElectionState::Tallying)
+            && let Err(e) = self.repair_own_cts(&row).await
+        {
+            tracing::warn!(election = %hex32(&eid), error = %e, "own ciphertext repair failed");
+        }
         match info.state {
             ElectionState::KeyCeremony => Ok(Vec::new()),
             ElectionState::Ready => {

@@ -416,9 +416,9 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   then stores the batch together with its own ciphertexts in one transaction. A failed fetch, a
   wrong count or a mismatch is a hub fault: nothing of that batch is stored, the local log does not
   advance, and catch-up retries on the next poll. Public-log sync and the completeness of the own
-  ciphertexts are checked apart: each catch-up also fetches the ciphertexts that committed
-  packages lack here, even when the public head matches, and a failed repair does not hold up the
-  log. A warden that learns from the election info that the election is terminal fetches nothing.
+  ciphertexts are checked apart: each catch-up, and each poll in `Closing` or `Tallying`, also
+  fetches the ciphertexts that committed packages lack here, even when the public head matches,
+  and a failed repair does not hold up the log. A warden that learns from the election info that the election is terminal fetches nothing.
 - **Deletion and the lifecycle gate.** The hub deletes every private ciphertext of an election
   (logged, held, quarantined) in the transaction that records `Finished` or any `Failed` state;
   there is no separate timer, since the hub reaches a terminal state by `tally_deadline`, at most

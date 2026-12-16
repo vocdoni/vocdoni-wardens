@@ -1,13 +1,14 @@
 //! Catch-up of this warden's own ciphertexts over its authenticated session (SPEC.md
 //! "Custody"): a batch is stored only with a bound `ct_i` of each of its packages; a wrong,
 //! missing or foreign answer is a hub fault that stores nothing and blames no voter; a lost
-//! session is retried; and missing rows are repaired while the public log is in sync.
+//! session is retried; and missing rows are repaired while the public log is in sync, also
+//! after the close.
 mod common;
 
 use common::*;
 use wardens_node::hub_api::FetchedCts;
 use wardens_protocol::state::ElectionState;
-use wardens_protocol::wire::{HubToWarden, WardenToHub};
+use wardens_protocol::wire::{ErrorCode, HubToWarden, WardenToHub};
 
 /// The hub announces batch `n` (just added to its log) without having offered it to the node.
 async fn announce(h: &Harness, n: u32) -> Option<WardenToHub> {
@@ -155,6 +156,75 @@ async fn recovery_repairs_missing_own_ciphertexts_with_the_log_in_sync() {
         h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
         2
     );
+}
+
+/// Two packages committed by catch-up, one own ciphertext lost before the close, the set
+/// frozen: the tally is refused (no abstain) and the hub is in `Tallying`.
+async fn tallying_without_one_own_ct(h: &mut Harness) {
+    h.ready().await;
+    let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
+    h.commit_by_catch_up(packages).await;
+    h.node.idle().await;
+    h.db()
+        .execute("DELETE FROM own_cts WHERE position = 1", [])
+        .unwrap();
+    let report = h.tally_start().await;
+    assert!(report.bad.is_empty());
+    let set = h.freeze(&[report]);
+    let r = h.node.handle_push(HubToWarden::ExclusionSet { set }).await;
+    assert!(
+        matches!(
+            r,
+            Some(WardenToHub::Error {
+                code: ErrorCode::InvalidState,
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
+}
+
+#[tokio::test]
+async fn recovery_repairs_missing_own_ciphertexts_after_the_close() {
+    let mut h = Harness::new("cts_repair_closed", election(&[0, 1, 2], 2, 2, 1, 3, 86));
+    tallying_without_one_own_ct(&mut h).await;
+    // The log matches the manifest, so only the repair fetches; the tally then publishes.
+    let out = h.node.reconcile_all().await;
+    assert_eq!(h.hub.with(|s| s.cts_calls.clone()), vec![0, 0]);
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 2);
+    assert!(
+        out.iter()
+            .any(|m| matches!(m, WardenToHub::PartialResult(_))),
+        "{out:?}"
+    );
+    let kind: String = h
+        .db()
+        .query_row("SELECT kind FROM tally_output", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kind, "partial");
+}
+
+/// Kill test of the one above: a hub that no longer serves the ciphertext (`NotFound`) leaves
+/// the row missing, so the publication there comes from the repair; the refusal stays.
+#[tokio::test]
+async fn without_the_repair_the_tally_stays_refused_after_the_close() {
+    let mut h = Harness::new(
+        "cts_repair_closed_kill",
+        election(&[0, 1, 2], 2, 2, 1, 3, 87),
+    );
+    tallying_without_one_own_ct(&mut h).await;
+    // The hub then answers the fetch with `NotFound`.
+    h.hub.with(|s| s.full.clear());
+    let out = h.node.reconcile_all().await;
+    assert_eq!(h.hub.with(|s| s.cts_calls.clone()), vec![0, 0]);
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1);
+    assert!(
+        !out.iter()
+            .any(|m| matches!(m, WardenToHub::PartialResult(_) | WardenToHub::Abstain(_))),
+        "{out:?}"
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM tally_output"), 0);
 }
 
 #[tokio::test]
