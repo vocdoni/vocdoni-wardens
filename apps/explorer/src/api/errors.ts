@@ -1,0 +1,66 @@
+import { WardensApiError, WardensNetworkError } from '@vocdoni/wardens-sdk'
+
+/** An error in the reader's terms. */
+export interface ErrorView {
+  title: string
+  detail: string
+  /** Extra advice, e.g. about mixed content. */
+  hint?: string
+  /** The hub could not be read at all, so changing hub is the way forward. */
+  hubProblem: boolean
+  notFound: boolean
+}
+
+const LOCAL = /^(localhost|127\.0\.0\.1|\[::1\])$/
+
+/** Whether an https page is asking an http hub, which browsers block unless the hub is local. */
+export const isMixedContent = (pageProtocol: string, hubUrl: string): boolean => {
+  try {
+    const hub = new URL(hubUrl)
+    return pageProtocol === 'https:' && hub.protocol === 'http:' && !LOCAL.test(hub.hostname)
+  } catch {
+    return false
+  }
+}
+
+export const MIXED_CONTENT_HINT =
+  'This page is served over https and the hub over http. Browsers block that (mixed content): use an https hub ' +
+  'URL, or open the explorer over http.'
+
+export const describeError = (err: unknown, hubUrl: string, pageProtocol = window.location.protocol): ErrorView => {
+  if (err instanceof WardensNetworkError) {
+    const unreachable = err.kind === 'unreachable' || err.kind === 'notAHub'
+    return {
+      title: unreachable ? 'Hub unreachable' : 'The hub did not answer',
+      detail:
+        err.kind === 'timeout'
+          ? `${hubUrl} did not answer in time.`
+          : `${hubUrl} is unreachable, or not a hub that serves the explorer (CORS).`,
+      hint: isMixedContent(pageProtocol, hubUrl) ? MIXED_CONTENT_HINT : undefined,
+      hubProblem: true,
+      notFound: false,
+    }
+  }
+  if (err instanceof WardensApiError) {
+    if (err.busy) {
+      return {
+        title: 'The hub is busy',
+        detail: 'Its explorer readers are full. The page retries on its own.',
+        hubProblem: false,
+        notFound: false,
+      }
+    }
+    return {
+      title: err.notFound ? 'Not found on this hub' : 'The hub refused the request',
+      detail: `${err.message} (code ${err.code})`,
+      hubProblem: false,
+      notFound: err.notFound,
+    }
+  }
+  return {
+    title: 'Something went wrong',
+    detail: err instanceof Error ? err.message : String(err),
+    hubProblem: false,
+    notFound: false,
+  }
+}

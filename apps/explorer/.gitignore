@@ -1,0 +1,14 @@
+node_modules
+dist
+.env
+.env.local
+.pnpm-store
+coverage/
+*.tsbuildinfo
+*.log
+test-results/
+playwright-report/
+blob-report/
+
+# The wasm-bindgen package is built by docker/explorer.Dockerfile, never committed.
+src/verify/pkg/

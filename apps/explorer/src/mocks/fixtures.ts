@@ -1,0 +1,315 @@
+/**
+ * Fixtures of two hubs, a stock one and a verified one, for development and tests without a
+ * network. Every id is derived from a label, so the data is the same on every run.
+ */
+import { sha256Hex } from '@vocdoni/wardens-sdk'
+import type { ElectionState } from '~types/api'
+
+export const STOCK_HUB = 'http://localhost:8700'
+export const VERIFIED_HUB = 'http://localhost:8701'
+
+export const mockHex = (label: string) => sha256Hex(`wardens-explorer-mock/${label}`)
+
+export type Coord = readonly [batchNo: number, position: number]
+
+/** What the mock verifier answers for an election, whatever its state says. */
+export type MockVerifierOutcome = 'refuted' | 'incomplete' | 'trap'
+
+export interface MockElection {
+  key: string
+  electionId: string
+  state: ElectionState
+  failure: 'ceremony_timeout' | 'tally_timeout' | 'inconsistent' | null
+  verified: boolean
+  eligibility: 'census' | 'csp'
+  nu: number
+  theta: number
+  quorumQ: number
+  numFields: number
+  maxValue: string
+  start: string
+  end: string
+  /** Packages per batch; `uniform` describes elections too large to list. */
+  batches: number[] | { count: number; k: number }
+  /** A voter's older ballot and the newer one that supersedes it. */
+  revotes: { old: Coord; new: Coord }[]
+  excluded: Coord[]
+  complaints: { index: number; at: Coord; kind: 'seed' | 'malformed'; packageStatus: 'excluded' | 'logged' }[]
+  quarantined: string[]
+  rejected: { pkgDigest: string; rejectedBy: number }[]
+  tally: string[] | null
+  consistency: 'consistent' | 'no_cross_check' | null
+  partials: { index: number; sums: string[] }[]
+  abstains: number[]
+  freeze: { ready: number[]; acks: number[] } | null
+  verifierOutcome?: MockVerifierOutcome
+}
+
+export interface MockWarden {
+  wardenId: string
+  slhPk: string
+  displayName: string
+  connected: boolean
+}
+
+export interface MockHub {
+  url: string
+  name: string
+  verified: boolean
+  wardens: MockWarden[]
+  /** Newest first, as the API lists them. */
+  elections: MockElection[]
+}
+
+const wardensOf = (hub: string, offline: number[] = []): MockWarden[] =>
+  [1, 2, 3].map((i) => ({
+    wardenId: mockHex(`${hub}/warden/${i}`),
+    slhPk: mockHex(`${hub}/slh/${i}`),
+    displayName: `${hub}-warden-${i}`,
+    connected: !offline.includes(i),
+  }))
+
+const at = (minutesAgo: number) => new Date(Date.UTC(2026, 11, 16, 12, 0, 0) - minutesAgo * 60_000).toISOString().replace('.000Z', 'Z')
+
+const election = (hub: string, key: string, over: Partial<MockElection>): MockElection => ({
+  key: `${hub}/${key}`,
+  electionId: mockHex(`${hub}/election/${key}`),
+  state: 'finished',
+  failure: null,
+  verified: hub === 'verified',
+  eligibility: hub === 'verified' ? 'census' : 'csp',
+  nu: 3,
+  theta: 2,
+  quorumQ: 2,
+  numFields: 2,
+  maxValue: '1',
+  start: at(600),
+  end: at(540),
+  batches: [],
+  revotes: [],
+  excluded: [],
+  complaints: [],
+  quarantined: [],
+  rejected: [],
+  tally: null,
+  consistency: null,
+  partials: [],
+  abstains: [],
+  freeze: null,
+  ...over,
+})
+
+const agree = (sums: string[], indexes = [0, 1, 2]) => indexes.map((index) => ({ index, sums }))
+
+const BIG = '76861433640456465'
+
+const stockElections = (): MockElection[] => {
+  const e = (key: string, over: Partial<MockElection>) => election('stock', key, over)
+  const named = [
+    e('open', { state: 'ready', batches: [4, 4, 4], start: at(30), end: at(-90) }),
+    e('ceremony', { state: 'key_ceremony', start: at(-10), end: at(-130) }),
+    e('closing', { state: 'closing', batches: [5, 2], start: at(200), end: at(5) }),
+    e('tallying', { state: 'tallying', batches: [3, 3], start: at(260), end: at(20), partials: agree(['4', '2'], [0]) }),
+    e('main', {
+      batches: [4, 3, 2],
+      revotes: [{ old: [0, 1], new: [2, 0] }],
+      excluded: [[1, 2]],
+      tally: ['4', '3'],
+      consistency: 'consistent',
+      partials: agree(['4', '3']),
+      start: at(400),
+      end: at(340),
+    }),
+    e('weights', {
+      numFields: 3,
+      maxValue: BIG,
+      batches: [2],
+      tally: [BIG, '12', '0'],
+      consistency: 'no_cross_check',
+      partials: agree([BIG, '12', '0'], [0, 2]),
+      abstains: [1],
+      start: at(700),
+      end: at(640),
+    }),
+    e('tampered', {
+      batches: [3, 3],
+      tally: ['4', '2'],
+      consistency: 'consistent',
+      partials: agree(['4', '2']),
+      verifierOutcome: 'refuted',
+      start: at(800),
+      end: at(740),
+    }),
+    e('cutoff', {
+      batches: [3, 2],
+      tally: ['3', '2'],
+      consistency: 'consistent',
+      partials: agree(['3', '2']),
+      verifierOutcome: 'incomplete',
+      start: at(900),
+      end: at(840),
+    }),
+    e('inconsistent', {
+      state: 'failed',
+      failure: 'inconsistent',
+      batches: [3, 3],
+      partials: [
+        { index: 0, sums: ['4', '2'] },
+        { index: 1, sums: ['4', '2'] },
+        { index: 2, sums: ['9', '2'] },
+      ],
+      start: at(1000),
+      end: at(940),
+    }),
+    e('ceremony-timeout', { state: 'failed', failure: 'ceremony_timeout', start: at(1100), end: at(1040) }),
+    e('huge', {
+      batches: { count: 2500, k: 100 },
+      tally: ['140231', '109769'],
+      consistency: 'consistent',
+      partials: agree(['140231', '109769']),
+      start: at(3000),
+      end: at(1500),
+    }),
+  ]
+  // Enough older elections for the list to need a second page.
+  const archive = Array.from({ length: 14 }, (_, i) =>
+    e(`archive-${i + 1}`, {
+      batches: [2 + (i % 3)],
+      tally: [String(1 + (i % 3)), '1'],
+      consistency: 'consistent',
+      partials: agree([String(1 + (i % 3)), '1']),
+      start: at(5000 + i * 1440),
+      end: at(4940 + i * 1440),
+    })
+  )
+  return [...named, ...archive]
+}
+
+const verifiedElections = (): MockElection[] => {
+  const e = (key: string, over: Partial<MockElection>) => election('verified', key, over)
+  return [
+    e('open', { state: 'ready', batches: [3, 3], start: at(40), end: at(-80) }),
+    e('ceremony', { state: 'key_ceremony', start: at(-5), end: at(-125) }),
+    e('closing', { state: 'closing', batches: [4, 1], start: at(180), end: at(4), freeze: { ready: [0, 1], acks: [] } }),
+    e('tallying', {
+      state: 'tallying',
+      batches: [3, 2],
+      start: at(240),
+      end: at(15),
+      freeze: { ready: [0, 1, 2], acks: [0, 1, 2] },
+    }),
+    e('main', {
+      batches: [3, 3, 3],
+      revotes: [{ old: [0, 2], new: [2, 1] }],
+      excluded: [[1, 0]],
+      complaints: [
+        { index: 1, at: [1, 0], kind: 'seed', packageStatus: 'excluded' },
+        { index: 2, at: [1, 1], kind: 'malformed', packageStatus: 'logged' },
+      ],
+      quarantined: [mockHex('verified/main/quarantined')],
+      rejected: [{ pkgDigest: mockHex('verified/main/rejected'), rejectedBy: 0 }],
+      tally: ['4', '3'],
+      consistency: 'consistent',
+      partials: agree(['4', '3']),
+      freeze: { ready: [0, 1, 2], acks: [0, 1, 2] },
+      start: at(420),
+      end: at(360),
+    }),
+    e('many-proofs', {
+      batches: { count: 30, k: 100 },
+      tally: ['1702', '1298'],
+      consistency: 'no_cross_check',
+      partials: agree(['1702', '1298'], [0, 1]),
+      freeze: { ready: [0, 1], acks: [0, 1] },
+      start: at(2000),
+      end: at(1400),
+    }),
+    e('tally-timeout', { state: 'failed', failure: 'tally_timeout', batches: [2], start: at(2600), end: at(2540) }),
+  ]
+}
+
+export const MOCK_HUBS: MockHub[] = [
+  { url: STOCK_HUB, name: 'Stock hub', verified: false, wardens: wardensOf('stock'), elections: stockElections() },
+  {
+    url: VERIFIED_HUB,
+    name: 'Verified hub',
+    verified: true,
+    wardens: wardensOf('verified', [3]),
+    elections: verifiedElections(),
+  },
+]
+
+export const mockHub = (url: string) => MOCK_HUBS.find((h) => h.url === url)
+
+/** The trusted-wardens list of a mock hub, in the README format. */
+export const mockTrustedList = (hub: MockHub) =>
+  `# trusted wardens of the mock ${hub.name.toLowerCase()}\n` +
+  hub.wardens.map((w) => `${w.slhPk} ${w.displayName}`).join('\n') +
+  '\n'
+
+/** Where the mock serves each hub's trusted list, as an operator would. */
+export const mockTrustedListUrl = (hub: MockHub) => `${hub.url}/mock/trusted.txt`
+
+export const mockElection = (hub: MockHub, key: string) => {
+  const found = hub.elections.find((e) => e.key.endsWith(`/${key}`))
+  if (!found) throw new Error(`no mock election ${key}`)
+  return found
+}
+
+// ---- derived data ------------------------------------------------------------------------------
+
+export const batchCount = (e: MockElection) => (Array.isArray(e.batches) ? e.batches.length : e.batches.count)
+export const batchSize = (e: MockElection, batchNo: number) =>
+  Array.isArray(e.batches) ? e.batches[batchNo] : e.batches.k
+export const ballotCount = (e: MockElection) =>
+  Array.isArray(e.batches) ? e.batches.reduce((a, b) => a + b, 0) : e.batches.count * e.batches.k
+export const voterCount = (e: MockElection) => ballotCount(e) - e.revotes.length
+
+const same = (a: Coord, b: Coord) => a[0] === b[0] && a[1] === b[1]
+const offsetOf = (e: MockElection, [batchNo, position]: Coord) =>
+  (Array.isArray(e.batches) ? e.batches.slice(0, batchNo).reduce((a, b) => a + b, 0) : batchNo * e.batches.k) +
+  position
+
+export const pkgDigestAt = (e: MockElection, [b, p]: Coord) => mockHex(`${e.key}/pkg/${b}/${p}`)
+export const paramsHexOf = (e: MockElection) => [0, 1, 2, 3].map((i) => mockHex(`${e.key}/params/${i}`)).join('')
+export const logHeadAt = (e: MockElection, batchNo: number) => mockHex(`${e.key}/head/${batchNo}`)
+
+/** Whether exclusions are known yet: from the frozen exclusion set on. */
+const exclusionsKnown = (e: MockElection) =>
+  e.state === 'tallying' || e.state === 'finished' || (e.state === 'failed' && e.failure !== 'ceremony_timeout')
+
+export const ballotAt = (e: MockElection, coord: Coord) => {
+  const revote = e.revotes.find((r) => same(r.old, coord))
+  // A revote carries its voter's id on both ballots.
+  const voterCoord = revote ? revote.new : coord
+  const excluded = exclusionsKnown(e) ? e.excluded.some((x) => same(x, coord)) : null
+  const superseded = Boolean(revote)
+  const castAt = new Date(Date.parse(e.start) + (offsetOf(e, coord) + 1) * 60_000).toISOString().replace('.000Z', 'Z')
+  return {
+    pkgDigest: pkgDigestAt(e, coord),
+    voterId: mockHex(`${e.key}/voter/${voterCoord[0]}/${voterCoord[1]}`),
+    castAt,
+    sizeBytes: (e.verified ? 21_540 : 3_412) + (offsetOf(e, coord) % 7) * 4,
+    superseded,
+    excluded,
+    counted: e.state === 'finished' ? !superseded && excluded !== true : null,
+  }
+}
+
+/** The position of a logged package, for elections small enough to index. */
+export const findBallot = (e: MockElection, pkgDigest: string): Coord | undefined => {
+  if (ballotCount(e) > 10_000) return undefined
+  for (let b = 0; b < batchCount(e); b++) {
+    for (let p = 0; p < batchSize(e, b); p++) {
+      if (pkgDigestAt(e, [b, p]) === pkgDigest) return [b, p]
+    }
+  }
+  return undefined
+}
+
+/** A receipt file for a ballot, as `wardens-cli vote --receipt-out` writes it. */
+export const mockReceipt = (e: MockElection, coord: Coord) => ({
+  electionId: e.electionId,
+  pkgDigest: pkgDigestAt(e, coord),
+  paramsHex: paramsHexOf(e),
+})

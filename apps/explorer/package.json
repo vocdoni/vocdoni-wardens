@@ -1,0 +1,60 @@
+{
+  "name": "wardens-explorer",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Web explorer and in-browser verifier for a vocdoni-wardens hub",
+  "license": "BUSL-1.1",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "packageManager": "pnpm@11.15.1",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:mock": "VITE_API_MOCK=1 VITE_VERIFY_MOCK=1 VITE_HUBS='Stock hub=http://localhost:8700|http://localhost:8700/mock/trusted.txt,Verified hub=http://localhost:8701|http://localhost:8701/mock/trusted.txt' vite",
+    "build": "chakra typegen ./src/theme/system.ts && vite build",
+    "lint": "tsc --noEmit && eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
+    "preview": "vite preview --port 4173",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "e2e": "playwright test",
+    "e2e:mock": "E2E_MOCK=1 playwright test",
+    "screenshots": "E2E_MOCK=1 SCREENSHOTS=1 playwright test --project=screenshots",
+    "chakra:typegen": "chakra typegen ./src/theme/system.ts",
+    "postinstall": "chakra typegen ./src/theme/system.ts"
+  },
+  "dependencies": {
+    "@chakra-ui/react": "^3.36.1",
+    "@emotion/react": "^11.14.0",
+    "@fontsource-variable/fraunces": "^5.3.0",
+    "@fontsource-variable/hanken-grotesk": "^5.3.0",
+    "@fontsource-variable/jetbrains-mono": "^5.3.0",
+    "@tanstack/react-query": "^5.59.16",
+    "@vocdoni/wardens-sdk": "workspace:*",
+    "next-themes": "^0.4.6",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-icons": "^5.3.0",
+    "react-router": "^7.18.5"
+  },
+  "devDependencies": {
+    "@chakra-ui/cli": "^3.36.1",
+    "@playwright/test": "^1.49.0",
+    "@testing-library/react": "^16.1.0",
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.11",
+    "@types/react-dom": "^18.3.0",
+    "@typescript-eslint/eslint-plugin": "^6.21.0",
+    "@typescript-eslint/parser": "^6.21.0",
+    "@vitejs/plugin-react": "^4.3.3",
+    "eslint": "^8.57.1",
+    "eslint-config-prettier": "^9.1.0",
+    "eslint-plugin-react-hooks": "^4.6.2",
+    "eslint-plugin-react-refresh": "^0.4.12",
+    "happy-dom": "^21.0.4",
+    "typescript": "^5.6.3",
+    "vite": "^6.4.5",
+    "vite-tsconfig-paths": "^4.3.2",
+    "vitest": "^5.0.5"
+  }
+}
