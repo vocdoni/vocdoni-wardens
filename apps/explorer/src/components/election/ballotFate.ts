@@ -1,0 +1,33 @@
+import type { Ballot } from '~types/api'
+
+export const BALLOT_STATUS: Record<Ballot['status'], { label: string; palette: 'green' | 'yellow' | 'red' | 'gray'; text: string }> = {
+  logged: {
+    label: 'Logged',
+    palette: 'green',
+    text: 'The package is in the election’s log, acknowledged by a quorum of wardens.',
+  },
+  quarantined: {
+    label: 'Quarantined',
+    palette: 'yellow',
+    text: 'The hub holds the package but has not logged it: a warden refused to acknowledge it. It is offered again, or rejected once a warden proves it is bad.',
+  },
+  rejected: {
+    label: 'Rejected',
+    palette: 'red',
+    text: 'A warden proved the package cannot be opened, so it never entered the log.',
+  },
+  unknown: {
+    label: 'Unknown to this hub',
+    palette: 'gray',
+    text: 'The hub holds no package with this digest in this election. Check the digest, and that this is the hub the ballot was sent to.',
+  },
+}
+
+/** What the hub says became of a logged ballot, in a sentence. */
+export const fateText = (ballot: Ballot): string => {
+  if (ballot.status !== 'logged') return BALLOT_STATUS[ballot.status].text
+  if (ballot.superseded) return 'Not counted: the same voter cast a later ballot, and only a voter’s latest ballot counts.'
+  if (ballot.excluded) return 'Not counted: it was excluded, because a warden reported it could not be opened.'
+  if (ballot.counted === true) return 'Counted: it is this voter’s latest ballot and it was not excluded.'
+  return 'Logged. Whether it counts is known once the election has finished: a later ballot of the same voter would replace it.'
+}

@@ -5,6 +5,11 @@ import { Skeleton, Stack } from '@chakra-ui/react'
 import { AppLayout } from '~components/layout/AppLayout'
 
 const Dashboard = lazy(() => import('~pages/Dashboard'))
+const Elections = lazy(() => import('~pages/Elections'))
+const ElectionDetail = lazy(() => import('~pages/ElectionDetail'))
+const BatchDetail = lazy(() => import('~pages/BatchDetail'))
+const BallotDetail = lazy(() => import('~pages/BallotDetail'))
+const VerifyReceipt = lazy(() => import('~pages/VerifyReceipt'))
 const Wardens = lazy(() => import('~pages/Wardens'))
 const Search = lazy(() => import('~pages/Search'))
 const NotFound = lazy(() => import('~pages/NotFound'))
@@ -18,13 +23,22 @@ const PageFallback = () => (
 
 const page = (node: ReactNode) => <Suspense fallback={<PageFallback />}>{node}</Suspense>
 
-/** Built once at module scope: a data router owns the history stack. */
+/**
+ * Built once at module scope: a data router owns the history stack. The receipt page takes its
+ * ids from the fragment (`/verify#<electionId>/<pkgDigest>`), which browsers do not send to the
+ * server that hosts the explorer.
+ */
 const router = createBrowserRouter([
   {
     path: '/',
     element: <AppLayout />,
     children: [
       { index: true, element: page(<Dashboard />) },
+      { path: 'elections', element: page(<Elections />) },
+      { path: 'elections/:electionId', element: page(<ElectionDetail />) },
+      { path: 'elections/:electionId/batches/:batchNo', element: page(<BatchDetail />) },
+      { path: 'elections/:electionId/ballots/:pkgDigest', element: page(<BallotDetail />) },
+      { path: 'verify', element: page(<VerifyReceipt />) },
       { path: 'wardens', element: page(<Wardens />) },
       { path: 'search', element: page(<Search />) },
       { path: '*', element: page(<NotFound />) },

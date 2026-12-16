@@ -1,0 +1,169 @@
+import { Box, Flex, Stack, Tag, Text } from '@chakra-ui/react'
+import { TallyList } from '~components/election/TallyList'
+import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
+import { HashDisplay } from '~components/shared/HashDisplay'
+import { Notice } from '~components/shared/Notice'
+import type { VerificationReport } from '~types/api'
+import { bytes } from '~utils/format'
+import { presentReport, trustSourceLabel, type PresentContext } from '~verify/present'
+
+const CHECKS: Record<VerificationReport['checkKind'], string> = {
+  full: 'Whole election',
+  fullWithProofs: 'Whole election, every ballot proof',
+  light: 'Light receipt check',
+}
+
+const sameTally = (a: string[] | null | undefined, b: string[] | null | undefined) =>
+  Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
+
+/** What a check found out about one package. */
+export const ReceiptFate = ({ receipt, light }: { receipt: NonNullable<VerificationReport['receipt']>; light: boolean }) => {
+  const reasons: string[] = []
+  if (receipt.logged === false) reasons.push('it is not in the election’s log')
+  if (receipt.final === false) reasons.push('the same voter cast a later ballot, which replaces it')
+  if (receipt.excluded === true) reasons.push('it was excluded from the count')
+  const palette = receipt.counted === true ? 'green' : receipt.counted === false ? 'red' : 'gray'
+  const label = receipt.counted === true ? 'Counted' : receipt.counted === false ? 'Not counted' : 'Not known yet'
+
+  return (
+    <Box border='1px solid' borderColor='border' borderRadius='md' p={3} data-testid='receipt-fate' data-counted={String(receipt.counted)}>
+      <Flex align='center' gap={2} wrap='wrap'>
+        <Text fontSize='sm' fontWeight='bold'>
+          This ballot
+        </Text>
+        <Tag.Root colorPalette={palette} size='lg'>
+          <Tag.Label>{label}</Tag.Label>
+        </Tag.Root>
+      </Flex>
+      <Box mt={1}>
+        <HashDisplay value={receipt.pkgDigest} full copyLabel='Package digest' />
+      </Box>
+      {receipt.counted === true && (
+        <Text fontSize='sm' mt={1}>
+          It is in the counted set that the tally was computed from.
+        </Text>
+      )}
+      {receipt.counted === false && (
+        <Text fontSize='sm' mt={1}>
+          {reasons.length > 0
+            ? `It is not in the counted set: ${reasons.join(', and ')}.`
+            : light
+              ? 'It is not in the counted set. The light check cannot tell why; run the full check to find out.'
+              : 'It is not in the counted set.'}
+        </Text>
+      )}
+    </Box>
+  )
+}
+
+interface Props {
+  report: VerificationReport
+  context?: PresentContext
+  /** The hub's JSON tally, to flag a difference from what the check computed. */
+  hubTally?: string[] | null
+}
+
+/**
+ * One run's report: the verdict badge, what it means, the tally the check computed, and the
+ * caveats. Rendered only for the run the page still asks about (see `useVerification`).
+ */
+export const ReportView = ({ report, context, hubTally }: Props) => {
+  const view = presentReport(report, context)
+  return (
+    <Stack gap={4} data-testid='verification-report' data-verdict={report.verdict} aria-live='polite'>
+      <Box>
+        {/* A plain box, not a Tag: tags clamp to one line, and this label must never be cut short. */}
+        <Box
+          display='inline-block'
+          colorPalette={view.tone}
+          bg={view.tone === 'gray' ? 'transparent' : 'colorPalette.subtle'}
+          color='colorPalette.fg'
+          border='1px solid'
+          borderColor={view.tone === 'gray' ? 'border.emphasized' : 'colorPalette.muted'}
+          borderRadius='xl'
+          px={4}
+          py={2}
+          fontSize='md'
+          fontWeight='bold'
+          lineHeight='short'
+          maxW='full'
+          data-testid='verdict-badge'
+          data-tone={view.tone}
+          data-self-consistency={view.selfConsistency ? 'true' : undefined}
+        >
+          {view.label}
+        </Box>
+        <Text mt={2} fontSize='sm'>
+          {view.summary}
+        </Text>
+      </Box>
+
+      {report.error && (
+        <Box bg='bg.muted' borderRadius='sm' p={3}>
+          <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide'>
+            {report.verdict === 'refuted' ? 'What failed' : 'What happened'}
+          </Text>
+          <Text fontFamily='mono' fontSize='sm' overflowWrap='anywhere' data-testid='report-error'>
+            {report.error}
+          </Text>
+        </Box>
+      )}
+
+      {report.receipt && <ReceiptFate receipt={report.receipt} light={report.checkKind === 'light'} />}
+
+      {view.showTally && report.tally && (
+        <Box>
+          <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={1}>
+            {view.selfConsistency ? 'Tally recomputed by the check (not independently verified)' : 'Tally computed by the check'}
+          </Text>
+          <TallyList tally={report.tally} label='Tally computed by the check' />
+          {hubTally !== undefined && !sameTally(report.tally, hubTally) && (
+            <Box mt={2}>
+              <Notice status='error' title='This differs from the tally the hub reports'>
+                Trust the check, not the hub’s page.
+              </Notice>
+            </Box>
+          )}
+        </Box>
+      )}
+
+      <DetailGrid columns={{ base: 1, sm: 2 }} gap={4}>
+        <DetailRow label='Check'>{CHECKS[report.checkKind]}</DetailRow>
+        <DetailRow label='Trust anchor'>
+          <Text as='span' color={view.selfConsistency ? 'orange.fg' : undefined}>
+            {trustSourceLabel(report.trustSource)}
+          </Text>
+          {report.trustListSha256 && (
+            <Box>
+              <HashDisplay value={report.trustListSha256} copyLabel='Trusted list SHA-256' left={12} right={8} />
+            </Box>
+          )}
+        </DetailRow>
+        {report.state && <DetailRow label='State the check proved'>{report.state.replace(/_/g, ' ')}</DetailRow>}
+        {report.consistency && <DetailRow label='Partial sums'>{report.consistency.replace(/_/g, ' ')}</DetailRow>}
+        {report.excludedCount !== null && <DetailRow label='Excluded ballots'>{report.excludedCount}</DetailRow>}
+        <DetailRow label='Data received'>{bytes(report.bytesReceived)}</DetailRow>
+        {report.manifestHead && (
+          <DetailRow label='Manifest head'>
+            <HashDisplay value={report.manifestHead} copyLabel='Manifest head' />
+          </DetailRow>
+        )}
+        {report.paramsDigest && (
+          <DetailRow label='Params digest'>
+            <HashDisplay value={report.paramsDigest} copyLabel='Params digest' />
+          </DetailRow>
+        )}
+      </DetailGrid>
+
+      {view.notes.length > 0 && (
+        <Box as='ul' pl={5} m={0} listStyleType='disc' fontSize='sm' color='fg.muted' aria-label='What this check covers'>
+          {view.notes.map((note) => (
+            <Box as='li' key={note} mb={1}>
+              {note}
+            </Box>
+          ))}
+        </Box>
+      )}
+    </Stack>
+  )
+}
