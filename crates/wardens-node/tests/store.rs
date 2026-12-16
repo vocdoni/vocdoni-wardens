@@ -918,6 +918,29 @@ fn destruction_deletes_the_own_ciphertexts_and_no_write_brings_them_back() {
         (count(&conn, "own_cts"), count(&conn, "quarantine_cts")),
         (0, 0)
     );
+    // The same writes into a live election of the same store succeed: the refusals above are
+    // the destruction's.
+    let live = [6u8; 32];
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, x'00', x'00', 1, x'00', 0, 'closing', 0)",
+        params![live.as_slice()],
+    )
+    .unwrap();
+    store_pending(&mut conn, &live, 0, &[7; 32], &[4; 32], &[pkg(4)], u32::MAX).unwrap();
+    assert_eq!(count(&conn, "own_cts"), 1);
+    let entry = wardens_protocol::batch::LogEntryInfo {
+        batch_no: 0,
+        ..entry
+    };
+    store_committed(&mut conn, &live, &entry, &[pkg(9)], u32::MAX).unwrap();
+    quarantine_packages(&mut conn, &live, &[([10; 32], vec![10], vec![10; 1088])]).unwrap();
+    conn.execute("DELETE FROM own_cts", []).unwrap();
+    repair_own_cts(&mut conn, &live, 0, &[(0, vec![9; 1088])]).unwrap();
+    assert_eq!(
+        (count(&conn, "own_cts"), count(&conn, "quarantine_cts")),
+        (1, 1)
+    );
     // Idempotent.
     mark_destroyed(&mut conn, &eid).unwrap();
 }

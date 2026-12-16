@@ -477,6 +477,38 @@ async fn a_missing_seed_gets_no_new_freeze_ack() {
     );
 }
 
+/// SPEC.md "Custody": a warden that lacks its own ciphertext of a counted package acks no
+/// freeze, even with every status `ok`; with the row back, the same request is acked.
+#[tokio::test]
+async fn a_missing_own_ciphertext_gets_no_freeze_ack() {
+    let (h, own) = closed("freeze_missing_own_ct", 4, 3, &[]).await;
+    let req = request(&h, vec![own, sim_ready(&h, 2, &[]), sim_ready(&h, 3, &[])]);
+    let ct: Vec<u8> = h
+        .db()
+        .query_row("SELECT ct FROM own_cts WHERE position = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    h.db()
+        .execute("DELETE FROM own_cts WHERE position = 1", [])
+        .unwrap();
+    let (code, detail) = refused(push(&h, freeze_msg(&req)).await);
+    assert_eq!(code, ErrorCode::InvalidState, "{detail}");
+    assert!(detail.contains("own ciphertexts"), "{detail}");
+    assert_eq!(h.count("SELECT COUNT(*) FROM freeze_ack"), 0);
+    h.db()
+        .execute(
+            "INSERT INTO own_cts (election_id, batch_no, position, ct) VALUES (?1, 0, 1, ?2)",
+            rusqlite::params![h.e.eid().as_slice(), ct],
+        )
+        .unwrap();
+    let reply = push(&h, freeze_msg(&req)).await;
+    assert!(
+        matches!(reply, Some(WardenToHub::FreezeAck(_))),
+        "{reply:?}"
+    );
+}
+
 /// The hub's freeze summary names the Ready messages to fetch: indices that cannot be a quorum
 /// of distinct committee positions are refused before a single fetch.
 #[tokio::test]
