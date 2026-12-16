@@ -582,6 +582,16 @@ impl<A: HubApi> Node<A> {
         self.ensure_at_manifest(eid, m.batch_count, m.manifest_head)
             .await?;
         self.open_all(eid).await?;
+        // SPEC.md "Custody": the report is signed once, so not over packages left unopened for
+        // want of their own ciphertext; the next poll repairs the row first, then retries.
+        let (core, row2) = (self.core.clone(), row.clone());
+        blocking(move || {
+            let log = core.with_db(|c| store::logged_packages(c, &eid))?;
+            let unopened: Vec<LoggedPackage> =
+                (log.into_iter().filter(|(_, s)| s.is_none()).map(|(p, _)| p)).collect();
+            require_own_cts(&core, &row2, &unopened)
+        })
+        .await?;
         let core = self.core.clone();
         let manifest = m.clone();
         let msg = blocking(move || {

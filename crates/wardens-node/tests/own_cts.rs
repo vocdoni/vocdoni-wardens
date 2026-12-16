@@ -130,7 +130,7 @@ async fn without_the_ct_check_a_flipped_ciphertext_is_acked() {
 }
 
 /// A stored own ciphertext that no longer hashes to its `cd_i` is dropped for a repair, and its
-/// package stays unopened: never `bad_transport`.
+/// package stays unopened: never `bad_transport`, and no report until the repair brings it back.
 #[tokio::test]
 async fn a_stored_ciphertext_that_no_longer_binds_is_dropped_not_blamed() {
     let mut h = Harness::new("own_cts_unbound", election(&[0, 1, 2], 2, 2, 1, 3, 75));
@@ -140,12 +140,25 @@ async fn a_stored_ciphertext_that_no_longer_binds_is_dropped_not_blamed() {
     let mut rows: Vec<_> = packages.iter().map(|p| h.row(p)).collect();
     rows[0].own_ct[5] ^= 1;
     wardens_node::store::store_committed(&mut h.db(), &h.e.eid(), &entry, &rows, u32::MAX).unwrap();
-    let report = h.tally_start().await;
-    assert!(report.bad.is_empty());
+    assert_eq!(err_code(close(&h).await), ErrorCode::InvalidState);
     assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 1);
     assert_eq!(
         h.count("SELECT COUNT(*) FROM packages WHERE status IS NULL"),
         1
+    );
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'bad_transport'"),
+        0
+    );
+    // The next poll repairs the row from the hub first; both packages then open.
+    let out = h.node.reconcile_all().await;
+    let [WardenToHub::ExclusionReport(report)] = &out[..] else {
+        panic!("expected one ExclusionReport, got {out:?}");
+    };
+    assert!(report.bad.is_empty());
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM packages WHERE status = 'ok'"),
+        2
     );
 }
 
@@ -296,11 +309,21 @@ async fn only_the_public_form_and_the_own_ciphertext_are_stored() {
     }
 }
 
-/// A committed package whose own ciphertext is gone is left unopened, never `bad_transport` or
-/// reported, and the tally refuses (no partial, no abstain) until the row is back.
-#[tokio::test]
-async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregate() {
-    let mut h = Harness::new("own_cts_missing", election(&[0, 1, 2], 2, 2, 1, 3, 74));
+/// The close of the fake hub's log, as `Harness::tally_start` sends it, with the node's reply.
+async fn close(h: &Harness) -> Option<WardenToHub> {
+    let m = h.manifest();
+    h.hub.with(|s| {
+        s.manifest = Some(m.clone());
+        let info = s.info.as_mut().unwrap();
+        info.state = wardens_protocol::state::ElectionState::Closing;
+        info.close_sig = Some(h.e.close_sig.clone());
+    });
+    h.node.handle_push(h.close_push(m)).await
+}
+
+/// One batch of two packages committed without an opening, the own ciphertext of the second
+/// gone and withheld by the hub, so no catch-up repair brings it back; returns the rows.
+async fn committed_without_one_own_ct(h: &mut Harness) -> Vec<wardens_node::store::PackageRow> {
     h.ready().await;
     let packages = vec![h.ballot(0, &[1]), h.ballot(1, &[0])];
     let entry = h.hub_commit(packages.clone(), vec![], &[2, 3]);
@@ -309,10 +332,42 @@ async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregat
     h.db()
         .execute("DELETE FROM own_cts WHERE position = 1", [])
         .unwrap();
-    // The hub withholds it, so no catch-up repair brings it back.
     h.hub.with(|s| s.cts_edit = Some(|f| f.cts.clear()));
-    let report = h.tally_start().await;
-    assert!(report.bad.is_empty(), "nothing reported");
+    rows
+}
+
+/// SPEC.md "Custody": the report is signed once, so a warden that lacks the own ciphertext of an
+/// unopened package signs none; with the row back (as a repair puts it), the same close gets it.
+#[tokio::test]
+async fn a_missing_own_ciphertext_gets_no_report() {
+    let mut h = Harness::new("own_cts_no_report", election(&[0, 1, 2], 2, 2, 1, 3, 79));
+    let rows = committed_without_one_own_ct(&mut h).await;
+    let r = close(&h).await;
+    assert_eq!(err_code(r), ErrorCode::InvalidState);
+    assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
+    h.db()
+        .execute(
+            "INSERT INTO own_cts (election_id, batch_no, position, ct) VALUES (?1, 0, 1, ?2)",
+            rusqlite::params![h.e.eid().as_slice(), rows[1].own_ct],
+        )
+        .unwrap();
+    let r = close(&h).await;
+    let Some(WardenToHub::ExclusionReport(report)) = r else {
+        panic!("expected ExclusionReport, got {r:?}");
+    };
+    assert!(report.bad.is_empty(), "both packages open");
+    assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 1);
+}
+
+/// A committed package whose own ciphertext is gone is left unopened, never `bad_transport` or
+/// reported, and the tally refuses (no partial, no abstain) until the row is back.
+#[tokio::test]
+async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregate() {
+    let mut h = Harness::new("own_cts_missing", election(&[0, 1, 2], 2, 2, 1, 3, 74));
+    let rows = committed_without_one_own_ct(&mut h).await;
+    // No report either (a_missing_own_ciphertext_gets_no_report): the set comes from the others.
+    assert_eq!(err_code(close(&h).await), ErrorCode::InvalidState);
+    assert_eq!(h.count("SELECT COUNT(*) FROM exclusion_report"), 0);
     assert_eq!(
         h.count("SELECT COUNT(*) FROM packages WHERE status IS NULL"),
         1
@@ -321,7 +376,7 @@ async fn a_missing_own_ciphertext_is_never_bad_transport_and_blocks_the_aggregat
         h.count("SELECT COUNT(*) FROM packages WHERE status = 'bad_transport'"),
         0
     );
-    let set = h.freeze(&[report]);
+    let set = h.freeze(&[]);
     let r = h
         .node
         .handle_push(HubToWarden::ExclusionSet { set: set.clone() })

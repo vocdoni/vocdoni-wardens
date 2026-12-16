@@ -442,10 +442,11 @@ Each warden receives and stores only its own ciphertext `ct_i` of each package.
   hash-matching own `ct_i`. A missing or mismatched own ciphertext is a delivery or storage
   error, never `bad_transport`: the package stays unopened, and a stored ciphertext that no longer
   matches is dropped so it is fetched again. Only a correctly bound ciphertext whose seed fails the
-  opening check enters the complaint path. Before a freeze ack or an aggregate the warden checks
-  that it holds every own ciphertext of the counted set, since a past `ok` status is no evidence
-  that the row is still there; without them it refuses, and retries later, rather than ack, abstain
-  or publish an aggregate over a subset. Before signing a new freeze ack it also checks each one's
+  opening check enters the complaint path. Before the Ready or exclusion report, a freeze ack or an
+  aggregate the warden checks that it holds every own ciphertext of the counted set (for the
+  report, which is signed once, of every package it has not opened), since a past `ok` status is
+  no evidence that the row is still there; without them it refuses, and retries later, rather than
+  report, ack, abstain or publish an aggregate over a subset. Before signing a new freeze ack it also checks each one's
   length and `cd_i`, and drops one that no longer matches for a repair; a freeze ack already
   stored is sent again as stored. Unavailability never changes the counted set.
 
