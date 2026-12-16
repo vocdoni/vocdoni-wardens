@@ -136,7 +136,7 @@ contract](#151-security-contract) states what is and is not claimed.
 | Crate | Role |
 |---|---|
 | `wardens-crypto` | Constant-time Goldilocks field, Shamir, the lattice commitment (sampler, NTT, matrix, share commitments, aggregate check), ML-KEM-768, SHAKE256 seeds, Blake3 hashing, SLH-DSA (wardens) and ML-DSA (voters, organizer) wrappers. No IO. |
-| `wardens-protocol` | Canonical encodings, params and eligibility, CSP credentials, key ceremony, ballot packages (v7), batches and custody certificates, selection, tally and aggregate check, complaints, wire types. No IO. |
+| `wardens-protocol` | Canonical encodings, params and eligibility, CSP credentials, key ceremony, ballot packages (v8, full and public form), batches and custody certificates, selection, tally and aggregate check, complaints, wire types. No IO. |
 | `wardens-hub` | HTTP API, warden WebSocket sessions, sqlite batch log, election state machine, scheduler. Binary `wardens-hub`. |
 | `wardens-node` | Warden daemon: session, sqlite store, seed files, ceremony, custody, catch-up, tally, secret destruction. Binary `warden`. |
 | `wardens-sdk` | Organizer, voter, sequencer and verifier clients. |
