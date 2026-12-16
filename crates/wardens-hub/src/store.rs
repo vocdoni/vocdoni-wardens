@@ -496,10 +496,22 @@ fn erasing<T>(
             tx.commit()?;
             Ok(out)
         });
+    // The committed outcome stands whatever the housekeeping gives. Column 0 is 1 when an open
+    // reader kept the WAL from truncating: it then holds the deleted bytes until a later checkpoint.
     if out.is_ok() {
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            r.get::<_, i64>(0)
+        }) {
+            Ok(0) => {}
+            Ok(_) => {
+                tracing::warn!("WAL not truncated after a ciphertext deletion: a reader holds it")
+            }
+            Err(e) => tracing::warn!(error = %e, "WAL not truncated after a ciphertext deletion"),
+        }
     }
-    conn.pragma_update(None, "secure_delete", "OFF")?;
+    if let Err(e) = conn.pragma_update(None, "secure_delete", "OFF") {
+        tracing::warn!(error = %e, "secure_delete left on after a ciphertext deletion");
+    }
     out
 }
 

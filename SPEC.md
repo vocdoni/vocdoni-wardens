@@ -2558,9 +2558,13 @@ in the transaction that records `Finished` or any `Failed` state, a held package
 or rejected, and at start-up those of every election already terminal; a warden deletes its own in
 the transaction that records the seed destruction, and at start-up those of every election already
 destroyed. The terminal and the destruction transaction run with `PRAGMA secure_delete = ON`,
-followed by `PRAGMA wal_checkpoint(TRUNCATE)`, then `secure_delete` goes back to off; the deletion
-of a held package's ciphertexts when it is dropped or rejected, and of a pending batch that is
-replaced, run with it off. Erasure is logical: SQLite zeroes only what that one transaction frees.
+followed by `PRAGMA wal_checkpoint(TRUNCATE)`, then `secure_delete` goes back to off. A reader open
+at that moment keeps the checkpoint from truncating: the truncation is then skipped and logged,
+and the WAL MAY hold the deleted ciphertexts until a later checkpoint overwrites them. A failed
+checkpoint is logged the same way; neither undoes nor fails the committed transaction, and the
+warden goes on to erase the seed file. The deletion of a held package's ciphertexts when it is
+dropped or rejected, and of a pending batch that is replaced, run with `secure_delete` off.
+Erasure is logical: SQLite zeroes only what that one transaction frees.
 Ciphertext bytes MAY remain in the database file afterwards, in the unallocated space of pages
 still in use and in pages freed by earlier transactions, and nobody can verify that a party erased
 what it held. **A ciphertext-bearing database or its journal MUST be excluded from retained

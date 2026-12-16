@@ -1545,3 +1545,85 @@ fn opening_sweeps_the_ciphertexts_of_terminal_elections() {
         assert_eq!((cts_of(&conn, &live), cts_of(&conn, &gone)), (2, 0));
     }
 }
+
+/// Refuses, on `conn`, the WAL checkpoint and the `secure_delete` restore that follow a
+/// ciphertext deletion: an injected housekeeping failure after the commit.
+fn deny_housekeeping(conn: &mut rusqlite::Connection) {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            ..
+        } => Authorization::Deny,
+        AuthAction::Pragma {
+            pragma_name: "secure_delete",
+            pragma_value: Some(v),
+        } if v.eq_ignore_ascii_case("off") => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+}
+
+fn state_in(path: &std::path::Path, eid: &[u8; 32]) -> String {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT state FROM elections WHERE election_id = ?1",
+        [eid.as_slice()],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// SPEC.md "Secrets and backups": a reader that keeps the WAL from truncating, or a failed
+/// checkpoint or `secure_delete` restore, leaves the committed terminal state and its deletion
+/// as they are, and the transition is reported done.
+#[test]
+fn a_terminal_state_stands_whatever_the_wal_checkpoint_gives() {
+    use wardens_protocol::state::FailReason;
+    use wardens_protocol::tally::{Consistency, ElectionResult};
+    let dir = tmpdir("cts_checkpoint");
+    let path = dir.join("hub.db");
+    let mut conn = hub_store::open(&path).unwrap();
+    conn.busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    let (failed, finished) = ([26u8; 32], [27u8; 32]);
+    ready_election(&conn, failed, [4; 32]);
+    ready_election(&conn, finished, [4; 32]);
+    hold_with_cts(&mut conn, &failed, 1, 1, 200);
+    hold_with_cts(&mut conn, &finished, 2, 2, 200);
+    // A pooled read in progress: its snapshot keeps the WAL from truncating.
+    let reader = hub_store::open_reader(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let held: i64 = reader
+        .query_row("SELECT COUNT(*) FROM cts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(held, 4);
+    let state = hub_store::fail(&mut conn, &failed, FailReason::TallyTimeout).unwrap();
+    assert_eq!(state, ElectionState::Failed(FailReason::TallyTimeout));
+    let wal = std::fs::metadata(format!("{}-wal", path.display())).unwrap();
+    assert!(wal.len() > 0, "the reader kept the WAL");
+    let secure: i64 = conn
+        .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(secure, 0);
+    drop(reader);
+    assert_eq!(cts_of(&conn, &failed), 0);
+    // A checkpoint error and a failed restore after the commit.
+    conn.execute(
+        "UPDATE elections SET state = 'tallying' WHERE election_id = ?1",
+        [finished.as_slice()],
+    )
+    .unwrap();
+    deny_housekeeping(&mut conn);
+    let result = ElectionResult {
+        election_id: finished,
+        tally: vec![],
+        consistency: Consistency::NoCrossCheck,
+    };
+    hub_store::finish(&mut conn, &finished, &result).unwrap();
+    drop(conn);
+    assert_eq!(state_in(&path, &failed), "failed_tally_timeout");
+    assert_eq!(state_in(&path, &finished), "finished");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(cts_of(&conn, &failed) + cts_of(&conn, &finished), 0);
+}

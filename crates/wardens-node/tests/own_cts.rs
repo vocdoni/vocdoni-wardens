@@ -376,3 +376,36 @@ async fn the_hard_expiry_deletes_the_own_ciphertexts() {
     assert_eq!(h.node.expire_due().unwrap(), vec![h.e.eid()]);
     assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 0);
 }
+
+/// A reader that keeps the WAL from truncating after the deletion does not hold up the seed
+/// destruction (SPEC.md "Secrets and backups").
+#[tokio::test]
+async fn the_hard_expiry_destroys_the_seed_while_a_reader_holds_the_wal() {
+    let mut h = Harness::new(
+        "own_cts_expiry_reader",
+        election(&[0, 1, 2], 2, 2, 1, 3, 78),
+    );
+    h.ready().await;
+    let b = h.ballot(0, &[1]);
+    h.commit(vec![b]).await;
+    h.node.idle().await;
+    h.db()
+        .execute("UPDATE elections SET end_time = ?1", [expired_end(10)])
+        .unwrap();
+    let seed = h.dir.join("secrets").join(format!(
+        "{}.seed",
+        wardens_protocol::wire::hex32(&h.e.eid())
+    ));
+    assert!(seed.exists());
+    let reader = h.db();
+    reader.execute_batch("BEGIN").unwrap();
+    let held: i64 = reader
+        .query_row("SELECT COUNT(*) FROM own_cts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(held, 1);
+    assert_eq!(h.node.expire_due().unwrap(), vec![h.e.eid()]);
+    assert!(!seed.exists(), "seed destroyed");
+    drop(reader);
+    assert_eq!(h.count("SELECT secrets_destroyed FROM elections"), 1);
+    assert_eq!(h.count("SELECT COUNT(*) FROM own_cts"), 0);
+}

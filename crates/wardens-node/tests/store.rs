@@ -980,3 +980,69 @@ fn opening_sweeps_the_own_ciphertexts_of_destroyed_elections() {
         assert_eq!((left(&conn, &live), left(&conn, &gone)), (1, 0));
     }
 }
+
+/// SPEC.md "Secrets and backups": a reader that keeps the WAL from truncating, or a failed
+/// checkpoint or `secure_delete` restore, leaves the committed destruction as it is, and
+/// `mark_destroyed` reports it done.
+#[test]
+fn a_destruction_stands_whatever_the_wal_checkpoint_gives() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let dir = tmpdir("destroy_checkpoint");
+    let (held, denied) = ([8u8; 32], [9u8; 32]);
+    let mut conn = node_with_election(&dir, held);
+    conn.execute(
+        "INSERT INTO elections (election_id, params, organizer_sig, my_index, election_key, end_time, hub_state, created_at)
+         VALUES (?1, x'00', x'00', 1, x'00', 0, 'closing', 0)",
+        params![denied.as_slice()],
+    )
+    .unwrap();
+    conn.busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    store_pending(&mut conn, &held, 0, &[7; 32], &[2; 32], &[pkg(2)], u32::MAX).unwrap();
+    store_pending(
+        &mut conn,
+        &denied,
+        0,
+        &[7; 32],
+        &[3; 32],
+        &[pkg(3)],
+        u32::MAX,
+    )
+    .unwrap();
+    let reader = rusqlite::Connection::open(dir.join("warden.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let n: i64 = reader
+        .query_row("SELECT COUNT(*) FROM own_cts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 2);
+    mark_destroyed(&mut conn, &held).unwrap();
+    assert!(std::fs::metadata(dir.join("warden.db-wal")).unwrap().len() > 0);
+    let secure: i64 = conn
+        .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(secure, 0);
+    drop(reader);
+    // A checkpoint error and a failed restore after the commit.
+    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Pragma {
+            pragma_name: "wal_checkpoint",
+            ..
+        } => Authorization::Deny,
+        AuthAction::Pragma {
+            pragma_name: "secure_delete",
+            pragma_value: Some(v),
+        } if v.eq_ignore_ascii_case("off") => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))
+    .unwrap();
+    mark_destroyed(&mut conn, &denied).unwrap();
+    drop(conn);
+    let conn = rusqlite::Connection::open(dir.join("warden.db")).unwrap();
+    for eid in [held, denied] {
+        assert!(secrets_destroyed(&conn, &eid).unwrap());
+    }
+    let left: i64 = conn
+        .query_row("SELECT COUNT(*) FROM own_cts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+}
