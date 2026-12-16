@@ -463,7 +463,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
             voter_id: [v; 32],
             nonce: [d; 32],
             envelope: &e,
-            cts: &[],
+            cts: &[vec![d; 1088], vec![d; 1088]],
         };
         hub_store::hold(c, &eid, &q, i, 1, 3, 2).unwrap()
     };
@@ -509,7 +509,7 @@ fn quarantine_holds_the_latest_package_of_a_voter_within_its_bounds() {
         hub_store::held_since(&conn, &eid, i64::MAX).unwrap(),
         vec![[2; 32], [3; 32], [4; 32]]
     );
-    let loaded = hub_store::load_held(&conn, &eid, &[[9; 32], [2; 32], [3; 32]], 9).unwrap();
+    let loaded = hub_store::load_held(&conn, &eid, &[[9; 32], [2; 32], [3; 32]], 9, 2).unwrap();
     assert_eq!(
         loaded.len(),
         1,
@@ -1626,4 +1626,43 @@ fn a_terminal_state_stands_whatever_the_wal_checkpoint_gives() {
     assert_eq!(state_in(&path, &finished), "finished");
     let conn = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(cts_of(&conn, &failed) + cts_of(&conn, &finished), 0);
+}
+
+/// A package's ciphertexts come back as exactly `1..=nu` in index order; a gap, which would shift
+/// a ciphertext to another warden, is an error and the package is not offered.
+#[test]
+fn package_cts_refuse_a_gap_and_a_held_package_with_one_is_not_loaded() {
+    let dir = tmpdir("cts_gap");
+    let mut conn = hub_store::open(&dir.join("hub.db")).unwrap();
+    let eid = [30u8; 32];
+    ready_election(&conn, eid, [4; 32]);
+    hold_with_cts(&mut conn, &eid, 1, 1, 200);
+    hold_with_cts(&mut conn, &eid, 2, 2, 200);
+    let want = vec![vec![1; 1088], vec![2; 1088]];
+    assert_eq!(
+        hub_store::package_cts(&conn, &eid, &[1; 32], 2).unwrap(),
+        want
+    );
+    let both = hub_store::load_held(&conn, &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].cts, want);
+    // Wrong expected count, a missing first row and a missing last row all fail.
+    assert!(hub_store::package_cts(&conn, &eid, &[1; 32], 3).is_err());
+    conn.execute(
+        "DELETE FROM cts WHERE pkg_digest = ?1 AND idx = 1",
+        [[1u8; 32].as_slice()],
+    )
+    .unwrap();
+    assert!(matches!(
+        hub_store::package_cts(&conn, &eid, &[1; 32], 2),
+        Err(HubStoreError::Corrupt(_))
+    ));
+    conn.execute(
+        "DELETE FROM cts WHERE pkg_digest = ?1 AND idx = 2",
+        [[2u8; 32].as_slice()],
+    )
+    .unwrap();
+    assert!(hub_store::package_cts(&conn, &eid, &[2; 32], 2).is_err());
+    let none = hub_store::load_held(&conn, &eid, &[[1; 32], [2; 32]], usize::MAX, 2).unwrap();
+    assert!(none.is_empty(), "damaged packages are not offered");
 }

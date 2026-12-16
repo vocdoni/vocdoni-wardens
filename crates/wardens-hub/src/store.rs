@@ -420,17 +420,32 @@ fn insert_cts(
     Ok(())
 }
 
-/// The ciphertexts `ct_1..ct_ν` the hub holds for package `digest`, in index order.
+/// The ciphertexts `ct_1..ct_ν` the hub holds for package `digest`, in index order. Anything
+/// but exactly indices `1..=nu` is corruption: a gap would hand a ciphertext to the wrong warden.
 pub fn package_cts(
     conn: &Connection,
     eid: &ElectionId,
     digest: &Digest,
+    nu: u8,
 ) -> Result<Vec<Vec<u8>>, HubStoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT ct FROM cts WHERE election_id = ?1 AND pkg_digest = ?2 ORDER BY idx",
+        "SELECT idx, ct FROM cts WHERE election_id = ?1 AND pkg_digest = ?2 ORDER BY idx",
     )?;
-    let rows = stmt.query_map(params![eid.as_slice(), digest.as_slice()], |r| r.get(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let rows = stmt.query_map(params![eid.as_slice(), digest.as_slice()], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut out = Vec::with_capacity(usize::from(nu));
+    for (want, row) in (1i64..).zip(rows) {
+        let (idx, ct) = row?;
+        if idx != want {
+            return Err(HubStoreError::Corrupt("package ciphertext index gap"));
+        }
+        out.push(ct);
+    }
+    if out.len() != usize::from(nu) {
+        return Err(HubStoreError::Corrupt("package ciphertext count"));
+    }
+    Ok(out)
 }
 
 /// Schema version kept in `PRAGMA user_version`; any other is refused.
@@ -1173,6 +1188,7 @@ pub fn load_held(
     eid: &ElectionId,
     digests: &[Digest],
     max_bytes: usize,
+    nu: u8,
 ) -> Result<Vec<Held>, HubStoreError> {
     let mut stmt = conn.prepare_cached(
         "SELECT voter_id, nonce, package, proof, voter_pk, voter_sig, csp_sig FROM quarantine
@@ -1199,6 +1215,14 @@ pub fn load_held(
         let Some((v, n, envelope)) = row else {
             continue;
         };
+        // A package with damaged ciphertexts is not offered; the rest of the window is.
+        let cts = match package_cts(conn, eid, d, nu) {
+            Err(HubStoreError::Corrupt(why)) => {
+                tracing::error!(package = ?d, why, "held package ciphertexts damaged, not offered");
+                continue;
+            }
+            r => r?,
+        };
         let size = envelope_bytes(&envelope);
         if !out.is_empty() && bytes.saturating_add(size) > max_bytes {
             break;
@@ -1209,7 +1233,7 @@ pub fn load_held(
             voter_id: d32(v)?,
             nonce: d32(n)?,
             envelope,
-            cts: package_cts(conn, eid, d)?,
+            cts,
         });
     }
     Ok(out)

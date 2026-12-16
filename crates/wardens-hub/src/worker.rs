@@ -714,6 +714,7 @@ impl Worker {
         };
         #[cfg(feature = "test-hooks")]
         if self.app.config.replay_logged && n > 0 {
+            let nu = self.params.nu;
             let r = self
                 .app
                 .db
@@ -725,7 +726,7 @@ impl Worker {
                         return Ok(None);
                     };
                     let d = wardens_protocol::package::pkg_digest(&env.package);
-                    Ok(Some((env, d, store::package_cts(c, &eid, &d)?)))
+                    Ok(Some((env, d, store::package_cts(c, &eid, &d, nu)?)))
                 })
                 .await;
             if let Ok(Some((env, d, cts))) = r {
@@ -1046,12 +1047,12 @@ impl Worker {
 
     /// Offers the next held package of the alone queue; false if none was left.
     async fn readmit_alone(&mut self) -> Result<bool, Stop> {
-        let eid = self.eid;
+        let (eid, nu) = (self.eid, self.params.nu);
         while let Some(d) = self.solo_queue.pop_front() {
             let one = match self
                 .app
                 .db
-                .read(move |c| store::load_held(c, &eid, &[d], usize::MAX))
+                .read(move |c| store::load_held(c, &eid, &[d], usize::MAX, nu))
                 .await
             {
                 Ok(h) => h,
@@ -1067,7 +1068,11 @@ impl Worker {
 
     /// Offers the next window of the queue, cut by count and bytes; false if none was left.
     async fn readmit_window(&mut self) -> Result<bool, Stop> {
-        let (eid, max) = (self.eid, (self.app.config.max_batch as usize).max(1));
+        let (eid, nu, max) = (
+            self.eid,
+            self.params.nu,
+            (self.app.config.max_batch as usize).max(1),
+        );
         while !self.readmit_queue.is_empty() {
             let window: Vec<Digest> = self.readmit_queue.iter().take(max).copied().collect();
             let w2 = window.clone();
@@ -1075,7 +1080,7 @@ impl Worker {
                 .app
                 .db
                 .read(move |c| {
-                    store::load_held(c, &eid, &w2, wardens_protocol::wire::MAX_BATCH_BYTES)
+                    store::load_held(c, &eid, &w2, wardens_protocol::wire::MAX_BATCH_BYTES, nu)
                 })
                 .await
             {
