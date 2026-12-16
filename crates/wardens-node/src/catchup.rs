@@ -169,8 +169,7 @@ impl<A: HubApi> Node<A> {
                 let packages: Vec<Vec<u8>> = b.envelopes.into_iter().map(|e| e.package).collect();
                 // The certificate was verified with the log entry it equals: only `K` and `D_b`
                 // are left to recompute from the bytes.
-                let digests = crate::custody::offered_package_digests(&params, &packages)
-                    .ok_or_else(|| verify_err(format!("batch {n}: malformed package")))?;
+                let digests = crate::custody::offered_package_digests(&packages);
                 if u32::try_from(digests.len()).ok() != Some(b.entry.k)
                     || batch_digest(&eid, &digests) != b.entry.d_b
                 {
@@ -196,11 +195,9 @@ impl<A: HubApi> Node<A> {
             let cts = self
                 .fetch_own_cts(&row, n, &entry.d_b, &digests, &cds)
                 .await?;
-            let params = row.params.clone();
-            let rows =
-                blocking(move || Ok(package_rows(&params, packages, cts).map(|(_, rows)| rows)))
-                    .await?
-                    .ok_or_else(|| verify_err(format!("batch {n}: malformed package")))?;
+            let rows = blocking(move || Ok(package_rows(packages, cts).map(|(_, rows)| rows)))
+                .await?
+                .ok_or_else(|| verify_err(format!("batch {n}: own ciphertexts miscounted")))?;
             let cap = row.params.voter_cap();
             self.core
                 .db(move |c| store::store_committed(c, &eid, &entry, &rows, cap))
