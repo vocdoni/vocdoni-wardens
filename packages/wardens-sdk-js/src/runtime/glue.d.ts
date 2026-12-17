@@ -146,7 +146,7 @@ export function extend_request(
   organizer_pk: Uint8Array
 ): Uint8Array;
 export function extend_response(bytes: Uint8Array): string;
-// ---- Voter and CSP exports (crates/wardens-sdk-wasm/src/{voter,csp}.rs) ----
+// Voter and CSP exports (crates/wardens-sdk-wasm/src/{voter,csp}.rs).
 
 export class PendingBallot {
   free(): void;
@@ -222,5 +222,3 @@ export function credential_verify(
   election_id_hex: string,
   voter_id_hex: string
 ): bigint;
-
-// ---- end of the voter and CSP exports ----

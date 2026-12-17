@@ -25,7 +25,7 @@ import { wasmApiErrorDecoder } from '../../src/runtime/decoders';
 import type { Runtime } from '../../src/runtime/runtime';
 import type { WorkChannel } from '../../src/runtime/work';
 import { bytesToHex, hexToBytes } from '../../src/utils/hex';
-import type { VerificationReport } from '../../src/verifier/types';
+import type { Report } from '../../src/verifier/types';
 import { protocolHash } from './blake3';
 import { recordingLogger } from './fakeHub';
 import { REAL_WASM, REAL_WORKER } from './runtimeEnv';
@@ -322,7 +322,7 @@ export interface HarnessOptions {
   signer?: WardensSigner;
   list?: string;
   clock?: () => number;
-  report?: VerificationReport;
+  report?: Report;
   attempts?: number;
 }
 

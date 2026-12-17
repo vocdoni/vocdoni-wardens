@@ -114,11 +114,7 @@ export const VerifyPanel = ({ election }: { election: ElectionDetail }) => {
 
         {state.status === 'done' && (
           <Box borderTop='1px solid' borderColor='border' pt={4}>
-            <ReportView
-              report={state.report}
-              context={{ electionVerified: election.verified }}
-              hubTally={hubResult.data ? hubResult.data.tally : undefined}
-            />
+            <ReportView report={state.report} hubTally={hubResult.data ? hubResult.data.tally : undefined} />
           </Box>
         )}
 

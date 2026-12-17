@@ -31,7 +31,11 @@ export type BatchDetail = Schemas['BatchDetail'];
 export type BallotSummary = Schemas['BatchBallot'];
 /** What the hub reports about one package: a union on `status`. */
 export type BallotDetail = Schemas['BallotStatus'];
-export type BallotStatus = BallotDetail['status'];
+/**
+ * The hub's own word on a package (`unknown`, `logged`, `quarantined`, `rejected`), unverified. The
+ * voter's certified fate is `BallotStatus`.
+ */
+export type BallotLookupStatus = BallotDetail['status'];
 export type LoggedBallot = Extract<BallotDetail, { status: 'logged' }>;
 export type RejectedBallot = Extract<BallotDetail, { status: 'rejected' }>;
 

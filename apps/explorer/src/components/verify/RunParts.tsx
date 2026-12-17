@@ -34,18 +34,24 @@ export const TrustBlock = () => {
   )
 }
 
+// The bar starts again in the second pass, so the phase is named with it.
+const PHASES: Record<VerificationProgress['phase'], string> = {
+  batches: 'Checking batches',
+  revisit: 'Revisiting batches',
+}
+
 /** Progress of a running check, with the way out. */
 export const RunProgress = ({ progress, onCancel }: { progress: VerificationProgress | null; onCancel: () => void }) => {
-  const total = progress?.batchesTotal ?? null
+  const total = progress?.batchesTotal ?? 0
   const done = progress?.batchesDone ?? 0
-  const value = total && total > 0 ? Math.min(100, (done / total) * 100) : null
+  const value = total > 0 ? Math.min(100, (done / total) * 100) : null
   return (
     <Box data-testid='verification-progress' role='status' aria-live='polite'>
       <Flex justify='space-between' align='center' gap={3} mb={2}>
         <Text fontSize='sm'>
           {progress
-            ? `Batch ${count(done)}${total !== null ? ` of ${count(total)}` : ''}${
-                progress.bytesReceived !== null ? ` · ${bytes(progress.bytesReceived)} received` : ''
+            ? `${PHASES[progress.phase]} · Batch ${count(done)} of ${count(total)}${
+                progress.proofsChecked > 0 ? ` · ${count(progress.proofsChecked)} ballot proofs checked` : ''
               }`
             : 'Starting the verifier…'}
         </Text>

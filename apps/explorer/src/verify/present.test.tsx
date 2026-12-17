@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { ReportView } from '~components/verify/ReportView'
 import { system } from '~theme'
 import type { VerificationReport } from '~types/api'
-import { SELF_CONSISTENCY_LABEL, presentReport } from '~verify/present'
+import { NOT_COUNTED_LABEL, SELF_CONSISTENCY_LABEL, presentReport } from '~verify/present'
 
 const BIG = '76861433640456465'
 
@@ -13,6 +13,7 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   hubUrl: 'http://a.test:8700',
   electionId: 'e1'.repeat(32),
   paramsDigest: 'p1'.repeat(32),
+  verifiedElection: true,
   manifestHead: 'm1'.repeat(32),
   state: 'finished',
   tally: [BIG, '3'],
@@ -29,10 +30,10 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   ...over,
 })
 
-const show = (r: VerificationReport, electionVerified?: boolean, hubTally?: string[] | null) => {
+const show = (r: VerificationReport, hubTally?: string[] | null) => {
   render(
     <ChakraProvider value={system}>
-      <ReportView report={r} context={{ electionVerified }} hubTally={hubTally} />
+      <ReportView report={r} hubTally={hubTally} />
     </ChakraProvider>
   )
   return screen.getByTestId('verdict-badge')
@@ -40,7 +41,7 @@ const show = (r: VerificationReport, electionVerified?: boolean, hubTally?: stri
 
 describe('report presentation', () => {
   it('verified: green badge and the tally the check computed, exact', () => {
-    const badge = show(report(), true, [BIG, '3'])
+    const badge = show(report(), [BIG, '3'])
     expect(badge.textContent).toBe('Verified')
     expect(badge.dataset.tone).toBe('green')
     const values = screen.getAllByTestId('tally-value')
@@ -50,7 +51,7 @@ describe('report presentation', () => {
   })
 
   it('verified: flags a hub tally that differs from the check', () => {
-    show(report(), true, ['76861433640456464', '3'])
+    show(report(), ['76861433640456464', '3'])
     expect(screen.getByText(/differs from the tally the hub reports/)).toBeTruthy()
   })
 
@@ -98,24 +99,63 @@ describe('report presentation', () => {
     expect(screen.queryByLabelText('What this check covers')).toBeNull()
   })
 
-  it('states the weaker guarantees of each kind of pass', () => {
-    const notes = (r: VerificationReport, electionVerified?: boolean) => presentReport(r, { electionVerified }).notes.join(' ')
-    expect(notes(report(), false)).toMatch(/Stock election: ballot validity and exclusions have weaker guarantees/)
-    expect(notes(report(), true)).toMatch(/ballot validity rests on the wardens/)
-    expect(notes(report({ checkKind: 'fullWithProofs', ballotProofsChecked: true }), true)).toMatch(/proof was re-checked/)
-    expect(notes(report({ checkKind: 'light' }), true)).toMatch(/fewer than r dishonest wardens.*cannot tell why/)
+  it('states the weaker guarantees of each kind of pass, from the authenticated params', () => {
+    const notes = (r: VerificationReport) => presentReport(r).notes.join(' ')
+    const stock = /Stock election: ballot validity and exclusions have weaker guarantees/
+    expect(notes(report({ verifiedElection: false }))).toMatch(stock)
+    expect(notes(report())).toMatch(/ballot validity rests on the wardens/)
+    expect(notes(report({ checkKind: 'fullWithProofs', ballotProofsChecked: true }))).toMatch(/proof was re-checked/)
+    expect(notes(report({ checkKind: 'light' }))).toMatch(/fewer than r dishonest wardens.*cannot tell why/)
     for (const r of [report(), report({ checkKind: 'light' }), report({ trustSource: 'hub' })]) {
-      expect(notes(r, true)).toMatch(/does not show that every election is listed here, or that every submitted ballot was admitted/)
+      expect(notes(r)).toMatch(/does not show that every election is listed here, or that every submitted ballot was admitted/)
     }
-    expect(notes(report({ trustSource: 'hub' }), true)).toMatch(/A hub that lies about its wardens passes this check/)
+    expect(notes(report({ trustSource: 'hub' }))).toMatch(/A hub that lies about its wardens passes this check/)
+    // Without authenticated params no stock-or-verified caveat is guessed.
+    expect(notes(report({ verifiedElection: null }))).not.toMatch(/Stock election|rests on the wardens/)
+  })
+
+  const receipt = (over: Partial<NonNullable<VerificationReport['receipt']>> = {}) => ({
+    pkgDigest: 'd1'.repeat(32),
+    logged: true,
+    batchNo: 0,
+    position: 2,
+    voterId: null,
+    finalForVoter: false,
+    excluded: false,
+    counted: false,
+    pinned: true,
+    countedIndex: null,
+    countedTotal: null,
+    ...over,
   })
 
   it('shows what became of a receipt', () => {
-    const receipt = { pkgDigest: 'd1'.repeat(32), logged: true, final: false, excluded: false, counted: false }
-    show(report({ receipt }))
+    show(report({ receipt: receipt() }))
     const fate = screen.getByTestId('receipt-fate')
     expect(fate.dataset.counted).toBe('false')
     expect(within(fate).getByText('Not counted')).toBeTruthy()
     expect(fate.textContent).toContain('the same voter cast a later ballot')
+  })
+
+  it('a light check that proves a receipt not counted is never a green "Verified"', () => {
+    const light = receipt({ logged: null, finalForVoter: null, excluded: null })
+    const badge = show(report({ checkKind: 'light', receipt: light }))
+    expect(badge.textContent).toBe(NOT_COUNTED_LABEL)
+    expect(badge.textContent).toBe('Checked: not in the counted set')
+    expect(badge.dataset.tone).toBe('orange')
+    expect(screen.getByTestId('receipt-fate').textContent).toContain('The light check cannot tell why')
+    const counted = presentReport(report({ checkKind: 'light', receipt: { ...light, counted: true } }))
+    expect([counted.label, counted.tone]).toEqual(['Verified', 'green'])
+  })
+
+  it('shows a receipt fate only from a verified report', () => {
+    show(report({ verdict: 'incomplete', receipt: receipt() }))
+    expect(screen.queryByTestId('receipt-fate')).toBeNull()
+  })
+
+  it('names the partial sums consistency in words', () => {
+    show(report({ consistency: 'noCrossCheck' }))
+    expect(screen.getByText('no cross-check')).toBeTruthy()
+    expect(screen.queryByText('noCrossCheck')).toBeNull()
   })
 })

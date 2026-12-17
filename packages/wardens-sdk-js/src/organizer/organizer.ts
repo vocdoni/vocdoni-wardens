@@ -27,8 +27,7 @@ import type { Lease, WorkChannel } from '../runtime/work';
 import { trustFor, type TrustedCall } from '../trust/rules';
 import type { Hex, UnixSeconds } from '../types';
 import { hexToBytes, normalizeId } from '../utils/hex';
-import type { VerificationReport } from '../verifier/types';
-import type { VerifyOptions } from '../WardensSDK';
+import type { Report, VerifyOptions } from '../verifier/types';
 import {
   configToJson,
   expectedJson,
@@ -65,7 +64,7 @@ export interface OrganizerContext {
   work(): WorkChannel;
   /** The create, close and extend retries. */
   retry: { attempts: number; backoffMs: number };
-  verifyElection(electionId: Hex, options: VerifyOptions): Promise<VerificationReport>;
+  verifyElection(electionId: Hex, options: VerifyOptions): Promise<Report>;
   /** Test seams: the waits, the retry jitter and the milliseconds wait deadlines count. */
   sleep?: Sleep;
   jitter?: Jitter;
@@ -471,7 +470,7 @@ export class Organizer implements OrganizerService {
 
     const fieldTally =
       list !== undefined && r.tally ? await this.fieldTally(id, list, r.tally, signal) : null;
-    let report: VerificationReport | null = null;
+    let report: Report | null = null;
     let trust: 'hub' | 'verified' = 'hub';
     if (verifyOptions) {
       report = await this.ctx.verifyElection(id, {
@@ -483,7 +482,9 @@ export class Organizer implements OrganizerService {
         r.tally !== null &&
         report.tally.length === r.tally.length &&
         report.tally.every((v, i) => v === r.tally?.[i]);
-      if (report.verdict === 'verified' && same) trust = 'verified';
+      // A self-consistency run is never a verification (parent spec §4). Both tallies are per
+      // field for stock elections and per lane for verified ones, so they compare as they stand.
+      if (report.verdict === 'verified' && report.trustSource !== 'hub' && same) trust = 'verified';
     }
     return {
       electionId: id,

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   NotInitializedError,
   TRUST_RULES,
@@ -7,6 +8,7 @@ import {
   createWasmVerifier,
   trustFor,
   type MockVerifierCall,
+  type Report,
   type TrustedCall,
 } from '../../../src';
 import { fakeFetch, ID_A, ID_B, info, pagination, summary } from '../../helpers/fakeHub';
@@ -106,9 +108,23 @@ const sdkFor = (list: string | undefined) => {
         verdict: good ? 'verified' : 'refuted',
         hubUrl: call.hubUrl,
         electionId: call.electionId,
-        checkKind: call.kind === 'checkReceipt' ? 'light' : 'full',
-        trustSource: call.trustSource,
+        paramsDigest: null,
+        verifiedElection: null,
+        manifestHead: null,
+        state: null,
         tally: null,
+        consistency: null,
+        excludedCount: null,
+        partials: null,
+        checkKind: call.kind === 'checkReceipt' ? 'light' : 'full',
+        ballotProofsChecked: false,
+        receipt: null,
+        trustSource: call.trustSource,
+        trustListSha256:
+          call.trustSource === 'hub'
+            ? null
+            : createHash('sha256').update(call.trustedListText).digest('hex'),
+        bytesReceived: 0,
         error: good ? null : 'not in the trusted list',
       },
     };
@@ -129,7 +145,7 @@ const sdkFor = (list: string | undefined) => {
   return { sdk, calls, urls };
 };
 
-const outcome = async (run: () => Promise<{ verdict: string; trustSource: string }>) => {
+const outcome = async (run: () => Promise<Report>) => {
   try {
     const report = await run();
     return `${report.verdict}/${report.trustSource}`;

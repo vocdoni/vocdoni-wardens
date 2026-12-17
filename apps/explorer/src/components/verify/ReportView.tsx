@@ -5,12 +5,17 @@ import { HashDisplay } from '~components/shared/HashDisplay'
 import { Notice } from '~components/shared/Notice'
 import type { VerificationReport } from '~types/api'
 import { bytes } from '~utils/format'
-import { presentReport, trustSourceLabel, type PresentContext } from '~verify/present'
+import { presentReport, trustSourceLabel } from '~verify/present'
 
 const CHECKS: Record<VerificationReport['checkKind'], string> = {
   full: 'Whole election',
   fullWithProofs: 'Whole election, every ballot proof',
   light: 'Light receipt check',
+}
+
+const CONSISTENCY: Record<NonNullable<VerificationReport['consistency']>, string> = {
+  consistent: 'consistent',
+  noCrossCheck: 'no cross-check',
 }
 
 const sameTally = (a: string[] | null | undefined, b: string[] | null | undefined) =>
@@ -20,10 +25,10 @@ const sameTally = (a: string[] | null | undefined, b: string[] | null | undefine
 export const ReceiptFate = ({ receipt, light }: { receipt: NonNullable<VerificationReport['receipt']>; light: boolean }) => {
   const reasons: string[] = []
   if (receipt.logged === false) reasons.push('it is not in the election’s log')
-  if (receipt.final === false) reasons.push('the same voter cast a later ballot, which replaces it')
+  if (receipt.finalForVoter === false) reasons.push('the same voter cast a later ballot, which replaces it')
   if (receipt.excluded === true) reasons.push('it was excluded from the count')
-  const palette = receipt.counted === true ? 'green' : receipt.counted === false ? 'red' : 'gray'
-  const label = receipt.counted === true ? 'Counted' : receipt.counted === false ? 'Not counted' : 'Not known yet'
+  const palette = receipt.counted ? 'green' : 'red'
+  const label = receipt.counted ? 'Counted' : 'Not counted'
 
   return (
     <Box border='1px solid' borderColor='border' borderRadius='md' p={3} data-testid='receipt-fate' data-counted={String(receipt.counted)}>
@@ -38,12 +43,12 @@ export const ReceiptFate = ({ receipt, light }: { receipt: NonNullable<Verificat
       <Box mt={1}>
         <HashDisplay value={receipt.pkgDigest} full copyLabel='Package digest' />
       </Box>
-      {receipt.counted === true && (
+      {receipt.counted && (
         <Text fontSize='sm' mt={1}>
           It is in the counted set that the tally was computed from.
         </Text>
       )}
-      {receipt.counted === false && (
+      {!receipt.counted && (
         <Text fontSize='sm' mt={1}>
           {reasons.length > 0
             ? `It is not in the counted set: ${reasons.join(', and ')}.`
@@ -58,7 +63,6 @@ export const ReceiptFate = ({ receipt, light }: { receipt: NonNullable<Verificat
 
 interface Props {
   report: VerificationReport
-  context?: PresentContext
   /** The hub's JSON tally, to flag a difference from what the check computed. */
   hubTally?: string[] | null
 }
@@ -67,8 +71,8 @@ interface Props {
  * One run's report: the verdict badge, what it means, the tally the check computed, and the
  * caveats. Rendered only for the run the page still asks about (see `useVerification`).
  */
-export const ReportView = ({ report, context, hubTally }: Props) => {
-  const view = presentReport(report, context)
+export const ReportView = ({ report, hubTally }: Props) => {
+  const view = presentReport(report)
   return (
     <Stack gap={4} data-testid='verification-report' data-verdict={report.verdict} aria-live='polite'>
       <Box>
@@ -109,7 +113,10 @@ export const ReportView = ({ report, context, hubTally }: Props) => {
         </Box>
       )}
 
-      {report.receipt && <ReceiptFate receipt={report.receipt} light={report.checkKind === 'light'} />}
+      {/* A receipt's fields are answers only in a verified report; otherwise they are defaults. */}
+      {report.verdict === 'verified' && report.receipt && (
+        <ReceiptFate receipt={report.receipt} light={report.checkKind === 'light'} />
+      )}
 
       {view.showTally && report.tally && (
         <Box>
@@ -140,7 +147,7 @@ export const ReportView = ({ report, context, hubTally }: Props) => {
           )}
         </DetailRow>
         {report.state && <DetailRow label='State the check proved'>{report.state.replace(/_/g, ' ')}</DetailRow>}
-        {report.consistency && <DetailRow label='Partial sums'>{report.consistency.replace(/_/g, ' ')}</DetailRow>}
+        {report.consistency && <DetailRow label='Partial sums'>{CONSISTENCY[report.consistency]}</DetailRow>}
         {report.excludedCount !== null && <DetailRow label='Excluded ballots'>{report.excludedCount}</DetailRow>}
         <DetailRow label='Data received'>{bytes(report.bytesReceived)}</DetailRow>
         {report.manifestHead && (

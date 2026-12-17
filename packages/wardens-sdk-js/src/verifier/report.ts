@@ -1,23 +1,20 @@
 import { isDecimalString } from '../utils/decimal';
 import {
+  CHECK_KINDS,
   VERDICTS,
   type CheckKind,
   type CheckReceiptRequest,
-  type ReportPartial,
-  type ReportReceipt,
-  type VerificationProgress,
-  type VerificationReport,
+  type Progress,
+  type ReceiptReport,
+  type Report,
   type Verdict,
   type VerifyElectionRequest,
 } from './types';
 
 type Loose = Record<string, unknown>;
+type Check = (v: unknown) => boolean;
 
-const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
-const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-const bool = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
-
-// wasm-bindgen hands back a JSON string, a plain object, or a Map for a serde map.
+// wasm-bindgen hands back a plain object; U0's module paths may give a JSON string or a Map.
 const toObject = (raw: unknown): Loose | null => {
   let value = raw;
   if (typeof value === 'string') {
@@ -33,147 +30,184 @@ const toObject = (raw: unknown): Loose | null => {
     : null;
 };
 
-const decimals = (v: unknown): string[] | null | undefined => {
-  if (v === null || v === undefined) return null;
-  return Array.isArray(v) && v.every(isDecimalString) ? v : undefined;
+const nullable =
+  (check: Check): Check =>
+  v =>
+    v === null || check(v);
+const isBool: Check = v => typeof v === 'boolean';
+const isString: Check = v => typeof v === 'string';
+const isCount: Check = v => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const isHex32: Check = v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+const isTally: Check = v => Array.isArray(v) && v.every(isDecimalString);
+const oneOf =
+  (...values: readonly unknown[]): Check =>
+  v =>
+    values.includes(v);
+
+const RECEIPT_FIELDS: Record<keyof ReceiptReport, Check> = {
+  pkgDigest: isHex32,
+  logged: nullable(isBool),
+  batchNo: nullable(isCount),
+  position: nullable(isCount),
+  voterId: nullable(isHex32),
+  finalForVoter: nullable(isBool),
+  excluded: nullable(isBool),
+  counted: isBool,
+  pinned: isBool,
+  countedIndex: nullable(isCount),
+  countedTotal: nullable(isCount),
 };
 
-/** What a report that this SDK builds itself needs to know about the run. */
+const REPORT_FIELDS: Record<Exclude<keyof Report, 'receipt'>, Check> = {
+  verdict: oneOf(...VERDICTS),
+  hubUrl: nullable(isString),
+  electionId: isString,
+  paramsDigest: nullable(isHex32),
+  verifiedElection: nullable(isBool),
+  manifestHead: nullable(isHex32),
+  state: oneOf('finished', 'failed_inconsistent', null),
+  tally: nullable(isTally),
+  consistency: oneOf('consistent', 'noCrossCheck', null),
+  excludedCount: nullable(isCount),
+  partials: nullable(isCount),
+  checkKind: oneOf(...CHECK_KINDS),
+  ballotProofsChecked: isBool,
+  trustSource: oneOf('user', 'config', 'hub'),
+  trustListSha256: nullable(isHex32),
+  bytesReceived: isCount,
+  error: nullable(isString),
+};
+
+/** What the SDK asked of a run, which its report must match, and what a local report needs. */
 export interface ReportContext {
   hubUrl: string;
   electionId: string;
   checkKind: CheckKind;
-  trustSource: VerificationReport['trustSource'];
+  trustSource: NonNullable<Report['trustSource']>;
+  /** Of the list text the run was given; `null` for `hub`. */
   trustListSha256: string | null;
+  /** The receipt the run was asked about, and whether its params were pinned. */
+  receipt: { pkgDigest: string; pinned: boolean } | null;
 }
 
-/** The context of a request, for the reports the SDK builds without the verifier's help. */
+/** The context of a request, for checking its report or building one without the verifier. */
 export const contextOf = (
   request: VerifyElectionRequest | CheckReceiptRequest,
   trustListSha256: string | null
-): ReportContext => ({
-  hubUrl: request.hubUrl,
-  electionId: request.electionId,
-  checkKind:
-    'pkgDigest' in request ? 'light' : request.checkBallotProofs ? 'fullWithProofs' : 'full',
-  trustSource: request.trustSource,
-  trustListSha256,
-});
+): ReportContext => {
+  const light = 'pkgDigest' in request;
+  return {
+    hubUrl: request.hubUrl,
+    electionId: request.electionId,
+    checkKind: light ? 'light' : request.checkBallotProofs ? 'fullWithProofs' : 'full',
+    trustSource: request.trustSource,
+    trustListSha256,
+    receipt: light
+      ? { pkgDigest: request.pkgDigest, pinned: true }
+      : request.receipt !== undefined
+        ? { pkgDigest: request.receipt, pinned: request.expectedParamsHex !== undefined }
+        : null,
+  };
+};
 
 /**
- * A report for an outcome the verifier cannot report itself: a cancelled run, a wasm trap, a
- * verifier that failed to load. Only ever `incomplete` or `cancelled`, so it claims nothing.
+ * A report for an outcome the verifier cannot report itself: a cancelled run, a trap, a module
+ * that failed. Only ever `incomplete` or `cancelled`, so it claims nothing.
  */
 export const localReport = (
   verdict: Extract<Verdict, 'incomplete' | 'cancelled'>,
   context: ReportContext,
   error: string | null
-): VerificationReport => ({
+): Report => ({
   verdict,
-  ...context,
+  hubUrl: context.hubUrl,
+  electionId: context.electionId,
   paramsDigest: null,
+  verifiedElection: null,
   manifestHead: null,
   state: null,
   tally: null,
   consistency: null,
   excludedCount: null,
   partials: null,
+  checkKind: context.checkKind,
   ballotProofsChecked: false,
   receipt: null,
+  trustSource: context.trustSource,
+  trustListSha256: context.trustListSha256,
   bytesReceived: 0,
   error,
 });
 
-const partialsOf = (v: unknown): ReportPartial[] | null | undefined => {
-  if (v === null || v === undefined) return null;
-  if (!Array.isArray(v)) return undefined;
-  const out: ReportPartial[] = [];
-  for (const item of v) {
-    const p = toObject(item);
-    const index = num(p?.index);
-    const sums = decimals(p?.sums);
-    if (index === null || !sums) return undefined;
-    out.push({ index, sums });
+const fields = <T>(r: Loose, schema: Record<string, Check>): T | string => {
+  const out: Loose = {};
+  for (const [key, check] of Object.entries(schema)) {
+    if (!(key in r) || !check(r[key])) return key;
+    out[key] = Array.isArray(r[key]) ? [...(r[key] as unknown[])] : r[key];
   }
-  return out;
+  return out as T;
 };
 
-const receiptOf = (v: unknown): ReportReceipt | null | undefined => {
-  if (v === null || v === undefined) return null;
-  const r = toObject(v);
-  const pkgDigest = str(r?.pkgDigest);
-  if (!r || pkgDigest === null) return undefined;
-  return {
-    pkgDigest,
-    logged: bool(r.logged),
-    final: bool(r.final),
-    excluded: bool(r.excluded),
-    counted: bool(r.counted),
-  };
-};
+// A full check runs with proofs only on a verified election, so `full` answers either request.
+const kindAnswers = (asked: CheckKind, got: CheckKind) =>
+  asked === 'fullWithProofs' ? got !== 'light' : asked === got;
 
 /**
- * Turns what the wasm verifier returned into a {@link VerificationReport}. Anything that is not
- * a well-formed report becomes `incomplete`: a verdict is only ever taken from a typed field,
- * never guessed from text, and a tally that is not exact decimal strings is not shown.
+ * The wasm verifier's report, checked against the crate's types and against the request: the
+ * same election, check kind, trust source, list fingerprint and receipt. Anything else becomes
+ * `incomplete`; a verdict is only ever read from its typed field, never guessed from text.
  */
-export const parseReport = (raw: unknown, context: ReportContext): VerificationReport => {
+export const parseReport = (raw: unknown, context: ReportContext): Report => {
   const malformed = (what: string) =>
     localReport('incomplete', context, `the verifier returned a malformed report (${what})`);
 
   const r = toObject(raw);
   if (!r) return malformed('not an object');
-  const verdict = r.verdict as Verdict;
-  if (!VERDICTS.includes(verdict)) return malformed('verdict');
-  const tally = decimals(r.tally);
-  if (tally === undefined) return malformed('tally');
-  const partials = partialsOf(r.partials);
-  if (partials === undefined) return malformed('partials');
-  const receipt = receiptOf(r.receipt);
-  if (receipt === undefined) return malformed('receipt');
-  const checkKind = r.checkKind as CheckKind;
-  if (!['full', 'fullWithProofs', 'light'].includes(checkKind)) return malformed('checkKind');
-  const trustSource = r.trustSource as VerificationReport['trustSource'];
-  if (!['user', 'config', 'hub'].includes(trustSource)) return malformed('trustSource');
-  // The run was asked with one trust source; a report naming another is not this run's.
-  if (trustSource !== context.trustSource) return malformed('trustSource differs from the request');
+  const report = fields<Omit<Report, 'receipt'>>(r, REPORT_FIELDS);
+  if (typeof report === 'string') return malformed(report);
 
-  const electionId = str(r.electionId);
-  if (electionId !== null && electionId.toLowerCase() !== context.electionId) {
-    return malformed('electionId differs from the request');
+  let receipt: ReceiptReport | null = null;
+  if (r.receipt !== null) {
+    const rr = toObject(r.receipt);
+    const parsed = rr ? fields<ReceiptReport>(rr, RECEIPT_FIELDS) : 'receipt';
+    if (typeof parsed === 'string') return malformed(`receipt.${parsed}`);
+    receipt = parsed;
   }
 
-  return {
-    verdict,
-    hubUrl: context.hubUrl,
-    electionId: context.electionId,
-    paramsDigest: str(r.paramsDigest),
-    manifestHead: str(r.manifestHead),
-    state: str(r.state),
-    tally,
-    consistency: str(r.consistency),
-    excludedCount: num(r.excludedCount),
-    partials,
-    checkKind,
-    ballotProofsChecked: r.ballotProofsChecked === true,
-    receipt,
-    trustSource,
-    trustListSha256: str(r.trustListSha256),
-    bytesReceived: num(r.bytesReceived) ?? 0,
-    error: str(r.error),
-  };
+  if (report.electionId.toLowerCase() !== context.electionId) {
+    return malformed('electionId differs from the request');
+  }
+  if (!kindAnswers(context.checkKind, report.checkKind)) {
+    return malformed('checkKind differs from the request');
+  }
+  // A report naming another anchor than the one this run was given is not this run's.
+  if (report.trustSource !== context.trustSource) {
+    return malformed('trustSource differs from the request');
+  }
+  if (report.trustListSha256 !== context.trustListSha256) {
+    return malformed('trustListSha256 differs from the request');
+  }
+  const asked = context.receipt;
+  if (
+    receipt &&
+    (!asked || receipt.pkgDigest !== asked.pkgDigest || receipt.pinned !== asked.pinned)
+  ) {
+    return malformed('receipt differs from the request');
+  }
+
+  return { ...report, hubUrl: context.hubUrl, electionId: context.electionId, receipt };
 };
 
-/** Normalises a progress value from the verifier; `null` when it carries no batch count. */
-export const parseProgress = (raw: unknown): VerificationProgress | null => {
+/** A progress value from the verifier; `null` when it is not one. */
+export const parseProgress = (raw: unknown): Progress | null => {
   const p = toObject(raw);
-  const batchesDone = num(p?.batchesDone);
-  if (!p || batchesDone === null) return null;
+  if (!p || !oneOf('batches', 'revisit')(p.phase)) return null;
+  const { batchesDone, batchesTotal, proofsChecked } = p;
+  if (![batchesDone, batchesTotal, proofsChecked].every(isCount)) return null;
   return {
-    batchesDone,
-    batchesTotal: num(p.batchesTotal),
-    ballotsDone: num(p.ballotsDone),
-    bytesReceived: num(p.bytesReceived),
-    phase: str(p.phase),
+    phase: p.phase as Progress['phase'],
+    batchesDone: batchesDone as number,
+    batchesTotal: batchesTotal as number,
+    proofsChecked: proofsChecked as number,
   };
 };

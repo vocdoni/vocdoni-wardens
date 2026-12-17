@@ -67,19 +67,24 @@ describe('the SDK on a runtime', () => {
   it('pins the params of a full receipt, and passes none for a bare digest', async () => {
     const sdk = await sdkOn(shared());
     const receipt = { electionId: ID_A, pkgDigest: ID_B, paramsHex: PARAMS };
-    // The fake verifier echoes the pinned params as paramsDigest.
+    // The fake verifier reports the SHA-256 of the pinned params as paramsDigest.
+    const pinned = createHash('sha256').update(PARAMS).digest('hex');
     expect(await sdk.verifyElection(ID_A, { receipt })).toMatchObject({
-      paramsDigest: PARAMS,
-      receipt: { pkgDigest: ID_B },
+      paramsDigest: pinned,
+      receipt: { pkgDigest: ID_B, pinned: true },
     });
     expect(await sdk.verifyElection(ID_A, { receipt: ID_B })).toMatchObject({
       paramsDigest: null,
-      receipt: { pkgDigest: ID_B },
+      receipt: { pkgDigest: ID_B, pinned: false },
     });
     expect(await sdk.checkReceipt(receipt)).toMatchObject({
       checkKind: 'light',
-      paramsDigest: PARAMS,
+      paramsDigest: pinned,
     });
+    // A receipt of another election is refused before any run.
+    await expect(
+      sdk.verifyElection(ID_B, { receipt: { ...receipt, electionId: ID_B.replace('b', 'c') } })
+    ).rejects.toMatchObject({ name: 'ReceiptError', reason: 'receipt' });
   });
 
   it('runs a self-consistency check with no list text and no fingerprint', async () => {

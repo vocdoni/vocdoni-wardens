@@ -13,6 +13,8 @@ const dir = fileURLToPath(
 const meta = JSON.parse(readFileSync(`${dir}verified.json`, 'utf8')) as {
   electionId: string;
   paramsHex: string;
+  /** As published and as verified: the election's packed lanes. */
+  tally: string[];
   counted: string;
   superseded: string;
   trusted: string;

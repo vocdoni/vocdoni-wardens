@@ -1,0 +1,174 @@
+import { randomBytes } from 'node:crypto';
+import { WardensSDK, type Progress, type Receipt } from '../../../src';
+import type { Runtime } from '../../../src/runtime/runtime';
+import { bytesToHex } from '../../../src/utils/hex';
+import { COUNTED_AT, SUPERSEDED_AT, httpHub, verifiedHandler } from '../../helpers/httpHub';
+import { realRuntime } from '../../helpers/organizerHub';
+import { u64le } from '../../helpers/signRequests';
+import { REAL } from '../../helpers/runtimeEnv';
+import { VERIFIED } from '../../helpers/verifiedFixture';
+
+const ID = VERIFIED.electionId;
+const receiptOf = (pkgDigest: string, paramsHex = VERIFIED.paramsHex): Receipt => ({
+  electionId: ID,
+  pkgDigest,
+  paramsHex,
+});
+
+/** The recorded params with `end` one second later: canonical, of the same election id. */
+const laterParams = () => {
+  const hex = (n: number) => bytesToHex(u64le(BigInt(n)));
+  const window = hex(VERIFIED.start) + hex(VERIFIED.end);
+  expect(VERIFIED.paramsHex.split(window)).toHaveLength(2);
+  return VERIFIED.paramsHex.replace(window, hex(VERIFIED.start) + hex(VERIFIED.end + 1));
+};
+
+describe.skipIf(!REAL)('verification on the real WASM over a recorded verified election', () => {
+  let runtime: Runtime;
+  let hub: Awaited<ReturnType<typeof httpHub>>;
+  let sdk: WardensSDK;
+
+  beforeAll(async () => {
+    runtime = realRuntime();
+    hub = await httpHub(verifiedHandler);
+    sdk = new WardensSDK({ hubUrl: hub.url, trustedWardens: VERIFIED.trusted, runtime });
+    await sdk.init();
+  });
+
+  afterAll(async () => {
+    await sdk?.destroy();
+    await hub?.close();
+    await runtime?.destroy();
+  });
+
+  it('verifies the election and tells each receipt fate apart (AC11)', async () => {
+    const progress: Progress[] = [];
+    const counted = await sdk.verifyElection(ID, {
+      receipt: receiptOf(VERIFIED.counted),
+      onProgress: p => progress.push(p),
+    });
+    expect(counted).toMatchObject({
+      verdict: 'verified',
+      hubUrl: hub.url,
+      verifiedElection: true,
+      state: 'finished',
+      tally: VERIFIED.tally,
+      checkKind: 'full',
+      trustSource: 'user',
+      trustListSha256: sdk.trust?.sha256,
+      receipt: {
+        pkgDigest: VERIFIED.counted,
+        logged: true,
+        ...COUNTED_AT,
+        finalForVoter: true,
+        excluded: false,
+        counted: true,
+        pinned: true,
+      },
+      error: null,
+    });
+    expect(sdk.trust?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(progress.length).toBeGreaterThan(0);
+    expect(progress.every(p => p.phase === 'batches' || p.phase === 'revisit')).toBe(true);
+
+    const superseded = await sdk.verifyElection(ID, { receipt: VERIFIED.superseded });
+    expect(superseded).toMatchObject({
+      verdict: 'verified',
+      receipt: {
+        logged: true,
+        ...SUPERSEDED_AT,
+        finalForVoter: false,
+        counted: false,
+        pinned: false,
+      },
+    });
+    const stranger = bytesToHex(randomBytes(32));
+    const neverLogged = await sdk.verifyElection(ID, { receipt: stranger });
+    expect(neverLogged).toMatchObject({
+      verdict: 'verified',
+      receipt: { pkgDigest: stranger, logged: false, counted: false },
+    });
+  });
+
+  it('answers the light check of a superseded receipt with a proven absence only', async () => {
+    const counted = await sdk.checkReceipt(receiptOf(VERIFIED.counted));
+    expect(counted).toMatchObject({
+      verdict: 'verified',
+      checkKind: 'light',
+      verifiedElection: true,
+      tally: VERIFIED.tally,
+      receipt: { counted: true, pinned: true },
+    });
+    expect(counted.receipt?.countedTotal).toBeGreaterThan(counted.receipt?.countedIndex ?? -1);
+
+    const light = await sdk.checkReceipt(receiptOf(VERIFIED.superseded));
+    expect(light).toMatchObject({
+      verdict: 'verified',
+      checkKind: 'light',
+      state: 'finished',
+      // The light check cannot say why: every fate but `counted` stays unknown.
+      receipt: { counted: false, logged: null, finalForVoter: null, excluded: null },
+    });
+    // No absence proof served (a 404) is no verdict, never "not counted".
+    const unknown = await sdk.checkReceipt(receiptOf(bytesToHex(randomBytes(32))));
+    expect(unknown).toMatchObject({ verdict: 'incomplete', checkKind: 'light' });
+  });
+
+  it('refutes a receipt whose params the hub does not serve, before reading anything else', async () => {
+    const other = receiptOf(VERIFIED.counted, laterParams());
+    const before = hub.requests.length;
+    const full = await sdk.verifyElection(ID, { receipt: other });
+    expect(full).toMatchObject({ verdict: 'refuted', tally: null, receipt: { pinned: true } });
+    expect(full.error).toMatch(/params/);
+    // The size read, the election and nothing after it.
+    expect(hub.requests.slice(before).map(r => r.path)).toEqual([
+      `/explorer/v1/elections/${ID}`,
+      `/v1/elections/${ID}`,
+    ]);
+    const light = await sdk.checkReceipt(other);
+    expect(light).toMatchObject({ verdict: 'refuted', tally: null });
+  });
+
+  it("checks against the hub's own list only as a self-consistency check", async () => {
+    const bare = new WardensSDK({ hubUrl: hub.url, runtime });
+    await bare.init();
+    const before = hub.requests.length;
+    const report = await bare.verifyElection(ID, { selfConsistency: true });
+    expect(report).toMatchObject({
+      verdict: 'verified',
+      trustSource: 'hub',
+      trustListSha256: null,
+      tally: VERIFIED.tally,
+    });
+    expect(hub.requests.slice(before).map(r => r.path)).toContain('/v1/wardens');
+    // waitForResult never calls that verified.
+    const result = await bare.waitForResult(ID, { verify: { selfConsistency: true } });
+    expect(result).toMatchObject({
+      trust: 'hub',
+      report: { verdict: 'verified', trustSource: 'hub' },
+    });
+    await bare.destroy();
+  });
+
+  it('compares the verified tally with the published one lane for lane (R28)', async () => {
+    const published = await sdk.waitForResult(ID);
+    expect(published).toMatchObject({ trust: 'hub', report: null });
+    const result = await sdk.waitForResult(ID, { verify: true });
+    expect(result.trust).toBe('verified');
+    // Both are the packed lanes of the verified election; the fields are decoded apart.
+    expect(result.report?.tally).toEqual(result.tally?.map(String));
+    expect(result.tally?.map(String)).toEqual(VERIFIED.tally);
+    expect(result.fieldTally?.length).toBeGreaterThan(result.tally?.length ?? 0);
+  });
+
+  it('returns a cancelled report when the run is aborted', async () => {
+    const controller = new AbortController();
+    const report = await sdk.verifyElection(ID, {
+      signal: controller.signal,
+      onProgress: () => controller.abort(),
+    });
+    expect(report).toMatchObject({ verdict: 'cancelled', tally: null, receipt: null });
+    // The next run starts a new verify instance.
+    await expect(sdk.verifyElection(ID)).resolves.toMatchObject({ verdict: 'verified' });
+  });
+});

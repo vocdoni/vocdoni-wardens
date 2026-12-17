@@ -121,7 +121,10 @@ export function receipt_check(json: string): string {
   return json;
 }
 
-/** `?sleep=ms` spreads the run over 10 progress steps; a hub URL with `trap` traps. */
+/**
+ * `?sleep=ms` spreads the run over 10 progress steps; a hub URL with `trap` traps. The report's
+ * `paramsDigest` is the SHA-256 of the pinned params' hex, so tests can see what was pinned.
+ */
 export async function verify_election(
   hubUrl: string,
   electionId: string,
@@ -135,28 +138,41 @@ export async function verify_election(
   const sleep = Number(new URL(hubUrl).searchParams.get('sleep') ?? 0);
   for (let done = 1; done <= 10; done++) {
     await wait(sleep / 10);
-    onProgress?.({ batchesDone: done, batchesTotal: 10, phase: 'log' });
+    onProgress?.({ phase: 'batches', batchesDone: done, batchesTotal: 10, proofsChecked: 0 });
   }
   if (hubUrl.includes('trap')) trap();
+  const sha = (text: string) => createHash('sha256').update(text).digest('hex');
   return {
     verdict: 'verified',
     hubUrl,
     electionId,
-    paramsDigest: expectedParamsHex ?? null,
+    paramsDigest: expectedParamsHex ? sha(expectedParamsHex) : null,
+    verifiedElection: true,
     manifestHead: null,
     state: 'finished',
     tally: ['1'],
     consistency: 'consistent',
     excludedCount: 0,
-    partials: [],
+    partials: 0,
     checkKind: checkBallotProofs ? 'fullWithProofs' : 'full',
     ballotProofsChecked: checkBallotProofs,
     receipt: receiptHex
-      ? { pkgDigest: receiptHex, logged: true, final: true, excluded: false, counted: true }
+      ? {
+          pkgDigest: receiptHex,
+          logged: true,
+          batchNo: 0,
+          position: 0,
+          voterId: null,
+          finalForVoter: true,
+          excluded: false,
+          counted: true,
+          pinned: Boolean(expectedParamsHex),
+          countedIndex: null,
+          countedTotal: null,
+        }
       : null,
     trustSource,
-    trustListSha256:
-      trustSource === 'hub' ? null : createHash('sha256').update(trustedListText).digest('hex'),
+    trustListSha256: trustSource === 'hub' ? null : sha(trustedListText),
     bytesReceived: 1,
     error: null,
   };

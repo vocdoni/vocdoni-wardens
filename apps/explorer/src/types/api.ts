@@ -4,7 +4,7 @@
  */
 export type {
   BallotDetail,
-  BallotStatus,
+  BallotLookupStatus as BallotStatus,
   BallotSummary,
   BatchDetail,
   BatchSummary,
@@ -26,8 +26,8 @@ export type {
   TrustedWarden,
   TrustSource,
   VerificationPlan,
-  VerificationProgress,
-  VerificationReport,
+  Progress as VerificationProgress,
+  Report as VerificationReport,
   Verdict,
   WardenInfo,
 } from '@vocdoni/wardens-sdk'
