@@ -84,21 +84,48 @@ export const node = async (args: string[], cwd: string): Promise<string> => {
   }
 };
 
-/** Starts `node args` in `cwd` and resolves once `ready` appears in its output. */
-export const start = (args: string[], cwd: string, ready: RegExp): Promise<ChildProcess> =>
+/**
+ * Starts `node args` in `cwd` and resolves once `ready` appears in its output or, when `url` is
+ * given, once that URL answers: dev servers on CI runners may print nothing to a pipe.
+ */
+export const start = (
+  args: string[],
+  cwd: string,
+  ready: RegExp,
+  url?: string
+): Promise<ChildProcess> =>
   new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
+    let done = false;
+    const finish = () => {
+      done = true;
+      resolve(child);
+    };
     const onData = (chunk: Buffer) => {
       out += chunk.toString();
-      if (ready.test(out)) resolve(child);
+      if (ready.test(out)) finish();
     };
     child.stdout?.on('data', onData);
     child.stderr?.on('data', onData);
     child.on('exit', code =>
       reject(new Error(`exited ${String(code)} before it was ready:\n${out}`))
     );
-    setTimeout(() => reject(new Error(`not ready in 60 s:\n${out}`)), 60_000).unref();
+    const poll = async () => {
+      while (url && !done) {
+        try {
+          if ((await fetch(url)).ok) return finish();
+        } catch {
+          // Not listening yet.
+        }
+        await new Promise(r => setTimeout(r, 250));
+      }
+    };
+    void poll();
+    setTimeout(() => {
+      done = true;
+      reject(new Error(`not ready in 120 s:\n${out}`));
+    }, 120_000).unref();
   });
 
 interface Page {

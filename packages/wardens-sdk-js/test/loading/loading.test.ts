@@ -83,7 +83,8 @@ describe('browser bundlers', () => {
     const server: ChildProcess = await start(
       [bin('vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(port), '--strictPort'],
       fx('vite'),
-      /Local:/
+      /Local:/,
+      `http://127.0.0.1:${port}/`
     );
     stopAfter.push(() => void server.kill());
     const { result, failures } = await visit(`http://127.0.0.1:${port}/`);
