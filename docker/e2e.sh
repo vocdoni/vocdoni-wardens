@@ -3,7 +3,7 @@
 # e2e (packages/wardens-sdk-js/test/e2e) and then the explorer's Playwright suite in strict mode,
 # and removes the network and its volumes. Exits with the first failing step's status.
 #
-#   EXPLORER_PORT   host port of the explorer (default 8080); 8700 and 8701 must be free too
+#   EXPLORER_PORT, STOCK_HUB_PORT, VERIFIED_HUB_PORT   host ports (default 8080, 8700, 8701)
 #   E2E_OUT_DIR     where the results, the Playwright report and, on failure, the logs are copied
 #                   (default ./e2e-out)
 #   E2E_CACHE=gha   build with the GitHub Actions cache (CI)

@@ -271,6 +271,18 @@ jobs:
           skip-extraction: ${{ steps.mounts-save.outcome == 'skipped' || steps.mounts-save.outputs.cache-hit == 'true' }}
       - name: disk before the e2e
         run: df -h
+      # Self-hosted runners share a docker host: free ports and a project name of this run.
+      - name: host ports and compose project of this run
+        env:
+          RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          port() { python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])'; }
+          {
+            echo "EXPLORER_PORT=$(port)"
+            echo "STOCK_HUB_PORT=$(port)"
+            echo "VERIFIED_HUB_PORT=$(port)"
+            echo "COMPOSE_PROJECT_NAME=wardens-e2e-$RUN"
+          } >> "$GITHUB_ENV"
       - run: docker/e2e.sh
         env:
           E2E_CACHE: gha

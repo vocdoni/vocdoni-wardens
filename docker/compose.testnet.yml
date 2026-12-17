@@ -1,5 +1,5 @@
 # A whole test network with throwaway keys: stock hub (8700) + 3 wardens, verified hub (8701) +
-# 3 wardens, explorer (8080). `--allow-any-organizer` is for this network only.
+# 3 wardens, explorer (8080); host ports from STOCK_HUB_PORT, VERIFIED_HUB_PORT, EXPLORER_PORT. `--allow-any-organizer` is for this network only.
 #   docker compose -f docker/compose.testnet.yml up -d --wait
 # Profile `e2e` holds the end-to-end runs that docker/e2e.sh drives.
 x-image: &image
@@ -45,7 +45,7 @@ services:
       - --allow-any-organizer
       - --cors-origin=*
       - --cors-write-origin=*
-    ports: ["8700:8700"]
+    ports: ["${STOCK_HUB_PORT:-8700}:8700"]
 
   hub-verified:
     <<: *hub
@@ -64,7 +64,7 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
-    ports: ["8701:8701"]
+    ports: ["${VERIFIED_HUB_PORT:-8701}:8701"]
 
   warden-1:
     <<: *warden
@@ -118,8 +118,8 @@ services:
     image: ${EXPLORER_IMAGE:-wardens-explorer}
     build: { context: .., dockerfile: docker/explorer.Dockerfile }
     environment:
-      EXPLORER_HUB_URL: http://localhost:8700
-      EXPLORER_HUBS: "Stock hub=http://localhost:8700|http://localhost:${EXPLORER_PORT:-8080}/trusted/stock.txt,Verified hub=http://localhost:8701|http://localhost:${EXPLORER_PORT:-8080}/trusted/verified.txt"
+      EXPLORER_HUB_URL: http://localhost:${STOCK_HUB_PORT:-8700}
+      EXPLORER_HUBS: "Stock hub=http://localhost:${STOCK_HUB_PORT:-8700}|http://localhost:${EXPLORER_PORT:-8080}/trusted/stock.txt,Verified hub=http://localhost:${VERIFIED_HUB_PORT:-8701}|http://localhost:${EXPLORER_PORT:-8080}/trusted/verified.txt"
     volumes: [trusted:/trusted:ro]
     ports: ["${EXPLORER_PORT:-8080}:8080"]
     depends_on:
@@ -175,8 +175,8 @@ services:
       CI: ${CI:-}
       E2E_STRICT: "1"
       EXPLORER_URL: http://localhost:${EXPLORER_PORT:-8080}
-      STOCK_HUB_URL: http://localhost:8700
-      VERIFIED_HUB_URL: http://localhost:8701
+      STOCK_HUB_URL: http://localhost:${STOCK_HUB_PORT:-8700}
+      VERIFIED_HUB_URL: http://localhost:${VERIFIED_HUB_PORT:-8701}
       STOCK_TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/stock.txt
       VERIFIED_TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/verified.txt
       E2E_DEMO_FILE: /e2e-out/demo.json
