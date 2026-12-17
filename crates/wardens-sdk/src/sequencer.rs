@@ -1,17 +1,18 @@
 //! Sequencer side: submit batches and verify the returned certificate locally.
 use std::time::Duration;
 
-use wardens_protocol::batch::{batch_digest, log_head_next, package_digests, verify_cert_in_log};
+use wardens_protocol::batch::{batch_digest, package_digests, verify_cert_in_log};
 use wardens_protocol::ceremony::VerifiedKeySet;
-use wardens_protocol::package::{BallotEnvelope, full_pkg_digest, public_form};
+use wardens_protocol::package::{BallotEnvelope, full_pkg_digest};
 use wardens_protocol::params::TrustedWardens;
 use wardens_protocol::wire::{
     AdmissionError, ApiError, BATCH_FRAMING_BYTES, BatchCommittedResponse, ErrorCode,
-    MAX_BATCH_BYTES, SubmitBatch, batch_bytes, envelope_bytes,
+    MAX_BATCH_BYTES, SubmitBatch, envelope_bytes,
 };
 
 use crate::client::HubClient;
 use crate::error::{SdkError, VerifyError};
+use crate::flow::{self, public_forms};
 
 /// Retries retryable errors, up to `attempts` tries. Retry `n` waits `backoff * 2^(n-1)`, not a
 /// fixed `backoff`, or a longer `Retry-After`, capped at [`Self::MAX_DELAY`] plus up to 50 %
@@ -146,16 +147,9 @@ impl Sequencer {
         mut on_retry: impl FnMut(&SdkError, Duration),
     ) -> Result<BatchCommittedResponse, SdkError> {
         let election_id = keys.params.election_id;
-        if batch_bytes(&envelopes) > MAX_BATCH_BYTES {
-            return Err(SdkError::InvalidInput(
-                "batch over MAX_BATCH_BYTES; use submit_batches",
-            ));
-        }
+        flow::check_batch_size(&envelopes)?;
         let mut packages: Vec<Vec<u8>> = envelopes.iter().map(|e| e.package.clone()).collect();
-        let mut req = SubmitBatch {
-            election_id,
-            envelopes,
-        };
+        let mut req = flow::batch_request(election_id, envelopes);
         // Position in `req` -> the caller's position, once settled duplicates are stripped.
         let mut index: Vec<u32> = (0..u32::try_from(packages.len()).unwrap_or(u32::MAX)).collect();
         let (mut out, mut logged, mut stripped) = (Vec::new(), Vec::new(), false);
@@ -256,28 +250,7 @@ impl Sequencer {
         packages: &[Vec<u8>],
         resp: &BatchCommittedResponse,
     ) -> Result<(), SdkError> {
-        let c = &resp.certificate;
-        let public = public_forms(keys, packages)?;
-        // Quarantined or refused packages (verified elections) are left out, order kept.
-        let digests = package_digests(&public);
-        let out = || resp.quarantined.iter().chain(&resp.refused);
-        if out().any(|q| !digests.contains(q)) {
-            return Err(SdkError::InvalidInput(
-                "hub left out a package it was not sent",
-            ));
-        }
-        let logged: Vec<Vec<u8>> = public
-            .iter()
-            .zip(&digests)
-            .filter(|(_, d)| !out().any(|q| q == *d))
-            .map(|(p, _)| p.clone())
-            .collect();
-        c.verify_with_packages(&keys.params, &self.trusted, &logged)
-            .map_err(VerifyError::Custody)?;
-        if log_head_next(&c.prev_head, c.batch_no, &c.d_b) != resp.log_head {
-            return Err(VerifyError::CertHead.into());
-        }
-        Ok(())
+        flow::check_committed(keys, &self.trusted, packages, resp)
     }
 
     /// Verified elections, some positions duplicates: each must be held or rejected, or logged
@@ -406,16 +379,10 @@ impl Sequencer {
     }
 }
 
-/// The public forms of submitted (full-form) packages: what the log holds and `D_b` covers
-/// (SPEC.md "Ballot package").
-fn public_forms(keys: &VerifiedKeySet, packages: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, SdkError> {
-    (packages.iter())
-        .map(|p| Ok(public_form(&keys.params, p)?))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use wardens_protocol::wire::batch_bytes;
+
     use super::*;
 
     fn envelope(tag: u8, proof: usize) -> BallotEnvelope {

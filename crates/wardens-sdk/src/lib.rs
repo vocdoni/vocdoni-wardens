@@ -19,6 +19,7 @@
 
 pub mod client;
 pub mod error;
+pub mod flow;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod organizer;
 mod rt;
