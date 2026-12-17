@@ -66,8 +66,13 @@ interface TrustList {
  * spec §3. The shortcuts below delegate to those services.
  */
 export class WardensSDK {
-  /** The protocol versions this build speaks; `init()` refuses a hub on others. */
-  static readonly protocol: Readonly<ProtocolVersions> = PROTOCOL_VERSIONS;
+  /**
+   * The protocol versions this build speaks; `init()` refuses a hub on others. A getter, since a
+   * static field becomes a top-level assignment that stops a bundler dropping the class.
+   */
+  static get protocol(): Readonly<ProtocolVersions> {
+    return PROTOCOL_VERSIONS;
+  }
 
   /** The JSON explorer API: data reported by the hub, not verified. */
   readonly api: ExplorerApi;

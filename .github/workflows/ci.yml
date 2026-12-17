@@ -126,6 +126,10 @@ jobs:
       - run: pnpm --filter "$SDK" run gen:protocol:check
       - run: pnpm --filter "$SDK" run size
       - run: pnpm --filter "$SDK" run docs:check
+      # The packed tarball in Vite, webpack and Node, and the voting page in Chromium.
+      - run: npx --yes playwright-core@1.66.0 install --with-deps chromium
+      - run: pnpm --filter "$SDK" run test:loading
+      - run: pnpm --filter "$SDK" run test:browser
       # The vector test, the TypeScript suite on the shipped wasm, then check-js over its outputs.
       - run: scripts/sdk-conformance.sh
         env:
