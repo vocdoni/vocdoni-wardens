@@ -44,7 +44,7 @@ COPY --from=web /src/apps/explorer/docker/entrypoint.sh /docker-entrypoint.d/40-
 # mounts it, can write when this image seeds the volume.
 RUN ln -s /trusted /usr/share/nginx/html/trusted \
     && mkdir /trusted \
-    && chown -R 101:101 /usr/share/nginx/html && chown 10001:10001 /trusted \
+    && chown -R 101:101 /usr/share/nginx/html && chown 10001:10001 /trusted && chmod 1777 /trusted \
     && chmod +x /docker-entrypoint.d/40-runtime-config.sh
 USER 101
 EXPOSE 8080

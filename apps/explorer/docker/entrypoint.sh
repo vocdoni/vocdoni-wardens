@@ -26,4 +26,12 @@ HUBS="$(json_string "${EXPLORER_HUBS:-}")"
 
 printf 'window.__RUNTIME_CONFIG__ = {"HUB_URL":%s,"HUBS":%s}\n' "$HUB_URL" "$HUBS" > "${ROOT}/runtime-config.js"
 
+# EXPLORER_TRUSTED_LIST_<NAME> holds a trusted-wardens list, served at /trusted/<name>.txt, for
+# hosts without a shared volume (the compose testnet mounts /trusted instead).
+env | sed -n 's/^EXPLORER_TRUSTED_LIST_\([A-Za-z0-9_]*\)=.*/\1/p' | while read -r name; do
+  file="/trusted/$(printf '%s' "$name" | tr 'A-Z_' 'a-z-').txt"
+  eval "printf '%s\n' \"\$EXPLORER_TRUSTED_LIST_$name\"" > "$file"
+  echo "trusted list written: $file"
+done
+
 echo "runtime-config.js written: hub=${EXPLORER_HUB_URL:-<default>} presets=${EXPLORER_HUBS:-<none>}"
