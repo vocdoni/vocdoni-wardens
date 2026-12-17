@@ -2,7 +2,7 @@
 FROM rust:1.99.1-bookworm AS wasm
 WORKDIR /src
 # The manifest and test-hook scripts need Node 22, which bookworm lacks.
-COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22.24.0-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates crates
 COPY vendor vendor
@@ -18,7 +18,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     CARGO_TARGET_DIR=/src/target scripts/sdk-wasm-build.sh all
 
-FROM node:22-bookworm-slim
+FROM node:22.24.0-bookworm-slim
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 # /e2e-out exists so the e2e-out volume mounted there starts owned by uid 10001.
 RUN corepack enable \

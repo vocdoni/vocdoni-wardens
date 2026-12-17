@@ -1,7 +1,7 @@
 # Three wardens against an existing hub. Keys: `docker compose -f docker/compose.wardens.yml
-# --profile keygen run --rm keygen-1` prints one public key (for the hub registry and trusted list).
-# HUB_URL and TRUSTED_FILE (host path of the trusted list) are required; WARDEN_BIN may be
-# warden-verified, which also needs WARDEN_EXTRA="--policy-dir /policies".
+# --profile keygen run --rm keygen-1` prints one public key and needs no variable. `up` needs HUB_URL
+# and TRUSTED_FILE (host path of the trusted list), checked when a warden starts.
+# WARDEN_BIN=warden-verified also needs WARDEN_EXTRA="--policy-dir /policies".
 x-warden: &warden
   image: ${WARDENS_IMAGE:-wardens}
   build: { context: .., dockerfile: docker/wardens.Dockerfile }
@@ -20,22 +20,34 @@ x-keygen: &keygen
 services:
   warden-1: &run
     <<: *warden
-    command: [run, --data-dir=/data, "--hub=${HUB_URL:?hub base URL}", --trusted=/config/trusted.txt]
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        [ -n "$$HUB_URL" ] || { echo "HUB_URL is required (the hub's base URL)" >&2; exit 64; }
+        [ -s /config/trusted.txt ] || { echo "TRUSTED_FILE is required (host path of the trusted list)" >&2; exit 64; }
+        exec "$$WARDEN_BIN" "$$@" --hub="$$HUB_URL" $$WARDEN_EXTRA
+      - --
+    environment:
+      WARDEN_BIN: ${WARDEN_BIN:-warden}
+      WARDEN_EXTRA: ${WARDEN_EXTRA:-}
+      HUB_URL: ${HUB_URL:-}
+    command: [run, --data-dir=/data, --trusted=/config/trusted.txt]
     volumes:
       - warden-1:/data
-      - ${TRUSTED_FILE:?host path of the trusted list}:/config/trusted.txt:ro
+      - ${TRUSTED_FILE:-/dev/null}:/config/trusted.txt:ro
       - policies:/policies
   warden-2:
     <<: *run
     volumes:
       - warden-2:/data
-      - ${TRUSTED_FILE}:/config/trusted.txt:ro
+      - ${TRUSTED_FILE:-/dev/null}:/config/trusted.txt:ro
       - policies:/policies
   warden-3:
     <<: *run
     volumes:
       - warden-3:/data
-      - ${TRUSTED_FILE}:/config/trusted.txt:ro
+      - ${TRUSTED_FILE:-/dev/null}:/config/trusted.txt:ro
       - policies:/policies
 
   keygen-1: { <<: *keygen, volumes: ["warden-1:/data"] }

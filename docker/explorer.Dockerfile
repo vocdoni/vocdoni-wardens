@@ -2,7 +2,7 @@
 FROM rust:1.99.1-bookworm AS wasm
 WORKDIR /src
 # The manifest and test-hook scripts need Node 22, which bookworm lacks.
-COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22.24.0-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates crates
 COPY vendor vendor
@@ -19,7 +19,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     CARGO_TARGET_DIR=/src/target scripts/sdk-wasm-build.sh production \
     && scripts/no-test-hooks.sh packages/wardens-sdk-js/wasm/wardens_sdk_wasm_bg.wasm
 
-FROM node:22-alpine AS web
+FROM node:22.24.0-alpine AS web
 WORKDIR /src
 RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -31,7 +31,7 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
 # The wasm comes from the stage above; build:app is the explorer's build without it.
 RUN pnpm --filter @vocdoni/wardens-sdk build && pnpm --filter wardens-explorer build:app
 
-FROM nginxinc/nginx-unprivileged:alpine
+FROM nginxinc/nginx-unprivileged:1.31.7-alpine
 USER root
 # The unprivileged base listens on 8080; the entrypoint rewrites runtime-config.js as uid 101.
 RUN rm -f /etc/nginx/conf.d/default.conf
@@ -48,4 +48,4 @@ RUN ln -s /trusted /usr/share/nginx/html/trusted \
     && chmod +x /docker-entrypoint.d/40-runtime-config.sh
 USER 101
 EXPOSE 8080
-HEALTHCHECK CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1
+HEALTHCHECK --interval=5s --timeout=3s --start-period=2s CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1
