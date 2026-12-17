@@ -223,6 +223,16 @@ pub(crate) fn fetch_verdict(e: SdkError) -> (Verdict, String) {
     match e {
         SdkError::NotClosed | SdkError::KeySetNotReady => (Verdict::NotClosed, e.to_string()),
         SdkError::Verify(v) => verify_verdict(v),
+        // Untrusted hub text, cut as `decode_api_error` cuts it and quoted as the hub's.
+        SdkError::Api(a) => {
+            let said: String = a
+                .detail
+                .chars()
+                .take(crate::decode::MAX_DETAIL_CHARS)
+                .collect();
+            let error = format!("hub error {:?} (the hub's own words: {said:?})", a.code);
+            (Verdict::Incomplete, error)
+        }
         e => (Verdict::Incomplete, e.to_string()),
     }
 }
@@ -255,8 +265,9 @@ fn fill_receipt(r: &mut ReceiptReport, s: ReceiptStatus) {
     r.batch_no = s.logged.map(|(b, _)| b);
     r.position = s.logged.map(|(_, p)| p);
     r.voter_id = s.voter_id.map(hex::encode);
-    r.final_for_voter = Some(s.final_for_voter);
-    r.excluded = Some(s.excluded);
+    // Unknown, not false, for a package the log does not hold.
+    r.final_for_voter = s.logged.map(|_| s.final_for_voter);
+    r.excluded = s.logged.map(|_| s.excluded);
     r.counted = s.counted;
 }
 

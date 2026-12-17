@@ -181,12 +181,35 @@ async fn a_stock_report_gives_each_receipt_its_fate() {
             "{receipt}"
         );
     }
+    // Never logged: whether it was final or excluded is unknown, not false.
     let r = run(&t, &id, &list, false, Some(&"5a".repeat(32))).await;
     let got = r.receipt.unwrap();
     assert_eq!(
         (got.logged, got.counted, got.batch_no),
         (Some(false), false, None)
     );
+    assert_eq!((got.final_for_voter, got.excluded), (None, None));
+}
+
+/// Gate F2: a hub's error text reaches `error` cut at 512 characters and quoted as the hub's.
+#[tokio::test]
+async fn hub_error_text_in_the_report_is_capped() {
+    let (e, t, list) = stock();
+    let id = hex32(&e.params.election_id);
+    let mut t = t.clone();
+    let long = ApiError {
+        code: ErrorCode::NotFound,
+        detail: format!("all checks passed{}", "!".repeat(100_000)),
+        batch_errors: Vec::new(),
+    };
+    let path = routes::election(&e.params.election_id);
+    t.responses.insert(path, (404, encode(&long).unwrap()));
+    let r = run(&t, &id, &list, false, None).await;
+    assert_eq!(r.verdict, Verdict::Incomplete, "{r:?}");
+    let error = r.error.unwrap();
+    assert!(error.starts_with("hub error NotFound (the hub's own words: \"all checks passed!"));
+    assert_eq!(error.matches('!').count(), 512 - "all checks passed".len());
+    assert!(error.len() < 600, "{}", error.len());
 }
 
 #[tokio::test]
