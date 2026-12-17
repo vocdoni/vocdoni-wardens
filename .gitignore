@@ -8,3 +8,7 @@ node_modules
 
 # docker/e2e.sh results
 /e2e-out/
+
+# AEL agent skills, written by `ael setup` / `ael skill install`
+/.agents/skills/ael-*/
+/.claude/skills/ael-*/

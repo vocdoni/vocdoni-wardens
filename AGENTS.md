@@ -96,6 +96,7 @@ Gotchas:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+ael check --strict </dev/null   # the AEL spec, see "AEL spec" below
 ```
 
 ## Code style and invariants
@@ -156,6 +157,38 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
   code, or explain why the test is wrong and change it deliberately.
 - Run the tests of every crate you touch, in release for the STARK crates, plus fmt and both
   clippy runs.
+
+## AEL spec
+
+`.ael/` holds an [AEL](https://ael.sh) spec (KCL) of this repository: which component owns each
+file, the imports each may not make, the requirements, invariants and decisions behind the risky
+paths, and the tests that guard them. `ael check --strict` compares it with the code: ownership,
+forbidden imports, that every bound symbol and test exists, and that none changed since
+`.ael/ael.pins` was written. It does not run tests or prove prose; the test suites do that. It is a
+trial: keep the spec small (boundaries and the security invariants), not a copy of SPEC.md.
+
+Install the CLI at the release CI pins (`AEL_VERSION` in the `ael` job of
+`.github/workflows/ci.yml`) with `curl -fsSL https://ael.sh | AEL_VERSION=v0.3.0 sh`, and the agent
+skills with `ael skill install`.
+
+- Before editing a file on a risky path (hub API and explorer, custody and ciphertexts, the SDK
+  verifier and flow, the wasm exports, trust handling in the TypeScript SDK and explorer), run
+  `ael contract <file>`: it names the owner, the forbidden dependencies, the guarantees and the
+  test that guards each one. Do not break a listed guarantee; if the change needs to, say so and
+  update the spec in the same PR.
+- Before finishing, run `ael check --strict </dev/null`. CI runs it too. Exit 3 (`spec/readonly`)
+  means you edited the committed spec: that is expected only when the task asked for it, and the
+  person you work for reviews the change before it is committed.
+- A new crate, package or top-level directory needs an owner: add a `Component` and its
+  `impl.Bind` glob to `.ael/system.k`, with `uses`/`forbids` that match the real imports
+  (`ael vet` shows the live edges).
+- If you change a function or test the spec binds, `pin/needs-update` fires. Check that the claim
+  still holds and the test still asserts it, then ask the person you work for before running
+  `ael pin` or editing an existing claim. Commit `.ael/ael.pins` with the change and say in the PR
+  which claims you re-pinned. Never re-pin, delete a binding or weaken a claim only to make the
+  check pass.
+- Do not commit the skill copies `ael setup` writes (`.agents/skills/`, `.claude/skills/`); `ael
+  skill install` recreates them.
 
 ## Commits and pull requests
 
