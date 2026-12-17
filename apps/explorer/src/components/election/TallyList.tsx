@@ -13,10 +13,11 @@ const share = (value: string, max: bigint): number => {
 }
 
 /**
- * One total per ballot field. Fields have no names in the protocol: what field 0 means is the
- * organizer's convention. Values stay exact decimal strings; only the bar length is approximate.
+ * One total per ballot field, or per packed lane of a verified election (`unit`). Fields have no
+ * names in the protocol: what field 0 means is the organizer's convention. Values stay exact
+ * decimal strings; only the bar length is approximate.
  */
-export const TallyList = ({ tally, label }: { tally: string[]; label: string }) => {
+export const TallyList = ({ tally, label, unit = 'Field' }: { tally: string[]; label: string; unit?: 'Field' | 'Lane' }) => {
   let max = 0n
   try {
     max = tally.reduce((m, v) => (parseDecimal(v) > m ? parseDecimal(v) : m), 0n)
@@ -24,11 +25,11 @@ export const TallyList = ({ tally, label }: { tally: string[]; label: string }) 
     max = 0n
   }
   return (
-    <Box as='dl' aria-label={label} m={0}>
+    <Box as='dl' aria-label={label} data-tally-unit={unit.toLowerCase()} m={0}>
       {tally.map((value, i) => (
         <Flex key={i} align='center' gap={3} py={1.5} borderBottom='1px solid' borderColor='border.muted'>
           <Text as='dt' fontSize='sm' color='fg.muted' w='64px' flexShrink={0}>
-            Field {i}
+            {unit} {i}
           </Text>
           <Box flex='1' h='6px' borderRadius='full' bg='bg.muted' overflow='hidden' aria-hidden>
             <Box h='full' w={`${share(value, max)}%`} bg='primary' borderRadius='full' />

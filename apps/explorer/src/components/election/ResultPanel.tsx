@@ -1,6 +1,6 @@
 import { Box, Flex, Skeleton, Stack, Table, Tag, Text } from '@chakra-ui/react'
-import { useResult } from '~api/hooks'
-import { TallyList } from '~components/election/TallyList'
+import { useFieldTally, useResult } from '~api/hooks'
+import { TallyView } from '~components/election/TallyView'
 import { memberName } from '~components/election/committee'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
 import { EmptyState } from '~components/shared/EmptyState'
@@ -43,6 +43,7 @@ export const ResultPanel = ({ election }: { election: ElectionDetail }) => {
   const q = useResult(election.electionId)
   const result = q.data
   const consistency = result?.consistency ? CONSISTENCY[result.consistency] : undefined
+  const fields = useFieldTally(election.electionId, result?.tally, election.verified)
 
   return (
     <PageSection title='Result' subtitle='What the hub publishes. Use the verifier to check it.' right={<HubReported />}>
@@ -67,7 +68,13 @@ export const ResultPanel = ({ election }: { election: ElectionDetail }) => {
                   </Tag.Root>
                 )}
               </Flex>
-              <TallyList tally={result.tally} label='Tally reported by the hub' />
+              <TallyView
+                tally={result.tally}
+                fields={fields}
+                label='Tally reported by the hub'
+                lanesLabel='Packed lanes reported by the hub'
+                decodedNote='Decoded from the packed lanes with the policy this hub serves. Reported by the hub: only a check authenticates it.'
+              />
               {consistency && (
                 <Text fontSize='xs' color='fg.muted' mt={2}>
                   {consistency.hint}
@@ -94,7 +101,7 @@ export const ResultPanel = ({ election }: { election: ElectionDetail }) => {
                   <Table.Header>
                     <Table.Row>
                       <Table.ColumnHeader>Warden</Table.ColumnHeader>
-                      <Table.ColumnHeader>Sums per field</Table.ColumnHeader>
+                      <Table.ColumnHeader>{election.verified ? 'Sums per packed lane' : 'Sums per field'}</Table.ColumnHeader>
                       <Table.ColumnHeader>Counted set</Table.ColumnHeader>
                     </Table.Row>
                   </Table.Header>
@@ -122,6 +129,7 @@ export const ResultPanel = ({ election }: { election: ElectionDetail }) => {
               <Text fontSize='xs' color='fg.muted' mt={2}>
                 A partial sum is one warden’s share of the tally and reveals nothing alone. Any θ of them give the
                 tally.
+                {election.verified && ' In a verified election they are shares of the packed lanes, not of the ballot fields.'}
               </Text>
             </Box>
           )}

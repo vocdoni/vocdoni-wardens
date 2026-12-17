@@ -10,7 +10,8 @@
  *   VERIFIED_RECEIPT_FILE   path of a receipt file of a counted ballot on the verified hub
  *   STOCK_TALLY             expected tally of the stock hub's newest finished election, "5,3"
  *   VERIFIED_TALLY          the same for the verified hub
- *   E2E_DEMO_FILE           demo.json of the SDK e2e: per hub the election id, tally and revote
+ *   E2E_DEMO_FILE           demo.json of the SDK e2e: per hub the election id, tally (and the
+ *                           verified one's decoded field tally) and revote
  *   E2E_STRICT              1: every value above is required, and a skipped test fails the run
  */
 import { readFileSync } from 'node:fs'
@@ -26,6 +27,8 @@ const env = (name: string) => process.env[name] || undefined
 interface DemoElection {
   electionId: string
   tally: string[]
+  /** The verified election's tally per ballot field; `tally` is then its packed lanes. */
+  fieldTally?: string[] | null
   revote: { first: string; final: string }
 }
 const demoFile = env('E2E_DEMO_FILE')
@@ -41,8 +44,10 @@ export interface HubUnderTest {
   url: string
   verified: boolean
   trustedListUrl?: string
-  /** Tally of the newest finished election, when known. */
+  /** Tally of the newest finished election, when known: per field, or per packed lane when verified. */
   tally?: string[]
+  /** The verified hub's tally decoded into its ballot fields, when known. */
+  fieldTally?: string[]
   /** The newest finished election and its revote (first and final ballot), when known. */
   electionId?: string
   revote?: { first: string; final: string }
@@ -64,6 +69,7 @@ export const VERIFIED: HubUnderTest = {
   verified: true,
   trustedListUrl: env('VERIFIED_TRUSTED_URL') ?? (MOCK ? mockTrustedListUrl(mockVerified) : undefined),
   tally: tally('VERIFIED_TALLY', mockElection(mockVerified, 'main').tally, demo?.verified),
+  fieldTally: demo?.verified.fieldTally ?? (MOCK ? (mockElection(mockVerified, 'main').fieldTally ?? undefined) : undefined),
   electionId: demo?.verified.electionId,
   revote: demo?.verified.revote,
 }

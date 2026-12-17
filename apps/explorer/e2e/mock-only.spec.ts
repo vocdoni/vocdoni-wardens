@@ -5,7 +5,16 @@
 import { expect, test, type Page } from '@playwright/test'
 import { MOCK_HUBS, mockElection, mockTrustedList, otherParamsHexOf, pkgDigestAt, mockReceipt } from '../src/mocks/fixtures'
 import { MOCK } from './env'
-import { closeHubMenu, openHubMenu, pasteTrustedList, runVerification, switchHub, toggleProofs, useNoList } from './helpers'
+import {
+  closeHubMenu,
+  openHubMenu,
+  pasteTrustedList,
+  runVerification,
+  switchHub,
+  tallyIn,
+  toggleProofs,
+  useNoList,
+} from './helpers'
 
 const [stock, verified] = MOCK_HUBS
 const hub = (h: typeof stock) => ({ name: h.verified ? ('verified' as const) : ('stock' as const), url: h.url, verified: h.verified })
@@ -72,6 +81,24 @@ test('the size guard refuses large elections and points to the CLI', async ({ pa
   await expect(page.getByTestId('verification-too-large')).toContainText('limit is 2,000')
   await expect(page.getByTestId('verification-too-large')).toContainText('--proofs')
   await expect(page.getByRole('button', { name: /Verify this election/ })).toBeDisabled()
+})
+
+test('a verified election whose policy the hub does not serve shows its tally as packed lanes, and says so', async ({ page }) => {
+  const e = mockElection(verified, 'many-proofs')
+  await open(page, verified, 'many-proofs')
+  const result = page.getByTestId('tally-undecoded')
+  await expect(result).toContainText('Shown as packed lanes, not ballot fields')
+  await expect(result).toContainText('this hub serves no ballot policy')
+  expect(await tallyIn(page, 'Packed lanes reported by the hub')).toEqual(e.tally)
+  await expect(result.getByText('Lane 0')).toBeVisible()
+  await expect(page.getByLabel('Tally reported by the hub')).toHaveCount(0)
+  await expect(page.getByTestId('ballot-mode')).toContainText('The ballot’s fields and rules are not shown')
+  await expect(page.getByTestId('ballot-mode').getByTestId('packed-lanes')).toHaveText(String(e.numFields))
+
+  // The check's tally is lanes too: nothing is decoded with a policy that is not there.
+  await expect(await runVerification(page)).toHaveText('Verified')
+  expect(await tallyIn(page, 'Packed lanes computed by the check')).toEqual(e.tally)
+  await expect(page.getByLabel('Tally computed by the check')).toHaveCount(0)
 })
 
 test('a running check shows progress and can be cancelled', async ({ page }) => {

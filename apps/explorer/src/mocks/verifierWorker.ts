@@ -10,6 +10,8 @@ import {
   findBallot,
   mockHex,
   mockHub,
+  mockParamsDigest,
+  mockPolicyElection,
   MOCK_HUBS,
   otherParamsHexOf,
   paramsHexOf,
@@ -116,7 +118,7 @@ const respond = (call: MockVerifierCall) => {
     })
 
   if (!hub || !e) return answer('incomplete', { error: 'the hub does not know this election' })
-  base.paramsDigest = mockHex(`${e.key}/params-digest`)
+  base.paramsDigest = mockParamsDigest(e)
 
   if (call.trustSource !== 'hub') {
     const keys = listedKeys(call.trustedListText)
@@ -193,6 +195,32 @@ class Trap extends Error {}
 
 class ReceiptRefused extends Error {}
 
+class PolicyRefused extends Error {
+  constructor(
+    readonly kind: 'verification' | 'invalidInput',
+    readonly reason: string
+  ) {
+    super(reason)
+  }
+}
+
+// `policy_view`: the fixture's policy for the mock bytes, and its field tally for exactly its lanes.
+const policyView = (bytes: Uint8Array, lanes: BigUint64Array | null) => {
+  const e = mockPolicyElection(bytes)
+  if (!e?.policy) throw new PolicyRefused('verification', 'policy')
+  const same = lanes !== null && e.tally !== null && e.tally.join() === Array.from(lanes, String).join()
+  if (lanes !== null && !same) throw new PolicyRefused('invalidInput', 'tally')
+  return JSON.stringify({
+    electionId: e.electionId,
+    sha256: mockHex(`${e.key}/policy-sha256`),
+    policyDigest: mockHex(`${e.key}/policy`),
+    rulesDigest: mockHex(`${e.key}/rules`),
+    paramsDigest: mockParamsDigest(e),
+    ...e.policy,
+    fieldTally: lanes === null ? null : e.fieldTally,
+  })
+}
+
 // `receipt_check`: the params must "decode" (be one of the mock's) and name the election.
 const receiptCheck = (json: string) => {
   const { electionId, paramsHex } = JSON.parse(json) as { electionId: string; paramsHex: string }
@@ -213,6 +241,7 @@ const some = (value: unknown) => (typeof value === 'string' ? value : undefined)
 
 const run = async (id: number, op: string, args: unknown[]): Promise<unknown> => {
   if (op === 'receipt_check') return receiptCheck(args[0] as string)
+  if (op === 'policy_view') return policyView(args[0] as Uint8Array, args[1] as BigUint64Array | null)
   if (op === 'trusted_describe') {
     const text = args[0] as string
     return JSON.stringify({ count: parseTrustedWardens(text).length, sha256: sha256Hex(text) })
@@ -259,6 +288,8 @@ self.onmessage = ({ data }: MessageEvent<ToInstance>) => {
             ? { type: 'wasm', value: { kind: 'trustAnchor', reason: err.reason, detail: message } }
             : err instanceof ReceiptRefused
               ? { type: 'wasm', value: { kind: 'invalidInput', reason: 'receipt', detail: message } }
+              : err instanceof PolicyRefused
+                ? { type: 'wasm', value: { kind: err.kind, reason: err.reason, detail: message } }
               : { type: 'fault', message }
       post({ type: 'error', id: data.id, error })
     }

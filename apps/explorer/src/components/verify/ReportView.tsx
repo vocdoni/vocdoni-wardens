@@ -1,5 +1,6 @@
 import { Box, Flex, Stack, Text } from '@chakra-ui/react'
-import { TallyList } from '~components/election/TallyList'
+import type { FieldTally } from '~api/hooks'
+import { TallyView } from '~components/election/TallyView'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
 import { HashDisplay } from '~components/shared/HashDisplay'
 import { Notice } from '~components/shared/Notice'
@@ -92,6 +93,8 @@ export const ReceiptFate = ({ receipt, light, selfConsistency }: FateProps) => {
 
 interface Props {
   report: VerificationReport
+  /** The report's tally as ballot fields (`useFieldTally` with the report's `paramsDigest`). */
+  fields: FieldTally
   /** The hub's JSON tally, to flag a difference from what the check computed. */
   hubTally?: string[] | null
 }
@@ -100,7 +103,7 @@ interface Props {
  * One run's report: the verdict badge, what it means, the tally the check computed, and the
  * caveats. Rendered only for the run the page still asks about (see `useVerification`).
  */
-export const ReportView = ({ report, hubTally }: Props) => {
+export const ReportView = ({ report, fields, hubTally }: Props) => {
   const view = presentReport(report)
   return (
     <Stack gap={4} data-testid='verification-report' data-verdict={report.verdict} aria-live='polite'>
@@ -152,7 +155,17 @@ export const ReportView = ({ report, hubTally }: Props) => {
           <Text fontSize='xs' color='fg.muted' textTransform='uppercase' letterSpacing='wide' mb={1}>
             {view.selfConsistency ? 'Tally recomputed by the check (not independently verified)' : 'Tally computed by the check'}
           </Text>
-          <TallyList tally={report.tally} label='Tally computed by the check' />
+          <TallyView
+            tally={report.tally}
+            fields={fields}
+            label='Tally computed by the check'
+            lanesLabel='Packed lanes computed by the check'
+            decodedNote={
+              view.selfConsistency
+                ? 'Decoded from the packed lanes with the policy of the parameters this check read from the hub.'
+                : 'Decoded from the packed lanes with the policy bound to the parameters this check authenticated.'
+            }
+          />
           {hubTally !== undefined && !sameTally(report.tally, hubTally) && (
             <Box mt={2}>
               <Notice status='error' title='This differs from the tally the hub reports'>

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { LuUpload } from 'react-icons/lu'
 import { Link as RouterLink, useLocation, useNavigate } from 'react-router'
 import { describeError } from '~api/errors'
-import { useBallot, useElection, useVerificationPlan } from '~api/hooks'
+import { useBallot, useElection, useReportFields, useVerificationPlan } from '~api/hooks'
 import { BALLOT_STATUS, fateText } from '~components/election/ballotFate'
 import { DetailGrid, DetailRow } from '~components/shared/DetailGrid'
 import { HashDisplay } from '~components/shared/HashDisplay'
@@ -123,6 +123,7 @@ const VerifyReceiptPage = () => {
 
   const current = useMemo(() => [keys.light, keys.full].filter((k): k is RunKey => Boolean(k)), [keys])
   const { state, start, cancel } = useVerification(current)
+  const fields = useReportFields(state.status === 'done' ? state.report : undefined)
 
   const runLight = () => {
     if (!keys.light || !target?.paramsHex) return
@@ -357,7 +358,7 @@ const VerifyReceiptPage = () => {
               )}
               {state.status === 'done' && (
                 <Box borderTop='1px solid' borderColor='border' pt={4}>
-                  <ReportView report={state.report} />
+                  <ReportView report={state.report} fields={fields} />
                 </Box>
               )}
             </Stack>

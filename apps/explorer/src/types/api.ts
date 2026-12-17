@@ -5,6 +5,7 @@
 export type {
   BallotDetail,
   BallotLookupStatus as BallotStatus,
+  BallotPolicy,
   BallotSummary,
   BatchDetail,
   BatchSummary,

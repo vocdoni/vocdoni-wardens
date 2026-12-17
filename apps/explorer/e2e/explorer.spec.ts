@@ -7,6 +7,7 @@ import { HUBS, MOCK, STOCK, VERIFIED, verifiedReceipt } from './env'
 import {
   batchLinks,
   closeHubMenu,
+  decodedTallyIn,
   openElection,
   openHubMenu,
   pasteTrustedList,
@@ -107,8 +108,33 @@ test.describe('browsing', () => {
       const tally = await tallyIn(page, 'Tally reported by the hub')
       expect(tally.length).toBeGreaterThan(0)
       for (const value of tally) expect(value).toMatch(/^(0|[1-9][0-9]*)$/)
-      if (hub.tally) expect(tally).toEqual(hub.tally)
-      await expect(page.getByRole('table', { name: 'Partial sums per warden' }).getByRole('row').nth(1)).toBeVisible()
+      const partials = page.getByRole('table', { name: 'Partial sums per warden' })
+      await expect(partials.getByRole('row').nth(1)).toBeVisible()
+      if (!hub.verified) {
+        if (hub.tally) expect(tally).toEqual(hub.tally)
+        await expect(page.getByText('Maximum value per field')).toBeVisible()
+        await expect(page.getByTestId('tally-decoded')).toHaveCount(0)
+        return
+      }
+
+      // A verified election's tally is shown in its ballot fields, decoded from the packed lanes
+      // with the hub's policy, and named as the hub's word (ruling R38).
+      const shown = await decodedTallyIn(page, 'Tally reported by the hub', 'Packed lanes reported by the hub')
+      expect(shown.fields).toEqual(tally)
+      expect(shown.authenticated).toBe(false)
+      if (hub.tally) expect(shown.lanes).toEqual(hub.tally)
+      if (hub.fieldTally) expect(shown.fields).toEqual(hub.fieldTally)
+      await expect(page.getByText(/Decoded from the packed lanes with the policy this hub serves/)).toBeVisible()
+      await expect(partials).toContainText('Sums per packed lane')
+
+      // The parameters show the ballot of the policy, and the signed numbers as its packing.
+      const mode = page.getByTestId('ballot-mode')
+      await expect(mode.getByTestId('ballot-fields')).toHaveText(String(shown.fields.length))
+      await expect(mode.getByTestId('packed-lanes')).toHaveText(String(shown.lanes.length))
+      await expect(mode).toContainText('Value per field')
+      await expect(mode).toContainText('Lane maximum')
+      await expect(mode.getByRole('list', { name: 'Ballot rules' }).getByRole('listitem').first()).toBeVisible()
+      await expect(page.getByText('Maximum value per field')).toHaveCount(0)
     })
   }
 
@@ -185,7 +211,14 @@ test.describe('verification', () => {
       await expect(page.getByTestId('verification-report')).toHaveAttribute('data-verdict', 'verified')
       const checked = await tallyIn(page, 'Tally computed by the check')
       expect(checked).toEqual(await tallyIn(page, 'Tally reported by the hub'))
-      if (hub.tally) expect(checked).toEqual(hub.tally)
+      if (hub.verified) {
+        // The check's tally is decoded with the policy bound to the params it authenticated.
+        const proven = await decodedTallyIn(page, 'Tally computed by the check', 'Packed lanes computed by the check')
+        expect(proven.authenticated).toBe(true)
+        expect(proven.fields).toEqual(checked)
+        if (hub.tally) expect(proven.lanes).toEqual(hub.tally)
+        if (hub.fieldTally) expect(checked).toEqual(hub.fieldTally)
+      } else if (hub.tally) expect(checked).toEqual(hub.tally)
       await expect(page.getByText(/differs from the tally the hub reports/)).toHaveCount(0)
       await expect(page.getByLabel('What this check covers')).toContainText(
         hub.verified ? 'ballot validity rests on the wardens' : 'weaker guarantees'
