@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# The dockerized end-to-end test: builds the three images, starts the test network, runs the SDK
+# The dockerized end-to-end test: builds the four images, starts the test network, runs the SDK
 # e2e (packages/wardens-sdk-js/test/e2e) and then the explorer's Playwright suite in strict mode,
 # and removes the network and its volumes. Exits with the first failing step's status.
 #
-#   EXPLORER_PORT, STOCK_HUB_PORT, VERIFIED_HUB_PORT   host ports (default 8080, 8700, 8701)
+#   EXPLORER_PORT, STOCK_HUB_PORT, VERIFIED_HUB_PORT, VOTINGAPP_PORT
+#                   host ports (default 8080, 8700, 8701, 8090)
 #   E2E_OUT_DIR     where the results, the Playwright report and, on failure, the logs are copied
 #                   (default ./e2e-out)
 #   E2E_CACHE=gha   build with the GitHub Actions cache (CI)
@@ -14,6 +15,7 @@ cd "$root"
 export COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-wardens-e2e}
 export WARDENS_IMAGE=${WARDENS_IMAGE:-wardens}
 export EXPLORER_IMAGE=${EXPLORER_IMAGE:-wardens-explorer}
+export VOTINGAPP_IMAGE=${VOTINGAPP_IMAGE:-wardens-votingapp}
 export E2E_IMAGE=${E2E_IMAGE:-wardens-e2e}
 out=${E2E_OUT_DIR:-$root/e2e-out}
 compose=(docker compose -f docker/compose.testnet.yml)
@@ -60,6 +62,7 @@ trap finish EXIT
 
 step "build $WARDENS_IMAGE" build wardens "$WARDENS_IMAGE"
 step "build $EXPLORER_IMAGE" build explorer "$EXPLORER_IMAGE"
+step "build $VOTINGAPP_IMAGE" build votingapp "$VOTINGAPP_IMAGE"
 step "build $E2E_IMAGE" build e2e "$E2E_IMAGE"
 step "test network up" "${compose[@]}" up -d --wait --no-build
 step "sdk e2e" "${e2e[@]}" run --rm -T e2e-check

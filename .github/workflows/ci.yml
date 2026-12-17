@@ -281,6 +281,7 @@ jobs:
             echo "EXPLORER_PORT=$(port)"
             echo "STOCK_HUB_PORT=$(port)"
             echo "VERIFIED_HUB_PORT=$(port)"
+            echo "VOTINGAPP_PORT=$(port)"
             echo "COMPOSE_PROJECT_NAME=wardens-e2e-$RUN"
           } >> "$GITHUB_ENV"
       - run: docker/e2e.sh
