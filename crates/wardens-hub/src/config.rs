@@ -174,6 +174,9 @@ pub struct HubConfig {
     pub heavy_reads: usize,
     /// Origins allowed to read the GET routes cross-origin (`*`: any); empty, no CORS headers.
     pub cors_origins: Vec<String>,
+    /// Origins allowed to call the POST routes cross-origin (`*`: any); empty, no CORS headers.
+    /// Never applies to the warden WebSocket.
+    pub cors_write_origins: Vec<String>,
     /// The registered policy of an election, served by the policy route; `None`: always 404.
     pub policy_source: Option<PolicySource>,
     /// SQLite VM instructions one explorer request may run before it is answered busy
@@ -278,6 +281,7 @@ impl fmt::Debug for HubConfig {
             .field("heavy_write_rate", &self.heavy_write_rate)
             .field("heavy_reads", &self.heavy_reads)
             .field("cors_origins", &self.cors_origins)
+            .field("cors_write_origins", &self.cors_write_origins)
             .field(
                 "policy_source",
                 &self.policy_source.as_ref().map(|_| "<policy source>"),
@@ -342,6 +346,7 @@ impl HubConfig {
             heavy_write_rate: 1 << 20,
             heavy_reads: DEFAULT_HEAVY_READS,
             cors_origins: Vec::new(),
+            cors_write_origins: Vec::new(),
             policy_source: None,
             explorer_work_budget: crate::explorer::DEFAULT_WORK_BUDGET,
             transfer_budget: DEFAULT_TRANSFER_BUDGET,

@@ -67,6 +67,10 @@ struct Args {
     /// hub sends no CORS headers.
     #[arg(long = "cors-origin", value_name = "ORIGIN")]
     cors_origins: Vec<String>,
+    /// An origin whose pages may call the POST routes (repeatable; `*` for any). Without it the
+    /// POST routes send no CORS headers.
+    #[arg(long = "cors-write-origin", value_name = "ORIGIN")]
+    cors_write_origins: Vec<String>,
     /// Census, log and batch responses served at once, half of them kept for requests without
     /// an `Origin` header (default 4).
     #[arg(long)]
@@ -147,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.max_live_elections = n;
     }
     cfg.cors_origins = args.cors_origins;
+    cfg.cors_write_origins = args.cors_write_origins;
     if let Some(n) = args.heavy_reads {
         cfg.heavy_reads = n;
     }
