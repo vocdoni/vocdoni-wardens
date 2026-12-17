@@ -1,8 +1,10 @@
 import {
+  ElectionNotReadyError,
   HubDecodeError,
   InvalidInputError,
   SignerError,
   TrustAnchorError,
+  VerificationError,
   WasmError,
   type SignerErrorReason,
   type TrustAnchorReason,
@@ -39,6 +41,10 @@ export const fromWasmErrorObject = (error: WasmErrorObject, route = 'wasm'): War
       return new SignerError(oneOf(error.reason, SIGNER_REASONS, 'rejected'), detail);
     case 'hubDecode':
       return new HubDecodeError(route, detail);
+    case 'verification':
+      return new VerificationError(error.reason, detail);
+    case 'electionNotReady':
+      return new ElectionNotReadyError(error.reason === 'policy' ? 'policy' : 'key_set');
     default:
       return new WasmError('worker', `the WASM module failed: ${error.kind} ${error.reason}`);
   }
