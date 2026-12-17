@@ -2575,6 +2575,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wardens-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wardens-crypto",
+ "wardens-protocol",
+ "wardens-sdk",
+ "wardens-sdk-wasm",
+]
+
+[[package]]
 name = "wardens-complaint"
 version = "0.1.0"
 dependencies = [
