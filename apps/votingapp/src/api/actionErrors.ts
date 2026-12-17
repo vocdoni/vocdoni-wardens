@@ -34,7 +34,7 @@ export const actionErrorText = (err: unknown): string => {
   }
   if (err instanceof ElectionSubmissionError) {
     return err.outcome === 'unknown'
-      ? 'The election was signed but the hub’s answer was lost. It may exist: check the explorer.'
+      ? 'The election was signed but the hub’s answer was lost. It may exist: its keys are kept under My elections, and its page shows whether the hub has it.'
       : `The election was not created. ${actionErrorText(err.cause)}`
   }
   if (err instanceof ElectionNotReadyError) return 'The election is not ready yet: its wardens are still in the key ceremony.'

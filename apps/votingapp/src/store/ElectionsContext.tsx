@@ -1,5 +1,6 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
+  ELECTIONS_STORAGE_KEY,
   loadElections,
   removeElection,
   saveElections,
@@ -30,12 +31,21 @@ const storage = () => {
 export const ElectionsProvider = ({ children }: { children: ReactNode }) => {
   const [elections, setElections] = useState(() => loadElections(storage()))
 
+  // Each change applies to what storage holds now, so another tab's elections are not overwritten.
   const commit = useCallback((change: (state: StoredElections) => StoredElections) => {
-    setElections((state) => {
-      const next = change(state)
-      saveElections(storage(), next)
-      return next
-    })
+    const s = storage()
+    if (!s) return setElections(change)
+    const next = change(loadElections(s))
+    saveElections(s, next)
+    setElections(next)
+  }, [])
+
+  useEffect(() => {
+    const reload = (e: StorageEvent) => {
+      if (e.key === ELECTIONS_STORAGE_KEY || e.key === null) setElections(loadElections(storage()))
+    }
+    window.addEventListener('storage', reload)
+    return () => window.removeEventListener('storage', reload)
   }, [])
 
   const save = useCallback((election: StoredElection) => commit((s) => upsertElection(s, election)), [commit])

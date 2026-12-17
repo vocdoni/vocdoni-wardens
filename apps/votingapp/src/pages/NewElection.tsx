@@ -1,5 +1,5 @@
 import { Box, Button, Flex, Grid, Input, SimpleGrid, Stack, Text, Textarea } from '@chakra-ui/react'
-import { isId } from '@vocdoni/wardens-sdk'
+import { ElectionSubmissionError } from '@vocdoni/wardens-sdk'
 import { useState } from 'react'
 import { LuPlus } from 'react-icons/lu'
 import { useNavigate } from 'react-router'
@@ -10,13 +10,10 @@ import { Notice } from '~components/shared/Notice'
 import { PageHeader } from '~components/shared/PageHeader'
 import { PageSection } from '~components/shared/PageSection'
 import { useHub } from '~contexts/HubContext'
+import { checkDraft, initialDraft, int, lines, MAX_VOTERS, type Draft } from '~pages/draft'
 import { newDemoKey, voterIdOf, withSigningSdk } from '~sdk/signers'
 import { fieldLabels, type StoredElection, type StoredVoter } from '~store/elections'
 import { useStoredElections } from '~store/ElectionsContext'
-
-const MAX_FIELDS = 32
-const MAX_VOTERS = 50
-const MAX_U64 = 18446744073709551615n
 
 const Field = ({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) => (
   <Box>
@@ -32,62 +29,12 @@ const Field = ({ label, hint, children }: { label: string; hint?: string; childr
   </Box>
 )
 
-interface Draft {
-  title: string
-  options: string
-  maxValue: string
-  voters: string
-  externalIds: string
-  minutes: string
-  nu: string
-  theta: string
-  quorumQ: string
-}
-
-const initial: Draft = {
-  title: 'Test election',
-  options: 'Option A\nOption B\nOption C',
-  maxValue: '1',
-  voters: '5',
-  externalIds: '',
-  minutes: '60',
-  nu: '3',
-  theta: '2',
-  quorumQ: '2',
-}
-
-const lines = (text: string) => text.split('\n').map((l) => l.trim()).filter(Boolean)
-const int = (text: string) => (/^\d+$/.test(text.trim()) ? Number(text.trim()) : NaN)
-
-/** What is wrong with the draft, or nothing. */
-const checkDraft = (d: Draft): string | undefined => {
-  const options = lines(d.options)
-  if (options.length < 1 || options.length > MAX_FIELDS) return `Give 1 to ${MAX_FIELDS} fields, one per line.`
-  if (!/^\d+$/.test(d.maxValue.trim()) || BigInt(d.maxValue) < 1n || BigInt(d.maxValue) > MAX_U64) {
-    return 'The maximum value is a whole number from 1 up.'
-  }
-  const voters = int(d.voters)
-  if (!(voters >= 0 && voters <= MAX_VOTERS)) return `Make 0 to ${MAX_VOTERS} voters.`
-  const bad = lines(d.externalIds).find((id) => !isId(id))
-  if (bad) return 'An extra voter id is 64 hexadecimal characters.'
-  if (voters + lines(d.externalIds).length < 1) return 'The census needs at least one voter.'
-  const minutes = int(d.minutes)
-  if (!(minutes >= 1 && minutes <= 366 * 24 * 60)) return 'Voting lasts from 1 minute to 366 days.'
-  const nu = int(d.nu)
-  const theta = int(d.theta)
-  const q = int(d.quorumQ)
-  if (!(nu >= 1 && theta >= 2 && theta <= nu && q >= 1 && q <= nu)) {
-    return 'The committee needs ν ≥ θ ≥ 2 and 1 ≤ q ≤ ν.'
-  }
-  return undefined
-}
-
 const NewElectionPage = () => {
   const { hubUrl, trust } = useHub()
   const info = useInfo()
   const { save } = useStoredElections()
   const navigate = useNavigate()
-  const [draft, setDraft] = useState(initial)
+  const [draft, setDraft] = useState(initialDraft)
   const [stage, setStage] = useState<string>()
   const [error, setError] = useState<string>()
 
@@ -116,42 +63,49 @@ const NewElectionPage = () => {
       const externalVoterIds = lines(draft.externalIds).map((id) => id.toLowerCase().replace(/^0x/, ''))
       const end = new Date(Date.now() + int(draft.minutes) * 60_000)
 
-      setStage('Asking the hub to create the election…')
-      const created = await withSigningSdk(hubUrl, anchor, organizer.seed, (sdk) =>
-        sdk.createElection({
-          nu: int(draft.nu),
-          theta: int(draft.theta),
-          quorumQ: int(draft.quorumQ),
-          end,
-          eligibility: {
-            type: 'census',
-            voters: [
-              ...voters.map((v) => ({ publicKey: v.publicKey, weight: v.weight })),
-              ...externalVoterIds.map((voterId) => ({ voterId, weight: 1 })),
-            ],
-          },
-          ballot: { type: 'stock', numFields: options.length, maxValue: BigInt(draft.maxValue) },
-        })
-      )
-
-      const election: StoredElection = {
+      const record = (electionId: string, paramsHex: string): StoredElection => ({
         hubUrl,
-        electionId: created.electionId,
-        paramsHex: created.paramsHex,
+        electionId,
+        paramsHex,
         title: draft.title.trim(),
         createdAt: new Date().toISOString(),
         end: end.toISOString(),
         numFields: options.length,
-        maxValue: created.params.maxValue.toString(),
+        maxValue: BigInt(draft.maxValue).toString(),
         fieldNames: fieldLabels(options.length, options),
-        nu: created.params.nu,
-        theta: created.params.theta,
-        quorumQ: created.params.quorumQ,
+        nu: int(draft.nu),
+        theta: int(draft.theta),
+        quorumQ: int(draft.quorumQ),
         organizer,
         voters,
         externalVoterIds,
+      })
+
+      setStage('Asking the hub to create the election…')
+      let created
+      try {
+        created = await withSigningSdk(hubUrl, anchor, organizer.seed, (sdk) =>
+          sdk.createElection({
+            nu: int(draft.nu),
+            theta: int(draft.theta),
+            quorumQ: int(draft.quorumQ),
+            end,
+            eligibility: {
+              type: 'census',
+              voters: [
+                ...voters.map((v) => ({ publicKey: v.publicKey, weight: v.weight })),
+                ...externalVoterIds.map((voterId) => ({ voterId, weight: 1 })),
+              ],
+            },
+            ballot: { type: 'stock', numFields: options.length, maxValue: BigInt(draft.maxValue) },
+          })
+        )
+      } catch (err) {
+        // The election may exist: keep its keys, so it can still be voted in and closed from here.
+        if (err instanceof ElectionSubmissionError && err.outcome === 'unknown') save(record(err.electionId, err.paramsHex))
+        throw err
       }
-      save(election)
+      save(record(created.electionId, created.paramsHex))
       navigate(`/elections/${created.electionId}`)
     } catch (err) {
       setError(actionErrorText(err))
@@ -240,6 +194,11 @@ const NewElectionPage = () => {
               {error}
             </Notice>
           )}
+
+          <Notice status='warning' title='Demo keys'>
+            The organizer and voter keys this makes are kept unencrypted in this browser’s storage. Use them on a test
+            network only.
+          </Notice>
 
           <Flex gap={3} align='center' wrap='wrap'>
             <Button onClick={() => void create()} disabled={Boolean(problem) || !anchor || verifiedHub || busy} loading={busy}>

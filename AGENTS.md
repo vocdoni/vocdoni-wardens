@@ -190,6 +190,8 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 - Secrets: a warden's `identity.key` and its per-election seeds in `<data_dir>/secrets/` (mode
   0600), voter and organizer signing keys, KEM shared keys, shares and the randomness `r`. Never
   log them, write new ones to disk, commit them or put them in test fixtures outside test code.
+  The one exception is `apps/votingapp`, a test-network demo that keeps its throwaway organizer
+  and voter seeds in the browser's localStorage and says so on its pages; no other code may.
 - Test-only hooks sit behind features that default builds never enable: `test-hooks` in
   `wardens-hub`, `wardens-node` and `wardens-sdk` (crash points, seed capture, tampering, skipped
   admission) and `test-complaints` in `wardens-protocol`. Keep every new hook behind them.

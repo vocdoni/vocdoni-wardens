@@ -43,14 +43,3 @@ export const useResult = (electionId: string | undefined, enabled = true) => {
     retry,
   })
 }
-
-/** The hub's registry, to say how many wardens a committee can have. */
-export const useWardens = () => {
-  const { hubUrl, sdk } = useHub()
-  return useQuery({
-    queryKey: [hubUrl, 'wardens'],
-    queryFn: ({ signal }) => sdk.api.wardens.list({ page: 0, limit: 100 }, { signal }),
-    refetchInterval: POLL_MS,
-    retry,
-  })
-}

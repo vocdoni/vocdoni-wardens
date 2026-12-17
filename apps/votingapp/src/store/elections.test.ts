@@ -51,6 +51,16 @@ describe('the election store', () => {
     expect(loadElections(undefined)).toEqual([])
   })
 
+  it('drops a record missing a field the pages read', () => {
+    const storage = memory()
+    const noExternal: Partial<StoredElection> = election()
+    delete noExternal.externalVoterIds
+    const badVoter = election({ voters: [{ ...election().voters[0], seed: undefined as never }] })
+    const badCast = election({ voters: [{ ...election().voters[0], lastCast: { pkgDigest: 'aa' } as never }] })
+    storage.setItem(ELECTIONS_STORAGE_KEY, JSON.stringify([noExternal, badVoter, badCast, election()]))
+    expect(loadElections(storage)).toEqual([election()])
+  })
+
   it('upserts newest first, scoped by hub and id', () => {
     const a = election()
     const b = election({ electionId: 'ef'.repeat(32) })

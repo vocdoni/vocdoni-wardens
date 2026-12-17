@@ -33,13 +33,14 @@ const Missing = ({ reason }: { reason: string }) => (
 )
 
 const ElectionPage = () => {
-  const { electionId = '' } = useParams()
+  // Stored ids and query keys are bare lowercase hex; a URL may carry 0x or uppercase.
+  const electionId = (useParams().electionId ?? '').trim().toLowerCase().replace(/^0x/, '')
   const { hubUrl, trust } = useHub()
   const { elections, forget } = useStoredElections()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const valid = isId(electionId)
-  const stored = valid ? findElection(elections, hubUrl, electionId.toLowerCase()) : undefined
+  const stored = valid ? findElection(elections, hubUrl, electionId) : undefined
   const q = useElection(stored ? electionId : undefined)
   const explorer = explorerLinks(readExplorerUrl())
   const [closing, setClosing] = useState(false)
@@ -84,11 +85,11 @@ const ElectionPage = () => {
             </>
           )
         }
-        subtitle={<HashDisplay value={electionId.toLowerCase()} full copyLabel='Election id' fontSize='sm' />}
+        subtitle={<HashDisplay value={electionId} full copyLabel='Election id' fontSize='sm' />}
         actions={
           <>
             <Button asChild size='sm' variant='outline'>
-              <a href={explorer.election(electionId.toLowerCase())} target='_blank' rel='noreferrer'>
+              <a href={explorer.election(electionId)} target='_blank' rel='noreferrer'>
                 Open in the explorer <LuExternalLink />
               </a>
             </Button>

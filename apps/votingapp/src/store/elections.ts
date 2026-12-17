@@ -49,20 +49,31 @@ export type StoredElections = StoredElection[]
 
 type StorageLike = Pick<Storage, 'getItem' | 'setItem'>
 
-const isElection = (value: unknown): value is StoredElection => {
-  if (value === null || typeof value !== 'object') return false
-  const e = value as Record<string, unknown>
-  return (
-    typeof e.hubUrl === 'string' &&
-    typeof e.electionId === 'string' &&
-    typeof e.paramsHex === 'string' &&
-    typeof e.numFields === 'number' &&
-    typeof e.maxValue === 'string' &&
-    Array.isArray(e.voters) &&
-    e.organizer !== null &&
-    typeof e.organizer === 'object'
-  )
-}
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object'
+const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((v) => typeof v === 'string')
+
+const isVoter = (value: unknown): value is StoredVoter =>
+  isRecord(value) &&
+  typeof value.name === 'string' &&
+  typeof value.seed === 'string' &&
+  typeof value.publicKey === 'string' &&
+  typeof value.voterId === 'string' &&
+  typeof value.weight === 'number' &&
+  (value.lastCast === undefined ||
+    (isRecord(value.lastCast) && typeof value.lastCast.pkgDigest === 'string' && isStrings(value.lastCast.votes)))
+
+// Every field the pages read: a record that passes here must not throw when shown.
+const isElection = (value: unknown): value is StoredElection =>
+  isRecord(value) &&
+  ['hubUrl', 'electionId', 'paramsHex', 'title', 'createdAt', 'end', 'maxValue'].every((k) => typeof value[k] === 'string') &&
+  ['numFields', 'nu', 'theta', 'quorumQ'].every((k) => typeof value[k] === 'number') &&
+  isStrings(value.fieldNames) &&
+  isStrings(value.externalVoterIds) &&
+  isRecord(value.organizer) &&
+  typeof value.organizer.seed === 'string' &&
+  typeof value.organizer.publicKey === 'string' &&
+  Array.isArray(value.voters) &&
+  value.voters.every(isVoter)
 
 /** The stored elections; anything unreadable is dropped rather than thrown. */
 export const loadElections = (storage: StorageLike | undefined): StoredElections => {
