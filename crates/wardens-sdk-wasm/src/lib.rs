@@ -47,6 +47,19 @@ pub use organizer::{
     prepared_check,
 };
 
+// Voter and CSP: open and bind the election, build, sign, submit and certify one ballot; the
+// credential a CSP key signs.
+pub mod csp;
+pub mod voter;
+pub use csp::{credential_assemble, credential_signing, credential_verify};
+#[cfg(feature = "test-hooks")]
+pub use voter::envelope_ciphertexts;
+pub use voter::{
+    KeySet, PendingBallot, Policy, ballot_prepare, ballot_prepare_verified, ballot_prepare_with,
+    batch_certified, cast_at, cast_at_behind, census_weight, credential_open, envelope_describe,
+    keyset_open, policy_open, submit_request, submit_response, verify_rejection,
+};
+
 // Verifier: the whole-election check and the light receipt check, with their JSON report.
 #[cfg(target_arch = "wasm32")]
 mod js;
