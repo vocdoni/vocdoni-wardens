@@ -204,9 +204,21 @@ pub(crate) fn verify_verdict(e: VerifyError) -> (Verdict, String) {
     let verdict = match e {
         VerifyError::NotVerifiable(s) if !s.is_terminal() => Verdict::NotClosed,
         VerifyError::NotVerifiable(_) => Verdict::Incomplete,
+        _ if awaits_tally(&e) => Verdict::Incomplete,
         _ => Verdict::Refuted,
     };
     (verdict, e.to_string())
+}
+
+/// Evidence a hub publishes only at or after the tally: missing, it proves nothing either way
+/// (a closing election has no exclusion set yet).
+pub(crate) fn awaits_tally(e: &VerifyError) -> bool {
+    matches!(
+        e,
+        VerifyError::MissingExclusionSet
+            | VerifyError::MissingFreezeRequest
+            | VerifyError::MissingFreezeCertificate
+    )
 }
 
 fn fill_receipt(r: &mut ReceiptReport, s: ReceiptStatus) {

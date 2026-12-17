@@ -1,7 +1,6 @@
 //! AC6: the exports' Rust functions over recorded transcripts. The stock election is the SDK's
 //! in-memory fixture served as a transcript; the verified one was recorded from a real hub and
 //! wardens (`crates/wardens-e2e-verified/tests/record_fixture.rs`), without its ballot proofs.
-#[allow(dead_code)]
 #[path = "../../wardens-sdk/tests/common/mod.rs"]
 mod common;
 
@@ -13,7 +12,10 @@ use wardens_ballot::params::{MAX_POLICY_LEN, StarkElectionParams};
 use wardens_complaint::wardens::WardensComplaintVerifier;
 use wardens_crypto::Fp;
 use wardens_protocol::package::full_pkg_digest;
-use wardens_protocol::wire::{ApiError, ErrorCode, ResultResponse, decode, encode, routes};
+use wardens_protocol::state::ElectionState;
+use wardens_protocol::wire::{
+    ApiError, ErrorCode, ExclusionsResponse, FreezeResponse, ResultResponse, decode, encode, routes,
+};
 use wardens_sdk::client::MAX_POLICY_BYTES;
 use wardens_sdk::{HubClient, Transcript, verify_election, verify_verified_election};
 use wardens_sdk_wasm::{
@@ -290,6 +292,67 @@ async fn an_election_without_a_manifest_is_not_closed() {
         .insert(routes::manifest(&e.params.election_id), not_found());
     let r = run(&t, &hex32(&e.params.election_id), &list, false, None).await;
     assert_eq!(r.verdict, Verdict::NotClosed, "{r:?}");
+}
+
+/// `t`'s response at `path`, decoded, changed by `f` and served again.
+fn edit<T: serde::de::DeserializeOwned + serde::Serialize>(
+    t: &mut Transcript,
+    path: String,
+    f: impl FnOnce(&mut T),
+) {
+    let (status, body) = t.responses[&path].clone();
+    let mut v: T = decode(&body).unwrap();
+    f(&mut v);
+    t.responses.insert(path, (status, encode(&v).unwrap()));
+}
+
+/// Preflight F1: a closing election has no exclusion set yet; that is not a refutation.
+#[tokio::test]
+async fn a_closing_election_without_an_exclusion_set_is_not_closed() {
+    let (e, mut t, list) = stock();
+    let eid = e.params.election_id;
+    edit(
+        &mut t,
+        routes::exclusions(&eid),
+        |x: &mut ExclusionsResponse| x.set = None,
+    );
+    edit(&mut t, routes::result(&eid), |x: &mut ResultResponse| {
+        x.state = ElectionState::Closing
+    });
+    let r = run(&t, &hex32(&eid), &list, false, None).await;
+    assert_eq!(r.verdict, Verdict::NotClosed, "{r:?}");
+    assert!(r.error.unwrap().contains("no exclusion set"));
+}
+
+/// Preflight F1: a verified election without its freeze evidence is `notClosed` while the hub
+/// says it is tallying and `incomplete` once it says finished; never `refuted`.
+#[tokio::test]
+async fn a_verified_election_without_its_freeze_is_never_refuted() {
+    let v = verified();
+    let eid = id_bytes(&v.id);
+    use ElectionState::{Finished, Tallying};
+    use Verdict::{Incomplete, NotClosed};
+    let cases = [
+        (true, Tallying, NotClosed, "freeze request"),
+        (true, Finished, Incomplete, "freeze request"),
+        (false, Tallying, NotClosed, "freeze certificate"),
+        (false, Finished, Incomplete, "freeze certificate"),
+    ];
+    for (no_request, state, want, why) in cases {
+        let mut t = v.transcript.clone();
+        edit(&mut t, routes::freeze(&eid), |x: &mut FreezeResponse| {
+            x.certificate = None;
+            if no_request {
+                x.summary = None;
+            }
+        });
+        edit(&mut t, routes::result(&eid), |x: &mut ResultResponse| {
+            x.state = state
+        });
+        let r = run(&t, &v.id, &v.trusted, false, None).await;
+        assert_eq!(r.verdict, want, "{state:?}: {r:?}");
+        assert!(r.error.as_deref().unwrap().contains(why), "{r:?}");
+    }
 }
 
 /// The trusted list decides: one that misses the committee refutes the key set; a malformed or

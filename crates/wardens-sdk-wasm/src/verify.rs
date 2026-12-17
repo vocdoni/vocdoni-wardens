@@ -15,7 +15,9 @@ use wardens_sdk::{
     fetch_key_set, verify_ballot_counted_light, verify_election_with,
 };
 
-use crate::report::{CheckKind, ReceiptReport, Report, TrustSource, Verdict, fetch_verdict};
+use crate::report::{
+    CheckKind, ReceiptReport, Report, TrustSource, Verdict, awaits_tally, fetch_verdict,
+};
 
 /// One request, body included: a 64 MiB batch on a slow link.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -247,11 +249,20 @@ async fn election(
         }
         opts.validator = Some(&validator);
     }
-    match verify_election_with(client, &id, &trusted, opts).await {
-        Ok(Ok(c)) => r.proven(c, with_proofs),
-        Ok(Err(e)) => r.refuted(e),
-        Err(e) => r.fetch_failed(e),
+    let e = match verify_election_with(client, &id, &trusted, opts).await {
+        Ok(Ok(c)) => return r.proven(c, with_proofs),
+        Ok(Err(e)) | Err(SdkError::Verify(e)) => e,
+        Err(e) => return r.fetch_failed(e),
+    };
+    if !awaits_tally(&e) {
+        return r.refuted(e);
     }
+    // The unauthenticated state only chooses between the two non-verdicts.
+    let verdict = match client.result(&id).await {
+        Ok(res) if !res.state.is_terminal() => Verdict::NotClosed,
+        _ => Verdict::Incomplete,
+    };
+    r.stop(verdict, e.to_string());
 }
 
 /// The hub's policy for `id`, capped, strictly decoded, registered in the fresh `validator` and
