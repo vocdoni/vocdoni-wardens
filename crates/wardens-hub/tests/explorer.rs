@@ -41,6 +41,13 @@ const ROUTES: [&str; 13] = [
     "/openapi.json",
 ];
 
+/// The routes of an election's description, activity and a single warden.
+const MORE_ROUTES: [&str; 3] = [
+    "/elections/{electionId}/metadata",
+    "/elections/{electionId}/activity",
+    "/wardens/{wardenId}",
+];
+
 /// A legitimate packed lane maximum that an f64 rounds to ...464 (SPEC.md "Explorer API").
 const MAX_VALUE: u64 = 76_861_433_640_456_465;
 
@@ -102,7 +109,7 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
     let info = ex.ok("/info", "/info").await;
     assert_eq!(info["protocolVersion"], 10);
     assert_eq!(info["envelopeVersion"], 2);
-    assert_eq!(info["hubSchemaVersion"], 16);
+    assert_eq!(info["hubSchemaVersion"], 17);
     assert_eq!(info["verified"], false);
     assert_eq!(
         (info["wardens"].clone(), info["wardensConnected"].clone()),
@@ -236,6 +243,73 @@ async fn the_hub_its_elections_and_wardens_read_as_documented() {
             .iter()
             .all(|w| w["connected"] == true)
     );
+    // Each warden is on both committees, connected since its session opened, seen now.
+    for w in w["wardens"].as_array().unwrap() {
+        assert_eq!(w["electionCount"], 2);
+        let (since, seen) = (w["connectedSince"].as_u64(), w["lastSeen"].as_u64());
+        assert!(since.is_some_and(|s| s <= seen.unwrap()), "{w}");
+        let id = w["wardenId"].as_str().unwrap();
+        let one = ex.ok(MORE_ROUTES[2], &format!("/wardens/{id}")).await;
+        assert_eq!(
+            (one["electionCount"].clone(), one["connectedSince"].clone()),
+            (w["electionCount"].clone(), w["connectedSince"].clone())
+        );
+        let theirs = ex
+            .ok("/elections", &format!("/elections?warden={id}"))
+            .await;
+        assert_eq!(theirs["pagination"]["totalItems"], 2);
+    }
+    let nobody = ex
+        .ok(
+            "/elections",
+            &format!("/elections?warden={}", "ab".repeat(32)),
+        )
+        .await;
+    assert_eq!(nobody["pagination"]["totalItems"], 0);
+    assert_eq!(
+        ex.err(
+            MORE_ROUTES[2],
+            &format!("/wardens/{}", "ab".repeat(32)),
+            404
+        )
+        .await,
+        4045
+    );
+    assert_eq!(ex.err(MORE_ROUTES[2], "/wardens/xyz", 400).await, 4002);
+
+    // No description: no title, and the metadata route says so.
+    assert!(all["elections"][0]["title"].is_null());
+    assert_eq!(
+        ex.err(
+            MORE_ROUTES[0],
+            &format!("/elections/{census}/metadata"),
+            404
+        )
+        .await,
+        4046
+    );
+    // Ready elections: created then ready, in order.
+    let d = ex
+        .ok("/elections/{electionId}", &format!("/elections/{csp}"))
+        .await;
+    let steps: Vec<&str> = d["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["step"].as_str().unwrap())
+        .collect();
+    assert_eq!(steps, ["created", "ready"]);
+    assert!(d["timeline"][0]["at"].as_u64() <= d["timeline"][1]["at"].as_u64());
+    // An election without ballots: every bucket empty.
+    let act = ex
+        .ok(
+            MORE_ROUTES[1],
+            &format!("/elections/{csp}/activity?buckets=5"),
+        )
+        .await;
+    assert_eq!(act["counts"], serde_json::json!([0, 0, 0, 0, 0]));
+    assert_eq!(act["from"], n.csp.params.start);
+
     let last = ex.ok("/wardens", "/wardens?limit=2&page=1").await;
     assert_eq!(last["wardens"].as_array().unwrap().len(), 1);
     assert_eq!(
@@ -319,6 +393,31 @@ async fn strict_input_and_unknown_routes_answer_with_their_codes() {
         (detail, format!("/elections/{census}?page=0"), 400, 4001),
         (detail, format!("/elections/{unknown}"), 404, 4040),
         ("/info", "/info?x=1".into(), 400, 4001),
+        ("/elections", "/elections?warden=xyz".into(), 400, 4002),
+        (
+            "/elections/{electionId}/activity",
+            format!("/elections/{census}/activity?buckets=0"),
+            400,
+            4000,
+        ),
+        (
+            "/elections/{electionId}/activity",
+            format!("/elections/{census}/activity?buckets=97"),
+            400,
+            4000,
+        ),
+        (
+            "/elections/{electionId}/activity",
+            format!("/elections/{unknown}/activity"),
+            404,
+            4040,
+        ),
+        (
+            "/elections/{electionId}/activity",
+            format!("/elections/{census}/activity?from=0"),
+            400,
+            4001,
+        ),
         ("/wardens", "/wardens?limit=-5".into(), 400, 4000),
         ("/search", "/search".into(), 400, 4000),
         ("/search", "/search?q=".into(), 400, 4000),
@@ -434,7 +533,9 @@ async fn the_served_document_is_the_committed_one() {
     let doc: Value = serde_json::from_str(&served).unwrap();
     assert_eq!(doc["openapi"], "3.1.0");
     let listed: BTreeSet<String> = doc["paths"].as_object().unwrap().keys().cloned().collect();
-    let want: BTreeSet<String> = ROUTES.iter().map(|r| format!("{PREFIX}{r}")).collect();
+    let want: BTreeSet<String> = (ROUTES.iter().chain(&MORE_ROUTES))
+        .map(|r| format!("{PREFIX}{r}"))
+        .collect();
     assert_eq!(listed, want);
     for (path, item) in doc["paths"].as_object().unwrap() {
         assert_eq!(
@@ -708,6 +809,46 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
         ),
         (Some(4), Some(3))
     );
+    // Three voters, one of them excluded: two ballots counted.
+    assert_eq!(r["countedCount"], 2);
+    let steps: Vec<&str> = detail["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["step"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        steps,
+        ["created", "ready", "closing", "tallying", "finished"]
+    );
+    let at: Vec<u64> = (detail["timeline"].as_array().unwrap().iter())
+        .map(|s| s["at"].as_u64().unwrap())
+        .collect();
+    assert!(at.windows(2).all(|w| w[0] <= w[1]), "{at:?}");
+    // Activity: all four packages, the first cast at `start` in bucket 0; bucket edges follow
+    // `from + i·bucketSeconds`.
+    for buckets in [1u64, 7, 96] {
+        let act = ex
+            .ok(MORE_ROUTES[1], &format!("{e}/activity?buckets={buckets}"))
+            .await;
+        let counts: Vec<u64> = (act["counts"].as_array().unwrap().iter())
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(counts.len() as u64, buckets);
+        assert_eq!(counts.iter().sum::<u64>(), 4, "{act}");
+        assert!(counts[0] >= 1);
+        let (from, to, bs) = (
+            act["from"].as_u64().unwrap(),
+            act["to"].as_u64().unwrap(),
+            act["bucketSeconds"].as_u64().unwrap(),
+        );
+        assert_eq!(from, start);
+        assert_eq!(bs, (to - from + 1).div_ceil(buckets));
+        let one = |t: u64| ((t - from) / bs) as usize;
+        assert!(counts[one(start + 1)] >= 1);
+    }
+    let default = ex.ok(MORE_ROUTES[1], &format!("{e}/activity")).await;
+    assert_eq!(default["counts"].as_array().unwrap().len(), 48);
 
     // An older package of voter 0 logged after its final one, written as a late re-admission
     // would leave it: rank, not log order, decides.
@@ -749,6 +890,115 @@ async fn a_finished_election_reads_as_its_log_and_counted_set() {
     assert_eq!(p1["ballots"][0]["superseded"], true);
     drop(db);
     c.kill().await;
+}
+
+/// The description, activity and warden routes of a live election with logged ballots hold
+/// none of its ciphertexts, which the hub stores meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_description_activity_and_warden_routes_hold_no_ciphertext() {
+    let c = Cluster::start("explorer_private_more", 3, |_| {}).await;
+    let mut org = Org::new(331, &ElectionSpec::new(3, 2, 2, 1, 2));
+    let doc = br#"{"title":"private"}"#;
+    org.params.organizer_nonce = wardens_protocol::metadata::metadata_nonce(doc);
+    org.params.election_id = wardens_protocol::params::compute_election_id(
+        &org.params.organizer_pk,
+        &org.params.organizer_nonce,
+    );
+    let vks = c.ready(&mut org).await;
+    assert_eq!(
+        c.http
+            .post(&routes::metadata(&org.eid()), doc.to_vec())
+            .await
+            .0,
+        200
+    );
+    let b = vec![org.ballot(&vks, 0, &[1]), org.ballot(&vks, 1, &[0])];
+    let _: BatchCommittedResponse = c
+        .http
+        .post_ok(&routes::batches(&org.eid()), &org.batch(b.clone()))
+        .await;
+    let ex = Explorer::new(c.addr()).await;
+    let e = format!("/elections/{}", hex32(&org.eid()));
+    let mut bodies = vec![ex.raw(&format!("{e}/metadata")).await];
+    for (route, path) in [
+        (MORE_ROUTES[1], format!("{e}/activity")),
+        (MORE_ROUTES[2], format!("/wardens/{}", hex32(&wid(0)))),
+    ] {
+        bodies.push(ex.get(route, &path).await);
+    }
+    assert!(bodies.iter().all(|a| a.status == 200));
+    let db = rusqlite::Connection::open(c.dir.join("hub.db")).unwrap();
+    let stored: i64 = db
+        .query_row(
+            "SELECT count(*) FROM cts WHERE election_id = ?1",
+            [org.eid().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 6, "the ciphertexts are live");
+    for a in &bodies {
+        let text = String::from_utf8_lossy(&a.raw);
+        for ct in b.iter().flat_map(|x| (1..=3u8).map(|i| org.ct(x, i))) {
+            let ct = ct.as_bytes().to_vec();
+            let lower: String = ct.iter().map(|x| format!("{x:02x}")).collect();
+            assert!(!text.contains(&lower) && !text.contains(&lower.to_uppercase()));
+            assert!(!a.raw.windows(ct.len()).any(|w| w == ct.as_slice()));
+        }
+    }
+    c.kill().await;
+}
+
+/// A query over the work budget answers 5031 and is not retried (SPEC.md "Explorer API").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_activity_read_over_the_work_budget_answers_5031() {
+    let c = Cluster::start("explorer_activity_budget", 3, |cfg| {
+        cfg.explorer_work_budget = 1;
+    })
+    .await;
+    let mut org = Org::new(321, &ElectionSpec::new(3, 2, 2, 2, 2));
+    let vks = c.ready(&mut org).await;
+    // Many logged rows, written directly: the bucket query has to read them all.
+    let db = rusqlite::Connection::open(c.dir.join("hub.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let eid = org.eid();
+    db.execute(
+        "INSERT INTO log_entries (election_id, batch_no, prev_head, d_b, k, cert, log_head, committed_at)
+         VALUES (?1, 0, x'00', x'00', 1, x'00', x'00', 0)",
+        rusqlite::params![eid.as_slice()],
+    )
+    .unwrap();
+    for i in 0u32..5_000 {
+        let mut d = [0u8; 32];
+        d[..4].copy_from_slice(&i.to_le_bytes());
+        db.execute(
+            "INSERT INTO log_packages (election_id, batch_no, position, pkg_digest, voter_id, nonce, cast_at, bytes)
+             VALUES (?1, 0, ?2, ?3, ?3, ?3, ?4, x'00')",
+            rusqlite::params![eid.as_slice(), i, d.as_slice(), vks.params.start as i64],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let ex = Explorer::new(c.addr()).await;
+    let id = hex32(&eid);
+    // `raw`: `get` expects the `Retry-After` of a 5030.
+    let a = ex.raw(&format!("/elections/{id}/activity")).await;
+    assert_eq!((a.status, a.code()), (503, 5031));
+    assert!(a.retry_after.is_none());
+    // Kill counterpart: the same read under the default budget answers.
+    let dir = c.dir.clone();
+    c.kill().await;
+    let mut cfg = hub_config(&dir, 3);
+    cfg.explorer_work_budget = wardens_hub::explorer::DEFAULT_WORK_BUDGET;
+    let h = start_hub(cfg).await;
+    let ex = Explorer::new(h.addr).await;
+    let act = ex
+        .ok(
+            MORE_ROUTES[1],
+            &format!("/elections/{id}/activity?buckets=1"),
+        )
+        .await;
+    assert_eq!(act["counts"], serde_json::json!([5000]));
+    h.kill().await;
 }
 
 /// Accepts every ballot proof.

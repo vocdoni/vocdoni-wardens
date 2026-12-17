@@ -491,6 +491,14 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
         return;
     };
     tracing::info!(warden = %hex32(&warden), "warden session accepted");
+    let since = crate::now_ms();
+    if let Err(e) = app
+        .db
+        .write(move |c| crate::store::session_opened(c, &warden, since))
+        .await
+    {
+        tracing::warn!(error = %e, "warden session time not stored");
+    }
     app.notify_connected(&warden);
 
     let mut pending: JoinSet<(u64, HubToWarden)> = JoinSet::new();
@@ -644,6 +652,14 @@ async fn handle_socket(socket: WebSocket, app: AppState) {
     }
     app.sessions.unregister(&warden, conn_id);
     tracing::info!(warden = %hex32(&warden), "warden session closed");
+    let now = crate::now_ms();
+    if let Err(e) = app
+        .db
+        .write(move |c| crate::store::session_closed(c, &warden, since, now))
+        .await
+    {
+        tracing::warn!(error = %e, "warden session time not stored");
+    }
 }
 
 fn on_frame(

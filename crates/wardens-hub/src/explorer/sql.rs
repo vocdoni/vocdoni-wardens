@@ -4,17 +4,18 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use wardens_protocol::batch::CustodyCertificate;
-use wardens_protocol::package::{HEADER_LEN, PackageLayout};
+use wardens_protocol::package::{CLOCK_SKEW, HEADER_LEN, PackageLayout};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally::Consistency;
 use wardens_protocol::{Digest, ElectionId};
 
 use super::dto::{
-    AbstainEntry, BallotStatus, BallotsPage, Batch, BatchBallot, BatchDetail, BatchesPage,
-    Complaint, ComplaintKind, ComplaintPackageStatus, ComplaintsPage, ConsistencyName, Decimal,
-    ElectionSummary, ElectionsPage, Exclusion, ExclusionsPage, Failure, FreezeView, Hex32, HitKind,
-    LoggedBallot, Partial, RejectedBallot, ResultView, SearchHit, StateCounts, StateName, Time,
+    AbstainEntry, Activity, BallotStatus, BallotsPage, Batch, BatchBallot, BatchDetail,
+    BatchesPage, Complaint, ComplaintKind, ComplaintPackageStatus, ComplaintsPage, ConsistencyName,
+    Decimal, ElectionSummary, ElectionsPage, Exclusion, ExclusionsPage, Failure, FreezeView, Hex32,
+    HitKind, LoggedBallot, Partial, RejectedBallot, ResultView, SearchHit, StateCounts, StateName,
+    Time, TimelineStep, TimelineStepName,
 };
 use super::error::{Code, ExplorerError};
 use super::input::Page;
@@ -55,6 +56,8 @@ pub fn log_counts(c: &Connection, eid: &ElectionId) -> Result<(u64, u64), Explor
 pub struct ElectionFilter {
     pub state: Option<StateName>,
     pub organizer: Option<Vec<u8>>,
+    /// Elections whose committee holds this warden.
+    pub warden: Option<[u8; 32]>,
 }
 
 impl ElectionFilter {
@@ -70,6 +73,13 @@ impl ElectionFilter {
         if let Some(pk) = &self.organizer {
             terms.push("organizer_pk = ?".to_string());
             values.push(pk.clone().into());
+        }
+        if let Some(w) = &self.warden {
+            terms.push(
+                "election_id IN (SELECT election_id FROM election_wardens WHERE warden_id = ?)"
+                    .to_string(),
+            );
+            values.push(w.to_vec().into());
         }
         let clause = if terms.is_empty() {
             String::new()
@@ -97,7 +107,9 @@ pub fn elections(
     values.push(i64::from(page.limit).into());
     values.push(i64::try_from(page.offset()).unwrap_or(i64::MAX).into());
     let mut stmt = c.prepare(&format!(
-        "SELECT params, state, voter_count FROM elections {clause}
+        "SELECT params, state, voter_count,
+           (SELECT title FROM election_metadata m WHERE m.election_id = elections.election_id)
+         FROM elections {clause}
          ORDER BY created_at DESC, election_id ASC LIMIT ? OFFSET ?"
     ))?;
     let rows = stmt.query_map(params_from_iter(values.iter()), |r| {
@@ -105,17 +117,19 @@ pub fn elections(
             r.get::<_, Vec<u8>>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, i64>(2)?,
+            r.get::<_, Option<String>>(3)?,
         ))
     })?;
     let mut elections = Vec::new();
     for row in rows {
-        let (params, s, voters) = row?;
+        let (params, s, voters, title) = row?;
         let params = ElectionParams::decode_canonical(&params)?;
         let (batches, ballots) = log_counts(c, &params.election_id)?;
         elections.push(ElectionSummary::new(
             &params,
             state(&s)?,
             [batches, ballots, u64_of(voters)?],
+            title,
         ));
     }
     Ok(ElectionsPage {
@@ -132,6 +146,9 @@ pub struct ElectionRow {
     pub voter_count: u64,
     pub key_set_digest: Option<Digest>,
     pub genesis: Option<Digest>,
+    pub title: Option<String>,
+    /// `created`, `closing` and `tallying` from the row; unix ms.
+    pub times: [Option<i64>; 3],
 }
 
 fn digest(v: Vec<u8>) -> Result<Digest, ExplorerError> {
@@ -146,21 +163,27 @@ fn opt_digest(v: Option<Vec<u8>>) -> Result<Option<Digest>, ExplorerError> {
 pub fn election(c: &Connection, eid: &ElectionId) -> Result<ElectionRow, ExplorerError> {
     let row = c
         .prepare_cached(
-            "SELECT params, state, voter_count, key_set_digest, genesis FROM elections
-             WHERE election_id = ?1",
+            "SELECT params, state, voter_count, key_set_digest, genesis,
+               (SELECT title FROM election_metadata m WHERE m.election_id = e.election_id),
+               created_at, closing_at, tallying_at
+             FROM elections e WHERE election_id = ?1",
         )?
         .query_row(params![eid.as_slice()], |r| {
             Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<Vec<u8>>>(3)?,
-                r.get::<_, Option<Vec<u8>>>(4)?,
+                (
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ),
+                [r.get(6)?, r.get(7)?, r.get(8)?],
             ))
         })
         .optional()?
         .ok_or_else(ExplorerError::election_not_found)?;
-    let (params_bytes, s, voters, key_set_digest, genesis) = row;
+    let ((params_bytes, s, voters, key_set_digest, genesis, title), times) = row;
     Ok(ElectionRow {
         params: ElectionParams::decode_canonical(&params_bytes)?,
         params_bytes,
@@ -168,7 +191,134 @@ pub fn election(c: &Connection, eid: &ElectionId) -> Result<ElectionRow, Explore
         voter_count: u64_of(voters)?,
         key_set_digest: opt_digest(key_set_digest)?,
         genesis: opt_digest(genesis)?,
+        title,
+        times,
     })
+}
+
+/// The recorded steps in life order: `created`, `closing` and `tallying` from the election
+/// row, `ready` and the end from `election_events`.
+pub fn timeline(
+    c: &Connection,
+    eid: &ElectionId,
+    times: [Option<i64>; 3],
+) -> Result<Vec<TimelineStep>, ExplorerError> {
+    let mut events = std::collections::HashMap::new();
+    let mut stmt =
+        c.prepare_cached("SELECT step, at FROM election_events WHERE election_id = ?1")?;
+    for row in stmt.query_map(params![eid.as_slice()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (step, at) = row?;
+        events.insert(step, at);
+    }
+    let [created, closing, tallying] = times;
+    let steps = [
+        (TimelineStepName::Created, created),
+        (TimelineStepName::Ready, events.get("ready").copied()),
+        (TimelineStepName::Closing, closing),
+        (TimelineStepName::Tallying, tallying),
+        (TimelineStepName::Finished, events.get("finished").copied()),
+        (TimelineStepName::Failed, events.get("failed").copied()),
+    ];
+    let mut out = Vec::new();
+    for (step, at) in steps {
+        if let Some(at) = at {
+            out.push(TimelineStep {
+                step,
+                at: u64_of(at)?,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The stored description bytes, or 4040 without the election and 4046 without a description.
+pub fn metadata(c: &Connection, eid: &ElectionId) -> Result<Vec<u8>, ExplorerError> {
+    require_election(c, eid)?;
+    crate::store::metadata(c, eid)?.ok_or_else(|| {
+        ExplorerError::new(Code::MetadataNotFound, "this election has no description")
+    })
+}
+
+/// Logged packages of `eid` per bucket of `[start, min(now, end + skew)]`, by `cast_at`, through
+/// the `(election_id, cast_at)` index.
+pub fn activity(
+    c: &Connection,
+    eid: &ElectionId,
+    buckets: u32,
+    now: u64,
+) -> Result<Activity, ExplorerError> {
+    let e = election(c, eid)?;
+    let from = e.params.start;
+    let to = now.min(e.params.end.saturating_add(CLOCK_SKEW)).max(from);
+    let span = to - from + 1;
+    let bucket_seconds = span.div_ceil(u64::from(buckets)).max(1);
+    let mut counts = vec![0u64; usize::try_from(buckets).unwrap_or(0)];
+    let mut stmt = c.prepare_cached(
+        "SELECT (cast_at - ?2) / ?3, count(*) FROM log_packages
+         WHERE election_id = ?1 AND cast_at >= ?2 AND cast_at <= ?4 GROUP BY 1",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            eid.as_slice(),
+            i64_of(from),
+            i64_of(bucket_seconds),
+            i64_of(to)
+        ],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    for row in rows {
+        let (b, n) = row?;
+        let slot = usize::try_from(b)
+            .ok()
+            .and_then(|b| counts.get_mut(b))
+            .ok_or_else(|| ExplorerError::internal("activity bucket out of range"))?;
+        *slot = u64_of(n)?;
+    }
+    Ok(Activity {
+        from,
+        to,
+        bucket_seconds,
+        counts,
+    })
+}
+
+/// Per warden: committees it is on, and its stored session times `(connected_since,
+/// last_seen)`, unix ms.
+pub fn warden_stats(
+    c: &Connection,
+    id: &[u8; 32],
+) -> Result<(u64, Option<i64>, Option<i64>), ExplorerError> {
+    let count: i64 = c
+        .prepare_cached("SELECT count(*) FROM election_wardens WHERE warden_id = ?1")?
+        .query_row(params![id.as_slice()], |r| r.get(0))?;
+    let seen: Option<(Option<i64>, i64)> = c
+        .prepare_cached("SELECT connected_since, last_seen FROM warden_seen WHERE warden_id = ?1")?
+        .query_row(params![id.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok((u64_of(count)?, seen.and_then(|s| s.0), seen.map(|s| s.1)))
+}
+
+/// Distinct voters minus those whose final package is in `excluded` (each voter has exactly one
+/// final package).
+pub fn counted_count(
+    c: &Connection,
+    eid: &ElectionId,
+    voter_count: u64,
+    excluded: &[Digest],
+) -> Result<u64, ExplorerError> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT 1 FROM log_packages p WHERE p.election_id = ?1 AND p.pkg_digest = ?2
+         AND NOT {SUPERSEDED}"
+    ))?;
+    let mut finals = 0u64;
+    for d in excluded {
+        if stmt.exists(params![eid.as_slice(), d.as_slice()])? {
+            finals += 1;
+        }
+    }
+    Ok(voter_count.saturating_sub(finals))
 }
 
 /// 4040 unless the election exists.
@@ -574,6 +724,9 @@ fn indices(c: &Connection, table: &str, eid: &ElectionId) -> Result<Vec<u8>, Exp
 /// The election's result, partials, abstains, exclusion set and (verified) freeze.
 pub fn result(c: &Connection, eid: &ElectionId) -> Result<ResultView, ExplorerError> {
     let state = election_state(c, eid)?;
+    let voter_count: i64 = c
+        .prepare_cached("SELECT voter_count FROM elections WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))?;
     let result = crate::store::stored_result(c, eid)?;
     let set = crate::store::stored_exclusion_set(c, eid)?;
     let freeze = match crate::store::stored_freeze(c, eid)? {
@@ -616,6 +769,10 @@ pub fn result(c: &Connection, eid: &ElectionId) -> Result<ResultView, ExplorerEr
             .map(|index| AbstainEntry { index })
             .collect(),
         excluded_count: set.as_ref().map(|s| s.excluded.len() as u64),
+        counted_count: set
+            .as_ref()
+            .map(|s| counted_count(c, eid, u64_of(voter_count)?, &s.excluded))
+            .transpose()?,
         exclusion_digest: set.as_ref().map(|s| Hex32::of(&s.exclusion_digest)),
         freeze,
     })

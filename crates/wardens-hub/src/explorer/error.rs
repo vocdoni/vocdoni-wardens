@@ -15,6 +15,8 @@ pub enum Code {
     BatchNotFound = 4041,
     PageNotFound = 4043,
     RouteNotFound = 4044,
+    WardenNotFound = 4045,
+    MetadataNotFound = 4046,
     MethodNotAllowed = 4050,
     Internal = 5000,
     /// Admission refused: retryable.

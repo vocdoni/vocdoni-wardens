@@ -131,7 +131,9 @@ allowlist and live-election caps (`--max-live-elections-per-organizer`, default 
 through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk); the only CLI,
 [`wardens-cli`](#cli), verifies. A new release
 refuses an old database, so start it from a new data directory, and never replace a warden while
-an election it serves is live ([versions](SPEC.md#132-signals-timeouts-and-versions)).
+an election it serves is live ([versions](SPEC.md#132-signals-timeouts-and-versions)). The one
+exception is a hub database of schema 16, which this hub migrates to 17 on start; stop the hub
+and copy `hub.db` first, since the previous release cannot open the migrated file.
 The hub's data directory holds the delivery ciphertexts of live elections, which are private: the
 hub creates it with mode 0700, sets an existing one to 0700 and refuses to start if it cannot. Do
 not share it with other local users ([Secrets and backups](SPEC.md#154-secrets-and-backups)).

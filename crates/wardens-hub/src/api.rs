@@ -16,6 +16,9 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use wardens_protocol::ceremony::ElectionKeySet;
 use wardens_protocol::crypto::lattice::Matrix;
 use wardens_protocol::error::ParamsError;
+use wardens_protocol::metadata::{
+    MAX_METADATA_BYTES, MAX_TITLE_CHARS, metadata_nonce, plain_text_len,
+};
 use wardens_protocol::package::{BallotEnvelope, PACKAGE_VERSION, full_pkg_digest, header_cast_at};
 use wardens_protocol::params::ElectionParams;
 use wardens_protocol::state::ElectionState;
@@ -55,6 +58,7 @@ pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLay
         .route(routes::READY_STATUS, get(get_ready_status))
         .route(routes::PACKAGE, get(get_package))
         .route(routes::POLICY, get(get_policy))
+        .route(routes::METADATA, get(get_metadata))
         .route(routes::WARDENS, get(get_wardens))
         .nest(crate::explorer::PREFIX, crate::explorer::router())
         // Inside the layer, so a browser can read it.
@@ -68,6 +72,7 @@ pub fn router(app: AppState, cors: Option<CorsLayer>, write_cors: Option<CorsLay
         .route(routes::BATCHES, post(submit_batch))
         .route(routes::CLOSE, post(close_election))
         .route(routes::EXTEND, post(extend_tally_deadline))
+        .route(routes::METADATA, post(post_metadata))
         .layer(DefaultBodyLimit::disable());
     // Handler errors and body-limit refusals come out through the layer, so they carry the headers.
     let posts = match write_cors {
@@ -1202,6 +1207,59 @@ async fn get_policy(State(app): State<AppState>, Path(id): Path<String>) -> ApiR
         ));
     }
     Ok(([(header::CONTENT_TYPE, wire::CONTENT_TYPE)], policy).into_response())
+}
+
+/// `POST /metadata` (SPEC.md "Election metadata"): no auth, only the nonce's preimage passes.
+/// Cheap checks first: id, election, size, hash, JSON object, then insert-or-compare.
+async fn post_metadata(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let Some(stored) = app.db.query(move |c| store::load_election(c, &eid)).await? else {
+        return Err(err(ErrorCode::NotFound, "election not found"));
+    };
+    let budget = (&app.control_budget, SMALL_BODY_TIMEOUT);
+    let (bytes, _budget) = read_body_from(&app, budget, &headers, body, MAX_METADATA_BYTES).await?;
+    if metadata_nonce(&bytes) != stored.params.organizer_nonce {
+        return Err(err(
+            ErrorCode::Conflict,
+            "metadata_mismatch: the document's hash is not the election's organizer nonce",
+        ));
+    }
+    let title = metadata_title(&bytes)?;
+    let now = now_ms();
+    app.db
+        .write(move |c| store::put_metadata(c, &eid, &bytes, title.as_deref(), now))
+        .await?;
+    ok(&())
+}
+
+/// The title lists show, if the body is a JSON object; `BadRequest` if it is not. Hub-reported:
+/// readers check the document against the params themselves.
+fn metadata_title(bytes: &[u8]) -> Result<Option<String>, ApiErr> {
+    let doc: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)
+        .map_err(|_| err(ErrorCode::BadRequest, "metadata is not a UTF-8 JSON object"))?;
+    Ok(match doc.get("title") {
+        Some(serde_json::Value::String(t))
+            if plain_text_len(t, false).is_some_and(|n| n <= MAX_TITLE_CHARS) =>
+        {
+            Some(t.clone())
+        }
+        _ => None,
+    })
+}
+
+async fn get_metadata(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let eid = parse_id(&id)?;
+    let doc = app
+        .db
+        .query(move |c| store::metadata(c, &eid))
+        .await?
+        .ok_or_else(|| err(ErrorCode::NotFound, "no metadata for this election"))?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], doc).into_response())
 }
 
 /// Informational only (never a trust anchor); ascending `WardenId` order.

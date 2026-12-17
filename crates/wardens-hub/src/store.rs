@@ -365,6 +365,59 @@ WHEN NEW.tally_deadline_at IS NOT OLD.tally_deadline_at AND (NEW.closing_at IS N
 BEGIN SELECT RAISE(ABORT, 'the tally deadline is set after the close and only moves later'); END;
 "#;
 
+/// What schema 17 adds to 16 (SPEC.md "Explorer API"): new tables, triggers and one index, no
+/// change to an existing table. A new file and a migrated one both run it.
+pub const HUB_SCHEMA_17: &str = r#"
+-- An election's description, the bytes whose hash is its organizer nonce; written once.
+-- `title` is the hub's reading of the document's title, for lists, never checked by readers.
+CREATE TABLE IF NOT EXISTS election_metadata (
+    election_id BLOB PRIMARY KEY REFERENCES elections(election_id),
+    bytes       BLOB NOT NULL CHECK (length(bytes) <= 32768),
+    title       TEXT,
+    stored_at   INTEGER NOT NULL
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS election_metadata_immutable BEFORE UPDATE ON election_metadata
+BEGIN SELECT RAISE(ABORT, 'election metadata is written once'); END;
+CREATE TRIGGER IF NOT EXISTS election_metadata_no_delete BEFORE DELETE ON election_metadata
+BEGIN SELECT RAISE(ABORT, 'election metadata is written once'); END;
+
+-- When an election became ready, and finished or failed (unix ms, hub clock), written by the
+-- statement that changes the state; changes made before schema 17 have no row.
+CREATE TABLE IF NOT EXISTS election_events (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    step        TEXT NOT NULL CHECK (step IN ('ready', 'finished', 'failed')),
+    at          INTEGER NOT NULL,
+    PRIMARY KEY (election_id, step)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS election_events_on_state AFTER UPDATE OF state ON elections
+WHEN NEW.state IS NOT OLD.state AND NEW.state IN ('ready', 'finished', 'failed_ceremony_timeout',
+    'failed_tally_timeout', 'failed_inconsistent')
+BEGIN
+    INSERT OR IGNORE INTO election_events (election_id, step, at) VALUES (NEW.election_id,
+        CASE NEW.state WHEN 'ready' THEN 'ready' WHEN 'finished' THEN 'finished' ELSE 'failed' END,
+        CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+
+-- Each election's committee, from its params, for the warden views.
+CREATE TABLE IF NOT EXISTS election_wardens (
+    election_id BLOB NOT NULL REFERENCES elections(election_id),
+    idx         INTEGER NOT NULL CHECK (idx BETWEEN 1 AND 16),
+    warden_id   BLOB NOT NULL CHECK (length(warden_id) = 32),
+    PRIMARY KEY (election_id, idx)
+) STRICT;
+CREATE INDEX IF NOT EXISTS election_wardens_by_warden ON election_wardens(warden_id, election_id);
+
+-- Sessions the hub saw (unix ms): `connected_since` is the open session's start, NULL when
+-- none is open.
+CREATE TABLE IF NOT EXISTS warden_seen (
+    warden_id       BLOB PRIMARY KEY CHECK (length(warden_id) = 32),
+    connected_since INTEGER,
+    last_seen       INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS log_packages_by_cast_at ON log_packages(election_id, cast_at);
+"#;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HubStoreError {
     #[error("sqlite: {0}")]
@@ -448,11 +501,16 @@ pub fn package_cts(
     Ok(out)
 }
 
-/// Schema version kept in `PRAGMA user_version`; any other is refused.
-pub const HUB_SCHEMA_VERSION: i64 = 16;
+/// Schema version kept in `PRAGMA user_version`. Version 16 is migrated on open; any other
+/// is refused.
+pub const HUB_SCHEMA_VERSION: i64 = 17;
+
+/// The one version [`open`] migrates from.
+const MIGRATES_FROM: i64 = 16;
 
 /// Opens (or creates) the hub DB with WAL and `synchronous=FULL`. A new file gets
-/// [`HUB_SCHEMA`]; any other version is refused (there is no migration: start a new data dir).
+/// [`HUB_SCHEMA`] and [`HUB_SCHEMA_17`]; a version 16 file is migrated in the same transaction
+/// that reads its version, so a failure leaves it at 16; any other version is refused.
 pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
     let mut conn = Connection::open(path)?;
     // Takes effect only on a new file, before WAL: 16 KiB pages suit the large package rows.
@@ -470,6 +528,11 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
         HUB_SCHEMA_VERSION => {}
         0 if empty => {
             tx.execute_batch(HUB_SCHEMA)?;
+            tx.execute_batch(HUB_SCHEMA_17)?;
+            tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
+        }
+        MIGRATES_FROM => {
+            migrate_16_to_17(&tx)?;
             tx.pragma_update(None, "user_version", HUB_SCHEMA_VERSION)?;
         }
         v => {
@@ -479,6 +542,8 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
             )));
         }
     }
+    // No session survives a restart.
+    tx.execute("UPDATE warden_seen SET connected_since = NULL", [])?;
     tx.commit()?;
     // Before anything is served: the ciphertexts of elections already terminal are deleted,
     // whatever stopped an earlier run before it did (idempotent).
@@ -493,6 +558,32 @@ pub fn open(path: &std::path::Path) -> Result<Connection, HubStoreError> {
         Ok(())
     })?;
     Ok(conn)
+}
+
+/// Schema 16 to 17 inside `open`'s transaction: the new objects, then each stored election's
+/// committee decoded from its params. A row that does not decode aborts the whole migration.
+fn migrate_16_to_17(tx: &rusqlite::Transaction<'_>) -> Result<(), HubStoreError> {
+    tx.execute_batch(HUB_SCHEMA_17)?;
+    let mut rows = tx.prepare("SELECT params FROM elections")?;
+    let mut ins = tx.prepare(
+        "INSERT INTO election_wardens (election_id, idx, warden_id) VALUES (?1, ?2, ?3)",
+    )?;
+    let mut it = rows.query([])?;
+    while let Some(r) = it.next()? {
+        let params = ElectionParams::decode_canonical(&r.get::<_, Vec<u8>>(0)?)?;
+        insert_committee(&mut ins, &params)?;
+    }
+    Ok(())
+}
+
+fn insert_committee(
+    ins: &mut rusqlite::Statement<'_>,
+    params: &ElectionParams,
+) -> Result<(), HubStoreError> {
+    for (idx, w) in (1u8..).zip(&params.committee) {
+        ins.execute(params![params.election_id.as_slice(), idx, w.as_slice()])?;
+    }
+    Ok(())
 }
 
 /// Runs `f` in an immediate transaction with `secure_delete` on, then truncates the WAL: what
@@ -1665,6 +1756,12 @@ pub fn insert_election(
             r?;
         }
     }
+    insert_committee(
+        &mut tx.prepare(
+            "INSERT INTO election_wardens (election_id, idx, warden_id) VALUES (?1, ?2, ?3)",
+        )?,
+        params,
+    )?;
     {
         let mut stmt =
             tx.prepare("INSERT INTO census (election_id, voter_id, weight) VALUES (?1, ?2, ?3)")?;
@@ -3062,6 +3159,84 @@ pub fn is_rejected(conn: &Connection, eid: &ElectionId, index: u8) -> Result<boo
     Ok(conn
         .prepare_cached("SELECT 1 FROM rejected_partials WHERE election_id = ?1 AND idx = ?2")?
         .exists(params![eid.as_slice(), index])?)
+}
+
+// ------------------------------------------------------------------ descriptions and sessions
+
+/// What [`put_metadata`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataPut {
+    Stored,
+    /// These bytes were already stored.
+    Same,
+}
+
+/// Stores `bytes` as the description of `eid` in one write transaction: the first bytes stay,
+/// the same bytes again are [`MetadataPut::Same`], any others `Conflict("metadata_exists")`.
+/// The caller has checked that their hash is the election's nonce.
+pub fn put_metadata(
+    conn: &mut Connection,
+    eid: &ElectionId,
+    bytes: &[u8],
+    title: Option<&str>,
+    now: i64,
+) -> Result<MetadataPut, HubStoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let stored: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT bytes FROM election_metadata WHERE election_id = ?1",
+            params![eid.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let out = match stored {
+        Some(b) if b == bytes => MetadataPut::Same,
+        Some(_) => return Err(HubStoreError::Conflict("metadata_exists")),
+        None => {
+            tx.execute(
+                "INSERT INTO election_metadata (election_id, bytes, title, stored_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![eid.as_slice(), bytes, title, now],
+            )?;
+            MetadataPut::Stored
+        }
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+/// The stored description bytes of `eid`.
+pub fn metadata(conn: &Connection, eid: &ElectionId) -> Result<Option<Vec<u8>>, HubStoreError> {
+    Ok(conn
+        .prepare_cached("SELECT bytes FROM election_metadata WHERE election_id = ?1")?
+        .query_row(params![eid.as_slice()], |r| r.get(0))
+        .optional()?)
+}
+
+/// A warden session opened at `since` (unix ms).
+pub fn session_opened(conn: &Connection, id: &WardenId, since: i64) -> Result<(), HubStoreError> {
+    conn.execute(
+        "INSERT INTO warden_seen (warden_id, connected_since, last_seen) VALUES (?1, ?2, ?2)
+         ON CONFLICT (warden_id) DO UPDATE
+         SET connected_since = excluded.connected_since, last_seen = excluded.last_seen",
+        params![id.as_slice(), since],
+    )?;
+    Ok(())
+}
+
+/// The session opened at `since` closed at `now`; a newer session's row is left alone.
+pub fn session_closed(
+    conn: &Connection,
+    id: &WardenId,
+    since: i64,
+    now: i64,
+) -> Result<(), HubStoreError> {
+    conn.execute(
+        "UPDATE warden_seen SET connected_since = NULL, last_seen = max(last_seen, ?3)
+         WHERE warden_id = ?1 AND connected_since = ?2",
+        params![id.as_slice(), since, now],
+    )?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------ async wrapper

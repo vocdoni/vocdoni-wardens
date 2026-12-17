@@ -57,6 +57,16 @@
               "type": "string",
               "pattern": "^(0[xX])?[0-9a-fA-F]{3904}$"
             }
+          },
+          {
+            "name": "warden",
+            "in": "query",
+            "description": "Only elections whose committee holds this warden id",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
           }
         ],
         "responses": {
@@ -143,6 +153,89 @@
           },
           "400": {
             "description": "Malformed id (4002) or a query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Election not found (4040)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds; with 5030 only"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/elections/{electionId}/activity": {
+      "get": {
+        "tags": [
+          "log"
+        ],
+        "operationId": "activity",
+        "parameters": [
+          {
+            "name": "electionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "buckets",
+            "in": "query",
+            "description": "Number of equal buckets (default 48)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 96,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Logged packages per bucket by their voter-signed cast time, revotes included",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Activity"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002) or a bad parameter (4000, 4001)",
             "content": {
               "application/json": {
                 "schema": {
@@ -732,6 +825,73 @@
         }
       }
     },
+    "/explorer/v1/elections/{electionId}/metadata": {
+      "get": {
+        "tags": [
+          "elections"
+        ],
+        "operationId": "metadata",
+        "parameters": [
+          {
+            "name": "electionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stored description document, byte for byte; check that `H(\"election-metadata\", bytes)` is the params' `organizerNonce` before use",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002) or a query parameter (4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Election not found (4040) or no description (4046)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds; with 5030 only"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/explorer/v1/elections/{electionId}/result": {
       "get": {
         "tags": [
@@ -992,6 +1152,97 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds; with 5030 only"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/explorer/v1/wardens/{wardenId}": {
+      "get": {
+        "tags": [
+          "hub"
+        ],
+        "operationId": "warden",
+        "parameters": [
+          {
+            "name": "wardenId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A registered warden; informational, never a trust anchor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Warden"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed id (4002) or a query parameter (4001)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not in the hub's registry (4045)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds; with 5030 only"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -1011,6 +1262,44 @@
             "format": "int32",
             "maximum": 16,
             "minimum": 1
+          }
+        }
+      },
+      "Activity": {
+        "type": "object",
+        "description": "`GET /elections/{electionId}/activity`: logged packages per equal time bucket, by the cast\ntime each voter signed (revotes included).",
+        "required": [
+          "from",
+          "to",
+          "bucketSeconds",
+          "counts"
+        ],
+        "properties": {
+          "bucketSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bucket `i` counts casts in `[from + i·bucketSeconds, from + (i+1)·bucketSeconds)`.",
+            "minimum": 1
+          },
+          "counts": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          "from": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The election's `start`, unix seconds.",
+            "minimum": 0
+          },
+          "to": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`min(now, end + clock skew)`, unix seconds; `from` before the start.",
+            "minimum": 0
           }
         }
       },
@@ -1408,7 +1697,8 @@
               "manifestHead",
               "quarantinedCount",
               "excludedCount",
-              "complaintCount"
+              "complaintCount",
+              "timeline"
             ],
             "properties": {
               "committee": {
@@ -1487,6 +1777,13 @@
                 "format": "int64",
                 "description": "Packages held in quarantine now (verified elections).",
                 "minimum": 0
+              },
+              "timeline": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TimelineStep"
+                },
+                "description": "The steps the hub recorded, in order; `ready` and the end are missing for changes made\nbefore this hub kept them."
               }
             }
           }
@@ -1511,7 +1808,8 @@
           "organizerPk",
           "batchCount",
           "ballotCount",
-          "voterCount"
+          "voterCount",
+          "title"
         ],
         "properties": {
           "ballotCount": {
@@ -1570,6 +1868,14 @@
             "format": "int32",
             "maximum": 16,
             "minimum": 1
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The stored description's title as this hub reads it, unchecked; `null` without a\ndescription or a plain title of at most 120 characters. Readers check the document\n(`GET /elections/{electionId}/metadata`) before trusting it.",
+            "maxLength": 120
           },
           "verified": {
             "type": "boolean",
@@ -1805,7 +2111,7 @@
           "hubSchemaVersion": {
             "type": "integer",
             "format": "int32",
-            "example": 16,
+            "example": 17,
             "minimum": 0
           },
           "protocolVersion": {
@@ -2107,6 +2413,7 @@
           "partials",
           "abstains",
           "excludedCount",
+          "countedCount",
           "exclusionDigest",
           "freeze"
         ],
@@ -2126,6 +2433,15 @@
                 "$ref": "#/components/schemas/ConsistencyName"
               }
             ]
+          },
+          "countedCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Ballots counted: distinct voters minus those whose final package is excluded; `null`\nbefore the exclusion set exists.",
+            "minimum": 0
           },
           "excludedCount": {
             "type": [
@@ -2291,6 +2607,38 @@
         "description": "A signed time (unix seconds) as RFC 3339 UTC, second precision.",
         "example": "2026-12-16T10:00:00Z"
       },
+      "TimelineStep": {
+        "type": "object",
+        "description": "When the hub saw a step, by its own clock; unsigned.",
+        "required": [
+          "step",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix milliseconds.",
+            "example": 1797000000000,
+            "minimum": 0
+          },
+          "step": {
+            "$ref": "#/components/schemas/TimelineStepName"
+          }
+        }
+      },
+      "TimelineStepName": {
+        "type": "string",
+        "description": "A step of an election's life.",
+        "enum": [
+          "created",
+          "ready",
+          "closing",
+          "tallying",
+          "finished",
+          "failed"
+        ]
+      },
       "Warden": {
         "type": "object",
         "description": "A registered warden; informational, never a trust anchor.",
@@ -2298,14 +2646,41 @@
           "wardenId",
           "slhPk",
           "displayName",
-          "connected"
+          "connected",
+          "electionCount",
+          "connectedSince",
+          "lastSeen"
         ],
         "properties": {
           "connected": {
             "type": "boolean"
           },
+          "connectedSince": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Start of the open session, unix ms; `null` when not connected.",
+            "minimum": 0
+          },
           "displayName": {
             "type": "string"
+          },
+          "electionCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Committees this warden is on.",
+            "minimum": 0
+          },
+          "lastSeen": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last time the hub saw a session of it, unix ms (now while connected); `null` if never.",
+            "minimum": 0
           },
           "slhPk": {
             "$ref": "#/components/schemas/HexBytes"

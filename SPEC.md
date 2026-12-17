@@ -544,11 +544,12 @@ does not re-encode to the same bytes, such as a padded varint.
 | `PARAMS_ENCODING_VERSION` | `0x04` | `wardens_ballot::params` | The STARK `params_digest` input |
 | `POLICY_VERSION` | `0x03` | `wardens_ballot::params` | The policy bytes (at most 8,192, `MAX_POLICY_LEN`) |
 | `WITNESS_VERSION` | `0x03` | `wardens_ballot::witness` | The ballot witness given to the prover |
-| `HUB_SCHEMA_VERSION` | 16 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`) |
+| `HUB_SCHEMA_VERSION` | 17 | `wardens_hub::store` | The hub database (`PRAGMA user_version`); 16 logs the public form of each package and keeps its ciphertexts in a private table (`cts`); 17 adds election descriptions, state-change times, committees by warden and warden session times |
 | `NODE_SCHEMA_VERSION` | 14 | `wardens_node::store` | The warden database (`PRAGMA user_version`); 14 stores the public form of each package and the warden's own ciphertexts apart (`own_cts`, `quarantine_cts`) |
 
 A binary refuses a database of any other schema version, so a new release starts from a new data
-directory ([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
+directory, except that the hub migrates a version 16 file to 17
+([Signals, timeouts and versions](#132-signals-timeouts-and-versions)).
 
 ### 4.2 Hashing and domain separation
 
@@ -2164,9 +2165,15 @@ and without either the hub refuses every creation. `--max-live-elections-per-org
 through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
 ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
-Both databases carry a schema version (`PRAGMA user_version`: 16 for the hub, 14 for a warden),
-and a binary refuses any other version: a new release starts from a new data directory. A new hub
-database uses 16 KiB pages. The protocol version (10), the params version (5), the package version
+Both databases carry a schema version (`PRAGMA user_version`: 17 for the hub, 14 for a warden),
+and a binary refuses any other version: a new release starts from a new data directory. The one
+exception is the hub's version 16, which both hub binaries migrate on open, in the transaction
+that reads the version: they add the tables `election_metadata`, `election_events`,
+`election_wardens` and `warden_seen` and the index `log_packages(election_id, cast_at)`, fill
+`election_wardens` from each stored election's params, and set version 17; no existing table
+changes, and a failure leaves the file at 16. A version 16 binary refuses a version 17 file, so
+going back to it needs a copy of the database taken before the upgrade. A new hub database uses
+16 KiB pages. The protocol version (10), the params version (5), the package version
 (8) and the envelope version (2) are checked the same way: a session, an election or a package of
 another version is refused. A warden MUST NOT be replaced while an election it
 serves is live.
@@ -2269,16 +2276,19 @@ a hub test fails when the two differ and when a route is missing from it.
 | Route | Returns |
 |---|---|
 | `/info` | Protocol, envelope and hub schema versions, whether this hub runs verified elections, the warden count and how many are connected, the election count per state |
-| `/elections?page&limit&state&organizer` | Summaries, newest first: id, state, `start`, `end`, ν, θ, q, fields, `maxValue`, eligibility, verified flag, organizer key, batch, ballot and voter counts. `state` is `key_ceremony`, `ready`, `closing`, `tallying`, `finished` or `failed` |
-| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, and the quarantined, excluded and complaint counts |
+| `/elections?page&limit&state&organizer&warden` | Summaries, newest first: id, state, `start`, `end`, ν, θ, q, fields, `maxValue`, eligibility, verified flag, organizer key, batch, ballot and voter counts, and `title`. `state` is `key_ceremony`, `ready`, `closing`, `tallying`, `finished` or `failed`; `warden` keeps the elections whose committee holds that warden id |
+| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, the quarantined, excluded and complaint counts, and the `timeline` |
+| `/elections/{electionId}/metadata` | The stored description document byte for byte, `application/json` ([Election metadata](#45-election-metadata)); 4046 without one |
+| `/elections/{electionId}/activity?buckets` | `{from, to, bucketSeconds, counts}`: logged packages, revotes included, per equal bucket of `[start, min(now, end + CLOCK_SKEW)]` by the `cast_at` each voter signed; `buckets` is 1 to 96 (default 48), `from` and `to` unix seconds, bucket `i` starts at `from + i·bucketSeconds` |
 | `/elections/{electionId}/batches?page&limit` | Log entries: number, previous head, `dB`, `k`, head, signer count |
 | `/elections/{electionId}/batches/{batchNo}` | One entry with the indices of the wardens that signed its certificate |
 | `/elections/{electionId}/batches/{batchNo}/ballots?page&limit` | The batch's packages by position: digest, voter id, `castAt`, stored size, `superseded`, `excluded`, `counted` |
 | `/elections/{electionId}/ballots/{pkgDigest}` | `status` `logged`, `quarantined`, `rejected` or `unknown` (an unknown digest in a known election is a 200). A logged package adds its place, voter, header fields and the per-warden `cd_i` digests; a rejected one adds the rejecting warden and the digest of its complaint proof, never the proof |
-| `/elections/{electionId}/result` | State, tally, consistency, each partial's index and sums, the counted-set and exclusion digests, and for a verified election the freeze data |
+| `/elections/{electionId}/result` | State, tally, consistency, each partial's index and sums, the counted-set and exclusion digests, `countedCount` (distinct voters minus those whose final package is excluded, once the exclusion set exists), and for a verified election the freeze data |
 | `/elections/{electionId}/exclusions?page&limit` | The excluded package digests |
 | `/elections/{electionId}/complaints?page&limit` | Complaints about logged packages: index, package and proof digests, kind (`seed` or `malformed`) and whether the package is `excluded` |
-| `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`. Informational; never a trust anchor |
+| `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`, `electionCount` (committees it is on), `connectedSince` (the open session's start) and `lastSeen` (now while connected, else when its last session ended; `null` if never seen). Informational; never a trust anchor |
+| `/wardens/{wardenId}` | One registered warden as in the list; 4045 for an id not in the registry |
 | `/search?q=` | `q` is an election id or `<electionId>/<pkgDigest>`; the hits are `{type, electionId, pkgDigest?}` |
 
 The API never serves a package, a proof, a complaint or a delivery ciphertext whole. A ballot's
@@ -2297,9 +2307,14 @@ its voter and not excluded. These flags are what the hub computes, not a verifie
   sign, exponent or leading zero): `maxValue`, weights, tallies, sums and policy bounds. Counts
   and sizes are JSON numbers below 2^53. A JSON number would lose precision above 2^53, so a
   client MUST read the strings as integers.
-- The signed `start`, `end` and `castAt` are RFC 3339 UTC strings with second precision. No
-  hub-local timestamp is served: not `created_at`, `committed_at` or any state-change time. The
-  election list is ordered by `created_at`, which is not shown.
+- The signed `start`, `end` and `castAt` are RFC 3339 UTC strings with second precision. The
+  hub's own times are unix milliseconds, unsigned and only as good as the hub's clock: the
+  `timeline` steps (`created`, `closing` and `tallying` from the election row, `ready` and the
+  `finished` or `failed` end from `election_events`, written by the statement that changes the
+  state, so absent for changes made before schema 17) and the warden session times. The election
+  list is ordered by `created_at`. `title` is the hub's reading of a stored description (a plain
+  string of at most 120 characters, else `null`): a reader checks the document against the params
+  before it trusts a label ([Election metadata](#45-election-metadata)).
 - Keys are camelCase.
 - Input is strict. An unknown, repeated or empty parameter, a sign, whitespace, an exponent, an
   overflow, a malformed hex string or a bad `%XX` escape is a 400; nothing is coerced, and `+`
@@ -2317,6 +2332,8 @@ its voter and not excluded. These flags are what the hub computes, not a verifie
 | 4041 | 404 | Batch not found |
 | 4043 | 404 | Page past the last one |
 | 4044 | 404 | No such explorer route |
+| 4045 | 404 | Warden not in the registry |
+| 4046 | 404 | The election has no description |
 | 4050 | 405 | The explorer serves `GET` only |
 | 5000 | 500 | Internal error, without detail; also a response over 1 MiB |
 | 5030 | 503 | Busy; `Retry-After: 1` |
@@ -2344,6 +2361,18 @@ at once and up to 16 wait, each for at most 2 s, then get 503 code 5030 with `Re
 Bodies over 1 MiB are not sent (500, code 5000); a page of 100 items stays far below that. The
 SDK retries a 5030 after its `Retry-After`, never a 5031.
 
+#### Metadata route
+
+`POST /v1/elections/{id}/metadata` stores an election's description; `GET` returns it, and 404
+`NotFound` without one. The body is at most 32 KiB, read from the control budget within 10 s, and
+the hub checks, cheapest first: the id (400 `BadRequest`), that the election exists (404
+`NotFound`), the size (413 `BodyTooLarge`), that `H("election-metadata", body)` is the params'
+`organizer_nonce` (409 `Conflict`, detail `metadata_mismatch`) and that the body is a UTF-8 JSON
+object (400 `BadRequest`); then, in one write transaction, it stores the bytes or compares them
+with the stored ones: the same bytes answer 200 again, other bytes 409 `Conflict` with detail
+`metadata_exists`. There is no other authorization: only the nonce's preimage passes, and the
+organizer signed the nonce. The hub does not apply the document rules; readers do.
+
 #### Policy route
 
 `GET /v1/elections/{id}/policy` is a protocol route, served with the other reads. It returns the
@@ -2364,7 +2393,8 @@ warden WebSocket.
 - `--cors-origin <origin|*>`, repeatable, enables CORS on the read router: methods `GET`, `HEAD`
   and `OPTIONS`, no credentials, `Retry-After` exposed, a preflight cached for 600 s. Error
   responses carry the headers too.
-- `--cors-write-origin <origin|*>`, repeatable, does the same for the `POST`s of `/v1`: methods
+- `--cors-write-origin <origin|*>`, repeatable, does the same for the `POST`s of `/v1`, the
+  metadata upload included: methods
   `POST` and `OPTIONS`, header `content-type`. The WebSocket upgrade never carries CORS headers.
 - Each value is `*` alone or a bare `http(s)://host[:port]` with no path and no trailing `/`.
   Anything else, or `*` mixed with an origin, makes the hub refuse to start. Without a flag the

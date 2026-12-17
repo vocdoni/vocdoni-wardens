@@ -20,7 +20,7 @@ pub mod reader;
 mod sql;
 
 use dto::{
-    BallotStatus, BallotsPage, BatchDetail, BatchesPage, CommitteeMember, ComplaintsPage,
+    Activity, BallotStatus, BallotsPage, BatchDetail, BatchesPage, CommitteeMember, ComplaintsPage,
     ElectionDetail, ElectionSummary, ElectionsPage, ExclusionsPage, Hex32, HexBytes, Info, Params,
     ResultView, SearchResult, StateName, Warden, WardensPage,
 };
@@ -55,7 +55,10 @@ pub fn router() -> Router<AppState> {
         .route("/elections/{electionId}/result", get(result))
         .route("/elections/{electionId}/exclusions", get(exclusions))
         .route("/elections/{electionId}/complaints", get(complaints))
+        .route("/elections/{electionId}/metadata", get(metadata))
+        .route("/elections/{electionId}/activity", get(activity))
         .route("/wardens", get(wardens))
+        .route("/wardens/{wardenId}", get(warden))
         .route("/search", get(search))
         .route("/openapi.json", get(openapi_json))
         .method_not_allowed_fallback(|| async {
@@ -127,6 +130,8 @@ async fn info(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
         ("state" = Option<StateName>, Query, description = "Only elections in this state"),
         ("organizer" = Option<String>, Query, pattern = "^(0[xX])?[0-9a-fA-F]{3904}$",
             description = "Only elections of this organizer key (hex)"),
+        ("warden" = Option<String>, Query, pattern = "^(0[xX])?[0-9a-fA-F]{64}$",
+            description = "Only elections whose committee holds this warden id"),
     ),
     responses(
         (status = 200, description = "Newest first; pages are live, not snapshots", body = ElectionsPage),
@@ -137,7 +142,10 @@ async fn info(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
     )
 )]
 async fn elections(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
-    let q = Query::parse(q.as_deref(), &["page", "limit", "state", "organizer"])?;
+    let q = Query::parse(
+        q.as_deref(),
+        &["page", "limit", "state", "organizer", "warden"],
+    )?;
     let page = q.page()?;
     let state = q
         .get("state")
@@ -149,7 +157,15 @@ async fn elections(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer
         .get("organizer")
         .map(|v| hex_param("organizer", v, wardens_crypto::USER_PK_LEN))
         .transpose()?;
-    let filter = sql::ElectionFilter { state, organizer };
+    let warden = q
+        .get("warden")
+        .map(|v| hex32_param("warden", v))
+        .transpose()?;
+    let filter = sql::ElectionFilter {
+        state,
+        organizer,
+        warden,
+    };
     let page = app
         .explorer
         .read(move |c| sql::elections(c, &filter, page))
@@ -191,11 +207,13 @@ async fn election(
                     display_name: names.get(id).cloned().unwrap_or_default(),
                 })
                 .collect();
+            let timeline = sql::timeline(c, &eid, e.times)?;
             Ok(ElectionDetail {
                 summary: ElectionSummary::new(
                     &e.params,
                     e.state,
                     [batches, ballots, e.voter_count],
+                    e.title,
                 ),
                 params: Params::of(&e.params),
                 params_hex: HexBytes::of(&e.params_bytes),
@@ -207,6 +225,7 @@ async fn election(
                 quarantined_count: sql::quarantined_count(c, &eid)?,
                 excluded_count: sql::excluded(c, &eid)?.map(|x| x.len() as u64),
                 complaint_count: sql::complaint_count(c, &eid)?,
+                timeline,
             })
         })
         .await?;
@@ -431,27 +450,163 @@ async fn complaints(
         (status = 200, description = "The hub's warden registry, ascending id; informational, never a trust anchor", body = WardensPage),
         (status = 400, description = "Bad, unknown, repeated or empty parameter (4000, 4001)", body = ErrorBody),
         (status = 404, description = "Page past the last one (4043)", body = ErrorBody),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn wardens(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
     let page = Query::parse(q.as_deref(), &["page", "limit"])?.page()?;
     let all = &app.registry.trusted;
     let pagination = page.of(all.len() as u64)?;
-    let wardens = all
+    let listed: Vec<_> = all
         .iter()
         .skip(usize::try_from(page.offset()).unwrap_or(usize::MAX))
         .take(usize::try_from(page.limit).unwrap_or(usize::MAX))
-        .map(|(id, pk)| Warden {
-            warden_id: Hex32::of(id),
-            slh_pk: HexBytes::of(pk.as_bytes()),
-            display_name: app.registry.names.get(id).cloned().unwrap_or_default(),
-            connected: app.sessions.is_connected(id),
-        })
+        .map(|(id, pk)| (*id, pk.as_bytes().to_vec()))
+        .collect();
+    let ids: Vec<_> = listed.iter().map(|(id, _)| *id).collect();
+    let stats: Vec<_> = app
+        .explorer
+        .read(move |c| ids.iter().map(|id| sql::warden_stats(c, id)).collect())
+        .await?;
+    let wardens = listed
+        .iter()
+        .zip(stats)
+        .map(|((id, pk), st)| warden_view(&app, id, pk, st))
         .collect();
     json(&WardensPage {
         wardens,
         pagination,
     })
+}
+
+/// A registered warden with its committee count and the session times the hub saw.
+fn warden_view(
+    app: &AppState,
+    id: &[u8; 32],
+    pk: &[u8],
+    (election_count, since, last): (u64, Option<i64>, Option<i64>),
+) -> Warden {
+    let connected = app.sessions.is_connected(id);
+    let ms = |v: i64| u64::try_from(v).ok();
+    Warden {
+        warden_id: Hex32::of(id),
+        slh_pk: HexBytes::of(pk),
+        display_name: app.registry.names.get(id).cloned().unwrap_or_default(),
+        connected,
+        election_count,
+        connected_since: since.filter(|_| connected).and_then(ms),
+        last_seen: if connected {
+            u64::try_from(crate::now_ms()).ok()
+        } else {
+            last.and_then(ms)
+        },
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/wardens/{wardenId}",
+    tag = "hub",
+    params(("wardenId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$")),
+    responses(
+        (status = 200, description = "A registered warden; informational, never a trust anchor", body = Warden),
+        (status = 400, description = "Malformed id (4002) or a query parameter (4001)", body = ErrorBody),
+        (status = 404, description = "Not in the hub's registry (4045)", body = ErrorBody),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
+    )
+)]
+async fn warden(
+    State(app): State<AppState>,
+    ExPath(id): ExPath<String>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    Query::parse(q.as_deref(), &[])?;
+    let wid = hex32_param("wardenId", &id)?;
+    let pk = app
+        .registry
+        .trusted
+        .iter()
+        .find(|(w, _)| **w == wid)
+        .map(|(_, pk)| pk.as_bytes().to_vec())
+        .ok_or_else(|| ExplorerError::new(Code::WardenNotFound, "warden not registered"))?;
+    let st = app
+        .explorer
+        .read(move |c| sql::warden_stats(c, &wid))
+        .await?;
+    json(&warden_view(&app, &wid, &pk, st))
+}
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/elections/{electionId}/metadata",
+    tag = "elections",
+    params(("electionId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$")),
+    responses(
+        (status = 200, description = "The stored description document, byte for byte; check that `H(\"election-metadata\", bytes)` is the params' `organizerNonce` before use", content_type = "application/json"),
+        (status = 400, description = "Malformed id (4002) or a query parameter (4001)", body = ErrorBody),
+        (status = 404, description = "Election not found (4040) or no description (4046)", body = ErrorBody),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
+    )
+)]
+async fn metadata(
+    State(app): State<AppState>,
+    ExPath(id): ExPath<String>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    Query::parse(q.as_deref(), &[])?;
+    let eid = election_id(&id)?;
+    let doc = app.explorer.read(move |c| sql::metadata(c, &eid)).await?;
+    let ct = HeaderValue::from_static("application/json");
+    Ok(([(header::CONTENT_TYPE, ct)], doc).into_response())
+}
+
+/// Default and largest `buckets` of the activity route.
+const DEFAULT_BUCKETS: u32 = 48;
+const MAX_BUCKETS: u32 = 96;
+
+#[utoipa::path(
+    get,
+    path = "/explorer/v1/elections/{electionId}/activity",
+    tag = "log",
+    params(
+        ("electionId" = String, Path, pattern = "^(0[xX])?[0-9a-fA-F]{64}$"),
+        ("buckets" = Option<u32>, Query, minimum = 1, maximum = 96,
+            description = "Number of equal buckets (default 48)"),
+    ),
+    responses(
+        (status = 200, description = "Logged packages per bucket by their voter-signed cast time, revotes included", body = Activity),
+        (status = 400, description = "Malformed id (4002) or a bad parameter (4000, 4001)", body = ErrorBody),
+        (status = 404, description = "Election not found (4040)", body = ErrorBody),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
+    )
+)]
+async fn activity(
+    State(app): State<AppState>,
+    ExPath(id): ExPath<String>,
+    RawQuery(q): RawQuery,
+) -> Answer {
+    let q = Query::parse(q.as_deref(), &["buckets"])?;
+    let buckets = q
+        .get("buckets")
+        .map(|v| u32_param("buckets", v))
+        .transpose()?
+        .unwrap_or(DEFAULT_BUCKETS);
+    if !(1..=MAX_BUCKETS).contains(&buckets) {
+        return Err(ExplorerError::bad(format!(
+            "buckets must be 1..={MAX_BUCKETS}"
+        )));
+    }
+    let eid = election_id(&id)?;
+    let now = crate::now_secs();
+    json(
+        &app.explorer
+            .read(move |c| sql::activity(c, &eid, buckets, now))
+            .await?,
+    )
 }
 
 #[utoipa::path(
@@ -523,7 +678,10 @@ pub fn openapi_document() -> String {
         result,
         exclusions,
         complaints,
+        metadata,
+        activity,
         wardens,
+        warden,
         search,
         openapi_json
     ),

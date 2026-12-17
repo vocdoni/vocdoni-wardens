@@ -211,7 +211,7 @@ pub struct Info {
     /// The ballot envelope format version.
     #[schema(example = 2)]
     pub envelope_version: u8,
-    #[schema(example = 16)]
+    #[schema(example = 17)]
     pub hub_schema_version: u32,
     /// This hub has a ballot validator, so it serves verified elections only.
     pub verified: bool,
@@ -249,10 +249,20 @@ pub struct ElectionSummary {
     pub ballot_count: u64,
     /// Distinct voters in the log.
     pub voter_count: u64,
+    /// The stored description's title as this hub reads it, unchecked; `null` without a
+    /// description or a plain title of at most 120 characters. Readers check the document
+    /// (`GET /elections/{electionId}/metadata`) before trusting it.
+    #[schema(required = true, max_length = 120)]
+    pub title: Option<String>,
 }
 
 impl ElectionSummary {
-    pub fn new(p: &ElectionParams, state: ElectionState, counts: [u64; 3]) -> ElectionSummary {
+    pub fn new(
+        p: &ElectionParams,
+        state: ElectionState,
+        counts: [u64; 3],
+        title: Option<String>,
+    ) -> ElectionSummary {
         let [batch_count, ballot_count, voter_count] = counts;
         ElectionSummary {
             election_id: Hex32::of(&p.election_id),
@@ -273,6 +283,7 @@ impl ElectionSummary {
             batch_count,
             ballot_count,
             voter_count,
+            title,
         }
     }
 }
@@ -375,6 +386,43 @@ pub struct CommitteeMember {
     pub display_name: String,
 }
 
+/// A step of an election's life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineStepName {
+    Created,
+    Ready,
+    Closing,
+    Tallying,
+    Finished,
+    Failed,
+}
+
+/// When the hub saw a step, by its own clock; unsigned.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineStep {
+    pub step: TimelineStepName,
+    /// Unix milliseconds.
+    #[schema(minimum = 0, example = 1_797_000_000_000u64)]
+    pub at: u64,
+}
+
+/// `GET /elections/{electionId}/activity`: logged packages per equal time bucket, by the cast
+/// time each voter signed (revotes included).
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Activity {
+    /// The election's `start`, unix seconds.
+    pub from: u64,
+    /// `min(now, end + clock skew)`, unix seconds; `from` before the start.
+    pub to: u64,
+    /// Bucket `i` counts casts in `[from + i·bucketSeconds, from + (i+1)·bucketSeconds)`.
+    #[schema(minimum = 1)]
+    pub bucket_seconds: u64,
+    pub counts: Vec<u64>,
+}
+
 /// `GET /elections/{electionId}`.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -403,6 +451,9 @@ pub struct ElectionDetail {
     pub excluded_count: Option<u64>,
     /// Stored complaints against logged packages.
     pub complaint_count: u64,
+    /// The steps the hub recorded, in order; `ready` and the end are missing for changes made
+    /// before this hub kept them.
+    pub timeline: Vec<TimelineStep>,
 }
 
 /// A registered warden; informational, never a trust anchor.
@@ -413,6 +464,14 @@ pub struct Warden {
     pub slh_pk: HexBytes,
     pub display_name: String,
     pub connected: bool,
+    /// Committees this warden is on.
+    pub election_count: u64,
+    /// Start of the open session, unix ms; `null` when not connected.
+    #[schema(required = true)]
+    pub connected_since: Option<u64>,
+    /// Last time the hub saw a session of it, unix ms (now while connected); `null` if never.
+    #[schema(required = true)]
+    pub last_seen: Option<u64>,
 }
 
 /// `GET /wardens`.
@@ -614,6 +673,10 @@ pub struct ResultView {
     /// `null` before the exclusion set exists.
     #[schema(required = true)]
     pub excluded_count: Option<u64>,
+    /// Ballots counted: distinct voters minus those whose final package is excluded; `null`
+    /// before the exclusion set exists.
+    #[schema(required = true)]
+    pub counted_count: Option<u64>,
     #[schema(required = true)]
     pub exclusion_digest: Option<Hex32>,
     /// Verified elections, once frozen.

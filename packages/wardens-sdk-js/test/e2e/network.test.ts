@@ -612,7 +612,10 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
 
       await json('/explorer/v1/info', '/info');
       await json('/explorer/v1/openapi.json', '/openapi.json');
-      await json('/explorer/v1/wardens', '/wardens?limit=100');
+      const wardens = (await json('/explorer/v1/wardens', '/wardens?limit=100')) as {
+        wardens: { wardenId: string }[];
+      };
+      await json('/explorer/v1/wardens/{wardenId}', `/wardens/${wardens.wardens[0].wardenId}`);
       await json('/explorer/v1/elections', '/elections?limit=100');
       await json('/explorer/v1/elections', '/elections?state=finished');
       await json('/explorer/v1/elections/{electionId}', `/elections/${id}`);
@@ -620,6 +623,14 @@ describe.skipIf(!E2E)('the SDK on the docker test network', () => {
       await json('/explorer/v1/elections/{electionId}/exclusions', `/elections/${id}/exclusions`);
       await json('/explorer/v1/elections/{electionId}/complaints', `/elections/${id}/complaints`);
       await json('/explorer/v1/search', `/search?q=${id}`);
+      await json('/explorer/v1/elections/{electionId}/activity', `/elections/${id}/activity`);
+      // These elections have no description: the 404 answer is scanned too.
+      templates.add('/explorer/v1/elections/{electionId}/metadata');
+      const absent = await fetch(`${r.hubUrl}/explorer/v1/elections/${id}/metadata`);
+      expect(absent.status).toBe(404);
+      const absentText = await absent.text();
+      scanned++;
+      for (const p of patterns) expect(absentText.includes(p)).toBe(false);
       const page = (await json(
         '/explorer/v1/elections/{electionId}/batches',
         `/elections/${id}/batches?limit=100`
