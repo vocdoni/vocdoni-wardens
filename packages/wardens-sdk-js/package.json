@@ -75,6 +75,8 @@
     "gen:api:check": "openapi-typescript ../../apps/explorer/openapi.json | prettier --stdin-filepath src/api/openapi.ts | diff -u src/api/openapi.ts - && echo \"src/api/openapi.ts matches openapi.json\"",
     "test": "vitest run --config vitest.unit.config.ts",
     "test:unit": "vitest run --config vitest.unit.config.ts",
+    "test:loading": "vitest run --config vitest.loading.config.ts test/loading",
+    "test:browser": "vitest run --config vitest.loading.config.ts test/browser",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "test:conformance": "../../scripts/sdk-conformance.sh",
     "gen:protocol": "node scripts/gen-protocol.mjs",
