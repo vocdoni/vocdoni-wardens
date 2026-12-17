@@ -1,5 +1,6 @@
-# Publishes the wardens and explorer images to GHCR on every push to main, then redeploys the
-# Railway testnet services, which pull `latest`. Immutable `sha-<commit>` tags allow rollback.
+# Publishes the wardens and explorer images to GHCR on every push to main. The Railway testnet
+# services track `latest` with Railway's image auto-updates, so a new image redeploys them; the
+# immutable `sha-<commit>` tags allow pinning or rollback.
 name: images
 
 on:
@@ -50,21 +51,3 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-  deploy:
-    name: redeploy the Railway testnet
-    needs: publish
-    # Set RAILWAY_SERVICES (space-separated service ids) and the RAILWAY_TOKEN secret (a project
-    # token of the testnet's environment) to enable it.
-    if: vars.RAILWAY_SERVICES != ''
-    runs-on: self-hosted
-    timeout-minutes: 15
-    steps:
-      - name: redeploy every service on the new images
-        env:
-          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-          RAILWAY_SERVICES: ${{ vars.RAILWAY_SERVICES }}
-        run: |
-          set -euo pipefail
-          for service in $RAILWAY_SERVICES; do
-            npx --yes @railway/cli@5.90.2 redeploy --service "$service" --yes
-          done
