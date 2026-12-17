@@ -368,7 +368,7 @@ VITE_HUB_URL=http://localhost:8700 pnpm dev   # against a real hub started with 
 `apps/votingapp` is a demo for a test network: it creates a stock election on a hub, with an
 organizer key and voter keys it makes in the browser, casts the voters' ballots and closes the
 election, so the explorer has elections, ballots and results to show. It is built on the same SDK
-and looks like the explorer; it keeps its throwaway keys in the browser's storage and is not for a
+and shares the explorer's theme, components and hub and trust handling (`packages/wardens-ui`); it keeps its throwaway keys in the browser's storage and is not for a
 real election. The hub needs `--cors-origin` and `--cors-write-origin` for the page's origin. See
 [apps/votingapp/README.md](apps/votingapp/README.md).
 
@@ -379,9 +379,9 @@ VITE_HUB_URL=http://localhost:8700 VITE_EXPLORER_URL=http://localhost:8080 pnpm 
 
 ## Docker test network
 
-`docker/` holds four Dockerfiles (`wardens.Dockerfile` for every Rust binary,
-`explorer.Dockerfile` and `votingapp.Dockerfile` for the two web apps behind nginx,
-`e2e.Dockerfile` for the SDK and browser tests) and compose files:
+`docker/` holds three Dockerfiles (`wardens.Dockerfile` for every Rust binary,
+`webapp.Dockerfile` for either web app behind nginx, chosen with `--build-arg APP=explorer` or
+`APP=votingapp`, and `e2e.Dockerfile` for the SDK and browser tests) and compose files:
 
 | File | Runs |
 |---|---|
@@ -482,7 +482,9 @@ BENCHMARK.md refreshes.
 | `wardens-e2e-verified` | End-to-end tests of verified elections |
 
 The JavaScript side is a pnpm workspace: `packages/wardens-sdk-js` (the [TypeScript SDK](#typescript-sdk)),
-`apps/explorer` (the [explorer](#explorer)) and `apps/votingapp` (the [voting app](#voting-app)).
+`packages/wardens-ui` (the theme, components and hub and trust handling both web apps import, as
+TypeScript source), `apps/explorer` (the [explorer](#explorer)) and `apps/votingapp` (the
+[voting app](#voting-app)).
 
 `vendor/p3-goldilocks` is `p3-goldilocks` 0.8.0 without its Poseidon files, and
 `vendor/p3-batch-stark` is `p3-batch-stark` 0.8.0 with a patch that caches each instance's quotient

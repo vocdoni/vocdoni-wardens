@@ -4,7 +4,7 @@ A read-only web explorer for a [vocdoni-wardens](../../README.md) hub. It browse
 
 The explorer is a static single-page app. It talks to no backend of its own, only to the hub it is pointed at, and that hub can be changed in the UI.
 
-The theme, layout and generic components derive from [explorer-ng](https://github.com/vocdoni/explorer-ng), Vocdoni's explorer for its voting chain. Vocdoni owns that code and relicenses the copied parts under this repository's BUSL-1.1; this app has no licence of its own. All hub access and verification goes through [`@vocdoni/wardens-sdk`](../../packages/wardens-sdk-js), which lives in the same pnpm workspace; its [README](../../packages/wardens-sdk-js/README.md) and guides cover the API the explorer uses. The hub side is the [explorer API](../../SPEC.md#135-explorer-api) under `/explorer/v1`, whose OpenAPI document is committed as [`openapi.json`](openapi.json).
+The theme, layout, generic components and hub and trust handling live in [`@vocdoni/wardens-ui`](../../packages/wardens-ui), shared with the [voting app](../votingapp/README.md). They derive from [explorer-ng](https://github.com/vocdoni/explorer-ng), Vocdoni's explorer for its voting chain. Vocdoni owns that code and relicenses the copied parts under this repository's BUSL-1.1; neither this app nor that package has a licence of its own. All hub access and verification goes through [`@vocdoni/wardens-sdk`](../../packages/wardens-sdk-js), which lives in the same pnpm workspace; its [README](../../packages/wardens-sdk-js/README.md) and guides cover the API the explorer uses. The hub side is the [explorer API](../../SPEC.md#135-explorer-api) under `/explorer/v1`, whose OpenAPI document is committed as [`openapi.json`](openapi.json).
 
 ## Reading is not verifying
 
@@ -69,7 +69,7 @@ The mock hubs (`src/mocks`) are a stock hub at `http://localhost:8700` and a ver
 
 ### The verifier
 
-The in-browser checks run on `@vocdoni/wardens-sdk`, whose WASM module is built by `scripts/sdk-wasm-build.sh` and bundled by Vite as an asset with its sha256 pinned in the SDK. `pnpm build` builds the module, then the SDK, then the app; `docker/explorer.Dockerfile` does the same.
+The in-browser checks run on `@vocdoni/wardens-sdk`, whose WASM module is built by `scripts/sdk-wasm-build.sh` and bundled by Vite as an asset with its sha256 pinned in the SDK. `pnpm build` builds the module, then the SDK, then the app; `docker/webapp.Dockerfile` does the same.
 
 ## Configuration
 
@@ -81,8 +81,8 @@ The hub URL is taken, in this order, from: the reader's choice in the hub menu (
 | `EXPLORER_HUBS` | `VITE_HUBS` | Preset hubs: `Name=hubUrl\|trustedListUrl,...`. The list URL is optional and makes that list the operator's trust anchor for the hub. It must be readable from the browser (same origin, or with CORS) |
 | | `VITE_API_MOCK`, `VITE_VERIFY_MOCK` | Development only: mock hubs, scripted verifier |
 
-`docker/entrypoint.sh` writes `runtime-config.js` from the two runtime variables at container start, JSON-encoded, so one image serves any hub. `docker/nginx/default.conf` serves the app with history fallback and `.wasm` as `application/wasm`. The hub must allow the explorer's origin (`--cors-origin`, repeatable, `*` or a bare `http(s)://host[:port]`); an https explorer needs an https hub, or the browser blocks the requests as mixed content. A hub without the flag sends no CORS headers, and the browser reports a network error that looks like an outage. The explorer only reads, so it never needs `--cors-write-origin`.
+`docker/webapp/runtime-config.sh` (repository root) writes `runtime-config.js` from the two runtime variables at container start, JSON-encoded, so one image serves any hub. `docker/webapp/default.conf` serves the app with history fallback and `.wasm` as `application/wasm`. The hub must allow the explorer's origin (`--cors-origin`, repeatable, `*` or a bare `http(s)://host[:port]`); an https explorer needs an https hub, or the browser blocks the requests as mixed content. A hub without the flag sends no CORS headers, and the browser reports a network error that looks like an outage. The explorer only reads, so it never needs `--cors-write-origin`.
 
 ## Docker
 
-`docker/explorer.Dockerfile` (repository root) builds the verifier, the SDK and this app and serves it with nginx on port 8080, configured by the two runtime variables above. `docker/compose.hub.yml` runs it beside one hub, and `docker/compose.testnet.yml` runs a stock and a verified hub with their wardens and the explorer, with both hubs preset and their trusted lists served at `/trusted/stock.txt` and `/trusted/verified.txt` as operator lists. The test network uses throwaway keys and no TLS, for development and tests only ([Docker test network](../../README.md#docker-test-network)).
+`docker/webapp.Dockerfile` with `--build-arg APP=explorer` (repository root) builds the verifier, the SDK and this app and serves it with nginx on port 8080, configured by the two runtime variables above. `docker/compose.hub.yml` runs it beside one hub, and `docker/compose.testnet.yml` runs a stock and a verified hub with their wardens and the explorer, with both hubs preset and their trusted lists served at `/trusted/stock.txt` and `/trusted/verified.txt` as operator lists. The test network uses throwaway keys and no TLS, for development and tests only ([Docker test network](../../README.md#docker-test-network)).

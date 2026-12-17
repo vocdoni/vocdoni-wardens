@@ -154,6 +154,7 @@ contract](#151-security-contract) states what is and is not claimed.
 | `wardens-sdk-wasm` | The SDK's verifier and client exports for WebAssembly and native use: keys, decoders, organizer and voter operations, the whole-election verifier and the light receipt check. The TypeScript SDK loads it. |
 | `wardens-cli` | `wardens-cli verify election` and `verify receipt`, the native verifier ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)). |
 | `packages/wardens-sdk-js` | `@vocdoni/wardens-sdk`, the TypeScript SDK ([TypeScript SDK](#typescript-sdk)). |
+| `packages/wardens-ui` | `@vocdoni/wardens-ui`, what both web apps share: the theme, the layout and common components, the hub selection and the trusted-list handling. |
 | `apps/explorer` | The web explorer: a static single-page app over the explorer API that re-checks elections and receipts in the browser. |
 | `apps/votingapp` | A demo voting app for a test network: it creates stock elections with throwaway organizer and voter keys kept in the browser, casts ballots, closes voting and shows the hub's tally. |
 | `wardens-e2e-verified` | End-to-end tests of verified elections (`verified.rs`): a weighted census, a real hub and five warden nodes in one process, forged envelopes, aggregate openings, proven complaints and voter receipts. |
@@ -2332,10 +2333,10 @@ The `docker/` directory holds the images and compose files of a test network:
 
 - `wardens.Dockerfile` builds every Rust binary (hub, warden, their verified forms and
   `wardens-cli`), checks them with `scripts/no-test-hooks.sh` and runs them as user 10001.
-- `explorer.Dockerfile` builds the web explorer and serves it with nginx; the hub URL and preset
-  hubs come from environment variables at start.
-- `votingapp.Dockerfile` builds the demo voting app and serves it the same way; it also takes the
-  explorer's URL at start, for its links.
+- `webapp.Dockerfile` builds one web app, the explorer or the demo voting app (build argument
+  `APP`), and serves it with nginx; the hub URL and preset hubs come from environment variables at
+  start (`EXPLORER_*` or `VOTINGAPP_*`), and the voting app also takes the explorer's URL, for its
+  links.
 - `e2e.Dockerfile` holds the SDK's end-to-end suite and the explorer's Playwright suite, which
   `docker/e2e.sh` runs against the test network.
 - `compose.hub.yml` runs one hub and the explorer, `compose.wardens.yml` three wardens against

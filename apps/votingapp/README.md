@@ -39,7 +39,7 @@ pnpm build           # production build in dist/
 
 The hub must allow the page to read and write: `--cors-origin <origin>` and `--cors-write-origin <origin>` (`*` for development). The Docker test network starts its hubs that way and runs this app beside the explorer ([Docker test network](../../README.md#docker-test-network)).
 
-The theme and the shared components (`src/theme`, `src/components/shared`, `src/components/hub`, `src/config`, `src/contexts/HubContext.tsx`) are the explorer's, copied: the two apps look the same and keep their hub and trust settings the same way, under storage keys of their own.
+The theme, the layout, the shared components and the hub and trust handling come from [`@vocdoni/wardens-ui`](../../packages/wardens-ui), which the explorer uses too: the two apps look the same and keep their hub and trust settings the same way, under storage keys of their own.
 
 ## Configuration
 
@@ -51,8 +51,8 @@ The hub URL is taken, in this order, from: the reader's choice in the hub menu (
 | `VOTINGAPP_HUBS` | `VITE_HUBS` | Preset hubs: `Name=hubUrl\|trustedListUrl,...`. The list URL is optional and makes that list the operator's trust anchor for the hub. It must be readable from the browser |
 | `VOTINGAPP_EXPLORER_URL` | `VITE_EXPLORER_URL` | The explorer the election and ballot links open, as the browser reaches it |
 
-`docker/entrypoint.sh` writes `runtime-config.js` from the runtime variables at container start, JSON-encoded, so one image serves any network. `docker/nginx/default.conf` is the explorer's: history fallback and `.wasm` as `application/wasm`.
+`docker/webapp/runtime-config.sh` (repository root) writes `runtime-config.js` from the runtime variables at container start, JSON-encoded, so one image serves any network. `docker/webapp/default.conf` is shared with the explorer: history fallback and `.wasm` as `application/wasm`.
 
 ## Docker
 
-`docker/votingapp.Dockerfile` (repository root) builds the SDK's WASM, the SDK and this app and serves it with nginx on port 8080, configured by the runtime variables above. `docker/compose.testnet.yml` runs it as `votingapp` on port 8090 (`VOTINGAPP_PORT`) beside the explorer, with both hubs preset and their trusted lists served at `/trusted/stock.txt` and `/trusted/verified.txt`.
+`docker/webapp.Dockerfile` with `--build-arg APP=votingapp` (repository root) builds the SDK's WASM, the SDK and this app and serves it with nginx on port 8080, configured by the runtime variables above. `docker/compose.testnet.yml` runs it as `votingapp` on port 8090 (`VOTINGAPP_PORT`) beside the explorer, with both hubs preset and their trusted lists served at `/trusted/stock.txt` and `/trusted/verified.txt`.

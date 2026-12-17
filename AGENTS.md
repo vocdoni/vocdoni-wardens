@@ -35,7 +35,7 @@ runs without TLS and must not be used for a real election.
 | `crates/wardens-cli` | Binary `wardens-cli`: `verify election` and `verify receipt` |
 | `crates/wardens-sim` | Simulator and load tester. Binary `wardens-sim` |
 | `crates/wardens-e2e`, `crates/wardens-e2e-verified` | End-to-end tests on real hubs and wardens |
-| `packages/wardens-sdk-js`, `apps/explorer`, `apps/votingapp` | The TypeScript SDK (README, `guides/`, `llms.txt`, `pnpm docs:check`), the web explorer and the demo voting app (creates stock elections and casts ballots on a test network), a pnpm workspace. The explorer API is [SPEC.md §13.5](SPEC.md#135-explorer-api) |
+| `packages/wardens-sdk-js`, `packages/wardens-ui`, `apps/explorer`, `apps/votingapp` | The TypeScript SDK (README, `guides/`, `llms.txt`, `pnpm docs:check`), the UI code both apps share (theme, components, hub and trust handling, the lint and TypeScript base config), the web explorer and the demo voting app (creates stock elections and casts ballots on a test network), a pnpm workspace. The explorer API is [SPEC.md §13.5](SPEC.md#135-explorer-api) |
 | `docker/` | Images and compose files of the test network |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 minus its Poseidon files (`UPSTREAM.md`) |
 | `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md` (`UPSTREAM.md`, `upstream-src.diff`) |
