@@ -20,7 +20,7 @@ env:
 
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -38,7 +38,7 @@ jobs:
 
   test:
     name: wardens unit and integration tests
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -56,7 +56,7 @@ jobs:
 
   e2e:
     name: wardens end-to-end tests
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -69,7 +69,7 @@ jobs:
 
   stark:
     name: stark proof and verified-mode tests
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -94,7 +94,7 @@ jobs:
 
   sdk-js:
     name: typescript sdk (wasm build, checks, size, conformance with the rust vectors)
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 60
     env:
       SDK: "@vocdoni/wardens-sdk"
@@ -144,7 +144,7 @@ jobs:
 
   release:
     name: release build and simulator smoke
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -174,7 +174,7 @@ jobs:
 
   wasm:
     name: wasm32 builds, known answers and the verifier smoke run
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -195,7 +195,7 @@ jobs:
 
   explorer:
     name: explorer and sdk lint, tests, build and api document
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -227,7 +227,7 @@ jobs:
 
   docker-e2e:
     name: docker test network, sdk e2e and explorer playwright suite
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
