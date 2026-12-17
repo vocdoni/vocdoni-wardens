@@ -370,6 +370,25 @@ hub ([Limits](SPEC.md#155-limits)). The image runs as user 10001 and holds no te
 (`scripts/no-test-hooks.sh` checks the binaries during the build). The first build compiles the
 whole workspace and the WebAssembly verifier, which takes a while.
 
+`docker/e2e.sh` is the end-to-end test that CI runs (job `docker-e2e`). It builds the three images,
+starts the network and runs the compose profile `e2e`:
+
+- `e2e-check` runs the SDK's e2e suite (`packages/wardens-sdk-js/test/e2e`) from the built package:
+  a verified census election with a revote and a voter in Chromium, a stock CSP election with a
+  recast, verified results and receipts, the JSON API, a scan of every `/explorer/v1` route for
+  the ballots' delivery ciphertexts, tampered hub answers that must be refuted, and the same checks
+  through the native `wardens-cli`;
+- `e2e-explorer` runs the explorer's Playwright suite against the explorer on that data, in strict
+  mode (a skipped test fails the run).
+
+```sh
+EXPLORER_PORT=8080 docker/e2e.sh   # ports 8700, 8701 and EXPLORER_PORT must be free
+```
+
+It removes the network and its volumes when it ends, exits with the first failing step's status
+and copies the results (`demo.json`, receipts, the Playwright report; the logs on failure) to
+`E2E_OUT_DIR` (default `./e2e-out`).
+
 ## Tests and benchmarks
 
 ```sh

@@ -20,8 +20,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM node:22-bookworm-slim
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+# /e2e-out exists so the e2e-out volume mounted there starts owned by uid 10001.
 RUN corepack enable \
-    && useradd --uid 10001 --user-group --create-home wardens
+    && useradd --uid 10001 --user-group --create-home wardens \
+    && mkdir /e2e-out && chown wardens:wardens /e2e-out
 WORKDIR /work
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps apps

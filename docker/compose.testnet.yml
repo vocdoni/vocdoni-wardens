@@ -1,6 +1,7 @@
 # A whole test network with throwaway keys: stock hub (8700) + 3 wardens, verified hub (8701) +
 # 3 wardens, explorer (8080). `--allow-any-organizer` is for this network only.
 #   docker compose -f docker/compose.testnet.yml up -d --wait
+# Profile `e2e` holds the end-to-end runs that docker/e2e.sh drives.
 x-image: &image
   image: ${WARDENS_IMAGE:-wardens}
   build: { context: .., dockerfile: docker/wardens.Dockerfile }
@@ -22,6 +23,11 @@ x-hub: &hub
   depends_on:
     init: { condition: service_completed_successfully }
   restart: unless-stopped
+
+x-e2e: &e2e
+  image: ${E2E_IMAGE:-wardens-e2e}
+  build: { context: .., dockerfile: docker/e2e.Dockerfile }
+  profiles: [e2e]
 
 services:
   init:
@@ -121,7 +127,66 @@ services:
       hub-verified: { condition: service_healthy }
     restart: unless-stopped
 
+  # The native verifier for the SDK e2e's parity step: both images are bookworm, so the binary runs
+  # there. /data is mounted because it is the image's directory owned by uid 10001.
+  e2e-cli:
+    <<: *image
+    profiles: [e2e]
+    entrypoint: [cp, /usr/local/bin/wardens-cli, /data/]
+    volumes: [e2e-bin:/data]
+
+  # The SDK e2e (packages/wardens-sdk-js/test/e2e): installs policies in the shared volume as uid
+  # 10001, serves its browser voter's page from this container and writes its results to e2e-out.
+  e2e-check:
+    <<: *e2e
+    hostname: e2e-check
+    working_dir: /work/packages/wardens-sdk-js
+    entrypoint: [sh, -c]
+    command:
+      - >-
+        node_modules/.bin/vitest run --config vitest.e2e.config.ts test/e2e/network.test.ts
+        && for hub in stock verified; do
+        (set -a && . /e2e-out/hub-$$hub.env && node_modules/.bin/vitest run --config vitest.e2e.config.ts test/e2e/hub.test.ts)
+        || exit 1; done
+    environment:
+      WARDENS_E2E: "1"
+      STOCK_HUB_URL: http://hub-stock:8700
+      VERIFIED_HUB_URL: http://hub-verified:8701
+      TRUSTED_DIR: /trusted
+      POLICY_DIR: /policies
+      E2E_OUT: /e2e-out
+      WARDENS_CLI: /e2e-bin/wardens-cli
+      EXPLORER_URL: http://explorer:8080
+    volumes: [trusted:/trusted:ro, policies:/policies, e2e-out:/e2e-out, e2e-bin:/e2e-bin:ro]
+    depends_on:
+      e2e-cli: { condition: service_completed_successfully }
+      hub-stock: { condition: service_healthy }
+      hub-verified: { condition: service_healthy }
+      explorer: { condition: service_healthy }
+
+  # The explorer's Playwright suite. Host networking, so the browser reaches the hubs and the
+  # explorer at the localhost URLs the explorer's runtime config names. E2E_STRICT fails a skip.
+  e2e-explorer:
+    <<: *e2e
+    network_mode: host
+    working_dir: /work/apps/explorer
+    entrypoint: [node_modules/.bin/playwright, test, --project=chromium]
+    environment:
+      CI: ${CI:-}
+      E2E_STRICT: "1"
+      EXPLORER_URL: http://localhost:${EXPLORER_PORT:-8080}
+      STOCK_HUB_URL: http://localhost:8700
+      VERIFIED_HUB_URL: http://localhost:8701
+      STOCK_TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/stock.txt
+      VERIFIED_TRUSTED_URL: http://localhost:${EXPLORER_PORT:-8080}/trusted/verified.txt
+      E2E_DEMO_FILE: /e2e-out/demo.json
+      VERIFIED_RECEIPT_FILE: /e2e-out/receipt-verified.json
+      E2E_OUTPUT_DIR: /e2e-out/playwright
+    volumes: [e2e-out:/e2e-out]
+
 volumes:
   net:
   trusted:
   policies:
+  e2e-out:
+  e2e-bin:
