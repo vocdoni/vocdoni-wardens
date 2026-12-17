@@ -400,7 +400,7 @@ docker compose -f docker/compose.testnet.yml down -v
 The two apps' presets are URLs for the browser. From another machine set `PUBLIC_HOST` to the
 address that machine reaches the server by, and `EXPLORER_PORT` or `VOTINGAPP_PORT` if 8080 or
 8090 is taken:
-`PUBLIC_HOST=192.168.1.156 EXPLORER_PORT=8081 docker compose -f docker/compose.testnet.yml up -d --wait`.
+`PUBLIC_HOST=192.0.2.10 EXPLORER_PORT=8081 docker compose -f docker/compose.testnet.yml up -d --wait`.
 
 The test network starts its hubs with `--allow-any-organizer`, `--cors-origin '*'` and
 `--cors-write-origin '*'`, and has no TLS. Use it for development and tests only: a real

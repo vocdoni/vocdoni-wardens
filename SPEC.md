@@ -155,6 +155,7 @@ contract](#151-security-contract) states what is and is not claimed.
 | `wardens-cli` | `wardens-cli verify election` and `verify receipt`, the native verifier ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)). |
 | `packages/wardens-sdk-js` | `@vocdoni/wardens-sdk`, the TypeScript SDK ([TypeScript SDK](#typescript-sdk)). |
 | `apps/explorer` | The web explorer: a static single-page app over the explorer API that re-checks elections and receipts in the browser. |
+| `apps/votingapp` | A demo voting app for a test network: it creates stock elections with throwaway organizer and voter keys kept in the browser, casts ballots, closes voting and shows the hub's tally. |
 | `wardens-e2e-verified` | End-to-end tests of verified elections (`verified.rs`): a weighted census, a real hub and five warden nodes in one process, forged envelopes, aggregate openings, proven complaints and voter receipts. |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 | `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md` (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). Proofs are byte-identical with and without it. |
@@ -2333,11 +2334,15 @@ The `docker/` directory holds the images and compose files of a test network:
   `wardens-cli`), checks them with `scripts/no-test-hooks.sh` and runs them as user 10001.
 - `explorer.Dockerfile` builds the web explorer and serves it with nginx; the hub URL and preset
   hubs come from environment variables at start.
+- `votingapp.Dockerfile` builds the demo voting app and serves it the same way; it also takes the
+  explorer's URL at start, for its links.
 - `e2e.Dockerfile` holds the SDK's end-to-end suite and the explorer's Playwright suite, which
   `docker/e2e.sh` runs against the test network.
 - `compose.hub.yml` runs one hub and the explorer, `compose.wardens.yml` three wardens against
   an existing hub, and `compose.testnet.yml` a whole network of throwaway keys: a stock hub on
-  8700 and a verified hub on 8701, three wardens each, and the explorer on 8080.
+  8700 and a verified hub on 8701, three wardens each, the explorer on 8080 and the voting app on
+  8090. `STOCK_HUB_PORT`, `VERIFIED_HUB_PORT`, `EXPLORER_PORT` and `VOTINGAPP_PORT` change the
+  host ports, and `PUBLIC_HOST` the address a browser on another machine uses.
 
 The test network starts the hubs with `--allow-any-organizer`, `--cors-origin '*'` and
 `--cors-write-origin '*'`, which are for tests only. It has no TLS. A production deployment lists its organizers, names its origins and
