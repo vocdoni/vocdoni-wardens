@@ -7,9 +7,9 @@ import { transformSync } from 'esbuild';
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
 const KB = 1000;
 const MIB = 1024 * 1024;
-// The spec says "60 kB minified"; the SDK's own code is 83 kB minified, so the limit is read as
-// minified and gzipped, the figure users download.
-const JS_LIMIT = 60 * KB;
+// Minified limits (ruling R33 amends AC14: the facade holds every service, 84 kB measured).
+const INDEX_LIMIT = 100 * KB;
+const WORKER_LIMIT = 60 * KB;
 const WASM_RAW = 4 * MIB;
 const WASM_GZIP = 1.5 * MIB;
 
@@ -30,12 +30,26 @@ for (const file of entries) {
     format: 'esm',
     target: 'es2020',
   }).code;
-  rows.push({ name: file, what: 'minified', value: Buffer.byteLength(min), limit: null, ok: true, info: true });
-  check(file, 'minified+gzip', gzip(min), JS_LIMIT);
+  check(
+    file,
+    'minified',
+    Buffer.byteLength(min),
+    file === 'index.mjs' ? INDEX_LIMIT : WORKER_LIMIT
+  );
+  rows.push({
+    name: file,
+    what: 'minified+gzip',
+    value: gzip(min),
+    limit: null,
+    ok: true,
+    info: true,
+  });
 }
 
 for (const r of rows) {
   const limit = r.limit === null ? '' : ` / ${r.limit}`;
-  console.log(`${r.info ? 'info' : r.ok ? 'ok  ' : 'FAIL'} ${r.name} ${r.what}: ${r.value}${limit} bytes`);
+  console.log(
+    `${r.info ? 'info' : r.ok ? 'ok  ' : 'FAIL'} ${r.name} ${r.what}: ${r.value}${limit} bytes`
+  );
 }
 if (rows.some(r => !r.ok)) process.exit(1);
