@@ -22,12 +22,47 @@ const listedKeys = (text: string) =>
       .filter((key) => /^[0-9a-f]{64}$/.test(key ?? ''))
   )
 
-const receiptOf = (e: MockElection, pkgDigest: string) => {
+/** A full check's receipt part, in the crate's shape. */
+const receiptOf = (e: MockElection, pkgDigest: string, pinned: boolean) => {
   const coord = findBallot(e, pkgDigest)
-  if (!coord) return { pkgDigest, logged: false, final: null, excluded: null, counted: false }
+  const fate = { pkgDigest, pinned, voterId: null, countedIndex: null, countedTotal: null }
+  if (!coord) {
+    const unknown = { batchNo: null, position: null, finalForVoter: null, excluded: null }
+    return { ...fate, ...unknown, logged: false, counted: false }
+  }
   const b = ballotAt(e, coord)
-  return { pkgDigest, logged: true, final: !b.superseded, excluded: b.excluded, counted: b.counted }
+  return {
+    ...fate,
+    logged: true,
+    batchNo: coord[0],
+    position: coord[1],
+    finalForVoter: !b.superseded,
+    excluded: b.excluded,
+    counted: b.counted,
+  }
 }
+
+/** The light check knows only whether the certified counted set holds the receipt. */
+const lightReceiptOf = (e: MockElection, pkgDigest: string) => {
+  const coord = findBallot(e, pkgDigest)
+  const counted = coord ? ballotAt(e, coord).counted : false
+  return {
+    pkgDigest,
+    logged: null,
+    batchNo: null,
+    position: null,
+    voterId: null,
+    finalForVoter: null,
+    excluded: null,
+    counted,
+    pinned: true,
+    countedIndex: counted ? 0 : null,
+    countedTotal: counted ? 1 : null,
+  }
+}
+
+const consistencyOf = (c: MockElection['consistency']) =>
+  c === 'no_cross_check' ? 'noCrossCheck' : c
 
 const respond = (call: MockVerifierCall) => {
   const light = call.kind === 'checkReceipt'
@@ -38,15 +73,16 @@ const respond = (call: MockVerifierCall) => {
     hubUrl: call.hubUrl,
     electionId: call.electionId,
     paramsDigest: null as string | null,
+    verifiedElection: null as boolean | null,
     manifestHead: null as string | null,
     state: null as string | null,
     tally: null as string[] | null,
     consistency: null as string | null,
     excludedCount: null as number | null,
-    partials: null as { index: number; sums: string[] }[] | null,
+    partials: null as number | null,
     checkKind: light ? 'light' : proofs ? 'fullWithProofs' : 'full',
     ballotProofsChecked: false,
-    receipt: null as ReturnType<typeof receiptOf> | null,
+    receipt: null as ReturnType<typeof receiptOf> | ReturnType<typeof lightReceiptOf> | null,
     trustSource: call.trustSource,
     trustListSha256: call.trustSource === 'hub' ? null : sha256Hex(call.trustedListText),
     bytesReceived: 0,
@@ -70,6 +106,7 @@ const respond = (call: MockVerifierCall) => {
     }
   }
 
+  base.verifiedElection = e.verified
   if (light) {
     if (!e.verified) return answer('incomplete', { error: 'the light check needs a verified election' })
     if (call.expectedParamsHex !== paramsHexOf(e)) {
@@ -78,11 +115,17 @@ const respond = (call: MockVerifierCall) => {
     if (e.state !== 'finished') return answer('notClosed')
     return answer('verified', {
       state: 'finished',
-      receipt: receiptOf(e, call.pkgDigest ?? ''),
+      tally: e.tally,
+      consistency: consistencyOf(e.consistency),
+      receipt: lightReceiptOf(e, call.pkgDigest ?? ''),
       bytesReceived: 48_112,
     })
   }
 
+  // A receipt file pins its params before anything else is read.
+  if (call.expectedParamsHex !== undefined && call.expectedParamsHex !== paramsHexOf(e)) {
+    return answer('refuted', { error: 'the served params differ from the pinned ones' })
+  }
   const steps = Math.min(batchCount(e), 12)
   const bytes = steps * 26_400
   if (e.verifierOutcome === 'trap') throw new Error('RuntimeError: unreachable executed')
@@ -102,7 +145,7 @@ const respond = (call: MockVerifierCall) => {
       {
         state: 'failed_inconsistent',
         manifestHead: mockHex(`${e.key}/manifest`),
-        partials: e.partials,
+        partials: e.partials.length,
         excludedCount: e.excluded.length,
         bytesReceived: bytes,
       },
@@ -117,11 +160,11 @@ const respond = (call: MockVerifierCall) => {
       state: 'finished',
       manifestHead: mockHex(`${e.key}/manifest`),
       tally: e.tally,
-      consistency: e.consistency,
+      consistency: consistencyOf(e.consistency),
       excludedCount: e.excluded.length,
-      partials: e.partials,
+      partials: e.partials.length,
       ballotProofsChecked: proofs,
-      receipt: call.pkgDigest ? receiptOf(e, call.pkgDigest) : null,
+      receipt: call.pkgDigest ? receiptOf(e, call.pkgDigest, call.expectedParamsHex !== undefined) : null,
       bytesReceived: bytes,
     },
     steps

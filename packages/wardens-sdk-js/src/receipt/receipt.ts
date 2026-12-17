@@ -2,8 +2,8 @@ import { InvalidInputError, ReceiptError } from '../errors';
 import { normalizeHex, normalizeId } from '../utils/hex';
 
 /**
- * A ballot receipt, as `wardens-cli vote --receipt-out` writes it. `paramsHex` is the election
- * params the voter saw when voting; the light check pins the election to them.
+ * A ballot receipt, as the voting application saved it (`castBallot` returns one). `paramsHex`
+ * is the election params the voter saw when voting; a check given the receipt pins them.
  */
 export interface Receipt {
   electionId: string;

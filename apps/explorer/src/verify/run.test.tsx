@@ -19,6 +19,7 @@ const report = (over: Partial<VerificationReport> = {}): VerificationReport => (
   hubUrl: KEY.hubUrl,
   electionId: KEY.electionId,
   paramsDigest: null,
+  verifiedElection: null,
   manifestHead: null,
   state: 'finished',
   tally: ['4', '3'],

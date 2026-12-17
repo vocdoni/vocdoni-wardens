@@ -143,9 +143,13 @@ test('ballot statuses and a superseded receipt', async ({ page }) => {
   await page.goto('/verify')
   await page.getByLabel('Receipt file contents').fill(JSON.stringify(mockReceipt(main, [0, 2])))
   await page.getByRole('button', { name: 'Use this receipt' }).click()
+  // The light check proves the absence only; the full check tells why.
   await page.getByRole('button', { name: 'Run the light check' }).click()
+  await expect(page.getByTestId('verdict-badge')).toHaveText('Checked: not in the counted set')
   await expect(page.getByTestId('receipt-fate')).toHaveAttribute('data-counted', 'false')
-  await expect(page.getByTestId('receipt-fate')).toContainText('the same voter cast a later ballot')
+  await expect(page.getByTestId('receipt-fate')).toContainText('The light check cannot tell why')
+  await page.getByRole('button', { name: 'Run the full check' }).click()
+  await expect(page.getByTestId('receipt-fate')).toContainText('the same voter cast a later ballot', { timeout: 15_000 })
 
   await page.getByLabel('Receipt file contents').fill('{"electionId": "abc"}')
   await page.getByRole('button', { name: 'Use this receipt' }).click()

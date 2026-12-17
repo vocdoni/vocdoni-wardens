@@ -1,8 +1,7 @@
 import type { ElectionState, FailureKind } from '../api/types';
 import type { CallOptions, WaitOptions } from '../config';
 import type { Hex, UnixSeconds } from '../types';
-import type { VerificationReport } from '../verifier/types';
-import type { VerifyOptions } from '../WardensSDK';
+import type { Report, VerifyOptions } from '../verifier/types';
 
 export type { ElectionState, FailureKind };
 
@@ -149,9 +148,12 @@ export interface ElectionResultInfo {
   consistency: 'consistent' | 'noCrossCheck' | null;
   partials: number[];
   abstains: number[];
-  /** 'hub': as the hub states it. 'verified': the report's verdict is `verified` and the tallies agree. */
+  /**
+   * 'hub': as the hub states it. 'verified': a check against the trusted list gave `verified`
+   * and its tally equals the published one; a self-consistency check never does.
+   */
   trust: 'hub' | 'verified';
-  report: VerificationReport | null;
+  report: Report | null;
 }
 
 export interface OrganizerService {

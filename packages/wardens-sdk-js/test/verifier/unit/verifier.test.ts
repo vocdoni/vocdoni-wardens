@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   TrustListError,
   VerificationLimitError,
@@ -7,8 +8,8 @@ import {
   createWasmVerifier,
   parseReport,
   type MockVerifierCall,
-  type VerificationProgress,
-  type VerificationReport,
+  type Progress,
+  type Report,
 } from '../../../src';
 import { fakeFetch, ID_A, ID_B, info, pagination, summary } from '../../helpers/fakeHub';
 import { loopbackWorker } from '../../helpers/loopbackWorker';
@@ -17,25 +18,41 @@ const HUB = 'http://hub.test:8700';
 const LIST = `${'11'.repeat(32)} warden-1\n${'22'.repeat(32)} warden-2\n`;
 const BIG = '76861433640456465';
 
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+
+/** What the crate returns for `call`, in its exact shape (js.rs `Report`). */
 const rawReport = (call: MockVerifierCall, over: Record<string, unknown> = {}) => ({
   verdict: 'verified',
   hubUrl: call.hubUrl,
   electionId: call.electionId,
-  paramsDigest: 'aa',
-  manifestHead: 'bb',
+  paramsDigest: 'aa'.repeat(32),
+  verifiedElection: true,
+  manifestHead: 'bb'.repeat(32),
   state: 'finished',
   tally: [BIG, '3'],
   consistency: 'consistent',
   excludedCount: 0,
-  partials: [{ index: 0, sums: [BIG, '3'] }],
+  partials: 3,
   checkKind:
     call.kind === 'checkReceipt' ? 'light' : call.checkBallotProofs ? 'fullWithProofs' : 'full',
   ballotProofsChecked: call.checkBallotProofs,
   receipt: call.pkgDigest
-    ? { pkgDigest: call.pkgDigest, logged: true, final: true, excluded: false, counted: true }
+    ? {
+        pkgDigest: call.pkgDigest,
+        logged: true,
+        batchNo: 0,
+        position: 1,
+        voterId: 'dd'.repeat(32),
+        finalForVoter: true,
+        excluded: false,
+        counted: true,
+        pinned: call.kind === 'checkReceipt' || call.expectedParamsHex !== undefined,
+        countedIndex: null,
+        countedTotal: null,
+      }
     : null,
   trustSource: call.trustSource,
-  trustListSha256: 'cc',
+  trustListSha256: call.trustSource === 'hub' ? null : sha256(call.trustedListText),
   bytesReceived: 4096,
   error: null,
   ...over,
@@ -74,7 +91,7 @@ const sdkWith = async (respond: (call: MockVerifierCall) => unknown, ballotCount
 describe('verifier wrapper', () => {
   it('runs a whole-election check and returns the typed report with progress', async () => {
     const { sdk, calls } = await sdkWith(call => JSON.stringify(rawReport(call)));
-    const progress: VerificationProgress[] = [];
+    const progress: Progress[] = [];
     const report = await sdk.verifyElection(`0x${ID_A.toUpperCase()}`, {
       checkBallotProofs: true,
       receipt: ID_B,
@@ -98,10 +115,17 @@ describe('verifier wrapper', () => {
       checkKind: 'fullWithProofs',
       ballotProofsChecked: true,
       trustSource: 'user',
-      receipt: { pkgDigest: ID_B, counted: true },
+      receipt: { pkgDigest: ID_B, counted: true, finalForVoter: true, pinned: false },
+      partials: 3,
+      verifiedElection: true,
     });
     expect(progress.map(p => p.batchesDone)).toEqual([1, 2, 3]);
-    expect(progress[0].batchesTotal).toBe(3);
+    expect(progress[0]).toEqual({
+      phase: 'batches',
+      batchesDone: 1,
+      batchesTotal: 3,
+      proofsChecked: 0,
+    });
   });
 
   it('passes each verdict through unchanged', async () => {
@@ -204,18 +228,52 @@ describe('verifier wrapper', () => {
       trustSource: 'user',
     });
 
-    const cases: unknown[] = [
-      'verified',
-      { verdict: 'ok' },
-      null,
-      { verdict: 'verified', checkKind: 'full', trustSource: 'user', tally: [Number(BIG)] },
-      { verdict: 'verified', checkKind: 'full', trustSource: 'user', tally: ['01'] },
+    const cases: [string, unknown][] = [
+      ['not an object', 'verified'],
+      ['verdict', { verdict: 'ok' }],
+      ['not an object', null],
+      ['tally', (call: MockVerifierCall) => rawReport(call, { tally: [Number(BIG)] })],
+      ['tally', (call: MockVerifierCall) => rawReport(call, { tally: ['01'] })],
+      // U0's guesses: partial sums as an array, a receipt's `final`.
+      [
+        'partials',
+        (call: MockVerifierCall) => rawReport(call, { partials: [{ index: 1, sums: ['1'] }] }),
+      ],
+      [
+        'receipt.finalForVoter',
+        (call: MockVerifierCall) => {
+          const { finalForVoter, ...receipt } =
+            rawReport({ ...call, pkgDigest: ID_B }).receipt ?? {};
+          return rawReport(call, { receipt: { ...receipt, final: finalForVoter } });
+        },
+      ],
+      [
+        'consistency',
+        (call: MockVerifierCall) => rawReport(call, { consistency: 'no_cross_check' }),
+      ],
+      ['state', (call: MockVerifierCall) => rawReport(call, { state: 'failed_tally_timeout' })],
+      [
+        'verifiedElection',
+        (call: MockVerifierCall) => rawReport(call, { verifiedElection: undefined }),
+      ],
+      [
+        'trustListSha256 differs from the request',
+        (call: MockVerifierCall) => rawReport(call, { trustListSha256: sha256('another list') }),
+      ],
+      [
+        'checkKind differs from the request',
+        (call: MockVerifierCall) => rawReport(call, { checkKind: 'light' }),
+      ],
+      [
+        'receipt differs from the request',
+        (call: MockVerifierCall) => rawReport({ ...call, pkgDigest: ID_A }),
+      ],
     ];
-    for (const raw of cases) {
-      const { sdk } = await sdkWith(() => raw);
+    for (const [what, raw] of cases) {
+      const { sdk } = await sdkWith(call => (typeof raw === 'function' ? raw(call) : raw));
       const report = await sdk.verifyElection(ID_A);
-      expect(report.verdict).toBe('incomplete');
-      expect(report.error).toMatch(/malformed report/);
+      expect([what, report.verdict]).toEqual([what, 'incomplete']);
+      expect(report.error).toBe(`the verifier returned a malformed report (${what})`);
       expect(report.tally).toBeNull();
     }
   });
@@ -227,15 +285,25 @@ describe('verifier wrapper', () => {
       checkKind: 'full' as const,
       trustSource: 'hub' as const,
       trustListSha256: null,
+      receipt: null,
     };
-    const base = { verdict: 'verified', checkKind: 'full', tally: null };
+    const call: MockVerifierCall = {
+      kind: 'verifyElection',
+      hubUrl: HUB,
+      electionId: ID_A,
+      trustedListText: '',
+      trustSource: 'hub',
+      checkBallotProofs: false,
+    };
+    const base = rawReport(call);
     expect(parseReport({ ...base, trustSource: 'user' }, context).verdict).toBe('incomplete');
-    expect(parseReport({ ...base, trustSource: 'hub', electionId: ID_B }, context).verdict).toBe(
+    expect(parseReport({ ...base, electionId: ID_B }, context).verdict).toBe('incomplete');
+    expect(parseReport({ ...base, trustListSha256: sha256('') }, context).verdict).toBe(
       'incomplete'
     );
-    expect(parseReport({ ...base, trustSource: 'hub', electionId: ID_A }, context).verdict).toBe(
-      'verified'
-    );
+    expect(parseReport(base, context).verdict).toBe('verified');
+    // A run that asked for proofs may answer `full`: a stock election has none.
+    expect(parseReport(base, { ...context, checkKind: 'fullWithProofs' }).verdict).toBe('verified');
   });
 
   it('resolves cancelled when the signal aborts', async () => {
@@ -333,7 +401,7 @@ describe('verifier worker', () => {
       return spawned[spawned.length - 1];
     });
     const controller = new AbortController();
-    const report: Promise<VerificationReport> = verifier.verifyElection(request, {
+    const report: Promise<Report> = verifier.verifyElection(request, {
       signal: controller.signal,
       onProgress: () => controller.abort(),
     });

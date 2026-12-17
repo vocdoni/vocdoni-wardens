@@ -5,7 +5,7 @@ import type {
   CheckReceiptRequest,
   Verifier,
   VerifierRunOptions,
-  VerificationReport,
+  Report,
   VerifyElectionRequest,
 } from './types';
 
@@ -28,7 +28,7 @@ export const createVerifierWorker = (spawn: () => VerifierWorkerLike): Verifier 
   const runNow = (
     request: VerifyElectionRequest | CheckReceiptRequest,
     options: VerifierRunOptions
-  ): Promise<VerificationReport> => {
+  ): Promise<Report> => {
     const context = contextOf(request, fingerprintOf(request));
     const { signal, onProgress } = options;
     if (signal?.aborted) return Promise.resolve(localReport('cancelled', context, null));
@@ -43,7 +43,7 @@ export const createVerifierWorker = (spawn: () => VerifierWorkerLike): Verifier 
         return;
       }
 
-      const finish = (report: VerificationReport, drop: boolean) => {
+      const finish = (report: Report, drop: boolean) => {
         signal?.removeEventListener('abort', onAbort);
         current.onmessage = null;
         current.onerror = null;
@@ -76,7 +76,7 @@ export const createVerifierWorker = (spawn: () => VerifierWorkerLike): Verifier 
   const run = (
     request: VerifyElectionRequest | CheckReceiptRequest,
     options: VerifierRunOptions = {}
-  ): Promise<VerificationReport> => {
+  ): Promise<Report> => {
     const result = queue.then(() => runNow(request, options));
     queue = result;
     return result;

@@ -59,12 +59,10 @@ const preparedBytes = (out: Glue.PreparedOut): PreparedBytes => {
   }
 };
 
-// ---- Voter and CSP handles ----
 type KeySetRef = HandleRef<'KeySet'>;
 type Pending = HandleRef<'PendingBallot'>;
 const pending = (ctx: OpContext, ref: Pending) =>
   ctx.handles.get<Glue.PendingBallot>(ref, 'PendingBallot');
-// ---- end of voter and CSP handles ----
 
 /**
  * The RPC table: an op's name, its roles and the export it calls. Adding a WASM export to the
@@ -201,6 +199,7 @@ export const OPS = {
   ),
   extend_response: def(UNTRUSTED, ({ glue }, bytes: Bytes) => glue.extend_response(bytes)),
 
+  // Voter and CSP (SDK spec §5, §7): the key set, policy, ballot, submission and credentials.
   keyset_open: def(
     UNTRUSTED,
     (
@@ -326,7 +325,6 @@ export const OPS = {
     ({ glue }, credential: Bytes, cspPk: Bytes, electionId: string, voterId: string) =>
       glue.credential_verify(credential, cspPk, electionId, voterId)
   ),
-  // ---- end of voter and CSP ----
 
   verify_election: def(
     VERIFY,

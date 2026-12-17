@@ -110,7 +110,12 @@ const VerifyReceiptPage = () => {
         target.paramsHex && resolved.status === 'ready'
           ? { ...base, kind: 'light', receipt: `${target.pkgDigest}/${target.paramsHex}` }
           : undefined,
-      full: { ...base, kind: 'full', receipt: target.pkgDigest },
+      // A receipt file pins its params in the full check too, so they are part of its question.
+      full: {
+        ...base,
+        kind: 'full',
+        receipt: target.paramsHex ? `${target.pkgDigest}/${target.paramsHex}` : target.pkgDigest,
+      },
     }
   }, [target, resolved, hubUrl])
 
@@ -139,10 +144,13 @@ const VerifyReceiptPage = () => {
 
   const runFull = () => {
     if (!keys.full || !target) return
+    // The whole receipt when the page holds a file (its params pinned); a bare digest otherwise.
+    const { electionId, pkgDigest, paramsHex } = target
+    const receipt = paramsHex ? { electionId, pkgDigest, paramsHex } : pkgDigest
     start(keys.full, async (signal, onProgress) => {
       const listed = await anchorSdk()
       return sdk.verifyElection(target.electionId, {
-        receipt: target.pkgDigest,
+        receipt,
         onProgress,
         signal,
         selfConsistency: !listed,
@@ -153,12 +161,13 @@ const VerifyReceiptPage = () => {
   const verified = election.data?.verified
   const selfCheck = resolved.status === 'none'
   const running = state.status === 'running'
-  const lightBlocked = !target?.paramsHex
-    ? 'The light check needs your receipt file: it holds the election parameters you saw when you voted.'
-    : verified === false
-      ? 'This is a stock election. The light check exists only for verified elections; use the full check.'
-      : selfCheck
-        ? 'The light check needs a trusted-wardens list for this hub; add one above, or use the full check.'
+  const lightBlocked = selfCheck
+    ? 'The light check needs a trusted-wardens list. Add one above, or run the full check as a ' +
+      'self-consistency check.'
+    : !target?.paramsHex
+      ? 'The light check needs your receipt file: it holds the election parameters you saw when you voted.'
+      : verified === false
+        ? 'This is a stock election. The light check exists only for verified elections; use the full check.'
         : undefined
   const status = ballot.data ? (BALLOT_STATUS[ballot.data.status] ?? BALLOT_STATUS.unknown) : undefined
 
@@ -183,8 +192,7 @@ const VerifyReceiptPage = () => {
           <Tabs.Content value='file' p={0}>
             <Stack gap={3}>
               <Text fontSize='sm' color='fg.muted'>
-                The file your voting client saved (wardens-cli vote --receipt-out). It is read in this browser and not
-                uploaded anywhere.
+                The receipt your voting application saved. It is read in this browser and not uploaded anywhere.
               </Text>
               <Textarea
                 aria-label='Receipt file contents'
@@ -361,7 +369,7 @@ const VerifyReceiptPage = () => {
               )}
               {state.status === 'done' && (
                 <Box borderTop='1px solid' borderColor='border' pt={4}>
-                  <ReportView report={state.report} context={{ electionVerified: verified }} />
+                  <ReportView report={state.report} />
                 </Box>
               )}
             </Stack>

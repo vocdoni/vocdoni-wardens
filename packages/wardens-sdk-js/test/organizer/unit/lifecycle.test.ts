@@ -11,7 +11,7 @@ import {
 } from '../../../src';
 import type { ElectionStateInfo, PreparedElection } from '../../../src/organizer';
 import type { Runtime } from '../../../src/runtime/runtime';
-import type { VerificationReport } from '../../../src/verifier/types';
+import type { Report } from '../../../src/verifier/types';
 import {
   NOW,
   apiError,
@@ -45,11 +45,12 @@ const failure = (promise: Promise<unknown>) =>
     (err: unknown) => err
   );
 
-const report = (over: Partial<VerificationReport>): VerificationReport => ({
+const report = (over: Partial<Report>): Report => ({
   verdict: 'verified',
   hubUrl: 'http://hub.test:8700',
   electionId: '',
   paramsDigest: null,
+  verifiedElection: null,
   manifestHead: null,
   state: 'finished',
   tally: null,
@@ -462,11 +463,13 @@ describe.skipIf(!REAL)('the organizer after creation, on the real WASM', () => {
     });
 
     it("is 'verified' only for a verified report whose tally is the published one", async () => {
-      const cases: [Partial<VerificationReport>, 'hub' | 'verified'][] = [
+      const cases: [Partial<Report>, 'hub' | 'verified'][] = [
         [{ tally: fx().tally }, 'verified'],
         [{ tally: ['14'] }, 'hub'],
         [{ verdict: 'refuted', tally: fx().tally }, 'hub'],
         [{ tally: null }, 'hub'],
+        // A self-consistency check is never a verification, whatever it found.
+        [{ tally: fx().tally, trustSource: 'hub' }, 'hub'],
       ];
       for (const [over, trust] of cases) {
         const h = harness({

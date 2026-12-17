@@ -6,7 +6,7 @@ import type {
   CheckReceiptRequest,
   Verifier,
   VerifierRunOptions,
-  VerificationReport,
+  Report,
   VerifyElectionRequest,
 } from './types';
 
@@ -21,7 +21,7 @@ export const createRuntimeVerifier = (
   const run = async (
     request: VerifyElectionRequest | CheckReceiptRequest,
     options: VerifierRunOptions = {}
-  ): Promise<VerificationReport> => {
+  ): Promise<Report> => {
     const { signal } = options;
     const context = contextOf(request, await fingerprint(request));
     if (signal?.aborted) return localReport('cancelled', context, null);

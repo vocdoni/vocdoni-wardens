@@ -78,7 +78,7 @@ export interface CastResult {
   attempts: number;
 }
 
-/** A ballot's fate (SDK spec §5 "Statuses"); the explorer DTO's `BallotStatus` is a subset. */
+/** A ballot's fate (SDK spec §5 "Statuses"); the explorer DTO's `BallotLookupStatus` is a subset. */
 export type BallotStatus =
   'unknown' | 'quarantined' | 'rejected' | 'logged' | 'superseded' | 'excluded' | 'counted';
 

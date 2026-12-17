@@ -3,3 +3,52 @@ export interface TrustedSetJson {
   count: number;
   sha256: string;
 }
+
+// The verifier's report and progress, as the crate's `.d.ts` declares them (js.rs `TS_TYPES`);
+// test/verifier/unit/report.test.ts fails when the two differ.
+
+export type Verdict = 'verified' | 'refuted' | 'incomplete' | 'notClosed' | 'cancelled';
+export type CheckKind = 'full' | 'fullWithProofs' | 'light';
+export type TrustSource = 'user' | 'config' | 'hub';
+export interface ReceiptReport {
+  pkgDigest: string;
+  logged: boolean | null;
+  batchNo: number | null;
+  position: number | null;
+  voterId: string | null;
+  finalForVoter: boolean | null;
+  excluded: boolean | null;
+  counted: boolean;
+  pinned: boolean;
+  countedIndex: number | null;
+  countedTotal: number | null;
+}
+/** One verifier run's report (parent spec §4); its verdict belongs to that run only. */
+export interface Report {
+  verdict: Verdict;
+  hubUrl: string | null;
+  electionId: string;
+  paramsDigest: string | null;
+  verifiedElection: boolean | null;
+  manifestHead: string | null;
+  state: 'finished' | 'failed_inconsistent' | null;
+  /** Decimal strings, per field (stock) or per packed lane (verified), as the hub publishes it. */
+  tally: string[] | null;
+  consistency: 'consistent' | 'noCrossCheck' | null;
+  excludedCount: number | null;
+  partials: number | null;
+  checkKind: CheckKind;
+  ballotProofsChecked: boolean;
+  /** The receipt asked about; its fate fields are answers only when `verdict` is `verified`. */
+  receipt: ReceiptReport | null;
+  trustSource: TrustSource | null;
+  trustListSha256: string | null;
+  bytesReceived: number;
+  error: string | null;
+}
+export interface Progress {
+  phase: 'batches' | 'revisit';
+  batchesDone: number;
+  batchesTotal: number;
+  proofsChecked: number;
+}

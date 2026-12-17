@@ -60,7 +60,12 @@ export const createMockVerifierModule = (
       const batches = answer.batches ?? 0;
       for (let done = 1; done <= batches; done++) {
         if (stepMs > 0) await wait(stepMs);
-        onProgress({ batchesDone: done, batchesTotal: batches, phase: 'log' });
+        onProgress({
+          phase: 'batches',
+          batchesDone: done,
+          batchesTotal: batches,
+          proofsChecked: 0,
+        });
       }
       return answer.report;
     },

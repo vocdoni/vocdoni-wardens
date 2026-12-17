@@ -27,10 +27,7 @@ const FAILURES: Record<string, string> = {
   failed_tally_timeout: 'no result was produced before the tally deadline',
 }
 
-export interface PresentContext {
-  /** The params' verified flag, as the hub reports it; `undefined` when unknown. */
-  electionVerified?: boolean
-}
+export const NOT_COUNTED_LABEL = 'Checked: not in the counted set'
 
 export const trustSourceLabel = (source: VerificationReport['trustSource']): string =>
   source === 'user'
@@ -43,7 +40,8 @@ const SCOPE_NOTE =
   'A pass covers the counted set this hub served and authenticated. It does not show that every election is ' +
   'listed here, or that every submitted ballot was admitted.'
 
-const passNotes = (report: VerificationReport, context: PresentContext): string[] => {
+// The stock or verified caveat comes from the report's authenticated params, never the JSON API.
+const passNotes = (report: VerificationReport): string[] => {
   const notes: string[] = []
   if (report.trustSource === 'hub') {
     notes.push(
@@ -56,12 +54,12 @@ const passNotes = (report: VerificationReport, context: PresentContext): string[
       'The light check relies on fewer than r dishonest wardens, and it cannot tell why a receipt is not counted. ' +
         'The full check can.'
     )
-  } else if (context.electionVerified === false) {
+  } else if (report.verifiedElection === false) {
     notes.push(
       'Stock election: ballot validity and exclusions have weaker guarantees. Nothing proves that each ballot is ' +
         'well formed, and the wardens’ exclusions are trusted by design (SPEC §15.2).'
     )
-  } else if (context.electionVerified === true && !report.ballotProofsChecked) {
+  } else if (report.verifiedElection === true && !report.ballotProofsChecked) {
     notes.push(
       'Ballot proofs were not re-checked here, so ballot validity rests on the wardens, who check each proof on ' +
         'admission. Tick “Check every ballot proof” to re-check them yourself.'
@@ -74,7 +72,7 @@ const passNotes = (report: VerificationReport, context: PresentContext): string[
 }
 
 /** Turns a report into its badge, summary and caveats. */
-export const presentReport = (report: VerificationReport, context: PresentContext = {}): VerdictView => {
+export const presentReport = (report: VerificationReport): VerdictView => {
   const selfConsistency = report.trustSource === 'hub'
   const failed = report.verdict === 'verified' && (report.state ?? '').startsWith('failed')
   const base = { notes: [] as string[], showTally: false, selfConsistency, failed }
@@ -91,7 +89,7 @@ export const presentReport = (report: VerificationReport, context: PresentContex
           summary: failed
             ? `By the hub's own warden list, the election failed: ${reason}.`
             : "The data this hub served is consistent with the warden list the same hub serves. That is a check of the hub against itself.",
-          notes: passNotes(report, context),
+          notes: passNotes(report),
           showTally: !failed && report.tally !== null,
         }
       }
@@ -101,7 +99,20 @@ export const presentReport = (report: VerificationReport, context: PresentContex
           tone: 'blue',
           label: 'Verified: the election failed',
           summary: `The check confirms that this election failed: ${reason}.`,
-          notes: passNotes(report, context),
+          notes: passNotes(report),
+        }
+      }
+      // A proven absence passes the light check, but the ballot is not counted: never green.
+      if (report.checkKind === 'light' && report.receipt?.counted === false) {
+        return {
+          ...base,
+          tone: 'orange',
+          label: NOT_COUNTED_LABEL,
+          summary:
+            'The light check passed and proves that this receipt is not in the counted set the wardens signed. It ' +
+            'cannot tell why; the full check can.',
+          notes: passNotes(report),
+          showTally: report.tally !== null,
         }
       }
       return {
@@ -114,7 +125,7 @@ export const presentReport = (report: VerificationReport, context: PresentContex
               'the trusted list and the params in the receipt.'
             : 'Every check passed on the data this hub served: the log, the custody certificates, each ballot’s ' +
               'eligibility, the exclusions and the tally.',
-        notes: passNotes(report, context),
+        notes: passNotes(report),
         showTally: report.tally !== null,
       }
     }

@@ -2,7 +2,9 @@
 
 TypeScript SDK for [vocdoni-wardens](../../README.md), the post-quantum voting protocol where a committee of wardens holds the ballots' secrets. It reads a hub's public explorer API and verifies elections and ballot receipts with the protocol's Rust verifier compiled to WebAssembly.
 
-This first version is read and verify only. Creating elections and voting are not part of it yet; the layout (`src/api`, `src/hub`, `src/trust`, `src/verifier`, the `WardensSDK` facade) leaves room for them, and names may still change.
+It also organizes and votes: `sdk.organizer` creates, closes and follows elections, `sdk.voter` builds, casts and follows ballots, `sdk.csp` issues CSP credentials and `sdk.verifier` runs the checks. The facade has shortcuts for the common calls: `createElection`, `waitForReady`, `closeElection`, `waitForResult`, `castBallot`, `waitForBallotStatus`, `verifyElection` and `checkReceipt`. Names may still change.
+
+Two status types exist: `BallotStatus` is a ballot's fate as the voter service follows it (`unknown`, `quarantined`, `rejected`, `logged`, `superseded`, `excluded`, `counted`); `BallotLookupStatus` is the explorer API's own word on a package (`unknown`, `logged`, `quarantined`, `rejected`), reported by the hub.
 
 ## Overview
 
@@ -53,7 +55,7 @@ const sdk = new WardensSDK({
 await sdk.init(); // checks the list's syntax and the hub's protocol versions; loads no WASM
 
 const report = await sdk.verifyElection(electionId, {
-  onProgress: p => console.log(`batch ${p.batchesDone}/${p.batchesTotal ?? '?'}`),
+  onProgress: p => console.log(`${p.phase}: batch ${p.batchesDone}/${p.batchesTotal}`),
 });
 if (report.verdict === 'verified' && report.state === 'finished') {
   console.log('tally', report.tally); // computed by the check, not read from the hub's JSON
@@ -124,7 +126,7 @@ Tallies, sums, weights and `maxValue` are u64 values served as **decimal strings
 
 ### Verifying an election
 
-`sdk.verifyElection(id, { checkBallotProofs, receipt, onProgress, signal, selfConsistency })` resolves with a `VerificationReport` whatever the outcome:
+`sdk.verifyElection(id, { checkBallotProofs, receipt, onProgress, signal, selfConsistency })` (also `sdk.verifier.verifyElection`) resolves with a `Report` whatever the outcome:
 
 | `verdict` | Meaning |
 |---|---|
@@ -134,13 +136,13 @@ Tallies, sums, weights and `maxValue` are u64 values served as **decimal strings
 | `notClosed` | The election has no manifest yet. |
 | `cancelled` | The `signal` was aborted. |
 
-The report also carries `tally`, `consistency`, `partials`, `checkKind`, `ballotProofsChecked`, `receipt` (the fate of the package you named), `trustSource`, `trustListSha256` and `bytesReceived`. A report belongs to the run that produced it: do not show it next to another hub, election, trusted list or proof option.
+`Report`, `ReceiptReport` and `Progress` are the wasm crate's types. The report also carries `verifiedElection` (from the authenticated params), `tally` (per field for a stock election, per packed lane for a verified one, as the hub publishes it), `consistency`, `partials` (a count), `checkKind`, `ballotProofsChecked`, `receipt` (the fate of the package you named; read it only when the verdict is `verified`), `trustSource`, `trustListSha256` and `bytesReceived`. A report belongs to the run that produced it: do not show it next to another hub, election, trusted list or proof option. `onProgress` gets `{ phase, batchesDone, batchesTotal, proofsChecked }`; `batchesDone` starts again at 0 in the `revisit` phase.
 
 Before a run the SDK reads the election's size (`sdk.planVerification`) and refuses above 100,000 ballots, or 2,000 with every ballot proof checked, with a `VerificationLimitError` whose `plan.cliCommand` is the native equivalent.
 
 ### Checking a receipt
 
-A receipt file is `{ "electionId", "pkgDigest", "paramsHex" }`, as `wardens-cli vote --receipt-out` writes it.
+A receipt file is `{ "electionId", "pkgDigest", "paramsHex" }`, as the voting application saved it (`castBallot` returns one).
 
 ```typescript
 const receipt = parseReceipt(await readFile('receipt.json', 'utf8'));
@@ -149,7 +151,7 @@ const full = await sdk.verifyElection(receipt.electionId, { receipt }); // any e
 console.log(light.receipt?.counted, full.receipt);
 ```
 
-The light check pins the election to the params in the receipt, relies on fewer than r dishonest wardens, and cannot tell why a receipt is not counted. The full check can. Either way the hub sees which receipt is asked about, and from which address.
+The light check pins the election to the params in the receipt, relies on fewer than r dishonest wardens, and cannot tell why a receipt is not counted. The full check can; given a whole receipt it pins its params too (`receipt.pinned`), and params the hub does not serve give `refuted`. A bare digest is an unpinned lookup. Either way the hub sees which receipt is asked about, and from which address.
 
 ### Trust
 

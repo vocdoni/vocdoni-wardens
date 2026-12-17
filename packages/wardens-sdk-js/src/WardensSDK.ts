@@ -7,6 +7,7 @@ import {
   type WardensSDKConfig,
   type WardensSDKSettings,
 } from './config';
+import { CspIssuer } from './csp/CspIssuer';
 import {
   HubVersionError,
   NotInitializedError,
@@ -16,45 +17,45 @@ import {
 } from './errors';
 import { HubTransport } from './hub/transport';
 import { PUBLIC_KEY_BYTES } from './keys/serialize';
+import { Organizer } from './organizer/organizer';
+import type {
+  CreateOptions,
+  CreatedElection,
+  ElectionConfig,
+  ElectionResultInfo,
+  ElectionStateInfo,
+  OrganizerService,
+  ReadyElection,
+  WaitForReadyOptions,
+  WaitForResultOptions,
+} from './organizer/types';
 import { PROTOCOL_VERSIONS, type ProtocolVersions } from './protocol/versions';
-import { parseReceipt, type Receipt } from './receipt/receipt';
+import type { Receipt } from './receipt/receipt';
 import { createRuntime, defaultRuntime, runtimeOf } from './runtime/create';
 import { wasmApiErrorDecoder } from './runtime/decoders';
+import type { OpArgs, OpName, OpResult } from './runtime/ops';
 import type { Runtime } from './runtime/runtime';
 import type { TrustedSetJson } from './runtime/wasmTypes';
 import type { WorkChannel } from './runtime/work';
-import { trustFor } from './trust/rules';
 import { parseTrustedWardens, type TrustAnchor } from './trust/trustedWardens';
 import type { Hex } from './types';
-import { normalizeId } from './utils/hex';
-import { ballotLimit, cliCommandFor, withinLimit, type VerificationPlan } from './verifier/limits';
+import type { VerificationPlan } from './verifier/limits';
+import { planVerification } from './verifier/plan';
 import { createRuntimeVerifier } from './verifier/runtime';
-import type { VerificationProgress, VerificationReport, Verifier } from './verifier/types';
-
-/** Options of {@link WardensSDK.verifyElection}. */
-export interface VerifyOptions extends CallOptions {
-  /** Also check every ballot's validity proof (verified elections). Default false. */
-  checkBallotProofs?: boolean;
-  /** A receipt, or a package digest, whose fate the report should state. */
-  receipt?: Receipt | Hex;
-  onProgress?: (progress: VerificationProgress) => void;
-  /** Check against the hub's own `/v1/wardens`; refused while a trusted list is configured. */
-  selfConsistency?: boolean;
-}
+import { ElectionVerifier } from './verifier/service';
+import type { Report, Verifier, VerifierService, VerifyOptions } from './verifier/types';
+import type { VoterContext } from './voter/context';
+import type {
+  BallotConfig,
+  BallotStatusInfo,
+  BallotWaitOptions,
+  CastOptions,
+  CastResult,
+} from './voter/types';
+import { VoterService } from './voter/VoterService';
 
 /** @deprecated Renamed {@link VerifyOptions}. */
 export type VerifyElectionOptions = VerifyOptions;
-
-/** The election is over the size limit of the wasm verifier; run `plan.cliCommand` instead. */
-export class VerificationLimitError extends WardensError {
-  constructor(readonly plan: VerificationPlan) {
-    super(
-      'VERIFICATION_LIMIT',
-      `the election has ${plan.ballotCount} ballots, above the limit of ${plan.maxBallots} for ` +
-        `this check; run: ${plan.cliCommand}`
-    );
-  }
-}
 
 interface TrustList {
   text: string;
@@ -65,8 +66,9 @@ interface TrustList {
 }
 
 /**
- * Reads a wardens hub and verifies what it serves. `sdk.api` returns data as the hub reports it
- * and works before `init()`; every other method needs `init()` and the trust rules of §3.
+ * The SDK facade: `api` reads the hub as it reports itself and works before `init()`; the
+ * organizer, voter, verifier and CSP services need `init()` and follow the trust rules of SDK
+ * spec §3. The shortcuts below delegate to those services.
  */
 export class WardensSDK {
   /** The protocol versions this build speaks; `init()` refuses a hub on others. */
@@ -84,6 +86,10 @@ export class WardensSDK {
   private workChannel?: WorkChannel;
   private hubTransport?: HubTransport;
   private runtimeVerifier?: Verifier;
+  private organizerService?: Organizer;
+  private voterService?: VoterService;
+  private verifierService?: ElectionVerifier;
+  private cspIssuer?: CspIssuer;
   private destroyed = false;
 
   /** Validates the configuration; throws `ConfigError`. Nothing is fetched or loaded. */
@@ -127,9 +133,50 @@ export class WardensSDK {
     return { source: this.list.source, count: this.list.count, sha256: this.list.sha256 };
   }
 
+  /** Prepares, creates, closes and follows elections, signing with the configured signer. */
+  get organizer(): OrganizerService {
+    this.organizerService ??= new Organizer({
+      requireInit: call => this.requireInit(call),
+      trustedWardens: () => this.list?.text,
+      signer: () => this.config.signer,
+      clock: this.config.clock,
+      logger: this.config.logger,
+      transport: () => this.transport,
+      work: () => this.work(),
+      retry: this.config.settings.retry,
+      verifyElection: (id, options) => this.verifier.verifyElection(id, options),
+    });
+    return this.organizerService;
+  }
+
+  /** Builds, casts and follows ballots, signing with the configured signer. */
+  get voter(): VoterService {
+    this.voterService ??= new VoterService(this.voterContext());
+    return this.voterService;
+  }
+
+  /** Whole-election and receipt checks with the wasm verifier. */
+  get verifier(): VerifierService {
+    this.verifierService ??= new ElectionVerifier({
+      requireInit: call => this.requireInit(call),
+      trustedList: () => this.list,
+      hubUrl: this.config.settings.hubUrl,
+      api: this.api,
+      runner: () => this.runner(),
+    });
+    return this.verifierService;
+  }
+
+  /** Issues CSP credentials with the configured signer as the CSP key. */
+  get csp(): CspIssuer {
+    this.cspIssuer ??= new CspIssuer(this.voterContext());
+    return this.cspIssuer;
+  }
+
   /**
    * Checks the trusted list's syntax, then reads `/explorer/v1/info` and refuses a hub on other
-   * protocol versions (unless `verifyHub: false`). Idempotent; loads no WASM.
+   * protocol versions (unless `verifyHub: false`), then the signer's public key. Idempotent;
+   * loads no WASM.
    */
   init(): Promise<void> {
     this.initializing ??= this.initialize().catch((err: unknown) => {
@@ -152,6 +199,47 @@ export class WardensSDK {
     this.workChannel?.close();
     this.workChannel = undefined;
     await this.ownedRuntime?.destroy();
+  }
+
+  createElection(config: ElectionConfig, options?: CreateOptions): Promise<CreatedElection> {
+    return this.organizer.createElection(config, options);
+  }
+
+  waitForReady(electionId: Hex, options?: WaitForReadyOptions): Promise<ReadyElection> {
+    return this.organizer.waitForReady(electionId, options);
+  }
+
+  closeElection(electionId: Hex, options?: CallOptions): Promise<ElectionStateInfo> {
+    return this.organizer.closeElection(electionId, options);
+  }
+
+  waitForResult(electionId: Hex, options?: WaitForResultOptions): Promise<ElectionResultInfo> {
+    return this.organizer.waitForResult(electionId, options);
+  }
+
+  castBallot(config: BallotConfig, options?: CastOptions): Promise<CastResult> {
+    return this.voter.castBallot(config, options);
+  }
+
+  waitForBallotStatus(
+    electionId: Hex,
+    pkgDigest: Hex,
+    options?: BallotWaitOptions
+  ): Promise<BallotStatusInfo> {
+    return this.voter.waitForBallotStatus(electionId, pkgDigest, options);
+  }
+
+  /**
+   * Verifies a whole election and resolves with the run's report whatever its verdict. A full
+   * `receipt` pins its params; `selfConsistency` anchors on the hub's own warden list.
+   */
+  verifyElection(electionId: Hex, options?: VerifyOptions): Promise<Report> {
+    return this.verifier.verifyElection(electionId, options);
+  }
+
+  /** The light check of one receipt of a verified election; needs a trusted list. */
+  checkReceipt(receipt: Receipt | string, options?: CallOptions): Promise<Report> {
+    return this.verifier.checkReceipt(receipt, options);
   }
 
   /**
@@ -197,73 +285,6 @@ export class WardensSDK {
   }
 
   /**
-   * Verifies a whole election with the wasm verifier and resolves with a report whatever the
-   * outcome. Throws only when the run cannot start: not initialized, no trust anchor, no
-   * verifier, or over the size limit.
-   */
-  async verifyElection(electionId: Hex, options: VerifyOptions = {}): Promise<VerificationReport> {
-    this.requireInit('verifyElection');
-    const anchor = trustFor('verifyElection', this.list !== undefined, {
-      selfConsistency: options.selfConsistency,
-    });
-    const id = normalizeId(electionId, 'election id');
-    const verifier = this.verifier();
-    const checkBallotProofs = options.checkBallotProofs ?? false;
-    const pinned =
-      options.receipt === undefined || typeof options.receipt === 'string'
-        ? undefined
-        : parseReceipt(options.receipt);
-    const receipt =
-      typeof options.receipt === 'string'
-        ? normalizeId(options.receipt, 'package digest')
-        : pinned?.pkgDigest;
-
-    const plan = await this.planVerification(id, { checkBallotProofs, signal: options.signal });
-    if (!plan.allowed) throw new VerificationLimitError(plan);
-
-    const list = anchor === 'list' ? this.list : undefined;
-    return verifier.verifyElection(
-      {
-        hubUrl: this.hubUrl,
-        electionId: id,
-        trustedListText: list?.text ?? '',
-        trustSource: list?.source ?? 'hub',
-        checkBallotProofs,
-        receipt,
-        // A full receipt pins the params the voter kept (SDK spec D19).
-        expectedParamsHex: pinned?.paramsHex,
-      },
-      { onProgress: options.onProgress, signal: options.signal }
-    );
-  }
-
-  /**
-   * The light receipt check of a verified election: counted, or proven not in the counted set,
-   * for the params the voter kept. Needs a trusted list. The hub sees which receipt is asked for.
-   */
-  async checkReceipt(
-    receipt: Receipt | string,
-    options: CallOptions = {}
-  ): Promise<VerificationReport> {
-    this.requireInit('checkReceipt');
-    trustFor('checkReceipt', this.list !== undefined);
-    const parsed = parseReceipt(receipt);
-    const list = this.list as TrustList;
-    return this.verifier().checkReceipt(
-      {
-        hubUrl: this.hubUrl,
-        electionId: parsed.electionId,
-        pkgDigest: parsed.pkgDigest,
-        trustedListText: list.text,
-        trustSource: list.source,
-        // The voter's retained params: the SDK never fetches params for this check.
-        expectedParamsHex: parsed.paramsHex,
-      },
-      { signal: options.signal }
-    );
-  }
-
-  /**
    * Replaces the trusted list of later checks; throws `TrustAnchorError` on a malformed one and
    * leaves no list set.
    * @deprecated The list belongs in the configuration.
@@ -282,42 +303,14 @@ export class WardensSDK {
   }
 
   /**
-   * Reads the size of an election and says whether the wasm verifier may check it, with an
-   * estimate of the download.
-   * @deprecated The verifier integration replaces it.
+   * Reads the size of an election and says whether the wasm verifier may check it.
+   * @deprecated Use the `planVerification` function.
    */
-  async planVerification(
+  planVerification(
     electionId: Hex,
     options: { checkBallotProofs?: boolean; signal?: AbortSignal } = {}
   ): Promise<VerificationPlan> {
-    const id = normalizeId(electionId, 'election id');
-    const checkBallotProofs = options.checkBallotProofs ?? false;
-    const call = { signal: options.signal };
-    const election = await this.api.elections.get(id, call);
-
-    let estimatedBytes: number | null = null;
-    if (election.batchCount > 0 && election.ballotCount > 0) {
-      try {
-        const { ballots } = await this.api.elections.batchBallots(id, 0, { limit: 100 }, call);
-        if (ballots.length > 0) {
-          const mean = ballots.reduce((sum, b) => sum + b.sizeBytes, 0) / ballots.length;
-          estimatedBytes = Math.round(mean * election.ballotCount);
-        }
-      } catch {
-        // The estimate is a courtesy; the plan stands without it.
-      }
-    }
-
-    return {
-      electionId: id,
-      batchCount: election.batchCount,
-      ballotCount: election.ballotCount,
-      checkBallotProofs,
-      maxBallots: ballotLimit(checkBallotProofs),
-      allowed: withinLimit(election.ballotCount, checkBallotProofs),
-      estimatedBytes,
-      cliCommand: cliCommandFor(this.hubUrl, id, checkBallotProofs),
-    };
+    return planVerification(this.api, this.hubUrl, electionId, options);
   }
 
   private async initialize(): Promise<void> {
@@ -368,7 +361,32 @@ export class WardensSDK {
     if (!this.info) throw new NotInitializedError(what);
   }
 
-  private verifier(): Verifier {
+  // The voter and CSP context; the list is read per call, as the deprecated setter may change it.
+  private voterContext(): VoterContext {
+    const { settings, signer, clock, logger } = this.config;
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const sdk = this;
+    return {
+      get transport() {
+        return sdk.transport;
+      },
+      api: this.api,
+      work: () => this.work(),
+      call: <K extends OpName>(op: K, args: OpArgs<K>): Promise<OpResult<K>> =>
+        this.runtime().call(op, args),
+      signer,
+      get trustedWardens() {
+        return sdk.list?.text;
+      },
+      clock,
+      logger,
+      retry: settings.retry,
+      submitMs: settings.timeouts.submitMs,
+      requireInit: what => this.requireInit(what),
+    };
+  }
+
+  private runner(): Verifier {
     if (this.config.verifier) return this.config.verifier;
     this.runtimeVerifier ??= createRuntimeVerifier(
       () => this.runtime(),

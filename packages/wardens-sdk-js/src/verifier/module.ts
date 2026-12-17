@@ -5,7 +5,7 @@ import type {
   VerifierModule,
   VerifierModuleLoader,
   VerifierRunOptions,
-  VerificationReport,
+  Report,
   VerifyElectionRequest,
 } from './types';
 import { sha256Hex } from '../utils/sha256';
@@ -61,10 +61,10 @@ export const callModule = (
 
 /** Resolves with `cancelled` when the signal aborts, whatever the run does afterwards. */
 export const raceAbort = (
-  run: Promise<VerificationReport>,
+  run: Promise<Report>,
   context: ReportContext,
   signal?: AbortSignal
-): Promise<VerificationReport> => {
+): Promise<Report> => {
   if (!signal) return run;
   if (signal.aborted) return Promise.resolve(localReport('cancelled', context, null));
   return new Promise(resolve => {
@@ -88,7 +88,7 @@ export const createWasmVerifier = (load: VerifierModuleLoader): Verifier => {
   const run = (
     request: VerifyElectionRequest | CheckReceiptRequest,
     options: VerifierRunOptions = {}
-  ): Promise<VerificationReport> => {
+  ): Promise<Report> => {
     const context = contextOf(request, fingerprintOf(request));
     const job = (async () => {
       try {
