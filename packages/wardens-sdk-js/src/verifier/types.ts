@@ -1,4 +1,5 @@
 import type { CallOptions } from '../config';
+import type { BallotMode } from '../organizer/types';
 import type { Receipt } from '../receipt/receipt';
 import type { CheckKind, Progress, Report, Verdict } from '../runtime/wasmTypes';
 import type { TrustSource } from '../trust/trustedWardens';
@@ -33,10 +34,48 @@ export interface VerifyOptions extends CallOptions {
   selfConsistency?: boolean;
 }
 
+/** A verified election's policy file: the ballot's real fields and how they pack into lanes. */
+export interface BallotPolicy {
+  electionId: Hex;
+  /** Digest of the params the policy is of; it binds no other params. */
+  paramsDigest: Hex;
+  /** SHA-256 of the policy bytes. */
+  sha256: Hex;
+  policyDigest: Hex;
+  rulesDigest: Hex;
+  maxWeight: bigint;
+  mode: BallotMode;
+  /** Each of `lanes` lanes holds `slots` fields of `bits` bits. */
+  packing: { bits: number; slots: number; lanes: number };
+}
+
+/** Options of `decodeTally`. */
+export interface DecodeTallyOptions extends CallOptions {
+  /** A digest you trust, such as a verified report's `paramsDigest`: the policy must be of it. */
+  paramsDigest?: Hex;
+}
+
+/** A lane tally decoded into the policy's ballot fields. */
+export interface DecodedTally {
+  /** One sum per ballot field, as decimal strings. */
+  fields: string[];
+  policy: BallotPolicy;
+  /** The policy is of the `paramsDigest` given; false: it is the hub's word. */
+  authenticated: boolean;
+}
+
 /** Whole-election and receipt checks (SDK spec §6). Each resolves with one run's report. */
 export interface VerifierService {
   verifyElection(electionId: Hex, options?: VerifyOptions): Promise<Report>;
   checkReceipt(receipt: Receipt | string, options?: CallOptions): Promise<Report>;
+  /** The hub's policy of a verified election, as served; `null` when it serves none. */
+  describePolicy(electionId: Hex, options?: CallOptions): Promise<BallotPolicy | null>;
+  /** A verified election's lane tally as per-field sums; `null` when the hub serves no policy. */
+  decodeTally(
+    electionId: Hex,
+    lanes: readonly (string | bigint)[],
+    options?: DecodeTallyOptions
+  ): Promise<DecodedTally | null>;
 }
 
 export interface VerifyElectionRequest {

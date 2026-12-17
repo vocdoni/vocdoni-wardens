@@ -19,6 +19,9 @@ export const installMockHubs = (target: typeof globalThis = globalThis) => {
     const hub = MOCK_HUBS.find((h) => url.href.startsWith(`${h.url}/`))
     const answer = hub && answerMockHub(hub, url.pathname, url.searchParams)
     if (!answer) throw new TypeError('Failed to fetch')
+    if (answer.bytes !== undefined) {
+      return new Response(answer.bytes as BodyInit, { status: answer.status, headers: { 'content-type': 'application/octet-stream' } })
+    }
     if (answer.text !== undefined) {
       return new Response(answer.text, { status: answer.status, headers: { 'content-type': 'text/plain' } })
     }

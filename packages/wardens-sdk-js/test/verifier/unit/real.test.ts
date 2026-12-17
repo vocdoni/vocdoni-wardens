@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import {
+  InvalidInputError,
   RECEIPT_PARAMS_MISMATCH,
+  VerificationError,
   WardensSDK,
   isReceiptParamsMismatch,
   type Progress,
@@ -12,7 +14,7 @@ import { COUNTED_AT, SUPERSEDED_AT, httpHub, verifiedHandler } from '../../helpe
 import { realRuntime } from '../../helpers/organizerHub';
 import { u64le } from '../../helpers/signRequests';
 import { REAL } from '../../helpers/runtimeEnv';
-import { VERIFIED } from '../../helpers/verifiedFixture';
+import { VERIFIED, electionPath, flip } from '../../helpers/verifiedFixture';
 
 const ID = VERIFIED.electionId;
 const receiptOf = (pkgDigest: string, paramsHex = VERIFIED.paramsHex): Receipt => ({
@@ -173,6 +175,57 @@ describe.skipIf(!REAL)('verification on the real WASM over a recorded verified e
     expect(result.report?.tally).toEqual(result.tally?.map(String));
     expect(result.tally?.map(String)).toEqual(VERIFIED.tally);
     expect(result.fieldTally?.length).toBeGreaterThan(result.tally?.length ?? 0);
+  });
+
+  it('decodes the lane tally into the ballot fields of the policy (R38)', async () => {
+    const report = await sdk.verifyElection(ID);
+    const policy = await sdk.verifier.describePolicy(ID);
+    expect(policy).toMatchObject({ electionId: ID, paramsDigest: report.paramsDigest });
+    expect(policy?.packing.lanes).toBe(VERIFIED.tally.length);
+    expect(typeof policy?.mode.maxValue).toBe('bigint');
+
+    // The same sums as the decode bound to the authenticated key set.
+    const result = await sdk.waitForResult(ID);
+    const fields = result.fieldTally?.map(String);
+    expect(fields).toHaveLength(policy?.mode.numFields ?? 0);
+    const reported = await sdk.verifier.decodeTally(ID, VERIFIED.tally);
+    expect(reported).toEqual({ fields, policy, authenticated: false });
+    const bound = await sdk.verifier.decodeTally(ID, report.tally ?? [], {
+      paramsDigest: report.paramsDigest ?? '',
+    });
+    expect(bound).toEqual({ fields, policy, authenticated: true });
+
+    // A policy of other params than the trusted ones decodes nothing.
+    await expect(
+      sdk.verifier.decodeTally(ID, VERIFIED.tally, { paramsDigest: '00'.repeat(32) })
+    ).rejects.toMatchObject({ reason: 'policy_mismatch' });
+    // Lanes of another shape are refused in WASM, never cut.
+    await expect(sdk.verifier.decodeTally(ID, [...VERIFIED.tally, '1'])).rejects.toBeInstanceOf(
+      InvalidInputError
+    );
+    // An election without a policy has none to decode with.
+    const other = 'ab'.repeat(32);
+    await expect(sdk.verifier.describePolicy(other)).resolves.toBeNull();
+    await expect(sdk.verifier.decodeTally(other, ['1'])).resolves.toBeNull();
+  });
+
+  it('refuses a policy that does not decode strictly', async () => {
+    const path = `${electionPath}/policy`;
+    const tampered = await httpHub(req => {
+      const answer = verifiedHandler(req);
+      const body = answer?.body;
+      return req.path === path && body instanceof Uint8Array
+        ? { body: flip(body, body.length - 1) }
+        : answer;
+    });
+    const lying = new WardensSDK({ hubUrl: tampered.url, runtime });
+    await lying.init();
+    await expect(lying.verifier.describePolicy(ID)).rejects.toBeInstanceOf(VerificationError);
+    await expect(lying.verifier.decodeTally(ID, VERIFIED.tally)).rejects.toBeInstanceOf(
+      VerificationError
+    );
+    await lying.destroy();
+    await tampered.close();
   });
 
   it('returns a cancelled report when the run is aborted', async () => {

@@ -25,7 +25,7 @@ console.log(report.verdict, report.state, report.tally);
 |---|---|
 | `verdict` | `verified`, `refuted`, `incomplete`, `notClosed` or `cancelled` (below) |
 | `state` | `finished`, or `failed_inconsistent` when the check proved that the election failed. Read it: a `verified` failure is a verified outcome without a tally. |
-| `tally` | Decimal strings, computed by the check: per field for a stock election, per packed lane for a verified one (`organizer.waitForResult` decodes lanes into fields) |
+| `tally` | Decimal strings, computed by the check: per field for a stock election, per packed lane for a verified one ([decoded below](#the-fields-of-a-verified-election)) |
 | `verifiedElection` | Whether the authenticated params say the election is verified |
 | `consistency`, `partials`, `excludedCount` | What the check found about the sums and the exclusions |
 | `checkKind` | `full`, `fullWithProofs` or `light` |
@@ -46,6 +46,24 @@ A report belongs to the run that produced it. Do not show it next to another hub
 | `cancelled` | The `signal` was aborted. |
 
 `checkBallotProofs: true` also checks every ballot's validity proof of a verified election. It is much slower and has a lower size limit.
+
+## The fields of a verified election
+
+A verified election packs the ballot's fields into lanes: `numFields` and `maxValue` in its params, and every tally, are the lanes'. The policy file the hub serves states the real fields and rules. `decodeTally` unpacks a lane tally with it, in WASM:
+
+```typescript
+const report = await sdk.verifyElection(electionId);
+if (report.verdict === 'verified' && report.verifiedElection && report.tally && report.paramsDigest) {
+  const decoded = await sdk.verifier.decodeTally(electionId, report.tally, {
+    paramsDigest: report.paramsDigest,
+  });
+  console.log(decoded?.fields, decoded?.policy.mode.numFields, decoded?.authenticated);
+}
+```
+
+A policy binds exactly one set of params, the ones `paramsDigest` names. Given a report's `paramsDigest`, `decodeTally` throws `VerificationError` unless the policy is of those params, so the fields are as trusted as the report (after a self-consistency run, that is the hub's word). Without it, as for a tally read from `sdk.api`, the result has `authenticated: false`: reported by the hub. It resolves with `null` when the hub serves no policy, as for a stock election.
+
+`sdk.verifier.describePolicy(electionId)` gives the policy alone, as the hub serves it: `mode` (the number of fields, the value range, unique values, the cost exponent and sum bounds, weighting), `maxWeight`, the `packing` and the `paramsDigest` to compare.
 
 ## Checking a receipt
 

@@ -13,6 +13,16 @@ Two kinds of information are on screen, and the UI keeps them apart:
 - **Reported by the hub.** Every list, figure and status comes from the hub's JSON API as it is. A hub can show anything. These sections carry a "Reported by the hub" label.
 - **Checked by the verifier.** "Verify this election" and "Check a receipt" download the election's data and check it in a Web Worker: the log chain, the wardens' custody certificates, each ballot's eligibility, the exclusions and the tally. The verdict is `verified`, `refuted`, `incomplete`, `not closed yet` or `cancelled`, and it belongs to that one run. A receipt whose election parameters are not the ones the trusted wardens and the organizer signed is shown as "This receipt does not match the election's signed parameters", in the warning colour: receipts are unsigned, so it says nothing against the hub: changing the hub, the election, the trusted list or the proof option removes it.
 
+### Verified elections: fields and lanes
+
+A verified election packs its ballot's fields into lanes: the `numFields` and `maxValue` of its signed parameters, the partial sums and every tally are the lanes'. The explorer shows the ballot instead. It reads the election's policy from the hub (`GET /v1/elections/{id}/policy`) and decodes the lanes in WASM (`sdk.verifier.decodeTally`, `sdk.verifier.describePolicy`):
+
+- The Result section decodes the published tally with the hub's policy and says so: it is the hub's word.
+- A check's report decodes its own tally only with a policy of the parameters the check authenticated.
+- Parameters show the ballot's fields, value range and rules from the policy, and the signed numbers as "Packed lanes" and "Lane maximum".
+
+The packed lanes stay one click away. If the policy cannot be read or does not decode, the lanes are shown and named as lanes.
+
 ### The trust anchor
 
 A check needs to know which wardens are genuine. That is the **trusted-wardens list**: one `<SLH-DSA public key hex> <name>` per line, the same file the wardens and the Rust SDK use. Where it comes from decides what a pass is worth:

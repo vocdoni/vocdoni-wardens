@@ -44,8 +44,8 @@ use wardens_sdk_wasm::{
     Error, KeySet, Kind, PendingBallot, Policy, TrustedSet, ballot_prepare,
     ballot_prepare_verified, ballot_prepare_with, batch_certified, cast_at, cast_at_behind,
     census_weight, credential_assemble, credential_open, credential_signing, credential_verify,
-    envelope_describe, key_from_seed, keyset_open, policy_open, submit_request, submit_response,
-    trusted_parse, verify_rejection,
+    envelope_describe, key_from_seed, keyset_open, policy_open, policy_view, submit_request,
+    submit_response, trusted_parse, verify_rejection,
 };
 
 const START: u64 = 1_000;
@@ -488,6 +488,39 @@ fn verified_ballots_pass_admission_with_the_stark_validator() {
         assert_eq!(pd["maxWeight"], "4");
         assert_eq!(pd["mode"]["numFields"], 3);
     }
+}
+
+#[test]
+fn a_policy_is_described_and_decodes_a_lane_tally_without_a_key_set() {
+    let f = fx(Shape::VerifiedCensus);
+    let bytes = f.policy.clone().unwrap();
+    let stark = StarkElectionParams::decode(&bytes).unwrap();
+    let opened = policy_open(&bytes, &f.open()).unwrap();
+    let d = parse(&policy_view(&bytes, None).unwrap());
+    assert_eq!(d["fieldTally"], serde_json::Value::Null);
+    assert_eq!(d["paramsDigest"], hex(f.params().digest()));
+    assert_eq!(d["mode"]["numFields"], 3);
+    // Everything else is what the bound policy says of itself.
+    let mut same = d.clone();
+    same.as_object_mut().unwrap().remove("fieldTally");
+    assert_eq!(same, parse(&opened.describe().unwrap()));
+
+    let lanes = (stark.packing()).pack(&stark.mode, &[1, 2, 3], 1).unwrap();
+    let d = parse(&policy_view(&bytes, Some(lanes.clone())).unwrap());
+    assert_eq!(d["fieldTally"], json!(["1", "2", "3"]));
+    assert_eq!(opened.decode_tally(lanes.clone()).unwrap(), vec![1, 2, 3]);
+    // A lane tally of another shape is refused, never truncated; so are other bytes.
+    let mut long = lanes;
+    long.push(0);
+    assert_err(policy_view(&bytes, Some(long)), Kind::InvalidInput, "tally");
+    let mut b = bytes.clone();
+    b[bytes.len() - 1] ^= 1;
+    assert_err(policy_view(&b, None), Kind::Verification, "policy");
+    assert_err(
+        policy_view(&vec![0; MAX_POLICY_LEN + 1], None),
+        Kind::Verification,
+        "policy",
+    );
 }
 
 #[test]

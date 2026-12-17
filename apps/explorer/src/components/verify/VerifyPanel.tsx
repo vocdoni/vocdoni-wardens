@@ -1,7 +1,7 @@
 import { Box, Button, Checkbox, Stack, Text } from '@chakra-ui/react'
 import { useMemo, useState } from 'react'
 import { LuShieldCheck } from 'react-icons/lu'
-import { useResult, useVerificationPlan } from '~api/hooks'
+import { useReportFields, useResult, useVerificationPlan } from '~api/hooks'
 import { Notice } from '~components/shared/Notice'
 import { PageSection } from '~components/shared/PageSection'
 import { PlanNote, RunProgress, TrustBlock } from '~components/verify/RunParts'
@@ -35,6 +35,7 @@ export const VerifyPanel = ({ election }: { election: ElectionDetail }) => {
   const { state, start, cancel } = useVerification(useMemo(() => (key ? [key] : []), [key]))
   const plan = useVerificationPlan(electionId, checkBallotProofs, true)
   const hubResult = useResult(electionId, state.status === 'done')
+  const fields = useReportFields(state.status === 'done' ? state.report : undefined)
 
   const run = () => {
     if (!key) return
@@ -112,7 +113,7 @@ export const VerifyPanel = ({ election }: { election: ElectionDetail }) => {
 
         {state.status === 'done' && (
           <Box borderTop='1px solid' borderColor='border' pt={4}>
-            <ReportView report={state.report} hubTally={hubResult.data ? hubResult.data.tally : undefined} />
+            <ReportView report={state.report} fields={fields} hubTally={hubResult.data ? hubResult.data.tally : undefined} />
           </Box>
         )}
 

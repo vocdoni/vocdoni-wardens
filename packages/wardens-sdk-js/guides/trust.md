@@ -27,6 +27,7 @@ Take the list from the election's organizer or from the wardens themselves, over
 | `buildBallot`, `submitBallot`, `castBallot` | The list. The key set, the policy and the census weight are checked first, and the batch's custody certificate after. |
 | `getBallotStatus`, `watchBallotStatus`, `waitForBallotStatus` | The list, to check the custody certificate of a logged ballot. `certify: false` skips the check and the list. |
 | `verifyElection`, `checkReceipt` | The list. `verifyElection` alone may run a self-consistency check without one. |
+| `describePolicy`, `decodeTally` | None: the hub's policy, decoded. `decodeTally` with a verified report's `paramsDigest` accepts only a policy of those params. |
 | `waitForResult` | The list only with `verify` (and for the decoded `fieldTally`). Otherwise the result is the hub's statement. |
 | `closeElection`, `extendTallyDeadline`, `watchElection` | None. They trust no warden. |
 | `sdk.csp`, `LocalSigner`, `checkSignRequest`, `parseReceipt` | None. |

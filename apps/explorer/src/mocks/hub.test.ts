@@ -4,7 +4,8 @@ import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { MOCK_HUBS, mockElection, pkgDigestAt } from '~mocks/fixtures'
+import { MOCK_HUBS, mockElection, mockPolicyElection, pkgDigestAt } from '~mocks/fixtures'
+import { answerMockHub } from '~mocks/hub'
 import { installMockHubs } from '~mocks/install'
 
 const [stock, verified] = MOCK_HUBS
@@ -25,6 +26,21 @@ describe('mock hubs, read through the SDK', () => {
     const verifiedInfo = await new WardensSDK({ hubUrl: verified.url }).api.info()
     expect(verifiedInfo.verified).toBe(true)
     expect(ELECTION_STATES.every((state) => stateCount(verifiedInfo, state) > 0)).toBe(true)
+  })
+
+  it('serves a verified election’s policy file, and none for a stock one or one that lost it', () => {
+    const policyOf = (hub: typeof stock, key: string) =>
+      answerMockHub(hub, `/v1/elections/${mockElection(hub, key).electionId}/policy`, new URLSearchParams())
+    const main = mockElection(verified, 'main')
+    const served = policyOf(verified, 'main')
+    expect(served?.status).toBe(200)
+    expect(mockPolicyElection(served?.bytes as Uint8Array)).toBe(main)
+    // The lanes pack more fields than there are lanes: the result page has something to decode.
+    expect(main.fieldTally?.length).toBe(main.policy?.mode.numFields)
+    expect(main.tally?.length).toBe(main.policy?.packing.lanes)
+    expect(main.numFields).toBe(main.policy?.packing.lanes)
+    expect(policyOf(verified, 'many-proofs')?.status).toBe(404)
+    expect(policyOf(stock, 'main')?.status).toBe(404)
   })
 
   it('serves superseded, excluded and counted ballots, complaints and an exact u64', async () => {

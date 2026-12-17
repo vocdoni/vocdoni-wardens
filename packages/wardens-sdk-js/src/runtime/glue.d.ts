@@ -166,6 +166,7 @@ export function keyset_open(
   expected_organizer?: Uint8Array | null
 ): KeySet;
 export function policy_open(bytes: Uint8Array, keys: KeySet): Policy;
+export function policy_view(bytes: Uint8Array, lanes?: BigUint64Array | null): string;
 export function census_weight(
   census_response: Uint8Array,
   keys: KeySet,

@@ -112,6 +112,8 @@ const CALLS: Record<string, Call> = {
   'verifyElection selfConsistency': sdk => sdk.verifyElection(ID, { selfConsistency: true }),
   'verifier.checkReceipt': sdk => sdk.verifier.checkReceipt(RECEIPT),
   checkReceipt: sdk => sdk.checkReceipt(RECEIPT),
+  'verifier.describePolicy': sdk => sdk.verifier.describePolicy(ID),
+  'verifier.decodeTally': sdk => sdk.verifier.decodeTally(ID, VERIFIED.tally),
   'csp.issueCredential': (sdk, fx) =>
     sdk.csp.issueCredential({ electionId: ID, voterId: fx.voterId }),
   'csp.verifyCredential': (sdk, fx) =>
@@ -253,6 +255,9 @@ describe.skipIf(!REAL)('the trust table over the whole facade (SDK spec §3, AC5
     ],
     'verifier.checkReceipt': ['missing', 'not_initialized', 'refuted/user', 'verified/user'],
     checkReceipt: ['missing', 'not_initialized', 'refuted/user', 'verified/user'],
+    // No list: what they return is the hub's word until its paramsDigest is compared.
+    'verifier.describePolicy': ['ok', 'not_initialized', 'ok', 'ok'],
+    'verifier.decodeTally': ['ok', 'not_initialized', 'ok', 'ok'],
     'csp.issueCredential': ['ok', 'not_initialized', 'ok', 'ok'],
     'csp.verifyCredential': ['ok', 'not_initialized', 'ok', 'ok'],
   };
@@ -280,10 +285,12 @@ describe.skipIf(!REAL)('the trust table over the whole facade (SDK spec §3, AC5
         watchBallotStatus: true,
         waitForBallotStatus: true,
       } satisfies Record<keyof VoterServiceApi, true>,
-      verifier: { verifyElection: true, checkReceipt: true } satisfies Record<
-        keyof VerifierService,
-        true
-      >,
+      verifier: {
+        verifyElection: true,
+        checkReceipt: true,
+        describePolicy: true,
+        decodeTally: true,
+      } satisfies Record<keyof VerifierService, true>,
       csp: { issueCredential: true, verifyCredential: true } satisfies Record<
         keyof CspIssuer,
         true

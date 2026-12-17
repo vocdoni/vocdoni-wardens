@@ -60,9 +60,16 @@ export interface PolicyJson {
   sha256: string;
   policyDigest: string;
   rulesDigest: string;
+  /** Digest of the params the policy is of. */
+  paramsDigest: string;
   maxWeight: string;
   mode: BallotModeJson;
   packing: { bits: number; slots: number; lanes: number };
+}
+/** `JSON.parse(policy_view(bytes, lanes))`: the policy as its bytes state it, bound to no
+ * key set, with the per-field sums of `lanes` (decimal strings) when given. */
+export interface PolicyViewJson extends PolicyJson {
+  fieldTally: string[] | null;
 }
 /** `JSON.parse(pending.signing())`: the ballot `SignRequest` but `publicPackage`, which is
  * `pending.public_package()`. `body` and `message` are lowercase hex. */
@@ -289,9 +296,66 @@ struct PolicyJson<'a> {
     sha256: &'a str,
     policy_digest: String,
     rules_digest: String,
+    params_digest: String,
     max_weight: String,
     mode: ModeJson,
     packing: PackingJson,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PolicyViewJson<'a> {
+    #[serde(flatten)]
+    policy: PolicyJson<'a>,
+    field_tally: Option<Vec<String>>,
+}
+
+fn policy_json<'a>(s: &StarkElectionParams, sha256: &'a str) -> PolicyJson<'a> {
+    let (m, k) = (&s.mode, s.packing());
+    PolicyJson {
+        election_id: hex::encode(s.wardens.election_id),
+        sha256,
+        policy_digest: hex::encode(s.digest()),
+        rules_digest: hex::encode(s.rules_digest()),
+        params_digest: hex::encode(s.wardens.digest()),
+        max_weight: s.max_weight.to_string(),
+        mode: ModeJson {
+            num_fields: m.num_fields,
+            min_value: m.min_value.to_string(),
+            max_value: m.max_value.to_string(),
+            unique_values: m.unique_values,
+            cost_exponent: m.cost_exponent,
+            max_value_sum: m.max_value_sum.to_string(),
+            min_value_sum: m.min_value_sum.to_string(),
+            cost_from_weight: m.cost_from_weight,
+            weighted: m.weighted,
+        },
+        packing: PackingJson {
+            bits: k.bits,
+            slots: k.slots,
+            lanes: k.lanes,
+        },
+    }
+}
+
+fn decode_lanes(s: &StarkElectionParams, lanes: &[u64]) -> Result<Vec<u64>, Error> {
+    (s.packing().decode_tally(s.mode.num_fields, lanes))
+        .map_err(|e| Error::invalid("tally", e.to_string()))
+}
+
+/// [`PolicyViewJson`] of policy `bytes` alone, strictly decoded, with the per-field sums of
+/// `lanes` when given. Nothing is authenticated here: the policy binds only the params that
+/// `paramsDigest` names, which the caller compares with a digest it trusts.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn policy_view(bytes: &[u8], lanes: Option<Vec<u64>>) -> Result<String, Error> {
+    let s =
+        StarkElectionParams::decode(bytes).map_err(|e| verification("policy", e.to_string()))?;
+    let sums = lanes.map(|l| decode_lanes(&s, &l)).transpose()?;
+    let sha256 = hex::encode(Sha256::digest(bytes));
+    json(&PolicyViewJson {
+        policy: policy_json(&s, &sha256),
+        field_tally: sums.map(|v| v.iter().map(u64::to_string).collect()),
+    })
 }
 
 /// Opens policy `bytes` for `keys`: at most `MAX_POLICY_LEN` bytes, strictly decoded (which
@@ -329,38 +393,12 @@ pub fn policy_open(bytes: &[u8], keys: &KeySet) -> Result<Policy, Error> {
 impl Policy {
     /// [`PolicyJson`].
     pub fn describe(&self) -> Result<String, Error> {
-        let s = self.circuit.params();
-        let (m, k) = (&s.mode, s.packing());
-        json(&PolicyJson {
-            election_id: hex::encode(s.wardens.election_id),
-            sha256: &self.sha256,
-            policy_digest: hex::encode(s.digest()),
-            rules_digest: hex::encode(s.rules_digest()),
-            max_weight: s.max_weight.to_string(),
-            mode: ModeJson {
-                num_fields: m.num_fields,
-                min_value: m.min_value.to_string(),
-                max_value: m.max_value.to_string(),
-                unique_values: m.unique_values,
-                cost_exponent: m.cost_exponent,
-                max_value_sum: m.max_value_sum.to_string(),
-                min_value_sum: m.min_value_sum.to_string(),
-                cost_from_weight: m.cost_from_weight,
-                weighted: m.weighted,
-            },
-            packing: PackingJson {
-                bits: k.bits,
-                slots: k.slots,
-                lanes: k.lanes,
-            },
-        })
+        json(&policy_json(self.circuit.params(), &self.sha256))
     }
 
     /// The per-field sums of a lane tally (`Packing::decode_tally`).
     pub fn decode_tally(&self, lanes: Vec<u64>) -> Result<Vec<u64>, Error> {
-        let s = self.circuit.params();
-        (s.packing().decode_tally(s.mode.num_fields, &lanes))
-            .map_err(|e| Error::invalid("tally", e.to_string()))
+        decode_lanes(self.circuit.params(), &lanes)
     }
 }
 

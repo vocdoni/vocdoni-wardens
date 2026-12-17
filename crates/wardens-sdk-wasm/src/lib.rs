@@ -57,7 +57,7 @@ pub use voter::envelope_ciphertexts;
 pub use voter::{
     KeySet, PendingBallot, Policy, ballot_prepare, ballot_prepare_verified, ballot_prepare_with,
     batch_certified, cast_at, cast_at_behind, census_weight, credential_open, envelope_describe,
-    keyset_open, policy_open, submit_request, submit_response, verify_rejection,
+    keyset_open, policy_open, policy_view, submit_request, submit_response, verify_rejection,
 };
 
 // Verifier: the whole-election check and the light receipt check, with their JSON report.

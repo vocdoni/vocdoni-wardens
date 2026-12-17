@@ -93,6 +93,21 @@ export const tallyIn = async (page: Page, label: string) => {
   return values.evaluateAll((nodes) => nodes.map((n) => (n as HTMLElement).dataset.value))
 }
 
+/**
+ * A verified election's tally as shown under `label`: decoded into ballot fields, with the packed
+ * lanes in a collapsed detail. `authenticated` is whether a check, not the hub, vouches for it.
+ */
+export const decodedTallyIn = async (page: Page, label: string, lanesLabel: string) => {
+  const box = page.getByTestId('tally-decoded').filter({ has: page.getByLabel(label) })
+  await expect(box).toBeVisible()
+  await expect(box.getByLabel(label)).toHaveAttribute('data-tally-unit', 'field')
+  const fields = await tallyIn(page, label)
+  await box.getByRole('button', { name: /^Packed lanes/ }).click()
+  await expect(box.getByLabel(lanesLabel)).toHaveAttribute('data-tally-unit', 'lane')
+  const lanes = await tallyIn(page, lanesLabel)
+  return { fields, lanes, authenticated: (await box.getAttribute('data-authenticated')) === 'true' }
+}
+
 /** The links to the batches listed on an election page, once the table has loaded. */
 export const batchLinks = async (page: Page) => {
   const links = page.getByRole('table', { name: 'Batches' }).getByRole('link')

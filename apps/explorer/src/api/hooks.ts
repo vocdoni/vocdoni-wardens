@@ -1,7 +1,13 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { ExplorerApiError, InvalidInputError, parseSearchQuery, planVerification } from '@vocdoni/wardens-sdk'
+import {
+  ExplorerApiError,
+  InvalidInputError,
+  VerificationError,
+  parseSearchQuery,
+  planVerification,
+} from '@vocdoni/wardens-sdk'
 import { useHub } from '~contexts/HubContext'
-import type { ElectionState } from '~types/api'
+import type { BallotPolicy, ElectionState, VerificationReport } from '~types/api'
 
 /** The explorer polls: the hub pushes nothing. Final elections are not polled. */
 export const POLL_MS = 10_000
@@ -10,7 +16,7 @@ const isFinal = (state?: ElectionState) => state === 'finished' || state === 'fa
 
 // A 4xx is the hub's answer, not a transient failure; the SDK already retried busy answers.
 const retry = (count: number, err: unknown) =>
-  !(err instanceof ExplorerApiError || err instanceof InvalidInputError) && count < 1
+  !(err instanceof ExplorerApiError || err instanceof InvalidInputError || err instanceof VerificationError) && count < 1
 
 export const useInfo = () => {
   const { hubUrl, sdk } = useHub()
@@ -151,3 +157,71 @@ export const useVerificationPlan = (electionId: string, checkBallotProofs: boole
     retry,
   })
 }
+
+/** A verified election's policy as the hub serves it, decoded in WASM; `null` when it serves none. */
+export const usePolicy = (electionId: string, enabled: boolean) => {
+  const { hubUrl, sdk } = useHub()
+  return useQuery({
+    queryKey: [hubUrl, 'policy', electionId],
+    queryFn: async ({ signal }) => {
+      await sdk.init()
+      return sdk.verifier.describePolicy(electionId, { signal })
+    },
+    enabled,
+    staleTime: Infinity,
+    retry,
+  })
+}
+
+/** A tally as the ballot's fields. A verified election's tally is in packed lanes until decoded. */
+export type FieldTally =
+  /** A stock election: the tally is per field already. */
+  | { status: 'plain' }
+  | { status: 'loading' }
+  | { status: 'decoded'; fields: string[]; policy: BallotPolicy; authenticated: boolean }
+  /** No policy, or one that does not decode: only the lanes can be shown. */
+  | { status: 'unavailable'; reason: string }
+
+const undecoded = (err: unknown): string =>
+  err instanceof VerificationError && err.reason === 'policy_mismatch'
+    ? 'the policy this hub serves is not of the parameters the check authenticated'
+    : err instanceof VerificationError || err instanceof InvalidInputError
+      ? 'the policy this hub serves does not decode this tally'
+      : 'the ballot policy could not be read from this hub'
+
+/**
+ * Decodes a verified election's lane tally into its ballot fields, in WASM, with the hub's
+ * policy. `paramsDigest` is a report's: the policy must then be of the params the check read.
+ */
+export const useFieldTally = (
+  electionId: string,
+  lanes: string[] | null | undefined,
+  verified: boolean,
+  paramsDigest?: string | null
+): FieldTally => {
+  const { hubUrl, sdk } = useHub()
+  const q = useQuery({
+    queryKey: [hubUrl, 'field-tally', electionId, lanes, paramsDigest ?? null],
+    queryFn: async ({ signal }) => {
+      await sdk.init()
+      return sdk.verifier.decodeTally(electionId, lanes as string[], { paramsDigest: paramsDigest ?? undefined, signal })
+    },
+    enabled: verified && Array.isArray(lanes),
+    staleTime: Infinity,
+    retry,
+  })
+  if (!verified) return { status: 'plain' }
+  if (q.isError) return { status: 'unavailable', reason: undecoded(q.error) }
+  if (q.data === undefined) return { status: 'loading' }
+  if (q.data === null) return { status: 'unavailable', reason: 'this hub serves no ballot policy for the election' }
+  return { status: 'decoded', ...q.data }
+}
+
+/** A report's tally as ballot fields: only a tally the check proved, with the policy of the params it read. */
+export const useReportFields = (report: VerificationReport | undefined): FieldTally =>
+  useFieldTally(
+    report?.electionId ?? '',
+    report?.verdict === 'verified' ? report.tally : null,
+    report?.verifiedElection === true,
+    report?.paramsDigest
+  )

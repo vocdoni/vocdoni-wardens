@@ -15,6 +15,23 @@ export type Coord = readonly [batchNo: number, position: number]
 /** What the mock verifier answers for an election, whatever its state says. */
 export type MockVerifierOutcome = 'refuted' | 'incomplete' | 'trap'
 
+/** A verified election's policy as the mock's `policy_view` describes it (u64 values as decimal strings). */
+export interface MockPolicy {
+  maxWeight: string
+  mode: {
+    numFields: number
+    minValue: string
+    maxValue: string
+    uniqueValues: boolean
+    costExponent: number
+    maxValueSum: string
+    minValueSum: string
+    costFromWeight: boolean
+    weighted: boolean
+  }
+  packing: { bits: number; slots: number; lanes: number }
+}
+
 export interface MockElection {
   key: string
   electionId: string
@@ -25,8 +42,13 @@ export interface MockElection {
   nu: number
   theta: number
   quorumQ: number
+  /** The ballot's fields for a stock election, the packed lanes for a verified one. */
   numFields: number
   maxValue: string
+  /** Served at `/v1/elections/{id}/policy`; `null`: stock, or a verified election whose hub lost it. */
+  policy: MockPolicy | null
+  /** What `tally` (the lanes) decodes to with `policy`. */
+  fieldTally: string[] | null
   start: string
   end: string
   /** Packages per batch; `uniform` describes elections too large to list. */
@@ -71,6 +93,23 @@ const wardensOf = (hub: string, offline: number[] = []): MockWarden[] =>
 
 const at = (minutesAgo: number) => new Date(Date.UTC(2026, 11, 16, 12, 0, 0) - minutesAgo * 60_000).toISOString().replace('.000Z', 'Z')
 
+/** Five fields of 0 to 3, weighted, three to a lane of 20-bit slots: two lanes. */
+const MOCK_POLICY: MockPolicy = {
+  maxWeight: '4',
+  mode: {
+    numFields: 5,
+    minValue: '0',
+    maxValue: '3',
+    uniqueValues: false,
+    costExponent: 1,
+    maxValueSum: '6',
+    minValueSum: '1',
+    costFromWeight: false,
+    weighted: true,
+  },
+  packing: { bits: 20, slots: 3, lanes: 2 },
+}
+
 const election = (hub: string, key: string, over: Partial<MockElection>): MockElection => ({
   key: `${hub}/${key}`,
   electionId: mockHex(`${hub}/election/${key}`),
@@ -82,7 +121,9 @@ const election = (hub: string, key: string, over: Partial<MockElection>): MockEl
   theta: 2,
   quorumQ: 2,
   numFields: 2,
-  maxValue: '1',
+  maxValue: hub === 'verified' ? '13194152456204' : '1',
+  policy: hub === 'verified' ? MOCK_POLICY : null,
+  fieldTally: null,
   start: at(600),
   end: at(540),
   batches: [],
@@ -209,14 +250,18 @@ const verifiedElections = (): MockElection[] => {
       ],
       quarantined: [mockHex('verified/main/quarantined')],
       rejected: [{ pkgDigest: mockHex('verified/main/rejected'), rejectedBy: 1 }],
-      tally: ['4', '3'],
+      // Lanes: 4 + 3·2^20 + 0·2^40 and 5 + 2·2^20.
+      tally: ['3145732', '2097157'],
+      fieldTally: ['4', '3', '0', '5', '2'],
       consistency: 'consistent',
-      partials: agree(['4', '3']),
+      partials: agree(['3145732', '2097157']),
       freeze: { ready: [1, 2, 3], acks: [1, 2, 3] },
       start: at(420),
       end: at(360),
     }),
     e('many-proofs', {
+      // Its policy is not served: the tally can only be shown as lanes.
+      policy: null,
       batches: { count: 30, k: 100 },
       tally: ['1702', '1298'],
       consistency: 'no_cross_check',
@@ -247,6 +292,18 @@ export const mockTrustedList = (hub: MockHub) =>
   `# trusted wardens of the mock ${hub.name.toLowerCase()}\n` +
   hub.wardens.map((w) => `${w.slhPk} ${w.displayName}`).join('\n') +
   '\n'
+
+const POLICY_PREFIX = 'mock-policy:'
+/** The mock's policy file: not a real policy, only a name the mock `policy_view` resolves. */
+export const mockPolicyBytes = (e: MockElection) => new TextEncoder().encode(`${POLICY_PREFIX}${e.electionId}`)
+/** The election whose policy `bytes` are, if any. */
+export const mockPolicyElection = (bytes: Uint8Array): MockElection | undefined => {
+  const text = new TextDecoder().decode(bytes)
+  if (!text.startsWith(POLICY_PREFIX)) return undefined
+  const id = text.slice(POLICY_PREFIX.length)
+  return MOCK_HUBS.flatMap((h) => h.elections).find((e) => e.electionId === id && e.policy !== null)
+}
+export const mockParamsDigest = (e: MockElection) => mockHex(`${e.key}/params-digest`)
 
 /** Where the mock serves each hub's trusted list, as an operator would. */
 export const mockTrustedListUrl = (hub: MockHub) => `${hub.url}/mock/trusted.txt`

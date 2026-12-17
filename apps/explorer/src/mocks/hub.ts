@@ -8,6 +8,7 @@ import {
   findBallot,
   logHeadAt,
   mockHex,
+  mockPolicyBytes,
   mockTrustedList,
   paramsHexOf,
   pkgDigestAt,
@@ -36,6 +37,8 @@ export interface MockAnswer {
   body: unknown
   /** Plain text instead of JSON (the trusted list). */
   text?: string
+  /** Bytes instead of JSON (a `/v1` route). */
+  bytes?: Uint8Array
 }
 
 const ok = <T>(body: T): MockAnswer => ({ status: 200, body })
@@ -310,6 +313,12 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
 /** Answers a GET of `path` (with its query) on a mock hub, or `undefined` for a path it does not serve. */
 export const answerMockHub = (hub: MockHub, path: string, params: URLSearchParams): MockAnswer | undefined => {
   if (path === '/mock/trusted.txt') return { status: 200, body: null, text: mockTrustedList(hub) }
+  // The one `/v1` route the explorer reads itself: a verified election's policy file.
+  const policy = /^\/v1\/elections\/([0-9a-f]{64})\/policy$/.exec(path)
+  if (policy) {
+    const found = hub.elections.find((e) => e.electionId === policy[1] && e.policy !== null)
+    return found ? { status: 200, body: null, bytes: mockPolicyBytes(found) } : { status: 404, body: null, text: 'not found' }
+  }
   if (!path.startsWith('/explorer/v1/')) return undefined
   try {
     return route(hub, path.slice('/explorer/v1/'.length).split('/'), params)
