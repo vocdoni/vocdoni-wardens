@@ -74,6 +74,8 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [13.2 Signals, timeouts and versions](#132-signals-timeouts-and-versions)
   - [13.3 Verified binaries and policy files](#133-verified-binaries-and-policy-files)
   - [13.4 Sizing under load](#134-sizing-under-load)
+  - [13.5 Explorer API](#135-explorer-api)
+  - [13.6 Command-line verifier and Docker test network](#136-command-line-verifier-and-docker-test-network)
 - [14. Costs and benchmarks](#14-costs-and-benchmarks)
   - [14.1 Sizes](#141-sizes)
   - [14.2 Lattice code](#142-lattice-code)
@@ -85,6 +87,7 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [15.4 Secrets and backups](#154-secrets-and-backups)
   - [15.5 Limits](#155-limits)
   - [15.6 Limits of the proofs and the verified binaries](#156-limits-of-the-proofs-and-the-verified-binaries)
+    - [TypeScript SDK](#typescript-sdk)
 - [16. Building a voting protocol on it](#16-building-a-voting-protocol-on-it)
 - [17. Relation to DAVINCI](#17-relation-to-davinci)
 
@@ -148,6 +151,10 @@ contract](#151-security-contract) states what is and is not claimed.
 | `wardens-complaint` | Proven complaints: a zero-knowledge proof of a seed claim or a malformed claim about warden `i`'s ML-KEM-768 decapsulation of a package's ciphertext, revealing nothing else, with the native ML-KEM reference and its ml-kem 0.3.7 differentials and the Keccak table. `wardens_complaint::wardens` implements the `ComplaintProver` and `ComplaintVerifier` traits with it. `README.md` has the relation, the constraints and the numbers. Binary `complaint-bench`. |
 | `wardens-wasm` | The wasm-bindgen entry `prove(policy, package, witness, weight)`, its timed variant, `lattice_kat()` and the harnesses (`run.mjs`, `kat.mjs`, examples `fixture`, `native`, `verify`). The wasm library is `ballot_stark_wasm`. |
 | `wardens-verified` | The production binaries `wardens-hub-verified` and `warden-verified`: the stock hub and warden with the `StarkValidator` and the complaint proof always injected, and election policies loaded from a directory ([Verified binaries and policy files](#133-verified-binaries-and-policy-files)). |
+| `wardens-sdk-wasm` | The SDK's verifier and client exports for WebAssembly and native use: keys, decoders, organizer and voter operations, the whole-election verifier and the light receipt check. The TypeScript SDK loads it. |
+| `wardens-cli` | `wardens-cli verify election` and `verify receipt`, the native verifier ([Command-line verifier](#136-command-line-verifier-and-docker-test-network)). |
+| `packages/wardens-sdk-js` | `@vocdoni/wardens-sdk`, the TypeScript SDK ([TypeScript SDK](#typescript-sdk)). |
+| `apps/explorer` | The web explorer: a static single-page app over the explorer API that re-checks elections and receipts in the browser. |
 | `wardens-e2e-verified` | End-to-end tests of verified elections (`verified.rs`): a weighted census, a real hub and five warden nodes in one process, forged envelopes, aggregate openings, proven complaints and voter receipts. |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 with only the Poseidon files removed (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). |
 | `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md` (`UPSTREAM.md`, checked by `scripts/check-vendor.sh`). Proofs are byte-identical with and without it. |
@@ -2077,12 +2084,14 @@ Both binaries stop gracefully on SIGINT or SIGTERM. While the hub stops, request
 `Unavailable` with `Retry-After: 1`, which the SDK retries. The hub's timeouts are flags:
 `--ack-timeout-secs`, `--ceremony-timeout-secs`, `--report-timeout-secs`, `--tally-deadline-secs`
 and `--partial-grace-secs`. The batch queue has `--max-batch`, `--max-queued-batches`,
-`--batch-queue-wait-ms` and `--max-batch-waiters` (see [Limits](#155-limits)). Who may create
+`--batch-queue-wait-ms` and `--max-batch-waiters` (see [Limits](#155-limits)). `--heavy-reads` sizes the seats of large reads, and `--cors-origin`
+and `--cors-write-origin` allow browser origins ([Explorer API](#135-explorer-api)). Who may create
 elections is a flag too: `--organizers <file>` (one hex ML-DSA-65 public key per line, `#`
 comments) or, for development and tests only, `--allow-any-organizer`; the two exclude each other,
 and without either the hub refuses every creation. `--max-live-elections-per-organizer` (16) and
 `--max-live-elections` (1,000) cap the elections not yet finished or failed. Elections are created
-through `wardens-sdk`; there is no CLI for that besides the simulator.
+through `wardens-sdk` or the TypeScript SDK; the only CLI, `wardens-cli`, verifies
+([Command-line verifier](#136-command-line-verifier-and-docker-test-network)).
 
 Both databases carry a schema version (`PRAGMA user_version`: 16 for the hub, 14 for a warden),
 and a binary refuses any other version: a new release starts from a new data directory. A new hub
@@ -2173,6 +2182,157 @@ Known scaling limits, not addressed yet: the per-batch SLH-DSA ack (a faster ack
 coalescing of small batches would raise it), one SQLite writer per process with fsync under its
 lock (the hub reads through 4 more read-only WAL connections; a warden has one connection), and no
 metrics endpoint.
+
+### 13.5 Explorer API
+
+The hub serves a public, read-only JSON API under `/explorer/v1`, separate from the protocol API
+under `/v1`. It exists for browsers and other tools that list and read elections. Stock and
+verified hubs serve it alike. Every figure in it is the hub's statement: it is not evidence, and
+a client that needs evidence verifies ([§15.6](#156-limits-of-the-proofs-and-the-verified-binaries),
+[`wardens-cli verify`](#136-command-line-verifier-and-docker-test-network)). The OpenAPI 3.1
+document is served at `/explorer/v1/openapi.json` and committed as `apps/explorer/openapi.json`;
+a hub test fails when the two differ and when a route is missing from it.
+
+#### Routes
+
+| Route | Returns |
+|---|---|
+| `/info` | Protocol, envelope and hub schema versions, whether this hub runs verified elections, the warden count and how many are connected, the election count per state |
+| `/elections?page&limit&state&organizer` | Summaries, newest first: id, state, `start`, `end`, ν, θ, q, fields, `maxValue`, eligibility, verified flag, organizer key, batch, ballot and voter counts. `state` is `key_ceremony`, `ready`, `closing`, `tallying`, `finished` or `failed` |
+| `/elections/{electionId}` | The summary plus the params (every field, and the canonical `paramsHex`), the failure kind, the committee, the key set digest, the log and manifest heads, and the quarantined, excluded and complaint counts |
+| `/elections/{electionId}/batches?page&limit` | Log entries: number, previous head, `dB`, `k`, head, signer count |
+| `/elections/{electionId}/batches/{batchNo}` | One entry with the indices of the wardens that signed its certificate |
+| `/elections/{electionId}/batches/{batchNo}/ballots?page&limit` | The batch's packages by position: digest, voter id, `castAt`, stored size, `superseded`, `excluded`, `counted` |
+| `/elections/{electionId}/ballots/{pkgDigest}` | `status` `logged`, `quarantined`, `rejected` or `unknown` (an unknown digest in a known election is a 200). A logged package adds its place, voter, header fields and the per-warden `cd_i` digests; a rejected one adds the rejecting warden and the digest of its complaint proof, never the proof |
+| `/elections/{electionId}/result` | State, tally, consistency, each partial's index and sums, the counted-set and exclusion digests, and for a verified election the freeze data |
+| `/elections/{electionId}/exclusions?page&limit` | The excluded package digests |
+| `/elections/{electionId}/complaints?page&limit` | Complaints about logged packages: index, package and proof digests, kind (`seed` or `malformed`) and whether the package is `excluded` |
+| `/wardens?page&limit` | The registry: id, SLH-DSA key, name, `connected`. Informational; never a trust anchor |
+| `/search?q=` | `q` is an election id or `<electionId>/<pkgDigest>`; the hits are `{type, electionId, pkgDigest?}` |
+
+The API never serves a package, a proof, a complaint or a delivery ciphertext whole. A ballot's
+header and each `cd_i` are read out of the stored package by byte range, and the `cts` table is
+not readable by the API at all ([Reads](#reads)).
+
+`superseded` is true when another logged package of the same voter ranks higher in the
+[ballot order](#64-ballot-order). `excluded` is `null` until an exclusion set or a freeze exists,
+and `counted` is `null` until the election is finished; it is true for a package that is final for
+its voter and not excluded. These flags are what the hub computes, not a verified result.
+
+#### Conventions
+
+- Ids, digests and bytes are lowercase hex without `0x`. Inputs accept an optional `0x` and either case.
+- A protocol u64 that is not a count, size, index or version is a canonical decimal string (no
+  sign, exponent or leading zero): `maxValue`, weights, tallies, sums and policy bounds. Counts
+  and sizes are JSON numbers below 2^53. A JSON number would lose precision above 2^53, so a
+  client MUST read the strings as integers.
+- The signed `start`, `end` and `castAt` are RFC 3339 UTC strings with second precision. No
+  hub-local timestamp is served: not `created_at`, `committed_at` or any state-change time. The
+  election list is ordered by `created_at`, which is not shown.
+- Keys are camelCase.
+- Input is strict. An unknown, repeated or empty parameter, a sign, whitespace, an exponent, an
+  overflow, a malformed hex string or a bad `%XX` escape is a 400; nothing is coerced, and `+`
+  stays `+`.
+- Errors are `{"error": "<message>", "code": <number>}` with the status the code's first three
+  digits name. Every response under the prefix has this shape, extractor rejections, unknown
+  routes and wrong methods included. A code is never reused.
+
+| Code | Status | Meaning |
+|---|---|---|
+| 4000 | 400 | A bad parameter value |
+| 4001 | 400 | An unknown or repeated parameter |
+| 4002 | 400 | Malformed hex |
+| 4040 | 404 | Election not found |
+| 4041 | 404 | Batch not found |
+| 4043 | 404 | Page past the last one |
+| 4044 | 404 | No such explorer route |
+| 4050 | 405 | The explorer serves `GET` only |
+| 5000 | 500 | Internal error, without detail; also a response over 1 MiB |
+| 5030 | 503 | Busy; `Retry-After: 1` |
+
+#### Pagination
+
+`page` is a 0-based u32 (default 0) and `limit` is 1 to 100 (default 20). A list answers
+`{"<items>": [...], "pagination": {"totalItems", "previousPage", "currentPage", "nextPage",
+"lastPage"}}`; `previousPage` and `nextPage` are `null` at the ends, `lastPage` is 0-based, and
+an empty list has `lastPage` 0. A page past `lastPage` is 404 code 4043. Pages are live, not
+snapshots: a new election shifts the election list. Batches and ballots page by key range
+(`batch_no` and `position` are contiguous from 0), never by OFFSET. A handler reads its page and
+`totalItems` in one read transaction.
+
+#### Reads
+
+The explorer has two read-only SQLite connections of its own, apart from the four of the protocol
+API. Their authorizer allows only what a `SELECT` needs and denies any read of the `cts` table,
+`count(*)` included, so no query written for the explorer can return a delivery ciphertext. A
+progress handler counts SQLite VM steps for each request and interrupts one that passes the
+budget (`HubConfig::explorer_work_budget`, 20,000,000 steps); the answer is 503 code 5030, not
+500. At most 2 requests run at once and up to 16 wait, each for at most 2 s, then get 503 code
+5030 with `Retry-After: 1`. Bodies over 1 MiB are not sent (500, code 5000); a page of 100 items
+stays far below that. The SDK retries a 5030 after its `Retry-After`.
+
+#### Policy route
+
+`GET /v1/elections/{id}/policy` is a protocol route, served with the other reads. It returns the
+policy a verified hub registered for the election, `StarkElectionParams::encode()`, as
+`application/octet-stream` of at most `MAX_POLICY_LEN` (8,192) bytes. It answers 404 for an
+election with no registered policy, and always on the stock hub. The hub fills it from its
+validator's registry, so it never reads the policy directory and answers 200 exactly when the hub
+would accept the election. The bytes are untrusted: a client binds them to the authenticated
+params through `ballot_rules` before it uses them ([Verified binaries and policy
+files](#133-verified-binaries-and-policy-files)).
+
+#### CORS
+
+The hub builds two routers. The read router holds the `GET`s of `/v1` except the session route,
+all of `/explorer/v1` and its JSON 404 and 405 answers. The write router holds the `POST`s and the
+warden WebSocket.
+
+- `--cors-origin <origin|*>`, repeatable, enables CORS on the read router: methods `GET`, `HEAD`
+  and `OPTIONS`, no credentials, `Retry-After` exposed, a preflight cached for 600 s. Error
+  responses carry the headers too.
+- `--cors-write-origin <origin|*>`, repeatable, does the same for the `POST`s of `/v1`: methods
+  `POST` and `OPTIONS`, header `content-type`. The WebSocket upgrade never carries CORS headers.
+- Each value is `*` alone or a bare `http(s)://host[:port]` with no path and no trailing `/`.
+  Anything else, or `*` mixed with an origin, makes the hub refuse to start. Without a flag the
+  hub sends no CORS headers.
+
+CORS decides which pages may read a response; it is not access control, since any other client
+can send the same request. Writes are authorized by the signatures in their bodies and the
+session by its handshake, and the hub has no cookies and no ambient authority, so CORS on the
+`POST`s gives a page nothing a script could not already do. The same flags exist on
+`wardens-hub-verified`.
+
+### 13.6 Command-line verifier and Docker test network
+
+`wardens-cli` (crate `wardens-cli`) checks an election or a receipt natively with the same code as
+the browser verifier (`wardens-sdk-wasm`):
+
+```text
+wardens-cli verify election --hub URL --trusted FILE --election ID [--proofs]
+wardens-cli verify receipt  --hub URL --trusted FILE --receipt FILE
+```
+
+`--trusted` is the trusted list of [Registry and trusted list](#131-registry-and-trusted-list).
+The receipt file is `{"electionId", "pkgDigest", "paramsHex"}`. The report goes to stdout as JSON,
+the same `Report` the SDKs return. The exit code is 0 for `verified`, 1 for `refuted` and 2 for
+anything else, so a script can tell a bad hub from a failed run. The native check has none of the
+browser's ballot-count limits ([Limits](#155-limits)). It does not create elections, vote or issue
+credentials: the SDKs do that.
+
+The `docker/` directory holds the images and compose files of a test network:
+
+- `wardens.Dockerfile` builds every Rust binary (hub, warden, their verified forms and
+  `wardens-cli`), checks them with `scripts/no-test-hooks.sh` and runs them as user 10001.
+- `explorer.Dockerfile` builds the web explorer and serves it with nginx; the hub URL and preset
+  hubs come from environment variables at start.
+- `compose.hub.yml` runs one hub and the explorer, `compose.wardens.yml` three wardens against
+  an existing hub, and `compose.testnet.yml` a whole network of throwaway keys: a stock hub on
+  8700 and a verified hub on 8701, three wardens each, and the explorer on 8080.
+
+The test network starts the hubs with `--allow-any-organizer` and `--cors-origin '*'`, which are
+for tests only. It has no TLS. A production deployment lists its organizers, names its origins and
+puts a TLS proxy and a per-client rate limit in front of the hub ([Limits](#155-limits)).
 
 ## 14. Costs and benchmarks
 
@@ -2564,6 +2724,17 @@ publishing it. With θ = 1 a single warden sees every vote, so that setting need
 `allow_theta_one` flag, and the voter SDK refuses such an election unless the caller opts in with
 `VoterPolicy { allow_theta_one: true }`.
 
+The explorer API ([Explorer API](#135-explorer-api)) publishes more than the protocol routes did,
+all of it already public in the log and the manifest: the list of every election with its
+organizer's public key, state, window, committee size and aggregate counts (batches, logged
+packages, voters), and per-election pages with each package's voter id, cast time and place in the
+log. It serves no hub-local timestamp, so it adds no timing channel on the hub's clock beyond the
+signed cast times. It never serves a package, a proof, a complaint or a delivery ciphertext whole,
+and its readers cannot open the `cts` table, so it does not widen the ciphertext exposure above.
+A voter who checks a receipt through the light check or the `/ballots/{pkgDigest}` route tells the
+hub which package she asks about, and her address if she connects directly; the explorer keeps
+the ids in the URL fragment so the site that serves its code does not see them.
+
 ### 15.4 Secrets and backups
 
 The only election secret a warden writes to disk is the per-election seed, in
@@ -2663,17 +2834,36 @@ sets, and sums over two such sets together reveal the sub-tally of the ballots w
 - A submission takes its queue slot or waiter seat before its signatures are checked, so
   unauthenticated requests with a plausible header can hold them and push honest submitters of
   one election to `Busy`. A deployment SHOULD put a per-client rate limit in front of the batch route.
-- The hub's database has one writer and 4 read-only WAL connections for the API. `GET /census`,
-  `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` build large responses and share 2
-  seats; a request that finds none free within `--batch-queue-wait-ms` gets `Busy`. Without those
-  seats, unauthenticated reads could stall every election on the hub, not only slow it. A response
-  keeps its seat until it is written (in 64 KiB frames, each a copy, so a frame the connection
-  still holds keeps 64 KiB, not the response) or its client goes away; one not written within
-  `heavy_write_timeout` (10 s) plus its size at `heavy_write_rate` (1 MiB/s) is cut off: its seat,
-  its encoded bytes and its queued frame are freed together, and the response ends in an error,
-  so the connection closes when it is next written to. So clients that stop reading hold at most
-  2 responses at once, each for a bounded time and then only the frame its connection took, and
-  the next reader gets `Busy`.
+- The hub's database has one writer and 4 read-only WAL connections for the protocol API.
+  `GET /census`, `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` build large
+  responses and share `--heavy-reads` seats (default 4); a request that finds none free within
+  `--batch-queue-wait-ms` gets `Busy`. Without those seats, unauthenticated reads could stall
+  every election on the hub, not only slow it. A response keeps its seat until it is written (in
+  64 KiB frames, each a copy, so a frame the connection still holds keeps 64 KiB, not the response)
+  or its client goes away; one not written within `heavy_write_timeout` (10 s) plus its size at
+  `heavy_write_rate` (1 MiB/s) is cut off: its seat, its encoded bytes and its queued frame are
+  freed together, and the response ends in an error, so the connection closes when it is next
+  written to. So clients that stop reading hold at most the seats for a bounded time each and then
+  only the frame their connection took, and the next reader gets `Busy`.
+- Explorer readers. `/explorer/v1` reads on two connections of its own, with at most 2 requests
+  running and 16 waiting for at most 2 s; the rest get 503 code 5030 with `Retry-After: 1`. The
+  SQLite authorizer allows only reads and refuses the `cts` table. Each request has a work budget
+  of 20,000,000 SQLite VM steps (`HubConfig::explorer_work_budget`, no flag); a query over it is
+  interrupted and answered 503 code 5030, never 500. A page is at most 100 items and a response at
+  most 1 MiB. Explorer traffic therefore never takes a protocol read connection, but a flood of it
+  can keep every explorer reader busy.
+- The election list is bounded by its work budget, not by an index. `ballotCount` is `sum(k)` over
+  the batches of each listed election, so a page costs about its `limit` times the batches of
+  those elections, and a hub with elections of very many batches answers 5030 for a large page.
+  The page is the lever (`limit` 1 to 100). Keyset pagination, which would not read earlier
+  elections, is a follow-up.
+- Heavy reads. `GET /census`, `GET /log`, `GET /batches/{n}` and `GET /batches/{n}/packages` share
+  `--heavy-reads` seats (default 4, at least 1); `N / 2` of them, rounded down, serve only
+  requests that look like a native client's. A request with an `Origin`, `Sec-Fetch-Site` or
+  `Sec-Fetch-Mode` header waits for the other seats only, so browser pages cannot take the seats
+  of wardens and the SDKs. The reservation is best effort: a browser's `no-cors` request to a
+  plain-http hub sends none of these headers, and any client can omit them. A page can therefore
+  still hold the unreserved seats, and nothing stops a script from holding all of them.
 - Every batch, in every election, takes at most 48 MiB of envelopes with framing
   (`MAX_BATCH_BYTES`), so its catch-up response stays under 64 MiB; `Sequencer::submit_batches`
   splits a larger submission. At ν = 16 and 16 fields that is about 260 packages without proofs.
@@ -2810,12 +3000,12 @@ backup policy of warden machines.
   weights are not private, and they can reveal votes through the tally: with yes/no ballots and
   weights 1, 2, 4, …, each vote is one bit of the published weighted tally. Nothing refuses such
   weights; the organizer must not choose them.
-- Browser page. The WASM prover runs and is timed in Node (V8). There is no browser page or
-  web worker wrapper yet, and the package itself is still built natively; building it in WASM is
-  a follow-up.
+- Browser page. The WASM prover is timed in Node (V8). The TypeScript SDK runs it in a worker, in
+  Node and in browsers ([TypeScript SDK](#typescript-sdk)); its proving time in a browser is not
+  measured here.
 - Policy distribution. The policy file reaches the hub, the wardens and the voters out of band;
   the signed params fix its rules through `ballot_rules`, so a wrong file only makes that binary
-  refuse the election's ballots. There is no CLI to build one (the organizer uses the Rust API). A
+  refuse the election's ballots. No CLI builds one: the Rust API writes it, and the TypeScript SDK hands its bytes to an `installPolicy` hook. A
   registered policy cannot be replaced without restarting the binary with the file removed.
 - Production binaries. Both serve verified ballot-STARK elections with a registered policy
   only, from creation and the key ceremony on. The binaries mirror the stock flags rather than share their code (the stock CLI is private to its binary),
@@ -2831,6 +3021,36 @@ backup policy of warden machines.
   the tally. A silent connected warden costs at
   most `silent_batches` × `nack_grace` (30 s) per silent spell; a warden that lowers its progress
   slowly can keep the freeze waiting until `ready_deadline`.
+
+#### TypeScript SDK
+
+`@vocdoni/wardens-sdk` (`packages/wardens-sdk-js`) runs the Rust client and verifier compiled to
+WebAssembly (`wardens-sdk-wasm`), in Node 22 and in browsers. It reads the explorer API, creates
+and closes elections, builds and casts ballots, issues CSP credentials and verifies elections and
+receipts. No protocol or verification logic is written in TypeScript. Its limits are these.
+
+- The `.wasm` and its glue are one build. The SDK compiles the file's sha256 in and checks it
+  before every compile; other bytes are refused. The pin shows that the SDK runs the binary it was
+  built with, not that the binary is correct or that the code that served the SDK was honest.
+- The trust anchor is the trusted list the caller supplies, from the organizer or the wardens. The
+  SDK embeds no hub and no list, never falls back to another list, and never calls what the hub
+  states about itself verified. A `selfConsistency` check against the hub's own warden list is
+  allowed only when no list is configured, and its report says `trustSource: 'hub'`.
+- Every parameter, key set, census and policy is used only after it checks against the
+  organizer's signature and the list. A report belongs to the run that made it.
+- Seeds live in a keys worker of the runtime and leave it only through `exportSeed` of an
+  extractable key. Every byte that comes from the hub is parsed in a worker without keys. A
+  `WardensSigner` may be a device or another process; the SDK checks every request before it asks
+  the signer to sign.
+- A browser tab verifies at most 100,000 ballots, or 2,000 when it checks every ballot proof, and
+  holds the whole run in memory. Above that it refuses with the equivalent `wardens-cli` command.
+- Seeds, votes, credentials and package bytes are never logged, and hub text stays on the error
+  object, cut at 512 characters.
+- Recovery after a lost answer is the caller's: `onPrepared` and `onBuilt` hand over the draft
+  election or the signed ballot before the first POST. A ballot whose outcome is unknown can be
+  followed by its receipt but is not retried with a new signature.
+- Writes from a page need `--cors-write-origin` on the hub; a page that reads needs
+  `--cors-origin` ([CORS](#cors)).
 
 ## 16. Building a voting protocol on it
 

@@ -8,6 +8,8 @@
   "types": "dist/index.d.ts",
   "files": [
     "dist",
+    "guides",
+    "llms.txt",
     "README.md"
   ],
   "exports": {
@@ -84,7 +86,9 @@
     "test": "vitest run --config vitest.unit.config.ts",
     "test:unit": "vitest run --config vitest.unit.config.ts",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
-    "wasm:dev": "../../scripts/sdk-wasm-build.sh production"
+    "wasm:dev": "../../scripts/sdk-wasm-build.sh production",
+    "docs:build": "node scripts/build-llms.mjs",
+    "docs:check": "node scripts/build-llms.mjs --check && node scripts/docs-check.mjs"
   },
   "keywords": [
     "vocdoni",

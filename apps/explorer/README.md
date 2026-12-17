@@ -4,7 +4,7 @@ A read-only web explorer for a [vocdoni-wardens](../../README.md) hub. It browse
 
 The explorer is a static single-page app. It talks to no backend of its own, only to the hub it is pointed at, and that hub can be changed in the UI.
 
-The theme, layout and generic components derive from [explorer-ng](https://github.com/vocdoni/explorer-ng), Vocdoni's explorer for its voting chain. Vocdoni owns that code and relicenses the copied parts under this repository's BUSL-1.1; this app has no licence of its own. All hub access and verification goes through [`@vocdoni/wardens-sdk`](../../packages/wardens-sdk-js), which lives in the same pnpm workspace.
+The theme, layout and generic components derive from [explorer-ng](https://github.com/vocdoni/explorer-ng), Vocdoni's explorer for its voting chain. Vocdoni owns that code and relicenses the copied parts under this repository's BUSL-1.1; this app has no licence of its own. All hub access and verification goes through [`@vocdoni/wardens-sdk`](../../packages/wardens-sdk-js), which lives in the same pnpm workspace; its [README](../../packages/wardens-sdk-js/README.md) and guides cover the API the explorer uses. The hub side is the [explorer API](../../SPEC.md#135-explorer-api) under `/explorer/v1`, whose OpenAPI document is committed as [`openapi.json`](openapi.json).
 
 ## Reading is not verifying
 
@@ -25,7 +25,7 @@ A check needs to know which wardens are genuine. That is the **trusted-wardens l
 
 The UI shows the list's source and SHA-256 before a run. Lists are stored per hub in this browser; switching hub never carries a list over, and a missing or malformed list is an error, never a reason to use another one. Get the list from the election's organizer or from the wardens, not from the hub you are checking.
 
-A verdict is also only as honest as the site that served you this code. If you need independence, host the explorer yourself or run `wardens-cli verify election` and `wardens-cli verify receipt`.
+A verdict is also only as honest as the site that served you this code. If you need independence, host the explorer yourself or run `wardens-cli verify election` and `wardens-cli verify receipt` ([CLI](../../README.md#cli)); they exit 0 for `verified`, 1 for `refuted` and 2 for anything else.
 
 ### Limits
 
@@ -70,4 +70,8 @@ The hub URL is taken, in this order, from: the reader's choice in the hub menu (
 | | `VITE_VERIFY_PKG_URL` | URL of the verifier package's JS entry |
 | | `VITE_API_MOCK`, `VITE_VERIFY_MOCK` | Development only: mock hubs, scripted verifier |
 
-`docker/entrypoint.sh` writes `runtime-config.js` from the two runtime variables at container start, JSON-encoded, so one image serves any hub. `docker/nginx/default.conf` serves the app with history fallback and `.wasm` as `application/wasm`. The hub must allow the explorer's origin (`--cors-origin`); an https explorer needs an https hub, or the browser blocks the requests as mixed content.
+`docker/entrypoint.sh` writes `runtime-config.js` from the two runtime variables at container start, JSON-encoded, so one image serves any hub. `docker/nginx/default.conf` serves the app with history fallback and `.wasm` as `application/wasm`. The hub must allow the explorer's origin (`--cors-origin`, repeatable, `*` or a bare `http(s)://host[:port]`); an https explorer needs an https hub, or the browser blocks the requests as mixed content. A hub without the flag sends no CORS headers, and the browser reports a network error that looks like an outage. The explorer only reads, so it never needs `--cors-write-origin`.
+
+## Docker
+
+`docker/explorer.Dockerfile` (repository root) builds the verifier, the SDK and this app and serves it with nginx on port 8080, configured by the two runtime variables above. `docker/compose.hub.yml` runs it beside one hub, and `docker/compose.testnet.yml` runs a stock and a verified hub with their wardens and the explorer, with both hubs preset and their trusted lists served at `/trusted/stock.txt` and `/trusted/verified.txt` as operator lists. The test network uses throwaway keys and no TLS, for development and tests only ([Docker test network](../../README.md#docker-test-network)).

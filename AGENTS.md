@@ -31,11 +31,15 @@ runs without TLS and must not be used for a real election.
 | `crates/wardens-complaint` | The complaint proof and its `README.md` |
 | `crates/wardens-wasm` | The WASM ballot prover, `run.mjs` and `kat.mjs` harnesses, examples `fixture`, `native`, `verify` |
 | `crates/wardens-verified` | Binaries `wardens-hub-verified` and `warden-verified`, policy files |
+| `crates/wardens-sdk-wasm` | The SDK's wasm-bindgen exports (keys, organizer, voter, verifier); the TypeScript SDK loads it |
+| `crates/wardens-cli` | Binary `wardens-cli`: `verify election` and `verify receipt` |
 | `crates/wardens-sim` | Simulator and load tester. Binary `wardens-sim` |
 | `crates/wardens-e2e`, `crates/wardens-e2e-verified` | End-to-end tests on real hubs and wardens |
+| `packages/wardens-sdk-js`, `apps/explorer` | The TypeScript SDK (README, `guides/`, `llms.txt`, `pnpm docs:check`) and the web explorer, a pnpm workspace. The explorer API is [SPEC.md §13.5](SPEC.md#135-explorer-api) |
+| `docker/` | Images and compose files of the test network |
 | `vendor/p3-goldilocks` | `p3-goldilocks` 0.8.0 minus its Poseidon files (`UPSTREAM.md`) |
 | `vendor/p3-batch-stark` | `p3-batch-stark` 0.8.0 plus the quotient-degree cache of `crates/wardens-circuit/UPSTREAM-p3-batch-stark.md` (`UPSTREAM.md`, `upstream-src.diff`) |
-| `scripts/` | `wasm-kat.sh`, `wasm-bench.sh`, `fields-bench.sh`, `check-vendor.sh` |
+| `scripts/` | `wasm-kat.sh`, `wasm-bench.sh`, `fields-bench.sh`, `check-vendor.sh`, `sdk-wasm-build.sh`, `no-test-hooks.sh` |
 
 `docs/` (git-ignored) and `.delivery/` (excluded in `.git/info/exclude`) hold local notes and
 plans. Never commit them.

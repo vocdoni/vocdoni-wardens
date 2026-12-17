@@ -29,6 +29,8 @@ specifies how it works.
 - Voter receipts: `verify_ballot_counted` answers "my ballot was counted" from public data.
 - Custody: wardens store and sign for every batch, each with only its own ciphertext of each
   package (the log is public and holds none), and a restarted warden catches up and checks.
+- Public explorer: a JSON API on the hub, a [web explorer](#explorer) that re-checks elections and
+  receipts in the browser, a [TypeScript SDK](#typescript-sdk) and a [CLI verifier](#cli).
 
 ## Getting started
 
@@ -37,6 +39,8 @@ specifies how it works.
 - Rust 1.99.1 with the `wasm32-unknown-unknown` target, pinned in `rust-toolchain.toml`.
 - Node 22 and the `wasm-bindgen` CLI at its `Cargo.lock` version, for the WASM scripts.
 - `python3` on the path: the `wardens-crypto` tests run two standard-library Python scripts.
+- For the explorer and the TypeScript SDK: Node 22 and pnpm (`corepack enable`). Docker, for the
+  [test network](#docker-test-network).
 
 ### Build
 
@@ -124,12 +128,26 @@ Both binaries stop gracefully on SIGINT or SIGTERM. The hub's timers, queue limi
 allowlist and live-election caps (`--max-live-elections-per-organizer`, default 16, and
 `--max-live-elections`, default 1,000) are flags (`wardens-hub --help`,
 [Election states](SPEC.md#24-election-states), [Limits](SPEC.md#155-limits)). Elections are created
-through [the SDK](#using-the-sdk); there is no CLI for that besides the simulator. A new release
+through [the Rust SDK](#using-the-sdk) or the [TypeScript SDK](#typescript-sdk); the only CLI,
+[`wardens-cli`](#cli), verifies. A new release
 refuses an old database, so start it from a new data directory, and never replace a warden while
 an election it serves is live ([versions](SPEC.md#132-signals-timeouts-and-versions)).
 The hub's data directory holds the delivery ciphertexts of live elections, which are private: the
 hub creates it with mode 0700, sets an existing one to 0700 and refuses to start if it cannot. Do
 not share it with other local users ([Secrets and backups](SPEC.md#154-secrets-and-backups)).
+
+Browsers read the hub only if its operator allows their origin, and write to it only if the
+operator allows that too. The flags are repeatable and take `*` or a bare `http(s)://host[:port]`;
+without them the hub sends no CORS header at all:
+
+| Flag | Effect |
+|---|---|
+| `--cors-origin <origin\|*>` | Pages of that origin may read the `GET` routes, the [explorer API](#explorer) included |
+| `--cors-write-origin <origin\|*>` | Pages of that origin may call the `POST` routes (create, close, submit); the warden WebSocket never carries CORS headers |
+| `--heavy-reads N` | Census, log and batch responses served at once (default 4, at least 1); `N / 2` of the seats are kept for requests without an `Origin` header, so browser pages cannot take them. Best effort, not a security boundary |
+
+[Explorer API](SPEC.md#135-explorer-api) has the CORS rules. `wardens-hub-verified` takes the same
+flags.
 
 ## Running a verified deployment
 
@@ -139,7 +157,8 @@ verified elections only. Build them on their own, as under [Build](#build), so n
 feature is unified in. Each election needs its ballot policy, an unsigned file
 `<election id hex>.policy` that the organizer writes with
 `wardens_verified::policy::write_policy(dir, &policy)` and installs in the policy directory of
-the hub and of every warden before creating the election. There is no CLI to build one.
+the hub and of every warden before creating the election. No CLI builds one: the Rust API writes
+it, and the TypeScript SDK hands its bytes to an `installPolicy` hook.
 
 ```sh
 D=/tmp/wardens-verified-demo; mkdir -p $D
@@ -197,7 +216,8 @@ authentication, never from the request body. `MemoryStore` is not durable. The o
 
 ## Using the SDK
 
-`wardens-sdk` holds the organizer, voter, sequencer and auditor clients. Every client checks what
+`wardens-sdk` holds the organizer, voter, sequencer and auditor clients (the
+[TypeScript SDK](#typescript-sdk) has the same flows). Every client checks what
 the hub returns against a locally loaded trusted list. A census election against the hub above:
 
 ```rust
@@ -254,6 +274,102 @@ Verified elections use `verify_verified_election` and, for a voter's receipt,
 CPU-heavy steps under `tokio::task::block_in_place`, so call them on a multi-thread Tokio runtime
 (`#[tokio::main]` is one); on a current-thread runtime they block it while they verify.
 
+## TypeScript SDK
+
+`@vocdoni/wardens-sdk` (`packages/wardens-sdk-js`) is the TypeScript counterpart of the Rust SDK,
+for Node 22 and browsers. The protocol's Rust code runs inside it as WebAssembly, so it creates
+and closes elections, casts ballots, issues CSP credentials and verifies elections and receipts
+without a second implementation. It is not published yet; build it from this repository:
+
+```sh
+pnpm install
+scripts/sdk-wasm-build.sh production      # the .wasm and its glue, into packages/wardens-sdk-js/wasm
+pnpm --filter @vocdoni/wardens-sdk build
+```
+
+```ts
+import { WardensSDK } from '@vocdoni/wardens-sdk';
+
+const sdk = new WardensSDK({ hubUrl: 'http://localhost:8700', trustedWardens });
+await sdk.init();
+const report = await sdk.verifyElection(electionId);
+console.log(report.verdict, report.tally);
+```
+
+Every check runs against a trusted-wardens list that you supply, and what the hub merely reports
+is labelled as such. The [SDK README](packages/wardens-sdk-js/README.md) has the quick start, and
+its guides cover [trust](packages/wardens-sdk-js/guides/trust.md),
+[organizing](packages/wardens-sdk-js/guides/organizer.md) (with policy installation for verified
+elections), [voting](packages/wardens-sdk-js/guides/voting.md),
+[verifying](packages/wardens-sdk-js/guides/verify.md) and
+[errors](packages/wardens-sdk-js/guides/errors.md). [SPEC.md](SPEC.md#typescript-sdk) states its
+limits.
+
+## CLI
+
+`wardens-cli` verifies natively, with the code the SDK runs in WebAssembly and none of the
+browser's size limits. It is the check to use for a large election and for an independent run.
+
+```sh
+cargo build --release --locked -p wardens-cli
+target/release/wardens-cli verify election --hub http://127.0.0.1:8700 --trusted $D/trusted.txt \
+  --election <election id hex> [--proofs]
+target/release/wardens-cli verify receipt --hub http://127.0.0.1:8700 --trusted $D/trusted.txt \
+  --receipt receipt.json
+```
+
+`--trusted` is the trusted list of [Running the hub and wardens by hand](#running-the-hub-and-wardens-by-hand);
+`receipt.json` is `{"electionId", "pkgDigest", "paramsHex"}`, as `castBallot` returns it. The report
+is printed as JSON, and the exit code is 0 for `verified`, 1 for `refuted` and 2 for anything
+else. `--proofs` also checks every ballot proof of a verified election. The CLI has no command
+to create elections, vote or issue credentials: use the SDKs.
+
+## Explorer
+
+`apps/explorer` is a web app that browses a hub (elections, batches, ballots, results, wardens) and
+re-checks what it shows in the browser: a whole election or one ballot receipt, with the verifier
+compiled to WebAssembly. Lists and figures are labelled as reported by the hub; a verdict comes only
+from the verifier, against a trusted-wardens list that the reader supplies. See
+[apps/explorer/README.md](apps/explorer/README.md) for the trust rules and development.
+
+It reads the hub's JSON API under `/explorer/v1` ([Explorer API](SPEC.md#135-explorer-api)), served
+by stock and verified hubs. The OpenAPI document is at `/explorer/v1/openapi.json` and committed as
+`apps/explorer/openapi.json`. A hub serves a browser only with `--cors-origin`.
+
+```sh
+pnpm install
+scripts/sdk-wasm-build.sh production
+cd apps/explorer
+pnpm dev:mock                                 # http://localhost:3000 with mock hubs, no hub needed
+VITE_HUB_URL=http://localhost:8700 pnpm dev   # against a real hub started with --cors-origin '*'
+```
+
+## Docker test network
+
+`docker/` holds three Dockerfiles (`wardens.Dockerfile` for every Rust binary,
+`explorer.Dockerfile` for the explorer behind nginx, `e2e.Dockerfile` for the SDK and browser
+tests) and compose files:
+
+| File | Runs |
+|---|---|
+| `docker/compose.hub.yml` | One hub and the explorer. Needs `REGISTRY_FILE` and `ORGANIZERS_FILE`; `HUB_BIN=wardens-hub-verified` selects a verified hub |
+| `docker/compose.wardens.yml` | Three wardens against an existing hub (`HUB_URL`, `TRUSTED_FILE`); `--profile keygen` prints their public keys |
+| `docker/compose.testnet.yml` | A whole network of throwaway keys: a stock hub (8700) and a verified hub (8701), three wardens each, and the explorer (8080) with both hubs preset |
+
+```sh
+docker compose -f docker/compose.testnet.yml up -d --wait
+# stock hub  http://localhost:8700   verified hub  http://localhost:8701   explorer  http://localhost:8080
+# the trusted lists: http://localhost:8080/trusted/stock.txt and /trusted/verified.txt
+docker compose -f docker/compose.testnet.yml down -v
+```
+
+The test network starts its hubs with `--allow-any-organizer`, `--cors-origin '*'` and
+`--cors-write-origin '*'`, and has no TLS. Use it for development and tests only: a real
+deployment lists its organizers, names its origins, terminates TLS and rate-limits in front of the
+hub ([Limits](SPEC.md#155-limits)). The image runs as user 10001 and holds no test hooks
+(`scripts/no-test-hooks.sh` checks the binaries during the build). The first build compiles the
+whole workspace and the WebAssembly verifier, which takes a while.
+
 ## Tests and benchmarks
 
 ```sh
@@ -300,7 +416,12 @@ BENCHMARK.md refreshes.
 | `wardens-complaint` | The complaint proof ([README](crates/wardens-complaint/README.md), binary `complaint-bench`) |
 | `wardens-wasm` | The WASM ballot prover and its Node harnesses |
 | `wardens-verified` | The verified-mode binaries `wardens-hub-verified` and `warden-verified` |
+| `wardens-sdk-wasm` | The SDK's WebAssembly and native exports: keys, organizer and voter operations, the whole-election and receipt verifier |
+| `wardens-cli` | `wardens-cli verify election` and `verify receipt` |
 | `wardens-e2e-verified` | End-to-end tests of verified elections |
+
+The JavaScript side is a pnpm workspace: `packages/wardens-sdk-js` (the [TypeScript SDK](#typescript-sdk))
+and `apps/explorer` (the [explorer](#explorer)).
 
 `vendor/p3-goldilocks` is `p3-goldilocks` 0.8.0 without its Poseidon files, and
 `vendor/p3-batch-stark` is `p3-batch-stark` 0.8.0 with a patch that caches each instance's quotient
@@ -308,7 +429,10 @@ degree at setup; `scripts/check-vendor.sh` checks both against upstream.
 
 ## Documentation
 
-- [SPEC.md](SPEC.md): protocol, formats, proofs, costs, [trust and limits](SPEC.md#15-trust-model-and-limits).
+- [SPEC.md](SPEC.md): protocol, formats, proofs, costs, [trust and limits](SPEC.md#15-trust-model-and-limits),
+  the [explorer API](SPEC.md#135-explorer-api).
+- [SDK README](packages/wardens-sdk-js/README.md) and its guides: the TypeScript SDK.
+- [apps/explorer/README.md](apps/explorer/README.md): the web explorer.
 - [COMPARISON.md](COMPARISON.md): comparison with the published post-quantum voting protocols
   and a weighted scorecard.
 - [STATEMENT.md](crates/wardens-circuit/STATEMENT.md): the exact ballot STARK statement.

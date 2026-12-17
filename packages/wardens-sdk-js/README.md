@@ -1,25 +1,21 @@
 # Wardens SDK
 
-TypeScript SDK for [vocdoni-wardens](../../README.md), the post-quantum voting protocol where a committee of wardens holds the ballots' secrets. It reads a hub's public explorer API and verifies elections and ballot receipts with the protocol's Rust verifier compiled to WebAssembly.
+TypeScript SDK for [vocdoni-wardens](../../README.md), the post-quantum voting protocol where a committee of wardens holds the ballots' secrets. It organizes elections, casts ballots, issues CSP credentials, reads a hub's public explorer API and verifies elections and ballot receipts. The protocol's Rust code runs inside the SDK as WebAssembly; no protocol or verification logic is written in TypeScript.
 
-It also organizes and votes: `sdk.organizer` creates, closes and follows elections, `sdk.voter` builds, casts and follows ballots, `sdk.csp` issues CSP credentials and `sdk.verifier` runs the checks. The facade has shortcuts for the common calls: `createElection`, `waitForReady`, `closeElection`, `waitForResult`, `castBallot`, `waitForBallotStatus`, `verifyElection` and `checkReceipt`. Names may still change.
+The package is not published yet. Build it from this repository (see [Development](#development)).
 
-Two status types exist: `BallotStatus` is a ballot's fate as the voter service follows it (`unknown`, `quarantined`, `rejected`, `logged`, `superseded`, `excluded`, `counted`); `BallotLookupStatus` is the explorer API's own word on a package (`unknown`, `logged`, `quarantined`, `rejected`), reported by the hub.
+## Reported or verified
 
-## Overview
+A hub can say anything. The SDK keeps two kinds of answer apart:
 
-A hub collects ballot packages, has the wardens acknowledge them in batches, and publishes a log, the wardens' partial sums and the tally. Anyone can re-check all of it: the log chain, every custody certificate, every ballot's eligibility, the exclusions and the tally.
+- `sdk.api` is a typed client of the hub's JSON API (`/explorer/v1`). What it returns is reported by the hub. It is what an explorer shows; it is not evidence.
+- `sdk.verifyElection()` and `sdk.checkReceipt()` run the verifier against a trusted-wardens list that you supply. Their report does not rest on the hub's word. Every call that trusts hub data (preparing and creating elections, building ballots, following a ballot) needs the same list and checks the data against it first.
 
-The SDK has two halves, and it matters which one an answer comes from:
-
-- `sdk.api` is a typed client of the hub's JSON API (`/explorer/v1`). What it returns is **reported by the hub**. It is what an explorer shows; it is not evidence.
-- `sdk.verifyElection()` and `sdk.checkReceipt()` run the verifier against a **trusted-wardens list** that you supply. Their report does not rest on the hub's word. No verification logic is written in TypeScript: the SDK loads the `wardens-sdk-wasm` package and passes its report on.
-
-A check is as independent as its trusted list. Take the list from the election's organizer or from the wardens, not from the hub you are checking.
+A check is as independent as its list: take it from the election's organizer or from the wardens, not from the hub you are checking. The SDK embeds no hub and no list. [Trust](guides/trust.md) has the rules.
 
 ## Quick start
 
-Requires Node.js 18 or newer, or a current browser through a bundler. The package ships ESM and CommonJS builds with their types.
+Requires Node.js 22 or newer, or a current browser through a bundler. The package ships ESM and CommonJS builds with their types.
 
 ```bash
 pnpm add @vocdoni/wardens-sdk
@@ -35,7 +31,7 @@ const sdk = new WardensSDK({ hubUrl: 'http://localhost:8700' });
 const info = await sdk.api.info();
 console.log(`${info.wardensConnected}/${info.wardens} wardens connected`);
 
-const { elections, pagination } = await sdk.api.elections.list({ state: 'finished', limit: 10 });
+const { elections } = await sdk.api.elections.list({ state: 'finished', limit: 10 });
 for (const e of elections) {
   const result = await sdk.api.elections.result(e.electionId);
   console.log(e.electionId, result.tally?.map(v => formatDecimal(v)));
@@ -62,48 +58,78 @@ if (report.verdict === 'verified' && report.state === 'finished') {
 }
 ```
 
-### The WASM runtime
-
-The SDK ships one `.wasm` and loads it on the first call that needs it, never for `sdk.api`. Its sha256 is compiled into the SDK and checked before every compile: other bytes give `WasmError` `integrity`. Seeds live in a `keys` worker, ballots are built in a `work` worker per SDK, and each verification runs in a `verify` worker of its own. Node workers keep the process alive only while a call is pending.
-
-Every SDK given no `runtime` shares a default one. `createRuntime()` makes another, which its creator ends with `runtime.destroy()`; an SDK given options instead creates and destroys its own:
+Run an election from creation to a verified result. The organizer and the voter have a key each; `LocalSigner` keeps its seed inside the WASM runtime:
 
 ```typescript
-import { WardensSDK, createRuntime } from '@vocdoni/wardens-sdk';
+import { LocalSigner, WardensSDK } from '@vocdoni/wardens-sdk';
 
-const runtime = createRuntime();
-const a = new WardensSDK({ hubUrl, trustedWardens: listText, runtime });
-const b = new WardensSDK({ hubUrl: otherHub, trustedWardens: listText, runtime });
-// ...
-await a.destroy(); // ends a's work worker, not the runtime
-await runtime.destroy(); // zeroizes the runtime's keys, then ends its workers
+const organizerKey = await LocalSigner.generate();
+const voterKey = await LocalSigner.generate();
+const organizer = new WardensSDK({ hubUrl, trustedWardens, signer: organizerKey });
+const voter = new WardensSDK({ hubUrl, trustedWardens, signer: voterKey });
+await Promise.all([organizer.init(), voter.init()]);
+
+const { electionId } = await organizer.createElection({
+  nu: 3,
+  theta: 2,
+  quorumQ: 2,
+  end: new Date(Date.now() + 3600_000),
+  eligibility: { type: 'census', voters: [{ publicKey: await voterKey.getPublicKey() }] },
+  ballot: { type: 'stock', numFields: 2, maxValue: 1 },
+});
+await organizer.waitForReady(electionId);
+
+let saved = ''; // keep the receipt somewhere durable
+await voter.castBallot(
+  { electionId, votes: [1, 0] },
+  {
+    onBuilt: ballot => {
+      saved = JSON.stringify(ballot.receipt);
+    },
+  }
+);
+
+await organizer.closeElection(electionId);
+const result = await organizer.waitForResult(electionId, { verify: true });
+console.log(result.trust, result.tally); // 'verified' [1n, 0n]
+
+await Promise.all([organizer.destroy(), voter.destroy()]);
+await Promise.all([organizerKey.destroy(), voterKey.destroy()]); // the SDKs do not own the keys
 ```
 
-`RuntimeOptions`: `inline` (one in-process instance, no workers), `wasm` (another location of the same file) and `workerFactory` (workers that run `@vocdoni/wardens-sdk/worker`). Pages need a CSP with `script-src 'wasm-unsafe-eval'` and `worker-src 'self'`; Vite needs `optimizeDeps: { exclude: ['@vocdoni/wardens-sdk'] }`.
+A verified election also needs its policy file installed on the hub and the wardens: see [the organizer guide](guides/organizer.md).
 
-`createVerifierWorker`, `createWasmVerifier`, `serveVerifier` (now `@vocdoni/wardens-sdk/verifier-worker`) and the `verifier` option are deprecated: they run a wasm-bindgen package the application builds itself.
+## Guides
 
-## Usage
+| Guide | Covers |
+|---|---|
+| [Trust](guides/trust.md) | The trusted-wardens list, which calls need it, self-consistency checks |
+| [Organizer](guides/organizer.md) | Creating, following, closing and reading an election; policy installation; recovery after a lost answer |
+| [Voting](guides/voting.md) | Casting, `onBuilt` recovery, revotes, signers, CSP credentials, the private envelope, ballot statuses |
+| [Verify](guides/verify.md) | Verifying an election, checking a receipt, reading a report, size limits |
+| [Errors](guides/errors.md) | Every error class and what to do about it |
 
-### Configuration
+[llms.txt](llms.txt) indexes these files for language models.
+
+## Configuration
 
 | Option | Meaning |
 |---|---|
 | `hubUrl` | Base URL of the hub. Required. |
 | `trustedWardens` | The trusted-wardens list as text: one `<slh_pk hex> <display name>` per line; blank lines and `#` lines are ignored. |
 | `trustSource` | `user` (default with a list) or `config` (a list the application's operator supplied). |
+| `signer` | A `WardensSigner` for the calls that sign: `LocalSigner`, or your own device or service. The SDK never destroys it. |
 | `runtime` | A shared `createRuntime()` runtime, which the SDK never destroys, or `RuntimeOptions` for one it owns. Default: the shared default runtime. |
-| `verifier` | Deprecated: `createVerifierWorker(...)` or `createWasmVerifier(...)` instead of the runtime. |
 | `fetch` | Replaces the global `fetch`. |
 | `clock` | Unix seconds; every protocol time comes from it. Default: the system clock. |
 | `timeouts` | `requestMs` (60 s, each GET and the create, close and extend POSTs) and `submitMs` (120 s, ballot batches). |
 | `retry` | `attempts` (16) and `backoffMs` (250) of the retry schedule, which also stops after 60 s of waits. |
 | `verifyHub` | Refuse at `init()` a hub on other protocol versions (default true). |
-| `logger` | `debug`, `info`, `warn`, `error`; silent by default. It never receives hub text, keys or votes. |
+| `logger` | `debug`, `info`, `warn`, `error`; silent by default. It never receives hub text, keys, votes or credentials. |
 
-`sdk.api` works at once; every other method needs `await sdk.init()` first.
+`sdk.api` works at once; every other method needs `await sdk.init()` first. The facade has shortcuts for the common calls (`createElection`, `waitForReady`, `closeElection`, `waitForResult`, `castBallot`, `waitForBallotStatus`, `verifyElection`, `checkReceipt`); the same calls and more are on `sdk.organizer`, `sdk.voter`, `sdk.csp` and `sdk.verifier`.
 
-### Reading the hub
+## Reading the hub
 
 | Call | Returns |
 |---|---|
@@ -122,78 +148,58 @@ await runtime.destroy(); // zeroizes the runtime's keys, then ends its workers
 
 Pages are 0-based; `limit` is 1 to 100. Ids are lowercase hex; an optional `0x` and either case are accepted on input. Committee indices are 1-based. `stateCount(info, state)` reads the election count of a state from `info.elections`. An answer over 1 MiB is refused, and a busy hub (503, code 5030) is retried after its `Retry-After`, at most 8 tries and 60 s of waits.
 
-Tallies, sums, weights and `maxValue` are u64 values served as **decimal strings**, because a JSON number loses precision above 2^53. They stay strings in the SDK; `parseDecimal` gives the exact `bigint`, `formatDecimal` groups digits for display, and a hub that sends such a value as a number gets a `HubDecodeError` instead of a silently wrong figure.
+Tallies, sums, weights and `maxValue` are u64 values served as decimal strings, because a JSON number loses precision above 2^53. They stay strings in `sdk.api`; `parseDecimal` gives the exact `bigint`, `formatDecimal` groups digits for display, and a hub that sends such a value as a number gets a `HubDecodeError` instead of a silently wrong figure. The organizer and voter services return `bigint`.
 
-### Verifying an election
+Two status types exist. `BallotStatus` is a ballot's fate as the voter service follows it (`unknown`, `quarantined`, `rejected`, `logged`, `superseded`, `excluded`, `counted`). `BallotLookupStatus` is the explorer API's own word on a package (`unknown`, `logged`, `quarantined`, `rejected`), reported by the hub.
 
-`sdk.verifyElection(id, { checkBallotProofs, receipt, onProgress, signal, selfConsistency })` (also `sdk.verifier.verifyElection`) resolves with a `Report` whatever the outcome:
+## The WASM runtime
 
-| `verdict` | Meaning |
-|---|---|
-| `verified` | Every check passed on the data the hub served. Read `state`: a proven `failed_inconsistent` is a verified failure, and has no tally. |
-| `refuted` | The data is wrong. |
-| `incomplete` | The check could not finish (network, limit, trap, missing policy). It says nothing about the election. |
-| `notClosed` | The election has no manifest yet. |
-| `cancelled` | The `signal` was aborted. |
+The SDK ships one `.wasm` and loads it on the first call that needs it, never for `sdk.api`. Its sha256 is compiled into the SDK and checked before every compile: other bytes give `WasmError` `integrity`. Seeds live in a `keys` worker, ballots are built in a `work` worker per SDK, and each verification runs in a `verify` worker of its own. Node workers keep the process alive only while a call is pending.
 
-`Report`, `ReceiptReport` and `Progress` are the wasm crate's types. The report also carries `verifiedElection` (from the authenticated params), `tally` (per field for a stock election, per packed lane for a verified one, as the hub publishes it), `consistency`, `partials` (a count), `checkKind`, `ballotProofsChecked`, `receipt` (the fate of the package you named; read it only when the verdict is `verified`), `trustSource`, `trustListSha256` and `bytesReceived`. A report belongs to the run that produced it: do not show it next to another hub, election, trusted list or proof option. `onProgress` gets `{ phase, batchesDone, batchesTotal, proofsChecked }`; `batchesDone` starts again at 0 in the `revisit` phase.
-
-Before a run the SDK reads the election's size (`sdk.planVerification`) and refuses above 100,000 ballots, or 2,000 with every ballot proof checked, with a `VerificationLimitError` whose `plan.cliCommand` is the native equivalent.
-
-### Checking a receipt
-
-A receipt file is `{ "electionId", "pkgDigest", "paramsHex" }`, as the voting application saved it (`castBallot` returns one).
+Every SDK given no `runtime` shares a default one. `createRuntime()` makes another, which its creator ends with `runtime.destroy()`; an SDK given options instead creates and destroys its own:
 
 ```typescript
-const receipt = parseReceipt(await readFile('receipt.json', 'utf8'));
-const light = await sdk.checkReceipt(receipt);                       // verified elections
-const full = await sdk.verifyElection(receipt.electionId, { receipt }); // any election
-console.log(light.receipt?.counted, full.receipt);
+import { WardensSDK, createRuntime } from '@vocdoni/wardens-sdk';
+
+const shared = createRuntime();
+const a = new WardensSDK({ hubUrl, trustedWardens, runtime: shared });
+const b = new WardensSDK({ hubUrl: 'https://other.example.org', trustedWardens, runtime: shared });
+// ...
+await a.destroy(); // ends a's work worker, not the runtime
+await b.destroy();
+await shared.destroy(); // zeroizes the runtime's keys, then ends its workers
 ```
 
-The light check pins the election to the params in the receipt, relies on fewer than r dishonest wardens, and cannot tell why a receipt is not counted. The full check can; given a whole receipt it pins its params too (`receipt.pinned`), and params the hub does not serve give `refuted`. A bare digest is an unpinned lookup. Either way the hub sees which receipt is asked about, and from which address.
+`RuntimeOptions`: `inline` (one in-process instance, no workers, no isolation), `wasm` (another location of the same file) and `workerFactory` (workers that run `@vocdoni/wardens-sdk/worker`).
 
-### Trust
+## In a browser
 
-The list goes in the configuration; `init()` checks its syntax and throws `TrustAnchorError` (`malformed` or `empty`), and `sdk.trust` then gives its source and size. The SDK never falls back to another list: without one, `verifyElection` and `checkReceipt` throw `TrustAnchorError` `missing`.
+- The page needs a content security policy that allows `script-src 'wasm-unsafe-eval'` and `worker-src 'self'`. Without `crypto.subtle` (plain http) the SDK falls back to its own SHA-256.
+- Vite needs `optimizeDeps: { exclude: ['@vocdoni/wardens-sdk'] }`, so the worker and `.wasm` URLs stay resolvable.
+- Reading needs the hub to run with `--cors-origin <your origin>`; casting, creating and closing from a page need `--cors-write-origin <your origin>` as well. A hub with neither sends no CORS headers, and a browser then reports a network error that looks like an outage (`HubNetworkError`).
+- A tab verifies at most 100,000 ballots, or 2,000 when it checks every ballot proof. Above that `verifyElection` throws `VerificationLimitError`, whose `plan.cliCommand` is the native check.
+- A page that holds seeds should destroy its keys (`signer.destroy()`) when it is done; closing the tab ends the workers but gives no zeroization guarantee.
 
-`verifyElection(id, { selfConsistency: true })` checks against the hub's own warden list instead, and only when no list is configured: the report then has `trustSource: 'hub'` and shows only that the hub is consistent with itself. Never present it as a verification.
-
-### Errors
-
-| Error | When |
-|---|---|
-Every error is a `WardensError` with a string `code` and a `retryable` flag.
-
-| Error | When |
-|---|---|
-| `ExplorerApiError` | The explorer API answered `{error, code}`: `apiCode`, `status`, `retryAfter`, `detail` (the hub's text), `notFound`, `busy` |
-| `HubNetworkError` | No answer: down, refused by CORS (a browser cannot tell them apart) or `timedOut` |
-| `HubHttpError`, `HubDecodeError`, `HubResponseTooLargeError` | An answer that is not the API's, or over its size cap |
-| `HubApiError` | A protocol route (`/v1`) refused: `hubCode`, `detail`, `batchErrors` |
-| `ConfigError`, `NotInitializedError`, `HubVersionError` | A bad configuration, a call before `init()`, a hub on other protocol versions |
-| `InvalidInputError`, `ReceiptError` | An argument the hub would refuse (`reason` `integer`, `hex`, ...), a malformed receipt |
-| `TrustAnchorError` | A missing, malformed or empty list, or `selfConsistency` beside a list |
-| `WasmError` | The `.wasm` failed to load (`load`), its sha256 pin (`integrity`), trapped (`trap`) or lost its worker (`worker`) |
-| `VerificationLimitError` | An election too large for the in-browser check |
-
-Hub text (`detail`, `body`) stays on the error object, cut at 512 characters; it is never logged or copied into a message. An aborted `signal` rejects with its reason.
+The [explorer](../../apps/explorer/README.md) is an application built on this package.
 
 ## Development
 
 ```bash
-pnpm install          # at the repository root
-pnpm --filter @vocdoni/wardens-sdk wasm:dev   # wasm/: the .wasm, its glue and manifest.json
+pnpm install                                  # at the repository root
+scripts/sdk-wasm-build.sh production          # at the repository root: wasm/ with the .wasm, its glue and manifest.json
 pnpm --filter @vocdoni/wardens-sdk lint
 pnpm --filter @vocdoni/wardens-sdk test
 pnpm --filter @vocdoni/wardens-sdk build
+pnpm --filter @vocdoni/wardens-sdk docs:check # type-checks every code block of the README and the guides, checks links
 ```
 
-`pnpm build` needs `wasm/`; the unit tests skip their real-WASM cases without it.
+`pnpm build` needs `wasm/`; the unit tests skip their real-WASM cases without it. `docs:check` needs a build, since it compiles the documentation's code against `dist/`. After editing a guide, `pnpm docs:build` rewrites `llms.txt`.
 
-`pnpm test:e2e` runs against live hubs and is skipped without `HUB_URL`. It also takes `ELECTION_ID`, `TRUSTED_LIST`, `VERIFIER_PKG` (the wasm package's JS entry, built `--target nodejs`), `EXPECTED_TALLY` and `RECEIPT_FILE`; see `test/e2e/hub.test.ts`.
+`pnpm test:e2e` runs against live hubs and is skipped without `HUB_URL`; see `test/e2e/hub.test.ts` for its variables.
 
-The API types are generated from the hub's `apps/explorer/openapi.json` into `src/api/openapi.ts` by `pnpm gen:api`; `pnpm gen:api:check` fails when the committed file is stale. `src/api/types.ts` only names them. `createMockVerifierModule` stands in for the wasm package in tests and development.
+The API types are generated from the hub's `apps/explorer/openapi.json` into `src/api/openapi.ts` by `pnpm gen:api`; `pnpm gen:api:check` fails when the committed file is stale. `src/api/types.ts` only names them.
+
+The Docker test network in `docker/` runs a stock and a verified hub with their wardens for development and end-to-end tests ([README](../../README.md#docker-test-network)).
 
 ## License
 
