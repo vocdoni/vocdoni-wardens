@@ -3,6 +3,7 @@ export * from './config';
 export * from './errors';
 export * from './hub';
 export * from './integers';
+export * from './keys';
 export * from './protocol';
 export * from './receipt';
 export * from './runtime';

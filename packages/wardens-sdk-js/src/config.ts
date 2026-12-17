@@ -1,5 +1,6 @@
 import { ConfigError, InvalidInputError } from './errors';
 import { requireSafeUint } from './integers';
+import type { WardensSigner } from './keys/types';
 import { isRuntime } from './runtime/create';
 import { checkRuntimeOptions } from './runtime/runtime';
 import type { RuntimeOptions, WardensRuntime } from './runtime/types';
@@ -45,6 +46,8 @@ export interface WardensSDKConfig {
   trustedWardens?: string;
   /** Where the list came from (shown in reports). Default 'user'. */
   trustSource?: 'user' | 'config';
+  /** The key of the calls that sign. The SDK never destroys it; its owner does. */
+  signer?: WardensSigner;
   /** For the SDK's own requests. */
   fetch?: typeof fetch;
   /** Every `now`, `cast_at` and close time comes from it. Default: the system clock. */
@@ -88,6 +91,7 @@ export interface WardensSDKSettings {
 export interface ResolvedConfig {
   settings: WardensSDKSettings;
   trustedWardens?: string;
+  signer?: WardensSigner;
   fetch: typeof fetch;
   clock: () => UnixSeconds;
   logger: Logger;
@@ -158,6 +162,16 @@ export const resolveConfig = (config: WardensSDKConfig): ResolvedConfig => {
   if (trustSource !== undefined && trustedWardens === undefined) {
     throw new ConfigError('trustSource needs trustedWardens');
   }
+  const { signer } = config;
+  if (
+    signer !== undefined &&
+    (!isObject(signer) ||
+      signer.algorithm !== 'ML-DSA-65' ||
+      typeof signer.getPublicKey !== 'function' ||
+      typeof signer.sign !== 'function')
+  ) {
+    throw new ConfigError('signer must be an ML-DSA-65 WardensSigner');
+  }
   if (config.clock !== undefined && typeof config.clock !== 'function') {
     throw new ConfigError('clock must be a function');
   }
@@ -215,6 +229,7 @@ export const resolveConfig = (config: WardensSDKConfig): ResolvedConfig => {
       verifyHub: config.verifyHub ?? true,
     },
     trustedWardens,
+    signer,
     fetch: resolveFetch(config.fetch),
     clock: config.clock ?? systemClock,
     logger,
