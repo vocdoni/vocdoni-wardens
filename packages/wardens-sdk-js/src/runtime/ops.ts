@@ -34,6 +34,14 @@ type Trusted = HandleRef<'TrustedSet'>;
 
 const key = (ctx: OpContext, ref: Key) => ctx.handles.get<Glue.SecretKey>(ref, 'SecretKey');
 
+// ---- Voter and CSP handles ----
+type KeySetRef = HandleRef<'KeySet'>;
+type Pending = HandleRef<'PendingBallot'>;
+const keySet = (ctx: OpContext, ref: KeySetRef) => ctx.handles.get<Glue.KeySet>(ref, 'KeySet');
+const pending = (ctx: OpContext, ref: Pending) =>
+  ctx.handles.get<Glue.PendingBallot>(ref, 'PendingBallot');
+// ---- end of voter and CSP handles ----
+
 /**
  * The RPC table: an op's name, its roles and the export it calls. Adding a WASM export to the
  * runtime is one entry here (and its type in glue.d.ts); the host's types follow from it.
@@ -117,6 +125,136 @@ export const OPS = {
   decode_package_status: def(UNTRUSTED, ({ glue }, bytes: Bytes) =>
     glue.decode_package_status(bytes)
   ),
+
+  // ---- Voter and CSP (SDK spec §5, §7): key sets, policies and ballots live in `work` ----
+  keyset_open: def(
+    UNTRUSTED,
+    (
+      { glue, handles },
+      info: Bytes,
+      electionId: string,
+      trusted: Trusted,
+      thetaRule: boolean,
+      allowThetaOne: boolean,
+      expectedParams: Bytes | null,
+      expectedOrganizer: Bytes | null
+    ) =>
+      handles.add(
+        'KeySet',
+        glue.keyset_open(
+          info,
+          electionId,
+          handles.get<Glue.TrustedSet>(trusted, 'TrustedSet'),
+          thetaRule,
+          allowThetaOne,
+          expectedParams,
+          expectedOrganizer
+        )
+      )
+  ),
+  'KeySet.describe': def(UNTRUSTED, (ctx, keys: KeySetRef) => keySet(ctx, keys).describe()),
+  policy_open: def(UNTRUSTED, (ctx, bytes: Bytes, keys: KeySetRef) =>
+    ctx.handles.add('Policy', ctx.glue.policy_open(bytes, keySet(ctx, keys)))
+  ),
+  census_weight: def(UNTRUSTED, (ctx, census: Bytes, keys: KeySetRef, voterId: string) =>
+    ctx.glue.census_weight(census, keySet(ctx, keys), voterId)
+  ),
+  credential_open: def(UNTRUSTED, (ctx, credential: Bytes, keys: KeySetRef, voterPk: Bytes) =>
+    ctx.glue.credential_open(credential, keySet(ctx, keys), voterPk)
+  ),
+  cast_at: def(UNTRUSTED, (ctx, keys: KeySetRef, now: bigint, min: bigint | null) =>
+    ctx.glue.cast_at(keySet(ctx, keys), now, min)
+  ),
+  ballot_prepare: def(
+    UNTRUSTED,
+    (
+      ctx,
+      keys: KeySetRef,
+      voterPk: Bytes,
+      votes: BigUint64Array,
+      weight: bigint,
+      castAt: bigint,
+      credential: Bytes | null
+    ) =>
+      ctx.handles.add(
+        'PendingBallot',
+        ctx.glue.ballot_prepare(keySet(ctx, keys), voterPk, votes, weight, castAt, credential)
+      )
+  ),
+  ballot_prepare_verified: def(
+    UNTRUSTED,
+    (
+      ctx,
+      keys: KeySetRef,
+      policy: HandleRef<'Policy'>,
+      voterPk: Bytes,
+      votes: BigUint64Array,
+      weight: bigint,
+      castAt: bigint,
+      credential: Bytes | null
+    ) =>
+      ctx.handles.add(
+        'PendingBallot',
+        ctx.glue.ballot_prepare_verified(
+          keySet(ctx, keys),
+          ctx.handles.get<Glue.Policy>(policy, 'Policy'),
+          voterPk,
+          votes,
+          weight,
+          castAt,
+          credential
+        )
+      )
+  ),
+  'PendingBallot.signing': def(UNTRUSTED, (ctx, ballot: Pending) => pending(ctx, ballot).signing()),
+  'PendingBallot.public_package': def(UNTRUSTED, (ctx, ballot: Pending) =>
+    pending(ctx, ballot).public_package()
+  ),
+  'PendingBallot.finish': def(UNTRUSTED, (ctx, ballot: Pending, sig: Bytes) =>
+    pending(ctx, ballot).finish(sig)
+  ),
+  envelope_describe: def(UNTRUSTED, (ctx, envelope: Bytes, keys: KeySetRef) =>
+    ctx.glue.envelope_describe(envelope, keySet(ctx, keys))
+  ),
+  submit_request: def(UNTRUSTED, ({ glue }, electionId: string, envelope: Bytes) =>
+    glue.submit_request(electionId, envelope)
+  ),
+  submit_response: def(
+    UNTRUSTED,
+    (ctx, keys: KeySetRef, envelope: Bytes, response: Bytes, trusted: Trusted) =>
+      ctx.glue.submit_response(
+        keySet(ctx, keys),
+        envelope,
+        response,
+        ctx.handles.get<Glue.TrustedSet>(trusted, 'TrustedSet')
+      )
+  ),
+  batch_certified: def(
+    UNTRUSTED,
+    (ctx, keys: KeySetRef, batch: Bytes, pkgDigest: string, trusted: Trusted) =>
+      ctx.glue.batch_certified(
+        keySet(ctx, keys),
+        batch,
+        pkgDigest,
+        ctx.handles.get<Glue.TrustedSet>(trusted, 'TrustedSet')
+      )
+  ),
+  credential_signing: def(
+    UNTRUSTED,
+    ({ glue }, electionId: string, voterId: string, weight: bigint) =>
+      glue.credential_signing(electionId, voterId, weight)
+  ),
+  credential_assemble: def(
+    UNTRUSTED,
+    ({ glue }, electionId: string, voterId: string, weight: bigint, sig: Bytes, cspPk: Bytes) =>
+      glue.credential_assemble(electionId, voterId, weight, sig, cspPk)
+  ),
+  credential_verify: def(
+    UNTRUSTED,
+    ({ glue }, credential: Bytes, cspPk: Bytes, electionId: string, voterId: string) =>
+      glue.credential_verify(credential, cspPk, electionId, voterId)
+  ),
+  // ---- end of voter and CSP ----
 
   verify_election: def(
     VERIFY,
