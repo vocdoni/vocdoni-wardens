@@ -1,0 +1,845 @@
+//! Sans-IO steps of the organizer, voter and sequencer flows: each returns the request to send or
+//! checks the response received. No IO and no clock (`now` is a parameter); randomness comes
+//! from the caller's `rng`. The native clients and the WASM exports both call these.
+use rand_core::CryptoRng;
+use wardens_crypto::lattice::Matrix;
+use wardens_crypto::{CryptoError, UserPublicKey, UserSigningKey};
+use wardens_protocol::batch::{log_head_next, package_digests};
+use wardens_protocol::ceremony::VerifiedKeySet;
+use wardens_protocol::credential::Credential;
+use wardens_protocol::package::{BallotEnvelope, build_package, full_pkg_digest, public_form};
+use wardens_protocol::params::{
+    CensusEntry, ElectionParams, Eligibility, FLAG_ALLOW_THETA_ONE, FLAG_VERIFIED, PARAMS_VERSION,
+    SignedClose, TrustedWardens, census_root, close_body, compute_election_id, extend_body,
+};
+use wardens_protocol::tags::sig as st;
+use wardens_protocol::wire::{
+    BatchCommittedResponse, CloseElection, CreateElection, CreateElectionResponse, ElectionInfo,
+    ExtendTallyDeadline, MAX_BATCH_BYTES, SubmitBatch, WardensResponse, batch_bytes,
+};
+use wardens_protocol::{Digest, ElectionId, VoterId, WardenId};
+
+use crate::error::{SdkError, VerifyError};
+
+/// A message for an organizer or voter key: tag `tag` over `body`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signing {
+    pub tag: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl Signing {
+    pub fn sign<R: CryptoRng + ?Sized>(
+        &self,
+        sk: &UserSigningKey,
+        rng: &mut R,
+    ) -> Result<Vec<u8>, CryptoError> {
+        sk.sign(self.tag, &self.body, rng)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ElectionSpec {
+    pub nu: u8,
+    pub theta: u8,
+    pub quorum_q: u8,
+    pub num_fields: u8,
+    pub max_value: u64,
+    pub start: u64,
+    pub end: u64,
+    pub allow_theta_one: bool,
+    /// Verified mode (`FLAG_VERIFIED`): every ballot needs a validity proof that the hub and
+    /// every warden check.
+    pub verified: bool,
+    /// `ElectionParams::ballot_rules`: the digest of the rules the ballot validator enforces.
+    pub ballot_rules: Digest,
+    /// `None`: the connected trusted wardens in ascending `WardenId` order, first `nu`.
+    pub committee: Option<Vec<WardenId>>,
+}
+
+/// What a voter accepts beyond a verified key set. The organizer chooses θ, and with θ = 1 a single warden
+/// can open every ballot, so the default refuses it even when the params set `allow_theta_one`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoterPolicy {
+    /// Accept an election with θ = 1.
+    pub allow_theta_one: bool,
+}
+
+/// `census` sorted by voter id without repeated entries; a voter listed with two weights is
+/// refused.
+pub fn sorted_census(mut census: Vec<CensusEntry>) -> Result<Vec<CensusEntry>, SdkError> {
+    census.sort_unstable();
+    census.dedup();
+    if census
+        .windows(2)
+        .any(|w| matches!(w, [a, b] if a.voter_id == b.voter_id))
+    {
+        return Err(SdkError::InvalidInput(
+            "census lists a voter with two weights",
+        ));
+    }
+    Ok(census)
+}
+
+/// The census eligibility of `census` (root and size), for [`prepare`]; the same census then
+/// goes to [`check_prepared`].
+pub fn census_eligibility(census: &[CensusEntry]) -> Result<Eligibility, SdkError> {
+    let census = sorted_census(census.to_vec())?;
+    Ok(Eligibility::Census {
+        root: census_root(&census)?,
+        size: u32::try_from(census.len())
+            .map_err(|_| SdkError::InvalidInput("census too large"))?,
+    })
+}
+
+/// The default committee: the hub's connected wardens that are in `trusted`, ascending, first
+/// `nu`.
+pub fn default_committee(
+    wardens: &WardensResponse,
+    nu: u8,
+    trusted: &TrustedWardens,
+) -> Result<Vec<WardenId>, SdkError> {
+    let mut ids: Vec<WardenId> = (wardens.wardens.iter())
+        .filter(|w| w.connected && trusted.contains(&w.warden_id))
+        .map(|w| w.warden_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let needed = usize::from(nu);
+    if ids.len() < needed {
+        return Err(SdkError::CommitteeUnavailable {
+            needed,
+            available: ids.len(),
+        });
+    }
+    ids.truncate(needed);
+    Ok(ids)
+}
+
+/// The params of a new election, validated against `trusted` at `now`: a nonce from `rng` (so a
+/// fresh election id) and, without `spec.committee`, the [`default_committee`] of `wardens`.
+pub fn prepare<R: CryptoRng + ?Sized>(
+    spec: ElectionSpec,
+    wardens: Option<&WardensResponse>,
+    eligibility: Eligibility,
+    organizer_pk: &[u8],
+    trusted: &TrustedWardens,
+    now: u64,
+    rng: &mut R,
+) -> Result<ElectionParams, SdkError> {
+    let committee = match (spec.committee, wardens) {
+        (Some(c), _) => c,
+        (None, Some(w)) => default_committee(w, spec.nu, trusted)?,
+        (None, None) => return Err(SdkError::InvalidInput("no committee and no warden list")),
+    };
+    let mut organizer_nonce = [0u8; 32];
+    rng.fill_bytes(&mut organizer_nonce);
+    let params = ElectionParams {
+        version: PARAMS_VERSION,
+        election_id: compute_election_id(organizer_pk, &organizer_nonce),
+        organizer_nonce,
+        nu: spec.nu,
+        theta: spec.theta,
+        quorum_q: spec.quorum_q,
+        num_fields: spec.num_fields,
+        max_value: spec.max_value,
+        start: spec.start,
+        end: spec.end,
+        flags: if spec.allow_theta_one {
+            FLAG_ALLOW_THETA_ONE
+        } else {
+            0
+        } | if spec.verified { FLAG_VERIFIED } else { 0 },
+        organizer_pk: organizer_pk.to_vec(),
+        eligibility,
+        ballot_rules: spec.ballot_rules,
+        committee,
+    };
+    params.validate(trusted, Some(now))?;
+    Ok(params)
+}
+
+/// The census to send with `params`, sorted by id without repeats: it must match their census
+/// root, or be empty in CSP mode; `params` must be `organizer_pk`'s.
+pub fn check_prepared(
+    params: &ElectionParams,
+    census: Vec<CensusEntry>,
+    organizer_pk: &[u8],
+) -> Result<Vec<CensusEntry>, SdkError> {
+    let census = sorted_census(census)?;
+    if params.organizer_pk != organizer_pk {
+        return Err(SdkError::InvalidInput("params of another organizer"));
+    }
+    if params.csp_key().is_none() {
+        params.check_census(&census)?;
+    } else if !census.is_empty() {
+        return Err(SdkError::InvalidInput("a CSP election has no census"));
+    }
+    Ok(census)
+}
+
+pub fn create_signing(params: &ElectionParams) -> Signing {
+    Signing {
+        tag: st::CREATE,
+        body: params.canonical(),
+    }
+}
+
+/// `POST /v1/elections`, once `organizer_sig` covers `params` under their organizer key.
+pub fn create_request(
+    params: &ElectionParams,
+    census: Vec<CensusEntry>,
+    organizer_sig: Vec<u8>,
+) -> Result<CreateElection, SdkError> {
+    params.verify_create_sig(&organizer_sig)?;
+    Ok(CreateElection {
+        params: params.clone(),
+        census,
+        organizer_sig,
+    })
+}
+
+pub fn check_created(
+    resp: &CreateElectionResponse,
+    params: &ElectionParams,
+) -> Result<(), SdkError> {
+    if resp.election_id != params.election_id {
+        return Err(VerifyError::WrongElection.into());
+    }
+    Ok(())
+}
+
+pub fn close_signing(id: &ElectionId, issued_at: u64) -> Signing {
+    Signing {
+        tag: st::CLOSE_AT,
+        body: close_body(id, issued_at),
+    }
+}
+
+/// `POST /close`, once `sig` is `organizer_pk`'s. A close issued before `start` is refused, by
+/// the hub and by every warden, for good (SPEC.md "Close").
+pub fn close_request(
+    id: &ElectionId,
+    issued_at: u64,
+    sig: Vec<u8>,
+    organizer_pk: &[u8],
+) -> Result<CloseElection, SdkError> {
+    let s = close_signing(id, issued_at);
+    UserPublicKey::from_bytes(organizer_pk)?.verify(s.tag, &s.body, &sig)?;
+    Ok(CloseElection {
+        election_id: *id,
+        close: SignedClose { issued_at, sig },
+    })
+}
+
+pub fn extend_signing(id: &ElectionId, tally_deadline: u64) -> Signing {
+    Signing {
+        tag: st::EXTEND,
+        body: extend_body(id, tally_deadline),
+    }
+}
+
+/// `POST /extend`, once `sig` is `organizer_pk`'s.
+pub fn extend_request(
+    id: &ElectionId,
+    tally_deadline: u64,
+    sig: Vec<u8>,
+    organizer_pk: &[u8],
+) -> Result<ExtendTallyDeadline, SdkError> {
+    let s = extend_signing(id, tally_deadline);
+    UserPublicKey::from_bytes(organizer_pk)?.verify(s.tag, &s.body, &sig)?;
+    Ok(ExtendTallyDeadline {
+        election_id: *id,
+        tally_deadline,
+        organizer_sig: sig,
+    })
+}
+
+/// The key set of `info` against `trusted` and the organizer's signature over its params; then,
+/// when given, the voter's θ rule and equality with the params this client created.
+pub fn open_key_set(
+    info: &ElectionInfo,
+    id: &ElectionId,
+    trusted: &TrustedWardens,
+    policy: Option<VoterPolicy>,
+    expected: Option<&ElectionParams>,
+) -> Result<VerifiedKeySet, SdkError> {
+    let key_set = info.key_set.as_ref().ok_or(SdkError::KeySetNotReady)?;
+    let vks = crate::verifier::check_key_set(key_set, &info.organizer_sig, trusted, id)?;
+    if let Some(p) = policy
+        && vks.params.theta < 2
+        && !p.allow_theta_one
+    {
+        return Err(VerifyError::ThetaBelowTwo {
+            theta: vks.params.theta,
+        }
+        .into());
+    }
+    if expected.is_some_and(|p| *p != vks.params) {
+        return Err(VerifyError::ParamsMismatch.into());
+    }
+    Ok(vks)
+}
+
+/// A ballot's `cast_at`: the voter's clock `now`, kept within `[start, end]` so a clock off the
+/// hub's still casts inside the window (SPEC.md "Ballot order").
+pub fn cast_at(params: &ElectionParams, now: u64) -> u64 {
+    now.max(params.start).min(params.end)
+}
+
+/// The `cast_at` of a ballot cast again after a `CastAtBehind { min }` refusal.
+pub fn recast_at(params: &ElectionParams, now: u64, min: u64) -> u64 {
+    cast_at(params, now).max(min)
+}
+
+/// The weight `credential` gives this voter: signed by the params' CSP key for this election.
+pub fn credential_weight(
+    params: &ElectionParams,
+    credential: &Credential,
+    voter_id: &VoterId,
+) -> Result<u64, SdkError> {
+    let csp_pk = params
+        .csp_key()
+        .ok_or(SdkError::InvalidInput("not a CSP election"))?;
+    Ok(credential.verify(csp_pk, &params.election_id, voter_id)?)
+}
+
+/// An unverified CSP election's ballot weight, [`credential_weight`], which must be 1. A verified
+/// election is refused; SPEC.md "CSP ballots" gives its path.
+pub fn stock_csp_weight(
+    params: &ElectionParams,
+    credential: &Credential,
+    voter_id: &VoterId,
+) -> Result<u64, SdkError> {
+    if params.csp_key().is_none() {
+        return Err(SdkError::InvalidInput("not a CSP election"));
+    }
+    if params.verified() {
+        return Err(SdkError::InvalidInput(
+            "a verified election's ballot needs a proof: wardens_circuit::voter::build_ballot",
+        ));
+    }
+    let weight = credential_weight(params, credential, voter_id)?;
+    if weight != 1 {
+        return Err(SdkError::InvalidInput(
+            "an unverified election takes credentials of weight 1 only",
+        ));
+    }
+    Ok(weight)
+}
+
+/// A built ballot waiting for the voter's signature: the full-form package, the validity proof
+/// of a verified election and the CSP credential's signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingBallot {
+    pub package: Vec<u8>,
+    pub validity_proof: Option<Vec<u8>>,
+    pub csp_sig: Option<Vec<u8>>,
+}
+
+impl PendingBallot {
+    /// Tag `ballot` over the `pkgDigest` of the package's public form.
+    pub fn signing(&self, params: &ElectionParams) -> Result<Signing, SdkError> {
+        Ok(Signing {
+            tag: st::BALLOT,
+            body: full_pkg_digest(params, &self.package)?.to_vec(),
+        })
+    }
+
+    /// The envelope, once `voter_sig` is `voter_pk`'s signature of [`Self::signing`].
+    pub fn finish(
+        self,
+        params: &ElectionParams,
+        voter_pk: Vec<u8>,
+        voter_sig: Vec<u8>,
+    ) -> Result<BallotEnvelope, SdkError> {
+        let mut env = BallotEnvelope::from_parts(params, self.package, voter_pk, voter_sig)?;
+        env.validity_proof = self.validity_proof;
+        env.csp_sig = self.csp_sig;
+        Ok(env)
+    }
+}
+
+/// An unverified election's ballot: range-checks `votes` (count and `<= max_value`) and builds
+/// the package binding `weight` and `cast_at` with `rng`. `matrix` is the election's.
+pub fn prepare_ballot<R: CryptoRng + ?Sized>(
+    keys: &VerifiedKeySet,
+    matrix: &Matrix,
+    voter_id: &VoterId,
+    votes: &[u64],
+    weight: u64,
+    cast_at: u64,
+    rng: &mut R,
+) -> Result<PendingBallot, SdkError> {
+    let package = build_package(keys, matrix, voter_id, weight, cast_at, votes, rng)?;
+    Ok(PendingBallot {
+        package,
+        validity_proof: None,
+        csp_sig: None,
+    })
+}
+
+/// `envelopes` must fit one batch the hub accepts.
+pub fn check_batch_size(envelopes: &[BallotEnvelope]) -> Result<(), SdkError> {
+    if batch_bytes(envelopes) > MAX_BATCH_BYTES {
+        return Err(SdkError::InvalidInput(
+            "batch over MAX_BATCH_BYTES; use submit_batches",
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /batches`; see [`check_batch_size`].
+pub fn batch_request(election_id: ElectionId, envelopes: Vec<BallotEnvelope>) -> SubmitBatch {
+    SubmitBatch {
+        election_id,
+        envelopes,
+    }
+}
+
+/// A `POST /batches` answer against the full-form `packages` sent, in order: the certificate
+/// against `trusted` over the logged ones, and the log head it chains to.
+pub fn check_committed(
+    keys: &VerifiedKeySet,
+    trusted: &TrustedWardens,
+    packages: &[Vec<u8>],
+    resp: &BatchCommittedResponse,
+) -> Result<(), SdkError> {
+    let c = &resp.certificate;
+    let public = public_forms(keys, packages)?;
+    // Quarantined or refused packages (verified elections) are left out, order kept.
+    let digests = package_digests(&public);
+    let out = || resp.quarantined.iter().chain(&resp.refused);
+    if out().any(|q| !digests.contains(q)) {
+        return Err(SdkError::InvalidInput(
+            "hub left out a package it was not sent",
+        ));
+    }
+    let logged: Vec<Vec<u8>> = public
+        .iter()
+        .zip(&digests)
+        .filter(|(_, d)| !out().any(|q| q == *d))
+        .map(|(p, _)| p.clone())
+        .collect();
+    c.verify_with_packages(&keys.params, trusted, &logged)
+        .map_err(VerifyError::Custody)?;
+    if log_head_next(&c.prev_head, c.batch_no, &c.d_b) != resp.log_head {
+        return Err(VerifyError::CertHead.into());
+    }
+    Ok(())
+}
+
+/// The public forms of submitted (full-form) packages: what the log holds and `D_b` covers
+/// (SPEC.md "Ballot package").
+pub(crate) fn public_forms(
+    keys: &VerifiedKeySet,
+    packages: &[Vec<u8>],
+) -> Result<Vec<Vec<u8>>, SdkError> {
+    (packages.iter())
+        .map(|p| Ok(public_form(&keys.params, p)?))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Each flow step under a seeded ChaCha20 stream against the protocol calls the clients made
+    //! before, in the same order with the same seed.
+    use std::sync::OnceLock;
+
+    use rand::rngs::ChaCha20Rng;
+    use rand::{Rng, SeedableRng};
+    use wardens_crypto::{KemSeed, WardenSigningKey};
+    use wardens_protocol::ceremony::{ElectionKeySet, WardenElectionKey};
+    use wardens_protocol::params::{sign_close, sign_create, sign_extend, voter_id, warden_id};
+    use wardens_protocol::state::ElectionState;
+    use wardens_protocol::wire::WardenInfo;
+
+    use super::*;
+
+    const NOW: u64 = 1_000;
+
+    fn rng(seed: u64) -> ChaCha20Rng {
+        ChaCha20Rng::seed_from_u64(seed)
+    }
+
+    struct Fixture {
+        organizer: UserSigningKey,
+        voter: UserSigningKey,
+        wardens: Vec<WardenSigningKey>,
+        trusted: TrustedWardens,
+        info: ElectionInfo,
+        keys: VerifiedKeySet,
+        matrix: Matrix,
+    }
+
+    fn spec(committee: Option<Vec<WardenId>>) -> ElectionSpec {
+        ElectionSpec {
+            nu: 3,
+            theta: 2,
+            quorum_q: 2,
+            num_fields: 2,
+            max_value: 10,
+            start: NOW,
+            end: NOW + 1_000,
+            allow_theta_one: false,
+            verified: false,
+            ballot_rules: [0x52; 32],
+            committee,
+        }
+    }
+
+    fn census(f: &Fixture) -> Vec<CensusEntry> {
+        vec![CensusEntry::unit(voter_id(f.voter.public_key().as_bytes()))]
+    }
+
+    /// Four trusted wardens; the committee is the first three. Built once: SLH-DSA is slow.
+    fn fixture() -> &'static Fixture {
+        static F: OnceLock<Fixture> = OnceLock::new();
+        F.get_or_init(|| {
+            let mut r = rng(7);
+            let wardens: Vec<_> = (0..4).map(|_| WardenSigningKey::generate(&mut r)).collect();
+            let trusted =
+                TrustedWardens::from_public_keys(wardens.iter().map(|w| w.public_key())).unwrap();
+            let organizer = UserSigningKey::from_seed(&[0x0A; 32]);
+            let voter = UserSigningKey::from_seed(&[0x0B; 32]);
+            let committee = wardens[..3]
+                .iter()
+                .map(|w| warden_id(&w.public_key()))
+                .collect();
+            let eligibility =
+                census_eligibility(&[CensusEntry::unit(voter_id(voter.public_key().as_bytes()))])
+                    .unwrap();
+            let pk = organizer.public_key().as_bytes().to_vec();
+            let params = prepare(
+                spec(Some(committee)),
+                None,
+                eligibility,
+                &pk,
+                &trusted,
+                NOW,
+                &mut r,
+            )
+            .unwrap();
+            let keys = (0..3u8)
+                .map(|i| {
+                    let seed = KemSeed::generate(&mut r);
+                    let sk = &wardens[usize::from(i)];
+                    WardenElectionKey::create(&params, i + 1, &seed, sk, &mut r).unwrap()
+                })
+                .collect();
+            let key_set = ElectionKeySet {
+                params: params.clone(),
+                keys,
+            };
+            let info = ElectionInfo {
+                organizer_sig: sign_create(&params, &organizer, &mut r).unwrap(),
+                params: params.clone(),
+                state: ElectionState::Ready,
+                key_set: Some(key_set.clone()),
+                batch_count: 0,
+                log_head: None,
+                close_sig: None,
+            };
+            let keys = key_set.verify(&trusted, None).unwrap();
+            let matrix = Matrix::for_election(&params.election_id).unwrap();
+            Fixture {
+                organizer,
+                voter,
+                wardens,
+                trusted,
+                info,
+                keys,
+                matrix,
+            }
+        })
+    }
+
+    #[test]
+    fn prepare_draws_the_nonce_then_fills_the_params() {
+        let f = fixture();
+        let pk = f.organizer.public_key().as_bytes().to_vec();
+        let elig = census_eligibility(&census(f)).unwrap();
+        let mut wardens = WardensResponse {
+            wardens: (f.wardens.iter().rev())
+                .map(|w| WardenInfo {
+                    warden_id: warden_id(&w.public_key()),
+                    slh_pk: w.public_key().as_bytes().to_vec(),
+                    display_name: String::new(),
+                    connected: true,
+                })
+                .collect(),
+        };
+        // One warden down and one unknown: the committee is the other three, ascending.
+        wardens.wardens[0].connected = false;
+        wardens.wardens.push(WardenInfo {
+            warden_id: [0xEE; 32],
+            ..wardens.wardens[1].clone()
+        });
+        let got = prepare(
+            spec(None),
+            Some(&wardens),
+            elig.clone(),
+            &pk,
+            &f.trusted,
+            NOW,
+            &mut rng(1),
+        )
+        .unwrap();
+
+        let mut committee: Vec<WardenId> = f.wardens[..3]
+            .iter()
+            .map(|w| warden_id(&w.public_key()))
+            .collect();
+        committee.sort_unstable();
+        let mut nonce = [0u8; 32];
+        rng(1).fill_bytes(&mut nonce);
+        let want = ElectionParams {
+            version: PARAMS_VERSION,
+            election_id: compute_election_id(&pk, &nonce),
+            organizer_nonce: nonce,
+            nu: 3,
+            theta: 2,
+            quorum_q: 2,
+            num_fields: 2,
+            max_value: 10,
+            start: NOW,
+            end: NOW + 1_000,
+            flags: 0,
+            organizer_pk: pk.clone(),
+            eligibility: elig.clone(),
+            ballot_rules: [0x52; 32],
+            committee,
+        };
+        assert_eq!(got, want);
+
+        // `now` is the caller's: an end at or before it is refused.
+        let late = prepare(
+            spec(None),
+            Some(&wardens),
+            elig.clone(),
+            &pk,
+            &f.trusted,
+            NOW + 1_000,
+            &mut rng(1),
+        );
+        assert!(matches!(late, Err(SdkError::Params(_))), "{late:?}");
+        wardens.wardens[1].connected = false;
+        assert!(matches!(
+            prepare(
+                spec(None),
+                Some(&wardens),
+                elig.clone(),
+                &pk,
+                &f.trusted,
+                NOW,
+                &mut rng(1)
+            ),
+            Err(SdkError::CommitteeUnavailable {
+                needed: 3,
+                available: 2
+            })
+        ));
+        assert!(matches!(
+            prepare(spec(None), None, elig, &pk, &f.trusted, NOW, &mut rng(1)),
+            Err(SdkError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn create_request_carries_the_protocol_signature() {
+        let f = fixture();
+        let params = &f.info.params;
+        let pk = f.organizer.public_key().as_bytes().to_vec();
+        let census = check_prepared(params, census(f), &pk).unwrap();
+        let sig = create_signing(params)
+            .sign(&f.organizer, &mut rng(2))
+            .unwrap();
+        assert_eq!(sig, sign_create(params, &f.organizer, &mut rng(2)).unwrap());
+        let req = create_request(params, census.clone(), sig.clone()).unwrap();
+        assert_eq!(
+            req,
+            CreateElection {
+                params: params.clone(),
+                census: census.clone(),
+                organizer_sig: sig,
+            }
+        );
+        // A signature by another key, or over other params, is refused before any POST.
+        let other = create_signing(params).sign(&f.voter, &mut rng(2)).unwrap();
+        assert!(create_request(params, census.clone(), other).is_err());
+        let voter_pk = f.voter.public_key().as_bytes().to_vec();
+        assert!(matches!(
+            check_prepared(params, census.clone(), &voter_pk),
+            Err(SdkError::InvalidInput(_))
+        ));
+        assert!(check_prepared(params, Vec::new(), &pk).is_err());
+
+        let mut resp = CreateElectionResponse {
+            election_id: params.election_id,
+            state: ElectionState::KeyCeremony,
+        };
+        check_created(&resp, params).unwrap();
+        resp.election_id[0] ^= 1;
+        assert!(matches!(
+            check_created(&resp, params),
+            Err(SdkError::Verify(VerifyError::WrongElection))
+        ));
+    }
+
+    #[test]
+    fn close_and_extend_requests_carry_the_protocol_signatures() {
+        let f = fixture();
+        let (id, pk) = (f.info.params.election_id, f.organizer.public_key());
+        let pk = pk.as_bytes();
+        let sig = close_signing(&id, NOW + 5)
+            .sign(&f.organizer, &mut rng(3))
+            .unwrap();
+        let req = close_request(&id, NOW + 5, sig, pk).unwrap();
+        assert_eq!(
+            req,
+            CloseElection {
+                election_id: id,
+                close: sign_close(&id, NOW + 5, &f.organizer, &mut rng(3)).unwrap(),
+            }
+        );
+        let wrong = close_signing(&id, NOW + 6)
+            .sign(&f.organizer, &mut rng(3))
+            .unwrap();
+        assert!(close_request(&id, NOW + 5, wrong, pk).is_err());
+
+        let sig = extend_signing(&id, NOW + 9)
+            .sign(&f.organizer, &mut rng(4))
+            .unwrap();
+        let req = extend_request(&id, NOW + 9, sig, pk).unwrap();
+        assert_eq!(
+            req,
+            ExtendTallyDeadline {
+                election_id: id,
+                tally_deadline: NOW + 9,
+                organizer_sig: sign_extend(&id, NOW + 9, &f.organizer, &mut rng(4)).unwrap(),
+            }
+        );
+        let voter_pk = f.voter.public_key().as_bytes().to_vec();
+        let sig = extend_signing(&id, NOW + 9)
+            .sign(&f.organizer, &mut rng(4))
+            .unwrap();
+        assert!(extend_request(&id, NOW + 9, sig, &voter_pk).is_err());
+    }
+
+    #[test]
+    fn ballot_is_the_protocol_package_signed_with_the_same_stream() {
+        let f = fixture();
+        let params = &f.keys.params;
+        let vid = voter_id(f.voter.public_key().as_bytes());
+        let pk = f.voter.public_key().as_bytes().to_vec();
+        let at = cast_at(params, NOW + 7);
+
+        let mut r = rng(5);
+        let pending = prepare_ballot(&f.keys, &f.matrix, &vid, &[3, 4], 1, at, &mut r).unwrap();
+        let sig = pending
+            .signing(params)
+            .unwrap()
+            .sign(&f.voter, &mut r)
+            .unwrap();
+        let env = pending.clone().finish(params, pk.clone(), sig).unwrap();
+
+        let mut r = rng(5);
+        let package = build_package(&f.keys, &f.matrix, &vid, 1, at, &[3, 4], &mut r).unwrap();
+        let want = BallotEnvelope::sign(params, package, &f.voter, &mut r).unwrap();
+        assert_eq!(env, want);
+
+        // A signature over another package is refused; a proof and credential ride along.
+        let other = prepare_ballot(&f.keys, &f.matrix, &vid, &[3, 4], 1, at, &mut r).unwrap();
+        let sig = other
+            .signing(params)
+            .unwrap()
+            .sign(&f.voter, &mut r)
+            .unwrap();
+        assert!(matches!(
+            pending.clone().finish(params, pk.clone(), sig.clone()),
+            Err(SdkError::Package(_))
+        ));
+        let extra = PendingBallot {
+            validity_proof: Some(vec![1]),
+            csp_sig: Some(vec![2]),
+            ..other
+        };
+        let env = extra.finish(params, pk, sig).unwrap();
+        assert_eq!(
+            (env.validity_proof, env.csp_sig),
+            (Some(vec![1]), Some(vec![2]))
+        );
+        assert!(matches!(
+            prepare_ballot(&f.keys, &f.matrix, &vid, &[3, 11], 1, at, &mut r),
+            Err(SdkError::Package(_))
+        ));
+    }
+
+    #[test]
+    fn cast_at_is_the_clock_within_the_window() {
+        let params = &fixture().keys.params;
+        let (start, end) = (params.start, params.end);
+        assert_eq!(cast_at(params, 0), start);
+        assert_eq!(cast_at(params, start + 3), start + 3);
+        assert_eq!(cast_at(params, u64::MAX), end);
+        assert_eq!(recast_at(params, start + 3, start + 9), start + 9);
+        assert_eq!(recast_at(params, start + 9, start + 3), start + 9);
+    }
+
+    #[test]
+    fn key_set_is_opened_against_the_trusted_list_and_the_pins() {
+        let f = fixture();
+        let id = f.info.params.election_id;
+        let open = |info: &ElectionInfo, expected: Option<&ElectionParams>| {
+            open_key_set(
+                info,
+                &id,
+                &f.trusted,
+                Some(VoterPolicy::default()),
+                expected,
+            )
+        };
+        assert_eq!(
+            open(&f.info, Some(&f.info.params)).unwrap().params,
+            f.keys.params
+        );
+        let mut other = f.info.params.clone();
+        other.max_value += 1;
+        assert!(matches!(
+            open(&f.info, Some(&other)),
+            Err(SdkError::Verify(VerifyError::ParamsMismatch))
+        ));
+        let mut info = f.info.clone();
+        info.organizer_sig = sign_create(&other, &f.organizer, &mut rng(6)).unwrap();
+        assert!(matches!(
+            open(&info, None),
+            Err(SdkError::Verify(VerifyError::OrganizerSignature(_)))
+        ));
+        info.key_set = None;
+        assert!(matches!(open(&info, None), Err(SdkError::KeySetNotReady)));
+    }
+
+    #[test]
+    fn batch_request_is_one_batch_within_the_byte_cap() {
+        let env = BallotEnvelope {
+            version: wardens_protocol::package::ENVELOPE_VERSION,
+            package: vec![1; 64],
+            voter_pk: vec![2; 8],
+            voter_sig: vec![3; 8],
+            validity_proof: None,
+            csp_sig: None,
+        };
+        let id = fixture().info.params.election_id;
+        let req = batch_request(id, vec![env.clone()]);
+        assert_eq!((req.election_id, req.envelopes), (id, vec![env.clone()]));
+        check_batch_size(std::slice::from_ref(&env)).unwrap();
+        let big = BallotEnvelope {
+            validity_proof: Some(vec![0; MAX_BATCH_BYTES]),
+            ..env
+        };
+        assert!(matches!(
+            check_batch_size(&[big]),
+            Err(SdkError::InvalidInput(_))
+        ));
+    }
+}

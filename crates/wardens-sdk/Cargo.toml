@@ -16,6 +16,7 @@ test-hooks = []
 wardens-protocol.workspace = true
 wardens-crypto.workspace = true
 reqwest.workspace = true
+rand_core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

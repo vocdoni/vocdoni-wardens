@@ -12,8 +12,8 @@ use wardens_crypto::lattice::{
     Commitment, LatticeError, Matrix, Opening, T0_BYTES, check, commit, expand_r, kat_digest,
 };
 use wardens_crypto::{
-    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, KemSeed, UserSigningKey, ballot_ctx, h,
-    lattice_seed, share_with_coeffs,
+    CT_LEN, Ciphertext, Digest, Fp, KemDecapsKey, KemSeed, UserPublicKey, UserSigningKey,
+    ballot_ctx, h, lattice_seed, share_with_coeffs,
 };
 use zeroize::Zeroizing;
 
@@ -685,10 +685,27 @@ impl BallotEnvelope {
         rng: &mut R,
     ) -> Result<BallotEnvelope, PackageError> {
         let voter_sig = sk.sign(st::BALLOT, &full_pkg_digest(params, &package)?, rng)?;
+        let voter_pk = sk.public_key().as_bytes().to_vec();
+        BallotEnvelope::from_parts(params, package, voter_pk, voter_sig)
+    }
+
+    /// The envelope of a full-form `package` signed elsewhere (an external signer): refused
+    /// unless `voter_sig` is `voter_pk`'s tag `ballot` signature over its `pkgDigest`.
+    pub fn from_parts(
+        params: &ElectionParams,
+        package: Vec<u8>,
+        voter_pk: Vec<u8>,
+        voter_sig: Vec<u8>,
+    ) -> Result<BallotEnvelope, PackageError> {
+        UserPublicKey::from_bytes(&voter_pk)?.verify(
+            st::BALLOT,
+            &full_pkg_digest(params, &package)?,
+            &voter_sig,
+        )?;
         Ok(BallotEnvelope {
             version: ENVELOPE_VERSION,
             package,
-            voter_pk: sk.public_key().as_bytes().to_vec(),
+            voter_pk,
             voter_sig,
             validity_proof: None,
             csp_sig: None,

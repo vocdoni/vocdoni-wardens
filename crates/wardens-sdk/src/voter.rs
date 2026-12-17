@@ -10,26 +10,20 @@ use wardens_protocol::VoterId;
 use wardens_protocol::ceremony::VerifiedKeySet;
 use wardens_protocol::credential::Credential;
 use wardens_protocol::error::PackageError;
-use wardens_protocol::package::{BallotEnvelope, build_package, full_pkg_digest};
+use wardens_protocol::package::{BallotEnvelope, full_pkg_digest};
 use wardens_protocol::params::{ElectionParams, TrustedWardens, voter_id};
 
-use wardens_protocol::wire::{BatchCommittedResponse, SubmitBatch};
+use wardens_protocol::wire::BatchCommittedResponse;
 
 use crate::client::HubClient;
-use crate::error::{SdkError, VerifyError};
+use crate::error::SdkError;
+pub use crate::flow::VoterPolicy;
+use crate::flow::{self, PendingBallot};
 
 /// The receipt of a ballot the voter built: `pkgDigest` of its package's public form, the form
 /// the log holds (SPEC.md "Ballot package"). `env.package` is the full form the voter submits.
 pub fn receipt(params: &ElectionParams, env: &BallotEnvelope) -> Result<Digest, SdkError> {
     Ok(full_pkg_digest(params, &env.package)?)
-}
-
-/// What a voter accepts beyond a verified key set. The organizer chooses θ, and with θ = 1 a single warden
-/// can open every ballot, so the default refuses it even when the params set `allow_theta_one`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VoterPolicy {
-    /// Accept an election with θ = 1.
-    pub allow_theta_one: bool,
 }
 
 /// Fetches the key set and verifies it against the local `TrustedWardens` and the organizer's
@@ -51,24 +45,19 @@ pub async fn fetch_verified_key_set_with_policy(
     policy: VoterPolicy,
 ) -> Result<VerifiedKeySet, SdkError> {
     let info = client.election(id).await?;
-    let key_set = info.key_set.ok_or(SdkError::KeySetNotReady)?;
-    let vks = crate::verifier::check_key_set(&key_set, &info.organizer_sig, trusted, id)?;
-    if vks.params.theta < 2 && !policy.allow_theta_one {
-        return Err(VerifyError::ThetaBelowTwo {
-            theta: vks.params.theta,
-        }
-        .into());
-    }
-    Ok(vks)
+    flow::open_key_set(&info, id, trusted, Some(policy), None)
 }
 
 /// A ballot's `cast_at`: this machine's clock, kept within `[start, end]` so a clock off the
 /// hub's still casts inside the window (SPEC.md "Ballot order").
 pub fn cast_at(params: &ElectionParams) -> u64 {
-    let now = SystemTime::now()
+    flow::cast_at(params, unix_now())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    now.max(params.start).min(params.end)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Submits the ballot `build(cast_at)` alone, cast at this machine's clock ([`cast_at`]); see
@@ -96,14 +85,11 @@ pub async fn cast_ballot_at<F>(
 where
     F: FnMut(u64) -> Result<BallotEnvelope, SdkError>,
 {
-    let batch = |envelope: BallotEnvelope| SubmitBatch {
-        election_id: keys.params.election_id,
-        envelopes: vec![envelope],
-    };
+    let batch = |envelope| flow::batch_request(keys.params.election_id, vec![envelope]);
     match client.submit_batch(&batch(build(first)?)).await {
         Err(e) => match e.cast_at_behind() {
             Some(min) => {
-                let again = batch(build(cast_at(&keys.params).max(min))?);
+                let again = batch(build(flow::recast_at(&keys.params, unix_now(), min))?);
                 client.submit_batch(&again).await
             }
             None => Err(e),
@@ -209,21 +195,27 @@ impl Voter {
     ) -> Result<BallotEnvelope, SdkError> {
         let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
-        let package = build_package(
+        let pending = flow::prepare_ballot(
             keys,
             &matrix,
             &self.voter_id(),
+            votes,
             weight,
             cast_at,
-            votes,
             &mut rng,
         )?;
-        Ok(BallotEnvelope::sign(
-            &keys.params,
-            package,
-            &self.sk,
-            &mut rng,
-        )?)
+        self.sign_pending(&keys.params, pending, &mut rng)
+    }
+
+    /// Signs `pending` with the stream that built it, as `BallotEnvelope::sign` would.
+    fn sign_pending(
+        &self,
+        params: &ElectionParams,
+        pending: PendingBallot,
+        rng: &mut impl rand_core::CryptoRng,
+    ) -> Result<BallotEnvelope, SdkError> {
+        let sig = (pending.signing(params)?.sign(&self.sk, rng)).map_err(PackageError::from)?;
+        pending.finish(params, self.sk.public_key().as_bytes().to_vec(), sig)
     }
 
     /// An unverified CSP election's ballot: checks `credential` (weight 1) against the params'
@@ -235,21 +227,7 @@ impl Voter {
         votes: &[u64],
         credential: &Credential,
     ) -> Result<BallotEnvelope, SdkError> {
-        let params = &keys.params;
-        let csp_pk = params
-            .csp_key()
-            .ok_or(SdkError::InvalidInput("not a CSP election"))?;
-        if params.verified() {
-            return Err(SdkError::InvalidInput(
-                "a verified election's ballot needs a proof: wardens_circuit::voter::build_ballot",
-            ));
-        }
-        let weight = credential.verify(csp_pk, &params.election_id, &self.voter_id())?;
-        if weight != 1 {
-            return Err(SdkError::InvalidInput(
-                "an unverified election takes credentials of weight 1 only",
-            ));
-        }
+        let weight = flow::stock_csp_weight(&keys.params, credential, &self.voter_id())?;
         let mut env = self.sign_ballot(keys, votes, weight, cast_at(&keys.params))?;
         env.csp_sig = Some(credential.signature.clone());
         Ok(env)
@@ -268,24 +246,18 @@ impl Voter {
         let matrix = self.matrix(keys)?;
         let mut rng = os_rng();
         let cast_at = cast_at(&keys.params);
-        let mut package =
-            build_package(keys, &matrix, &self.voter_id(), 1, cast_at, votes, &mut rng)?;
+        let mut pending =
+            flow::prepare_ballot(keys, &matrix, &self.voter_id(), votes, 1, cast_at, &mut rng)?;
         let layout = PackageLayout::new(&keys.params);
         for &i in indices {
             let range = layout
                 .ct_range(i)
                 .ok_or(SdkError::InvalidInput("warden index out of range"))?;
-            let byte = package
-                .get_mut(range.start)
+            let byte = (pending.package.get_mut(range.start))
                 .ok_or(SdkError::InvalidInput("package shorter than its layout"))?;
             *byte ^= 0x01;
         }
-        Ok(BallotEnvelope::sign(
-            &keys.params,
-            package,
-            &self.sk,
-            &mut rng,
-        )?)
+        self.sign_pending(&keys.params, pending, &mut rng)
     }
 
     /// Test hook: shares `votes` as usual, then adds one to every share of each warden in
@@ -339,11 +311,11 @@ impl Voter {
             &rows,
             &mut rng,
         )?;
-        Ok(BallotEnvelope::sign(
-            &keys.params,
+        let pending = PendingBallot {
             package,
-            &self.sk,
-            &mut rng,
-        )?)
+            validity_proof: None,
+            csp_sig: None,
+        };
+        self.sign_pending(&keys.params, pending, &mut rng)
     }
 }
