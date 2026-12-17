@@ -68,39 +68,8 @@ export interface VerifierRunOptions {
   signal?: AbortSignal;
 }
 
-/** Something that runs the wasm verifier: on the SDK's runtime, U0's worker client, or a mock. */
+/** Runs the wasm verifier's checks on a runtime, each in a `verify` instance of its own. */
 export interface Verifier {
   verifyElection(request: VerifyElectionRequest, options?: VerifierRunOptions): Promise<Report>;
   checkReceipt(request: CheckReceiptRequest, options?: VerifierRunOptions): Promise<Report>;
-  /** Frees the worker or the module. */
-  dispose?(): void;
 }
-
-/**
- * The verifier exports of the wasm package (wasm-bindgen). The web target also exports
- * `default`, its init function; the nodejs target does not.
- */
-export interface VerifierModule {
-  default?: (input?: unknown) => Promise<unknown>;
-  verify_election(
-    hubUrl: string,
-    electionIdHex: string,
-    trustedListText: string,
-    trustSource: string,
-    checkBallotProofs: boolean,
-    receiptHex: string | undefined,
-    expectedParamsHex: string | undefined,
-    onProgress: (progress: unknown) => void
-  ): Promise<unknown>;
-  check_receipt(
-    hubUrl: string,
-    electionIdHex: string,
-    pkgDigestHex: string,
-    trustedListText: string,
-    trustSource: string,
-    expectedParamsHex: string
-  ): Promise<unknown>;
-}
-
-/** Loads the wasm package, e.g. `() => import('./pkg/wardens_sdk_wasm.js')`. */
-export type VerifierModuleLoader = () => Promise<VerifierModule>;

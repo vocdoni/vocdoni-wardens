@@ -1,5 +1,7 @@
+import { createRuntime } from '@vocdoni/wardens-sdk'
 import { MOCK_HUBS } from '~mocks/fixtures'
 import { answerMockHub } from '~mocks/hub'
+import { setVerifierRuntime } from '~verify/runtime'
 
 const LATENCY_MS = 40
 
@@ -25,4 +27,11 @@ export const installMockHubs = (target: typeof globalThis = globalThis) => {
       headers: { 'content-type': 'application/json' },
     })
   }
+}
+
+/** Runs every check and list fingerprint on the scripted verifier instead of the wasm (dev server only). */
+export const installMockVerifier = () => {
+  // Out of Vite's sight, so that a production build emits no mock worker; the dev server serves the file.
+  const url = new URL(/* @vite-ignore */ './verifierWorker.ts', import.meta.url)
+  setVerifierRuntime(createRuntime({ workerFactory: () => new Worker(url, { type: 'module' }) }))
 }

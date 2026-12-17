@@ -39,8 +39,6 @@ import type { TrustedSetJson } from './runtime/wasmTypes';
 import type { WorkChannel } from './runtime/work';
 import { parseTrustedWardens, type TrustAnchor } from './trust/trustedWardens';
 import type { Hex } from './types';
-import type { VerificationPlan } from './verifier/limits';
-import { planVerification } from './verifier/plan';
 import { createRuntimeVerifier } from './verifier/runtime';
 import { ElectionVerifier } from './verifier/service';
 import type { Report, Verifier, VerifierService, VerifyOptions } from './verifier/types';
@@ -53,9 +51,6 @@ import type {
   CastResult,
 } from './voter/types';
 import { VoterService } from './voter/VoterService';
-
-/** @deprecated Renamed {@link VerifyOptions}. */
-export type VerifyElectionOptions = VerifyOptions;
 
 interface TrustList {
   text: string;
@@ -78,7 +73,7 @@ export class WardensSDK {
   readonly api: ExplorerApi;
 
   private readonly config: ResolvedConfig;
-  private list?: TrustList;
+  private readonly list?: TrustList;
   private listChecked = false;
   private initializing?: Promise<void>;
   private info?: HubInfo;
@@ -106,11 +101,6 @@ export class WardensSDK {
       const source = settings.trustSource ?? 'user';
       this.list = { text: this.config.trustedWardens, source, count: 0, sha256: null };
     }
-  }
-
-  /** The hub's base URL, normalized. */
-  get hubUrl(): string {
-    return this.config.settings.hubUrl;
   }
 
   /** The configuration with its defaults applied, without secrets. */
@@ -163,6 +153,7 @@ export class WardensSDK {
       hubUrl: this.config.settings.hubUrl,
       api: this.api,
       runner: () => this.runner(),
+      fingerprint: request => this.fingerprint(request),
     });
     return this.verifierService;
   }
@@ -191,8 +182,8 @@ export class WardensSDK {
   }
 
   /**
-   * Ends this SDK's `work` worker and a runtime it owns; never a verifier, signer or runtime it
-   * was given. Its calls in flight reject, and so do later ones that need WASM.
+   * Ends this SDK's `work` worker and a runtime it owns; never a signer or runtime it was
+   * given. Its calls in flight reject, and so do later ones that need WASM.
    */
   async destroy(): Promise<void> {
     this.destroyed = true;
@@ -284,35 +275,6 @@ export class WardensSDK {
     return this.hubTransport;
   }
 
-  /**
-   * Replaces the trusted list of later checks; throws `TrustAnchorError` on a malformed one and
-   * leaves no list set.
-   * @deprecated The list belongs in the configuration.
-   */
-  setTrustedWardens(text: string, source: 'user' | 'config' = 'user'): TrustAnchor {
-    this.list = undefined;
-    const count = parseTrustedWardens(text).length;
-    this.list = { text, source, count, sha256: null };
-    this.listChecked = true;
-    return { source, count, sha256: null };
-  }
-
-  /** @deprecated The list belongs in the configuration. */
-  clearTrustedWardens(): void {
-    this.list = undefined;
-  }
-
-  /**
-   * Reads the size of an election and says whether the wasm verifier may check it.
-   * @deprecated Use the `planVerification` function.
-   */
-  planVerification(
-    electionId: Hex,
-    options: { checkBallotProofs?: boolean; signal?: AbortSignal } = {}
-  ): Promise<VerificationPlan> {
-    return planVerification(this.api, this.hubUrl, electionId, options);
-  }
-
   private async initialize(): Promise<void> {
     if (this.list && !this.listChecked) {
       this.list.count = parseTrustedWardens(this.list.text).length;
@@ -361,7 +323,7 @@ export class WardensSDK {
     if (!this.info) throw new NotInitializedError(what);
   }
 
-  // The voter and CSP context; the list is read per call, as the deprecated setter may change it.
+  // The voter and CSP context; the transport is created on first use.
   private voterContext(): VoterContext {
     const { settings, signer, clock, logger } = this.config;
     // eslint-disable-next-line @typescript-eslint/no-this-alias
@@ -375,9 +337,7 @@ export class WardensSDK {
       call: <K extends OpName>(op: K, args: OpArgs<K>): Promise<OpResult<K>> =>
         this.runtime().call(op, args),
       signer,
-      get trustedWardens() {
-        return sdk.list?.text;
-      },
+      trustedWardens: this.list?.text,
       clock,
       logger,
       retry: settings.retry,
@@ -387,7 +347,6 @@ export class WardensSDK {
   }
 
   private runner(): Verifier {
-    if (this.config.verifier) return this.config.verifier;
     this.runtimeVerifier ??= createRuntimeVerifier(
       () => this.runtime(),
       request => this.fingerprint(request)
@@ -401,13 +360,12 @@ export class WardensSDK {
     trustedListText: string;
   }): Promise<string | null> {
     if (request.trustSource === 'hub') return null;
-    const list = this.list;
-    if (list && list.text === request.trustedListText && list.sha256 !== null) return list.sha256;
+    const { list } = this;
+    if (list?.text === request.trustedListText && list.sha256 !== null) return list.sha256;
     const described = JSON.parse(
       await this.runtime().call('trusted_describe', [request.trustedListText])
     ) as TrustedSetJson;
-    if (this.list === list && list?.text === request.trustedListText)
-      list.sha256 = described.sha256;
+    if (list?.text === request.trustedListText) list.sha256 = described.sha256;
     return described.sha256;
   }
 }

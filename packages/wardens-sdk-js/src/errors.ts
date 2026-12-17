@@ -30,7 +30,6 @@ export type WardensErrorCode =
   | 'BALLOT_SUBMISSION'
   | 'ELECTION_SUBMISSION'
   | 'WAIT_TIMEOUT'
-  | 'VERIFIER_UNAVAILABLE'
   | 'VERIFICATION_LIMIT';
 
 export interface WardensErrorOptions {
@@ -411,21 +410,6 @@ export class WaitTimeoutError extends WardensError {
   }
 }
 
-/**
- * No verifier was configured, or it could not be loaded.
- * @deprecated Checks run on the WASM runtime, whose failures are {@link WasmError}.
- */
-export class VerifierUnavailableError extends WardensError {
-  constructor(message: string) {
-    super('VERIFIER_UNAVAILABLE', message);
-  }
-}
-
 /** Whether `err` is the hub's `ApiError` with `code`. */
 export const hasHubErrorCode = (err: unknown, code: HubErrorCode): err is HubApiError =>
   err instanceof HubApiError && err.hubCode === code;
-
-/** @deprecated Renamed {@link TrustAnchorError}. */
-export const TrustListError = TrustAnchorError;
-/** @deprecated Renamed {@link TrustAnchorError}. */
-export type TrustListError = TrustAnchorError;

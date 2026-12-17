@@ -6,7 +6,6 @@ import { checkRuntimeOptions } from './runtime/runtime';
 import type { RuntimeOptions, WardensRuntime } from './runtime/types';
 import type { UnixSeconds } from './types';
 import { normalizeHubUrl } from './utils/url';
-import type { Verifier } from './verifier/types';
 
 /** Retries of retryable failures: Rust's `RetryPolicy`. */
 export interface RetryPolicy {
@@ -67,8 +66,6 @@ export interface WardensSDKConfig {
   /** Check at init that the hub speaks this build's protocol versions. Default true. */
   verifyHub?: boolean;
   logger?: Logger;
-  /** @deprecated U0's verifier; without it, checks run on the runtime. */
-  verifier?: Verifier;
 }
 
 /** Where an SDK's runtime comes from. */
@@ -96,7 +93,6 @@ export interface ResolvedConfig {
   clock: () => UnixSeconds;
   logger: Logger;
   runtime: RuntimeChoice;
-  verifier?: Verifier;
 }
 
 export const DEFAULT_TIMEOUTS = Object.freeze({ requestMs: 60_000, submitMs: 120_000 });
@@ -234,7 +230,6 @@ export const resolveConfig = (config: WardensSDKConfig): ResolvedConfig => {
     clock: config.clock ?? systemClock,
     logger,
     runtime,
-    verifier: config.verifier,
   };
 };
 

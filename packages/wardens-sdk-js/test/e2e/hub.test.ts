@@ -4,30 +4,24 @@
  *   HUB_URL            a hub's base URL (required)
  *   ELECTION_ID        an election on it; default: the newest finished one
  *   TRUSTED_LIST       path of the trusted-wardens list of that hub, for the verifier
- *   VERIFIER_PKG       path of the wasm package's JS entry, built `--target nodejs`
  *   EXPECTED_TALLY     comma-separated tally the verifier must report, e.g. `5,3`
  *   RECEIPT_FILE       path of a receipt file of a verified election, for the light check
+ *
+ * The checks run on the wasm/ build (scripts/sdk-wasm-build.sh production), in an inline runtime.
  */
 import { readFile } from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
-import {
-  WardensSDK,
-  createWasmVerifier,
-  isDecimalString,
-  parseReceipt,
-  type VerifierModule,
-} from '../../src';
+import { WardensSDK, createRuntime, isDecimalString, parseReceipt } from '../../src';
+import { REAL, REAL_WASM } from '../helpers/runtimeEnv';
 
-const { HUB_URL, ELECTION_ID, TRUSTED_LIST, VERIFIER_PKG, EXPECTED_TALLY, RECEIPT_FILE } =
-  process.env;
-const canVerify = Boolean(HUB_URL && TRUSTED_LIST && VERIFIER_PKG);
+const { HUB_URL, ELECTION_ID, TRUSTED_LIST, EXPECTED_TALLY, RECEIPT_FILE } = process.env;
+const canVerify = Boolean(HUB_URL && TRUSTED_LIST && REAL);
+const runtime = createRuntime({ inline: true, wasm: REAL_WASM });
 
 const newSdk = async () => {
-  const url = VERIFIER_PKG ? pathToFileURL(VERIFIER_PKG).href : undefined;
   const sdk = new WardensSDK({
     hubUrl: HUB_URL as string,
     trustedWardens: TRUSTED_LIST ? await readFile(TRUSTED_LIST, 'utf8') : undefined,
-    verifier: url ? createWasmVerifier(() => import(url) as Promise<VerifierModule>) : undefined,
+    runtime,
   });
   await sdk.init();
   return sdk;

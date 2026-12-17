@@ -4,14 +4,12 @@ import {
   TRUST_RULES,
   TrustAnchorError,
   WardensSDK,
-  createMockVerifierModule,
-  createWasmVerifier,
   trustFor,
-  type MockVerifierCall,
   type Report,
   type TrustedCall,
 } from '../../../src';
 import { fakeFetch, ID_A, ID_B, info, pagination, summary } from '../../helpers/fakeHub';
+import { mockVerifierRuntime, type MockVerifierCall } from '../../helpers/mockVerifier';
 
 const HUB = 'http://hub.test:8700';
 const VALID = `${'11'.repeat(32)} warden-1\n${'22'.repeat(32)} warden-2\n`;
@@ -100,7 +98,7 @@ describe('the trust table', () => {
 /** An SDK on a fake hub whose mock verifier refutes any list but the valid one. */
 const sdkFor = (list: string | undefined) => {
   const calls: MockVerifierCall[] = [];
-  const mod = createMockVerifierModule(call => {
+  const runtime = mockVerifierRuntime(call => {
     calls.push(call);
     const good = call.trustSource === 'hub' || call.trustedListText === VALID;
     return {
@@ -140,7 +138,7 @@ const sdkFor = (list: string | undefined) => {
     hubUrl: HUB,
     fetch: fetchImpl,
     trustedWardens: list,
-    verifier: createWasmVerifier(() => Promise.resolve(mod)),
+    runtime,
   });
   return { sdk, calls, urls };
 };

@@ -38,13 +38,11 @@ export const VerifyPanel = ({ election }: { election: ElectionDetail }) => {
 
   const run = () => {
     if (!key) return
+    // The SDK holds the selected list; without one it checks against the hub's own wardens only when asked to.
+    const selfConsistency = key.trustSource === 'hub'
     start(key, async (signal, onProgress) => {
       await sdk.init()
-      const listed = resolved.status === 'ready'
-      if (listed) sdk.setTrustedWardens(resolved.text, resolved.source)
-      else sdk.clearTrustedWardens()
-      // Without a list the SDK checks against the hub's own wardens only when asked to.
-      return sdk.verifyElection(electionId, { checkBallotProofs, onProgress, signal, selfConsistency: !listed })
+      return sdk.verifyElection(electionId, { checkBallotProofs, onProgress, signal, selfConsistency })
     })
   }
 

@@ -4,7 +4,9 @@ import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
   plugins: [tsconfigPaths(), react()],
-  // The verifier worker imports the wasm-bindgen package dynamically, which needs ES output.
+  // Pre-bundling would move the SDK away from the .wasm and worker files it finds by URL.
+  optimizeDeps: { exclude: ['@vocdoni/wardens-sdk'] },
+  // The mock verifier worker (VITE_VERIFY_MOCK) is a module importing the SDK and the fixtures.
   worker: { format: 'es', plugins: () => [tsconfigPaths()] },
   server: {
     port: 3000,

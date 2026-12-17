@@ -48,17 +48,7 @@
       "node": "./dist/worker.node.mjs",
       "default": "./dist/worker.browser.mjs"
     },
-    "./wasm": "./dist/wardens_sdk_wasm_bg.wasm",
-    "./verifier-worker": {
-      "import": {
-        "types": "./dist/verifier-worker.d.ts",
-        "default": "./dist/verifier-worker.mjs"
-      },
-      "require": {
-        "types": "./dist/verifier-worker.d.cts",
-        "default": "./dist/verifier-worker.cjs"
-      }
-    }
+    "./wasm": "./dist/wardens_sdk_wasm_bg.wasm"
   },
   "imports": {
     "#platform": {

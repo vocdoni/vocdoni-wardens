@@ -1,8 +1,8 @@
 /**
- * A scripted stand-in for the wasm verifier (`VITE_VERIFY_MOCK=1`): same exports, answers from
- * the fixtures. It verifies nothing; it exists so the UI can be built and tested without Rust.
+ * A scripted stand-in for the SDK's runtime worker (`VITE_VERIFY_MOCK=1`, see ~mocks/install): it
+ * speaks the runtime's message protocol and answers from the fixtures. It verifies nothing.
  */
-import { createMockVerifierModule, sha256Hex, type MockVerifierCall } from '@vocdoni/wardens-sdk'
+import { TrustAnchorError, parseTrustedWardens, sha256Hex } from '@vocdoni/wardens-sdk'
 import {
   ballotAt,
   batchCount,
@@ -13,6 +13,17 @@ import {
   type MockElection,
   type MockHub,
 } from '~mocks/fixtures'
+
+interface MockVerifierCall {
+  kind: 'verifyElection' | 'checkReceipt'
+  hubUrl: string
+  electionId: string
+  trustedListText: string
+  trustSource: string
+  checkBallotProofs: boolean
+  pkgDigest?: string
+  expectedParamsHex?: string
+}
 
 const listedKeys = (text: string) =>
   new Set(
@@ -61,8 +72,7 @@ const lightReceiptOf = (e: MockElection, pkgDigest: string) => {
   }
 }
 
-const consistencyOf = (c: MockElection['consistency']) =>
-  c === 'no_cross_check' ? 'noCrossCheck' : c
+const consistencyOf = (c: MockElection['consistency']) => (c === 'no_cross_check' ? 'noCrossCheck' : c)
 
 const respond = (call: MockVerifierCall) => {
   const light = call.kind === 'checkReceipt'
@@ -128,7 +138,7 @@ const respond = (call: MockVerifierCall) => {
   }
   const steps = Math.min(batchCount(e), 12)
   const bytes = steps * 26_400
-  if (e.verifierOutcome === 'trap') throw new Error('RuntimeError: unreachable executed')
+  if (e.verifierOutcome === 'trap') throw new Trap()
   if (e.verifierOutcome === 'incomplete') {
     return answer('incomplete', { bytesReceived: 26_400, error: 'log: the connection closed after batch 1 of 2' }, 1)
   }
@@ -171,7 +181,63 @@ const respond = (call: MockVerifierCall) => {
   )
 }
 
-const mock = createMockVerifierModule(respond, { stepMs: 120 })
+class Trap extends Error {}
 
-export const verify_election = mock.verify_election
-export const check_receipt = mock.check_receipt
+// The runtime's protocol (the SDK's src/runtime/protocol.ts): an `init`, then calls by id.
+type ToInstance = { type: 'init' } | { type: 'call'; id: number; op: string; args: unknown[] }
+
+const STEP_MS = 120
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+const post = (message: unknown) => self.postMessage(message)
+const some = (value: unknown) => (typeof value === 'string' ? value : undefined)
+
+const run = async (id: number, op: string, args: unknown[]): Promise<unknown> => {
+  if (op === 'trusted_describe') {
+    const text = args[0] as string
+    return JSON.stringify({ count: parseTrustedWardens(text).length, sha256: sha256Hex(text) })
+  }
+  if (op === 'verify_election') {
+    const [hubUrl, electionId, trustedListText, trustSource, checkBallotProofs, receipt, params] = args
+    const call = { hubUrl, electionId, trustedListText, trustSource, checkBallotProofs } as MockVerifierCall
+    const { report, batches } = respond({
+      ...call,
+      kind: 'verifyElection',
+      pkgDigest: some(receipt),
+      expectedParamsHex: some(params),
+    })
+    for (let done = 1; done <= batches; done++) {
+      await wait(STEP_MS)
+      post({
+        type: 'progress',
+        id,
+        value: { phase: 'batches', batchesDone: done, batchesTotal: batches, proofsChecked: 0 },
+      })
+    }
+    return report
+  }
+  if (op === 'check_receipt') {
+    const [hubUrl, electionId, pkgDigest, trustedListText, trustSource, expectedParamsHex] = args as string[]
+    const call = { hubUrl, electionId, pkgDigest, trustedListText, trustSource, expectedParamsHex }
+    const { report } = respond({ ...call, kind: 'checkReceipt', checkBallotProofs: false })
+    await wait(STEP_MS)
+    return report
+  }
+  throw new Error(`the mock verifier does not serve ${op}`)
+}
+
+self.onmessage = ({ data }: MessageEvent<ToInstance>) => {
+  if (data.type === 'init') return post({ type: 'ready' })
+  run(data.id, data.op, data.args).then(
+    (value) => post({ type: 'result', id: data.id, value }),
+    (err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err)
+      const error =
+        err instanceof Trap
+          ? { type: 'trap', message: 'unreachable executed' }
+          : err instanceof TrustAnchorError
+            ? { type: 'wasm', value: { kind: 'trustAnchor', reason: err.reason, detail: message } }
+            : { type: 'fault', message }
+      post({ type: 'error', id: data.id, error })
+    }
+  )
+}

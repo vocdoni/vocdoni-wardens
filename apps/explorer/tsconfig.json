@@ -25,12 +25,6 @@
     ],
     "baseUrl": ".",
     "paths": {
-      "@vocdoni/wardens-sdk": [
-        "../../packages/wardens-sdk-js/src/index.ts"
-      ],
-      "@vocdoni/wardens-sdk/worker": [
-        "../../packages/wardens-sdk-js/src/worker.ts"
-      ],
       "~*": [
         "./src/*"
       ]

@@ -16,7 +16,6 @@ import {
   NotInitializedError,
   ReceiptError,
   TrustAnchorError,
-  TrustListError,
   VerificationError,
   WaitTimeoutError,
   WardensError,
@@ -85,7 +84,6 @@ describe('errors', () => {
       expect(err.name).toBe(err.constructor.name);
     }
     expect(new HubHttpError('/v1/x', 500, '')).toBeInstanceOf(HubError);
-    expect(new TrustAnchorError('empty', 'x')).toBeInstanceOf(TrustListError);
     const api = new HubApiError({ route: '/v1/x', status: 404, hubCode: 'NotFound', detail: '' });
     expect(hasHubErrorCode(api, 'NotFound')).toBe(true);
     expect(hasHubErrorCode(api, 'Busy')).toBe(false);

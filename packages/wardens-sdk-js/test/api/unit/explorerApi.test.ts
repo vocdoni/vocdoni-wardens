@@ -331,7 +331,7 @@ describe('explorer API client', () => {
       expect(() => new WardensSDK({ hubUrl })).toThrow(ConfigError);
       expect(() => new ExplorerApi({ hubUrl })).toThrow(ConfigError);
     }
-    expect(new WardensSDK({ hubUrl: ' https://hub.test/base/ ' }).hubUrl).toBe(
+    expect(new WardensSDK({ hubUrl: ' https://hub.test/base/ ' }).settings.hubUrl).toBe(
       'https://hub.test/base'
     );
   });

@@ -122,22 +122,11 @@ const VerifyReceiptPage = () => {
   const current = useMemo(() => [keys.light, keys.full].filter((k): k is RunKey => Boolean(k)), [keys])
   const { state, start, cancel } = useVerification(current)
 
-  /** Initializes the SDK and sets the selected list; `false` when the run checks against the hub's own list. */
-  const anchorSdk = async () => {
-    await sdk.init()
-    if (resolved.status !== 'ready') {
-      sdk.clearTrustedWardens()
-      return false
-    }
-    sdk.setTrustedWardens(resolved.text, resolved.source)
-    return true
-  }
-
   const runLight = () => {
     if (!keys.light || !target?.paramsHex) return
     const receipt = { electionId: target.electionId, pkgDigest: target.pkgDigest, paramsHex: target.paramsHex }
     start(keys.light, async (signal) => {
-      await anchorSdk()
+      await sdk.init()
       return sdk.checkReceipt(receipt, { signal })
     })
   }
@@ -147,14 +136,11 @@ const VerifyReceiptPage = () => {
     // The whole receipt when the page holds a file (its params pinned); a bare digest otherwise.
     const { electionId, pkgDigest, paramsHex } = target
     const receipt = paramsHex ? { electionId, pkgDigest, paramsHex } : pkgDigest
+    // The SDK holds the selected list; without one the full check runs against the hub's own list.
+    const selfConsistency = keys.full.trustSource === 'hub'
     start(keys.full, async (signal, onProgress) => {
-      const listed = await anchorSdk()
-      return sdk.verifyElection(target.electionId, {
-        receipt,
-        onProgress,
-        signal,
-        selfConsistency: !listed,
-      })
+      await sdk.init()
+      return sdk.verifyElection(target.electionId, { receipt, onProgress, signal, selfConsistency })
     })
   }
 

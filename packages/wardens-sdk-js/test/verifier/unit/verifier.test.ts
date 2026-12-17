@@ -1,18 +1,14 @@
 import { createHash } from 'node:crypto';
 import {
-  TrustListError,
+  TrustAnchorError,
   VerificationLimitError,
   WardensSDK,
-  createMockVerifierModule,
-  createVerifierWorker,
-  createWasmVerifier,
   parseReport,
-  type MockVerifierCall,
+  planVerification,
   type Progress,
-  type Report,
 } from '../../../src';
 import { fakeFetch, ID_A, ID_B, info, pagination, summary } from '../../helpers/fakeHub';
-import { loopbackWorker } from '../../helpers/loopbackWorker';
+import { mockVerifierRuntime, type MockVerifierCall } from '../../helpers/mockVerifier';
 
 const HUB = 'http://hub.test:8700';
 const LIST = `${'11'.repeat(32)} warden-1\n${'22'.repeat(32)} warden-2\n`;
@@ -58,31 +54,36 @@ const rawReport = (call: MockVerifierCall, over: Record<string, unknown> = {}) =
   ...over,
 });
 
-const hub = (ballotCount = 3) =>
+const hub = (ballotCount = 3, summaryStatus = 200) =>
   fakeFetch(url =>
     url.pathname.endsWith('/info')
       ? { body: info() }
-      : url.pathname.endsWith('/ballots')
-        ? {
-            body: {
-              ballots: [{ sizeBytes: 1000 }, { sizeBytes: 3000 }],
-              pagination: pagination(2),
-            },
-          }
-        : { body: summary({ ballotCount, params: { maxValue: '1' } }) }
+      : summaryStatus !== 200
+        ? { status: summaryStatus, body: { code: 5000, message: 'internal error' } }
+        : url.pathname.endsWith('/ballots')
+          ? {
+              body: {
+                ballots: [{ sizeBytes: 1000 }, { sizeBytes: 3000 }],
+                pagination: pagination(2),
+              },
+            }
+          : { body: summary({ ballotCount, params: { maxValue: '1' } }) }
   );
 
-const sdkWith = async (respond: (call: MockVerifierCall) => unknown, ballotCount = 3) => {
+const sdkWith = async (
+  respond: (call: MockVerifierCall) => unknown,
+  { ballotCount = 3, list = LIST as string | null, summaryStatus = 200 } = {}
+) => {
   const calls: MockVerifierCall[] = [];
-  const mod = createMockVerifierModule(call => {
+  const runtime = mockVerifierRuntime(call => {
     calls.push(call);
     return { report: respond(call), batches: 3 };
   });
   const sdk = new WardensSDK({
     hubUrl: HUB,
-    fetch: hub(ballotCount).fetchImpl,
-    trustedWardens: LIST,
-    verifier: createWasmVerifier(() => Promise.resolve(mod)),
+    fetch: hub(ballotCount, summaryStatus).fetchImpl,
+    trustedWardens: list ?? undefined,
+    runtime,
   });
   await sdk.init();
   return { sdk, calls };
@@ -159,14 +160,15 @@ describe('verifier wrapper', () => {
   });
 
   it('has no fallback: no trust anchor or no usable wasm is an error, not a run', async () => {
-    const { sdk, calls } = await sdkWith(call => rawReport(call));
-    sdk.clearTrustedWardens();
-    await expect(sdk.verifyElection(ID_A)).rejects.toBeInstanceOf(TrustListError);
-    expect(() => sdk.setTrustedWardens('not a list')).toThrow(TrustListError);
-    await expect(sdk.verifyElection(ID_A)).rejects.toBeInstanceOf(TrustListError);
+    const { sdk, calls } = await sdkWith(call => rawReport(call), { list: null });
+    await expect(sdk.verifyElection(ID_A)).rejects.toBeInstanceOf(TrustAnchorError);
     await expect(
       sdk.checkReceipt({ electionId: ID_A, pkgDigest: ID_B, paramsHex: 'aa' })
-    ).rejects.toBeInstanceOf(TrustListError);
+    ).rejects.toBeInstanceOf(TrustAnchorError);
+    await expect(sdkWith(call => rawReport(call), { list: 'not a list' })).rejects.toMatchObject({
+      name: 'TrustAnchorError',
+      reason: 'malformed',
+    });
     expect(calls).toEqual([]);
 
     // Without a verifier the check runs on the runtime: a module it cannot trust is an error.
@@ -185,8 +187,9 @@ describe('verifier wrapper', () => {
   });
 
   it('labels a check against the hub list as trustSource hub, with no list text', async () => {
-    const { sdk, calls } = await sdkWith(call => rawReport(call, { trustListSha256: null }));
-    sdk.clearTrustedWardens();
+    const { sdk, calls } = await sdkWith(call => rawReport(call, { trustListSha256: null }), {
+      list: null,
+    });
     const report = await sdk.verifyElection(ID_A, { selfConsistency: true });
     expect(calls[0]).toMatchObject({ trustSource: 'hub', trustedListText: '' });
     expect(report).toMatchObject({
@@ -197,7 +200,7 @@ describe('verifier wrapper', () => {
   });
 
   it('refuses elections over the size limit and points to the CLI', async () => {
-    const plain = await sdkWith(call => rawReport(call), 100_001);
+    const plain = await sdkWith(call => rawReport(call), { ballotCount: 100_001 });
     const err = await plain.sdk.verifyElection(ID_A).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VerificationLimitError);
     expect((err as VerificationLimitError).plan).toMatchObject({
@@ -207,23 +210,50 @@ describe('verifier wrapper', () => {
     });
     expect(plain.calls).toEqual([]);
 
-    const proofs = await sdkWith(call => rawReport(call), 2_001);
+    const proofs = await sdkWith(call => rawReport(call), { ballotCount: 2_001 });
     await expect(
       proofs.sdk.verifyElection(ID_A, { checkBallotProofs: true })
     ).rejects.toBeInstanceOf(VerificationLimitError);
     await expect(proofs.sdk.verifyElection(ID_A)).resolves.toMatchObject({ verdict: 'verified' });
     await expect(
-      proofs.sdk.planVerification(ID_A, { checkBallotProofs: true })
+      planVerification(proofs.sdk.api, HUB, ID_A, { checkBallotProofs: true })
     ).resolves.toMatchObject({ allowed: false, ballotCount: 2_001, estimatedBytes: 2000 * 2_001 });
   });
 
-  it('turns a throwing module and a malformed report into incomplete', async () => {
+  it('reports incomplete, never throws, when the hub does not give the election size', async () => {
+    for (const list of [LIST, null]) {
+      const { sdk, calls } = await sdkWith(call => rawReport(call), { list, summaryStatus: 500 });
+      const report = await sdk.verifyElection(ID_A, { selfConsistency: list === null });
+      expect(report).toMatchObject({
+        verdict: 'incomplete',
+        electionId: ID_A,
+        tally: null,
+        trustSource: list === null ? 'hub' : 'user',
+        trustListSha256: list === null ? null : sha256(LIST),
+      });
+      expect(report.error).toMatch(
+        /^the hub did not give the election's size, so the check did not run: .*HTTP 500/
+      );
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('turns a trap, a failing module and a malformed report into incomplete', async () => {
     const trap = await sdkWith(() => {
-      throw new Error('unreachable executed');
+      throw new WebAssembly.RuntimeError('unreachable executed');
     });
     await expect(trap.sdk.verifyElection(ID_A)).resolves.toMatchObject({
       verdict: 'incomplete',
-      error: 'unreachable executed',
+      error: 'the verifier trapped',
+      tally: null,
+      trustSource: 'user',
+    });
+    const fault = await sdkWith(() => {
+      throw new Error('the hub closed the stream');
+    });
+    await expect(fault.sdk.verifyElection(ID_A)).resolves.toMatchObject({
+      verdict: 'incomplete',
+      error: 'the verifier stopped: the hub closed the stream',
       tally: null,
       trustSource: 'user',
     });
@@ -307,14 +337,14 @@ describe('verifier wrapper', () => {
   });
 
   it('resolves cancelled when the signal aborts', async () => {
-    const mod = createMockVerifierModule(call => ({ report: rawReport(call), batches: 50 }), {
+    const runtime = mockVerifierRuntime(call => ({ report: rawReport(call), batches: 50 }), {
       stepMs: 20,
     });
     const sdk = new WardensSDK({
       hubUrl: HUB,
       fetch: hub().fetchImpl,
       trustedWardens: LIST,
-      verifier: createWasmVerifier(() => Promise.resolve(mod)),
+      runtime,
     });
     await sdk.init();
     const controller = new AbortController();
@@ -323,99 +353,5 @@ describe('verifier wrapper', () => {
       onProgress: () => controller.abort(),
     });
     await expect(run).resolves.toMatchObject({ verdict: 'cancelled', tally: null, error: null });
-  });
-});
-
-describe('verifier worker', () => {
-  const request = {
-    hubUrl: HUB,
-    electionId: ID_A,
-    trustedListText: LIST,
-    trustSource: 'user' as const,
-    checkBallotProofs: false,
-  };
-
-  it('runs checks in the worker and reuses it', async () => {
-    const mod = createMockVerifierModule(call => ({ report: rawReport(call), batches: 2 }));
-    const spawned: ReturnType<typeof loopbackWorker>[] = [];
-    const verifier = createVerifierWorker(() => {
-      spawned.push(loopbackWorker(() => Promise.resolve(mod)));
-      return spawned[spawned.length - 1];
-    });
-    const progress: number[] = [];
-    const [a, b] = await Promise.all([
-      verifier.verifyElection(request, { onProgress: p => progress.push(p.batchesDone) }),
-      verifier.checkReceipt({ ...request, pkgDigest: ID_B, expectedParamsHex: 'aa' }),
-    ]);
-    expect(a).toMatchObject({ verdict: 'verified', checkKind: 'full', tally: [BIG, '3'] });
-    expect(b).toMatchObject({ verdict: 'verified', checkKind: 'light' });
-    expect(progress).toEqual([1, 2]);
-    expect(spawned).toHaveLength(1);
-    verifier.dispose?.();
-    expect(spawned[0].terminated).toBe(true);
-  });
-
-  it('answers incomplete after a trap, discards the worker and recreates it', async () => {
-    let trap = true;
-    const mod = createMockVerifierModule(call => {
-      if (trap) throw new Error('RuntimeError: unreachable');
-      return { report: rawReport(call) };
-    });
-    const spawned: ReturnType<typeof loopbackWorker>[] = [];
-    const verifier = createVerifierWorker(() => {
-      spawned.push(loopbackWorker(() => Promise.resolve(mod)));
-      return spawned[spawned.length - 1];
-    });
-    await expect(verifier.verifyElection(request)).resolves.toMatchObject({
-      verdict: 'incomplete',
-      error: 'RuntimeError: unreachable',
-    });
-    expect(spawned[0].terminated).toBe(true);
-
-    trap = false;
-    await expect(verifier.verifyElection(request)).resolves.toMatchObject({ verdict: 'verified' });
-    expect(spawned).toHaveLength(2);
-
-    // The worker itself dying (an uncaught trap) is reported through onerror.
-    const hang = createVerifierWorker(() => {
-      spawned.push(loopbackWorker(() => new Promise(() => undefined)));
-      return spawned[spawned.length - 1];
-    });
-    const pending = hang.verifyElection(request);
-    await new Promise(resolve => setTimeout(resolve, 5));
-    spawned[2].crash('memory access out of bounds');
-    await expect(pending).resolves.toMatchObject({
-      verdict: 'incomplete',
-      error: 'memory access out of bounds',
-    });
-    expect(spawned[2].terminated).toBe(true);
-  });
-
-  it('terminates the worker on cancel and reports cancelled', async () => {
-    const mod = createMockVerifierModule(call => ({ report: rawReport(call), batches: 100 }), {
-      stepMs: 10,
-    });
-    const spawned: ReturnType<typeof loopbackWorker>[] = [];
-    const verifier = createVerifierWorker(() => {
-      spawned.push(loopbackWorker(() => Promise.resolve(mod)));
-      return spawned[spawned.length - 1];
-    });
-    const controller = new AbortController();
-    const report: Promise<Report> = verifier.verifyElection(request, {
-      signal: controller.signal,
-      onProgress: () => controller.abort(),
-    });
-    await expect(report).resolves.toMatchObject({ verdict: 'cancelled' });
-    expect(spawned[0].terminated).toBe(true);
-  });
-
-  it('answers incomplete when the worker cannot be created', async () => {
-    const verifier = createVerifierWorker(() => {
-      throw new Error('Worker is not defined');
-    });
-    await expect(verifier.verifyElection(request)).resolves.toMatchObject({
-      verdict: 'incomplete',
-      error: 'no verifier worker: Worker is not defined',
-    });
   });
 });

@@ -37,7 +37,7 @@ export const TrustSummary = () => {
   if (resolved.status === 'loading') {
     return (
       <Text fontSize='sm' color='fg.muted' data-testid='trust-summary' data-trust-status='loading'>
-        Loading the operator’s trusted list…
+        {resolved.source === 'user' ? 'Reading your trusted list…' : 'Loading the operator’s trusted list…'}
       </Text>
     )
   }

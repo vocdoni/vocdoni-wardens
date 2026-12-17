@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { WardensSDK, normalizeHubUrl } from '@vocdoni/wardens-sdk'
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
+import { WardensSDK, describeTrustedWardens, normalizeHubUrl } from '@vocdoni/wardens-sdk'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   HUB_STORAGE_KEY,
   defaultHubUrl,
@@ -14,17 +14,19 @@ import {
   loadTrust,
   resolveTrust,
   saveTrust,
+  selectList,
   withSelection,
   withUserList,
   withoutUserList,
   type ConfigListState,
+  type Fingerprint,
   type HubTrust,
   type ResolvedTrust,
   type StoredUserList,
   type TrustSelection,
 } from '~config/trustStore'
 import { fetchConfigList } from '~config/fetchList'
-import { getVerifier } from '~verify/client'
+import { verifierRuntime } from '~verify/runtime'
 
 interface HubContextType {
   hubUrl: string
@@ -37,7 +39,7 @@ interface HubContextType {
   setHubUrl: (url: string) => void
   /** Forgets the reader's setting and returns to the configured default. */
   resetHubUrl: () => void
-  /** The SDK bound to the current hub. */
+  /** The SDK of the current hub and resolved trust anchor, with the anchor's list if there is one. */
   sdk: WardensSDK
   trust: {
     stored: HubTrust | undefined
@@ -95,8 +97,6 @@ export const HubProvider = ({ children }: { children: ReactNode }) => {
     void queryClient.invalidateQueries()
   }, [queryClient, sources])
 
-  const sdk = useMemo(() => new WardensSDK({ hubUrl, verifier: getVerifier() }), [hubUrl])
-
   const preset = hubs.find((h) => h.url === hubUrl)
   const stored = trustState[hubUrl]
   const selection = effectiveSelection(stored, preset)
@@ -118,7 +118,52 @@ export const HubProvider = ({ children }: { children: ReactNode }) => {
     return listText !== undefined ? { status: 'ready', text: listText, url: listUrl } : { status: 'loading' }
   }, [listUrl, listText, listError])
 
-  const resolved = useMemo(() => resolveTrust(stored, preset, configList), [stored, preset, configList])
+  const selected = useMemo(() => selectList(stored, preset, configList), [stored, preset, configList])
+  const selectedText = selected.status === 'ready' ? selected.text : undefined
+
+  // The fingerprint shown before a run is the WASM's, from the parse every check does.
+  const describeQuery = useQuery({
+    queryKey: ['trusted-describe', selectedText],
+    queryFn: async () => {
+      const text = selectedText as string
+      return { text, ...(await describeTrustedWardens(text, { runtime: verifierRuntime() })) }
+    },
+    enabled: selectedText !== undefined,
+    staleTime: Infinity,
+    retry: false,
+  })
+  const { data: described, error: describeError } = describeQuery
+  const fingerprint = useMemo(
+    (): Fingerprint =>
+      describeError
+        ? { status: 'error', message: describeError.message }
+        : described
+          ? { status: 'ready', ...described }
+          : { status: 'loading' },
+    [described, describeError]
+  )
+  const resolved = useMemo(() => resolveTrust(selected, fingerprint), [selected, fingerprint])
+
+  // One SDK per hub and anchor: a check can only use the list it was built with.
+  const anchorText = resolved.status === 'ready' ? resolved.text : undefined
+  const anchorSource = resolved.status === 'ready' ? resolved.source : undefined
+  const sdk = useMemo(
+    () =>
+      new WardensSDK({
+        hubUrl,
+        runtime: verifierRuntime(),
+        ...(anchorText !== undefined && { trustedWardens: anchorText, trustSource: anchorSource }),
+      }),
+    [hubUrl, anchorText, anchorSource]
+  )
+  // Destroyed when replaced, not on cleanup: StrictMode reruns effects with the same instance.
+  const previous = useRef<WardensSDK>()
+  useEffect(() => {
+    if (previous.current !== sdk) void previous.current?.destroy()
+    previous.current = sdk
+    // A run awaits init() again, which retries one that failed.
+    sdk.init().catch(() => undefined)
+  }, [sdk])
 
   const update = useCallback((change: (state: typeof trustState) => typeof trustState) => {
     setTrustState((state) => {
