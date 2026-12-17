@@ -1,0 +1,9 @@
+.git
+.delivery
+docs
+target
+**/node_modules
+**/dist
+apps/explorer/src/verify/pkg
+packages/wardens-sdk-js/wasm
+packages/wardens-sdk-js/wasm-test-hooks

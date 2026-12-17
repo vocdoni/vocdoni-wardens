@@ -1,0 +1,127 @@
+# A whole test network with throwaway keys: stock hub (8700) + 3 wardens, verified hub (8701) +
+# 3 wardens, explorer (8080). `--allow-any-organizer` is for this network only.
+#   docker compose -f docker/compose.testnet.yml up -d --wait
+x-image: &image
+  image: ${WARDENS_IMAGE:-wardens}
+  build: { context: .., dockerfile: docker/wardens.Dockerfile }
+
+x-warden: &warden
+  <<: *image
+  entrypoint: ["/bin/sh", "-c", 'exec "$$WARDEN_BIN" "$$@"', "--"]
+  volumes: [net:/net, trusted:/trusted:ro, policies:/policies]
+  restart: unless-stopped
+
+x-hub: &hub
+  <<: *image
+  volumes: [net:/net, policies:/policies]
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8700/v1/health"]
+    interval: 2s
+    timeout: 3s
+    retries: 30
+  depends_on:
+    init: { condition: service_completed_successfully }
+  restart: unless-stopped
+
+services:
+  init:
+    <<: *image
+    entrypoint: [testnet-init]
+    volumes: [net:/net, trusted:/trusted]
+
+  hub-stock:
+    <<: *hub
+    entrypoint: [wardens-hub]
+    command:
+      - --listen=0.0.0.0:8700
+      - --data-dir=/net/hub-stock
+      - --registry=/net/registry-stock.txt
+      - --allow-any-organizer
+      - --cors-origin=*
+      - --cors-write-origin=*
+    ports: ["8700:8700"]
+
+  hub-verified:
+    <<: *hub
+    entrypoint: [wardens-hub-verified]
+    command:
+      - --listen=0.0.0.0:8701
+      - --data-dir=/net/hub-verified
+      - --registry=/net/registry-verified.txt
+      - --allow-any-organizer
+      - --policy-dir=/policies
+      - --policy-rescan-secs=2
+      - --cors-origin=*
+      - --cors-write-origin=*
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8701/v1/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    ports: ["8701:8701"]
+
+  warden-1:
+    <<: *warden
+    command: [run, --data-dir=/net/w1, --hub=http://hub-stock:8700, --trusted=/trusted/stock.txt]
+    environment: { WARDEN_BIN: warden }
+    depends_on:
+      init: { condition: service_completed_successfully }
+      hub-stock: { condition: service_healthy }
+
+  warden-2:
+    <<: *warden
+    command: [run, --data-dir=/net/w2, --hub=http://hub-stock:8700, --trusted=/trusted/stock.txt]
+    environment: { WARDEN_BIN: warden }
+    depends_on:
+      init: { condition: service_completed_successfully }
+      hub-stock: { condition: service_healthy }
+
+  warden-3:
+    <<: *warden
+    command: [run, --data-dir=/net/w3, --hub=http://hub-stock:8700, --trusted=/trusted/stock.txt]
+    environment: { WARDEN_BIN: warden }
+    depends_on:
+      init: { condition: service_completed_successfully }
+      hub-stock: { condition: service_healthy }
+
+  warden-4:
+    <<: *warden
+    command: [run, --data-dir=/net/w4, --hub=http://hub-verified:8701, --trusted=/trusted/verified.txt, --policy-dir=/policies, --policy-rescan-secs=2]
+    environment: { WARDEN_BIN: warden-verified }
+    depends_on:
+      init: { condition: service_completed_successfully }
+      hub-verified: { condition: service_healthy }
+
+  warden-5:
+    <<: *warden
+    command: [run, --data-dir=/net/w5, --hub=http://hub-verified:8701, --trusted=/trusted/verified.txt, --policy-dir=/policies, --policy-rescan-secs=2]
+    environment: { WARDEN_BIN: warden-verified }
+    depends_on:
+      init: { condition: service_completed_successfully }
+      hub-verified: { condition: service_healthy }
+
+  warden-6:
+    <<: *warden
+    command: [run, --data-dir=/net/w6, --hub=http://hub-verified:8701, --trusted=/trusted/verified.txt, --policy-dir=/policies, --policy-rescan-secs=2]
+    environment: { WARDEN_BIN: warden-verified }
+    depends_on:
+      init: { condition: service_completed_successfully }
+      hub-verified: { condition: service_healthy }
+
+  explorer:
+    image: ${EXPLORER_IMAGE:-wardens-explorer}
+    build: { context: .., dockerfile: docker/explorer.Dockerfile }
+    environment:
+      EXPLORER_HUB_URL: http://localhost:8700
+      EXPLORER_HUBS: "Stock hub=http://localhost:8700|http://localhost:${EXPLORER_PORT:-8080}/trusted/stock.txt,Verified hub=http://localhost:8701|http://localhost:${EXPLORER_PORT:-8080}/trusted/verified.txt"
+    volumes: [trusted:/trusted:ro]
+    ports: ["${EXPLORER_PORT:-8080}:8080"]
+    depends_on:
+      hub-stock: { condition: service_healthy }
+      hub-verified: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  net:
+  trusted:
+  policies:

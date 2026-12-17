@@ -1,0 +1,49 @@
+# Three wardens against an existing hub. Keys: `docker compose -f docker/compose.wardens.yml
+# --profile keygen run --rm keygen-1` prints one public key (for the hub registry and trusted list).
+# HUB_URL and TRUSTED_FILE (host path of the trusted list) are required; WARDEN_BIN may be
+# warden-verified, which also needs WARDEN_EXTRA="--policy-dir /policies".
+x-warden: &warden
+  image: ${WARDENS_IMAGE:-wardens}
+  build: { context: .., dockerfile: docker/wardens.Dockerfile }
+  entrypoint: ["/bin/sh", "-c", 'exec "$$WARDEN_BIN" "$$@" $$WARDEN_EXTRA', "--"]
+  environment:
+    WARDEN_BIN: ${WARDEN_BIN:-warden}
+    WARDEN_EXTRA: ${WARDEN_EXTRA:-}
+  restart: unless-stopped
+
+x-keygen: &keygen
+  <<: *warden
+  restart: "no"
+  command: [keygen, --data-dir=/data]
+  profiles: [keygen]
+
+services:
+  warden-1: &run
+    <<: *warden
+    command: [run, --data-dir=/data, "--hub=${HUB_URL:?hub base URL}", --trusted=/config/trusted.txt]
+    volumes:
+      - warden-1:/data
+      - ${TRUSTED_FILE:?host path of the trusted list}:/config/trusted.txt:ro
+      - policies:/policies
+  warden-2:
+    <<: *run
+    volumes:
+      - warden-2:/data
+      - ${TRUSTED_FILE}:/config/trusted.txt:ro
+      - policies:/policies
+  warden-3:
+    <<: *run
+    volumes:
+      - warden-3:/data
+      - ${TRUSTED_FILE}:/config/trusted.txt:ro
+      - policies:/policies
+
+  keygen-1: { <<: *keygen, volumes: ["warden-1:/data"] }
+  keygen-2: { <<: *keygen, volumes: ["warden-2:/data"] }
+  keygen-3: { <<: *keygen, volumes: ["warden-3:/data"] }
+
+volumes:
+  warden-1:
+  warden-2:
+  warden-3:
+  policies:

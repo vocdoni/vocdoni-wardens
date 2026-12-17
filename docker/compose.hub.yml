@@ -1,0 +1,44 @@
+# One hub and the explorer. Needs REGISTRY_FILE and ORGANIZERS_FILE (host paths); HUB_BIN picks
+# wardens-hub (default) or wardens-hub-verified, which also needs HUB_EXTRA="--policy-dir /policies".
+#   REGISTRY_FILE=./registry.txt ORGANIZERS_FILE=./organizers.txt docker compose -f docker/compose.hub.yml up -d
+services:
+  hub:
+    image: ${WARDENS_IMAGE:-wardens}
+    build: { context: .., dockerfile: docker/wardens.Dockerfile }
+    entrypoint: ["/bin/sh", "-c", 'exec "$$HUB_BIN" "$$@" $$HUB_EXTRA', "--"]
+    command:
+      - --listen=0.0.0.0:8700
+      - --data-dir=/data/hub
+      - --registry=/config/registry.txt
+      - --organizers=/config/organizers.txt
+      - --cors-origin=${CORS_ORIGIN:-*}
+    environment:
+      HUB_BIN: ${HUB_BIN:-wardens-hub}
+      HUB_EXTRA: ${HUB_EXTRA:-}
+    volumes:
+      - hub-data:/data
+      - policies:/policies
+      - ${REGISTRY_FILE:?host path of the warden registry}:/config/registry.txt:ro
+      - ${ORGANIZERS_FILE:?host path of the organizer allowlist}:/config/organizers.txt:ro
+    ports: ["8700:8700"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8700/v1/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  explorer:
+    image: ${EXPLORER_IMAGE:-wardens-explorer}
+    build: { context: .., dockerfile: docker/explorer.Dockerfile }
+    environment:
+      EXPLORER_HUB_URL: ${EXPLORER_HUB_URL:-http://localhost:8700}
+      EXPLORER_HUBS: ${EXPLORER_HUBS:-}
+    ports: ["${EXPLORER_PORT:-8080}:8080"]
+    depends_on:
+      hub: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  hub-data:
+  policies:
