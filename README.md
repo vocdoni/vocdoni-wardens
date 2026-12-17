@@ -274,6 +274,18 @@ Verified elections use `verify_verified_election` and, for a voter's receipt,
 CPU-heavy steps under `tokio::task::block_in_place`, so call them on a multi-thread Tokio runtime
 (`#[tokio::main]` is one); on a current-thread runtime they block it while they verify.
 
+## Railway testnet
+
+A public testnet runs on Railway (project `wardens-testnet`): one stock hub and five wardens on
+the `ghcr.io/vocdoni/wardens` image, and the explorer on `ghcr.io/vocdoni/wardens-explorer`.
+`.github/workflows/images.yml` publishes both images (`latest` and `sha-<commit>`) on every push
+to `main`, and Railway's image auto-updates redeploy the services that track `latest`. Each
+warden keeps its identity on a volume; the hub's registry, the wardens' trusted list and the
+explorer's trusted list (`EXPLORER_TRUSTED_LIST_TESTNET`) are service variables. Hub:
+https://hub-production-1ce9bc85.up.railway.app, explorer:
+https://explorer-production-e79cbc69.up.railway.app. `scripts/testnet-smoke.mjs <hub> <trusted
+list>` runs a census election through the SDK and checks the verified result.
+
 ## TypeScript SDK
 
 `@vocdoni/wardens-sdk` (`packages/wardens-sdk-js`) is the TypeScript counterpart of the Rust SDK,
