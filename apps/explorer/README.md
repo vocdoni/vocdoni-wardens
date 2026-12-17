@@ -55,9 +55,9 @@ pnpm screenshots     # page gallery, light/dark, desktop/phone, into SCREENSHOT_
 
 The mock hubs (`src/mocks`) are a stock hub at `http://localhost:8700` and a verified hub at `http://localhost:8701` with elections in every state, a failed inconsistent election, revotes, exclusions, complaints, quarantined and rejected ballots, an election too large to verify, and elections whose scripted verifier answers `refuted` and `incomplete`. They are left out of normal builds.
 
-### The verifier package
+### The verifier
 
-The wasm-bindgen package (web target) of the `wardens-sdk-wasm` crate is expected in `src/verify/pkg/`, where `src/verify/worker.ts` picks it up at build time; `docker/explorer.Dockerfile` puts it there. `VITE_VERIFY_PKG_URL` loads it from a URL instead. Without either the app still builds, and a check ends `incomplete` with a message saying the verifier is missing.
+The in-browser checks run on `@vocdoni/wardens-sdk`, whose WASM module is built by `scripts/sdk-wasm-build.sh` and bundled by Vite as an asset with its sha256 pinned in the SDK. `pnpm build` builds the module, then the SDK, then the app; `docker/explorer.Dockerfile` does the same.
 
 ## Configuration
 
@@ -67,7 +67,6 @@ The hub URL is taken, in this order, from: the reader's choice in the hub menu (
 |---|---|---|
 | `EXPLORER_HUB_URL` | `VITE_HUB_URL` | The hub the explorer opens on |
 | `EXPLORER_HUBS` | `VITE_HUBS` | Preset hubs: `Name=hubUrl\|trustedListUrl,...`. The list URL is optional and makes that list the operator's trust anchor for the hub. It must be readable from the browser (same origin, or with CORS) |
-| | `VITE_VERIFY_PKG_URL` | URL of the verifier package's JS entry |
 | | `VITE_API_MOCK`, `VITE_VERIFY_MOCK` | Development only: mock hubs, scripted verifier |
 
 `docker/entrypoint.sh` writes `runtime-config.js` from the two runtime variables at container start, JSON-encoded, so one image serves any hub. `docker/nginx/default.conf` serves the app with history fallback and `.wasm` as `application/wasm`. The hub must allow the explorer's origin (`--cors-origin`, repeatable, `*` or a bare `http(s)://host[:port]`); an https explorer needs an https hub, or the browser blocks the requests as mixed content. A hub without the flag sends no CORS headers, and the browser reports a network error that looks like an outage. The explorer only reads, so it never needs `--cors-write-origin`.

@@ -47,7 +47,7 @@ try {
 | `WaitTimeoutError` (`WAIT_TIMEOUT`) | `what`, `waitedMs` | A `waitFor...` call gave up. The thing may still happen; ask again. |
 | `VerificationLimitError` (`VERIFICATION_LIMIT`) | `plan` | An election too large for the in-browser check. Run `plan.cliCommand`. |
 
-`VerifierUnavailableError` and `createWasmVerifier`, `createVerifierWorker` and `serveVerifier` belong to a deprecated way of loading the verifier; checks now run on the runtime and fail with `WasmError`.
+Checks run on the WASM runtime and fail with `WasmError` when the module cannot load or traps.
 
 ## What retries on its own
 
