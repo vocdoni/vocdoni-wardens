@@ -222,13 +222,14 @@ jobs:
           cargo install wasm-bindgen-cli --locked --root "$RUNNER_TEMP/wasm-bindgen" --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
           echo "$RUNNER_TEMP/wasm-bindgen/bin" >> "$GITHUB_PATH"
       # Every package's lint and tests, and the explorer's mock suite, run on the built SDK: the
-      # wasm first, then the SDK's dist.
+      # wasm first, then the SDK's dist. The apps' build:app skips their own SDK rebuild, which
+      # would race when two apps build in parallel.
       - run: scripts/sdk-wasm-build.sh production
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @vocdoni/wardens-sdk build
       - run: pnpm -r lint
       - run: pnpm -r test
-      - run: pnpm -r build
+      - run: pnpm -r build:app
       - run: pnpm gen:api:check
       - run: pnpm --package=@redocly/cli@2.93.0 dlx redocly lint apps/explorer/openapi.json
       - run: pnpm --filter wardens-explorer exec playwright install chromium

@@ -8,7 +8,7 @@
     "node": ">=22.12"
   },
   "scripts": {
-    "build": "pnpm -r build",
+    "build": "scripts/sdk-wasm-build.sh production && node \"$npm_execpath\" --filter @vocdoni/wardens-sdk build && node \"$npm_execpath\" -r build:app",
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",
     "gen:api": "pnpm --filter @vocdoni/wardens-sdk gen:api",
