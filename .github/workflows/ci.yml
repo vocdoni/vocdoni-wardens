@@ -184,9 +184,11 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p wardens-wasm --lib --target wasm32-unknown-unknown --locked
+      # The root package.json names pnpm, which setup-node would try to cache; this job uses node only.
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+          package-manager-cache: false
       - run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
       - run: scripts/wasm-kat.sh
       - run: scripts/wasm-verify-smoke.sh
