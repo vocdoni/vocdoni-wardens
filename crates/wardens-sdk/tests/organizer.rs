@@ -30,6 +30,7 @@ fn spec(verified: bool) -> ElectionSpec {
                 .map(|i| warden_id(&warden_sk(i).public_key()))
                 .collect(),
         ),
+        organizer_nonce: None,
     }
 }
 

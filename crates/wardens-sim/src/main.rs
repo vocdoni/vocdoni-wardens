@@ -238,6 +238,7 @@ async fn drive(
         verified: false,
         ballot_rules: [0x52; 32],
         committee: None,
+        organizer_nonce: None,
     };
     let params = organizer.create_election(spec, census, &trusted).await?;
     let id = params.election_id;

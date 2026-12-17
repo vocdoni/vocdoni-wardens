@@ -55,6 +55,9 @@ pub struct ElectionSpec {
     pub ballot_rules: Digest,
     /// `None`: the connected trusted wardens in ascending `WardenId` order, first `nu`.
     pub committee: Option<Vec<WardenId>>,
+    /// `None`: a random nonce. An election with a description passes
+    /// [`crate::metadata::metadata_nonce`] of its document, which binds the text to the id.
+    pub organizer_nonce: Option<[u8; 32]>,
 }
 
 /// What a voter accepts beyond a verified key set. The organizer chooses θ, and with θ = 1 a single warden
@@ -116,8 +119,8 @@ pub fn default_committee(
     Ok(ids)
 }
 
-/// The params of a new election, validated against `trusted` at `now`: a nonce from `rng` (so a
-/// fresh election id) and, without `spec.committee`, the [`default_committee`] of `wardens`.
+/// The params of a new election, validated against `trusted` at `now`: `spec.organizer_nonce` or
+/// one from `rng`, and, without `spec.committee`, the [`default_committee`] of `wardens`.
 pub fn prepare<R: CryptoRng + ?Sized>(
     spec: ElectionSpec,
     wardens: Option<&WardensResponse>,
@@ -132,8 +135,11 @@ pub fn prepare<R: CryptoRng + ?Sized>(
         (None, Some(w)) => default_committee(w, spec.nu, trusted)?,
         (None, None) => return Err(SdkError::InvalidInput("no committee and no warden list")),
     };
-    let mut organizer_nonce = [0u8; 32];
-    rng.fill_bytes(&mut organizer_nonce);
+    let organizer_nonce = spec.organizer_nonce.unwrap_or_else(|| {
+        let mut n = [0u8; 32];
+        rng.fill_bytes(&mut n);
+        n
+    });
     let params = ElectionParams {
         version: PARAMS_VERSION,
         election_id: compute_election_id(organizer_pk, &organizer_nonce),
@@ -498,6 +504,7 @@ mod tests {
             verified: false,
             ballot_rules: [0x52; 32],
             committee,
+            organizer_nonce: None,
         }
     }
 
@@ -624,6 +631,26 @@ mod tests {
             committee,
         };
         assert_eq!(got, want);
+
+        // A given nonce is used as is and draws nothing from the rng.
+        let mut given = spec(None);
+        given.organizer_nonce = Some([0x4D; 32]);
+        let mut r = rng(1);
+        let fixed = prepare(
+            given,
+            Some(&wardens),
+            elig.clone(),
+            &pk,
+            &f.trusted,
+            NOW,
+            &mut r,
+        )
+        .unwrap();
+        assert_eq!(fixed.organizer_nonce, [0x4D; 32]);
+        assert_eq!(fixed.election_id, compute_election_id(&pk, &[0x4D; 32]));
+        let mut next = [0u8; 32];
+        r.fill_bytes(&mut next);
+        assert_eq!(next, nonce, "the rng was not touched");
 
         // `now` is the caller's: an end at or before it is refused.
         let late = prepare(

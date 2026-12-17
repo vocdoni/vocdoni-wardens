@@ -41,6 +41,10 @@ pub mod hash {
     pub const STARK_HEDGE: &str = "stark-hedge";
     /// The ballot prover's hedge input, from its witness and package (`wardens-circuit`).
     pub const BALLOT_HEDGE: &str = "ballot-hedge";
+    /// The organizer nonce of an election with a description: `H(tag, document bytes)`.
+    pub const ELECTION_METADATA: &str = "election-metadata";
+    /// The digest of a gate invitation list (`wardens_sdk::gate::invitations_body`).
+    pub const GATE_INVITATIONS: &str = "gate-invitations";
 }
 
 /// Tags of signed messages `"vocdoni-wardens v1 " + tag || 0x00 || body`.
@@ -71,6 +75,8 @@ pub mod sig {
     pub const EXTEND: &str = "organizer-request/extend";
     /// A CSP credential over `eid || voter_id || weight` (`crate::credential`).
     pub const CSP_CREDENTIAL: &str = "csp-credential";
+    /// An organizer's invitation request to a mail gate (`wardens_sdk::gate::invitations_body`).
+    pub const GATE_INVITATIONS: &str = "gate/invitations";
 }
 
 /// Every tag above, hash and signature alike; they share one namespace under the prefix.
@@ -102,6 +108,8 @@ pub const ALL: &[&str] = &[
     hash::COMPLAINT_SEED_STATEMENT,
     hash::STARK_HEDGE,
     hash::BALLOT_HEDGE,
+    hash::ELECTION_METADATA,
+    hash::GATE_INVITATIONS,
     sig::CREATE,
     sig::CLOSE,
     sig::CLOSE_AT,
@@ -120,6 +128,7 @@ pub const ALL: &[&str] = &[
     sig::READY_PROGRESS,
     sig::EXTEND,
     sig::CSP_CREDENTIAL,
+    sig::GATE_INVITATIONS,
 ];
 
 #[cfg(test)]
@@ -164,5 +173,13 @@ mod tests {
         );
         assert_eq!(super::hash::STARK_HEDGE, "stark-hedge");
         assert_eq!(super::hash::BALLOT_HEDGE, "ballot-hedge");
+    }
+
+    /// The tags the SDK, the hub and the gate share with browsers keep their strings.
+    #[test]
+    fn election_text_and_gate_tags_are_pinned() {
+        assert_eq!(super::hash::ELECTION_METADATA, "election-metadata");
+        assert_eq!(super::hash::GATE_INVITATIONS, "gate-invitations");
+        assert_eq!(super::sig::GATE_INVITATIONS, "gate/invitations");
     }
 }

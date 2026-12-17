@@ -164,6 +164,10 @@ pub enum SdkError {
     /// The hub's response body exceeded the client's cap for that route.
     #[error("hub response larger than {limit} bytes")]
     ResponseTooLarge { limit: usize },
+    /// A verification code names params other than the election's: it is not this election's
+    /// receipt, which says nothing about the hub's data (the code is unsigned).
+    #[error("receipt_params_mismatch: the code's params are not the election's")]
+    ReceiptCodeParams,
     /// A background fetch task panicked or was cancelled.
     #[error("fetch task: {0}")]
     Task(String),

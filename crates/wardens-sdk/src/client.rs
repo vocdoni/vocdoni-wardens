@@ -8,6 +8,7 @@ use wardens_protocol::Digest;
 use wardens_protocol::ElectionId;
 use wardens_protocol::complaint::Ready;
 use wardens_protocol::counted::CountedProof;
+use wardens_protocol::metadata::MAX_METADATA_BYTES;
 use wardens_protocol::params::CensusEntry;
 use wardens_protocol::tally::FinalManifest;
 use wardens_protocol::wire::{
@@ -262,6 +263,15 @@ impl HubClient {
         path: &str,
         body: Vec<u8>,
     ) -> (Result<Vec<u8>, SdkError>, Option<Duration>) {
+        self.post_typed(path, OCTETS, body).await
+    }
+
+    async fn post_typed(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> (Result<Vec<u8>, SdkError>, Option<Duration>) {
         let Backend::Http { client, timeout } = &self.backend else {
             return (
                 Err(SdkError::InvalidInput("a transcript answers GETs only")),
@@ -271,7 +281,7 @@ impl HubClient {
         let req = client
             .post(format!("{}{path}", self.base))
             .timeout(*timeout)
-            .header(CONTENT_TYPE, OCTETS)
+            .header(CONTENT_TYPE, content_type)
             .body(body);
         let (r, hint) = self.call_hinted(req, MAX_BODY_BYTES).await;
         (r.and_then(|(status, body)| Self::judge(status, body)), hint)
@@ -455,6 +465,29 @@ impl HubClient {
             Err(SdkError::Http { status: 404, .. }) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The election's description bytes as stored, unchecked: `None` without one (404). Check
+    /// them with [`crate::metadata::validate_metadata`] before use.
+    pub async fn metadata(&self, id: &ElectionId) -> Result<Option<Vec<u8>>, SdkError> {
+        match self
+            .get_limited(&routes::metadata(id), MAX_METADATA_BYTES)
+            .await
+        {
+            Ok(b) => Ok(Some(b)),
+            Err(SdkError::Api(e)) if e.code == ErrorCode::NotFound => Ok(None),
+            Err(SdkError::Http { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stores `doc` as the description of `id`: accepted once, for the bytes whose hash is the
+    /// election's organizer nonce; the same bytes again succeed.
+    pub async fn post_metadata(&self, id: &ElectionId, doc: Vec<u8>) -> Result<(), SdkError> {
+        self.post_typed(&routes::metadata(id), "application/json", doc)
+            .await
+            .0
+            .map(|_| ())
     }
 
     pub async fn wardens(&self) -> Result<WardensResponse, SdkError> {

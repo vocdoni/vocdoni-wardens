@@ -20,8 +20,11 @@
 pub mod client;
 pub mod error;
 pub mod flow;
+pub mod gate;
+pub mod metadata;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod organizer;
+pub mod receipt_code;
 mod rt;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sequencer;
@@ -35,6 +38,7 @@ pub use client::HubClient;
 pub use error::{NotCounted, ReceiptError, SdkError, VerifyError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use organizer::{ElectionSpec, Organizer, census_eligibility};
+pub use receipt_code::{ReceiptCode, ReceiptCodeError, resolve_receipt_code};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sequencer::{RetryPolicy, Sequencer, split_for_submission};
 pub use transcript::Transcript;

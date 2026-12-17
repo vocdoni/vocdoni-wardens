@@ -625,6 +625,7 @@ impl Cluster {
             verified: false,
             ballot_rules: [0x52; 32],
             committee: Some(committee.iter().map(|i| warden_wid(*i)).collect()),
+            organizer_nonce: None,
         }
     }
 

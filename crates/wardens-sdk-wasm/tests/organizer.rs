@@ -210,6 +210,7 @@ impl Shape {
             verified: self.verified(),
             ballot_rules: rules,
             committee: Some(committee()),
+            organizer_nonce: None,
         };
         let params = flow::prepare(
             spec,

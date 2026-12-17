@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SDK conformance (SDK spec §11): the Rust vector test (two regenerations identical, committed
+# SDK conformance (SDK spec §11): the Rust vector tests (two regenerations identical, committed
 # files current), the TypeScript suite on the shipped .wasm, then `check-js` over the randomized
 # outputs the suite wrote. A missing output file fails the run.
 # Usage: scripts/sdk-conformance.sh [--rust-only]   env: PNPM (command), SKIP_WASM_BUILD=1
@@ -13,6 +13,7 @@ out=$target/sdk-conformance
 pnpm=${PNPM:-pnpm}
 
 cargo test --release --locked -p wardens-sdk-wasm --test vectors
+cargo test --release --locked -p wardens-sdk --test metadata_vectors
 
 if [ "${1:-}" = "--rust-only" ]; then
   exit 0

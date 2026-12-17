@@ -26,6 +26,8 @@ implemented in this repository. [README.md](README.md) explains how to build and
   - [4.2 Hashing and domain separation](#42-hashing-and-domain-separation)
   - [4.3 Ballot package](#43-ballot-package)
   - [4.4 Election params and organizer requests](#44-election-params-and-organizer-requests)
+  - [4.5 Election metadata](#45-election-metadata)
+  - [4.6 Verification code](#46-verification-code)
 - [5. Eligibility](#5-eligibility)
   - [5.1 Census and CSP modes](#51-census-and-csp-modes)
   - [5.2 Eligibility check](#52-eligibility-check)
@@ -573,9 +575,9 @@ stored election, signature and proof.
 
 | Kind | Tags (`wardens_protocol::tags`) |
 |---|---|
-| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `kem-ct`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer` |
+| Hash | `election-id`, `params`, `warden-id`, `voter-id`, `census`, `seed-commit`, `ballot-ctx`, `pkg-digest`, `kem-ct`, `batch-digest`, `key-set-digest`, `manifest`, `exclusion`, `counted-root`, `counted-node`, `commitment-sums`, `complaint-proof`, `aggregate-randomness`, `transfer`, `election-metadata` (an election description's nonce), `gate-invitations` (a gate invitation list) |
 | Hash, local or prover only | `offer-check` (a warden's cache of checked envelopes, never on the wire), `csp-identity` (the CSP store key), `lattice-cdt` (the sampler table digest in the profile bytes), `complaint-hedge`, `stark-hedge` and `ballot-hedge` (prover-randomness hedges) |
-| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-sums`, `partial-aggregate`, `abstain`, `csp-credential` |
+| Signing | `organizer-request/create`, `organizer-request/close-at`, `organizer-request/extend`, `ballot`, `session`, `key-ceremony`, `ack`, `custody-nack`, `exclusion-report`, `ready`, `ready-progress`, `complaint-upload`, `freeze-ack-sums`, `partial-aggregate`, `abstain`, `csp-credential`, `gate/invitations` |
 | Retired, never reused | `organizer-request/close` (a close over `election_id` alone), `counted-set` (the counted set as one list hash), `freeze-ack` (an ack without the commitment sums) |
 
 ### 4.3 Ballot package
@@ -636,6 +638,11 @@ These encodings are little endian; `var(x)` is a u32 length followed by `x`.
 - The organizer signs `canonical(params)` under `organizer-request/create`, `election_id ||
   u64(issued_at)` under `organizer-request/close-at` and `election_id || u64(tally_deadline)` under
   `organizer-request/extend` (unix seconds), all with its ML-DSA-65 key.
+- An organizer asks a mail gate to send invitations by signing
+  `election_id || H("gate-invitations", u32(n) || var(email_1) || seed_1 || ... || var(email_n)
+  || seed_n)` under `gate/invitations`, in request order, each address ASCII-trimmed and
+  ASCII-lowercased and each `seed` the 32-byte voter key seed its link carries
+  (`wardens_sdk::gate`).
 
 `ElectionParams::validate` refuses: a version other than 5; ν outside `1..=16`; θ outside `1..=ν`,
 or θ = 1 without `FLAG_ALLOW_THETA_ONE`; q outside `θ..=ν`; `nf` outside `1..=64`; unknown flags;
@@ -644,6 +651,67 @@ above `MAX_ELECTION_DURATION` (366 days) or `end` above `2^63 − 1`; an organiz
 1,952 bytes; an `election_id` that does not recompute; a committee whose size is not ν, with a
 repeated id, an id outside the caller's trusted list or two members with one key. At creation it
 also refuses `end ≤ now` and `end > now + MAX_ELECTION_DURATION`.
+
+### 4.5 Election metadata
+
+An election may have a description: a UTF-8 JSON document of at most 32 KiB
+(`MAX_METADATA_BYTES`) that the organizer binds to the election id by choosing
+`organizer_nonce = H("election-metadata", document bytes)`. The id hashes the nonce and the
+organizer signs the params, so the id fixes the bytes; the params and the wire are unchanged, and an
+election without a description keeps a random nonce. The hub stores the bytes whose hash is the
+nonce, once ([Explorer API](#135-explorer-api)); a reader recomputes the hash before showing them.
+
+`MetadataV1` (`wardens_sdk::metadata`): `{ v: 1, salt, title, description, questions, access,
+gate? }`, each question `{ title, description, type, options, min?, max?, blank? }`, each option
+`{ title, description }`. `validate_metadata(bytes, params)` accepts a document only if:
+
+- the hash of the bytes is `params.organizer_nonce`, the bytes are UTF-8 and parse as this object
+  with no unknown or repeated key, and `v = 1`;
+- `salt` is 32 lowercase hex characters (16 random bytes, drawn by `build_metadata`, so two
+  elections never share an id);
+- every text is free of C0 and C1 controls and of the bidi controls U+202A-202E and U+2066-2069,
+  descriptions may hold a line feed, and lengths in Unicode scalar values are: title 1..=120,
+  description ≤ 4,000, question title 1..=200, question description ≤ 2,000, option title
+  1..=120, option description ≤ 1,000;
+- 1..=8 questions of 2..=12 options; `type` is `single`, `multiple` or `ranked`; `min` and `max`
+  only on `multiple`, with `1 ≤ min ≤ max ≤ options` (defaults 1 and all); no `blank` on
+  `ranked`;
+- `access` is `links`, `email` or `open`; `gate` is present exactly when `access = open`, an
+  `https` URL (`http` to localhost only) of at most 256 bytes without credentials, query or
+  fragment; `open` goes with CSP eligibility and the others with a census;
+- the layout below gives `params.num_fields` fields and `params.max_value`.
+
+A document that fails is treated as absent: readers show `Field i` and say the description does
+not match the election, never its labels.
+
+Layout: questions in order, one field per option, the blank option (`blank: true`) last in its
+question. `single` and `multiple` fields take 0 or 1; a `ranked` question of `n` options gives
+`n − 1` points to the first choice down to 0, every option ranked once. So `num_fields = Σ
+options` (blank included, at most 64) and `max_value` is 1, or the largest `n − 1` of a ranked
+question. A ballot is one list of option indices per question: `single` exactly one (the blank
+option is index `n`), `multiple` `min..=max` distinct options or the blank option alone, `ranked`
+every option once, best first.
+
+Reading a stock tally (`decode_tally`) with `C` counted ballots of weight 1: per question, every
+value is at most `C` (`C·(n − 1)` for ranked) and the sum is `C` (single), `C·n(n − 1)/2`
+(ranked), or within `C·min..=C·max` (multiple; `C..=C·max` with a blank option). A question that
+fails is marked inconsistent and shown as raw numbers. A share is `value / Σ` (single) or `value
+/ C` (multiple), none for ranked questions (points), for a question that sums to 0 or for an
+inconsistent one. In a stock election only the voter's app applies these rules
+([What a verified election still trusts](#73-what-a-verified-election-still-trusts)): a passing
+sum check proves nothing, since one modified client can move any option by any amount mod p while
+keeping the sums.
+
+### 4.6 Verification code
+
+A ballot's verification code is `base64url_nopad(0x01 || election_id || pkgDigest ||
+params_digest)`: 97 bytes in 130 characters, short enough for a link fragment
+(`wardens_sdk::ReceiptCode`). A decoder trims surrounding ASCII whitespace and accepts exactly 130
+characters of the URL-safe alphabet, zero trailing bits and version `0x01`. A code is resolved to
+a receipt before any check: the reader fetches the election's params, refuses the code
+(`receipt_params_mismatch`, an incomplete check, never a refutation: the code is unsigned) unless
+`H("params", canonical(params)) = params_digest`, and then runs the receipt check pinned to those
+params, as with a receipt that carries them.
 
 ## 5. Eligibility
 

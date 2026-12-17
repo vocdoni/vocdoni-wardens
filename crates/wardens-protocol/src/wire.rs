@@ -86,6 +86,8 @@ pub mod routes {
     pub const EXTEND: &str = "/v1/elections/{id}/extend";
     /// A verified hub's registered ballot policy (raw encoding, untrusted until bound).
     pub const POLICY: &str = "/v1/elections/{id}/policy";
+    /// The election's description document (SPEC.md "Election metadata"), raw JSON bytes.
+    pub const METADATA: &str = "/v1/elections/{id}/metadata";
     pub const WARDENS: &str = "/v1/wardens";
     pub const SESSION: &str = "/v1/wardens/session";
 
@@ -145,6 +147,9 @@ pub mod routes {
     }
     pub fn policy(id: &ElectionId) -> String {
         format!("{}/policy", election(id))
+    }
+    pub fn metadata(id: &ElectionId) -> String {
+        format!("{}/metadata", election(id))
     }
 }
 

@@ -492,6 +492,7 @@ pub fn election_draft(
         verified: ballot.is_some(),
         ballot_rules: rules,
         committee,
+        organizer_nonce: None,
     };
     Ok(Draft {
         spec,

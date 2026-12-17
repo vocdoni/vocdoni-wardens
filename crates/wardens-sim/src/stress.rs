@@ -372,6 +372,7 @@ async fn ceremony(
                 .filter_map(|i| ids.get(*i).copied())
                 .collect(),
         ),
+        organizer_nonce: None,
     };
     let start = Instant::now();
     let census = census.into_iter().map(CensusEntry::unit).collect();
