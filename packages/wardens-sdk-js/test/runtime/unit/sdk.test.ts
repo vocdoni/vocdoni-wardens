@@ -139,13 +139,15 @@ describe('ownership', () => {
   it('ends its running operation on destroy', async () => {
     const sdk = await sdkOn(shared());
     const signer = gate();
+    const reached = gate();
     let after: unknown;
     const op = sdk.work().operation(async lease => {
       await lease.call('versions', []);
+      reached.open();
       await signer.opened;
       after = await lease.call('versions', []).catch((e: unknown) => e);
     });
-    await tick(30);
+    await reached.opened;
     await sdk.destroy();
     signer.open();
     await op;

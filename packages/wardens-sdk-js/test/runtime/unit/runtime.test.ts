@@ -12,8 +12,8 @@ import type { Runtime } from '../../../src/runtime/runtime';
 import {
   fakeRuntime,
   liveFakeKeys,
+  gate,
   spyWorker,
-  tick,
   type SpyWorker,
 } from '../../helpers/fakeRuntime';
 import { FAKE_WORKER } from '../../helpers/runtimeEnv';
@@ -252,10 +252,13 @@ describe('runtime in worker mode', () => {
     await runtime.keysCall('key_generate', [false]);
     await runtime.keysCall('key_generate', [true]);
     await runtime.call('versions', []);
+    const started = gate();
     const pending = failure(
-      runtime.verify('verify_election', VERIFY_ARGS('http://fake/?sleep=5000'))
+      runtime.verify('verify_election', VERIFY_ARGS('http://fake/?sleep=5000'), {
+        onProgress: () => started.open(),
+      })
     );
-    await tick(50);
+    await started.opened;
 
     await Promise.all([runtime.destroy(), runtime.destroy()]);
     const keys = spawned.find(w => w.role === 'keys') as SpyWorker;
@@ -299,10 +302,12 @@ describe('runtime in inline mode', () => {
   it('rejects a cancelled verification at once; the run itself cannot be stopped', async () => {
     const runtime = make({ inline: true });
     const controller = new AbortController();
+    const started = gate();
     const run = runtime.verify('verify_election', VERIFY_ARGS('http://fake/?sleep=300'), {
       signal: controller.signal,
+      onProgress: () => started.open(),
     });
-    await tick(20);
+    await started.opened;
     controller.abort(new Error('stop'));
     await expect(run).rejects.toThrow('stop');
     expect(JSON.parse(await runtime.call('versions', []))).toMatchObject({ fake: true });

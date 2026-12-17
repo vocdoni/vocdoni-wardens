@@ -27,9 +27,11 @@ describe('work operations', () => {
     const work = make().openWork();
     const order: string[] = [];
     const first = gate();
+    const reached = gate();
     const a = work.operation(async lease => {
       order.push('a start');
       const set = await lease.call('trusted_parse', [LIST]);
+      reached.open();
       await first.opened;
       order.push('a end');
       return set;
@@ -38,6 +40,8 @@ describe('work operations', () => {
       order.push('b start');
       return Promise.resolve();
     });
+    await reached.opened;
+    // Gives b a chance to start early; it must not.
     await tick(30);
     expect(order).toEqual(['a start']);
     first.open();
@@ -60,15 +64,17 @@ describe('work operations', () => {
     const runtime = make();
     const work = runtime.openWork();
     const signer = gate();
+    const reached = gate();
     const a = work.operation(async lease => {
       const set = await lease.call('trusted_parse', [LIST]);
+      reached.open();
       await signer.opened;
       return JSON.parse(await lease.call('TrustedSet.describe', [set])) as { count: number };
     });
     const controller = new AbortController();
     const ran = vi.fn();
     const b = work.operation(ran, { signal: controller.signal });
-    await tick(30);
+    await reached.opened;
     controller.abort(new Error('cancel b'));
     await expect(b).rejects.toThrow('cancel b');
     signer.open();
@@ -82,6 +88,8 @@ describe('work operations', () => {
     const key = await runtime.keysCall('key_generate', [false]);
     const work = runtime.openWork();
     const signer = gate();
+    const reached = gate();
+    const finished = gate();
     const controller = new AbortController();
     let leaseSignal: AbortSignal | undefined;
     let afterwards: unknown;
@@ -89,13 +97,15 @@ describe('work operations', () => {
       async lease => {
         leaseSignal = lease.signal;
         await lease.call('trusted_parse', [LIST]);
+        reached.open();
         await signer.opened;
         afterwards = await failure(lease.call('versions', []));
+        finished.open();
       },
       { signal: controller.signal }
     );
     const b = work.operation(lease => lease.call('self_test', []));
-    await tick(50);
+    await reached.opened;
     controller.abort(new Error('cancel a'));
     await expect(a).rejects.toThrow('cancel a');
     expect(leaseSignal?.aborted).toBe(true);
@@ -107,7 +117,7 @@ describe('work operations', () => {
     // The signer's key lives in the keys worker, which a cancelled operation never touches.
     expect(await runtime.keysCall('SecretKey.public_key', [key])).toHaveLength(1952);
     signer.open();
-    await tick(10);
+    await finished.opened;
     expect(afterwards).toBe(controller.signal.reason);
   });
 
@@ -116,8 +126,11 @@ describe('work operations', () => {
     const mine = runtime.openWork();
     const theirs = runtime.openWork();
     const signer = gate();
+    const reachedA = gate();
+    const reachedB = gate();
     const a = mine.operation(async lease => {
       const set = await lease.call('trusted_parse', [LIST]);
+      reachedA.open();
       await signer.opened;
       return lease.call('TrustedSet.describe', [set]);
     });
@@ -125,11 +138,12 @@ describe('work operations', () => {
     const b = theirs.operation(
       async lease => {
         await lease.call('trusted_parse', [LIST]);
+        reachedB.open();
         await new Promise(() => undefined);
       },
       { signal: controller.signal }
     );
-    await tick(50);
+    await Promise.all([reachedA.opened, reachedB.opened]);
     controller.abort(new Error('cancel b'));
     await expect(b).rejects.toThrow('cancel b');
     signer.open();
@@ -160,13 +174,15 @@ describe('work operations', () => {
   it('close ends the running operation and refuses later ones', async () => {
     const work = make().openWork();
     const signer = gate();
+    const reached = gate();
     let afterwards: unknown;
     const a = work.operation(async lease => {
       await lease.call('versions', []);
+      reached.open();
       await signer.opened;
       afterwards = await failure(lease.call('versions', []));
     });
-    await tick(30);
+    await reached.opened;
     work.close();
     signer.open();
     await a;
@@ -182,27 +198,26 @@ describe('work operations in inline mode', () => {
     const controller = new AbortController();
     const started = Date.now();
     let inFlight: unknown;
+    const reached = gate();
+    const finished = gate();
     const a = work.operation(
       async lease => {
         inFlight = await failure(
-          lease.call('verify_election', [
-            'http://fake/?sleep=300',
-            'id',
-            'list',
-            'user',
-            false,
-            null,
-            null,
-          ])
+          lease.call(
+            'verify_election',
+            ['http://fake/?sleep=300', 'id', 'list', 'user', false, null, null],
+            { onProgress: () => reached.open() }
+          )
         );
+        finished.open();
       },
       { signal: controller.signal }
     );
-    await tick(30);
+    await reached.opened;
     controller.abort(new Error('cancel'));
     await expect(a).rejects.toThrow('cancel');
     expect(Date.now() - started).toBeGreaterThanOrEqual(250);
-    await tick(10);
+    await finished.opened;
     // The call's answer arrived after the abort: the operation never sees it.
     expect((inFlight as Error).message).toBe('cancel');
     // Nothing was terminated: the runtime's one instance still serves.
