@@ -33,6 +33,31 @@ type Key = HandleRef<'SecretKey'>;
 type Trusted = HandleRef<'TrustedSet'>;
 
 const key = (ctx: OpContext, ref: Key) => ctx.handles.get<Glue.SecretKey>(ref, 'SecretKey');
+const trusted = (ctx: OpContext, ref: Trusted) =>
+  ctx.handles.get<Glue.TrustedSet>(ref, 'TrustedSet');
+const keySet = (ctx: OpContext, ref: HandleRef<'KeySet'>) =>
+  ctx.handles.get<Glue.KeySet>(ref, 'KeySet');
+
+/** A draft as plain data: `PreparedOut` is freed before the reply. */
+export interface PreparedBytes {
+  describe: string;
+  params: Uint8Array;
+  census: Uint8Array;
+  policy: Uint8Array | null;
+}
+
+const preparedBytes = (out: Glue.PreparedOut): PreparedBytes => {
+  try {
+    return {
+      describe: out.describe(),
+      params: out.params(),
+      census: out.census(),
+      policy: out.policy() ?? null,
+    };
+  } finally {
+    out.free();
+  }
+};
 
 /**
  * The RPC table: an op's name, its roles and the export it calls. Adding a WASM export to the
@@ -116,6 +141,95 @@ export const OPS = {
   decode_result: def(UNTRUSTED, ({ glue }, bytes: Bytes) => glue.decode_result(bytes)),
   decode_package_status: def(UNTRUSTED, ({ glue }, bytes: Bytes) =>
     glue.decode_package_status(bytes)
+  ),
+
+  // Organizer (SDK spec §4): drafts, the create, close and extend requests and their answers.
+  election_prepare: def(
+    UNTRUSTED,
+    (ctx, config: string, pk: Bytes, wardens: Bytes | null, set: Trusted, now: bigint) =>
+      preparedBytes(ctx.glue.election_prepare(config, pk, wardens, trusted(ctx, set), now))
+  ),
+  prepared_check: def(
+    UNTRUSTED,
+    (
+      ctx,
+      params: Bytes,
+      census: Bytes,
+      policy: Bytes | null,
+      pk: Bytes,
+      set: Trusted,
+      now: bigint,
+      expectedJson: string
+    ) =>
+      preparedBytes(
+        ctx.glue.prepared_check(params, census, policy, pk, trusted(ctx, set), now, expectedJson)
+      )
+  ),
+  election_open_params: def(UNTRUSTED, ({ glue }, info: Bytes, id: string, pk: Bytes) =>
+    glue.election_open_params(info, id, pk)
+  ),
+  election_create_signing: def(UNTRUSTED, ({ glue }, params: Bytes) =>
+    glue.election_create_signing(params)
+  ),
+  election_create_request: def(
+    UNTRUSTED,
+    (ctx, params: Bytes, census: Bytes, sig: Bytes, set: Trusted, now: bigint) =>
+      ctx.glue.election_create_request(params, census, sig, trusted(ctx, set), now)
+  ),
+  election_create_response: def(UNTRUSTED, ({ glue }, bytes: Bytes, params: Bytes) =>
+    glue.election_create_response(bytes, params)
+  ),
+  close_signing: def(UNTRUSTED, ({ glue }, id: string, issuedAt: bigint) =>
+    glue.close_signing(id, issuedAt)
+  ),
+  close_request: def(UNTRUSTED, ({ glue }, id: string, issuedAt: bigint, sig: Bytes, pk: Bytes) =>
+    glue.close_request(id, issuedAt, sig, pk)
+  ),
+  close_response: def(UNTRUSTED, ({ glue }, bytes: Bytes) => glue.close_response(bytes)),
+  extend_signing: def(UNTRUSTED, ({ glue }, id: string, deadline: bigint) =>
+    glue.extend_signing(id, deadline)
+  ),
+  extend_request: def(UNTRUSTED, ({ glue }, id: string, deadline: bigint, sig: Bytes, pk: Bytes) =>
+    glue.extend_request(id, deadline, sig, pk)
+  ),
+  extend_response: def(UNTRUSTED, ({ glue }, bytes: Bytes) => glue.extend_response(bytes)),
+
+  keyset_open: def(
+    UNTRUSTED,
+    (
+      ctx,
+      info: Bytes,
+      id: string,
+      set: Trusted,
+      thetaRule: boolean,
+      allowThetaOne: boolean,
+      expectedParams: Bytes | null,
+      expectedOrganizer: Bytes | null
+    ) =>
+      ctx.handles.add(
+        'KeySet',
+        ctx.glue.keyset_open(
+          info,
+          id,
+          trusted(ctx, set),
+          thetaRule,
+          allowThetaOne,
+          expectedParams,
+          expectedOrganizer
+        )
+      )
+  ),
+  'KeySet.describe': def(UNTRUSTED, (ctx, ref: HandleRef<'KeySet'>) => keySet(ctx, ref).describe()),
+  policy_open: def(UNTRUSTED, (ctx, bytes: Bytes, keys: HandleRef<'KeySet'>) =>
+    ctx.handles.add('Policy', ctx.glue.policy_open(bytes, keySet(ctx, keys)))
+  ),
+  'Policy.describe': def(UNTRUSTED, ({ handles }, ref: HandleRef<'Policy'>) =>
+    handles.get<Glue.Policy>(ref, 'Policy').describe()
+  ),
+  'Policy.decode_tally': def(
+    UNTRUSTED,
+    ({ handles }, ref: HandleRef<'Policy'>, lanes: BigUint64Array) =>
+      handles.get<Glue.Policy>(ref, 'Policy').decode_tally(lanes)
   ),
 
   verify_election: def(

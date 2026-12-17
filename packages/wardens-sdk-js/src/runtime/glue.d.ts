@@ -20,6 +20,29 @@ export class SecretKey {
   ): Uint8Array;
 }
 
+/** An election draft: its description and the authoritative bytes (SDK spec §4). */
+export class PreparedOut {
+  free(): void;
+  describe(): string;
+  params(): Uint8Array;
+  census(): Uint8Array;
+  policy(): Uint8Array | undefined;
+}
+
+/** A key set opened against the trusted list and the organizer's signature. */
+export class KeySet {
+  free(): void;
+  describe(): string;
+  params(): Uint8Array;
+}
+
+/** A verified election's policy, bound to its key set's params. */
+export class Policy {
+  free(): void;
+  describe(): string;
+  decode_tally(lanes: BigUint64Array): BigUint64Array;
+}
+
 export function initSync(module: { module: WebAssembly.Module }): unknown;
 
 export function versions(): string;
@@ -76,3 +99,60 @@ export function verify_election_bytes(
   receipt_hex?: string | null,
   expected_params_hex?: string | null
 ): Promise<unknown>;
+
+export function election_prepare(
+  config_json: string,
+  organizer_pk: Uint8Array,
+  wardens_response: Uint8Array | null | undefined,
+  trusted: TrustedSet,
+  now: bigint
+): PreparedOut;
+export function prepared_check(
+  params: Uint8Array,
+  census: Uint8Array,
+  policy: Uint8Array | null | undefined,
+  organizer_pk: Uint8Array,
+  trusted: TrustedSet,
+  now: bigint,
+  expected_json?: string | null
+): PreparedOut;
+export function election_open_params(
+  election_info: Uint8Array,
+  election_id_hex: string,
+  organizer_pk: Uint8Array
+): string;
+export function election_create_signing(params: Uint8Array): string;
+export function election_create_request(
+  params: Uint8Array,
+  census: Uint8Array,
+  sig: Uint8Array,
+  trusted: TrustedSet,
+  now: bigint
+): Uint8Array;
+export function election_create_response(bytes: Uint8Array, params: Uint8Array): string;
+export function close_signing(election_id_hex: string, issued_at: bigint): string;
+export function close_request(
+  election_id_hex: string,
+  issued_at: bigint,
+  sig: Uint8Array,
+  organizer_pk: Uint8Array
+): Uint8Array;
+export function close_response(bytes: Uint8Array): string;
+export function extend_signing(election_id_hex: string, tally_deadline: bigint): string;
+export function extend_request(
+  election_id_hex: string,
+  tally_deadline: bigint,
+  sig: Uint8Array,
+  organizer_pk: Uint8Array
+): Uint8Array;
+export function extend_response(bytes: Uint8Array): string;
+export function keyset_open(
+  election_info: Uint8Array,
+  election_id_hex: string,
+  trusted: TrustedSet,
+  theta_rule: boolean,
+  allow_theta_one: boolean,
+  expected_params?: Uint8Array | null,
+  expected_organizer?: Uint8Array | null
+): KeySet;
+export function policy_open(bytes: Uint8Array, keys: KeySet): Policy;
