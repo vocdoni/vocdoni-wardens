@@ -202,10 +202,13 @@ jobs:
           toolchain: 1.99.1
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.15.1
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - run: corepack enable
+          cache: pnpm
       - run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
       # Every package's lint and tests, and the explorer's mock suite, run on the built SDK: the
       # wasm first, then the SDK's dist.
