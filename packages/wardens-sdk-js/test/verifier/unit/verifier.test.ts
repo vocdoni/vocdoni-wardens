@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import {
+  ReceiptError,
   TrustAnchorError,
   VerificationLimitError,
   WardensSDK,
-  parseReport,
   planVerification,
   type Progress,
 } from '../../../src';
+import { parseReport } from '../../../src/verifier/report';
 import { fakeFetch, ID_A, ID_B, info, pagination, summary } from '../../helpers/fakeHub';
 import { mockVerifierRuntime, type MockVerifierCall } from '../../helpers/mockVerifier';
 
@@ -51,6 +52,7 @@ const rawReport = (call: MockVerifierCall, over: Record<string, unknown> = {}) =
   trustListSha256: call.trustSource === 'hub' ? null : sha256(call.trustedListText),
   bytesReceived: 4096,
   error: null,
+  errorCode: null,
   ...over,
 });
 
@@ -72,13 +74,16 @@ const hub = (ballotCount = 3, summaryStatus = 200) =>
 
 const sdkWith = async (
   respond: (call: MockVerifierCall) => unknown,
-  { ballotCount = 3, list = LIST as string | null, summaryStatus = 200 } = {}
+  { ballotCount = 3, list = LIST as string | null, summaryStatus = 200, browser = false } = {}
 ) => {
   const calls: MockVerifierCall[] = [];
-  const runtime = mockVerifierRuntime(call => {
-    calls.push(call);
-    return { report: respond(call), batches: 3 };
-  });
+  const runtime = mockVerifierRuntime(
+    call => {
+      calls.push(call);
+      return { report: respond(call), batches: 3 };
+    },
+    { browser }
+  );
   const sdk = new WardensSDK({
     hubUrl: HUB,
     fetch: hub(ballotCount, summaryStatus).fetchImpl,
@@ -146,8 +151,17 @@ describe('verifier wrapper', () => {
 
   it('runs the light check with the receipt params, never fetched ones', async () => {
     const { sdk, calls } = await sdkWith(call => rawReport(call));
+    // The receipt file is as strict as the CLI's: upper case, `0x` or another key is refused.
+    for (const bad of [
+      { electionId: ID_A, pkgDigest: ID_B, paramsHex: 'C0FFEE' },
+      { electionId: `0x${ID_A}`, pkgDigest: ID_B, paramsHex: 'c0ffee' },
+      { electionId: ID_A, pkgDigest: ID_B, paramsHex: 'c0ffee', note: 1 },
+    ]) {
+      await expect(sdk.checkReceipt(JSON.stringify(bad))).rejects.toBeInstanceOf(ReceiptError);
+    }
+    expect(calls).toEqual([]);
     const report = await sdk.checkReceipt(
-      JSON.stringify({ electionId: ID_A, pkgDigest: ID_B, paramsHex: 'C0FFEE' })
+      JSON.stringify({ electionId: ID_A, pkgDigest: ID_B, paramsHex: 'c0ffee' })
     );
     expect(calls[0]).toMatchObject({
       kind: 'checkReceipt',
@@ -199,8 +213,8 @@ describe('verifier wrapper', () => {
     });
   });
 
-  it('refuses elections over the size limit and points to the CLI', async () => {
-    const plain = await sdkWith(call => rawReport(call), { ballotCount: 100_001 });
+  it('refuses elections over the size limit in a browser and points to the CLI', async () => {
+    const plain = await sdkWith(call => rawReport(call), { ballotCount: 100_001, browser: true });
     const err = await plain.sdk.verifyElection(ID_A).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VerificationLimitError);
     expect((err as VerificationLimitError).plan).toMatchObject({
@@ -210,7 +224,7 @@ describe('verifier wrapper', () => {
     });
     expect(plain.calls).toEqual([]);
 
-    const proofs = await sdkWith(call => rawReport(call), { ballotCount: 2_001 });
+    const proofs = await sdkWith(call => rawReport(call), { ballotCount: 2_001, browser: true });
     await expect(
       proofs.sdk.verifyElection(ID_A, { checkBallotProofs: true })
     ).rejects.toBeInstanceOf(VerificationLimitError);
@@ -218,6 +232,19 @@ describe('verifier wrapper', () => {
     await expect(
       planVerification(proofs.sdk.api, HUB, ID_A, { checkBallotProofs: true })
     ).resolves.toMatchObject({ allowed: false, ballotCount: 2_001, estimatedBytes: 2000 * 2_001 });
+  });
+
+  it('runs elections over the browser limit natively', async () => {
+    for (const [ballotCount, checkBallotProofs] of [
+      [100_001, false],
+      [2_001, true],
+    ] as const) {
+      const { sdk, calls } = await sdkWith(call => rawReport(call), { ballotCount });
+      await expect(sdk.verifyElection(ID_A, { checkBallotProofs })).resolves.toMatchObject({
+        verdict: 'verified',
+      });
+      expect(calls).toHaveLength(1);
+    }
   });
 
   it('reports incomplete, never throws, when the hub does not give the election size', async () => {

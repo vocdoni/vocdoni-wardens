@@ -50,6 +50,8 @@ interface HubContextType {
     saveUserList: (text: string, origin: StoredUserList['origin'], fileName?: string) => void
     removeUserList: () => void
     select: (selection: TrustSelection) => void
+    /** Called by what shows or uses the fingerprint; until then the WASM is not loaded. */
+    needFingerprint: () => void
   }
 }
 
@@ -121,14 +123,17 @@ export const HubProvider = ({ children }: { children: ReactNode }) => {
   const selected = useMemo(() => selectList(stored, preset, configList), [stored, preset, configList])
   const selectedText = selected.status === 'ready' ? selected.text : undefined
 
-  // The fingerprint shown before a run is the WASM's, from the parse every check does.
+  // The fingerprint shown before a run is the WASM's, from the parse every check does. It loads the
+  // module, so it waits until a trust summary or a check needs it (SDK spec §1: load on first use).
+  const [fingerprintWanted, setFingerprintWanted] = useState(false)
+  const needFingerprint = useCallback(() => setFingerprintWanted(true), [])
   const describeQuery = useQuery({
     queryKey: ['trusted-describe', selectedText],
     queryFn: async () => {
       const text = selectedText as string
       return { text, ...(await describeTrustedWardens(text, { runtime: verifierRuntime() })) }
     },
-    enabled: selectedText !== undefined,
+    enabled: fingerprintWanted && selectedText !== undefined,
     staleTime: Infinity,
     retry: false,
   })
@@ -185,8 +190,9 @@ export const HubProvider = ({ children }: { children: ReactNode }) => {
       },
       removeUserList: () => update((state) => withoutUserList(state, hubUrl)),
       select: (next: TrustSelection) => update((state) => withSelection(state, hubUrl, next)),
+      needFingerprint,
     }),
-    [stored, selection, resolved, hubUrl, update]
+    [stored, selection, resolved, hubUrl, update, needFingerprint]
   )
 
   const value = useMemo(

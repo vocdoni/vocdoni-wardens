@@ -296,9 +296,12 @@ const route = (hub: MockHub, segments: string[], params: URLSearchParams): MockA
     const [electionId, pkgDigest] = parts.map(idOf)
     const found = hub.elections.find((e) => e.electionId === electionId)
     if (!found) return ok<{ hits: SearchHit[] }>({ hits: [] })
-    if (pkgDigest === undefined) return ok<{ hits: SearchHit[] }>({ hits: [{ type: 'election', electionId }] })
-    const status = ballotOf(hub, found, pkgDigest).status
-    return ok<{ hits: SearchHit[] }>({ hits: status === 'unknown' ? [] : [{ type: 'ballot', electionId, pkgDigest }] })
+    // As the hub: the election, then the package when the election knows it.
+    const hits: SearchHit[] = [{ type: 'election', electionId }]
+    if (pkgDigest !== undefined && ballotOf(hub, found, pkgDigest).status !== 'unknown') {
+      hits.push({ type: 'ballot', electionId, pkgDigest })
+    }
+    return ok<{ hits: SearchHit[] }>({ hits })
   }
 
   return fail(404, 4044, 'route not found')

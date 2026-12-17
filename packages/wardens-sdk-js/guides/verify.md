@@ -33,6 +33,7 @@ console.log(report.verdict, report.state, report.tally);
 | `receipt` | The fate of the package you asked about; read it only when the verdict is `verified` |
 | `trustSource`, `trustListSha256` | Which list the check used, and its fingerprint |
 | `bytesReceived`, `error` | The download size, and a message for `refuted` and `incomplete` |
+| `errorCode` | `receipt_params_mismatch` when the receipt's params are not the election's (below), otherwise `null` |
 
 A report belongs to the run that produced it. Do not show it next to another hub, election, trusted list or proof option.
 
@@ -48,7 +49,7 @@ A report belongs to the run that produced it. Do not show it next to another hub
 
 ## Checking a receipt
 
-A receipt is `{ electionId, pkgDigest, paramsHex }`, the file the voting application saved (`castBallot` returns one, and `onBuilt` hands it over before the first send).
+A receipt is `{ electionId, pkgDigest, paramsHex }`, the file the voting application saved (`castBallot` returns one, and `onBuilt` hands it over before the first send). `serializeReceipt` writes it; `parseReceipt` reads it as strictly as `wardens-cli`: exactly those keys, lowercase hex, and params that decode and name the election (checked in WASM). It throws `ReceiptError` otherwise.
 
 ```typescript
 import { readFile } from 'node:fs/promises';
@@ -57,7 +58,7 @@ import { WardensSDK, parseReceipt } from '@vocdoni/wardens-sdk';
 const sdk = new WardensSDK({ hubUrl, trustedWardens });
 await sdk.init();
 
-const saved = parseReceipt(await readFile('receipt.json', 'utf8'));
+const saved = await parseReceipt(await readFile('receipt.json', 'utf8'));
 const light = await sdk.checkReceipt(saved); // verified elections only
 const full = await sdk.verifyElection(saved.electionId, { receipt: saved }); // any election
 console.log(light.receipt?.counted, full.receipt);
@@ -68,11 +69,11 @@ console.log(light.receipt?.counted, full.receipt);
 | `checkReceipt` (light) | The proofs for one package, not the log | Whether the package is in the counted set. Needs fewer than r dishonest wardens, and cannot tell why a ballot is not counted. A missing proof is `incomplete`. |
 | `verifyElection` with `receipt` | The whole election | The fate of the package: `logged`, `finalForVoter`, `excluded`, `counted`, with its batch and position. |
 
-A whole `Receipt` pins the election to the params in it: if the hub serves other params the report is `refuted`. A bare digest is an unpinned lookup, so use it only when you have nothing else. The hub sees which receipt you ask about and from which address; the SDK sends nothing to anyone else.
+A whole `Receipt` pins the election to the params in it. If they are not the params the trusted wardens and the organizer signed, the report is `incomplete` with `errorCode: 'receipt_params_mismatch'` (`isReceiptParamsMismatch(report)`): the receipt does not match the election. It is never `refuted`, since a receipt is unsigned and anyone can write one. A bare digest is an unpinned lookup, so use it only when you have nothing else. The hub sees which receipt you ask about and from which address; the SDK sends nothing to anyone else.
 
 ## Size limits
 
-Before a run the SDK reads the election's size from the JSON API (reported by the hub) and refuses above 100,000 ballots, or 2,000 with `checkBallotProofs`, with a `VerificationLimitError`:
+In a browser, before a run, the SDK reads the election's size from the JSON API (reported by the hub) and refuses above 100,000 ballots, or 2,000 with `checkBallotProofs`, with a `VerificationLimitError`. Node has no limit; the check is then bounded by the process's memory.
 
 ```typescript
 import { VerificationLimitError, WardensSDK } from '@vocdoni/wardens-sdk';
@@ -94,11 +95,11 @@ try {
 
 ## Native check
 
-`wardens-cli` runs the same verifier natively, without the limits, for large elections and for an independent check.
+`wardens-cli` runs the same verifier natively, for large elections and for an independent check.
 
 ```sh
-wardens-cli verify election --hub http://localhost:8700 --trusted trusted.txt --election <id> [--proofs]
-wardens-cli verify receipt  --hub http://localhost:8700 --trusted trusted.txt --receipt receipt.json
+wardens-cli verify election --hub https://hub.example.org --trusted trusted.txt --election <id> [--proofs]
+wardens-cli verify receipt  --hub https://hub.example.org --trusted trusted.txt --receipt receipt.json
 ```
 
-It prints the report as JSON. The exit code is 0 for `verified`, 1 for `refuted` and 2 for anything else. Build it with `cargo build --release -p wardens-cli`; the Docker image includes it ([Docker test network](../../../README.md#docker-test-network)).
+It prints the report as JSON. The exit code is 0 for `verified` (for a receipt: verified and counted), 1 for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything else. Build it with `cargo build --release -p wardens-cli`; the Docker image includes it ([Docker test network](../../../README.md#docker-test-network)).

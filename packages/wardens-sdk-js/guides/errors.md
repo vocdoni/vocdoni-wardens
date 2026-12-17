@@ -38,7 +38,7 @@ try {
 | `VerificationError` (`VERIFICATION`) | `reason`, `detail` | Hub data failed a check against the organizer's signature or the list (`params_mismatch`, `policy_mismatch`, `certificate`, ...). Treat the data as wrong. |
 | `InvalidInputError` (`INVALID_INPUT`) | `reason` | An argument that breaks an integer bound, a hex form, the params or the organizer's role (`integer`, `hex`, `not_organizer`, `before_start`, `prepared_mismatch`, `committee`, ...). Nothing was sent. |
 | `BallotRuleError` | `reason` | A vote that breaks the ballot rules (`vote_range`, `vote_count`, ...). A subclass of `InvalidInputError`. |
-| `ReceiptError` | | A receipt that is not `{electionId, pkgDigest, paramsHex}`. A subclass of `InvalidInputError`. |
+| `ReceiptError` | | A receipt that is not exactly `{electionId, pkgDigest, paramsHex}` in lowercase hex, or whose params do not decode or name another election. A subclass of `InvalidInputError`. |
 | `ElectionNotReadyError` (`ELECTION_NOT_READY`) | `what`: `key_set`, `policy` | The election has no key set or policy yet. Wait, then retry. |
 | `ElectionFailedError` (`ELECTION_FAILED`) | `failure` | The election failed. It will not become ready or finish. |
 | `BallotError` (`BALLOT`) | `reason`, `min`, `rejectedBy` | The hub refused a ballot (`NotInCensus`, `BadVoterSignature`, `InvalidProof`, `CastAtBehind`, ...) or it cannot be recast within bounds (`cast_at_bound`). Retryable only for `QuarantineFull`. |

@@ -14,6 +14,7 @@ const urlOf = (source: string | URL): URL | null =>
 
 /** Node: the `.wasm` from a file or over http(s), workers from `worker_threads`. */
 export const platform: Platform = {
+  browser: false,
   async readWasm(source) {
     const where = source ?? new URL('./wardens_sdk_wasm_bg.wasm', import.meta.url);
     const url = urlOf(where);

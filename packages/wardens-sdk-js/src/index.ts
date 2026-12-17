@@ -1,5 +1,17 @@
 export * from './api';
-export * from './config';
+export {
+  DEFAULT_RETRY,
+  DEFAULT_TIMEOUTS,
+  silentLogger,
+  systemClock,
+  type CallOptions,
+  type LogFields,
+  type Logger,
+  type RetryPolicy,
+  type WaitOptions,
+  type WardensSDKConfig,
+  type WardensSDKSettings,
+} from './config';
 export * from './csp';
 export * from './errors';
 export * from './hub';

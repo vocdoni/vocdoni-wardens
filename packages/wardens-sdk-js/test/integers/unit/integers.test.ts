@@ -2,7 +2,6 @@ import {
   InvalidInputError,
   U64_MAX,
   WardensSDK,
-  readClock,
   requireSafeUint,
   requireU32,
   requireU64,
@@ -10,6 +9,7 @@ import {
   toUnixSeconds,
   u64ToDecimal,
 } from '../../../src';
+import { readClock } from '../../../src/config';
 import { fakeFetch, ID_A } from '../../helpers/fakeHub';
 
 const TWO_64 = 1n << 64n;

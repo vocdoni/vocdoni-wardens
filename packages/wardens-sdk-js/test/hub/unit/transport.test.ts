@@ -5,16 +5,16 @@ import {
   HubHttpError,
   HubNetworkError,
   HubResponseTooLargeError,
-  HubTransport,
   MAX_BODY_BYTES,
   MAX_DELAY_MS,
   MAX_TOTAL_WAIT_MS,
   hasHubErrorCode,
   nextWait,
-  withRetry,
   type DecodedApiError,
   type HubErrorCode,
 } from '../../../src';
+import { HubTransport } from '../../../src/hub/transport';
+import { withRetry } from '../../../src/hub/retry';
 import { recordingLogger } from '../../helpers/fakeHub';
 
 const HUB = 'http://hub.test:8700';

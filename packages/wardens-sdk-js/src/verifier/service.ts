@@ -1,7 +1,7 @@
 import type { ExplorerApi } from '../api/ExplorerApi';
 import type { CallOptions } from '../config';
 import { ReceiptError } from '../errors';
-import { parseReceipt, type Receipt } from '../receipt/receipt';
+import { receiptOf, receiptShape, type Receipt } from '../receipt/receipt';
 import { messageOf } from '../runtime/protocol';
 import { trustFor } from '../trust/rules';
 import type { Hex } from '../types';
@@ -27,6 +27,8 @@ export interface VerifierContext {
   readonly api: Pick<ExplorerApi, 'elections'>;
   /** Runs the checks on the SDK's runtime. */
   runner(): Verifier;
+  /** Whether the browser size limit applies: native callers are not limited. */
+  sizeLimited(): boolean;
   /** The list's SHA-256 from WASM; `null` for `hub`. */
   fingerprint(request: { trustSource: string; trustedListText: string }): Promise<string | null>;
 }
@@ -35,7 +37,7 @@ export interface VerifierContext {
 const receiptArgs = (receipt: Receipt | Hex | undefined, electionId: Hex) => {
   if (receipt === undefined) return {};
   if (typeof receipt === 'string') return { receipt: normalizeId(receipt, 'package digest') };
-  const parsed = parseReceipt(receipt);
+  const parsed = receiptShape(receipt);
   if (parsed.electionId !== electionId)
     throw new ReceiptError('the receipt is of another election');
   return { receipt: parsed.pkgDigest, expectedParamsHex: parsed.paramsHex };
@@ -92,7 +94,7 @@ export class ElectionVerifier implements VerifierService {
           return localReport('incomplete', context, `${why}: ${messageOf(err)}`);
         }
       }
-      if (plan && !plan.allowed) throw new VerificationLimitError(plan);
+      if (plan && !plan.allowed && this.ctx.sizeLimited()) throw new VerificationLimitError(plan);
     }
 
     return runner.verifyElection(request, { onProgress: options.onProgress, signal });
@@ -107,7 +109,7 @@ export class ElectionVerifier implements VerifierService {
     const list = this.ctx.trustedList();
     trustFor('checkReceipt', list !== undefined);
     const { text, source } = list as NonNullable<typeof list>;
-    const parsed = parseReceipt(receipt);
+    const parsed = receiptOf(receipt);
     return this.ctx.runner().checkReceipt(
       {
         hubUrl: this.ctx.hubUrl,

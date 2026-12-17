@@ -2,7 +2,7 @@
  * Fixtures of two hubs, a stock one and a verified one, for development and tests without a
  * network. Every id is derived from a label, so the data is the same on every run.
  */
-import { sha256Hex } from '@vocdoni/wardens-sdk'
+import { sha256Hex } from '~mocks/sha256'
 import type { ElectionState } from '~types/api'
 
 export const STOCK_HUB = 'http://localhost:8700'
@@ -273,6 +273,8 @@ const offsetOf = (e: MockElection, [batchNo, position]: Coord) =>
 
 export const pkgDigestAt = (e: MockElection, [b, p]: Coord) => mockHex(`${e.key}/pkg/${b}/${p}`)
 export const paramsHexOf = (e: MockElection) => [0, 1, 2, 3].map((i) => mockHex(`${e.key}/params/${i}`)).join('')
+/** Params that name the election but are not the ones it was created with: a receipt not of this election. */
+export const otherParamsHexOf = (e: MockElection) => [0, 1, 2, 3].map((i) => mockHex(`${e.key}/other-params/${i}`)).join('')
 export const logHeadAt = (e: MockElection, batchNo: number) => mockHex(`${e.key}/head/${batchNo}`)
 
 /** Whether exclusions are known yet: from the frozen exclusion set on. */
@@ -310,8 +312,8 @@ export const findBallot = (e: MockElection, pkgDigest: string): Coord | undefine
 }
 
 /** A receipt file for a ballot, as `wardens-cli vote --receipt-out` writes it. */
-export const mockReceipt = (e: MockElection, coord: Coord) => ({
+export const mockReceipt = (e: MockElection, coord: Coord, paramsHex = paramsHexOf(e)) => ({
   electionId: e.electionId,
   pkgDigest: pkgDigestAt(e, coord),
-  paramsHex: paramsHexOf(e),
+  paramsHex,
 })

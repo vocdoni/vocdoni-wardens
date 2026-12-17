@@ -45,6 +45,8 @@ export interface Report {
   trustListSha256: string | null;
   bytesReceived: number;
   error: string | null;
+  /** Set for the reasons it names; `error` still has the text. */
+  errorCode: 'receipt_params_mismatch' | null;
 }
 export interface Progress {
   phase: 'batches' | 'revisit';

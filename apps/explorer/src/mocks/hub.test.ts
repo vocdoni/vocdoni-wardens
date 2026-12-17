@@ -48,6 +48,20 @@ describe('mock hubs, read through the SDK', () => {
     expect(result.consistency).toBe('no_cross_check')
   })
 
+  it('searches as the hub does: the election, then the ballot it knows', async () => {
+    const api = new WardensSDK({ hubUrl: verified.url }).api
+    const main = mockElection(verified, 'main')
+    const digest = pkgDigestAt(main, [0, 0])
+    const election = { type: 'election', electionId: main.electionId }
+    expect(await api.search(main.electionId)).toEqual([election])
+    expect(await api.search(`${main.electionId}/${digest}`)).toEqual([
+      election,
+      { type: 'ballot', electionId: main.electionId, pkgDigest: digest },
+    ])
+    expect(await api.search(`${main.electionId}/${'ee'.repeat(32)}`)).toEqual([election])
+    expect(await api.search('00'.repeat(32))).toEqual([])
+  })
+
   it('treats any other host as unreachable', async () => {
     await expect(new WardensSDK({ hubUrl: 'http://localhost:8799' }).api.info()).rejects.toBeInstanceOf(HubNetworkError)
   })

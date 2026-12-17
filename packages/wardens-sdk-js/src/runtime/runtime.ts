@@ -62,6 +62,10 @@ export class Runtime implements WardensRuntime {
     this.options = checkRuntimeOptions(options);
   }
 
+  get browser(): boolean {
+    return this.platform.browser;
+  }
+
   get inline(): boolean {
     return this.options.inline === true;
   }

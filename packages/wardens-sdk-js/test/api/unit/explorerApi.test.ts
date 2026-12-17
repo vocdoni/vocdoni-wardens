@@ -49,15 +49,27 @@ describe('explorer API client', () => {
     const { fetchImpl, urls } = fakeFetch(url =>
       url.pathname.endsWith('/result')
         ? { body: { tally: null, partials: [] } }
-        : {
-            body: {
-              elections: [],
-              hits: [],
-              ...summary(),
-              params: { maxValue: '1' },
-              pagination: pagination(),
-            },
-          }
+        : url.pathname.endsWith('/info')
+          ? { body: info() }
+          : {
+              body: {
+                ...Object.fromEntries(
+                  [
+                    'elections',
+                    'batches',
+                    'ballots',
+                    'exclusions',
+                    'complaints',
+                    'wardens',
+                    'hits',
+                  ].map(key => [key, []])
+                ),
+                signerIndices: [],
+                ...summary(),
+                params: { maxValue: '1' },
+                pagination: pagination(),
+              },
+            }
     );
     const { api } = sdkWith(fetchImpl);
     await api.info();
@@ -162,10 +174,17 @@ describe('explorer API client', () => {
     expect(slow.urls).toHaveLength(3);
     expect(third.sleeps).toEqual([25_000, 25_000]);
 
-    // Only 5030 is retried.
+    // Only 5030 is retried: a query over the work budget (5031) would fail on every try.
     const internal = fakeFetch(() => ({ status: 500, body: { error: 'x', code: 5000 } }));
     await expect(apiWith(internal.fetchImpl).api.info()).rejects.toMatchObject({ apiCode: 5000 });
     expect(internal.urls).toHaveLength(1);
+    const over = fakeFetch(() => ({ status: 503, body: { error: 'over budget', code: 5031 } }));
+    await expect(apiWith(over.fetchImpl).api.info()).rejects.toMatchObject({
+      apiCode: ExplorerErrorCode.OverBudget,
+      busy: false,
+      retryable: false,
+    });
+    expect(over.urls).toHaveLength(1);
   });
 
   it('refuses an answer over 1 MiB, declared or streamed', async () => {
@@ -193,7 +212,7 @@ describe('explorer API client', () => {
       limit: MAX_EXPLORER_BODY_BYTES,
     });
     const exact = fakeFetch(() => ({ body: { pad: 'y'.repeat(MAX_EXPLORER_BODY_BYTES - 20) } }));
-    await expect(apiWith(exact.fetchImpl).api.info()).resolves.toHaveProperty('pad');
+    await expect(apiWith(exact.fetchImpl).api.openapi()).resolves.toHaveProperty('pad');
   });
 
   it('reports a failed fetch as a retryable network error', async () => {
@@ -218,6 +237,27 @@ describe('explorer API client', () => {
     await expect(sdkWith(other.fetchImpl).api.info()).rejects.toBeInstanceOf(HubHttpError);
     const list = fakeFetch(() => ({ body: [1, 2] }));
     await expect(sdkWith(list.fetchImpl).api.info()).rejects.toBeInstanceOf(HubDecodeError);
+  });
+
+  it('refuses a JSON object of another shape on the routes the explorer renders', async () => {
+    const { api } = sdkWith(fakeFetch(() => ({ body: { error: 'not this route' } })).fetchImpl);
+    const calls: (() => Promise<unknown>)[] = [
+      () => api.info(),
+      () => api.elections.list(),
+      () => api.elections.batches(ID_A),
+      () => api.elections.batch(ID_A, 0),
+      () => api.elections.batchBallots(ID_A, 0),
+      () => api.elections.exclusions(ID_A),
+      () => api.elections.complaints(ID_A),
+      () => api.wardens.list(),
+    ];
+    for (const call of calls) await expect(call()).rejects.toBeInstanceOf(HubDecodeError);
+    // A list with no pagination is not a page either.
+    const bare = fakeFetch(() => ({ body: { wardens: [] } }));
+    await expect(sdkWith(bare.fetchImpl).api.wardens.list()).rejects.toMatchObject({
+      name: 'HubDecodeError',
+      route: '/explorer/v1/wardens',
+    });
   });
 
   it('times out, and an abort rejects with the signal reason', async () => {

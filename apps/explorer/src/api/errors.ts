@@ -1,4 +1,4 @@
-import { ExplorerApiError, HubError, HubNetworkError } from '@vocdoni/wardens-sdk'
+import { ExplorerApiError, ExplorerErrorCode, HubError, HubNetworkError } from '@vocdoni/wardens-sdk'
 
 /** An error in the reader's terms. */
 export interface ErrorView {
@@ -46,6 +46,14 @@ export const describeError = (err: unknown, hubUrl: string, pageProtocol = windo
       return {
         title: 'The hub is busy',
         detail: 'Its explorer readers are full. The page retries on its own.',
+        hubProblem: false,
+        notFound: false,
+      }
+    }
+    if (err.apiCode === ExplorerErrorCode.OverBudget) {
+      return {
+        title: 'Too much work for the hub',
+        detail: 'This page needs more than the hub allows one request. Retrying will not help; try a smaller page.',
         hubProblem: false,
         notFound: false,
       }

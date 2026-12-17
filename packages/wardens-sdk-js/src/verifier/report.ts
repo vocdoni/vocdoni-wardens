@@ -76,7 +76,21 @@ const REPORT_FIELDS: Record<Exclude<keyof Report, 'receipt'>, Check> = {
   trustListSha256: nullable(isHex32),
   bytesReceived: isCount,
   error: nullable(isString),
+  errorCode: oneOf('receipt_params_mismatch', null),
 };
+
+/**
+ * The `errorCode` of a run whose receipt's params are not the election's signed params:
+ * receipts are unsigned, so this is `incomplete`, never `refuted` (ruling R36).
+ */
+export const RECEIPT_PARAMS_MISMATCH = 'receipt_params_mismatch';
+
+/** Whether the report is an `incomplete` run on a receipt that does not match the election. */
+export const isReceiptParamsMismatch = (report: Pick<Report, 'verdict' | 'errorCode'>): boolean =>
+  report.verdict === 'incomplete' && report.errorCode === RECEIPT_PARAMS_MISMATCH;
+
+// The error can quote the hub; it is shown to readers, so it is bounded.
+const MAX_ERROR_CHARS = 2048;
 
 /** What the SDK asked of a run, which its report must match, and what a local report needs. */
 export interface ReportContext {
@@ -137,6 +151,7 @@ export const localReport = (
   trustListSha256: context.trustListSha256,
   bytesReceived: 0,
   error,
+  errorCode: null,
 });
 
 const fields = <T>(r: Loose, schema: Record<string, Check>): T | string => {
@@ -195,7 +210,8 @@ export const parseReport = (raw: unknown, context: ReportContext): Report => {
     return malformed('receipt differs from the request');
   }
 
-  return { ...report, hubUrl: context.hubUrl, electionId: context.electionId, receipt };
+  const error = report.error === null ? null : [...report.error].slice(0, MAX_ERROR_CHARS).join('');
+  return { ...report, hubUrl: context.hubUrl, electionId: context.electionId, receipt, error };
 };
 
 /** A progress value from the verifier; `null` when it is not one. */

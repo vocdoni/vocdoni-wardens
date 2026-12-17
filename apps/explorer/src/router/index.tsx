@@ -3,6 +3,7 @@ import { createBrowserRouter } from 'react-router'
 import { RouterProvider } from 'react-router/dom'
 import { Skeleton, Stack } from '@chakra-ui/react'
 import { AppLayout } from '~components/layout/AppLayout'
+import RouteError from '~pages/RouteError'
 
 const Dashboard = lazy(() => import('~pages/Dashboard'))
 const Elections = lazy(() => import('~pages/Elections'))
@@ -32,16 +33,22 @@ const router = createBrowserRouter([
   {
     path: '/',
     element: <AppLayout />,
+    // A page that throws is replaced inside the layout (pathless route), keeping the hub menu.
     children: [
-      { index: true, element: page(<Dashboard />) },
-      { path: 'elections', element: page(<Elections />) },
-      { path: 'elections/:electionId', element: page(<ElectionDetail />) },
-      { path: 'elections/:electionId/batches/:batchNo', element: page(<BatchDetail />) },
-      { path: 'elections/:electionId/ballots/:pkgDigest', element: page(<BallotDetail />) },
-      { path: 'verify', element: page(<VerifyReceipt />) },
-      { path: 'wardens', element: page(<Wardens />) },
-      { path: 'search', element: page(<Search />) },
-      { path: '*', element: page(<NotFound />) },
+      {
+        errorElement: <RouteError />,
+        children: [
+          { index: true, element: page(<Dashboard />) },
+          { path: 'elections', element: page(<Elections />) },
+          { path: 'elections/:electionId', element: page(<ElectionDetail />) },
+          { path: 'elections/:electionId/batches/:batchNo', element: page(<BatchDetail />) },
+          { path: 'elections/:electionId/ballots/:pkgDigest', element: page(<BallotDetail />) },
+          { path: 'verify', element: page(<VerifyReceipt />) },
+          { path: 'wardens', element: page(<Wardens />) },
+          { path: 'search', element: page(<Search />) },
+          { path: '*', element: page(<NotFound />) },
+        ],
+      },
     ],
   },
 ])

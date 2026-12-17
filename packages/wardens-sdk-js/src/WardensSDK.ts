@@ -158,6 +158,7 @@ export class WardensSDK {
       hubUrl: this.config.settings.hubUrl,
       api: this.api,
       runner: () => this.runner(),
+      sizeLimited: () => this.runtime().browser,
       fingerprint: request => this.fingerprint(request),
     });
     return this.verifierService;

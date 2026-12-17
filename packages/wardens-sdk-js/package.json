@@ -1,7 +1,7 @@
 {
   "name": "@vocdoni/wardens-sdk",
   "version": "0.1.0",
-  "description": "TypeScript SDK for vocdoni-wardens: read a hub's public explorer API and verify elections and ballot receipts with the wasm verifier",
+  "description": "TypeScript SDK for vocdoni-wardens: organize elections, cast ballots, issue CSP credentials, read a hub's explorer API and verify elections and receipts, on the protocol's Rust code compiled to WebAssembly",
   "type": "module",
   "main": "dist/index.node.cjs",
   "module": "dist/index.mjs",

@@ -55,7 +55,7 @@ export const loopbackWorker = (glue: typeof Glue): WorkerLike => {
  */
 export const mockVerifierRuntime = (
   respond: (call: MockVerifierCall) => MockVerifierAnswer,
-  options: { stepMs?: number } = {}
+  options: { stepMs?: number; browser?: boolean } = {}
 ) => {
   const stepMs = options.stepMs ?? 0;
   const some = (value: string | null | undefined) => value ?? undefined;
@@ -114,5 +114,9 @@ export const mockVerifierRuntime = (
       return Promise.resolve(answer.report);
     },
   };
-  return fakeRuntime({ workerFactory: () => loopbackWorker(glue as unknown as typeof Glue) });
+  return fakeRuntime(
+    { workerFactory: () => loopbackWorker(glue as unknown as typeof Glue) },
+    [],
+    options.browser ?? false
+  );
 };

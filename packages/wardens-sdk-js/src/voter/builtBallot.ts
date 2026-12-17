@@ -1,7 +1,7 @@
 import { InvalidInputError } from '../errors';
 import { requireSafeUint, requireU64 } from '../integers';
 import { runtimeOption } from '../keys/signRequest';
-import { parseReceipt } from '../receipt/receipt';
+import { receiptShape } from '../receipt/receipt';
 import type { WardensRuntime } from '../runtime/types';
 import { bytesToHex, hexToBytes, normalizeId } from '../utils/hex';
 import type { BuiltBallot } from './types';
@@ -65,7 +65,7 @@ export const parseBuiltBallot = async (
   };
   const weight = text('weight');
   if (!/^(0|[1-9]\d*)$/.test(weight)) throw bad('weight must be a decimal string');
-  const receipt = parseReceipt(fields.receipt);
+  const receipt = receiptShape(fields.receipt);
   await runtime.call('receipt_check', [JSON.stringify(receipt)]);
   const ballot: BuiltBallot = {
     electionId: normalizeId(text('electionId'), 'electionId'),

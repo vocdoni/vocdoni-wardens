@@ -8,6 +8,8 @@ export interface InlineModule {
 
 /** What differs between a browser and Node: `#platform` picks one by export condition. */
 export interface Platform {
+  /** A browser tab, where the size limit of a whole-election check applies (verifier/limits). */
+  readonly browser: boolean;
   /** The `.wasm` bytes from `source`, or from the file shipped next to the SDK. */
   readWasm(source?: string | URL): Promise<Uint8Array>;
   /** A worker running the SDK's worker entry. */

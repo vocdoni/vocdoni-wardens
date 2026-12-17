@@ -1,7 +1,9 @@
 // Writes src/protocol/{versions,codes}.ts from the shipped wasm's `versions()`; `--check` fails on a diff.
+// Either way it fails when src/runtime/glue.d.ts declares what the generated glue does not have.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as prettier from 'prettier';
+import ts from 'typescript';
 import { readManifest } from './wasm-manifest.mjs';
 
 const manifest = readManifest();
@@ -59,8 +61,36 @@ export const isAdmissionErrorCode = (value: unknown): value is AdmissionErrorCod
 `,
 };
 
+// src/runtime/glue.d.ts is written by hand: each function and method it declares must exist in
+// the generated glue with the same number of parameters.
+const glueDrift = () => {
+  const path = fileURLToPath(new URL('../src/runtime/glue.d.ts', import.meta.url));
+  const file = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest);
+  const errors = [];
+  const compare = (name, real, params) => {
+    if (typeof real !== 'function') errors.push(`${name} is not in the generated glue`);
+    else if (real.length !== params.length) {
+      errors.push(`${name} takes ${real.length} parameters in the glue, ${params.length} in glue.d.ts`);
+    }
+  };
+  for (const node of file.statements) {
+    if (ts.isFunctionDeclaration(node)) compare(node.name.text, glue[node.name.text], node.parameters);
+    if (!ts.isClassDeclaration(node)) continue;
+    const cls = glue[node.name.text];
+    if (typeof cls !== 'function') errors.push(`class ${node.name.text} is not in the generated glue`);
+    for (const m of node.members.filter(ts.isMethodDeclaration)) {
+      compare(`${node.name.text}.${m.name.text}`, cls?.prototype[m.name.text], m.parameters);
+    }
+  }
+  return errors;
+};
+
 const check = process.argv.includes('--check');
 let stale = false;
+for (const error of glueDrift()) {
+  console.error(`src/runtime/glue.d.ts: ${error}`);
+  stale = true;
+}
 for (const [name, text] of Object.entries(files)) {
   const path = fileURLToPath(new URL(`../src/protocol/${name}`, import.meta.url));
   const options = (await prettier.resolveConfig(path)) ?? {};
@@ -72,4 +102,4 @@ for (const [name, text] of Object.entries(files)) {
   }
 }
 if (stale) process.exit(1);
-console.log(check ? 'src/protocol matches the wasm' : 'src/protocol written');
+console.log(check ? 'src/protocol and glue.d.ts match the wasm' : 'src/protocol written');

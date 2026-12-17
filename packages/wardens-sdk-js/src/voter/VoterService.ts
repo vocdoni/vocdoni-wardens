@@ -1,6 +1,6 @@
 import type { CallOptions } from '../config';
 import { BallotError, InvalidInputError } from '../errors';
-import { parseReceipt } from '../receipt/receipt';
+import { receiptShape } from '../receipt/receipt';
 import { trustFor, type TrustedCall } from '../trust/rules';
 import type { Hex } from '../types';
 import { hexToBytes } from '../utils/hex';
@@ -72,7 +72,7 @@ export class VoterService implements VoterServiceApi {
     if (typeof ballot !== 'object' || ballot === null || !(ballot.envelope instanceof Uint8Array)) {
       throw new InvalidInputError('ballot', 'a built ballot with its envelope bytes is expected');
     }
-    const receipt = parseReceipt(ballot.receipt);
+    const receipt = receiptShape(ballot.receipt);
     const envelope = new Uint8Array(ballot.envelope);
     const progress = emitter(options.onProgress, this.ctx.logger);
     const recovery: Recovery = { attempts: 0 };

@@ -6,9 +6,8 @@ import {
   createRuntime,
   describeTrustedWardens,
   parseTrustedWardens,
-  sha256,
-  sha256Hex,
 } from '../../../src';
+import { sha256, sha256Hex } from '../../../src/runtime/sha256';
 import { fakeFetch, info } from '../../helpers/fakeHub';
 import { fakeRuntime, type SpyWorker } from '../../helpers/fakeRuntime';
 import { REAL, REAL_WASM } from '../../helpers/runtimeEnv';

@@ -1,5 +1,5 @@
 import { Box, Button, Flex, Stack, Text, Textarea } from '@chakra-ui/react'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { LuClipboardPaste, LuTrash2, LuUpload } from 'react-icons/lu'
 import { useHub } from '~contexts/HubContext'
 import { hubHost } from '~config/hubs'
@@ -10,7 +10,8 @@ const MAX_LIST_BYTES = 256 * 1024
 /** The anchor a check would use now: its source, size and SHA-256, or why there is none. */
 export const TrustSummary = () => {
   const { trust } = useHub()
-  const { resolved } = trust
+  const { resolved, needFingerprint } = trust
+  useEffect(needFingerprint, [needFingerprint])
 
   if (resolved.status === 'ready') {
     return (
@@ -36,7 +37,7 @@ export const TrustSummary = () => {
   }
   if (resolved.status === 'loading') {
     return (
-      <Text fontSize='sm' color='fg.muted' data-testid='trust-summary' data-trust-status='loading'>
+      <Text fontSize='sm' color='fg.muted' data-testid='trust-summary' data-trust-status='loading' data-trust-source={resolved.source}>
         {resolved.source === 'user' ? 'Reading your trusted list…' : 'Loading the operator’s trusted list…'}
       </Text>
     )

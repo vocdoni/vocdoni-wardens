@@ -99,8 +99,15 @@ export class ExplorerApi {
   }
 
   /** Versions, whether the hub is a verified one, and counts of wardens and elections. */
-  info(options?: CallOptions): Promise<HubInfo> {
-    return this.request('/info', undefined, options);
+  async info(options?: CallOptions): Promise<HubInfo> {
+    const info = await this.request<HubInfo>('/info', undefined, options);
+    const route = `${EXPLORER_API_PREFIX}/info`;
+    if (!isObject(info.elections)) throw new HubDecodeError(route, 'elections is not an object');
+    for (const key of ['protocolVersion', 'envelopeVersion'] as const) {
+      if (!Number.isSafeInteger(info[key]))
+        throw new HubDecodeError(route, `${key} is not a number`);
+    }
+    return info;
   }
 
   /**
@@ -205,6 +212,13 @@ const requireDecimal = (route: string, value: unknown, what: string) => {
   if (!isDecimalString(value)) throw new HubDecodeError(route, `${what} is not a decimal string`);
 };
 
+// A page the explorer renders: its list and its pagination, so a wrong shape fails here, typed.
+const requirePage = <K extends string, T>(route: string, page: Page<K, T>, key: K): Page<K, T> => {
+  if (!Array.isArray(page[key])) throw new HubDecodeError(route, `${key} is not a list`);
+  if (!isObject(page.pagination)) throw new HubDecodeError(route, 'pagination is not an object');
+  return page;
+};
+
 const requireDecimals = (route: string, values: unknown, what: string) => {
   if (!Array.isArray(values)) throw new HubDecodeError(route, `${what} is not a list`);
   values.forEach(v => requireDecimal(route, v, what));
@@ -229,9 +243,7 @@ export class ElectionsApi {
       { ...pageQuery(query), state: query.state, organizer },
       options
     );
-    if (!Array.isArray(page.elections)) {
-      throw new HubDecodeError('/explorer/v1/elections', 'elections is not a list');
-    }
+    requirePage('/explorer/v1/elections', page, 'elections');
     page.elections.forEach(e => requireDecimal('/explorer/v1/elections', e.maxValue, 'maxValue'));
     return page;
   }
@@ -251,13 +263,23 @@ export class ElectionsApi {
     query?: PageQuery,
     options?: CallOptions
   ): Promise<Page<'batches', BatchSummary>> {
-    return await this.fetchJson(`/elections/${id(electionId)}/batches`, pageQuery(query), options);
+    const path = `/elections/${id(electionId)}/batches`;
+    const page = await this.fetchJson<Page<'batches', BatchSummary>>(
+      path,
+      pageQuery(query),
+      options
+    );
+    return requirePage(EXPLORER_API_PREFIX + path, page, 'batches');
   }
 
   /** One log entry with its certificate's signer indices. */
   async batch(electionId: Hex, batchNo: number, options?: CallOptions): Promise<BatchDetail> {
     const path = `/elections/${id(electionId)}/batches/${requireU32(batchNo, 'batchNo')}`;
-    return await this.fetchJson(path, undefined, options);
+    const batch = await this.fetchJson<BatchDetail>(path, undefined, options);
+    if (!Array.isArray(batch.signerIndices)) {
+      throw new HubDecodeError(EXPLORER_API_PREFIX + path, 'signerIndices is not a list');
+    }
+    return batch;
   }
 
   /** The packages of one batch, by position. */
@@ -268,7 +290,12 @@ export class ElectionsApi {
     options?: CallOptions
   ): Promise<Page<'ballots', BallotSummary>> {
     const path = `/elections/${id(electionId)}/batches/${requireU32(batchNo, 'batchNo')}/ballots`;
-    return await this.fetchJson(path, pageQuery(query), options);
+    const page = await this.fetchJson<Page<'ballots', BallotSummary>>(
+      path,
+      pageQuery(query),
+      options
+    );
+    return requirePage(EXPLORER_API_PREFIX + path, page, 'ballots');
   }
 
   /**
@@ -300,11 +327,13 @@ export class ElectionsApi {
     query?: PageQuery,
     options?: CallOptions
   ): Promise<Page<'exclusions', Exclusion>> {
-    return await this.fetchJson(
-      `/elections/${id(electionId)}/exclusions`,
+    const path = `/elections/${id(electionId)}/exclusions`;
+    const page = await this.fetchJson<Page<'exclusions', Exclusion>>(
+      path,
       pageQuery(query),
       options
     );
+    return requirePage(EXPLORER_API_PREFIX + path, page, 'exclusions');
   }
 
   /** Complaints whose package is logged. */
@@ -313,11 +342,13 @@ export class ElectionsApi {
     query?: PageQuery,
     options?: CallOptions
   ): Promise<Page<'complaints', ComplaintSummary>> {
-    return await this.fetchJson(
-      `/elections/${id(electionId)}/complaints`,
+    const path = `/elections/${id(electionId)}/complaints`;
+    const page = await this.fetchJson<Page<'complaints', ComplaintSummary>>(
+      path,
       pageQuery(query),
       options
     );
+    return requirePage(EXPLORER_API_PREFIX + path, page, 'complaints');
   }
 }
 
@@ -327,7 +358,12 @@ export class WardensApi {
 
   /** The hub's registry. Informational: a verifier never takes its trust anchor from here. */
   async list(query?: PageQuery, options?: CallOptions): Promise<Page<'wardens', WardenInfo>> {
-    return await this.fetchJson('/wardens', pageQuery(query), options);
+    const page = await this.fetchJson<Page<'wardens', WardenInfo>>(
+      '/wardens',
+      pageQuery(query),
+      options
+    );
+    return requirePage(`${EXPLORER_API_PREFIX}/wardens`, page, 'wardens');
   }
 }
 

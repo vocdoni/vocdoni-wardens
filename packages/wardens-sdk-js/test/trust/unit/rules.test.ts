@@ -124,6 +124,7 @@ const sdkFor = (list: string | undefined) => {
             : createHash('sha256').update(call.trustedListText).digest('hex'),
         bytesReceived: 0,
         error: good ? null : 'not in the trusted list',
+        errorCode: null,
       },
     };
   });

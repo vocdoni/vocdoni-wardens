@@ -53,7 +53,8 @@ export const fakeInline: InlineModule = {
 };
 
 /** A platform over the fake glue; `spawned` collects every worker it starts. */
-export const fakePlatform = (spawned: SpyWorker[] = []): Platform => ({
+export const fakePlatform = (spawned: SpyWorker[] = [], browser = false): Platform => ({
+  browser,
   readWasm: () => Promise.resolve(FAKE_WASM.slice()),
   spawnWorker: role => {
     const worker = spyWorker(FAKE_WORKER, role);
@@ -64,8 +65,11 @@ export const fakePlatform = (spawned: SpyWorker[] = []): Platform => ({
 });
 
 /** A runtime on the fake glue, pinned to the fake module. */
-export const fakeRuntime = (options: RuntimeOptions = {}, spawned: SpyWorker[] = []) =>
-  new Runtime(options, fakePlatform(spawned), FAKE_SHA256);
+export const fakeRuntime = (
+  options: RuntimeOptions = {},
+  spawned: SpyWorker[] = [],
+  browser = false
+) => new Runtime(options, fakePlatform(spawned, browser), FAKE_SHA256);
 
 export const liveFakeKeys = async (runtime: Runtime): Promise<number> =>
   (JSON.parse(await runtime.keysCall('versions', [])) as { liveKeys: number }).liveKeys;

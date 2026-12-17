@@ -4,8 +4,22 @@ export {
   GET_TRIES,
   readBody,
   retryAfterMs,
-  sleep,
   type Sleep,
 } from './http';
-export * from './retry';
-export * from './transport';
+export {
+  MAX_DELAY_MS,
+  MAX_TOTAL_WAIT_MS,
+  nextWait,
+  randomJitter,
+  type Jitter,
+  type RetryOptions,
+} from './retry';
+export {
+  MAX_BODY_BYTES,
+  MAX_POLICY_BYTES,
+  type ApiErrorDecoder,
+  type DecodedApiError,
+  type GetOptions,
+  type HubTransportOptions,
+  type PostOptions,
+} from './transport';

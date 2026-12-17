@@ -3,9 +3,9 @@
  * guard, an unreachable hub and a malformed list. Skipped against real hubs.
  */
 import { expect, test, type Page } from '@playwright/test'
-import { MOCK_HUBS, mockElection, mockTrustedList, pkgDigestAt, mockReceipt } from '../src/mocks/fixtures'
+import { MOCK_HUBS, mockElection, mockTrustedList, otherParamsHexOf, pkgDigestAt, mockReceipt } from '../src/mocks/fixtures'
 import { MOCK } from './env'
-import { closeHubMenu, openHubMenu, pasteTrustedList, runVerification, switchHub, toggleProofs } from './helpers'
+import { closeHubMenu, openHubMenu, pasteTrustedList, runVerification, switchHub, toggleProofs, useNoList } from './helpers'
 
 const [stock, verified] = MOCK_HUBS
 const hub = (h: typeof stock) => ({ name: h.verified ? ('verified' as const) : ('stock' as const), url: h.url, verified: h.verified })
@@ -111,8 +111,13 @@ test('a malformed list is rejected and the lists stay per hub', async ({ page })
   let menu = await openHubMenu(page)
   const sha = await menu.getByTestId('trust-sha256').textContent()
 
-  await menu.getByRole('button', { name: 'Paste a list' }).click()
-  await menu.getByLabel('Trusted wardens list', { exact: true }).fill('this is not a list')
+  // Retried as in pasteTrustedList: the menu's content can shift under the pointer.
+  const field = menu.getByLabel('Trusted wardens list', { exact: true })
+  await expect(async () => {
+    if (!(await field.isVisible())) await menu.getByRole('button', { name: 'Paste a list' }).click()
+    await expect(field).toBeVisible({ timeout: 1_000 })
+  }).toPass()
+  await field.fill('this is not a list')
   await menu.getByRole('button', { name: 'Save list' }).click()
   await expect(menu.getByText(/Not saved\. line 1/)).toBeVisible()
   await expect(menu.getByTestId('trust-sha256')).toHaveText(sha!)
@@ -154,4 +159,54 @@ test('ballot statuses and a superseded receipt', async ({ page }) => {
   await page.getByLabel('Receipt file contents').fill('{"electionId": "abc"}')
   await page.getByRole('button', { name: 'Use this receipt' }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'the receipt' })).toBeVisible()
+})
+
+test('a receipt of other params is a warning that it does not match, never refuted', async ({ page }) => {
+  const main = mockElection(verified, 'main')
+  await page.goto('/')
+  await switchHub(page, hub(verified))
+  await pasteTrustedList(page, mockTrustedList(verified))
+  await page.goto('/verify')
+  await page.getByLabel('Receipt file contents').fill(JSON.stringify(mockReceipt(main, [0, 0], otherParamsHexOf(main))))
+  await page.getByRole('button', { name: 'Use this receipt' }).click()
+  for (const run of ['Run the light check', 'Run the full check']) {
+    await page.getByRole('button', { name: run }).click()
+    const badge = page.getByTestId('verdict-badge')
+    await expect(badge).toHaveText("This receipt does not match the election's signed parameters", { timeout: 15_000 })
+    await expect(badge).toHaveAttribute('data-tone', 'orange')
+    await expect(page.getByTestId('verification-report')).toHaveAttribute('data-verdict', 'incomplete')
+    await expect(page.getByTestId('receipt-fate')).toHaveCount(0)
+  }
+})
+
+test('a self-consistency check of a receipt never shows a green "Counted"', async ({ page }) => {
+  const main = mockElection(verified, 'main')
+  await page.goto('/')
+  await switchHub(page, hub(verified))
+  await useNoList(page)
+  await page.goto('/verify')
+  await page.getByLabel('Receipt file contents').fill(JSON.stringify(mockReceipt(main, [1, 1])))
+  await page.getByRole('button', { name: 'Use this receipt' }).click()
+  await page.getByRole('button', { name: 'Run the full check against the hub’s list' }).click()
+  const fate = page.getByTestId('receipt-fate')
+  await expect(fate).toHaveAttribute('data-counted', 'true', { timeout: 15_000 })
+  await expect(fate).toHaveAttribute('data-tone', 'orange')
+  await expect(fate).toContainText("Counted according to this hub's own warden list")
+  await expect(fate).toContainText('This is not an independent check.')
+  await expect(page.getByTestId('verdict-badge')).toHaveAttribute('data-tone', 'orange')
+})
+
+test('pages that show no trust anchor load no verifier', async ({ page }) => {
+  // The mock verifier stands in for the WASM worker: no worker means no module was loaded.
+  // The stock hub opens first, with the operator's list selected.
+  const workers: string[] = []
+  page.on('worker', (w) => workers.push(w.url()))
+  await page.goto('/elections')
+  await expect(page.getByRole('table', { name: 'Elections' }).getByRole('link').first()).toBeVisible()
+  await page.goto('/')
+  await expect(page.getByRole('main')).toContainText('Elections')
+  expect(workers).toEqual([])
+  await page.goto(`/elections/${mockElection(stock, 'main').electionId}`)
+  await expect(page.getByTestId('trust-summary')).toHaveAttribute('data-trust-status', 'ready')
+  expect(workers.length).toBeGreaterThan(0)
 })

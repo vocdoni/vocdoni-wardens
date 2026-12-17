@@ -1,5 +1,11 @@
 import { randomBytes } from 'node:crypto';
-import { WardensSDK, type Progress, type Receipt } from '../../../src';
+import {
+  RECEIPT_PARAMS_MISMATCH,
+  WardensSDK,
+  isReceiptParamsMismatch,
+  type Progress,
+  type Receipt,
+} from '../../../src';
 import type { Runtime } from '../../../src/runtime/runtime';
 import { bytesToHex } from '../../../src/utils/hex';
 import { COUNTED_AT, SUPERSEDED_AT, httpHub, verifiedHandler } from '../../helpers/httpHub';
@@ -114,11 +120,18 @@ describe.skipIf(!REAL)('verification on the real WASM over a recorded verified e
     expect(unknown).toMatchObject({ verdict: 'incomplete', checkKind: 'light' });
   });
 
-  it('refutes a receipt whose params the hub does not serve, before reading anything else', async () => {
+  // Receipts are unsigned: one that differs proves nothing against the hub (ruling R36).
+  it('reports a receipt of other params as not matching the election, never refuted', async () => {
     const other = receiptOf(VERIFIED.counted, laterParams());
     const before = hub.requests.length;
     const full = await sdk.verifyElection(ID, { receipt: other });
-    expect(full).toMatchObject({ verdict: 'refuted', tally: null, receipt: { pinned: true } });
+    expect(full).toMatchObject({
+      verdict: 'incomplete',
+      errorCode: RECEIPT_PARAMS_MISMATCH,
+      tally: null,
+      receipt: { pinned: true },
+    });
+    expect(isReceiptParamsMismatch(full)).toBe(true);
     expect(full.error).toMatch(/params/);
     // The size read, the election and nothing after it.
     expect(hub.requests.slice(before).map(r => r.path)).toEqual([
@@ -126,7 +139,8 @@ describe.skipIf(!REAL)('verification on the real WASM over a recorded verified e
       `/v1/elections/${ID}`,
     ]);
     const light = await sdk.checkReceipt(other);
-    expect(light).toMatchObject({ verdict: 'refuted', tally: null });
+    expect(light).toMatchObject({ verdict: 'incomplete', errorCode: RECEIPT_PARAMS_MISMATCH });
+    expect(isReceiptParamsMismatch(light)).toBe(true);
   });
 
   it("checks against the hub's own list only as a self-consistency check", async () => {
