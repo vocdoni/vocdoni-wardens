@@ -19,6 +19,28 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  ael:
+    name: ael spec check
+    runs-on: self-hosted
+    timeout-minutes: 10
+    env:
+      # Pinned release and the sha256 of its linux x86_64 archive; bump both together.
+      AEL_VERSION: v0.3.0
+      AEL_SHA256: 77fb50379f891f3ae3923cd16dbd9d64b5da8dfcbc3b19fc58583ac9240c4b4c
+    steps:
+      - uses: actions/checkout@v7
+      - name: install ael
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/ael"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/ael.tar.gz" \
+            "https://github.com/0xff-ai/ael/releases/download/$AEL_VERSION/ael-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$AEL_SHA256  $dir/ael.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/ael.tar.gz" -C "$dir" ael
+          echo "$dir" >> "$GITHUB_PATH"
+      - run: ael check --strict </dev/null
+
   lint:
     runs-on: self-hosted
     timeout-minutes: 30
