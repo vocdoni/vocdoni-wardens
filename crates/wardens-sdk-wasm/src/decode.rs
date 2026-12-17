@@ -93,7 +93,7 @@ pub fn decode_wardens(bytes: &[u8]) -> Result<String, Error> {
 }
 
 /// `failed` with its reason apart, as `ElectionFailedError` carries it.
-fn state_and_failure(s: ElectionState) -> (&'static str, Option<&'static str>) {
+pub(crate) fn state_and_failure(s: ElectionState) -> (&'static str, Option<&'static str>) {
     match s {
         ElectionState::Failed(r) => (
             "failed",

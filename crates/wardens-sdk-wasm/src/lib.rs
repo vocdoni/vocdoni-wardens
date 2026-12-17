@@ -38,6 +38,15 @@ pub use decode::{
     receipt_check,
 };
 
+// Organizer: prepare and check drafts, the create, close and extend requests and answers.
+pub mod organizer;
+pub use organizer::{
+    Draft, ParamsJson, PreparedOut, close_request, close_response, close_signing,
+    election_create_request, election_create_response, election_create_signing, election_draft,
+    election_open_params, election_prepare, extend_request, extend_response, extend_signing,
+    prepared_check,
+};
+
 // Verifier: the whole-election check and the light receipt check, with their JSON report.
 #[cfg(target_arch = "wasm32")]
 mod js;
