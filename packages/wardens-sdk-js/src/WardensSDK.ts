@@ -7,8 +7,15 @@ import {
   type WardensSDKConfig,
   type WardensSDKSettings,
 } from './config';
-import { HubVersionError, NotInitializedError, WardensError, WasmError } from './errors';
+import {
+  HubVersionError,
+  NotInitializedError,
+  SignerError,
+  WardensError,
+  WasmError,
+} from './errors';
 import { HubTransport } from './hub/transport';
+import { PUBLIC_KEY_BYTES } from './keys/serialize';
 import { PROTOCOL_VERSIONS, type ProtocolVersions } from './protocol/versions';
 import { parseReceipt, type Receipt } from './receipt/receipt';
 import { createRuntime, defaultRuntime, runtimeOf } from './runtime/create';
@@ -329,12 +336,32 @@ export class WardensSDK {
         envelope: info.envelopeVersion,
       });
     }
+    await this.checkSigner();
     this.info = info;
     this.config.logger.info('hub checked', {
       protocol: info.protocolVersion,
       envelope: info.envelopeVersion,
       verified: info.verified,
     });
+  }
+
+  // SDK spec §3 init step 3: the configured signer answers with a key of the right length.
+  private async checkSigner(): Promise<void> {
+    const { signer } = this.config;
+    if (!signer) return;
+    let publicKey: unknown;
+    try {
+      publicKey = await signer.getPublicKey();
+    } catch (err) {
+      if (err instanceof WardensError) throw err;
+      throw new SignerError('rejected', 'the signer did not give its public key', { cause: err });
+    }
+    if (!(publicKey instanceof Uint8Array) || publicKey.length !== PUBLIC_KEY_BYTES) {
+      throw new SignerError(
+        'bad_public_key',
+        `the signer's public key is not ${PUBLIC_KEY_BYTES} bytes`
+      );
+    }
   }
 
   private requireInit(what: string) {

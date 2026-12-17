@@ -21,6 +21,14 @@ export const normalizeId = (raw: string, what = 'id'): string => {
 /** Whether `raw` is a 32-byte id, with an optional `0x` and in either case. */
 export const isId = (raw: string): boolean => /^(0x)?[0-9a-fA-F]{64}$/.test(raw.trim());
 
+/** The bytes of hex input (`0x` and any case accepted); throws `InvalidInputError` `hex`. */
+export const hexToBytes = (raw: string, what = 'value'): Uint8Array => {
+  const hex = normalizeHex(raw, what);
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+  return out;
+};
+
 export const bytesToHex = (bytes: Uint8Array): string => {
   let out = '';
   for (const b of bytes) out += b.toString(16).padStart(2, '0');
