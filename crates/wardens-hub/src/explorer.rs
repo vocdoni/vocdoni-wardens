@@ -93,8 +93,8 @@ fn election_id(v: &str) -> Result<[u8; 32], ExplorerError> {
     responses(
         (status = 200, description = "Versions, mode and counts of this hub", body = Info),
         (status = 400, description = "A query parameter was given", body = ErrorBody),
-        (status = 503, description = "Busy; retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn info(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
@@ -132,8 +132,8 @@ async fn info(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
         (status = 200, description = "Newest first; pages are live, not snapshots", body = ElectionsPage),
         (status = 400, description = "Bad, unknown, repeated or empty parameter (4000, 4001, 4002)", body = ErrorBody),
         (status = 404, description = "Page past the last one (4043)", body = ErrorBody),
-        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn elections(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
@@ -166,8 +166,8 @@ async fn elections(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer
         (status = 200, description = "The election with its params and committee", body = ElectionDetail),
         (status = 400, description = "Malformed id (4002) or a query parameter", body = ErrorBody),
         (status = 404, description = "Election not found (4040)", body = ErrorBody),
-        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn election(
@@ -227,8 +227,8 @@ async fn election(
         (status = 200, description = "The log entries, by batch number", body = BatchesPage),
         (status = 400, description = "Malformed id (4002) or a bad parameter (4000, 4001)", body = ErrorBody),
         (status = 404, description = "Election not found (4040) or page past the last one (4043)", body = ErrorBody),
-        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn batches(
@@ -257,8 +257,8 @@ async fn batches(
         (status = 200, description = "The log entry with its certificate's signers", body = BatchDetail),
         (status = 400, description = "Malformed id (4002), batch number (4000) or a query parameter (4001)", body = ErrorBody),
         (status = 404, description = "Election (4040) or batch (4041) not found", body = ErrorBody),
-        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn batch(
@@ -286,8 +286,8 @@ async fn batch(
         (status = 200, description = "The batch's packages by position", body = BallotsPage),
         (status = 400, description = "Malformed id (4002), batch number or parameter (4000, 4001)", body = ErrorBody),
         (status = 404, description = "Election (4040) or batch (4041) not found, or page past the last one (4043)", body = ErrorBody),
-        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn ballots(
@@ -317,8 +317,8 @@ async fn ballots(
         (status = 200, description = "What became of the package, as the hub reports it; `unknown` for a digest this election does not know", body = BallotStatus),
         (status = 400, description = "Malformed id or digest (4002) or a query parameter (4001)", body = ErrorBody),
         (status = 404, description = "Election not found (4040)", body = ErrorBody),
-        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn ballot(
@@ -340,8 +340,8 @@ async fn ballot(
         (status = 200, description = "Tally, partials, abstains, exclusion set and freeze, as stored", body = ResultView),
         (status = 400, description = "Malformed id (4002) or a query parameter (4001)", body = ErrorBody),
         (status = 404, description = "Election not found (4040)", body = ErrorBody),
-        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn result(
@@ -368,8 +368,8 @@ async fn result(
         (status = 200, description = "The excluded package digests, ascending", body = ExclusionsPage),
         (status = 400, description = "Malformed id (4002) or a bad parameter (4000, 4001)", body = ErrorBody),
         (status = 404, description = "Election not found (4040) or page past the last one (4043)", body = ErrorBody),
-        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn exclusions(
@@ -400,8 +400,8 @@ async fn exclusions(
         (status = 200, description = "Complaints against logged packages, by warden index then package", body = ComplaintsPage),
         (status = 400, description = "Malformed id (4002) or a bad parameter (4000, 4001)", body = ErrorBody),
         (status = 404, description = "Election not found (4040) or page past the last one (4043)", body = ErrorBody),
-        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn complaints(
@@ -463,8 +463,8 @@ async fn wardens(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {
     responses(
         (status = 200, description = "The election if it exists, then the package if this election knows it", body = SearchResult),
         (status = 400, description = "Missing or malformed `q` (4000, 4002) or another parameter (4001)", body = ErrorBody),
-        (status = 503, description = "Busy (5030); retry after `Retry-After`", body = ErrorBody,
-            headers(("Retry-After" = u32, description = "Seconds"))),
+        (status = 503, description = "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable", body = ErrorBody,
+            headers(("Retry-After" = u32, description = "Seconds; with 5030 only"))),
     )
 )]
 async fn search(State(app): State<AppState>, RawQuery(q): RawQuery) -> Answer {

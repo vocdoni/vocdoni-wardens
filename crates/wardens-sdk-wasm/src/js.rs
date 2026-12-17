@@ -135,6 +135,7 @@ export interface Report {
   trustListSha256: string | null;
   bytesReceived: number;
   error: string | null;
+  errorCode: "receipt_params_mismatch" | null;
 }
 export interface Progress {
   phase: "batches" | "revisit";

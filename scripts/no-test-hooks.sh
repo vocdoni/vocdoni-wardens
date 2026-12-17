@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shipped artifacts carry no test hooks: the release binaries (hook names in `strings`) and the
 # production .wasm (no `envelope_ciphertexts` export or string). With no arguments it checks the
-# five release binaries under $CARGO_TARGET_DIR/release and, when built, the production .wasm of
+# six release binaries under $CARGO_TARGET_DIR/release and, when built, the production .wasm of
 # packages/wardens-sdk-js/wasm/. Arguments are files: `*.wasm` get the wasm check, others the
 # binary check. Usage: scripts/no-test-hooks.sh [file...]
 set -euo pipefail
@@ -17,7 +17,7 @@ if [ "$#" -gt 0 ]; then
   files=("$@")
 else
   files=()
-  for b in wardens-hub warden wardens-sim wardens-hub-verified warden-verified; do
+  for b in wardens-hub warden wardens-sim wardens-hub-verified warden-verified wardens-cli; do
     files+=("$target/release/$b")
   done
   prod="$root/packages/wardens-sdk-js/wasm/wardens_sdk_wasm_bg.wasm"

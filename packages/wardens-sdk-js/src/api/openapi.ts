@@ -430,7 +430,8 @@ export interface components {
        * Format: int32
        * @description 4000 bad parameter, 4001 unknown parameter, 4002 malformed hex, 4040 election not found,
        *     4041 batch not found, 4043 page not found, 4044 route not found, 4050 method not allowed,
-       *     5000 internal, 5030 busy (retry after `Retry-After` seconds).
+       *     5000 internal, 5030 busy (retry after `Retry-After` seconds), 5031 over the work budget
+       *     (not retryable).
        * @example 4043
        */
       code: number;
@@ -723,10 +724,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy (5030); retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };
@@ -774,10 +775,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy (5030); retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };
@@ -827,10 +828,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy (5030); retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };
@@ -883,10 +884,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy (5030); retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };
@@ -935,10 +936,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy (5030); retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };
@@ -992,10 +993,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy (5030); retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };
@@ -1048,10 +1049,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy (5030); retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };
@@ -1104,10 +1105,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy (5030); retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };
@@ -1155,10 +1156,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy (5030); retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };
@@ -1195,10 +1196,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy; retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };
@@ -1258,10 +1259,10 @@ export interface operations {
           'application/json': components['schemas']['ErrorBody'];
         };
       };
-      /** @description Busy (5030); retry after `Retry-After` */
+      /** @description Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable */
       503: {
         headers: {
-          /** @description Seconds */
+          /** @description Seconds; with 5030 only */
           'Retry-After'?: number;
           [name: string]: unknown;
         };

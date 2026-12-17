@@ -91,7 +91,7 @@
             }
           },
           "503": {
-            "description": "Busy (5030); retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -99,7 +99,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -162,7 +162,7 @@
             }
           },
           "503": {
-            "description": "Busy (5030); retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -170,7 +170,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -243,7 +243,7 @@
             }
           },
           "503": {
-            "description": "Busy (5030); retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -251,7 +251,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -337,7 +337,7 @@
             }
           },
           "503": {
-            "description": "Busy (5030); retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -345,7 +345,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -418,7 +418,7 @@
             }
           },
           "503": {
-            "description": "Busy (5030); retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -426,7 +426,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -522,7 +522,7 @@
             }
           },
           "503": {
-            "description": "Busy (5030); retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -530,7 +530,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -616,7 +616,7 @@
             }
           },
           "503": {
-            "description": "Busy (5030); retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -624,7 +624,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -710,7 +710,7 @@
             }
           },
           "503": {
-            "description": "Busy (5030); retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -718,7 +718,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -781,7 +781,7 @@
             }
           },
           "503": {
-            "description": "Busy (5030); retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -789,7 +789,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -831,7 +831,7 @@
             }
           },
           "503": {
-            "description": "Busy; retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -839,7 +839,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -909,7 +909,7 @@
             }
           },
           "503": {
-            "description": "Busy (5030); retry after `Retry-After`",
+            "description": "Busy (5030), retry after `Retry-After`; or over the work budget (5031), not retryable",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -917,7 +917,7 @@
                   "format": "int32",
                   "minimum": 0
                 },
-                "description": "Seconds"
+                "description": "Seconds; with 5030 only"
               }
             },
             "content": {
@@ -1667,7 +1667,7 @@
           "code": {
             "type": "integer",
             "format": "int32",
-            "description": "4000 bad parameter, 4001 unknown parameter, 4002 malformed hex, 4040 election not found,\n4041 batch not found, 4043 page not found, 4044 route not found, 4050 method not allowed,\n5000 internal, 5030 busy (retry after `Retry-After` seconds).",
+            "description": "4000 bad parameter, 4001 unknown parameter, 4002 malformed hex, 4040 election not found,\n4041 batch not found, 4043 page not found, 4044 route not found, 4050 method not allowed,\n5000 internal, 5030 busy (retry after `Retry-After` seconds), 5031 over the work budget\n(not retryable).",
             "example": 4043,
             "maximum": 5999,
             "minimum": 4000

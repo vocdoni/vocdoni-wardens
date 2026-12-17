@@ -65,5 +65,8 @@ pub use voter::{
 mod js;
 pub mod report;
 pub mod verify;
-pub use report::{CheckKind, Consistency, ReceiptReport, Report, TrustSource, Verdict};
+pub use report::{
+    CheckKind, Consistency, RECEIPT_NOT_OF_ELECTION, ReceiptReport, Report, ReportCode,
+    TrustSource, Verdict,
+};
 pub use verify::{check_receipt, check_receipt_bytes, verify_election, verify_election_bytes};

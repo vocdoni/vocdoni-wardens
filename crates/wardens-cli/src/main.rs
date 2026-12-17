@@ -1,5 +1,6 @@
 //! `wardens-cli verify election|receipt`: the SDK's checks, natively. The Report JSON goes to
-//! stdout; the exit code is 0 only on `verified`, 1 on `refuted`, 2 on anything else.
+//! stdout; the exit code is 0 on `verified` (for a receipt, also counted), 1 on `refuted`, 3 on
+//! `verified` with the receipt proven not counted, 2 on anything else.
 #![forbid(unsafe_code)]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -75,7 +76,7 @@ fn main() -> ExitCode {
     };
     let report = rt.block_on(run(cli.command));
     println!("{}", report.to_json());
-    exit_code(report.verdict)
+    exit_code(&report)
 }
 
 async fn run(command: Command) -> Report {
@@ -142,8 +143,10 @@ fn input_error(hub: &str, election: &str, list: &str, kind: CheckKind, e: String
     r
 }
 
-fn exit_code(v: Verdict) -> ExitCode {
-    match v {
+/// A verified election with an uncounted receipt is not a success: `&&` must not read it as one.
+fn exit_code(r: &Report) -> ExitCode {
+    match r.verdict {
+        Verdict::Verified if r.receipt.as_ref().is_some_and(|x| !x.counted) => ExitCode::from(3),
         Verdict::Verified => ExitCode::SUCCESS,
         Verdict::Refuted => ExitCode::from(1),
         _ => ExitCode::from(2),

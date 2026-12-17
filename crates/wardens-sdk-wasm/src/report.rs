@@ -6,20 +6,34 @@ use wardens_protocol::state::ElectionState;
 use wardens_protocol::tally;
 use wardens_sdk::{CheckedElection, Phase, Progress, ReceiptStatus, SdkError, VerifyError};
 
+/// The `error` of a [`ReportCode::ReceiptParamsMismatch`] report.
+pub const RECEIPT_NOT_OF_ELECTION: &str = "the receipt's params are not the params the trusted \
+    wardens and the organizer signed for this election: this receipt does not belong to the \
+    election as published";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Verdict {
     /// Every check passed on the served data.
     Verified,
-    /// The served data is wrong: a `VerifyError`, a receipt's params not served, a policy that
-    /// does not bind the params.
+    /// The served data is wrong: a `VerifyError`, a policy that does not bind the params.
     Refuted,
-    /// No verdict: a fetch failed or was cut off, a limit, a missing policy, bad input.
+    /// No verdict: a fetch failed or was cut off, a limit, a missing policy, bad input, a
+    /// receipt of other params than the election's.
     Incomplete,
     /// No manifest yet, or no tally yet.
     NotClosed,
     /// Written by the page that stopped the run (it terminates the Worker); never returned here.
     Cancelled,
+}
+
+/// A reason a reader must tell apart from the others, beside the human `error` text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportCode {
+    /// `incomplete`: the receipt's params are not the election's authenticated params. The
+    /// receipt is unsigned, so this says nothing about the hub's data.
+    ReceiptParamsMismatch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -107,6 +121,8 @@ pub struct Report {
     pub trust_list_sha256: Option<String>,
     pub bytes_received: u64,
     pub error: Option<String>,
+    /// Set only for the reasons [`ReportCode`] names; `error` still carries the text.
+    pub error_code: Option<ReportCode>,
 }
 
 impl Report {
@@ -138,6 +154,7 @@ impl Report {
                 .then(|| hex::encode(Sha256::digest(trusted_list_text.as_bytes()))),
             bytes_received: 0,
             error: None,
+            error_code: None,
         }
     }
 
@@ -154,6 +171,12 @@ impl Report {
     pub(crate) fn fetch_failed(&mut self, e: SdkError) {
         let (verdict, error) = fetch_verdict(e);
         self.stop(verdict, error);
+    }
+
+    /// The receipt's params are not the authenticated ones: `incomplete`, never `refuted`.
+    pub(crate) fn receipt_mismatch(&mut self) {
+        self.stop(Verdict::Incomplete, RECEIPT_NOT_OF_ELECTION.into());
+        self.error_code = Some(ReportCode::ReceiptParamsMismatch);
     }
 
     pub(crate) fn refuted(&mut self, e: VerifyError) {
@@ -200,6 +223,16 @@ pub(crate) fn fetch_verdict(e: SdkError) -> (Verdict, String) {
     match e {
         SdkError::NotClosed | SdkError::KeySetNotReady => (Verdict::NotClosed, e.to_string()),
         SdkError::Verify(v) => verify_verdict(v),
+        // Untrusted hub text, cut as `decode_api_error` cuts it and quoted as the hub's.
+        SdkError::Api(a) => {
+            let said: String = a
+                .detail
+                .chars()
+                .take(crate::decode::MAX_DETAIL_CHARS)
+                .collect();
+            let error = format!("hub error {:?} (the hub's own words: {said:?})", a.code);
+            (Verdict::Incomplete, error)
+        }
         e => (Verdict::Incomplete, e.to_string()),
     }
 }
@@ -232,8 +265,9 @@ fn fill_receipt(r: &mut ReceiptReport, s: ReceiptStatus) {
     r.batch_no = s.logged.map(|(b, _)| b);
     r.position = s.logged.map(|(_, p)| p);
     r.voter_id = s.voter_id.map(hex::encode);
-    r.final_for_voter = Some(s.final_for_voter);
-    r.excluded = Some(s.excluded);
+    // Unknown, not false, for a package the log does not hold.
+    r.final_for_voter = s.logged.map(|_| s.final_for_voter);
+    r.excluded = s.logged.map(|_| s.excluded);
     r.counted = s.counted;
 }
 

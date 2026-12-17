@@ -17,7 +17,10 @@ pub enum Code {
     RouteNotFound = 4044,
     MethodNotAllowed = 4050,
     Internal = 5000,
+    /// Admission refused: retryable.
     Busy = 5030,
+    /// The query itself exceeds the work budget, so a retry would fail the same way.
+    OverBudget = 5031,
 }
 
 impl Code {
@@ -38,7 +41,8 @@ pub struct ErrorBody {
     pub error: String,
     /// 4000 bad parameter, 4001 unknown parameter, 4002 malformed hex, 4040 election not found,
     /// 4041 batch not found, 4043 page not found, 4044 route not found, 4050 method not allowed,
-    /// 5000 internal, 5030 busy (retry after `Retry-After` seconds).
+    /// 5000 internal, 5030 busy (retry after `Retry-After` seconds), 5031 over the work budget
+    /// (not retryable).
     #[schema(
         example = 4043,
         minimum = 4000,
@@ -81,12 +85,13 @@ impl ExplorerError {
     }
 }
 
-/// A query over the work budget was interrupted by the progress handler: busy, not broken.
+/// A query over the work budget was interrupted by the progress handler: not broken, but the
+/// same query would be interrupted again, so it is not answered as busy.
 impl From<rusqlite::Error> for ExplorerError {
     fn from(e: rusqlite::Error) -> Self {
         match e.sqlite_error_code() {
             Some(rusqlite::ErrorCode::OperationInterrupted) => {
-                ExplorerError::busy("query over the explorer's work budget")
+                ExplorerError::new(Code::OverBudget, "query over the explorer's work budget")
             }
             _ => ExplorerError::internal(e),
         }

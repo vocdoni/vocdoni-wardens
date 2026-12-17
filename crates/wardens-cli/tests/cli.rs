@@ -8,6 +8,8 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{election, election_routes, serve, static_routes, warden_sk};
+use wardens_protocol::params::ElectionParams;
+use wardens_protocol::wire::{ElectionInfo, decode, encode, routes};
 use wardens_sdk::Transcript;
 
 fn hex(b: &[u8]) -> String {
@@ -43,12 +45,19 @@ struct Fixture {
     id: String,
     trusted: String,
     counted: String,
+    superseded: String,
     params_hex: String,
     tally: Vec<String>,
 }
 
 async fn verified() -> Fixture {
-    let t = Transcript::decode(include_bytes!(
+    verified_with(|_, _| {}).await
+}
+
+/// The recorded verified election, its transcript altered by `edit` (given the election
+/// route) before it is served.
+async fn verified_with(edit: impl FnOnce(&mut Transcript, String)) -> Fixture {
+    let mut t = Transcript::decode(include_bytes!(
         "../../wardens-sdk-wasm/tests/fixtures/verified.transcript"
     ))
     .unwrap();
@@ -57,6 +66,8 @@ async fn verified() -> Fixture {
     ))
     .unwrap();
     let get = |k: &str| meta[k].as_str().unwrap().to_string();
+    let id: [u8; 32] = unhex(&get("electionId")).try_into().unwrap();
+    edit(&mut t, routes::election(&id));
     let routes: HashMap<String, (u16, Vec<u8>)> = t
         .responses
         .into_iter()
@@ -67,6 +78,7 @@ async fn verified() -> Fixture {
         id: get("electionId"),
         trusted: get("trusted"),
         counted: get("counted"),
+        superseded: get("superseded"),
         params_hex: get("paramsHex"),
         tally: meta["tally"]
             .as_array()
@@ -163,31 +175,72 @@ async fn a_verified_election_and_its_receipt_verify() {
     assert_eq!(r["checkKind"], "light");
     assert_eq!(r["receipt"]["counted"], true);
 
-    // Params of another end time are not the served ones: refuted, exit 1.
-    let mut p = wardens_protocol::params::ElectionParams::decode_canonical(
-        &(0..f.params_hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&f.params_hex[i..i + 2], 16).unwrap())
-            .collect::<Vec<u8>>(),
-    )
-    .unwrap();
+    // Proven not counted (superseded): the election verified, but the receipt is no success.
+    let gone = receipt_file(&dir, "superseded.json", &f, &f.superseded, &f.params_hex);
+    let (code, r) = verify_receipt(&f.hub, &trusted, gone).await;
+    assert_eq!((code, r["verdict"].as_str()), (3, Some("verified")), "{r}");
+    assert_eq!(r["receipt"]["counted"], false);
+
+    // Params of another end time are not the authenticated ones; the receipt is unsigned, so
+    // this is no verdict on the hub (R36): incomplete, exit 2.
+    let mut p = params_of(&f.params_hex);
     p.end += 1;
-    let bad = serde_json::json!({
-        "electionId": f.id, "pkgDigest": f.counted, "paramsHex": hex(&p.canonical()),
+    let bad = receipt_file(&dir, "bad.json", &f, &f.counted, &hex(&p.canonical()));
+    let (code, r) = verify_receipt(&f.hub, &trusted, bad).await;
+    assert_eq!(
+        (code, r["verdict"].as_str()),
+        (2, Some("incomplete")),
+        "{r}"
+    );
+    assert_eq!(r["errorCode"], "receipt_params_mismatch");
+}
+
+/// Served params that fail authentication refute the election: exit 1.
+#[tokio::test]
+async fn a_hub_serving_unauthenticated_params_is_refuted_with_exit_one() {
+    let f = verified_with(|t, path| {
+        let mut info: ElectionInfo = decode(&t.responses[&path].1).unwrap();
+        info.organizer_sig[0] ^= 1;
+        t.responses.insert(path, (200, encode(&info).unwrap()));
+    })
+    .await;
+    let dir = tempdir("refuted");
+    let trusted = write(&dir, "trusted.txt", &f.trusted);
+    let receipt = receipt_file(&dir, "receipt.json", &f, &f.counted, &f.params_hex);
+    let (code, r) = verify_receipt(&f.hub, &trusted, receipt).await;
+    assert_eq!((code, r["verdict"].as_str()), (1, Some("refuted")), "{r}");
+}
+
+fn unhex(h: &str) -> Vec<u8> {
+    (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn params_of(h: &str) -> ElectionParams {
+    ElectionParams::decode_canonical(&unhex(h)).unwrap()
+}
+
+fn receipt_file(dir: &Path, name: &str, f: &Fixture, digest: &str, params_hex: &str) -> String {
+    let receipt = serde_json::json!({
+        "electionId": f.id, "pkgDigest": digest, "paramsHex": params_hex,
     });
-    let bad = write(&dir, "bad.json", &bad.to_string());
-    let (code, r) = cli(vec![
+    write(dir, name, &receipt.to_string())
+}
+
+async fn verify_receipt(hub: &str, trusted: &str, receipt: String) -> (i32, serde_json::Value) {
+    cli(vec![
         s("verify"),
         s("receipt"),
         s("--hub"),
-        f.hub,
+        s(hub),
         s("--trusted"),
-        trusted,
+        s(trusted),
         s("--receipt"),
-        bad,
+        receipt,
     ])
-    .await;
-    assert_eq!((code, r["verdict"].as_str()), (1, Some("refuted")), "{r}");
+    .await
 }
 
 #[tokio::test]

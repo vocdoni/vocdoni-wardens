@@ -270,9 +270,10 @@ async fn election(
         Ok(Err(e)) => return r.refuted(e),
         Err(e) => return r.fetch_failed(e),
     };
-    // The receipt's params, before the policy or anything else is read.
+    // The served params are authenticated here; the receipt is unsigned, so a difference proves
+    // nothing about the hub's data. Checked before the policy or anything else is read.
     if pinned.as_ref().is_some_and(|p| *p != params) {
-        return r.refuted(VerifyError::ParamsMismatch);
+        return r.receipt_mismatch();
     }
     r.params_digest = Some(hex::encode(params.digest()));
     r.verified_election = Some(params.verified());
@@ -396,6 +397,10 @@ async fn light(
         }
         // The light check cannot prove a failure: the full check can.
         Ok(Err(e @ ReceiptError::NoTally(_))) => r.stop(Verdict::Incomplete, e.to_string()),
+        Ok(Err(ReceiptError::ReceiptParams)) => {
+            r.params_digest = None;
+            r.receipt_mismatch();
+        }
         Ok(Err(ReceiptError::Verify(e))) => r.refuted(e),
         Err(SdkError::Verify(VerifyError::MissingFreezeCertificate)) => r.stop(
             Verdict::NotClosed,
