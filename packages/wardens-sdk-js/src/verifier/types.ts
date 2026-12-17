@@ -76,6 +76,8 @@ export interface VerifyElectionRequest {
   checkBallotProofs: boolean;
   /** Package digest whose fate the report should state. */
   receipt?: string;
+  /** Params the run must find before any other fetch: a receipt's, never the hub's. */
+  expectedParamsHex?: string;
 }
 
 export interface CheckReceiptRequest {
@@ -121,6 +123,7 @@ export interface VerifierModule {
     trustSource: string,
     checkBallotProofs: boolean,
     receiptHex: string | undefined,
+    expectedParamsHex: string | undefined,
     onProgress: (progress: unknown) => void
   ): Promise<unknown>;
   check_receipt(

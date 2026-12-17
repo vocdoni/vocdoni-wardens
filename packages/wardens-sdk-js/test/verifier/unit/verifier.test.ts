@@ -1,7 +1,6 @@
 import {
   TrustListError,
   VerificationLimitError,
-  VerifierUnavailableError,
   WardensSDK,
   createMockVerifierModule,
   createVerifierWorker,
@@ -135,7 +134,7 @@ describe('verifier wrapper', () => {
     expect(report).toMatchObject({ verdict: 'verified', checkKind: 'light' });
   });
 
-  it('has no fallback: no trust anchor or no verifier is an error, not a run', async () => {
+  it('has no fallback: no trust anchor or no usable wasm is an error, not a run', async () => {
     const { sdk, calls } = await sdkWith(call => rawReport(call));
     sdk.clearTrustedWardens();
     await expect(sdk.verifyElection(ID_A)).rejects.toBeInstanceOf(TrustListError);
@@ -146,9 +145,19 @@ describe('verifier wrapper', () => {
     ).rejects.toBeInstanceOf(TrustListError);
     expect(calls).toEqual([]);
 
-    const bare = new WardensSDK({ hubUrl: HUB, fetch: hub().fetchImpl, trustedWardens: LIST });
+    // Without a verifier the check runs on the runtime: a module it cannot trust is an error.
+    const bare = new WardensSDK({
+      hubUrl: HUB,
+      fetch: hub().fetchImpl,
+      trustedWardens: LIST,
+      runtime: { wasm: new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]) },
+    });
     await bare.init();
-    await expect(bare.verifyElection(ID_A)).rejects.toBeInstanceOf(VerifierUnavailableError);
+    await expect(bare.verifyElection(ID_A)).rejects.toMatchObject({
+      name: 'WasmError',
+      reason: 'integrity',
+    });
+    await bare.destroy();
   });
 
   it('labels a check against the hub list as trustSource hub, with no list text', async () => {

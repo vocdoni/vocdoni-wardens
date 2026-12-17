@@ -7,19 +7,21 @@ import {
   type WardensSDKConfig,
   type WardensSDKSettings,
 } from './config';
-import {
-  HubVersionError,
-  NotInitializedError,
-  VerifierUnavailableError,
-  WardensError,
-} from './errors';
+import { HubVersionError, NotInitializedError, WardensError, WasmError } from './errors';
+import { HubTransport } from './hub/transport';
 import { PROTOCOL_VERSIONS, type ProtocolVersions } from './protocol/versions';
 import { parseReceipt, type Receipt } from './receipt/receipt';
+import { createRuntime, defaultRuntime, runtimeOf } from './runtime/create';
+import { wasmApiErrorDecoder } from './runtime/decoders';
+import type { Runtime } from './runtime/runtime';
+import type { TrustedSetJson } from './runtime/wasmTypes';
+import type { WorkChannel } from './runtime/work';
 import { trustFor } from './trust/rules';
 import { parseTrustedWardens, type TrustAnchor } from './trust/trustedWardens';
 import type { Hex } from './types';
 import { normalizeId } from './utils/hex';
 import { ballotLimit, cliCommandFor, withinLimit, type VerificationPlan } from './verifier/limits';
+import { createRuntimeVerifier } from './verifier/runtime';
 import type { VerificationProgress, VerificationReport, Verifier } from './verifier/types';
 
 /** Options of {@link WardensSDK.verifyElection}. */
@@ -51,6 +53,8 @@ interface TrustList {
   text: string;
   source: 'user' | 'config';
   count: number;
+  /** From WASM, once a call has loaded it. */
+  sha256: string | null;
 }
 
 /**
@@ -69,6 +73,11 @@ export class WardensSDK {
   private listChecked = false;
   private initializing?: Promise<void>;
   private info?: HubInfo;
+  private ownedRuntime?: Runtime;
+  private workChannel?: WorkChannel;
+  private hubTransport?: HubTransport;
+  private runtimeVerifier?: Verifier;
+  private destroyed = false;
 
   /** Validates the configuration; throws `ConfigError`. Nothing is fetched or loaded. */
   constructor(config: WardensSDKConfig) {
@@ -82,7 +91,7 @@ export class WardensSDK {
     });
     if (this.config.trustedWardens !== undefined) {
       const source = settings.trustSource ?? 'user';
-      this.list = { text: this.config.trustedWardens, source, count: 0 };
+      this.list = { text: this.config.trustedWardens, source, count: 0, sha256: null };
     }
   }
 
@@ -102,10 +111,13 @@ export class WardensSDK {
     return this.info;
   }
 
-  /** The configured list's source and size, after `init()`; `null` without a list. */
+  /**
+   * The configured list's source and size, after `init()`; `null` without a list. `sha256`, of
+   * the exact text, is computed in WASM and stays `null` until a call has loaded it.
+   */
   get trust(): TrustAnchor | null {
     if (!this.list || !this.listChecked) return null;
-    return { source: this.list.source, count: this.list.count, sha256: null };
+    return { source: this.list.source, count: this.list.count, sha256: this.list.sha256 };
   }
 
   /**
@@ -124,9 +136,57 @@ export class WardensSDK {
     return this.info !== undefined;
   }
 
-  /** Ends what this SDK owns; never a verifier, signer or runtime it was given. */
-  destroy(): Promise<void> {
-    return Promise.resolve();
+  /**
+   * Ends this SDK's `work` worker and a runtime it owns; never a verifier, signer or runtime it
+   * was given. Its calls in flight reject, and so do later ones that need WASM.
+   */
+  async destroy(): Promise<void> {
+    this.destroyed = true;
+    this.workChannel?.close();
+    this.workChannel = undefined;
+    await this.ownedRuntime?.destroy();
+  }
+
+  /**
+   * The runtime this SDK runs WASM on: its own, the one it was given, or the default one.
+   * @internal
+   */
+  runtime(): Runtime {
+    if (this.destroyed) throw new WasmError('worker', 'the SDK was destroyed');
+    const choice = this.config.runtime;
+    if (choice.kind === 'shared') return runtimeOf(choice.runtime);
+    if (choice.kind === 'owned') {
+      this.ownedRuntime ??= runtimeOf(createRuntime(choice.options));
+      return this.ownedRuntime;
+    }
+    return defaultRuntime();
+  }
+
+  /**
+   * This SDK's serialized `work` operations (SDK spec §1).
+   * @internal
+   */
+  work(): WorkChannel {
+    if (this.destroyed) throw new WasmError('worker', 'the SDK was destroyed');
+    this.workChannel ??= this.runtime().openWork();
+    return this.workChannel;
+  }
+
+  /**
+   * The postcard client of the hub's `/v1` routes, its `ApiError`s decoded in WASM.
+   * @internal
+   */
+  get transport(): HubTransport {
+    const { settings } = this.config;
+    this.hubTransport ??= new HubTransport({
+      hubUrl: settings.hubUrl,
+      fetch: this.config.fetch,
+      timeouts: settings.timeouts,
+      retry: settings.retry,
+      logger: this.config.logger,
+      decodeApiError: wasmApiErrorDecoder(() => this.runtime()),
+    });
+    return this.hubTransport;
   }
 
   /**
@@ -140,14 +200,16 @@ export class WardensSDK {
       selfConsistency: options.selfConsistency,
     });
     const id = normalizeId(electionId, 'election id');
-    const verifier = this.requireVerifier();
+    const verifier = this.verifier();
     const checkBallotProofs = options.checkBallotProofs ?? false;
-    const receipt =
-      options.receipt === undefined
+    const pinned =
+      options.receipt === undefined || typeof options.receipt === 'string'
         ? undefined
-        : typeof options.receipt === 'string'
-          ? normalizeId(options.receipt, 'package digest')
-          : parseReceipt(options.receipt).pkgDigest;
+        : parseReceipt(options.receipt);
+    const receipt =
+      typeof options.receipt === 'string'
+        ? normalizeId(options.receipt, 'package digest')
+        : pinned?.pkgDigest;
 
     const plan = await this.planVerification(id, { checkBallotProofs, signal: options.signal });
     if (!plan.allowed) throw new VerificationLimitError(plan);
@@ -161,6 +223,8 @@ export class WardensSDK {
         trustSource: list?.source ?? 'hub',
         checkBallotProofs,
         receipt,
+        // A full receipt pins the params the voter kept (SDK spec D19).
+        expectedParamsHex: pinned?.paramsHex,
       },
       { onProgress: options.onProgress, signal: options.signal }
     );
@@ -178,7 +242,7 @@ export class WardensSDK {
     trustFor('checkReceipt', this.list !== undefined);
     const parsed = parseReceipt(receipt);
     const list = this.list as TrustList;
-    return this.requireVerifier().checkReceipt(
+    return this.verifier().checkReceipt(
       {
         hubUrl: this.hubUrl,
         electionId: parsed.electionId,
@@ -200,7 +264,7 @@ export class WardensSDK {
   setTrustedWardens(text: string, source: 'user' | 'config' = 'user'): TrustAnchor {
     this.list = undefined;
     const count = parseTrustedWardens(text).length;
-    this.list = { text, source, count };
+    this.list = { text, source, count, sha256: null };
     this.listChecked = true;
     return { source, count, sha256: null };
   }
@@ -277,12 +341,28 @@ export class WardensSDK {
     if (!this.info) throw new NotInitializedError(what);
   }
 
-  private requireVerifier(): Verifier {
-    if (!this.config.verifier) {
-      throw new VerifierUnavailableError(
-        'no verifier is configured; pass `verifier` (createVerifierWorker or createWasmVerifier)'
-      );
-    }
-    return this.config.verifier;
+  private verifier(): Verifier {
+    if (this.config.verifier) return this.config.verifier;
+    this.runtimeVerifier ??= createRuntimeVerifier(
+      () => this.runtime(),
+      request => this.fingerprint(request)
+    );
+    return this.runtimeVerifier;
+  }
+
+  // The list's SHA-256 from WASM; `sdk.trust.sha256` is filled on the way.
+  private async fingerprint(request: {
+    trustSource: string;
+    trustedListText: string;
+  }): Promise<string | null> {
+    if (request.trustSource === 'hub') return null;
+    const list = this.list;
+    if (list && list.text === request.trustedListText && list.sha256 !== null) return list.sha256;
+    const described = JSON.parse(
+      await this.runtime().call('trusted_describe', [request.trustedListText])
+    ) as TrustedSetJson;
+    if (this.list === list && list?.text === request.trustedListText)
+      list.sha256 = described.sha256;
+    return described.sha256;
   }
 }

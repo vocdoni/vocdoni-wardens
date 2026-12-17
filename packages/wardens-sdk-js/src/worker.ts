@@ -1,9 +1,6 @@
 /**
- * The Web Worker side of the verifier: `@vocdoni/wardens-sdk/worker`. A worker script is two
- * lines, and the application's bundler resolves the wasm package:
- *
- *   import { serveVerifier } from '@vocdoni/wardens-sdk/worker';
- *   serveVerifier(() => import('./pkg/wardens_sdk_wasm.js'));
+ * The Web Worker side of U0's verifier (`@vocdoni/wardens-sdk/verifier-worker`): a worker script
+ * calls `serveVerifier(() => import('./pkg/wardens_sdk_wasm.js'))`. Deprecated with it.
  */
 import { callModule, errorMessage, moduleOnce } from './verifier/module';
 import type { WorkerRequest, WorkerResponse } from './verifier/protocol';
@@ -22,8 +19,9 @@ const cloneable = (value: unknown): unknown => {
 };
 
 /**
- * Answers verification requests from the main thread with the wasm package `load` returns. The
- * raw report is posted back unparsed; the main thread turns it into a `VerificationReport`.
+ * Answers verification requests with the wasm package `load` returns; raw reports are parsed on
+ * the main thread.
+ * @deprecated The SDK runs checks on its WASM runtime.
  */
 export const serveVerifier = (
   load: VerifierModuleLoader,

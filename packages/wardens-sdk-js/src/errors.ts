@@ -411,7 +411,10 @@ export class WaitTimeoutError extends WardensError {
   }
 }
 
-/** No verifier was configured, or it could not be loaded. */
+/**
+ * No verifier was configured, or it could not be loaded.
+ * @deprecated Checks run on the WASM runtime, whose failures are {@link WasmError}.
+ */
 export class VerifierUnavailableError extends WardensError {
   constructor(message: string) {
     super('VERIFIER_UNAVAILABLE', message);

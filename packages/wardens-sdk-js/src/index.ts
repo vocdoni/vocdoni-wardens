@@ -5,6 +5,7 @@ export * from './hub';
 export * from './integers';
 export * from './protocol';
 export * from './receipt';
+export * from './runtime';
 export * from './trust';
 export * from './types';
 export * from './utils';

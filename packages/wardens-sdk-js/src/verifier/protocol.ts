@@ -15,8 +15,8 @@ export type WorkerResponse =
 // Method-style declaration, so that a DOM `Worker`, whose handlers take full events, fits.
 type Handler<E> = { handle(event: E): void }['handle'];
 
-/** The part of a `Worker` the SDK uses, so that tests and other runtimes can supply their own. */
-export interface WorkerLike {
+/** The part of a `Worker` U0's verifier client uses (the runtime's is `WorkerLike`). */
+export interface VerifierWorkerLike {
   postMessage(message: WorkerRequest): void;
   terminate(): void;
   onmessage: Handler<{ data: WorkerResponse }> | null;

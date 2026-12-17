@@ -40,16 +40,15 @@ for (const e of elections) {
 }
 ```
 
-Verify an election in Node, with the wasm package built `--target nodejs`:
+Verify an election. The check runs in a worker of the SDK's WASM runtime, in Node as in a browser:
 
 ```typescript
 import { readFile } from 'node:fs/promises';
-import { WardensSDK, createWasmVerifier } from '@vocdoni/wardens-sdk';
+import { WardensSDK } from '@vocdoni/wardens-sdk';
 
 const sdk = new WardensSDK({
   hubUrl: 'http://localhost:8700',
   trustedWardens: await readFile('trusted.txt', 'utf8'),
-  verifier: createWasmVerifier(() => import('./pkg/wardens_sdk_wasm.js')),
 });
 await sdk.init(); // checks the list's syntax and the hub's protocol versions; loads no WASM
 
@@ -61,22 +60,26 @@ if (report.verdict === 'verified' && report.state === 'finished') {
 }
 ```
 
-In a browser the verifier runs in a Web Worker. The worker script is yours, so that your bundler resolves the wasm package:
+### The WASM runtime
+
+The SDK ships one `.wasm` and loads it on the first call that needs it, never for `sdk.api`. Its sha256 is compiled into the SDK and checked before every compile: other bytes give `WasmError` `integrity`. Seeds live in a `keys` worker, ballots are built in a `work` worker per SDK, and each verification runs in a `verify` worker of its own. Node workers keep the process alive only while a call is pending.
+
+Every SDK given no `runtime` shares a default one. `createRuntime()` makes another, which its creator ends with `runtime.destroy()`; an SDK given options instead creates and destroys its own:
 
 ```typescript
-// verifier.worker.ts
-import { serveVerifier } from '@vocdoni/wardens-sdk/worker';
-serveVerifier(() => import('./pkg/wardens_sdk_wasm.js'));
+import { WardensSDK, createRuntime } from '@vocdoni/wardens-sdk';
+
+const runtime = createRuntime();
+const a = new WardensSDK({ hubUrl, trustedWardens: listText, runtime });
+const b = new WardensSDK({ hubUrl: otherHub, trustedWardens: listText, runtime });
+// ...
+await a.destroy(); // ends a's work worker, not the runtime
+await runtime.destroy(); // zeroizes the runtime's keys, then ends its workers
 ```
 
-```typescript
-import { WardensSDK, createVerifierWorker } from '@vocdoni/wardens-sdk';
+`RuntimeOptions`: `inline` (one in-process instance, no workers), `wasm` (another location of the same file) and `workerFactory` (workers that run `@vocdoni/wardens-sdk/worker`). Pages need a CSP with `script-src 'wasm-unsafe-eval'` and `worker-src 'self'`; Vite needs `optimizeDeps: { exclude: ['@vocdoni/wardens-sdk'] }`.
 
-const verifier = createVerifierWorker(
-  () => new Worker(new URL('./verifier.worker.ts', import.meta.url), { type: 'module' })
-);
-const sdk = new WardensSDK({ hubUrl, trustedWardens: listText, verifier });
-```
+`createVerifierWorker`, `createWasmVerifier`, `serveVerifier` (now `@vocdoni/wardens-sdk/verifier-worker`) and the `verifier` option are deprecated: they run a wasm-bindgen package the application builds itself.
 
 ## Usage
 
@@ -87,7 +90,8 @@ const sdk = new WardensSDK({ hubUrl, trustedWardens: listText, verifier });
 | `hubUrl` | Base URL of the hub. Required. |
 | `trustedWardens` | The trusted-wardens list as text: one `<slh_pk hex> <display name>` per line; blank lines and `#` lines are ignored. |
 | `trustSource` | `user` (default with a list) or `config` (a list the application's operator supplied). |
-| `verifier` | `createVerifierWorker(...)` or `createWasmVerifier(...)`. Not needed to read the API. |
+| `runtime` | A shared `createRuntime()` runtime, which the SDK never destroys, or `RuntimeOptions` for one it owns. Default: the shared default runtime. |
+| `verifier` | Deprecated: `createVerifierWorker(...)` or `createWasmVerifier(...)` instead of the runtime. |
 | `fetch` | Replaces the global `fetch`. |
 | `clock` | Unix seconds; every protocol time comes from it. Default: the system clock. |
 | `timeouts` | `requestMs` (60 s, each GET and the create, close and extend POSTs) and `submitMs` (120 s, ballot batches). |
@@ -168,7 +172,8 @@ Every error is a `WardensError` with a string `code` and a `retryable` flag.
 | `ConfigError`, `NotInitializedError`, `HubVersionError` | A bad configuration, a call before `init()`, a hub on other protocol versions |
 | `InvalidInputError`, `ReceiptError` | An argument the hub would refuse (`reason` `integer`, `hex`, ...), a malformed receipt |
 | `TrustAnchorError` | A missing, malformed or empty list, or `selfConsistency` beside a list |
-| `VerifierUnavailableError`, `VerificationLimitError` | A check that cannot start |
+| `WasmError` | The `.wasm` failed to load (`load`), its sha256 pin (`integrity`), trapped (`trap`) or lost its worker (`worker`) |
+| `VerificationLimitError` | An election too large for the in-browser check |
 
 Hub text (`detail`, `body`) stays on the error object, cut at 512 characters; it is never logged or copied into a message. An aborted `signal` rejects with its reason.
 
@@ -176,10 +181,13 @@ Hub text (`detail`, `body`) stays on the error object, cut at 512 characters; it
 
 ```bash
 pnpm install          # at the repository root
+pnpm --filter @vocdoni/wardens-sdk wasm:dev   # wasm/: the .wasm, its glue and manifest.json
 pnpm --filter @vocdoni/wardens-sdk lint
 pnpm --filter @vocdoni/wardens-sdk test
 pnpm --filter @vocdoni/wardens-sdk build
 ```
+
+`pnpm build` needs `wasm/`; the unit tests skip their real-WASM cases without it.
 
 `pnpm test:e2e` runs against live hubs and is skipped without `HUB_URL`. It also takes `ELECTION_ID`, `TRUSTED_LIST`, `VERIFIER_PKG` (the wasm package's JS entry, built `--target nodejs`), `EXPECTED_TALLY` and `RECEIPT_FILE`; see `test/e2e/hub.test.ts`.
 

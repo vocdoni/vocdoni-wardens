@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "TypeScript SDK for vocdoni-wardens: read a hub's public explorer API and verify elections and ballot receipts with the wasm verifier",
   "type": "module",
-  "main": "dist/index.cjs",
+  "main": "dist/index.node.cjs",
   "module": "dist/index.mjs",
   "types": "dist/index.d.ts",
   "files": [
@@ -12,24 +12,63 @@
   ],
   "exports": {
     ".": {
-      "import": {
-        "types": "./dist/index.d.ts",
-        "default": "./dist/index.mjs"
+      "browser": {
+        "import": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.mjs"
+        },
+        "require": {
+          "types": "./dist/index.d.cts",
+          "default": "./dist/index.cjs"
+        }
       },
-      "require": {
-        "types": "./dist/index.d.cts",
-        "default": "./dist/index.cjs"
+      "node": {
+        "import": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.node.mjs"
+        },
+        "require": {
+          "types": "./dist/index.d.cts",
+          "default": "./dist/index.node.cjs"
+        }
+      },
+      "default": {
+        "import": {
+          "types": "./dist/index.d.ts",
+          "default": "./dist/index.mjs"
+        },
+        "require": {
+          "types": "./dist/index.d.cts",
+          "default": "./dist/index.cjs"
+        }
       }
     },
     "./worker": {
+      "browser": "./dist/worker.browser.mjs",
+      "node": "./dist/worker.node.mjs",
+      "default": "./dist/worker.browser.mjs"
+    },
+    "./wasm": "./dist/wardens_sdk_wasm_bg.wasm",
+    "./verifier-worker": {
       "import": {
-        "types": "./dist/worker.d.ts",
-        "default": "./dist/worker.mjs"
+        "types": "./dist/verifier-worker.d.ts",
+        "default": "./dist/verifier-worker.mjs"
       },
       "require": {
-        "types": "./dist/worker.d.cts",
-        "default": "./dist/worker.cjs"
+        "types": "./dist/verifier-worker.d.cts",
+        "default": "./dist/verifier-worker.cjs"
       }
+    }
+  },
+  "imports": {
+    "#platform": {
+      "types": "./src/runtime/platform.browser.ts",
+      "node": "./src/runtime/platform.node.ts",
+      "default": "./src/runtime/platform.browser.ts"
+    },
+    "#wasm-glue": {
+      "types": "./src/runtime/glue.d.ts",
+      "default": "./wasm/wardens_sdk_wasm.js"
     }
   },
   "scripts": {
@@ -44,7 +83,8 @@
     "gen:api:check": "openapi-typescript ../../apps/explorer/openapi.json | prettier --stdin-filepath src/api/openapi.ts | diff -u src/api/openapi.ts - && echo \"src/api/openapi.ts matches openapi.json\"",
     "test": "vitest run --config vitest.unit.config.ts",
     "test:unit": "vitest run --config vitest.unit.config.ts",
-    "test:e2e": "vitest run --config vitest.e2e.config.ts"
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
+    "wasm:dev": "scripts/wasm-dev.sh"
   },
   "keywords": [
     "vocdoni",
@@ -63,7 +103,7 @@
   },
   "license": "BUSL-1.1",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "sideEffects": false,
   "devDependencies": {

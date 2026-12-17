@@ -55,11 +55,7 @@ export const contextOf = (
   hubUrl: request.hubUrl,
   electionId: request.electionId,
   checkKind:
-    'expectedParamsHex' in request
-      ? 'light'
-      : request.checkBallotProofs
-        ? 'fullWithProofs'
-        : 'full',
+    'pkgDigest' in request ? 'light' : request.checkBallotProofs ? 'fullWithProofs' : 'full',
   trustSource: request.trustSource,
   trustListSha256,
 });

@@ -1,4 +1,9 @@
-import type { VerifierModuleLoader, WorkerLike, WorkerRequest, WorkerResponse } from '../../src';
+import type {
+  VerifierModuleLoader,
+  VerifierWorkerLike,
+  WorkerRequest,
+  WorkerResponse,
+} from '../../src';
 import { serveVerifier, type WorkerScope } from '../../src/worker';
 
 /**
@@ -13,7 +18,7 @@ export const loopbackWorker = (load: VerifierModuleLoader) => {
       setTimeout(() => alive && worker.onmessage?.({ data: structuredClone(message) }), 0);
     },
   };
-  const worker: WorkerLike & { terminated: boolean; crash(message: string): void } = {
+  const worker: VerifierWorkerLike & { terminated: boolean; crash(message: string): void } = {
     terminated: false,
     onmessage: null,
     onerror: null,
