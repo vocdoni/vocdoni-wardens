@@ -50,6 +50,7 @@ The hub URL is taken, in this order, from: the reader's choice in the hub menu (
 | `VOTINGAPP_HUB_URL` | `VITE_HUB_URL` | The hub the app opens on |
 | `VOTINGAPP_HUBS` | `VITE_HUBS` | Preset hubs: `Name=hubUrl\|trustedListUrl,...`. The list URL is optional and makes that list the operator's trust anchor for the hub. It must be readable from the browser |
 | `VOTINGAPP_EXPLORER_URL` | `VITE_EXPLORER_URL` | The explorer the election and ballot links open, as the browser reaches it |
+| `VOTINGAPP_GATE_URL` | | The `wardens-gate` of the default hub (invitation mail and open-mode credentials), as the browser reaches it; written to the runtime config as `GATE_URL` |
 
 `docker/webapp/runtime-config.sh` (repository root) writes `runtime-config.js` from the runtime variables at container start, JSON-encoded, so one image serves any network. `docker/webapp/default.conf` is shared with the explorer: history fallback and `.wasm` as `application/wasm`.
 

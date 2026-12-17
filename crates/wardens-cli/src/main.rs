@@ -7,7 +7,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
-use wardens_sdk_wasm::{CheckKind, Report, Verdict, check_receipt, verify_election};
+use wardens_sdk_wasm::{
+    CheckKind, Report, Verdict, check_receipt, check_receipt_code, verify_election,
+};
 
 /// The trust anchor is always the caller's file.
 const TRUST_SOURCE: &str = "user";
@@ -43,7 +45,7 @@ enum Verify {
         #[arg(long)]
         proofs: bool,
     },
-    /// Check one ballot receipt of a verified election.
+    /// Check one ballot receipt of a verified election, from its file or its verification code.
     Receipt {
         /// Hub base URL.
         #[arg(long)]
@@ -52,8 +54,11 @@ enum Verify {
         #[arg(long)]
         trusted: PathBuf,
         /// Receipt JSON file: electionId, pkgDigest, paramsHex.
+        #[arg(long, required_unless_present = "code", conflicts_with = "code")]
+        receipt: Option<PathBuf>,
+        /// The 130-character verification code the voting app shows.
         #[arg(long)]
-        receipt: PathBuf,
+        code: Option<String>,
     },
 }
 
@@ -106,9 +111,22 @@ async fn run(command: Command) -> Report {
         Verify::Receipt {
             hub,
             trusted,
+            code: Some(code),
+            ..
+        } => match read(&trusted) {
+            Ok(list) => check_receipt_code(&hub, &code, &list, TRUST_SOURCE).await,
+            Err(e) => input_error(&hub, "", "", CheckKind::Light, e),
+        },
+        Verify::Receipt {
+            hub,
+            trusted,
             receipt,
+            code: None,
         } => {
-            let loaded = read(&trusted).and_then(|l| Ok((l, read_receipt(&receipt)?)));
+            let loaded = read(&trusted).and_then(|l| {
+                let path = receipt.ok_or("--receipt or --code is required")?;
+                Ok((l, read_receipt(&path)?))
+            });
             match loaded {
                 Ok((list, f)) => {
                     check_receipt(

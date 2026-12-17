@@ -1,6 +1,7 @@
 # A whole test network with throwaway keys: stock hub (8700) + 3 wardens, verified hub (8701) +
-# 3 wardens, explorer (8080) and voting app (8090); host ports from STOCK_HUB_PORT,
-# VERIFIED_HUB_PORT, EXPLORER_PORT and VOTINGAPP_PORT. `--allow-any-organizer` is for this network only.
+# 3 wardens, explorer (8080), voting app (8090) and the stock hub's gate (8095, mail to an outbox);
+# host ports from STOCK_HUB_PORT, VERIFIED_HUB_PORT, EXPLORER_PORT, VOTINGAPP_PORT and GATE_PORT.
+# `--allow-any-organizer` is for this network only.
 #   docker compose -f docker/compose.testnet.yml up -d --wait
 # PUBLIC_HOST (default localhost) is the address a browser on another machine uses for the hubs,
 # the apps and the trusted lists.
@@ -132,6 +133,29 @@ services:
       hub-verified: { condition: service_healthy }
     restart: unless-stopped
 
+  # Invitation mail and open-mode credentials for the stock hub. Mail goes to the gate-outbox
+  # volume, links included: tests only.
+  gate:
+    <<: *image
+    entrypoint: [wardens-gate]
+    command:
+      - --listen=0.0.0.0:8095
+      - --hub=http://hub-stock:8700
+      - --vote-url=http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}
+      - --cors-origin=http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}
+      - --data-dir=/data/gate
+      - --mail-outbox=/outbox
+    volumes: [gate-data:/data, gate-outbox:/outbox]
+    ports: ["${GATE_PORT:-8095}:8095"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      hub-stock: { condition: service_healthy }
+    restart: unless-stopped
+
   # Creates stock elections and casts ballots on the stock hub, for something to see in the explorer.
   # It serves the same trusted lists as the explorer, from the same volume.
   votingapp:
@@ -141,6 +165,7 @@ services:
       VOTINGAPP_HUB_URL: http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}
       VOTINGAPP_HUBS: "Stock hub=http://${PUBLIC_HOST:-localhost}:${STOCK_HUB_PORT:-8700}|http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}/trusted/stock.txt,Verified hub=http://${PUBLIC_HOST:-localhost}:${VERIFIED_HUB_PORT:-8701}|http://${PUBLIC_HOST:-localhost}:${VOTINGAPP_PORT:-8090}/trusted/verified.txt"
       VOTINGAPP_EXPLORER_URL: http://${PUBLIC_HOST:-localhost}:${EXPLORER_PORT:-8080}
+      VOTINGAPP_GATE_URL: http://${PUBLIC_HOST:-localhost}:${GATE_PORT:-8095}
     volumes: [trusted:/trusted:ro]
     ports: ["${VOTINGAPP_PORT:-8090}:8080"]
     depends_on:
@@ -205,9 +230,28 @@ services:
       E2E_OUTPUT_DIR: /e2e-out/playwright
     volumes: [e2e-out:/e2e-out]
 
+  # The gate's three access modes through the SDK (test/e2e/gate.test.ts). It runs after the
+  # explorer suite, which reads the newest finished stock election, and reads the outbox read-only.
+  e2e-gate:
+    <<: *e2e
+    working_dir: /work/packages/wardens-sdk-js
+    entrypoint:
+      [node_modules/.bin/vitest, run, --config, vitest.e2e.config.ts, test/e2e/gate.test.ts]
+    environment:
+      WARDENS_E2E: "1"
+      STOCK_HUB_URL: http://hub-stock:8700
+      TRUSTED_DIR: /trusted
+      GATE_URL: http://gate:8095
+      GATE_OUTBOX: /outbox
+    volumes: [trusted:/trusted:ro, gate-outbox:/outbox:ro]
+    depends_on:
+      gate: { condition: service_healthy }
+
 volumes:
   net:
   trusted:
   policies:
   e2e-out:
   e2e-bin:
+  gate-data:
+  gate-outbox:

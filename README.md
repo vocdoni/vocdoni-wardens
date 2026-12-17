@@ -350,11 +350,12 @@ cargo build --release --locked -p wardens-cli
 target/release/wardens-cli verify election --hub http://127.0.0.1:8700 --trusted $D/trusted.txt \
   --election <election id hex> [--proofs]
 target/release/wardens-cli verify receipt --hub http://127.0.0.1:8700 --trusted $D/trusted.txt \
-  --receipt receipt.json
+  --receipt receipt.json   # or --code <the 130-character verification code>
 ```
 
 `--trusted` is the trusted list of [Running the hub and wardens by hand](#running-the-hub-and-wardens-by-hand);
-`receipt.json` is `{"electionId", "pkgDigest", "paramsHex"}`, as `castBallot` returns it. The report
+`receipt.json` is `{"electionId", "pkgDigest", "paramsHex"}`, as `castBallot` returns it, and
+`--code` takes the [verification code](SPEC.md#46-verification-code) instead. The report
 is printed as JSON, and the exit code is 0 for `verified` (for a receipt: verified and counted), 1
 for `refuted`, 3 for a verified check whose receipt is not counted, and 2 for anything else. A
 receipt whose params are not the election's signed params is `incomplete` (2), never `refuted`:
@@ -406,12 +407,12 @@ VITE_HUB_URL=http://localhost:8700 VITE_EXPLORER_URL=http://localhost:8080 pnpm 
 |---|---|
 | `docker/compose.hub.yml` | One hub and the explorer. Needs `REGISTRY_FILE` and `ORGANIZERS_FILE`; `HUB_BIN=wardens-hub-verified` selects a verified hub |
 | `docker/compose.wardens.yml` | Three wardens against an existing hub (`HUB_URL`, `TRUSTED_FILE`); `docker compose -f docker/compose.wardens.yml --profile keygen run --rm keygen-1` (and `-2`, `-3`) prints a warden's public key and needs neither variable |
-| `docker/compose.testnet.yml` | A whole network of throwaway keys: a stock hub (8700) and a verified hub (8701), three wardens each, the explorer (8080) and the voting app (8090), both with the two hubs preset |
+| `docker/compose.testnet.yml` | A whole network of throwaway keys: a stock hub (8700) and a verified hub (8701), three wardens each, the explorer (8080) and the voting app (8090), both with the two hubs preset, and the stock hub's gate (8095), which writes its mail to the `gate-outbox` volume |
 
 ```sh
 docker compose -f docker/compose.testnet.yml up -d --wait
 # stock hub  http://localhost:8700   verified hub  http://localhost:8701
-# explorer   http://localhost:8080   voting app    http://localhost:8090
+# explorer   http://localhost:8080   voting app    http://localhost:8090   gate  http://localhost:8095
 # the trusted lists: http://localhost:8080/trusted/stock.txt and /trusted/verified.txt
 docker compose -f docker/compose.testnet.yml down -v
 ```
@@ -440,7 +441,10 @@ starts the network and runs the compose profile `e2e`:
   mode (a skipped test fails the run). Its container uses host networking (`network_mode: host`),
   so the browser reaches the hubs at the same `localhost` URLs as the explorer's presets. On Docker
   Desktop (macOS, Windows) host networking must be enabled in its settings, or this step cannot
-  reach the hubs.
+  reach the hubs;
+- `e2e-gate` then runs, on the stock hub, an election in each access mode (links, e-mail through
+  the gate's outbox, open with gate credentials) with a revote, its results read by question and
+  its receipts checked by verification code (`packages/wardens-sdk-js/test/e2e/gate.test.ts`).
 
 ```sh
 EXPLORER_PORT=8080 docker/e2e.sh   # ports 8700, 8701 and EXPLORER_PORT must be free

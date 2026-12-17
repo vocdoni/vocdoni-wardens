@@ -195,6 +195,58 @@ async fn a_verified_election_and_its_receipt_verify() {
     assert_eq!(r["errorCode"], "receipt_params_mismatch");
 }
 
+/// The code stands for the receipt: counted exit 0, superseded exit 3, a code of other params
+/// incomplete with `receipt_params_mismatch`, exit 2.
+#[tokio::test]
+async fn a_verification_code_checks_as_its_receipt() {
+    let f = verified().await;
+    let dir = tempdir("code");
+    let trusted = write(&dir, "trusted.txt", &f.trusted);
+    let params = params_of(&f.params_hex);
+    let code_of = |p: &ElectionParams, digest: &str| {
+        wardens_sdk::ReceiptCode::new(p, &unhex(digest).try_into().unwrap()).encode()
+    };
+    let by_code = |code: String| {
+        cli(vec![
+            s("verify"),
+            s("receipt"),
+            s("--hub"),
+            f.hub.clone(),
+            s("--trusted"),
+            trusted.clone(),
+            s("--code"),
+            code,
+        ])
+    };
+    let (code, r) = by_code(code_of(&params, &f.counted)).await;
+    assert_eq!((code, r["verdict"].as_str()), (0, Some("verified")), "{r}");
+    assert_eq!(
+        (r["checkKind"].as_str(), &r["receipt"]["counted"]),
+        (Some("light"), &serde_json::json!(true))
+    );
+    let (code, r) = by_code(code_of(&params, &f.superseded)).await;
+    assert_eq!(
+        (code, r["receipt"]["counted"].as_bool()),
+        (3, Some(false)),
+        "{r}"
+    );
+    let mut other = params.clone();
+    other.end += 1;
+    let (code, r) = by_code(code_of(&other, &f.counted)).await;
+    assert_eq!(
+        (code, r["verdict"].as_str()),
+        (2, Some("incomplete")),
+        "{r}"
+    );
+    assert_eq!(r["errorCode"], "receipt_params_mismatch");
+    let (code, r) = by_code(s("not-a-code")).await;
+    assert_eq!(
+        (code, r["verdict"].as_str()),
+        (2, Some("incomplete")),
+        "{r}"
+    );
+}
+
 /// Served params that fail authentication refute the election: exit 1.
 #[tokio::test]
 async fn a_hub_serving_unauthenticated_params_is_refuted_with_exit_one() {

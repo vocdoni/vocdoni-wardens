@@ -8,7 +8,7 @@ ROOT="${NGINX_HTML_ROOT:-/usr/share/nginx/html}"
 # The keys each app reads from window.__RUNTIME_CONFIG__; WEBAPP is set by docker/webapp.Dockerfile.
 case "${WEBAPP:-}" in
   explorer) KEYS='HUB_URL HUBS' ;;
-  votingapp) KEYS='HUB_URL HUBS EXPLORER_URL' ;;
+  votingapp) KEYS='HUB_URL HUBS EXPLORER_URL GATE_URL' ;;
   *) echo "runtime-config: unknown WEBAPP '${WEBAPP:-}'" >&2; exit 1 ;;
 esac
 PREFIX=$(printf '%s' "$WEBAPP" | tr 'a-z' 'A-Z')

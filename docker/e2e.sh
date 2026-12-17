@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # The dockerized end-to-end test: builds the four images, starts the test network, runs the SDK
-# e2e (packages/wardens-sdk-js/test/e2e) and then the explorer's Playwright suite in strict mode,
-# and removes the network and its volumes. Exits with the first failing step's status.
+# e2e (packages/wardens-sdk-js/test/e2e), the explorer's Playwright suite in strict mode and then
+# the SDK e2e of the gate's three access modes (reading its outbox read-only), and removes the
+# network and its volumes. Exits with the first failing step's status.
 #
-#   EXPLORER_PORT, STOCK_HUB_PORT, VERIFIED_HUB_PORT, VOTINGAPP_PORT
-#                   host ports (default 8080, 8700, 8701, 8090)
+#   EXPLORER_PORT, STOCK_HUB_PORT, VERIFIED_HUB_PORT, VOTINGAPP_PORT, GATE_PORT
+#                   host ports (default 8080, 8700, 8701, 8090, 8095)
 #   E2E_OUT_DIR     where the results, the Playwright report and, on failure, the logs are copied
 #                   (default ./e2e-out)
 #   E2E_CACHE=gha   build with the GitHub Actions cache (CI)
@@ -68,3 +69,4 @@ step "build $E2E_IMAGE" build e2e "$E2E_IMAGE"
 step "test network up" "${compose[@]}" up -d --wait --no-build
 step "sdk e2e" "${e2e[@]}" run --rm -T e2e-check
 step "explorer playwright (strict)" "${e2e[@]}" run --rm -T e2e-explorer
+step "sdk e2e of the gate" "${e2e[@]}" run --rm -T e2e-gate
