@@ -25,5 +25,5 @@
     "no-shadow": "off",
     "@typescript-eslint/no-shadow": ["error"]
   },
-  "ignorePatterns": ["dist", "node_modules", "vitest.*.config.ts", "rollup.config.js"]
+  "ignorePatterns": ["dist", "wasm", "wasm-test-hooks", "node_modules", "vitest.*.config.ts", "rollup.config.js"]
 }

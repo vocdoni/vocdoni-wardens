@@ -1,5 +1,8 @@
 import { ConfigError, InvalidInputError } from './errors';
 import { requireSafeUint } from './integers';
+import { isRuntime } from './runtime/create';
+import { checkRuntimeOptions } from './runtime/runtime';
+import type { RuntimeOptions, WardensRuntime } from './runtime/types';
 import type { UnixSeconds } from './types';
 import { normalizeHubUrl } from './utils/url';
 import type { Verifier } from './verifier/types';
@@ -53,12 +56,23 @@ export interface WardensSDKConfig {
     submitMs?: number;
   };
   retry?: RetryPolicy;
+  /**
+   * A shared runtime, which this SDK never destroys, or options for one it owns. Default: the
+   * shared default runtime.
+   */
+  runtime?: WardensRuntime | RuntimeOptions;
   /** Check at init that the hub speaks this build's protocol versions. Default true. */
   verifyHub?: boolean;
   logger?: Logger;
-  /** @deprecated U0's verifier, until the WASM runtime runs it. */
+  /** @deprecated U0's verifier; without it, checks run on the runtime. */
   verifier?: Verifier;
 }
+
+/** Where an SDK's runtime comes from. */
+export type RuntimeChoice =
+  | { kind: 'default' }
+  | { kind: 'shared'; runtime: WardensRuntime }
+  | { kind: 'owned'; options: RuntimeOptions };
 
 /** The configuration with its defaults applied, without functions or the list text. */
 export interface WardensSDKSettings {
@@ -77,6 +91,7 @@ export interface ResolvedConfig {
   fetch: typeof fetch;
   clock: () => UnixSeconds;
   logger: Logger;
+  runtime: RuntimeChoice;
   verifier?: Verifier;
 }
 
@@ -162,6 +177,19 @@ export const resolveConfig = (config: WardensSDKConfig): ResolvedConfig => {
   if (config.retry !== undefined && !isObject(config.retry)) {
     throw new ConfigError('retry must be an object');
   }
+  if (
+    isObject(config.runtime) &&
+    !isRuntime(config.runtime) &&
+    typeof config.runtime.destroy === 'function'
+  ) {
+    throw new ConfigError('runtime must come from createRuntime(), or be its options');
+  }
+  const runtime: RuntimeChoice =
+    config.runtime === undefined
+      ? { kind: 'default' }
+      : isRuntime(config.runtime)
+        ? { kind: 'shared', runtime: config.runtime }
+        : { kind: 'owned', options: checkRuntimeOptions(config.runtime) };
 
   return {
     settings: {
@@ -190,6 +218,7 @@ export const resolveConfig = (config: WardensSDKConfig): ResolvedConfig => {
     fetch: resolveFetch(config.fetch),
     clock: config.clock ?? systemClock,
     logger,
+    runtime,
     verifier: config.verifier,
   };
 };

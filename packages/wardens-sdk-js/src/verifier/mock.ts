@@ -44,6 +44,7 @@ export const createMockVerifierModule = (
       trustSource,
       checkBallotProofs,
       receiptHex,
+      expectedParamsHex,
       onProgress
     ) {
       const answer = await respond({
@@ -54,6 +55,7 @@ export const createMockVerifierModule = (
         trustSource,
         checkBallotProofs,
         pkgDigest: receiptHex,
+        expectedParamsHex,
       });
       const batches = answer.batches ?? 0;
       for (let done = 1; done <= batches; done++) {

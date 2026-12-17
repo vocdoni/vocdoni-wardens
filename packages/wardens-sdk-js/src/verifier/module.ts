@@ -39,7 +39,7 @@ export const callModule = (
   request: VerifyElectionRequest | CheckReceiptRequest,
   onProgress: (raw: unknown) => void
 ): Promise<unknown> =>
-  'expectedParamsHex' in request
+  'pkgDigest' in request
     ? mod.check_receipt(
         request.hubUrl,
         request.electionId,
@@ -55,6 +55,7 @@ export const callModule = (
         request.trustSource,
         request.checkBallotProofs,
         request.receipt,
+        request.expectedParamsHex,
         onProgress
       );
 
@@ -77,9 +78,9 @@ export const raceAbort = (
 };
 
 /**
- * A verifier that calls the wasm module in the current thread: the way to run it in Node, with
- * the package built `--target nodejs`. In a browser use `createVerifierWorker` instead, since a
- * check blocks the thread it runs on. Aborting abandons a run; it cannot stop the wasm.
+ * A verifier that calls a `--target nodejs` wasm package in this thread; aborting abandons a
+ * run, it cannot stop the wasm.
+ * @deprecated The SDK runs checks on its WASM runtime.
  */
 export const createWasmVerifier = (load: VerifierModuleLoader): Verifier => {
   const ready = moduleOnce(load);

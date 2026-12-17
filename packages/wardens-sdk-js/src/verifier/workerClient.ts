@@ -1,5 +1,5 @@
 import { errorMessage, fingerprintOf } from './module';
-import type { WorkerLike } from './protocol';
+import type { VerifierWorkerLike } from './protocol';
 import { contextOf, localReport, parseProgress, parseReport } from './report';
 import type {
   CheckReceiptRequest,
@@ -10,12 +10,12 @@ import type {
 } from './types';
 
 /**
- * A verifier that runs in the Web Worker `spawn` creates, whose script calls `serveVerifier`
- * (README, Quick start). The worker is reused, and replaced after a cancel or any failure: a wasm
- * trap cannot be caught and leaves the module unusable.
+ * A verifier in the Web Worker `spawn` creates, whose script calls `serveVerifier`; it is
+ * replaced after a cancel or any failure, as a wasm trap leaves the module unusable.
+ * @deprecated The SDK runs checks on its WASM runtime.
  */
-export const createVerifierWorker = (spawn: () => WorkerLike): Verifier => {
-  let worker: WorkerLike | undefined;
+export const createVerifierWorker = (spawn: () => VerifierWorkerLike): Verifier => {
+  let worker: VerifierWorkerLike | undefined;
   let nextId = 1;
   // One run at a time per worker: the wasm verifier is single-threaded.
   let queue: Promise<unknown> = Promise.resolve();
@@ -35,7 +35,7 @@ export const createVerifierWorker = (spawn: () => WorkerLike): Verifier => {
 
     return new Promise(resolve => {
       const id = nextId++;
-      let current: WorkerLike;
+      let current: VerifierWorkerLike;
       try {
         current = worker ??= spawn();
       } catch (err) {
